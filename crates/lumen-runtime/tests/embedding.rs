@@ -227,6 +227,7 @@ fn esm_and_require_map_scoped_export_patterns_to_their_own_conditions() {
 }
 
 #[test]
+#[cfg(feature = "sqlite")]
 fn node_sqlite_uses_real_storage_binding_and_transaction_state() {
     let scratch = Scratch::new("node-sqlite");
     let ran = Realm::default().run(&scratch, r#"
@@ -709,6 +710,7 @@ fn subprocesses_start_through_the_spawner_in_the_realm_cwd() {
 }
 
 #[test]
+#[cfg(feature = "sqlite")]
 fn node_sqlite_disables_native_extension_loading_and_enforces_constructor_policy() {
     let mut runtime = lumen_runtime::Runtime::new();
     let source = r#"

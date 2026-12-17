@@ -407,7 +407,7 @@ pub mod internals {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod storage_tests {
     use super::*;
 

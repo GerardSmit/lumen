@@ -1,7 +1,6 @@
 //! The JavaScript engine examples of `docs/embedding.md`. The guide quotes this file verbatim
 //! (`crates/lumen-bind/tests/docs_sync.rs` checks it).
 
-#![cfg(feature = "embed")]
 
 use lumen_js::embed::{abrupt_value, Ctx, State, Value};
 use lumen_js::{Completion, Engine};

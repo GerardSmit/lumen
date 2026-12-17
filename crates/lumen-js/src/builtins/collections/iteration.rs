@@ -71,6 +71,7 @@ fn collection_iter(i: &mut Interp, this: &Value, kind: u8) -> Result<Value, Valu
 /// A Map/Set iterator over `coll` positioned at backing index `idx` (`done`: already
 /// exhausted) — what `collection_iter` builds, for a protocol-free for-of state that must turn
 /// into a real iterator object (see `bytecode::iter_fast`).
+#[cfg(feature = "compiler")]
 pub(crate) fn make_collection_iterator(
     i: &Interp,
     coll: Value,

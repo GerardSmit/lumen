@@ -1401,7 +1401,7 @@ pub fn report_exception(ctx: &mut Ctx, exception: Value) {
     ctx.queue_microtask(rethrow);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
 

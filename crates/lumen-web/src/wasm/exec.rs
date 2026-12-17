@@ -166,7 +166,10 @@ impl MemEntity {
         if self.max.is_some_and(|max| new_pages > max) || new_pages > MAX_MEMORY_PAGES {
             return -1;
         }
-        if !self.bytes.resize(new_pages as usize * PAGE_SIZE, 0) {
+        // The largest legal wasm32 page count represents 4 GiB, which
+        // cannot be encoded as a byte length on a 32-bit host.
+        let Some(len) = (new_pages as usize).checked_mul(PAGE_SIZE) else { return -1 };
+        if !self.bytes.resize(len, 0) {
             return -1;
         }
         self.generation = self.generation.wrapping_add(1);
@@ -174,10 +177,9 @@ impl MemEntity {
     }
 }
 
-/// A linear memory's bytes: a prefix of a reserved address range, so the base never moves (grow
-/// commits more pages in place) and JS `ArrayBuffer`s can view it directly. When the range is the
-/// full guarded reservation and the fault handler is installed, native code needs no bounds
-/// checks ([`LinearMem::guarded`]).
+/// JS views keep a backing owner alive. Shared buffers and native code use
+/// fixed-base reservations. Interpreted, unshared buffers may move on grow
+/// because the JS bridge detaches their old views before returning to JS.
 pub struct LinearMem {
     backing: LinearBacking,
     base: *mut u8,
@@ -186,13 +188,20 @@ pub struct LinearMem {
 }
 
 enum LinearBacking {
+    #[cfg(feature = "jit")]
     Region(Rc<lumen_codegen::guard::Region>),
+    #[cfg(not(feature = "jit"))]
+    Heap(Rc<std::cell::UnsafeCell<Vec<u8>>>),
     Shared(SharedBufferHandle),
 }
 
 impl LinearMem {
+    #[cfg(feature = "jit")]
     pub fn new(len: usize, max_pages: Option<u32>) -> Result<LinearMem, String> {
         use lumen_codegen::guard::{FULL_RESERVATION, Region, install};
+        if len > isize::MAX as usize {
+            return Err("wasm: linear memory exceeds host slice size".into());
+        }
         let full = cfg!(target_arch = "x86_64") && install();
         let region = full
             .then(|| Region::reserve(FULL_RESERVATION))
@@ -214,6 +223,26 @@ impl LinearMem {
             backing: LinearBacking::Region(Rc::new(region)),
             len,
             guarded,
+        })
+    }
+
+    #[cfg(not(feature = "jit"))]
+    pub fn new(len: usize, _max_pages: Option<u32>) -> Result<LinearMem, String> {
+        Self::heap(len, &[])
+    }
+
+    // Replace the owner only after successfully copying the old prefix.
+    #[cfg(not(feature = "jit"))]
+    fn heap(len: usize, old: &[u8]) -> Result<LinearMem, String> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| "wasm: cannot allocate linear memory")?;
+        bytes.extend_from_slice(old);
+        bytes.resize(len, 0);
+        Ok(LinearMem {
+            base: bytes.as_mut_ptr(),
+            backing: LinearBacking::Heap(Rc::new(std::cell::UnsafeCell::new(bytes))),
+            len,
+            guarded: false,
         })
     }
 
@@ -246,7 +275,10 @@ impl LinearMem {
     /// Keeps the bytes alive (an `ArrayBuffer` viewing them holds one).
     pub fn owner(&self) -> std::rc::Rc<dyn std::any::Any> {
         match &self.backing {
+            #[cfg(feature = "jit")]
             LinearBacking::Region(region) => region.clone(),
+            #[cfg(not(feature = "jit"))]
+            LinearBacking::Heap(bytes) => bytes.clone(),
             LinearBacking::Shared(handle) => Rc::new(handle.clone()),
         }
     }
@@ -254,7 +286,7 @@ impl LinearMem {
     pub fn shared_handle(&self) -> Option<SharedBufferHandle> {
         match &self.backing {
             LinearBacking::Shared(handle) => Some(handle.clone()),
-            LinearBacking::Region(_) => None,
+            _ => None,
         }
     }
 
@@ -262,14 +294,23 @@ impl LinearMem {
         matches!(&self.backing, LinearBacking::Shared(_))
     }
 
-    /// Grow to `len` bytes (zero-filled); false when the reservation can't hold it.
+    /// Grow to `len` zero-filled bytes. On failure the backing is unchanged.
     pub fn resize(&mut self, len: usize, _fill: u8) -> bool {
+        if len > isize::MAX as usize {
+            return false;
+        }
         if len > self.len {
             match &mut self.backing {
+                #[cfg(feature = "jit")]
                 LinearBacking::Region(region) => {
                     if !region.commit(len) {
                         return false;
                     }
+                }
+                #[cfg(not(feature = "jit"))]
+                LinearBacking::Heap(_) => {
+                    let Ok(grown) = Self::heap(len, self) else { return false };
+                    *self = grown;
                 }
                 LinearBacking::Shared(handle) => {
                     if handle.grow_to(len).is_err() {
@@ -376,6 +417,7 @@ pub struct Store {
     pub memories: Vec<MemEntity>,
     pub globals: Vec<GlobalEntity>,
     pub instances: Vec<Rc<Instance>>,
+    #[cfg(feature = "jit")]
     /// Native code per instance (see [`super::native`]); `None` runs it interpreted.
     pub native: Vec<Option<Box<super::native::NativeInstance>>>,
 }
@@ -635,6 +677,7 @@ impl Store {
         if depth > 1024 {
             return Err("wasm: call stack exhausted".into());
         }
+        #[cfg(feature = "jit")]
         if let Some(FuncEntity::Wasm { instance, .. }) = self.funcs.get(func_addr) {
             let instance = *instance;
             if let Some(r) = super::native::invoke(self, instance, func_addr, &args, host, depth) {
@@ -911,7 +954,8 @@ impl Store {
         {
             return Err("wasm: invalid memory size".into());
         }
-        let bytes = LinearMem::new(min_pages * PAGE_SIZE, max)?;
+        let len = min_pages.checked_mul(PAGE_SIZE).ok_or("wasm: invalid memory size")?;
+        let bytes = LinearMem::new(len, max)?;
         self.memories.push(MemEntity {
             bytes,
             max,
@@ -932,8 +976,8 @@ impl Store {
         if min_pages > limit || max as usize > limit || (max as usize) < min_pages {
             return Err("wasm: invalid shared memory size".into());
         }
-        if handle.byte_len() != min_pages.saturating_mul(PAGE_SIZE)
-            || handle.max_len() != (max as usize).saturating_mul(PAGE_SIZE)
+        if min_pages.checked_mul(PAGE_SIZE) != Some(handle.byte_len())
+            || (max as usize).checked_mul(PAGE_SIZE) != Some(handle.max_len())
         {
             return Err("wasm: shared memory backing does not match its limits".into());
         }
@@ -1123,17 +1167,20 @@ impl Store {
                 mem[offset..end].copy_from_slice(&seg.bytes);
             }
         }
-        let shared = self.instances[inst_idx]
-            .mem_addrs
-            .iter()
-            .any(|&addr| self.memories.get(addr).is_some_and(|memory| memory.shared));
-        let native = if shared {
-            None
-        } else {
-            super::native::build(self, inst_idx)
-        };
-        self.native.resize_with(inst_idx + 1, || None);
-        self.native[inst_idx] = native;
+        #[cfg(feature = "jit")]
+        {
+            let shared = self.instances[inst_idx]
+                .mem_addrs
+                .iter()
+                .any(|&addr| self.memories.get(addr).is_some_and(|memory| memory.shared));
+            let native = if shared {
+                None
+            } else {
+                super::native::build(self, inst_idx)
+            };
+            self.native.resize_with(inst_idx + 1, || None);
+            self.native[inst_idx] = native;
+        }
         Ok(inst_idx)
     }
 

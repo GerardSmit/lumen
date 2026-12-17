@@ -4,6 +4,9 @@
 //! symbols internal and an addon fails to load.
 
 fn main() {
+    if !cfg!(feature = "napi") {
+        return;
+    }
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     match target_os.as_str() {
         // macOS `ld`: export all global symbols into the dynamic table.

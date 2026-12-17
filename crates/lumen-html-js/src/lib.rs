@@ -24,6 +24,7 @@ mod style;
 use style::DomStyle;
 pub(crate) mod animations;
 mod animation_worklet;
+#[cfg(feature = "image")]
 mod paint_worklet;
 mod paint_timing;
 mod browser_services;
@@ -37,6 +38,7 @@ pub use browsing_context::{
 };
 mod presentation;
 mod rendering_capture;
+#[cfg(feature = "image")]
 mod view_transition;
 pub use rendering_capture::{RenderCaptureProvider, RenderCaptureRequest, RenderCaptureTarget};
 pub use presentation::PresentationHost;
@@ -47,7 +49,13 @@ pub use notifications::{
     NotificationHost, NotificationHostEvent, NotificationPayload, NotificationPermission,
     NotificationPermissionRequest,
 };
+#[cfg_attr(not(feature = "text"), path = "no_text.rs")]
+mod font_source;
+#[cfg(not(feature = "image"))]
+use font_source as canvas;
+#[cfg(feature = "image")]
 mod canvas;
+#[cfg(feature = "image")]
 pub use canvas::{
     prune_dead_thread_handles as prune_dead_canvas_handles, set_gpu_canvas_context_factory,
     set_webgl_canvas_context_factory, CanvasGpuTarget,
@@ -61,11 +69,14 @@ pub(crate) mod dialog_popover;
 pub use cookies::CookieHost;
 mod document_utilities;
 mod editing;
+#[cfg(feature = "compiler")]
 mod editing_commands;
 mod focus;
 pub use focus::ScriptBlockingStylesheet;
 mod editing_history;
+#[cfg(feature = "text")]
 mod font_loading;
+#[cfg(feature = "text")]
 mod font_preload;
 mod form_data_bridge;
 pub mod forms;
@@ -98,6 +109,7 @@ mod csp_reports;
 mod reporting;
 #[cfg(test)]
 mod csp_image_tests;
+#[cfg(feature = "timers")]
 mod browser_timers;
 mod tables;
 mod invokers;
@@ -113,6 +125,7 @@ pub mod keyboard_automation;
 mod labels;
 mod media;
 mod media_capture;
+#[cfg(feature = "compiler")]
 mod text_tracks;
 mod option_factory;
 pub(crate) mod scrolling;
@@ -121,9 +134,11 @@ mod svg_interfaces;
 mod svg_filter_interfaces;
 mod media_query_list_event;
 mod container_query_list;
+#[cfg(feature = "testdriver")]
 pub mod testdriver;
 mod webaudio;
 mod webrtc;
+#[cfg(feature = "text")]
 pub use font_loading::{
     install_worker_fonts, poll_worker_fonts, FontFaceStatus, FontResourceLoader, ManualFontFace,
     WorkerFontContext,
@@ -215,6 +230,7 @@ pub fn create_css_module_stylesheet(ctx: &mut Ctx, source: &str) -> OpResult<Val
 
 /// Install the OffscreenCanvas interfaces and worker-safe canvas helpers in a
 /// browser worker realm without exposing Window's CanvasRenderingContext2D.
+#[cfg(feature = "image")]
 pub fn install_worker_canvas(ctx: &mut Ctx) -> OpResult<()> {
     canvas::install_worker(ctx)
 }
@@ -850,6 +866,7 @@ pub struct DomRealm {
     file_picker_host: RefCell<Option<Rc<dyn Fn(forms::FilePickerRequest) -> Result<(), String>>>>,
     form_submission_host:
         RefCell<Option<Rc<dyn Fn(&mut Ctx, forms::FormSubmissionRequest) -> Result<(), String>>>>,
+    #[cfg(feature = "image")]
     canvases: canvas::CanvasRegistry,
     forms: Rc<RefCell<forms::FormState>>,
     ranges: Rc<range::RangeRegistry>,
@@ -883,7 +900,9 @@ pub struct DomRealm {
     viewport_source: RefCell<Option<Rc<Cell<(u32,u32)>>>>,
     device_pixel_ratio: Cell<f64>,
     screen: RefCell<screen::ScreenMetrics>,
+    #[cfg(feature = "text")]
     font_loading: font_loading::FontLoading,
+    #[cfg(feature = "text")]
     font_preloads: font_preload::State,
     images: image_loading::ImageLoader,
     stylesheet_links: stylesheet_loading::StylesheetLinks,
@@ -929,7 +948,9 @@ pub struct DomRealm {
     focused: Cell<Option<NodeId>>,
     focus_visible: Cell<Option<NodeId>>,
     rendered_focus_epoch: Cell<Option<(NodeId, u64, u64, u64)>>,
+    #[cfg(feature = "image")]
     pub(crate) view_transition_started: Cell<bool>,
+    #[cfg(feature = "image")]
     pub(crate) view_transition_captures: RefCell<Vec<view_transition::ActiveCapture>>,
     hover_target: Cell<Option<NodeId>>,
     active_targets: Cell<[Option<NodeId>; 2]>,
@@ -1937,6 +1958,7 @@ impl DomRealm {
         self.erase_document_open_listeners(ctx)?;
         self.stylesheet_links.retire();
         self.object_resources.retire();
+        #[cfg(feature = "text")]
         font_preload::retire(ctx,self);
         // A permitted new stream supersedes any prior parser and its buffered
         // source. The parser-script nesting guard above preserves the active
@@ -2808,10 +2830,12 @@ impl DomRealm {
         Ok(())
     }
 
+    #[cfg(feature = "image")]
     pub fn set_canvas_snapshot_provider(&self, provider: Rc<dyn Fn(&mut RenderSession,NodeId,u32,u32)->Result<lumen_html_image::Rgba8Image,String>>) {
         self.canvases.set_snapshot_provider(provider);
     }
 
+    #[cfg(feature = "image")]
     pub fn canvas_paint_pending(&self) -> bool { self.canvases.paint_pending(self) }
 
     pub fn set_layout_flusher(
@@ -3139,6 +3163,7 @@ impl DomRealm {
 
     /// Supply the embedder's font fetcher and decoder. The same decoded face
     /// can then be used by both FontFaceSet and the render provider.
+    #[cfg(feature = "text")]
     pub fn set_font_resource_loader(self:&Rc<Self>, loader: Rc<dyn FontResourceLoader>) {
         loader.set_request_policy(font_preload::provider_policy(self));
         loader.set_preload_reader(font_preload::preload_reader(self));
@@ -3149,22 +3174,26 @@ impl DomRealm {
     /// Matching records bounded intents; the regular font task pump performs I/O.
     /// Remaining time until a presentation deadline, for embedders driving
     /// the existing font task pump without Runtime's canonical timer heap.
+    #[cfg(feature = "text")]
     pub fn next_font_display_deadline(&self)->Option<std::time::Duration> {
         self.font_loading.next_display_deadline()
     }
 
+    #[cfg(feature = "text")]
     pub fn render_font_source_from_snapshot(self:&Rc<Self>,fallback:std::sync::Arc<lumen_html_text::FontSet>,
         rules:&[lumen_html::css::FontFaceRule],document_base:&str,query:lumen_html::css::ContainerUnitContext)
         ->OpResult<impl lumen_html_text::FontProvider> {
         canvas::render_font_source_from_snapshot(self,fallback,rules,document_base,query)
     }
 
+    #[cfg(feature = "text")]
     pub fn render_font_source(self:&Rc<Self>)->OpResult<impl lumen_html_text::FontProvider> {
         canvas::realm_font_source(self)
     }
 
     /// Fetch and decode CSS-connected font faces queued by FontFaceSet.load.
     /// The embedder calls this from its existing user-agent task pump.
+    #[cfg(feature = "text")]
     pub fn queue_font_tasks(self: &Rc<Self>, ctx: &mut Ctx) -> OpResult<usize> {
         if self.is_document_destroyed() {
             self.font_loading.discard_metric_requests();
@@ -3178,6 +3207,7 @@ impl DomRealm {
         self.queue_font_tasks_in_context(ctx)
     }
 
+    #[cfg(feature = "text")]
     fn queue_font_tasks_in_context(self:&Rc<Self>,ctx:&mut Ctx)->OpResult<usize> {
         if self.is_document_destroyed() {
             self.font_loading.discard_metric_requests();
@@ -3195,6 +3225,7 @@ impl DomRealm {
         let base = self.base_url();
         let preloads=if self.is_document_destroyed(){0}else{font_preload::pump(ctx,self)?};
         let count = self.font_loading.pump(ctx, &base);
+        #[cfg(feature = "timers")]
         self.font_loading.schedule_display_deadline(ctx)?;
         font_preload::drain_violations(ctx,self)?;
         if count != 0 {
@@ -3205,6 +3236,7 @@ impl DomRealm {
 
     /// Complete font-set lifecycle only after the embedder has updated layout
     /// with the current decoded faces. `false` means pending work or queued events.
+    #[cfg(feature = "text")]
     pub fn settle_font_loading(self: &Rc<Self>, ctx: &mut Ctx) -> OpResult<bool> {
         if self.font_loading.has_live_sets() {
             self.flush_layout()?;
@@ -3224,10 +3256,13 @@ impl DomRealm {
     fn decode_blob_images(&self, ctx: &mut Ctx, base: &str) {
         let sources = self.images.pending_blob_sources(self.session.borrow().document(), base);
         for source in sources {
+            #[cfg(feature = "image")]
             let state = lumen_host::blob::object_url_resource(ctx, &source)
                 .map_or(lumen_html::layout::ImageState::Failed, |resource| {
                     lumen_html_image::lazy_image_state(resource.bytes)
                 });
+            #[cfg(not(feature = "image"))]
+            let state = { let _ = ctx; lumen_html::layout::ImageState::Failed };
             self.images.provide_blob_image(source, state);
         }
     }
@@ -3469,6 +3504,7 @@ impl DomRealm {
         self.refresh_embedded_intrinsic_sizes()?;
         self.sync_image_bitmaps()?;
         highlight::synchronize(self);
+        #[cfg(feature = "image")]
         self.canvases.sync_for_layout(self)?;
         self.flush_layout_frame_mode(forced)
     }
@@ -3511,6 +3547,7 @@ impl DomRealm {
     /// Publishes attached canvases to the render session only when `sync_canvas` asks (before
     /// painting or capturing) instead of at every layout flush, so a canvas nobody looks at is
     /// never rasterized just to be laid out.
+    #[cfg(feature = "image")]
     pub fn set_canvas_publication_on_demand(&self, on_demand: bool) {
         self.canvases.set_on_demand_publication(on_demand);
     }
@@ -3518,7 +3555,9 @@ impl DomRealm {
     /// Publish bitmap changes queued by DOM mutations before borrowing the render session.
     pub fn sync_canvas(&self) -> OpResult<()> {
         highlight::synchronize(self);
-        self.canvases.sync(self)
+        #[cfg(feature = "image")]
+        self.canvases.sync(self)?;
+        Ok(())
     }
     pub(crate) fn add_mutation_sink(
         &self,
@@ -3748,9 +3787,12 @@ impl DomRealm {
             layout_observers::rendering_checkpoint(ctx,self)?;
             container_query_list::notify(ctx,self)?;
         }
+        #[cfg(feature = "image")]
         paint_worklet::update(ctx,self)?;
+        #[cfg(feature = "image")]
         self.canvases.update_drawable_paint(ctx,self)?;
         scrolling::queue_normalized_scroll_events(ctx,self)?;
+        #[cfg(feature = "image")]
         view_transition::rendering_checkpoint(ctx, self)?;
         paint_timing::update(ctx, self)?;
         if let Some(node) = self.focused.get() {
@@ -4081,6 +4123,7 @@ impl DomRealm {
                 return self.dispatch_event_to_target(ctx, node, value, event, trusted);
             }
         }
+        #[cfg(feature = "image")]
         if kind == "paint" {
             let elements=properties.iter().find(|(name,_)|*name=="changedElements").map(|(_,value)|value.clone());
             let mut values=Vec::new();
@@ -4649,6 +4692,7 @@ impl DomRealm {
             }
             self.stylesheet_links.reclaim_nodes(document);
             self.images.reclaim_nodes(document);
+            #[cfg(feature = "image")]
             self.canvases.reclaim_nodes(document);
             self.selections
                 .borrow_mut()
@@ -4841,6 +4885,7 @@ impl DomRealm {
             selection.adopt_nodes(mapping);
         }
         animations::adopt_nodes(ctx, self, target, mapping)?;
+        #[cfg(feature = "image")]
         self.canvases
             .adopt_nodes_into(ctx, &target.canvases, target, mapping)?;
         self.images.adopt_nodes_into(&target.images, mapping);
@@ -5021,8 +5066,10 @@ impl DomRealm {
                 Ok(NodeKind::Document) => ctx.cached_instance(id, || DomDocument {
                     base: node,
                     realm: self.clone(),
+                    #[cfg(feature = "text")]
                     fonts: RefCell::new(None),
-            editing: RefCell::new(None),
+                    #[cfg(feature = "compiler")]
+                    editing: RefCell::new(None),
                 }),
                 Ok(NodeKind::Element {
                     namespace: Namespace::Html,
@@ -6777,6 +6824,7 @@ custom_elements::bind_element_aria! {
         animations::for_element(ctx, &self.base.realm, self.base.id, subtree)
     }
 
+    #[cfg(feature = "image")]
     #[method(name = "startViewTransition")]
     fn start_view_transition(&self, ctx: &mut Ctx, callback_options: Option<Value>) -> OpResult<Value> {
         let handle = self.base.realm.relevant_host_realm(ctx)
@@ -6785,6 +6833,7 @@ custom_elements::bind_element_aria! {
             .map_err(|error| OpError::new("InvalidStateError", error.to_string()))?
     }
 
+    #[cfg(feature = "image")]
     #[getter(name = "activeViewTransition")]
     fn active_view_transition(&self) -> Value {
         Value::Null
@@ -10920,7 +10969,9 @@ fn html_tag_filter(name: &str) -> DescendantFilter {
 pub struct DomDocument {
     base: DomNode,
     realm: Rc<DomRealm>,
+    #[cfg(feature = "text")]
     fonts: RefCell<Option<Value>>,
+    #[cfg(feature = "compiler")]
     editing: RefCell<Option<Value>>,
 }
 
@@ -10931,11 +10982,14 @@ impl lumen_js::embed::NativeIdentityOwner for DomDocument {
     }
     fn trace_native_values(&self, visit:&mut dyn FnMut(&Value)) {
         lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
+        #[cfg(feature = "text")]
         if let Some(fonts)=self.fonts.borrow().as_ref() {visit(fonts);}
+        #[cfg(feature = "compiler")]
         if let Some(editing)=self.editing.borrow().as_ref() {visit(editing);}
     }
 }
 
+#[cfg(feature = "text")]
 fn new_font_face_set(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> Value {
     let value = ctx.new_instance(font_loading::DomFontFaceSet::new(realm));
     ctx.instance_data::<font_loading::DomFontFaceSet>(&value)
@@ -10946,6 +11000,7 @@ fn new_font_face_set(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> Value {
 }
 
 /// `document.fonts` of a Document, XMLDocument or HTMLDocument wrapper.
+#[cfg(feature = "text")]
 fn document_font_face_set(ctx: &mut Ctx, document: &Value) -> OpResult<Value> {
     let (existing, realm) = ctx
         .with_instance::<DomDocument, _>(document, |native| (native.fonts.borrow().clone(), native.realm.clone()))
@@ -11173,6 +11228,7 @@ event_content_handlers::bind_node_handlers! { DomDocument {
         document_utilities::parse_html_unsafe(ctx, input, options)
     }
 
+    #[cfg(feature = "image")]
     #[method]
     fn start_view_transition(&self, ctx: &mut Ctx, callback_options: Option<Value>) -> OpResult<Value> {
         let handle = self.realm.relevant_host_realm(ctx)
@@ -11181,6 +11237,7 @@ event_content_handlers::bind_node_handlers! { DomDocument {
             .map_err(|error| OpError::new("InvalidStateError", error.to_string()))?
     }
 
+    #[cfg(feature = "image")]
     #[getter(name = "activeViewTransition")]
     fn active_view_transition(&self, ctx: &mut Ctx) -> OpResult<Value> {
         view_transition::active(ctx, &self.realm)
@@ -11247,7 +11304,9 @@ event_content_handlers::bind_node_handlers! { DomDocument {
                 collections: crate::CollectionCache::default(),
             },
             realm: realm.clone(),
+            #[cfg(feature = "text")]
             fonts: RefCell::new(None),
+            #[cfg(feature = "compiler")]
             editing: RefCell::new(None),
         };
         Ok(NodeConstructorResult::from_native(native, realm, root))
@@ -11328,6 +11387,7 @@ event_content_handlers::bind_node_handlers! { DomDocument {
         self.set_cookie_value(&assignment.0)
     }
 
+    #[cfg(feature = "text")]
     #[getter]
     fn fonts(&self, ctx: &mut Ctx) -> Value {
         if let Some(value) = self.fonts.borrow().as_ref() {
@@ -11926,6 +11986,7 @@ event_content_handlers::bind_node_handlers! { DomDocument {
             .is_some_and(|context| browsing_context::is_active_document(&context, &self.realm))
     }
 
+    #[cfg(feature = "compiler")]
     #[method(name = "execCommand")]
     fn exec_command(
         &self,
@@ -11937,26 +11998,31 @@ event_content_handlers::bind_node_handlers! { DomDocument {
         editing_commands::call(self, ctx, "execCommand", &[command, show_ui, value])
     }
 
+    #[cfg(feature = "compiler")]
     #[method(name = "queryCommandEnabled")]
     fn query_command_enabled(&self, ctx: &mut Ctx, command: Value) -> OpResult<Value> {
         editing_commands::call(self, ctx, "queryCommandEnabled", &[command])
     }
 
+    #[cfg(feature = "compiler")]
     #[method(name = "queryCommandIndeterm")]
     fn query_command_indeterm(&self, ctx: &mut Ctx, command: Value) -> OpResult<Value> {
         editing_commands::call(self, ctx, "queryCommandIndeterm", &[command])
     }
 
+    #[cfg(feature = "compiler")]
     #[method(name = "queryCommandState")]
     fn query_command_state(&self, ctx: &mut Ctx, command: Value) -> OpResult<Value> {
         editing_commands::call(self, ctx, "queryCommandState", &[command])
     }
 
+    #[cfg(feature = "compiler")]
     #[method(name = "queryCommandSupported")]
     fn query_command_supported(&self, ctx: &mut Ctx, command: Value) -> OpResult<Value> {
         editing_commands::call(self, ctx, "queryCommandSupported", &[command])
     }
 
+    #[cfg(feature = "compiler")]
     #[method(name = "queryCommandValue")]
     fn query_command_value(&self, ctx: &mut Ctx, command: Value) -> OpResult<Value> {
         editing_commands::call(self, ctx, "queryCommandValue", &[command])
@@ -14344,6 +14410,7 @@ document.set_custom_state_resolver(Rc::new(move |node,name| {
             has_browsing_context,
             file_picker_host: RefCell::new(None),
             form_submission_host: RefCell::new(None),
+            #[cfg(feature = "image")]
             canvases: canvas::CanvasRegistry::default(),
             forms,
             ranges: range::RangeRegistry::new(),
@@ -14381,7 +14448,9 @@ document.set_custom_state_resolver(Rc::new(move |node,name| {
             screen: RefCell::new(screen::ScreenMetrics::default()),
             cookie_host: RefCell::new(None),
             cookie_source_url: RefCell::new(None),
+            #[cfg(feature = "text")]
             font_loading: font_loading::FontLoading::default(),
+            #[cfg(feature = "text")]
             font_preloads: font_preload::State::default(),
             images: image_loading::ImageLoader::default(),
             stylesheet_links: stylesheet_loading::StylesheetLinks::default(),
@@ -14423,7 +14492,9 @@ document.set_custom_state_resolver(Rc::new(move |node,name| {
             focused: Cell::new(None),
             focus_visible: Cell::new(None),
             rendered_focus_epoch: Cell::new(None),
+            #[cfg(feature = "image")]
             view_transition_started: Cell::new(false),
+            #[cfg(feature = "image")]
             view_transition_captures: RefCell::new(Vec::new()),
             hover_target: Cell::new(None),
             active_targets: Cell::new([None, None]),
@@ -14466,6 +14537,7 @@ document.set_custom_state_resolver(Rc::new(move |node,name| {
                             }
                         }
                         realm.observe_frame_navigation_mutation(document, mutation, base_changed);
+                        #[cfg(feature = "image")]
                         realm.canvases.on_mutation(document, mutation);
                         realm.images.on_mutation(document, mutation);
                         if realm.images.input_mutation_needs_selection(document,mutation) {
@@ -14544,7 +14616,9 @@ document.set_custom_state_resolver(Rc::new(move |node,name| {
                 collections: crate::CollectionCache::default(),
             },
             realm: self.clone(),
+            #[cfg(feature = "text")]
             fonts: RefCell::new(None),
+            #[cfg(feature = "compiler")]
             editing: RefCell::new(None),
         };
         let document = match self.document_interface {
@@ -15027,6 +15101,7 @@ fn install_document_with_context_metadata(
         window_globals::rebind_document(ctx, &realm).map_err(|_| InstallError::Global)?;
         permissions_policy::install(ctx,&realm).map_err(|_|InstallError::Global)?;
         scheduling::rebind_document(ctx);
+        #[cfg(feature = "text")]
         realm.font_loading.capture_dom_exception(ctx);
         let document = realm.document_value(ctx);
         ctx.set_member(&global, "document", document).map_err(|_| InstallError::Global)?;
@@ -15034,9 +15109,11 @@ fn install_document_with_context_metadata(
         layout_observers::install(ctx, &realm).map_err(|_| InstallError::Global)?;
         cssom::install(ctx, &realm).map_err(|_| InstallError::Global)?;
         csp::install(ctx, &realm).map_err(|_| InstallError::Global)?;
+        #[cfg(feature = "timers")]
         browser_timers::install(ctx).map_err(|_| InstallError::Global)?;
         animations::install(ctx, &realm);
         animation_worklet::install(ctx, &realm).map_err(|_| InstallError::Global)?;
+        #[cfg(feature = "image")]
         paint_worklet::install(ctx, &realm).map_err(|_| InstallError::Global)?;
         dataset::install(ctx, &realm).map_err(|_| InstallError::Global)?;
         custom_elements::install(ctx, realm.clone()).map_err(|_| InstallError::Global)?;
@@ -15065,6 +15142,7 @@ fn install_document_with_context_metadata(
         .map_err(|_| InstallError::Global)?;
     let window_target = DomEventTarget::window(&realm);
     *realm.window_target.borrow_mut() = Some(window_target.data_handle());
+    #[cfg(feature = "text")]
     realm.font_loading.capture_dom_exception(ctx);
     if has_browsing_context {
         lumen_host::performance_timeline::enable_paint(ctx).map_err(|_| InstallError::Global)?;
@@ -15081,6 +15159,7 @@ fn install_document_with_context_metadata(
     let document_class = ctx.class_constructor::<DomDocument>();
     let document = realm.document_value(ctx);
     // Iterator objects have a native prototype but no exposed global constructor.
+    #[cfg(feature = "text")]
     let _ = ctx.class_constructor::<font_loading::DomFontFaceSetIterator>();
     for (name, ctor) in [
         ("EventTarget", ctx.class_constructor::<DomEventTarget>()),
@@ -15094,7 +15173,9 @@ fn install_document_with_context_metadata(
             ctx.class_constructor::<window_globals::DomLocation>(),
         ),
         ("History", ctx.class_constructor::<history::DomHistory>()),
+        #[cfg(feature = "image")]
         ("ViewTransition", ctx.class_constructor::<view_transition::DomViewTransition>()),
+        #[cfg(feature = "image")]
         ("ViewTransitionTypeSet", view_transition::type_set_constructor(ctx)),
         ("ElementInternals", ctx.class_constructor::<custom_elements::DomElementInternals>()),
         ("CustomStateSet", ctx.class_constructor::<custom_elements::DomCustomStateSet>()),
@@ -15153,14 +15234,17 @@ fn install_document_with_context_metadata(
             "PromiseRejectionEvent",
             ctx.class_constructor::<lumen_host::messaging::PromiseRejectionEvent>(),
         ),
+        #[cfg(feature = "text")]
         (
             "FontFace",
             ctx.class_constructor::<font_loading::DomFontFace>(),
         ),
+        #[cfg(feature = "text")]
         (
             "FontFaceSet",
             ctx.class_constructor::<font_loading::DomFontFaceSet>(),
         ),
+        #[cfg(feature = "text")]
         (
             "FontFaceSetLoadEvent",
             ctx.class_constructor::<font_loading::DomFontFaceSetLoadEvent>(),
@@ -15313,10 +15397,12 @@ fn install_document_with_context_metadata(
     layout_observers::install(ctx, &realm).map_err(|_| InstallError::Global)?;
     cssom::install(ctx, &realm).map_err(|_| InstallError::Global)?;
         csp::install(ctx, &realm).map_err(|_| InstallError::Global)?;
+        #[cfg(feature = "timers")]
         browser_timers::install(ctx).map_err(|_| InstallError::Global)?;
     forms::install(ctx).map_err(|_| InstallError::Global)?;
     animations::install(ctx, &realm);
         animation_worklet::install(ctx, &realm).map_err(|_| InstallError::Global)?;
+        #[cfg(feature = "image")]
         paint_worklet::install(ctx, &realm).map_err(|_| InstallError::Global)?;
     webaudio::install(ctx);
     form_data_bridge::install(ctx).map_err(|_| InstallError::Global)?;
@@ -15331,6 +15417,7 @@ fn install_document_with_context_metadata(
     object_urls::install(ctx).map_err(|_| InstallError::Global)?;
     indexed_db::install(ctx).map_err(|_| InstallError::Global)?;
     custom_elements::install(ctx, realm.clone()).map_err(|_| InstallError::Global)?;
+    #[cfg(feature = "image")]
     canvas::install(ctx).map_err(|_| InstallError::Global)?;
     crate::install_interface(ctx, &global, "Node", node).map_err(|_| InstallError::Global)?;
     let image_constructor = ctx.class_constructor::<DomHtmlImageElement>();
@@ -15345,6 +15432,7 @@ fn install_document_with_context_metadata(
         .map_err(|_| InstallError::Global)?;
     ctx.set_member(&global, "document", document)
         .map_err(|_| InstallError::Global)?;
+    #[cfg(feature = "compiler")]
     text_tracks::install(ctx);
     if let Some(window_proxy) = window_proxy {
         ctx.set_member(&global, "window", window_proxy.clone())
@@ -15489,6 +15577,10 @@ fn install_node_constants(ctx: &mut Ctx, constructor: &Value) -> Result<(), Inst
     Ok(())
 }
 
+#[cfg(feature = "image")]
+#[cfg(feature = "bundled-fonts")]
+#[cfg(feature = "timers")]
+#[cfg(feature = "compiler")]
 #[cfg(test)]
 mod tests {
     #[test]

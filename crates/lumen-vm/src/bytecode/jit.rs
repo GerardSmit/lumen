@@ -43,6 +43,7 @@
 //! way stays innermost: its callers exit after it and the interpreter continues them in order.
 
 pub mod aot;
+#[cfg(feature = "llvm")]
 pub mod llvm;
 mod analyze;
 mod helpers;
@@ -737,17 +738,8 @@ impl JitMode {
     }
 }
 
-/// A checked address in a tagged slot. The optional header describes an
-/// inline allocation with a non-null type pointer and flags that must be clear.
-#[derive(Clone, Copy, Debug)]
-pub struct MemoryBase {
-    pub reg: u8,
-    pub tag: u8,
-    /// The tag of 64-bit integers that are addresses just as well.
-    pub integer: Option<u8>,
-    pub offset: i32,
-    pub header: Option<(i32, i32, u32)>,
-}
+// Keep the native API while the optimizer shares these descriptions.
+pub use super::memory::{ArrayLayout, ElementOp, MemWidth, MemoryBase, MemoryOp};
 
 /// A value at a fixed address ([`Lang::jit_slot`]).
 #[derive(Clone, Copy, Debug)]
@@ -759,67 +751,6 @@ pub struct FixedSlot {
     pub tag: Option<u8>,
     /// A tag (of a counted value) that stands for the variable having moved elsewhere.
     pub moved: u8,
-}
-
-/// How a trivial value is stored in memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemWidth {
-    /// A 32-bit integer payload, narrowed in memory.
-    I8,
-    U8,
-    I16,
-    U16,
-    /// Four bytes, an integer or a float.
-    Word,
-    /// Eight bytes.
-    Wide,
-    /// A pointer in the low part of eight bytes.
-    Pointer,
-    /// An unsigned four-byte count with a 64-bit payload (loads only).
-    Length,
-}
-
-/// The layout of one-dimensional arrays, as offsets from the handle's target.
-#[derive(Clone, Copy, Debug)]
-pub struct ArrayLayout {
-    /// The unsigned 32-bit length.
-    pub len: i32,
-    /// The elements, or a pointer to them when the flag is set.
-    pub data: i32,
-    pub outside: (i32, u32),
-    /// The type pointer, and in what it points at the 16-bit element size.
-    pub size: (i32, i32),
-}
-
-/// What an element instruction does with the element it addresses.
-#[derive(Clone, Copy, Debug)]
-pub enum ElementOp {
-    /// Its address; the element size comes from the array's type.
-    Address { dst: u8, tag: u8 },
-    Load { dst: u8, tag: u8, width: MemWidth },
-    /// A counted handle, see [`MemoryOp::LoadHandle`].
-    LoadHandle { dst: u8, tag: u8, bias: i32 },
-    Store { src: u8, tag: u8, width: MemWidth },
-}
-
-/// Memory operations without a write barrier. When a guard fails, the instruction's own leaf or
-/// helper runs instead, before any register or memory changed.
-#[derive(Clone, Copy, Debug)]
-pub enum MemoryOp {
-    /// `body`: where the header's flags are set, the object has only its header in place and
-    /// behind that, aligned to 8, a pointer to the rest. The size of the header is the byte at
-    /// `body.0` of the type, counted from `body.1`.
-    Address { base: MemoryBase, dst: u8, tag: u8, body: Option<(i32, i32)> },
-    Load { base: MemoryBase, dst: u8, tag: u8, width: MemWidth },
-    /// A counted handle stored as its target's address plus `bias`, or zero for nil.
-    LoadHandle { base: MemoryBase, dst: u8, tag: u8, bias: i32 },
-    Store { base: MemoryBase, src: u8, tag: u8, width: MemWidth },
-    Copy { dst: MemoryBase, src: Option<MemoryBase>, bytes: u8 },
-    /// Whether the 32-bit word at `through.1` of what the pointer at `through.0` points at is
-    /// `word`, as 1 or 0.
-    Is { base: MemoryBase, through: (i32, i32), word: u32, dst: u8, tag: u8 },
-    /// Element `R(index)`, an integer of tag `index.1`, of the array at `array`.
-    Element { array: MemoryBase, index: (u8, u8), layout: ArrayLayout, op: ElementOp },
 }
 
 /// How wide an integer is and how it extends. A payload holds the narrow ones as 32 bits.
@@ -852,6 +783,14 @@ pub use super::math::F32Op;
 pub enum ScalarOp {
     /// Two's-complement wrapping negation or IEEE floating-point negation.
     Neg { ty: super::op::RegType },
+    /// Reinterpret a float's bits as an equal-width integer, or vice versa.
+    Bitcast { from: super::op::RegType },
+    /// Convert between IEEE single and double precision. An input already
+    /// at the requested width is copied bit for bit. With `to_double`, an
+    /// [`ExtJit::ToNum`] may also accept the language's `JIT_F32` tag.
+    FloatConvert { to_double: bool },
+    /// True for any NaN, including either sign and every payload.
+    IsNaN { double: bool },
     /// Round a signed or unsigned integer to the nearest single-precision value.
     I32ToF32 { unsigned: bool },
     /// Truncate with saturation at the integer bounds and convert NaN to zero.
@@ -864,6 +803,7 @@ pub enum ScalarOp {
     /// A comparison (`Eq` to `GeUn`) of integers of any width, as the wider one.
     IntCompare { op: I32Op, x: IntOperand, y: IntOperand },
     F32 { op: F32Op },
+    F64 { op: super::math::F64Op },
     /// An unsigned comparison of the addresses of two handles, each of a tag in `tags` or of
     /// `nil`, which counts as zero.
     HandleCompare { op: I32Op, tags: u64, nil: u8 },
@@ -927,9 +867,10 @@ pub enum ExtJit {
     /// `R(dst) = R(src)` (a copy, as `Op::Move`) unless the tag of `R(src)` is in `deny` (a hole
     /// the op rejects); then the op runs like `Call { writes: Some((dst, 1)), branch: None }`.
     Move { dst: u8, src: u8, deny: u64 },
-    /// `R(dst) = R(src)` as a number, an integer converted, when it is one of them; otherwise
-    /// the op runs like `Call { writes: Some((dst, 1)), branch: None }`. The result is always a
-    /// number (or the op throws).
+    /// `R(dst) = R(src)` as a number. Accept numbers, signed integers and
+    /// singles when `jit_scalar` advertises a [`ScalarOp::FloatConvert`] to double.
+    /// Other tags run like `Call { writes: Some((dst, 1)), branch: None }`.
+    /// The result is always a number (or the op throws).
     ToNum { dst: u8, src: u8 },
     /// [`ExtJit::Call`] of an op that moves `R(reg)` into a place the language can also write
     /// inline (see [`ExtStore`]), leaving its nil in the register: the inline store first, then
@@ -1187,8 +1128,10 @@ const _: () = assert!(VALUE_LAYOUT.size == 16 && VALUE_LAYOUT.tag_offset == 0);
 pub(super) struct Native {
     _keep: Box<dyn std::any::Any>,
     entry: usize,
-    /// Log the first actual VM entry into an installed image when tracing.
+    /// Log the first observed transfer into this image or LLVM body.
     log_image_entry: Cell<bool>,
+    #[cfg(feature = "llvm")]
+    llvm: bool,
     /// An OSR-only region, with no function entry or direct-call target.
     trace: bool,
     /// Another independent trace of this prototype. The compile budget bounds
@@ -1211,7 +1154,43 @@ pub(super) struct Native {
     _cells: Box<dyn std::any::Any>,
 }
 
+/// Enter a compiled body on the innermost VM frame. A native tail
+/// transfer reuses the same JIT frame but changes all its closure data.
+///
+/// # Safety
+/// `jf` points to a live frame with an initialized interpreter context.
+/// `native` owns the entry for the current prototype and keeps its
+/// executable memory alive even if the body releases its closure.
+#[inline]
+unsafe fn invoke<L: Lang>(jf: *mut Frame<L>, native: &Native, entry: u32) -> u64 {
+    let th = &mut *(*(*jf).interp).th;
+    let frame = *th.frames.last().unwrap_unchecked();
+    let p = frame.proto();
+    native.log_first_entry(&p.name, entry);
+    (*jf).tail.upvals = (*frame.closure).upvals.as_ptr() as *const u8;
+    (*jf).tail.raised = 1;
+    (*jf).slots = th.stack.as_mut_ptr().add(frame.base as usize);
+    (*jf).consts = p.consts.as_ptr();
+    (*jf).resume = entry as u64;
+    (*jf).chunk = p;
+    let code = std::mem::transmute::<usize, native::Entry<Frame<L>>>(native.entry);
+    code(jf)
+}
+
 impl Native {
+    #[inline]
+    fn log_first_entry(&self, name: &str, entry: u32) {
+        if self.log_image_entry.get() {
+            self.log_image_entry.set(false);
+            #[cfg(feature = "llvm")]
+            if self.llvm {
+                log(format_args!("{name}: entered LLVM code"));
+                return;
+            }
+            log(format_args!("entering native image for {name} (entry {entry})"));
+        }
+    }
+
     fn osr_entry(&self, pc: usize) -> u32 {
         if self.trace {
             let mut n = self;
@@ -1278,13 +1257,14 @@ pub struct ProtoJit {
     pub(super) dentry: Cell<usize>,
     pub(super) dconsts: Cell<usize>,
     /// Per-instance imports for LLVM code, owned by its Native::_keep.
+    #[cfg(feature = "llvm")]
     pub(super) llvm_imports: Cell<usize>,
     /// Avoid repeating a failed module lookup while an entry waits for inlining.
+    #[cfg(feature = "llvm")]
     llvm_missed: Cell<bool>,
     /// Code replaced or retired. Native activations do not hold a reference to code they called
     /// directly, so it is kept until the prototype dies (at most `MAX_COMPILES` per prototype).
     old: RefCell<Vec<Rc<Native>>>,
-    hint: hint::Hint,
     /// Cached across backedges. A policy rejection is not a permanent tier failure:
     /// a host can still request native code or change its compilation policy.
     leaf: std::cell::OnceCell<bool>,
@@ -1335,7 +1315,7 @@ pub(super) const FB_OTHER: u8 = 2;
 impl ProtoJit {
     /// What a compile of the prototype starts from now, entered with registers `regs` (at loop
     /// header `header`, if any).
-    fn hints<'a, V>(&self, regs: &'a [V], header: Option<usize>, call_epoch: usize) -> translate::Hints<'a, V> {
+    fn hints<'a, V>(&self, regs: &'a [V], header: Option<usize>, call_epoch: usize, eager: bool) -> translate::Hints<'a, V> {
         translate::Hints {
             regs,
             header,
@@ -1348,7 +1328,7 @@ impl ProtoJit {
             exit_pcs: self.exit_pcs.borrow().clone(),
             loose_pcs: self.loose_pcs.borrow().clone(),
             plain: Vec::new(),
-            speculate: !self.hint.eager.get(),
+            speculate: !eager,
             call_epoch,
             aot: false,
             slots: Vec::new(),
@@ -1507,8 +1487,14 @@ fn log(msg: std::fmt::Arguments<'_>) {
 
 #[inline(always)]
 pub(super) fn backend_available<L: Lang>() -> bool {
-    L::JIT.is_some_and(|s| !L::HAS_INT || s.int_tag.is_some())
-        && (native::has_backend() || llvm::enabled())
+    if !L::JIT.is_some_and(|s| !L::HAS_INT || s.int_tag.is_some()) {
+        return false;
+    }
+    #[cfg(feature = "llvm")]
+    if llvm::enabled() {
+        return true;
+    }
+    native::has_backend()
 }
 
 #[inline(always)]
@@ -1522,6 +1508,7 @@ fn enabled<L: Lang>(lang: &L) -> bool {
 #[inline(never)]
 pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
     let st = p.tier.fstate.get();
+    #[cfg(feature = "llvm")]
     if st == FS_PENDING && p.jit.compiles.get() == 0 && !p.debug.locked()
         && enabled(lang) && (lang.jit_mode() != JitMode::AotOnly || llvm::linked())
         && llvm::try_install(lang, p)
@@ -1567,7 +1554,7 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
         JitMode::Eager => true,
         _ => st == FS_PENDING || hot,
     };
-    if due || p.jit.hint.eager.get() {
+    if due || p.native_requested() {
         compile(lang, th, p, None);
     }
     p.tier.fstate.get() == FS_CODE
@@ -1586,7 +1573,7 @@ enum Calls {
 /// The innermost frame entered the hot prototype `p`: later calls of its function run the version
 /// with its warm callees in place, if there is one.
 fn inline_calls<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> Calls {
-    let eager = lang.jit_mode() == JitMode::Eager || p.jit.hint.eager.get();
+    let eager = lang.jit_mode() == JitMode::Eager || p.native_requested();
     if !eager && p.wait_for_calls() {
         return Calls::Wait;
     }
@@ -1810,35 +1797,47 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
     } else {
         entry
     };
-    if native.log_image_entry.get() {
-        native.log_image_entry.set(false);
-        log(format_args!("entering native image for {} (entry {entry})", p.name));
-    }
     th.jit.ensure();
-    let base = f.base as usize;
     let mut ctx = Ctx {
         lang: lang as *mut L,
         th: th as *mut Thread<L>,
     };
     let mut jf: Frame<L> = blank_frame::<L>();
-    // SAFETY: the closure lives while its frame does; `enter` sized the stack to the frame's
-    // extent.
-    unsafe {
-        jf.tail.upvals = (*f.closure).upvals.as_ptr() as *const u8;
-        jf.slots = (*ctx.th).stack.as_mut_ptr().add(base);
-    }
-    jf.consts = p.consts.as_ptr();
     jf.interp = &mut ctx;
-    jf.resume = entry as u64;
-    jf.chunk = p;
-    // SAFETY: the code was generated for this signature and `native` keeps it alive; helpers
-    // reach the language and thread only through `ctx` while it runs.
-    let word = unsafe {
-        let code = std::mem::transmute::<usize, native::Entry<Frame<L>>>(native.entry);
-        code(&mut jf)
+    // SAFETY: the innermost frame selected this body and its guards.
+    let (word, replaced) = unsafe {
+        let w = invoke::<L>(&mut jf, &native, entry);
+        if L::JIT_TAIL_CALLS && exit_kind(w) == EXIT_RESUME {
+            helpers::follow_tails::<L>(&mut jf, w)
+        } else {
+            (w, false)
+        }
     };
     let pc = exit_pc(word);
     let kind = exit_kind(word);
+    if kind == EXIT_RESUME && th.yield_pending() {
+        // A poll requested a scheduling turn. The innermost frame and
+        // PC are valid, and no guard failed. Recording this as an OSR
+        // miss can retire an otherwise healthy hot loop.
+        th.frames.last_mut().expect("suspended native frame").pc = pc as u32;
+        #[cfg(feature = "llvm")]
+        if native.llvm {
+            llvm::stats::exit("", pc, EXIT_SUSPEND);
+        }
+        return Outcome::Resume;
+    }
+    #[cfg(feature = "llvm")]
+    if native.llvm {
+        // A fast return may already have released the last reference to
+        // the original prototype. Resume PCs describe the live innermost
+        // frame, possibly a direct callee of the entry we started with.
+        let name = if matches!(kind, EXIT_RESUME | EXIT_ENTRY_FAIL) {
+            th.frames.last().map_or("", |inner| inner.proto().name.as_ref())
+        } else {
+            ""
+        };
+        llvm::stats::exit(name, pc, kind);
+    }
     if kind == EXIT_DONE {
         return Outcome::Returned(f.func as usize, f.want as usize);
     }
@@ -1850,7 +1849,10 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
     // SAFETY: native code returns with at least its own frame on the stack.
     let inner = unsafe { *th.frames.last().unwrap_unchecked() };
     let ip: &Proto<L> = inner.proto();
-    let code = if th.frames.len() == depth {
+    // A tail call can change both the compiled body and the entry
+    // guards at the same depth (including an OSR exit to itself).
+    let original = !replaced && th.frames.len() == depth;
+    let code = if original {
         Some(native.clone())
     } else {
         ip.jit.native.borrow().clone()
@@ -1926,7 +1928,7 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
         _ => {
             debug_assert_eq!(kind, EXIT_ENTRY_FAIL);
             if let Some(n) = code {
-                let e = if th.frames.len() == depth { entry as usize } else { 0 };
+                let e = if original { entry as usize } else { 0 };
                 entry_failed::<L>(th, ip, &n, e, inner.base as usize);
             }
             Outcome::Resume
@@ -2087,24 +2089,12 @@ fn retire<L: Lang>(p: &Proto<L>, why: &str) {
     p.tier.retired(p.jit.compiles.get(), false);
 }
 
-/// A debugger patched `p` or switches its entries to a twin: drop its native code and keep it
-/// interpreted, its entries reaching the entry hook (`FS_PENDING`; compiles skip it).
-pub(super) fn debug_lock<L: Lang>(p: &Proto<L>) {
+/// Discard native entries and in-flight work before the debugging
+/// layer redirects calls to an instrumented version of this function.
+pub(super) fn retire_for_debugger<L: Lang>(p: &Proto<L>) {
+    // retire() also invalidates the generation captured by pending work.
     retire(p, "debugger");
     p.jit.pending.replace(None);
-    p.tier.generation.set(p.tier.generation.get().wrapping_add(1));
-    p.tier.fstate.set(FS_PENDING);
-    for user in p.splice.users() {
-        super::debug::leave_spliced(&user);
-    }
-}
-
-/// The debugger is done with `p`.
-pub(super) fn debug_unlock<L: Lang>(p: &Proto<L>) {
-    p.tier.fstate.set(FS_COLD);
-    for user in p.splice.users() {
-        super::debug::resume_spliced(&user);
-    }
 }
 
 /// A prototype longer than this waits for more heat before its first compile: [`LARGE_HEAT`]
@@ -2161,12 +2151,12 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
-    if !j.hint.eager.get() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
+    if !p.native_requested() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
         return;
     }
     // The browser compiles the compiler too, the first time it runs: one loop has to be worth that.
     static USED: AtomicBool = AtomicBool::new(!cfg!(target_family = "wasm"));
-    if !j.hint.eager.get() {
+    if !p.native_requested() {
         let heat = if USED.load(Ordering::Relaxed) { LOOP_HEAT } else { FIRST_LOOP_HEAT };
         if header.is_some() && (now < heat || p.superseded()) || Pause::active() {
             return;
@@ -2179,7 +2169,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     let mode = lang.jit_mode();
     let region = 'region: {
         match mode {
-            _ if j.hint.eager.get() => None,
+            _ if p.native_requested() => None,
             JitMode::LeafLoops if header.is_none() || !leaf(p) => return,
             JitMode::Traces if header.is_none() => {
                 // Automatic function entries were filtered by on_entry.
@@ -2228,6 +2218,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         }
     };
     let _pause = Pause::after_this();
+    #[cfg(feature = "llvm")]
     if j.compiles.get() == 0 && llvm::try_install(lang, p) {
         return;
     }
@@ -2237,7 +2228,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     }
     j.compiles.set(j.compiles.get() + 1);
     USED.store(true, Ordering::Relaxed);
-    let mut hints = j.hints(regs, header, lang.jit_call_epoch() as usize);
+    let mut hints = j.hints(regs, header, lang.jit_call_epoch() as usize, p.native_requested());
     hints.slots = p.insns().filter(|(_, i)| i.is_ext()).filter_map(|(pc, i)| Some((pc, lang.jit_slot(&i)?))).collect();
     hints.plain = translate::plain_regs(lang, p);
     let built = match translate::build_region(p, &hints, region.as_ref()) {
@@ -2255,7 +2246,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     };
     let (func, rest) = built;
     let cfg = native::config(16, None, native::wasm_host());
-    if mode == JitMode::Background && !j.hint.eager.get() && native::worker::available() {
+    if mode == JitMode::Background && !p.native_requested() && native::worker::available() {
         let slot = Arc::new(CompileSlot::default());
         let s2 = slot.clone();
         let name = if dump_target().is_some() { p.name.to_string() } else { String::new() };
@@ -2367,7 +2358,7 @@ fn install<L: Lang>(
             let mut s = p.jit.starved.get();
             s.clear();
             p.jit.starved.set(s);
-            place_translated(p, rest, l.entry, l.keep);
+            place_translated(p, rest, l.entry, l.keep, false);
         }
         Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED => {
             let mut s = p.jit.starved.get();
@@ -2387,13 +2378,15 @@ fn install<L: Lang>(
 }
 
 /// Make `code` the native code of `p`.
-fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>) {
+fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>, llvm: bool) {
     place(
         p,
         Native {
             _keep: keep,
             entry,
-            log_image_entry: Cell::new(false),
+            log_image_entry: Cell::new(llvm && log_enabled()),
+            #[cfg(feature = "llvm")]
+            llvm,
             trace: rest.trace,
             next_trace: Default::default(),
             osr: rest.osr,

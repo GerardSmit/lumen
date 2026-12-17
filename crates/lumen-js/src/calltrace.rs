@@ -92,13 +92,14 @@ pub(crate) struct CallTrace {
     open: Vec<OpenCall>,
     context: u32,
     dropped: u64,
+    #[cfg(feature = "jit")]
     pub(crate) saved_jit: crate::JitMode,
 }
 
 const UNTRACKED: u32 = u32::MAX - 1;
 
 impl CallTrace {
-    pub(crate) fn new(saved_jit: crate::JitMode) -> CallTrace {
+    pub(crate) fn new(#[cfg(feature = "jit")] saved_jit: crate::JitMode) -> CallTrace {
         CallTrace {
             table: FrameTable::new(),
             nodes: Vec::new(),
@@ -106,6 +107,7 @@ impl CallTrace {
             open: Vec::new(),
             context: 0,
             dropped: 0,
+            #[cfg(feature = "jit")]
             saved_jit,
         }
     }

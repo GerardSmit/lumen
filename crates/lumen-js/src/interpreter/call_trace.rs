@@ -8,12 +8,16 @@ impl Interp {
     /// Start measuring every call of a JS function (see [`crate::calltrace`]). The engine runs
     /// without JIT code until [`Interp::stop_call_trace`]. A trace already running is replaced.
     pub fn start_call_trace(&mut self) {
-        let saved = match self.call_trace.take() {
-            Some(old) => old.saved_jit,
-            None => self.jit_mode,
+        let old = self.call_trace.take();
+        #[cfg(feature = "jit")]
+        let mut trace = {
+            let saved = old.as_ref().map_or(self.jit_mode, |old| old.saved_jit);
+            self.jit_mode = crate::JitMode::Disabled;
+            CallTrace::new(saved)
         };
-        self.jit_mode = crate::JitMode::Disabled;
-        let mut trace = CallTrace::new(saved);
+        drop(old);
+        #[cfg(not(feature = "jit"))]
+        let mut trace = CallTrace::new();
         let now = Instant::now();
         // Calls already running (a trace started from a native) are entered as of now.
         for depth in 1..=self.fn_frames.len() {
@@ -30,13 +34,14 @@ impl Interp {
     /// Stop tracing, drop what was not taken and give the JIT mode back. `false` when no trace
     /// was running.
     pub fn stop_call_trace(&mut self) -> bool {
-        match self.call_trace.take() {
-            Some(trace) => {
-                self.jit_mode = trace.saved_jit;
-                true
-            }
-            None => false,
+        let Some(_trace) = self.call_trace.take() else {
+            return false;
+        };
+        #[cfg(feature = "jit")]
+        {
+            self.jit_mode = _trace.saved_jit;
         }
+        true
     }
 
     pub fn call_trace_running(&self) -> bool {

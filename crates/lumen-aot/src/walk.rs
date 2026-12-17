@@ -7,54 +7,10 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use lumen_js::precompiled::{CompileOptions, CompiledUnit, PrecompileBundle};
+use lumen_js::source::{cjs_export_names, cjs_facade, string_literal};
 use lumen_js::SourceKind;
 
-/// What to precompile. Relative paths resolve against the `base` handed to [`bundle`] (the
-/// invoking crate's `CARGO_MANIFEST_DIR` for the macro).
-#[derive(Clone, Debug, Default)]
-pub struct Spec {
-    pub extra_inputs: Vec<PathBuf>,
-    pub assets: Vec<String>,
-    pub asset_root: Option<PathBuf>,
-    /// Classic scripts, run in this order before the entry module.
-    pub scripts: Vec<PathBuf>,
-    /// The entry ES module (evaluated by `load_precompiled`).
-    pub entry: Option<PathBuf>,
-    /// More ES modules to include (e.g. targets of computed dynamic `import()`s, which the walk
-    /// cannot see). Registered, not evaluated.
-    pub modules: Vec<PathBuf>,
-    /// Follow imports / re-exports, literal `import("…")`s and literal `require("…")`s from
-    /// the entry and `modules` (default on).
-    pub walk: bool,
-    /// Also bundle bare package specifiers (`ws`, `@scope/pkg/sub`) resolved through
-    /// `node_modules` (package.json `exports` / `main`), ES modules and CommonJS alike. Node
-    /// builtins (`node:*`, `fs`, …) are never bundled. Off: bare specifiers are left to the
-    /// host's module loader.
-    pub node_modules: bool,
-    /// Keep the source text of functions and classes (for `Function.prototype.toString`) in
-    /// the files matching any of these globs (`**` = any number of path segments, `*` / `?`
-    /// within one; matched against the path relative to the base directory, at any directory
-    /// boundary — `"puppeteer-core/**"` matches `node_modules/puppeteer-core/lib/x.js`). `**`
-    /// alone keeps every file's function text.
-    pub keep_source: Vec<String>,
-    /// Files never bundled, as globs (same syntax): an import of one is left to the host's
-    /// module loader at run time.
-    pub exclude: Vec<String>,
-    /// The directory module keys are relative to (`aot:/<path from root>`). Default: the
-    /// deepest directory containing every module of the bundle.
-    pub root: Option<PathBuf>,
-    /// Leave out the precompiled bytecode (AST only; functions compile at run time).
-    pub no_bytecode: bool,
-    /// Reject source imports whose target is not explicitly bundled.
-    pub closed_world: bool,
-    /// Disable source-store compression for size/decode comparisons.
-    pub uncompressed_source: bool,
-    /// Write a conservative module reachability report alongside host-tool output.
-    pub trim_modules: bool,
-    /// Store machine code for the shared loop's JIT after every unit's bytecode (see
-    /// `PrecompileBundle::set_shared_native`).
-    pub shared_native: bool,
-}
+pub use crate::spec::Spec;
 
 /// The finished blob and every file read to build it (for rebuild tracking).
 pub struct Bundle {
@@ -77,7 +33,7 @@ fn source_line_col(source: &str, offset: u32) -> (usize, usize) {
     (line, column)
 }
 
-fn read(path: &Path) -> Result<String, String> {
+pub fn read(path: &Path) -> Result<String, String> {
     read_with_types(path).map(|(src, _)| src)
 }
 
@@ -462,113 +418,6 @@ fn resolve_target(t: &Json, star: Option<&str>, mode: Mode) -> Option<String> {
     }
 }
 
-// ---- synthesized sources ----------------------------------------------------------------------
-
-fn js_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn is_ident(s: &str) -> bool {
-    let mut cs = s.chars();
-    matches!(cs.next(), Some(c) if c == '_' || c == '$' || c.is_ascii_alphabetic())
-        && cs.all(|c| c == '_' || c == '$' || c.is_ascii_alphanumeric())
-}
-
-/// Export names a CommonJS source assigns statically (`exports.x =`, `module.exports.x =`,
-/// `Object.defineProperty(exports, "x"`) — a text scan in the spirit of cjs-module-lexer. Over-
-/// approximation is harmless (the name reads `undefined`).
-fn cjs_export_names(src: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    let mut push = |n: &str| {
-        if is_ident(n) && n != "default" && n != "__esModule" && !names.iter().any(|x| x == n) {
-            names.push(n.to_string());
-        }
-    };
-    let b = src.as_bytes();
-    let mut i = 0;
-    while let Some(off) = src[i..].find("exports.") {
-        let at = i + off;
-        let prev = if at == 0 { b' ' } else { b[at - 1] };
-        let preceded_ok = !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'$' | b'.'))
-            || src[..at].ends_with("module.");
-        let start = at + "exports.".len();
-        let end = start
-            + src[start..]
-                .find(|c: char| !(c == '_' || c == '$' || c.is_ascii_alphanumeric()))
-                .unwrap_or(src.len() - start);
-        let rest = src[end..].trim_start();
-        if preceded_ok && rest.starts_with('=') && !rest.starts_with("==") {
-            push(&src[start..end]);
-        }
-        i = end.max(at + 1);
-    }
-    let mut i = 0;
-    while let Some(off) = src[i..].find("defineProperty(exports,") {
-        let start = i + off + "defineProperty(exports,".len();
-        let rest = src[start..].trim_start();
-        if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
-            if let Some(close) = rest[1..].find(q) {
-                push(&rest[1..1 + close]);
-            }
-        }
-        i = start;
-    }
-    names
-}
-
-/// Whether a `.js` file with no package "type" is an ES module by Node's detection: it has
-/// module syntax (a line starting with an `import`/`export` declaration — the cheap pre-check)
-/// and does not parse as a CommonJS body.
-fn is_module_syntax(src: &str) -> bool {
-    let candidate = src.lines().any(|line| {
-        let l = line.trim_start();
-        let after = |kw: &str| l.strip_prefix(kw).and_then(|r| r.chars().next());
-        matches!(
-            after("import"),
-            Some(' ' | '\t' | '{' | '*' | '"' | '\'' | '.')
-        ) || matches!(after("export"), Some(' ' | '\t' | '{' | '*'))
-    });
-    candidate
-        && CompiledUnit::compile_with_options(
-            src,
-            SourceKind::CommonJs,
-            CompileOptions {
-                bytecode: false,
-                keep_source: false,
-            },
-        )
-        .is_err()
-}
-
-/// The ES module an `import` of a CommonJS unit links to: it `require`s the unit (same key,
-/// found through `import.meta.url`) and re-exports it as the default plus each static name.
-fn cjs_facade(names: &[String]) -> String {
-    let mut out =
-        String::from("const __m = globalThis.require(import.meta.url);\nexport default __m;\n");
-    for (i, n) in names.iter().enumerate() {
-        out.push_str(&format!(
-            "const __e{i} = __m == null ? undefined : __m[{}];\nexport {{ __e{i} as {n} }};\n",
-            js_string(n)
-        ));
-    }
-    out
-}
-
 // ---- the walk ---------------------------------------------------------------------------------
 
 /// A unit to build: a file loaded as `kind` (a `Module` of a CommonJS/JSON file is its facade).
@@ -596,6 +445,20 @@ pub fn bundle_with(
     spec: &Spec,
     force_esm: bool,
     mut compile: impl FnMut(&str, SourceKind, CompileOptions, Option<(bool, &lumen_js::JsxOptions)>, Option<&str>) -> Result<CompiledUnit, String>,
+) -> Result<Bundle, String> {
+    bundle_visiting(base, spec, force_esm,
+        |_, src, kind, opts, jsx, ts| compile(src, kind, opts, jsx, ts), |_, _, _| {})
+}
+
+/// Report resolved links from this walk. Consumers that also compile a
+/// standalone program must use these exact paths for module identity,
+/// including TypeScript resolution and the selected package conditions.
+pub fn bundle_visiting(
+    base: &Path,
+    spec: &Spec,
+    force_esm: bool,
+    mut compile: impl FnMut(&Path, &str, SourceKind, CompileOptions, Option<(bool, &lumen_js::JsxOptions)>, Option<&str>) -> Result<CompiledUnit, String>,
+    mut resolved: impl FnMut(&Path, &str, &Path),
 ) -> Result<Bundle, String> {
     if spec.closed_world && !spec.walk {
         return Err("closed-world compilation requires module walking".into());
@@ -627,7 +490,12 @@ pub fn bundle_with(
     let mut required_modules = BTreeSet::new();
     let mut out = PrecompileBundle::new();
     out.set_compress_source(!spec.uncompressed_source);
-    out.set_shared_native(spec.shared_native);
+    if spec.shared_native {
+        #[cfg(not(feature = "jit"))]
+        return Err("native JavaScript images require the lumen-aot jit feature".into());
+        #[cfg(feature = "jit")]
+        out.set_shared_native(true);
+    }
     let mut res = Resolver {
         pkg_cache: HashMap::new(),
         pkg_inputs: Vec::new(),
@@ -637,7 +505,7 @@ pub fn bundle_with(
     for (i, script) in spec.scripts.iter().enumerate() {
         let path = abs(script);
         let (src, typed) = read_with_types(&path)?;
-        let unit = compile(&src, SourceKind::Script, opts(&path), None, typed.as_deref())
+        let unit = compile(&path, &src, SourceKind::Script, opts(&path), None, typed.as_deref())
             .map_err(|e| format!("{}: {e}", path.display()))?;
         if spec.closed_world {
             if unit.computed_dynamic_imports() != 0 && spec.modules.is_empty() {
@@ -731,7 +599,9 @@ pub fn bundle_with(
                 FileKind::Cjs
                     if path.extension().is_some_and(|x| x == "js" || x == "ts")
                         && res.package_type(&path).is_none()
-                        && read(&path).is_ok_and(|s| is_module_syntax(&s)) =>
+                        && read(&path).is_ok_and(|s| {
+                            lumen_js::source::has_module_syntax(&s, path.extension().is_some_and(|x| x == "ts"))
+                        }) =>
                 {
                     FileKind::Esm
                 }
@@ -745,13 +615,28 @@ pub fn bundle_with(
             (SourceKind::Module, FileKind::Cjs | FileKind::Json) => {
                 let src = read(&path).map_err(with_importer)?;
                 let names = if file_kind == FileKind::Cjs {
-                    cjs_export_names(&src)
+                    cjs_export_names(&src, &path, |from, request| {
+                        if !spec.walk {
+                            return None;
+                        }
+                        let target = res.relative(from, request, Mode::Require)?;
+                        if excluded(&target) {
+                            return None;
+                        }
+                        let text = read(&target).ok()?;
+                        // Discovery can consult a re-export hint even when no
+                        // executable dependency survives in the compiled unit.
+                        if !inputs.contains(&target) {
+                            inputs.push(target.clone());
+                        }
+                        Some((target, text))
+                    })
                 } else {
                     Vec::new()
                 };
                 queue.push_back(((path.clone(), SourceKind::CommonJs), importer.clone()));
                 CompiledUnit::compile_with_options(
-                    &cjs_facade(&names),
+                    &cjs_facade(&names, None),
                     SourceKind::Module,
                     CompileOptions {
                         bytecode: !spec.no_bytecode,
@@ -767,7 +652,7 @@ pub fn bundle_with(
             }
             (SourceKind::CommonJs, FileKind::Json) => {
                 let src = read(&path).map_err(with_importer)?;
-                let body = format!("module.exports = JSON.parse({});", js_string(&src));
+                let body = format!("module.exports = JSON.parse({});", string_literal(&src));
                 CompiledUnit::compile_with_options(
                     &body,
                     SourceKind::CommonJs,
@@ -780,7 +665,7 @@ pub fn bundle_with(
             }
             (SourceKind::CommonJs, FileKind::Cjs) => {
                 let (src, typed) = read_with_types(&path).map_err(with_importer)?;
-                compile(&src, SourceKind::CommonJs, opts(&path), None, typed.as_deref())
+                compile(&path, &src, SourceKind::CommonJs, opts(&path), None, typed.as_deref())
                     .map_err(|e| format!("{}: {e}", path.display()))?
             }
             (SourceKind::Module, FileKind::Esm) => {
@@ -792,7 +677,7 @@ pub fn bundle_with(
                 };
                 let jsx = matches!(extension, Some("jsx" | "tsx"))
                     .then_some((extension == Some("tsx"), &jsx_options));
-                compile(&src, SourceKind::Module, opts(&path), jsx, typed.as_deref())
+                compile(&path, &src, SourceKind::Module, opts(&path), jsx, typed.as_deref())
                     .map_err(|e| format!("{}: {e}", path.display()))?
             }
             (SourceKind::Script, _) => unreachable!("scripts are not walked"),
@@ -864,6 +749,7 @@ pub fn bundle_with(
                     Mode::Import => SourceKind::Module,
                     Mode::Require => SourceKind::CommonJs,
                 };
+                resolved(&path, &s, &target);
                 let tnode = (target, tkind);
                 links.push((s, tnode.clone()));
                 queue.push_back((tnode, Some(path.clone())));
@@ -1031,10 +917,10 @@ mod tests {
 
     #[test]
     fn cjs_names() {
-        let n = cjs_export_names(
+        let n = lumen_js::source::scan_cjs_exports(
             "exports.a = 1; module.exports.b = 2; x.exports.c = 3; exports.d == 4;\n\
              Object.defineProperty(exports, \"e\", {}); exports.default = 5;",
         );
-        assert_eq!(n, vec!["a", "b", "e"]);
+        assert_eq!(n.names, ["a", "b", "e"]);
     }
 }

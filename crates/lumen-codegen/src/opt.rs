@@ -1548,6 +1548,7 @@ fn sink_with(func: &mut Function, cfg: &Cfg) {
             data.for_each_arg(|a| uses.swap_remove_first(a, b));
             for &u in &targets {
                 let copy = func.make_inst(data.clone());
+                func.copy_inst_meta(i, copy);
                 let nv = func.results(copy)[0];
                 if uses.ranges.len() <= nv.index() {
                     uses.grow_to(func.values.len());

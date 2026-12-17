@@ -36,6 +36,36 @@ fn run(src: &'static str) -> (String, String) {
 }
 
 #[test]
+fn typed_method_runs_from_a_bytecode_image_without_the_source_loader() {
+    use lumen_gdscript::{bind, compile, host, image, lang};
+    let image = {
+        let mut compiler = Runtime::new();
+        compiler.defer_static_init = true;
+        compiler.loader = Some(Box::new(|p| {
+            (p == "actor.gd").then(|| "func move(x: int, dx: int) -> int:\n\treturn x + dx\n".to_owned())
+        }));
+        bind::enter(&mut compiler);
+        host::install(&mut compiler);
+        compile::load_script(&mut compiler, "actor.gd").unwrap_or_else(|e| panic!("{e}"));
+        image::encode(&compiler, "actor.gd").unwrap()
+    };
+    let mut rt = Runtime::new();
+    bind::enter(&mut rt);
+    host::install(&mut rt);
+    let Value::Class(class) = image::load(&mut rt, &image).unwrap() else { panic!("missing script class") };
+    // SAFETY: deserialization has finished and both class and closure stay rooted.
+    let method = unsafe { lumen_gdscript::class::class_ref(&class) }.methods["move"].func.clone();
+    let Value::Func(handle) = &method else { panic!("missing method") };
+    let ObjKind::Closure(function) = (unsafe { &payload(handle).kind }) else { panic!("missing function") };
+    let proto = &function.cl.proto;
+    assert!(proto.native_requested());
+    assert_eq!(&*proto.param_guards(), &[0, 1 << 2, 1 << 2]);
+    let actor = lang::instantiate(&mut rt, &class, &[]).unwrap();
+    let value = rt.call_method(&actor, "move", &[Value::Int(40), Value::Int(2)]).unwrap();
+    assert!(matches!(value, Value::Int(42)));
+}
+
+#[test]
 fn borrowed_string_addition_matches_constant_folding() {
     let (out, _) = run("\
 func joined(a, b):

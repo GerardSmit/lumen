@@ -1,6 +1,6 @@
 /* Adapt the SDK's O64 calls to the freestanding N32 module. Up to
-   two 32-bit pointer parameters and a 32-bit integer result cross here.
-   Both use a0/a1 and v0. Provide 16-byte alignment, preserve the original
+   three 32-bit pointer parameters and a 32-bit integer result cross here.
+   Both use a0 through a2 and v0. Provide 16-byte alignment, preserve the original
    stack pointer, and cover the additional O64 floating-point saves. The
    clock is a zero-argument leaf which reads the CP0 count register. */
     .text
@@ -41,4 +41,24 @@ n64_\name:
     bridge benchmark
 #ifdef LUMEN_EXTRA_CASES
     bridge test_cases
+#endif
+
+#ifdef LUMEN_SDK_PROBE
+    /* N32 calls this from a soft-float module. Allocate the outgoing
+       O64 argument slots separately so the callback cannot overwrite a
+       saved register or stack parameter in its N32 caller. The callback
+       takes two integer-class arguments and returns a 32-bit count. */
+    .globl n64_sdk_query
+    .ent n64_sdk_query
+n64_sdk_query:
+    addiu $sp, $sp, -48
+    sd $ra, 40($sp)
+    sd $gp, 32($sp)
+    jal lumen_test_measure
+    nop
+    ld $gp, 32($sp)
+    ld $ra, 40($sp)
+    jr $ra
+    addiu $sp, $sp, 48
+    .end n64_sdk_query
 #endif

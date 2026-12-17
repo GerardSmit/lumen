@@ -1,6 +1,10 @@
 //! Eligibility for executing a constructor body in the compiled tiers.
-use super::{Abrupt, Env, Interp};
-use crate::value::{Gc, Value};
+use super::Interp;
+#[cfg(feature = "compiler")]
+use super::{Abrupt, Env};
+use crate::value::Gc;
+#[cfg(feature = "compiler")]
+use crate::value::Value;
 
 impl Interp {
     /// Base-class fields/private members/decorator initializers have already run in
@@ -18,6 +22,7 @@ impl Interp {
     /// wins; any other non-undefined value is a TypeError; otherwise the current `this` binding
     /// found from `env` — a ReferenceError while still uninitialized (no `super()` ran). Both
     /// errors belong to the caller's realm.
+    #[cfg(feature = "compiler")]
     pub(crate) fn derived_construct_result(
         &mut self,
         env: &Env,
@@ -56,7 +61,7 @@ impl Interp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::value::Callable;
     use crate::{bytecode::Tier, Completion, Engine};

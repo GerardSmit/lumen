@@ -10,8 +10,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen-common = { path = "../lumen-common", default-features = false, features = ["hash"] }
-lumen-os = { path = "../lumen-os" }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"] }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["jitmem"] }
 object = { version = "=0.36.7", default-features = false, features = ["write", "elf", "macho", "coff", "std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -23,7 +23,15 @@ iced-x86 = { version = "1", default-features = false, features = ["std", "decode
 wasmprinter = "0.2"
 
 [features]
+default = ["llvm"]
+llvm = []
+# Recognize parallel loop-carried fields before LLVM instruction selection.
+llvm-loop-simd = ["llvm"]
 standalone-object = ["dep:object"]
+
+[[example]]
+name = "console_contract"
+required-features = ["llvm"]
 
 [lints]
 workspace = true

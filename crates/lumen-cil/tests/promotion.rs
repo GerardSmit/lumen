@@ -235,7 +235,7 @@ class P {
             ),
         }
     }
-    for mode in ["off", "traces", "eager"] {
+    for &mode in dotnet::MODES {
         let run = dotnet::run(&dll, Some(mode), Duration::from_secs(30));
         assert_eq!(run.code, 0, "{mode}: {}", run.stderr);
     }
@@ -285,7 +285,7 @@ class P {
     ) else {
         return;
     };
-    for mode in ["off", "traces", "eager"] {
+    for &mode in dotnet::MODES {
         let run = dotnet::run(&dll, Some(mode), Duration::from_secs(30));
         assert_eq!(run.code, 0, "{mode}: {}", run.stderr);
     }
@@ -308,7 +308,7 @@ class P {{
     let Some(dll) = dotnet::build("cil-wide-numeric", &source) else {
         return;
     };
-    for mode in ["off", "traces", "eager"] {
+    for &mode in dotnet::MODES {
         let run = dotnet::run(&dll, Some(mode), Duration::from_secs(30));
         assert_eq!(run.code, 0, "{mode}: {}", run.stderr);
     }
@@ -361,7 +361,7 @@ class P {
     ) else {
         return;
     };
-    for mode in ["off", "traces", "eager"] {
+    for &mode in dotnet::MODES {
         let run = dotnet::run(&dll, Some(mode), Duration::from_secs(30));
         assert_eq!(run.code, 0, "{mode}: {}", run.stderr);
     }

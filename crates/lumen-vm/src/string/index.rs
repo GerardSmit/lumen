@@ -11,8 +11,9 @@
 //! unit is the trailing half of that char's units (a UTF-16 surrogate pair; never for code
 //! points). [`Units`] says how many bytes and units each char takes.
 
-use std::cell::Cell;
-use std::marker::PhantomData;
+use alloc::{boxed::Box, vec::Vec};
+use core::cell::Cell;
+use core::marker::PhantomData;
 
 const STRIDE: usize = 64;
 

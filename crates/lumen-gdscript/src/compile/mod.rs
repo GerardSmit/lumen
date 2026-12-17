@@ -80,13 +80,18 @@ pub struct Loaded {
 
 /// Compile (but do not cache) a script.
 pub fn compile_script(rt: &mut Runtime, path: &str, src: &str) -> Result<Loaded, LoadError> {
+    compile_with_class(rt, path, src).map(|(loaded, _)| loaded)
+}
+
+fn compile_with_class(rt: &mut Runtime, path: &str, src: &str) -> Result<(Loaded, Rc<AstClass>), LoadError> {
     let parsed = parser::parse(src).map_err(|e| LoadError { kind: ErrorKind::Parser, errors: vec![(e.line, e.msg)] })?;
     let mut c = Compiler::new(rt, path, parsed.ignored.clone());
     c.warnings = parsed.warnings.clone();
     if src.lines().all(|l| { let l = l.trim(); l.is_empty() || l.starts_with('#') }) {
         c.warn(1, "EMPTY_FILE", "Empty script file.".into());
     }
-    let class = c.compile_main(Rc::new(parsed.class));
+    let syntax = Rc::new(parsed.class);
+    let class = c.compile_main(syntax.clone());
     if !c.errors.is_empty() {
         let mut errors = std::mem::take(&mut c.errors);
         errors.sort_by_key(|e| e.0);
@@ -96,7 +101,7 @@ pub fn compile_script(rt: &mut Runtime, path: &str, src: &str) -> Result<Loaded,
     let mut warnings = c.finish_warnings();
     warnings.sort_by_key(|w| w.line);
     let class = class.expect("class without errors");
-    Ok(Loaded { class: Value::Class(class), warnings })
+    Ok((Loaded { class: Value::Class(class), warnings }, syntax))
 }
 
 /// Load a script by path through the runtime's loader (cached).
@@ -105,6 +110,11 @@ pub fn load_script(rt: &mut Runtime, path: &str) -> Result<Value, LoadError> {
     if let Some(v) = rt.scripts.get(&key) {
         return Ok(v.clone());
     }
+    load_uncached(rt, key).map(|(value, _)| value)
+}
+
+/// A fresh compilation can inspect the exact class that produced its methods.
+pub(crate) fn load_uncached(rt: &mut Runtime, key: Rc<str>) -> Result<(Value, Rc<AstClass>), LoadError> {
     if rt.loading.contains(&key) {
         return Err(LoadError { kind: ErrorKind::Analyzer, errors: vec![(1, format!("Cyclic reference to \"{key}\"."))] });
     }
@@ -115,14 +125,14 @@ pub fn load_script(rt: &mut Runtime, path: &str) -> Result<Value, LoadError> {
         }
     };
     rt.loading.push(key.clone());
-    let r = compile_script(rt, &key, &src);
+    let r = compile_with_class(rt, &key, &src);
     rt.loading.retain(|p| *p != key);
-    let loaded = r?;
+    let (loaded, syntax) = r?;
     rt.scripts.insert(key, loaded.class.clone());
     if !rt.defer_static_init {
         run_static_init(rt, &loaded.class);
     }
-    Ok(loaded.class)
+    Ok((loaded.class, syntax))
 }
 
 /// `res://a/b.gd` and `a/b.gd` name the same script.

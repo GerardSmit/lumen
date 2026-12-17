@@ -108,35 +108,8 @@ impl crate::Engine {
 /// profile publishes no bytecode fingerprint; native compatibility uses the
 /// helper, frame, code, and built-in module table identity.
 pub fn host() -> TargetSpec {
-    let (arch, abi, pointer_width) = if cfg!(target_arch = "aarch64") {
-        (
-            Arch::Aarch64,
-            if cfg!(target_vendor = "apple") {
-                Abi::Apple64
-            } else if cfg!(target_os = "windows") {
-                Abi::Win64
-            } else {
-                Abi::Aapcs64
-            },
-            64,
-        )
-    } else if cfg!(target_arch = "x86_64") {
-        (
-            Arch::X86_64,
-            if cfg!(target_os = "windows") {
-                Abi::Win64
-            } else {
-                Abi::SysV64
-            },
-            64,
-        )
-    } else if cfg!(target_arch = "wasm32") {
-        (Arch::Wasm32, Abi::Wasm, 32)
-    } else if cfg!(target_arch = "arm") {
-        (Arch::Arm32, Abi::Aapcs32, 32)
-    } else {
-        panic!("AOT target description is unsupported on this architecture")
-    };
+    let (arch, abi, pointer_width) = lumen_common::target::host_layout()
+        .expect("AOT target description is unsupported on this architecture");
     TargetSpec {
         lumen_version: lumen_common::aot::version_bytes(crate::precompiled::LUMEN_VERSION),
         bytecode_fp: if cfg!(feature = "compiler") {
@@ -148,7 +121,7 @@ pub fn host() -> TargetSpec {
         arch,
         abi,
         pointer_width,
-        page_size: lumen_os::jitmem::host_page_size(),
+        page_size: lumen_os::sysinfo::host_page_size(),
         // Compilerless images use the portable baseline so prebuilt bundles share one
         // reproducible ABI identity.
         features: if cfg!(feature = "compiler") {

@@ -144,6 +144,7 @@ impl RuntimeSession {
     pub fn new(host: JsValue, options: JsValue) -> RuntimeSession {
         browser::set_host(host);
         lumen_host::time::install_engine_clock();
+        #[cfg(feature = "jit")]
         lumen_vm::wasm_host::install();
         let cwd = get(&options, "cwd")
             .as_string()

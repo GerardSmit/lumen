@@ -12,6 +12,7 @@ use lumen_js::embed::{JsHost, OpResult, SharedBufferHandle, WeakValue};
 use lumen_bind::Methods;
 use lumen_host::{Ctx, OpError, Value};
 
+use crate::define_data;
 use crate::wasm;
 use crate::wasm::exec::{FuncImport, Host, Imports, MemEntity, Store, Val};
 use crate::wasm::parse::{Module as Parsed, ValType};
@@ -59,12 +60,12 @@ struct MemBuf {
 }
 
 fn view(ctx: &mut Ctx, m: &MemEntity) -> Value {
-    // SAFETY: the view is kept alive by the region's owner and never outlives its length:
-    // memories only grow, and a grown memory gets a new view.
+    // SAFETY: the view retains its exact backing allocation. Growing replaces
+    // the view, and its old owner stays alive until detachment.
     unsafe { ctx.make_array_buffer_external(m.bytes.base(), m.bytes.len(), m.bytes.owner()) }
 }
 
-/// Replace the buffers of memories whose length changed (after wasm ran or grew them).
+/// Replace the buffers of memories whose generation changed, including grow(0).
 fn refresh(ctx: &mut Ctx, mems: &[MemEntity]) {
     let bufs = ctx
         .host_mut::<WasmStore>()
@@ -322,27 +323,6 @@ const SHARED_MEMORY_LIMIT: f64 = 256.0 * 1024.0 * 1024.0;
 
 fn thrown(value: Value) -> OpError {
     OpError::thrown(value)
-}
-
-pub(crate) fn define_data(
-    ctx: &mut Ctx,
-    target: &Value,
-    key: &str,
-    value: Value,
-    writable: bool,
-    enumerable: bool,
-    configurable: bool,
-) -> Result<(), Value> {
-    let descriptor = ctx.new_object_with_proto(&Value::Null);
-    for (name, value) in [
-        ("value", value),
-        ("writable", Value::Bool(writable)),
-        ("enumerable", Value::Bool(enumerable)),
-        ("configurable", Value::Bool(configurable)),
-    ] {
-        ctx.member_set(&descriptor, name, value)?;
-    }
-    ctx.define_property_value(target, Value::str(key), &descriptor)
 }
 
 /// A new instance of the error class `T` whose own `message` is `message` (omitted when empty,
@@ -739,13 +719,33 @@ fn new_global(ctx: &mut Ctx, descriptor: &Value, value: &Value) -> OpResult<usiz
     Ok(ws.store.alloc_global(val, mutable))
 }
 
+/// A callback can request the *first* view of an imported memory, or grow it,
+/// while the store is out of OpState. Both operations use the same live slice.
+/// The operation may update the buffer cache and must not invoke guest code.
+fn with_memories<T>(
+    ctx: &mut Ctx,
+    addr: usize,
+    op: impl FnOnce(&mut Ctx, &mut [MemEntity]) -> OpResult<T>,
+) -> OpResult<T> {
+    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let active = ws.active_mems;
+    if !active.is_null() && addr >= ws.store.memories.len() {
+        // SAFETY: CtxHost::call_host sets active_mems only during the JS
+        // callback. The suspended interpreter borrows no memory until it returns.
+        return op(ctx, unsafe { &mut *active });
+    }
+    let mut store = std::mem::take(&mut ws.store);
+    let result = op(ctx, &mut store.memories);
+    ctx.host_mut::<WasmStore>().expect("wasm store").store = store;
+    result
+}
+
 fn memory_buffer(ctx: &mut Ctx, addr: usize) -> OpResult<Value> {
     let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
     if let Some(b) = ws.bufs.iter().find(|b| b.addr == addr) {
         return Ok(b.buf.clone());
     }
-    let store = std::mem::take(&mut ws.store);
-    let r = match store.memories.get(addr) {
+    with_memories(ctx, addr, |ctx, mems| match mems.get(addr) {
         Some(m) => {
             let (buf, shared) = if let Some(handle) = m
                 .bytes
@@ -766,9 +766,7 @@ fn memory_buffer(ctx: &mut Ctx, addr: usize) -> OpResult<Value> {
             Ok(buf)
         }
         None => Err(OpError::error("wasm: bad memory address")),
-    };
-    ctx.host_mut::<WasmStore>().expect("wasm store").store = store;
-    r
+    })
 }
 
 /// The previous page count, or `-1` when the memory cannot grow by `delta` pages. Works from
@@ -780,35 +778,16 @@ fn memory_grow(ctx: &mut Ctx, addr: usize, delta: f64) -> OpResult<f64> {
     } else {
         -1
     };
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
-    let active = ws.active_mems;
-    // SAFETY: `active_mems` is set only while an import runs, and points at the running
-    // store's memories, which no one else borrows until the import returns.
-    let mems: &mut [MemEntity] = if active.is_null() || ws.store.memories.len() > addr {
-        &mut ws.store.memories
-    } else {
-        unsafe { &mut *active }
-    };
-    let Some(m) = mems.get_mut(addr) else {
-        return Err(OpError::error("wasm: bad memory address"));
-    };
-    let r = m.grow(delta);
-    let mems: &[MemEntity] = if active.is_null() {
-        &[]
-    } else {
-        unsafe { &*active }
-    };
-    let store = std::mem::take(&mut ctx.host_mut::<WasmStore>().expect("wasm store").store);
-    refresh(
-        ctx,
-        if mems.is_empty() {
-            &store.memories
-        } else {
-            mems
-        },
-    );
-    ctx.host_mut::<WasmStore>().expect("wasm store").store = store;
-    Ok(r as f64)
+    with_memories(ctx, addr, |ctx, mems| {
+        let Some(m) = mems.get_mut(addr) else {
+            return Err(OpError::error("wasm: bad memory address"));
+        };
+        let r = m.grow(delta);
+        if r >= 0 {
+            refresh(ctx, mems);
+        }
+        Ok(r as f64)
+    })
 }
 
 fn table_get(ctx: &mut Ctx, addr: usize, index: f64) -> OpResult<Value> {

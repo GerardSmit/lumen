@@ -11,7 +11,7 @@ use lumen_vm::bytecode::{Closure, DEFAULT_MAX_DEPTH};
 
 use crate::heap::{alloc, MethodFn, NativeFn, ObjData, NO_TYPE};
 use crate::metadata::{AsmId, Universe};
-use crate::types::{InitState, MethodDesc, MethodId, MethodImpl, TypeId, TypeSystem};
+use crate::types::{MethodDesc, MethodId, MethodImpl, TypeId, TypeSystem};
 use crate::value::Value;
 
 /// A method the embedding host implements.
@@ -117,6 +117,8 @@ pub struct Runtime {
     pub(crate) image: crate::image::State,
     pub(crate) threads: crate::corelib::natives::threading::Threads,
     pub(crate) finalizers: crate::finalizers::Finalizers,
+    pub(crate) assemblies: crate::corelib::natives::assembly::Assemblies,
+    pub(crate) globalization: crate::corelib::bootstrap::Globalization,
     interrupt: Option<lumen_common::limits::InterruptHandle>,
     /// The arguments `Main(string[] args)` receives.
     pub args: Vec<String>,
@@ -150,6 +152,8 @@ impl Runtime {
             image: Default::default(),
             threads: Default::default(),
             finalizers: Default::default(),
+            assemblies: Default::default(),
+            globalization: Default::default(),
             interrupt: None,
             args: Vec::new(),
         }
@@ -178,7 +182,7 @@ impl Runtime {
     /// The safepoint poll.
     #[inline]
     pub fn poll_interrupt(&mut self) -> Result<(), Value> {
-        if self.interrupted() {
+        if self.interrupted() || self.eh.worker_failure.is_some() {
             return Err(self.exc(RtExc::Interrupted));
         }
         Ok(())
@@ -277,6 +281,11 @@ impl Runtime {
 
     fn new_method_value(&mut self, m: MethodId) -> Value {
         match self.ts.method(m).imp {
+            // Some CoreLib versions expose the object-header slow path
+            // as an internal call, others as IL. Both use monitor_thunk.
+            MethodImpl::Internal if self.is_monitor_method(m) => {
+                Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn::new(m, false))))
+            }
             MethodImpl::Internal => match crate::pinvoke::method_value(self, m).or_else(|| self.internal_value(m)) {
                 Some(v) => v,
                 None => {
@@ -358,10 +367,18 @@ impl Runtime {
         Some(v)
     }
 
-    pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId, body: bool) -> Result<Closure<Runtime>, Value> {
+    /// Strict static methods and constructors cannot publish a callable
+    /// body until the declaring type has published its statics. In
+    /// particular, recursive calls from a .cctor get private closures.
+    pub(crate) fn method_initializer(&self, m: MethodId) -> Option<TypeId> {
         let md = self.ts.method(m);
         let owner = md.owner;
-        if (md.is_static() || md.is_ctor()) && !self.ts.initialises_lazily(owner) {
+        ((md.is_static() || md.is_ctor()) && !self.ts.initialises_lazily(owner)
+            && self.ts.ty(owner).init.get() != crate::types::InitState::Done).then_some(owner)
+    }
+
+    pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId, body: bool) -> Result<Closure<Runtime>, Value> {
+        if let Some(owner) = self.method_initializer(m) {
             self.ensure_class_init(th, owner)?;
         }
         let built = if !body && crate::async_rt::is_async(self, m) {
@@ -381,11 +398,8 @@ impl Runtime {
                 if std::env::var_os("LUMEN_CIL_TRACE_ERRORS").is_some() {
                     eprintln!("cannot run {name}: {e}");
                 }
-                if let Some(message) = e.strip_prefix("System.TypeLoadException: ") {
-                    return Err(self.exc(RtExc::Other {
-                        type_name: "System.TypeLoadException".into(),
-                        message: message.into(),
-                    }));
+                if let Some(exc) = crate::translate::managed_error(&e) {
+                    return Err(self.exc(exc));
                 }
                 Err(self.exc(RtExc::InvalidProgram(format!("cannot run {name}: {e}"))))
             }
@@ -394,41 +408,42 @@ impl Runtime {
 
     // ---- class initialisation -----------------------------------------------------------------
 
-    /// Run `t`'s `.cctor` when it is pending. A type whose initialiser is already running (on this
-    /// thread) is used as it stands, as the CLI specifies for re-entrant accesses.
+    /// Synchronous access from the main thread or a native callback.
+    /// Managed workers can also park and retry the triggering instruction.
     pub fn ensure_class_init(&mut self, th: &mut VmThread, t: TypeId) -> Result<(), Value> {
-        let ty = self.ts.ty(t);
-        match ty.init.get() {
-            InitState::Pending => {}
-            InitState::Failed => {
-                if let Some(e) = self.eh.failed_init.get(&t) {
-                    return Err(e.clone());
-                }
-                let name = ty.name.to_string();
-                return Err(self.exc(RtExc::TypeInitialization(name)));
-            }
-            _ => return Ok(()),
-        }
-        let Some(cctor) = ty.cctor else {
-            ty.init.set(InitState::Done);
+        if self.ts.ty(t).init.get() == crate::types::InitState::Done {
             return Ok(());
-        };
-        ty.init.set(InitState::Running);
-        let f = self.method_value(cctor);
-        match lumen_vm::bytecode::call1(self, th, f, &[]) {
-            Ok(_) => {
-                self.ts.ty(t).init.set(InitState::Done);
+        }
+        self.run_class_initializer(th, t)
+    }
+
+    /// A shared guard carries status only. Root the guest exception in
+    /// the runtime so every waiter observes the original initialization error.
+    pub(crate) fn finish_class_init(
+        &mut self, t: TypeId, status: Result<lumen_vm::init::Access, u32>, thrown: Option<Value>,
+    ) -> Result<(), Value> {
+        use lumen_vm::init::Access;
+        match status {
+            Ok(Access::Partial) => Ok(()),
+            Ok(Access::Ready) => {
+                self.ts.release_initializer(t, false);
                 Ok(())
             }
-            // A stop no handler sees (an interrupt, a stack overflow) leaves the type to a later run.
-            Err(e) if !crate::exceptions::catchable(&e) => {
-                self.ts.ty(t).init.set(InitState::Pending);
-                Err(e)
-            }
-            Err(e) => {
-                self.ts.ty(t).init.set(InitState::Failed);
-                Err(self.type_init_failure(t, e))
-            }
+            Err(_) => match thrown {
+                // Interrupts and VM stack stops do not poison a CLI type.
+                Some(e) if !crate::exceptions::catchable(&e) => {
+                    self.ts.release_initializer(t, true);
+                    Err(e)
+                }
+                Some(e) => Err(self.type_init_failure(t, e)),
+                None => match self.eh.failed_init.get(&t) {
+                    Some(e) => Err(e.clone()),
+                    None => {
+                        let name = self.ts.ty(t).name.to_string();
+                        Err(self.exc(RtExc::TypeInitialization(name)))
+                    }
+                },
+            },
         }
     }
 
@@ -436,15 +451,35 @@ impl Runtime {
 
     /// Compile IL bodies in the application assembly without invoking Main, module
     /// initializers or class constructors. Open generics need a runtime instantiation.
+    #[cfg(feature = "llvm")]
     pub fn compile_llvm(&mut self, path: &Path, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
+        let id = self.load_llvm_input(path)?;
+        self.compile_llvm_input(id, compiler)
+    }
+
+    #[cfg(feature = "llvm")]
+    fn load_llvm_input(&mut self, path: &Path) -> Result<AsmId, String> {
         self.ts.universe.configure_for(path);
-        let id = self.ts.universe.load_file(path)?;
+        self.ts.universe.load_file(path)
+    }
+
+    #[cfg(feature = "llvm")]
+    fn compile_llvm_input(&mut self, id: AsmId, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
         let assembly = self.ts.universe.get(id).clone();
         for rid in 1..=assembly.method_count() {
-            if assembly.method_def(rid)?.rva == 0 {
+            if assembly.method_def(rid)?.rva == 0 && !crate::translate::accessor_candidate(&mut self.ts, id, rid) {
                 continue;
             }
-            let body = self.ts.method_from_def(id, rid).and_then(|method| {
+            let method = self.ts.method_from_def(id, rid);
+            if let Ok(method) = &method {
+                let md = self.ts.method(*method);
+                if compiler.standalone()
+                    && !compiler.wants_function(&format!("{}::{}", self.ts.ty(md.owner).name, md.name))
+                {
+                    continue;
+                }
+            }
+            let body = method.and_then(|method| {
                 let md = self.ts.method(method);
                 if md.sig().generic_arity != 0 || self.ts.ty(md.owner).generic_params != 0 {
                     return Err("open generic method".into());
@@ -453,6 +488,9 @@ impl Runtime {
                     return Err("instance method requires a receiver".into());
                 }
                 let guards = crate::jit::llvm_guards(md.sig());
+                if compiler.standalone() {
+                    crate::llvm::eligible_export(self, method, compiler)?;
+                }
                 let p = crate::translate::translate(self, method)?;
                 if !p.vararg && !crate::async_rt::is_async(self, method) {
                     p.set_param_guards(guards);
@@ -503,7 +541,8 @@ impl Runtime {
                         }
                     })?;
                 }
-                Ok(p) => compiler.add(self, &p)?,
+                Ok(p) if compiler.standalone() => crate::llvm::export(self, compiler, p)?,
+                Ok(p) => compiler.add_hosted(self, &p)?,
                 Err(e) => compiler.skipped.push((assembly.method_name(rid).to_owned(), e)),
             }
         }
@@ -520,14 +559,8 @@ impl Runtime {
                 return 1;
             }
         };
-        if crate::corelib::bootstrap::wanted() {
-            if let Err(msg) = crate::corelib::bootstrap::startup(self, path) {
-                self.flush();
-                self.err(&format!("Unhandled exception during runtime startup. {msg}\n"));
-                return 134;
-            }
-        }
-        match self.run_entry(id) {
+        let app = crate::corelib::bootstrap::wanted().then_some(path);
+        match self.run_main(id, app) {
             Ok(code) => code,
             Err(_) if self.interrupted() => {
                 self.flush();
@@ -551,13 +584,21 @@ impl Runtime {
         }
     }
 
+    /// Execute a preloaded assembly without installing host properties.
     pub fn run_entry(&mut self, asm: AsmId) -> Result<i32, String> {
+        self.run_main(asm, None)
+    }
+
+    fn run_main(&mut self, asm: AsmId, app: Option<&Path>) -> Result<i32, String> {
+        crate::corelib::bootstrap::prepare_main(self, app)
+            .map_err(|msg| format!("Unhandled exception during runtime startup. {msg}"))?;
         let a = self.ts.universe.get(asm).clone();
         let token = a.entry_point().ok_or("lumen-cil: the assembly has no entry point")?;
         if token.table() != Some(cildec::TableId::MethodDef) {
             return Err("lumen-cil: unsupported entry point".into());
         }
         let m = self.ts.method_from_def(asm, token.rid())?;
+        self.assemblies.entry = Some(asm);
         let f = self.method_value(m);
         let takes_args = !self.ts.method(m).sig().params.is_empty();
         let returns = self.ts.method(m).sig().returns_value();
@@ -573,7 +614,17 @@ impl Runtime {
         let th = self.th;
         // SAFETY: the main thread outlives the call and nothing else holds a reference to it.
         let r = lumen_vm::bytecode::call1(self, unsafe { &mut *th }, f, &args);
+        let r = r.and_then(|v| {
+            self.poll_interrupt()?;
+            self.finish_foreground_threads()?;
+            crate::corelib::natives::assembly::on_process_exit(self)?;
+            Ok(v)
+        });
         self.flush();
+        let r = match self.eh.worker_failure.take() {
+            Some(e) => Err(e),
+            None => r,
+        };
         match r {
             Ok(v) => Ok(if returns { v.as_i4().unwrap_or(0) } else { crate::corelib::exit_code() }),
             Err(_) if self.interrupted() => Err(RtExc::Interrupted.message()),
@@ -606,7 +657,30 @@ fn incomplete_utf8_tail(b: &[u8]) -> usize {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        self.release_frame_stacks();
         // SAFETY: the main thread was boxed by `new` and is not running.
         unsafe { drop(Box::from_raw(self.main_th)) };
+    }
+}
+
+/// A single assembly and its resolution scope for a multi-export compilation.
+/// Separate inputs can have the same assembly name. Keep each with its own
+/// universe so name-based binding cannot substitute one assembly for another.
+#[cfg(feature = "llvm")]
+pub struct LlvmAssembly {
+    runtime: Runtime,
+    id: AsmId,
+}
+
+#[cfg(feature = "llvm")]
+impl LlvmAssembly {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let mut runtime = Runtime::new(Universe::new());
+        let id = runtime.load_llvm_input(path)?;
+        Ok(Self { runtime, id })
+    }
+
+    pub fn compile(&mut self, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
+        self.runtime.compile_llvm_input(self.id, compiler)
     }
 }

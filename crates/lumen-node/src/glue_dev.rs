@@ -14,15 +14,7 @@ pub fn source() -> Option<&'static str> {
         let path = dir.join(name);
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     };
-    let feature_on = |f: &str| match f {
-        "HTTP2" => cfg!(feature = "http2"),
-        "CLUSTER" => cfg!(feature = "cluster"),
-        "DGRAM" => cfg!(feature = "dgram"),
-        "WASI" => cfg!(feature = "wasi"),
-        "BUN" => cfg!(feature = "bun"),
-        other => panic!("glue feature {other} has no cfg mapping in glue_dev.rs"),
-    };
     let mem_marks = std::env::var_os("LUMEN_GLUE_MEM_MARKS").is_some();
-    let glue = glue::assemble(MANIFEST, read, feature_on, mem_marks);
+    let glue = glue::assemble(MANIFEST, read, mem_marks);
     Some(Box::leak(glue.into_boxed_str()))
 }

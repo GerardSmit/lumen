@@ -23,7 +23,8 @@ static void init(void) {
     PutDispEnv(&display);
     PutDrawEnv(&draw);
     FntLoad(960, 256);
-    stream = FntOpen(16, 20, 288, 200, 0, 420);
+    /* Leave room for four optional measurement lines below the grid. */
+    stream = FntOpen(16, 20, 288, 200, 0, 512);
     TIMER_CTRL(1) = 0x0100; /* Counter 1 counts horizontal blanks. */
 }
 
@@ -75,6 +76,7 @@ static void show(void) { console_render(); }
 #else
 #define LUMEN_N64
 #endif
+#define LUMEN_TEST_HALT() show()
 #include "test_report.h"
 #endif
 

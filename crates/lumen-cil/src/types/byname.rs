@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use cildec::{TableId, Token};
+
 use super::{FieldId, MethodId, TypeId, TypeSystem};
 
 impl TypeSystem {
@@ -42,36 +44,43 @@ impl TypeSystem {
         None
     }
 
-    /// Whether type `t` (or its generic definition) carries a custom attribute whose type is
-    /// named `attribute` (`System.FlagsAttribute`).
-    pub fn type_has_attribute(&self, t: TypeId, attribute: &str) -> bool {
-        let Some(def) = self.ty(t).generic_def.map_or(self.ty(t).def, |d| self.ty(d).def) else { return false };
-        let asm = self.universe.get(def.asm);
-        asm.attribute_constructors(cildec::Token::new(cildec::TableId::TypeDef, def.rid)).into_iter().any(|ctor| {
-            if ctor.table() != Some(cildec::TableId::MemberRef) {
-                return false;
-            }
-            asm.member_ref(ctor.rid()).ok().and_then(|info| self.token_type_name(def.asm, info.parent)).is_some_and(|n| n == attribute)
+    fn type_definition(&self, t: TypeId) -> Option<crate::metadata::DefRef> {
+        self.ty(self.ty(t).generic_def.unwrap_or(t)).def
+    }
+
+    pub(crate) fn has_attribute(&self, asm: crate::metadata::AsmId, token: Token, attribute: &str) -> bool {
+        let assembly = self.universe.get(asm);
+        assembly.attribute_constructors(token).into_iter().any(|ctor| {
+            assembly.attribute_type(ctor).and_then(|ty| self.token_type_name(asm, ty)).as_deref() == Some(attribute)
         })
     }
 
-    /// Whether field `f` carries a custom attribute whose type is named `attribute`.
+    #[cfg(feature = "interop")]
+    pub(crate) fn type_attribute_blob(&self, t: TypeId, attribute: &str) -> Option<Vec<u8>> {
+        let def = self.type_definition(t)?;
+        let assembly = self.universe.get(def.asm);
+        assembly.attribute_blobs(Token::new(TableId::TypeDef, def.rid)).into_iter().find_map(|(ctor, blob)| {
+            let ty = assembly.attribute_type(ctor)?;
+            (self.token_type_name(def.asm, ty)?.as_str() == attribute).then_some(blob)
+        })
+    }
+
+    /// External and locally declared attributes can use MemberRef and
+    /// MethodDef constructors respectively. Both identify the same way.
+    pub fn type_has_attribute(&self, t: TypeId, attribute: &str) -> bool {
+        self.type_definition(t).is_some_and(|def| {
+            self.has_attribute(def.asm, Token::new(TableId::TypeDef, def.rid), attribute)
+        })
+    }
+
     pub fn field_has_attribute(&self, f: FieldId, attribute: &str) -> bool {
         let fd = self.field(f);
-        let asm = self.universe.get(fd.asm);
-        asm.attribute_types(cildec::Token::new(cildec::TableId::Field, fd.rid)).into_iter().any(|t| self.token_type_name(fd.asm, t).is_some_and(|n| n == attribute))
+        self.has_attribute(fd.asm, Token::new(TableId::Field, fd.rid), attribute)
     }
 
-    /// Whether method `m` carries a custom attribute whose type is named `attribute`.
     pub fn method_has_attribute(&self, m: MethodId, attribute: &str) -> bool {
         let md = self.method(m);
-        let asm = self.universe.get(md.asm);
-        asm.attribute_constructors(cildec::Token::new(cildec::TableId::MethodDef, md.rid)).into_iter().any(|ctor| {
-            if ctor.table() != Some(cildec::TableId::MemberRef) {
-                return false;
-            }
-            asm.member_ref(ctor.rid()).ok().and_then(|info| self.token_type_name(md.asm, info.parent)).is_some_and(|n| n == attribute)
-        })
+        self.has_attribute(md.asm, Token::new(TableId::MethodDef, md.rid), attribute)
     }
 
     /// A method of `ty` or its bases named `name` taking `params` parameters (`this` excluded).

@@ -255,6 +255,8 @@ impl<H: ?Sized, V: Default, F: Body<H, V>> Resumable<H, V> for Coroutine<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "hosted"))]
+    use std::{format, string::String, vec::Vec};
 
     /// A toy generator body: yields `count` times; parked values arrive on `stack`.
     #[derive(Default)]

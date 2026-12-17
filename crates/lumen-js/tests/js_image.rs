@@ -1,6 +1,5 @@
 //! JS AOT blobs on the shared loop: the prototype images stored with each chunk, and the machine
 //! code stored after a unit's bytecode, run the program the source runs.
-#![cfg(feature = "compiler")]
 
 use lumen_js::precompiled::{PrecompileBundle, SourceKind};
 use lumen_js::{Completion, Engine, Precompiled};
@@ -16,13 +15,17 @@ const t = [1, 2, 3].map(v => `v${v}`).join(',');
 globalThis.out = [fib(18), sum(5000), total, new P(4).double, 2n ** 70n, -5n, t, /a(b+)/.exec('xabbby')[1], 0.1 + 0.2, 'é'.length].join('|');
 "#;
 
+#[cfg(feature = "jit")]
 fn supports_native() -> bool {
-    cfg!(feature = "jit") && lumen_vm::bytecode::jit::aot::host_target([0; 16], 0).is_some()
+    lumen_vm::bytecode::jit::aot::host_target([0; 16], 0).is_some()
 }
 
 fn blob(source: &str, native: bool) -> Vec<u8> {
     let mut bundle = PrecompileBundle::new();
+    #[cfg(feature = "jit")]
     bundle.set_shared_native(native);
+    #[cfg(not(feature = "jit"))]
+    assert!(!native);
     bundle.add("app.js", source, SourceKind::Script).unwrap();
     bundle.finish()
 }
@@ -53,25 +56,30 @@ fn images_run_like_their_source() {
     assert!(want.starts_with("2584|"), "{want}");
 
     let plain = blob(SOURCE, false);
-    let native = blob(SOURCE, true);
-    if supports_native() {
-        assert!(native.len() > plain.len(), "the native image is stored with the bytecode");
-    } else {
-        assert_eq!(native, plain);
-    }
-    assert_eq!(Precompiled::from_bytes(plain.clone().into()).shared_native_units().unwrap(), 0);
-    assert_eq!(Precompiled::from_bytes(native.clone().into()).shared_native_units().unwrap(), usize::from(supports_native()));
     Precompiled::from_bytes(plain.clone().into()).validate().unwrap();
-    Precompiled::from_bytes(native.clone().into()).validate().unwrap();
-
     assert_eq!(run_blob(&plain), want, "bytecode with prototype images");
-    assert_eq!(run_blob(&native), want, "native request");
+    #[cfg(feature = "jit")]
+    {
+        let native = blob(SOURCE, true);
+        if supports_native() {
+            assert!(native.len() > plain.len(), "the native image is stored with the bytecode");
+        } else {
+            assert_eq!(native, plain);
+        }
+        let plain_image = Precompiled::from_bytes(plain.into());
+        let image = Precompiled::from_bytes(native.clone().into());
+        assert_eq!(plain_image.shared_native_units().unwrap(), 0);
+        assert_eq!(image.shared_native_units().unwrap(), usize::from(supports_native()));
+        image.validate().unwrap();
+        assert_eq!(run_blob(&native), want, "native request");
+    }
 }
 
 fn check_image(source: &str, expected: &str) {
-    let bytes = blob(source, true);
+    let bytes = blob(source, cfg!(feature = "jit"));
     let image = Precompiled::from_bytes(bytes.clone().into());
     image.validate().unwrap();
+    #[cfg(feature = "jit")]
     assert_eq!(image.shared_native_units().unwrap(), usize::from(supports_native()));
     assert_eq!(run_blob(&bytes), expected);
 }

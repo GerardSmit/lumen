@@ -4,6 +4,8 @@
 
 #[path = "support/dotnet.rs"]
 mod dotnet;
+#[path = "support/il.rs"]
+mod il;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -94,7 +96,8 @@ fn fault_clause_runs_only_when_an_exception_unwinds() {
     let Some(dll) = build(FAULT) else { return };
     // Roslyn emits no `fault` blocks: turn the two `finally` clauses of the image (small-format
     // clause tables, flags 2) into `fault` clauses (flags 4).
-    let mut bytes = std::fs::read(&dll).expect("read app.dll");
+    let mut patch = il::Fixture::new(&dll);
+    let bytes = &mut patch.image;
     let mut patched = 0;
     for i in 0..bytes.len().saturating_sub(6) {
         if bytes[i..i + 6] == [0x01, 0x10, 0, 0, 0x02, 0] {
@@ -103,10 +106,8 @@ fn fault_clause_runs_only_when_an_exception_unwinds() {
         }
     }
     assert_eq!(patched, 2);
-    let dir = dll.parent().expect("out dir");
-    let faulty = dir.join("fault.dll");
-    std::fs::write(&faulty, bytes).expect("write fault.dll");
-    std::fs::copy(dir.join("app.runtimeconfig.json"), dir.join("fault.runtimeconfig.json")).expect("runtimeconfig");
+    let faulty = patch.save("fault");
+    dotnet::assert_reference(&faulty);
     let r = run(&faulty);
     assert_eq!((r.code, r.stdout.as_str()), (0, "2\n20\n3\n"), "{}", r.stderr);
 }
@@ -159,4 +160,124 @@ fn debugger_sees_each_throw_once_with_its_uncaught_state() {
     let nre = "System.NullReferenceException: Object reference not set to an instance of an object.".to_string();
     let got = events.lock().unwrap().clone();
     assert_eq!(got, vec![(div.clone(), false), (div.clone(), false), (nre, false), (div.clone(), false), (div.clone(), false), (div, true)]);
+}
+
+#[test]
+fn normal_finally_edges_stay_distinct_from_the_first_exception_handler() {
+    use lumen_cil::{extops, translate::translate};
+    let Some(dll) = build(r#"
+using System;
+using System.Runtime.CompilerServices;
+class Flow {
+    static int log;
+    static readonly object signal = new Exception("signal");
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Single(int n) {
+        try {
+            if (n < 0) throw (Exception)signal;
+            return n * 2;
+        }
+        finally { log = log * 10 + 1; }
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Pair(int n) {
+        int result;
+        try {
+            result = Single(n);
+            if (n == 0) goto Zero;
+        }
+        finally {
+            log = log * 10 + 2;
+            if (n == -2) throw new InvalidOperationException();
+        }
+        return result + 3;
+    Zero:
+        return result - 2;
+    }
+    static int Many(int n) {
+        try {
+            if (n == 1) goto One;
+            if (n == 2) goto Two;
+        }
+        finally { log = log * 10 + 3; }
+        return 17;
+    One: return 23;
+    Two: return 31;
+    }
+    static int Shared(int n) {
+        try {
+            if (n == 0) return 7;
+            if (n == 1) return 11;
+            if (n == 2) return 13;
+            return n;
+        }
+        finally { log = log * 10 + 4; }
+    }
+    static int Wide(int n) {
+        try {
+            if (n == 0) goto A;
+            if (n == 1) goto B;
+            if (n == 2) goto C;
+            if (n == 3) goto D;
+        }
+        finally { log = log * 10 + 5; }
+        return 14;
+    A: return 10;
+    B: return 11;
+    C: return 12;
+    D: return 13;
+    }
+    static int Nested(int n) {
+    Retry:
+        if (n < 0) return 0;
+        try {
+            try {
+                if (n == 0) { n += 2; goto Retry; }
+                if (n == 1) return 11;
+                if (n == 2) return 12;
+                return 13;
+            } finally { log = log * 10 + 6; }
+        } finally { log = log * 10 + 7; }
+    }
+    static int Main() {
+        for (int i = 0; i < 80; ++i) {
+            log = 0;
+            if (Pair(i) != (i == 0 ? -2 : 2 * i + 3) || log != 12) return 1;
+            if (Many(i) != (i == 1 ? 23 : i == 2 ? 31 : 17) || log != 123) return 2;
+            if (Shared(i) != (i == 0 ? 7 : i == 1 ? 11 : i == 2 ? 13 : i) || log != 1234) return 8;
+            if (Wide(i) != (i < 4 ? i + 10 : 14) || log != 12345) return 9;
+            log = 0;
+            if (Nested(i) != (i == 1 ? 11 : i <= 2 ? 12 : 13) || log != (i == 0 ? 6767 : 67)) return 10;
+        }
+        log = 0;
+        try { Pair(-1); return 3; }
+        catch (Exception e) { if (!ReferenceEquals(signal, e) || log != 12) return 4; }
+        log = 0;
+        try { Pair(-2); return 5; }
+        catch (InvalidOperationException) { if (log != 12) return 6; }
+        // Select a catch for the initial throw even on hosts that abort
+        // before unwinding an unhandled exception. The finally must
+        // replace it, restart the search, and skip this catch.
+        catch (Exception) { return 7; }
+        return 0;
+    }
+}
+"#) else { return };
+    dotnet::assert_reference(&dll);
+    let mut universe = Universe::new();
+    universe.configure_for(&dll);
+    let asm = universe.load_file(&dll).unwrap();
+    let def = universe.find_in(asm, "", "Flow").unwrap();
+    let mut rt = Runtime::new(universe);
+    let ty = rt.ts.type_from_def(def).unwrap();
+    for (name, direct) in [("Single", 1), ("Pair", 2), ("Many", 3), ("Shared", 1), ("Wide", 0)] {
+        let m = rt.ts.ty(ty).methods.iter().copied().find(|&m| rt.ts.method(m).name == name).unwrap();
+        let p = translate(&mut rt, m).unwrap();
+        let exits: Vec<_> = p.insns().filter(|(_, i)| i.opcode() == extops::ENDFINALLY).map(|(_, i)| i.c()).collect();
+        assert_eq!(exits, [direct], "{name}: {}", p.disassemble());
+    }
+    for &mode in dotnet::MODES {
+        let run = dotnet::run(&dll, Some(mode), std::time::Duration::from_secs(30));
+        assert_eq!(run.code, 0, "{mode}: {}{}", run.stdout, run.stderr);
+    }
 }

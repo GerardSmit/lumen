@@ -306,6 +306,7 @@ fn pause_stops_a_running_loop() {
 
 /// A pause reaches a loop running in native code through the thread's attention word: the loop
 /// exits at its header and the interpreter's next backedge moves it onto its twin.
+#[cfg(feature = "jit")]
 #[test]
 fn pause_stops_a_native_loop() {
     let mut toy = Toy::default();
@@ -326,6 +327,7 @@ fn pause_stops_a_native_loop() {
     assert_eq!(l[0].0, "pause");
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn a_breakpoint_retires_native_code() {
     let mut toy = Toy::default();

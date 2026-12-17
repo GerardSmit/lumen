@@ -1,28 +1,10 @@
 //! Constant expressions and conditions, and the `Math` functions called in place, on every tier:
 //! exact results, ordinary coercions, and scripts that replace what they call.
 
-use lumen_js::{bytecode::Tier, Completion, Engine, JitMode};
 
-fn check(source: &str, expected: &str) {
-    let configs = [
-        (Tier::Interp, 0, JitMode::Disabled),
-        (Tier::Bytecode, 0, JitMode::Disabled),
-        (Tier::Bytecode, 3, JitMode::Disabled),
-        (Tier::Bytecode, 0, JitMode::Hot),
-        (Tier::Bytecode, 0, JitMode::Eager),
-    ];
-    for (tier, threshold, jit) in configs {
-        let mut engine = Engine::new();
-        engine.set_tier(tier);
-        engine.set_tier_threshold(threshold);
-        engine.set_jit_mode(jit);
-        let got = match engine.eval(source, false).expect("evaluate") {
-            Completion::Value(value) => value,
-            Completion::Throw { name, message } => panic!("{name}: {message}"),
-        };
-        assert_eq!(got, expected, "{tier:?} threshold {threshold} {jit:?}");
-    }
-}
+#[path = "support/tiers.rs"]
+mod tiers;
+use tiers::check;
 
 /// `show` tells -0 from 0; `warm(f, ...args)` calls `f` often enough to compile it.
 const PRELUDE: &str = "

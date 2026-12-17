@@ -11,6 +11,27 @@ use lumen_vm::bytecode::*;
 use lumen_vm::exec::IcSlot;
 use lumen_vm::value::VmValue;
 
+#[test]
+fn typed_native_hints_round_trip_in_an_ordinary_bytecode_image() {
+    use lumen_luau::{debugger::proto_of, Runtime, Value};
+    let image = Runtime::new()
+        .compile_image(
+            b"--!native\nlocal function move(x: number, dx: number) return x + dx end\nreturn move(40, 2)",
+            "=move",
+        )
+        .unwrap();
+    let mut runtime = Runtime::new();
+    let (main, name) = runtime.load_image(&image).unwrap();
+    assert_eq!(name, "=move");
+    let root = proto_of(&main).unwrap();
+    assert!(root.data.native);
+    assert!(root.native_requested());
+    assert_eq!(&*root.protos[0].data.param_masks, &[1 << 2, 1 << 2]);
+    assert_eq!(root.protos[0].param_guards(), root.protos[0].data.param_masks);
+    let result = runtime.run_main(main, &[]).unwrap();
+    assert!(matches!(result.as_slice(), [Value::Num(42.0)]));
+}
+
 type NativeFn = fn(&mut Stub, &mut Thread<Stub>, NativeCall) -> Result<NativeRet, V>;
 
 #[repr(u8)]

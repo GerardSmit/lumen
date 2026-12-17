@@ -5,23 +5,37 @@
 
 #[cfg(target_os = "android")]
 mod bionic;
+#[cfg(feature = "channel")]
 pub mod channel;
+#[cfg(feature = "child")]
 pub mod child;
+#[cfg(feature = "consts")]
 pub mod consts;
 pub mod dynlib;
+#[cfg(feature = "embedded")]
 pub mod embedded;
 pub mod errno;
 pub mod event;
+#[cfg(feature = "fault")]
 pub mod fault;
 pub mod fdctl;
+#[cfg(feature = "fonts")]
 pub mod fonts;
 pub mod fs;
+#[cfg(feature = "http")]
 pub mod http_body;
+#[cfg(feature = "ident")]
 pub mod ident;
+#[cfg(feature = "ipc")]
 pub mod ipc;
+#[cfg(feature = "jitmem")]
 pub mod jitmem;
 pub mod mmap;
+#[cfg(feature = "native")]
 pub mod native;
+#[cfg(all(feature = "native-heap", any(windows, unix)))]
+pub mod native_heap;
+#[cfg(feature = "net")]
 pub mod net;
 pub mod poll;
 pub mod posix;
@@ -30,13 +44,17 @@ pub mod reactor;
 pub mod rlimit;
 pub mod sched;
 pub mod signal;
+#[cfg(feature = "spawn")]
 pub mod spawn;
 pub mod sysinfo;
+#[cfg(feature = "syslog")]
 pub mod syslog;
 pub mod thread;
 pub mod time;
 pub mod tty;
+#[cfg(feature = "uv")]
 pub mod uv;
+#[cfg(feature = "vfs")]
 pub mod vfs;
 
 pub use errno::FsError;

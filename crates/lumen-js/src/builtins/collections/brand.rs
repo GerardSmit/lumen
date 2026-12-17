@@ -25,7 +25,7 @@ pub(in crate::builtins) fn coll_ptr_kind(
     if valid { Ok(ptr) } else { Err(err()) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::{Completion, Engine, bytecode::Tier};
 

@@ -9,6 +9,7 @@ use crate::srctext::Src;
 use crate::token::{Keyword, Name, Punct, RegexTok, SubToks, Tok, TokVec, Token, TplPart, KEYWORDS};
 use std::rc::Rc;
 
+mod early_errors;
 mod jsx;
 mod preparse;
 mod ts;
@@ -394,7 +395,7 @@ fn parse_script_shared(
     // A super call is never valid in script/global code (only a derived constructor, or a direct
     // eval inside one, may contain it).
     if !allow_super {
-        if let Some(message) = crate::eval::top_level_super_call_error(&body) {
+        if let Some(message) = early_errors::top_level_super_call_error(&body) {
             return Err(ParseError {
                 at_eof: false,
                 message: message.into(),
@@ -448,17 +449,6 @@ pub fn parse_module_jsx(
 pub fn transpile_jsx(src: &str, ts: bool, options: &JsxOptions) -> Result<String, ParseError> {
     let options = options.with_pragmas(src)?;
     parse_module_impl(src, ts, false, false, Some(&options), true).map(|r| r.1.unwrap_or_default())
-}
-
-pub(crate) fn jsx_path(key: &str) -> Option<bool> {
-    let path = key.split(['?', '#']).next().unwrap_or(key);
-    if path.ends_with(".tsx") {
-        Some(true)
-    } else if path.ends_with(".jsx") {
-        Some(false)
-    } else {
-        None
-    }
 }
 
 /// A CommonJS module as the function `function (params…) { src }`, parsed with no synthesized
@@ -4211,7 +4201,7 @@ impl Parser {
                 self.super_call_ok = scall;
                 let func = func?;
                 // An object-literal method is never a derived constructor, so `super(...)` is illegal.
-                if let Some(msg) = crate::eval::method_super_call_error_full(&func) {
+                if let Some(msg) = early_errors::method_super_call_error_full(&func) {
                     return self.err(msg);
                 }
                 props.push(PropDef::Method {
@@ -4439,7 +4429,7 @@ impl Parser {
         };
         // A function declaration/expression is never a derived constructor, so a `super(...)` call
         // in its body or parameters is an early SyntaxError.
-        if let Some(msg) = crate::eval::method_super_call_error_full(&func) {
+        if let Some(msg) = early_errors::method_super_call_error_full(&func) {
             return self.err(msg);
         }
         Ok(func)
@@ -5867,7 +5857,7 @@ fn validate_class(members: &[ClassMember]) -> Result<(), String> {
         // A non-constructor method body may not contain a `super(...)` call.
         if let Some(func) = &m.func {
             if !matches!(m.kind, MemberKind::Constructor) {
-                if let Some(msg) = crate::eval::method_super_call_error_full(func) {
+                if let Some(msg) = early_errors::method_super_call_error_full(func) {
                     return Err(msg.into());
                 }
             }
@@ -5895,12 +5885,12 @@ fn validate_class(members: &[ClassMember]) -> Result<(), String> {
             }
             // A field's computed name and its initializer may not use `arguments` or `super()`.
             if let PropKey::Computed(e) = &m.key {
-                if let Some(msg) = crate::eval::computed_key_error(e) {
+                if let Some(msg) = early_errors::computed_key_error(e) {
                     return Err(msg.into());
                 }
             }
             if let Some(v) = &m.value {
-                if let Some(msg) = crate::eval::field_init_error(v) {
+                if let Some(msg) = early_errors::field_init_error(v) {
                     return Err(msg.into());
                 }
             }
@@ -5908,7 +5898,7 @@ fn validate_class(members: &[ClassMember]) -> Result<(), String> {
         // A `static { … }` block may not contain `arguments` (nor a `super(...)` call).
         if matches!(m.kind, MemberKind::StaticBlock) {
             if let Some(func) = &m.func {
-                if let Some(msg) = crate::eval::static_block_error(func) {
+                if let Some(msg) = early_errors::static_block_error(func) {
                     return Err(msg.into());
                 }
             }

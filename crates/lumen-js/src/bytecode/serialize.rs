@@ -63,7 +63,7 @@
 //!
 //! ## Native tail
 //! Bytes after the section's own total length (a header field, see [`encode_unit`]) are a native
-//! image of the unit's chunks (see `shared::image::native_tail`); a loader without it ignores them.
+//! image of the unit's chunks (see `shared::image::native_tail`). Loading it requires `jit`.
 //!
 //! The op codec is generated from one table (`op_codec!` below) with an exhaustive `match`,
 //! so adding an `Op` variant (or changing an operand type) fails to compile here until the
@@ -99,6 +99,7 @@ static REFUSALS: AtomicU64 = AtomicU64::new(0);
 
 /// Called by [`super::compile`] on every real compile (not on a precompiled chunk).
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn note_compile() {
     COMPILES.fetch_add(1, Relaxed);
 }
@@ -624,14 +625,19 @@ fn enc_chunk(
         obj_maps,
         name_caches,
         name_chains: _,
+        #[cfg(feature = "compiler")]
         name_paths,
         name_pins,
         cap_caches,
         cap_pins,
-        switch_tables: _, // runtime state; sized from the SwitchLK ops on decode
+        #[cfg(feature = "compiler")]
+        switch_tables: _, // runtime state sized from the SwitchLK ops on decode
+        #[cfg(not(feature = "compiler"))]
+        switch_count: _,
         derived,
         reflect_args,
         positions,
+        #[cfg(feature = "compiler")]
         inline_cbs: _, // runtime state; rescanned from the ops
         #[cfg(feature = "compiler")]
         shared: _,
@@ -639,8 +645,11 @@ fn enc_chunk(
     if !classes.is_empty() {
         return Err("class definitions are not carried by the codec".into());
     }
+    #[cfg(feature = "compiler")]
+    if name_paths.len() != name_caches.len() {
+        return Err("name cache and lookup path counts disagree".into());
+    }
     if *n_slots != slot_names.len()
-        || name_paths.len() != name_caches.len()
         || name_pins.borrow().len() != name_caches.len()
         || cap_caches.len() != names.len()
         || cap_pins.borrow().len() != names.len()
@@ -858,6 +867,7 @@ fn dec_chunk(
         caches: super::PropCaches::new(n_caches),
         obj_maps: (0..n_obj_maps).map(|_| OnceCell::new()).collect(),
         name_pins: RefCell::new(vec![None; n_name_caches]),
+        #[cfg(feature = "compiler")]
         name_paths: (0..n_name_caches).map(|_| RefCell::new(None)).collect(),
         name_caches: (0..n_name_caches)
             .map(|_| Cell::new(NameIc::EMPTY))
@@ -865,10 +875,14 @@ fn dec_chunk(
         name_chains: vec![Cell::new(super::NameChain::EMPTY); n_name_caches],
         cap_caches: vec![Cell::new(NameIc::EMPTY); cap_cache_len],
         cap_pins: RefCell::new(vec![None; cap_cache_len]),
+        #[cfg(feature = "compiler")]
         switch_tables: (0..n_switch_tables).map(|_| OnceCell::new()).collect(),
+        #[cfg(not(feature = "compiler"))]
+        switch_count: n_switch_tables,
         derived,
         reflect_args: flags & 32 != 0,
         positions,
+        #[cfg(feature = "compiler")]
         inline_cbs: Default::default(),
         #[cfg(feature = "compiler")]
         shared: Default::default(),
@@ -1029,9 +1043,16 @@ struct Section<'a> {
     base_len: usize,
 }
 
-fn parse_section(section: &[u8], fn_count: usize) -> R<Section<'_>> {
+/// Inspect the section header before registering a lazy module on a bytecode-only host.
+#[cfg(not(feature = "jit"))]
+pub(crate) fn require_portable(section: &[u8]) -> R<()> {
+    parse_section(section, None).map(|_| ())
+}
+
+fn parse_section(section: &[u8], expected: Option<usize>) -> R<Section<'_>> {
     let mut r = Rd { b: section, pos: 0 };
-    if r.usize()? != fn_count {
+    let fn_count = r.usize()?;
+    if expected.is_some_and(|count| fn_count != count) {
         return Err("bytecode: function count does not match the unit's AST".into());
     }
     let strings = r.usize()?;
@@ -1039,6 +1060,10 @@ fn parse_section(section: &[u8], fn_count: usize) -> R<Section<'_>> {
     let base_len = r.usize()?;
     if base_len > section.len() {
         return Err("bytecode: section length does not match".into());
+    }
+    #[cfg(not(feature = "jit"))]
+    if base_len < section.len() {
+        return Err("bytecode: native JavaScript images require the jit feature".into());
     }
     let section = &section[..base_len];
     let bad = || "bytecode: truncated tables".to_string();
@@ -1091,7 +1116,6 @@ pub(crate) struct LazyUnit {
     /// `(start, len)` u32 LE, [`NO_ENTRY`], [`REFUSED`], or the chunk's range within `section`.
     entries_at: usize,
     /// The section's own length; a native image follows it, if there is one.
-    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     base_len: usize,
 }
 
@@ -1108,7 +1132,7 @@ impl LazyUnit {
     }
 
     /// The native image stored after the section, if any.
-    #[cfg(feature = "compiler")]
+    #[cfg(feature = "jit")]
     fn tail(&self) -> Option<lumen_common::bytes::Bytes> {
         if self.base_len >= self.section.len() {
             return None;
@@ -1129,8 +1153,7 @@ impl LazyUnit {
         let end = (start as usize)
             .checked_add(len as usize)
             .ok_or("bytecode: bad chunk length")?;
-        let bytes = self
-            .section
+        let bytes = self.section[..self.base_len]
             .get(start as usize..end)
             .ok_or("bytecode: bad chunk range")?;
         let lookup = |i: usize| ast.function(i).ok();
@@ -1162,7 +1185,7 @@ pub(crate) fn validate_unit(ast: &Rc<crate::snapshot::SplitUnit>) -> R<()> {
 
 /// Every function of `ast` that has a chunk in its attached section, decoded (not attached to
 /// the functions), with its function index. A chunk gets the prototype of its trailer.
-#[cfg(feature = "compiler")]
+#[cfg(feature = "jit")]
 pub(crate) fn unit_chunks(ast: &Rc<crate::snapshot::SplitUnit>) -> R<Vec<(usize, Rc<Chunk>)>> {
     let Some(unit) = ast.chunks() else {
         return Ok(Vec::new());
@@ -1179,7 +1202,7 @@ pub(crate) fn unit_chunks(ast: &Rc<crate::snapshot::SplitUnit>) -> R<Vec<(usize,
 }
 
 /// The native image stored after `ast`'s attached bytecode section, if there is one.
-#[cfg(feature = "compiler")]
+#[cfg(feature = "jit")]
 pub(crate) fn native_tail(ast: &Rc<crate::snapshot::SplitUnit>) -> Option<lumen_common::bytes::Bytes> {
     ast.chunks()?.tail()
 }
@@ -1205,7 +1228,7 @@ pub(crate) fn attach_unit(
         data,
         entries_at,
         base_len,
-    } = parse_section(&section, ast.fn_count())?;
+    } = parse_section(&section, Some(ast.fn_count()))?;
     let offsets_start = offsets.as_ptr() as usize - section.as_ptr() as usize;
     let data_start = data.as_ptr() as usize - section.as_ptr() as usize;
     let offsets = section
@@ -1329,7 +1352,7 @@ pub(crate) fn verify_unit(funcs: &[Rc<Function>]) -> R<(usize, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
+mod format_tests {
     use super::*;
 
     #[test]
@@ -1347,6 +1370,11 @@ mod tests {
         assert_ne!(FINGERPRINT, 0);
         assert!(OP_SIG.contains("MakeClosure"));
     }
+}
+
+#[cfg(all(test, feature = "compiler"))]
+mod tests {
+    use super::*;
 
     /// `src`'s functions (in index order) and its split AST, as an ahead-of-time blob holds
     /// them; the unit decodes a second, independent set of functions.
@@ -1468,7 +1496,7 @@ mod tests {
     fn invalid_chunk_operands_fall_back_to_compiling_the_ast() {
         let (funcs, unit) = unit_of("function f(a) { return a * 2 + 1; }");
         let (mut section, _) = encode_unit(&funcs);
-        let at = parse_section(&section, funcs.len()).unwrap().entries_at;
+        let at = parse_section(&section, Some(funcs.len())).unwrap().entries_at;
         let start = u32::from_le_bytes(section[at..at + 4].try_into().unwrap()) as usize;
         let mut r = Rd {
             b: &section,
@@ -1493,7 +1521,7 @@ mod tests {
     fn declared_stack_bound_is_enforced() {
         let (funcs, unit) = unit_of("function f(a) { return a * 2 + 1; }");
         let (mut section, _) = encode_unit(&funcs);
-        let at = parse_section(&section, funcs.len()).unwrap().entries_at;
+        let at = parse_section(&section, Some(funcs.len())).unwrap().entries_at;
         let start = u32::from_le_bytes(section[at..at + 4].try_into().unwrap()) as usize;
         assert!(section[start] > 0 && section[start] < 128);
         section[start] = 0;

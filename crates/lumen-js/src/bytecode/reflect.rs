@@ -70,15 +70,17 @@ pub(crate) fn enabled() -> bool {
 /// Raise [`enabled`] before `src` runs when it could read `f.arguments` / `f.caller` (it mentions
 /// `.arguments` / `.caller`, or those names as computed string keys): every parse runs this, so the
 /// activation a script's first read is made from already records what the read needs.
+#[cfg(feature = "compiler")]
 pub(crate) fn note_source(src: &str) {
     if !enabled() && may_reflect(src) {
         ENABLED.store(true, Ordering::Relaxed);
-        #[cfg(feature = "compiler")]
+        #[cfg(feature = "jit")]
         super::shared::invalidate_direct();
     }
 }
 
 /// Whether `src` mentions `.arguments` / `.caller`, or those names as computed string keys.
+#[cfg(any(test, feature = "compiler"))]
 fn may_reflect(src: &str) -> bool {
     fn ident_end(rest: &str) -> bool {
         !rest
@@ -136,6 +138,7 @@ pub(crate) fn is_legacy(func: &Function) -> bool {
 /// Record the innermost (just pushed) compiled frame's arguments: `head` then `tail` are the
 /// actual arguments (split because the leading ones may have been moved into the slots), and
 /// `slots` the frame's slot array.
+#[cfg(feature = "compiler")]
 #[cold]
 #[inline(never)]
 pub(super) fn stash_compiled(i: &mut Interp, head: &[Value], tail: &[Value], slots: *const Value) {
@@ -282,7 +285,7 @@ pub(crate) fn read_arguments(i: &mut Interp, this: &Value) -> Value {
     // From now on activations record what a read needs.
     if !enabled() {
         ENABLED.store(true, Ordering::Relaxed);
-        #[cfg(feature = "compiler")]
+        #[cfg(feature = "jit")]
         super::shared::invalidate_direct();
     }
     let p = Gc::as_ptr(&f) as usize;
@@ -492,7 +495,7 @@ pub(crate) fn own_props_ready(i:&Interp)->bool {
     i.extra_protos.contains_key(OWN_PROPS)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::bytecode::Tier;
     use crate::{Completion, Engine};

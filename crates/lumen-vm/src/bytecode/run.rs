@@ -10,6 +10,7 @@
 use std::ptr;
 
 use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
+#[cfg(feature = "jit")]
 use super::jit::{self, JitMode, Outcome};
 use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
 use super::op::{ArithOp, CmpOp, Op, RegType, CMP_NEGATE, EXT_BASE};
@@ -49,10 +50,10 @@ pub(super) unsafe fn enter<L: Lang>(
     if L::SAFEPOINTS {
         th.entry_budget -= 1;
         if th.entry_budget <= 0 || th.attention & attn::POLL != 0 {
-            entry_safepoint(lang, th)?;
+            entry_safepoint(lang, th, func + 1 + nargs)?;
         }
     } else if th.attention & attn::POLL != 0 {
-        entry_safepoint(lang, th)?;
+        entry_safepoint(lang, th, func + 1 + nargs)?;
     }
     let np = p.nparams as usize;
     let nargs = if L::BIND_ARGS && (p.bind || nargs != np) {
@@ -91,6 +92,65 @@ pub(super) unsafe fn enter<L: Lang>(
         return Ok(entry_hook(lang, th, p));
     }
     Ok(false)
+}
+
+/// Replace the current frame with its tail callee, preserving the result
+/// destination, counted arguments, and any extra owner needed by byrefs.
+/// The interpreter and native callers use the same entry polls and rollback.
+///
+/// # Safety
+/// The innermost frame is live with its PC saved. `c` is held at `func`,
+/// followed by `nargs` arguments. Nonzero `hold` names a register plus one.
+/// Languages with frame hooks must never emit a tail transfer.
+#[inline]
+pub(super) unsafe fn enter_tail<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    c: *const Closure<L>,
+    func: usize,
+    nargs: usize,
+    hold: usize,
+) -> Result<bool, L::Value> {
+    // An argument may point into storage owned by this
+    // activation. Reserve one hidden slot below the new
+    // base, independent of fixed/variadic argument count.
+    let base = th.frames.last().unwrap_unchecked().base as usize;
+    let owner = (hold != 0).then(|| th.stack[base + hold - 1].clone());
+    let f = th.frames.pop().unwrap_unchecked();
+    th.handlers.truncate(f.handlers as usize);
+    let result = f.func as usize;
+    let dst = result + usize::from(owner.is_some());
+    // Keep the old closure valid in case a safepoint
+    // raises while the old frame still has to unwind.
+    let previous = std::mem::take(&mut th.stack[result]);
+    let s = th.stack.as_mut_ptr();
+    if dst != func {
+        for i in 0..=nargs {
+            let v = ptr::replace(s.add(func + i), Default::default());
+            *s.add(dst + i) = v;
+        }
+    }
+    let hi = (f.extent as usize).max(func + 1 + nargs);
+    th.clear(dst + 1 + nargs, hi);
+    match enter(lang, th, c, dst, nargs, f.want) {
+        Ok(native) => {
+            if let Some(owner) = owner {
+                // enter may have grown the stack. Put the
+                // function back in the caller's result slot
+                // and keep the owner where it used to be.
+                let callee = std::mem::replace(&mut th.stack[dst], owner);
+                th.stack[result] = callee;
+                th.frames.last_mut().unwrap_unchecked().func = f.func;
+            }
+            drop(previous);
+            Ok(native)
+        }
+        Err(e) => {
+            th.stack[result] = previous;
+            th.frames.push(f);
+            Err(e)
+        }
+    }
 }
 
 /// [`Lang::frame_enter`] for the frame just pushed; on an error the frame is popped again.
@@ -132,12 +192,24 @@ fn bind_args<L: Lang>(lang: &mut L, th: &mut Thread<L>, c: &Closure<L>, func: us
 
 /// Whether prototypes compile at their first entry or backedge.
 #[inline(always)]
-fn eager<L: Lang>(lang: &L) -> bool {
-    L::JIT.is_some() && lang.jit_mode() == JitMode::Eager
+fn eager<L: Lang>(_lang: &L) -> bool {
+    #[cfg(feature = "jit")]
+    return L::JIT.is_some() && _lang.jit_mode() == JitMode::Eager;
+    #[cfg(not(feature = "jit"))]
+    false
+}
+
+#[inline(always)]
+fn interpreter_only<L: Lang>(_lang: &L) -> bool {
+    #[cfg(feature = "jit")]
+    return L::JIT.is_none() || _lang.jit_mode() == JitMode::Off;
+    #[cfg(not(feature = "jit"))]
+    true
 }
 
 /// Maximum size of an outermost frame without loop entries that the
 /// automatic tiering policies leave interpreted.
+#[cfg(feature = "jit")]
 pub(super) const SHORT_ENTRY: usize = 32;
 
 #[inline(always)]
@@ -146,33 +218,40 @@ fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
         super::debug::enter_twin(lang, th);
         return false;
     }
+    #[cfg(feature = "jit")]
     if L::JIT.is_some() && p.tier.fstate.get() == crate::exec::tier::FS_CODE {
         // The outermost frame of a thread (a call from native code) running a short function
         // without loop entries returns before native code would pay for its entry and exit;
         // calls it makes enter native code as usual. Explicit modes and
         // installed LLVM bodies always enter, including tiny functions.
         let mode = lang.jit_mode();
+        #[cfg(feature = "llvm")]
+        let linked = p.jit.llvm_imports.get() != 0;
+        #[cfg(not(feature = "llvm"))]
+        let linked = false;
         return mode != JitMode::Off
             && (th.frames.len() > 1 || p.tier.has_code.get() || p.code.len() > SHORT_ENTRY
-                || matches!(mode, JitMode::Eager | JitMode::AotOnly) || p.jit.llvm_imports.get() != 0);
+                || matches!(mode, JitMode::Eager | JitMode::AotOnly) || linked);
     }
-    if L::JIT.is_none() {
-        hot_entry(lang, p);
-        false
-    } else {
-        jit::on_entry(lang, th, p)
+    #[cfg(feature = "jit")]
+    if L::JIT.is_some() {
+        return jit::on_entry(lang, th, p);
     }
+    hot_entry(lang, p);
+    false
 }
 
 /// The native entry to take at loop header `pc` (0: none).
 #[inline(always)]
 fn backedge_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) -> u32 {
-    if L::JIT.is_none() {
-        hot_backedge(lang, p, pc);
-        0
-    } else {
-        jit::on_backedge(lang, th, p, pc)
+    #[cfg(feature = "jit")]
+    if L::JIT.is_some() {
+        return jit::on_backedge(lang, th, p, pc);
     }
+    #[cfg(not(feature = "jit"))]
+    let _ = th;
+    hot_backedge(lang, p, pc);
+    0
 }
 
 /// A vararg callee's frame starts above all its arguments; the fixed parameters move up and the
@@ -210,10 +289,17 @@ fn safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> Result<(),
 /// arguments in place): recursion without loops polls here.
 #[cold]
 #[inline(never)]
-fn entry_safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Result<(), L::Value> {
+fn entry_safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, args_end: usize) -> Result<(), L::Value> {
     th.entry_budget = crate::exec::tier::ENTRY_BUDGET;
     th.attention &= !attn::POLL;
-    lang.safepoint(th)
+    // A reentrant call from the poll must leave the entire incoming
+    // window alone. A tail transfer already popped the old frame and
+    // can pass more arguments than the remaining caller reserved.
+    let floor = th.floor;
+    th.floor = floor.max(args_end);
+    let result = lang.safepoint(th);
+    th.floor = floor;
+    result
 }
 
 #[cold]
@@ -278,6 +364,8 @@ pub(super) unsafe fn ret_move<L: Lang>(
 pub(super) unsafe fn pop_return<L: Lang>(lang: &mut L, th: &mut Thread<L>, src: usize, n: usize) -> (Frame<L>, usize) {
     if L::FRAME_HOOKS {
         lang.frame_leave(th, Some((src, n)));
+    } else if let Some(owner) = th.tail_owner() {
+        lang.tail_return(th.frames.last().unwrap_unchecked().proto(), owner);
     }
     let f = th.frames.pop().unwrap_unchecked();
     th.handlers.truncate(f.handlers as usize);
@@ -293,6 +381,20 @@ pub(super) fn native<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nar
     th.floor = func + 1;
     th.top = func + 1 + nargs;
     lang.call_native(th, NativeCall { func, nargs })
+}
+
+/// A synchronous callback or native tail call has no instruction to
+/// receive a suspended result. Hide the enclosing coroutine's yield
+/// permission while scheduling decisions are made in that callback.
+#[inline]
+pub(super) fn native_sync<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<NativeRet, L::Value> {
+    if !L::YIELD_AT_POLL {
+        return native(lang, th, func, nargs);
+    }
+    let yieldable = std::mem::replace(&mut th.yieldable, false);
+    let result = native(lang, th, func, nargs);
+    th.yieldable = yieldable;
+    result
 }
 
 #[cold]
@@ -324,9 +426,12 @@ pub(super) unsafe fn builtin<L: Lang>(
     }
     let w = th.stack.as_mut_ptr().add(func);
     let args = std::slice::from_raw_parts(w.add(1), nargs);
+    #[cfg(not(feature = "jit"))]
+    let _ = (p, last);
     let math = if L::MATH { lang.math_call(&*w, args) } else { None };
     let v = if let Some(m) = math {
         let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else { return false };
+        #[cfg(feature = "jit")]
         if jit_feedback(lang) {
             p.jit.note_math::<L>(last, &m, &*w, args);
         }
@@ -348,6 +453,7 @@ pub(super) unsafe fn builtin<L: Lang>(
 /// Only dynamic compilation consumes call, branch and result samples.
 /// These predictions never affect interpreter semantics or inline caches.
 #[inline(always)]
+#[cfg(feature = "jit")]
 fn jit_feedback<L: Lang>(lang: &L) -> bool {
     jit::backend_available::<L>() && !matches!(lang.jit_mode(), JitMode::Off | JitMode::AotOnly)
 }
@@ -432,17 +538,18 @@ fn passes<L: Lang>(lang: &mut L, exc: &mut L::Value, f: &Frame<L>, pc: usize, ra
     // SAFETY: the closure lives while its frame does.
     let closure = unsafe { &*f.closure };
     let p = &closure.proto;
-    let Some(inlined) = &p.inlined else {
-        lang.throw_at(exc, Site { proto: p, closure, pc, raised });
+    #[cfg(feature = "jit")]
+    if let Some(inlined) = &p.inlined {
+        for (k, (func, pc)) in inlined.at(pc).enumerate() {
+            let closure = match func.map(|k| L::callee(&p.consts[k])) {
+                Some(Callee::Closure(c)) => c,
+                _ => closure,
+            };
+            lang.throw_at(exc, Site { proto: &closure.proto.base(), closure, pc, raised: raised && k == 0 });
+        }
         return;
-    };
-    for (k, (func, pc)) in inlined.at(pc).enumerate() {
-        let closure = match func.map(|k| L::callee(&p.consts[k])) {
-            Some(Callee::Closure(c)) => c,
-            _ => closure,
-        };
-        lang.throw_at(exc, Site { proto: &closure.proto.base(), closure, pc, raised: raised && k == 0 });
     }
+    lang.throw_at(exc, Site { proto: p, closure, pc, raised });
 }
 
 /// The frame stack during an unwind; the exception rides along so each caller frame left can
@@ -567,8 +674,15 @@ fn dispatch_loop<L: Lang>(
 ) -> Result<Exit<L::Value>, L::Value> {
     // A policy change during a callback may cost samples until the next
     // dispatch. Entry and backedge checks always use the current policy.
+    #[cfg(feature = "jit")]
     let feedback = (L::CALL_FEEDBACK || L::KIND_FEEDBACK || L::BRANCH_FEEDBACK) && jit_feedback(lang);
+    #[cfg(feature = "jit")]
     let mut start_native = jit_entry;
+    #[cfg(not(feature = "jit"))]
+    let feedback = {
+        debug_assert!(!jit_entry);
+        false
+    };
     // Only the instruction pointer, registers, constants and closure live in locals (they stay
     // in machine registers); everything else is re-derived from the frame on slower paths.
     let mut cl: *const Closure<L>;
@@ -668,11 +782,25 @@ fn dispatch_loop<L: Lang>(
                     load!();
                 }};
             }
+            // The complete continuation is now in the VM frames. Never
+            // park midway through a tail transfer or across a nested call.
+            macro_rules! yield_at_poll {
+                () => {
+                    if th.yield_pending() {
+                        th.attention &= !attn::YIELD;
+                        return Ok(Exit::Suspend(Suspend::Yield(Default::default())));
+                    }
+                };
+            }
             // Run the innermost frame's native code from entry `$k` (its pc saved).
+            #[cfg(feature = "jit")]
             macro_rules! native {
                 ($k:expr) => {{
                     match jit::run(lang, th, $k) {
-                        Outcome::Resume => load!(),
+                        Outcome::Resume => {
+                            yield_at_poll!();
+                            load!();
+                        }
                         Outcome::Return(src, n) => ret!(src, n),
                         Outcome::Returned(func, count) => {
                             if th.frames.len() == stop {
@@ -705,8 +833,10 @@ fn dispatch_loop<L: Lang>(
                                 continue 'outer;
                             }
                         }
+                        yield_at_poll!();
                         let k = backedge_hook(lang, th, &*proto!(), pc!());
                         if k != 0 {
+                            #[cfg(feature = "jit")]
                             native!(k);
                         } else {
                             reload!();
@@ -723,6 +853,7 @@ fn dispatch_loop<L: Lang>(
                                 continue 'outer;
                             }
                         }
+                        yield_at_poll!();
                         reload!();
                     }
                 };
@@ -731,6 +862,7 @@ fn dispatch_loop<L: Lang>(
                 throw(lang, th, stop, e, at, raised)?;
             }
             load!();
+            #[cfg(feature = "jit")]
             if start_native {
                 start_native = false;
                 native!(0);
@@ -771,6 +903,7 @@ fn dispatch_loop<L: Lang>(
                     ($op:ident, $body:block) => {{
                         loop {
                             $body
+                            #[cfg(feature = "jit")]
                             if L::KIND_FEEDBACK && feedback {
                                 (*proto!()).jit.note_kind::<L>(pc!() - 1, &*regs.add(a_of(w)));
                             }
@@ -816,6 +949,7 @@ fn dispatch_loop<L: Lang>(
                 macro_rules! jump_if {
                     ($taken:expr) => {{
                         let taken = $taken;
+                        #[cfg(feature = "jit")]
                         if L::BRANCH_FEEDBACK && feedback {
                             (*proto!()).jit.note_branch(pc!() - 1, taken);
                         }
@@ -860,9 +994,11 @@ fn dispatch_loop<L: Lang>(
                             match L::callee(&*th.stack.as_ptr().add(func)) {
                                 Callee::Closure(c) => {
                                     let c = c as *const Closure<L>;
+                                    #[cfg(feature = "jit")]
                                     if L::CALL_FEEDBACK && feedback {
                                         (*proto!()).jit.note_callee::<L>(pc!() - 1, &(*c).proto);
                                     }
+                                    #[cfg(feature = "jit")]
                                     if L::INLINE_CALLS {
                                         let receiver = (nargs != 0).then(|| &*th.stack.as_ptr().add(func + 1));
                                         (*proto!()).note_call(pc!() - 1, receiver);
@@ -870,14 +1006,16 @@ fn dispatch_loop<L: Lang>(
                                     // A rejected numeric plan is permanent for this prototype.
                                     if L::DIRECT_LEAVES && !feedback && want == 1
                                         && (&*c).proto.numeric.get().is_none_or(Option::is_some)
-                                        && (L::JIT.is_none() || lang.jit_mode() == JitMode::Off)
+                                        && interpreter_only(lang)
                                         && direct_leaf(lang, th, c, func, nargs)
                                     {
                                         break;
                                     }
-                                    let nat = tri!(enter(lang, th, c, func, nargs, want));
+                                    let _native = tri!(enter(lang, th, c, func, nargs, want));
+                                    yield_at_poll!();
                                     load!();
-                                    if nat {
+                                    #[cfg(feature = "jit")]
+                                    if _native {
                                         native!(0);
                                     }
                                     break;
@@ -972,6 +1110,10 @@ fn dispatch_loop<L: Lang>(
                                 ExtFlow::Jump(t) => {
                                     if !(*proto!()).is_start(t) {
                                         tri!(Err(lang.vm_error(VmError::BadOp(op))));
+                                    }
+                                    if t == start && th.yield_pending() {
+                                        save!(t);
+                                        yield_at_poll!();
                                     }
                                     ip = code!().add(t);
                                 }
@@ -1173,33 +1315,16 @@ fn dispatch_loop<L: Lang>(
                             match L::callee(&r!(a)) {
                                 Callee::Closure(c) => {
                                     let c = c as *const Closure<L>;
-                                    let f = th.frames.pop().unwrap_unchecked();
-                                    th.handlers.truncate(f.handlers as usize);
-                                    let dst = f.func as usize;
-                                    let s = th.stack.as_mut_ptr();
-                                    if dst != func {
-                                        for i in 0..=nargs {
-                                            let v = ptr::replace(s.add(func + i), Default::default());
-                                            *s.add(dst + i) = v;
-                                        }
-                                    }
-                                    let hi = (f.extent as usize).max(func + 1 + nargs);
-                                    th.clear(dst + 1 + nargs, hi);
-                                    match enter(lang, th, c, dst, nargs, f.want) {
-                                        Ok(nat) => {
-                                            load!();
-                                            if nat {
-                                                native!(0);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            th.frames.push(f);
-                                            tri!(Err::<(), _>(e));
-                                        }
+                                    let _native = tri!(enter_tail(lang, th, c, func, nargs, c_of(w)));
+                                    yield_at_poll!();
+                                    load!();
+                                    #[cfg(feature = "jit")]
+                                    if _native {
+                                        native!(0);
                                     }
                                     break;
                                 }
-                                Callee::Native => match tri!(native(lang, th, func, nargs)) {
+                                Callee::Native => match tri!(native_sync(lang, th, func, nargs)) {
                                     NativeRet::Return(n) => {
                                         let top = th.top;
                                         let n = n.min(top - func);

@@ -726,19 +726,25 @@ pub fn encode(rt: &Runtime, entry: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Load an image's scripts into `rt` (registered as loaded, static initializers run in the
-/// order they were compiled); the entry script's class. A native image's code is installed
-/// before anything runs.
+/// order they were compiled). With the JIT enabled, native code from an AOT image is
+/// installed before anything runs.
 pub fn load(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, String> {
-    let (bc, native) = match lumen_vm::bytecode::jit::aot::parts(bytes) {
-        Ok((Language::GDScript, bc, meta)) => (bc, Some(meta)),
-        Ok(_) => return Err("not a GDScript image".into()),
-        Err(_) => (bytes, None),
+    #[cfg(not(feature = "jit"))]
+    let roots = decode(rt, bytes)?.0;
+    #[cfg(feature = "jit")]
+    let roots = {
+        let (bc, native) = match lumen_vm::bytecode::jit::aot::parts(bytes) {
+            Ok((Language::GDScript, bc, meta)) => (bc, Some(meta)),
+            Ok(_) => return Err("not a GDScript image".into()),
+            Err(_) => (bytes, None),
+        };
+        let (roots, protos) = decode(rt, bc)?;
+        if let Some(meta) = native {
+            let all: Vec<_> = protos.iter().flat_map(lumen_vm::bytecode::jit::aot::tree).collect();
+            lumen_vm::bytecode::jit::aot::install(rt, &all, bytes, meta, lumen_version(), fingerprint());
+        }
+        roots
     };
-    let (roots, protos) = decode(rt, bc)?;
-    if let Some(meta) = native {
-        let all: Vec<_> = protos.iter().flat_map(lumen_vm::bytecode::jit::aot::tree).collect();
-        lumen_vm::bytecode::jit::aot::install(rt, &all, bytes, meta, lumen_version(), fingerprint());
-    }
     let mut entry = Value::Nil;
     for (path, v) in roots {
         rt.scripts.insert(path, v.clone());
@@ -809,6 +815,7 @@ fn decode(rt: &mut Runtime, bytes: &[u8]) -> Result<(Vec<(Rc<str>, Value)>, Vec<
     Ok((roots, dec.protos))
 }
 
+#[cfg(feature = "jit")]
 fn decode_protos(rt: &mut Runtime, path: &Path, bc: &[u8]) -> Result<Vec<Rc<lumen_vm::bytecode::Proto<Runtime>>>, String> {
     crate::cli::setup_project(rt, path.parent().unwrap_or(Path::new("")));
     crate::bind::enter(rt);
@@ -816,13 +823,207 @@ fn decode_protos(rt: &mut Runtime, path: &Path, bc: &[u8]) -> Result<Vec<Rc<lume
     Ok(protos.iter().flat_map(lumen_vm::bytecode::jit::aot::tree).collect())
 }
 
+/// A no-argument script method on an empty class needs no allocated receiver
+/// if register zero is dead. Other native or dynamic lookups stay unsupported.
+#[cfg(feature = "aot-output")]
+fn compile_output(
+    rt: &Runtime, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler,
+    class: &crate::ast::Class, protos: &[Rc<lumen_vm::bytecode::Proto<Runtime>>],
+    output: lumen_vm::bytecode::jit::llvm::KernelOp,
+) -> Result<(), String> {
+    use lumen_vm::bytecode::{Op, jit::llvm::{Kernel, KernelOp, KernelType}};
+    let [crate::ast::Member::Func(f)] = class.members.as_slice() else {
+        return Err("output requires a stateless GDScript class with one method".into());
+    };
+    let name = f.name.as_deref().ok_or("unnamed output method")?;
+    if class.extends.is_some() || !class.annotations.is_empty() || class.is_tool || class.is_abstract
+        || !f.params.is_empty() || f.rest.is_some() || f.ret.is_some() || f.bodyless
+        || !f.annotations.is_empty() || name == "print" || name == "_init"
+    {
+        return Err("expected an unshadowed print in a no-argument procedure".into());
+    }
+    let mut roots = protos.iter().filter(|p| p.data.func.as_ref() == name && compiler.wants_function(&p.name));
+    let p = roots.next().ok_or("missing output procedure")?;
+    if roots.next().is_some() || p.data.coroutine || p.nparams != 1 || !p.protos.is_empty() {
+        return Err("expected one synchronous output procedure".into());
+    }
+    let (nil, r) = p.data.catch.ok_or("missing implicit return")?;
+    let ret = nil + 1;
+    if !p.insn(nil).is_some_and(|i| i.op() == Some(Op::LoadNil) && i.a() == usize::from(r))
+        || !p.insn(ret).is_some_and(|i| i.op() == Some(Op::Return) && i.a() == usize::from(r))
+    {
+        return Err("invalid implicit return".into());
+    }
+    let mut ops = std::collections::BTreeMap::new();
+    for (pc, i) in p.insns() {
+        if i.target(pc) == Some(ret) { return Err("branch bypasses the implicit return".into()); }
+        if i.op() == Some(Op::GetGlobal) && p.consts[i.k()].as_string_like() == Some("print") {
+            ops.insert(pc, output);
+        }
+    }
+    ops.insert(ret, KernelOp::VoidReturn);
+    compiler.add_kernel(rt, &[Kernel {
+        proto: p.clone(), params: vec![KernelType::Unused], result: None, ops, no_inline: false,
+    }])
+}
+
 /// Add every function in the script and the scripts loaded with it.
+#[cfg(feature = "llvm")]
 pub fn compile_llvm(path: &Path, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
-    let bc = compile_file(path)?;
+    let (bc, class) = compile_with_class(path)?;
     let mut rt = Runtime::new();
-    for p in decode_protos(&mut rt, path, &bc)? {
+    let protos = decode_protos(&mut rt, path, &bc)?;
+    #[cfg(feature = "aot-lowering")]
+    let managed = compiler.managed();
+    #[cfg(not(feature = "aot-lowering"))]
+    let managed = false;
+    let names = if compiler.closed_numeric() || managed {
+        #[cfg(feature = "aot-output")]
+        if let Some(output) = compiler.output_binding() {
+            return compile_output(&rt, compiler, &class, &protos, output);
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for member in &class.members {
+            let crate::ast::Member::Func(f) = member else {
+                return Err("closed GDScript exports require static functions only".into());
+            };
+            let name = f.name.as_deref().ok_or("unnamed GDScript method")?;
+            if !f.is_static || f.rest.is_some() || !names.insert(name.to_owned()) || !f.annotations.is_empty() {
+                return Err(format!("invalid numeric GDScript method {name}"));
+            }
+        }
+        names
+    } else { std::collections::BTreeSet::new() };
+    if compiler.closed_numeric() {
+        use lumen_vm::bytecode::{Op, jit::llvm::{NumericBody, NumericOp, NumericTarget}};
+        let mut graph = Vec::new();
+        for p in protos.iter().filter(|p| p.data.is_static) {
+            if p.data.rest || p.data.coroutine {
+                return Err("GDScript coroutine or varargs require the runtime".into());
+            }
+            let mut body = NumericBody::new(p, 1..usize::from(p.nparams));
+            for (pc, i) in p.insns() {
+                match i.op() {
+                    Some(Op::GetUpval) if i.b() == 0 => {
+                        body.bind(pc, i.a(), NumericTarget::Namespace("class".into()));
+                    }
+                    Some(Op::Method) => {
+                        let name = p.consts[i.k()].as_string_like().ok_or("unknown GDScript method")?;
+                        if !names.contains(name) {
+                            return Err(format!("method {name} is not a local static function"));
+                        }
+                        body.ops.insert(pc, NumericOp::Member {
+                            base: i.b(), namespace: "class".into(),
+                            target: NumericTarget::Function(name.into()), method: true,
+                        });
+                    }
+                    Some(Op::GetGlobal) => {
+                        let Some(name) = p.consts[i.k()].as_string_like() else { continue };
+                        if names.contains(name) { continue; }
+                        // GDScript clamps asin/acos, and its min/max handle
+                        // unordered operands differently from IEEE minima.
+                        let target = match name {
+                            "abs" => NumericTarget::Absolute,
+                            #[cfg(feature = "aot-builtins")]
+                            "absf" => NumericTarget::Absolute,
+                            #[cfg(feature = "aot-builtins")]
+                            "ceil" | "floor" | "round" | "ceilf" | "floorf" | "roundf" =>
+                                compiler.math_target(name.trim_end_matches('f'))?,
+                            #[cfg(feature = "aot-builtins")]
+                            "sqrt" | "atan" | "atan2" | "sin" | "cos" | "tan" | "sinh" | "cosh"
+                            | "tanh" | "exp" | "log" | "pow" => compiler.math_target(name)?,
+                            _ => continue,
+                        };
+                        body.bind(pc, i.a(), target);
+                    }
+                    _ => {}
+                }
+            }
+            graph.push(body);
+        }
+        if graph.len() != names.len() {
+            return Err("GDScript declarations do not match the compiled class".into());
+        }
+        compiler.add_numeric(&rt, &graph)?;
+        return Ok(());
+    }
+    for p in protos {
         // Even static methods reserve R0 for the implicit receiver.
         let user = usize::from(p.data.is_static)..usize::from(p.nparams);
+        #[cfg(feature = "aot-lowering")]
+        if compiler.managed() {
+            use crate::lang::ext;
+            use lumen_vm::bytecode::{Op, jit::llvm::ManagedOp as M};
+            use lumen_vm::aot_abi::FROM_END;
+            if !compiler.wants_function(&p.name) { continue; }
+            #[cfg(feature = "aot-suspension")]
+            if compiler.resume_mode().is_some() {
+                use lumen_vm::{aot_abi as abi, bytecode::jit::llvm::{ResumeBody, ResumeOp}};
+                if !p.data.is_static || p.data.rest || !p.data.coroutine ||
+                    p.data.required != p.data.nuser || !p.protos.is_empty() {
+                    return Err("GDScript suspension needs a static method awaiting a signal".into());
+                }
+                let mut plan = ResumeBody::new(&p, user, abi::TASK);
+                for (pc, i) in p.insns() {
+                    let op = match i.opcode() {
+                        ext::AWAIT => ResumeOp::Pause { src: i.b(), dst: i.a(), reason: abi::WAITING,
+                            next: pc + usize::from(i.len) },
+                        ext::BIN if i.aux == 0 => ResumeOp::Numeric(M::Arithmetic {
+                            dst: i.a(), left: i.b(), right: i.c(), op: Op::Add }),
+                        _ => continue,
+                    };
+                    plan.ops.insert(pc, op);
+                }
+                compiler.add_resumable(plan)?;
+                continue;
+            }
+            if !p.data.is_static || p.data.rest || p.data.coroutine {
+                return Err("managed GDScript requires a static fixed-arity method".into());
+            }
+            #[cfg(feature = "aot-control")]
+            if !p.protos.is_empty() {
+                use lumen_vm::bytecode::jit::llvm::{ControlOp, ManagedBody};
+                if p.protos.iter().any(|child| child.data.rest || child.data.coroutine) {
+                    return Err("unsupported GDScript lambda parameters".into());
+                }
+                let bodies = ManagedBody::lexical_pair(&p, 1, true, |proto, i| {
+                    let (a, b, c) = (i.a(), i.b(), i.c());
+                    Ok(match i.opcode() {
+                        ext::LAMBDA if c == 1 => Some(M::Alias { dst: a, src: a }),
+                        ext::BIN if i.aux == 0 => Some(M::Arithmetic { dst: a, left: b, right: c, op: Op::Add }),
+                        _ if i.op() == Some(Op::Method)
+                            && proto.consts[i.k()].as_string_like() == Some("call") =>
+                            Some(ControlOp::Method { dst: a, src: b }.into()),
+                        _ => None,
+                    })
+                })?;
+                compiler.add_control(&rt, &bodies, 0)?;
+                continue;
+            }
+            let length = p.insns().any(|(_, i)| i.op() == Some(Op::GetGlobal)
+                && p.consts[i.k()].as_string_like() == Some("len"));
+            if length && names.contains("len") { return Err("shadowed GDScript len binding".into()); }
+            compiler.add_managed(&rt, &p, user, None, |_, i| {
+                let (a, b, c) = (i.a(), i.b(), i.c());
+                if let Some(key) = M::literal(i).and_then(|k| p.consts.get(k)?.as_string_like()) {
+                    let bytes = key.as_bytes().to_vec();
+                    return Ok(Some(if length {
+                        M::Text { dst: a, mode: lumen_vm::aot_abi::CODE_POINTS, bytes }
+                    } else { M::Key { dst: a, bytes } }));
+                }
+                Ok(match i.opcode() {
+                    _ if length && i.op() == Some(Op::GetGlobal)
+                        && p.consts[i.k()].as_string_like() == Some("len") => Some(M::LengthFunction { dst: a }),
+                    _ if length && i.op() == Some(Op::Call) => M::length_call(i, false),
+                    ext::NEWARRAY => Some(M::Dense { dst: a, count: i.aux as usize, first: Some(b), policy: FROM_END, integer_only: false }),
+                    ext::NEWDICT => Some(M::Dictionary { dst: a, capacity: i.aux as usize, first: Some(b) }),
+                    ext::SETI => Some(M::Write { array: a, index: b, src: c }),
+                    ext::BIN if i.aux == 0 => Some(M::Arithmetic { dst: a, left: b, right: c, op: Op::Add }),
+                    _ => None,
+                })
+            })?;
+            continue;
+        }
         compiler.add_with_fields(&rt, &p, user, 0, |i, fields| {
             if !p.data.is_static || p.data.rest || p.data.coroutine {
                 return None;
@@ -843,6 +1044,7 @@ pub fn compile_llvm(path: &Path, compiler: &mut lumen_vm::bytecode::jit::llvm::C
 /// Compile the script at `path` and every script it loads into a native image (AOT-MC); also
 /// the functions left to the interpreter and the JIT. No image when no function compiled.
 #[allow(clippy::type_complexity)]
+#[cfg(feature = "jit")]
 pub fn compile_native(path: &Path) -> Result<(Option<Vec<u8>>, Vec<(String, String)>), String> {
     use lumen_vm::bytecode::jit::aot;
     let bc = compile_file(path)?;
@@ -855,6 +1057,10 @@ pub fn compile_native(path: &Path) -> Result<(Option<Vec<u8>>, Vec<(String, Stri
 
 /// Compile the script at `path` and every script it loads into an image.
 pub fn compile_file(path: &Path) -> Result<Vec<u8>, String> {
+    compile_with_class(path).map(|(image, _)| image)
+}
+
+fn compile_with_class(path: &Path) -> Result<(Vec<u8>, Rc<crate::ast::Class>), String> {
     let mut rt = Runtime::new();
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     crate::cli::setup_project(&mut rt, &dir);
@@ -862,8 +1068,8 @@ pub fn compile_file(path: &Path) -> Result<Vec<u8>, String> {
     rt.defer_static_init = true;
     let rel = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let key = crate::compile::normalize_path(&rel);
-    crate::compile::load_script(&mut rt, &rel).map_err(|e| {
+    let (_, class) = crate::compile::load_uncached(&mut rt, key.as_str().into()).map_err(|e| {
         e.errors.iter().map(|(l, m)| format!("{}:{l}: {m}", path.display())).collect::<Vec<_>>().join("\n")
     })?;
-    encode(&rt, &key)
+    Ok((encode(&rt, &key)?, class))
 }

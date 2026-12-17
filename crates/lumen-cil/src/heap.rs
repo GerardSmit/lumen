@@ -30,7 +30,9 @@
 
 use std::alloc::Layout;
 use std::cell::{Cell, OnceCell};
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use lumen_vm::bytecode::Closure;
 use lumen_vm::collect::{collect, CollectHost, Stats};
@@ -38,7 +40,7 @@ use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Visitor};
 
 use crate::runtime::Runtime;
 use crate::types::method_table::Shape;
-use crate::types::{MethodId, MethodTable, TypeId};
+use crate::types::{MethodId, MethodTable, Store, TypeId};
 use crate::value::Value;
 
 /// A native: the arguments (`this` first for instance methods). Void natives return `Null`.
@@ -109,9 +111,110 @@ pub enum ObjData {
     Method(MethodFn),
     Native(NativeFn),
     Cell(Value),
+    /// A static field whose address has escaped to managed code.
+    Static(StaticSlot),
+    /// Distinct owners of interior pointers in a shared pin register.
+    Pins(Box<PinSet>),
     /// The stack trace an exception carries in its `_stackTrace` field (`exceptions.rs`).
     Trace(Vec<crate::exceptions::TraceFrame>),
     Op(Rc<OpFn>),
+}
+
+/// Addressable statics use field storage, not a byte inside a tagged Value.
+/// A narrow store must change only the declared width. A reference word
+/// owns a strong count even when the last write was through a managed ref.
+pub struct StaticSlot {
+    word: Cell<u64>,
+    store: Store,
+}
+
+impl StaticSlot {
+    pub(crate) fn new(store: Store, value: &Value) -> Self {
+        debug_assert_ne!(store, Store::Struct);
+        let slot = Self { word: Cell::new(0), store };
+        slot.set(value);
+        slot
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.word.as_ptr() as usize
+    }
+
+    pub(crate) fn get(&self) -> Value {
+        // SAFETY: the initialized word holds exactly one field of this kind.
+        unsafe { crate::corelib::mem::load(self.address(), self.store) }
+    }
+
+    pub(crate) fn set(&self, value: &Value) {
+        // SAFETY: the field is writable and at most eight bytes wide.
+        unsafe { crate::corelib::mem::store(self.address(), self.store, value) };
+    }
+
+    fn clear(&self) {
+        if self.store == Store::Ref {
+            let w = self.word.replace(0) as usize;
+            if w != 0 {
+                // SAFETY: take the count previously owned by the word.
+                unsafe { release_word(w) };
+            }
+        }
+    }
+}
+
+impl Drop for StaticSlot {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Keep one count per distinct object. The index never outlives the strong
+/// handles and the vector allows incremental tracing from a saved index.
+#[derive(Default)]
+pub struct PinSet {
+    owners: Vec<Gc<Obj>>,
+    addresses: HashSet<usize>,
+}
+
+impl PinSet {
+    fn insert(&mut self, owner: &Gc<Obj>) {
+        if self.addresses.insert(Gc::as_ptr(owner) as usize) {
+            self.owners.push(owner.clone());
+        }
+    }
+
+    fn extend(&mut self, owner: &Gc<Obj>) {
+        let obj = owner.borrow();
+        if !obj.is_managed() {
+            if let ObjData::Pins(set) = obj.data() {
+                for g in &set.owners {
+                    self.insert(g);
+                }
+                return;
+            }
+        }
+        self.insert(owner);
+    }
+}
+
+/// Repeated visits to a site can leave multiple live interior pointers.
+/// Keep the common case of one object allocation-free, then accumulate
+/// owners in a counted, traceable VM object rather than replacing a root.
+pub(crate) fn pin_union(old: &Value, incoming: &Value) -> Value {
+    let Value::Obj(next) = incoming else { return old.clone() };
+    let Value::Obj(prior) = old else { return incoming.clone() };
+    if Gc::ptr_eq(prior, next) {
+        return old.clone();
+    }
+    if !prior.borrow().is_managed() {
+        if let ObjData::Pins(set) = prior.borrow_mut().data_mut() {
+            set.extend(next);
+            return old.clone();
+        }
+    }
+    let mut set = Box::<PinSet>::default();
+    set.extend(prior);
+    set.extend(next);
+    Value::Obj(alloc(NO_TYPE, ObjData::Pins(set)))
 }
 
 /// The type handle of objects that are not instances of a managed type (functions, cells).
@@ -142,10 +245,72 @@ const _: () = assert!(BOX_BYTES == REF_BIAS + 8);
 /// Slot sizes (box included): the inline body of an object is the slot minus [`BOX_BYTES`].
 pub const SLOT_CLASSES: [usize; 8] = [BOX_BYTES, 32, 48, 64, 96, 160, 288, 544];
 
+// Report the managed layout, including the sync word and eight-byte
+// alignment. Slab padding, the VM's reference counter and native bookkeeping
+// are not part of a managed object. A large external body is counted once.
+thread_local! {
+    static THREAD_ALLOCATED: Cell<u64> = const { Cell::new(0) };
+}
+static TOTAL_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn managed_size(data_off: usize, body_bytes: usize) -> u64 {
+    (8 + data_off as u64 + body_bytes as u64).next_multiple_of(8)
+}
+
+#[inline]
+fn account_allocation(data_off: usize, body_bytes: usize) {
+    let bytes = managed_size(data_off, body_bytes);
+    THREAD_ALLOCATED.with(|c| c.set(c.get().wrapping_add(bytes)));
+    TOTAL_ALLOCATED.fetch_add(bytes, Relaxed);
+    LIVE_BYTES.fetch_add(bytes, Relaxed);
+}
+
+pub(crate) fn thread_allocated_bytes() -> i64 {
+    THREAD_ALLOCATED.with(Cell::get) as i64
+}
+
+/// Managed Thread.Start bodies may run on the waiting caller's host
+/// thread. Give each body its own counter, preserving nested callers.
+pub(crate) fn enter_managed_thread(bytes: &mut u64) -> impl Drop + '_ {
+    struct Restore<'a>(&'a mut u64, u64, std::marker::PhantomData<Rc<()>>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            *self.0 = THREAD_ALLOCATED.with(|c| c.replace(self.1));
+        }
+    }
+    let previous = THREAD_ALLOCATED.with(|c| c.replace(*bytes));
+    Restore(bytes, previous, std::marker::PhantomData)
+}
+
+pub(crate) fn total_allocated_bytes() -> i64 {
+    TOTAL_ALLOCATED.load(Relaxed) as i64
+}
+
+pub(crate) fn live_bytes() -> i64 {
+    LIVE_BYTES.load(Relaxed) as i64
+}
+
+/// The CIL payload reserves the VM's per-box flag for literal storage.
+/// A frozen string has no outgoing references and its intern table keeps
+/// it alive. It does not participate in this heap's cycle counts or marks.
+#[inline]
+pub(crate) fn frozen(object: &GcBox<Obj>) -> bool {
+    cfg!(feature = "frozen-literals") && object.flagged()
+}
+
+#[inline]
+fn edge<V: Visitor<Obj>>(object: &GcBox<Obj>, v: &mut V) {
+    if !frozen(object) {
+        v.strong(object);
+    }
+}
+
 #[inline]
 fn val<V: Visitor<Obj>>(x: &Value, v: &mut V) {
     match x {
-        Value::Obj(g) | Value::Func(g) | Value::Cell(g) => v.strong(g),
+        Value::Obj(g) | Value::Func(g) | Value::Cell(g) => edge(g, v),
         _ => {}
     }
 }
@@ -392,9 +557,10 @@ impl Drop for Obj {
             }
             return;
         }
+        let n = self.body_len();
+        LIVE_BYTES.fetch_sub(managed_size(self.method_table().data_off as usize, n), Relaxed);
         self.release_refs();
         if self.external() {
-            let n = self.body_len();
             // SAFETY: the external body was allocated with this layout in `alloc_body`.
             unsafe { std::alloc::dealloc(self.body(), Layout::from_size_align_unchecked(n.max(8), 8)) };
         }
@@ -426,13 +592,22 @@ unsafe impl GcPayload for Obj {
                 }
                 ObjData::Native(_) | ObjData::Op(_) | ObjData::Trace(_) => {}
                 ObjData::Cell(x) => val(x, v),
+                ObjData::Static(slot) => {
+                    if slot.store == Store::Ref && slot.word.get() != 0 {
+                        // SAFETY: this reference word holds one strong count.
+                        edge(unsafe { &*box_of(slot.word.get() as usize) }, v);
+                    }
+                }
+                ObjData::Pins(set) => {
+                    return lumen_vm::collect::trace_slice(set.owners.iter(), from, limit, |g| edge(g, v));
+                }
             }
             return None;
         }
         self.for_each_ref(from, limit, |p| {
             let w = unsafe { *p };
             if w != 0 {
-                v.strong(unsafe { &*box_of(w) });
+                edge(unsafe { &*box_of(w) }, v);
             }
         })
     }
@@ -444,6 +619,11 @@ unsafe impl GcPayload for Obj {
                 ObjData::Native(_) => {}
                 ObjData::Op(f) => *f = Rc::new(|_, _| Ok(Value::Null)),
                 ObjData::Cell(x) => *x = Value::Null,
+                ObjData::Static(slot) => slot.clear(),
+                ObjData::Pins(set) => {
+                    set.addresses.clear();
+                    set.owners.clear();
+                }
                 ObjData::Trace(t) => t.clear(),
             }
         } else {
@@ -456,8 +636,17 @@ unsafe impl GcPayload for Obj {
 
 // SAFETY: every managed reference word owns a count. Methods report their
 // own upvalues and unique constants. Native closures keep counted roots.
-// Arrays have fixed length and a method can install a better body only once.
-unsafe impl lumen_vm::collect::compact::Counted for Obj {}
+// Pin sets trace each strong count once and only append while reachable.
+unsafe impl lumen_vm::collect::compact::Counted for Obj {
+    fn trace_bound(&self) -> usize {
+        if !self.is_managed() {
+            if let ObjData::Pins(set) = self.data() {
+                return set.owners.len();
+            }
+        }
+        usize::MAX
+    }
+}
 
 impl lumen_vm::collect::compact::ThreadHeap for Obj {
     fn with_heap<R>(f: impl FnOnce(&Heap<Self>) -> R) -> R {
@@ -483,22 +672,29 @@ lumen_vm::thread_state! {
 }
 
 fn class_for(tail_bytes: usize) -> Option<usize> {
-    SLOT_CLASSES.iter().position(|&s| s >= BOX_BYTES + tail_bytes)
+    let bytes = BOX_BYTES.checked_add(tail_bytes)?;
+    SLOT_CLASSES.iter().position(|&s| s >= bytes)
 }
 
 /// A zeroed slot of class `class` holding an object with method table `mt`.
 fn alloc_slot(class: usize, mt: *const MethodTable) -> Gc<Obj> {
-    CilHeap::with(|s| {
-        let p = s.heap.alloc(class);
-        // SAFETY: `p` is a fresh slot of `SLOT_CLASSES[class]` bytes; the box is written whole
-        // before anything observes it, and the tail is zeroed.
-        unsafe {
-            p.write(GcBox::new(Obj { scratch: GcScratch::new(), sync: Cell::new(0), mt, mt_high: Default::default() }));
-            let tail = (p as *mut u8).add(BOX_BYTES);
-            std::ptr::write_bytes(tail, 0, SLOT_CLASSES[class] - BOX_BYTES);
-            Gc::from_raw(p)
-        }
-    })
+    try_alloc_slot(class, mt).unwrap_or_else(|| std::alloc::handle_alloc_error(Layout::new::<GcBox<Obj>>()))
+}
+
+fn try_alloc_slot(class: usize, mt: *const MethodTable) -> Option<Gc<Obj>> {
+    CilHeap::with(|s| try_alloc_slot_in(&s.heap, class, mt))
+}
+
+fn try_alloc_slot_in(heap: &Heap<Obj>, class: usize, mt: *const MethodTable) -> Option<Gc<Obj>> {
+    let p = heap.try_alloc(class, usize::MAX).ok()?;
+    // SAFETY: `p` is a fresh slot of `SLOT_CLASSES[class]` bytes. The box is
+    // written whole before anything observes it, and the tail is zeroed.
+    unsafe {
+        p.write(GcBox::new(Obj { scratch: GcScratch::new(), sync: Cell::new(0), mt, mt_high: Default::default() }));
+        let tail = (p as *mut u8).add(BOX_BYTES);
+        std::ptr::write_bytes(tail, 0, SLOT_CLASSES[class] - BOX_BYTES);
+        Some(Gc::from_raw(p))
+    }
 }
 
 /// A function, native or cell object.
@@ -512,25 +708,37 @@ pub fn alloc(_ty: TypeId, data: ObjData) -> Gc<Obj> {
 /// An object whose body starts `data_off` bytes after the reference and is `body_bytes` long,
 /// in the smallest slot that holds it, or with the body outside the slot when it does not fit.
 fn alloc_body(mt: *const MethodTable, data_off: usize, body_bytes: usize) -> Gc<Obj> {
-    if let Some(class) = class_for(data_off - 8 + body_bytes) {
-        return alloc_slot(class, mt);
+    try_alloc_body(mt, data_off, body_bytes).unwrap_or_else(|| std::alloc::handle_alloc_error(Layout::new::<GcBox<Obj>>()))
+}
+
+fn try_alloc_body(mt: *const MethodTable, data_off: usize, body_bytes: usize) -> Option<Gc<Obj>> {
+    if let Some(class) = class_for((data_off - 8).checked_add(body_bytes)?) {
+        let g = try_alloc_slot(class, mt)?;
+        account_allocation(data_off, body_bytes);
+        return Some(g);
     }
     let ptr_off = (data_off + 7) & !7;
-    let class = class_for(ptr_off - 8 + 8).expect("external body pointer fits a slot");
-    let g = alloc_slot(class, mt);
-    let n = body_bytes.max(8);
-    // SAFETY: a nonzero size and a power-of-two alignment.
-    let body = unsafe { std::alloc::alloc_zeroed(Layout::from_size_align_unchecked(n, 8)) };
+    let class = class_for(ptr_off)?;
+    let layout = Layout::from_size_align(body_bytes.max(8), 8).ok()?;
+    // Allocate the body first. Dropping a partial object would trace fields
+    // outside the header before the external storage had been installed.
+    let body = unsafe { std::alloc::alloc_zeroed(layout) };
     if body.is_null() {
-        std::alloc::handle_alloc_error(Layout::from_size_align(n, 8).unwrap());
+        return None;
     }
+    let Some(g) = try_alloc_slot(class, mt) else {
+        // SAFETY: no object owns this allocation yet.
+        unsafe { std::alloc::dealloc(body, layout) };
+        return None;
+    };
     // SAFETY: the pointer goes where `Obj::body` expects it, in the slot's zeroed tail.
     unsafe {
         let obj = &*(*Gc::as_ptr(&g)).as_ptr();
         *((obj.ref_addr() + ptr_off) as *mut *mut u8) = body;
         obj.sync.set(obj.sync.get() | EXTERNAL);
     }
-    g
+    account_allocation(data_off, body_bytes);
+    Some(g)
 }
 
 /// A zeroed instance of the class or box whose record is `mt` (`base_size` counts the sync
@@ -541,36 +749,77 @@ pub fn alloc_object(mt: &MethodTable) -> Gc<Obj> {
 
 /// A zeroed single-dimensional array of `len` elements.
 pub fn alloc_sz_array(mt: &MethodTable, len: usize) -> Gc<Obj> {
-    let g = alloc_body(mt, 16, len * mt.component_size());
+    try_alloc_sz_array(mt, len).unwrap_or_else(|| std::alloc::handle_alloc_error(Layout::new::<GcBox<Obj>>()))
+}
+
+pub(crate) fn try_alloc_sz_array(mt: &MethodTable, len: usize) -> Option<Gc<Obj>> {
+    let word = u32::try_from(len).ok()?;
+    let g = try_alloc_body(mt, 16, len.checked_mul(mt.component_size())?)?;
     // SAFETY: the length word is inline in every array.
-    unsafe { *((Gc::as_ptr(&g).cast::<u8>().add(REF_BIAS + 8)) as *mut u32) = len as u32 };
-    g
+    unsafe { *((Gc::as_ptr(&g).cast::<u8>().add(REF_BIAS + 8)) as *mut u32) = word };
+    Some(g)
 }
 
 /// A zeroed multi-dimensional array: `dims` are the lengths, `bounds` the lower bounds.
 pub fn alloc_md_array(mt: &MethodTable, dims: &[u32], bounds: &[i32]) -> Gc<Obj> {
-    let total: usize = dims.iter().map(|&d| d as usize).product();
+    try_alloc_md_array(mt, dims, bounds).unwrap_or_else(|| std::alloc::handle_alloc_error(Layout::new::<GcBox<Obj>>()))
+}
+
+pub(crate) fn try_alloc_md_array(mt: &MethodTable, dims: &[u32], bounds: &[i32]) -> Option<Gc<Obj>> {
+    let total = dims.iter().try_fold(1u32, |n, &d| n.checked_mul(d))?;
     let rank = dims.len();
-    let g = alloc_body(mt, 16 + 8 * rank, total * mt.component_size());
+    if rank != usize::from(mt.rank) || rank == 0 || rank > 32 {
+        return None;
+    }
+    let g = try_alloc_body(mt, 16 + 8 * rank, (total as usize).checked_mul(mt.component_size())?)?;
     // SAFETY: the header words are inline.
     unsafe {
         let base = Gc::as_ptr(&g).cast::<u8>().add(REF_BIAS);
-        *(base.add(8) as *mut u32) = total as u32;
+        *(base.add(8) as *mut u32) = total;
         for (i, &d) in dims.iter().enumerate() {
             *(base.add(16 + 4 * i) as *mut u32) = d;
             *(base.add(16 + 4 * rank + 4 * i) as *mut i32) = bounds.get(i).copied().unwrap_or(0);
         }
     }
-    g
+    Some(g)
 }
 
 /// A string of `len` chars, all zero (and the terminating NUL).
 pub fn alloc_string(mt: &MethodTable, len: usize) -> Gc<Obj> {
-    let g = alloc_body(mt, 12, (len + 1) * 2);
     debug_assert_eq!(mt.shape, Shape::String);
-    // SAFETY: the length word is inline.
+    string_length(alloc_body(mt, 12, (len + 1) * 2), len)
+}
+
+fn string_length(g: Gc<Obj>, len: usize) -> Gc<Obj> {
+    // SAFETY: the length word of a fresh string is inline.
     unsafe { *((Gc::as_ptr(&g).cast::<u8>().add(REF_BIAS + 8)) as *mut u32) = len as u32 };
     g
+}
+
+/// Non-collectible inline string literals have no edges to trace. Keep
+/// their slabs outside cycle collection, with the same counted handles
+/// and layout as ordinary strings. A runtime with no literals pays for
+/// no slabs. Larger strings stay on the ordinary allocation path.
+#[cfg(feature = "frozen-literals")]
+#[derive(Default)]
+pub(super) struct FrozenStrings(OnceCell<Box<Heap<Obj>>>);
+
+#[cfg(feature = "frozen-literals")]
+impl FrozenStrings {
+    pub(super) fn try_alloc(&self, mt: &MethodTable, len: usize) -> Option<Gc<Obj>> {
+        debug_assert_eq!(mt.shape, Shape::String);
+        let bytes = len.checked_add(1)?.checked_mul(2)?;
+        let class = class_for(4usize.checked_add(bytes)?)?;
+        // SAFETY: a boxed heap keeps a stable address. No allocation can
+        // occur before it is in the box. Slabs detach on runtime teardown.
+        let heap = self.0.get_or_init(|| Box::new(unsafe { Heap::new() }));
+        let g = try_alloc_slot_in(heap, class, mt)?;
+        g.set_flag();
+        // GC.GetTotalMemory includes the live storage, even though no
+        // thread allocated these bytes from the managed application heap.
+        LIVE_BYTES.fetch_add(managed_size(12, bytes), Relaxed);
+        Some(string_length(g, len))
+    }
 }
 
 /// The payload of `g`, without a borrow guard.
@@ -590,5 +839,136 @@ impl CollectHost<Obj> for CilCollect {}
 /// Run the shared cycle collector over the current thread's heap.
 pub fn collect_garbage() -> Stats {
     CilHeap::with(|s| collect(&s.heap, &mut CilCollect))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::method_table::flags;
+
+    #[test]
+    fn count_managed_layouts_only_after_successful_allocation() {
+        let object = Box::leak(MethodTable::new(0, 0, 24));
+        let string = Box::leak(MethodTable::new(1, flags::HAS_COMPONENT_SIZE | 2, 22));
+        string.data_off = 12;
+        string.shape = Shape::String;
+        let matrix = Box::leak(MethodTable::new(2, flags::HAS_COMPONENT_SIZE | 4, 40));
+        matrix.shape = Shape::MdArray;
+        matrix.rank = 2;
+        matrix.data_off = 32;
+        let start = thread_allocated_bytes();
+        let _cell = alloc(NO_TYPE, ObjData::Cell(Value::Null));
+        assert!(try_alloc_md_array(matrix, &[u32::MAX, 2], &[]).is_none());
+        assert_eq!(thread_allocated_bytes(), start);
+        let values = (alloc_object(object), alloc_string(string, 5), alloc_md_array(matrix, &[2, 3], &[]));
+        let end = start + 24 + 32 + 64;
+        assert_eq!(thread_allocated_bytes(), end);
+        drop(values);
+        assert_eq!(thread_allocated_bytes(), end);
+        assert!(total_allocated_bytes() >= end);
+    }
+
+    #[cfg(feature = "frozen-literals")]
+    #[test]
+    fn frozen_literals_have_separate_storage_and_regular_counted_lifetimes() {
+        let mt = Box::leak(MethodTable::new(1, flags::HAS_COMPONENT_SIZE | 2, 22));
+        mt.data_off = 12;
+        mt.shape = Shape::String;
+        let literals = FrozenStrings::default();
+        assert!(literals.try_alloc(mt, usize::MAX).is_none());
+        assert!(literals.try_alloc(mt, SLOT_CLASSES[7]).is_none());
+        assert!(literals.0.get().is_none());
+        let before = thread_allocated_bytes();
+        let g = literals.try_alloc(mt, 3).unwrap();
+        assert_eq!(thread_allocated_bytes(), before);
+        assert!(literals.0.get().unwrap().owns(&g));
+        assert!(frozen(&g));
+        let ordinary = alloc_string(mt, 3);
+        assert_eq!(thread_allocated_bytes(), before + 32);
+        assert!(!frozen(&ordinary));
+        CilHeap::with(|state| {
+            assert!(state.heap.owns(&ordinary));
+            assert!(!state.heap.owns(&g));
+        });
+        let holder = alloc(NO_TYPE, ObjData::Cell(Value::Obj(g.clone())));
+        for _ in 0..3 {
+            collect_garbage();
+            assert_eq!(g.gc_refs(), 0);
+            assert!(!g.gc_marked());
+        }
+        let weak = Gc::downgrade(&g);
+        drop(literals);
+        drop(g);
+        assert!(weak.upgrade().is_some());
+        drop(holder);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn managed_thread_allocations_are_separate_from_the_waiting_caller() {
+        let mt = Box::leak(MethodTable::new(0, 0, 24));
+        let start = thread_allocated_bytes();
+        let total = total_allocated_bytes();
+        let mut bytes = 0;
+        {
+            let _thread = enter_managed_thread(&mut bytes);
+            assert_eq!(thread_allocated_bytes(), 0);
+            let _first = alloc_object(mt);
+            {
+                let mut nested = 0;
+                let _nested = enter_managed_thread(&mut nested);
+                let _second = alloc_object(mt);
+                assert_eq!(thread_allocated_bytes(), 24);
+            }
+            assert_eq!(thread_allocated_bytes(), 24);
+        }
+        assert_eq!(bytes, 24);
+        {
+            let _resume = enter_managed_thread(&mut bytes);
+            assert_eq!(thread_allocated_bytes(), 24);
+        }
+        assert_eq!(thread_allocated_bytes(), start);
+        assert!(total_allocated_bytes() >= total + 48);
+    }
+
+    #[test]
+    fn static_slots_reload_the_declared_width_and_release_reference_words() {
+        let short = StaticSlot::new(Store::I2, &Value::i4(-1));
+        // SAFETY: this is the same address exposed by ldsflda for a short.
+        unsafe { crate::corelib::mem::write(short.address(), 42_i16) };
+        assert_eq!(short.get().as_i4(), Some(42));
+        let mt = Box::leak(MethodTable::new(0, 0, 24));
+        let g = alloc_object(mt);
+        let slot = StaticSlot::new(Store::Ref, &Value::Obj(g.clone()));
+        assert_eq!(Gc::strong_count(&g), 2);
+        slot.set(&Value::Null);
+        assert_eq!(Gc::strong_count(&g), 1);
+        // SAFETY: a managed reference is written through a ref object.
+        unsafe { crate::corelib::mem::store(slot.address(), Store::Ref, &Value::Obj(g.clone())) };
+        assert_eq!(Gc::strong_count(&g), 2);
+        drop(slot);
+        assert_eq!(Gc::strong_count(&g), 1);
+    }
+
+    #[test]
+    fn grouped_pins_deduplicate_and_release_counted_owners() {
+        let mt = Box::leak(MethodTable::new(0, 0, 24));
+        let first = alloc_object(mt);
+        let other = alloc_object(mt);
+        let start = thread_allocated_bytes();
+        let mut group = Value::Null;
+        for _ in 0..64 {
+            group = pin_union(&group, &Value::Obj(first.clone()));
+            group = pin_union(&group, &Value::Obj(other.clone()));
+        }
+        assert_eq!(Gc::strong_count(&first), 2);
+        assert_eq!(Gc::strong_count(&other), 2);
+        assert_eq!(thread_allocated_bytes(), start);
+        collect_garbage();
+        assert_eq!(Gc::strong_count(&first), 2);
+        drop(group);
+        assert_eq!(Gc::strong_count(&first), 1);
+        assert_eq!(Gc::strong_count(&other), 1);
+    }
 }
 

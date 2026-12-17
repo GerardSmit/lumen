@@ -17,6 +17,28 @@ fn run_in_web_realm(name: &'static str, source: &'static str) {
 }
 
 #[test]
+fn web_uses_the_hosts_shared_timeline_for_source_and_precompiled_boot() {
+    use lumen_host::performance_timeline::{SNAPSHOT, SOURCE};
+    let extension = lumen_web::extension();
+    assert_eq!(extension.js_init, Some(SOURCE));
+    assert_eq!(extension.js_init_snapshot.map(<[u8]>::as_ptr), SNAPSHOT.map(<[u8]>::as_ptr));
+    run_in_web_realm("timeline", r#"
+        const mark = performance.mark("solo");
+        mark.name === "solo" && performance.getEntriesByName("solo")[0] === mark;
+    "#);
+}
+
+#[test]
+fn omitted_services_are_absent_from_the_global_object() {
+    #[cfg(not(feature = "fetch"))]
+    run_in_web_realm("no-transport", "typeof fetch==='undefined' && typeof WebSocket==='undefined'");
+    #[cfg(not(feature = "wasm"))]
+    run_in_web_realm("no-wasm", "typeof WebAssembly==='undefined'");
+    #[cfg(not(feature = "webcrypto"))]
+    run_in_web_realm("no-crypto", "typeof crypto==='undefined'");
+}
+
+#[test]
 fn lazy_provider_keeps_replacement_and_publishes_native_messaging() {
     run_in_web_realm(
         "lazy-replacement",
@@ -58,6 +80,7 @@ fn navigator_is_a_native_navigator_with_a_prototype_user_agent() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn raw_transport_namespaces_are_not_left_on_the_global() {
     run_in_web_realm(
         "no-raw-namespaces",

@@ -151,7 +151,7 @@ fn rewrap_int(it: &mut Interp, cls: &Obj, v: Value) -> Value {
     Value::Obj(Object::with_cls(cls.clone(), Kind::Int(b)))
 }
 
-fn int_from_value(it: &mut Interp, x: &Value, base: Option<i64>) -> R<Value> {
+pub(crate) fn int_from_value(it: &mut Interp, x: &Value, base: Option<i64>) -> R<Value> {
     if let Some(b) = base {
         if !(b == 0 || (2..=36).contains(&b)) {
             return Err(it.value_error("int() base must be >= 2 and <= 36, or 0"));

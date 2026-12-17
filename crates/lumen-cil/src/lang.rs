@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 
+#[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{EqSpec, ExtJit, JitSpec};
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Operand, Proto, Site, Storage, VmError,
@@ -108,60 +109,101 @@ impl Lang for Runtime {
         Value::r4(n)
     }
 
+    #[cfg(feature = "jit")]
     const JIT: Option<JitSpec> = Some(crate::jit::SPEC);
+    #[cfg(feature = "jit")]
     const JIT_EQ: Option<EqSpec> = Some(crate::jit::EQ);
+    #[cfg(feature = "jit")]
     const JIT_I32: Option<u8> = Some(crate::value::T_I4);
+    #[cfg(feature = "jit")]
     const JIT_F32: Option<u8> = Some(crate::value::T_R4);
+    #[cfg(feature = "jit")]
     const JIT_FACTS: bool = true;
+    #[cfg(feature = "jit")]
+    const JIT_TAIL_CALLS: bool = true;
 
     fn jit_plain(&self, i: &Insn) -> bool {
-        crate::jit::plain(self, i)
+        crate::translate::facts::plain(self, i)
     }
 
+    #[cfg(feature = "jit")]
     fn jit_outside_writes(&self, p: &Proto<Self>) -> Vec<u8> {
         p.data.eh.regions.iter().flat_map(|r| r.clauses.iter().map(|c| c.cont_reg).chain([r.stack_reg])).collect()
     }
+    #[cfg(feature = "jit")]
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(crate::jit::resolve_direct);
 
-    fn jit_memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
-        crate::jit::memory(i)
+    fn jit_memory(i: &Insn) -> Option<lumen_vm::bytecode::MemoryOp> {
+        crate::translate::facts::memory(i)
     }
 
+    #[cfg(feature = "jit")]
     fn jit_slot(&self, i: &Insn) -> Option<lumen_vm::bytecode::jit::FixedSlot> {
         crate::jit::slot(self, i)
     }
 
+    #[cfg(feature = "jit")]
     fn jit_pin_operand(i: &Insn) -> Option<u8> {
         (i.opcode() == crate::extops::XFER && i.b() == 1).then_some(i.a() as u8)
     }
 
+    fn tail_return(&mut self, p: &Proto<Self>, owner: &Value) {
+        let pins = objects::tail_pins(owner);
+        if !pins.is_null() && self.sig_transfers(p.data.method) {
+            self.transfer_pin(&pins);
+        }
+    }
+
+    #[cfg(feature = "jit")]
     fn jit_transfer_pin(&mut self, owner: &Value) {
         self.transfer_pin(owner);
     }
 
+    #[cfg(feature = "jit")]
     fn jit_adopt_dst(i: &Insn) -> Option<u8> {
         (i.opcode() == crate::extops::ADOPT).then_some(i.a() as u8)
     }
 
+    #[cfg(feature = "jit")]
     fn jit_can_adopt_pin(&self, owner: &Value) -> bool {
         matches!(owner, Value::Obj(_)) && !self.has_pending_pins()
     }
 
+    #[cfg(feature = "llvm")]
+    fn llvm_calls(&mut self, p: &Proto<Self>) -> lumen_vm::bytecode::jit::llvm::KernelCalls {
+        crate::llvm::calls(self, p)
+    }
+
+    #[cfg(feature = "llvm")]
+    fn llvm_can_call(&self, callee: &Value, expected: &Value) -> bool {
+        !self.debug.attached() && matches!((callee, expected), (Value::Func(a), Value::Func(b))
+            if lumen_vm::heap::Gc::as_ptr(a) == lumen_vm::heap::Gc::as_ptr(b))
+    }
+
+    #[cfg(feature = "llvm")]
+    fn llvm_value_buffer(&mut self, bytes: usize) -> usize {
+        self.vt.result_buffer(bytes)
+    }
+
+    #[cfg(feature = "jit")]
     fn jit_scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
         crate::jit::scalar(i)
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext(i: &Insn) -> ExtJit {
         crate::jit::lower(i)
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext_fast(i: &Insn) -> bool {
         // A folded generic lookup has a JIT-specific leaf.
         i.opcode() != crate::generics::GLOOKUP
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext_reads(_p: &Proto<Self>, i: &Insn) -> Option<[(u8, u8); 2]> {
-        crate::jit::reads(i)
+        crate::translate::facts::reads(i)
     }
 
     #[inline(always)]
@@ -366,13 +408,18 @@ impl Lang for Runtime {
         // A callback can move the stack: the native gets its arguments elsewhere.
         let v = match th.args(&call) {
             [] => f(self, &[]),
-            [a] => f(self, std::slice::from_ref(a)),
+            [a] => f(self, &[a.clone()]),
             [a, b] => f(self, &[a.clone(), b.clone()]),
             [a, b, c] => f(self, &[a.clone(), b.clone(), c.clone()]),
             [a, b, c, d] => f(self, &[a.clone(), b.clone(), c.clone(), d.clone()]),
-            args => f(self, args),
+            args => f(self, &args.to_vec()),
         }?;
         th.push(v);
+        if self.managed_thread_parked(th) {
+            // The scheduler returns this same result after a pause,
+            // or supplies the wait's actual status when it resolves.
+            return Ok(NativeRet::Yield(1));
+        }
         Ok(NativeRet::Return(1))
     }
 
@@ -382,8 +429,27 @@ impl Lang for Runtime {
         if let Value::Func(g) = &f {
             // SAFETY: as above.
             if let ObjData::Method(m) = unsafe { payload(g).data() } {
-                let closure = self.build_closure(th, m.method, m.body)?;
-                m.set_closure(closure);
+                if let Some(t) = self.method_initializer(m.method) {
+                    if self.needs_class_pause(th, t) {
+                        // Keep the entire argument window alive, including
+                        // any receiver inserted by delegate dispatch.
+                        let gate = self.class_call_gate(m.method, t, f.clone(), call.nargs)?;
+                        th.set_callee(&call, gate);
+                        return Ok(CallOther::Retry { nargs: call.nargs });
+                    }
+                }
+                let closure = if !m.body && self.ts.method(m.method).impl_flags & 0x20 != 0 {
+                    self.synchronized_closure(th, m.method)?
+                } else {
+                    self.build_closure(th, m.method, m.body)?
+                };
+                if self.method_initializer(m.method).is_some() {
+                    // This call is reentrant. A shared closure would bypass
+                    // the guard on other threads and after a .cctor failure.
+                    th.set_callee(&call, self.new_closure(closure));
+                } else {
+                    m.set_closure(closure);
+                }
                 return Ok(CallOther::Retry { nargs: call.nargs });
             }
         }
@@ -421,6 +487,10 @@ impl Lang for Runtime {
                 let Some(f) = self.cached_method(target) else { return false };
                 f.clone()
             }
+            extops::LDSTR => {
+                let Some(v) = self.cached_literal(i.aux) else { return false };
+                v.clone()
+            }
             extops::LDSFLD | extops::STSFLD => {
                 let field = self.ts.field(FieldId(i.aux));
                 let ty = self.ts.ty(field.owner);
@@ -454,6 +524,7 @@ impl Lang for Runtime {
     unsafe fn ext_fast(i: &Insn, regs: *mut Value, _consts: *const Value) -> bool {
         let r = |k: usize| &*regs.add(k);
         let v = match i.opcode() {
+            extops::ENDFINALLY if i.c() != 0 => return matches!(r(i.a()), Value::I4(_)),
             extops::ARITH => {
                 let Some(op) = AOp::from_u32(i.aux) else { return false };
                 match arith::arith(op, i.aux, r(i.b()), r(i.c())) {
@@ -629,38 +700,24 @@ impl Lang for Runtime {
                 let is = objects::obj_of(th.slot(b)).is_some_and(|o| o.type_id() == TypeId(i.aux));
                 th.set_slot(a, Value::bool(is));
             }
-            extops::LDSFLD => {
+            extops::LDSTR => th.set_slot(a, self.load_literal(i.aux)?),
+            extops::LDSFLD | extops::STSFLD | extops::LDSFLDA => {
                 let f = FieldId(i.aux);
-                let (owner, slot) = {
-                    let fd = self.ts.field(f);
-                    (fd.owner, fd.slot as usize)
-                };
-                self.ensure_class_init(th, owner)?;
-                let v = self.ts.statics_of(owner).borrow()[slot].clone();
-                let v = match &v {
-                    Value::Cell(_) if self.is_ref_static(f) => {
-                        let p = Self::cell_word_addr(&v).unwrap_or(0);
-                        // SAFETY: the cell holds a counted reference word.
-                        unsafe { crate::corelib::mem::load(p, crate::types::Store::Ref) }
-                    }
-                    Value::Cell(_) => Self::cell_get(&v),
-                    _ => v,
-                };
-                th.set_slot(a, v);
-            }
-            extops::STSFLD => {
-                let f = FieldId(i.aux);
-                let owner = self.ts.field(f).owner;
-                self.ensure_class_init(th, owner)?;
-                let v = th.slot(a).clone();
-                self.store_static(f, v);
+                if !self.static_ready(th, f)? {
+                    return Ok(ExtFlow::Jump(cx.pc));
+                }
+                match i.opcode() {
+                    extops::LDSFLD => th.set_slot(a, self.load_static(f)),
+                    extops::STSFLD => self.store_static(f, th.slot(a).clone()),
+                    _ => th.set_slot(a, Value::Ptr(self.static_address(f)?)),
+                }
             }
             192..=207 => return self.eh_ext(th, cx),
-            op if (extops::range::OBJECTS.0..=extops::range::OBJECTS.1).contains(&op) => self.ext_op(th, i, base)?,
-            extops::XFER | extops::ADOPT => self.pin_op(th, i, base)?,
+            op if op == extops::ARRAY_REF || (extops::range::OBJECTS.0..=extops::range::OBJECTS.1).contains(&op) => self.ext_op(th, i, base)?,
+            extops::XFER | extops::ADOPT | extops::TAIL_PINS => self.pin_op(th, i, base)?,
             extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
             extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
-            extops::FRAME..=extops::FNPTR | extops::MKREFANY | extops::REFANYVAL | extops::REFANYTYPE => self.exec_value_op(th, i, base)?,
+            extops::FRAME..=extops::FNPTR | extops::MKREFANY | extops::REFANYVAL | extops::REFANYTYPE | extops::PIN => self.exec_value_op(th, i, base)?,
             op if (extops::range::GENERICS.0..=extops::range::GENERICS.1).contains(&op) => return crate::generics::ext(self, th, cx),
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
@@ -673,6 +730,7 @@ impl Lang for Runtime {
         // NoInlining, Synchronized and NoOptimization ask for a frame of their own.
         let m = callee.data.method;
         self.ts.method(m).impl_flags & (0x08 | 0x20 | 0x40) == 0
+            && !callee.data.eh.transparent_adapter
             && callee.data.eh.regions.is_empty()
             && callee.data.lookups.is_empty()
             && !crate::async_rt::is_async(self, m)
@@ -770,12 +828,13 @@ impl Lang for Runtime {
     }
 
     const SAFEPOINTS: bool = true;
+    const YIELD_AT_POLL: bool = true;
 
     fn safepoint(&mut self, th: &mut VmThread) -> R<()> {
-        if !self.interrupted() {
-            return Ok(());
+        if self.interrupted() || self.eh.worker_failure.is_some() {
+            self.set_th(th);
+            return self.poll_interrupt();
         }
-        self.set_th(th);
-        self.poll_interrupt()
+        self.poll_managed_threads(th)
     }
 }

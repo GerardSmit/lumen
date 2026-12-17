@@ -743,6 +743,7 @@ pub(crate) fn value(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<Value> {
     Ok(value)
 }
 
+#[cfg(feature = "timers")]
 #[cfg(test)]
 mod tests {
     use super::*;

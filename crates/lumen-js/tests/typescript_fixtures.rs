@@ -8,7 +8,6 @@
 //!
 //! The goldens come from `node tests/ts_gen_goldens.mjs` (run it after changing a fixture).
 
-#![cfg(feature = "typed")]
 
 use std::path::{Path, PathBuf};
 

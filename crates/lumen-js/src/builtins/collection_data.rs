@@ -59,7 +59,7 @@ impl Payload for () {
 
 fn canonical_bits(key: &Value) -> u64 {
     match key {
-        Value::Num(n) if *n == 0.0 => 0,
+        Value::Num(n) => lumen_vm::value::number_key(*n),
         _ => PackedValue::bits_of(key),
     }
 }

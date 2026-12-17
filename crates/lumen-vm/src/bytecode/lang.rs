@@ -13,8 +13,11 @@
 
 use std::cell::Cell;
 
+#[cfg(feature = "jit")]
 use super::jit::{ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
-use super::op::{ArithOp, CmpOp, Op};
+use super::op::{ArithOp, CmpOp};
+#[cfg(feature = "jit")]
+use super::op::Op;
 use super::{Closure, FoldUses, Insn, MathCall, Moved, Operand, Proto, Storage, Thread};
 use crate::exec::{IcSlot, Suspend};
 use crate::value::VmValue;
@@ -93,6 +96,9 @@ pub enum ExtFlow<V> {
     /// The next instruction.
     Next,
     /// The instruction at this pc of the same prototype (must start an instruction).
+    /// A non-branching op may return its own pc after a successful
+    /// [`Thread::yield_at_poll`]. It must leave its inputs intact, with no
+    /// partial effect. Resuming the coroutine retries just this instruction.
     Jump(usize),
     /// Suspend the coroutine (`Yield` / `Await`); the resume values land in registers
     /// `dst..` (`want` of them, or all with `want < 0`).
@@ -219,10 +225,7 @@ pub trait Lang: Sized + 'static {
     #[inline(always)]
     fn arith_num(op: ArithOp, a: f64, b: f64) -> Option<f64> {
         Some(match op {
-            ArithOp::Add => a + b,
-            ArithOp::Sub => a - b,
-            ArithOp::Mul => a * b,
-            ArithOp::Div => a / b,
+            ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Div => return op.ieee(a, b),
             ArithOp::IDiv => (a / b).floor(),
             ArithOp::Mod => {
                 if b.is_infinite() && a.is_finite() {
@@ -550,6 +553,11 @@ pub trait Lang: Sized + 'static {
     fn frame_leave(&mut self, th: &mut Thread<Self>, ret: Option<(usize, usize)>) {
         let _ = (th, ret);
     }
+    /// A fixed-argument tail call retained an extra owner below the callee.
+    /// On successful return a language may keep any roots needed by a
+    /// borrowed result. The owner itself is dropped with the callee's slots.
+    fn tail_return(&mut self, _p: &Proto<Self>, _owner: &Self::Value) {}
+
     /// The language observes frames left by an exception ([`Lang::frame_unwind`]): tracers'
     /// "return on unwind" events, debuggers' exception stops.
     const UNWIND_HOOK: bool = false;
@@ -858,6 +866,10 @@ pub trait Lang: Sized + 'static {
     /// The language polls at loop backedges ([`Lang::safepoint`]): periodically, in the
     /// interpreter and in native code.
     const SAFEPOINTS: bool = false;
+    /// A coroutine can give control back to its scheduler at a safepoint,
+    /// without consuming or producing a bytecode value. Languages that
+    /// don't schedule threads pay no per-call dispatch cost.
+    const YIELD_AT_POLL: bool = false;
     /// A loop backedge whose tier counter is due (about every thousand turns of a loop the
     /// interpreter runs, every `SAFEPOINT_BUDGET` turns of a native loop) with
     /// [`Lang::SAFEPOINTS`], or any backedge while `attn::POLL` is raised in
@@ -878,50 +890,82 @@ pub trait Lang: Sized + 'static {
 
     /// How the shared JIT front end reads this language's values (see [`JitSpec`]); `None`
     /// keeps every prototype interpreted (the tier hooks still run).
+    #[cfg(feature = "jit")]
     const JIT: Option<JitSpec> = None;
     /// An otherwise unguarded argument can be supplied as a number by a
     /// standalone C caller. Leave this off when a missing guard could mean
     /// a statically typed reference, pointer or other non-numeric parameter.
     const DYNAMIC_NUMBER_PARAMS: bool = false;
+
+    /// A finite, nonzero F64 constant divisor removes the only extra
+    /// language check on binary64 division. Dynamic divisors still require
+    /// the language's exception path.
+    const CONSTANT_FLOAT_DIVISION: bool = false;
+
+    /// A signed 64-bit lane wraps on negation and MIN / -1. Shift counts
+    /// are taken modulo 64. Division rounding is still given by the JIT spec.
+    #[cfg(feature = "aot-integers")]
+    const WRAPPING_I64: bool = false;
+
+    /// Pure integer extensions otherwise delegated to a hosted helper.
+    /// Operands are B and C (only B for complement), destination is A.
+    #[cfg(feature = "aot-integers")]
+    fn wrapping_op(_i: &Insn) -> Option<super::jit::llvm::WrappingOp> { None }
+
     /// Equality tests native code decides inline (see [`EqSpec`]); `None` leaves every test of
     /// values that are not both numbers to the helper.
+    #[cfg(feature = "jit")]
     const JIT_EQ: Option<EqSpec> = None;
     /// The tag of the language's 32-bit integers, if it has one besides `JitSpec::int_tag`:
     /// values of it are trivial, with an `i32` at the payload offset (the other payload bytes
     /// mean nothing); `Lang::truthy` of one is whether it is nonzero, and `Lang::compare_fast`
     /// of two compares them as signed integers. Native code then tests and compares such boxed
     /// values inline, converts them in `ExtJit::ToNum`, and runs `ExtJit::I32`.
+    #[cfg(feature = "jit")]
     const JIT_I32: Option<u8> = None;
     /// Trivial single-precision values with an f32 at the shared payload
     /// offset. Other payload bytes have no meaning.
+    #[cfg(feature = "jit")]
     const JIT_F32: Option<u8> = None;
     /// Only the instruction itself writes to the registers of a frame while native code runs it,
     /// and only those it names as written: native code keeps what it learned about the others.
+    #[cfg(feature = "jit")]
     const JIT_FACTS: bool = false;
-    /// With [`Lang::JIT_FACTS`]: whatever `insn` writes to its registers needs no count.
+    /// Follow fixed-arity closure tail transfers in native code with the
+    /// interpreter's frame replacement and entry polls. Frame hooks and
+    /// tail calls are mutually exclusive.
+    #[cfg(feature = "jit")]
+    const JIT_TAIL_CALLS: bool = false;
+    /// Whether the instruction writes only trivial, uncounted values.
+    /// Both bytecode promotion and native lowering use this fact.
     fn jit_plain(&self, insn: &Insn) -> bool {
         let _ = insn;
         false
     }
     /// With [`Lang::JIT_FACTS`]: the registers of `p` the language itself writes to, as it does
     /// when it enters an exception handler.
+    #[cfg(feature = "jit")]
     fn jit_outside_writes(&self, p: &Proto<Self>) -> Vec<u8> {
         let _ = p;
         Vec::new()
     }
     /// The tables native code indexes inline (see [`TableSpec`]); `None` runs every table op
     /// through its helper.
+    #[cfg(feature = "jit")]
     const JIT_TABLE: Option<TableSpec> = None;
     /// Element access the language emits as IR (see [`ElemSpec`]); `None` leaves element ops
     /// to `JIT_TABLE` or their helpers.
+    #[cfg(feature = "jit")]
     const JIT_ELEM: Option<ElemSpec> = None;
     /// Code a call or helper runs may read the calling frame's registers (Python's `locals()`,
     /// `sys._getframe().f_locals`): native code writes the unboxed registers such code can see
     /// ([`Lang::jit_visible`]) back before it, not only the operands.
+    #[cfg(feature = "jit")]
     const JIT_FRAME_VISIBLE: bool = false;
     /// With [`Lang::JIT_FRAME_VISIBLE`]: frame introspection reads registers `0..n` of `p` (a
     /// language's named locals; the default, every register). The others hold temporaries
     /// only the instructions themselves read.
+    #[cfg(feature = "jit")]
     fn jit_visible(p: &Proto<Self>) -> usize {
         p.max_stack as usize
     }
@@ -929,47 +973,59 @@ pub trait Lang: Sized + 'static {
     /// `SetIndex` or `GetGlobal` it does not inline in a leaf first, with only the op's operands
     /// written back (fast hooks run no code), and its helper only when the hook declines: for
     /// languages whose helpers need every register written back ([`Lang::JIT_FRAME_VISIBLE`]).
+    #[cfg(feature = "jit")]
     const JIT_FAST_HOOKS: bool = false;
     /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
+    #[cfg(feature = "jit")]
     const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
     /// Like `JIT_SLOT_FIELD` for a language whose plain field can also be in
     /// a numeric record. The probe returns both paths after shared guards.
+    #[cfg(feature = "jit")]
     const JIT_RECORD_FIELD: Option<super::jit::record::Field<Self::Ic>> = None;
     /// Optional dynamic key probe into a numeric record. Exact int/float
     /// loads and stores are emitted by the VM with the host's value tags.
+    #[cfg(feature = "jit")]
     const JIT_RECORD_INDEX: Option<super::jit::record::Index> = None;
     /// Field reads and stores over memory the language finds from the site cache (see
     /// [`SlotSpec`]): reads tried after `JIT_TABLE` and `JIT_FIELD`, stores of any value over an
     /// existing field after `JIT_TABLE` and `FieldSet::num`.
+    #[cfg(feature = "jit")]
     const JIT_SLOT_FIELD: Option<SlotSpec<Self::Ic>> = None;
     /// Optional AOT alternative to the compile-time field emitters. Uses
     /// the layout from [`Lang::JIT_SLOT_FIELD`] and a relocated cache
     /// address, so no pointer or shape from the compiler enters the image.
+    #[cfg(feature = "jit")]
     const AOT_SLOT_FIELD: Option<super::jit::LiveSlotFn> = None;
     /// `GetGlobal` reads of memory the language finds from the site cache (see [`SlotSpec`];
     /// the emitter's `obj` is the running closure's upvalue array), tried before the fast-hook
     /// leaf.
+    #[cfg(feature = "jit")]
     const JIT_SLOT_GLOBAL: Option<SlotSpec<Self::Ic>> = None;
     /// The closure native code calls directly for the value at the address (a function value
     /// of `JitSpec::call`'s tag), or null for "make the call through the interpreter's
     /// semantics": for languages whose closures sit at no fixed offset from the handle. It
     /// must agree with [`Lang::callee`]. `None` uses `CallSpec::closure`.
+    #[cfg(feature = "jit")]
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = None;
     /// The interpreter records, per `GetIndex` / `GetField`, whether the values read were
     /// numbers; native code then keeps the result of a read that only produced numbers
     /// unboxed, behind a guard that exits to the interpreter (needs [`Lang::JIT`]).
+    #[cfg(feature = "jit")]
     const KIND_FEEDBACK: bool = false;
     /// Record the direction of core conditional jumps to improve native
     /// layout on warm code. Shared by all JIT languages by default, even
     /// without result-kind speculation. The table costs one byte per word
     /// after the first sample. A frontend can opt out to save that space.
+    #[cfg(feature = "jit")]
     const BRANCH_FEEDBACK: bool = Self::JIT.is_some();
     /// The fast forms of the frame hooks native code calls at direct calls and returns (see
     /// [`FrameLeaves`]); `None` runs `frame_enter` / `frame_leave` through helpers.
+    #[cfg(feature = "jit")]
     const JIT_FRAME: Option<FrameLeaves> = None;
     /// A direct call site at `pc` of `caller` binds its cache to `callee` (a value
     /// [`Lang::callee`] resolved to a closure): the words `FrameLeaves::enter` gets for calls
     /// of it from this site.
+    #[cfg(feature = "jit")]
     fn jit_bind(&mut self, callee: &Self::Value, caller: &Proto<Self>, pc: usize) -> [u64; CALL_WORDS] {
         let _ = (callee, caller, pc);
         [0; CALL_WORDS]
@@ -977,12 +1033,14 @@ pub trait Lang: Sized + 'static {
     /// [`Lang::jit_bind`] for a `callee` whose closure shares its prototype with the one `words`
     /// were bound to at this site.
     #[inline]
+    #[cfg(feature = "jit")]
     fn jit_rebind(&mut self, callee: &Self::Value, words: &mut [u64; CALL_WORDS], caller: &Proto<Self>, pc: usize) {
         *words = self.jit_bind(callee, caller, pc);
     }
     /// The address of a counter the language bumps whenever a value [`Lang::callee`] resolved
     /// to a closure may no longer do so (or to another one); null when that never happens.
     /// Call-site caches bound under an older count are rebound.
+    #[cfg(feature = "jit")]
     fn jit_call_epoch(&self) -> *const u32 {
         std::ptr::null()
     }
@@ -1018,21 +1076,25 @@ pub trait Lang: Sized + 'static {
     /// The interpreter records the closure each call instruction entered; native code runs a
     /// short straight-line callee in place of such a call (needs [`Lang::JIT_FRAME`] with
     /// `FrameLeaves::inline` and [`Lang::jit_entry_reg`]).
+    #[cfg(feature = "jit")]
     const CALL_FEEDBACK: bool = false;
     /// What register `r` of `p` holds when a call with `nargs` arguments enters it (for a
     /// callee run in place of its call).
+    #[cfg(feature = "jit")]
     fn jit_entry_reg(p: &Proto<Self>, r: usize, nargs: usize) -> EntryReg {
         let _ = (p, r, nargs);
         EntryReg::Unknown
     }
     /// Whether and when prototypes compile; read at frame entries, so keep it cheap.
     #[inline(always)]
+    #[cfg(feature = "jit")]
     fn jit_mode(&self) -> JitMode {
         JitMode::from_env()
     }
     /// The registers extension instruction `insn` of `p` reads, as up to two `(first, count)`
     /// ranges; `None` (the default): every register. Native code takes registers outside them
     /// as dead at the instruction.
+    #[cfg(feature = "jit")]
     fn jit_ext_reads(p: &Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
         let _ = (p, insn);
         None
@@ -1041,43 +1103,68 @@ pub trait Lang: Sized + 'static {
     const CALL_RECEIVER: bool = false;
     /// Describe a memory operation only when tag and header checks suffice
     /// to guarantee valid access, trivial scalar tags and no write barrier.
-    fn jit_memory(_insn: &Insn) -> Option<super::jit::MemoryOp> {
+    fn jit_memory(_insn: &Insn) -> Option<super::MemoryOp> {
         None
     }
     /// The variable an extension instruction copies to or from its `A`, when its address never
     /// changes. Asked once per compile.
+    #[cfg(feature = "jit")]
     fn jit_slot(&self, _insn: &Insn) -> Option<super::jit::FixedSlot> {
         None
     }
     /// A nonthrowing extension that transfers one owner into language state
     /// immediately before returning an interior pointer. The JIT may elide the
     /// callee frame only when the pointer derives from this same argument.
+    #[cfg(feature = "jit")]
     fn jit_pin_operand(_insn: &Insn) -> Option<u8> {
         None
     }
     /// Perform the transfer identified by `jit_pin_operand` before dropping the
     /// argument. Must not re-enter the VM, collect, or modify the register file.
+    #[cfg(feature = "jit")]
     fn jit_transfer_pin(&mut self, _owner: &Self::Value) {
         unreachable!("jit_pin_operand requires a transfer implementation")
     }
     /// Return the destination of a fall-through extension consuming the pins
     /// handed off by a returning method. Only usable with jit_can_adopt_pin.
+    #[cfg(feature = "jit")]
     fn jit_adopt_dst(_insn: &Insn) -> Option<u8> {
         None
     }
     /// True if transferring this single owner followed by adoption is exactly
     /// a move into the destination, without throwing or other observable effects.
     /// Must be false if there are already pending pins.
+    #[cfg(feature = "jit")]
     fn jit_can_adopt_pin(&self, _owner: &Self::Value) -> bool {
         false
     }
+    /// Prove bounded, statically bound numeric callees for LLVM. The default
+    /// keeps ordinary dispatch at every site.
+    #[cfg(feature = "llvm")]
+    fn llvm_calls(&mut self, _p: &Proto<Self>) -> super::jit::llvm::KernelCalls {
+        Default::default()
+    }
+    /// Recheck live method identity and any instrumentation or initialization
+    /// state immediately before entering a specialized managed call.
+    #[cfg(feature = "llvm")]
+    fn llvm_can_call(&self, _callee: &Self::Value, _expected: &Self::Value) -> bool {
+        false
+    }
+    /// Storage for a reference-free result, valid until the next call.
+    /// Must not call user code, collect or move the register stack.
+    #[cfg(feature = "llvm")]
+    fn llvm_value_buffer(&mut self, _bytes: usize) -> usize {
+        unreachable!("aggregate call result without an LLVM value buffer")
+    }
     /// A boxed scalar operation that can replace an extension leaf when
     /// operand tags match. Other inputs still reach the original leaf.
+    #[cfg(feature = "jit")]
     fn jit_scalar(_insn: &Insn) -> Option<super::jit::ScalarOp> {
         None
     }
     /// How native code runs extension instruction `insn`; the default exits to the
     /// interpreter at its pc.
+    #[cfg(feature = "jit")]
     fn jit_ext(insn: &Insn) -> ExtJit {
         let _ = insn;
         ExtJit::Deopt
@@ -1086,11 +1173,13 @@ pub trait Lang: Sized + 'static {
     /// native helper. [`Lang::ext_fast_for`] followed on decline by [`Lang::ext`]
     /// must implement the same operation as the JIT lowering, including all
     /// reads, writes and exceptions. No fast path is required for a slow op.
+    #[cfg(feature = "jit")]
     fn jit_ext_fast(_insn: &Insn) -> bool {
         false
     }
     /// Whether the slow paths of core op `op` run as helper calls from native code (the
     /// default) or exit to the interpreter.
+    #[cfg(feature = "jit")]
     fn jit_helper(op: Op) -> bool {
         let _ = op;
         true

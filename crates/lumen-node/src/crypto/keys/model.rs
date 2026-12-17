@@ -15,7 +15,7 @@ fn exp_public(p: &BigUint, g: &BigUint, x: &BigUint) -> Option<BigUint> {
         p: p.to_bytes_be(),
         g: g.to_bytes_be(),
     };
-    let y = lumen_crypto::backend()
+    let y = lumen_crypto::try_backend().ok()?
         .dh_public(&params, &x.to_bytes_be())
         .ok()?;
     Some(BigUint::from_bytes_be(&y))

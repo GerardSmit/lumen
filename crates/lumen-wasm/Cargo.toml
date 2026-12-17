@@ -12,21 +12,36 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-lumen-js = { path = "../lumen-js" }
-lumen-host = { path = "../lumen-host", optional = true }
-lumen-os = { path = "../lumen-os", optional = true }
-lumen-runtime = { path = "../lumen-runtime", optional = true }
-lumen-gdscript = { path = "../lumen-gdscript", optional = true }
-lumen-luau = { path = "../lumen-luau", optional = true }
-lumen-py = { path = "../lumen-py", optional = true }
-lumen-vm = { path = "../lumen-vm", features = ["wasm-host"] }
+lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler"] }
+lumen-host = { path = "../lumen-host", default-features = false, features = ["browser"], optional = true }
+lumen-os = { path = "../lumen-os", default-features = false, optional = true, features = ["vfs"] }
+lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["node", "fetch"], optional = true }
+lumen-gdscript = { path = "../lumen-gdscript", default-features = false, optional = true }
+lumen-luau = { path = "../lumen-luau", default-features = false, optional = true }
+lumen-py = { path = "../lumen-py", default-features = false, optional = true }
+lumen-vm = { path = "../lumen-vm", default-features = false, features = ["wasm-host"], optional = true }
 wasm-bindgen = "=0.2.127"
 js-sys = "0.3"
 
 # `runtime` adds `RuntimeSession`: the Node/Web runtime (lumen-runtime) on the single-threaded,
 # embedder-driven event loop. The bare-engine `Session` is always present.
 [features]
-default = []
+default = ["jit", "intl", "typed", "precompile", "full-host"]
+# The WebAssembly JIT uses wasm-bindgen to install modules. It never needs LLVM.
+# No defaults leaves a JS interpreter with a source compiler and no native backend.
+jit = [
+    "dep:lumen-vm", "lumen-js/jit", "lumen-host?/jit", "lumen-runtime?/jit",
+    "lumen-gdscript?/jit", "lumen-luau?/jit", "lumen-py?/jit",
+]
+intl = ["lumen-js/intl", "lumen-runtime?/intl"]
+typed = ["lumen-js/typed", "lumen-runtime?/typed"]
+precompile = ["lumen-runtime?/precompile"]
+# Preserve the complete RuntimeSession by default without pulling it into a bare Session.
+full-host = [
+    "lumen-host?/url-pattern", "lumen-runtime?/full-host", "lumen-runtime?/napi",
+    "lumen-runtime?/bun", "lumen-runtime?/http2", "lumen-runtime?/cluster",
+    "lumen-runtime?/dgram", "lumen-runtime?/wasi", "lumen-runtime?/crypto-rustcrypto",
+]
 runtime = ["dep:lumen-host", "dep:lumen-os", "dep:lumen-runtime"]
 # `GdSession`: GDScript on lumen-vm.
 gdscript = ["dep:lumen-gdscript"]

@@ -120,9 +120,11 @@ pub struct Runtime {
     /// Field reads of parameters typed as host userdata in native code
     /// ([`crate::extops::GET_UDATA_FIELD`]): `(type name, object, key)` to the value, or `None`
     /// for an ordinary read (upstream's codegen `userdataAccess` hook).
+    #[cfg(feature = "jit")]
     pub userdata_access: Option<UserdataAccess>,
     /// Ask for native code of every function of the chunks loaded from now on, as upstream's
     /// `CodeGen::compile` of a whole module does.
+    #[cfg(feature = "jit")]
     pub native_all: bool,
     /// The shared loop's debugger slot (breakpoints, stepping, `lua_break`).
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
@@ -135,6 +137,7 @@ pub struct Runtime {
 }
 
 /// [`Runtime::userdata_access`].
+#[cfg(feature = "jit")]
 pub type UserdataAccess = fn(&mut Runtime, &str, &Value, &[u8]) -> Option<LResult<Value>>;
 
 /// The name natives use for the runtime (`lumen_bind` recognizes `&mut ...Ctx` parameters).
@@ -205,7 +208,9 @@ impl Runtime {
             bufs: Vec::new(),
             lib: None,
             compile_opts: crate::compile::Options::default(),
+            #[cfg(feature = "jit")]
             userdata_access: None,
+            #[cfg(feature = "jit")]
             native_all: false,
             script_dir: None,
             debug: Default::default(),

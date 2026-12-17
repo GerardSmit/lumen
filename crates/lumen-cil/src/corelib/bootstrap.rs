@@ -2,9 +2,10 @@
 //!
 //! CoreLib expects its host to hand it the runtime properties through `AppContext.Setup` (the
 //! `runtimeconfig.json` switches, `System.Globalization.Invariant`, the base directory) and the
-//! command line through `Environment.InitializeCommandLineArgs`. Lumen starts in invariant
-//! globalization mode: culture data is the invariant culture, ICU is never called, and casing and
-//! character classification come from CoreLib's embedded Unicode tables. The managed methods are
+//! command line through `Environment.InitializeCommandLineArgs`. CoreLib's invariant engine
+//! provides casing and character classification without requiring ICU. On desktop hosts we
+//! supply numeric conventions for named cultures unless the app requests invariant data.
+//! Embedded targets default to invariant data and UTC. The managed methods are
 //! called only when CoreLib's real `Console` is in use (`corelib::legacy_console() == false`) or
 //! `LUMEN_CIL_BOOTSTRAP` is set, because they need the object model the P0 table avoids.
 
@@ -21,12 +22,55 @@ pub fn wanted() -> bool {
     !super::legacy_console() || std::env::var_os("LUMEN_CIL_BOOTSTRAP").is_some()
 }
 
+#[derive(Default)]
+pub(crate) struct Globalization {
+    pub(crate) allow_named: bool,
+    pub(crate) named_numbers: bool,
+    pub(crate) invariant_time: bool,
+}
+
+fn boolean(s: &str) -> Option<bool> {
+    if s == "1" || s.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if s == "0" || s.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn globalization(config: &[(String, String)], embedded: bool, env: impl Fn(&str) -> Option<String>) -> Globalization {
+    // AppContextConfigHelper consults the environment before runtimeconfig.
+    let setting = |property: &str, variable: &str| {
+        env(variable).as_deref().and_then(boolean).or_else(|| {
+            config.iter().rev().find(|(k, _)| k == property).and_then(|(_, v)| boolean(v))
+        })
+    };
+    let invariant = embedded || setting("System.Globalization.Invariant", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT").unwrap_or(false);
+    let predefined = setting("System.Globalization.PredefinedCulturesOnly", "DOTNET_SYSTEM_GLOBALIZATION_PREDEFINED_CULTURES_ONLY")
+        .unwrap_or(invariant);
+    let invariant_time = embedded || setting("System.TimeZoneInfo.Invariant", "DOTNET_SYSTEM_TIMEZONE_INVARIANT").unwrap_or(false);
+    Globalization { allow_named: !predefined, named_numbers: !predefined && !invariant, invariant_time }
+}
+
 /// The runtime properties of the process: Lumen's own switches, then the `configProperties` of
 /// the application's `runtimeconfig.json` (which may override them).
 pub fn properties(app: &Path) -> Vec<(String, String)> {
+    startup_properties(app).0
+}
+
+fn startup_properties(app: &Path) -> (Vec<(String, String)>, Globalization) {
+    properties_with(app, |k| std::env::var(k).ok())
+}
+
+fn properties_with(app: &Path, env: impl Fn(&str) -> Option<String>) -> (Vec<(String, String)>, Globalization) {
+    let config = config_properties(app);
+    let embedded = cfg!(any(feature = "gc-embedded", target_os = "none", target_arch = "wasm32"));
+    let mode = globalization(&config, embedded, env);
     let mut props: Vec<(String, String)> = vec![
         ("System.Globalization.Invariant".into(), "true".into()),
-        ("System.Globalization.PredefinedCulturesOnly".into(), "true".into()),
+        ("System.Globalization.PredefinedCulturesOnly".into(), (!mode.allow_named).to_string()),
+        ("System.TimeZoneInfo.Invariant".into(), mode.invariant_time.to_string()),
         ("System.Runtime.TieredCompilation".into(), "false".into()),
         ("RUNTIME_IDENTIFIER".into(), runtime_identifier().into()),
     ];
@@ -41,10 +85,9 @@ pub fn properties(app: &Path) -> Vec<(String, String)> {
     if let Some(name) = app.file_name().and_then(|n| n.to_str()) {
         props.push(("ENTRY_ASSEMBLY".into(), name.into()));
     }
-    for (k, v) in config_properties(app) {
-        // ICU is unavailable. CoreLib can still create named cultures
-        // backed by invariant data when PredefinedCulturesOnly is false.
-        if k == "System.Globalization.Invariant" {
+    for (k, v) in config {
+        // These switches have already been resolved above.
+        if matches!(k.as_str(), "System.Globalization.Invariant" | "System.Globalization.PredefinedCulturesOnly" | "System.TimeZoneInfo.Invariant") {
             continue;
         }
         match props.iter_mut().find(|(n, _)| *n == k) {
@@ -52,7 +95,7 @@ pub fn properties(app: &Path) -> Vec<(String, String)> {
             None => props.push((k, v)),
         }
     }
-    props
+    (props, mode)
 }
 
 fn runtime_identifier() -> &'static str {
@@ -166,14 +209,36 @@ fn set_string_empty(rt: &mut Runtime) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) const MAIN_THREAD_ID: i32 = 1;
+
+/// CoreCLR initializes this thread-static before entering managed code.
+/// Zero is the unlocked sentinel used by System.Threading.Lock. Older
+/// framework versions read the ID directly from the Thread object.
+pub(super) fn set_thread_id(rt: &mut Runtime, id: i32) {
+    if let Ok(t) = rt.ts.known_type("System.Threading.ManagedThreadId") {
+        if let Some(f) = rt.ts.static_field_named(t, "t_currentManagedThreadId") {
+            rt.store_static(f, Value::i4(id));
+        }
+    }
+}
+
 /// Hand CoreLib its properties and command line, the way the runtime host does:
 /// `AppContext.Setup` (it creates the data store `AppContext.TryGetSwitch` and every
 /// `GlobalizationMode` read go through), then `Environment.InitializeCommandLineArgs`. Both take a
 /// trailing exception out-pointer in the CoreCLR flavour.
 pub fn startup(rt: &mut Runtime, app: &Path) -> Result<(), String> {
+    prepare_main(rt, Some(app))
+}
+
+/// Preloaded assemblies can run without the host's AppContext setup, but
+/// all managed entry points need a nonzero thread ID before the first lock.
+pub(crate) fn prepare_main(rt: &mut Runtime, app: Option<&Path>) -> Result<(), String> {
+    set_thread_id(rt, MAIN_THREAD_ID);
+    let Some(app) = app else { return Ok(()) };
     init_type(rt, "System.String")?;
     set_string_empty(rt)?;
-    let props = properties(app);
+    let (props, mode) = startup_properties(app);
+    rt.globalization = mode;
     let (names, values): (Vec<String>, Vec<String>) = props.into_iter().unzip();
     let (setup, arity) = startup_method(rt, "AppContext", "Setup", 4, 3)?;
     let (pn, pv) = (pointer_array(&names), pointer_array(&values));
@@ -211,7 +276,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn properties_are_invariant_and_runtimeconfig_adds_the_rest() {
+    fn properties_enable_the_managed_unicode_engine_and_keep_runtimeconfig_properties() {
         let dir = std::env::temp_dir().join("lumen-cil-bootstrap-test");
         std::fs::create_dir_all(&dir).unwrap();
         let app = dir.join("app.dll");
@@ -223,7 +288,6 @@ mod tests {
         let p = properties(&app);
         let get = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("System.Globalization.Invariant"), Some("true"));
-        assert_eq!(get("System.Globalization.PredefinedCulturesOnly"), Some("true"));
         assert_eq!(get("X.Count"), Some("3"));
         assert_eq!(get("X.Name"), Some("n"));
         assert!(get("APP_CONTEXT_BASE_DIRECTORY").unwrap().ends_with('/'));
@@ -232,7 +296,7 @@ mod tests {
             r#"{"runtimeOptions":{"configProperties":{"System.Globalization.PredefinedCulturesOnly":false}}}"#,
         )
         .unwrap();
-        let p = properties(&app);
+        let (p, _) = properties_with(&app, |_| None);
         assert!(p.iter().any(|(k, v)| k == "System.Globalization.Invariant" && v == "true"));
         assert!(p.iter().any(|(k, v)| k == "System.Globalization.PredefinedCulturesOnly" && v == "false"));
         let _ = std::fs::remove_file(app.with_extension("runtimeconfig.json"));
@@ -242,5 +306,24 @@ mod tests {
     fn missing_runtimeconfig_keeps_the_defaults() {
         let p = properties(Path::new("nowhere/app.dll"));
         assert!(p.iter().any(|(k, v)| k == "System.Globalization.Invariant" && v == "true"));
+    }
+
+    #[test]
+    fn named_numbers_are_host_only_and_respect_explicit_switches() {
+        let host = globalization(&[], false, |_| None);
+        assert!(host.allow_named && host.named_numbers && !host.invariant_time);
+        let embedded = globalization(&[], true, |_| None);
+        assert!(!embedded.allow_named && !embedded.named_numbers && embedded.invariant_time);
+        let invariant = ("System.Globalization.Invariant".into(), "true".into());
+        let predefined = ("System.Globalization.PredefinedCulturesOnly".into(), "false".into());
+        let strict = globalization(std::slice::from_ref(&invariant), false, |_| None);
+        assert!(!strict.allow_named);
+        let placeholder = globalization(&[invariant, predefined], false, |_| None);
+        assert!(placeholder.allow_named && !placeholder.named_numbers);
+        let explicit = globalization(&[], false, |k| match k {
+            "DOTNET_SYSTEM_GLOBALIZATION_PREDEFINED_CULTURES_ONLY" | "DOTNET_SYSTEM_TIMEZONE_INVARIANT" => Some("1".into()),
+            _ => None,
+        });
+        assert!(!explicit.allow_named && explicit.invariant_time);
     }
 }

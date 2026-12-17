@@ -21,6 +21,7 @@ pub use bindings::VarMap;
 use crate::ast::*;
 use crate::value::*;
 use lumen_common::buffer::{span_len, ByteStore, StoreSlot};
+#[cfg(feature = "compiler")]
 use lumen_common::limits::size;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -436,6 +437,7 @@ impl Scope {
     }
 
     /// Replace the binding map, keeping the scope's flags.
+    #[cfg(feature = "compiler")]
     pub(crate) fn set_vars(&mut self, vars: VarMap) {
         let flags = self.vars.scope_flags();
         self.vars = vars;
@@ -859,9 +861,11 @@ pub struct Interp {
     pub(crate) vm_pool: lumen_vm::exec::FramePool<Value>,
     /// Recycled inline-frame stacks for `bytecode::drive_vm` (bytecode→bytecode calls run as
     /// frames on the caller's loop), so a root run doesn't allocate one per call tree.
+    #[cfg(feature = "compiler")]
     pub(crate) vm_frame_pool: lumen_vm::exec::Pool<Vec<crate::bytecode::InlineFrame>, 16>,
     /// Recycled single frame records for `bytecode::call_compiled` (`Interp::call`'s shortcut),
     /// boxed so taking and returning one moves a pointer rather than the record.
+    #[cfg(feature = "compiler")]
     pub(crate) vm_frame_one: lumen_vm::exec::Pool<Box<crate::bytecode::InlineFrame>, 64>,
     /// JS on the shared loop (`bytecode::shared`).
     #[cfg(feature = "compiler")]
@@ -875,6 +879,7 @@ pub struct Interp {
     /// through a site's normal polymorphic ways, so tying a pin to a physical cache cell would
     /// break when `ic_insert` demotes that state. The Weak prevents allocator ABA while any
     /// cached state compares the encoded raw prototype address.
+    #[cfg(feature = "compiler")]
     pub(crate) creation_pins: crate::fasthash::FastMap<usize, crate::value::WeakGc>,
     /// The coroutine body currently executing through this interpreter (0 = the main driver);
     /// stamps `FnFrame::coro` so a dead worker's frames can be evicted precisely.
@@ -1035,6 +1040,7 @@ pub struct Interp {
     pub(crate) typed_arrays: crate::fasthash::FastMap<usize, TaInfo>,
     /// Recently read `typed_arrays` entries, for repeated lookups of the same views (native
     /// byte-slice arguments). Cleared whenever an existing entry changes or a sweep may free a key.
+    #[cfg(feature = "embed")]
     ta_cache: [std::cell::Cell<(usize, TaInfo)>; 2],
     /// Clears the element window (`builtins::typedarray::win_get`) with this interpreter.
     _ta_win: crate::builtins::typedarray::WinGuard,
@@ -1189,6 +1195,7 @@ pub struct Interp {
     #[cfg(feature = "profiler")]
     pub(crate) call_trace: Option<Box<crate::calltrace::CallTrace>>,
     /// The JIT policy of this engine's JS on the shared loop (`Engine::set_jit_mode`).
+    #[cfg(feature = "jit")]
     pub(crate) jit_mode: crate::JitMode,
     /// The innermost running native function's [`frames::NativeCtx`] (its address on the
     /// dispatcher's Rust stack; 0 = none), for the builtin frames of a stack trace.
@@ -1248,6 +1255,7 @@ pub struct Interp {
     /// Accessing a property of one evaluates the module (then the entry is removed).
     pub(crate) deferred_ns: crate::fasthash::FastMap<usize, crate::modules::DeferredModuleKey>,
     /// [`Interp::fast_get_str`]'s own-property memo.
+    #[cfg(feature = "compiler")]
     pub(crate) str_key_ic: StrKeyIc,
     /// module key → its (single) deferred namespace object.
     pub(crate) deferred_ns_objs: crate::modules::SettingsModuleMap<Value>,
@@ -1669,7 +1677,7 @@ impl Interp {
         if crate::native_ops::dynamic_code_disabled() {
             return Err(self.throw(
                 "EvalError",
-                "dynamic code is unavailable in native execution",
+                crate::native_ops::DYNAMIC_CODE,
             ));
         }
         let ptr = match realm_global {
@@ -1714,7 +1722,7 @@ impl Interp {
         if crate::native_ops::dynamic_code_disabled() {
             return Err(self.throw(
                 "EvalError",
-                "dynamic code is unavailable in native execution",
+                crate::native_ops::DYNAMIC_CODE,
             ));
         }
         let parameters = if window_onerror {
@@ -1743,7 +1751,7 @@ impl Interp {
     }
 }
 
-#[cfg(all(test, feature = "embed"))]
+#[cfg(all(test, feature = "embed", feature = "compiler"))]
 mod event_handler_compile_tests {
     use super::*;
     use crate::Engine;
@@ -2008,11 +2016,14 @@ impl Interp {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(if cfg!(target_arch = "wasm32") { 0 } else { 8 }),
             vm_pool: lumen_vm::exec::FramePool::new(),
+            #[cfg(feature = "compiler")]
             vm_frame_pool: lumen_vm::exec::Pool::new(),
+            #[cfg(feature = "compiler")]
             vm_frame_one: lumen_vm::exec::Pool::new(),
             #[cfg(feature = "compiler")]
             vm_shared: Default::default(),
             stub_cache: Default::default(),
+            #[cfg(feature = "compiler")]
             creation_pins: Default::default(),
             cur_coro: 0,
             inline_ic_safe: std::cell::Cell::new(true),
@@ -2033,6 +2044,7 @@ impl Interp {
             agent_park: None,
             agent: None,
             typed_arrays: Default::default(),
+            #[cfg(feature = "embed")]
             ta_cache: Default::default(),
             _ta_win: Default::default(),
             async_gens: std::collections::HashSet::new(),
@@ -2085,6 +2097,7 @@ impl Interp {
             cpu_prof: None,
             #[cfg(feature = "profiler")]
             call_trace: None,
+            #[cfg(feature = "jit")]
             jit_mode: crate::JitMode::Hot,
             native_top: 0,
             in_native_call: false,
@@ -2104,6 +2117,7 @@ impl Interp {
             decorator_metadata: None,
             annexb_fn_sync: Default::default(),
             deferred_ns: Default::default(),
+            #[cfg(feature = "compiler")]
             str_key_ic: StrKeyIc::new(),
             deferred_ns_objs: Default::default(),
             mapped_arguments: Default::default(),
@@ -3871,10 +3885,10 @@ impl Interp {
         }
         true
     }
+}
 
-    /// `o[n]` read fast path: an own dense data element on a plain object/array, fetched without
-    /// stringifying or hashing the index. `None` means "take the generic path" (miss, accessor,
-    /// exotic receiver, non-index number) — never "absent".
+#[cfg(feature = "compiler")]
+impl Interp {
     #[inline]
     /// `o[key]` for a String `key` that is not an array index, when `o` and every object on
     /// its prototype chain up to the one holding `key` are plain (no exotic behavior, no side
@@ -4013,9 +4027,14 @@ impl Interp {
             .insert(std::rc::Rc::<str>::from(lkey), Property::plain(v));
         Ok(true)
     }
+}
 
+impl Interp {
+    /// `o[n]` read fast path: an own dense data element on a plain object/array, fetched without
+    /// stringifying or hashing the index. `None` means "take the generic path" (miss, accessor,
+    /// exotic receiver, non-index number) — never "absent".
+    #[inline]
     pub(crate) fn fast_get_elem(&mut self, o: &Gc, n: f64) -> Option<Value> {
-        // (See `fast_get_str`.)
         crate::eval::array_index(n)?;
         if !o.borrow().ic_plain.get() {
             if let Some(v) = crate::builtins::typedarray::win_get(o, n as usize) {
@@ -4233,7 +4252,10 @@ impl Interp {
             Err(prop) => Err(prop.into_value()),
         }
     }
+}
 
+#[cfg(feature = "compiler")]
+impl Interp {
     /// The most common reads, inlined into the bytecode loop ahead of [`Interp::get_prop_ic`]:
     /// a data property of a plain object found by the site's first way, either its own
     /// (depth 0) or on its prototype (depth 1: methods). Exactly the conditions under which
@@ -5092,7 +5114,9 @@ impl Interp {
         self.creation_pins.insert(proto_ptr, pin);
         true
     }
+}
 
+impl Interp {
     /// Whether object pointer `ptr` reads/writes like an ordinary object — i.e. it is not
     /// registered in any of the exotic side tables (proxy, module namespace, typed array,
     /// deferred namespace). Cheap: each empty table is skipped without hashing, which is the
@@ -6246,10 +6270,8 @@ impl Interp {
         Ok(true)
     }
 
-    /// A TypedArray's *current* element length, or `None` if it's out of bounds (a fixed-length view
-    /// whose resizable buffer shrank below its range) or its buffer is detached. A length-tracking
-    /// view recomputes its length from the buffer's current size.
     /// `typed_arrays[p]` through a two-entry cache.
+    #[cfg(feature = "embed")]
     #[inline]
     pub(crate) fn ta_info_cached(&self, p: usize) -> Option<TaInfo> {
         let slot = &self.ta_cache[((p >> 4) ^ (p >> 9)) & 1];
@@ -6262,16 +6284,17 @@ impl Interp {
         Some(info)
     }
 
-    /// Forget [`ta_info_cached`](Self::ta_info_cached) results; call after changing or removing
-    /// a `typed_arrays` entry.
+    /// Forget cached views after changing or removing a `typed_arrays` entry.
     #[inline]
     pub(crate) fn ta_cache_clear(&self) {
+        #[cfg(feature = "embed")]
         for slot in &self.ta_cache {
             slot.set(Default::default());
         }
         crate::builtins::typedarray::win_clear();
     }
 
+    /// Read the current element count, or `None` for a detached or out-of-bounds view.
     pub(crate) fn ta_len(&self, info: &TaInfo) -> Option<usize> {
         let buflen = self.array_buffers.get(&info.buffer)?.len();
         Self::ta_len_in(info, buflen)
@@ -6883,10 +6906,13 @@ impl Interp {
         }
         // An already-compiled ordinary callee (the hot case: VM-to-VM calls from JIT code,
         // callbacks from natives, tree-walker calls) skips the generic dispatch chain.
+        #[cfg(feature = "compiler")]
         let mut r = match crate::bytecode::inline_callee(self, &callee) {
             Some(c) => crate::bytecode::call_compiled(self, callee, this, args, c),
             None => self.call_inner(callee, this, args),
         };
+        #[cfg(not(feature = "compiler"))]
+        let mut r = self.call_inner(callee, this, args);
         // Trampoline: a proper tail call unwound out of the callee re-dispatches here, in the
         // same stack frame, so mutual tail recursion runs in constant stack space.
         while r.is_ok() {
@@ -8999,6 +9025,7 @@ impl Interp {
                 ) {
                     return r;
                 }
+                #[cfg(feature = "compiler")]
                 if let Some(r) =
                     crate::bytecode::class_fields::construct_class(self, &callee, &new_target, args)
                 {
@@ -9787,13 +9814,17 @@ impl Default for Interp {
 /// [`Interp::str_key_ic`]'s way count (a power of two) and shape multiplier: way
 /// `((shape * STR_KEY_MIX) >> 48 ^ key >> 4) % STR_KEY_IC_LEN`, which the optimizing tier
 /// computes inline too.
+#[cfg(feature = "compiler")]
 pub(crate) const STR_KEY_IC_LEN: usize = 512;
+#[cfg(feature = "compiler")]
 pub(crate) const STR_KEY_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+#[cfg(feature = "compiler")]
 const _: () = assert!(STR_KEY_IC_LEN.is_power_of_two());
 
 /// One way of [`StrKeyIc`]: own non-index `key` sits at entry `slot` of every object of
 /// `shape`. `keep` holds the key alive, so its address (the identity compared) is never reused
 /// while memoized; an empty way has a null `key`.
+#[cfg(feature = "compiler")]
 #[repr(C)]
 pub(crate) struct StrKeyMemo {
     pub(crate) key: *const u8,
@@ -9804,10 +9835,12 @@ pub(crate) struct StrKeyMemo {
 
 /// [`Interp::fast_get_str`]'s direct-mapped memo of own-property slots by (shape id, key
 /// string identity). The ways never move, so the optimizing tier probes them in place.
+#[cfg(feature = "compiler")]
 pub(crate) struct StrKeyIc {
     pub(crate) ways: *mut StrKeyMemo,
 }
 
+#[cfg(feature = "compiler")]
 impl StrKeyIc {
     fn new() -> StrKeyIc {
         let ways: Box<[StrKeyMemo]> = (0..STR_KEY_IC_LEN)
@@ -9824,6 +9857,7 @@ impl StrKeyIc {
     }
 }
 
+#[cfg(feature = "compiler")]
 impl Drop for StrKeyIc {
     fn drop(&mut self) {
         // SAFETY: `ways` came from `Box::into_raw` of `STR_KEY_IC_LEN` ways in `new`.

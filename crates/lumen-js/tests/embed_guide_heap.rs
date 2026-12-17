@@ -1,7 +1,6 @@
 //! The heap budget example of `docs/embedding.md`. The budget counts what the process allocates
 //! through `ClassAlloc`, so this binary installs it as the global allocator and holds one test.
 
-#![cfg(feature = "embed")]
 
 use lumen_js::{Completion, Engine};
 use lumen_common::fastalloc::ClassAlloc;

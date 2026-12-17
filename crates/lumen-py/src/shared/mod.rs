@@ -11,12 +11,15 @@
 pub mod ext;
 mod gen;
 pub mod trace;
+#[cfg(feature = "jit")]
 mod leaf;
 mod math;
 pub use trace::set_debugged;
 mod attr_ic;
 mod global_ic;
+#[cfg(feature = "jit")]
 mod jit_field;
+#[cfg(feature = "jit")]
 pub(crate) use jit_field::note_records;
 mod lang;
 pub mod translate;
@@ -37,6 +40,7 @@ pub type PyClosure = Closure<Interp>;
 pub type PyProtoRef = Rc<Proto<Interp>>;
 
 /// Language data of a translated prototype.
+#[cfg_attr(feature = "aot-control", derive(Default))]
 pub struct PyProto {
     pub code: Weak<Code>,
     /// The Python op each word of the shared code came from (positions, `f_lasti`).
@@ -325,6 +329,7 @@ pub struct State {
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Interp>,
     /// The error of a step native code's `FOR_ITER` leaf ran, raised by the op's helper, which
     /// native code calls next.
+    #[cfg(feature = "jit")]
     leaf_err: Option<Value>,
 }
 

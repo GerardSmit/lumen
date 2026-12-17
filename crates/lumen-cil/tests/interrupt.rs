@@ -8,7 +8,7 @@
 mod dotnet;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -113,27 +113,15 @@ struct Run {
 /// a run that outlives a minute is killed and fails the test.
 fn run_cli(args: &[&str], env_ms: Option<&str>) -> Run {
     let mut c = Command::new(env!("CARGO_BIN_EXE_lumen-cil"));
-    c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.args(args);
     match env_ms {
         Some(ms) => c.env("LUMEN_TIMEOUT_MS", ms),
         None => c.env_remove("LUMEN_TIMEOUT_MS"),
     };
     let start = Instant::now();
-    let mut child = c.spawn().expect("spawn lumen-cil");
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() > Duration::from_secs(60) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("lumen-cil {args:?} did not stop");
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-            Err(e) => panic!("wait for lumen-cil: {e}"),
-        }
-    }
+    let out = lumen_os::child::run_timeout(&mut c, Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("lumen-cil {args:?} failed: {error}"));
     let time = start.elapsed();
-    let out = child.wait_with_output().expect("lumen-cil output");
     Run {
         code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),

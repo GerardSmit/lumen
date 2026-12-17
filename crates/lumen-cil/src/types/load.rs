@@ -5,10 +5,17 @@ use std::rc::Rc;
 
 use cildec::{TableId, Token};
 
-use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodImpl, MethodTable, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
+use super::method_table::flags as mtf;
+use super::{FieldDesc, FieldId, MethodDesc, MethodId, MethodImpl, MethodTable, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
 use crate::metadata::assembly::{Assembly, Result};
 use crate::metadata::{AsmId, DefRef, MethodSignature, SigType};
 use crate::value::Value;
+
+fn function_key<T>(sig: &MethodSignature<T>, name: impl Fn(&T) -> String) -> String {
+    let params = sig.params.iter().map(&name).collect::<Vec<_>>().join(",");
+    let ret = name(&sig.ret);
+    format!("fnptr({},{},{},{};{})->{ret}", sig.has_this, sig.unmanaged, sig.vararg, sig.generic_arity, params)
+}
 
 const TYPE_INTERFACE: u32 = 0x20;
 const FIELD_STATIC: u16 = 0x0010;
@@ -44,18 +51,26 @@ impl TypeSystem {
         let extends = Some(row.extends).filter(|t| !t.is_null());
         let kind = self.classify(d.asm, &name, row.flags, extends);
         let id = TypeId(self.types.len() as u32);
+        let prim = if asm.name == super::layout::CORELIB { super::layout::prim_of_name(&name) } else { None };
+        // CoreLib inspects these categories through RuntimeType before it
+        // necessarily asks for the field layout. Enums use primitive storage
+        // but are not true primitive types.
         let mt_flags = match kind {
-            TypeKind::Interface => crate::types::method_table::flags::CATEGORY_INTERFACE,
-            TypeKind::Struct | TypeKind::Enum => crate::types::method_table::flags::CATEGORY_VALUE_TYPE,
+            TypeKind::Interface => mtf::CATEGORY_INTERFACE,
+            TypeKind::Enum => mtf::CATEGORY_PRIMITIVE,
+            _ if prim.is_some() => mtf::CATEGORY_TRUE_PRIMITIVE,
+            TypeKind::Struct => mtf::CATEGORY_VALUE_TYPE,
             _ => 0,
         };
-        let prim = if asm.name == super::layout::CORELIB { super::layout::prim_of_name(&name) } else { None };
         let mut td = TypeDesc::blank(id, kind, name, mt_flags);
         td.def = Some(d);
         td.extends = extends;
         td.generic_params = asm.generic_params(Token::new(TableId::TypeDef, d.rid)).len() as u32;
         if td.generic_params > 0 {
-            td.mt.flags |= crate::types::method_table::flags::TYPICAL_INST;
+            td.mt.flags |= mtf::TYPICAL_INST | mtf::CONTAINS_GENERIC_VARIABLES;
+        }
+        if kind == TypeKind::Struct && asm.is_byref_like(d.rid) {
+            td.mt.flags |= mtf::BY_REF_LIKE;
         }
         td.obj.prim.set(prim);
         td.obj.before_field_init = asm.before_field_init(d.rid);
@@ -64,6 +79,12 @@ impl TypeSystem {
 
         let methods: Vec<MethodId> = asm.type_methods(d.rid).map(|rid| self.push_method(&asm, id, rid)).collect::<Result<_>>()?;
         let cctor = methods.iter().copied().find(|&m| self.method(m).name == ".cctor");
+        if methods.iter().any(|&m| {
+            let md = self.method(m);
+            md.is_ctor() && !md.is_static() && md.sig().params.is_empty()
+        }) {
+            self.types[id.0 as usize].mt.flags |= mtf::HAS_DEFAULT_CTOR;
+        }
 
         let (mut instance, mut statics) = (0u32, 0u32);
         let mut fields = Vec::new();
@@ -103,8 +124,7 @@ impl TypeSystem {
         t.fields = fields;
         t.instance_slots = instance;
         t.statics = RefCell::new(defaults);
-        t.cctor = cctor;
-        t.init = Cell::new(if cctor.is_some() { InitState::Pending } else { InitState::Done });
+        t.set_cctor(cctor);
         Ok(id)
     }
 
@@ -279,6 +299,7 @@ impl TypeSystem {
                 Some(u) => self.default_value(asm, &u),
                 None => Value::Null,
             },
+            SigType::Ptr(_) | SigType::FnPtr(_) | SigType::ByRef(_) => Value::Ptr(0),
             SigType::Type(t) => self.default_of_type(*t),
             _ => Value::Null,
         }
@@ -306,19 +327,43 @@ impl TypeSystem {
 
     /// A canonical text of a signature type, equal for the same type seen from two assemblies.
     pub fn canon(&self, asm: AsmId, t: &SigType) -> String {
+        self.canonical_type(asm, t, None)
+    }
+
+    /// Keep class variables symbolic while comparing inherited declarations.
+    /// Runtime type IDs alone lose array bounds and can collapse overloads.
+    pub(super) fn canon_in(&self, asm: AsmId, t: &SigType, class: &[String]) -> String {
+        self.canonical_type(asm, t, Some(class))
+    }
+
+    fn canonical_type(&self, asm: AsmId, t: &SigType, class: Option<&[String]>) -> String {
+        let nested = |ty: &SigType| self.canonical_type(asm, ty, class);
         match t {
             SigType::Class(tok) | SigType::ValueType(tok) => self.token_type_name(asm, *tok).unwrap_or_else(|| "?".into()),
-            SigType::Var(n) => format!("!{n}"),
+            SigType::Var(n) => class.and_then(|v| v.get(*n as usize)).cloned().unwrap_or_else(|| format!("!{n}")),
             SigType::MVar(n) => format!("!!{n}"),
-            SigType::Ptr(e) => format!("{}*", self.canon(asm, e)),
-            SigType::ByRef(e) => format!("{}&", self.canon(asm, e)),
-            SigType::SzArray(e) => format!("{}[]", self.canon(asm, e)),
-            SigType::Array(e, r) => format!("{}[{r}]", self.canon(asm, e)),
+            SigType::Ptr(e) => format!("{}*", nested(e)),
+            SigType::ByRef(e) => format!("{}&", nested(e)),
+            SigType::SzArray(e) => format!("{}[]", nested(e)),
+            SigType::Array(e, shape) => {
+                let element = nested(e);
+                // Generic arguments carry only the array type and rank.
+                // A zero-based, unspecified-size signature denotes that
+                // ordinary shape. Additional bounds distinguish overloads.
+                if shape.sizes.is_empty() && shape.lo_bounds.len() == shape.rank as usize && shape.lo_bounds.iter().all(|&b| b == 0) {
+                    format!("{element}[{}]", shape.rank)
+                } else {
+                    format!("{element}[{};{:?};{:?}]", shape.rank, shape.sizes, shape.lo_bounds)
+                }
+            }
             SigType::GenericInst { def, args, .. } => {
-                let a: Vec<String> = args.iter().map(|a| self.canon(asm, a)).collect();
+                let a: Vec<String> = args.iter().map(nested).collect();
                 format!("{}<{}>", self.token_type_name(asm, *def).unwrap_or_else(|| "?".into()), a.join(","))
             }
-            SigType::FnPtr(_) => "fnptr".into(),
+            // Native binding keys use the historical abbreviation. Metadata
+            // overload selection also needs the pointed-to signature.
+            SigType::FnPtr(_) if class.is_none() => "fnptr".into(),
+            SigType::FnPtr(sig) => function_key(sig, nested),
             SigType::Type(t) => self.canon_of_type(*t),
             prim => prim.short_name().into(),
         }
@@ -331,7 +376,11 @@ impl TypeSystem {
         if let Some(p) = td.obj.prim.get() {
             return crate::generics::sig_of_prim(p).short_name().into();
         }
+        if let Some(sig) = self.function_signature(t) {
+            return function_key(sig, |&arg| self.canon_of_type(arg));
+        }
         match (&*td.name, td.kind) {
+            ("System.Void", _) => "void".into(),
             ("System.String", _) => "string".into(),
             ("System.Object", _) => "object".into(),
             (_, TypeKind::SzArray) => format!("{}[]", self.canon_of_type(td.element.unwrap_or(t))),
@@ -349,11 +398,20 @@ impl TypeSystem {
     }
 
     pub(crate) fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
+        self.sigs_match_in(a_asm, a, &[], b_asm, b, &[])
+    }
+
+    pub(super) fn sigs_match_in(
+        &self, a_asm: AsmId, a: &MethodSignature, a_class: &[String],
+        b_asm: AsmId, b: &MethodSignature, b_class: &[String],
+    ) -> bool {
         a.has_this == b.has_this
+            && a.vararg == b.vararg
+            && a.unmanaged == b.unmanaged
             && a.params.len() == b.params.len()
             && a.generic_arity == b.generic_arity
-            && self.canon(a_asm, &a.ret) == self.canon(b_asm, &b.ret)
-            && a.params.iter().zip(&b.params).all(|(x, y)| self.canon(a_asm, x) == self.canon(b_asm, y))
+            && self.canon_in(a_asm, &a.ret, a_class) == self.canon_in(b_asm, &b.ret, b_class)
+            && a.params.iter().zip(&b.params).all(|(x, y)| self.canon_in(a_asm, x, a_class) == self.canon_in(b_asm, y, b_class))
     }
 
     /// The method a call-site token (`call`, `callvirt`, `newobj`, `ldftn`) names.
@@ -364,6 +422,31 @@ impl TypeSystem {
     /// [`TypeSystem::resolve_callee`] inside a generic context: `!n` / `!!n` in the token's
     /// signatures and type specs are read from `args`.
     pub fn resolve_callee_in(&mut self, asm: AsmId, token: Token, args: &crate::generics::GenericArgs) -> Result<Callee> {
+        self.resolve_member(asm, token, args, true)
+    }
+
+    pub(crate) fn resolve_handle(&mut self, asm: AsmId, token: Token, args: &crate::generics::GenericArgs) -> Result<super::TokenHandle> {
+        use super::TokenHandle;
+        match token.table() {
+            Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec) => {
+                return self.resolve_type_token(asm, token, args).map(TokenHandle::Type);
+            }
+            Some(TableId::Field) => return self.resolve_field_token(asm, token, args).map(TokenHandle::Field),
+            Some(TableId::MemberRef) => {
+                // ECMA-335 II.23.2.4: a FieldSig starts with FIELD (0x06).
+                if self.universe.get(asm).member_ref(token.rid())?.sig.first() == Some(&0x06) {
+                    return self.resolve_field_token(asm, token, args).map(TokenHandle::Field);
+                }
+            }
+            _ => {}
+        }
+        match self.resolve_member(asm, token, args, false)? {
+            Callee::Method(m) => Ok(TokenHandle::Method(m)),
+            _ => Err("the member has no metadata handle".into()),
+        }
+    }
+
+    fn resolve_member(&mut self, asm: AsmId, token: Token, args: &crate::generics::GenericArgs, call: bool) -> Result<Callee> {
         match token.table() {
             Some(TableId::MethodDef) => Ok(Callee::Method(self.method_from_def(asm, token.rid())?)),
             Some(TableId::MemberRef) => {
@@ -377,7 +460,7 @@ impl TypeSystem {
                     Some(TableId::TypeRef) | Some(TableId::TypeDef) => {
                         let type_name = self.token_type_name(asm, info.parent).unwrap_or_default();
                         let key = format!("{type_name}::{}{}", info.name, sig.short_params());
-                        if crate::corelib::lookup(&key).is_some() {
+                        if call && crate::corelib::lookup(&key).is_some() {
                             return Ok(Callee::Icall { key, sig });
                         }
                         let d = self
@@ -391,15 +474,47 @@ impl TypeSystem {
                                 *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, md.sig())
                             });
                             if let Some(m) = found {
-                                self.member_refs.insert((asm, token.rid(), None), m);
+                                // A handle lookup must not shadow an intrinsic on a later call.
+                                if call {
+                                    self.member_refs.insert((asm, token.rid(), None), m);
+                                }
                                 return Ok(Callee::Method(m));
+                            }
+                            if matches!(info.name, ".ctor" | ".cctor") {
+                                break;
                             }
                             cur = self.base_of(t);
                         }
                         Err(format!("method not found: {key}{}", self.trimmed_note()))
                     }
-                    Some(TableId::TypeSpec) if self.array_parent(asm, info.parent).is_none() => {
+                    Some(TableId::MethodDef) => {
+                        // ECMA-335 II.22.25: a local vararg call site is a
+                        // MemberRef parented by its MethodDef. Only the fixed
+                        // parameter list belongs to the method definition.
+                        let m = self.method_from_def(asm, info.parent.rid())?;
+                        let md = self.method(m);
+                        if !sig.vararg || md.name != info.name || !self.sigs_match(asm, &sig, md.asm, md.sig()) {
+                            return Err(format!("invalid vararg reference to {}", info.name));
+                        }
+                        self.member_refs.insert((asm, token.rid(), None), m);
+                        Ok(Callee::Method(m))
+                    }
+                    Some(TableId::TypeSpec) => {
+                        // Resolve the owner exactly once, in the caller's
+                        // generic context. T[,] has no MethodDef for .ctor,
+                        // Get, Set or Address even when T came from !0.
                         let owner = self.resolve_type_token(asm, info.parent, args)?;
+                        if matches!(self.ty(owner).kind, TypeKind::Array { .. } | TypeKind::SzArray) {
+                            let op = match info.name {
+                                ".ctor" => ArrayOp::Ctor,
+                                "Get" => ArrayOp::Get,
+                                "Set" => ArrayOp::Set,
+                                "Address" => ArrayOp::Address,
+                                other => return Err(format!("unsupported array method {other}")),
+                            };
+                            let sig = Rc::new(crate::generics::subst_method_sig(&sig, args));
+                            return Ok(Callee::ArrayMethod { array: owner, op, sig });
+                        }
                         let key = (asm, token.rid(), Some(owner));
                         if let Some(&m) = self.member_refs.get(&key) {
                             return Ok(Callee::Method(m));
@@ -407,17 +522,6 @@ impl TypeSystem {
                         let m = self.member_of_instance(owner, asm, info.name, &sig)?;
                         self.member_refs.insert(key, m);
                         Ok(Callee::Method(m))
-                    }
-                    Some(TableId::TypeSpec) => {
-                        let array = self.array_parent(asm, info.parent).ok_or_else(|| format!("unsupported member reference parent for {}", info.name))?;
-                        let op = match info.name {
-                            ".ctor" => ArrayOp::Ctor,
-                            "Get" => ArrayOp::Get,
-                            "Set" => ArrayOp::Set,
-                            "Address" => ArrayOp::Address,
-                            other => return Err(format!("unsupported array method {other}")),
-                        };
-                        Ok(Callee::ArrayMethod { array, op, sig })
                     }
                     _ => Err(format!("unsupported member reference parent for {}", info.name)),
                 }

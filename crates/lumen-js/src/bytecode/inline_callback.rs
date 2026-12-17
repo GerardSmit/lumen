@@ -68,46 +68,13 @@
 //! Known differences from the uninlined call: an element *getter* invoked by the step shows an
 //! arrow frame above `Array.map`; legacy `f.caller` of a sloppy function called from the body
 //! names the enclosing function instead of the arrow.
-#[cfg(feature = "compiler")]
-use super::{Bail, CResult, Compiler};
-use super::{Chunk, CmpKind, Op, UpdKind};
+use super::{Bail, CResult, CbMethod, Chunk, CmpKind, Compiler, Op, UpdKind, ARRAY_METHODS as METHODS};
 use crate::ast::{ArrayElem, Expr, Function, HoistOp, Pattern, Stmt};
 use crate::interpreter::{Abrupt, Interp};
 use crate::value::{Callable, Exotic, Gc, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// The inlinable methods (the operand of [`Op::ArrayCbGuard`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub(crate) enum CbMethod {
-    Map = 0,
-    ForEach = 1,
-    Filter = 2,
-    Some = 3,
-    Every = 4,
-    Find = 5,
-    FindIndex = 6,
-    FindLast = 7,
-    FindLastIndex = 8,
-    Reduce = 9,
-    /// `reduce` without an initial value (guards the elements protector too).
-    ReduceNoInit = 10,
-}
-
-const METHODS: [CbMethod; 10] = [
-    CbMethod::Map,
-    CbMethod::ForEach,
-    CbMethod::Filter,
-    CbMethod::Some,
-    CbMethod::Every,
-    CbMethod::Find,
-    CbMethod::FindIndex,
-    CbMethod::FindLast,
-    CbMethod::FindLastIndex,
-    CbMethod::Reduce,
-];
 
 impl CbMethod {
     /// The method the compiler lowers for property name `n`: only the [`CbMethod::lowered`] ones.
@@ -123,13 +90,6 @@ impl CbMethod {
     /// that op went through the generic-helper path; see docs/sync-callbacks.md).
     fn lowered(self) -> bool {
         true
-    }
-
-    pub(crate) fn from_u8(k: u8) -> Option<CbMethod> {
-        match k {
-            10 => Some(CbMethod::ReduceNoInit),
-            _ => METHODS.get(k as usize).copied(),
-        }
     }
 
     /// The property name (and the intrinsic's `name`).
@@ -196,6 +156,7 @@ impl CbMethod {
 const ARRAY_KEY: &str = "%InlineCb.Array%";
 
 /// Whether `f` is this realm's `Array` constructor.
+#[cfg(feature = "jit")]
 pub(crate) fn is_array_ctor(i: &Interp, f: &Gc) -> bool {
     i.extra_protos.get(ARRAY_KEY).is_some_and(|c| Gc::ptr_eq(c, f))
 }
@@ -603,7 +564,6 @@ struct Loop {
     r: u16,
 }
 
-#[cfg(feature = "compiler")]
 impl Compiler {
     fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
@@ -1170,7 +1130,6 @@ impl Compiler {
 /// Cost heuristic only. A compact expression over the first two arguments
 /// is usually cheaper as a prepared call than duplicating the whole loop
 /// and its fallback. Only NumericLeaf decides if the shortcut is legal.
-#[cfg(feature = "compiler")]
 fn prefer_prepared(f: &Function) -> bool {
     fn small(e: &Expr, f: &Function, depth: u8, outer: bool) -> bool {
         match e {
@@ -1197,7 +1156,7 @@ fn disabled_check() -> bool {
     *ON.get_or_init(|| std::env::var("LUMEN_INLINE_CB").map_or(true, |v| v != "0"))
 }
 
-#[cfg(all(test, feature = "embed", feature = "compiler"))]
+#[cfg(all(test, feature = "embed"))]
 mod lifetime_tests {
     use super::*;
     use crate::Engine;

@@ -583,14 +583,9 @@ fn load_impl(
 }
 
 fn host_arch() -> Option<Arch> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        return Some(Arch::Aarch64);
+    // Only the two 64-bit native image backends can execute this format.
+    match lumen_common::target::host_layout()? {
+        (arch @ (Arch::Aarch64 | Arch::X86_64), _, _) => Some(arch),
+        _ => None,
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        return Some(Arch::X86_64);
-    }
-    #[allow(unreachable_code)]
-    None
 }

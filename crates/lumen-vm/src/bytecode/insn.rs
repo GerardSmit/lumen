@@ -1,6 +1,7 @@
 //! Instruction word encoding and the decoder a verifier, disassembler or JIT front end walks.
 
 use super::op::{Aux, Format, Op, EXT_BASE};
+#[cfg(feature = "hosted")]
 use super::{Lang, Proto};
 
 /// `op | A << 8 | B << 16 | C << 24`
@@ -130,25 +131,36 @@ impl Insn {
         if !op.has(super::flags::JUMP) {
             return None;
         }
-        let next = (pc + self.len as usize) as isize;
+        let next = pc.checked_add(self.len as usize)?;
         let off = match op {
             Op::LoadBool => self.c() as isize,
             _ if op.info().format == Format::E => self.e(),
             _ => self.d(),
         };
-        usize::try_from(next + off).ok()
+        next.checked_add_signed(off)
     }
 }
 
 /// Decode the instruction at `pc`. `None` past the end, for an unknown core opcode, or when its
 /// auxiliary words run past the end.
+#[cfg(feature = "hosted")]
 pub fn decode<L: Lang>(code: &[u32], pc: usize) -> Option<Insn> {
+    decode_with(code, pc, |op, word| Some(L::ext_len(op, word).max(1)))
+}
+
+/// Decode core instructions without a language or host. An extension
+/// has no implicit size here and must be rejected before dispatch.
+pub fn decode_core(code: &[u32], pc: usize) -> Option<Insn> {
+    decode_with(code, pc, |_, _| None)
+}
+
+fn decode_with(code: &[u32], pc: usize, extension: impl FnOnce(u8, u32) -> Option<usize>) -> Option<Insn> {
     let word = *code.get(pc)?;
     let op = op_of(word);
     let len = if op >= EXT_BASE {
-        L::ext_len(op, word).max(1)
+        extension(op, word)?
     } else {
-        match Op::from_u8(op)?.info().aux {
+        match Op::from_u8(op)?.aux() {
             Aux::None => 1,
             Aux::One => 2,
             Aux::KeyIc => {
@@ -160,30 +172,31 @@ pub fn decode<L: Lang>(code: &[u32], pc: usize) -> Option<Insn> {
             }
         }
     };
-    if pc + len > code.len() || len > 255 {
-        return None;
-    }
+    let words = code.get(pc..pc.checked_add(len)?)?;
     Some(Insn {
         word,
-        aux: if len > 1 { code[pc + 1] } else { 0 },
-        aux2: if len > 2 { code[pc + 2] } else { 0 },
-        len: len as u8,
+        aux: words.get(1).copied().unwrap_or(0),
+        aux2: words.get(2).copied().unwrap_or(0),
+        len: u8::try_from(len).ok()?,
     })
 }
 
 /// The instructions of a prototype in order, as `(pc, insn)`. [`Op::Capture`] words come out
 /// as their own instructions.
+#[cfg(feature = "hosted")]
 pub struct Insns<'a, L: Lang> {
     proto: &'a Proto<L>,
     pc: usize,
 }
 
+#[cfg(feature = "hosted")]
 impl<'a, L: Lang> Insns<'a, L> {
     pub fn new(proto: &'a Proto<L>) -> Self {
         Insns { proto, pc: 0 }
     }
 }
 
+#[cfg(feature = "hosted")]
 impl<L: Lang> Iterator for Insns<'_, L> {
     type Item = (usize, Insn);
 
@@ -196,6 +209,7 @@ impl<L: Lang> Iterator for Insns<'_, L> {
 }
 
 /// A one-line rendering of `insn` (disassembly, tests).
+#[cfg(feature = "hosted")]
 pub fn render(insn: &Insn) -> String {
     match insn.op() {
         None => format!("EXT{} {:#010x}", insn.opcode(), insn.word),
@@ -213,5 +227,30 @@ pub fn render(insn: &Insn) -> String {
             }
             s
         }
+    }
+}
+
+#[cfg(test)]
+mod core_tests {
+    use super::*;
+
+    #[test]
+    fn decoder_accepts_exactly_the_declared_instruction_length() {
+        for &op in Op::ALL {
+            for c in [0, 1] {
+                let code = [abc(op as u8, 0, 0, c), 17, 29];
+                let width = match op.info().aux {
+                    Aux::None => 1,
+                    Aux::One => 2,
+                    Aux::KeyIc => 2 + usize::from(c),
+                };
+                assert!(decode_core(&code[..width - 1], 0).is_none());
+                let i = decode_core(&code, 0).unwrap();
+                assert_eq!(usize::from(i.len), width);
+                assert_eq!(i.aux, if width > 1 { 17 } else { 0 });
+                assert_eq!(i.aux2, if width > 2 { 29 } else { 0 });
+            }
+        }
+        assert!(decode_core(&[0], usize::MAX).is_none());
     }
 }

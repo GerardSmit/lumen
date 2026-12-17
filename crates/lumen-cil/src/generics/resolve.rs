@@ -16,6 +16,8 @@ pub enum LookupKind {
     Type,
     /// The `System.Type` object of a type (`typeof`).
     TypeObject,
+    /// A MethodBase or FieldInfo referenced by a shared ldtoken.
+    MemberHandle,
     /// A method value (call targets).
     Method,
     /// A static field (`ldsfld` / `stsfld`).
@@ -73,8 +75,27 @@ impl TypeSystem {
             let md = self.method(m);
             *md.name == *name && self.sigs_match(asm, sig, md.asm, md.sig())
         });
-        let i = found.ok_or_else(|| format!("method not found: {}::{name}", self.ty(def).name))?;
-        Ok(self.ty(owner).methods[i])
+        if let Some(i) = found {
+            return Ok(self.ty(owner).methods[i]);
+        }
+        if !matches!(name, ".ctor" | ".cctor") {
+            // A MemberRef may name an inherited member through a constructed
+            // derived type. In that case the declaring type and the named
+            // type can bind their generic arguments in different orders.
+            let ctx = GenericArgs { class: self.ty(owner).generic_args.clone(), method: Vec::new() };
+            let exact = super::subst_method_sig(sig, &ctx);
+            let mut base = self.base_of(owner);
+            while let Some(t) = base {
+                if let Some(&m) = self.ty(t).methods.iter().find(|&&m| {
+                    let md = self.method(m);
+                    md.name == name && self.sigs_match(asm, &exact, md.asm, md.sig())
+                }) {
+                    return Ok(m);
+                }
+                base = self.base_of(t);
+            }
+        }
+        Err(format!("method not found: {}::{name}", self.ty(owner).name))
     }
 
     /// The field a `Field` or `MemberRef` token names in the context `args` (a field of an

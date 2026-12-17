@@ -19,16 +19,22 @@ build = "build.rs"
 # own set: Linux openssl + rustcrypto, Apple apple + openssl + rustcrypto, Windows cng +
 # rustcrypto, Android and wasm rustcrypto. `--no-default-features --features apple` is the
 # system-only build: no RustCrypto asymmetric crates at all.
-default = ["openssl", "apple", "cng", "rustcrypto"]
+default = ["openssl", "apple", "cng", "rustcrypto", "native-signature"]
+# The common API can report unsupported operations to a host even when no
+# provider was built. Each concrete provider selects the same API.
+asymmetric = ["lumen-common/hash", "dep:lumen-os", "dep:rand_core"]
+ed25519 = ["dep:ed25519-dalek"]
+native-signature = ["ed25519", "lumen-common/hosted"]
 # The system OpenSSL 3 through `dlopen` (unix, not Android).
-openssl = []
+openssl = ["asymmetric"]
 # Security.framework (macOS, iOS and the other Apple targets).
-apple = ["dep:security-framework", "dep:security-framework-sys", "dep:core-foundation", "dep:core-foundation-sys"]
+apple = ["asymmetric", "dep:security-framework", "dep:security-framework-sys", "dep:core-foundation", "dep:core-foundation-sys"]
 # Windows CNG (bcrypt.dll).
-cng = ["dep:windows-sys"]
+cng = ["asymmetric", "dep:windows-sys"]
 # `rsa`, `dsa`, `crypto-bigint`, `crypto-primes`: everything, on every target; also the per-operation
 # fallback of the system backends.
 rustcrypto = [
+    "asymmetric",
     "dep:rsa",
     "dep:dsa",
     "dep:signature",
@@ -39,16 +45,15 @@ rustcrypto = [
     "dep:rand_core10",
 ]
 
-# Only the Ed25519 module and the native-image signatures; no RSA/DSA/DH backend is built, so
-# `backend()` has nothing to return. For consumers that only sign or verify (the engine, the CLI).
-signatures-only = []
+# Backwards-compatible name for the additive image-signing capability.
+signatures-only = ["native-signature"]
 
 [dependencies]
-lumen-common = { path = "../lumen-common", features = ["hash"] }
-lumen-os = { path = "../lumen-os" }
-rand_core = { version = "0.6", features = ["getrandom"] }
+lumen-common = { path = "../lumen-common", default-features = false, optional = true }
+lumen-os = { path = "../lumen-os", default-features = false, optional = true }
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
 # Ed25519 (Node crypto, X.509 and the AOT native-image signatures): the one dalek feature set in the workspace.
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"], optional = true }
 rsa = { version = "0.9", features = ["sha2", "sha1", "hazmat"], optional = true }
 dsa = { version = "0.6", optional = true }
 signature = { version = "2", optional = true }

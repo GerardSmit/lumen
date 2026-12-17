@@ -1,4 +1,3 @@
-#![cfg(feature = "embed")]
 use lumen_js::{Completion, Engine};
 #[test]
 fn coroutine_created_views_belong_to_the_driver_registry() {

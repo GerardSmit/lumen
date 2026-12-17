@@ -1,4 +1,4 @@
-"""Install the pinned GBA, 3DS, GameCube, Wii and Wii U tools in a new directory.
+"""Install console SDKs and emulators in a new directory.
 
 For Ubuntu 24.04 x86-64. Installs no system packages and needs no Docker
 daemon. See TESTING.md for host dependencies and the separate DS setup.
@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 TARGETS = ("gc", "wii", "wiiu", "gba", "3ds")
+EXTRA = ("psp", "psx", "vita", "n64", "md")
 
 # Only the SDK layers of devkitPro's Linux amd64 images. No container
 # entrypoint or third-party installation script runs on the build host.
@@ -27,6 +28,8 @@ SDK = {
 ORAS = ("https://github.com/oras-project/oras/releases/download/v1.3.0/oras_1.3.0_linux_amd64.tar.gz",
         "6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64")
 IMAGES = {
+    "PPSSPPSDL": ("https://github.com/hrydgard/ppsspp/releases/download/v2.0/PPSSPP-v2.0-anylinux-x86_64.AppImage",
+                  "3246e24f7eac5f53f19022bda9e75f59acce7e8c2f71ef1bf3718a20e3668ef7"),
     "dolphin-emu": ("https://dl.dolphin-emu.org/releases/2609b/dolphin-2609b-x64.AppImage",
                     "0552108226dd2cdb912973cafc6d94bb68b1a7495756e2d3024fce69ff376c4d"),
     "Cemu": ("https://github.com/cemu-project/Cemu/releases/download/v2.6/Cemu-2.6-x86_64.AppImage",
@@ -38,8 +41,8 @@ MGBA = ("https://archive.ubuntu.com/ubuntu/pool/universe/m/mgba/libretro-mgba_0.
         "d3598e72cd4a0a74c46da7acce4d05828332d2d0ea60fde83702567af6b0c0f6")
 
 
-def run(*cmd, cwd=None, quiet=False):
-    subprocess.run(cmd, check=True, timeout=600, cwd=cwd,
+def run(*cmd, cwd=None, quiet=False, timeout=600):
+    subprocess.run(cmd, check=True, timeout=timeout, cwd=cwd,
                    stdout=subprocess.DEVNULL if quiet else None)
 
 
@@ -77,6 +80,13 @@ def install(root, cache, targets):
     bin_dir.mkdir()
     env = {"DEVKITPRO": sdk}
     layers, apps = [], []
+    if targets.intersection(EXTRA):
+        import setup_extra
+        if len(targets) != 1:
+            raise ValueError("install each additional platform in its own directory")
+        env.update(setup_extra.install(next(iter(targets)), root, cache))
+    if "psp" in targets:
+        apps.append("PPSSPPSDL")
     if targets & {"gc", "wii", "wiiu"}:
         layers.append("devkitppc")
         env.update(DEVKITPPC=sdk / "devkitPPC", WUT_ROOT=sdk / "wut")
@@ -90,7 +100,8 @@ def install(root, cache, targets):
     if "3ds" in targets:
         apps.append("azahar")
 
-    run("tar", "-xzf", fetch(cache, *ORAS), "-C", bin_dir, "oras")
+    if layers:
+        run("tar", "-xzf", fetch(cache, *ORAS), "-C", bin_dir, "oras")
     for image in layers:
         sha, entries = SDK[image]
         layer = fetch(cache, f"docker.io/devkitpro/{image}@sha256:{sha}", sha, oras=bin_dir / "oras")
@@ -125,7 +136,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory on a Linux filesystem")
     parser.add_argument("--cache", type=Path, help="optional reusable download directory")
-    parser.add_argument("--only", nargs="+", choices=TARGETS, default=TARGETS)
+    parser.add_argument("--only", nargs="+", choices=TARGETS + EXTRA, default=TARGETS)
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("requires x86-64 Linux")

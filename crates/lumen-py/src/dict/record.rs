@@ -329,6 +329,7 @@ mod tests {
         assert!(d.candidate().is_none());
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn native_subscript_guards_match_live_string_and_dict_objects() {
         use crate::object::{DICT_KIND, STR_CORE, STR_KIND};
@@ -348,6 +349,7 @@ mod tests {
         assert_eq!(key_id(&k), record::byte_key(b'x'));
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn storage_tag_and_payload_offsets_used_by_native_code_are_live() {
         use super::super::{DictLayout, DICT_LAYOUT};

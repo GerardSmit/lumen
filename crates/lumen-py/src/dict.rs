@@ -396,10 +396,13 @@ impl DictLayout {
     pub const RECORD: u8 = 2;
 }
 
+#[cfg(feature = "jit")]
 #[repr(C)]
 struct Variant<T>(u8, T);
 
+#[cfg(feature = "jit")]
 const DATA: usize = std::mem::offset_of!(PyDict, storage);
+#[cfg(feature = "jit")]
 pub const DICT_LAYOUT: DictLayout = DictLayout {
     kind: DATA,
     entries: DATA + std::mem::offset_of!(Variant<Map>, 1) + Map::ENTRIES_OFFSET,

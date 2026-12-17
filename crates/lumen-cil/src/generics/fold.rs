@@ -166,7 +166,7 @@ pub fn plan(ts: &mut TypeSystem, asm: AsmId, body: &IlBody, args: &GenericArgs, 
                         } else if is_member(ts, asm, op, "System.Type", "get_IsEnum") {
                             decided = Some((i + 2, ts.ty(t1).kind == TypeKind::Enum));
                         } else if is_member(ts, asm, op, "System.Type", "get_IsPrimitive") {
-                            decided = Some((i + 2, ts.ty(t1).kind != TypeKind::Enum && ts.prim_of_type(t1).is_some()));
+                            decided = Some((i + 2, ts.is_primitive(t1)));
                         } else if is_member(ts, asm, op, "System.Type", "get_IsByRefLike") {
                             decided = Some((i + 2, ts.is_byref_like(t1)));
                         }

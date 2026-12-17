@@ -1,4 +1,4 @@
-//! Guard WebAssembly shared Memory's SharedArrayBuffer identity and growth contract.
+//! WebAssembly memory view identity, growth and detachment.
 
 fn eval_shared_memory_contract(body: &'static str) {
     std::thread::Builder::new()
@@ -17,6 +17,76 @@ fn eval_shared_memory_contract(body: &'static str) {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn unshared_growth_detaches_all_old_views_and_failure_preserves_the_current_buffer() {
+    eval_shared_memory_contract(
+        r#"
+            const memory = new WebAssembly.Memory({initial:1, maximum:2});
+            const first = memory.buffer;
+            const bytes = new Uint8Array(first);
+            bytes[0] = 17;
+            bytes[65535] = 31;
+            const sameBefore = first === memory.buffer;
+            const zero = memory.grow(0);
+            const second = memory.buffer;
+            const shorts = new Uint16Array(second);
+            const oldPages = memory.grow(1);
+            const last = memory.buffer;
+            const current = new Uint8Array(last);
+            let failed = false;
+            try { memory.grow(1); } catch (error) { failed = error instanceof RangeError; }
+            sameBefore && zero === 1 && first !== second &&
+                first.byteLength === 0 && bytes.length === 0 &&
+                oldPages === 1 && second !== last &&
+                second.byteLength === 0 && shorts.length === 0 &&
+                current.length === 131072 && current[0] === 17 &&
+                current[65535] === 31 && current[65536] === 0 &&
+                failed && memory.buffer === last && current.buffer === last;
+        "#,
+    );
+}
+
+#[test]
+fn first_buffer_access_and_growth_in_a_wasm_import_share_the_live_memory() {
+    eval_shared_memory_contract(
+        r#"
+            const section = (id, payload) => [id, payload.length, ...payload];
+            const name = value => [value.length, ...Array.from(value, c => c.charCodeAt(0))];
+            const body = [
+                0,
+                0x41, 0, 0x41, 17, 0x36, 2, 0, // store 17 at address zero
+                0x10, 0,                        // call the imported JS function
+                0x41, 0, 0x28, 2, 0, 0x0b       // load from the new backing
+            ];
+            const bytes = new Uint8Array([
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                ...section(1, [2, 0x60, 0, 0, 0x60, 0, 1, 0x7f]),
+                ...section(2, [
+                    2,
+                    ...name('env'), ...name('mem'), 2, 1, 1, 2,
+                    ...name('env'), ...name('callback'), 0, 0
+                ]),
+                ...section(3, [1, 1]),
+                ...section(7, [1, ...name('run'), 0, 1]),
+                ...section(10, [1, body.length, ...body])
+            ]);
+            const mem = new WebAssembly.Memory({initial:1, maximum:2});
+            let first, next, read;
+            const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+                env: {mem, callback() {
+                    first = new Int32Array(mem.buffer);
+                    read = first[0];
+                    mem.grow(1);
+                    next = new Int32Array(mem.buffer);
+                    next[0] += 25;
+                }}
+            });
+            instance.exports.run() === 42 && read === 17 && first.length === 0 &&
+                next.buffer === mem.buffer && mem.buffer.byteLength === 131072;
+        "#,
+    );
 }
 
 #[test]

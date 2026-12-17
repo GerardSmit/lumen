@@ -84,7 +84,8 @@ fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 2]> {
     })
 }
 
-/// The registers that never hold a counted handle: no instruction of `p` puts one there.
+/// Registers to which the body only writes trivial values. The inherited
+/// window is checked separately at each native entry in `check_plain_entry`.
 pub(in crate::bytecode) fn plain_regs<L: Lang>(lang: &L, p: &Proto<L>) -> Vec<bool> {
     let n = p.max_stack as usize;
     let counted = || vec![false; n];

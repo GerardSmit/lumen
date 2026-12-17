@@ -94,6 +94,28 @@ pub mod bindings {
 /// hooks; Browser never loads Node glue or installs process/Buffer/require.
 pub const SOURCE: &str = include_str!("performance_timeline.js");
 
+/// Both consumers install the same facade. A compiler-only host evaluates
+/// the source, also used to recover from an incompatible snapshot. A native
+/// host without a JS compiler can still install the native performance ops.
+#[cfg(feature = "compiler")]
+pub const INITIALIZER: Option<&str> = Some(SOURCE);
+#[cfg(not(feature = "compiler"))]
+pub const INITIALIZER: Option<&str> = None;
+
+#[cfg(feature = "precompile")]
+pub static SNAPSHOT: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/performance_timeline.aot")));
+#[cfg(not(feature = "precompile"))]
+pub static SNAPSHOT: Option<&[u8]> = None;
+
+#[test]
+fn source_and_snapshot_follow_the_selected_host_features() {
+    assert_eq!(INITIALIZER, cfg!(feature = "compiler").then_some(SOURCE));
+    assert_eq!(SNAPSHOT.is_some(), cfg!(feature = "precompile"));
+    if let Some(snapshot) = SNAPSHOT {
+        assert!(!snapshot.is_empty());
+    }
+}
+
 /// Publish through the original realm-local timeline provider. Author changes
 /// to public performance methods cannot replace the resource admission path.
 pub fn record_resource(ctx:&mut Ctx,name:&str,initiator:&str,start:f64,end:f64,encoded:u64,decoded:u64,timing_allowed:bool)->OpResult<()> {

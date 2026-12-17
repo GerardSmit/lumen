@@ -155,6 +155,7 @@ fn apply_forward(regs: &mut [Value], at: usize, s: usize, base: usize, w: usize)
 
 /// `ExtJit::LeafBranch` of `ext::APPLY_PREP`: the plain case of [`apply_prep`], which runs
 /// nothing; anything else declines.
+#[cfg(feature = "jit")]
 pub(super) unsafe extern "C" fn apply_leaf(_lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
     let w = p.code[pc as usize];
@@ -189,6 +190,7 @@ fn append_in_place(i: &mut crate::interpreter::Interp, name: &str, regs: &mut [V
 
 /// `ExtJit::LeafBranch` of `ext::APPEND_PROP`: [`append_in_place`], which never needs the
 /// helper.
+#[cfg(feature = "jit")]
 pub(super) unsafe extern "C" fn append_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let i = &mut (*(lang as *mut JsLang)).0;
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
@@ -205,6 +207,7 @@ pub(super) unsafe extern "C" fn append_leaf(lang: *mut u8, proto: *const u8, pc:
 /// Whether `new callee(args)` is this realm's `new Array(..)` making the array of its arguments:
 /// not the one-Number form, which sets a length and may throw. Its prototype is always
 /// `%Array.prototype%` (`Array.prototype` is not writable).
+#[cfg(feature = "jit")]
 fn array_literal_new(i: &crate::interpreter::Interp, callee: &Value, args: &[Value]) -> bool {
     let Value::Obj(o) = callee else { return false };
     if matches!(args, [Value::Num(_)]) {
@@ -217,6 +220,7 @@ fn array_literal_new(i: &crate::interpreter::Interp, callee: &Value, args: &[Val
 /// `ExtJit::LeafBranch` of `ext::NEW_PREP`: [`new_prep`] when no collector poll is due and
 /// the construct neither runs code nor throws (a planned constructor, or a direct one whose
 /// `prototype` is a data property); anything else declines.
+#[cfg(feature = "jit")]
 pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let i = &mut (*(lang as *mut JsLang)).0;
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);

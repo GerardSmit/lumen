@@ -142,6 +142,7 @@ pub(crate) fn state_take() -> WatchState {
         pending: PENDING.with(|p| p.replace(false)),
         watched_dicts: WATCHED_DICTS.with(|w| std::mem::take(&mut *w.borrow_mut())),
         clear_epoch: CLEAR_EPOCH.with(|e| {
+            #[cfg(feature = "jit")]
             JIT_EPOCH.store(1, std::sync::atomic::Ordering::Relaxed);
             e.replace(1)
         }),
@@ -157,6 +158,7 @@ pub(crate) fn state_put(state: WatchState) {
     PENDING.with(|p| p.set(state.pending));
     let dicts = WATCHED_DICTS.with(|w| std::mem::replace(&mut *w.borrow_mut(), state.watched_dicts));
     CLEAR_EPOCH.with(|e| e.set(state.clear_epoch));
+    #[cfg(feature = "jit")]
     JIT_EPOCH.store(state.clear_epoch, std::sync::atomic::Ordering::Relaxed);
     NEXT_TAG.with(|n| n.set(state.next_tag));
     FUNC_WATCHED.with(|f| f.set(state.func_watched));
@@ -336,12 +338,14 @@ pub fn clear_type_cache() {
     CLEAR_EPOCH.with(|e| {
         let n = e.get().wrapping_add(1).max(1);
         e.set(n);
+        #[cfg(feature = "jit")]
         JIT_EPOCH.store(n, std::sync::atomic::Ordering::Relaxed);
     });
 }
 
 /// The type-cache epoch of the running interpreter, at a fixed address for native code, which
 /// checks a cached version tag against it (`version_of`).
+#[cfg(feature = "jit")]
 pub static JIT_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// The current type-cache epoch.

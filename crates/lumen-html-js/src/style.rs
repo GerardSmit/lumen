@@ -1,9 +1,8 @@
 use super::*;
 use std::sync::Arc;
-use lumen_html::{
-    css,
-    paint::FontSizeAdjustValue,
-};
+use lumen_html::css;
+#[cfg(feature = "text")]
+use lumen_html::paint::FontSizeAdjustValue;
 
 #[lumen_bind::class(name = "CSSStyleDeclaration", hint(js(webidl)))]
 pub struct DomStyle {
@@ -146,6 +145,7 @@ impl DomStyle {
                 context.grid_column_names = (!columns.is_empty()).then_some(column_names.as_ref());
                 context.grid_row_names = (!rows.is_empty()).then_some(row_names.as_ref());
             }
+            #[cfg(feature = "text")]
             if property == "font-size-adjust" {
                 if let Some(adjust) = style.font_spec().size_adjust.filter(|adjust| matches!(adjust.value, FontSizeAdjustValue::FromFont)) {
                     self.realm.font_loading.request_metric_font(style.font_spec());
@@ -185,15 +185,12 @@ impl DomStyle {
             Some(css::PseudoElement::Highlight) if self.highlight.is_some() => {
                 session.computed_highlight_style_with_text(self.node, self.highlight.as_deref().unwrap_or_default(), text)
             }
+            #[cfg(feature = "image")]
             Some(pseudo) if pseudo.is_view_transition() => {
-                let fallback;
-                let shaper: &dyn lumen_html::paint::TextShaper = match text {
-                    Some(text) => text,
-                    None => {
-                        fallback = super::canvas::CanvasFontSource::Static(super::canvas::canvas_fallback_fonts());
-                        &fallback
-                    }
-                };
+                #[cfg(feature = "text")]
+                let text = text.or_else(|| super::canvas::try_canvas_fallback_fonts().ok()
+                    .map(|set| set as &dyn lumen_html::paint::TextShaper));
+                let shaper = text.unwrap_or(&lumen_html::paint::NoFonts);
                 super::view_transition::computed_pseudo_style(&self.realm, session, self.node, pseudo, self.highlight.as_deref(), shaper)
             }
             Some(pseudo) => session.computed_pseudo_style_with_text(self.node, pseudo,text),
@@ -385,12 +382,15 @@ pub(crate) fn computed_property_map_snapshot(realm: &Rc<DomRealm>, node: NodeId)
         realm.flush_layout()?;
         style=read(&mut realm.session.borrow_mut())?;
     }
-    let mut context=css::computed_values::ComputedValueContext::default();
-    if let Some(adjust)=style.font_spec().size_adjust.filter(|adjust|
-        matches!(adjust.value,FontSizeAdjustValue::FromFont)) {
-        realm.font_loading.request_metric_font(style.font_spec());
-        context.primary_font_metric=realm.font_loading.primary_metric(style.font_spec(),adjust.metric);
-    }
+    let context = css::computed_values::ComputedValueContext {
+        #[cfg(feature = "text")]
+        primary_font_metric: style.font_spec().size_adjust.filter(|adjust|
+            matches!(adjust.value,FontSizeAdjustValue::FromFont)).and_then(|adjust| {
+            realm.font_loading.request_metric_font(style.font_spec());
+            realm.font_loading.primary_metric(style.font_spec(), adjust.metric)
+        }),
+        ..Default::default()
+    };
     let registrations=realm.session.borrow().registered_custom_property_snapshot();
     Ok(Some(ComputedPropertyMapSnapshot {style,registrations,context}))
 }
@@ -838,6 +838,7 @@ pub(crate) fn get_computed_style(ctx: &mut Ctx, element: ComputedStyleElement, p
     })
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;

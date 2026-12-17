@@ -574,6 +574,41 @@ fn tail_calls_run_in_constant_frames() {
 }
 
 #[test]
+fn tail_owner_outlives_the_old_frame_without_becoming_an_argument_or_result() {
+    fn observe(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+        assert_eq!(th.depth(), 1);
+        assert_eq!(th.args(&c), &[num(41.0)]);
+        let Some(Value::Table(owner)) = th.tail_owner() else { panic!("missing tail owner") };
+        owner.borrow_mut().arr.push(num(42.0));
+        th.push(num(42.0));
+        Ok(NativeRet::Return(1))
+    }
+
+    let mut toy = Toy::default();
+    let mut b = Builder::<Toy>::new("replace", 3, false);
+    b.abc(Op::TailCall, 1, 2, 1);
+    let replace = func(build(b));
+    let mut b = Builder::<Toy>::new("use", 1, false);
+    let k = b.konst(native(observe));
+    b.load_k(1, k);
+    b.abc(Op::Move, 2, 0, 0);
+    b.abc(Op::Call, 1, 2, 2);
+    b.abc(Op::Return, 1, 2, 0);
+    let callee = func(build(b));
+    let owner = Value::table();
+    let Value::Table(t) = &owner else { unreachable!() };
+    assert_eq!(ok(&mut toy, &replace, &[owner.clone(), callee, num(41.0)]), [num(42.0)]);
+    assert_eq!(t.borrow().arr, [num(42.0)]);
+    assert_eq!(Rc::strong_count(t), 1);
+
+    let mut b = Builder::<Toy>::new("all", 0, true);
+    b.abc(Op::Varargs, 0, 0, 0);
+    b.abc(Op::Return, 0, 0, 0);
+    assert_eq!(ok(&mut toy, &replace, &[owner.clone(), func(build(b)), num(7.0)]), [num(7.0)]);
+    assert_eq!(Rc::strong_count(t), 1);
+}
+
+#[test]
 fn varargs() {
     let mut toy = Toy::default();
     // all(...): return ...

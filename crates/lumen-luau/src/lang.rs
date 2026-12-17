@@ -10,6 +10,9 @@
 //! coming back out of a Luau call a native made (`ErrKind::Passing`) is left as it is. The
 //! built-in bytecode functions count as C functions: no position, `[C]` in traces.
 
+#[cfg(feature = "aot-control")]
+mod control;
+
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -17,11 +20,14 @@ use lumen_vm::bytecode::{
     self as bc, ArithOp, Builder, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Exit, ForPart,
     IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
 };
+#[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{
     vec_layout, ArraySpec, VecSpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitMode, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
-use lumen_vm::heap::{Gc, GcBox};
+use lumen_vm::heap::Gc;
+#[cfg(feature = "jit")]
+use lumen_vm::heap::GcBox;
 use lumen_vm::string::ByteStr;
 
 use crate::compile::{compile_with, CompileTarget, FuncInfo};
@@ -31,7 +37,9 @@ use crate::obj::{alloc, own_metatable, table, table_mut, CoStatus, LuauFn, Obj, 
 use crate::ops;
 use crate::runtime::{Runtime, VmThread, MAX_CALLS, MAX_NATIVE_DEPTH};
 use crate::table::{Table, Tm};
-use crate::value::{LuauPack, Value};
+use crate::value::Value;
+#[cfg(feature = "jit")]
+use crate::value::LuauPack;
 
 /// What a prototype carries for positions and traces.
 #[derive(Clone)]
@@ -77,18 +85,7 @@ fn param_mask(t: crate::compile::ParamType) -> u64 {
     }
 }
 
-/// Apply the native-code hints of `p` and its nested prototypes: parameter guards, and native
-/// code for `@native` functions, a `--!native` module, or `all` (compiled now, as upstream's
-/// `CodeGen::compile` does when a module loads).
-fn native_hints(rt: &mut Runtime, p: &Proto<Runtime>, all: bool) {
-    if apply_hints(p, all) {
-        bc::jit::compile_now(rt, p);
-    }
-    for c in p.protos.iter() {
-        native_hints(rt, c, all);
-    }
-}
-
+/// Preserve parameter guards and `@native` requests as bytecode metadata in every build.
 fn apply_hints(p: &Proto<Runtime>, all: bool) -> bool {
     if !p.data.param_masks.is_empty() {
         p.set_param_guards(p.data.param_masks.clone());
@@ -444,16 +441,24 @@ impl Runtime {
     /// Compile `src` as a function in the current global environment.
     pub fn load(&mut self, src: &[u8], chunk: &str) -> LResult<Value> {
         let p = self.compile_proto(src, chunk)?;
-        Ok(self.load_proto(p))
+        Ok(self.load_proto(
+            p,
+            #[cfg(feature = "jit")]
+            None,
+        ))
     }
 
     /// Compile `src` to its main prototype without loading it.
     pub fn compile_proto(&mut self, src: &[u8], chunk: &str) -> LResult<Rc<Proto<Runtime>>> {
-        self.compile_proto_inner(src, chunk, bc::jit::llvm::enabled())
+        #[cfg(feature = "llvm")]
+        let llvm = bc::jit::llvm::enabled();
+        #[cfg(not(feature = "llvm"))]
+        let llvm = false;
+        let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        self.compile_parsed(&body, chunk, llvm)
     }
 
-    fn compile_proto_inner(&self, src: &[u8], chunk: &str, llvm: bool) -> LResult<Rc<Proto<Runtime>>> {
-        let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+    fn compile_parsed(&self, body: &crate::ast::FuncBody, chunk: &str, llvm: bool) -> LResult<Rc<Proto<Runtime>>> {
         let interned = InternScope::new();
         // Keep ordinary Luau compile options unchanged. LLVM can also use
         // annotated parameters outside --!native modules, guarded at entry.
@@ -465,7 +470,7 @@ impl Runtime {
         } else {
             &self.compile_opts
         };
-        let p = compile_with::<Runtime>(&body, chunk, opts)
+        let p = compile_with::<Runtime>(body, chunk, opts)
             .map_err(|e| compile_error(chunk, e.line, &e.msg))?;
         drop(interned);
         Ok(p)
@@ -479,10 +484,174 @@ impl Runtime {
 
     /// Apply the same type hints as loading the module, without compiling it
     /// with the host JIT or evaluating its imports.
+    #[cfg(feature = "llvm")]
     pub fn compile_llvm(&mut self, src: &[u8], chunk: &str, compiler: &mut bc::jit::llvm::Compiler) -> Result<(), String> {
-        let root = self.compile_proto_inner(src, chunk, true).map_err(|e| e.message())?;
+        let module = crate::parser::parse(src, chunk)
+            .map_err(|e| compile_error(chunk, e.line, &e.msg).message())?;
+        let root = self.compile_parsed(&module, chunk, true).map_err(|e| e.message())?;
+        #[cfg(feature = "aot-suspension")]
+        let resumable = compiler.resume_mode().is_some();
+        #[cfg(not(feature = "aot-suspension"))]
+        let resumable = false;
+        if compiler.closed_numeric() || resumable {
+            use crate::ast::{ExprKind, Stat, UpvalSource};
+            use bc::jit::llvm::{NumericBody, NumericTarget};
+            // Resolve captures by the parser's local identity. Two locals
+            // with the same spelling are not a proof of the same closure.
+            let mut bindings = std::collections::BTreeMap::new();
+            for stat in &module.body.stats {
+                match stat {
+                    // LocalFunction initializes a cell even when there is no
+                    // later assignment. Check the actual writes below.
+                    Stat::LocalFunction { id, func } => {
+                        bindings.insert(*id, (module.locals[*id as usize].name.as_ref(), func));
+                    }
+                    Stat::Return { exprs, .. } if exprs.len() == 1
+                        && matches!(exprs[0].kind, ExprKind::Local(id) if bindings.contains_key(&id)) => {}
+                    _ => return Err("Lua numeric exports require immutable local functions".into()),
+                }
+            }
+            if bindings.len() != root.protos.len() ||
+                bindings.values().map(|(name, _)| *name).collect::<std::collections::BTreeSet<_>>().len() != bindings.len() {
+                return Err("Lua closure set does not match the declared bindings".into());
+            }
+            let mut graph = Vec::new();
+            #[cfg(feature = "aot-suspension")]
+            let mut suspended = Vec::new();
+            for p in &root.protos {
+                let (_, f) = bindings.values().find(|(name, _)| *name == &*p.name)
+                    .ok_or("unresolved Lua function binding")?;
+                if !p.protos.is_empty() || f.upvals.len() != usize::from(p.nupvals)
+                    || p.insns().any(|(_, i)| i.op() == Some(bc::Op::SetUpvalCell))
+                {
+                    return Err("nested Lua closures require the runtime".into());
+                }
+                apply_hints(p, self.native_all);
+                let params = 0..usize::from(p.nparams);
+                let mut body = NumericBody::new(p, params.clone());
+                #[cfg(feature = "aot-suspension")]
+                let mut plan = bc::jit::llvm::ResumeBody::new(p, params, lumen_vm::aot_abi::COROUTINE);
+                for (pc, i) in p.insns() {
+                    if matches!(i.op(), Some(bc::Op::GetUpvalCell | bc::Op::GetUpval)) {
+                        let Some((_, UpvalSource::Local(id))) = f.upvals.get(i.b()) else {
+                            return Err("indirect Lua capture requires the runtime".into());
+                        };
+                        let (name, _) = bindings.get(id).ok_or("mutable Lua upvalue")?;
+                        if resumable {
+                            #[cfg(feature = "aot-delegation")]
+                            {
+                                let target = root.protos.iter().position(|q| &*q.name == *name)
+                                    .ok_or("unresolved Lua coroutine binding")?;
+                                let (call, next) = plan.scalar_call(pc, i.a())?;
+                                plan.delegate(call, target, i.a() + 1, i.a(), next);
+                                continue;
+                            }
+                            #[cfg(not(feature = "aot-delegation"))]
+                            return Err("Lua coroutine calls require aot-delegation".into());
+                        }
+                        body.bind(pc, i.a(), NumericTarget::Function((*name).into()));
+                    } else if i.opcode() == extops::GET_IMPORT && i.c() == 2 {
+                        #[cfg(feature = "aot-suspension")]
+                        if resumable {
+                            if import_pair(p, i.aux as usize) != Some(("coroutine", "yield")) {
+                                return Err("unproved Lua coroutine import".into());
+                            }
+                            let (call, next) = plan.scalar_call(pc, i.a())?;
+                            plan.ops.insert(call, bc::jit::llvm::ResumeOp::Pause {
+                                src: i.a() + 1, dst: i.a(), reason: lumen_vm::aot_abi::YIELDED, next,
+                            });
+                            continue;
+                        }
+                        if let Some(("math", name)) = import_pair(p, i.aux as usize) {
+                            let target = match name {
+                                "abs" => NumericTarget::Absolute,
+                                #[cfg(feature = "aot-builtins")]
+                                "ceil" | "floor" | "round" | "sqrt" | "atan" | "atan2" | "sin" | "cos"
+                                | "tan" | "asin" | "acos" | "sinh" | "cosh" | "tanh" | "exp" | "log10"
+                                | "pow" | "fmod" => compiler.math_target(name)?,
+                                _ => continue,
+                            };
+                            body.bind(pc, i.a(), target);
+                        }
+                    }
+                }
+                #[cfg(feature = "aot-suspension")]
+                if resumable { suspended.push(plan); } else { graph.push(body); }
+                #[cfg(not(feature = "aot-suspension"))]
+                graph.push(body);
+            }
+            #[cfg(feature = "aot-suspension")]
+            if resumable {
+                let root = suspended.iter().position(|p| compiler.wants_function(&p.proto.name))
+                    .ok_or("missing Lua coroutine entry")?;
+                #[cfg(feature = "aot-delegation")]
+                return compiler.add_resume_graph(&suspended, root);
+                #[cfg(not(feature = "aot-delegation"))]
+                return compiler.add_resumable(suspended.swap_remove(root));
+            }
+            compiler.add_numeric(self, &graph)?;
+            return Ok(());
+        }
         for p in bc::jit::aot::tree(&root) {
             apply_hints(&p, self.native_all);
+            #[cfg(feature = "aot-lowering")]
+            if compiler.managed() {
+                use bc::{Op, jit::llvm::ManagedOp as M};
+                use lumen_vm::aot_abi::{BYTES, ONE_BASED};
+                #[cfg(feature = "aot-control")]
+                if compiler.wants_function(&p.name) && !p.protos.is_empty() {
+                    if let Some(proof) = control::protected(&module, &p)? {
+                        compiler.add_caught_return(self, &p, p.data.clone(), proof)?;
+                        continue;
+                    }
+                    let bodies = Self::lexical_call(&p)?;
+                    compiler.add_control(self, &bodies, 0)?;
+                    continue;
+                }
+                // The size in NewTable is just a hint. For a dense literal
+                // require the one SetList which proves every position filled.
+                let mut pending = None;
+                compiler.add_managed(self, &p, 0..usize::from(p.nparams), None, |_, i| {
+                    let (a, b, c) = (i.a(), i.b(), i.c());
+                    if let Some((table, n)) = pending {
+                        if i.opcode() == extops::SET_LIST && table == a && c == n + 1 && i.aux == 1 {
+                            pending = None;
+                            return Ok(Some(M::Fill { array: a, first: b, count: n, offset: 0 }));
+                        }
+                        if !matches!(i.op(), Some(Op::Move | Op::LoadInt | Op::LoadK | Op::LoadKX))
+                            || a == table || i.op() == Some(Op::Move) && b == table
+                        {
+                            return Err("unproved Lua list initializer".into());
+                        }
+                    }
+                    if let Some(Value::Str(s)) = M::literal(i).and_then(|k| p.consts.get(k)) {
+                        return Ok(Some(M::Text { dst: a, mode: BYTES, bytes: s.as_bytes().to_vec() }));
+                    }
+                    let name = || match p.consts.get(i.k()) {
+                        Some(Value::Str(s)) => Ok(s.as_bytes().to_vec()),
+                        _ => Err("expected a literal Lua table key"),
+                    };
+                    Ok(match i.opcode() {
+                        extops::NEW_TABLE => {
+                            let (items, keys) = ((i.aux >> 16) as usize, (i.aux & 65535) as usize);
+                            if items != 0 && keys == 0 {
+                                pending = Some((a, items));
+                                Some(M::Dense { dst: a, first: None, count: items, policy: ONE_BASED, integer_only: false })
+                            } else if items == 0 && keys != 0 {
+                                Some(M::Dictionary { dst: a, capacity: keys, first: None })
+                            } else { return Err("Lua table requires a proven dense or keyed shape".into()); }
+                        }
+                        _ => match i.op() {
+                            Some(Op::GetField) => Some(M::Lookup { dst: a, map: b, key: name()? }),
+                            Some(Op::SetField) => Some(M::Insert { src: a, map: b, key: name()? }),
+                            Some(Op::Len) => Some(M::Length { dst: a, base: b }),
+                            _ => None,
+                        },
+                    })
+                })?;
+                if pending.is_some() { return Err("incomplete Lua list".into()); }
+                continue;
+            }
             // The one non-dynamic guard accepted by this binding is BcType::Table.
             compiler.add_with_fields(self, &p, 0..usize::from(p.nparams), 1 << 5, |i, fields| {
                 fields.keyed(i, |k| {
@@ -497,19 +666,28 @@ impl Runtime {
     /// Load a bytecode image as a function in the current global environment; also returns
     /// the chunk name it was compiled under.
     pub fn load_image(&mut self, bytes: &[u8]) -> LResult<(Value, String)> {
+        #[cfg(feature = "jit")]
         let (bc, native) = match lumen_vm::bytecode::jit::aot::parts(bytes) {
             Ok((lumen_common::aot::Language::Luau, bc, meta)) => (bc, Some((bytes, meta))),
             Ok(_) => return Err(LuauError::rt("not a Luau image")),
             Err(_) => (bytes, None),
         };
+        #[cfg(not(feature = "jit"))]
+        let bc = bytes;
         let interned = InternScope::new();
         let (p, chunk) = crate::image::decode(bc).map_err(LuauError::rt)?;
         drop(interned);
-        Ok((self.load_proto_native(p, native), chunk))
+        let function = self.load_proto(
+            p,
+            #[cfg(feature = "jit")]
+            native,
+        );
+        Ok((function, chunk))
     }
 
     /// Compile `src` to a native image (AOT-MC); also the functions left to the interpreter
     /// and the JIT. No image when no function compiled.
+    #[cfg(feature = "jit")]
     pub fn compile_native_image(&mut self, src: &[u8], chunk: &str) -> LResult<(Option<Vec<u8>>, Vec<(String, String)>)> {
         use lumen_vm::bytecode::jit::aot;
         let bc = self.compile_image(src, chunk)?;
@@ -517,25 +695,37 @@ impl Runtime {
         let a = crate::image::decode(&bc).map_err(LuauError::rt)?.0;
         let b = crate::image::decode(&bc).map_err(LuauError::rt)?.0;
         drop(interned);
-        native_hints(self, &a, self.native_all);
-        native_hints(self, &b, self.native_all);
+        self.prepare_prototype(&a);
+        self.prepare_prototype(&b);
         let (fp, version) = (crate::image::fingerprint(), crate::image::lumen_version());
         aot::encode(self, lumen_common::aot::Language::Luau, version, fp, &bc, &aot::tree(&a), &aot::tree(&b)).map_err(LuauError::rt)
     }
 
-    /// A compiled or decoded main prototype as a function in the current global environment.
-    fn load_proto(&mut self, p: Rc<Proto<Runtime>>) -> Value {
-        self.load_proto_native(p, None)
+    /// Honor eager compilation on load where available, including nested functions.
+    fn prepare_prototype(&mut self, p: &Proto<Runtime>) {
+        #[cfg(feature = "jit")]
+        if apply_hints(p, self.native_all) {
+            bc::jit::compile_now(self, p);
+        }
+        #[cfg(not(feature = "jit"))]
+        apply_hints(p, false);
+        for child in p.protos.iter() {
+            self.prepare_prototype(child);
+        }
     }
 
-    /// [`Runtime::load_proto`], installing the code of native image `native` (the image and its
-    /// metadata) the prototypes were decoded from.
-    fn load_proto_native(&mut self, mut p: Rc<Proto<Runtime>>, native: Option<(&[u8], &[u8])>) -> Value {
+    /// A compiled or decoded main prototype as a function in the current global environment.
+    fn load_proto(
+        &mut self,
+        mut p: Rc<Proto<Runtime>>,
+        #[cfg(feature = "jit")] native: Option<(&[u8], &[u8])>,
+    ) -> Value {
         let env = self.globals.clone();
         if table(&env).safeenv {
             self.resolve_imports(&mut p, &env);
         }
-        native_hints(self, &p, self.native_all);
+        self.prepare_prototype(&p);
+        #[cfg(feature = "jit")]
         if let Some((image, meta)) = native {
             let protos = lumen_vm::bytecode::jit::aot::tree(&p);
             let (fp, version) = (crate::image::fingerprint(), crate::image::lumen_version());
@@ -937,11 +1127,13 @@ fn put_vars(th: &mut VmThread, a: usize, nv: usize, vals: [Value; 2]) {
 }
 
 /// From a function handle to its `ObjKind` discriminant.
+#[cfg(feature = "jit")]
 fn kind_offset() -> i32 {
     (GcBox::<Obj>::VALUE_OFFSET + std::mem::offset_of!(Obj, kind)) as i32
 }
 
 /// From a function handle to the closure of a Luau function (`ObjKind::Closure`, `repr(u8)`).
+#[cfg(feature = "jit")]
 fn closure_offset() -> i32 {
     #[repr(C)]
     struct Variant {
@@ -952,6 +1144,7 @@ fn closure_offset() -> i32 {
 }
 
 /// From a table handle to its `Table` (`ObjKind::Table`, `repr(u8)`).
+#[cfg(feature = "jit")]
 fn table_offset() -> i32 {
     #[repr(C)]
     struct Variant {
@@ -961,40 +1154,49 @@ fn table_offset() -> i32 {
     kind_offset() + std::mem::offset_of!(Variant, t) as i32
 }
 
+#[cfg(feature = "jit")]
 fn arr_offset() -> i32 {
     table_offset() + crate::table::JIT_ARR as i32
 }
 
+#[cfg(feature = "jit")]
 fn meta_offset() -> i32 {
     table_offset() + crate::table::JIT_META as i32
 }
 
+#[cfg(feature = "jit")]
 fn readonly_offset() -> i32 {
     table_offset() + crate::table::JIT_READONLY as i32
 }
 
+#[cfg(feature = "jit")]
 fn nodes_ptr_offset() -> i32 {
     table_offset() + crate::table::JIT_NODES as i32 + vec_layout().0
 }
 
+#[cfg(feature = "jit")]
 fn nodes_len_offset() -> i32 {
     table_offset() + crate::table::JIT_NODES as i32 + vec_layout().1
 }
 
+#[cfg(feature = "jit")]
 fn tm_absent_offset() -> i32 {
     table_offset() + crate::table::JIT_TM_ABSENT as i32
 }
 
+#[cfg(feature = "jit")]
 fn borrow_offset() -> i32 {
     GcBox::<Obj>::BORROW_OFFSET as i32
 }
 
+#[cfg(feature = "jit")]
 const NO_META: Zero = Zero {
     offset: meta_offset,
     width: Width::U64,
 };
 
 /// `#t` for native code: called on a table handle with no mutable borrow live.
+#[cfg(feature = "jit")]
 unsafe extern "C" fn jit_len(h: *const u8) -> i64 {
     let b = &*(h as *const GcBox<Obj>);
     match &(*b.as_ptr()).kind {
@@ -1004,6 +1206,7 @@ unsafe extern "C" fn jit_len(h: *const u8) -> i64 {
 }
 
 /// From a cell handle to the cell's value (measured: `ObjKind::Upval`'s field placement).
+#[cfg(feature = "jit")]
 fn cell_offset() -> i32 {
     let cell = Value::Userdata(alloc(ObjKind::Upval(Upval { value: Value::Nil })));
     let Value::Userdata(g) = &cell else { unreachable!() };
@@ -1019,6 +1222,7 @@ impl Lang for Runtime {
     type ProtoData = ProtoInfo;
 
     const DYNAMIC_NUMBER_PARAMS: bool = true;
+    #[cfg(feature = "jit")]
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 2,
         nil_tag: 0,
@@ -1072,6 +1276,7 @@ impl Lang for Runtime {
         }),
     });
 
+    #[cfg(feature = "jit")]
     const JIT_TABLE: Option<TableSpec> = Some(TableSpec {
         tag: 5,
         borrow: Some(borrow_offset),
@@ -1105,6 +1310,7 @@ impl Lang for Runtime {
         }),
     });
 
+    #[cfg(feature = "jit")]
     fn jit_ext(insn: &bc::Insn) -> ExtJit {
         let a = insn.a() as u8;
         let writes = match insn.opcode() {
@@ -1261,6 +1467,7 @@ impl Lang for Runtime {
     // A breakpoint set while the function runs (from a metamethod or a native it calls) patches
     // its bytecode in place, which a native activation already past its entry does not see:
     // with a debugger attached everything runs in the interpreter.
+    #[cfg(feature = "jit")]
     fn jit_mode(&self) -> JitMode {
         if self.debug.attached() {
             JitMode::Off
@@ -1760,6 +1967,7 @@ impl Lang for Runtime {
                 self.th = th;
                 let obj = th.slot(r(i.b())).clone();
                 let key = cx.proto.consts[i.aux as usize].clone();
+                #[cfg(feature = "jit")]
                 let hooked = match (self.userdata_access, &key) {
                     (Some(hook), Value::Str(k)) if th.native_caller() => {
                         let ty = self.compile_opts.userdata_types.get(i.c()).cloned().unwrap_or_default();
@@ -1767,6 +1975,8 @@ impl Lang for Runtime {
                     }
                     _ => None,
                 };
+                #[cfg(not(feature = "jit"))]
+                let hooked: Option<LResult<Value>> = None;
                 let v = match hooked {
                     Some(v) => v,
                     None => ops::index(self, &obj, &key),
@@ -1926,12 +2136,14 @@ impl Runtime {
 
     /// Whether the Luau function calling the running native is running native code
     /// (`luaG_isnative(L, 1)`).
+    #[cfg(feature = "jit")]
     pub fn caller_is_native(&self) -> bool {
         self.thread().native_caller()
     }
 
     /// Whether functions can run as native code: the shared JIT has a backend and is not off
     /// (`luau_codegen_supported()` with code generation enabled).
+    #[cfg(feature = "jit")]
     pub fn codegen_supported(&self) -> bool {
         bc::jit::supported(self)
     }
@@ -1953,4 +2165,13 @@ pub fn upvalue(f: &Value, i: usize) -> Option<Value> {
         },
         _ => v,
     })
+}
+
+#[cfg(feature = "llvm")]
+fn import_pair(p: &bc::Proto<Runtime>, k: usize) -> Option<(&str, &str)> {
+    let name = |index: usize| match p.consts.get(index) {
+        Some(Value::Str(s)) => std::str::from_utf8(s.as_bytes()).ok(),
+        _ => None,
+    };
+    Some((name(k + 1)?, name(k + 2)?))
 }

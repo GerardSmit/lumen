@@ -43,21 +43,27 @@
 //! - Reuses the full [`Runtime`] per worker (own 4-thread pool). Heavy but correct.
 
 use lumen_bind::{NativeError, NativeResult};
+#[cfg(feature = "node")]
 use lumen_host::OpError;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+#[cfg(feature = "node")]
 use lumen_js::embed::JsFunction;
 use lumen_host::workers::{
     self, Control, DedicatedSpec, ScopeInstall, ScopeKind, SharedSpec, WorkerBackend, WorkerEvent,
     WorkerScopeHost,
 };
-use lumen_host::{Ctx, Extension, TaskId, TaskRegistry, Value};
+use lumen_host::{Ctx, Extension, Value};
+#[cfg(feature = "node")]
+use lumen_host::{TaskId, TaskRegistry};
+#[cfg(feature = "node")]
 use lumen_os::channel::Pop;
 
 use crate::Runtime;
+#[cfg(feature = "node")]
 use lumen_host::clone_transfer::{self, CloneMessage};
 use lumen_host::ports::PortTransfer;
 
@@ -79,6 +85,7 @@ enum ToMain {
 /// object, or the clients of a shared worker.
 #[derive(Clone)]
 enum Parent {
+    #[cfg(feature = "node")]
     Node(Control),
     Web(Control),
     Shared(Weak<SharedWorkerHost>),
@@ -87,6 +94,7 @@ enum Parent {
 impl Parent {
     fn send(&self, event: ToMain) {
         match self {
+            #[cfg(feature = "node")]
             Parent::Node(control) => {
                 control.send(match event {
                     ToMain::Online => WorkerEvent::Online,
@@ -134,6 +142,7 @@ struct WorkerEntry {
     /// Set by the worker's loop while it waits with nothing in flight and nothing armed: only a
     /// message from another agent can make it run again.
     parked: Arc<AtomicBool>,
+    #[cfg(feature = "node")]
     node: Option<NodeLink>,
 }
 
@@ -152,6 +161,7 @@ pub(crate) fn stop_worker(stop: &AtomicBool, kill: &AtomicBool, wake: &WakeSlot)
 /// What a node worker's parent keeps: the control whose closing wakes the worker's loop on
 /// terminate, the control the worker reports on, and the `worker_threads` event callback with
 /// its loop-task bookkeeping.
+#[cfg(feature = "node")]
 struct NodeLink {
     to_worker: Control,
     events: Control,
@@ -307,18 +317,26 @@ struct WorkerSpec {
     location_href: Option<String>,
     name: String,
     /// Structured-clone bytes of `{ workerData, argv, env, envData, entry }` (node mode).
+    #[cfg(feature = "node")]
     init: Option<CloneMessage>,
+    #[cfg(feature = "node")]
     thread_id: u64,
     /// The parent's embedding, when the parent realm runs inside a host process: a worker must
     /// not fall back to the host's own cwd, stdio and process.
     embedding: Option<crate::WorkerEmbedding>,
+    #[cfg(feature = "dom")]
     database_backend: Option<lumen_host::indexed_db::SharedBackend>,
     /// Immutable snapshot of the parent's per-runtime HTTP routes and trust roots.
+    #[cfg(feature = "fetch")]
     fetch_config: lumen_web::FetchConfig,
+    #[cfg(any(feature = "fetch", feature = "dom"))]
     origin: Option<String>,
+    #[cfg(feature = "fetch")]
     shared_key: Option<SharedWorkerKey>,
+    #[cfg(feature = "node")]
     shared_env: Option<crate::process_env::RealmEnvironment>,
     /// Node mode: the worker's ends of the public (`parentPort`) and internal channels.
+    #[cfg(feature = "node")]
     ports: Option<(PortTransfer, PortTransfer)>,
     limits: WorkerLimits,
     parent: Parent,
@@ -327,6 +345,7 @@ struct WorkerSpec {
     /// A shared worker's control, on which its clients connect.
     scope_control: Option<Control>,
     /// Node mode: the control whose closing wakes the loop when the parent terminates.
+    #[cfg(feature = "node")]
     node_wake: Option<Control>,
     parked: Arc<AtomicBool>,
 }
@@ -442,7 +461,7 @@ impl WorkerBackend for ThreadBackend {
                 .and_then(|resource| {
                     // Classic worker fetching only checks JavaScript MIME for HTTP(S).
                     // Module fetching requires JavaScript MIME for every scheme.
-                    if spec.module && !lumen_web::is_javascript_module_mime(Some(&resource.content_type)) {
+                    if spec.module && !lumen_common::mime::is_javascript_module_mime(Some(&resource.content_type)) {
                         return Err(format!("worker script has a non-JavaScript MIME type: {}", resource.content_type));
                     }
                     let text = String::from_utf8_lossy(&resource.bytes);
@@ -459,6 +478,8 @@ impl WorkerBackend for ThreadBackend {
                 None => (spec.url.clone(), false, None, None),
             }
         };
+        #[cfg(not(any(feature = "fetch", feature = "dom")))]
+        let _ = origin;
         let stop = Arc::new(AtomicBool::new(false));
         let kill = Arc::new(AtomicBool::new(false));
         let wake = WakeSlot::default();
@@ -474,23 +495,32 @@ impl WorkerBackend for ThreadBackend {
             blob_entry,
             location_href,
             name: spec.name,
+            #[cfg(feature = "node")]
             init: None,
+            #[cfg(feature = "node")]
             thread_id,
             embedding: ctx.op_state().get::<crate::WorkerEmbedding>().cloned(),
+            #[cfg(feature = "dom")]
             database_backend: Some(lumen_html_js::indexed_db::backend(ctx)),
+            #[cfg(feature = "fetch")]
             fetch_config: ctx
                 .op_state()
                 .get::<lumen_web::FetchConfig>()
                 .cloned()
                 .unwrap_or_default(),
+            #[cfg(any(feature = "fetch", feature = "dom"))]
             origin,
+            #[cfg(feature = "fetch")]
             shared_key: None,
+            #[cfg(feature = "node")]
             shared_env: None,
+            #[cfg(feature = "node")]
             ports: None,
             limits: WorkerLimits::default(),
             parent: Parent::Web(spec.control),
             inside: Some(spec.inside),
             scope_control: None,
+            #[cfg(feature = "node")]
             node_wake: None,
             parked: Arc::clone(&parked),
         };
@@ -505,6 +535,7 @@ impl WorkerBackend for ThreadBackend {
                     kill: Arc::clone(&kill),
                     wake: Arc::clone(&wake),
                     parked,
+                    #[cfg(feature = "node")]
                     node: None,
                 },
             );
@@ -606,23 +637,32 @@ fn get_or_start_shared_worker(
         blob_entry: None,
         location_href,
         name: key.name.clone(),
+        #[cfg(feature = "node")]
         init: None,
+        #[cfg(feature = "node")]
         thread_id,
         embedding: ctx.op_state().get::<crate::WorkerEmbedding>().cloned(),
+        #[cfg(feature = "dom")]
         database_backend: Some(lumen_html_js::indexed_db::backend(ctx)),
+        #[cfg(feature = "fetch")]
         fetch_config: ctx
             .op_state()
             .get::<lumen_web::FetchConfig>()
             .cloned()
             .unwrap_or_default(),
+        #[cfg(any(feature = "fetch", feature = "dom"))]
         origin: Some(key.origin.clone()),
+        #[cfg(feature = "fetch")]
         shared_key: Some(key.clone()),
+        #[cfg(feature = "node")]
         shared_env: None,
+        #[cfg(feature = "node")]
         ports: None,
         limits: WorkerLimits::default(),
         parent: Parent::Shared(Arc::downgrade(&host)),
         inside: None,
         scope_control: Some(scope),
+        #[cfg(feature = "node")]
         node_wake: None,
         parked: Arc::clone(&host.parked),
     };
@@ -667,6 +707,7 @@ fn unpublish_shared_worker(host: &Arc<SharedWorkerHost>) {
         .retain(|_, current| !Arc::ptr_eq(current, host));
 }
 
+#[cfg(feature = "fetch")]
 fn publish_shared_worker_final_url(spec: &WorkerSpec, final_url: &str) {
     let (Some(key), Parent::Shared(host)) = (spec.shared_key.as_ref(), &spec.parent) else {
         return;
@@ -704,6 +745,7 @@ pub(crate) fn terminate_all(ctx: &mut Ctx) {
     let ports = if let Some(reg) = ctx.host_mut::<WorkerRegistry>() {
         for w in reg.workers.values_mut() {
             stop_worker(&w.stop, &w.kill, &w.wake);
+            #[cfg(feature = "node")]
             if let Some(node) = &w.node {
                 node.to_worker.close();
             }
@@ -722,6 +764,7 @@ pub(crate) fn terminate_all(ctx: &mut Ctx) {
 
 /// Listen for a node worker's reports on its `events` control, one per turn so a throwing
 /// `worker_threads` callback leaves the rest queued.
+#[cfg(feature = "node")]
 fn listen_main_inbox(ctx: &mut Ctx, id: u64) -> Result<(), OpError> {
     let callback = ctx.new_native_fn(
         "",
@@ -743,6 +786,7 @@ fn listen_main_inbox(ctx: &mut Ctx, id: u64) -> Result<(), OpError> {
     Ok(())
 }
 
+#[cfg(feature = "node")]
 fn main_inbox_wake(ctx: &mut Ctx, id: u64) -> Result<Value, Value> {
     let Some((events, dispatch, task)) = registry(ctx)
         .workers
@@ -788,6 +832,7 @@ fn main_inbox_wake(ctx: &mut Ctx, id: u64) -> Result<Value, Value> {
 
 /// A node worker's state in its own realm: the stop flag `process.exit()` and the parent's
 /// `terminate()` set, the exit code, and the realm interrupt.
+#[cfg(feature = "node")]
 struct WorkerSelf {
     stop: Arc<AtomicBool>,
     exit_code: Option<i32>,
@@ -850,6 +895,7 @@ impl WorkerScopeHost for ScopeHost {
     /// and trust configuration. Cross-origin imports are intentionally allowed; the HTML algorithm
     /// requires a successful response and a JavaScript MIME type but does not apply the initial
     /// Worker constructor's same-origin restriction here.
+    #[cfg(feature = "fetch")]
     fn load_classic_script(&self, ctx: &mut Ctx, raw_url: &str) -> NativeResult<(String, String)> {
         let network = |message: String| NativeError::named("NetworkError", message);
         let mut url = lumen_common::url::parse(raw_url, None).map_err(|error| network(error.to_string()))?;
@@ -883,6 +929,10 @@ impl WorkerScopeHost for ScopeHost {
         Ok((resource.url, source))
     }
 
+    #[cfg(not(feature = "fetch"))]
+    fn load_classic_script(&self, _: &mut Ctx, _: &str) -> NativeResult<(String, String)> {
+        Err(NativeError::named("NetworkError", "importScripts requires the fetch feature"))
+    }
     fn report_error(&self, message: String) {
         self.parent.send(ToMain::Error(message));
     }
@@ -920,7 +970,9 @@ fn run_worker(
     }
     // The extension installs a default FetchConfig in every Runtime. Replace it before any
     // worker bootstrap or module entry can issue requests, using the parent's captured snapshot.
+    #[cfg(feature = "fetch")]
     rt.engine().ctx().op_state().put(spec.fetch_config.clone());
+    #[cfg(feature = "node")]
     if let Some(environment) = spec.shared_env.take() {
         crate::process_env::bind(rt.engine().ctx(), environment);
     }
@@ -943,18 +995,23 @@ fn run_worker(
     if let Some(depth) = spec.limits.max_depth() {
         rt.engine().set_max_depth(depth);
     }
+    #[cfg(feature = "node")]
     if crate::atomics_wait_trace_enabled() {
         crate::install_atomics_wait_trace(rt.engine(), spec.thread_id);
     }
+    #[cfg(feature = "node")]
     if spec.is_node {
         lumen_host::install(rt.engine(), &[worker_scope_extension()]);
-    } else {
+    }
+    #[cfg(feature = "dom")]
+    if !spec.is_node {
         if lumen_html_js::install_css_typed_om(rt.engine().ctx()).is_err() {
             parent.send(ToMain::Error(
                 "worker CSS Typed OM installation failed".to_string(),
             ));
             return;
         }
+        #[cfg(feature = "image")]
         if lumen_html_js::install_worker_canvas(rt.engine().ctx()).is_err() {
             parent.send(ToMain::Error("worker canvas installation failed".to_string()));
             return;
@@ -964,6 +1021,7 @@ fn run_worker(
             return;
         }
     }
+    #[cfg(feature = "node")]
     if spec.is_node {
         rt.engine().ctx().op_state().put(WorkerSelf {
             stop: Arc::clone(&stop),
@@ -976,6 +1034,7 @@ fn run_worker(
     // the final response URL, including redirects. The same-origin loader checks every redirect
     // hop before issuing its request; imported classic scripts and module dependencies keep their
     // own resource-loading policies after the global scope exists.
+    #[cfg(feature = "fetch")]
     let remote_entry = if spec.is_remote {
         let resource = match lumen_web::load_module_resource_same_origin_with_config(
             &spec.entry,
@@ -1005,22 +1064,34 @@ fn run_worker(
             return;
         }
         publish_shared_worker_final_url(&spec, &resource.url);
-        Some(resource)
+        Some((resource.url, resource.bytes))
     } else {
         None
     };
 
+    #[cfg(not(feature = "fetch"))]
+    let remote_entry: Option<(String, Vec<u8>)> = {
+        if spec.is_remote {
+            parent.send(ToMain::Error("HTTP(S) worker scripts require the fetch feature".into()));
+            return;
+        }
+        None
+    };
     if let Some(Err(error)) = &spec.blob_entry {
         parent.send(ToMain::Error(error.clone()));
         return;
     }
 
+    #[cfg(feature = "text")]
     if !spec.is_node {
         let base_url = remote_entry.as_ref()
-            .map(|resource| resource.url.as_str())
+            .map(|(url, _)| url.as_str())
             .or(spec.location_href.as_deref())
             .unwrap_or(&spec.entry);
-        let loader = Rc::new(crate::worker_fonts::WorkerFontLoader::new(spec.fetch_config.clone()));
+        let loader = Rc::new(crate::worker_fonts::WorkerFontLoader::new(
+            #[cfg(feature = "fetch")]
+            spec.fetch_config.clone(),
+        ));
         if let Err(error) = lumen_html_js::install_worker_fonts(rt.engine().ctx(), base_url, loader) {
             parent.send(ToMain::Error(format!("worker font installation failed: {error:?}")));
             return;
@@ -1030,49 +1101,53 @@ fn run_worker(
     // The per-realm bootstrap: a DedicatedWorkerGlobalScope or SharedWorkerGlobalScope for web
     // workers, and worker_threads wiring (parentPort/workerData/threadId/process patches) for
     // node workers.
-    let booted = if spec.is_node {
-        boot_node_worker(&mut rt, &mut spec)
-    } else {
-        let requested_fragment = spec
-            .location_href
-            .as_deref()
-            .and_then(|href| href.split_once('#'))
-            .map(|(_, fragment)| fragment.to_owned());
-        let location = remote_entry
-            .as_ref()
-            .map(|resource| with_fragment(&resource.url, requested_fragment.as_deref()))
-            .or_else(|| spec.location_href.clone())
-            .unwrap_or_else(|| spec.entry.clone());
-        let storage_key = spec.origin.clone().unwrap_or_else(|| {
-            lumen_common::url::parse(&location, None).map(|url| url.origin()).unwrap_or_else(|_| "null".into())
-        });
-        if let Some(backend) = spec.database_backend.take() {
-            if lumen_html_js::indexed_db::install_worker(rt.engine().ctx(), storage_key, backend).is_err() {
-                parent.send(ToMain::Error("worker IndexedDB installation failed".to_string()));
-                return;
+    let booted = match &parent {
+        #[cfg(feature = "node")]
+        Parent::Node(_) => boot_node_worker(&mut rt, &mut spec),
+        _ => {
+            let requested_fragment = spec
+                .location_href
+                .as_deref()
+                .and_then(|href| href.split_once('#'))
+                .map(|(_, fragment)| fragment.to_owned());
+            let location = remote_entry
+                .as_ref()
+                .map(|(url, _)| with_fragment(url, requested_fragment.as_deref()))
+                .or_else(|| spec.location_href.clone())
+                .unwrap_or_else(|| spec.entry.clone());
+            #[cfg(feature = "dom")]
+            let storage_key = spec.origin.clone().unwrap_or_else(|| {
+                lumen_common::url::parse(&location, None).map(|url| url.origin()).unwrap_or_else(|_| "null".into())
+            });
+            #[cfg(feature = "dom")]
+            if let Some(backend) = spec.database_backend.take() {
+                if lumen_html_js::indexed_db::install_worker(rt.engine().ctx(), storage_key, backend).is_err() {
+                    parent.send(ToMain::Error("worker IndexedDB installation failed".to_string()));
+                    return;
+                }
             }
+            let host = Rc::new(ScopeHost {
+                kind: if spec.is_shared {
+                    ScopeKind::Shared
+                } else {
+                    ScopeKind::Dedicated
+                },
+                location,
+                name: spec.name.clone(),
+                module: spec.is_module,
+                stop: Arc::clone(&stop),
+                parent: parent.clone(),
+            });
+            workers::install_scope(
+                rt.engine().ctx(),
+                ScopeInstall {
+                    host,
+                    inside: spec.inside.take(),
+                    control: spec.scope_control.take(),
+                },
+            )
+            .map_err(|_| "worker scope bootstrap failed".to_string())
         }
-        let host = Rc::new(ScopeHost {
-            kind: if spec.is_shared {
-                ScopeKind::Shared
-            } else {
-                ScopeKind::Dedicated
-            },
-            location,
-            name: spec.name.clone(),
-            module: spec.is_module,
-            stop: Arc::clone(&stop),
-            parent: parent.clone(),
-        });
-        workers::install_scope(
-            rt.engine().ctx(),
-            ScopeInstall {
-                host,
-                inside: spec.inside.take(),
-                control: spec.scope_control.take(),
-            },
-        )
-        .map_err(|_| "worker scope bootstrap failed".to_string())
     };
     if let Err(message) = booted {
         if rt.engine().heap_limit_hit() {
@@ -1083,12 +1158,14 @@ fn run_worker(
         return;
     }
 
+    #[cfg(feature = "dom")]
     if !spec.is_node {
         rt.enable_worker_rejection_events();
     }
 
     parent.send(ToMain::Online);
 
+    #[cfg(feature = "node")]
     if spec.is_node {
         let wake = spec.node_wake.take();
         run_node_worker(&mut rt, &spec, wake, &stop, &kill);
@@ -1124,10 +1201,10 @@ fn run_worker(
             .map(|d| d.join("[worker eval]").to_string_lossy().into_owned())
             .unwrap_or_else(|_| "[worker eval]".to_string());
         rt.eval_worker_entry(&spec.entry, &base, false)
-    } else if let Some(resource) = remote_entry {
-        let text = String::from_utf8_lossy(&resource.bytes);
+    } else if let Some((url, bytes)) = remote_entry {
+        let text = String::from_utf8_lossy(&bytes);
         let source = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
-        rt.eval_worker_entry(&crate::import_source_text(source), &resource.url, is_module)
+        rt.eval_worker_entry(&crate::import_source_text(source), &url, is_module)
     } else {
         match std::fs::read_to_string(&spec.entry) {
             Ok(source) => {
@@ -1161,6 +1238,7 @@ fn run_worker(
 /// Hand the node worker's runtime pieces (the `__wself` exit op, the thread id, the init payload and
 /// the channel ports) to the `worker_threads` glue's `__lumenInitWorkerThread`, and keep the hooks
 /// it returns on the global for [`run_node_worker`].
+#[cfg(feature = "node")]
 fn boot_node_worker(rt: &mut Runtime, spec: &mut WorkerSpec) -> Result<(), String> {
     let ctx = rt.engine().ctx();
     let global = ctx.global_this();
@@ -1213,6 +1291,7 @@ fn boot_node_worker(rt: &mut Runtime, spec: &mut WorkerSpec) -> Result<(), Strin
 /// A node worker: the entry runs as the realm's main program (a throw is an uncaught exception
 /// the worker's own `process` handlers see), then the loop, then Node's end-of-thread protocol
 /// (`'beforeExit'` while listeners add work, then `'exit'`) when it ran out of work by itself.
+#[cfg(feature = "node")]
 fn run_node_worker(
     rt: &mut Runtime,
     spec: &WorkerSpec,
@@ -1294,6 +1373,7 @@ fn run_node_worker(
     rt.fire(&exit, &[]);
 }
 
+#[cfg(feature = "node")]
 fn worker_exit_code(rt: &mut Runtime) -> Option<i32> {
     rt.engine()
         .ctx()
@@ -1304,6 +1384,7 @@ fn worker_exit_code(rt: &mut Runtime) -> Option<i32> {
 
 /// An unref'd listener on the control the parent closes on terminate, so a node worker blocked in
 /// its loop notices the stop flag at once instead of at the next poll.
+#[cfg(feature = "node")]
 fn arm_terminate_wake(ctx: &mut Ctx, wake: &Control) {
     let nothing = ctx.new_native_fn(
         "",
@@ -1318,6 +1399,7 @@ fn arm_terminate_wake(ctx: &mut Ctx, wake: &Control) {
         .set_unref(task);
 }
 
+#[cfg(feature = "node")]
 #[lumen_bind::module(name = "__wself")]
 mod worker_scope_ops {
     use super::*;
@@ -1345,6 +1427,7 @@ mod worker_scope_ops {
     }
 }
 
+#[cfg(feature = "node")]
 fn worker_scope_extension() -> Extension {
     Extension {
         name: "worker-scope",
@@ -1356,6 +1439,7 @@ fn worker_scope_extension() -> Extension {
     }
 }
 
+#[cfg(feature = "node")]
 #[lumen_bind::module(name = "__lumenWorkerOps")]
 mod worker_ops {
     use super::*;
@@ -1439,6 +1523,7 @@ mod worker_ops {
         };
 
         let embedding = ctx.op_state().get::<crate::WorkerEmbedding>().cloned();
+        #[cfg(feature = "fetch")]
         let fetch_config = ctx
             .op_state()
             .get::<lumen_web::FetchConfig>()
@@ -1463,9 +1548,13 @@ mod worker_ops {
             init,
             thread_id,
             embedding,
+            #[cfg(feature = "dom")]
             database_backend: None,
+            #[cfg(feature = "fetch")]
             fetch_config,
+            #[cfg(any(feature = "fetch", feature = "dom"))]
             origin: None,
+            #[cfg(feature = "fetch")]
             shared_key: None,
             shared_env,
             ports: Some((public_worker, internal_worker)),
@@ -1541,6 +1630,7 @@ pub(crate) fn extension() -> Extension {
     Extension {
         name: "worker",
         modules: &[
+            #[cfg(feature = "node")]
             lumen_host::namespace::<worker_ops::Module>,
             install_worker_classes,
         ],

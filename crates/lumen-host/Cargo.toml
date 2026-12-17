@@ -13,16 +13,29 @@ publish = false
 [dependencies]
 lumen-js = { path = "../lumen-js", default-features = false, features = ["embed"] }
 lumen-bind = { path = "../lumen-bind" }
-lumen-common = { path = "../lumen-common", features = ["compress", "web-encoding"] }
-lumen-os = { path = "../lumen-os" }
-urlpattern = { path = "../../vendor/urlpattern" }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"] }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["vfs"] }
+urlpattern = { path = "../../vendor/urlpattern", optional = true }
 
 web-time = "1"
 
+[build-dependencies]
+lumen-aot = { path = "../lumen-aot", default-features = false, features = ["bundle"], optional = true }
+
 [features]
-default = ["compiler", "jit", "intl", "typed", "webcrypto"]
+default = ["compiler", "jit", "intl", "typed", "browser", "url-pattern", "codec", "bzip2", "webcrypto"]
+# Shared Web/DOM bindings. The scheduler, host extension API, realm state and
+# loop clock remain available to a timer-only or streams-only host.
+browser = ["lumen-os/channel", "lumen-common/web", "lumen-common/web-encoding", "random", "dep:wasm-bindgen", "dep:js-sys"]
+url-pattern = ["browser", "lumen-common/regex", "dep:urlpattern"]
+codec = ["lumen-common/http-compression"]
+bzip2 = ["codec", "lumen-common/bzip2"]
+random = []
 # `webcrypto`: the Web Crypto globals (`lumen_host::webcrypto`), which need the digest crates.
-webcrypto = ["lumen-common/hash"]
+webcrypto = ["lumen-common/sha1", "lumen-common/sha2", "random"]
+# The browser profile owns the shared Performance Timeline source and snapshot.
+# Consumers opt in explicitly so other host users never run the snapshot builder.
+precompile = ["browser", "compiler", "dep:lumen-aot"]
 compiler = ["lumen-js/compiler"]
 jit = ["compiler", "lumen-js/jit"]
 intl = ["lumen-js/intl"]
@@ -30,9 +43,8 @@ typed = ["compiler", "lumen-js/typed"]
 parallel = ["lumen-js/parallel"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
-wasm-bindgen = "=0.2.127"
-js-sys = "0.3"
+wasm-bindgen = { version = "=0.2.127", optional = true }
+js-sys = { version = "0.3", optional = true }
 
 [lints]
 workspace = true

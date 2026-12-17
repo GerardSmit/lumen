@@ -6,27 +6,31 @@ on:
       - ".github/workflows/consoles.yml"
       - "examples/console-gc/**"
       - "crates/lumen-vm/**"
+      - "crates/lumen-bind/**"
+      - "crates/lumen-aot/**"
       - "crates/lumen-os/**"
       - "crates/lumen-cli/**"
       - "crates/lumen-codegen/**"
+      - "crates/lumen-common/**"
       - "crates/lumen-luau/**"
       - "crates/lumen-gdscript/**"
       - "crates/lumen-js/**"
       - "crates/lumen-py/**"
       - "crates/lumen-pascal/**"
       - "crates/lumen-cil/**"
+      - "Cargo.toml"
       - "Cargo.lock"
       - "crates/test262-runner/**"
   push:
     branches: [main]
   workflow_dispatch:
     inputs:
-      hosted_test262:
-        description: "Also run the full Test262 checkout on the hosted VM"
+      device_metrics:
+        description: "Measure device probes and retain bootable test images for hardware runs"
         type: boolean
         default: false
-      all_consoles:
-        description: "Also run all eleven emulators on the provisioned Linux runner"
+      hosted_test262:
+        description: "Also run the full Test262 checkout on the hosted VM"
         type: boolean
         default: false
 
@@ -37,16 +41,241 @@ concurrency:
   group: console-GC-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "1"
+
 jobs:
-  nintendo:
+  tools:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.hosted_test262 && 165 || 75 }}
+    timeout-minutes: 60
+    outputs:
+      test262: ${{ steps.revision.outputs.commit }}
+      languages: ${{ steps.revision.outputs.languages }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Select pinned Test262 revision and language jobs
+        id: revision
+        run: |
+          echo "commit=$(python3 -B examples/console-gc/suite_inventory.py --revision test262)" >> "$GITHUB_OUTPUT"
+          echo "languages=$(python3 -B examples/console-gc/originals.py --languages)" >> "$GITHUB_OUTPUT"
+      - name: Build shared host tools
+        run: |
+          cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,cil,typed,llvm-script,llvm-builtins,llvm-number-map,llvm-linq,llvm-control,llvm-delegation,llvm-output,llvm-fnptr,llvm-stream
+          cargo build --locked -p test262-runner --features console
+          cargo build --locked -p lumen-codegen --example console_contract
+          cargo build --locked -p lumen-vm --no-default-features --features portable-package-builder,portable-generator --example pack_kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: console-tools
+          path: |
+            target/debug/lumen-cli
+            target/debug/examples/console_contract
+            target/debug/examples/pack_kernel
+            target/debug/test262-runner
+          retention-days: 1
+
+  optional-exports:
+    name: Compiler / ${{ matrix.profile }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - llvm-script
+          - js,llvm-builtins
+          - llvm-script,llvm-builtins
+          - py,llvm-builtins
+          - py,llvm-stream
+          - luau,llvm-builtins
+          - gdscript,llvm-builtins
+          - pascal,llvm-builtins
+          - pascal,llvm-integers
+          - pascal,llvm-stream
+          - gdscript,llvm-output
+          - cil,llvm-output
+          - cil,llvm-fnptr
+          - js,llvm-number-map
+          - cil,llvm-number-map
+          - cil,llvm-list
+          - cil,llvm-linq
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.profile }}
+      - run: cargo check --locked -p lumen-cli --no-default-features --features "${{ matrix.profile }}"
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/lumen-suites
+          key: suite-trees-v1-${{ hashFiles('examples/console-gc/conformance/suites.json') }}
+      - name: Check full inventories, classifications and local corpus revisions
+        run: |
+          python -B examples/console-gc/suite_inventory.py --fetch ~/.cache/lumen-suites
+          python -B examples/console-gc/conformance.py
+      - name: Check heap profiles, Test262 adapter and emulator failure handling
+        run: |
+          python -m pip install pillow==13.0.0 llvmlite==0.50.0
+          python -B -m unittest discover -s examples/console-gc -p test_runner.py
+          cargo test --locked -p lumen-vm --lib
+          cargo test --locked -p lumen-bind --no-default-features --features integer-output --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-init,aot-traps,aot-math --lib
+          python -B examples/console-gc/profiles.py --out target/profiles
+          cargo test --locked -p lumen-vm --no-default-features --lib
+          cargo test --locked -p lumen-vm --no-default-features --features portable-interpreter,portable-coro --lib
+          cargo test --locked -p lumen-vm --no-default-features --features portable-package-builder --lib
+          cargo test --locked -p lumen-vm --no-default-features --features portable-package-builder,portable-generator --lib
+          cargo test --locked -p lumen-vm --no-default-features --features portable-package-builder,portable-reload --lib
+          cargo test --locked -p lumen-vm --no-default-features --features portable-package-builder,portable-generator,portable-reload --lib
+          cargo test --locked -p lumen-common --no-default-features --features portable-image --lib
+          cargo test --locked -p lumen-common --no-default-features --features ecma-math --lib
+          cargo test --locked -p lumen-common --no-default-features --features image-writer --lib
+          cargo test --locked -p lumen-vm --no-default-features --features heap --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-array,aot-observe,gc-minimal --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-array,gc-embedded --lib
+          cargo test --locked -p lumen-common --no-default-features --features portable-text,portable-hash,integer-text --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-array,aot-record,aot-string,aot-table,aot-observe,gc-minimal --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-number-map,gc-minimal --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-array-sum,gc-minimal --lib
+          cargo test --locked -p lumen-vm --no-default-features --features gc-embedded --lib
+          cargo test --locked -p lumen-vm --no-default-features --features gc-minimal --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-call,aot-jobs,aot-delegate,gc-minimal --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-resume,gc-minimal --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-delegate,gc-minimal --lib
+          cargo test --locked -p lumen-vm --no-default-features --features aot-jobs,gc-embedded --lib
+          cargo test --locked -p test262-runner --features console
+
+  languages:
+    name: Prepare ${{ matrix.language }}
+    needs: tools
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.tools.outputs.languages) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_BUILD_JOBS: "2"
-      LUMEN_CONSOLE_RUST: nightly-2026-06-28
+      PROBE_LANGUAGE: ${{ matrix.language }}
       LUMEN_LLVM_LIB: /usr/lib/x86_64-linux-gnu/libLLVM.so.18.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: console-tools
+          path: target/bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/consoles.yml
+      - uses: actions/setup-dotnet@v4
+        if: matrix.language == 'cil'
+        with:
+          dotnet-version: |
+            8.0.x
+            11.0.x
+      - name: Set up host compiler
+        id: compiler
+        run: |
+          chmod +x target/bin/lumen-cli
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libllvm18
+          python -m pip install llvmlite==0.50.0
+      - name: Compile the scalar probes once
+        run: |
+          python -B examples/console-gc/features.py --target-dir "target/languages/features/$PROBE_LANGUAGE" \
+            --language "$PROBE_LANGUAGE" --lumen target/bin/lumen-cli --build "$GITHUB_SHA"
+      - name: Compile managed storage and verify rejected operations
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: |
+          python -B examples/console-gc/storage.py --lumen target/bin/lumen-cli \
+            --language "$PROBE_LANGUAGE" --build "$GITHUB_SHA" \
+            --sources "target/languages/features/$PROBE_LANGUAGE/sources" \
+            --out "target/languages/storage/$PROBE_LANGUAGE"
+      - name: Compile calls, closures and exceptions
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: |
+          python -B examples/console-gc/storage.py --calls --lumen target/bin/lumen-cli \
+            --language "$PROBE_LANGUAGE" --build "$GITHUB_SHA" \
+            --sources "target/languages/features/$PROBE_LANGUAGE/sources" \
+            --out "target/languages/calls/$PROBE_LANGUAGE"
+      - name: Compile resumable functions and compare hosted traces
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: |
+          python -B examples/console-gc/suspension.py --lumen target/bin/lumen-cli \
+            --language "$PROBE_LANGUAGE" --build "$GITHUB_SHA" \
+            --sources "target/languages/features/$PROBE_LANGUAGE/sources" \
+            --out "target/languages/suspension/$PROBE_LANGUAGE"
+      - name: Compare hosted programs and verify compiler refusals
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: |
+          python -B examples/console-gc/numeric_reference.py --lumen target/bin/lumen-cli \
+            --out "target/languages/reference/$PROBE_LANGUAGE" --language "$PROBE_LANGUAGE" --build "$GITHUB_SHA" \
+            --assembly target/languages/features/cil/sources/dotnet/bin/Probes/release/Probes.dll
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' && matrix.test262 }}
+        with:
+          repository: tc39/test262
+          ref: ${{ needs.tools.outputs.test262 }}
+          path: target/test262
+          sparse-checkout: |
+            test/language/literals/numeric
+            test/built-ins/Math
+            harness
+          persist-credentials: false
+      - name: Compile the assigned original programs
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' && matrix.originals }}
+        run: |
+          python -B examples/console-gc/originals.py --sets target/languages/originals \
+            --language "$PROBE_LANGUAGE" --lumen target/bin/lumen-cli --test262 target/test262 --build "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: language-${{ matrix.language }}
+          path: |
+            target/languages/
+            !target/languages/features/cil/sources/dotnet/obj/
+          if-no-files-found: error
+          retention-days: 1
+
+  emulator:
+    needs: [tools, languages]
+    if: ${{ !cancelled() && needs.tools.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ds, gba, gc, wii, wiiu, 3ds, psp, vita, psx, n64, md]
+    name: Emulator / ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'vita' && 'ubuntu-26.04' || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ inputs.hosted_test262 && matrix.platform == 'ds' && 165 || 100 }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      DEVICE_METRICS: ${{ inputs.device_metrics }}
+      LUMEN_CONSOLE_RUST: nightly-2026-06-28
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,81 +283,295 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: tc39/test262
-          ref: be13516fb6441b950ba8a3df97eb34062c186972
+          ref: ${{ needs.tools.outputs.test262 }}
           path: target/test262
           persist-credentials: false
-      # Match the Unicode 17 case mapping data in this Test262 checkout.
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          workspaces: ". -> target/consoles/host"
+          name: console-tools
+          path: target/bin
+      - uses: dtolnay/rust-toolchain@1.98.0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/consoles.yml
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
-      - name: Install host tools
+          dotnet-version: |
+            8.0.x
+            11.0.x
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/lumen-console
+          key: sdk-v1-${{ matrix.platform }}-${{ hashFiles('examples/console-gc/setup*.py', 'examples/console-gc/ds-linux.sha256') }}
+      - name: Install host dependencies
         run: |
+          chmod +x target/bin/{lumen-cli,test262-runner,examples/console_contract,examples/pack_kernel}
+          if [[ "$PLATFORM" != vita ]]; then
+            echo "LUMEN_LLVM_LIB=/usr/lib/x86_64-linux-gnu/libLLVM.so.18.1" >> "$GITHUB_ENV"
+          fi
           sudo apt-get update
+          extra=()
+          case "$PLATFORM" in
+            md) extra+=(gcc-m68k-linux-gnu default-jre-headless) ;;
+            n64) extra+=(ninja-build libgtk-3-dev libgl-dev libxrandr-dev libvulkan-dev libsdl2-dev libudev-dev) ;;
+            vita) extra+=(libqt6widgets6 libqt6svg6 libqt6multimedia6 libqt6concurrent6 qt6-qpa-plugins) ;;
+          esac
           sudo apt-get install -y --no-install-recommends clang llvm lld libssl-dev pkg-config \
             xvfb xauth libgl1 libgl1-mesa-dri libegl1 libopengl0 mesa-vulkan-drivers libvulkan1 \
             libasound2t64 libjack-jackd2-0 libusb-1.0-0 libinih1 libgtk-3-0t64 libx11-xcb1 \
-            libxcb-dri3-0 libxcb-cursor0 libxkbcommon-x11-0 libsm6 fonts-dejavu-core
-          rustup toolchain install "$LUMEN_CONSOLE_RUST" --profile minimal --component rust-src
-          python -m pip install pillow==13.0.0 py-desmume==0.0.9 llvmlite==0.50.0 pyelftools==0.33 unicorn==2.1.4 mss==10.1.0
-      - name: Install the pinned DS toolchain on this fresh runner
+            libxcb-dri3-0 libxcb-cursor0 libxkbcommon-x11-0 libsm6 fonts-dejavu-core "${extra[@]}"
+          nightly="$LUMEN_CONSOLE_RUST"
+          if [[ "$PLATFORM" == md ]]; then nightly=nightly-2026-12-16; fi
+          rustup toolchain install "$nightly" --profile minimal --component rust-src
+          python -m pip install pillow==13.0.0 llvmlite==0.50.0 pyelftools==0.33 unicorn==2.1.4 mss==10.1.0
+          if [[ "$PLATFORM" == ds ]]; then python -m pip install py-desmume==0.0.9; fi
+      - name: Install SDK and emulator
+        id: sdk
         run: |
-          sudo mkdir /opt/wonderful
-          sudo chown "$USER" /opt/wonderful
-          pins="$PWD/examples/console-gc/ds-linux.sha256"
-          cd "$RUNNER_TEMP"
-          while read -r hash file; do
-            site="wonderful.asie.pl"
-            if [[ "$file" == blocksds-* ]]; then site="blocksds.skylyrac.net"; fi
-            curl --fail --location --retry 3 "https://$site/packages/rolling/linux/x86_64/$file" --output "$file"
-            echo "$hash  $file" | sha256sum --check
-            tar --force-local -xJf "$file" -C /opt/wonderful
-          done < "$pins"
-      - name: Install pinned PowerPC and ARM tools and emulators
-        run: python -B examples/console-gc/setup_linux.py --out "$RUNNER_TEMP/nintendo"
-      - name: Check heap profiles, Test262 adapter and emulator failure handling
-        run: |
-          python -B -m unittest discover -s examples/console-gc -p test_runner.py
-          cargo test --locked -p lumen-vm --no-default-features --lib
-          cargo test --locked -p lumen-vm --no-default-features --features gc-embedded --lib
-          cargo test --locked -p lumen-vm --no-default-features --features gc-minimal --lib
-          cargo test --locked -p test262-runner --features console --target-dir target/consoles/host
-      - name: Boot the language and Test262 cases on six Nintendo targets
+          cache="$HOME/.cache/lumen-console"
+          mkdir -p "$cache"
+          if [[ "$PLATFORM" == ds ]]; then
+            sudo mkdir /opt/wonderful
+            sudo chown "$USER" /opt/wonderful
+            while read -r hash file; do
+              site="wonderful.asie.pl"
+              if [[ "$file" == blocksds-* ]]; then site="blocksds.skylyrac.net"; fi
+              if [[ ! -f "$cache/$hash" ]]; then
+                curl --fail --location --retry 3 "https://$site/packages/rolling/linux/x86_64/$file" --output "$cache/$hash"
+              fi
+              echo "$hash  $cache/$hash" | sha256sum --check
+              tar -xJf "$cache/$hash" -C /opt/wonderful
+            done < examples/console-gc/ds-linux.sha256
+            mkdir "$RUNNER_TEMP/sdk"
+            touch "$RUNNER_TEMP/sdk/env.sh"
+          else
+            python -B examples/console-gc/setup_linux.py --out "$RUNNER_TEMP/sdk" --cache "$cache" --only "$PLATFORM"
+          fi
+      - name: Boot language and Test262 cases
+        id: suite
         env:
           HOSTED: ${{ inputs.hosted_test262 }}
         run: |
-          source "$RUNNER_TEMP/nintendo/env.sh"
-          extra=()
-          if [[ "$HOSTED" == "true" ]]; then extra+=(--hosted-test262); fi
-          python -B examples/console-gc/ci.py --target-dir target/consoles --only ds gc wii wiiu gba 3ds \
-            --timeout 150 --test262 target/test262 "${extra[@]}"
-      - name: Check the remaining ARM and MIPS CPU models
+          source "$RUNNER_TEMP/sdk/env.sh"
+          extra=(--test262-runner target/bin/test262-runner)
+          if [[ "$HOSTED" == true && "$PLATFORM" == ds ]]; then extra=(--hosted-test262); fi
+          if [[ "$DEVICE_METRICS" == true ]]; then extra+=(--device-metrics); fi
+          if [[ "$PLATFORM" == ds || "$PLATFORM" == gc ]]; then extra+=(--reload); fi
+          python -B examples/console-gc/ci.py --storage --number-map --array-sum --calls --suspension --integer-output --ecma-math --target-dir target/consoles --only "$PLATFORM" \
+            --lumen target/bin/lumen-cli --timeout 150 --test262 target/test262 "${extra[@]}"
+      - name: Collect available language jobs
+        uses: actions/download-artifact@v4
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        with:
+          pattern: language-*
+          path: target/languages
+          merge-multiple: true
+      - name: Probe standalone AOT language features
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        id: features
         run: |
-          python -B examples/console-gc/check.py --lumen target/consoles/host/debug/lumen-cli \
-            --target-dir target/consoles --client --only psp vita psx n64
-      - name: Test two actors across eight native inputs
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/features.py --target-dir target/features --only "$PLATFORM" \
+            --archive-dir target/consoles --prepared target/languages/features --build "$GITHUB_SHA"
+      - name: Check shared storage and language-specific managed exports
+        id: storage
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
         run: |
-          source "$RUNNER_TEMP/nintendo/env.sh"
-          python -B examples/console-gc/library.py --lumen target/consoles/host/debug/lumen-cli \
-            --out target/game/exports --test examples/console-gc/game/check.c --only ds gc wii wiiu gba 3ds
-          python -B examples/console-gc/ci.py --target-dir target/game --only ds gc wii wiiu gba 3ds \
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/storage.py --prepared target/languages \
+            --build "$GITHUB_SHA" --out target/storage/exports --only "$PLATFORM" \
+            --archive-dir target/consoles
+      - name: Check calls, captures and exception handling
+        id: calls
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/storage.py --calls --prepared target/languages \
+            --build "$GITHUB_SHA" --out target/calls/exports --only "$PLATFORM" \
+            --archive-dir target/consoles
+      - name: Check yields, awaits and host checkpoints
+        id: suspension
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/suspension.py --prepared target/languages \
+            --build "$GITHUB_SHA" --out target/suspension/exports --only "$PLATFORM" \
+            --archive-dir target/consoles
+      - name: Compare native and bytecode dispatch on the same AOT caller
+        id: packet
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && (matrix.platform == 'ds' || matrix.platform == 'gc') }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/packet.py --reload --out target/packet --only "$PLATFORM" \
+            --lumen target/bin/lumen-cli --producer target/bin/examples/pack_kernel \
+            --archive-dir target/consoles
+      - name: Verify CIL managed arrays, cleanup and each allocation refusal
+        id: managed
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && (matrix.platform == 'ds' || matrix.platform == 'gc') }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/managed.py --lumen target/bin/lumen-cli \
+            --assembly target/features/sources/dotnet/bin/Probes/release/Probes.dll \
+            --archive-dir target/consoles --out target/managed/exports --only "$PLATFORM"
+          python -B examples/console-gc/ci.py --target-dir target/managed --only "$PLATFORM" \
+            --archive-dir target/consoles --cases target/managed/exports/none \
+            --cases target/managed/exports/size --timeout 150
+      - name: Check the hosted comparisons and refusals for every language
+        id: numeric
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          python -B examples/console-gc/numeric_reference.py --prepared target/languages/reference \
+            --build "$GITHUB_SHA" --out target/reference
+      - name: Check recursion depth and symbolize a real guest trap
+        id: source
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/source_trap.py --lumen target/bin/lumen-cli \
+            --out target/trap/exports --only "$PLATFORM"
+          python -B examples/console-gc/ci.py --target-dir target/trap --only "$PLATFORM" \
+            --archive-dir target/consoles --cases target/trap/exports --timeout 150
+      - name: Verify stateful exports and an SDK call, then corrupt its result
+        id: interop
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          measure=()
+          if [[ "$DEVICE_METRICS" == true ]]; then measure+=(--device); fi
+          python -B examples/console-gc/interop.py --lumen target/bin/lumen-cli "${measure[@]}" \
+            --assembly target/features/sources/dotnet/bin/Probes/release/Probes.dll \
+            --out target/interop/exports --only "$PLATFORM"
+          python -B examples/console-gc/ci.py --target-dir target/interop --only "$PLATFORM" \
+            --archive-dir target/consoles --cases target/interop/exports --timeout 150
+          python -B examples/console-gc/negative_control.py --target-dir target/consoles --only "$PLATFORM" \
+            --interop target/interop/exports --timeout 150
+      - name: Boot the mixed-language game fixture
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        id: game
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/library.py --lumen target/bin/lumen-cli \
+            --out target/game/exports --test examples/console-gc/game/check.c --only "$PLATFORM"
+          python -B examples/console-gc/ci.py --target-dir target/game --only "$PLATFORM" \
             --archive-dir target/consoles --cases target/game/exports --timeout 150
-      - name: Verify every emulator reports the injected failure
+      - name: Verify the injected failure
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        id: negative
         run: |
-          source "$RUNNER_TEMP/nintendo/env.sh"
-          python -B examples/console-gc/negative_control.py --target-dir target/consoles \
-            --only ds gc wii wiiu gba 3ds --timeout 150
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/negative_control.py --target-dir target/consoles --only "$PLATFORM" --timeout 150
+      - name: Verify native C calls, math and traps
+        id: contract
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/contract.py --compiler target/bin/examples/console_contract \
+            --out target/contract/exports --only "$PLATFORM"
+          python -B examples/console-gc/ci.py --target-dir target/contract --only "$PLATFORM" \
+            --archive-dir target/consoles --cases target/contract/exports --timeout 150
+      - name: Execute the assigned original scripts
+        id: originals
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/originals.py --sets target/languages/originals --build "$GITHUB_SHA" \
+            --only "$PLATFORM" --out target/conformance --archive-dir target/consoles
+      - name: Measure linked images, guest peaks and hosted execution
+        id: baseline
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          suites=(consoles game features contract trap interop storage calls suspension)
+          if [[ "$PLATFORM" == ds || "$PLATFORM" == gc ]]; then suites+=(managed); fi
+          if [[ "${{ steps.originals.outcome }}" == success ]]; then suites+=(conformance); fi
+          python -B examples/console-gc/baseline.py --root target --only "$PLATFORM" \
+            --lumen target/bin/lumen-cli --suites "${suites[@]}"
+      - name: Retain the exact preflighted images for physical tests
+        if: ${{ !cancelled() && inputs.device_metrics && steps.baseline.outcome == 'success' }}
+        run: |
+          python -B examples/console-gc/hardware.py --pack "$PLATFORM" --root target \
+            --build "$GITHUB_SHA" --out "target/device-$PLATFORM"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && inputs.device_metrics && steps.baseline.outcome == 'success' }}
+        with:
+          name: device-${{ matrix.platform }}
+          path: target/device-${{ matrix.platform }}/
+          if-no-files-found: error
+      - name: Record stage outcomes
+        if: always()
+        run: |
+          mkdir -p target
+          echo "${{ steps.sdk.outcome }} ${{ steps.suite.outcome }} ${{ steps.game.outcome }} ${{ steps.negative.outcome }} ${{ steps.features.outcome }} ${{ steps.baseline.outcome }} ${{ steps.contract.outcome }} ${{ steps.numeric.outcome }} ${{ steps.source.outcome }} ${{ steps.interop.outcome }} ${{ steps.managed.outcome }} ${{ steps.storage.outcome }} ${{ steps.calls.outcome }} ${{ steps.suspension.outcome }} ${{ steps.originals.outcome }} ${{ steps.packet.outcome }}" > target/stages.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: console-nintendo
+          name: emulator-${{ matrix.platform }}
           path: |
+            target/stages.txt
+            target/baseline/
+            target/conformance/
+            target/storage/exports/
+            target/storage/reports/
+            target/storage/tests/index.json
+            target/storage/tests/**/lumen.map
+            target/storage/tests/**/lumen.elf
+            target/storage/tests/**/manifest.json
+            target/calls/exports/
+            target/calls/reports/
+            target/calls/tests/index.json
+            target/calls/tests/**/lumen.map
+            target/calls/tests/**/lumen.elf
+            target/calls/tests/**/manifest.json
+            target/suspension/exports/
+            target/suspension/reports/
+            target/suspension/tests/index.json
+            target/suspension/tests/**/lumen.map
+            target/suspension/tests/**/lumen.elf
+            target/suspension/tests/**/manifest.json
+            target/packet/
+            target/managed/exports/
+            target/managed/reports/
+            target/managed/tests/index.json
+            target/managed/tests/**/lumen.map
+            target/managed/tests/**/lumen.elf
+            target/managed/tests/**/manifest.json
+            target/interop/exports/
+            target/interop/reports/
+            target/interop/tests/**/lumen.map
+            target/interop/tests/**/lumen.elf
+            target/interop/tests/**/manifest.json
+            target/consoles/negative-sdk/summary.json
+            target/consoles/negative-sdk/junit.xml
+            target/features/cases-*/**/*.link.json
+            target/reference/reference.json
+            target/reference/negative/rejected.json
+            target/trap/exports/
+            target/trap/tests/**/lumen.elf
+            target/trap/tests/**/manifest.json
+            target/trap/reports/
+            target/contract/exports/
+            target/contract/tests/**/lumen.map
+            target/contract/tests/**/manifest.json
+            target/contract/reports/
+            target/consoles/*/*-cpu.json
+            target/consoles/tests/**/lumen.map
+            target/game/tests/**/lumen.map
+            target/features/tests/**/lumen.map
+            target/features/sources/*.cs
+            target/features/sources/*.ll
+            target/features/cases-*/batch.json
+            target/features/features.json
+            target/features/reports/
+            target/features/sources/*.js
+            target/features/sources/*.ts
+            target/features/sources/*.py
+            target/features/sources/*.pas
+            target/features/sources/*.gd
+            target/features/sources/*.lua
+            target/features/sources/*.luau
+            target/consoles/tests/index.json
             target/consoles/reports/**/summary.json
             target/consoles/reports/**/junit.xml
             target/consoles/reports/**/runner.log
@@ -139,46 +582,95 @@ jobs:
             target/game/reports/**/junit.xml
             target/game/reports/**/runner.log
             target/game/reports/**/screen.png
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && matrix.platform == 'gba' }}
+        with:
+          name: gba-images
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            target/consoles/tests/**/manifest.json
+            target/consoles/tests/**/*.gba
+            target/contract/tests/**/manifest.json
+            target/contract/tests/**/*.gba
+            target/interop/tests/**/manifest.json
+            target/interop/tests/**/*.gba
+            target/trap/tests/**/manifest.json
+            target/trap/tests/**/*.gba
+            target/trap/tests/**/lumen.elf
+            target/consoles/tests/index.json
+            target/game/tests/**/manifest.json
+            target/game/tests/**/*.gba
+            target/features/features.json
+            target/features/tests/**/manifest.json
+            target/features/tests/**/*.gba
+            target/features/tests/index.json
+            target/storage/exports/features.json
+            target/storage/tests/**/manifest.json
+            target/storage/tests/**/*.gba
+            target/storage/tests/index.json
+            target/calls/exports/features.json
+            target/calls/tests/**/manifest.json
+            target/calls/tests/**/*.gba
+            target/calls/tests/index.json
+            target/suspension/exports/features.json
+            target/suspension/tests/**/manifest.json
+            target/suspension/tests/**/*.gba
+            target/suspension/tests/index.json
+            target/conformance/tests/**/manifest.json
+            target/conformance/tests/**/*.gba
+            target/conformance/tests/index.json
 
-  # This runner has the SDKs and emulator binaries installed by its owner.
-  # Only an explicit dispatch from the trusted main branch can use it.
-  all-consoles:
-    if: github.event_name == 'workflow_dispatch' && inputs.all_consoles && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, linux, x64, lumen-consoles]
-    timeout-minutes: 120
+  summary:
+    needs: emulator
+    if: always()
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compile, link and boot every target
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: emulator-*
+          path: results
+      - name: Check every assigned guest case and publish the language matrix
         run: |
-          test -f "$LUMEN_CONSOLE_CONFIG"
-          test -d "$TEST262/test"
-          python3 -B examples/console-gc/ci.py --target-dir target/consoles \
-            --config "$LUMEN_CONSOLE_CONFIG" --test262 "$TEST262" --timeout 150
-      - name: Run the mixed-language game on every target
-        run: |
-          python3 -B examples/console-gc/library.py --lumen target/consoles/host/debug/lumen-cli \
-            --out target/game/exports --test examples/console-gc/game/check.c
-          python3 -B examples/console-gc/ci.py --target-dir target/game \
-            --archive-dir target/consoles --cases target/game/exports \
-            --config "$LUMEN_CONSOLE_CONFIG" --timeout 150
-      - name: Verify the guest failure path on every machine
-        run: |
-          python3 -B examples/console-gc/negative_control.py --target-dir target/consoles \
-            --config "$LUMEN_CONSOLE_CONFIG" --all --timeout 150
+          python3 -B examples/console-gc/conformance.py --artifacts results --build "$GITHUB_SHA" \
+            --matrix --out coverage.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: console-all
-          path: |
-            target/consoles/negative/summary.json
-            target/game/reports/**/summary.json
-            target/game/reports/**/junit.xml
-            target/game/reports/**/runner.log
-            target/game/reports/**/screen.png
-            target/consoles/reports/**/summary.json
-            target/consoles/reports/**/junit.xml
-            target/consoles/reports/**/runner.log
-            target/consoles/reports/**/screen.png
-            target/consoles/cases-*/unsupported.json
+          name: console-coverage
+          path: coverage.json
+          if-no-files-found: error
+
+  gba-arm:
+    needs: emulator
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: gba-images
+          path: target
+      - name: Replay GBA images with ARM64 mGBA
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libretro-mgba python3-pil python3-pyelftools
+          export LIBRETRO_DIRECTORY=/usr/lib/aarch64-linux-gnu/libretro
+          status=0
+          for suite in consoles game features contract trap interop storage calls suspension conformance; do
+            /usr/bin/python3 -B examples/console-gc/run_tests.py --target-dir "target/$suite" --only gba --timeout 150 || status=1
+          done
+          exit "$status"
+      - if: always()
+        run: python3 -B examples/console-gc/matrix.py target/consoles target/game target/features >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gba-arm-results
+          path: target/*/reports/

@@ -33,7 +33,7 @@ pub(crate) fn nf_code_point_at(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::{Completion, Engine, bytecode::Tier};
 

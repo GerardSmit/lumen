@@ -10,28 +10,38 @@ license.workspace = true
 # `js` crate's `backend-lumen` feature for how it slots in.
 
 [dependencies]
-lumen-codegen = { path = "../lumen-codegen", optional = true }
-lumen-common = { path = "../lumen-common", features = ["deflate"] }
-lumen-os = { path = "../lumen-os" }
+lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["import-maps", "regex", "deflate", "ecma-math"] }
+lumen-os = { path = "../lumen-os", default-features = false }
 # `Instant` that works on wasm32-unknown-unknown (std's panics there); std's own elsewhere.
 web-time = "1"
 # The shared VM core; see docs/lumen-vm.md.
-lumen-vm = { path = "../lumen-vm" }
+lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted"] }
 # The language-neutral binding framework (`#[lumen_bind::op]`, `#[class]`, `#[module]`); the
 # JS host lives in `embed_convert`. Only pulled in by the `embed` feature.
 lumen-bind = { path = "../lumen-bind", optional = true }
 
 [dev-dependencies]
-lumen-common = { path = "../lumen-common", features = ["test-support"] }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["test-support"] }
 lumen-bind = { path = "../lumen-bind" }
 
 [features]
 gc-embedded = ["lumen-vm/gc-embedded"]
 gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
-default = ["compiler", "intl", "typed", "jit"]
-compiler = []
+default = ["compiler", "intl", "typed", "jit", "llvm"]
+compiler = ["lumen-common/entities"]
 # Native code for hot functions (the shared JIT). Without it scripts run in the bytecode loop.
-jit = ["compiler", "dep:lumen-codegen"]
+jit = ["compiler", "dep:lumen-codegen", "lumen-vm/jit"]
+# LLVM exports and on-demand compilation use the shared native lowering hooks.
+llvm = ["jit", "lumen-vm/llvm"]
+aot-script = ["compiler", "llvm", "lumen-vm/aot-literal-calls"]
+aot-builtins = ["llvm", "lumen-vm/aot-builtins"]
+
+aot-lowering = ["llvm", "lumen-vm/aot-lowering"]
+aot-map-lowering = ["aot-lowering", "lumen-vm/aot-map-lowering"]
+aot-control = ["aot-lowering", "lumen-vm/aot-control"]
+aot-suspension = ["aot-lowering", "lumen-vm/aot-suspension"]
+aot-delegation = ["aot-suspension", "lumen-vm/aot-delegation"]
 # The typed tier's TypeScript/JSDoc analysis (`lumen::typescript::analyze`, the checker behind
 # `lumen typed`). TypeScript *syntax* is always parsed; this adds the type checker. Off for a
 # small build (release-small, mobile).
@@ -40,7 +50,7 @@ typed = ["compiler"]
 # binary size. Disable (`--no-default-features`) for a small build: the `Intl` global is absent
 # and the `toLocale*` methods degrade to their locale-independent forms (like engines built
 # without i18n support).
-intl = []
+intl = ["lumen-common/locale"]
 # The curated embedder surface (`lumen::embed`: Ctx, host state, define_global, event-loop
 # hooks) used by the lumen-host/lumen-runtime crates. Off by default: everything under it is a
 # public-API commitment on a published crate, gated until it stabilizes with those crates.
@@ -64,6 +74,10 @@ profiler = []
 [lints]
 workspace = true
 
+[[bin]]
+name = "lumen"
+required-features = ["compiler"]
+
 [[example]]
 name = "native_image"
 required-features = ["jit"]
@@ -72,14 +86,199 @@ required-features = ["jit"]
 name = "image_compile_time"
 required-features = ["jit"]
 
+# These targets parse JavaScript source. Keep bytecode format, storage and
+# host-only tests available in the compiler-free library.
+
+[[example]]
+name = "aot_measure"
+required-features = ["compiler"]
+
+[[example]]
+name = "compile_snapshot"
+required-features = ["compiler"]
+
+[[example]]
+name = "parse_time"
+required-features = ["compiler"]
+
+[[test]]
+name = "activation_layouts"
+required-features = ["compiler"]
+
+[[test]]
+name = "async_iterator_close"
+required-features = ["compiler"]
+
+[[test]]
+name = "builtin_probe_regressions"
+required-features = ["compiler"]
+
+[[test]]
+name = "call_trace"
+required-features = ["compiler", "profiler"]
+
+[[test]]
+name = "captured_arguments"
+required-features = ["compiler"]
+
+[[test]]
+name = "captured_defaults"
+required-features = ["compiler"]
+
+[[test]]
+name = "closure_props"
+required-features = ["compiler"]
+
+[[test]]
+name = "collection_index"
+required-features = ["compiler"]
+
+[[test]]
+name = "cons_strings"
+required-features = ["compiler"]
+
+[[test]]
+name = "constant_folding"
+required-features = ["compiler"]
+
+[[test]]
+name = "control_header_regex"
+required-features = ["compiler"]
+
+[[test]]
+name = "coroutine_drop"
+required-features = ["compiler"]
+
+[[test]]
+name = "coroutine_string_views"
+required-features = ["compiler", "embed"]
+
+[[test]]
+name = "coroutine_template_sites"
+required-features = ["compiler"]
+
+[[test]]
+name = "cpu_profile"
+required-features = ["compiler"]
+
+[[test]]
+name = "deep_nesting"
+required-features = ["compiler"]
+
+[[test]]
+name = "driver_workloads"
+required-features = ["compiler"]
+
+[[test]]
+name = "embed_guide"
+required-features = ["compiler", "embed"]
+
+[[test]]
+name = "embed_guide_heap"
+required-features = ["compiler", "embed"]
+
+[[test]]
+name = "for_in"
+required-features = ["compiler"]
+
+[[test]]
+name = "forwarded_calls"
+required-features = ["compiler"]
+
+[[test]]
+name = "issue_40"
+required-features = ["compiler"]
+
+[[test]]
+name = "jit_coroutine_engines"
+required-features = ["compiler"]
+
+[[test]]
+name = "jit_large_functions"
+required-features = ["compiler"]
+
+[[test]]
+name = "jit_last_uses"
+required-features = ["compiler"]
+
+[[test]]
+name = "js_debugger"
+required-features = ["compiler"]
+
+[[test]]
+name = "js_image"
+required-features = ["compiler"]
+
+[[test]]
+name = "jsx_conformance"
+required-features = ["compiler"]
+
+[[test]]
+name = "key_interning"
+required-features = ["compiler"]
+
+[[test]]
+name = "lazy_bodies"
+required-features = ["compiler"]
+
+[[test]]
+name = "lexical_this"
+required-features = ["compiler"]
+
+[[test]]
+name = "native_call_cost"
+required-features = ["compiler", "embed"]
+
+[[test]]
+name = "nested_templates"
+required-features = ["compiler"]
+
+[[test]]
+name = "parser_differential"
+required-features = ["compiler"]
+
+[[test]]
+name = "runtime_semantics"
+required-features = ["compiler"]
+
+[[test]]
+name = "script_cache"
+required-features = ["compiler", "embed"]
+
+[[test]]
+name = "shared_buffer_bridge"
+required-features = ["compiler", "embed"]
+
+[[test]]
+name = "skipped_body_early_errors"
+required-features = ["compiler"]
+
+[[test]]
+name = "static_object_keys"
+required-features = ["compiler"]
+
+[[test]]
+name = "switch_lexicals"
+required-features = ["compiler"]
+
+[[test]]
+name = "sync_callbacks"
+required-features = ["compiler", "embed"]
+
+[[test]]
+name = "typescript_fixtures"
+required-features = ["typed"]
+
 # Std-only benchmark harness (see benches/support/harness.rs) — no third-party bench crate.
 [[bench]]
 name = "engine"
 harness = false
+required-features = ["compiler"]
 
 [[bench]]
 name = "collections"
 harness = false
+required-features = ["compiler"]
 
 [[bench]]
 name = "graph_transfer"

@@ -72,6 +72,7 @@ pub(super) fn initialize(api: &Api) {
             "AArch64",
             "ARM",
             "Mips",
+            "M68k",
             "PowerPC",
             "RISCV",
             "WebAssembly",
@@ -99,6 +100,25 @@ pub(super) fn initialize(api: &Api) {
 }
 
 impl Module {
+    /// Only choose register vectors for a known SIMD target. In particular
+    /// ARM VFP alone does not provide NEON. Portable modules stay scalar
+    /// until a later target-aware optimizer chooses a vector width.
+    pub(super) fn register_vectors(&self) -> bool {
+        let Some(triple) = self.target() else { return false };
+        let arch = triple.split('-').next().unwrap_or_default();
+        let features = self.tuning.as_ref().and_then(|t| t.features.to_str().ok()).unwrap_or_default();
+        let has = |feature| features.split(',').any(|f| f == feature);
+        match arch {
+            "x86_64" => !has("-sse") && !has("-sse2") && !has("+soft-float"),
+            "aarch64" | "aarch64_be" => !has("-neon") && !has("-fp-armv8"),
+            "wasm32" | "wasm64" => has("+simd128") && !has("-simd128"),
+            a if a.starts_with("arm") || a.starts_with("thumb") => {
+                has("+neon") && !has("-neon") && !has("+soft-float")
+            }
+            _ => false,
+        }
+    }
+
     /// The architecture, OS and ABI LLVM was built to run on.
     pub fn host_triple(&self) -> String {
         // SAFETY: LLVM returns an owned message.

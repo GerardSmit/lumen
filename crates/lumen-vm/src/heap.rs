@@ -13,24 +13,26 @@
 //! reaches its maximum never changes again (the object becomes immortal rather than freed under
 //! a live handle).
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(not(feature = "hosted"))]
 use alloc::rc::Rc as Shared;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 use alloc::sync::Arc as Shared;
 use alloc::vec::Vec;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 use core::cell::RefCell;
 use core::cell::{Cell, UnsafeCell};
 use core::ptr::NonNull;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 use core::sync::atomic::Ordering::Relaxed;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(not(feature = "hosted"))]
 mod single;
 mod slab;
-#[cfg(not(feature = "runtime"))]
+#[cfg(feature = "heap-inline")]
+pub mod inline;
+#[cfg(not(feature = "hosted"))]
 use single::drop_slow;
 pub(crate) use slab::Cursor;
 
@@ -46,7 +48,7 @@ pub enum Profile {
 
 pub const PROFILE: Profile = if cfg!(feature = "gc-minimal") {
     Profile::Minimal
-} else if cfg!(feature = "gc-embedded") || !cfg!(feature = "runtime") {
+} else if cfg!(feature = "gc-embedded") || !cfg!(feature = "hosted") {
     Profile::Embedded
 } else {
     Profile::Standard
@@ -617,7 +619,7 @@ impl<T: GcPayload> core::ops::Deref for Gc<T> {
 /// Nesting of [`drop_slow`] beyond which a dying object's teardown is queued rather than run in
 /// place, so freeing a deeply nested structure (`a = [a]` a million times) takes bounded native
 /// stack.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 const DROP_NEST: u32 = match PROFILE {
     Profile::Standard => 64,
     Profile::Embedded => 16,
@@ -625,10 +627,10 @@ const DROP_NEST: u32 = match PROFILE {
 };
 
 /// A queued teardown: the box and its payload type's [`drop_box`].
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 type PendingDrop = (NonNull<u8>, unsafe fn(NonNull<u8>));
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 thread_local! {
     static DROP_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// Whether `DROP_PENDING` may be non-empty, so the outermost drop skips the queue (a
@@ -638,7 +640,7 @@ thread_local! {
 }
 
 #[inline(always)]
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
     let depth = DROP_DEPTH.get();
     // During thread teardown the queue may be gone: fall back to dropping in place.
@@ -665,7 +667,7 @@ unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
     DROP_DEPTH.set(depth);
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 unsafe fn drop_box_erased<T: GcPayload>(p: NonNull<u8>) {
     drop_box::<T>(p.cast());
 }
@@ -782,14 +784,14 @@ impl<T: GcPayload> Default for WeakGc<T> {
 /// The live-object count of one heap. Only the thread currently running on the heap writes it,
 /// so a relaxed load and store (no read-modify-write) keep the allocation path as cheap as a
 /// plain cell while another thread may read it.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 pub struct LiveCount(AtomicI64);
 
 /// A standalone heap has one owner and no cross-thread readers.
-#[cfg(not(feature = "runtime"))]
+#[cfg(not(feature = "hosted"))]
 pub type LiveCount = Cell<i64>;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 impl LiveCount {
     pub const fn new(value: i64) -> Self {
         Self(AtomicI64::new(value))
@@ -807,7 +809,7 @@ impl LiveCount {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 impl Default for LiveCount {
     fn default() -> Self {
         Self::new(0)
@@ -821,14 +823,14 @@ impl Default for LiveCount {
 pub struct RealmCounters {
     live: LiveCount,
     /// Slab chunks mapped for this heap (each [`CHUNK_BYTES`] of address space).
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "hosted")]
     chunks: AtomicUsize,
-    #[cfg(not(feature = "runtime"))]
+    #[cfg(not(feature = "hosted"))]
     chunks: Cell<usize>,
     /// Wall time coroutine bodies ran on pooled workers while the heap's own thread waited.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "hosted")]
     coroutine_nanos: AtomicU64,
-    #[cfg(not(feature = "runtime"))]
+    #[cfg(not(feature = "hosted"))]
     coroutine_nanos: Cell<u64>,
 }
 
@@ -839,25 +841,25 @@ impl RealmCounters {
     }
     #[inline]
     pub fn chunk_added(&self) {
-        #[cfg(feature = "runtime")]
+        #[cfg(feature = "hosted")]
         self.chunks.fetch_add(1, Relaxed);
-        #[cfg(not(feature = "runtime"))]
+        #[cfg(not(feature = "hosted"))]
         self.chunks.set(self.chunks.get() + 1);
     }
-    #[cfg(not(feature = "runtime"))]
+    #[cfg(not(feature = "hosted"))]
     fn chunk_removed(&self) {
         self.chunks.set(self.chunks.get() - 1);
     }
     pub fn note_chunks(&self, chunks: usize) {
-        #[cfg(feature = "runtime")]
+        #[cfg(feature = "hosted")]
         self.chunks.store(chunks, Relaxed);
-        #[cfg(not(feature = "runtime"))]
+        #[cfg(not(feature = "hosted"))]
         self.chunks.set(chunks);
     }
     pub fn add_coroutine_nanos(&self, nanos: u64) {
-        #[cfg(feature = "runtime")]
+        #[cfg(feature = "hosted")]
         self.coroutine_nanos.fetch_add(nanos, Relaxed);
-        #[cfg(not(feature = "runtime"))]
+        #[cfg(not(feature = "hosted"))]
         self.coroutine_nanos
             .set(self.coroutine_nanos.get().wrapping_add(nanos));
     }
@@ -877,18 +879,18 @@ impl HeapStats {
     }
     /// Bytes of address space the object slab holds (whole chunks, used or spare).
     pub fn slab_bytes(&self) -> u64 {
-        #[cfg(feature = "runtime")]
+        #[cfg(feature = "hosted")]
         let chunks = self.0.chunks.load(Relaxed);
-        #[cfg(not(feature = "runtime"))]
+        #[cfg(not(feature = "hosted"))]
         let chunks = self.0.chunks.get();
         (chunks as u64).saturating_mul(CHUNK_BYTES as u64)
     }
     /// Total time coroutine bodies ran on pooled worker threads for this heap, measured as wall
     /// time between handoffs.
     pub fn coroutine_time(&self) -> core::time::Duration {
-        #[cfg(feature = "runtime")]
+        #[cfg(feature = "hosted")]
         let nanos = self.0.coroutine_nanos.load(Relaxed);
-        #[cfg(not(feature = "runtime"))]
+        #[cfg(not(feature = "hosted"))]
         let nanos = self.0.coroutine_nanos.get();
         core::time::Duration::from_nanos(nanos)
     }
@@ -921,7 +923,7 @@ pub struct Heap<T: GcPayload> {
     pub(crate) scratch: Cell<crate::collect::Scratch>,
     counters: Shared<RealmCounters>,
     /// The last [`Heap::trim_after_collection`] that kept a single spare chunk.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "hosted")]
     last_full_trim: Cell<Option<web_time::Instant>>,
 }
 
@@ -932,7 +934,7 @@ impl<T: GcPayload> Heap<T> {
     pub unsafe fn new() -> Heap<T> {
         let counters = Shared::new(RealmCounters::default());
         let slab = slab::ObjHeap::new(
-            #[cfg(not(feature = "runtime"))]
+            #[cfg(not(feature = "hosted"))]
             Shared::new(single::Drops::new(counters.clone())),
         );
         Self::from_parts(slab, counters)
@@ -943,7 +945,7 @@ impl<T: GcPayload> Heap<T> {
     ///
     /// # Safety
     /// The same address stability requirements apply as for [`Self::new`].
-    #[cfg(all(not(feature = "runtime"), feature = "gc-fallible-init"))]
+    #[cfg(all(not(feature = "hosted"), feature = "gc-fallible-init"))]
     pub unsafe fn try_new() -> Result<Self, SlabError> {
         let counters =
             Shared::try_new(RealmCounters::default()).map_err(|_| SlabError::OutOfMemory)?;
@@ -957,7 +959,7 @@ impl<T: GcPayload> Heap<T> {
             slab,
             scratch: Cell::new(crate::collect::Scratch::Clean),
             counters,
-            #[cfg(feature = "runtime")]
+            #[cfg(feature = "hosted")]
             last_full_trim: Cell::new(None),
         }
     }
@@ -1059,7 +1061,7 @@ impl<T: GcPayload> Heap<T> {
     /// fresh chunks every collection costs more than the sweep of a churning program;
     /// everything but one spare goes back at most once a second.
     pub fn trim_after_collection(&self) {
-        #[cfg(feature = "runtime")]
+        #[cfg(feature = "hosted")]
         if PROFILE == Profile::Standard {
             return self.trim_hosted();
         }
@@ -1067,7 +1069,7 @@ impl<T: GcPayload> Heap<T> {
         self.counters.note_chunks(self.slab.chunk_count());
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "hosted")]
     fn trim_hosted(&self) {
         let now = web_time::Instant::now();
         let full = match self.last_full_trim.get() {
@@ -1153,7 +1155,7 @@ impl<T: GcPayload> Heap<T> {
 ///     pub(crate) struct HeapTls: MyState = MyState::new_arc();
 /// }
 /// ```
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 #[macro_export]
 macro_rules! thread_state {
     ($(#[$meta:meta])* $vis:vis struct $name:ident: $state:ty = $init:expr;) => {

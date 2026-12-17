@@ -3,6 +3,8 @@
 //! refused or harmless.
 #[path = "support/dotnet.rs"]
 mod dotnet;
+#[path = "support/il.rs"]
+mod il;
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -132,6 +134,9 @@ static class P {
 
     static string Everything() {
         var s = new StringBuilder();
+        var literal = "\ud812\0\udffe";
+        if (literal[0] != 0xd812 || literal[1] != 0 || literal[2] != 0xdffe ||
+            !ReferenceEquals(literal, string.Intern(literal))) throw new Exception("literal mismatch");
         s.Append(Text).Append(Late.Value).Append(typeof(Holder<int>).Name).Append(typeof(List<string>).FullName).Append('\n');
         s.Append(Generic(1, 2)).Append(Generic("a", "a")).Append(Generic(new Pair(), new Pair { N = 1 }.N == 1 ? new Pair() : default)).Append(Generic(2.5, 1.0)).Append('\n');
         s.Append(Gen(3)).Append(Gen("s")).Append(Gen(1.5f)).Append('\n');
@@ -179,6 +184,14 @@ static class P {
     }
 
     static int Main() {
+        // A preloaded assembly can enter a lock before host startup, also
+        // when entry and monitor calls are restored from a recorded image.
+        var gate = new object();
+        lock (gate) {
+            if (!System.Threading.Monitor.IsEntered(gate)) return 12;
+            if (Environment.CurrentManagedThreadId != System.Threading.Thread.CurrentThread.ManagedThreadId) return 13;
+        }
+        if (System.Threading.Monitor.IsEntered(gate)) return 14;
         Console.Write(Everything());
         return 0;
     }
@@ -238,18 +251,16 @@ fn run(dll: &Path, mode: Mode, salted: &dyn Fn(&str) -> bool, salt: u64) -> Resu
 }
 
 fn program() -> Option<(std::path::PathBuf, String, Vec<u8>)> {
-    static DLL: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    let build = || {
-        // The operating system's cultures are not available to the interpreter.
-        std::env::set_var("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1");
-        dotnet::build("cil-image", SOURCE)
-    };
-    let dll = DLL.get_or_init(build).clone()?;
-    let a = run(&dll, Mode::Record, &|_| false, 0).unwrap();
-    assert!(a.output.contains("late-value") && a.output.contains("caught"), "{}", a.output);
-    let image = a.image.expect("a first run records an image");
-    assert!(!image.is_empty());
-    Some((dll, a.output, image))
+    type Recording = (std::path::PathBuf, String, Vec<u8>);
+    static PROGRAM: std::sync::OnceLock<Option<Recording>> = std::sync::OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let dll = dotnet::build("cil-image", SOURCE)?;
+        let a = run(&dll, Mode::Record, &|_| false, 0).unwrap();
+        assert!(a.output.contains("late-value") && a.output.contains("caught"), "{}", a.output);
+        let image = a.image.expect("a first run records an image");
+        assert!(!image.is_empty());
+        Some((dll, a.output, image))
+    }).clone()
 }
 
 #[test]
@@ -297,4 +308,72 @@ fn damaged_images_are_refused_or_harmless() {
     }
     check(Vec::new(), "empty".into());
     check(vec![0; 64], "zeros".into());
+}
+
+#[test]
+fn separate_ldtoken_operands_relocate_to_the_loading_runtime() {
+    let Some(dll) = dotnet::build("cil-image", r#"
+using System;
+using System.Reflection;
+class Data {
+    public static int Number = 11;
+    public static int Add(int n) => Number + n;
+}
+unsafe class Tokens {
+    static RuntimeFieldHandle Field() => typeof(Data).GetField("Number").FieldHandle;
+    static RuntimeMethodHandle Method() => typeof(Data).GetMethod("Add").MethodHandle;
+    static RuntimeTypeHandle Owner() => typeof(Data).TypeHandle;
+    static int GetTypeFromHandle(RuntimeTypeHandle t) => t.Equals(typeof(Data).TypeHandle) ? 72 : -1;
+    static int Shadow() => GetTypeFromHandle(typeof(Data).TypeHandle);
+    static int Main() {
+        var t = Owner();
+        var m = Method();
+        var f = Field();
+        GC.Collect();
+        if (Type.GetTypeFromHandle(t) != typeof(Data) || Shadow() != 72) return 1;
+        var method = MethodBase.GetMethodFromHandle(m);
+        var field = FieldInfo.GetFieldFromHandle(f);
+        if (method.DeclaringType != typeof(Data) || field.DeclaringType != typeof(Data)) return 2;
+        if (method.Name != "Add" || field.Name != "Number" || (int)field.GetValue(null) != 11) return 3;
+        if ((int)method.Invoke(null, new object[]{ 7 }) != 18) return 4;
+        var callback = typeof(delegate* unmanaged[Cdecl]<int*, int, int>);
+        var nested = typeof(delegate*<delegate* unmanaged[Stdcall]<int*, int, int>, ref Data, void>);
+        var parameters = nested.GetFunctionPointerParameterTypes();
+        if (parameters.Length != 2 || parameters[0] != callback || parameters[1] != typeof(Data).MakeByRefType()) return 5;
+        if (!callback.IsUnmanagedFunctionPointer || nested.IsUnmanagedFunctionPointer) return 6;
+        if (nested.GetFunctionPointerReturnType() != typeof(void)) return 7;
+        Console.Write("ok");
+        return 0;
+    }
+}
+"#) else { return };
+    let mut fx = il::Fixture::new(&dll);
+    let data = fx.asm.find_type("", "Data").unwrap();
+    let mut fields = fx.asm.type_fields(data);
+    let field = fields.next().unwrap();
+    assert!(fields.next().is_none());
+    let owner = (0x0200_0000 | data).to_le_bytes();
+    for (name, token) in [
+        ("Field", (0x0400_0000 | field).to_le_bytes()),
+        ("Method", fx.token("Data", "Add")),
+        ("Owner", owner),
+        ("Shadow", owner),
+    ] {
+        let mut code = vec![0xd0]; // ldtoken
+        code.extend(token);
+        if name == "Shadow" {
+            code.push(0x28); // call a user method with the same name as the CoreLib operation
+            code.extend(fx.token("Tokens", "GetTypeFromHandle"));
+        }
+        code.push(0x2a);
+        fx.replace("Tokens", name, &code);
+    }
+    let dll = fx.save("token-operands");
+    dotnet::assert_reference(&dll);
+    let first = run(&dll, Mode::Record, &|_| false, 0).unwrap();
+    assert_eq!(first.output, "ok");
+    let image = first.image.expect("record the handle constants");
+    assert!(!image.is_empty());
+    let replay = run(&dll, Mode::Load(image), &|_| false, 0).unwrap();
+    assert_eq!(replay.output, first.output);
 }

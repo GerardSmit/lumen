@@ -125,10 +125,12 @@ pub mod hostudata {
     }
 
     /// The components of a `vec2` userdata.
+    #[cfg(feature = "jit")]
     pub fn vec2_of(v: &Value) -> Option<(f32, f32)> {
         userdata::<Vec2>(v).map(|p| (p.x, p.y))
     }
 
+    #[cfg(feature = "jit")]
     pub fn new_vec2(rt: &mut LuauCtx, x: f32, y: f32) -> LResult<Value> {
         Luau::new_instance(rt, Vec2 { x, y })
     }
@@ -288,6 +290,7 @@ pub fn install(rt: &mut lumen_luau::Runtime, globals: &[(&str, &str)]) {
 /// The members `NativeAtomicCalls` lowers to atomic calls for a `vec2`-typed parameter
 /// (`atomicOpsUserdataAccess`): native code only, the VM has no such members. `GcGatedDenied`'s
 /// gate declines, so the read falls back to the VM's (which raises).
+#[cfg(feature = "jit")]
 pub fn atomic_access(rt: &mut LuauCtx, ty: &str, obj: &Value, key: &[u8]) -> Option<LResult<Value>> {
     const CTX_ADDEND: f64 = 1000.0;
     if ty != "vec2" {

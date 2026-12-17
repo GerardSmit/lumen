@@ -6,54 +6,108 @@ license.workspace = true
 publish = false
 
 [features]
-vector-path = ["dep:tiny-skia-path"]
+default = [
+    "hosted", "html", "web", "audio", "import-maps", "python",
+    "lua-patterns", "public-key", "regex", "webgl", "locale",
+]
+# Basic services used by hosted language runtimes. They require std but
+# have no dependency on a URL parser, a browser or text shaping.
+hosted = [
+    "portable-text", "portable-hash", "integer-text", "dep:simdutf8",
+    "dep:libm", "dep:memchr", "dep:crc32fast",
+]
+unicode = ["hosted"]
+ucd = ["unicode", "dep:unicode-linebreak", "dep:unicode-segmentation"]
+text-layout = ["ucd", "dep:unicode-bidi", "dep:unicode-script"]
+regex = ["unicode"]
+entities = ["hosted"]
+xml = ["hosted"]
+file-url = ["hosted"]
+url = ["file-url", "unicode", "dep:mediatype"]
+import-maps = ["url"]
+web = ["url"]
+graphics = ["hosted"]
+webgl = ["hosted"]
+html = ["caches", "url", "graphics", "text-layout", "xml", "entities", "regex", "dep:parse-srcset"]
+audio = ["hosted"]
+public-key = ["hosted"]
+lua-patterns = ["hosted"]
+# Shared formatting, random generators and table helpers. Language
+# frontends can select each independently of the Python standard library.
+caches = ["hosted"]
+locale = ["hosted"]
+printf = ["hosted"]
+strftime = ["hosted"]
+mt19937 = ["hosted"]
+dedent = ["hosted"]
+python = ["printf", "strftime", "mt19937", "dedent"]
+alloc = []
+portable-text = ["alloc"]
+portable-hash = []
+# Bounded borrowed reads need no allocator. Producers opt into the writer.
+portable-image = []
+portable-numbers = []
+ecma-math = ["portable-numbers"]
+image-writer = ["portable-image", "alloc"]
+integer-text = ["dep:itoa"]
+vector-path = ["graphics", "dep:tiny-skia-path"]
 # Hash-flooding test helpers (`fasthash::tests`) shared with the engine's own tests.
-test-support = []
-web-encoding = ["dep:encoding_rs"]
+test-support = ["hosted"]
+web-encoding = ["url", "dep:encoding_rs"]
 # WHATWG resource classification uses Servo's maintained pure-Rust sniffer.
-object-mime = ["dep:mime_classifier"]
-video = ["dep:shiguredo_mp4", "dep:rusty_h264-decoder", "dep:rusty_h264-common"]
+object-mime = ["url", "dep:mime_classifier"]
+video = ["audio", "dep:shiguredo_mp4", "dep:rusty_h264-decoder", "dep:rusty_h264-common"]
 # AAC decoding is isolated because the pinned decoder currently requires std;
 # the portable MP4/H.264 demux path stays available without it.
-aac = ["video", "dep:rusty_aac"]
-cookies = ["dep:psl"]
-csp = ["dep:content-security-policy", "dep:serde_json", "dep:sfv"]
+aac = ["hosted", "video", "dep:rusty_aac"]
+cookies = ["url", "dep:psl"]
+csp = ["url", "dep:content-security-policy", "dep:serde_json", "dep:sfv"]
 # Exact allocation counters in `fastalloc` (see the engine's `memstats`); they sit on the allocation fast path.
-mem-stats = []
+mem-stats = ["hosted"]
 # `executable`: ELF / Mach-O / PE structure of standalone stubs, read through the `object` crate.
-executable = ["dep:object"]
+executable = ["hosted", "dep:object"]
+# CIL public-key tokens and native cache keys use fixed digests. Neither
+# needs the dynamic algorithm registry, HMAC or password derivation.
+sha1 = ["hosted", "dep:digest", "dep:sha1"]
+sha2 = ["hosted", "dep:digest", "dep:sha2"]
 # `hash`: message digests, HMAC, PBKDF2, HKDF, scrypt over the RustCrypto crates.
-hash = ["dep:digest", "dep:md-5", "dep:sha1", "dep:sha2", "dep:sha3", "dep:ripemd", "dep:blake2", "dep:sm3", "dep:hmac", "dep:hkdf", "dep:pbkdf2", "dep:scrypt", "dep:subtle"]
+hash = ["sha1", "sha2", "dep:md-5", "dep:sha3", "dep:ripemd", "dep:blake2", "dep:sm3", "dep:hmac", "dep:hkdf", "dep:pbkdf2", "dep:scrypt", "dep:subtle"]
 # `deflate`: zlib / gzip / raw deflate and Adler-32 over the pure-Rust zlib-rs.
-deflate = ["dep:libz-rs-sys"]
-# `compress`: `deflate` plus Brotli, Zstandard and bzip2 over maintained crates.
-compress = ["deflate", "dep:brotli", "dep:zstd", "dep:ruzstd", "dep:bzip2", "dep:wuff"]
+deflate = ["hosted", "dep:libz-rs-sys"]
+brotli = ["hosted", "dep:brotli"]
+zstd = ["hosted", "dep:zstd", "dep:ruzstd"]
+bzip2 = ["hosted", "dep:bzip2"]
+# HTTP content codings include Zstandard and Brotli. WOFF and WOFF2
+# only need zlib and Brotli. Keep the full set available via `compress`.
+http-compression = ["deflate", "brotli", "zstd"]
+compress = ["http-compression", "bzip2"]
+font = ["deflate", "brotli", "dep:wuff"]
 # `lzma`: xz / lzma (LZMA1, LZMA2, raw / alone / xz containers, BCJ and delta filters) in pure Rust:
 # the decoder is written in `compress::xz`, the encoders come from `lzma-rust2`.
-lzma = ["compress", "dep:lzma-rust2", "dep:sha2"]
+lzma = ["hosted", "dep:lzma-rust2", "dep:sha2"]
 # `crypt`: bcrypt password hashes (`$2b$` text and raw digest).
-crypt = ["dep:bcrypt"]
+crypt = ["hosted", "dep:bcrypt"]
 
 [dependencies]
 # Stack-buffer formatting for exact integrals and decimal significands.
-itoa = "1"
+itoa = { version = "1", default-features = false, optional = true }
 tiny-skia-path = { version = "=0.11.4", default-features=false, features=["no-std-float"], optional=true }
-parse-srcset = { version = "=0.1.1", path = "../../vendor/parse-srcset-0.1.1", default-features = false }
-libm = "0.2"
+parse-srcset = { version = "=0.1.1", path = "../../vendor/parse-srcset-0.1.1", default-features = false, optional = true }
+libm = { version = "0.2", optional = true }
 mime_classifier = { version = "=0.0.1", optional = true }
-mediatype = { version = "=0.23.0", default-features = false }
+mediatype = { version = "=0.23.0", default-features = false, optional = true }
 encoding_rs = { version = "=0.8.42", default-features = false, optional = true }
 # Vectorized byte and substring search (`search`); no_std, no dependencies of its own.
-memchr = { version = "2", default-features = false }
+memchr = { version = "2", default-features = false, optional = true }
 # Vectorized UTF-8 validation (`utf::from_utf8`): SSE4.2/AVX2 by runtime detection, NEON, and wasm
 # simd128 when the build enables it.
-simdutf8 = "0.1.5"
-crc32fast = { version = "1.5", default-features = false }
+simdutf8 = { version = "0.1.5", optional = true }
+crc32fast = { version = "1.5", default-features = false, optional = true }
 bcrypt = { version = "0.17", default-features = false, optional = true }
-unicode-linebreak = { version = "=0.1.5", default-features = false }
-unicode-segmentation = { version = "=1.12.0", default-features = false }
-unicode-bidi = { version = "=0.3.18", default-features = false, features = ["hardcoded-data"] }
-unicode-script = "=0.5.8"
+unicode-linebreak = { version = "=0.1.5", default-features = false, optional = true }
+unicode-segmentation = { version = "=1.12.0", default-features = false, optional = true }
+unicode-bidi = { version = "=0.3.18", default-features = false, features = ["hardcoded-data"], optional = true }
+unicode-script = { version = "=0.5.8", optional = true }
 psl = { version = "=2.1.238", optional = true }
 content-security-policy = { version = "=0.9.0", optional = true }
 serde_json = { version = "=1.0.151", default-features = false, features = ["alloc"], optional = true }

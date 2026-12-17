@@ -2,6 +2,33 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ops::Range;
 
+mod font;
+pub use font::*;
+
+/// Interpolate premultiplied-alpha sRGB for CSS animations and gradient replay.
+pub fn interpolate_color(from: Rgba, to: Rgba, mix: f32) -> Rgba {
+    let mix = f64::from(mix);
+    let alpha = f64::from(from.a) * (1.0 - mix) + f64::from(to.a) * mix;
+    if alpha == 0.0 {
+        return Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        };
+    }
+    let channel = |a: u8, b: u8| {
+        libm::round((f64::from(a) * f64::from(from.a) * (1.0 - mix) + f64::from(b) * f64::from(to.a) * mix) / alpha)
+            as u8
+    };
+    Rgba {
+        r: channel(from.r, to.r),
+        g: channel(from.g, to.g),
+        b: channel(from.b, to.b),
+        a: libm::round(alpha) as u8,
+    }
+}
+
 /// Maximum encoded SVG path data retained by one paint command. The image
 /// backend applies the segment-count limit while parsing this bounded input.
 pub const MAX_SVG_PATH_BYTES: usize = 1024 * 1024;

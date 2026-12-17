@@ -109,8 +109,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// `addr` in the object at `p`, or the same byte of its body where that is elsewhere: the
-    /// pointer to it is behind the object's header, which ends `start` says where (a byte of the
-    /// type), counted from `bias` behind `p`.
+    /// pointer to it is behind the object's header. The u16 at `start` in the
+    /// type gives the size of that header, counted from `bias` behind `p`.
     fn outside_address(&mut self, p: V, addr: V, (ty, flags, mask): (i32, i32, u32), start: i32, bias: i32) -> V {
         let done = self.fb.create_block();
         let out = self.fb.append_block_param(done, PTR);
@@ -121,7 +121,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(set, elsewhere, &[], done, &[addr]);
         self.fb.switch_to_block(elsewhere);
         let mt = self.fb.load(PTR_MEM, p, ty);
-        let mut d = self.fb.load(MemKind::I32U8, mt, start);
+        let mut d = self.fb.load(MemKind::I32U16, mt, start);
         if PTR == Type::I64 {
             d = self.fb.convert(ConvOp::Uext, Type::I64, d);
         }

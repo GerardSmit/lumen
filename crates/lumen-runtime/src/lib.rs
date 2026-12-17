@@ -21,6 +21,7 @@
 //! nothing is armed while the loop is idle. Where there is no reactor backend (wasm32, Windows
 //! for now) the loop blocks on the completion channel instead.
 
+#[cfg(feature = "dom")]
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -38,51 +39,58 @@ use lumen_host::{
     TaskCompletion, TaskDecoder, TaskId, TaskRegistry, ThreadPool, Value,
 };
 
+// Source and snapshot builds register identical extensions. Parsing at startup avoids
+// pulling the precompiler into the build graph for hosts that don't request snapshots.
+#[cfg(feature = "compiler")]
+macro_rules! runtime_glue {
+    ($script:literal) => {
+        lumen_host::Extension {
+            #[cfg(feature = "precompile")]
+            js_init_snapshot: Some(include_bytes!(concat!(env!("OUT_DIR"), "/", $script, ".aot"))),
+            #[cfg(not(feature = "precompile"))]
+            js_init: Some(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/js/", $script, ".js"))),
+            ..lumen_host::Extension::new($script)
+        }
+    };
+}
+
+#[cfg(feature = "node")]
 mod child_realm;
 mod console;
 mod esm;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "dom", feature = "fetch", not(target_arch = "wasm32")))]
 mod stylesheet_loading;
-#[cfg(not(target_arch="wasm32"))]
+#[cfg(all(feature = "dom", feature = "fetch", not(target_arch = "wasm32")))]
 mod object_loading;
 #[cfg(all(feature = "parallel", feature = "compiler", not(target_os = "none")))]
 mod parallel;
+#[cfg(feature = "node")]
 mod process;
+#[cfg(feature = "node")]
 mod process_env;
 pub mod tsconfig;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
 mod worker;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    feature = "text",
+    any(feature = "fetch", all(feature = "web", feature = "compiler")),
+    not(target_arch = "wasm32")
+))]
 mod worker_fonts;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "text", feature = "fetch", not(target_arch = "wasm32")))]
 pub use worker_fonts::FontResourceRequests;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "web", feature = "compiler", target_arch = "wasm32"))]
 #[path = "worker_browser.rs"]
 mod worker;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub use esm::fetch_network_module_resource;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub use esm::{BrowserModuleClient, BrowserModuleFetch, fetch_browser_module_resource, prepare_browser_module_graph, BrowserModuleGraph, BrowserModuleGraphRequest, BrowserModuleGraphResource, fetch_browser_module_graph_resource};
+#[cfg(feature = "fetch")]
 pub use esm::{
     resolve_network_module_request, resolve_browser_module_request, PrefetchedModuleResource, PrefetchedModuleResources,
 };
-
-/// js/error_shim.js, precompiled by build.rs.
-const ERROR_SHIM_AOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/error_shim.aot"));
-
-/// Run a script precompiled by build.rs, in the tree-walker like extension glue (its setup path
-/// runs once, so compiling it would be wasted).
-pub(crate) fn run_aot(
-    engine: &mut Engine,
-    blob: &'static [u8],
-) -> Result<lumen_js::Completion, lumen_js::ParseError> {
-    let tier = engine.tier();
-    engine.set_tier(lumen_host::Tier::Interp);
-    let result = lumen_host::load_glue(engine, blob);
-    engine.set_tier(tier);
-    result
-}
 
 fn install_queue_microtask(ctx: &mut Ctx) {
     let Value::Obj(global) = ctx.global_object() else {
@@ -102,16 +110,21 @@ fn install_queue_microtask(ctx: &mut Ctx) {
     );
 }
 
+#[cfg(feature = "timers")]
 fn install_browser_timers(ctx: &mut Ctx) -> Result<(), Value> {
     lumen_timers::install_browser(ctx, lumen_timers::BrowserHooks {
         capture: |ctx, _, _| Ok(ctx.current_classic_script_context().unwrap_or_else(|| ctx.default_classic_script_context())),
         eligible: |_| true,
         script: |ctx, source, context| ctx.run_classic_script(source, context).map(|_| ()).map_err(lumen_js::embed::abrupt_value),
+        #[cfg(feature = "dom")]
         report: |ctx, error| lumen_html_js::DomRealm::report_browser_exception(ctx, error).is_some(),
+        #[cfg(not(feature = "dom"))]
+        report: |_, _| false,
     }).map_err(|error| error.to_value(ctx))
 }
 
 pub use console::{describe_error, render_value, ConsoleOut};
+pub use esm::is_module_entry;
 pub use lumen_host::{Completion, Ctx, RealmProcess, Spawner};
 
 /// The package's own module type, excluding identically named nested metadata fields.
@@ -193,6 +206,7 @@ use lumen_js::limits::InterruptSubscription;
 
 /// The wake-up that carries a signal for the realm's own `process.on` listeners: its payload is
 /// the signal number.
+#[cfg(feature = "node")]
 const SIGNAL_TASK: TaskId = TaskId::MAX - 1;
 
 /// A completion that carries nothing: it only ends a blocking wait so the embedder re-checks
@@ -220,11 +234,13 @@ impl RuntimeWaker {
 #[derive(Clone)]
 pub struct Terminator {
     handle: InterruptHandle,
+    #[cfg(feature = "node")]
     wake: CompletionTx,
 }
 
 impl Terminator {
     /// Queue `signal` for the realm's loop, which emits it to the program's listeners.
+    #[cfg(feature = "node")]
     pub(crate) fn deliver(&self, signal: i32) {
         let _ = self.wake.send(TaskCompletion {
             task: SIGNAL_TASK,
@@ -247,6 +263,7 @@ impl Terminator {
 
 /// What a worker inherits from an embedded parent realm.
 #[derive(Clone)]
+#[cfg(all(feature = "web", feature = "compiler"))]
 pub(crate) struct WorkerEmbedding {
     exec_path: String,
     pub(crate) cwd: PathBuf,
@@ -256,6 +273,7 @@ pub(crate) struct WorkerEmbedding {
     interrupt: InterruptHandle,
     spawner: Option<Arc<dyn Spawner>>,
     owned_fds: Vec<i32>,
+    #[cfg(feature = "node")]
     tree: Arc<child_realm::RealmTree>,
 }
 
@@ -268,19 +286,30 @@ pub fn import_source_text(s: String) -> String {
     lumen_common::smuggle::utf16_text_owned(s)
 }
 
+fn read_entry(path: &str) -> Result<String, String> {
+    lumen_host::sysfs::read_to_string(path)
+        .map(import_source_text)
+        .map_err(|error| format!("cannot read {path}: {error}"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RootProviders {
-    Node,
+    Standard,
     Browser,
 }
 
 fn browser_extensions() -> Vec<Extension> {
     vec![
+        #[cfg(feature = "timers")]
         lumen_timers::extension(),
         console::extension(),
+        #[cfg(feature = "web")]
         lumen_web::extension(),
+        #[cfg(feature = "streams")]
         lumen_webstreams::extension(),
+        #[cfg(feature = "web")]
         lumen_host::clone_transfer::extension(),
+        #[cfg(feature = "web")]
         lumen_host::ports::extension(),
     ]
 }
@@ -292,14 +321,20 @@ pub struct Runtime {
     completions: mpsc::Receiver<TaskCompletion>,
     /// The error-reporting shims (see `Runtime::new`): `(error) -> suppressed` for the global
     /// `onerror` convention and `(promise, reason) -> suppressed` for `onunhandledrejection`.
+    #[cfg(feature = "compiler")]
     fire_error: Value,
+    #[cfg(feature = "compiler")]
     fire_rejection: Value,
+    #[cfg(feature = "compiler")]
     fire_handled: Value,
     /// Browser embedders collect these and dispatch real Window tasks. Node keeps its fatal
     /// rejection policy unless this is explicitly enabled.
+    #[cfg(feature = "dom")]
     browser_rejections: lumen_html_js::BrowserRejectionPolicy,
+    #[cfg(feature = "dom")]
     browser_stylesheet_documents: Rc<RefCell<Vec<std::rc::Weak<lumen_html_js::DomRealm>>>>,
     /// Worker globals admit rejection notifications as tasks of their own loop.
+    #[cfg(all(feature = "dom", feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
     worker_rejection_tasks: Rc<RefCell<VecDeque<lumen_html_js::BrowserRejectionTask>>>,
     /// A web worker's flag, raised while its loop waits for a message with nothing else to do.
     parked_flag: Option<Arc<AtomicBool>>,
@@ -320,10 +355,13 @@ pub struct Runtime {
     #[cfg(test)]
     pub(crate) loop_wakeups: Arc<AtomicU64>,
     /// Embedded realms only: the child realms this one started (see `child_realm`).
+    #[cfg(feature = "node")]
     child_realms: Option<Arc<child_realm::ChildRealms>>,
     /// A signal's default action stopped the realm (see `deliver_signal`).
+    #[cfg(feature = "node")]
     signal_exit: Option<i32>,
     /// A tick threw and its error was handled: the queue behind it drains before the next callback.
+    #[cfg(feature = "node")]
     tick_recovery: bool,
     /// Wakes the loop when it is blocked on completions.
     wake: CompletionTx,
@@ -351,11 +389,12 @@ pub struct LoopStatus {
     pub halted: bool,
 }
 
+#[cfg(feature = "dom")]
 pub use lumen_html_js::{BrowserRejectionBatch, BrowserRejectionDelivery, BrowserRejectionEvent};
 
 /// Why the entry script did not start cleanly.
 enum StartError {
-    /// The node glue is missing from this engine.
+    /// The entry could not be loaded or parsed.
     NotInstalled(String),
     /// The script threw; the value is the thrown error.
     Thrown(Value),
@@ -367,24 +406,34 @@ impl Drop for Runtime {
         self.deadline.take();
         // Nothing reads a child's output once its launcher is going away: wake any child blocked
         // on a full pipe before waiting for it.
+        #[cfg(feature = "node")]
         lumen_node::close_child_pipes(self.engine.ctx());
+        #[cfg(feature = "node")]
         if let Some(children) = &self.child_realms {
             children.shutdown();
         }
+        #[cfg(feature = "napi")]
         lumen_node::shutdown_native_addons(self.engine.ctx());
         self.release_blocked_io();
         self.engine.ctx().set_native_rejection_handled_hook(None);
         // Engine is the first field and performs the last collection when it
         // drops. Release our independent JS roots first: leaving them alive
         // during that collection can preserve cycles after their later drop.
-        self.fire_error = Value::Undefined;
-        self.fire_rejection = Value::Undefined;
-        self.fire_handled = Value::Undefined;
+        #[cfg(feature = "compiler")]
+        {
+            self.fire_error = Value::Undefined;
+            self.fire_rejection = Value::Undefined;
+            self.fire_handled = Value::Undefined;
+        }
         // Release payloads outside the RefCell borrows; native owners captured
         // by host sinks can themselves run teardown while being destroyed.
+        #[cfg(feature = "dom")]
         self.browser_rejections.release(&mut self.engine);
-        let worker_tasks = std::mem::take(&mut *self.worker_rejection_tasks.borrow_mut());
-        drop(worker_tasks);
+        #[cfg(all(feature = "dom", feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
+        {
+            let tasks = std::mem::take(&mut *self.worker_rejection_tasks.borrow_mut());
+            drop(tasks);
+        }
     }
 }
 
@@ -398,6 +447,7 @@ impl Runtime {
     /// exit still runs what the drop would: addon cleanup hooks and closing SQLite databases.
     /// Standard output and error are flushed by `process::exit`.
     pub fn exit(&mut self, code: i32) -> ! {
+        #[cfg(feature = "node")]
         if code == 0 {
             lumen_node::shutdown_native_resources(self.engine.ctx());
         }
@@ -425,50 +475,71 @@ fn loop_wake(tx: &CompletionTx) -> Arc<dyn Fn() + Send + Sync> {
 }
 
 impl Runtime {
-    /// An engine with the runtime globals installed: timers, streaming `console`, minimal
-    /// `process`, `queueMicrotask`.
+    /// Console, queueMicrotask and the host providers selected at compile time.
     pub fn new() -> Runtime {
-        let mut rt = Self::build(None, None, RootProviders::Node);
-        process_env::own_time_zone(rt.engine().ctx());
-        rt
+        Self::new_root(RootProviders::Standard)
+    }
+
+    fn new_root(providers: RootProviders) -> Runtime {
+        let runtime = Self::build(
+            None,
+            #[cfg(feature = "node")]
+            None,
+            providers,
+        );
+        #[cfg(feature = "node")]
+        let runtime = {
+            let mut runtime = runtime;
+            process_env::own_time_zone(runtime.engine().ctx());
+            runtime
+        };
+        runtime
     }
 
     /// Browser globals with the same native async services as child browser realms.
     /// Node/process providers are excluded. Window rejection task admission remains
     /// configured by the browser embedder through its existing document sink API.
     pub fn new_browser() -> Runtime {
-        let mut rt = Self::build(None, None, RootProviders::Browser);
-        process_env::own_time_zone(rt.engine().ctx());
-        rt
+        Self::new_root(RootProviders::Browser)
     }
 
     /// A runtime for a realm inside a host process (see [`Embedding`]). Runs on the calling
     /// thread, which must have a large stack (the CLI uses 256 MiB; the engine recurses natively).
     pub fn new_embedded(embedding: Embedding) -> Runtime {
-        Self::build(Some(embedding), None, RootProviders::Node)
+        Self::build(
+            Some(embedding),
+            #[cfg(feature = "node")]
+            None,
+            RootProviders::Standard,
+        )
     }
 
     /// A child realm's runtime: embedded, and counted in its launcher's realm tree.
+    #[cfg(feature = "node")]
     pub(crate) fn new_child(embedding: Embedding, tree: Arc<child_realm::RealmTree>) -> Runtime {
-        Self::build(Some(embedding), Some(tree), RootProviders::Node)
+        Self::build(Some(embedding), Some(tree), RootProviders::Standard)
     }
 
     /// A worker's runtime: embedded like its parent when the parent is, else process-backed.
+    #[cfg(all(feature = "web", feature = "compiler"))]
     pub(crate) fn new_worker(parent: Option<WorkerEmbedding>) -> Runtime {
-        Self::new_worker_with_providers(parent, RootProviders::Node)
+        Self::new_worker_with_providers(parent, RootProviders::Standard)
     }
 
     /// A web worker's provider profile; the worker launcher selects this only
     /// for a genuine web worker, retaining Node workers' existing construction.
+    #[cfg(all(feature = "web", feature = "compiler"))]
     pub(crate) fn new_browser_worker(parent: Option<WorkerEmbedding>) -> Runtime {
         Self::new_worker_with_providers(parent, RootProviders::Browser)
     }
 
+    #[cfg(all(feature = "web", feature = "compiler"))]
     fn new_worker_with_providers(parent: Option<WorkerEmbedding>, providers: RootProviders) -> Runtime {
         let owned_fds = parent
             .as_ref()
             .map(|p| p.owned_fds.clone())
             .unwrap_or_default();
+        #[cfg(feature = "node")]
         let tree = parent.as_ref().map(|p| Arc::clone(&p.tree));
         let parent_interrupt = parent.as_ref().map(|p| p.interrupt.clone());
         let mut runtime = Self::build(
@@ -483,6 +554,7 @@ impl Runtime {
                 live_object_limit: None,
                 spawner: p.spawner,
             }),
+            #[cfg(feature = "node")]
             tree,
             providers,
         );
@@ -498,6 +570,7 @@ impl Runtime {
 
     fn build(
         embedding: Option<Embedding>,
+        #[cfg(feature = "node")]
         tree: Option<Arc<child_realm::RealmTree>>,
         providers: RootProviders,
     ) -> Runtime {
@@ -532,6 +605,7 @@ impl Runtime {
         // Before install: the extensions' js_init already asks for the cwd.
         let mut embedded_io = None;
         let mut interrupt = None;
+        #[cfg(feature = "node")]
         let mut child_realms = None;
         if let Some(mut e) = embedding {
             // `process.cwd()` never carries Windows' verbatim `\\?\` prefix; JS path code does
@@ -546,16 +620,24 @@ impl Runtime {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "lumen".to_string());
+            #[cfg(feature = "node")]
             let tree = tree.unwrap_or_default();
-            let launcher = Arc::new(child_realm::ChildRealms::new(
-                e.spawner.clone(),
-                e.live_object_limit,
-                Arc::clone(&tree),
-            ));
-            child_realms = Some(Arc::clone(&launcher));
+            #[cfg(feature = "node")]
+            let launcher = {
+                let launcher = Arc::new(child_realm::ChildRealms::new(
+                    e.spawner.clone(),
+                    e.live_object_limit,
+                    Arc::clone(&tree),
+                ));
+                child_realms = Some(Arc::clone(&launcher));
+                launcher
+            };
             engine.ctx().op_state().put(RealmProcess {
                 exec_path: exec_path.clone(),
+                #[cfg(feature = "node")]
                 launcher: Some(launcher),
+                #[cfg(not(feature = "node"))]
+                launcher: None,
                 owned_fds: Vec::new(),
                 signal_handlers: Arc::new(AtomicU64::new(0)),
                 cwd: e.cwd.clone(),
@@ -567,6 +649,7 @@ impl Runtime {
                 spawner: e.spawner.clone(),
             });
             let handle = InterruptHandle::from_flag(Arc::clone(&e.interrupt));
+            #[cfg(all(feature = "web", feature = "compiler"))]
             engine.ctx().op_state().put(WorkerEmbedding {
                 exec_path,
                 cwd: e.cwd,
@@ -576,6 +659,7 @@ impl Runtime {
                 interrupt: handle.clone(),
                 spawner: e.spawner,
                 owned_fds: Vec::new(),
+                #[cfg(feature = "node")]
                 tree,
             });
             interrupt = Some(handle);
@@ -584,26 +668,38 @@ impl Runtime {
         // queueMicrotask, on the engine's job queue. A thrown callback error becomes an
         // unhandled rejection, not a reported exception.
         install_queue_microtask(engine.ctx());
-        if providers == RootProviders::Node {
+        if providers == RootProviders::Standard {
             install(
                 &mut engine,
                 &[
+                    #[cfg(feature = "timers")]
                     lumen_timers::extension(),
                     console::extension(),
+                    #[cfg(feature = "node")]
                     process::extension(),
+                    #[cfg(feature = "node")]
                     process_env::extension(),
+                    #[cfg(feature = "web")]
                     lumen_web::extension(),
+                    #[cfg(all(feature = "streams", not(feature = "node")))]
+                    lumen_webstreams::extension(),
                     // Last: Buffer uses TextEncoder (web), and require() calls process.cwd().
+                    #[cfg(feature = "node")]
                     lumen_node::extension(),
+                    #[cfg(feature = "web")]
                     lumen_host::clone_transfer::extension(),
+                    #[cfg(feature = "web")]
                     lumen_host::ports::extension(),
+                    #[cfg(all(feature = "web", feature = "compiler"))]
                     worker::extension(),
                 ],
             );
         } else {
             install(&mut engine, &browser_extensions());
+            #[cfg(feature = "timers")]
             install_browser_timers(engine.ctx()).unwrap_or_else(|_| panic!("browser timer globals install"));
             // Preserve the existing genuine root Worker/SharedWorker service.
+            #[cfg(all(feature = "web", feature = "compiler"))]
             install(&mut engine, &[worker::extension()]);
         }
         let browser_extensions: Rc<[Extension]> = browser_extensions().into();
@@ -611,15 +707,19 @@ impl Runtime {
             lumen_host::install_realm_in_ctx(ctx, realm, &browser_extensions)?;
             ctx.with_host_realm(realm, |ctx| {
                 install_queue_microtask(ctx);
-                install_browser_timers(ctx).map_err(|_| "browser timer globals installation failed".to_owned())
+                #[cfg(feature = "timers")]
+                install_browser_timers(ctx).map_err(|_| "browser timer globals installation failed".to_owned())?;
+                Ok(())
             }).map_err(|error| error.to_string())?
         });
         lumen_host::register_host_realm_installer(engine.ctx(), browser_installer);
         lumen_host::perf::mark(lumen_host::perf::Milestone::Environment);
+        #[cfg(feature = "node")]
         let data = embedded_io
             .as_ref()
             .map(|(argv, env, _, _)| (argv.as_slice(), env.as_slice()));
-        if providers == RootProviders::Node {
+        #[cfg(feature = "node")]
+        if providers == RootProviders::Standard {
             process::install_data_props(&mut engine, data);
         }
         if let Some((_, _, stdout, stderr)) = embedded_io {
@@ -634,43 +734,54 @@ impl Runtime {
         // `unhandledrejection`'s `event.preventDefault()`); the loop's uncaught/rejection
         // reporting consults them through handles grabbed (and then unglobaled) below. A throw
         // inside a handler never re-enters it — the original error still default-reports.
-        run_aot(&mut engine, ERROR_SHIM_AOT).expect("error-reporting shim loads");
-        let global = engine.global_this();
-        let fire_error = engine
-            .ctx()
-            .get_member(&global, "__lumen_fire_error")
-            .unwrap_or_else(|_| panic!("error-reporting shim installed"));
-        let fire_handled = engine
-            .ctx()
-            .get_member(&global, "__lumen_fire_handled")
-            .unwrap_or(Value::Undefined);
-        engine.track_late_handled_rejections();
-        engine.report_task_errors();
-        let fire_rejection = engine
-            .ctx()
-            .get_member(&global, "__lumen_fire_rejection")
-            .unwrap_or_else(|_| panic!("error-reporting shim installed"));
-        let reflect = engine
-            .ctx()
-            .get_member(&global, "Reflect")
-            .unwrap_or_else(|_| panic!("Reflect installed"));
-        let delete = engine
-            .ctx()
-            .get_member(&reflect, "deleteProperty")
-            .unwrap_or_else(|_| panic!("Reflect.deleteProperty installed"));
-        for name in [
-            "__lumen_fire_error",
-            "__lumen_fire_rejection",
-            "__lumen_fire_handled",
-        ] {
-            engine
-                .call_function(
-                    &delete,
-                    reflect.clone(),
-                    &[global.clone(), Value::str(name)],
-                )
-                .unwrap_or_else(|_| panic!("error shim globals configurable"));
+        #[cfg(feature = "compiler")]
+        let (fire_error, fire_handled, fire_rejection) = {
+            #[cfg(feature = "node")]
+            if providers == RootProviders::Standard {
+                install(&mut engine, &[runtime_glue!("node_error_policy")]);
+            }
+            install(&mut engine, &[runtime_glue!("error_shim")]);
+            let global = engine.global_this();
+            let fire_error = engine
+                .ctx()
+                .get_member(&global, "__lumen_fire_error")
+                .unwrap_or_else(|_| panic!("error-reporting shim installed"));
+            let fire_handled = engine
+                .ctx()
+                .get_member(&global, "__lumen_fire_handled")
+                .unwrap_or(Value::Undefined);
+            let fire_rejection = engine
+                .ctx()
+                .get_member(&global, "__lumen_fire_rejection")
+                .unwrap_or_else(|_| panic!("error-reporting shim installed"));
+            let reflect = engine
+                .ctx()
+                .get_member(&global, "Reflect")
+                .unwrap_or_else(|_| panic!("Reflect installed"));
+            let delete = engine
+                .ctx()
+                .get_member(&reflect, "deleteProperty")
+                .unwrap_or_else(|_| panic!("Reflect.deleteProperty installed"));
+            for name in [
+                "__lumen_fire_error",
+                "__lumen_fire_rejection",
+                "__lumen_fire_handled",
+            ] {
+                engine
+                    .call_function(
+                        &delete,
+                        reflect.clone(),
+                        &[global.clone(), Value::str(name)],
+                    )
+                    .unwrap_or_else(|_| panic!("error shim globals configurable"));
+            }
+            (fire_error, fire_handled, fire_rejection)
+        };
+        #[cfg(feature = "compiler")]
+        if fire_handled.is_callable() {
+            engine.track_late_handled_rejections();
         }
+        engine.report_task_errors();
         if let Some(t0) = boot {
             eprintln!("[startup] runtime built    {:?}", t0.elapsed());
         }
@@ -681,8 +792,9 @@ impl Runtime {
         let interrupt_wake = interrupt
             .as_ref()
             .map(|handle| handle.subscribe(loop_wake(&tx)));
+        #[cfg(feature = "dom")]
         let browser_stylesheet_documents=Rc::new(RefCell::new(Vec::new()));
-        #[cfg(not(target_arch="wasm32"))]
+        #[cfg(all(feature = "dom", feature = "fetch", not(target_arch = "wasm32")))]
         {
             let stylesheet_pool=pool.handle();
             let stylesheet_wake=RuntimeWaker{wake:tx.clone()};
@@ -707,8 +819,11 @@ impl Runtime {
             interrupt_wake,
             #[cfg(test)]
             loop_wakeups: Arc::default(),
+            #[cfg(feature = "node")]
             child_realms,
+            #[cfg(feature = "node")]
             signal_exit: None,
+            #[cfg(feature = "node")]
             tick_recovery: false,
             wake: tx,
             reactor,
@@ -716,11 +831,17 @@ impl Runtime {
             #[cfg(test)]
             loop_turns: Arc::default(),
             completions: rx,
+            #[cfg(feature = "compiler")]
             fire_error,
+            #[cfg(feature = "compiler")]
             fire_rejection,
+            #[cfg(feature = "compiler")]
             fire_handled,
+            #[cfg(feature = "dom")]
             browser_rejections: lumen_html_js::BrowserRejectionPolicy::default(),
+            #[cfg(feature = "dom")]
             browser_stylesheet_documents,
+            #[cfg(all(feature = "dom", feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
             worker_rejection_tasks: Rc::new(RefCell::new(VecDeque::new())),
             parked_flag: None,
             fatal_exit: None,
@@ -758,6 +879,7 @@ impl Runtime {
     /// The timer heap remains shared by the runtime; this removes only entries created while
     /// `realm` was the active timer-global realm and drops their callback values immediately.
     /// It deliberately does not cancel other async tasks or retained JavaScript callbacks.
+    #[cfg(feature = "timers")]
     pub fn cancel_timers_for_realm(&mut self, realm: &lumen_js::embed::RealmHandle) -> usize {
         self.engine
             .ctx()
@@ -781,12 +903,14 @@ impl Runtime {
     /// policy. Notifications are returned by [`Self::take_browser_rejection_events`] after a
     /// normal checkpoint so the embedder can enqueue actual `unhandledrejection` and
     /// `rejectionhandled` events on its user-agent task queue.
+    #[cfg(feature = "dom")]
     pub fn enable_browser_rejection_events(&mut self) {
         self.browser_rejections.enable(&mut self.engine);
     }
 
     /// Register native user-agent task admission for one live browser document.
     /// The sink should retain its document weakly; no Runtime/Engine is captured.
+    #[cfg(feature = "dom")]
     pub fn set_browser_rejection_sink(
         &mut self, owner: &lumen_js::embed::RealmHandle,
         sink: impl Fn(&mut Ctx, Vec<BrowserRejectionEvent>, BrowserRejectionDelivery) -> Vec<Value> + 'static,
@@ -795,10 +919,11 @@ impl Runtime {
     }
 
     /// Register a Window document as the admission target of its creating realm.
+    #[cfg(feature = "dom")]
     pub fn register_browser_rejection_document(
         &mut self, realm: &Rc<lumen_html_js::DomRealm>,
     ) -> Result<(), String> {
-        #[cfg(not(target_arch="wasm32"))]
+        #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
         if !realm.has_stylesheet_resource_loader() {
             let config=self.engine.ctx().op_state().get::<lumen_web::FetchConfig>().cloned().unwrap_or_default();
             realm.set_stylesheet_resource_loader(Rc::new(stylesheet_loading::Provider::new(self.pool.handle(),self.waker(),config)));
@@ -811,6 +936,7 @@ impl Runtime {
     }
 
     /// Admit the document realm's pending rejection notifications as Window tasks.
+    #[cfg(feature = "dom")]
     pub fn queue_browser_rejection_document_events(
         &mut self, realm: &Rc<lumen_html_js::DomRealm>,
     ) -> Result<(), String> {
@@ -818,6 +944,7 @@ impl Runtime {
     }
 
     /// Deliver rejection events to a dedicated or shared worker global as tasks of its own loop.
+    #[cfg(all(feature = "dom", feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
     pub(crate) fn enable_worker_rejection_events(&mut self) {
         let owner = self.engine.ctx().current_host_realm();
         let tasks = self.worker_rejection_tasks.clone();
@@ -827,10 +954,12 @@ impl Runtime {
         });
     }
 
+    #[cfg(all(feature = "dom", feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
     fn take_worker_rejection_tasks(&mut self) -> Vec<lumen_html_js::BrowserRejectionTask> {
         std::mem::take(&mut *self.worker_rejection_tasks.borrow_mut()).into()
     }
 
+    #[cfg(all(feature = "dom", feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
     fn run_worker_rejection_task(&mut self, task: lumen_html_js::BrowserRejectionTask) {
         let delivery = self.browser_rejections.delivery();
         let result: Result<(), lumen_js::embed::OpError> = lumen_html_js::run_rejection_task(self.engine.ctx(), &delivery, task, |ctx, kind, promise, reason| {
@@ -845,17 +974,20 @@ impl Runtime {
     }
 
     /// Clone the shared delivery handle for tasks that execute after this runtime borrow ends.
+    #[cfg(feature = "dom")]
     pub fn browser_rejection_delivery(&self) -> BrowserRejectionDelivery {
         self.browser_rejections.delivery()
     }
 
     /// Take browser rejection notifications accumulated at the latest checkpoints.
+    #[cfg(feature = "dom")]
     pub fn take_browser_rejection_events(&mut self) -> Vec<BrowserRejectionEvent> {
         self.browser_rejections.take_events()
     }
 
     /// Take only notifications belonging to one document realm, leaving other realms' events
     /// queued for their own host task pumps.
+    #[cfg(feature = "dom")]
     pub fn take_browser_rejection_events_for_realm(
         &mut self,
         realm: &lumen_js::embed::RealmHandle,
@@ -865,6 +997,7 @@ impl Runtime {
 
     /// Cancel pending rejection notifications and tracking for a document realm being retired.
     /// A weak global marker also suppresses promises that reject after this call.
+    #[cfg(feature = "dom")]
     pub fn cancel_browser_rejection_events_for_realm(
         &mut self,
         realm: &lumen_js::embed::RealmHandle,
@@ -893,7 +1026,7 @@ impl Runtime {
     /// Evaluate a browser-prepared module graph. The graph cache is consulted by the ordinary ESM
     /// resolver, which still applies redirects, same-origin, MIME, and import-attribute rules.
     /// Entries absent from the snapshot use this runtime's normal configured native loader.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub fn eval_module_pending_with_prefetched_resources(
         &mut self,
         source: &str,
@@ -908,7 +1041,7 @@ impl Runtime {
 
     /// Variant of [`Self::eval_module_pending_with_prefetched_resources`] for inline HTML modules
     /// whose import-resolution base differs from their observable module URL.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub fn eval_module_pending_with_prefetched_resources_and_base(
         &mut self,
         source: &str,
@@ -920,7 +1053,7 @@ impl Runtime {
         self.eval_module_pending_with_prefetched_resources_and_context(source, record_key, module_url, resolution_url, prefetched, None)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub fn eval_module_pending_with_prefetched_resources_and_context(
         &mut self,
         source: &str,
@@ -954,7 +1087,7 @@ impl Runtime {
         result
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub fn install_browser_module_loader(
         &mut self, client: BrowserModuleClient, prefetched: PrefetchedModuleResources,
         violations: std::sync::Arc<std::sync::Mutex<Vec<lumen_common::csp::Violation>>>,
@@ -962,13 +1095,13 @@ impl Runtime {
         let loader = self.prepare_browser_module_loader(client, prefetched, violations);
         self.engine.set_module_fetch_loader(move |request|loader(request));
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub fn prepare_browser_module_loader(&mut self, client: BrowserModuleClient, prefetched: PrefetchedModuleResources,
         violations: std::sync::Arc<std::sync::Mutex<Vec<lumen_common::csp::Violation>>>)
         -> std::rc::Rc<dyn Fn(lumen_js::ModuleFetchRequest) -> Option<lumen_js::ModuleFetchResult>> {
         self.prepare_browser_module_loader_with_client(move ||Some(client.clone()), prefetched, violations)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub fn prepare_browser_module_loader_with_client(&mut self, client: impl Fn() -> Option<BrowserModuleClient> + 'static,
         prefetched: PrefetchedModuleResources, violations: std::sync::Arc<std::sync::Mutex<Vec<lumen_common::csp::Violation>>>)
         -> std::rc::Rc<dyn Fn(lumen_js::ModuleFetchRequest) -> Option<lumen_js::ModuleFetchResult>> {
@@ -984,7 +1117,7 @@ impl Runtime {
     /// Dispatch only resource I/O and ECMAScript request parsing. Deliver the plain completion
     /// through the embedder's existing task transport, then call BrowserModuleGraph::complete
     /// on its settings thread before dispatching children. Workers never wait on engine tasks.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub fn dispatch_browser_module_graph_resource(&self,request:BrowserModuleGraphRequest,
         config:lumen_web::FetchConfig,resources:PrefetchedModuleResources,
         complete:impl FnOnce(BrowserModuleGraphResource,Vec<lumen_common::csp::Violation>)+Send+'static) {
@@ -1003,14 +1136,46 @@ impl Runtime {
 
     /// Node's `--trace-atomics-wait`: every `Atomics.wait` of this realm and of the workers it
     /// spawns reports its progress on stderr.
+    #[cfg(feature = "node")]
     pub fn trace_atomics_wait(&mut self) {
         TRACE_ATOMICS_WAIT.store(true, std::sync::atomic::Ordering::SeqCst);
         install_atomics_wait_trace(&mut self.engine, 0);
     }
 
-    /// Run `path` as a CommonJS program entry (`require.main === module`, with `__dirname`/
-    /// `__filename`/`require` in scope), then loop to quiescence. `Err` is the rendered
-    /// uncaught error. This is what the CLI uses for `lumen-cli file.js`.
+    /// Run a file using the host's entry policy. A plain JS host reads it once
+    /// and resolves ambiguous .js and .ts files before executing any statements.
+    /// Node also supports package entry points and extensionless require targets.
+    pub fn run_file(&mut self, path: &str) -> Result<(), String> {
+        let file = std::path::Path::new(path);
+        #[cfg(feature = "node")]
+        {
+            use lumen_host::sysfs::PathExt as _;
+            if file.fs_is_file() && esm::file_is_esm(file) {
+                self.run_module(path)
+            } else {
+                self.run_main(path)
+            }
+        }
+        #[cfg(not(feature = "node"))]
+        {
+            let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
+            let source = read_entry(path)?;
+            if is_module_entry(file, Some(&source)) {
+                return self.run_module_file(path, &source);
+            }
+            #[cfg(feature = "compiler")]
+            let source = if lumen_js::typescript::is_ts_path(path) {
+                lumen_js::typescript::strip_types(&source).map_err(|error| error.to_string())?
+            } else {
+                source
+            };
+            self.run_main_from(path, Some(&source))
+        }
+    }
+
+    /// Run a file to quiescence. Node hosts use the CommonJS entry environment.
+    /// Other hosts evaluate a plain script with dynamic imports relative to the file.
+    /// Use [`Self::run_module`] for an ES module entry point.
     pub fn run_main(&mut self, path: &str) -> Result<(), String> {
         let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
         self.run_main_from(path, None)
@@ -1044,7 +1209,7 @@ impl Runtime {
         std::rc::Rc<esm::LoaderCache>,
     ) {
         let builtins = self.builtin_modules();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
         {
             let fetch_config = self
                 .engine
@@ -1055,7 +1220,7 @@ impl Runtime {
                 .unwrap_or_default();
             esm::make_cached_loader_with_fetch_config(builtins, fetch_config)
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(not(feature = "fetch"), target_arch = "wasm32"))]
         {
             esm::make_cached_loader(builtins)
         }
@@ -1089,6 +1254,7 @@ impl Runtime {
         }
     }
 
+    #[cfg(feature = "node")]
     fn start_main_raw(&mut self, path: &str, source: Option<&str>) -> Result<(), StartError> {
         self.install_module_loader(path, source.is_some());
         let global = self.engine.global_this();
@@ -1113,19 +1279,36 @@ impl Runtime {
         result.map(|_| ()).map_err(StartError::Thrown)
     }
 
+    #[cfg(not(feature = "node"))]
+    fn start_main_raw(&mut self, path: &str, source: Option<&str>) -> Result<(), StartError> {
+        self.install_module_loader(path, source.is_some());
+        let file;
+        let source = if let Some(source) = source {
+            source
+        } else {
+            file = read_entry(path).map_err(StartError::NotInstalled)?;
+            &file
+        };
+        let result = self.engine.eval_value(source)
+            .map_err(|error| StartError::NotInstalled(format!("SyntaxError: {}", error.message)))?;
+        self.checkpoint();
+        result.map(|_| ()).map_err(StartError::Thrown)
+    }
+
     /// Run `path` as an ES module: its `import` graph resolves against disk + `node_modules`
     /// (and the `node:` builtins), then the loop runs to quiescence so top-level `await`,
     /// timers, and I/O settle. `Err` is the rendered uncaught error.
     pub fn run_module(&mut self, path: &str) -> Result<(), String> {
         let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
-        let source = lumen_host::sysfs::read_to_string(path)
-            .map_err(|e| format!("cannot read {path}: {e}"))?;
-        let source = import_source_text(source);
+        self.run_module_file(path, &read_entry(path)?)
+    }
+
+    fn run_module_file(&mut self, path: &str, source: &str) -> Result<(), String> {
         let key = lumen_host::canonicalize(path)
             .unwrap_or_else(|_| std::path::PathBuf::from(path))
             .to_string_lossy()
             .into_owned();
-        self.run_module_text(&source, &key)
+        self.run_module_text(source, &key)
     }
 
     /// Run `source` as an ES module identified by `key` (relative imports resolve against it),
@@ -1280,20 +1463,23 @@ impl Runtime {
                     progressed = true;
                     self.fire(&cb, &args);
                 }
+                #[cfg(all(feature = "dom", feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
                 for task in self.take_worker_rejection_tasks() {
                     progressed = true;
                     self.run_worker_rejection_task(task);
                 }
-                let now = Instant::now();
-                while let Some(firing) = self.take_next_due_timer(now) {
-                    progressed = true;
-                    self.fire_timer_ticket(firing);
+                #[cfg(feature = "timers")]
+                {
+                    progressed |= self.fire_due_timers();
                 }
                 while let Ok(done) = self.completions.try_recv() {
                     progressed = true;
                     self.dispatch(done);
                 }
-                progressed |= self.drain_browser_tasks();
+                #[cfg(feature = "dom")]
+                {
+                    progressed |= self.drain_browser_tasks();
+                }
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
@@ -1337,9 +1523,10 @@ impl Runtime {
     /// `esm_exports.js` (the loader can't enumerate a builtin's exports from Rust, and reading
     /// them from the engine would load the builtins). The loader builds a builtin's ESM source
     /// from its list on first import.
+    #[cfg(feature = "node")]
     fn builtin_modules(&mut self) -> esm::BuiltinModules {
         if self.root_providers == RootProviders::Browser {
-            return esm::BuiltinModules(std::collections::HashMap::new());
+            return esm::BuiltinModules::default();
         }
         let global = self.engine.global_this();
         let ctx = self.engine.ctx();
@@ -1357,7 +1544,12 @@ impl Runtime {
                 .unwrap_or("");
             map.insert(format!("node:{name}"), exports);
         }
-        esm::BuiltinModules(map)
+        esm::BuiltinModules { names: map }
+    }
+
+    #[cfg(not(feature = "node"))]
+    fn builtin_modules(&mut self) -> esm::BuiltinModules {
+        esm::BuiltinModules::default()
     }
 
     /// Evaluate a script, then run the event loop until quiescent — timers fired, spawned
@@ -1435,6 +1627,7 @@ impl Runtime {
 
     /// Apply native document focus fixup at an embedder-supplied rendering
     /// opportunity, before animation callbacks observe the rendered state.
+    #[cfg(feature = "dom")]
     pub fn update_html_rendering(
         &mut self,
         document: &Rc<lumen_html_js::DomRealm>,
@@ -1464,17 +1657,16 @@ impl Runtime {
                 progressed = true;
                 self.fire(&cb, &args);
             }
-            let now = Instant::now();
-            while let Some(firing) = self.take_next_due_timer(now) {
-                if self.halted() {
-                    break;
-                }
-                progressed = true;
-                self.fire_timer_ticket(firing);
+            #[cfg(feature = "timers")]
+            {
+                progressed |= self.fire_due_timers();
             }
             self.reactor.poll();
             progressed |= self.drain_completions() > 0;
-            progressed |= self.drain_browser_tasks();
+            #[cfg(feature = "dom")]
+            {
+                progressed |= self.drain_browser_tasks();
+            }
             if self.halted() || !(progressed || self.ticks_pending()) {
                 break;
             }
@@ -1517,10 +1709,12 @@ impl Runtime {
     /// Stop the realm's workers and close its sockets and listeners, so the threads blocked on
     /// them end instead of waiting for a peer that may never act.
     fn release_blocked_io(&mut self) {
-        let ctx = self.engine.ctx();
-        worker::terminate_all(ctx);
-        lumen_node::close_native_io(ctx);
-        lumen_web::close_servers(ctx);
+        #[cfg(all(feature = "web", feature = "compiler"))]
+        worker::terminate_all(self.engine.ctx());
+        #[cfg(feature = "node")]
+        lumen_node::close_native_io(self.engine.ctx());
+        #[cfg(feature = "fetch")]
+        lumen_web::close_servers(self.engine.ctx());
     }
 
     fn run_loop(&mut self) {
@@ -1538,22 +1732,22 @@ impl Runtime {
                     progressed = true;
                     self.fire(&cb, &args);
                 }
+                #[cfg(feature = "node")]
                 if self.tick_recovery && !self.halted() {
                     self.tick_recovery = false;
                     progressed = true;
                     self.checkpoint();
                     self.report_unhandled_rejections();
                 }
-                let now = Instant::now();
-                while let Some(firing) = self.take_next_due_timer(now) {
-                    if self.halted() {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_timer_ticket(firing);
+                #[cfg(feature = "timers")]
+                {
+                    progressed |= self.fire_due_timers();
                 }
                 progressed |= self.drain_completions() > 0;
-                progressed |= self.drain_browser_tasks();
+                #[cfg(feature = "dom")]
+                {
+                    progressed |= self.drain_browser_tasks();
+                }
                 if !progressed || self.halted() {
                     break;
                 }
@@ -1723,6 +1917,7 @@ impl Runtime {
     /// Set `process.argv` to `[argv0, ...script_argv]` and `process.execArgv` to the runtime
     /// flags, the way Node splits its command line. The runtime's default is the raw process
     /// arguments, which is right for an embedder but not for a CLI that takes flags.
+    #[cfg(feature = "node")]
     pub fn set_process_args(&mut self, argv0: &str, exec_argv: &[String], script_argv: &[String]) {
         let global = self.engine.global_this();
         let ctx = self.engine.ctx();
@@ -1747,6 +1942,7 @@ impl Runtime {
 
     /// Hand the parsed command-line options (a JSON object keyed by canonical option name) to the
     /// JS side, which answers `getOptionValue` from them.
+    #[cfg(feature = "node")]
     pub fn set_cli_options(&mut self, json: &str) {
         let global = self.engine.global_this();
         if let Ok(function) = self
@@ -1791,9 +1987,15 @@ impl Runtime {
             });
     }
 
+    /// A host without process hooks exits with its uncaught error status.
+    #[cfg(not(feature = "node"))]
+    pub fn finish_process(&mut self) -> i32 {
+        self.fatal_exit.unwrap_or(0)
+    }
     /// Node's end-of-program protocol, for a CLI that has run the loop to quiescence: emit
     /// `process` `'beforeExit'` (and keep running while a listener schedules more work), then
     /// `'exit'`, and return the code the process should exit with — `process.exitCode`, or 0.
+    #[cfg(feature = "node")]
     pub fn finish_process(&mut self) -> i32 {
         let global = self.engine.global_this();
         let Ok(process) = self.engine.ctx().get_member(&global, "process") else {
@@ -1885,6 +2087,7 @@ impl Runtime {
         code(self)
     }
 
+    #[cfg(feature = "dom")]
     fn drain_browser_tasks(&mut self) -> bool {
         let resources_progressed=self.drain_browser_stylesheets();
         if self.root_providers != RootProviders::Browser
@@ -1900,6 +2103,7 @@ impl Runtime {
         true
     }
 
+    #[cfg(feature = "dom")]
     fn drain_browser_stylesheets(&mut self)->bool {
         self.browser_stylesheet_documents.borrow_mut().retain(|entry|entry.strong_count()!=0);
         let mut progressed=false;
@@ -1929,6 +2133,7 @@ impl Runtime {
         progressed
     }
 
+    #[cfg(feature = "node")]
     fn ticks_pending(&mut self) -> bool {
         self.engine
             .ctx()
@@ -1937,6 +2142,10 @@ impl Runtime {
             .is_some_and(|q| !q.queue.is_empty())
     }
 
+    #[cfg(not(feature = "node"))]
+    fn ticks_pending(&mut self) -> bool {
+        false
+    }
     fn idle(&mut self) -> bool {
         self.idle_with(false)
     }
@@ -1944,19 +2153,31 @@ impl Runtime {
     /// Nothing but a due-later timer can make progress: no queued work, loads, workers or live
     /// connections. Sources that cannot be inspected count as busy.
     pub fn quiescent(&mut self) -> bool {
-        self.idle_inner(true, true)
-            && worker::all_parked(self.engine.ctx())
-            && !lumen_web::connections_live(self.engine.ctx())
+        self.idle_except_mailboxes(true)
     }
 
     /// The worker loop is about to wait for a message and nothing it owns can make progress
     /// without one.
     fn parkable(&mut self) -> bool {
-        self.idle_inner(false, true)
-            && worker::all_parked(self.engine.ctx())
-            && !lumen_web::connections_live(self.engine.ctx())
+        self.idle_except_mailboxes(false)
     }
 
+    fn idle_except_mailboxes(&mut self, ignore_timers: bool) -> bool {
+        if !self.idle_inner(ignore_timers, true) {
+            return false;
+        }
+        #[cfg(all(feature = "web", feature = "compiler"))]
+        if !worker::all_parked(self.engine.ctx()) {
+            return false;
+        }
+        #[cfg(feature = "fetch")]
+        if lumen_web::connections_live(self.engine.ctx()) {
+            return false;
+        }
+        true
+    }
+
+    #[cfg(all(feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
     pub(crate) fn set_parked_flag(&mut self, flag: Arc<AtomicBool>) {
         self.parked_flag = Some(flag);
     }
@@ -1969,26 +2190,32 @@ impl Runtime {
     /// life of a worker but only wake when another agent sends a message.
     fn idle_inner(&mut self, ignore_timers: bool, mailbox_waits: bool) -> bool {
         // Stylesheet and object completions finish as HTML tasks, which only a browser loop runs.
+        #[cfg(feature = "dom")]
         if self.root_providers == RootProviders::Browser
             && self.browser_stylesheet_documents.borrow().iter().any(|entry|entry.upgrade().is_some_and(|document|!document.is_document_destroyed() && (document.stylesheet_resources_pending() || document.object_resources_pending()))) {return false}
+        #[cfg(feature = "dom")]
         if self.root_providers == RootProviders::Browser
             && lumen_html_js::scheduling::task_pending(self.engine.ctx())
         {
             return false;
         }
-        if self.engine.has_pending_jobs() {
+        #[cfg(all(feature = "dom", feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
+        if !self.worker_rejection_tasks.borrow().is_empty() {
+            return false;
+        }
+        if self.engine.has_pending_jobs() || self.ticks_pending() {
             return false;
         }
         let state = self.engine.ctx().op_state();
         let callbacks_queued = state
             .get::<CallbackQueue>()
-            .is_some_and(|q| !q.queue.is_empty())
-            || state
-                .get::<process::TickQueue>()
-                .is_some_and(|q| !q.queue.is_empty());
+            .is_some_and(|q| !q.queue.is_empty());
+        #[cfg(feature = "timers")]
         let timers_pending = state
             .get::<lumen_timers::Timers>()
             .is_some_and(|t| t.has_pending());
+        #[cfg(not(feature = "timers"))]
+        let timers_pending = false;
         let tasks_pending = state.get::<TaskRegistry>().is_some_and(|r| {
             if mailbox_waits {
                 r.has_oneshot_ref_pending()
@@ -1999,7 +2226,6 @@ impl Runtime {
         !callbacks_queued
             && (ignore_timers || !timers_pending)
             && !tasks_pending
-            && self.worker_rejection_tasks.borrow().is_empty()
     }
 
     fn take_queued_callbacks(&mut self) -> VecDeque<(Value, Vec<Value>)> {
@@ -2009,9 +2235,23 @@ impl Runtime {
         }
     }
 
+    #[cfg(feature = "timers")]
+    fn fire_due_timers(&mut self) -> bool {
+        let now = Instant::now();
+        let mut progressed = false;
+        while !self.halted() {
+            let Some(firing) = self.take_next_due_timer(now) else {
+                break;
+            };
+            progressed = true;
+            self.fire_timer_ticket(firing);
+        }
+        progressed
+    }
     /// One due timer at a time (see `Timers::take_next_due`): each callback runs before the next
     /// is taken, so it can clear or refresh a timer due in the same turn. `now` is fixed for the
     /// turn, so an interval cannot keep itself due forever.
+    #[cfg(feature = "timers")]
     fn take_next_due_timer(
         &mut self,
         now: Instant,
@@ -2022,6 +2262,7 @@ impl Runtime {
             .take_next_firing(now)
     }
 
+    #[cfg(feature = "timers")]
     fn next_timer_deadline(&mut self) -> Option<Instant> {
         self.engine
             .ctx()
@@ -2029,9 +2270,15 @@ impl Runtime {
             .next_deadline()
     }
 
+    #[cfg(not(feature = "timers"))]
+    fn next_timer_deadline(&mut self) -> Option<Instant> {
+        None
+    }
+
     /// Settle one completed task: decode the payload, then run the success callback — or the
     /// failure one (a promise's reject) when the decoder says the work failed.
     fn dispatch(&mut self, done: TaskCompletion) {
+        #[cfg(feature = "node")]
         if done.task == SIGNAL_TASK {
             if let Ok(signal) = done.result.downcast::<i32>() {
                 self.deliver_signal(*signal);
@@ -2061,6 +2308,7 @@ impl Runtime {
 
     /// Emit `signal` to the program's `process.on` listeners; with none (the program dropped
     /// them since the sender looked), the signal takes its default action.
+    #[cfg(feature = "node")]
     fn deliver_signal(&mut self, signal: i32) {
         let global = self.engine.global_this();
         let deliver = self
@@ -2091,11 +2339,13 @@ impl Runtime {
     }
 
     /// The signal that stopped this realm by its default action, if one did.
+    #[cfg(feature = "node")]
     pub(crate) fn signal_exit(&self) -> Option<i32> {
         self.signal_exit
     }
 
     /// The live signal-listener mask (see [`RealmProcess::signal_handlers`]).
+    #[cfg(feature = "node")]
     pub(crate) fn signal_handlers(&mut self) -> Option<Arc<AtomicU64>> {
         self.engine
             .ctx()
@@ -2108,6 +2358,10 @@ impl Runtime {
     /// ticks queued by ticks), then the promise microtasks, and repeat until both are empty.
     fn checkpoint(&mut self) {
         loop {
+            if self.halted() {
+                return;
+            }
+            #[cfg(feature = "node")]
             loop {
                 if self.halted() {
                     return;
@@ -2134,13 +2388,8 @@ impl Runtime {
                 }
             }
             self.run_microtasks();
-            let more = self
-                .engine
-                .ctx()
-                .op_state()
-                .get::<process::TickQueue>()
-                .is_some_and(|q| !q.queue.is_empty());
-            if !more {
+            if !self.ticks_pending() {
+                #[cfg(feature = "dom")]
                 lumen_host::indexed_db::end_task(self.engine.ctx());
                 return;
             }
@@ -2176,6 +2425,7 @@ impl Runtime {
 
     /// Fire a timer with the registering realm's global-this value. The callback's lexical
     /// realm is still selected by the engine from the callback object itself.
+    #[cfg(feature = "timers")]
     fn fire_timer(&mut self, callback: &Value, args: &[Value], owner: &lumen_js::embed::RealmHandle) {
         let this = self
             .engine
@@ -2185,6 +2435,7 @@ impl Runtime {
         self.fire_with_this(callback, this, args);
     }
 
+    #[cfg(feature = "timers")]
     fn fire_timer_ticket(&mut self, firing: lumen_timers::TimerFiring) {
         if !firing.is_browser() {
             self.fire_timer(&firing.callback, &firing.args, &firing.owner);
@@ -2198,6 +2449,7 @@ impl Runtime {
     }
 
     fn fire_with_this(&mut self, callback: &Value, this: Value, args: &[Value]) {
+        #[cfg(feature = "node")]
         if std::mem::take(&mut self.tick_recovery) {
             self.checkpoint();
         }
@@ -2220,6 +2472,7 @@ impl Runtime {
     /// through ErrorEvent and continue after default console reporting. Other
     /// globals preserve the existing process/worker fatal-error policy.
     fn report_uncaught(&mut self, error: &Value) {
+        #[cfg(feature = "dom")]
         if self.root_providers==RootProviders::Browser
             && lumen_html_js::DomRealm::report_browser_exception(self.engine.ctx(),error.clone()).is_some() {
             return;
@@ -2228,6 +2481,9 @@ impl Runtime {
     }
 
     fn report_uncaught_in_realm(&mut self,error:&Value,owner:&lumen_js::embed::RealmHandle) {
+        #[cfg(not(feature = "dom"))]
+        let _ = owner;
+        #[cfg(feature = "dom")]
         if self.root_providers==RootProviders::Browser {
             let reported=self.engine.ctx().with_host_realm(owner,|ctx|
                 lumen_html_js::DomRealm::report_browser_exception(ctx,error.clone()));
@@ -2241,11 +2497,13 @@ impl Runtime {
         if self.interrupted() {
             return;
         }
+        #[cfg(feature = "compiler")]
         let fire = self.fire_error.clone();
         // The hook answers `true` (handled), `false` (fatal), or the exit code of a fatal error
         // it could not hand to the process (Node's 6: `process._fatalException` is not a
         // function). A throw out of the handlers is itself fatal with Node's code 7, and that
         // error is the one reported.
+        #[cfg(feature = "compiler")]
         let (code, thrown) = match self.engine.call_function(
             &fire,
             Value::Undefined,
@@ -2255,6 +2513,11 @@ impl Runtime {
             Ok(Value::Num(n)) => (n as i32, None),
             Ok(_) => (1, None),
             Err(e) => (7, Some(e)),
+        };
+        #[cfg(not(feature = "compiler"))]
+        let (code, thrown) = {
+            let _ = origin;
+            (1, None::<Value>)
         };
         if self.interrupted() {
             return;
@@ -2298,6 +2561,7 @@ impl Runtime {
             None => {
                 let global = self.engine.global_this();
                 // A Node runtime reports a fatal error as Node does (its own text, no prefix).
+                #[cfg(feature = "node")]
                 if let Ok(report) = self.engine.ctx().get_member(&global, "__lumenFatalReport") {
                     if report.as_obj().is_some() {
                         if let Ok(Value::Str(s)) =
@@ -2343,6 +2607,7 @@ impl Runtime {
     /// otherwise it is raised as an uncaught exception — which an `'uncaughtException'` listener
     /// may still catch, and which is fatal if nothing does.
     fn report_unhandled_rejections(&mut self) {
+        #[cfg(feature = "dom")]
         if self.browser_rejections.is_enabled() {
             for error in self.browser_rejections.checkpoint(&mut self.engine) {
                 self.report_uncaught(&error);
@@ -2350,8 +2615,10 @@ impl Runtime {
             return;
         }
         // Rejections reported earlier that have a handler now (Node's 'rejectionHandled').
+        #[cfg(feature = "compiler")]
         let handled = self.engine.take_late_handled_rejections();
-        if !handled.is_empty() {
+        #[cfg(feature = "compiler")]
+        if self.fire_handled.is_callable() && !handled.is_empty() {
             let fire = self.fire_handled.clone();
             for promise in handled {
                 if self.halted() {
@@ -2369,9 +2636,11 @@ impl Runtime {
             if self.halted() {
                 return;
             }
+            #[cfg(feature = "compiler")]
             let fire = self.fire_rejection.clone();
             // The policy returns true when it dealt with the rejection, or `[error]` to raise
             // `error` (the reason, or Node's UnhandledPromiseRejection for a non-error).
+            #[cfg(feature = "compiler")]
             let raised =
                 match self
                     .engine
@@ -2388,6 +2657,11 @@ impl Runtime {
                     }
                     _ => reason,
                 };
+            #[cfg(not(feature = "compiler"))]
+            let raised = {
+                let _ = promise;
+                reason
+            };
             self.report_fatal(&raised, "Uncaught (in promise)", "unhandledRejection");
         }
     }
@@ -2410,6 +2684,7 @@ impl Runtime {
 
     /// A worker realm's `terminate()` flag: the engine polls it at every call and loop turn, and
     /// the loop treats it like an embedder's interrupt (a terminated realm reports nothing).
+    #[cfg(all(feature = "web", feature = "compiler", not(target_arch = "wasm32")))]
     pub(crate) fn set_worker_interrupt(&mut self, flag: Arc<AtomicBool>) {
         self.engine.set_interrupt(Arc::clone(&flag));
         self.share_interrupt(InterruptHandle::from_flag(flag));
@@ -2450,6 +2725,7 @@ impl Runtime {
     /// Run `f` so that SIGINT stops the JS it runs (as `vm`'s `breakOnSigint` does) instead of
     /// killing the process; the flag says whether it was the signal that stopped it. The realm
     /// stays usable afterwards.
+    #[cfg(feature = "node")]
     pub fn with_sigint_break<R>(&mut self, f: impl FnOnce(&mut Runtime) -> R) -> (R, bool) {
         let raised = self.engine.ctx().script_timeout_flag();
         let guard = lumen_node::SigintBreak::new(Arc::clone(&raised));
@@ -2471,19 +2747,16 @@ impl Runtime {
     pub fn terminator(&self) -> Option<Terminator> {
         Some(Terminator {
             handle: self.interrupt.clone()?,
+            #[cfg(feature = "node")]
             wake: self.wake.clone(),
         })
     }
 
-    /// Run an embedded realm's entry script to the end: `.mjs` as an ES module, anything else as
-    /// the CommonJS main module (the Node programs this hosts are `.cjs`). Returns how it ended.
+    /// Run the embedded entry with the same file policy as the CLI.
     pub fn run_embedded_main(&mut self, path: &str) -> RealmExit {
+        #[cfg(feature = "node")]
         self.prepare_main();
-        let result = if path.ends_with(".mjs") {
-            self.run_module(path)
-        } else {
-            self.run_main(path)
-        };
+        let result = self.run_file(path);
         self.finish_embedded(result)
     }
 
@@ -2491,6 +2764,7 @@ impl Runtime {
     /// compiled into its binary, say). `path` is the program's `__filename`; nothing is read
     /// from it, and it need not exist.
     pub fn run_embedded_source(&mut self, path: &str, source: &str) -> RealmExit {
+        #[cfg(feature = "node")]
         self.prepare_main();
         let result = self.run_main_from(path, Some(source));
         self.finish_embedded(result)
@@ -2498,6 +2772,7 @@ impl Runtime {
 
     /// Node's prepareMainThreadExecution, as the CLI runs it: opens the IPC channel a parent
     /// passed in `NODE_CHANNEL_FD` and sets up a cluster worker.
+    #[cfg(feature = "node")]
     fn prepare_main(&mut self) {
         let global = self.engine.global_this();
         if let Ok(function) = self.engine.ctx().get_member(&global, "__lumenPrepareMain") {
@@ -2537,9 +2812,9 @@ impl Runtime {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node", feature = "crypto-rustcrypto"))]
 mod crypto_asym_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "full-host", feature = "bun", feature = "typed"))]
 mod tests;
 
 /// `LUMEN_STARTUP_TIMING` report: wall time since `t0`, plus the module-load counters.
@@ -2552,11 +2827,13 @@ fn report_load_stats(what: &str, t0: Instant) {
     );
 }
 
+#[cfg(feature = "node")]
 static TRACE_ATOMICS_WAIT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Print each `Atomics.wait` step of `engine` the way Node's `--trace-atomics-wait` does; the
 /// thread id is Node's (0 for the main thread, a worker's `threadId` otherwise).
+#[cfg(feature = "node")]
 pub(crate) fn install_atomics_wait_trace(engine: &mut Engine, thread_id: u64) {
     use lumen_js::AtomicsWaitPhase::*;
     engine.set_atomics_wait_hook(Some(Box::new(move |event| {
@@ -2581,10 +2858,7 @@ pub(crate) fn install_atomics_wait_trace(engine: &mut Engine, thread_id: u64) {
     })));
 }
 
+#[cfg(all(feature = "node", not(target_arch = "wasm32")))]
 pub(crate) fn atomics_wait_trace_enabled() -> bool {
     TRACE_ATOMICS_WAIT.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-fn js_source_string(s: &str) -> String {
-    lumen_common::json::quote(s, &lumen_common::json::Quote::JS_SOURCE)
 }

@@ -8,11 +8,15 @@ Start with the [top-level README](../README.md).
 - [architecture.md](architecture.md): crate map, what is shared and what is per language, how a
   value, string, table and call flow through the core, how a language is added.
 - [Shared IR optimization](ir-optimizer.md) covers optimization levels, pass statistics and memory contracts.
+- [AOT code and data sharing](aot-deduplication.md) covers deduplication, identity guarantees, size measurements and rollout gates.
 - [Comparing JavaScript execution modes](js-benchmark.md) covers interpreter and native image measurements against QuickJS-ng.
 - [lumen-vm.md](lumen-vm.md): the shared VM core in full (heap, collector, values, strings,
   tables, exec, bytecode, JIT, performance gate).
 - [Console garbage collection](console-gc.md) covers small heaps, native LLVM roots,
   allocation limits and the CPU tests for consoles and handhelds.
+- [Portable runtime proposal](portable-runtime.md) describes running whole games on all
+  consoles through LLVM, the gaps in that path, managed AOT, optional bytecode, hot reload,
+  memory budgets and the implementation plan.
 - [roadmap.md](roadmap.md): what is next, by language.
 
 ## Guides
@@ -52,6 +56,8 @@ JIT, [lumen-vm.md](lumen-vm.md)); read them as design background.
 ## Runtime and host APIs
 
 - [scheduler.md](scheduler.md): `lumen_os::sched` and the I/O reactor.
+- [parallelism.md](parallelism.md): proposed cross-language scheduling, JavaScript threads,
+  Web Workers and nonblocking browser interop with JSPI.
 - [browser-runtime.md](browser-runtime.md): the runtime in a browser Worker.
 - Native pieces in `lumen-host` / `lumen-web`: [native-blob.md](native-blob.md),
   [native-clone.md](native-clone.md), [native-events.md](native-events.md),

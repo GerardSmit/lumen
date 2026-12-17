@@ -7,7 +7,9 @@ use lumen_html::{
         SvgFillRule as PaintSvgFillRule,
     },
 };
-use lumen_html_text::{FontFace, FontProvider, GlyphCoverage};
+use lumen_html::paint::{RasterFont as FontProvider, GlyphCoverage};
+#[cfg(feature = "text")]
+use lumen_html_text::FontFace;
 use std::collections::HashMap;
 use std::{
     cell::{Cell, RefCell},
@@ -70,15 +72,7 @@ pub fn set_strict_svg_images(strict: bool) {
     STRICT_SVG_IMAGES.store(strict, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Interpolate two premultiplied-alpha sRGB colors using the same shared
-/// operation used by gradient replay.
-pub fn interpolate_color(
-    from: lumen_html::paint::Rgba,
-    to: lumen_html::paint::Rgba,
-    progress: f32,
-) -> lumen_html::paint::Rgba {
-    gradient::interpolate(from, to, progress)
-}
+pub use lumen_html::paint::interpolate_color;
 
 /// Geometry policies of the two image paths and the GPUI quad replay path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5162,10 +5156,16 @@ pub fn render_html(
     render_html_with_font(html, width_css, height_css, scale, default_font()?)
 }
 
+#[cfg(feature = "text")]
 fn default_font() -> Result<&'static FontFace, ImageError> {
     lumen_html_text::default_faces()
         .map(|faces| faces.mono.as_ref())
         .map_err(ImageError::Font)
+}
+
+#[cfg(not(feature = "text"))]
+fn default_font() -> Result<&'static lumen_html::paint::NoFonts, ImageError> {
+    Ok(&lumen_html::paint::NoFonts)
 }
 
 pub fn render_html_with_font(
@@ -5319,6 +5319,7 @@ fn settle_pass(
     .map(Some)
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     #[test]

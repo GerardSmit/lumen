@@ -1,0 +1,64 @@
+{
+  "language": "pascal",
+  "targets": [
+    "ds",
+    "gba",
+    "md",
+    "psx",
+    "gc",
+    "wii",
+    "wiiu",
+    "3ds",
+    "psp",
+    "vita",
+    "n64"
+  ],
+  "profiles": {
+    "scalar": [
+      "absolute",
+      "heading",
+      "divide",
+      "helper",
+      "logical_and",
+      "loop",
+      "multiply_add",
+      "recursion",
+      "logical_shift",
+      "word_wrap",
+      "integer_divide",
+      "minimum_quotient"
+    ],
+    "storage": [
+      "arrays",
+      "allocation",
+      "strings",
+      "unicode"
+    ],
+    "calls": [
+      "exceptions"
+    ],
+    "suspension": [],
+    "not_yet": []
+  },
+  "suites": {
+    "pascal": {
+      "not_yet": "a279290e779271bf1fc9d903a09a4fb18932154756a11f12b2666ff1eaa14176",
+      "required": {
+        "operators.pas": [
+          "ds",
+          "gba",
+          "md",
+          "psx",
+          "gc",
+          "wii",
+          "wiiu",
+          "3ds",
+          "psp",
+          "vita",
+          "n64"
+        ]
+      },
+      "excluded": {}
+    }
+  }
+}

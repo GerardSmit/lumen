@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+#[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, Int64Op, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, FoldUses, Insn, IterStep, Lang, MathCall, Moved, NativeCall, NativeRet, Site,
@@ -19,7 +20,9 @@ use crate::obj::{alloc, payload, CallableObj, FuncState, GdFn, Obj, ObjKind};
 use crate::ops::{self, err, Op, R};
 use crate::runtime::{Runtime, VmThread};
 use crate::types::TypeSpec;
-use crate::value::{vt, Value, T_BOOL, T_CELL, T_FLOAT, T_FUNC, T_INT};
+use crate::value::{vt, Value, T_BOOL, T_FLOAT, T_INT};
+#[cfg(feature = "jit")]
+use crate::value::{T_CELL, T_FUNC};
 
 /// Extension opcodes (from `EXT_BASE`). Ops with a `k` take it from one aux word.
 pub mod ext {
@@ -129,10 +132,12 @@ fn builtin_key(v: &Value) -> usize {
     1 + v.tag() as usize
 }
 
+#[cfg(feature = "jit")]
 fn kind_offset() -> i32 {
     (GcBox::<Obj>::VALUE_OFFSET + std::mem::offset_of!(Obj, kind)) as i32
 }
 
+#[cfg(feature = "jit")]
 fn closure_offset() -> i32 {
     #[repr(C)]
     struct Variant {
@@ -142,6 +147,7 @@ fn closure_offset() -> i32 {
     kind_offset() + (std::mem::offset_of!(Variant, f) + std::mem::offset_of!(GdFn, cl)) as i32
 }
 
+#[cfg(feature = "jit")]
 fn cell_offset() -> i32 {
     #[repr(C)]
     struct Variant {
@@ -780,6 +786,7 @@ impl Lang for Runtime {
     const HAS_INT: bool = true;
     const TYPED_ARITH: bool = true;
 
+    #[cfg(feature = "jit")]
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 3,
         nil_tag: 0,
@@ -1432,6 +1439,7 @@ impl Lang for Runtime {
     }
 
     const EXT_FAST: bool = true;
+    #[cfg(feature = "jit")]
     const JIT_FAST_HOOKS: bool = true;
 
     #[inline(always)]
@@ -1500,6 +1508,7 @@ impl Lang for Runtime {
         crate::math::math_fn(n.f as usize).map(|&f| MathCall { f, at: 0 })
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext(i: &Insn) -> ExtJit {
         let (a, b, c) = (i.a() as u8, i.b() as u8, i.c() as u8);
         let one = ExtJit::Call { writes: Some((a, 1)), branch: None };

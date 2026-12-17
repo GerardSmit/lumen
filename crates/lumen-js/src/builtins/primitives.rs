@@ -2,6 +2,17 @@
 
 use super::*;
 
+pub(crate) const NUMBER_CONSTANTS: &[(&str, f64)] = &[
+    ("MAX_SAFE_INTEGER", 9007199254740991.0),
+    ("MIN_SAFE_INTEGER", -9007199254740991.0),
+    ("MAX_VALUE", f64::MAX),
+    ("MIN_VALUE", f64::from_bits(1)), // 5e-324, the smallest subnormal
+    ("POSITIVE_INFINITY", f64::INFINITY),
+    ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+    ("NaN", f64::NAN),
+    ("EPSILON", f64::EPSILON),
+];
+
 pub(super) fn install_number(it: &mut Interp) {
     let np = it.number_proto.clone();
     it.def_method(&np, "toLocaleString", 0, |i, this, args| {
@@ -130,16 +141,7 @@ pub(super) fn install_number(it: &mut Interp) {
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
     // The numeric constants are { writable:false, enumerable:false, configurable:false }.
-    for (name, val) in [
-        ("MAX_SAFE_INTEGER", 9007199254740991.0),
-        ("MIN_SAFE_INTEGER", -9007199254740991.0),
-        ("MAX_VALUE", f64::MAX),
-        ("MIN_VALUE", f64::from_bits(1)), // 5e-324, the smallest subnormal
-        ("POSITIVE_INFINITY", f64::INFINITY),
-        ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
-        ("NaN", f64::NAN),
-        ("EPSILON", f64::EPSILON),
-    ] {
+    for &(name, val) in NUMBER_CONSTANTS {
         ctor.borrow_mut()
             .props
             .insert(name, Property::data(Value::Num(val), false, false, false));

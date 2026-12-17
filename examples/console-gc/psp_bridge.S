@@ -1,6 +1,6 @@
 /* PSPSDK calls the entry points using MIPS EABI. The LLVM module
-   uses O32. These functions take up to two word arguments in a0 and
-   a1 and return an integer in v0. Provide the four O32 argument slots
+   uses O32. These functions take up to three word arguments in a0 through
+   a2 and return an integer in v0. Provide the four O32 argument slots
    and preserve PSPSDK's global pointer. The clock callback is a zero
    argument leaf compiled with -G0. All double operations stay in O32. */
     .text

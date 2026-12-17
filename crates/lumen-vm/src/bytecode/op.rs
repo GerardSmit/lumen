@@ -82,10 +82,17 @@ macro_rules! ops {
                 $(OpInfo {
                     name: stringify!($name),
                     format: Format::$fmt,
-                    aux: Aux::$aux,
+                    aux: Op::$name.aux(),
                     flags: 0 $(| flags::$flag)*,
                 },)*
             ];
+
+            /// The decoder only needs the length class. Keep names and other
+            /// debug metadata out of a freestanding decoder's link graph.
+            #[inline]
+            pub(super) const fn aux(self) -> Aux {
+                match self { $(Op::$name => Aux::$aux,)* }
+            }
 
             #[inline]
             pub const fn info(self) -> OpInfo {
@@ -195,6 +202,8 @@ ops! {
     /// results (`C == 0`: all, setting the top).
     Call = Abc, None, CALL, SLOW;
     /// `return R(A)(R(A+1..A+B))` (`B` as in [`Op::Call`]).
+    /// If `C != 0`, keep `R(C-1)` alive below the replacement frame. This
+    /// owns storage borrowed by the arguments without changing their ABI.
     TailCall = Abc, None, CALL, TERM, SLOW;
     /// `return R(A..A+B-1)` (`B == 0`: up to the top).
     Return = Abc, None, TERM;
@@ -264,6 +273,12 @@ pub const CMP_NEGATE: u32 = 1 << 31;
 const _: () = assert!(Op::COUNT <= EXT_BASE as usize);
 
 impl Op {
+    /// Whether an arithmetic instruction reads K(C) rather than R(C).
+    pub const fn arithmetic_constant(self) -> bool {
+        matches!(self, Self::AddK | Self::SubK | Self::MulK | Self::DivK
+            | Self::IDivK | Self::ModK | Self::PowK)
+    }
+
     /// The core op of an opcode byte.
     #[inline]
     pub fn from_u8(b: u8) -> Option<Op> {
@@ -350,6 +365,20 @@ pub enum ArithOp {
 }
 
 impl ArithOp {
+    /// Binary64 arithmetic that is independent of library math or an
+    /// integer rounding policy. Adapters decide whether IEEE division is
+    /// legal before calling this (some languages trap on zero).
+    #[inline]
+    pub fn ieee(self, a: f64, b: f64) -> Option<f64> {
+        Some(match self {
+            Self::Add => a + b,
+            Self::Sub => a - b,
+            Self::Mul => a * b,
+            Self::Div => a / b,
+            _ => return None,
+        })
+    }
+
     /// The operator of a register, constant or specialized arithmetic instruction.
     pub fn of(op: Op) -> Option<ArithOp> {
         use ArithOp::*;

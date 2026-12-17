@@ -1,5 +1,4 @@
 //! `SyncFn<'call>` op parameters and the sync-callback query (`Ctx::sync_callback_params`).
-#![cfg(feature = "embed")]
 
 use lumen_js::embed::{OpError, SyncFn, Value};
 use lumen_js::Engine;

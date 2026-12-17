@@ -12,6 +12,8 @@
 //! - [`il`]: decoded method bodies with exception clauses ([`IlBody`]).
 
 pub mod assembly;
+pub(crate) mod attribute;
+mod identity;
 pub mod il;
 pub mod objects;
 pub mod resolve;

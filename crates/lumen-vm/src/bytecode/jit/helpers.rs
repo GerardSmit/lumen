@@ -169,6 +169,78 @@ unsafe fn release_shared(v: *const u8, rc: super::RcSpec) -> bool {
     true
 }
 
+/// Continue a native tail transfer without recursing on the host stack.
+/// Each iteration starts *after* the previous machine body has returned.
+/// On a miss the VM resumes at the unchanged TailCall instruction. Return
+/// whether the entry frame was replaced, for the guard accounting in run.
+///
+/// # Safety
+/// `f` is the frame that returned `word`, still reserved by its caller.
+/// An exit propagated by a direct callee may name a deeper VM frame.
+pub(super) unsafe fn follow_tails<L: Lang>(f: *mut Frame<L>, mut word: u64) -> (u64, bool) {
+    use crate::exec::tier::{exit, exit_kind, exit_pc, EXIT_RESUME, EXIT_THROW};
+    let mut replaced = false;
+    while !L::FRAME_HOOKS && exit_kind(word) == EXIT_RESUME {
+        let (lang, th) = parts(f);
+        let frame = *th.frames.last().unwrap_unchecked();
+        let base = frame.base as usize;
+        // A direct caller reconstructs its slots from this exact window
+        // after any stack growth. Leave varargs, hidden owners, pending
+        // debugger requests and a nested callee's exit to normal dispatch.
+        if frame.base != frame.func + 1 || th.attention != 0
+            || (*f).slots != th.stack.as_mut_ptr().add(base)
+            || !std::ptr::eq((*f).chunk, frame.proto())
+        {
+            break;
+        }
+        let pc = exit_pc(word);
+        let Some(i) = frame.proto().insn(pc) else { break };
+        if i.op() != Some(Op::TailCall) || i.c() != 0 || i.b() == 0 {
+            break;
+        }
+        let func = base + i.a();
+        let nargs = i.b() - 1;
+        let Callee::Closure(c) = L::callee(&th.stack[func]) else { break };
+        if c.proto.jit.dentry.get() == 0 || c.proto.nparams as usize != nargs {
+            break;
+        }
+        let c = c as *const Closure<L>;
+        th.frames.last_mut().unwrap_unchecked().pc = (pc + 1) as u32;
+        // Keep the normal entry budget, activation limit, safepoint and
+        // ownership rules. An entry callback can retire the target code.
+        let entered = crate::bytecode::run::enter_tail(lang, th, c, func, nargs, 0);
+        refresh(f, th);
+        match entered {
+            Err(e) => {
+                (*f).exception = e;
+                (*f).tail.raised = 1;
+                return (exit(pc, EXIT_THROW), replaced);
+            }
+            Ok(false) => return (exit(0, EXIT_RESUME), true),
+            Ok(true) if th.yield_pending() => return (exit(0, EXIT_RESUME), true),
+            Ok(true) => {}
+        }
+        let current = th.frames.last().unwrap_unchecked().proto();
+        let body = current.jit.native.borrow().clone();
+        let Some(body) = body.filter(|n| !n.trace) else { return (exit(0, EXIT_RESUME), true) };
+        #[cfg(feature = "llvm")]
+        if body.llvm {
+            super::llvm::stats::count(|s| s.tail_calls += 1);
+        }
+        replaced = true;
+        word = super::invoke::<L>(f, &body, 0);
+    }
+    (word, replaced)
+}
+
+/// A direct caller holds the callee's slot in the native slab through
+/// the entire chain, and consumes the final body's regular exit word.
+pub(super) unsafe extern "C" fn h_tail<L: Lang>(f: *mut Frame<L>, word: u64) -> u64 {
+    follow_tails::<L>(f, word).0
+}
+
+pub(super) type HTail<L> = unsafe extern "C" fn(*mut Frame<L>, u64) -> u64;
+
 /// Finish the return of the innermost frame, which exited with `word` (`EXIT_RETURN`) after a
 /// direct call from native code: its results placed as the caller wants them, the frame popped.
 pub(super) unsafe extern "C" fn h_finish<L: Lang>(f: *mut Frame<L>, word: u64) {
@@ -296,7 +368,9 @@ pub(super) unsafe extern "C" fn h_poll<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     match lang.safepoint(th) {
         Ok(()) => {
             refresh(f, th);
-            STATUS_OK
+            // Reconstruct every direct caller before the scheduler can
+            // resume this thread. The dispatch loop consumes the request.
+            if th.yield_pending() { STATUS_DEOPT } else { STATUS_OK }
         }
         Err(e) => fail(f, th, e),
     }
@@ -639,10 +713,11 @@ pub(super) unsafe extern "C" fn h_forgen<L: Lang>(f: *mut Frame<L>, pc: u32) -> 
     STATUS_OK
 }
 
-/// Run a straight-line group of verified extension operations. Return the
-/// end pc or the exact pc which threw. A slow operation can grow the stack,
-/// so every subsequent operation uses the refreshed frame slots.
-pub(super) unsafe extern "C" fn h_ext_run<L: Lang>(f: *mut Frame<L>, start: u32, end: u32) -> u32 {
+/// Run a straight-line group of verified extensions. A precise exit word
+/// lets the caller retry a blocked operation without replaying earlier
+/// effects. Each operation uses the refreshed slots after stack growth.
+pub(super) unsafe extern "C" fn h_ext_run<L: Lang>(f: *mut Frame<L>, start: u32, end: u32) -> u64 {
+    use crate::exec::tier::{exit, EXIT_RESUME, EXIT_THROW};
     let p = proto(f);
     let mut pc = start as usize;
     while pc < end as usize {
@@ -664,13 +739,16 @@ pub(super) unsafe extern "C" fn h_ext_run<L: Lang>(f: *mut Frame<L>, start: u32,
         let lang = (*(*f).interp).lang;
         if !(L::EXT_FAST && ((*lang).ext_fast_for(&i, (*f).slots, p.consts.as_ptr())
             || (*lang).ext_fast_state((*(*f).interp).th as usize, &i, (*f).slots)))
-            && run_ext(f, p, pc, i) == STATUS_THROW
         {
-            return pc as u32;
+            match run_ext(f, p, pc, i) {
+                STATUS_OK => {}
+                STATUS_DEOPT => return exit(pc, EXIT_RESUME),
+                _ => return exit(pc, EXIT_THROW),
+            }
         }
         pc += i.len as usize;
     }
-    end
+    super::EXIT_DONE
 }
 
 /// An [`ExtJit::State`](super::ExtJit::State) op of these words: 0 when `Lang::ext_fast_state` did it.
@@ -681,7 +759,8 @@ pub(super) unsafe extern "C" fn h_state<L: Lang>(lang: *mut L, th: *mut Thread<L
 
 pub(super) type HState<L> = unsafe extern "C" fn(*mut L, *mut Thread<L>, u32, u32, *mut <L as Lang>::Value) -> u32;
 
-/// An extension op lowered to a call (`ExtJit::Call`): 0 next, 3 its branch, or a throw.
+/// A non-branching extension uses the usual next, throw and retry statuses.
+/// Branching extensions additionally use 3 for their one declared branch.
 pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     let p = proto(f);
     let pc = pc as usize;
@@ -716,7 +795,8 @@ unsafe fn run_ext<L: Lang>(f: *mut Frame<L>, p: &Proto<L>, pc: usize, insn: Insn
         _ => None,
     };
     let r = match flow {
-        Ok(ExtFlow::Next) => 0,
+        Ok(ExtFlow::Next) => STATUS_OK,
+        Ok(ExtFlow::Jump(t)) if t == pc && th.yield_pending() && branch().is_none() => STATUS_DEOPT,
         Ok(ExtFlow::Jump(t)) if Some(t) == branch() => 3,
         Ok(_) => {
             let e = lang.vm_error(VmError::BadOp(insn.opcode()));
@@ -732,6 +812,8 @@ unsafe fn run_ext<L: Lang>(f: *mut Frame<L>, p: &Proto<L>, pc: usize, insn: Insn
 pub(super) type H1<L> = unsafe extern "C" fn(*mut Frame<L>, u32) -> u32;
 /// `helper(frame, x, y) -> status`.
 pub(super) type H2<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u32;
+/// `h_ext_run`.
+pub(super) type HExtRun<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u64;
 /// `h_drop`.
 pub(super) type HDrop<L> = unsafe extern "C" fn(*mut Frame<L>, u32);
 /// `h_drop_mask`.

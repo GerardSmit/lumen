@@ -46,6 +46,11 @@ mod imp {
     }
 
     impl DynLib {
+        /// Borrow the native loader handle. It is valid while this object is alive.
+        pub fn as_raw(&self) -> *mut c_void {
+            self.handle
+        }
+
         /// `dlopen` a library by path or bare file name (searched on the system library path).
         pub fn open(path: &str) -> Result<DynLib, String> {
             let c = CString::new(path).map_err(|_| "library path contains a NUL byte".to_string())?;
@@ -108,13 +113,27 @@ mod imp {
     }
 
     impl DynLib {
+        /// Borrow the native loader handle. It is valid while this object is alive.
+        pub fn as_raw(&self) -> *mut c_void {
+            self.handle
+        }
+
         /// Load a DLL by path or bare file name (searched on the standard DLL search path).
         pub fn open(path: &str) -> Result<DynLib, String> {
+            let flags = if std::path::Path::new(path).is_absolute() { LOAD_WITH_ALTERED_SEARCH_PATH } else { 0 };
+            Self::open_with_search(path, flags)
+        }
+
+        /// Open a DLL with the requested LoadLibraryExW search directories.
+        /// Do not retry failed restricted loads with the default search path.
+        pub fn open_with_search(path: &str, flags: u32) -> Result<DynLib, String> {
+            if flags & !(0x3f00 | LOAD_WITH_ALTERED_SEARCH_PATH) != 0 {
+                return Err("unsupported DLL search flags".to_string());
+            }
             if path.contains('\0') {
                 return Err("library path contains a NUL byte".to_string());
             }
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-            let flags = if std::path::Path::new(path).is_absolute() { LOAD_WITH_ALTERED_SEARCH_PATH } else { 0 };
             let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
             if handle.is_null() {
                 let code = unsafe { GetLastError() };
@@ -152,6 +171,10 @@ mod imp {
     }
 
     impl DynLib {
+        pub fn as_raw(&self) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+
         pub fn open(path: &str) -> Result<DynLib, String> {
             Err(format!("cannot load '{path}': dynamic libraries are not supported on this target"))
         }

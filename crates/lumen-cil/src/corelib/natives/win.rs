@@ -43,7 +43,7 @@ fn fd_of(handle: isize) -> Option<isize> {
 
 /// # Safety
 /// `p` points at a NUL-terminated UTF-16 string.
-unsafe fn wide_string(p: usize) -> String {
+pub(super) unsafe fn wide_string(p: usize) -> String {
     let mut units = Vec::new();
     if p == 0 {
         return String::new();
@@ -121,6 +121,32 @@ pub mod win {
         CP_UTF8
     }
 
+    #[op(rename(cil = "ntdll!RtlGetVersion"))]
+    pub fn rtl_get_version(info: Addr) -> i32 {
+        #[cfg(windows)]
+        {
+            use lumen_os::sysinfo::{windows_version, WindowsVersion};
+            // CoreLib initializes dwOSVersionInfoSize before pinning the
+            // inline array. Use the actual host, including its build number.
+            if info.0 == 0 || unsafe { mem::read::<u32>(info.0) } as usize != std::mem::size_of::<WindowsVersion>() {
+                return 0xc000000d_u32 as i32; // STATUS_INVALID_PARAMETER
+            }
+            match windows_version() {
+                Ok(version) => {
+                    // SAFETY: the caller provided a writable RTL_OSVERSIONINFOW.
+                    unsafe { mem::write(info.0, version) };
+                    0
+                }
+                Err(status) => status,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = info;
+            0xc0000002_u32 as i32 // STATUS_NOT_IMPLEMENTED
+        }
+    }
+
     #[op(rename(cil = "ntdll!NtQuerySystemInformation"))]
     pub fn nt_query_system_information(_class: i32, info: Addr, len: u32, returned: Addr) -> i32 {
         if info.0 != 0 {
@@ -146,7 +172,8 @@ pub mod win {
         0
     }
     #[op(rename(cil = "kernel32!CloseHandle"))]
-    pub fn close_handle(_handle: isize) -> i32 {
+    pub fn close_handle(handle: isize) -> i32 {
+        crate::corelib::natives::threading::close_wait_handle(handle);
         1
     }
 
@@ -252,12 +279,12 @@ pub mod win {
 
     #[op(rename(cil = "kernel32!Sleep"))]
     pub fn sleep(rt: &mut CilCtx, ms: u32) -> R<()> {
-        crate::corelib::natives::sleep_running(rt, ms as u64)
+        rt.sleep_managed(ms)
     }
 
     #[op(rename(cil = "kernel32!SleepEx"))]
     pub fn sleep_ex(rt: &mut CilCtx, ms: u32, _alertable: i32) -> R<u32> {
-        crate::corelib::natives::sleep_running(rt, ms as u64)?;
+        rt.sleep_managed(ms)?;
         Ok(0)
     }
 
@@ -325,53 +352,67 @@ pub mod win {
 
     #[op(rename(cil = "kernel32!LocalAlloc"))]
     pub fn local_alloc(flags: u32, size: usize) -> Addr {
-        Addr(mem::malloc(size, 16, flags & 0x40 != 0))
+        #[cfg(all(windows, feature = "interop"))]
+        {
+            // SAFETY: the OS validates flags and allocation size.
+            Addr(unsafe { lumen_os::native_heap::local_alloc(flags, size) } as usize)
+        }
+        #[cfg(not(all(windows, feature = "interop")))]
+        {
+            Addr(mem::malloc(size, 16, flags & 0x40 != 0))
+        }
     }
 
     #[op(rename(cil = "kernel32!LocalFree"))]
     pub fn local_free(p: Addr) -> Addr {
-        mem::free(p.0);
-        Addr(0)
+        #[cfg(all(windows, feature = "interop"))]
+        {
+            // SAFETY: Marshal.FreeHGlobal transfers a LocalAlloc block.
+            Addr(unsafe { lumen_os::native_heap::local_free(p.0 as *mut _) } as usize)
+        }
+        #[cfg(not(all(windows, feature = "interop")))]
+        {
+            mem::free(p.0);
+            Addr(0)
+        }
     }
 
     #[op(rename(cil = "kernel32!LocalReAlloc"))]
     pub fn local_realloc(p: Addr, size: usize, _flags: u32) -> Addr {
-        Addr(mem::realloc_block(p.0, size, 16))
+        #[cfg(all(windows, feature = "interop"))]
+        {
+            // SAFETY: Marshal.ReAllocHGlobal passes a live LocalAlloc block.
+            Addr(unsafe { lumen_os::native_heap::local_realloc(p.0 as *mut _, size, _flags) } as usize)
+        }
+        #[cfg(not(all(windows, feature = "interop")))]
+        {
+            Addr(mem::realloc_block(p.0, size, 16))
+        }
     }
 
-    #[op(rename(cil = "ucrtbase!malloc"))]
-    pub fn malloc(size: usize) -> Addr {
-        Addr(mem::malloc(size, 16, false))
+    #[op(rename(cil = "ole32!CoTaskMemAlloc"))]
+    pub fn task_alloc(size: usize) -> Addr {
+        Addr(mem::task::alloc(size))
     }
 
-    #[op(rename(cil = "ucrtbase!calloc"))]
-    pub fn calloc(count: usize, size: usize) -> Addr {
-        Addr(count.checked_mul(size).map_or(0, |n| mem::malloc(n, 16, true)))
+    #[op(rename(cil = "ole32!CoTaskMemRealloc"))]
+    pub fn task_realloc(p: Addr, size: usize) -> Addr {
+        Addr(mem::task::realloc(p.0, size))
     }
 
-    #[op(rename(cil = "ucrtbase!realloc"))]
-    pub fn realloc(p: Addr, size: usize) -> Addr {
-        Addr(mem::realloc_block(p.0, size, 16))
-    }
-
-    #[op(rename(cil = "ucrtbase!free"))]
-    pub fn free(p: Addr) {
-        mem::free(p.0);
+    #[op(rename(cil = "ole32!CoTaskMemFree"))]
+    pub fn task_free(p: Addr) {
+        mem::task::free(p.0);
     }
 
     #[op(rename(cil = "ucrtbase!_aligned_malloc"))]
     pub fn aligned_malloc(size: usize, align: usize) -> Addr {
-        Addr(mem::malloc(size, align.max(16), false))
+        super::super::sys::sys::aligned_alloc(align, size)
     }
 
     #[op(rename(cil = "ucrtbase!_aligned_realloc"))]
     pub fn aligned_realloc(p: Addr, size: usize, align: usize) -> Addr {
-        Addr(mem::realloc_block(p.0, size, align.max(16)))
-    }
-
-    #[op(rename(cil = "ucrtbase!_aligned_free"))]
-    pub fn aligned_free(p: Addr) {
-        mem::free(p.0);
+        super::super::sys::sys::aligned_realloc(p, align, size)
     }
 
     #[op(rename(cil = "bcrypt!BCryptGenRandom"))]
@@ -383,8 +424,39 @@ pub mod win {
             Err(_) => -1073741823,
         }
     }
+
+    #[op(rename(cil = "ole32!CoCreateGuid"))]
+    pub fn create_guid(guid: Addr) -> i32 {
+        const E_POINTER: i32 = 0x8000_4003u32 as i32;
+        const E_FAIL: i32 = 0x8000_4005u32 as i32;
+        if guid.0 == 0 {
+            return E_POINTER;
+        }
+        let mut bytes = [0u8; 16];
+        if lumen_os::proc::entropy(&mut bytes).is_err() {
+            return E_FAIL;
+        }
+        // GUID Data3 is a little-endian u16, Data4 is an array of bytes.
+        // Set only the UUID v4 version and RFC variant bits.
+        bytes[7] = (bytes[7] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        // SAFETY: CoCreateGuid takes one writable GUID.
+        unsafe { mem::write(guid.0, bytes) };
+        0
+    }
 }
 
 pub fn install(table: &mut crate::bind::Table) {
     crate::bind::install::<win::Module>(table);
+    // The CRT and System.Native use the same ABI here. Only the aligned
+    // allocation calls above need their size and alignment reordered.
+    for (name, shared) in [
+        ("ucrtbase!malloc", "libSystem.Native!SystemNative_Malloc"),
+        ("ucrtbase!calloc", "libSystem.Native!SystemNative_Calloc"),
+        ("ucrtbase!realloc", "libSystem.Native!SystemNative_Realloc"),
+        ("ucrtbase!free", "libSystem.Native!SystemNative_Free"),
+        ("ucrtbase!_aligned_free", "libSystem.Native!SystemNative_AlignedFree"),
+    ] {
+        table.insert(name, table[shared]);
+    }
 }

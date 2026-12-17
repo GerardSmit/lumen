@@ -1,5 +1,5 @@
 //! Assembly of the `node:` glue from `src/js/*.js` into one IIFE, shared by `build.rs` (which
-//! precompiles the result) and `glue_dev.rs` (which assembles it from disk at startup when
+//! embeds source or precompiles the result) and `glue_dev.rs` (which assembles it from disk at startup when
 //! `LUMEN_NODE_GLUE_DIR` is set).
 
 pub struct Entry {
@@ -8,21 +8,15 @@ pub struct Entry {
     pub wrap: bool,
     /// Load the file's body on first use (see `LAZY` in build.rs).
     pub lazy: bool,
-    /// The cargo feature (`CARGO_FEATURE_<NAME>` spelling) the file belongs to, if optional.
-    pub feature: Option<&'static str>,
 }
 
 pub fn assemble(
     entries: &[Entry],
     read: impl Fn(&str) -> String,
-    feature_on: impl Fn(&str) -> bool,
     mem_marks: bool,
 ) -> String {
     let mut glue = String::from("(() => {\n");
     for (index, file) in entries.iter().enumerate() {
-        if file.feature.is_some_and(|f| !feature_on(f)) {
-            continue;
-        }
         let body = read(file.name);
         // Node's lib modules (`defineModule(name, function (module, exports, …) {…})`) each run
         // once too: mark them like the lazy files' bodies.

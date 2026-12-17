@@ -52,6 +52,86 @@ jobs:
       # overflow checks kept.
       - run: cargo test --profile ci --no-fail-fast --workspace --exclude test262-runner --exclude node-compat-runner
 
+  # Resolve each profile in isolation. Workspace feature unification can hide
+  # both a missing cfg and a host dependency pulled in by a build script.
+  cli-profiles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [cil, "cil,jit", "cil,interop", "cil,llvm", js, py, luau, "luau,aot", gdscript, pascal]
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_TEST_THREADS: "1"
+      FEATURES: ${{ matrix.features }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.features }}
+      - uses: actions/setup-dotnet@v4
+        if: startsWith(matrix.features, 'cil')
+        with:
+          dotnet-version: "11.0.x"
+      - name: Require managed test fixtures
+        if: startsWith(matrix.features, 'cil')
+        run: echo "LUMEN_CIL_REQUIRE_SDK=1" >> "$GITHUB_ENV"
+      - name: Require LLVM for CIL export tests
+        if: matrix.features == 'cil,llvm'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libllvm18
+          echo "LUMEN_LLVM_LIB=/usr/lib/x86_64-linux-gnu/libLLVM.so.18.1" >> "$GITHUB_ENV"
+      - name: Check CLI behavior and linked dependencies
+        run: |
+          suites=(--test langs)
+          case "$FEATURES" in
+            cil,llvm) suites+=(--test llvm) ;;
+            luau,aot) suites+=(--test aot) ;;
+          esac
+          cargo test --locked -p lumen-cli --no-default-features --features "$FEATURES" "${suites[@]}"
+          python3 -B scripts/cli_features.py --features "$FEATURES" --binary target/debug/lumen-cli
+      - name: Check interpreter debugging, managed pointers and disabled native calls
+        if: matrix.features == 'cil'
+        run: |
+          cargo test --locked -p lumen-vm --no-default-features --features hosted --test debug
+          cargo test --locked -p lumen-cil --no-default-features --test runtime_portable_interop --test runtime_vectors --test runtime_allocations
+          cargo test --locked -p lumen-os --no-default-features --features child --lib -- child::
+          cargo test --locked -p lumen-cil --no-default-features --test runtime_pointer dynamic_stack_storage
+      - name: Check standalone compiler and destination service separation
+        if: matrix.features == 'cil,llvm'
+        run: |
+          python3 -B scripts/cli_features.py --features cil,llvm-managed
+          python3 -B scripts/cli_features.py --features cil,llvm-loop-simd
+          python3 -B scripts/cli_features.py --features cil,frozen-literals
+          python3 -B scripts/cli_features.py --features luau,frozen-literals
+          cargo test --locked -p lumen-cil --no-default-features --features frozen-literals --lib --test runtime_allocations -- --test-threads=1
+          cargo test --locked -p lumen-codegen --no-default-features --features llvm-loop-simd --lib -- llvm::tests::loop_vectors
+      - name: Check host extension isolation
+        if: matrix.features == 'js'
+        run: |
+          cargo test --locked -p lumen-js --no-default-features --lib
+          cargo test --locked -p lumen-runtime --no-default-features --test host_features
+          cargo test --locked -p lumen-runtime --no-default-features --features compiler --test host_features
+          cargo test --locked -p lumen-runtime --no-default-features --features compiler,timers --test host_features
+          cargo test --locked -p lumen-runtime --no-default-features --features node --test host_features
+      - name: Check shared digest and signing services
+        if: matrix.features == 'luau,aot'
+        run: |
+          cargo test --locked -p lumen-common --no-default-features --features file-url,sha1,sha2 --lib -- file_url integrity aot::digest
+          cargo test --locked -p lumen-crypto --no-default-features --features native-signature --lib
+          python3 -B scripts/cli_features.py --features luau,signing
+      - name: Check independent DOM and codec services
+        if: matrix.features == 'gdscript'
+        run: |
+          cargo test --locked -p lumen-common --no-default-features --features font --lib -- font:: compress::
+          cargo test --locked -p lumen-html-js --no-default-features --test features
+          cargo test --locked -p lumen-html-js --no-default-features --features image --test features
+          cargo test --locked -p lumen-html-js --no-default-features --features text --test features
+
   clippy:
     runs-on: ubuntu-latest
     # The workspace does not yet pass `clippy -D warnings` (about 120 warnings). Report them

@@ -172,7 +172,7 @@ impl FnFrame {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::{bytecode::Tier, Completion, Engine};
 

@@ -267,6 +267,7 @@ fn keyboard_properties(action: KeyAction<'_>, kind: &str) -> [(&'static str, Val
 }
 
 /// Validate one WebDriver `keyDown`/`keyUp` key before dispatching any events in a sequence.
+#[cfg(feature = "testdriver")]
 pub(crate) fn validate_action_key(key: &str) -> Result<(), TrustedInputError> {
     let mut chars = key.chars();
     let Some(ch) = chars.next() else {
@@ -280,6 +281,7 @@ pub(crate) fn validate_action_key(key: &str) -> Result<(), TrustedInputError> {
     decode_key(key, ch).map(|_| ())
 }
 
+#[cfg(feature = "testdriver")]
 fn action_modifiers(action: KeyAction<'_>, held: &[String]) -> (bool, bool, bool, bool) {
     let has = |key: &str| held.iter().any(|held| held == key);
     (
@@ -290,6 +292,7 @@ fn action_modifiers(action: KeyAction<'_>, held: &[String]) -> (bool, bool, bool
     )
 }
 
+#[cfg(feature = "testdriver")]
 fn action_keyboard_properties(
     action: KeyAction<'_>,
     kind: &str,
@@ -318,6 +321,7 @@ fn action_event_target(realm: &DomRealm) -> NodeId {
 
 /// Deliver a single held-key transition. The caller owns the per-realm pressed-key set and passes
 /// the modifier state that should be visible during this event.
+#[cfg(feature = "testdriver")]
 pub(crate) fn trusted_action_key_down(
     ctx: &mut Ctx,
     realm: &Rc<DomRealm>,
@@ -362,6 +366,7 @@ pub(crate) fn trusted_action_key_down(
     Ok(())
 }
 
+#[cfg(feature = "testdriver")]
 pub(crate) fn trusted_action_key_up(
     ctx: &mut Ctx,
     realm: &Rc<DomRealm>,

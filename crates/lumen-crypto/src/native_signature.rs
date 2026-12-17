@@ -69,3 +69,30 @@ pub fn authenticate_install<'a>(
         verify(blob, signature, allowed_keys)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_common::aot::{self, native_data, Language, Section};
+
+    #[test]
+    fn signs_native_containers_without_a_system_provider() {
+        let code = b"code";
+        let data = native_data::encode(&[native_data::FunctionEntry { offset: 0, len: 4 }], b"data", 4).unwrap();
+        let got = aot::got::encode(&[]).unwrap();
+        let sections = [
+            Section { kind: aot::SEC_NATIVE_CODE, flags: 0, data: code },
+            Section { kind: aot::SEC_NATIVE_DATA, flags: 0, data: &data },
+            Section { kind: aot::SEC_NATIVE_GOT_RELOCS, flags: 0, data: &got },
+        ];
+        let blob = aot::encode_native(Language::Luau, 7, aot::version_bytes("0.1.0"), &sections).unwrap();
+        let seed = [2; 32];
+        let key = public_key(&seed);
+        let mut signature = sign(&blob, &seed).unwrap();
+        verify(&blob, &signature, &[key]).unwrap();
+        assert!(verify(&blob, &signature, &[public_key(&[3; 32])]).is_err());
+        signature[0] ^= 1;
+        assert!(verify(&blob, &signature, &[key]).is_err());
+        assert!(sign(code, &seed).is_err());
+    }
+}

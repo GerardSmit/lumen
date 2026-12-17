@@ -6,6 +6,40 @@ use crate::errno::FsError;
 
 pub type R<T> = Result<T, FsError>;
 
+/// Windows' actual version, independent of application compatibility
+/// manifests. The layout is the Windows RTL_OSVERSIONINFOW ABI.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WindowsVersion {
+    size: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+    pub platform: u32,
+    pub service_pack: [u16; 128],
+}
+
+/// Returns the original NT status on failure.
+#[cfg(windows)]
+pub fn windows_version() -> Result<WindowsVersion, i32> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(version: *mut WindowsVersion) -> i32;
+    }
+    let mut version = WindowsVersion {
+        size: std::mem::size_of::<WindowsVersion>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    // SAFETY: the first field specifies the exact writable buffer size.
+    let status = unsafe { RtlGetVersion(&mut version) };
+    if status < 0 { Err(status) } else { Ok(version) }
+}
+
 /// The counters of `getrusage(RUSAGE_SELF)`; CPU times in microseconds, `max_rss` in KiB.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ResourceUsage {
@@ -296,19 +330,54 @@ fn sysctl_bytes(name: &str, buf: &mut [u8]) -> Option<usize> {
     (rc == 0).then_some(len)
 }
 
-/// The size of a virtual-memory page in bytes (64 KiB on wasm32, 4 KiB where the OS cannot say).
-pub fn page_size() -> usize {
-    #[cfg(unix)]
+/// Actual virtual memory mapping granule. A failed OS query returns zero
+/// so a native loader can refuse to map code with an unknown page size.
+pub fn host_page_size() -> u32 {
+    #[cfg(windows)]
     {
-        // SAFETY: sysconf takes a plain integer.
-        match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
-            n if n > 0 => n as usize,
-            _ => 4096,
+        #[repr(C)]
+        struct SystemInfo {
+            oem_id: u32,
+            page_size: u32,
+            minimum_address: *mut u8,
+            maximum_address: *mut u8,
+            processor_mask: usize,
+            processor_count: u32,
+            processor_type: u32,
+            allocation_granularity: u32,
+            processor_level: u16,
+            processor_revision: u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemInfo(info: *mut SystemInfo);
+        }
+        let mut info = core::mem::MaybeUninit::<SystemInfo>::uninit();
+        unsafe {
+            GetSystemInfo(info.as_mut_ptr());
+            info.assume_init().page_size
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
     {
-        if cfg!(target_arch = "wasm32") { 65536 } else { 4096 }
+        // SAFETY: sysconf takes a plain integer.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u32
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        65536
+    }
+    #[cfg(not(any(windows, unix, target_arch = "wasm32")))]
+    {
+        4096
+    }
+}
+
+/// Virtual-memory page size with a 4 KiB fallback for informational callers.
+pub fn page_size() -> usize {
+    match host_page_size() {
+        0 => 4096,
+        size => size as usize,
     }
 }
 

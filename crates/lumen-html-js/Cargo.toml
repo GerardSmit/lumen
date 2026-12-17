@@ -6,34 +6,44 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["bundled-fonts", "compiler"]
-# Select how build.rs precompiles the Performance Timeline glue (see `performance_extension`):
-# bytecode with `compiler`, source evaluation without it.
-compiler = []
-bundled-fonts = ["lumen-html-text/bundled-fonts", "lumen-html-image/bundled-fonts"]
+default = ["image", "fonts", "timers", "testdriver", "compiler", "precompile"]
+# The crate itself provides DOM. Text can use host-supplied fonts, and
+# canvas/image support does not require the shaping or bundled font crates.
+compiler = ["lumen-host/compiler"]
+precompile = ["compiler", "lumen-host/precompile"]
+timers = ["dep:lumen-timers"]
+# WPT's synthetic input and privileged cookie controls share the timer
+# queue for delayed actions. Normal browser timers need no automation API.
+testdriver = ["timers"]
+image = ["dep:lumen-html-image", "dep:tiny-skia"]
+text = ["dep:lumen-html-text", "lumen-html-image?/text", "lumen-common/sha2"]
+fonts = ["bundled-fonts"]
+bundled-fonts = ["text", "lumen-html-text/bundled-fonts", "lumen-html-image?/bundled-fonts"]
 
 [dependencies]
 lumen-js = { path = "../lumen-js", default-features = false, features = ["embed"] }
 lumen-bind = { path = "../lumen-bind" }
-lumen-host = { path = "../lumen-host", default-features = false }
+lumen-host = { path = "../lumen-host", default-features = false, features = ["browser"] }
 lumen-html = { path = "../lumen-html" }
-lumen-html-image = { path = "../lumen-html-image", default-features = false }
-lumen-html-text = { path = "../lumen-html-text", default-features = false, features = ["std"] }
-lumen-common = { path = "../lumen-common", features = ["cookies", "csp", "object-mime"] }
-lumen-timers = { path = "../lumen-timers" }
-tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
-
-[build-dependencies]
-lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler"] }
+lumen-html-image = { path = "../lumen-html-image", default-features = false, optional = true }
+lumen-html-text = { path = "../lumen-html-text", default-features = false, features = ["std"], optional = true }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["html", "web", "import-maps", "cookies", "csp", "object-mime"] }
+lumen-timers = { path = "../lumen-timers", default-features = false, features = ["hosted"], optional = true }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"], optional = true }
 
 [dev-dependencies]
 lumen-js = { path = "../lumen-js", default-features = false, features = ["embed", "compiler"] }
-lumen-runtime = { path = "../lumen-runtime" }
-lumen-os = { path = "../lumen-os" }
+lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "web", "timers"] }
+lumen-os = { path = "../lumen-os", default-features = false }
 
 [[test]]
 name = "frameworks"
 path = "tests/frameworks/main.rs"
+required-features = ["compiler", "image", "bundled-fonts", "timers"]
+
+[[test]]
+name = "application_profile"
+required-features = ["compiler", "image", "bundled-fonts", "timers"]
 
 [lints]
 workspace = true

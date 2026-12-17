@@ -1,6 +1,7 @@
 //! The `lumen-py` binary: `--timeout`, `--max-memory`, `-X int_max_str_digits`,
 //! `PYTHONINTMAXSTRDIGITS` and Ctrl-C.
 
+#[cfg(unix)]
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -29,28 +30,13 @@ fn command(args: &[&str], path: &PathBuf) -> Command {
     c
 }
 
-fn finish(mut child: std::process::Child, limit: Duration) -> Run {
+fn finish(child: std::process::Child, limit: Duration) -> Run {
     let started = Instant::now();
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let out_h = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_h = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let code = lumen_os::child::wait_timeout(&mut child, limit, Duration::from_millis(10))
-        .unwrap()
-        .unwrap_or_else(|| panic!("process did not exit within {limit:?}"))
-        .code();
+    let output = lumen_os::child::output_timeout(child, limit).expect("wait for lumen-py");
     Run {
-        code,
-        out: out_h.join().unwrap(),
-        err: err_h.join().unwrap(),
+        code: output.status.code(),
+        out: String::from_utf8_lossy(&output.stdout).into_owned(),
+        err: String::from_utf8_lossy(&output.stderr).into_owned(),
         elapsed: started.elapsed(),
     }
 }

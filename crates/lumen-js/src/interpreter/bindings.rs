@@ -70,12 +70,14 @@ const _: () = assert!(std::mem::size_of::<VarStorage>() == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<VarMap>() == 32);
 
+#[cfg(feature = "compiler")]
 thread_local! {
     /// Layouts recently given to per-iteration copies, keyed by their names' identities.
     static COPY_LAYOUTS: std::cell::RefCell<Vec<Rc<BindingLayout>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Forget the recently shared per-iteration layouts (a pure reuse cache).
+#[cfg(feature = "compiler")]
 pub(crate) fn clear_copy_layouts() {
     COPY_LAYOUTS.with(|c| {
         let layouts = std::mem::take(&mut *c.borrow_mut());
@@ -86,6 +88,7 @@ pub(crate) fn clear_copy_layouts() {
 /// A layout for exactly `entries`' names, in order — reused while the same names (the same
 /// interned `Rc`s: a loop's declarations) come back, so a loop's per-iteration copies share
 /// one.
+#[cfg(feature = "compiler")]
 fn shared_layout(entries: &[(Rc<str>, Binding)]) -> Option<Rc<BindingLayout>> {
     const KEEP: usize = 8;
     if entries.is_empty() {
@@ -229,6 +232,7 @@ impl VarMap {
             VarStorage::Large(m) => (m.len(), m.capacity(), "large"),
         }
     }
+    #[cfg(feature = "compiler")]
     pub(crate) fn template_layout(&self) -> Option<&Rc<BindingLayout>> {
         match &self.map {
             VarStorage::Template(layout, _) if self.generation() == 0 => Some(layout),
@@ -236,6 +240,7 @@ impl VarMap {
         }
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn template_binding(&self, slot: usize) -> Option<&Binding> {
         match &self.map {
             VarStorage::Template(layout, values) if self.generation() == 0 => {
@@ -296,6 +301,7 @@ impl VarMap {
 
     /// The structural generation (name-cache validation token).
     #[inline]
+    #[cfg(any(test, feature = "compiler"))]
     pub(crate) fn generation(&self) -> u32 {
         self.generation.get()
     }
@@ -400,6 +406,7 @@ impl VarMap {
     /// shared layout for its names (see [`shared_layout`]), so every later iteration's copy
     /// carries just its values; a template's copy shares its layout. The copy's generation is
     /// non-zero: it is never a pristine compiled activation.
+    #[cfg(feature = "compiler")]
     pub(crate) fn copy_all(&self) -> VarMap {
         match &self.map {
             VarStorage::Small(entries) => {

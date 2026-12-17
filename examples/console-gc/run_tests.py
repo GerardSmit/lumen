@@ -12,8 +12,10 @@ import xml.etree.ElementTree as ET
 
 import results
 
+from console_targets import CATALOG
+
 HERE = Path(__file__).resolve().parent
-DEFAULTS = json.loads((HERE / "emulators.json").read_text(encoding="utf-8"))
+DEFAULTS = {name: config["emulator"] for name, config in CATALOG.items()}
 
 
 def run_guest(platform, cfg, folder, report, timeout, manifest):
@@ -74,6 +76,9 @@ def run_isolated(cfg, platform, folder, timeout, manifest, output, profile):
     result = results.validate(bytes.fromhex(guest["record"]), manifest)
     if result is None:
         raise ValueError(f"{platform}: invalid guest record")
+    if "expected_site" in manifest and result["first_error"] == 0:
+        import symbolize
+        result["site"] = symbolize.verify(folder, manifest, result)
     return dict(result, channel=guest["channel"], directory=output.name, id=manifest["id"],
                 sha256=manifest["sha256"], batch=manifest.get("batch", {}))
 
@@ -144,15 +149,7 @@ def main(argv=None):
                     raise ValueError(f"invalid emulator config for {key}")
                 drivers[key].update(overrides)
         requested = [results.expected(path) for path in args.cases] if args.cases else None
-        index = base / "tests/index.json"
-        if index.exists():
-            plan = results.check_plan(json.loads(index.read_text(encoding="utf-8")))
-            if requested is not None and requested != plan:
-                raise ValueError("image index does not match the requested suite")
-        elif requested and len(requested) > 1:
-            raise ValueError("missing image index for multiple batches")
-        else:
-            plan = requested or [None]
+        plan = results.image_plan(base, requested)
     except errors as err:
         write_reports(out, {"config": {"error": str(err), "seconds": 0}})
         parser.error(str(err))

@@ -11,13 +11,37 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen-host = { path = "../lumen-host" }
-lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi"] }
+lumen-host = { path = "../lumen-host", default-features = false }
+lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler"] }
 
-# The crypto backends are chosen by the final binary (see lumen-cli); a build of this crate alone
-# gets the defaults.
 [features]
-default = ["crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+default = ["full-host", "napi", "precompile", "jit", "llvm", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+jit = ["lumen-runtime/jit"]
+llvm = ["jit", "lumen-runtime/llvm"]
+intl = ["lumen-runtime/intl"]
+typed = ["lumen-runtime/typed"]
+parallel = ["lumen-runtime/parallel"]
+node = ["web", "timers", "lumen-runtime/node"]
+web = ["lumen-runtime/web"]
+streams = ["web", "lumen-runtime/streams"]
+dom = ["lumen-runtime/dom"]
+image = ["lumen-runtime/image"]
+text = ["lumen-runtime/text"]
+fonts = ["lumen-runtime/fonts"]
+timers = ["lumen-runtime/timers"]
+fetch = ["lumen-runtime/fetch"]
+webcrypto = ["lumen-runtime/webcrypto"]
+wasm = ["lumen-runtime/wasm"]
+precompile = ["lumen-runtime/precompile"]
+full-host = ["node", "web", "fetch", "webcrypto", "streams", "dom", "image", "text", "fonts", "timers", "wasm", "lumen-runtime/full-host"]
+bun = ["node", "lumen-runtime/bun"]
+sqlite = ["node", "lumen-runtime/sqlite"]
+napi = ["node", "lumen-runtime/napi"]
+bundled-sqlite = ["node", "lumen-runtime/bundled-sqlite"]
+http2 = ["node", "lumen-runtime/http2"]
+cluster = ["node", "lumen-runtime/cluster"]
+dgram = ["node", "lumen-runtime/dgram"]
+wasi = ["node", "wasm", "lumen-runtime/wasi"]
 crypto-openssl = ["lumen-runtime/crypto-openssl"]
 crypto-apple = ["lumen-runtime/crypto-apple"]
 crypto-cng = ["lumen-runtime/crypto-cng"]

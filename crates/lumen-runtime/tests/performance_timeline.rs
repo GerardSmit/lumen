@@ -26,6 +26,7 @@ fn browser_worker_reserved_navigation_names_require_window_before_mark_lookup() 
 }
 
 #[test]
+#[cfg(feature = "streams")]
 fn browser_user_timing_clones_details_and_keeps_observer_records_after_clear() {
     let mut runtime = Runtime::new_browser();
     runtime.expose_gc();
@@ -106,6 +107,7 @@ fn browser_observer_modes_records_and_reentrant_tasks() {
 }
 
 #[test]
+#[cfg(feature = "node")]
 fn node_diagnostics_extend_the_shared_provider() {
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, r#"

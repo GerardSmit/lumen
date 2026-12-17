@@ -9,9 +9,11 @@ use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, FoldUses, Lang, MathCall, Moved, NativeCall, NativeRet,
     Site, Thread, VmError,
 };
+#[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::Insn;
 use lumen_vm::exec::IcSlot;
+#[cfg(feature = "jit")]
 use lumen_vm::heap::GcBox;
 
 use super::attr_ic;
@@ -22,6 +24,19 @@ use crate::ast::{BinOp, CmpOp as PyCmp};
 use crate::bytecode::UnOp;
 use crate::object::*;
 use crate::vm::{dict_get_name, dict_set_name, Interp};
+
+/// `x op y` for the bitwise binary operator of index `k`, when there is nothing to raise and the
+/// result fits.
+pub(super) fn int_bits(k: u8, x: i64, y: i64) -> Option<i64> {
+    Some(match super::translate::binop_of(k) {
+        BinOp::BitAnd => x & y,
+        BinOp::BitOr => x | y,
+        BinOp::BitXor => x ^ y,
+        BinOp::RShift if y >= 0 => x >> y.min(63),
+        BinOp::LShift if (0..63).contains(&y) && (x << y) >> y == x => x << y,
+        _ => return None,
+    })
+}
 
 /// Per-site inline-cache state (unused cells stay empty).
 #[derive(Clone, Copy, Default)]
@@ -96,8 +111,10 @@ impl Lang for Interp {
     const BIND_ARGS: bool = true;
     const SAFEPOINTS: bool = true;
     const DYNAMIC_NUMBER_PARAMS: bool = true;
+    const CONSTANT_FLOAT_DIVISION: bool = true;
 
     // Tags: 0 Unbound, 1 None, 2 NotImplemented, 3 Ellipsis, 4 bool, 5 int, 6 float, 7 object.
+    #[cfg(feature = "jit")]
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 6,
         nil_tag: 0,
@@ -131,14 +148,21 @@ impl Lang for Interp {
         vector: None,
     });
 
+    #[cfg(feature = "jit")]
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
+    #[cfg(feature = "jit")]
     const JIT_FRAME_VISIBLE: bool = true;
+    #[cfg(feature = "jit")]
     const JIT_FAST_HOOKS: bool = true;
+    #[cfg(feature = "jit")]
     const JIT_RECORD_FIELD: Option<lumen_vm::bytecode::jit::record::Field<PyIc>> = Some(super::jit_field::entry);
+    #[cfg(feature = "jit")]
     const JIT_RECORD_INDEX: Option<lumen_vm::bytecode::jit::record::Index> = Some(super::jit_field::index);
+    #[cfg(feature = "jit")]
     const JIT_SLOT_GLOBAL: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::global_ic::SPEC);
 
     /// Frame introspection reads the locals and cells (`shared_snapshot`), not the operand stack.
+    #[cfg(feature = "jit")]
     fn jit_visible(p: &lumen_vm::bytecode::Proto<Self>) -> usize {
         let d = &p.data;
         if d.low < d.nlocals {
@@ -147,6 +171,7 @@ impl Lang for Interp {
         d.cell_base as usize + d.ncells as usize
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext_reads(_p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
         let (op, a, b, c) = (insn.opcode(), insn.a() as u8, insn.b() as u8, insn.c() as u8);
         let one = |r: u8| [(r, 1), (r, 0)];
@@ -205,7 +230,7 @@ impl Lang for Interp {
             _ if is_binop(op) => {
                 let k = if op >= INPLACE_BASE { op - INPLACE_BASE } else { op - BIN_BASE };
                 match (reg(b)?, reg(insn.c())?) {
-                    (Value::Int(x), Value::Int(y)) => super::leaf::int_bits(k, *x, *y).map(Value::Int),
+                    (Value::Int(x), Value::Int(y)) => int_bits(k, *x, *y).map(Value::Int),
                     _ => None,
                 }
             }
@@ -239,6 +264,7 @@ impl Lang for Interp {
         (!self.mon.active).then_some(MathCall { f: *f, at })
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext(insn: &Insn) -> ExtJit {
         let (op, a, b) = (insn.opcode(), insn.a() as u8, insn.b() as u8);
         let one = |r: u8| ExtJit::Call { writes: Some((r, 1)), branch: None };
@@ -944,6 +970,7 @@ impl Interp {
 
 /// `Lang::JIT_RESOLVE`: the closure native code calls directly for the value at `v` (as
 /// [`Lang::callee`] finds it), or null.
+#[cfg(feature = "jit")]
 unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
     match Interp::callee(&*(v as *const Value)) {
         Callee::Closure(c) => c as *const Closure<Interp> as *const u8,

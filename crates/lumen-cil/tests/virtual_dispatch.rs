@@ -42,7 +42,7 @@ class P {
     }
 }
 "#) else { return };
-    for mode in ["off", "traces", "eager"] {
+    for &mode in dotnet::MODES {
         let r = dotnet::run(&dll, Some(mode), Duration::from_secs(60));
         assert_eq!(r.code, 0, "{mode}: {}{}", r.stdout, r.stderr);
     }
@@ -95,7 +95,7 @@ class P {
     }
 }
 "#) else { return };
-    for mode in ["off", "eager"] {
+    for &mode in dotnet::ENTRY_MODES {
         let r = dotnet::run(&dll, Some(mode), Duration::from_secs(60));
         assert_eq!(r.code, 0, "{mode}: {}{}", r.stdout, r.stderr);
     }
@@ -132,7 +132,7 @@ class P {
     }
 }
 "#) else { return };
-    for mode in ["off", "eager"] {
+    for &mode in dotnet::ENTRY_MODES {
         let r = dotnet::run(&dll, Some(mode), Duration::from_secs(60));
         assert_eq!(r.code, 0, "{mode}: {}{}", r.stdout, r.stderr);
     }

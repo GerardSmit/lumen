@@ -4,38 +4,42 @@
 //!
 //! A `RuntimeMethodInfo` keeps `MethodId + 1` in its `m_handle`; its members are replaced by
 //! natives over the method descriptor because CoreLib's versions go through `RuntimeTypeCache`,
-//! `Signature` and the `RuntimeMethodHandle` internals. One object exists per method.
+//! `Signature` and the `RuntimeMethodHandle` internals. Identity is the method plus the type
+//! through which it was reflected. Inherited methods retain their original declaring type.
 
-mod property;
+mod binding;
+mod construct;
+pub(super) mod generic;
+pub(super) mod interface;
+mod handles;
+pub(super) mod invoke;
+pub(super) mod property;
 
-use super::reflection::{contains_generic_parameters as open_type, receiver, types_of_array};
+use invoke::{box_data, invoke_method, Binding};
+
+use super::reflection::{
+    contains_generic_parameters as open_type, exception, member_name, receiver, same_name, types_of_array, visible,
+    DECLARED_ONLY, IGNORE_CASE, INSTANCE, NON_PUBLIC, PUBLIC, STATIC,
+};
 use crate::bind::CilCtx;
-use crate::objects::{chars_of, load_elem, obj_of, read_field, store, write_field};
+use crate::objects::{load_elem, obj_of, read_field, store_ref_elem, write_field};
 use crate::runtime::RtExc;
 use crate::types::{MethodId, Store, TypeId, TypeKind};
 use crate::value::Value;
 
 type R<T> = Result<T, Value>;
 
-const IGNORE_CASE: i32 = 1;
-const DECLARED_ONLY: i32 = 2;
-const INSTANCE: i32 = 4;
-const STATIC: i32 = 8;
-const PUBLIC: i32 = 16;
-const NON_PUBLIC: i32 = 32;
-const FLATTEN_HIERARCHY: i32 = 64;
-
-const ACCESS_MASK: u16 = 7;
-const ACCESS_PUBLIC: u16 = 6;
-const ACCESS_PRIVATE: u16 = 1;
-
+const EXACT_BINDING: i32 = 0x10000;
 const HAS_THIS: i32 = 0x20;
 const STANDARD: i32 = 1;
 
-fn field_aux(rt: &mut CilCtx, t: TypeId, name: &str) -> R<u32> {
-    let auxes = rt.ts.instance_field_auxes(t);
-    let auxes = rt.lift(auxes)?;
-    match auxes.get(name) {
+pub(super) fn field_aux(rt: &mut CilCtx, t: TypeId, name: &str) -> R<u32> {
+    if !rt.assemblies.reflection_fields.contains_key(&t) {
+        let auxes = rt.ts.instance_field_auxes(t);
+        let auxes = rt.lift(auxes)?;
+        rt.assemblies.reflection_fields.insert(t, auxes);
+    }
+    match rt.assemblies.reflection_fields[&t].get(name) {
         Some(&a) => Ok(a),
         None => rt.bad_program(format!("{} has no field {name}", rt.ts.ty(t).name)),
     }
@@ -51,7 +55,18 @@ pub(super) fn set_named(rt: &mut CilCtx, obj: &Value, t: TypeId, name: &str, v: 
 
 /// The reflection object of a method or constructor.
 pub(crate) fn method_info(rt: &mut CilCtx, m: MethodId) -> R<Value> {
-    if let Some(v) = rt.objs.method_infos.get(&m.0) {
+    let owner = rt.ts.method(m).owner;
+    reflected_method(rt, m, owner)
+}
+
+fn reflected_method(rt: &mut CilCtx, m: MethodId, reflected: TypeId) -> R<Value> {
+    let owner = rt.ts.method(m).owner;
+    let cached = if owner == reflected {
+        rt.objs.method_infos.get(&m.0)
+    } else {
+        rt.assemblies.inherited_methods.get(&(m, reflected))
+    };
+    if let Some(v) = cached {
         return Ok(v.clone());
     }
     let is_ctor = rt.ts.method(m).is_ctor() || rt.ts.method(m).name == ".cctor";
@@ -59,19 +74,25 @@ pub(crate) fn method_info(rt: &mut CilCtx, m: MethodId) -> R<Value> {
     let ty = rt.ts.known_type(class);
     let ty = rt.lift(ty)?;
     let obj = rt.new_object(ty)?;
-    let owner = rt.ts.method(m).owner;
     let declaring = rt.type_object(owner)?;
     set_named(rt, &obj, ty, "m_handle", Value::NInt(m.0 as i64 + 1))?;
     set_named(rt, &obj, ty, "m_declaringType", declaring)?;
-    if is_ctor {
-        let flags = rt.ts.method(m).flags;
-        set_named(rt, &obj, ty, "m_methodAttributes", Value::i4(flags as i32))?;
+    let flags = rt.ts.method(m).flags;
+    set_named(rt, &obj, ty, "m_methodAttributes", Value::i4(flags as i32))?;
+    if owner == reflected {
+        rt.objs.method_infos.insert(m.0, obj.clone());
+    } else {
+        rt.assemblies.inherited_methods.insert((m, reflected), obj.clone());
+        rt.assemblies.reflected_types.insert(obj.identity(), reflected);
     }
-    rt.objs.method_infos.insert(m.0, obj.clone());
     Ok(obj)
 }
 
-fn method_of(rt: &mut CilCtx, this: &Value) -> R<MethodId> {
+fn reflected_on(rt: &CilCtx, m: MethodId, this: &Value) -> TypeId {
+    rt.assemblies.reflected_types.get(&this.identity()).copied().unwrap_or_else(|| rt.ts.method(m).owner)
+}
+
+pub(super) fn method_of(rt: &mut CilCtx, this: &Value) -> R<MethodId> {
     let Some(ty) = rt.type_of_value(this) else { return rt.null_ref() };
     let aux = field_aux(rt, ty, "m_handle")?;
     let Value::Obj(g) = this else { return rt.null_ref() };
@@ -81,45 +102,80 @@ fn method_of(rt: &mut CilCtx, this: &Value) -> R<MethodId> {
     }
 }
 
-fn string_of(v: &Value) -> Option<String> {
-    chars_of(v).map(String::from_utf16_lossy)
+/// Follow one override at a time for inherited attributes. A new slot,
+/// a static method or an interface declaration has no class predecessor.
+pub(super) fn parent_definition(rt: &mut CilCtx, m: MethodId) -> R<Option<MethodId>> {
+    let md = rt.ts.method(m);
+    let owner = md.owner;
+    if !md.is_virtual() || md.is_static() || rt.ts.ty(owner).kind == TypeKind::Interface {
+        return Ok(None);
+    }
+    let dispatch = rt.ts.ensure_dispatch(owner);
+    rt.lift(dispatch)?;
+    let def = generic::declaration(rt, m)?;
+    let Some(slot) = rt.ts.method(def).vslot.get() else { return Ok(None) };
+    let Some(parent) = rt.ts.base_of(owner) else { return Ok(None) };
+    Ok(rt.ts.ty(parent).vtable.get(slot as usize).copied())
 }
 
 fn signature(rt: &mut CilCtx, m: MethodId) -> R<(Vec<TypeId>, TypeId)> {
-    let s = rt.ts.sig_types(m, &[]);
-    match s {
-        Some(s) => Ok(s),
-        None => rt.bad_program("method signature of a generic definition"),
+    if let Some(s) = rt.ts.sig_types(m, &[]) {
+        return Ok(s);
     }
+    let ctx = generic::context(rt, m)?;
+    let md = rt.ts.method(m);
+    let (asm, sig) = (md.asm, md.sig().clone());
+    let mut params = Vec::with_capacity(sig.params.len());
+    for p in &sig.params {
+        let r = rt.ts.type_of_sig_in(asm, p, &ctx);
+        params.push(rt.lift(r)?);
+    }
+    let ret = rt.ts.type_of_sig_in(asm, &sig.ret, &ctx);
+    Ok((params, rt.lift(ret)?))
 }
 
 pub(super) fn type_display(rt: &CilCtx, t: TypeId) -> String {
-    let full = crate::corelib::objects::clr_name(rt, t, true);
-    crate::corelib::objects::simple_name(&full).to_string()
+    // Type.FormatTypeName abbreviates primitives, nested types, Void
+    // and TypedReference. Other signatures retain their namespace,
+    // including the complete signature of a function pointer.
+    let root = rt.ts.root_element(t);
+    let name = &rt.ts.ty(root).name;
+    let short = rt.ts.is_primitive(root) || name.contains('+')
+        || matches!(name.as_ref(), "System.Void" | "System.TypedReference");
+    let full = crate::corelib::objects::clr_name(rt, t, !short);
+    if short { crate::corelib::objects::simple_name(&full).to_owned() } else { full }
 }
 
-fn store_elems(arr: &Value, values: &[Value]) {
-    if let Some(o) = obj_of(arr) {
-        for (i, v) in values.iter().enumerate() {
-            // SAFETY: `i < len` and the elements are references.
-            unsafe { store(o.body().add(i * 8), Store::Ref, v) };
+fn display_parameters(rt: &CilCtx, params: &[TypeId], vararg: bool) -> String {
+    let mut names: Vec<_> = params.iter().map(|&p| {
+        let mut name = type_display(rt, p);
+        if rt.ts.ty(p).kind == TypeKind::ByRef {
+            if name.ends_with('&') { name.pop(); }
+            name.push_str(" ByRef");
         }
-    }
+        name
+    }).collect();
+    if vararg { names.push("...".into()); }
+    names.join(", ")
 }
 
-fn parameter_infos(rt: &mut CilCtx, m: MethodId, member: &Value) -> R<Vec<Value>> {
-    let (params, _) = signature(rt, m)?;
+fn parameter_infos(rt: &mut CilCtx, m: MethodId, member: &Value, return_only: bool) -> R<Vec<Value>> {
+    let (params, ret) = signature(rt, m)?;
     let (asm, rid) = {
         let md = rt.ts.method(m);
         (md.asm, md.rid)
     };
     let names = rt.ts.universe.get(asm).param_names(rid);
+    let rows = rt.ts.universe.get(asm).param_rows(rid);
     let pi = rt.ts.known_type("System.Reflection.ParameterInfo");
     let pi = rt.lift(pi)?;
-    let mut out = Vec::with_capacity(params.len());
-    for (i, &p) in params.iter().enumerate() {
+    let selected = if return_only { std::slice::from_ref(&ret) } else { params.as_slice() };
+    let mut out = Vec::with_capacity(selected.len());
+    for (i, &p) in selected.iter().enumerate() {
+        let sequence = if return_only { 0 } else { i + 1 };
         let info = rt.new_object(pi)?;
-        let name = names.iter().find(|(pos, _)| *pos as usize == i + 1).map(|(_, n)| *n);
+        let name = names.iter().find(|(pos, _)| *pos as usize == sequence).map(|(_, n)| *n);
+        let attrs = rows.iter().find(|(pos, _, _)| *pos as usize == sequence).map_or(0, |(_, attrs, _)| i32::from(*attrs));
         let name = match name {
             Some(n) => rt.new_string(n)?,
             None => Value::Null,
@@ -127,7 +183,8 @@ fn parameter_infos(rt: &mut CilCtx, m: MethodId, member: &Value) -> R<Vec<Value>
         let class = rt.type_object(p)?;
         set_named(rt, &info, pi, "NameImpl", name)?;
         set_named(rt, &info, pi, "ClassImpl", class)?;
-        set_named(rt, &info, pi, "PositionImpl", Value::i4(i as i32))?;
+        set_named(rt, &info, pi, "PositionImpl", Value::i4(sequence as i32 - 1))?;
+        set_named(rt, &info, pi, "AttrsImpl", Value::i4(attrs))?;
         set_named(rt, &info, pi, "MemberImpl", member.clone())?;
         out.push(info);
     }
@@ -136,15 +193,7 @@ fn parameter_infos(rt: &mut CilCtx, m: MethodId, member: &Value) -> R<Vec<Value>
 
 fn matches_flags(rt: &CilCtx, m: MethodId, flags: i32, declared: TypeId) -> bool {
     let md = rt.ts.method(m);
-    if flags & DECLARED_ONLY != 0 && md.owner != declared {
-        return false;
-    }
-    let public = md.flags & ACCESS_MASK == ACCESS_PUBLIC;
-    if (public && flags & PUBLIC == 0) || (!public && flags & NON_PUBLIC == 0) {
-        return false;
-    }
-    let is_static = md.is_static();
-    (is_static && flags & STATIC != 0) || (!is_static && flags & INSTANCE != 0)
+    visible(flags, md.flags, md.is_static(), md.owner != declared)
 }
 
 /// The methods `flags` selects on `t` and its base classes, most derived first. A method an
@@ -159,10 +208,7 @@ fn selected_methods(rt: &mut CilCtx, t: TypeId, flags: i32) -> Vec<MethodId> {
                 continue;
             }
             let md = rt.ts.method(m);
-            if c != t && (md.flags & ACCESS_MASK == ACCESS_PRIVATE || (md.is_static() && flags & FLATTEN_HIERARCHY == 0)) {
-                continue;
-            }
-            let hidden = out.iter().any(|&o| {
+            let hidden = c != t && out.iter().any(|&o| {
                 let od = rt.ts.method(o);
                 // Overloads on the same declaring type never hide one another.
                 od.owner != md.owner && od.name == md.name && od.is_static() == md.is_static()
@@ -180,14 +226,15 @@ fn selected_methods(rt: &mut CilCtx, t: TypeId, flags: i32) -> Vec<MethodId> {
     out
 }
 
-fn param_types_match(rt: &mut CilCtx, m: MethodId, types: &[TypeId]) -> bool {
-    match rt.ts.sig_types(m, &[]) {
-        Some((p, _)) => p == types,
-        None => false,
+/// Only failures from the invoked method or initializer are wrapped.
+/// Host interruptions and stack stops must unwind unchanged.
+pub(super) fn invocation_result<T>(rt: &mut CilCtx, result: R<T>, wrap: bool) -> R<T> {
+    match result {
+        Err(e) if wrap && crate::exceptions::catchable(&e) => Err(wrap_invocation(rt, e)),
+        other => other,
     }
 }
 
-/// An exception of CoreLib type `name` wrapping `inner`.
 fn wrap_invocation(rt: &mut CilCtx, inner: Value) -> Value {
     let build = |rt: &mut CilCtx| -> R<Value> {
         let t = rt.ts.known_type("System.Reflection.TargetInvocationException");
@@ -203,92 +250,6 @@ fn wrap_invocation(rt: &mut CilCtx, inner: Value) -> Value {
         Ok(obj)
     };
     build(rt).unwrap_or(inner)
-}
-
-fn argument_value(rt: &mut CilCtx, arg: &Value, t: TypeId) -> R<Value> {
-    if !rt.ts.is_value_type(t) {
-        return Ok(arg.clone());
-    }
-    if arg.is_null() {
-        return rt.null_ref();
-    }
-    if rt.ts.prim_of_type(t).is_some() {
-        return rt.unbox_value(arg, t);
-    }
-    // The callee reads the full layout of t from this address. An unrelated
-    // box, even one whose type is assignable to t, cannot provide that storage.
-    // invoke_method keeps the owning argument or receiver live across the call.
-    if let Some(o) = obj_of(arg) {
-        if o.type_id() == t {
-            return Ok(Value::Ptr(o.body() as usize));
-        }
-    }
-    Err(rt.exc(RtExc::Other { type_name: "System.ArgumentException".into(), message: "Expected a box of the declared value type.".into() }))
-}
-
-fn return_value(rt: &mut CilCtx, result: Value, ret: TypeId, returns: bool) -> R<Value> {
-    if !returns {
-        return Ok(Value::Null);
-    }
-    if !rt.ts.is_value_type(ret) {
-        return Ok(result);
-    }
-    if rt.ts.prim_of_type(ret).is_some() {
-        return rt.box_value(ret, &result);
-    }
-    let boxed = rt.new_object(ret)?;
-    if let (Some(o), Value::Ptr(src)) = (obj_of(&boxed), &result) {
-        let size = rt.ts.ty(ret).obj.size.get() as usize;
-        let refs = rt.ts.ty(ret).mt.ref_offsets().to_vec();
-        // SAFETY: the result is a struct of the return type and the box has room for one.
-        unsafe { crate::valuetypes::copy_value(o.body() as usize, *src, size, &refs) };
-    }
-    Ok(boxed)
-}
-
-fn arity_error(rt: &mut CilCtx) -> Value {
-    rt.exc(RtExc::Other { type_name: "System.Reflection.TargetParameterCountException".into(), message: "Parameter count mismatch.".into() })
-}
-
-fn invoke_method(rt: &mut CilCtx, m: MethodId, receiver: &Value, args: &Value) -> R<Value> {
-    let (ptypes, ret) = signature(rt, m)?;
-    let returns = rt.ts.method(m).sig().returns_value();
-    let is_static = rt.ts.method(m).is_static();
-    let given: Vec<Value> = match obj_of(args) {
-        Some(o) => (0..o.len()).map(|i| unsafe { load_elem(o, Store::Ref, i) }).collect(),
-        None => Vec::new(),
-    };
-    if given.len() != ptypes.len() {
-        return Err(arity_error(rt));
-    }
-    let mut argv = Vec::with_capacity(ptypes.len() + 1);
-    let mut target = m;
-    if !is_static {
-        if receiver.is_null() {
-            return Err(rt.exc(RtExc::Other { type_name: "System.Reflection.TargetException".into(), message: "Non-static method requires a target.".into() }));
-        }
-        let owner = rt.ts.method(m).owner;
-        if rt.ts.is_value_type(owner) {
-            argv.push(argument_value(rt, receiver, owner)?);
-        } else {
-            argv.push(receiver.clone());
-            if rt.ts.method(m).is_virtual() {
-                if let Some(ty) = rt.type_of_value(receiver) {
-                    if let Ok(t) = rt.ts.virtual_target(ty, m) {
-                        target = t;
-                    }
-                }
-            }
-        }
-    }
-    for (a, &p) in given.iter().zip(&ptypes) {
-        argv.push(argument_value(rt, a, p)?);
-    }
-    let f = rt.method_value(target);
-    match rt.call_func(f, &argv) {
-        Ok(r) => return_value(rt, r, ret, returns),
-        Err(e) => Err(wrap_invocation(rt, e)),
-    }
 }
 
 #[lumen_bind::module(name = "methodinfo")]
@@ -311,7 +272,34 @@ pub mod methodinfo {
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_ReflectedType()"))]
     pub fn reflected_type(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
-        declaring_type(rt, this)
+        let m = method_of(rt, &this)?;
+        let t = reflected_on(rt, m, &this);
+        rt.type_object(t)
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::Equals(object)"))]
+    pub fn equals(rt: &mut CilCtx, this: Value, other: Value) -> Result<bool, Value> {
+        if rt.type_of_value(&other) != rt.type_of_value(&this) {
+            return Ok(false);
+        }
+        let m = method_of(rt, &this)?;
+        Ok(method_of(rt, &other)? == m && reflected_on(rt, m, &this) == reflected_on(rt, m, &other))
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::GetHashCode()"))]
+    pub fn hash_code(rt: &mut CilCtx, this: Value) -> Result<i32, Value> {
+        let m = method_of(rt, &this)?;
+        let t = reflected_on(rt, m, &this);
+        Ok((m.0 ^ t.0.rotate_left(16)) as i32)
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_IsCollectible()"))]
+    pub fn collectible(rt: &mut CilCtx, this: Value) -> Result<bool, Value> {
+        use super::super::assembly::collectible_type;
+        let m = method_of(rt, &this)?;
+        Ok(collectible_type(rt, reflected_on(rt, m, &this))
+            || collectible_type(rt, rt.ts.method(m).owner)
+            || rt.ts.method_inst(m).is_some_and(|i| i.args.method.iter().any(|&a| collectible_type(rt, a))))
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_Attributes()"))]
@@ -353,85 +341,103 @@ pub mod methodinfo {
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_IsGenericMethodDefinition()"))]
     pub fn is_generic_method_definition(rt: &mut CilCtx, this: Value) -> Result<bool, Value> {
-        is_generic_method(rt, this)
+        let m = method_of(rt, &this)?;
+        Ok(generic::definition(rt, m))
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_ContainsGenericParameters()"))]
     pub fn contains_generic_parameters(rt: &mut CilCtx, this: Value) -> Result<bool, Value> {
-        is_generic_method(rt, this)
+        let m = method_of(rt, &this)?;
+        Ok(generic::open(rt, m))
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::GetBaseDefinition()"))]
-    pub fn base_definition(this: Value) -> Value {
-        this
+    pub fn base_definition(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
+        let m = method_of(rt, &this)?;
+        let md = rt.ts.method(m);
+        let owner = md.owner;
+        if !md.is_virtual() || md.is_static() || rt.ts.ty(owner).kind == TypeKind::Interface {
+            return Ok(this);
+        }
+        let dispatch = rt.ts.ensure_dispatch(owner);
+        rt.lift(dispatch)?;
+        let def = generic::declaration(rt, m)?;
+        let Some(slot) = rt.ts.method(def).vslot.get() else { return Ok(this) };
+        let mut current = Some(owner);
+        let mut base = def;
+        while let Some(t) = current {
+            let Some(&entry) = rt.ts.ty(t).vtable.get(slot as usize) else { break };
+            base = entry;
+            current = rt.ts.base_of(t);
+        }
+        method_info(rt, base)
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::GetParameters()"))]
     pub fn parameters(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
         let m = method_of(rt, &this)?;
-        let infos = parameter_infos(rt, m, &this)?;
-        let t = rt.ts.known_type("System.Reflection.ParameterInfo");
-        let t = rt.lift(t)?;
-        let arr = rt.new_array_of(t, infos.len() as i64)?;
-        store_elems(&arr, &infos);
-        Ok(arr)
+        let infos = parameter_infos(rt, m, &this, false)?;
+        rt.new_ref_array("System.Reflection.ParameterInfo", &infos)
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_ReturnParameter()"))]
+    pub fn return_parameter(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
+        let m = method_of(rt, &this)?;
+        let mut infos = parameter_infos(rt, m, &this, true)?;
+        Ok(infos.remove(0))
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::ToString()"))]
     pub fn to_string(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
         let m = method_of(rt, &this)?;
         let (params, ret) = signature(rt, m)?;
-        let ps: Vec<String> = params.iter().map(|&p| type_display(rt, p)).collect();
-        let s = format!("{} {}({})", type_display(rt, ret), rt.ts.method(m).name, ps.join(", "));
+        let ps = display_parameters(rt, &params, rt.ts.method(m).sig().vararg);
+        let args = generic::method_arguments(rt, m)?;
+        let suffix = if args.is_empty() { String::new() } else {
+            let names: Vec<_> = args.iter().map(|&a| type_display(rt, a)).collect();
+            format!("[{}]", names.join(","))
+        };
+        let s = format!("{} {}{}({ps})", type_display(rt, ret), rt.ts.method(m).name, suffix);
         rt.new_string(&s)
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::Invoke/5"))]
-    pub fn invoke(rt: &mut CilCtx, this: Value, target: Value, _flags: i32, _binder: Value, args: Value, _culture: Value) -> Result<Value, Value> {
+    pub fn invoke(rt: &mut CilCtx, this: Value, target: Value, flags: i32, binder: Value, args: Value, culture: Value) -> Result<Value, Value> {
         let m = method_of(rt, &this)?;
-        invoke_method(rt, m, &target, &args)
+        invoke_method(rt, m, &target, &args, Binding::new(flags, binder, culture))
     }
 
-    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::GetCustomAttributes/1"))]
-    pub fn custom_attributes_all(rt: &mut CilCtx, this: Value, _inherit: i32) -> Result<Value, Value> {
+    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::GetParentDefinition()"))]
+    pub fn parent_method(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
         let m = method_of(rt, &this)?;
-        crate::corelib::natives::attributes::method_attributes(rt, m, None)
-    }
-
-    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::GetCustomAttributes/2"))]
-    pub fn custom_attributes_of(rt: &mut CilCtx, this: Value, attribute: Value, _inherit: i32) -> Result<Value, Value> {
-        let m = method_of(rt, &this)?;
-        let Some(w) = rt.type_of_type_object(&attribute) else { return rt.null_ref() };
-        crate::corelib::natives::attributes::method_attributes(rt, m, Some(w))
-    }
-
-    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::IsDefined/2"))]
-    pub fn is_defined(rt: &mut CilCtx, this: Value, attribute: Value, _inherit: i32) -> Result<bool, Value> {
-        let m = method_of(rt, &this)?;
-        let Some(w) = rt.type_of_type_object(&attribute) else { return rt.null_ref() };
-        let found = crate::corelib::natives::attributes::method_attributes(rt, m, Some(w))?;
-        Ok(obj_of(&found).is_some_and(|o| !o.is_empty()))
+        match parent_definition(rt, m)? {
+            Some(p) => method_info(rt, p),
+            None => Ok(Value::Null),
+        }
     }
 
     #[op(rename(cil = "override System.RuntimeType::GetMethodImplCommon/7"))]
-    pub fn get_method_impl(rt: &mut CilCtx, this: Value, name: Value, _generic_count: i32, flags: i32, _binder: Value, _call_conv: i32, types: Value, _modifiers: Value) -> Result<Value, Value> {
+    pub fn get_method_impl(rt: &mut CilCtx, this: Value, name: Value, generic_count: i32, flags: i32, _binder: Value, _call_conv: i32, types: Value, _modifiers: Value) -> Result<Value, Value> {
         let t = receiver(rt, &this)?;
-        let Some(wanted) = string_of(&name) else { return rt.null_ref() };
-        let wanted_types = if types.is_null() { None } else { Some(types_of_array(rt, &types)?) };
+        let wanted = member_name(rt, &name, "name")?;
+        let wanted_types = if types.is_null() {
+            None
+        } else {
+            Some(types_of_array(rt, &types)?.into_iter().map(Some).collect::<Vec<_>>())
+        };
+        let mut candidates = Vec::new();
         for m in selected_methods(rt, t, flags) {
-            let n = rt.ts.method(m).name.to_string();
-            let same = if flags & IGNORE_CASE != 0 { n.eq_ignore_ascii_case(&wanted) } else { n == wanted };
-            if !same {
+            let n = rt.ts.method(m).name;
+            let same = same_name(n, &wanted, flags & IGNORE_CASE != 0);
+            if !same || (generic_count >= 0 && rt.ts.method(m).sig().generic_arity as i32 != generic_count) {
                 continue;
             }
-            if let Some(ts) = &wanted_types {
-                if !param_types_match(rt, m, ts) {
-                    continue;
-                }
-            }
-            return method_info(rt, m);
+            candidates.push(m);
         }
-        Ok(Value::Null)
+        match construct::select(rt, &candidates, flags, wanted_types.as_deref(), false)? {
+            Some(m) => reflected_method(rt, m, t),
+            None => Ok(Value::Null),
+        }
     }
 
     #[op(rename(cil = "override System.RuntimeType::GetPropertyImpl/6"))]
@@ -441,7 +447,33 @@ pub mod methodinfo {
 
     #[op(rename(cil = "override System.Reflection.RuntimePropertyInfo::get_PropertyType()"))]
     pub fn property_type(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
-        property::property_type(rt, &this)
+        let (_, ty) = property::signature_of(rt, &this)?;
+        rt.type_object(ty)
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimePropertyInfo::GetIndexParameters()"))]
+    pub fn index_parameters(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
+        let (get, set) = property::accessors(rt, &this)?;
+        let Some(m) = get.or(set) else { return rt.bad_program("property without an accessor") };
+        let mut infos = parameter_infos(rt, m, &this, false)?;
+        if get.is_none() {
+            infos.pop();
+        }
+        rt.new_ref_array("System.Reflection.ParameterInfo", &infos)
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimePropertyInfo::ToString()"))]
+    pub fn property_to_string(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
+        let (args, value) = property::signature_of(rt, &this)?;
+        let Some(ty) = rt.type_of_value(&this) else { return rt.null_ref() };
+        let Value::Obj(g) = &this else { return rt.null_ref() };
+        let name = read_field(g, field_aux(rt, ty, "m_name")?);
+        let name = member_name(rt, &name, "name")?;
+        let mut text = format!("{} {name}", type_display(rt, value));
+        if !args.is_empty() {
+            text.push_str(&format!(" [{}]", display_parameters(rt, &args, false)));
+        }
+        rt.new_string(&text)
     }
 
     #[op(rename(cil = "override System.RuntimeType::GetConstructors/1"))]
@@ -455,11 +487,7 @@ pub mod methodinfo {
                 infos.push(method_info(rt, m)?);
             }
         }
-        let et = rt.ts.known_type("System.Reflection.ConstructorInfo");
-        let et = rt.lift(et)?;
-        let arr = rt.new_array_of(et, infos.len() as i64)?;
-        store_elems(&arr, &infos);
-        Ok(arr)
+        rt.new_ref_array("System.Reflection.ConstructorInfo", &infos)
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeConstructorInfo::GetParameters()"))]
@@ -468,7 +496,7 @@ pub mod methodinfo {
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeConstructorInfo::Invoke/4"))]
-    pub fn invoke_constructor(rt: &mut CilCtx, this: Value, _flags: i32, _binder: Value, args: Value, _culture: Value) -> Result<Value, Value> {
+    pub fn invoke_constructor(rt: &mut CilCtx, this: Value, flags: i32, binder: Value, args: Value, culture: Value) -> Result<Value, Value> {
         let m = method_of(rt, &this)?;
         let md = rt.ts.method(m);
         if !md.is_ctor() || md.is_static() {
@@ -482,13 +510,38 @@ pub mod methodinfo {
             return Err(rt.exc(RtExc::Other { type_name: "System.MemberAccessException".into(), message: "Cannot construct an abstract or open type.".into() }));
         }
         if !matches!(ty.kind, TypeKind::Struct | TypeKind::Class) || ty.name.as_ref() == "System.String"
-            || rt.ts.is_byref_like(owner) || rt.ts.is_nullable(owner)
+            || rt.ts.is_byref_like(owner)
         {
             return Err(rt.exc(RtExc::Other { type_name: "System.NotSupportedException".into(), message: "This type needs a specialized constructor.".into() }));
         }
+        if md.sig().params.len() != obj_of(&args).map_or(0, |o| o.len()) {
+            return Err(exception(rt, "System.Reflection.TargetParameterCountException", "Parameter count mismatch."));
+        }
         let instance = rt.new_object(owner)?;
-        invoke_method(rt, m, &instance, &args)?;
+        invoke_method(rt, m, &instance, &args, Binding::new(flags, binder, culture))?;
+        if rt.ts.is_nullable(owner) {
+            let Some(o) = obj_of(&instance) else { return rt.null_ref() };
+            return box_data(rt, owner, o.body() as usize, false);
+        }
         Ok(instance)
+    }
+
+    #[op(rename(cil = "override System.RuntimeType::GetInterfaces()"))]
+    pub fn get_interfaces(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
+        let t = receiver(rt, &this)?;
+        let interfaces = interface::interfaces(rt, t)?;
+        super::super::reflection::type_array(rt, &interfaces, false)
+    }
+
+    #[op(rename(cil = "override System.RuntimeType::GetInterface/2"))]
+    pub fn get_interface(rt: &mut CilCtx, this: Value, name: Value, ignore_case: bool) -> Result<Value, Value> {
+        let t = receiver(rt, &this)?;
+        interface::find(rt, t, &name, ignore_case)
+    }
+
+    #[op(rename(cil = "override System.RuntimeType::GetInterfaceMap/1"))]
+    pub fn get_interface_map(rt: &mut CilCtx, this: Value, iface: Value) -> Result<Value, Value> {
+        interface::mapping(rt, &this, &iface)
     }
 
     #[op(rename(cil = "override System.RuntimeType::GetMethods/1"))]
@@ -496,13 +549,9 @@ pub mod methodinfo {
         let t = receiver(rt, &this)?;
         let mut infos = Vec::new();
         for m in selected_methods(rt, t, flags) {
-            infos.push(method_info(rt, m)?);
+            infos.push(reflected_method(rt, m, t)?);
         }
-        let et = rt.ts.known_type("System.Reflection.MethodInfo");
-        let et = rt.lift(et)?;
-        let arr = rt.new_array_of(et, infos.len() as i64)?;
-        store_elems(&arr, &infos);
-        Ok(arr)
+        rt.new_ref_array("System.Reflection.MethodInfo", &infos)
     }
 
     #[op(rename(cil = "override System.Delegate::GetMethodImpl()"))]
@@ -515,9 +564,9 @@ pub mod methodinfo {
 
     #[op(rename(cil = "override System.Delegate::DynamicInvokeImpl/1"))]
     pub fn dynamic_invoke(rt: &mut CilCtx, this: Value, args: Value) -> Result<Value, Value> {
-        let Some(m) = crate::delegates::delegate_method(rt, &this) else { return rt.null_ref() };
-        let target = crate::delegates::delegate_target(rt, &this);
-        invoke_method(rt, m, &target, &args)
+        let Some(dt) = rt.type_of_value(&this) else { return rt.null_ref() };
+        let slot = binding::invoke_slot(rt, dt)?;
+        invoke_method(rt, slot, &this, &args, Binding::DEFAULT)
     }
 
     #[op(rename(cil = "override System.MulticastDelegate::GetMethodImpl()"))]
@@ -525,29 +574,24 @@ pub mod methodinfo {
         delegate_method(rt, this)
     }
 
-    fn make_delegate(rt: &mut CilCtx, delegate_type: Value, target: Value, method: Value) -> Result<Value, Value> {
-        let Some(dt) = rt.type_of_type_object(&delegate_type) else { return rt.null_ref() };
-        let m = method_of(rt, &method)?;
-        let ptr = crate::delegates::FnPtr::Method(m).encode();
-        crate::delegates::new_delegate(rt, dt, target, ptr)
+    #[op(rename(cil = "override System.Delegate::CreateDelegate(System.Type,System.Reflection.MethodInfo,bool)"))]
+    pub fn create_delegate(rt: &mut CilCtx, ty: Value, method: Value, required: bool) -> Result<Value, Value> {
+        binding::create(rt, &ty, None, &method, required)
     }
 
-    #[op(rename(cil = "override System.Delegate::CreateDelegate/3"))]
-    pub fn create_delegate_three(rt: &mut CilCtx, delegate_type: Value, a: Value, b: Value) -> Result<Value, Value> {
-        if crate::objects::obj_of(&a).is_some_and(|_| crate::objects::obj_of(&b).is_some()) {
-            return make_delegate(rt, delegate_type, a, b);
-        }
-        make_delegate(rt, delegate_type, Value::Null, a)
+    #[op(rename(cil = "override System.Delegate::CreateDelegate(System.Type,object,System.Reflection.MethodInfo,bool)"))]
+    pub fn create_delegate_target(rt: &mut CilCtx, ty: Value, first: Value, method: Value, required: bool) -> Result<Value, Value> {
+        binding::create(rt, &ty, Some(first), &method, required)
     }
 
-    #[op(rename(cil = "override System.Delegate::CreateDelegate/2"))]
-    pub fn create_delegate(rt: &mut CilCtx, delegate_type: Value, method: Value) -> Result<Value, Value> {
-        make_delegate(rt, delegate_type, Value::Null, method)
+    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::CreateDelegate(System.Type)"))]
+    pub fn method_delegate(rt: &mut CilCtx, this: Value, ty: Value) -> Result<Value, Value> {
+        binding::create(rt, &ty, None, &this, true)
     }
 
-    #[op(rename(cil = "override System.Delegate::CreateDelegate/4"))]
-    pub fn create_delegate_target_checked(rt: &mut CilCtx, delegate_type: Value, target: Value, method: Value, _throw: i32) -> Result<Value, Value> {
-        make_delegate(rt, delegate_type, target, method)
+    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::CreateDelegate(System.Type,object)"))]
+    pub fn method_target(rt: &mut CilCtx, this: Value, ty: Value, first: Value) -> Result<Value, Value> {
+        binding::create(rt, &ty, Some(first), &this, true)
     }
 
     #[op(rename(cil = "override System.Exception::get_TargetSite()"))]
@@ -559,17 +603,17 @@ pub mod methodinfo {
         }
     }
 
-    #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_MethodHandle()"))]
-    pub fn method_handle(rt: &mut CilCtx, _this: Value) -> Result<Value, Value> {
-        Err(rt.exc(RtExc::Other { type_name: "System.NotSupportedException".into(), message: "RuntimeMethodHandle is not supported.".into() }))
-    }
-
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_Module()"))]
-    pub fn module(rt: &mut CilCtx, _this: Value) -> Result<Value, Value> {
-        Ok(rt.objs.module_obj.clone().unwrap_or(Value::Null))
+    pub fn module(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
+        let m = method_of(rt, &this)?;
+        let asm = rt.ts.method(m).asm;
+        super::super::assembly::module_for(rt, asm)
     }
 }
 
 pub fn install(table: &mut crate::bind::Table) {
     crate::bind::install::<methodinfo::Module>(table);
+    construct::install(table);
+    generic::install(table);
+    handles::install(table);
 }

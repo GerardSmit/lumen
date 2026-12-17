@@ -12,10 +12,12 @@ pub(crate) fn extension() -> Extension {
         name: "console",
         modules: &[
             lumen_host::namespace::<console_ns::Module>,
+            #[cfg(feature = "node")]
             lumen_host::namespace::<console_internal::Module>,
         ],
         state_init: Some(|state: &mut OpState| {
             state.put(ConsoleOut::default());
+            #[cfg(feature = "node")]
             state.put(ConsoleFlags::default());
         }),
         js_init: None,
@@ -44,6 +46,7 @@ impl Default for ConsoleOut {
 /// `process.stderr` streams are unmaterialised (so there is no `write` to have patched), no
 /// group indentation is active, and `util.inspect.defaultOptions` is untouched. Otherwise the
 /// call goes to the glue's `slow` function, which owns those semantics.
+#[cfg(feature = "node")]
 #[derive(Default)]
 struct ConsoleFlags {
     live: [bool; 2],
@@ -53,13 +56,16 @@ struct ConsoleFlags {
     watch: Option<Watch>,
 }
 
+#[cfg(feature = "node")]
 struct Watch {
     process: Value,
     getters: [Value; 2],
 }
 
+#[cfg(feature = "node")]
 const STREAM_KEYS: [&str; 2] = ["stdout", "stderr"];
 
+#[cfg(feature = "node")]
 fn flags(ctx: &mut Ctx) -> &mut ConsoleFlags {
     ctx.host_mut::<ConsoleFlags>()
         .expect("console state installed")
@@ -67,6 +73,7 @@ fn flags(ctx: &mut Ctx) -> &mut ConsoleFlags {
 
 /// Whether `fd`'s JS stream exists or its `process` property was replaced: console must then
 /// write through it.
+#[cfg(feature = "node")]
 fn is_live(ctx: &mut Ctx, fd: usize) -> bool {
     let f = flags(ctx);
     if f.live[fd] {
@@ -77,6 +84,7 @@ fn is_live(ctx: &mut Ctx, fd: usize) -> bool {
     !ctx.own_getter_is(&process, STREAM_KEYS[fd], &getter)
 }
 
+#[cfg(feature = "node")]
 fn fd_index(fd: f64) -> usize {
     (fd == 2.0) as usize
 }
@@ -117,19 +125,26 @@ fn write_text(ctx: &mut Ctx, to_err: bool, text: &str) {
 
 /// Space-joined arguments, one line, to the chosen sink.
 fn write_line(ctx: &mut Ctx, args: &[Value], to_err: bool) -> Result<Value, OpError> {
-    let fd = to_err as usize;
-    let f = flags(ctx);
-    let native = !f.indented && !f.native_off;
-    let slow = f.slow.clone();
-    if native && !is_live(ctx, fd) {
+    #[cfg(feature = "node")]
+    let (native, slow) = {
+        let f = flags(ctx);
+        let native = !f.indented && !f.native_off;
+        let slow = f.slow.clone();
+        (native && !is_live(ctx, to_err as usize), slow)
+    };
+    #[cfg(not(feature = "node"))]
+    let native = true;
+    if native {
         if let Some(text) = ctx.console_format(args) {
             write_text(ctx, to_err, &text);
             return Ok(Value::Undefined);
         }
     }
+    #[cfg(feature = "node")]
     if let Some(slow) = slow {
         let list = ctx.make_array(args.to_vec());
-        return Ok(ctx.invoke(slow, Value::Undefined, &[Value::Num(fd as f64 + 1.0), list])?);
+        let fd = if to_err { 2.0 } else { 1.0 };
+        return Ok(ctx.invoke(slow, Value::Undefined, &[Value::Num(fd), list])?);
     }
     let parts: Vec<String> = args.iter().map(|a| render(ctx, a)).collect();
     write_text(ctx, to_err, &parts.join(" "));
@@ -175,6 +190,7 @@ mod console_ns {
 }
 
 /// Glue-facing primitives; process.js moves them to `process._console` and deletes this.
+#[cfg(feature = "node")]
 #[lumen_bind::module(name = "__console")]
 mod console_internal {
     use super::*;

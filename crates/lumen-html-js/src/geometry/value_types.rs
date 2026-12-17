@@ -46,6 +46,7 @@ fn matrix_dictionary(ctx:&mut Ctx,value:&Value)->OpResult<Matrix> {
     Ok(matrix)
 }
 /// DOMMatrix2DInit: the six 2D components, with each `m` member a conflicting alias of its letter.
+#[cfg(feature = "image")]
 pub(crate) fn matrix_2d_init(ctx:&mut Ctx,value:&Value)->OpResult<[f64;6]> {
     dictionary(value)?;
     let mut aliases=[None;6];

@@ -29,7 +29,7 @@ use std::rc::Rc;
 
 use crate::ast::*;
 use crate::bigint::JsBigInt;
-use crate::token::{KEYWORDS, PUNCTUATORS};
+use crate::spelling::{KEYWORDS, PUNCTUATORS};
 
 const MAGIC: u32 = 0x4c_53_4e_31; // "LSN1"
 /// The split ahead-of-time form (see [`encode_split`]).
@@ -524,8 +524,10 @@ pub(crate) fn encode_split(
 
 const SCRIPT_CACHE_MAGIC: &[u8; 8] = b"LUMENSC2";
 /// An encoded function body above this is not worth keeping: it would dominate the blob.
+#[cfg(feature = "compiler")]
 const MAX_BODY_BYTES: usize = 32 << 20;
 /// Cap on the bodies recorded in one run.
+#[cfg(feature = "compiler")]
 const MAX_FRESH_BYTES: usize = 256 << 20;
 
 #[derive(Clone, Copy)]
@@ -558,6 +560,7 @@ struct BodyState {
     fresh: Vec<u8>,
     index: HashMap<(u32, u32), BodyLoc>,
     /// Ranges not worth recording (over the size cap), so a re-parse does not encode them again.
+    #[cfg(feature = "compiler")]
     skipped: std::collections::HashSet<(u32, u32)>,
     dirty: bool,
 }
@@ -600,6 +603,7 @@ fn ctx_bits(c: &LazyCtx) -> u16 {
 }
 
 /// What a body's bytes must agree with before they stand in for a parse of that range.
+#[cfg(feature = "compiler")]
 fn enc_body_header(w: &mut Writer, lazy: &LazyBody, expr_body: bool) {
     w.uv(lazy.line as u64);
     w.bool(lazy.html_comments);
@@ -607,6 +611,7 @@ fn enc_body_header(w: &mut Writer, lazy: &LazyBody, expr_body: bool) {
     w.bool(expr_body);
 }
 
+#[cfg(feature = "compiler")]
 fn encode_body(body: &[Stmt], lazy: &LazyBody, src: &crate::srctext::Src, expr_body: bool) -> Option<Vec<u8>> {
     let mut w = Writer {
         buf: Vec::new(),
@@ -630,6 +635,7 @@ fn encode_body(body: &[Stmt], lazy: &LazyBody, src: &crate::srctext::Src, expr_b
     (!w.foreign).then_some(w.buf)
 }
 
+#[cfg(feature = "compiler")]
 fn decode_body(bytes: &[u8], lazy: &LazyBody, src: &crate::srctext::Src, expr_body: bool) -> R<Vec<Stmt>> {
     let mut r = Reader {
         buf: bytes,
@@ -668,6 +674,7 @@ impl BodyCache {
 
     /// The decoded body of `lazy`, exactly as parsing its range would give, if the cache holds
     /// it and it decodes.
+    #[cfg(feature = "compiler")]
     pub(crate) fn lookup(self: &Rc<Self>, lazy: &LazyBody, expr_body: bool) -> Option<Vec<Stmt>> {
         if self.closed.get() {
             return None;
@@ -696,6 +703,7 @@ impl BodyCache {
     }
 
     /// Remember the body just parsed for `lazy`, unless the cache already holds that range.
+    #[cfg(feature = "compiler")]
     pub(crate) fn record(&self, lazy: &LazyBody, expr_body: bool, body: &[Stmt]) {
         if !self.record || self.closed.get() {
             return;
@@ -1115,7 +1123,7 @@ impl SplitUnit {
             aot: Some(Rc::new(crate::precompiled::AotBody {
                 unit: self.clone(),
                 idx: i,
-                #[cfg(feature = "compiler")]
+                #[cfg(feature = "jit")]
                 native_children: OnceCell::new(),
             })),
             body_cache: None,
@@ -1164,7 +1172,7 @@ impl SplitUnit {
     /// its temporary list, then re-decode fresh prototypes on the first call.
     /// Keep edges strictly parent to child. The unit itself owns only weak
     /// references, so releasing a top-level function still releases its tree.
-    #[cfg(feature = "compiler")]
+    #[cfg(feature = "jit")]
     pub(crate) fn retain_native_children(&self, funcs: &[Rc<Function>]) -> R<()> {
         for (i, f) in funcs.iter().enumerate() {
             if matches!(f.code.get(), Some(Some(_))) {
@@ -2727,7 +2735,7 @@ fn dec_declkind(r: &mut Reader) -> R<DeclKind> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::{decode, decode_shared, encode};
     use crate::ast::{Expr, Stmt};

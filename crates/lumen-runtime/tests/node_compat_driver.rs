@@ -573,10 +573,12 @@ fn net_write_before_connect_waits_for_the_connection_body() {
 /// A request ended in the tick it was made: its DATA frame must go out after the connection
 /// preface, SETTINGS and HEADERS, not ahead of them (which the peer answers with a reset).
 #[test]
+#[cfg(feature = "http2")]
 fn http2_request_ended_before_connect_keeps_frame_order() {
     on_engine_stack(http2_request_ended_before_connect_keeps_frame_order_body);
 }
 
+#[cfg(feature = "http2")]
 fn http2_request_ended_before_connect_keeps_frame_order_body() {
     let (mut rt, out) = runtime();
     eval_ok(

@@ -796,6 +796,7 @@ fn stream_id() -> String {
     format!("media-stream-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+#[cfg(feature = "image")]
 fn stream_with_canvas_track(
     ctx: &mut Ctx,
     source: VideoFrameSource,
@@ -856,6 +857,7 @@ fn dispatch_track_event(ctx: &mut Ctx, track: &TrackData, kind: &str) -> OpResul
     crate::events::dispatch_event(ctx, This(target), event).map(|_| ())
 }
 
+#[cfg(feature = "image")]
 pub(crate) fn canvas_capture_stream(
     ctx: &mut Ctx,
     source: VideoFrameSource,
@@ -879,6 +881,7 @@ pub(crate) fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
             "MediaStreamTrack",
             ctx.class_constructor::<DomMediaStreamTrack>(),
         ),
+        #[cfg(feature = "image")]
         (
             "CanvasCaptureMediaStreamTrack",
             ctx.class_constructor::<DomCanvasCaptureMediaStreamTrack>(),
@@ -941,6 +944,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "image")]
     #[test]
     fn canvas_capture_stream_retains_requested_real_frame_and_track_lifecycle() {
         let mut engine = Engine::new();
@@ -1127,6 +1131,7 @@ mod tests {
         assert_eq!(registry.next_delay_ms(), None);
     }
 
+    #[cfg(feature = "image")]
     #[test]
     fn stream_script_mutation_is_silent_and_clone_preserves_canvas_track_type() {
         let mut engine = Engine::new();

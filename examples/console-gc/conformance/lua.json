@@ -1,0 +1,53 @@
+{
+  "language": "lua",
+  "targets": [
+    "ds",
+    "gba",
+    "md",
+    "psx",
+    "gc",
+    "wii",
+    "wiiu",
+    "3ds",
+    "psp",
+    "vita",
+    "n64"
+  ],
+  "profiles": {
+    "scalar": [
+      "absolute",
+      "heading",
+      "round_and_root",
+      "divide",
+      "helper",
+      "logical_and",
+      "loop",
+      "multiply_add",
+      "recursion"
+    ],
+    "storage": [
+      "arrays",
+      "allocation",
+      "strings",
+      "unicode"
+    ],
+    "calls": [
+      "closure",
+      "dispatch",
+      "dispatch_difference",
+      "exceptions"
+    ],
+    "suspension": [
+      "yield",
+      "nested"
+    ],
+    "not_yet": []
+  },
+  "suites": {
+    "luau": {
+      "not_yet": "38d184062e9e79b6fc04b9a8770f1ed6d78ae55f73a6a26dbfdc524b401f2d86",
+      "required": {},
+      "excluded": {}
+    }
+  }
+}

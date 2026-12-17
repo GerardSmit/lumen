@@ -12,7 +12,7 @@ from elftools.elf.elffile import ELFFile
 import unicorn as u
 from unicorn import mips_const as mips, ppc_const as ppc
 
-from check import HERE, TARGETS, Target, machine
+from check import HERE, descriptor, machine
 
 PLATFORMS = ("ds", "gc", "wii", "wiiu", "3ds", "vita", "gba", "psp", "psx", "n64", "md")
 AUX = 0x1F000000
@@ -42,8 +42,7 @@ def load(cpu, elf, mask):
 
 
 def verify(name, path):
-    target = (Target("m68k-unknown-none-elf", "m68k", "M68000", "", None, True)
-              if name == "md" else TARGETS[name])
+    target = descriptor(name)
     with path.open("rb") as stream:
         elf = ELFFile(stream)
         cpu, args, ret, sp, lr, pc = machine(target, elf.header.e_entry)

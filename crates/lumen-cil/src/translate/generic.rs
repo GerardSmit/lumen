@@ -45,7 +45,7 @@ pub(super) fn kind_of_type(rt: &mut Runtime, t: TypeId) -> Result<Kind> {
     Ok(match rt.ts.ty(t).kind {
         TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_) => Kind::Val,
         TypeKind::Class | TypeKind::Interface | TypeKind::Delegate | TypeKind::SzArray | TypeKind::Array { .. } => Kind::Ref,
-        TypeKind::ByRef | TypeKind::Pointer => Kind::Ptr,
+        TypeKind::ByRef | TypeKind::Pointer | TypeKind::FunctionPointer(_) => Kind::Ptr,
         TypeKind::GenericParam { .. } => return Err("unbound generic parameter".into()),
     })
 }
@@ -62,12 +62,13 @@ impl Translator<'_> {
     /// The lookup index to load method `m` (named by `token`) through, when its instantiation
     /// depends on a shared parameter.
     pub(super) fn dynamic_callee(&mut self, m: MethodId, token: Token) -> Option<u32> {
-        let dep = self
-            .rt
-            .ts
-            .method_inst(m)
-            .is_some_and(|mi| mi.args.class.iter().chain(&mi.args.method).any(|&t| self.depends_on_shared(t)));
-        dep.then(|| self.lookup(LookupKind::Method, token))
+        self.method_depends_on_shared(m).then(|| self.lookup(LookupKind::Method, token))
+    }
+
+    pub(super) fn method_depends_on_shared(&self, m: MethodId) -> bool {
+        self.g.shared && self.rt.ts.method_inst(m).is_some_and(|mi| {
+            mi.args.class.iter().chain(&mi.args.method).any(|&t| self.depends_on_shared(t))
+        })
     }
 
     /// Fail the shared translation when method `m` (named by `token`) is an instantiation that
@@ -82,6 +83,113 @@ impl Translator<'_> {
     pub(super) fn dynamic_field(&mut self, f: FieldId, token: Token) -> Option<u32> {
         let owner = self.rt.ts.field(f).owner;
         self.depends_on_shared(owner).then(|| self.lookup(LookupKind::Field, token))
+    }
+
+    /// RuntimeHelpers' integral enum comparers need no box or virtual call.
+    /// Keep the managed implementation for unusual underlying types, in
+    /// particular floating-point enums whose equality compares raw bits.
+    pub(super) fn enum_intrinsic(&mut self, m: MethodId, t: TypeId) -> Result<bool> {
+        use crate::types::Prim;
+        let md = self.rt.ts.method(m);
+        let equals = md.name == "EnumEquals";
+        let ret = if equals { SigType::Bool } else { SigType::I4 };
+        if !md.is_static() || !self.rt.ts.is_framework(md.asm) || self.rt.ts.ty(t).kind != TypeKind::Enum
+            || md.sig().ret != ret || md.sig().params != [SigType::Type(t), SigType::Type(t)]
+        {
+            return Ok(false);
+        }
+        let (kind, narrow, unsigned) = match self.rt.ts.prim_of_type(t) {
+            Some(Prim::I1) => (Kind::I4, Some(conv::I1), false),
+            Some(Prim::U1) => (Kind::I4, Some(conv::U1), true),
+            Some(Prim::I2) => (Kind::I4, Some(conv::I2), false),
+            Some(Prim::U2) => (Kind::I4, Some(conv::U2), true),
+            Some(Prim::I4) => (Kind::I4, None, false),
+            Some(Prim::U4) => (Kind::I4, None, true),
+            Some(Prim::I8) => (Kind::I8, None, false),
+            Some(Prim::U8) => (Kind::I8, None, true),
+            _ => return Ok(false),
+        };
+        let Some(start) = self.stack.len().checked_sub(2) else { return Ok(false) };
+        if self.stack[start..].iter().any(|e| e.kind != kind) {
+            return Ok(false);
+        }
+        if equals && narrow.is_none() {
+            self.compare_top(Cond::Eq)?;
+            return Ok(true);
+        }
+        let (_, right) = self.pop()?;
+        let (_, left) = self.pop()?;
+        let dst = self.push_slot(Kind::I4)?;
+        let tmp = self.reg(self.w)?;
+        self.max_window = self.max_window.max(2);
+        let cmp = |cond: Cond| extops::with_kinds(cond as u32, kind.tag(), kind.tag());
+        if let Some(conv) = narrow {
+            // Widen each operand with its declared signedness. The primitive
+            // CompareTo overloads for 8/16-bit integers return the difference.
+            let tmp2 = self.reg(self.w + 1)?;
+            let aux = extops::with_kinds(conv, kind.tag(), None);
+            self.ext2(extops::CONV, tmp, left, 0, aux);
+            self.ext2(extops::CONV, tmp2, right, 0, aux);
+            if equals {
+                self.ext2(extops::CMP, dst, tmp, tmp2, cmp(Cond::Eq));
+            } else {
+                self.abc(Op::SubI32, dst, tmp, tmp2);
+            }
+        } else {
+            // Do not subtract the full-width operands: overflow would reverse
+            // the order. The comparisons return 0/1 in int32 registers.
+            let (lt, gt) = if unsigned { (Cond::LtUn, Cond::GtUn) } else { (Cond::Lt, Cond::Gt) };
+            self.ext2(extops::CMP, tmp, left, right, cmp(lt));
+            self.ext2(extops::CMP, dst, left, right, cmp(gt));
+            self.abc(Op::SubI32, dst, dst, tmp);
+        }
+        Ok(true)
+    }
+
+    /// A managed vararg call has a fixed signature on the method and an
+    /// optional tail on its MemberRef. Pass both lists through the ordinary
+    /// VM call window. The callee's vararg frame keeps the tail rooted below
+    /// the fixed arguments until return, including across nested collections.
+    pub(super) fn vararg_site(&mut self, token: Token, target: MethodId, mode: super::objects::CallMode) -> Result<bool> {
+        let md = self.rt.ts.method(target);
+        if !md.sig().vararg {
+            return Ok(false);
+        }
+        if mode != super::objects::CallMode::Call || md.imp != crate::types::MethodImpl::Il || md.inst.is_some()
+            || md.sig().generic_arity != 0 || !md.sig().vararg_params.is_empty()
+        {
+            return Err("unsupported managed vararg target".into());
+        }
+        let (asm, owner, sig) = (md.asm, md.owner, md.sig().clone());
+        let site = if token.table() == Some(TableId::MemberRef) {
+            self.rt.ts.member_ref_sig(self.asm, token.rid())?
+        } else {
+            sig.clone()
+        };
+        let n = sig.arg_count() + site.vararg_params.len();
+        let start = self.stack.len().checked_sub(n).ok_or("vararg argument stack underflow")?;
+        if self.w + 1 + n > MAX_FRAME {
+            return Err("vararg call exceeds the register window".into());
+        }
+        for (j, param) in site.vararg_params.iter().enumerate() {
+            let param = crate::generics::subst(param, &self.g.args);
+            let kind = kind_of(self.rt, self.asm, &param)?;
+            if self.stack[start + sig.arg_count() + j].kind != kind {
+                return Err("vararg argument has an incompatible stack type".into());
+            }
+        }
+        let ret = if sig.returns_value() { Some(kind_of(self.rt, asm, &sig.ret)?) } else { None };
+        let func = self.rt.method_value(target);
+        self.emit_call(n, (Const::Method(target), func), ret, None)?;
+        self.adopt_pins(asm, &sig, Some(owner));
+        if ret == Some(Kind::Val) {
+            // emit_call moved the register result to the evaluation stack.
+            // A struct also needs the normal transfer from the return buffer.
+            self.pop_plain()?;
+            let t = self.struct_type_of(asm, &sig.ret)?;
+            self.take_result(t)?;
+        }
+        Ok(true)
     }
 
     /// The runtime type a type operand (``newobj``, ``castclass``, ``box``, ``ldtoken``, ...) names in
@@ -192,6 +300,9 @@ impl Translator<'_> {
             }
         }
         let CallTarget::Method(decl) = target else { return self.call_target(target, None, super::objects::CallMode::Call) };
+        // Even a concrete receiver can call a method whose declaring type
+        // or method arguments depend on the caller's shared context.
+        self.require_exact(decl, token)?;
         let is_static = self.rt.ts.method(decl).is_static();
         if !is_static && self.rt.ts.method(decl).sig().has_this {
             if self.rt.ts.contains_canon(ct) {

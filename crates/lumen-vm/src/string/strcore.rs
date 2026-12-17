@@ -43,9 +43,9 @@
 //! keeps hashing through `std::hash::Hash` and never fills the cache, so JS code that writes
 //! string bytes directly (the optimizing tier only reads them) needs no invalidation.
 
-use std::alloc::{alloc, dealloc, Layout};
-use std::cell::Cell;
-use std::ptr::NonNull;
+use alloc::alloc::{alloc, dealloc, Layout};
+use core::cell::Cell;
+use core::ptr::NonNull;
 
 #[repr(C, align(8))]
 pub(super) struct Header {
@@ -66,13 +66,13 @@ pub struct StrCore {
     p: NonNull<Header>,
 }
 
-const HDR: usize = std::mem::size_of::<Header>();
+const HDR: usize = core::mem::size_of::<Header>();
 /// Offsets of the header's `u32` byte length and `u32` capacity (with [`ASCII_HINT`]), for a
 /// JIT's inline length.
-pub const LEN_OFFSET: usize = std::mem::offset_of!(Header, len);
-pub const CAP_OFFSET: usize = std::mem::offset_of!(Header, cap);
+pub const LEN_OFFSET: usize = core::mem::offset_of!(Header, len);
+pub const CAP_OFFSET: usize = core::mem::offset_of!(Header, cap);
 /// Offset of the header's strong count (a JIT's inline retain / release).
-pub const STRONG_OFFSET: usize = std::mem::offset_of!(Header, strong);
+pub const STRONG_OFFSET: usize = core::mem::offset_of!(Header, strong);
 /// A strong count at this value never changes again: a string with 2^32 references leaks
 /// rather than wrapping into a premature free.
 pub const STRONG_STICKY: u32 = u32::MAX;
@@ -99,12 +99,13 @@ pub const CONS_MIN: usize = 256;
 pub const CONS_LAYER_BITS: u32 = 3;
 const CONS_ASCII: u32 = 4;
 /// Offsets of a view's root pointer and byte offset (a JIT's inline byte read of a view).
-pub const VIEW_ROOT_OFFSET: usize = std::mem::offset_of!(ViewHdr, root);
-pub const VIEW_OFF_OFFSET: usize = std::mem::offset_of!(ViewHdr, off);
+pub const VIEW_ROOT_OFFSET: usize = core::mem::offset_of!(ViewHdr, root);
+pub const VIEW_OFF_OFFSET: usize = core::mem::offset_of!(ViewHdr, off);
 /// The shortest piece made a view: below it a copy (16-byte header + the bytes) is no bigger
 /// than a view (32-byte header + its registry entry). JS's inline one-byte string compare
 /// relies on views never being that short.
 pub const VIEW_MIN: usize = 32;
+#[cfg(feature = "hosted")]
 /// The shortest root views are taken of (pieces of short strings are copied).
 const VIEW_ROOT_MIN: usize = 256;
 
@@ -120,6 +121,7 @@ struct ViewHdr {
     slot: u32,
 }
 
+#[cfg(feature = "hosted")]
 impl ViewHdr {
     #[inline]
     unsafe fn data(&self) -> *const u8 {
@@ -127,6 +129,7 @@ impl ViewHdr {
     }
 }
 
+#[cfg(feature = "hosted")]
 /// A lazy concatenation: `left + right` until something reads the bytes, then a counted
 /// reference to the one flat buffer holding them (`left`/`right` released). `h.len` is the
 /// total byte length from the start. Chains are flattened and dropped iteratively, so a
@@ -139,6 +142,7 @@ struct ConsHdr {
     flat: Cell<Option<NonNull<Header>>>,
 }
 
+#[cfg(feature = "hosted")]
 /// The registry entry of a root with views.
 struct Root {
     views: Vec<NonNull<ViewHdr>>,
@@ -147,6 +151,7 @@ struct Root {
     bytes: u64,
 }
 
+#[cfg(feature = "hosted")]
 /// Views are on unless `LUMEN_NO_STR_VIEWS` is set (A/B measurement).
 fn views_on() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -161,16 +166,18 @@ fn views_on() -> bool {
     }
 }
 
+#[cfg(feature = "hosted")]
 /// Driver-owned view registry shared only under a coroutine's exclusive ping-pong handoff.
 /// Views can be created on a pooled coroutine thread and dropped/compacted by its driver.
 #[derive(Default)]
 pub struct ViewRegistry {
-    roots: std::cell::RefCell<lumen_common::fasthash::FastMap<usize, Root>>,
+    roots: core::cell::RefCell<lumen_common::fasthash::FastMap<usize, Root>>,
     native_stacks: Cell<usize>,
     generation: Cell<u32>,
     scanned: Cell<u32>,
     skipped: Cell<u32>,
 }
+#[cfg(feature = "hosted")]
 impl ViewRegistry {
     /// A native stack that may borrow view bytes is parked (compaction must wait).
     pub fn start_native_stack(&self) {
@@ -180,32 +187,40 @@ impl ViewRegistry {
         self.native_stacks.set(self.native_stacks.get() - 1);
     }
 }
+#[cfg(feature = "hosted")]
 /// Whether no parked native stack can hold borrowed view bytes (see
 /// [`ViewRegistry::start_native_stack`]).
 pub fn views_can_compact() -> bool {
     ROOTS.with(|state| state.borrow().native_stacks.get() == 0)
 }
 // Like the heap state, access is exclusive because the driver parks while a coroutine runs.
+#[cfg(feature = "hosted")]
 unsafe impl Send for ViewRegistry {}
+#[cfg(feature = "hosted")]
 unsafe impl Sync for ViewRegistry {}
+#[cfg(feature = "hosted")]
 thread_local! {
-    static ROOTS: std::cell::RefCell<std::sync::Arc<ViewRegistry>> =
-        std::cell::RefCell::new(std::sync::Arc::new(ViewRegistry::default()));
+    static ROOTS: core::cell::RefCell<std::sync::Arc<ViewRegistry>> =
+        core::cell::RefCell::new(std::sync::Arc::new(ViewRegistry::default()));
 }
 /// This thread's current registry.
+#[cfg(feature = "hosted")]
 pub fn view_registry_handle() -> std::sync::Arc<ViewRegistry> {
     ROOTS.with(|state| state.borrow().clone())
 }
 /// Make `state` this thread's registry; returns the previous one.
+#[cfg(feature = "hosted")]
 pub fn enter_view_registry(state: std::sync::Arc<ViewRegistry>) -> std::sync::Arc<ViewRegistry> {
-    ROOTS.with(|current| std::mem::replace(&mut *current.borrow_mut(), state))
+    ROOTS.with(|current| core::mem::replace(&mut *current.borrow_mut(), state))
 }
+#[cfg(feature = "hosted")]
 fn with_roots<R>(
-    f: impl FnOnce(&std::cell::RefCell<lumen_common::fasthash::FastMap<usize, Root>>) -> R,
+    f: impl FnOnce(&core::cell::RefCell<lumen_common::fasthash::FastMap<usize, Root>>) -> R,
 ) -> R {
     ROOTS.with(|state| f(&state.borrow().roots))
 }
 
+#[cfg(feature = "hosted")]
 fn bump_generation() {
     ROOTS.with(|state| {
         let s = state.borrow();
@@ -213,8 +228,10 @@ fn bump_generation() {
     });
 }
 
+#[cfg(feature = "hosted")]
 const RESCAN_EVERY: u32 = 32;
 
+#[cfg(feature = "hosted")]
 /// Whether a compaction scan is worth its cost: the registry changed since the last one, or
 /// enough calls passed that a root may have become eligible through plain string drops.
 pub fn scan_due() -> bool {
@@ -235,10 +252,11 @@ pub fn scan_due() -> bool {
 }
 
 fn layout(cap: u32) -> Layout {
-    Layout::from_size_align(HDR + cap as usize, std::mem::align_of::<Header>())
+    Layout::from_size_align(HDR + cap as usize, core::mem::align_of::<Header>())
         .expect("string too large")
 }
 
+#[cfg(feature = "hosted")]
 #[inline(always)]
 fn mem_category() -> lumen_common::memcat::Guard {
     lumen_common::memcat::enter_if_generic(lumen_common::memcat::CategoryTag::STRINGS)
@@ -246,13 +264,24 @@ fn mem_category() -> lumen_common::memcat::Guard {
 
 impl StrCore {
     /// Allocate with `cap` bytes of capacity, seeding `content` (must fit).
+    #[cfg(feature = "hosted")]
     fn alloc(content: &[u8], cap: u32) -> StrCore {
-        debug_assert!(content.len() <= cap as usize);
-        debug_assert!(cap & !CAP_MASK == 0, "capacity claims a flag bit");
+        Self::try_alloc(content, cap).expect("string too large or allocation failed")
+    }
+
+    /// Copy bytes without panicking on exhausted memory or a reserved capacity bit.
+    pub fn try_from_bytes(bytes: &[u8]) -> Option<StrCore> {
+        Self::try_alloc(bytes, u32::try_from(bytes.len()).ok()?)
+    }
+
+    fn try_alloc(content: &[u8], cap: u32) -> Option<StrCore> {
+        if content.len() > cap as usize || cap > CAP_MASK {
+            return None;
+        }
         unsafe {
+            #[cfg(feature = "hosted")]
             let _mem = mem_category();
-            let p = alloc(layout(cap)) as *mut Header;
-            let p = NonNull::new(p).expect("allocation failed");
+            let p = NonNull::new(alloc(layout(cap)) as *mut Header)?;
             // The hint holds for `content`; constructors that append more bytes afterwards
             // re-AND it with the extra bytes' ASCII-ness (see concat2/concat_grown).
             let hint = if content.is_ascii() { ASCII_HINT } else { 0 };
@@ -263,13 +292,14 @@ impl StrCore {
                 spare: Cell::new(0),
             });
             let data = (p.as_ptr() as *mut u8).add(HDR);
-            std::ptr::copy_nonoverlapping(content.as_ptr(), data, content.len());
-            StrCore { p }
+            core::ptr::copy_nonoverlapping(content.as_ptr(), data, content.len());
+            Some(StrCore { p })
         }
     }
 
     /// An exactly sized copy of `bytes`.
     #[inline]
+    #[cfg(feature = "hosted")]
     pub fn from_bytes(bytes: &[u8]) -> StrCore {
         StrCore::alloc(bytes, u32::try_from(bytes.len()).expect("string too large"))
     }
@@ -277,6 +307,7 @@ impl StrCore {
     /// A string filled straight from `read` (the `read(2)` shape: bytes written, 0 at the end),
     /// so the bytes exist once, in the string. `size_hint` is the expected length; a source that
     /// turns out longer grows the buffer. The ASCII hint is left clear.
+    #[cfg(feature = "hosted")]
     pub fn from_reader<E>(
         size_hint: usize,
         mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
@@ -302,7 +333,7 @@ impl StrCore {
                 s.grow_zeroed(cap);
             }
             let cap = (s.hdr().cap.get() & CAP_MASK) as usize;
-            let buf = unsafe { std::slice::from_raw_parts_mut(s.data_mut().add(len), cap - len) };
+            let buf = unsafe { core::slice::from_raw_parts_mut(s.data_mut().add(len), cap - len) };
             let n = read(buf)?;
             if n == 0 {
                 break;
@@ -314,6 +345,7 @@ impl StrCore {
     }
 
     /// Double the capacity of a flag-free, uniquely owned string; the new bytes are zero.
+    #[cfg(feature = "hosted")]
     fn grow_zeroed(&mut self, cap: usize) {
         let grown = (cap * 2).min(CAP_MASK as usize);
         assert!(grown > cap, "string too large");
@@ -321,11 +353,12 @@ impl StrCore {
             let p = std::alloc::realloc(self.p.as_ptr() as *mut u8, layout(cap as u32), HDR + grown);
             self.p = NonNull::new(p as *mut Header).expect("allocation failed");
             self.hdr().cap.set(grown as u32);
-            std::ptr::write_bytes(self.data_mut().add(cap), 0, grown - cap);
+            core::ptr::write_bytes(self.data_mut().add(cap), 0, grown - cap);
         }
     }
 
     #[inline]
+    #[cfg(feature = "hosted")]
     fn data_mut(&mut self) -> *mut u8 {
         unsafe { (self.p.as_ptr() as *mut u8).add(HDR) }
     }
@@ -357,20 +390,27 @@ impl StrCore {
     }
 
     /// The two halves concatenated (a single copy of each into the result).
+    #[cfg(feature = "hosted")]
     pub fn concat2(a: &[u8], b: &[u8]) -> StrCore {
-        let total = a.len() + b.len();
-        let s = StrCore::alloc(b"", u32::try_from(total).expect("string too large"));
+        Self::try_concat(a, b).expect("string too large or allocation failed")
+    }
+
+    /// A single flat buffer, with no intermediate or deferred allocation.
+    pub fn try_concat(a: &[u8], b: &[u8]) -> Option<StrCore> {
+        let total = a.len().checked_add(b.len())?;
+        let s = StrCore::try_alloc(b"", u32::try_from(total).ok()?)?;
         unsafe {
             let data = (s.p.as_ptr() as *mut u8).add(HDR);
-            std::ptr::copy_nonoverlapping(a.as_ptr(), data, a.len());
-            std::ptr::copy_nonoverlapping(b.as_ptr(), data.add(a.len()), b.len());
+            core::ptr::copy_nonoverlapping(a.as_ptr(), data, a.len());
+            core::ptr::copy_nonoverlapping(b.as_ptr(), data.add(a.len()), b.len());
             s.hdr().len.set(total as u32);
         }
         s.and_ascii(a.is_ascii() && b.is_ascii());
-        s
+        Some(s)
     }
 
     /// The parts concatenated in one allocation.
+    #[cfg(feature = "hosted")]
     pub fn concat_n(parts: &[&[u8]]) -> StrCore {
         let total: usize = parts.iter().map(|p| p.len()).sum();
         let s = StrCore::alloc(b"", u32::try_from(total).expect("string too large"));
@@ -378,7 +418,7 @@ impl StrCore {
         unsafe {
             let data = (s.p.as_ptr() as *mut u8).add(HDR);
             for p in parts {
-                std::ptr::copy_nonoverlapping(p.as_ptr(), data.add(at), p.len());
+                core::ptr::copy_nonoverlapping(p.as_ptr(), data.add(at), p.len());
                 at += p.len();
             }
             s.hdr().len.set(total as u32);
@@ -394,14 +434,18 @@ impl StrCore {
 
     #[inline]
     fn data(&self) -> *const u8 {
-        let cap = self.hdr().cap.get();
-        if cap & (VIEW | CONS) == 0 {
-            return unsafe { (self.p.as_ptr() as *const u8).add(HDR) };
+        #[cfg(feature = "hosted")]
+        {
+            let cap = self.hdr().cap.get();
+            if cap & (VIEW | CONS) != 0 {
+                return self.data_indirect(cap);
+            }
         }
-        self.data_indirect(cap)
+        unsafe { (self.p.as_ptr() as *const u8).add(HDR) }
     }
 
     #[inline(never)]
+    #[cfg(feature = "hosted")]
     fn data_indirect(&self, cap: u32) -> *const u8 {
         unsafe {
             if cap & VIEW != 0 {
@@ -415,12 +459,14 @@ impl StrCore {
     /// Whether this string is a lazy concatenation not flattened yet or already flattened
     /// (see the module docs).
     #[inline]
+    #[cfg(feature = "hosted")]
     pub fn is_cons(&self) -> bool {
         self.hdr().cap.get() & CONS != 0
     }
 
     /// The encoding layer's bits of a concatenation node ([`CONS_LAYER_BITS`]); 0 otherwise.
     #[inline]
+    #[cfg(feature = "hosted")]
     pub fn cons_layer_bits(&self) -> u32 {
         if !self.is_cons() {
             return 0;
@@ -429,6 +475,7 @@ impl StrCore {
     }
 
     /// The flat buffer of a concatenation node, building it on the first read.
+    #[cfg(feature = "hosted")]
     fn flat_buffer(&self) -> NonNull<Header> {
         debug_assert!(self.is_cons());
         let c = unsafe { &*(self.p.as_ptr() as *const ConsHdr) };
@@ -456,9 +503,9 @@ impl StrCore {
                 } else {
                     n
                 };
-                let piece = std::mem::ManuallyDrop::new(StrCore { p: leaf });
+                let piece = core::mem::ManuallyDrop::new(StrCore { p: leaf });
                 let bytes = piece.as_bytes();
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(at), bytes.len());
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(at), bytes.len());
                 at += bytes.len();
             }
             debug_assert_eq!(at, total);
@@ -468,7 +515,7 @@ impl StrCore {
             }
             let (l, r) = (c.left.take(), c.right.take());
             let flat = out.p;
-            std::mem::forget(out);
+            core::mem::forget(out);
             c.flat.set(Some(flat));
             release_all([l, r]);
             flat
@@ -480,6 +527,7 @@ impl StrCore {
     /// a node would be made: `None` refuses it (the encoding cannot join these bytes as they
     /// are), `Some(bits)` gives the node's [`CONS_LAYER_BITS`].
     #[inline]
+    #[cfg(feature = "hosted")]
     pub fn cons_with(
         a: &StrCore,
         b: &StrCore,
@@ -497,10 +545,12 @@ impl StrCore {
 
     /// [`StrCore::cons_with`] for an encoding without layer bits.
     #[inline]
+    #[cfg(feature = "hosted")]
     pub fn cons(a: &StrCore, b: &StrCore) -> Option<StrCore> {
         StrCore::cons_with(a, b, || Some(0))
     }
 
+    #[cfg(feature = "hosted")]
     fn cons_node(a: &StrCore, b: &StrCore, total: u32, mut spare: u32) -> StrCore {
         if a.ascii_hint() && b.ascii_hint() {
             spare |= CONS_ASCII;
@@ -540,6 +590,7 @@ impl StrCore {
     /// All of `parts` concatenated. A long first part (a growing accumulator in
     /// `s = s + a + b`) stays a lazy concatenation (`cons`, the layer's) with the rest;
     /// everything else is one allocation.
+    #[cfg(feature = "hosted")]
     pub fn concat_all_with(
         parts: &[&StrCore],
         cons: impl FnOnce(&StrCore, &StrCore) -> Option<StrCore>,
@@ -559,6 +610,7 @@ impl StrCore {
     }
 
     /// The parts' bytes concatenated in one allocation.
+    #[cfg(feature = "hosted")]
     pub fn concat_cores(parts: &[&StrCore]) -> StrCore {
         let total: usize = parts.iter().map(|p| p.len()).sum();
         let s = StrCore::alloc(b"", u32::try_from(total).expect("string too large"));
@@ -567,7 +619,7 @@ impl StrCore {
             let data = (s.p.as_ptr() as *mut u8).add(HDR);
             for p in parts {
                 let p = p.as_bytes();
-                std::ptr::copy_nonoverlapping(p.as_ptr(), data.add(at), p.len());
+                core::ptr::copy_nonoverlapping(p.as_ptr(), data.add(at), p.len());
                 at += p.len();
             }
             s.hdr().len.set(total as u32);
@@ -578,6 +630,7 @@ impl StrCore {
 
     /// `piece` (a subslice of `self`) as a string: a view of `self`'s root when it is long
     /// enough to be worth one (see the module docs), else a copy (or `self` for all of it).
+    #[cfg(feature = "hosted")]
     pub fn sub(&self, piece: &[u8]) -> StrCore {
         let whole = self.as_bytes();
         let at = (piece.as_ptr() as usize).wrapping_sub(whole.as_ptr() as usize);
@@ -637,6 +690,7 @@ impl StrCore {
 
     /// Whether this string is a view (see the module docs).
     #[inline]
+    #[cfg(feature = "hosted")]
     pub fn is_view(&self) -> bool {
         self.hdr().cap.get() & VIEW != 0
     }
@@ -644,6 +698,7 @@ impl StrCore {
     /// `prefix + self` as a view of `self`'s root, when `self` is a view whose root holds
     /// exactly `prefix` right before it. Lets a chain of prefixed strings ("bound bound … f")
     /// share one buffer instead of copying the whole string per link.
+    #[cfg(feature = "hosted")]
     pub fn view_extend_front(&self, prefix: &[u8]) -> Option<StrCore> {
         if !self.is_view() {
             return None;
@@ -651,7 +706,7 @@ impl StrCore {
         let (root, off) = unsafe {
             let v = &*(self.p.as_ptr() as *const ViewHdr);
             (
-                std::mem::ManuallyDrop::new(StrCore { p: v.root }),
+                core::mem::ManuallyDrop::new(StrCore { p: v.root }),
                 v.off as usize,
             )
         };
@@ -665,6 +720,7 @@ impl StrCore {
     }
 
     #[cold]
+    #[cfg(feature = "hosted")]
     unsafe fn drop_indirect(&mut self, cap: u32) {
         if cap & VIEW != 0 {
             self.drop_view();
@@ -675,6 +731,7 @@ impl StrCore {
 
     /// Free a view whose last reference is going: unregister it and release its root.
     #[cold]
+    #[cfg(feature = "hosted")]
     unsafe fn drop_view(&mut self) {
         let v = self.p.as_ptr() as *mut ViewHdr;
         let (root, slot, len) = ((*v).root, (*v).slot as usize, (*v).h.len.get() as usize);
@@ -703,7 +760,7 @@ impl StrCore {
     /// The content (flattens a concatenation).
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.data(), self.hdr().len.get() as usize) }
+        unsafe { core::slice::from_raw_parts(self.data(), self.hdr().len.get() as usize) }
     }
 
     /// Pointer identity (cache keys — same contract as `Rc::as_ptr`).
@@ -727,6 +784,7 @@ impl StrCore {
     /// is what makes the mutation invisible: no other handle can observe the content, and the
     /// caller must not hold a borrow of `self` across the call (enforced by `&mut self`).
     #[inline]
+    #[cfg(feature = "hosted")]
     pub fn append_in_place(&mut self, x: &[u8]) -> bool {
         let h = self.hdr();
         if h.strong.get() != 1 {
@@ -751,11 +809,11 @@ impl StrCore {
     /// buffer (built here).
     #[inline]
     fn hash_header(&self) -> &Header {
+        #[cfg(feature = "hosted")]
         if self.is_cons() {
-            unsafe { &*self.flat_buffer().as_ptr() }
-        } else {
-            self.hdr()
+            return unsafe { &*self.flat_buffer().as_ptr() };
         }
+        self.hdr()
     }
 
     /// The seeded 32-bit hash of the content (never 0), cached in the header (see the module
@@ -793,6 +851,7 @@ impl StrCore {
     /// The cached hash if computed (0 otherwise); never flattens.
     #[inline]
     fn hash_if_known(&self) -> u32 {
+        #[cfg(feature = "hosted")]
         if self.is_cons() {
             let c = unsafe { &*(self.p.as_ptr() as *const ConsHdr) };
             return c.flat.get().map_or(0, |f| unsafe { f.as_ref() }.spare.get());
@@ -802,6 +861,7 @@ impl StrCore {
 
     /// `self + x` with growth capacity: used by the fused append ops when in-place didn't apply.
     /// Doubles (at least) so a rebuilt accumulator amortizes the next appends.
+    #[cfg(feature = "hosted")]
     pub fn concat_grown(&self, x: &[u8]) -> StrCore {
         let need = self.as_bytes().len() + x.len();
         let cap = u32::try_from((need * 2).max(32))
@@ -810,7 +870,7 @@ impl StrCore {
         let s = StrCore::alloc(self.as_bytes(), cap.max(need as u32));
         unsafe {
             let data = (s.p.as_ptr() as *mut u8).add(HDR);
-            std::ptr::copy_nonoverlapping(x.as_ptr(), data.add(self.as_bytes().len()), x.len());
+            core::ptr::copy_nonoverlapping(x.as_ptr(), data.add(self.as_bytes().len()), x.len());
         }
         s.hdr().len.set(need as u32);
         s.and_ascii(x.is_ascii());
@@ -821,19 +881,20 @@ impl StrCore {
 /// `copy_nonoverlapping` with fixed-size copies for the tiny appends that dominate string
 /// building (no `memcpy` call for up to 8 bytes).
 #[inline(always)]
+#[cfg(feature = "hosted")]
 unsafe fn copy_small(dst: *mut u8, src: *const u8, n: usize) {
     match n {
         0 => {}
         1 => *dst = *src,
         2..=3 => {
-            std::ptr::copy_nonoverlapping(src, dst, 2);
-            std::ptr::copy_nonoverlapping(src.add(n - 2), dst.add(n - 2), 2);
+            core::ptr::copy_nonoverlapping(src, dst, 2);
+            core::ptr::copy_nonoverlapping(src.add(n - 2), dst.add(n - 2), 2);
         }
         4..=8 => {
-            std::ptr::copy_nonoverlapping(src, dst, 4);
-            std::ptr::copy_nonoverlapping(src.add(n - 4), dst.add(n - 4), 4);
+            core::ptr::copy_nonoverlapping(src, dst, 4);
+            core::ptr::copy_nonoverlapping(src.add(n - 4), dst.add(n - 4), 4);
         }
-        _ => std::ptr::copy_nonoverlapping(src, dst, n),
+        _ => core::ptr::copy_nonoverlapping(src, dst, n),
     }
 }
 
@@ -852,6 +913,7 @@ impl Drop for StrCore {
         let s = h.strong.get();
         if s == 1 {
             let cap = h.cap.get();
+            #[cfg(feature = "hosted")]
             if cap & (VIEW | CONS) != 0 {
                 unsafe { self.drop_indirect(cap) };
                 return;
@@ -863,6 +925,7 @@ impl Drop for StrCore {
     }
 }
 
+#[cfg(feature = "hosted")]
 /// Release one reference to each of `nodes`, freeing the ones that were the last and, for a
 /// concatenation node, the references it held — iteratively, however deep the chain.
 unsafe fn release_all<const N: usize>(nodes: [Option<NonNull<Header>>; N]) {
@@ -918,6 +981,7 @@ impl Eq for StrCore {}
 /// Compact the roots only views still reference and that the views cover less than half of
 /// (see the module docs); returns the bytes freed. The caller guarantees no slice borrowed from
 /// a view is alive (it runs between host tasks).
+#[cfg(feature = "hosted")]
 pub fn compact_views() -> usize {
     let keys: Vec<usize> = with_roots(|r| {
         r.borrow()
@@ -965,7 +1029,7 @@ pub fn compact_views() -> usize {
             let new = StrCore::alloc(b"", total as u32);
             let nd = (new.p.as_ptr() as *mut u8).add(HDR);
             for &(a, b, at) in &merged {
-                std::ptr::copy_nonoverlapping(base.add(a), nd.add(at), b - a);
+                core::ptr::copy_nonoverlapping(base.add(a), nd.add(at), b - a);
             }
             let nh = new.hdr();
             nh.len.set(total as u32);
@@ -981,7 +1045,7 @@ pub fn compact_views() -> usize {
             freed += (*old).len.get() as usize - total;
             dealloc(old as *mut u8, layout((*old).cap.get() & CAP_MASK));
             let nk = new.p.as_ptr() as usize;
-            std::mem::forget(new);
+            core::mem::forget(new);
             e.views.shrink_to_fit();
             e.bytes = e
                 .views
@@ -995,6 +1059,7 @@ pub fn compact_views() -> usize {
 }
 
 /// `(roots, views, root bytes)` of the view registry (memory accounting and tests).
+#[cfg(feature = "hosted")]
 pub fn view_stats() -> (usize, usize, usize) {
     with_roots(|r| {
         let r = r.borrow();
@@ -1007,10 +1072,32 @@ pub fn view_stats() -> (usize, usize, usize) {
     })
 }
 
+#[cfg(feature = "hosted")]
 #[cfg(test)]
 impl StrCore {
     /// The raw `cap` word (flag bits included).
     pub(super) fn cap_word(&self) -> u32 {
         self.hdr().cap.get()
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn fallible_buffers_are_shared_and_compare_by_content() {
+        let a = StrCore::try_from_bytes(b"a\0z").unwrap();
+        let other = StrCore::try_concat(b"a\0", b"z").unwrap();
+        let alias = a.clone();
+        assert_eq!(alias.strong_count(), 2);
+        assert!(StrCore::ptr_eq(&alias, &a));
+        assert!(!StrCore::ptr_eq(&other, &a));
+        assert_eq!(a.cached_hash(), other.cached_hash());
+        assert!(a == other);
+        drop(alias);
+        assert_eq!(a.strong_count(), 1);
+        assert!(StrCore::try_alloc(&[1, 2], 1).is_none());
+        assert!(StrCore::try_alloc(&[], CAP_MASK + 1).is_none());
     }
 }

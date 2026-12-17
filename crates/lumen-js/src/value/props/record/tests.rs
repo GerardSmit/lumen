@@ -1,5 +1,6 @@
 use crate::value::Value;
-use crate::{Engine, JitMode};
+use crate::test_mode::Mode;
+use crate::Engine;
 
 #[lumen_bind::module(name = "records")]
 mod records {
@@ -68,10 +69,8 @@ mod records {
     }
 }
 
-fn engine(mode: JitMode) -> Engine {
-    let mut e = Engine::new();
-    e.set_jit_mode(mode);
-    e.set_tier_threshold(0);
+fn engine(mode: Mode) -> Engine {
+    let mut e = mode.engine(0);
     assert!(e.define_module::<records::Module>().is_ok());
     e
 }
@@ -129,7 +128,7 @@ fn defaulted_argument_packs_its_prefix_and_rechecks_inheritance() {
         JsHost::try_read_floats(&cx, v, &FIELDS, Some([0., 0., 17.]))
     }
 
-    let e = &mut engine(JitMode::Hot);
+    let e = &mut engine(Mode::default());
     let p = eval(e, "globalThis.p = {x: 1, y: 2}; p");
     assert_eq!(read(e, &p), Some([1., 2., 17.]));
     packed(e, "p", true);
@@ -149,7 +148,7 @@ fn defaulted_argument_packs_its_prefix_and_rechecks_inheritance() {
 fn byte_views_never_switch_to_record_defaults() {
     use crate::embed_convert::{ArgCx, JsHost};
     use lumen_bind::{Kind, RecordHost};
-    let e = &mut engine(JitMode::Hot);
+    let e = &mut engine(Mode::default());
     eval(
         e,
         "const buf = new ArrayBuffer(12, {maxByteLength: 24});
@@ -168,7 +167,7 @@ fn byte_views_never_switch_to_record_defaults() {
 
 #[test]
 fn cold_literal_promotes_in_place_on_first_use() {
-    let e = &mut engine(JitMode::Disabled);
+    let e = &mut engine(Mode::Bytecode);
     e.set_tier(crate::bytecode::Tier::Interp);
     packed(e, "globalThis.orig = {x: 1, y: 2, z: 3}; orig", false);
     packed(e, "globalThis.ref = orig; records.code(orig); orig", true);
@@ -186,7 +185,7 @@ fn cold_literal_promotes_in_place_on_first_use() {
 
 #[test]
 fn trained_literals_and_native_returns_keep_identity_and_presence() {
-    let e = &mut engine(JitMode::Disabled);
+    let e = &mut engine(Mode::Bytecode);
     packed(
         e,
         "globalThis.make = (x, y, z) => ({x, y, z}); make(1,2,3)",
@@ -225,7 +224,7 @@ fn trained_literals_and_native_returns_keep_identity_and_presence() {
 
 #[test]
 fn layout_uses_binding_names_and_handles_wide_records() {
-    let e = &mut engine(JitMode::Hot);
+    let e = &mut engine(Mode::default());
     packed(
         e,
         "globalThis.c = records.color({a:4, green:2, redValue:1, blue:3}); c",
@@ -261,7 +260,7 @@ fn output_cache_boundaries_and_special_properties() {
     static ONE: [Field; 1] = [Field::new("x", "x")];
     static TWO: [Field; 2] = [Field::new("x", "x"), Field::new("y", "y")];
     static LENGTH: [Field; 2] = [Field::new("x", "x"), Field::new("length", "length")];
-    let e = &mut engine(JitMode::Disabled);
+    let e = &mut engine(Mode::Bytecode);
     let Some(Value::Obj(single)) = JsHost::try_write_floats(e.ctx(), &ONE, [1.]) else {
         panic!("one-field result")
     };
@@ -278,7 +277,7 @@ fn output_cache_boundaries_and_special_properties() {
 
 #[test]
 fn returned_templates_check_the_field_list_even_at_the_same_width() {
-    let e = &mut engine(JitMode::Hot);
+    let e = &mut engine(Mode::default());
     check(
         e,
         r#"
@@ -299,7 +298,7 @@ fn returned_templates_check_the_field_list_even_at_the_same_width() {
 
 #[test]
 fn accessors_proxies_descriptors_and_reentrancy() {
-    let e = &mut engine(JitMode::Hot);
+    let e = &mut engine(Mode::default());
     packed(
         e,
         "globalThis.r = records.copy({y: 2, z: 3, x: 1}); r",
@@ -337,7 +336,7 @@ fn accessors_proxies_descriptors_and_reentrancy() {
 
 #[test]
 fn packed_words_preserve_numbers_and_expand_for_references() {
-    let e = &mut engine(JitMode::Hot);
+    let e = &mut engine(Mode::default());
     packed(
         e,
         "globalThis.v = records.copy({x: -0, y: Infinity, z: NaN}); v",
@@ -361,7 +360,7 @@ fn packed_words_preserve_numbers_and_expand_for_references() {
 
 #[test]
 fn hot_creation_keeps_numeric_prefixes_and_guards_the_transition() {
-    let e = &mut engine(JitMode::Hot);
+    let e = &mut engine(Mode::default());
     check(
         e,
         r#"
@@ -410,7 +409,13 @@ fn hot_creation_keeps_numeric_prefixes_and_guards_the_transition() {
 
 #[test]
 fn hot_sites_check_the_actual_callee_layout_and_storage() {
-    for mode in [JitMode::Disabled, JitMode::Hot, JitMode::Eager] {
+    for mode in [
+        Mode::Bytecode,
+        #[cfg(feature = "jit")]
+        Mode::Hot,
+        #[cfg(feature = "jit")]
+        Mode::Eager,
+    ] {
         let e = &mut engine(mode);
         check(
             e,

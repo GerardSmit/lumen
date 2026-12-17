@@ -7,23 +7,32 @@
 //!
 //! See `docs/lumen-vm.md`.
 
+#[cfg(feature = "hosted")]
 mod bytes;
 pub mod index;
 mod strcore;
+#[cfg(feature = "hosted")]
 mod utf8;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted"))]
 mod tests;
 
+#[cfg(feature = "hosted")]
 pub use bytes::ByteStr;
+#[cfg(feature = "hosted")]
 pub use strcore::{
     compact_views, enter_view_registry, scan_due, view_registry_handle, view_stats,
-    views_can_compact, StrCore, ViewRegistry, ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS,
+    views_can_compact, ViewRegistry,
+};
+pub use strcore::{
+    StrCore, ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS,
     CONS_LAYER_BITS, CONS_MIN, DATA_OFFSET, LEN_OFFSET, ROOT, STRONG_OFFSET, STRONG_STICKY, VIEW,
     VIEW_MIN, VIEW_OFF_OFFSET, VIEW_ROOT_OFFSET,
 };
+#[cfg(feature = "hosted")]
 pub use utf8::{concat, needs_join_fixup, plain_utf8, Utf8Str};
 
+#[cfg(feature = "hosted")]
 const _: () = {
     assert!(std::mem::size_of::<StrCore>() == std::mem::size_of::<usize>());
     assert!(std::mem::size_of::<Option<Utf8Str>>() == std::mem::size_of::<usize>());

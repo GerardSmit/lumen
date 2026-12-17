@@ -4,7 +4,7 @@
 //! replacement both sit on top.
 
 use crate::smuggle::Spelling;
-use std::borrow::Cow;
+use alloc::{borrow::Cow, string::String};
 
 /// A malformed sequence: the bytes `start..end` of the input, and CPython's reason for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,18 +24,17 @@ pub enum Step {
     Incomplete,
 }
 
-/// `std::str::from_utf8` with a vectorized check of valid input; invalid input is rechecked by
+/// `core::str::from_utf8` with a vectorized check of valid input; invalid input is rechecked by
 /// std for its error position, so results are identical.
 #[inline]
-pub fn from_utf8(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
-    // Short inputs are faster through std's scalar loop than the SIMD setup.
-    if bytes.len() < 32 {
-        return std::str::from_utf8(bytes);
+pub fn from_utf8(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
+    #[cfg(feature = "hosted")]
+    if bytes.len() >= 32 {
+        if let Ok(s) = simdutf8::basic::from_utf8(bytes) {
+            return Ok(s);
+        }
     }
-    match simdutf8::basic::from_utf8(bytes) {
-        Ok(s) => Ok(s),
-        Err(_) => std::str::from_utf8(bytes),
-    }
+    core::str::from_utf8(bytes)
 }
 
 /// The malformed range for a UTF-8 error at `start` (`err_len` as `Utf8Error::error_len`);
@@ -72,12 +71,12 @@ fn utf8_malformed(
 /// The UTF-8 character at byte `pos` of `data`.
 pub fn step_utf8(data: &[u8], pos: usize, final_: bool) -> Step {
     let window = &data[pos..data.len().min(pos + 4)];
-    let err = match std::str::from_utf8(window) {
+    let err = match core::str::from_utf8(window) {
         Ok(s) => return first_char(s),
         Err(e) if e.valid_up_to() > 0 => {
             // SAFETY: from_utf8 validated these bytes.
             return first_char(unsafe {
-                std::str::from_utf8_unchecked(&window[..e.valid_up_to()])
+                core::str::from_utf8_unchecked(&window[..e.valid_up_to()])
             });
         }
         Err(e) => e,
@@ -162,7 +161,7 @@ pub fn decode_utf8<E>(
         };
         let start = pos + good;
         // SAFETY: from_utf8 validated these bytes.
-        out.push_str(&spelling.text(unsafe { std::str::from_utf8_unchecked(&data[pos..start]) }));
+        out.push_str(&spelling.text(unsafe { core::str::from_utf8_unchecked(&data[pos..start]) }));
         let Some(bad) = utf8_malformed(data, start, err_len, final_) else {
             return Ok(start);
         };
@@ -197,7 +196,8 @@ pub fn decode_utf16<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::convert::Infallible;
+    use alloc::{string::ToString, vec::Vec};
+    use core::convert::Infallible;
 
     fn utf8(b: &[u8], final_: bool) -> (String, usize, Vec<Malformed>) {
         let mut out = String::new();

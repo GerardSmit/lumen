@@ -30,17 +30,23 @@ pub use lumen_js::{well_formed_utf8, Completion, Engine, ParseError};
 
 /// Compression codecs (zlib, Brotli, Zstandard), shared by web CompressionStream, node:zlib and
 /// the Bun APIs.
+#[cfg(feature = "codec")]
 pub use lumen_common::compress as codec;
 
+#[cfg(feature = "browser")]
 pub mod encoding;
 /// The native `Event` / `EventTarget` / `AbortSignal` / `DOMException` core (`docs/native-events.md`).
+#[cfg(feature = "browser")]
 pub mod events;
 /// Native structured-clone attachments (`__cloneTransfer`).
+#[cfg(feature = "browser")]
 pub mod clone_transfer;
 /// `MessageEvent`, `CloseEvent`, `PromiseRejectionEvent`, `MessagePort`, `MessageChannel` and
 /// `BroadcastChannel` (`docs/native-messaging.md`).
+#[cfg(feature = "browser")]
 pub mod messaging;
 /// The native `Navigator` interface and the `navigator` global.
+#[cfg(feature = "browser")]
 pub mod navigator;
 /// Event delivery for hosts without their own event loop (the Bitnest kernel): `install`,
 /// `has_ready`, `pump` and `settle`.
@@ -50,36 +56,50 @@ pub mod loop_reactor;
 /// The process clock behind `performance` and the event loop's milestone and idle counters.
 pub mod perf;
 /// The native `Performance` interface and the `performance` and `self` globals.
+#[cfg(feature = "browser")]
 pub mod performance;
+#[cfg(feature = "browser")]
 pub mod performance_timeline;
 /// Transferable `MessagePort` endpoints.
+#[cfg(feature = "browser")]
 pub mod ports;
 /// `structuredClone` and the wire format behind `postMessage` (`docs/native-clone.md`).
+#[cfg(feature = "browser")]
 pub mod structured_clone;
+#[cfg(feature = "browser")]
 pub mod indexed_db;
 /// Typed host services scoped to one realm.
+#[cfg(feature = "random")]
 pub mod random;
 pub mod realm_services;
+#[cfg(feature = "browser")]
 pub mod blob;
 pub mod sysfs;
 /// Network requests for native web classes: the shared request pipeline and `XMLHttpRequest`
 /// (`docs/native-network.md`).
+#[cfg(feature = "browser")]
 pub mod net;
 /// Native callbacks scheduled through the realm's `setTimeout`.
+#[cfg(feature = "browser")]
 pub mod timers;
 /// Monotonic and wall clocks that also work on `wasm32-unknown-unknown` (`performance.now()` /
 /// `Date.now()`), where `std::time::Instant::now()` panics.
 pub mod time;
+#[cfg(feature = "browser")]
 pub mod url;
+#[cfg(feature = "url-pattern")]
 pub mod url_pattern;
+#[cfg(feature = "browser")]
 pub mod webidl;
 /// `Worker`, `SharedWorker` and the worker global scopes (`docs/native-workers.md`).
+#[cfg(feature = "browser")]
 pub mod workers;
 #[cfg(feature = "webcrypto")]
 pub mod webcrypto;
 
 /// Browser-embedding hooks: the suspending synchronous host call (Worker + `Atomics.wait`, or
 /// JSPI) and the completion queue the embedder pushes settled Promises into.
+#[cfg(feature = "browser")]
 pub mod browser;
 
 /// Checkpoint hook of a glue built with `LUMEN_GLUE_MEM_MARKS=1`.
@@ -314,8 +334,8 @@ pub fn install(engine: &mut Engine, extensions: &[Extension]) {
         } else if let Some(src) = ext.js_init {
             #[cfg(not(feature = "compiler"))]
             panic!(
-                "extension '{}' initialization glue requires the compiler",
-                ext.name
+                "extension '{}' initialization glue ({} bytes) requires the compiler",
+                ext.name, src.len()
             );
             #[cfg(feature = "compiler")]
             {
@@ -516,6 +536,7 @@ fn run_realm_source(
     }
 }
 
+#[cfg(feature = "compiler")]
 fn describe_realm_throw(ctx: &mut Ctx, extension: &str, thrown: Value) -> String {
     let name = host_error_property(ctx, &thrown, "name").or_else(|| {
         let constructor = ctx.member_get(&thrown, "constructor").ok()?;
@@ -534,6 +555,7 @@ fn describe_realm_throw(ctx: &mut Ctx, extension: &str, thrown: Value) -> String
     )
 }
 
+#[cfg(feature = "compiler")]
 fn host_error_property(ctx: &mut Ctx, object: &Value, name: &str) -> Option<String> {
     let value = ctx.member_get(object, name).ok()?;
     if matches!(value, Value::Undefined | Value::Null) {
@@ -1151,10 +1173,10 @@ impl Drop for ThreadPool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "browser", feature = "compiler"))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "browser", feature = "compiler"))]
 mod service_worker_tests;
 
 /// Starts a subprocess for `child_process`. The default is `command.spawn()`; an embedder that runs

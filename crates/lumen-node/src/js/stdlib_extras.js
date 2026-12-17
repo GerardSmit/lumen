@@ -929,12 +929,6 @@ __lazyGlue(__glueIndex, "stream/consumers", "", "", () => {
     }
   };
 
-  // Real: dlopen a native addon into module.exports via the N-API loader (dylib.rs / napi.rs).
-  proc.dlopen = function (module, filename) {
-    module.exports = globalThis.__node.loadNativeAddon(filename);
-    return module.exports;
-  };
-
   // Real state, no real source-map support yet: toggle the flag setSourceMapsEnabled reads back.
   {
     const rawChdir = proc.chdir;

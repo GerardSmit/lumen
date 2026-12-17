@@ -19,8 +19,8 @@
 //! Everything that makes or reads the spelling lives here; strings never hold a reserved-block
 //! scalar outside these forms.
 
-use std::borrow::Cow;
-use std::cmp::Ordering;
+use alloc::{borrow::Cow, string::String, vec::Vec};
+use core::cmp::Ordering;
 
 /// First smuggled scalar: encodes the lone surrogate U+D800.
 pub const SMUGGLE_BASE: u32 = 0x10F800;
@@ -63,11 +63,27 @@ impl Spelling {
 
     /// Decoded text `s` (no lone surrogates) in this spelling.
     pub fn text(self, s: &str) -> Cow<'_, str> {
-        match self {
-            Spelling::Plain => Cow::Borrowed(s),
-            Spelling::Utf16 => utf16_text(s),
-            Spelling::CodePoints => escape_text(s),
-        }
+        self.try_text(s, usize::MAX).expect("text allocation failed")
+    }
+
+    /// As text(), with a limit on the internal spelling. Escaping a
+    /// reserved scalar replaces its four bytes with two four-byte scalars.
+    pub fn try_text(self, s: &str, limit: usize) -> Option<Cow<'_, str>> {
+        if s.len() > limit { return None; }
+        let base = match self {
+            Spelling::Plain => return Some(Cow::Borrowed(s)),
+            Spelling::Utf16 => SMUGGLE_BASE,
+            Spelling::CodePoints => RESERVED_BASE,
+        };
+        if !may_contain(s) { return Some(Cow::Borrowed(s)); }
+        let escapes = s.chars().filter(|&c| c as u32 >= base).count();
+        if escapes == 0 { return Some(Cow::Borrowed(s)); }
+        let bytes = s.len().checked_add(escapes.checked_mul(4)?)?;
+        if bytes > limit { return None; }
+        let mut out = String::new();
+        out.try_reserve_exact(bytes).ok()?;
+        for c in s.chars() { self.push(&mut out, c as u32); }
+        Some(Cow::Owned(out))
     }
 }
 
@@ -234,14 +250,7 @@ pub fn utf16_from_units(units: &[u16]) -> String {
 
 /// Decoded text (no lone surrogates) as a UTF-16 string.
 pub fn utf16_text(s: &str) -> Cow<'_, str> {
-    if !may_contain(s) || !s.chars().any(|c| c as u32 >= SMUGGLE_BASE) {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        push_char_utf16(&mut out, c);
-    }
-    Cow::Owned(out)
+    Spelling::Utf16.text(s)
 }
 
 /// [`utf16_text`] on an owned string.
@@ -298,14 +307,7 @@ pub fn code_point_str(cp: u32) -> Option<String> {
 /// A code-point string holding the characters of decoded text `s` (no lone surrogates): the
 /// reserved-block characters are escaped.
 pub fn escape_text(s: &str) -> Cow<'_, str> {
-    if !may_contain(s) || !s.chars().any(|c| c as u32 >= RESERVED_BASE) {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        push_code_point(&mut out, c as u32);
-    }
-    Cow::Owned(out)
+    Spelling::CodePoints.text(s)
 }
 
 /// [`escape_text`] on an owned string.
@@ -466,6 +468,21 @@ pub fn code_point(c: char) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_spelling_checks_expansion_before_reserving() {
+        for spelling in [Spelling::CodePoints, Spelling::Utf16] {
+            let input = "a\0\u{10ffff}";
+            assert!(spelling.try_text(input, 9).is_none());
+            let stored = spelling.try_text(input, 10).unwrap();
+            assert_eq!(stored.len(), 10);
+            assert!(matches!(spelling.try_text("a\0", 2), Some(Cow::Borrowed(_))));
+            assert!(spelling.try_text("abc", 2).is_none());
+        }
+        let below = "\u{10f000}";
+        assert!(Spelling::Utf16.try_text(below, 4).is_some());
+        assert!(Spelling::CodePoints.try_text(below, 4).is_none());
+    }
 
     fn cps(s: &str) -> Vec<u32> {
         code_points(s).collect()

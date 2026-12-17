@@ -14,9 +14,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -63,32 +62,17 @@ struct Outcome {
     timed_out: bool,
 }
 
-fn drain<R: Read + Send + 'static>(mut r: R) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
-        buf
-    })
-}
-
 fn run_script(script: &Path) -> Result<Outcome, String> {
-    let dir = script.parent().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lumen-py"))
-        .arg(script.file_name().unwrap())
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn failed: {e}"))?;
-    let out_h = drain(child.stdout.take().unwrap());
-    let err_h = drain(child.stderr.take().unwrap());
-    let status = lumen_os::child::wait_timeout(&mut child, TIMEOUT, Duration::from_millis(5))
-        .map_err(|e| format!("wait failed: {e}"))?;
-    let timed_out = status.is_none();
-    let stdout = out_h.join().unwrap_or_default();
-    let stderr = err_h.join().unwrap_or_default();
-    let stderr = String::from_utf8_lossy(&stderr);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lumen-py"));
+    command.arg(script.file_name().unwrap()).current_dir(script.parent().unwrap());
+    let output = match lumen_os::child::run_timeout(&mut command, TIMEOUT) {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            return Ok(Outcome { stdout: Vec::new(), last_stderr: error.to_string(), code: None, timed_out: true });
+        }
+        Err(error) => return Err(format!("run failed: {error}")),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let last_stderr = stderr
         .trim_end_matches('\n')
         .lines()
@@ -96,10 +80,10 @@ fn run_script(script: &Path) -> Result<Outcome, String> {
         .unwrap_or("")
         .to_string();
     Ok(Outcome {
-        stdout,
+        stdout: output.stdout,
         last_stderr,
-        code: status.and_then(|s| s.code()),
-        timed_out,
+        code: output.status.code(),
+        timed_out: false,
     })
 }
 

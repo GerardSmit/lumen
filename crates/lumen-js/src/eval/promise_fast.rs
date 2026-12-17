@@ -703,6 +703,7 @@ impl Interp {
     /// level down - never a nested call made by some other callee), it may hand back a
     /// primitive result instead of a promise (see `call_compiled_async`).
     #[inline]
+    #[cfg(feature = "compiler")]
     pub(crate) fn note_await_call(&self, callee: &Value) {
         if let Value::Obj(o) = callee {
             self.lang
@@ -714,6 +715,7 @@ impl Interp {
 
     /// Withdraw an unconsumed fusion request after the call.
     #[inline]
+    #[cfg(feature = "compiler")]
     pub(crate) fn clear_await_call(&self) {
         self.lang.promise.await_call.set((0, 0));
     }
@@ -965,7 +967,7 @@ impl Interp {
     }
 }
 
-#[cfg(all(test, feature = "embed"))]
+#[cfg(all(test, feature = "embed", feature = "compiler"))]
 mod native_rejection_handled_tests {
     use super::*;
     use std::cell::Cell;

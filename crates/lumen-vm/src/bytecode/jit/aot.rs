@@ -22,7 +22,7 @@ use lumen_codegen::ir::InstData;
 use lumen_common::aot::got::Kind as GotKind;
 use lumen_common::aot::{native_data, Language, NativeContainer, SEC_NATIVE_CODE, SEC_NATIVE_DATA};
 use lumen_common::aot::wire::{Reader, Writer};
-use lumen_common::target::{Abi, Arch, Placement, Profile, TargetSpec};
+use lumen_common::target::{Arch, Placement, Profile, TargetSpec};
 
 use super::analyze::Kind;
 use super::translate::{self, Sym};
@@ -31,7 +31,7 @@ use crate::bytecode::{Lang, Proto};
 use crate::exec::tier::FS_CODE;
 
 /// Bumped when the metadata below or the translator's AOT contract changes.
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 
 /// Bytes of each helper hashed into the build check.
 const CHECK_BYTES: usize = 16;
@@ -50,20 +50,12 @@ fn anchor_addr() -> usize {
 /// The host's native target for images of a language whose bytecode images have fingerprint
 /// `bytecode_fp` (None where the shared JIT has no AOT backend).
 pub fn host_target(lumen_version: [u8; 16], bytecode_fp: u64) -> Option<TargetSpec> {
-    let (arch, abi) = if cfg!(target_arch = "x86_64") {
-        (Arch::X86_64, if cfg!(target_os = "windows") { Abi::Win64 } else { Abi::SysV64 })
-    } else if cfg!(all(target_arch = "aarch64", not(target_os = "ios"))) {
-        let abi = if cfg!(target_vendor = "apple") {
-            Abi::Apple64
-        } else if cfg!(target_os = "windows") {
-            Abi::Win64
-        } else {
-            Abi::Aapcs64
-        };
-        (Arch::Aarch64, abi)
-    } else {
-        return None;
-    };
+    let (arch, abi, pointer_width) = lumen_common::target::host_layout()?;
+    match arch {
+        Arch::X86_64 => {}
+        Arch::Aarch64 if !cfg!(target_os = "ios") => {}
+        _ => return None,
+    }
     let native_fp = fnv(&[FORMAT.to_le_bytes(), bytecode_fp.to_le_bytes()].concat()) | 1;
     Some(TargetSpec {
         lumen_version,
@@ -71,7 +63,7 @@ pub fn host_target(lumen_version: [u8; 16], bytecode_fp: u64) -> Option<TargetSp
         native_fp,
         arch,
         abi,
-        pointer_width: 64,
+        pointer_width,
         page_size: lumen_os::jitmem::host_page_size(),
         features: 0,
         builtin_modules_hash: 0,
@@ -215,6 +207,7 @@ pub fn compile<L: Lang>(lang: &L, protos: &[Rc<Proto<L>>], twin: &[Rc<Proto<L>>]
     let base = anchor_addr();
     let mut w = Writer::new();
     w.u64_le(FORMAT);
+    w.u64_le(super::layout::fingerprint::<L>());
     let mut check = Vec::new();
     w.usize(syms.len());
     for &(pi, s) in &syms {
@@ -288,6 +281,9 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
     let mut r = Reader::new(meta);
     if r.u64_le()? != FORMAT {
         return Err("native image metadata from another format".into());
+    }
+    if r.u64_le()? != super::layout::fingerprint::<L>() {
+        return Err("native image uses a different VM layout".into());
     }
     let base = anchor_addr();
     let mut check = Vec::new();
@@ -394,6 +390,8 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
                 _keep: Box::new(keep.clone()),
                 entry,
                 log_image_entry: std::cell::Cell::new(super::log_enabled()),
+                #[cfg(feature = "llvm")]
+                llvm: false,
                 trace: false,
                 next_trace: Default::default(),
                 osr: u.osr,

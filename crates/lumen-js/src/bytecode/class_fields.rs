@@ -9,12 +9,18 @@
 //!   from bytecode enters an inline frame ([`inline_class_ctor`]); other constructs
 //!   ([`construct_class`]) and `super(…)` reaching a class parent ([`run_class_ctor_on`]) run
 //!   the body on a fresh driver.
+#[cfg(feature = "compiler")]
 use super::{ArrayElem, Op};
 #[cfg(feature = "compiler")]
 use super::{Bail, CResult, Compiler};
+#[cfg(feature = "compiler")]
 use crate::ast::Expr;
+#[cfg(feature = "compiler")]
 use crate::interpreter::{Abrupt, Interp};
-use crate::value::{Callable, Gc, Value};
+#[cfg(feature = "compiler")]
+use crate::value::Callable;
+use crate::value::{Gc, Value};
+#[cfg(feature = "compiler")]
 use std::rc::Rc;
 
 /// The intrinsic's callee name.
@@ -40,6 +46,7 @@ impl Compiler {
 
 /// `Op::DefineField`: name an anonymous function value after the field, then DefineField.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn define_field(
     i: &mut Interp,
     this: Value,
@@ -58,6 +65,7 @@ pub(crate) fn define_field(
 /// `Interp::call_user_inner`); `allow_derived` admits derived classes at all. The instance
 /// fields are the caller's job.
 #[inline]
+#[cfg(feature = "compiler")]
 fn class_ctor(
     i: &Interp,
     callee: &Value,
@@ -110,6 +118,7 @@ fn class_ctor(
 /// fields (the ordinary path's `run_constructor_on` order). Derived classes (their `this` is
 /// created by `super()`) run through [`construct_class`] instead.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn inline_class_ctor(i: &Interp, callee: &Value) -> Option<super::InlineCallee> {
     class_ctor(i, callee, false).map(|(ic, _)| ic)
 }
@@ -131,6 +140,7 @@ pub(super) fn own_prototype(o: &Gc) -> Option<Value> {
 /// new.target `new_target` (`run_constructor_on`'s user arm → `call_user` → `call_user_inner`,
 /// net): `super(…)` is legal exactly in a derived body. Returns the body's completion value (a
 /// derived body's is already the [[Construct]] result, see `Op::DerivedReturn`).
+#[cfg(feature = "compiler")]
 fn run_class_body(
     i: &mut Interp,
     ctor: &Value,
@@ -150,6 +160,7 @@ fn run_class_body(
 /// `C` with a compiled constructor and a non-proxy user-function new.target:
 /// OrdinaryCreateFromConstructor, a base class's instance fields, then the body as a VM frame
 /// with the [[Construct]] return rule. `None`: not eligible (nothing was done).
+#[cfg(feature = "compiler")]
 pub(crate) fn construct_class(
     i: &mut Interp,
     callee: &Value,
@@ -218,6 +229,7 @@ pub(crate) fn construct_class(
 /// compiled constructor running on the existing object `this`, with the pending new.target:
 /// a base class's fields, then the body as a VM frame. Returns the body's completion value.
 /// `None`: not eligible (nothing was done).
+#[cfg(feature = "compiler")]
 pub(crate) fn run_class_ctor_on(
     i: &mut Interp,
     ctor: &Value,

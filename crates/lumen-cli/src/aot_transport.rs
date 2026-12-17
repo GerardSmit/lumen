@@ -10,6 +10,7 @@ use lumen_common::target::TargetSpec;
 const MAX_PAYLOAD: usize = install::MAX_DEVICE_PAYLOAD;
 const MAX_REPLY: usize = 1024;
 
+#[cfg(all(feature = "aot", feature = "js"))]
 pub fn target_from_reference(reference: &str) -> Result<TargetSpec, String> {
     let port_name = if reference == "device" {
         std::env::var("LUMEN_AOT_DEVICE").map_err(|_| "@device requires LUMEN_AOT_DEVICE")?

@@ -41,6 +41,7 @@ fn done(repl: &mut Repl, line: &str) -> String {
 }
 
 /// The Phase-3 acceptance criteria, verbatim from the plan.
+#[cfg(feature = "timers")]
 #[test]
 fn acceptance() {
     let (mut repl, console) = test_repl();
@@ -107,6 +108,7 @@ fn await_rejection_reports_uncaught() {
     );
 }
 
+#[cfg(feature = "timers")]
 #[test]
 fn await_with_timer_backed_promise() {
     let (mut repl, _console) = test_repl();
@@ -153,6 +155,7 @@ fn dot_exit_inside_continuation_is_code_not_command() {
     assert_eq!(done(&mut repl, "s.includes('.exit')"), "true");
 }
 
+#[cfg(feature = "timers")]
 #[test]
 fn run_driver_end_to_end() {
     let (repl, console) = test_repl();

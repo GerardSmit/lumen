@@ -49,6 +49,72 @@ fn address_parameters_follow_the_target_c_pointer_abi() {
 }
 
 #[test]
+fn private_numeric_calls_and_hidden_frame_follow_the_target() {
+    for targeted in [false, true] {
+        let Some(mut m) = module() else { return };
+        if targeted {
+            m.set_target(&m.host_triple()).unwrap();
+        }
+        let sig = Signature::new(
+            vec![Type::F32, Type::F32, Type::F32, Type::I64, Type::F32],
+            vec![Type::F32; 3],
+        );
+        let mut internal = sig.clone();
+        internal.params.push(Type::I64);
+        let mut helper = Function::new("helper", internal);
+        let mut b = FunctionBuilder::new(&mut helper);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let mut values = Vec::new();
+        for (i, &v) in p[..3].iter().enumerate() {
+            let at = i as i32 * 4;
+            let x = b.load(MemKind::F32, p[3], at);
+            let scaled = b.binary(BinaryOp::Fmul, x, p[4]);
+            let sum = b.binary(BinaryOp::Fadd, v, scaled);
+            b.store(MemKind::F32, p[5], sum, at);
+            values.push(b.load(MemKind::F32, p[5], at));
+        }
+        b.ret(&values);
+        b.finish();
+        for invalid in [&[(0, 0)][..], &[(0, 4)], &[(4, 2)], &[(0, 3), (2, 1)]] {
+            assert!(m.define_local(1, &helper, &[3], invalid, 12, true).is_err());
+        }
+        assert!(m.define_local(1, &helper, &[5], &[], 12, true).is_err());
+        m.define_local(1, &helper, &[3], &[(0, 3)], 12, true).unwrap();
+
+        let mut caller = Function::new("advance", Signature::new(
+            vec![Type::I64, Type::I64, Type::F32], vec![],
+        ));
+        let fun = caller.import_function(sig, 1);
+        let mut b = FunctionBuilder::new(&mut caller);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let mut args = (0..3).map(|i| b.load(MemKind::F32, p[0], i * 4)).collect::<Vec<_>>();
+        args.extend([p[1], p[2]]);
+        let values = b.call_fn(fun, &args);
+        for (i, &v) in values.iter().enumerate() {
+            b.store(MemKind::F32, p[0], v, i as i32 * 4);
+        }
+        b.ret(&[]);
+        b.finish();
+        m.define_with_pointer_params("advance", &caller, &[0, 1]).unwrap();
+        assert_eq!(m.functions(), ["advance"]);
+        let ir = m.ir().unwrap();
+        assert!(ir.contains("noinline") && ir.contains("alloca i8"), "{ir}");
+        assert_eq!(ir.contains("<3 x float>"), m.register_vectors(), "{ir}");
+        assert!(!ir.contains("<4 x float>"), "{ir}");
+        let jit = roundtrip(m);
+        // SAFETY: two consecutive buffers of three native floats, followed by a float.
+        let advance: extern "C" fn(*mut f32, *const f32, f32) =
+            unsafe { std::mem::transmute(jit.address("advance").unwrap()) };
+        let mut p = [1.0, -2.0, 3.0, -58.0];
+        let velocity = [1.0, 8.0, -4.0];
+        advance(p.as_mut_ptr(), velocity.as_ptr(), 0.25);
+        assert_eq!(p, [1.25, 0.0, 2.0, -58.0]);
+    }
+}
+
+#[test]
 fn vectors_and_unaligned_loads() {
     let Some(mut m) = module() else { return };
     let mut f = Function::new("vectors", Signature::new(vec![Type::I64], vec![Type::I32]));
@@ -169,6 +235,7 @@ fn rejected_definitions_leave_the_module_usable() {
         "llvm.sqrt",
         "lumen_symbol_0",
         "lumen_import_1",
+        "lumen_local_1",
         "lumen_trap",
     ] {
         assert!(m.define(symbol, &f).is_err());
@@ -236,6 +303,108 @@ fn branch_args_and_loop() {
         let expected = interp::run(&f, &mut interp::BufferEnv { mem: vec![] }, &[x]).unwrap();
         assert_eq!(u64::from(fun(x as u32)), expected[0]);
     }
+}
+
+#[cfg(feature = "llvm-loop-simd")]
+fn recurrence(width: usize, chained: bool) -> Function {
+    let mut f = Function::new(
+        "state",
+        Signature::new(vec![Type::I32, Type::F32, Type::F32, Type::F32, Type::F32], vec![Type::F32]),
+    );
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let args = b.block_params(entry).to_vec();
+    let header = b.create_block();
+    let count = b.append_block_param(header, Type::I32);
+    let lanes: Vec<_> = (0..width).map(|_| b.append_block_param(header, Type::F32)).collect();
+    let exit = b.create_block();
+    let one = b.iconst(Type::I32, 1);
+    let zero = b.iconst(Type::I32, 0);
+    b.jump(header, &args[..=width]);
+    b.switch_to_block(header);
+    let next = b.binary(BinaryOp::Isub, count, one);
+    let mut updated = vec![next];
+    for i in 0..width {
+        let factor = b.f32const([0.75, -0.5, 0.125, -0.25][i]);
+        let source = if chained && i != 0 { updated[i] } else { lanes[(i + 1) % width] };
+        let product = b.binary(BinaryOp::Fmul, source, factor);
+        updated.push(b.binary(BinaryOp::Fadd, lanes[i], product));
+    }
+    let more = b.icmp(IntCC::Sgt, next, zero);
+    b.brif(more, header, &updated, exit, &[]);
+    b.switch_to_block(exit);
+    let mut total = updated[1];
+    for &lane in &updated[2..] {
+        total = b.binary(BinaryOp::Fsub, total, lane);
+    }
+    b.ret(&[total]);
+    b.finish();
+    f
+}
+
+#[cfg(feature = "llvm-loop-simd")]
+#[test]
+fn loop_vectors_roundtrip_bitcode_without_reordering_scalar_users() {
+    let Some(mut m) = module() else { return };
+    m.set_target(&m.host_triple()).unwrap();
+    let vectors = m.register_vectors();
+    m.enable_loop_simd();
+    let cases = [("xyz", 3, false), ("xyzw", 4, false), ("chain", 3, true)];
+    let functions = cases.map(|(name, width, chained)| {
+        let mut f = recurrence(width, chained);
+        f.name = name.to_owned();
+        m.define(name, &f).unwrap();
+        f
+    });
+    let ir = m.ir().unwrap();
+    for width in [3, 4] {
+        let vector = format!("<{width} x float>");
+        assert_eq!(ir.contains(&format!("phi {vector}")), vectors, "{ir}");
+        assert_eq!(ir.contains(&format!("fadd {vector}")), vectors, "{ir}");
+    }
+    assert!(!ir.contains("fadd fast"));
+    let jit = roundtrip(m);
+    for f in &functions {
+        // SAFETY: all three exported functions take the same scalar arguments.
+        let fun: extern "C" fn(i32, f32, f32, f32, f32) -> f32 =
+            unsafe { std::mem::transmute(jit.address(&f.name).unwrap()) };
+        for steps in [1, 2, 17, 100] {
+            for x in [0.0_f32, -0.0, 0.75, -1.0, f32::MIN_POSITIVE, f32::INFINITY, f32::NAN] {
+                let lanes = [x, x * 0.5, -x, -0.0];
+                let mut args = vec![steps as u64];
+                args.extend(lanes.map(|lane| u64::from(lane.to_bits())));
+                let expected = interp::run(f, &mut interp::BufferEnv { mem: vec![] }, &args).unwrap()[0];
+                let actual = fun(steps, lanes[0], lanes[1], lanes[2], lanes[3]);
+                if f32::from_bits(expected as u32).is_nan() {
+                    assert!(actual.is_nan());
+                } else {
+                    assert_eq!(actual.to_bits(), expected as u32, "{}: {steps}, {x}", f.name);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "llvm-loop-simd")]
+#[test]
+fn loop_vectors_require_target_simd_and_respect_opt_in() {
+    let Some(mut m) = module() else { return };
+    let f = recurrence(3, false);
+    m.enable_loop_simd();
+    m.define("portable", &f).unwrap();
+    if m.set_target_spec(TargetSpec {
+        triple: "armv6k-none-eabihf",
+        cpu: "mpcore",
+        features: "+vfp2",
+    }).is_ok() {
+        m.define("vfp_only", &f).unwrap();
+    }
+    m.verify().unwrap();
+    assert!(!m.ir().unwrap().contains(" x float>"));
+    let Some(mut m) = module() else { return };
+    m.set_target(&m.host_triple()).unwrap();
+    m.define("disabled", &f).unwrap();
+    assert!(!m.ir().unwrap().contains(" x float>"));
 }
 
 #[test]
@@ -478,4 +647,176 @@ fn bitcode_errors_and_cross_target_objects() {
         };
         assert_eq!(id, arch, "{triple}");
     }
+}
+
+#[test]
+fn named_imports_follow_the_c_layout_and_check_contracts() {
+    use Type::{I32, I64};
+    let Some(mut m) = module() else { return };
+    m.freestanding_elf();
+    let sig = Signature::new(vec![I64, I32], vec![I64]);
+    let abi = Import { pointers: &[(0, 4)], pointer_result: Some(8), unwind: Unwind::Never };
+    for bad in [&[(1, 4)][..], &[(2, 4)], &[(0, 3)], &[(0, 1), (0, 4)]] {
+        assert!(m.import(1, "find", sig.clone(), Import { pointers: bad, ..abi }).is_err());
+    }
+    assert!(m.import(1, "find", Signature::new(vec![I64], vec![I32]), abi).is_err());
+    assert!(m.import(1, "lumen_trap", sig.clone(), abi).is_err());
+    assert!(m.import(1, "bad\0name", sig.clone(), abi).is_err());
+    m.import(1, "find", sig.clone(), abi).unwrap();
+    assert!(m.import(1, "lookup", sig.clone(), abi).is_err());
+    assert!(m.import_data(1, "find", 8).is_err());
+    m.import_data(1, "storage", 8).unwrap();
+    let mut f = Function::new("use_find", Signature::new(vec![I32], vec![Type::F64]));
+    let callee = f.import_function(sig, 1);
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let idx = b.block_params(entry)[0];
+    let base = b.symbol_addr(1);
+    let obj = b.call_fn(callee, &[base, idx])[0];
+    let x = b.load(MemKind::F64, obj, 4);
+    b.store(MemKind::F64, obj, x, -8);
+    b.ret(&[x]);
+    b.finish();
+    assert!(m.define("storage", &f).is_err());
+    m.define("use_find", &f).unwrap();
+    let ir = m.ir().unwrap();
+    for pattern in ["@storage = external global i8, align 8", "call ptr @find(ptr @storage, i32",
+                    "declare ptr @find(ptr", "section \".text.use_find\"", "nounwind"] {
+        assert!(ir.contains(pattern), "{pattern}\n{ir}");
+    }
+    assert!(ir.lines().any(|l| l.contains("load double") && l.contains("align 4")));
+    assert!(ir.lines().any(|l| l.contains("store double") && l.contains("align 8")));
+    assert!(!ir.contains("lumen_symbol_") && !ir.contains("lumen_import_"));
+}
+
+#[test]
+fn alignment_survives_constant_offsets_only() {
+    let Some(mut m) = module() else { return };
+    let mut f = Function::new("fields", Signature::new(vec![Type::I64; 2], vec![]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry)[0];
+    let offset = b.block_params(entry)[1];
+    let four = b.iconst(Type::I64, 4);
+    let known = b.binary(BinaryOp::Iadd, p, four);
+    let unknown = b.binary(BinaryOp::Iadd, p, offset);
+    let x = b.load(MemKind::F64, known, 0);
+    b.store(MemKind::F64, unknown, x, 8);
+    b.ret(&[]);
+    b.finish();
+    assert!(m.define_aligned("bad", &f, &[(0, 0)], 0).is_err());
+    m.define_aligned("fields", &f, &[(0, 8)], 0).unwrap();
+    let ir = m.ir().unwrap();
+    assert!(ir.lines().any(|l| l.contains("load double") && l.contains("align 4")));
+    assert!(ir.lines().any(|l| l.contains("store double") && l.contains("align 1")));
+}
+
+#[test]
+fn unknown_imports_keep_their_unwind_edges() {
+    for unwind in [Unwind::May, Unwind::Never] {
+        let Some(mut m) = module() else { return };
+        m.freestanding_elf();
+        let sig = Signature::new(vec![], vec![]);
+        let mut f = Function::new("caller", sig.clone());
+        let target = f.import_function(sig.clone(), 42);
+        m.import(42, "callback", sig, Import { unwind, ..Default::default() }).unwrap();
+        let mut b = FunctionBuilder::new(&mut f);
+        b.create_entry_block();
+        b.call_fn(target, &[]);
+        b.ret(&[]);
+        b.finish();
+        m.define("caller", &f).unwrap();
+        m.optimize(Optimization::Size).unwrap();
+        let ir = m.ir().unwrap();
+        let header = ir.split("define ").next().unwrap();
+        assert_eq!(header.contains("nounwind"), unwind == Unwind::Never, "{ir}");
+        if unwind == Unwind::May {
+            assert!(!ir.contains("nounwind"), "{ir}");
+        }
+    }
+}
+
+#[test]
+fn literal_range_preserves_embedded_zero_and_known_length() {
+    let Some(mut m) = module() else { return };
+    assert_eq!(m.byte_literal(8, b"A\0B").unwrap(), 3);
+    assert_eq!(m.byte_literal(9, b"").unwrap(), 0);
+    let mut f = Function::new("third", Signature::new(vec![], vec![Type::I32]));
+    let mut b = FunctionBuilder::new(&mut f);
+    b.create_entry_block();
+    let ptr = b.symbol_addr(8);
+    let value = b.load(MemKind::I32U8, ptr, 2);
+    b.ret(&[value]);
+    b.finish();
+    m.define("third", &f).unwrap();
+    let jit = roundtrip(m);
+    // SAFETY: this no-argument entry returns an i32 and reads private storage.
+    let third: extern "C" fn() -> u32 = unsafe { std::mem::transmute(jit.address("third").unwrap()) };
+    assert_eq!(third(), b'B' as u32);
+}
+
+#[test]
+fn linked_lazy_exports_share_one_guard_per_identity() {
+    fn build(mut m: Module, export: &str, identity: &str) -> Module {
+        let mut f = Function::new("init", Signature::new(vec![Type::I64], vec![Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        b.create_entry_block();
+        let status = b.iconst(Type::I32, 99);
+        b.ret(&[status]);
+        b.finish();
+        m.define_with_pointer_params("init", &f, &[0]).unwrap();
+
+        let mut f = Function::new("entry", Signature::new(vec![Type::F64], vec![Type::F64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let x = b.block_params(entry)[0];
+        b.ret(&[x]);
+        b.finish();
+        m.define("entry", &f).unwrap();
+        assert!(m.guard_numeric("entry", 0, "init", identity, false).is_err());
+        m.guard_numeric("entry", 1, "init", identity, false).unwrap();
+        m.name_export("entry", export).unwrap();
+        assert_eq!(m.functions(), [export]);
+        m
+    }
+    let Some(m) = module() else { return };
+    let mut m = build(m, "counter_add", "1_2");
+    m.link_export(build(module().unwrap(), "counter_get", "1_2")).unwrap();
+    m.link_export(build(module().unwrap(), "other_add", "2_2")).unwrap();
+    m.seal_state();
+    m.verify().unwrap();
+    let ir = m.ir().unwrap();
+    assert_eq!(ir.matches("@lumen_state_guard_1_2 = internal").count(), 1);
+    assert_eq!(ir.matches("@lumen_state_guard_2_2 = internal").count(), 1);
+    assert_eq!(ir.matches("call i32 @lumen_v1_initialize(").count(), 3);
+    assert_eq!(m.imports(), ["lumen_v1_initialize"]);
+    assert_eq!(m.functions().len(), 3);
+}
+
+#[test]
+fn callback_addresses_preserve_the_locals_c_signature() {
+    let Some(mut m) = module() else { return };
+    let sig = Signature::new(vec![Type::I64], vec![Type::I32]);
+    let mut f = Function::new("local", sig.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    b.create_entry_block();
+    let result = b.iconst(Type::I32, 7);
+    b.ret(&[result]);
+    b.finish();
+    assert!(m.callback(4, 3, &sig, &[0]).is_err());
+    m.define_local(3, &f, &[0], &[], 0, true).unwrap();
+    assert!(m.callback(4, 3, &sig, &[]).is_err());
+    m.callback(4, 3, &sig, &[0]).unwrap();
+    assert!(m.callback(4, 3, &sig, &[0]).is_err());
+    assert!(m.import_data(4, "cannot_replace_callback", 1).is_err());
+    let mut outer = Function::new("take_address", Signature::new(vec![], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut outer);
+    b.create_entry_block();
+    let addr = b.symbol_addr(4);
+    b.ret(&[addr]);
+    b.finish();
+    m.define("take_address", &outer).unwrap();
+    let ir = m.ir().unwrap();
+    assert!(ir.contains("ptrtoint (ptr @lumen_local_3 to i64)"), "{ir}");
+    assert!(!ir.contains("lumen_symbol_4"));
 }

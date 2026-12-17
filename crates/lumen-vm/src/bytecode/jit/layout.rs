@@ -12,6 +12,7 @@ use crate::bytecode::thread::{Frame, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{Handler, JitFrame};
 
+#[derive(Hash)]
 pub(super) struct Layout {
     /// `thread::Frame`.
     pub frame_size: i32,
@@ -62,6 +63,18 @@ pub(super) struct Layout {
     pub c_closure: i32,
     pub c_epoch: i32,
     pub c_words: i32,
+}
+
+/// Native code embeds these offsets. In particular, changing the selected
+/// backends can change ProtoJit and hence the field offsets in a Proto.
+/// Check this signature before rebinding any build-relative helper addresses.
+pub(super) fn fingerprint<L: Lang>() -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hash = crate::bytecode::fingerprint::Fnv::default();
+    std::any::type_name::<L>().hash(&mut hash);
+    layout::<L>().hash(&mut hash);
+    hash.finish()
 }
 
 /// Where a boxed slice keeps its data pointer.

@@ -276,6 +276,7 @@ mod imp {
         }
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn cloexec(fd: i32) -> R<i32> {
         if let Err(e) = crate::fdctl::set_inheritable(fd, false) {
             // SAFETY: closing the descriptor this module just created.

@@ -104,7 +104,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         runtime.install_module_loader_with(&path, false, lumen_html_js::module_source);
         let realm = lumen_html_js::install(runtime.engine().ctx(), &source, 65_536)
             .map_err(|error| format!("HTML setup failed: {error:?}"))?;
-        let script = format!("globalThis.__lumenRenderImport = null; import({}).then(()=>{{globalThis.__lumenRenderImport=true}},error=>{{globalThis.__lumenRenderImport=String(error)}})", serde_json::to_string(&path).unwrap());
+        let script = format!("globalThis.__lumenRenderImport = null; import({}).then(()=>{{globalThis.__lumenRenderImport=true}},error=>{{globalThis.__lumenRenderImport=String(error)}})", lumen_js::source::string_literal(&path));
         let result = runtime
             .engine()
             .eval_value(&script)
@@ -174,7 +174,7 @@ fn write_dump(session: &mut lumen_html::session::RenderSession, path: &str) -> R
     std::fs::write(path, buffer.0).map_err(|error| format!("{path}: {error}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "fonts", feature = "full-host")))]
 mod tests {
     #[test]
     fn tsx_imports_and_promise_dom_mutation_render_the_static_golden() {

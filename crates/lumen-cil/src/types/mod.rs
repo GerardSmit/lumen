@@ -14,9 +14,8 @@
 //! - P1-4 (generics): `generic_def` / `generic_args` of instantiated types, `generic_params` of
 //!   definitions; `TypeKind::GenericParam`.
 //!
-//! The `.cctor` hook: [`TypeDesc::init`] is the state machine, [`TypeSystem::statics_of`] the
-//! storage; the runtime's `ensure_class_init` (see `runtime.rs`) runs the `.cctor` through the
-//! normal call path and is invoked by static-field ops and the first call into a type.
+//! Each closed type uses the VM's [`lumen_vm::init::Guard`]. The CIL runtime
+//! chooses when to run the initializer and retains the managed exception.
 
 mod byname;
 mod dispatch;
@@ -24,6 +23,7 @@ mod inst;
 mod layout;
 mod load;
 pub mod method_table;
+pub(crate) mod type_name;
 pub use layout::{FieldLay, ObjInfo, ObjState, Store, CORELIB};
 pub use method_table::MethodTable;
 
@@ -45,6 +45,25 @@ pub struct MethodId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FieldId(pub u32);
+
+/// The metadata descriptor named by ldtoken. A handle to a method must
+/// retain its declaration even if calls are normally bound to an intrinsic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TokenHandle {
+    Type(TypeId),
+    Method(MethodId),
+    Field(FieldId),
+}
+
+impl TokenHandle {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Type(_) => "System.RuntimeTypeHandle",
+            Self::Method(_) => "System.RuntimeMethodHandle",
+            Self::Field(_) => "System.RuntimeFieldHandle",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Prim {
@@ -76,10 +95,24 @@ pub enum TypeKind {
     Array { rank: u32 },
     ByRef,
     Pointer,
+    /// Index into this type system's interned, fully resolved signatures.
+    FunctionPointer(u32),
     GenericParam { index: u32, of_method: bool },
 }
 
-/// `.cctor` state of a type.
+impl TypeKind {
+    pub(crate) fn is_pointer(self) -> bool {
+        matches!(self, Self::Pointer | Self::FunctionPointer(_))
+    }
+
+    /// The VM stores managed byrefs and both pointer kinds as raw words.
+    /// None of these is a reference-type generic argument or an object slot.
+    pub(crate) fn is_address(self) -> bool {
+        self.is_pointer() || self == Self::ByRef
+    }
+}
+
+/// Read-only view for clients inspecting a type's `.cctor`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitState {
     /// No `.cctor`, or it ran.
@@ -90,6 +123,29 @@ pub enum InitState {
     Running,
     /// The `.cctor` threw: every later access throws `TypeInitializationException`.
     Failed,
+}
+
+/// A completed type needs no guard. Allocate a guard only on first access,
+/// and keep its address stable while the constructor loads more types.
+#[derive(Default)]
+pub struct ClassInit(Option<OnceCell<Rc<lumen_vm::init::Guard>>>);
+
+impl ClassInit {
+    fn pending() -> Self {
+        Self(Some(OnceCell::new()))
+    }
+
+    pub fn get(&self) -> InitState {
+        let Some(slot) = &self.0 else { return InitState::Done };
+        let Some(guard) = slot.get() else { return InitState::Pending };
+        // Successful guards are released immediately after run returns.
+        // A reentrant access can observe initialized bindings while running.
+        if guard.read(true).is_ok() { InitState::Running } else { InitState::Failed }
+    }
+
+    pub(crate) fn guard(&self) -> Option<Rc<lumen_vm::init::Guard>> {
+        Some(self.0.as_ref()?.get_or_init(Default::default).clone())
+    }
 }
 
 pub struct TypeDesc {
@@ -113,7 +169,7 @@ pub struct TypeDesc {
     pub interface_map: Vec<(TypeId, Vec<MethodId>)>,
     pub statics: RefCell<Vec<Value>>,
     pub cctor: Option<MethodId>,
-    pub init: Cell<InitState>,
+    pub init: ClassInit,
     /// The CoreCLR-layout record every object of this type points at (stable address).
     pub mt: Box<MethodTable>,
     /// Layout, dispatch and casting state (P1-1).
@@ -143,9 +199,14 @@ impl TypeDesc {
             interface_map: Vec::new(),
             statics: RefCell::new(Vec::new()),
             cctor: None,
-            init: Cell::new(InitState::Done),
+            init: ClassInit::default(),
             obj: ObjInfo::default(),
         }
+    }
+
+    fn set_cctor(&mut self, method: Option<MethodId>) {
+        self.cctor = method;
+        self.init = if method.is_some() { ClassInit::pending() } else { ClassInit::default() };
     }
 }
 
@@ -250,6 +311,7 @@ pub struct TypeSystem {
     types: Vec<TypeDesc>,
     methods: Vec<MethodDesc>,
     fields: Vec<FieldDesc>,
+    functions: inst::FunctionTypes,
     by_def: HashMap<DefRef, TypeId>,
     /// What `MemberRef` rows name: the method of the parent type (`None`), or of an instantiation.
     member_refs: HashMap<(AsmId, u32, Option<TypeId>), MethodId>,
@@ -263,8 +325,13 @@ pub struct TypeSystem {
 impl Drop for TypeSystem {
     fn drop(&mut self) {
         // Objects of the thread's heap may outlive the runtime and read their method tables
-        // when they die, so the descriptors are never freed.
-        std::mem::forget(std::mem::take(&mut self.types));
+        // when they die. Preserve the descriptors even if a host value's destructor unwinds,
+        // but detach each static table before dropping its managed roots.
+        let mut types = std::mem::ManuallyDrop::new(std::mem::take(&mut self.types));
+        for ty in types.iter_mut() {
+            drop(ty.init.0.take());
+            drop(std::mem::take(ty.statics.get_mut()));
+        }
     }
 }
 
@@ -275,6 +342,7 @@ impl TypeSystem {
             types: Vec::new(),
             methods: Vec::new(),
             fields: Vec::new(),
+            functions: Default::default(),
             by_def: HashMap::new(),
             member_refs: HashMap::new(),
             method_by_def: HashMap::new(),
@@ -286,6 +354,12 @@ impl TypeSystem {
 
     pub fn ty(&self, id: TypeId) -> &TypeDesc {
         &self.types[id.0 as usize]
+    }
+
+    /// Release a successful guard or discard one aborted by a VM stop.
+    /// Managed failures keep their original guard and rooted exception.
+    pub(crate) fn release_initializer(&mut self, id: TypeId, retry: bool) {
+        self.types[id.0 as usize].init = if retry { ClassInit::pending() } else { ClassInit::default() };
     }
 
     pub fn method(&self, id: MethodId) -> &MethodDesc {
@@ -310,6 +384,14 @@ impl TypeSystem {
         self.types.len()
     }
 
+    pub(crate) fn method_count(&self) -> usize {
+        self.methods.len()
+    }
+
+    pub(crate) fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
     pub fn method_name(&self, id: MethodId) -> String {
         let m = self.method(id);
         format!("{}::{}", self.ty(m.owner).name, m.name)
@@ -317,5 +399,40 @@ impl TypeSystem {
 
     pub fn statics_of(&self, t: TypeId) -> &RefCell<Vec<Value>> {
         &self.ty(t).statics
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::assembly::parse_method_sig;
+    use lumen_vm::heap::Gc;
+
+    #[test]
+    fn declaration_matching_keeps_generic_array_shapes_and_function_pointer_signatures() {
+        let ts = TypeSystem::new(Universe::new());
+        let asm = AsmId(0);
+        let generic = parse_method_sig(&[0x20, 1, 1, 0x13, 0]).unwrap();
+        let array = |lower| parse_method_sig(&[0x20, 1, 1, 0x14, 8, 2, 0, 2, lower, 0]).unwrap();
+        let shifted = array(2);
+        let args = [ts.canon_in(asm, &shifted.params[0], &[])];
+        assert!(ts.sigs_match_in(asm, &generic, &args, asm, &shifted, &[]));
+        assert!(!ts.sigs_match_in(asm, &generic, &args, asm, &array(0), &[]));
+        let pointer = |ret| parse_method_sig(&[0x20, 1, 1, 0x1b, 0, 1, ret, 8]).unwrap();
+        assert_eq!(ts.canon(asm, &pointer(8).params[0]), "fnptr");
+        assert!(!ts.sigs_match(asm, &pointer(8), asm, &pointer(10)));
+    }
+
+    #[test]
+    fn teardown_releases_statics_without_invalidating_live_method_tables() {
+        let mut ts = TypeSystem::new(Universe::new());
+        let owner = TypeDesc::blank(TypeId(0), TypeKind::Class, "Owner".into(), 0);
+        let object = crate::heap::alloc_object(&owner.mt);
+        owner.statics.borrow_mut().push(Value::Obj(object.clone()));
+        ts.types.push(owner);
+        assert_eq!(Gc::strong_count(&object), 2);
+        drop(ts);
+        assert_eq!(Gc::strong_count(&object), 1);
+        assert_eq!(object.borrow().type_id(), TypeId(0));
     }
 }

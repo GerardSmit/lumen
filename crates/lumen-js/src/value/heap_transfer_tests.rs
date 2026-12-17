@@ -94,6 +94,7 @@ fn fastalloc_frees_sender_allocations_on_receiver_thread() {
     .unwrap();
 }
 
+#[cfg(feature = "compiler")]
 #[test]
 fn remapped_shapes_survive_interpreter_bytecode_and_collection() {
     let mut engine = crate::Engine::new();
@@ -148,6 +149,7 @@ fn remapped_shapes_survive_interpreter_bytecode_and_collection() {
     assert!(live_objects() < before);
 }
 
+#[cfg(feature = "compiler")]
 #[test]
 fn function_snapshot_owns_source_and_resets_tier_state() {
     let source = String::from("function copied(x) { return x * 3 + 1; }");
@@ -180,6 +182,7 @@ fn function_snapshot_owns_source_and_resets_tier_state() {
     }).join().unwrap();
 }
 
+#[cfg(feature = "compiler")]
 #[test]
 fn getters_run_in_sender_heap_and_partial_parcel_cleans_up() {
     let mut engine = crate::Engine::new();

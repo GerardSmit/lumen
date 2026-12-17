@@ -13,7 +13,7 @@ use crate::exec::native::PTR_MEM;
 use lumen_codegen::llvm::{Jit, Module, Optimization, TargetSpec};
 use lumen_codegen::opt::{optimize_verified, OptLevel};
 use lumen_codegen::{AliasClass, Function, InstData, MemKind};
-use lumen_common::hash::{Algo, Hasher};
+use lumen_common::sha::{Digest as _, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, CStr};
@@ -21,15 +21,62 @@ use std::hash::Hash;
 use std::mem::offset_of;
 use std::rc::Rc;
 
+pub(super) mod calls;
+mod kernel;
 mod record;
-mod scalar;
+pub(super) mod scalar;
+pub(super) mod stats;
 
+pub use calls::KernelCalls;
+pub use stats::{set_stats, stats, Stats};
+pub use kernel::{Kernel, KernelOp, KernelType};
+#[cfg(feature = "aot-lowering")]
+pub use scalar::managed::ManagedOp;
+#[cfg(feature = "aot-map-lowering")]
+pub use scalar::managed::{MapMethod, MapOp};
+#[cfg(feature = "aot-list-lowering")]
+pub use scalar::managed::ListOp;
+#[cfg(feature = "aot-suspension")]
+pub use scalar::managed::{ResumeBody, ResumeOp};
+#[cfg(feature = "aot-control")]
+pub use scalar::managed::{CaughtReturn, ManagedBody, ControlOp};
+pub use scalar::numeric::{NumericBody, NumericInit, NumericOp, NumericTarget};
+#[cfg(feature = "aot-builtins")]
+pub use scalar::numeric::Builtin;
+#[cfg(feature = "aot-stream")]
+pub use scalar::stream::Writer;
+#[cfg(all(feature = "aot-stream", feature = "aot-integers"))]
+pub use scalar::stream::Integer;
+#[cfg(feature = "aot-integers")]
+pub use scalar::integer::WrappingOp;
+use scalar::numeric::ImportKind;
 pub use record::{RecordLayout, RecordOp};
 
 /// A module can contain prototypes from more than one language. Identical
 /// bodies share code, but each prototype has independent bindings.
 pub struct Compiler {
     module: Module,
+    pointer_alignment: u32,
+    closed: bool,
+    #[cfg(feature = "aot-lowering")]
+    managed: Option<bool>,
+    #[cfg(feature = "aot-suspension")]
+    suspension: Option<u32>,
+    #[cfg(feature = "aot-suspension")]
+    wake_input: Option<usize>,
+    #[cfg(feature = "aot-lowering")]
+    guarded: bool,
+    max_depth: Option<u32>,
+    module_id: Option<u32>,
+    emit_initializer: bool,
+    pub initializers: Vec<String>,
+    literals: BTreeMap<Vec<u8>, (u32, u32)>,
+    #[cfg(feature = "aot-stream")]
+    stream: Option<scalar::stream::Bindings>,
+    /// Proven maximum number of active source-level frames in a closed
+    /// numeric call graph. Excludes SDK calls and backend libcalls.
+    pub max_frames: Option<u32>,
+    native: std::collections::BTreeMap<String, (u32, ImportKind, bool)>,
     opt: Optimization,
     function: Option<String>,
     params: Option<Vec<lumen_codegen::Type>>,
@@ -37,9 +84,14 @@ pub struct Compiler {
     /// Symbol and IR signature of a requested standalone function.
     /// The first [`Self::record_parameter_count`] I64s are C pointers.
     pub exported: Option<(String, lumen_codegen::Signature)>,
+    /// Pointer parameters of an exported function and their C storage layout.
+    pub pointer_params: BTreeMap<usize, String>,
     symbols: BTreeSet<String>,
     pub skipped: Vec<(String, String)>,
     pub compiled: usize,
+    /// Number of managed call sites with a guarded, unboxed LLVM target.
+    pub direct_calls: usize,
+    next_local: u32,
     pub guarded_params: usize,
 }
 
@@ -66,8 +118,32 @@ impl Compiler {
         let mut m = Module::new("lumen")?;
         if let Some(spec) = target {
             m.set_target_spec(spec)?;
+            #[cfg(feature = "llvm-loop-simd")]
+            if opt != Optimization::None {
+                m.enable_loop_simd();
+            }
         }
         Ok(Self::with_module(opt, m, Some(name.to_string())))
+    }
+
+    /// Select a freestanding ELF module. Console adapters promise that
+    /// record and kernel storage starts on at least a four-byte boundary.
+    /// Individual fields may have less alignment, based on their offsets.
+    pub fn set_console_abi(&mut self) -> Result<(), String> {
+        if !self.standalone() || self.compiled != 0 {
+            return Err("select the console ABI before adding standalone exports".into());
+        }
+        self.pointer_alignment = 4;
+        self.module.freestanding_elf();
+        Ok(())
+    }
+
+    /// Retain the prototype's source locations in the development object.
+    pub fn set_source_file(&mut self, file: &str) -> Result<(), String> {
+        if !self.standalone() {
+            return Err("console line tables require a standalone function".into());
+        }
+        self.module.line_tables(file)
     }
 
     pub fn standalone(&self) -> bool {
@@ -117,11 +193,34 @@ impl Compiler {
 
     /// Does this prototype need the frontend's record metadata?
     pub fn wants_record(&self, name: &str) -> bool {
-        self.record_parameter()
-            && self
-                .function
-                .as_deref()
-                .is_some_and(|target| target == name || name.rsplit("::").next() == Some(target))
+        self.record_parameter() && self.wants_function(name)
+    }
+
+    /// Does this standalone export select this qualified or short name?
+    pub fn wants_function(&self, name: &str) -> bool {
+        self.function.as_deref()
+            .is_some_and(|target| target == name || name.rsplit("::").next() == Some(target))
+    }
+
+    fn export_symbol<'a>(&self, name: &'a str) -> Result<&'a str, String> {
+        if self.exported.is_some() {
+            return Err(format!("ambiguous LLVM function {:?}", self.function.as_deref().unwrap_or(name)));
+        }
+        let symbol = name.rsplit("::").next().unwrap_or_default();
+        if symbol.is_empty()
+            || !symbol.bytes().enumerate().all(|(i, b)| {
+                b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+            })
+        {
+            // Some compilers generate entry point names such as <Main>$.
+            // A multi-export program immediately renames this private staging
+            // symbol to its explicitly checked C name before linking.
+            if self.module_id.is_some() {
+                return Ok("lumen_staged_export");
+            }
+            return Err(format!("invalid C export name {symbol:?}"));
+        }
+        Ok(symbol)
     }
 
     fn with_module(opt: Optimization, module: Module, function: Option<String>) -> Self {
@@ -132,9 +231,31 @@ impl Compiler {
             params: None,
             record: None,
             exported: None,
+            pointer_params: BTreeMap::new(),
             symbols: BTreeSet::new(),
             skipped: Vec::new(),
             compiled: 0,
+            direct_calls: 0,
+            next_local: 0,
+            pointer_alignment: 1,
+            closed: false,
+            #[cfg(feature = "aot-lowering")]
+            managed: None,
+            #[cfg(feature = "aot-suspension")]
+            suspension: None,
+            #[cfg(feature = "aot-suspension")]
+            wake_input: None,
+            #[cfg(feature = "aot-lowering")]
+            guarded: false,
+            max_depth: None,
+            module_id: None,
+            emit_initializer: false,
+            initializers: vec![],
+            literals: BTreeMap::new(),
+            #[cfg(feature = "aot-stream")]
+            stream: None,
+            max_frames: None,
+            native: Default::default(),
             guarded_params: 0,
         }
     }
@@ -171,34 +292,27 @@ impl Compiler {
         access: impl Fn(&crate::bytecode::Insn, &RecordLayout) -> Option<RecordOp>,
     ) -> Result<(), String> {
         if let Some(name) = &self.function {
-            let symbol = p.name.rsplit("::").next().unwrap_or_default();
-            if name != symbol && name != &*p.name {
+            if !self.wants_function(&p.name) {
                 return Ok(());
             }
-            if self.exported.is_some() {
-                return Err(format!("ambiguous LLVM function {name:?}"));
-            }
-            if symbol.is_empty()
-                || !symbol.bytes().enumerate().all(|(i, b)| {
-                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
-                })
-            {
-                return Err(format!("invalid C export name {symbol:?}"));
-            }
+            let symbol = self.export_symbol(&p.name)?;
             let binding = self.record.as_ref().map(|layout| record::Binding {
                 layout,
                 mask,
                 access: &access,
             });
-            let f = scalar::lower(lang, p, params, self.params.as_deref(), binding.as_ref())
+            let f = scalar::lower(lang, p, params, self.params.as_deref(), binding.as_ref(), None)
                 .map_err(|why| {
                     super::log_with(|| p.disassemble());
                     format!("cannot export {name}: {why}")
                 })?;
             if let Some(binding) = binding {
                 let pointers: Vec<_> = (0..binding.layout.params).collect();
-                self.module
-                    .define_with_pointer_params(symbol, &f, &pointers)?;
+                for &index in &pointers {
+                    self.pointer_params.insert(index, "F64*".into());
+                }
+                let aligned: Vec<_> = pointers.iter().map(|&i| (i, self.pointer_alignment)).collect();
+                self.module.define_aligned(symbol, &f, &aligned, 0)?;
             } else {
                 self.module.define(symbol, &f)?;
             }
@@ -206,7 +320,20 @@ impl Compiler {
             self.compiled += 1;
             return Ok(());
         }
-        let (func, rest, symbol) = match prepare(lang, p) {
+        self.add_vm(lang, p, KernelCalls::default())
+    }
+
+    /// Include a VM method with language-proven, guarded numeric callees.
+    pub fn add_hosted<L: Lang>(&mut self, lang: &mut L, p: &Proto<L>) -> Result<(), String> {
+        if self.standalone() {
+            return Err("a hosted VM function cannot be a standalone export".into());
+        }
+        let calls = lang.llvm_calls(p);
+        self.add_vm(lang, p, calls)
+    }
+
+    fn add_vm<L: Lang>(&mut self, lang: &L, p: &Proto<L>, calls: KernelCalls) -> Result<(), String> {
+        let (func, rest, symbol) = match prepare(lang, p, &calls, false) {
             Ok(unit) => unit,
             Err(e) => {
                 self.skipped.push((p.name.to_string(), e));
@@ -214,7 +341,9 @@ impl Compiler {
             }
         };
         if !self.symbols.contains(&symbol) {
-            define::<L>(&mut self.module, func, &rest, &symbol, self.opt)?;
+            let sites = calls.len();
+            define::<L>(&mut self.module, func, &rest, &symbol, self.opt, calls, &mut self.next_local)?;
+            self.direct_calls += sites;
             self.symbols.insert(symbol);
         }
         self.guarded_params += p.param_guards().iter().filter(|&&m| m != 0).count();
@@ -256,11 +385,14 @@ impl Compiler {
     }
 }
 
-fn prepare<L: Lang>(lang: &L, p: &Proto<L>) -> Result<(Function, translate::Rest, String), String> {
+fn prepare<L: Lang>(
+    lang: &L, p: &Proto<L>, calls: &KernelCalls, trace_entries: bool,
+) -> Result<(Function, translate::Rest, String), String> {
     L::JIT.ok_or("no JIT spec")?;
     let regs = hint::entry_regs(p);
     let hints = aot::hints(lang, p, &regs);
-    let (func, rest) = translate::build(p, &hints)?;
+    let kernels = (!calls.is_empty()).then_some(calls);
+    let (func, rest) = translate::build_with_kernels(p, &hints, None, kernels, trace_entries)?;
     if rest.externs.len() != rest.syms.len() {
         return Err("unbound LLVM import".into());
     }
@@ -279,8 +411,30 @@ fn prepare<L: Lang>(lang: &L, p: &Proto<L>) -> Result<(Function, translate::Rest
     {
         return Err("the code embeds an address of the binary".into());
     }
-    let symbol = key(&func, p);
+    let symbol = key(&func, p, calls);
     Ok((func, rest, symbol))
+}
+
+fn hash_body(f: &Function, h: &mut impl std::hash::Hasher) {
+    for class in 0..=AliasClass::LAST {
+        f.cell(AliasClass(class)).hash(h);
+    }
+    f.funcs.len().hash(h);
+    for import in &f.funcs {
+        (import.id, import.sig).hash(h);
+    }
+    f.layout.hash(h);
+    for &block in &f.layout {
+        let b = &f.blocks[block.index()];
+        b.params.len().hash(h);
+        for &v in &b.params {
+            (v, f.value_type(v)).hash(h);
+        }
+        b.insts.len().hash(h);
+        for &i in &b.insts {
+            (f.inst(i), f.results(i), f.mem_flags(i), f.call_effects(i)).hash(h);
+        }
+    }
 }
 
 fn import_offsets<L: Lang>() -> (i32, i32) {
@@ -295,17 +449,17 @@ fn import_offsets<L: Lang>() -> (i32, i32) {
 // cache hit needs no optimizer or LLVM builder. An explicitly loaded body
 // keeps its build-time optimizations even if the runtime requests a different
 // level. Never hash process addresses or the runtime's import table.
-fn key<L: Lang>(f: &Function, p: &Proto<L>) -> String {
-    struct Digest(Hasher);
+fn key<L: Lang>(f: &Function, p: &Proto<L>, calls: &KernelCalls) -> String {
+    struct Digest(Sha256);
     impl std::hash::Hasher for Digest {
         fn finish(&self) -> u64 {
-            u64::from_le_bytes(self.0.clone().finish()[..8].try_into().unwrap())
+            u64::from_le_bytes(self.0.clone().finalize()[..8].try_into().unwrap())
         }
         fn write(&mut self, bytes: &[u8]) {
             self.0.update(bytes);
         }
     }
-    let mut h = Digest(Hasher::new(Algo::Sha256));
+    let mut h = Digest(Sha256::new());
     (
         "lumen-llvm-v1",
         std::any::type_name::<L>(),
@@ -314,26 +468,18 @@ fn key<L: Lang>(f: &Function, p: &Proto<L>) -> String {
         &f.sigs,
     )
         .hash(&mut h);
-    for class in 0..=AliasClass::LAST {
-        f.cell(AliasClass(class)).hash(&mut h);
-    }
-    f.funcs.len().hash(&mut h);
-    for import in &f.funcs {
-        (import.id, import.sig).hash(&mut h);
-    }
-    f.layout.hash(&mut h);
-    for &block in &f.layout {
-        let b = &f.blocks[block.index()];
-        b.params.len().hash(&mut h);
-        for &v in &b.params {
-            (v, f.value_type(v)).hash(&mut h);
-        }
-        b.insts.len().hash(&mut h);
-        for &i in &b.insts {
-            (f.inst(i), f.results(i), f.mem_flags(i), f.call_effects(i)).hash(&mut h);
+    hash_body(f, &mut h);
+    if !calls.locals.is_empty() {
+        // A caller can keep identical bytecode when the implementation of a
+        // separately compiled callee changes. Bind its entire transitive graph.
+        "numeric-calls-v1".hash(&mut h);
+        calls.locals.len().hash(&mut h);
+        for local in &calls.locals {
+            (local.frame, local.no_inline, &local.pointers, &local.values, &local.body.sig, &local.body.sigs).hash(&mut h);
+            hash_body(&local.body, &mut h);
         }
     }
-    let digest = h.0.finish();
+    let digest = h.0.finalize();
     let mut name = prefix(p.code.len(), p.nparams, &p.name);
     for byte in digest {
         use std::fmt::Write;
@@ -369,6 +515,8 @@ fn define<L: Lang>(
     rest: &translate::Rest,
     name: &str,
     opt: Optimization,
+    calls: KernelCalls,
+    next_local: &mut u32,
 ) -> Result<(), String> {
     let default = match opt {
         Optimization::None => None,
@@ -423,6 +571,10 @@ fn define<L: Lang>(
                     InstData::SymbolAddr { id } => f.insts[i.index()] = slot(*id)?,
                     InstData::Call { func, args } => {
                         let ext = &f.funcs[func.index()];
+                        if ext.id >= calls::FIRST && ext.id - calls::FIRST < calls.locals.len() as u32 {
+                            insts.push(i);
+                            continue;
+                        }
                         let (sig, load, args) = (ext.sig, slot(ext.id)?, args.clone());
                         let target = f.make_inst(load);
                         insts.push(target);
@@ -438,6 +590,26 @@ fn define<L: Lang>(
             }
             f.blocks[block].insts = insts;
         }
+    }
+    // IDs in the digest are relative to the caller. Assign module-wide
+    // IDs only now, so compilation order cannot affect cache lookups.
+    let count = calls.locals.len() as u32;
+    if count != 0 {
+        let relocate = |body: &mut Function| -> Result<(), String> {
+            for ext in &mut body.funcs {
+                if ext.id >= calls::FIRST && ext.id - calls::FIRST < count {
+                    ext.id = ext.id.checked_add(*next_local).ok_or("too many LLVM functions")?;
+                }
+            }
+            Ok(())
+        };
+        for (i, mut local) in calls.locals.into_iter().enumerate() {
+            relocate(&mut local.body)?;
+            let id = (calls::FIRST + i as u32).checked_add(*next_local).ok_or("too many LLVM functions")?;
+            module.define_local(id, &local.body, &local.pointers, &local.values, local.frame, local.no_inline)?;
+        }
+        relocate(&mut f)?;
+        *next_local += count;
     }
     module.define(name, &f)
 }
@@ -624,7 +796,7 @@ pub fn disable() {
     MODE.with(|m| *m.borrow_mut() = None);
 }
 
-pub(super) fn try_install<L: Lang>(lang: &L, p: &Proto<L>) -> bool {
+pub(super) fn try_install<L: Lang>(lang: &mut L, p: &Proto<L>) -> bool {
     if p.jit.llvm_missed.get() {
         return false;
     }
@@ -633,11 +805,15 @@ pub(super) fn try_install<L: Lang>(lang: &L, p: &Proto<L>) -> bool {
     };
     if let Mode::Cached(_, shapes) = &mode {
         if !shapes.contains(&prefix(p.code.len(), p.nparams, &p.name)) {
+            stats::count(|s| s.unmatched += 1);
             return false;
         }
     }
     let result = install(lang, p, mode);
     p.jit.llvm_missed.set(result.is_err());
+    if result.is_err() {
+        stats::count(|s| s.unavailable += 1);
+    }
     if super::log_enabled() {
         match &result {
             Ok(()) => super::log(format_args!("{}: installed LLVM code", p.name)),
@@ -647,13 +823,18 @@ pub(super) fn try_install<L: Lang>(lang: &L, p: &Proto<L>) -> bool {
     result.is_ok()
 }
 
-fn install<L: Lang>(lang: &L, p: &Proto<L>, mode: Mode) -> Result<(), String> {
-    let (func, mut rest, symbol) = prepare(lang, p)?;
+fn install<L: Lang>(lang: &mut L, p: &Proto<L>, mode: Mode) -> Result<(), String> {
+    let calls = lang.llvm_calls(p);
+    let sites = calls.len();
+    // Only instrument on-demand code in an explicit diagnostic session.
+    // Saved modules and their lookup keys must be independent of logging.
+    let trace_entries = matches!(mode, Mode::OnDemand) && super::log_enabled() && stats().is_some();
+    let (func, mut rest, symbol) = prepare(lang, p, &calls, trace_entries)?;
     let jit = match mode {
         Mode::Cached(jit, _) => jit,
         Mode::OnDemand => {
             let mut m = host_module()?;
-            define::<L>(&mut m, func, &rest, &symbol, Optimization::Speed)?;
+            define::<L>(&mut m, func, &rest, &symbol, Optimization::Speed, calls, &mut 0)?;
             m.optimize(Optimization::Speed)?;
             Rc::new(Code::Engine(m.jit()?))
         }
@@ -661,9 +842,16 @@ fn install<L: Lang>(lang: &L, p: &Proto<L>, mode: Mode) -> Result<(), String> {
     let entry = jit
         .address(&symbol)
         .ok_or("no matching body in LLVM module")?;
+    if sites > 0 && super::log_enabled() {
+        super::log(format_args!("{}: {sites} guarded numeric LLVM call site(s)", p.name));
+    }
     let imports = std::mem::take(&mut rest.externs).into_boxed_slice();
     p.jit.llvm_imports.set(imports.as_ptr() as usize);
     p.jit.compiles.set(1);
-    super::place_translated(p, rest, entry, Box::new((jit, imports)));
+    super::place_translated(p, rest, entry, Box::new((jit, imports)), true);
+    stats::count(|s| {
+        s.installed += 1;
+        s.numeric_sites += sites as u64;
+    });
     Ok(())
 }

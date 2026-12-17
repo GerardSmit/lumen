@@ -13,7 +13,6 @@ use std::rc::Rc;
 use lumen_common::aot::wire::{Reader, Writer};
 
 use super::debug::{LocalVar, UpvalName};
-use super::op::{Aux, Format, Op, EXT_BASE};
 use super::proto::Parts;
 use super::{Lang, Proto};
 use crate::value::VALUE_LAYOUT;
@@ -41,51 +40,12 @@ pub trait ImageCodec<L: Lang> {
 /// The fingerprint images of this build and `codec` carry: the prototype format, the core op
 /// table, the value layout and the codec's version.
 pub fn fingerprint<L: Lang>(codec: &dyn ImageCodec<L>) -> u64 {
-    let mut h = Fnv::default();
-    h.u64(FORMAT as u64);
-    h.u64(VALUE_LAYOUT.size as u64);
-    h.u64(VALUE_LAYOUT.payload_offset as u64);
-    for b in 0..EXT_BASE {
-        match Op::from_u8(b) {
-            Some(op) => {
-                let i = op.info();
-                h.bytes(i.name.as_bytes());
-                h.u64(match i.format {
-                    Format::Abc => 1,
-                    Format::Ad => 2,
-                    Format::E => 3,
-                });
-                h.u64(match i.aux {
-                    Aux::None => 1,
-                    Aux::One => 2,
-                    Aux::KeyIc => 3,
-                });
-                h.u64(i.flags as u64);
-            }
-            None => h.u64(0),
-        }
-    }
-    h.u64(codec.version());
-    h.0
-}
-
-struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Fnv(lumen_common::fasthash::FNV1A64_OFFSET)
-    }
-}
-
-impl Fnv {
-    /// Length-prefixed, so adjacent fields cannot run together.
-    fn bytes(&mut self, b: &[u8]) {
-        self.u64(b.len() as u64);
-        self.0 = lumen_common::fasthash::fnv1a64(self.0, b);
-    }
-    fn u64(&mut self, v: u64) {
-        self.0 = lumen_common::fasthash::fnv1a64(self.0, &v.to_le_bytes());
-    }
+    super::fingerprint::layout(
+        FORMAT,
+        VALUE_LAYOUT.size,
+        VALUE_LAYOUT.payload_offset,
+        codec.version(),
+    )
 }
 
 /// Encode `p` and its children.

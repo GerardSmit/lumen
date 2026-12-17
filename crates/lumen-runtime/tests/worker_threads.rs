@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use lumen_runtime::{Completion, ConsoleOut, Runtime};
+#[cfg(feature = "fetch")]
 use lumen_web::FetchConfig;
 
 #[test]
@@ -242,6 +243,7 @@ fn node_message_ports_deliver_native_message_events_and_transferred_ports() {
 }
 
 #[test]
+#[cfg(feature = "dom")]
 fn node_and_web_message_ports_keep_their_event_target_after_dom_install() {
     let mut runtime = Runtime::new();
     let out = Captured::default();
@@ -341,6 +343,7 @@ fn node_and_web_message_ports_keep_their_event_target_after_dom_install() {
 }
 
 #[test]
+#[cfg(feature = "dom")]
 fn node_message_ports_first_required_after_dom_use_node_event_target() {
     let mut runtime = Runtime::new();
     let out = Captured::default();
@@ -733,6 +736,7 @@ fn shared_worker_registry_is_shared_across_runtime_instances() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn shared_worker_http_redirect_loads_module_dependencies_from_final_url() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP test server");
     listener.set_nonblocking(true).expect("set nonblocking HTTP listener");
@@ -843,6 +847,7 @@ fn shared_worker_http_redirect_loads_module_dependencies_from_final_url() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn shared_worker_http_classic_has_shared_scope_and_real_connect_ports() {
     fn accept_request(
         listener: &TcpListener,
@@ -1012,6 +1017,7 @@ fn shared_worker_http_classic_has_shared_scope_and_real_connect_ports() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn shared_worker_http_redirect_never_requests_a_foreign_origin() {
     fn accept_request(listener: &TcpListener, deadline: std::time::Instant) -> (std::net::TcpStream, String) {
         let (mut stream, _) = loop {
@@ -1117,6 +1123,7 @@ fn shared_worker_http_redirect_never_requests_a_foreign_origin() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn dedicated_http_worker_uses_final_location_and_cross_origin_import_scripts() {
     fn accept_request(
         listener: &TcpListener,

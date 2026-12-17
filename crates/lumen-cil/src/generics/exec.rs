@@ -5,7 +5,7 @@ use lumen_vm::bytecode::{ExtCtx, ExtFlow};
 use super::resolve::LookupKind;
 use crate::extops::range;
 use crate::runtime::{RtExc, Runtime, VmThread};
-use crate::types::{CallTarget, FieldId, MethodId, MethodTable, TypeId};
+use crate::types::{CallTarget, FieldId, MethodId, MethodTable, TokenHandle, TypeId};
 use crate::value::Value;
 
 pub const GLOOKUP: u8 = range::GENERICS.0;
@@ -16,12 +16,23 @@ pub const GVMTARGET: u8 = range::GENERICS.0 + 3;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Resolved {
     Type(TypeId),
-    TypeObject(TypeId),
+    Handle(TokenHandle),
     Method(MethodId),
     Field(FieldId),
 }
 
 impl Runtime {
+    /// Load after class initialization. ldsflda can promote a static to an
+    /// addressable cell even after a generic lookup has been specialized.
+    pub(crate) fn load_static(&mut self, f: FieldId) -> Value {
+        let fd = self.ts.field(f);
+        let v = self.ts.statics_of(fd.owner).borrow()[fd.slot as usize].clone();
+        match &v {
+            Value::Cell(_) => Self::load_static_cell(&v),
+            _ => v,
+        }
+    }
+
     /// The value of a type handle: the address of its `MethodTable` record.
     pub fn type_handle(&self, t: TypeId) -> Value {
         Value::NInt(&*self.ts.ty(t).mt as *const MethodTable as i64)
@@ -42,7 +53,7 @@ impl Runtime {
     pub(crate) fn folded_lookup(&mut self, ctx: u32, idx: u32) -> Option<Value> {
         Some(match self.lookup_in(ctx, idx).ok()? {
             Resolved::Type(t) => self.type_handle(t),
-            Resolved::TypeObject(t) => self.type_object(t).ok()?,
+            Resolved::Handle(h) => self.handle_object(h).ok()?,
             Resolved::Method(m) => self.method_value(m),
             Resolved::Field(f) => Value::NInt(f.0 as i64),
         })
@@ -56,7 +67,8 @@ impl Runtime {
         let l = *self.ts.generics.lookups.get(idx as usize).ok_or("dangling generic lookup")?;
         let r = match l.kind {
             LookupKind::Type => Resolved::Type(self.ts.resolve_type_token(l.asm, l.token, &args)?),
-            LookupKind::TypeObject => Resolved::TypeObject(self.ts.resolve_type_token(l.asm, l.token, &args)?),
+            LookupKind::TypeObject => Resolved::Handle(TokenHandle::Type(self.ts.resolve_type_token(l.asm, l.token, &args)?)),
+            LookupKind::MemberHandle => Resolved::Handle(self.ts.resolve_handle(l.asm, l.token, &args)?),
             LookupKind::Method => match self.ts.resolve_callee_in(l.asm, l.token, &args)? {
                 CallTarget::Method(m) => Resolved::Method(m),
                 CallTarget::Icall { key, .. } => return Err(format!("internal call {key} is not a generic target")),
@@ -85,7 +97,7 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: ExtCtx<'_, Runtime>) -> Resu
             let v = match cx.proto.consts[i.aux as usize].clone() {
                 Value::Ptr(idx) => match rt.lookup(&cx, idx as u32)? {
                     Resolved::Type(t) => rt.type_handle(t),
-                    Resolved::TypeObject(t) => rt.type_object(t)?,
+                    Resolved::Handle(h) => rt.handle_object(h)?,
                     Resolved::Method(m) => rt.method_value(m),
                     Resolved::Field(_) => return Err(rt.exc(RtExc::InvalidProgram("field lookup read as a value".into()))),
                 },
@@ -102,17 +114,13 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: ExtCtx<'_, Runtime>) -> Resu
                 Value::NInt(f) => FieldId(f as u32),
                 _ => return Err(rt.exc(RtExc::InvalidProgram("bad static field constant".into()))),
             };
-            let (owner, slot) = {
-                let fd = rt.ts.field(f);
-                (fd.owner, fd.slot as usize)
-            };
-            rt.ensure_class_init(th, owner)?;
+            if !rt.static_ready(th, f)? {
+                return Ok(ExtFlow::Jump(cx.pc));
+            }
             if i.opcode() == GLDSFLD {
-                let v = rt.ts.statics_of(owner).borrow()[slot].clone();
-                th.set_slot(a, v);
+                th.set_slot(a, rt.load_static(f));
             } else {
-                let v = th.slot(a).clone();
-                rt.ts.statics_of(owner).borrow_mut()[slot] = v;
+                rt.store_static(f, th.slot(a).clone());
             }
         }
         GVMTARGET => {
@@ -124,13 +132,16 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: ExtCtx<'_, Runtime>) -> Resu
                     _ => return Err(rt.exc(RtExc::InvalidProgram("virtual call through a non-method lookup".into()))),
                 }
             };
-            let recv = th.slot(cx.base + i.b()).clone();
-            let Some(ty) = rt.type_of_value(&recv) else { return Err(rt.exc(RtExc::NullReference)) };
-            let Some(target) = rt.ts.resolve_implementation(ty, decl) else {
-                let name = rt.ts.method_name(decl);
-                return Err(rt.exc(RtExc::InvalidProgram(format!("no implementation of {name}"))));
-            };
-            let f = rt.method_value(target);
+            let b = cx.base + i.b();
+            let recv = th.slot(b).clone();
+            let (f, unbox) = rt.virtual_func(&recv, decl)?;
+            // As for LDVIRT, the original register roots the box. Only the
+            // copy of the receiver in the outgoing argument window changes.
+            if unbox {
+                if let Some(o) = crate::objects::obj_of(&recv) {
+                    th.set_slot(b, Value::Ptr(o.body() as usize));
+                }
+            }
             th.set_slot(a, f);
         }
         op => return Err(rt.exc(RtExc::InvalidProgram(format!("unknown generics op {op}")))),

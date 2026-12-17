@@ -1199,6 +1199,7 @@ pub fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;

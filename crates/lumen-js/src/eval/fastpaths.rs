@@ -89,6 +89,7 @@ struct Intrinsics {
     next: Gc,
     aip: Gc,
     /// `%ArrayIteratorStepIntrinsic%` is installed (the bytecode step elision is enabled).
+    #[cfg(feature = "compiler")]
     step_enabled: bool,
 }
 
@@ -124,6 +125,7 @@ pub(crate) struct LangCaches {
     regexp_template: RefCell<Option<Props>>,
     /// Compiled programs by literal site: keyed by the chunk's source/flags name pointers
     /// (pinned by the stored clones, so a pointer can't be reused while cached).
+    #[cfg(feature = "compiler")]
     regexp_sites: RefCell<FastMap<(usize, usize), (Rc<str>, Rc<str>, Rc<crate::regex::Regex>)>>,
     /// Weak handles of RegExp objects with a `regexps` entry (see [`Interp::regexp_weak_pin`]),
     /// and the length at which the dead ones are pruned next.
@@ -132,6 +134,7 @@ pub(crate) struct LangCaches {
     /// Promise side-table ownership and resolving-function parts (see `promise_fast`).
     pub(crate) promise: super::promise_fast::PromiseCaches,
     /// Inlined array callback guard memos (see `bytecode::inline_callback`).
+    #[cfg(feature = "compiler")]
     pub(crate) array_cb: crate::bytecode::inline_callback::CbCache,
 }
 
@@ -143,6 +146,7 @@ impl LangCaches {
             }
         }
         self.iter_proof.count_intrinsic_edges(visit);
+        #[cfg(feature = "compiler")]
         self.array_cb.count_intrinsic_edges(visit);
         self.promise.count_intrinsic_edges(visit);
     }
@@ -153,6 +157,7 @@ impl LangCaches {
             if let Some(intr) = cache.as_ref() { out.push(Gc::as_ptr(&intr.array_proto) as usize); }
         }
         self.iter_proof.anchors(out);
+        #[cfg(feature = "compiler")]
         self.array_cb.anchors(out);
         self.promise.anchors(out);
     }
@@ -164,6 +169,7 @@ impl LangCaches {
             }
         }
         self.iter_proof.trace_intrinsic_edges(pointer, visit);
+        #[cfg(feature = "compiler")]
         self.array_cb.trace_intrinsic_edges(pointer, visit);
         self.promise.trace_intrinsic_edges(pointer, visit);
     }
@@ -173,6 +179,7 @@ impl LangCaches {
             if cache.as_ref().is_some_and(|intr| garbage.iter().any(|object| Gc::ptr_eq(object, &intr.array_proto))) { *cache = None; }
         }
         self.iter_proof.sweep_intrinsics(garbage);
+        #[cfg(feature = "compiler")]
         self.array_cb.sweep_intrinsics(garbage);
         self.promise.sweep_intrinsics(garbage);
     }
@@ -215,6 +222,7 @@ impl Interp {
             values,
             next,
             aip,
+            #[cfg(feature = "compiler")]
             step_enabled: self
                 .extra_protos
                 .contains_key("%ArrayIteratorStepIntrinsic%"),
@@ -334,6 +342,7 @@ impl Interp {
 
     /// Whether `f` is the intrinsic `next` and the bytecode step elision is enabled.
     #[inline]
+    #[cfg(feature = "compiler")]
     pub(crate) fn is_elidable_array_iter_next(&self, f: &Gc) -> bool {
         self.is_array_iter_next(f)
             && self
@@ -769,6 +778,7 @@ impl Interp {
 
     /// The compiled program for a regex literal site (`source`/`flags` are the chunk's name
     /// entries — pointer-stable while the chunk lives).
+    #[cfg(feature = "compiler")]
     pub(crate) fn regexp_site_program(
         &mut self,
         source: &Rc<str>,

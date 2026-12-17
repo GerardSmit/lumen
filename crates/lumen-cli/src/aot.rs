@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+#[cfg(feature = "signing")]
 fn signing_seed(reference: &str) -> Result<[u8; 32], String> {
     let bytes = if let Some(name) = reference.strip_prefix("env:") {
         let value = std::env::var(name)
@@ -27,6 +28,7 @@ fn signing_seed(reference: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "Ed25519 seed must be exactly 32 bytes".into())
 }
 
+#[cfg(feature = "signing")]
 pub fn sign_native(args: &[String]) -> Result<(), String> {
     let mut blob_path = None;
     let mut key_path = None;
@@ -85,6 +87,7 @@ pub fn sign_native(args: &[String]) -> Result<(), String> {
     std::fs::write(output, signature).map_err(|e| format!("{output}: {e}"))
 }
 
+#[cfg(all(feature = "aot", feature = "js"))]
 pub fn pack_install(args: &[String]) -> Result<(), String> {
     let mut blob_path = None;
     let mut name = None;
@@ -216,12 +219,51 @@ pub fn pack_install(args: &[String]) -> Result<(), String> {
     std::fs::write(output, frame).map_err(|e| format!("{output}: {e}"))
 }
 
+#[cfg(all(feature = "aot", feature = "js"))]
 pub fn write_target(args: &[String]) -> Result<(), String> {
     let [out] = args else {
         return Err("usage: lumen-cli target TARGET_FILE".into());
     };
     let bytes = lumen_js::target::host().encode()?;
     std::fs::write(out, bytes).map_err(|e| format!("{out}: {e}"))
+}
+
+/// Shared project and source options. CLI input is parsed once. The selected
+/// backend consumes only the fields supported by its output format.
+struct Project {
+    config: crate::aot_config::Config,
+    image: crate::aot_config::NamedTarget,
+    target: Option<String>,
+    spec: lumen_aot::build::Spec,
+    #[cfg(all(feature = "js", feature = "aot"))]
+    linker: Option<String>,
+    #[cfg(all(feature = "js", feature = "aot"))]
+    link_args: Vec<String>,
+}
+
+fn usage() {
+    println!("usage: lumen-cli compile [ENTRY] [--config FILE] [-o OUTPUT]");
+    #[cfg(feature = "aot")]
+    println!(
+        "  --tier {}   --exe   --stub FILE   --icon APP.ico   --windows-subsystem console|gui",
+        if cfg!(feature = "jit") { "bc|mc" } else { "bc" }
+    );
+    #[cfg(all(feature = "aot", feature = "js"))]
+    println!("  --target NAME|TARGET_FILE   --os linux|windows|macos   --profile full|nojit   --runtime-catalog FILE   --locales en,nl   --asset GLOB");
+    #[cfg(feature = "transport")]
+    println!("  --target @PORT   read a target from a device");
+    #[cfg(feature = "link")]
+    println!("  --mode stub|link   --runtime-lib FILE   --linker PROGRAM   --link-arg ARG");
+    #[cfg(feature = "signing")]
+    println!("  --signing-key env:NAME|file:PATH   sign shared-VM native images");
+    #[cfg(feature = "llvm")]
+    {
+            println!("LLVM: compile ENTRY --backend llvm [--emit llvm-bc|llvm-ir|obj] [--llvm-opt none|speed|size] [-o OUTPUT]");
+            println!("multi-export module: compile --backend llvm --llvm-exports MODULE.json [--llvm-console portable|TARGET] [--emit llvm-bc|llvm-ir|obj] -o OUTPUT");
+            println!("standalone numeric export: --llvm-function NAME [--llvm-record x,speed [--llvm-record-count N]] [--llvm-params f64,f64] [--target LLVM_TRIPLE [--llvm-cpu CPU] [--llvm-features +FEATURE,-FEATURE]]");
+    }
+    #[cfg(feature = "js")]
+    println!("  --script   --module FILE   --node-modules   --source-root DIR   --keep-source   --compression false|auto|lzh   --trim false|modules");
 }
 
 pub fn compile(args: &[String]) -> Result<(), String> {
@@ -242,12 +284,7 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
-        println!("usage: lumen-cli compile [ENTRY] [--config FILE] [--tier bc|mc] [-o OUTPUT] [--target NAME|TARGET_FILE|@PORT] [--os linux|windows|macos] [--profile full|nojit] [--exe] [--mode stub|link] [--stub FILE|--runtime-lib FILE] [--trim false|modules]");
-        println!("runtime: --runtime-catalog FILE --locales en,nl --asset GLOB --linker PROGRAM --link-arg ARG --icon APP.ico --windows-subsystem console|gui");
-        println!("shared-VM languages: --signing-key env:NAME|file:PATH");
-        println!("LLVM: compile ENTRY --backend llvm [--emit llvm-bc|llvm-ir|obj] [--llvm-opt none|speed|size] [-o OUTPUT]");
-        println!("standalone numeric export: --llvm-function NAME [--llvm-record x,speed [--llvm-record-count N]] [--llvm-params f64,f64] [--target LLVM_TRIPLE [--llvm-cpu CPU] [--llvm-features +FEATURE,-FEATURE]]");
-        println!("sources: --script --module FILE --node-modules --source-root DIR --keep-source --compression false|auto|lzh; default trim: modules");
+        usage();
         return Ok(());
     }
     let mut config_file = None;
@@ -261,7 +298,6 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         }
     }
     let mut config = crate::aot_config::load(config_file)?;
-    let mut host_inputs = config.file.iter().cloned().collect::<Vec<_>>();
     let trim_set = config.trim_set || args.iter().any(|arg| arg == "--trim");
     if args.iter().any(|arg| arg == "--compression") {
         config.unsupported.retain(|key| key != "compression");
@@ -281,110 +317,68 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         .find(|pair| pair[0] == "--target")
         .map(|pair| pair[1].as_str());
     let named = selected_name.and_then(|name| config.targets.remove(name));
-    let named_arch = named.as_ref().and_then(|target| target.arch.clone());
-    let mut locales = config.locales;
-    let mut runtime_catalog = config
-        .runtime_catalog
-        .or_else(|| std::env::var_os("LUMEN_RUNTIME_CATALOG").map(PathBuf::from));
-    let mut entry = config.entry;
-    let mut output = config.output;
-    let mut tier = config.tier.unwrap_or_else(|| "bc".into());
-    let mut profile = config.profile;
-    let mut target = named.as_ref().and_then(|target| {
-        target
-            .device
-            .as_ref()
-            .map(|device| format!("@{device}"))
-            .or_else(|| {
-                target
-                    .descriptor
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().into_owned())
-            })
-    });
-    let mut target_os = named
-        .as_ref()
-        .and_then(|target| target.os.clone())
-        .unwrap_or_else(|| std::env::consts::OS.to_owned());
-    let mut executable = named.as_ref().is_some_and(|target| target.executable);
-    let mut stub = named.as_ref().and_then(|target| target.stub.clone());
-    let mut windows_gui = named.as_ref().is_some_and(|target| target.gui);
-    let mut icon = named.as_ref().and_then(|target| target.icon.clone());
-    if let Some(path) = named.as_ref().and_then(|target| target.output.clone()) {
-        output = Some(path);
+    let is_named = named.is_some();
+    let mut image = named.unwrap_or_default();
+    if let Some(output) = image.output.take() {
+        config.output = Some(output);
     }
-    let mut signing_key = config.signing_key;
-    let mut mode = named
-        .as_ref()
-        .and_then(|target| target.mode.clone())
-        .unwrap_or_else(|| "stub".to_owned());
-    let mut runtime_lib = named.as_ref().and_then(|target| target.runtime_lib.clone());
+    let mut target = image.device.as_ref().map(|device| format!("@{device}"))
+        .or_else(|| image.descriptor.as_ref().map(|p| p.to_string_lossy().into_owned()));
+    #[cfg(all(feature = "aot", feature = "js"))]
     let mut linker = None;
+    #[cfg(all(feature = "aot", feature = "js"))]
     let mut link_args = Vec::new();
-    let mut script = config.script;
     let mut spec = lumen_aot::build::Spec {
-        assets: config.assets,
-        asset_root: config.project_root,
+        assets: std::mem::take(&mut config.assets),
+        asset_root: config.project_root.take(),
         walk: true,
         node_modules: config.node_modules,
-        keep_source: config.keep_source,
-        modules: config.modules,
-        root: config.source_root,
+        keep_source: std::mem::take(&mut config.keep_source),
+        modules: std::mem::take(&mut config.modules),
+        root: config.source_root.take(),
         uncompressed_source: config.compression == Some(false),
         trim_modules: config.trim_modules,
         ..Default::default()
     };
+    if !trim_set {
+        spec.trim_modules = true;
+    }
     let mut iter = args.iter();
     let mut positional_seen = false;
-    let mut llvm = false;
-    let mut emit = None;
-    let mut llvm_opt = None;
-    let mut llvm_function = None;
-    let mut llvm_params = None;
-    let mut llvm_record = None;
-    let mut llvm_record_count = None;
-    let mut llvm_cpu = None;
-    let mut llvm_features = None;
+    #[cfg(feature = "llvm")]
+    let mut flags = LlvmFlags::default();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--backend" => {
-                let backend = iter.next().ok_or("--backend requires llvm")?;
-                if backend != "llvm" {
-                    return Err(format!("unknown compile backend: {backend}"));
-                }
-                llvm = true;
+            #[cfg(feature = "llvm")]
+            "--backend" | "--emit" => flags.set(arg, &mut iter)?,
+            #[cfg(feature = "llvm")]
+            name if name.starts_with("--llvm-") => flags.set(name, &mut iter)?,
+            #[cfg(not(feature = "llvm"))]
+            name if matches!(name, "--backend" | "--emit") || name.starts_with("--llvm-") => {
+                return Err("built without LLVM support (enable the llvm feature)".into());
             }
-            "--emit" => emit = Some(iter.next().ok_or("--emit requires llvm-bc, llvm-ir or obj")?.as_str()),
-            "--llvm-opt" => llvm_opt = Some(iter.next().ok_or("--llvm-opt requires none, speed or size")?.as_str()),
-            "--llvm-function" => llvm_function = Some(iter.next().ok_or("--llvm-function requires a name")?.as_str()),
-            "--llvm-record" => llvm_record = Some(iter.next().ok_or("--llvm-record requires comma-separated field names")?.as_str()),
-            "--llvm-record-count" => {
-                let err = "--llvm-record-count requires the number of leading record arguments";
-                llvm_record_count = Some(iter.next().ok_or(err)?.parse::<usize>().map_err(|_| err)?);
-            }
-            "--llvm-params" => llvm_params = Some(iter.next().ok_or("--llvm-params requires comma-separated types")?.as_str()),
-            "--llvm-cpu" => llvm_cpu = Some(iter.next().ok_or("--llvm-cpu requires a CPU name")?.as_str()),
-            "--llvm-features" => llvm_features = Some(iter.next().ok_or("--llvm-features requires a feature list")?.as_str()),
-            "--exe" => executable = true,
+            "--exe" => image.executable = true,
             "--mode" => {
-                mode = iter.next().ok_or("--mode requires stub or link")?.clone();
+                let mode = iter.next().ok_or("--mode requires stub or link")?;
                 if !matches!(mode.as_str(), "stub" | "link") {
                     return Err("--mode requires stub or link".into());
                 }
-                executable = true;
+                image.mode = Some(mode.clone());
+                image.executable = true;
             }
             "--runtime-lib" => {
-                runtime_lib = Some(PathBuf::from(
+                image.runtime_lib = Some(PathBuf::from(
                     iter.next()
                         .ok_or("--runtime-lib requires a static library")?,
                 ))
             }
             "--runtime-catalog" => {
-                runtime_catalog = Some(PathBuf::from(
+                config.runtime_catalog = Some(PathBuf::from(
                     iter.next()
                         .ok_or("--runtime-catalog requires a JSON catalog")?,
                 ))
             }
+            #[cfg(all(feature = "aot", feature = "js"))]
             "--linker" => {
                 linker = Some(
                     iter.next()
@@ -392,13 +386,14 @@ pub fn compile(args: &[String]) -> Result<(), String> {
                         .clone(),
                 )
             }
+            #[cfg(all(feature = "aot", feature = "js"))]
             "--link-arg" => link_args.push(
                 iter.next()
                     .ok_or("--link-arg requires one argument")?
                     .clone(),
             ),
             "--icon" => {
-                icon = Some(PathBuf::from(
+                image.icon = Some(PathBuf::from(
                     iter.next().ok_or("--icon requires an ICO file")?,
                 ))
             }
@@ -417,7 +412,7 @@ pub fn compile(args: &[String]) -> Result<(), String> {
                 {
                     return Err("--locales requires BCP47 locale tags".into());
                 }
-                locales = Some(value.split(',').map(str::to_owned).collect());
+                config.locales = Some(value.split(',').map(str::to_owned).collect());
             }
             "--signing-key" => {
                 let reference = iter
@@ -426,33 +421,33 @@ pub fn compile(args: &[String]) -> Result<(), String> {
                 if !reference.starts_with("env:") && !reference.starts_with("file:") {
                     return Err("--signing-key requires env:NAME or file:PATH".into());
                 }
-                signing_key = Some(reference.clone());
+                config.signing_key = Some(reference.clone());
             }
             "--stub" => {
-                stub = Some(PathBuf::from(
+                image.stub = Some(PathBuf::from(
                     iter.next().ok_or("--stub requires an executable")?,
                 ))
             }
             "--windows-subsystem" => {
-                windows_gui = match iter.next().map(String::as_str) {
+                image.gui = match iter.next().map(String::as_str) {
                     Some("console") => false,
                     Some("gui") => true,
                     _ => return Err("--windows-subsystem requires console or gui".into()),
                 }
             }
-            "--tier" => tier = iter.next().ok_or("--tier requires bc or mc")?.clone(),
+            "--tier" => config.tier = Some(iter.next().ok_or("--tier requires bc or mc")?.clone()),
             "--profile" => {
                 let name = iter.next().ok_or("--profile requires full or nojit")?;
                 if !matches!(name.as_str(), "full" | "nojit") {
                     return Err("--profile requires full or nojit".into());
                 }
-                profile = Some(name.clone());
+                config.profile = Some(name.clone());
             }
             "--config" => {
                 iter.next().ok_or("--config requires a JSON or TOML file")?;
             }
             "-o" | "--output" => {
-                output = Some(PathBuf::from(
+                config.output = Some(PathBuf::from(
                     iter.next().ok_or("--output requires a path")?,
                 ))
             }
@@ -460,20 +455,21 @@ pub fn compile(args: &[String]) -> Result<(), String> {
                 let value = iter
                     .next()
                     .ok_or("--target requires a named target, target file or @PORT")?;
-                if named.is_none() {
+                if !is_named {
                     target = Some(value.clone());
                 }
             }
             "--os" => {
-                target_os = iter
+                let target_os = iter
                     .next()
                     .ok_or("--os requires linux, windows or macos")?
                     .clone();
                 if !matches!(target_os.as_str(), "linux" | "windows" | "macos") {
                     return Err("--os requires linux, windows or macos".into());
                 }
+                image.os = Some(target_os);
             }
-            "--script" => script = true,
+            "--script" => config.script = true,
             "--node-modules" => spec.node_modules = true,
             "--module" => spec.modules.push(PathBuf::from(
                 iter.next().ok_or("--module requires a file")?,
@@ -498,28 +494,147 @@ pub fn compile(args: &[String]) -> Result<(), String> {
                 spec.trim_modules = level == "modules";
             }
             "--keep-source" => spec.keep_source = vec!["**".into()],
-            "--help" | "-h" => {
-                println!(
-                    "usage: lumen-cli compile [ENTRY] [--config FILE] [--tier bc|mc] [-o OUTPUT] [--target NAME|TARGET_FILE|@PORT] [--os linux|windows|macos] [--profile full|nojit] [--signing-key env:NAME|file:PATH] [--exe] [--mode stub|link] [--stub FILE|--runtime-lib FILE] [--linker PROGRAM] [--link-arg ARG] [--icon APP.ico] [--windows-subsystem console|gui] [--script] [--module FILE] [--node-modules] [--keep-source] [--source-root DIR] [--compression false|auto|lzh] [--trim false|modules]"
-                );
-                return Ok(());
-            }
             _ if arg.starts_with('-') => return Err(format!("unknown compile option: {arg}")),
             _ if !positional_seen => {
-                entry = Some(PathBuf::from(arg));
+                config.entry = Some(PathBuf::from(arg));
                 positional_seen = true;
             }
             _ => return Err(format!("unexpected compile argument: {arg}")),
         }
     }
-    if llvm {
-        if executable || signing_key.is_some() || stub.is_some() || runtime_lib.is_some()
+    let project = Project {
+        config,
+        image,
+        target,
+        spec,
+        #[cfg(all(feature = "aot", feature = "js"))]
+        linker,
+        #[cfg(all(feature = "aot", feature = "js"))]
+        link_args,
+    };
+    #[cfg(feature = "llvm")]
+    if flags.selected {
+        return flags.compile(project, args, is_named);
+    } else if flags.has_options {
+        return Err("--emit and LLVM options require --backend llvm".into());
+    }
+    #[cfg(feature = "aot")]
+    return compile_image(project);
+    #[cfg(not(feature = "aot"))]
+    Err("Lumen images require the aot feature. Use --backend llvm for LLVM output".into())
+}
+
+#[cfg(feature = "llvm")]
+#[derive(Default)]
+struct LlvmFlags<'a> {
+    selected: bool,
+    has_options: bool,
+    emit: Option<&'a str>,
+    llvm_opt: Option<&'a str>,
+    llvm_function: Option<&'a str>,
+    exports: Option<PathBuf>,
+    llvm_params: Option<&'a str>,
+    llvm_record: Option<&'a str>,
+    llvm_record_count: Option<usize>,
+    llvm_cpu: Option<&'a str>,
+    llvm_features: Option<&'a str>,
+    console: Option<&'a str>,
+    closed: bool,
+    depth: Option<u32>,
+}
+
+/// Borrow the target settings directly from the compiled-in catalog. No
+/// reference to an allocated JSON value escapes the parser.
+#[cfg(feature = "llvm")]
+fn console_profile(name: &str) -> Result<lumen_codegen::llvm::TargetSpec<'static>, String> {
+    #[derive(serde::Deserialize)]
+    struct Target<'a> {
+        triple: &'a str,
+        cpu: &'a str,
+        features: &'a str,
+    }
+    let catalog: std::collections::BTreeMap<&str, Target<'static>> = serde_json::from_str(
+        include_str!("../../../examples/console-gc/targets.json")
+    ).map_err(|e| format!("invalid console targets: {e}"))?;
+    let row = catalog.get(name).ok_or_else(|| format!("unknown LLVM console {name:?}"))?;
+    Ok(lumen_codegen::llvm::TargetSpec {
+        triple: row.triple,
+        cpu: row.cpu,
+        features: row.features,
+    })
+}
+
+#[cfg(all(test, feature = "llvm"))]
+#[test]
+fn console_catalog_has_real_targets_and_rejects_non_targets() {
+    let arm = console_profile("ds").unwrap();
+    assert!(arm.triple.starts_with("armv5te-"));
+    assert!(arm.features.contains("+soft-float"));
+    let powerpc = console_profile("gc").unwrap();
+    assert!(powerpc.triple.starts_with("powerpc-"));
+    assert_ne!(powerpc.cpu, arm.cpu);
+    assert!(console_profile("portable").is_err());
+    assert!(console_profile("unknown").is_err());
+}
+
+#[cfg(feature = "llvm")]
+impl<'a> LlvmFlags<'a> {
+    fn set(&mut self, arg: &str, iter: &mut std::slice::Iter<'a, String>) -> Result<(), String> {
+        self.has_options = true;
+        match arg {
+            "--backend" => {
+                let backend = iter.next().ok_or("--backend requires llvm")?;
+                if backend != "llvm" {
+                    return Err(format!("unknown compile backend: {backend}"));
+                }
+                self.selected = true;
+            }
+            "--emit" => self.emit = Some(iter.next().ok_or("--emit requires llvm-bc, llvm-ir or obj")?.as_str()),
+            "--llvm-opt" => self.llvm_opt = Some(iter.next().ok_or("--llvm-opt requires none, speed or size")?.as_str()),
+            "--llvm-exports" => {
+                let file = iter.next().ok_or("--llvm-exports requires a module description")?;
+                if self.exports.replace(PathBuf::from(file)).is_some() {
+                    return Err("duplicate --llvm-exports".into());
+                }
+            }
+            "--llvm-function" => self.llvm_function = Some(iter.next().ok_or("--llvm-function requires a name")?.as_str()),
+            "--llvm-record" => self.llvm_record = Some(iter.next().ok_or("--llvm-record requires comma-separated field names")?.as_str()),
+            "--llvm-record-count" => {
+                let err = "--llvm-record-count requires the number of leading record arguments";
+                self.llvm_record_count = Some(iter.next().ok_or(err)?.parse::<usize>().map_err(|_| err)?);
+            }
+            "--llvm-params" => self.llvm_params = Some(iter.next().ok_or("--llvm-params requires comma-separated types")?.as_str()),
+            "--llvm-closed" => self.closed = true,
+            "--llvm-depth" => {
+                let err = "--llvm-depth requires an integer";
+                self.depth = Some(iter.next().ok_or(err)?.parse::<u32>().map_err(|_| err)?);
+            }
+            "--llvm-console" => self.console = Some(iter.next().ok_or("--llvm-console requires a console or portable")?.as_str()),
+            "--llvm-cpu" => self.llvm_cpu = Some(iter.next().ok_or("--llvm-cpu requires a CPU name")?.as_str()),
+            "--llvm-features" => self.llvm_features = Some(iter.next().ok_or("--llvm-features requires a feature list")?.as_str()),
+            _ => return Err(format!("unknown LLVM option: {arg}")),
+        }
+        Ok(())
+    }
+
+    fn compile(self, project: Project, args: &[String], is_named: bool) -> Result<(), String> {
+        let Self {
+            emit, llvm_opt, llvm_function, exports, llvm_params, llvm_record, llvm_record_count,
+            mut llvm_cpu, mut llvm_features, console, closed, depth, ..
+        } = self;
+        let Project { config, image, mut target, spec, .. } = project;
+        let crate::aot_config::Config { entry, output, script, file, signing_key, .. } = config;
+        let host_inputs = file.into_iter().collect();
+        if image.executable || signing_key.is_some() || image.stub.is_some() || image.runtime_lib.is_some()
             || args.iter().any(|a| matches!(a.as_str(), "--tier" | "--profile" | "--os" | "--linker" | "--link-arg" | "--asset" | "--icon" | "--windows-subsystem"))
         {
             return Err("LLVM output cannot be combined with Lumen image, signing or packaging options".into());
         }
-        if named.is_some() {
+        if is_named {
             return Err("LLVM expects a target triple instead of a named Lumen image target".into());
+        }
+        if exports.is_some() && (entry.is_some() || llvm_function.is_some() || script || closed || depth.is_some()) {
+            return Err("--llvm-exports provides its own sources, functions and specialization options".into());
         }
         if llvm_record_count.is_some() && llvm_record.is_none() {
             return Err("--llvm-record-count requires --llvm-record".into());
@@ -530,18 +645,40 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         if llvm_params.is_some() && llvm_function.is_none() {
             return Err("--llvm-params requires --llvm-function".into());
         }
-        if target.is_some() && llvm_function.is_none() {
+        if (depth.is_some() && !closed) || (closed && (llvm_function.is_none() || llvm_record.is_some())) {
+            return Err("--llvm-depth requires --llvm-closed and a scalar --llvm-function".into());
+        }
+        if let Some(name) = console {
+            if target.is_some() || llvm_cpu.is_some() || llvm_features.is_some() || (llvm_function.is_none() && exports.is_none()) {
+                return Err("--llvm-console requires --llvm-function or --llvm-exports and selects its own target settings".into());
+            }
+            if name == "portable" {
+                if matches!(emit, Some("obj" | "shared" | "dylib")) {
+                    return Err("portable output must be LLVM bitcode or IR".into());
+                }
+            } else {
+                let profile = console_profile(name)?;
+                target = Some(profile.triple.to_owned());
+                llvm_cpu = Some(profile.cpu);
+                llvm_features = Some(profile.features);
+            }
+        }
+        if target.is_some() && llvm_function.is_none() && exports.is_none() {
             return Err("LLVM VM functions require the host runtime layout. Use --llvm-function for a standalone cross-target export".into());
         }
         if target.is_none() && (llvm_cpu.is_some() || llvm_features.is_some()) {
             return Err("--llvm-cpu and --llvm-features require --target".into());
         }
-        return crate::llvm::compile(
-            entry.ok_or("LLVM compilation requires an entry file")?,
+        crate::llvm::compile(
+            entry.or_else(|| exports.clone()).ok_or("LLVM compilation requires a source or --llvm-exports")?,
             output, crate::llvm::Options {
                 emit: emit.unwrap_or("llvm-bc"),
                 optimization: llvm_opt.unwrap_or("speed"),
                 function: llvm_function,
+                program: exports.is_some(),
+                console: console.is_some(),
+                closed,
+                depth,
                 params: llvm_params,
                 record: llvm_record.map(|fields| (fields, llvm_record_count.unwrap_or(1))),
                 target: target.as_deref().map(|triple| lumen_codegen::llvm::TargetSpec {
@@ -550,21 +687,46 @@ pub fn compile(args: &[String]) -> Result<(), String> {
                     features: llvm_features.unwrap_or(""),
                 }),
             }, script, spec, host_inputs,
-        );
+        )
     }
-    if emit.is_some() || llvm_opt.is_some() || llvm_function.is_some() || llvm_params.is_some() || llvm_record.is_some() || llvm_record_count.is_some() || llvm_cpu.is_some() || llvm_features.is_some() {
-        return Err("--emit and LLVM options require --backend llvm".into());
+}
+
+#[cfg(feature = "aot")]
+fn compile_image(project: Project) -> Result<(), String> {
+    let Project {
+        config, image, target, spec,
+        #[cfg(feature = "js")]
+        linker,
+        #[cfg(feature = "js")]
+        link_args,
+    } = project;
+    let entry = config.entry.ok_or("compile requires an entry file")?;
+    let tier = config.tier.unwrap_or_else(|| "bc".into());
+    let signing_key = config.signing_key;
+    let output = config.output;
+    let mode = image.mode.unwrap_or_else(|| "stub".into());
+    let executable = image.executable;
+    let windows_gui = image.gui;
+    let icon = image.icon;
+    let stub = image.stub;
+    if !cfg!(feature = "signing") && signing_key.is_some() {
+        return Err("--signing-key requires the signing feature".into());
+    }
+    if !cfg!(feature = "link") && mode == "link" {
+        return Err("--mode link requires the link feature".into());
+    }
+    if matches!(entry.extension().and_then(|e| e.to_str()), Some("dll" | "cs")) {
+        return Err("compile a managed assembly with --backend llvm and its .dll file".into());
     }
     if !matches!(tier.as_str(), "bc" | "mc") {
         return Err(format!("unknown AOT tier: {tier}"));
     }
-    if !trim_set {
-        spec.trim_modules = true;
+    if tier == "mc" && !cfg!(feature = "jit") {
+        return Err("--tier mc requires the jit feature".into());
     }
     if tier == "bc" && signing_key.is_some() {
         return Err("native signing requires --tier mc".into());
     }
-    let entry = entry.ok_or("compile requires an entry file")?;
     if crate::aot_vm::is_vm_entry(&entry) {
         if target.is_some() || mode == "link" {
             return Err("shared-VM languages accept --tier, -o, --exe/--stub/--icon/--windows-subsystem and --signing-key".into());
@@ -581,246 +743,269 @@ pub fn compile(args: &[String]) -> Result<(), String> {
             stub,
             windows_gui,
             icon,
+            #[cfg(feature = "signing")]
             signing_seed: signing_key.as_deref().map(signing_seed).transpose()?,
         });
     }
-    if runtime_catalog.is_none() && executable {
-        let path = std::env::current_exe()
-            .map_err(|error| error.to_string())?
-            .with_file_name("runtime-catalog.json");
-        if path.is_file() {
-            runtime_catalog = Some(path);
-        }
-    }
-    let mut selected_runtime_target = None;
-    if executable
-        && ((mode == "link" && runtime_lib.is_none()) || (mode == "stub" && stub.is_none()))
+    #[cfg(not(feature = "js"))]
     {
-        if let Some(catalog) = &runtime_catalog {
-            host_inputs.push(catalog.clone());
-            let mut roots = spec.clone();
-            if script {
-                roots.scripts.push(entry.clone());
-            } else {
-                roots.entry = Some(entry.clone());
-            }
-            let preflight = lumen_aot::build::compile(
-                std::env::current_dir().map_err(|error| error.to_string())?,
-                &roots,
-            )?;
-            let profile_name = profile.as_deref().unwrap_or("full");
-            let required = crate::aot_runtime_plan::features(
-                &preflight.inputs,
-                &preflight.required_modules,
-                profile_name,
-                spec.trim_modules,
-                locales.is_some(),
-            );
-            let variant = crate::aot_runtime_plan::select(
-                catalog,
-                &target_os,
-                named_arch.as_deref().unwrap_or(std::env::consts::ARCH),
-                profile_name,
-                &mode,
-                &required,
-                locales.as_deref(),
-            )?;
-            let bytes = std::fs::read(&variant.descriptor)
-                .map_err(|error| format!("{}: {error}", variant.descriptor.display()))?;
-            selected_runtime_target = Some(lumen_js::target::TargetSpec::decode(&bytes)?);
-            if target.is_none() {
-                target = Some(variant.descriptor.to_string_lossy().into_owned());
-            }
-            if stub.is_none() {
-                stub = variant.stub;
-            }
-            if runtime_lib.is_none() && mode == "link" {
-                runtime_lib = variant.library;
-            }
-        }
+        let _ = spec;
+        Err("built without JavaScript support".into())
     }
-    let mut native_target = lumen_js::target::host();
-    if let Some(path) = target {
-        let spec = if let Some(device) = path.strip_prefix('@') {
-            crate::aot_transport::target_from_reference(device)?
-        } else {
-            host_inputs.push(PathBuf::from(&path));
-            let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-            lumen_js::target::TargetSpec::decode(&bytes)?
-        };
-        let host = lumen_js::target::host();
-        if profile.as_deref().is_some_and(|name| {
-            (name == "full" && spec.profile != lumen_js::target::Profile::Full)
-                || (name == "nojit" && spec.profile != lumen_js::target::Profile::NoJit)
-        }) {
-            return Err("target profile differs from project configuration".into());
+    #[cfg(feature = "js")]
+    {
+        let mut spec = spec;
+        let mut target = target;
+        let mut stub = stub;
+        let mut runtime_lib = image.runtime_lib;
+        let mut host_inputs = config.file.into_iter().collect::<Vec<_>>();
+        let mut runtime_catalog = config.runtime_catalog
+            .or_else(|| std::env::var_os("LUMEN_RUNTIME_CATALOG").map(PathBuf::from));
+        let target_os = image.os.unwrap_or_else(|| std::env::consts::OS.to_owned());
+        let named_arch = image.arch;
+        let profile = config.profile;
+        let locales = config.locales;
+        let script = config.script;
+        if runtime_catalog.is_none() && executable {
+            let path = std::env::current_exe()
+                .map_err(|error| error.to_string())?
+                .with_file_name("runtime-catalog.json");
+            if path.is_file() {
+                runtime_catalog = Some(path);
+            }
         }
-        if spec.profile == lumen_js::target::Profile::Aot
-            || spec.bytecode_fp != host.bytecode_fp
-            || spec.lumen_version != host.lumen_version
+        let mut selected_runtime_target = None;
+        if executable
+            && ((mode == "link" && runtime_lib.is_none()) || (mode == "stub" && stub.is_none()))
         {
-            return Err("target cannot load this engine's AOT blobs".into());
+            if let Some(catalog) = &runtime_catalog {
+                host_inputs.push(catalog.clone());
+                let mut roots = spec.clone();
+                if script {
+                    roots.scripts.push(entry.clone());
+                } else {
+                    roots.entry = Some(entry.clone());
+                }
+                let preflight = lumen_aot::build::compile(
+                    std::env::current_dir().map_err(|error| error.to_string())?,
+                    &roots,
+                )?;
+                let profile_name = profile.as_deref().unwrap_or("full");
+                let required = crate::aot_runtime_plan::features(
+                    &preflight.inputs,
+                    &preflight.required_modules,
+                    profile_name,
+                    spec.trim_modules,
+                    locales.is_some(),
+                );
+                let variant = crate::aot_runtime_plan::select(
+                    catalog,
+                    &target_os,
+                    named_arch.as_deref().unwrap_or(std::env::consts::ARCH),
+                    profile_name,
+                    &mode,
+                    &required,
+                    locales.as_deref(),
+                )?;
+                let bytes = std::fs::read(&variant.descriptor)
+                    .map_err(|error| format!("{}: {error}", variant.descriptor.display()))?;
+                selected_runtime_target = Some(lumen_js::target::TargetSpec::decode(&bytes)?);
+                if target.is_none() {
+                    target = Some(variant.descriptor.to_string_lossy().into_owned());
+                }
+                if stub.is_none() {
+                    stub = variant.stub;
+                }
+                if runtime_lib.is_none() && mode == "link" {
+                    runtime_lib = variant.library;
+                }
+            }
         }
-        native_target = spec;
-    }
-    if selected_runtime_target.is_some_and(|selected| selected != native_target) {
-        return Err("runtime catalog descriptor differs from requested target".into());
-    }
-    if executable {
-        let expected = match (target_os.as_str(), native_target.arch) {
-            ("windows", _) => lumen_js::target::Abi::Win64,
-            ("macos", lumen_js::target::Arch::Aarch64) => lumen_js::target::Abi::Apple64,
-            ("linux", lumen_js::target::Arch::Aarch64) => lumen_js::target::Abi::Aapcs64,
-            _ => lumen_js::target::Abi::SysV64,
-        };
-        if native_target.abi != expected {
-            return Err(
-                "standalone OS requires a matching target ABI descriptor; pass --target".into(),
-            );
-        }
-    }
-    if let Some(arch) = named_arch {
-        let arch = match arch.as_str() {
-            "x86_64" => lumen_js::target::Arch::X86_64,
-            _ => lumen_js::target::Arch::Aarch64,
-        };
-        if native_target.arch != arch {
-            return Err(
-                "named target architecture requires a matching descriptor or device target".into(),
-            );
-        }
-    }
-    if tier == "mc"
-        && profile.as_deref().is_some_and(|name| match name {
-            "full" => native_target.profile != lumen_js::target::Profile::Full,
-            "nojit" => native_target.profile != lumen_js::target::Profile::NoJit,
-            _ => false,
-        })
-    {
-        return Err("requested runtime profile requires --target from that runtime".into());
-    }
-    if !executable && (stub.is_some() || windows_gui || icon.is_some()) {
-        return Err("--stub, --icon and --windows-subsystem require --exe".into());
-    }
-    if executable && profile.as_deref().is_some_and(|p| p != "full") && stub.is_none()
-        && (mode != "link" || runtime_lib.is_none()) {
-            return Err(
-                "the nojit standalone profile requires an explicitly built --stub or --runtime-lib"
-                    .into(),
-            );
-        }
-    if mode == "link" {
-        if stub.is_some() || icon.is_some() {
-            return Err("link mode uses --runtime-lib and does not accept --stub/--icon".into());
-        }
-        if runtime_lib.is_none() {
-            return Err(
-                "link mode requires --runtime-lib; build lumen-exe-runtime for the target first"
-                    .into(),
-            );
-        }
-    } else if runtime_lib.is_some() || linker.is_some() || !link_args.is_empty() {
-        return Err("--runtime-lib/--linker/--link-arg require --mode link".into());
-    }
-    let stub = if executable && mode == "stub" {
-        Some(stub.unwrap_or(std::env::current_exe().map_err(|e| e.to_string())?))
-    } else {
-        None
-    };
-    host_inputs.extend(
-        stub.iter()
-            .chain(icon.iter())
-            .chain(runtime_lib.iter())
-            .cloned(),
-    );
-    spec.extra_inputs.extend(host_inputs);
-    let out = output.unwrap_or_else(|| {
-        entry.with_extension(if executable {
-            if cfg!(windows) {
-                "exe"
+        let mut native_target = lumen_js::target::host();
+        if let Some(path) = target {
+            let spec = if let Some(device) = path.strip_prefix('@') {
+                #[cfg(not(feature = "transport"))]
+                return Err(format!("device target @{device} requires the transport feature"));
+                #[cfg(feature = "transport")]
+                { crate::aot_transport::target_from_reference(device)? }
             } else {
-                ""
+                host_inputs.push(PathBuf::from(&path));
+                let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                lumen_js::target::TargetSpec::decode(&bytes)?
+            };
+            let host = lumen_js::target::host();
+            if profile.as_deref().is_some_and(|name| {
+                (name == "full" && spec.profile != lumen_js::target::Profile::Full)
+                    || (name == "nojit" && spec.profile != lumen_js::target::Profile::NoJit)
+            }) {
+                return Err("target profile differs from project configuration".into());
             }
-        } else if tier == "mc" {
-            "lmc"
-        } else {
-            "lbc"
-        })
-    });
-    if script {
-        spec.scripts.push(entry);
-    } else {
-        spec.entry = Some(entry);
-    }
-    let base = std::env::current_dir().map_err(|e| e.to_string())?;
-    // AOT-MC is the bytecode bundle with the shared JIT's machine code stored after each unit's
-    // bytecode (`PrecompileBundle::set_shared_native`).
-    if tier == "mc" {
-        if signing_key.is_some() || mode == "link" {
-            return Err("AOT-MC does not take --signing-key or --mode link".into());
-        }
-        spec.shared_native = true;
-    }
-    let len = if executable {
-        let bundle = lumen_aot::build::compile(&base, &spec)?;
-        if let Ok(output) = out.canonicalize() {
-            if bundle
-                .inputs
-                .iter()
-                .any(|input| input.canonicalize().is_ok_and(|input| input == output))
+            if spec.profile == lumen_js::target::Profile::Aot
+                || spec.bytecode_fp != host.bytecode_fp
+                || spec.lumen_version != host.lumen_version
             {
-                return Err("output would overwrite a bundled source".into());
+                return Err("target cannot load this engine's AOT blobs".into());
+            }
+            native_target = spec;
+        }
+        if selected_runtime_target.is_some_and(|selected| selected != native_target) {
+            return Err("runtime catalog descriptor differs from requested target".into());
+        }
+        if executable {
+            let expected = native_target.arch.image_abi(&target_os);
+            if native_target.abi != expected {
+                return Err(
+                    "standalone OS requires a matching target ABI descriptor; pass --target".into(),
+                );
             }
         }
-        for warning in &bundle.warnings {
-            eprintln!("warning: {warning}");
+        if let Some(arch) = named_arch {
+            let arch = match arch.as_str() {
+                "x86_64" => lumen_js::target::Arch::X86_64,
+                _ => lumen_js::target::Arch::Aarch64,
+            };
+            if native_target.arch != arch {
+                return Err(
+                    "named target architecture requires a matching descriptor or device target".into(),
+                );
+            }
         }
-        crate::aot_runtime_plan::write(
-            &out,
-            &bundle.inputs,
-            &bundle.required_modules,
-            profile.as_deref().unwrap_or("full"),
-            spec.trim_modules,
-            locales.as_deref(),
-            &target_os,
-        )?;
+        if tier == "mc"
+            && profile.as_deref().is_some_and(|name| match name {
+                "full" => native_target.profile != lumen_js::target::Profile::Full,
+                "nojit" => native_target.profile != lumen_js::target::Profile::NoJit,
+                _ => false,
+            })
+        {
+            return Err("requested runtime profile requires --target from that runtime".into());
+        }
+        if !executable && (stub.is_some() || windows_gui || icon.is_some()) {
+            return Err("--stub, --icon and --windows-subsystem require --exe".into());
+        }
+        if executable && profile.as_deref().is_some_and(|p| p != "full") && stub.is_none()
+            && (mode != "link" || runtime_lib.is_none()) {
+                return Err(
+                    "the nojit standalone profile requires an explicitly built --stub or --runtime-lib"
+                        .into(),
+                );
+            }
         if mode == "link" {
-            link_executable(
-                &bundle.blob,
-                &native_target,
-                &target_os,
-                &out,
-                runtime_lib.as_ref().unwrap(),
-                linker.as_deref(),
-                &link_args,
-                windows_gui,
-                &bundle.inputs,
-            )?
+            if stub.is_some() || icon.is_some() {
+                return Err("link mode uses --runtime-lib and does not accept --stub/--icon".into());
+            }
+            if runtime_lib.is_none() {
+                return Err(
+                    "link mode requires --runtime-lib; build lumen-exe-runtime for the target first"
+                        .into(),
+                );
+            }
+        } else if runtime_lib.is_some() || linker.is_some() || !link_args.is_empty() {
+            return Err("--runtime-lib/--linker/--link-arg require --mode link".into());
+        }
+        let stub = if executable && mode == "stub" {
+            Some(stub.unwrap_or(std::env::current_exe().map_err(|e| e.to_string())?))
         } else {
-            lumen_os::embedded::package(
-                stub.as_ref().unwrap(),
+            None
+        };
+        host_inputs.extend(
+            stub.iter()
+                .chain(icon.iter())
+                .chain(runtime_lib.iter())
+                .cloned(),
+        );
+        spec.extra_inputs.extend(host_inputs);
+        let out = output.unwrap_or_else(|| {
+            entry.with_extension(if executable {
+                if cfg!(windows) {
+                    "exe"
+                } else {
+                    ""
+                }
+            } else if tier == "mc" {
+                "lmc"
+            } else {
+                "lbc"
+            })
+        });
+        if script {
+            spec.scripts.push(entry);
+        } else {
+            spec.entry = Some(entry);
+        }
+        let base = std::env::current_dir().map_err(|e| e.to_string())?;
+        // AOT-MC is the bytecode bundle with the shared JIT's machine code stored after each unit's
+        // bytecode (`PrecompileBundle::set_shared_native`).
+        if tier == "mc" {
+            if signing_key.is_some() || mode == "link" {
+                return Err("AOT-MC does not take --signing-key or --mode link".into());
+            }
+            spec.shared_native = true;
+        }
+        let len = if executable {
+            let bundle = lumen_aot::build::compile(&base, &spec)?;
+            if let Ok(output) = out.canonicalize() {
+                if bundle
+                    .inputs
+                    .iter()
+                    .any(|input| input.canonicalize().is_ok_and(|input| input == output))
+                {
+                    return Err("output would overwrite a bundled source".into());
+                }
+            }
+            for warning in &bundle.warnings {
+                eprintln!("warning: {warning}");
+            }
+            crate::aot_runtime_plan::write(
                 &out,
-                &bundle.blob,
-                native_target.arch,
-                windows_gui,
-                icon.as_deref(),
-            )?
-        }
-    } else {
-        if locales.is_some() {
-            return Err("--locales configures a standalone runtime build; use --exe".into());
-        }
-        lumen_aot::build::compile_to(base, &spec, &out)?
-    };
-    println!(
-        "{} ({} bytes, AOT-{})",
-        out.display(),
-        len,
-        tier.to_uppercase()
-    );
-    Ok(())
+                &bundle.inputs,
+                &bundle.required_modules,
+                profile.as_deref().unwrap_or("full"),
+                spec.trim_modules,
+                locales.as_deref(),
+                &target_os,
+            )?;
+            if mode == "link" {
+                #[cfg(not(feature = "link"))]
+                return Err("--mode link requires the link feature".into());
+                #[cfg(feature = "link")]
+                link_executable(
+                    &bundle.blob,
+                    &native_target,
+                    &target_os,
+                    &out,
+                    runtime_lib.as_ref().unwrap(),
+                    linker.as_deref(),
+                    &link_args,
+                    windows_gui,
+                    &bundle.inputs,
+                )?
+            } else {
+                lumen_os::embedded::package(
+                    stub.as_ref().unwrap(),
+                    &out,
+                    &bundle.blob,
+                    native_target.arch,
+                    windows_gui,
+                    icon.as_deref(),
+                )?
+            }
+        } else {
+            if locales.is_some() {
+                return Err("--locales configures a standalone runtime build; use --exe".into());
+            }
+            lumen_aot::build::compile_to(base, &spec, &out)?
+        };
+        println!(
+            "{} ({} bytes, AOT-{})",
+            out.display(),
+            len,
+            tier.to_uppercase()
+        );
+        Ok(())
+    }
 }
 
+#[cfg(feature = "link")]
 fn link_executable(
     blob: &[u8],
     target: &lumen_js::target::TargetSpec,
@@ -988,6 +1173,7 @@ fn link_executable(
     result
 }
 
+#[cfg(feature = "link")]
 fn native_linker(explicit: Option<&str>, os: &str) -> Result<std::process::Command, String> {
     if let Some(program) = explicit
         .map(std::ffi::OsString::from)
@@ -1069,6 +1255,7 @@ fn native_linker(explicit: Option<&str>, os: &str) -> Result<std::process::Comma
     Ok(std::process::Command::new("cc"))
 }
 
+#[cfg(all(feature = "aot", feature = "js"))]
 pub fn run_blob(runtime: &mut lumen_runtime::Runtime, path: &str) -> Option<Result<(), String>> {
     // `.lbc` and `.lmc` (a bundle carrying a shared-loop native tail) are both bytecode bundles.
     if !matches!(

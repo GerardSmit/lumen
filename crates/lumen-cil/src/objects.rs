@@ -9,6 +9,9 @@
 //! [`Obj::at`](crate::heap::Obj::at) / [`Obj::body`](crate::heap::Obj::body), so large bodies that
 //! live outside their slot are handled.
 
+mod literals;
+pub(crate) use literals::Literal;
+
 use std::collections::HashMap;
 
 use lumen_vm::bytecode::{Insn, Lang};
@@ -16,27 +19,62 @@ use lumen_vm::heap::Gc;
 
 use crate::heap::{alloc_md_array, alloc_object, alloc_string, alloc_sz_array, payload, ref_word, value_of_word, Obj};
 use crate::runtime::{RtExc, Runtime, VmThread};
-use crate::types::{MethodId, MethodTable, Prim, Store, TypeId, TypeKind};
+use crate::types::{FieldId, MethodId, MethodTable, Prim, Store, TypeId, TypeKind};
 use crate::value::Value;
 
 type R<T> = Result<T, Value>;
+
+/// A CIL tail argument pack starts with one traced slot. Forward just
+/// this set, never the whole pack with the previous argument copies.
+pub(crate) fn tail_pins(owner: &Value) -> Value {
+    let Some(o) = obj_of(owner).filter(|o| o.is_managed()) else { return Value::Null };
+    if o.method_table().ref_offsets().first() != Some(&0) {
+        return Value::Null;
+    }
+    // SAFETY: this is a traced reference slot, held by the current frame.
+    unsafe { load(o.body(), Store::Ref) }
+}
+
+/// Per-FieldInfo state. Cache only the closed signature and storage kind
+/// after class initialization. Receivers and statics are resolved afresh.
+#[derive(Clone, Copy)]
+pub(crate) struct FieldView {
+    pub key: (FieldId, TypeId),
+    pub accessor: Option<(TypeId, Store)>,
+}
 
 /// Object-model state of a runtime.
 #[derive(Default)]
 pub struct ObjRt {
     string_mt: Option<*const MethodTable>,
-    pub(crate) interned: HashMap<Vec<u16>, Value>,
+    strings: literals::Pool,
     type_objs: HashMap<TypeId, Value>,
     type_of_obj: HashMap<usize, TypeId>,
+    /// Type descriptors remain valid for the life of this runtime, even
+    /// after a load context asks to unload. No addresses enter a CIL image.
+    pub(crate) type_memory: crate::corelib::mem::OwnedBlocks,
     /// Objects a returning method keeps alive for its caller (see [`Runtime::pin_op`]).
     transfer: Vec<Gc<Obj>>,
-    /// The one RuntimeModule every type reports (reflection over modules is not supported).
-    pub(crate) module_obj: Option<Value>,
     /// The RuntimeMethodInfo of each method (by MethodId), so reflection returns one object per method.
     pub(crate) method_infos: HashMap<u32, Value>,
     /// The RtFieldInfo of each field (by FieldId), and the field each of those objects stands for (by object identity).
-    pub(crate) field_infos: HashMap<u32, Value>,
-    pub(crate) field_info_ids: HashMap<usize, crate::types::FieldId>,
+    pub(crate) field_infos: HashMap<(FieldId, TypeId), Value>,
+    pub(crate) field_info_ids: HashMap<usize, FieldView>,
+}
+
+/// A struct return buffer and all the roots for a pending byref return
+/// move together when a cleanup or another thread takes over the runtime.
+#[derive(Default)]
+pub(crate) struct ReturnState {
+    pins: Vec<Gc<Obj>>,
+    buffer: Vec<u64>,
+}
+
+impl ReturnState {
+    pub(crate) fn swap(&mut self, rt: &mut Runtime) {
+        std::mem::swap(&mut self.pins, &mut rt.objs.transfer);
+        std::mem::swap(&mut self.buffer, &mut rt.vt.retbuf);
+    }
 }
 
 // ---- field and element access ------------------------------------------------------------------
@@ -82,7 +120,13 @@ pub unsafe fn store(p: *mut u8, st: Store, v: &Value) {
         Store::I2 | Store::U2 => p.cast::<u16>().write_unaligned(word_of(v) as u16),
         Store::I4 => p.cast::<i32>().write_unaligned(word_of(v) as i32),
         Store::I8 | Store::NInt | Store::Ptr => p.cast::<i64>().write_unaligned(word_of(v)),
-        Store::R4 => p.cast::<f32>().write_unaligned(v.as_float().unwrap_or(0.0) as f32),
+        // A store at the same width must not round-trip a signaling NaN
+        // through f64. Its bits are observable through Unsafe.BitCast.
+        Store::R4 => p.cast::<f32>().write_unaligned(match v {
+            Value::R4(x) => x.0,
+            Value::R8(x) => *x as f32,
+            _ => 0.0,
+        }),
         Store::R8 => p.cast::<f64>().write_unaligned(v.as_float().unwrap_or(0.0)),
         Store::Ref => {
             let new = ref_word(v);
@@ -166,6 +210,13 @@ pub unsafe fn load_elem(o: &Obj, st: Store, i: usize) -> Value {
     load(o.body().add(i * st.size()), st)
 }
 
+/// # Safety
+/// `i < o.len()` and `o` must be an array of managed references.
+#[inline]
+pub(crate) unsafe fn store_ref_elem(o: &Obj, i: usize, v: &Value) {
+    store(o.body().add(i * Store::Ref.size()), Store::Ref, v);
+}
+
 impl Runtime {
     pub fn bad_program<T>(&mut self, why: impl Into<String>) -> R<T> {
         Err(self.exc(RtExc::InvalidProgram(why.into())))
@@ -179,8 +230,22 @@ impl Runtime {
         Err(self.exc(RtExc::NullReference))
     }
 
+    #[cfg(feature = "jit")]
     pub(crate) fn has_pending_pins(&self) -> bool {
         !self.objs.transfer.is_empty()
+    }
+
+    /// Run a managed cleanup before transferring the just-returned result
+    /// to the caller. The saved strong roots count during nested GC.
+    pub(crate) fn preserving_return<T>(&mut self, cleanup: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let mut saved = ReturnState::default();
+        saved.swap(self);
+        let result = cleanup(self);
+        if result.is_err() {
+            saved.pins.clear();
+        }
+        saved.swap(self);
+        result
     }
 
     pub(crate) fn transfer_pin(&mut self, owner: &Value) {
@@ -194,6 +259,21 @@ impl Runtime {
     /// the caller, which adopts them into a pin register of its own.
     pub(crate) fn pin_op(&mut self, th: &mut VmThread, i: Insn, base: usize) -> R<()> {
         let a = base + i.a();
+        if i.opcode() == crate::extops::TAIL_PINS {
+            let mut owners = th.tail_owner().map(tail_pins).unwrap_or_default();
+            for k in 0..i.c() {
+                owners = crate::heap::pin_union(&owners, th.slot(base + i.b() + k));
+            }
+            let Some(o) = obj_of(th.slot(a)).filter(|o| o.is_managed()) else {
+                return self.bad_program("invalid tail argument storage");
+            };
+            if o.method_table().ref_offsets().first() != Some(&0) {
+                return self.bad_program("missing tail pin slot");
+            }
+            // SAFETY: the translator reserved a counted field at offset 0.
+            unsafe { store(o.body(), Store::Ref, &owners) };
+            return Ok(());
+        }
         if i.opcode() == crate::extops::XFER {
             for k in 0..i.b() {
                 self.transfer_pin(th.slot(a + k));
@@ -201,15 +281,16 @@ impl Runtime {
             return Ok(());
         }
         match self.objs.transfer.len() {
-            0 => {}
+            0 => th.set_slot(a, Value::Null),
             1 => {
                 let g = self.objs.transfer.pop().expect("one pin");
                 th.set_slot(a, Value::Obj(g));
             }
             _ => {
-                let items: Vec<Value> = self.objs.transfer.drain(..).map(Value::Obj).collect();
-                let arr = self.new_object_array(&items)?;
-                th.set_slot(a, arr);
+                let owners = self.objs.transfer.drain(..).fold(Value::Null, |acc, g| {
+                    crate::heap::pin_union(&acc, &Value::Obj(g))
+                });
+                th.set_slot(a, owners);
             }
         }
         Ok(())
@@ -230,44 +311,74 @@ impl Runtime {
         Ok(Value::Obj(object))
     }
 
+    fn require_closed_array(&mut self, arr_t: TypeId) -> R<()> {
+        if self.ts.ty(arr_t).mt.flags & crate::types::method_table::flags::CONTAINS_GENERIC_VARIABLES != 0 {
+            return Err(self.exc(RtExc::Other {
+                type_name: "System.NotSupportedException".into(),
+                message: "An array element type cannot contain generic parameters.".into(),
+            }));
+        }
+        Ok(())
+    }
+
     /// A zeroed single-dimensional array of type `arr_t` (an array type) with `len` elements.
     pub fn new_array(&mut self, arr_t: TypeId, len: i64) -> R<Value> {
+        self.require_closed_array(arr_t)?;
         if !(0..=i32::MAX as i64).contains(&len) {
             return Err(self.exc(RtExc::Overflow));
         }
-        Ok(Value::Obj(alloc_sz_array(&self.ts.ty(arr_t).mt, len as usize)))
+        if len > 0x7fff_ffc7 {
+            return Err(self.exc(RtExc::OutOfMemory));
+        }
+        crate::heap::try_alloc_sz_array(&self.ts.ty(arr_t).mt, len as usize)
+            .map(Value::Obj)
+            .ok_or_else(|| self.exc(RtExc::OutOfMemory))
     }
 
-    /// A zeroed array of element type `elem` (single-dimensional, created on demand).
-    /// An `object[]` holding `items`.
+    /// One counted write path for host-created SZ arrays of references.
+    /// Keep the array alive even when producing an element calls managed code.
+    pub(crate) fn new_ref_array_with<T>(
+        &mut self, elem: &'static str, items: &[T], mut make: impl FnMut(&mut Self, &T) -> R<Value>,
+    ) -> R<Value> {
+        let t = self.ts.known_type(elem);
+        let t = self.lift(t)?;
+        let storage = self.ts.store_of_type(t);
+        if self.lift(storage)? != Store::Ref {
+            return self.bad_program("expected a reference array element");
+        }
+        let arr = self.new_array_of(t, items.len() as i64)?;
+        let Some(o) = obj_of(&arr) else { return self.null_ref() };
+        for (i, item) in items.iter().enumerate() {
+            let v = make(self, item)?;
+            // SAFETY: i is within this newly allocated array of references.
+            unsafe { store_ref_elem(o, i, &v) };
+        }
+        Ok(arr)
+    }
+
+    pub(crate) fn new_ref_array(&mut self, elem: &'static str, items: &[Value]) -> R<Value> {
+        self.new_ref_array_with(elem, items, |_, v| Ok(v.clone()))
+    }
+
+    /// An object[] holding the given values.
     pub fn new_object_array(&mut self, items: &[Value]) -> R<Value> {
-        let object = self.ts.known_type("System.Object");
-        let object = self.lift(object)?;
-        let arr = self.new_array_of(object, items.len() as i64)?;
-        if let Some(o) = obj_of(&arr) {
-            for (i, v) in items.iter().enumerate() {
-                // SAFETY: `i < len` and the elements are references.
-                unsafe { store(o.body().add(i * 8), Store::Ref, v) };
-            }
-        }
-        Ok(arr)
+        self.new_ref_array("System.Object", items)
     }
 
-    /// A `string[]` holding `items`.
+    /// A counted mutable reference slot for managed byref arguments.
+    /// Keep the holder alive through the call and any output conversion.
+    pub(crate) fn reference_slot(&mut self, initial: &Value) -> R<(Value, usize)> {
+        let holder = self.new_object_array(std::slice::from_ref(initial))?;
+        let address = obj_of(&holder).expect("a one-element object array").body() as usize;
+        Ok((holder, address))
+    }
+
+    /// A string[] holding the given strings.
     pub fn new_string_array(&mut self, items: &[String]) -> R<Value> {
-        let string = self.ts.known_type("System.String");
-        let string = self.lift(string)?;
-        let arr = self.new_array_of(string, items.len() as i64)?;
-        for (i, s) in items.iter().enumerate() {
-            let v = self.new_string(s)?;
-            if let Some(o) = obj_of(&arr) {
-                // SAFETY: `i < len` and the elements are references.
-                unsafe { store(o.body().add(i * 8), Store::Ref, &v) };
-            }
-        }
-        Ok(arr)
+        self.new_ref_array_with("System.String", items, |rt, s| rt.new_string(s))
     }
 
+    /// A zeroed array of element type elem (single-dimensional, created on demand).
     pub fn new_array_of(&mut self, elem: TypeId, len: i64) -> R<Value> {
         let r = self.ts.array_type(elem, 0);
         let t = self.lift(r)?;
@@ -275,18 +386,37 @@ impl Runtime {
     }
 
     pub fn new_md_array(&mut self, arr_t: TypeId, dims: &[i64], bounds: &[i32]) -> R<Value> {
-        let mut total: i64 = 1;
-        for &d in dims {
+        self.require_closed_array(arr_t)?;
+        let td = self.ts.ty(arr_t);
+        if !matches!(td.kind, TypeKind::Array { rank } if rank as usize == dims.len())
+            || dims.is_empty() || dims.len() != bounds.len()
+        {
+            return self.bad_program("multi-dimensional array constructor rank mismatch");
+        }
+        if dims.len() == 1 && bounds[0] == 0 {
+            let Some(elem) = td.element else { return self.bad_program("array without element type") };
+            return self.new_array_of(elem, dims[0]);
+        }
+        let mut total = 1u32;
+        for (&d, &lower) in dims.iter().zip(bounds) {
             if !(0..=i32::MAX as i64).contains(&d) {
                 return Err(self.exc(RtExc::Overflow));
             }
-            total = total.saturating_mul(d);
+            if d > 0 && i64::from(lower) + d - 1 > i64::from(i32::MAX) {
+                return Err(self.exc(RtExc::Other {
+                    type_name: "System.ArgumentOutOfRangeException".into(),
+                    message: "The upper bound of a dimension exceeds Int32.MaxValue.".into(),
+                }));
+            }
+            total = total.checked_mul(d as u32).ok_or_else(|| self.exc(RtExc::OutOfMemory))?;
         }
-        if total > i32::MAX as i64 {
+        if total > 0x7fff_ffc7 || dims.iter().any(|&d| d > 0x7fff_ffc7) {
             return Err(self.exc(RtExc::OutOfMemory));
         }
         let d32: Vec<u32> = dims.iter().map(|&d| d as u32).collect();
-        Ok(Value::Obj(alloc_md_array(&self.ts.ty(arr_t).mt, &d32, bounds)))
+        crate::heap::try_alloc_md_array(&self.ts.ty(arr_t).mt, &d32, bounds)
+            .map(Value::Obj)
+            .ok_or_else(|| self.exc(RtExc::OutOfMemory))
     }
 
     fn string_table(&mut self) -> R<*const MethodTable> {
@@ -302,9 +432,20 @@ impl Runtime {
 
     /// A new string with the given UTF-16 contents.
     pub fn new_string_u16(&mut self, chars: &[u16]) -> R<Value> {
-        let mt = self.string_table()?;
-        // SAFETY: `mt` is the leaked record of `System.String`.
-        let g = alloc_string(unsafe { &*mt }, chars.len());
+        self.string_from_units(chars, None)
+    }
+
+    fn string_from_units(&mut self, chars: &[u16], _literal: Option<crate::metadata::AsmId>) -> R<Value> {
+        // SAFETY: the string method table outlives every managed object.
+        let mt = unsafe { &*self.string_table()? };
+        let dynamic = || alloc_string(mt, chars.len());
+        #[cfg(feature = "frozen-literals")]
+        let g = _literal
+            .filter(|&asm| !self.collectible_assembly(asm))
+            .and_then(|_| self.objs.strings.frozen.try_alloc(mt, chars.len()))
+            .unwrap_or_else(dynamic);
+        #[cfg(not(feature = "frozen-literals"))]
+        let g = dynamic();
         // SAFETY: the new string has room for `chars.len()` chars and the NUL after them.
         unsafe { std::ptr::copy_nonoverlapping(chars.as_ptr(), payload(&g).body() as *mut u16, chars.len()) };
         Ok(Value::Obj(g))
@@ -320,21 +461,6 @@ impl Runtime {
     pub fn new_string(&mut self, s: &str) -> R<Value> {
         let u: Vec<u16> = s.encode_utf16().collect();
         self.new_string_u16(&u)
-    }
-
-    /// The interned string with these chars (what `ldstr` and `string.Intern` give).
-    pub fn intern_u16(&mut self, chars: &[u16]) -> R<Value> {
-        if let Some(v) = self.objs.interned.get(chars) {
-            return Ok(v.clone());
-        }
-        let v = self.new_string_u16(chars)?;
-        self.objs.interned.insert(chars.to_vec(), v.clone());
-        Ok(v)
-    }
-
-    pub fn intern(&mut self, s: &str) -> R<Value> {
-        let u: Vec<u16> = s.encode_utf16().collect();
-        self.intern_u16(&u)
     }
 
     // ---- type tests ---------------------------------------------------------------------------
@@ -427,6 +553,17 @@ impl Runtime {
 
     // ---- virtual lookup -----------------------------------------------------------------------
 
+    /// Resolution failures occur when entering the selected body, including
+    /// a reabstracted or ambiguous default on an otherwise valid interface.
+    pub(crate) fn resolve_virtual_call(&mut self, ty: TypeId, decl: MethodId) -> R<(MethodId, bool)> {
+        self.ts.checked_virtual(ty, decl).map_err(|failure| {
+            self.exc(match failure.exception {
+                Some(name) => RtExc::Other { type_name: name.into(), message: failure.message },
+                None => RtExc::InvalidProgram(failure.message),
+            })
+        })
+    }
+
     /// The function value that virtual method `decl` is on the object `this`, and whether `this`
     /// must be replaced by a pointer to the value in the box (a value-type target).
     pub fn virtual_func(&mut self, this: &Value, decl: MethodId) -> R<(Value, bool)> {
@@ -437,8 +574,7 @@ impl Runtime {
             return self.bad_program("virtual call on a function value");
         }
         let ot = o.type_id();
-        let r = self.ts.resolve_virtual(ot, decl);
-        let (target, unbox) = self.lift(r)?;
+        let (target, unbox) = self.resolve_virtual_call(ot, decl)?;
         Ok((self.method_value(target), unbox))
     }
 
@@ -569,21 +705,48 @@ impl Runtime {
                     TypeKind::Array { rank } => rank as usize,
                     _ => return self.bad_program("newobj of a multi-dimensional array on a non-array type"),
                 };
-                let dims: Vec<i64> = (0..rank).map(|k| th.slot(b + k).as_integer().unwrap_or(0)).collect();
-                let v = self.new_md_array(t, &dims, &vec![0; rank])?;
+                let mut dims = [0i64; 32];
+                let mut bounds = [0i32; 32];
+                let mut reg = b;
+                for k in 0..rank {
+                    if i.c() != 0 {
+                        let Some(lb) = th.slot(reg).as_integer().and_then(|v| i32::try_from(v).ok()) else {
+                            return self.bad_program("invalid array lower bound");
+                        };
+                        bounds[k] = lb;
+                        reg += 1;
+                    }
+                    let Some(len) = th.slot(reg).as_integer() else { return self.bad_program("invalid array length") };
+                    dims[k] = len;
+                    reg += 1;
+                }
+                let v = self.new_md_array(t, &dims[..rank], &bounds[..rank])?;
                 th.set_slot(a, v);
+            }
+            ARRAY_REF => {
+                let arr = th.slot(a);
+                let Some(o) = obj_of(arr).filter(|o| o.is_managed()) else { return self.null_ref() };
+                let elem = o.method_table().element_type;
+                // SAFETY: the array roots its type and thus the element method table.
+                if elem.is_null() || unsafe { (*(elem as *const MethodTable)).type_id } != i.aux {
+                    return Err(self.exc(RtExc::ArrayTypeMismatch));
+                }
             }
             MDELEM => {
                 let rank = (i.aux & 0xff) as usize;
                 let st = Store::from_u8(((i.aux >> 8) & 0xff) as u8);
                 let arr = th.slot(b).clone();
                 let Some(o) = obj_of(&arr).filter(|o| o.is_managed()) else { return self.null_ref() };
+                let mt = o.method_table();
+                if rank == 0 || rank != usize::from(mt.rank.max(1)) || mt.element_type.is_null() {
+                    return self.bad_program("array access rank mismatch");
+                }
                 let mut linear = 0usize;
                 for k in 0..rank {
-                    let idx = th.slot(c + k).as_integer().unwrap_or(-1);
+                    let Some(idx) = th.slot(c + k).as_integer() else { return self.bad_program("invalid array index") };
                     let Some((len, lb)) = crate::corelib::objects::md_dim(o, k) else { return self.bad_program("rank mismatch") };
-                    let rel = idx - lb as i64;
-                    if rel < 0 || rel >= len as i64 {
+                    let rel = idx.wrapping_sub(i64::from(lb)) as u64;
+                    if rel >= u64::from(len) {
                         return Err(self.index_error());
                     }
                     linear = linear * len as usize + rel as usize;
@@ -592,10 +755,13 @@ impl Runtime {
                 let p = unsafe { o.body().add(linear * o.method_table().component_size()) };
                 if i.aux & MD_ADDR != 0 {
                     th.set_slot(a, Value::Ptr(p as usize));
-                } else if st == Store::Struct {
-                    return self.bad_program("a value-type element is accessed through its address");
+                } else if st == Store::Struct || st.size() != mt.component_size() {
+                    return self.bad_program("array element layout mismatch");
                 } else if i.aux & MD_SET != 0 {
                     let v = th.slot(a).clone();
+                    if st == Store::Ref {
+                        self.check_array_store(o, &v)?;
+                    }
                     unsafe { store(p, st, &v) };
                 } else {
                     let v = unsafe { load(p, st) };
@@ -603,36 +769,10 @@ impl Runtime {
                 }
             }
             INITARR => {
-                let arr = th.slot(a).clone();
-                let Some(o) = obj_of(&arr).filter(|o| o.is_managed()) else { return self.null_ref() };
-                let r = self.init_array_from_field(o, crate::types::FieldId(i.aux));
-                self.lift(r)?;
+                self.initialize_array(th.slot(a).clone(), |_| Ok(FieldId(i.aux)))?;
             }
             op => return Err(self.vm_error(lumen_vm::bytecode::VmError::BadOp(op))),
         }
-        Ok(())
-    }
-
-    /// `RuntimeHelpers.InitializeArray`: copy the data of an RVA static field into an array.
-    fn init_array_from_field(&mut self, o: &Obj, f: crate::types::FieldId) -> Result<(), String> {
-        let (asm, rid, ty) = {
-            let fd = self.ts.field(f);
-            (fd.asm, fd.rid, fd.ty.clone())
-        };
-        let n = o.len() * o.method_table().component_size();
-        let declared = match &ty {
-            crate::metadata::SigType::ValueType(tok) => {
-                let t = self.ts.type_of_token(asm, *tok)?;
-                let def = self.ts.ty(t).def.ok_or("array data type has no definition")?;
-                self.ts.universe.get(def.asm).class_layout(def.rid).map_or(n, |(_, s)| s as usize)
-            }
-            _ => n,
-        };
-        let n = n.min(declared);
-        let a = self.ts.universe.get(asm).clone();
-        let data = a.field_data(rid, n).ok_or("the array data field has no initial data")?;
-        // SAFETY: the array body has at least `n` bytes and holds no references (a primitive array).
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), o.body(), n) };
         Ok(())
     }
 

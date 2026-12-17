@@ -48,10 +48,26 @@ def check_plan(plan):
     return [(batch, extras) for batch, extras in plan]
 
 
+def image_plan(base, requested):
+    """Single boots have no index. Multiple batches require a complete ordered index."""
+    index = base / "tests/index.json"
+    if index.exists():
+        plan = check_plan(json.loads(index.read_text(encoding="utf-8")))
+        if requested is not None and requested != plan:
+            raise ValueError("image index does not match the requested suite")
+    elif requested and len(requested) > 1:
+        raise ValueError("missing image index for multiple batches")
+    else:
+        plan = requested or [None]
+    return plan
+
+
 def prepare(out, platform, cases, negative):
     names = probes(platform)
     objects = []
     batch, extras = expected(cases)
+    trap = site = None
+    sdk = device = False
     if cases:
         folder = cases.resolve() / platform
         suite = json.loads((folder / "cases.json").read_text(encoding="utf-8"))
@@ -66,14 +82,46 @@ def prepare(out, platform, cases, negative):
                 raise ValueError(f"stale case object {obj}")
             objects.append(obj)
         names.extend(extras)
+        spec = json.loads((cases / "batch.json").read_text(encoding="utf-8"))
+        trap = spec.get("expected_trap")
+        site = spec.get("expected_site")
+        sdk = spec.get("sdk_probe", False)
+        if sdk is not suite.get("sdk_probe", False) or type(sdk) is not bool or (
+                sdk and (trap is not None or extras[-1] != "sdk/borrowed-bytes")):
+            raise ValueError("invalid SDK fixture")
+        device = spec.get("device", False)
+        if (type(device) is not bool or device is not suite.get("device", False)
+                or device and not sdk):
+            raise ValueError("device metrics require the SDK fixture")
+        if site != suite.get("expected_site") or (site is not None and
+                (not trap or not isinstance(site, dict) or len(names) > 8 or len(extras) < 2)):
+            raise ValueError("invalid source site batch")
+        if trap != suite.get("expected_trap") or (trap is not None and
+                (type(trap) is not int or not 1 <= trap < 2**32 or len(names) > 32)):
+            raise ValueError("invalid trap batch")
     if len(set(names)) != len(names) or len(names) > 64:
         raise ValueError("expected at most 64 distinct cases per image")
     run_id = secrets.token_hex(4)
     (out / "test_config.h").write_text(
         f"#define LUMEN_TEST_ID 0x{run_id}u\n"
         f"#define LUMEN_EXTRA_CASES {int(bool(objects))}\n"
-        f"#define LUMEN_TEST_FAULT {int(negative)}\n", encoding="ascii")
-    return {"version": 1, "id": run_id, "platform": platform, "cases": names, "batch": batch}, objects
+        f"#define LUMEN_TEST_TRAP {trap or 0}u\n"
+        f"#define LUMEN_TEST_SITE {int(site is not None)}\n"
+        f"#define LUMEN_TEST_COUNT {len(names)}\n"
+        f"#define LUMEN_TEST_SDK {int(sdk)}\n"
+        f"#define LUMEN_TEST_DEVICE {int(device)}\n"
+        f"#define LUMEN_TEST_BAD_SDK {int(negative and sdk)}\n"
+        f"#define LUMEN_TEST_FAULT {int(negative and not sdk)}\n", encoding="ascii")
+    manifest = {"version": 1, "id": run_id, "platform": platform, "cases": names, "batch": batch}
+    if negative:
+        manifest["negative_control"] = True
+    if device:
+        manifest["device"] = True
+    if trap is not None:
+        manifest["expected_trap"] = trap
+    if site is not None:
+        manifest["expected_site"] = site
+    return manifest, objects
 
 
 def save(image, manifest):
@@ -113,17 +161,49 @@ def load(folder, platform):
 
 def validate(data, manifest):
     """Return a result only when the exact expected guest has finished."""
-    if len(data) != 18 or data[:2] != b"\xa7\x01" or data[2:6].hex() != manifest["id"]:
+    trap = manifest.get("expected_trap")
+    site = manifest.get("expected_site")
+    header = bytes((0xa7, 3 if site is not None else 2 if trap is not None else 1))
+    if len(data) != 18 or data[:2] != header or data[2:6].hex() != manifest["id"]:
         return None
     if data[6] != len(manifest["cases"]) or not 1 <= data[6] <= 64:
         return None
     if data[16] != sum(data[:16]) % 256 or data[17] != sum((i + 1) * b for i, b in enumerate(data[:16])) % 256:
         return None
-    passed = int.from_bytes(data[8:16], "little")
+    detail = {}
+    if trap is not None:
+        if type(trap) is not int or not 1 <= trap < 2**32 or data[6] > 32:
+            return None
+        detail["trap"] = int.from_bytes(data[12:16], "big")
+        if (detail["trap"] == trap) != bool(data[8 + (data[6] - 1) // 8] & (1 << ((data[6] - 1) % 8))):
+            return None
+    if site is not None:
+        if trap is None or data[6] > 8:
+            return None
+        detail["pc_delta"] = int.from_bytes(data[9:12], "big", signed=True)
+    end = 9 if site is not None else 12 if trap is not None else 16
+    passed = int.from_bytes(data[8:end], "little")
     if passed >> data[6] or (passed == (1 << data[6]) - 1) != (data[7] == 0):
         return None
-    return {"record": data.hex(), "first_error": data[7],
+    return {**detail, "record": data.hex(), "first_error": data[7],
             "cases": {name: bool(passed & (1 << i)) for i, name in enumerate(manifest["cases"])}}
+
+
+def linked(base, key, platform, run):
+    """Match one raw guest record to the exact image and its ordered case list."""
+    if "error" in run:
+        raise ValueError(f"{base.name}/{key}: {run['error']}")
+    if not re.fullmatch(r"(?:batch-[1-9][0-9]*/)?"+re.escape(platform), key):
+        raise ValueError(f"invalid run name {key}")
+    manifest, image = load(base / "tests" / key, platform)
+    verdict = validate(bytes.fromhex(run["record"]), manifest)
+    if (not verdict or verdict["cases"] != run["cases"]
+            or not all(type(v) is bool for v in run["cases"].values())
+            or run["sha256"] != manifest["sha256"] or run["id"] != manifest["id"]
+            or run["batch"] != manifest["batch"]
+            or run.get("first_error") != verdict["first_error"]):
+        raise ValueError(f"{base.name}/{key}: guest results do not match linked image")
+    return manifest, image, verdict
 
 
 def read_text(raw, manifest):
@@ -137,8 +217,6 @@ def read_text(raw, manifest):
 
 def read_screen(image, manifest):
     """Decode only a fully framed binary grid. No template or OCR needed."""
-    from PIL import Image
-
     # Renderers can letterbox and scale each axis independently. Use the
     # bright glyphs of the outer border to locate the grid and its pitch.
     gray = image.convert("L")
@@ -150,6 +228,21 @@ def read_screen(image, manifest):
         x, y, right, bottom = box
         if right - x < 42 or bottom - y < 28:
             continue
+        # A site report adds three lines and the device profile adds four.
+        # The monitor or a photo crop may clip the narrower lines.
+        extra = 4 if manifest.get("device") else 3 if manifest.get("expected_site") else 0
+        for rows in range(14 + extra, 13, -1):
+            bounds = (x, y, right, y + round((bottom - y) * 14 / rows))
+            result = _read_grid(ink, bounds, manifest)
+            if result is not None:
+                return result
+    return None
+
+
+def _read_grid(ink, bounds, manifest):
+    from PIL import Image
+    x, y, right, bottom = bounds
+    if right - x >= 42 and bottom - y >= 28:
         # The X glyph covers about half a horizontal cell and most of
         # a vertical cell. Try a few margins for different bitmap fonts.
         for mx, my in ((0.25, 0.1), (0.32, 0.22), (0.16, 0.0)):

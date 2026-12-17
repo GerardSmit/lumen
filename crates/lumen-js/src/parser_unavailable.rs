@@ -1,13 +1,9 @@
 //! Source entry points in a native-only runtime always reject compilation.
-use crate::ast::{Expr, Function, LazyBody, Pattern, Stmt};
+use crate::ast::{Function, LazyBody, Stmt};
 pub use crate::parser_support::*;
 
 fn unavailable<T>() -> Result<T, ParseError> {
-    Err(ParseError {
-        message: "source compilation is unavailable in the Aot profile".into(),
-        line: 0,
-        at_eof: false,
-    })
+    Err(ParseError::unavailable(crate::native_ops::DYNAMIC_CODE))
 }
 
 pub fn with_eager_bodies<R>(f: impl FnOnce() -> R) -> R {
@@ -21,16 +17,6 @@ pub(crate) fn ts_error_span() -> Option<(u32, u32)> {
 }
 pub fn error_code(_: &str) -> &'static str {
     "ERR_INVALID_TYPESCRIPT_SYNTAX"
-}
-pub(crate) fn jsx_path(key: &str) -> Option<bool> {
-    let path = key.split(['?', '#']).next().unwrap_or(key);
-    if path.ends_with(".tsx") {
-        Some(true)
-    } else if path.ends_with(".jsx") {
-        Some(false)
-    } else {
-        None
-    }
 }
 pub fn parse_script(_: &str, _: bool) -> Result<Vec<Stmt>, ParseError> {
     unavailable()
@@ -85,6 +71,25 @@ pub fn parse_lazy_body(_: &LazyBody, _: &Function) -> Result<Vec<Stmt>, ParseErr
 pub fn strip_types(_: &str) -> Result<String, (ParseError, Option<(u32, u32)>)> {
     unavailable().map_err(|error| (error, None))
 }
-pub(crate) fn destructuring_target(_: &Expr) -> Option<Pattern> {
-    None
+
+#[cfg(test)]
+mod tests {
+    use crate::{check_script_syntax, check_syntax, module_requests, Engine};
+
+    #[test]
+    fn source_entry_points_fail_without_side_effects() {
+        let mut engine = Engine::new();
+        let err = engine.eval("globalThis.called = true", false).err().unwrap();
+        assert!(err.message.contains("unavailable"));
+        for result in [
+            check_script_syntax("42"),
+            check_syntax("return 42", false),
+            check_syntax("export default 42", true),
+            module_requests("import './side-effect.js'").map(drop),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.message, err.message);
+            assert!(!error.at_eof);
+        }
+    }
 }

@@ -9,14 +9,18 @@
 
 use std::cell::Cell;
 
+#[cfg(feature = "jit")]
 use lumen_codegen::{Block, FunctionBuilder, IntCC, MemKind, Type, Value as V};
+#[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{SlotLayout, SlotSpec};
 use lumen_vm::bytecode::IC_WAYS;
 use lumen_vm::exec::IcPages;
 use lumen_vm::heap::GcBox;
 
+#[cfg(feature = "jit")]
 use super::jit_field::{self, eq_const, guard, OBJ, OBJ_TAG};
 use super::lang::PyIc;
+#[cfg(feature = "jit")]
 use crate::dict::DICT_LAYOUT;
 use crate::object::*;
 
@@ -62,6 +66,7 @@ pub fn hit(g: &Obj, builtins: &Obj, ic: &Cell<PyIc>) -> Option<Value> {
 pub fn fill(g: &Obj, builtins: &Obj, n: &Obj, ic: &Cell<PyIc>) -> Option<Value> {
     let (Kind::Dict(gd), Kind::Str(s)) = (&g.kind, &n.kind) else { return None };
     let gd = gd.borrow();
+    #[cfg(feature = "jit")]
     jit_field::note_dict(g);
     let set = |tags: u64, b: u64, at: &Value| {
         ic.set(PyIc(box_of(g)));
@@ -88,6 +93,7 @@ pub fn fill(g: &Obj, builtins: &Obj, n: &Obj, ic: &Cell<PyIc>) -> Option<Value> 
 }
 
 /// Guards that dict box `d` is not mutably borrowed and holds version tag `tag`.
+#[cfg(feature = "jit")]
 fn dict_guard(fb: &mut FunctionBuilder<'_>, d: u64, tag: u64, dl: jit_field::DictLayout, miss: Block) {
     let cell = d as i64 + OBJ as i64 + dl.kind_dict as i64;
     let fa = fb.iconst(Type::I64, cell + dl.pd_flag as i64);
@@ -103,6 +109,7 @@ fn dict_guard(fb: &mut FunctionBuilder<'_>, d: u64, tag: u64, dl: jit_field::Dic
 /// `JIT_SLOT_GLOBAL`'s read: the cached value's address, behind guards that the closure's
 /// globals are the cached dict and both tags are unchanged (`upvals`: the closure's upvalues,
 /// the globals dict first).
+#[cfg(feature = "jit")]
 fn get(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, _name: *const u8, upvals: V, miss: Block) -> Option<V> {
     // SAFETY: the JIT passes the site's first cell.
     let ic = unsafe { &*cells };
@@ -123,6 +130,7 @@ fn get(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, _name: *const u8,
     Some(fb.iconst(Type::I64, at as i64))
 }
 
+#[cfg(feature = "jit")]
 pub(super) const SPEC: SlotSpec<PyIc> = SlotSpec { layout: SlotLayout::Value, class: lumen_codegen::ir::AliasClass::HEAP, get: Some(get), set: None };
 
 #[test]

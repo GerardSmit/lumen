@@ -5634,7 +5634,7 @@ impl crate::Engine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     use crate::embed::Ctx;
@@ -6755,16 +6755,14 @@ mod tests {
             return JSON.stringify([sum,inherited,lengthReads,proxyReads,indexed['00'],indexed['4294967295'],
                 indexed[3],indexed[99]===undefined,borrowed,revoked,descriptor.value,descriptor.enumerable]);
         })()"#;
-        let mut outcomes=Vec::new();
-        for mode in [crate::JitMode::Disabled,crate::JitMode::Eager] {
-            let mut engine=crate::Engine::new();
-            engine.set_tier(crate::bytecode::Tier::Bytecode);engine.set_tier_threshold(0);engine.set_jit_mode(mode);
+        use crate::test_mode::Mode;
+        for mode in [Mode::Bytecode, #[cfg(feature = "jit")] Mode::Eager] {
+            let mut engine = mode.engine(0);
             engine.define_class::<NativeSingleProbeIndexed>();
             let result=native_eval(&mut engine,script).ok().expect("indexed reads preserve getters and proxies");
-            outcomes.push(engine.ctx().coerce_string(&result).unwrap_or_else(|_|panic!("serialize indexed read result")));
+            let text = engine.ctx().coerce_string(&result).unwrap_or_else(|_| panic!("serialize indexed read result"));
+            assert_eq!(text.as_ref(), "[90112,2048,4096,2048,31,37,21,true,true,true,5,true]", "{mode:?}");
         }
-        assert_eq!(outcomes[0],outcomes[1]);
-        assert_eq!(outcomes[0].as_ref(),"[90112,2048,4096,2048,31,37,21,true,true,true,5,true]");
     }
 
     #[test]
@@ -6772,6 +6770,7 @@ mod tests {
         let mut engine = crate::Engine::new();
         engine.set_tier(crate::bytecode::Tier::Bytecode);
         engine.set_tier_threshold(0);
+        #[cfg(feature = "jit")]
         engine.set_jit_mode(crate::JitMode::Eager);
         engine.define_class::<NativeSingleProbeIndexed>();
         let result = native_eval(&mut engine, r#"

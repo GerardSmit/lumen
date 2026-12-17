@@ -240,11 +240,13 @@ fn fontdue_bytes_for_glyph_range(
     Ok(writer.into_bytes())
 }
 
-/// Rasterization access for glyphs produced by a shaper.
-///
-/// A face value of zero is the compatibility path for a provider with one default face. Shapers
-/// that select among multiple faces put each selected face's stable identity on the glyph.
-pub trait FontProvider: TextShaper {
+pub use lumen_html::paint::{
+    CanvasFontKerning, CanvasFontVariantCaps, CanvasTextOptions, CanvasTextRendering,
+    GlyphCoverage, GlyphOutline, GlyphOutlineCommand, RasterFont,
+};
+
+/// Additional metadata exposed by the built-in shaping engine.
+pub trait FontProvider: RasterFont {
     /// Immutable registration metadata for composing web fonts with this
     /// provider's real platform fallback faces. Opaque providers may decline.
     fn registrations(&self) -> Option<Vec<FontRegistration>> {
@@ -252,23 +254,6 @@ pub trait FontProvider: TextShaper {
     }
     fn first_available_metric(&self,_font:&FontSpec,_metric:FontMetric)->Option<f32> {None}
 
-    fn rasterize_glyph(&self, face: u64, id: u16, size: f32)
-        -> Result<GlyphCoverage, &'static str>;
-
-    fn shape_canvas_text(
-        &self,
-        text: &str,
-        size: f32,
-        rtl: bool,
-        font: &FontSpec,
-        options: &CanvasTextOptions,
-    ) -> Result<ShapedRun, &'static str>;
-
-    /// Returns the native vector outline used for stroked Canvas text.
-    fn outline_glyph(&self, face: u64, id: u16, size: f32) -> Result<GlyphOutline, &'static str>;
-
-    /// Resolve a glyph face value to the stable identity used by raster caches.
-    fn face_key(&self, face: u64) -> Result<u64, &'static str>;
     fn shape_cache_stats(&self) -> ShapeCacheStats {
         ShapeCacheStats::default()
     }
@@ -276,49 +261,6 @@ pub trait FontProvider: TextShaper {
     fn raster_snapshot(&self) -> Option<Arc<dyn FontProvider + Send + Sync>> {
         None
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CanvasFontKerning {
-    #[default]
-    Auto,
-    Normal,
-    None,
-}
-
-pub use lumen_html::paint::FontVariantCaps as CanvasFontVariantCaps;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CanvasTextRendering {
-    #[default]
-    Auto,
-    OptimizeSpeed,
-    OptimizeLegibility,
-    GeometricPrecision,
-}
-
-/// Canvas text controls shared by shaping, measurement, and raster backends.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CanvasTextOptions {
-    pub letter_spacing: f32,
-    pub word_spacing: f32,
-    pub font_kerning: CanvasFontKerning,
-    pub font_variant_caps: CanvasFontVariantCaps,
-    pub text_rendering: CanvasTextRendering,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum GlyphOutlineCommand {
-    MoveTo(f32, f32),
-    LineTo(f32, f32),
-    QuadTo(f32, f32, f32, f32),
-    CurveTo(f32, f32, f32, f32, f32, f32),
-    Close,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct GlyphOutline {
-    pub commands: Vec<GlyphOutlineCommand>,
 }
 
 /// The y coordinates of every line when the outline is drawn only from horizontal and
@@ -2829,15 +2771,6 @@ fn coverage_from_outline(outline: &GlyphOutline) -> Result<GlyphCoverage, &'stat
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct GlyphCoverage {
-    pub x_min: i32,
-    pub y_min: i32,
-    pub width: usize,
-    pub height: usize,
-    pub alpha: Vec<u8>,
-}
-
 impl FontFace {
     /// Retained normalized font bytes, including WOFF expansion.
     pub fn byte_length(&self) -> usize {
@@ -4237,6 +4170,12 @@ if let Some((run,Some(clusters)))=self.shapes.get_context(full,size,Some(rtl),7,
 
 impl FontProvider for FontFace {
     fn first_available_metric(&self,_font:&FontSpec,metric:FontMetric)->Option<f32> {self.metric_ratio(metric)}
+    fn shape_cache_stats(&self) -> ShapeCacheStats {
+        self.shapes.stats().add(self.widths.stats())
+    }
+}
+
+impl RasterFont for FontFace {
     fn shape_canvas_text(
         &self,
         text: &str,
@@ -4287,9 +4226,6 @@ impl FontProvider for FontFace {
         ))
     }
 
-    fn shape_cache_stats(&self) -> ShapeCacheStats {
-        self.shapes.stats().add(self.widths.stats())
-    }
     fn rasterize_glyph(
         &self,
         face: u64,
@@ -4591,6 +4527,21 @@ impl FontProvider for FontSet {
                 .collect(),
         )
     }
+    fn shape_cache_stats(&self) -> ShapeCacheStats {
+        let mut stats = self.shapes.stats();
+        for (index, font) in self.faces.iter().enumerate() {
+            if !self.faces[..index]
+                .iter()
+                .any(|previous| previous.face.id() == font.face.id())
+            {
+                stats = stats.add(font.face.shape_cache_stats());
+            }
+        }
+        stats
+    }
+}
+
+impl RasterFont for FontSet {
     fn shape_canvas_text(
         &self,
         text: &str,
@@ -4638,18 +4589,6 @@ impl FontProvider for FontSet {
         ))
     }
 
-    fn shape_cache_stats(&self) -> ShapeCacheStats {
-        let mut stats = self.shapes.stats();
-        for (index, font) in self.faces.iter().enumerate() {
-            if !self.faces[..index]
-                .iter()
-                .any(|previous| previous.face.id() == font.face.id())
-            {
-                stats = stats.add(font.face.shape_cache_stats());
-            }
-        }
-        stats
-    }
     fn rasterize_glyph(
         &self,
         face: u64,

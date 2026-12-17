@@ -1,3 +1,4 @@
+use crate::test_mode::Mode;
 use crate::{Completion, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -154,18 +155,14 @@ struct Yielded {
 /// interrupt is raised before the run starts.
 fn run_yielding(
     src: &'static str,
-    tier: crate::bytecode::Tier,
-    jit: crate::JitMode,
+    mode: Mode,
     interrupt_after: Option<usize>,
     interrupt_first: bool,
 ) -> Yielded {
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
-            let mut engine = Engine::new();
-            engine.set_tier(tier);
-            engine.set_jit_mode(jit);
-            engine.set_tier_threshold(0);
+            let mut engine = mode.engine(0);
             let interrupt = Arc::new(AtomicBool::new(interrupt_first));
             let flag = Arc::new(AtomicBool::new(true));
             let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -198,10 +195,11 @@ fn run_yielding(
         .unwrap()
 }
 
-const YIELD_TIERS: [(crate::bytecode::Tier, crate::JitMode); 3] = [
-    (crate::bytecode::Tier::Interp, crate::JitMode::Disabled),
-    (crate::bytecode::Tier::Bytecode, crate::JitMode::Disabled),
-    (crate::bytecode::Tier::Bytecode, crate::JitMode::Eager),
+const YIELD_TIERS: &[Mode] = &[
+    Mode::Interp,
+    Mode::Bytecode,
+    #[cfg(feature = "jit")]
+    Mode::Eager,
 ];
 
 #[test]
@@ -212,16 +210,16 @@ fn yield_hook_resumes_a_counting_loop_on_every_tier() {
             return n === 300000 && f() === 300001 && i === 300000;
         }
         run()";
-    for (tier, jit) in YIELD_TIERS {
-        let out = run_yielding(src, tier, jit, None, false);
+    for &mode in YIELD_TIERS {
+        let out = run_yielding(src, mode, None, false);
         assert!(
             matches!(&out.completion, Completion::Value(v) if v == "true"),
-            "{tier:?}/{jit:?}: {:?}",
+            "{mode:?}: {:?}",
             describe(&out.completion)
         );
         assert!(
             out.yields >= 10,
-            "{tier:?}/{jit:?}: only {} yields",
+            "{mode:?}: only {} yields",
             out.yields
         );
     }
@@ -230,27 +228,27 @@ fn yield_hook_resumes_a_counting_loop_on_every_tier() {
 #[test]
 fn hard_interrupt_ends_a_yielding_infinite_loop() {
     let src = "var n = 0; function run() { while (true) { n++; } } run()";
-    for (tier, jit) in YIELD_TIERS {
-        let out = run_yielding(src, tier, jit, Some(5), false);
+    for &mode in YIELD_TIERS {
+        let out = run_yielding(src, mode, Some(5), false);
         assert!(
             !matches!(out.completion, Completion::Value(_)),
-            "{tier:?}/{jit:?}: {:?}",
+            "{mode:?}: {:?}",
             describe(&out.completion)
         );
-        assert_eq!(out.yields, 5, "{tier:?}/{jit:?}");
+        assert_eq!(out.yields, 5, "{mode:?}");
     }
 }
 
 #[test]
 fn pending_interrupt_wins_over_a_yield() {
     let src = "function run() { while (true) {} } run()";
-    for (tier, jit) in YIELD_TIERS {
-        let out = run_yielding(src, tier, jit, None, true);
+    for &mode in YIELD_TIERS {
+        let out = run_yielding(src, mode, None, true);
         assert!(
             !matches!(out.completion, Completion::Value(_)),
-            "{tier:?}/{jit:?}"
+            "{mode:?}"
         );
-        assert_eq!(out.yields, 0, "{tier:?}/{jit:?}");
+        assert_eq!(out.yields, 0, "{mode:?}");
     }
 }
 

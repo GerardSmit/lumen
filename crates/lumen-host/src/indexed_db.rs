@@ -821,7 +821,7 @@ impl lumen_js::embed::NativeIdentityOwner for bindings::IDBVersionChangeEvent {
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { self.base.trace_native_values(visit); }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     #[test]

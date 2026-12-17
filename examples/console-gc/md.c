@@ -9,6 +9,7 @@ static uint32_t ticks(void) { return getSubTick(); }
 
 #ifdef LUMEN_TESTS
 #define LUMEN_LINE(y, line) VDP_drawText(line, 4, (y) + 4)
+#define LUMEN_TEST_HALT() for (;;) SYS_doVBlankProcess()
 #include "test_report.h"
 #endif
 

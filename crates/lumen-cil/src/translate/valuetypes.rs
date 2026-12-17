@@ -35,33 +35,52 @@ pub(super) struct Scan {
     pub mutated_args: Vec<bool>,
     /// How many `stloc`s write each local.
     pub stores: Vec<u32>,
+    /// Escape analysis must account for every read, including address uses.
+    pub loads: Vec<u32>,
+    pub local_addresses: Vec<u32>,
     pub localloc: usize,
+    pub allocations: Vec<usize>,
+    pub arrays: Vec<usize>,
+    pub has_unbox: bool,
 }
 
 pub(super) fn scan(body: &IlBody, nargs: usize) -> Scan {
     let nlocals = body.locals.len();
-    let mut s = Scan { addr_locals: vec![false; nlocals], addr_args: vec![false; nargs], mutated_args: vec![false; nargs], stores: vec![0; nlocals], localloc: 0 };
-    for f in &body.insns {
+    let mut s = Scan {
+        addr_locals: vec![false; nlocals],
+        addr_args: vec![false; nargs],
+        mutated_args: vec![false; nargs],
+        stores: vec![0; nlocals],
+        loads: vec![0; nlocals],
+        local_addresses: vec![0; nlocals],
+        localloc: 0,
+        allocations: Vec::new(),
+        arrays: Vec::new(),
+        has_unbox: false,
+    };
+    for (at, f) in body.insns.iter().enumerate() {
         let ins = &f.instruction;
         let var = match ins.operand {
             Operand::Var(v) => v as usize,
             _ => usize::MAX,
         };
-        let short_store = match ins.opcode {
-            OpCode::Stloc0 => Some(0),
-            OpCode::Stloc1 => Some(1),
-            OpCode::Stloc2 => Some(2),
-            OpCode::Stloc3 => Some(3),
-            OpCode::Stloc | OpCode::StlocS => Some(var),
-            _ => None,
-        };
-        if let Some(l) = short_store.filter(|&l| l < nlocals) {
-            s.stores[l] += 1;
-        }
-        match ins.opcode {
-            OpCode::Ldloca | OpCode::LdlocaS if var < nlocals => s.addr_locals[var] = true,
-            OpCode::Ldarga | OpCode::LdargaS if var < nargs => s.addr_args[var] = true,
-            OpCode::Starg | OpCode::StargS if var < nargs => s.mutated_args[var] = true,
+        // cildec supplies Var for short and implied local indices as well.
+        match ins.opcode.canonical() {
+            OpCode::Box => s.allocations.push(at),
+            OpCode::Newarr => s.arrays.push(at),
+            OpCode::Newobj if body.insns.get(at + 1).is_some_and(|next| matches!(
+                next.instruction.opcode.canonical(),
+                OpCode::Stloc | OpCode::Dup | OpCode::Ldfld | OpCode::Ldflda | OpCode::Call | OpCode::Callvirt
+            )) => s.allocations.push(at),
+            OpCode::Unbox | OpCode::UnboxAny => s.has_unbox = true,
+            OpCode::Stloc if var < nlocals => s.stores[var] += 1,
+            OpCode::Ldloc if var < nlocals => s.loads[var] += 1,
+            OpCode::Ldloca if var < nlocals => {
+                s.addr_locals[var] = true;
+                s.local_addresses[var] += 1;
+            }
+            OpCode::Ldarga if var < nargs => s.addr_args[var] = true,
+            OpCode::Starg if var < nargs => s.mutated_args[var] = true,
             OpCode::Localloc => s.localloc += 1,
             _ => {}
         }
@@ -74,6 +93,31 @@ pub(super) fn scan(body: &IlBody, nargs: usize) -> Scan {
 pub(super) enum Cls {
     Struct(TypeId),
     Scalar(Store),
+}
+
+pub(super) fn indirect_access(op: OpCode) -> Option<(Store, bool)> {
+    use OpCode::*;
+    Some(match op {
+        LdindI1 => (Store::I1, false),
+        LdindU1 => (Store::U1, false),
+        LdindI2 => (Store::I2, false),
+        LdindU2 => (Store::U2, false),
+        LdindI4 | LdindU4 => (Store::I4, false),
+        LdindI8 => (Store::I8, false),
+        LdindR4 => (Store::R4, false),
+        LdindR8 => (Store::R8, false),
+        LdindI => (Store::NInt, false),
+        LdindRef => (Store::Ref, false),
+        StindI1 => (Store::I1, true),
+        StindI2 => (Store::I2, true),
+        StindI4 => (Store::I4, true),
+        StindI8 => (Store::I8, true),
+        StindR4 => (Store::R4, true),
+        StindR8 => (Store::R8, true),
+        StindI => (Store::NInt, true),
+        StindRef => (Store::Ref, true),
+        _ => return None,
+    })
 }
 
 fn align_up(x: u32, a: u32) -> u32 {
@@ -90,7 +134,7 @@ impl Translator<'_> {
         off
     }
 
-    fn alloc_mem(&mut self, size: u32, refs: &[u32]) -> Result<u32> {
+    pub(super) fn alloc_mem(&mut self, size: u32, refs: &[u32]) -> Result<u32> {
         if self.filter.is_some() {
             return Err("a struct temporary in an exception filter is not supported".into());
         }
@@ -120,10 +164,6 @@ impl Translator<'_> {
         self.class_of(t)
     }
 
-    pub(super) fn alloc_scratch(&mut self, size: u32) -> Result<u32> {
-        self.alloc_mem(size, &[])
-    }
-
     fn class_of(&mut self, t: TypeId) -> Result<Cls> {
         if let Some(p) = self.rt.ts.prim_of_type(t) {
             return Ok(Cls::Scalar(Store::of_prim(p)));
@@ -132,7 +172,8 @@ impl Translator<'_> {
             self.rt.ts.ensure_layout(t)?;
             return Ok(Cls::Struct(t));
         }
-        Ok(Cls::Scalar(Store::Ref))
+        let storage = if self.rt.ts.ty(t).kind.is_address() { Store::Ptr } else { Store::Ref };
+        Ok(Cls::Scalar(storage))
     }
 
     fn class_of_token(&mut self, tok: Token, identity: bool) -> Result<Cls> {
@@ -140,12 +181,11 @@ impl Translator<'_> {
         self.class_of(t)
     }
 
-    fn store_for(&mut self, ty: &SigType, kind: Kind) -> Store {
+    fn store_for(&mut self, asm: AsmId, ty: &SigType, kind: Kind) -> Store {
         if let Some(p) = self.rt.ts.prim_of(ty) {
             return Store::of_prim(p);
         }
         if kind == Kind::Val || matches!(ty, SigType::ValueType(_) | SigType::Type(_)) {
-            let asm = self.asm;
             if let Ok(t) = self.sig_type(asm, ty) {
                 if let Some(p) = self.rt.ts.prim_of_type(t) {
                     return Store::of_prim(p);
@@ -164,7 +204,7 @@ impl Translator<'_> {
         }
     }
 
-    fn arg_sig(&self, a: usize) -> Option<SigType> {
+    pub(super) fn arg_sig(&self, a: usize) -> Option<SigType> {
         let md = self.rt.ts.method(self.mid);
         let this = md.sig().has_this as usize;
         if a == 0 && this == 1 {
@@ -174,7 +214,100 @@ impl Translator<'_> {
                 SigType::Object
             });
         }
-        a.checked_sub(this).and_then(|p| md.sig().params.get(p).cloned())
+        a.checked_sub(this).and_then(|p| md.sig().params.get(p)).map(|t| crate::generics::subst(t, &self.g.args))
+    }
+
+    /// Small fields and addressable homes naturally narrow on a memory write.
+    /// Register homes and the return slot need the same truncation followed
+    /// by the sign or zero extension used by a load of that declaration.
+    pub(super) fn narrow_int(&mut self, asm: AsmId, ty: &SigType) -> Option<u32> {
+        Self::narrow_store(self.store_for(asm, ty, Kind::I4))
+    }
+
+    pub(super) fn narrow_store(st: Store) -> Option<u32> {
+        Some(match st {
+            Store::I1 => conv::I1,
+            Store::U1 => conv::U1,
+            Store::I2 => conv::I2,
+            Store::U2 => conv::U2,
+            _ => return None,
+        })
+    }
+
+    fn narrow_var(&mut self, idx: usize) -> Option<u32> {
+        let ty = if idx < self.nargs { self.arg_sig(idx)? } else { self.locals[idx - self.nargs].clone() };
+        self.narrow_int(self.asm, &ty)
+    }
+
+    /// IL has one floating-point stack category and permits an int32/native
+    /// int mismatch at a call. The callee sees its declared representation
+    /// even when the argument was loaded at the other width. Small integers
+    /// are already narrowed by the callee's register or memory home.
+    pub(super) fn normalize_numeric_argument(&mut self, asm: AsmId, ty: &SigType) -> Result<()> {
+        let actual = self.stack.last().ok_or("missing call argument")?.kind;
+        if actual.is_float() || actual.is_int() || actual == Kind::Ptr {
+            if let Some(expected) = kind_of_store(self.store_for(asm, ty, actual)) {
+                self.normalize_slot(expected, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn normalize_return(&mut self) -> Result<()> {
+        let Some(kind) = self.ret_kind else { return Ok(()) };
+        let narrow = if kind == Kind::I4 {
+            let sig = crate::generics::subst(&self.rt.ts.method(self.mid).sig().ret, &self.g.args);
+            let ty = if self.async_body { crate::async_rt::body_result(&sig).unwrap_or(&sig) } else { &sig };
+            self.narrow_int(self.asm, ty)
+        } else {
+            None
+        };
+        self.normalize_slot(kind, narrow)
+    }
+
+    pub(super) fn normalize_slot(&mut self, kind: Kind, narrow: Option<u32>) -> Result<()> {
+        let source = self.stack.last().ok_or("missing value for a store or return")?.kind;
+        // CoreCLR's 64-bit importer treats int64 as native-sized. Lumen
+        // keeps the two tags distinct, so a change of tag also needs a
+        // conversion when the underlying bits already have the right width.
+        match (kind, source, narrow) {
+            (Kind::I4, Kind::I4 | Kind::I8 | Kind::NI | Kind::Ptr, Some(target)) => self.normalize_i4(target),
+            (Kind::I4, Kind::I8 | Kind::NI | Kind::Ptr, None) => self.convert(conv::I4, Kind::I4),
+            (Kind::NI, Kind::I4 | Kind::I8 | Kind::Ptr, _) => self.convert(conv::I, Kind::NI),
+            (Kind::I8, Kind::I4 | Kind::NI | Kind::Ptr, _) => self.convert(conv::I8, Kind::I8),
+            (Kind::R4, Kind::R8, _) => self.convert(conv::R4, Kind::R4),
+            (Kind::R8, Kind::R4, _) => self.convert(conv::R8, Kind::R8),
+            _ => Ok(()),
+        }
+    }
+
+    fn normalize_i4(&mut self, target: u32) -> Result<()> {
+        // Roslyn often emits the narrowing conversion itself immediately
+        // before a store. Avoid repeating that conversion on a straight path.
+        if let Some((pc, dst, end)) = self.last_def {
+            if end == self.b.pc() && self.stack.last().is_some_and(|e| e.loc == Loc::Slot && e.kind == Kind::I4)
+                && dst == self.slot(self.stack.len() - 1)?
+            {
+                let op = self.b.word_at(pc) as u8;
+                if op == extops::CMP || (op == extops::CONV && self.b.word_at(pc + 1) & 0xff == target) {
+                    return Ok(());
+                }
+            }
+        }
+        self.convert(target, Kind::I4)
+    }
+
+    pub(super) fn normalize_args(&mut self) -> Result<()> {
+        for a in 0..self.nargs.min(self.anchor as usize) {
+            if self.arg_kinds[a] == Kind::I4 && self.homes[a] == Home::Reg {
+                if let Some(flags) = self.narrow_var(a) {
+                    let r = self.arg_reg(a)?;
+                    self.ext2(extops::CONV, r, r, 0, extops::with_kinds(flags, Kind::I4.tag(), None));
+                }
+            }
+        }
+        self.last_def = None;
+        Ok(())
     }
 
     fn home_for(&mut self, kind: Kind, ty: Option<&SigType>, addr: bool, modified: bool, is_arg: bool) -> Result<Home> {
@@ -192,7 +325,7 @@ impl Translator<'_> {
         if !addr {
             return Ok(Home::Reg);
         }
-        let st = self.store_for(ty, kind);
+        let st = self.store_for(self.asm, ty, kind);
         let refs: &[u32] = if st == Store::Ref { &[0] } else { &[] };
         self.has_frame = true;
         let off = self.reserve(st.size() as u32, refs);
@@ -340,10 +473,23 @@ impl Translator<'_> {
 
     pub(super) fn ldarg(&mut self, a: usize) -> Result<()> {
         let kind = *self.arg_kinds.get(a).ok_or("ldarg out of range")?;
-        self.load_var(a, kind)
+        self.load_var(a, kind)?;
+        if matches!(kind, Kind::Ptr | Kind::Val) {
+            self.stack.last_mut().expect("ldarg result").incoming = u32::try_from(self.cur_insn).ok();
+        }
+        Ok(())
     }
 
     fn store_var(&mut self, idx: usize, at: usize) -> Result<()> {
+        // An object reference can be reinterpreted as a byref by unsafe
+        // IL. Take a counted owner before the original slot can be reused.
+        let kind = self.arg_or_local_kind(idx);
+        if kind == Kind::Ptr && self.stack.last().is_some_and(|e| e.kind == Kind::Ref) {
+            self.convert(conv::I, Kind::Ptr)?;
+        } else if self.homes[idx] == Home::Reg {
+            let narrow = if kind == Kind::I4 { self.narrow_var(idx) } else { None };
+            self.normalize_slot(kind, narrow)?;
+        }
         let (r, home) = self.var(idx)?;
         match home {
             Home::Reg => self.store_to(r, at),
@@ -404,17 +550,65 @@ impl Translator<'_> {
 
     /// Push a `Val` slot whose register points at fresh frame storage for a struct of type `t`.
     pub(super) fn push_temp(&mut self, t: TypeId) -> Result<u8> {
-        let (size, refs) = self.facts(t)?;
-        let off = self.alloc_mem(size, &refs)?;
-        self.struct_temps.push((off, t));
         let dst = self.push_slot(Kind::Val)?;
-        self.ext2(extops::LEA, dst, self.anchor, 0, off);
+        self.temp_address(t, dst)?;
         Ok(dst)
     }
 
-    /// Push a copy of the struct `t` at the pointer in register `src` (which may be the register
-    /// of the slot the copy goes to).
-    pub(super) fn push_copy_of(&mut self, src: u8, t: TypeId) -> Result<()> {
+    /// All three runtime handles contain one counted reference to a
+    /// descriptor. Keep it in ordinary managed struct storage across calls.
+    pub(super) fn push_handle(&mut self, name: &'static str, src: u8) -> Result<()> {
+        let handle = self.rt.ts.reference_handle_type(name)?;
+        let dst = self.push_temp(handle)?;
+        self.ext2(extops::STIND, dst, src, 0, Store::Ref as u32);
+        Ok(())
+    }
+
+    fn temp_address(&mut self, t: TypeId, dst: u8) -> Result<()> {
+        let (size, refs) = self.facts(t)?;
+        let off = self.alloc_mem(size, &refs)?;
+        self.struct_temps.push((off, t));
+        self.ext2(extops::LEA, dst, self.anchor, 0, off);
+        Ok(())
+    }
+
+    /// Both IL unbox and Unsafe.Unbox<T> return a mutable reference into
+    /// the original box. Use one ownership and exact-type check for both.
+    pub(super) fn unbox_address(&mut self, t: TypeId) -> Result<()> {
+        if !self.rt.ts.is_value_type(t) {
+            return Err("unbox requires a value type".into());
+        }
+        self.rt.ts.ensure_layout(t)?;
+        let (e, b) = self.pop()?;
+        if self.rt.ts.is_nullable(t) {
+            // A nullable boxes as null or a boxed T. Reconstruct a
+            // real local T? whose address survives subsequent calls.
+            self.unbox_copy(t, b, Kind::Ptr)?;
+            return Ok(());
+        }
+        // Unlike unbox.any this returns an interior pointer, including
+        // for a primitive. Its source local may be reassigned before
+        // the last access through that pointer.
+        self.pin_owner(e.kind, b);
+        let dst = self.push_slot(Kind::Ptr)?;
+        self.ext2(extops::UNBOXV, dst, b, 0, t.0);
+        Ok(())
+    }
+
+    fn unbox_copy(&mut self, t: TypeId, src: u8, kind: Kind) -> Result<()> {
+        let dst = self.push_slot(kind)?;
+        // A temporary box may be the sole owner of its contents. Keep its
+        // register live throughout the copy, including all reference retains.
+        let tmp = if src == dst { self.reg(self.w)? } else { dst };
+        self.temp_address(t, tmp)?;
+        self.ext2(extops::UNBOXV, tmp, src, 1, t.0);
+        self.mov(dst, tmp);
+        Ok(())
+    }
+
+    /// Preserve a source occupying the slot about to receive a fresh
+    /// temporary address. A caller can then initialize it with COPY or STIND.
+    pub(super) fn temp_for_source(&mut self, src: u8, t: TypeId) -> Result<(u8, u8)> {
         let src = if src == self.slot(self.stack.len())? {
             let w = self.reg(self.w)?;
             self.b.abc(Op::Move, w, src, 0);
@@ -422,8 +616,25 @@ impl Translator<'_> {
         } else {
             src
         };
-        let dst = self.push_temp(t)?;
+        Ok((self.push_temp(t)?, src))
+    }
+
+    pub(super) fn push_copy_of(&mut self, src: u8, t: TypeId) -> Result<()> {
+        let (dst, src) = self.temp_for_source(src, t)?;
         self.ext2(extops::COPY, dst, src, 0, t.0);
+        Ok(())
+    }
+
+    /// W holds an interior address. Publishing the temporary in the
+    /// owner's slot before COPY could release the last count on the array
+    /// or object, including its fields. Stage only the new address in W+1.
+    pub(super) fn copy_interior(&mut self, t: TypeId, (e, owner): (Ent, u8)) -> Result<()> {
+        let src = self.reg(self.w)?;
+        let dst = self.push_slot(Kind::Val)?;
+        let tmp = if e.kind == Kind::Ref && dst == owner { self.reg(self.w + 1)? } else { dst };
+        self.temp_address(t, tmp)?;
+        self.ext2(extops::COPY, tmp, src, 0, t.0);
+        self.mov(dst, tmp);
         Ok(())
     }
 
@@ -462,29 +673,80 @@ impl Translator<'_> {
 
     // ---- fields ------------------------------------------------------------------------------
 
-    fn field_aux_of(&mut self, f: FieldId, base: Kind) -> Result<u32> {
-        let (owner, off) = {
-            let fd = self.rt.ts.field(f);
-            (fd.owner, fd.offset)
-        };
+    /// A managed class starts eight bytes before its payload. A byref,
+    /// struct or privately constructed record already addresses that payload.
+    fn field_operand(&mut self, f: FieldId, base: Kind, address: bool) -> Result<u32> {
+        let owner = self.rt.ts.field(f).owner;
         self.rt.ts.ensure_layout(owner)?;
-        let off = if self.rt.ts.field(f).offset != off { self.rt.ts.field(f).offset } else { off };
-        let owner_value = self.rt.ts.is_value_type(owner);
-        let from_ptr = matches!(base, Kind::Ptr | Kind::Val | Kind::NI | Kind::I8);
-        let at = if from_ptr || (owner_value && base != Kind::Ref) { off } else { 8 + off };
-        field_aux(at, Store::NInt, from_ptr).ok_or_else(|| "field offset out of range".into())
+        let fd = self.rt.ts.field(f);
+        if fd.is_static() {
+            return Err("instance access to a static field".into());
+        }
+        let from_ptr = matches!(base, Kind::Ptr | Kind::Val | Kind::NI) || (address && base == Kind::I8);
+        let at = if from_ptr || (self.rt.ts.is_value_type(owner) && base != Kind::Ref) {
+            fd.offset
+        } else {
+            8 + fd.offset
+        };
+        let store = if address { Store::NInt } else { fd.store };
+        field_aux(at, store, from_ptr).ok_or_else(|| "field offset out of range".into())
+    }
+
+    /// Also used by a generated field accessor. Keep the receiver rooted
+    /// until the caller adopts the returned interior pointer.
+    pub(super) fn field_address(&mut self, f: FieldId) -> Result<()> {
+        if self.rt.ts.field(f).is_static() {
+            return self.ldsflda(f);
+        }
+        let (e, base) = self.pop()?;
+        let aux = self.field_operand(f, e.kind, true)?;
+        self.pin(e, base);
+        let dst = self.push_slot(Kind::Ptr)?;
+        self.ext2(extops::ADDR, dst, base, 0, aux);
+        Ok(())
     }
 
     fn field_class(&mut self, f: FieldId) -> Result<Option<TypeId>> {
-        let (owner, asm, ty) = {
-            let fd = self.rt.ts.field(f);
-            (fd.owner, fd.asm, fd.ty.clone())
-        };
+        let fd = self.rt.ts.field(f);
+        let (owner, asm, ty) = (fd.owner, fd.asm, fd.ty.clone());
         self.rt.ts.ensure_layout(owner)?;
         if self.rt.ts.field(f).store != Store::Struct {
             return Ok(None);
         }
         Ok(Some(self.sig_type(asm, &ty)?))
+    }
+
+    /// The same access implements ldfld and an exact field-only getter.
+    pub(super) fn load_field(&mut self, f: FieldId) -> Result<()> {
+        let (e, base) = self.pop()?;
+        let class = self.field_class(f)?;
+        let aux = self.field_operand(f, e.kind, class.is_some())?;
+        if let Some(t) = class {
+            let w = self.reg(self.w)?;
+            self.ext2(extops::ADDR, w, base, 0, aux);
+            self.copy_interior(t, (e, base))?;
+        } else {
+            let fd = self.rt.ts.field(f);
+            let (asm, ty) = (fd.asm, fd.ty.clone());
+            let kind = kind_of(self.rt, asm, &ty)?;
+            let dst = self.push_slot(kind)?;
+            self.ext2(extops::LDFLD, dst, base, 0, aux);
+        }
+        Ok(())
+    }
+
+    fn store_field(&mut self, f: FieldId, kind: Kind, base: u8, value: u8) -> Result<()> {
+        let class = self.field_class(f)?;
+        let aux = self.field_operand(f, kind, class.is_some())?;
+        if let Some(t) = class {
+            let w = self.reg(self.w)?;
+            self.ext2(extops::ADDR, w, base, 0, aux);
+            self.ext2(extops::COPY, w, value, 0, t.0);
+        } else {
+            self.ext2(extops::STFLD, base, value, 0, aux);
+        }
+        self.last_def = None;
+        Ok(())
     }
 
     // ---- instructions ------------------------------------------------------------------------
@@ -515,7 +777,7 @@ impl Translator<'_> {
 
     /// Handles the instructions of this area; `false` when `ins` is not one of them (or is one of
     /// P1-1's, such as a field of a class).
-    pub(super) fn value_insn(&mut self, _i: usize, ins: &Instruction) -> Result<bool> {
+    pub(super) fn value_insn(&mut self, i: usize, ins: &Instruction) -> Result<bool> {
         use OpCode::*;
         match ins.opcode {
             Ldloca | LdlocaS => {
@@ -532,24 +794,6 @@ impl Translator<'_> {
                 }
                 self.address_of_var(v as usize)?
             }
-            LdindI1 => self.ldind(Store::I1)?,
-            LdindU1 => self.ldind(Store::U1)?,
-            LdindI2 => self.ldind(Store::I2)?,
-            LdindU2 => self.ldind(Store::U2)?,
-            LdindI4 | LdindU4 => self.ldind(Store::I4)?,
-            LdindI8 => self.ldind(Store::I8)?,
-            LdindR4 => self.ldind(Store::R4)?,
-            LdindR8 => self.ldind(Store::R8)?,
-            LdindI => self.ldind(Store::NInt)?,
-            LdindRef => self.ldind(Store::Ref)?,
-            StindI1 => self.stind(Store::I1)?,
-            StindI2 => self.stind(Store::I2)?,
-            StindI4 => self.stind(Store::I4)?,
-            StindI8 => self.stind(Store::I8)?,
-            StindR4 => self.stind(Store::R4)?,
-            StindR8 => self.stind(Store::R8)?,
-            StindI => self.stind(Store::NInt)?,
-            StindRef => self.stind(Store::Ref)?,
             Ldobj => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad ldobj operand".into()) };
                 match self.class_of_token(tok, false)? {
@@ -609,50 +853,40 @@ impl Translator<'_> {
                 if self.async_body {
                     return Err("localloc in an async method".into());
                 }
-                let (_e, n) = self.pop()?;
+                // The size must be the whole evaluation stack, even for
+                // zero bytes. A try block can extend the frame. Filters
+                // and handlers cannot.
+                if self.filter.is_some()
+                    || self.eh.regions.iter().flat_map(|r| &r.clauses).any(|c| c.h_start <= self.eh.cur && self.eh.cur < c.h_end)
+                {
+                    return Err("localloc in an exception filter or handler".into());
+                }
+                if self.stack.len() != 1 {
+                    return Err("localloc requires exactly one size operand on the stack".into());
+                }
+                let (size, n) = self.pop()?;
+                // CIL's 64-bit layout accepts int64 as native-sized here.
+                if !size.kind.is_int() {
+                    return Err("localloc requires an integer size".into());
+                }
                 let dst = self.push_slot(Kind::NI)?;
                 self.ext2(extops::LOCALLOC, dst, n, 0, 0);
             }
-            Ldfld => {
-                let Operand::Field(tok) = ins.operand else { return Err("bad ldfld operand".into()) };
+            Ldfld | Stfld => {
+                let Operand::Field(tok) = ins.operand else { return Err("bad instance field operand".into()) };
                 let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
-                if self.rt.ts.field(f).is_static() {
-                    return Ok(false);
+                if ins.opcode == Ldfld {
+                    self.load_field(f)?;
+                } else {
+                    let (_, v) = self.pop()?;
+                    let (e, base) = self.pop()?;
+                    self.store_field(f, e.kind, base, v)?;
                 }
-                let Some(t) = self.field_class(f)? else { return Ok(false) };
-                let (e, b) = self.pop()?;
-                let aux = self.field_aux_of(f, e.kind)?;
-                let w = self.reg(self.w)?;
-                self.ext2(extops::ADDR, w, b, 0, aux);
-                let dst = self.push_temp(t)?;
-                self.ext2(extops::COPY, dst, w, 0, t.0);
-            }
-            Stfld => {
-                let Operand::Field(tok) = ins.operand else { return Err("bad stfld operand".into()) };
-                let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
-                if self.rt.ts.field(f).is_static() {
-                    return Ok(false);
-                }
-                let Some(t) = self.field_class(f)? else { return Ok(false) };
-                let (_ev, v) = self.pop()?;
-                let (eb, b) = self.pop()?;
-                let aux = self.field_aux_of(f, eb.kind)?;
-                let w = self.reg(self.w)?;
-                self.ext2(extops::ADDR, w, b, 0, aux);
-                self.ext2(extops::COPY, w, v, 0, t.0);
-                self.last_def = None;
             }
             Ldflda => {
                 let Operand::Field(tok) = ins.operand else { return Err("bad ldflda operand".into()) };
                 let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
-                if self.rt.ts.field(f).is_static() {
-                    return self.ldsflda(f).map(|_| true);
-                }
-                let (e, b) = self.pop()?;
-                let aux = self.field_aux_of(f, e.kind)?;
-                self.pin(e, b);
-                let dst = self.push_slot(Kind::Ptr)?;
-                self.ext2(extops::ADDR, dst, b, 0, aux);
+                self.field_address(f)?;
             }
             Ldsflda => {
                 let Operand::Field(tok) = ins.operand else { return Err("bad ldsflda operand".into()) };
@@ -679,41 +913,53 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             Ldelema => {
-                let Operand::Type(_) = ins.operand else { return Err("bad ldelema operand".into()) };
+                let Operand::Type(tok) = ins.operand else { return Err("bad ldelema operand".into()) };
+                let writable_reference = !self.body.insns[i].prefixes.readonly
+                    && matches!(self.class_of_token(tok, false)?, Cls::Scalar(Store::Ref));
                 let (_ei, ri) = self.pop()?;
                 let (ea, ra) = self.pop()?;
                 self.pin(ea, ra);
                 let dst = self.push_slot(Kind::Ptr)?;
-                self.ext2(extops::LDELEMA, dst, ra, ri, 0);
+                if writable_reference {
+                    // Bounds and null checks precede the covariance check. The
+                    // destination can overlap the original array register.
+                    let elem = self.type_operand(tok)?;
+                    let w = self.reg(self.w)?;
+                    self.ext2(extops::LDELEMA, w, ra, ri, 0);
+                    self.ext2(extops::ARRAY_REF, ra, 0, 0, elem.0);
+                    self.last_def = None;
+                    self.mov(dst, w);
+                } else {
+                    self.ext2(extops::LDELEMA, dst, ra, ri, 0);
+                }
             }
             Ldelem => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad ldelem operand".into()) };
                 let Cls::Struct(t) = self.class_of_token(tok, false)? else { return Ok(false) };
                 let (_ei, ri) = self.pop()?;
-                let (_ea, ra) = self.pop()?;
+                let array = self.pop()?;
                 let w = self.reg(self.w)?;
-                self.ext2(extops::LDELEMA, w, ra, ri, 0);
-                let dst = self.push_temp(t)?;
-                self.ext2(extops::COPY, dst, w, 0, t.0);
+                self.ext2(extops::LDELEMA, w, array.1, ri, 0);
+                self.copy_interior(t, array)?;
             }
             Stelem => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad stelem operand".into()) };
                 let Cls::Struct(t) = self.class_of_token(tok, false)? else { return Ok(false) };
                 let (_ev, rv) = self.pop()?;
                 let (_ei, ri) = self.pop()?;
-                let (_ea, ra) = self.pop()?;
+                let array = self.pop()?;
                 let w = self.reg(self.w)?;
-                self.ext2(extops::LDELEMA, w, ra, ri, 0);
+                self.ext2(extops::LDELEMA, w, array.1, ri, 0);
                 self.ext2(extops::COPY, w, rv, 0, t.0);
                 self.last_def = None;
+                self.release_popped(array);
             }
             Cpblk => self.block_copy()?,
             Initblk => self.block_init()?,
-            Ldtoken if self.is_create_span(_i)? => self.ldtoken_span(ins)?,
             Calli => {
                 let Operand::Sig(t) = ins.operand else { return Err("bad calli operand".into()) };
                 let a = self.rt.ts.universe.get(self.asm).clone();
-                let sig = a.standalone_sig(t)?;
+                let sig = crate::generics::subst_method_sig(&a.standalone_sig(t)?, &self.g.args);
                 self.calli(&sig)?
             }
             Mkrefany => {
@@ -744,43 +990,18 @@ impl Translator<'_> {
                 self.ext2(extops::REFANYVAL, dst, src, 0, ty.0);
             }
             Refanytype => {
-                let handle = self.rt.ts.known_type("System.RuntimeTypeHandle")?;
-                let (size, refs) = self.facts(handle)?;
-                if size != 8 || refs != [0] {
-                    return Err("unsupported RuntimeTypeHandle layout".into());
-                }
                 let (e, src) = self.pop()?;
                 if e.kind != Kind::Val {
                     return Err("refanytype requires a typed reference".into());
                 }
                 let tmp = self.reg(self.w)?;
                 self.ext2(extops::REFANYTYPE, tmp, src, 0, 0);
-                let dst = self.push_temp(handle)?;
-                self.ext2(extops::STIND, dst, tmp, 0, Store::Ref as u32);
+                self.push_handle("System.RuntimeTypeHandle", tmp)?;
             }
             Unbox => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox operand".into()) };
                 let t = self.type_operand(tok)?;
-                if !self.rt.ts.is_value_type(t) {
-                    return Err("unbox requires a value type".into());
-                }
-                self.rt.ts.ensure_layout(t)?;
-                let (e, b) = self.pop()?;
-                // Unlike unbox.any this returns an interior pointer, including
-                // for a primitive. Its source local may be reassigned before
-                // the last access through that pointer.
-                if self.pins_used >= super::pins::MAX_PINS && !self.transfers && self.filter.is_none() {
-                    // Long expressions can keep many unboxed pointers on the
-                    // stack. Do not recycle an earlier box's only owner.
-                    let off = self.alloc_mem(Store::Ref.size() as u32, &[0])?;
-                    let root = self.reg(self.w)?;
-                    self.ext2(extops::LEA, root, self.anchor, 0, off);
-                    self.ext2(extops::STIND, root, b, 0, Store::Ref as u32);
-                } else {
-                    self.pin(Ent::new(e.kind, Loc::Slot), b);
-                }
-                let dst = self.push_slot(Kind::Ptr)?;
-                self.ext2(extops::UNBOXV, dst, b, 0, t.0);
+                self.unbox_address(t)?;
             }
             Box => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad box operand".into()) };
@@ -793,17 +1014,18 @@ impl Translator<'_> {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox.any operand".into()) };
                 let Cls::Struct(t) = self.class_of_token(tok, true)? else { return Ok(false) };
                 let (_e, b) = self.pop()?;
-                let w = self.reg(self.w)?;
-                self.ext2(extops::UNBOXV, w, b, 0, t.0);
-                let dst = self.push_temp(t)?;
-                self.ext2(extops::COPY, dst, w, 0, t.0);
+                self.unbox_copy(t, b, Kind::Val)?;
             }
             Newobj => {
                 let Operand::Method(t) = ins.operand else { return Err("bad newobj operand".into()) };
                 return self.newobj_struct(t);
             }
 
-            _ => return Ok(false),
+            op => match indirect_access(op) {
+                Some((st, true)) => self.stind(st)?,
+                Some((st, false)) => self.ldind(st)?,
+                None => return Ok(false),
+            },
         }
         Ok(true)
     }
@@ -820,7 +1042,8 @@ impl Translator<'_> {
         }
         if let Some(m) = m {
             self.rt.ts.ensure_dispatch(ct)?;
-            if self.rt.ts.method(m).vslot.get().is_some() {
+            // A closed generic virtual method can get its slot from the declaration.
+            if self.rt.ts.method(m).is_virtual() {
                 let target = self.rt.ts.virtual_target(ct, m)?;
                 if self.rt.ts.method(target).owner == ct {
                     return Ok(Some(target));
@@ -838,70 +1061,62 @@ impl Translator<'_> {
         Ok(None)
     }
 
-    /// `ldtoken field; call RuntimeHelpers.CreateSpan<T>`: the span over a field's static data.
-    fn is_create_span(&mut self, i: usize) -> Result<bool> {
-        let Some(next) = self.body.insns.get(i + 1).map(|f| f.instruction.clone()) else { return Ok(false) };
-        let (Operand::Tok(tok), OpCode::Call, Operand::Method(m)) = (self.body.insns[i].instruction.operand.clone(), next.opcode, next.operand) else {
+    /// Only fuse the exact RuntimeHelpers calls. Invalid spans must throw
+    /// when the call executes, so leave those on the ordinary handle path.
+    pub(super) fn field_initializer(&mut self, f: FieldId, method: Token) -> Result<bool> {
+        let Ok(CallTarget::Method(callee)) = self.rt.ts.resolve_callee_in(self.asm, method, &self.g.args) else {
             return Ok(false);
         };
-        if tok.table() != Some(cildec::TableId::Field) {
+        let core = self.rt.ts.corelib_asm()?;
+        let md = self.rt.ts.method(callee);
+        if md.asm != core || self.rt.ts.ty(md.owner).name.as_ref() != "System.Runtime.CompilerServices.RuntimeHelpers" {
             return Ok(false);
         }
-        match self.rt.ts.resolve_callee_in(self.asm, m, &self.g.args)? {
-            CallTarget::Method(m) => Ok(self.rt.ts.method(m).name == "CreateSpan"),
-            _ => Ok(false),
+        if md.name == "InitializeArray" {
+            let (_, r) = self.pop()?;
+            self.ext2(extops::INITARR, r, 0, 0, f.0);
+            return Ok(true);
         }
+        if md.name != "CreateSpan" || cfg!(target_endian = "big") {
+            return Ok(false);
+        }
+        let ret = md.sig().ret.clone();
+        let span_ty = self.sig_type(core, &ret)?;
+        let Some(&elem) = self.rt.ts.ty(span_ty).generic_args.first() else { return Ok(false) };
+        let Some((data, len)) = self.rt.ts.span_data(f, elem) else { return Ok(false) };
+        let fields = self.span_fields(span_ty)?;
+        let w = self.reg(self.w)?;
+        let addr = data.as_ptr() as usize;
+        self.load_const(w, Const::Data { field: f, len: data.len(), addr }, Value::Ptr(addr));
+        self.push_span(span_ty, fields, len)?;
+        Ok(true)
     }
 
-    fn ldtoken_span(&mut self, ins: &Instruction) -> Result<()> {
-        let Operand::Tok(tok) = ins.operand else { return Err("bad ldtoken operand".into()) };
-        let Operand::Method(m) = self.body.insns[self.cur_insn + 1].instruction.operand.clone() else { return Err("bad CreateSpan call".into()) };
-        let CallTarget::Method(callee) = self.rt.ts.resolve_callee_in(self.asm, m, &self.g.args)? else { return Err("bad CreateSpan call".into()) };
-        let (msig, masm) = {
-            let md = self.rt.ts.method(callee);
-            (md.sig().clone(), md.asm)
-        };
-        let span_ty = self.sig_type(masm, &msig.ret)?;
-        let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
-        let (fasm, frid, fty) = {
-            let fd = self.rt.ts.field(f);
-            (fd.asm, fd.rid, fd.ty.clone())
-        };
-        let data_ty = self.sig_type(fasm, &fty)?;
-        let bytes = self.facts(data_ty)?.0 as usize;
-        let data = self.rt.ts.universe.get(fasm).field_data(frid, bytes).ok_or("the span data field has no initial data")?;
-        let elem = self.rt.ts.ty(span_ty).generic_args.first().copied().ok_or("CreateSpan result is not a span")?;
-        let esize = match self.class_of(elem)? {
-            Cls::Struct(t) => self.rt.ts.ty(t).obj.size.get() as usize,
-            Cls::Scalar(st) => st.size(),
-        };
-        let len = (bytes / esize.max(1)) as i32;
-        let (ref_off, len_off) = {
-            self.rt.ts.ensure_layout(span_ty)?;
-            let fields = self.rt.ts.ty(span_ty).fields.clone();
-            let mut offs = (None, None);
-            for fid in fields {
-                let fd = self.rt.ts.field(fid);
-                match &*fd.name {
-                    "_reference" => offs.0 = Some(fd.offset),
-                    "_length" => offs.1 = Some(fd.offset),
-                    _ => {}
-                }
+    pub(super) fn span_fields(&mut self, span_ty: TypeId) -> Result<(u32, u32)> {
+        self.rt.ts.ensure_layout(span_ty)?;
+        let mut offs = (None, None);
+        for &fid in &self.rt.ts.ty(span_ty).fields {
+            let fd = self.rt.ts.field(fid);
+            match &*fd.name {
+                "_reference" => offs.0 = Some(fd.offset),
+                "_length" => offs.1 = Some(fd.offset),
+                _ => {}
             }
-            (offs.0.ok_or("span without _reference")?, offs.1.ok_or("span without _length")?)
-        };
+        }
+        Ok((offs.0.ok_or("span without _reference")?, offs.1.ok_or("span without _length")?))
+    }
+
+    /// Construct a normal Span or ReadOnlySpan over the data pointer in W.
+    pub(super) fn push_span(&mut self, span_ty: TypeId, (ref_off, len_off): (u32, u32), len: i32) -> Result<()> {
         let dst = self.push_temp(span_ty)?;
         let (w, w2) = (self.reg(self.w)?, self.reg(self.w + 1)?);
         self.max_window = self.max_window.max(2);
-        let addr = data.as_ptr() as usize;
-        self.load_const(w, Const::Data { field: f, len: bytes, addr }, Value::Ptr(addr));
         self.ext2(extops::ADDR, w2, dst, 0, field_aux(ref_off, Store::NInt, true).ok_or("offset")?);
         self.ext2(extops::STIND, w2, w, 0, Store::Ptr as u32);
         self.load_number(w, Value::i4(len));
         self.ext2(extops::ADDR, w2, dst, 0, field_aux(len_off, Store::NInt, true).ok_or("offset")?);
         self.ext2(extops::STIND, w2, w, 0, Store::I4 as u32);
         self.last_def = None;
-        self.skip = 1;
         Ok(())
     }
 
@@ -917,6 +1132,9 @@ impl Translator<'_> {
         if kind_of(self.rt, fasm, &ty)? != Kind::Val {
             return Ok(None);
         }
+        if self.depends_on_shared(owner) {
+            return Err(format!("static address in a shared instantiation: {}", super::generic::NEEDS_EXACT));
+        }
         let t = self.sig_type(fasm, &ty)?;
         match self.class_of(t)? {
             Cls::Struct(t) => Ok(Some(t)),
@@ -925,22 +1143,15 @@ impl Translator<'_> {
     }
 
     fn ldsflda(&mut self, f: FieldId) -> Result<()> {
-        let (fasm, frid, ty) = {
-            let fd = self.rt.ts.field(f);
-            (fd.asm, fd.rid, fd.ty.clone())
-        };
-        let len = if kind_of(self.rt, fasm, &ty)? == Kind::Val {
-            let t = self.sig_type(fasm, &ty)?;
-            self.facts(t)?.0 as usize
-        } else {
-            0
-        };
-        let data = self.rt.ts.universe.get(fasm).field_data(frid, len);
+        if self.depends_on_shared(self.rt.ts.field(f).owner) {
+            return Err(format!("static address in a shared instantiation: {}", super::generic::NEEDS_EXACT));
+        }
+        let data = self.rt.ts.rva_data(f)?;
         let dst = self.push_slot(Kind::Ptr)?;
         match data {
             Some(d) => {
                 let addr = d.as_ptr() as usize;
-                self.load_const(dst, Const::Data { field: f, len, addr }, Value::Ptr(addr));
+                self.load_const(dst, Const::Data { field: f, len: d.len(), addr }, Value::Ptr(addr));
             }
             None => self.ext2(extops::LDSFLDA, dst, 0, 0, f.0),
         }
@@ -948,35 +1159,64 @@ impl Translator<'_> {
     }
 
     fn calli(&mut self, sig: &MethodSignature) -> Result<()> {
+        if !sig.vararg_params.is_empty() || (sig.vararg && sig.unmanaged) {
+            return Err("indirect calls with optional varargs are not supported".into());
+        }
         let n = sig.arg_count();
         let (_f, rf) = self.pop()?;
-        let t = self.slot(self.stack.len() + n + 1)?;
         let site = if sig.unmanaged {
-            let resolved = crate::generics::subst_method_sig(sig, &self.g.args);
-            crate::pinvoke::register_calli(self.rt, self.asm, resolved) + 1
+            #[cfg(feature = "interop")]
+            {
+                crate::pinvoke::register_calli(self.rt, self.asm, sig.clone()) + 1
+            }
+            #[cfg(not(feature = "interop"))]
+            {
+                crate::pinvoke::DISABLED_SITE
+            }
         } else {
             0
         };
-        self.ext2(extops::FNPTR, t, rf, 0, site);
         let ret = if sig.returns_value() { Some(kind_of(self.rt, self.asm, &sig.ret)?) } else { None };
+        let explicit = self.body.insns[self.cur_insn].prefixes.tail && !sig.unmanaged;
+        let actuals = if explicit { self.stack.clone() } else { Vec::new() };
         let mut args = Vec::with_capacity(n);
+        let mut params = sig.params.iter().rev();
         for _ in 0..n {
-            args.push(self.pop()?.1);
+            if let Some(ty) = params.next() {
+                self.normalize_numeric_argument(self.asm, ty)?;
+            }
+            args.push(self.pop()?);
         }
         args.reverse();
         self.max_window = self.max_window.max(n + 1);
         let w = self.reg(self.w)?;
-        self.b.abc(Op::Move, w, t, 0);
-        for (j, r) in args.iter().enumerate() {
+        // ldvirtftn can resolve an interface method to a value-type body.
+        // Keep the original box alive and only rewrite this call's receiver.
+        let boxed = (sig.has_this && !sig.unmanaged && args[0].0.kind == Kind::Ref).then(|| args[0].1);
+        let receiver = if boxed.is_some() { self.reg(self.w + 1)? } else { 0 };
+        let tail = if explicit { self.tail_arguments(self.asm, sig, ret, &actuals, None)? } else { None };
+        let roots = if let Some(plan) = &tail {
+            self.tail_roots(plan, n, boxed)?
+        } else {
+            if let Some(src) = boxed {
+                self.pin_owner(Kind::Ref, src);
+            }
+            super::objects::TailRoots::None
+        };
+        for (j, (_, r)) in args.iter().enumerate() {
             let dst = self.reg(self.w + 1 + j)?;
             self.b.abc(Op::Move, dst, *r, 0);
+        }
+        self.ext2(extops::FNPTR, w, rf, receiver, site);
+        if let Some(plan) = tail {
+            return self.tail_window(w, n, &plan.copies, roots);
         }
         self.b.abc(Op::Call, w, (n + 1) as u8, ret.is_some() as u8 + 1);
         self.last_def = None;
         self.adopt_pins(self.asm, sig, None);
         match ret {
             Some(Kind::Val) => {
-                let rt = self.struct_of_sig(&sig.ret.clone())?;
+                let rt = self.struct_of_sig(&sig.ret)?;
                 self.take_result(rt)?;
             }
             Some(k) => {
@@ -988,11 +1228,72 @@ impl Translator<'_> {
         Ok(())
     }
 
+    /// Snapshot arguments before reusing evaluation slots. A fresh zeroed
+    /// value is both the receiver of the constructor and the expression result.
+    fn stage_constructor(&mut self, owner: TypeId, n: usize) -> Result<(u8, bool)> {
+        let mut args = Vec::with_capacity(n);
+        for _ in 0..n {
+            args.push(self.pop()?);
+        }
+        args.reverse();
+        self.max_window = self.max_window.max(n + 2);
+        let this = self.reg(self.w + 1)?;
+        let mut has_references = false;
+        for (j, arg) in args.into_iter().enumerate() {
+            let slot = self.reg(self.w + 2 + j)?;
+            self.b.abc(Op::Move, slot, arg.1, 0);
+            has_references |= arg.0.kind == Kind::Ref;
+            // The first slot is overwritten by push_temp. The call window
+            // now owns its own counts through the constructor and callbacks.
+            if j != 0 {
+                self.release_popped(arg);
+            }
+        }
+        let dst = self.push_temp(owner)?;
+        self.ext2(extops::ZERO, dst, 0, 0, owner.0);
+        self.b.abc(Op::Move, this, dst, 0);
+        Ok((this, has_references))
+    }
+
+    /// An actual call consumes its argument window. An inlined constructor
+    /// leaves those copies in the caller's frame, above the next callee.
+    fn finish_inline_constructor(&mut self, this: u8, n: usize, has_references: bool) {
+        if has_references {
+            self.b.abc(Op::LoadNil, this + 1, (n - 1) as u8, 0);
+        }
+    }
+
+    pub(super) fn new_record(&mut self, ctor: &record::Constructor) -> Result<()> {
+        let (this, has_references) = self.stage_constructor(ctor.owner, ctor.parameters)?;
+        for store in &ctor.stores {
+            let value = self.reg(self.w + 2 + store.argument)?;
+            let base = if store.offset == 0 {
+                this
+            } else {
+                // The receiver and all original arguments are above W.
+                let part = self.reg(self.w)?;
+                self.ext2(extops::LEA, part, this, 0, store.offset);
+                part
+            };
+            self.store_field(store.field, Kind::Ptr, base, value)?;
+        }
+        self.finish_inline_constructor(this, ctor.parameters, has_references);
+        // The frame owns this payload, including every counted field.
+        // A dup or stloc copies the pointer, never the object's bytes.
+        self.stack.last_mut().expect("staged record").kind = Kind::Ptr;
+        self.last_def = None;
+        Ok(())
+    }
+
     /// `newobj` of a struct constructor: a zeroed temporary becomes `this` of the call and the
     /// result. `Ok(false)` for any other type (a class: P1-1).
     fn newobj_struct(&mut self, t: Token) -> Result<bool> {
         let target = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)?;
         let CallTarget::Method(m) = target else { return Ok(false) };
+        self.construct_struct(m, Some(t))
+    }
+
+    pub(super) fn construct_struct(&mut self, m: MethodId, token: Option<Token>) -> Result<bool> {
         let (owner, sig) = {
             let md = self.rt.ts.method(m);
             (md.owner, md.sig().clone())
@@ -1001,23 +1302,10 @@ impl Translator<'_> {
             return Ok(false);
         }
         let n = sig.params.len();
-        let mut args = Vec::with_capacity(n);
-        for _ in 0..n {
-            args.push(self.pop()?.1);
-        }
-        args.reverse();
-        let func = self.rt.method_value(m);
-        let dynamic = self.dynamic_callee(m, t);
-        self.max_window = self.max_window.max(n + 2);
+        let (this, has_references) = self.stage_constructor(owner, n)?;
         let w = self.reg(self.w)?;
-        let this = self.reg(self.w + 1)?;
-        for (j, r) in args.iter().enumerate() {
-            let slot = self.reg(self.w + 2 + j)?;
-            self.b.abc(Op::Move, slot, *r, 0);
-        }
-        let dst = self.push_temp(owner)?;
-        self.ext2(extops::ZERO, dst, 0, 0, owner.0);
-        self.b.abc(Op::Move, this, dst, 0);
+        let func = self.rt.method_value(m);
+        let dynamic = token.and_then(|t| self.dynamic_callee(m, t));
         let end = self.w + n + 2;
         let ctor_args: Vec<_> = (this..end as u8).collect();
         if dynamic.is_some() || !self.inline_ctor(m, &func, &ctor_args, end) {
@@ -1026,6 +1314,8 @@ impl Translator<'_> {
                 None => self.load_const(w, Const::Method(m), func),
             }
             self.b.abc(Op::Call, w, (n + 2) as u8, 1);
+        } else {
+            self.finish_inline_constructor(this, n, has_references);
         }
         self.last_def = None;
         if let Some(p) = self.rt.ts.prim_of_type(owner) {

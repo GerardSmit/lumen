@@ -34,7 +34,7 @@ pub(super) fn set_has(i: &mut Interp, this: Value, args: &[Value]) -> Result<Val
     read(i, &this, args.first().unwrap_or(&Value::Undefined), SET_HAS).ok_or_else(|| super::incompatible(i))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::{Completion, Engine, bytecode::Tier};
 

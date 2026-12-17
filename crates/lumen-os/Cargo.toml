@@ -10,9 +10,33 @@ rust-version.workspace = true
 publish = false
 
 [features]
+default = [
+    "native", "native-heap", "embedded", "fonts", "http", "net", "channel", "ipc",
+    "spawn", "syslog", "uv", "vfs", "child", "consts", "fault", "ident",
+]
+# Loading executable pages, inspecting standalone image resources and finding
+# desktop fonts are independent. None is needed for ordinary file or thread APIs.
+jitmem = []
+native = ["jitmem", "lumen-common/sha2"]
+# C and task allocator ownership at foreign-function boundaries.
+native-heap = []
+embedded = ["lumen-common/executable"]
+fonts = []
+http = ["lumen-common/url"]
+net = []
+channel = []
+child = []
+consts = []
+fault = []
+ident = []
+ipc = []
+spawn = []
+syslog = []
+uv = []
+vfs = []
 
 [dependencies]
-lumen-common = { path = "../lumen-common", features = ["hash", "executable"] }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"] }
 web-time = "1"
 
 [target.'cfg(unix)'.dependencies]

@@ -13,6 +13,17 @@ fn argument(rt: &mut CilCtx, message: String) -> Value {
     crate::bind::throw(rt, "System.ArgumentException", &message)
 }
 
+/// NativeLibrary.TryLoad and TryGetExport return false and clear their output
+/// handles on failure. Only the throwing overloads should raise an exception.
+#[cfg(not(feature = "interop"))]
+fn unavailable_lookup(rt: &mut CilCtx, required: bool) -> R<isize> {
+    if required {
+        Err(crate::pinvoke::unsupported(rt))
+    } else {
+        Ok(0)
+    }
+}
+
 /// The type of a boxed struct or formatted class and the address of its fields.
 fn structure(rt: &mut CilCtx, v: &Value) -> R<(crate::types::TypeId, usize)> {
     let Some(t) = rt.type_of_value(v) else { return rt.null_ref() };
@@ -23,6 +34,65 @@ fn structure(rt: &mut CilCtx, v: &Value) -> R<(crate::types::TypeId, usize)> {
 #[lumen_bind::module(name = "interop")]
 pub mod interop {
     use super::*;
+
+    #[op(rename(cil = "QCall!NativeLibrary_LoadByName"))]
+    pub fn load_by_name(rt: &mut CilCtx, name: Addr, assembly: Addr, has_flags: i32, flags: u32, required: i32) -> Result<isize, Value> {
+        if name.0 == 0 {
+            return rt.null_ref();
+        }
+        #[cfg(feature = "interop")]
+        {
+            let caller = super::super::assembly::qcall_id(rt, assembly)?;
+            // SAFETY: the UTF-16 interop stub pins this terminated string until return.
+            let name = unsafe { super::super::win::wide_string(name.0) };
+            let search = if has_flags != 0 { flags } else { 0 };
+            crate::pinvoke::load_explicit(rt, &name, Some(caller), search, required != 0)
+        }
+        #[cfg(not(feature = "interop"))]
+        {
+            let _ = (assembly, has_flags, flags);
+            unavailable_lookup(rt, required != 0)
+        }
+    }
+
+    #[op(rename(cil = "override System.Runtime.InteropServices.NativeLibrary::LoadFromPath(string,bool)"))]
+    pub fn load_path(rt: &mut CilCtx, path: Value, required: bool) -> Result<isize, Value> {
+        let Some(_chars) = crate::objects::chars_of(&path) else { return rt.null_ref() };
+        #[cfg(feature = "interop")]
+        {
+            crate::pinvoke::load_explicit(rt, &String::from_utf16_lossy(_chars), None, 0, required)
+        }
+        #[cfg(not(feature = "interop"))]
+        {
+            unavailable_lookup(rt, required)
+        }
+    }
+
+    #[op(rename(cil = "override System.Runtime.InteropServices.NativeLibrary::GetSymbol(i,string,bool)"))]
+    pub fn get_symbol(rt: &mut CilCtx, handle: Addr, name: Value, required: bool) -> Result<isize, Value> {
+        let Some(_chars) = crate::objects::chars_of(&name) else { return rt.null_ref() };
+        #[cfg(feature = "interop")]
+        {
+            crate::pinvoke::symbol_explicit(rt, handle.0, &String::from_utf16_lossy(_chars), required)
+        }
+        #[cfg(not(feature = "interop"))]
+        {
+            let _ = handle;
+            unavailable_lookup(rt, required)
+        }
+    }
+
+    #[op(rename(cil = "override System.Runtime.InteropServices.NativeLibrary::FreeLib(i)"))]
+    pub fn free_library(rt: &mut CilCtx, handle: Addr) -> Result<(), Value> {
+        #[cfg(feature = "interop")]
+        {
+            crate::pinvoke::free_explicit(rt, handle.0)
+        }
+        #[cfg(not(feature = "interop"))]
+        {
+            if handle.0 == 0 { Ok(()) } else { Err(crate::pinvoke::unsupported(rt)) }
+        }
+    }
 
     #[op(rename(cil = "QCall!MarshalNative_SizeOfHelper"))]
     pub fn size_of_helper(rt: &mut CilCtx, t: Addr, throw_if_not_marshalable: i32) -> Result<i32, Value> {
@@ -58,11 +128,15 @@ pub mod interop {
         }
         let (t, body) = structure(rt, &structure_obj)?;
         let layout = layout_of(rt, t).map_err(|e| argument(rt, e))?;
+        // SAFETY: structure_obj roots this instance of the managed layout.
+        #[cfg(not(feature = "interop"))]
+        if unsafe { layout.has_callback(body, true) } {
+            return Err(crate::pinvoke::unsupported(rt));
+        }
         if delete_old {
             layout.destroy(ptr.0);
         }
-        let mut allocs = Vec::new();
-        layout.to_native(rt, body, ptr.0, &mut allocs)
+        layout.transfer_native(rt, body, ptr.0)
     }
 
     #[op(rename(cil = "override System.Runtime.InteropServices.Marshal::PtrToStructureHelper(i,object,bool)"))]
@@ -75,6 +149,11 @@ pub mod interop {
             return Ok(());
         }
         let layout = layout_of(rt, t).map_err(|e| argument(rt, e))?;
+        // SAFETY: PtrToStructure requires a readable instance of the native layout.
+        #[cfg(not(feature = "interop"))]
+        if unsafe { layout.has_callback(ptr.0, false) } {
+            return Err(crate::pinvoke::unsupported(rt));
+        }
         layout.to_managed(rt, ptr.0, body)
     }
 

@@ -51,12 +51,14 @@ pub(crate) struct ImageSnapshot {
     pub(crate) natural_width: u32,
     pub(crate) natural_height: u32,
     /// Exact committed dimensions precede the unsigned WebIDL projection.
+    #[cfg(any(test, feature = "image"))]
     pub(crate) natural_size: Option<(f64,f64)>,
 }
 
 /// The image source state exposed to canvas consumers. Pending or absent
 /// requests are unusable without being broken; a decoded current image stays
 /// usable while a replacement request is pending.
+#[cfg(any(test, feature = "image"))]
 pub(crate) enum CanvasImageState {
     Available(NodeBitmap),
     Unavailable,
@@ -735,7 +737,14 @@ impl ImageLoader {
             None => true,
         };
         let dimensions=self.request_natural_dimensions(node,request,scheme);
-        ImageSnapshot{complete,current_src:request.current.current_src.to_string(),natural_width:dimensions.map_or(0,|size|natural_dimension(size.0)),natural_height:dimensions.map_or(0,|size|natural_dimension(size.1)),natural_size:dimensions}
+        ImageSnapshot {
+            complete,
+            current_src: request.current.current_src.to_string(),
+            natural_width: dimensions.map_or(0, |size| natural_dimension(size.0)),
+            natural_height: dimensions.map_or(0, |size| natural_dimension(size.1)),
+            #[cfg(any(test, feature = "image"))]
+            natural_size: dimensions,
+        }
     }
 
     fn request_natural_dimensions(&self,node:NodeId,request:&Request,scheme:lumen_html::css::UsedColorScheme)->Option<(f64,f64)> {
@@ -786,6 +795,7 @@ impl ImageLoader {
         }
     }
 
+    #[cfg(any(test, feature = "image"))]
     pub(crate) fn canvas_image_state(&self, node: NodeId) -> CanvasImageState {
         let requests = self.requests.borrow();
         let Some(request) = requests.get(&node) else {
@@ -803,6 +813,7 @@ impl ImageLoader {
     }
 
     /// Whether the node's available image may be read back, without decoding it.
+    #[cfg(any(test, feature = "image"))]
     pub(crate) fn canvas_image_origin_clean(&self, node: NodeId) -> bool {
         self.requests.borrow().get(&node).is_some_and(|request|
             request.current.state == RequestState::Available
@@ -1350,6 +1361,7 @@ mod responsive_request_tests {
         assert_eq!(request.selected_density,Some(4.0));
         assert_eq!(request.current.density,1.0);
     }
+    #[cfg(feature = "bundled-fonts")]
     #[test]
     fn specification_first_discovered_auto_image_uses_fresh_frame_and_warm_epoch() {
         let document=lumen_html::html::parse("<!doctype html><body><img loading=lazy sizes=auto srcset='actual.png 400w' style='width:200px;height:100px;border:10px solid;padding:10px'></body>",32).unwrap();

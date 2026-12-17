@@ -64,8 +64,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::time::Instant;
 
-use lumen_vm::bytecode::{Builder, ExtCtx, ExtFlow, Op, Proto};
+use lumen_vm::bytecode::{Builder, ExtCtx, ExtFlow, Lang, Op, Proto};
 use lumen_vm::exec::{Coroutine, Resume, Suspend};
 
 use crate::heap::{alloc, payload, MethodFn, ObjData, NO_TYPE};
@@ -162,9 +163,51 @@ pub trait Tasks {
 
 pub type Work = Box<dyn FnOnce(&mut Runtime) -> R<()>>;
 
+/// Why a managed worker is parked. Handle arrays in IL may point into
+/// temporary stack memory, so a pending wait owns its handle numbers.
+#[derive(Clone, Default)]
+pub(crate) enum Ready {
+    #[default]
+    Now,
+    /// An extension retries its own instruction. A native guard has
+    /// already advanced the PC and needs its result or exception instead.
+    Class { ty: TypeId, call: bool },
+    Sleep(Option<Instant>),
+    Join { target: i64, deadline: Option<Instant> },
+    Handles(Rc<HandleWait>),
+}
+
+/// Shared between the scheduler and the signal operation. The first
+/// successful reservation owns the permit, even across a subsequent Reset.
+pub(crate) struct HandleWait {
+    pub(crate) ids: Box<[isize]>,
+    pub(crate) owner: usize,
+    pub(crate) thread: Option<i64>,
+    pub(crate) all: bool,
+    pub(crate) boolean: bool,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) reserved: std::cell::Cell<Option<u32>>,
+}
+
+impl Ready {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Now | Self::Class { .. } => None,
+            Self::Sleep(time) | Self::Join { deadline: time, .. } => *time,
+            Self::Handles(wait) => wait.deadline,
+        }
+    }
+}
+
+struct Queued {
+    thread: Option<i64>,
+    ready: Ready,
+    work: Work,
+}
+
 pub struct State {
     pub tasks: Rc<dyn Tasks>,
-    queue: VecDeque<Work>,
+    queue: VecDeque<Queued>,
     bodies: HashMap<MethodId, Value>,
     /// The kind of the await that is suspending (read by the driver right after the suspension).
     pending_kind: Option<Await>,
@@ -227,21 +270,67 @@ impl Runtime {
     }
 
     pub fn enqueue(&mut self, w: Work) {
-        self.asy.queue.push_back(w);
+        self.asy.queue.push_back(Queued { thread: None, ready: Ready::Now, work: w });
+    }
+
+    pub(crate) fn enqueue_thread(&mut self, id: i64, ready: Ready, work: Work) {
+        self.asy.queue.push_back(Queued { thread: Some(id), ready, work });
+    }
+
+    pub(crate) fn wake_thread(&mut self, id: i64) {
+        // Class initialization is not an interruptible managed wait.
+        // Leave the interrupt pending for the next Sleep/Join/Wait.
+        if let Some(item) = self.asy.queue.iter_mut().find(|q| q.thread == Some(id) && !matches!(q.ready, Ready::Class { .. })) {
+            item.ready = Ready::Now;
+        }
+    }
+
+    pub(crate) fn next_wakeup(&self) -> Option<Instant> {
+        self.asy.queue.iter().filter_map(|q| q.ready.deadline()).min()
+    }
+
+    /// Keep a single FIFO. A sleeping thread never blocks a subsequent
+    /// ready thread or a continuation.
+    fn pop_ready(&mut self, threads_only: bool) -> Option<Work> {
+        let i = self.asy.queue.iter().position(|q| {
+            (!threads_only || q.thread.is_some()) && q.ready.can_resume(self)
+        })?;
+        self.asy.queue.remove(i).map(|q| q.work)
+    }
+
+    /// An explicit collection is a cooperative scheduling point. Dispatch
+    /// one ready Thread.Start after the collector releases its borrows. Do
+    /// not implicitly drain finalizers, timers or arbitrary continuations.
+    pub(crate) fn yield_after_collection(&mut self) -> R<()> {
+        // The collection itself has completed. Keep unfinished static
+        // fields private to the activating thread until it publishes them.
+        if self.in_class_initializer() {
+            return self.poll_interrupt();
+        }
+        if self.park_managed_thread(Ready::Now) {
+            return Ok(());
+        }
+        let Some(work) = self.pop_ready(true) else { return Ok(()) };
+        work(self)?;
+        self.poll_interrupt()
     }
 
     pub fn queued(&self) -> usize {
         self.asy.queue.len()
     }
 
-    /// Run the next queued item. `None` when the queue is empty. An interrupt the item could not
+    /// Run a ready timer or the next queued item without sleeping.
+    /// `None` when no work is ready. An interrupt the item could not
     /// throw (a continuation has no caller) is thrown here.
     pub fn run_queue_item(&mut self) -> Option<R<()>> {
-        let w = self.asy.queue.pop_front()?;
-        Some(w(self).and_then(|()| self.poll_interrupt()))
+        let result = match self.run_due_timer() {
+            Some(r) => r,
+            None => (self.pop_ready(false)?)(self),
+        };
+        Some(result.and_then(|()| self.poll_interrupt()))
     }
 
-    /// Run queued items until `done` holds. An empty queue with `done` still false is a deadlock
+    /// Run queued items until `done` holds. An empty queue with no outstanding timer is a deadlock
     /// (nothing can ever make progress on one thread): `Ok(false)`.
     pub fn run_until(&mut self, mut done: impl FnMut(&mut Runtime) -> bool) -> R<bool> {
         loop {
@@ -250,6 +339,7 @@ impl Runtime {
             }
             match self.run_queue_item() {
                 Some(r) => r?,
+                None if self.wait_for_timer(None)? => continue,
                 None => return Ok(false),
             }
         }
@@ -258,8 +348,7 @@ impl Runtime {
     /// Run `f(args)` as a coroutine from the queue: a thread of managed code (`Thread.Start`).
     pub fn spawn(&mut self, f: Value, args: Vec<Value>) {
         self.enqueue(Box::new(move |rt| {
-            ensure_built(rt, &f)?;
-            let co = lumen_vm::bytecode::coroutine(rt, f, &args)?;
+            let co = coroutine(rt, f, &args)?;
             let op = Rc::new(AsyncOp { co: RefCell::new(co), task: RefCell::new(None), shape: None });
             match drive(rt, &op, Resume::Next(Value::Null)) {
                 Suspend::Throw(e) => Err(e),
@@ -278,7 +367,12 @@ struct AsyncOp {
 
 /// Run the coroutine of `op` to its next suspension or its end on its own thread.
 fn drive(rt: &mut Runtime, op: &Rc<AsyncOp>, signal: Resume<Value>) -> Suspend<Value> {
-    let mut co = op.co.borrow_mut();
+    drive_coroutine(rt, &mut op.co.borrow_mut(), signal)
+}
+
+/// The thread address identifies its live value-type blocks. The caller
+/// keeps the coroutine in a stable allocation while it can be resumed.
+pub(crate) fn drive_coroutine(rt: &mut Runtime, co: &mut Coroutine<VmThread>, signal: Resume<Value>) -> Suspend<Value> {
     let saved = rt.th;
     if let Some(t) = co.frame_mut() {
         rt.th = t as *mut VmThread;
@@ -323,25 +417,32 @@ fn resume(rt: &mut Runtime, op: &Rc<AsyncOp>, signal: Resume<Value>) -> R<()> {
 }
 
 /// Translate a method value that has not run yet: a coroutine starts on a built closure.
-fn ensure_built(rt: &mut Runtime, f: &Value) -> R<()> {
-    if let Value::Func(g) = f {
+fn ensure_built(rt: &mut Runtime, f: Value) -> R<Value> {
+    if let Value::Func(g) = &f {
         if let ObjData::Method(m) = unsafe { payload(g).data() } {
             if m.closure().is_none() {
                 let th = rt.th;
                 // SAFETY: `th` is the thread the caller runs on; the translation nests on it.
                 let c = rt.build_closure(unsafe { &mut *th }, m.method, m.body)?;
+                if rt.method_initializer(m.method).is_some() {
+                    return Ok(rt.new_closure(c));
+                }
                 m.set_closure(c);
             }
         }
     }
-    Ok(())
+    Ok(f)
+}
+
+pub(crate) fn coroutine(rt: &mut Runtime, f: Value, args: &[Value]) -> R<Coroutine<VmThread>> {
+    let f = ensure_built(rt, f)?;
+    lumen_vm::bytecode::coroutine(rt, f, args)
 }
 
 /// Start `body(args)` as an async method returning a `shape` task (the work of a call from sync
 /// code into an async method): run it inline up to its first wait.
 pub fn start(rt: &mut Runtime, body: Value, args: &[Value], shape: Shape) -> R<Value> {
-    ensure_built(rt, &body)?;
-    let co = lumen_vm::bytecode::coroutine(rt, body, args)?;
+    let co = coroutine(rt, body, args)?;
     let op = Rc::new(AsyncOp { co: RefCell::new(co), task: RefCell::new(None), shape: Some(shape.clone()) });
     let tasks = rt.asy.tasks.clone();
     match drive(rt, &op, Resume::Next(Value::Null)) {

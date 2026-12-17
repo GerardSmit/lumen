@@ -1,5 +1,4 @@
 //! `debugger;` on the shared loop stops in the attached debugger, with the frame's locals.
-#![cfg(feature = "compiler")]
 
 use std::cell::RefCell;
 use std::rc::Rc;

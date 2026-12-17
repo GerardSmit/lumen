@@ -4,12 +4,16 @@
 mod compact;
 mod fold;
 mod inline;
+mod operands;
 mod promote;
+#[cfg(feature = "jit")]
 mod splice;
 pub use fold::{Fold, FoldUses, Moved};
 pub use inline::LeafOp;
 pub use promote::{FrameField, FrameLayout, FrameSlot};
-pub use splice::{Inlined, Operand, Storage};
+pub use operands::{Operand, Storage};
+#[cfg(feature = "jit")]
+pub use splice::Inlined;
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -18,7 +22,8 @@ use std::rc::Rc;
 use super::insn::{self, decode, Insn, Insns, D_MAX, D_MIN, E_MAX, E_MIN};
 use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
 use super::debug::{Code, DebugInfo, LocalVar, UpvalName};
-use super::{Callee, Lang};
+use super::Lang;
+#[cfg(feature = "jit")]
 use super::jit::ProtoJit;
 use crate::exec::tier::TierCounters;
 use crate::exec::IcPages;
@@ -29,6 +34,36 @@ pub const IC_WAYS: usize = 4;
 
 /// The most registers a frame can have ([`Proto::max_stack`]).
 pub const MAX_REGS: usize = u16::MAX as usize;
+
+impl<L: Lang> Proto<L> {
+    /// Ask for native code at the prototype's next entry, compiled synchronously. No effect
+    /// while the JIT is off for the language.
+    pub fn request_native(&self) {
+        self.native_hint.set(true);
+        #[cfg(feature = "jit")]
+        if self.tier.fstate.get() == crate::exec::tier::FS_COLD {
+            self.tier.fstate.set(crate::exec::tier::FS_PENDING);
+        }
+    }
+
+    /// Whether [`Proto::request_native`] asked for native code.
+    pub fn native_requested(&self) -> bool {
+        self.native_hint.get()
+    }
+
+    /// Guard the parameters' tags at the pc-0 entry of native code compiled from now on:
+    /// parameter `i` needs a tag whose bit is set in `masks[i]` (missing or 0: any).
+    pub fn set_param_guards(&self, masks: impl Into<Box<[u64]>>) {
+        let masks = masks.into();
+        let n = self.nparams as usize;
+        *self.guards.borrow_mut() = if masks.len() > n { masks[..n].into() } else { masks };
+    }
+
+    /// The masks [`Proto::set_param_guards`] set.
+    pub fn param_guards(&self) -> Box<[u64]> {
+        self.guards.borrow().clone()
+    }
+}
 
 /// A compiled function: immutable once built (the IC cells and tier counters are interior
 /// state). Built only by [`Builder::finish`], which verifies every operand the dispatch loop
@@ -46,7 +81,11 @@ pub struct Proto<L: Lang> {
     pub tier: TierCounters,
     /// Optional interpreter specialization, independent of native code.
     pub(super) numeric: std::cell::OnceCell<Option<Rc<super::numeric_leaf::Plan>>>,
+    /// Serialized with the bytecode even when the host only interprets it.
+    pub(super) native_hint: Cell<bool>,
+    guards: RefCell<Box<[u64]>>,
     /// Native code and its tier bookkeeping (see [`jit`](super::jit)).
+    #[cfg(feature = "jit")]
     pub jit: ProtoJit,
     pub nparams: u8,
     pub vararg: bool,
@@ -67,7 +106,9 @@ pub struct Proto<L: Lang> {
     /// One bit per word: an instruction starts there.
     starts: Box<[u64]>,
     /// The functions whose code runs in this prototype's frame.
+    #[cfg(feature = "jit")]
     pub inlined: Option<Box<Inlined>>,
+    #[cfg(feature = "jit")]
     pub(super) splice: splice::Splice<L>,
 }
 
@@ -473,9 +514,15 @@ impl<L: Lang> Builder<L> {
         let (max_stack, starts) = verify::<L>(&code, consts.len(), &protos, nupvals, ics, vararg, reserve, ext_regs)?;
         let proto = Proto {
             debug: DebugInfo::new(locals, upval_names),
+            #[cfg(feature = "jit")]
             jit: ProtoJit::new(code.len()),
+            native_hint: Cell::new(false),
+            guards: RefCell::default(),
             numeric: Default::default(),
+            #[cfg(feature = "llvm")]
             tier: super::jit::llvm::initial_tier(code.len(), nparams, &name),
+            #[cfg(not(feature = "llvm"))]
+            tier: TierCounters::default(),
             code: Code::new(code),
             consts: consts.into(),
             protos: protos.into(),
@@ -492,7 +539,9 @@ impl<L: Lang> Builder<L> {
             ctx_key: 0,
             variants: RefCell::new(Vec::new()),
             starts,
+            #[cfg(feature = "jit")]
             inlined: None,
+            #[cfg(feature = "jit")]
             splice: splice::Splice::default(),
         };
         #[cfg(not(target_family = "wasm"))]
@@ -699,6 +748,9 @@ fn verify<L: Lang>(
             }
             Op::TailCall => {
                 reg(a);
+                if c != 0 {
+                    reg(c - 1);
+                }
                 if b > 0 {
                     reg(a + b - 1);
                 }
@@ -811,6 +863,7 @@ impl<L: Lang> Proto<L> {
         )?;
         Ok(Proto {
             debug: DebugInfo::default(),
+            #[cfg(feature = "jit")]
             jit: ProtoJit::new(code.len()),
             code: Code::new(code),
             consts: self.consts.clone(),
@@ -818,6 +871,8 @@ impl<L: Lang> Proto<L> {
             lines: lines.into(),
             ics: IcPages::new(self.ic_count as usize * IC_WAYS),
             ic_count: self.ic_count,
+            native_hint: Cell::new(false),
+            guards: RefCell::default(),
             numeric: Default::default(),
             tier: TierCounters::default(),
             nparams: self.nparams,
@@ -830,7 +885,9 @@ impl<L: Lang> Proto<L> {
             ctx_key: self.ctx_key,
             variants: RefCell::new(Vec::new()),
             starts,
+            #[cfg(feature = "jit")]
             inlined: None,
+            #[cfg(feature = "jit")]
             splice: splice::Splice::default(),
         })
     }
@@ -865,6 +922,12 @@ impl<L: Lang> Proto<L> {
         let mut p = self.with_code(self.code.to_vec(), lines, data)?;
         p.consts = consts.into();
         p.ctx_key = key;
+        // A variant has its own tier state, but it starts with the same
+        // declared signature and compilation request as the base prototype.
+        p.set_param_guards(self.param_guards());
+        if self.native_requested() {
+            p.request_native();
+        }
         Ok(p)
     }
 

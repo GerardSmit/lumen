@@ -21,7 +21,8 @@
 //!   (`Runtime::fixed_static`); other initialized ones are read in place or by the leaf.
 //! - Class initialization, cache misses, allocation, type tests, boxing and delegates run
 //!   through the full helper.
-//! - Exception regions, `endfinally`, async suspension and the debugger's trap leave native code.
+//! - Small normal `endfinally` switches use an I4 guard and native branches.
+//!   Exception dispatch, large switches, async suspension and debugger traps leave native code.
 
 use lumen_vm::bytecode::jit::{CallSpec, EqSpec, ExtJit, ExtLeaf, I32Op, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{ArithOp, Callee, Closure, Insn, Lang, Proto};
@@ -30,151 +31,13 @@ use lumen_vm::heap::GcBox;
 use crate::extops::{self, conv, AOp, Cond};
 use crate::generics::{GLDSFLD, GLOOKUP, GSTSFLD, GVMTARGET};
 use crate::heap::Obj;
-use crate::metadata::{MethodSignature, SigType};
 use crate::runtime::Runtime;
-use crate::types::MethodId;
 use crate::value::{Value, T_BOOL, T_CELL, T_FUNC, T_I4, T_I8, T_NINT, T_NULL, T_OBJ, T_PTR, T_R4, T_R8, T_STR};
 
-/// How a trivial value of storage kind `st` is laid out, with the tag of its stack value.
-pub(crate) fn scalar_width(st: crate::types::Store) -> Option<(u8, lumen_vm::bytecode::jit::MemWidth)> {
-    use crate::types::Store;
-    use lumen_vm::bytecode::jit::MemWidth;
-    Some(match st {
-        Store::I1 => (T_I4, MemWidth::I8),
-        Store::U1 => (T_I4, MemWidth::U8),
-        Store::I2 => (T_I4, MemWidth::I16),
-        Store::U2 => (T_I4, MemWidth::U16),
-        Store::I4 => (T_I4, MemWidth::Word),
-        Store::I8 => (T_I8, MemWidth::Wide),
-        Store::NInt => (T_NINT, MemWidth::Wide),
-        Store::Ptr => (T_PTR, MemWidth::Pointer),
-        Store::R4 => (T_R4, MemWidth::Word),
-        Store::R8 => (T_R8, MemWidth::Wide),
-        Store::Ref | Store::Struct => return None,
-    })
-}
-
-/// Describe operations with an exact scalar representation. The ordinary
-/// extension handles conversions, atomic operations, external bodies and GC.
-pub fn memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
-    use crate::heap::{EXTERNAL, REF_BIAS, SYNC_OFFSET};
-    use crate::types::Store;
-    use crate::value::{T_I4, T_NINT, T_PTR};
-    use lumen_vm::bytecode::jit::{ArrayLayout, ElementOp, MemoryBase, MemoryOp, MemWidth};
-    let pointer = |reg: usize| MemoryBase { reg: reg as u8, tag: T_PTR, integer: Some(T_NINT), offset: 0, header: None };
-    let (a, b) = (i.a(), i.b());
-    let bias = REF_BIAS as i32;
-    let array = |reg: usize| MemoryBase { reg: reg as u8, tag: T_OBJ, integer: None, offset: 0, header: Some((bias, SYNC_OFFSET as i32, 0)) };
-    let layout = ArrayLayout {
-        len: bias + 8,
-        data: bias + 16,
-        outside: (SYNC_OFFSET as i32, EXTERNAL),
-        size: (bias, std::mem::offset_of!(crate::types::MethodTable, flags) as i32),
-    };
-    let element = |arr: usize, index: usize, op| Some(MemoryOp::Element { array: array(arr), index: (index as u8, T_I4), layout, op });
-    match i.opcode() {
-        extops::LDLEN => {
-            let base = MemoryBase { offset: layout.len, ..array(b) };
-            return Some(MemoryOp::Load { base, dst: a as u8, tag: T_NINT, width: MemWidth::Length });
-        }
-        extops::ISTYPE => {
-            let id = std::mem::offset_of!(crate::types::MethodTable, type_id) as i32;
-            return Some(MemoryOp::Is { base: array(b), through: (bias, id), word: i.aux, dst: a as u8, tag: T_I4 });
-        }
-        extops::LDELEMA => return element(b, i.c(), ElementOp::Address { dst: a as u8, tag: T_PTR }),
-        extops::LDELEM => {
-            let st = Store::from_u8(i.aux as u8);
-            if st == Store::Ref {
-                return element(b, i.c(), ElementOp::LoadHandle { dst: a as u8, tag: T_OBJ, bias });
-            }
-            let (tag, width) = scalar_width(st)?;
-            return element(b, i.c(), ElementOp::Load { dst: a as u8, tag, width });
-        }
-        extops::STELEM => {
-            let (tag, width) = scalar_width(Store::from_u8(i.aux as u8))?;
-            return element(a, b, ElementOp::Store { src: i.c() as u8, tag, width });
-        }
-        _ => {}
-    }
-    let store = matches!(i.opcode(), extops::STIND | extops::STFLD);
-    let reg = if store { a } else { b };
-    let (base, st) = match i.opcode() {
-        extops::COPY | extops::TAKE | extops::ZERO
-            if (1..=128).contains(&i.c()) && i.c().is_multiple_of(4) && i.aux & (extops::BLOCK | extops::ELEMS) == 0 =>
-        {
-            return Some(MemoryOp::Copy {
-                dst: pointer(a),
-                src: (i.opcode() != extops::ZERO).then(|| pointer(b)),
-                bytes: i.c() as u8,
-            });
-        }
-        extops::LEA => {
-            let base = MemoryBase { offset: i.aux.try_into().ok()?, integer: None, ..pointer(b) };
-            return Some(MemoryOp::Address { base, dst: a as u8, tag: T_PTR, body: None });
-        }
-        extops::LDIND | extops::STIND
-            if i.aux & (extops::ATOMIC_XCHG | extops::ATOMIC_ADD | extops::ATOMIC_CAS) == 0 =>
-        {
-            (pointer(reg), Store::from_u8(i.aux as u8))
-        }
-        extops::LDFLD | extops::STFLD | extops::ADDR => {
-            let (off, st, from_ptr) = crate::objects::field_parts(i.aux);
-            let base = if from_ptr {
-                MemoryBase { offset: off as i32, ..pointer(reg) }
-            } else {
-                MemoryBase {
-                    reg: reg as u8,
-                    tag: T_OBJ,
-                    integer: None,
-                    offset: (REF_BIAS + off) as i32,
-                    header: Some((REF_BIAS as i32, SYNC_OFFSET as i32, EXTERNAL)),
-                }
-            };
-            if i.opcode() == extops::ADDR {
-                let body = (!from_ptr).then_some((std::mem::offset_of!(crate::types::MethodTable, data_off) as i32, REF_BIAS as i32));
-                return Some(MemoryOp::Address { base, dst: a as u8, tag: T_PTR, body });
-            }
-            (base, st)
-        }
-        _ => return None,
-    };
-    if st == Store::Ref && !store {
-        return Some(MemoryOp::LoadHandle { base, dst: a as u8, tag: T_OBJ, bias });
-    }
-    let (tag, width) = scalar_width(st)?;
-    Some(if store {
-        MemoryOp::Store { base, src: b as u8, tag, width }
-    } else {
-        MemoryOp::Load { base, dst: a as u8, tag, width }
-    })
-}
-
-/// `Lang::jit_plain`.
-pub fn plain(rt: &Runtime, i: &Insn) -> bool {
-    use crate::types::Store;
-    let store = match i.opcode() {
-        extops::ARITH | extops::CONV | extops::CMP | extops::LDLEN | extops::ISTYPE => return true,
-        extops::LEA | extops::ADDR | extops::LDELEMA => return true,
-        extops::FRAME => return i.aux & extops::FRAME_HEAP == 0,
-        extops::LDSFLD => return scalar_tag(&rt.ts.field(crate::types::FieldId(i.aux)).ty).is_some(),
-        extops::LDELEM | extops::LDIND => Store::from_u8(i.aux as u8),
-        extops::LDFLD => crate::objects::field_parts(i.aux).1,
-        // `R(A)` of the core's arithmetic and comparisons is a number.
-        _ => return i.op().is_some_and(|op| ArithOp::of(op).is_some() || lumen_vm::bytecode::CmpOp::of(op).is_some()),
-    };
-    !matches!(store, Store::Ref | Store::Struct)
-}
-
-/// The tag of the values of a primitive type.
-fn scalar_tag(t: &SigType) -> Option<u8> {
-    Some(match t {
-        SigType::Bool | SigType::Char | SigType::I1 | SigType::U1 | SigType::I2 | SigType::U2 | SigType::I4 | SigType::U4 => T_I4,
-        SigType::I8 | SigType::U8 => T_I8,
-        SigType::R4 => T_R4,
-        SigType::R8 => T_R8,
-        _ => return None,
-    })
-}
+use crate::translate::facts::scalar_tag;
+pub use crate::translate::facts::{aggressive, memory, param_guards, plain, prepare, reads};
+#[cfg(feature = "llvm")]
+pub(crate) use crate::translate::facts::llvm_guards;
 
 /// The static field of `LDSFLD` and `STSFLD`, once its type is initialized: the statics of a type
 /// are a table that never grows. A field whose address was taken lives in a cell.
@@ -303,6 +166,20 @@ pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
         extops::ARITH => {
             let op = AOp::from_u32(i.aux)?;
             let (x, y) = extops::kinds(i.aux);
+            if matches!(op, AOp::ToBits | AOp::FromBits) {
+                use lumen_vm::bytecode::op::RegType;
+                let from = match (op, x?) {
+                    (AOp::ToBits, T_R4) => RegType::F32,
+                    (AOp::ToBits, T_R8) => RegType::F64,
+                    (AOp::FromBits, T_I4) => RegType::I32,
+                    (AOp::FromBits, T_I8) => RegType::I64,
+                    _ => return None,
+                };
+                return Some(ScalarOp::Bitcast { from });
+            }
+            if op == AOp::IsNaN && matches!(x, Some(T_R4 | T_R8)) {
+                return Some(ScalarOp::IsNaN { double: x == Some(T_R8) });
+            }
             if op == AOp::Neg {
                 use lumen_vm::bytecode::op::RegType;
                 let ty = match x? {
@@ -313,6 +190,22 @@ pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
                     _ => return None,
                 };
                 return Some(ScalarOp::Neg { ty });
+            }
+            if x == Some(T_R8) && (y == Some(T_R8) || op.is_unary()) {
+                use lumen_vm::bytecode::F64Op;
+                let op = match op {
+                    AOp::Abs => F64Op::Abs,
+                    AOp::Min => F64Op::Min,
+                    AOp::Max => F64Op::Max,
+                    AOp::Math => match crate::arith::MATH.get(extops::math_fn(i.aux))?.name {
+                        "Sqrt" => F64Op::Sqrt,
+                        "Floor" => F64Op::Floor,
+                        "Ceiling" => F64Op::Ceil,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                return Some(ScalarOp::F64 { op });
             }
             if (x, y) == (Some(T_R4), Some(T_R4)) || (x == Some(T_R4) && matches!(op, AOp::Abs | AOp::Math)) {
                 let op = match op {
@@ -336,6 +229,9 @@ pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
             let (p, q) = (x.tag == T_PTR, y.tag == T_PTR);
             // An address moved by a distance is an address; all else is as wide as its operands.
             let to = match op {
+                // Shift counts are reduced modulo the width of the left
+                // operand. An int32 count must not narrow a 64-bit value.
+                AOp::Shl | AOp::Shr | AOp::ShrUn if !p && matches!(y.tag, T_I4 | T_NINT) => x.tag,
                 AOp::Add if p != q => T_PTR,
                 AOp::Sub if p && !q => T_PTR,
                 AOp::Sub if p == q => if p { T_NINT } else { wide(x.tag, y.tag)? },
@@ -366,6 +262,12 @@ pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
             }
             match flags {
                 conv::R4 if source == Some(T_R4) => Some(ScalarOp::F32 { op: F32Op::Copy }),
+                conv::R4 if source == Some(T_R8) => Some(ScalarOp::FloatConvert { to_double: false }),
+                // A stack join has no static input hint. The selected edge
+                // may already carry a double, which must keep its exact bits.
+                conv::R8 if source == Some(T_R4) || (source.is_none() && i.a() == i.b()) => {
+                    Some(ScalarOp::FloatConvert { to_double: true })
+                }
                 conv::I4 | conv::U4 if source == Some(T_R4) => Some(ScalarOp::F32ToI32 { unsigned: flags == conv::U4 }),
                 _ => None,
             }
@@ -477,12 +379,14 @@ pub fn lower(i: &Insn) -> ExtJit {
         },
         extops::CONV if i.aux & 0xffff == conv::R8 => ExtJit::ToNum { dst: a, src: b },
         extops::CONV => leaf,
-        GLDSFLD | GVMTARGET => call,
-        GLOOKUP | extops::LDSFLD => leaf,
+        GLDSFLD => call,
+        GVMTARGET if b == a.wrapping_add(1) => ExtJit::Call { writes: Some((a, 2)), branch: None },
+        GLOOKUP | extops::LDSTR | extops::LDSFLD => leaf,
         extops::STSFLD => store,
         GSTSFLD => effect,
         extops::NEWOBJ | extops::CASTCLASS | extops::ISINST | extops::NEWARR | extops::BOX | extops::UNBOX | extops::NEWMDARR => call,
         extops::LDFLD | extops::LDELEM | extops::LDLEN | extops::ISTYPE => leaf,
+        extops::ENDFINALLY if c != 0 => ExtJit::Pass { reg: a, tags: 1 << T_I4, writes: None },
         extops::NULLCHK => ExtJit::Pass { reg: a, tags: 1 << T_OBJ | 1 << T_STR | 1 << T_FUNC | 1 << T_CELL, writes: None },
         extops::STFLD | extops::STELEM => store,
         // `LDVIRT` rewrites the receiver in `R(A+1)` for a value-type target.
@@ -493,8 +397,10 @@ pub fn lower(i: &Insn) -> ExtJit {
         extops::FRAME if i.aux & extops::FRAME_HEAP == 0 => ExtJit::State { writes: one },
         extops::RETV => ExtJit::State { writes: one },
         extops::FRAME_END => ExtJit::State { writes: None },
-        extops::INITARR | extops::COPY | extops::ZERO | extops::TAKE | extops::XFER => effect,
-        extops::FRAME | extops::BOXV | extops::UNBOXV | extops::LDSFLDA | extops::LOCALLOC | extops::FNPTR => call,
+        extops::TAIL_PINS | extops::ARRAY_REF | extops::INITARR | extops::COPY | extops::ZERO | extops::TAKE | extops::XFER => effect,
+        extops::FNPTR if c != 0 && c == a.wrapping_add(1) => ExtJit::Call { writes: Some((a, 2)), branch: None },
+        extops::UNBOXV if c != 0 => effect,
+        extops::FRAME | extops::BOXV | extops::UNBOXV | extops::LDSFLDA | extops::LOCALLOC | extops::FNPTR | extops::PIN => call,
         extops::LEA | extops::LDIND | extops::ADDR | extops::LDELEMA => leaf,
         extops::STIND => store,
         extops::MKREFANY => effect,
@@ -504,87 +410,11 @@ pub fn lower(i: &Insn) -> ExtJit {
     }
 }
 
-/// `Lang::jit_ext_reads`: the registers extension op `i` reads, where they are known exactly.
-pub fn reads(i: &Insn) -> Option<[(u8, u8); 2]> {
-    let (a, b, c) = (i.a() as u8, i.b() as u8, i.c() as u8);
-    let one = |r: u8| [(r, 1), (r, 0)];
-    let two = |x: u8, y: u8| [(x, 1), (y, 1)];
-    let none = [(0, 0), (0, 0)];
-    let atomic = extops::ATOMIC_XCHG | extops::ATOMIC_ADD | extops::ATOMIC_CAS;
-    Some(match i.opcode() {
-        extops::CMP | extops::LDELEM | extops::LDELEMA | extops::NEWDELEGATE => two(b, c),
-        extops::ARITH => match AOp::from_u32(i.aux) {
-            Some(op) if op.is_unary() => one(b),
-            Some(_) => two(b, c),
-            None => return None,
-        },
-        extops::CONV
-        | extops::LDFLD
-        | extops::LDLEN
-        | extops::LDVIRT
-        | extops::CASTCLASS
-        | extops::ISINST
-        | extops::ISTYPE
-        | extops::NEWARR
-        | extops::BOX
-        | extops::UNBOX
-        | extops::LEA
-        | extops::ADDR
-        | extops::BOXV
-        | extops::UNBOXV
-        | extops::RETV
-        | extops::LOCALLOC
-        | extops::FNPTR
-        | extops::REFANYVAL
-        | extops::REFANYTYPE
-        | extops::LDVIRTFTN
-        | GVMTARGET => one(b),
-        extops::LDIND if i.aux & atomic == 0 => one(b),
-        extops::STFLD | extops::STIND | extops::TAKE | extops::MKREFANY => two(a, b),
-        extops::COPY if i.aux & (extops::BLOCK | extops::ELEMS) == 0 => two(a, b),
-        extops::ZERO if i.aux & extops::BLOCK == 0 => one(a),
-        extops::STELEM if c == b.wrapping_add(1) => [(a, 1), (b, 2)],
-        extops::NULLCHK | extops::STSFLD | extops::INITARR | extops::FRAME_END | GSTSFLD => one(a),
-        extops::XFER => [(a, b), (a, 0)],
-        extops::LDSFLD | extops::NEWOBJ | extops::FRAME | extops::LDSFLDA | extops::LDFTN | GLOOKUP | GLDSFLD => none,
-        _ => return None,
-    })
-}
-
-/// The parameter guards of a method (`Proto::set_param_guards`): `int64` and `float64`
-/// parameters, the ones native code keeps unboxed, hold their tags (so a compile before the
-/// first call, `jit::compile_now`, types them). Other parameters are not guarded: `int32` and
-/// `float32` stay boxed, and references, structs, enums, pointers and generic parameters have
-/// no single tag.
-pub fn param_guards(sig: &MethodSignature) -> Vec<u64> {
-    let this = sig.has_this.then_some(0u64);
-    this.into_iter()
-        .chain(sig.params.iter().map(|p| match p {
-            SigType::I8 | SigType::U8 => 1u64 << T_I8,
-            SigType::R8 => 1u64 << T_R8,
-            _ => 0,
-        }))
-        .collect()
-}
-
-/// LLVM can also remove repeated tag checks on 32-bit operands from the
-/// guarded entry. The direct scalar ABI uses the same declared types.
-pub(crate) fn llvm_guards(sig: &MethodSignature) -> Vec<u64> {
-    sig.has_this.then_some(0u64).into_iter()
-        .chain(sig.params.iter().map(|ty| scalar_tag(ty).map_or(0, |tag| 1u64 << tag)))
-        .collect()
-}
-
-/// Whether a method asks to skip tiering (`MethodImplOptions.AggressiveOptimization`): its
-/// prototype then gets native code at its first entry (`Proto::request_native`).
-pub fn aggressive(impl_flags: u16) -> bool {
-    impl_flags & 0x0200 != 0
-}
-
+#[cfg(feature = "llvm")]
 /// An application can itself ship libraries named System.* or Microsoft.*.
 /// Use the actual framework directory when available. This controls only
 /// eager LLVM compilation, never resolution of CoreLib calls.
-fn llvm_application(rt: &Runtime, asm: crate::metadata::AsmId) -> bool {
+pub(crate) fn llvm_application(rt: &Runtime, asm: crate::metadata::AsmId) -> bool {
     if !rt.ts.is_framework(asm) {
         return true;
     }
@@ -592,25 +422,4 @@ fn llvm_application(rt: &Runtime, asm: crate::metadata::AsmId) -> bool {
     let Some(dir) = universe.get(asm).path.as_deref().and_then(|p| p.parent()) else { return false };
     universe.assemblies().iter().find(|a| a.name == "System.Private.CoreLib")
         .and_then(|a| a.path.as_deref()?.parent()).is_some_and(|framework| framework != dir)
-}
-
-/// What the translated prototype of `method` tells the JIT beyond its code: the parameter
-/// guards its declared types give, and native code at the first entry for an
-/// `AggressiveOptimization` method. Async bodies keep the defaults.
-pub fn prepare(rt: &Runtime, method: MethodId, p: &Proto<Runtime>) {
-    if p.vararg || crate::async_rt::is_async(rt, method) {
-        return;
-    }
-    let md = rt.ts.method(method);
-    let guards = if lumen_vm::bytecode::jit::llvm::enabled() {
-        llvm_guards(md.sig())
-    } else {
-        param_guards(md.sig())
-    };
-    p.set_param_guards(guards);
-    if aggressive(md.impl_flags)
-        || (lumen_vm::bytecode::jit::llvm::on_demand() && llvm_application(rt, md.asm))
-    {
-        p.request_native();
-    }
 }

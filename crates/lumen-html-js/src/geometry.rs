@@ -4,7 +4,9 @@ use lumen_html::{paint::Rect, session::RenderSession, NodeId};
 mod value_types;
 mod utils;
 pub(crate) use utils::{convert_point, convert_quad, convert_rect, collapsed_range_rect, get_box_quads, range_client_rects, Subject};
-pub(crate) use value_types::{matrix_2d_init, matrix_native_value, matrix_native_instance, validate_mutable_matrix};
+#[cfg(feature = "image")]
+pub(crate) use value_types::matrix_2d_init;
+pub(crate) use value_types::{matrix_native_value, matrix_native_instance, validate_mutable_matrix};
 
 /// Resolve one visible element without allocating a result list or dedup table.
 pub(crate) fn element_from_point_in_tree(

@@ -65,6 +65,7 @@ pub fn descr(ic: &Cell<PyIc>) -> Obj {
     }
 }
 
+#[cfg(feature = "jit")]
 /// The version tag the site was filled with.
 #[inline(always)]
 pub fn tag(ic: &Cell<PyIc>) -> u64 {
@@ -142,6 +143,7 @@ pub fn fill_dict(it: &mut Interp, obj: &Value, name: &Obj, ic: &Cell<PyIc>, kind
         if d.cls.is_some() {
             return;
         }
+        #[cfg(feature = "jit")]
         super::jit_field::note_layout(o, &cls, &d);
         let Kind::Str(s) = &name.kind else { return };
         let dd = dd.borrow();

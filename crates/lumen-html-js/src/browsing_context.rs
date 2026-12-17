@@ -309,6 +309,7 @@ impl PreparedFrameResponse {
         // realm is actually discarded, so its unqualified owners and tasks
         // must retire along with document-qualified work.
         super::scheduling::cancel_tasks_for_realm(ctx,&realm);
+        #[cfg(feature = "timers")]
         if let Some(timers)=ctx.host_mut::<lumen_timers::Timers>() {timers.cancel_realm(&realm);}
         retired.push(realm);
         retired
@@ -1970,6 +1971,7 @@ impl BrowsingContext {
         // this navigable retires the entire realm, including owners registered
         // by parser preparation before document identity was available.
         super::scheduling::cancel_tasks_for_realm(ctx,&realm);
+        #[cfg(feature = "timers")]
         if let Some(timers) = ctx.host_mut::<lumen_timers::Timers>() { timers.cancel_realm(&realm); }
         if let Some(group) = self.group.upgrade() {
             group.unregister_active(&realm);
@@ -2168,6 +2170,7 @@ impl DomRealm {
         Ok(())
     }
 
+    #[cfg(feature = "image")]
     pub(crate) fn render_capture_pixel_budget(&self) -> OpResult<std::sync::Arc<lumen_common::limits::ByteBudget>> {
         let context = self.browsing_context()
             .ok_or_else(|| OpError::new("InvalidStateError", "Render capture document has no browsing context"))?;

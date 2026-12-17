@@ -1,0 +1,315 @@
+{
+  "ds": {
+    "rust": "armv5te-none-eabi",
+    "triple": "armv5te-unknown-none-eabi",
+    "cpu": "arm946e-s",
+    "features": "+soft-float",
+    "model": "UC_CPU_ARM_946",
+    "slab_bytes": 8192,
+    "float_abi": "soft",
+    "c_flags": [
+      "-fshort-enums"
+    ],
+    "emitter": "llvmlite",
+    "bridge": "direct",
+    "image": "lumen.nds",
+    "emulator": {
+      "kind": "desmume",
+      "frames": 900
+    }
+  },
+  "gba": {
+    "rust": "armv4t-none-eabi",
+    "triple": "armv4t-unknown-none-eabi",
+    "cpu": "arm7tdmi",
+    "features": "+soft-float",
+    "model": "UC_CPU_ARM_TI925T",
+    "slab_bytes": 8192,
+    "float_abi": "soft",
+    "c_flags": [
+      "-fshort-enums"
+    ],
+    "emitter": "llvmlite",
+    "bridge": "direct",
+    "image": "lumen.gba",
+    "emulator": {
+      "kind": "libretro",
+      "core": "mgba_libretro.so",
+      "frames": 1200
+    }
+  },
+  "md": {
+    "rust": "m68k-unknown-none-elf",
+    "triple": "m68k",
+    "cpu": "M68000",
+    "features": "",
+    "model": "UC_CPU_M68K_M68000",
+    "slab_bytes": 8192,
+    "float_abi": "soft",
+    "c_flags": [
+      "-fno-optimize-sibling-calls"
+    ],
+    "emitter": "llc-24",
+    "bridge": "sgdk",
+    "image": "lumen.bin",
+    "emulator": {
+      "kind": "libretro",
+      "core": "genesis_plus_gx_libretro.so",
+      "frames": 6000
+    },
+    "llc_flags": [
+      "-O2",
+      "-function-sections",
+      "-data-sections",
+      "-disable-tail-calls",
+      "-code-model=medium"
+    ]
+  },
+  "psx": {
+    "rust": "mipsel-sony-psx",
+    "triple": "mipsel-sony-psx",
+    "cpu": "mips1",
+    "features": "+soft-float,+noabicalls",
+    "model": null,
+    "slab_bytes": 8192,
+    "float_abi": "soft",
+    "c_flags": [
+      "-msoft-float",
+      "-mno-abicalls",
+      "-mno-gpopt"
+    ],
+    "emitter": "llvmlite",
+    "bridge": "direct",
+    "image": "lumen.exe",
+    "emulator": {
+      "kind": "libretro",
+      "core": "pcsx_rearmed_libretro.so",
+      "frames": 1800
+    },
+    "rust_spec": "mipsel-sony-psx.json"
+  },
+  "gc": {
+    "rust": "powerpc750-none-eabi",
+    "triple": "powerpc-unknown-none",
+    "cpu": "750",
+    "features": "",
+    "model": "UC_CPU_PPC32_750CXE_V3_1",
+    "slab_bytes": 32768,
+    "float_abi": "hard",
+    "c_flags": [],
+    "emitter": "llvmlite",
+    "bridge": "direct",
+    "image": "lumen.dol",
+    "emulator": {
+      "kind": "window",
+      "size": [
+        840,
+        640
+      ],
+      "command": [
+        "dolphin-emu",
+        "-u",
+        "{profile}/dolphin",
+        "-b",
+        "-v",
+        "OGL",
+        "-C",
+        "Dolphin.Interface.OnScreenDisplayMessages=False",
+        "-C",
+        "Dolphin.Analytics.Enabled=False",
+        "-C",
+        "Dolphin.Analytics.PermissionAsked=True",
+        "-C",
+        "Dolphin.DSP.Backend=No audio output",
+        "-C",
+        "Logger.Logs.OSREPORT=True",
+        "-C",
+        "Logger.Options.WriteToConsole=True",
+        "-e",
+        "{image}"
+      ]
+    },
+    "rust_spec": "powerpc750-none-eabi.json"
+  },
+  "wii": {
+    "rust": "powerpc750-none-eabi",
+    "triple": "powerpc-unknown-none",
+    "cpu": "750",
+    "features": "",
+    "model": "UC_CPU_PPC32_750CL_V2_0",
+    "slab_bytes": 32768,
+    "float_abi": "hard",
+    "c_flags": [],
+    "emitter": "llvmlite",
+    "bridge": "direct",
+    "image": "lumen.dol",
+    "emulator": {
+      "same_as": "gc"
+    },
+    "rust_spec": "powerpc750-none-eabi.json"
+  },
+  "wiiu": {
+    "rust": "powerpc750-none-eabi",
+    "triple": "powerpc-unknown-none",
+    "cpu": "750",
+    "features": "",
+    "model": "UC_CPU_PPC32_750CL_V2_0",
+    "slab_bytes": 32768,
+    "float_abi": "hard",
+    "c_flags": [],
+    "emitter": "llvmlite",
+    "bridge": "direct",
+    "image": "lumen.rpx",
+    "emulator": {
+      "kind": "window",
+      "logging": "cemu",
+      "size": [
+        960,
+        540
+      ],
+      "command": [
+        "Cemu",
+        "--verbose",
+        "-f",
+        "-g",
+        "{image}"
+      ],
+      "env": {
+        "GSETTINGS_BACKEND": "memory"
+      }
+    },
+    "game_features": "-crbits",
+    "rust_spec": "powerpc750-none-eabi.json"
+  },
+  "3ds": {
+    "rust": "armv6k-nintendo-3ds",
+    "triple": "armv6k-unknown-none-eabihf",
+    "cpu": "mpcore",
+    "features": "+vfp2",
+    "model": "UC_CPU_ARM_11MPCORE",
+    "slab_bytes": 32768,
+    "float_abi": "hard",
+    "c_flags": [
+      "-mfpu=vfpv2",
+      "-fshort-enums"
+    ],
+    "emitter": "llvmlite",
+    "bridge": "direct",
+    "image": "lumen.3dsx",
+    "emulator": {
+      "kind": "window",
+      "logging": "azahar",
+      "size": [
+        800,
+        960
+      ],
+      "command": [
+        "azahar",
+        "-f",
+        "{image}"
+      ]
+    }
+  },
+  "psp": {
+    "rust": "mipsel-sony-psp",
+    "triple": "mipsel-sony-psp",
+    "cpu": "mips2",
+    "features": "+single-float,+noabicalls",
+    "model": null,
+    "slab_bytes": 32768,
+    "float_abi": "single",
+    "c_flags": [
+      "-msingle-float",
+      "-mno-abicalls",
+      "-mno-gpopt"
+    ],
+    "emitter": "llvmlite",
+    "bridge": "eabi-o32",
+    "image": "EBOOT.PBP",
+    "emulator": {
+      "kind": "window",
+      "logging": "ppsspp",
+      "size": [
+        960,
+        544
+      ],
+      "command": [
+        "PPSSPPSDL",
+        "--fullscreen",
+        "--skip-logo",
+        "--cpu=interpreter",
+        "{image}"
+      ]
+    },
+    "rust_spec": "mipsel-sony-psp.json"
+  },
+  "vita": {
+    "rust": "armv7-sony-vita-newlibeabihf",
+    "triple": "armv7-unknown-none-eabihf",
+    "cpu": "cortex-a9",
+    "features": "+vfp3",
+    "model": "UC_CPU_ARM_CORTEX_A9",
+    "slab_bytes": 32768,
+    "float_abi": "hard",
+    "c_flags": [
+      "-mthumb",
+      "-mfpu=vfpv3",
+      "-fshort-enums"
+    ],
+    "emitter": "llvmlite",
+    "bridge": "direct",
+    "image": "lumen.vpk",
+    "emulator": {
+      "kind": "window",
+      "size": [
+        960,
+        544
+      ],
+      "command": [
+        "Vita3K",
+        "--frontend",
+        "sdl",
+        "--fullscreen",
+        "-B",
+        "OpenGL",
+        "{image}"
+      ]
+    }
+  },
+  "n64": {
+    "rust": "mips3-none-n32",
+    "triple": "mips64-unknown-none-gnuabin32",
+    "cpu": "mips3",
+    "features": "+mips3,-ptr64,+noabicalls,+soft-float",
+    "model": "UC_CPU_MIPS64_R4000",
+    "slab_bytes": 8192,
+    "float_abi": "soft",
+    "c_flags": [
+      "-mabi=n32",
+      "-msoft-float",
+      "-mno-abicalls",
+      "-mno-gpopt"
+    ],
+    "emitter": "llvmlite",
+    "bridge": "o64-n32",
+    "image": "lumen.z64",
+    "emulator": {
+      "kind": "window",
+      "size": [
+        640,
+        480
+      ],
+      "command": [
+        "ares",
+        "--fullscreen",
+        "--no-file-prompt",
+        "--setting",
+        "Audio/Driver=None",
+        "--system",
+        "Nintendo 64",
+        "{image}"
+      ]
+    },
+    "rust_spec": "mips3-none-n32.json"
+  }
+}

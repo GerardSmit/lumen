@@ -67,11 +67,14 @@ pub struct Ent {
     /// A box of this type that nothing has needed as an object yet: `loc` has the plain value,
     /// of this kind.
     pub boxed: Option<(TypeId, Kind)>,
+    /// Originating ldarg instruction for an unmodified argument. A tail
+    /// transfer can rely on it only within the same basic block.
+    pub incoming: Option<u32>,
 }
 
 impl Ent {
     pub fn new(kind: Kind, loc: Loc) -> Ent {
-        Ent { kind, loc, boxed: None }
+        Ent { kind, loc, boxed: None, incoming: None }
     }
 }
 

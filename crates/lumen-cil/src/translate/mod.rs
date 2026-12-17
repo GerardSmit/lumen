@@ -19,11 +19,16 @@
 //! A conditional branch backwards is a forward branch over a `JumpBack`, so every loop has the
 //! header the tier counters and the JIT's loop entries key on.
 
+mod accessor;
+mod boxed;
+pub(crate) mod record;
 mod dynamic;
 mod eh;
 mod generic;
+mod local_array;
 pub use generic::NEEDS_EXACT;
 mod stack;
+pub(crate) mod facts;
 mod promote;
 mod valuetypes;
 mod wide;
@@ -41,12 +46,15 @@ use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, IlBody, SigType};
 use crate::runtime::Runtime;
 use crate::types::CallTarget;
-use crate::types::{FieldId, MethodId, TypeId};
+use crate::types::{FieldId, MethodId, TokenHandle, TypeId};
 use crate::value::{Value, W};
 use stack::{promote, Ent, Kind, Loc};
 use valuetypes::Home;
 
 pub use stack::Kind as StackKind;
+#[cfg(feature = "llvm")]
+pub(crate) use accessor::accessor_candidate;
+pub(crate) use accessor::managed_error;
 
 /// Language data on every prototype.
 pub struct CilProto {
@@ -68,9 +76,8 @@ pub(crate) enum Const {
     Ptr(usize),
     R4(u32),
     R8(u64),
-    Str(Box<str>),
-    /// The `System.Type` object of a type.
-    Type(TypeId),
+    /// The managed descriptor stored in a runtime handle.
+    Handle(TokenHandle),
     /// The number of a type.
     TypeId(TypeId),
     Method(MethodId),
@@ -78,6 +85,7 @@ pub(crate) enum Const {
     Body(MethodId),
     Icall(Box<str>),
     /// The address of an `[UnmanagedCallersOnly]` method.
+    #[cfg(feature = "interop")]
     Entry(MethodId),
     /// The address of the initial data of a field, `len` bytes or more.
     Data { field: FieldId, len: usize, addr: usize },
@@ -109,6 +117,11 @@ pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecod
 /// Translate the IL of `method` for the generic context `args` (the canonical instantiation
 /// when code is shared, see `crate::generics`).
 pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+    // A monitor call must enter the managed Lock on this VM stack.
+    // Reconstruct that adapter instead of caching a raw object-header IL body.
+    if let Some(p) = rt.monitor_thunk(method)? {
+        return Ok(p);
+    }
     if !rt.image_wanted() || rt.debug.attached() {
         return translate_fresh(rt, method, &args, &mut Vec::new());
     }
@@ -125,13 +138,28 @@ pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Re
 fn translate_fresh(rt: &mut Runtime, method: MethodId, args: &GenericArgs, consts: &mut Vec<(u32, Const)>) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
     let (asm_id, rid, name) = method_source(rt, method);
     let asm = rt.ts.universe.get(asm_id).clone();
-    let body = Rc::new(IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?);
+    let (body, bindings) = match IlBody::decode(&asm, rid)? {
+        Some(body) => (body, Vec::new()),
+        None => accessor::generate(rt, method, args)?.ok_or_else(|| format!("{name} has no IL body"))?,
+    };
+    let body = Rc::new(body);
     let mut force_frame = false;
+    let mut far_branches = false;
     let mut pin_hint = 0usize;
+    let mut joins = HashMap::new();
     loop {
         let body = body.clone();
         let mut t = Translator::new(rt, method, asm_id, body, &name, args.clone(), None, force_frame, pin_hint)?;
-        match t.run() {
+        t.far_branches = far_branches;
+        t.joins = joins;
+        let result = t.run_bound(&bindings);
+        joins = std::mem::take(&mut t.joins);
+        match result {
+            Err(e) if e == ops::NEEDS_JOIN => continue,
+            Err(e) if e.contains(ops::NEEDS_FAR) && !far_branches => {
+                far_branches = true;
+                continue;
+            }
             Err(e) if e.contains(valuetypes::NEEDS_FRAME) && !force_frame => {
                 force_frame = true;
                 continue;
@@ -150,7 +178,11 @@ fn translate_fresh(rt: &mut Runtime, method: MethodId, args: &GenericArgs, const
             *consts = t.named_consts();
         }
         let p = t.finish(&name, filters)?;
-        crate::jit::prepare(rt, method, &p);
+        // Preserve the signature in recorded images even when this build
+        // only interprets. Skip the masks on a normal interpreter call.
+        if cfg!(feature = "jit") || rt.image_wanted() {
+            facts::prepare(rt, method, &p);
+        }
         return Ok(p);
     }
 }
@@ -179,7 +211,11 @@ struct Translator<'a> {
     pc_of: Vec<usize>,
     emitted: Vec<bool>,
     pending: Vec<(Label, usize)>,
+    far_branches: bool,
     label_state: HashMap<usize, Vec<Kind>>,
+    /// Numeric stack slots that arrive with two different physical tags.
+    joins: HashMap<usize, Vec<(usize, Kind)>>,
+    retry_join: bool,
     reachable: bool,
     last_def: Option<(usize, u8, usize)>,
     max_window: usize,
@@ -196,12 +232,19 @@ struct Translator<'a> {
     homes: Vec<Home>,
     /// Private value-type temporaries, including results of inlined constructors.
     struct_temps: Vec<(u32, TypeId)>,
+    /// Replacements for private records and boxes, in IL index order.
+    private_values: Vec<(usize, boxed::Replacement)>,
+    /// Proven nonescaping arrays and their direct element accesses.
+    local_arrays: Vec<(usize, local_array::Replacement)>,
+    /// Compact numeric buffers eligible for ordinary frame promotion.
+    numeric_arrays: Vec<(u32, TypeId, usize)>,
     /// Struct locals a load copies instead of aliasing: the ones written more than once or through an address.
     copy_locals: Vec<bool>,
     has_frame: bool,
     /// Registers that keep the base objects of interior pointers alive (see `pin`).
     pin_base: usize,
     pin_hint: usize,
+    pin_total: usize,
     pins_used: usize,
     pins_needed: usize,
     /// Whether a pointer into one of this method's objects can leave it (a `ref` or `ref struct`
@@ -218,6 +261,48 @@ struct Translator<'a> {
     cur_insn: usize,
     /// Suppress recursive speculation while translating an inline candidate.
     in_candidate: bool,
+}
+
+impl Translator<'_> {
+    /// A straight-line escape proof must know exactly which operands an
+    /// instruction consumes, including the receiver of an instance call.
+    fn private_effect(
+        rt: &mut Runtime,
+        asm: AsmId,
+        args: &GenericArgs,
+        ins: &Instruction,
+    ) -> Option<(usize, usize, Option<MethodId>)> {
+        use cildec::FlowControl;
+        let info = ins.info();
+        let op = ins.opcode.canonical();
+        let mut method = None;
+        let (pops, pushes) = match info.flow {
+            FlowControl::Next => (info.pop.count()? as usize, info.push.count()? as usize),
+            FlowControl::Call if matches!(op, OpCode::Call | OpCode::Callvirt | OpCode::Newobj) => {
+                let Operand::Method(m) = ins.operand else { return None };
+                let target = rt.ts.resolve_callee_in(asm, m, args).ok()?;
+                let sig = match &target {
+                    CallTarget::Method(m) => {
+                        method = Some(*m);
+                        let md = rt.ts.method(*m);
+                        md.check_sig().ok()?;
+                        md.sig()
+                    }
+                    CallTarget::Icall { sig, .. } | CallTarget::ArrayMethod { sig, .. } => sig,
+                };
+                if sig.vararg {
+                    return None;
+                }
+                if op == OpCode::Newobj {
+                    (sig.params.len(), 1)
+                } else {
+                    (sig.arg_count(), usize::from(sig.returns_value()))
+                }
+            }
+            _ => return None,
+        };
+        Some((pops, pushes, method))
+    }
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -277,7 +362,8 @@ impl<'a> Translator<'a> {
         };
         let nargs = arg_kinds.len();
         let scan = valuetypes::scan(&body, nargs);
-        let pin_hint = if filter.is_some() { 0 } else { pin_hint };
+        let pin_total = pin_hint;
+        let pin_hint = pin_total.min(pins::MAX_PINS);
         // Filters, debug and suspended frames depend on fixed local indices.
         // A wide call streams arguments into the call window as they are
         // evaluated, without a second copy occupying the evaluation stack.
@@ -327,7 +413,9 @@ impl<'a> Translator<'a> {
             rt,
             mid,
             asm,
-            b: Builder::new(name, nparams as u8, nargs > anchor),
+            // Keep any optional managed varargs below the callee's register
+            // window. They remain roots until the call returns.
+            b: Builder::new(name, nparams as u8, nargs > anchor || (sig.vararg && filter.is_none())),
             nargs,
             arg_kinds,
             locals,
@@ -341,7 +429,10 @@ impl<'a> Translator<'a> {
             pc_of: vec![0; n + 1],
             emitted: vec![false; n + 1],
             pending: Vec::new(),
+            far_branches: false,
             label_state,
+            joins: HashMap::new(),
+            retry_join: false,
             reachable: true,
             last_def: None,
             max_window: 0,
@@ -356,11 +447,15 @@ impl<'a> Translator<'a> {
             devirt_equals: None,
             homes: Vec::new(),
             struct_temps: Vec::new(),
+            private_values: Vec::new(),
+            local_arrays: Vec::new(),
+            numeric_arrays: Vec::new(),
             copy_locals: Vec::new(),
             has_frame: false,
             anchor: anchor as u8,
             pin_base,
             pin_hint,
+            pin_total,
             pins_used: 0,
             pins_needed: 0,
             transfers: false,
@@ -375,8 +470,11 @@ impl<'a> Translator<'a> {
             in_candidate: false,
             body,
         };
-        t.setup_homes(&scan, force_frame)?;
-        t.transfers = t.filter.is_none() && t.sig_transfers(mid);
+        t.plan_private_values(&scan);
+        t.plan_local_arrays(&scan);
+        let frame = force_frame || !t.local_arrays.is_empty() || !t.private_values.is_empty();
+        t.setup_homes(&scan, frame)?;
+        t.transfers = t.filter.is_none() && t.rt.sig_transfers(mid);
         if !t.async_body && t.ret_kind == Some(Kind::Val) {
             let asm = t.asm;
             let ret = t.rt.ts.method(mid).sig().ret.clone();
@@ -453,6 +551,35 @@ impl<'a> Translator<'a> {
             Loc::Reg(r) => r,
         };
         Ok((e, r))
+    }
+
+    /// Contiguous inputs for an extension, starting `offset` slots above
+    /// the remaining stack. Reuse an existing range when possible. Otherwise
+    /// materialize only aliases into their own (now popped) stack slots.
+    /// Locals and arguments are below S and cannot overlap these writes.
+    fn operand_range(&mut self, offset: usize, values: &mut [(Ent, u8)]) -> Result<u8> {
+        let &(_, first) = values.first().ok_or("empty operand range")?;
+        if values.iter().enumerate().all(|(i, &(_, r))| usize::from(r) == usize::from(first) + i) {
+            return Ok(first);
+        }
+        let depth = self.stack.len() + offset;
+        for (i, (e, r)) in values.iter_mut().enumerate() {
+            let dst = self.slot(depth + i)?;
+            self.mov(dst, *r);
+            e.loc = Loc::Slot;
+            *r = dst;
+        }
+        self.slot(depth)
+    }
+
+    /// Release a consumed evaluation-stack reference after its last read.
+    /// Aliases are still owned by the source local/argument. Interior
+    /// pointers keep their independent owners below S in the pin area.
+    fn release_popped(&mut self, (e, r): (Ent, u8)) {
+        if e.kind == Kind::Ref && e.loc == Loc::Slot && (self.s + self.stack.len()..self.w).contains(&usize::from(r)) {
+            self.b.abc(Op::LoadNil, r, 0, 0);
+            self.last_def = None;
+        }
     }
 
     /// Allocate the box at `depth` if that has not happened yet.
@@ -580,12 +707,12 @@ impl<'a> Translator<'a> {
         if self.filter.is_none() {
             if let Some(ri) = self.reentered_region(self.eh.cur, target) {
                 let pc = self.eh.regions[ri].after_push;
-                return self.b.patch(l, pc).map_err(|e| e.to_string());
+                return self.patch_branch(l, pc);
             }
         }
         if target < self.pc_of.len() && self.label_known(target) {
             let pc = self.pc_of[target];
-            self.b.patch(l, pc).map_err(|e| e.to_string())
+            self.patch_branch(l, pc)
         } else {
             self.pending.push((l, target));
             Ok(())

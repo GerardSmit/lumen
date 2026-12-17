@@ -5,13 +5,15 @@
 //! supported: relaxed SIMD, threads/atomics, exceptions, GC.
 
 pub mod exec;
+#[cfg(feature = "jit")]
 pub mod native;
 pub mod parse;
 pub mod simd;
 #[cfg(test)]
 mod test_util;
+#[cfg(feature = "jit")]
 pub mod translate;
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 mod translate_tests;
 pub mod validate;
 

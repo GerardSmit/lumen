@@ -42,6 +42,8 @@ pub mod attn {
     /// Move the thread's frames onto their debugging twins at the next poll (step into running
     /// code).
     pub const DEBUG: u32 = 2;
+    /// Cooperative pause requested by the current language safepoint.
+    pub(crate) const YIELD: u32 = 4;
 }
 pub use attn::DEBUG as ATTN_DEBUG;
 
@@ -234,7 +236,7 @@ fn patch_break<L: Lang>(p: &Proto<L>, pc: usize) -> bool {
     p.debug.patched.borrow_mut().push((pc as u32, p.code[pc]));
     p.code.patch(pc, (p.code[pc] & !0xff) | BREAK as u32);
     if lock {
-        super::jit::debug_lock(p);
+        lock_entry(p);
     }
     true
 }
@@ -247,7 +249,7 @@ fn unpatch_break<L: Lang>(p: &Proto<L>, pc: usize) -> bool {
     };
     p.code.patch(pc, w);
     if !p.debug.locked() {
-        super::jit::debug_unlock(p);
+        unlock_entry(p);
     }
     true
 }
@@ -529,7 +531,7 @@ fn trap<L: Lang>(p: &Proto<L>) {
     let lock = !p.debug.locked();
     p.debug.trapped.set(true);
     if lock {
-        super::jit::debug_lock(p);
+        lock_entry(p);
     }
 }
 
@@ -539,7 +541,7 @@ fn untrap<L: Lang>(p: &Proto<L>) {
     }
     p.debug.trapped.set(false);
     if !p.debug.locked() {
-        super::jit::debug_unlock(p);
+        unlock_entry(p);
     }
 }
 
@@ -591,16 +593,39 @@ pub(super) fn enter_twin<L: Lang>(lang: &mut L, th: &mut Thread<L>) {
     while to_twin(lang, th, i, false) {}
 }
 
+/// Tracing and stepping switch to the debugging twin in the entry hook.
+/// Even without a native tier, a cold callee must reach that hook on its
+/// very next call. The fast path can keep using its existing tier check.
+fn lock_entry<L: Lang>(p: &Proto<L>) {
+    #[cfg(feature = "jit")]
+    super::jit::retire_for_debugger(p);
+    p.tier.fstate.set(crate::exec::tier::FS_PENDING);
+    #[cfg(feature = "jit")]
+    for user in p.splice.users() {
+        leave_spliced(&user);
+    }
+}
+
+fn unlock_entry<L: Lang>(p: &Proto<L>) {
+    p.tier.fstate.set(crate::exec::tier::FS_COLD);
+    #[cfg(feature = "jit")]
+    for user in p.splice.users() {
+        resume_spliced(&user);
+    }
+}
+
 /// A function whose code `p` runs in place was patched or trapped: calls of `p` run the
 /// prototype it was made from, which calls that function.
-pub(super) fn leave_spliced<L: Lang>(p: &Proto<L>) {
+#[cfg(feature = "jit")]
+fn leave_spliced<L: Lang>(p: &Proto<L>) {
     let Some(proto) = p.splice.origin() else { return };
     *p.debug.twin.borrow_mut() = Some(Rc::new(Twin { proto, map: Box::default() }));
     trap(p);
 }
 
 /// Undo [`leave_spliced`] once none of `p`'s functions is locked.
-pub(super) fn resume_spliced<L: Lang>(p: &Proto<L>) {
+#[cfg(feature = "jit")]
+fn resume_spliced<L: Lang>(p: &Proto<L>) {
     if p.debug.trapped() && p.functions().all(|f| !f.debug.locked()) {
         untrap(p);
     }
@@ -760,6 +785,7 @@ pub(super) fn on_break<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> 
 /// Whether a loop poll would move frames onto their twins (a debugger is installed and a pause
 /// or [`ATTN_DEBUG`] is pending): native code polling at a loop header exits to the
 /// interpreter, whose next backedge serves it.
+#[cfg(feature = "jit")]
 pub(super) fn wanted<L: Lang>(lang: &mut L, th: &Thread<L>) -> bool {
     lang.debug_slot()
         .is_some_and(|slot| slot.hook.is_some() && (slot.pause.pending() || th.attention & ATTN_DEBUG != 0))

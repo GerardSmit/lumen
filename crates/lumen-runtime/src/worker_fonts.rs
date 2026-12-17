@@ -39,6 +39,7 @@ struct Entry {
 
 #[derive(Clone)]
 pub struct FontResourceRequests {
+    #[cfg(feature = "fetch")]
     config: lumen_web::FetchConfig,
     entries: Rc<RefCell<Vec<Entry>>>,
     document: Option<std::rc::Weak<lumen_html_js::DomRealm>>,
@@ -48,12 +49,20 @@ pub struct FontResourceRequests {
 pub(crate) type WorkerFontLoader = FontResourceRequests;
 
 impl FontResourceRequests {
-    pub(crate) fn new(config: lumen_web::FetchConfig) -> Self {
-        Self { config, entries: Rc::new(RefCell::new(Vec::new())), document: None, request_budget: std::time::Duration::from_secs(15) }
+    #[cfg(any(feature = "compiler", all(test, feature = "fonts")))]
+    pub(crate) fn new(#[cfg(feature = "fetch")] config: lumen_web::FetchConfig) -> Self {
+        Self {
+            #[cfg(feature = "fetch")]
+            config,
+            entries: Rc::new(RefCell::new(Vec::new())),
+            document: None,
+            request_budget: std::time::Duration::from_secs(15),
+        }
     }
 
     /// Reuse the configured Fetch/CORS transport and native completion owner
     /// for a document. The weak reference avoids retaining a retired realm.
+    #[cfg(feature = "fetch")]
     pub fn for_document(config: lumen_web::FetchConfig, document: &Rc<lumen_html_js::DomRealm>, request_budget: std::time::Duration) -> Self {
         Self { config, entries: Rc::new(RefCell::new(Vec::new())), document: Some(Rc::downgrade(document)), request_budget }
     }
@@ -87,9 +96,18 @@ impl FontResourceRequests {
                 entry.key.clone()
             };
             let id = lumen_host::register_native_task(ctx, complete);
+            #[cfg(feature = "fetch")]
             let config = self.config.clone();
             let budget = self.request_budget;
-            sender.run_blocking(id, move || Box::new(Completed { result: load_with_budget(&key, &config, budget), key }));
+            sender.run_blocking(id, move || {
+                let result = load_with_budget(
+                    &key,
+                    #[cfg(feature = "fetch")]
+                    &config,
+                    budget,
+                );
+                Box::new(Completed { result, key })
+            });
         }
     }
 }
@@ -170,13 +188,18 @@ fn complete(ctx: &mut Ctx, payload: Box<dyn Any + Send>) -> Result<Vec<Value>, V
     Ok(Vec::new())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fetch"))]
 fn load(key: &Key, config: &lumen_web::FetchConfig) -> Result<Arc<FontFace>, String> {
     load_with_budget(key, config, std::time::Duration::from_secs(15))
 }
 
-fn load_with_budget(key: &Key, config: &lumen_web::FetchConfig, budget: std::time::Duration) -> Result<Arc<FontFace>, String> {
+fn load_with_budget(
+    key: &Key,
+    #[cfg(feature = "fetch")] config: &lumen_web::FetchConfig,
+    budget: std::time::Duration,
+) -> Result<Arc<FontFace>, String> {
     let started = std::time::Instant::now();
+    #[cfg(feature = "fetch")]
     let base = lumen_common::url::parse_url(&key.base, None);
     let mut last_error = "no supported font source".to_string();
     for source in key.sources.iter() {
@@ -188,13 +211,21 @@ fn load_with_budget(key: &Key, config: &lumen_web::FetchConfig, budget: std::tim
                 Err(_) => { last_error = "invalid or oversized data font".into(); continue; }
             }
         } else {
-            let Some(url) = lumen_common::url::parse_url(source, base.as_ref()) else { last_error = "invalid font URL".into(); continue };
-            if !matches!(url.scheme.as_str(), "http" | "https") { last_error = "unsupported font URL scheme".into(); continue; }
-            let remaining = budget.saturating_sub(started.elapsed()).as_millis().clamp(1, u32::MAX as u128) as u32;
-            match lumen_web::load_cors_resource_with_config(&url.href(), &key.origin, config, MAX_MANUAL_FONT_BYTES_PER_FACE, remaining) {
-                Ok(response) if (200..300).contains(&response.status) => response.body,
-                Ok(response) => { last_error = format!("font HTTP status {}", response.status); continue; }
-                Err(error) => { last_error = error; continue; }
+            #[cfg(not(feature = "fetch"))]
+            {
+                last_error = "external fonts require the fetch feature".into();
+                continue;
+            }
+            #[cfg(feature = "fetch")]
+            {
+                let Some(url) = lumen_common::url::parse_url(source, base.as_ref()) else { last_error = "invalid font URL".into(); continue };
+                if !matches!(url.scheme.as_str(), "http" | "https") { last_error = "unsupported font URL scheme".into(); continue; }
+                let remaining = budget.saturating_sub(started.elapsed()).as_millis().clamp(1, u32::MAX as u128) as u32;
+                match lumen_web::load_cors_resource_with_config(&url.href(), &key.origin, config, MAX_MANUAL_FONT_BYTES_PER_FACE, remaining) {
+                    Ok(response) if (200..300).contains(&response.status) => response.body,
+                    Ok(response) => { last_error = format!("font HTTP status {}", response.status); continue; }
+                    Err(error) => { last_error = error; continue; }
+                }
             }
         };
         match FontFace::new(bytes.into()) {
@@ -205,7 +236,7 @@ fn load_with_budget(key: &Key, config: &lumen_web::FetchConfig, budget: std::tim
     Err(last_error)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fetch"))]
 mod tests {
     use super::*;
 
@@ -213,6 +244,7 @@ mod tests {
         Key { sources: Arc::from([FontFaceSource::Url(source.into())]), base: "http://owner.test/redirected/worker.js".into(), origin: "http://owner.test".into(), ascent: None, descent: None }
     }
 
+    #[cfg(feature = "fonts")]
     fn accept_font_request(listener: &std::net::TcpListener) -> (std::net::TcpStream, String) {
         use std::io::Read;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -240,6 +272,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fonts")]
     fn worker_font_http_loader_preserves_captured_routes_cors_and_streaming_budget() {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -275,6 +308,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fonts")]
     fn worker_font_owner_completion_deduplicates_requests_without_javascript_callback() {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

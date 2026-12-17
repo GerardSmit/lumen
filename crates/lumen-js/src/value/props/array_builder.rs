@@ -2,7 +2,9 @@
 use super::shapes::{Shape, array_length_shape};
 use super::{DenseBuffers, DenseStorage};
 use super::{EntryVec, PackedVec, Props};
-use crate::value::{Property, Value};
+use crate::value::Property;
+#[cfg(any(test, feature = "compiler"))]
+use crate::value::Value;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -78,6 +80,7 @@ impl Props {
     /// reservation. Only when `n` is the dense frontier of a packed (or still elementless)
     /// array map with no far keys — then the whole run lands and `Ok(count)` is returned;
     /// otherwise nothing is consumed and the caller appends one by one.
+    #[cfg(feature = "compiler")]
     pub(crate) fn try_extend_elements<I>(&mut self, n: u32, values: I) -> Result<usize, I>
     where
         I: Iterator<Item = Value>,

@@ -8,8 +8,10 @@
 //! seeded FxHash, where flipping bit 63 of one word and bit 4 of the next collides for any seed.
 //! Nothing JS-visible may depend on hash order: it changes from run to run.
 
-use std::hash::{BuildHasher, Hasher};
+use core::hash::{BuildHasher, Hasher};
+#[cfg(feature = "hosted")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "hosted")]
 use std::sync::OnceLock;
 
 #[cfg(target_pointer_width = "64")]
@@ -44,12 +46,15 @@ pub const fn fnv1a64(mut seed: u64, bytes: &[u8]) -> u64 {
     seed
 }
 
+#[cfg(feature = "hosted")]
 static SEED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "hosted")]
 static FOLD: AtomicU64 = AtomicU64::new(0);
 
 /// The process's (initial state, multiplier) pair. Plain atomics rather than a `OnceLock` keep
 /// the per-hash cost to two loads.
 #[inline(always)]
+#[cfg(feature = "hosted")]
 fn seeds() -> (u64, u64) {
     let fold = FOLD.load(Ordering::Acquire);
     if fold == 0 {
@@ -60,6 +65,7 @@ fn seeds() -> (u64, u64) {
 
 #[cold]
 #[inline(never)]
+#[cfg(feature = "hosted")]
 fn init_seeds() -> (u64, u64) {
     static SEEDS: OnceLock<(u64, u64)> = OnceLock::new();
     let seeds = *SEEDS.get_or_init(|| {
@@ -206,17 +212,22 @@ impl BuildHasher for FastBuild {
     }
 }
 
+#[cfg(feature = "hosted")]
 pub type FastMap<K, V> = std::collections::HashMap<K, V, FastBuild>;
+#[cfg(feature = "hosted")]
 pub type FastSet<K> = std::collections::HashSet<K, FastBuild>;
 
+#[cfg(feature = "hosted")]
 const SHRINK_MIN_CAPACITY: usize = 1024;
 
+#[cfg(feature = "hosted")]
 fn is_sparse(cap: usize, len: usize) -> bool {
     cap > SHRINK_MIN_CAPACITY && len < cap / 4
 }
 
 /// Hash tables never give capacity back; release it once a burst has left the table mostly empty.
 /// The check is O(1); shrinking only below a quarter full to twice the length is amortized-safe.
+#[cfg(feature = "hosted")]
 pub fn shrink_sparse<K: Eq + std::hash::Hash, V, S: BuildHasher>(
     map: &mut std::collections::HashMap<K, V, S>,
 ) {
@@ -225,6 +236,7 @@ pub fn shrink_sparse<K: Eq + std::hash::Hash, V, S: BuildHasher>(
     }
 }
 
+#[cfg(feature = "hosted")]
 pub fn shrink_sparse_set<K: Eq + std::hash::Hash, S: BuildHasher>(
     set: &mut std::collections::HashSet<K, S>,
 ) {
@@ -233,7 +245,16 @@ pub fn shrink_sparse_set<K: Eq + std::hash::Hash, S: BuildHasher>(
     }
 }
 
-#[cfg(test)]
+// The freestanding profile has no OS entropy source or atomic globals.
+// Only closed programs with bounded storage use this deterministic seed.
+// Keep the hosted map's per-process seeding and the mixing function intact.
+#[cfg(not(feature = "hosted"))]
+#[inline(always)]
+fn seeds() -> (u64, u64) {
+    (FNV1A64_OFFSET, 0x9e37_79b9_7f4a_7c15)
+}
+
+#[cfg(all(test, feature = "hosted"))]
 mod shrink_tests {
     use super::*;
 
@@ -279,7 +300,7 @@ mod shrink_tests {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "hosted", any(test, feature = "test-support")))]
 pub mod tests {
     use super::*;
 
@@ -363,7 +384,7 @@ pub mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted"))]
 mod flooding_tests {
     use super::tests::*;
     use super::*;

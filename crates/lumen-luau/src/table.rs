@@ -271,14 +271,23 @@ fn next_key_eq(nk: &Value, k: &Value) -> bool {
 /// `PackedVec`), the metatable (a nullable pointer word), the frozen flag, the hash part (a
 /// `Vec<Node>`; field inline caches hold a node index plus one) and the known-absent
 /// metamethod bits (cleared by a write).
+#[cfg(feature = "jit")]
 pub const JIT_ARR: usize = std::mem::offset_of!(Table, arr);
+#[cfg(feature = "jit")]
 pub const JIT_META: usize = std::mem::offset_of!(Table, meta);
+#[cfg(feature = "jit")]
 pub const JIT_READONLY: usize = std::mem::offset_of!(Table, readonly);
+#[cfg(feature = "jit")]
 pub const JIT_NODES: usize = std::mem::offset_of!(Table, nodes);
+#[cfg(feature = "jit")]
 pub const JIT_TM_ABSENT: usize = std::mem::offset_of!(Table, tm_absent);
+#[cfg(feature = "jit")]
 pub const JIT_NODE_SIZE: usize = std::mem::size_of::<Node>();
+#[cfg(feature = "jit")]
 pub const JIT_NODE_KEY: usize = std::mem::offset_of!(Node, key);
+#[cfg(feature = "jit")]
 pub const JIT_NODE_VAL: usize = std::mem::offset_of!(Node, val);
+#[cfg(feature = "jit")]
 const _: () = assert!(std::mem::size_of::<Option<Gc<Obj>>>() == 8 && std::mem::size_of::<bool>() == 1);
 
 impl Table {

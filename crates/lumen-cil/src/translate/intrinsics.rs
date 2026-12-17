@@ -66,6 +66,22 @@ impl Translator<'_> {
         Ok(())
     }
 
+    /// Numeric intrinsics below have homogeneous argument types. Check
+    /// every operand before emitting anything so fallback still has the
+    /// original stack if a signature is incompatible.
+    fn numeric_inputs(&self, n: usize, expected: Kind) -> bool {
+        let Some(start) = self.stack.len().checked_sub(n) else { return false };
+        self.stack[start..].iter().all(|e| {
+            e.kind == expected || (e.kind.is_float() && expected.is_float())
+                || (expected.is_int() && (e.kind.is_int() || e.kind == Kind::Ptr))
+        })
+    }
+
+    fn pop_numeric(&mut self, kind: Kind) -> Result<u8> {
+        self.normalize_slot(kind, None)?;
+        Ok(self.pop()?.1)
+    }
+
     // Lower exact framework overloads only. For example, integer Abs must keep
     // throwing on MinValue, and unsigned Min/Max have different ordering.
     fn numeric_intrinsic(&mut self, m: MethodId) -> Result<bool> {
@@ -86,13 +102,12 @@ impl Translator<'_> {
                 } else {
                     (Kind::R8, Op::MulF64, Op::AddF64)
                 };
-                let Some(start) = self.stack.len().checked_sub(3) else { return Ok(false) };
-                if self.stack[start..].iter().any(|e| e.kind != kind) {
+                if !self.numeric_inputs(3, kind) {
                     return Ok(false);
                 }
-                let z = self.pop()?.1;
-                let y = self.pop()?.1;
-                let x = self.pop()?.1;
+                let z = self.pop_numeric(kind)?;
+                let y = self.pop_numeric(kind)?;
+                let x = self.pop_numeric(kind)?;
                 let dst = self.push_slot(kind)?;
                 self.abc(mul, dst, x, y);
                 self.abc(add, dst, dst, z);
@@ -122,15 +137,20 @@ impl Translator<'_> {
             ("System.BitConverter", "Int64BitsToDouble" | "UInt64BitsToDouble", [I8 | U8], R8) => (AOp::FromBits, Kind::R8),
             _ => return Ok(false),
         };
-        let Some(start) = self.stack.len().checked_sub(sig.params.len()) else { return Ok(false) };
-        if !self.stack[start..].iter().zip(&sig.params).all(|(e, ty)| matches!((e.kind, ty),
-            (Kind::R4, R4) | (Kind::R8, R8) | (Kind::I4, I4 | U4) | (Kind::I8, I8 | U8))) {
+        let input = match sig.params.first() {
+            Some(R4) => Kind::R4,
+            Some(R8) => Kind::R8,
+            Some(I4 | U4) => Kind::I4,
+            Some(I8 | U8) => Kind::I8,
+            _ => return Ok(false),
+        };
+        if !self.numeric_inputs(sig.params.len(), input) {
             return Ok(false);
         }
-        let (y, ky) = if op.is_unary() { (0, None) } else { self.pop().map(|(e, r)| (r, e.kind.tag()))? };
-        let (ex, x) = self.pop()?;
+        let (y, ky) = if op.is_unary() { (0, None) } else { (self.pop_numeric(input)?, input.tag()) };
+        let x = self.pop_numeric(input)?;
         let dst = self.push_slot(kind)?;
-        self.ext2(extops::ARITH, dst, x, y, extops::with_kinds(op as u32 | math, ex.kind.tag(), ky));
+        self.ext2(extops::ARITH, dst, x, y, extops::with_kinds(op as u32 | math, input.tag(), ky));
         Ok(true)
     }
 
@@ -139,14 +159,15 @@ impl Translator<'_> {
         if self.numeric_intrinsic(m)? || self.vector_intrinsic(m)? {
             return Ok(true);
         }
-        let (owner, name) = {
+        let (asm, owner, name) = {
             let md = self.rt.ts.method(m);
-            (self.rt.ts.ty(md.owner).name.clone(), md.name)
+            (md.asm, self.rt.ts.ty(md.owner).name.clone(), md.name)
         };
         let targs: Vec<TypeId> = self.rt.ts.method_inst(m).map(|mi| mi.args.method.clone()).unwrap_or_default();
         match (&*owner, name) {
             // The CoreLib implementation recursively calls the JIT intrinsic for primitive targets.
-            ("System.Single" | "System.Double", "ConvertToIntegerNative" | "ConvertToInteger") if targs.len() == 1 => {
+            ("System.Single" | "System.Double", "ConvertToIntegerNative" | "ConvertToInteger")
+                if targs.len() == 1 && self.rt.ts.is_framework(asm) => {
                 use crate::extops::conv;
                 use crate::types::Prim;
                 let (flags, kind) = match self.rt.ts.prim_of_type(targs[0]) {
@@ -158,12 +179,18 @@ impl Translator<'_> {
                     Some(Prim::UIntPtr) => (conv::U, Kind::NI),
                     _ => return Ok(false),
                 };
+                let input = if &*owner == "System.Single" { Kind::R4 } else { Kind::R8 };
+                if !self.numeric_inputs(1, input) {
+                    return Ok(false);
+                }
+                self.normalize_slot(input, None)?;
                 self.convert(flags, kind)?;
             }
             (HELPERS, "IsReferenceOrContainsReferences") if targs.len() == 1 => {
                 let (_, refs) = self.size_and_refs(targs[0])?;
                 self.push_const_i4(refs as i32)?;
             }
+            (HELPERS, "EnumEquals" | "EnumCompareTo") if targs.len() == 1 => return self.enum_intrinsic(m, targs[0]),
             (HELPERS, "IsBitwiseEquatable") if targs.len() == 1 => {
                 let bitwise = match self.rt.ts.prim_of_type(targs[0]) {
                     Some(p) => !matches!(p, crate::types::Prim::R4 | crate::types::Prim::R8),
@@ -239,7 +266,7 @@ impl Translator<'_> {
             }
             ("System.Enum", "HasFlag") => return self.has_flag(),
             (INTERLOCKED, "CompareExchange" | "Exchange" | "Increment" | "Decrement" | "Add") => return self.interlocked(m, name, &targs),
-            (UNSAFE, _) => return self.unsafe_intrinsic(name, &targs),
+            (UNSAFE, _) if asm == self.rt.ts.corelib_asm()? => return self.unsafe_intrinsic(name, &targs),
             _ => return Ok(false),
         }
         Ok(true)
@@ -284,24 +311,24 @@ impl Translator<'_> {
         };
         let mut regs = Vec::new();
         for _ in 0..operands {
-            regs.push(self.pop()?.1);
+            regs.push(self.pop()?);
         }
         regs.reverse();
         let (_el, loc) = self.pop()?;
-        let (w, w1) = (self.reg(self.w)?, self.reg(self.w + 1)?);
-        self.max_window = self.max_window.max(3);
-        for (j, r) in regs.iter().enumerate() {
-            let dst = self.reg(self.w + 1 + j)?;
-            self.b.abc(Op::Move, dst, *r, 0);
-        }
-        if operands == 0 {
+        let operand = if operands == 0 {
+            let w = self.reg(self.w)?;
             let delta = if name == "Increment" { 1 } else { -1 };
-            self.load_number(w1, if kind == Kind::I8 { Value::I8(delta) } else { Value::i4(delta as i32) });
-        }
+            self.load_number(w, if kind == Kind::I8 { Value::I8(delta) } else { Value::i4(delta as i32) });
+            w
+        } else {
+            self.operand_range(1, &mut regs)?
+        };
         let dst = self.push_slot(kind)?;
-        self.ext2(extops::LDIND, dst, loc, w1, st as u32 | flag);
+        self.ext2(extops::LDIND, dst, loc, operand, st as u32 | flag);
         self.last_def = None;
-        let _ = w;
+        for r in regs {
+            self.release_popped(r);
+        }
         Ok(true)
     }
 
@@ -381,7 +408,8 @@ impl Translator<'_> {
             }
             "CopyBlock" | "CopyBlockUnaligned" => self.block_copy()?,
             "InitBlock" | "InitBlockUnaligned" => self.block_init()?,
-            "BitCast" => self.bit_cast(targs)?,
+            "Unbox" if targs.len() == 1 => self.unbox_address(targs[0])?,
+            "BitCast" => return self.bit_cast(targs),
             _ => return Ok(false),
         }
         Ok(true)
@@ -405,24 +433,78 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn bit_cast(&mut self, targs: &[TypeId]) -> Result<()> {
-        let [from, to] = targs else { return Err("BitCast needs two types".into()) };
-        let (fs, _) = self.size_and_refs(*from)?;
-        let (ts, _) = self.size_and_refs(*to)?;
-        let off = self.alloc_scratch(fs.max(ts))?;
-        let (_e, v) = self.pop()?;
-        let w = self.reg(self.w)?;
-        self.ext2(extops::LEA, w, self.anchor, 0, off);
-        match self.class_of_type(*from)? {
-            Cls::Struct(t) => self.ext2(extops::COPY, w, v, 0, t.0),
-            Cls::Scalar(st) => self.ext2(extops::STIND, w, v, 0, st as u32),
+    /// Reinterpret a value without spilling it to a second, untyped
+    /// scratch slot. Invalid casts must run CoreLib's checked IL so the
+    /// caller can catch NotSupportedException at the original call site.
+    fn bit_cast(&mut self, targs: &[TypeId]) -> Result<bool> {
+        let &[from, to] = targs else { return Ok(false) };
+        if !self.rt.ts.is_value_type(from) || !self.rt.ts.is_value_type(to) {
+            return Ok(false);
         }
-        match self.class_of_type(*to)? {
-            Cls::Struct(t) => self.push_copy_of(w, t)?,
-            Cls::Scalar(st) => {
-                let dst = self.push_slot(kind_of_store(st).ok_or("bitcast kind")?)?;
-                self.ext2(extops::LDIND, dst, w, 0, st as u32);
+        let (size, from_refs) = self.size_and_refs(from)?;
+        let (target_size, to_refs) = self.size_and_refs(to)?;
+        if size != target_size {
+            return Ok(false);
+        }
+        if (from_refs || to_refs) && self.rt.ts.ty(from).mt.ref_offsets() != self.rt.ts.ty(to).mt.ref_offsets() {
+            return Err("cannot bitcast across different managed reference layouts".into());
+        }
+        let (source, target) = (self.class_of_type(from)?, self.class_of_type(to)?);
+        if let Cls::Scalar(st) = source {
+            // A bitcast observes the bytes of TFrom. Apply the argument
+            // conversion even for BitCast<T,T> and promoted structs.
+            // For equal-width small integers one truncation followed by
+            // extension as TTo suffices, even for an ldind of the other sign.
+            let narrow = match target {
+                Cls::Scalar(dst) => Self::narrow_store(dst),
+                Cls::Struct(_) => None,
+            };
+            self.normalize_slot(kind_of_store(st).ok_or("bitcast source kind")?, narrow)?;
+        }
+        match (source, target) {
+            (Cls::Struct(_), Cls::Struct(t)) => {
+                let (_, src) = self.pop()?;
+                self.push_copy_of(src, t)?;
             }
+            (Cls::Struct(_), Cls::Scalar(st)) => {
+                let (_, src) = self.pop()?;
+                let dst = self.push_slot(kind_of_store(st).ok_or("bitcast kind")?)?;
+                self.ext2(extops::LDIND, dst, src, 0, st as u32);
+            }
+            (Cls::Scalar(st), Cls::Struct(t)) => {
+                let (_, src) = self.pop()?;
+                let (dst, src) = self.temp_for_source(src, t)?;
+                self.ext2(extops::STIND, dst, src, 0, st as u32);
+            }
+            (Cls::Scalar(src), Cls::Scalar(dst)) => self.scalar_bit_cast(src, dst)?,
+        }
+        Ok(true)
+    }
+
+    fn scalar_bit_cast(&mut self, src: Store, dst: Store) -> Result<()> {
+        use crate::extops::conv;
+        if src == dst {
+            return Ok(());
+        }
+        let normalized = |s| match s {
+            Store::NInt => Ok(Kind::I8),
+            _ => kind_of_store(s).ok_or("invalid scalar bitcast"),
+        };
+        let (source, kind) = (normalized(src)?, normalized(dst)?);
+        if src == Store::NInt {
+            self.convert(conv::I8, Kind::I8)?;
+        }
+        if source == kind {
+            return if dst == Store::NInt { self.convert(conv::I, Kind::NI) } else { Ok(()) };
+        }
+        let op = source.tag().zip(kind.tag())
+            .and_then(|(from, to)| super::promote::bitcast_op(from, to))
+            .ok_or("invalid scalar bitcast")?;
+        let (e, v) = self.pop()?;
+        let out = self.push_slot(kind)?;
+        self.ext2(extops::ARITH, out, v, 0, extops::with_kinds(op as u32, e.kind.tag(), None));
+        if dst == Store::NInt {
+            self.convert(conv::I, Kind::NI)?;
         }
         Ok(())
     }

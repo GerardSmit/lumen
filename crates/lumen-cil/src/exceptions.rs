@@ -15,7 +15,7 @@
 //!    test the type, filters run (as protos of their own over a copy of the owning frame's
 //!    arguments and locals, so they see the state of the throw). The first catching clause is
 //!    recorded as `(handler stack index, clause)`; none means the exception is unhandled and no
-//!    finally runs, as in CoreCLR.
+//!    ordinary finally runs. Synchronized runtime adapters must still release their lock.
 //! 2. *Unwind.* Each region the exception reaches either is the recorded one (its handler runs and
 //!    the exception is caught), runs its finally or fault clause and keeps unwinding from
 //!    `endfinally`, or just passes the exception on (`continuing` marks the re-raise, so the
@@ -79,6 +79,9 @@ pub struct EhRegion {
 
 #[derive(Clone, Default)]
 pub struct EhTables {
+    /// Runtime call adapter, e.g. a synchronized entry or a class guard.
+    /// Its cleanup participates in exception search without adding a user frame.
+    pub transparent_adapter: bool,
     pub regions: Vec<EhRegion>,
     pub conts: Vec<Vec<usize>>,
 }
@@ -125,11 +128,21 @@ struct ExcLayout {
 
 #[derive(Default)]
 pub struct EhState {
-    continuing: Option<usize>,
-    target: Target,
+    pub(crate) thread: ThreadUnwind,
+    /// The original exception from a terminated worker, kept separate
+    /// from the uncatchable signal that stops the other managed stacks.
+    pub(crate) worker_failure: Option<Value>,
     layout: Option<ExcLayout>,
     types: HashMap<String, Option<TypeId>>,
     pub(crate) failed_init: HashMap<TypeId, Value>,
+}
+
+/// A parked finally or filter keeps its own exception search. The
+/// exception layout and failed class initializers belong to the runtime.
+#[derive(Default)]
+pub(crate) struct ThreadUnwind {
+    continuing: Option<usize>,
+    target: Target,
     filter_frames: Vec<usize>,
     foreign: bool,
 }
@@ -161,7 +174,7 @@ pub fn catchable(exc: &Value) -> bool {
 
 const CORELIB: &str = "System.Private.CoreLib";
 
-fn hresult(type_name: &str) -> i32 {
+pub(crate) fn hresult(type_name: &str) -> i32 {
     (match type_name {
         "System.NullReferenceException" => 0x80004003u32,
         "System.DivideByZeroException" => 0x80020012,
@@ -183,6 +196,10 @@ fn hresult(type_name: &str) -> i32 {
         "System.TypeInitializationException" => 0x80131534,
         "System.MissingMethodException" => 0x80131513,
         "System.MissingFieldException" => 0x80131511,
+        "System.BadImageFormatException" => 0x8007000B,
+        "System.Reflection.AmbiguousMatchException" => 0x8000211D,
+        "System.IO.FileNotFoundException" => 0x80070002,
+        "System.IO.FileLoadException" => 0x80131621,
         _ => 0x80131500,
     }) as i32
 }
@@ -209,7 +226,10 @@ fn clr_type_name(rt: &Runtime, asm: crate::metadata::AsmId, t: &SigType) -> Stri
         SigType::UIntPtr => "UIntPtr".into(),
         SigType::Class(tok) | SigType::ValueType(tok) => last(rt.ts.token_type_name(asm, *tok).unwrap_or_else(|| "?".into())),
         SigType::SzArray(e) => format!("{}[]", clr_type_name(rt, asm, e)),
-        SigType::Array(e, rank) => format!("{}[{}]", clr_type_name(rt, asm, e), ",".repeat(*rank as usize - 1)),
+        SigType::Array(e, shape) => {
+            let suffix = if shape.rank == 1 { "*".into() } else { ",".repeat(shape.rank.saturating_sub(1) as usize) };
+            format!("{}[{suffix}]", clr_type_name(rt, asm, e))
+        }
         SigType::ByRef(e) => format!("{}&", clr_type_name(rt, asm, e)),
         SigType::Ptr(e) => format!("{}*", clr_type_name(rt, asm, e)),
         SigType::Var(n) => format!("!{n}"),
@@ -295,9 +315,18 @@ impl Runtime {
         Some(v)
     }
 
+    /// An exception escaping a managed thread has no caller. Do not let
+    /// a catch around Join, Sleep or a GC poll handle it on another thread.
+    /// The host receives the original exception and stack at run_main.
+    pub(crate) fn uncaught_worker(&mut self, e: Value) -> Value {
+        if self.interrupted() { return e; }
+        self.eh.worker_failure.get_or_insert(e);
+        self.exc(RtExc::Interrupted)
+    }
+
     /// The thrown value of a runtime-raised error.
     pub fn exc(&mut self, e: RtExc) -> Value {
-        self.eh.continuing = None;
+        self.eh.thread.continuing = None;
         let (name, msg) = (e.type_name(), e.message());
         match self.new_exception(name, &msg) {
             Some(v) => {
@@ -393,11 +422,11 @@ impl Runtime {
     /// Exception.RestoreDispatchState put a captured trace back: the next 	hrow continues it
     /// after the nd of stack trace from previous location marker instead of starting a new one.
     pub(crate) fn prepare_foreign_raise(&mut self) {
-        self.eh.foreign = true;
+        self.eh.thread.foreign = true;
     }
 
     fn continue_foreign_trace(&mut self, exc: &Value) {
-        self.eh.foreign = false;
+        self.eh.thread.foreign = false;
         let Some(l) = self.exc_layout() else { return };
         if self.trace_object(exc, false).is_none() {
             return;
@@ -420,7 +449,9 @@ impl Runtime {
 
     /// `Lang::throw_at`: the exception passes `at`.
     pub(crate) fn note_throw(&mut self, exc: &mut Value, at: &Site<'_, Runtime>) {
-        if at.raised && self.eh.continuing.is_some_and(|id| id == exc.identity()) {
+        if at.proto.data.eh.transparent_adapter
+            || (at.raised && self.eh.thread.continuing.is_some_and(|id| id == exc.identity()))
+        {
             return;
         }
         if !matches!(exc, Value::Obj(_)) {
@@ -432,13 +463,8 @@ impl Runtime {
 
     /// Whether m or its declaring type carries `[StackTraceHidden]`.
     fn stack_trace_hidden(&self, m: MethodId) -> bool {
-        let md = self.ts.method(m);
-        let asm = self.ts.universe.get(md.asm);
-        let mut parents = vec![cildec::Token::new(cildec::TableId::MethodDef, md.rid)];
-        if let Some(d) = self.ts.ty(md.owner).def {
-            parents.push(cildec::Token::new(cildec::TableId::TypeDef, d.rid));
-        }
-        parents.into_iter().any(|p| asm.attribute_types(p).into_iter().any(|t| self.ts.token_type_name(md.asm, t).as_deref() == Some("System.Diagnostics.StackTraceHiddenAttribute")))
+        const HIDDEN: &str = "System.Diagnostics.StackTraceHiddenAttribute";
+        self.ts.method_has_attribute(m, HIDDEN) || self.ts.type_has_attribute(self.ts.method(m).owner, HIDDEN)
     }
 
     pub(crate) fn format_trace(&mut self, frames: &[TraceFrame]) -> String {
@@ -484,11 +510,11 @@ impl Runtime {
         match i.opcode() {
             extops::THROW => {
                 let v = th.slot(a).clone();
-                self.eh.continuing = None;
+                self.eh.thread.continuing = None;
                 if v.is_null() {
                     return Err(self.exc(RtExc::NullReference));
                 }
-                if self.eh.foreign {
+                if self.eh.thread.foreign {
                     self.continue_foreign_trace(&v);
                 } else {
                     self.reset_trace(&v);
@@ -497,18 +523,23 @@ impl Runtime {
             }
             extops::RETHROW => {
                 let v = th.slot(a).clone();
-                self.eh.continuing = None;
+                self.eh.thread.continuing = None;
                 self.push_trace(&v, TraceFrame { method: None, il: 0 });
                 Err(v)
             }
             extops::EH_ENTER => self.eh_enter(th, &cx),
             extops::ENDFINALLY => {
                 let k = match th.slot(a) {
+                    Value::I4(_) if i.c() != 0 => return Ok(ExtFlow::Next),
                     Value::I4(crate::value::W(k)) => *k as usize,
                     Value::I8(enc) => {
                         let v = th.slot(cx.base + i.b()).clone();
-                        self.eh.target = Target::Handler((*enc >> 20) as usize, (*enc & 0xf_ffff) as usize);
-                        self.eh.continuing = Some(v.identity());
+                        self.eh.thread.target = if *enc == -1 {
+                            Target::Unhandled
+                        } else {
+                            Target::Handler((*enc >> 20) as usize, (*enc & 0xf_ffff) as usize)
+                        };
+                        self.eh.thread.continuing = Some(v.identity());
                         return Err(v);
                     }
                     _ => return Err(self.exc(RtExc::InvalidProgram("bad finally continuation".into()))),
@@ -521,7 +552,7 @@ impl Runtime {
             }
             extops::ENDFILTER => {
                 let n = i.aux as usize;
-                if let Some(&parent) = self.eh.filter_frames.last() {
+                if let Some(&parent) = self.eh.thread.filter_frames.last() {
                     let vals: Vec<Value> = (0..n).map(|k| th.slot(cx.base + k).clone()).collect();
                     for (dst, v) in th.window_mut(parent, parent + n).iter_mut().zip(vals) {
                         *dst = v;
@@ -544,16 +575,21 @@ impl Runtime {
         let exc = th.slot(base + region.exc_reg as usize).clone();
         let hidx = th.handler_stack().len();
         let id = exc.identity();
-        let continuing = id != 0 && self.eh.continuing.take() == Some(id);
+        let continuing = id != 0 && self.eh.thread.continuing.take() == Some(id);
         if !continuing {
-            self.eh.target = match self.find_catcher(th, &exc, Some(region_idx)) {
+            self.eh.thread.target = match self.find_catcher(th, &exc, Some(region_idx)) {
                 Some((h, c)) => Target::Handler(h, c),
                 None => Target::Unhandled,
             };
         }
-        let selected = match self.eh.target {
+        let selected = match self.eh.thread.target {
             Target::Handler(h, c) if h == hidx => Some(c),
             Target::Handler(..) => region.clauses.iter().position(|c| matches!(c.kind, EhKind::Finally | EhKind::Fault)),
+            // Synchronized entries must release their lock, and the class
+            // guard catches exceptions escaping a .cctor outside its IL
+            // handler stack. Both boundaries must run exceptional cleanup.
+            Target::Unhandled if cx.proto.data.eh.transparent_adapter || self.in_class_initializer() =>
+                region.clauses.iter().position(|c| matches!(c.kind, EhKind::Finally | EhKind::Fault)),
             _ => None,
         };
         match selected {
@@ -561,18 +597,22 @@ impl Runtime {
                 let clause = &region.clauses[c];
                 match clause.kind {
                     EhKind::Catch(_) | EhKind::Filter { .. } => {
-                        self.eh.target = Target::None;
+                        self.eh.thread.target = Target::None;
                         th.set_slot(base + region.stack_reg as usize, exc);
                     }
                     EhKind::Finally | EhKind::Fault => {
-                        let Target::Handler(h, c) = self.eh.target else { unreachable!("a finally runs only for a recorded catcher") };
-                        th.set_slot(base + clause.cont_reg as usize, Value::I8(((h as i64) << 20) | c as i64));
+                        let continuation = match self.eh.thread.target {
+                            Target::Handler(h, c) => ((h as i64) << 20) | c as i64,
+                            Target::Unhandled => -1,
+                            Target::None => unreachable!("a finally needs an active exception search"),
+                        };
+                        th.set_slot(base + clause.cont_reg as usize, Value::I8(continuation));
                     }
                 }
                 Ok(ExtFlow::Jump(clause.entry_pc))
             }
             None => {
-                self.eh.continuing = Some(id);
+                self.eh.thread.continuing = Some(id);
                 Err(exc)
             }
         }
@@ -609,7 +649,8 @@ impl Runtime {
             let region = &cand.proto.data.eh.regions[cand.region];
             for (ci, clause) in region.clauses.iter().enumerate() {
                 let hit = match &clause.kind {
-                    EhKind::Catch(t) => self.is_instance(exc, *t),
+                    // Exception matching walks base classes, not implemented interfaces.
+                    EhKind::Catch(t) => !matches!(self.ts.ty(*t).kind, crate::types::TypeKind::Interface) && self.is_instance(exc, *t),
                     EhKind::Filter { func, nregs } => self.run_filter(th, exc, func, cand.base, *nregs),
                     EhKind::Finally | EhKind::Fault => false,
                 };
@@ -624,25 +665,25 @@ impl Runtime {
     fn run_filter(&mut self, th: &mut VmThread, exc: &Value, func: &Value, base: usize, nregs: usize) -> bool {
         let mut args: Vec<Value> = (0..nregs).map(|k| th.slot(base + k).clone()).collect();
         args.push(exc.clone());
-        let (continuing, target) = (self.eh.continuing, self.eh.target);
-        self.eh.filter_frames.push(base);
+        let (continuing, target) = (self.eh.thread.continuing, self.eh.thread.target);
+        self.eh.thread.filter_frames.push(base);
         let r = call1(self, th, func.clone(), &args);
-        self.eh.filter_frames.pop();
-        self.eh.continuing = continuing;
-        self.eh.target = target;
+        self.eh.thread.filter_frames.pop();
+        self.eh.thread.continuing = continuing;
+        self.eh.thread.target = target;
         matches!(r, Ok(v) if v.as_integer().is_some_and(|x| x != 0))
     }
 
     /// `Lang::throw_event`: whether the debugger sees this throw, and whether nothing catches it.
     pub(crate) fn debugger_throw(&mut self, th: &VmThread, exc: &Value) -> Option<bool> {
-        if self.eh.continuing.is_some_and(|id| id == exc.identity()) {
+        if self.eh.thread.continuing.is_some_and(|id| id == exc.identity()) {
             return None;
         }
         let mut caught = false;
         for cand in self.candidates(th, None) {
             for c in &cand.proto.data.eh.regions[cand.region].clauses {
                 caught |= match &c.kind {
-                    EhKind::Catch(t) => self.is_instance(exc, *t),
+                    EhKind::Catch(t) => !matches!(self.ts.ty(*t).kind, crate::types::TypeKind::Interface) && self.is_instance(exc, *t),
                     EhKind::Filter { .. } => true,
                     _ => false,
                 };

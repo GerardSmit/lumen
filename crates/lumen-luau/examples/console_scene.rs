@@ -2,8 +2,12 @@
 //! See docs/console-gc.md for commands and the limits of these measurements.
 use lumen_luau::obj::{live_objects, slab_bytes, Obj};
 use lumen_luau::{Runtime, Value};
-use lumen_vm::bytecode::jit::{self, JitMode};
+#[cfg(feature = "jit")]
+use lumen_vm::bytecode::jit::JitMode;
+#[cfg(feature = "llvm")]
+use lumen_vm::bytecode::jit;
 use lumen_vm::heap::{GcBox, CHUNK_BYTES, PROFILE};
+#[cfg(feature = "llvm")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,6 +19,7 @@ const FRAMES: usize = 1800;
 const BUDGET: usize = 512 << 10;
 const WORKSPACE: usize = 16 << 10;
 const WORK: usize = 128;
+#[cfg(feature = "llvm")]
 static INSTALLED: AtomicUsize = AtomicUsize::new(0);
 
 const SCENE: &[u8] = br#"
@@ -55,6 +60,9 @@ fn report(label: &str, times: &mut [Duration]) {
 
 fn main() {
     let llvm = std::env::args().skip(1).any(|s| s == "--llvm");
+    #[cfg(not(feature = "llvm"))]
+    assert!(!llvm, "--llvm requires the llvm feature");
+    #[cfg(feature = "llvm")]
     if llvm {
         jit::set_log_sink(|msg| {
             if msg.contains("installed LLVM code") {
@@ -63,9 +71,13 @@ fn main() {
         });
         jit::llvm::enable().expect("LLVM host library required for --llvm");
     }
+    #[cfg(feature = "jit")]
     JitMode::set_process_default(Some(if llvm { JitMode::Eager } else { JitMode::Off }));
     let mut rt = Runtime::new();
-    rt.native_all = llvm;
+    #[cfg(feature = "llvm")]
+    if llvm {
+        rt.native_all = true;
+    }
     let image = rt.compile_image(SCENE, "=scene").unwrap();
     let (main, _) = rt.load_image(&image).unwrap();
     let tick = rt.run_main(main, &[]).unwrap().remove(0);
@@ -105,7 +117,10 @@ fn main() {
     assert_eq!(reclaimed, FRAMES * 8);
     assert!(peak <= BUDGET);
     assert_eq!(rt.gc_workspace_bytes(), WORKSPACE);
+    #[cfg(feature = "llvm")]
     let installed = INSTALLED.load(Ordering::Relaxed);
+    #[cfg(not(feature = "llvm"))]
+    let installed = 0;
     assert!(!llvm || installed > 0, "no LLVM code installed");
     println!(
         "{PROFILE:?} chunk={CHUNK_BYTES} box={} image={} LLVM_installs={installed}",

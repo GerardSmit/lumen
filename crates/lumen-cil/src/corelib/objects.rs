@@ -7,6 +7,7 @@
 //! reach by name); [`replacement`] is for virtual methods, which are only reached through a
 //! vtable and so must not be bound at the call site.
 
+use crate::corelib::natives::reflection;
 use crate::heap::NativeEntry;
 use crate::objects::{chars_of, obj_of};
 use crate::runtime::{RtExc, Runtime};
@@ -84,7 +85,11 @@ fn array_obj<'a>(rt: &mut Runtime, v: &'a Value) -> Result<&'a crate::heap::Obj,
 }
 
 pub(crate) fn md_dim(o: &crate::heap::Obj, dim: usize) -> Option<(u32, i32)> {
-    let rank = o.method_table().rank as usize;
+    let mt = o.method_table();
+    if mt.shape == Shape::SzArray {
+        return (dim == 0).then(|| (o.len() as u32, 0));
+    }
+    let rank = mt.rank as usize;
     if dim >= rank {
         return None;
     }
@@ -109,7 +114,7 @@ pub(crate) fn clr_name(rt: &Runtime, t: crate::types::TypeId, with_args: bool) -
 }
 
 /// `Type.FullName`: the arguments of an instantiation are bracketed and assembly-qualified.
-fn clr_full_name(rt: &Runtime, t: crate::types::TypeId) -> String {
+pub(crate) fn clr_full_name(rt: &Runtime, t: crate::types::TypeId) -> String {
     clr_name_in(rt, t, true, true)
 }
 
@@ -134,12 +139,18 @@ fn clr_name_in(rt: &Runtime, t: crate::types::TypeId, with_args: bool, qualified
         }
         return s;
     }
-    if with_args && d.generic_params > 0 {
+    if let Some(sig) = rt.ts.function_signature(t).filter(|_| with_args) {
+        let name = |&ty| clr_name_in(rt, ty, true, false);
+        let args = sig.params.iter().chain(&sig.vararg_params).map(name).collect::<Vec<_>>();
+        return format!("{}({})", name(&sig.ret), args.join(", "));
+    }
+    if with_args && !qualified && d.generic_params > 0 {
         let names: Vec<String> = rt.ts.generic_param_infos(t).iter().map(|p| p.name.to_string()).collect();
         return format!("{}[{}]", d.name, names.join(","));
     }
     match (d.kind, d.element) {
         (TypeKind::SzArray, Some(e)) => format!("{}[]", clr_name_in(rt, e, with_args, qualified)),
+        (TypeKind::Array { rank: 1 }, Some(e)) => format!("{}[*]", clr_name_in(rt, e, with_args, qualified)),
         (TypeKind::Array { rank }, Some(e)) => format!("{}[{}]", clr_name_in(rt, e, with_args, qualified), ",".repeat(rank.saturating_sub(1) as usize)),
         (TypeKind::ByRef, Some(e)) => format!("{}&", clr_name_in(rt, e, with_args, qualified)),
         (TypeKind::Pointer, Some(e)) => format!("{}*", clr_name_in(rt, e, with_args, qualified)),
@@ -149,16 +160,18 @@ fn clr_name_in(rt: &Runtime, t: crate::types::TypeId, with_args: bool, qualified
 
 /// The display name of the assembly that declares `t` (an array's or instantiation's element or
 /// definition).
-fn assembly_of(rt: &Runtime, t: crate::types::TypeId) -> String {
-    let mut cur = t;
-    while let Some(e) = rt.ts.ty(cur).element {
-        cur = e;
-    }
-    let d = rt.ts.ty(cur);
+pub(crate) fn assembly_of(rt: &Runtime, t: crate::types::TypeId) -> String {
+    let d = rt.ts.ty(rt.ts.root_element(t));
     match d.generic_def.map_or(d.def, |g| rt.ts.ty(g).def) {
         Some(def) => rt.ts.universe.get(def.asm).display_name(),
         None => String::new(),
     }
+}
+
+/// The namespace belongs to the outermost declaring type.
+pub(crate) fn type_namespace(full: &str) -> Option<&str> {
+    let outer = full.split_once('+').map_or(full, |(outer, _)| outer);
+    outer.rsplit_once('.').map(|(ns, _)| ns)
 }
 
 /// The part of a full name after the namespace and any enclosing type; a bracketed argument
@@ -173,8 +186,10 @@ pub(crate) fn simple_name(full: &str) -> &str {
 pub fn lookup(key: &str) -> Option<NativeEntry> {
     Some(match key {
         "System.Array::Clear(?)" | "System.Array::Clear(?,i4,i4)" => array_clear,
-        "System.Array::Copy(?,?,i4)" | "System.Array::Copy(?,?,i8)" => |rt, a| array_copy(rt, &a[0], 0, &a[1], 0, &a[2]),
-        "System.Array::Copy(?,i4,?,i4,i4)" | "System.Array::Copy(?,i8,?,i8,i8)" => |rt, a| array_copy(rt, &a[0], int_arg(&a[1]), &a[2], int_arg(&a[3]), &a[4]),
+        "System.Array::Copy(?,?,i4)" | "System.Array::Copy(?,?,i8)" => |rt, a| array_copy(rt, &a[0], &a[1], None, &a[2]),
+        "System.Array::Copy(?,i4,?,i4,i4)" | "System.Array::Copy(?,i8,?,i8,i8)" => |rt, a| {
+            array_copy(rt, &a[0], &a[2], Some((int_arg(&a[1]), int_arg(&a[3]))), &a[4])
+        },
         "System.String::get_Length()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.len()) as i32)),
         "System.String::get_Chars(i4)" => |rt, a| {
             let c = str_arg(rt, &a[0])?;
@@ -275,10 +290,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
         "System.String::IsNullOrEmpty(string)" => |_, a| bool_(chars_of(&a[0]).is_none_or(|c| c.is_empty())),
         "System.String::Substring(i4)" => |rt, a| substring(rt, &a[0], int_arg(&a[1]), None),
         "System.String::Substring(i4,i4)" => |rt, a| substring(rt, &a[0], int_arg(&a[1]), Some(int_arg(&a[2]))),
-        "System.String::Intern(string)" => |rt, a| {
-            let c = str_arg(rt, &a[0])?;
-            rt.intern_u16(&c)
-        },
+        "System.String::Intern(string)" => |rt, a| rt.intern_instance(&a[0]),
         "System.Object::GetType()" => |rt, a| {
             let Some(t) = rt.type_of_value(&a[0]) else { return rt.null_ref() };
             rt.type_object(t)
@@ -320,7 +332,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
                 return if d == 0 { Ok(Value::i4(o.len() as i32 - 1)) } else { Err(rt.exc(RtExc::IndexOutOfRange)) };
             }
             match md_dim(o, d) {
-                Some((n, lb)) => Ok(Value::i4(lb + n as i32 - 1)),
+                Some((n, lb)) => Ok(Value::i4(lb.wrapping_add(n as i32).wrapping_sub(1))),
                 None => Err(rt.exc(RtExc::IndexOutOfRange)),
             }
         },
@@ -383,6 +395,9 @@ pub fn replacement(key: &str) -> Option<NativeEntry> {
         },
         "System.RuntimeType::get_FullName()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
+            if !reflection::has_full_name(rt, t) {
+                return Ok(Value::Null);
+            }
             let full = clr_full_name(rt, t);
             rt.new_string(&full)
         },
@@ -393,37 +408,12 @@ pub fn replacement(key: &str) -> Option<NativeEntry> {
         },
         "System.RuntimeType::get_Namespace()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
-            let full = clr_name(rt, t, false);
-            let outer = full.split('+').next().unwrap_or(&full);
-            match outer.rsplit_once('.') {
-                Some((ns, _)) => rt.new_string(ns),
-                None => Ok(Value::Null),
+            if matches!(rt.ts.ty(t).kind, TypeKind::GenericParam { .. }) {
+                return Ok(Value::Null);
             }
-        },
-        "System.RuntimeType::get_IsEnum()" => |rt, a| {
-            let t = type_name_of(rt, &a[0])?;
-            bool_(rt.ts.ty(t).kind == TypeKind::Enum)
-        },
-        "System.RuntimeType::get_IsValueType()" => |rt, a| {
-            let t = type_name_of(rt, &a[0])?;
-            bool_(rt.ts.is_value_type(t))
-        },
-        "System.RuntimeType::get_IsInterface()" => |rt, a| {
-            let t = type_name_of(rt, &a[0])?;
-            bool_(rt.ts.ty(t).kind == TypeKind::Interface)
-        },
-        "System.RuntimeType::get_IsArray()" => |rt, a| {
-            let t = type_name_of(rt, &a[0])?;
-            bool_(matches!(rt.ts.ty(t).kind, TypeKind::SzArray | TypeKind::Array { .. }))
-        },
-        "System.RuntimeType::get_IsClass()" => |rt, a| {
-            let t = type_name_of(rt, &a[0])?;
-            bool_(matches!(rt.ts.ty(t).kind, TypeKind::Class | TypeKind::Delegate | TypeKind::SzArray | TypeKind::Array { .. }))
-        },
-        "System.RuntimeType::get_BaseType()" => |rt, a| {
-            let t = type_name_of(rt, &a[0])?;
-            match rt.ts.base_of(t) {
-                Some(b) => rt.type_object(b),
+            let full = clr_name(rt, t, false);
+            match type_namespace(&full) {
+                Some(ns) => rt.new_string(ns),
                 None => Ok(Value::Null),
             }
         },
@@ -433,11 +423,6 @@ pub fn replacement(key: &str) -> Option<NativeEntry> {
                 Some(e) => rt.type_object(e),
                 None => Ok(Value::Null),
             }
-        },
-        "System.RuntimeType::IsAssignableFrom(?)" => |rt, a| {
-            let t = type_name_of(rt, &a[0])?;
-            let Some(from) = rt.type_of_type_object(&a[1]) else { return bool_(false) };
-            bool_(rt.ts.is_assignable(from, t))
         },
         "System.RuntimeType::IsInstanceOfType(object)" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
@@ -488,9 +473,9 @@ fn array_clear(rt: &mut Runtime, args: &[Value]) -> R {
     Ok(Value::Null)
 }
 
-/// `Array.Copy` of one-dimensional arrays: references moved are counted, and a copy between
-/// arrays of different reference types checks each element.
-fn array_copy(rt: &mut Runtime, src: &Value, src_index: i64, dst: &Value, dst_index: i64, len: &Value) -> Result<Value, Value> {
+/// Array.Copy uses flat offsets relative to the first dimension's lower bound.
+/// A copy between arrays of different reference types checks each element.
+fn array_copy(rt: &mut Runtime, src: &Value, dst: &Value, indices: Option<(i64, i64)>, len: &Value) -> Result<Value, Value> {
     let len = len.as_integer().unwrap_or(0);
     let (Some(so), Some(dobj)) = (obj_of(src).filter(|o| o.is_managed()), obj_of(dst).filter(|o| o.is_managed())) else {
         let which = if src.is_null() { "sourceArray" } else { "destinationArray" };
@@ -500,22 +485,26 @@ fn array_copy(rt: &mut Runtime, src: &Value, src_index: i64, dst: &Value, dst_in
     if !matches!(smt.shape, Shape::SzArray | Shape::MdArray) || !matches!(dmt.shape, Shape::SzArray | Shape::MdArray) {
         return Err(arg_error(rt, "System.ArgumentException", "The object must be an array."));
     }
-    if smt.rank != dmt.rank {
+    if smt.rank.max(1) != dmt.rank.max(1) {
         return Err(arg_error(rt, "System.RankException", "Source and destination arrays must have the same number of dimensions."));
     }
     if len < 0 {
         return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Non-negative number required. (Parameter 'length')"));
     }
+    let (src_index, dst_index) = indices.map_or((0, 0), |(src, dst)| {
+        let lower = |o| i64::from(md_dim(o, 0).map_or(0, |(_, lb)| lb));
+        (src.saturating_sub(lower(so)), dst.saturating_sub(lower(dobj)))
+    });
     if src_index < 0 {
         return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Number was less than the array's lower bound in the first dimension. (Parameter 'sourceIndex')"));
     }
     if dst_index < 0 {
         return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Number was less than the array's lower bound in the first dimension. (Parameter 'destinationIndex')"));
     }
-    if src_index + len > so.len() as i64 {
+    if src_index.saturating_add(len) > so.len() as i64 {
         return Err(arg_error(rt, "System.ArgumentException", "Source array was not long enough. Check the source index, length, and the array's lower bounds. (Parameter 'sourceArray')"));
     }
-    if dst_index + len > dobj.len() as i64 {
+    if dst_index.saturating_add(len) > dobj.len() as i64 {
         return Err(arg_error(rt, "System.ArgumentException", "Destination array was not long enough. Check the destination index and length, and the array's lower bounds. (Parameter 'destinationArray')"));
     }
     let (n, si, di) = (len as usize, src_index as usize, dst_index as usize);

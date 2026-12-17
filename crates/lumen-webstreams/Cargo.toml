@@ -10,21 +10,26 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen-host = { path = "../lumen-host", default-features = false }
+lumen-host = { path = "../lumen-host", default-features = false, optional = true }
 
 [build-dependencies]
-lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler"] }
+lumen-aot = { path = "../lumen-aot", default-features = false, features = ["bundle"], optional = true }
 
 [dev-dependencies]
 lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler"] }
 lumen-host = { path = "../lumen-host", default-features = false, features = ["compiler"] }
-lumen-runtime = { path = "../lumen-runtime" }
+lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "fetch", "timers"] }
 
 [features]
-default = ["compiler", "jit", "typed"]
-compiler = ["lumen-host/compiler"]
+default = ["compiler", "jit", "typed", "precompile"]
+precompile = ["compiler", "dep:lumen-aot"]
+compiler = ["dep:lumen-host", "lumen-host/compiler"]
 jit = ["compiler", "lumen-host/jit"]
 typed = ["compiler", "lumen-host/typed"]
+
+[[test]]
+name = "browser_streams"
+required-features = ["compiler"]
 
 [lints]
 workspace = true

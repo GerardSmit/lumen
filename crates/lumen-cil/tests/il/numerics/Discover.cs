@@ -40,14 +40,20 @@ static class Discover
     static void Main(string[] args)
     {
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-        var assembly = typeof(System.Numerics.Tests.Vector3Tests).Assembly;
+        // The driver and discovery tool reference the same upstream binary.
+        // Load it only here, never on a Lumen test path.
+        var assembly = Assembly.LoadFrom(args[1]);
         using var calls = new StreamWriter(args[0]);
         foreach (var t in assembly.GetExportedTypes().OrderBy(t => t.FullName, StringComparer.Ordinal))
         foreach (var m in t.GetMethods().OrderBy(m => m.Name, StringComparer.Ordinal))
         {
             var fact = m.GetCustomAttribute<FactAttribute>();
             if (fact == null) continue;
-            if (m.ContainsGenericParameters || m.ReturnType != typeof(void) || fact.Skip != null)
+            // The generated call must preserve xUnit's fixture lifetime.
+            // Report unsupported fixtures instead of silently omitting rows.
+            if (m.ContainsGenericParameters || m.ReturnType != typeof(void) || fact.Skip != null ||
+                (!m.IsStatic && (t.IsAbstract || t.GetConstructor(Type.EmptyTypes) == null ||
+                    typeof(IDisposable).IsAssignableFrom(t) || typeof(IAsyncLifetime).IsAssignableFrom(t))))
                 throw new NotSupportedException($"Check eligibility of {t.FullName}.{m.Name}");
             var param = m.GetParameters();
             var data = m.GetCustomAttributes<DataAttribute>().SelectMany(a => a.GetData(m)).ToList();
@@ -56,7 +62,8 @@ static class Discover
             for (int i = 0; i < data.Count; i++)
             {
                 if (param.Length != data[i].Length) throw new InvalidDataException(m.Name);
-                var receiver = m.IsStatic ? t.FullName : $"new {t.FullName}()";
+                var name = t.FullName.Replace('+', '.');
+                var receiver = m.IsStatic ? name : $"new {name}()";
                 var values = string.Join(", ", data[i].Select((item, p) => Literal(item, param[p].ParameterType)));
                 calls.WriteLine($"{t.FullName}\t{m.Name}\t{i}\t{receiver}.{m.Name}({values});");
             }

@@ -233,6 +233,7 @@ fn start(interp: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Val
     let parcel = parcel?;
     let link = Link::new(host.clone(), limits);
     let job = Job {
+        #[cfg(feature = "jit")]
         jit_mode: interp.jit_mode,
         link: link.clone(),
         parcel,

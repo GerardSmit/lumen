@@ -233,6 +233,8 @@
 
 mod convert;
 mod desc;
+#[cfg(feature = "freestanding")]
+pub mod freestanding;
 mod host;
 pub mod hosts;
 mod callback;

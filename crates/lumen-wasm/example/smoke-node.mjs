@@ -12,7 +12,23 @@ import { runSmoke } from './smoke-runner.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = process.argv[2] || join(here, 'pkg-node');
-const { RuntimeSession } = createRequire(import.meta.url)(join(pkg, 'lumen_wasm.js'));
+const api = createRequire(import.meta.url)(join(pkg, 'lumen_wasm.js'));
+const { RuntimeSession, Session } = api;
+const jit = typeof api.jitStats === 'function';
+const requested = process.env.LUMEN_WASM_JIT;
+if (requested !== undefined && jit !== (requested !== '0')) {
+  throw new Error('The selected package does not match LUMEN_WASM_JIT.');
+}
+for (const fn of [api.setVmJit, api.enableVmJitLog, Session.prototype.setJit]) {
+  if ((typeof fn === 'function') !== jit) throw new Error('Incomplete JIT feature selection.');
+}
+const bare = new Session();
+try {
+  const result = bare.eval('function add(x) { return x + 1; } add(41)');
+  if (!result.ok || result.value !== '42') throw new Error(result.error || 'Bare Session failed.');
+} finally {
+  bare.free();
+}
 
 // The asset server runs on a thread of its own: the runtime blocks this thread in
 // `Atomics.wait` during a sync fs call, so a server here could never answer it.

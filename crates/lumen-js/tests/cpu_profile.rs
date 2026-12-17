@@ -1,7 +1,11 @@
 //! The sampling CPU profiler attributes a hot loop to the function running it, with its callers
 //! above it, on the tree-walker, the bytecode interpreter and the JIT; it records nothing unless
 //! started.
-use lumen_js::{bytecode::Tier, Completion, Engine, JitMode};
+
+#[path = "support/mode.rs"]
+mod mode;
+use lumen_js::{Completion, Engine};
+use mode::Mode;
 
 const HZ: u32 = 2000;
 
@@ -50,39 +54,38 @@ fn split(folded: &str) -> (u64, u64) {
     (inner, outer)
 }
 
-fn profiled(tier: Tier, jit: JitMode) -> String {
-    let mut engine = Engine::new();
-    engine.set_tier(tier);
-    engine.set_tier_threshold(0);
-    engine.set_jit_mode(jit);
+fn profiled(mode: Mode) -> String {
+    let mut engine = mode.engine(0);
     engine.start_cpu_profile(None, HZ);
     run(&mut engine);
     engine.cpu_profile_folded().unwrap()
 }
 
-fn check(tier: Tier, jit: JitMode) {
-    let folded = profiled(tier, jit);
+fn check(mode: Mode) {
+    let folded = profiled(mode);
     let (inner, outer) = split(&folded);
-    assert!(inner > 0, "{tier:?} {jit:?}: no outer;inner stacks in\n{folded}");
+    assert!(inner > 0, "{mode:?}: no outer;inner stacks in\n{folded}");
     assert!(
         inner > outer,
-        "{tier:?} {jit:?}: inner {inner} should dominate outer {outer}\n{folded}"
+        "{mode:?}: inner {inner} should dominate outer {outer}\n{folded}"
     );
 }
 
 #[test]
 fn tree_walker_attributes_the_hot_loop_to_inner() {
-    check(Tier::Interp, JitMode::Disabled);
+    check(Mode::Interp);
 }
 
 #[test]
 fn bytecode_interpreter_attributes_the_hot_loop_to_inner() {
-    check(Tier::Bytecode, JitMode::Disabled);
+    check(Mode::Bytecode);
 }
 
+#[cfg(feature = "jit")]
 #[test]
-fn default_tier_attributes_the_hot_loop_to_inner() {
-    check(Tier::Bytecode, JitMode::Hot);
+fn native_tiers_attribute_the_hot_loop_to_inner() {
+    check(Mode::Hot);
+    check(Mode::Eager);
 }
 
 #[test]

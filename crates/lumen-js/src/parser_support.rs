@@ -1,3 +1,4 @@
+/// A parse-phase failure, reported to ECMAScript callers as a SyntaxError.
 #[derive(Debug, Clone)]
 pub struct ParseError {
     pub message: String,
@@ -5,6 +6,23 @@ pub struct ParseError {
     /// The parse failed because the input ended too soon (error at the EOF token, or the lexer ran
     /// out mid-construct). A REPL uses this to keep reading lines instead of reporting the error.
     pub at_eof: bool,
+}
+
+impl ParseError {
+    pub(crate) fn unavailable(message: &'static str) -> Self {
+        Self { message: message.into(), line: 0, at_eof: false }
+    }
+}
+
+pub(crate) fn jsx_path(key: &str) -> Option<bool> {
+    let path = key.split(['?', '#']).next().unwrap_or(key);
+    if path.ends_with(".tsx") {
+        Some(true)
+    } else if path.ends_with(".jsx") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +78,7 @@ pub(crate) fn enter_template_sites(
     TEMPLATE_SITES.with(|current| std::mem::replace(&mut *current.borrow_mut(), state))
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn template_site(
     src: &crate::srctext::Src,
     offset: u32,

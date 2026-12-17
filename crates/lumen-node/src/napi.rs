@@ -1911,7 +1911,7 @@ pub fn keep_napi_exports() {
     std::hint::black_box(anchors);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     use std::ffi::CString;

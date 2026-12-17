@@ -5,7 +5,7 @@
 //! (SPKI / PKCS#8) or raw bytes and passes it to the ops that need it.
 //!
 //! Symmetric ciphers, EC and EdDSA run on RustCrypto. RSA, DSA, finite-field DH, primes and their
-//! key generation go through `lumen_crypto::backend()` (the system OpenSSL when it loads, RustCrypto
+//! key generation go through `lumen_crypto::try_backend()` (the system OpenSSL when it loads, RustCrypto
 //! otherwise); this crate only adapts its neutral types and errors.
 //!
 //! Each submodule declares a `#[lumen_bind::module]`; `op_crypto_binding` (called once by

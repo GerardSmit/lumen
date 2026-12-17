@@ -9,15 +9,16 @@
 #include "benchmark.h"
 #include "console_gc.h"
 
-#ifdef LUMEN_TESTS
-#define LUMEN_LINE(y, line) WHBLogPrint(line)
-#define LUMEN_LOG(text) OSReport("%s", text)
-#include "test_report.h"
-#else
 static uint32_t ticks(void) {
     return (uint32_t)OSGetTick();
 }
 
+#ifdef LUMEN_TESTS
+#define LUMEN_LINE(y, line) WHBLogPrint(line)
+#define LUMEN_LOG(text) OSReport("%s", text)
+#define LUMEN_TEST_HALT() while (WHBProcIsRunning()) { WHBLogConsoleDraw(); OSSleepTicks(OSMillisecondsToTicks(100)); }
+#include "test_report.h"
+#else
 static unsigned micros(uint32_t delta) {
     return (unsigned)OSTicksToMicroseconds(delta);
 }
@@ -51,6 +52,7 @@ int main(void) {
     __asm__ volatile ("mffs %0" : "=f"(fpscr.f) : : "memory");
     ieee.bits = fpscr.bits & ~UINT64_C(4);
     __asm__ volatile ("mtfsf 255,%0" : : "f"(ieee.f) : "memory");
+    (void)ticks;
     lumen_report();
     __asm__ volatile ("mtfsf 255,%0" : : "f"(fpscr.f) : "memory");
 #else

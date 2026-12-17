@@ -16,6 +16,8 @@
 #ifdef LUMEN_TESTS
 #define LUMEN_LINE(y, line) printf("%s\n", line)
 #define LUMEN_LOG(text) SYS_Report("%s", text)
+#define LUMEN_TEST_HALT() do { fflush(stdout); for (;;) VIDEO_WaitVSync(); } while (0)
+#define LUMEN_TEST_CLOCK gettick
 #include "test_report.h"
 #endif
 

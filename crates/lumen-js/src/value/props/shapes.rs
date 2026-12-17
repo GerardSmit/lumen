@@ -177,6 +177,7 @@ pub(crate) fn proto_epoch_addr() -> usize {
 
 /// The shared shape with id `id` (a creation IC's recorded child), or `None` once it has been
 /// reclaimed. The fills that record ids only ever record shared ones.
+#[cfg(any(test, feature = "compiler"))]
 pub(super) fn shape_by_id(id: u32) -> Option<Rc<Shape>> {
     with_shapes(|t| t.tree.by_id(id).cloned())
 }

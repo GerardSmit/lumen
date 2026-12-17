@@ -14,8 +14,11 @@ mod finalizers;
 pub mod generics;
 pub mod heap;
 pub mod image;
+#[cfg(feature = "jit")]
 pub mod jit;
 pub mod lang;
+#[cfg(feature = "llvm")]
+mod llvm;
 pub mod metadata;
 pub mod objects;
 pub mod pinvoke;

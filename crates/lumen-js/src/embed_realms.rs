@@ -764,13 +764,7 @@ impl Interp {
         strict: bool,
         source_name: Option<&str>,
     ) -> Result<Result<Value, Value>, HostRealmEvalError> {
-        if crate::native_ops::dynamic_code_disabled() {
-            return Err(HostRealmEvalError::Parse(crate::ParseError {
-                message: "dynamic code is unavailable in native execution".into(),
-                line: 0,
-                at_eof: false,
-            }));
-        }
+        crate::native_ops::require_compiler(crate::native_ops::DYNAMIC_CODE).map_err(HostRealmEvalError::Parse)?;
         let body = crate::parser::parse_script(source, strict).map_err(|error| {
             HostRealmEvalError::Parse(crate::ParseError {
                 message: error.message,
@@ -790,13 +784,7 @@ impl Interp {
         source: Rc<str>,
         strict: bool,
     ) -> Result<Result<Value, Value>, HostRealmEvalError> {
-        if crate::native_ops::dynamic_code_disabled() {
-            return Err(HostRealmEvalError::Parse(crate::ParseError {
-                message: "source snapshots are unavailable in the Aot profile".into(),
-                line: 0,
-                at_eof: false,
-            }));
-        }
+        crate::native_ops::require_compiler(crate::native_ops::SNAPSHOTS).map_err(HostRealmEvalError::Parse)?;
         let body = crate::snapshot::decode_shared(bytes, source.into()).map_err(|message| {
             HostRealmEvalError::Parse(crate::ParseError {
                 message,
@@ -1290,7 +1278,7 @@ impl Drop for RestoreRealmOnDrop {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     use crate::embed::{abrupt_value, OpError, OpResult};

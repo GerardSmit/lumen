@@ -4,10 +4,17 @@
 //!
 //! Calls to import N use an external C function `lumen_import_N`. `SymbolAddr`
 //! reads the address stored in the external slot `lumen_symbol_N`. A trap calls
-//! `void lumen_trap(uint32_t)`, which must not return. Front ends can lower
+//! `void lumen_trap(uint32_t)`, which must not return. ELF builds with line
+//! tables use `void lumen_trap_at(uint32_t, const void *pc, const void *ra)`.
+//! Front ends can lower
 //! imports to indirect calls first, as the VM does for per-instance bindings.
 
+mod abi;
 mod api;
+mod contract;
+mod debug;
+mod link;
+mod start;
 mod lower;
 mod target;
 #[cfg(test)]
@@ -18,6 +25,7 @@ use api::*;
 use std::ffi::{CStr, CString};
 use std::ptr;
 
+pub use contract::{Import, Unwind};
 pub use target::TargetSpec;
 
 /// One LLVM module. Its context, builder and all IR values stay on the creating thread.
@@ -27,6 +35,12 @@ pub struct Module {
     raw: Mod,
     machine: Machine,
     tuning: Option<target::Tuning>,
+    #[cfg(feature = "llvm-loop-simd")]
+    loop_simd: bool,
+    contract: contract::Contract,
+    source: Option<String>,
+    // Signature and native-pointer arguments for previously defined local callees.
+    locals: std::collections::BTreeMap<u32, (crate::ir::Signature, abi::Abi)>,
 }
 
 impl Drop for Module {
@@ -59,8 +73,9 @@ fn public_symbol(symbol: &str) -> Result<CString, String> {
     if symbol.is_empty()
         || symbol.starts_with("llvm.")
         || symbol.starts_with("lumen_import_")
+        || symbol.starts_with("lumen_local_")
         || symbol.starts_with("lumen_symbol_")
-        || symbol == "lumen_trap"
+        || matches!(symbol, "lumen_trap" | "lumen_trap_at")
     {
         return Err(format!("invalid or reserved LLVM symbol {symbol:?}"));
     }
@@ -81,14 +96,27 @@ impl Module {
                 raw,
                 machine: Machine::NULL,
                 tuning: None,
+                locals: Default::default(),
+                contract: Default::default(),
+                source: None,
+                #[cfg(feature = "llvm-loop-simd")]
+                loop_simd: false,
             })
         }
+    }
+
+    /// Lower independent f32 loop recurrences in subsequently defined
+    /// functions as register vectors when supported by the selected target.
+    /// Use with an optimizing pipeline to fold lane extracts and shuffles.
+    #[cfg(feature = "llvm-loop-simd")]
+    pub fn enable_loop_simd(&mut self) {
+        self.loop_simd = true;
     }
 
     /// Add a function with the specified external symbol. As for the native backends,
     /// the front end chooses pointer width and is responsible for target data layouts.
     pub fn define(&mut self, symbol: &str, function: &Function) -> Result<(), String> {
-        lower::define(self, symbol, function, &[])
+        self.define_with_pointer_params(symbol, function, &[])
     }
 
     /// Like [`Self::define`], with selected I64 address arguments exposed
@@ -100,10 +128,62 @@ impl Module {
         function: &Function,
         indices: &[usize],
     ) -> Result<(), String> {
-        lower::define(self, symbol, function, indices)
+        self.define_with_frame(symbol, function, indices, 0)
     }
 
-    /// Defined symbols, excluding imported functions and LLVM intrinsics.
+    /// Like [`Self::define_with_pointer_params`]. If `frame_bytes` is nonzero
+    /// the last I64 argument is supplied by a private, eight-byte aligned
+    /// stack allocation. It is absent from the external signature. As with
+    /// any stack address, the front end must prevent out-of-bounds accesses
+    /// and references escaping the call.
+    pub fn define_with_frame(
+        &mut self,
+        symbol: &str,
+        function: &Function,
+        indices: &[usize],
+        frame_bytes: u32,
+    ) -> Result<(), String> {
+        let abi = abi::Abi { pointers: indices.to_vec(), ..Default::default() };
+        lower::define(self, public_symbol(symbol)?, function, &abi, frame_bytes, None)
+    }
+
+    /// Supply a module-local body for an import before defining its callers.
+    /// The signature used by `import_function` excludes the private frame.
+    /// Pointer arguments are I64 in shared SSA and native pointers in LLVM.
+    /// Each (first, count) in `values` identifies the lanes of one by-value
+    /// aggregate. On SIMD targets they may share a vector register.
+    pub fn define_local(
+        &mut self,
+        id: u32,
+        function: &Function,
+        indices: &[usize],
+        values: &[(usize, usize)],
+        frame_bytes: u32,
+        no_inline: bool,
+    ) -> Result<(), String> {
+        if id >= crate::atomics::ADD32 || self.contract.functions.contains_key(&id) {
+            return Err(format!("reserved LLVM import id {id}"));
+        }
+        let name = CString::new(format!("lumen_local_{id}")).unwrap();
+        let mut sig = function.sig.clone();
+        if frame_bytes != 0 {
+            sig.params.pop();
+        }
+        let abi = abi::Abi::private(self, &sig, indices, values)?;
+        if self.locals.contains_key(&id) {
+            return Err(format!("duplicate LLVM local id {id}"));
+        }
+        // Make the checked signature available to a self call during lowering.
+        // The function is already present in LLVM by the time calls are built.
+        self.locals.insert(id, (sig, abi.clone()));
+        if let Err(why) = lower::define(self, name, function, &abi, frame_bytes, Some(no_inline)) {
+            self.locals.remove(&id);
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    /// Exported definitions, excluding imports, private helpers and intrinsics.
     pub fn functions(&self) -> Vec<String> {
         let mut names = Vec::new();
         // SAFETY: LLVM owns the list and names, copied here before the module
@@ -111,7 +191,7 @@ impl Module {
         unsafe {
             let mut f = (self.api.LLVMGetFirstFunction)(self.raw);
             while f != Val::NULL {
-                if (self.api.LLVMIsDeclaration)(f) == 0 {
+                if (self.api.LLVMIsDeclaration)(f) == 0 && (self.api.LLVMGetLinkage)(f) == 0 {
                     let mut len = 0;
                     let p = (self.api.LLVMGetValueName2)(f, &mut len);
                     if len > 0 {
@@ -125,6 +205,15 @@ impl Module {
         names
     }
 
+    // The initializer must be an LLVM constant in this module's context.
+    unsafe fn constant_global(&self, name: &CStr, init: Val) -> Val {
+        let api = self.api;
+        let global = (api.LLVMAddGlobal)(self.raw, (api.LLVMTypeOf)(init), name.as_ptr());
+        (api.LLVMSetInitializer)(global, init);
+        (api.LLVMSetGlobalConstant)(global, 1);
+        global
+    }
+
     /// Publish an array of C `{const char *name, void (*entry)(void)}` pairs
     /// ending in two nulls. Entries keep their own function signatures. This
     /// lets a static or dynamic linker resolve them without an LLVM runtime.
@@ -134,7 +223,8 @@ impl Module {
         // SAFETY: all constants and globals are owned by this context. Each
         // pair consists of two opaque pointers in the target's C layout.
         unsafe {
-            if (api.LLVMGetNamedGlobal)(self.raw, symbol.as_ptr()) != Val::NULL
+            if self.contract.reserved(&symbol)
+                || (api.LLVMGetNamedGlobal)(self.raw, symbol.as_ptr()) != Val::NULL
                 || (api.LLVMGetNamedFunction)(self.raw, symbol.as_ptr()) != Val::NULL
             {
                 return Err("duplicate LLVM export table symbol".into());
@@ -143,20 +233,14 @@ impl Module {
             let pair = |name, entry| {
                 (api.LLVMConstStructInContext)(self.context, [name, entry].as_mut_ptr(), 2, 0)
             };
-            let constant = |name, init| {
-                let global = (api.LLVMAddGlobal)(self.raw, (api.LLVMTypeOf)(init), name);
-                (api.LLVMSetInitializer)(global, init);
-                (api.LLVMSetGlobalConstant)(global, 1);
-                global
-            };
             let mut f = (api.LLVMGetFirstFunction)(self.raw);
             while f != Val::NULL {
-                if (api.LLVMIsDeclaration)(f) == 0 {
+                if (api.LLVMIsDeclaration)(f) == 0 && (api.LLVMGetLinkage)(f) == 0 {
                     let mut len = 0;
                     let text = (api.LLVMGetValueName2)(f, &mut len);
                     let len = u32::try_from(len).map_err(|_| "LLVM function name too long")?;
                     let init = (api.LLVMConstStringInContext)(self.context, text, len, 0);
-                    let name = constant(c"".as_ptr(), init);
+                    let name = self.constant_global(c"", init);
                     (api.LLVMSetLinkage)(name, 9); // LLVMPrivateLinkage
                     rows.push(pair(name, f));
                 }
@@ -167,7 +251,11 @@ impl Module {
             rows.push(end);
             let table =
                 (api.LLVMConstArray2)((api.LLVMTypeOf)(end), rows.as_mut_ptr(), rows.len() as u64);
-            let var = constant(symbol.as_ptr(), table);
+            let var = self.constant_global(&symbol, table);
+            if self.contract.elf {
+                let section = CString::new(format!(".rodata.{}", symbol.to_string_lossy())).unwrap();
+                (api.LLVMSetSection)(var, section.as_ptr());
+            }
             if self.target().is_some_and(|t| t.contains("windows")) {
                 (api.LLVMSetDLLStorageClass)(var, 2); // LLVMDLLExportStorageClass
             }
@@ -211,6 +299,14 @@ impl Module {
             }
         }
         self.verify()
+    }
+
+    /// Version of the dynamically loaded producer, independent of rustc.
+    pub fn llvm_version(&self) -> (u32, u32, u32) {
+        let (mut major, mut minor, mut patch) = (0, 0, 0);
+        // SAFETY: all three outputs are writable unsigned integers.
+        unsafe { (self.api.LLVMGetVersion)(&mut major, &mut minor, &mut patch) };
+        (major, minor, patch)
     }
 
     /// Standard LLVM bitcode, suitable for feeding directly to Clang or LTO.
@@ -267,6 +363,11 @@ impl Module {
                 raw,
                 machine: Machine::NULL,
                 tuning: None,
+                locals: Default::default(),
+                contract: Default::default(),
+                source: None,
+                #[cfg(feature = "llvm-loop-simd")]
+                loop_simd: false,
             };
             module.verify()?;
             Ok(module)

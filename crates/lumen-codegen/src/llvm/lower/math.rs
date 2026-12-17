@@ -70,10 +70,8 @@ impl Lower<'_> {
         self.intrinsic(name, &mut [ty], &mut [a])
     }
 
-    pub(super) unsafe fn binary(&self, op: BinaryOp, x: Value, y: Value) -> Val {
+    pub(super) unsafe fn binary(&self, op: BinaryOp, t: Type, a: Val, b: Val) -> Val {
         use BinaryOp::*;
-        let (a, b) = (self.v(x), self.v(y));
-        let t = self.f.value_type(x);
         let bits = t.bits();
         let opcode = match op {
             Iadd => op::ADD,

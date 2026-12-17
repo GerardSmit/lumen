@@ -154,77 +154,41 @@ pub fn alloc_pages(len: usize) -> *mut u8 {
     unsafe { sys::alloc_data(len) }
 }
 
-/// Actual OS mapping granule used to separate executable code from writable GOT pages.
-pub fn host_page_size() -> u32 {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct SystemInfo {
-            oem_id: u32,
-            page_size: u32,
-            minimum_address: *mut u8,
-            maximum_address: *mut u8,
-            processor_mask: usize,
-            processor_count: u32,
-            processor_type: u32,
-            allocation_granularity: u32,
-            processor_level: u16,
-            processor_revision: u16,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetSystemInfo(info: *mut SystemInfo);
-        }
-        let mut info = core::mem::MaybeUninit::<SystemInfo>::uninit();
-        unsafe {
-            GetSystemInfo(info.as_mut_ptr());
-            info.assume_init().page_size
-        }
-    }
-    #[cfg(unix)]
-    {
-        unsafe extern "C" {
-            fn getpagesize() -> i32;
-        }
-        return unsafe { getpagesize() }.max(0) as u32;
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        return 65536;
-    }
-    #[cfg(not(any(windows, unix, target_arch = "wasm32")))]
-    {
-        4096
-    }
-}
+pub use crate::sysinfo::host_page_size;
 
 /// Native image mappings share the OS page primitives with JIT mappings, but
 /// seal only their code prefix; the following GOT pages remain writable.
+#[cfg(feature = "native")]
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 pub(crate) unsafe fn alloc_native_image(len: usize) -> *mut u8 {
     sys::alloc_data(len)
 }
 
+#[cfg(feature = "native")]
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 pub(crate) unsafe fn seal_native_code(base: *mut u8, code_len: usize) -> bool {
     sys::make_exec(base, code_len)
 }
 
+#[cfg(feature = "native")]
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 pub(crate) unsafe fn free_native_image(base: *mut u8, len: usize) {
     sys::free_exec(base, len)
 }
 
+#[cfg(feature = "native")]
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn alloc_native_image(len: usize) -> *mut u8 {
     sys::alloc(len)
 }
 
+#[cfg(feature = "native")]
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn seal_native_image(base: *mut u8, mapped_len: usize, code_len: usize) -> bool {
     sys::seal_native_image(base, mapped_len, code_len)
 }
 
+#[cfg(feature = "native")]
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn free_native_image(base: *mut u8, len: usize) {
     sys::free_native_image(base, len)
@@ -313,6 +277,7 @@ mod sys {
         true
     }
 
+    #[cfg(feature = "native")]
     pub unsafe fn seal_native_image(base: *mut u8, mapped_len: usize, code_len: usize) -> bool {
         // GOT pages need ordinary RW memory: the thread's JIT write-protect
         // state would otherwise make the mutable GOT inaccessible while running.
@@ -332,6 +297,7 @@ mod sys {
         true
     }
 
+    #[cfg(feature = "native")]
     pub unsafe fn free_native_image(mem: *mut u8, len: usize) {
         // Loading can fail before sealing. Restore the executing-thread policy
         // on that path as well as after a successfully sealed allocation.

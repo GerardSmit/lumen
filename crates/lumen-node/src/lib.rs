@@ -22,6 +22,10 @@
 //!   registration (see `napi.rs` for the implemented `napi_*` surface and `dylib.rs` for the
 //!   dependency-free loader) — [ ] the full ~150-function N-API, references, threadsafe funcs
 //! - [ ] ESM `import` of `node:` specifiers (this is the CommonJS surface); `require('esm')`
+//!
+//! `compiler` enables the JS facade and CommonJS loader. `precompile` embeds the
+//! facade as bytecode, otherwise the host parses the assembled source at startup.
+//! Without either feature the extension provides only the native modules.
 
 use std::path::Path;
 
@@ -35,7 +39,7 @@ mod codec;
 mod crypto;
 #[cfg(not(target_arch = "wasm32"))]
 mod dns;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "napi", feature = "sqlite", feature = "bun")))]
 mod dylib;
 #[cfg(all(feature = "bun", not(target_arch = "wasm32")))]
 mod ffi;
@@ -49,7 +53,7 @@ use lumen_common::hash;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 mod fsb;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "napi", not(target_arch = "wasm32")))]
 mod napi;
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,7 +62,7 @@ mod oscon;
 mod password;
 mod pathops;
 mod signals;
-#[cfg(all(feature = "bun", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod sqlite;
 #[cfg(not(target_arch = "wasm32"))]
 mod tls;
@@ -67,17 +71,21 @@ mod vm_context;
 mod vm_timeout;
 mod zlib;
 #[cfg(target_arch = "wasm32")]
-use browser::{child, dns, napi, net, tls, vm_timeout};
+use browser::{child, dns, net, tls, vm_timeout};
+#[cfg(all(feature = "napi", target_arch = "wasm32"))]
+use browser::napi;
 #[cfg(all(feature = "bun", target_arch = "wasm32"))]
-use browser::{ffi, sqlite};
+use browser::ffi;
+#[cfg(all(feature = "sqlite", target_arch = "wasm32"))]
+use browser::sqlite;
 
 pub use signals::SigintBreak;
 
 pub fn extension() -> Extension {
     #[cfg(feature = "compiler")]
-    let dev_glue = glue_dev::source();
+    let (js_init, js_init_snapshot) = glue_sources(glue_dev::source());
     #[cfg(not(feature = "compiler"))]
-    let dev_glue = None;
+    let (js_init, js_init_snapshot) = (None, None);
     Extension {
         name: "node",
         modules: &[
@@ -85,6 +93,7 @@ pub fn extension() -> Extension {
             lumen_host::namespace::<node_bindings::Module>,
             lumen_host::namespace::<pathops::Module>,
             lumen_host::namespace::<signals::Module>,
+            #[cfg(feature = "napi")]
             lumen_host::namespace::<napi::Module>,
             lumen_host::namespace::<os_bindings::Module>,
             lumen_host::namespace::<child::Module>,
@@ -96,7 +105,7 @@ pub fn extension() -> Extension {
             lumen_host::namespace::<password::Module>,
             lumen_host::namespace::<dns::Module>,
             lumen_host::namespace::<zlib::Module>,
-            #[cfg(feature = "bun")]
+            #[cfg(feature = "sqlite")]
             lumen_host::namespace::<sqlite::Module>,
             #[cfg(feature = "bun")]
             lumen_host::namespace::<bunhash::Module>,
@@ -110,19 +119,26 @@ pub fn extension() -> Extension {
             state.put(tls::TlsRegistry::default());
             state.put(zlib::ZlibHandles::default());
         }),
-        js_init: dev_glue,
-        js_init_snapshot: if dev_glue.is_some() {
-            None
-        } else {
-            Some(JS_GLUE_AOT)
-        },
+        js_init,
+        js_init_snapshot,
         lazy_globals: &[],
     }
 }
 
-// Assembled by build.rs from src/js/*.js (single source of truth) and precompiled there to an
-// ahead-of-time blob (AST, bytecode, compressed function text), loaded at boot.
-const JS_GLUE_AOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/node_glue.aot"));
+#[cfg(feature = "compiler")]
+fn glue_sources(dev: Option<&'static str>) -> (Option<&'static str>, Option<&'static [u8]>) {
+    if dev.is_some() {
+        return (dev, None);
+    }
+    #[cfg(feature = "precompile")]
+    {
+        (None, Some(include_bytes!(concat!(env!("OUT_DIR"), "/node_glue.aot"))))
+    }
+    #[cfg(not(feature = "precompile"))]
+    {
+        (Some(include_str!(concat!(env!("OUT_DIR"), "/node_glue.js"))), None)
+    }
+}
 
 include!(concat!(env!("OUT_DIR"), "/esm_exports.rs"));
 
@@ -476,6 +492,7 @@ mod node_bindings {
         ctx.drain_microtasks_for_host();
     }
 
+    #[cfg(all(feature = "compiler", feature = "bun"))]
     #[op(coerce, name = "transformJsx")]
     pub fn transform_jsx(source: &str, ts: Option<bool>) -> Result<String, OpError> {
         // Bun's default classic output keeps transformSync usable as a standalone script.
@@ -693,6 +710,7 @@ mod os_bindings {
 }
 
 /// Finalize native addon producers while the owning realm remains alive.
+#[cfg(feature = "napi")]
 pub fn shutdown_native_addons(ctx: &mut Ctx) {
     napi::shutdown(ctx);
 }
@@ -707,13 +725,63 @@ pub fn close_native_io(ctx: &mut Ctx) {
 
 /// What dropping the realm does besides freeing memory — addon cleanup hooks, then closing open
 /// SQLite databases (which checkpoints their write-ahead logs) — for an exit that skips the drop.
-pub fn shutdown_native_resources(ctx: &mut Ctx) {
-    napi::shutdown(ctx);
-    #[cfg(all(feature = "bun", not(target_arch = "wasm32")))]
-    sqlite::close_all(ctx);
+pub fn shutdown_native_resources(_ctx: &mut Ctx) {
+    #[cfg(feature = "napi")]
+    napi::shutdown(_ctx);
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+    sqlite::close_all(_ctx);
 }
 
 /// Wake child realms blocked on their stdio pipes (see `child::close_child_pipes`).
 pub fn close_child_pipes(ctx: &mut Ctx) {
     child::close_child_pipes(ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn developer_source_takes_precedence_over_the_embedded_format() {
+        let (source, snapshot) = glue_sources(Some("dev"));
+        assert_eq!(source, Some("dev"));
+        assert!(snapshot.is_none());
+        let (source, snapshot) = glue_sources(None);
+        if cfg!(feature = "precompile") {
+            assert!(source.is_none());
+            assert!(snapshot.is_some_and(|s| s.starts_with(b"LUMENAOT")));
+        } else {
+            assert!(source.is_some_and(|s| s.contains("function Module(") && s.contains("globalThis.Buffer")));
+            assert!(snapshot.is_none());
+        }
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    #[test]
+    fn native_only_mode_registers_no_empty_snapshot() {
+        let ext = extension();
+        assert!(ext.js_init.is_none() && ext.js_init_snapshot.is_none());
+    }
+
+    #[test]
+    fn generated_exports_and_glue_respect_optional_builtins() {
+        for (name, enabled) in [
+            ("sqlite", cfg!(feature = "sqlite")),
+            ("http2", cfg!(feature = "http2")),
+            ("cluster", cfg!(feature = "cluster")),
+            ("dgram", cfg!(feature = "dgram")),
+            ("wasi", cfg!(feature = "wasi")),
+        ] {
+            assert_eq!(ESM_EXPORTS.iter().any(|e| e.0 == name), enabled, "{name}");
+            #[cfg(feature = "compiler")]
+            {
+                let file = if name == "sqlite" { "node_sqlite" } else { name };
+                let file = format!("{file}.js");
+                assert_eq!(glue_dev::MANIFEST.iter().any(|e| e.name == file), enabled, "{name}");
+            }
+        }
+        #[cfg(feature = "compiler")]
+        assert_eq!(glue_dev::MANIFEST.iter().any(|e| e.name == "napi.js"), cfg!(feature = "napi"));
+    }
 }

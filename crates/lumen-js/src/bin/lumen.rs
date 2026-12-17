@@ -48,7 +48,14 @@ fn main() {
                 false
             } else if let Some(t) = a.strip_prefix("--tier=") {
                 tier = Some(match t {
-                    "bytecode" | "jit" => lumen_js::bytecode::Tier::Bytecode,
+                    "bytecode" => lumen_js::bytecode::Tier::Bytecode,
+                    #[cfg(feature = "jit")]
+                    "jit" => lumen_js::bytecode::Tier::Bytecode,
+                    #[cfg(not(feature = "jit"))]
+                    "jit" => {
+                        eprintln!("error: --tier=jit requires a JS build with the jit feature");
+                        std::process::exit(2);
+                    }
                     "interp" => lumen_js::bytecode::Tier::Interp,
                     other => {
                         eprintln!("error: unknown tier '{other}' (interp|bytecode)");
@@ -135,22 +142,26 @@ Options:
       --module            Evaluate each file as an ES module (relative imports
                           resolve against the importing file on disk)
   -i, --interactive       Force the REPL even when stdin is not a terminal
-      --tier=TIER         Execution tier: interp | bytecode (default: bytecode;
-                          `jit` is accepted as an alias for bytecode)
+      --tier=TIER         Execution tier: interp | bytecode (default: bytecode)
       --tier-threshold=N  Calls before an eligible function tiers up to the
                           bytecode VM; 0 = immediately (default: 8)
 
 Environment:
   LUMEN_TIER=TIER         Default execution tier (--tier overrides it)
   LUMEN_TIER_THRESHOLD=N  Default tier-up threshold (--tier-threshold overrides it)
-  LUMEN_VM_JIT=MODE       Native compilation policy (on, off, eager, background,
-                          leaf-loops, traces or aot-only)
-  LUMEN_OPT_LEVEL=LEVEL   Shared IR level (fast, balanced, speed or size)
-                          The native JIT defaults to balanced
 
 Diagnostics (env, unstable):
   LUMEN_TIER_LOG=1        Report the AST construct a compile bail came from
   LUMEN_VM_BC_DUMP=1      Print folded bytecode and word counts
+"
+    );
+    #[cfg(feature = "jit")]
+    print!(
+        "\nNative compilation (--tier=jit is an alias for bytecode):
+  LUMEN_VM_JIT=MODE       Native compilation policy (on, off, eager, background,
+                          leaf-loops, traces or aot-only)
+  LUMEN_OPT_LEVEL=LEVEL   Shared IR level (fast, balanced, speed or size)
+                          The native JIT defaults to balanced
   LUMEN_VM_JIT_DUMP=1     Print optimized native IR
   LUMEN_OPT_STATS=1       Report per-pass timing, IR counts and code size
 "

@@ -11,7 +11,7 @@ use crate::value::{PackedValue, PropRef};
 use lumen_vm::table::entry_vec::RECORD_SLOTS;
 use lumen_vm::table::record;
 
-#[cfg(all(test, feature = "embed"))]
+#[cfg(all(test, feature = "embed", feature = "compiler"))]
 mod tests;
 
 impl Props {

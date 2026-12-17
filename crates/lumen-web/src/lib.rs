@@ -37,13 +37,43 @@
 //!   whose component expressions run on `lumen_common::regex`; published lazily
 //! - [ ] `crypto.subtle` beyond digest
 
+#[cfg(feature = "fetch")]
 use lumen_bind::NativeError;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 use lumen_host::SpawnHandle;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 use lumen_host::OpError;
-use lumen_host::{Ctx, Extension, OpState, Value};
+use lumen_host::Extension;
+#[cfg(any(feature = "fetch", feature = "wasm"))]
+use lumen_host::{Ctx, Value};
+#[cfg(any(feature = "wasm", all(feature = "fetch", not(target_arch = "wasm32"))))]
+use lumen_host::OpState;
 
+#[cfg(any(feature = "fetch", feature = "wasm"))]
+pub(crate) fn define_data(
+    ctx: &mut Ctx,
+    target: &Value,
+    key: &str,
+    value: Value,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+) -> Result<(), Value> {
+    let descriptor = ctx.new_object_with_proto(&Value::Null);
+    for (name, value) in [
+        ("value", value),
+        ("writable", Value::Bool(writable)),
+        ("enumerable", Value::Bool(enumerable)),
+        ("configurable", Value::Bool(configurable)),
+    ] {
+        ctx.member_set(&descriptor, name, value)?;
+    }
+    ctx.define_property_value(target, Value::str(key), &descriptor)
+}
+
+#[cfg(feature = "fetch")]
 #[lumen_bind::module(name = "__http_policy")]
 mod http_policy {
     use super::*;
@@ -189,39 +219,58 @@ mod http_policy {
     }
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod http;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod cookies;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub use cookies::BrowserCookies;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod body_pump;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod http_cache;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub use http_cache::{CacheMode, CacheValidation};
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod http_body;
+#[cfg(feature = "fetch")]
 #[cfg(target_arch = "wasm32")]
 #[path = "browser_body.rs"]
 mod http_body;
+#[cfg(feature = "fetch")]
 mod request_control;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod nbio;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod server;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod sse;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod url;
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 mod websocket;
+#[cfg(feature = "fetch")]
 mod eventsource_class;
+#[cfg(feature = "fetch")]
 mod net_class;
+#[cfg(feature = "fetch")]
 pub use net_class::connections_live;
+#[cfg(feature = "fetch")]
 mod websocket_class;
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 fn sync_http_desktop(
     request: &lumen_common::http_body::SyncHttpRequest,
@@ -232,6 +281,7 @@ fn sync_http_desktop(
 
 /// Internal script fetch metadata is consumed before CORS response filtering.
 /// It never exposes non-safelisted headers to the public Fetch API.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct ScriptFetchMetadata {
@@ -245,6 +295,7 @@ pub struct ScriptFetchMetadata {
     pub violations: Vec<lumen_common::csp::Violation>,
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 fn sync_http_desktop_with_script(
     request: &lumen_common::http_body::SyncHttpRequest,
@@ -254,6 +305,7 @@ fn sync_http_desktop_with_script(
     sync_http_desktop_with_metadata(request,config,script,None,None,None)
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 fn sync_http_desktop_with_metadata(
     request: &lumen_common::http_body::SyncHttpRequest,
@@ -468,11 +520,13 @@ fn sync_http_desktop_with_metadata(
     }
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 fn policy_transport(message: &str) -> http::SyncRequestError {
     http::SyncRequestError::Transport(message.to_owned())
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sync_http_desktop_tests {
     use super::*;
@@ -716,6 +770,7 @@ mod sync_http_desktop_tests {
 
 /// A fetched web resource with the URL that survived HTTP redirects. Runtime module loaders use
 /// this instead of maintaining a second HTTP/TLS implementation.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ModuleResource {
     pub url: String,
@@ -726,6 +781,7 @@ pub struct ModuleResource {
 /// A bounded native resource response, including unsuccessful HTTP status
 /// codes. It uses the same transport, redirect, routing and trust handling as
 /// module loading; callers apply their resource type's response policy.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub use http::HttpResponse as ResourceResponse;
 
@@ -735,6 +791,7 @@ pub use http::HttpResponse as ResourceResponse;
 /// the HTTP `Host` header, TLS SNI, and certificate hostname verification. Clones share an
 /// immutable snapshot; mutating a clone uses copy-on-write, so an in-flight request keeps the
 /// configuration it started with.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct FetchConfig {
@@ -757,6 +814,7 @@ pub struct FetchConfig {
     http_cache_revalidate_once: bool,
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct FetchRoute {
@@ -764,6 +822,7 @@ pub(crate) struct FetchRoute {
     pub(crate) extra_ca_pem: Option<std::sync::Arc<[u8]>>,
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 impl FetchConfig {
     /// Store HTTP responses in `dir` (created on demand) and serve them under browser cache
@@ -898,6 +957,7 @@ impl FetchConfig {
     }
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 fn normalize_route_host(host: &str) -> Result<String, String> {
     let trimmed = host.trim();
@@ -935,6 +995,7 @@ fn normalize_route_host(host: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod fetch_config_tests {
     use super::FetchConfig;
@@ -963,6 +1024,7 @@ mod fetch_config_tests {
 /// Fetch a complete HTTP(S) resource using the same verified transport and redirect handling as
 /// `fetch()`. This synchronous form is intended for the runtime's synchronous ESM loader, which
 /// runs on a worker's own runtime thread.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_module_resource(url: &str) -> Result<ModuleResource, String> {
     let response = http::request("GET", url, &[], None)?;
@@ -971,6 +1033,7 @@ pub fn load_module_resource(url: &str) -> Result<ModuleResource, String> {
 
 /// Fetch a complete HTTP(S) module resource using the supplied routing and trust snapshot.
 /// Runtime module loaders can use this when they have per-runtime fetch configuration.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_module_resource_with_config(
     url: &str,
@@ -983,6 +1046,7 @@ pub fn load_module_resource_with_config(
 /// Confirm with the origin that the cached response for `url` is current without reading its
 /// body (a changed or missing one is downloaded and stored). Several URLs can be validated from
 /// parallel threads so their round trips overlap.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn revalidate_cached_resource(
     url: &str,
@@ -993,6 +1057,7 @@ pub fn revalidate_cached_resource(
 
 /// Fetch a resource with a captured routing/trust configuration, retaining
 /// HTTP failures for callers which model stylesheet or image load failure.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_resource_with_config(
     url: &str,
@@ -1003,6 +1068,7 @@ pub fn load_resource_with_config(
 
 /// Load a bounded CORS resource using the existing Fetch policy, including redirect checks,
 /// fixture routing and verified TLS. Intended for host-managed font loads on an I/O thread.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_cors_resource_with_config(
     url: &str,
@@ -1031,6 +1097,7 @@ pub fn load_cors_resource_with_config(
 /// Module-script CORS fetch, sharing the normal Fetch redirect/credential path.
 /// Metadata remains available on failure so report-only/enforced CSP violations
 /// can be delivered in the captured client realm by the host.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_script_resource_with_config(
     url: &str, origin: &str, credentials: &str, config: &FetchConfig,
@@ -1049,6 +1116,7 @@ pub fn load_script_resource_with_config(
 
 /// Internal response policies remain independent: CORS cleanliness is not TAO.
 #[derive(Clone, Copy)]
+#[cfg(feature = "fetch")]
 pub struct StylesheetResponsePolicy {
     pub origin_clean:bool,
     pub timing_allowed:bool,
@@ -1058,6 +1126,7 @@ pub struct StylesheetResponsePolicy {
 
 /// Privileged HTML stylesheet consumer using the same potential-CORS,
 /// redirects, credentials, CSP, referrer and integrity controller as Fetch.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_stylesheet_resource_with_config(
     url:&str,origin:&str,crossorigin:Option<bool>,config:&FetchConfig,
@@ -1079,6 +1148,7 @@ pub fn load_stylesheet_resource_with_config(
 /// Load an internal image response with actual redirect metadata. The shared
 /// Fetch controller applies routing, credentials, redirects and body limits;
 /// the resource consumer receives the internal body before public filtering.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_image_resource_with_config(url:&str,origin:&str,config:&FetchConfig,body_limit:usize,timeout_ms:u32)
     ->Result<(lumen_common::http_body::SyncHttpResponse,u32),String> {
@@ -1095,6 +1165,7 @@ pub fn load_image_resource_with_config(url:&str,origin:&str,config:&FetchConfig,
 /// Send a configured HTTP(S) request while requiring every redirect to stay
 /// on the initial origin. Retains status, headers, body and final URL for
 /// callers which install document responses after their own lifecycle checks.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn request_resource_same_origin_with_config(
     method: &str,
@@ -1106,12 +1177,14 @@ pub fn request_resource_same_origin_with_config(
     http::request_with_config_same_origin(method, url, headers, body, config)
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 struct NavigationFetchState {
     referrer: lumen_common::referrer::Referrer,
     request_referrer: Option<String>,
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub struct NavigationResponse {
     pub response: ResourceResponse,
@@ -1120,6 +1193,7 @@ pub struct NavigationResponse {
 
 /// Fetch a navigation using the shared redirect loop, recomputing the
 /// referrer after each response's Referrer-Policy has been processed.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn request_navigation_resource_with_config(
     method: &str,
@@ -1135,6 +1209,7 @@ pub fn request_navigation_resource_with_config(
 /// HTML embedded-document navigation consumes the internal response through
 /// the ordinary navigation redirect controller, with each hop checked against
 /// the captured destination's CSP. No public Fetch response filtering applies.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn request_embedded_navigation_resource_with_config(
     url: &str, config: &FetchConfig, body_limit: usize,
@@ -1153,6 +1228,7 @@ pub fn request_embedded_navigation_resource_with_config(
 /// URL and every redirect target to have the same HTTP(S) origin. This is used for classic Worker
 /// entry scripts, whose fetch uses same-origin mode; `importScripts()` continues to use the
 /// cross-origin-capable `load_module_resource_with_config` path.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_module_resource_same_origin_with_config(
     url: &str,
@@ -1162,6 +1238,7 @@ pub fn load_module_resource_same_origin_with_config(
     module_resource_from_response(response)
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 fn module_resource_from_response(response: http::HttpResponse) -> Result<ModuleResource, String> {
     if !(200..300).contains(&response.status) {
@@ -1181,12 +1258,15 @@ fn module_resource_from_response(response: http::HttpResponse) -> Result<ModuleR
 /// Whether a response has one of the JavaScript MIME essences accepted for module scripts.
 pub use lumen_common::mime::is_javascript_module_mime;
 
+#[cfg(feature = "fetch")]
 #[cfg(target_arch = "wasm32")]
 mod browser;
+#[cfg(feature = "fetch")]
 #[cfg(target_arch = "wasm32")]
 use browser::{server, sse, websocket};
 
 /// Close every HTTP listener the realm still holds, and drop the connections in flight.
+#[cfg(feature = "fetch")]
 pub fn close_servers(ctx: &mut Ctx) {
     #[cfg(not(target_arch = "wasm32"))]
     server::close_all(ctx);
@@ -1196,23 +1276,28 @@ pub fn close_servers(ctx: &mut Ctx) {
 
 /// WebSocket protocol internals — a from-scratch RFC 6455 codec. `websocket::testing` exposes a
 /// minimal echo server other crates' tests and benchmarks drive the client against.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub use websocket::testing as ws_testing;
 
 /// SSE transport internals — `sse::testing` exposes a canned event-stream server for tests.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub use sse::testing as sse_testing;
 // The decoder parses the whole binary format; the MVP interpreter doesn't consume every field yet
 // (reserved value-type data, mutability flags, etc.), and a few opcode matches read cleaner as
 // explicit lists than ranges.
+#[cfg(feature = "wasm")]
 #[allow(dead_code, clippy::manual_range_patterns)]
 mod wasm;
+#[cfg(feature = "wasm")]
 mod wasm_ops;
 
 pub fn extension() -> Extension {
     Extension {
         name: "web",
         modules: &[
+            #[cfg(feature = "fetch")]
             lumen_host::namespace::<http_policy::Module>,
             lumen_host::lazy_globals::<lumen_host::encoding::bindings::Module>,
             lumen_host::lazy_globals::<lumen_host::url::bindings::Module>,
@@ -1220,6 +1305,7 @@ pub fn extension() -> Extension {
             lumen_host::lazy_globals::<lumen_host::navigator::bindings::Module>,
             lumen_host::lazy_globals::<lumen_host::events::bindings::Module>,
             lumen_host::lazy_globals::<lumen_host::events::internals::Module>,
+            #[cfg(feature = "webcrypto")]
             lumen_host::lazy_globals::<lumen_host::webcrypto::bindings::Module>,
             lumen_host::lazy_globals::<lumen_host::blob::bindings::Module>,
             lumen_host::lazy_globals::<lumen_host::blob::internals::Module>,
@@ -1228,16 +1314,26 @@ pub fn extension() -> Extension {
             lumen_host::lazy_globals::<lumen_host::structured_clone::internals::Module>,
             lumen_host::performance::install_globals,
             lumen_host::namespace::<lumen_host::performance_timeline::bindings::Module>,
+            #[cfg(feature = "fetch")]
             lumen_host::namespace::<http_ops::Module>,
+            #[cfg(feature = "fetch")]
             install_transport,
+            #[cfg(feature = "fetch")]
             lumen_host::lazy_globals::<lumen_host::net::bindings::Module>,
+            #[cfg(feature = "fetch")]
             lumen_host::lazy_globals::<lumen_host::net::fetch_bindings::Module>,
+            #[cfg(feature = "fetch")]
             install_lumen,
+            #[cfg(feature = "fetch")]
             lumen_host::lazy_globals::<websocket_class::bindings::Module>,
+            #[cfg(feature = "fetch")]
             lumen_host::lazy_globals::<eventsource_class::bindings::Module>,
+            #[cfg(feature = "wasm")]
             wasm_ops::install,
         ],
+        #[cfg(any(feature = "wasm", all(feature = "fetch", not(target_arch = "wasm32"))))]
         state_init: Some(|state: &mut OpState| {
+            #[cfg(feature = "fetch")]
             #[cfg(not(target_arch = "wasm32"))]
             {
                 state.put(FetchConfig::default());
@@ -1245,15 +1341,19 @@ pub fn extension() -> Extension {
                 state.put(websocket::WsRegistry::default());
                 state.put(sse::SseRegistry::default());
             }
+            #[cfg(feature = "wasm")]
             state.put(wasm_ops::WasmStore::default());
         }),
-        js_init: Some(lumen_host::performance_timeline::SOURCE),
-        js_init_snapshot: Some(include_bytes!(concat!(env!("OUT_DIR"), "/performance_timeline.aot"))),
+        #[cfg(not(any(feature = "wasm", all(feature = "fetch", not(target_arch = "wasm32")))))]
+        state_init: None,
+        js_init: lumen_host::performance_timeline::INITIALIZER,
+        js_init_snapshot: lumen_host::performance_timeline::SNAPSHOT,
         lazy_globals: &[],
     }
 }
 
 /// Register the `__http` and `__http_policy` operations as the realm's native request transport.
+#[cfg(feature = "fetch")]
 fn install_transport(ctx: &mut Ctx) -> Result<(), Value> {
     let global = ctx.global_object();
     let http = ctx.member_get(&global, "__http")?;
@@ -1265,6 +1365,7 @@ fn install_transport(ctx: &mut Ctx) -> Result<(), Value> {
 
 /// Publish `Lumen.serve`, `Lumen.upgradeWebSocket` and `Lumen.version` on the realm's `Lumen`
 /// object, creating it when no earlier provider did.
+#[cfg(feature = "fetch")]
 fn install_lumen(ctx: &mut Ctx) -> Result<(), Value> {
     let global = ctx.global_object();
     let mut lumen = ctx.member_get(&global, "Lumen")?;
@@ -1279,17 +1380,20 @@ fn install_lumen(ctx: &mut Ctx) -> Result<(), Value> {
 
 /// `n` cryptographically-random bytes (the WebSocket handshake key needs these, same source as
 /// `crypto.getRandomValues`).
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn web_random_bytes(n: usize) -> Result<Vec<u8>, OpError> {
-    lumen_host::webcrypto::random_bytes(n)
+    lumen_host::random::random_bytes(n)
 }
 
 // ---- fetch ----
 
+#[cfg(feature = "fetch")]
 #[cfg(target_arch = "wasm32")]
 use browser::http_ops;
 
 /// The `(resolve, reject)` callback pair an async op settles through, or a `TypeError`.
+#[cfg(feature = "fetch")]
 pub(crate) fn callbacks(
     resolve: Value,
     reject: Value,
@@ -1306,6 +1410,7 @@ pub(crate) fn callbacks(
 
 /// A request body: bytes of a typed array, or the UTF-8 of any other value; `null` and `undefined`
 /// are no body.
+#[cfg(feature = "fetch")]
 pub(crate) fn read_body(ctx: &mut Ctx, v: &Value) -> Result<Option<Vec<u8>>, Value> {
     if matches!(v, Value::Undefined | Value::Null) {
         return Ok(None);
@@ -1316,6 +1421,7 @@ pub(crate) fn read_body(ctx: &mut Ctx, v: &Value) -> Result<Option<Vec<u8>>, Val
     }))
 }
 
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 #[lumen_bind::module(name = "__http")]
 mod http_ops {
@@ -1394,6 +1500,7 @@ mod http_ops {
 }
 
 /// A JS `[[k, v], ...]` array into Rust pairs, via the curated member API.
+#[cfg(feature = "fetch")]
 pub(crate) fn read_header_pairs(ctx: &mut Ctx, v: &Value) -> Result<Vec<(String, String)>, Value> {
     let mut out = Vec::new();
     if v.as_obj().is_none() {
@@ -1420,6 +1527,7 @@ pub(crate) fn read_header_pairs(ctx: &mut Ctx, v: &Value) -> Result<Vec<(String,
 }
 
 /// Build the raw-response object the JS glue wraps into a `Response`.
+#[cfg(feature = "fetch")]
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
     let result = *payload

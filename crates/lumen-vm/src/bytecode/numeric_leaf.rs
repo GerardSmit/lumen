@@ -88,6 +88,7 @@ impl<L: Lang> NumericLeaf<L> {
     /// Static part of the native recursive-call guard. Never seed the
     /// runtime cache from a site's argument count. Only the language knows
     /// how many actual parameters precede its hidden registers.
+    #[cfg(feature = "jit")]
     pub(super) fn may_recur(p: &Proto<L>, args: usize) -> bool {
         (1..=2).contains(&args)
             && args <= p.nparams as usize
@@ -321,16 +322,7 @@ impl Plan {
                 }
                 _ if ops.len() < MAX_OPS && op.reg_type().is_none() => {
                     let kind = ArithOp::of(op)?;
-                    let rhs = match op {
-                        Op::AddK
-                        | Op::SubK
-                        | Op::MulK
-                        | Op::DivK
-                        | Op::IDivK
-                        | Op::ModK
-                        | Op::PowK => k(c)?,
-                        _ => regs[c]?,
-                    };
+                    let rhs = if op.arithmetic_constant() { k(c)? } else { regs[c]? };
                     let output = Input::Temp(ops.len() as u8);
                     ops.push(Arithmetic(kind, regs[b]?, rhs));
                     output

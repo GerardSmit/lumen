@@ -546,7 +546,7 @@ fn runs_code(insn: &Insn) -> bool {
     )
 }
 
-fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
+pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
     let mut u = RegSet::default();
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
@@ -662,7 +662,9 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
             } else {
                 u.range(a, a + b);
             }
-            if op != Op::TailCall && c > 0 {
+            if op == Op::TailCall && c > 0 {
+                u.insert(c - 1);
+            } else if c > 0 {
                 k.range(a, a + c - 1);
             }
         }
@@ -1038,11 +1040,22 @@ fn predict_boxed_arithmetic<L: Lang>(
     }
 }
 
+/// Exact register reads and unconditional definitions for an instruction
+/// with a proven, closed lowering. None retains the full interpreter effects.
+pub(super) struct Effects<'a> {
+    pub(super) registers: &'a dyn Fn(usize, &Insn) -> Option<(RegSet, RegSet)>,
+    /// A closed operation may throw even when its bytecode placeholder
+    /// has no slow path. Return the destination pc and exception register.
+    #[cfg(feature = "aot-control")]
+    pub(super) landing: &'a dyn Fn(usize) -> Option<(usize, usize)>,
+}
+
 /// Entry assumptions: the registers' current values for those live at the entry that asked
 /// (`header`, or pc 0), parameters by their current values, other registers live at pc 0 boxed
 /// (nil), and `widen_regs` boxed.
 pub(crate) struct Assume<'a, V> {
     pub regs: &'a [V],
+    pub(super) effects: Option<&'a Effects<'a>>,
     pub header: Option<usize>,
     /// Dynamic guard failures, extended with local arithmetic predictions.
     pub widen_pcs: &'a mut Vec<u32>,
@@ -1180,8 +1193,29 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     // only grow, so accumulate each change once instead of scanning
     // every handler at every throwing instruction. A function without
     // handlers allocates no bitmap.
+    #[cfg(feature = "aot-control")]
+    let landings = if let Some(effects) = assume.effects.filter(|_| !catches.is_empty()) {
+        let mut edges = Vec::with_capacity(count);
+        for &(pc, _) in &insns {
+            let handler = if let Some((target, reg)) = (effects.landing)(pc) {
+                let index = at.get(target).copied().unwrap_or(u32::MAX) as usize;
+                if !catches.get(index).copied().unwrap_or(false) || reg >= n {
+                    return Err(format!("invalid managed landing pad at {pc}"));
+                }
+                Some((index, reg))
+            } else {
+                None
+            };
+            edges.push(handler);
+        }
+        edges
+    } else {
+        Vec::new()
+    };
     let mut catch_live = RegSet::default();
-    let uk: Vec<(RegSet, RegSet)> = insns.iter().map(|(_, i)| use_kill(p, i, n)).collect();
+    let uk: Vec<(RegSet, RegSet)> = insns.iter().map(|(pc, i)| {
+        assume.effects.and_then(|effects| (effects.registers)(*pc, i)).unwrap_or_else(|| use_kill(p, i, n))
+    }).collect();
     let mut live_in = vec![RegSet::default(); count];
     if assume.speculate || !assume.int_pcs.is_empty() {
         // Forward propagation consumes each pending set, leaving this
@@ -1206,6 +1240,13 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             let out = live_out_of(k, &live_in, &catch_live);
             let (u, kill) = &uk[k];
             let inn = u.union(&out.minus(kill));
+            // A failed call does not define its normal result. On the
+            // exceptional edge only the catch register is overwritten.
+            #[cfg(feature = "aot-control")]
+            let inn = match landings.get(k).copied().flatten() {
+                Some((pad, reg)) => inn.union(&live_in[pad].minus(&RegSet::from_one(reg))),
+                None => inn,
+            };
             if inn != live_in[k] {
                 live_in[k] = inn;
                 if !catches.is_empty() && catches[k] {

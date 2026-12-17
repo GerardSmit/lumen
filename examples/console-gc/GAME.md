@@ -1,4 +1,9 @@
-# Compile a game update
+# Test compiled game updates
+
+These fixtures check native calls, data layout and GC ownership with a
+small test host. The manifests, actor functions and generated headers
+belong to the test harness. They define no public game API. See the
+[ownership boundaries](../../docs/portable-runtime.md#ownership).
 
 [drive.js](game/drive.js) moves a player, limits its position and reverses
 its velocity on impact. [damp.py](game/damp.py) changes its velocity. Both
@@ -8,10 +13,10 @@ GDScript, Pascal and C# then advance the player in turn. Finally, all
 eight inputs simulate a collision between the player and a second actor.
 The actors exchange velocities and move for the rest of the frame.
 
-The game author chooses the field order in [game.json](game/game.json).
+The fixture specifies the field order in [game.json](game/game.json).
 Lumen compiles the functions to a single native object for each selected
 target. The generated `game.h` declares their C signatures and names
-the fields. The console needs the target object and your runtime bindings.
+the fields. The probe links the target object to the test bindings.
 All compilation happens on the development machine.
 
 ## Build the example
@@ -19,24 +24,61 @@ All compilation happens on the development machine.
 Use the [build prerequisites](README.md#build-and-run-the-cpu-checks).
 Run from the repository root. Add `.exe` to the Lumen CLI path on Windows.
 This example needs .NET 8 or later on the build machine to produce the CIL
-input. Omit that input from your manifest if you have no C# code.
+input. A smaller fixture can omit that input.
 
 ```sh
-dotnet build examples/console-gc/csharp/Scene.csproj -c Release
+dotnet build examples/console-gc/csharp/Scene.csproj -c Release -m:2
 python -B examples/console-gc/library.py --lumen target/debug/lumen-cli \
   --out target/game/exports --only ds gc wii
 ```
 
 The result is a shared `target/game/exports/game.h` and, for example,
-`target/game/exports/gc/game.o`. Include the header and
-[console_gc.h](console_gc.h) in the game. Link your code, `game.o` and
-the corresponding `liblumen_scene.a` built with `check.py --client`.
-You can also use just the compiled math with an ordinary C array of the
-declared length. No emulator or test suite is needed to export the game.
+`target/game/exports/gc/game.o`. The client includes the generated header
+and [console_gc.h](console_gc.h). It links against `game.o` and the test
+archive `liblumen_scene.a` built with `check.py --client`. A standalone
+math check can instead pass an ordinary C array of the declared length.
 
-## Define your own functions
+## Check the C# struct ABI
 
-Start with a JSON file in the same folder as your source files. A smaller
+[Physics.cs](csharp/Physics.cs) updates a position and velocity, resolves a
+floor collision and returns a prediction by value. The private integration
+helper deliberately keeps its call boundary. The actor owns the eight
+`float` values of `BodyState`, including a floor and a restitution factor.
+No managed reference is stored in this payload.
+
+After building Scene.dll above, run the following from the repository root.
+
+```sh
+python -B examples/console-gc/library.py --lumen target/debug/lumen-cli \
+  --manifest examples/console-gc/game/vectors.json --test examples/console-gc/game/vectors.c \
+  --out target/game/vectors --only ds 3ds
+python -B examples/console-gc/check.py --target-dir target/game/probes \
+  --game target/game/vectors --only ds 3ds
+```
+
+The second command uses the [CPU model prerequisites](README.md) and needs
+no console SDK. It verifies the client and game object digests, links them
+with the target GC and runs the client on ARM946E-S and ARM11. Expect 67
+game calls per CPU, including the prediction and a zero-step update.
+
+The [manifest](game/vectors.json) uses `const {F32,F32,F32}*` for each
+copied vector and a final `out {F32,F32,F32}*` with a `void` return for
+the prediction. Mutable references such as the body passed to `tick` use
+a bare `{...}*`. A uniform layout produces a typed C pointer. A mixed layout
+produces `void *` with a layout comment in the generated header.
+
+[The C client](game/vectors.c) uses `lumen_scene_open_bytes` to reserve
+32 bytes per actor and `lumen_actor_storage` to borrow exactly that size.
+The fixture accepts 1 to 512 bytes and provides eight-byte alignment. Keep the
+actor rooted across the call and take a fresh borrow after every collection
+step. The client writes the prediction in place, drops an actor cycle and
+runs another 128 steps across 64 frames. Follow the [console test
+instructions](#run-the-game-as-a-console-test) with the vector output directory
+and rebuild the scene archives when changing the C API.
+
+## Define a test case
+
+Start with a JSON file in the same folder as the source files. A smaller
 version of the example uses just two functions.
 
 ```json

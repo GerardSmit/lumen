@@ -42,7 +42,11 @@ pub(super) fn operands(c: &Chunk) -> Result<(), String> {
             _ => {}
         }
     }
-    let mut switches = vec![false; c.switch_tables.len()];
+    #[cfg(feature = "compiler")]
+    let switch_count = c.switch_tables.len();
+    #[cfg(not(feature = "compiler"))]
+    let switch_count = c.switch_count;
+    let mut switches = vec![false; switch_count];
     for (pc, op) in c.ops.iter().enumerate() {
         if matches!(op, Op::InEnv(_))
             && !matches!(
@@ -207,14 +211,14 @@ pub(super) fn operands(c: &Chunk) -> Result<(), String> {
             }
             Op::SwitchLK(s, table) => {
                 slot(s)?;
-                check(table as usize, c.switch_tables.len())?;
+                check(table as usize, switches.len())?;
                 if std::mem::replace(&mut switches[table as usize], true) {
                     return Err("bytecode: shared switch table".into());
                 }
             }
             Op::ImportCall(phase, _) => check(phase as usize, 3)?,
             Op::ArrayCbGuard(kind)
-                if super::inline_callback::CbMethod::from_u8(kind).is_none() => {
+                if super::CbMethod::from_u8(kind).is_none() => {
                     return Err("bytecode: invalid callback kind".into());
                 }
             _ => {}
@@ -243,9 +247,7 @@ pub(super) fn validate(c: &Chunk) -> Result<usize, String> {
         let op = &ops[pc];
         let d = depth[pc].expect("queued ops have a depth");
         let (pops, pushes) = match op {
-            Op::SwitchLK(..) | Op::InitialYield => (0, 0),
-            Op::Yield => (1, 2),
-            Op::YieldDelegate(_) => (2, 2),
+            Op::SwitchLK(..) => (0, 0),
             Op::GetAsyncIter | Op::AsyncDelegateInit => (1, 3),
             Op::AsyncIterNext(..) => (0, 1),
             Op::AsyncIterResult(_) | Op::AsyncDelegateCall(..) | Op::AsyncDelegateResult(..) => {
@@ -258,7 +260,7 @@ pub(super) fn validate(c: &Chunk) -> Result<usize, String> {
             // Its two depths are resolved with the following conditional below.
             Op::AsyncCloseCall(..) => (0, 0),
             _ => c
-                .jit_stack_effect(pc)
+                .resume_stack_effect(pc)
                 .ok_or_else(|| format!("no stack effect for {op:?} at {pc}"))?,
         };
         if d < pops {
@@ -389,7 +391,7 @@ pub(crate) fn successors(op: &Op) -> (bool, Option<usize>) {
     (falls, target)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     fn chunk() -> Chunk {

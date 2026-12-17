@@ -112,6 +112,37 @@ pub enum Placement {
     ExecuteInPlace { base: u64, len: u64 },
 }
 
+impl Arch {
+    /// Calling convention used in a Lumen image for this OS and architecture.
+    pub fn image_abi(self, os: &str) -> Abi {
+        match (self, os) {
+            (Arch::X86_64 | Arch::Aarch64, "windows") => Abi::Win64,
+            (Arch::X86_64, _) => Abi::SysV64,
+            (Arch::Aarch64, "macos" | "ios" | "tvos" | "watchos" | "visionos") => Abi::Apple64,
+            (Arch::Aarch64, _) => Abi::Aapcs64,
+            (Arch::Wasm32, _) => Abi::Wasm,
+            (Arch::Arm32, _) => Abi::Aapcs32,
+        }
+    }
+}
+
+/// Architecture, ABI and pointer width used by this build for Lumen images.
+/// Language-specific fingerprints and CPU features are supplied separately.
+pub fn host_layout() -> Option<(Arch, Abi, u8)> {
+    let arch = if cfg!(all(target_arch = "aarch64", target_pointer_width = "64")) {
+        Arch::Aarch64
+    } else if cfg!(all(target_arch = "x86_64", target_pointer_width = "64")) {
+        Arch::X86_64
+    } else if cfg!(target_arch = "wasm32") {
+        Arch::Wasm32
+    } else if cfg!(target_arch = "arm") {
+        Arch::Arm32
+    } else {
+        return None;
+    };
+    Some((arch, arch.image_abi(std::env::consts::OS), usize::BITS as u8))
+}
+
 /// Fingerprints are supplied by the language engine, never inferred from a board name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetSpec {
@@ -332,6 +363,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn host_image_layout_matches_the_compiled_pointer_width() {
+        let Some((arch, abi, width)) = host_layout() else {
+            return;
+        };
+        assert_eq!(width as u32, usize::BITS);
+        assert!(matches!(
+            (arch, abi),
+            (Arch::X86_64, Abi::Win64 | Abi::SysV64)
+                | (Arch::Aarch64, Abi::Aapcs64 | Abi::Apple64 | Abi::Win64)
+                | (Arch::Wasm32, Abi::Wasm)
+                | (Arch::Arm32, Abi::Aapcs32)
+        ));
+    }
+
+    #[test]
+    fn foreign_image_abis_do_not_depend_on_the_compiling_host() {
+        assert_eq!(Arch::Aarch64.image_abi("macos"), Abi::Apple64);
+        assert_eq!(Arch::Aarch64.image_abi("linux"), Abi::Aapcs64);
+        assert_eq!(Arch::X86_64.image_abi("macos"), Abi::SysV64);
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            assert_eq!(arch.image_abi("windows"), Abi::Win64);
+        }
+    }
 
     fn spec() -> TargetSpec {
         TargetSpec {

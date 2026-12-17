@@ -41,7 +41,7 @@ class P {
     }
 }
 "#) else { return };
-    for mode in ["off", "traces", "eager"] {
+    for &mode in dotnet::MODES {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_lumen-cil"))
             .arg(&dll).env("LUMEN_CIL_DISASM", "1").env("LUMEN_VM_JIT", mode)
             .output().unwrap();

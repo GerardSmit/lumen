@@ -1,9 +1,11 @@
 //! SSA to LLVM. Build in dominance order, then connect phi nodes (including
 //! backedges). No bytecode op, language value representation or host ABI here.
-use super::{api::*, Module};
+use super::{abi::Abi, api::*, Module};
 use crate::ir::*;
 use std::ffi::{c_char, CString};
 
+#[cfg(feature = "llvm-loop-simd")]
+mod loops;
 mod math;
 mod vector;
 
@@ -11,19 +13,33 @@ const ANON: *const c_char = c"".as_ptr();
 
 pub(super) fn define(
     module: &mut Module,
-    symbol: &str,
+    symbol: CString,
     function: &Function,
-    pointers: &[usize],
+    abi: &Abi,
+    frame: u32,
+    local: Option<bool>,
 ) -> Result<(), String> {
-    let symbol = super::public_symbol(symbol)?;
-    for &i in pointers {
-        if function.sig.params.get(i) != Some(&Type::I64) {
+    let mut sig = function.sig.clone();
+    if frame != 0 && sig.params.pop() != Some(Type::I64) {
+        return Err("LLVM: a private frame requires a trailing I64 address".into());
+    }
+    for &i in &abi.pointers {
+        if sig.params.get(i) != Some(&Type::I64) {
             return Err(format!("LLVM: expected an I64 address at parameter {i}"));
         }
     }
     let mut f = function.clone();
     f.resolve_aliases();
     crate::verify::verify(&f)?;
+    #[cfg(feature = "llvm-loop-simd")]
+    let loop_simd = module.loop_simd && module.register_vectors();
+    #[cfg(not(feature = "llvm-loop-simd"))]
+    let loop_simd = false;
+    // Eliminate pass-through parameters once, before choosing phi types.
+    // This preserves frame pointer identity and exposes loop recurrences.
+    if frame != 0 || !abi.pointers.is_empty() || loop_simd {
+        crate::opt::simplify_params(&mut f);
+    }
     // LLVM requires one phi input per predecessor, even when two edges with
     // different arguments start at the very same switch or branch.
     crate::legalize::split_critical_edges(&mut f);
@@ -46,7 +62,8 @@ pub(super) fn define(
     // SAFETY: all handles below are private to the same live LLVM context.
     // The verified graph fixes the types and arities of every builder call.
     unsafe {
-        if (api.LLVMGetNamedFunction)(module.raw, symbol.as_ptr()) != Val::NULL
+        if module.contract.reserved(&symbol)
+            || (api.LLVMGetNamedFunction)(module.raw, symbol.as_ptr()) != Val::NULL
             || (api.LLVMGetNamedGlobal)(module.raw, symbol.as_ptr()) != Val::NULL
         {
             return Err(format!("duplicate LLVM symbol {symbol:?}"));
@@ -58,14 +75,46 @@ pub(super) fn define(
             raw: module.raw,
             b: (api.LLVMCreateBuilderInContext)(module.context),
             fun: Val::NULL,
+            scope: Metadata::NULL,
             blocks: vec![Bb::NULL; f.blocks.len()],
             values: vec![Val::NULL; f.values.len()],
+            contract: &module.contract,
+            alignments: vec![1; f.values.len()],
+            addresses: if abi.pointers.is_empty() && frame == 0
+                && module.contract.functions.is_empty() && module.contract.data.is_empty()
+                && module.contract.callbacks.is_empty() {
+                Vec::new()
+            } else {
+                vec![Val::NULL; f.values.len()]
+            },
+            abi,
+            locals: &module.locals,
         };
-        cx.fun = (api.LLVMAddFunction)(cx.raw, symbol.as_ptr(), cx.signature(&f.sig, pointers));
+        cx.fun = (api.LLVMAddFunction)(cx.raw, symbol.as_ptr(), cx.signature(&sig, abi));
+        if module.source.is_some() {
+            let first = f.layout.iter().flat_map(|b| &f.blocks[b.index()].insts)
+                .map(|&i| f.position(i).line).filter(|&line| line != 0).min().unwrap_or(0);
+            cx.scope = module.debug_scope(cx.fun, &symbol, local.is_some(), first);
+        }
+        if module.contract.elf {
+            let name = CString::new(format!(".text.{}", symbol.to_string_lossy())).unwrap();
+            (api.LLVMSetSection)(cx.fun, name.as_ptr());
+        }
+        if let Some(no_inline) = local {
+            (api.LLVMSetLinkage)(cx.fun, 8); // LLVMInternalLinkage
+            if !abi.packs.is_empty() || abi.vector_return {
+                (api.LLVMSetFunctionCallConv)(cx.fun, 8); // LLVMFastCallConv
+            }
+            if no_inline {
+                let kind = (api.LLVMGetEnumAttributeKindForName)(c"noinline".as_ptr(), 8);
+                let attr = (api.LLVMCreateEnumAttribute)(cx.context, kind, 0);
+                (api.LLVMAddAttributeAtIndex)(cx.fun, u32::MAX, attr);
+            }
+        }
         if let Some(tuning) = &module.tuning {
             tuning.apply(api, cx.fun);
         }
-        if let Err(why) = cx.emit(&cfg, pointers) {
+        if let Err(why) = cx.emit(&cfg, frame, loop_simd) {
             // A conflicting external signature must not leave the caller
             // with an unterminated function in an otherwise valid module.
             let fun = cx.fun;
@@ -84,8 +133,16 @@ struct Lower<'a> {
     raw: Mod,
     b: Builder,
     fun: Val,
+    scope: Metadata,
     blocks: Vec<Bb>,
     values: Vec<Val>,
+    // Keep an equivalent pointer for addresses based on a frame or native
+    // parameter. GEPs preserve the allocation for LLVM scalar replacement.
+    addresses: Vec<Val>,
+    alignments: Vec<u32>,
+    contract: &'a super::contract::Contract,
+    abi: &'a Abi,
+    locals: &'a std::collections::BTreeMap<u32, (Signature, Abi)>,
 }
 
 impl Drop for Lower<'_> {
@@ -115,14 +172,20 @@ impl Lower<'_> {
         }
     }
 
-    unsafe fn signature(&self, sig: &Signature, pointers: &[usize]) -> Ty {
+    unsafe fn signature(&self, sig: &Signature, abi: &Abi) -> Ty {
         let mut params: Vec<_> = sig.params.iter().map(|&t| self.ty(t)).collect();
-        for &i in pointers {
+        for &i in &abi.pointers {
             params[i] = (self.api.LLVMPointerTypeInContext)(self.context, 0);
+        }
+        for &(start, len) in abi.packs.iter().rev() {
+            params[start] = (self.api.LLVMVectorType)(params[start], len as u32);
+            params.drain(start + 1..start + len);
         }
         let ret = match sig.results.as_slice() {
             [] => (self.api.LLVMVoidTypeInContext)(self.context),
+            [_] if abi.pointer_result.is_some() => (self.api.LLVMPointerTypeInContext)(self.context, 0),
             [t] => self.ty(*t),
+            ts if abi.vector_return => (self.api.LLVMVectorType)(self.ty(ts[0]), ts.len() as u32),
             ts => {
                 let mut fields: Vec<_> = ts.iter().map(|&t| self.ty(t)).collect();
                 (self.api.LLVMStructTypeInContext)(
@@ -136,9 +199,30 @@ impl Lower<'_> {
         (self.api.LLVMFunctionType)(ret, params.as_mut_ptr(), params.len() as u32, 0)
     }
 
-    unsafe fn emit(&mut self, cfg: &crate::cfg::Cfg, pointers: &[usize]) -> Result<(), String> {
+    // Build exactly the logical lanes. In particular a three-float argument
+    // must not use a four-float load from the original twelve-byte object.
+    unsafe fn pack(&self, lanes: &[Val]) -> Val {
+        let ty = (self.api.LLVMVectorType)((self.api.LLVMTypeOf)(lanes[0]), lanes.len() as u32);
+        let mut v = (self.api.LLVMConstNull)(ty);
+        for (i, &lane) in lanes.iter().enumerate() {
+            v = (self.api.LLVMBuildInsertElement)(self.b, v, lane, self.iconst(32, i as u64), ANON);
+        }
+        v
+    }
+
+    unsafe fn extract(&self, packed: Val, lane: u64) -> Val {
+        (self.api.LLVMBuildExtractElement)(self.b, packed, self.iconst(32, lane), ANON)
+    }
+
+    unsafe fn add_incoming(&self, phi: Val, mut arg: Val, mut pred: Bb) {
+        (self.api.LLVMAddIncoming)(phi, &mut arg, &mut pred, 1);
+    }
+
+    unsafe fn emit(&mut self, cfg: &crate::cfg::Cfg, frame: u32, _loop_simd: bool) -> Result<(), String> {
         let api = self.api;
         let f = self.f;
+        #[cfg(feature = "llvm-loop-simd")]
+        let mut plan = if _loop_simd { loops::Plan::find(f, cfg) } else { loops::Plan::default() };
         for &block in &cfg.rpo {
             self.blocks[block.index()] =
                 (api.LLVMAppendBasicBlockInContext)(self.context, self.fun, ANON);
@@ -148,18 +232,52 @@ impl Lower<'_> {
             (api.LLVMPositionBuilderAtEnd)(self.b, self.blocks[block.index()]);
             let data = &f.blocks[block.index()];
             for (i, &v) in data.params.iter().enumerate() {
+                #[cfg(feature = "llvm-loop-simd")]
+                if plan.grouped(v) {
+                    continue;
+                }
                 self.values[v.index()] = if block == f.entry() {
-                    let arg = (api.LLVMGetParam)(self.fun, i as u32);
-                    if pointers.contains(&i) {
-                        self.cast(op::PTRTOINT, arg, self.int(64))
+                    if frame != 0 && i + 1 == data.params.len() {
+                        let bytes = self.iconst(32, u64::from(frame));
+                        let p = (api.LLVMBuildArrayAlloca)(self.b, self.int(8), bytes, ANON);
+                        (api.LLVMSetAlignment)(p, 8);
+                        self.addresses[v.index()] = p;
+                        self.alignments[v.index()] = 8;
+                        self.cast(op::PTRTOINT, p, self.int(64))
                     } else {
-                        arg
+                        let (physical, lane) = self.abi.argument(i);
+                        let arg = (api.LLVMGetParam)(self.fun, physical);
+                        if let Some(idx) = lane {
+                            self.extract(arg, idx)
+                        } else if self.abi.pointers.contains(&i) {
+                            self.addresses[v.index()] = arg;
+                            self.alignments[v.index()] = self.abi.align.get(&i).copied().unwrap_or(1);
+                            self.cast(op::PTRTOINT, arg, self.int(64))
+                        } else {
+                            arg
+                        }
                     }
                 } else {
                     (api.LLVMBuildPhi)(self.b, self.ty(f.value_type(v)), ANON)
                 };
             }
+            #[cfg(feature = "llvm-loop-simd")]
+            plan.begin(self, block);
             for &inst in &data.insts {
+                if self.scope != Metadata::NULL {
+                    let site = f.position(inst);
+                    let location = if site.line == 0 {
+                        Metadata::NULL
+                    } else {
+                        (api.LLVMDIBuilderCreateDebugLocation)(self.context, site.line,
+                            site.column.into(), self.scope, Metadata::NULL)
+                    };
+                    (api.LLVMSetCurrentDebugLocation2)(self.b, location);
+                }
+                #[cfg(feature = "llvm-loop-simd")]
+                if plan.emit(self, block, inst) {
+                    continue;
+                }
                 self.instruction(f.inst(inst), f.results(inst))?;
             }
             // TrapIf can split a block, so use the actual terminator's block.
@@ -168,16 +286,21 @@ impl Lower<'_> {
         for &block in &cfg.rpo {
             for edge in f.inst(f.terminator(block).unwrap()).successors() {
                 for (&param, &arg) in f.blocks[edge.block.index()].params.iter().zip(&edge.args) {
-                    (api.LLVMAddIncoming)(
-                        self.v(param),
-                        &mut self.v(arg),
-                        &mut ends[block.index()],
-                        1,
-                    );
+                    #[cfg(feature = "llvm-loop-simd")]
+                    if plan.grouped(param) {
+                        continue;
+                    }
+                    self.add_incoming(self.v(param), self.v(arg), ends[block.index()]);
                 }
             }
         }
+        #[cfg(feature = "llvm-loop-simd")]
+        plan.finish(self, &ends);
         Ok(())
+    }
+
+    unsafe fn f32_const(&self, bits: u32) -> Val {
+        (self.api.LLVMConstBitCast)(self.iconst(32, bits.into()), self.ty(Type::F32))
     }
 
     unsafe fn iconst(&self, bits: u32, n: u64) -> Val {
@@ -200,13 +323,27 @@ impl Lower<'_> {
         )
     }
 
+    unsafe fn gep(&self, base: Val, mut bytes: Val) -> Val {
+        (self.api.LLVMBuildGEP2)(self.b, self.int(8), base, &mut bytes, 1, ANON)
+    }
+
     unsafe fn address(&self, addr: Value, offset: i32) -> Val {
+        if let Some(&p) = self.addresses.get(addr.index()).filter(|&&p| p != Val::NULL) {
+            return if offset == 0 { p } else { self.gep(p, self.iconst(64, offset as u64)) };
+        }
         let mut a = self.v(addr);
         if offset != 0 {
             a = self.cast(op::ZEXT, a, self.int(64));
             a = self.bin(op::ADD, a, self.iconst(64, offset as u64));
         }
         self.ptr(a)
+    }
+
+    // gcd(base, offset) for a power-of-two base, including zero and
+    // negative displacements. A dynamic displacement loses the guarantee.
+    fn alignment(&self, addr: Value, offset: i64) -> u32 {
+        let base = self.alignments[addr.index()];
+        1 << base.trailing_zeros().min(offset.trailing_zeros())
     }
 
     unsafe fn mem_type(&self, kind: MemKind) -> Ty {
@@ -244,10 +381,16 @@ impl Lower<'_> {
         self.call((self.api.LLVMGlobalGetValueType)(fun), fun, args)
     }
 
-    unsafe fn external(&self, name: &str, sig: &Signature) -> Result<Val, String> {
+    unsafe fn attribute(&self, fun: Val, name: &std::ffi::CStr) {
+        let kind = (self.api.LLVMGetEnumAttributeKindForName)(name.as_ptr(), name.to_bytes().len());
+        let attr = (self.api.LLVMCreateEnumAttribute)(self.context, kind, 0);
+        (self.api.LLVMAddAttributeAtIndex)(fun, u32::MAX, attr);
+    }
+
+    unsafe fn external(&self, name: &str, sig: &Signature, abi: &Abi) -> Result<Val, String> {
         let symbol = CString::new(name).unwrap();
         let decl = (self.api.LLVMGetNamedFunction)(self.raw, symbol.as_ptr());
-        let ty = self.signature(sig, &[]);
+        let ty = self.signature(sig, abi);
         if decl == Val::NULL {
             Ok((self.api.LLVMAddFunction)(self.raw, symbol.as_ptr(), ty))
         } else if (self.api.LLVMGlobalGetValueType)(decl) == ty {
@@ -258,22 +401,67 @@ impl Lower<'_> {
     }
 
     unsafe fn trap(&self, code: u32) -> Result<(), String> {
-        let fun = self.external("lumen_trap", &Signature::new(vec![Type::I32], vec![]))?;
+        let mut args = vec![self.iconst(32, code.into())];
+        let fun = if self.contract.elf && self.scope != Metadata::NULL {
+            // An address-taken label survives tail calls and section placement.
+            // Always create a separate block. LLVM forbids taking the address
+            // of a function's entry block, even for an unconditional trap.
+            let api = self.api;
+            let site = (api.LLVMAppendBasicBlockInContext)(self.context, self.fun, ANON);
+            (api.LLVMBuildBr)(self.b, site);
+            (api.LLVMPositionBuilderAtEnd)(self.b, site);
+            args.push((api.LLVMBlockAddress)(self.fun, site));
+            args.push(self.intrinsic("llvm.returnaddress", &mut [], &mut [self.iconst(32, 0)]));
+            let sig = Signature::new(vec![Type::I32, Type::I64, Type::I64], vec![]);
+            self.external("lumen_trap_at", &sig, &Abi {
+                pointers: vec![1, 2],
+                ..Abi::default()
+            })?
+        } else {
+            self.external("lumen_trap", &Signature::new(vec![Type::I32], vec![]), &Abi::default())?
+        };
+        if self.contract.elf {
+            self.attribute(fun, c"noreturn");
+            self.attribute(fun, c"nounwind");
+        }
         self.call(
             (self.api.LLVMGlobalGetValueType)(fun),
             fun,
-            &mut [self.iconst(32, code.into())],
+            &mut args,
         );
         (self.api.LLVMBuildUnreachable)(self.b);
         Ok(())
     }
 
-    unsafe fn call_results(&mut self, callee: Val, sig: &Signature, args: &[Value], out: &[Value]) {
+    unsafe fn call_results(
+        &mut self,
+        callee: Val,
+        sig: &Signature,
+        args: &[Value],
+        out: &[Value],
+        abi: &Abi,
+    ) {
         let mut av: Vec<_> = args.iter().map(|&a| self.v(a)).collect();
-        let result = self.call(self.signature(sig, &[]), callee, &mut av);
+        for &i in &abi.pointers {
+            av[i] = self.address(args[i], 0);
+        }
+        for &(start, len) in abi.packs.iter().rev() {
+            av[start] = self.pack(&av[start..start + len]);
+            av.drain(start + 1..start + len);
+        }
+        let result = self.call(self.signature(sig, abi), callee, &mut av);
+        if !abi.packs.is_empty() || abi.vector_return {
+            (self.api.LLVMSetInstructionCallConv)(result, 8);
+        }
         for (i, &r) in out.iter().enumerate() {
-            self.values[r.index()] = if out.len() == 1 {
+            self.values[r.index()] = if let Some(align) = abi.pointer_result {
+                self.addresses[r.index()] = result;
+                self.alignments[r.index()] = align;
+                self.cast(op::PTRTOINT, result, self.int(64))
+            } else if out.len() == 1 {
                 result
+            } else if abi.vector_return {
+                self.extract(result, i as u64)
             } else {
                 (self.api.LLVMBuildExtractValue)(self.b, result, i as u32, ANON)
             };
@@ -287,9 +475,7 @@ impl Lower<'_> {
         let result = match *inst {
             Prefetch { .. } => return Ok(()), // optional hint, no memory access
             Iconst { ty, imm } => self.iconst(ty.bits(), imm as u64),
-            F32const { bits } => {
-                (api.LLVMConstBitCast)(self.iconst(32, bits.into()), self.ty(Type::F32))
-            }
+            F32const { bits } => self.f32_const(bits),
             F64const { bits } => (api.LLVMConstBitCast)(self.iconst(64, bits), self.ty(Type::F64)),
             Vzero => (api.LLVMConstNull)(self.ty(Type::V128)),
             Vconst { lo, hi } => {
@@ -302,11 +488,27 @@ impl Lower<'_> {
             Vsplat { lane, arg } => self.splat(lane, self.v(arg)),
             Vextract { lane, idx, arg } => {
                 let v = self.cast(op::BITCAST, self.v(arg), self.lanes(lane));
-                (api.LLVMBuildExtractElement)(b, v, self.iconst(32, idx.into()), ANON)
+                self.extract(v, idx.into())
             }
             VectorBinary { op, args: [a, c] } => self.vector(op, self.v(a), self.v(c)),
             Unary { op, arg } => self.unary(op, arg),
-            Binary { op, args: [a, c] } => self.binary(op, a, c),
+            Binary { op, args: [a, c] } => {
+                if op == BinaryOp::Iadd && !self.addresses.is_empty() {
+                    for (base, offset) in [(a, c), (c, a)] {
+                        let p = self.addresses[base.index()];
+                        if p != Val::NULL {
+                            self.addresses[out[0].index()] = self.gep(p, self.v(offset));
+                            if let ValueDef::Result(i, _) = self.f.values[offset.index()].def {
+                                if let Iconst { imm, .. } = *self.f.inst(i) {
+                                    self.alignments[out[0].index()] = self.alignment(base, imm);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                self.binary(op, self.f.value_type(a), self.v(a), self.v(c))
+            }
             CheckedBinary { op, args: [a, c] } => {
                 let name = match op {
                     CheckedOp::IaddOv => "llvm.sadd.with.overflow",
@@ -343,7 +545,7 @@ impl Lower<'_> {
             Load { kind, addr, offset } => {
                 let load =
                     (api.LLVMBuildLoad2)(b, self.mem_type(kind), self.address(addr, offset), ANON);
-                (api.LLVMSetAlignment)(load, 1);
+                (api.LLVMSetAlignment)(load, self.alignment(addr, i64::from(offset)));
                 self.cast(
                     if kind.is_signed() { op::SEXT } else { op::ZEXT },
                     load,
@@ -358,8 +560,26 @@ impl Lower<'_> {
             } => {
                 let v = self.cast(op::TRUNC, self.v(value), self.mem_type(kind));
                 let store = (api.LLVMBuildStore)(b, v, self.address(addr, offset));
-                (api.LLVMSetAlignment)(store, 1);
+                (api.LLVMSetAlignment)(store, self.alignment(addr, i64::from(offset)));
                 return Ok(());
+            }
+            SymbolAddr { id } if self.contract.callbacks.contains_key(&id) => {
+                let name = &self.contract.callbacks[&id];
+                let ptr = (api.LLVMGetNamedFunction)(self.raw, name.as_ptr());
+                if ptr == Val::NULL { return Err("local callback body disappeared".into()); }
+                self.addresses[out[0].index()] = ptr;
+                self.cast(op::PTRTOINT, ptr, self.int(64))
+            }
+            SymbolAddr { id } if self.contract.data.contains_key(&id) => {
+                let (name, align) = &self.contract.data[&id];
+                let mut ptr = (api.LLVMGetNamedGlobal)(self.raw, name.as_ptr());
+                if ptr == Val::NULL {
+                    ptr = (api.LLVMAddGlobal)(self.raw, self.int(8), name.as_ptr());
+                    (api.LLVMSetAlignment)(ptr, *align);
+                }
+                self.addresses[out[0].index()] = ptr;
+                self.alignments[out[0].index()] = *align;
+                self.cast(op::PTRTOINT, ptr, self.int(64))
             }
             SymbolAddr { id } => {
                 let name = CString::new(format!("lumen_symbol_{id}")).unwrap();
@@ -395,8 +615,30 @@ impl Lower<'_> {
                         (api.LLVMBuildExtractValue)(b, pair, 0, ANON)
                     }
                     id => {
-                        let fun = self.external(&format!("lumen_import_{id}"), sig)?;
-                        self.call_results(fun, sig, args, out);
+                        let locals = self.locals;
+                        if let Some((decl, abi)) = locals.get(&id) {
+                            if decl != sig {
+                                return Err(format!("inconsistent signatures for lumen_local_{id}"));
+                            }
+                            let name = CString::new(format!("lumen_local_{id}")).unwrap();
+                            let fun = (api.LLVMGetNamedFunction)(self.raw, name.as_ptr());
+                            if fun == Val::NULL || (api.LLVMGlobalGetValueType)(fun) != self.signature(sig, abi) {
+                                return Err(format!("missing or changed local LLVM function {id}"));
+                            }
+                            self.call_results(fun, sig, args, out, abi);
+                        } else if let Some(h) = self.contract.functions.get(&id) {
+                            if h.sig != *sig {
+                                return Err(format!("inconsistent signatures for {}", h.name));
+                            }
+                            let fun = self.external(&h.name, sig, &h.abi)?;
+                            if h.unwind == super::Unwind::Never {
+                                self.attribute(fun, c"nounwind");
+                            }
+                            self.call_results(fun, sig, args, out, &h.abi);
+                        } else {
+                            let fun = self.external(&format!("lumen_import_{id}"), sig, &Abi::default())?;
+                            self.call_results(fun, sig, args, out, &Abi::default());
+                        }
                         return Ok(());
                     }
                 }
@@ -411,6 +653,7 @@ impl Lower<'_> {
                     &self.f.sigs[sig.index()],
                     args,
                     out,
+                    &Abi::default(),
                 );
                 return Ok(());
             }
@@ -467,7 +710,11 @@ impl Lower<'_> {
                     [v] => (api.LLVMBuildRet)(b, self.v(*v)),
                     _ => {
                         let mut vals: Vec<_> = args.iter().map(|&a| self.v(a)).collect();
-                        (api.LLVMBuildAggregateRet)(b, vals.as_mut_ptr(), vals.len() as u32)
+                        if self.abi.vector_return {
+                            (api.LLVMBuildRet)(b, self.pack(&vals))
+                        } else {
+                            (api.LLVMBuildAggregateRet)(b, vals.as_mut_ptr(), vals.len() as u32)
+                        }
                     }
                 };
                 return Ok(());

@@ -11,9 +11,10 @@
 //! Eligibility: a compiling tier, fields without decorator transforms, and a body the bytecode
 //! compiler accepts. Anything else keeps `Interp::init_instance_fields`' tree-walking path.
 use super::{Abrupt, Interp};
-use crate::ast::{ArrayElem, Expr, FnSource, Function, Stmt};
-use crate::value::{Exotic, Gc, Property, Value};
-use std::cell::{Cell, OnceCell, RefCell};
+use crate::ast::{ArrayElem, Expr, Function, Stmt};
+#[cfg(feature = "compiler")]
+use crate::value::Exotic;
+use crate::value::{Gc, Property, Value};
 use std::rc::Rc;
 
 /// Constructions a class runs on the tree-walker before its initializer is compiled (a class
@@ -168,27 +169,7 @@ impl Interp {
             // Only private methods / decorator initializers: nothing to compile.
             Value::Undefined
         } else {
-            let func = Rc::new(Function {
-                name: None,
-                params: Vec::new(),
-                body: RefCell::new(Some(Rc::new(body))),
-                lazy: RefCell::new(None),
-                lazy_error: OnceCell::new(),
-                is_arrow: false,
-                is_strict: true,
-                expr_body: false,
-                is_generator: false,
-                is_async: false,
-                is_method: true,
-                is_fn_expr: false,
-                source: FnSource::None,
-                scan: Cell::new(0),
-                hoist: RefCell::new(None),
-                body_used: Cell::new(false),
-                calls: Cell::new(0),
-                code: OnceCell::new(),
-                fn_maps: OnceCell::new(),
-            });
+            let func = Rc::new(Function::synthetic(None, body, true, true));
             let chunk = crate::bytecode::compile(&func)?;
             let _ = func.code.set(Some(chunk));
             let scope = super::new_scope(Some(field_env));
@@ -203,6 +184,7 @@ impl Interp {
 
     /// DefineField for one instance field on `this`: PrivateFieldAdd for a private name,
     /// CreateDataPropertyOrThrow otherwise.
+    #[cfg(feature = "compiler")]
     pub(crate) fn define_instance_field(
         &mut self,
         this: &Value,

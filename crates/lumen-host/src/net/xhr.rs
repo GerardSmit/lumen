@@ -1461,7 +1461,7 @@ pub mod bindings {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     use crate::{install, lazy_globals, owner_loop, Engine, Extension};

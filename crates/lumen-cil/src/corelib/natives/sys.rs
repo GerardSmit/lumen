@@ -5,6 +5,9 @@
 //! `SystemNative_Dup` of one of them yields an alias so `Console` can own and close its handle.
 //! Anything else goes to `lumen_os::fs`.
 
+mod culture;
+mod timezone;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -92,9 +95,7 @@ pub mod sys {
         const UNIX_EPOCH_TICKS: u64 = 621_355_968_000_000_000;
         const KIND_UTC: u64 = 1 << 62;
         let ticks = UNIX_EPOCH_TICKS + sn::system_time_ticks() as u64;
-        rt.vt.retbuf.clear();
-        rt.vt.retbuf.push(ticks | KIND_UTC);
-        Value::Ptr(rt.vt.retbuf.as_mut_ptr() as usize)
+        rt.vt.plain_result(&(ticks | KIND_UTC).to_ne_bytes())
     }
 
     #[op(rename(cil = "libSystem.Native!SystemNative_GetTimestamp"))]
@@ -136,22 +137,22 @@ pub mod sys {
 
     #[op(rename(cil = "libSystem.Native!SystemNative_Malloc"))]
     pub fn malloc(size: usize) -> Addr {
-        Addr(mem::malloc(size, 16, false))
+        Addr(mem::external::alloc(size))
     }
 
     #[op(rename(cil = "libSystem.Native!SystemNative_Calloc"))]
     pub fn calloc(count: usize, size: usize) -> Addr {
-        Addr(count.checked_mul(size).map_or(0, |n| mem::malloc(n, 16, true)))
+        Addr(mem::external::calloc(count, size))
     }
 
     #[op(rename(cil = "libSystem.Native!SystemNative_Realloc"))]
     pub fn realloc(p: Addr, size: usize) -> Addr {
-        Addr(mem::realloc_block(p.0, size, 16))
+        Addr(mem::external::realloc(p.0, size))
     }
 
     #[op(rename(cil = "libSystem.Native!SystemNative_Free"))]
     pub fn free(p: Addr) {
-        mem::free(p.0);
+        mem::external::free(p.0);
     }
 
     #[op(rename(cil = "libSystem.Native!SystemNative_AlignedAlloc"))]
@@ -253,6 +254,8 @@ pub mod sys {
 
 pub fn install(table: &mut crate::bind::Table) {
     crate::bind::install::<sys::Module>(table);
+    culture::install(table);
+    timezone::install(table);
 }
 
 pub(super) fn write_fd(rt: &mut CilCtx, fd: isize, data: &[u8]) -> i32 {

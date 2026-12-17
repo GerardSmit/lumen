@@ -17,8 +17,9 @@
 //! `next(t, k)`, which resumes from a key, [`OrderedMap::remove_keep_key`] removes a value but
 //! keeps its key findable by [`OrderedMap::next_after_key`] until the next compaction.
 
-use std::cell::Cell;
-use std::mem::MaybeUninit;
+use alloc::{boxed::Box, vec, vec::Vec};
+use core::cell::Cell;
+use core::mem::MaybeUninit;
 
 /// Entry count up to which a map has no index and lookups scan the entries.
 pub const LINEAR_MAX: usize = 8;
@@ -159,8 +160,8 @@ impl<K, V> Slot<K, V> {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Slot<u64, u64>>() == 24);
-const _: () = assert!(std::mem::size_of::<Slot<u64, ()>>() == 16);
+const _: () = assert!(core::mem::size_of::<Slot<u64, u64>>() == 24);
+const _: () = assert!(core::mem::size_of::<Slot<u64, ()>>() == 16);
 
 impl<K, V> Drop for Slot<K, V> {
     fn drop(&mut self) {
@@ -203,8 +204,8 @@ impl<K: Clone, V: Clone> Clone for Slot<K, V> {
     }
 }
 
-impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for Slot<K, V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Slot<K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match (self.live(), self.key()) {
             (Some(e), _) => e.fmt(f),
             (None, Some(k)) => f
@@ -290,7 +291,7 @@ impl Index {
         debug_assert!(start + GROUP <= self.ctrl.len());
         // SAFETY: groups are aligned to `GROUP` within a power-of-two `ctrl` of at least
         // `GROUP` bytes, so `start + GROUP <= ctrl.len()`.
-        u64::from_le(unsafe { std::ptr::read_unaligned(self.ctrl.as_ptr().add(start).cast()) })
+        u64::from_le(unsafe { core::ptr::read_unaligned(self.ctrl.as_ptr().add(start).cast()) })
     }
 
     /// Visit the positions of buckets tagged like `hash`, in probe order, until `visit`
@@ -435,7 +436,7 @@ impl<K, V> Default for OrderedMap<K, V> {
 impl<K, V> OrderedMap<K, V> {
     /// Byte offset of the entry vector (a `Vec` of slots laid out as [`Entry`], whose `hash`
     /// word has its top two bits clear for a live entry), for native code that reads entries.
-    pub const ENTRIES_OFFSET: usize = std::mem::offset_of!(OrderedMap<K, V>, entries);
+    pub const ENTRIES_OFFSET: usize = core::mem::offset_of!(OrderedMap<K, V>, entries);
     /// The `hash` bits that are zero for a live entry.
     pub const STATE_BITS: u64 = !HASH_MASK;
 
@@ -447,6 +448,17 @@ impl<K, V> OrderedMap<K, V> {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reserve a bounded linear map in one fallible allocation. Appending up to
+    /// n slots (including tombstones) needs neither a side index nor a resize.
+    pub fn try_linear(n: usize) -> Option<Self> {
+        if n > LINEAR_MAX {
+            return None;
+        }
+        let mut map = Self::new();
+        map.entries.try_reserve_exact(n).ok()?;
+        Some(map)
     }
 
     /// A map with room for `n` entries before its index needs rebuilding.
@@ -957,7 +969,7 @@ impl<K, V> OrderedMap<K, V> {
     pub fn take_all(&mut self) -> Self {
         let generation = self.generation.wrapping_add(1);
         let next_seq = self.next_seq;
-        let old = std::mem::take(self);
+        let old = core::mem::take(self);
         self.generation = generation;
         self.epoch = old.epoch.wrapping_add(1);
         self.seq_base = next_seq;
@@ -1258,7 +1270,7 @@ mod tests {
     }
 
     fn drain(m: &OrderedMap<K, i64>, cursor: &mut u64) -> Vec<i64> {
-        std::iter::from_fn(|| m.next_from_cursor(cursor).map(|(_, e)| e.val)).collect()
+        core::iter::from_fn(|| m.next_from_cursor(cursor).map(|(_, e)| e.val)).collect()
     }
 
     #[test]

@@ -15,14 +15,15 @@ macro_rules! handles {
     )*};
 }
 handles!(
-    Context, Mod, Builder, Ty, Val, Bb, Buffer, Engine, Options, Error, Machine, Target, Layout
+    Context, Mod, Builder, Ty, Val, Bb, Buffer, Engine, Options, Error, Machine, Target, Layout, Attr,
+    Metadata, DebugBuilder
 );
 macro_rules! nullable {
     ($($name:ident),*) => {$(impl $name {
         pub const NULL: Self = Self(std::ptr::null_mut());
     })*};
 }
-nullable!(Mod, Val, Bb, Engine, Error, Machine, Buffer, Target);
+nullable!(Mod, Val, Bb, Engine, Error, Machine, Buffer, Target, Metadata);
 type Str = *const c_char;
 type Message = *mut c_char;
 type Int = c_int;
@@ -58,9 +59,25 @@ api! {
     LLVMModuleCreateWithNameInContext(Str, Context) -> Mod;
     LLVMDisposeModule(Mod);
     LLVMCreateBuilderInContext(Context) -> Builder;
+    LLVMAddModuleFlag(Mod, UInt, Str, usize, Metadata);
+    LLVMValueAsMetadata(Val) -> Metadata;
+    LLVMDebugMetadataVersion() -> UInt;
+    LLVMCreateDIBuilder(Mod) -> DebugBuilder;
+    LLVMDisposeDIBuilder(DebugBuilder);
+    LLVMDIBuilderFinalize(DebugBuilder);
+    LLVMDIBuilderCreateFile(DebugBuilder, Str, usize, Str, usize) -> Metadata;
+    LLVMDIBuilderCreateCompileUnit(DebugBuilder, UInt, Metadata, Str, usize, Int,
+        Str, usize, UInt, Str, usize, UInt, UInt, Int, Int, Str, usize, Str, usize) -> Metadata;
+    LLVMDIBuilderCreateSubroutineType(DebugBuilder, Metadata, *mut Metadata, UInt, UInt) -> Metadata;
+    LLVMDIBuilderCreateFunction(DebugBuilder, Metadata, Str, usize, Str, usize, Metadata,
+        UInt, Metadata, Int, Int, UInt, UInt, Int) -> Metadata;
+    LLVMSetSubprogram(Val, Metadata);
+    LLVMDIBuilderCreateDebugLocation(Context, UInt, UInt, Metadata, Metadata) -> Metadata;
+    LLVMSetCurrentDebugLocation2(Builder, Metadata);
     LLVMDisposeBuilder(Builder);
     LLVMPositionBuilderAtEnd(Builder, Bb);
     LLVMGetInsertBlock(Builder) -> Bb;
+    LLVMBlockAddress(Val, Bb) -> Val;
     LLVMAppendBasicBlockInContext(Context, Val, Str) -> Bb;
     LLVMFunctionType(Ty, *mut Ty, UInt, Int) -> Ty;
     LLVMStructTypeInContext(Context, *mut Ty, UInt, Int) -> Ty;
@@ -73,19 +90,32 @@ api! {
     LLVMTypeOf(Val) -> Ty;
     LLVMGlobalGetValueType(Val) -> Ty;
     LLVMAddFunction(Mod, Str, Ty) -> Val;
+    LLVMSetSection(Val, Str);
     LLVMAddTargetDependentFunctionAttr(Val, Str, Str);
     LLVMDeleteFunction(Val);
     LLVMGetNamedFunction(Mod, Str) -> Val;
     LLVMGetFirstFunction(Mod) -> Val;
     LLVMGetNextFunction(Val) -> Val;
     LLVMGetValueName2(Val, *mut usize) -> Str;
+    LLVMSetValueName2(Val, Str, usize);
+    LLVMLinkModules2(Mod, Mod) -> Int;
     LLVMIsDeclaration(Val) -> Int;
     LLVMGetParam(Val, UInt) -> Val;
     LLVMGetNamedGlobal(Mod, Str) -> Val;
+    LLVMGetFirstGlobal(Mod) -> Val;
+    LLVMGetNextGlobal(Val) -> Val;
     LLVMAddGlobal(Mod, Ty, Str) -> Val;
     LLVMSetGlobalConstant(Val, Int);
     LLVMSetInitializer(Val, Val);
     LLVMSetLinkage(Val, UInt);
+    LLVMSetFunctionCallConv(Val, UInt);
+    LLVMSetInstructionCallConv(Val, UInt);
+    LLVMGetLinkage(Val) -> UInt;
+    LLVMGetEnumAttributeKindForName(Str, usize) -> UInt;
+    LLVMCreateEnumAttribute(Context, UInt, u64) -> Attr;
+    LLVMAddAttributeAtIndex(Val, UInt, Attr);
+    LLVMBuildArrayAlloca(Builder, Ty, Val, Str) -> Val;
+    LLVMBuildGEP2(Builder, Ty, Val, *mut Val, UInt, Str) -> Val;
     LLVMSetDLLStorageClass(Val, UInt);
     LLVMConstStringInContext(Context, Str, UInt, Int) -> Val;
     LLVMConstStructInContext(Context, *mut Val, UInt, Int) -> Val;
@@ -142,6 +172,7 @@ api! {
     LLVMCreateJITCompilerForModule(*mut Engine, Mod, UInt, *mut Message) -> Int;
     LLVMGetFunctionAddress(Engine, Str) -> u64;
     LLVMDisposeExecutionEngine(Engine);
+    LLVMGetVersion(*mut UInt, *mut UInt, *mut UInt);
     LLVMGetDefaultTargetTriple() -> Message;
     LLVMGetTarget(Mod) -> Str;
     LLVMNormalizeTargetTriple(Str) -> Message;
@@ -170,7 +201,7 @@ fn load() -> Result<Api, String> {
         "LLVM"
     })];
     if cfg!(target_os = "linux") {
-        for version in (17..=23).rev() {
+        for version in (17..=24).rev() {
             names.push(format!("libLLVM.so.{version}.1"));
             names.push(format!("libLLVM-{version}.so.1"));
             names.push(format!("libLLVM-{version}.so"));

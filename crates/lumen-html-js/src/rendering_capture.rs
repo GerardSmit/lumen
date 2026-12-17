@@ -3,7 +3,7 @@ use super::*;
 pub use lumen_html::render_capture::{RenderCaptureRequest, RenderCaptureTarget};
 
 pub type RenderCaptureProvider = Rc<dyn Fn(&mut RenderSession, &RenderCaptureRequest)
-    -> Result<lumen_html_image::Rgba8Image, String>>;
+    -> Result<lumen_common::raster::Rgba8Image, String>>;
 
 #[derive(Default)]
 pub(super) struct RealmRenderCapture {
@@ -147,10 +147,10 @@ impl DomRealm {
 
     /// Capture through the installed host backend with the requested dimensions.
     pub(crate) fn render_capture(&self, request: &RenderCaptureRequest)
-        -> OpResult<lumen_html_image::Rgba8Image> {
+        -> OpResult<lumen_common::raster::Rgba8Image> {
         self.render_capture_at(request,0)
     }
-    fn render_capture_at(&self,request:&RenderCaptureRequest,depth:usize)->OpResult<lumen_html_image::Rgba8Image> {
+    fn render_capture_at(&self,request:&RenderCaptureRequest,depth:usize)->OpResult<lumen_common::raster::Rgba8Image> {
         let provider = self.inherited_render_capture_provider()
             .ok_or_else(|| OpError::new("NotSupportedError", "Host does not provide render capture"))?;
         let mut image = provider(&mut self.session.borrow_mut(), request)
@@ -169,6 +169,8 @@ impl DomRealm {
     }
 }
 
+#[cfg(feature = "image")]
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,7 +349,7 @@ mod tests {
     fn render_capture_shared_carrier_uses_native_plus_compositing_without_pixel_copy() {
         let budget = ByteBudget::new(8);
         let request = RenderCaptureRequest { target: RenderCaptureTarget::Viewport, width:1, height:1 };
-        let old = ReservedImageData::new(lumen_html_image::Rgba8Image {
+        let old = ReservedImageData::new(lumen_common::raster::Rgba8Image {
             width:1, height:1, pixels:vec![255,0,0,128],
         }, request.reserve(&budget).unwrap()).unwrap();
         let new = ReservedImageData::new(lumen_html::paint::ImageData {

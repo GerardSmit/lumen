@@ -1391,6 +1391,7 @@ name = "lumen-cli"
 version = "0.1.3"
 dependencies = [
  "lumen-aot",
+ "lumen-bind",
  "lumen-cil",
  "lumen-codegen",
  "lumen-common",
@@ -1410,6 +1411,7 @@ dependencies = [
  "lumen-repl",
  "lumen-runtime",
  "lumen-vm",
+ "serde",
  "serde_json",
  "serialport",
  "toml",
@@ -1542,8 +1544,8 @@ dependencies = [
 name = "lumen-host"
 version = "0.1.3"
 dependencies = [
- "getrandom 0.2.17",
  "js-sys",
+ "lumen-aot",
  "lumen-bind",
  "lumen-common",
  "lumen-js",
@@ -1657,6 +1659,7 @@ dependencies = [
  "k256",
  "libc",
  "libsqlite3-sys",
+ "lumen-aot",
  "lumen-bind",
  "lumen-codegen",
  "lumen-common",
@@ -1729,6 +1732,7 @@ dependencies = [
 name = "lumen-runtime"
 version = "0.1.3"
 dependencies = [
+ "lumen-aot",
  "lumen-bind",
  "lumen-common",
  "lumen-host",
@@ -1770,6 +1774,7 @@ name = "lumen-vm"
 version = "0.1.3"
 dependencies = [
  "js-sys",
+ "libm",
  "lumen-codegen",
  "lumen-common",
  "lumen-os",
@@ -1813,6 +1818,7 @@ dependencies = [
 name = "lumen-webstreams"
 version = "0.1.3"
 dependencies = [
+ "lumen-aot",
  "lumen-host",
  "lumen-js",
  "lumen-runtime",

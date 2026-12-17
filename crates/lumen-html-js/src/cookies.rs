@@ -11,6 +11,7 @@ pub trait CookieHost {
 }
 
 impl DomRealm {
+    #[cfg(feature = "testdriver")]
     pub(crate) fn delete_associated_cookies(&self) -> OpResult<()> {
         let Some(url) = cookie_url(self)? else { return Ok(()); };
         let host = self.cookie_host.borrow().clone().ok_or_else(||

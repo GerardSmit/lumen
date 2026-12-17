@@ -62,6 +62,7 @@ mod lexer;
 mod lstr;
 mod srctext;
 pub use srctext::ScriptSource;
+pub mod source;
 mod modules;
 #[cfg(feature = "parallel")]
 pub mod parallel;
@@ -80,12 +81,14 @@ mod parser_support;
 pub mod precompiled;
 mod regex;
 mod snapshot;
+mod spelling;
 mod split_view;
 mod str_index;
 pub mod target;
 use lumen_common::stack;
 mod sync_callbacks;
 mod temporal;
+#[cfg(feature = "compiler")]
 mod token;
 use lumen_common::tz;
 mod local_tz;
@@ -110,6 +113,7 @@ mod tznames;
 #[cfg(feature = "intl")]
 mod units;
 use lumen_common::unicode_norm_impl;
+#[cfg(feature = "compiler")]
 use lumen_common::unicode_props;
 mod value;
 
@@ -172,6 +176,7 @@ pub(crate) fn tail_calls_enabled() -> bool {
 /// `--growable-table`). `f` receives a module's bytes, instantiates it with those imports, appends
 /// its export `f0` to the table and returns that table index — or `None` (the loop then stays
 /// interpreted). Without a host the tier is off on wasm32.
+#[cfg(feature = "jit")]
 pub fn set_wasm_jit_host(f: fn(&[u8]) -> Option<u32>) {
     lumen_vm::exec::native::set_wasm_host(f);
 }
@@ -181,9 +186,11 @@ pub(crate) fn host_now_ms() -> Option<f64> {
     HOST_CLOCK.get().map(|f| f())
 }
 
+#[cfg(feature = "jit")]
 pub use lumen_os::jitmem::{install_native_backend as install_native_jit_backend, NativeBackend};
 
 /// Owner-local JIT policy of the shared loop (see [`Engine::set_jit_mode`]).
+#[cfg(feature = "jit")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JitMode {
     Disabled,
@@ -237,17 +244,10 @@ pub(crate) fn spawn_engine_thread(
 /// Parse `src` without running it: as an ES module when `module`, otherwise as a CommonJS
 /// module body (where a top-level `return` is legal). Node's `--check`.
 pub fn check_syntax(src: &str, module: bool) -> Result<(), ParseError> {
-    let fmt = |e: parser::ParseError| ParseError {
-        message: e.message,
-        line: e.line,
-        at_eof: e.at_eof,
-    };
     if module {
-        parser::parse_module(src).map(|_| ()).map_err(fmt)
+        parser::parse_module(src).map(|_| ())
     } else {
-        parser::parse_cjs_function(src, &[], false)
-            .map(|_| ())
-            .map_err(fmt)
+        parser::parse_cjs_function(src, &[], false).map(|_| ())
     }
 }
 
@@ -263,15 +263,7 @@ pub fn well_formed_utf8(s: &str) -> std::borrow::Cow<'_, str> {
 pub use interpreter::{AtomicsWaitEvent, AtomicsWaitPhase};
 pub use precompiled::{precompile, Precompiled, SourceKind};
 
-/// A parse-phase failure. test262 reports these as a `SyntaxError` thrown during parsing.
-#[derive(Debug)]
-pub struct ParseError {
-    pub message: String,
-    pub line: u32,
-    /// The parse failed only because the input ended too soon (e.g. an unclosed block or
-    /// template). A REPL treats this as "keep reading lines", not a SyntaxError.
-    pub at_eof: bool,
-}
+pub use parser_support::ParseError;
 
 /// One statically declared module request, extracted by the same parser used for evaluation.
 /// Dynamic `import()` expressions are intentionally not included.
@@ -380,13 +372,7 @@ pub enum ModuleEvaluationStatus {
 
 /// Parse `src` as a plain script without running it.
 pub fn check_script_syntax(src: &str) -> Result<(), ParseError> {
-    parser::parse_script(src, false)
-        .map(|_| ())
-        .map_err(|e| ParseError {
-            message: e.message,
-            line: e.line,
-            at_eof: e.at_eof,
-        })
+    parser::parse_script(src, false).map(|_| ())
 }
 
 /// Parse a module source and return its static import/re-export requests in source order. Hosts
@@ -394,11 +380,7 @@ pub fn check_script_syntax(src: &str) -> Result<(), ParseError> {
 /// maintaining a second JavaScript source scanner. Dynamic imports remain runtime operations and
 /// are not included.
 pub fn module_requests(src: &str) -> Result<Vec<ModuleRequest>, ParseError> {
-    let body = parser::parse_module(src).map_err(|error| ParseError {
-        message: error.message,
-        line: error.line,
-        at_eof: error.at_eof,
-    })?;
+    let body = parser::parse_module(src)?;
     Ok(modules::module_dependency_specifiers(&body)
         .into_iter()
         .map(|(specifier, attribute_type)| ModuleRequest {
@@ -475,11 +457,16 @@ pub fn collect_quiescent_realms() {
     crate::fastalloc::trim();
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
+extern crate self as lumen_js;
+#[cfg(all(test, feature = "compiler"))]
+#[path = "../tests/support/mode.rs"]
+mod test_mode;
+#[cfg(all(test, feature = "compiler"))]
 mod limits_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod realm_cleanup_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod stack_tests;
 
 impl Default for Engine {
@@ -493,6 +480,7 @@ impl Default for Engine {
 /// pinned by them. All of them are pure caches or registries that a new engine resets.
 fn release_thread_realm_roots() {
     interpreter::sym_for_reset();
+    #[cfg(feature = "compiler")]
     interpreter::bindings::clear_copy_layouts();
     drop(interpreter::stack_trace::take_parsed_source());
 }
@@ -557,6 +545,7 @@ impl Engine {
     /// The JIT policy of the shared loop for this engine's JS: `Disabled` never compiles,
     /// `Eager` compiles every function on first entry, `Hot` follows the process default
     /// (`LUMEN_VM_JIT`). Select it before evaluating scripts.
+    #[cfg(feature = "jit")]
     pub fn set_jit_mode(&mut self, mode: JitMode) {
         self.interp.jit_mode = mode;
     }
@@ -667,18 +656,8 @@ impl Engine {
     /// Parse and run `src`. `strict` forces strict mode (used for the test262 strict variant); a
     /// `"use strict"` directive in the source also enables it.
     pub fn eval(&mut self, src: &str, strict: bool) -> Result<Completion, ParseError> {
-        if native_ops::dynamic_code_disabled() {
-            return Err(ParseError {
-                message: "dynamic code is unavailable in native execution".into(),
-                line: 0,
-                at_eof: false,
-            });
-        }
-        let body = parser::parse_script(src, strict).map_err(|e| ParseError {
-            message: e.message,
-            line: e.line,
-            at_eof: e.at_eof,
-        })?;
+        crate::native_ops::require_compiler(crate::native_ops::DYNAMIC_CODE)?;
+        let body = parser::parse_script(src, strict)?;
         // A top-level `"use strict"` directive prologue turns on strict mode for the whole script.
         let directive_strict = matches!(
             body.first(),
@@ -708,13 +687,7 @@ impl Engine {
         src: &str,
         strict: bool,
     ) -> Result<Completion, ParseError> {
-        if native_ops::dynamic_code_disabled() {
-            return Err(ParseError {
-                message: "source snapshots are unavailable in the Aot profile".into(),
-                line: 0,
-                at_eof: false,
-            });
-        }
+        crate::native_ops::require_compiler(crate::native_ops::SNAPSHOTS)?;
         let body = snapshot::decode(bytes, src).map_err(|message| ParseError {
             message,
             line: 0,
@@ -741,13 +714,7 @@ impl Engine {
     /// [`set_module_loader`](Engine::set_module_loader) (install it before this call). A blob
     /// that fails validation (built by another lumen version, corrupt) is `Err(ParseError)`.
     pub fn load_precompiled(&mut self, blob: &Precompiled) -> Result<Completion, ParseError> {
-        if native_ops::dynamic_code_disabled() {
-            return Err(ParseError {
-                message: "bytecode loading is unavailable in native execution".into(),
-                line: 0,
-                at_eof: false,
-            });
-        }
+        crate::native_ops::require_compiler(crate::native_ops::BYTECODE)?;
         let bad = |message: String| ParseError {
             message,
             line: 0,
@@ -934,13 +901,7 @@ impl Engine {
         key: &str,
         loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
     ) -> Result<Completion, ParseError> {
-        if native_ops::dynamic_code_disabled() {
-            return Err(ParseError {
-                message: "dynamic code is unavailable in native execution".into(),
-                line: 0,
-                at_eof: false,
-            });
-        }
+        crate::native_ops::require_compiler(crate::native_ops::DYNAMIC_CODE)?;
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
         let result = self.interp.load_module(key, src);
         self.interp.run_agent_event_loop();
@@ -977,13 +938,7 @@ impl Engine {
         resolution_url: &str,
         loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
     ) -> Result<ModuleEvaluationHandle, ParseError> {
-        if native_ops::dynamic_code_disabled() {
-            return Err(ParseError {
-                message: "dynamic code is unavailable in native execution".into(),
-                line: 0,
-                at_eof: false,
-            });
-        }
+        crate::native_ops::require_compiler(crate::native_ops::DYNAMIC_CODE)?;
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
         let (namespace, promise) = match self.interp.start_module_with_base(
             record_key,
@@ -1273,18 +1228,8 @@ impl Engine {
         &mut self,
         src: &str,
     ) -> Result<Result<embed::Value, embed::Value>, ParseError> {
-        if native_ops::dynamic_code_disabled() {
-            return Err(ParseError {
-                message: "dynamic code is unavailable in native execution".into(),
-                line: 0,
-                at_eof: false,
-            });
-        }
-        let body = parser::parse_script(src, false).map_err(|e| ParseError {
-            message: e.message,
-            line: e.line,
-            at_eof: e.at_eof,
-        })?;
+        crate::native_ops::require_compiler(crate::native_ops::DYNAMIC_CODE)?;
+        let body = parser::parse_script(src, false)?;
         let directive_strict = matches!(
             body.first(),
             Some(ast::Stmt::Expr(ast::Expr::Str(s))) if &**s == "use strict"

@@ -272,24 +272,28 @@ impl Interp {
         }
     }
 
+    /// Share the SystemExit policy with closed scripts. The caller owns
+    /// the destination for a nonnumeric exit message.
+    pub(crate) fn exit_status(&mut self, exc: &Obj) -> Option<(i32, Option<String>)> {
+        if !self.is_exc_instance(exc, "SystemExit") { return None; }
+        let args = match &exc.kind {
+            Kind::Exception(d) => d.borrow().args.clone(),
+            _ => Value::None,
+        };
+        let first = args.tuple_items().and_then(|t| t.first().cloned());
+        Some(match first {
+            None | Some(Value::None) => (0, None),
+            Some(Value::Int(i)) => (i as i32, None),
+            Some(Value::Bool(b)) => (b as i32, None),
+            Some(v) => (1, Some(format!("{}\n", self.str_of(&v).unwrap_or_default()))),
+        })
+    }
+
     /// Exit status for an exception that reached the top level (printing it unless `SystemExit`).
     pub fn report_uncaught(&mut self, exc: &Obj) -> i32 {
-        if self.is_exc_instance(exc, "SystemExit") {
-            let args = match &exc.kind {
-                Kind::Exception(d) => d.borrow().args.clone(),
-                _ => Value::None,
-            };
-            let first = args.tuple_items().and_then(|t| t.first().cloned());
-            return match first {
-                None | Some(Value::None) => 0,
-                Some(Value::Int(i)) => i as i32,
-                Some(Value::Bool(b)) => b as i32,
-                Some(v) => {
-                    let s = self.str_of(&v).unwrap_or_default();
-                    self.write_stderr(&format!("{}\n", s));
-                    1
-                }
-            };
+        if let Some((code, message)) = self.exit_status(exc) {
+            if let Some(text) = message { self.write_stderr(&text); }
+            return code;
         }
         self.call_excepthook(exc);
         if self.is_exc_instance(exc, "KeyboardInterrupt") {

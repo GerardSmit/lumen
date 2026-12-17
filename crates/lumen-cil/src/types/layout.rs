@@ -185,6 +185,18 @@ impl TypeSystem {
         Ok(a)
     }
 
+    /// Handle structs are a single, traced reference in CoreLib. Check
+    /// that contract for both IL loads and host-produced struct returns.
+    pub(crate) fn reference_handle_type(&mut self, name: &'static str) -> Result<TypeId> {
+        let handle = self.known_type(name)?;
+        self.ensure_layout(handle)?;
+        let ty = self.ty(handle);
+        if ty.obj.size.get() != Store::Ref.size() as u32 || ty.mt.ref_offsets() != [0] {
+            return Err(format!("unsupported {name} layout"));
+        }
+        Ok(handle)
+    }
+
     /// A type of the core library by full name (`System.Object`).
     pub fn known_type(&mut self, full: &'static str) -> Result<TypeId> {
         if let Some(&t) = self.obj.known.get(full) {
@@ -209,6 +221,12 @@ impl TypeSystem {
 
     pub fn is_value_type(&self, t: TypeId) -> bool {
         matches!(self.ty(t).kind, TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_))
+    }
+
+    /// System.Type.IsPrimitive excludes enums. The loader records the
+    /// CoreLib identity independently of how the struct is laid out.
+    pub(crate) fn is_primitive(&self, t: TypeId) -> bool {
+        self.ty(t).obj.prim.get().is_some()
     }
 
     /// The primitive a type is: a CoreLib primitive struct, or the underlying type of an enum.
@@ -250,20 +268,38 @@ impl TypeSystem {
         if let Some(&t) = self.obj.arrays.get(&(elem, rank)) {
             return Ok(t);
         }
-        self.ensure_layout(elem)?;
+        // The metadata encoding uses rank zero only internally for SZARRAY.
+        // Validate before allocating the type name or computing header sizes.
+        if rank > 32 {
+            return Err("System.TypeLoadException: array rank exceeds 32".into());
+        }
+        // Open arrays participate in reflection and signature identity.
+        // They never acquire a physical element layout or backing storage.
+        let open = self.ty(elem).mt.flags & flags::CONTAINS_GENERIC_VARIABLES;
+        if open == 0 {
+            self.ensure_layout(elem)?;
+        }
         let array_base = self.known_type("System.Array")?;
         self.ensure_layout(array_base)?;
-        let (store, size, refs) = self.elem_storage(elem)?;
+        let (_, size, refs) = if open == 0 {
+            self.elem_storage(elem)?
+        } else {
+            (Store::Struct, 0, Vec::new())
+        };
         let id = TypeId(self.types.len() as u32);
-        let name = if rank == 0 { format!("{}[]", self.ty(elem).name) } else { format!("{}[{}]", self.ty(elem).name, ",".repeat(rank as usize - 1)) };
+        let suffix = match rank {
+            0 => String::new(),
+            1 => "*".to_string(),
+            _ => ",".repeat(rank as usize - 1),
+        };
+        let name = format!("{}[{suffix}]", self.ty(elem).name);
         let kind = if rank == 0 { TypeKind::SzArray } else { TypeKind::Array { rank } };
-        let mut td = TypeDesc::blank(id, kind, name.into(), flags::CATEGORY_ARRAY | flags::HAS_COMPONENT_SIZE | size as u32);
+        let mut td = TypeDesc::blank(id, kind, name.into(), flags::CATEGORY_ARRAY | flags::HAS_COMPONENT_SIZE | open | size as u32);
         td.element = Some(elem);
         td.base.set(Some(array_base));
         td.obj.layout.set(2);
         td.obj.size.set(0);
         td.obj.align.set(8);
-        let _ = store;
         self.types.push(td);
         self.obj.arrays.insert((elem, rank), id);
         let elem_mt: *const u8 = (&*self.ty(elem).mt as *const super::MethodTable).cast();
@@ -272,7 +308,7 @@ impl TypeSystem {
         mt.base_size = if rank == 0 { 24 } else { 24 + 8 * rank };
         mt.shape = if rank == 0 { Shape::SzArray } else { Shape::MdArray };
         mt.rank = rank as u8;
-        mt.data_off = if rank == 0 { 16 } else { (16 + 8 * rank) as u8 };
+        mt.data_off = (16 + 8 * rank) as u16;
         mt.element_type = elem_mt;
         mt.parent = parent;
         if !refs.is_empty() {
@@ -286,8 +322,8 @@ impl TypeSystem {
     fn elem_storage(&mut self, elem: TypeId) -> Result<(Store, usize, Vec<u32>)> {
         match self.ty(elem).kind {
             TypeKind::Class | TypeKind::Interface | TypeKind::Delegate | TypeKind::SzArray | TypeKind::Array { .. } => Ok((Store::Ref, 8, vec![0])),
-            TypeKind::Pointer | TypeKind::ByRef => Ok((Store::Ptr, 8, Vec::new())),
-            TypeKind::GenericParam { .. } => Err("arrays of generic parameters are not supported yet (P1-4)".into()),
+            kind if kind.is_address() => Ok((Store::Ptr, 8, Vec::new())),
+            TypeKind::GenericParam { .. } => Err("an open generic parameter has no storage layout".into()),
             _ => {
                 if let Some(p) = self.prim_of_type(elem) {
                     let s = Store::of_prim(p);
@@ -332,6 +368,113 @@ impl TypeSystem {
         Ok(self.elem_storage(t)?.0)
     }
 
+    /// Scalar replacement and native value-parameter passing share the
+    /// same proof. Preserve every byte of the original value and refuse
+    /// gaps, overlaps, handles, native pointers and target-dependent fields.
+    pub(crate) fn numeric_fields(&mut self, t: TypeId) -> Result<Vec<Store>> {
+        let mut out = Vec::new();
+        self.numeric_fields_into(t, 0, &mut out)?;
+        Ok(out)
+    }
+
+    /// Only private frame temporaries may use a class payload directly.
+    /// A class parameter, nested reference or return value always needs a
+    /// handle, even if its payload happens to consist solely of numbers.
+    pub(crate) fn numeric_frame_fields(&mut self, t: TypeId) -> Result<Vec<Store>> {
+        if self.ty(t).kind != TypeKind::Class {
+            return self.numeric_fields(t);
+        }
+        let mut out = Vec::new();
+        self.numeric_payload(t, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn numeric_fields_into(&mut self, t: TypeId, depth: u8, out: &mut Vec<Store>) -> Result<()> {
+        if depth > 16 {
+            return Err("nested value layout is too deep".into());
+        }
+        if let Some(prim) = self.prim_of_type(t) {
+            let store = Store::of_prim(prim);
+            if !matches!(store, Store::I4 | Store::I8 | Store::R4 | Store::R8) {
+                return Err("expected a full-width scalar field".into());
+            }
+            out.push(store);
+            return Ok(());
+        }
+        if self.ty(t).kind != TypeKind::Struct {
+            return Err(format!("{} needs managed storage", self.ty(t).name));
+        }
+        self.numeric_payload(t, depth, out)
+    }
+
+    fn numeric_payload(&mut self, t: TypeId, depth: u8, out: &mut Vec<Store>) -> Result<()> {
+        self.ensure_layout(t)?;
+        let td = self.ty(t);
+        if !td.mt.ref_offsets().is_empty() {
+            return Err(format!("{} contains managed references", td.name));
+        }
+        let size = td.obj.size.get();
+        let mut fields = td.fields.iter().filter_map(|&f| {
+            let field = self.field(f);
+            (!field.is_static()).then_some((field.offset, f))
+        }).collect::<Vec<_>>();
+        fields.sort_unstable_by_key(|&(offset, _)| offset);
+        let mut end = 0;
+        for (offset, id) in fields {
+            if offset != end {
+                return Err(format!("{} contains padding or overlapping fields", self.ty(t).name));
+            }
+            let start = out.len();
+            let field = self.field(id);
+            match field.store {
+                Store::Struct => {
+                    let (asm, sig) = (field.asm, field.ty.clone());
+                    let nested = self.type_of_sig(asm, &sig)?;
+                    self.numeric_fields_into(nested, depth + 1, out)?;
+                }
+                ty @ (Store::I4 | Store::I8 | Store::R4 | Store::R8) => out.push(ty),
+                _ => return Err(format!("{} requires a non-numeric or narrow field", self.ty(t).name)),
+            }
+            if out.len() > 64 {
+                return Err("numeric value exceeds 64 fields".into());
+            }
+            end += out[start..].iter().map(|s| s.size() as u32).sum::<u32>();
+        }
+        if end == 0 || end != size {
+            return Err(format!("{} is not a densely packed numeric value", self.ty(t).name));
+        }
+        Ok(())
+    }
+
+    /// The bytes owned by a static field with a metadata RVA. The PE
+    /// section can hold several initializers, so a valid section slice
+    /// alone does not establish how many bytes the field supplies.
+    pub(crate) fn rva_data(&mut self, field: FieldId) -> Result<Option<&'static [u8]>> {
+        let f = self.field(field);
+        if !f.is_static() || f.flags & 0x0100 == 0 {
+            return Ok(None);
+        }
+        let (asm, rid, ty) = (f.asm, f.rid, f.ty.clone());
+        let layout = self.field_layout(asm, &ty)?;
+        if !layout.refs.is_empty() {
+            return Err("RVA field contains managed references".into());
+        }
+        let bytes = self.universe.get(asm).field_data(rid, layout.size as usize)
+            .ok_or("RVA outside the field's image")?;
+        Ok(Some(bytes))
+    }
+
+    /// RVA-backed data is shared with the PE image. Unlike InitializeArray
+    /// a span has no writable copy in which to fix up alignment or byte order.
+    pub(crate) fn span_data(&mut self, field: FieldId, element: TypeId) -> Option<(&'static [u8], i32)> {
+        let data = self.rva_data(field).ok()??;
+        let width = Store::of_prim(self.prim_of_type(element)?).size();
+        if (data.as_ptr() as usize) & (width - 1) != 0 {
+            return None;
+        }
+        Some((data, i32::try_from(data.len() / width).ok()?))
+    }
+
     /// The layout facts of a field of signature type `sig` declared in `asm`.
     pub fn field_layout(&mut self, asm: AsmId, sig: &SigType) -> Result<FieldLay> {
         if let Some(p) = self.prim_of(sig) {
@@ -365,7 +508,7 @@ impl TypeSystem {
     fn type_layout(&mut self, t: TypeId) -> Result<FieldLay> {
         if !self.is_value_type(t) {
             return Ok(match self.ty(t).kind {
-                TypeKind::Pointer | TypeKind::ByRef => FieldLay { store: Store::Ptr, size: 8, align: 8, refs: Vec::new() },
+                kind if kind.is_address() => FieldLay { store: Store::Ptr, size: 8, align: 8, refs: Vec::new() },
                 _ => FieldLay::reference(),
             });
         }
@@ -397,7 +540,7 @@ impl TypeSystem {
         }
         let kind = self.ty(t).kind;
         let Some(def) = self.ty(t).def else { return Ok(()) };
-        if matches!(kind, TypeKind::ByRef | TypeKind::Pointer | TypeKind::GenericParam { .. }) {
+        if kind.is_address() || matches!(kind, TypeKind::GenericParam { .. }) {
             return Ok(());
         }
         let asm = self.universe.get(def.asm).clone();
@@ -499,7 +642,7 @@ impl TypeSystem {
             eprintln!("[layout {} size {size} refs {refs:?} kind {layout_kind}]", self.ty(t).name);
         }
         let is_string = &*self.ty(t).name == "System.String" && asm.name == CORELIB;
-        let is_prim = self.ty(t).obj.prim.get().is_some();
+        let is_prim = self.is_primitive(t);
         let parent: *const super::MethodTable = base.map_or(std::ptr::null(), |b| &*self.ty(b).mt);
 
         let ob = &self.ty(t).obj;

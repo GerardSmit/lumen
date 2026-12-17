@@ -10,6 +10,22 @@ use lumen_html::{
     observe::{ObservedKind, ObservedMutation},
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+impl super::DomRealm {
+    /// Capture fetch metadata when a script is prepared so later attribute
+    /// changes cannot change the pending script or any timers it schedules.
+    pub fn classic_script_context(&self, node: NodeId, base_url: Option<&str>) -> Rc<lumen_js::ClassicScriptContext> {
+        let session = self.session.borrow();
+        let document = session.document();
+        let attr = |name| document.get_attribute_ns_ref(node, None, name).ok().flatten().unwrap_or("").to_owned();
+        let credentials_mode = if attr("crossorigin").eq_ignore_ascii_case("use-credentials") { "include" } else { "same-origin" };
+        let referrer_policy = lumen_common::referrer::ReferrerPolicy::parse(&attr("referrerpolicy"))
+            .map_or("", |policy| policy.name()).to_owned();
+        Rc::new(lumen_js::ClassicScriptContext { base_url: base_url.map(str::to_owned).unwrap_or_else(|| self.base_url()),
+            nonce: document.cryptographic_nonce(node).unwrap_or("").to_owned(), credentials_mode: credentials_mode.into(), referrer_policy })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnhandledScriptReason {

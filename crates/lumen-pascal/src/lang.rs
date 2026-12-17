@@ -3,20 +3,28 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+#[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, Int64Op, IntWidth, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
-    ArithOp, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, Moved, Proto, NativeCall, NativeRet, Site, VmError,
+    ArithOp, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, Moved, NativeCall, NativeRet, Site, VmError,
 };
+#[cfg(feature = "jit")]
+use lumen_vm::bytecode::Proto;
 use lumen_vm::exec::IcSlot;
+#[cfg(feature = "jit")]
 use lumen_vm::heap::GcBox;
 
 use crate::ast::Pos;
 use crate::extops::{self as ex, Bits, Conv};
-use crate::obj::{alloc, payload, Obj, ObjKind, PasFn};
+use crate::obj::{alloc, payload, ObjKind, PasFn};
+#[cfg(feature = "jit")]
+use crate::obj::Obj;
 use crate::ops::{self, exc::*, throw, R};
 use crate::runtime::{Runtime, VmThread, MAX_DEPTH};
 use crate::types::{IntTy, Type};
-use crate::value::{PStr, Value, T_CELL, T_FUNC};
+use crate::value::{PStr, Value};
+#[cfg(feature = "jit")]
+use crate::value::{T_CELL, T_FUNC};
 
 /// The language data of a prototype.
 pub struct PasProto {
@@ -45,10 +53,12 @@ impl IcSlot for Ic {
 
 const TRIVIAL: u64 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 14;
 
+#[cfg(feature = "jit")]
 fn kind_offset() -> i32 {
     (GcBox::<Obj>::VALUE_OFFSET + std::mem::offset_of!(Obj, kind)) as i32
 }
 
+#[cfg(feature = "jit")]
 fn closure_offset() -> i32 {
     #[repr(C)]
     struct Variant {
@@ -58,6 +68,7 @@ fn closure_offset() -> i32 {
     kind_offset() + (std::mem::offset_of!(Variant, f) + std::mem::offset_of!(PasFn, cl)) as i32
 }
 
+#[cfg(feature = "jit")]
 fn cell_offset() -> i32 {
     #[repr(C)]
     struct Variant {
@@ -115,6 +126,7 @@ fn int_width(conv: usize) -> Option<IntTy> {
 /// # Safety
 /// As `ExtLeaf`: `lang` is the runtime, `proto` the running `Proto<Runtime>`, `regs` its frame's
 /// register 0.
+#[cfg(feature = "jit")]
 unsafe extern "C" fn fast_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let p = &*(proto as *const Proto<Runtime>);
     let word = |k: usize| p.code.get(pc as usize + k).copied().unwrap_or(0);
@@ -140,7 +152,22 @@ impl Lang for Runtime {
 
     const HAS_INT: bool = true;
     const TYPED_ARITH: bool = true;
+    const CONSTANT_FLOAT_DIVISION: bool = true;
+    #[cfg(feature = "aot-integers")]
+    const WRAPPING_I64: bool = true;
 
+    #[cfg(feature = "aot-integers")]
+    fn wrapping_op(i: &Insn) -> Option<lumen_vm::bytecode::jit::llvm::WrappingOp> {
+        use lumen_vm::bytecode::jit::llvm::WrappingOp;
+        match i.opcode() {
+            ex::BITS if i.aux == Bits::Shr as u32 => Some(WrappingOp::LogicalRight),
+            ex::NOT => Some(WrappingOp::Complement),
+            _ => None,
+        }
+    }
+
+
+    #[cfg(feature = "jit")]
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 3,
         nil_tag: 0,
@@ -439,6 +466,7 @@ impl Lang for Runtime {
         }
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext(i: &Insn) -> ExtJit {
         let (a, b, c) = (i.a() as u8, i.b() as u8, i.c() as u8);
         match i.opcode() {

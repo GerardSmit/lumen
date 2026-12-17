@@ -18,7 +18,7 @@
 use lumen_vm::bytecode::{Insn, Lang, Storage};
 
 use crate::extops::{self, FRAME_HEAP};
-use crate::heap::{alloc_object, payload, release_word, retain_word, ObjData};
+use crate::heap::{alloc_object, payload, release_word, retain_word, ObjData, StaticSlot};
 use crate::metadata::SigType;
 use crate::objects::{field_parts, load, obj_of, store};
 use crate::runtime::{RtExc, Runtime, VmThread};
@@ -59,7 +59,7 @@ fn zeroed_chunk(bytes: usize) -> Box<[u128]> {
 const POOLED_CHUNKS: usize = 4;
 
 /// Header of a frame block, before its body: the stack position before the block (`cur`, `off`),
-/// the position after it, the body of the block below it, and its type.
+/// the end of its live storage (including localloc), the body below it and its type.
 mod header {
     pub const SAVED_CUR: usize = 32;
     pub const SAVED_OFF: usize = 28;
@@ -70,6 +70,32 @@ mod header {
 }
 
 impl State {
+    /// Shared by RETV, LLVM aggregate calls and CoreLib native returns.
+    /// The caller consumes the previous result before entering another call.
+    #[inline]
+    pub(crate) fn result_buffer(&mut self, bytes: usize) -> usize {
+        let words = bytes.div_ceil(8).max(1);
+        if self.retbuf.len() < words {
+            self.retbuf.resize(words, 0);
+        }
+        self.retbuf.as_mut_ptr() as usize
+    }
+
+    /// Initialize reference slots before the first counted store.
+    pub(crate) fn zeroed_result(&mut self, bytes: usize) -> usize {
+        let dst = self.result_buffer(bytes);
+        self.retbuf[..bytes.div_ceil(8).max(1)].fill(0);
+        dst
+    }
+
+    /// Return the native representation of a reference-free value.
+    pub(crate) fn plain_result(&mut self, bytes: &[u8]) -> Value {
+        let dst = self.result_buffer(bytes.len());
+        // SAFETY: the source is external to this reusable return buffer.
+        unsafe { crate::corelib::mem::copy(dst, bytes.as_ptr() as usize, bytes.len()) };
+        Value::Ptr(dst)
+    }
+
     fn index(&mut self, key: usize) -> usize {
         if let Some(i) = self.stacks.iter().position(|s| s.key == key) {
             return i;
@@ -109,11 +135,16 @@ impl State {
             if header >= FRAME_HEADER {
                 ((body - header::SAVED_CUR) as *mut u32).write(saved_cur as u32);
                 ((body - header::SAVED_OFF) as *mut u32).write(saved_off as u32);
-                ((body - header::END_CUR) as *mut u32).write(end_cur as u32);
-                ((body - header::END_OFF) as *mut u32).write(end_off as u32);
                 ((body - header::PREV) as *mut usize).write(s.top);
                 ((body - header::TYPE) as *mut u32).write(ty);
                 s.top = body;
+            }
+            // A headerless localloc belongs to the current method until it
+            // returns, including across catch and finally. Update the owner's
+            // mark even when the new region starts in a different chunk.
+            if s.top != 0 {
+                ((s.top - header::END_CUR) as *mut u32).write(end_cur as u32);
+                ((s.top - header::END_OFF) as *mut u32).write(end_off as u32);
             }
         }
         Some(body)
@@ -150,8 +181,7 @@ impl State {
         }
     }
 
-    /// Give back everything allocated after the frame block whose body is `body` (its own block
-    /// stays), once the blocks above it have been unlinked.
+    /// Give back deeper frames once unlinked. Keep this frame and all its local allocations.
     ///
     /// # Safety
     /// `body` is a live frame block of `key`.
@@ -307,11 +337,7 @@ impl Runtime {
         }
         let v = ty.statics.borrow().get(fd.slot as usize)?.clone();
         match (&v, &fd.ty) {
-            // SAFETY: `v` keeps the cell alive, and the statics table does after it.
-            (Value::Cell(g), _) if op == extops::LDSFLDA => match unsafe { payload(g) }.data() {
-                ObjData::Cell(c) => Some(Value::Ptr(c as *const Value as usize + 8)),
-                _ => None,
-            },
+            (Value::Cell(_), _) if op == extops::LDSFLDA => Self::static_slot(&v).map(|s| Value::Ptr(s.address())),
             // A struct's holder is written in place, never replaced.
             (Value::Obj(_), SigType::ValueType(_) | SigType::GenericInst { value_type: true, .. }) => {
                 (op == extops::LDSFLDA).then(|| obj_of(&v).map(|o| Value::Ptr(o.body() as usize)))?
@@ -328,40 +354,87 @@ impl Runtime {
             (fd.owner, fd.slot as usize)
         };
         let cell = self.ts.statics_of(owner).borrow()[slot].clone();
-        match &cell {
-            Value::Cell(_) if self.is_ref_static(f) => {
-                let p = Self::cell_word_addr(&cell).unwrap_or(0);
-                // SAFETY: the cell holds a counted reference word.
-                unsafe { crate::corelib::mem::store(p, crate::types::Store::Ref, &v) };
-            }
-            Value::Cell(_) => Self::cell_set(&cell, v),
-            _ => self.ts.statics_of(owner).borrow_mut()[slot] = v,
-        }
-    }
-    /// Whether static field `f` holds an object reference (its address cell then keeps a counted
-    /// reference word).
-    pub(crate) fn is_ref_static(&mut self, f: FieldId) -> bool {
-        let (asm, ty) = {
-            let fd = self.ts.field(f);
-            (fd.asm, fd.ty.clone())
-        };
-        match self.ts.type_of_sig_in(asm, &ty, &crate::generics::GenericArgs::default()) {
-            Ok(t) => !self.ts.is_value_type(t) && !matches!(self.ts.ty(t).kind, crate::types::TypeKind::Pointer | crate::types::TypeKind::ByRef),
-            Err(_) => false,
+        if let Some(s) = Self::static_slot(&cell) {
+            s.set(&v);
+        } else {
+            self.ts.statics_of(owner).borrow_mut()[slot] = v;
         }
     }
 
-    pub(crate) fn cell_word_addr(cell: &Value) -> Option<usize> {
+    /// Address a nonliteral static after class initialization. Reflection
+    /// and ldsflda share the same holder even when a byref already exists.
+    pub(crate) fn static_address(&mut self, f: FieldId) -> R<usize> {
+        let (owner, slot, asm, ty) = {
+            let fd = self.ts.field(f);
+            (fd.owner, fd.slot as usize, fd.asm, fd.ty.clone())
+        };
+        let existing = self.ts.statics_of(owner).borrow()[slot].clone();
+        if let Some(s) = Self::static_slot(&existing) {
+            return Ok(s.address());
+        }
+        let layout = self.ts.field_layout(asm, &ty);
+        let st = self.lift(layout)?.store;
+        if st != Store::Struct {
+            let data = ObjData::Static(StaticSlot::new(st, &existing));
+            let cell = Value::Cell(crate::heap::alloc(crate::heap::NO_TYPE, data));
+            let p = Self::static_slot(&cell).expect("new static slot").address();
+            self.ts.statics_of(owner).borrow_mut()[slot] = cell;
+            return Ok(p);
+        }
+        let holder = match existing {
+            Value::Obj(_) => existing,
+            _ => {
+                let t = self.ts.type_of_sig_in(asm, &ty, &crate::generics::GenericArgs::default());
+                let t = self.lift(t)?;
+                let r = self.ts.ensure_layout(t);
+                self.lift(r)?;
+                let g = Value::Obj(alloc_object(&self.ts.ty(t).mt));
+                self.ts.statics_of(owner).borrow_mut()[slot] = g.clone();
+                g
+            }
+        };
+        let o = obj_of(&holder).expect("a static holder");
+        Ok(o.body() as usize)
+    }
+
+    /// The producer of a TypedReference keeps the pointed-to storage live.
+    /// The raw handle is checked separately, before using that address.
+    pub(crate) fn typed_reference(&mut self, v: &Value) -> R<(usize, i64)> {
+        let src = self.target(v)?;
+        // SAFETY: the CLR layout checked for mkrefany has two native words.
+        unsafe {
+            Ok((crate::corelib::mem::read::<usize>(src), crate::corelib::mem::read::<i64>(src + 8)))
+        }
+    }
+
+    pub(crate) fn typed_reference_type(&mut self, handle: i64) -> R<Option<TypeId>> {
+        if handle == 0 {
+            return Ok(None);
+        }
+        let ty = (0..self.ts.type_count()).map(|n| TypeId(n as u32))
+            .find(|&id| self.type_handle(id).as_integer() == Some(handle));
+        match ty {
+            Some(id) => Ok(Some(id)),
+            None => self.bad_program("invalid typed reference"),
+        }
+    }
+
+    fn static_slot(cell: &Value) -> Option<&StaticSlot> {
         let Value::Cell(g) = cell else { return None };
-        // SAFETY: cells are only borrowed mutably by the setters.
+        // SAFETY: the slot remains in this cell, and all writes use its
+        // interior-mutable word. The statics table owns the cell.
         match unsafe { payload(g) }.data() {
-            ObjData::Cell(v) => Some(v as *const Value as usize + 8),
+            ObjData::Static(slot) => Some(slot),
             _ => None,
         }
     }
 
-    /// The hasValue and alue offsets and the type argument of Nullable<T> when 	 is one.
-    fn nullable_parts(&mut self, t: TypeId) -> R<Option<(usize, usize, TypeId)>> {
+    pub(crate) fn load_static_cell(cell: &Value) -> Value {
+        Self::static_slot(cell).expect("an addressable static field").get()
+    }
+
+    /// The hasValue and value offsets and the type argument for Nullable<T>.
+    pub(crate) fn nullable_parts(&mut self, t: TypeId) -> R<Option<(usize, usize, TypeId)>> {
         if self.ts.ty(t).mt.flags & crate::types::method_table::flags::CATEGORY_MASK != crate::types::method_table::flags::CATEGORY_NULLABLE {
             return Ok(None);
         }
@@ -388,12 +461,20 @@ impl Runtime {
             if top == body || top == 0 {
                 break;
             }
-            // SAFETY: 	op is a live frame block of this stack.
+            // SAFETY: `top` is a live frame block of this stack.
             let (ty, prev) = unsafe { State::link(top) };
             let (_, refs) = self.struct_facts(TypeId(ty));
             // SAFETY: as above; the references of the block are released once.
             unsafe { release_refs(top, refs) };
             self.vt.set_top(key, prev);
+        }
+    }
+
+    /// A process can exit with suspended background threads or awaits.
+    /// Drop their embedded references while type layouts still exist.
+    pub(crate) fn release_frame_stacks(&mut self) {
+        while let Some(stack) = self.vt.stacks.last() {
+            self.frame_stack_restore((stack.key, 0));
         }
     }
 
@@ -499,11 +580,7 @@ impl Runtime {
         let td = self.ts.ty(TypeId(i.aux));
         let size = td.obj.size.get() as usize;
         let refs = td.mt.ref_offsets();
-        let words = size.div_ceil(8).max(1);
-        if self.vt.retbuf.len() < words {
-            self.vt.retbuf.resize(words, 0);
-        }
-        let dst = self.vt.retbuf.as_mut_ptr() as usize;
+        let dst = self.vt.result_buffer(size);
         // SAFETY: the buffer holds `size` bytes; its old contents are borrowed, so only
         // the new references are counted.
         unsafe {
@@ -518,10 +595,45 @@ impl Runtime {
         dst
     }
 
+    /// A failed synchronized exit discards an otherwise successful return.
+    pub(crate) fn discard_return_buffer(&mut self, ty: TypeId, address: usize) {
+        if address == self.vt.retbuf.as_ptr() as usize {
+            let (_, refs) = self.struct_facts(ty);
+            // SAFETY: the matching RETV wrote this buffer and retained each
+            // reference once. There is no caller left to consume it.
+            unsafe { release_refs(address, refs) };
+        }
+    }
+
+    /// Consume the result of a struct call. RETV retained the reference
+    /// words in the return buffer, so move those counts to the destination.
+    /// A native may instead return borrowed storage, in which case acquire
+    /// fresh counts. A nullable's value can start partway into the buffer.
+    ///
+    /// # Safety
+    /// Both pointers address nonoverlapping, initialized values of the
+    /// laid-out type `t`. Consume the result once, before the next call.
+    pub(crate) unsafe fn take_struct_result(&self, t: TypeId, dst: usize, src: usize) {
+        let (size, refs) = self.struct_facts(t);
+        let buf = self.vt.retbuf.as_ptr() as usize;
+        if refs.is_empty() || src.checked_sub(buf).and_then(|off| off.checked_add(size))
+            .is_some_and(|end| end <= self.vt.retbuf.len() * 8)
+        {
+            release_refs(dst, refs);
+            crate::corelib::mem::copy(dst, src, size);
+        } else {
+            copy_value(dst, src, size, refs);
+        }
+    }
+
     pub(crate) fn exec_value_op(&mut self, th: &mut VmThread, i: Insn, base: usize) -> R<()> {
         let key = th as *mut VmThread as usize;
         let (a, b, c) = (base + i.a(), base + i.b(), base + i.c());
         match i.opcode() {
+            extops::PIN => {
+                let owners = crate::heap::pin_union(th.slot(b), th.slot(c));
+                th.set_slot(a, owners);
+            }
             extops::FRAME => {
                 let t = TypeId(i.aux & !FRAME_HEAP & !extops::FRAME_TRIM);
                 let (size, _) = self.struct_facts(t);
@@ -685,23 +797,16 @@ impl Runtime {
                 }
             }
             extops::REFANYVAL | extops::REFANYTYPE => {
-                let src = self.target(th.slot(b))?;
-                // SAFETY: the second field of a TypedReference is the native
-                // type handle. Compare identities before exposing the address.
-                let handle = unsafe { crate::corelib::mem::read::<i64>(src + 8) };
+                let (data, handle) = self.typed_reference(th.slot(b))?;
                 let value = if i.opcode() == extops::REFANYVAL {
                     if self.type_handle(TypeId(i.aux)).as_integer() != Some(handle) {
                         return Err(self.exc(RtExc::InvalidCast("Typed reference has a different type.".into())));
                     }
-                    // SAFETY: the first field of the checked reference is its managed pointer.
-                    unsafe { load(src as *const u8, Store::Ptr) }
-                } else if handle == 0 {
-                    Value::Null
-                } else {
-                    let ty = (0..self.ts.type_count()).map(|n| TypeId(n as u32))
-                        .find(|&id| self.type_handle(id).as_integer() == Some(handle));
-                    let Some(ty) = ty else { return self.bad_program("invalid typed reference") };
+                    Value::Ptr(data)
+                } else if let Some(ty) = self.typed_reference_type(handle)? {
                     self.type_object(ty)?
+                } else {
+                    Value::Null
                 };
                 th.set_slot(a, value);
             }
@@ -709,24 +814,27 @@ impl Runtime {
                 let v = th.slot(b).clone();
                 let t = TypeId(i.aux);
                 if let Some((has_value, value, inner)) = self.nullable_parts(t)? {
-                    let (size, _) = self.struct_facts(t);
-                    let words = size.div_ceil(8).max(1);
-                    self.vt.retbuf.clear();
-                    self.vt.retbuf.resize(words, 0);
-                    let buf = self.vt.retbuf.as_mut_ptr() as usize;
+                    if i.c() == 0 {
+                        return self.bad_program("nullable unbox requires local storage");
+                    }
+                    if !v.is_null() && self.type_of_value(&v) != Some(inner) {
+                        return Err(self.cast_failure(&v, inner));
+                    }
+                    let dst = self.target(th.slot(a))?;
+                    let (size, refs) = self.struct_facts(t);
+                    // SAFETY: the translator reserved a separate Nullable<T> home.
+                    // Release references from a previous trip through this site.
+                    unsafe { zero_value(dst, size, refs) };
                     if !v.is_null() {
-                        if self.type_of_value(&v) != Some(inner) {
-                            return Err(self.cast_failure(&v, inner));
-                        }
-                        let (isize, _) = self.struct_facts(inner);
+                        let (bytes, inner_refs) = self.struct_facts(inner);
                         let o = obj_of(&v).expect("a managed box");
-                        // SAFETY: the buffer holds the nullable; the box holds a `T`.
+                        // SAFETY: the live box holds T. The zeroed nullable owns
+                        // the copied fields independently of the source box.
                         unsafe {
-                            crate::corelib::mem::write::<u8>(buf + has_value, 1);
-                            crate::corelib::mem::copy(buf + value, o.body() as usize, isize);
+                            crate::corelib::mem::write::<u8>(dst + has_value, 1);
+                            copy_value(dst + value, o.body() as usize, bytes, inner_refs);
                         }
                     }
-                    th.set_slot(a, Value::Ptr(buf));
                     return Ok(());
                 }
                 if v.is_null() {
@@ -736,7 +844,15 @@ impl Runtime {
                     return Err(self.cast_failure(&v, t));
                 }
                 let o = obj_of(&v).expect("a managed box");
-                th.set_slot(a, Value::Ptr(o.body() as usize));
+                if i.c() == 0 {
+                    th.set_slot(a, Value::Ptr(o.body() as usize));
+                } else {
+                    let dst = self.target(th.slot(a))?;
+                    let (size, refs) = self.struct_facts(t);
+                    // SAFETY: the exact type was checked above. The box is
+                    // rooted by v until all reference fields have been copied.
+                    unsafe { copy_value(dst, o.body() as usize, size, refs) };
+                }
             }
             extops::RETV => {
                 let src = self.target(th.slot(b))?;
@@ -744,82 +860,14 @@ impl Runtime {
             }
             extops::TAKE => {
                 let (dst, src) = (self.target(th.slot(a))?, self.target(th.slot(b))?);
-                let (size, refs) = self.struct_facts(TypeId(i.aux));
-                // SAFETY: `src` holds a struct whose references the buffer owns; they move to `dst`.
-                unsafe {
-                    for &o in refs {
-                        let w = crate::corelib::mem::read::<usize>(dst + o as usize);
-                        if w != 0 {
-                            release_word(w);
-                        }
-                    }
-                    crate::corelib::mem::copy(dst, src, size);
-                }
-            }
-            extops::LDSFLDA => {
-                let f = FieldId(i.aux);
-                let (owner, slot, asm, ty) = {
-                    let fd = self.ts.field(f);
-                    (fd.owner, fd.slot as usize, fd.asm, fd.ty.clone())
-                };
-                self.ensure_class_init(th, owner)?;
-                let existing = self.ts.statics_of(owner).borrow()[slot].clone();
-                if let Value::Cell(g) = &existing {
-                    // SAFETY: a static's cell stays in the statics table.
-                    let p = match unsafe { payload(g) }.data() {
-                        ObjData::Cell(v) => v as *const Value as usize + 8,
-                        _ => return self.bad_program("a static cell is not a cell"),
-                    };
-                    th.set_slot(a, Value::Ptr(p));
-                    return Ok(());
-                }
-                let is_struct = match self.ts.type_of_sig_in(asm, &ty, &crate::generics::GenericArgs::default()) {
-                    Ok(t) => self.ts.is_value_type(t) && self.ts.prim_of_type(t).is_none(),
-                    Err(_) => false,
-                };
-                if !is_struct {
-                    let scalar = matches!(existing, Value::I4(_) | Value::I8(_) | Value::R4(_) | Value::R8(_) | Value::NInt(_) | Value::Ptr(_));
-                    let reference = !scalar && self.is_ref_static(f);
-                    if !scalar && !reference {
-                        return self.bad_program("the address of a static field that is not a number");
-                    }
-                    let cell = Value::Cell(crate::heap::alloc(crate::heap::NO_TYPE, ObjData::Cell(if reference { Value::NInt(0) } else { existing.clone() })));
-                    if reference {
-                        let Value::Cell(g) = &cell else { unreachable!() };
-                        // SAFETY: the cell payload is an 8-byte word that holds the counted reference.
-                        unsafe {
-                            if let ObjData::Cell(v) = payload(g).data() {
-                                store((v as *const Value as usize + 8) as *mut u8, Store::Ref, &existing);
-                            }
-                        }
-                    }
-                    self.ts.statics_of(owner).borrow_mut()[slot] = cell.clone();
-                    let Value::Cell(g) = &cell else { unreachable!() };
-                    // SAFETY: the cell was just stored in the statics table.
-                    let p = match unsafe { payload(g) }.data() {
-                        ObjData::Cell(v) => v as *const Value as usize + 8,
-                        _ => unreachable!(),
-                    };
-                    th.set_slot(a, Value::Ptr(p));
-                    return Ok(());
-                }
-                let holder = match existing {
-                    Value::Obj(_) => existing,
-                    _ => {
-                        let t = self.ts.type_of_sig_in(asm, &ty, &crate::generics::GenericArgs::default());
-                        let t = self.lift(t)?;
-                        let r = self.ts.ensure_layout(t);
-                        self.lift(r)?;
-                        let g = Value::Obj(alloc_object(&self.ts.ty(t).mt));
-                        self.ts.statics_of(owner).borrow_mut()[slot] = g.clone();
-                        g
-                    }
-                };
-                let o = obj_of(&holder).expect("a static holder");
-                th.set_slot(a, Value::Ptr(o.body() as usize));
+                // SAFETY: the translator reserved a separate home and consumes
+                // each returned struct once, before making another call.
+                unsafe { self.take_struct_result(TypeId(i.aux), dst, src) };
             }
             extops::LOCALLOC => {
-                let n = th.slot(b).as_integer().unwrap_or(0);
+                let Some(n) = th.slot(b).as_integer() else {
+                    return self.bad_program("localloc requires an integer size");
+                };
                 if !(0..=i32::MAX as i64).contains(&n) {
                     return Err(self.exc(RtExc::Overflow));
                 }
@@ -834,6 +882,9 @@ impl Runtime {
                     None => return Err(self.exc(RtExc::StackOverflow)),
                 }
             }
+            #[cfg(not(feature = "interop"))]
+            extops::FNPTR if i.aux != 0 => return Err(crate::pinvoke::unsupported(self)),
+            #[cfg(feature = "interop")]
             extops::FNPTR if i.aux != 0 => {
                 let addr = match th.slot(b) {
                     Value::Ptr(p) => *p as u64,
@@ -843,8 +894,33 @@ impl Runtime {
                 th.set_slot(a, f);
             }
             extops::FNPTR => {
-                let v = th.slot(b).as_integer().unwrap_or(0);
-                let Some(p) = crate::delegates::FnPtr::decode(v) else { return self.null_ref() };
+                use crate::delegates::FnPtr;
+                let v = match th.slot(b) {
+                    // A function pointer stored in a typed field or local
+                    // loads as a pointer even though ldftn produces a nint.
+                    Value::Ptr(p) => *p as i64,
+                    v => v.as_integer().unwrap_or(0),
+                };
+                let Some(p) = FnPtr::decode(v) else { return self.null_ref() };
+                if p.encode() != v {
+                    return self.bad_program("invalid managed function pointer");
+                }
+                if let FnPtr::Method(m) = p {
+                    if m.0 as usize >= self.ts.method_count() {
+                        return self.bad_program("invalid managed function pointer");
+                    }
+                    if i.c() != 0 && self.on_value_type(m) {
+                        let receiver = th.slot(c).clone();
+                        let Some(o) = obj_of(&receiver) else { return self.null_ref() };
+                        let owner = self.ts.method(m).owner;
+                        if o.type_id() != owner {
+                            return Err(self.cast_failure(&receiver, owner));
+                        }
+                        // The caller pins the original box across the call.
+                        // Use the body accessor even for external allocations.
+                        th.set_slot(c, Value::Ptr(o.body() as usize));
+                    }
+                }
                 let f = crate::delegates::func_of(self, p)?;
                 th.set_slot(a, f);
             }
@@ -901,6 +977,28 @@ mod tests {
             assert_eq!(s.top(2), b1);
             s.release(2, b1);
         }
+        assert!(s.stacks.is_empty());
+    }
+
+    #[test]
+    fn trim_keeps_the_owners_dynamic_storage_across_chunks() {
+        let mut s = State::default();
+        let owner = s.alloc(1, 16, FRAME_HEADER, 0).unwrap();
+        let first = s.alloc(1, 32, 0, 0).unwrap();
+        let second = s.alloc(1, CHUNK, 0, 0).unwrap();
+        let child = s.alloc(1, 64, FRAME_HEADER, 0).unwrap();
+        s.alloc(1, 48, 0, 0).unwrap();
+        s.set_top(1, owner);
+        // SAFETY: the owner is still live. The child has been unlinked.
+        unsafe { s.trim(1, owner) };
+        assert_eq!(s.alloc(1, 64, FRAME_HEADER, 0).unwrap(), child);
+        // SAFETY: both headers are live and are released in stack order.
+        unsafe {
+            s.release(1, child);
+            assert_eq!(s.alloc(1, 16, 0, 0).unwrap(), child - FRAME_HEADER);
+            s.release(1, owner);
+        }
+        assert_ne!(first, second);
         assert!(s.stacks.is_empty());
     }
 

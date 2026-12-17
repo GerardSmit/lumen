@@ -3,8 +3,9 @@
 use std::cell::Cell;
 
 #[cfg(feature = "jit")]
-use lumen_vm::bytecode::jit::{ElemSpec, IcFieldSpec, PackFns};
-use lumen_vm::bytecode::jit::{CallSpec, ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{
+    CallSpec, ElemSpec, ExtJit, IcFieldSpec, Int32Op, JitMode, JitSpec, PackFns, RcSpec, Truth,
+};
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, CmpOp, ExtCtx, ExtFlow, FoldUses, FrameEntry, Insn, Lang, MathCall, Moved, NativeCall,
     NativeRet, Thread, VmError,
@@ -108,6 +109,7 @@ impl Lang for JsLang {
     // `===`: undefined and null are units, booleans, numbers and objects compare by payload,
     // and no two values of different tags are equal. Strings, BigInts and symbols compare by
     // content: the helper's.
+    #[cfg(feature = "jit")]
     const JIT_EQ: Option<lumen_vm::bytecode::jit::EqSpec> = Some(lumen_vm::bytecode::jit::EqSpec {
         identity: 1 << 3 | 1 << 4 | 1 << 8,
         unit: 1 << 0 | 1 << 2,
@@ -115,48 +117,46 @@ impl Lang for JsLang {
     });
 
     const DYNAMIC_NUMBER_PARAMS: bool = true;
-    const JIT: Option<JitSpec> = if cfg!(feature = "jit") {
-        Some(JitSpec {
-            num_tag: 4,
-            nil_tag: 0,
-            // Undefined, Empty, Null, Bool, Num.
-            trivial: 0b1_1111,
-            truth: &[
-                Truth::False,
-                Truth::False,
-                Truth::False,
-                Truth::Bool,
-                Truth::NonzeroNotNan,
-                Truth::Slow,
-                Truth::Slow,
-                Truth::True,
-                Truth::Slow,
-            ],
-            ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
-            // Strings (`StrCore`) and objects (`Gc`) count in a saturating `u32` at the start of
-            // their allocation; symbols and BigInts are `Rc`s (released by helpers).
-            rc: Some(RcSpec {
-                tags: 1 << 6 | 1 << 8,
-                offset: 0,
-                wide: false,
-                sticky: true,
-            }),
-            cell: None,
-            call: Some(CallSpec {
-                tag: 8,
-                kind: None,
-                closure: || 0,
-            }),
-            int_tag: None,
-            num_ints: true,
-            int_div: None,
-            float_mod: Some(lumen_vm::bytecode::jit::FloatMod::Fmod),
-            vector: None,
-        })
-    } else {
-        None
-    };
+    #[cfg(feature = "jit")]
+    const JIT: Option<JitSpec> = Some(JitSpec {
+        num_tag: 4,
+        nil_tag: 0,
+        // Undefined, Empty, Null, Bool, Num.
+        trivial: 0b1_1111,
+        truth: &[
+            Truth::False,
+            Truth::False,
+            Truth::False,
+            Truth::Bool,
+            Truth::NonzeroNotNan,
+            Truth::Slow,
+            Truth::Slow,
+            Truth::True,
+            Truth::Slow,
+        ],
+        ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
+        // Strings (`StrCore`) and objects (`Gc`) count in a saturating `u32` at the start of
+        // their allocation; symbols and BigInts are `Rc`s (released by helpers).
+        rc: Some(RcSpec {
+            tags: 1 << 6 | 1 << 8,
+            offset: 0,
+            wide: false,
+            sticky: true,
+        }),
+        cell: None,
+        call: Some(CallSpec {
+            tag: 8,
+            kind: None,
+            closure: || 0,
+        }),
+        int_tag: None,
+        num_ints: true,
+        int_div: None,
+        float_mod: Some(lumen_vm::bytecode::jit::FloatMod::Fmod),
+        vector: None,
+    });
 
+    #[cfg(feature = "jit")]
     fn jit_mode(&self) -> JitMode {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| std::env::var_os("LUMEN_NO_JIT").is_some()) {
@@ -170,8 +170,10 @@ impl Lang for JsLang {
     }
 
     const CALL_RECEIVER: bool = true;
+    #[cfg(feature = "jit")]
     const KIND_FEEDBACK: bool = true;
 
+    #[cfg(feature = "jit")]
     fn jit_ext_reads(p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
         const NONE: (u8, u8) = (0, 0);
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
@@ -199,6 +201,7 @@ impl Lang for JsLang {
         })
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext(insn: &Insn) -> ExtJit {
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         let range = |first: u8, n: u16| match n {
@@ -596,14 +599,17 @@ impl Lang for JsLang {
         super::leave_direct(&mut self.0, th, ret);
     }
 
+    #[cfg(feature = "jit")]
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
 
+    #[cfg(feature = "jit")]
     const JIT_FRAME: Option<lumen_vm::bytecode::jit::FrameLeaves> = Some(lumen_vm::bytecode::jit::FrameLeaves {
-        enter: super::enter_fast,
-        leave: super::leave_fast,
-        inline: Some((2, super::SITE_INLINE)),
+        enter: super::native_call::enter_fast,
+        leave: super::native_call::leave_fast,
+        inline: Some((2, super::native_call::SITE_INLINE)),
     });
 
+    #[cfg(feature = "jit")]
     const CALL_FEEDBACK: bool = true;
 
     const NATIVE_LEAVES: bool = true;
@@ -698,6 +704,7 @@ impl Lang for JsLang {
         data.moved(moved);
     }
 
+    #[cfg(feature = "jit")]
     fn jit_entry_reg(p: &lumen_vm::bytecode::Proto<Self>, r: usize, nargs: usize) -> lumen_vm::bytecode::jit::EntryReg {
         use super::translate::{FN_ARROW, FN_PLAIN, FN_STRICT};
         use lumen_vm::bytecode::jit::EntryReg;
@@ -723,15 +730,18 @@ impl Lang for JsLang {
         }
     }
 
+    #[cfg(feature = "jit")]
     fn jit_bind(&mut self, callee: &Value, caller: &lumen_vm::bytecode::Proto<Self>, pc: usize) -> [u64; 4] {
-        super::bind_site(&self.0, callee, caller, pc)
+        super::native_call::bind_site(&self.0, callee, caller, pc)
     }
 
     #[inline]
+    #[cfg(feature = "jit")]
     fn jit_rebind(&mut self, callee: &Value, words: &mut [u64; 4], _: &lumen_vm::bytecode::Proto<Self>, _: usize) {
-        super::rebind_site(callee, words);
+        super::native_call::rebind_site(callee, words);
     }
 
+    #[cfg(feature = "jit")]
     fn jit_call_epoch(&self) -> *const u32 {
         super::call_epoch()
     }
@@ -977,6 +987,7 @@ fn elem_set_num_native(
 }
 
 /// `Lang::JIT_RESOLVE`: the closure native code calls directly for the value at `v`.
+#[cfg(feature = "jit")]
 unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
     match &*(v as *const Value) {
         Value::Obj(o) => super::direct_closure(o).map_or(std::ptr::null(), |c| c as *const _ as *const u8),
@@ -989,25 +1000,18 @@ const _: () = assert!(lumen_vm::bytecode::IC_WAYS == crate::bytecode::PROP_IC_WA
 
 /// `ext::LOAD_NAME` / `LOAD_NAME_CALL` writing the value to `R(reg)`: the name cache's
 /// global entry inline, else the leaf.
+#[cfg(feature = "jit")]
 fn name_jit(writes: Option<(u8, u8)>, reg: u8) -> ExtJit {
-    #[cfg(feature = "jit")]
-    {
-        ExtJit::LeafRead {
-            writes,
-            leaf: super::ext::name_leaf,
-            read: lumen_vm::bytecode::jit::ExtRead {
-                get: name_read,
-                words: PackFns::of::<crate::value::JsPack>(),
-                slot: Some(binding_read),
-                slot_flags: super::emit::layout::binding_flags(),
-                reg,
-            },
-        }
-    }
-    #[cfg(not(feature = "jit"))]
-    {
-        let _ = reg;
-        ExtJit::Leaf { writes, leaf: super::ext::name_leaf }
+    ExtJit::LeafRead {
+        writes,
+        leaf: super::ext::name_leaf,
+        read: lumen_vm::bytecode::jit::ExtRead {
+            get: name_read,
+            words: PackFns::of::<crate::value::JsPack>(),
+            slot: Some(binding_read),
+            slot_flags: super::emit::layout::binding_flags(),
+            reg,
+        },
     }
 }
 
@@ -1044,20 +1048,14 @@ fn name_read(
 }
 
 /// `ext::STORE_NAME` moving `R(reg)` into a binding: the chunk's caches inline, else the op.
+#[cfg(feature = "jit")]
 fn store_jit(reg: u8) -> ExtJit {
-    #[cfg(feature = "jit")]
-    {
-        let store = lumen_vm::bytecode::jit::ExtStore {
-            slot: binding_store,
-            flags: super::emit::layout::binding_flags(),
-            leaf: Some(super::ext::store_leaf),
-        };
-        ExtJit::Store { reg, store }
-    }
-    #[cfg(not(feature = "jit"))]
-    {
-        ExtJit::Call { writes: Some((reg, 1)), branch: None }
-    }
+    let store = lumen_vm::bytecode::jit::ExtStore {
+        slot: binding_store,
+        flags: super::emit::layout::binding_flags(),
+        leaf: Some(super::ext::store_leaf),
+    };
+    ExtJit::Store { reg, store }
 }
 
 /// `ExtStore::slot` of a store to an initialized captured binding or through a free name

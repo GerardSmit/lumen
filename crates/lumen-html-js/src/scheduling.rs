@@ -669,7 +669,12 @@ pub fn animation_frame_pending(ctx: &mut Ctx) -> bool {
         || super::scrolling::smooth_scroll_pending(ctx)
         || super::scrolling::scroll_events_pending(ctx)
         || super::navigation_lifecycle::reveal_pending(ctx)
-        || super::view_transition::pending(ctx)
+        || {
+            #[cfg(feature = "image")]
+            { super::view_transition::pending(ctx) }
+            #[cfg(not(feature = "image"))]
+            { false }
+        }
 }
 
 /// Earliest idle timeout, or zero when an idle opportunity could do useful work.
@@ -783,7 +788,7 @@ pub(crate) fn run_animation_frame_in_realm_at(
     });
 
     // A failing service must not strand another service's pending frame work.
-    for service in 0..6 {
+    for service in 0..(5 + usize::from(cfg!(feature = "image"))) {
         match engine.ctx().with_host_realm(realm, |ctx| {
             let result = match service {
                 0 => super::focus::rendering_checkpoint(ctx,timestamp),
@@ -791,7 +796,10 @@ pub(crate) fn run_animation_frame_in_realm_at(
                 2 => super::animations::advance(ctx, timestamp),
                 3 => super::scrolling::advance_smooth_scrolls(ctx, timestamp),
                 4 => super::scrolling::run_scroll_steps(ctx),
+                #[cfg(feature = "image")]
                 _ => super::view_transition::advance(ctx),
+                #[cfg(not(feature = "image"))]
+                _ => unreachable!(),
             };
             result.map_err(|error| {
                 let error = error.to_value(ctx);

@@ -7,6 +7,7 @@ use std::rc::Rc;
 pub(super) struct ActivationLayout {
     bindings: Rc<BindingLayout>,
     init_slots: Vec<usize>,
+    #[cfg(feature = "compiler")]
     name_slots: Vec<Option<usize>>,
     this_slot: Option<usize>,
 }
@@ -22,6 +23,8 @@ fn init_name(init: &CapInit) -> &Rc<str> {
 
 impl ActivationLayout {
     pub(super) fn new(inits: &[CapInit], env_this: bool, derived: bool, names: &[Rc<str>]) -> Option<Self> {
+        #[cfg(not(feature = "compiler"))]
+        let _ = names;
         if inits.is_empty() && !env_this {
             return None;
         }
@@ -37,12 +40,14 @@ impl ActivationLayout {
                 .iter()
                 .map(|init| bindings.slot(init_name(init)).unwrap())
                 .collect(),
+            #[cfg(feature = "compiler")]
             name_slots: names.iter().map(|name| bindings.slot(name)).collect(),
             this_slot: env_this.then(|| bindings.slot("this").unwrap()),
             bindings,
         })
     }
 
+    #[cfg(feature = "compiler")]
     pub(super) fn binding_mut<'a>(
         &self,
         vars: &'a mut VarMap,
@@ -108,7 +113,7 @@ impl ActivationLayout {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::bytecode::Tier;
     use crate::interpreter::Binding;

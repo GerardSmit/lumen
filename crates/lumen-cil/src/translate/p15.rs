@@ -13,6 +13,85 @@ use crate::types::TypeId;
 const ASYNC_HELPERS: &str = "System.Runtime.CompilerServices.AsyncHelpers";
 
 impl Translator<'_> {
+    fn incoming_argument(&self, e: &Ent) -> Option<usize> {
+        let at = e.incoming? as usize;
+        // A fall-through join can keep the abstract entry from only one
+        // predecessor, even when another predecessor loaded a local address.
+        if at >= self.cur_insn || self.leaders[at + 1..=self.cur_insn].contains(&true) {
+            return None;
+        }
+        let ins = &self.body.insns[at].instruction;
+        let Operand::Var(index) = ins.operand else { return None };
+        (ins.opcode.canonical() == OpCode::Ldarg).then_some(usize::from(index))
+    }
+
+    /// Only a caller-supplied managed pointer is independent of this
+    /// activation. A local address, reassignment, or a pointer produced by
+    /// arithmetic must keep its frame until the call returns.
+    pub(super) fn incoming_byref(&mut self, e: &Ent) -> Option<TypeId> {
+        let a = self.incoming_argument(e)?;
+        if e.kind != Kind::Ptr || self.homes[a] != Home::Reg ||
+            self.body.insns.iter().any(|f| {
+                matches!(f.instruction.operand, Operand::Var(v) if v as usize == a)
+                    && matches!(f.instruction.opcode.canonical(), OpCode::Starg | OpCode::Ldarga)
+            })
+        {
+            return None;
+        }
+        let SigType::ByRef(inner) = self.arg_sig(a)? else { return None };
+        self.sig_type(self.asm, &inner).ok()
+    }
+
+    /// A ref struct copy still borrows its original backing storage. Require
+    /// an incoming value of the exact type and prove every use of its address
+    /// is a readonly receiver. In particular stobj and writes via ldarga
+    /// could have installed a reference to a local in the departing frame.
+    pub(super) fn incoming_ref_struct(&mut self, e: &Ent, ty: TypeId) -> bool {
+        let Some(index) = self.incoming_argument(e) else { return false };
+        let Some(source) = self.arg_sig(index) else { return false };
+        if e.kind != Kind::Val || self.sig_type(self.asm, &source).ok() != Some(ty) {
+            return false;
+        }
+        for i in 0..self.body.insns.len() {
+            let ins = &self.body.insns[i].instruction;
+            if !matches!(ins.operand, Operand::Var(v) if usize::from(v) == index) {
+                continue;
+            }
+            match ins.opcode.canonical() {
+                OpCode::Starg => return false,
+                OpCode::Ldarga if !self.readonly_receiver(i, ty) => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn readonly_receiver(&mut self, addr: usize, ty: TypeId) -> bool {
+        const READONLY: &str = "System.Runtime.CompilerServices.IsReadOnlyAttribute";
+        for i in addr + 1..self.body.insns.len() {
+            let ins = &self.body.insns[i].instruction;
+            if self.leaders[i] || !self.body.insns[i].prefixes.is_empty() {
+                return false;
+            }
+            // Count only instructions with a single push and no pops. Any
+            // other stack manipulation leaves the receiver's use ambiguous.
+            match ins.opcode.canonical() {
+                OpCode::Ldarg | OpCode::Ldloc | OpCode::Ldnull | OpCode::LdcI4
+                    | OpCode::LdcI8 | OpCode::LdcR4 | OpCode::LdcR8 => continue,
+                OpCode::Call => {
+                    let Operand::Method(token) = ins.operand else { return false };
+                    let Ok(Callee::Method(m)) = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args) else { return false };
+                    let md = self.rt.ts.method(m);
+                    return md.owner == ty && md.sig().has_this && !md.is_ctor()
+                        && md.sig().params.len() == i - addr - 1
+                        && (self.rt.ts.type_has_attribute(ty, READONLY) || self.rt.ts.method_has_attribute(m, READONLY));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The type and member name of a `MemberRef` call-site token, also behind a `MethodSpec`,
     /// without resolving anything.
     fn named_callee(&self, token: Token) -> Option<(String, String, Option<Vec<SigType>>)> {
@@ -164,11 +243,40 @@ impl Translator<'_> {
         let Operand::Method(t) = ins.operand else { return Err("bad method operand".into()) };
         match ins.opcode {
             OpCode::Ldftn => {
-                let (tag, payload) = match self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? {
+                let mut target = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)?;
+                if let Some(prefix) = self.body.insns[self.cur_insn].prefixes.constrained {
+                    // A pointer to T.M binds the static interface slot now.
+                    // It may point to a MethodImpl or a default interface body.
+                    let Callee::Method(decl) = target else { return Err("invalid constrained ldftn target".into()) };
+                    let owner = self.rt.ts.resolve_type_token(self.asm, prefix, &self.g.args)?;
+                    if !self.rt.ts.method(decl).is_static() || !self.rt.ts.method(decl).is_virtual() {
+                        return Err("constrained ldftn requires a static virtual method".into());
+                    }
+                    self.require_exact(decl, t)?;
+                    if self.depends_on_shared(owner) {
+                        return Err(format!("constrained function pointer: {NEEDS_EXACT}"));
+                    }
+                    let m = self.rt.ts.resolve_implementation(owner, decl).ok_or_else(|| {
+                        format!("System.MissingMethodException: {} has no implementation of {}.",
+                            self.rt.ts.ty(owner).name, self.rt.ts.method_name(decl))
+                    })?;
+                    target = Callee::Method(m);
+                }
+                let (tag, payload) = match target {
                     Callee::Method(m) if self.rt.ts.method_has_attribute(m, "System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute") => {
-                        let entry = crate::pinvoke::unmanaged_entry(self.rt, m)?;
                         let r = self.push_slot(Kind::NI)?;
-                        self.load_const(r, Const::Entry(m), Value::NInt(entry as i64));
+                        #[cfg(feature = "interop")]
+                        {
+                            let entry = crate::pinvoke::unmanaged_entry(self.rt, m)?;
+                            self.load_const(r, Const::Entry(m), Value::NInt(entry as i64));
+                        }
+                        #[cfg(not(feature = "interop"))]
+                        {
+                            // Obtaining a reverse-call thunk requires native interop.
+                            // Raise the exception at ldftn so managed handlers see it.
+                            self.b.abc(Op::LoadNil, r, 0, 0);
+                            self.ext2(extops::FNPTR, r, r, 0, crate::pinvoke::DISABLED_SITE);
+                        }
                         return Ok(true);
                     }
                     Callee::Method(m) => {
@@ -199,35 +307,36 @@ impl Translator<'_> {
                 self.ext2(extops::LDVIRTFTN, r, obj, 0, m.0);
                 Ok(true)
             }
-            OpCode::Newobj => {
+            OpCode::Newobj | OpCode::Callvirt => {
                 let Callee::Method(m) = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? else { return Ok(false) };
-                let md = self.rt.ts.method(m);
-                let owner = md.owner;
-                if !md.is_ctor() || !self.rt.is_delegate_type(owner) {
-                    return Ok(false);
-                }
-                if self.depends_on_shared(owner) {
-                    return Err(format!("delegate of a shared instantiation: {NEEDS_EXACT}"));
-                }
-                let (_p, ptr) = self.pop()?;
-                let (_o, target) = self.pop()?;
-                let r = self.push_slot(Kind::Ref)?;
-                self.ext2(extops::NEWDELEGATE, r, target, ptr, owner.0);
-                Ok(true)
-            }
-            OpCode::Callvirt => {
-                let Callee::Method(m) = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? else { return Ok(false) };
-                let md = self.rt.ts.method(m);
-                if !self.rt.is_delegate_type(md.owner) || md.name != "Invoke" {
-                    return Ok(false);
-                }
-                let (sig, sig_asm) = (md.sig().clone(), md.asm);
-                let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
-                self.emit_invoke(sig.arg_count(), ret, sig_asm, &sig)?;
-                Ok(true)
+                self.delegate_call(m, ins.opcode == OpCode::Newobj)
             }
             _ => Ok(false),
         }
+    }
+
+    pub(super) fn delegate_call(&mut self, m: MethodId, newobj: bool) -> Result<bool> {
+        let md = self.rt.ts.method(m);
+        let owner = md.owner;
+        if !self.rt.is_delegate_type(owner) {
+            return Ok(false);
+        }
+        if newobj && md.is_ctor() {
+            if self.depends_on_shared(owner) {
+                return Err(format!("delegate of a shared instantiation: {NEEDS_EXACT}"));
+            }
+            let (_p, ptr) = self.pop()?;
+            let (_o, target) = self.pop()?;
+            let r = self.push_slot(Kind::Ref)?;
+            self.ext2(extops::NEWDELEGATE, r, target, ptr, owner.0);
+        } else if !newobj && md.name == "Invoke" {
+            let (sig, sig_asm) = (md.sig().clone(), md.asm);
+            let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
+            self.emit_invoke(sig.arg_count(), ret, sig_asm, &sig)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// A call of the delegate under the arguments: the delegate is the callee of the window and

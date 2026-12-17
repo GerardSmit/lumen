@@ -31,9 +31,12 @@ def describe(spec, root):
             raise ValueError(f"invalid game export {alias!r}")
         source, entry, params, result = item
         if (not isinstance(source, str) or not source or not isinstance(entry, str) or not entry
-                or not isinstance(params, list) or not isinstance(result, str) or result not in cases.TYPES):
+                or not isinstance(params, list) or not isinstance(result, str) or (result not in cases.TYPES and result != "void")):
             raise ValueError(f"invalid signature for {alias!r}")
         cases.record_count(alias, params, fields)
+        for i, t in enumerate(params):
+            if t.startswith("out ") and (i != len(params) - 1 or result != "void"):
+                raise ValueError(f"{alias} requires a final output buffer with void return")
         functions["lumen_game_" + alias] = ((root / source).resolve(), entry, params, result)
     requested = spec.get("explicit_params", [])
     if not isinstance(requested, list) or not all(map(identifier, requested)) or len(requested) != len(set(requested)):
@@ -43,7 +46,7 @@ def describe(spec, root):
         name = "lumen_game_" + alias
         if name not in functions:
             raise ValueError(f"unknown explicit_params name {alias!r}")
-        if all(t == "F64*" for t in functions[name][2]):
+        if not any(t in cases.TYPES for t in functions[name][2]):
             raise ValueError(f"{alias} has no numeric inputs to specialize")
         explicit.add(name)
     return functions, fields, explicit
@@ -58,9 +61,20 @@ def header(functions, fields):
         for i, field in enumerate(fields):
             lines.append(f"    lumen_field_{field} = {i},")
         lines.extend([f"    LUMEN_FIELD_COUNT = {len(fields)}", "};", ""])
-    ctypes = {**cases.TYPES, "F64*": "double *"}
+    ctypes = {**cases.TYPES, "F64*": "double *", "void": "void"}
+
+    def argument(kind):
+        lanes = cases.value_fields(kind)
+        if lanes is None:
+            return ctypes[kind]
+        prefix = "const " if kind.startswith("const ") else ""
+        ty = ctypes[lanes[0]] if len(set(lanes)) == 1 else "void"
+        return f"{prefix}{ty} *"
+
     for symbol, (_, _, params, result) in functions.items():
-        args = ", ".join(ctypes[t] for t in params) or "void"
+        if any(cases.value_fields(t) for t in params):
+            lines.append(f"/* Native layout: {', '.join(params)} */")
+        args = ", ".join(argument(t) for t in params) or "void"
         lines.append(f"{ctypes[result]} {symbol}({args});")
     return "\n".join([*lines, "", "#ifdef __cplusplus", "}", "#endif", "#endif", ""])
 
@@ -72,9 +86,9 @@ def prepare(out, lumen, manifest, client):
     spec = cases.read_manifest(manifest)
     functions, fields, explicit = describe(spec, manifest.parent)
     ir = cases.compile_functions(lumen, functions, explicit, fields)
-    (out / "game.ll").write_text(ir, encoding="utf-8")
+    cases.save_module(out, "game", ir)
     (out / "game.h").write_text(header(functions, fields), encoding="utf-8")
-    inputs = ["game.ll", "game.h"]
+    inputs = ["game.bc", "game.h"]
     if client:
         code = '#include "console_gc.h"\n#include "game.h"\n'
         code += client.read_text(encoding="utf-8")
@@ -97,7 +111,7 @@ def emit(out, platform):
     (folder / "library.json").unlink(missing_ok=True)
     (folder / "cases.json").unlink(missing_ok=True)
     meta = json.loads((out / "library.json").read_text(encoding="utf-8"))
-    names = ["game.ll", "game.h"]
+    names = ["game.bc", "game.h"]
     if "driver.c" in meta["inputs"]:
         names.append("driver.c")
     if meta["inputs"] != cases.hashes(out, names):

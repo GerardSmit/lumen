@@ -333,7 +333,7 @@ pub fn num_word(v: f64) -> u64 {
     // On freestanding targets the caller can enable FP exceptions. In
     // particular, a legacy MIPS FPU treats the usual quiet bit as signaling.
     // Packing arbitrary NaNs must not execute a floating-point comparison.
-    let nan = if cfg!(feature = "runtime") {
+    let nan = if cfg!(feature = "hosted") {
         v.is_nan()
     } else {
         bits & 0x7fff_ffff_ffff_ffff > f64::INFINITY.to_bits()
@@ -343,6 +343,16 @@ pub fn num_word(v: f64) -> u64 {
     } else {
         bits
     }
+}
+
+/// Binary64 collection keys compare both zero signs and all NaN payloads
+/// equal. Keep the low-level operation free of floating-point comparisons
+/// on freestanding targets, including the legacy MIPS NaN convention.
+#[cfg(any(feature = "hosted", feature = "aot-number-map"))]
+#[inline(always)]
+pub fn number_key(v: f64) -> u64 {
+    let bits = num_word(v);
+    if bits << 1 == 0 { 0 } else { bits }
 }
 
 /// The payload word of a one-pointer handle, taking ownership of it. Every handle is one pointer

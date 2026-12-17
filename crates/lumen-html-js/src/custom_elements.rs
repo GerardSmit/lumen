@@ -3814,6 +3814,7 @@ mod tests {
         "#), Value::Bool(true)));
     }
 
+    #[cfg(feature = "image")]
     #[test]
     fn standalone_customized_interfaces_share_metadata_brands_and_native_lifecycles() {
         let mut engine = Engine::new();

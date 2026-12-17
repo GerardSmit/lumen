@@ -3,10 +3,13 @@ mod common;
 
 use common::*;
 use lumen_luau::{debugger::proto_of, Value};
-use lumen_vm::bytecode::{jit::JitMode, NumericLeaf};
+use lumen_vm::bytecode::NumericLeaf;
+#[cfg(feature = "jit")]
+use lumen_vm::bytecode::jit::JitMode;
 
 #[test]
 fn interpreter_numeric_calls_can_switch_to_metamethods_and_back() {
+    #[cfg(feature = "jit")]
     JitMode::set_process_default(Some(JitMode::Off));
     let mut rt = rt();
     let src = br#"
@@ -52,7 +55,9 @@ fn interpreter_numeric_calls_can_switch_to_metamethods_and_back() {
         ],
     );
     let add = p.protos.iter().find(|p| &*p.name == "add").unwrap();
+    #[cfg(feature = "jit")]
     assert!(!add.jit.has_code());
     assert!(NumericLeaf::prepare(add, 2).is_some());
+    #[cfg(feature = "jit")]
     JitMode::set_process_default(None);
 }

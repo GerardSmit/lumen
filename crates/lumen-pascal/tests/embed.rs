@@ -279,6 +279,24 @@ fn a_var_parameter_comes_back_in_the_outcome() {
 }
 
 #[test]
+fn typed_call_keeps_var_parameters_separate_from_scalar_arguments() {
+    let (mut rt, _) = runtime();
+    let src = "program Actor;
+function Move(var X: Integer; Delta: Integer): Integer;
+begin
+  X := X + Delta;
+  Result := X * 2;
+end;
+begin
+end.";
+    let program = rt.load("actor", src).unwrap();
+    rt.run_main(&program).unwrap();
+    let result = rt.call(&program, "Move", &[Value::Int(40), Value::Int(2)]).unwrap();
+    assert!(matches!(result.ret, Value::Int(84)));
+    assert!(matches!(result.vars.as_slice(), [(0, Value::Int(42))]));
+}
+
+#[test]
 fn an_event_the_script_does_not_have_is_skipped() {
     let (mut rt, _) = runtime();
     let program = rt.load("empty", "program Empty;\nbegin\nend.\n").unwrap();

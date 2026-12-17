@@ -19,22 +19,14 @@ struct ProcStart(Instant);
 
 pub(crate) fn extension() -> Extension {
     Extension {
-        name: "process",
         modules: &[
             lumen_host::namespace::<process_ns::Module>,
             lumen_host::namespace::<proc_internal::Module>,
         ],
         state_init: Some(|state: &mut OpState| state.put(ProcStart(Instant::now()))),
-        js_init: None,
-        js_init_snapshot: Some(JS_INIT_AOT),
-        lazy_globals: &[],
+        ..runtime_glue!("process")
     }
 }
-
-/// js/process.js, precompiled by build.rs: shapes `process.stdout`/`stderr` (over the raw write ops) and `process.hrtime` (over the
-/// monotonic op), and stamps `version`/`versions`. We report a Node version string because the
-/// ecosystem branches on it for feature detection; `versions.lumen` records the real engine.
-const JS_INIT_AOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/process.aot"));
 
 /// The data properties (`argv`, `env`, `platform`) — snapshots taken at startup, like Node's.
 /// Runs after `install` because it needs the `process` object that install created. An embedded
@@ -107,11 +99,8 @@ pub(crate) fn install_data_props(
 
     // Node's process.env stores every value as a string, and on Windows looks names up without
     // regard to case (`process.env.windir` finds `WINDIR`).
-    let _ = crate::run_aot(engine, ENV_PROXY_AOT);
+    lumen_host::install(engine, &[runtime_glue!("env_proxy")]);
 }
-
-/// js/env_proxy.js, precompiled by build.rs.
-const ENV_PROXY_AOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/env_proxy.aot"));
 
 fn public_environment_key(key: &str) -> bool {
     // Windows stores per-drive working directories under hidden names such as

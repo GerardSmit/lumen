@@ -2,7 +2,7 @@
 //! Paths, coverage, clipping and compositing use tiny-skia's rasterizer.
 use super::{ImageError, Rgba8Image, MAX_IMAGE_BYTES, MAX_LAYER_BYTES};
 use lumen_html::paint::{FontSpec, ShapedRun};
-use lumen_html_text::{CanvasTextOptions, FontProvider, GlyphOutlineCommand};
+use lumen_html::paint::{CanvasTextOptions, RasterFont as FontProvider, GlyphOutlineCommand};
 use std::{cell::RefCell, rc::Rc};
 
 mod blit;

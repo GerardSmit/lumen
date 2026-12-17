@@ -14,6 +14,7 @@ pub struct Request<'a> {
     pub stub: Option<PathBuf>,
     pub windows_gui: bool,
     pub icon: Option<PathBuf>,
+    #[cfg(feature = "signing")]
     pub signing_seed: Option<[u8; 32]>,
 }
 
@@ -55,6 +56,7 @@ pub fn compile(req: Request<'_>) -> Result<(), String> {
     if out.canonicalize().ok() == req.entry.canonicalize().ok() {
         return Err("output would overwrite the entry source".into());
     }
+    #[cfg(feature = "signing")]
     if let Some(seed) = req.signing_seed {
         let signature = lumen_crypto::native_signature::sign(&blob, &seed)?;
         let sig = PathBuf::from(format!("{}.sig", out.display()));
@@ -65,7 +67,8 @@ pub fn compile(req: Request<'_>) -> Result<(), String> {
             stub,
             &out,
             &blob,
-            lumen_js::target::host().arch,
+            lumen_common::target::host_layout()
+                .ok_or("unsupported host architecture for executable images")?.0,
             req.windows_gui,
             req.icon.as_deref(),
         )?,
@@ -88,28 +91,30 @@ fn luau(path: &str, native: bool) -> Result<Vec<u8>, String> {
     let src = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let mut rt = lumen_luau::Runtime::new();
     let chunk = format!("@{path}");
-    if !native {
-        return rt.compile_image(&src, &chunk).map_err(|e| e.message());
-    }
-    let (image, skipped) = rt.compile_native_image(&src, &chunk).map_err(|e| e.message())?;
-    report_skipped(&skipped);
-    match image {
-        Some(image) => Ok(image),
-        None => {
-            eprintln!("warning: no function compiled to native code; writing a bytecode image");
-            rt.compile_image(&src, &chunk).map_err(|e| e.message())
+    #[cfg(feature = "jit")]
+    if native {
+        let (image, skipped) = rt.compile_native_image(&src, &chunk).map_err(|e| e.message())?;
+        if let Some(bytes) = native_image(image, &skipped) {
+            return Ok(bytes);
         }
     }
+    #[cfg(not(feature = "jit"))]
+    let _ = native;
+    rt.compile_image(&src, &chunk).map_err(|e| e.message())
 }
 
-/// Functions a native image leaves to the interpreter, under `LUMEN_VM_JIT_LOG`.
-#[allow(dead_code)]
-fn report_skipped(skipped: &[(String, String)]) {
+/// Log interpreter fallbacks consistently across native image codecs.
+#[cfg(all(feature = "jit", any(feature = "gdscript", feature = "luau")))]
+fn native_image(image: Option<Vec<u8>>, skipped: &[(String, String)]) -> Option<Vec<u8>> {
     if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
         for (name, why) in skipped {
             eprintln!("[aot] {name}: interpreted ({why})");
         }
     }
+    if image.is_none() {
+        eprintln!("warning: no function compiled to native code; writing a bytecode image");
+    }
+    image
 }
 
 #[cfg(not(feature = "luau"))]
@@ -119,18 +124,16 @@ fn luau(_: &str, _: bool) -> Result<Vec<u8>, String> {
 
 #[cfg(feature = "gdscript")]
 fn gdscript(path: &str, native: bool) -> Result<Vec<u8>, String> {
-    if !native {
-        return lumen_gdscript::image::compile_file(Path::new(path));
-    }
-    let (image, skipped) = lumen_gdscript::image::compile_native(Path::new(path))?;
-    report_skipped(&skipped);
-    match image {
-        Some(image) => Ok(image),
-        None => {
-            eprintln!("warning: no function compiled to native code; writing a bytecode image");
-            lumen_gdscript::image::compile_file(Path::new(path))
+    #[cfg(feature = "jit")]
+    if native {
+        let (image, skipped) = lumen_gdscript::image::compile_native(Path::new(path))?;
+        if let Some(bytes) = native_image(image, &skipped) {
+            return Ok(bytes);
         }
     }
+    #[cfg(not(feature = "jit"))]
+    let _ = native;
+    lumen_gdscript::image::compile_file(Path::new(path))
 }
 
 #[cfg(not(feature = "gdscript"))]
@@ -154,6 +157,8 @@ fn python(_: &str, _: bool) -> Result<Vec<u8>, String> {
 /// Run an image embedded in a standalone executable when it belongs to a shared-VM language;
 /// `None` for JavaScript blobs.
 pub fn run_embedded(blob: &[u8], args: &[String]) -> Option<i32> {
+    #[cfg(not(any(feature = "py", feature = "gdscript", feature = "luau")))]
+    let _ = args;
     use lumen_common::aot::{vm_image, Language};
     match vm_image::image_language(blob)? {
         Language::JavaScript => None,

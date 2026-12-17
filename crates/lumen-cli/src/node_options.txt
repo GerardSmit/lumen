@@ -48,7 +48,6 @@
 --cache-property-key-string-adds b 1 v8
 --cache-prototype-transitions b 1 v8
 --cet-compatible b 1 v8
---check b 0
 --check-handle-count b 1 v8
 --clear-exceptions-on-js-entry b 1 v8
 --clear-free-memory b 1 v8
@@ -176,11 +175,8 @@
 --enable-unconditional-write-barriers b 1 v8
 --enable-vfp3 v 1 v8
 --entry-url b 1
---env-file v 0
---env-file-if-exists v 0
 --ephemeron-fixpoint-iterations v 1 v8
 --etw-trace-debug b 1 v8
---eval v 0
 --exit-on-contradictory-flags b 1 v8
 --experimental b 1 v8
 --experimental-abortcontroller b 1
@@ -254,8 +250,6 @@
 --experimental-worker-inspection b 0
 --expose-async-hooks b 1 v8
 --expose-cputracemark-as v 1 v8
---expose-externalize-string b 1 v8
---expose-gc b 1
 --expose-gc-as v 1 v8
 --expose-ignition-statistics b 1 v8
 --expose-inspector-scripts b 1 v8
@@ -333,7 +327,6 @@
 --heap-snapshot-string-limit v 1 v8
 --heapsnapshot-near-heap-limit v 1
 --heapsnapshot-signal v 1
---help b 0
 --high-end-android b 1 v8
 --high-end-android-physical-memory-threshold v 1 v8
 --histogram-interval v 1 v8
@@ -349,7 +342,6 @@
 --ignition-filter-expression-positions b 1 v8
 --ignition-reo b 1 v8
 --ignition-share-named-property-feedback b 1 v8
---import v 1
 --incremental-marking b 1 v8
 --incremental-marking-for-gc-in-background b 1 v8
 --incremental-marking-hard-trigger v 1 v8
@@ -365,7 +357,6 @@
 --initial-shared-heap-size v 1 v8
 --inline-date-accessors b 1 v8
 --inline-new b 1 v8
---input-type v 1
 --insecure-http-parser b 1
 --inspect b 1
 --inspect-brk b 1
@@ -374,7 +365,6 @@
 --inspect-wait b 1
 --inspector-live-edit b 1 v8
 --intel-jcc-erratum-mitigation b 1 v8
---interactive b 0
 --internalize-on-the-fly b 1 v8
 --interpreted-frames-native-stack b 1
 --invocation-count-for-early-optimization v 1 v8
@@ -513,11 +503,9 @@
 --max-maglev-inlined-bytecode-size-small v 1 v8
 --max-maglev-inlined-bytecode-size-small-total v 1 v8
 --max-maglev-inlined-bytecode-size-small-with-heapnum-in-out v 1 v8
---max-old-space-size v 1 v8
 --max-old-space-size-percentage v 1
 --max-opt v 1 v8
 --max-optimized-bytecode-size v 1 v8
---max-old-space-size v 1 v8
 --max-semi-space-size v 1 v8
 --max-serializer-nesting v 1 v8
 --max-shared-heap-size v 1 v8
@@ -615,7 +603,6 @@
 --preparser-ablation-amount v 1 v8
 --preserve-symlinks b 1
 --preserve-symlinks-main b 1
---print b 0
 --print-all-code b 1 v8
 --print-all-exceptions b 1 v8
 --print-ast b 1 v8
@@ -822,7 +809,6 @@
 --text-is-readable b 1 v8
 --throw-deprecation b 1
 --title v 1
---timeout v 0
 --tls-cipher-list v 1
 --tls-keylog v 1
 --tls-max-v1.2 b 1
@@ -1096,7 +1082,6 @@
 --verify-snapshot-checksum b 1 v8
 --verify-turboshaft b 1 v8
 --verify-write-barriers b 1 v8
---version b 0
 --vtune-prof-annotate-wasm b 1 v8
 --warn-about-builtin-profile-data b 1 v8
 --warnings b 1
@@ -1168,5 +1153,3 @@
 --zero-fill-buffers b 1
 --zero-unused-memory b 1 v8
 --zone-stats-tolerance v 1 v8
---tier v 0
---tier-threshold v 0

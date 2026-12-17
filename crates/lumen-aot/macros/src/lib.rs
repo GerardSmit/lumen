@@ -6,6 +6,9 @@ use proc_macro::{Delimiter, Literal, TokenStream, TokenTree};
 
 #[path = "../../src/assets.rs"]
 mod assets;
+#[path = "../../src/spec.rs"]
+#[expect(dead_code, reason = "trim_modules is only used when writing host-side reports")]
+mod spec;
 #[path = "../../src/walk.rs"]
 #[allow(dead_code)]
 mod walk;

@@ -4,6 +4,41 @@
 use super::*;
 use crate::bytecode::jit::{ExtLeaf, F32Op, IntOperand, IntWidth, MemWidth, ScalarOp};
 use crate::bytecode::op::RegType;
+use crate::bytecode::{F64Op, MathOp};
+
+pub(in crate::bytecode::jit) fn bitcast_target(ty: RegType) -> RegType {
+    match ty {
+        RegType::I32 => RegType::F32,
+        RegType::I64 => RegType::F64,
+        RegType::F32 => RegType::I32,
+        RegType::F64 => RegType::I64,
+    }
+}
+
+/// IEEE minimum/maximum also preserve the first NaN's exact payload. A
+/// platform min instruction may quiet a signaling NaN or choose the second
+/// operand on ties. Use the original bits for both zeros and unordered pairs.
+pub(in crate::bytecode::jit) fn scalar_math<U, B>(
+    fb: &mut FunctionBuilder<'_>, op: &MathOp<U, B>, x: V, y: V,
+) -> Option<V> {
+    let minimum = match op {
+        MathOp::Min => true,
+        MathOp::Max => false,
+        _ => return math_inline(fb, op, x, y),
+    };
+    let ty = fb.func.value_type(x);
+    let bits = if ty == Type::F32 { Type::I32 } else { Type::I64 };
+    let a = fb.convert(ConvOp::Bitcast, bits, x);
+    let b = fb.convert(ConvOp::Bitcast, bits, y);
+    let tied = fb.binary(if minimum { BinaryOp::Bor } else { BinaryOp::Band }, a, b);
+    let tied = fb.convert(ConvOp::Bitcast, ty, tied);
+    let take_x = fb.fcmp(if minimum { FloatCC::Lt } else { FloatCC::Gt }, x, y);
+    let ordered = fb.select(take_x, x, y);
+    let equal = fb.fcmp(FloatCC::Eq, x, y);
+    let either = fb.select(equal, tied, ordered);
+    let x_number = fb.fcmp(FloatCC::Eq, x, x);
+    Some(fb.select(x_number, either, x))
+}
 
 pub(in crate::bytecode::jit) fn scalar_repr<L: Lang>(ty: RegType) -> Option<(u8, MemKind)> {
     Some(match ty {
@@ -38,6 +73,10 @@ pub(in crate::bytecode::jit) fn int_binary(op: I32Op) -> Option<BinaryOp> {
         I32Op::And => BinaryOp::Band,
         I32Op::Or => BinaryOp::Bor,
         I32Op::Xor => BinaryOp::Bxor,
+        // Codegen defines shifts modulo the width of the result.
+        I32Op::Shl => BinaryOp::Ishl,
+        I32Op::Shr => BinaryOp::Sshr,
+        I32Op::ShrUn => BinaryOp::Ushr,
         _ => return None,
     })
 }
@@ -56,15 +95,32 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let (dst, x, y) = (i.a(), i.b(), i.c());
         let binary = match op {
-            ScalarOp::Neg { .. } | ScalarOp::I32ToF32 { .. } | ScalarOp::F32ToI32 { .. } | ScalarOp::IntConvert { .. } => false,
+            ScalarOp::Bitcast { .. } | ScalarOp::FloatConvert { .. } | ScalarOp::IsNaN { .. } | ScalarOp::Neg { .. }
+            | ScalarOp::I32ToF32 { .. } | ScalarOp::F32ToI32 { .. } | ScalarOp::IntConvert { .. } => false,
             ScalarOp::F32 { op } => op.binary(),
+            ScalarOp::F64 { op: F64Op::Call(_) | F64Op::Call2(_) } => {
+                return self.ext_leaf_branch(pc, i, writes, leaf, None);
+            }
+            ScalarOp::F64 { op } => op.binary(),
             ScalarOp::F32Compare { .. } | ScalarOp::F64Compare { .. } | ScalarOp::HandleCompare { .. }
             | ScalarOp::IntCompare { .. } | ScalarOp::Int { .. } => true,
         };
-        if writes != Some((dst as u8, 1)) || dst >= self.n()
-            || x >= self.n() || self.var(x).is_some()
+        if writes != Some((dst as u8, 1)) || dst >= self.n() || x >= self.n()
             || (binary && (y >= self.n() || self.var(y).is_some()))
         {
+            return self.ext_leaf_branch(pc, i, writes, leaf, None);
+        }
+        if let Some(var) = self.var(x) {
+            // A double produced by arithmetic or ToNum can already be in
+            // SSA. Read it before replacing the slot, including A == B.
+            if matches!(op, ScalarOp::FloatConvert { to_double: false }) && self.kind(x) == Kind::Num {
+                self.boxed(dst)?;
+                let v = self.fb.use_var(var);
+                let z = self.fb.convert(ConvOp::Demote, Type::F32, v);
+                self.memory_result(dst as u8, float, MemKind::F32, z);
+                self.keep_tags = true;
+                return Ok(());
+            }
             return self.ext_leaf_branch(pc, i, writes, leaf, None);
         }
         self.boxed(dst)?;
@@ -75,6 +131,32 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let (tag, kind) = scalar_repr::<L>(ty).ok_or("unsupported scalar negation")?;
                 let a = self.source(x, tag, kind, miss);
                 (tag, kind, negate(&mut self.fb, a))
+            }
+            ScalarOp::Bitcast { from } => {
+                let (input, mem) = scalar_repr::<L>(from).ok_or("unsupported bitcast source")?;
+                let (tag, kind) = scalar_repr::<L>(bitcast_target(from)).ok_or("unsupported bitcast result")?;
+                let v = self.source(x, input, mem, miss);
+                (tag, kind, self.fb.convert(ConvOp::Bitcast, kind.ty(), v))
+            }
+            ScalarOp::FloatConvert { to_double } => {
+                let (single, double) = ((float, MemKind::F32), (self.spec.num_tag, MemKind::F64));
+                let (from, (tag, kind), cast) = if to_double {
+                    (single, double, ConvOp::Promote)
+                } else {
+                    (double, single, ConvOp::Demote)
+                };
+                let z = if self.facts.tags[x] == Some(tag) {
+                    self.source(x, tag, kind, miss)
+                } else {
+                    let v = self.source(x, from.0, from.1, miss);
+                    self.fb.convert(cast, kind.ty(), v)
+                };
+                (tag, kind, z)
+            }
+            ScalarOp::IsNaN { double } => {
+                let (tag, kind) = if double { (self.spec.num_tag, MemKind::F64) } else { (float, MemKind::F32) };
+                let v = self.source(x, tag, kind, miss);
+                (int, MemKind::I32, self.fb.fcmp(FloatCC::Ne, v, v))
             }
             ScalarOp::I32ToF32 { unsigned } => {
                 let v = self.source(x, int, MemKind::I32, miss);
@@ -96,6 +178,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let b = self.source(y, tag, kind, miss);
                 (int, MemKind::I32, float_compare(&mut self.fb, cmp, negate, a, b))
             }
+            ScalarOp::F64 { op } => {
+                let tag = self.spec.num_tag;
+                let a = self.source(x, tag, MemKind::F64, miss);
+                let b = if op.binary() { self.source(y, tag, MemKind::F64, miss) } else { a };
+                (tag, MemKind::F64, scalar_math(&mut self.fb, &op, a, b).expect("inline math operation"))
+            }
             ScalarOp::F32 { op } => {
                 let a = self.source(x, float, MemKind::F32, miss);
                 let b = if op.binary() { self.source(y, float, MemKind::F32, miss) } else { a };
@@ -107,13 +195,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                         self.fb.convert(ConvOp::Bitcast, Type::F32, z)
                     }
                     F32Op::Call2(none) => match none {},
-                    _ => math_inline(&mut self.fb, &op, a, b).expect("an operation of its own"),
+                    _ => scalar_math(&mut self.fb, &op, a, b).expect("an operation of its own"),
                 };
-                if matches!(op, F32Op::Min | F32Op::Max) {
-                    // Which NaN comes out is up to the machine.
-                    let number = self.fb.fcmp(FloatCC::Eq, z, z);
-                    self.guard_or(number, miss);
-                }
                 (float, MemKind::F32, z)
             }
             ScalarOp::HandleCompare { op, tags, nil } => {
@@ -133,7 +216,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             ScalarOp::Int { op, x: kx, y: ky, to } => {
                 let Some(bop) = int_binary(op) else { return self.ext_leaf_branch(pc, i, writes, leaf, None) };
-                // The low half of the result takes only the low halves of the operands.
+                // Work in the result width, extending or reducing the shift count as needed.
                 let ty = Self::int_type(to.width);
                 let a = self.int_source(x, kx, ty, miss);
                 let b = self.int_source(y, ky, ty, miss);

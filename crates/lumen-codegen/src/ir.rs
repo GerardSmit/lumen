@@ -1120,11 +1120,21 @@ pub struct BlockData {
     pub cold: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SourcePosition {
+    /// One-based line number in the function's source file. Zero is unknown.
+    pub line: u32,
+    /// One-based column number. Zero is unknown.
+    pub column: u16,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Function {
     pub name: String,
     pub sig: Signature,
     pub insts: Vec<InstData>,
+    // Sparse tail, like the memory flags. Hosted builds can leave this empty.
+    positions: Vec<SourcePosition>,
     /// Where each instruction's results start in `result_pool` (they run to the next
     /// instruction's start): one flat array instead of a vector per instruction.
     inst_results: Vec<u32>,
@@ -1166,6 +1176,20 @@ impl Function {
             sig,
             ..Function::default()
         }
+    }
+
+    pub fn position(&self, inst: Inst) -> SourcePosition {
+        self.positions.get(inst.index()).copied().unwrap_or_default()
+    }
+
+    pub fn set_position(&mut self, inst: Inst, position: SourcePosition) {
+        if inst.index() >= self.positions.len() {
+            if position.line == 0 {
+                return;
+            }
+            self.positions.resize(inst.index() + 1, SourcePosition::default());
+        }
+        self.positions[inst.index()] = position;
     }
 
     pub fn entry(&self) -> Block {
@@ -1298,6 +1322,7 @@ impl Function {
 
     /// Carry `from`'s memory flags and call effects over to its copy `to`.
     pub fn copy_inst_meta(&mut self, from: Inst, to: Inst) {
+        self.set_position(to, self.position(from));
         let flags = self.mem_flags(from);
         self.set_mem_flags(to, flags);
         if let Some(Some(e)) = self.site_effects.get(from.index()).copied() {

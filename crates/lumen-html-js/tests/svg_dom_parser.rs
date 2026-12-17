@@ -137,6 +137,7 @@ fn html_root_fragment_tail_comments_preserve_dom_order_and_document_parsing() {
     })()"#);
 }
 
+#[cfg(feature = "image")]
 #[test]
 fn html_native_brands_distinguish_literal_colon_from_qualified_names_across_copy_and_adoption() {
     check(r#"(() => {

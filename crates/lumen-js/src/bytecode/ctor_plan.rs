@@ -71,6 +71,7 @@ pub(crate) struct CtorPlan {
     /// their attributes after the plain fill).
     has_private: bool,
     /// Whether every argument feeds at most one slot (so a discarded argument can be moved).
+    #[cfg(feature = "jit")]
     args_once: bool,
     /// Keys first created by a body assignment (OrdinarySet): the prototype chain must prove
     /// them creatable.
@@ -106,19 +107,22 @@ impl CtorPlan {
             template.insert(s.key.clone(), Property::plain(Value::Undefined));
         }
         let has_private = slots.iter().any(|s| s.private);
-        let mut seen = 0u64;
-        let mut args_once = true;
-        for s in &slots {
-            if let PlanSrc::Arg(k) = s.src {
+        #[cfg(feature = "jit")]
+        let args_once = {
+            let mut seen = 0u64;
+            slots.iter().all(|slot| {
+                let PlanSrc::Arg(k) = slot.src else { return true };
                 let bit = 1u64 << (k & 63);
-                args_once &= k < 64 && seen & bit == 0;
+                let unused = k < 64 && seen & bit == 0;
                 seen |= bit;
-            }
-        }
+                unused
+            })
+        };
         CtorPlan {
             slots,
             template,
             has_private,
+            #[cfg(feature = "jit")]
             args_once,
             set_keys,
             proven: RefCell::new(Vec::new()),
@@ -204,6 +208,7 @@ impl CtorPlan {
     /// [`CtorPlan::instantiate`] for a caller that discards `args` afterwards: an argument
     /// read by exactly one slot is moved out (left `undefined`) instead of cloned.
     #[inline]
+    #[cfg(feature = "jit")]
     pub(crate) fn instantiate_taking(&self, proto: Gc, args: &mut [Value]) -> Gc {
         let obj = Object::new_from_template(
             Some(proto),
@@ -254,12 +259,14 @@ impl Iterator for CloneVals<'_> {
 
 impl ExactSizeIterator for CloneVals<'_> {}
 
+#[cfg(feature = "jit")]
 struct TakeVals<'a> {
     slots: std::slice::Iter<'a, PlanSlot>,
     args: &'a mut [Value],
     once: bool,
 }
 
+#[cfg(feature = "jit")]
 impl Iterator for TakeVals<'_> {
     type Item = Value;
     #[inline(always)]
@@ -280,6 +287,7 @@ impl Iterator for TakeVals<'_> {
     }
 }
 
+#[cfg(feature = "jit")]
 impl ExactSizeIterator for TakeVals<'_> {}
 
 /// OrdinarySet would create each of `keys` as an own data property on a fresh extensible
@@ -864,7 +872,7 @@ fn new_target_guard(s: &Stmt) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::bytecode::Tier;
     use crate::{Completion, Engine};

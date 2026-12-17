@@ -1,5 +1,5 @@
-//! TypeScript: the engine parses `.ts` source itself (the parser's TypeScript mode, always
-//! compiled), and — with the `typed` feature — analyzes its types for the typed tier.
+//! The `compiler` feature includes the TypeScript parser and type stripping.
+//! The `typed` feature adds type analysis for the typed tier.
 //!
 //! The parser's TypeScript mode has Node's strip-only semantics (`--experimental-strip-types`,
 //! amaro / swc's `ts_strip`): erasable TypeScript is consumed and blanked in the source text in
@@ -75,7 +75,7 @@ pub fn type_table(src: &std::rc::Rc<str>) -> Option<std::rc::Rc<TypeTable>> {
     any.downcast::<TypeTable>().ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod strip_tests;
 #[cfg(all(test, feature = "typed"))]
 mod tests;

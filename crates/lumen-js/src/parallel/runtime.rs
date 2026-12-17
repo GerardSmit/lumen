@@ -294,6 +294,7 @@ impl TaskHandle {
 }
 
 pub struct Job {
+    #[cfg(feature = "jit")]
     pub(crate) jit_mode: crate::JitMode,
     pub(crate) link: Arc<Link>,
     pub(crate) parcel: Parcel,
@@ -335,6 +336,7 @@ impl Worker {
     pub fn new(job: Job, configure: impl FnOnce(&mut Engine)) -> Self {
         let mut engine = Engine::new();
         configure(&mut engine);
+        #[cfg(feature = "jit")]
         engine.set_jit_mode(job.jit_mode);
         engine.set_can_block(true);
         let installed = install_worker_glue(&mut engine, &job.link);
@@ -400,12 +402,14 @@ impl Worker {
             super::api::complete(&mut engine.interp, &self.link, error, true);
             return None;
         }
+        #[cfg(feature = "jit")]
         let jit_mode = engine.interp.jit_mode;
         drop(self.engine.take());
         crate::collect_quiescent_realms();
         Some((
             cpu,
             Job {
+                #[cfg(feature = "jit")]
                 jit_mode,
                 link: self.link.clone(),
                 parcel,

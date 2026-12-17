@@ -638,8 +638,10 @@ pub(crate) const STR_KIND: u8 = 1;
 pub(crate) const DICT_KIND: u8 = 7;
 
 // A repr(u8) payload variant has the layout of its C tag/payload pair.
+#[cfg(feature = "jit")]
 #[repr(C)]
 struct StrVariant(u8, PyStr);
+#[cfg(feature = "jit")]
 pub(crate) const STR_CORE: usize = std::mem::offset_of!(StrVariant, 1) + std::mem::offset_of!(PyStr, s);
 
 #[repr(u8)]

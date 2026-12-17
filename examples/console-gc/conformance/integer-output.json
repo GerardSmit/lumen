@@ -1,0 +1,14 @@
+{
+  "cil": {
+    "valuetypes/fnptr.cs": [
+      "Program::<Main>$",
+      "42\n7\n"
+    ]
+  },
+  "gdscript": {
+    "parser/features/while.gd": [
+      "test",
+      "0\n1\n2\n3\n4\n"
+    ]
+  }
+}

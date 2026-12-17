@@ -4,6 +4,7 @@ Run on a provisioned build machine. For existing test images use run_tests.py.
 See TESTING.md for toolchains, emulator drivers and examples.
 """
 import argparse
+import console_targets
 import json
 import os
 from pathlib import Path
@@ -66,9 +67,18 @@ def run_hosted(args, base):
 
 def prepare(args, base, platforms):
     if not args.from_archives or not (args.gc_only or args.cases):
-        lumen = args.lumen or host_tool(base, "lumen-cli", "--no-default-features", "--features", LANGUAGES)
+        extra = {"number-map": "llvm-number-map", "array-sum": "llvm-linq",
+                 "calls": "llvm-control", "suspension": "llvm-delegation",
+                 "integer-output": "llvm-output,llvm-fnptr,llvm-stream", "ecma-math": "llvm-builtins,llvm-script"}
+        backends = [extra[s] for s in extra if s in args.services]
+        if set(args.services) & {"storage", "managed"} and not set(args.services) & {"calls", "suspension"}:
+            backends.append("llvm-managed")
+        backend = ",".join(backends) or "llvm"
+        lumen = args.lumen or host_tool(base, "lumen-cli", "--no-default-features",
+                                        "--features", f"{LANGUAGES},{backend}")
     if not args.from_archives:
         common = ["--target-dir", base, "--lumen", lumen]
+        common.extend("--" + name for name in args.services)
         normal = [p for p in platforms if p != "md"]
         if normal:
             script("check.py", *common, "--client", "--only", *normal)
@@ -88,8 +98,8 @@ def prepare(args, base, platforms):
         run(runner, "--console-cases", folder, *TEST262_DIRS,
             env=dict(os.environ, TEST262=str(args.test262.resolve())))
         exported = folder / "suite.json"
-        if not json.loads(exported.read_text(encoding="utf-8"))["cases"]:
-            raise ValueError("the Test262 adapter could not export any cases")
+        from conformance import check_projection
+        check_projection(json.loads(exported.read_text(encoding="utf-8")))
         suites.append(exported)
     count = sum(len(json.loads(path.read_text(encoding="utf-8"))["cases"]) for path in suites)
     if not count:
@@ -114,6 +124,7 @@ def main():
     parser.add_argument("--from-archives", action="store_true", help="reuse --client archives")
     parser.add_argument("--archive-dir", type=Path,
                         help="read existing --client archives here, keeping images and reports in --target-dir")
+    console_targets.service_options(parser)
     parser.add_argument("--gc-only", action="store_true", help="run only the built-in GC workloads")
     parser.add_argument("--cases", action="append", type=Path,
                         help="reuse generated native case objects, repeat in batch order")

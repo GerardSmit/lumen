@@ -15,13 +15,14 @@ use std::sync::OnceLock;
 use crate::bind::Table;
 use crate::heap::NativeEntry;
 
+pub(crate) mod assembly;
 mod attributes;
 mod exception;
 mod interop;
 pub(crate) mod intrinsics;
 mod math;
 mod methodinfo;
-mod reflection;
+pub(super) mod reflection;
 mod runtime;
 mod sys;
 pub(crate) mod threading;
@@ -32,6 +33,7 @@ fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut t = Table::new();
+        assembly::install(&mut t);
         attributes::install(&mut t);
         exception::install(&mut t);
         interop::install(&mut t);
@@ -89,7 +91,9 @@ pub fn find_for(native: Option<&str>, signature_key: &str, bare_key: &str) -> Op
 }
 
 pub use runtime::exit_code;
-pub(crate) use runtime::{sleep_running, store_last_pinvoke_error};
+#[cfg(feature = "interop")]
+pub(crate) use runtime::store_last_pinvoke_error;
+#[cfg(feature = "interop")]
 pub(crate) use sys::{last_error as emulated_system_error, set_last_error as set_emulated_system_error};
 
 #[cfg(test)]
@@ -140,7 +144,28 @@ mod tests {
         assert!(matches!(call("libSystem.Native!SystemNative_GetErrNo", &[]), Value::I4(w) if w.0 == 7));
         assert!(matches!(call("QCall!GCInterface_GetTotalMemory", &[]), Value::I8(0)));
         assert!(matches!(call("QCall!Environment_GetProcessorCount", &[]), Value::I4(w) if w.0 >= 1));
-        assert!(matches!(call("libSystem.Native!SystemNative_Malloc", &[Value::NInt(32)]), Value::Ptr(p) if p != 0));
+        let p = call("libSystem.Native!SystemNative_Malloc", &[Value::NInt(32)]);
+        assert!(matches!(p, Value::Ptr(a) if a != 0));
+        call("ucrtbase!free", &[p]);
+    }
+
+    #[test]
+    fn task_memory_resize_preserves_the_prefix_and_accepts_null() {
+        let p = call("ole32!CoTaskMemRealloc", &[Value::Ptr(0), Value::NInt(8)]);
+        let Value::Ptr(a) = p else { panic!("expected a pointer") };
+        assert_ne!(a, 0);
+        // SAFETY: a successful task allocation above holds eight bytes.
+        unsafe { (a as *mut u64).write_unaligned(0x1234_5678_89ab_cdef) };
+        let q = call("ole32!CoTaskMemRealloc", &[p, Value::NInt(128)]);
+        let Value::Ptr(b) = q else { panic!("expected a pointer") };
+        assert_ne!(b, 0);
+        // SAFETY: growth preserves the eight initialized bytes.
+        assert_eq!(unsafe { (b as *const u64).read_unaligned() }, 0x1234_5678_89ab_cdef);
+        assert!(matches!(call("ole32!CoTaskMemRealloc", &[q, Value::NInt(0)]), Value::Ptr(0)));
+        let empty = call("ole32!CoTaskMemAlloc", &[Value::NInt(0)]);
+        assert!(matches!(empty, Value::Ptr(a) if a != 0));
+        call("ole32!CoTaskMemFree", &[empty]);
+        call("ole32!CoTaskMemFree", &[Value::Ptr(0)]);
     }
 
     #[test]

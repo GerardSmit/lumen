@@ -165,6 +165,7 @@ impl DomRealm {
         for violation in violations { self.queue_csp_violation(ctx, violation, None)?; }
         Ok(())
     }
+    #[cfg(feature = "timers")]
     pub(crate) fn prepare_timer_string(self: &Rc<Self>, ctx: &mut Ctx, source: &str, repeat: bool) -> OpResult<()> {
         if self.csp_overflow.get() { return Err(OpError::new("QuotaExceededError", "CSP policy budget exhausted")); }
         let sink = if repeat { "Window setInterval" } else { "Window setTimeout" };
@@ -173,6 +174,7 @@ impl DomRealm {
         if decision.blocked { return Err(OpError::type_error("TrustedScript is required by this timer sink's policy")); }
         Ok(())
     }
+    #[cfg(feature = "timers")]
     pub(crate) fn prepare_timer_compilation(self: &Rc<Self>, ctx: &mut Ctx, source: &str) -> OpResult<()> {
         if self.csp_overflow.get() { return Err(OpError::new("QuotaExceededError", "CSP policy budget exhausted")); }
         let decision = self.csp.borrow().policies.check_string_compilation(source);
@@ -269,6 +271,7 @@ pub(crate) fn install(ctx:&mut Ctx,realm:&Rc<DomRealm>)->OpResult<()> {
         let Some(realm) = weak.upgrade() else { return Ok(false); };
         realm.capture_style_attribute(node, source)
     })));
+    #[cfg(feature = "text")]
     font_preload::install(realm);
     reporting::install(ctx,realm.reporting.clone())?;
     let constructor=ctx.class_constructor::<SecurityPolicyViolationEvent>();let global=ctx.global_object();ctx.member_set(&global,"SecurityPolicyViolationEvent",constructor).map_err(OpError::thrown)?;

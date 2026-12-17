@@ -31,13 +31,14 @@
 //! | [`GLOOKUP`] `A` | 2 | `R(A) =` the value of lookup `aux` for the closure's context: a type handle, or a method value |
 //! | [`GLDSFLD`] `A` | 2 | `R(A) =` static field of lookup `aux` (running the exact owner's `.cctor`) |
 //! | [`GSTSFLD`] `A` | 2 | static field of lookup `aux` `= R(A)` |
-//! | [`GVMTARGET`] `A B C` | 2 | `R(A) =` the method value implementing method `aux` (a `MethodId`, or a lookup when `C` is 1) for the runtime type of the receiver `R(B)` |
+//! | [`GVMTARGET`] `A B C` | 2 | `R(A) =` the implementation of `aux` (a method, or a lookup when `C` is 1). A boxed receiver in `R(B)` is unboxed for a value-type target. |
 
 mod compile;
 mod constraints;
 mod dispatch;
 mod exec;
 pub mod fold;
+pub(crate) mod parameters;
 mod resolve;
 
 pub use compile::{proto_for, MethodInst};
@@ -67,6 +68,7 @@ impl GenericArgs {
 
 /// All the instantiation state of a [`TypeSystem`](crate::types::TypeSystem).
 pub struct Generics {
+    parameters: parameters::Parameters,
     pub(crate) types: HashMap<(TypeId, Vec<TypeId>), TypeId>,
     /// Instantiated generic methods, by definition, owner and arguments.
     pub(crate) methods: HashMap<(MethodId, TypeId, GenericArgs), MethodId>,
@@ -86,6 +88,7 @@ pub struct Generics {
 impl Default for Generics {
     fn default() -> Self {
         Generics {
+            parameters: Default::default(),
             types: HashMap::new(),
             methods: HashMap::new(),
             field_def: HashMap::new(),
@@ -142,7 +145,7 @@ pub fn subst(sig: &SigType, args: &GenericArgs) -> SigType {
         SigType::Ptr(e) => SigType::Ptr(Box::new(subst(e, args))),
         SigType::ByRef(e) => SigType::ByRef(Box::new(subst(e, args))),
         SigType::SzArray(e) => SigType::SzArray(Box::new(subst(e, args))),
-        SigType::Array(e, r) => SigType::Array(Box::new(subst(e, args)), *r),
+        SigType::Array(e, shape) => SigType::Array(Box::new(subst(e, args)), shape.clone()),
         SigType::GenericInst { value_type, def, args: a } => {
             SigType::GenericInst { value_type: *value_type, def: *def, args: a.iter().map(|x| subst(x, args)).collect() }
         }
@@ -172,13 +175,7 @@ pub fn sig_of_prim(p: Prim) -> SigType {
 }
 
 pub fn subst_method_sig(sig: &MethodSignature, args: &GenericArgs) -> MethodSignature {
-    MethodSignature {
-        has_this: sig.has_this,
-        generic_arity: sig.generic_arity,
-        unmanaged: sig.unmanaged,
-        ret: subst(&sig.ret, args),
-        params: sig.params.iter().map(|p| subst(p, args)).collect(),
-    }
+    sig.try_map_types(|ty| Ok::<_, std::convert::Infallible>(subst(ty, args))).unwrap()
 }
 
 impl crate::types::TypeSystem {
@@ -194,8 +191,7 @@ impl crate::types::TypeSystem {
     /// Whether `t` is, or is built from, `System.__Canon` (so its exact form is only known at
     /// run time).
     pub fn contains_canon(&self, t: TypeId) -> bool {
-        let d = self.ty(t);
-        self.is_canon(t) || d.element.is_some_and(|e| self.contains_canon(e)) || d.generic_args.iter().any(|&a| self.contains_canon(a))
+        self.is_canon(t) || self.type_components(t).any(|a| self.contains_canon(a))
     }
 
     /// Whether values of `t` are references (object, interface, delegate, array, string).
@@ -207,9 +203,12 @@ impl crate::types::TypeSystem {
     /// types canonicalise their arguments, everything else is itself. Identity when code
     /// sharing is off.
     pub fn canonical(&mut self, t: TypeId) -> TypeId {
-        if !self.generics.share {
-            return t;
-        }
+        if self.generics.share { self.canonical_layout(t) } else { t }
+    }
+
+    /// The canonical representation of a generic argument is a layout
+    /// property, even if code sharing has been disabled for diagnostics.
+    pub(crate) fn canonical_layout(&mut self, t: TypeId) -> TypeId {
         if self.is_ref_type(t) {
             return self.canon_type().unwrap_or(t);
         }
@@ -217,7 +216,7 @@ impl crate::types::TypeSystem {
             Some(d) => (d, self.ty(t).generic_args.clone()),
             None => return t,
         };
-        let cargs: Vec<TypeId> = args.iter().map(|&a| self.canonical(a)).collect();
+        let cargs: Vec<TypeId> = args.iter().map(|&a| self.canonical_layout(a)).collect();
         if cargs == args {
             return t;
         }
@@ -264,9 +263,12 @@ impl crate::types::TypeSystem {
                 let e = self.type_of_sig_in(asm, e, args)?;
                 self.derived_type(TypeKind::SzArray, e)?
             }
-            SigType::Array(e, rank) => {
+            SigType::Array(e, shape) => {
+                if !(1..=32).contains(&shape.rank) {
+                    return Err(format!("invalid array rank {}", shape.rank));
+                }
                 let e = self.type_of_sig_in(asm, e, args)?;
-                self.derived_type(TypeKind::Array { rank: *rank }, e)?
+                self.derived_type(TypeKind::Array { rank: shape.rank }, e)?
             }
             SigType::ValueType(tok) | SigType::Class(tok) => self.resolve_type_token(asm, *tok, args)?,
             SigType::Var(n) => *args.class.get(*n as usize).ok_or_else(|| format!("type parameter !{n} is not bound"))?,
@@ -276,7 +278,10 @@ impl crate::types::TypeSystem {
                 let targs: Vec<TypeId> = a.iter().map(|x| self.type_of_sig_in(asm, x, args)).collect::<Result<_, _>>()?;
                 self.instantiate_type(d, &targs)?
             }
-            SigType::FnPtr(_) => self.prim_type(Prim::IntPtr)?,
+            SigType::FnPtr(sig) => {
+                let concrete = sig.try_map_types(|ty| self.type_of_sig_in(asm, ty, args))?;
+                self.function_pointer_type(concrete)
+            }
             SigType::Type(t) => *t,
         })
     }

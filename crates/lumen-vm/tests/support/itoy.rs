@@ -5,4 +5,7 @@
 
 const TOY_INT: bool = true;
 
+#[cfg(feature = "jit")]
+const TOY_FACTS: bool = false;
+
 include!("toy_lang.rs");

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use cildec::{TableId, Token};
+use cildec::{PeImage, TableId, Token};
 
 use super::assembly::{AsmId, Assembly, Result};
 
@@ -24,10 +24,18 @@ pub struct DefRef {
     pub rid: u32,
 }
 
+pub(crate) enum ImageLoadError {
+    Invalid,
+    Conflict(String),
+}
+
 #[derive(Default)]
 pub struct Universe {
     assemblies: Vec<Rc<Assembly>>,
     by_name: HashMap<String, AsmId>,
+    // Scope 0 is the default binder. Scope IDs are local to a single
+    // runtime and are never reused, including after an explicit Unload.
+    scopes: HashMap<AsmId, usize>,
     search: Vec<PathBuf>,
     missing: HashMap<String, ()>,
     type_refs: HashMap<(AsmId, u32), DefRef>,
@@ -81,6 +89,57 @@ impl Universe {
         Ok(id)
     }
 
+    pub(crate) fn scope_of(&self, id: AsmId) -> usize {
+        self.scopes.get(&id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn loaded_in(&self, scope: usize, name: &str) -> Option<AsmId> {
+        self.assemblies.iter().find(|a| self.scope_of(a.id) == scope && a.name.eq_ignore_ascii_case(name)).map(|a| a.id)
+    }
+
+    /// Bind an explicit managed load without publishing a private image in
+    /// the default search path. Reject bad images and conflicting identities
+    /// before promoting the PE storage to the metadata lifetime.
+    pub(crate) fn load_in_context(
+        &mut self,
+        scope: usize,
+        bytes: Vec<u8>,
+        path: Option<PathBuf>,
+    ) -> std::result::Result<AsmId, ImageLoadError> {
+        use ImageLoadError::{Conflict, Invalid};
+        let image = PeImage::parse(&bytes).map_err(|_| Invalid)?;
+        let md = image.metadata().map_err(|_| Invalid)?;
+        let row = md.tables().row::<cildec::tables::AssemblyRow>(1).map_err(|_| Invalid)?;
+        let name = md.strings().str(row.name).map_err(|_| Invalid)?;
+        if name.is_empty() {
+            return Err(Invalid);
+        }
+        if let Some(existing) = self.loaded_in(scope, name) {
+            if self.get(existing).image().bytes() == bytes.as_slice() {
+                return Ok(existing);
+            }
+            return Err(Conflict(name.to_owned()));
+        }
+        if scope != 0 && name.eq_ignore_ascii_case(crate::corelib::framework::CORELIB) {
+            return Err(Conflict(name.to_owned()));
+        }
+        let id = AsmId(self.assemblies.len() as u32);
+        let shared = self.assemblies.iter().find(|a| a.name.eq_ignore_ascii_case(name) && a.image().bytes() == bytes.as_slice());
+        let asm = match shared {
+            Some(existing) => Assembly::from_image(id, existing.image().bytes(), path),
+            None => Assembly::load(id, bytes, path),
+        }.map_err(|_| Invalid)?;
+        if scope == 0 {
+            self.missing.remove(&asm.name);
+            self.by_name.insert(asm.name.clone(), id);
+            self.closure_hashes.get_mut().clear();
+        } else {
+            self.scopes.insert(id, scope);
+        }
+        self.assemblies.push(Rc::new(asm));
+        Ok(id)
+    }
+
     /// Records the hash of the bytes of `asm`, which an image uses to tell assemblies apart.
     pub fn set_content_hash(&mut self, asm: AsmId, hash: u64) {
         self.content_hashes.insert(asm, hash);
@@ -91,6 +150,11 @@ impl Universe {
     /// (name, content hash) pairs, a reference without an assembly of its own counting as hash 0. `None` when
     /// one of the loaded assemblies has no content hash.
     pub fn closure_hash(&self, asm: AsmId) -> Option<u64> {
+        // The serialized image key only contains simple names and hashes.
+        // A private binding can resolve those names to different statics.
+        if self.scopes.contains_key(&asm) {
+            return None;
+        }
         if let Some(&h) = self.closure_hashes.borrow().get(&asm) {
             return h;
         }
@@ -164,6 +228,17 @@ impl Universe {
     /// The assembly an `AssemblyRef` row of `from` names.
     pub fn assembly_ref(&mut self, from: AsmId, rid: u32) -> Option<AsmId> {
         let name = self.get(from).assembly_ref_name(rid)?;
+        self.assembly_from(from, name)
+    }
+
+    /// String type references in metadata use the declaring assembly's
+    /// load scope, just like AssemblyRef rows.
+    pub(crate) fn assembly_from(&mut self, from: AsmId, name: &str) -> Option<AsmId> {
+        if let Some(&scope) = self.scopes.get(&from) {
+            if let Some(id) = self.loaded_in(scope, name) {
+                return Some(id);
+            }
+        }
         self.assembly_named(name)
     }
 
@@ -202,18 +277,27 @@ impl Universe {
 
     /// `namespace.name` in assembly `asm`, following type forwarders.
     pub fn find_in(&mut self, asm: AsmId, namespace: &str, name: &str) -> Option<DefRef> {
-        let a = self.get(asm).clone();
-        if let Some(rid) = a.find_type(namespace, name) {
-            return Some(DefRef { asm, rid });
-        }
-        let forwarded = a.forwarder(namespace, name).and_then(|fwd| match fwd.table()? {
-            TableId::AssemblyRef => {
-                let target = self.assembly_ref(asm, fwd.rid())?;
-                (target != asm).then(|| self.find_in(target, namespace, name)).flatten()
+        self.find_exact(asm, namespace, name).or_else(|| self.find_in_corelib(asm, namespace, name))
+    }
+
+    /// A qualified name may only use the selected image or a forwarder.
+    /// Bound a chain by the number of loaded images, including modules
+    /// loaded during this walk, so a forwarding cycle cannot recurse.
+    pub(crate) fn find_exact(&mut self, mut asm: AsmId, namespace: &str, name: &str) -> Option<DefRef> {
+        let mut steps = 0;
+        while steps < self.assemblies.len() {
+            let a = self.get(asm);
+            if let Some(rid) = a.find_type(namespace, name) {
+                return Some(DefRef { asm, rid });
             }
-            _ => None,
-        });
-        forwarded.or_else(|| self.find_in_corelib(asm, namespace, name))
+            let fwd = a.forwarder(namespace, name)?;
+            if fwd.table()? != TableId::AssemblyRef {
+                return None;
+            }
+            asm = self.assembly_ref(asm, fwd.rid())?;
+            steps += 1;
+        }
+        None
     }
 
     /// The type in `System.Private.CoreLib` when a reference assembly or facade (`System.Runtime`,

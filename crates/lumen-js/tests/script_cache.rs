@@ -1,7 +1,6 @@
 //! A classic script's persistent parse cache: a miss parses and hands back a blob, a hit decodes
 //! it and runs the same program (strictness and lazily parsed bodies included), and a blob from
 //! another source is ignored.
-#![cfg(feature = "embed")]
 use std::rc::Rc;
 
 use lumen_js::{ClassicScriptContext, Completion, Engine};

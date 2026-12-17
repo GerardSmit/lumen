@@ -4,10 +4,7 @@
 use std::collections::HashMap;
 
 use super::GenericArgs;
-use crate::types::{CallTarget, MethodId, MethodImpl, TypeId, TypeSystem};
-
-/// `NewSlot`: the method starts a new vtable slot instead of overriding.
-const NEW_SLOT: u16 = 0x0100;
+use crate::types::{MethodId, TypeId, TypeKind, TypeSystem};
 
 #[derive(Default)]
 pub struct ImplCache {
@@ -44,79 +41,69 @@ impl TypeSystem {
         Some(self.ty(t).methods[i])
     }
 
-    /// The method of `t` (or its bases) that implements `decl`: an explicit `MethodImpl`, else a
-    /// method of the same name and signature, else `decl` itself when it has a default body.
-    /// `decl` is exact (an interface instantiation's method, or a base class method), possibly
-    /// instantiated over method type arguments.
+    /// Resolve a virtual declaration on an exact receiver, then apply any
+    /// method type arguments to the selected implementation.
     pub fn resolve_implementation(&mut self, t: TypeId, decl: MethodId) -> Option<MethodId> {
+        let d = self.method(decl);
+        if !d.is_virtual() {
+            return (!d.is_abstract()).then_some(decl);
+        }
+        // Constrained calls, virtual delegates and direct callvirt must use
+        // the same instance slots, even for generic method instantiations.
+        if !d.is_static() {
+            return self.virtual_target(t, decl).ok();
+        }
         if let Some(r) = self.generics.impls.map.get(&(t, decl)) {
             return *r;
         }
-        let r = self.resolve_implementation_uncached(t, decl);
+        let r = self.resolve_static_interface(t, decl);
         self.generics.impls.map.insert((t, decl), r);
         r
     }
 
-    fn resolve_implementation_uncached(&mut self, t: TypeId, decl: MethodId) -> Option<MethodId> {
-        let margs = self.margs_of(decl);
-        let mut chain = Vec::new();
+    /// Static interface implementations are named by MethodImpl rows, even
+    /// for implicit C# implementations. A static method on a derived class
+    /// with the same name and signature does not replace an inherited slot.
+    fn resolve_static_interface(&mut self, t: TypeId, decl: MethodId) -> Option<MethodId> {
+        let owner = self.method(decl).owner;
+        if self.ty(owner).kind != TypeKind::Interface {
+            return None;
+        }
+        self.ensure_dispatch(t).ok()?;
+        let def = self.il_method(decl);
+        let mut interfaces = self.ty(t).obj.all_interfaces.borrow().clone();
+        if self.ty(t).kind == TypeKind::Interface {
+            interfaces.push(t);
+        }
+        // An exact interface takes priority over variance matches.
+        let mut forms = Vec::new();
+        if interfaces.contains(&owner) {
+            forms.push(self.method_on_type(owner, def)?);
+        }
+        for i in interfaces {
+            if i != owner && self.variant_compatible(i, owner) {
+                forms.push(self.method_on_type(i, def)?);
+            }
+        }
         let mut c = Some(t);
         while let Some(x) = c {
-            chain.push(x);
+            if let Some(d) = self.ty(x).def {
+                let asm = self.universe.get(d.asm).clone();
+                for &form in &forms {
+                    for &(body, declaration) in asm.method_impls(d.rid) {
+                        let Some((b, m)) = self.impl_pair(x, d.asm, body, declaration) else { continue };
+                        if m == form && self.method(b).is_static() && !self.method(b).is_abstract() {
+                            return self.instantiate_method(b, &self.margs_of(decl)).ok();
+                        }
+                    }
+                }
+            }
             c = self.base_of(x);
         }
-        for &x in &chain {
-            if let Some(m) = self.explicit_impl(x, decl, &margs) {
-                return Some(m);
+        for form in forms {
+            if let Some(body) = self.interface_default(t, form).ok()? {
+                return self.instantiate_method(body, &self.margs_of(decl)).ok();
             }
-        }
-        let is_interface = self.ty(self.method(decl).owner).kind == crate::types::TypeKind::Interface;
-        let decl_owner = self.method(decl).owner;
-        let (dparams, dret) = self.sig_types(decl, &margs)?;
-        let (dname, dstatic) = (self.method(decl).name, self.method(decl).is_static());
-        for &x in &chain {
-            if !is_interface && x == decl_owner {
-                return Some(decl);
-            }
-            let cands = self.ty(x).methods.clone();
-            for cand in cands {
-                let cd = self.method(cand);
-                if *cd.name != *dname || cd.is_static() != dstatic || cd.is_abstract() && x != decl_owner || cd.sig().generic_arity as usize != margs.len() {
-                    continue;
-                }
-                if !is_interface && !cd.is_static() && (!cd.is_virtual() || cd.flags & NEW_SLOT != 0) {
-                    continue;
-                }
-                if self.sig_types(cand, &margs).is_some_and(|(p, r)| p == dparams && r == dret) {
-                    return if margs.is_empty() { Some(cand) } else { self.instantiate_method(cand, &margs).ok() };
-                }
-            }
-        }
-        let d = self.method(decl);
-        (d.imp == MethodImpl::Il && !d.is_abstract()).then_some(decl)
-    }
-
-    /// `decl` before its method type arguments were applied (a `MethodImpl` row names that form).
-    fn uninstantiated(&self, decl: MethodId) -> MethodId {
-        match self.method_inst(decl) {
-            Some(mi) if !mi.args.method.is_empty() => self.method_on_type(self.method(decl).owner, mi.def).unwrap_or(decl),
-            _ => decl,
-        }
-    }
-
-    fn explicit_impl(&mut self, x: TypeId, decl: MethodId, margs: &[TypeId]) -> Option<MethodId> {
-        let d = self.ty(x).def?;
-        let asm = self.universe.get(d.asm).clone();
-        let ctx = GenericArgs { class: self.ty(x).generic_args.clone(), method: margs.to_vec() };
-        let generic_form = self.uninstantiated(decl);
-        for &(body, declaration) in asm.method_impls(d.rid) {
-            let Ok(CallTarget::Method(m)) = self.resolve_callee_in(d.asm, declaration, &ctx) else { continue };
-            if m != decl && m != generic_form {
-                continue;
-            }
-            let Ok(CallTarget::Method(b)) = self.resolve_callee_in(d.asm, body, &ctx) else { continue };
-            let on = self.method_on_type(x, b).unwrap_or(b);
-            return if margs.is_empty() { Some(on) } else { self.instantiate_method(on, margs).ok() };
         }
         None
     }

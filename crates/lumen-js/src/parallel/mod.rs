@@ -12,5 +12,5 @@ pub use runtime::ThreadHost;
 pub use runtime::{
     CancelReason, CpuHint, Job, ParallelHost, Placement, SpawnError, TaskHandle, Turn, Worker,
 };
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests;

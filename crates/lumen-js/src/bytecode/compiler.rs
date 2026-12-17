@@ -990,6 +990,31 @@ fn compile_with_derived(func: &Function, force_derived: bool) -> Option<Rc<Chunk
     out
 }
 
+/// Only the isolated AOT view drops the handler. A read of an initialized
+/// parameter cannot throw, and the sole finally statement replaces *every*
+/// completion. The resume compiler checks the remaining scalar operations.
+#[cfg(feature = "aot-suspension")]
+pub(crate) fn compile_suspended(func: &Function) -> Option<(Rc<Chunk>, bool)> {
+    use crate::ast::{Expr, Pattern, Stmt};
+    let normal = || Some((compile(func)?, false));
+    if !func.is_generator || func.is_async { return normal(); }
+    let body = func.body();
+    let [Stmt::Try { block, handler: None, finalizer: Some(end) }] = body.as_slice() else { return normal() };
+    let [Stmt::Expr(Expr::Yield { delegate: false, arg: Some(arg) })] = block.as_slice() else { return normal() };
+    let Expr::Ident(id) = &**arg else { return normal() };
+    if !func.params.iter().any(|p| matches!(&p.pattern, Pattern::Ident(n) if n == id))
+        || !matches!(end.as_slice(), [Stmt::Return(Some(_)) | Stmt::Throw(_)])
+    {
+        return normal();
+    }
+    let local = Function {
+        body: Some(Rc::new(vec![block[0].clone(), end[0].clone()])).into(),
+        lazy: Default::default(), scan: Default::default(), hoist: Default::default(),
+        code: Default::default(), ..func.clone()
+    };
+    Some((compile_fresh(&local, false)?, true))
+}
+
 fn compile_fresh(func: &Function, force_derived: bool) -> Option<Rc<Chunk>> {
     let mut escaped = false;
     let out = compile_fresh_with(func, true, &mut escaped, force_derived);
@@ -1549,6 +1574,7 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
         inline_cbs: Default::default(),
         shared: Default::default(),
     });
+    #[cfg(feature = "llvm")]
     if lumen_vm::bytecode::jit::llvm::enabled() {
         if let crate::ast::FnSource::Range { src, start, end } = &func.source {
             // Compile application code on entry. Snapshot-backed runtime

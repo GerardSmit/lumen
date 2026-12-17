@@ -12,9 +12,6 @@ use std::cell::Cell;
 const TIMING_SLOT: &str = "#lumen_window\u{1}performance.timing";
 const NAVIGATION_SLOT: &str = "#lumen_window\u{1}performance.navigation";
 
-const GLUE: &str = lumen_host::performance_timeline::SOURCE;
-const GLUE_AOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/html_performance_timeline.aot"));
-
 /// Extension that gives a document's `performance` the User Timing, Performance Observer and
 /// legacy navigation timing APIs.
 pub fn performance_extension() -> Extension {
@@ -25,8 +22,8 @@ pub fn performance_extension() -> Extension {
             install_legacy_members,
         ],
         state_init: None,
-        js_init: Some(GLUE),
-        js_init_snapshot: (!GLUE_AOT.is_empty()).then_some(GLUE_AOT),
+        js_init: lumen_host::performance_timeline::INITIALIZER,
+        js_init_snapshot: lumen_host::performance_timeline::SNAPSHOT,
         lazy_globals: &[],
     }
 }

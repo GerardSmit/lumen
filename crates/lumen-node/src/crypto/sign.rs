@@ -1,10 +1,10 @@
 //! Signatures (RSA PKCS#1 v1.5 and PSS, DSA, ECDSA, Ed25519, Ed448) and RSA encryption padding. RSA
-//! and DSA go through `lumen_crypto::backend()`; this module resolves Node's options (digest names,
+//! and DSA go through `lumen_crypto::try_backend()`; this module resolves Node's options (digest names,
 //! PSS key restrictions, salt lengths, DER vs IEEE P1363 encoding) into the backend's neutral
 //! schemes. ECDSA and EdDSA run on RustCrypto.
 
 use lumen_js::embed::OpError;
-use lumen_crypto::{backend, CryptoError, PssSalt, RsaPadding, RsaScheme};
+use lumen_crypto::{try_backend, CryptoError, PssSalt, RsaPadding, RsaScheme};
 use signature::hazmat::{PrehashSigner, PrehashVerifier, RandomizedPrehashSigner};
 use signature::Signer;
 
@@ -170,7 +170,7 @@ pub(crate) mod bindings {
         let (scheme, algo) =
             rsa_scheme(k, hash, padding, salt, false)?.expect("signing schemes are never absent");
         let key = k.private_parts().map_err(OpError::from)?;
-        backend()
+        try_backend().map_err(op_error)?
             .rsa_sign(&key, &scheme, &hash::digest(algo, data))
             .map_err(op_error)
     }
@@ -186,7 +186,7 @@ pub(crate) mod bindings {
         let Some((scheme, algo)) = rsa_scheme(k, hash, padding, salt, true)? else {
             return Ok(false);
         };
-        backend()
+        try_backend().map_err(op_error)?
             .rsa_verify(&k.public_parts(), &scheme, &hash::digest(algo, data), sig)
             .map_err(op_error)
     }
@@ -272,7 +272,7 @@ pub(crate) mod bindings {
     }
 
     fn dsa_sign(k: &DsaKey, hashed: &[u8], p1363: bool) -> Result<Vec<u8>, OpError> {
-        let der = backend()
+        let der = try_backend().map_err(op_error)?
             .dsa_sign(&k.private_parts().map_err(OpError::from)?, hashed)
             .map_err(op_error)?;
         if !p1363 {
@@ -283,19 +283,19 @@ pub(crate) mod bindings {
         Ok([r, s].concat())
     }
 
-    fn dsa_verify(k: &DsaKey, hashed: &[u8], sig: &[u8], p1363: bool) -> bool {
+    fn dsa_verify(k: &DsaKey, hashed: &[u8], sig: &[u8], p1363: bool) -> Result<bool, OpError> {
         let der = if p1363 {
             let len = k.q.bits().div_ceil(8);
             if sig.len() != 2 * len {
-                return false;
+                return Ok(false);
             }
             rs_to_der(&sig[..len], &sig[len..])
         } else {
             sig.to_vec()
         };
-        backend()
+        Ok(try_backend().map_err(op_error)?
             .dsa_verify(&k.public_parts(), hashed, &der)
-            .unwrap_or(false)
+            .unwrap_or(false))
     }
 
     fn sign_with(
@@ -353,7 +353,7 @@ pub(crate) mod bindings {
             }
             AsymKey::Dsa(k) => {
                 let algo = default_hash(hash)?;
-                Ok(dsa_verify(k, &hash::digest(algo, data), sig, p1363))
+                dsa_verify(k, &hash::digest(algo, data), sig, p1363)
             }
             AsymKey::Ed25519(k) => {
                 if hash.is_some() {
@@ -451,7 +451,7 @@ pub(crate) mod bindings {
             RSA_NO_PADDING => RsaPadding::None,
             _ => return Err(illegal_padding()),
         };
-        let backend = backend();
+        let backend = try_backend().map_err(op_error)?;
         let out = match operation {
             0 => backend.rsa_encrypt(&k.public_parts(), &padding, input),
             1 => backend.rsa_decrypt(&k.private_parts().map_err(OpError::from)?, &padding, input),

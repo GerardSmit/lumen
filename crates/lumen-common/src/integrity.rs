@@ -1,6 +1,6 @@
 //! Subresource Integrity metadata verification over the canonical digest and base64 codecs.
 
-use crate::hash::{digest, Algo};
+use crate::sha::{Digest, Sha256, Sha384, Sha512};
 
 fn metadata(input: &str) -> impl Iterator<Item = (u8, &str)> {
     input.split(|ch| matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' ')).filter_map(|item| {
@@ -21,8 +21,12 @@ fn metadata(input: &str) -> impl Iterator<Item = (u8, &str)> {
 pub fn matches(bytes: &[u8], input: &str) -> bool {
     let strongest=metadata(input).map(|(rank,_)|rank).max();
     let Some(rank)=strongest else {return true};
-    let algorithm=match rank {1=>Algo::Sha256,2=>Algo::Sha384,_=>Algo::Sha512};
-    let actual=crate::codec::base64_encode(&digest(algorithm,bytes),false,true);
+    let encode = |digest: &[u8]| crate::codec::base64_encode(digest, false, true);
+    let actual = match rank {
+        1 => encode(&Sha256::digest(bytes)),
+        2 => encode(&Sha384::digest(bytes)),
+        _ => encode(&Sha512::digest(bytes)),
+    };
     metadata(input).any(|(candidate,expected)|candidate==rank && expected==actual)
 }
 

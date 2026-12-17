@@ -14,7 +14,19 @@ mod emit;
 mod ext;
 pub(crate) mod image;
 mod lang;
+#[cfg(feature = "jit")]
+mod native_call;
 mod translate;
+#[cfg(feature = "aot-lowering")]
+mod class;
+#[cfg(feature = "aot-map-lowering")]
+mod number_map;
+#[cfg(all(feature = "aot-lowering", not(feature = "aot-control")))]
+pub(crate) use class::lower as managed_class;
+#[cfg(feature = "aot-control")]
+mod managed;
+#[cfg(feature = "aot-control")]
+pub(crate) use managed::managed_unit;
 
 use std::rc::Rc;
 
@@ -94,6 +106,7 @@ thread_local! {
 pub(crate) fn realms_changed(live: usize) {
     if live > 1 {
         NO_DIRECT.with(|c| c.set(true));
+        #[cfg(feature = "jit")]
         invalidate_direct();
         ANY_NO_DIRECT.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -101,12 +114,15 @@ pub(crate) fn realms_changed(live: usize) {
 
 /// Bumped whenever [`direct_closure`] may answer differently for a function it resolved
 /// (`Lang::jit_call_epoch`: native call sites then resolve again).
+#[cfg(feature = "jit")]
 static CALL_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(feature = "jit")]
 pub(crate) fn invalidate_direct() {
     CALL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(feature = "jit")]
 pub(super) fn call_epoch() -> *const u32 {
     CALL_EPOCH.as_ptr()
 }
@@ -119,6 +135,7 @@ pub(crate) struct State {
     frames: Vec<Frame>,
     /// The innermost frame's environment (an `Env`'s bits, 0 with no frame), which native code
     /// reads names under (see `lang::name_read`).
+    #[cfg(feature = "jit")]
     pub(crate) cur_env: usize,
     /// A non-throw completion travelling as the uncatchable `Empty` (see `JsLang::abrupt`).
     abrupt: Option<Abrupt>,
@@ -133,14 +150,20 @@ pub(crate) struct State {
 impl State {
     #[inline]
     fn push_frame(&mut self, f: Frame) {
-        self.cur_env = env_bits(&f.env);
+        #[cfg(feature = "jit")]
+        {
+            self.cur_env = env_bits(&f.env);
+        }
         self.frames.push(f);
     }
 
     #[inline]
     fn pop_frame(&mut self) -> Option<Frame> {
         let f = self.frames.pop();
-        self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
+        #[cfg(feature = "jit")]
+        {
+            self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
+        }
         f
     }
 
@@ -159,7 +182,10 @@ impl State {
         } else {
             self.frames.pop();
         }
-        self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
+        #[cfg(feature = "jit")]
+        {
+            self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
+        }
         Some((bits, chunk, nt))
     }
 }
@@ -181,6 +207,18 @@ fn store(slot: &mut Value, v: Value) {
     unsafe { put(slot, v) }
 }
 
+/// Write `v` over register `p`, running the old value's drop glue only when it holds a count
+/// (the glue dispatches on the tag through an indirect jump; registers mostly hold trivial
+/// values here).
+#[inline(always)]
+unsafe fn put(p: *mut Value, v: Value) {
+    if !matches!(*p, Value::Undefined | Value::Empty | Value::Null | Value::Bool(_) | Value::Num(_)) {
+        std::ptr::drop_in_place(p);
+    }
+    std::ptr::write(p, v);
+}
+
+#[cfg(feature = "jit")]
 fn env_bits(e: &Env) -> usize {
     const _: () = assert!(std::mem::size_of::<Env>() == std::mem::size_of::<usize>());
     // SAFETY: an `Env` is one pointer; its bits are copied, not the count.
@@ -193,14 +231,296 @@ pub(crate) fn closure(chunk: &Chunk) -> Option<&Closure<JsLang>> {
     chunk.shared.get_or_init(|| make(chunk)).as_deref()
 }
 
+/// Preserve the original call sites while the source and VM-to-JS PC map
+/// are both live. Other instructions carry the enclosing function's line.
+#[cfg(feature = "llvm")]
+pub(crate) fn source_lines(chunk: &Chunk, first: u32, line: impl Fn(u32) -> u32) {
+    chunk.shared.get_or_init(|| {
+        let mut c = make(chunk)?;
+        let p = Rc::get_mut(&mut c.proto)?;
+        assign_lines(chunk, p, first, line);
+        Some(c)
+    });
+}
+
+#[cfg(feature = "llvm")]
+fn assign_lines(chunk: &Chunk, p: &mut lumen_vm::bytecode::Proto<JsLang>, first: u32, line: impl Fn(u32) -> u32) {
+    let mut lines = vec![(0, first)];
+    for (pc, op) in chunk.ops.iter().enumerate() {
+        if !super::positions::is_site(op) {
+            continue;
+        }
+        let at = line(chunk.call_site_pos(pc));
+        if at != 0 && at != first {
+            lines.push((p.data.pc_map[pc], at));
+            lines.push((p.data.pc_map[pc + 1], first));
+        }
+    }
+    p.lines = lines.into_boxed_slice();
+}
+
+/// Mutable global bindings or module effects would invalidate the proof.
+#[cfg(any(feature = "aot-control", feature = "aot-suspension", feature = "aot-map-lowering"))]
+pub(crate) fn declared_functions<'a, T>(
+    body: &'a [crate::ast::Stmt], identity: impl Fn(&'a Rc<crate::ast::Function>) -> Result<T, String>,
+) -> Result<std::collections::BTreeMap<&'a str, T>, String> {
+    use crate::ast::Stmt;
+    use std::collections::BTreeMap;
+    let mut declared = BTreeMap::new();
+    for stmt in body {
+        let decl = match stmt {
+            Stmt::ExportDecl(inner) => &**inner,
+            Stmt::Empty => continue,
+            other => other,
+        };
+        let Stmt::FuncDecl(f) = decl else {
+            return Err("managed JS calls require closed function declarations".into());
+        };
+        let name = f.name.as_deref().ok_or("unnamed JS function")?;
+        if declared.insert(name, identity(f)?).is_some() {
+            return Err(format!("ambiguous managed JS binding {name}"));
+        }
+    }
+    Ok(declared)
+}
+
+#[cfg(feature = "aot-suspension")]
+pub(crate) fn resumable(
+    units: &[(Rc<crate::ast::Function>, Rc<Chunk>, u32, bool)], body: &[crate::ast::Stmt],
+    line: impl Fn(u32) -> u32, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler,
+) -> Result<(), String> {
+    use super::Op;
+    use lumen_vm::{aot_abi as abi, bytecode::jit::llvm::{ResumeBody, ResumeOp}};
+    let names = declared_functions(body, |f| {
+        units.iter().position(|(g, _, _, _)| Rc::ptr_eq(g, f))
+            .ok_or_else(|| "missing bytecode for a resumable JS declaration".to_owned())
+    })?;
+    let Some(&root) = names.iter().find_map(|(name, n)| compiler.wants_function(name).then_some(n)) else {
+        return Err("resumable JS needs a top-level declaration".into());
+    };
+    let mut protos = Vec::new();
+    for (f, chunk, first, _) in units {
+        let mode = match (f.is_generator, f.is_async) {
+            (true, false) => abi::GENERATOR,
+            (false, true) => abi::PROMISE,
+            _ => return Err("expected a JS async function or synchronous generator".into()),
+        };
+        if !plain_parameters(chunk) || chunk.uses_this() || chunk.env_this || f.is_method
+            || !chunk.funcs.is_empty() || chunk.ops.iter().any(|op| matches!(op, Op::PushHandler(_))) {
+            return Err("resumable JS requires plain parameters and no nested environment or handlers".into());
+        }
+        let mut p = translate::resumable(chunk)?;
+        assign_lines(chunk, &mut p, *first, &line);
+        protos.push((p, mode));
+    }
+    let mut bodies = Vec::new();
+    for ((f, chunk, _, cleanup), (p, mode)) in units.iter().zip(&protos) {
+        let mut plan = ResumeBody::new(p, 0..f.params.len(), *mode);
+        plan.unconditional_cleanup = *cleanup;
+        let continuation = |k: usize| -> Result<usize, String> {
+            // The returning branch is exactly Return. Any cleanup must be
+            // represented explicitly before accepting a different shape.
+            let Some([Op::JumpIfFalse(target), Op::Return]) = chunk.ops.get(k+1..k+3) else {
+                return Err("yield needs a resumable cleanup".into());
+            };
+            if *target as usize != k+3 { return Err("unproved yield continuation".into()); }
+            Ok(p.data.pc_map[k+3] as usize)
+        };
+        for (pc, i) in p.insns() {
+            let reg = i.a();
+            let k = i.aux as usize;
+            let op = match i.opcode() {
+                translate::ext::OP_EXIT if matches!(chunk.ops.get(k), Some(Op::Throw)) =>
+                    ResumeOp::Throw { src: reg },
+                translate::ext::OP if matches!(chunk.ops.get(k), Some(Op::Await)) =>
+                    ResumeOp::Pause { src: reg, dst: reg, reason: abi::READY_JOB, next: pc + usize::from(i.len) },
+                translate::ext::OP if matches!(chunk.ops.get(k), Some(Op::Yield)) =>
+                    ResumeOp::Pause { src: reg, dst: reg, reason: abi::YIELDED, next: continuation(k)? },
+                #[cfg(feature = "aot-delegation")]
+                translate::ext::LOAD_NAME_CALL if *mode == abi::GENERATOR => {
+                    let Some(Op::LoadNameForCall(key, _)) = chunk.ops.get(k) else {
+                        return Err("invalid generator call binding".into());
+                    };
+                    let name: &str = &chunk.names[*key as usize];
+                    let &target = names.get(name).ok_or("unresolved JS generator")?;
+                    let (call, _) = plan.scalar_call(pc, reg + 1)?;
+                    let start = p.data.call_site(call).ok_or("missing generator call site")?;
+                    let Some([Op::CallWithThis(1), Op::GetIter, Op::StoreLocal(next), Op::StoreLocal(it),
+                        Op::Undef, Op::Const(zero), Op::YieldDelegate(slot)]) = chunk.ops.get(start..start+7)
+                        else { return Err("expected immediate yield* of a fresh generator".into()) };
+                    if it != slot || it.checked_add(1) != Some(*next)
+                        || !matches!(chunk.consts.get(*zero as usize), Some(Value::Num(n)) if *n == 0.0) {
+                        return Err("unproved JS iterator protocol".into());
+                    }
+                    plan.delegate(call, target, reg + 2, reg, continuation(start + 6)?);
+                    continue;
+                }
+                _ => continue,
+            };
+            plan.ops.insert(pc, op);
+        }
+        bodies.push(plan);
+    }
+    #[cfg(feature = "aot-delegation")]
+    return compiler.add_resume_graph(&bodies, root);
+    #[cfg(not(feature = "aot-delegation"))]
+    compiler.add_resumable(bodies.swap_remove(root))
+}
+
 /// Resolve a property key in its source chunk during native export.
-#[cfg(feature = "compiler")]
+#[cfg(feature = "llvm")]
 pub(crate) fn standalone_field<'a>(chunk: &'a Chunk, key: &Value) -> Option<&'a str> {
     let Value::Num(index) = key else { return None };
     if !plain_parameters(chunk) || !index.is_finite() || *index < 0.0 || index.fract() != 0.0 {
         return None;
     }
     chunk.names.get(*index as usize).map(|name| name.as_ref())
+}
+
+/// Only fresh, dense literals with fixed integral accesses are eligible.
+/// No getters, prototypes, coercions or global bindings are assumed.
+#[cfg(feature = "aot-lowering")]
+pub(crate) fn managed_body(
+    lang: &JsLang, chunk: &Chunk, arity: usize, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler,
+) -> Result<(), String> {
+    if !plain_parameters(chunk) || chunk.uses_this() {
+        return Err("managed JS requires plain parameters and no receiver".into());
+    }
+    let p = &closure(chunk).ok_or("missing shared JS closure")?.proto;
+    compiler.add_managed(lang, p, 0..arity, None, |_, i| storage_op(chunk, i))
+}
+
+#[cfg(feature = "aot-lowering")]
+fn storage_op(chunk: &Chunk, i: &lumen_vm::bytecode::Insn)
+    -> Result<Option<lumen_vm::bytecode::jit::llvm::ManagedOp>, String>
+{
+    use lumen_vm::aot_abi::{UTF16, ZERO_BASED};
+    use lumen_vm::bytecode::{Op as VmOp, jit::llvm::ManagedOp as M};
+    use translate::ext;
+    let p = &closure(chunk).ok_or("missing shared JS closure")?.proto;
+    let dst = i.a();
+    if let Some(Value::Str(s)) = M::literal(i).and_then(|k| p.consts.get(k)) {
+        let text = s.as_str();
+        if text.chars().any(|c| lumen_common::smuggle::smuggled(c).is_some()) {
+            return Err("literal requires raw UTF-16 import".into());
+        }
+        return Ok(Some(M::Text { dst, mode: UTF16, bytes: text.as_bytes().to_vec() }));
+    }
+    Ok(match i.opcode() {
+        ext::OP_LEAF => match chunk.ops.get(i.aux as usize) {
+            Some(super::Op::MakeArray(n)) if *n as usize == i.b() && i.c() == 1 => {
+                Some(M::Dense { dst, first: Some(dst), count: i.b(), policy: ZERO_BASED, integer_only: false })
+            }
+            _ => None,
+        },
+        // Preserve a numeric key across the get and set only after
+        // proving the exact array and its in-range literal position.
+        ext::OP if i.b() == 2 && i.c() == 2
+            && matches!(chunk.ops.get(i.aux as usize), Some(super::Op::ToPropKey)) =>
+            Some(M::IndexKey { array: dst, index: dst + 1 }),
+        ext::TO_KEY => match chunk.ops.get(i.aux as usize) {
+            Some(super::Op::ToPropKeyLocal(base)) =>
+                Some(M::IndexKey { array: *base as usize, index: dst }),
+            _ => None,
+        },
+        // Alias requires a value already defined on every incoming edge.
+        ext::LOAD_LOCAL => Some(M::Alias { dst, src: i.b() }),
+        _ if i.op() == Some(VmOp::GetField)
+            && p.consts.get(i.k()).and_then(|v| standalone_field(chunk, v)) == Some("length") =>
+            Some(M::Length { dst, base: i.b() }),
+        _ => None,
+    })
+}
+
+/// Preserve the lexical name at a proven call site. A captured slot,
+/// reassignment, receiver-dependent function or other extension still
+/// fails in the scalar translator.
+#[cfg(feature = "llvm")]
+pub(crate) fn numeric_body<'a>(
+    chunk: &'a Chunk, arity: usize, math: bool,
+    state: &std::collections::BTreeMap<String, (u32, bool)>,
+    compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler,
+) -> Result<lumen_vm::bytecode::jit::llvm::NumericBody<'a, JsLang>, String> {
+    use super::Op;
+    use lumen_vm::bytecode::{jit::llvm::{NumericBody, NumericOp, NumericTarget}, Op as VmOp};
+    use translate::ext;
+    if !plain_parameters(chunk) || chunk.uses_this() {
+        return Err("numeric JS functions require plain parameters and no receiver".into());
+    }
+    let p = &closure(chunk).ok_or("missing numeric JS closure")?.proto;
+    let mut body = NumericBody::new(p, 0..arity);
+    for (pc, i) in p.insns() {
+        let a = i.a();
+        match i.opcode() {
+            ext::LOAD_NAME_CALL | ext::LOAD_NAME => {
+                let (index, dst) = match chunk.ops.get(i.aux as usize) {
+                    Some(Op::LoadNameForCall(n, _)) => (*n, a + 1),
+                    Some(Op::LoadName(n, _)) => (*n, a),
+                    _ => return Err(format!("unresolved captured JS binding at pc {pc}")),
+                };
+                let name = chunk.names[index as usize].to_string();
+                if let Some(&(slot, _)) = state.get(&name) {
+                    if dst != a {
+                        return Err(format!("{name} is numeric, not callable"));
+                    }
+                    body.ops.insert(pc, NumericOp::Read { slot });
+                    continue;
+                }
+                let target = if let Some(native) = compiler.native_binding(&name) {
+                    native
+                } else if math && name == "Math" {
+                    NumericTarget::Namespace(name)
+                } else {
+                    NumericTarget::Function(name)
+                };
+                body.bind(pc, dst, target);
+            }
+            ext::STORE_NAME => {
+                let Some(Op::StoreNameCached(index, _)) = chunk.ops.get(i.aux as usize) else {
+                    return Err(format!("unresolved JS store at pc {pc}"));
+                };
+                let name: &str = &chunk.names[*index as usize];
+                let Some(&(slot, true)) = state.get(name) else {
+                    return Err(format!("write to undeclared or immutable JS binding {name}"));
+                };
+                body.ops.insert(pc, NumericOp::Write { slot });
+            }
+            ext::OP => {
+                match chunk.ops.get(i.aux as usize) {
+                    Some(Op::TailCall(n, true) | Op::CallWithThis(n)) => {
+                        body.ops.insert(pc, NumericOp::Call {
+                            callee: a + 1, first: a + 2, count: *n as usize,
+                        });
+                    }
+                    Some(Op::LoadCallee) => body.bind(pc, a, NumericTarget::Function(p.name.to_string())),
+                    Some(Op::Plus) if i.b() == 1 && i.c() == 1 => {
+                        body.ops.insert(pc, NumericOp::RequireNumber);
+                    }
+                    _ => {}
+                }
+            }
+            _ if math && i.op() == Some(VmOp::GetField) => {
+                let Some(name) = p.consts.get(i.k()).and_then(|v| standalone_field(chunk, v)) else {
+                    continue;
+                };
+                #[cfg(feature = "aot-builtins")]
+                let target = match crate::builtins::math::closed_name(name) {
+                    Some(binding) => compiler.math_target(binding)?,
+                    None => continue,
+                };
+                #[cfg(not(feature = "aot-builtins"))]
+                let target = match name {
+                    "abs" => NumericTarget::Absolute,
+                    _ => continue,
+                };
+                body.ops.insert(pc, NumericOp::Member {
+                    base: i.b(), namespace: "Math".into(), target, method: false,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(body)
 }
 
 /// Only direct parameter bindings can feed the VM's numeric evaluator.
@@ -216,7 +536,7 @@ pub(super) fn numeric_leaf(
 
 /// Slot i holds argument i. Treat type information as a prediction and let
 /// the VM check it before unboxing. JavaScript callers can pass any value.
-#[cfg(feature = "typed")]
+#[cfg(all(feature = "typed", feature = "llvm"))]
 pub(crate) fn guard_params(chunk: &Chunk, facts: &crate::typescript::FnTypes) {
     use crate::typescript::{tag, TKind};
     let masks: Vec<u64> = facts.params.iter().take(chunk.n_params).map(|p| match p {
@@ -557,8 +877,11 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
 }
 
 fn plain_parameters(chunk: &Chunk) -> bool {
-    chunk.activation_layout.is_none()
-        && chunk.arguments_slot.is_none()
+    chunk.activation_layout.is_none() && fixed_parameters(chunk)
+}
+
+fn fixed_parameters(chunk: &Chunk) -> bool {
+    chunk.arguments_slot.is_none()
         && chunk.rest_slot.is_none()
         && chunk.virt_base.is_none()
         && chunk.var_force_resets.is_empty()
@@ -698,227 +1021,6 @@ fn leave_state(i: &mut Interp, b: u8, nt: Option<Value>) {
     i.depth -= 1;
 }
 
-/// Site-word flags of [`bind_site`] (the high half of word 2; the low half is the caller's
-/// site).
-const SITE_FAST: u64 = 1 << 32;
-const SITE_STRICT: u64 = 1 << 33;
-const SITE_ARROW: u64 = 1 << 34;
-/// An ordinary call (not a construct) of a callee whose entry builds nothing: its body may run
-/// in place of the call (`FrameLeaves::inline`).
-pub(super) const SITE_INLINE: u64 = 1 << 35;
-/// The site is a `new`: only there can a `[[Construct]]` be pending.
-const SITE_NEW: u64 = 1 << 36;
-/// The callee reads `this`.
-const SITE_THIS: u64 = 1 << 37;
-/// The callee's `arguments` / rest parameter is virtual (`Chunk::virt_base`).
-const SITE_VIRT: u64 = 1 << 38;
-/// Where a `SITE_FAST` word holds the callee's parameter and slot counts (each below
-/// `1 << SITE_COUNT_BITS`).
-const SITE_PARAMS_SHIFT: u32 = 40;
-const SITE_SLOTS_SHIFT: u32 = 52;
-const SITE_COUNT_BITS: u32 = 12;
-
-/// `Lang::jit_bind`: what [`enter_fast`] needs for calls of function `callee` from the `Call`
-/// at `pc` of `caller`: `[environment, function, site | flags, chunk]`. Without `SITE_FAST`
-/// (a class constructor, or a chunk whose entry builds an activation, `arguments`, a rest
-/// array or resets slots) the leaf declines every call.
-pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> [u64; 4] {
-    use crate::interpreter::frames::{NO_SITE, SITE_PC};
-    let Value::Obj(o) = callee else { return [0; 4] };
-    let fn_ptr = crate::value::Gc::as_ptr(o) as usize;
-    let b = o.borrow();
-    let crate::value::Callable::User(u) = &b.call else { return [0; 4] };
-    let Some(Some(chunk)) = u.func.code.get() else { return [0; 4] };
-    // A native-to-native first call can precede enter_direct. Establish
-    // the same binding facts before considering a frame-free self call.
-    if caller.data.fn_flags.get() == 0 && std::ptr::eq(caller.data.chunk(), &**chunk) {
-        caller.data.fn_flags.set(fn_flags_of(u, chunk));
-    }
-    let site = caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32);
-    let simple = chunk.activation_layout.is_none()
-        && (chunk.virt_base.is_some() || (chunk.arguments_slot.is_none() && chunk.rest_slot.is_none()))
-        && chunk.var_force_resets.is_empty()
-        && !i.class_info.contains_key(&fn_ptr)
-        && chunk.n_params < (1 << SITE_COUNT_BITS)
-        && chunk.n_slots < (1 << SITE_COUNT_BITS);
-    let mut w = site as u64;
-    if simple {
-        w |= SITE_FAST | (chunk.n_params as u64) << SITE_PARAMS_SHIFT | (chunk.n_slots as u64) << SITE_SLOTS_SHIFT;
-    }
-    let plain_call = caller.data.call_site(pc).is_some_and(|p| !matches!(caller.data.chunk().ops[p], super::Op::New(_)));
-    if !plain_call {
-        w |= SITE_NEW;
-    }
-    if chunk.uses_this() {
-        w |= SITE_THIS;
-    }
-    if chunk.virt_base.is_some() {
-        w |= SITE_VIRT;
-    }
-    if simple && plain_call && chunk.virt_base.is_none() {
-        w |= SITE_INLINE;
-    }
-    if u.func.is_strict {
-        w |= SITE_STRICT;
-    }
-    if u.func.is_arrow {
-        w |= SITE_ARROW;
-    }
-    [Rc::as_ptr(&u.env) as u64, fn_ptr as u64, w, Rc::as_ptr(chunk) as u64]
-}
-
-/// Move `words` ([`bind_site`]) on to another function of the same code.
-#[inline]
-pub(super) fn rebind_site(callee: &Value, words: &mut [u64; 4]) {
-    let Value::Obj(o) = callee else { return };
-    if let crate::value::Callable::User(u) = &o.borrow().call {
-        words[0] = Rc::as_ptr(&u.env) as u64;
-        words[1] = crate::value::Gc::as_ptr(o) as u64;
-    }
-}
-
-/// `FrameLeaves::enter`: [`enter_direct`] for an ordinary call of a function bound by
-/// [`bind_site`], when nothing unusual is due (a construct, the depth limit, a collector
-/// poll, a call trace); it declines otherwise, having changed nothing.
-///
-/// # Safety
-/// `lang` is the running interpreter, `words` a bound site's words, `regs` the callee
-/// frame's register 0 with the function value one register below and the receiver two.
-pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, regs: *mut u8, nargs: u32) -> u32 {
-    use crate::interpreter::frames::NO_SITE;
-    let i = &mut *(lang as *mut Interp);
-    let [envp, fn_ptr, w, chunkp] = *(words as *const [u64; 4]);
-    if w & SITE_FAST == 0 {
-        return 1;
-    }
-    let chunk = chunkp as *const Chunk;
-    let nargs = nargs as usize;
-    let count = (1usize << SITE_COUNT_BITS) - 1;
-    let (np, ns) = ((w >> SITE_PARAMS_SHIFT) as usize & count, (w >> SITE_SLOTS_SHIFT) as usize & count);
-    // Virtual `arguments` / rest: the count when every argument is in its slot.
-    if w & SITE_VIRT != 0 && nargs > np {
-        return 1;
-    }
-    let construct = w & SITE_NEW != 0 && i.vm_shared.construct_next;
-    #[cfg(feature = "profiler")]
-    if i.call_trace.is_some() {
-        return 1;
-    }
-    let tick = i.gc_tick.wrapping_add(1);
-    if i.depth + 1 >= i.depth_limit || tick & crate::interpreter::GC_CALL_POLL_MASK == 0 || i.terminating {
-        return 1;
-    }
-    i.gc_tick = tick;
-    i.depth += 1;
-    let (strict, arrow) = (w & SITE_STRICT != 0, w & SITE_ARROW != 0);
-    let regs = regs as *mut Value;
-    let saved_ctor;
-    let mut saved_nt = None;
-    if construct {
-        i.vm_shared.construct_next = false;
-        saved_ctor = i.constructing;
-        saved_nt = Some(std::mem::replace(&mut i.new_target, (*regs.sub(1)).clone()));
-        drop(std::mem::take(&mut i.pending_new_target));
-    } else {
-        saved_ctor = std::mem::replace(&mut i.constructing, false);
-        if !arrow && !matches!(i.new_target, Value::Undefined) {
-            saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
-        }
-    }
-    i.fn_frames.push(crate::interpreter::FnFrame {
-        fn_ptr: fn_ptr as usize,
-        coro: i.cur_coro,
-        caller_site: w as u32,
-        strict,
-        construct,
-        extra: None,
-    });
-    i.cur_site = NO_SITE;
-    let this_in = std::mem::take(&mut *regs.sub(2));
-    let this_val = if w & SITE_THIS == 0 {
-        discard(this_in);
-        Value::Undefined
-    } else if strict || construct || matches!(this_in, Value::Obj(_)) {
-        this_in
-    } else {
-        i.bind_compiled_this_flags(false, &*chunk, this_in, false)
-    };
-    let bits = F_DIRECT
-        | bit(construct, F_CONSTRUCT)
-        | bit(saved_ctor, F_CTOR)
-        | bit(i.strict, F_STRICT)
-        | bit(i.tco_ok, F_TCO)
-        | bit(i.in_field_init_code, F_FIELD_INIT)
-        | bit(i.in_async_gen_body, F_AGB);
-    i.strict = strict;
-    i.tco_ok = strict && !construct;
-    if !arrow {
-        i.in_field_init_code = false;
-        i.in_async_gen_body = false;
-    }
-    for k in np.min(nargs)..nargs.max(ns) {
-        put(regs.add(k), Value::Undefined);
-    }
-    if w & SITE_VIRT != 0 {
-        let chunk = &*chunk;
-        let base = chunk.virt_base.expect("a virtual site");
-        let s = chunk.arguments_slot.or(chunk.rest_slot).expect("virtual object slot");
-        put(regs.add(s as usize), Value::Num(nargs.saturating_sub(base as usize) as f64));
-    }
-    put(regs.add(ns), this_val);
-    // SAFETY: the function in the callee slot owns the environment for the whole call; the
-    // frame borrows it (no `F_OWNED`).
-    let env = std::mem::ManuallyDrop::new(Env::from_raw(envp as *const std::cell::RefCell<crate::interpreter::Scope>));
-    i.vm_shared.push_frame(Frame { chunk, env, bits, saved_nt });
-    0
-}
-
-/// Write `v` over register `p`, running the old value's drop glue only when it holds a count
-/// (the glue dispatches on the tag through an indirect jump; registers mostly hold trivial
-/// values here).
-#[inline(always)]
-unsafe fn put(p: *mut Value, v: Value) {
-    if !matches!(*p, Value::Undefined | Value::Empty | Value::Null | Value::Bool(_) | Value::Num(_)) {
-        std::ptr::drop_in_place(p);
-    }
-    std::ptr::write(p, v);
-}
-
-/// `FrameLeaves::leave`: [`leave_direct`] for a returning frame (a construct only when its
-/// result is in a register).
-///
-/// # Safety
-/// `lang` is the running interpreter, whose innermost shared-loop frame returns; `regs` is
-/// that frame's register 0 and `ret` its result register or null.
-pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8, regs: *mut u8, ret: *mut u8) -> u32 {
-    let i = &mut *(lang as *mut Interp);
-    #[cfg(feature = "profiler")]
-    if i.call_trace.is_some() {
-        return 1;
-    }
-    let (construct, chunk) = match i.vm_shared.frames.last() {
-        Some(f) if f.bits & F_DIRECT == 0 => return 0,
-        Some(f) => (f.bits & F_CONSTRUCT != 0, f.chunk),
-        None => return 1,
-    };
-    if construct {
-        if ret.is_null() {
-            return 1;
-        }
-        let (regs, ret) = (regs as *mut Value, ret as *mut Value);
-        let inst = &*regs.add((*chunk).n_slots);
-        if let (Value::Obj(ctor), Value::Obj(o)) = (&*regs.sub(1), inst) {
-            i.observe_construct_capacity(ctor, o);
-        }
-        if !matches!(*ret, Value::Obj(_)) {
-            *ret = inst.clone();
-        }
-    }
-    let (bits, _, nt) = i.vm_shared.pop_direct().expect("a direct frame");
-    leave_state(i, bits, nt);
-    0
-}
-
 /// `ext::NEW_PREP` on a direct construct: the instance (`OrdinaryCreateFromConstructor` with
 /// `new.target` the callee), when `callee` is entered directly as a constructor.
 pub(crate) fn direct_instance(i: &mut Interp, callee: &Value) -> Result<Option<crate::value::Gc>, Abrupt> {
@@ -934,6 +1036,7 @@ pub(crate) fn direct_instance(i: &mut Interp, callee: &Value) -> Result<Option<c
 
 /// [`direct_instance`] when the constructor's `prototype` is an own data property (nothing
 /// runs and nothing throws).
+#[cfg(feature = "jit")]
 pub(super) fn direct_instance_plain(i: &mut Interp, callee: &Value) -> Option<crate::value::Gc> {
     let Value::Obj(o) = callee else { return None };
     if direct_closure(o).is_none() || !super::is_inline_ctor(i, callee) {

@@ -1447,6 +1447,8 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "image")]
+    #[cfg(feature = "bundled-fonts")]
     #[test]
     fn specification_number_user_editing_paints_partial_text_and_content_size_without_attribute_changes(
     ) {

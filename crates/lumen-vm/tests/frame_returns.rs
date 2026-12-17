@@ -1,10 +1,16 @@
-//! Interpreter frame window and return placement.
-mod support;
+//! Interpreter and native frame windows and return placement.
+mod toy {
+    #![allow(dead_code)]
+    const TOY_INT: bool = false;
+    #[cfg(feature = "jit")]
+    const TOY_FACTS: bool = true;
+    include!("support/toy_lang.rs");
+}
 
 use std::rc::Rc;
 
 use lumen_vm::bytecode::*;
-use support::toy::*;
+use toy::*;
 
 #[test]
 fn compacted_windows_preserve_arguments_results_and_debug_locations() {
@@ -119,4 +125,76 @@ fn nested_returns_release_every_owned_slot_once() {
         assert_eq!(th.top(), 0);
         assert!((0..42).all(|i| matches!(th.slot(i), Value::Nil)));
     }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn scalar_slots_inherit_and_release_counted_values_from_a_wider_window() {
+    // All three scratch slots hold references before the callee starts.
+    // R0 is overwritten, R1 is only cleared on return and R65 is in
+    // the next release mask. None is live in the callee.
+    let mut callee = Builder::<Toy>::new("scalar", 0, false);
+    callee.reserve(66);
+    callee.load_int(0, 17).unwrap();
+    callee.abc(Op::Return, 0, 2, 0);
+    let scalar = build(callee);
+    let mut caller = Builder::<Toy>::new("overlap", 2, false);
+    caller.reserve(69);
+    caller.abc(Op::Move, 2, 0, 0);
+    for reg in [3, 4, 68] {
+        caller.abc(Op::Move, reg, 1, 0);
+    }
+    caller.abc(Op::Call, 2, 1, 2);
+    caller.abc(Op::Return, 2, 2, 0);
+    let overlap = build(caller);
+    let mut toy = Toy { jit: ToyJit(jit::JitMode::Eager), ..Toy::default() };
+    let mut th = Thread::new();
+    let owner = Rc::new("held".to_owned());
+    for _ in 0..4 {
+        let v = call1(&mut toy, &mut th, func(overlap.clone()),
+            &[func(scalar.clone()), Value::Str(owner.clone())]).unwrap();
+        assert_eq!(v, num(17.0));
+        assert_eq!(Rc::strong_count(&owner), 1);
+    }
+    assert!(overlap.jit.has_code() && scalar.jit.has_code());
+}
+
+#[test]
+fn an_entry_poll_keeps_the_entire_wider_tail_argument_window_live() {
+    fn reenter(toy: &mut Toy, th: &mut Thread<Toy>) -> Result<(), Value> {
+        fn consume(_: &mut Toy, _: &mut Thread<Toy>, _: NativeCall) -> Result<NativeRet, Value> {
+            Ok(NativeRet::Return(0))
+        }
+        let args = vec![Value::Bool(false); 12];
+        call1(toy, th, Value::Native(consume), &args).map(|_| ())
+    }
+    fn arm(toy: &mut Toy, th: &mut Thread<Toy>, _: NativeCall) -> Result<NativeRet, Value> {
+        toy.on_poll = Some(reenter);
+        th.request_attention(debug::attn::POLL);
+        Ok(NativeRet::Return(0))
+    }
+
+    let mut callee = Builder::<Toy>::new("last", 8, false);
+    callee.reserve(8);
+    callee.abc(Op::Return, 7, 2, 0);
+    let mut b = Builder::<Toy>::new("forward", 0, false);
+    b.reserve(10);
+    let k = b.konst(Value::Native(arm));
+    b.load_k(0, k);
+    b.abc(Op::Call, 0, 1, 1);
+    let target = b.konst(func(build(callee)));
+    b.load_k(1, target);
+    let held = Rc::new("eighth".to_owned());
+    let arg = b.konst(Value::Str(held.clone()));
+    for i in 2..10 { b.load_k(i, arg); }
+    b.abc(Op::TailCall, 1, 9, 0);
+
+    let mut toy = Toy::default();
+    let mut th = Thread::new();
+    let last = call1(&mut toy, &mut th, func(build(b)), &[]).unwrap();
+    assert!(matches!(last, Value::Str(ref s) if Rc::ptr_eq(s, &held)));
+    assert_eq!(toy.safepoints, 1);
+    assert_eq!(th.top(), 0);
+    drop(last);
+    assert_eq!(Rc::strong_count(&held), 1);
 }

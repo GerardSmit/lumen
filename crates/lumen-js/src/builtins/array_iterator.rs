@@ -207,7 +207,7 @@ thread_local! {
     static LATE_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::{Completion, Engine, bytecode::Tier};
 

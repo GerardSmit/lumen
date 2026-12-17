@@ -1,11 +1,25 @@
 //! Boxed operation semantics shared by bytecode execution paths.
+#[cfg(feature = "compiler")]
 use crate::interpreter::{Abrupt, Interp};
+#[cfg(feature = "compiler")]
 use crate::value::Value;
+
+pub(crate) const DYNAMIC_CODE: &str = "dynamic code is unavailable in native execution";
+pub(crate) const SNAPSHOTS: &str = "source snapshots are unavailable in the Aot profile";
+pub(crate) const BYTECODE: &str = "bytecode loading is unavailable in native execution";
+
+pub(crate) fn require_compiler(message: &'static str) -> Result<(), crate::ParseError> {
+    if dynamic_code_disabled() {
+        return Err(crate::ParseError::unavailable(message));
+    }
+    Ok(())
+}
 
 pub(crate) fn dynamic_code_disabled() -> bool {
     !cfg!(feature = "compiler")
 }
 
+#[cfg(feature = "compiler")]
 #[inline]
 pub(crate) fn unary(i: &mut Interp, operator: &str, value: Value) -> Result<Value, Abrupt> {
     match (operator, value) {
@@ -18,6 +32,7 @@ pub(crate) fn unary(i: &mut Interp, operator: &str, value: Value) -> Result<Valu
     }
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn delete_property(
     i: &mut Interp,
     base: Value,
@@ -33,6 +48,7 @@ pub(crate) fn delete_property(
     i.delete_prop_with(base, key, strict)
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn delete_element(
     i: &mut Interp,
     base: Value,
@@ -43,6 +59,7 @@ pub(crate) fn delete_element(
     delete_property(i, base, &key, strict)
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn destructure_guard(i: &mut Interp, value: &Value) -> Result<(), Abrupt> {
     if matches!(value, Value::Undefined | Value::Null) {
         return Err(i.throw("TypeError", "cannot destructure null or undefined"));

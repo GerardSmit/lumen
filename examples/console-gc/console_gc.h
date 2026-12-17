@@ -29,6 +29,9 @@ lumen_scene *lumen_scene_open(size_t max_actors, size_t max_chunks);
    The scene reserves one size class rounded up to a power of two fields.
    The slab limit can prevent reaching max_actors. */
 lumen_scene *lumen_scene_open_fields(size_t max_actors, size_t max_chunks, size_t fields);
+/* Reserve 1..512 zeroed bytes of numeric component storage per actor.
+   The allocation is eight-byte aligned. No VM offsets are exposed. */
+lumen_scene *lumen_scene_open_bytes(size_t max_actors, size_t max_chunks, size_t bytes);
 size_t lumen_scene_count(const lumen_scene *scene);
 /* 1 = complete, 0 = more work, -1 = workspace error. */
 int32_t lumen_scene_step(lumen_scene *scene, size_t work);
@@ -46,6 +49,10 @@ lumen_actor *lumen_actor_next(const lumen_actor *actor);
    never store an address or handle in them. NULL on a different scene,
    NULL actor, bare actor or a mismatched field count. */
 double *lumen_actor_fields(const lumen_scene *scene, lumen_actor *actor, size_t expected_fields);
+/* Borrow exactly the reserved byte count for a plain numeric value.
+   Keep the actor rooted throughout the call and borrow again after a poll.
+   Do not store pointers or managed links here. Mismatches return NULL. */
+void *lumen_actor_storage(const lumen_scene *scene, lumen_actor *actor, size_t expected_bytes);
 /* Retain for an additional native owner. Release exactly once per owner.
    Both operations accept NULL. Other calls borrow their actor arguments. */
 void lumen_actor_retain(const lumen_actor *actor);

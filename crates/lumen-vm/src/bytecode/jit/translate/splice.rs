@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use lumen_codegen::{Block, Value as V, Variable};
 
-use super::{assumed, declare_vars, Tr, PTR, VS};
+use super::{assumed, declare_vars, facts::Facts, Tr, PTR, VS};
 use crate::bytecode::jit::analyze::{Analysis, Kind};
 use crate::bytecode::{Lang, Proto};
 
@@ -53,6 +53,14 @@ struct Unit<'a, L: Lang> {
     vars: Vec<[Option<Variable>; 3]>,
     cur: usize,
     kv: Vec<Kind>,
+    // The slot and control-flow facts are local to the current prototype.
+    // In particular, a caller's scalar register can name a callee argument.
+    plain: Vec<bool>,
+    facts: Facts,
+    incoming: Vec<Option<Box<Facts>>>,
+    back: Vec<bool>,
+    keep_tags: bool,
+    fixed: Vec<(usize, crate::bytecode::jit::FixedSlot)>,
     blocks: Vec<Option<Block>>,
     tails: Vec<(Vec<(u8, Kind)>, Block)>,
     status_tails: Vec<(Vec<(u8, Kind)>, Block)>,
@@ -81,8 +89,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         {
             return None;
         }
-        let h = q.jit.hints::<L::Value>(&[], None, self.call_epoch);
-        let (an, widen, ints, nums) = assumed::<L>(&q, &self.spec, &h).ok()?;
+        let h = q.jit.hints::<L::Value>(&[], None, self.call_epoch, q.native_requested());
+        let (an, widen, ints, nums) = assumed::<L>(&q, &self.spec, &h, None).ok()?;
         if !an.headers.is_empty() {
             return None;
         }
@@ -108,6 +116,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let blocks = vec![None; an.insns.len()];
         let mut unit = Unit {
             p,
+            plain: Vec::new(), // No language-specific proof for the spliced body.
+            facts: Facts::new(n),
+            incoming: vec![None; an.insns.len()],
+            back: Self::back_targets(p, &an),
+            keep_tags: false,
+            fixed: Vec::new(),
             an,
             widen,
             ints,
@@ -161,6 +175,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         swap(&mut self.vars, &mut u.vars);
         swap(&mut self.cur, &mut u.cur);
         swap(&mut self.kv, &mut u.kv);
+        swap(&mut self.plain, &mut u.plain);
+        swap(&mut self.facts, &mut u.facts);
+        swap(&mut self.incoming, &mut u.incoming);
+        swap(&mut self.back, &mut u.back);
+        swap(&mut self.keep_tags, &mut u.keep_tags);
+        swap(&mut self.fixed, &mut u.fixed);
         swap(&mut self.blocks, &mut u.blocks);
         swap(&mut self.tails, &mut u.tails);
         swap(&mut self.status_tails, &mut u.status_tails);

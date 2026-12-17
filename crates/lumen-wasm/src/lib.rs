@@ -13,11 +13,13 @@ fn js_clock_ms() -> f64 {
 }
 
 /// Module counts and the most recent instantiation error, across all languages.
+#[cfg(feature = "jit")]
 #[wasm_bindgen(js_name = jitStats)]
 pub fn jit_stats() -> JsValue {
     lumen_vm::wasm_host::stats()
 }
 
+#[cfg(feature = "jit")]
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = console, js_name = log)]
@@ -25,19 +27,22 @@ extern "C" {
 }
 
 /// Log the shared VM's JIT decisions (compiles, failures, retirements) to `console.log`.
+#[cfg(feature = "jit")]
 #[wasm_bindgen(js_name = enableVmJitLog)]
 pub fn enable_vm_jit_log() {
     lumen_vm::bytecode::jit::set_log_sink(console_log);
 }
 
-/// Process-wide set-up every session needs: the wall clock and the JIT host.
+/// Install the wall clock and, when selected, the JIT host.
 fn init() {
     lumen_js::set_host_clock(js_clock_ms);
+    #[cfg(feature = "jit")]
     lumen_vm::wasm_host::install();
 }
 
 /// The shared VM's JIT mode (every language on lumen-vm: JS, Luau, Python, GDScript):
 /// "off", "on" (hot code), "leaf-loops", "traces", "eager", or "default".
+#[cfg(feature = "jit")]
 #[wasm_bindgen(js_name = setVmJit)]
 pub fn set_vm_jit(mode: &str) {
     use lumen_vm::bytecode::jit::JitMode;
@@ -236,12 +241,6 @@ impl Session {
         Session { engine }
     }
 
-    /// Turn this realm's JS JIT tiers off (alse) or back to the default (`true`).
-    #[wasm_bindgen(js_name = setJit)]
-    pub fn set_jit(&mut self, on: bool) {
-        self.engine.set_jit_mode(if on { lumen_js::JitMode::Hot } else { lumen_js::JitMode::Disabled });
-    }
-
     /// Evaluate `src` as a script. Returns `{ ok, value?, error?, console: string[] }`:
     /// `value` is the last statement's value rendered to a string, `error` the thrown error or
     /// syntax error, and `console` everything written via `console.*` / `print` during the run.
@@ -285,5 +284,16 @@ impl Session {
 impl Default for Session {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(feature = "jit")]
+#[wasm_bindgen]
+impl Session {
+    /// Enable or disable native compilation for this realm.
+    #[wasm_bindgen(js_name = setJit)]
+    pub fn set_jit(&mut self, on: bool) {
+        use lumen_js::JitMode;
+        self.engine.set_jit_mode(if on { JitMode::Hot } else { JitMode::Disabled });
     }
 }

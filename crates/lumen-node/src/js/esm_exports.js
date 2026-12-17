@@ -71,4 +71,7 @@ const PROCESS_EXPORTS = [
   "allowedNodeEnvironmentFlags", "setSourceMapsEnabled",
 ];
 __ESM_EXPORTS.process = PROCESS_EXPORTS.join(" ");
+for (const name of Object.keys(__ESM_EXPORTS)) {
+  if (!__builtins.has(name)) delete __ESM_EXPORTS[name];
+}
 __internals.set("esmExportLists", __ESM_EXPORTS);

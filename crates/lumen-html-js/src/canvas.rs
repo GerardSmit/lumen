@@ -1,26 +1,26 @@
 //! Canvas DOM bindings backed by lumen-html-image's shared raster surface.
 use super::*;
 use lumen_js::embed::{Deferred, JsFunction, TaKind};
-use lumen_html::paint::{FontSpec, FontStyle, Rgba, TextShaper};
+use lumen_html::paint::Rgba;
 use lumen_html_image::{
     canvas::{
         CanvasGradient, CanvasGradientKind, CanvasPattern, CanvasPatternRepetition, CanvasSource,
         CanvasSurface, ParsedSvgPath, CanvasPublication, OffscreenCanvasTransfer, SmoothingQuality,
-        SourceGeometry, TextSource,
+        SourceGeometry,
     },
     Rgba8Image,
 };
-use lumen_html_text::{
+#[cfg(feature = "text")]
+use lumen_html::paint::{
     CanvasFontKerning, CanvasFontVariantCaps, CanvasTextOptions, CanvasTextRendering,
-    FontProvider, FontSet, RegisteredFont,
+    FontSpec, RasterFont as FontProvider, TextShaper,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    ops::Deref,
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 use tiny_skia::{BlendMode, FillRule, LineCap, LineJoin, Path, PathBuilder, Rect, Transform};
 
@@ -28,6 +28,7 @@ use tiny_skia::{BlendMode, FillRule, LineCap, LineJoin, Path, PathBuilder, Rect,
 mod canvas_extended;
 #[path = "canvas_path.rs"]
 mod canvas_path;
+#[cfg(feature = "text")]
 #[path = "canvas_text_metrics.rs"]
 mod canvas_text_metrics;
 
@@ -38,133 +39,9 @@ const WEBIDL_UINT32_MODULUS: f64 = 4_294_967_296.0;
 const WEBIDL_UINT64_LIMIT: f64 = 18_446_744_073_709_551_616.0;
 const OFFSCREEN_CANVAS_OWNER_SLOT: &str = "#lumen_offscreen_canvas_owner\u{1}canvas";
 static NEXT_GRADIENT_ID: AtomicU64 = AtomicU64::new(1);
-static CANVAS_FONTS: OnceLock<FontSet> = OnceLock::new();
+pub(crate) use super::font_source::*;
 
-pub(crate) enum CanvasFontSource {
-    Static(&'static FontSet),
-    Realm(Rc<FontSet>, Option<font_loading::WeakFontRealm>,RefCell<Rc<FontSet>>,RenderFontFallback),
-}
-
-impl Deref for CanvasFontSource {
-    type Target = FontSet;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Static(fonts) => fonts,
-            Self::Realm(fonts, _,_,_) => fonts,
-        }
-    }
-}
-
-pub(crate) enum RenderFontFallback {
-    Static(&'static FontSet),
-    Owned(Arc<FontSet>),
-}
-impl Deref for RenderFontFallback {
-    type Target=FontSet;
-    fn deref(&self)->&FontSet {match self {Self::Static(fonts)=>fonts,Self::Owned(fonts)=>fonts}}
-}
-
-impl CanvasFontSource {
-    fn realm(fonts:Rc<FontSet>,owner:font_loading::WeakFontRealm,fallback:RenderFontFallback)->Self {
-        owner.attach_display_owner();
-        Self::Realm(fonts.clone(),Some(owner),RefCell::new(fonts),fallback)
-    }
-
-    fn refresh_fonts(&self)->Result<(), &'static str> {
-        if let Self::Realm(_,Some(owner),current,fallback)=self {
-            if let Some(fonts)=owner.refresh_render_font_set(fallback)? {
-                if !Rc::ptr_eq(&fonts,&current.borrow()) {*current.borrow_mut()=fonts;}
-            }
-        }
-        Ok(())
-    }
-    /// The font set a draw issued now uses, for operations that draw later.
-    fn text_source(&self)->TextSource {
-        let _=self.refresh_fonts();
-        match self {
-            Self::Static(fonts)=>TextSource::Static(*fonts),
-            Self::Realm(_,_,current,_)=>TextSource::Shared(current.borrow().clone()),
-        }
-    }
-    fn visit_fonts<R>(&self,visit:impl FnOnce(&FontSet)->R)->R {
-        match self {Self::Static(fonts)=>visit(fonts),Self::Realm(_,_,current,_)=>visit(&current.borrow())}
-    }
-    fn with_fonts<R>(&self,visit:impl FnOnce(&FontSet)->R)->R {
-        let _=self.refresh_fonts();self.visit_fonts(visit)
-    }
-    fn with_fonts_checked<R>(&self,visit:impl FnOnce(&FontSet)->R)->Result<R,&'static str> {
-        self.refresh_fonts()?;Ok(self.visit_fonts(visit))
-    }
-
-    fn request_metric_font(&self,spec:&FontSpec) {
-        if let Self::Realm(_,Some(owner),_,_)=self {owner.request_metric_font(spec);}
-    }
-
-    fn queue_demand_task(&self,ctx:&mut Ctx)->OpResult<()> {
-        if let Self::Realm(_,Some(owner),_,_)=self {owner.queue_demand_task(ctx)?;}
-        Ok(())
-    }
-
-    fn request_rendered_font(&self,text:&str,size:f32,spec:&FontSpec)->Result<(), &'static str> {
-        if size.is_finite() && size>0.0 {
-            if let Self::Realm(_,Some(owner),_,_)=self {owner.request_rendered_font(spec,text)?;}
-        }
-        Ok(())
-    }
-
-}
-
-impl TextShaper for CanvasFontSource {
-    fn glyph_cell_bounds(&self,face:u64,id:u16,size:f32)->Option<lumen_html::paint::Rect> {self.with_fonts(|fonts|fonts.glyph_cell_bounds(face,id,size))}
-    fn first_available_font_metric(&self, spec: &FontSpec, metric: lumen_html::paint::FontMetric) -> Option<Option<f32>> {
-        self.request_metric_font(spec);
-        self.with_fonts(|fonts| fonts.first_available_font_metric(spec, metric))
-    }
-    fn generation(&self)->u64 {self.with_fonts(|fonts|fonts.generation())}
-    fn glyph_ink_bounds(&self,glyph:&lumen_html::paint::Glyph,size:f32)->Option<lumen_html::paint::Rect> {self.with_fonts(|fonts|fonts.glyph_ink_bounds(glyph,size))}
-    fn shape(&self,text:&str,size:f32)->Result<lumen_html::paint::ShapedRun,()> {self.request_rendered_font(text,size,&FontSpec::default()).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape(text,size)).map_err(|_|())?}
-    fn shape_directional(&self,text:&str,size:f32,rtl:bool)->Result<lumen_html::paint::ShapedRun,()> {self.request_rendered_font(text,size,&FontSpec::default()).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_directional(text,size,rtl)).map_err(|_|())?}
-    fn shape_styled(&self,text:&str,size:f32,rtl:bool,spec:&FontSpec)->Result<lumen_html::paint::ShapedRun,()> {self.request_rendered_font(text,size,spec).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_styled(text,size,rtl,spec)).map_err(|_|())?}
-    fn shape_resolved(&self,text:&str,size:f32,rtl:bool,spec:&FontSpec)->Result<lumen_html::paint::ShapedRun,()> {self.request_rendered_font(text,size,spec).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_resolved(text,size,rtl,spec)).map_err(|_|())?}
-    fn shape_styled_with_cluster_advances(&self,text:&str,size:f32,rtl:bool,spec:&FontSpec)->Result<Option<lumen_html::paint::ShapedRunWithClusterAdvances>,()> {self.request_rendered_font(text,size,spec).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_styled_with_cluster_advances(text,size,rtl,spec)).map_err(|_|())?}
-    fn shape_resolved_with_cluster_advances(&self,text:&str,size:f32,rtl:bool,spec:&FontSpec)->Result<Option<lumen_html::paint::ShapedRunWithClusterAdvances>,()> {self.request_rendered_font(text,size,spec).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_resolved_with_cluster_advances(text,size,rtl,spec)).map_err(|_|())?}
-    fn shape_styled_context(&self,text:&str,size:f32,rtl:bool,spec:&FontSpec,language:Option<&str>)->Result<lumen_html::paint::ShapedRun,()> {self.request_rendered_font(text,size,spec).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_styled_context(text,size,rtl,spec,language)).map_err(|_|())?}
-    fn shape_resolved_context(&self,text:&str,size:f32,rtl:bool,spec:&FontSpec,language:Option<&str>)->Result<lumen_html::paint::ShapedRun,()> {self.request_rendered_font(text,size,spec).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_resolved_context(text,size,rtl,spec,language)).map_err(|_|())?}
-    fn shape_resolved_context_with_cluster_advances(&self,text:&str,size:f32,rtl:bool,spec:&FontSpec,language:Option<&str>)->Result<Option<lumen_html::paint::ShapedRunWithClusterAdvances>,()> {self.request_rendered_font(text,size,spec).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_resolved_context_with_cluster_advances(text,size,rtl,spec,language)).map_err(|_|())?}
-    fn shape_resolved_segment_with_cluster_advances(&self,text:&str,source:std::ops::Range<usize>,size:f32,rtl:bool,spec:&FontSpec,language:Option<&str>)->Result<Option<lumen_html::paint::ShapedRunWithClusterAdvances>,()> {let piece=text.get(source.clone()).ok_or(())?;self.request_rendered_font(piece,size,spec).map_err(|_|())?;self.with_fonts_checked(|fonts|fonts.shape_resolved_segment_with_cluster_advances(text,source,size,rtl,spec,language)).map_err(|_|())?}
-    fn ascent(&self,size:f32)->f32 {self.with_fonts(|fonts|fonts.ascent(size))}
-    fn line_height(&self,size:f32)->f32 {self.with_fonts(|fonts|fonts.line_height(size))}
-    fn underline_metrics(&self,size:f32)->(f32,f32) {self.with_fonts(|fonts|fonts.underline_metrics(size))}
-    fn strike_metrics(&self,size:f32)->(f32,f32) {self.with_fonts(|fonts|fonts.strike_metrics(size))}
-    fn ascent_styled(&self,size:f32,spec:&FontSpec)->f32 {self.request_metric_font(spec);self.with_fonts(|fonts|fonts.ascent_styled(size,spec))}
-    fn line_height_styled(&self,size:f32,spec:&FontSpec)->f32 {self.request_metric_font(spec);self.with_fonts(|fonts|fonts.line_height_styled(size,spec))}
-    fn normal_line_height_styled(&self,size:f32,spec:&FontSpec)->f32 {self.request_metric_font(spec);self.with_fonts(|fonts|fonts.normal_line_height_styled(size,spec))}
-    fn underline_metrics_styled(&self,size:f32,spec:&FontSpec)->(f32,f32) {self.request_metric_font(spec);self.with_fonts(|fonts|fonts.underline_metrics_styled(size,spec))}
-    fn strike_metrics_styled(&self,size:f32,spec:&FontSpec)->(f32,f32) {self.request_metric_font(spec);self.with_fonts(|fonts|fonts.strike_metrics_styled(size,spec))}
-    fn primary_character_widths_styled(&self,size:f32,spec:&FontSpec)->Option<lumen_html::paint::PrimaryCharacterWidths> {self.request_metric_font(spec);self.with_fonts(|fonts|fonts.primary_character_widths_styled(size,spec))}
-    fn font_unit_metrics_styled(&self,size:f32,spec:&FontSpec,vertical:bool,upright_zero:bool)->lumen_html::paint::FontUnitMetrics {
-        self.request_metric_font(spec);
-        self.with_fonts(|fonts|fonts.font_unit_metrics_styled(size,spec,vertical,upright_zero))
-    }
-    fn font_relative_metrics_styled(&self,size:f32,spec:&FontSpec)->lumen_html::paint::FontRelativeMetrics {self.request_metric_font(spec);self.with_fonts(|fonts|fonts.font_relative_metrics_styled(size,spec))}
-}
-
-impl FontProvider for CanvasFontSource {
-    fn first_available_metric(&self,font:&FontSpec,metric:lumen_html::paint::FontMetric)->Option<f32> {
-        self.request_metric_font(font);self.with_fonts(|fonts|fonts.first_available_metric(font,metric))
-    }
-    fn registrations(&self)->Option<Vec<lumen_html_text::FontRegistration>> {self.with_fonts(|fonts|fonts.registrations())}
-    fn rasterize_glyph(&self,face:u64,id:u16,size:f32)->Result<lumen_html_text::GlyphCoverage, &'static str> {self.with_fonts_checked(|fonts|fonts.rasterize_glyph(face,id,size)).and_then(|result|result)}
-    fn outline_glyph(&self,face:u64,id:u16,size:f32)->Result<lumen_html_text::GlyphOutline, &'static str> {self.with_fonts_checked(|fonts|fonts.outline_glyph(face,id,size)).and_then(|result|result)}
-    fn face_key(&self,face:u64)->Result<u64, &'static str> {self.with_fonts_checked(|fonts|fonts.face_key(face)).and_then(|result|result)}
-    fn shape_cache_stats(&self)->lumen_html_text::ShapeCacheStats {self.with_fonts(|fonts|fonts.shape_cache_stats())}
-    fn shape_canvas_text(&self,text:&str,size:f32,rtl:bool,spec:&FontSpec,options:&CanvasTextOptions)->Result<lumen_html::paint::ShapedRun, &'static str> {
-        self.request_rendered_font(text,size,spec)?;
-        self.with_fonts_checked(|fonts|fonts.shape_canvas_text(text,size,rtl,spec,options)).and_then(|result|result)
-    }
-}
-
+#[cfg(feature = "text")]
 #[derive(Clone)]
 struct CanvasTextState {
     font: String,
@@ -183,9 +60,11 @@ struct CanvasTextState {
 }
 
 /// Text state is allocated on first write: most canvases never draw text, and the default is shared.
+#[cfg(feature = "text")]
 #[derive(Clone, Default)]
 struct LazyText(Option<Box<CanvasTextState>>);
 
+#[cfg(feature = "text")]
 impl core::ops::Deref for LazyText {
     type Target = CanvasTextState;
     fn deref(&self) -> &CanvasTextState {
@@ -199,12 +78,14 @@ impl core::ops::Deref for LazyText {
     }
 }
 
+#[cfg(feature = "text")]
 impl core::ops::DerefMut for LazyText {
     fn deref_mut(&mut self) -> &mut CanvasTextState {
         self.0.get_or_insert_with(Default::default)
     }
 }
 
+#[cfg(feature = "text")]
 impl CanvasTextState {
     fn shaping_options(&self) -> CanvasTextOptions {
         CanvasTextOptions {
@@ -217,6 +98,7 @@ impl CanvasTextState {
     }
 }
 
+#[cfg(feature = "text")]
 fn text_anchor(state: &CanvasTextState) -> f32 {
     match state.align.as_str() {
         "center" => 0.5,
@@ -228,6 +110,7 @@ fn text_anchor(state: &CanvasTextState) -> f32 {
     }
 }
 
+#[cfg(feature = "text")]
 fn text_baseline(state: &CanvasTextState, y: f32, ascent: f32, descent: f32) -> f32 {
     match state.baseline.as_str() {
         "top" | "hanging" => y + ascent,
@@ -237,6 +120,7 @@ fn text_baseline(state: &CanvasTextState, y: f32, ascent: f32, descent: f32) -> 
     }
 }
 
+#[cfg(feature = "text")]
 impl Default for CanvasTextState {
     fn default() -> Self {
         Self {
@@ -325,6 +209,7 @@ struct CanvasExtras {
     stroke_pattern_origin_clean: bool,
     saved_fill_styles: Vec<(Option<Value>, Option<Value>, bool)>,
     saved_stroke_styles: Vec<(Option<Value>, Option<Value>, bool)>,
+    #[cfg(feature = "text")]
     saved_text: Vec<LazyText>,
     fill_extended: Option<([u8; 4], [f32; 3])>,
     extended: canvas_extended::ExtendedPixels,
@@ -357,6 +242,7 @@ impl Default for CanvasExtras {
             stroke_pattern_origin_clean: true,
             saved_fill_styles: Vec::new(),
             saved_stroke_styles: Vec::new(),
+            #[cfg(feature = "text")]
             saved_text: Vec::new(),
         }
     }
@@ -381,6 +267,7 @@ pub struct CanvasData {
     context_wrapper: Option<WeakValue>,
     suppress_dimension_mutation: bool,
     origin_clean: bool,
+    #[cfg(feature = "text")]
     text: LazyText,
     extras: Option<Box<CanvasExtras>>,
 }
@@ -811,13 +698,22 @@ impl CanvasData {
         self.extras.as_deref().is_none_or(|extras| extras.stroke_pattern_origin_clean)
     }
 
+    fn filter_font_size(&self) -> f32 {
+        #[cfg(feature = "text")]
+        { self.text.size }
+        #[cfg(not(feature = "text"))]
+        { 10.0 } // The initial Canvas font size for em-based filter lengths.
+    }
+
     fn save_styles(&mut self) {
         let fill = self.fill_style_slots();
         let stroke = self.stroke_style_slots();
+        #[cfg(feature = "text")]
         let text = self.text.clone();
         let extras = self.extras_mut();
         extras.saved_fill_styles.push(fill);
         extras.saved_stroke_styles.push(stroke);
+        #[cfg(feature = "text")]
         extras.saved_text.push(text);
     }
 
@@ -827,6 +723,7 @@ impl CanvasData {
         };
         let fill = extras.saved_fill_styles.pop();
         let stroke = extras.saved_stroke_styles.pop();
+        #[cfg(feature = "text")]
         let text = extras.saved_text.pop();
         if let Some((gradient, pattern, clean)) = fill {
             self.set_fill_style_slots(gradient, pattern, clean);
@@ -834,6 +731,7 @@ impl CanvasData {
         if let Some((gradient, pattern, clean)) = stroke {
             self.set_stroke_style_slots(gradient, pattern, clean);
         }
+        #[cfg(feature = "text")]
         if let Some(text) = text {
             self.text = text;
         }
@@ -892,6 +790,7 @@ impl CanvasData {
             context_wrapper: None,
             suppress_dimension_mutation: false,
             origin_clean: true,
+            #[cfg(feature = "text")]
             text: LazyText::default(),
             extras: None,
         })
@@ -943,9 +842,11 @@ impl CanvasData {
         if let Some(extras) = self.extras.as_deref_mut() {
             extras.saved_fill_styles.clear();
             extras.saved_stroke_styles.clear();
+            #[cfg(feature = "text")]
             extras.saved_text.clear();
         }
-        self.text = LazyText::default();
+        #[cfg(feature = "text")]
+        { self.text = LazyText::default(); }
     }
 
     fn ensure_no_open_layers(&self) -> OpResult<()> {
@@ -3204,7 +3105,7 @@ macro_rules! impl_canvas_2d_methods {
             fn set_filter(&self, ctx: &mut Ctx, value: Value) -> OpResult<()> {
                 let text = ctx.coerce_string(&value).map_err(OpError::thrown)?;
                 let text: &str = text.as_ref();
-                let size = self.data.borrow().text.size;
+                let size = self.data.borrow().filter_font_size();
                 let current = current_canvas_color(&self.realm, self.node);
                 if let Some(parsed) = lumen_html::css::canvas_filter::parse_canvas_filter(text, current, size) {
                     let mut data = self.data.borrow_mut();
@@ -3473,10 +3374,12 @@ macro_rules! impl_canvas_2d_methods {
                 }
             }
 
+            #[cfg(feature = "text")]
             #[getter]
             fn font(&self) -> String {
                 self.data.borrow().text.font.clone()
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_font(&self, ctx: &mut Ctx, value: &str) -> OpResult<()> {
                 let (font_owner,font_node)=match (self.realm.as_ref(),self.node) {
@@ -3538,16 +3441,19 @@ macro_rules! impl_canvas_2d_methods {
                 }
                 Ok(())
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn font_stretch(&self) -> String {
                 stretch_value(self.data.borrow().text.spec.stretch)
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_font_stretch(&self, value: &str) {
                 if let Some(stretch) = parse_stretch(value) {
                     self.data.borrow_mut().text.spec.stretch = stretch;
                 }
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn font_kerning(&self) -> &'static str {
                 match self.data.borrow().text.font_kerning {
@@ -3556,6 +3462,7 @@ macro_rules! impl_canvas_2d_methods {
                     CanvasFontKerning::None => "none",
                 }
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_font_kerning(&self, value: &str) {
                 let value = match value {
@@ -3566,10 +3473,12 @@ macro_rules! impl_canvas_2d_methods {
                 };
                 self.data.borrow_mut().text.font_kerning = value;
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn font_variant_caps(&self) -> &'static str {
                 self.data.borrow().text.font_variant_caps.as_str()
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_font_variant_caps(&self, value: &str) {
                 let Some(value) = CanvasFontVariantCaps::parse(value) else { return; };
@@ -3577,6 +3486,7 @@ macro_rules! impl_canvas_2d_methods {
                 data.text.font_variant_caps = value;
                 data.text.spec.caps = value;
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn text_rendering(&self) -> &'static str {
                 match self.data.borrow().text.text_rendering {
@@ -3586,6 +3496,7 @@ macro_rules! impl_canvas_2d_methods {
                     CanvasTextRendering::GeometricPrecision => "geometricPrecision",
                 }
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_text_rendering(&self, value: &str) {
                 let value = match value {
@@ -3597,11 +3508,13 @@ macro_rules! impl_canvas_2d_methods {
                 };
                 self.data.borrow_mut().text.text_rendering = value;
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn letter_spacing(&self) -> String {
                 let data = self.data.borrow();
                 spacing_text(data.text.letter_spacing, &data.text.letter_spacing_text)
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_letter_spacing(&self, ctx: &mut Ctx, text_value: &str) -> OpResult<()> {
                 let text = self.data.borrow().text.clone();
@@ -3617,11 +3530,13 @@ macro_rules! impl_canvas_2d_methods {
                 fonts.queue_demand_task(ctx)?;
                 Ok(())
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn word_spacing(&self) -> String {
                 let data = self.data.borrow();
                 spacing_text(data.text.word_spacing, &data.text.word_spacing_text)
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_word_spacing(&self, ctx: &mut Ctx, text_value: &str) -> OpResult<()> {
                 let text = self.data.borrow().text.clone();
@@ -3637,20 +3552,24 @@ macro_rules! impl_canvas_2d_methods {
                 fonts.queue_demand_task(ctx)?;
                 Ok(())
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn text_align(&self) -> String {
                 self.data.borrow().text.align.clone()
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_text_align(&self, value: &str) {
                 if matches!(value, "start" | "end" | "left" | "right" | "center") {
                     self.data.borrow_mut().text.align = value.into();
                 }
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn text_baseline(&self) -> String {
                 self.data.borrow().text.baseline.clone()
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_text_baseline(&self, value: &str) {
                 if matches!(
@@ -3660,16 +3579,19 @@ macro_rules! impl_canvas_2d_methods {
                     self.data.borrow_mut().text.baseline = value.into();
                 }
             }
+            #[cfg(feature = "text")]
             #[getter]
             fn direction(&self) -> String {
                 self.data.borrow().text.direction.clone()
             }
+            #[cfg(feature = "text")]
             #[setter(coerce)]
             fn set_direction(&self, value: &str) {
                 if matches!(value, "inherit" | "ltr" | "rtl") {
                     self.data.borrow_mut().text.direction = value.into();
                 }
             }
+            #[cfg(feature = "text")]
             #[method(name = "measureText")]
             fn measure_text(&self, ctx: &mut Ctx, text: &str) -> OpResult<Value> {
                 let (font_size, spec, rtl, options) = {
@@ -3710,6 +3632,7 @@ macro_rules! impl_canvas_2d_methods {
                 let value = ctx.new_instance(DomTextMetrics { metrics, layout: Rc::new(layout) });
                 Ok(value)
             }
+            #[cfg(feature = "text")]
             #[method(name = "fillText")]
             fn fill_text(
                 &self,
@@ -3783,6 +3706,7 @@ macro_rules! impl_canvas_2d_methods {
                 fonts.queue_demand_task(ctx)?;
                 self.publish_data(&mut data)
             }
+            #[cfg(feature = "text")]
             #[method(name = "strokeText")]
             fn stroke_text(
                 &self,
@@ -4026,7 +3950,7 @@ macro_rules! impl_canvas_2d_methods {
                     if !matches!(value, Value::Undefined) {
                         let text = ctx.coerce_string(&value).map_err(OpError::thrown)?;
                         let text: &str = text.as_ref();
-                        let size = self.data.borrow().text.size;
+                        let size = self.data.borrow().filter_font_size();
                         let current = current_canvas_color(&self.realm, self.node);
                         layer_filter = lumen_html::css::canvas_filter::parse_canvas_filter(text, current, size)
                             .map(|parsed| parsed.operations)
@@ -5851,6 +5775,7 @@ impl_canvas_2d_helpers!(DomCanvasRenderingContext2D);
 impl_canvas_2d_helpers!(DomOffscreenCanvasRenderingContext2D);
 impl_canvas_2d_helpers!(DomPaintRenderingContext2D);
 
+#[cfg(feature = "text")]
 #[derive(Clone, Copy, Default)]
 struct CanvasTextMetricsData {
     width: f64,
@@ -5864,12 +5789,14 @@ struct CanvasTextMetricsData {
     em_descent: f64,
 }
 
+#[cfg(feature = "text")]
 #[lumen_bind::class(name = "TextMetrics", hint(js(webidl)))]
 struct DomTextMetrics {
     metrics: CanvasTextMetricsData,
     layout: Rc<canvas_text_metrics::TextLayout>,
 }
 
+#[cfg(feature = "text")]
 #[lumen_bind::methods]
 impl DomTextMetrics {
     fn new() -> OpResult<Self> {
@@ -5951,132 +5878,12 @@ impl DomTextMetrics {
     }
 }
 
+#[cfg(feature = "text")]
 fn text_index(value: f64) -> OpResult<u32> {
     if !value.is_finite() || value < 0.0 || value > f64::from(u32::MAX) {
         return Err(OpError::type_error("text index is out of range for unsigned long"));
     }
     Ok(value as u32)
-}
-
-fn canvas_node_font_source(ctx:&mut Ctx,realm:Option<&Rc<DomRealm>>,node:Option<NodeId>)->OpResult<CanvasFontSource> {
-    if let (Some(realm),Some(node))=(realm,node) {
-        let (owner,_)=realm.resolve_adopted_node(node);
-        canvas_font_source(ctx,Some(&owner))
-    } else {canvas_font_source(ctx,realm)}
-}
-
-fn canvas_font_source(ctx: &mut Ctx, realm: Option<&Rc<DomRealm>>) -> OpResult<CanvasFontSource> {
-    let Some(realm) = realm else {
-        if let Some(worker) = ctx.op_state().get::<Rc<font_loading::WorkerFontContext>>().cloned() {
-            let fonts = worker.canvas_font_set(canvas_fallback_fonts())
-                .map_err(|error| OpError::new("InvalidStateError", error))?;
-            return Ok(CanvasFontSource::realm(fonts,font_loading::WeakFontRealm::Worker(Rc::downgrade(&worker)),RenderFontFallback::Static(canvas_fallback_fonts())));
-        }
-        return Ok(CanvasFontSource::Static(canvas_fallback_fonts()));
-    };
-    realm_font_source(realm)
-}
-
-pub(crate) fn realm_font_source(realm: &Rc<DomRealm>) -> OpResult<CanvasFontSource> {
-    if !realm
-        .font_loading
-        .has_canvas_font_source()
-        .map_err(|error| OpError::new("InvalidStateError", error))?
-    {
-        let source=CanvasFontSource::Static(canvas_fallback_fonts());
-        realm.font_loading.canvas_font_source_initialized.set(true);
-        return Ok(source);
-    }
-    let key = {
-        let mut session = realm.session.borrow_mut();
-        let generation = session.font_face_generation().map_err(|error| {
-            OpError::new("InvalidStateError", format!("font stylesheet: {error:?}"))
-        })?;
-        (generation, session.media_environment())
-    };
-    if realm.font_loading.canvas_css_key.get() != Some(key) {
-        let css_faces = {
-            let mut session = realm.session.borrow_mut();
-            let environment = session.media_environment();
-            let mut faces = session.font_faces().map_err(|error| {
-                OpError::new("InvalidStateError", format!("font stylesheet: {error:?}"))
-            })?;
-            faces.retain(|face| face.applies(environment));
-            faces
-        };
-        realm.font_loading.replace_document_css_faces(&css_faces)?;
-        realm.font_loading.canvas_css_key.set(Some(key));
-    }
-    let document_base = realm.base_url();
-    let descriptor_query = {
-        let mut session = realm.session.borrow_mut();
-        let root = session.document().root();
-        session.query_container_context(root).map_err(|error| OpError::new("InvalidStateError", format!("font descriptor query context: {error:?}")))?
-    };
-    let installed=realm.font_loading.render_fallback.borrow().clone();
-    let fallback=match installed.as_deref() {
-        Some(fonts) => fonts,
-        None => canvas_fallback_fonts(),
-    };
-    let fonts = realm
-        .font_loading
-        .canvas_font_set_with_query(fallback, &document_base, descriptor_query)
-        .map_err(|error| OpError::new("InvalidStateError", error))?;
-    realm.font_loading.canvas_font_source_initialized.set(true);
-    Ok(CanvasFontSource::realm(fonts,font_loading::WeakFontRealm::Document(Rc::downgrade(realm)),
-        installed.map_or_else(||RenderFontFallback::Static(canvas_fallback_fonts()),RenderFontFallback::Owned)))
-}
-
-/// Host renderers may supply their existing platform registry and an already
-/// captured document view without re-entering the Session during shaping.
-pub(crate) fn render_font_source_from_snapshot(realm:&Rc<DomRealm>,fallback:Arc<FontSet>,
-    rules:&[lumen_html::css::FontFaceRule],document_base:&str,query:lumen_html::css::ContainerUnitContext)->OpResult<CanvasFontSource> {
-    realm.font_loading.replace_document_css_faces(rules)?;
-    *realm.font_loading.render_fallback.borrow_mut()=Some(fallback.clone());
-    let fonts=realm.font_loading.canvas_font_set_with_query(&fallback,document_base,query)
-        .map_err(|error|OpError::new("InvalidStateError",error))?;
-    realm.font_loading.canvas_font_source_initialized.set(true);
-    Ok(CanvasFontSource::realm(fonts,font_loading::WeakFontRealm::Document(Rc::downgrade(realm)),
-        RenderFontFallback::Owned(fallback)))
-}
-
-pub(crate) fn initialized_realm_font_source(realm:&Rc<DomRealm>)->OpResult<Option<CanvasFontSource>> {
-    if realm.font_loading.canvas_font_source_initialized.get(){realm_font_source(realm).map(Some)}
-    else{Ok(None)}
-}
-
-pub(crate) fn canvas_fallback_fonts() -> &'static FontSet {
-    CANVAS_FONTS.get_or_init(|| {
-        let defaults = lumen_html_text::default_faces().expect("default fonts are available");
-        let (mono, sans, sans_bold) = (&defaults.mono, &defaults.sans, &defaults.sans_bold);
-        let mut faces = Vec::new();
-        for family in ["monospace", "Inconsolata"] {
-            faces.push(RegisteredFont {
-                family: Arc::from(family),
-                weight: 400,
-                stretch: 100.0,
-                style: FontStyle::Normal,
-                face: mono.clone(),
-            });
-        }
-        for family in ["sans-serif", "serif", "Liberation Sans"] {
-            faces.push(RegisteredFont {
-                family: Arc::from(family),
-                weight: 400,
-                stretch: 100.0,
-                style: FontStyle::Normal,
-                face: sans.clone(),
-            });
-            faces.push(RegisteredFont {
-                family: Arc::from(family),
-                weight: 700,
-                stretch: 100.0,
-                style: FontStyle::Normal,
-                face: sans_bold.clone(),
-            });
-        }
-        FontSet::new(faces).expect("bundled canvas fonts form a valid font set")
-    })
 }
 
 fn canvas_inherited_direction(realm: Option<&Rc<DomRealm>>, node: Option<NodeId>) -> bool {
@@ -6088,6 +5895,7 @@ fn canvas_inherited_direction(realm: Option<&Rc<DomRealm>>, node: Option<NodeId>
     })
 }
 
+#[cfg(feature = "text")]
 fn resolved_canvas_direction(data: &CanvasData, realm: Option<&Rc<DomRealm>>, node: Option<NodeId>) -> bool {
     match data.text.direction.as_str() {
         "rtl" => true,
@@ -6097,6 +5905,7 @@ fn resolved_canvas_direction(data: &CanvasData, realm: Option<&Rc<DomRealm>>, no
     }
 }
 
+#[cfg(feature = "text")]
 fn canvas_inherited_font(realm: Option<&Rc<DomRealm>>, node: Option<NodeId>) -> (f32, FontSpec) {
     if let (Some(realm), Some(node)) = (realm, node) {
         if realm.has_browsing_context {
@@ -6121,6 +5930,7 @@ fn canvas_inherited_font(realm: Option<&Rc<DomRealm>>, node: Option<NodeId>) -> 
     (10.0, FontSpec { families: Some(Arc::from([lumen_html::paint::FontFamily::Generic(lumen_html::paint::GenericFontFamily::SansSerif)])), ..FontSpec::default() })
 }
 
+#[cfg(feature = "text")]
 fn parse_stretch(value: &str) -> Option<f32> {
     let named = match value {
         "ultra-condensed" => Some(50.0),
@@ -6141,6 +5951,7 @@ fn parse_stretch(value: &str) -> Option<f32> {
     (value.is_finite() && (0.0..=1000.0).contains(&value)).then_some(value)
 }
 
+#[cfg(feature = "text")]
 fn stretch_value(stretch: f32) -> String {
     match stretch {
         50.0 => "ultra-condensed".into(),
@@ -6156,6 +5967,7 @@ fn stretch_value(stretch: f32) -> String {
     }
 }
 
+#[cfg(feature = "text")]
 fn parse_css_spacing(value: &str, size: f32, root_font: f32, units: [lumen_html::css::FontUnitBases;2]) -> Option<f32> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("normal") { return Some(0.0); }
@@ -6163,6 +5975,7 @@ fn parse_css_spacing(value: &str, size: f32, root_font: f32, units: [lumen_html:
     (value.is_finite() && value.abs() <= 32_768.0).then_some(value)
 }
 
+#[cfg(feature = "text")]
 fn canvas_root_font_units(realm: Option<&Rc<DomRealm>>, fonts: &dyn TextShaper) -> OpResult<(f32,lumen_html::css::FontUnitBases)> {
     let initial = || (16.0,lumen_html::css::font_unit_bases(Some(fonts),16.0,&FontSpec::default(),lumen_html::css::LineHeight::Normal,false,false));
     let Some(realm) = realm else { return Ok(initial()); };
@@ -6174,6 +5987,7 @@ fn canvas_root_font_units(realm: Option<&Rc<DomRealm>>, fonts: &dyn TextShaper) 
     })
 }
 
+#[cfg(feature = "text")]
 fn spacing_text(value: f32, text: &Option<(f32, String)>) -> String {
     match text {
         Some((stored, text)) if *stored == value => text.clone(),
@@ -6182,6 +5996,7 @@ fn spacing_text(value: f32, text: &Option<(f32, String)>) -> String {
 }
 
 /// A single font-relative length keeps its unit when read back, lower-cased.
+#[cfg(feature = "text")]
 fn font_relative_spacing_text(value: &str) -> Option<String> {
     const UNITS: [&str; 12] = ["em", "ex", "ch", "ic", "rem", "rex", "rch", "ric", "lh", "rlh", "cap", "rcap"];
     let value = value.trim();
@@ -6200,6 +6015,7 @@ fn font_relative_spacing_text(value: &str) -> Option<String> {
     number.is_finite().then(|| format!("{number}{unit}"))
 }
 
+#[cfg(feature = "text")]
 fn css_spacing_string(value: f32) -> String {
     if value == 0.0 {
         "0px".into()
@@ -6208,6 +6024,7 @@ fn css_spacing_string(value: f32) -> String {
     }
 }
 
+#[cfg(feature = "text")]
 fn text_metrics(
     font: &dyn FontProvider,
     run: &lumen_html::paint::ShapedRun,
@@ -7010,6 +6827,7 @@ fn install_canvas_apis(ctx: &mut Ctx, include_window_context: bool) -> OpResult<
             ctx.class_constructor::<DomCanvasGradient>(),
         ),
         ("CanvasPattern", ctx.class_constructor::<DomCanvasPattern>()),
+        #[cfg(feature = "text")]
         ("TextMetrics", ctx.class_constructor::<DomTextMetrics>()),
         ("Path2D", ctx.class_constructor::<DomPath2D>()),
         ("ImageBitmap", ctx.class_constructor::<DomImageBitmap>()),
@@ -7036,6 +6854,8 @@ pub(crate) fn install_worker(ctx: &mut Ctx) -> OpResult<()> {
     install_canvas_apis(ctx, false)
 }
 
+#[cfg(feature = "bundled-fonts")]
+#[cfg(feature = "compiler")]
 #[cfg(test)]
 mod tests {
     #[test]

@@ -138,11 +138,17 @@ struct Compiler<'a, 'r> {
 
 /// Compile `src`; its procedures and variables are placed in the runtime's global slots.
 pub fn compile(rt: &mut Runtime, name: &str, src: &str) -> Result<Program, CompileError> {
+    compile_with_unit(rt, name, src).map(|(program, _)| program)
+}
+
+/// The proof of a closed export must see the same preprocessed source,
+/// includes and conditional definitions as the translated program.
+pub(crate) fn compile_with_unit(rt: &mut Runtime, name: &str, src: &str) -> Result<(Program, Unit), CompileError> {
     let mut files = Files::default();
     compile_files(rt, name, src, &mut files).map_err(|e| files.locate(e))
 }
 
-fn compile_files(rt: &mut Runtime, name: &str, src: &str, files: &mut Files) -> C<Program> {
+fn compile_files(rt: &mut Runtime, name: &str, src: &str, files: &mut Files) -> C<(Program, Unit)> {
     let main = parse_source(rt, src, 0, files)?;
     let mut units = Vec::new();
     load_units(rt, &main.uses, files, &mut HashSet::new(), &mut units)?;
@@ -162,7 +168,7 @@ fn compile_files(rt: &mut Runtime, name: &str, src: &str, files: &mut Files) -> 
     if r.is_err() {
         c.rt.globals.truncate(first_global as usize);
     }
-    r
+    r.map(|program| (program, units.pop().expect("main unit")))
 }
 
 fn parse_source(rt: &mut Runtime, src: &str, file: u16, files: &mut Files) -> C<Unit> {

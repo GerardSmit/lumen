@@ -51,6 +51,9 @@ pub const LDSFLD: u8 = EXT_BASE + 6;
 pub const STSFLD: u8 = EXT_BASE + 7;
 /// `ISTYPE A B` + type: `R(A) =` whether `R(B)` is an object of exactly that type, as `int32`.
 pub const ISTYPE: u8 = EXT_BASE + 8;
+/// Load an interned string into A. The second word is a runtime literal
+/// slot rebound from the assembly and its #US token on image load.
+pub const LDSTR: u8 = EXT_BASE + 9;
 
 /// P1-1 objects (`160..=175`). Operands are registers; `aux` is the second word.
 ///
@@ -69,7 +72,7 @@ pub const ISTYPE: u8 = EXT_BASE + 8;
 /// | [`BOX`] `A B` | 2 | `R(A) =` a box of type `aux` holding `R(B)` |
 /// | [`UNBOX`] `A B` | 2 | `R(A) =` the value of type `aux` in box `R(B)` |
 /// | [`NULLCHK`] `A` | 1 | `NullReferenceException` when `R(A)` is null |
-/// | [`NEWMDARR`] `A B` | 2 | `R(A) =` a zeroed multi-dimensional array of type `aux` with the lengths in `R(B)..` |
+/// | [`NEWMDARR`] `A B C` | 2 | `R(A) =` a zeroed multi-dimensional array of type `aux`. The inputs at `R(B)..` are lengths for `C=0` or (lower bound, length) pairs for `C=1`. |
 /// | [`MDELEM`] `A B C` | 2 | element of array `R(B)` at the indices in `R(C)..`; `aux` is `rank | store << 8 | `[`MD_SET`]; a set stores `R(A)` |
 /// | [`INITARR`] `A` | 2 | copy the data of RVA field `aux` into array `R(A)` |
 pub const NEWOBJ: u8 = 160;
@@ -103,8 +106,9 @@ pub const RETHROW: u8 = 193;
 /// new (first pass, running filters), then continues at the clause the second pass selects, or
 /// keeps unwinding.
 pub const EH_ENTER: u8 = 194;
-/// `endfinally` / `endfault`: `R(A)` is the finally's continuation (a `leave` target index, or
-/// -1 to keep unwinding `R(B)`), aux the finally index.
+/// `endfinally` / `endfault`: `R(A)` is an I4 normal continuation or an I8 handler and
+/// clause to keep unwinding `R(B)`. Aux selects the table. Nonzero C means the next
+/// instructions dispatch its C normal continuations directly.
 pub const ENDFINALLY: u8 = 195;
 /// `endfilter` of a filter proto, before its `Return`: copies the filter's registers `0..aux`
 /// (the arguments and locals of the method it belongs to) back into the frame that owns them.
@@ -127,12 +131,12 @@ pub const MD_ADDR: u32 = 1 << 17;
 /// | [`ADDR`] `A B` | 2 | `R(A) =` pointer to the field `aux` ([`field_aux`](crate::objects::field_aux)) of `R(B)` |
 /// | [`LDELEMA`] `A B C` | 2 | `R(A) =` pointer to element `R(C)` of array `R(B)` |
 /// | [`BOXV`] `A B` | 2 | `R(A) =` a box of struct type `aux` holding the struct at `R(B)` |
-/// | [`UNBOXV`] `A B` | 2 | `R(A) =` pointer to the value in box `R(B)` when it is of type `aux` |
+/// | [`UNBOXV`] `A B C` | 2 | unbox `R(B)` as type `aux`. Borrow its address in `R(A)` for C=0, copy into storage at `R(A)` for C=1 |
 /// | [`RETV`] `A B` | 2 | `R(A) =` pointer to the return buffer holding a copy of the struct of type `aux` at `R(B)` |
 /// | [`TAKE`] `A B` | 2 | move the struct of type `aux` out of the return buffer `R(B)` into `R(A)` |
 /// | [`LDSFLDA`] `A` | 2 | `R(A) =` pointer to the storage of static field `aux` |
 /// | [`LOCALLOC`] `A B` | 2 | `R(A) =` pointer to `R(B)` zeroed bytes released with the frame |
-/// | [`FNPTR`] `A B` | 2 | `R(A) =` the function a function pointer `R(B)` names; with `aux` = site + 1, the native function at the address `R(B)` called through unmanaged `calli` site `aux - 1` (`pinvoke::register_calli`) |
+/// | [`FNPTR`] `A B C` | 2 | Resolve pointer `R(B)` into `R(A)`. A managed receiver `C=A+1` is unboxed for a value-type target. For unmanaged `calli`, `aux` identifies site `aux - 1` (`pinvoke::register_calli`). |
 pub const FRAME: u8 = 176;
 pub const FRAME_END: u8 = 177;
 pub const LEA: u8 = 178;
@@ -179,7 +183,7 @@ pub const ASYNC_CALL: u8 = 230;
 
 /// Interior-pointer pinning (see `docs/languages/csharp.md`): `XFER A B` copies the objects held
 /// by the pin registers `R(A)..R(A+B)` to the transfer list; `ADOPT A` moves the transfer list
-/// into pin register `R(A)` (one object, or an `object[]` of them).
+/// into pin register `R(A)` (one object, or a counted owner set).
 pub const XFER: u8 = 240;
 pub const ADOPT: u8 = 241;
 /// Form a TypedReference at R(A) from a managed pointer in R(B) and type aux.
@@ -188,6 +192,14 @@ pub const MKREFANY: u8 = 242;
 pub const REFANYVAL: u8 = 243;
 /// Extract the RuntimeType object from the typed reference at R(B).
 pub const REFANYTYPE: u8 = 244;
+/// Keep both previous owners B and the new managed byref owner C alive in A.
+pub const PIN: u8 = 245;
+/// A writable reference to a reference-array element requires the exact
+/// declared element type, even when the array conversion is covariant.
+pub const ARRAY_REF: u8 = 246;
+/// Merge inherited pins and the C roots starting at B into the first
+/// reference of the outgoing argument storage A.
+pub const TAIL_PINS: u8 = 247;
 
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
@@ -209,9 +221,9 @@ pub mod range {
 /// defines yet.
 pub const fn len(op: u8) -> usize {
     match op {
-        ARITH | CONV | CMP | LDSFLD | STSFLD | ISTYPE | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
+        ARITH | CONV | CMP | LDSTR | LDSFLD | STSFLD | ISTYPE | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
         NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
-        FRAME..=FNPTR | MKREFANY | REFANYVAL | REFANYTYPE => 2,
+        FRAME..=FNPTR | MKREFANY | REFANYVAL | REFANYTYPE | ARRAY_REF => 2,
         LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
         crate::generics::GLOOKUP | crate::generics::GLDSFLD | crate::generics::GSTSFLD | crate::generics::GVMTARGET => 2,
         _ => 1,
@@ -225,14 +237,15 @@ pub fn operands(i: &Insn) -> Option<[Operand; 3]> {
     let bulk = i.aux & (BLOCK | ELEMS) != 0;
     Some(match i.opcode() {
         ARITH if AOp::from_u32(i.aux)?.is_unary() => [Write, Read, No],
-        ARITH | CMP | LDELEM | LDELEMA | NEWDELEGATE => [Write, Read, Read],
+        ARITH | CMP | LDELEM | LDELEMA | NEWDELEGATE | PIN => [Write, Read, Read],
+        UNBOXV if i.c() != 0 => [Read, Read, No],
         CONV | LDFLD | ISTYPE | CASTCLASS | ISINST | NEWARR | BOX | UNBOX | LDLEN | LEA | ADDR | BOXV | UNBOXV | RETV | LDVIRTFTN => {
             [Write, Read, No]
         }
         // The receiver is an argument of the call that follows, and may be rewritten.
         LDVIRT => [Write, Reads(1), No],
-        LDSFLD | NEWOBJ | FRAME | LDSFLDA | LDFTN | ADOPT => [Write, No, No],
-        STSFLD | NULLCHK | INITARR | FRAME_END => [Read, No, No],
+        LDSTR | LDSFLD | NEWOBJ | FRAME | LDSFLDA | LDFTN | ADOPT => [Write, No, No],
+        STSFLD | NULLCHK | INITARR | FRAME_END | ARRAY_REF => [Read, No, No],
         STFLD | STIND | MKREFANY => [Read, Read, No],
         REFANYVAL | REFANYTYPE => [Write, Read, No],
         STELEM => [Read, Read, Read],
@@ -252,6 +265,7 @@ pub const fn name(op: u8) -> Option<&'static str> {
         CONV => "Conv",
         CMP => "Cmp",
         ISTYPE => "IsType",
+        LDSTR => "LdStr",
         LDSFLD => "LdSFld",
         STSFLD => "StSFld",
         NEWOBJ => "NewObj",
@@ -307,6 +321,9 @@ pub const fn name(op: u8) -> Option<&'static str> {
         MKREFANY => "MkRefAny",
         REFANYVAL => "RefAnyVal",
         REFANYTYPE => "RefAnyType",
+        PIN => "Pin",
+        ARRAY_REF => "ArrayRef",
+        TAIL_PINS => "TailPins",
         TRAP => "Trap",
         _ => return None,
     })

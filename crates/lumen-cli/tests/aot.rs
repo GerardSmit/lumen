@@ -18,6 +18,7 @@ fn success(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+#[cfg(feature = "node")]
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn standalone_runs_without_sources_and_owns_its_arguments() {
@@ -43,6 +44,7 @@ fn standalone_runs_without_sources_and_owns_its_arguments() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(feature = "js")]
 #[test]
 fn compiles_and_runs_bundled_typescript_without_source_files() {
     let dir = std::env::temp_dir().join(format!("lumen-aot-cli-{}", std::process::id()));
@@ -98,8 +100,15 @@ fn compiles_and_runs_bundled_typescript_without_source_files() {
     assert!(!cli(&dir, &["compile", "app.mts", "-o", "value.mts"])
         .status
         .success());
-    success(cli(&dir, &["compile", "app.mts", "--tier", "mc"]));
-    assert_eq!(success(cli(&dir, &["run", "app.lmc"])).trim(), "42");
+    let mc = cli(&dir, &["compile", "app.mts", "--tier", "mc"]);
+    if cfg!(feature = "jit") {
+        success(mc);
+        assert_eq!(success(cli(&dir, &["run", "app.lmc"])).trim(), "42");
+    } else {
+        assert!(!mc.status.success());
+        assert!(String::from_utf8_lossy(&mc.stderr).contains("requires the jit feature"));
+        assert!(!dir.join("app.lmc").exists());
+    }
     std::fs::remove_file(dir.join("value.mts")).unwrap();
     std::fs::remove_file(dir.join("app.mts")).unwrap();
     assert_eq!(success(cli(&dir, &["run", "app.lbc"])).trim(), "42");
@@ -111,6 +120,7 @@ fn compiles_and_runs_bundled_typescript_without_source_files() {
 
 /// JavaScript: its AOT-BC image holds the chunks' prototype images and its AOT-MC image the
 /// shared JIT's machine code; both run like the source, with the source gone.
+#[cfg(all(feature = "js", feature = "jit"))]
 #[test]
 fn js_images_run_on_the_shared_loop() {
     let dir = std::env::temp_dir().join(format!("lumen-aot-js-shared-{}", std::process::id()));
@@ -152,21 +162,25 @@ fn js_images_run_on_the_shared_loop() {
 
 /// Every shared-VM language: compile to each image tier, hide the source, and run the image
 /// with the output of the source run.
+#[cfg(any(feature = "luau", feature = "gdscript", feature = "py"))]
 #[test]
 fn shared_vm_images_run_like_their_sources() {
     let dir = std::env::temp_dir().join(format!("lumen-aot-vm-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let sources: &[(&str, &str, &[&str])] = &[
+        #[cfg(feature = "luau")]
         (
             "app.luau",
             "local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end\nlocal t = {}\nfor i = 1, 2000 do t[i] = i * 0.5 end\nlocal p = {x = 3}\nlocal s = 0\nfor i = 1, #t do s = s + t[i] + p.x end\nprint(fib(15), s, pcall(error, 'e'), ...)\n",
             &["bc", "mc"],
         ),
+        #[cfg(feature = "gdscript")]
         (
             "app.gd",
             "extends RefCounted\nconst K = [1, 2]\nfunc fib(n: int) -> int:\n\tif n < 2:\n\t\treturn n\n\treturn fib(n - 1) + fib(n - 2)\nfunc main():\n\tvar s := 0.0\n\tfor i in range(2000):\n\t\ts += i * 0.5\n\tprint(fib(15), \" \", s, \" \", K, \" \", Vector2(1, 2))\n",
             &["bc", "mc"],
         ),
+        #[cfg(feature = "py")]
         (
             "app.py",
             "import sys\nclass P:\n    def __init__(self, x): self.x = x\nprint(sum(i * i for i in range(100)), P(2).x, 2 ** 70, sys.argv[1:])\n",
@@ -179,6 +193,9 @@ fn shared_vm_images_run_like_their_sources() {
         let arg: &[&str] = if name.ends_with(".gd") { &[] } else { &["a"] };
         let want = success(cli(&dir, &[&[*name][..], arg].concat()));
         for tier in *tiers {
+            if *tier == "mc" && !cfg!(feature = "jit") {
+                continue;
+            }
             let out = format!("{name}.{tier}.l{tier}");
             success(cli(&dir, &["compile", name, "--tier", tier, "-o", &out]));
             let moved = dir.join(format!("{name}.hidden"));

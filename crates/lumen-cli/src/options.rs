@@ -5,7 +5,10 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-const TABLE: &str = include_str!("node_options.txt");
+#[cfg(feature = "node")]
+const TABLE: &str = include!("all_js_options.rs");
+#[cfg(not(feature = "node"))]
+const TABLE: &str = include_str!("js_options.txt");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -100,9 +103,9 @@ impl Parsed {
         }
     }
 
-    /// The options as a JSON object, for the runtime to answer `getOptionValue` from.
     /// Fold in options from `NODE_OPTIONS`: the command line wins, except lists, which
     /// concatenate with the environment's entries first.
+    #[cfg(feature = "node")]
     pub fn merge_env(&mut self, env: Parsed) {
         for (name, value) in env.options {
             match (self.options.get_mut(&name), value) {
@@ -118,6 +121,8 @@ impl Parsed {
         }
     }
 
+    /// The options as a JSON object for the Node host.
+    #[cfg(feature = "node")]
     pub fn options_json(&self) -> String {
         let mut keys: Vec<&String> = self.options.keys().collect();
         keys.sort();
@@ -202,6 +207,7 @@ fn split_name(arg: &str) -> (String, Option<String>) {
 
 /// `--experimental-*` flags track Node's moving feature set; ones this table predates are
 /// accepted (as booleans) rather than failing a command line written for another Node version.
+#[cfg(feature = "node")]
 const EXPERIMENTAL: Spec = Spec {
     kind: Kind::Bool,
     in_node_options: true,
@@ -212,6 +218,7 @@ fn lookup(name: &str) -> Option<(&'static str, &'static Spec)> {
     if let Some((k, v)) = table().get_key_value(name) {
         return Some((*k, v));
     }
+    #[cfg(feature = "node")]
     if name.starts_with("--experimental-") {
         return Some((Box::leak(name.to_string().into_boxed_str()), &EXPERIMENTAL));
     }
@@ -403,6 +410,7 @@ pub fn parse(
 
 /// `NODE_OPTIONS` split into arguments: whitespace separated, a double-quoted run keeps its
 /// spaces and `\` escapes the next character inside it.
+#[cfg(feature = "node")]
 pub fn split_node_options(s: &str) -> Result<Vec<String>, OptionError> {
     let mut out = Vec::new();
     let mut cur = String::new();

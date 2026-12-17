@@ -893,7 +893,7 @@ mod tests {
 /// Decode HTTP content codings in reverse application order through the shared
 /// maintained codecs. Framing has already bounded encoded bytes; every decode
 /// stage independently enforces the final response-body admission limit.
-#[cfg(feature="compress")]
+#[cfg(feature = "http-compression")]
 pub fn decode_content_codings(headers:&[(String,String)],mut body:Vec<u8>,limit:usize)->Result<Vec<u8>,String> {
     if body.len()>limit {return Err(String::from(crate::compress::OUTPUT_LIMIT))}
     let codings=crate::compress::content_codings(headers.iter().filter(|(name,_)|name.eq_ignore_ascii_case("content-encoding")).map(|(_,value)|value.as_str()))?;
@@ -908,7 +908,7 @@ pub fn decode_content_codings(headers:&[(String,String)],mut body:Vec<u8>,limit:
     Ok(body)
 }
 
-#[cfg(all(test,feature="compress"))]
+#[cfg(all(test, feature = "http-compression"))]
 #[test]
 fn specification_stylesheet_content_codings_preserve_encoded_bounds_and_decode_before_integrity() {
     let original=b"@import 'child.css'; div{color:green}";

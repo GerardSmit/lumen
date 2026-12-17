@@ -358,7 +358,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod signed_bigint_tests {
     use super::*;
     use super::super::{deserialize_for_storage,serialize_for_storage,structured_clone};

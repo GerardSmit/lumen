@@ -169,7 +169,9 @@ fn reads<L: Lang>(i: &Insn, words: &[u32], r: usize) -> bool {
             r == a || r == (i.aux & 0xff) as usize
         }
         Op::Call | Op::CallWide | Op::TailCall => {
-            (L::CALL_RECEIVER && r + 1 == a) || if b == 0 { r >= a } else { Span::Of(a, b).has(r) }
+            (op == Op::TailCall && c != 0 && r == c - 1)
+                || (L::CALL_RECEIVER && r + 1 == a)
+                || if b == 0 { r >= a } else { Span::Of(a, b).has(r) }
         }
         Op::Return | Op::Yield => if b == 0 { r >= a } else { Span::Of(a, b - 1).has(r) },
         Op::ForNPrep | Op::ForNLoop | Op::ForGenPrep | Op::ForGenCall | Op::ForGenLoop => r >= a,
@@ -242,21 +244,12 @@ fn successors<L: Lang>(it: &Item<L::Value>, mut to: impl FnMut(usize)) {
         Act::Keep => {}
         _ => return to(next),
     }
-    match it.i.op() {
-        Some(op) => {
-            if let Some(t) = it.i.target(it.pc) {
-                to(t);
-            }
-            if !op.has(flags::TERM) && op != Op::LoadBool {
-                to(next);
-            }
-        }
-        None => {
-            if let Some(t) = ext_target::<L>(&it.i) {
-                to(t);
-            }
-            to(next);
-        }
+    let target = if it.i.is_ext() { ext_target::<L>(&it.i) } else { it.i.target(it.pc) };
+    if let Some(t) = target {
+        to(t);
+    }
+    if super::operands::falls_through(&it.i) {
+        to(next);
     }
 }
 

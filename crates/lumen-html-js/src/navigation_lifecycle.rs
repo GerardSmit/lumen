@@ -237,6 +237,7 @@ pub(crate) fn unload(ctx: &mut Ctx, document: &Rc<DomRealm>) -> OpResult<()> {
     if document.lifecycle.page_showing.replace(false) {
         page_transition(ctx, document, "pagehide")?;
         document.lifecycle.hidden.set(true);
+        #[cfg(feature = "image")]
         if let Err(error) = crate::view_transition::visibility_changed(ctx, document) {
             let error = error.to_value(ctx);
             DomRealm::report_exception(ctx, error);
@@ -245,13 +246,16 @@ pub(crate) fn unload(ctx: &mut Ctx, document: &Rc<DomRealm>) -> OpResult<()> {
         document.dispatch_user_agent(ctx, root, "visibilitychange", true, false, &[])?;
     }
     document.dispatch_window_user_agent(ctx, "unload", false, false)?;
+    #[cfg(feature = "timers")]
     let realm = ctx.current_host_realm();
+    #[cfg(feature = "timers")]
     if let Some(timers) = ctx.host_mut::<lumen_timers::Timers>() { timers.cancel_realm(&realm); }
     Ok(())
 }
 
 pub(crate) fn destroy(ctx: &mut Ctx, document: &Rc<DomRealm>) {
     if document.lifecycle.destroyed.replace(true) { return; }
+    #[cfg(feature = "image")]
     if let Err(error) = crate::view_transition::retire(ctx, document) {
         let error = error.to_value(ctx);
         DomRealm::report_exception(ctx, error);

@@ -74,8 +74,7 @@ pub struct MethodTable {
     /// `0x45`: rank of a multi-dimensional array.
     pub rank: u8,
     /// `0x46`: bytes from the reference to the first field, element or char.
-    pub data_off: u8,
-    pub _pad: u8,
+    pub data_off: u16,
     /// `0x48`: the references inside the body, for the collector ([`RefMap`]).
     pub refs: *const RefMap,
 }
@@ -112,6 +111,7 @@ const _: () = {
     assert!(std::mem::offset_of!(MethodTable, element_type) == 0x30);
     assert!(std::mem::offset_of!(MethodTable, interface_map) == 0x38);
     assert!(std::mem::offset_of!(MethodTable, type_id) == 0x40);
+    assert!(std::mem::offset_of!(MethodTable, data_off) == 0x46);
     assert!(std::mem::offset_of!(MethodTable, refs) == 0x48);
 };
 
@@ -146,7 +146,6 @@ impl MethodTable {
             shape: Shape::Object,
             rank: 0,
             data_off: 8,
-            _pad: 0,
             refs: std::ptr::null(),
         })
     }

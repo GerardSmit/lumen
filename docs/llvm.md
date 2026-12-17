@@ -16,7 +16,13 @@ Choose an interface for the code you want to run.
 
 ## Setup
 
-Build the CLI as usual with `cargo build -p lumen-cli`. The host compiler loads a
+Build the full CLI with `cargo build -p lumen-cli`. For C# and LLVM alone use
+`cargo build -p lumen-cli --no-default-features --features cil,llvm`. Add
+`interop` if the hosted program calls native libraries. The experimental
+managed lowering is available through `llvm-managed`. See the
+[CLI feature combinations](cli-features.md).
+
+The host compiler loads a
 shared library with the LLVM C API, including the pass builder and MCJIT. Other
 Lumen backends and prelinked modules work without an LLVM installation. The
 loader tries `LLVM-C.dll` on Windows, `libLLVM.dylib` on macOS, and `libLLVM.so`
@@ -77,6 +83,36 @@ Set `LUMEN_VM_JIT_LOG=1` to see refusals and which functions actually install
 LLVM code. The compile report counts prototypes, guarded parameters and
 front-end refusals. A prototype can contain calls to runtime helpers or exits
 to the interpreter. The ordinary Lumen tiering and debugger rules still apply.
+
+### Measuring hosted execution
+
+Use `lumen-cli --llvm --llvm-stats game.dll` for one run or put
+`--llvm-stats` before `--llvm-bitcode game.bc` or `--llvm-library game.dll`.
+`LUMEN_LLVM_STATS=1` also enables the summary on the VM thread. The CLI
+writes it to stderr and keeps program output on stdout.
+
+| Counter | What it measures |
+| --- | --- |
+| `installed` | Prototype installations with a usable LLVM entry |
+| `unmatched`, `unavailable` | Missing cached shapes and attempted installations that could not supply code |
+| `vm_entries` | Transfers from the VM into LLVM. One transfer may include multiple nested native calls |
+| `tail_calls` | Tail transfers directly into an installed LLVM body, reusing the existing native frame |
+| `completed`, `resumed`, `guard_failures` | Returns, requests to resume bytecode and entry guard misses |
+| `exceptions`, `suspended` | Transfers ending in a throw or a yield, including cooperative pauses |
+| `numeric_sites` | Guarded, direct numeric call sites in installed bodies |
+| `numeric_attempts`, `numeric_calls`, `numeric_fallbacks` | Visits to these sites, successful calls and transfers to ordinary managed dispatch |
+
+An installation count alone gives no execution coverage. Use
+`LUMEN_VM_JIT_LOG=1` as well for method names, rejection reasons and a
+sample of resume locations. With both logging and statistics enabled,
+on-demand compilation instruments the first observed entry to each method,
+including direct calls from compiled code. Disable logging for timings.
+Cached modules report entries seen at the VM boundary and by the native
+tail-call loop. Inlined code and specialized numeric callees have no separate VM entry.
+
+Absence of a numeric site means the original
+VM call still handles that operation. Ordinary managed calls and GC polls
+can occur even when the summary has zero resumes.
 
 ## Language coverage
 
@@ -205,8 +241,10 @@ feature lists use a comma between entries, such as `+vfp2,-neon`. The
 settings are also saved as function attributes in bitcode. Check the ELF ABI
 attributes before linking, especially when mixing objects from different tools.
 
-The standalone path accepts fixed-arity functions with scalar arguments,
-optional leading numeric records and a single scalar result. It supports
+The basic standalone interface accepts fixed-arity functions with scalar
+arguments, optional leading numeric records and a single scalar result.
+A frontend that supplies a closed numeric call graph can also export
+aggregate inputs, output buffers, mutable borrows and void results. It supports
 numeric constants, moves, arithmetic, comparisons, branches,
 counted loops and selected conversions. It rejects ambiguous names, dynamic
 types, inconsistent representations across branches and operations requiring a
@@ -263,9 +301,108 @@ loop. Inspect `height.ll` for the running height, typically a `phi float`, and
 the absence of a call to `Advance`. For example, `Height(2, 0.5f, 4)` returns
 `6.0f`. Unused fields can disappear entirely.
 
-The standalone ABI still requires scalar results. Address escapes, overlapping
-fields, references and non-inlined struct calls can require real storage.
-Use a VM module for methods that retain those operations. See the
+The translator also recognizes arithmetic on CoreLib `Quaternion`, `Matrix3x2`
+and `Matrix4x4` values. On .NET 11 this includes composing 2D transforms,
+applying them to points and normals, and inverting a 2D transform in
+place. The translator reads all six inputs before writing the inverse.
+A singular transform returns false and sets all six components to NaN.
+Math that depends on a different CoreLib implementation stays managed.
+
+### C# structs across calls
+
+A non-generic entry point can call closed generic helpers such as
+`Copy<Vector3>(v)`. The compiler specializes each method using the exact
+arguments of both the declaring type and the method. The constraints must
+hold and all type arguments must have a dense numeric layout. Dynamic
+lookups, managed references, byref-like types and required class
+initializers still need the hosted runtime. Direct tail calls with the same
+numeric return layout can forward their results immediately. Recursion
+and tail calls that need pinned managed arguments remain hosted.
+
+When every use of a private box is an exact value read in one basic block,
+the translator can keep a small reference-free struct in its value form.
+Each read has value semantics, even if a call changes the original.
+An interior pointer from `unbox` must be consumed immediately by a field
+or value read. Any other use keeps the box.
+A fallback that reaches a shared unbox directly can forward its value
+across the join. The incoming object on the other path keeps its null and
+type checks. Object identity and escaping references keep the box.
+
+An `UnsafeAccessor` can name a private method on a numeric struct. The same
+generated forwarding body is available for hosted compilation and standalone
+export. It must pass the same checks as a method with explicit IL. A borrowed
+receiver stays a pointer and a returned struct follows the standard output
+buffer convention.
+
+Conversions between `float` and `double` preserve the declared precision at
+calls and returns. Where incoming single and double values join at a double
+conversion, standalone compilation can widen each single on the incoming edge.
+No change is made to other successors of the same branch.
+
+For `Unsafe.BitCast`, fields with matching offsets and widths can stay in
+registers. Reinterpreting a `Vector3` as three 32-bit integers preserves
+each bit, including NaN payloads and signed zero. A change in field
+boundaries can still require a temporary. `Unsafe.Unbox<T>` returns a
+checked interior reference to the original object and needs the hosted
+runtime when that reference escapes.
+
+The same analysis can remove a small, reference-free class instance or
+record. The constructor must only call the base object constructor and copy
+like-typed arguments to fields. Reads must use those fields directly or a
+nonvirtual getter consisting of a single field read. Virtual dispatch,
+user code in the constructor, finalizers and reads across control-flow joins
+keep ordinary allocation. No object header crosses the standalone ABI.
+
+A static CIL entry can call other statically resolved numeric methods, including
+a helper marked `NoInlining`. Each by-value argument is an independent copy.
+Inside the module, calls pass scalar lanes and return multiple SSA values.
+On eligible SIMD targets a homogeneous group such as a `Vector3` can use a
+vector register. The public C interface stays the same on scalar and SIMD
+machines. Turn on `--target` at compile time for target-specific packing.
+Portable bitcode and ARM9 or ARM11 with only VFP use scalar private signatures.
+
+The optional Cargo feature `llvm-loop-simd` includes `llvm` and also packs
+independent groups of three or four `f32` loop variables in standalone code.
+It applies across frontends after scalar promotion. Pass a SIMD-capable
+`--target` and choose `--llvm-opt speed` or `size`. The pass combines
+parallel adds, subtracts and multiplies. It keeps reduction order, scalar
+memory accesses and the public ABI intact. Loading three floats never
+requires a fourth element. Neutral IR, `--llvm-opt none`, ARM9 and VFP-only
+targets skip this pass. LLVM can still run its own vectorizer.
+Build a C# compiler with this pass using
+`cargo build -p lumen-cli --no-default-features --features cil,llvm-loop-simd`.
+
+For a concrete example see [Physics.cs](../examples/console-gc/csharp/Physics.cs).
+Its prediction function has the following public signature.
+
+```c
+void lumen_predict(const float *position, const float *velocity, float dt,
+                   float *position_out);
+```
+
+Each pointer names three contiguous floats in X, Y, Z order. The CLI prints
+`const {F32,F32,F32}*` for a by-value input and `out {F32,F32,F32}*` for
+a result. The output buffer is last and may overlap a copied input. A
+`ref` argument has no qualifier. It aliases the caller's storage, including
+other references to the same storage. Pointers must be nonnull and valid for
+the declared layout throughout the call. Use native byte order. The layout
+must be dense, with 1 to 64 fields of type I32, I64, F32 or F64, including
+fields of nested values. Avoid padding when matching mixed fields from C.
+The exporter rejects managed references, pointer fields, overlapping
+layouts, escaping byrefs, recursive calls and required managed initialization.
+A private frame is limited to 16 KiB per method. Budget stack space for the
+whole call chain.
+
+Hosted LLVM code uses a guarded fast path for small numeric calls involving
+structs and byrefs. It checks the current method object, available stack and
+poll budget, argument tags and nonnull addresses before writing any user
+storage. Only bounded graphs without callbacks, backedges or managed
+references qualify. The managed caller retains the original roots and
+handles GC polls, exceptions and loops. A cache entry includes the bodies and
+layouts of the specialized callees, so editing a helper invalidates the caller.
+
+Use a VM module for dynamic calls and managed objects. See the
+[C# struct ABI test](../examples/console-gc/GAME.md#check-the-c-struct-abi), the
 [CIL translator](languages/csharp.md#value-types-and-pointers-p1-2) and the
 [dotnet/runtime test instructions](../crates/lumen-cil/tests/il/RUNTIME.md).
 
@@ -359,7 +496,11 @@ the slot `lumen_symbol_N` and a trap calls the non-returning `lumen_trap`.
 Keep the JIT engine alive while using addresses from it.
 
 `lumen_vm::bytecode::jit::llvm::Compiler` adapts VM prototypes to this API.
-Use `add` or `tree` for each source and `finish` once. It lowers imports to
+Use `add` or `tree` for ordinary prototypes. A frontend can use
+`add_hosted` for guarded calls or `add_kernel` with a postorder list of
+`Kernel` bodies for a closed native export. It supplies method identities,
+typed layouts and storage operations. The shared translator checks the
+control flow, argument types and memory extents. Call `finish` once. It lowers imports to
 per-instance bindings, so helpers, inline caches and data pointers are supplied
 by the running VM. `load_bitcode` and `load_library` install a trusted module
 on the current thread. For a statically linked VM object the equivalent is

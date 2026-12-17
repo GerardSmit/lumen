@@ -5,6 +5,37 @@ use super::super::parse::{FuncType, ValType, decode};
 use super::*;
 use crate::wasm::test_util::{self as t, I32};
 
+#[cfg(not(feature = "jit"))]
+#[test]
+fn failed_heap_growth_keeps_the_allocation_and_existing_views() {
+    assert!(LinearMem::new(usize::MAX, None).is_err());
+    let mut memory = LinearMem::new(PAGE_SIZE, Some(2)).unwrap();
+    memory[0] = 17;
+    let base = memory.base();
+    let owner = memory.owner();
+    assert!(!memory.resize(usize::MAX, 0));
+    assert_eq!(memory.base(), base);
+    assert!(Rc::ptr_eq(&owner, &memory.owner()));
+    assert_eq!(memory.len(), PAGE_SIZE);
+    assert_eq!(memory[0], 17);
+    assert!(memory.resize(2 * PAGE_SIZE, 0));
+    assert!(!Rc::ptr_eq(&owner, &memory.owner()));
+    assert_eq!(memory[0], 17);
+    assert_eq!(memory[PAGE_SIZE], 0);
+}
+
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn four_gib_does_not_wrap_to_an_empty_memory() {
+    let mut store = Store::default();
+    assert!(store.alloc_memory(65536, None).is_err());
+    let addr = store.alloc_memory(0, None).unwrap();
+    let memory = &mut store.memories[addr];
+    assert_eq!(memory.grow(65536), -1);
+    assert_eq!(memory.generation, 0);
+    assert!(memory.bytes.is_empty());
+}
+
 struct NoHost;
 impl Host for NoHost {
     fn call_host(

@@ -2512,7 +2512,7 @@ fn is_ident_part(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token::{KEYWORDS, PUNCTUATORS};
+    use crate::spelling::{KEYWORDS, PUNCTUATORS};
 
     #[test]
     fn keyword_match_covers_the_table() {

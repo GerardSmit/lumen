@@ -11,41 +11,61 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen-common = { path = "../lumen-common" }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["import-maps"] }
 lumen-bind = { path = "../lumen-bind" }
 lumen-js = { path = "../lumen-js", default-features = false, features = ["embed"] }
 lumen-host = { path = "../lumen-host", default-features = false }
-lumen-node = { path = "../lumen-node", default-features = false }
-lumen-os = { path = "../lumen-os" }
-lumen-timers = { path = "../lumen-timers" }
-lumen-web = { path = "../lumen-web", default-features = false }
-lumen-webstreams = { path = "../lumen-webstreams", default-features = false }
-lumen-html-js = { path = "../lumen-html-js" }
-lumen-html = { path = "../lumen-html" }
-lumen-html-text = { path = "../lumen-html-text" }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["vfs"] }
+lumen-node = { path = "../lumen-node", default-features = false, optional = true }
+lumen-timers = { path = "../lumen-timers", default-features = false, features = ["hosted"], optional = true }
+lumen-web = { path = "../lumen-web", default-features = false, optional = true }
+lumen-webstreams = { path = "../lumen-webstreams", default-features = false, optional = true }
+lumen-html-js = { path = "../lumen-html-js", default-features = false, optional = true }
+lumen-html = { path = "../lumen-html", default-features = false, optional = true }
+lumen-html-text = { path = "../lumen-html-text", default-features = false, features = ["std"], optional = true }
 
-# Build-only: build.rs precompiles the embedded JS (no runtime dep).
 [build-dependencies]
-lumen-js = { path = "../lumen-js" }
+lumen-aot = { path = "../lumen-aot", default-features = false, features = ["bundle"], optional = true }
 
-# lumen-node's optional builtins (see its Cargo.toml), all on by default.
+[dev-dependencies]
+lumen-os = { path = "../lumen-os", default-features = false, features = ["child"] }
+
 [features]
-default = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
-compiler = ["lumen-js/compiler", "lumen-host/compiler", "lumen-node/compiler", "lumen-web/compiler", "lumen-webstreams/compiler"]
-jit = ["compiler", "lumen-js/jit", "lumen-host/jit", "lumen-node/jit", "lumen-web/jit", "lumen-webstreams/jit"]
-intl = ["lumen-js/intl", "lumen-host/intl", "lumen-node/intl", "lumen-web/intl"]
-typed = ["compiler", "lumen-js/typed", "lumen-host/typed", "lumen-node/typed", "lumen-web/typed", "lumen-webstreams/typed"]
-parallel = ["lumen-js/parallel", "lumen-host/parallel", "lumen-node/parallel", "lumen-web/parallel"]
-bun = ["lumen-node/bun"]
-bundled-sqlite = ["lumen-node/bundled-sqlite"]
-http2 = ["lumen-node/http2"]
-cluster = ["lumen-node/cluster"]
-dgram = ["lumen-node/dgram"]
-wasi = ["lumen-node/wasi"]
-crypto-openssl = ["lumen-node/crypto-openssl"]
-crypto-apple = ["lumen-node/crypto-apple"]
-crypto-cng = ["lumen-node/crypto-cng"]
-crypto-rustcrypto = ["lumen-node/crypto-rustcrypto"]
+default = ["compiler", "jit", "llvm", "intl", "typed", "full-host", "napi", "precompile", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+# Engine capabilities never select an optional provider.
+compiler = ["lumen-js/compiler", "lumen-host/compiler", "lumen-node?/compiler", "lumen-web?/compiler", "lumen-webstreams?/compiler", "lumen-html-js?/compiler"]
+jit = ["compiler", "lumen-js/jit", "lumen-host/jit", "lumen-node?/jit", "lumen-web?/jit", "lumen-webstreams?/jit"]
+llvm = ["jit", "lumen-js/llvm"]
+intl = ["lumen-js/intl", "lumen-host/intl", "lumen-node?/intl", "lumen-web?/intl"]
+typed = ["compiler", "lumen-js/typed", "lumen-host/typed", "lumen-node?/typed", "lumen-web?/typed", "lumen-webstreams?/typed"]
+parallel = ["compiler", "lumen-js/parallel", "lumen-host/parallel", "lumen-node?/parallel", "lumen-web?/parallel"]
+# The Node provider brings its own stream/web glue. Browser realms use the standalone provider.
+full-host = ["node", "web", "fetch", "webcrypto", "streams", "dom", "image", "text", "fonts", "timers", "wasm"]
+node = ["compiler", "web", "timers", "dep:lumen-node", "lumen-os/uv", "lumen-os/ident"]
+web = ["dep:lumen-web", "lumen-host/browser", "lumen-common/web", "lumen-os/channel"]
+fetch = ["web", "lumen-web/fetch", "lumen-os/net"]
+webcrypto = ["web", "lumen-web/webcrypto"]
+wasm = ["web", "lumen-web/wasm"]
+streams = ["compiler", "web", "dep:lumen-webstreams"]
+dom = ["dep:lumen-html-js", "dep:lumen-html", "lumen-host/browser"]
+image = ["dom", "lumen-html-js/image"]
+text = ["dom", "dep:lumen-html-text", "lumen-html-js/text"]
+fonts = ["text", "lumen-html-js/fonts"]
+timers = ["dep:lumen-timers", "lumen-html-js?/timers"]
+precompile = ["compiler", "dep:lumen-aot", "lumen-node?/precompile", "lumen-web?/precompile", "lumen-webstreams?/precompile", "lumen-html-js?/precompile"]
+bun = ["node", "fetch", "sqlite", "lumen-node/bun"]
+sqlite = ["node", "lumen-node/sqlite"]
+napi = ["node", "lumen-node/napi"]
+bundled-sqlite = ["sqlite", "lumen-node/bundled-sqlite"]
+http2 = ["node", "lumen-node/http2"]
+cluster = ["node", "lumen-node/cluster"]
+dgram = ["node", "lumen-node/dgram"]
+wasi = ["node", "wasm", "lumen-node/wasi"]
+# Configure an enabled Node provider without pulling it into other hosts.
+crypto-openssl = ["lumen-node?/crypto-openssl"]
+crypto-apple = ["lumen-node?/crypto-apple"]
+crypto-cng = ["lumen-node?/crypto-cng"]
+crypto-rustcrypto = ["lumen-node?/crypto-rustcrypto"]
 
 [lints]
 workspace = true
@@ -53,3 +73,218 @@ workspace = true
 [[bench]]
 name = "runtime"
 harness = false
+required-features = ["compiler", "fetch", "timers"]
+
+# Skip inapplicable integration targets entirely in reduced host builds.
+
+[[test]]
+name = "async_context_io"
+required-features = ["node"]
+
+[[test]]
+name = "brotli"
+required-features = ["node"]
+
+[[test]]
+name = "clone_capabilities"
+required-features = ["node"]
+
+[[test]]
+name = "console_native"
+required-features = ["node"]
+
+[[test]]
+name = "ecdh"
+required-features = ["node"]
+
+[[test]]
+name = "ecdsa"
+required-features = ["node"]
+
+[[test]]
+name = "embed_guide"
+required-features = ["node"]
+
+[[test]]
+name = "embedding"
+required-features = ["node"]
+
+[[test]]
+name = "esm_builtin_exports"
+required-features = ["node"]
+
+[[test]]
+name = "fs_ownership"
+required-features = ["node"]
+
+[[test]]
+name = "interrupt"
+required-features = ["node"]
+
+[[test]]
+name = "net_reactor"
+required-features = ["node"]
+
+[[test]]
+name = "node_compat_driver"
+required-features = ["node"]
+
+[[test]]
+name = "repl"
+required-features = ["node"]
+
+[[test]]
+name = "resource_timing"
+required-features = ["node"]
+
+[[test]]
+name = "stream_semantics"
+required-features = ["node"]
+
+[[test]]
+name = "tls_server"
+required-features = ["node"]
+
+[[test]]
+name = "tty"
+required-features = ["node"]
+
+[[test]]
+name = "url_parse"
+required-features = ["node"]
+
+[[test]]
+name = "worker_threads"
+required-features = ["node"]
+
+[[test]]
+name = "x509"
+required-features = ["node"]
+
+[[test]]
+name = "crypto_primes"
+required-features = ["node", "crypto-rustcrypto"]
+
+[[test]]
+name = "crypto_rsa_padding"
+required-features = ["node", "crypto-rustcrypto"]
+
+[[test]]
+name = "crypto_spkac"
+required-features = ["node", "crypto-rustcrypto"]
+
+[[test]]
+name = "dh"
+required-features = ["node", "crypto-rustcrypto"]
+
+[[test]]
+name = "async_ops"
+required-features = ["compiler", "timers"]
+
+[[test]]
+name = "browser_apis"
+required-features = ["compiler", "web"]
+
+[[test]]
+name = "performance_timeline"
+required-features = ["compiler", "web"]
+
+[[test]]
+name = "bun_cookies"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_csrf"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_editor"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_ffi"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_mysql"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_plugin"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_postgres"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_redis"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_router"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_s3"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_secrets"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_sockets"
+required-features = ["bun"]
+
+[[test]]
+name = "bun_sql"
+required-features = ["bun"]
+
+[[test]]
+name = "password"
+required-features = ["bun"]
+
+[[test]]
+name = "zstd"
+required-features = ["bun"]
+
+[[test]]
+name = "dgram_buffers"
+required-features = ["dgram"]
+
+[[test]]
+name = "net_dgram"
+required-features = ["dgram"]
+
+[[test]]
+name = "fetch_stream_body"
+required-features = ["node", "fetch"]
+
+[[test]]
+name = "http2_client"
+required-features = ["http2"]
+
+[[test]]
+name = "http2_codec"
+required-features = ["http2"]
+
+[[test]]
+name = "http2_secure_client"
+required-features = ["http2"]
+
+[[test]]
+name = "http2_server"
+required-features = ["http2"]
+
+[[test]]
+name = "sqlite_functions"
+required-features = ["sqlite"]
+
+[[test]]
+name = "typescript_strip"
+required-features = ["node", "typed"]
+
+[[test]]
+name = "wasi"
+required-features = ["wasi"]

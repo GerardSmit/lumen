@@ -1,6 +1,10 @@
 //! Ahead-of-time compiled JavaScript for lumen embedders: ship a binary that contains the
 //! program, not its source.
 //!
+//! Defaults include the JavaScript `bundle` compiler, `macros` and native image
+//! support through `jit`. Build scripts can select just `bundle` for portable
+//! bytecode. With defaults off, [`build::Spec`] is available without the JS engine.
+//!
 //! ```ignore
 //! static APP: lumen_js::Precompiled = lumen_aot::include_js!(
 //!     entry = "js/app.mjs",
@@ -66,7 +70,7 @@
 //!
 //! Every file is parsed eagerly at compile time, so a syntax error anywhere in the bundle is a
 //! compile error. The expansion is a `lumen_js::Precompiled` constant expression holding the blob
-//! (a byte-string literal) — see [`lumen_js::precompiled`] for the format.
+//! (a byte-string literal) — see `lumen_js::precompiled` for the format.
 //!
 //! # Precompiled bytecode
 //! Every function the bytecode compiler accepts is compiled at build time and its chunk stored
@@ -95,16 +99,20 @@
 //! and lumen version; the expansion also asserts at compile time that the macro's lumen and the
 //! one this crate links agree on all of them.
 
-pub use lumen_js::precompiled::Precompiled;
+#[cfg(feature = "bundle")]
+pub use lumen_js::precompiled::{precompile_glue, Precompiled};
+#[cfg(feature = "macros")]
 pub use lumen_aot_macros::include_js;
 
+mod spec;
+#[cfg(feature = "bundle")]
 mod assets;
-#[path = "walk.rs"]
+#[cfg(feature = "bundle")]
 mod walk;
 
 /// Precompile from a build script (`[build-dependencies] lumen-aot = …`), writing the blob to
 /// a file — normally in `OUT_DIR` — and printing `cargo:rerun-if-changed` for every input.
-/// Pick it up with [`include_precompiled!`](crate::include_precompiled):
+/// Pick it up with `include_precompiled!` when `bundle` is enabled.
 ///
 /// ```ignore
 /// // build.rs
@@ -116,19 +124,26 @@ mod walk;
 /// static APP: lumen_js::Precompiled = lumen_aot::include_precompiled!("app.aot");
 /// ```
 pub mod build {
+    pub use crate::spec::Spec;
+    #[cfg(feature = "bundle")]
     use std::path::{Path, PathBuf};
 
-    pub use crate::walk::Bundle;
-    pub use crate::walk::Spec;
-    pub use crate::walk::bundle_with;
+    /// Apply the bundler's BOM handling and offset-preserving TS erasure.
+    #[cfg(feature = "aot-script")]
+    pub use crate::walk::read as read_script;
+
+    #[cfg(feature = "bundle")]
+    pub use crate::walk::{bundle_visiting, bundle_with, Bundle};
 
     /// Compile a bundle without writing an output file.
+    #[cfg(feature = "bundle")]
     pub fn compile(base: impl AsRef<Path>, spec: &Spec) -> Result<Bundle, String> {
         crate::walk::bundle(base.as_ref(), spec)
     }
 
     /// Return every source and package manifest read by the bundle walker.
     /// Relative paths in `spec` resolve against `base`.
+    #[cfg(feature = "bundle")]
     pub fn collect_inputs(base: impl AsRef<Path>, spec: &Spec) -> Result<Vec<PathBuf>, String> {
         let bundle = crate::walk::bundle(base.as_ref(), spec)?;
         for warning in &bundle.warnings {
@@ -139,6 +154,7 @@ pub mod build {
 
     /// Write a host-tool bundle, rejecting outputs that alias any bundled source.
     /// Relative input paths resolve against `base`, not the caller's environment.
+    #[cfg(feature = "bundle")]
     pub fn compile_to(
         base: impl AsRef<Path>,
         spec: &Spec,
@@ -209,6 +225,7 @@ pub mod build {
     }
 
     /// Bundle the ES module graph rooted at `entry` (see [`precompile_spec`]).
+    #[cfg(feature = "bundle")]
     pub fn precompile_to(out: impl AsRef<Path>, entry: impl AsRef<Path>) -> Result<(), String> {
         precompile_spec(
             out,
@@ -222,6 +239,7 @@ pub mod build {
 
     /// Bundle `spec` (paths relative to `CARGO_MANIFEST_DIR`, else the current directory) and
     /// write the blob to `out`.
+    #[cfg(feature = "bundle")]
     pub fn precompile_spec(out: impl AsRef<Path>, spec: &Spec) -> Result<(), String> {
         let base = std::env::var_os("CARGO_MANIFEST_DIR")
             .map(PathBuf::from)
@@ -239,6 +257,7 @@ pub mod build {
 }
 
 /// A blob a build script wrote to `OUT_DIR` with [`build`], as a [`Precompiled`].
+#[cfg(feature = "bundle")]
 #[macro_export]
 macro_rules! include_precompiled {
     ($name:literal) => {
@@ -249,6 +268,7 @@ macro_rules! include_precompiled {
 /// Compile-time agreement check emitted by `include_js!`: the blob's container and AST
 /// versions and bytecode layout fingerprint (from the lumen the macro ran) must match the lumen
 /// this crate links.
+#[cfg(feature = "macros")]
 #[doc(hidden)]
 pub const fn __check_versions(format: u32, ast: u32, layout: u64) {
     assert!(

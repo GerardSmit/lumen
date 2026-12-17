@@ -16,12 +16,14 @@ doctest = false
 workspace = true
 
 [dependencies]
-lumen-vm = { path = "../lumen-vm" }
-lumen-luau = { path = "../lumen-luau", optional = true }
-lumen-py = { path = "../lumen-py", optional = true }
+lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted"] }
+lumen-luau = { path = "../lumen-luau", default-features = false, optional = true }
+lumen-py = { path = "../lumen-py", default-features = false, optional = true }
 serde_json = "1"
 
 [features]
 default = ["luau"]
+jit = ["lumen-vm/jit", "lumen-luau?/jit", "lumen-py?/jit"]
+llvm = ["jit", "lumen-vm/llvm", "lumen-luau?/llvm", "lumen-py?/llvm"]
 luau = ["dep:lumen-luau"]
 python = ["dep:lumen-py"]

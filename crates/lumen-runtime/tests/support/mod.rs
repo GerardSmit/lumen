@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Output};
+use std::process::{Child, ChildStdout, ExitStatus, Output};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -71,18 +71,7 @@ pub fn read_line(reader: impl Read + Send + 'static, limit: Duration) -> String 
 
 /// `child.wait_with_output()`, with the child killed and the test failed after `limit`.
 pub fn output_within(child: Child, limit: Duration) -> Output {
-    let pid = child.id();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(limit) {
-        Ok(output) => output.expect("wait for child"),
-        Err(_) => {
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-            panic!("the child process did not exit within {limit:?}");
-        }
-    }
+    lumen_os::child::output_timeout(child, limit).expect("wait for child")
 }
 
 /// Runs `body` on the stack real engine hosts use: the lazily evaluated node glue nests deeply

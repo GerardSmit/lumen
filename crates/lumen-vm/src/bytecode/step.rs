@@ -278,6 +278,7 @@ pub(super) fn arith_f32(op: ArithOp, x: f32, y: f32) -> Option<f32> {
 /// `R(a) = x op y` (an arithmetic op; `y` a register or a constant).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
+#[cfg(feature = "jit")]
 pub(super) unsafe fn arith<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
@@ -389,6 +390,7 @@ pub(super) unsafe fn compare<L: Lang>(
 
 /// `R(x) op R(y)` as a branch condition.
 #[inline(always)]
+#[cfg(feature = "jit")]
 pub(super) unsafe fn compare_truth<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,

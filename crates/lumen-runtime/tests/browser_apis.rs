@@ -1,4 +1,5 @@
 use lumen_runtime::{Completion, Runtime};
+#[cfg(feature = "fetch")]
 use std::{io::{Read, Write}, net::TcpListener, thread, time::Duration};
 
 fn evaluate(runtime: &mut Runtime, source: &str) {
@@ -13,6 +14,7 @@ fn assert_script(runtime: &mut Runtime, expression: &str) {
 }
 
 #[test]
+#[cfg(feature = "dom")]
 fn browser_rejection_caught_before_delivery_has_no_handled_notification() {
     let mut runtime = Runtime::new();
     runtime.enable_browser_rejection_events();
@@ -25,6 +27,7 @@ fn browser_rejection_caught_before_delivery_has_no_handled_notification() {
     drop(pending);
 }
 
+#[cfg(feature = "dom")]
 fn pending_browser_rejection(runtime: &mut Runtime) -> (lumen_js::embed::RealmHandle, lumen_js::embed::Value, lumen_js::embed::Value) {
     let mut pending = runtime.take_browser_rejection_events();
     assert_eq!(pending.len(), 1);
@@ -35,6 +38,7 @@ fn pending_browser_rejection(runtime: &mut Runtime) -> (lumen_js::embed::RealmHa
 }
 
 #[test]
+#[cfg(feature = "dom")]
 fn browser_rejection_later_catch_reports_delivered_identity_and_reason_once() {
     let mut runtime = Runtime::new();
     runtime.enable_browser_rejection_events();
@@ -59,6 +63,7 @@ fn browser_rejection_later_catch_reports_delivered_identity_and_reason_once() {
 }
 
 #[test]
+#[cfg(feature = "dom")]
 fn browser_rejection_catch_during_delivery_does_not_publish_outstanding() {
     let mut runtime = Runtime::new();
     runtime.enable_browser_rejection_events();
@@ -73,6 +78,7 @@ fn browser_rejection_catch_during_delivery_does_not_publish_outstanding() {
 }
 
 #[test]
+#[cfg(feature = "dom")]
 fn browser_rejection_delivered_weak_tracking_releases_reason_back_reference() {
     let mut runtime = Runtime::new();
     runtime.enable_browser_rejection_events();
@@ -93,6 +99,7 @@ fn browser_rejection_delivered_weak_tracking_releases_reason_back_reference() {
 }
 
 #[test]
+#[cfg(feature = "dom")]
 fn browser_rejection_retirement_invalidates_already_taken_delivery() {
     let mut runtime = Runtime::new();
     runtime.enable_browser_rejection_events();
@@ -106,10 +113,12 @@ fn browser_rejection_retirement_invalidates_already_taken_delivery() {
     assert!(runtime.take_browser_rejection_events().is_empty());
 }
 
+#[cfg(feature = "fetch")]
 fn server(delay: Duration) -> (String, thread::JoinHandle<String>) {
     payload_server(delay, "application/json", b"{\"answer\":42}".to_vec())
 }
 
+#[cfg(feature = "fetch")]
 fn payload_server(delay: Duration, mime: &str, body: Vec<u8>) -> (String, thread::JoinHandle<String>) {
     let mime = mime.to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -141,6 +150,7 @@ fn payload_server(delay: Duration, mime: &str, body: Vec<u8>) -> (String, thread
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_upload_events_follow_written_bytes_and_finish_before_response_headers() {
     let (url, task) = server(Duration::from_millis(150));
     let mut runtime = Runtime::new();
@@ -157,6 +167,7 @@ fn xhr_upload_events_follow_written_bytes_and_finish_before_response_headers() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_completed_upload_does_not_emit_upload_timeout_for_a_slow_response() {
     let (url, task) = server(Duration::from_millis(350));
     let mut runtime = Runtime::new();
@@ -172,6 +183,7 @@ fn xhr_completed_upload_does_not_emit_upload_timeout_for_a_slow_response() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_abort_from_upload_loadstart_cancels_before_transport_admission() {
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, r#"
@@ -188,6 +200,8 @@ fn xhr_abort_from_upload_loadstart_cancels_before_transport_admission() {
 }
 
 #[test]
+#[cfg(feature = "dom")]
+#[cfg(feature = "fetch")]
 fn xhr_xml_mime_charset_override_and_parse_failure_use_real_dom_parser() {
     let mut runtime = Runtime::new();
     let _realm = lumen_html_js::install(runtime.engine().ctx(), "<body></body>", 64).unwrap();
@@ -206,6 +220,7 @@ fn xhr_xml_mime_charset_override_and_parse_failure_use_real_dom_parser() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_state_headers_json_and_real_transport() {
     let (url, task) = server(Duration::ZERO);
     let mut runtime = Runtime::new();
@@ -226,6 +241,7 @@ fn xhr_state_headers_json_and_real_transport() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_timeout_ignores_late_transport_completion() {
     let (url, task) = server(Duration::from_millis(60));
     let mut runtime = Runtime::new();
@@ -240,6 +256,7 @@ fn xhr_timeout_ignores_late_transport_completion() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_abort_and_reopen_are_safe_during_event_delivery() {
     let (url, task) = server(Duration::ZERO);
     let mut runtime = Runtime::new();
@@ -255,6 +272,7 @@ fn xhr_abort_and_reopen_are_safe_during_event_delivery() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_validation_and_progress_interfaces() {
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, r#"
@@ -270,6 +288,7 @@ fn xhr_validation_and_progress_interfaces() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn synchronous_xhr_returns_binary_body_before_send_returns() {
     let (url, task) = payload_server(Duration::ZERO, "application/octet-stream", vec![0, 255, 65]);
     let mut runtime = Runtime::new();
@@ -287,6 +306,7 @@ fn synchronous_xhr_returns_binary_body_before_send_returns() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn synchronous_xhr_timeout_throws_without_dispatching_completion_events() {
     let (url, task) = server(Duration::from_millis(150));
     let mut runtime = Runtime::new();
@@ -301,6 +321,9 @@ fn synchronous_xhr_timeout_throws_without_dispatching_completion_events() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
+#[cfg(feature = "timers")]
 fn response_body_consumption_waits_for_async_chunks_and_releases_reader() {
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, r#"
@@ -320,6 +343,8 @@ fn response_body_consumption_waits_for_async_chunks_and_releases_reader() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
 fn fetch_headers_arrive_before_body_and_stream_clones_preserve_bytes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/stream", listener.local_addr().unwrap());
@@ -353,6 +378,7 @@ fn fetch_headers_arrive_before_body_and_stream_clones_preserve_bytes() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn browser_host_upload_uses_native_progress_and_preserves_binary_response() {
     let mut runtime = Runtime::new();
     let source = include_str!("../../lumen-wasm/js/host.js")
@@ -386,6 +412,8 @@ fn browser_host_upload_uses_native_progress_and_preserves_binary_response() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
 fn browser_host_reads_response_body_only_on_guest_demand() {
     let mut runtime = Runtime::new();
     let source = include_str!("../../lumen-wasm/js/host.js")
@@ -411,6 +439,9 @@ fn browser_host_reads_response_body_only_on_guest_demand() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
+#[cfg(feature = "timers")]
 fn fetch_prepares_async_request_body_and_cancels_pending_source() {
     let (url, task) = server(Duration::ZERO);
     let mut runtime = Runtime::new();
@@ -432,6 +463,7 @@ fn fetch_prepares_async_request_body_and_cancels_pending_source() {
 
 /// The peer deliberately never responds. Cancellation must close its connection,
 /// rather than merely dropping JavaScript callbacks while a worker waits for I/O.
+#[cfg(feature = "fetch")]
 fn stalled_server() -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/stalled", listener.local_addr().unwrap());
@@ -450,6 +482,8 @@ fn stalled_server() -> (String, thread::JoinHandle<()>) {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
+#[cfg(feature = "timers")]
 fn fetch_abort_closes_transport_and_removes_pending_task() {
     let (url, task) = stalled_server();
     let mut runtime = Runtime::new();
@@ -464,6 +498,7 @@ fn fetch_abort_closes_transport_and_removes_pending_task() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_timeout_closes_transport() {
     let (url, task) = stalled_server();
     let mut runtime = Runtime::new();
@@ -479,6 +514,7 @@ fn xhr_timeout_closes_transport() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn browser_host_abort_propagates_signal_and_discards_late_body() {
     let mut runtime = Runtime::new();
     let source = include_str!("../../lumen-wasm/js/host.js")
@@ -503,6 +539,7 @@ fn browser_host_abort_propagates_signal_and_discards_late_body() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn browser_host_forwards_fetch_policy_and_preserves_opaque_metadata() {
     let mut runtime = Runtime::new();
     let source = include_str!("../../lumen-wasm/js/host.js")
@@ -553,6 +590,7 @@ fn text_codec_globals_keep_web_idl_shape() {
 }
 
 #[test]
+#[cfg(feature = "webcrypto")]
 fn web_crypto_globals_keep_web_idl_shape() {
     let mut runtime = Runtime::new_browser();
     for expression in [
@@ -775,6 +813,7 @@ fn blob_slice_type_and_part_conversion() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
 fn blob_reads_resolve_promises_and_stream_chunks() {
     let mut runtime = Runtime::new_browser();
     evaluate(
@@ -812,6 +851,7 @@ fn blob_reads_resolve_promises_and_stream_chunks() {
 }
 
 #[test]
+#[cfg(feature = "streams")]
 fn web_streams_glue_runs_once_on_first_access_to_any_published_global() {
     let names = "['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamBYOBReader', 'ReadableStreamBYOBRequest', 'ReadableByteStreamController', 'ReadableStreamDefaultController', 'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'TransformStream', 'TransformStreamDefaultController', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream', 'TextDecoderStream']";
     let mut runtime = Runtime::new_browser();
@@ -885,6 +925,7 @@ fn form_data_operations_iteration_and_file_entries() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn form_data_multipart_round_trip_through_fetch_bodies() {
     let mut runtime = Runtime::new_browser();
     evaluate(
@@ -1031,6 +1072,7 @@ fn native_event_constructors_read_init_and_expose_unforgeable_trust() {
 }
 
 #[test]
+#[cfg(feature = "timers")]
 fn native_abort_signals_abort_with_dom_exceptions_and_compose() {
     let mut runtime = Runtime::new_browser();
     for expression in [
@@ -1065,6 +1107,7 @@ fn native_dom_exception_behaves_like_an_error() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_classes_have_the_web_idl_shape() {
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, r#"
@@ -1104,6 +1147,7 @@ fn xhr_classes_have_the_web_idl_shape() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_download_sequence_orders_ready_state_and_progress_events() {
     let (url, task) = server(Duration::ZERO);
     let mut runtime = Runtime::new();
@@ -1122,6 +1166,7 @@ fn xhr_download_sequence_orders_ready_state_and_progress_events() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_network_failure_dispatches_error_then_loadend_with_done_state() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/refused", listener.local_addr().unwrap());
@@ -1140,6 +1185,7 @@ fn xhr_network_failure_dispatches_error_then_loadend_with_done_state() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_response_types_decode_the_same_bytes() {
     let mut runtime = Runtime::new();
     let cases: [(&str, &str, Vec<u8>, &str); 5] = [
@@ -1163,6 +1209,7 @@ fn xhr_response_types_decode_the_same_bytes() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_request_bodies_carry_their_default_content_type() {
     let mut runtime = Runtime::new();
     let cases: [(&str, &str); 5] = [
@@ -1189,6 +1236,8 @@ fn xhr_request_bodies_carry_their_default_content_type() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
+#[cfg(feature = "timers")]
 fn xhr_in_flight_request_survives_collection_and_idle_objects_collect() {
     let (url, task) = server(Duration::from_millis(40));
     let mut runtime = Runtime::new();
@@ -1216,6 +1265,7 @@ fn xhr_in_flight_request_survives_collection_and_idle_objects_collect() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn synchronous_xhr_network_failure_throws_a_dom_exception() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/refused", listener.local_addr().unwrap());
@@ -1231,6 +1281,7 @@ fn synchronous_xhr_network_failure_throws_a_dom_exception() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn xhr_open_validation_and_forbidden_headers() {
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, r#"
@@ -1243,6 +1294,7 @@ fn xhr_open_validation_and_forbidden_headers() {
     assert_script(&mut runtime, "errors.join() === 'SyntaxError,SyntaxError,InvalidStateError,SyntaxError,0'");
 }
 
+#[cfg(feature = "fetch")]
 fn install_stub_transport(runtime: &mut Runtime, origin: Option<&str>) {
     let origin_member = origin
         .map(|origin| format!("browserOrigin() {{ return '{origin}'; }},"))
@@ -1286,6 +1338,7 @@ fn install_stub_transport(runtime: &mut Runtime, origin: Option<&str>) {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn fetch_classes_publish_the_webidl_shape() {
     let mut runtime = Runtime::new_browser();
     install_stub_transport(&mut runtime, Some("http://page.test"));
@@ -1314,6 +1367,8 @@ fn fetch_classes_publish_the_webidl_shape() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
 fn request_and_response_constructors_validate_and_default() {
     let mut runtime = Runtime::new_browser();
     install_stub_transport(&mut runtime, Some("http://page.test"));
@@ -1363,6 +1418,7 @@ fn request_and_response_constructors_validate_and_default() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn request_signal_follows_the_signal_it_was_given() {
     let mut runtime = Runtime::new_browser();
     install_stub_transport(&mut runtime, Some("http://page.test"));
@@ -1378,6 +1434,7 @@ fn request_signal_follows_the_signal_it_was_given() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn headers_guards_iteration_and_forbidden_names() {
     let mut runtime = Runtime::new_browser();
     install_stub_transport(&mut runtime, Some("http://page.test"));
@@ -1414,6 +1471,8 @@ fn headers_guards_iteration_and_forbidden_names() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
 fn body_mixin_consumption_locking_and_cloning() {
     let mut runtime = Runtime::new_browser();
     install_stub_transport(&mut runtime, Some("http://page.test"));
@@ -1499,6 +1558,8 @@ fn body_mixin_consumption_locking_and_cloning() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
 fn bytes_bodies_do_not_load_the_streams_glue_until_body_is_read() {
     let mut runtime = Runtime::new_browser();
     install_stub_transport(&mut runtime, Some("http://page.test"));
@@ -1526,6 +1587,7 @@ fn bytes_bodies_do_not_load_the_streams_glue_until_body_is_read() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn fetch_runs_over_the_transport_and_exposes_the_response() {
     let mut runtime = Runtime::new();
     install_stub_transport(&mut runtime, None);
@@ -1560,6 +1622,8 @@ fn fetch_runs_over_the_transport_and_exposes_the_response() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
 fn fetch_reads_request_bodies_of_every_kind_and_fails_with_the_source_error() {
     let mut runtime = Runtime::new();
     install_stub_transport(&mut runtime, None);
@@ -1594,6 +1658,8 @@ fn fetch_reads_request_bodies_of_every_kind_and_fails_with_the_source_error() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
 fn fetch_abort_rejects_cancels_the_transport_and_errors_open_bodies() {
     let mut runtime = Runtime::new();
     install_stub_transport(&mut runtime, None);
@@ -1665,6 +1731,7 @@ fn fetch_abort_rejects_cancels_the_transport_and_errors_open_bodies() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn fetch_redirect_modes_in_direct_mode() {
     let mut runtime = Runtime::new();
     install_stub_transport(&mut runtime, None);
@@ -1697,6 +1764,7 @@ fn fetch_redirect_modes_in_direct_mode() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn fetch_applies_cors_policy_and_follows_redirects_in_a_browsing_context() {
     let mut runtime = Runtime::new_browser();
     install_stub_transport(&mut runtime, Some("http://page.test"));
@@ -1741,6 +1809,8 @@ fn fetch_applies_cors_policy_and_follows_redirects_in_a_browsing_context() {
 }
 
 #[test]
+#[cfg(any(feature = "streams", feature = "node"))]
+#[cfg(feature = "fetch")]
 fn fetch_responses_and_in_flight_fetches_are_collectable() {
     let mut runtime = Runtime::new();
     install_stub_transport(&mut runtime, None);
@@ -1789,6 +1859,7 @@ fn fetch_responses_and_in_flight_fetches_are_collectable() {
     }
 }
 
+#[cfg(feature = "wasm")]
 const WASM_PRELUDE: &str = r#"
 const wasm = (...sections) => new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...sections.flat()]);
 const ADD = wasm(
@@ -1817,6 +1888,7 @@ const TRAP_AT_START = wasm(
 const caught = (fn) => { try { fn(); } catch (error) { return error; } };
 "#;
 
+#[cfg(feature = "wasm")]
 fn wasm_runtime() -> Runtime {
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, &format!("{WASM_PRELUDE} globalThis.wasm = wasm; globalThis.ADD = ADD; globalThis.IMPORTS = IMPORTS; globalThis.GLOBAL = GLOBAL; globalThis.MEMORY = MEMORY; globalThis.TRAP_AT_START = TRAP_AT_START; globalThis.caught = caught;"));
@@ -1824,6 +1896,7 @@ fn wasm_runtime() -> Runtime {
 }
 
 #[test]
+#[cfg(feature = "wasm")]
 fn webassembly_namespace_and_classes_keep_their_shape() {
     let mut runtime = wasm_runtime();
     for expression in [
@@ -1845,6 +1918,7 @@ fn webassembly_namespace_and_classes_keep_their_shape() {
 }
 
 #[test]
+#[cfg(feature = "wasm")]
 fn webassembly_module_and_instance_expose_exports_and_call_wasm() {
     let mut runtime = wasm_runtime();
     for expression in [
@@ -1861,6 +1935,7 @@ fn webassembly_module_and_instance_expose_exports_and_call_wasm() {
 }
 
 #[test]
+#[cfg(feature = "wasm")]
 fn webassembly_imports_link_functions_memories_and_report_errors() {
     let mut runtime = wasm_runtime();
     for expression in [
@@ -1878,6 +1953,7 @@ fn webassembly_imports_link_functions_memories_and_report_errors() {
 }
 
 #[test]
+#[cfg(feature = "wasm")]
 fn webassembly_memory_table_and_global_validate_and_share_identity() {
     let mut runtime = wasm_runtime();
     for expression in [
@@ -1900,6 +1976,7 @@ fn webassembly_memory_table_and_global_validate_and_share_identity() {
 }
 
 #[test]
+#[cfg(feature = "wasm")]
 fn webassembly_compile_and_instantiate_return_promises() {
     let mut runtime = wasm_runtime();
     evaluate(
@@ -1935,6 +2012,7 @@ fn webassembly_compile_and_instantiate_return_promises() {
 }
 
 #[test]
+#[cfg(feature = "wasm")]
 fn webassembly_wrappers_are_collected_and_exports_outlive_their_instance() {
     let mut runtime = wasm_runtime();
     evaluate(

@@ -11,11 +11,12 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen-host = { path = "../lumen-host", default-features = false }
-lumen-common = { path = "../lumen-common", features = ["hash", "crypt"] }
-lumen-os = { path = "../lumen-os" }
+# node:url and browser stubs use the host browser services, node:zlib uses codec.
+lumen-host = { path = "../lumen-host", default-features = false, features = ["browser", "codec"] }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["public-key", "hash", "crypt"] }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["ident", "net", "uv", "vfs"] }
 # RSA, DSA, finite-field DH, primes and their key generation: OpenSSL first, RustCrypto as fallback.
-lumen-crypto = { path = "../lumen-crypto", default-features = false }
+lumen-crypto = { path = "../lumen-crypto", default-features = false, features = ["asymmetric", "ed25519"] }
 # Natives are declared with lumen-bind and exposed through lumen's JS host (`embed`).
 lumen-js = { path = "../lumen-js", default-features = false, features = ["embed"] }
 lumen-bind = { path = "../lumen-bind" }
@@ -66,7 +67,7 @@ digest = "0.10"
 libsqlite3-sys = { version = "0.37", optional = true, features = ["bundled", "column_metadata"] }
 lumen-tls = { path = "../lumen-tls" }
 # bun:ffi: native call and callback thunks.
-lumen-codegen = { path = "../lumen-codegen" }
+lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
@@ -74,15 +75,17 @@ getrandom = { version = "0.2", features = ["js"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Build-only: used by build.rs to parse the JS glue and emit its AST snapshot (no runtime dep).
+# No JS compiler on the build host when precompile is disabled.
 [build-dependencies]
-lumen-js = { path = "../lumen-js" }
+lumen-aot = { path = "../lumen-aot", default-features = false, features = ["bundle"], optional = true }
 
 # Optional builtins (all on by default). Embedders and mobile builds can turn them off with
 # `default-features = false` (through lumen-runtime's features of the same names).
 [features]
-default = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+default = ["compiler", "precompile", "jit", "intl", "typed", "napi", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+# Both parsing source at startup and loading a precompiled blob use the host compiler API.
 compiler = ["lumen-js/compiler", "lumen-host/compiler"]
+precompile = ["compiler", "dep:lumen-aot"]
 jit = ["compiler", "lumen-js/jit", "lumen-host/jit"]
 intl = ["lumen-js/intl", "lumen-host/intl"]
 typed = ["compiler", "lumen-js/typed", "lumen-host/typed"]
@@ -92,10 +95,14 @@ crypto-openssl = ["lumen-crypto/openssl"]
 crypto-apple = ["lumen-crypto/apple"]
 crypto-cng = ["lumen-crypto/cng"]
 crypto-rustcrypto = ["lumen-crypto/rustcrypto"]
+# Native .node addon loader and exported Node-API symbols.
+napi = []
 # Bun APIs: `bun`, `bun:ffi` (the native-call trampolines), `bun:sqlite`, `bun:jsc`, Bun.hash, …
-bun = []
+bun = ["sqlite", "dep:lumen-codegen"]
+# The same SQLite operations serve node:sqlite and bun:sqlite.
+sqlite = []
 # Pin a portable SQLite implementation rather than the device OS library.
-bundled-sqlite = ["dep:libsqlite3-sys"]
+bundled-sqlite = ["sqlite", "dep:libsqlite3-sys"]
 http2 = []
 cluster = []
 dgram = []

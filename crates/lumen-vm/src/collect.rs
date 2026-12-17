@@ -32,14 +32,14 @@
 use crate::heap::{Gc, GcBox, GcPayload, Heap, Visitor};
 
 pub mod compact;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 pub mod generations;
-#[cfg(not(feature = "runtime"))]
+#[cfg(not(feature = "hosted"))]
 use alloc::collections::BTreeMap as FastMap;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 use lumen_common::fasthash::FastMap;
 
 /// Edge positions one mark step visits before yielding, so the pending stack of a million-element

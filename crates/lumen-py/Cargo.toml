@@ -18,6 +18,15 @@ name = "lumen-py"
 path = "src/main.rs"
 
 [features]
+default = ["jit", "llvm"]
+jit = ["lumen-vm/jit", "dep:lumen-codegen"]
+llvm = ["jit", "lumen-vm/llvm"]
+aot-lowering = ["llvm", "lumen-vm/aot-lowering"]
+aot-builtins = ["llvm", "lumen-vm/aot-builtins"]
+aot-stream = ["llvm", "lumen-vm/aot-stream"]
+aot-control = ["aot-lowering", "lumen-vm/aot-control"]
+aot-suspension = ["aot-lowering", "lumen-vm/aot-suspension"]
+aot-delegation = ["aot-suspension", "lumen-vm/aot-delegation"]
 gc-embedded = ["lumen-vm/gc-embedded"]
 gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 # Embed every vendored stdlib module, ignoring `stdlib-exclude.txt`.
@@ -33,19 +42,22 @@ py-stdlib-external = []
 workspace = true
 
 [dependencies]
-lumen-common = { path = "../lumen-common", features = ["hash", "compress", "lzma"] }
-lumen-os = { path = "../lumen-os" }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["python", "ucd", "regex", "xml", "public-key", "hash", "deflate", "bzip2", "brotli", "lzma"] }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["channel", "consts", "ident", "net", "ipc", "spawn", "syslog", "vfs"] }
 lumen-bind = { path = "../lumen-bind" }
-lumen-vm = { path = "../lumen-vm" }
-lumen-codegen = { path = "../lumen-codegen" }
+lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted"] }
+lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
 
 # `_ssl` (desktop Unix only).
 [target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 lumen-tls = { path = "../lumen-tls" }
 
 [build-dependencies]
-lumen-common = { path = "../lumen-common", features = ["compress"] }
+# The packer reuses the language lexer for comment removal, including
+# Unicode identifier checks and named character escapes in string literals.
+lumen-common = { path = "../lumen-common", default-features = false, features = ["brotli", "ucd"] }
 
 [dev-dependencies]
+lumen-os = { path = "../lumen-os", default-features = false, features = ["child"] }
 # Only for tests/dual_lang.rs: one `#[op]` bound into both engines.
-lumen-js = { path = "../lumen-js", default-features = false, features = ["embed"] }
+lumen-js = { path = "../lumen-js", default-features = false, features = ["embed", "compiler"] }

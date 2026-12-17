@@ -595,6 +595,7 @@ pub(crate) fn user_agent_mouse_event_with_state(
 
 /// Construct the real trusted WheelEvent used by WebDriver's wheel source.
 /// WebDriver deltas are CSS pixels, so the native event always uses pixel mode.
+#[cfg(any(test, feature = "testdriver"))]
 pub(crate) fn user_agent_wheel_event(
     ctx: &mut Ctx,
     view: Value,

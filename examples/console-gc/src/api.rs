@@ -1,8 +1,9 @@
 //! An example typed C binding to the same Entity graph as the Rust probe.
 //! See console_gc.h for pointer ownership and the single-thread contract.
 //! All pointers are opaque. The host never depends on Rust struct offsets.
-use super::{Entity, Gc, GcBox, GcPayload, Heap, Workspace, CHUNK_BYTES, FIELD_OFFSET};
+use super::{Entity, Gc, GcBox, Heap, Workspace};
 use alloc::boxed::Box;
+use lumen_vm::heap::inline;
 use core::{mem::ManuallyDrop, ptr};
 
 #[path = "record.rs"]
@@ -13,8 +14,7 @@ struct Scene {
     workspace: Workspace<Entity>,
     limit: usize,
     slab_bytes: usize,
-    fields: u8,
-    class: u8,
+    storage_bytes: u16,
 }
 
 type Actor = *const GcBox<Entity>;
@@ -33,39 +33,26 @@ extern "C" fn lumen_scene_open_fields(
     if !(1..=64).contains(&fields) {
         return ptr::null_mut();
     }
-    open(max_actors, max_chunks, fields)
+    open(max_actors, max_chunks, fields * core::mem::size_of::<f64>())
 }
 
-fn open(max_actors: usize, max_chunks: usize, fields: usize) -> *mut Scene {
-    // All actors of a scene share one class. The slab base and first slot
-    // are 8-aligned and each nonzero class has a stride divisible by 8.
-    const { assert!(lumen_vm::heap::SLOTS_OFF.is_multiple_of(8)) };
-    let class = if fields == 0 {
-        0
-    } else {
-        let needed = FIELD_OFFSET + fields * core::mem::size_of::<f64>();
-        let Some(class) = Entity::SLOT_SIZES.iter().position(|&n| n >= needed) else {
-            return ptr::null_mut();
-        };
-        class
-    };
-    let Some(slab_bytes) = max_chunks.checked_mul(CHUNK_BYTES) else {
-        return ptr::null_mut();
-    };
-    let Some(bytes) = max_actors.checked_mul(core::mem::size_of::<Gc<Entity>>()) else {
-        return ptr::null_mut();
-    };
-    if bytes == 0 || slab_bytes == 0 {
+#[no_mangle]
+extern "C" fn lumen_scene_open_bytes(max_actors: usize, max_chunks: usize, bytes: usize) -> *mut Scene {
+    if !(1..=512).contains(&bytes) {
         return ptr::null_mut();
     }
-    let Ok(workspace) = Workspace::fixed(bytes) else {
-        return ptr::null_mut();
-    };
-    if workspace.capacity_bytes() < bytes {
+    open(max_actors, max_chunks, bytes)
+}
+
+fn open(max_actors: usize, max_chunks: usize, storage_bytes: usize) -> *mut Scene {
+    if inline::class::<Entity>(storage_bytes).is_none() {
         return ptr::null_mut();
     }
+    let Some((workspace, slab_bytes)) = inline::fixed_limits::<Entity>(max_actors, max_chunks) else {
+        return ptr::null_mut();
+    };
     // SAFETY: this boxed scene never moves after the first allocation.
-    let Some(heap) = (unsafe { super::new_heap() }) else {
+    let Ok(heap) = (unsafe { Heap::for_embedding() }) else {
         return ptr::null_mut();
     };
     super::try_box(Scene {
@@ -73,8 +60,7 @@ fn open(max_actors: usize, max_chunks: usize, fields: usize) -> *mut Scene {
         workspace,
         limit: max_actors,
         slab_bytes,
-        fields: fields as u8,
-        class: class as u8,
+        storage_bytes: storage_bytes as u16,
     })
     .map_or(ptr::null_mut(), Box::into_raw)
 }
@@ -124,23 +110,10 @@ unsafe extern "C" fn lumen_actor_new(scene: *mut Scene, position: u32) -> Actor 
         position,
         ..Entity::default()
     };
-    let Ok(actor) = s.heap.try_alloc(s.class as usize, s.slab_bytes) else {
-        return ptr::null();
-    };
-    // SAFETY: the freshly reserved slot includes the requested tail.
-    // Initialize every field even on reuse. No poll can occur here.
-    actor.write(GcBox::new(entity));
-    if s.fields != 0 {
-        fields_ptr(actor).write_bytes(0, s.fields as usize);
+    match s.heap.try_alloc_inline(entity, s.storage_bytes as usize, s.slab_bytes) {
+        Ok(actor) => Gc::into_raw(actor),
+        Err(_) => ptr::null(),
     }
-    actor
-}
-
-// SAFETY: caller verified a live actor in a scene with a nonempty field
-// array. Derive the address from the slot pointer, never from a narrower
-// reference to just the header or Rust payload.
-unsafe fn fields_ptr(actor: Actor) -> *mut f64 {
-    actor.cast_mut().cast::<u8>().add(FIELD_OFFSET).cast()
 }
 
 #[no_mangle]
@@ -149,15 +122,27 @@ unsafe extern "C" fn lumen_actor_fields(
     actor: Actor,
     expected: usize,
 ) -> *mut f64 {
+    let Some(bytes) = expected.checked_mul(core::mem::size_of::<f64>()) else {
+        return ptr::null_mut();
+    };
+    lumen_actor_storage(scene, actor, bytes).cast()
+}
+
+#[no_mangle]
+unsafe extern "C" fn lumen_actor_storage(
+    scene: *const Scene,
+    actor: Actor,
+    expected: usize,
+) -> *mut u8 {
     let s = &*scene;
-    if expected == 0 || expected != s.fields as usize || actor.is_null() {
+    if expected == 0 || expected != s.storage_bytes as usize || actor.is_null() {
         return ptr::null_mut();
     }
     let handle = ManuallyDrop::new(Gc::from_raw(actor));
     if !s.heap.owns(&handle) {
         return ptr::null_mut();
     }
-    fields_ptr(actor)
+    inline::storage(actor)
 }
 
 #[no_mangle]

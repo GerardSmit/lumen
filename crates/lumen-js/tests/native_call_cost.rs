@@ -2,7 +2,6 @@
 //! natives must be zero, and the timings are printed for profiling (`--nocapture`, `--profile
 //! fast`). `LUMEN_CALL_BENCH_N` sets the loop count; `LUMEN_CALL_TRACE=1` prints the backtrace of
 //! the first allocation inside each measured loop.
-#![cfg(feature = "embed")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

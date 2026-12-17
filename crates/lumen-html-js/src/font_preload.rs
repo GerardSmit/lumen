@@ -241,6 +241,7 @@ pub(crate) fn pump(ctx:&mut Ctx,realm:&Rc<DomRealm>)->OpResult<usize> {
     Ok(count)
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;

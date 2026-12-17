@@ -60,6 +60,8 @@ static void chart(const struct lumen_measurements *stats) {
 #ifdef LUMEN_TESTS
 #define LUMEN_LINE(y, line) printf("%s\n", line)
 #define LUMEN_LOG(text) nocashMessage(text)
+#define LUMEN_TEST_HALT() for (;;) swiWaitForVBlank()
+#define LUMEN_TEST_CLOCK cpuGetTiming
 #include "test_report.h"
 #endif
 

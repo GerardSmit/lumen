@@ -10,8 +10,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
-    <Reference Include="$(TestDir)/System.Numerics.Vectors.Tests.dll" />
-    <Reference Include="$(TestDir)/TestUtilities.dll" />
+    <Reference Include="$(TestAssembly)" />
+    <Reference Include="$(TestDir)/TestUtilities.dll" Condition="Exists('$(TestDir)/TestUtilities.dll')" />
     <Reference Include="$(TestDir)/xunit.core.dll" />
     <Reference Include="$(TestDir)/xunit.assert.dll" />
     <Reference Include="$(TestDir)/xunit.abstractions.dll" />

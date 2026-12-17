@@ -84,13 +84,19 @@ pub mod bindings {
         }
     }
 
-    fn digest_algorithm(name: &str) -> Option<lumen_common::hash::Algo> {
-        use lumen_common::hash::Algo;
+    type DigestFn = fn(&[u8]) -> Vec<u8>;
+
+    fn digest_algorithm(name: &str) -> Option<DigestFn> {
+        use lumen_common::sha::{Digest, Sha1, Sha256, Sha384, Sha512};
+
+        fn bytes<D: Digest>(data: &[u8]) -> Vec<u8> {
+            D::digest(data).to_vec()
+        }
         match name.to_ascii_uppercase().as_str() {
-            "SHA-1" => Some(Algo::Sha1),
-            "SHA-256" => Some(Algo::Sha256),
-            "SHA-384" => Some(Algo::Sha384),
-            "SHA-512" => Some(Algo::Sha512),
+            "SHA-1" => Some(bytes::<Sha1>),
+            "SHA-256" => Some(bytes::<Sha256>),
+            "SHA-384" => Some(bytes::<Sha384>),
+            "SHA-512" => Some(bytes::<Sha512>),
             _ => None,
         }
     }
@@ -113,7 +119,7 @@ pub mod bindings {
             )
         })?;
         let digest = ctx
-            .with_buffer_source_bytes(data, |bytes| lumen_common::hash::digest(algo, bytes))
+            .with_buffer_source_bytes(data, algo)
             .ok_or_else(|| OpError::type_error("digest expects a BufferSource"))?;
         Ok(ctx.make_array_buffer_from(digest))
     }

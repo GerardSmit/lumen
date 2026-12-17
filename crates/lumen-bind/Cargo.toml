@@ -10,10 +10,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-lumen-common = { path = "../lumen-common" }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"] }
 lumen-bind-macros = { path = "macros" }
 
 [features]
+# Compiler-side freestanding C declarations, independent of hosted adapters.
+freestanding = []
+integer-output = ["freestanding"]
 # The macros record each parameter's, result's and constant's static type ([`Ty`]) in the
 # descriptors; without it every type reads as `Ty::Any`.
 types = []

@@ -1,9 +1,10 @@
 //! Primitive min/max operations. The caller chooses how to handle ties and
 //! unordered operands, and owns argument coercion and error handling.
 
+#[cfg(feature = "hosted")]
 use crate::bytecode::Lang;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extremum {
     Min,
     Max,
@@ -29,6 +30,14 @@ impl Extremum {
     ieee!(ieee_f32, f32);
     ieee!(ieee_f64, f64);
 
+    /// Identity of a reduction that propagates NaN and orders signed zeros.
+    pub const fn identity_f64(self) -> f64 {
+        match self {
+            Self::Min => f64::INFINITY,
+            Self::Max => f64::NEG_INFINITY,
+        }
+    }
+
     /// Update a running extremum only on a strict improvement. The first
     /// value wins ties (including signed zeros) and unordered comparisons.
     #[inline(always)]
@@ -46,6 +55,7 @@ impl Extremum {
 
     /// Fast path for a homogeneous argument list of primitive integers or
     /// floats. Mixed values and objects need the language's comparison rules.
+    #[cfg(feature = "hosted")]
     #[inline]
     pub fn ordered_args<L: Lang>(self, args: &[L::Value]) -> Option<L::Value> {
         if L::HAS_INT {
@@ -56,6 +66,7 @@ impl Extremum {
         self.reduce(args, L::num).map(L::from_num)
     }
 
+    #[cfg(any(feature = "hosted", test))]
     #[inline]
     fn reduce<T: PartialOrd, V>(self, args: &[V], unbox: impl Fn(&V) -> Option<T>) -> Option<T> {
         let (first, rest) = args.split_first()?;

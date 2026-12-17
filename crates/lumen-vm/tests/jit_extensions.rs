@@ -60,3 +60,36 @@ fn branch_can_enter_in_the_middle_of_adjacent_extensions() {
         assert!(p.jit.has_code());
     }
 }
+
+#[test]
+fn retry_a_blocked_extension_without_replaying_completed_members() {
+    use lumen_vm::bytecode::coroutine;
+    use lumen_vm::exec::{Resume, Suspend};
+
+    for mode in [JitMode::Off, JitMode::Eager] {
+        for grouped in [false, true] {
+            let mut toy = Toy { jit: ToyJit(mode), blocked_adds: 2, ..Toy::default() };
+            let mut b = Builder::<Toy>::new("retry", 2, false);
+            if grouped {
+                b.ext(EXT_ADDI, 0, 0, 3);
+            }
+            b.ext(EXT_ADDI, 1, 0, 5);
+            if grouped {
+                b.ext(EXT_ADDI, 0, 0, 7);
+            }
+            b.abc(Op::Add, 0, 0, 1);
+            b.abc(Op::Return, 0, 2, 0);
+            let p = build(b);
+            let mut co = coroutine(&mut toy, func(p.clone()), &[num(1.0), num(0.0)]).unwrap();
+            for left in [1, 0] {
+                assert!(matches!(co.resume(&mut toy, Resume::Next(num(999.0))), Suspend::Yield(Value::Nil)));
+                assert_eq!(toy.blocked_adds, left);
+            }
+            let expected = num(if grouped { 20.0 } else { 7.0 });
+            assert!(matches!(co.resume(&mut toy, Resume::Next(num(999.0))), Suspend::Done(v) if v == expected));
+            if mode == JitMode::Eager {
+                assert!(p.jit.has_code());
+            }
+        }
+    }
+}

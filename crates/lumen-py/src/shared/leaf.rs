@@ -108,22 +108,9 @@ pub(super) unsafe extern "C" fn int_bits_leaf(_lang: *mut u8, proto: *const u8, 
     let (x, y) = (*x, *y);
     let op = op_of(w);
     let k = if op >= super::ext::INPLACE_BASE { op - super::ext::INPLACE_BASE } else { op - super::ext::BIN_BASE };
-    let Some(v) = int_bits(k, x, y) else { return 1 };
+    let Some(v) = super::lang::int_bits(k, x, y) else { return 1 };
     *regs.add(a_of(w) as usize) = Value::Int(v);
     0
-}
-
-/// `x op y` for the bitwise binary operator of index `k`, when there is nothing to raise and the
-/// result fits.
-pub(super) fn int_bits(k: u8, x: i64, y: i64) -> Option<i64> {
-    Some(match super::translate::binop_of(k) {
-        crate::ast::BinOp::BitAnd => x & y,
-        crate::ast::BinOp::BitOr => x | y,
-        crate::ast::BinOp::BitXor => x ^ y,
-        crate::ast::BinOp::RShift if y >= 0 => x >> y.min(63),
-        crate::ast::BinOp::LShift if (0..63).contains(&y) && (x << y) >> y == x => x << y,
-        _ => return None,
-    })
 }
 
 /// Whether [`int_bits_leaf`] covers binary operator index `k`.

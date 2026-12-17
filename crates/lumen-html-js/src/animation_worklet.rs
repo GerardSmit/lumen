@@ -115,9 +115,15 @@ fn ensure_scope(ctx: &mut Ctx, state: &Rc<RefCell<WorkletState>>) -> OpResult<Re
 
 #[lumen_bind::class(name = "Worklet", hint(js(webidl)))]
 pub(crate) struct DomAnimationWorklet { loader: WorkletLoader }
+#[cfg(feature = "image")]
 type ModuleLoader = Rc<dyn Fn(&mut Ctx, &str, &str) -> OpResult<Value>>;
-enum WorkletLoader { Animation(Rc<RefCell<WorkletState>>), Other(ModuleLoader) }
+enum WorkletLoader {
+    Animation(Rc<RefCell<WorkletState>>),
+    #[cfg(feature = "image")]
+    Other(ModuleLoader),
+}
 
+#[cfg(feature = "image")]
 pub(crate) fn new_worklet(ctx: &mut Ctx, loader: ModuleLoader) -> Value {
     ctx.new_instance(DomAnimationWorklet { loader: WorkletLoader::Other(loader) })
 }
@@ -149,6 +155,7 @@ impl DomAnimationWorklet {
     fn load_module(&self, ctx: &mut Ctx, input: &str, credentials: &str) -> OpResult<Value> {
         let state = match &self.loader {
             WorkletLoader::Animation(state) => state,
+            #[cfg(feature = "image")]
             WorkletLoader::Other(loader) => return loader(ctx, input, credentials),
         };
         let owner = state.borrow().owner.upgrade()
@@ -658,6 +665,7 @@ mod tests {
         assert_eq!(requests[1].2, "include");
     }
 
+    #[cfg(feature = "bundled-fonts")]
     #[test]
     fn animation_worklet_scroll_geometry_and_inactive_source_drive_shared_sampling() {
         let (mut engine, realm) = setup("registerAnimator('scroll',class{animate(time,effect){effect.localTime=time}});");

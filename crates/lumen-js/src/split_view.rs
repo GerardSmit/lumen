@@ -301,6 +301,7 @@ fn materialize(o: &Gc) {
 
 /// `o.length` when `o` is a split view (its stored own `length` data property).
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn view_length(o: &Gc) -> Option<Value> {
     let b = o.try_borrow().ok()?;
     if b.exotic != Exotic::SplitView {
@@ -371,7 +372,7 @@ pub(crate) fn index_of_key(view: &SplitView, key: &str) -> Option<usize> {
     (k < view.len()).then_some(k)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::{Completion, Engine};
 

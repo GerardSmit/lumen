@@ -109,7 +109,7 @@ impl<T> SettingsModuleMap<T> {
     }
     pub(crate) fn values(&self)->impl Iterator<Item=&T> { self.for_settings(self.settings) }
     pub(crate) fn len(&self)->usize { self.values().count() }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn clear(&mut self) { self.maps.remove(&self.settings); }
 }
 impl<T,K:ModuleLookup+?Sized> std::ops::Index<&K> for SettingsModuleMap<T> {
@@ -301,9 +301,7 @@ impl Interp {
     pub fn run_prepared_module_for_host(&mut self, source: &str, record_key: &str, module_url: &str,
         resolution_url: &str, context: Option<Rc<crate::ClassicScriptContext>>)
         -> Result<crate::ModuleEvaluationHandle, crate::ParseError> {
-        if crate::native_ops::dynamic_code_disabled() {
-            return Err(crate::ParseError { message: "dynamic code is unavailable in native execution".into(), line: 0, at_eof: false });
-        }
+        crate::native_ops::require_compiler(crate::native_ops::DYNAMIC_CODE)?;
         let previous = std::mem::replace(&mut self.classic_script_context, context);
         let result = self.start_module_with_base(record_key, source, module_url, resolution_url, true);
         self.classic_script_context = previous;
@@ -376,14 +374,7 @@ impl Interp {
         // synchronous graph runs directly.
         // Pre-create every graph member's evaluation promise, so a dynamic import of a
         // not-yet-executed batch member waits for the batch instead of executing it early.
-        let mut graph = Vec::new();
-        self.collect_eager_graph(record_key, &mut graph);
-        for m in &graph {
-            if !self.module_recs[m].evaluated && self.module_recs[m].top_promise.is_none() {
-                let p = self.new_promise();
-                self.module_recs.get_mut(m).unwrap().top_promise = Some(p);
-            }
-        }
+        self.prepare_evaluation(record_key);
         let top = self.module_recs[record_key].top_promise.clone().unwrap();
         if observe_for_host {
             self.observe_promise_for_host(&top);
@@ -391,6 +382,29 @@ impl Interp {
         let mut stack = Vec::new();
         self.inner_module_evaluation_async(record_key, &mut stack, &mut 0);
         Ok((self.module_recs[record_key].ns.clone(), top))
+    }
+
+    /// Set up a single evaluation batch. Dependencies communicate their
+    /// failures through the DFS result or the async parent list. Their
+    /// private synchronization promises have no independent JS observer.
+    /// The entry promise and every public import() keep normal tracking.
+    fn prepare_evaluation(&mut self, entry: &ModuleKey) {
+        let mut graph = Vec::new();
+        self.collect_eager_graph(entry, &mut graph);
+        for key in graph {
+            self.prepare_evaluation_promise(&key, &key != entry);
+        }
+    }
+
+    fn prepare_evaluation_promise(&mut self, key: &ModuleKey, internal: bool) {
+        let record = &self.module_recs[key];
+        if !record.evaluated && record.top_promise.is_none() {
+            let promise = self.new_promise();
+            if internal {
+                self.mark_promise_handled(&promise);
+            }
+            self.module_recs.get_mut(key).unwrap().top_promise = Some(promise);
+        }
     }
 
     /// Every module in `key`'s dependency graph (including itself), depth-first.
@@ -471,7 +485,7 @@ impl Interp {
     /// Parse `key` and, transitively, every dependency — registering each module's environment,
     /// namespace object, and export tables. No user code runs and no linking happens yet, so a later
     /// ResolveExport can see the whole graph. Idempotent per key.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     fn parse_and_register(&mut self, key: &str, src: Option<String>) -> Result<(), Abrupt> {
         let mut added = Vec::new();
         let result = self.parse_and_register_graph(&ModuleKey::from(key), key, key, src, &mut added);
@@ -1624,60 +1638,23 @@ impl Interp {
                 .filter(|d| dep_keys.contains(d))
                 .collect()
         };
-        for dep in &order {
-            if deferred.contains(dep) {
-                self.defer_async_deps(key, dep, stack, index);
-                continue;
-            }
-            self.inner_module_evaluation_async(dep, stack, index);
-            if self.module_recs[&dep].on_stack {
-                // Still on the DFS stack: same strongly-connected component. An in-cycle
-                // dependency that already parked at a top-level await still counts as pending.
-                let danc = self.module_recs[&dep].dfs_anc;
-                {
+        let remaining = dep_keys.iter().filter(|dep| deferred.contains(dep) && !order.contains(dep));
+        for dep in order.iter().chain(remaining) {
+            let result = if deferred.contains(dep) {
+                self.defer_async_deps(key, dep, stack, index)
+            } else {
+                self.inner_module_evaluation_async(dep, stack, index);
+                if self.module_recs[dep].on_stack {
+                    let ancestor = self.module_recs[dep].dfs_anc;
                     let rec = self.module_recs.get_mut(key).unwrap();
-                    rec.dfs_anc = rec.dfs_anc.min(danc);
+                    rec.dfs_anc = rec.dfs_anc.min(ancestor);
                 }
-                let dep_parked = {
-                    let d = &self.module_recs[&dep];
-                    d.async_order.is_some() && !d.evaluated
-                };
-                if dep_parked {
-                    self.module_recs.get_mut(key).unwrap().pending_async += 1;
-                    self.module_recs
-                        .get_mut(&dep)
-                        .unwrap()
-                        .async_parents
-                        .push(key.clone());
-                }
-                continue;
-            }
-            // Completed (or async-parked) dependency: waiting attaches to its CYCLE ROOT.
-            let root = self.module_recs[&dep]
-                .cycle_root
-                .clone()
-                .unwrap_or_else(|| dep.clone());
-            let (dep_err, dep_done, dep_async) = {
-                let d = &self.module_recs[&root];
-                (d.eval_error.clone(), d.evaluated, d.async_order.is_some())
+                self.wait_for_dependency(key, dep)
             };
-            if let Some(err) = dep_err {
+            if let Err(error) = result {
                 self.finish_scc(key, stack);
-                self.async_module_rejected(key, err);
+                self.async_module_rejected(key, error);
                 return;
-            }
-            if !dep_done && dep_async {
-                self.module_recs.get_mut(key).unwrap().pending_async += 1;
-                self.module_recs
-                    .get_mut(&root)
-                    .unwrap()
-                    .async_parents
-                    .push(key.clone());
-            }
-        }
-        for dep in &dep_keys {
-            if deferred.contains(dep) && !order.contains(dep) {
-                self.defer_async_deps(key, dep, stack, index);
             }
         }
         let has_tla = self.module_recs[key].has_tla;
@@ -1691,6 +1668,24 @@ impl Interp {
         self.finish_scc(key, stack);
     }
 
+    /// Before an SCC is popped, a failed or parked member is observed
+    /// directly. After that all members defer to the same cycle root.
+    /// Multiple imports of the same dependency need one completion.
+    fn wait_for_dependency(&mut self, parent: &ModuleKey, dep: &ModuleKey) -> Result<(), Value> {
+        let root = self.module_recs[dep].cycle_root.as_ref().unwrap_or(dep).clone();
+        let d = &self.module_recs[&root];
+        if let Some(error) = &d.eval_error {
+            return Err(error.clone());
+        }
+        if &root != parent && !d.evaluated && d.async_order.is_some()
+            && !d.async_parents.contains(parent)
+        {
+            self.module_recs.get_mut(parent).unwrap().pending_async += 1;
+            self.module_recs.get_mut(&root).unwrap().async_parents.push(parent.clone());
+        }
+        Ok(())
+    }
+
     /// `import defer`: the deferred module's own evaluation waits for a namespace access, but
     /// every module in its subgraph with top-level await evaluates NOW — and the deferring
     /// parent pends on each (so the later synchronous evaluation meets no pending async dep).
@@ -1700,45 +1695,18 @@ impl Interp {
         dep: &ModuleKey,
         stack: &mut Vec<ModuleKey>,
         index: &mut usize,
-    ) {
+    ) -> Result<(), Value> {
         let mut graph = Vec::new();
         self.collect_graph(dep, &mut graph);
         for m in graph {
             if !self.module_recs[&m].has_tla {
                 continue;
             }
-            if !self.module_recs[&m].evaluated && self.module_recs[&m].top_promise.is_none() {
-                let p = self.new_promise();
-                self.module_recs.get_mut(&m).unwrap().top_promise = Some(p);
-            }
+            self.prepare_evaluation_promise(&m, true);
             self.inner_module_evaluation_async(&m, stack, index);
-            if self.module_recs[&m].on_stack {
-                continue;
-            }
-            let root = self.module_recs[&m]
-                .cycle_root
-                .clone()
-                .unwrap_or_else(|| m.clone());
-            let (dep_err, dep_done, dep_async) = {
-                let d = &self.module_recs[&root];
-                (d.eval_error.clone(), d.evaluated, d.async_order.is_some())
-            };
-            if dep_err.is_some() || dep_done || !dep_async {
-                continue;
-            }
-            let already = self.module_recs[&root]
-                .async_parents
-                .iter()
-                .any(|p| p == parent);
-            if !already {
-                self.module_recs.get_mut(parent).unwrap().pending_async += 1;
-                self.module_recs
-                    .get_mut(&root)
-                    .unwrap()
-                    .async_parents
-                    .push(parent.clone());
-            }
+            self.wait_for_dependency(parent, &m)?;
         }
+        Ok(())
     }
 
     /// If `key` is its component's root, pop the SCC off the DFS stack and stamp each member's
@@ -1930,14 +1898,7 @@ impl Interp {
         if rec.has_tla {
             // The async module (and its own graph) evaluates through the batch machinery — the
             // deferring parent does NOT wait on it.
-            let mut graph = Vec::new();
-            self.collect_eager_graph(key, &mut graph);
-            for m in &graph {
-                if !self.module_recs[m].evaluated && self.module_recs[m].top_promise.is_none() {
-                    let p = self.new_promise();
-                    self.module_recs.get_mut(m).unwrap().top_promise = Some(p);
-                }
-            }
+            self.prepare_evaluation(key);
             self.inner_module_evaluation_async(key, &mut Vec::new(), &mut 0);
             return Ok(());
         }
@@ -2223,14 +2184,7 @@ impl Interp {
         }
         // Same batch machinery as a top-level Evaluate(): pre-create the graph's promises and
         // run InnerModuleEvaluation (awaits park; siblings continue; ancestors cascade).
-        let mut graph = Vec::new();
-        self.collect_eager_graph(key, &mut graph);
-        for m in &graph {
-            if !self.module_recs[m].evaluated && self.module_recs[m].top_promise.is_none() {
-                let p = self.new_promise();
-                self.module_recs.get_mut(m).unwrap().top_promise = Some(p);
-            }
-        }
+        self.prepare_evaluation(key);
         self.inner_module_evaluation_async(key, &mut Vec::new(), &mut 0);
         self.module_recs[key]
             .top_promise
@@ -2619,7 +2573,7 @@ fn file_url(key: &str) -> String {
     lumen_common::url::file_url_of_local_path(key)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod body_retirement_tests {
     use super::*;
 
@@ -2845,7 +2799,7 @@ mod body_retirement_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod namespace_lifetime_tests {
     use super::*;
 

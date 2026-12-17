@@ -252,6 +252,7 @@ impl Interp {
                 set!(a, v);
             }
             FOR_ITER => {
+                #[cfg(feature = "jit")]
                 if let Some(e) = self.sh.leaf_err.take() {
                     return Err(e);
                 }

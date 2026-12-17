@@ -2,8 +2,11 @@
 //! start right after its arguments, so a call copies nothing), the call-frame stack, the handler
 //! stack, and the coroutine transfer state. A coroutine is a whole parked `Thread`.
 
+#[cfg(feature = "jit")]
 use super::jit::{self, Outcome};
-use super::run::{dispatch, enter, finish_native, native, other, pop_return, ret_move, Exit};
+use super::run::{dispatch, enter, native_sync, ret_move, Exit};
+#[cfg(feature = "jit")]
+use super::run::{finish_native, other, pop_return};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
 use super::stack::Stack;
 use super::step;
@@ -99,9 +102,11 @@ pub struct Thread<L: Lang> {
     pub(super) max_depth: u32,
     pub(super) yieldable: bool,
     /// Frames of native code called directly from native code.
+    #[cfg(feature = "jit")]
     pub(super) jit: jit::Slab<L>,
     /// `frames.len()` while the innermost frame's native code makes a call (0: none; see
     /// `Thread::native_caller`).
+    #[cfg(feature = "jit")]
     pub(super) native_caller: u32,
     /// Poll requests (`debug::attn` bits), shared with the JIT's backedge poll.
     pub(super) attention: u32,
@@ -144,7 +149,9 @@ impl<L: Lang> Thread<L> {
             limit: 0,
             max_depth: DEFAULT_MAX_DEPTH,
             yieldable: false,
+            #[cfg(feature = "jit")]
             jit: jit::Slab::default(),
+            #[cfg(feature = "jit")]
             native_caller: 0,
             attention: 0,
             entry_budget: crate::exec::tier::ENTRY_BUDGET,
@@ -172,6 +179,24 @@ impl<L: Lang> Thread<L> {
     /// Whether `Yield` may suspend this thread.
     pub fn yieldable(&self) -> bool {
         self.yieldable
+    }
+
+    /// Request a register-transparent pause at the current language poll.
+    /// Only the outermost loop can park. A synchronous callback may have
+    /// borrowed the caller's stack and must run to completion.
+    #[inline]
+    pub fn yield_at_poll(&mut self) -> bool {
+        if L::YIELD_AT_POLL && self.yieldable && self.nest == 1 {
+            self.attention |= super::debug::attn::YIELD;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn yield_pending(&self) -> bool {
+        L::YIELD_AT_POLL && self.attention & super::debug::attn::YIELD != 0 && self.nest == 1 && self.yieldable
     }
 
     /// Dispatch loops running on this thread (a yield only suspends from the outermost).
@@ -307,6 +332,14 @@ impl<L: Lang> Thread<L> {
         self.frames.last().map(|f| (f.func as usize, f.base as usize))
     }
 
+    /// Additional storage retained by a fixed-argument tail transfer.
+    /// A variadic frame can also have a gap below its register window.
+    #[inline]
+    pub fn tail_owner(&self) -> Option<&L::Value> {
+        let f = self.frames.last()?;
+        (f.base == f.func + 2 && !f.proto().vararg).then(|| &self.stack[f.func as usize + 1])
+    }
+
     /// Take the value of register `r` of the innermost frame, leaving the empty value: a slow
     /// hook releasing the frame's own reference to an operand it holds a copy of, so that copy
     /// is the only one (Python's `s += x` growing a string in place).
@@ -400,6 +433,7 @@ impl<L: Lang> Thread<L> {
         self.clear(0, self.stack.len());
         self.top = 0;
         self.floor = 0;
+        self.attention &= !super::debug::attn::YIELD;
         self.resume = None;
         self.out.clear();
         self.extra.clear();
@@ -582,9 +616,7 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                 };
             }
             Callee::Native => {
-                th.floor = func + 1;
-                th.top = func + 1 + nargs;
-                match lang.call_native(th, NativeCall { func, nargs }) {
+                match native_sync(lang, th, func, nargs) {
                     Ok(NativeRet::Return(n)) => return Ok(native_rets(th, func, n)),
                     Ok(NativeRet::Yield(_)) => {
                         let e = lang.vm_error(VmError::YieldOutside);
@@ -610,6 +642,7 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
 /// makes it (`want` results placed at `func`, `-1`: all, setting the top), but running a
 /// bytecode callee in a nested loop: native code's calls. The error says whether the call
 /// itself raised it (a native, an uncallable value, overflow) rather than a bytecode callee.
+#[cfg(feature = "jit")]
 pub(super) fn call_at<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
@@ -657,7 +690,7 @@ pub(super) fn call_at<L: Lang>(
                     Err(e) => Err((e, false)),
                 };
             }
-            Callee::Native => match native(lang, th, func, nargs) {
+            Callee::Native => match native_sync(lang, th, func, nargs) {
                 Ok(NativeRet::Return(n)) => {
                     // SAFETY: the native's results are the top `n` slots.
                     unsafe { finish_native(th, func, n, want) };

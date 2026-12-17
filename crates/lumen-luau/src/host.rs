@@ -110,13 +110,29 @@ pub mod conformance {
     /// Whether the calling function runs as native code (`luaG_isnative(L, 1)`).
     #[op]
     pub fn is_native(rt: &mut LuauCtx) -> bool {
-        rt.caller_is_native()
+        #[cfg(feature = "jit")]
+        {
+            rt.caller_is_native()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = rt;
+            false
+        }
     }
 
     /// `is_native()`, waived (true) when the script runs without code generation.
     #[op]
     pub fn is_native_if_supported(rt: &mut LuauCtx) -> bool {
-        !rt.native_all || rt.caller_is_native()
+        #[cfg(feature = "jit")]
+        {
+            !rt.native_all || rt.caller_is_native()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = rt;
+            true
+        }
     }
 
     /// Light userdata from a number or an object's identity (`tables.luau`).
@@ -169,10 +185,15 @@ const NATIVE_ONLY: [&str; 3] = ["native.luau", "native_types.luau", "native_atom
 /// would skip the script: a native-only one without a JIT.
 pub fn setup(rt: &mut Runtime, name: &str) -> bool {
     if NATIVE_ONLY.contains(&name) {
-        if !rt.codegen_supported() {
-            return false;
+        #[cfg(not(feature = "jit"))]
+        return false;
+        #[cfg(feature = "jit")]
+        {
+            if !rt.codegen_supported() {
+                return false;
+            }
+            rt.native_all = true;
         }
-        rt.native_all = true;
     }
     rt.compile_opts.type_info_level = 1;
     if matches!(name, "pcall.luau" | "tables.luau") {
@@ -188,6 +209,7 @@ pub fn setup(rt: &mut Runtime, name: &str) -> bool {
             setup_vector_helpers(rt);
             udata::install(rt, &[("vec2", "vec2"), ("vertex", "vertex")]);
         }
+        #[cfg(feature = "jit")]
         "native_atomic_calls.luau" => {
             setup_vector_helpers(rt);
             udata::install(rt, &[("vec2", "vec2"), ("vertex", "vertex")]);

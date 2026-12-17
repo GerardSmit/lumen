@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+#[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, FloatMod, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::*;
 use lumen_vm::exec::{Coroutine, FramePool, IcSlot, Suspend};
@@ -124,9 +125,11 @@ pub const EXT_OWNER_ADOPT: u8 = EXT_BASE + 13;
 
 /// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
 /// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
+#[cfg(feature = "jit")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToyJit(pub JitMode);
 
+#[cfg(feature = "jit")]
 impl Default for ToyJit {
     fn default() -> Self {
         ToyJit(if env!("CARGO_CRATE_NAME").ends_with("_jit") {
@@ -139,6 +142,7 @@ impl Default for ToyJit {
 
 /// Where a `Value::Cell`'s value sits relative to the `Rc` pointer in its payload (`RefCell`'s
 /// layout is Rust's choice, so measure it).
+#[cfg(feature = "jit")]
 fn cell_offset() -> i32 {
     let rc = Rc::new(RefCell::new(Value::Nil));
     let value = rc.as_ptr() as usize;
@@ -149,6 +153,7 @@ fn cell_offset() -> i32 {
 }
 
 /// Where a `Value::Func`'s closure sits relative to the `Rc` pointer in its payload.
+#[cfg(feature = "jit")]
 fn closure_offset() -> i32 {
     let rc = Rc::new(0u64);
     let value = Rc::as_ptr(&rc) as usize;
@@ -159,7 +164,10 @@ fn closure_offset() -> i32 {
 
 /// Whether this binary forces eager compilation.
 pub fn jit_eager() -> bool {
-    ToyJit::default().0 == JitMode::Eager
+    #[cfg(feature = "jit")]
+    return ToyJit::default().0 == JitMode::Eager;
+    #[cfg(not(feature = "jit"))]
+    false
 }
 
 #[derive(Default)]
@@ -174,6 +182,8 @@ pub struct Toy {
     pub hot_entries: u32,
     pub hot_backedges: u32,
     pub slow_adds: u32,
+    /// Simulate an unavailable dependency before a slow extension can run.
+    pub blocked_adds: u32,
     pub global_misses: u32,
     /// Calls of the math natives that went through the native call protocol.
     pub math_calls: u32,
@@ -181,6 +191,9 @@ pub struct Toy {
     pub native_leaves: u32,
     /// `Lang::safepoint` calls.
     pub safepoints: u32,
+    /// Optional synchronous re-entry on the next poll.
+    pub on_poll: Option<fn(&mut Toy, &mut Thread<Toy>) -> Result<(), Value>>,
+    #[cfg(feature = "jit")]
     pub jit: ToyJit,
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Toy>,
 }
@@ -222,6 +235,10 @@ fn to_text(v: &Value) -> Option<String> {
 }
 
 impl Toy {
+    fn retain_owner(&mut self, owner: &Value) {
+        self.retained.push(owner.clone());
+    }
+
     pub fn set_global(&mut self, name: &str, v: Value) {
         match self.global_names.get(name) {
             Some(&i) => self.globals[i] = v,
@@ -243,9 +260,13 @@ impl Lang for Toy {
     type ProtoData = ();
 
     const HAS_INT: bool = TOY_INT;
+    const YIELD_AT_POLL: bool = true;
+    #[cfg(feature = "jit")]
+    const JIT_FACTS: bool = TOY_FACTS;
     // The int variant promotes overflow, so only opt in for the float toy.
     const TYPED_ARITH: bool = !TOY_INT;
 
+    #[cfg(feature = "jit")]
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 2,
         nil_tag: 0,
@@ -287,24 +308,27 @@ impl Lang for Toy {
         vector: None,
     });
 
+    #[cfg(feature = "jit")]
     fn jit_pin_operand(i: &Insn) -> Option<u8> {
         (i.opcode() == EXT_OWNER_XFER).then_some(i.a() as u8)
     }
 
+    #[cfg(feature = "jit")]
     fn jit_transfer_pin(&mut self, owner: &Value) {
-        self.retained.push(owner.clone());
+        self.retain_owner(owner);
     }
 
+    #[cfg(feature = "jit")]
     fn jit_adopt_dst(i: &Insn) -> Option<u8> {
         (i.opcode() == EXT_OWNER_ADOPT).then_some(i.a() as u8)
     }
 
+    #[cfg(feature = "jit")]
     fn jit_can_adopt_pin(&self, owner: &Value) -> bool {
         self.retained.is_empty() && matches!(owner, Value::Table(_))
     }
 
-    fn jit_memory(i: &Insn) -> Option<jit::MemoryOp> {
-        use jit::{MemoryBase, MemoryOp};
+    fn jit_memory(i: &Insn) -> Option<MemoryOp> {
         if !matches!(i.opcode(), EXT_FIELD_LOAD | EXT_FIELD_STORE | EXT_FIELD_SHIFT | EXT_FIELD_ADDR) {
             return None;
         }
@@ -323,10 +347,10 @@ impl Lang for Toy {
                 base: base(i.b(), 0), dst: i.a() as u8, tag: 10,
             }),
             EXT_FIELD_LOAD if i.c() < 3 => Some(MemoryOp::Load {
-                base: base(i.b(), i.c()), dst: i.a() as u8, tag: 2, width: lumen_vm::bytecode::jit::MemWidth::Wide,
+                base: base(i.b(), i.c()), dst: i.a() as u8, tag: 2, width: MemWidth::Wide,
             }),
             EXT_FIELD_STORE if i.c() < 3 => Some(MemoryOp::Store {
-                base: base(i.a(), i.c()), src: i.b() as u8, tag: 2, width: lumen_vm::bytecode::jit::MemWidth::Wide,
+                base: base(i.a(), i.c()), src: i.b() as u8, tag: 2, width: MemWidth::Wide,
             }),
             EXT_FIELD_SHIFT => Some(MemoryOp::Copy {
                 dst: base(i.a(), 1), src: Some(base(i.a(), 0)), bytes: 16,
@@ -335,6 +359,7 @@ impl Lang for Toy {
         }
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext(insn: &Insn) -> ExtJit {
         match insn.opcode() {
             EXT_OWNER_ADOPT | EXT_FIELD_ADDR | EXT_FIELD_LOAD => ExtJit::Call { writes: Some((insn.a() as u8, 1)), branch: None },
@@ -350,6 +375,7 @@ impl Lang for Toy {
         }
     }
 
+    #[cfg(feature = "jit")]
     fn jit_ext_fast(insn: &Insn) -> bool {
         matches!(insn.opcode(), EXT_ADDI | EXT_BAD)
     }
@@ -368,6 +394,7 @@ impl Lang for Toy {
     }
 
     #[inline(always)]
+    #[cfg(feature = "jit")]
     fn jit_mode(&self) -> JitMode {
         self.jit.0
     }
@@ -782,6 +809,10 @@ impl Lang for Toy {
         match i.opcode() {
             // R(A) = R(B) + C
             EXT_ADDI => {
+                if i.a() != 0 && self.blocked_adds != 0 && th.yield_at_poll() {
+                    self.blocked_adds -= 1;
+                    return Ok(ExtFlow::Jump(cx.pc));
+                }
                 self.slow_adds += 1;
                 let v = th.slot(cx.base + i.b()).num() + i.c() as f64;
                 th.set_slot(cx.base + i.a(), Value::Num(v));
@@ -825,7 +856,7 @@ impl Lang for Toy {
                 Ok(ExtFlow::Next)
             }
             EXT_OWNER_XFER => {
-                self.jit_transfer_pin(th.slot(cx.base + i.a()));
+                self.retain_owner(th.slot(cx.base + i.a()));
                 Ok(ExtFlow::Next)
             }
             EXT_FIELD_LOAD => {
@@ -881,8 +912,11 @@ impl Lang for Toy {
         Some(&mut self.pool)
     }
 
-    fn safepoint(&mut self, _: &mut Thread<Self>) -> Result<(), Value> {
+    fn safepoint(&mut self, th: &mut Thread<Self>) -> Result<(), Value> {
         self.safepoints += 1;
+        if let Some(callback) = self.on_poll.take() {
+            return callback(self, th);
+        }
         Ok(())
     }
 }

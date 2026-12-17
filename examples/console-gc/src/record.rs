@@ -72,6 +72,38 @@ unsafe extern "C" fn lumen_run_record(update: Option<Update>) -> u32 {
 }
 
 #[test]
+fn numeric_storage_uses_exact_bytes_and_requires_a_live_actor() {
+    // SAFETY: all accesses use the matching scene and an owned actor.
+    unsafe {
+        for size in [0, 513, usize::MAX] {
+            assert!(lumen_scene_open_bytes(1, 1, size).is_null());
+        }
+        for size in [1, 12, 28, 32, 63, 512] {
+            let scene = lumen_scene_open_bytes(1, 1, size);
+            assert!(!scene.is_null());
+            let actor = lumen_actor_new(scene, 42);
+            assert!(!actor.is_null());
+            assert!(lumen_actor_storage(scene, actor, size + 1).is_null());
+            assert!(lumen_actor_fields(scene, actor, usize::MAX).is_null());
+            let raw = lumen_actor_storage(scene, actor, size);
+            assert!(!raw.is_null());
+            assert_eq!(raw.addr() % 8, 0);
+            raw.write_bytes(0xab, size);
+            assert_eq!(lumen_scene_collect(scene), 1);
+            let raw = lumen_actor_storage(scene, actor, size);
+            assert_eq!(*raw.add(size - 1), 0xab);
+            lumen_actor_release(actor);
+            let actor = lumen_actor_new(scene, 24);
+            let raw = lumen_actor_storage(scene, actor, size);
+            assert!(!raw.is_null());
+            assert!(core::slice::from_raw_parts(raw, size).iter().all(|&b| b == 0));
+            lumen_actor_release(actor);
+            assert_eq!(lumen_scene_close(scene), 1);
+        }
+    }
+}
+
+#[test]
 fn actor_fields_are_bounded_aligned_and_cleared_on_reuse() {
     // SAFETY: only the exact live owner and field count can yield a
     // pointer. No field pointer is accessed after releasing its actor.

@@ -8399,6 +8399,7 @@ impl DomCssRuleStyle {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "bundled-fonts")]
     #[test]
     fn specification_readonly_style_maps_share_live_values_iteration_and_registry_epoch() {
         let mut engine=lumen_js::Engine::new();
@@ -8454,6 +8455,7 @@ mod tests {
         assert!(matches!(result,Ok(Ok(Value::Bool(true)))),"individual transform CSSOM");
     }
 
+    #[cfg(feature = "bundled-fonts")]
     #[test]
     fn specification_sibling_numeric_typed_om_and_owner_values() {
         let mut runtime=lumen_runtime::Runtime::new_browser();let engine=runtime.engine();

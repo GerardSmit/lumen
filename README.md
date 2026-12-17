@@ -102,14 +102,14 @@ source — see below.
 
 ### One CLI for every language
 
-`lumen-cli` runs JavaScript/TypeScript, Python and Luau. The script's extension picks the
-language (`.js .mjs .cjs .ts .mts .cts .jsx .tsx`: JS, `.py`: Python, `.luau .lua`: Luau), else
-its `#!` line (`python3`, `lua`, `node`, ...), else JS. `--lang js|py|luau` (aliases `javascript`,
-`ts`, `python`, `lua`) overrides that, and also picks the language of `-e`, stdin and the REPL,
-which default to JS.
+The default `lumen-cli` runs JavaScript/TypeScript, Python, Luau, GDScript,
+Pascal Script and C# assemblies. The script extension or shebang selects the
+language. Override it with `--lang js|py|luau|gd|pascal|cs`. The first enabled
+frontend in that order is the default.
 
 ```sh
 cargo build --release -p lumen-cli
+./target/release/lumen-cli Program.dll [args]      # managed C# assembly
 ./target/release/lumen-cli file.js [args]          # run a script (JS: to loop quiescence)
 ./target/release/lumen-cli script.py [args]        # Python: sys.argv
 ./target/release/lumen-cli script.luau [args]      # Luau: `...` and `arg`
@@ -126,11 +126,12 @@ for Python, the message and `stacktrace:` for Luau). Language-specific flags wor
 language is selected (`-m module` for Python, `--disasm` for Luau). The `compile` command works
 across languages. The [LLVM backend](docs/llvm.md) emits binary bitcode by default with
 `lumen-cli compile app.ts --backend llvm`. Use `--llvm-function NAME` for a standalone scalar
-function with the C ABI. Cargo features `py` and `luau` (on
-by default) build those languages in; selecting one that is left out fails with "built without
-Python support". `lumen-py` and `lumen-luau` remain as standalone binaries over the same library
-entry points (`lumen_py::run_main`, `lumen_luau::cli::run`). The binary becomes `lumen` once
-`crates/lumen-js` is renamed to `crates/lumen-js` and the test262 host gets its own name.
+or numeric struct function with a C ABI.
+
+For just the C# interpreter use `cargo build -p lumen-cli --no-default-features --features cil`.
+Choose `cil,llvm` to include LLVM compilation and native tiering. Add `interop`
+for native library calls. See [CLI feature combinations](docs/cli-features.md)
+for selecting frontends, host services and the debugger independently.
 
 ### JavaScript
 

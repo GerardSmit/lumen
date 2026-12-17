@@ -1,18 +1,19 @@
 # Native console GC
 
-Build a freestanding game loop with a Lumen heap and a small function
-compiled ahead of time. The console runs native code. The bytecode VM,
+Test a freestanding Lumen heap and a small function compiled ahead of
+time. The fixture runs native code. The bytecode VM,
 compiler, JIT and LLVM libraries stay on the development machine.
 
 The [Rust binding](src/api.rs) owns a graph of actors. The [C loop](scene.c)
 moves a counted root between them, calls the compiled function and polls
-the GC. The [public header](console_gc.h) documents ownership. For full Luau
+the GC. The [test header](console_gc.h) documents ownership. For full Luau
 scripts on a hosted machine, see [the desktop test](../../docs/console-gc.md#reproduce-the-checks).
-Standalone export supports scalar functions and an optional borrowed array
-of named doubles. The language runtimes provide general tables, closures,
+Standalone export supports scalar functions, borrowed arrays of named
+doubles and [C# numeric structs](GAME.md#check-the-c-struct-abi) such as `Vector3`.
+The language runtimes provide general tables, closures,
 exceptions and other dynamic behavior.
 
-Start with [Compile a game update](GAME.md) for your own functions,
+See [Test compiled game updates](GAME.md) for test functions,
 a generated C header and a shared actor with up to 64 numeric fields.
 For a local or CI run, start with [Testing all consoles](TESTING.md).
 The [shared suite](cases/suite.json) feeds the same managed scene to
@@ -30,7 +31,7 @@ on Windows. Use a virtual environment for the Python dependencies.
 ```sh
 rustup component add rust-src --toolchain nightly
 python -m pip install unicorn==2.1.4 pyelftools==0.33 llvmlite==0.50.0
-cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,cil,typed
+cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,cil,typed,llvm-control
 python -B examples/console-gc/check.py --lumen target/debug/lumen-cli --client --only ds gc wii
 ```
 
@@ -65,6 +66,10 @@ Set `LUMEN_LLVM_LIB` if LLVM's shared C library is outside the normal search
 path. The C caller uses Clang's frontend and llvmlite for object emission.
 This combination was tested with LLVM 22. Set `LUMEN_CONSOLE_RUST` to a
 specific installed toolchain such as `nightly-2026-06-28` to pin the Rust build.
+
+On PSP and PlayStation, `check.py --client` also runs [64-bit shift probes](shifts.ll)
+on the MIPS CPU models. It compares all shift counts from 0 through 63 with
+Python results and checks normalization by the number of leading zeros.
 
 ### Use a different source language
 
@@ -266,19 +271,32 @@ teardown failure and 8 indicates a layout failure.
 
 Rust's [PlayStation 1 target](https://doc.rust-lang.org/rustc/platform-support/mipsel-sony-psx.html)
 uses experimental MIPS I code generation. Generic MIPS32 emulation cannot
-validate original load delays. The [N64 target](mips3-none-n32.json)
+validate original load delays. The Rust target and isolated LLVM emitter
+disable delay-slot filling for MIPS I. The fixture checks the emitted
+instructions for loads in branch delay slots before linking. A load in
+a call's delay slot once left a stale double in the PSX comparison helper.
+The [N64 target](mips3-none-n32.json)
 uses MIPS III and 32-bit pointers, following
 [libdragon-rs](https://github.com/sarchar/libdragon-rs/blob/main/mips-nintendo64-none.json).
 It requires a matching N32 soft-float caller. The standard [libdragon makefile](https://github.com/DragonMinded/libdragon/blob/trunk/n64.mk)
 uses O64. Compile your own actor calls into the N32 module, with a matching
-SDK-facing wrapper for any new entry point.
+SDK-facing wrapper for any new entry point. The target-neutral C ABI
+needs one more step before N32 object emission. A 32-bit argument or
+result occupies a sign-extended 64-bit register, even for an unsigned
+word. The [fixture emitter](console_targets.py) applies this rule to
+calls and signatures. A captured variable uses a high-bit shape ID so
+a caller passing the wrong upper bits fails the record access check.
 
 The [M68000 test](m68000.py) is separate. Use nightly-2026-12-16 with
 `rust-src`, an LLVM 24 snapshot with the M68k backend (`llc-24` and
-`clang-24`), and GNU `m68k-linux-gnu-ld` and `m68k-linux-gnu-ar`.
-The script exports Rust IR, disables long tail branches, skips the
-problematic MOVEM combining pass on the heap and supplies a bytewise
-[memory helper](memory.c). It runs the same three ELF tests with the
+`clang-24`, with `llvm-dis` beside the resolved `llc` binary), and GNU
+M68k binutils including `ld`, `ar` and `objdump`. The script exports Rust
+IR, disables long tail branches and skips the MOVEM combining pass.
+It expands checked 32-bit multiplication through the existing 64-bit
+compiler builtin. It widens positive address-register constants that
+MOVEA.W would sign-extend and checks for 68020-only long multiplication
+and division. It supplies a bytewise [memory helper](memory.c) and runs
+the same three ELF tests with the
 M68000 CPU model. To package the [Mega Drive / Genesis application](md.c),
 follow with the SGDK step on Windows.
 

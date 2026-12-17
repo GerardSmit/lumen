@@ -11,6 +11,22 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
+packet = ["lumen-vm/portable-package"]
+# This test deliberately parks a generator across publication.
+reload = ["packet", "allocation-metrics", "lumen-vm/portable-generator", "lumen-vm/portable-reload"]
+# Reload and hardware tests share the allocator counters.
+allocation-metrics = []
+device-metrics = ["allocation-metrics"]
+ecma-math = ["lumen-vm/aot-ecma-math"]
+integer-output = ["dep:lumen-common", "lumen-common/integer-text"]
+managed = ["lumen-vm/aot-array", "lumen-vm/aot-observe"]
+# Integration fixture only. Each VM service remains independently selectable.
+storage = ["managed", "lumen-vm/aot-string", "lumen-vm/aot-record", "lumen-vm/aot-table"]
+number-map = ["lumen-vm/aot-number-map"]
+array-sum = ["lumen-vm/aot-array-sum"]
+calls = ["managed", "lumen-vm/aot-call", "lumen-vm/aot-exception", "lumen-vm/aot-string"]
+suspension = ["lumen-vm/aot-jobs", "lumen-vm/aot-delegate", "lumen-vm/aot-observe"]
+portable = ["lumen-vm/aot-init", "lumen-vm/aot-traps", "lumen-vm/aot-math"]
 minimal = ["lumen-vm/gc-minimal"]
 # The cross builds already require nightly for build-std. Also make their
 # small setup allocations fallible without requiring nightly in hosted tests.
@@ -19,7 +35,8 @@ fallible-init = ["lumen-vm/gc-fallible-init"]
 luau-kernel = []
 
 [dependencies]
-lumen-vm = { path = "../../crates/lumen-vm", default-features = false, features = ["gc-embedded"] }
+lumen-common = { path = "../../crates/lumen-common", default-features = false, optional = true }
+lumen-vm = { path = "../../crates/lumen-vm", default-features = false, features = ["gc-embedded", "heap-inline"] }
 
 [profile.dev]
 panic = "abort"

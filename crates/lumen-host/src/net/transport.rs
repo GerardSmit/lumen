@@ -583,7 +583,7 @@ pub fn read_chunk(
     let _ = attached;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod ownership_tests {
     use super::*;
 

@@ -1,7 +1,8 @@
 //! Runtime services CoreLib asks of the VM: `Environment`, `GC`, `Thread`, `Debugger`,
 //! the `SpanHelpers`/`Buffer` memory primitives and the last-P/Invoke-error slot.
 //!
-//! The VM is single-threaded for now (P1-5 owns threads), so thread state is per host thread.
+//! Managed threads share an OS thread. The scheduler saves each
+//! worker's thread-local fields and last-error values while it is parked.
 
 use std::cell::Cell;
 
@@ -12,18 +13,19 @@ type R<T> = Result<T, Value>;
 
 /// Run the next queued work item of the single-thread run queue (a yield on one thread). Whether one ran.
 fn run_one(rt: &mut CilCtx) -> R<bool> {
+    // A cooperative yield must not expose a partly initialized type to
+    // another thread. Explicit blocking waits drive their own queues.
+    if rt.in_class_initializer() {
+        rt.poll_interrupt()?;
+        return Ok(false);
+    }
+    if rt.park_managed_thread(crate::async_rt::Ready::Now) { return Ok(true); }
     match rt.run_queue_item() {
         Some(r) => r.map(|()| true),
         None => Ok(false),
     }
 }
 
-/// Sleep for ms: queued work runs while the time passes, the remainder is slept.
-pub(crate) fn sleep_running(rt: &mut CilCtx, ms: u64) -> R<()> {
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-    while std::time::Instant::now() < end && run_one(rt)? {}
-    rt.sleep_until(end)
-}
 use crate::value::Value;
 
 thread_local! {
@@ -83,9 +85,10 @@ pub mod runtime {
     }
 
     #[op(rename(cil = "QCall!GCInterface_Collect"))]
-    pub fn collect(rt: &mut CilCtx, _generation: i32, _mode: i32, _low_memory: u8) {
+    pub fn collect(rt: &mut CilCtx, _generation: i32, _mode: i32, _low_memory: u8) -> R<()> {
         rt.collect_managed();
         COLLECTIONS.with(|c| c.set(c.get() + 1));
+        rt.yield_after_collection()
     }
 
     #[op(rename(cil = "QCall!GCInterface_WaitForPendingFinalizers"))]
@@ -95,22 +98,22 @@ pub mod runtime {
 
     #[op(rename(cil = "System.GC::GetAllocatedBytesForCurrentThread"))]
     pub fn allocated_bytes() -> i64 {
-        0
+        crate::heap::thread_allocated_bytes()
     }
 
     #[op(rename(cil = "System.GC::GetTotalAllocatedBytesApproximate"))]
     pub fn total_allocated_approximate() -> i64 {
-        0
+        crate::heap::total_allocated_bytes()
     }
 
     #[op(rename(cil = "QCall!GCInterface_GetTotalAllocatedBytesPrecise"))]
     pub fn total_allocated_precise() -> i64 {
-        0
+        crate::heap::total_allocated_bytes()
     }
 
     #[op(rename(cil = "QCall!GCInterface_GetTotalMemory"))]
     pub fn total_memory() -> i64 {
-        0
+        crate::heap::live_bytes()
     }
 
     #[op(rename(cil = "QCall!GCInterface_AddMemoryPressure"))]
@@ -177,7 +180,14 @@ pub mod runtime {
 
     #[op(rename(cil = "QCall!ThreadNative_Sleep"))]
     pub fn sleep(rt: &mut CilCtx, ms: i32) -> R<()> {
-        sleep_running(rt, ms.max(0) as u64)
+        rt.sleep_managed(ms as u32)
+    }
+
+    // Current Windows and Unix CoreLib builds implement SleepInternal
+    // in IL. Older builds reach the same scheduler through the QCall.
+    #[op(rename(cil = "override System.Threading.Thread::SleepInternal(i4)"))]
+    pub fn sleep_internal(rt: &mut CilCtx, ms: i32) -> R<()> {
+        sleep(rt, ms)
     }
 
     #[op(rename(cil = "override System.Threading.Thread::CatchAtSafePoint()"))]
@@ -234,7 +244,7 @@ pub mod runtime {
 
     #[op(rename(cil = "System.Runtime.InteropServices.Marshal::SetLastPInvokeError"))]
     pub fn set_last_pinvoke_error(e: i32) {
-        LAST_PINVOKE_ERROR.with(|c| c.set(e));
+        store_last_pinvoke_error(e);
     }
 
     #[op(rename(cil = "QCall!memmove"))]
@@ -265,6 +275,14 @@ pub mod runtime {
         let Some(elem) = rt.type_of_value(&array).and_then(|t| rt.ts.ty(t).element) else { return };
         let size = element_size(rt, elem);
         move_elements(rt, dst.0, src.0, bytes / size, elem);
+    }
+
+    #[op(rename(cil = "System.Array::GetCorElementTypeOfElementType()"))]
+    pub fn array_element_type(rt: &mut CilCtx, array: Value) -> R<i32> {
+        let Some(elem) = rt.type_of_value(&array).and_then(|t| rt.ts.ty(t).element) else {
+            return rt.null_ref();
+        };
+        Ok(crate::corelib::natives::reflection::cor_element(rt, elem, false))
     }
 
     fn element_size(rt: &CilCtx, t: crate::types::TypeId) -> usize {

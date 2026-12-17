@@ -6,14 +6,18 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["bundled-fonts"]
-bundled-fonts = ["lumen-html-text/bundled-fonts"]
+default = ["fonts"]
+# Image decoding, canvas and display-list rendering can use a host's
+# RasterFont provider. Select text for the built-in shaping backend.
+text = ["dep:lumen-html-text"]
+fonts = ["bundled-fonts"]
+bundled-fonts = ["text", "lumen-html-text/bundled-fonts"]
 
 [dependencies]
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 lumen-html = { path = "../lumen-html" }
-lumen-html-text = { path = "../lumen-html-text", default-features = false, features = ["std"] }
-lumen-common = { path = "../lumen-common", features = ["compress"] }
+lumen-html-text = { path = "../lumen-html-text", default-features = false, features = ["std"], optional = true }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["graphics", "url", "vector-path", "deflate"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "webp", "gif", "png", "bmp"] }
 moxcms = "0.8.1"
 
@@ -23,4 +27,8 @@ workspace = true
 [dev-dependencies]
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 serde_json = "1"
-lumen-common = { path = "../lumen-common", features = ["hash"] }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["hash"] }
+
+[[test]]
+name = "conformance"
+required-features = ["bundled-fonts"]

@@ -2,9 +2,13 @@
 //! unsupported one, so constructing throws `NotSupportedError`. The hidden `__lumenWorkerOps`
 //! handle that `node:worker_threads` reads keeps its names.
 
+#[cfg(feature = "node")]
 use lumen_bind::NativeError;
-use lumen_host::{Ctx, Extension, Value};
+use lumen_host::{Ctx, Extension};
+#[cfg(feature = "node")]
+use lumen_host::Value;
 
+#[cfg(feature = "node")]
 #[lumen_bind::module(name = "__lumenWorkerOps")]
 mod bindings {
     use super::*;
@@ -31,6 +35,7 @@ pub(crate) fn extension() -> Extension {
     Extension {
         name: "worker",
         modules: &[
+            #[cfg(feature = "node")]
             lumen_host::namespace::<bindings::Module>,
             lumen_host::workers::install_page_classes,
         ],

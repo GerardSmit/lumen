@@ -1106,7 +1106,9 @@ impl Interp {
             } else {
                 // A call site inside inlined array callbacks: the arrow's and the builtin's
                 // frames first, then this one at the method call (see `inline_callback`).
+                #[cfg(feature = "compiler")]
                 let mut site = site;
+                #[cfg(feature = "compiler")]
                 if site != NO_SITE
                     && site & SITE_PC != 0
                     && crate::bytecode::inline_callback::used()
@@ -1593,7 +1595,7 @@ impl Interp {
     /// target global, with a scoped source context rather than a Function body.
     pub fn run_classic_script(&mut self, source: &str, context: Rc<crate::ClassicScriptContext>) -> Result<Value, super::Abrupt> {
         if crate::native_ops::dynamic_code_disabled() {
-            return Err(self.throw("EvalError", "dynamic code is unavailable in native execution"));
+            return Err(self.throw("EvalError", crate::native_ops::DYNAMIC_CODE));
         }
         let (body, strict) = crate::parser::parse_classic_script(source)
             .map_err(|error| self.throw("SyntaxError", format!("{} (line {})", error.message, error.line)))?;
@@ -1650,7 +1652,7 @@ impl Interp {
     ) -> (Result<Value, super::Abrupt>, Option<Vec<u8>>) {
         let source = source.0;
         if crate::native_ops::dynamic_code_disabled() {
-            return (Err(self.throw("EvalError", "dynamic code is unavailable in native execution")), None);
+            return (Err(self.throw("EvalError", crate::native_ops::DYNAMIC_CODE)), None);
         }
         if let Src::Flat(text) = &source {
             lumen_common::memcat::retag_rc_str(text, lumen_common::memcat::CategoryTag::SOURCE);
@@ -1712,6 +1714,7 @@ impl Interp {
 /// `expression`), read back from `src` at the call's recorded position `pos` — the callee's
 /// last identifier token when there is one, else the `(`. `None` when the text there is not
 /// understood (the caller keeps its generic message).
+#[cfg(feature = "compiler")]
 pub(crate) fn describe_callee_text(src: &str, pos: u32) -> Option<String> {
     fn id_char(c: char) -> bool {
         c.is_alphanumeric() || matches!(c, '_' | '$' | '\u{200c}' | '\u{200d}')
@@ -1806,7 +1809,7 @@ pub(crate) fn describe_callee_text(src: &str, pos: u32) -> Option<String> {
     Some(named(&src[..p + len]))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::LineTable;
     use crate::{bytecode::Tier, Completion, Engine};

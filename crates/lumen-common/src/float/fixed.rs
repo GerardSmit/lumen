@@ -1,26 +1,6 @@
 //! Allocation-free decimal text for small fixed-point numbers.
 
-/// Format an exact integer without an intermediate String. Both signed
-/// zeros print as "0". Languages that preserve the sign can write it
-/// separately and pass the absolute value.
-#[derive(Default)]
-pub struct IntegerBuffer(itoa::Buffer);
-
-impl IntegerBuffer {
-    /// Include the endpoints of the interval of consecutive integers that
-    /// binary64 can represent. Larger values need a shortest-digit policy.
-    #[inline]
-    pub fn exact(&mut self, n: f64) -> Option<&str> {
-        if n.abs() > 9_007_199_254_740_992.0 {
-            return None;
-        }
-        let v = n as i64;
-        if v as f64 != n {
-            return None;
-        }
-        Some(self.0.format(v))
-    }
-}
+use crate::integer::IntegerBuffer;
 
 /// Powers of ten exactly representable as f64.
 const POW10: [f64; 23] = [
@@ -90,34 +70,10 @@ pub fn push_short_fixed(n: f64, out: &mut String) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{push_short_fixed, IntegerBuffer};
+    use super::push_short_fixed;
 
     #[test]
-    fn exact_boundaries_and_partial_output() {
-        let mut buf = IntegerBuffer::default();
-        for n in [
-            0.0,
-            -0.0,
-            1.0,
-            -1.0,
-            1e15,
-            -1e15,
-            9007199254740992.0,
-            -9007199254740992.0,
-        ] {
-            assert_eq!(buf.exact(n).unwrap(), (n as i64).to_string());
-        }
-        for n in [
-            9007199254740994.0,
-            -9007199254740994.0,
-            0.1,
-            0.5,
-            1e-7,
-            f64::NAN,
-            f64::INFINITY,
-        ] {
-            assert!(buf.exact(n).is_none());
-        }
+    fn no_partial_output() {
         let mut s = String::from("prefix");
         for n in [f64::NAN, f64::INFINITY, 1e-7, 1e21, -1e21] {
             assert!(!push_short_fixed(n, &mut s));

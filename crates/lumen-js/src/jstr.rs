@@ -14,7 +14,9 @@ pub use lumen_common::smuggle::{
     paired_char, push_char_utf16, smuggle, smuggled, smuggled_high, smuggled_low, SMUGGLE_BASE,
 };
 /// String concatenation with the smuggle join fix-up (shared with every UTF-8 string layer).
-pub use lumen_vm::string::{concat, needs_join_fixup};
+pub use lumen_vm::string::concat;
+#[cfg(feature = "compiler")]
+pub use lumen_vm::string::needs_join_fixup;
 
 /// The UTF-16 code units of `s` (smuggled scalars decode to their lone surrogates).
 pub fn units(s: &str) -> Vec<u16> {

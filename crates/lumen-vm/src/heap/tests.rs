@@ -3,7 +3,7 @@
 use super::*;
 use alloc::boxed::Box;
 use std::rc::Rc;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 use std::sync::Arc;
 
 /// One edge of a test node.
@@ -151,7 +151,7 @@ fn alloc_free_and_trim() {
 }
 
 #[test]
-#[cfg(not(feature = "runtime"))]
+#[cfg(not(feature = "hosted"))]
 fn native_handles_release_detached_chunks_after_heap_teardown() {
     let heap = new_heap();
     let stats = heap.stats();
@@ -391,7 +391,7 @@ fn counts_saturate_instead_of_wrapping() {
 }
 
 #[test]
-#[cfg(not(feature = "runtime"))]
+#[cfg(not(feature = "hosted"))]
 fn pending_siblings_drop_even_after_heap_teardown() {
     let heap = new_heap();
     let stats = heap.stats();
@@ -468,13 +468,13 @@ fn absorb_moves_chunks_and_counts() {
     assert_eq!(a.chunk_count(), 1);
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 struct TestState {
     heap: Heap<Node>,
     id: u32,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 fn test_state(id: u32) -> Arc<TestState> {
     // SAFETY: the heap is placed in its `Arc` before it allocates.
     Arc::new(TestState {
@@ -483,13 +483,13 @@ fn test_state(id: u32) -> Arc<TestState> {
     })
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 crate::thread_state! {
     struct TestTls: TestState = test_state(0);
 }
 
 #[test]
-#[cfg(feature = "runtime")]
+#[cfg(feature = "hosted")]
 fn thread_state_take_put_and_swap() {
     assert!(TestTls::alive());
     let first = TestTls::with(|s| s.id);

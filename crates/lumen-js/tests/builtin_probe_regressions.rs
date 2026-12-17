@@ -1,30 +1,9 @@
 //! Differential-probe regressions with expected values taken from V8: builtin and
 //! evaluation-order cases that had no tests, run on every tier configuration.
-use lumen_js::{bytecode::Tier, Completion, Engine, JitMode};
 
-fn run(engine: &mut Engine, source: &str) -> String {
-    match engine.eval(source, false).expect("evaluate") {
-        Completion::Value(value) => value,
-        Completion::Throw { name, message } => panic!("{name}: {message}"),
-    }
-}
-
-fn check(source: &str, expected: &str) {
-    let configs = [
-        (Tier::Interp, 0, JitMode::Disabled),
-        (Tier::Bytecode, 0, JitMode::Disabled),
-        (Tier::Bytecode, 3, JitMode::Disabled),
-        (Tier::Bytecode, 0, JitMode::Eager),
-    ];
-    for (tier, threshold, jit) in configs {
-        let mut engine = Engine::new();
-        engine.set_tier(tier);
-        engine.set_tier_threshold(threshold);
-        engine.set_jit_mode(jit);
-        let got = run(&mut engine, source);
-        assert_eq!(got, expected, "{tier:?} threshold {threshold} {jit:?}");
-    }
-}
+#[path = "support/tiers.rs"]
+mod tiers;
+use tiers::check;
 
 #[test]
 fn math_edge_cases() {

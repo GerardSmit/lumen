@@ -1,6 +1,8 @@
 //! Smoke tests for the language core. These are the fast inner loop while growing the engine; the
 //! broad conformance signal comes from `crates/test262-runner`.
+#![cfg(feature = "compiler")]
 
+use crate::test_mode::Mode;
 use crate::{Completion, Engine};
 
 fn run(src: &str) -> String {
@@ -7110,6 +7112,56 @@ fn module_missing_export_is_syntax_error() {
 }
 
 #[test]
+fn module_failed_cycle_rejects_all_imports_with_the_original_error() {
+    assert_eq!(
+        run_module(
+            &[
+                ("main", r#"
+                    globalThis.events = [];
+                    let original;
+                    for (const spec of ["a", "b", "c", "a"]) {
+                        try { await import(spec); events.push("unexpected success"); }
+                        catch (e) {
+                            if (!original) original = e;
+                            events.push(e === original ? e.name : "replaced error");
+                        }
+                    }
+                "#),
+                ("a", "import 'b'; events.push('a'); export const future = 1;"),
+                ("b", "import 'c'; events.push('b');"),
+                ("c", "import { future } from 'a'; events.push('c'); export const stale = future;"),
+            ],
+            "events.join(',')"
+        ),
+        "c,ReferenceError,ReferenceError,ReferenceError,ReferenceError"
+    );
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn module_private_evaluation_promises_do_not_duplicate_public_rejections() {
+    for asynchronous in [false, true] {
+        for handled in [false, true] {
+            let mut engine = Engine::new();
+            engine.set_module_loader(move |spec, _| {
+                let source = match spec {
+                    "outer" => "import 'inner';",
+                    "inner" if asynchronous => "await 0; throw Error('boom');",
+                    "inner" => "throw Error('boom');",
+                    _ => return None,
+                };
+                Some((spec.into(), source.into()))
+            });
+            let source = if handled { "import('outer').catch(() => 0)" } else { "import('outer')" };
+            engine.eval(source, false).unwrap();
+            engine.run_microtasks();
+            assert_eq!(engine.take_unhandled_rejections().len(), usize::from(!handled),
+                       "async={asynchronous} handled={handled}");
+        }
+    }
+}
+
+#[test]
 fn module_tdz_across_import() {
     // In a cycle, `dep` (evaluated first) reads `main`'s not-yet-initialized `const A` through a
     // re-export, so the access is a temporal-dead-zone ReferenceError.
@@ -12532,12 +12584,8 @@ fn extension_leaf_ops_keep_their_semantics_on_the_shared_loop() {
     assert_eq!(run(src), expected);
 }
 
-fn run_with_jit(src: &str, jit: crate::JitMode) -> String {
-    let mut e = Engine::new();
-    e.set_tier(crate::bytecode::Tier::Bytecode);
-    e.set_tier_threshold(0);
-    e.set_jit_mode(jit);
-    match e.eval(src, false).expect("parse") {
+fn run_with_mode(src: &str, mode: Mode) -> String {
+    match mode.engine(0).eval(src, false).expect("parse") {
         Completion::Value(v) => v,
         Completion::Throw { name, message } => panic!("threw {name}: {message}"),
     }
@@ -12546,8 +12594,9 @@ fn run_with_jit(src: &str, jit: crate::JitMode) -> String {
 /// The result of `src` without the JIT, which must equal the result with it compiling every
 /// function on its first call.
 fn same_with_and_without_jit(src: &str) -> String {
-    let plain = run_with_jit(src, crate::JitMode::Disabled);
-    assert_eq!(run_with_jit(src, crate::JitMode::Eager), plain);
+    let plain = run_with_mode(src, Mode::Bytecode);
+    #[cfg(feature = "jit")]
+    assert_eq!(run_with_mode(src, Mode::Eager), plain);
     plain
 }
 
@@ -12656,9 +12705,9 @@ fn element_sites_mix_typed_arrays_arrays_and_objects() {
 /// The result of `src` without the JIT, which must equal the result once its hot code is
 /// compiled with what the interpreter saw.
 fn same_when_hot(src: &str) -> String {
-    let plain = run_with_jit(src, crate::JitMode::Disabled);
-    assert_eq!(run_with_jit(src, crate::JitMode::Hot), plain);
-    assert_eq!(run_with_jit(src, crate::JitMode::Eager), plain);
+    let plain = same_with_and_without_jit(src);
+    #[cfg(feature = "jit")]
+    assert_eq!(run_with_mode(src, Mode::Hot), plain);
     plain
 }
 
@@ -12704,11 +12753,8 @@ fn initialized_local_reads_keep_tdz_errors_after_branches_and_loop_reentry() {
 
 #[test]
 fn replaced_functions_do_not_reuse_an_old_property_slot() {
-    for mode in [crate::JitMode::Disabled, crate::JitMode::Eager] {
-        let mut engine = Engine::new();
-        engine.set_tier(crate::bytecode::Tier::Bytecode);
-        engine.set_tier_threshold(0);
-        engine.set_jit_mode(mode);
+    for mode in [Mode::Bytecode, #[cfg(feature = "jit")] Mode::Eager] {
+        let mut engine = mode.engine(0);
         for (i, key) in ["x", "y", "xy", "z", "missing"].into_iter().cycle().take(30).enumerate() {
             let code = format!(
                 "function read(v) {{ return v.{key}; }}

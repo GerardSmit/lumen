@@ -18,6 +18,14 @@ use std::sync::Arc;
 #[path = "progress_timelines.rs"]
 mod progress_timelines;
 
+// Read the font set as it was captured. A refresh during sampling could
+// invalidate the layout whose transition endpoints we are computing.
+fn snapshot_text(fonts: &crate::font_source::CanvasFontSource) -> &dyn lumen_html::paint::TextShaper {
+    #[cfg(feature = "text")]
+    let fonts = &**fonts;
+    fonts
+}
+
 /// Preserve the actual JS identity alongside the native record when a native class
 /// is passed as an argument. Native constructors return a host-wrapped instance after
 /// their Rust constructor returns, so the constructor's provisional `this` is not the
@@ -418,6 +426,7 @@ pub fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) {
 /// Retirement removes actual CSS document ownership, while author-retained
 /// Animation/KeyframeEffect/Timeline identities remain in their original hub.
 pub(crate) fn retire_document(ctx:&mut Ctx,realm:&Rc<DomRealm>)->OpResult<()> {
+    #[cfg(feature = "image")]
     crate::paint_worklet::retire_document(ctx,realm)?;
     super::animation_worklet::retire_document(ctx, realm)?;
     let Some(hub)=RealmServices::<RefCell<AnimationHub>>::current(ctx) else{return Ok(());};
@@ -1348,6 +1357,7 @@ fn css_time_value(input: &str) -> Option<f64> {
 
 /// Generated transition captures use the ordinary animation owner, timeline,
 /// pending play/pause tasks, promises and public CSSAnimation wrappers.
+#[cfg(feature = "image")]
 pub(crate) fn create_capture_animation(ctx:&mut Ctx,realm:&Rc<DomRealm>,node:NodeId,
     pseudo:lumen_html::css::PseudoElement,capture_name:Arc<str>,name:&str,
     controls:&[Option<Arc<str>>;19],index:usize,frames:Vec<Keyframe>)
@@ -1389,6 +1399,7 @@ pub(crate) fn create_capture_animation(ctx:&mut Ctx,realm:&Rc<DomRealm>,node:Nod
     Ok((id,existing_wrapper(ctx,&state,id)?))
 }
 
+#[cfg(feature = "image")]
 pub(crate) fn capture_animation_sample(ctx:&mut Ctx,id:u32)->OpResult<(bool,Vec<(String,String)>)> {
     let (_,record)=record_state(ctx,id)?;
     let sample=sample_record(&record,0.0);
@@ -1401,6 +1412,7 @@ pub(crate) fn capture_animation_sample(ctx:&mut Ctx,id:u32)->OpResult<(bool,Vec<
     Ok((complete,values))
 }
 
+#[cfg(feature = "image")]
 pub(crate) fn cancel_capture_animation(ctx:&mut Ctx,id:u32)->OpResult<()> {
     let state=hub(ctx)?;
     let wrapper=existing_wrapper(ctx,&state,id)?;
@@ -1844,7 +1856,7 @@ fn refresh_css_transitions_inner(ctx:&mut Ctx,hub:&Rc<RefCell<AnimationHub>>,rea
     // Genuine style changes still advance old effects against their captured
     // source before projecting AFTER declarations and new CSS timing.
     let fonts=crate::canvas::initialized_realm_font_source(realm)?;
-    let text=fonts.as_ref().map(|fonts|&**fonts as &dyn lumen_html::paint::TextShaper);
+    let text=fonts.as_ref().map(snapshot_text);
     let earlier=hub.borrow().transition_snapshots.get(&realm_key)
         .filter(|(owner,_)|owner.upgrade().is_some_and(|owner|Rc::ptr_eq(&owner,realm))).map(|(_,snapshot)|snapshot.clone());
     // The BEFORE and AFTER stacks are sampled without publishing them unless
@@ -2077,7 +2089,7 @@ fn refresh_css_transitions_inner(ctx:&mut Ctx,hub:&Rc<RefCell<AnimationHub>>,rea
                 |retarget| {
                     // Current is the sampled BEFORE stack; both lifecycle branches
                     // therefore share one endpoint-style projection and probe.
-                    compound=animation::transition_values::interpolate_compound_transition(&property,&before,&input.style,0.5,lumen_html_image::interpolate_color).is_some();
+                    compound=animation::transition_values::interpolate_compound_transition(&property,&before,&input.style,0.5,lumen_html::paint::interpolate_color).is_some();
                     let from=if retarget{&current}else{&before_value};
                     if let Some(registration)=registrations.as_deref().unwrap_or(&[]).iter().find(|registration|registration.name==property) {
                         if registration.syntax!="*" {
@@ -3316,7 +3328,7 @@ fn sample_realm_in_phase(hub:&Rc<RefCell<AnimationHub>>,realm:&Rc<DomRealm>,now:
     let has_shadows=snapshot.iter().filter(|record|record.sample.progress.is_some()).any(|record|record.keyframes.iter().any(|frame|frame.declarations.iter().any(|(name,_)|matches!(name.as_str(),"box-shadow"|"text-shadow"|"border-image-slice"|"border-image-width"|"border-image-outset"))));
     let context_dependencies=snapshot.iter().filter(|record|record.sample.progress.is_some()).any(|record|keyframes_need_context(&record.keyframes));
     let shadow_fonts=if has_shadows || context_dependencies {crate::canvas::initialized_realm_font_source(realm)?}else{None};
-    let shadow_text=shadow_fonts.as_ref().map(|fonts|&**fonts as &dyn lumen_html::paint::TextShaper);
+    let shadow_text=shadow_fonts.as_ref().map(snapshot_text);
     // A currentColor endpoint consumes the target's sampled color, including
     // another property on this same effect. Establish that dependency first;
     // ordinary effects retain the existing three-pass fast path.
@@ -3651,7 +3663,7 @@ let property_pass=|name:&str| {
                                 interpolate_transform_animation(from,to,progress,transform_context.as_ref()?)
                             } else {
                                 record.endpoint_styles.as_ref().and_then(|(from_style,to_style)|
-                                    animation::transition_values::interpolate_compound_transition(property,from_style,to_style,progress,lumen_html_image::interpolate_color))
+                                    animation::transition_values::interpolate_compound_transition(property,from_style,to_style,progress,lumen_html::paint::interpolate_color))
                                     .or_else(||{
                                         if matches!(property,"border-image-slice"|"border-image-width"|"border-image-outset") {
                                             let(style,_,viewport)=transform_context.as_ref()?;
@@ -5854,6 +5866,7 @@ fn mutate(id: u32, ctx: &mut Ctx, change: impl FnOnce(&mut Record, f64)) -> OpRe
     Ok(())
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
 #[test]

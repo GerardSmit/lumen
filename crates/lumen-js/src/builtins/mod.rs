@@ -23,6 +23,7 @@ pub(crate) use date::time_clip;
 mod disposable;
 mod errors;
 pub(crate) mod function_proto;
+#[cfg(feature = "compiler")]
 pub(crate) use function_proto::nf_function_call;
 mod globals;
 mod host;
@@ -33,6 +34,8 @@ pub(crate) fn parse_json_module_default(i:&mut Interp,text:&str)->Result<Value,V
 pub(crate) mod math;
 pub(crate) mod natives;
 mod primitives;
+#[cfg(feature = "aot-script")]
+pub(crate) use primitives::NUMBER_CONSTANTS;
 mod promise;
 pub(crate) use promise::{make_aggregate_error_value, promise_then_is_silent};
 pub(crate) mod proxy;
@@ -42,6 +45,7 @@ mod shadowrealm;
 mod string_code_point;
 mod string_substring;
 pub(crate) mod vm_context;
+#[cfg(feature = "compiler")]
 pub(crate) use collections::make_collection_iterator;
 pub(crate) use string_code_point::nf_code_point_at;
 pub(crate) mod typedarray;
@@ -5196,6 +5200,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     // `arr[Symbol.iterator]` is `Array.prototype.values`.
     if let Some(sym) = it.iterator_sym.clone() {
         let values_fn = ap.borrow().props.get("values").map(|p| p.value()).unwrap();
+        #[cfg(feature = "compiler")]
         crate::bytecode::array_destructure::remember_values(it, &values_fn);
         ap.borrow_mut()
             .props
@@ -5488,6 +5493,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     });
     it.def_method(&ctor, "fromAsync", 1, array_from_async);
     install_species(it, &ctor);
+    #[cfg(feature = "compiler")]
     crate::bytecode::inline_callback::record_intrinsics(it, ap, &ctor);
     set_builtin(&it.global, "Array", Value::Obj(ctor));
 }
@@ -6004,7 +6010,9 @@ fn install_iterator(it: &mut Interp) {
         array_iterator::fast
     };
     it.def_method(&arr_iter_proto, "next", 0, array_next);
+    #[cfg(feature = "compiler")]
     crate::bytecode::array_destructure::remember_next(it, &arr_iter_proto);
+    #[cfg(feature = "compiler")]
     crate::bytecode::array_iterator_step::install(it);
     it.extra_protos
         .insert("%ArrayIteratorPrototype%", arr_iter_proto);
@@ -7768,13 +7776,10 @@ fn norm_index(n: f64, len: i64) -> i64 {
 }
 
 fn same_value_zero(a: &Value, b: &Value) -> bool {
-    if let (Value::Num(x), Value::Num(y)) = (a, b) {
-        if x.is_nan() && y.is_nan() {
-            return true;
-        }
-    }
     match (a, b) {
-        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Num(x), Value::Num(y)) => {
+            lumen_vm::value::number_key(*x) == lumen_vm::value::number_key(*y)
+        }
         _ => same_value(a, b),
     }
 }
@@ -9492,10 +9497,6 @@ fn string_replacement(
         }
         Ok(out)
     }
-}
-
-fn to_uint32(n: f64) -> u32 {
-    lumen_common::float::trunc_i32_wrapping(n) as u32
 }
 
 /// `Math.random`: xorshift128+ per thread, seeded from the OS-keyed `RandomState` (std's per-process

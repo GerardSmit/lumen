@@ -220,7 +220,7 @@ fn negated(c: &Constant) -> Option<Value> {
 }
 
 /// The value of a literal, or of a tuple display of such values.
-fn literal(e: &Expr) -> Option<Value> {
+pub(crate) fn literal(e: &Expr) -> Option<Value> {
     match &e.kind {
         ExprKind::Constant(c) => Some(const_value(c)),
         ExprKind::Name { id, ctx: Ctx::Load } if &**id == "__debug__" => Some(Value::Bool(true)),
@@ -233,7 +233,7 @@ fn literal(e: &Expr) -> Option<Value> {
     }
 }
 
-fn literals(elts: &[Expr]) -> Option<Vec<Value>> {
+pub(crate) fn literals(elts: &[Expr]) -> Option<Vec<Value>> {
     elts.iter().map(literal).collect()
 }
 

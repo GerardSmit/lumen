@@ -13,19 +13,29 @@
 //!
 //! See `docs/lumen-vm.md`.
 
+#[cfg(feature = "hosted")]
 pub mod dense;
+#[cfg(feature = "hosted")]
 pub mod entry_vec;
 pub mod ordered_map;
+#[cfg(feature = "hosted")]
 pub mod packed_vec;
+#[cfg(feature = "hosted")]
 pub mod record;
+#[cfg(feature = "hosted")]
 pub mod shapes;
 
+#[cfg(feature = "hosted")]
 pub use dense::{
     Classic, DENSE_BOXED, DenseBuffers, DenseStorage, MIRROR_ALL_I32, MIRROR_DEFAULT,
     MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT, f64_exact_i32,
 };
+#[cfg(feature = "hosted")]
 pub use entry_vec::EntryVec;
 pub use ordered_map::{Entry, KeyEq, Lookup, OrderedMap, Vacant};
+#[cfg(feature = "hosted")]
 pub use packed_vec::{DenseSlot, PackedVec};
+#[cfg(feature = "hosted")]
 pub use record::RecordCache;
+#[cfg(feature = "hosted")]
 pub use shapes::{Shape, ShapeKeys, ShapeTable, ShapeTableCensus};

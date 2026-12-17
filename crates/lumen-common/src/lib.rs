@@ -1,31 +1,67 @@
-//! Shared, engine-independent building blocks (big integers, Unicode tables, hashing, byte codecs,
-//! calendar and time-zone data) used by the JavaScript engine (`lumen`) and `lumen-py`. Std and
-//! `memchr` (vectorized search) and `libm` (portable color math); the `hash` and `compress` features add the RustCrypto / zlib
-//! / Brotli / Zstandard crates, and are off by default so the engine carries no others.
+//! Shared services. The default features include the existing
+//! desktop and browser primitives. Freestanding builds can independently
+//! select Unicode and byte scanning, hashing, or integer formatting.
 
+#![cfg_attr(not(feature = "hosted"), no_std)]
+
+#[cfg(feature = "alloc")]
 extern crate alloc;
+#[cfg(all(test, not(feature = "hosted")))]
+#[macro_use]
+extern crate std;
 
+#[cfg(feature = "integer-text")]
+pub mod integer;
+#[cfg(any(feature = "hosted", feature = "portable-numbers"))]
+#[path = "float/truncate.rs"]
+pub mod arithmetic;
+#[cfg(feature = "ecma-math")]
+pub mod ecma_math;
+#[cfg(feature = "graphics")]
 pub mod affine;
+#[cfg(feature = "graphics")]
 pub mod dom_geometry;
+#[cfg(feature = "hosted")]
 pub mod aot;
+#[cfg(any(feature = "hosted", feature = "portable-image"))]
+pub mod image;
+#[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(feature = "text-layout")]
 pub mod bidi;
+#[cfg(feature = "hosted")]
 pub mod bigint;
+#[cfg(feature = "hosted")]
 pub mod buffer;
+#[cfg(feature = "caches")]
 pub mod budget;
+#[cfg(feature = "caches")]
 pub mod byte_lru;
+#[cfg(feature = "hosted")]
 pub mod bytes;
+#[cfg(feature = "hosted")]
 pub mod civil;
+#[cfg(feature = "hosted")]
 pub mod codec;
+#[cfg(feature = "graphics")]
 pub mod color;
+#[cfg(feature = "graphics")]
 pub mod pixel_color;
+#[cfg(feature = "graphics")]
 pub mod filter;
 #[cfg(feature = "web-encoding")]
 pub mod encoding;
-#[cfg(feature = "deflate")]
+#[cfg(any(
+    feature = "deflate",
+    feature = "brotli",
+    feature = "zstd",
+    feature = "bzip2",
+    feature = "lzma"
+))]
 pub mod compress;
 #[cfg(feature = "cookies")]
 pub mod cookies;
+#[cfg(feature = "url")]
 pub mod cors;
 #[cfg(feature = "csp")]
 pub mod csp;
@@ -35,98 +71,188 @@ pub mod csp_report;
 pub mod reporting;
 #[cfg(feature = "csp")]
 pub mod permissions_policy;
+#[cfg(feature = "hosted")]
 pub mod crc32;
 #[cfg(feature = "crypt")]
 pub mod crypt;
+#[cfg(feature = "python")]
 pub mod csv;
+#[cfg(feature = "hosted")]
 pub mod cycle;
+#[cfg(feature = "hosted")]
 pub mod deadline;
+#[cfg(feature = "python")]
 pub mod decimal;
+#[cfg(feature = "dedent")]
 pub mod dedent;
+#[cfg(feature = "python")]
 pub mod editdist;
+#[cfg(feature = "entities")]
 pub mod entities;
+#[cfg(feature = "web")]
 pub mod indexed_db;
+#[cfg(feature = "web")]
 pub mod web_storage;
+#[cfg(feature = "import-maps")]
 pub mod import_maps;
 #[cfg(feature = "executable")]
 pub mod executable;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "hosted")]
 pub mod fastalloc;
 #[cfg(feature = "mem-stats")]
 pub mod memsites;
+#[cfg(feature = "portable-hash")]
 pub mod fasthash;
+#[cfg(feature = "caches")]
 pub mod name_table;
+#[cfg(feature = "caches")]
 pub mod lazy_index_table;
+#[cfg(feature = "html")]
 pub mod numeric;
+#[cfg(feature = "caches")]
 pub mod generations;
+#[cfg(feature = "hosted")]
 pub mod float;
+#[cfg(feature = "hosted")]
 pub mod float16;
+#[cfg(feature = "python")]
 pub mod fmtspec;
-#[cfg(feature = "compress")]
+#[cfg(feature = "font")]
 pub mod font;
 #[cfg(feature = "hash")]
 pub mod hash;
-#[cfg(feature = "hash")]
+#[cfg(feature = "sha2")]
 pub mod integrity;
+/// Fixed digests used by assembly metadata, native images and the web APIs.
+/// The dynamic registry uses the same RustCrypto implementations.
+#[cfg(any(feature = "sha1", feature = "sha2"))]
+pub mod sha {
+    pub use digest::Digest;
+    #[cfg(feature = "sha1")]
+    pub use sha1::Sha1;
+    #[cfg(feature = "sha2")]
+    pub use sha2::{Sha256, Sha384, Sha512};
+}
+#[cfg(feature = "python")]
 pub mod history;
+#[cfg(feature = "html")]
 pub mod html_autofill;
+#[cfg(feature = "html")]
 pub mod html_numbers;
+#[cfg(feature = "url")]
 pub mod http_body;
+#[cfg(feature = "hosted")]
 pub mod json;
+#[cfg(feature = "hosted")]
 pub mod limits;
+#[cfg(feature = "graphics")]
 pub mod raster;
+#[cfg(feature = "ucd")]
 mod linebreak;
+#[cfg(feature = "python")]
 pub mod lineno;
+#[cfg(feature = "lua-patterns")]
 pub mod luapat;
+#[cfg(feature = "hosted")]
 pub mod local_tz;
+#[cfg(feature = "locale")]
+pub mod locale;
+#[cfg(feature = "hosted")]
 pub mod memcat;
+#[cfg(feature = "url")]
 pub mod mime;
+#[cfg(feature = "html")]
 pub mod srcset;
+#[cfg(feature = "graphics")]
 pub mod svg_number;
+#[cfg(feature = "url")]
 pub mod referrer;
+#[cfg(feature = "mt19937")]
 pub mod mt19937;
+#[cfg(feature = "web")]
 pub mod multipart;
+#[cfg(feature = "hosted")]
 pub mod native;
+#[cfg(feature = "html")]
 pub mod pointer;
+#[cfg(feature = "public-key")]
 pub mod pem;
+#[cfg(feature = "python")]
 pub mod pickle;
+#[cfg(feature = "printf")]
 pub mod printf;
+#[cfg(feature = "python")]
 pub mod pypath;
+#[cfg(feature = "python")]
 pub mod pytime;
+#[cfg(feature = "regex")]
 pub mod regex;
+#[cfg(feature = "hosted")]
 pub mod rounding;
+#[cfg(feature = "web")]
 pub mod performance;
+#[cfg(feature = "portable-text")]
 pub mod scan;
+#[cfg(feature = "html")]
 pub mod scroll;
+#[cfg(feature = "hosted")]
 pub mod search;
+#[cfg(feature = "python")]
 pub mod siphash;
+#[cfg(feature = "portable-text")]
 pub mod smuggle;
+#[cfg(feature = "hosted")]
 pub mod sort;
+#[cfg(feature = "hosted")]
 pub mod stack;
+#[cfg(feature = "hosted")]
 pub mod static_str;
+#[cfg(feature = "html")]
 pub mod toggle_task;
+#[cfg(feature = "strftime")]
 pub mod strftime;
+#[cfg(feature = "hosted")]
 pub mod target;
+#[cfg(feature = "python")]
 pub mod text;
+#[cfg(feature = "text-layout")]
 pub mod case_transform;
+#[cfg(feature = "hosted")]
 pub mod tz;
 #[rustfmt::skip]
+#[cfg(feature = "hosted")]
 pub mod tzdata;
+#[cfg(feature = "python")]
 pub mod tzrules;
+#[cfg(feature = "ucd")]
 pub mod ucd;
+#[cfg(feature = "webgl")]
 pub mod webgl_glsl;
+#[cfg(feature = "web")]
 pub mod worker;
 #[rustfmt::skip]
+#[cfg(feature = "ucd")]
 pub mod unicode_db;
+#[cfg(feature = "unicode")]
 pub mod unicode_norm;
+#[cfg(feature = "unicode")]
 pub mod unicode_norm_impl;
+#[cfg(feature = "unicode")]
 pub mod unicode_props;
+#[cfg(feature = "file-url")]
+pub mod file_url;
+#[cfg(feature = "url")]
 pub mod url;
+#[cfg(feature = "portable-text")]
 pub mod utf;
 #[cfg(feature = "video")]
 pub mod video;
+#[cfg(feature = "hosted")]
 pub mod wait;
+#[cfg(feature = "public-key")]
 pub mod x509;
+#[cfg(feature = "xml")]
 pub mod xml;
 
 #[cfg(feature="vector-path")]

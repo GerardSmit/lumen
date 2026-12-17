@@ -20,6 +20,22 @@ pub(super) enum CallMode {
     Newobj,
 }
 
+pub(super) enum TailRoots {
+    None,
+    /// jmp can pass updated byrefs, and ref structs can transfer new pins.
+    Forward,
+    /// Unchanged incoming byrefs need just the inherited owners, plus the
+    /// original receiver if this call is dispatching through a box.
+    Inherited(Option<u8>),
+    /// Virtual dispatch can turn a box into an interior this pointer.
+    Receiver(u8),
+}
+
+pub(super) struct TailArguments {
+    pub(super) copies: Vec<(usize, TypeId)>,
+    forward: bool,
+}
+
 pub(super) fn kind_of_store(s: Store) -> Option<Kind> {
     Some(match s {
         Store::I1 | Store::U1 | Store::I2 | Store::U2 | Store::I4 => Kind::I4,
@@ -30,6 +46,32 @@ pub(super) fn kind_of_store(s: Store) -> Option<Kind> {
         Store::Ptr => Kind::Ptr,
         Store::Ref => Kind::Ref,
         Store::Struct => return None,
+    })
+}
+
+/// Storage and direction for the element opcodes without a type token.
+pub(super) fn array_access(op: OpCode) -> Option<(Store, bool)> {
+    use OpCode::*;
+    Some(match op {
+        LdelemI1 => (Store::I1, false),
+        LdelemU1 => (Store::U1, false),
+        LdelemI2 => (Store::I2, false),
+        LdelemU2 => (Store::U2, false),
+        LdelemI4 | LdelemU4 => (Store::I4, false),
+        LdelemI8 => (Store::I8, false),
+        LdelemI => (Store::NInt, false),
+        LdelemR4 => (Store::R4, false),
+        LdelemR8 => (Store::R8, false),
+        LdelemRef => (Store::Ref, false),
+        StelemI1 => (Store::I1, true),
+        StelemI2 => (Store::I2, true),
+        StelemI4 => (Store::I4, true),
+        StelemI8 => (Store::I8, true),
+        StelemI => (Store::NInt, true),
+        StelemR4 => (Store::R4, true),
+        StelemR8 => (Store::R8, true),
+        StelemRef => (Store::Ref, true),
+        _ => return None,
     })
 }
 
@@ -56,41 +98,248 @@ impl Translator<'_> {
 
     // ---- calls -------------------------------------------------------------------------------
 
-    /// IL jmp forwards the current argument values, including starg changes.
-    /// Only transfer independent values. Pointers into the departing frame,
-    /// generic contexts and pending exception handlers require separate care.
+    /// IL jmp forwards the current argument values, including starg and
+    /// ldarga writes. A by-value struct may have a home in the departing
+    /// frame. Copy it into storage whose lifetime follows the replacement
+    /// frame, including through callbacks, further jumps and exceptions.
     pub(super) fn jmp_method(&mut self, token: cildec::Token) -> Result<()> {
         let CallTarget::Method(target) = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)? else {
             return Err("jmp requires a managed method".into());
         };
+        self.require_exact(target, token)?;
         let from = self.rt.ts.method(self.mid);
         let to = self.rt.ts.method(target);
+        let sig = crate::generics::subst_method_sig(from.sig(), &self.g.args);
         if !self.stack.is_empty() || !self.eh.regions.is_empty() || self.filter.is_some()
-            || self.async_body || !self.g.args.is_empty() || self.rt.ts.method_inst(target).is_some()
-            || from.asm != to.asm || from.sig() != to.sig() || (from.sig().has_this && from.owner != to.owner)
-            || self.arg_kinds.iter().any(|k| matches!(k, Kind::Val | Kind::Ptr))
-            || matches!(self.ret_kind, Some(Kind::Val | Kind::Ptr))
+            || self.async_body || sig.vararg || sig.unmanaged || self.nargs > self.anchor as usize
+            || !self.rt.ts.sigs_match(from.asm, &sig, to.asm, to.sig())
+            || (sig.has_this && from.owner != to.owner)
         {
-            return Err("jmp requires a compatible, self-contained argument list".into());
+            return Err("jmp requires a matching managed signature and no active handler".into());
         }
         let w = self.reg(self.w)?;
         self.max_window = self.max_window.max(self.nargs + 1);
+        let pins = self.arg_kinds.contains(&Kind::Ptr) || self.transfers;
+        let mut copies = Vec::new();
         let f = self.rt.method_value(target);
         self.load_const(w, Const::Method(target), f);
         for i in 0..self.nargs {
-            self.ldarg(i)?;
-            let (_, src) = self.pop()?;
-            self.mov(self.reg(self.w + 1 + i)?, src);
+            let dst = self.reg(self.w + 1 + i)?;
+            let src = if self.arg_kinds[i] == Kind::Val {
+                let t = self.struct_type_of(self.asm, &sig.params[i - usize::from(sig.has_this)])?;
+                copies.push((i, t));
+                self.arg_reg(i)?
+            } else {
+                self.ldarg(i)?;
+                self.pop()?.1
+            };
+            self.mov(dst, src);
         }
+        self.tail_window(w, self.nargs, &copies, if pins { TailRoots::Forward } else { TailRoots::None })
+    }
+
+    /// The argument window is complete, so its original evaluation slots
+    /// are now free. The last two reserved slots hold the owner and scratch
+    /// pointer while moving aggregates out of the departing frame.
+    pub(super) fn tail_window(&mut self, w: u8, argc: usize, copies: &[(usize, TypeId)], roots: TailRoots) -> Result<()> {
+        let hold = if !copies.is_empty() || !matches!(roots, TailRoots::None) {
+            let owner = w - 1;
+            let scratch = w - 2;
+            let mut size = 8u32;
+            let mut refs = vec![0];
+            let mut offsets = Vec::with_capacity(copies.len());
+            for &(_, ty) in copies {
+                self.rt.ts.ensure_layout(ty)?;
+                let td = self.rt.ts.ty(ty);
+                let offset = size;
+                size = size.checked_add(td.obj.size.get()).and_then(|n| n.checked_next_multiple_of(8))
+                    .filter(|&n| n <= u32::MAX - 16).ok_or("tail argument storage overflow")?;
+                refs.extend(td.mt.ref_offsets().iter().map(|&off| offset + off));
+                offsets.push(offset);
+            }
+            let ty = self.rt.ts.frame_type(size, &refs);
+            self.ext2(extops::FRAME, owner, 0, 0, ty.0 | extops::FRAME_HEAP);
+            match roots {
+                TailRoots::None => {}
+                TailRoots::Forward => {
+                    self.b.ext(extops::TAIL_PINS, owner, self.pin_base as u8, self.pin_hint as u8);
+                    self.last_def = None;
+                }
+                TailRoots::Inherited(saved) => {
+                    self.b.ext(extops::TAIL_PINS, owner, saved.unwrap_or(0), u8::from(saved.is_some()));
+                    self.last_def = None;
+                }
+                TailRoots::Receiver(saved) => {
+                    // This call cannot forward byrefs. Keep just its receiver,
+                    // so repeated virtual transfers release the earlier boxes.
+                    let aux = field_aux(8, Store::Ref, false).expect("first reference of tail storage");
+                    self.ext2(extops::STFLD, owner, saved, 0, aux);
+                }
+            }
+            for (&(i, ty), offset) in copies.iter().zip(offsets) {
+                let dst = self.reg(self.w + 1 + i)?;
+                self.mov(scratch, dst);
+                self.ext2(extops::LEA, dst, owner, 0, offset);
+                self.ext2(extops::COPY, dst, scratch, 0, ty.0);
+            }
+            owner + 1
+        } else {
+            0
+        };
         self.frame_end();
-        self.b.abc(Op::TailCall, w, (self.nargs + 1) as u8, 0);
+        self.b.abc(Op::TailCall, w, (argc + 1) as u8, hold);
         self.reachable = false;
         Ok(())
     }
 
+    /// LDVIRT and FNPTR can replace a box with a pointer into it. Save the
+    /// original before dispatch. With other byrefs, merge it into the pins
+    /// that already follow those arguments across the transfer.
+    pub(super) fn tail_roots(&mut self, plan: &TailArguments, argc: usize, receiver: Option<u8>) -> Result<TailRoots> {
+        if plan.forward && self.transfers {
+            if let Some(src) = receiver {
+                self.pin_owner(Kind::Ref, src);
+            }
+            return Ok(TailRoots::Forward);
+        }
+        let saved = if let Some(src) = receiver {
+            self.max_window = self.max_window.max(argc + 2);
+            let dst = self.reg(self.w + argc + 1)?;
+            self.mov(dst, src);
+            Some(dst)
+        } else {
+            None
+        };
+        // Avoid keeping a chain of unrelated temporary owners from each
+        // frame when we only forwarded an incoming ref or struct this.
+        Ok(if plan.forward {
+            TailRoots::Inherited(saved)
+        } else {
+            saved.map_or(TailRoots::None, TailRoots::Receiver)
+        })
+    }
+
+    /// An implicit tail call has no provenance proof. Explicit sites supply
+    /// their evaluation stack so unchanged incoming byrefs can be recognised.
+    pub(super) fn tail_arguments(
+        &mut self, asm: AsmId, sig: &MethodSignature, ret: Option<Kind>,
+        actuals: &[Ent], mut owner: Option<TypeId>,
+    ) -> Result<Option<TailArguments>> {
+        if sig.vararg || sig.unmanaged ||
+            self.rt.ts.method(self.mid).impl_flags & 0x20 != 0 ||
+            ret != self.ret_kind ||
+            ret == Some(Kind::Ptr) || !self.stack.is_empty() || self.filter.is_some() ||
+            self.async_body || !self.eh.regions.is_empty() ||
+            !self.body.insns.get(self.cur_insn + 1).is_some_and(|i| i.instruction.opcode == OpCode::Ret) ||
+            // With no outgoing arguments there is no address to forward.
+            // frame_end releases the localloc blocks before dispatch.
+            (sig.arg_count() != 0 && self.body.insns.iter().any(|i| i.instruction.opcode == OpCode::Localloc))
+        {
+            return Ok(None);
+        }
+        if ret == Some(Kind::Val) {
+            let target = self.struct_type_of(asm, &sig.ret)?;
+            if self.ret_ty != Some(target) || self.rt.ts.is_byref_like(target) || self.depends_on_shared(target) {
+                return Ok(None);
+            }
+        }
+        if ret == Some(Kind::I4) {
+            let ours = crate::generics::subst(&self.rt.ts.method(self.mid).sig().ret, &self.g.args);
+            // Both full-width forms already carry the same 32 bits. Narrow
+            // returns can still need sign/zero extension in the caller.
+            let full = matches!(ours, SigType::I4 | SigType::U4) && matches!(sig.ret, SigType::I4 | SigType::U4);
+            if !full && self.rt.ts.canon(self.asm, &ours) != self.rt.ts.canon(asm, &sig.ret) {
+                return Ok(None);
+            }
+        }
+        let mut forward = false;
+        if sig.has_this && !actuals.is_empty() {
+            match actuals[0].kind {
+                Kind::Ref => {}
+                Kind::Ptr => {
+                    let Some(source) = self.incoming_byref(&actuals[0]) else { return Ok(None) };
+                    if owner.is_some_and(|ty| ty != source) {
+                        return Ok(None);
+                    }
+                    owner = Some(source);
+                    forward = true;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let mut copies = Vec::new();
+        for (i, ty) in sig.params.iter().enumerate() {
+            let slot = i + usize::from(sig.has_this);
+            match kind_of(self.rt, asm, ty)? {
+                Kind::Ptr => {
+                    let SigType::ByRef(inner) = ty else { return Ok(None) };
+                    let Some(source) = actuals.get(slot).and_then(|e| self.incoming_byref(e)) else { return Ok(None) };
+                    if self.sig_type(asm, inner).ok() != Some(source) {
+                        return Ok(None);
+                    }
+                    forward = true;
+                }
+                Kind::Val => {
+                    let t = self.struct_type_of(asm, ty)?;
+                    if self.depends_on_shared(t) {
+                        return Ok(None);
+                    }
+                    if self.rt.ts.is_byref_like(t) {
+                        if !actuals.get(slot).is_some_and(|e| self.incoming_ref_struct(e, t)) {
+                            return Ok(None);
+                        }
+                        forward = true;
+                    }
+                    copies.push((slot, t));
+                }
+                _ => {}
+            }
+        }
+        // The surviving caller adopts the replacement's return pins using
+        // this method's signature. Both sides must agree on that protocol.
+        if (self.transfers && !forward) || self.rt.sig_carries(asm, sig, owner) != self.transfers {
+            return Ok(None);
+        }
+        Ok(Some(TailArguments { copies, forward }))
+    }
+
+    /// Direct recursion and same-type generic forwarding cannot use the
+    /// small-body inliner. Replace the frame when the transfer is free of
+    /// argument storage, method-entry work and observable debugger frames.
+    fn implicit_tail(&self, m: MethodId, mode: CallMode, ret: Option<Kind>) -> bool {
+        if mode != CallMode::Call || self.in_candidate || self.has_frame || ret == Some(Kind::Val)
+            || self.body.insns[self.cur_insn].instruction.opcode != OpCode::Call
+            || !self.body.insns.get(self.cur_insn + 1).is_some_and(|i| i.instruction.opcode == OpCode::Ret)
+        {
+            return false;
+        }
+        let caller = self.rt.ts.method(self.mid);
+        let callee = self.rt.ts.method(m);
+        // Generic bodies translate the open definition with a separate
+        // (sometimes canonical) context. The callee already names its
+        // instantiated owner. Require the exact same class arguments.
+        let owner = self.rt.ts.ty(callee.owner);
+        let same_type = caller.owner == callee.owner || (owner.generic_def == Some(caller.owner)
+            && owner.generic_args == self.g.args.class);
+        (self.mid == m || callee.inst.is_some())
+            && same_type
+            && !callee.is_virtual()
+            && !caller.name.starts_with('.')
+            && !callee.name.starts_with('.')
+            // NoInlining on the target still gets a real target frame.
+            // Apply the stronger frame-preservation rule to the caller.
+            && caller.impl_flags & (0x08 | 0x20 | 0x40) == 0
+            && callee.impl_flags & (0x20 | 0x40) == 0
+            && !self.rt.debug.attached()
+    }
+
     pub(super) fn call_site(&mut self, token: cildec::Token, mode: CallMode) -> Result<()> {
         let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
+        if let CallTarget::ArrayMethod { array, op, sig } = &target {
+            return self.array_method(*array, *op, sig, mode, self.body.insns[self.cur_insn].prefixes.readonly);
+        }
         let dynamic = match &target {
+            CallTarget::Method(m) if self.rt.ts.method(*m).sig().vararg && self.vararg_site(token, *m, mode)? => return Ok(()),
             CallTarget::Method(m) => self.dynamic_callee(*m, token),
             _ => None,
         };
@@ -112,7 +361,7 @@ impl Translator<'_> {
             return Ok(());
         }
         let (sig, sig_asm, mut func, mut method): (Rc<MethodSignature>, AsmId, Option<(Const, Value)>, Option<MethodId>) = match target {
-            CallTarget::ArrayMethod { array, op, sig } => return self.array_method(array, op, &sig, mode),
+            CallTarget::ArrayMethod { array, op, sig } => return self.array_method(array, op, &sig, mode, false),
             CallTarget::Method(m) => {
                 let md = self.rt.ts.method(m);
                 let (sig, asm) = (md.sig().clone(), md.asm);
@@ -132,9 +381,20 @@ impl Translator<'_> {
         } else {
             None
         };
+        let explicit = self.body.insns[self.cur_insn].prefixes.tail;
+        let actuals = if explicit { self.stack.clone() } else { Vec::new() };
         let mut args = Vec::with_capacity(argc);
+        let mut reference_this = false;
+        // Arguments are popped right-to-left. The receiver, if present,
+        // follows the last explicit parameter and retains its own kind.
+        let mut params = sig.params.iter().rev();
         for _ in 0..argc {
-            args.push(self.pop()?.1);
+            if let Some(ty) = params.next() {
+                self.normalize_numeric_argument(sig_asm, ty)?;
+            }
+            let (arg, r) = self.pop()?;
+            reference_this = arg.kind == Kind::Ref;
+            args.push(r);
         }
         args.reverse();
         self.max_window = self.max_window.max(argc + 3);
@@ -161,7 +421,17 @@ impl Translator<'_> {
             self.last_def = None;
         }
         let (key, f) = func.expect("a call target");
-        if !self.in_candidate && !virt && !direct && dynamic.is_none() {
+        let tail = match method {
+            Some(m) if !direct && (explicit || self.implicit_tail(m, mode, ret)) &&
+                (virt || self.rt.ts.method(m).imp == crate::types::MethodImpl::Il) &&
+                (!sig.has_this || (reference_this && self.is_ref_type(self.rt.ts.method(m).owner))
+                    || (explicit && !virt && !reference_this && !self.is_ref_type(self.rt.ts.method(m).owner))) => {
+                let owner = self.rt.ts.method(m).owner;
+                self.tail_arguments(sig_asm, &sig, ret, &actuals, Some(owner))?.filter(|plan| explicit || plan.copies.is_empty())
+            }
+            _ => None,
+        };
+        if tail.is_none() && !self.in_candidate && !virt && !direct && dynamic.is_none() {
             if let Some(m) = method {
                 let inlined = match ret {
                     Some(kind) => self.inline_value(m, &f, &args, kind),
@@ -172,6 +442,11 @@ impl Translator<'_> {
                 }
             }
         }
+        let roots = if let Some(plan) = &tail {
+            self.tail_roots(plan, argc, virt.then(|| args[0]))?
+        } else {
+            TailRoots::None
+        };
         if let (true, Some(m)) = (virt, gvm) {
             for (j, r) in args.iter().enumerate() {
                 let dst = self.reg(self.w + 1 + j)?;
@@ -199,6 +474,9 @@ impl Translator<'_> {
                 let dst = self.reg(self.w + 1 + j)?;
                 self.b.abc(Op::Move, dst, *r, 0);
             }
+        }
+        if let Some(plan) = tail {
+            return self.tail_window(w, argc, &plan.copies, roots);
         }
         self.b.abc(Op::Call, w, (argc + 1) as u8, ret.is_some() as u8 + 1);
         self.last_def = None;
@@ -262,39 +540,47 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn array_method(&mut self, array: TypeId, op: ArrayOp, sig: &MethodSignature, mode: CallMode) -> Result<()> {
+    fn array_method(&mut self, array: TypeId, op: ArrayOp, sig: &MethodSignature, mode: CallMode, readonly: bool) -> Result<()> {
         let (rank, elem) = match self.rt.ts.ty(array).kind {
             TypeKind::Array { rank } => (rank as usize, self.rt.ts.ty(array).element),
             TypeKind::SzArray => (1, self.rt.ts.ty(array).element),
             _ => return Err("array method on a non-array type".into()),
         };
         let elem = elem.ok_or("array type without an element type")?;
+        if self.depends_on_shared(elem) {
+            return Err(format!("array method of a shared instantiation: {NEEDS_EXACT}"));
+        }
+        let sz = matches!(self.rt.ts.ty(array).kind, TypeKind::SzArray);
+        let bounds = op == ArrayOp::Ctor && !sz && sig.params.len() == 2 * rank;
+        let indices = if bounds { 2 * rank } else { rank };
+        if !sig.has_this || (op == ArrayOp::Ctor) != (mode == CallMode::Newobj)
+            || sig.params.len() != indices + usize::from(op == ArrayOp::Set)
+            || !sig.params[..indices].iter().all(|t| matches!(t, SigType::I4))
+        {
+            return Err("invalid array method signature".into());
+        }
         let argc = if mode == CallMode::Newobj { sig.params.len() } else { sig.arg_count() };
         let mut args = Vec::with_capacity(argc);
         for _ in 0..argc {
-            args.push(self.pop()?.1);
+            args.push(self.pop()?);
         }
         args.reverse();
-        self.max_window = self.max_window.max(argc + 3);
-        for (j, r) in args.iter().enumerate() {
-            let dst = self.reg(self.w + 1 + j)?;
-            self.b.abc(Op::Move, dst, *r, 0);
-        }
-        let first = self.reg(self.w + 1)?;
+        // Only the indices need contiguous registers. Copying an array
+        // or stored value into the call window can leave a counted handle
+        // in a local slot of the next, shorter call.
+        let start = usize::from(op != ArrayOp::Ctor);
+        let idx = self.operand_range(start, &mut args[start..start + indices])?;
+        let first = args[0].1;
         match op {
             ArrayOp::Ctor => {
-                if args.len() != rank {
-                    return Err("array constructors with lower bounds are not supported".into());
-                }
                 let dst = self.push_slot(Kind::Ref)?;
-                if matches!(self.rt.ts.ty(array).kind, TypeKind::SzArray) {
-                    self.ext2(extops::NEWARR, dst, first, 0, array.0);
+                if sz {
+                    self.ext2(extops::NEWARR, dst, idx, 0, array.0);
                 } else {
-                    self.ext2(extops::NEWMDARR, dst, first, 0, array.0);
+                    self.ext2(extops::NEWMDARR, dst, idx, u8::from(bounds), array.0);
                 }
             }
             ArrayOp::Get => {
-                let idx = self.reg(self.w + 2)?;
                 let (st, k) = self.store_kind_or_struct(elem)?;
                 match k {
                     Some(k) => {
@@ -304,14 +590,12 @@ impl Translator<'_> {
                     None => {
                         let w = self.reg(self.w)?;
                         self.ext2(extops::MDELEM, w, first, idx, rank as u32 | extops::MD_ADDR);
-                        let dst = self.push_temp(elem)?;
-                        self.ext2(extops::COPY, dst, w, 0, elem.0);
+                        self.copy_interior(elem, args[0])?;
                     }
                 }
             }
             ArrayOp::Set => {
-                let idx = self.reg(self.w + 2)?;
-                let val = self.reg(self.w + 2 + rank)?;
+                let val = args[1 + rank].1;
                 let (st, k) = self.store_kind_or_struct(elem)?;
                 match k {
                     Some(_) => self.ext2(extops::MDELEM, val, first, idx, rank as u32 | (st as u32) << 8 | extops::MD_SET),
@@ -322,45 +606,35 @@ impl Translator<'_> {
                     }
                 }
                 self.last_def = None;
+                self.release_popped(args[1 + rank]);
+                self.release_popped(args[0]);
             }
             ArrayOp::Address => {
-                self.pin(Ent::new(Kind::Ref, Loc::Slot), first);
+                self.pin(args[0].0, first);
                 let dst = self.push_slot(Kind::Ptr)?;
-                let idx = self.reg(self.w + 2)?;
-                self.ext2(extops::MDELEM, dst, first, idx, rank as u32 | extops::MD_ADDR);
+                let address = rank as u32 | extops::MD_ADDR;
+                if !readonly && self.store_kind_or_struct(elem)?.0 == Store::Ref {
+                    // The array may occupy dst. Preserve it for the type
+                    // check, which follows the null and bounds checks.
+                    let w = self.reg(self.w)?;
+                    self.ext2(extops::MDELEM, w, first, idx, address);
+                    self.ext2(extops::ARRAY_REF, first, 0, 0, elem.0);
+                    self.last_def = None;
+                    self.mov(dst, w);
+                } else {
+                    self.ext2(extops::MDELEM, dst, first, idx, address);
+                }
             }
         }
         Ok(())
     }
 
-    // ---- fields ------------------------------------------------------------------------------
-
-    /// The instance field a token names, laid out, with the operand kind it yields.
-    fn instance_field(&mut self, token: cildec::Token) -> Result<(FieldId, u32, Store, Kind, bool)> {
-        let f = self.rt.ts.resolve_field_token(self.asm, token, &self.g.args)?;
-        let (owner, fasm, fty, is_static) = {
-            let fd = self.rt.ts.field(f);
-            (fd.owner, fd.asm, fd.ty.clone(), fd.is_static())
-        };
-        if is_static {
-            return Err("ldfld / stfld of a static field".into());
-        }
-        self.rt.ts.ensure_layout(owner)?;
-        let (off, st) = {
-            let fd = self.rt.ts.field(f);
-            (fd.offset, fd.store)
-        };
-        let kind = kind_of(self.rt, fasm, &fty)?;
-        if st == Store::Struct {
-            return Err("fields of a value type need the value-type support (P1-2)".into());
-        }
-        Ok((f, off, st, kind, self.rt.ts.is_value_type(owner)))
-    }
-
-    fn field_op(&mut self, off: u32, st: Store, obj_kind: Kind, owner_is_value: bool) -> Result<u32> {
-        let from_ptr = matches!(obj_kind, Kind::Ptr | Kind::Val | Kind::NI);
-        let at = if from_ptr || (owner_is_value && obj_kind != Kind::Ref) { off } else { 8 + off };
-        field_aux(at, st, from_ptr).ok_or_else(|| "field offset out of range".into())
+    pub(super) fn cast_object(&mut self, ty: TypeId, checked: bool) -> Result<()> {
+        let (_, src) = self.pop()?;
+        let dst = self.push_slot(Kind::Ref)?;
+        let op = if checked { extops::CASTCLASS } else { extops::ISINST };
+        self.ext2(op, dst, src, 0, ty.0);
+        Ok(())
     }
 
     // ---- the instructions --------------------------------------------------------------------
@@ -382,30 +656,10 @@ impl Translator<'_> {
                 let Operand::Method(t) = ins.operand else { return Err("bad newobj operand".into()) };
                 self.call_site(t, CallMode::Newobj)?
             }
-            Ldfld => {
-                let Operand::Field(t) = ins.operand else { return Err("bad ldfld operand".into()) };
-                let (_, off, st, kind, value_owner) = self.instance_field(t)?;
-                let (e, r) = self.pop()?;
-                let aux = self.field_op(off, st, e.kind, value_owner)?;
-                let dst = self.push_slot(kind)?;
-                self.ext2(extops::LDFLD, dst, r, 0, aux);
-            }
-            Stfld => {
-                let Operand::Field(t) = ins.operand else { return Err("bad stfld operand".into()) };
-                let (_, off, st, _, value_owner) = self.instance_field(t)?;
-                let (_ev, rv) = self.pop()?;
-                let (eo, ro) = self.pop()?;
-                let aux = self.field_op(off, st, eo.kind, value_owner)?;
-                self.ext2(extops::STFLD, ro, rv, 0, aux);
-                self.last_def = None;
-            }
             Castclass | Isinst => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad cast operand".into()) };
                 let t = self.type_arg(tok)?;
-                let (_e, r) = self.pop()?;
-                let dst = self.push_slot(Kind::Ref)?;
-                let op = if ins.opcode == Castclass { extops::CASTCLASS } else { extops::ISINST };
-                self.ext2(op, dst, r, 0, t.0);
+                self.cast_object(t, ins.opcode == Castclass)?;
             }
             Box => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad box operand".into()) };
@@ -427,9 +681,7 @@ impl Translator<'_> {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox.any operand".into()) };
                 let t = self.type_arg(tok)?;
                 if self.is_ref_type(t) {
-                    let (_e, r) = self.pop()?;
-                    let dst = self.push_slot(Kind::Ref)?;
-                    self.ext2(extops::CASTCLASS, dst, r, 0, t.0);
+                    self.cast_object(t, true)?;
                     return Ok(true);
                 }
                 let Some(p) = self.rt.ts.prim_of_type(t) else {
@@ -462,38 +714,22 @@ impl Translator<'_> {
                 let dst = self.push_slot(Kind::NI)?;
                 self.ext1(extops::LDLEN, dst, r, 0);
             }
-            LdelemI1 => self.ldelem(Store::I1)?,
-            LdelemU1 => self.ldelem(Store::U1)?,
-            LdelemI2 => self.ldelem(Store::I2)?,
-            LdelemU2 => self.ldelem(Store::U2)?,
-            LdelemI4 | LdelemU4 => self.ldelem(Store::I4)?,
-            LdelemI8 => self.ldelem(Store::I8)?,
-            LdelemI => self.ldelem(Store::NInt)?,
-            LdelemR4 => self.ldelem(Store::R4)?,
-            LdelemR8 => self.ldelem(Store::R8)?,
-            LdelemRef => self.ldelem(Store::Ref)?,
-            Ldelem => {
-                let Operand::Type(tok) = ins.operand else { return Err("bad ldelem operand".into()) };
-                let t = self.type_arg(tok)?;
-                let (st, _) = self.store_kind(t)?;
-                self.ldelem(st)?
-            }
-            StelemI1 => self.stelem(Store::I1, false)?,
-            StelemI2 => self.stelem(Store::I2, false)?,
-            StelemI4 => self.stelem(Store::I4, false)?,
-            StelemI8 => self.stelem(Store::I8, false)?,
-            StelemI => self.stelem(Store::NInt, false)?,
-            StelemR4 => self.stelem(Store::R4, false)?,
-            StelemR8 => self.stelem(Store::R8, false)?,
-            StelemRef => self.stelem(Store::Ref, true)?,
-            Stelem => {
-                let Operand::Type(tok) = ins.operand else { return Err("bad stelem operand".into()) };
-                let t = self.type_arg(tok)?;
-                let (st, _) = self.store_kind(t)?;
-                self.stelem(st, st == Store::Ref)?
-            }
             Ldtoken => self.ldtoken(i, ins)?,
-            _ => return Ok(false),
+            op => {
+                let (st, write) = if matches!(op, Ldelem | Stelem) {
+                    let Operand::Type(tok) = ins.operand else { return Err("bad array element operand".into()) };
+                    let t = self.type_arg(tok)?;
+                    (self.store_kind(t)?.0, op == Stelem)
+                } else {
+                    let Some(access) = array_access(op) else { return Ok(false) };
+                    access
+                };
+                if write {
+                    self.stelem(st, st == Store::Ref)?;
+                } else {
+                    self.ldelem(st)?;
+                }
+            }
         }
         Ok(true)
     }
@@ -508,12 +744,14 @@ impl Translator<'_> {
     }
 
     fn stelem(&mut self, st: Store, checked: bool) -> Result<()> {
-        let (_ev, rv) = self.pop()?;
+        let value = self.pop()?;
         let (_ei, ri) = self.pop()?;
-        let (_ea, ra) = self.pop()?;
+        let array = self.pop()?;
         let aux = st as u32 | if checked { extops::ELEM_CHECKED } else { 0 };
-        self.ext2(extops::STELEM, ra, ri, rv, aux);
+        self.ext2(extops::STELEM, array.1, ri, value.1, aux);
         self.last_def = None;
+        self.release_popped(value);
+        self.release_popped(array);
         Ok(())
     }
 
@@ -561,71 +799,51 @@ impl Translator<'_> {
         Ok(true)
     }
 
-    /// `ldtoken T; call Type.GetTypeFromHandle` is `typeof(T)`; `ldtoken field; call
-    /// RuntimeHelpers.InitializeArray` copies the field's data into the array on the stack.
+    /// Only fuse an exact CoreLib consumer on a private fallthrough edge.
+    /// A bare token (including a token kept in a local) is a real struct.
     fn ldtoken(&mut self, i: usize, ins: &Instruction) -> Result<()> {
-        let next = self.body.insns.get(i + 1).map(|f| f.instruction.clone());
-        let callee_name = |t: &Translator<'_>, ins: &Instruction| -> Option<String> {
-            let Operand::Method(m) = ins.operand else { return None };
-            let a = t.rt.ts.universe.get(t.asm).clone();
-            match m.table() {
-                Some(TableId::MemberRef) => a.member_ref(m.rid()).ok().map(|r| r.name.to_string()),
-                Some(TableId::MethodDef) => Some(a.method_name(m.rid()).to_string()),
-                _ => None,
-            }
-        };
-        let next_name = next.as_ref().filter(|n| n.opcode == OpCode::Call).and_then(|n| callee_name(self, n));
         let Operand::Tok(tok) = ins.operand else { return Err("bad ldtoken operand".into()) };
-        if next.as_ref().is_some_and(|n| n.opcode == OpCode::Pop) && !self.leaders[i + 1] {
-            // A discarded handle needs resolution, but no materialization.
-            match tok.table() {
-                Some(TableId::MethodDef | TableId::MethodSpec) => {
-                    self.rt.ts.resolve_callee_in(self.asm, tok, &self.g.args)?;
-                }
-                Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec) => {
-                    self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)?;
-                }
-                Some(TableId::Field) => {
-                    self.rt.ts.resolve_field_ref(self.asm, tok)?;
-                }
-                _ => return Err("unsupported ldtoken operand".into()),
-            }
+        let h = self.rt.ts.resolve_handle(self.asm, tok, &self.g.args)?;
+        let next = self.body.insns.get(i + 1).filter(|_| !self.leaders[i + 1]).map(|n| &n.instruction);
+        if next.is_some_and(|n| n.opcode == OpCode::Pop) {
             self.skip = 1;
             return Ok(());
         }
-        match (tok.table(), next_name.as_deref()) {
-            (Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec), Some("GetTypeFromHandle")) => {
-                let exact = self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)?;
-                if self.depends_on_shared(exact) {
-                    let idx = self.lookup(LookupKind::TypeObject, tok);
-                    let r = self.push_slot(Kind::Ref)?;
-                    self.emit_lookup(r, idx);
-                    self.skip = 1;
-                    return Ok(());
-                }
-                let t = exact;
-                let v = self.rt.type_object(t).map_err(|_| "System.Type is not available".to_string())?;
-                let r = self.push_slot(Kind::Ref)?;
-                self.load_const(r, Const::Type(t), v);
-                self.skip = 1;
-                // Runtime types are equal only to themselves.
-                if let (Some(c), false) = (self.type_comparison(i + 2), self.leaders[i + 1]) {
-                    if self.stack.len() >= 2 {
-                        self.compare_top(c)?;
-                        self.skip = 2;
-                    }
-                }
-                Ok(())
-            }
-            (Some(TableId::Field), Some("InitializeArray")) => {
-                let f = self.rt.ts.resolve_field_ref(self.asm, tok)?;
-                let (_e, r) = self.pop()?;
-                self.ext2(extops::INITARR, r, 0, 0, f.0);
+        let consumes = |ty, name| next.is_some_and(|n| {
+            n.opcode == OpCode::Call && crate::generics::fold::is_member(&self.rt.ts, self.asm, n, ty, name)
+        });
+        let typeof_call = matches!(h, TokenHandle::Type(_)) && consumes("System.Type", "GetTypeFromHandle");
+        if let (TokenHandle::Field(f), Some(Instruction { opcode: OpCode::Call, operand: Operand::Method(m), .. })) = (h, next) {
+            if self.field_initializer(f, *m)? {
                 self.last_def = None;
                 self.skip = 1;
-                Ok(())
+                return Ok(());
             }
-            _ => Err(format!("ldtoken is only supported as typeof(T) and array data (next: {:?})", next.map(|n| (n.opcode, n.operand)))),
         }
+        let name = h.name();
+        let (shared, kind) = match h {
+            TokenHandle::Type(t) => (self.depends_on_shared(t), LookupKind::TypeObject),
+            TokenHandle::Method(m) => (self.method_depends_on_shared(m), LookupKind::MemberHandle),
+            TokenHandle::Field(f) => (self.depends_on_shared(self.rt.ts.field(f).owner), LookupKind::MemberHandle),
+        };
+        let dst = if typeof_call { self.push_slot(Kind::Ref)? } else { self.reg(self.w)? };
+        if shared {
+            let idx = self.lookup(kind, tok);
+            self.emit_lookup(dst, idx);
+        } else {
+            let v = self.rt.handle_object(h).map_err(|_| format!("cannot materialize {name}"))?;
+            self.load_const(dst, Const::Handle(h), v);
+        }
+        if !typeof_call {
+            return self.push_handle(name, dst);
+        }
+        self.skip = 1;
+        if let Some(c) = self.type_comparison(i + 2) {
+            if self.stack.len() >= 2 {
+                self.compare_top(c)?;
+                self.skip = 2;
+            }
+        }
+        Ok(())
     }
 }

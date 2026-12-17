@@ -1115,6 +1115,7 @@ impl DomRealm {
             }
             return Ok(());
         }
+        #[cfg(feature = "image")]
         if mime.starts_with("image/") {
             let images = self.object_resources.images.borrow().clone();
             let remaining = {
@@ -1183,6 +1184,7 @@ impl DomRealm {
         event.map(|_| ())
     }
 
+    #[cfg(feature = "image")]
     fn queue_object_terminal_event<P: 'static>(
         self: &Rc<Self>,
         ctx: &mut Ctx,
@@ -1421,6 +1423,7 @@ mod tests {
         owner.object_resources.retire();
     }
 
+    #[cfg(feature = "image")]
     #[test]
     fn specification_object_parser_completion_media_fallback_and_image_task_phases() {
         let mut engine = lumen_js::Engine::new();

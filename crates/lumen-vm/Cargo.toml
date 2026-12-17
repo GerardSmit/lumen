@@ -18,82 +18,161 @@ workspace = true
 
 [features]
 default = ["runtime"]
-# Without runtime this crate exposes heap, collect and value (core + alloc).
-# Console hosts that link native code need neither the JIT nor OS libraries.
-runtime = ["dep:lumen-common", "dep:lumen-os", "dep:lumen-codegen", "dep:web-time"]
+# Keep the original desktop bundle. A frontend can instead select hosted
+# without the native compiler, executable image loader or LLVM driver.
+runtime = ["hosted", "jit", "llvm"]
+hosted = ["heap", "portable-bytecode", "portable-coro", "portable-string", "portable-table", "lumen-common/hosted", "dep:lumen-os", "dep:web-time"]
+jit = ["hosted", "dep:lumen-codegen", "lumen-os/native"]
+llvm = ["jit", "lumen-codegen/llvm", "lumen-common/sha2"]
+llvm-loop-simd = ["llvm", "lumen-codegen/llvm-loop-simd"]
+# The empty feature set is core-only. The heap and collector share the
+# payload, tracing and value contracts and are always enabled together.
+alloc = []
+heap = ["alloc"]
+heap-inline = ["heap"]
+# Core-only building blocks. The bounded interpreter uses caller storage.
+# Neither the decoder nor coroutine state needs the hosted dispatch loop.
+portable-bytecode = []
+portable-interpreter = ["portable-bytecode"]
+# The owner pays for decoded words and constants only when loading images.
+# Parsing does not bring the producer or any hosted dispatch machinery.
+portable-package = ["portable-interpreter", "alloc", "dep:lumen-common", "lumen-common/portable-image", "lumen-common/portable-hash"]
+portable-package-builder = ["portable-package", "lumen-common/image-writer"]
+# Either suspension or versioned publication may be selected on its own.
+portable-generator = ["portable-package", "portable-coro"]
+portable-reload = ["portable-package"]
+portable-coro = []
+# The immutable buffer, index scans and ordered storage have no host driver.
+portable-string = ["alloc", "dep:lumen-common", "lumen-common/portable-text", "lumen-common/portable-hash"]
+portable-table = ["alloc"]
+# The compiler reads the same service descriptors as the runtime. Building
+# the target-side helpers never enables runtime or lumen-codegen.
+aot-abi = []
+aot-managed = ["aot-abi", "heap-inline"]
+aot-array = ["aot-managed"]
+# In-order binary64 reduction over an initialized prefix of a vector.
+aot-array-sum = ["aot-array"]
+aot-record = ["aot-managed"]
+# Numeric throws need neither records nor callbacks. Closures store their
+# capture edges in ordinary records and do not require exception values.
+aot-call = ["aot-record"]
+aot-exception = ["aot-managed"]
+# A paused frame owns its saved record. Generators do not need a job
+# queue. The host can select it independently for deferred promise jobs.
+aot-resume = ["portable-coro", "aot-record", "aot-exception"]
+aot-jobs = ["aot-resume"]
+# Suspending a chain of callers needs a traced child edge. A single
+# generator or waiting task need not retain chain traversal or delegation.
+aot-delegate = ["aot-resume"]
+aot-string = ["aot-managed", "portable-string"]
+aot-table = ["aot-managed", "portable-table"]
+# Binary64 key normalization and numeric collection helpers are independent
+# of the compiler. Integer and interned-key tables retain their u32 layout.
+aot-number-map = ["aot-table"]
+aot-observe = ["aot-managed"]
+aot-lowering = ["llvm", "aot-abi"]
+aot-map-lowering = ["aot-lowering"]
+aot-list-lowering = ["aot-lowering"]
+aot-sum-lowering = ["aot-list-lowering"]
+aot-output = ["llvm"]
+# Output fragments plus an integer process status, independent of kernel I/O.
+aot-stream = ["llvm"]
+# Wrapping signed 64-bit arithmetic for languages that prove these semantics.
+aot-integers = ["llvm"]
+aot-fnptr = ["llvm"]
+aot-control = ["aot-lowering"]
+aot-suspension = ["aot-lowering"]
+aot-delegation = ["aot-suspension"]
+# Independent C ABI services for native programs. None enables alloc.
+aot-init = []
+aot-traps = []
+aot-math = ["dep:libm"]
+# Host-side lowering reads the helper catalogue without selecting libm.
+aot-builtins = ["llvm"]
+aot-literal-calls = ["llvm"]
+aot-ecma-math = ["aot-math", "dep:lumen-common", "lumen-common/ecma-math"]
 # Browser embeds can opt into the shared WebAssembly JIT host.
-wasm-host = ["runtime", "dep:wasm-bindgen", "dep:js-sys"]
+wasm-host = ["jit", "dep:wasm-bindgen", "dep:js-sys"]
 # Exact slab-chunk counters in `lumen_common::fastalloc` (the engine's memory report).
-mem-stats = ["runtime", "lumen-common/mem-stats"]
+mem-stats = ["hosted", "lumen-common/mem-stats"]
 # Pick one slab geometry for the entire executable. gc-minimal implies gc-embedded
 # so feature unification (including --all-features) always picks the smaller layout.
-gc-embedded = []
+gc-embedded = ["heap"]
 gc-minimal = ["gc-embedded"]
 # Freestanding nightly builds can also report allocation failure during
 # heap setup (Rc::try_new currently requires allocator_api).
-gc-fallible-init = []
+gc-fallible-init = ["heap"]
 
 [dependencies]
+libm = { version = "=0.2.16", default-features = false, optional = true }
 wasm-bindgen = { version = "0.2.127", optional = true }
 js-sys = { version = "0.3", optional = true }
-lumen-common = { path = "../lumen-common", optional = true }
+lumen-common = { path = "../lumen-common", default-features = false, optional = true }
 # Page size and page release for the object slab.
-lumen-os = { path = "../lumen-os", optional = true }
+lumen-os = { path = "../lumen-os", default-features = false, optional = true }
 # `Instant` that works on wasm32-unknown-unknown (std's panics there); std's own elsewhere.
 web-time = { version = "1", optional = true }
 # The JIT: IR, optimizer and backends the shared front end (`bytecode::jit`) compiles to.
-lumen-codegen = { path = "../lumen-codegen", optional = true }
+lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
+
+[[example]]
+name = "pack_kernel"
+required-features = ["portable-package-builder"]
+
+[[example]]
+name = "gc_profile"
+required-features = ["heap"]
 
 [[bench]]
 name = "bytecode"
 harness = false
-required-features = ["runtime"]
+required-features = ["hosted"]
 
 # The standalone heap runs its own unit tests without linking the interpreter.
 [[test]]
 name = "bytecode"
-required-features = ["runtime"]
+required-features = ["hosted"]
 
 [[test]]
 name = "bytecode_jit"
-required-features = ["runtime"]
+required-features = ["jit"]
 
 [[test]]
 name = "debug"
-required-features = ["runtime"]
+required-features = ["hosted"]
 
 [[test]]
 name = "fold"
-required-features = ["runtime"]
+required-features = ["jit"]
 
 [[test]]
 name = "frame_returns"
-required-features = ["runtime"]
+required-features = ["hosted"]
 
 [[test]]
 name = "inline"
-required-features = ["runtime"]
+required-features = ["hosted"]
 
 [[test]]
 name = "jit"
-required-features = ["runtime"]
+required-features = ["jit"]
 
 [[test]]
 name = "jit_extensions"
-required-features = ["runtime"]
+required-features = ["jit"]
 
 [[test]]
 name = "jit_int"
-required-features = ["runtime"]
+required-features = ["jit"]
 
 [[test]]
 name = "jit_memory"
-required-features = ["runtime"]
+required-features = ["jit"]
 
 [[test]]
 name = "math_calls"
-required-features = ["runtime"]
+required-features = ["jit"]
 
 [[test]]
 name = "variants"
-required-features = ["runtime"]
+required-features = ["hosted"]

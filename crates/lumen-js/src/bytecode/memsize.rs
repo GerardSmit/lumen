@@ -90,11 +90,17 @@ impl Chunk {
         parts[0] = self.caches.heap_bytes();
         parts[1] = vec_bytes(&self.obj_maps, s);
         parts[2] = vec_bytes(&self.name_caches, s) + vec_bytes(&self.name_chains, s);
-        parts[3] = vec_bytes(&self.name_paths, s);
+        #[cfg(feature = "compiler")]
+        {
+            parts[3] = vec_bytes(&self.name_paths, s);
+        }
         parts[4] = vec_bytes(&self.name_pins.borrow(), s);
         parts[5] = vec_bytes(&self.cap_caches, s);
         parts[6] = vec_bytes(&self.cap_pins.borrow(), s);
-        parts[7] = vec_bytes(&self.switch_tables, s);
+        #[cfg(feature = "compiler")]
+        {
+            parts[7] = vec_bytes(&self.switch_tables, s);
+        }
         b.ic_sites = self.caches.len();
         let states: Vec<super::IcState> = (0..self.caches.len())
             .map(|i| self.caches.peek(i).unwrap_or(super::IcState::EMPTY))
@@ -131,7 +137,7 @@ impl Chunk {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::super::{compile, PropCaches, IC_EMPTY, PROP_IC_WAYS};
     use std::mem::size_of;

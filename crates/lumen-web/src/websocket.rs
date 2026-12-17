@@ -32,7 +32,7 @@ use lumen_os::reactor::Interest;
 use crate::nbio::{self, Conn, Fill, HeadError, Link, NbStream};
 use crate::url;
 use crate::websocket_class::Outgoing;
-use lumen_common::hash::{digest, Algo};
+use lumen_common::sha::{Digest, Sha1};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Message size cap (mirrors the HTTP body cap); exceeding it fails the connection with 1009.
@@ -49,7 +49,7 @@ pub(crate) fn base64(data: &[u8]) -> String {
 pub fn websocket_accept(key: &str) -> String {
     let mut input = key.trim().to_string();
     input.push_str(GUID);
-    base64(&digest(Algo::Sha1, input.as_bytes()))
+    base64(&Sha1::digest(input.as_bytes()))
 }
 
 // ---- frame codec -------------------------------------------------------------------------------

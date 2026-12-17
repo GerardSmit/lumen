@@ -1,6 +1,8 @@
 //! Property insertion, removal, and shape maintenance.
+#[cfg(feature = "compiler")]
+use super::shapes::shape_by_id;
 use super::shapes::{
-    OWNED_THRESHOLD, SHAPE_EMPTY, Shape, fresh_owned_id, shape_by_id, shape_owned_from,
+    OWNED_THRESHOLD, SHAPE_EMPTY, Shape, fresh_owned_id, shape_owned_from,
     intern_key, shape_transition,
 };
 use super::{MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT, Props};
@@ -9,7 +11,7 @@ use std::rc::Rc;
 
 impl Props {
     /// Replay named keys in the current heap's shape table.
-    #[cfg(any(test, feature = "parallel"))]
+    #[cfg(any(feature = "parallel", all(test, feature = "compiler")))]
     pub(in crate::value) fn remap_shape(
         &mut self,
         memo: &mut std::collections::HashMap<u32, Rc<Shape>>,
@@ -121,6 +123,7 @@ impl Props {
     /// shape id (see [`Props::shape_is_shared`]). Returns `false` when that shape had been
     /// reclaimed and the insert took the ordinary transition instead (the caller's recorded id is
     /// stale; see [`Props::shape`] for the one the map landed on).
+    #[cfg(feature = "compiler")]
     pub(crate) fn append_new(&mut self, key: Rc<str>, prop: Property, new_shape: u32) -> bool {
         self.note_structural();
         if self.packed_record() {

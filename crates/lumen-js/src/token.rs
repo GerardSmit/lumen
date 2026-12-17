@@ -1,5 +1,6 @@
 //! Token kinds produced by the [`crate::lexer`].
 
+pub(crate) use crate::spelling::KEYWORDS;
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -283,7 +284,7 @@ impl From<&Name> for Rc<str> {
     }
 }
 
-/// A punctuator (see [`PUNCTUATORS`]).
+/// A punctuator (see [`crate::spelling::PUNCTUATORS`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Punct {
@@ -547,59 +548,6 @@ impl PartialEq for SubToks {
         Rc::ptr_eq(&self.0, &other.0)
     }
 }
-
-/// The *always-reserved* words. The lexer hands these back as `Keyword` tokens so `var`/`function`/
-/// etc. can never be plain identifiers and reserved-word misuse surfaces as a SyntaxError.
-///
-/// Contextual keywords (`let`, `const` is reserved but `of`/`async`/`get`/`set`/`static`/`yield`/
-/// `await`/`as`/`from`) are deliberately NOT here — they are valid identifiers in many positions,
-/// so they stay `Ident` and the parser recognises them by text where the grammar calls for them.
-pub const KEYWORDS: &[&str] = &[
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "enum",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "import",
-    "in",
-    "instanceof",
-    "new",
-    "null",
-    "return",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "var",
-    "void",
-    "while",
-    "with",
-];
-
-/// Multi-char punctuators, longest first so the lexer is maximal-munch.
-pub const PUNCTUATORS: &[&str] = &[
-    ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=",
-    "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
-    "**", "<<", ">>", "{", "}", "(", ")", "[", "]", ".", ";", ",", "<", ">", "+", "-", "*", "/",
-    "%", "&", "|", "^", "!", "~", "?", ":", "=", "@",
-];
 
 /// Tokens per [`TokVec`] chunk (a power of two).
 const CHUNK_BITS: u32 = 14;

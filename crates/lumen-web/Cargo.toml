@@ -12,33 +12,45 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen-js = { path = "../lumen-js", default-features = false }
-lumen-bind = { path = "../lumen-bind" }
-lumen-host = { path = "../lumen-host", default-features = false, features = ["webcrypto"] }
-lumen-os = { path = "../lumen-os" }
-lumen-common = { path = "../lumen-common", features = ["hash", "cookies", "csp", "compress"] }
-lumen-codegen = { path = "../lumen-codegen" }
+lumen-js = { path = "../lumen-js", default-features = false, features = ["embed"] }
+lumen-bind = { path = "../lumen-bind", optional = true }
+lumen-host = { path = "../lumen-host", default-features = false, features = ["browser", "url-pattern"] }
+lumen-os = { path = "../lumen-os", default-features = false, optional = true, features = ["net"] }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["web", "regex"] }
+lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-lumen-tls = { path = "../lumen-tls" }
+lumen-tls = { path = "../lumen-tls", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "=0.2.127"
-js-sys = "0.3"
+wasm-bindgen = { version = "=0.2.127", optional = true }
+js-sys = { version = "0.3", optional = true }
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
-[build-dependencies]
-lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler"] }
-
 [features]
-default = ["compiler", "jit", "intl", "typed"]
+default = ["compiler", "jit", "intl", "typed", "fetch", "wasm", "webcrypto", "precompile"]
+# HTTP, WebSocket, SSE and the native server share one transport. Nothing
+# in the Web globals, WebAssembly or Web Crypto requires that transport.
+fetch = ["dep:lumen-bind", "lumen-os/http", "dep:lumen-tls", "dep:wasm-bindgen", "dep:js-sys",
+         "lumen-common/sha1", "lumen-common/sha2", "lumen-common/cookies", "lumen-common/csp", "lumen-common/http-compression"]
+wasm = ["dep:lumen-bind"]
+webcrypto = ["lumen-host/webcrypto"]
+precompile = ["compiler", "lumen-host/precompile"]
 compiler = ["lumen-host/compiler"]
-jit = ["compiler", "lumen-host/jit"]
+jit = ["compiler", "lumen-host/jit", "dep:lumen-codegen"]
 intl = ["lumen-host/intl"]
 typed = ["compiler", "lumen-host/typed"]
 parallel = ["lumen-host/parallel"]
+
+[[test]]
+name = "lazy_provider"
+required-features = ["compiler"]
+
+[[test]]
+name = "wasm_shared_memory"
+required-features = ["compiler", "wasm"]
 
 [lints]
 workspace = true

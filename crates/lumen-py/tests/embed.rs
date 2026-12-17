@@ -101,6 +101,34 @@ fn mem_interp() -> (Interp, Rc<RefCell<Captured>>) {
 }
 
 #[test]
+fn bytecode_round_trip_keeps_global_and_attribute_lookups_live() {
+    on_big_stack(|| {
+        let files = &[("/game.py", "\
+scale = 2
+class Actor:
+    pass
+def move(actor):
+    actor.x += scale
+    return actor.x
+a = Actor()
+a.x = 35
+print(move(a))
+scale = 5
+print(move(a))
+")];
+        let image = {
+            let platform = MemPlatform::with_table(Box::new(StdPlatform::new()), files);
+            let mut compiler = Interp::with_platform(Box::new(platform));
+            compiler.compile_image("/game.py").unwrap()
+        };
+        let (mut runtime, cap) = interp();
+        assert_eq!(runtime.run_image(&image), 0);
+        runtime.flush_out();
+        assert_eq!(String::from_utf8_lossy(&cap.borrow().out), "37\n42\n");
+    });
+}
+
+#[test]
 fn imports_are_served_from_memory() {
     on_big_stack(|| {
         let (mut it, cap) = mem_interp();

@@ -473,6 +473,14 @@ fn install_toy_image(vm: &mut Toy, f: &Value, twin: &Value) -> bool {
     assert!(skipped.is_empty(), "{skipped:?}");
     let image = image.unwrap();
     let (_, _, metadata) = aot::parts(&image).unwrap();
+    // A native image may come from an executable with the same bytecode
+    // format but different host features. Its second u64 identifies the VM
+    // layout. Reject it before installing even the first function.
+    let mut incompatible = metadata.to_vec();
+    incompatible[8] ^= 1;
+    let err = aot::load(vm, protos, &image, &incompatible, version, 1).unwrap_err();
+    assert!(err.contains("VM layout"), "{err}");
+    assert!(!p.jit.has_code());
     assert_eq!(aot::load(vm, protos, &image, metadata, version, 1).unwrap(), 1);
     assert!(p.jit.has_code());
     true

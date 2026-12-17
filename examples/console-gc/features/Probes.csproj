@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType Condition="'$(ProbeEntry)' != ''">Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(ProbeEntry)' != ''">
+    <Compile Include="$(ProbeEntry)" Link="Entry.cs" />
+  </ItemGroup>
+</Project>

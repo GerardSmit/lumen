@@ -17,10 +17,10 @@ use lumen_common::aot::wire::{Reader, Writer};
 
 use super::{Code, Item, Reloc, Target};
 use crate::generics::{GenericArgs, Lookup, LookupKind};
-use crate::metadata::{AsmId, DefRef};
+use crate::metadata::{AsmId, DefRef, MethodSignature};
 use crate::runtime::Runtime;
 use crate::translate::Const;
-use crate::types::{FieldId, MethodId, TypeId, TypeKind};
+use crate::types::{FieldId, MethodId, TokenHandle, TypeId, TypeKind};
 
 const MAGIC: &[u8; 4] = b"LCIM";
 const HEADER: usize = 12;
@@ -33,6 +33,11 @@ const T_ARRAY: u8 = 2;
 const T_BYREF: u8 = 3;
 const T_PTR: u8 = 4;
 const T_FRAME: u8 = 5;
+const T_FUNCTION: u8 = 6;
+
+const HAS_THIS: u8 = 1;
+const UNMANAGED: u8 = 2;
+const VARARG: u8 = 4;
 
 const FLAG_LAYOUT: u8 = 1;
 const FLAG_DISPATCH: u8 = 2;
@@ -44,7 +49,6 @@ const C_NINT: u8 = 3;
 const C_PTR0: u8 = 4;
 const C_R4: u8 = 5;
 const C_R8: u8 = 6;
-const C_STR: u8 = 7;
 const C_TYPE: u8 = 8;
 const C_TYPE_ID: u8 = 9;
 const C_METHOD: u8 = 10;
@@ -52,11 +56,14 @@ const C_BODY: u8 = 11;
 const C_ICALL: u8 = 12;
 const C_DATA: u8 = 14;
 const C_LOOKUP: u8 = 15;
+const C_METHOD_INFO: u8 = 16;
+const C_FIELD_INFO: u8 = 17;
 
 const R_TYPE: u8 = 0;
 const R_METHOD: u8 = 1;
 const R_FIELD: u8 = 2;
 const R_LOOKUP: u8 = 3;
+const R_LITERAL: u8 = 4;
 
 fn lookup_kind_byte(k: LookupKind) -> u8 {
     match k {
@@ -64,6 +71,7 @@ fn lookup_kind_byte(k: LookupKind) -> u8 {
         LookupKind::TypeObject => 1,
         LookupKind::Method => 2,
         LookupKind::Field => 3,
+        LookupKind::MemberHandle => 4,
     }
 }
 
@@ -73,6 +81,7 @@ fn lookup_kind_of(b: u8) -> Option<LookupKind> {
         1 => LookupKind::TypeObject,
         2 => LookupKind::Method,
         3 => LookupKind::Field,
+        4 => LookupKind::MemberHandle,
         _ => return None,
     })
 }
@@ -164,6 +173,14 @@ impl<'a> Out<'a> {
         r
     }
 
+    fn type_list(&mut self, w: &mut Writer, types: &[TypeId]) -> Option<()> {
+        w.usize(types.len());
+        for &t in types {
+            w.uv(self.ty(t)? as u64);
+        }
+        Some(())
+    }
+
     fn ty_rec(&mut self, t: TypeId) -> Option<u32> {
         let rt = self.rt;
         let td = rt.ts.ty(t);
@@ -195,6 +212,22 @@ impl<'a> Out<'a> {
                 w.uv(elem as u64);
                 w.uv(rank as u64);
             }
+            TypeKind::FunctionPointer(_) => {
+                let sig = rt.ts.function_signature(t)?;
+                w.u8(T_FUNCTION);
+                w.u8(flags);
+                let mut convention = 0;
+                if sig.has_this { convention |= HAS_THIS; }
+                if sig.unmanaged { convention |= UNMANAGED; }
+                if sig.vararg { convention |= VARARG; }
+                w.u8(convention);
+                w.uv(sig.generic_arity as u64);
+                w.uv(self.ty(sig.ret)? as u64);
+                self.type_list(&mut w, &sig.params)?;
+                if sig.vararg {
+                    self.type_list(&mut w, &sig.vararg_params)?;
+                }
+            }
             TypeKind::ByRef | TypeKind::Pointer => {
                 let elem = self.ty(td.element?)?;
                 w.u8(if td.kind == TypeKind::ByRef { T_BYREF } else { T_PTR });
@@ -207,10 +240,7 @@ impl<'a> Out<'a> {
                     w.u8(T_INST);
                     w.u8(flags);
                     w.uv(def as u64);
-                    w.usize(td.generic_args.len());
-                    for &a in &td.generic_args {
-                        w.uv(self.ty(a)? as u64);
-                    }
+                    self.type_list(&mut w, &td.generic_args)?;
                 } else {
                     let d = td.def?;
                     w.u8(T_DEF);
@@ -245,10 +275,7 @@ impl<'a> Out<'a> {
         let mut w = Writer::new();
         w.uv(self.ty(owner)? as u64);
         w.usize(pos);
-        w.usize(margs.len());
-        for &a in margs {
-            w.uv(self.ty(a)? as u64);
-        }
+        self.type_list(&mut w, margs)?;
         Some(self.methods.add(w))
     }
 
@@ -295,7 +322,9 @@ impl<'a> Out<'a> {
                 w.iv(*v);
             }
             Const::Ptr(0) => w.u8(C_PTR0),
-            Const::Ptr(_) | Const::Entry(_) => return None,
+            Const::Ptr(_) => return None,
+            #[cfg(feature = "interop")]
+            Const::Entry(_) => return None,
             Const::R4(b) => {
                 w.u8(C_R4);
                 w.u32_le(*b);
@@ -304,13 +333,17 @@ impl<'a> Out<'a> {
                 w.u8(C_R8);
                 w.u64_le(*b);
             }
-            Const::Str(s) => {
-                w.u8(C_STR);
-                w.uv(self.str(s) as u64);
-            }
-            Const::Type(t) => {
+            Const::Handle(TokenHandle::Type(t)) => {
                 w.u8(C_TYPE);
                 w.uv(self.ty(*t)? as u64);
+            }
+            Const::Handle(TokenHandle::Method(m)) => {
+                w.u8(C_METHOD_INFO);
+                w.uv(self.method(*m)? as u64);
+            }
+            Const::Handle(TokenHandle::Field(f)) => {
+                w.u8(C_FIELD_INFO);
+                w.uv(self.field(*f)? as u64);
             }
             Const::TypeId(t) => {
                 w.u8(C_TYPE_ID);
@@ -357,6 +390,11 @@ impl<'a> Out<'a> {
                 w.u8(R_FIELD);
                 w.uv(self.field(f)? as u64);
             }
+            Target::Literal(key) => {
+                w.u8(R_LITERAL);
+                w.uv(self.asm(key.asm)? as u64);
+                w.uv(key.token.value() as u64);
+            }
             Target::Lookup(l) => {
                 w.u8(R_LOOKUP);
                 w.uv(self.lookup(l)? as u64);
@@ -392,10 +430,7 @@ impl<'a> Out<'a> {
         w.uv(self.asm(md.asm)? as u64);
         w.uv(md.rid as u64);
         for list in [&it.args.class, &it.args.method] {
-            w.usize(list.len());
-            for &t in list {
-                w.uv(self.ty(t)? as u64);
-            }
+            self.type_list(&mut w, list)?;
         }
         match &it.code {
             None => w.u8(0),
@@ -417,6 +452,7 @@ enum TyRec {
     Array { elem: u32, rank: u32 },
     ByRef(u32),
     Ptr(u32),
+    Function(Box<MethodSignature<u32>>),
     Frame { size: u32, refs: Vec<u32> },
 }
 
@@ -473,6 +509,11 @@ fn below(x: u32, limit: usize) -> R<u32> {
     } else {
         Err("bad reference in image")
     }
+}
+
+/// Type records form a DAG. A list can only refer to earlier records.
+fn type_list(r: &mut Reader, limit: usize) -> R<Vec<u32>> {
+    (0..r.count()?).map(|_| below(r.u32()?, limit)).collect()
 }
 
 impl Image {
@@ -542,12 +583,7 @@ impl Image {
                 T_DEF => TyRec::Def { asm: below(r.u32()?, asms.len())?, row: r.u32()? },
                 T_INST => {
                     let def = below(r.u32()?, i)?;
-                    let k = r.count()?;
-                    let mut args = Vec::with_capacity(k);
-                    for _ in 0..k {
-                        args.push(below(r.u32()?, i)?);
-                    }
-                    TyRec::Inst { def, args }
+                    TyRec::Inst { def, args: type_list(&mut r, i)? }
                 }
                 T_ARRAY => {
                     let elem = below(r.u32()?, i)?;
@@ -559,6 +595,22 @@ impl Image {
                 }
                 T_BYREF => TyRec::ByRef(below(r.u32()?, i)?),
                 T_PTR => TyRec::Ptr(below(r.u32()?, i)?),
+                T_FUNCTION => {
+                    let conv = r.u8()?;
+                    if conv & !(HAS_THIS | UNMANAGED | VARARG) != 0 {
+                        return Err("invalid calling convention in image");
+                    }
+                    let vararg = conv & VARARG != 0;
+                    TyRec::Function(Box::new(MethodSignature {
+                        has_this: conv & HAS_THIS != 0,
+                        unmanaged: conv & UNMANAGED != 0,
+                        vararg,
+                        generic_arity: r.u32()?,
+                        ret: below(r.u32()?, i)?,
+                        params: type_list(&mut r, i)?,
+                        vararg_params: if vararg { type_list(&mut r, i)? } else { Vec::new() },
+                    }))
+                }
                 T_FRAME => {
                     let size = r.u32()?;
                     let k = r.count()?;
@@ -578,11 +630,7 @@ impl Image {
         for _ in 0..n {
             let owner = below(r.u32()?, types.len())?;
             let pos = r.u32()?;
-            let k = r.count()?;
-            let mut margs = Vec::with_capacity(k);
-            for _ in 0..k {
-                margs.push(below(r.u32()?, types.len())?);
-            }
+            let margs = type_list(&mut r, types.len())?;
             methods.push(MethodRec { owner, pos, margs });
         }
 
@@ -687,6 +735,10 @@ impl Image {
                 let e = self.ty(rt, e, depth + 1)?;
                 rt.ts.derived_type(TypeKind::Pointer, e).ok()?
             }
+            TyRec::Function(sig) => {
+                let resolved = sig.try_map_types(|&id| self.ty(rt, id, depth + 1).ok_or(())).ok()?;
+                rt.ts.function_pointer_type(resolved)
+            }
             TyRec::Frame { size, refs } => rt.ts.frame_type(size, &refs),
         };
         if layout {
@@ -750,8 +802,9 @@ impl Image {
             C_PTR0 => Const::Ptr(0),
             C_R4 => Const::R4(r.u32_le().ok()?),
             C_R8 => Const::R8(r.u64_le().ok()?),
-            C_STR => Const::Str(self.strings.get(r.u32().ok()? as usize)?.clone()),
-            C_TYPE => Const::Type(self.ty(rt, r.u32().ok()?, 0)?),
+            C_TYPE => Const::Handle(TokenHandle::Type(self.ty(rt, r.u32().ok()?, 0)?)),
+            C_METHOD_INFO => Const::Handle(TokenHandle::Method(self.method(rt, r.u32().ok()?)?)),
+            C_FIELD_INFO => Const::Handle(TokenHandle::Field(self.field(rt, r.u32().ok()?)?)),
             C_TYPE_ID => Const::TypeId(self.ty(rt, r.u32().ok()?, 0)?),
             C_METHOD => Const::Method(self.method(rt, r.u32().ok()?)?),
             C_BODY => Const::Body(self.method(rt, r.u32().ok()?)?),
@@ -759,8 +812,7 @@ impl Image {
             C_DATA => {
                 let field = self.field(rt, r.u32().ok()?)?;
                 let len = r.usize().ok()?;
-                let fd = rt.ts.field(field);
-                let data = rt.ts.universe.get(fd.asm).field_data(fd.rid, len)?;
+                let data = rt.ts.rva_data(field).ok()??.get(..len)?;
                 Const::Data { field, len, addr: data.as_ptr() as usize }
             }
             C_LOOKUP => Const::Lookup(self.lookup(rt, r.u32().ok()?)?),
@@ -776,6 +828,10 @@ impl Image {
             R_TYPE => Target::Type(self.ty(rt, i, 0)?),
             R_METHOD => Target::Method(self.method(rt, i)?),
             R_FIELD => Target::Field(self.field(rt, i)?),
+            R_LITERAL => Target::Literal(crate::objects::Literal {
+                asm: self.asm(rt, i)?,
+                token: cildec::UserStringToken(r.u32().ok()?),
+            }),
             R_LOOKUP => {
                 let l = self.lookups.get(i as usize)?;
                 let (kind, asm, token) = (l.kind, l.asm, l.token);

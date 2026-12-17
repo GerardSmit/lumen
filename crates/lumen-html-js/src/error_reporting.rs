@@ -17,6 +17,7 @@ pub(crate) fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
     let constructor = ctx.class_constructor::<lumen_host::events::ErrorEvent>();
     let mut legacy_constructors = HashMap::new();
     for name in [
+        "DOMException",
         "BeforeUnloadEvent",
         "CompositionEvent",
         "CustomEvent",
@@ -71,13 +72,31 @@ pub(crate) fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
 
 /// Share the realm's existing captured DOMException factory with DOM services.
 pub(crate) fn dom_exception(ctx: &mut Ctx, name: &'static str, message: &str) -> OpError {
-    let realm = RealmServices::<Reporter>::current(ctx).and_then(|state| state.realm.upgrade());
-    font_loading::font_dom_exception(
-        ctx,
-        realm.as_ref().map(|realm| &realm.font_loading),
-        name,
-        message,
-    )
+    let captured = RealmServices::<Reporter>::current(ctx)
+        .and_then(|state| state.legacy_constructors.get("DOMException").and_then(WeakValue::upgrade));
+    make_dom_exception(ctx, captured, name, message)
+}
+
+pub(crate) fn make_dom_exception(
+    ctx: &mut Ctx, captured: Option<Value>, name: &'static str, message: &str,
+) -> OpError {
+    let constructor = captured
+        .or_else(|| {
+            let global = ctx.global_object();
+            ctx.get_member(&global, "DOMException")
+                .ok()
+                .filter(Value::is_callable)
+        });
+    let exception = constructor
+        .filter(|constructor| constructor.is_callable())
+        .and_then(|constructor| {
+            ctx.construct_value(constructor, &[Value::str(message), Value::str(name)])
+                .ok()
+        });
+    match exception {
+        Some(value) => OpError::thrown(value),
+        None => OpError::new(name, message.to_owned()),
+    }
 }
 
 #[lumen_bind::op(name = "reportError")]

@@ -1,15 +1,10 @@
 //! Language-neutral AOT containers. Format 6 retains the JS AST/bytecode wire
 //! encoding; format 7 is the language-tagged native-only envelope.
 
-pub const MAGIC: &[u8; 8] = b"LUMENAOT";
-pub const FORMAT_VERSION: u32 = 6;
-pub const HEADER_LEN: usize = 48;
-pub const SECTION_ENTRY_LEN: usize = 24;
 pub const NATIVE_FORMAT_VERSION: u32 = 7;
 /// Increment when the linked code/GOT addressing contract changes.
 pub const NATIVE_CODE_VERSION: u32 = 2;
 pub const NATIVE_HEADER_LEN: usize = 64;
-pub const SEC_NATIVE_CODE: u32 = 4;
 pub const SEC_NATIVE_UNWIND: u32 = 11;
 pub const SEC_NATIVE_LINES: u32 = 7;
 pub const SEC_NATIVE_DATA: u32 = 9;
@@ -17,7 +12,7 @@ pub const SEC_NATIVE_GOT_RELOCS: u32 = 10;
 pub const SEC_ASSETS: u32 = 12;
 
 pub mod assets;
-#[cfg(feature = "hash")]
+#[cfg(feature = "sha2")]
 pub mod digest;
 pub mod fingerprint;
 pub mod got;
@@ -26,7 +21,11 @@ pub mod native_data;
 pub mod native_lines;
 pub mod native_unwind;
 pub mod vm_image;
-pub mod wire;
+pub use crate::image::{
+    encode, read_varint, version_bytes, wire, Container, Header, Section,
+    FORMAT_VERSION, HEADER_LEN, MAGIC, SECTION_ENTRY_LEN, SEC_NATIVE_CODE,
+};
+use crate::image::{encode_sections_aligned, parse_sections};
 
 /// A stable, host-independent name inside an app's source tree.
 pub fn normalized_source_path(name: &str) -> bool {
@@ -49,80 +48,6 @@ pub enum Language {
     Python = 2,
     Luau = 3,
     GDScript = 4,
-}
-
-/// Read an unsigned LEB128 field, rejecting overflow before shifting.
-pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
-    let mut value = 0;
-    for shift in (0..70).step_by(7) {
-        let byte = *bytes.get(*pos).ok_or("truncated varint")?;
-        *pos += 1;
-        if shift == 63 && byte > 1 {
-            return Err("varint overflow");
-        }
-        value |= ((byte & 127) as u64) << shift;
-        if byte & 128 == 0 {
-            if shift != 0 && byte == 0 {
-                return Err("non-canonical varint");
-            }
-            return Ok(value);
-        }
-    }
-    Err("varint overflow")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Header {
-    pub codec_version: u32,
-    pub layout_fp: u64,
-    pub lumen_version: [u8; 16],
-}
-
-pub fn version_bytes(version: &str) -> [u8; 16] {
-    let mut bytes = [0; 16];
-    let len = version.len().min(bytes.len());
-    bytes[..len].copy_from_slice(&version.as_bytes()[..len]);
-    bytes
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Section<'a> {
-    pub kind: u32,
-    pub flags: u32,
-    pub data: &'a [u8],
-}
-
-#[derive(Debug)]
-pub struct Container<'a> {
-    pub header: Header,
-    pub sections: Vec<Section<'a>>,
-}
-
-impl<'a> Container<'a> {
-    /// Validate all ranges before handing borrowed payloads to a language decoder.
-    /// Unknown section kinds are retained for forward-compatible consumers.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, &'static str> {
-        if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
-            return Err("not a lumen precompiled blob");
-        }
-        let u32_at = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let u64_at = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        if u32_at(8) != FORMAT_VERSION {
-            return Err("container format version mismatch (rebuild with this lumen)");
-        }
-        if u32_at(12) != 0 {
-            return Err("unsupported container flags");
-        }
-        let sections = parse_sections(bytes, HEADER_LEN)?;
-        Ok(Self {
-            header: Header {
-                codec_version: u32_at(16),
-                layout_fp: u64_at(24),
-                lumen_version: bytes[32..48].try_into().unwrap(),
-            },
-            sections,
-        })
-    }
 }
 
 /// Format 7 carries only native code and runtime data. It is separate from the
@@ -323,57 +248,6 @@ impl<'a> NativeContainer<'a> {
     }
 }
 
-fn parse_sections(bytes: &[u8], header_len: usize) -> Result<Vec<Section<'_>>, &'static str> {
-    let u32_at = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let u64_at = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-    let count = u32_at(20) as usize;
-    let table_end = count
-        .checked_mul(SECTION_ENTRY_LEN)
-        .and_then(|n| header_len.checked_add(n))
-        .filter(|&end| end <= bytes.len())
-        .ok_or("truncated section table")?;
-    let mut sections = Vec::with_capacity(count);
-    let mut ranges = Vec::with_capacity(count);
-    for i in 0..count {
-        let at = header_len + i * SECTION_ENTRY_LEN;
-        let off = usize::try_from(u64_at(at + 8)).map_err(|_| "section out of bounds")?;
-        let len = usize::try_from(u64_at(at + 16)).map_err(|_| "section out of bounds")?;
-        let end = off
-            .checked_add(len)
-            .filter(|&end| end <= bytes.len())
-            .ok_or("section out of bounds")?;
-        if off < table_end {
-            return Err("section overlaps header or table");
-        }
-        if len != 0 {
-            ranges.push((off, end));
-        }
-        sections.push(Section {
-            kind: u32_at(at),
-            flags: u32_at(at + 4),
-            data: &bytes[off..end],
-        });
-    }
-    ranges.sort_unstable();
-    if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-        return Err("overlapping sections");
-    }
-    Ok(sections)
-}
-
-/// Deterministic section-table encoding, shared by host producers.
-pub fn encode(header: Header, sections: &[Section<'_>]) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::with_capacity(HEADER_LEN);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&header.codec_version.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&header.layout_fp.to_le_bytes());
-    out.extend_from_slice(&header.lumen_version);
-    encode_sections(out, sections)
-}
-
 /// Encode a native-only blob. The caller supplies complete code, data and GOT
 /// sections; format validation runs before the bytes are returned.
 pub fn encode_native(
@@ -413,58 +287,6 @@ pub fn encode_native_aligned(
     Ok(out)
 }
 
-fn encode_sections(out: Vec<u8>, sections: &[Section<'_>]) -> Result<Vec<u8>, &'static str> {
-    encode_sections_aligned(out, sections, 1)
-}
-
-fn encode_sections_aligned(
-    mut out: Vec<u8>,
-    sections: &[Section<'_>],
-    code_alignment: usize,
-) -> Result<Vec<u8>, &'static str> {
-    let count = u32::try_from(sections.len()).map_err(|_| "too many sections")?;
-    let table_end = sections
-        .len()
-        .checked_mul(SECTION_ENTRY_LEN)
-        .and_then(|n| out.len().checked_add(n))
-        .ok_or("container too large")?;
-    let mut offsets = Vec::with_capacity(sections.len());
-    let mut total = table_end;
-    for section in sections {
-        if section.kind == SEC_NATIVE_CODE && code_alignment != 1 {
-            total = total
-                .checked_add(code_alignment - 1)
-                .map(|n| n & !(code_alignment - 1))
-                .ok_or("container too large")?;
-        }
-        offsets.push(total);
-        total = total
-            .checked_add(section.data.len())
-            .ok_or("container too large")?;
-    }
-    out[20..24].copy_from_slice(&count.to_le_bytes());
-    out.reserve(total - out.len());
-    for (s, &offset) in sections.iter().zip(&offsets) {
-        out.extend_from_slice(&s.kind.to_le_bytes());
-        out.extend_from_slice(&s.flags.to_le_bytes());
-        out.extend_from_slice(
-            &u64::try_from(offset)
-                .map_err(|_| "container too large")?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(
-            &u64::try_from(s.data.len())
-                .map_err(|_| "container too large")?
-                .to_le_bytes(),
-        );
-    }
-    for (s, &offset) in sections.iter().zip(&offsets) {
-        out.resize(offset, 0);
-        out.extend_from_slice(s.data);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,25 +312,6 @@ mod tests {
             ],
         )
         .unwrap()
-    }
-
-    #[test]
-    fn varint_boundaries() {
-        let mut pos = 0;
-        assert_eq!(
-            read_varint(
-                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1],
-                &mut pos
-            ),
-            Ok(u64::MAX)
-        );
-        for last in [2, 127, 128, 255] {
-            let mut bytes = [255; 10];
-            bytes[9] = last;
-            assert!(read_varint(&bytes, &mut 0).is_err());
-        }
-        assert!(read_varint(&[128], &mut 0).is_err());
-        assert!(read_varint(&[128, 0], &mut 0).is_err());
     }
 
     #[test]

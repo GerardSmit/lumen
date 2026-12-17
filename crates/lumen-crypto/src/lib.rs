@@ -10,7 +10,8 @@
 //! | `openssl`    | `openssl`    | unix except Android         | system OpenSSL 3 through `dlopen`       |
 //! | `rustcrypto` | `rustcrypto` | everywhere                  | `rsa`, `dsa`, `crypto-bigint`, ...      |
 //!
-//! All four features are on by default and each is a no-op on a target that cannot host it, so the
+//! The `native-signature` feature selects only Ed25519 and the native image format.
+//! All four providers are on by default and each is a no-op on a target that cannot host it, so the
 //! defaults are: Linux openssl + rustcrypto, Apple apple + openssl + rustcrypto, Windows cng +
 //! rustcrypto, Android and wasm rustcrypto. `--no-default-features --features apple` (or `cng`,
 //! `openssl`) builds without the RustCrypto asymmetric crates; the operations the system backend
@@ -32,15 +33,19 @@
 //! backend reports OpenSSL's own error codes and reason strings, the others imitate the common
 //! ones (decrypt failure, data too large, bad key, unsupported).
 
+#[cfg(feature = "asymmetric")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "asymmetric")]
 pub use lumen_common::hash::Algo;
 
 #[cfg(crypto_apple)]
 mod apple;
 #[cfg(crypto_cng)]
 mod cng;
+#[cfg(feature = "ed25519")]
 pub mod ed25519;
+#[cfg(feature = "asymmetric")]
 mod error;
 #[cfg(any(crypto_apple, crypto_cng))]
 mod der;
@@ -49,23 +54,31 @@ mod openssl;
 #[cfg(any(crypto_rustcrypto, crypto_apple, crypto_cng))]
 #[allow(dead_code)] // which items a build uses depends on the backends it contains
 mod pss;
+#[cfg(feature = "native-signature")]
 pub mod native_signature;
 #[cfg(any(crypto_openssl, crypto_rustcrypto))]
 mod prime_args;
+#[cfg(feature = "asymmetric")]
 mod rng;
 #[allow(dead_code)] // which items a build uses depends on the backends it contains
+#[cfg(feature = "asymmetric")]
 mod rsa_util;
 #[cfg(crypto_rustcrypto)]
 mod rustcrypto;
 #[cfg(any(crypto_apple, crypto_cng))]
 mod system;
+#[cfg(feature = "asymmetric")]
 mod types;
 
+#[cfg(feature = "asymmetric")]
 pub use error::{CryptoError, ErrorKind, Result};
+#[cfg(feature = "asymmetric")]
 pub use rng::SysRng;
+#[cfg(feature = "asymmetric")]
 pub use types::*;
 
 /// One implementation of the operations. All methods are stateless and callable from any thread.
+#[cfg(feature = "asymmetric")]
 pub trait Backend: Send + Sync {
     /// `"openssl"` or `"rustcrypto"`.
     fn name(&self) -> &'static str;
@@ -116,9 +129,11 @@ pub trait Backend: Send + Sync {
 }
 
 /// A backend that is not compiled in, or cannot be used on this machine, is an `Err` with the reason.
+#[cfg(feature = "asymmetric")]
 pub type BackendResult = std::result::Result<&'static dyn Backend, &'static str>;
 
 /// The RustCrypto backend (the `rustcrypto` feature).
+#[cfg(feature = "asymmetric")]
 pub fn rustcrypto() -> BackendResult {
     #[cfg(crypto_rustcrypto)]
     {
@@ -133,6 +148,7 @@ pub fn rustcrypto() -> BackendResult {
 
 /// The OpenSSL backend, if it is compiled in and the system library loads (once; the answer is
 /// cached).
+#[cfg(feature = "asymmetric")]
 pub fn openssl() -> BackendResult {
     #[cfg(crypto_openssl)]
     {
@@ -145,6 +161,7 @@ pub fn openssl() -> BackendResult {
 }
 
 /// The Security.framework backend (the `apple` feature, Apple targets).
+#[cfg(feature = "asymmetric")]
 pub fn apple() -> BackendResult {
     #[cfg(crypto_apple)]
     {
@@ -157,6 +174,7 @@ pub fn apple() -> BackendResult {
 }
 
 /// The Windows CNG backend (the `cng` feature, Windows targets).
+#[cfg(feature = "asymmetric")]
 pub fn cng() -> BackendResult {
     #[cfg(crypto_cng)]
     {
@@ -169,17 +187,28 @@ pub fn cng() -> BackendResult {
 }
 
 /// Every backend this build contains and this machine can use, in selection order.
+#[cfg(feature = "asymmetric")]
 pub fn backends() -> Vec<&'static dyn Backend> {
     [apple(), cng(), openssl(), rustcrypto()].into_iter().flatten().collect()
 }
 
-/// The backend every operation goes through: chosen once per process.
+/// The backend every operation goes through, chosen once per process.
+/// Consumers with optional providers should use [`try_backend`].
+#[cfg(feature = "asymmetric")]
 pub fn backend() -> &'static dyn Backend {
-    static SELECTED: OnceLock<&'static dyn Backend> = OnceLock::new();
-    *SELECTED.get_or_init(select)
+    try_backend().expect("the build contains a crypto backend")
 }
 
-fn select() -> &'static dyn Backend {
+/// Report a missing provider through the same error as an unsupported operation
+/// on a system backend. An explicit, unusable override remains a setup error.
+#[cfg(feature = "asymmetric")]
+pub fn try_backend() -> Result<&'static dyn Backend> {
+    static SELECTED: OnceLock<Option<&'static dyn Backend>> = OnceLock::new();
+    SELECTED.get_or_init(select).ok_or_else(CryptoError::unsupported)
+}
+
+#[cfg(feature = "asymmetric")]
+fn select() -> Option<&'static dyn Backend> {
     let forced = std::env::var("LUMEN_CRYPTO_BACKEND").ok();
     let choice = match forced.as_deref() {
         Some("apple") => Some(apple()),
@@ -189,11 +218,19 @@ fn select() -> &'static dyn Backend {
         _ => None,
     };
     match choice {
-        Some(Ok(backend)) => backend,
+        Some(Ok(backend)) => Some(backend),
         Some(Err(reason)) => panic!("LUMEN_CRYPTO_BACKEND={}, but that backend cannot be used: {reason}", forced.unwrap_or_default()),
-        None => backends().first().copied().expect("the build contains a crypto backend"),
+        None => backends().first().copied(),
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(crypto_apple, crypto_cng, crypto_openssl, crypto_rustcrypto)))]
 mod tests;
+
+#[cfg(all(test, feature = "asymmetric", not(any(crypto_apple, crypto_cng, crypto_openssl, crypto_rustcrypto))))]
+#[test]
+fn optional_provider_reports_unsupported() {
+    assert!(backends().is_empty());
+    let error = try_backend().err().expect("no compiled provider");
+    assert_eq!(error.code.as_deref(), Some("ERR_CRYPTO_UNSUPPORTED_OPERATION"));
+}

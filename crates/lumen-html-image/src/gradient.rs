@@ -614,28 +614,8 @@ pub(super) fn fill(raster: &mut Raster<'_>, rect: Rect, radius: f32, gradient: &
     }
 }
 
-pub(crate) fn interpolate(from: Rgba, to: Rgba, mix: f32) -> Rgba {
-    let mix = f64::from(mix);
-    let alpha = f64::from(from.a) * (1.0 - mix) + f64::from(to.a) * mix;
-    if alpha == 0.0 {
-        return Rgba {
-            r: 0,
-            g: 0,
-            b: 0,
-            a: 0,
-        };
-    }
-    let channel = |a: u8, b: u8| {
-        ((f64::from(a) * f64::from(from.a) * (1.0 - mix) + f64::from(b) * f64::from(to.a) * mix) / alpha).round()
-            as u8
-    };
-    Rgba {
-        r: channel(from.r, to.r),
-        g: channel(from.g, to.g),
-        b: channel(from.b, to.b),
-        a: alpha.round() as u8,
-    }
-}
+pub(crate) use lumen_html::paint::interpolate_color as interpolate;
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,31 @@ use lumen_vm::bytecode::{op::RegType, ArithOp};
 
 use super::*;
 
+/// Retry with long forward branches only after the actual translated body
+/// overflows a short offset. IL byte lengths cannot predict inlining or a
+/// switch's expansion into a sequence of comparisons.
+pub(super) const NEEDS_FAR: &str = "\0needs far branches";
+pub(super) const NEEDS_JOIN: &str = "\0backedge widened a stack slot";
+
+pub(super) fn i4_literal(ins: &Instruction) -> Option<i32> {
+    use OpCode::*;
+    Some(match (ins.opcode, &ins.operand) {
+        (LdcI4M1, _) => -1,
+        (LdcI40, _) => 0,
+        (LdcI41, _) => 1,
+        (LdcI42, _) => 2,
+        (LdcI43, _) => 3,
+        (LdcI44, _) => 4,
+        (LdcI45, _) => 5,
+        (LdcI46, _) => 6,
+        (LdcI47, _) => 7,
+        (LdcI48, _) => 8,
+        (LdcI4 | LdcI4S, Operand::I8(v)) => *v as i32,
+        (LdcI4 | LdcI4S, Operand::I32(v)) => *v,
+        _ => return None,
+    })
+}
+
 // Use the translator's live register facts (including aliases and stack
 // entries restored at branch targets). A promoted result alone is insufficient:
 // e.g. R4 + R8 must still widen its first operand.
@@ -28,6 +53,10 @@ fn specialize(op: AOp, left: Kind, right: Kind) -> Option<Op> {
 
 impl Translator<'_> {
     pub(super) fn run(&mut self) -> Result<()> {
+        self.run_bound(&[])
+    }
+
+    pub(super) fn run_bound(&mut self, bindings: &[Option<accessor::Binding>]) -> Result<()> {
         let n = self.body.insns.len();
         let (first, end) = self.filter.unwrap_or((0, n));
         if self.filter.is_none() {
@@ -55,8 +84,7 @@ impl Translator<'_> {
             if leader {
                 if self.reachable {
                     self.flush()?;
-                    let k = self.kinds();
-                    self.label_state.entry(i).or_insert(k);
+                    self.note_target(i);
                 } else {
                     let st = self.label_state.get(&i).cloned().unwrap_or_default();
                     self.stack = st.into_iter().map(|kind| Ent::new(kind, Loc::Slot)).collect();
@@ -80,11 +108,19 @@ impl Translator<'_> {
             if self.filter.is_none() {
                 self.emit_pushes(i)?;
             }
+            if leader && !self.joins.is_empty() {
+                self.normalize_join(i)?;
+            }
             if wide.last().is_some_and(|p| p.start == i) {
                 self.emit_wide_call(wide.pop().unwrap())?;
+            } else if let Some(&Some(binding)) = bindings.get(i) {
+                self.emit_bound(binding)?;
             } else {
                 self.insn(i, &ins.instruction).map_err(|e| format!("{e} (IL_{:04x} {})", ins.instruction.offset, ins.instruction.opcode.name()))?;
             }
+        }
+        if self.retry_join {
+            return Err(NEEDS_JOIN.into());
         }
         self.pc_of[end] = self.b.pc();
         self.emitted[end] = true;
@@ -94,7 +130,7 @@ impl Translator<'_> {
         let pending = std::mem::take(&mut self.pending);
         for (l, target) in pending {
             let pc = self.pc_of[target];
-            self.b.patch(l, pc).map_err(|e| e.to_string())?;
+            self.patch_branch(l, pc)?;
         }
         if self.filter.is_none() {
             self.emit_stubs()?;
@@ -108,23 +144,41 @@ impl Translator<'_> {
             let md = self.rt.ts.method(self.mid);
             let (asm_id, rid) = (md.asm, md.rid);
             let asm = self.rt.ts.universe.get(asm_id).clone();
-            let body = IlBody::decode(&asm, rid)?.ok_or("filter of a method without a body")?;
+            let body = Rc::new(IlBody::decode(&asm, rid)?.ok_or("filter of a method without a body")?);
             let fname = format!("{name}#filter{k}");
-            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body.into(), &fname, self.g.args.clone(), Some(range), false, 0)?;
-            t.run()?;
-            if t.g.uses_ctx {
-                return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
+            let mut far = false;
+            let mut joins = HashMap::new();
+            loop {
+                let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body.clone(), &fname, self.g.args.clone(), Some(range), false, self.pin_hint)?;
+                t.far_branches = far;
+                t.joins = joins;
+                let result = t.run();
+                joins = std::mem::take(&mut t.joins);
+                match result {
+                    Err(e) if e == NEEDS_JOIN => continue,
+                    Err(e) if !far && e.contains(NEEDS_FAR) => {
+                        far = true;
+                        continue;
+                    }
+                    r => r?,
+                }
+                if t.g.uses_ctx {
+                    return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
+                }
+                t.frame_patches()?;
+                let p = t.finish(&fname, Vec::new())?;
+                let v = self.rt.new_closure(Closure { proto: Rc::new(p), upvals: Box::new([]) });
+                out.push(v);
+                break;
             }
-            t.frame_patches()?;
-            let p = t.finish(&fname, Vec::new())?;
-            let v = self.rt.new_closure(Closure { proto: std::rc::Rc::new(p), upvals: Box::new([]) });
-            out.push(v);
         }
         Ok(out)
     }
 
     fn prologue(&mut self) -> Result<()> {
         self.prologue_storage()?;
+        self.init_pins();
+        self.normalize_args()?;
         for i in 0..self.locals.len() {
             if self.homes[self.nargs + i] != Home::Reg || self.local_kinds[i] == Kind::Val {
                 continue;
@@ -177,7 +231,7 @@ impl Translator<'_> {
                 // the full window, including any implicit scratch registers.
                 match i.opcode() {
                     extops::ADOPT => i.a() + 1,
-                    _ => match crate::jit::reads(i) {
+                    _ => match super::facts::reads(i) {
                         Some(ranges) => ranges.iter().fold(i.a() + 1, |n, &(first, count)| n.max(first as usize + count as usize)),
                         None => full,
                     },
@@ -224,22 +278,88 @@ impl Translator<'_> {
     }
 
     fn note_target(&mut self, target: usize) {
-        let k = self.kinds();
-        self.label_state.entry(target).or_insert(k);
+        let Some(known) = self.label_state.get(&target) else {
+            self.label_state.insert(target, self.kinds());
+            return;
+        };
+        // IL merges int32 and native int, or the two floating stack
+        // precisions. The tagged VM needs one physical representation for
+        // all incoming values before arithmetic, calls and return checks.
+        for (depth, (&a, b)) in known.iter().zip(&self.stack).enumerate() {
+            if a == b.kind {
+                continue;
+            }
+            let Some(to @ (Kind::NI | Kind::R8)) = promote(a, b.kind) else { continue };
+            let conversions = self.joins.entry(target).or_default();
+            if !conversions.iter().any(|&(d, _)| d == depth) {
+                conversions.push((depth, to));
+                // All forward inputs are known before the leader. A later
+                // backedge can only add each widening once. Collect all
+                // such edges before retrying the affected method or filter.
+                self.retry_join |= self.emitted[target];
+            }
+        }
+    }
+
+    fn normalize_join(&mut self, i: usize) -> Result<()> {
+        let Some(conversions) = self.joins.get(&i) else { return Ok(()) };
+        for (depth, to) in conversions.clone() {
+            let r = self.slot(depth)?;
+            let entry = self.stack.get_mut(depth).ok_or("stack depth differs at a branch target")?;
+            if promote(entry.kind, to) != Some(to) {
+                return Err("incompatible numeric stack types at a branch target".into());
+            }
+            entry.kind = to;
+            let flags = match to {
+                Kind::NI => conv::I,
+                Kind::R8 => conv::R8,
+                _ => unreachable!(),
+            };
+            // The input tag depends on the selected edge. Leave it out
+            // of the instruction's static hints. Both conversions are
+            // identities on values that already have the wider tag.
+            self.ext2(extops::CONV, r, r, 0, flags);
+        }
+        self.last_def = None;
+        Ok(())
     }
 
     pub(super) fn jump(&mut self, i: usize, target: usize) -> Result<()> {
         self.note_target(target);
-        let back = target <= i;
-        let l = self.b.jump(if back { Op::JumpBack } else { Op::Jump }, 0);
+        self.branch_to(target, target <= i)
+    }
+
+    pub(super) fn patch_branch(&mut self, l: Label, pc: usize) -> Result<()> {
+        self.b.patch(l, pc).map_err(|e| if self.far_branches { e.to_string() } else { NEEDS_FAR.into() })
+    }
+
+    pub(super) fn branch_to(&mut self, target: usize, back: bool) -> Result<()> {
+        if back && self.label_known(target) && self.b.pc().saturating_sub(self.pc_of[target]) > i16::MAX as usize {
+            // JumpX does not poll the VM. Go over it to a short backward
+            // edge which performs the normal interrupt, GC and OSR checks
+            // before the long transfer to the loop header.
+            let over = self.b.jump(Op::Jump, 0);
+            let trampoline = self.b.pc();
+            let far = self.b.jump_far();
+            self.jump_to_index(far, target)?;
+            self.b.here(over).map_err(|e| e.to_string())?;
+            return self.b.jump_to(Op::JumpBack, 0, None, trampoline).map_err(|e| e.to_string());
+        }
+        let l = if back {
+            self.b.jump(Op::JumpBack, 0)
+        } else if self.far_branches {
+            self.b.jump_far()
+        } else {
+            self.b.jump(Op::Jump, 0)
+        };
         self.jump_to_index(l, target)
     }
 
     fn cond_jump_truth(&mut self, target: usize, reg: u8, when_true: bool) -> Result<()> {
         self.note_target(target);
-        if self.label_known(target) {
+        if self.label_known(target) || self.far_branches {
             let skip = self.b.jump(if when_true { Op::JumpIfNot } else { Op::JumpIf }, reg);
-            return self.jump_back_over(skip, target);
+            return self.jump_over(skip, target);
         }
         let l = self.b.jump(if when_true { Op::JumpIf } else { Op::JumpIfNot }, reg);
         self.jump_to_index(l, target)
@@ -247,22 +367,19 @@ impl Translator<'_> {
 
     fn cmp_jump(&mut self, target: usize, op: Op, a: u8, b: u8) -> Result<()> {
         self.note_target(target);
-        if self.label_known(target) {
+        if self.label_known(target) || self.far_branches {
             let skip = self.b.cmp_jump(op, a, b, true);
-            return self.jump_back_over(skip, target);
+            return self.jump_over(skip, target);
         }
         let l = self.b.cmp_jump(op, a, b, false);
         self.jump_to_index(l, target)
     }
 
-    /// A conditional branch to `target`, which is already emitted (a loop): `skip` jumps over a
-    /// `JumpBack` to it when the condition fails, so the loop ticks its tier counter and the
-    /// JIT gets a loop header to enter at.
-    fn jump_back_over(&mut self, skip: Label, target: usize) -> Result<()> {
-        let l = self.b.jump(Op::JumpBack, 0);
-        self.jump_to_index(l, target)?;
-        let here = self.b.pc();
-        self.b.patch(skip, here).map_err(|e| e.to_string())
+    /// Keep the inverse condition local, even when the real branch needs
+    /// a 24-bit offset or a loop poll.
+    fn jump_over(&mut self, skip: Label, target: usize) -> Result<()> {
+        self.branch_to(target, self.label_known(target))?;
+        self.b.here(skip).map_err(|e| e.to_string())
     }
 
     fn binary_kinds(&mut self) -> Result<(Ent, u8, Ent, u8)> {
@@ -292,13 +409,19 @@ impl Translator<'_> {
                 return Err(format!("shift of {:?} by {:?}", ea.kind, eb.kind));
             }
             ea.kind
-        } else if op == AOp::RemUn && ea.kind == Kind::Ptr && matches!(eb.kind, Kind::I4 | Kind::NI) {
-            // CoreLib checks vector alignment with (nuint)address % alignment.
-            Kind::NI
+        } else if (ea.kind == Kind::Ptr && eb.kind.is_int()) || (eb.kind == Kind::Ptr && ea.kind.is_int()) {
+            // IL can address a byte inside a stack allocation with a 64-bit
+            // byte offset. Masking an address yields a native integer.
+            match op {
+                AOp::Add | AOp::AddOvfUn => Kind::Ptr,
+                AOp::Sub | AOp::SubOvfUn if ea.kind == Kind::Ptr => Kind::Ptr,
+                AOp::And | AOp::Or | AOp::Xor | AOp::RemUn | AOp::Sub | AOp::Mul | AOp::Div | AOp::Rem => Kind::NI,
+                _ => return Err(format!("{op:?} on {:?} and {:?}", ea.kind, eb.kind)),
+            }
         } else {
             let k = promote(ea.kind, eb.kind).ok_or_else(|| format!("{op:?} on {:?} and {:?}", ea.kind, eb.kind))?;
             let int_only = !matches!(op, AOp::Add | AOp::Sub | AOp::Mul | AOp::Div | AOp::Rem | AOp::Neg);
-            if int_only && !k.is_int() && !(k == Kind::Ptr && matches!(op, AOp::And | AOp::Or | AOp::Xor)) {
+            if int_only && !k.is_int() {
                 return Err(format!("{op:?} on {k:?}"));
             }
             k
@@ -311,14 +434,70 @@ impl Translator<'_> {
         Ok(())
     }
 
-    pub(super) fn convert(&mut self, flags: u32, to: Kind) -> Result<()> {
+    pub(super) fn convert(&mut self, mut flags: u32, to: Kind) -> Result<()> {
         let (e, r) = self.pop()?;
-        if !(e.kind.is_int() || e.kind.is_float() || e.kind == Kind::Ptr) {
+        if e.kind == Kind::Ref && (to.is_int() || to == Kind::Ptr) {
+            self.pin_owner(e.kind, r);
+            flags |= crate::arith::REF_SOURCE;
+            if to == Kind::Ptr {
+                flags |= crate::arith::REF_AS_PTR;
+            }
+        } else if !(e.kind.is_int() || e.kind.is_float() || e.kind == Kind::Ptr) {
             return Err(format!("conversion of {:?}", e.kind));
         }
         let dst = self.push_slot(to)?;
         self.ext2(extops::CONV, dst, r, 0, extops::with_kinds(flags, e.kind.tag(), None));
         Ok(())
+    }
+
+    fn loads_i4(&self, ins: &Instruction) -> bool {
+        use OpCode::*;
+        let short = |base: OpCode| (ins.opcode as usize) - (base as usize);
+        match ins.opcode {
+            LdcI4M1 | LdcI40 | LdcI41 | LdcI42 | LdcI43 | LdcI44 | LdcI45 | LdcI46
+            | LdcI47 | LdcI48 | LdcI4S | LdcI4 => true,
+            Ldarg0 | Ldarg1 | Ldarg2 | Ldarg3 => self.arg_kinds.get(short(Ldarg0)) == Some(&Kind::I4),
+            Ldloc0 | Ldloc1 | Ldloc2 | Ldloc3 => self.local_kinds.get(short(Ldloc0)) == Some(&Kind::I4),
+            Ldarg | LdargS => matches!(ins.operand, Operand::Var(n) if self.arg_kinds.get(n as usize) == Some(&Kind::I4)),
+            Ldloc | LdlocS => matches!(ins.operand, Operand::Var(n) if self.local_kinds.get(n as usize) == Some(&Kind::I4)),
+            _ => false,
+        }
+    }
+
+    /// Dropping the high bits before a wrapping operation is redundant if
+    /// they are discarded again before anything can observe them. Track the
+    /// operand through a short, straight-line expression of int32 values.
+    /// Never cross a join, effect, division, checked operation or shift.
+    fn narrow_discarded(&self, i: usize, op: OpCode) -> bool {
+        use OpCode::*;
+        let mut depth = self.stack.len();
+        if self.rt.debug.attached() || !self.stack.last().is_some_and(|e| e.kind == Kind::I4) {
+            return false;
+        }
+        let mut above = 0;
+        for j in i + 1..self.body.insns.len().min(i + 13) {
+            if self.leaders[j] || self.g.plan.dead[j] {
+                return false;
+            }
+            let ins = &self.body.insns[j].instruction;
+            match ins.opcode {
+                ConvI1 | ConvU1 if above == 0 => return true,
+                ConvI2 | ConvU2 if above == 0 && matches!(op, ConvI2 | ConvU2) => return true,
+                ConvI1 | ConvU1 | ConvI2 | ConvU2 | ConvI4 | ConvU4 | Neg | Not => {}
+                Add | Sub | Mul | And | Or | Xor => {
+                    if above != 0 {
+                        above -= 1;
+                    } else if depth > 1 && self.stack[depth - 2].kind == Kind::I4 {
+                        depth -= 1;
+                    } else {
+                        return false;
+                    }
+                }
+                _ if self.loads_i4(ins) => above += 1,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn compare_value(&mut self, cond: Cond) -> Result<()> {
@@ -374,7 +553,7 @@ impl Translator<'_> {
 
     /// The static field a token names: its id (or the lookup index of one that depends on a
     /// shared generic parameter), whether that is a lookup, and its kind.
-    fn static_field(&mut self, token: cildec::Token) -> Result<(u32, bool, Kind)> {
+    fn static_field(&mut self, token: cildec::Token, write: bool) -> Result<(u32, bool, Kind)> {
         if !matches!(token.table(), Some(TableId::Field | TableId::MemberRef)) {
             return Err("fields of other assemblies are not supported yet (P1-1)".into());
         }
@@ -386,6 +565,11 @@ impl Translator<'_> {
         }
         let (asm, ty) = (fd.asm, fd.ty.clone());
         let kind = kind_of(self.rt, asm, &ty)?;
+        if write {
+            // Statics store tagged values just like register locals.
+            let narrow = if kind == Kind::I4 { self.narrow_int(asm, &ty) } else { None };
+            self.normalize_slot(kind, narrow)?;
+        }
         Ok(match dynamic {
             Some(idx) => (self.lookup_const(idx), true, kind),
             None => (f.0, false, kind),
@@ -400,7 +584,10 @@ impl Translator<'_> {
                 _ => Err("missing variable operand".to_string()),
             }
         };
-        if self.apply_fold(i, ins)? {
+        if self.apply_fold(i, ins)?
+            || (!self.private_values.is_empty() && self.emit_private_value(i)?)
+            || (!self.local_arrays.is_empty() && self.emit_local_array(i)?)
+        {
             return Ok(());
         }
         match ins.opcode {
@@ -428,21 +615,7 @@ impl Translator<'_> {
                 self.def_end(s, r);
             }
             LdcI4M1 | LdcI40 | LdcI41 | LdcI42 | LdcI43 | LdcI44 | LdcI45 | LdcI46 | LdcI47 | LdcI48 | LdcI4S | LdcI4 => {
-                let x: i32 = match (&ins.opcode, &ins.operand) {
-                    (LdcI4M1, _) => -1,
-                    (LdcI40, _) => 0,
-                    (LdcI41, _) => 1,
-                    (LdcI42, _) => 2,
-                    (LdcI43, _) => 3,
-                    (LdcI44, _) => 4,
-                    (LdcI45, _) => 5,
-                    (LdcI46, _) => 6,
-                    (LdcI47, _) => 7,
-                    (LdcI48, _) => 8,
-                    (_, Operand::I8(v)) => *v as i32,
-                    (_, Operand::I32(v)) => *v,
-                    _ => return Err("bad ldc.i4 operand".into()),
-                };
+                let x = i4_literal(ins).ok_or("bad ldc.i4 operand")?;
                 let r = self.push_slot(Kind::I4)?;
                 self.load_number(r, Value::i4(x));
             }
@@ -463,11 +636,10 @@ impl Translator<'_> {
             }
             Ldstr => {
                 let Operand::String(t) = ins.operand else { return Err("bad ldstr operand".into()) };
-                let asm = self.rt.ts.universe.get(self.asm).clone();
-                let s = asm.user_string(t);
-                let v = self.rt.intern(&s).map_err(|_| "System.String is not available".to_string())?;
+                let literal = crate::objects::Literal { asm: self.asm, token: t };
+                let id = self.rt.bind_literal(literal)?;
                 let r = self.push_slot(Kind::Ref)?;
-                self.load_const(r, Const::Str(s.into()), v);
+                self.ext2(extops::LDSTR, r, 0, 0, id);
             }
             Dup => {
                 let depth = self.stack.len().checked_sub(1).ok_or("dup on an empty stack")?;
@@ -483,7 +655,8 @@ impl Translator<'_> {
                 }
             }
             Pop => {
-                self.pop()?;
+                let discarded = self.pop()?;
+                self.release_popped(discarded);
             }
             Call | Callvirt if self.body.insns[i].prefixes.constrained.is_some() => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
@@ -502,9 +675,7 @@ impl Translator<'_> {
             }
             Ret => {
                 if self.returns {
-                    if self.ret_kind == Some(Kind::NI) && self.stack.last().is_some_and(|e| e.kind == Kind::I4) {
-                        self.convert(conv::I, Kind::NI)?;
-                    }
+                    self.normalize_return()?;
                     let (e, r) = self.pop()?;
                     let addr = |k: Option<Kind>| matches!(k, Some(Kind::Ptr | Kind::NI));
                     if Some(e.kind) != self.ret_kind && !(addr(Some(e.kind)) && addr(self.ret_kind)) {
@@ -583,6 +754,7 @@ impl Translator<'_> {
             SubOvfUn => self.arith(AOp::SubOvfUn)?,
             MulOvf => self.arith(AOp::MulOvf)?,
             MulOvfUn => self.arith(AOp::MulOvfUn)?,
+            ConvI1 | ConvI2 | ConvU1 | ConvU2 if self.narrow_discarded(i, ins.opcode) => {}
             ConvI1 => self.convert(conv::I1, Kind::I4)?,
             ConvI2 => self.convert(conv::I2, Kind::I4)?,
             ConvI4 => self.convert(conv::I4, Kind::I4)?,
@@ -621,7 +793,7 @@ impl Translator<'_> {
                     return Ok(());
                 }
                 let Operand::Field(t) = ins.operand else { return Err("bad ldsfld operand".into()) };
-                let (f, dynamic, kind) = self.static_field(t)?;
+                let (f, dynamic, kind) = self.static_field(t, false)?;
                 let r = self.push_slot(kind)?;
                 self.ext2(if dynamic { crate::generics::GLDSFLD } else { extops::LDSFLD }, r, 0, 0, f);
             }
@@ -630,7 +802,7 @@ impl Translator<'_> {
                     return Ok(());
                 }
                 let Operand::Field(t) = ins.operand else { return Err("bad stsfld operand".into()) };
-                let (f, dynamic, _) = self.static_field(t)?;
+                let (f, dynamic, _) = self.static_field(t, true)?;
                 let (_e, r) = self.pop()?;
                 self.ext2(if dynamic { crate::generics::GSTSFLD } else { extops::STSFLD }, r, 0, 0, f);
                 self.last_def = None;
@@ -643,7 +815,8 @@ impl Translator<'_> {
             Endfinally => self.endfinally(i)?,
             Endfilter => self.endfilter()?,
             Throw => self.throw()?,
-            Rethrow => self.rethrow(i)?,            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
+            Rethrow => self.rethrow(i)?,
+            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
             other => {
                 if !self.value_insn(i, ins)? && !self.object_insn(i, ins)? {
                     return Err(format!("IL opcode {} is not supported yet", other.name()));

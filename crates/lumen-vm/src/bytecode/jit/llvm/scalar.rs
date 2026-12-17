@@ -1,9 +1,9 @@
-//! Explicit C ABI exports of numeric leaf functions. No frame, helpers,
-//! allocation, exits or assumptions about a target's pointer size. Reject an
+//! Explicit C ABI exports of numeric functions without a VM frame, hosted
+//! helpers, allocation, exits or target-specific pointers. Reject an
 //! operation unless the types of its operands prove the scalar fast path.
 use super::{aot, hint, record::Binding, translate, RecordOp};
 use crate::bytecode::jit::{
-    analyze::Analysis, ExtJit, F32Op, I32Op, Int32Op, Int64Op, IntOperand, IntWidth, ScalarOp,
+    analyze::{self, Analysis, RegSet}, ExtJit, I32Op, Int32Op, Int64Op, IntOperand, IntWidth, ScalarOp,
     Truth,
 };
 use crate::bytecode::{ArithOp, CmpOp, Insn, Lang, Op, Proto, CMP_NEGATE};
@@ -12,6 +12,16 @@ use lumen_codegen::{
     BinaryOp as Bin, Block, ConvOp, FloatCC, Function, FunctionBuilder, IntCC, MemKind, Signature,
     Type, UnaryOp, Value,
 };
+use std::collections::BTreeMap;
+
+pub(in crate::bytecode::jit) mod kernel;
+#[cfg(feature = "aot-lowering")]
+pub(super) mod managed;
+pub(super) mod numeric;
+#[cfg(feature = "aot-integers")]
+pub(super) mod integer;
+#[cfg(feature = "aot-stream")]
+pub(super) mod stream;
 
 #[derive(Clone, Copy)]
 struct Arg {
@@ -21,14 +31,14 @@ struct Arg {
 
 type Regs = [Option<Arg>; 256];
 
-// Scalar tags are bit indices in a u64 guard. The distinct address tag
+// Scalar tags are bit indices in a u64 guard. Kernel and record tags
 // can pass through moves and block arguments, but never a scalar operation,
 // return, condition, comparison or extension that interprets a language tag.
 const RECORD: u8 = u8::MAX;
 
 fn scalar(regs: &Regs, r: usize) -> Result<Arg, String> {
     regs[r]
-        .filter(|x| x.tag != RECORD)
+        .filter(|x| x.tag < 64)
         .ok_or_else(|| format!("read of non-scalar register {r}"))
 }
 
@@ -92,13 +102,13 @@ fn param<L: Lang>(mask: u64) -> Result<(Type, u8), String> {
     Err("expected one numeric or boolean type per parameter".into())
 }
 
-pub(super) fn lower<L: Lang>(
-    lang: &L,
+fn parameters<L: Lang>(
     p: &Proto<L>,
     user: std::ops::Range<usize>,
     requested: Option<&[Type]>,
     record: Option<&Binding<'_>>,
-) -> Result<Function, String> {
+    accepts_double: bool,
+) -> Result<Vec<(Type, u8)>, String> {
     let spec = L::JIT.ok_or("no JIT spec")?;
     if p.max_stack > 256 || p.vararg {
         return Err("requires a fixed-arity function with at most 256 registers".into());
@@ -136,7 +146,7 @@ pub(super) fn lower<L: Lang>(
         let ty = requested.map(|types| types[i]);
         // A dynamic call can supply a double directly. Never infer a
         // fixed-width integer, override a guard or mutate the VM prototype.
-        let arg = if mask == 0 && L::DYNAMIC_NUMBER_PARAMS && ty == Some(Type::F64) {
+        let arg = if mask == 0 && accepts_double && ty == Some(Type::F64) {
             (Type::F64, spec.num_tag)
         } else {
             param::<L>(mask)?
@@ -150,7 +160,23 @@ pub(super) fn lower<L: Lang>(
         }
         params.push(arg);
     }
-    let sig = Signature::new(params.iter().map(|p| p.0).collect(), vec![]);
+    Ok(params)
+}
+
+pub(super) fn lower<L: Lang>(
+    lang: &L,
+    p: &Proto<L>,
+    user: std::ops::Range<usize>,
+    requested: Option<&[Type]>,
+    record: Option<&Binding<'_>>,
+    mut numeric: Option<&mut numeric::Lower<'_>>,
+) -> Result<Function, String> {
+    let hidden = user.start;
+    let params = parameters(p, user, requested, record, L::DYNAMIC_NUMBER_PARAMS)?;
+    let mut sig = Signature::new(params.iter().map(|p| p.0).collect(), vec![]);
+    if numeric.as_ref().is_some_and(|n| n.recursive) {
+        sig.params.push(Type::I32);
+    }
     let mut f = Function::new(&*p.name, sig);
     let mut b = FunctionBuilder::new(&mut f);
     let entry = b.create_entry_block();
@@ -159,16 +185,138 @@ pub(super) fn lower<L: Lang>(
         regs[hidden + r] = Some(Arg { v, tag });
     }
 
+    if let Some(n) = numeric.as_deref_mut().filter(|n| n.recursive) {
+        n.depth = b.block_params(entry).last().copied();
+    }
+    body(lang, p, b, regs, record, Strategy::Scalar(numeric))?;
+    Ok(f)
+}
+
+enum Strategy<'a, 'b, L: Lang> {
+    Scalar(Option<&'a mut numeric::Lower<'b>>),
+    Kernel(&'a mut kernel::Lower<'b, L>),
+    #[cfg(feature = "aot-lowering")]
+    Managed(&'a mut managed::Region<'b>),
+}
+
+fn body<L: Lang>(
+    lang: &L,
+    p: &Proto<L>,
+    mut b: FunctionBuilder<'_>,
+    mut regs: Regs,
+    record: Option<&Binding<'_>>,
+    strategy: Strategy<'_, '_, L>,
+) -> Result<(), String> {
+    let mut kernel = None;
+    let mut numeric = None;
+    #[cfg(feature = "aot-lowering")]
+    let mut managed = None;
+    match strategy {
+        Strategy::Scalar(plan) => numeric = plan,
+        Strategy::Kernel(plan) => kernel = Some(plan),
+        #[cfg(feature = "aot-lowering")]
+        Strategy::Managed(plan) => managed = Some(plan),
+    }
+    let spec = L::JIT.ok_or("no JIT spec")?;
     // Reuse the shared translator's control-flow and liveness analysis. Only
     // values live at a block boundary become arguments. Each incoming edge
     // must supply exactly the same representation, including loop backedges.
     let values = hint::entry_regs(p);
-    let (a, ..) = translate::assumed(p, &spec, &aot::hints(lang, p, &values))?;
+    // Managed extensions describe where they *may* write. The closed
+    // operations below always define their destination on success. A stale
+    // pointer or comparison scratch value must not become a loop input if
+    // its next use is preceded by a fresh definition on every path.
+    let effects = |pc, i: &Insn| {
+        use super::KernelOp::*;
+        let mut reads = RegSet::default();
+        let mut defs = RegSet::default();
+        #[cfg(feature = "aot-lowering")]
+        if let Some(effects) = managed.as_deref().and_then(|m| m.effects(pc)) {
+            return Some(effects);
+        }
+        if let Some(effects) = numeric.as_deref().and_then(|n| n.effects(pc, i)) {
+            return Some(effects);
+        }
+        if let Some(op) = kernel.as_deref().and_then(|k| k.op(pc)) {
+            match op {
+                Frame(_) | Target(_) => defs.insert(i.a()),
+                #[cfg(feature = "aot-output")]
+                Output { .. } => defs.insert(i.a()),
+                #[cfg(feature = "aot-output")]
+                VoidReturn => {}
+                #[cfg(feature = "aot-fnptr")]
+                FunctionPointer(_) => defs.insert(i.a()),
+                #[cfg(feature = "aot-fnptr")]
+                ResolveI32 { .. } => {
+                    reads.insert(i.b());
+                    defs.insert(i.a());
+                }
+                Load(..) | Address(_) | ReturnValue(_) => {
+                    reads.insert(i.b());
+                    defs.insert(i.a());
+                }
+                Store(..) | Copy(_) => {
+                    reads.insert(i.a());
+                    reads.insert(i.b());
+                }
+                Zero(_) | EndFrame | NonNull => reads.insert(i.a()),
+            }
+        } else if let Some(op) = record.and_then(|r| (r.access)(i, r.layout)) {
+            match op {
+                RecordOp::Load { dst, base, .. } | RecordOp::Borrow { dst, base } => {
+                    reads.insert(base);
+                    defs.insert(dst);
+                }
+                RecordOp::Store { src, base, .. } => {
+                    reads.insert(base);
+                    reads.insert(src);
+                }
+            }
+        } else if i.is_ext() && L::jit_scalar(i).is_some()
+            && matches!(L::jit_ext(i), ExtJit::Leaf { .. } | ExtJit::Call { .. } | ExtJit::Deopt)
+        {
+            reads = analyze::op_uses(p, i, p.max_stack as usize);
+            defs.insert(i.a());
+        } else {
+            return None;
+        }
+        Some((reads, defs))
+    };
+    let effects = analyze::Effects {
+        registers: &effects,
+        #[cfg(feature = "aot-control")]
+        landing: &|pc| managed.as_deref().and_then(|m| m.exception_edge(pc)),
+    };
+    let (a, ..) = translate::assumed(p, &spec, &aot::hints(lang, p, &values), Some(&effects))?;
     let mut flow = Flow {
         a: &a,
         blocks: vec![None; a.insns.len()],
         work: vec![],
+        promotions: BTreeMap::new(),
     };
+    // A block can start with in-place conversions that normalize the
+    // evaluation stack. Move only proven, non-throwing f32 promotions to
+    // the incoming edges, so even the first edge declares an f64 parameter.
+    // The original conversions become identities in the block. Stop at
+    // any intervening operation or language-specific lowering.
+    if let Some(single) = L::JIT_F32 {
+        let mut prefix = None;
+        for (k, &(pc, i)) in a.insns.iter().enumerate() {
+            if a.leader[k] {
+                prefix = Some(k);
+            }
+            let Some(start) = prefix else { continue };
+            if i.is_ext() && i.a() == i.b()
+                && matches!(L::jit_ext(&i), ExtJit::ToNum { dst, src } if dst == src && dst as usize == i.a())
+                && matches!(L::jit_scalar(&i), Some(ScalarOp::FloatConvert { to_double: true }))
+                && (effects.registers)(pc, &i).is_none()
+            {
+                flow.promotions.entry(start).or_default().push((i.a(), single, spec.num_tag));
+            } else {
+                prefix = None;
+            }
+        }
+    }
     let (first, args) = flow.edge(&mut b, 0, &regs)?;
     b.jump(first, &args);
     let mut result = None;
@@ -182,11 +330,43 @@ pub(super) fn lower<L: Lang>(
         }
         loop {
             let (pc, i) = a.insns[k];
+            let source = p.line_at(pc);
+            b.set_source(source, 0);
+            let at = |why: String| if source == 0 { format!("pc {pc}: {why}") }
+                else { format!("line {source}, pc {pc}: {why}") };
             let next = pc + i.len as usize;
-            let get = |r: usize| scalar(&regs, r).map_err(|why| format!("{why} at pc {pc}"));
             let op = i.op();
+            #[cfg(feature = "aot-control")]
+            if let Some(abi) = managed.as_deref_mut() {
+                if let Some(terminal) = abi.control::<L>(&mut b, &mut regs, &mut flow, pc, &i).map_err(at)? {
+                    if terminal {
+                        result = Some(0);
+                        break;
+                    }
+                    // Calls may split blocks. Resume with the exact normal
+                    // successor, even for PushHandler's exceptional target.
+                    let resume = if op == Some(Op::NewClosure) {
+                        next + usize::from(p.protos[i.du()].nupvals)
+                    } else { next };
+                    let (to, args) = flow.edge(&mut b, resume, &regs)?;
+                    b.jump(to, &args);
+                    break;
+                }
+            }
+            let get = |r: usize| scalar(&regs, r).map_err(|why| format!("{why} at pc {pc}"));
             if op == Some(Op::Return) {
-                if i.b() != 2 {
+                #[cfg(feature = "aot-lowering")]
+                if let Some(abi) = managed.as_deref_mut() {
+                    abi.ret::<L>(&mut b, &regs, &i).map_err(at)?;
+                    result = Some(0);
+                    break;
+                }
+                if let Some(abi) = kernel.as_deref_mut() {
+                    abi.ret(&mut b, &regs, pc, &i).map_err(at)?;
+                    result = Some(0);
+                    break;
+                }
+                if i.b() != 2 && !(i.b() == 0 && numeric.as_deref().is_some_and(|n| n.open_return(pc, i.a()))) {
                     return Err("expected exactly one return value".into());
                 }
                 let x = get(i.a())?;
@@ -254,7 +434,7 @@ pub(super) fn lower<L: Lang>(
                             get((i.aux & 255) as usize)?,
                         )?)
                     }
-                    _ => return Err(format!("unsupported scalar branch {op:?} at pc {pc}")),
+                    _ => return Err(at(format!("unsupported scalar branch {op:?}"))),
                 };
                 let (yes, y) = flow.edge(&mut b, dest, &regs)?;
                 if let Some(c) = cond {
@@ -269,9 +449,27 @@ pub(super) fn lower<L: Lang>(
                 record.and_then(|r| (r.access)(&i, r.layout).map(|op| (r, op)))
             {
                 used_record |= access_record::<L>(&mut b, &mut regs, binding, access)
-                    .map_err(|why| format!("pc {pc}: {why}"))?;
+                    .map_err(at)?;
+            } else if let Some(plan) = numeric.as_deref_mut() {
+                if plan.instruction::<L>(&mut b, p, &mut regs, pc, &i)
+                    .map_err(at)?
+                {
+                    result = Some(spec.num_tag);
+                    break;
+                }
+            } else if let Some(abi) = kernel.as_deref_mut() {
+                if abi.instruction(&mut b, &mut regs, pc, &i).map_err(at)? {
+                    result = Some(0);
+                    break;
+                }
             } else {
-                step::<L>(&mut b, p, &mut regs, &i).map_err(|why| format!("pc {pc}: {why}"))?;
+                #[cfg(feature = "aot-lowering")]
+                let handled = if let Some(abi) = managed.as_deref_mut() {
+                    abi.instruction::<L>(&mut b, p, &mut regs, pc).map_err(at)?
+                } else { false };
+                #[cfg(not(feature = "aot-lowering"))]
+                let handled = false;
+                if !handled { step::<L>(&mut b, p, &mut regs, &i).map_err(at)?; }
             }
             k += 1;
             if a.leader.get(k).copied().unwrap_or(true) {
@@ -288,7 +486,7 @@ pub(super) fn lower<L: Lang>(
         return Err("no reachable return".into());
     }
     b.finish();
-    Ok(f)
+    Ok(())
 }
 
 type Label = (Block, Vec<(usize, Arg)>);
@@ -296,6 +494,8 @@ struct Flow<'a> {
     a: &'a Analysis,
     blocks: Vec<Option<Label>>,
     work: Vec<usize>,
+    /// Leader index to (register, single tag, double tag).
+    promotions: BTreeMap<usize, Vec<(usize, u8, u8)>>,
 }
 
 impl Flow<'_> {
@@ -306,6 +506,19 @@ impl Flow<'_> {
         regs: &Regs,
     ) -> Result<(Block, Vec<Value>), String> {
         let k = *self.a.at.get(pc).ok_or("invalid scalar branch target")? as usize;
+        // Never change the predecessor's registers. Its other successor
+        // may still require the original single-precision value.
+        let mut widened = Vec::new();
+        for &(r, single, double) in self.promotions.get(&k).into_iter().flatten() {
+            if let Some(x) = regs[r].filter(|x| x.tag == single) {
+                if b.func.value_type(x.v) != Type::F32 {
+                    return Err(format!("invalid single-precision input for r{r} at pc {pc}"));
+                }
+                let v = b.convert(ConvOp::Promote, Type::F64, x.v);
+                widened.push((r, Arg { v, tag: double }));
+            }
+        }
+        let read = |r: usize| widened.iter().find_map(|&(reg, x)| (reg == r).then_some(x)).or(regs[r]);
         let label = self
             .blocks
             .get_mut(k)
@@ -316,7 +529,7 @@ impl Flow<'_> {
             let inputs = self.a.live_in[k]
                 .iter()
                 .filter_map(|r| {
-                    let x = regs[r]?;
+                    let x = read(r)?;
                     let v = b.append_block_param(block, b.func.value_type(x.v));
                     Some((r, Arg { v, tag: x.tag }))
                 })
@@ -325,9 +538,9 @@ impl Flow<'_> {
         });
         let mut args = Vec::with_capacity(inputs.len());
         for &(r, expected) in inputs.iter() {
-            let x = regs[r]
+            let x = read(r)
                 .filter(|x| x.tag == expected.tag)
-                .ok_or_else(|| format!("different register types at pc {pc}"))?;
+                .ok_or_else(|| format!("different register types for r{r} at pc {pc}"))?;
             args.push(x.v);
         }
         Ok((*block, args))
@@ -429,22 +642,33 @@ fn step<L: Lang>(
         }
         Some(op) if ArithOp::of(op).is_some() => {
             let left = get(x)?;
-            let right = if matches!(
-                op,
-                Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK
-            ) {
+            let right = if op.arithmetic_constant() {
                 constant::<L>(b, &p.consts[y])?
             } else {
                 get(y)?
             };
             let arith = ArithOp::of(op).unwrap();
             let ty = b.func.value_type(left.v);
+            let fixed_divisor = L::CONSTANT_FLOAT_DIVISION && arith == ArithOp::Div
+                && ty == Type::F64 && match b.func.values[right.v.index()].def {
+                    lumen_codegen::ValueDef::Result(inst, _) => matches!(
+                        *b.func.inst(inst), lumen_codegen::InstData::F64const { bits }
+                            if f64::from_bits(bits).is_finite() && f64::from_bits(bits) != 0.0
+                    ),
+                    _ => false,
+                };
             if left.tag != right.tag
                 || left.tag == L::Value::BOOL_TAG
-                || (ty == Type::F64 && !L::JIT.unwrap().is_ieee(arith))
+                || (ty == Type::F64 && !L::JIT.unwrap().is_ieee(arith) && !fixed_divisor)
                 || (ty != Type::F64 && !L::TYPED_ARITH)
             {
                 return Err("arithmetic requires dynamic dispatch".into());
+            }
+            #[cfg(feature = "aot-integers")]
+            if L::WRAPPING_I64 && ty == Type::I64 && L::JIT.unwrap().int_div.is_some_and(|d| d.covers(op)) {
+                let v = integer::divide::<L>(b, left.v, right.v, arith)?;
+                regs[dst] = Some(Arg { v, ..left });
+                return Ok(());
             }
             let op = match (ty.is_float(), arith) {
                 (true, ArithOp::Add) => Bin::Fadd,
@@ -467,6 +691,11 @@ fn step<L: Lang>(
                 v,
                 tag: L::Value::BOOL_TAG,
             }
+        }
+        #[cfg(feature = "aot-integers")]
+        Some(Op::Neg) if L::WRAPPING_I64 && Some(get(x)?.tag) == L::JIT.unwrap().int_tag => {
+            let arg = get(x)?;
+            Arg { v: integer::negate(b, arg.v), ..arg }
         }
         Some(Op::Neg) if b.func.value_type(get(x)?.v).is_float() => {
             let arg = get(x)?;
@@ -500,16 +729,29 @@ fn extension<L: Lang>(
 ) -> Result<(usize, Option<Arg>), String> {
     let get = |r: u8| scalar(regs, r as usize);
     let spec = L::JIT.unwrap();
+    #[cfg(feature = "aot-integers")]
+    if L::WRAPPING_I64 {
+        if let Some(op) = L::wrapping_op(i) {
+            let arg = integer::extension::<L>(b, regs, i, op)?;
+            return Ok((i.a(), Some(arg)));
+        }
+    }
     let (dst, arg) = match L::jit_ext(i) {
         ExtJit::Move { dst, src, deny } if deny & (1 << get(src)?.tag) == 0 => (dst, get(src)?),
         ExtJit::Pass { reg, tags, .. } if tags & (1 << get(reg)?.tag) != 0 => (reg, get(reg)?),
         ExtJit::Clear { reg, poll: None } => return Ok((reg as usize, None)),
         ExtJit::ToNum { dst, src } => {
             let x = get(src)?;
-            let v = if Some(x.tag) == spec.int_tag {
+            // The typed int32 lane (e.g. CIL string lengths) and the
+            // wider boxed integer both use signed ToNum.
+            let v = if Some(x.tag) == spec.int_tag || Some(x.tag) == L::JIT_I32 {
                 b.convert(ConvOp::FromSint, Type::F64, x.v)
             } else if x.tag == spec.num_tag {
                 x.v
+            } else if Some(x.tag) == L::JIT_F32 && matches!(
+                L::jit_scalar(i), Some(ScalarOp::FloatConvert { to_double: true })
+            ) {
+                float_convert::<L>(b, x, true)?.v
             } else {
                 return Err("conversion requires a runtime helper".into());
             };
@@ -568,6 +810,8 @@ fn extension<L: Lang>(
                 Int64Op::Xor => b.binary(Bin::Bxor, a.v, c.v),
                 Int64Op::Narrow(IntWidth::Pointer) => return Err("pointer conversion".into()),
                 Int64Op::Narrow(w) => translate::narrow64(b, a.v, w),
+                #[cfg(feature = "aot-integers")]
+                Int64Op::Shl if L::WRAPPING_I64 => integer::shift(b, Bin::Ishl, a.v, c.v),
                 Int64Op::Shl | Int64Op::Shr => return Err("shift may require the runtime".into()),
             };
             (dst, Arg { v, ..a })
@@ -577,9 +821,6 @@ fn extension<L: Lang>(
         {
             let (a, c) = (get(x)?, get(y)?);
             let v = match op {
-                I32Op::Shl => b.binary(Bin::Ishl, a.v, c.v),
-                I32Op::Shr => b.binary(Bin::Sshr, a.v, c.v),
-                I32Op::ShrUn => b.binary(Bin::Ushr, a.v, c.v),
                 I32Op::Div | I32Op::DivUn | I32Op::Rem | I32Op::RemUn => {
                     return Err("division may throw".into())
                 }
@@ -611,6 +852,23 @@ fn int_type<L: Lang>(operand: IntOperand) -> Result<Type, String> {
     }
 }
 
+/// Identity preserves every bit, including the signaling NaN bit. Only
+/// change precision when the tag and the SSA representation agree.
+fn float_convert<L: Lang>(
+    b: &mut FunctionBuilder<'_>, x: Arg, to_double: bool,
+) -> Result<Arg, String> {
+    let single = L::JIT_F32.ok_or("no f32 representation")?;
+    let double = L::JIT.ok_or("no JIT spec")?.num_tag;
+    let (tag, v) = match (x.tag, b.func.value_type(x.v), to_double) {
+        (t, Type::F32, true) if t == single => (double, b.convert(ConvOp::Promote, Type::F64, x.v)),
+        (t, Type::F64, false) if t == double => (single, b.convert(ConvOp::Demote, Type::F32, x.v)),
+        (t, Type::F32, false) if t == single => return Ok(x),
+        (t, Type::F64, true) if t == double => return Ok(x),
+        _ => return Err("float conversion source type mismatch".into()),
+    };
+    Ok(Arg { v, tag })
+}
+
 fn int_source<L: Lang>(
     b: &mut FunctionBuilder<'_>,
     x: Arg,
@@ -639,6 +897,20 @@ fn scalar_op<L: Lang>(
             if translate::scalar_repr::<L>(ty).is_some_and(|(t, _)| t == x.tag) =>
         {
             (x.tag, translate::negate(b, x.v))
+        }
+        ScalarOp::Bitcast { from } => {
+            let (src, mem) = translate::scalar_repr::<L>(from).ok_or("bitcast source")?;
+            if src != x.tag || b.func.value_type(x.v) != mem.ty() {
+                return Err("bitcast source type mismatch".into());
+            }
+            let (tag, kind) = translate::scalar_repr::<L>(translate::bitcast_target(from)).ok_or("bitcast result")?;
+            (tag, b.convert(ConvOp::Bitcast, kind.ty(), x.v))
+        }
+        ScalarOp::FloatConvert { to_double } => return float_convert::<L>(b, x, to_double),
+        ScalarOp::IsNaN { double } => {
+            let tag = if double { L::JIT.unwrap().num_tag } else { f32_tag()? };
+            if x.tag != tag { return Err("IsNaN argument type mismatch".into()); }
+            (i32_tag()?, b.fcmp(FloatCC::Ne, x.v, x.v))
         }
         ScalarOp::IntConvert { from, to } => {
             let arg = int_source::<L>(b, x, from, int_type::<L>(to)?)?;
@@ -707,13 +979,13 @@ fn scalar_op<L: Lang>(
         }
         ScalarOp::F32 { op } if x.tag == f32_tag()? => {
             let y = if op.binary() { y()? } else { x };
-            if x.tag != y.tag || matches!(op, F32Op::Min | F32Op::Max) {
-                return Err("float operation needs a runtime guard".into());
-            }
-            (
-                x.tag,
-                translate::math_inline(b, &op, x.v, y.v).ok_or("float helper call")?,
-            )
+            if x.tag != y.tag { return Err("float operand type mismatch".into()); }
+            (x.tag, translate::scalar_math(b, &op, x.v, y.v).ok_or("float helper call")?)
+        }
+        ScalarOp::F64 { op } if x.tag == L::JIT.unwrap().num_tag => {
+            let y = if op.binary() { y()? } else { x };
+            if x.tag != y.tag { return Err("double operand type mismatch".into()); }
+            (x.tag, translate::scalar_math(b, &op, x.v, y.v).ok_or("double helper call")?)
         }
         _ => return Err("operation needs a runtime guard".into()),
     };

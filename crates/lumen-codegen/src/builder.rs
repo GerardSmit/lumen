@@ -57,6 +57,7 @@ pub struct FunctionBuilder<'a> {
     walked: Vec<Block>,
     /// How many of the entry block's first instructions are pooled constants.
     n_consts: usize,
+    source: SourcePosition,
 }
 
 impl<'a> FunctionBuilder<'a> {
@@ -71,6 +72,7 @@ impl<'a> FunctionBuilder<'a> {
             consts: Default::default(),
             walked: Vec::new(),
             n_consts: 0,
+            source: SourcePosition::default(),
         }
     }
 
@@ -252,6 +254,7 @@ impl<'a> FunctionBuilder<'a> {
             Type::V128 => InstData::Vzero,
         };
         let inst = self.func.make_inst(data);
+        self.func.set_position(inst, self.source);
         let entry = self.func.entry();
         self.func.blocks[entry.index()].insts.insert(0, inst);
         self.func.results(inst)[0]
@@ -273,6 +276,11 @@ impl<'a> FunctionBuilder<'a> {
 
     // ----- instructions ----------------------------------------------------------------------
 
+    /// Apply to new instructions only. A shared constant retains its original site.
+    pub fn set_source(&mut self, line: u32, column: u16) {
+        self.source = SourcePosition { line, column };
+    }
+
     fn push(&mut self, data: InstData) -> Inst {
         let block = self.cur.expect("no current block");
         debug_assert!(
@@ -281,6 +289,7 @@ impl<'a> FunctionBuilder<'a> {
         );
         let term = data.is_terminator();
         let inst = self.func.make_inst(data);
+        self.func.set_position(inst, self.source);
         self.func.blocks[block.index()].insts.push(inst);
         if term {
             let succs = self.func.insts[inst.index()].successors();
@@ -322,6 +331,7 @@ impl<'a> FunctionBuilder<'a> {
             return self.push1(data);
         };
         let inst = self.func.make_inst(data);
+        self.func.set_position(inst, self.source);
         self.func.blocks[entry.index()]
             .insts
             .insert(self.n_consts, inst);

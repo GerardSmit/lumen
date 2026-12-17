@@ -31,6 +31,7 @@ pub(crate) fn is_site(op: &Op) -> bool {
     )
 }
 
+#[cfg(any(test, feature = "compiler"))]
 fn put(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;
@@ -63,6 +64,7 @@ fn get(b: &[u8], at: &mut usize) -> Option<u64> {
 /// The table for a finished chunk's `ops`, from the positions recorded per emitted call-site op.
 /// Empty when nothing has a position, or (defensively) when the counts disagree — a chunk then
 /// simply has no call positions rather than wrong ones.
+#[cfg(any(test, feature = "compiler"))]
 pub(crate) fn encode(ops: &[Op], sites: &[u32]) -> Box<[u8]> {
     if sites.iter().all(|&p| p == NO_POS)
         || ops.iter().filter(|op| is_site(op)).count() != sites.len()

@@ -2,32 +2,48 @@
 //! in `lumen-luau`) builds on these pieces and keeps only its semantics: its `Value` enum, its
 //! object payload, its bytecode and dispatch loop, and its builtins. See `docs/lumen-vm.md`.
 //!
-//! Without the default `runtime` feature, only the single-threaded object heap,
-//! collectors and value packing are built. The embedding program supplies an allocator.
+//! Without defaults, native programs can select initialization, traps and
+//! math independently. The `heap` feature adds the single-threaded heap,
+//! collectors and value packing. Its host supplies an allocator.
 
-#![cfg_attr(not(feature = "runtime"), no_std)]
+#![cfg_attr(not(feature = "hosted"), no_std)]
 #![cfg_attr(
-    all(not(feature = "runtime"), feature = "gc-fallible-init"),
+    all(not(feature = "hosted"), feature = "gc-fallible-init"),
     feature(allocator_api)
 )]
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(all(test, not(feature = "runtime")))]
-#[macro_use]
+#[cfg(all(test, not(feature = "hosted")))]
+#[cfg_attr(feature = "heap", macro_use)]
 extern crate std;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "aot-abi")]
+pub mod aot_abi;
+#[cfg(feature = "aot-managed")]
+pub mod managed;
+#[cfg(any(feature = "hosted", feature = "aot-init"))]
+pub mod init;
+#[cfg(feature = "aot-traps")]
+pub mod traps;
+#[cfg(any(feature = "aot-math", feature = "aot-builtins"))]
+pub mod math;
+
+#[cfg(any(feature = "hosted", feature = "portable-bytecode"))]
 pub mod bytecode;
+#[cfg(feature = "heap")]
 pub mod collect;
-#[cfg(feature = "runtime")]
+#[cfg(any(feature = "hosted", feature = "portable-coro"))]
 pub mod exec;
+#[cfg(feature = "heap")]
 pub mod heap;
-#[cfg(feature = "runtime")]
+#[cfg(any(feature = "hosted", feature = "aot-math"))]
 pub mod numeric;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "portable-string")]
 pub mod string;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "portable-table")]
 pub mod table;
+#[cfg(feature = "heap")]
 pub mod value;
 
 #[cfg(feature = "wasm-host")]

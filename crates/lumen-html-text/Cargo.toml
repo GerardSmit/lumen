@@ -11,6 +11,7 @@ default = ["bundled-fonts"]
 # `DEFAULT_FONT_BYTES`, `TEST_FONT_BYTES` and `TEST_FONT_BOLD_BYTES`. Hosts that
 # ship the files in a font directory turn it off and load the faces at run time.
 bundled-fonts = []
+fonts = ["bundled-fonts"]
 # `default_faces()`: the shared fallback faces, bundled or read from a font directory.
 std = []
 # Opt-in use of the fonts installed on the host (`enable_system_fonts`): named families, the
@@ -21,8 +22,8 @@ system-fonts = ["std", "dep:lumen-os", "ttf-parser/gvar-alloc"]
 
 [dependencies]
 lumen-html = { path = "../lumen-html" }
-lumen-common = { path = "../lumen-common", features = ["compress"] }
-lumen-os = { path = "../lumen-os", optional = true }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["text-layout", "font"] }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["fonts"], optional = true }
 fontdue = "0.9"
 read-fonts = { version = "0.37", default-features = false, features = ["libm"] }
 rustybuzz = { version = "0.20", default-features = false }

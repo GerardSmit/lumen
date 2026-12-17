@@ -352,6 +352,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn segmented_parse_matches_flat_parse() {
         let bodies = [

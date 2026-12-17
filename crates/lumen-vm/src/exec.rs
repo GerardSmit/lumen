@@ -5,19 +5,31 @@
 //! `docs/lumen-vm.md` (`exec`).
 
 mod coro;
+#[cfg(feature = "hosted")]
 mod frame;
+#[cfg(feature = "hosted")]
 mod guard;
+#[cfg(feature = "hosted")]
 mod ic;
+#[cfg(feature = "jit")]
 pub mod mem_class;
+#[cfg(feature = "jit")]
 pub mod native;
+#[cfg(feature = "hosted")]
 pub mod tier;
+#[cfg(feature = "hosted")]
 mod virtual_cache;
 
 pub use coro::{Body, Coroutine, Delivery, Resumable, Resume, State, Suspend};
+#[cfg(feature = "hosted")]
 pub use frame::{unwind, FrameOps, FramePool, Handler, HandlerStack, Pool, SingleFrame};
+#[cfg(feature = "hosted")]
 pub use guard::{depth_ceiling, over_depth};
+#[cfg(feature = "hosted")]
 pub use ic::{IcPages, IcSlot};
+#[cfg(feature = "hosted")]
 pub use virtual_cache::{FieldCache, VirtualCache};
+#[cfg(feature = "hosted")]
 pub use tier::{
     exit, exit_kind, exit_pc, JitFrame, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW,
     SAFEPOINT_BUDGET, STATUS_OK, STATUS_THROW,

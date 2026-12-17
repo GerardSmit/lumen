@@ -40,6 +40,19 @@ fn variants_override_constants_and_cache_by_key() {
 }
 
 #[test]
+fn variant_inherits_declared_hints_only_once() {
+    let base = adder();
+    base.set_param_guards([2, 4]);
+    base.request_native();
+    let variant = base.variant(3, || Some((vec![], ())));
+    assert!(variant.native_requested());
+    assert_eq!(variant.param_guards().as_ref(), &[2]);
+    variant.set_param_guards([8]);
+    assert_eq!(base.param_guards().as_ref(), &[2]);
+    assert_eq!(base.variant(3, || None).param_guards().as_ref(), &[8]);
+}
+
+#[test]
 fn variants_have_their_own_tier_state() {
     let mut toy = Toy::default();
     let base = adder();

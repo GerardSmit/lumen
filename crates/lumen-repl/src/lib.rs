@@ -38,10 +38,12 @@ pub enum Step {
     Exit,
 }
 
+#[cfg(feature = "node")]
 const INTERRUPTED: &str =
     "Uncaught Error [ERR_SCRIPT_EXECUTION_INTERRUPTED]: Script execution was interrupted by `SIGINT`";
 
 /// Node's REPL names every builtin module as a lazily loaded global the program may reassign.
+#[cfg(feature = "node")]
 const AUTOLIBS: &str = "(() => {
     if (typeof require !== 'function') return;
     for (const name of require('module').builtinModules) {
@@ -64,8 +66,13 @@ _       the last result
 await   allowed at the top level (expression form)";
 
 impl Repl {
-    pub fn new(mut runtime: Runtime) -> Repl {
-        let _ = runtime.engine().eval(AUTOLIBS, false);
+    pub fn new(runtime: Runtime) -> Repl {
+        #[cfg(feature = "node")]
+        let runtime = {
+            let mut runtime = runtime;
+            let _ = runtime.engine().eval(AUTOLIBS, false);
+            runtime
+        };
         Repl {
             runtime,
             buffer: String::new(),
@@ -99,13 +106,18 @@ impl Repl {
         self.buffer.push('\n');
         let src = self.buffer.clone();
 
-        let (evaluated, interrupted) = self.runtime.with_sigint_break(|runtime| {
+        let evaluate = |runtime: &mut Runtime| {
             let evaluated = runtime.engine().eval_value(&src);
             if evaluated.is_ok() {
                 runtime.run_to_completion();
             }
             evaluated
-        });
+        };
+        #[cfg(not(feature = "node"))]
+        let evaluated = evaluate(&mut self.runtime);
+        #[cfg(feature = "node")]
+        let (evaluated, interrupted) = self.runtime.with_sigint_break(evaluate);
+        #[cfg(feature = "node")]
         if interrupted {
             self.buffer.clear();
             return Step::Done(INTERRUPTED.into());

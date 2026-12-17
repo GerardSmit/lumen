@@ -1,10 +1,13 @@
 //! Call tracing counts every call of a JS function exactly, merged per call path, on every
 //! tier; it brackets by take, survives throws, and gives the JIT mode back when stopped.
-#![cfg(feature = "profiler")]
-use lumen_js::bytecode::Tier;
+
+#[path = "support/mode.rs"]
+mod mode;
+use mode::Mode;
 use lumen_js::calltrace::{CallTraceTake, NO_PARENT};
+#[cfg(feature = "embed")]
 use lumen_js::embed::{Ctx, Value};
-use lumen_js::{Engine, JitMode};
+use lumen_js::{Completion, Engine};
 
 const SCRIPT: &str = r#"
 function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
@@ -39,29 +42,32 @@ impl Paths {
     }
 }
 
-fn traced(tier: Tier, jit: JitMode, code: &str) -> Paths {
-    let mut engine = Engine::new();
-    engine.set_tier(tier);
-    engine.set_tier_threshold(0);
-    engine.set_jit_mode(jit);
-    engine.eval_value(SCRIPT).unwrap().ok().expect("no throw");
+fn run(engine: &mut Engine, source: &str) {
+    if let Completion::Throw { name, message } = engine.eval(source, false).unwrap() {
+        panic!("{name} {message}");
+    }
+}
+
+fn traced(mode: Mode, code: &str) -> Paths {
+    let mut engine = mode.engine(0);
+    run(&mut engine, SCRIPT);
     // Warm up so the JIT (when on) has code the trace must keep out of.
     for _ in 0..50 {
-        engine.eval_value("outer()").unwrap().ok().expect("no throw");
+        run(&mut engine, "outer()");
     }
     engine.start_call_trace();
-    engine.eval_value(code).unwrap().ok().expect("no throw");
+    run(&mut engine, code);
     let mut out = CallTraceTake::default();
     assert!(engine.take_call_trace(&mut out));
     assert!(engine.stop_call_trace());
     Paths(out)
 }
 
-fn check(tier: Tier, jit: JitMode) {
-    let p = traced(tier, jit, "outer()");
+fn check(mode: Mode) {
+    let p = traced(mode, "outer()");
     let (calls, total) = p
         .get(&["outer"])
-        .unwrap_or_else(|| panic!("{tier:?} {jit:?}: {:?}", p.0));
+        .unwrap_or_else(|| panic!("{mode:?}: {:?}", p.0));
     assert_eq!(calls, 1);
     assert_eq!(p.get(&["outer", "leaf"]).unwrap().0, 2, "both calls on one path");
     assert_eq!(p.get(&["outer", "fib"]).unwrap().0, 1);
@@ -82,32 +88,29 @@ fn check(tier: Tier, jit: JitMode) {
 
 #[test]
 fn tree_walker_counts_every_call() {
-    check(Tier::Interp, JitMode::Disabled);
+    check(Mode::Interp);
 }
 
 #[test]
 fn bytecode_interpreter_counts_every_call() {
-    check(Tier::Bytecode, JitMode::Disabled);
+    check(Mode::Bytecode);
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn default_tier_counts_every_call_and_gets_its_jit_back() {
-    check(Tier::Bytecode, JitMode::Hot);
-    let mut engine = Engine::new();
-    engine.set_jit_mode(JitMode::Eager);
+    check(Mode::Hot);
+    let mut engine = Mode::Eager.engine(0);
     engine.start_call_trace();
     engine.start_call_trace();
     assert!(engine.stop_call_trace());
     assert!(!engine.stop_call_trace());
-    let r = engine
-        .eval_value("(function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s})(1000)")
-        .unwrap();
-    assert!(r.is_ok(), "the engine still runs (and compiles) after the trace");
+    run(&mut engine, "(function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s})(1000)");
 }
 
 #[test]
 fn a_throw_closes_the_frames_it_unwinds() {
-    let p = traced(Tier::Bytecode, JitMode::Disabled, "catcher()");
+    let p = traced(Mode::Bytecode, "catcher()");
     assert_eq!(p.get(&["catcher"]).unwrap().0, 1);
     assert_eq!(p.get(&["catcher", "thrower"]).unwrap().0, 1);
     assert_eq!(
@@ -117,19 +120,22 @@ fn a_throw_closes_the_frames_it_unwinds() {
     );
 }
 
+#[cfg(feature = "embed")]
 thread_local! {
     static INNER: std::cell::RefCell<CallTraceTake> = std::cell::RefCell::new(CallTraceTake::default());
 }
 
+#[cfg(feature = "embed")]
 fn take_inside(cx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
     INNER.with(|t| cx.take_call_trace(&mut t.borrow_mut()));
     Ok(Value::Undefined)
 }
 
+#[cfg(feature = "embed")]
 #[test]
 fn a_take_inside_a_call_starts_the_next_with_its_context() {
     let mut engine = Engine::new();
-    engine.eval_value(SCRIPT).unwrap().ok().expect("no throw");
+    run(&mut engine, SCRIPT);
     engine.define_global("takeTrace", 0, take_inside);
     engine.start_call_trace();
     engine

@@ -247,12 +247,7 @@ pub fn select(
             "nojit" => lumen_js::target::Profile::NoJit,
             _ => lumen_js::target::Profile::Full,
         };
-        let expected_abi = match (os, expected_arch) {
-            ("windows", _) => lumen_js::target::Abi::Win64,
-            ("macos", lumen_js::target::Arch::Aarch64) => lumen_js::target::Abi::Apple64,
-            ("linux", lumen_js::target::Arch::Aarch64) => lumen_js::target::Abi::Aapcs64,
-            _ => lumen_js::target::Abi::SysV64,
-        };
+        let expected_abi = expected_arch.image_abi(os);
         if target.arch != expected_arch
             || target.abi != expected_abi
             || target.profile != expected_profile

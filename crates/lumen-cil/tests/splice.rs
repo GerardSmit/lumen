@@ -103,7 +103,7 @@ class P {
 #[test]
 fn hot_methods_keep_their_results_and_stack_traces() {
     let Some(dll) = dotnet::build("cil-splice", SOURCE) else { return };
-    for mode in ["off", "traces", "on"] {
+    for mode in ["off", #[cfg(feature = "jit")] "traces", #[cfg(feature = "jit")] "on"] {
         let r = dotnet::run(&dll, Some(mode), Duration::from_secs(120));
         assert_eq!(r.code, 0, "{mode}: {}{}", r.stdout, r.stderr);
     }

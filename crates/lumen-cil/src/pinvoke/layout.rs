@@ -10,6 +10,7 @@
 use std::rc::Rc;
 
 use cildec::{TableId, Token};
+#[cfg(feature = "interop")]
 use lumen_codegen::ffi::{Aggregate, FieldClass};
 
 use super::marshal_as::{ut, MarshalAs};
@@ -42,6 +43,7 @@ impl CharSet {
         }
     }
 
+    #[cfg(feature = "interop")]
     /// The `CharSet` bits of `PInvokeAttributes`.
     pub(crate) fn of_pinvoke(flags: u16) -> CharSet {
         match flags & 0x6 {
@@ -69,13 +71,16 @@ impl CharSet {
 }
 
 /// The string encoding a `MarshalAs` asks for, else the one of `charset`.
-pub(crate) fn string_enc(ma: Option<&MarshalAs>, charset: CharSet) -> Enc {
-    match ma.map(|m| m.native) {
+pub(crate) fn string_enc(ma: Option<&MarshalAs>, charset: CharSet) -> Result<Enc, String> {
+    Ok(match ma.map(|m| m.native) {
         Some(ut::LPWSTR) => Enc::Utf16,
         Some(ut::LPSTR | ut::LPUTF8STR) => Enc::Utf8,
         Some(ut::LPTSTR) => CharSet::auto().enc(),
-        _ => charset.enc(),
-    }
+        None => charset.enc(),
+        // E.g. a BSTR has a length prefix and a different deallocator.
+        // Never reinterpret another representation as task-owned text.
+        Some(kind) => return Err(format!("unsupported native string representation {kind}")),
+    })
 }
 
 /// The native width of a `bool`: 4 (`BOOL`) unless `MarshalAs` says `U1`/`I1` (1) or
@@ -125,13 +130,18 @@ pub(crate) struct NField {
 }
 
 pub(crate) struct NativeLayout {
+    #[cfg(feature = "interop")]
+    pub ty: TypeId,
+    #[cfg(feature = "interop")]
     pub name: Rc<str>,
     pub size: u32,
     pub align: u32,
+    #[cfg(feature = "interop")]
     /// Bytes of the managed value (a class: its fields).
     pub managed_size: u32,
     pub blittable: bool,
     pub fields: Vec<NField>,
+    #[cfg(feature = "interop")]
     /// The scalar leaves the C ABI classifies.
     pub agg: Aggregate,
 }
@@ -142,6 +152,7 @@ struct FieldInfo {
     conv: Conv,
     /// The native bytes equal the managed ones.
     same: bool,
+    #[cfg(feature = "interop")]
     leaves: Vec<(u32, u32, FieldClass)>,
 }
 
@@ -153,6 +164,7 @@ fn prim_size(p: Prim) -> u32 {
     Store::of_prim(p).size() as u32
 }
 
+#[cfg(feature = "interop")]
 fn prim_class(p: Prim) -> FieldClass {
     match p {
         Prim::R4 => FieldClass::F32,
@@ -207,6 +219,7 @@ fn build(rt: &mut Runtime, t: TypeId) -> Result<NativeLayout, String> {
     let fids: Vec<FieldId> = rt.ts.ty(t).fields.iter().copied().filter(|&f| !rt.ts.field(f).is_static() && !rt.ts.field(f).is_literal()).collect();
 
     let mut fields = Vec::with_capacity(fids.len());
+    #[cfg(feature = "interop")]
     let mut leaves = Vec::new();
     let (mut cursor, mut max_align, mut blittable) = (0u32, 1u32, true);
     for f in fids {
@@ -223,15 +236,17 @@ fn build(rt: &mut Runtime, t: TypeId) -> Result<NativeLayout, String> {
         cursor = cursor.max(off + fi.size);
         max_align = max_align.max(align);
         blittable &= fi.same && off == moff;
+        #[cfg(feature = "interop")]
         leaves.extend(fi.leaves.iter().map(|&(o, s, c)| (o + off, s, c)));
         fields.push(NField { managed: moff, native: off, conv: fi.conv });
     }
     if let Some(n) = asm.inline_array_len(def.rid).filter(|_| fields.len() == 1 && is_value) {
         let (elem, first) = (cursor, fields.remove(0));
-        let one = leaves.clone();
-        leaves.clear();
+        #[cfg(feature = "interop")]
+        let one = std::mem::take(&mut leaves);
         for k in 0..n {
             fields.push(NField { managed: first.managed + k * elem, native: first.native + k * elem, conv: first.conv.clone() });
+            #[cfg(feature = "interop")]
             leaves.extend(one.iter().map(|&(o, s, c)| (o + k * elem, s, c)));
         }
         cursor = elem * n;
@@ -239,11 +254,31 @@ fn build(rt: &mut Runtime, t: TypeId) -> Result<NativeLayout, String> {
     let size = align_up(cursor, max_align).max(declared).max(1);
     let managed_size = rt.ts.ty(t).obj.size.get();
     blittable &= size == managed_size;
-    Ok(NativeLayout { name, size, align: max_align, managed_size, blittable, fields, agg: Aggregate { size, fields: leaves } })
+    Ok(NativeLayout {
+        #[cfg(feature = "interop")]
+        ty: t,
+        #[cfg(feature = "interop")]
+        name,
+        size,
+        align: max_align,
+        #[cfg(feature = "interop")]
+        managed_size,
+        blittable,
+        fields,
+        #[cfg(feature = "interop")]
+        agg: Aggregate { size, fields: leaves },
+    })
 }
 
 fn field_info(rt: &mut Runtime, ft: TypeId, ma: Option<&MarshalAs>, charset: CharSet) -> Result<FieldInfo, String> {
-    let word = |conv| FieldInfo { size: 8, align: 8, conv, same: false, leaves: vec![(0, 8, FieldClass::Int)] };
+    let word = |conv| FieldInfo {
+        size: 8,
+        align: 8,
+        conv,
+        same: false,
+        #[cfg(feature = "interop")]
+        leaves: vec![(0, 8, FieldClass::Int)],
+    };
     if let Some(p) = rt.ts.prim_of_type(ft) {
         let (size, conv) = match p {
             Prim::Bool => {
@@ -254,16 +289,30 @@ fn field_info(rt: &mut Runtime, ft: TypeId, ma: Option<&MarshalAs>, charset: Cha
             _ => (prim_size(p), Conv::Copy(prim_size(p))),
         };
         let same = matches!(conv, Conv::Copy(n) if n == prim_size(p));
-        return Ok(FieldInfo { size, align: size, conv, same, leaves: vec![(0, size, prim_class(p))] });
+        return Ok(FieldInfo {
+            size,
+            align: size,
+            conv,
+            same,
+            #[cfg(feature = "interop")]
+            leaves: vec![(0, size, prim_class(p))],
+        });
     }
     let td = rt.ts.ty(ft);
     let (kind, tname, element) = (td.kind, td.name.clone(), td.element);
     match kind {
-        TypeKind::Pointer => Ok(FieldInfo { same: true, ..word(Conv::Copy(8)) }),
+        kind if kind.is_pointer() => Ok(FieldInfo { same: true, ..word(Conv::Copy(8)) }),
         TypeKind::Struct => {
             let l = layout_of(rt, ft)?;
             let conv = if l.blittable { Conv::Copy(l.size) } else { Conv::Struct(l.clone()) };
-            Ok(FieldInfo { size: l.size, align: l.align, conv, same: l.blittable, leaves: l.agg.fields.clone() })
+            Ok(FieldInfo {
+                size: l.size,
+                align: l.align,
+                conv,
+                same: l.blittable,
+                #[cfg(feature = "interop")]
+                leaves: l.agg.fields.clone(),
+            })
         }
         TypeKind::Class if &*tname == "System.String" => match ma {
             Some(m) if m.native == ut::BYVALTSTR => {
@@ -271,29 +320,46 @@ fn field_info(rt: &mut Runtime, ft: TypeId, ma: Option<&MarshalAs>, charset: Cha
                 let enc = charset.enc();
                 let unit = enc.unit();
                 let size = chars * unit;
-                Ok(FieldInfo { size, align: unit, conv: Conv::ByValTStr { chars, enc }, same: false, leaves: (0..size.div_ceil(8)).map(|k| (k * 8, (size - k * 8).min(8), FieldClass::Int)).collect() })
+                Ok(FieldInfo {
+                    size,
+                    align: unit,
+                    conv: Conv::ByValTStr { chars, enc },
+                    same: false,
+                    #[cfg(feature = "interop")]
+                    leaves: (0..size.div_ceil(8)).map(|k| (k * 8, (size - k * 8).min(8), FieldClass::Int)).collect(),
+                })
             }
-            _ => Ok(word(Conv::Str(string_enc(ma, charset)))),
+            _ => Ok(word(Conv::Str(string_enc(ma, charset)?))),
         },
         TypeKind::SzArray => {
             let m = ma.filter(|m| m.native == ut::BYVALARRAY).ok_or("arrays in structs need MarshalAs(UnmanagedType.ByValArray)")?;
             let count = m.size_const.ok_or("ByValArray needs SizeConst")?;
             let elem = element.ok_or("array without an element type")?;
-            let (elem_size, align, class) = match rt.ts.prim_of_type(elem) {
+            let primitive = rt.ts.prim_of_type(elem);
+            let (elem_size, align) = match primitive {
                 Some(Prim::Bool | Prim::Char) => return Err("ByValArray of bool or char is not supported".into()),
-                Some(p) => (prim_size(p), prim_size(p), prim_class(p)),
+                Some(p) => (prim_size(p), prim_size(p)),
                 None if rt.ts.ty(elem).kind == TypeKind::Struct => {
                     let l = layout_of(rt, elem)?;
                     if !l.blittable {
                         return Err("ByValArray of a non-blittable struct is not supported".into());
                     }
-                    (l.size, l.align, FieldClass::Int)
+                    (l.size, l.align)
                 }
                 None => return Err("ByValArray of references is not supported".into()),
             };
             let size = elem_size * count;
-            let leaves = (0..count).map(|k| (k * elem_size, elem_size, class)).collect();
-            Ok(FieldInfo { size, align, conv: Conv::ByValArray { elem, elem_size, count }, same: false, leaves })
+            Ok(FieldInfo {
+                size,
+                align,
+                conv: Conv::ByValArray { elem, elem_size, count },
+                same: false,
+                #[cfg(feature = "interop")]
+                leaves: {
+                    let class = primitive.map_or(FieldClass::Int, prim_class);
+                    (0..count).map(|k| (k * elem_size, elem_size, class)).collect()
+                },
+            })
         }
         TypeKind::Delegate => Ok(word(Conv::Delegate(ft))),
         _ => Err(format!("fields of type '{tname}' cannot be marshaled")),
@@ -301,9 +367,59 @@ fn field_info(rt: &mut Runtime, ft: TypeId, ma: Option<&MarshalAs>, charset: Cha
 }
 
 impl NativeLayout {
-    /// Write the native form of the managed value at `m` to `n` (`size` writable bytes). Strings
-    /// the native form points to are allocated with `mem::malloc` and listed in `allocs`.
-    pub(crate) fn to_native(&self, rt: &mut Runtime, m: usize, n: usize, allocs: &mut Vec<usize>) -> R<()> {
+    /// Check before releasing old fields, allocating strings or changing the
+    /// destination. A null delegate is just a zero word in either direction.
+    ///
+    /// # Safety
+    /// `src` must point to a readable instance of this layout on the indicated side.
+    #[cfg(not(feature = "interop"))]
+    pub(crate) unsafe fn has_callback(&self, src: usize, managed: bool) -> bool {
+        if self.blittable {
+            return false;
+        }
+        self.fields.iter().any(|f| {
+            let at = src + (if managed { f.managed } else { f.native }) as usize;
+            // SAFETY: field offsets refer to the supplied instance. A nested
+            // structure occupies its own inline range in that instance.
+            unsafe {
+                match &f.conv {
+                    Conv::Struct(inner) => inner.has_callback(at, managed),
+                    Conv::Delegate(_) if managed => !load(at as *const u8, Store::Ref).is_null(),
+                    Conv::Delegate(_) => mem::read::<u64>(at) != 0,
+                    _ => false,
+                }
+            }
+        })
+    }
+
+    #[cfg(feature = "interop")]
+    /// A native caller owns output strings through the task allocator.
+    /// Delegate thunks still require a separately rooted managed owner.
+    pub(super) fn callback_output(&self) -> bool {
+        self.fields.iter().all(|field| match &field.conv {
+            Conv::Struct(inner) => inner.callback_output(),
+            Conv::Delegate(_) => false,
+            _ => true,
+        })
+    }
+
+    /// Transfer the strings of a complete native value to the caller.
+    /// On failure the guard releases partial allocations. Clear the output
+    /// so a later DestroyStructure cannot free the same pointers again.
+    pub(crate) fn transfer_native(&self, rt: &mut Runtime, m: usize, n: usize) -> R<()> {
+        let mut allocs = mem::TaskBlocks::default();
+        if let Err(e) = self.to_native(rt, m, n, &mut allocs) {
+            // SAFETY: the native layout is writable on both paths.
+            unsafe { mem::fill(n, 0, self.size as usize) };
+            return Err(e);
+        }
+        allocs.transfer();
+        Ok(())
+    }
+
+    /// Write the native form at `n`. Keep all nested strings in the same
+    /// owner, even when a nested layout requires its own field conversions.
+    pub(crate) fn to_native(&self, rt: &mut Runtime, m: usize, n: usize, allocs: &mut mem::TaskBlocks) -> R<()> {
         // SAFETY: the caller passes a managed value of this type at `m` and `size` bytes at `n`.
         unsafe {
             if self.blittable {
@@ -334,14 +450,13 @@ impl NativeLayout {
                     Conv::Str(enc) => {
                         let v = load(src as *const u8, Store::Ref);
                         if let Some(units) = strings::chars(&v) {
-                            let p = strings::alloc_c_string(&units, *enc);
-                            allocs.push(p);
+                            let p = strings::alloc_c_string(rt, allocs, &units, *enc)?;
                             mem::write::<usize>(dst, p);
                         }
                     }
                     Conv::Delegate(_) => {
                         let v = load(src as *const u8, Store::Ref);
-                        let p = if v.is_null() { 0 } else { super::callback::delegate_pointer(rt, &v)? };
+                        let p = if v.is_null() { 0 } else { super::delegate_pointer(rt, &v)? };
                         mem::write::<u64>(dst, p);
                     }
                 }
@@ -384,7 +499,7 @@ impl NativeLayout {
                     }
                     Conv::Delegate(ty) => {
                         let p = mem::read::<u64>(src);
-                        let d = if p == 0 { Value::Null } else { super::callback::delegate_for_pointer(rt, p, *ty)? };
+                        let d = if p == 0 { Value::Null } else { super::delegate_for_pointer(rt, p, *ty)? };
                         store(dst as *mut u8, Store::Ref, &d);
                     }
                 }
@@ -400,7 +515,7 @@ impl NativeLayout {
             match &f.conv {
                 // SAFETY: the field holds a pointer `to_native` allocated, or 0.
                 Conv::Str(_) => unsafe {
-                    mem::free(mem::read::<usize>(at));
+                    mem::task::free(mem::read::<usize>(at));
                     mem::write::<usize>(at, 0);
                 },
                 Conv::Struct(l) => l.destroy(at),

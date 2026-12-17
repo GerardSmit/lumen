@@ -30,7 +30,7 @@ pub(crate) fn unit_of_byte_scan(s: &str, byte: usize) -> usize {
     index::unit_of_byte_scan::<Utf16>(s, byte)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     /// String methods on non-ASCII strings (short ones walked, long ones indexed) against naive
     /// implementations over the code-unit array the string was built from.

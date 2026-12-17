@@ -13,9 +13,32 @@ use super::method_table::flags;
 use super::{CallTarget, MethodId, TypeId, TypeKind, TypeSystem};
 use crate::generics::GenericArgs;
 use crate::metadata::assembly::Result;
+use crate::metadata::SigType;
 use cildec::{TableId, Token};
+use std::collections::HashMap;
 
 const NEW_SLOT: u16 = 0x0100;
+
+/// Arguments of a base/interface as written in the receiver's declaration.
+/// For example, Base<U,T> on C<T,U> binds !0 to !1 and !1 to !0 even
+/// when C is constructed with two identical concrete arguments.
+type Bindings = HashMap<TypeId, Vec<String>>;
+
+/// A valid interface map can still have no callable implementation or
+/// several competing defaults. Preserve that distinction for managed calls
+/// while metadata-only clients continue to receive a diagnostic string.
+pub(crate) struct DispatchError {
+    pub(crate) exception: Option<&'static str>,
+    pub(crate) message: String,
+}
+
+impl From<String> for DispatchError {
+    fn from(message: String) -> Self {
+        Self { exception: None, message }
+    }
+}
+
+type DispatchResult<T> = std::result::Result<T, DispatchError>;
 
 impl TypeSystem {
     /// Build the vtable, interface list and interface map of `t` (and what they need).
@@ -39,6 +62,15 @@ impl TypeSystem {
         let is_iface = self.ty(t).kind == TypeKind::Interface;
         let def = self.ty(t).def;
 
+        let mut bindings = Bindings::new();
+        if self.ty(t).generic_def.is_some() {
+            bindings.insert(t, Vec::new());
+        }
+        let mut current = t;
+        while let (Some(parent), Some(extends)) = (self.ty(current).base.get(), self.ty(current).extends) {
+            self.bind_parent(&mut bindings, current, parent, extends);
+            current = parent;
+        }
         let mut declared: Vec<TypeId> = Vec::new();
         if let Some(d) = def {
             let asm = self.universe.get(d.asm).clone();
@@ -47,6 +79,7 @@ impl TypeSystem {
                 if let Ok(i) = self.resolve_type_token(d.asm, tok, &targs) {
                     self.ensure_dispatch(i)?;
                     if !declared.contains(&i) {
+                        self.bind_parent(&mut bindings, t, i, tok);
                         declared.push(i);
                     }
                 }
@@ -71,6 +104,27 @@ impl TypeSystem {
 
         let methods = self.ty(t).methods.clone();
         let mut vtable: Vec<MethodId> = base.map(|b| self.ty(b).vtable.clone()).unwrap_or_default();
+        // An override names a declaration on the nearest base that introduced
+        // or overrode it. Searching the vtable's *bodies* instead would choose
+        // a hidden ancestor after newslot, or lose a declaration replaced by
+        // a differently named MethodImpl. Build this index once for types
+        // that actually override virtuals, including very large vtables.
+        let mut inherited: HashMap<&'static str, Vec<MethodId>> = HashMap::new();
+        if !is_iface && methods.iter().any(|&m| {
+            let d = self.method(m);
+            d.is_virtual() && !d.is_static() && d.flags & NEW_SLOT == 0
+        }) {
+            let mut cur = base;
+            while let Some(c) = cur {
+                for &m in &self.ty(c).methods {
+                    let d = self.method(m);
+                    if d.is_virtual() && !d.is_static() && d.flags & 7 > 1 {
+                        inherited.entry(d.name).or_default().push(m);
+                    }
+                }
+                cur = self.ty(c).base.get();
+            }
+        }
         let mut iface_slots = 0u32;
         for &m in &methods {
             let md = self.method(m);
@@ -82,7 +136,17 @@ impl TypeSystem {
                 iface_slots += 1;
                 continue;
             }
-            let slot = if md.flags & NEW_SLOT == 0 { self.find_inherited_slot(t, &vtable, m) } else { None };
+            let slot = if md.flags & NEW_SLOT == 0 {
+                inherited.get(md.name).and_then(|methods| {
+                    methods.iter().find_map(|&candidate| {
+                        let d = self.method(candidate);
+                        let slot = d.vslot.get()?;
+                        self.inherited_match(m, candidate, &bindings).then_some(slot)
+                    })
+                })
+            } else {
+                None
+            };
             match slot {
                 Some(s) => {
                     vtable[s as usize] = m;
@@ -121,7 +185,7 @@ impl TypeSystem {
                 let inherited = base.and_then(|b| self.ty(b).interface_map.iter().find(|(x, _)| *x == i).map(|(_, v)| v.clone()));
                 let entry = match inherited {
                     Some(v) if !declared.contains(&i) => v,
-                    _ => self.map_interface(t, i, &all, &explicit, inherited.as_deref())?,
+                    _ => self.map_interface(t, i, &explicit, inherited.as_deref(), &bindings),
                 };
                 map.push((i, entry));
             }
@@ -144,9 +208,35 @@ impl TypeSystem {
         Ok(())
     }
 
-    /// The (body, declaration) of a MethodImpl row of 	 (an instantiation applies its type
+    fn bind_parent(&self, bindings: &mut Bindings, child: TypeId, parent: TypeId, token: Token) {
+        if token.table() != Some(TableId::TypeSpec) || self.ty(parent).generic_def.is_none() {
+            return;
+        }
+        let Some(def) = self.ty(child).def else { return };
+        let Ok(SigType::GenericInst { args, .. }) = self.universe.get(def.asm).type_spec_sig(token.rid()) else { return };
+        let vars = bindings.get(&child).map(Vec::as_slice).unwrap_or_default();
+        let names = args.iter().map(|arg| self.canon_in(def.asm, arg, vars)).collect();
+        bindings.insert(parent, names);
+    }
+
+    fn inherited_match(&self, a: MethodId, b: MethodId, bindings: &Bindings) -> bool {
+        let (left, right) = (self.method(a), self.method(b));
+        let av = bindings.get(&left.owner);
+        let bv = bindings.get(&right.owner);
+        // A synthesized interface (e.g. on an array) can lack an inheritance
+        // TypeSpec. Its closed signatures are the only available context.
+        if (left.inst.is_some() && av.is_none()) || (right.inst.is_some() && bv.is_none()) {
+            return self.sigs_match(left.asm, left.sig(), right.asm, right.sig());
+        }
+        self.sigs_match_in(
+            left.asm, self.method(self.il_method(a)).sig(), av.map(Vec::as_slice).unwrap_or_default(),
+            right.asm, self.method(self.il_method(b)).sig(), bv.map(Vec::as_slice).unwrap_or_default(),
+        )
+    }
+
+    /// The (body, declaration) of a MethodImpl row of `t` (an instantiation applies its type
     /// arguments, and a body on its own definition becomes the instantiation's method).
-    fn impl_pair(&mut self, t: TypeId, asm: crate::metadata::AsmId, body: Token, decl: Token) -> Option<(MethodId, MethodId)> {
+    pub(crate) fn impl_pair(&mut self, t: TypeId, asm: crate::metadata::AsmId, body: Token, decl: Token) -> Option<(MethodId, MethodId)> {
         let args = GenericArgs { class: self.ty(t).generic_args.clone(), method: Vec::new() };
         let (Ok(CallTarget::Method(b)), Ok(CallTarget::Method(d))) = (self.resolve_callee_in(asm, body, &args), self.resolve_callee_in(asm, decl, &args)) else {
             return None;
@@ -154,7 +244,7 @@ impl TypeSystem {
         Some((self.instance_method(t, b), self.instance_method(t, d)))
     }
 
-    /// m, a method of the generic definition of instantiation 	, as the instantiation's own method.
+    /// `m`, a method of the generic definition of `t`, as the instantiation's own method.
     fn instance_method(&self, t: TypeId, m: MethodId) -> MethodId {
         let Some(def) = self.ty(t).generic_def else { return m };
         if self.method(m).owner != def {
@@ -163,22 +253,10 @@ impl TypeSystem {
         self.ty(def).methods.iter().position(|&x| x == m).map_or(m, |i| self.ty(t).methods[i])
     }
 
-    /// The vtable slot an override of `m` in `t` takes: the inherited virtual with the same name
-    /// and signature.
-    fn find_inherited_slot(&self, t: TypeId, vtable: &[MethodId], m: MethodId) -> Option<u32> {
-        let md = self.method(m);
-        let _ = t;
-        vtable.iter().position(|&e| {
-            let ed = self.method(e);
-            *ed.name == *md.name && self.sigs_match(md.asm, md.sig(), ed.asm, ed.sig())
-        })
-        .map(|s| s as u32)
-    }
-
     /// The methods of `t` that implement the virtual methods of interface `i`, in order.
     /// `base_map` is the base class's mapping of `i` when `t` re-declares an interface its base
     /// already implements: the base's explicit implementations still apply.
-    fn map_interface(&mut self, t: TypeId, i: TypeId, all: &[TypeId], explicit: &[(MethodId, MethodId)], base_map: Option<&[MethodId]>) -> Result<Vec<MethodId>> {
+    fn map_interface(&mut self, t: TypeId, i: TypeId, explicit: &[(MethodId, MethodId)], base_map: Option<&[MethodId]>, bindings: &Bindings) -> Vec<MethodId> {
         let imethods: Vec<MethodId> = self.ty(i).methods.iter().copied().filter(|&m| self.method(m).vslot.get().is_some()).collect();
         let mut out = Vec::with_capacity(imethods.len());
         for (k, im) in imethods.into_iter().enumerate() {
@@ -187,21 +265,22 @@ impl TypeSystem {
                 .find(|(d, _)| *d == im)
                 .map(|(_, b)| *b)
                 .or_else(|| if self.ty(t).kind == TypeKind::SzArray && self.ty(i).generic_args.len() == 1 { self.array_helper_impl(t, im) } else { None })
-                .or_else(|| self.find_class_impl(t, im))
+                .or_else(|| self.find_class_impl(t, im, bindings))
                 .or_else(|| base_map.and_then(|v| v.get(k).copied()).filter(|&m| m != im))
-                .or_else(|| self.find_default_impl(i, im, all))
+                // Leave a default body unresolved until the actual receiver
+                // is known. A derived class can add a more specific interface.
                 .unwrap_or(im);
-            if target == im && self.method(im).is_abstract() && std::env::var_os("LUMEN_CIL_DEBUG_DISPATCH").is_some() {
-                self.debug_unmapped(t, im);
-            }
             out.push(target);
         }
-        Ok(out)
+        out
     }
 
     /// The generic collection interfaces a single-dimensional array of `T` implements.
     fn array_interfaces(&mut self, t: TypeId) -> Vec<TypeId> {
         let Some(elem) = self.ty(t).element else { return Vec::new() };
+        if self.ty(elem).kind.is_address() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for name in ["IList`1", "ICollection`1", "IEnumerable`1", "IReadOnlyList`1", "IReadOnlyCollection`1"] {
             let inst = self.type_named("System.Collections.Generic", name).and_then(|def| self.instantiate_type(def, &[elem]).ok());
@@ -210,10 +289,29 @@ impl TypeSystem {
         out
     }
 
-    /// The `System.Array.SZArrayHelper` method, instantiated over the element type, that runs the
-    /// interface method `im` on a single-dimensional array of `t`.
+    /// An SZ array also implements the collection interfaces for compatible
+    /// element types. This is a property of arrays, even for an invariant
+    /// interface such as IList<T>. Generic classes still obey normal variance.
+    fn interface_compatible(&mut self, object: TypeId, implemented: TypeId, requested: TypeId) -> bool {
+        if implemented == requested {
+            return true;
+        }
+        let from = self.ty(implemented);
+        let to = self.ty(requested);
+        if self.ty(object).kind == TypeKind::SzArray && from.generic_def.is_some() && from.generic_def == to.generic_def {
+            if let ([src], [dst]) = (from.generic_args.as_slice(), to.generic_args.as_slice()) {
+                let (src, dst) = (*src, *dst);
+                return self.parameter_assignable(src, dst);
+            }
+        }
+        self.variant_compatible(implemented, requested)
+    }
+
+    /// Instantiate the helper using the requested interface's argument.
+    /// For example, an enumerator requested via IEnumerable<object> on a
+    /// string[] needs to implement IEnumerator<object>.
     fn array_helper_impl(&mut self, t: TypeId, im: MethodId) -> Option<MethodId> {
-        let elem = self.ty(t).element?;
+        let elem = self.ty(self.method(im).owner).generic_args.first().copied().or(self.ty(t).element)?;
         let helper = match self.type_named("System", "SZArrayHelper") {
             Some(h) => h,
             None => {
@@ -249,13 +347,14 @@ impl TypeSystem {
     }
 
     /// A public virtual method of `t` or a base class that implements interface method `im`.
-    fn find_class_impl(&self, t: TypeId, im: MethodId) -> Option<MethodId> {
+    fn find_class_impl(&self, t: TypeId, im: MethodId, bindings: &Bindings) -> Option<MethodId> {
         let imd = self.method(im);
         let mut cur = Some(t);
         while let Some(c) = cur {
             for &m in &self.ty(c).methods {
                 let md = self.method(m);
-                if md.is_virtual() && !md.is_static() && *md.name == *imd.name && self.sigs_match(imd.asm, imd.sig(), md.asm, md.sig()) {
+                if md.is_virtual() && !md.is_static() && md.flags & 7 == 6
+                    && md.name == imd.name && self.inherited_match(m, im, bindings) {
                     return Some(m);
                 }
             }
@@ -264,24 +363,39 @@ impl TypeSystem {
         None
     }
 
-    /// The most specific default implementation of `im` among the interfaces `all`: `im`'s own
-    /// body, or a `MethodImpl` of a sub-interface that overrides it.
-    fn find_default_impl(&mut self, i: TypeId, im: MethodId, all: &[TypeId]) -> Option<MethodId> {
-        let mut best: Option<(TypeId, MethodId)> = if self.method(im).is_abstract() { None } else { Some((i, im)) };
-        for &j in all {
-            if j == i || !self.is_assignable(j, i) {
+    /// Look up the most specific interface body, including re-abstractions.
+    /// Two independent overrides are ambiguous unless a more derived
+    /// interface overrides both. Interface enumeration order must not decide.
+    pub(crate) fn interface_default(&mut self, receiver: TypeId, im: MethodId) -> DispatchResult<Option<MethodId>> {
+        let owner = self.method(im).owner;
+        let mut all = self.ty(receiver).obj.all_interfaces.borrow().clone();
+        if self.ty(receiver).kind == TypeKind::Interface {
+            all.push(receiver);
+        }
+        let mut best = vec![(owner, im)];
+        for j in all {
+            if j == owner || !self.ty(j).obj.all_interfaces.borrow().contains(&owner) {
                 continue;
             }
             let Some(def) = self.ty(j).def else { continue };
             let asm = self.universe.get(def.asm).clone();
             for &(body, decl) in asm.method_impls(def.rid) {
                 let Some((b, d)) = self.impl_pair(j, def.asm, body, decl) else { continue };
-                if d == im && best.is_none_or(|(bt, _)| self.is_assignable(j, bt)) {
-                    best = Some((j, b));
+                if d != im || best.iter().any(|&(k, _)| self.ty(k).obj.all_interfaces.borrow().contains(&j)) {
+                    continue;
                 }
+                best.retain(|&(k, _)| !self.ty(j).obj.all_interfaces.borrow().contains(&k));
+                best.push((j, b));
+                break;
             }
         }
-        best.map(|(_, m)| m)
+        let [(_, body)] = best.as_slice() else {
+            return Err(DispatchError {
+                exception: Some("System.Runtime.AmbiguousImplementationException"),
+                message: format!("ambiguous implementation of {} on {}", self.method_name(im), self.ty(receiver).name),
+            });
+        };
+        Ok((!self.method(*body).is_abstract()).then_some(*body))
     }
 
     /// The method that runs when virtual method `decl` is called on an object of type `obj`.
@@ -297,6 +411,10 @@ impl TypeSystem {
     }
 
     pub(crate) fn resolve_virtual(&mut self, obj: TypeId, decl: MethodId) -> Result<(MethodId, bool)> {
+        self.checked_virtual(obj, decl).map_err(|failure| failure.message)
+    }
+
+    pub(crate) fn checked_virtual(&mut self, obj: TypeId, decl: MethodId) -> DispatchResult<(MethodId, bool)> {
         if let Some(hit) = self.cached_virtual(obj, decl) {
             return Ok(hit);
         }
@@ -306,8 +424,22 @@ impl TypeSystem {
         Ok((target, unbox))
     }
 
-    fn lookup_virtual(&mut self, obj: TypeId, decl: MethodId) -> Result<MethodId> {
+    fn lookup_virtual(&mut self, obj: TypeId, decl: MethodId) -> DispatchResult<MethodId> {
+        // MethodSpecs are allocated independently of the vtable, sometimes
+        // before any dispatch tables exist. Resolve the slot on the open
+        // method of the exact declaring type first. Apply method arguments
+        // to the selected body, keeping its own declaring type arguments.
+        if let Some(inst) = self.method_inst(decl).filter(|mi| !mi.args.method.is_empty()) {
+            let form = self.method_on_type(self.method(decl).owner, inst.def)
+                .ok_or_else(|| format!("no virtual declaration for {}", self.method_name(decl)))?;
+            let args = inst.args.clone();
+            let target = self.lookup_virtual(obj, form)?;
+            return self.instantiate_method(target, &args.method).map_err(Into::into);
+        }
         self.ensure_dispatch(obj)?;
+        // A variant-compatible interface may never have been listed by the
+        // concrete type. Its own method slots still have to be assigned.
+        self.ensure_dispatch(self.method(decl).owner)?;
         let (owner, slot, name) = {
             let d = self.method(decl);
             (d.owner, d.vslot.get(), d.name)
@@ -318,25 +450,35 @@ impl TypeSystem {
             let found = self.ty(obj).interface_map.iter().position(|&(i, _)| i == owner).or_else(|| {
                 (0..self.ty(obj).interface_map.len()).find(|&k| {
                     let i = self.ty(obj).interface_map[k].0;
-                    self.variant_compatible(i, owner)
+                    self.interface_compatible(obj, i, owner)
                 })
             });
             let td = self.ty(obj);
-            let Some((_, v)) = found.map(|k| &td.interface_map[k]) else {
-                return Err(format!("{} does not implement {}", td.name, self.ty(owner).name));
+            let Some((implemented, v)) = found.map(|k| &td.interface_map[k]) else {
+                return Err(format!("{} does not implement {}", td.name, self.ty(owner).name).into());
             };
-            let mut m = v[slot];
-            if self.ty(self.method(m).owner).kind != TypeKind::Interface {
-                if let Some(&o) = self.method(m).vslot.get().and_then(|s| self.ty(obj).vtable.get(s as usize)) {
-                    m = o;
+            if td.kind == TypeKind::SzArray && *implemented != owner {
+                return self.array_helper_impl(obj, decl)
+                    .ok_or_else(|| format!("no array implementation of {}", self.method_name(decl)).into());
+            }
+            let m = *v.get(slot).ok_or_else(|| format!("{} has no interface slot {slot}", td.name))?;
+            let target = if self.ty(self.method(m).owner).kind == TypeKind::Interface {
+                self.interface_default(obj, m)?
+            } else {
+                let body = self.method(m).vslot.get().and_then(|s| self.ty(obj).vtable.get(s as usize)).copied().unwrap_or(m);
+                (!self.method(body).is_abstract()).then_some(body)
+            };
+            return target.ok_or_else(|| {
+                if std::env::var_os("LUMEN_CIL_DEBUG_DISPATCH").is_some() {
+                    self.debug_unmapped(obj, m);
                 }
-            }
-            if self.method(m).is_abstract() {
-                return Err(format!("no implementation of {} in {}", self.method_name(decl), self.ty(obj).name));
-            }
-            return Ok(m);
+                DispatchError {
+                    exception: Some("System.EntryPointNotFoundException"),
+                    message: format!("no implementation of {} in {}", self.method_name(decl), self.ty(obj).name),
+                }
+            });
         }
-        self.ty(obj).vtable.get(slot).copied().ok_or_else(|| format!("{} has no vtable slot {slot}", self.ty(obj).name))
+        self.ty(obj).vtable.get(slot).copied().ok_or_else(|| format!("{} has no vtable slot {slot}", self.ty(obj).name).into())
     }
 
     // ---- casting ------------------------------------------------------------------------------
@@ -354,12 +496,26 @@ impl TypeSystem {
         r
     }
 
+    /// Reflection accepts a value of T for a Nullable<T> parameter. Keep
+    /// that conversion out of the cast cache and out of element covariance.
+    pub(crate) fn type_assignable(&mut self, sub: TypeId, sup: TypeId) -> bool {
+        (self.is_nullable(sup) && self.ty(sup).generic_args.as_slice() == [sub])
+            || self.is_assignable(sub, sup)
+    }
+
     fn assignable_uncached(&mut self, sub: TypeId, sup: TypeId) -> bool {
         let (sub_kind, sup_kind) = (self.ty(sub).kind, self.ty(sup).kind);
+        if matches!(sub_kind, TypeKind::GenericParam { .. }) {
+            return self.variable_assignable(sub, sup).unwrap_or(false);
+        }
         if matches!(sup_kind, TypeKind::Class) && &*self.ty(sup).name == "System.Object" {
-            return !matches!(sub_kind, TypeKind::Pointer | TypeKind::ByRef);
+            return !sub_kind.is_address();
         }
         match sup_kind {
+            TypeKind::Pointer | TypeKind::ByRef if sub_kind == sup_kind => {
+                let (Some(se), Some(de)) = (self.ty(sub).element, self.ty(sup).element) else { return false };
+                self.parameter_assignable(se, de)
+            }
             TypeKind::Interface => {
                 if self.ensure_dispatch(sub).is_err() {
                     return false;
@@ -368,11 +524,12 @@ impl TypeSystem {
                     return true;
                 }
                 let all = self.ty(sub).obj.all_interfaces.borrow().clone();
-                all.iter().any(|&i| i == sup || self.variant_compatible(i, sup))
+                all.iter().any(|&i| self.interface_compatible(sub, i, sup))
             }
             TypeKind::SzArray | TypeKind::Array { .. } => {
                 let same_shape = match (sub_kind, sup_kind) {
                     (TypeKind::SzArray, TypeKind::SzArray) => true,
+                    (TypeKind::SzArray, TypeKind::Array { rank: 1 }) => true,
                     (TypeKind::Array { rank: a }, TypeKind::Array { rank: b }) => a == b,
                     _ => false,
                 };
@@ -380,7 +537,7 @@ impl TypeSystem {
                     return false;
                 }
                 let (Some(se), Some(de)) = (self.ty(sub).element, self.ty(sup).element) else { return false };
-                self.array_element_assignable(se, de)
+                self.parameter_assignable(se, de)
             }
             _ => {
                 if sub == sup || self.variant_compatible(sub, sup) {
@@ -398,19 +555,31 @@ impl TypeSystem {
         }
     }
 
-    fn array_element_assignable(&mut self, se: TypeId, de: TypeId) -> bool {
+    fn parameter_assignable(&mut self, se: TypeId, de: TypeId) -> bool {
         if se == de {
             return true;
         }
-        let (sv, dv) = (self.is_value_type(se), self.is_value_type(de));
-        if !sv && !dv {
+        // The same element rule applies to arrays, byrefs and pointers.
+        // Only reference elements are covariant. In particular byte**
+        // and sbyte** have distinct pointer elements even though byte*
+        // and sbyte* accept the same primitive storage.
+        if self.reference_element(se) {
             return self.is_assignable(se, de);
         }
-        if sv && dv {
+        if self.is_value_type(se) && self.is_value_type(de) {
             if let (Some(a), Some(b)) = (self.prim_of_type(se), self.prim_of_type(de)) {
-                let (sa, sb) = (super::Store::of_prim(a), super::Store::of_prim(b));
-                let integral = |s: super::Store| matches!(s, super::Store::I1 | super::Store::U1 | super::Store::I2 | super::Store::U2 | super::Store::I4 | super::Store::I8);
-                return sa == sb || (integral(sa) && integral(sb) && sa.size() == sb.size());
+                // Normalize only signed/unsigned pairs. Storage width alone
+                // would also mix bool with byte, and char with ushort.
+                use super::Prim;
+                let signed = |p| match p {
+                    Prim::U1 => Prim::I1,
+                    Prim::U2 => Prim::I2,
+                    Prim::U4 => Prim::I4,
+                    Prim::U8 => Prim::I8,
+                    Prim::UIntPtr => Prim::IntPtr,
+                    other => other,
+                };
+                return signed(a) == signed(b);
             }
         }
         false

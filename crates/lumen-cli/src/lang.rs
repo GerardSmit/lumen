@@ -1,8 +1,6 @@
 //! Which language a command line runs: `--lang`, else the script's extension, else its shebang
-//! line, else JavaScript. The command line handed on has `--lang` removed and, for Python and
+//! line, else the first enabled language. The command line handed on has `--lang` removed and, for Python and
 //! Luau, the language-neutral spellings (`-e`, `run`, `repl`) mapped to that language's own.
-
-use crate::options;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -36,6 +34,16 @@ impl Lang {
             "cs" | "cil" | "csharp" | "dotnet" => Lang::Cil,
             _ => return None,
         })
+    }
+
+    /// Detection includes unavailable languages so an input is never silently
+    /// reinterpreted as the default frontend. Reject it before loading a backend.
+    pub(crate) fn require_enabled(self) -> Result<(), String> {
+        if LANGUAGES.iter().any(|&(built, _)| built == self) {
+            Ok(())
+        } else {
+            Err(format!("built without {} support", self.name()))
+        }
     }
 
     pub(crate) fn from_extension(path: &str) -> Option<Lang> {
@@ -79,9 +87,8 @@ impl Lang {
         let base = prog.rsplit(['/', '\\']).next()?;
         let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
         Some(match base {
-            "node" | "nodejs" | "deno" | "bun" | "tsx" | "ts-node" | "lumen" | "lumen-cli" => {
-                Lang::Js
-            }
+            "node" | "nodejs" | "deno" | "bun" | "tsx" | "ts-node" => Lang::Js,
+            "lumen" | "lumen-cli" => return default_lang(),
             "python" | "pypy" | "lumen-py" => Lang::Py,
             "lua" | "luau" | "luajit" | "lumen-luau" => Lang::Luau,
             _ => return None,
@@ -98,23 +105,75 @@ impl Lang {
     }
 }
 
-/// The command lines only the JavaScript side has.
-const JS_SUBCOMMANDS: &[&str] = &[
-    "compile",
-    "target",
-    "target-device",
-    "upload",
-    "inventory",
-    "pack-install",
-    "sign-native",
-    "render",
-    "typed",
+/// The order also selects the default for stdin, expressions and files with no
+/// recognizable extension. File detection still recognizes a missing frontend
+/// so, for example, a .js file cannot fall through to a Python interpreter.
+const LANGUAGES: &[(Lang, &str)] = &[
+    #[cfg(feature = "js")]
+    (Lang::Js, "js"),
+    #[cfg(feature = "py")]
+    (Lang::Py, "py"),
+    #[cfg(feature = "luau")]
+    (Lang::Luau, "luau"),
+    #[cfg(feature = "gdscript")]
+    (Lang::Gd, "gd"),
+    #[cfg(feature = "pascal")]
+    (Lang::Pascal, "pascal"),
+    #[cfg(feature = "cil")]
+    (Lang::Cil, "cs"),
+];
+
+fn default_lang() -> Option<Lang> {
+    LANGUAGES.first().map(|&(lang, _)| lang)
+}
+
+type Action = fn(&[String]) -> Result<i32, String>;
+
+struct Command {
+    name: &'static str,
+    requires: &'static str,
+    action: Option<Action>,
+}
+
+// Keep disabled names reserved. An unavailable command must not be interpreted
+// as a script in a different language. Only enabled handlers resolve symbols.
+macro_rules! command {
+    ($name:literal, $enabled:meta, $requires:literal, $run:path) => {
+        Command {
+            name: $name,
+            requires: $requires,
+            #[cfg($enabled)]
+            action: Some(|args| $run(args).map(|()| 0)),
+            #[cfg(not($enabled))]
+            action: None,
+        }
+    };
+}
+
+const COMMANDS: &[Command] = &[
+    command!("compile", any(feature = "aot", feature = "llvm"), "aot or llvm", crate::aot::compile),
+    command!("target", all(feature = "aot", feature = "js"), "aot and js", crate::aot::write_target),
+    command!("target-device", feature = "transport", "transport", crate::aot_transport::target_device),
+    command!("upload", feature = "transport", "transport", crate::aot_transport::upload),
+    command!("inventory", feature = "transport", "transport", crate::aot_transport::inventory),
+    command!("pack-install", all(feature = "aot", feature = "js"), "aot and js", crate::aot::pack_install),
+    command!("sign-native", feature = "signing", "signing", crate::aot::sign_native),
+    command!("render", feature = "render", "render", crate::render::run),
+    Command {
+        name: "typed",
+        requires: "js",
+        #[cfg(feature = "js")]
+        action: Some(|args| Ok(crate::typed::main(args.to_vec()))),
+        #[cfg(not(feature = "js"))]
+        action: None,
+    },
 ];
 
 /// What to run.
 pub enum Selection {
     Run { lang: Lang, args: Vec<String> },
-    Help(Lang),
+    Command { run: Action, args: Vec<String> },
+    Help(Option<Lang>),
     Version,
 }
 
@@ -168,21 +227,23 @@ fn scan(input: &[String], mut lang: Option<Lang>) -> Result<Scan, String> {
             s.args.extend(input[i..].iter().cloned());
             break;
         }
+        let current = lang.or_else(default_lang);
         match a {
             "-h" | "--help" => s.help = true,
             "--version" => s.version = true,
-            "-v" if lang.unwrap_or(Lang::Js) == Lang::Js => s.version = true,
-            "-V" if lang == Some(Lang::Py) => s.version = true,
+            "-v" if current != Some(Lang::Py) => s.version = true,
+            "-V" if current == Some(Lang::Py) => s.version = true,
             "-m" => s.module = true,
             _ => {}
         }
         s.args.push(a.to_string());
         let next = input.get(i + 1).map(String::as_str);
-        let py_value = matches!(a, "-m" | "-X" | "-W") || (a == "-c" && lang == Some(Lang::Py));
-        let value = match lang {
-            Some(Lang::Luau) => a == "-e" || a == "--eval",
-            Some(Lang::Py) => py_value || a == "-e" || a == "--eval",
-            _ => py_value || options::takes_value(a, next),
+        let value = match a {
+            "-e" | "--eval" | "-m" | "-X" | "-W" | "--framework" | "--godot-test" => true,
+            "-c" if current == Some(Lang::Py) => true,
+            #[cfg(feature = "js")]
+            _ if current == Some(Lang::Js) => crate::options::takes_value(a, next),
+            _ => false,
         };
         if value {
             if let Some(n) = next {
@@ -193,8 +254,8 @@ fn scan(input: &[String], mut lang: Option<Lang>) -> Result<Scan, String> {
         i += 1;
         // Python's `-m`/`-c`/`-e` and Luau's `-e` end the options: the rest is the program's argv.
         let ends_options = a == "-m"
-            || (lang == Some(Lang::Py) && matches!(a, "-c" | "-e" | "--eval"))
-            || (lang == Some(Lang::Luau) && matches!(a, "-e" | "--eval"));
+            || (current == Some(Lang::Py) && matches!(a, "-c" | "-e" | "--eval"))
+            || (current == Some(Lang::Luau) && matches!(a, "-e" | "--eval"));
         if ends_options {
             s.args.extend(input[i.min(input.len())..].iter().cloned());
             break;
@@ -210,34 +271,39 @@ pub fn select(args: &[String]) -> Result<Selection, String> {
     let mut repl = false;
     if s.positional == Some(0) {
         let sub = s.args[0].as_str();
-        if JS_SUBCOMMANDS.contains(&sub) {
-            if let Some(l) = s.lang.filter(|&l| l != Lang::Js) {
-                return Err(format!(
-                    "'{sub}' is a JavaScript-only command; it does not apply to {}",
-                    l.name()
-                ));
+        if let Some(command) = COMMANDS.iter().find(|c| c.name == sub) {
+            let run = command.action.ok_or_else(|| {
+                format!("'{sub}' requires the {} feature", command.requires)
+            })?;
+            if s.lang.is_some_and(|lang| lang != Lang::Js) {
+                return Err(format!("--lang selects a program to run. Use '{sub}' directly."));
             }
-            return Ok(Selection::Run {
-                lang: Lang::Js,
-                args: s.args,
-            });
+            return Ok(Selection::Command { run, args: s.args.split_off(1) });
         }
-        if matches!(sub, "run" | "repl") && s.lang != Some(Lang::Js) {
-            let rest = scan(&s.args[1..], s.lang)?;
-            let resolved = rest.lang.or_else(|| script_lang(&rest)).unwrap_or(Lang::Js);
-            if resolved != Lang::Js {
-                repl = sub == "repl";
-                s = rest;
+        if matches!(sub, "run" | "repl") {
+            repl = sub == "repl";
+            let mut rest = scan(&s.args[1..], s.lang)?;
+            let resolved = rest.lang.or_else(|| script_lang(&rest)).or_else(default_lang);
+            if resolved == Some(Lang::Js) {
+                // The JS driver handles run/repl. Its option parser expects
+                // the shared --lang option to have been removed.
+                rest.lang = resolved;
+                rest.args.insert(0, sub.to_owned());
             }
+            s = rest;
         }
     }
-    let lang = s.lang.or_else(|| script_lang(&s)).unwrap_or(Lang::Js);
+    let lang = s.lang.or_else(|| script_lang(&s)).or_else(default_lang);
     if s.help {
+        if let Some(l) = lang {
+            l.require_enabled()?;
+        }
         return Ok(Selection::Help(lang));
     }
     if s.version {
         return Ok(Selection::Version);
     }
+    let lang = lang.ok_or("no language selected at build time (enable a frontend feature)")?;
     let mut args = s.args;
     let end = s.positional.unwrap_or(args.len()).min(args.len());
     match lang {
@@ -271,70 +337,73 @@ fn script_lang(s: &Scan) -> Option<Lang> {
     Lang::of_script(script)
 }
 
-/// The languages this build runs.
-pub fn compiled_in() -> Vec<&'static str> {
-    let mut v = vec!["js"];
-    if cfg!(feature = "py") {
-        v.push("py");
-    }
-    if cfg!(feature = "luau") {
-        v.push("luau");
-    }
-    if cfg!(feature = "gdscript") {
-        v.push("gd");
-    }
-    if cfg!(feature = "pascal") {
-        v.push("pascal");
-    }
-    if cfg!(feature = "cil") {
-        v.push("cs");
-    }
-    v
+fn compiled_in() -> Vec<&'static str> {
+    LANGUAGES.iter().map(|&(_, name)| name).collect()
 }
 
 pub fn version_text(version: &str) -> String {
     format!("lumen {version}\nlanguages: {}", compiled_in().join(", "))
 }
 
-pub fn help_text(lang: Lang) -> String {
-    let mut s = format!(
-        "usage: lumen-cli [--lang js|py|luau|gd|pascal|cs] [options] [script [args...] | -e code | - [args...]]
+pub fn help_text(lang: Option<Lang>) -> String {
+    use std::fmt::Write;
 
-  lumen-cli script.ext [args...]   run a script; the extension picks the language
-                                   (.js .mjs .cjs .ts .mts .cts .jsx .tsx: js, .py: py,
-                                   .luau .lua: luau, .gd: gd, .pas: pascal, .dll: cs), else its #! line, else js
-  lumen-cli -e code [args...]      evaluate a string (-c too with --lang py)
-  lumen-cli - [args...]            run standard input
-  lumen-cli [repl]                 interactive prompt (stdin a terminal), else run stdin
-  lumen-cli compile FILE --backend llvm [--emit llvm-bc|llvm-ir|obj] [-o OUTPUT]
+    let languages = compiled_in();
+    let mut s = String::new();
+    if let Some(default) = languages.first() {
+        let _ = writeln!(
+            s,
+            "usage: lumen-cli [--lang {}] [options] [script [args...]]",
+            languages.join("|")
+        );
+        let _ = writeln!(s, "  The script extension or #! line selects the language. Default is {default}.");
+    } else {
+        s.push_str("usage: lumen-cli [--help | --version]\n");
+    }
+    s.push_str("  -h, --help                       show this help\n  --version                        show the version and enabled languages\n");
+    let commands = COMMANDS.iter().filter(|c| c.action.is_some()).map(|c| c.name).collect::<Vec<_>>();
+    if !commands.is_empty() {
+        let _ = writeln!(s, "  commands: {}", commands.join(", "));
+    }
+    if cfg!(feature = "aot") {
+        let tiers = if cfg!(feature = "jit") { "bc|mc" } else { "bc" };
+        let _ = writeln!(s, "  lumen-cli compile FILE [--tier {tiers}] [-o OUTPUT]");
+    }
+    if cfg!(feature = "llvm") {
+        s.push_str(
+            "  lumen-cli compile FILE --backend llvm [--emit llvm-bc|llvm-ir|obj] [-o OUTPUT]
   lumen-cli --llvm FILE            compile on first use with LLVM
+  lumen-cli --llvm-stats --llvm FILE   report LLVM entries, exits and numeric calls
   lumen-cli --llvm-bitcode BC FILE use trusted LLVM bitcode with the original input
   lumen-cli --llvm-library LIB FILE use a trusted linked LLVM module without LLVM
-  lumen-cli dap [--lang luau] [--tcp host:port]
-                                   Debug Adapter Protocol server (docs/debugging.md)
-  --lang js|py|luau|gd|pascal|cs   choose the language (aliases: javascript, ts, python, lua,
-                                   gdscript, pas, cil, csharp);
-                                   applies to -e, stdin and the prompt too (default js)
-  -h, --help                       this help;  --version  the version and languages
-
-Shared VM environment
-  LUMEN_OPT_LEVEL=LEVEL            fast, balanced, speed or size
-                                   JIT defaults to balanced, native images to size
-  LUMEN_OPT_STATS=1                report pass timings, IR counts and code size
-  LUMEN_VM_BC_DUMP=1               print folded bytecode and word counts
-
-languages compiled in: {}
 ",
-        compiled_in().join(", ")
-    );
-    s.push_str(match lang {
-        Lang::Js => {
-            "
-JavaScript (Node-compatible options, e.g. -p code, -r module, --input-type=module,
-  --tier=interp|bytecode, --max-old-space-size=MB, --timeout=MS):
-  lumen-cli target | upload | ... | typed | render   JavaScript-only commands
-"
+        );
+    }
+    if cfg!(all(feature = "dap", any(feature = "py", feature = "luau"))) {
+        s.push_str("  lumen-cli dap [--lang LANG] [--tcp host:port]   Debug Adapter Protocol server\n");
+    }
+    let _ = writeln!(s, "\nlanguages compiled in: {}", languages.join(", "));
+    let Some(lang) = lang else { return s };
+    s.push_str("\nShared VM environment\n");
+    if cfg!(feature = "jit") {
+        s.push_str(
+            "  LUMEN_OPT_LEVEL=LEVEL            fast, balanced, speed or size
+  LUMEN_OPT_STATS=1                report pass timings, IR counts and code size
+",
+        );
+    }
+    s.push_str("  LUMEN_VM_BC_DUMP=1               print folded bytecode and word counts\n");
+    if matches!(lang, Lang::Js | Lang::Py | Lang::Luau) {
+        s.push_str("  lumen-cli -e code [args...]      evaluate a string\n  lumen-cli - [args...]            run standard input\n");
+        if lang != Lang::Js || cfg!(feature = "repl") {
+            s.push_str("  lumen-cli repl                   start an interactive prompt\n");
         }
+    }
+    s.push_str(match lang {
+        Lang::Js => "
+JavaScript and TypeScript (--lang js)
+  -p code, --input-type=module, --tier=interp|bytecode, --max-old-space-size=MB, --timeout=MS
+",
         Lang::Py => {
             "
 Python (--lang py): -c command, -m module [args], -X int_max_str_digits=N,
@@ -361,7 +430,9 @@ Pascal Script (--lang pascal): [--timeout=MS] [--check] script.pas [Procedure [a
         }
         Lang::Cil => {
             "
-C# (--lang cs): runs the entry point of a .NET assembly built by the SDK (app.dll)
+C# (--lang cs)
+  lumen-cli [--framework DIR | --trimmed] [--timeout=MS] app.dll [args...]
+  lumen-cli --lang cs --icalls [FRAMEWORK_DIR]
 "
         }
     });
@@ -400,7 +471,15 @@ mod tests {
             run(&["--lang=python", "-e", "1"]),
             (Lang::Py, vec!["-c".into(), "1".into()])
         );
-        assert_eq!(run(&["-e", "1", "--lang", "py"]).0, Lang::Py);
+        // Python and Luau treat arguments after -e as user arguments.
+        if !matches!(default_lang(), Some(Lang::Py | Lang::Luau)) {
+            assert_eq!(run(&["-e", "1", "--lang", "py"]).0, Lang::Py);
+        }
+        assert_eq!(
+            run(&["run", "--lang", "js", "a.py", "--lang", "gd"]),
+            (Lang::Js, vec!["run".into(), "a.py".into(), "--lang".into(), "gd".into()])
+        );
+        #[cfg(feature = "node")]
         assert_eq!(run(&["-r", "x.py", "a.js"]).0, Lang::Js);
     }
 

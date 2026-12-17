@@ -10,10 +10,12 @@ rust-version.workspace = true
 [lib]
 proc-macro = true
 
+[features]
+jit = ["lumen-js/jit"]
+
 [dependencies]
 lumen-js = { path = "../../lumen-js", default-features = false, features = ["compiler"] }
-lumen-common = { path = "../../lumen-common" }
-# `.ts`/`.mts`/`.cts` sources are type-stripped (offsets kept) before compiling.
+lumen-common = { path = "../../lumen-common", default-features = false, features = ["hosted"] }
 
 [lints]
 workspace = true

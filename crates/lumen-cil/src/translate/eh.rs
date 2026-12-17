@@ -2,12 +2,12 @@
 //!
 //! Every distinct protected range of the method is one *region*: a `PushHandler` at the first
 //! instruction of its `try` block names the region's stub, a single `EH_ENTER` placed after the
-//! method body, and the exception lands in the region's own register. The stub decides which
+//! body or beside a distant branch. The exception lands in the region's own register. The stub decides which
 //! clause runs (see `exceptions.rs`) and continues at its handler. `leave` pops the handlers of
 //! the regions it exits and runs their finally blocks in order: each finally has a continuation
-//! register, `leave` stores the index of the code to resume at, and `endfinally` jumps through the
-//! finally's continuation table (index -1: the finally ran for an exception, unwinding goes on).
-//! Filters are translated into protos of their own that take the method's arguments and locals
+//! register. A normal `leave` saves an I4 continuation index. The unwinder saves an I8
+//! handler and clause instead, so even the first handler (0, 0) keeps unwinding.
+//! Filters are translated into protos of their own that take the method's arguments, locals and pins
 //! (copied from the frame when the filter runs) and the exception.
 
 use cildec::HandlerKind;
@@ -45,6 +45,9 @@ pub(super) struct RegionInfo {
 pub(super) struct Eh {
     pub regions: Vec<RegionInfo>,
     pub conts: Vec<Vec<usize>>,
+    // The final step of a leave can share a target. Preserve whether it
+    // resumes inside an already active try at that exact instruction.
+    landings: HashMap<(usize, usize, Option<usize>), usize>,
     pub pushes: Vec<(Label, usize)>,
     pub cur: usize,
     nregs: usize,
@@ -108,7 +111,7 @@ impl Eh {
                 }
             }
         }
-        Ok(Eh { regions, conts: vec![Vec::new(); nfin], pushes: Vec::new(), cur: 0, nregs: reg - first_reg })
+        Ok(Eh { regions, conts: vec![Vec::new(); nfin], nregs: reg - first_reg, ..Eh::default() })
     }
 
     /// Instruction ranges `[start, end)` of filter code (between the end of the `try` block's
@@ -158,7 +161,17 @@ impl Translator<'_> {
             if self.eh.regions[ri].try_start == i {
                 let reg = self.eh.regions[ri].exc_reg;
                 let l = self.b.jump(Op::PushHandler, reg);
-                self.eh.pushes.push((l, ri));
+                if self.far_branches {
+                    // The unwinder looks up the region by the actual catch
+                    // PC. Keep the stub itself beside PushHandler and skip
+                    // over it on normal entry, without a distant jump.
+                    let skip = self.b.jump(Op::Jump, 0);
+                    self.b.here(l).map_err(|e| e.to_string())?;
+                    self.emit_stub(ri);
+                    self.b.here(skip).map_err(|e| e.to_string())?;
+                } else {
+                    self.eh.pushes.push((l, ri));
+                }
                 self.eh.regions[ri].after_push = self.b.pc();
                 any = true;
             }
@@ -169,8 +182,8 @@ impl Translator<'_> {
         Ok(())
     }
 
-    /// The last region whose PushHandler a branch from rom to 	arget must skip: the ones
-    /// whose 	ry block starts at 	arget and holds rom are already pushed.
+    /// Skip the handlers already active on a branch back to the start of
+    /// a protected range. Return the innermost region shared by both PCs.
     pub(super) fn reentered_region(&self, from: usize, target: usize) -> Option<usize> {
         (0..self.eh.regions.len()).rev().find(|&ri| {
             let r = &self.eh.regions[ri];
@@ -190,7 +203,8 @@ impl Translator<'_> {
             let r = &self.eh.regions[ri];
             r.try_end - r.try_start
         });
-        for ri in exits {
+        let n = exits.len();
+        for (index, ri) in exits.into_iter().enumerate() {
             self.b.abc(Op::PopHandler, 0, 0, 0);
             let fin = self.eh.regions[ri]
                 .clauses
@@ -198,13 +212,25 @@ impl Translator<'_> {
                 .find(|c| matches!(c.kind, CKind::Finally))
                 .map(|c| (c.cont_reg, c.fin_id, c.h_start));
             if let Some((cont_reg, fin_id, h_start)) = fin {
-                let k = self.eh.conts[fin_id].len() as i32;
-                self.load_number(cont_reg, Value::i4(k));
-                let l = self.b.jump(if h_start <= i { Op::JumpBack } else { Op::Jump }, 0);
-                self.jump_to_index(l, h_start)?;
+                let next = self.eh.conts[fin_id].len();
+                // Several returns often lower to the same destination.
+                // Only share the last jump, never the intervening pops
+                // or finally calls. Since the destination lies outside
+                // this try, all leaves agree on its backedge poll.
+                let k = if index + 1 == n && !self.rt.debug.attached() {
+                    let key = (fin_id, target, self.reentered_region(i, target));
+                    *self.eh.landings.entry(key).or_insert(next)
+                } else {
+                    next
+                };
+                self.load_number(cont_reg, Value::i4(k as i32));
+                self.branch_to(h_start, h_start <= i)?;
                 self.last_def = None;
-                let at = self.b.pc();
-                self.eh.conts[fin_id].push(at);
+                if k != next {
+                    self.reachable = false;
+                    return Ok(());
+                }
+                self.eh.conts[fin_id].push(self.b.pc());
             }
         }
         self.jump(i, target)?;
@@ -214,17 +240,41 @@ impl Translator<'_> {
     }
 
     pub(super) fn endfinally(&mut self, i: usize) -> Result<()> {
-        let (exc_reg, cont_reg, fin_id) = self
+        let (exc_reg, cont_reg, fin_id, try_end) = self
             .eh
             .regions
             .iter()
             .flat_map(|r| r.clauses.iter().map(move |c| (r, c)))
             .filter(|(_, c)| matches!(c.kind, CKind::Finally | CKind::Fault) && c.h_start <= i && i < c.h_end)
             .min_by_key(|(_, c)| c.h_end - c.h_start)
-            .map(|(r, c)| (r.exc_reg, c.cont_reg, c.fin_id))
+            .map(|(r, c)| (r.exc_reg, c.cont_reg, c.fin_id, r.try_end))
             .ok_or("endfinally outside a finally or fault block")?;
-        self.b.ext(extops::ENDFINALLY, cont_reg, exc_reg, 0);
+        // Only expose edges after translating every leave. Cap code
+        // growth at two compares plus the zero/nonzero branch. Faults,
+        // early handlers and larger switches retain the complete table.
+        let count = self.eh.conts[fin_id].len();
+        let split = try_end <= i && (1..=4).contains(&count) && !self.far_branches;
+        self.b.ext(extops::ENDFINALLY, cont_reg, exc_reg, if split { count as u8 } else { 0 });
         self.b.aux(fin_id as u32);
+        if split {
+            // The tag guard above handles unwinding first. Normal leave
+            // clears the evaluation stack, so slot zero is free scratch.
+            for k in (2..count).rev() {
+                let key = self.slot(0)?;
+                self.load_number(key, Value::i4(k as i32));
+                let branch = self.b.cmp_jump(Op::JumpIfEq, cont_reg, key, false);
+                self.patch_branch(branch, self.eh.conts[fin_id][k])?;
+            }
+            let first = self.eh.conts[fin_id][0];
+            if let Some(&second) = self.eh.conts[fin_id].get(1) {
+                let nonzero = self.b.jump(Op::JumpIf, cont_reg);
+                self.patch_branch(nonzero, second)?;
+            }
+            // This rejoins a leave immediately after its jump to the
+            // handler. Any loop poll belongs to the leave's own branch.
+            let resume = self.b.jump(Op::Jump, 0);
+            self.patch_branch(resume, first)?;
+        }
         self.last_def = None;
         self.stack.clear();
         self.reachable = false;
@@ -272,20 +322,25 @@ impl Translator<'_> {
         Ok(())
     }
 
-    /// The stubs after the body, the `PushHandler` targets, and the tables the runtime reads.
+    fn emit_stub(&mut self, ri: usize) {
+        self.eh.regions[ri].stub_pc = self.b.pc();
+        self.frame_trim();
+        let reg = self.eh.regions[ri].exc_reg;
+        self.b.ext(extops::EH_ENTER, reg, 0, 0);
+        self.b.aux(ri as u32);
+        self.b.abc(Op::Return, 0, 1, 0);
+    }
+
+    /// Finish the `PushHandler` targets that were not emitted at try entry.
     pub(super) fn emit_stubs(&mut self) -> Result<()> {
         for ri in 0..self.eh.regions.len() {
-            let pc = self.b.pc();
-            self.eh.regions[ri].stub_pc = pc;
-            self.frame_trim();
-            let reg = self.eh.regions[ri].exc_reg;
-            self.b.ext(extops::EH_ENTER, reg, 0, 0);
-            self.b.aux(ri as u32);
-            self.b.abc(Op::Return, 0, 1, 0);
+            if self.eh.regions[ri].stub_pc == 0 {
+                self.emit_stub(ri);
+            }
         }
         for (l, ri) in std::mem::take(&mut self.eh.pushes) {
             let pc = self.eh.regions[ri].stub_pc;
-            self.b.patch(l, pc).map_err(|e| e.to_string())?;
+            self.patch_branch(l, pc)?;
         }
         Ok(())
     }
@@ -308,6 +363,6 @@ impl Translator<'_> {
             }
             regions.push(EhRegion { stub_pc: r.stub_pc, exc_reg: r.exc_reg, stack_reg, clauses });
         }
-        EhTables { regions, conts: std::mem::take(&mut self.eh.conts) }
+        EhTables { regions, conts: std::mem::take(&mut self.eh.conts), ..EhTables::default() }
     }
 }

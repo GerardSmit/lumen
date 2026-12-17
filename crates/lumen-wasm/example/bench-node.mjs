@@ -13,6 +13,9 @@ const args = process.argv.slice(2);
 const mode = args.includes('--traces') ? 'traces' : 'on';
 const pkg = resolve(args.find((a) => !a.startsWith('--')) || join(here, 'pkg-node'));
 const w = createRequire(import.meta.url)(join(pkg, 'lumen_wasm.js'));
+if (!w.setVmJit || !w.jitStats) {
+  throw new Error("The tier comparison needs a lumen-wasm build with the jit feature.");
+}
 if (args.includes('--log') && w.enableVmJitLog) w.enableVmJitLog();
 
 const js = {

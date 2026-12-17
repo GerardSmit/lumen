@@ -542,6 +542,7 @@ fn scan_columns(
     }
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;

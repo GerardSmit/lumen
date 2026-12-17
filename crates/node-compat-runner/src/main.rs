@@ -479,7 +479,7 @@ fn parse_flags(source: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-const NODE_OPTIONS_TABLE: &str = include_str!("../../lumen-cli/src/node_options.txt");
+const NODE_OPTIONS_TABLE: &str = include!("../../lumen-cli/src/all_js_options.rs");
 
 /// The flags (with a separate value operand where the option takes one) lumen-cli will honor.
 fn forwarded_flags(flags: &[String]) -> Vec<String> {

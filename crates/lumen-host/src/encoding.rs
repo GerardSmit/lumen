@@ -292,7 +292,7 @@ pub mod bindings {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     use lumen_js::embed::Value;

@@ -162,11 +162,11 @@ impl Runtime {
         FnPtr::Native(i)
     }
 
-    /// An instance method of a value type: its 	his is a managed pointer, which a delegate over a
+    /// An instance method of a value type: its `this` is a managed pointer, which a delegate over a
     /// boxed receiver takes into the box.
-    fn on_value_type(&self, m: MethodId) -> bool {
+    pub(crate) fn on_value_type(&self, m: MethodId) -> bool {
         let md = self.ts.method(m);
-        !md.is_static() && matches!(self.ts.ty(md.owner).kind, TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_))
+        !md.is_static() && self.ts.is_value_type(md.owner)
     }
 
     pub fn is_delegate_type(&self, t: TypeId) -> bool {
@@ -252,12 +252,20 @@ pub fn new_delegate(rt: &mut Runtime, ty: TypeId, target: Value, ptr: i64) -> R<
         FnPtr::Native(_) => true,
         _ => return Err(rt.exc(RtExc::InvalidProgram("delegate constructor: bad function pointer".into()))),
     };
+    if !is_static && target.is_null() {
+        return Err(rt.exc(RtExc::NullReference));
+    }
+    let open = is_static && target.is_null();
+    bind_delegate(rt, ty, target, p, open)
+}
+
+/// Reflection can bind the receiver as the first invoke parameter. Whether
+/// the call is open follows from its signature, including for a null target.
+pub(crate) fn bind_delegate(rt: &mut Runtime, ty: TypeId, target: Value, p: FnPtr, open: bool) -> R<Value> {
     let (d, l) = raw_delegate(rt, ty)?;
-    if is_static && target.is_null() {
+    if open {
         set_field(&d, l.method_ptr, FnPtr::Shuffle.value());
         set_field(&d, l.method_ptr_aux, p.value());
-    } else if target.is_null() {
-        return Err(rt.exc(RtExc::NullReference));
     } else {
         set_field(&d, l.target, target);
         set_field(&d, l.method_ptr, p.value());
@@ -274,43 +282,15 @@ pub fn func_of(rt: &mut Runtime, p: FnPtr) -> R<Value> {
     }
 }
 
-/// The method `m` resolves to on an object of type `ty` (`ldvirtftn`, and the target of virtual
-/// calls until the vtables exist): a method of the same name and signature, searched from `ty`
-/// up its base chain. Non-virtual methods and interface-less lookups resolve to themselves.
+/// Resolve a virtual method for hosts that need a method id. Returning
+/// the original declaration on failure leaves the choice of error policy
+/// to the host. Managed ldvirtftn instead propagates the resolution error.
 pub fn virtual_target(rt: &mut Runtime, ty: TypeId, m: MethodId) -> MethodId {
-    let md = rt.ts.method(m);
-    if !md.is_virtual() {
-        return m;
+    if rt.ts.method(m).is_virtual() {
+        rt.ts.virtual_target(ty, m).unwrap_or(m)
+    } else {
+        m
     }
-    let (name, asm, sig, owner) = (md.name, md.asm, md.sig().clone(), md.owner);
-    if let Ok(t) = rt.ts.virtual_target(ty, m) {
-        return t;
-    }
-    let md = rt.ts.method(m);
-    if let Some(slot) = md.vslot.get() {
-        if let Some(&t) = rt.ts.ty(ty).vtable.get(slot as usize) {
-            return t;
-        }
-    }
-    let mut cur = Some(ty);
-    while let Some(t) = cur {
-        if t == owner {
-            return m;
-        }
-        for c in rt.ts.ty(t).methods.clone() {
-            let cd = rt.ts.method(c);
-            if cd.is_virtual() && !cd.is_abstract() && cd.name == name && cd.sig().params.len() == sig.params.len() {
-                let (casm, csig) = (cd.asm, cd.sig().clone());
-                if rt.ts.canon(casm, &csig.ret) == rt.ts.canon(asm, &sig.ret)
-                    && csig.params.iter().zip(&sig.params).all(|(x, y)| rt.ts.canon(casm, x) == rt.ts.canon(asm, y))
-                {
-                    return c;
-                }
-            }
-        }
-        cur = rt.ts.base_of(t);
-    }
-    m
 }
 
 /// The delegates of a multicast delegate's invocation list, or the delegate itself.
@@ -533,17 +513,47 @@ pub fn invoke(rt: &mut Runtime, th: &mut VmThread, call: NativeCall, d: Gc<Obj>)
             Ok(CallOther::Return(1))
         }
         Some(FnPtr::Shuffle) => {
-            let Some(p) = FnPtr::decode(aux) else { return Err(rt.delegate_fail("delegate has no method".into())) };
+            let Some(mut p) = FnPtr::decode(aux) else { return Err(rt.delegate_fail("delegate has no method".into())) };
+            if let FnPtr::Method(m) = p {
+                if !rt.ts.method(m).is_static() && rt.ts.method(m).is_virtual() && !rt.on_value_type(m) {
+                    // An open virtual delegate can see a different override
+                    // on every invocation, including a boxed implementation.
+                    let Some(receiver) = th.args(&call).first() else { return rt.null_ref() };
+                    let Some(ty) = rt.type_of_value(receiver) else { return rt.null_ref() };
+                    let (method, unbox) = rt.resolve_virtual_call(ty, m)?;
+                    if unbox {
+                        let Some(o) = crate::objects::obj_of(receiver) else { return rt.null_ref() };
+                        let mut args = th.args(&call).to_vec();
+                        args[0] = Value::Ptr(o.body() as usize);
+                        let f = rt.method_value(method);
+                        // The original argument still roots the receiver.
+                        let result = lumen_vm::bytecode::call1(rt, th, f, &args)?;
+                        th.push(result);
+                        return Ok(CallOther::Return(1));
+                    }
+                    p = FnPtr::Method(method);
+                }
+            }
             let f = func_of(rt, p)?;
             th.set_callee(&call, f);
             Ok(CallOther::Retry { nargs })
         }
         Some(p @ (FnPtr::Method(_) | FnPtr::Native(_))) => {
             let f = func_of(rt, p)?;
-            let target = match (p, crate::objects::obj_of(&target)) {
-                (FnPtr::Method(m), Some(o)) if rt.on_value_type(m) => Value::Ptr(o.body() as usize),
-                _ => target,
-            };
+            if let (FnPtr::Method(m), Some(o)) = (p, crate::objects::obj_of(&target)) {
+                if rt.on_value_type(m) {
+                    // A temporary delegate can be the sole owner of its boxed
+                    // receiver. Replacing the callee and retrying would drop
+                    // the box before the method dereferences its raw `this`.
+                    let mut args = Vec::with_capacity(nargs + 1);
+                    args.push(Value::Ptr(o.body() as usize));
+                    args.extend_from_slice(th.args(&call));
+                    let result = lumen_vm::bytecode::call1(rt, th, f, &args);
+                    drop(target);
+                    th.push(result?);
+                    return Ok(CallOther::Return(1));
+                }
+            }
             th.set_callee(&call, f);
             th.set_top(call.func + 1 + nargs + 1);
             let slots = th.slots_mut(call.func + 1, nargs + 1);
@@ -578,14 +588,17 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: lumen_vm::bytecode::ExtCtx<'
             TAG_METHOD => FnPtr::Method(MethodId(i.aux)).value(),
             _ => FnPtr::Native(i.aux).value(),
         },
-        extops::LDVIRTFTN => match th.slot(base + i.b()).clone() {
-            Value::Obj(g) => {
-                let ty = unsafe { payload(&g).type_id() };
-                FnPtr::Method(virtual_target(rt, ty, MethodId(i.aux))).value()
-            }
-            Value::Null => return Err(rt.exc(RtExc::NullReference)),
-            _ => FnPtr::Method(MethodId(i.aux)).value(),
-        },
+        extops::LDVIRTFTN => {
+            let this = th.slot(base + i.b());
+            let Some(ty) = rt.type_of_value(this) else { return rt.null_ref() };
+            let decl = MethodId(i.aux);
+            let method = if rt.ts.method(decl).is_virtual() {
+                rt.resolve_virtual_call(ty, decl)?.0
+            } else {
+                decl
+            };
+            FnPtr::Method(method).value()
+        }
         extops::NEWDELEGATE => {
             let target = th.slot(base + i.b()).clone();
             let ptr = ptr_of(th.slot(base + i.c()));

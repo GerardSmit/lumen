@@ -29,7 +29,7 @@ enum After {
     Bool { managed: usize, native: usize, width: u8 },
     AnsiChar { managed: usize, native: usize },
     Struct { layout: Rc<NativeLayout>, managed: usize, native: usize },
-    Str { managed: usize, native: usize, enc: Enc },
+    Str { managed: Option<usize>, native: usize, enc: Enc },
 }
 
 /// The argument words of one call and the memory they point to.
@@ -37,19 +37,42 @@ enum After {
 struct Frame {
     slots: Vec<u64>,
     buffers: Vec<Box<[u64]>>,
-    allocs: Vec<usize>,
+    allocs: mem::TaskBlocks,
     after: Vec<After>,
 }
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        for &p in &self.allocs {
-            mem::free(p);
+        // An in/out callee may have freed and replaced individual strings.
+        // Release the contents of the final slots while the argument buffers
+        // are still alive, even on an exception or failed conversion.
+        for after in &self.after {
+            match after {
+                After::Str { native, .. } => {
+                    // SAFETY: this is a pointer-sized, zero-initialized buffer.
+                    mem::task::free(unsafe { mem::read::<usize>(*native) });
+                }
+                After::Struct { native, layout, .. } => layout.destroy(*native),
+                _ => {}
+            }
         }
     }
 }
 
 impl Frame {
+    fn structure(&mut self, rt: &mut Runtime, layout: &Rc<NativeLayout>, m: usize, input: bool, output: bool) -> R<u64> {
+        let n = self.buffer(layout.size);
+        if output {
+            if input {
+                layout.transfer_native(rt, m, n)?;
+            }
+            self.after.push(After::Struct { layout: layout.clone(), managed: m, native: n });
+        } else if input {
+            layout.to_native(rt, m, n, &mut self.allocs)?;
+        }
+        Ok(n as u64)
+    }
+
     /// `size` zeroed bytes that live until the call ends.
     fn buffer(&mut self, size: u32) -> usize {
         let b = vec![0u64; (size as usize).div_ceil(8).max(1)].into_boxed_slice();
@@ -145,20 +168,14 @@ fn safe_handle_word(rt: &mut Runtime, v: &Value) -> R<u64> {
     Ok(word(&crate::objects::read_field(g, aux)))
 }
 
-fn string_arg(v: &Value, enc: Enc, f: &mut Frame) -> u64 {
+fn string_arg(rt: &mut Runtime, v: &Value, enc: Enc, f: &mut Frame) -> R<u64> {
     if enc == Enc::Utf16 {
         if let Some(o) = obj_of(v).filter(|_| crate::objects::chars_of(v).is_some()) {
-            return o.body() as u64;
+            return Ok(o.body() as u64);
         }
     }
-    match strings::chars(v) {
-        Some(units) => {
-            let p = strings::alloc_c_string(&units, enc);
-            f.allocs.push(p);
-            p as u64
-        }
-        None => 0,
-    }
+    let Some(units) = strings::chars(v) else { return Ok(0) };
+    Ok(strings::alloc_c_string(rt, &mut f.allocs, &units, enc)? as u64)
 }
 
 fn marshal(rt: &mut Runtime, a: &Arg, v: &Value, f: &mut Frame) -> R<()> {
@@ -169,8 +186,8 @@ fn marshal(rt: &mut Runtime, a: &Arg, v: &Value, f: &mut Frame) -> R<()> {
         Arg::Word { .. } => word(v),
         Arg::Bool(w) => bool_bits(truthy(v), *w),
         Arg::AnsiChar => strings::ansi_byte(v.as_integer().unwrap_or(0) as u16) as u64,
-        Arg::Str(enc) => string_arg(v, *enc, f),
-        Arg::Array => array_data(v),
+        Arg::Str(enc) => string_arg(rt, v, *enc, f)?,
+        Arg::Array { .. } => array_data(v),
         Arg::Struct { layout, pass } => {
             let m = word(v) as usize;
             if m == 0 {
@@ -228,31 +245,17 @@ fn marshal(rt: &mut Runtime, a: &Arg, v: &Value, f: &mut Frame) -> R<()> {
                     }
                     n as u64
                 }
-                RefKind::Struct(layout) => {
-                    let n = f.buffer(layout.size);
-                    if *copy_in {
-                        layout.to_native(rt, m, n, &mut f.allocs)?;
-                    }
-                    if *copy_out {
-                        f.after.push(After::Struct { layout: layout.clone(), managed: m, native: n });
-                    }
-                    n as u64
-                }
+                RefKind::Struct(layout) => f.structure(rt, layout, m, *copy_in, *copy_out)?,
                 RefKind::Str(enc) => {
                     let n = f.buffer(8);
                     if *copy_in {
-                        // SAFETY: `m` is the address of a managed string reference.
-                        let s = unsafe { crate::objects::load(m as *const u8, Store::Ref) };
-                        if let Some(units) = strings::chars(&s) {
-                            let p = strings::alloc_c_string(&units, *enc);
-                            f.allocs.push(p);
-                            // SAFETY: `n` is an 8-byte buffer.
-                            unsafe { mem::write::<usize>(n, p) };
-                        }
+                        // SAFETY: this is a managed string reference slot.
+                        let s = unsafe { mem::load(m, Store::Ref) };
+                        let p = strings::task_string(rt, &s, *enc)?;
+                        // SAFETY: n is the native pointer slot for this argument.
+                        unsafe { mem::write(n, p) };
                     }
-                    if *copy_out {
-                        f.after.push(After::Str { managed: m, native: n, enc: *enc });
-                    }
+                    f.after.push(After::Str { managed: copy_out.then_some(m), native: n, enc: *enc });
                     n as u64
                 }
             }
@@ -267,14 +270,7 @@ fn marshal(rt: &mut Runtime, a: &Arg, v: &Value, f: &mut Frame) -> R<()> {
                 if layout.blittable {
                     body as u64
                 } else {
-                    let n = f.buffer(layout.size);
-                    if *copy_in {
-                        layout.to_native(rt, body, n, &mut f.allocs)?;
-                    }
-                    if *copy_out {
-                        f.after.push(After::Struct { layout: layout.clone(), managed: body, native: n });
-                    }
-                    n as u64
+                    f.structure(rt, layout, body, *copy_in, *copy_out)?
                 }
             }
         },
@@ -291,7 +287,8 @@ fn copy_back(rt: &mut Runtime, after: &[After]) -> R<()> {
                 After::Bool { managed, native, width } => mem::write::<u8>(*managed, read_bool(*native, *width) as u8),
                 After::AnsiChar { managed, native } => mem::write::<u16>(*managed, mem::read::<u8>(*native) as u16),
                 After::Struct { layout, managed, native } => layout.to_managed(rt, *native, *managed)?,
-                After::Str { managed, native, enc } => {
+                After::Str { managed: None, .. } => {}
+                After::Str { managed: Some(managed), native, enc } => {
                     let s = strings::from_c_string(rt, mem::read::<usize>(*native), *enc)?;
                     store(*managed as *mut u8, Store::Ref, &s);
                 }
@@ -304,43 +301,57 @@ fn copy_back(rt: &mut Runtime, after: &[After]) -> R<()> {
 /// The managed struct for the native value at `native`, in the runtime's return buffer (what a
 /// call returning a struct hands its caller).
 pub(crate) fn struct_result(rt: &mut Runtime, layout: &NativeLayout, native: usize) -> R<Value> {
-    let words = (layout.managed_size as usize).div_ceil(8).max(1);
-    rt.vt.retbuf.clear();
-    rt.vt.retbuf.resize(words, 0);
-    let m = rt.vt.retbuf.as_mut_ptr() as usize;
+    let m = rt.vt.zeroed_result(layout.managed_size as usize);
     layout.to_managed(rt, native, m)?;
     Ok(Value::Ptr(m))
 }
 
-fn unmarshal(rt: &mut Runtime, ret: &Ret, bits: u64, hidden: Option<usize>) -> R<Value> {
-    Ok(match ret {
-        Ret::Void => Value::Null,
-        Ret::Int { size, signed } => int_value(bits, *size, *signed),
-        Ret::F32 => Value::R4(W(f32::from_bits(bits as u32))),
-        Ret::F64 => Value::R8(f64::from_bits(bits)),
-        Ret::Word { ptr: true } => Value::Ptr(bits as usize),
-        Ret::Word { ptr: false } => Value::NInt(bits as i64),
-        Ret::Bool(w) => Value::bool(bool_of_bits(bits, *w)),
-        Ret::AnsiChar => Value::i4(bits as u8 as i32),
-        Ret::Str(enc) => strings::from_c_string(rt, bits as usize, *enc)?,
+fn unmarshal(rt: &mut Runtime, ret: &Ret, bits: u64, hidden: Option<usize>, after: &[After]) -> R<Value> {
+    // A native result already belongs to this call. Free it even if
+    // converting a different output failed before we reached the result.
+    let copied = copy_back(rt, after);
+    match ret {
+        Ret::Str(enc) => {
+            let result = copied.and_then(|_| strings::from_c_string(rt, bits as usize, *enc));
+            mem::task::free(bits as usize);
+            result
+        }
         Ret::Struct { layout, pass } => {
-            let mut tmp = vec![0u64; (layout.size as usize).div_ceil(8).max(1)];
+            let mut word = 0u64;
             let native = match (pass, hidden) {
                 (AggRet::Hidden, Some(p)) => p,
                 (AggRet::Reg(piece), _) => {
-                    let at = tmp.as_mut_ptr() as usize;
-                    // SAFETY: `tmp` holds the struct's `size` bytes.
+                    let at = &mut word as *mut u64 as usize;
+                    // SAFETY: a register result has at most one word.
                     unsafe { write_piece(at, piece, bits) };
                     at
                 }
                 (AggRet::Hidden, None) => return Err(rt.exc(RtExc::Internal("a struct result without its buffer".into()))),
             };
-            struct_result(rt, layout, native)?
+            let result = copied.and_then(|_| struct_result(rt, layout, native));
+            if !layout.blittable {
+                layout.destroy(native);
+            }
+            result
         }
-        Ret::SafeHandle(t) => super::new_safe_handle(rt, *t, bits)?,
-        Ret::Delegate(_) if bits == 0 => Value::Null,
-        Ret::Delegate(t) => super::callback::delegate_for_pointer(rt, bits, *t)?,
-    })
+        scalar => {
+            copied?;
+            Ok(match scalar {
+                Ret::Void => Value::Null,
+                Ret::Int { size, signed } => int_value(bits, *size, *signed),
+                Ret::F32 => Value::R4(W(f32::from_bits(bits as u32))),
+                Ret::F64 => Value::R8(f64::from_bits(bits)),
+                Ret::Word { ptr: true } => Value::Ptr(bits as usize),
+                Ret::Word { ptr: false } => Value::NInt(bits as i64),
+                Ret::Bool(w) => Value::bool(bool_of_bits(bits, *w)),
+                Ret::AnsiChar => Value::i4(bits as u8 as i32),
+                Ret::SafeHandle(t) => super::new_safe_handle(rt, *t, bits)?,
+                Ret::Delegate(_) if bits == 0 => Value::Null,
+                Ret::Delegate(t) => super::callback::delegate_for_pointer(rt, bits, *t)?,
+                Ret::Str(_) | Ret::Struct { .. } => unreachable!(),
+            })
+        }
+    }
 }
 
 /// Call `target` through `thunk` with `slots`, keeping the system error in step with the one
@@ -388,7 +399,5 @@ pub(crate) fn invoke(rt: &mut Runtime, stub: &Stub, args: &[Value]) -> R<Value> 
         marshal(rt, a, v, &mut f)?;
     }
     let bits = raw_call(rt, stub.target, &stub.thunk, &f.slots, stub.set_last_error)?;
-    let after = std::mem::take(&mut f.after);
-    copy_back(rt, &after)?;
-    unmarshal(rt, &plan.ret, bits, hidden)
+    unmarshal(rt, &plan.ret, bits, hidden, &f.after)
 }

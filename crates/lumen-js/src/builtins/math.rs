@@ -1,11 +1,14 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
+#[cfg(feature = "compiler")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "compiler")]
 use lumen_vm::bytecode::{F64Op, MathFn, MathTable};
 use lumen_vm::numeric::Extremum;
 
 use super::*;
+use lumen_common::ecma_math;
 
 macro_rules! unary_fn {
     ($name:ident, $f:expr) => {
@@ -32,19 +35,9 @@ unary_fn!(nf_math_ceil, f64::ceil);
 unary_fn!(nf_math_trunc, f64::trunc);
 unary_fn!(nf_math_f16round, lumen_common::buffer::format::f16_round);
 pure_fn! {
-    // Ties go toward +Inf and [-0.5, 0) keeps its sign. Computed from floor(x) (not
-    // floor(x + 0.5), which wrongly rounds up e.g. 0.5 - ε/4 and some large odd integers).
-    round, nf_math_round, |x: f64| {
-        if x.is_nan() || x.is_infinite() || x == 0.0 {
-            x
-        } else {
-            let f = x.floor();
-            let r = if x - f >= 0.5 { f + 1.0 } else { f };
-            if r == 0.0 && x < 0.0 { -0.0 } else { r }
-        }
-    };
-    sign, nf_math_sign, |x: f64| if x.is_nan() || x == 0.0 { x } else { x.signum() };
-    clz32, nf_math_clz32, |x: f64| to_uint32(x).leading_zeros() as f64;
+    round, nf_math_round, |x| ecma_math::round(x, f64::floor);
+    sign, nf_math_sign, ecma_math::sign;
+    clz32, nf_math_clz32, ecma_math::clz32;
     fround, nf_math_fround, |x: f64| x as f32 as f64;
     cbrt, nf_math_cbrt, f64::cbrt;
     expm1, nf_math_expm1, f64::exp_m1;
@@ -80,60 +73,80 @@ macro_rules! pure_fn2 {
     )*};
 }
 pure_fn2! {
-    imul, nf_math_imul, |x, y| (to_uint32(x) as i32).wrapping_mul(to_uint32(y) as i32) as f64;
-    // Number::exponentiate special cases Rust's powf doesn't share: a NaN exponent is NaN even
-    // for base 1, and a base of ±1 with an infinite exponent is NaN.
-    pow, nf_math_pow, |x: f64, y: f64| {
-        if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) { f64::NAN } else { x.powf(y) }
-    };
+    imul, nf_math_imul, ecma_math::imul;
+    pow, nf_math_pow, |x, y| ecma_math::pow(x, y, f64::powf);
     atan2, nf_math_atan2, f64::atan2;
 }
 
 /// The math operation of the native at address `f`, if it is one of the `Math` functions that
 /// compute a Number from one or two Numbers and nothing else.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn math_fn(f: usize) -> Option<&'static MathFn> {
     static TABLE: OnceLock<MathTable> = OnceLock::new();
     TABLE.get_or_init(math_table).get(f)
 }
 
+#[cfg(feature = "compiler")]
+const PURE: &[(&str, NativeFn, F64Op)] = &[
+    ("abs", nf_math_abs, F64Op::Abs),
+    ("sqrt", nf_math_sqrt, F64Op::Sqrt),
+    ("floor", nf_math_floor, F64Op::Floor),
+    ("ceil", nf_math_ceil, F64Op::Ceil),
+    ("trunc", nf_math_trunc, F64Op::Trunc),
+    ("min", nf_math_min, F64Op::Min),
+    ("max", nf_math_max, F64Op::Max),
+    ("round", nf_math_round, F64Op::Call(round)),
+    ("sign", nf_math_sign, F64Op::Call(sign)),
+    ("clz32", nf_math_clz32, F64Op::Call(clz32)),
+    ("fround", nf_math_fround, F64Op::Call(fround)),
+    ("cbrt", nf_math_cbrt, F64Op::Call(cbrt)),
+    ("expm1", nf_math_expm1, F64Op::Call(expm1)),
+    ("log1p", nf_math_log1p, F64Op::Call(log1p)),
+    ("sinh", nf_math_sinh, F64Op::Call(sinh)),
+    ("cosh", nf_math_cosh, F64Op::Call(cosh)),
+    ("tanh", nf_math_tanh, F64Op::Call(tanh)),
+    ("asinh", nf_math_asinh, F64Op::Call(asinh)),
+    ("acosh", nf_math_acosh, F64Op::Call(acosh)),
+    ("atanh", nf_math_atanh, F64Op::Call(atanh)),
+    ("log", nf_math_log, F64Op::Call(log)),
+    ("log2", nf_math_log2, F64Op::Call(log2)),
+    ("log10", nf_math_log10, F64Op::Call(log10)),
+    ("exp", nf_math_exp, F64Op::Call(exp)),
+    ("sin", nf_math_sin, F64Op::Call(sin)),
+    ("cos", nf_math_cos, F64Op::Call(cos)),
+    ("tan", nf_math_tan, F64Op::Call(tan)),
+    ("asin", nf_math_asin, F64Op::Call(asin)),
+    ("acos", nf_math_acos, F64Op::Call(acos)),
+    ("atan", nf_math_atan, F64Op::Call(atan)),
+    ("imul", nf_math_imul, F64Op::Call2(imul)),
+    ("pow", nf_math_pow, F64Op::Call2(pow)),
+    ("atan2", nf_math_atan2, F64Op::Call2(atan2)),
+];
+
+/// The hosted compiler and the closed compiler must agree on which
+/// properties really name pure functions. The latter also resolves the
+/// exact target ABI rather than serializing a hosted function pointer.
+#[cfg(feature = "aot-builtins")]
+pub(crate) fn closed_name(name: &str) -> Option<&str> {
+    if name != "hypot" && !PURE.iter().any(|&(n, _, _)| n == name) {
+        return None;
+    }
+    Some(match name {
+        "sign" => "js_sign",
+        "clz32" => "js_clz32",
+        "imul" => "js_imul",
+        "pow" => "js_pow",
+        "round" => "js_round",
+        "min" => "minimum",
+        "max" => "maximum",
+        name => name,
+    })
+}
+
+#[cfg(feature = "compiler")]
 fn math_table() -> MathTable {
-    let ops: &[(NativeFn, F64Op)] = &[
-        (nf_math_abs, F64Op::Abs),
-        (nf_math_sqrt, F64Op::Sqrt),
-        (nf_math_floor, F64Op::Floor),
-        (nf_math_ceil, F64Op::Ceil),
-        (nf_math_trunc, F64Op::Trunc),
-        (nf_math_min, F64Op::Min),
-        (nf_math_max, F64Op::Max),
-        (nf_math_round, F64Op::Call(round)),
-        (nf_math_sign, F64Op::Call(sign)),
-        (nf_math_clz32, F64Op::Call(clz32)),
-        (nf_math_fround, F64Op::Call(fround)),
-        (nf_math_cbrt, F64Op::Call(cbrt)),
-        (nf_math_expm1, F64Op::Call(expm1)),
-        (nf_math_log1p, F64Op::Call(log1p)),
-        (nf_math_sinh, F64Op::Call(sinh)),
-        (nf_math_cosh, F64Op::Call(cosh)),
-        (nf_math_tanh, F64Op::Call(tanh)),
-        (nf_math_asinh, F64Op::Call(asinh)),
-        (nf_math_acosh, F64Op::Call(acosh)),
-        (nf_math_atanh, F64Op::Call(atanh)),
-        (nf_math_log, F64Op::Call(log)),
-        (nf_math_log2, F64Op::Call(log2)),
-        (nf_math_log10, F64Op::Call(log10)),
-        (nf_math_exp, F64Op::Call(exp)),
-        (nf_math_sin, F64Op::Call(sin)),
-        (nf_math_cos, F64Op::Call(cos)),
-        (nf_math_tan, F64Op::Call(tan)),
-        (nf_math_asin, F64Op::Call(asin)),
-        (nf_math_acos, F64Op::Call(acos)),
-        (nf_math_atan, F64Op::Call(atan)),
-        (nf_math_imul, F64Op::Call2(imul)),
-        (nf_math_pow, F64Op::Call2(pow)),
-        (nf_math_atan2, F64Op::Call2(atan2)),
-    ];
-    let fns: Vec<(usize, MathFn)> = ops.iter().map(|&(f, op)| (f as usize, MathFn::new(op))).collect();
+    let fns: Vec<(usize, MathFn)> = PURE.iter().map(|&(_, f, op)| (f as usize, MathFn::new(op))).collect();
     MathTable::new(&fns)
 }
 
@@ -143,10 +156,7 @@ fn math_extremum(i: &mut Interp, args: &[Value], op: Extremum) -> Result<Value, 
         op.ieee_f64(*x, *y)
     } else {
         // ToNumber every argument in order, even after a NaN.
-        let mut best = match op {
-            Extremum::Min => f64::INFINITY,
-            Extremum::Max => f64::NEG_INFINITY,
-        };
+        let mut best = op.identity_f64();
         for v in args {
             let n = match v {
                 Value::Num(n) => *n,
@@ -167,19 +177,21 @@ fn nf_math_min(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value
     math_extremum(i, a, Extremum::Min)
 }
 
+pub(crate) const MATH_CONSTANTS: &[(&str, f64)] = &[
+    ("E", std::f64::consts::E),
+    ("LN10", std::f64::consts::LN_10),
+    ("LN2", std::f64::consts::LN_2),
+    ("LOG10E", std::f64::consts::LOG10_E),
+    ("LOG2E", std::f64::consts::LOG2_E),
+    ("PI", std::f64::consts::PI),
+    ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
+    ("SQRT2", std::f64::consts::SQRT_2),
+];
+
 pub(super) fn install_math(it: &mut Interp) {
     let math = it.new_object();
     // The Math constants are { writable:false, enumerable:false, configurable:false }.
-    for (name, val) in [
-        ("E", std::f64::consts::E),
-        ("LN10", std::f64::consts::LN_10),
-        ("LN2", std::f64::consts::LN_2),
-        ("LOG10E", std::f64::consts::LOG10_E),
-        ("LOG2E", std::f64::consts::LOG2_E),
-        ("PI", std::f64::consts::PI),
-        ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
-        ("SQRT2", std::f64::consts::SQRT_2),
-    ] {
+    for &(name, val) in MATH_CONSTANTS {
         math.borrow_mut()
             .props
             .insert(name, Property::data(Value::Num(val), false, false, false));

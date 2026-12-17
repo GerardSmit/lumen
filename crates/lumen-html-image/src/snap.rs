@@ -56,6 +56,7 @@ pub(crate) fn boxes(list: &mut DisplayList, scale: f32) {
     }
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;

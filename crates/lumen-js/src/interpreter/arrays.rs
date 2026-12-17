@@ -103,7 +103,7 @@ thread_local! {
     static COMPACT_ARRAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use crate::{bytecode::Tier, value::Value, Completion, Engine};
 

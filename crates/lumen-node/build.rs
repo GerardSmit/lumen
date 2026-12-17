@@ -1,8 +1,7 @@
-//! Precompile the `node:` compat JS glue to an AST snapshot at build time (parsing
-//! the static glue on every boot is the dominant cold-start cost). Assembles the same IIFE `lib.rs` used to `concat!` and writes the
-//! source + snapshot to `OUT_DIR`, the single source of truth.
+//! Assemble the selected Node builtins once. With `precompile` the executable
+//! embeds a snapshot. With just `compiler` it embeds the same source instead.
 //!
-//! The snapshot is an ahead-of-time blob (`lumen_js::precompiled::precompile_glue`): the glue's
+//! The snapshot is an ahead-of-time blob (`lumen_aot::precompile_glue`): the glue's
 //! AST, its bytecode, and its function text compressed (for `Function.prototype.toString`, which
 //! shows a builtin's source as Node's JS builtins do) — no plain glue text in the binary.
 //!
@@ -10,21 +9,24 @@
 
 use std::path::PathBuf;
 
+#[cfg(feature = "compiler")]
 #[path = "src/glue.rs"]
 mod glue;
 
 /// Order matters: preamble first; each builtin registers itself into `__builtins` as it loads, so
 /// dependencies must come first (events ← stream ← http; util/crypto/shims before their users);
-/// module.js is LAST because it snapshots `__builtins.keys()` as the core-module set.
+/// module.js follows the builtins because it snapshots their keys as the core-module set.
 ///
 /// `wrap` puts a file's body in its own `{ }` block so its top-level `const`/`class` names stay
 /// private (the whole glue is one IIFE, so unwrapped files share a scope and would collide). The
 /// original files kept names globally unique; the newer module files reuse names (EventEmitter,
 /// Readable, …) and rely on block isolation, talking to each other only through `__builtins`.
+#[cfg(feature = "compiler")]
 struct GlueFile {
     name: &'static str,
     wrap: bool,
 }
+#[cfg(feature = "compiler")]
 const JS_FILES: &[GlueFile] = &[
     GlueFile {
         name: "preamble.js",
@@ -265,6 +267,11 @@ const JS_FILES: &[GlueFile] = &[
         name: "module.js",
         wrap: false,
     },
+    // Adds the .node loader to the extension table created by module.js.
+    GlueFile {
+        name: "napi.js",
+        wrap: true,
+    },
     // After module.js: registers the node_modules-first fallback addons (bufferutil, ...), which
     // must stay out of the core-module set module.js snapshots.
     GlueFile {
@@ -279,6 +286,7 @@ const JS_FILES: &[GlueFile] = &[
 /// top level only defines things and registers them — no patching of `process`, prototypes or
 /// globals other than the ones it defines. Each lazy file costs nothing (not even its decoded
 /// AST) until a program touches it, which is most of the node glue for most programs.
+#[cfg(feature = "compiler")]
 const LAZY: &[&str] = &[
     "path.js",
     "events.js",
@@ -343,6 +351,8 @@ const GATED: &[(&str, &str)] = &[
     ("cluster.js", "CLUSTER"),
     ("dgram.js", "DGRAM"),
     ("wasi.js", "WASI"),
+    ("node_sqlite.js", "SQLITE"),
+    ("napi.js", "NAPI"),
     ("bun_ffi.js", "BUN"),
     ("bun_jsc.js", "BUN"),
     ("bun_sqlite.js", "BUN"),
@@ -356,62 +366,67 @@ const GATED: &[(&str, &str)] = &[
     ("bun.js", "BUN"),
 ];
 
+fn enabled(file: &str) -> bool {
+    GATED.iter().find(|(name, _)| *name == file).is_none_or(|(_, feature)| {
+        std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some()
+    })
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let src_dir = manifest.join("src/js");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let exports = src_dir.join("esm_exports.js");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={}", exports.display());
+    std::fs::write(out.join("esm_exports.rs"), generate_esm_exports(&std::fs::read_to_string(exports).unwrap())).unwrap();
 
+    #[cfg(feature = "compiler")]
+    write_glue(&src_dir, &out);
+}
+
+#[cfg(feature = "compiler")]
+fn write_glue(src_dir: &std::path::Path, out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=src/glue.rs");
+    println!("cargo:rerun-if-env-changed=LUMEN_GLUE_MEM_MARKS");
+    // Keep the developer override, source and snapshot on one manifest.
     let entries: Vec<glue::Entry> = JS_FILES
         .iter()
+        .filter(|file| enabled(file.name))
         .map(|file| glue::Entry {
             name: file.name,
             wrap: file.wrap,
             lazy: LAZY.contains(&file.name),
-            feature: GATED
-                .iter()
-                .find(|(name, _)| *name == file.name)
-                .map(|(_, f)| *f),
         })
         .collect();
-    let feature_on = |f: &str| std::env::var_os(format!("CARGO_FEATURE_{f}")).is_some();
     let read = |name: &str| {
         let path = src_dir.join(name);
         println!("cargo:rerun-if-changed={}", path.display());
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     };
     let mem_marks = std::env::var_os("LUMEN_GLUE_MEM_MARKS").is_some();
-    let glue = glue::assemble(&entries, read, feature_on, mem_marks);
+    let glue = glue::assemble(&entries, read, mem_marks);
 
-    // A build without the compiler cannot load the blob; it gets an empty one.
-    let blob = if std::env::var_os("CARGO_FEATURE_COMPILER").is_some() {
-        lumen_js::precompiled::precompile_glue(&glue, "node-glue")
-            .unwrap_or_else(|e| panic!("node glue failed to precompile: {e}"))
-    } else {
-        Vec::new()
-    };
+    #[cfg(feature = "precompile")]
+    {
+        let blob = lumen_aot::precompile_glue(&glue, "node-glue")
+            .unwrap_or_else(|e| panic!("node glue failed to precompile: {e}"));
+        std::fs::write(out.join("node_glue.aot"), blob).unwrap();
+    }
+    #[cfg(not(feature = "precompile"))]
+    std::fs::write(out.join("node_glue.js"), glue).unwrap();
 
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    // node_glue.js is for reference only (not linked).
-    std::fs::write(out.join("node_glue.js"), &glue).unwrap();
-    std::fs::write(out.join("node_glue.aot"), &blob).unwrap();
     // The same file list for `LUMEN_NODE_GLUE_DIR` (src/glue_dev.rs), which assembles the glue
     // from disk at startup so a JS-only change needs no rebuild.
     let mut list = String::from("pub const MANIFEST: &[glue::Entry] = &[\n");
     for e in &entries {
         list.push_str(&format!(
-            "    glue::Entry {{ name: {:?}, wrap: {}, lazy: {}, feature: {:?} }},\n",
-            e.name, e.wrap, e.lazy, e.feature
+            "    glue::Entry {{ name: {:?}, wrap: {}, lazy: {} }},\n",
+            e.name, e.wrap, e.lazy
         ));
     }
     list.push_str("];\n");
     std::fs::write(out.join("glue_manifest.rs"), list).unwrap();
-
-    std::fs::write(
-        out.join("esm_exports.rs"),
-        generate_esm_exports(&std::fs::read_to_string(src_dir.join("esm_exports.js")).unwrap()),
-    )
-    .unwrap();
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=LUMEN_GLUE_MEM_MARKS");
 }
 
 /// The builtins' ESM export lists as a Rust table, read from `esm_exports.js` (the single
@@ -440,7 +455,10 @@ fn generate_esm_exports(js: &str) -> String {
             let list = rest
                 .strip_suffix("\",")
                 .unwrap_or_else(|| panic!("esm_exports.js: unexpected entry {line:?}"));
-            entries.push((key.to_string(), list.to_string()));
+            let file = if key == "sqlite" { "node_sqlite" } else { key };
+            if enabled(&format!("{file}.js")) {
+                entries.push((key.to_string(), list.to_string()));
+            }
         } else if in_process {
             process.extend(
                 line.split(',')

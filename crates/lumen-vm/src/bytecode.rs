@@ -14,31 +14,65 @@
 //! See `docs/lumen-vm.md` (`bytecode`).
 
 pub mod insn;
+#[cfg(feature = "hosted")]
 pub mod debug;
+#[cfg(any(feature = "hosted", feature = "portable-package"))]
+mod fingerprint;
+#[cfg(feature = "hosted")]
 pub mod image;
+#[cfg(feature = "hosted")]
 pub mod instrument;
+#[cfg(feature = "jit")]
 pub mod jit;
+#[cfg(feature = "hosted")]
+mod memory;
+#[cfg(feature = "hosted")]
 mod lang;
+#[cfg(feature = "hosted")]
 mod math;
+#[cfg(feature = "hosted")]
 mod locals;
+#[cfg(feature = "hosted")]
 mod numeric_leaf;
 pub mod op;
+#[cfg(feature = "portable-interpreter")]
+pub mod portable;
+#[cfg(feature = "hosted")]
 mod park;
+#[cfg(feature = "hosted")]
 mod proto;
+#[cfg(feature = "hosted")]
 mod run;
+#[cfg(feature = "hosted")]
 mod stack;
+#[cfg(feature = "hosted")]
 mod step;
+#[cfg(feature = "hosted")]
 mod thread;
 
-pub use insn::{decode, Insn, Insns};
+pub use insn::{decode_core, Insn};
+#[cfg(feature = "hosted")]
+pub use insn::{decode, Insns};
+#[cfg(feature = "hosted")]
 pub use lang::{
     CallOther, Callee, ExtCtx, ExtFlow, ForPart, FrameEntry, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
 };
+#[cfg(feature = "hosted")]
+pub use memory::{ArrayLayout, ElementOp, MemWidth, MemoryBase, MemoryOp};
+#[cfg(feature = "hosted")]
 pub use locals::{LocalFlow, PendingLocals};
+#[cfg(feature = "hosted")]
 pub use proto::{FrameField, FrameLayout, FrameSlot};
+#[cfg(feature = "hosted")]
 pub use numeric_leaf::{CallBudget, NumericLeaf};
+#[cfg(feature = "hosted")]
 pub use math::{F32Op, F64Op, IntArgs, IntMath, MathCall, MathFn, MathOp, MathTable};
 pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
-pub use proto::{kind_key, Fold, FoldUses, Moved, Inlined, LeafOp, Operand, Storage, Builder, Closure, Label, Parts, Proto, VerifyError, IC_WAYS, MAX_REGS};
+#[cfg(feature = "hosted")]
+pub use proto::{kind_key, Fold, FoldUses, Moved, LeafOp, Operand, Storage, Builder, Closure, Label, Parts, Proto, VerifyError, IC_WAYS, MAX_REGS};
+#[cfg(feature = "jit")]
+pub use proto::Inlined;
+#[cfg(feature = "hosted")]
 pub use run::Exit;
+#[cfg(feature = "hosted")]
 pub use thread::{call, call1, call_closure, call_closure_with, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};

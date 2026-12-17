@@ -6,12 +6,17 @@ import re
 import struct
 import subprocess
 
+from console_targets import CATALOG
+
 HERE = Path(__file__).resolve().parent
 FLAGS = ["-O2", "-Wall", "-Wextra", "-Werror", "-fdata-sections", "-ffunction-sections"]
 
 
 def run(out, *args):
     subprocess.run(args, cwd=out, check=True, timeout=120)
+    if Path(args[0]).stem.endswith("gcc"):
+        version = subprocess.check_output([args[0], "--version"], cwd=out, text=True, timeout=30)
+        (out / "sdk-compiler.txt").write_text(version.splitlines()[0] + "\n", encoding="utf-8")
 
 
 def ds(base, out, objects):
@@ -22,7 +27,7 @@ def ds(base, out, objects):
     os.environ["PATH"] = os.pathsep.join([str(wf / "bin"), str(wf / "toolchain/gcc-arm-none-eabi/bin"),
                                          os.environ["PATH"]])
     lib = sdk / "libs/libnds"
-    archive = base / "armv5te-none-eabi/liblumen_scene.a"
+    archive = base / CATALOG["ds"]["rust"] / "liblumen_scene.a"
     run(out, "arm-none-eabi-gcc", *FLAGS, "-mthumb", "-mcpu=arm946e-s+nofp",
         "-I" + str(lib / "include"), "-specs=" + str(sdk / "sys/crts/ds_arm9.specs"),
         HERE / "nds.c", HERE / "benchmark.c", *objects, "-L" + str(lib / "lib"), "-Wl,-Map,lumen.map",
@@ -44,7 +49,7 @@ def devkit_ppc():
 
 def ogc(base, out, wii, objects):
     lib = devkit_ppc() / "libogc"
-    archive = base / "powerpc750-none-eabi/liblumen_scene.a"
+    archive = base / CATALOG["wii" if wii else "gc"]["rust"] / "liblumen_scene.a"
     libs = ["-lwiiuse", "-lbte"] if wii else []
     # libogc startup uses libc before the application runs. Resolve its
     # memory routines before the freestanding Rust archive's weak builtins.
@@ -60,10 +65,10 @@ def ogc(base, out, wii, objects):
 def wiiu(base, out, objects):
     root = devkit_ppc()
     wut = Path(os.environ.get("WUT_ROOT", root / "wut")).resolve()
-    archive = base / "powerpc750-none-eabi/liblumen_scene.a"
+    archive = base / CATALOG["wiiu"]["rust"] / "liblumen_scene.a"
     run(out, "powerpc-eabi-gcc", *FLAGS, "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float",
         "-msdata=none", "-specs=" + str(wut / "share/wut.specs"), "-I" + str(wut / "include"),
-        "-DLUMEN_SLAB_BYTES=32768", "-DLUMEN_RELOCATABLE", HERE / "arena.c",
+        "-DLUMEN_SLAB_BYTES=" + str(CATALOG[out.name]["slab_bytes"]), "-DLUMEN_RELOCATABLE", HERE / "arena.c",
         HERE / "wiiu.c", HERE / "benchmark.c", *objects, "-L" + str(wut / "lib"),
         "-Wl,-Map,lumen.map,-z,noexecstack,--start-group", "-lwut", "-lm", "-lc",
         archive, "-Wl,--end-group", "-o", "lumen.elf")
@@ -79,11 +84,11 @@ def arm(base, out, gba, objects):
     os.environ["PATH"] = os.pathsep.join([str(sdk / "bin"), str(root / "tools/bin"), os.environ["PATH"]])
     if gba:
         lib = root / "libgba"
-        archive = base / "armv4t-none-eabi/liblumen_scene.a"
+        archive = base / CATALOG["gba"]["rust"] / "liblumen_scene.a"
         opts = ["-DLUMEN_GBA", "-mthumb", "-mthumb-interwork", "-specs=gba.specs"]
     else:
         lib = root / "libctru"
-        archive = base / "armv6k-nintendo-3ds/liblumen_scene.a"
+        archive = base / CATALOG["3ds"]["rust"] / "liblumen_scene.a"
         opts = ["-DLUMEN_3DS", "-D__3DS__", "-march=armv6k", "-mtune=mpcore", "-mfloat-abi=hard",
                 "-mtp=soft", "-mword-relocations", "-specs=3dsx.specs"]
     # Resolve GCC's ABI-specific divmod routines before the freestanding
@@ -138,9 +143,15 @@ def mips_module(out, module, platform, objects):
     # except the SDK's wrappers, then restore normal linker checks.
     if objects:
         bridge_flags.append("-DLUMEN_EXTRA_CASES")
+    sdk_probe = (n64 and bool(objects) and
+                 "#define LUMEN_TEST_SDK 1" in (out / "test_config.h").read_text(encoding="ascii"))
+    if sdk_probe:
+        bridge_flags.append("-DLUMEN_SDK_PROBE")
     run(out, tool + "gcc", *bridge_flags, "-G0", "-c", HERE / f"{platform}_bridge.S", "-o", "bridge.o")
     run(out, tool + "ld", "-r", "--no-warn-mismatch", "bridge.o", "native.o", "-o", "combined.o")
     extra = ["-G", f"{platform}_test_cases"] if objects else []
+    if sdk_probe:
+        extra += ["-G", "n64_sdk_query"]
     run(out, tool + "objcopy", *extra, "-G", f"{platform}_benchmark", "-G", f"{platform}_gc_probe",
         "-G", f"{platform}_arena_example", "combined.o", "sdk.o")
 
@@ -149,7 +160,7 @@ def psp(base, out, objects):
     root = Path(os.environ.get("PSPDEV", "/usr/local/pspdev")).resolve()
     sdk = root / "psp/sdk"
     os.environ["PATH"] = str(root / "bin") + os.pathsep + os.environ["PATH"]
-    mips_module(out, base / "mipsel-sony-psp", "psp", objects)
+    mips_module(out, base / CATALOG["psp"]["rust"], "psp", objects)
     run(out, "psp-gcc", *FLAGS, "-DLUMEN_PSP", "-G0", "-D_PSP_FW_VERSION=600",
         "-I" + str(sdk / "include"), "-L" + str(sdk / "lib"),
         "-specs=" + str(sdk / "lib/prxspecs"), "-Wl,-q,-T" + str(sdk / "lib/linkfile.prx"),
@@ -167,12 +178,13 @@ def vita(base, out, objects):
     sdk = Path(os.environ.get("VITASDK", "/usr/local/vitasdk")).resolve()
     common = Path(os.environ["VITA_SAMPLES"]).resolve() / "common"
     os.environ["PATH"] = str(sdk / "bin") + os.pathsep + os.environ["PATH"]
-    archive = base / "armv7-sony-vita-newlibeabihf/liblumen_scene.a"
+    archive = base / CATALOG["vita"]["rust"] / "liblumen_scene.a"
     run(out, "arm-vita-eabi-gcc", "-O2", "-I" + str(common),
         "-c", common / "debugScreen.c", "-o", "screen.o")
     run(out, "arm-vita-eabi-gcc", *FLAGS, "-DLUMEN_VITA", "-I" + str(common),
-        "-DLUMEN_SLAB_BYTES=32768", "-DLUMEN_RELOCATABLE", HERE / "arena.c",
-        "-Wl,-q,-z,noexecstack,-Map,lumen.map", HERE / "handheld.c", HERE / "benchmark.c", "screen.o", *objects,
+        "-DLUMEN_SLAB_BYTES=" + str(CATALOG[out.name]["slab_bytes"]), "-DLUMEN_RELOCATABLE", HERE / "arena.c",
+        "-Wl,--gc-sections,-q,-z,noexecstack,-Map,lumen.map", "-T", HERE / "vita-layout.ld",
+        HERE / "handheld.c", HERE / "benchmark.c", "screen.o", *objects,
         "-Wl,--start-group", "-lSceDisplay_stub", "-lSceCtrl_stub", "-lSceLibKernel_stub",
         archive, "-Wl,--end-group", "-o", "lumen.elf")
     run(out, "arm-vita-eabi-size", "lumen.elf")
@@ -212,7 +224,7 @@ def psx(base, out, objects):
     root = Path(os.environ["PSN00BSDK"]).resolve()
     lib = root / "lib/libpsn00b"
     os.environ["PATH"] = str(root / "bin") + os.pathsep + os.environ["PATH"]
-    archive = base / "mipsel-sony-psx/liblumen_scene.a"
+    archive = base / CATALOG["psx"]["rust"] / "liblumen_scene.a"
     run(out, "mipsel-none-elf-gcc", *FLAGS, "-DLUMEN_PSX", "-ffreestanding", "-fno-builtin",
         "-fsigned-char", "-msoft-float", "-march=r3000", "-mtune=r3000", "-mabi=32",
         "-mno-mt", "-mno-llsc", "-G0", "-fno-pic", "-mno-abicalls", "-mno-gpopt", "-nostdlib",
@@ -229,7 +241,7 @@ def psx(base, out, objects):
 def n64(base, out, objects):
     root = Path(os.environ.get("N64_INST", "/opt/libdragon")).resolve()
     os.environ["PATH"] = str(root / "bin") + os.pathsep + os.environ["PATH"]
-    mips_module(out, base / "mips3-none-n32", "n64", objects)
+    mips_module(out, base / CATALOG["n64"]["rust"], "n64", objects)
     run(out, "mips64-elf-gcc", *FLAGS, "-march=vr4300", "-mtune=vr4300", "-mabi=o64",
         "-G0", "-I" + str(root / "mips64-elf/include"), "-c", HERE / "mips.c", "-o", "main.o")
     run(out, "mips64-elf-g++", "-o", "lumen.elf", "main.o", "sdk.o", "-lc", "-mabi=o64",
@@ -248,7 +260,7 @@ def md(base, out, objects):
     def tool(name):
         return prefix + name if prefix else tools / name
 
-    module = base / "m68k-unknown-none-elf"
+    module = base / CATALOG["md"]["rust"]
     # The SGDK archive uses nonstandard memory routines with 16-bit lengths.
     # Resolve all LLVM helpers internally and hide them from the SDK.
     native_module(out, module, tool("ld"), tool("nm"), objects, small=True)
@@ -283,10 +295,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, default=HERE / "target")
     parser.add_argument("--archive-dir", type=Path, help="directory of existing --client archives")
-    filenames = {"ds": "lumen.nds", "gc": "lumen.dol", "wii": "lumen.dol",
-                 "wiiu": "lumen.rpx", "gba": "lumen.gba",
-                 "3ds": "lumen.3dsx", "psp": "EBOOT.PBP", "vita": "lumen.vpk",
-                 "psx": "lumen.exe", "n64": "lumen.z64", "md": "lumen.bin"}
+    filenames = {k: v["image"] for k, v in CATALOG.items()}
     parser.add_argument("--tests", action="store_true", help="build a machine-readable test image")
     parser.add_argument("--cases", type=Path, help="directory of native test objects from cases.py")
     parser.add_argument("--batch", type=int, help="place this test image under tests/batch-N")

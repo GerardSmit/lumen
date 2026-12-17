@@ -179,6 +179,7 @@ static int again(void) {
 #include <pspiofilemgr.h>
 #define LUMEN_LOG(text) sceIoWrite(1, text, 44)
 #endif
+#define LUMEN_TEST_HALT() while (again()) {}
 #include "test_report.h"
 #endif
 

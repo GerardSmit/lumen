@@ -1753,6 +1753,7 @@ fn retire_inner(ctx: &mut Ctx, document: &Rc<DomRealm>) -> OpResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;

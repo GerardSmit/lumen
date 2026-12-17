@@ -20,6 +20,7 @@ pub type WeakGc = lumen_vm::heap::WeakGc<Object>;
 pub type ObjCell = lumen_vm::heap::GcBox<Object>;
 use ObjCell as GcBox;
 /// A mutable borrow of an object, released on drop.
+#[cfg(feature = "compiler")]
 pub type RefMut<'a> = lumen_vm::heap::RefMut<'a, Object>;
 pub(crate) use lumen_vm::heap::{BORROW_MUT, STRONG_STICKY, WEAK_MASK};
 
@@ -513,6 +514,7 @@ pub struct UserCallable {
     pub(crate) env: Env,
     /// The shared-loop closure a call enters directly, once resolved (null: not yet, or not
     /// direct). See `bytecode::shared::direct_closure`.
+    #[cfg(feature = "compiler")]
     pub(crate) direct: std::cell::Cell<*const u8>,
 }
 
@@ -544,6 +546,7 @@ impl Callable {
         Callable::User(Box::new(UserCallable {
             func,
             env,
+            #[cfg(feature = "compiler")]
             direct: std::cell::Cell::new(std::ptr::null()),
         }))
     }
@@ -1355,7 +1358,7 @@ pub(crate) fn gc_trim_emptied() {
 use lumen_vm::heap::SPARE_CHUNKS;
 
 /// Make a pending purge of empty slab chunks due now.
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 pub(crate) fn gc_expire_purge_delay() {
     with_gc_state(|state| state.heap.expire_purge_delay());
 }
@@ -1474,7 +1477,7 @@ pub(crate) fn note_body_materialised(source_bytes: usize) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 pub(crate) fn body_bytes_since_flush() -> usize {
     with_gc_state(|state| state.body_bytes_since_flush.get())
 }
@@ -1874,6 +1877,7 @@ impl Property {
     }
     /// Overwrite a data property that holds a number with the number `n` (no drop needed).
     #[inline]
+    #[cfg(any(test, feature = "compiler"))]
     pub(crate) fn set_num_over_num(&mut self, n: f64) {
         debug_assert!(self.packed.as_num().is_some() && !n.is_nan());
         // SAFETY: a non-NaN number word holds no handle.

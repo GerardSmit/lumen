@@ -133,6 +133,7 @@ fn an_http_server_is_interrupted() {
 }
 
 #[test]
+#[cfg(feature = "bun")]
 fn a_bun_server_is_interrupted() {
     check(
         "Bun.serve",
@@ -156,6 +157,7 @@ fn a_socket_connected_to_a_silent_listener_is_interrupted() {
 }
 
 #[test]
+#[cfg(feature = "fetch")]
 fn a_fetch_to_a_silent_listener_is_interrupted() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

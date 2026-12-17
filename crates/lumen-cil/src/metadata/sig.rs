@@ -35,8 +35,9 @@ pub enum SigType {
     Var(u32),
     /// A generic parameter of the enclosing method.
     MVar(u32),
-    /// A multi-dimensional array: element type and rank.
-    Array(Box<SigType>, u32),
+    /// Bounds participate in signature matching even though array type
+    /// identity at run time depends only on element type and rank.
+    Array(Box<SigType>, Box<sg::ArrayShape>),
     SzArray(Box<SigType>),
     GenericInst { value_type: bool, def: Token, args: Vec<SigType> },
     FnPtr(Box<MethodSignature>),
@@ -72,7 +73,7 @@ impl SigType {
             T::Class(t) => SigType::Class(*t),
             T::Var(n) => SigType::Var(*n),
             T::MVar(n) => SigType::MVar(*n),
-            T::Array(e, shape) => SigType::Array(Box::new(Self::from_cildec(e)), shape.rank),
+            T::Array(e, shape) => SigType::Array(Box::new(Self::from_cildec(e)), Box::new(shape.clone())),
             T::SzArray(_, e) => SigType::SzArray(Box::new(Self::from_cildec(e))),
             T::GenericInst { is_value_type, def, args } => SigType::GenericInst {
                 value_type: *is_value_type,
@@ -119,20 +120,47 @@ impl SigType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct MethodSignature {
+/// A signature as read from metadata, or with each operand resolved
+/// to an exact runtime type (or a relocatable image type index).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MethodSignature<T = SigType> {
     pub has_this: bool,
     pub generic_arity: u32,
     /// An unmanaged calling convention (`delegate* unmanaged`, a `calli` to native code).
     pub unmanaged: bool,
-    pub ret: SigType,
-    pub params: Vec<SigType>,
+    /// A managed vararg definition has only fixed parameters. MemberRef
+    /// call sites additionally describe the arguments after the sentinel.
+    pub vararg: bool,
+    pub vararg_params: Vec<T>,
+    pub ret: T,
+    pub params: Vec<T>,
+}
+
+impl<T> MethodSignature<T> {
+    pub(crate) fn try_map_types<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<MethodSignature<U>, E> {
+        Ok(MethodSignature {
+            has_this: self.has_this,
+            generic_arity: self.generic_arity,
+            unmanaged: self.unmanaged,
+            vararg: self.vararg,
+            ret: f(&self.ret)?,
+            params: self.params.iter().map(&mut f).collect::<Result<_, _>>()?,
+            vararg_params: self.vararg_params.iter().map(f).collect::<Result<_, _>>()?,
+        })
+    }
+
+    pub(crate) fn types(&self) -> impl Iterator<Item = &T> {
+        std::iter::once(&self.ret).chain(&self.params).chain(&self.vararg_params)
+    }
 }
 
 impl MethodSignature {
     /// `void ()`.
     pub fn empty() -> MethodSignature {
-        MethodSignature { has_this: false, generic_arity: 0, unmanaged: false, ret: SigType::Void, params: Vec::new() }
+        MethodSignature {
+            has_this: false, generic_arity: 0, unmanaged: false, vararg: false,
+            vararg_params: Vec::new(), ret: SigType::Void, params: Vec::new(),
+        }
     }
 
     pub fn from_cildec(m: &sg::MethodSig<'_>) -> MethodSignature {
@@ -140,12 +168,15 @@ impl MethodSignature {
             has_this: m.has_this,
             generic_arity: m.calling_convention.generic_param_count(),
             unmanaged: m.calling_convention.is_unmanaged(),
+            vararg: m.calling_convention == sg::CallConv::VarArg,
+            vararg_params: m.vararg_params.iter().map(SigType::from_param).collect(),
             ret: SigType::from_param(&m.return_type),
             params: m.params.iter().map(SigType::from_param).collect(),
         }
     }
 
-    /// Arguments a call site pushes, `this` included.
+    /// Fixed arguments, including `this`. A vararg call site additionally
+    /// pushes the optional types in `vararg_params`.
     pub fn arg_count(&self) -> usize {
         self.params.len() + self.has_this as usize
     }

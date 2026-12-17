@@ -32,11 +32,22 @@ impl Watchdog {
 
     /// Interrupt `handle` once `ms` milliseconds have passed.
     pub fn start(handle: InterruptHandle, ms: u64) -> Watchdog {
+        Self::start_with(handle, ms, || {})
+    }
+
+    /// Run a host action after interrupting the engine. A CLI may need to
+    /// wake a blocking native operation or start an exit grace period.
+    pub fn start_with(
+        handle: InterruptHandle,
+        ms: u64,
+        after_interrupt: impl FnOnce() + Send + 'static,
+    ) -> Watchdog {
         let fired = Arc::new(AtomicBool::new(false));
         let flag = fired.clone();
         let deadline = Deadline::start("lumen-timeout", Duration::from_millis(ms), move || {
             flag.store(true, SeqCst);
             handle.interrupt();
+            after_interrupt();
         });
         Watchdog { ms, fired, _deadline: deadline }
     }
@@ -83,6 +94,18 @@ mod tests {
         }
         assert!(handle.is_interrupted());
         assert!(w.fired());
+    }
+
+    #[test]
+    fn host_action_observes_an_interrupted_handle() {
+        let handle = InterruptHandle::new();
+        let observer = handle.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watchdog = Watchdog::start_with(handle, 10, move || {
+            let _ = tx.send(observer.is_interrupted());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(30)).unwrap());
+        assert!(watchdog.fired());
     }
 
     #[test]

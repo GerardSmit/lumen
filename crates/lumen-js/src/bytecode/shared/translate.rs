@@ -370,7 +370,7 @@ fn writes_slots(op: &Op) -> bool {
 }
 
 /// The stack depth before every op (`None`: unreachable).
-fn depths(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), Bail> {
+fn depths<const RESUME: bool>(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), Bail> {
     let ops = &chunk.ops;
     let n = ops.len();
     let mut depth: Vec<Option<u32>> = vec![None; n + 1];
@@ -397,10 +397,23 @@ fn depths(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), Bail> {
         }
         let d = depth[pc].expect("queued");
         let op = &ops[pc];
-        if unsupported(op) {
+        let effect = if unsupported(op) {
+            #[cfg(not(feature = "aot-suspension"))]
             return Err(format!("{op:?}"));
-        }
-        let (mut pops, mut pushes) = chunk.jit_stack_effect(pc).ok_or_else(|| format!("{op:?}"))?;
+            #[cfg(feature = "aot-suspension")]
+            {
+                let supported = matches!(op, Op::InitialYield | Op::Yield | Op::Await);
+                #[cfg(feature = "aot-delegation")]
+                let supported = supported || matches!(op, Op::YieldDelegate(_));
+                if !RESUME || !supported {
+                    return Err(format!("{op:?}"));
+                }
+                chunk.resume_stack_effect(pc)
+            }
+        } else {
+            chunk.jit_stack_effect(pc)
+        };
+        let (mut pops, mut pushes) = effect.ok_or_else(|| format!("{op:?}"))?;
         let mut len = 1;
         if let Op::InEnv(_) = op {
             let (p2, q2) = chunk
@@ -432,7 +445,18 @@ fn depths(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), Bail> {
 
 /// Translate `chunk`, or say why it stays on the JS interpreter.
 pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
-    let (depth, max) = depths(chunk)?;
+    translate_mode::<false>(chunk)
+}
+
+// A resumable prototype is temporary compiler input. Never cache it on a
+// hosted chunk, whose stack interpreter owns generator and async semantics.
+#[cfg(feature = "aot-suspension")]
+pub(super) fn resumable(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
+    translate_mode::<true>(chunk)
+}
+
+fn translate_mode<const RESUME: bool>(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
+    let (depth, max) = depths::<RESUME>(chunk)?;
     let ns = chunk.n_slots;
     let s0 = ns + 1;
     // Two scratch registers above the deepest stack, or the argument window of an `ApplyArgs`.
@@ -496,6 +520,22 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
             pc += 1;
             continue;
         };
+        #[cfg(feature = "aot-delegation")]
+        if RESUME && matches!(chunk.ops[pc], Op::YieldDelegate(_)) {
+            let top = t.r(d as usize - 2);
+            t.ext(ext::OP, top, 2, 2, pc);
+            pc += 1;
+            continue;
+        }
+        #[cfg(feature = "aot-suspension")]
+        if RESUME && matches!(chunk.ops[pc], Op::InitialYield | Op::Await | Op::Yield) {
+            if !matches!(chunk.ops[pc], Op::InitialYield) {
+                let top = t.r(d as usize - 1);
+                t.ext(ext::OP, top, 1, 1, pc);
+            }
+            pc += 1;
+            continue;
+        }
         let len = t.op(pc, d as usize)?;
         if len == 2 {
             t.pc_map[pc + 1] = t.pc_map[pc];

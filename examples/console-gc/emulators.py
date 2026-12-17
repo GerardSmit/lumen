@@ -169,7 +169,8 @@ def enable_logging(profile, emulator):
                 "<check_update>false</check_update></content>\n")
     elif emulator == "ppsspp":
         path = profile / ".config/ppsspp/PSP/SYSTEM/ppsspp.ini"
-        text = "[Log]\nPrintfEnabled = True\nPrintfLevel = 4\n"
+        # Use the original PSP-1000 memory budget instead of the Slim default.
+        text = "[SystemParam]\nPSPModel = 0\n\n[Log]\nPrintfEnabled = True\nPrintfLevel = 4\n"
     elif emulator:
         raise ValueError(f"unknown logging preset {emulator}")
     else:

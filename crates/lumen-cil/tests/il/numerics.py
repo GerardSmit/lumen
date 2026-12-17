@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Run the original dotnet/runtime System.Numerics.Vectors xUnit assembly on Lumen."""
+"""Run a dotnet/runtime xUnit test assembly such as Vectors or Unsafe on Lumen."""
 
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import csv
+from contextlib import nullcontext
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 import xml.etree.ElementTree as ET
+
+from runtime import LLVM_METRICS, llvm_stats, resolve_runners, runner, runner_arguments, work_directory
 
 SOURCES = Path(__file__).with_name("numerics")
 
@@ -23,8 +24,8 @@ def build(args, work, name, source):
     project = directory / "Runner.csproj"
     shutil.copyfile(SOURCES / project.name, project)
     subprocess.run([args.dotnet, "build", project, "-c", "Release", "-o", directory / "out",
-                    "--nologo", "-v:q", "-p:TestDir=" + str(args.assembly.parent),
-                    "-p:TargetFramework=" + args.tfm],
+                    "--nologo", "-v:q", "-m:2", "-p:TestDir=" + str(args.assembly.parent),
+                    "-p:TestAssembly=" + str(args.assembly), "-p:TargetFramework=" + args.tfm],
                    cwd=directory, check=True, timeout=180)
     return directory / "out" / "Runner.dll"
 
@@ -32,7 +33,7 @@ def build(args, work, name, source):
 def discover(args, work):
     program = build(args, work, "discover", (SOURCES / "Discover.cs").read_text(encoding="utf-8"))
     manifest = work / "calls.tsv"
-    subprocess.run([args.dotnet, program, manifest], cwd=work, timeout=120, check=True)
+    subprocess.run([args.dotnet, program, manifest, args.assembly], cwd=work, timeout=120, check=True)
     with manifest.open(encoding="utf-8-sig") as src:
         rows = list(csv.reader(src, delimiter="\t"))
     if not rows:
@@ -93,23 +94,14 @@ def driver(rows):
     return '\n'.join([*lines, '}'])
 
 
-def run_range(exe, dll, start, end, mode, timeout, rows):
+def run_range(args, dll, start, end, mode, rows, summaries):
     """Retry the remainder in a fresh process after a VM error or crash."""
-    env = os.environ.copy()
-    for key in ("LUMEN_VM_JIT", "LUMEN_VM_JIT_LOG", "LUMEN_CIL_DISASM"):
-        env.pop(key, None)
-    if mode == "llvm":
-        env["LUMEN_VM_JIT_LOG"] = "1"
-    elif mode != "coreclr":
-        env["LUMEN_VM_JIT"] = mode
+    base, env = runner(args, mode, args.timeout, trace=True)
     results = []
     while start < end:
-        extra = [] if mode == "coreclr" else [f"--timeout={timeout * 1000}"]
-        if mode == "llvm":
-            extra.insert(0, "--llvm")
-        cmd = [exe, *extra, dll, str(start), str(end)]
+        cmd = [*base, dll, str(start), str(end)]
         try:
-            run = subprocess.run(cmd, cwd=dll.parent, env=env, timeout=timeout + 10,
+            run = subprocess.run(cmd, cwd=dll.parent, env=env, timeout=args.timeout + 10,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             output, errlog, code = run.stdout, run.stderr, run.returncode
         except subprocess.TimeoutExpired as err:
@@ -117,8 +109,16 @@ def run_range(exe, dll, start, end, mode, timeout, rows):
         # Check the entry for this exact fixture and test method. Installing
         # the generated dispatcher or an xUnit assertion alone does not count.
         errlines = errlog.decode(errors="replace").splitlines()
-        installed = {line.removeprefix("[vm-jit] ").removesuffix(": installed LLVM code")
-                     for line in errlines if line.startswith("[vm-jit] ") and line.endswith(": installed LLVM code")}
+        def methods(event):
+            suffix = f": {event} LLVM code"
+            return {line.removeprefix("[vm-jit] ").removesuffix(suffix)
+                    for line in errlines if line.startswith("[vm-jit] ") and line.endswith(suffix)}
+
+        installed = methods("installed")
+        entered = methods("entered")
+        summary = llvm_stats(errlog) if mode == "llvm" else {}
+        transfers = summary.get("vm_entries", 0)
+        first = start
         pending = False
         log = [line[:900] for line in errlines[-4:]]
         for line in output.decode(errors="replace").splitlines():
@@ -128,17 +128,21 @@ def run_range(exe, dll, start, end, mode, timeout, rows):
             elif pending and (line == "PASS" or line.startswith("FAIL ")):
                 entry = "::".join(rows[start][:2])
                 native = int(entry in installed) if mode == "llvm" else ""
-                results.append((start, mode, line[:4], line[5:][:900], native))
+                observed = int(entry in entered) if mode == "llvm" else ""
+                results.append((start, mode, line[:4], line[5:][:900], native, observed, transfers))
                 start += 1
                 pending = False
             else:
                 log.append(line[:900])
+        if mode == "llvm":
+            summaries.append([first, start, code, summary.get("installed", ""),
+                              *(summary.get(name, "") for name in LLVM_METRICS)])
         if start == end and code != 0:
             raise RuntimeError(f"{mode} exited {code} after its last case: {log[-2:]}")
         if start < end:
             if not pending or code == 0:
                 raise RuntimeError(f"{mode} stopped before reporting case {start}, exit {code}: {log[-2:]}")
-            results.append((start, mode, str(code), " ".join(log)[:900], ""))
+            results.append((start, mode, str(code), " ".join(log)[:900], "", "", transfers))
             start += 1
     return results
 
@@ -156,40 +160,27 @@ def chunks(rows, fixture, batch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--assembly", required=True, type=Path, help="built System.Numerics.Vectors.Tests.dll")
-    parser.add_argument("--lumen", type=Path, help="lumen-cil executable for off, eager and traces")
-    parser.add_argument("--cli", type=Path, help="lumen-cli built with cil for hosted LLVM")
+    runner_arguments(parser, timeout=300)
+    parser.add_argument("--assembly", required=True, type=Path,
+                        help="upstream xUnit DLL with public synchronous tests, e.g. System.Numerics.Vectors.Tests.dll")
     parser.add_argument("--xunit-console", type=Path, help="verify the row counts with xunit.console.dll")
-    parser.add_argument("--dotnet", default="dotnet", help="reference host and SDK")
-    parser.add_argument("--mode", action="append", choices=["off", "eager", "traces", "llvm"], help="repeatable")
     parser.add_argument("--fixture", action="append", help="e.g. Vector3Tests, repeatable")
-    parser.add_argument("--out", required=True, type=Path, help="CSV results, build directory created alongside")
     parser.add_argument("--invariant-names", action="store_true",
                         help="allow named cultures with invariant data in both hosts")
-    parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--batch", type=int, default=128, help="maximum number of rows per test process")
-    parser.add_argument("--timeout", type=int, default=300, help="seconds per test process")
     args = parser.parse_args()
-    modes = list(dict.fromkeys(args.mode or ["off", "eager"]))
-    if min(args.jobs, args.batch, args.timeout) < 1:
-        parser.error("--jobs, --batch and --timeout must be positive")
+    modes = resolve_runners(parser, args)
+    if args.batch < 1:
+        parser.error("--batch must be positive")
     args.assembly = args.assembly.resolve()
-    for mode in modes:
-        tool = "cli" if mode == "llvm" else "lumen"
-        exe = getattr(args, tool)
-        if not exe or not exe.is_file():
-            parser.error(f"--{tool} must point to a binary for {mode}")
-        setattr(args, tool, exe.resolve())
-    if not args.assembly.is_file() or not shutil.which(args.dotnet):
-        parser.error("check --assembly and --dotnet")
-    if args.assembly.name != "System.Numerics.Vectors.Tests.dll":
-        parser.error("--assembly should be System.Numerics.Vectors.Tests.dll")
-    args.dotnet = Path(shutil.which(args.dotnet)).resolve()
+    if args.assembly.suffix.lower() != ".dll" or not args.assembly.is_file():
+        parser.error("--assembly should point to a built xUnit test DLL")
     config = args.assembly.with_suffix(".runtimeconfig.json")
+    if not config.is_file() or not (args.assembly.parent / "xunit.core.dll").is_file():
+        parser.error("use the test build output directory with its runtimeconfig.json and xUnit dependencies")
     args.tfm = json.loads(config.read_text(encoding="utf-8-sig"))["runtimeOptions"]["tfm"]
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="numerics-", dir=args.out.parent)).resolve()
-    print(f"Numerics test work in {work}", flush=True)
+    work = work_directory(args, "numerics-")
+    print(f"{args.assembly.name} test work in {work}", flush=True)
     rows, dll = discover(args, work)
     missing = set(args.fixture or []) - {row[0].split(".")[-1] for row in rows}
     if missing:
@@ -200,30 +191,43 @@ def main():
 
     def test(batch):
         start, end = batch
-        results = run_range(args.dotnet, dll, start, end, "coreclr", args.timeout, rows)
-        for mode in modes:
-            exe = args.cli if mode == "llvm" else args.lumen
-            results.extend(run_range(exe, dll, start, end, mode, args.timeout, rows))
-        return results
+        summaries = []
+        results = []
+        for mode in ["coreclr", *modes]:
+            results.extend(run_range(args, dll, start, end, mode, rows, summaries))
+        return results, summaries
 
     reference = set()
     passed = Counter()
     native_entries = set()
+    observed_entries = set()
     tested = set()
-    with args.out.open("w", newline="", encoding="utf-8") as f, ThreadPoolExecutor(args.jobs) as pool:
+    stats_file = args.out.with_suffix(".llvm.csv")
+    intervals = stats_file.open("w", newline="", encoding="utf-8") if "llvm" in modes else nullcontext()
+    with intervals as metrics, args.out.open("w", newline="", encoding="utf-8") as f, ThreadPoolExecutor(args.jobs) as pool:
+        if metrics:
+            batch_csv = csv.writer(metrics)
+            batch_csv.writerow(["first", "end_exclusive", "exit", "installed", *LLVM_METRICS])
         out = csv.writer(f)
-        out.writerow(["id", "fixture", "method", "row", "mode", "result", "failure", "llvm_entry_installed"])
-        for results in pool.map(test, batches):
-            for i, mode, status, diag, native in results:
-                out.writerow([i, *rows[i][:3], mode, status, diag, native])
+        out.writerow(["id", "fixture", "method", "row", "mode", "result", "failure", "llvm_entry_installed",
+                      "llvm_entry_observed", "llvm_batch_vm_entries"])
+        for results, summaries in pool.map(test, batches):
+            if metrics:
+                batch_csv.writerows(summaries)
+                metrics.flush()
+            for i, mode, status, diag, native, observed, transfers in results:
+                out.writerow([i, *rows[i][:3], mode, status, diag, native, observed,
+                              transfers if mode == "llvm" else ""])
                 if mode == "llvm":
                     tested.add(tuple(rows[i][:2]))
                     if native:
                         native_entries.add(tuple(rows[i][:2]))
+                    if observed:
+                        observed_entries.add(tuple(rows[i][:2]))
                 if status == "PASS":
                     if mode == "coreclr":
                         reference.add(i)
-                    elif i in reference and (mode != "llvm" or native):
+                    elif i in reference and (mode != "llvm" or (native and observed and transfers > 0)):
                         passed[mode] += 1
             f.flush()
     print(f"CoreCLR {len(reference)}/{total} passed")
@@ -231,6 +235,8 @@ def main():
         print(f"{mode} {passed[mode]}/{len(reference)} passed among CoreCLR passes")
     if "llvm" in modes:
         print(f"LLVM installed {len(native_entries)}/{len(tested)} distinct test entry methods")
+        print(f"Observed LLVM execution in {len(observed_entries)}/{len(tested)} distinct test entry methods")
+        print(f"LLVM process counters in {stats_file}")
     return int(len(reference) != total or any(passed[m] != total for m in modes))
 
 

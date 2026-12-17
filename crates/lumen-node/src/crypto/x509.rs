@@ -347,8 +347,8 @@ pub(crate) mod bindings {
                     _ => lumen_crypto::RsaScheme::Pkcs1 { hash: h },
                 };
                 let key = lumen_crypto::RsaPublicKey { n, e };
-                lumen_crypto::backend()
-                    .rsa_verify(&key, &rsa_scheme, &hash::digest(h, data), signature)
+                lumen_crypto::try_backend()
+                    .and_then(|b| b.rsa_verify(&key, &rsa_scheme, &hash::digest(h, data), signature))
                     .unwrap_or(false)
             }
             SigScheme::Ecdsa(h) => {

@@ -33,7 +33,7 @@ fn candidate(rt: &Runtime, m: MethodId, f: &Value, ret: Option<Kind>, compound: 
     // NoInlining, Synchronized and NoOptimization all require a real call.
     if md.imp != MethodImpl::Il || md.is_virtual() || md.is_ctor() != ctor
         || md.impl_flags & (0x08 | 0x20 | 0x40) != 0 || md.sig().arg_count() > 8
-        || rt.debug.attached() || rt.ts.method_inst(m).is_some()
+        || rt.debug.attached() || rt.ts.method_inst(m).is_some() || rt.is_monitor_method(m)
         || ((ctor || md.is_static()) && rt.ts.ty(md.owner).cctor.is_some()
             && !rt.ts.initialises_lazily(md.owner))
     {

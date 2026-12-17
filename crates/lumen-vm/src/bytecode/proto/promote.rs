@@ -5,8 +5,8 @@
 //! use of every alias is accounted for. The interpreter, OSR, deoptimization and
 //! both native backends then see the same ordinary register bytecode.
 
-use super::super::jit::{MemWidth, MemoryBase, MemoryOp};
-use super::splice::{has, load_const, operands, rename, step_back};
+use super::super::{MemWidth, MemoryBase, MemoryOp};
+use super::operands::{has, load_const, operands, rename, step_back};
 use super::{decode, fold, insn, Builder, Insn, Lang, Op, Operand, Storage};
 
 /// One full-width numeric payload, with a matching zero in the constant pool.
@@ -33,17 +33,36 @@ pub trait FrameLayout: Lang {
     /// Transfer one field at a whole-value copy boundary. A store writes B
     /// to the field at A + offset. A load reads B + offset into A.
     fn frame_field(field: FrameField, offset: u32, a: u8, b: u8, store: bool) -> Option<Insn>;
+
+    /// A pure, non-throwing reinterpretation of a full numeric field.
+    /// The input and output already have identical widths. Return None if
+    /// registers cannot preserve every bit for this pair of language tags.
+    fn frame_bitcast(_from: u8, _to: u8, _dst: u8, _src: u8) -> Option<Insn> {
+        None
+    }
+}
+
+fn transfer<L: FrameLayout>(from: u8, to: u8, dst: u8, src: u8) -> Option<Insn> {
+    if from != to {
+        return L::frame_bitcast(from, to, dst, src);
+    }
+    Some(Insn {
+        word: insn::abc(Op::Move as u8, dst, src, 0),
+        aux: 0,
+        aux2: 0,
+        len: 1,
+    })
 }
 
 impl FrameSlot {
-    fn field(&self, base: MemoryBase, at: i32, tag: u8, width: MemWidth) -> Option<usize> {
+    fn field(&self, base: MemoryBase, at: i32, width: MemWidth) -> Option<usize> {
         if base.header.is_some() {
             return None;
         }
         let address = base.offset.checked_add(at)?;
         let mut offset = 0;
         for (n, field) in self.fields.iter().enumerate() {
-            if offset == address && field.tag == tag && field.width == width {
+            if offset == address && field.width == width {
                 return Some(n);
             }
             offset += size(field.width)?;
@@ -70,7 +89,6 @@ fn size(width: MemWidth) -> Option<i32> {
 struct Reg {
     slot: Option<usize>,
     offset: i32,
-    tag: Option<u8>,
     defined: bool,
     plain: bool,
 }
@@ -89,8 +107,8 @@ enum Change {
     Frame,
     Address(usize),
     Alias(usize),
-    Load(usize, usize),
-    Store(usize, usize),
+    Load(usize, usize, u8),
+    Store(usize, usize, u8),
     Copy(usize, Option<usize>),
 }
 
@@ -98,8 +116,109 @@ struct Item {
     pc: usize,
     i: Insn,
     change: Change,
+    /// Proven tag of the store source on every path reaching this instruction.
+    source: Option<u8>,
     /// An elided overwrite must still release an old managed value.
     drop_old: bool,
+}
+
+fn constant<'a, L: Lang>(b: &'a Builder<L>, i: &Insn) -> Option<&'a L::Value> {
+    match i.op() {
+        Some(Op::LoadK) => b.consts.get(i.du()),
+        Some(Op::LoadKX) => b.consts.get(i.aux as usize),
+        _ => None,
+    }
+}
+
+/// Keep only facts common to every predecessor. An unknown input is
+/// final, even if a later iteration observes a concrete type again.
+fn intersect(tags: &mut [Option<u8>], incoming: &[Option<u8>]) -> bool {
+    let mut changed = false;
+    for (tag, other) in tags.iter_mut().zip(incoming) {
+        if tag.is_some() && tag != other {
+            *tag = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Prove the source type of each store before removing its conversion to
+/// memory. Track permanent registers through joins. Scratch registers are
+/// always local to a block, as in the separate address escape analysis.
+fn store_sources<L: FrameLayout>(
+    b: &Builder<L>,
+    items: &mut [Item],
+    entry: &[bool],
+    temps: usize,
+    params: &[Option<u8>],
+) -> Option<()> {
+    // Only branch targets need saved inputs. Fallthrough remains in regs.
+    let mut incoming: Vec<Option<Box<[Option<u8>]>>> = vec![None; entry.len()];
+    let nargs = temps.min(params.len());
+    // Forward jumps settle in one sweep. Bound work on deeply nested or
+    // irreducible loops, declining the rewrite if any proof is unfinished.
+    for _ in 0..16 {
+        let mut regs = [None; 256];
+        regs[..nargs].copy_from_slice(&params[..nargs]);
+        let mut live = true;
+        let mut repeat = false;
+        for item in &mut *items {
+            if entry[item.pc] {
+                if let Some(tags) = &incoming[item.pc] {
+                    if live {
+                        intersect(&mut regs[..temps], tags);
+                    } else {
+                        regs[..temps].copy_from_slice(tags);
+                    }
+                    live = true;
+                }
+                regs[temps..].fill(None);
+            }
+            if !live {
+                continue;
+            }
+            let i = &item.i;
+            item.source = regs[i.b()];
+            if i.op() == Some(Op::Call) {
+                regs[i.a()..].fill(None);
+                continue;
+            }
+            let (ops, _) = operands::<L>(i)?;
+            // Read all operands before killing any input aliased by A.
+            let result = if ops[0] != Operand::Write {
+                None
+            } else if i.op() == Some(Op::Move) {
+                item.source
+            } else if let Some(MemoryOp::Load { tag, .. }) = i.is_ext().then(|| L::jit_memory(i)).flatten() {
+                Some(tag)
+            } else {
+                L::scalar_tag(i, constant(b, i), [item.source, regs[i.c()]])
+            };
+            for (op, r) in ops.into_iter().zip([i.a(), i.b(), i.c()]) {
+                match op {
+                    Operand::Write => regs[r] = if r == i.a() { result } else { None },
+                    Operand::Writes(n) => regs.get_mut(r..r + n as usize)?.fill(None),
+                    _ => {}
+                }
+            }
+            if let Some(target) = i.target(item.pc) {
+                let changed = match &mut incoming[target] {
+                    Some(tags) => intersect(tags, &regs[..temps]),
+                    edge @ None => {
+                        *edge = Some(regs[..temps].into());
+                        true
+                    }
+                };
+                repeat |= changed && target <= item.pc;
+            }
+            live = super::operands::falls_through(i);
+        }
+        if !repeat {
+            return Some(());
+        }
+    }
+    None
 }
 
 struct Plan<'a> {
@@ -118,9 +237,10 @@ impl Plan<'_> {
         }
     }
 
-    // Reject a mis-sized copy, reinterpretation, partial access, or store
-    // whose implicit conversion a plain register move would lose.
-    fn access(&self, i: &Insn, mem: Option<MemoryOp>) -> Option<Change> {
+    // A transfer must cover exactly one field or a whole compatible
+    // layout. Reject implicit narrowing and any unsupported bitcast here
+    // so unrelated slots can still be promoted.
+    fn access<L: FrameLayout>(&self, i: &Insn, mem: Option<MemoryOp>, source: Option<u8>) -> Option<Change> {
         let reg = |r: u8| self.regs[r as usize];
         match mem? {
             MemoryOp::Load {
@@ -130,10 +250,9 @@ impl Plan<'_> {
                 width,
             } if base.reg as usize == i.b() && dst as usize == i.a() => {
                 let s = reg(base.reg).slot?;
-                Some(Change::Load(
-                    s,
-                    self.slots[s].field(base, reg(base.reg).offset, tag, width)?,
-                ))
+                let n = self.slots[s].field(base, reg(base.reg).offset, width)?;
+                transfer::<L>(self.slots[s].fields[n].tag, tag, 0, 0)?;
+                Some(Change::Load(s, n, tag))
             }
             MemoryOp::Store {
                 base,
@@ -142,13 +261,12 @@ impl Plan<'_> {
                 width,
             } if base.reg as usize == i.a()
                 && src as usize == i.b()
-                && reg(src).tag == Some(tag) =>
+                && source == Some(tag) =>
             {
                 let s = reg(base.reg).slot?;
-                Some(Change::Store(
-                    s,
-                    self.slots[s].field(base, reg(base.reg).offset, tag, width)?,
-                ))
+                let n = self.slots[s].field(base, reg(base.reg).offset, width)?;
+                transfer::<L>(tag, self.slots[s].fields[n].tag, 0, 0)?;
+                Some(Change::Store(s, n, tag))
             }
             MemoryOp::Copy { dst, src, bytes }
                 if dst.reg as usize == i.a() && dst.offset == 0 && dst.header.is_none() =>
@@ -162,8 +280,15 @@ impl Plan<'_> {
                         return None;
                     }
                     let s = reg(src.reg).slot?;
-                    if reg(src.reg).offset != 0 || self.slots[s].fields != self.slots[d].fields {
+                    let (from, to) = (&self.slots[s].fields, &self.slots[d].fields);
+                    if reg(src.reg).offset != 0 || from.len() != to.len() {
                         return None;
+                    }
+                    for (a, b) in from.iter().zip(to) {
+                        if a.width != b.width {
+                            return None;
+                        }
+                        transfer::<L>(a.tag, b.tag, 0, 0)?;
                     }
                     Some(s)
                 } else {
@@ -180,25 +305,14 @@ impl Plan<'_> {
         b: &Builder<L>,
         lang: &L,
         anchor: usize,
+        params: &[Option<u8>],
     ) -> Option<(Vec<Item>, Vec<bool>)> {
         let mut items = Vec::new();
         let mut entry = vec![false; b.pc() + 1];
         let mut pc = 0;
         let mut last_backedge = 0;
-        // A read-only scalar parameter keeps its tag across loop headers.
-        // Writes anywhere in the method invalidate this simple proof.
-        let mut stable = self.regs.map(|r| r.tag);
         while pc < b.pc() {
             let i = decode::<L>(&b.code, pc)?;
-            let (ops, _) = operands::<L>(&i)?;
-            for (op, r) in ops.into_iter().zip([i.a(), i.b(), i.c()]) {
-                let n = match op {
-                    Operand::Write => 1,
-                    Operand::Writes(n) => n as usize,
-                    _ => continue,
-                };
-                stable.get_mut(r..r + n)?.fill(None);
-            }
             if i.is_ext() && L::ext_target_aux(&i).is_some() {
                 return None;
             }
@@ -213,11 +327,13 @@ impl Plan<'_> {
                 pc,
                 i,
                 change: Change::Keep,
+                source: None,
                 drop_old: false,
             });
             pc += i.len as usize;
         }
 
+        store_sources(b, &mut items, &entry, self.temps, params)?;
         let mut prologue = true;
         let mut first_owner = [usize::MAX; 256];
         let mut opened = false;
@@ -229,8 +345,7 @@ impl Plan<'_> {
                 // edge. Reject a live-in scratch operand, including a phi
                 // choosing between two different frame addresses.
                 self.regs[self.temps..].fill(Reg::default());
-                for (r, tag) in self.regs[..self.temps].iter_mut().zip(stable.iter()) {
-                    r.tag = *tag;
+                for r in &mut self.regs[..self.temps] {
                     r.plain = r.slot.is_some();
                 }
             }
@@ -293,7 +408,7 @@ impl Plan<'_> {
                     }
                 }
                 _ => {
-                    change = self.access(i, mem).unwrap_or(Change::Keep);
+                    change = self.access::<L>(i, mem, item.source).unwrap_or(Change::Keep);
                     // Field updates such as v.X += x take a short-lived
                     // interior address. Follow only a constant offset from
                     // a known slot and recheck the full width at each use.
@@ -319,18 +434,7 @@ impl Plan<'_> {
                             }
                         }
                     }
-                    out.tag = match mem {
-                        Some(MemoryOp::Load { tag, .. }) => Some(tag),
-                        _ => {
-                            let k = match i.op() {
-                                Some(Op::LoadK) => b.consts.get(i.du()),
-                                Some(Op::LoadKX) => b.consts.get(i.aux as usize),
-                                _ => None,
-                            };
-                            out.plain |= k.is_some_and(L::trivial);
-                            L::scalar_tag(i, k, [self.regs[i.b()].tag, self.regs[i.c()].tag])
-                        }
-                    };
+                    out.plain |= constant(b, i).is_some_and(L::trivial);
                 }
             }
             for (op, r) in fields
@@ -441,11 +545,10 @@ impl<L: FrameLayout> Builder<L> {
             high: high.max(temps).max(self.reserve as usize),
             keep_frame: false,
         };
-        for (r, reg) in plan.regs[..temps].iter_mut().enumerate() {
+        for reg in &mut plan.regs[..temps] {
             reg.defined = true;
-            reg.tag = params.get(r).copied().flatten();
         }
-        let (items, entry) = plan.scan(self, lang, anchor as usize)?;
+        let (items, entry) = plan.scan(self, lang, anchor as usize, params)?;
         let (code, to, added) = plan.emit::<L>(&items, &entry)?;
         self.code = code;
         self.remap_lines(&to);
@@ -455,14 +558,35 @@ impl<L: FrameLayout> Builder<L> {
 }
 
 impl Plan<'_> {
+    // A temporary may reuse its storage on a backedge. Promote it only
+    // when a full copy or a straight sequence of independent stores
+    // overwrites every field before any use. A single-field wrapper
+    // initialized through STIND is the smallest instance of this rule.
+    fn overwritten(&self, slot: usize, rest: &[Item]) -> bool {
+        if let Some(Change::Copy(d, src)) = rest.first().map(|item| item.change) {
+            return d == slot && src != Some(slot);
+        }
+        let count = self.slots[slot].fields.len();
+        if count == 0 || count > 64 {
+            return false;
+        }
+        let mut written = 0u64;
+        for item in rest.iter().take(count) {
+            let Change::Store(d, field, _) = item.change else { return false };
+            if d != slot || written & (1 << field) != 0 {
+                return false;
+            }
+            written |= 1 << field;
+        }
+        written.count_ones() as usize == count
+    }
+
     fn allocate(&mut self, items: &[Item]) -> Option<usize> {
-        // A temporary may reuse its storage on a backedge. Never invent
-        // initialization there: prove a complete overwrite at every use.
         for (n, item) in items.iter().enumerate() {
             if let Change::Address(s) = item.change {
                 if !self.states[s].local
                     && item.i.is_ext()
-                    && !matches!(items.get(n+1)?.change, Change::Copy(d, src) if d == s && src != Some(s))
+                    && !self.overwritten(s, &items[n + 1..])
                 {
                     self.states[s].escaped = true;
                 }
@@ -495,12 +619,6 @@ impl Plan<'_> {
         let first = |s: usize| self.states[s].first;
         let regs: [u8; 256] =
             std::array::from_fn(|r| (r + if r >= self.temps { added } else { 0 }) as u8);
-        let mov = |dst, src| Insn {
-            word: insn::abc(Op::Move as u8, dst, src, 0),
-            aux: 0,
-            aux2: 0,
-            len: 1,
-        };
         let mut out = Vec::with_capacity(items.len());
         let mut spans = Vec::with_capacity(items.len() + 1);
         for item in items {
@@ -522,11 +640,13 @@ impl Plan<'_> {
                         });
                     }
                 }
-                Change::Load(s, n) if first(s).is_some() => {
-                    out.push(mov(regs[i.a()], first(s)? + n as u8));
+                Change::Load(s, n, tag) if first(s).is_some() => {
+                    let from = self.slots[s].fields[n].tag;
+                    out.push(transfer::<L>(from, tag, regs[i.a()], first(s)? + n as u8)?);
                 }
-                Change::Store(s, n) if first(s).is_some() => {
-                    out.push(mov(first(s)? + n as u8, regs[i.b()]));
+                Change::Store(s, n, tag) if first(s).is_some() => {
+                    let to = self.slots[s].fields[n].tag;
+                    out.push(transfer::<L>(tag, to, first(s)? + n as u8, regs[i.b()])?);
                 }
                 Change::Copy(d, src) if first(d).is_some() || src.and_then(first).is_some() => {
                     // Copying a struct into an addressable argument or return
@@ -534,9 +654,12 @@ impl Plan<'_> {
                     let mut offset = 0;
                     for (n, f) in self.slots[d].fields.iter().enumerate() {
                         let field = |r: u8| r + n as u8;
+                        let source = src.map(|s| self.slots[s].fields[n]);
                         match (first(d).map(field), src.and_then(first).map(field)) {
                             (Some(dst), Some(src)) if dst == src => {}
-                            (Some(dst), Some(src)) => out.push(mov(dst, src)),
+                            (Some(dst), Some(src)) => {
+                                out.push(transfer::<L>(source?.tag, f.tag, dst, src)?)
+                            }
                             (Some(dst), None) if src.is_none() => {
                                 out.push(load_const(dst, f.zero as usize))
                             }
@@ -544,7 +667,9 @@ impl Plan<'_> {
                                 out.push(L::frame_field(*f, offset, dst, regs[i.b()], false)?)
                             }
                             (None, Some(src)) => {
-                                out.push(L::frame_field(*f, offset, regs[i.a()], src, true)?)
+                                // The source is in a register. Write its
+                                // original bits to the unpromoted buffer.
+                                out.push(L::frame_field(source?, offset, regs[i.a()], src, true)?)
                             }
                             (None, None) => return None,
                         }

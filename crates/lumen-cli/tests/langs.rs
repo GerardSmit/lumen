@@ -1,7 +1,7 @@
-//! One CLI for every language: `--lang`, the extension and the shebang pick JS, Python or Luau;
-//! files, `-e`, stdin, argv, exit codes and uncaught-error output follow each language.
+//! Language selection, disabled features, stdin, argv and exit status in the
+//! default CLI and individual frontend builds.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -38,26 +38,12 @@ fn run_with(args: &[&str], stdin: Option<&str>) -> Run {
         let mut pipe = child.stdin.take().unwrap();
         pipe.write_all(input.as_bytes()).unwrap();
     }
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let out_h = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_h = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let limit = Duration::from_secs(60);
-    let status = lumen_os::child::wait_timeout(&mut child, limit, Duration::from_millis(10))
-        .unwrap()
-        .unwrap_or_else(|| panic!("lumen-cli {args:?} did not exit within {limit:?}"));
+    let output = lumen_os::child::output_timeout(child, Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("lumen-cli {args:?} failed: {error}"));
     Run {
-        code: status.code(),
-        out: out_h.join().unwrap().replace("\r\n", "\n"),
-        err: err_h.join().unwrap().replace("\r\n", "\n"),
+        code: output.status.code(),
+        out: String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        err: String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"),
     }
 }
 
@@ -74,6 +60,7 @@ fn path(p: &PathBuf) -> &str {
     p.to_str().unwrap()
 }
 
+#[cfg(feature = "node")]
 #[test]
 fn javascript_from_a_file_eval_and_stdin() {
     let f = script(
@@ -188,11 +175,15 @@ mod python {
     }
 
     #[test]
-    fn javascript_only_commands_refuse_other_languages() {
+    fn compile_is_a_driver_command() {
         let r = run(&["--lang", "py", "compile", "x.py"]);
         assert_eq!(r.code, Some(2));
         assert!(
-            r.err.contains("'compile' is a JavaScript-only command"),
+            r.err.contains(if cfg!(any(feature = "aot", feature = "llvm")) {
+                "Use 'compile' directly"
+            } else {
+                "'compile' requires"
+            }),
             "{}",
             r.err
         );
@@ -309,6 +300,12 @@ mod gdscript {
     use super::*;
 
     #[test]
+    fn runs_the_entry_method() {
+        let file = script("answer.gd", "func main():\n\tprint(6 * 7)\n");
+        assert_eq!(ok(&run(&[path(&file)])), "42\n");
+    }
+
+    #[test]
     fn timeout_stops_loops_and_recursion() {
         let fib = "func fib(n):\n\tif n < 2:\n\t\treturn n\n\treturn fib(n - 1) + fib(n - 2)\n";
         let bodies = [
@@ -322,6 +319,15 @@ mod gdscript {
     }
 }
 
+#[cfg(feature = "pascal")]
+#[test]
+fn pascal_program_and_check_only() {
+    let file = script("answer.pas", "program Answer; begin WriteLn(IntToStr(6 * 7)); end.\n");
+    assert_eq!(ok(&run(&[path(&file)])), "42\n");
+    assert_eq!(ok(&run(&["--lang", "pascal", "--check", path(&file)])), "");
+}
+
+#[cfg(feature = "node")]
 #[test]
 fn javascript_exit_codes_and_errors() {
     assert_eq!(run(&["-e", "process.exit(3)"]).code, Some(3));
@@ -330,12 +336,14 @@ fn javascript_exit_codes_and_errors() {
     assert!(r.err.contains("Uncaught TypeError: boom"), "{}", r.err);
 }
 
+#[cfg(feature = "js")]
 #[test]
 fn lang_overrides_the_extension_for_javascript() {
     let f = script("really-js.py", "console.log('js says', 1 + 1);\n");
     assert_eq!(ok(&run(&["--lang", "js", path(&f)])), "js says 2\n");
 }
 
+#[cfg(feature = "js")]
 #[test]
 fn javascript_shebang_without_extension() {
     let f = script(
@@ -347,7 +355,10 @@ fn javascript_shebang_without_extension() {
 
 #[test]
 fn help_and_version_list_the_compiled_languages() {
-    let mut langs = vec!["js"];
+    let mut langs = Vec::new();
+    if cfg!(feature = "js") {
+        langs.push("js");
+    }
     if cfg!(feature = "py") {
         langs.push("py");
     }
@@ -399,4 +410,121 @@ fn luau_left_out_of_the_build() {
     let r = run(&[path(&f)]);
     assert_eq!(r.code, Some(2));
     assert!(r.err.contains("built without Luau support"), "{}", r.err);
+}
+
+#[cfg(not(feature = "js"))]
+#[test]
+fn no_javascript_frontend_or_host_commands() {
+    let path = script("disabled.mjs", "throw Error('must never run')");
+    for args in [
+        &["--lang", "js", "-e", "1"][..],
+        &["--lang", "js", "--help"],
+        &[path.to_str().unwrap()],
+    ] {
+        let r = run(args);
+        assert_eq!(r.code, Some(2));
+        assert!(r.err.contains("built without JavaScript support"), "{}", r.err);
+    }
+    for cmd in ["typed", "render"] {
+        let r = run(&[cmd]);
+        assert_eq!(r.code, Some(2));
+        assert!(r.err.contains("requires"), "{}", r.err);
+    }
+    let help = run(&["--help"]);
+    assert!(!ok(&help).contains("JavaScript"));
+    #[cfg(feature = "llvm")]
+    {
+        let r = run(&["compile", path.to_str().unwrap(), "--backend", "llvm"]);
+        assert_eq!(r.code, Some(1));
+        assert!(r.err.contains("built without JavaScript support"), "{}", r.err);
+    }
+}
+
+#[cfg(not(feature = "llvm"))]
+#[test]
+fn disabled_llvm_is_diagnosed_before_program_startup() {
+    let r = run(&["--llvm", "missing.dll"]);
+    assert_eq!(r.code, Some(2));
+    assert!(r.err.contains("built without LLVM support"), "{}", r.err);
+    assert!(!ok(&run(&["--help"])).contains("--llvm"));
+}
+
+#[cfg(feature = "cil")]
+#[path = "../../lumen-cil/tests/support/fixture.rs"]
+mod managed;
+
+#[cfg(feature = "cil")]
+#[test]
+fn runs_managed_code_with_value_arguments_and_returns() {
+    let Some(dll) = managed::build_for_installed_sdk("cil-cli-langs", r#"
+        using System.Numerics;
+        using System.Runtime.CompilerServices;
+        class Program {
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static Vector3 Advance(Vector3 p, Vector3 v) => p + v * 0.5f;
+            static void Main(string[] args) {
+                var p = Advance(new Vector3(3, 5, 7), new Vector3(2, 4, 6));
+                System.Console.WriteLine(args[0]);
+                System.Console.WriteLine((int)Vector3.Dot(p, new Vector3(2, 2, 2)));
+            }
+        }"#) else { return };
+    for args in [
+        &[path(&dll), "input"][..],
+        &["--lang", "cs", path(&dll), "input"],
+    ] {
+        assert_eq!(ok(&run(args)), "input\n42\n");
+    }
+}
+
+#[cfg(feature = "cil")]
+#[test]
+fn dll_reaches_the_cil_loader_with_and_without_language_selection() {
+    let input = script("invalid.dll", "invalid assembly");
+    for args in [
+        &[path(&input)][..],
+        &["--lang", "cs", path(&input)],
+        &["run", "--lang=dotnet", path(&input)],
+    ] {
+        let r = run(args);
+        assert_eq!(r.code, Some(1), "{}", r.err);
+        assert!(r.err.contains("lumen-cil:"), "{}", r.err);
+    }
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn js_module_preload_returns_to_the_entry_point() {
+    let preload = script("preload.mjs", "globalThis.factor = 6;");
+    let entry = script("main.mjs", "console.log(globalThis.factor * 7);");
+    let preload = path(&preload).replace('\\', "/");
+    assert_eq!(ok(&run(&["run", "--lang", "js", "--import", &preload, path(&entry)])), "42\n");
+}
+
+#[cfg(all(feature = "js", not(feature = "node")))]
+#[test]
+fn plain_js_can_print_and_load_es_modules_without_node_globals() {
+    assert_eq!(ok(&run(&["-p", "6 * 7"])), "42\n");
+    let r = run_with(
+        &["--input-type=module", "-"],
+        Some("console.log(typeof process, typeof require, typeof module);\n"),
+    );
+    assert_eq!(ok(&r), "undefined undefined undefined\n");
+}
+
+
+#[cfg(all(feature = "js", not(feature = "node")))]
+#[test]
+fn script_and_module_entries_without_node() {
+    let source = script("plain.js", "console.log(typeof process, typeof require, 'export');");
+    assert_eq!(ok(&run(&[path(&source)])), "undefined undefined export\n");
+    script("value.js", "export const n = 7;");
+    for (name, body) in [
+        ("importer.js", "/* front */ import { n } from './value.js'; console.log(n * 6);"),
+        ("caller.ts", "import { n } from './value.js'; const scale: number = 6; console.log(n * scale);"),
+        ("plain.ts", "const value: number = 7; console.log(value * 6);"),
+    ] {
+        let entry = script(name, body);
+        assert_eq!(ok(&run(&["--check", path(&entry)])), "");
+        assert_eq!(ok(&run(&[path(&entry)])), "42\n");
+    }
 }

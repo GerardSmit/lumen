@@ -754,6 +754,7 @@ mod idle_tests {
         assert_eq!(worker.join().unwrap(), 42);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn suspended_activation_resumes_after_the_quiet_trim_deadline() {
         let mut engine = crate::Engine::new();

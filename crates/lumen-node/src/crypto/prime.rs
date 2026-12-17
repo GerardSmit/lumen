@@ -39,7 +39,7 @@ pub(crate) mod bindings {
                 return Err(range_error("invalid options.rem"));
             }
         }
-        lumen_crypto::backend()
+        lumen_crypto::try_backend().map_err(send_error)?
             .prime_generate(bits, safe, add, rem)
             .map_err(send_error)
     }
@@ -66,7 +66,7 @@ pub(crate) mod bindings {
     }
 
     fn check(candidate: &[u8], checks: u32) -> Result<bool, SendError> {
-        lumen_crypto::backend()
+        lumen_crypto::try_backend().map_err(send_error)?
             .prime_check(candidate, checks)
             .map_err(send_error)
     }

@@ -24,17 +24,24 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "fetch")]
 use std::sync::{Arc, Mutex};
 
 use lumen_host::sysfs::PathExt as _;
+use lumen_js::source::string_literal as js_string_literal;
 
 /// The named exports of each builtin (`"node:fs"` -> `"appendFile appendFileSync …"`, from the
 /// node glue's `esm_exports.js`). A builtin's synthetic ESM source is built from its list when it
-/// is first imported ([`builtin_source`]), not for every builtin at startup.
-pub struct BuiltinModules(pub HashMap<String, &'static str>);
+/// is first imported (`builtin_source`), not for every builtin at startup.
+#[derive(Default)]
+pub struct BuiltinModules {
+    #[cfg(feature = "node")]
+    pub names: HashMap<String, &'static str>,
+}
 
 /// The synthetic ESM form of a builtin: the module object as the default export, and each listed
 /// name that is a plain identifier as a named export read from it at import time.
+#[cfg(feature = "node")]
 pub fn builtin_source(name: &str, exports: &str) -> String {
     // Builtin names (`fs/promises`) and identifiers need no escaping inside a string literal.
     let mut src =
@@ -58,20 +65,20 @@ const EXTENSIONS: [&str; 9] = [
 /// caller can drop the cached sources once the module graph they were fetched for has loaded. It
 /// owns everything (`'static`); the engine caches results by the canonical key we return, so
 /// returning a stable realpath per file is what dedupes shared dependencies.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(not(feature = "fetch"), target_arch = "wasm32"))]
 pub fn make_cached_loader(
     builtins: BuiltinModules,
 ) -> (
     impl Fn(&str, &str, Option<&str>) -> Option<(String, String)>,
     std::rc::Rc<LoaderCache>,
 ) {
-    make_cached_loader_with_resource_loader(builtins, default_network_module_resource)
+    make_cached_loader_with_resource_loader(builtins)
 }
 
 /// A loader bound to one immutable native fetch-routing and trust snapshot. This keeps network
 /// module requests on the same per-runtime routes as `fetch()` without consulting process-global
 /// DNS or trust configuration after the loader is created.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "fetch", not(target_arch = "wasm32")))]
 pub fn make_loader_with_fetch_config(
     builtins: BuiltinModules,
     fetch_config: lumen_web::FetchConfig,
@@ -80,7 +87,7 @@ pub fn make_loader_with_fetch_config(
 }
 
 /// [`make_loader_with_fetch_config`], with a cache handle for callers that load a complete graph.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub fn make_cached_loader_with_fetch_config(
     builtins: BuiltinModules,
     fetch_config: lumen_web::FetchConfig,
@@ -99,7 +106,7 @@ pub fn make_cached_loader_with_fetch_config(
 /// document loader. Missing cache entries retain the ordinary native loader behavior. Failed
 /// entries are remembered too, so a graph that was prepared asynchronously does not silently
 /// issue the same failed request again on the runtime thread.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub fn make_cached_loader_with_fetch_config_and_prefetched(
     builtins: BuiltinModules,
     fetch_config: lumen_web::FetchConfig,
@@ -119,13 +126,17 @@ pub fn make_cached_loader_with_fetch_config_and_prefetched(
     })
 }
 
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 type NetworkModuleResource = (String, Option<String>, Vec<u8>);
 
+#[cfg(feature = "fetch")]
 const PREFETCHED_MODULE_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(feature = "fetch")]
 const PREFETCHED_MODULE_ENTRIES: usize = 512;
 
 /// A successfully fetched module resource before ESM MIME, redirect-origin, and import-attribute
 /// policy are applied by the canonical ESM resolver.
+#[cfg(feature = "fetch")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrefetchedModuleResource {
     pub final_url: String,
@@ -134,6 +145,7 @@ pub struct PrefetchedModuleResource {
     pub script_context: Option<lumen_js::ClassicScriptContext>,
 }
 
+#[cfg(feature = "fetch")]
 #[derive(Default)]
 struct PrefetchedModuleState {
     entries: HashMap<String, PrefetchedModuleTypes>,
@@ -141,11 +153,13 @@ struct PrefetchedModuleState {
     pending: HashMap<(String,Option<String>),Arc<ModuleResourceFlight>>,
     bytes: usize,
 }
+#[cfg(feature = "fetch")]
 #[derive(Default)]
 struct PrefetchedModuleTypes {
     javascript: Option<Result<PrefetchedModuleResource,String>>,
     typed: HashMap<String,Result<PrefetchedModuleResource,String>>,
 }
+#[cfg(feature = "fetch")]
 impl PrefetchedModuleTypes {
     fn get(&self,kind:Option<&str>)->Option<&Result<PrefetchedModuleResource,String>> {
         match kind { None=>self.javascript.as_ref(),Some(kind)=>self.typed.get(kind) }
@@ -157,16 +171,19 @@ impl PrefetchedModuleTypes {
 
 /// Bounded, shareable resource snapshot populated by a browser's asynchronous module graph
 /// fetcher and consumed by the normal ESM resolver on the runtime thread.
+#[cfg(feature = "fetch")]
 #[derive(Clone, Default)]
 pub struct PrefetchedModuleResources {
     state: Arc<Mutex<PrefetchedModuleState>>,
 }
+#[cfg(feature = "fetch")]
 #[derive(Default)]
 struct ModuleResourceFlight {
     result: Mutex<Option<Result<PrefetchedModuleResource,String>>>,
     changed: std::sync::Condvar,
 }
 
+#[cfg(feature = "fetch")]
 impl PrefetchedModuleResources {
     /// Record one request URL/type and its actual final response. Browser request
     /// fragments remain part of identity even though HTTP does not transmit them.
@@ -253,6 +270,7 @@ impl PrefetchedModuleResources {
 /// This shares the ESM loader's scheme and same-origin rules with an embedder that prepares
 /// several module graphs concurrently. Non-network requests (builtins, data URLs, bare names)
 /// return `None` and remain the canonical resolver's responsibility.
+#[cfg(feature = "fetch")]
 pub fn resolve_network_module_request(specifier: &str, referrer: &str) -> Option<String> {
     let remote_relative = is_http_url(referrer)
         && (specifier.starts_with("./")
@@ -276,6 +294,7 @@ pub fn resolve_network_module_request(specifier: &str, referrer: &str) -> Option
 
 /// Browser URL resolution permits cross-origin URLs; canonical Fetch enforces
 /// CORS rather than the Node loader's same-origin restriction.
+#[cfg(feature = "fetch")]
 pub fn resolve_browser_module_request(specifier: &str, referrer: &str) -> Option<String> {
     let target = match lumen_common::url::parse(specifier, None) {
         Ok(target) => target,
@@ -286,7 +305,7 @@ pub fn resolve_browser_module_request(specifier: &str, referrer: &str) -> Option
     matches!(target.scheme.as_str(), "http" | "https").then(|| target.href())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 #[derive(Clone)]
 pub struct BrowserModuleClient {
     pub self_url: String,
@@ -297,7 +316,7 @@ pub struct BrowserModuleClient {
 }
 
 /// Plain captured data only: safe to move onto the host's existing I/O pool.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 #[derive(Clone)]
 pub struct BrowserModuleFetch {
     pub client: BrowserModuleClient,
@@ -309,7 +328,7 @@ pub struct BrowserModuleFetch {
     pub parser_inserted: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 impl BrowserModuleFetch {
     pub fn descendant(client: BrowserModuleClient, referrer: &str, context: Option<&lumen_js::ClassicScriptContext>) -> Self {
         Self {
@@ -329,7 +348,7 @@ impl BrowserModuleFetch {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 impl BrowserModuleClient {
     pub fn resolve(&self, specifier:&str, base:&str) -> Result<lumen_common::import_maps::Resolution,String> {
         if let Some(map)=&self.import_map {
@@ -344,7 +363,7 @@ impl BrowserModuleClient {
 }
 
 /// Fetch-policy failures retain their violation metadata for the client realm.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub fn fetch_browser_module_resource(url: &str, module_type:Option<&str>, fetch: &BrowserModuleFetch, config: &lumen_web::FetchConfig)
     -> (Result<PrefetchedModuleResource, String>, Vec<lumen_common::csp::Violation>) {
     let destination=match module_type {
@@ -413,7 +432,7 @@ pub fn fetch_browser_module_resource(url: &str, module_type:Option<&str>, fetch:
 /// Reuse the existing resource snapshot and canonical decoding. The map key is
 /// the requested URL (including its fragment) and module type, not response URL
 /// or fetch options. The response URL is the source/import-resolution base.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub fn make_browser_module_loader(
     client: impl Fn() -> Option<BrowserModuleClient> + 'static, config: lumen_web::FetchConfig,
     prefetched: PrefetchedModuleResources,
@@ -479,7 +498,7 @@ pub fn make_browser_module_loader(
 
 /// Prepare a browser graph on the existing host I/O pool. Parsing requests uses
 /// the engine's canonical module parser; no AST or JS handle crosses threads.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub struct BrowserModuleGraphRequest {
     pub url:String,
     pub module_type:Option<String>,
@@ -487,19 +506,19 @@ pub struct BrowserModuleGraphRequest {
 }
 /// One I/O completion. Parsing discovers authored requests but never resolves them or touches
 /// the Window's resolved-module set. It contains no engine/realm handles or JavaScript values.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub struct BrowserModuleGraphResource {
     request:BrowserModuleGraphRequest,
     resource:Result<PrefetchedModuleResource,String>,
     requests:Vec<lumen_js::ModuleRequest>,
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub struct BrowserModuleGraph {
     seen:std::collections::HashSet<(String,Option<String>)>,
     pending:usize,
     error:Option<String>,
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 impl BrowserModuleGraph {
     pub fn start(url:String,module_type:Option<String>,fetch:BrowserModuleFetch)->(Self,BrowserModuleGraphRequest) {
         let graph=Self {seen:std::collections::HashSet::from([(url.clone(),module_type.clone())]),pending:1,error:None};
@@ -530,7 +549,7 @@ impl BrowserModuleGraph {
         (self.pending==0).then(||self.error.clone().map_or(Ok(()),Err))
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub fn fetch_browser_module_graph_resource(request:BrowserModuleGraphRequest,config:&lumen_web::FetchConfig,
     resources:&PrefetchedModuleResources)->(BrowserModuleGraphResource,Vec<lumen_common::csp::Violation>) {
     let mut reports=Vec::new();
@@ -552,7 +571,7 @@ pub fn fetch_browser_module_graph_resource(request:BrowserModuleGraphRequest,con
     (BrowserModuleGraphResource {request,resource,requests},reports)
 }
 /// Synchronous hosts use the same phased algorithm on their own settings thread.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub fn prepare_browser_module_graph(root:&str,module_type:Option<&str>,fetch:BrowserModuleFetch,
     config:&lumen_web::FetchConfig,resources:&PrefetchedModuleResources)->(Result<(),String>,Vec<lumen_common::csp::Violation>) {
     let (mut graph,request)=BrowserModuleGraph::start(root.to_owned(),module_type.map(str::to_owned),fetch);
@@ -567,7 +586,7 @@ pub fn prepare_browser_module_graph(root:&str,module_type:Option<&str>,fetch:Bro
 /// Fetch one static module graph resource using the same route and trust snapshot as the runtime.
 /// HTTP status and content type are retained here; the resolver applies module MIME and final
 /// origin rules after it reads the prefetched response.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub fn fetch_network_module_resource(
     url: &str,
     fetch_config: &lumen_web::FetchConfig,
@@ -588,13 +607,9 @@ pub fn fetch_network_module_resource(
     })
 }
 
-#[cfg(target_arch = "wasm32")]
-fn default_network_module_resource(_url: &str) -> Option<NetworkModuleResource> {
-    None
-}
-
 fn make_cached_loader_with_resource_loader(
     builtins: BuiltinModules,
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     load_resource: impl Fn(&str) -> Option<NetworkModuleResource> + 'static,
 ) -> (
     impl Fn(&str, &str, Option<&str>) -> Option<(String, String)>,
@@ -604,7 +619,11 @@ fn make_cached_loader_with_resource_loader(
     let handle = std::rc::Rc::clone(&cache);
     let loader = move |specifier: &str, referrer: &str, attr_type: Option<&str>| {
         cache.resolve(specifier, referrer, attr_type, |s, r, a| {
-            resolve(s, r, &builtins, a, &load_resource)
+            resolve(
+                s, r, &builtins, a,
+                #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+                &load_resource,
+            )
         })
     };
     (loader, handle)
@@ -871,14 +890,24 @@ fn resolve(
     referrer: &str,
     builtins: &BuiltinModules,
     attr_type: Option<&str>,
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     load_resource: &dyn Fn(&str) -> Option<NetworkModuleResource>,
 ) -> Option<(String, String)> {
-    // Builtins: `node:fs` or a bare `fs`/`path`/… name.
-    let bare = specifier.strip_prefix("node:").unwrap_or(specifier);
-    let key = format!("node:{bare}");
-    if let Some(exports) = builtins.0.get(&key) {
-        let src = builtin_source(bare, exports);
-        return Some((key, src));
+    #[cfg(feature = "node")]
+    {
+        let bare = specifier.strip_prefix("node:").unwrap_or(specifier);
+        let key = format!("node:{bare}");
+        if let Some(exports) = builtins.names.get(&key) {
+            let src = builtin_source(bare, exports);
+            return Some((key, src));
+        }
+    }
+    #[cfg(not(feature = "node"))]
+    {
+        let _ = builtins;
+        if specifier.starts_with("node:") {
+            return None;
+        }
     }
 
     if let Some(source) = data_url_module(specifier) {
@@ -899,7 +928,11 @@ fn resolve(
             return None;
         }
         if Path::new(specifier).is_absolute() || specifier.starts_with("file://") {
-            return resolve(specifier, "", builtins, attr_type, load_resource);
+            return resolve(
+                specifier, "", builtins, attr_type,
+                #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+                load_resource,
+            );
         }
         let cwd = lumen_host::sysfs::current_dir().ok()?;
         let (file, is_esm_pkg) = resolve_node_modules(specifier, &cwd)?;
@@ -916,11 +949,11 @@ fn resolve(
             || specifier.starts_with('?')
             || specifier.starts_with('#'));
     if is_http_url(specifier) || remote_relative {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(not(feature = "fetch"), target_arch = "wasm32"))]
         {
             return None;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
         {
             let requested_url = resolve_network_module_request(specifier, referrer)?;
             let requested_fragment = lumen_common::url::parse(specifier, Some(referrer))
@@ -1027,6 +1060,7 @@ fn strip_url_fragment(value: &str) -> String {
     }
 }
 
+#[cfg(feature = "fetch")]
 fn url_origin(value: &str) -> Option<String> {
     let url = lumen_common::url::parse(value, None).ok()?;
     matches!(url.scheme.as_str(), "http" | "https").then(|| url.origin())
@@ -1076,28 +1110,6 @@ fn strip_file_scheme(s: &str) -> std::borrow::Cow<'_, str> {
     }
     let out = lumen_common::codec::percent_decode(rest.as_bytes());
     std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).
-fn js_string_literal(text: &str) -> String {
-    let mut lit = String::with_capacity(text.len() + 2);
-    lit.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => lit.push_str("\\\""),
-            '\\' => lit.push_str("\\\\"),
-            '\n' => lit.push_str("\\n"),
-            '\r' => lit.push_str("\\r"),
-            '\u{2028}' => lit.push_str("\\u2028"),
-            '\u{2029}' => lit.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => {
-                lit.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => lit.push(c),
-        }
-    }
-    lit.push('"');
-    lit
 }
 
 /// Read a file for an attribute import. `text`/`json` decode as UTF-8 the way the web platform's
@@ -1273,6 +1285,8 @@ fn package_dir(parent: &Path, name: &str) -> PathBuf {
 /// Turn a resolved file into `(canonical_key, source)`. `.mjs`/`.js` are real ESM; `.json`
 /// and (when `cjs_default`) `.cjs`/CJS packages get a synthetic default-export wrapper.
 fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
+    #[cfg(not(feature = "node"))]
+    let _ = cjs_default;
     let key = canonical_key(file);
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
     match ext {
@@ -1291,20 +1305,25 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
         "mjs" => Some((key.clone(), lumen_host::sysfs::read_to_string(file).ok()?)),
         // The bare engine parses JSX/TSX natively, keeping the original source coordinates.
         "jsx" | "tsx" => Some((key, lumen_host::sysfs::read_to_string(file).ok()?)),
+        #[cfg(feature = "node")]
         "cjs" => Some((key.clone(), cjs_wrapper(&key, source_of(file)))),
+        #[cfg(not(feature = "node"))]
+        "cjs" | "cts" => None,
         // TypeScript: the engine parses it itself by the key's extension (Node's strip-only
         // semantics, every offset kept; `require` of a `.cts`/CJS `.ts` goes through
         // node:module, which compiles it the same way). Syntax it cannot run throws Node's
         // SyntaxError when the module is parsed.
         "mts" => Some((key, lumen_host::sysfs::read_to_string(file).ok()?)),
+        #[cfg(feature = "node")]
         "cts" => Some((key.clone(), cjs_wrapper(&key, source_of(file)))),
+        #[cfg(feature = "node")]
         _ if cjs_default => {
             let text = source_of(file);
             // Node's syntax detection: a `.js`/`.ts` file outside any package "type" that only
             // parses as a module (it has `import`/`export`) is ESM after all.
             if (ext == "js" || ext == "ts")
                 && package_type_of(file).is_none()
-                && detect_module_syntax(&text, ext == "ts")
+                && lumen_js::source::has_module_syntax(&text, ext == "ts")
             {
                 return Some((key, text));
             }
@@ -1317,61 +1336,39 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
     }
 }
 
-/// Whether a resolved file loads as ESM: `.mjs`/`.mts` always, `.cjs`/`.cts` never, and
-/// `.js`/`.ts` per the nearest enclosing `package.json` `"type"` (absent ⇒ CommonJS, Node's
-/// default).
-pub(crate) fn file_is_esm(file: &Path) -> bool {
-    match file.extension().and_then(|e| e.to_str()) {
-        Some("mjs" | "mts") => true,
+/// Classify a file by extension and the nearest package's own type field.
+/// Pass the source when it is already available for syntax detection.
+pub fn is_module_entry(file: &Path, source: Option<&str>) -> bool {
+    let ext = file.extension().and_then(|e| e.to_str());
+    match ext {
+        Some("mjs" | "mts" | "jsx" | "tsx") => true,
         Some("cjs" | "cts") => false,
-        _ => {
-            let mut dir = file.parent();
-            while let Some(d) = dir {
-                if let Some(ty) = dir_package_type(d) {
-                    return ty.as_deref() == Some("module");
+        _ => match package_type_of(file) {
+            Some(ty) => ty == "module",
+            None => {
+                #[cfg(feature = "compiler")]
+                if let (Some("js" | "ts"), Some(text)) = (ext, source) {
+                    return lumen_js::source::has_module_syntax(text, ext == Some("ts"));
                 }
-                dir = d.parent();
+                #[cfg(not(feature = "compiler"))]
+                let _ = source;
+                false
             }
-            false
-        }
+        },
     }
 }
 
-/// The nearest enclosing package.json's `"type"` field (`None` when absent — or no package).
+pub(crate) fn file_is_esm(file: &Path) -> bool {
+    is_module_entry(file, None)
+}
+
+/// Stop at the first package, even when it has no type field.
 fn package_type_of(file: &Path) -> Option<String> {
-    let mut dir = file.parent();
-    while let Some(d) = dir {
-        if let Some(ty) = dir_package_type(d) {
-            return ty;
-        }
-        dir = d.parent();
-    }
-    None
-}
-
-/// Whether `src` is ESM by Node's detection rule: it has module syntax and does not parse as a
-/// CommonJS body. The textual pre-check — a line that starts with an `import`/`export`
-/// declaration or uses `import.meta` — keeps ordinary CommonJS to no extra parse at all; only a
-/// candidate is test-parsed as a script. (A file that is neither is left to the module parser,
-/// which reports its syntax error.)
-fn detect_module_syntax(src: &str, ts: bool) -> bool {
-    let candidate = src.lines().any(|line| {
-        let l = line.trim_start();
-        let after = |kw: &str| l.strip_prefix(kw).and_then(|r| r.chars().next());
-        matches!(
-            after("import"),
-            Some(' ' | '\t' | '{' | '*' | '"' | '\'' | '.')
-        ) || matches!(after("export"), Some(' ' | '\t' | '{' | '*'))
-    });
-    candidate
-        && if ts {
-            !lumen_js::typescript::parses_as_commonjs(src)
-        } else {
-            lumen_js::compile_snapshot(src).is_err()
-        }
+    file.parent()?.ancestors().find_map(dir_package_type).flatten()
 }
 
 /// Read a file's source (empty on failure — the wrapper still yields a working default export).
+#[cfg(feature = "node")]
 fn source_of(file: &Path) -> String {
     lumen_host::sysfs::read_to_string(file).unwrap_or_default()
 }
@@ -1379,60 +1376,19 @@ fn source_of(file: &Path) -> String {
 /// A synthetic ESM module bridging a CommonJS file: `require(path)`'s result is the default
 /// export, and each export name statically discovered in the source becomes a live named export.
 /// This is the cjs-module-lexer interop that lets `import { x } from './cjs-file'` link.
+#[cfg(feature = "node")]
 fn cjs_wrapper(abs_path: &str, source: String) -> String {
-    let mut out = format!(
-        "const __m = globalThis.require({});\nexport default __m;\n",
-        crate::js_source_string(abs_path)
-    );
-    let mut names = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    collect_cjs_exports(&source, Path::new(abs_path), 0, &mut names, &mut seen);
-    for name in names {
-        // `export const NAME = __m["NAME"];` — a live binding onto the CJS export (undefined if
-        // the static scan over-approximated, which is harmless).
-        out.push_str(&format!(
-            "export const {name} = __m[{}];\n",
-            crate::js_source_string(&name)
-        ));
-    }
-    out
+    let names = lumen_js::source::cjs_export_names(&source, Path::new(abs_path), |file, spec| {
+        let target = resolve_relative_cjs(&file.parent()?.join(spec))?;
+        let text = lumen_host::sysfs::read_to_string(&target).ok()?;
+        Some((target, text))
+    });
+    lumen_js::source::cjs_facade(&names, Some(abs_path))
 }
-
-/// Discover a CJS module's export names, following `module.exports = require('./x')` /
-/// `Object.assign(module.exports, require('./x'))` re-exports transitively (bounded depth) — the
-/// pattern that indirection files like `react-dom/server.js` use. `file` is the module being
-/// scanned, so relative re-export targets can be resolved and read.
-fn collect_cjs_exports(
-    src: &str,
-    file: &Path,
-    depth: u32,
-    names: &mut Vec<String>,
-    seen: &mut std::collections::HashSet<String>,
-) {
-    for name in scan_cjs_exports(src) {
-        add_export(names, seen, &name);
-    }
-    if depth >= 4 {
-        return; // guard against cycles / pathological chains
-    }
-    for spec in reexport_requires(src) {
-        if !spec.starts_with('.') {
-            continue; // only follow relative re-exports (a bare package is its own module)
-        }
-        if let Some(target) = file
-            .parent()
-            .and_then(|d| resolve_relative_cjs(&d.join(&spec)))
-        {
-            if let Ok(sub) = lumen_host::sysfs::read_to_string(&target) {
-                collect_cjs_exports(&sub, &target, depth + 1, names, seen);
-            }
-        }
-    }
-}
-
 /// Resolve a relative `require` target to a file (exact, then `.js`/`.cjs`/`.json` *appended*,
 /// then `index.js`), for re-export following. Extensions are appended, not substituted, so
 /// `require('./server.node')` resolves to `server.node.js` rather than `server.js`.
+#[cfg(feature = "node")]
 fn resolve_relative_cjs(base: &Path) -> Option<PathBuf> {
     let base = normalize(base);
     if base.fs_is_file() {
@@ -1448,268 +1404,6 @@ fn resolve_relative_cjs(base: &Path) -> Option<PathBuf> {
     }
     let index = base.join("index.js");
     index.fs_is_file().then_some(index)
-}
-
-/// The relative specifiers a module re-exports wholesale: `module.exports = require('X')`,
-/// `Object.assign(module.exports, require('X'))` and TypeScript's `__exportStar(require('X'),
-/// exports)` / `__export(require('X'))` (also through `tslib`), as cjs-module-lexer detects them.
-fn reexport_requires(src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, _) in src.match_indices("require(") {
-        // Look back for a `module.exports =`, `Object.assign(module.exports,` or a TypeScript
-        // star-export helper call just before.
-        let before = src[..i].trim_end();
-        let is_reexport = before.ends_with("module.exports =")
-            || before.ends_with("module.exports=")
-            || before.ends_with("Object.assign(module.exports,")
-            || before.ends_with("Object.assign(exports,")
-            || before.ends_with("__exportStar(")
-            || before.ends_with("__export(");
-        if !is_reexport {
-            continue;
-        }
-        let after = &src[i + "require(".len()..];
-        if let Some(spec) = leading_string_literal(after.trim_start()) {
-            out.push(spec);
-        }
-    }
-    out
-}
-
-/// Statically discover a CommonJS module's export names — the cjs-module-lexer heuristic. Handles
-/// the two dominant shapes: direct assignment (`exports.X =` / `module.exports.X =`) and the
-/// `Object.defineProperty(exports, "X", …)` that transpiled ESM emits. A miss just means a name
-/// isn't re-exported (same as before); a false positive is a harmless `undefined` export.
-fn scan_cjs_exports(src: &str) -> Vec<String> {
-    let bytes = src.as_bytes();
-    let mut names: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    // `exports.NAME =` and `module.exports.NAME =` (the `module.` prefix is subsumed).
-    for (i, _) in src.match_indices("exports.") {
-        let start = i + "exports.".len();
-        let name = read_ident(bytes, start);
-        if !name.is_empty() && next_is_assignment(bytes, start + name.len()) {
-            add_export(&mut names, &mut seen, &name);
-        }
-    }
-
-    // `Object.defineProperty(exports, "NAME", …)` — the transpiler pattern.
-    for (i, _) in src.match_indices("defineProperty(") {
-        let rest = &src[i + "defineProperty(".len()..];
-        let rest = rest.trim_start();
-        let rest = rest
-            .strip_prefix("module.exports")
-            .or_else(|| rest.strip_prefix("exports"));
-        if let Some(rest) = rest {
-            let rest = rest.trim_start();
-            if let Some(rest) = rest.strip_prefix(',') {
-                if let Some(name) = leading_string_literal(rest.trim_start()) {
-                    add_export(&mut names, &mut seen, &name);
-                }
-            }
-        }
-    }
-
-    // `module.exports = { a, b: … }` — including the `0 && (module.exports = { … })` hint that
-    // bundlers (esbuild, tsc) emit specifically for CJS export lexers.
-    for (i, _) in src.match_indices("module.exports") {
-        let rest = src[i + "module.exports".len()..].trim_start();
-        if let Some(rest) = rest.strip_prefix('=') {
-            if let Some(rest) = rest.trim_start().strip_prefix('{') {
-                for key in object_key_list(rest) {
-                    add_export(&mut names, &mut seen, &key);
-                }
-            }
-        }
-    }
-
-    // `__export(target, { name: () => name, … })` — the esbuild/tsc re-export helper.
-    for (i, _) in src.match_indices("__export(") {
-        let rest = &src[i + "__export(".len()..];
-        if let Some(comma) = rest.find(',') {
-            if let Some(obj) = rest[comma + 1..].trim_start().strip_prefix('{') {
-                for key in object_key_list(obj) {
-                    add_export(&mut names, &mut seen, &key);
-                }
-            }
-        }
-    }
-
-    names
-}
-
-/// The top-level keys of an object literal, given the text just past its opening `{`. Handles
-/// shorthand (`{ a, b }`), `key:` pairs, string keys, and nested braces/brackets/parens/strings.
-fn object_key_list(after_brace: &str) -> Vec<String> {
-    let b = after_brace.as_bytes();
-    let mut keys = Vec::new();
-    let mut depth = 1usize; // already inside the outer `{`
-    let mut expect_key = true;
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        match c {
-            b'{' | b'[' | b'(' => {
-                depth += 1;
-                expect_key = false;
-                i += 1;
-            }
-            b'}' | b']' | b')' => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            b'"' | b'\'' | b'`' => {
-                let quote = c;
-                let start = i + 1;
-                let mut j = start;
-                while j < b.len() && b[j] != quote {
-                    if b[j] == b'\\' {
-                        j += 1;
-                    }
-                    j += 1;
-                }
-                if expect_key && depth == 1 {
-                    keys.push(String::from_utf8_lossy(&b[start..j.min(b.len())]).into_owned());
-                    expect_key = false;
-                }
-                i = j + 1;
-            }
-            b',' if depth == 1 => {
-                expect_key = true;
-                i += 1;
-            }
-            b':' if depth == 1 => {
-                expect_key = false;
-                i += 1;
-            }
-            _ => {
-                if expect_key && depth == 1 && (c.is_ascii_alphabetic() || c == b'_' || c == b'$') {
-                    let name = read_ident(b, i);
-                    i += name.len();
-                    keys.push(name);
-                    expect_key = false;
-                } else {
-                    i += 1;
-                }
-            }
-        }
-    }
-    keys
-}
-
-fn add_export(names: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, name: &str) {
-    if is_export_ident(name) && seen.insert(name.to_string()) {
-        names.push(name.to_string());
-    }
-}
-
-/// Read a JS identifier starting at `pos`.
-fn read_ident(bytes: &[u8], pos: usize) -> String {
-    let mut end = pos;
-    while end < bytes.len() {
-        let c = bytes[end];
-        let ok = c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
-        if !ok {
-            break;
-        }
-        end += 1;
-    }
-    String::from_utf8_lossy(&bytes[pos..end]).into_owned()
-}
-
-/// Whether the next non-space token at `pos` is a plain `=` (assignment) rather than `==`/`=>`.
-fn next_is_assignment(bytes: &[u8], mut pos: usize) -> bool {
-    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
-        pos += 1;
-    }
-    pos < bytes.len()
-        && bytes[pos] == b'='
-        && bytes.get(pos + 1) != Some(&b'=')
-        && bytes.get(pos + 1) != Some(&b'>')
-}
-
-/// The contents of a leading `"…"`/`'…'` string literal (no escapes handled — export names are
-/// plain identifiers in practice).
-fn leading_string_literal(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let quote = *bytes.first()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    let rest = &s[1..];
-    let end = rest.find(quote as char)?;
-    Some(rest[..end].to_string())
-}
-
-/// A valid, non-reserved identifier usable as an `export const` name (excludes `default` and
-/// the transpiler marker `__esModule`).
-fn is_export_ident(name: &str) -> bool {
-    if name.is_empty() || name == "default" || name == "__esModule" {
-        return false;
-    }
-    let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-        return false;
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-    {
-        return false;
-    }
-    !is_reserved_word(name)
-}
-
-/// ES reserved words that cannot be `export const` binding names.
-fn is_reserved_word(name: &str) -> bool {
-    matches!(
-        name,
-        "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "debugger"
-            | "default"
-            | "delete"
-            | "do"
-            | "else"
-            | "enum"
-            | "export"
-            | "extends"
-            | "false"
-            | "finally"
-            | "for"
-            | "function"
-            | "if"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "new"
-            | "null"
-            | "return"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "true"
-            | "try"
-            | "typeof"
-            | "var"
-            | "void"
-            | "while"
-            | "with"
-            | "yield"
-            | "let"
-            | "static"
-            | "await"
-    )
 }
 
 /// Relative targets only; external private targets remain unsupported.
@@ -1870,7 +1564,7 @@ fn normalize(p: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     #[test]
     fn specification_browser_module_response_options_and_typed_resource_identity_survive_reuse() {
         use super::*;
@@ -1948,8 +1642,10 @@ mod tests {
         assert_eq!(resolve_browser_module_request("https://other.test/module.js#fragment","https://page.test/source.js").as_deref(),Some("https://other.test/module.js#fragment"));
     }
 
+    #[cfg(all(feature = "fetch", feature = "compiler", not(target_arch = "wasm32")))]
     #[test]
     fn specification_import_maps_graph_io_returns_requests_before_settings_thread_resolution() {
+        use super::*;
         let map=lumen_common::import_maps::ImportMapState::shared();
         let client=BrowserModuleClient {self_url:"https://page.test/document".into(),origin:"https://page.test".into(),
             referrer_policy:lumen_common::referrer::ReferrerPolicy::Origin,policies:Arc::new(lumen_common::csp::PolicySet::default()),import_map:Some(map.clone())};
@@ -1970,8 +1666,10 @@ mod tests {
         assert!(matches!(graph.outcome(),Some(Ok(()))));
     }
 
+    #[cfg(all(feature = "fetch", feature = "compiler", not(target_arch = "wasm32")))]
     #[test]
     fn specification_import_maps_actual_async_graph_resolution_integrity_and_typed_cache() {
+        use super::*;
         let state=lumen_common::import_maps::ImportMapState::shared();
         state.lock().unwrap().register(lumen_common::import_maps::ImportMap::parse(
             r#"{"imports":{"mapped":"data:text/javascript,export%20const%20value%3D9%3B","blocked":null}}"#,"https://page.test/document").unwrap()).unwrap();
@@ -1991,7 +1689,7 @@ mod tests {
         assert!(state.lock().unwrap().resolve("blocked",root).is_err());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", feature = "compiler", not(target_arch = "wasm32")))]
     #[test]
     fn specification_browser_module_repeated_typed_imports_settle_and_retry_failed_mime() {
         use super::*;
@@ -2084,19 +1782,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "node")]
     fn typescript_star_exports_are_followed_as_reexports() {
-        use super::*;
         let src = r#"__exportStar(require("./convenience/constants.js"), exports);
 tslib_1.__exportStar(require('./b'), exports);
 __export(require("./c"));
 const x = require("./not-a-reexport");"#;
         assert_eq!(
-            reexport_requires(src),
+            lumen_js::source::scan_cjs_exports(src).reexports,
             ["./convenience/constants.js", "./b", "./c"]
         );
     }
 
     #[test]
+    #[cfg(feature = "fetch")]
     fn network_request_resolution_preserves_query_and_drops_fragment() {
         assert_eq!(
             super::resolve_network_module_request(
@@ -2123,6 +1822,7 @@ const x = require("./not-a-reexport");"#;
     }
 
     #[test]
+    #[cfg(feature = "fetch")]
     fn prefetched_module_resources_are_bounded_and_remember_failures() {
         use super::{PrefetchedModuleResource, PrefetchedModuleResources};
 
@@ -2170,14 +1870,13 @@ const x = require("./not-a-reexport");"#;
             .is_err());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     #[test]
     fn canonical_esm_loader_consumes_prefetched_redirected_resource_without_network_fallback() {
         use super::{
             make_cached_loader_with_fetch_config_and_prefetched, BuiltinModules,
             PrefetchedModuleResource, PrefetchedModuleResources,
         };
-        use std::collections::HashMap;
 
         let mut config = lumen_web::FetchConfig::default();
         config.set_require_routes(true);
@@ -2194,7 +1893,7 @@ const x = require("./not-a-reexport");"#;
             )
             .unwrap();
         let (loader, _cache_handle) = make_cached_loader_with_fetch_config_and_prefetched(
-            BuiltinModules(HashMap::new()),
+            BuiltinModules::default(),
             config,
             cache,
         );
@@ -2212,6 +1911,7 @@ const x = require("./not-a-reexport");"#;
     }
 
     #[test]
+    #[cfg(feature = "compiler")]
     fn malformed_jsx_dependency_reports_native_parse_error() {
         let file = std::env::temp_dir().join(format!("lumen-malformed-{}.jsx", std::process::id()));
         std::fs::write(&file, "export default <div>").unwrap();
@@ -2309,7 +2009,7 @@ const x = require("./not-a-reexport");"#;
         assert_eq!(calls.get(), 2);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     #[test]
     fn configured_network_module_loader_uses_its_route_snapshot() {
         use super::*;
@@ -2358,7 +2058,7 @@ const x = require("./not-a-reexport");"#;
         config
             .set_route("127.0.0.1", 1, address)
             .expect("configure module route");
-        let loader = make_loader_with_fetch_config(BuiltinModules(HashMap::new()), config.clone());
+        let loader = make_loader_with_fetch_config(BuiltinModules::default(), config.clone());
         config
             .set_route("127.0.0.1", 1, "127.0.0.1:2".parse().unwrap())
             .expect("mutate caller config");
@@ -2587,7 +2287,7 @@ const x = require("./not-a-reexport");"#;
 
     #[test]
     fn js_string_escapes() {
-        assert_eq!(crate::js_source_string(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(super::js_string_literal(r#"a"b\c"#), r#""a\"b\\c""#);
     }
     #[test]
     fn subpath_exports_own_legacy_files_and_refuse_blocked_disk_fallback() {

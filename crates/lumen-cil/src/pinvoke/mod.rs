@@ -2,14 +2,16 @@
 //! (and the ones `[LibraryImport]` generates), unmanaged `calli`, delegates passed to native code
 //! and `[UnmanagedCallersOnly]` entry points, on Windows and every Unix (Linux, Android, macOS,
 //! iOS) on x86-64 and AArch64; on iOS the thunks are `lumen_codegen::ffi`'s precompiled ones.
-//! Elsewhere (wasm, 32-bit) every import throws `DllNotFoundException`.
+//! With the optional native bridge enabled on an unsupported platform, imports throw
+//! `DllNotFoundException`. Without the bridge, callers get `PlatformNotSupportedException`
+//! upon attempting native calls. Managed function pointers and data marshalling still work.
 //!
 //! CoreLib's own imports (`QCall`, `libSystem.Native`, the framework's `kernel32` calls) stay on
 //! Lumen's natives (`corelib::natives`); this module only binds imports of non-framework
 //! assemblies. Library loading is `lumen_os::dynlib`, the call and callback thunks are
 //! `lumen_codegen::ffi`; what is CLR-specific lives here: library probing as .NET does it, entry
-//! point names, the marshalling plans ([`plan`]), struct layouts ([`layout`]), last-error
-//! semantics and callbacks ([`callback`]).
+//! point names, the marshalling plans (`plan`), struct layouts ([`layout`]), last-error
+//! semantics and callbacks (`callback`).
 //!
 //! Probing for `[DllImport("name")]`: the directory of the importing assembly, then the system
 //! search path, trying (when `name` has no suffix) `name.dll` and `name` on Windows,
@@ -18,24 +20,36 @@
 //! entry point that is not `ExactSpelling` is also looked up with the `A`/`W` suffix of its
 //! `CharSet`.
 
+#[cfg(feature = "interop")]
 mod call;
+#[cfg(feature = "interop")]
 pub(crate) mod callback;
 pub(crate) mod layout;
 mod marshal_as;
+#[cfg(feature = "interop")]
 pub(crate) mod plan;
 mod strings;
 
+#[cfg(feature = "interop")]
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+#[cfg(feature = "interop")]
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+#[cfg(feature = "interop")]
 use lumen_codegen::ffi::Thunk;
+#[cfg(feature = "interop")]
 use lumen_codegen::Signature;
 
+#[cfg(feature = "interop")]
 use self::call::Stub;
-use self::layout::{CharSet, NativeLayout};
+#[cfg(feature = "interop")]
+use self::layout::CharSet;
+use self::layout::NativeLayout;
+#[cfg(feature = "interop")]
 use self::plan::Mode;
+#[cfg(feature = "interop")]
 use crate::generics::GenericArgs;
 use crate::heap::{alloc, ObjData, NO_TYPE};
 use crate::metadata::{AsmId, MethodSignature};
@@ -43,19 +57,25 @@ use crate::runtime::Runtime;
 use crate::types::{MethodId, TypeId};
 use crate::value::Value;
 
+#[cfg(feature = "interop")]
 pub(crate) use self::callback::{delegate_for_pointer, delegate_pointer, unmanaged_entry};
 
 type R<T> = Result<T, Value>;
 
+#[cfg(feature = "interop")]
 thread_local! {
     /// The runtime of the P/Invoke call in progress on this thread (callbacks run on it).
     static CURRENT: Cell<*mut Runtime> = const { Cell::new(std::ptr::null_mut()) };
 }
 
+#[cfg(feature = "interop")]
 const IMPORT_EXACT_SPELLING: u16 = 0x1;
+#[cfg(feature = "interop")]
 const IMPORT_SET_LAST_ERROR: u16 = 0x40;
+#[cfg(feature = "interop")]
 const METHOD_PRESERVE_SIG: u16 = 0x80;
 
+#[cfg(feature = "interop")]
 /// An unmanaged `calli` site: its signature and the plan built on first use.
 struct CalliSite {
     asm: AsmId,
@@ -66,29 +86,85 @@ struct CalliSite {
 /// P/Invoke state of a runtime.
 #[derive(Default)]
 pub struct State {
+    #[cfg(feature = "interop")]
     libraries: HashMap<String, &'static lumen_os::dynlib::DynLib>,
+    #[cfg(feature = "interop")]
+    /// NativeLibrary.Load owns one loader reference per successful request.
+    /// It must never release the independently cached DllImport reference.
+    explicit: HashMap<usize, Vec<lumen_os::dynlib::DynLib>>,
+    #[cfg(feature = "interop")]
     thunks: HashMap<Signature, Rc<Thunk>>,
     pub(crate) layouts: HashMap<TypeId, Rc<NativeLayout>>,
     pub(crate) laying_out: Vec<TypeId>,
+    #[cfg(feature = "interop")]
     callis: Vec<CalliSite>,
+    #[cfg(feature = "interop")]
     calli_values: HashMap<(u32, u64), Value>,
+    #[cfg(feature = "interop")]
     pub(crate) callbacks: Vec<callback::Callback>,
+    #[cfg(feature = "interop")]
     /// Callback index by delegate identity, by `[UnmanagedCallersOnly]` method, by thunk address.
     pub(crate) delegate_callbacks: HashMap<usize, usize>,
+    #[cfg(feature = "interop")]
     pub(crate) method_callbacks: HashMap<MethodId, usize>,
+    #[cfg(feature = "interop")]
     pub(crate) thunk_owner: HashMap<u64, usize>,
+    #[cfg(feature = "interop")]
     /// Delegates over native function pointers (`GetDelegateForFunctionPointer`): identity to
     /// pointer, and the delegates themselves so identities stay unique.
     pub(crate) native_delegates: HashMap<usize, u64>,
+    #[cfg(feature = "interop")]
     pub(crate) native_delegate_values: Vec<Value>,
+    #[cfg(feature = "interop")]
     /// An exception a callback threw, rethrown when the native call returns.
     pub(crate) pending: Option<Value>,
+    #[cfg(feature = "interop")]
     safe_handle_aux: Option<u32>,
 }
 
 /// Whether this build can call native libraries.
 pub fn supported() -> bool {
-    lumen_codegen::ffi::supported() && cfg!(any(windows, unix))
+    #[cfg(feature = "interop")]
+    {
+        lumen_codegen::ffi::supported() && cfg!(any(windows, unix))
+    }
+    #[cfg(not(feature = "interop"))]
+    {
+        false
+    }
+}
+
+/// Zero identifies a managed FNPTR. No site table or native pointers are
+/// needed when all other FNPTRs raise an exception at the call site.
+#[cfg(not(feature = "interop"))]
+pub(crate) const DISABLED_SITE: u32 = 1;
+
+/// Keep the same registration API for callers constructing bytecode directly.
+/// A disabled site never owns native state, so it need not retain the signature.
+#[cfg(not(feature = "interop"))]
+pub fn register_calli(_rt: &mut Runtime, _asm: AsmId, _sig: MethodSignature) -> u32 {
+    DISABLED_SITE - 1
+}
+
+/// Disabled sites fail without inspecting the supplied pointer.
+#[cfg(not(feature = "interop"))]
+pub fn calli_target(rt: &mut Runtime, _site: u32, _addr: u64) -> R<Value> {
+    Err(unsupported(rt))
+}
+
+#[cfg(not(feature = "interop"))]
+pub(crate) fn unsupported(rt: &mut Runtime) -> Value {
+    throw(rt, "System.PlatformNotSupportedException", "Native interop is disabled in this build.")
+}
+
+#[cfg(not(feature = "interop"))]
+pub(crate) fn delegate_pointer(rt: &mut Runtime, _d: &Value) -> R<u64> {
+    Err(unsupported(rt))
+}
+
+#[cfg(not(feature = "interop"))]
+pub(crate) fn delegate_for_pointer(rt: &mut Runtime, _p: u64, _ty: TypeId) -> R<Value> {
+    Err(unsupported(rt))
 }
 
 fn throw(rt: &mut Runtime, type_name: &str, message: &str) -> Value {
@@ -99,6 +175,7 @@ fn op_value(f: impl Fn(&mut Runtime, &[Value]) -> R<Value> + 'static) -> Value {
     Value::Obj(alloc(NO_TYPE, ObjData::Op(Rc::new(f))))
 }
 
+#[cfg(feature = "interop")]
 /// The forward thunk for lowered signature `sig` (one per signature).
 pub(crate) fn thunk_for(rt: &mut Runtime, sig: &Signature) -> R<Rc<Thunk>> {
     if let Some(t) = rt.pinv.thunks.get(sig) {
@@ -114,14 +191,14 @@ pub(crate) fn thunk_for(rt: &mut Runtime, sig: &Signature) -> R<Rc<Thunk>> {
     }
 }
 
+#[cfg(feature = "interop")]
 /// Whether the methods of `asm` are callable through runtime marshalling
 /// (`[assembly: DisableRuntimeMarshalling]` turns it off).
 fn marshalling_mode(rt: &Runtime, asm: AsmId) -> Mode {
-    let a = rt.ts.universe.get(asm);
-    let disabled = a
-        .attribute_types(cildec::Token::new(cildec::TableId::Assembly, 1))
-        .into_iter()
-        .any(|t| rt.ts.token_type_name(asm, t).is_some_and(|n| n == "System.Runtime.CompilerServices.DisableRuntimeMarshallingAttribute"));
+    let disabled = rt.ts.has_attribute(
+        asm, cildec::Token::new(cildec::TableId::Assembly, 1),
+        "System.Runtime.CompilerServices.DisableRuntimeMarshallingAttribute",
+    );
     if disabled {
         Mode::Blittable
     } else {
@@ -141,21 +218,30 @@ pub fn method_value(rt: &mut Runtime, m: MethodId) -> Option<Value> {
     if module.eq_ignore_ascii_case("QCall") || module.starts_with("libSystem.") {
         return None;
     }
-    let bound: RefCell<Option<Rc<Stub>>> = RefCell::new(None);
-    Some(op_value(move |rt, args| {
-        let cached = bound.borrow().clone();
-        let stub = match cached {
-            Some(s) => s,
-            None => {
-                let s = Rc::new(bind(rt, m)?);
-                *bound.borrow_mut() = Some(s.clone());
-                s
-            }
-        };
-        call::invoke(rt, &stub, args)
-    }))
+    #[cfg(not(feature = "interop"))]
+    {
+        // Defer the failure until the import is called, inside any IL handlers.
+        Some(op_value(|rt, _| Err(unsupported(rt))))
+    }
+    #[cfg(feature = "interop")]
+    {
+        let bound: RefCell<Option<Rc<Stub>>> = RefCell::new(None);
+        Some(op_value(move |rt, args| {
+            let cached = bound.borrow().clone();
+            let stub = match cached {
+                Some(s) => s,
+                None => {
+                    let s = Rc::new(bind(rt, m)?);
+                    *bound.borrow_mut() = Some(s.clone());
+                    s
+                }
+            };
+            call::invoke(rt, &stub, args)
+        }))
+    }
 }
 
+#[cfg(feature = "interop")]
 /// Resolve the library, entry point and plan of import `m`.
 fn bind(rt: &mut Runtime, m: MethodId) -> R<Stub> {
     let (asm_id, rid, sig, impl_flags, owner, name) = {
@@ -188,6 +274,7 @@ fn bind(rt: &mut Runtime, m: MethodId) -> R<Stub> {
     Ok(Stub { target: target as u64, plan: Rc::new(plan), thunk, set_last_error: flags & IMPORT_SET_LAST_ERROR != 0 })
 }
 
+#[cfg(feature = "interop")]
 /// The entry point names to try for `entry`: on Windows, without `ExactSpelling`, the
 /// `CharSet` suffix too (`W` first for Unicode, after the plain name for ANSI).
 fn entry_names(entry: &str, flags: u16) -> Vec<String> {
@@ -200,6 +287,7 @@ fn entry_names(entry: &str, flags: u16) -> Vec<String> {
     }
 }
 
+#[cfg(feature = "interop")]
 /// The file names .NET tries for library `name` on this platform.
 fn library_candidates(name: &str) -> Vec<String> {
     let lower = name.to_ascii_lowercase();
@@ -246,6 +334,7 @@ fn library_candidates(name: &str) -> Vec<String> {
     out
 }
 
+#[cfg(feature = "interop")]
 /// Load library `name` for an assembly in `dir`: next to the assembly first, then from the system
 /// search path. Libraries stay loaded for the life of the process.
 fn load_library(rt: &mut Runtime, dir: Option<&Path>, name: &str) -> R<&'static lumen_os::dynlib::DynLib> {
@@ -253,21 +342,40 @@ fn load_library(rt: &mut Runtime, dir: Option<&Path>, name: &str) -> R<&'static 
     if let Some(&lib) = rt.pinv.libraries.get(&key) {
         return Ok(lib);
     }
+    let lib = open_named_library(dir, name, 0).map_err(|why| throw(rt, "System.DllNotFoundException", &why))?;
+    let lib: &'static lumen_os::dynlib::DynLib = Box::leak(Box::new(lib));
+    rt.pinv.libraries.insert(key, lib);
+    Ok(lib)
+}
+
+#[cfg(feature = "interop")]
+fn open_named_library(dir: Option<&Path>, name: &str, flags: u32) -> Result<lumen_os::dynlib::DynLib, String> {
     let candidates = library_candidates(name);
     let mut paths: Vec<PathBuf> = Vec::new();
     let absolute = Path::new(name).is_absolute();
-    if let Some(d) = dir.filter(|_| !absolute) {
+    // DllImportSearchPath.AssemblyDirectory is interpreted by the runtime.
+    if let Some(d) = dir.filter(|_| !absolute && (flags == 0 || flags & 2 != 0)) {
         paths.extend(candidates.iter().map(|c| d.join(c)).filter(|p| p.is_file()));
     }
     paths.extend(candidates.iter().map(PathBuf::from));
     let mut first_error = None;
     for p in &paths {
-        match lumen_os::dynlib::DynLib::open(&p.to_string_lossy()) {
-            Ok(lib) => {
-                let lib: &'static lumen_os::dynlib::DynLib = Box::leak(Box::new(lib));
-                rt.pinv.libraries.insert(key, lib);
-                return Ok(lib);
+        let path = p.to_string_lossy();
+        #[cfg(windows)]
+        let loaded = if flags & !2 != 0 {
+            let search = flags & !2;
+            // DLL_LOAD_DIR requires a fully qualified module path.
+            if !p.is_absolute() && search == 0x100 {
+                continue;
             }
+            lumen_os::dynlib::DynLib::open_with_search(&path, if p.is_absolute() { search } else { search & !0x100 })
+        } else {
+            lumen_os::dynlib::DynLib::open(&path)
+        };
+        #[cfg(not(windows))]
+        let loaded = lumen_os::dynlib::DynLib::open(&path);
+        match loaded {
+            Ok(lib) => return Ok(lib),
             Err(e) => {
                 first_error.get_or_insert(e);
             }
@@ -279,9 +387,61 @@ fn load_library(rt: &mut Runtime, dir: Option<&Path>, name: &str) -> R<&'static 
     } else {
         format!("Unable to load shared library '{name}' or one of its dependencies. ({why})")
     };
-    Err(throw(rt, "System.DllNotFoundException", &message))
+    Err(message)
 }
 
+#[cfg(feature = "interop")]
+/// Open a library for NativeLibrary.Load[FromPath]. Explicit paths bypass
+/// assembly-relative probing and the name variants used by DllImport.
+pub(crate) fn load_explicit(rt: &mut Runtime, name: &str, caller: Option<AsmId>, flags: u32, required: bool) -> R<isize> {
+    let lib = if !supported() {
+        Err("Loading native libraries is unsupported on this target.".into())
+    } else if let Some(asm) = caller {
+        let dir = rt.ts.universe.get(asm).path.as_deref().and_then(Path::parent);
+        open_named_library(dir, name, flags)
+    } else {
+        lumen_os::dynlib::DynLib::open(name)
+    };
+    match lib {
+        Ok(lib) => {
+            let handle = lib.as_raw() as usize;
+            rt.pinv.explicit.entry(handle).or_default().push(lib);
+            Ok(handle as isize)
+        }
+        Err(why) if required => Err(throw(rt, "System.DllNotFoundException", &why)),
+        Err(_) => Ok(0),
+    }
+}
+
+#[cfg(feature = "interop")]
+pub(crate) fn symbol_explicit(rt: &mut Runtime, handle: usize, name: &str, required: bool) -> R<isize> {
+    let address = rt.pinv.explicit.get(&handle)
+        .and_then(|libs| libs.last())
+        .and_then(|lib| lib.symbol(name))
+        .map_or(0, |p| p as isize);
+    if address == 0 && required {
+        return Err(throw(rt, "System.EntryPointNotFoundException", &format!("Unable to find an entry point named '{name}'.")));
+    }
+    Ok(address)
+}
+
+#[cfg(feature = "interop")]
+pub(crate) fn free_explicit(rt: &mut Runtime, handle: usize) -> R<()> {
+    if handle == 0 {
+        return Ok(());
+    }
+    let Some(libs) = rt.pinv.explicit.get_mut(&handle) else {
+        return Err(throw(rt, "System.InvalidOperationException", "Invalid native library handle."));
+    };
+    let last = libs.pop();
+    if libs.is_empty() {
+        rt.pinv.explicit.remove(&handle);
+    }
+    drop(last);
+    Ok(())
+}
+
+#[cfg(feature = "interop")]
 /// Register an unmanaged `calli` site of `asm` (a translator call); its index for
 /// [`calli_target`].
 pub fn register_calli(rt: &mut Runtime, asm: AsmId, sig: MethodSignature) -> u32 {
@@ -289,6 +449,7 @@ pub fn register_calli(rt: &mut Runtime, asm: AsmId, sig: MethodSignature) -> u32
     rt.pinv.callis.len() as u32 - 1
 }
 
+#[cfg(feature = "interop")]
 /// The callable value an unmanaged `calli` at `site` calls the native function at `addr` through.
 pub fn calli_target(rt: &mut Runtime, site: u32, addr: u64) -> R<Value> {
     if addr == 0 {
@@ -320,6 +481,7 @@ pub fn calli_target(rt: &mut Runtime, site: u32, addr: u64) -> R<Value> {
     Ok(v)
 }
 
+#[cfg(feature = "interop")]
 /// The access word of `SafeHandle.handle`.
 pub(crate) fn safe_handle_field(rt: &mut Runtime) -> R<u32> {
     if let Some(a) = rt.pinv.safe_handle_aux {
@@ -332,6 +494,7 @@ pub(crate) fn safe_handle_field(rt: &mut Runtime) -> R<u32> {
     Ok(aux)
 }
 
+#[cfg(feature = "interop")]
 /// A new `SafeHandle` of type `t` (its parameterless constructor run) owning `handle`.
 pub(crate) fn new_safe_handle(rt: &mut Runtime, t: TypeId, handle: u64) -> R<Value> {
     let obj = rt.new_object(t)?;
@@ -363,13 +526,13 @@ pub(crate) fn native_size(rt: &mut Runtime, t: TypeId) -> Result<u32, String> {
         });
     }
     match rt.ts.ty(t).kind {
-        TypeKind::Pointer => Ok(8),
+        kind if kind.is_pointer() => Ok(8),
         TypeKind::Struct | TypeKind::Class => Ok(layout::layout_of(rt, t)?.size),
         _ => Err(format!("Type '{}' cannot be marshaled as an unmanaged structure; no meaningful size or offset can be computed.", rt.ts.ty(t).name)),
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "interop"))]
 mod tests {
     use super::*;
 

@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 static ALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// Whether `%Name(...)` parses as a runtime call.
+#[cfg(feature = "compiler")]
 pub(crate) fn syntax_allowed() -> bool {
     ALLOWED.load(AtomicOrdering::Relaxed)
 }
 
 /// The runtime functions lumen implements.
+#[cfg(feature = "compiler")]
 pub(crate) const NAMES: &[&str] = &[
     "IsSmi",
     "CollectGarbage",

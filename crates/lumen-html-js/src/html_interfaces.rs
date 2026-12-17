@@ -35,7 +35,7 @@ impl<'a> lumen_bind::FromArg<'a, lumen_js::embed::JsHost> for HiddenAttribute {
 }
 
 macro_rules! define_plain_html_interfaces {
-    (existing { $( $existing:path, $existing_interface:literal => [$($existing_tag:literal),+], $build:expr; )+ }
+    (existing { $( $(#[$gate:meta])* $existing:path, $existing_interface:literal => [$($existing_tag:literal),+], $build:expr; )+ }
      $( $ty:ident, $interface:literal => [$($tag:literal),+] $([$mixin:ident])? $( { $($members:tt)* } )?; )+) => {
         $(
             #[lumen_bind::class(
@@ -63,6 +63,7 @@ macro_rules! define_plain_html_interfaces {
         )+
 
         $(
+            $(#[$gate])*
             impl lumen_bind::CtorRet<lumen_js::embed::JsHost, $existing> for crate::custom_elements::HtmlElementCtor {
                 fn into_ctor(self, cx: &lumen_js::embed::ArgCx<'_>) -> Result<Value, Value> {
                     <lumen_js::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| self.into_ctor_for(ctx, $existing_interface))
@@ -73,7 +74,7 @@ macro_rules! define_plain_html_interfaces {
         pub(crate) fn custom_interface(local_name: &str) -> Option<&'static str> {
             match local_name {
                 $($($tag)|+ => Some($interface),)+
-                $($($existing_tag)|+ => Some($existing_interface),)+
+                $($(#[$gate])* $($existing_tag)|+ => Some($existing_interface),)+
                 _ => None,
             }
         }
@@ -82,7 +83,7 @@ macro_rules! define_plain_html_interfaces {
             use lumen_bind::IntoError;
             match interface {
                 $($interface => ctx.attach_native_data(target, $ty { base }).map(|()| true).map_err(|error| error.into_error(ctx)),)+
-                $($existing_interface => ctx.attach_native_data(target, ($build)(base)).map(|()| true).map_err(|error| error.into_error(ctx)),)+
+                $($(#[$gate])* $existing_interface => ctx.attach_native_data(target, ($build)(base)).map(|()| true).map_err(|error| error.into_error(ctx)),)+
                 _ => Ok(false),
             }
         }
@@ -90,7 +91,7 @@ macro_rules! define_plain_html_interfaces {
         pub(crate) fn interface_constructor(ctx: &mut Ctx, interface: &str) -> Result<Value, Value> {
             match interface {
                 $($interface => Ok(ctx.class_constructor::<$ty>()),)+
-                $($existing_interface => Ok(ctx.class_constructor::<$existing>()),)+
+                $($(#[$gate])* $existing_interface => Ok(ctx.class_constructor::<$existing>()),)+
                 "HTMLElement" => Ok(ctx.class_constructor::<DomHtmlElement>()),
                 _ => Err(ctx.make_error("TypeError", "unsupported HTML interface")),
             }
@@ -115,7 +116,7 @@ macro_rules! define_plain_html_interfaces {
                         },
                     })),
                 )+
-                $($($existing_tag)|+ => Ok(ctx.cached_instance(id, || ($build)(DomHtmlElement { base: DomElement { base: node } }))),)+
+                $($(#[$gate])* $($existing_tag)|+ => Ok(ctx.cached_instance(id, || ($build)(DomHtmlElement { base: DomElement { base: node } }))),)+
                 _ => Err(node),
             }
         }
@@ -123,7 +124,7 @@ macro_rules! define_plain_html_interfaces {
         pub(crate) fn constructors(ctx: &mut Ctx) -> Vec<(&'static str, Value)> {
             let mut constructors = Vec::with_capacity([$(stringify!($ty)),+].len() + [$(stringify!($existing)),+].len() + 1);
             $(constructors.push(($interface, ctx.class_constructor::<$ty>()));)+
-            $(constructors.push(($existing_interface, ctx.class_constructor::<$existing>()));)+
+            $($(#[$gate])* constructors.push(($existing_interface, ctx.class_constructor::<$existing>()));)+
             constructors.push((
                 "HTMLUnknownElement",
                 ctx.class_constructor::<DomHtmlUnknownElement>(),
@@ -156,6 +157,7 @@ define_plain_html_interfaces! {
         crate::hyperlinks::DomAreaElement, "HTMLAreaElement" => ["area"], |base| crate::hyperlinks::DomAreaElement { base };
         crate::DomDetailsElement, "HTMLDetailsElement" => ["details"], |base| crate::DomDetailsElement { base };
         crate::DomSlotElement, "HTMLSlotElement" => ["slot"], |base| crate::DomSlotElement { base };
+        #[cfg(feature = "image")]
         crate::canvas::DomCanvasElement, "HTMLCanvasElement" => ["canvas"], crate::canvas::DomCanvasElement::from_node;
         crate::media::DomHtmlAudioElement, "HTMLAudioElement" => ["audio"], crate::media::DomHtmlAudioElement::from_html;
         crate::media::DomHtmlVideoElement, "HTMLVideoElement" => ["video"], crate::media::DomHtmlVideoElement::from_html;

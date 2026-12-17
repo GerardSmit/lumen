@@ -453,6 +453,7 @@ pub mod dns {
     }
 }
 
+#[cfg(feature = "napi")]
 pub mod napi {
     use super::*;
 
@@ -471,6 +472,7 @@ pub mod napi {
     pub fn shutdown(_ctx: &mut Ctx) {}
 }
 
+#[cfg(feature = "bun")]
 pub mod ffi {
     use super::*;
 
@@ -542,6 +544,7 @@ pub mod ffi {
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub mod sqlite {
     use super::*;
 

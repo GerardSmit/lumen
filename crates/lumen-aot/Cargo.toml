@@ -9,15 +9,48 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# With defaults off, the data-only build::Spec is usable by other language drivers.
+default = ["bundle", "macros", "jit"]
+bundle = ["dep:lumen-js", "dep:lumen-common"]
+aot-script = ["bundle", "lumen-js/aot-script"]
+
+macros = ["bundle", "dep:lumen-aot-macros"]
+# A language-independent driver can enable jit without selecting the JS bundle compiler.
+jit = ["lumen-js?/jit", "lumen-aot-macros?/jit"]
+
 [dependencies]
-lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler"] }
-lumen-common = { path = "../lumen-common" }
-# `.ts`/`.mts`/`.cts` sources are type-stripped (offsets kept) before compiling.
-lumen-aot-macros = { path = "macros" }
+lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler"], optional = true }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"], optional = true }
+lumen-aot-macros = { path = "macros", default-features = false, optional = true }
 
 [dev-dependencies]
-# examples/aot_node.rs runs a node_modules bundle on the Node runtime.
-lumen-runtime = { path = "../lumen-runtime" }
+# The node_modules example and TypeScript tests require the Node loader.
+lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["node"] }
+
+[[example]]
+name = "aot_demo"
+required-features = ["macros"]
+
+[[example]]
+name = "aot_node"
+required-features = ["macros"]
+
+[[example]]
+name = "aot_roundtrip"
+required-features = ["bundle"]
+
+[[test]]
+name = "commonjs"
+required-features = ["bundle"]
+
+[[test]]
+name = "jsx"
+required-features = ["macros"]
+
+[[test]]
+name = "typescript"
+required-features = ["bundle"]
 
 [lints]
 workspace = true

@@ -52,7 +52,7 @@ pub(crate) enum Arg {
     AnsiChar,
     Str(Enc),
     /// An array of blittable elements, passed as the address of its first element.
-    Array,
+    Array { elem: TypeId, count: Option<u32>, index: Option<u32>, copy_in: bool, copy_out: bool },
     Struct { layout: Rc<NativeLayout>, pass: AggArg },
     Ref { kind: RefKind, copy_in: bool, copy_out: bool },
     Delegate,
@@ -166,7 +166,7 @@ fn arg_of(rt: &mut Runtime, t: TypeId, info: &ParamInfo, charset: CharSet, mode:
     let td = rt.ts.ty(t);
     let (kind, name, element) = (td.kind, td.name.clone(), td.element);
     match kind {
-        TypeKind::Pointer => Ok(Arg::Word { ptr: true }),
+        kind if kind.is_pointer() => Ok(Arg::Word { ptr: true }),
         TypeKind::ByRef => {
             let e = element.ok_or("a by-reference type without a target")?;
             let (copy_in, copy_out) = directions(info, (true, true));
@@ -179,7 +179,7 @@ fn arg_of(rt: &mut Runtime, t: TypeId, info: &ParamInfo, charset: CharSet, mode:
         }
         TypeKind::Class if &*name == "System.String" => {
             full_only(mode, "strings")?;
-            Ok(Arg::Str(string_enc(ma, charset)))
+            Ok(Arg::Str(string_enc(ma, charset)?))
         }
         TypeKind::SzArray => {
             let e = element.ok_or("an array type without an element type")?;
@@ -191,7 +191,28 @@ fn arg_of(rt: &mut Runtime, t: TypeId, info: &ParamInfo, charset: CharSet, mode:
             if !ok {
                 return Err(format!("arrays of '{}' are not blittable", rt.ts.ty(e).name));
             }
-            Ok(Arg::Array)
+            let (copy_in, copy_out) = directions(info, (true, false));
+            // Reverse marshalling needs a known native stride. Never infer
+            // its byte count from a managed type with a different wire size.
+            let descriptor = ma.filter(|m| m.native == super::marshal_as::ut::LPARRAY).filter(|m| {
+                match (rt.ts.prim_of_type(e), m.array_subtype) {
+                    (Some(Prim::Char), None) => charset != CharSet::Ansi,
+                    (_, None) | (None, Some(27)) => true,
+                    (Some(Prim::I1 | Prim::U1), Some(3 | 4)) => true,
+                    (Some(Prim::I2 | Prim::U2 | Prim::Char), Some(5 | 6)) => true,
+                    (Some(Prim::I4 | Prim::U4), Some(7 | 8)) => true,
+                    (Some(Prim::I8 | Prim::U8), Some(9 | 10)) => true,
+                    (Some(Prim::R4), Some(11)) | (Some(Prim::R8), Some(12)) => true,
+                    _ => false,
+                }
+            });
+            Ok(Arg::Array {
+                elem: e,
+                count: descriptor.and_then(|m| m.size_const),
+                index: descriptor.and_then(|m| m.size_param),
+                copy_in,
+                copy_out,
+            })
         }
         TypeKind::Delegate => {
             full_only(mode, "delegates")?;
@@ -223,14 +244,14 @@ fn ref_kind(rt: &mut Runtime, e: TypeId, ma: Option<&MarshalAs>, charset: CharSe
     let td = rt.ts.ty(e);
     let (kind, name) = (td.kind, td.name.clone());
     match kind {
-        TypeKind::Pointer => Ok(RefKind::Direct),
+        kind if kind.is_pointer() => Ok(RefKind::Direct),
         TypeKind::Struct => {
             let l = blittable_layout(rt, e, mode)?;
             Ok(if l.blittable { RefKind::Direct } else { RefKind::Struct(l) })
         }
         TypeKind::Class if &*name == "System.String" => {
             full_only(mode, "strings")?;
-            Ok(RefKind::Str(string_enc(ma, charset)))
+            Ok(RefKind::Str(string_enc(ma, charset)?))
         }
         _ => Err(format!("by-reference parameters of type '{name}' cannot be marshaled")),
     }
@@ -253,7 +274,7 @@ fn ret_of(rt: &mut Runtime, t: TypeId, info: &ParamInfo, charset: CharSet, mode:
     let (kind, name) = (td.kind, td.name.clone());
     match kind {
         _ if &*name == "System.Void" => Ok(Ret::Void),
-        TypeKind::Pointer => Ok(Ret::Word { ptr: true }),
+        kind if kind.is_pointer() => Ok(Ret::Word { ptr: true }),
         TypeKind::Struct => {
             let layout = blittable_layout(rt, t, mode)?;
             let pass = ffi::classify_ret(ffi::host_abi(), &layout.agg)?;
@@ -261,7 +282,7 @@ fn ret_of(rt: &mut Runtime, t: TypeId, info: &ParamInfo, charset: CharSet, mode:
         }
         TypeKind::Class if &*name == "System.String" => {
             full_only(mode, "strings")?;
-            Ok(Ret::Str(string_enc(ma, charset)))
+            Ok(Ret::Str(string_enc(ma, charset)?))
         }
         TypeKind::Delegate => {
             full_only(mode, "delegates")?;
@@ -316,16 +337,11 @@ pub(crate) fn build(rt: &mut Runtime, asm: AsmId, sig: &MethodSignature, generic
     };
     let mut params = Vec::with_capacity(sig.params.len());
     for (i, (p, info)) in sig.params.iter().zip(&infos).enumerate() {
-        if matches!(p, SigType::FnPtr(_)) {
-            params.push(Arg::Word { ptr: true });
-            continue;
-        }
         let t = rt.ts.type_of_sig_in(asm, p, generic)?;
         params.push(arg_of(rt, t, info, charset, mode).map_err(|e| format!("parameter #{}: {e}", i + 1))?);
     }
     let ret = match &sig.ret {
         SigType::Void => Ret::Void,
-        SigType::FnPtr(_) => Ret::Word { ptr: true },
         r => {
             let t = rt.ts.type_of_sig_in(asm, r, generic)?;
             ret_of(rt, t, &ret_info, charset, mode).map_err(|e| format!("return value: {e}"))?
@@ -342,12 +358,20 @@ impl Plan {
             let ok = matches!(
                 a,
                 Arg::Int { .. } | Arg::F32 | Arg::F64 | Arg::Word { .. } | Arg::Bool(_) | Arg::AnsiChar | Arg::Str(_) | Arg::Struct { .. } | Arg::Ref { kind: RefKind::Direct, .. }
-            );
+            ) || match a {
+                Arg::Array { index: Some(index), .. } => matches!(self.params.get(*index as usize), Some(Arg::Int { .. })),
+                Arg::Array { count: Some(_), .. } => true,
+                Arg::Ref { kind: RefKind::Str(_), .. } => true,
+                Arg::Ref { kind: RefKind::Struct(layout), copy_out, .. } => !copy_out || layout.callback_output(),
+                _ => false,
+            };
             if !ok {
                 return Err(format!("parameter #{} of a callback cannot be marshaled", i + 1));
             }
         }
-        if matches!(self.ret, Ret::Str(_) | Ret::SafeHandle(_) | Ret::Delegate(_)) {
+        if matches!(self.ret, Ret::SafeHandle(_) | Ret::Delegate(_))
+            || matches!(&self.ret, Ret::Struct { layout, .. } if !layout.callback_output())
+        {
             return Err("the return value of a callback cannot be marshaled".into());
         }
         if self.sig.params.len() > ffi::MAX_CALLBACK_ARGS {

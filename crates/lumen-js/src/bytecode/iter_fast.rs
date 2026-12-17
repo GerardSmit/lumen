@@ -29,15 +29,21 @@
 use std::cell::{Cell, RefCell};
 
 use crate::builtins::collection_data::CollectionKind;
-use crate::interpreter::{Abrupt, Interp};
-use crate::value::{proto_epoch, Callable, Exotic, Gc, Value};
+#[cfg(feature = "compiler")]
+use crate::{interpreter::Abrupt, value::Callable};
+use crate::interpreter::Interp;
+use crate::value::{proto_epoch, Exotic, Gc, Value};
 
 /// Iteration kinds (the `__ai_kind` / `__ci_kind` codes).
+#[cfg(feature = "compiler")]
 const VALUES: u8 = 0;
+#[cfg(feature = "compiler")]
 const ENTRIES: u8 = 2;
 /// The kind's weight in an encoded state (indices stay far below it).
+#[cfg(feature = "compiler")]
 const STRIDE: f64 = 4_398_046_511_104.0; // 2^42
 /// An exhausted encoded state (stays done even if the target grows).
+#[cfg(feature = "compiler")]
 const DONE: f64 = f64::INFINITY;
 
 const MAP_ITER_FN: &str = "%MapIteratorFnIntrinsic%";
@@ -159,6 +165,7 @@ pub(crate) fn array_ok(i: &Interp, o: &Gc) -> bool {
 /// The protector for lazy split results (see `crate::split_view`): iterating `o` yields its
 /// pieces in order and runs no user code.
 #[inline]
+#[cfg(feature = "compiler")]
 fn view_ok(i: &Interp, o: &Gc) -> bool {
     crate::split_view::is_view(o) && i.pristine_view_iteration(o)
 }
@@ -329,6 +336,7 @@ pub(crate) fn remember_collection_next(i: &mut Interp, set: bool, proto: &Gc) {
 /// GetIterator for `for…of` / destructuring: the encoded initial state when `v` passes a
 /// protector (see the module docs), to be stored in the iterator slot with `v` in the `next` slot.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn open(i: &Interp, v: &Value) -> Option<f64> {
     if disabled() {
         return None;
@@ -352,6 +360,7 @@ pub(crate) fn open(i: &Interp, v: &Value) -> Option<f64> {
 /// provided GetIterator would run no user code: the object carries only its three internal
 /// slots, its prototype is the realm's Map/Set iterator prototype with the intrinsic `next`,
 /// and `@@iterator` resolves to `%IteratorPrototype%`'s intrinsic (returns `this`).
+#[cfg(feature = "compiler")]
 pub(crate) fn open_coll_iter(i: &Interp, v: &Value) -> Option<(f64, Value)> {
     if disabled() {
         return None;
@@ -440,6 +449,7 @@ fn disabled() -> bool {
 }
 
 #[inline]
+#[cfg(feature = "compiler")]
 fn decode(f: f64) -> (f64, u8) {
     if f < STRIDE {
         (f, VALUES)
@@ -454,6 +464,7 @@ fn decode(f: f64) -> (f64, u8) {
 /// = done, `None` = not an encoded state — or one that just materialized — so the caller runs
 /// the ordinary protocol on the (possibly rewritten) slots.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn step(i: &Interp, it: &mut Value, nx: &mut Value) -> Option<Option<Value>> {
     let result = try_step(i, it, nx);
     if result.is_none() {
@@ -465,6 +476,7 @@ pub(crate) fn step(i: &Interp, it: &mut Value, nx: &mut Value) -> Option<Option<
 /// A failed VM leaf must leave both slots untouched. Only the ordinary
 /// protocol path may materialize an irregular state.
 #[inline]
+#[cfg(feature = "compiler")]
 fn try_step(i: &Interp, it: &mut Value, nx: &Value) -> Option<Option<Value>> {
     let Value::Num(f) = *it else {
         return None;
@@ -492,6 +504,7 @@ fn try_step(i: &Interp, it: &mut Value, nx: &Value) -> Option<Option<Value>> {
 
 /// `Some(Some((value, next index)))`, `Some(None)` = exhausted, `None` = irregular (materialize).
 #[inline]
+#[cfg(feature = "compiler")]
 fn step_encoded(i: &Interp, target: &Gc, idx: f64, kind: u8) -> Option<Option<(Value, f64)>> {
     // SAFETY: a pure read; `array_append_unshadowed` below only takes shared borrows.
     let b = unsafe { target.try_borrow_unguarded() }.ok()?;
@@ -566,6 +579,7 @@ fn step_encoded(i: &Interp, target: &Gc, idx: f64, kind: u8) -> Option<Option<(V
 /// Rewrite an encoded state into a real iterator object at the same position plus the
 /// intrinsic `next` GetIterator captured. A no-op for a non-encoded state.
 #[cold]
+#[cfg(feature = "compiler")]
 pub(crate) fn materialize(i: &Interp, it: &mut Value, nx: &mut Value) {
     let Value::Num(f) = *it else {
         return;
@@ -616,6 +630,7 @@ pub(crate) fn materialize(i: &Interp, it: &mut Value, nx: &mut Value) {
 }
 
 /// Materialize the state in `slots[it]` / `slots[it + 1]` (see [`materialize`]).
+#[cfg(feature = "compiler")]
 pub(crate) fn materialize_slots(i: &Interp, slots: &mut [Value], it: u16) {
     let it = it as usize;
     if it + 1 < slots.len() && matches!(slots[it], Value::Num(_)) {
@@ -626,6 +641,7 @@ pub(crate) fn materialize_slots(i: &Interp, slots: &mut [Value], it: u16) {
 
 /// [`step`] on `slots[is]` / `slots[ns]`.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn step_slots(
     i: &Interp,
     slots: &mut [Value],
@@ -638,12 +654,14 @@ pub(crate) fn step_slots(
 
 /// As `step_slots`, but decline without materializing for a shared VM leaf.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn try_step_slots(i: &Interp, slots: &mut [Value], is: u16, ns: u16) -> Option<Option<Value>> {
     let (it, nx) = encoded_slots(slots, is, ns)?;
     try_step(i, it, nx)
 }
 
 #[inline]
+#[cfg(feature = "compiler")]
 fn encoded_slots(slots: &mut [Value], is: u16, ns: u16) -> Option<(&mut Value, &mut Value)> {
     let (is, ns) = (is as usize, ns as usize);
     if !matches!(slots.get(is), Some(Value::Num(_))) || is == ns || ns >= slots.len() {
@@ -660,6 +678,7 @@ fn encoded_slots(slots: &mut [Value], is: u16, ns: u16) -> Option<(&mut Value, &
 
 /// IteratorClose on the (iterator, next) pair in `slots[s]` / `slots[s + 1]` (see
 /// [`close_pair_is_noop`]).
+#[cfg(feature = "compiler")]
 pub(crate) fn close_is_noop(i: &Interp, slots: &mut [Value], s: u16) -> bool {
     let s = s as usize;
     if s + 1 >= slots.len() || !matches!(slots[s], Value::Num(_)) {
@@ -672,6 +691,7 @@ pub(crate) fn close_is_noop(i: &Interp, slots: &mut [Value], s: u16) -> bool {
 /// IteratorClose on an (iterator, next) pair: `true` when it is an encoded state whose close is
 /// a no-op (no `return` reachable, or already done); otherwise an encoded state is materialized
 /// (so the caller's ordinary close sees a real iterator) and `false` is returned.
+#[cfg(feature = "compiler")]
 pub(crate) fn close_pair_is_noop(i: &Interp, it: &mut Value, nx: &mut Value) -> bool {
     let Value::Num(f) = *it else {
         return false;
@@ -704,6 +724,7 @@ pub(crate) fn close_pair_is_noop(i: &Interp, it: &mut Value, nx: &mut Value) -> 
 
 /// No `return` (own or inherited, data or accessor) along `proto`'s chain, and nothing exotic
 /// that could intercept the lookup.
+#[cfg(feature = "compiler")]
 fn return_absent_from(proto: &Gc) -> bool {
     let mut cur = Some(proto.clone());
     let mut depth = 0;
@@ -724,6 +745,7 @@ fn return_absent_from(proto: &Gc) -> bool {
 
 /// Every value the (iterator, next) pair yields from its current position (IterRestL): an
 /// encoded state runs natively until it would materialize, then the ordinary protocol.
+#[cfg(feature = "compiler")]
 pub(crate) fn drain(i: &mut Interp, it: &Value, nx: &Value) -> Result<Vec<Value>, Abrupt> {
     let (mut it, mut nx) = (it.clone(), nx.clone());
     let mut out = Vec::new();
@@ -781,6 +803,7 @@ fn pristine_len<'a>(i: &Interp, v: &'a Value) -> Option<(&'a Gc, u32)> {
 
 /// [`array_elems`] for a pristine Array of at most `max` packed plain data elements (no holes,
 /// no accessors); `false` = nothing was pushed.
+#[cfg(feature = "embed")]
 #[inline]
 pub(crate) fn array_packed(i: &Interp, v: &Value, max: usize, mut push: impl FnMut(Value)) -> bool {
     let Some((o, len)) = pristine_len(i, v) else {

@@ -1,7 +1,4 @@
-# The command line for every language Lumen hosts (JS/TS, Python, Luau, GDScript, Pascal Script): dispatches repl /
-# run-file / -e eval / stdin to the language the script or `--lang` names.
-# The binary is `lumen-cli` for now: the engine's own `lumen` bin (the test262 host that
-# test262.fyi runs) keeps its name until renaming is coordinated.
+# The unified command line for the languages compiled into this binary.
 [package]
 name = "lumen-cli"
 version.workspace = true
@@ -11,54 +8,196 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen-js = { path = "../lumen-js" }
-lumen-aot = { path = "../lumen-aot" }
-lumen-common = { path = "../lumen-common", features = ["hash", "executable"] }
-lumen-codegen = { path = "../lumen-codegen", features = ["standalone-object"] }
-lumen-vm = { path = "../lumen-vm" }
-lumen-host = { path = "../lumen-host" }
-lumen-os = { path = "../lumen-os" }
-lumen-crypto = { path = "../lumen-crypto", default-features = false, features = ["signatures-only"] }
-lumen-html-image = { path = "../lumen-html-image" }
-lumen-html = { path = "../lumen-html" }
-lumen-html-js = { path = "../lumen-html-js" }
-lumen-html-text = { path = "../lumen-html-text" }
-lumen-repl = { path = "../lumen-repl", default-features = false }
-lumen-py = { path = "../lumen-py", optional = true }
-lumen-luau = { path = "../lumen-luau", optional = true }
-lumen-gdscript = { path = "../lumen-gdscript", optional = true }
-lumen-pascal = { path = "../lumen-pascal", optional = true }
-lumen-cil = { path = "../lumen-cil", optional = true }
-lumen-dap = { path = "../lumen-dap", default-features = false }
-lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi"] }
-serialport = { version = "4.10", default-features = false }
-serde_json = "1"
-toml = "0.8"
+lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"] }
+lumen-os = { path = "../lumen-os", default-features = false }
+lumen-vm = { path = "../lumen-vm", default-features = false, optional = true }
+lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler", "embed"], optional = true }
+lumen-py = { path = "../lumen-py", default-features = false, optional = true }
+lumen-luau = { path = "../lumen-luau", default-features = false, optional = true }
+lumen-gdscript = { path = "../lumen-gdscript", default-features = false, optional = true }
+lumen-pascal = { path = "../lumen-pascal", default-features = false, optional = true }
+lumen-cil = { path = "../lumen-cil", default-features = false, optional = true }
+lumen-dap = { path = "../lumen-dap", default-features = false, optional = true }
+lumen-host = { path = "../lumen-host", default-features = false, optional = true }
+lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler"], optional = true }
+lumen-repl = { path = "../lumen-repl", default-features = false, optional = true }
+lumen-html-image = { path = "../lumen-html-image", default-features = false, features = ["text"], optional = true }
+lumen-html = { path = "../lumen-html", default-features = false, optional = true }
+lumen-html-js = { path = "../lumen-html-js", default-features = false, optional = true }
+lumen-html-text = { path = "../lumen-html-text", default-features = false, features = ["std"], optional = true }
+lumen-aot = { path = "../lumen-aot", default-features = false, optional = true }
+lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
+lumen-crypto = { path = "../lumen-crypto", default-features = false, features = ["native-signature"], optional = true }
+lumen-bind = { path = "../lumen-bind", default-features = false, optional = true }
+serialport = { version = "4.10", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+toml = { version = "0.8", optional = true }
+
+[dev-dependencies]
+lumen-os = { path = "../lumen-os", default-features = false, features = ["child"] }
 
 [features]
-gc-embedded = ["lumen-vm/gc-embedded"]
-gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
-# The languages the CLI runs. JavaScript is always built; `js` only names it.
-js = []
-py = ["dep:lumen-py", "lumen-dap/python"]
-luau = ["dep:lumen-luau", "lumen-dap/luau"]
+default = [
+    "js", "py", "luau", "gdscript", "pascal", "cil", "dap",
+    "llvm", "aot", "link", "signing", "transport",
+    "jit", "interop", "typed", "intl", "repl", "full-host", "render", "precompile",
+    "napi", "bun", "http2", "cluster", "dgram", "wasi",
+    "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto",
+]
+# A frontend supplies its own CLI. No other frontend is implicit.
+js = ["dep:lumen-js", "dep:lumen-runtime", "dep:lumen-host", "lumen-aot?/bundle"]
+py = ["dep:lumen-py", "lumen-dap?/python"]
+luau = ["dep:lumen-luau", "lumen-dap?/luau"]
 gdscript = ["dep:lumen-gdscript"]
 pascal = ["dep:lumen-pascal"]
 cil = ["dep:lumen-cil"]
-default = ["js", "py", "luau", "gdscript", "pascal", "cil", "typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
-# `lumen typed` analysis modes (the engine's typed-tier checker); `--strip` works without it.
-typed = ["lumen-js/typed"]
-bundled-sqlite = ["lumen-runtime/bundled-sqlite"]
-# Asymmetric crypto backends; the operating system's own is the default on Apple and Windows.
-# `--no-default-features --features typed,crypto-apple` builds without the RustCrypto asymmetric crates.
-crypto-openssl = ["lumen-runtime/crypto-openssl", "lumen-repl/crypto-openssl"]
-crypto-apple = ["lumen-runtime/crypto-apple", "lumen-repl/crypto-apple"]
-crypto-cng = ["lumen-runtime/crypto-cng", "lumen-repl/crypto-cng"]
-crypto-rustcrypto = ["lumen-runtime/crypto-rustcrypto", "lumen-repl/crypto-rustcrypto"]
-# Exact allocator counters in the `LUMEN_MEM_STATS=1` report (costs a few atomics per allocation).
-mem-stats = ["lumen-js/mem-stats"]
-# Diagnostic builds: expose individual allocations/frees to memory sanitizers.
+dap = ["dep:lumen-dap"]
+
+# Compiler drivers share a project parser and the data-only bundle description.
+# Only a JS frontend needs the module walker. Loading bitcode and writing
+# objects through LLVM need neither a native image stub nor a system linker.
+compile = ["dep:lumen-aot", "dep:serde", "dep:serde_json", "dep:toml"]
+llvm = [
+    "compile", "jit", "lumen-codegen/llvm", "lumen-bind/freestanding", "lumen-vm/llvm",
+    "lumen-runtime?/llvm", "lumen-repl?/llvm", "lumen-dap?/llvm", "lumen-py?/llvm", "lumen-luau?/llvm",
+    "lumen-gdscript?/llvm", "lumen-pascal?/llvm", "lumen-cil?/llvm",
+]
+# Pack independent loop recurrences for standalone SIMD targets only.
+llvm-loop-simd = ["llvm", "lumen-vm/llvm-loop-simd"]
+# Standalone, declaration-free JS/TS scripts with typed host bindings.
+llvm-script = ["llvm", "js", "lumen-aot/aot-script", "lumen-vm/aot-literal-calls"]
+llvm-builtins = [
+    "llvm", "lumen-js?/aot-builtins", "lumen-py?/aot-builtins",
+    "lumen-luau?/aot-builtins", "lumen-gdscript?/aot-builtins", "lumen-pascal?/aot-builtins",
+]
+llvm-integers = ["llvm", "lumen-pascal?/aot-integers"]
+# Freestanding scripts can have two UTF-8 sinks and an exact decimal sink.
+llvm-stream = [
+    "llvm", "lumen-bind/integer-output", "lumen-vm/aot-stream",
+    "lumen-py?/aot-stream", "lumen-pascal?/aot-stream",
+]
+llvm-output = [
+    "llvm", "lumen-bind/integer-output", "lumen-vm/aot-output",
+    "lumen-cil?/aot-output", "lumen-gdscript?/aot-output",
+]
+llvm-fnptr = ["llvm", "lumen-cil?/aot-fnptr"]
+
+# Compile a managed entry point for selected frontends without linking
+# target-side services into the CLI.
+# Only selected frontends receive the new closed numeric collection path.
+llvm-number-map = [
+    "llvm-managed", "lumen-vm/aot-map-lowering", "lumen-js?/aot-map-lowering",
+    "lumen-cil?/aot-map-lowering",
+]
+# A closed CIL list reuses array storage. Only reductions need extra target code.
+llvm-list = ["llvm-managed", "lumen-cil?/aot-list-lowering"]
+llvm-linq = ["llvm-list", "lumen-cil?/aot-linq"]
+# Structured calls and exceptions are optional additions to storage lowering.
+llvm-control = [
+    "llvm-managed", "lumen-vm/aot-control", "lumen-js?/aot-control",
+    "lumen-luau?/aot-control", "lumen-gdscript?/aot-control", "lumen-py?/aot-control",
+    "lumen-cil?/aot-control", "lumen-pascal?/aot-control",
+]
+llvm-delegation = [
+    "llvm-suspension", "lumen-vm/aot-delegation", "lumen-js?/aot-delegation",
+    "lumen-py?/aot-delegation", "lumen-luau?/aot-delegation",
+]
+llvm-suspension = [
+    "llvm-managed", "lumen-vm/aot-suspension", "lumen-js?/aot-suspension",
+    "lumen-cil?/aot-suspension", "lumen-py?/aot-suspension", "lumen-luau?/aot-suspension", "lumen-gdscript?/aot-suspension",
+]
+llvm-managed = [
+    "llvm", "lumen-vm/aot-lowering", "lumen-cil?/aot-lowering", "lumen-js?/aot-lowering",
+    "lumen-luau?/aot-lowering", "lumen-py?/aot-lowering", "lumen-gdscript?/aot-lowering",
+    "lumen-pascal?/aot-lowering",
+]
+aot = ["compile", "lumen-common/sha2", "lumen-os/embedded"]
+link = ["aot", "js", "lumen-codegen/standalone-object"]
+signing = ["aot", "dep:lumen-crypto"]
+transport = ["dep:serialport"]
+
+jit = [
+    "lumen-vm/jit", "lumen-aot?/jit", "lumen-repl?/jit", "lumen-dap?/jit",
+    "lumen-runtime?/jit", "lumen-py?/jit", "lumen-luau?/jit",
+    "lumen-gdscript?/jit", "lumen-pascal?/jit", "lumen-cil?/jit",
+]
+# CIL's native interop thunks do not require the VM JIT.
+interop = ["lumen-cil?/interop"]
+frozen-literals = ["lumen-cil?/frozen-literals"]
+# The JS engine can run plain scripts and ES modules on its own.
+typed = ["js", "lumen-runtime/typed"]
+intl = ["js", "lumen-runtime/intl"]
+parallel = ["js", "lumen-runtime/parallel"]
+repl = ["js", "dep:lumen-repl"]
+full-host = ["node", "fetch", "webcrypto", "streams", "image", "fonts", "wasm", "lumen-runtime/full-host", "lumen-repl?/full-host"]
+node = ["web", "timers", "lumen-runtime/node", "lumen-repl?/node"]
+web = ["js", "lumen-runtime/web"]
+fetch = ["web", "lumen-runtime/fetch"]
+webcrypto = ["web", "lumen-runtime/webcrypto"]
+wasm = ["web", "lumen-runtime/wasm"]
+streams = ["web", "lumen-runtime/streams"]
+timers = ["js", "lumen-runtime/timers"]
+dom = ["js", "lumen-runtime/dom"]
+image = ["dom", "lumen-runtime/image"]
+text = ["dom", "lumen-runtime/text"]
+fonts = ["text", "lumen-runtime/fonts"]
+render = ["image", "text", "timers", "dep:lumen-html", "dep:lumen-html-js", "dep:lumen-html-image", "dep:lumen-html-text"]
+precompile = ["js", "lumen-runtime/precompile"]
+napi = ["node", "lumen-runtime/napi"]
+bun = ["node", "fetch", "sqlite", "lumen-runtime/bun"]
+sqlite = ["node", "lumen-runtime/sqlite"]
+bundled-sqlite = ["sqlite", "lumen-runtime/bundled-sqlite"]
+http2 = ["node", "lumen-runtime/http2"]
+cluster = ["node", "lumen-runtime/cluster"]
+dgram = ["node", "lumen-runtime/dgram"]
+wasi = ["node", "wasm", "lumen-runtime/wasi"]
+
+# Provider choices alone should never select a host.
+crypto-openssl = ["lumen-runtime?/crypto-openssl"]
+crypto-apple = ["lumen-runtime?/crypto-apple"]
+crypto-cng = ["lumen-runtime?/crypto-cng"]
+crypto-rustcrypto = ["lumen-runtime?/crypto-rustcrypto"]
+gc-embedded = ["lumen-vm/gc-embedded"]
+gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
+mem-stats = ["lumen-common/mem-stats", "lumen-js?/mem-stats"]
 system-allocator = []
+
+[[test]]
+name = "aot"
+required-features = ["aot"]
+
+[[test]]
+name = "bigint_limits"
+required-features = ["js"]
+
+[[test]]
+name = "cluster"
+required-features = ["cluster"]
+
+[[test]]
+name = "dedicated_ipc"
+required-features = ["node"]
+
+[[test]]
+name = "fork"
+required-features = ["node"]
+
+[[test]]
+name = "limits"
+required-features = ["node"]
+
+[[test]]
+name = "llvm"
+required-features = ["llvm"]
+
+[[test]]
+name = "stdin"
+required-features = ["node"]
+
+[[test]]
+name = "typescript"
+required-features = ["node"]
 
 [lints]
 workspace = true

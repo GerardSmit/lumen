@@ -19,7 +19,8 @@ fn main() {
             println!("cargo::rustc-cfg=crypto_{name}");
         }
     }
-    if !(apple || cng || openssl || rustcrypto || feature("SIGNATURES_ONLY")) {
+    let requested = ["APPLE", "CNG", "OPENSSL", "RUSTCRYPTO"].into_iter().any(feature);
+    if requested && !(apple || cng || openssl || rustcrypto) {
         println!(
             "cargo::error=lumen-crypto: no backend can be built for {}: enable `rustcrypto`, or the system backend of the target \
              (`apple` on Apple, `cng` on Windows, `openssl` on other unix)",

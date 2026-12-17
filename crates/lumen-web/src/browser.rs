@@ -268,7 +268,7 @@ pub(crate) mod server {
 
         #[init]
         fn init(ctx: &mut Ctx, target: &Value) -> Result<(), Value> {
-            crate::wasm_ops::define_data(
+            crate::define_data(
                 ctx,
                 target,
                 "version",

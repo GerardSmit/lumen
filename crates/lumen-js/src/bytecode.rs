@@ -18,29 +18,42 @@
 //! `--tier`, or `Engine::set_tier`.
 
 mod activation;
+#[cfg(feature = "compiler")]
 pub(crate) mod array_destructure;
+#[cfg(feature = "compiler")]
 pub(crate) mod array_iterator_step;
 pub(crate) mod class_fields;
 pub(crate) mod ctor_plan;
+#[cfg(feature = "compiler")]
 pub(crate) mod derived;
 pub(crate) mod iter_fast;
 mod seed;
 #[cfg(feature = "compiler")]
 mod self_tail;
+#[cfg(feature = "compiler")]
 mod slots;
+#[cfg(feature = "compiler")]
 pub(crate) use slots::op_slots;
+#[cfg(feature = "compiler")]
 pub(crate) mod block_env;
 #[cfg(feature = "compiler")]
 mod destructure_assign;
+#[cfg(feature = "compiler")]
 mod destructure_seq;
+#[cfg(feature = "compiler")]
 pub(crate) mod ext_ops;
 #[cfg(feature = "compiler")]
 mod finally;
+#[cfg(feature = "compiler")]
 pub(crate) mod for_await;
+#[cfg(feature = "compiler")]
 pub(crate) mod for_in;
+#[cfg(feature = "compiler")]
 pub(crate) mod generator;
+#[cfg(feature = "compiler")]
 pub(crate) mod inline_callback;
 mod memsize;
+#[cfg(feature = "compiler")]
 mod name_path;
 pub(crate) mod reflect;
 pub(crate) use memsize::ChunkBytes;
@@ -60,12 +73,14 @@ pub(crate) mod shared;
 pub use shared::JsLang;
 #[cfg(feature = "compiler")]
 mod switch;
+#[cfg(feature = "compiler")]
 mod switch_table;
 #[cfg(feature = "compiler")]
 mod this_binding;
 mod verify;
+#[cfg(feature = "compiler")]
 mod vm_regs;
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod write_strictness;
 
 use crate::value::Gc;
@@ -75,7 +90,9 @@ use crate::ast::*;
 use crate::coroutine::Parked;
 use crate::interpreter::{Abrupt, Env, Interp};
 use crate::value::Value;
+#[cfg(feature = "compiler")]
 use lumen_common::limits::size;
+#[cfg(feature = "compiler")]
 use vm_regs::{PcReg, VmStack};
 
 /// Execution tier. `Interp` must not touch any codegen path at all; `Bytecode` (the default)
@@ -290,6 +307,7 @@ pub enum TypeofKind {
 
 impl TypeofKind {
     /// The kind a `typeof` result literal names, or `None` for a string `typeof` never yields.
+    #[cfg(feature = "compiler")]
     pub(crate) fn from_literal(s: &str) -> Option<Self> {
         Some(match s {
             "undefined" => Self::Undefined,
@@ -304,6 +322,7 @@ impl TypeofKind {
         })
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn of(i: &crate::interpreter::Interp, v: &Value) -> Self {
         match v {
             Value::Obj(_) if i.is_htmldda(v) => Self::Undefined,
@@ -336,6 +355,7 @@ pub enum ArithKind {
 }
 
 impl ArithKind {
+    #[cfg(feature = "compiler")]
     fn of(op: &Op) -> Option<ArithKind> {
         Some(match op {
             Op::Add => ArithKind::Add,
@@ -352,6 +372,7 @@ impl ArithKind {
             _ => return None,
         })
     }
+    #[cfg(feature = "compiler")]
     fn name(self) -> &'static str {
         match self {
             ArithKind::Add => "+",
@@ -368,6 +389,7 @@ impl ArithKind {
         }
     }
     #[inline(always)]
+    #[cfg(feature = "compiler")]
     fn num(self, a: f64, b: f64) -> f64 {
         use crate::eval::to_int32 as i32_;
         match self {
@@ -401,10 +423,12 @@ pub enum CmpKind {
 impl CmpKind {
     /// `===` / `!==`: never coerces, never calls user code.
     #[inline(always)]
+    #[cfg(feature = "compiler")]
     fn is_strict(self) -> bool {
         matches!(self, CmpKind::StrictEq | CmpKind::StrictNotEq)
     }
     /// The compare a standalone comparison op performs.
+    #[cfg(feature = "compiler")]
     fn of_op(op: &Op) -> Option<CmpKind> {
         Some(match op {
             Op::Lt => CmpKind::Lt,
@@ -418,6 +442,7 @@ impl CmpKind {
             _ => return None,
         })
     }
+    #[cfg(feature = "compiler")]
     fn of(op: &str) -> Option<CmpKind> {
         Some(match op {
             "<" => CmpKind::Lt,
@@ -431,6 +456,7 @@ impl CmpKind {
             _ => return None,
         })
     }
+    #[cfg(feature = "compiler")]
     fn name(self) -> &'static str {
         match self {
             CmpKind::Lt => "<",
@@ -444,6 +470,7 @@ impl CmpKind {
         }
     }
     #[inline(always)]
+    #[cfg(feature = "compiler")]
     fn num(self, a: f64, b: f64) -> bool {
         match self {
             CmpKind::Lt => a < b,
@@ -452,6 +479,46 @@ impl CmpKind {
             CmpKind::Ge => a >= b,
             CmpKind::EqEq | CmpKind::StrictEq => a == b,
             CmpKind::NotEq | CmpKind::StrictNotEq => a != b,
+        }
+    }
+}
+
+/// The inlinable methods (the operand of [`Op::ArrayCbGuard`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum CbMethod {
+    Map = 0,
+    ForEach = 1,
+    Filter = 2,
+    Some = 3,
+    Every = 4,
+    Find = 5,
+    FindIndex = 6,
+    FindLast = 7,
+    FindLastIndex = 8,
+    Reduce = 9,
+    /// `reduce` without an initial value (guards the elements protector too).
+    ReduceNoInit = 10,
+}
+
+const ARRAY_METHODS: [CbMethod; 10] = [
+    CbMethod::Map,
+    CbMethod::ForEach,
+    CbMethod::Filter,
+    CbMethod::Some,
+    CbMethod::Every,
+    CbMethod::Find,
+    CbMethod::FindIndex,
+    CbMethod::FindLast,
+    CbMethod::FindLastIndex,
+    CbMethod::Reduce,
+];
+
+impl CbMethod {
+    pub(crate) fn from_u8(k: u8) -> Option<CbMethod> {
+        match k {
+            10 => Some(CbMethod::ReduceNoInit),
+            _ => ARRAY_METHODS.get(k as usize).copied(),
         }
     }
 }
@@ -927,6 +994,7 @@ pub struct Chunk {
     name_caches: Vec<std::cell::Cell<NameIc>>,
     /// Chain data of the static-global caches (parallel to `name_caches`).
     name_chains: Vec<std::cell::Cell<NameChain>>,
+    #[cfg(feature = "compiler")]
     name_paths: Vec<std::cell::RefCell<Option<name_path::NamePath>>>,
     /// Weak handles pinning each name cache's scope allocation (parallel to `name_caches`), so
     /// the cached raw `env` pointer can never be recycled into a different scope while cached.
@@ -940,8 +1008,12 @@ pub struct Chunk {
     cap_pins: std::cell::RefCell<
         Vec<Option<std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope>>>>,
     >,
+    #[cfg(feature = "compiler")]
     /// One lazily built table per [`Op::SwitchLK`] (its second operand).
     switch_tables: Vec<std::cell::OnceCell<switch_table::SwitchTable>>,
+    // The verifier requires the count even without a bytecode execution tier.
+    #[cfg(not(feature = "compiler"))]
+    switch_count: usize,
     /// Compiled in derived-constructor mode (see [`derived`]): `this` is a TDZ activation
     /// binding and returns apply the derived [[Construct]] rule. Only such a chunk may run a
     /// derived class construct.
@@ -951,6 +1023,7 @@ pub struct Chunk {
     reflect_args: bool,
     /// The source positions of the call sites, for stack traces (see [`positions`]).
     positions: Box<[u8]>,
+    #[cfg(feature = "compiler")]
     /// Inlined array-callback regions, scanned from `ops` on first use by a stack trace (see
     /// [`inline_callback`]).
     inline_cbs: std::cell::OnceCell<Box<[inline_callback::InlineRegion]>>,
@@ -1005,6 +1078,7 @@ impl Chunk {
     }
 
     /// Whether calls need a real activation environment (captured locals / lexical `this`).
+    #[cfg(feature = "compiler")]
     fn makes_env(&self) -> bool {
         !self.cap_inits.is_empty() || self.env_this
     }
@@ -1270,6 +1344,7 @@ fn drive_vm(
 
 /// A throw unwinding the frames of one [`drive_vm`]: its inline frames, innermost first, then
 /// the root frame (`stack`, `pc`, `handlers`).
+#[cfg(feature = "compiler")]
 struct Unwinding<'a> {
     i: &'a mut Interp,
     frames: &'a mut InlineFrames,
@@ -1278,6 +1353,7 @@ struct Unwinding<'a> {
     handlers: &'a mut Vec<Handler>,
 }
 
+#[cfg(feature = "compiler")]
 impl lumen_vm::exec::FrameOps<Value> for Unwinding<'_> {
     fn pop_handler(&mut self) -> Option<Handler> {
         match self.frames.top() {
@@ -1306,11 +1382,13 @@ impl lumen_vm::exec::FrameOps<Value> for Unwinding<'_> {
 /// last); records past `live` are retired ones kept for reuse — they hold no values, only their
 /// slot/operand/handler buffers' capacity, so a hot call site re-enters without allocating or
 /// moving a record.
+#[cfg(feature = "compiler")]
 pub(crate) struct InlineFrames {
     recs: Vec<InlineFrame>,
     live: usize,
 }
 
+#[cfg(feature = "compiler")]
 impl InlineFrames {
     #[inline]
     fn top(&mut self) -> Option<&mut InlineFrame> {
@@ -1347,6 +1425,7 @@ impl InlineFrames {
 /// every enter/leave (entering may grow the record vector and move the records — the buffers
 /// they own never move).
 #[derive(Default)]
+#[cfg(feature = "compiler")]
 pub(crate) struct InlineFrame {
     chunk: Option<Rc<Chunk>>,
     env: Option<Env>,
@@ -1372,6 +1451,7 @@ pub(crate) struct InlineFrame {
 /// function whose body is already compiled and is synchronous, in the active realm, not under a
 /// `with`. Anything else — natives, bound functions, generators/async, not-yet-compiled bodies
 /// (the ordinary path counts calls and tiers them up), the recursion limit — takes `Interp::call`.
+#[cfg(feature = "compiler")]
 pub(crate) struct InlineCallee {
     chunk: Rc<Chunk>,
     env: Env,
@@ -1386,6 +1466,7 @@ pub(crate) struct InlineCallee {
 /// ([`Interp::call_native_fast`]): a plain native in a single-realm engine, other than the
 /// `call`/`apply` adaptors (the call ops inline user functions through those).
 #[inline(always)]
+#[cfg(feature = "compiler")]
 fn direct_native(i: &Interp, callee: &Value) -> Option<crate::value::NativeFn> {
     let f = i.leaf_native(callee)?;
     let a = f as usize;
@@ -1396,6 +1477,7 @@ fn direct_native(i: &Interp, callee: &Value) -> Option<crate::value::NativeFn> {
 
 /// Whether `f` is the built-in native `nf` (a `Function.prototype.call`-style adaptor).
 #[inline]
+#[cfg(feature = "compiler")]
 fn is_native_fn(f: &Value, nf: crate::value::NativeFn) -> bool {
     let Value::Obj(o) = f else { return false };
     let Ok(b) = o.try_borrow() else { return false };
@@ -1403,6 +1485,7 @@ fn is_native_fn(f: &Value, nf: crate::value::NativeFn) -> bool {
 }
 
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn inline_callee(i: &Interp, callee: &Value) -> Option<InlineCallee> {
     let Value::Obj(o) = callee else {
         return None;
@@ -1444,6 +1527,7 @@ pub(crate) fn inline_callee(i: &Interp, callee: &Value) -> Option<InlineCallee> 
 /// [`inline_callee`] for `new`: an ordinary compiled constructor *function* (never a class —
 /// class construction runs field initializers and `super` machinery on the ordinary path).
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn inline_ctor(i: &Interp, callee: &Value) -> Option<InlineCallee> {
     if !is_inline_ctor(i, callee) {
         return None;
@@ -1467,6 +1551,7 @@ pub(crate) fn inline_ctor(i: &Interp, callee: &Value) -> Option<InlineCallee> {
 
 /// Whether [`inline_ctor`] accepts `callee`.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn is_inline_ctor(i: &Interp, callee: &Value) -> bool {
     let Value::Obj(o) = callee else {
         return false;
@@ -1499,6 +1584,7 @@ pub(crate) fn is_inline_ctor(i: &Interp, callee: &Value) -> bool {
 /// `[[Construct]]` frame, `v` if it is an object, else the instance (after recording the
 /// instance's size hint, as `construct_dispatch` does after a successful body).
 #[inline]
+#[cfg(feature = "compiler")]
 fn construct_result(i: &mut Interp, frames: &mut InlineFrames, v: Value) -> Value {
     let f = &mut frames.recs[frames.live - 1];
     let Value::Obj(inst) = &f.construct_this else {
@@ -1523,6 +1609,7 @@ fn construct_result(i: &mut Interp, frames: &mut InlineFrames, v: Value) -> Valu
 /// SAFETY: `frames` is valid and has a retired record at `live`; `stack` is the caller's
 /// operand stack (the root's, or record `live - 1`'s) — never the record being entered.
 #[inline(never)]
+#[cfg(feature = "compiler")]
 unsafe fn enter_inline(
     i: &mut Interp,
     frames: *mut InlineFrames,
@@ -1608,6 +1695,7 @@ unsafe fn enter_inline(
 /// SAFETY: `args..args + argc` is valid (and writable when `move_args`) and not inside `f`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
+#[cfg(feature = "compiler")]
 unsafe fn enter_frame(
     i: &mut Interp,
     f: &mut InlineFrame,
@@ -1729,14 +1817,17 @@ unsafe fn enter_frame(
 /// trampoline (`Interp::pending_tail`) beyond it: bounded native stack either way. Fixed rather
 /// than a share of `MAX_EVAL_DEPTH`: tail recursion must fit any thread's stack (a 2 MB test
 /// thread included), whatever the ceiling for ordinary recursion.
+#[cfg(feature = "compiler")]
 pub(crate) const TAIL_NEST: u32 = 96;
 
 /// Native stack a tail call made as an ordinary call must leave free: past it the call takes the
 /// trampoline even within `TAIL_NEST` (unoptimized builds spend ~100 KiB per nested call).
+#[cfg(feature = "compiler")]
 const TAIL_ROOM: usize = 512 * 1024;
 
 /// Whether a tail call that cannot release its frame in place goes through the trampoline.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn tail_nest_exceeded(i: &Interp) -> bool {
     i.depth > TAIL_NEST || crate::stack::headroom().is_none_or(|r| r < TAIL_ROOM)
 }
@@ -1748,6 +1839,7 @@ pub(crate) fn tail_nest_exceeded(i: &Interp) -> bool {
 /// SAFETY: `frames.live != 0`, the innermost record's stack is synced and holds `n` entries,
 /// and `root_stack` is the root frame's (synced) operand stack.
 #[inline(always)]
+#[cfg(feature = "compiler")]
 unsafe fn tail_leave(
     i: &mut Interp,
     frames: &mut InlineFrames,
@@ -1775,6 +1867,7 @@ unsafe fn tail_leave(
 
 /// The call window on top of `stack` (callee, receiver when `has_this`, `argc` arguments),
 /// taken off as an `Interp::pending_tail` entry.
+#[cfg(feature = "compiler")]
 fn tail_window(
     stack: &mut Vec<Value>,
     argc: usize,
@@ -1795,6 +1888,7 @@ fn tail_window(
 /// TypeError the tree-walker throws instead, naming the callee expression as written.
 #[cold]
 #[inline(never)]
+#[cfg(feature = "compiler")]
 pub(crate) fn call_error(i: &mut Interp, chunk: &Chunk, pc: usize, callee: &Value, e: Abrupt) -> Abrupt {
     if callee.is_callable() {
         return e;
@@ -1809,6 +1903,7 @@ pub(crate) fn call_error(i: &mut Interp, chunk: &Chunk, pc: usize, callee: &Valu
 }
 
 /// Leave the innermost [`InlineFrame`] (returned or unwound) and give back its recursion depth.
+#[cfg(feature = "compiler")]
 fn leave_inline(i: &mut Interp, frames: &mut InlineFrames) {
     frames.live -= 1;
     leave_frame(i, &mut frames.recs[frames.live]);
@@ -1818,6 +1913,7 @@ fn leave_inline(i: &mut Interp, frames: &mut InlineFrames) {
 /// The exit half of the ordinary call path, in the same order — buffers emptied, per-body flags,
 /// the reflection frame, the dispatch's `constructing`/`new.target`. The record is retired in
 /// place (every value field emptied).
+#[cfg(feature = "compiler")]
 fn leave_frame(i: &mut Interp, f: &mut InlineFrame) {
     clear_values_fast(&mut f.slots);
     clear_values_fast(&mut f.stack);
@@ -1854,6 +1950,7 @@ fn leave_frame(i: &mut Interp, f: &mut InlineFrame) {
 /// `Interp::call`'s shortcut for a callee [`inline_callee`] accepted: run the compiled body on a
 /// fresh VM frame without the generic dispatch chain.
 /// The caller has already counted the recursion depth and polled the collector.
+#[cfg(feature = "compiler")]
 pub(crate) fn call_compiled(
     i: &mut Interp,
     callee: Value,
@@ -1867,6 +1964,7 @@ pub(crate) fn call_compiled(
 /// Ordinary calls and class constructors enter the same shared VM when
 /// possible. The constructor supplies its allocated instance and new.target
 /// before the activation environment is created, including on fallback.
+#[cfg(feature = "compiler")]
 fn run_frame_one(
     i: &mut Interp,
     callee: Value,
@@ -1908,15 +2006,12 @@ fn run_frame_one(
                 env.as_ref().unwrap_unchecked(),
             )
         };
-        #[cfg(feature = "compiler")]
         if let Some(c) = shared_closure(chunk) {
             let this = std::mem::take(this_val);
             shared::run_frame(i, chunk, c, env, slots, this).map(VmStep::Done)
         } else {
             drive_vm(i, chunk, env, slots, stack, pc, this_val, handlers, None)
         }
-        #[cfg(not(feature = "compiler"))]
-        drive_vm(i, chunk, env, slots, stack, pc, this_val, handlers, None)
     };
     leave_frame(i, &mut rec);
     i.vm_frame_one.put(rec);
@@ -1930,6 +2025,7 @@ fn run_frame_one(
 /// `chunk.names[name_n]` by NamedEvaluation unless `name_n` is `u32::MAX`. The whole op, for
 /// the interpreter loop and for native code's call-out (it reads no slot and moves no pc).
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn make_closure(
     i: &mut Interp,
     chunk: &Chunk,
@@ -1981,6 +2077,7 @@ fn clear_values_fast(values: &mut Vec<Value>) {
 /// it compiles away in the interpreter's `ONE = false` instantiation.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
+#[cfg(feature = "compiler")]
 fn run_vm<const ONE: bool>(
     i: &mut Interp,
     chunk: &Chunk,
@@ -2002,25 +2099,6 @@ fn run_vm<const ONE: bool>(
         handlers,
         std::ptr::null_mut(),
     )
-}
-
-#[cfg(not(feature = "compiler"))]
-#[allow(clippy::too_many_arguments)]
-fn run_vm_frames<const ONE: bool>(
-    i: &mut Interp,
-    _chunk: &Chunk,
-    _env: &Env,
-    _slots: &mut [Value],
-    _stack: &mut Vec<Value>,
-    _pc: &mut usize,
-    _this: &Value,
-    _handlers: &mut Vec<Handler>,
-    _frames: *mut InlineFrames,
-) -> Result<VmStep, Abrupt> {
-    Err(i.throw(
-        "EvalError",
-        "bytecode execution is not available in an AOT build",
-    ))
 }
 
 /// [`run_vm`] plus inline frames: with a non-null `frames` (only [`drive_vm`] passes one), a
@@ -3894,6 +3972,7 @@ impl lumen_vm::exec::Body<Interp, Value> for VmFrame {
 /// through `set`, and return the value to leave on the stack — old / new / nothing per `kind`.
 /// Post variants yield the *coerced* old value, matching the oracle's `eval_update`; a BigInt
 /// stays a BigInt.
+#[cfg(feature = "compiler")]
 fn step_value(
     i: &mut Interp,
     kind: UpdKind,
@@ -3936,15 +4015,18 @@ fn step_value(
 /// [`step_value`] pushing its result onto the VM's operand stack.
 /// Where [`step_and_store`] pushes: the run loop's [`VmStack`] or a plain `Vec` (helpers
 /// outside the loop).
+#[cfg(feature = "compiler")]
 pub(crate) trait PushValue {
     fn push_value(&mut self, v: Value);
 }
+#[cfg(feature = "compiler")]
 impl PushValue for VmStack {
     #[inline(always)]
     fn push_value(&mut self, v: Value) {
         self.push(v)
     }
 }
+#[cfg(feature = "compiler")]
 impl PushValue for Vec<Value> {
     #[inline(always)]
     fn push_value(&mut self, v: Value) {
@@ -3952,6 +4034,7 @@ impl PushValue for Vec<Value> {
     }
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn step_and_store(
     i: &mut Interp,
     stack: &mut impl PushValue,
@@ -3968,6 +4051,7 @@ pub(crate) fn step_and_store(
 /// The generic tail of the binary-operator handlers: pop both operands, run the interpreter's
 /// `binary`, push the result. Out of line so the Number fast paths stay small.
 #[inline(never)]
+#[cfg(feature = "compiler")]
 fn bin_slow(i: &mut Interp, stack: &mut VmStack, op: &'static str) -> Result<(), Abrupt> {
     let b = stack.pop_val();
     let a = stack.pop_val();
@@ -3979,6 +4063,7 @@ fn bin_slow(i: &mut Interp, stack: &mut VmStack, op: &'static str) -> Result<(),
 /// Number ⊕ Number in place: the result overwrites the left operand's slot (both operands are
 /// Numbers, so nothing needs dropping) with one full-width store.
 #[inline(always)]
+#[cfg(feature = "compiler")]
 fn bin_num(
     i: &mut Interp,
     stack: &mut VmStack,
@@ -3997,6 +4082,7 @@ fn bin_num(
 }
 
 #[inline(always)]
+#[cfg(feature = "compiler")]
 fn bin_i32(
     i: &mut Interp,
     stack: &mut VmStack,
@@ -4015,6 +4101,7 @@ fn bin_i32(
 }
 
 #[inline(always)]
+#[cfg(feature = "compiler")]
 fn bin_cmp(
     i: &mut Interp,
     stack: &mut VmStack,
@@ -4032,6 +4119,7 @@ fn bin_cmp(
     bin_slow(i, stack, op)
 }
 
+#[cfg(feature = "compiler")]
 impl Chunk {
     #[cfg(test)]
     pub(crate) fn jit_ops(&self) -> &[Op] {
@@ -4451,6 +4539,20 @@ impl Chunk {
         self.name_path_kind(c)
     }
 
+}
+
+impl Chunk {
+    /// Stack effects shared by verification and AOT suspension. Hosted
+    /// translation continues to reject generator operations.
+    fn resume_stack_effect(&self, pc: usize) -> Option<(usize, usize)> {
+        match self.ops[pc] {
+            Op::InitialYield => Some((0, 0)),
+            Op::Yield => Some((1, 2)),
+            Op::YieldDelegate(_) => Some((2, 2)),
+            _ => self.jit_stack_effect(pc),
+        }
+    }
+
     /// (pops, pushes) of the op at `pc`, for the static stack-depth analysis. `None` = an op the
     /// analysis can't account for.
     pub(crate) fn jit_stack_effect(&self, pc: usize) -> Option<(usize, usize)> {
@@ -4625,6 +4727,7 @@ impl Chunk {
 }
 
 /// A local read by a fused op still in its TDZ: the `LoadLocal` ReferenceError.
+#[cfg(feature = "compiler")]
 fn tdz_check(
     i: &mut Interp,
     chunk: &Chunk,
@@ -4648,6 +4751,7 @@ fn tdz_check(
 /// string for an in-range integer index. `None` = generic path (out of range, non-integer,
 /// possibly non-ASCII content).
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn str_index_fast(s: &crate::lstr::LStr, n: f64) -> Option<Value> {
     if !s.ascii_hint() || !(0.0..s.len() as f64).contains(&n) || n.fract() != 0.0 {
         return None;
@@ -4660,6 +4764,7 @@ pub(crate) fn str_index_fast(s: &crate::lstr::LStr, n: f64) -> Option<Value> {
 /// `s[n]` for an in-range integer index of a string that may be non-ASCII (through the
 /// UTF-16 position index). `None` = generic path.
 #[inline(never)]
+#[cfg(feature = "compiler")]
 pub(crate) fn str_index_units(
     i: &mut crate::interpreter::Interp,
     s: &crate::lstr::LStr,
@@ -4676,6 +4781,7 @@ pub(crate) fn str_index_units(
 /// [`crate::lstr::LStr::concat_grown`] when full) — the amortized-O(append) accumulator loop
 /// instead of copying the whole accumulation per step. `false` = not applicable, nothing touched.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn append_to_slot(slots: &mut [Value], d: usize, y: &Value) -> bool {
     let mut buf = lumen_common::float::IntegerBuffer::default();
     let rhs: &str = match y {
@@ -4696,6 +4802,7 @@ pub(crate) fn append_to_slot(slots: &mut [Value], d: usize, y: &Value) -> bool {
 /// [`append_to_slot`] for a string `rhs`: `slots[d] += rhs` when `slots[d]` is a string and the
 /// join needs no fixup; `false` = not applicable, nothing touched.
 #[inline]
+#[cfg(feature = "compiler")]
 pub(crate) fn append_str_to_slot(slots: &mut [Value], d: usize, rhs: &str) -> bool {
     let Value::Str(cur) = &mut slots[d] else {
         return false;
@@ -4718,6 +4825,7 @@ pub(crate) fn append_str_to_slot(slots: &mut [Value], d: usize, rhs: &str) -> bo
 /// The generic path of a fused local arithmetic op: TDZ checks, then `binary`.
 #[cold]
 #[inline(never)]
+#[cfg(feature = "compiler")]
 fn arith_slow(
     i: &mut Interp,
     chunk: &Chunk,
@@ -4845,6 +4953,7 @@ fn remap_targets(ops: &mut [Op], map: &[u32]) {
 /// The generic path of a fused local compare: TDZ checks (left, then right), then `binary`.
 #[cold]
 #[inline(never)]
+#[cfg(feature = "compiler")]
 fn cmp_slow(
     i: &mut Interp,
     chunk: &Chunk,
@@ -4862,6 +4971,7 @@ fn cmp_slow(
 /// `===` / `!==` on the top two stack values: no coercion and no user code, so the result is
 /// computed on the operands in place (no `binary` dispatch through the operator string).
 #[inline(always)]
+#[cfg(feature = "compiler")]
 fn strict_cmp(i: &Interp, stack: &mut VmStack, negate: bool) {
     let r = match (stack.peek(1), stack.peek(0)) {
         (Value::Num(x), Value::Num(y)) => (x == y) != negate,
@@ -4876,6 +4986,7 @@ fn strict_cmp(i: &Interp, stack: &mut VmStack, negate: bool) {
 
 /// Recognize `typeof x ==/===/!=/!== "<kind>"` in either operand order. The literal side has no
 /// effects, so evaluating only `x` preserves order. Literals `typeof` never produces stay unfused.
+#[cfg(feature = "compiler")]
 fn typeof_test<'e>(
     op: &str,
     left: &'e Expr,
@@ -4918,6 +5029,7 @@ fn intern_name(name: &str) -> Rc<str> {
 /// The hidden parameter window of a virtual `arguments` / rest object (see
 /// [`Chunk::virt_base`]): calls with up to this many arguments (past the positional ones, for
 /// a rest array) never build it.
+#[cfg(feature = "compiler")]
 const VIRT_WINDOW: usize = 8;
 
 /// The rest-array bit of [`Op::ArgsLen`] / [`Op::ArgsGet`]'s element-base operand.
@@ -4925,6 +5037,7 @@ pub(crate) const VIRT_REST: u16 = 0x8000;
 
 /// The compiler's view of a virtual `arguments` / rest object (see [`Chunk::virt_base`]).
 #[derive(Clone)]
+#[cfg(feature = "compiler")]
 struct VirtC {
     /// The object's slot (holding the element count).
     slot: u16,
@@ -4939,6 +5052,7 @@ struct VirtC {
     escaped: bool,
 }
 
+#[cfg(feature = "compiler")]
 impl VirtC {
     fn tag(&self) -> u16 {
         self.base | if self.rest { VIRT_REST } else { 0 }
@@ -4974,6 +5088,7 @@ fn virt_materialize(i: &mut Interp, rest: bool, vals: &[Value]) -> Value {
 }
 
 /// The virtual object of slot `s` (see [`Op::ArgsLen`]) as a real object.
+#[cfg(feature = "compiler")]
 fn virt_object(i: &mut Interp, slots: &[Value], s: u16, tag: u16) -> Value {
     match &slots[s as usize] {
         Value::Num(n) => {
@@ -4986,6 +5101,7 @@ fn virt_object(i: &mut Interp, slots: &[Value], s: u16, tag: u16) -> Value {
 }
 
 /// [`Op::ArgsLen`].
+#[cfg(feature = "compiler")]
 pub(crate) fn virt_len(i: &mut Interp, slots: &[Value], s: u16, tag: u16) -> Result<Value, Abrupt> {
     if let Value::Num(n) = slots[s as usize] {
         return Ok(Value::Num(n));
@@ -4995,6 +5111,7 @@ pub(crate) fn virt_len(i: &mut Interp, slots: &[Value], s: u16, tag: u16) -> Res
 }
 
 /// [`Op::ArgsGet`].
+#[cfg(feature = "compiler")]
 pub(crate) fn virt_get(
     i: &mut Interp,
     slots: &[Value],
@@ -5014,6 +5131,7 @@ pub(crate) fn virt_get(
 }
 
 /// Whether `v` is the intrinsic `Function.prototype.apply`.
+#[cfg(feature = "compiler")]
 pub(crate) fn is_apply_intrinsic(v: &Value) -> bool {
     match v {
         Value::Obj(o) => o.try_borrow().is_ok_and(|b| {
@@ -5025,6 +5143,7 @@ pub(crate) fn is_apply_intrinsic(v: &Value) -> bool {
 }
 
 /// [`Op::ApplyArgs`] over `[f, apply, t]`.
+#[cfg(feature = "compiler")]
 pub(crate) fn virt_apply(
     i: &mut Interp,
     slots: &[Value],
@@ -5074,6 +5193,7 @@ fn template_chain<'a>(left: &'a Expr, right: &'a Expr) -> Option<Vec<&'a Expr>> 
     Some(rev)
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn concat_strs(i: &mut Interp, parts: &[Value]) -> Result<Value, Abrupt> {
     let mut strs: Vec<&crate::lstr::LStr> = Vec::with_capacity(parts.len());
     for p in parts {

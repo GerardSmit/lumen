@@ -27,9 +27,36 @@ fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> String + '_ {
     move |e| format!("{what}: {e:?}")
 }
 
+/// ECMA-335 II.23.2.13 allows an array shape with no explicit sizes or
+/// lower bounds, regardless of rank. cildec 0.1.0 additionally requires
+/// rank <= remaining_bytes + 1. This rejects e.g. a trailing int[,,,,].
+/// Keep its normal parser and all count checks. On this particular error
+/// give it enough lookahead made of invalid element/integer prefix bytes.
+/// Check the original integer boundaries first so a truncated multi-byte
+/// token or lower bound can never consume lookahead as its payload.
+fn signature<T>(blob: &[u8], mut parse: impl FnMut(&[u8]) -> cildec::Result<T>) -> cildec::Result<T> {
+    let failure = match parse(blob) {
+        Err(e) if e.kind == cildec::ErrorKind::Malformed => e,
+        result => return result,
+    };
+    let Some(at) = failure.offset.filter(|&pos| pos > 0 && pos <= blob.len()) else { return Err(failure) };
+    let rank = usize::from(blob[at - 1]);
+    if rank > 32 || rank <= blob.len() - at + 1 || !blob[..at - 1].contains(&0x14) {
+        return Err(failure);
+    }
+    let mut rest = blob;
+    while !rest.is_empty() {
+        let Ok((_, width)) = cildec::read_compressed_u32(rest) else { return Err(failure) };
+        rest = &rest[width..];
+    }
+    let mut input = blob.to_vec();
+    input.extend_from_slice(&[0xff; 32]);
+    parse(&input).map_err(|_| failure)
+}
+
 pub fn parse_method_sig(bytes: &[u8]) -> Result<MethodSignature> {
-    let m = sg::MethodSig::parse(bytes).map_err(err("method signature"))?;
-    Ok(MethodSignature::from_cildec(&m))
+    signature(bytes, |b| sg::MethodSig::parse(b).map(|m| MethodSignature::from_cildec(&m)))
+        .map_err(err("method signature"))
 }
 
 /// A generic parameter declaration (`GenericParam` row with its constraints).
@@ -48,6 +75,16 @@ impl GenericParamInfo {
     pub const REFERENCE_TYPE: u16 = 0x0004;
     pub const VALUE_TYPE: u16 = 0x0008;
     pub const DEFAULT_CTOR: u16 = 0x0010;
+}
+
+/// ECMA-335 II.22.9. Small signed integers are sign-extended. Strings
+/// retain embedded NULs and individual UTF-16 code units.
+pub(crate) enum FieldConstant {
+    Integer(u64),
+    Single(f32),
+    Double(f64),
+    Text(Vec<u16>),
+    Null,
 }
 
 pub struct Assembly {
@@ -80,7 +117,12 @@ pub struct MemberRefInfo {
 
 impl Assembly {
     pub fn load(id: AsmId, bytes: Vec<u8>, path: Option<PathBuf>) -> Result<Assembly> {
-        let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        Self::from_image(id, Box::leak(bytes.into_boxed_slice()), path)
+    }
+
+    /// Two load contexts can share immutable PE storage. They must have
+    /// separate assembly identities and per-image caches.
+    pub(super) fn from_image(id: AsmId, bytes: &'static [u8], path: Option<PathBuf>) -> Result<Assembly> {
         let image = PeImage::parse(bytes).map_err(err("not a managed assembly"))?;
         let md = image.metadata().map_err(err("bad metadata"))?;
         let name = match md.tables().row::<cildec::tables::AssemblyRow>(1) {
@@ -196,8 +238,8 @@ impl Assembly {
     pub fn type_spec_sig(&self, rid: u32) -> Result<SigType> {
         let r = self.md.tables().type_spec(rid).map_err(err("TypeSpec"))?;
         let blob = self.md.blobs().get(r.signature).map_err(err("TypeSpec blob"))?;
-        let t = sg::TypeSpecSig::parse(blob).map_err(err("TypeSpec signature"))?;
-        Ok(SigType::from_cildec(&t.type_))
+        signature(blob, |b| sg::TypeSpecSig::parse(b).map(|t| SigType::from_cildec(&t.type_)))
+            .map_err(err("TypeSpec signature"))
     }
 
     // ---- members ----------------------------------------------------------------------------
@@ -307,20 +349,17 @@ impl Assembly {
             .collect()
     }
 
-    /// The type of the constructor of every custom attribute attached to `parent`.
+    pub(crate) fn attribute_type(&self, ctor: Token) -> Option<Token> {
+        match ctor.table()? {
+            TableId::MemberRef => Some(self.md.tables().member_ref(ctor.rid()).ok()?.class),
+            TableId::MethodDef => self.method_owner(ctor.rid()).map(|t| Token::new(TableId::TypeDef, t)),
+            _ => None,
+        }
+    }
+
+    /// The declaring types of the custom attributes on a token.
     pub fn attribute_types(&self, parent: Token) -> Vec<Token> {
-        let tables = self.md.tables();
-        let Ok(rids) = tables.custom_attributes(parent) else { return Vec::new() };
-        rids.into_iter()
-            .filter_map(|rid| {
-                let ctor = tables.custom_attribute(rid).ok()?.constructor;
-                match ctor.table()? {
-                    TableId::MemberRef => Some(tables.member_ref(ctor.rid()).ok()?.class),
-                    TableId::MethodDef => self.method_owner(ctor.rid()).map(|t| Token::new(TableId::TypeDef, t)),
-                    _ => None,
-                }
-            })
-            .collect()
+        self.attribute_constructors(parent).into_iter().filter_map(|ctor| self.attribute_type(ctor)).collect()
     }
 
     /// The type that declares `MethodDef` `rid`.
@@ -354,6 +393,14 @@ impl Assembly {
         self.sig_of_blob(r.signature)
     }
 
+    /// Decode details that are deliberately erased from the execution
+    /// signature, such as the custom modifiers used to resolve overloads.
+    pub(crate) fn method_sig_details<T>(&self, rid: u32, mut read: impl FnMut(&sg::MethodSig<'_>) -> T) -> Result<T> {
+        let row = self.method_def(rid)?;
+        let bytes = self.md.blobs().get(row.signature).map_err(err("signature blob"))?;
+        signature(bytes, |b| sg::MethodSig::parse(b).map(|sig| read(&sig))).map_err(err("method signature"))
+    }
+
     pub fn sig_of_blob(&self, blob: cildec::BlobIndex) -> Result<MethodSignature> {
         let bytes = self.md.blobs().get(blob).map_err(err("signature blob"))?;
         parse_method_sig(bytes)
@@ -367,24 +414,30 @@ impl Assembly {
     pub fn local_sig(&self, token: Token) -> Result<Vec<SigType>> {
         let row = self.md.tables().stand_alone_sig(token.rid()).map_err(err("StandAloneSig"))?;
         let blob = self.md.blobs().get(row.signature).map_err(err("locals blob"))?;
-        let sig = sg::LocalVarSig::parse(blob).map_err(err("locals signature"))?;
-        Ok(sig
-            .locals
-            .iter()
-            .map(|l| {
+        signature(blob, |b| {
+            let sig = sg::LocalVarSig::parse(b)?;
+            Ok(sig.locals.iter().map(|l| {
                 let t = SigType::from_cildec(&l.type_);
                 if l.by_ref {
                     SigType::ByRef(Box::new(t))
                 } else {
                     t
                 }
-            })
-            .collect())
+            }).collect())
+        }).map_err(err("locals signature"))
     }
 
     /// The value of the Constant row of field `rid` (an enum member), sign-extended for a signed
     /// type.
     pub fn field_constant(&self, rid: u32) -> Option<u64> {
+        match self.constant_value(rid)? {
+            FieldConstant::Integer(bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn constant_value(&self, rid: u32) -> Option<FieldConstant> {
+        use FieldConstant::*;
         let row = self.md.tables().constant_of(Token::new(TableId::Field, rid)).ok()??;
         let b = self.md.blobs().get(row.value).ok()?;
         let signed = |n: usize| -> Option<u64> {
@@ -399,16 +452,20 @@ impl Assembly {
             w[..n].copy_from_slice(b.get(..n)?);
             Some(u64::from_le_bytes(w))
         };
-        match row.type_raw & 0xff {
-            0x02 | 0x05 => unsigned(1),
-            0x04 => signed(1),
-            0x03 | 0x07 => unsigned(2),
-            0x06 => signed(2),
-            0x09 => unsigned(4),
-            0x08 => signed(4),
-            0x0a | 0x0b => unsigned(8),
-            _ => None,
-        }
+        Some(match row.type_raw & 0xff {
+            0x02 | 0x05 => Integer(unsigned(1)?),
+            0x04 => Integer(signed(1)?),
+            0x03 | 0x07 => Integer(unsigned(2)?),
+            0x06 => Integer(signed(2)?),
+            0x09 => Integer(unsigned(4)?),
+            0x08 => Integer(signed(4)?),
+            0x0a | 0x0b => Integer(unsigned(8)?),
+            0x0c => Single(f32::from_bits(unsigned(4)? as u32)),
+            0x0d => Double(f64::from_bits(unsigned(8)?)),
+            0x0e if b.len() % 2 == 0 => Text(b.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect()),
+            0x12 if b == [0; 4] => Null,
+            _ => return None,
+        })
     }
 
     /// The constructor tokens (`MethodDef` or `MemberRef`) of the custom attributes on `owner`.
@@ -418,16 +475,52 @@ impl Assembly {
         rids.into_iter().filter_map(|r| tables.custom_attribute(r).ok().map(|row| row.constructor)).collect()
     }
 
+    /// The low eight bytes of the assembly public key digest, in token order.
+    pub fn public_key_token(&self) -> Option<[u8; 8]> {
+        let row = self.md.tables().row::<cildec::tables::AssemblyRow>(1).ok()?;
+        let key = self.md.blobs().get(row.public_key).ok()?;
+        if key.is_empty() {
+            return None;
+        }
+        use lumen_common::sha::{Digest, Sha1};
+        let digest = Sha1::digest(key);
+        Some(std::array::from_fn(|i| digest[digest.len() - 1 - i]))
+    }
+
+    /// Once the binder has selected an image by simple name, both managed
+    /// AssemblyName requests and type strings from metadata apply these
+    /// optional restrictions. An omitted key accepts any identity, while
+    /// an explicitly empty key requests an unsigned assembly.
+    pub(crate) fn matches_identity(
+        &self,
+        culture: Option<&str>,
+        version: &[u16],
+        token: Option<&[u8]>,
+        key: Option<&[u8]>,
+    ) -> bool {
+        let Ok(row) = self.md.tables().row::<cildec::tables::AssemblyRow>(1) else { return false };
+        if culture.is_some_and(|name| !name.eq_ignore_ascii_case(self.str(row.culture))) {
+            return false;
+        }
+        // A single load context binds the same or a newer version. Only
+        // compare the components of a partial assembly name it supplied.
+        let actual = [row.major_version, row.minor_version, row.build_number, row.revision_number];
+        if version.len() > actual.len() || &actual[..version.len()] < version {
+            return false;
+        }
+        if let Some(token) = token {
+            return self.public_key_token().as_ref().map_or(&[][..], |v| v.as_slice()) == token;
+        }
+        key.is_none_or(|key| self.md.blobs().get(row.public_key).is_ok_and(|actual| actual == key))
+    }
+
     /// The assembly's display name as `Type.FullName` qualifies a type: `name, Version=a.b.c.d,
     /// Culture=neutral, PublicKeyToken=...` (`null` without a strong name).
     pub fn display_name(&self) -> String {
         let Ok(r) = self.md.tables().row::<cildec::tables::AssemblyRow>(1) else { return self.name.clone() };
-        let token = match self.md.blobs().get(r.public_key) {
-            Ok(key) if !key.is_empty() => {
-                let d = lumen_common::hash::digest(lumen_common::hash::Algo::Sha1, key);
-                d[d.len() - 8..].iter().rev().map(|b| format!("{b:02x}")).collect::<String>()
-            }
-            _ => "null".to_string(),
+        let token = match self.public_key_token() {
+            Some(bytes) => bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            None => "null".to_string(),
         };
         let culture = self.md.strings().str(r.culture).unwrap_or("");
         let culture = if culture.is_empty() { "neutral" } else { culture };
@@ -441,13 +534,25 @@ impl Assembly {
     pub fn field_type(&self, rid: u32) -> Result<SigType> {
         let r = self.field_row(rid)?;
         let blob = self.md.blobs().get(r.signature).map_err(err("field blob"))?;
-        let f = sg::FieldSig::parse(blob).map_err(err("field signature"))?;
-        Ok(SigType::from_cildec(&f.type_))
+        signature(blob, |b| sg::FieldSig::parse(b).map(|f| SigType::from_cildec(&f.type_)))
+            .map_err(err("field signature"))
     }
 
     pub fn standalone_sig(&self, token: Token) -> Result<MethodSignature> {
         let row = self.md.tables().stand_alone_sig(token.rid()).map_err(err("StandAloneSig"))?;
-        self.sig_of_blob(row.signature)
+        let bytes = self.md.blobs().get(row.signature).map_err(err("signature blob"))?;
+        let (mut sig, explicit_this) = signature(bytes, |b| {
+            sg::MethodSig::parse(b).map(|m| (MethodSignature::from_cildec(&m), m.explicit_this))
+        }).map_err(err("method signature"))?;
+        // The VM represents the receiver separately from the declared parameters. An
+        // EXPLICITTHIS call site already includes it in ParamCount (ECMA-335 II.23.2.3).
+        if explicit_this {
+            if !sig.has_this || sig.params.is_empty() {
+                return Err("invalid explicit-this call site".into());
+            }
+            sig.params.remove(0);
+        }
+        Ok(sig)
     }
 
     pub fn member_ref(&self, rid: u32) -> Result<MemberRefInfo> {
@@ -459,12 +564,23 @@ impl Assembly {
     pub fn method_spec(&self, rid: u32) -> Result<(Token, Vec<SigType>)> {
         let r: MethodSpecRow = self.md.tables().method_spec(rid).map_err(err("MethodSpec"))?;
         let blob = self.md.blobs().get(r.instantiation).map_err(err("MethodSpec blob"))?;
-        let s = sg::MethodSpecSig::parse(blob).map_err(err("MethodSpec signature"))?;
-        Ok((r.method, s.args.iter().map(SigType::from_cildec).collect()))
+        signature(blob, |b| {
+            let s = sg::MethodSpecSig::parse(b)?;
+            Ok((r.method, s.args.iter().map(SigType::from_cildec).collect()))
+        }).map_err(err("MethodSpec signature"))
     }
 
+    pub(crate) fn user_string_entry(&self, token: cildec::UserStringToken) -> Option<cildec::UserString<'_>> {
+        if !token.has_us_table_byte() {
+            return None;
+        }
+        self.md.user_strings().get(token).ok()
+    }
+
+    /// Human-readable text for diagnostics. Execution uses the original
+    /// code units, including unpaired surrogates.
     pub fn user_string(&self, token: cildec::UserStringToken) -> String {
-        self.md.user_strings().get(token).map(|s| s.to_string_lossy()).unwrap_or_default()
+        self.user_string_entry(token).map(|s| s.to_string_lossy()).unwrap_or_default()
     }
 
     // ---- generics ---------------------------------------------------------------------------

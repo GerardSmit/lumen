@@ -57,6 +57,7 @@ impl Props {
     /// `push(v)` (the caller has proved extensibility and that no prototype has elements).
     /// Hands `v` back when this array isn't that simple.
     #[inline]
+    #[cfg(any(test, feature = "compiler"))]
     pub(crate) fn push_array_element(&mut self, v: Value) -> Result<f64, Value> {
         let Some(slot) = self.find("length") else {
             return Err(v);

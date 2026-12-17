@@ -1548,6 +1548,7 @@ impl Tr<'_> {
             ns_at: 1 + code.freevars.len(),
             twin: false,
         };
+        #[cfg(feature = "jit")]
         let gen = data.gen;
         if self.low == nlocals {
             // The last `Return` stays: a frame's `f_lineno` may be set past the code before it.
@@ -1556,6 +1557,7 @@ impl Tr<'_> {
         let p = self.b.finish(data).map_err(|e| e.to_string())?;
         // A generator body parks at every `yield`, which native code exits for: it would enter
         // and leave native code on every resume.
+        #[cfg(feature = "jit")]
         if gen {
             p.tier.fstate.set(lumen_vm::exec::tier::FS_DEAD);
         }

@@ -14,10 +14,12 @@ import struct
 import subprocess
 import tempfile
 
+from console_targets import CATALOG
+
 HERE = Path(__file__).resolve().parent
 TYPES = {"F64": "double", "F32": "float", "I32": "int", "I64": "long long"}
 RECORD = (["F64*"], "F64")
-TARGETS = tuple(json.loads((HERE / "emulators.json").read_text(encoding="utf-8")))
+TARGETS = tuple(CATALOG)
 
 
 def word(kind, value):
@@ -90,56 +92,116 @@ def driver(functions, cases):
     return "\n".join(lines) + "\n"
 
 
+def value_fields(kind):
+    """Dense native aggregate descriptors emitted by the standalone compiler."""
+    if not isinstance(kind, str):
+        return None
+    body = kind[6:] if kind.startswith("const ") else kind.removeprefix("out ")
+    if not (body.startswith("{") and body.endswith("}*")):
+        return None
+    lanes = body[1:-2].split(",")
+    if len(lanes) > 64 or not all(t in TYPES for t in lanes):
+        return None
+    return lanes
+
+
 def record_count(entry, params, fields):
-    """Return the number of leading pointers. All remaining arguments are numeric."""
+    """Leading record pointers use named doubles. Typed values have their own layout."""
     count = params.count("F64*")
     if count and not fields:
         raise ValueError(f"{entry} requires record_fields")
     if len(params) > 255 or params[:count] != ["F64*"] * count or not all(
-            isinstance(t, str) and t in TYPES for t in params[count:]):
+            isinstance(t, str) and (t in TYPES or (not count and value_fields(t))) for t in params[count:]):
         raise ValueError(f"invalid parameter list for {entry}")
     return count
 
 
-def compile_functions(lumen, functions, explicit, fields):
-    """Compile and link named native functions while the original frontend is available."""
+def run_exports(lumen, spec, output, exports, *, imports=(), mode="size", check=False, stderr=subprocess.PIPE):
+    request = {"version": 1, "exports": exports, "imports": imports}
+    spec.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
+    output.unlink(missing_ok=True)
+    output.with_suffix(".bc.json").unlink(missing_ok=True)
+    return subprocess.run([lumen, "compile", "--backend", "llvm", "--llvm-exports", spec,
+                           "--llvm-console", "portable", "--llvm-opt", mode,
+                           "--emit", "llvm-bc", "-o", output],
+                          check=check, stdout=subprocess.PIPE, stderr=stderr, timeout=120, text=True)
+
+
+def compile_program(folder, lumen, mode, name, exports, *, imports=(), reject=None):
+    bc = folder / (name + ".bc")
+    proc = run_exports(lumen, folder / (name + ".json"), bc, exports, imports=imports, mode=mode)
+    if reject:
+        if not proc.returncode or reject not in proc.stderr or bc.exists():
+            raise ValueError(f"{name}: expected rejection containing {reject!r}, got {proc.stderr}")
+        (folder / (name + ".txt")).write_text(proc.stderr, encoding="utf-8")
+        return
+    if proc.returncode:
+        raise ValueError(f"cannot compile {name} ({mode}): {proc.stderr}")
+    from llvmlite import binding as llvm
+    module = llvm.parse_bitcode(bc.read_bytes())
+    module.verify()
+    (folder / (name + ".ll")).write_text(str(module), encoding="utf-8")
+    return json.loads(bc.with_suffix(".bc.json").read_text(encoding="utf-8"))
+
+
+def compile_functions(lumen, functions, explicit, fields, *, stderr=None, closed=False, depth=None):
+    """Submit one compiler module, then verify its public ABI independently."""
     from llvmlite import binding as llvm
 
-    module = llvm.parse_assembly("")
+    exports = []
+    for symbol, (source, entry, params, result) in functions.items():
+        count = record_count(entry, params, fields)
+        numeric = [t for t in params[count:] if t in TYPES]
+        if result not in TYPES and result != "void":
+            raise ValueError(f"unsupported C signature for {entry}")
+        if symbol in explicit and not numeric:
+            raise ValueError(f"{entry} has no numeric inputs to specialize")
+        spec = {"source": str(Path(source).resolve()), "entry": entry, "symbol": symbol,
+                "closed": closed, "depth": depth}
+        if count:
+            spec.update(fields=fields, records=count)
+        if symbol in explicit:
+            spec.update(params=[t.lower() for t in numeric])
+        exports.append(spec)
+    if not exports:
+        return llvm.parse_assembly("")
     with tempfile.TemporaryDirectory() as work:
-        ir = Path(work) / "export.ll"
-        for symbol, (source, entry, params, result) in functions.items():
-            extra = []
-            count = record_count(entry, params, fields)
-            numeric = params[count:]
-            if count:
-                extra += ["--llvm-record", ",".join(fields)]
-                if count > 1:
-                    extra += ["--llvm-record-count", str(count)]
-            if result not in TYPES:
-                raise ValueError(f"unsupported C signature for {entry}")
-            if symbol in explicit:
-                if not numeric:
-                    raise ValueError(f"{entry} has no numeric inputs to specialize")
-                extra += ["--llvm-params", ",".join(numeric).lower()]
-            ir.unlink(missing_ok=True)
-            p = subprocess.run([lumen, "compile", source, "--backend", "llvm", "--llvm-function",
-                                entry, *extra, "--llvm-opt", "size", "--emit", "llvm-ir", "-o", ir],
-                               check=True, stdout=subprocess.PIPE, timeout=120, text=True)
-            name = entry.split("::")[-1]
-            signature = f"C ABI {name}({', '.join(params)}) -> {result}"
-            if signature + ")" not in p.stdout:
-                raise ValueError(f"expected {signature}, got {p.stdout}")
-            unit = llvm.parse_assembly(ir.read_text(encoding="utf-8"))
-            fn = unit.get_function(name)
-            types = {"F64": "double", "F32": "float", "I32": "i32", "I64": "i64", "F64*": "ptr"}
-            abi = f"{types[result]} ({', '.join(types[t] for t in params)})"
-            if fn.is_declaration or str(fn.global_value_type) != abi:
-                raise ValueError(f"LLVM type for {name} does not match {abi}")
-            fn.name = symbol
-            module.link_in(unit)
+        request, ir = Path(work) / "module.json", Path(work) / "module.bc"
+        run_exports(lumen, request, ir, exports, check=True, stderr=stderr)
+        report = json.loads(ir.with_suffix(".bc.json").read_text(encoding="utf-8"))
+        if report["version"] != 1 or report["llvm"][0] > llvm.llvm_version_info[0]:
+            raise ValueError(f"LLVM producer {report['llvm']} incompatible with {llvm.llvm_version_info}")
+        module = llvm.parse_bitcode(ir.read_bytes())
+        abi = {export["symbol"]: export for export in report["exports"]}
+        if abi.keys() != functions.keys():
+            raise ValueError("the module exported different names than requested")
+        for symbol, (_, entry, params, result) in functions.items():
+            item = abi[symbol]
+            if item["params"] != list(params) or item["result"] != result:
+                raise ValueError(f"expected {symbol}({', '.join(params)}) -> {result}, got {item}")
+            verify_signature(module, symbol, entry, params, result)
     module.verify()
-    return str(module)
+    return module
+
+
+def verify_signature(module, symbol, entry, params, result):
+    """The symbol must be defined with the requested public ABI."""
+    try:
+        fn = module.get_function(symbol)
+    except NameError as exc:
+        raise ValueError(f"no LLVM function for {entry}: {symbol}") from exc
+    types = {"F64": "double", "F32": "float", "I32": "i32", "I64": "i64", "void": "void",
+             "F64*": "ptr", "LumenContext*": "ptr", "LumenHandle**": "ptr"}
+    types.update((t, "ptr") for t in params if value_fields(t))
+    expected = f"{types[result]} ({', '.join(types[t] for t in params)})"
+    if fn.is_declaration or str(fn.global_value_type) != expected:
+        raise ValueError(f"LLVM type for {entry} does not match {expected}")
+
+
+def save_module(folder, stem, module):
+    """Only bitcode crosses LLVM versions. Text is a human-readable listing."""
+    (folder / (stem + ".bc")).write_bytes(module.as_bitcode())
+    (folder / (stem + ".ll")).write_text(str(module), encoding="utf-8")
 
 
 def read_manifest(path):
@@ -191,7 +253,7 @@ def prepare(out, lumen, paths, shard):
     functions = {k: v for k, v in functions.items() if k in used}
     (out / "driver.c").write_text(driver(functions, cases), encoding="utf-8")
     ir = compile_functions(lumen, functions, explicit, ["speed", "x"])
-    (out / "cases.ll").write_text(ir, encoding="utf-8")
+    save_module(out, "cases", ir)
     # Keep the complete unsupported inventory once, outside the per-platform
     # images. A large suite can have tens of thousands of unsupported files.
     if shard > 1:
@@ -199,7 +261,7 @@ def prepare(out, lumen, paths, shard):
     (out / "unsupported.json").write_text(json.dumps(skipped, indent=2) + "\n", encoding="utf-8")
     checks = sum(len(c.get("checks", [])) for c in cases)
     scenes = sum("scene" in c or "record" in c for c in cases)
-    write_manifest(out, [c["name"] for c in cases], ("cases.ll", "driver.c", "unsupported.json"),
+    write_manifest(out, [c["name"] for c in cases], ("cases.bc", "driver.c", "unsupported.json"),
                    checks, scenes, shard, parts, dict(Counter(item["reason"] for item in skipped)))
     print(f"Batch {shard}/{parts}: {len(cases)} cases, {checks} checks, {scenes} scenes, {len(skipped)} unsupported")
 
@@ -208,10 +270,21 @@ def hashes(folder, names):
     return {name: hashlib.sha256((folder / name).read_bytes()).hexdigest() for name in names}
 
 
-def write_manifest(out, names, inputs, checks=0, scenes=0, shard=1, parts=1, unsupported=None):
+def write_manifest(out, names, inputs, checks=0, scenes=0, shard=1, parts=1, unsupported=None, expected_trap=None,
+                   expected_site=None, sdk_probe=False, device=False):
     meta = {"cases": names, "checks": checks, "scenes": scenes,
             "shard": shard, "shards": parts, "inputs": hashes(out, inputs),
             "unsupported": unsupported or {}}
+    if expected_trap is not None:
+        meta["expected_trap"] = expected_trap
+    if expected_site:
+        meta["expected_site"] = expected_site
+    if sdk_probe:
+        meta["sdk_probe"] = True
+    if device:
+        if not sdk_probe:
+            raise ValueError("device measurements require the SDK probe")
+        meta["device"] = True
     meta["suite_id"] = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
     (out / "batch.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
@@ -230,6 +303,7 @@ def wiiu_arithmetic(module):
     # only the canonical scalar operations we recognize, then verify the
     # new module. Never edit unrelated functions, attributes or constants.
     edits, declarations = {}, set()
+    expected = 0
     for function in module.functions:
         for block in function.blocks:
             for inst in block.instructions:
@@ -240,53 +314,85 @@ def wiiu_arithmetic(module):
                 width = {"double": "df", "float": "sf"}.get(ty)
                 source = str(inst)
                 dest, sep, operands = source.partition(f" = {op} {ty} ")
-                args = operands.split(", ")
+                # Metadata belongs on the replacement call, not on either operand.
+                pair, separator, metadata = operands.partition(", !dbg !")
+                if separator and not metadata.isdecimal():
+                    raise ValueError(f"unexpected metadata in Wii U arithmetic: {source}")
+                args = pair.split(", ")
                 if not width or not sep or len(args) != 2:
                     raise ValueError(f"unsupported Wii U arithmetic: {source}")
                 name = f"__{op[1:]}{width}3"
-                edits[source] = f"{dest} = call {ty} @{name}({ty} {args[0]}, {ty} {args[1]})"
+                # Printing individual instructions can number !dbg nodes
+                # differently from printing the whole module. Match just the
+                # instruction, then use the module's actual metadata suffix.
+                edits[source.partition(", !dbg !")[0]] = (
+                    f"{dest} = call {ty} @{name}({ty} {args[0]}, {ty} {args[1]})")
+                expected += 1
                 declarations.add(f"declare {ty} @{name}({ty}, {ty})")
     if not edits:
         return module
     lines = str(module).splitlines()
-    if edits.keys() - set(lines):
+    for index, line in enumerate(lines):
+        instruction, separator, metadata = line.partition(", !dbg !")
+        if instruction in edits:
+            lines[index] = edits[instruction] + separator + metadata
+            expected -= 1
+    if expected:
         raise ValueError("unexpected LLVM formatting for Wii U arithmetic")
-    text = "\n".join([*(edits.get(line, line) for line in lines), *sorted(declarations)])
+    text = "\n".join([*lines, *sorted(declarations)])
     rewritten = llvm.parse_assembly(text)
     rewritten.verify()
     return rewritten
 
 
-def objects(out, platform, program, with_driver):
+def objects(out, platform, program, with_driver, *, optimize=True):
     folder = out / platform
     folder.mkdir(exist_ok=True)
     obj = folder / (program + ".o")
-    ir = out / (program + ".ll")
-    if platform == "md":
+    ir = out / (program + ".bc")
+    if CATALOG[platform]["emitter"] == "llc-24":
         import m68000
         if with_driver:
             m68000.client_object(folder, out / "driver.c")
-        m68000.run(*m68000.LLC, "-filetype=obj", ir, "-o", obj)
+        m68000.emit_object(ir, obj)
     else:
         import check
         target = check.TARGETS[platform]
-        if with_driver:
-            check.client_object(target, folder / "driver.o", source=out / "driver.c", extra=("-I", HERE))
+        lower = None
         if platform == "wiiu":
             # Cemu 2.6 lacks crnand, generated for some JS shift masks.
-            check.emit_object(replace(target, features="-crbits"), ir, obj, lower=wiiu_arithmetic)
-        else:
-            check.emit_object(target, ir, obj)
+            target = replace(target, features=CATALOG[platform]["game_features"])
+            lower = wiiu_arithmetic
+        if with_driver:
+            check.client_object(target, folder / "driver.o", source=out / "driver.c", extra=("-I", HERE))
+        check.emit_object(target, ir, obj, lower=lower, optimize=optimize)
+    from native import requirements, rewrite_math
+    rewrite_math(obj)
+    requirements(obj)
     return obj
 
 
-def emit(out, platform, program="cases"):
+def emit(out, platform, program="cases", *, optimize=True):
     (out / platform / "cases.json").unlink(missing_ok=True)
     meta = json.loads((out / "batch.json").read_text(encoding="utf-8"))
-    inputs = ("cases.ll", "driver.c", "unsupported.json") if program == "cases" else ("game.ll", "game.h", "driver.c")
+    inputs = ("cases.bc", "driver.c", "unsupported.json") if program == "cases" else ("game.bc", "game.h", "driver.c")
     if hashes(out, inputs) != meta["inputs"]:
         raise ValueError(f"stale {program} inputs")
-    obj = objects(out, platform, program, True)
+    obj = objects(out, platform, program, True, optimize=optimize)
+    publish(out, platform, obj, meta)
+
+
+def emit_batches(batches, platforms):
+    flags = []
+    for folder in batches:
+        for platform in platforms:
+            emit(folder, platform)
+        flags.extend(["--cases", folder])
+    return flags
+
+
+def publish(out, platform, obj, meta):
+    """Bind the final batch order to the two object files that will be linked."""
     meta.update(platform=platform, objects=hashes(obj.parent, ("driver.o", obj.name)))
     (obj.parent / "cases.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print("Built", platform, obj.parent)
@@ -295,13 +401,20 @@ def emit(out, platform, program="cases"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--stage", choices=("all", "prepare", "emit"), default="all")
+    parser.add_argument("--stage", choices=("all", "prepare", "emit", "objects"), default="all")
     parser.add_argument("--lumen", type=Path)
     parser.add_argument("--suite", action="append", type=Path, help="repeat to combine suites")
     parser.add_argument("--shard", type=int, help="one-based batch of at most 60 native cases")
     parser.add_argument("--only", choices=TARGETS, nargs="+", default=TARGETS)
     args = parser.parse_args()
     out = args.out.resolve()
+    if args.stage == "objects":
+        # Original-language jobs publish only after all surviving batches
+        # are known. A backend abort here cannot terminate the coordinator.
+        for platform in args.only:
+            (out / platform / "cases.json").unlink(missing_ok=True)
+            objects(out, platform, "cases", True)
+        return
     if args.stage != "emit":
         if not args.lumen:
             parser.error("--lumen is required to prepare a suite")

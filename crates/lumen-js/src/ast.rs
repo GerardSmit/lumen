@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 pub type P<T> = Box<T>;
 
+#[cfg(feature = "compiler")]
 /// JSX lexical syntax retains byte spans and ordinary JS/TS tokens in expression containers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsxElement {
@@ -18,12 +19,14 @@ pub struct JsxElement {
     pub line: u32,
 }
 
+#[cfg(feature = "compiler")]
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsxAttribute {
     Named(String, Option<JsxChild>),
     Spread(crate::token::SubToks),
 }
 
+#[cfg(feature = "compiler")]
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsxChild {
     Text(String),
@@ -654,6 +657,32 @@ pub const SCAN_HOME_CHECKED: u8 = 64;
 pub const SCAN_NEEDS_HOME: u8 = 128;
 
 impl Function {
+    /// An eager, zero-parameter body synthesized by a compiler adapter.
+    pub(crate) fn synthetic(name: Option<String>, body: Vec<Stmt>, is_strict: bool, is_method: bool) -> Self {
+        use std::cell::{Cell, OnceCell, RefCell};
+        Function {
+            name,
+            params: Vec::new(),
+            body: RefCell::new(Some(Rc::new(body))),
+            lazy: RefCell::new(None),
+            lazy_error: OnceCell::new(),
+            is_arrow: false,
+            is_strict,
+            expr_body: false,
+            is_generator: false,
+            is_async: false,
+            is_method,
+            is_fn_expr: false,
+            source: FnSource::None,
+            scan: Cell::new(0),
+            hoist: RefCell::new(None),
+            body_used: Cell::new(false),
+            calls: Cell::new(0),
+            code: OnceCell::new(),
+            fn_maps: OnceCell::new(),
+        }
+    }
+
     /// The body statements, parsed (or re-parsed after a release) on demand. Empty for a lazy
     /// body whose parse failed — every reader that can run before the first call goes through
     /// [`ensure_body`](Function::ensure_body) first, which is where the SyntaxError surfaces.
@@ -1006,6 +1035,7 @@ fn scan_expr(e: &Expr, flags: &mut u8) {
                 *flags |= SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS;
             }
             // `arr.map(x => …)` compiles to a loop (see `bytecode::inline_callback`).
+            #[cfg(feature = "compiler")]
             if crate::bytecode::inline_callback::is_loop_call(callee, args) {
                 *flags |= SCAN_HAS_LOOP;
             }

@@ -22,7 +22,9 @@ use crate::translate::{CilProto, Const, NEEDS_EXACT};
 use crate::types::{FieldId, MethodId, TypeId};
 use crate::value::{Value, W};
 
-const CODEC_VERSION: u64 = 1;
+// v5 records normalized stack joins, direct normal exits from finally
+// handlers and verified RVA lengths. Older translations must be rebuilt.
+const CODEC_VERSION: u64 = 5;
 
 pub(super) fn fingerprint() -> u64 {
     image::fingerprint::<Runtime>(&Enc { consts: &[], catches: Vec::new() })
@@ -128,14 +130,14 @@ impl ImageCodec<Runtime> for Dec<'_> {
             Const::Ptr(x) => Value::Ptr(*x),
             Const::R4(b) => Value::R4(W(f32::from_bits(*b))),
             Const::R8(b) => Value::R8(f64::from_bits(*b)),
-            Const::Str(s) => self.rt.intern(s).map_err(|_| "System.String is not available".to_string())?,
-            Const::Type(t) => self.rt.type_object(*t).map_err(|_| "System.Type is not available".to_string())?,
+            Const::Handle(h) => self.rt.handle_object(*h).map_err(|_| "runtime handle is unavailable".to_string())?,
             Const::TypeId(t) => Value::i4(t.0 as i32),
             Const::Method(m) => self.rt.method_value(*m),
             Const::Body(m) => self.rt.body_value(*m),
             Const::Icall(k) => self.rt.icall_value(k).ok_or_else(|| format!("missing internal call {k}"))?,
             Const::Data { addr, .. } => Value::Ptr(*addr),
             Const::Lookup(idx) => Value::Ptr(*idx as usize),
+            #[cfg(feature = "interop")]
             Const::Entry(_) => return Err("unmanaged entry constant".into()),
         })
     }
@@ -187,7 +189,7 @@ impl ImageCodec<Runtime> for Dec<'_> {
                 _ => return Err("lookup constant mismatch".into()),
             }
         }
-        Ok(CilProto { method: self.method, lookups, eh: EhTables { regions, conts } })
+        Ok(CilProto { method: self.method, lookups, eh: EhTables { regions, conts, ..EhTables::default() } })
     }
 
     fn link(&mut self, code: &mut [u32]) -> Result<(), String> {
@@ -197,6 +199,7 @@ impl ImageCodec<Runtime> for Dec<'_> {
                 Target::Method(m) => m.0,
                 Target::Field(f) => f.0,
                 Target::Lookup(l) => self.rt.ts.generics.lookup_index(l),
+                Target::Literal(key) => self.rt.bind_literal(key)?,
             };
             let word = code.get_mut(r.pc as usize).ok_or("relocation outside the code")?;
             *word = number | r.flags;
@@ -212,7 +215,11 @@ pub(super) fn from_proto(rt: &Runtime, method: MethodId, args: &GenericArgs, p: 
     }
     let mut table: Vec<Option<Const>> = vec![None; p.consts.len()];
     for (k, c) in consts {
-        if matches!(c, Const::Entry(_) | Const::Ptr(1..)) {
+        #[cfg(feature = "interop")]
+        if matches!(c, Const::Entry(_)) {
+            return None;
+        }
+        if matches!(c, Const::Ptr(1..)) {
             return None;
         }
         let slot = table.get_mut(*k as usize)?;
@@ -239,8 +246,8 @@ fn relocs(rt: &Runtime, p: &Proto<Runtime>) -> Option<Vec<Reloc>> {
         let aux = i.aux;
         let (target, flags) = match i.opcode() {
             NEWOBJ | CASTCLASS | ISINST | NEWARR | NEWMDARR | BOX | UNBOX | BOXV | UNBOXV | RETV | TAKE | ISTYPE | NEWDELEGATE => (Target::Type(TypeId(aux)), 0),
-            MKREFANY | REFANYVAL => (Target::Type(TypeId(aux)), 0),
-            REFANYTYPE => continue,
+            MKREFANY | REFANYVAL | ARRAY_REF => (Target::Type(TypeId(aux)), 0),
+            REFANYTYPE | PIN | TAIL_PINS => continue,
             COPY | ZERO => {
                 if aux & BLOCK != 0 {
                     continue;
@@ -256,6 +263,7 @@ fn relocs(rt: &Runtime, p: &Proto<Runtime>) -> Option<Vec<Reloc>> {
                 let f = aux & FRAME_TRIM;
                 (Target::Type(TypeId(aux & !f)), f)
             }
+            LDSTR => (Target::Literal(rt.literal_key(aux)?), 0),
             LDSFLD | STSFLD | LDSFLDA | INITARR => (Target::Field(FieldId(aux)), 0),
             LDVIRT | LDVIRTFTN => (Target::Method(MethodId(aux)), 0),
             LDFTN if i.b() == LDFTN_METHOD as usize => (Target::Method(MethodId(aux)), 0),

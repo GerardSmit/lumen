@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 
 /// Consume only leading options: never reinterpret a script's own arguments.
 pub fn runtime_options(args: &mut Vec<String>) -> Result<(), String> {
+    let before = args.get(1).is_some_and(|s| s == "--llvm-stats");
+    if before {
+        args.remove(1);
+    }
     match args.get(1).map(String::as_str) {
         Some("--llvm") => {
             llvm::enable()?;
@@ -31,16 +35,40 @@ pub fn runtime_options(args: &mut Vec<String>) -> Result<(), String> {
             unsafe { llvm::load_library(path.as_ref())? };
             args.drain(1..=2);
         }
+        _ if before => return Err("--llvm-stats requires --llvm, --llvm-bitcode or --llvm-library".into()),
         _ => return Ok(()),
     }
+    let after = args.get(1).is_some_and(|s| s == "--llvm-stats");
+    if after {
+        args.remove(1);
+    }
+    llvm::set_stats(before || after || std::env::var_os("LUMEN_LLVM_STATS").is_some());
     Ok(())
 }
 
+pub fn report() {
+    if let Some(s) = llvm::stats() {
+        eprintln!(
+            "[llvm-stats] installed={} unmatched={} unavailable={} vm_entries={} completed={} resumed={} guard_failures={} exceptions={} suspended={} numeric_sites={} numeric_attempts={} numeric_calls={} numeric_fallbacks={} tail_calls={}",
+            s.installed, s.unmatched, s.unavailable, s.entries, s.completed, s.resumed, s.guard_failures,
+            s.exceptions, s.suspended, s.numeric_sites, s.numeric_attempts, s.numeric_calls,
+            s.numeric_attempts.saturating_sub(s.numeric_calls), s.tail_calls,
+        );
+    }
+}
+
+mod program;
+
+#[derive(Clone, Copy)]
 pub struct Options<'a> {
+    pub program: bool,
     pub emit: &'a str,
     pub optimization: &'a str,
     pub function: Option<&'a str>,
     pub params: Option<&'a str>,
+    pub console: bool,
+    pub closed: bool,
+    pub depth: Option<u32>,
     pub record: Option<(&'a str, usize)>,
     pub target: Option<TargetSpec<'a>>,
 }
@@ -50,17 +78,10 @@ pub fn compile(
     output: Option<PathBuf>,
     options: Options<'_>,
     script: bool,
-    mut spec: lumen_aot::build::Spec,
+    spec: lumen_aot::build::Spec,
     mut inputs: Vec<PathBuf>,
 ) -> Result<(), String> {
-    let Options {
-        emit,
-        optimization,
-        function,
-        params,
-        record,
-        target,
-    } = options;
+    let Options { emit, target, console, .. } = options;
     let extension = match emit {
         "llvm-bc" | "bitcode" => "bc",
         "llvm-ir" => "ll",
@@ -77,6 +98,65 @@ pub fn compile(
             ))
         }
     };
+    let out = output.unwrap_or_else(|| entry.with_extension(extension));
+    let (module, summary, requirements) = if options.program {
+        inputs.push(entry.clone());
+        program::compile(&entry, &mut inputs, spec, options)?
+    } else {
+        let unit = compile_unit(entry, options, script, spec, &mut inputs, None)?;
+        (unit.module, unit.summary, None)
+    };
+    check_output(&out, &inputs)?;
+    let report = PathBuf::from(format!("{}.json", out.display()));
+    if requirements.is_some() {
+        check_output(&report, &inputs)?;
+    }
+    if console {
+        let (major, minor, patch) = module.llvm_version();
+        println!("LLVM producer {major}.{minor}.{patch}");
+    }
+    let bytes = match emit {
+        "obj" => module.object()?,
+        "llvm-ir" => module.ir()?.into_bytes(),
+        _ => module.bitcode()?,
+    };
+    write_output(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    if let Some(data) = requirements {
+        write_output(&report, &data).map_err(|e| format!("{}: {e}", report.display()))?;
+    }
+    println!("{} ({} bytes, LLVM {summary})", out.display(), bytes.len());
+    Ok(())
+}
+
+fn check_output(out: &Path, inputs: &[PathBuf]) -> Result<(), String> {
+    if let Ok(existing) = out.canonicalize() {
+        if inputs
+            .iter()
+            .any(|p| p.canonicalize().is_ok_and(|p| p == existing))
+        {
+            return Err("LLVM output would overwrite an input".into());
+        }
+    }
+    Ok(())
+}
+
+struct Unit {
+    module: lumen_codegen::llvm::Module,
+    summary: String,
+    abi: Option<(String, Vec<String>, String)>,
+    initializers: Vec<String>,
+    max_frames: Option<u32>,
+}
+
+fn compile_unit(
+    entry: PathBuf,
+    options: Options<'_>,
+    script: bool,
+    spec: lumen_aot::build::Spec,
+    inputs: &mut Vec<PathBuf>,
+    context: Option<&mut program::Context>,
+) -> Result<Unit, String> {
+    let Options { optimization, function, params, console, closed, depth, record, target, .. } = options;
     let opt = match optimization {
         "none" => Optimization::None,
         "speed" => Optimization::Speed,
@@ -87,7 +167,6 @@ pub fn compile(
             ))
         }
     };
-    let out = output.unwrap_or_else(|| entry.with_extension(extension));
     let path = entry.to_str().ok_or("entry path must be UTF-8")?;
     if let Some(ext) = entry.extension().and_then(|s| s.to_str()) {
         match ext.to_ascii_lowercase().as_str() {
@@ -104,11 +183,67 @@ pub fn compile(
         }
     }
     let lang = Lang::from_extension(path).ok_or("unrecognized LLVM source extension")?;
+    lang.require_enabled()?;
     inputs.push(entry.clone());
     let mut compiler = match function {
         Some(name) => llvm::Compiler::for_function(opt, name, target)?,
         None => llvm::Compiler::new(opt)?,
     };
+    if console {
+        compiler.set_console_abi()?;
+        compiler.set_source_file(path)?;
+    }
+    if closed {
+        compiler.close_numeric(depth)?;
+    }
+    if let Some(ctx) = context.as_deref() {
+        compiler.select_module(ctx.ordinal, ctx.first)?;
+        #[cfg(feature = "llvm-managed")]
+        if let Some(observe) = ctx.managed {
+            compiler.select_managed(observe)?;
+            #[cfg(feature = "llvm-suspension")]
+            if let Some(mode) = ctx.resume { compiler.select_resume(mode, ctx.wake_input)?; }
+        }
+        #[cfg(feature = "llvm-managed")]
+        if ctx.guarded {
+            compiler.select_guarded()?;
+        }
+        #[cfg(feature = "llvm-stream")]
+        let closed = if let Some(stream) = &ctx.stream {
+            stream.select(&ctx.imports, &mut compiler)?;
+            false
+        } else {
+            closed
+        };
+        if closed {
+            for (name, native) in &ctx.imports {
+                #[cfg(all(feature = "llvm-stream", not(feature = "llvm-output")))]
+                if native.result == lumen_bind::Scalar::Void { continue; }
+                #[cfg(feature = "llvm-output")]
+                if native.result == lumen_bind::Scalar::Void {
+                    if ctx.output.as_ref() != Some(name) { continue; }
+                    use lumen_bind::{freestanding::Argument, Scalar};
+                    let ty = match native.args.as_slice() {
+                        [Argument::Scalar(Scalar::I32)] => lumen_codegen::Type::I32,
+                        [Argument::I64] => lumen_codegen::Type::I64,
+                        _ => return Err(format!("invalid output binding {name}")),
+                    };
+                    compiler.import_output(name, &native.symbol, ty)?;
+                    continue;
+                }
+                #[cfg(feature = "llvm-script")]
+                if native.args.len() > 1 && native.args.last() == Some(&lumen_bind::freestanding::Argument::Bytes) {
+                    compiler.import_literal(name, &native.symbol, native.args.len() - 1)?;
+                    continue;
+                }
+                if native.args == [lumen_bind::freestanding::Argument::Bytes] {
+                    compiler.import_bytes(name, &native.symbol)?;
+                } else {
+                    compiler.import_numeric(name, &native.symbol, native.args.len(), !native.may_unwind)?;
+                }
+            }
+        }
+    }
     if let Some((names, count)) = record {
         compiler.set_standalone_records(
             names.split(',').map(|s| s.trim().to_owned()).collect(),
@@ -131,35 +266,60 @@ pub fn compile(
             .collect::<Result<Vec<_>, _>>()?;
         compiler.set_standalone_params(types)?;
     }
+    #[cfg(not(feature = "js"))]
+    let _ = (script, spec);
     match lang {
+        #[cfg(feature = "llvm-script")]
+        Lang::Js if context.as_deref().is_some_and(|ctx| ctx.script.is_some()) => {
+            let mode = context.as_deref().and_then(|ctx| ctx.script).unwrap();
+            let src = lumen_aot::build::read_script(&entry)?;
+            lumen_js::precompiled::compile_script(&src, function.ok_or("expected script entry")?,
+                matches!(mode, program::Script::Strict), &mut compiler)?;
+        }
+        #[cfg(feature = "js")]
         Lang::Js => {
-            if script {
-                spec.scripts.push(entry);
+            let mut context = context;
+            let cached = context.as_deref().filter(|_| closed)
+                .and_then(|ctx| ctx.graphs.get(&ctx.ordinal)).cloned();
+            let graph = if let Some(graph) = cached {
+                graph
             } else {
-                spec.entry = Some(entry);
+                let mut spec = spec;
+                if script {
+                    spec.scripts.push(entry);
+                } else {
+                    spec.entry = Some(entry);
+                }
+                // Cache lexical proof and Rc bytecode per entry graph. Export
+                // selection and target-specific lowering still run separately.
+                spec.no_bytecode = true;
+                let mut graph = program::Graph::default();
+                let bundle = lumen_aot::build::bundle_visiting(
+                    ".".as_ref(), &spec, false,
+                    |path, src, kind, opts, jsx, ts| {
+                        graph.modules.compile(path, src, kind, opts, jsx, ts, &mut compiler)
+                    },
+                    |from, request, to| {
+                        if closed {
+                            graph.links.push((from.to_owned(), request.to_owned(), to.to_owned()));
+                        }
+                    },
+                )?;
+                for warning in bundle.warnings {
+                    eprintln!("warning: {warning}");
+                }
+                inputs.extend(bundle.inputs);
+                if let Some(ctx) = context.as_deref_mut().filter(|_| closed) {
+                    ctx.graphs.insert(ctx.ordinal, graph.clone());
+                }
+                graph
+            };
+            if closed {
+                graph.modules.finish(&mut compiler, graph.links, |path| match context.as_deref_mut() {
+                    Some(ctx) => ctx.dependency(path),
+                    None => Ok((0, false)),
+                })?;
             }
-            // The walker still resolves imports. Compile functions directly
-            // from each unit before dropping offsets and TypeScript facts.
-            spec.no_bytecode = true;
-            let bundle = lumen_aot::build::bundle_with(
-                ".".as_ref(),
-                &spec,
-                false,
-                |src, kind, opts, jsx, ts| {
-                    lumen_js::precompiled::CompiledUnit::compile_llvm(
-                        src,
-                        kind,
-                        opts,
-                        jsx,
-                        ts,
-                        &mut compiler,
-                    )
-                },
-            )?;
-            for warning in bundle.warnings {
-                eprintln!("warning: {warning}");
-            }
-            inputs.extend(bundle.inputs);
         }
         #[cfg(feature = "luau")]
         Lang::Luau => {
@@ -174,62 +334,49 @@ pub fn compile(
         #[cfg(feature = "pascal")]
         Lang::Pascal => lumen_pascal::cli::compile_llvm(&entry, &mut compiler)?,
         #[cfg(feature = "cil")]
-        Lang::Cil => lumen_cil::Runtime::new(lumen_cil::metadata::Universe::new())
-            .compile_llvm(&entry, &mut compiler)?,
+        Lang::Cil => {
+            use lumen_cil::runtime::LlvmAssembly;
+            if let Some(ctx) = context {
+                use std::collections::btree_map::Entry;
+                let assembly = match ctx.assemblies.entry(ctx.ordinal) {
+                    Entry::Vacant(slot) => slot.insert(LlvmAssembly::load(&entry)?),
+                    Entry::Occupied(slot) => slot.into_mut(),
+                };
+                assembly.compile(&mut compiler)?;
+            } else {
+                LlvmAssembly::load(&entry)?.compile(&mut compiler)?;
+            }
+        }
         #[allow(unreachable_patterns)]
         other => return Err(format!("built without {} support", other.name())),
     }
-    if let Ok(existing) = out.canonicalize() {
-        if inputs
-            .iter()
-            .any(|p| p.canonicalize().is_ok_and(|p| p == existing))
-        {
-            return Err("LLVM output would overwrite an input".into());
-        }
-    }
-    let record_count = compiler.record_parameter_count();
+    let pointers = std::mem::take(&mut compiler.pointer_params);
     let count = compiler.compiled;
     let exported = compiler.exported.take();
     let guarded = compiler.guarded_params;
+    let direct = compiler.direct_calls;
     let skipped = compiler.skipped.len();
     if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
         for (name, why) in &compiler.skipped {
             eprintln!("[llvm] {name}: skipped ({why})");
         }
     }
+    let max_frames = compiler.max_frames;
+    let initializers = std::mem::take(&mut compiler.initializers);
     let module = compiler.finish()?;
-    let bytes = match emit {
-        "obj" => module.object()?,
-        "llvm-ir" => module.ir()?.into_bytes(),
-        _ => module.bitcode()?,
-    };
-    write_output(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
-    if let Some((symbol, sig)) = exported {
-        let args = sig
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                if i < record_count {
-                    "F64*".to_owned()
-                } else {
-                    format!("{t:?}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!(
-            "{} ({} bytes, LLVM {}, C ABI {symbol}({args}) -> {:?})",
-            out.display(),
-            bytes.len(),
-            lang.name(),
-            sig.results[0]
-        );
+    let abi = exported.map(|(symbol, sig)| {
+        let args = sig.params.iter().enumerate()
+            .map(|(i, t)| pointers.get(&i).cloned().unwrap_or_else(|| format!("{t:?}")))
+            .collect::<Vec<_>>();
+        let result = sig.results.first().map_or_else(|| "void".to_owned(), |t| format!("{t:?}"));
+        (symbol, args, result)
+    });
+    let summary = if let Some((symbol, args, result)) = &abi {
+        format!("{}, C ABI {symbol}({}) -> {result}", lang.name(), args.join(", "))
     } else {
-        println!("{} ({} bytes, LLVM {}, {count} prototypes, {guarded} guarded parameters, {skipped} skipped)",
-            out.display(), bytes.len(), lang.name());
-    }
-    Ok(())
+        format!("{}, {count} prototypes, {guarded} guarded parameters, {direct} numeric call sites, {skipped} skipped", lang.name())
+    };
+    Ok(Unit { module, summary, abi, initializers, max_frames })
 }
 
 // Commit a complete file in one rename. This also keeps source data intact

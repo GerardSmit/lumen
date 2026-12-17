@@ -360,7 +360,8 @@ impl HttpCache {
     }
 
     fn key(url: &str) -> String {
-        let digest = lumen_common::hash::digest(lumen_common::hash::Algo::Sha256, url.as_bytes());
+        use lumen_common::sha::{Digest, Sha256};
+        let digest = Sha256::digest(url.as_bytes());
         hex(&digest[..20])
     }
 

@@ -1,17 +1,9 @@
 //! SHA-256 identities of native blobs and of the source set an app was built from.
 
-use crate::hash::{Algo, Hasher};
+use crate::sha::{Digest, Sha256};
 
 pub fn hash(blob: &[u8]) -> [u8; 32] {
-    let mut digest = Hasher::new(Algo::Sha256);
-    digest.update(blob);
-    finish_sha256(digest)
-}
-
-fn finish_sha256(digest: Hasher) -> [u8; 32] {
-    let mut out = [0; 32];
-    out.copy_from_slice(&digest.finish());
-    out
+    Sha256::digest(blob).into()
 }
 
 /// Hash the complete source set used to build an installable app.
@@ -28,7 +20,7 @@ pub fn hash_sources(sources: &[(&str, &[u8])]) -> Result<[u8; 32], &'static str>
     if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err("duplicate source name");
     }
-    let mut digest = Hasher::new(Algo::Sha256);
+    let mut digest = Sha256::new();
     digest.update(b"LUMEN-AOT-SOURCE-SET-1");
     digest.update(&(sorted.len() as u64).to_le_bytes());
     for (name, bytes) in sorted {
@@ -37,5 +29,26 @@ pub fn hash_sources(sources: &[(&str, &[u8])]) -> Result<[u8; 32], &'static str>
         digest.update(&(bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     }
-    Ok(finish_sha256(digest))
+    Ok(digest.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_cache_keys_use_the_complete_input() {
+        assert_eq!(
+            crate::codec::hex_encode(&hash(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let a = ("src/a.cs", b"one".as_slice());
+        let b = ("src/b.cs", b"two".as_slice());
+        let key = hash_sources(&[a, b]).unwrap();
+        assert_eq!(key, hash_sources(&[b, a]).unwrap());
+        assert_ne!(key, hash_sources(&[a, (b.0, b"two\0")]).unwrap());
+        assert_ne!(key, hash_sources(&[a, ("src/c.cs", b.1)]).unwrap());
+        assert!(hash_sources(&[a, a]).is_err());
+        assert!(hash_sources(&[("../a.cs", a.1)]).is_err());
+    }
 }

@@ -6,21 +6,74 @@
 //! substituted in the signature (`SigType::Type`); the IL is shared per canonical form (see
 //! `crate::generics`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
+use super::{FieldDesc, FieldId, MethodDesc, MethodId, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
 use crate::generics::{subst, GenericArgs, MethodInst};
 use crate::metadata::assembly::Result;
+use crate::metadata::MethodSignature;
 use crate::types::method_table::flags as mtf;
 use crate::value::Value;
 
+/// Keep signature storage off ordinary type descriptors. The decoder
+/// strips custom modifiers and normalizes unmanaged calling conventions.
+/// The resolved signature still distinguishes managed from unmanaged,
+/// byrefs from pointers and every nested return and argument type.
+#[derive(Default)]
+pub(super) struct FunctionTypes {
+    by_signature: HashMap<Rc<MethodSignature<TypeId>>, TypeId>,
+    signatures: Vec<Rc<MethodSignature<TypeId>>>,
+}
+
 impl TypeSystem {
+    pub(crate) fn function_pointer_type(&mut self, sig: MethodSignature<TypeId>) -> TypeId {
+        if let Some(&id) = self.functions.by_signature.get(&sig) {
+            return id;
+        }
+        let kind = TypeKind::FunctionPointer(self.functions.signatures.len() as u32);
+        let flags = sig.types().fold(0, |f, &t| f | self.ty(t).mt.flags) & mtf::CONTAINS_GENERIC_VARIABLES;
+        let id = self.push_type(|id| TypeDesc::blank(id, kind, "".into(), flags));
+        let sig = Rc::new(sig);
+        self.functions.signatures.push(sig.clone());
+        self.functions.by_signature.insert(sig, id);
+        id
+    }
+
+    pub(crate) fn function_signature(&self, t: TypeId) -> Option<&MethodSignature<TypeId>> {
+        let TypeKind::FunctionPointer(i) = self.ty(t).kind else { return None };
+        Some(&self.functions.signatures[i as usize])
+    }
+
+    /// Peel array, data pointer and byref descriptors. A function
+    /// signature has components but no single element type.
+    pub(crate) fn root_element(&self, mut t: TypeId) -> TypeId {
+        while let Some(elem) = self.ty(t).element {
+            t = elem;
+        }
+        t
+    }
+
+    pub(crate) fn type_components(&self, t: TypeId) -> impl Iterator<Item = TypeId> + '_ {
+        let td = self.ty(t);
+        td.element.iter().chain(&td.generic_args)
+            .chain(self.function_signature(t).into_iter().flat_map(MethodSignature::types))
+            .copied()
+    }
+
     fn push_type(&mut self, make: impl FnOnce(TypeId) -> TypeDesc) -> TypeId {
         let id = TypeId(self.types.len() as u32);
         let t = make(id);
         self.types.push(t);
         id
+    }
+
+    /// An open type or method parameter has its own identity within its
+    /// declaring owner. The reflection cache supplies that owner-specific key.
+    pub(crate) fn reflection_parameter(&mut self, name: &str, index: u32, of_method: bool) -> TypeId {
+        let kind = TypeKind::GenericParam { index, of_method };
+        self.push_type(|id| TypeDesc::blank(id, kind, name.into(), mtf::CONTAINS_GENERIC_VARIABLES))
     }
 
     /// The instantiation `def<args>` of a generic type definition (created on first use, shared
@@ -43,7 +96,13 @@ impl TypeSystem {
         let name: Rc<str> = format!("{}<{}>", d.name, arg_names.join(",")).into();
         let (kind, defref, extends, params, before_init) = (d.kind, d.def, d.extends, d.generic_params, d.obj.before_field_init);
         let category = if &*d.name == "System.Nullable`1" { mtf::CATEGORY_NULLABLE } else { d.mt.flags & mtf::CATEGORY_MASK };
-        let mt_flags = category | mtf::GENERIC_INST;
+        // The three generic encodings share a two-bit field. OR-ing the
+        // shared and ordinary forms would report an open definition.
+        let form = if args.iter().any(|&a| self.contains_canon(a)) { mtf::SHARED_INST } else { mtf::GENERIC_INST };
+        let mut mt_flags = category | form | (d.mt.flags & (mtf::BY_REF_LIKE | mtf::HAS_DEFAULT_CTOR));
+        if args.iter().any(|&a| self.ty(a).mt.flags & mtf::CONTAINS_GENERIC_VARIABLES != 0) {
+            mt_flags |= mtf::CONTAINS_GENERIC_VARIABLES;
+        }
         let id = self.push_type(|id| {
             let mut td = TypeDesc::blank(id, kind, name, mt_flags);
             td.def = defref;
@@ -82,12 +141,8 @@ impl TypeSystem {
         t.methods = methods;
         t.fields = fields;
         t.statics = RefCell::new(statics);
-        t.cctor = cctor;
+        t.set_cctor(cctor);
         t.instance_slots = instance_slots;
-        t.init = Cell::new(if cctor.is_some() { InitState::Pending } else { InitState::Done });
-        if args.iter().any(|&a| self.contains_canon(a)) {
-            self.types[id.0 as usize].mt.flags |= mtf::SHARED_INST;
-        }
         Ok(id)
     }
 
@@ -152,16 +207,18 @@ impl TypeSystem {
         match kind {
             TypeKind::SzArray => return self.array_type(elem, 0),
             TypeKind::Array { rank } => return self.array_type(elem, rank),
-            _ => {}
+            TypeKind::ByRef | TypeKind::Pointer => {}
+            _ => return Err("invalid derived type kind".into()),
         }
         let key = if kind == TypeKind::ByRef { 1 } else { 2 };
         if let Some(&t) = self.generics.derived.get(&(key, elem)) {
             return Ok(t);
         }
         let en = self.ty(elem).name.clone();
+        let flags = self.ty(elem).mt.flags & mtf::CONTAINS_GENERIC_VARIABLES;
         let name: Rc<str> = if kind == TypeKind::ByRef { format!("{en}&") } else { format!("{en}*") }.into();
         let id = self.push_type(|id| {
-            let mut td = TypeDesc::blank(id, kind, name, 0);
+            let mut td = TypeDesc::blank(id, kind, name, flags);
             td.element = Some(elem);
             td
         });
@@ -179,14 +236,15 @@ impl TypeSystem {
                 _ => Value::i4(0),
             };
         }
-        match self.ty(t).kind {            TypeKind::Enum => {
+        match self.ty(t).kind {
+            TypeKind::Enum => {
                 let under = self.ty(t).fields.iter().copied().find(|&f| !self.field(f).is_static()).map(|f| self.field(f).ty.clone());
                 match under {
                     Some(u) => self.default_value(self.ty(t).def.map_or(crate::metadata::AsmId(0), |d| d.asm), &u),
                     None => Value::i4(0),
                 }
             }
-            TypeKind::Pointer | TypeKind::ByRef => Value::Ptr(0),
+            kind if kind.is_address() => Value::Ptr(0),
             _ => Value::Null,
         }
     }

@@ -125,6 +125,7 @@ pub struct WorkerFontContext {
 }
 
 impl WorkerFontContext {
+    #[cfg(any(test, feature = "image"))]
     pub(crate) fn canvas_font_set(&self, fallback: &FontSet) -> Result<Rc<FontSet>, &'static str> {
         self.font_loading.canvas_font_set(fallback, &self.base_url)
     }
@@ -164,6 +165,7 @@ impl WeakFontRealm {
         realm.font_loading().request_metric_font(spec);
     }
 
+    #[cfg(feature = "image")]
     pub(crate) fn queue_demand_task(&self,ctx:&mut Ctx)->OpResult<()> {
         let Some(realm)=self.upgrade() else {return Ok(());};
         if realm.document().is_some_and(|document|document.is_document_destroyed()) || !realm.font_loading().has_metric_requests() || realm.font_loading().demand_task_queued.replace(true) {return Ok(());}
@@ -236,13 +238,13 @@ fn resolve_initial_font_selection(realm: &FontRealm, spec: &mut FontSpec) -> OpR
 
 fn initial_font_context(realm: &FontRealm) -> OpResult<css::FontShorthandContext> {
     let initial = FontSpec::default();
-    let metrics = super::canvas::canvas_fallback_fonts().font_relative_metrics_styled(16.0, &initial);
+    let metrics = super::canvas::default_fonts()?.font_relative_metrics_styled(16.0, &initial);
     let viewport = realm.document().map(|realm| realm.with_session(|session| session.media_environment()));
     let query = realm.document().map(|realm| realm.with_session(|session|
         session.query_container_context(session.document().root()).map_err(|error|
             OpError::new("InvalidStateError", format!("font query context unavailable: {error:?}"))))).transpose()?;
     Ok(css::FontShorthandContext {font_size:16.0, root_font_size:16.0,
-        ex:metrics.ex, ch:metrics.ch, units:Some([css::font_unit_bases(Some(super::canvas::canvas_fallback_fonts()),16.0,&initial,css::LineHeight::Normal,false,false);2]), weight:400, viewport,
+        ex:metrics.ex, ch:metrics.ch, units:Some([css::font_unit_bases(Some(super::canvas::default_fonts()?),16.0,&initial,css::LineHeight::Normal,false,false);2]), weight:400, viewport,
         query})
 }
 
@@ -309,6 +311,7 @@ pub fn poll_worker_fonts(ctx: &mut Ctx) -> OpResult<usize> {
     }
     worker.font_loading.update_display_clock();
     let completed = worker.font_loading.pump(ctx, &worker.base_url);
+    #[cfg(feature = "timers")]
     worker.font_loading.schedule_display_deadline(ctx)?;
     worker.font_loading.settle(ctx)?;
     Ok(completed)
@@ -538,6 +541,7 @@ pub(crate) struct FontLoading {
     object_freeze: RefCell<Option<WeakValue>>,
     batches: RefCell<Vec<Batch>>,
     worker_pump_queued: Cell<bool>,
+    #[cfg(feature = "image")]
     demand_task_queued: Cell<bool>,
     sets: RefCell<Vec<Weak<RefCell<FontFaceSetState>>>>,
     manual_registry: RefCell<ManualFontRegistry>,
@@ -549,7 +553,9 @@ pub(crate) struct FontLoading {
     pub(crate) render_fallback:RefCell<Option<Arc<FontSet>>>,
     display_clock:std::time::Instant,
     display_faces:RefCell<HashMap<FontFaceIdentity,FaceDisplay>>,
+    #[cfg(feature = "timers")]
     display_timer:Cell<Option<(u64,u64)>>,
+    #[cfg(feature = "timers")]
     display_timer_generation:Cell<u64>,
 }
 
@@ -569,6 +575,7 @@ impl FontLoading {
             object_freeze: RefCell::new(None),
             batches: RefCell::new(Vec::new()),
             worker_pump_queued: Cell::new(false),
+            #[cfg(feature = "image")]
             demand_task_queued: Cell::new(false),
             sets: RefCell::new(Vec::new()),
             manual_registry: RefCell::new(ManualFontRegistry::new(context)),
@@ -580,7 +587,9 @@ impl FontLoading {
             render_fallback:RefCell::new(None),
             display_clock:std::time::Instant::now(),
             display_faces:RefCell::new(HashMap::new()),
+            #[cfg(feature = "timers")]
             display_timer:Cell::new(None),
+            #[cfg(feature = "timers")]
             display_timer_generation:Cell::new(0),
         }
     }
@@ -663,7 +672,7 @@ impl FontLoading {
         rules.try_reserve(snapshot.manual_faces.len()).map_err(|_|"font display rule admission failed")?;
         rules.extend(snapshot.manual_faces.iter().map(|face|face.rule.clone()));
         let installed=self.render_fallback.borrow().clone();
-        let fallback=installed.as_deref().unwrap_or_else(||super::canvas::canvas_fallback_fonts());
+        let fallback = match installed.as_deref() { Some(fonts) => fonts, None => super::canvas::try_canvas_fallback_fonts()? };
         let initial=FontSpec::default();
         let relative=fallback.font_relative_metrics_styled(16.0,&initial);
         let context=css::FontShorthandContext {font_size:16.0,root_font_size:16.0,
@@ -771,13 +780,16 @@ impl FontLoading {
     }
 
     pub(crate) fn needs_display_owner_context(&self)->bool {
-        self.display_timer.get().is_some() || self.next_display_delay(self.display_now()).is_some()
+        #[cfg(feature = "timers")]
+        if self.display_timer.get().is_some() { return true; }
+        self.next_display_delay(self.display_now()).is_some()
     }
 
     pub(crate) fn next_display_deadline(&self)->Option<std::time::Duration> {
         self.next_display_delay(self.display_now()).map(std::time::Duration::from_millis)
     }
 
+    #[cfg(feature = "timers")]
     pub(crate) fn schedule_display_deadline(&self,ctx:&mut Ctx)->OpResult<()> {
         let now=self.display_now();
         let delay=self.next_display_delay(now);
@@ -800,8 +812,9 @@ impl FontLoading {
         Ok(())
     }
 
-    pub(crate) fn discard_display_deadlines(&self,ctx:&mut Ctx) {
-        if let Some((_,id))=self.display_timer.take() {lumen_timers::cancel_host_callback(ctx,id);}
+    pub(crate) fn discard_display_deadlines(&self,_ctx:&mut Ctx) {
+        #[cfg(feature = "timers")]
+        if let Some((_,id))=self.display_timer.take() {lumen_timers::cancel_host_callback(_ctx,id);}
         self.display_faces.borrow_mut().clear();
     }
 
@@ -903,7 +916,7 @@ impl FontLoading {
         if self.canvas_font_set.borrow().is_some() {
             self.request_metric_font(font);
             let installed=self.render_fallback.borrow().clone();
-            let fallback=installed.as_deref().unwrap_or_else(||super::canvas::canvas_fallback_fonts());
+            let fallback = installed.as_deref().or_else(|| super::canvas::try_canvas_fallback_fonts().ok())?;
             if let Ok(Some(fonts))=self.refresh_render_font_set(fallback) {
                 return fonts.first_available_metric(font,metric);
             }
@@ -1166,6 +1179,7 @@ impl FontLoading {
         self.canvas_font_set_with_query(fallback,&context.0,context.1).map(Some)
     }
 
+    #[cfg(any(test, feature = "image"))]
     pub(crate) fn canvas_font_set(
         &self,
         fallback: &FontSet,
@@ -1503,23 +1517,8 @@ pub(crate) fn font_dom_exception(
     message: &str,
 ) -> OpError {
     let constructor = font_loading
-        .and_then(|font_loading| font_loading.dom_exception_constructor.borrow().as_ref().and_then(WeakValue::upgrade))
-        .or_else(|| {
-            let global = ctx.global_object();
-            ctx.get_member(&global, "DOMException")
-                .ok()
-                .filter(Value::is_callable)
-        });
-    let exception = constructor
-        .filter(|constructor| constructor.is_callable())
-        .and_then(|constructor| {
-            ctx.construct_value(constructor, &[Value::str(message), Value::str(name)])
-                .ok()
-        });
-    match exception {
-        Some(value) => OpError::thrown(value),
-        None => OpError::new(name, message.to_owned()),
-    }
+        .and_then(|font_loading| font_loading.dom_exception_constructor.borrow().as_ref().and_then(WeakValue::upgrade));
+    crate::error_reporting::make_dom_exception(ctx, constructor, name, message)
 }
 
 fn css_syntax_error(
@@ -1984,11 +1983,14 @@ fn active_realm(ctx: &mut Ctx) -> OpResult<FontRealm> {
         .map_err(|_| OpError::new("InvalidStateError", "FontFace requires an active document"))
 }
 
+#[cfg(feature = "timers")]
 #[lumen_bind::class(name="FontDisplayDeadline")]
 struct FontDisplayDeadline {owner:WeakFontRealm,generation:u64}
+#[cfg(feature = "timers")]
 #[lumen_bind::methods]
 impl FontDisplayDeadline {}
 
+#[cfg(feature = "timers")]
 #[lumen_bind::module(name="font_display_deadline")]
 mod display_deadline {
     use super::*;
@@ -3072,8 +3074,12 @@ impl FontLoading {
     }
 }
 
+#[cfg(feature = "timers")]
+#[cfg(feature = "bundled-fonts")]
+#[cfg(feature = "compiler")]
 #[cfg(test)]
 mod tests {
+    use lumen_html::paint::RasterFont;
     use super::*;
     use lumen_js::Engine;
     use lumen_runtime::Runtime;
@@ -3277,6 +3283,7 @@ mod tests {
     }
 
     fn install_worker_test(engine: &mut Engine, provider: Rc<dyn FontResourceLoader>) -> Rc<WorkerFontContext> {
+        #[cfg(feature = "image")]
         canvas::install_worker(engine.ctx()).unwrap();
         install_worker_fonts(engine.ctx(), "https://example.test/redirected/worker.js", provider).unwrap()
     }
@@ -3380,6 +3387,7 @@ mod tests {
         for handle in retired {engine.ctx().dispose_host_realm(&handle).expect("dispose retired child font context");}
     }
 
+    #[cfg(feature = "image")]
     #[test]
     fn specification_rendered_font_demands_share_dom_canvas_selection_and_bound_metadata() {
         struct DemandProvider { calls: RefCell<Vec<String>>, fonts: RefCell<HashMap<String,Arc<FontFace>>> }
@@ -3422,6 +3430,7 @@ mod tests {
         assert!(realm.font_loading.metric_request_memo.borrow().iter().all(|(_,entry)|entry.spec!=FontSpec::default()),"failed admission does not add a satisfied cache entry");
     }
 
+    #[cfg(feature = "image")]
     #[test]
     fn specification_worker_canvas_font_demand_uses_original_set_and_owner_pump() {
         let mut engine=Engine::new();let provider=Rc::new(Provider{calls:Cell::new(0),fail:false});
@@ -3464,6 +3473,7 @@ mod tests {
         assert_eq!(provider.calls.borrow().len(),3,"failed and decoded-missing sources are not refetched");
     }
 
+    #[cfg(feature = "image")]
     #[test]
     fn window_offscreen_canvas_keeps_owner_font_registry_and_worker_context_brand() {
         struct CachedProvider { loaded: RefCell<Option<Arc<FontFace>>> }
@@ -3513,6 +3523,7 @@ mod tests {
         })()"#);
     }
 
+    #[cfg(feature = "image")]
     #[test]
     fn worker_fonts_share_native_set_lifecycle_and_live_canvas_registry() {
         let mut engine = Engine::new();

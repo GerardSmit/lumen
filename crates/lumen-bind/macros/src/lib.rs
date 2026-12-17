@@ -154,12 +154,12 @@ impl Gate<'_> {
         };
         match &self.hosts {
             None => Some((
-                format!("trait {gate}<H: {B}::Host> {{ fn push(out: &mut {out}); }}\n{}", live("")),
+                format!("#[allow(non_camel_case_types)]\ntrait {gate}<H: {B}::Host> {{ fn push(out: &mut {out}); }}\n{}", live("")),
                 format!("(): {gate}<H>"),
                 format!("<() as {gate}<H>>::push(out);"),
             )),
             Some(hosts) => {
-                let mut decl = format!("trait {gate}<H: {B}::Host, T> {{ fn push(out: &mut {out}); }}\n");
+                let mut decl = format!("#[allow(non_camel_case_types)]\ntrait {gate}<H: {B}::Host, T> {{ fn push(out: &mut {out}); }}\n");
                 for (tag, exposed) in hosts {
                     decl.push_str(&if *exposed { live(tag) } else { dead(tag) });
                 }
@@ -329,6 +329,10 @@ fn expand_class(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     Ok(out)
 }
 
+fn cfg_predicates(attrs: &[Attr]) -> Vec<String> {
+    attrs.iter().filter(|a| a.path == "cfg").map(|a| a.args_ts().to_string()).collect()
+}
+
 /// Split a block body into items (attributes included). An item ends at its first top-level
 /// `;` or brace group (`const` / `static` / `use` / `type` items only at `;`).
 fn split_items(toks: &[TokenTree]) -> Vec<Vec<TokenTree>> {
@@ -412,7 +416,7 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     let modname = format!("__lumen_bind_{self_ty}");
     let mut gen_items = String::new();
     let mut members = Vec::new();
-    let mut constants: Vec<(String, String, String)> = Vec::new();
+    let mut constants = Vec::new();
     let mut new_body: Vec<TokenTree> = Vec::new();
     for (n, it) in split_items(&body_toks).into_iter().enumerate() {
         let is_fn = {
@@ -442,7 +446,7 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             o.check(&["name"])?;
             let name = name.to_string();
             let shown = o.get("name").unwrap_or(&name).to_string();
-            constants.push((shown, name, ty));
+            constants.push((shown, name, ty, cfg_predicates(&attrs)));
             for a in attrs.iter().filter(|a| !std::ptr::eq(*a, bind)) {
                 new_body.extend(a.tokens.iter().cloned());
             }
@@ -531,8 +535,19 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             op: format!("M{n}"),
             scalar: format!("__scalar{n}"),
         };
-        gen_items.push_str(&gen::gen(&spec)?);
-        members.push((format!("M{n}"), host_filter(&opts, sig.name_span)?));
+        let cfgs = cfg_predicates(&attrs);
+        let generated = gen::gen(&spec)?;
+        if cfgs.is_empty() {
+            gen_items.push_str(&generated);
+        } else {
+            // Strip the entire binding (including descriptors and call shims)
+            // when a method's argument or result types are unavailable.
+            let guard = format!("#[cfg(all({}))]", cfgs.join(", "));
+            gen_items.push_str(&format!(
+                "{guard} mod member_{n} {{ use super::*;\n{generated}}}\n{guard} pub use member_{n}::M{n};\n"
+            ));
+        }
+        members.push((format!("M{n}"), host_filter(&opts, sig.name_span)?, cfgs));
     }
     let mut out: Vec<TokenTree> = toks[..body_idx].to_vec();
     let mut g = proc_macro::Group::new(Delimiter::Brace, new_body.into_iter().collect());
@@ -542,13 +557,13 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     let mut bounds: Vec<String> = Vec::new();
     let mut push_list: Vec<String> = Vec::new();
     let mut gates = String::new();
-    for (m, hosts) in members {
+    for (m, hosts, cfgs) in members {
         let bound = format!("{modname}::{m}: {B}::Native<H>");
         let push = format!("out.push({B}::FnItem::of::<{modname}::{m}>());");
         let g = Gate {
             name: format!("__BindGate_{self_ty}_{m}"),
             out_ty: format!("::std::vec::Vec<{B}::FnItem<H>>"),
-            cfgs: &[],
+            cfgs: &cfgs,
             hosts,
         };
         match g.emit(std::slice::from_ref(&bound), std::slice::from_ref(&push)) {
@@ -563,22 +578,30 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             }
         }
     }
-    bounds.extend(
-        constants
-            .iter()
-            .map(|(_, _, ty)| format!("{ty}: {B}::IntoRet<H>")),
-    );
+    let mut const_pushes = String::new();
+    for (n, (shown, name, ty, cfgs)) in constants.into_iter().enumerate() {
+        let bound = format!("{ty}: {B}::IntoRet<H>");
+        let push = format!(
+            "out.push({B}::ConstItem {{ name: {shown:?}, value: |ctx| {B}::__private::constant::<H, {ty}>(ctx, <{self_ty}>::{name}), enumerable: false, ty: {B}::__ty!({ty}) }});"
+        );
+        let gate = Gate {
+            name: format!("__BindGate_{self_ty}_C{n}"),
+            out_ty: format!("::std::vec::Vec<{B}::ConstItem<H>>"),
+            cfgs: &cfgs,
+            hosts: None,
+        };
+        if let Some((decl, bound, push)) = gate.emit(std::slice::from_ref(&bound), std::slice::from_ref(&push)) {
+            gates.push_str(&decl);
+            bounds.push(bound);
+            const_pushes.push_str(&push);
+        } else {
+            bounds.push(bound);
+            const_pushes.push_str(&push);
+        }
+        const_pushes.push('\n');
+    }
     let bounds = bounds.join(", ");
     let pushes = push_list.join("\n");
-    let const_pushes = constants
-        .iter()
-        .map(|(shown, name, ty)| {
-            format!(
-                "out.push({B}::ConstItem {{ name: {shown:?}, value: |ctx| {B}::__private::constant::<H, {ty}>(ctx, <{self_ty}>::{name}), enumerable: false, ty: {B}::__ty!({ty}) }});"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     let code = format!(
         "#[doc(hidden)]\n#[allow(non_snake_case, non_upper_case_globals, unused_imports, unused_mut, unused_variables, clippy::all)]\n\
          mod {modname} {{\nuse super::*;\n{gen_items}}}\n\
@@ -715,11 +738,7 @@ fn expand_module(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             new_body.extend(it);
             continue;
         };
-        let cfgs: Vec<String> = attrs
-            .iter()
-            .filter(|a| a.path == "cfg")
-            .map(|a| a.args_ts().to_string())
-            .collect();
+        let cfgs = cfg_predicates(&attrs);
         let kind = bind.name().to_string();
         let mut kept: Vec<TokenTree> = Vec::new();
         for a in &attrs {

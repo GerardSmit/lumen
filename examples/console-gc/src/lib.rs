@@ -1,13 +1,31 @@
 //! An allocation and tracing smoke test for native console builds. Link the
 //! static library into the host and supply the three hooks in console_gc.h.
 #![cfg_attr(not(test), no_std)]
-#![cfg_attr(feature = "fallible-init", feature(allocator_api))]
 
 extern crate alloc;
 
 mod api;
+#[cfg(feature = "packet")]
+mod packet;
 
-use alloc::boxed::Box;
+/// Render one signed integer and its line ending for the output test host.
+///
+/// # Safety
+/// The caller supplies 21 writable bytes, the maximum length including LF.
+#[cfg(feature = "integer-output")]
+#[no_mangle]
+pub unsafe extern "C" fn lumen_test_line(value: i64, out: *mut u8) -> u32 {
+    let mut buffer = lumen_common::integer::IntegerBuffer::default();
+    let text = buffer.signed(value);
+    // SAFETY: the caller provides 21 bytes distinct from our local buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+        out.add(text.len()).write(b'\n');
+    }
+    text.len() as u32 + 1
+}
+
+use lumen_vm::heap::inline::{slots, try_box};
 use core::mem::{offset_of, size_of};
 use lumen_vm::collect::compact::{Counted, Workspace};
 use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Visitor, CHUNK_BYTES};
@@ -23,14 +41,48 @@ mod platform {
         fn console_panic() -> !;
     }
 
+    // All allocation in this test archive runs on the sole test thread.
+    // Count requested bytes, including the slab once. Separate symbols
+    // avoid a PC-relative global+offset store unsupported on 68000.
+    #[cfg(feature = "allocation-metrics")]
+    #[no_mangle]
+    static mut lumen_test_live_bytes: u32 = 0;
+    #[cfg(feature = "allocation-metrics")]
+    #[no_mangle]
+    static mut lumen_test_peak_bytes: u32 = 0;
+
+    #[cfg(feature = "reload")]
+    pub(super) fn live_bytes() -> usize {
+        // SAFETY: this reads the same counter on the sole allocator thread.
+        unsafe { lumen_test_live_bytes as usize }
+    }
+
+    #[cfg(feature = "device-metrics")]
+    #[no_mangle]
+    pub extern "C" fn lumen_test_peak() -> u32 {
+        // SAFETY: the owner calls this after running and closing the probes.
+        let (live, peak) = unsafe { (lumen_test_live_bytes, lumen_test_peak_bytes) };
+        if live == 0 { peak } else { 0 }
+    }
+
     struct Host;
     // SAFETY: the host implements the allocator contract in console_gc.h.
     unsafe impl GlobalAlloc for Host {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            console_alloc(layout.size(), layout.align())
+            let ptr = console_alloc(layout.size(), layout.align());
+            #[cfg(feature = "allocation-metrics")]
+            if !ptr.is_null() {
+                lumen_test_live_bytes += layout.size() as u32;
+                lumen_test_peak_bytes = lumen_test_peak_bytes.max(lumen_test_live_bytes);
+            }
+            ptr
         }
 
         unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            #[cfg(feature = "allocation-metrics")]
+            {
+                lumen_test_live_bytes -= layout.size() as u32;
+            }
             console_free(p, layout.size(), layout.align())
         }
     }
@@ -51,24 +103,13 @@ struct Entity {
     position: u32,
 }
 
-const FIELD_OFFSET: usize = size_of::<GcBox<Entity>>().next_multiple_of(8);
-
 // SAFETY: every class contains a complete Entity with a scratch word at
 // the declared offset. Classes 1..=7 also have aligned space for 1, 2,
 // 4, ... 64 doubles. Bare actors pay no storage for the optional fields.
 unsafe impl GcPayload for Entity {
     type HandleAlign = ();
     const SCRATCH_OFFSET: usize = offset_of!(Self, scratch);
-    const SLOT_SIZES: &'static [usize] = &[
-        size_of::<GcBox<Self>>(),
-        FIELD_OFFSET + 8,
-        FIELD_OFFSET + 16,
-        FIELD_OFFSET + 32,
-        FIELD_OFFSET + 64,
-        FIELD_OFFSET + 128,
-        FIELD_OFFSET + 256,
-        FIELD_OFFSET + 512,
-    ];
+    const SLOT_SIZES: &'static [usize] = &slots::<Self>();
 
     fn trace<V: Visitor<Self>>(&self, from: usize, _: usize, visit: &mut V) -> Option<usize> {
         if from == 0 {
@@ -86,23 +127,6 @@ unsafe impl GcPayload for Entity {
 
 // SAFETY: next owns the only internal reference, reported exactly once above.
 unsafe impl Counted for Entity {}
-
-/// # Safety
-/// Box the resulting heap or its enclosing scene before allocating any
-/// actors. Never move it while it owns slab chunks.
-unsafe fn new_heap() -> Option<Heap<Entity>> {
-    #[cfg(feature = "fallible-init")]
-    return Heap::try_new().ok();
-    #[cfg(not(feature = "fallible-init"))]
-    Some(Heap::new())
-}
-
-fn try_box<T>(value: T) -> Option<Box<T>> {
-    #[cfg(feature = "fallible-init")]
-    return Box::try_new(value).ok();
-    #[cfg(not(feature = "fallible-init"))]
-    Some(Box::new(value))
-}
 
 // Align the value payloads explicitly even on ABIs with 4-byte aligned
 // doubles. Keep ordinary links and the GC workspace pointer-sized.
@@ -228,7 +252,7 @@ fn run() -> Result<(), u32> {
         return Err(8);
     }
     // SAFETY: Box keeps the heap at one address until every handle is gone.
-    let heap = try_box(unsafe { new_heap() }.ok_or(1u32)?).ok_or(1u32)?;
+    let heap = try_box(unsafe { Heap::<Entity>::for_embedding() }.map_err(|_| 1u32)?).ok_or(1u32)?;
     let mut gc = Workspace::fixed(N * size_of::<Gc<Entity>>()).map_err(|_| 1u32)?;
     let spawn = || {
         heap.try_alloc_box(Entity::default(), CHUNK_BYTES)

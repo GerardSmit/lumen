@@ -34,6 +34,7 @@ impl Interp {
 
 impl Records {
     fn new() -> Box<Self> {
+        #[cfg(feature = "jit")]
         crate::shared::note_records();
         Box::default()
     }

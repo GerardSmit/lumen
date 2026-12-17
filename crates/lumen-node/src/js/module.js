@@ -743,6 +743,11 @@ function findLongestRegisteredExtension(filename) {
     const currentExtension = name.slice(index);
     if (Module._extensions[currentExtension]) return currentExtension;
   }
+  if (typeof __node.loadNativeAddon !== "function" && name.endsWith(".node")) {
+    const error = new Error("Cannot load native addon because loading addons is disabled.");
+    error.code = "ERR_DLOPEN_DISABLED";
+    throw error;
+  }
   return ".js";
 }
 
@@ -1019,9 +1024,6 @@ const _extensions = {
       err.message = filename + ": " + err.message;
       throw err;
     }
-  },
-  ".node": function (module, filename) {
-    module.exports = __node.loadNativeAddon(filename);
   },
 };
 
@@ -1611,5 +1613,5 @@ const __BUILTIN_NAMES = [
   "diagnostics_channel", "domain", "trace_events",
   "vm", "repl", "cluster", "dgram", "wasi",
 ];
-globalThis.__builtinNames = __BUILTIN_NAMES.join(",");
+globalThis.__builtinNames = __BUILTIN_NAMES.filter(name => CORE.has(name)).join(",");
 

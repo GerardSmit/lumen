@@ -54,15 +54,26 @@ pub(crate) fn encode(units: &[u16], enc: Enc) -> Vec<u8> {
     }
 }
 
-/// A `mem::malloc` copy of `units` as a NUL-terminated native string.
-pub(crate) fn alloc_c_string(units: &[u16], enc: Enc) -> usize {
-    let bytes = encode(units, enc);
-    let p = mem::malloc(bytes.len(), 2, false);
-    if p != 0 {
-        // SAFETY: the block holds `bytes.len()` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len()) };
-    }
-    p
+/// Copy a NUL-terminated string into task memory owned by the call or
+/// pending structure conversion.
+pub(crate) fn alloc_c_string(
+    rt: &mut Runtime,
+    owner: &mut mem::TaskBlocks,
+    units: &[u16],
+    enc: Enc,
+) -> R<usize> {
+    owner.copy_bytes(&encode(units, enc)).ok_or_else(|| rt.exc(crate::runtime::RtExc::OutOfMemory))
+}
+
+/// Transfer a possibly null string to a native return value or an
+/// in/out slot. The receiving side owns the resulting task block.
+#[cfg(feature = "interop")]
+pub(crate) fn task_string(rt: &mut Runtime, v: &Value, enc: Enc) -> R<usize> {
+    let Some(units) = chars(v) else { return Ok(0) };
+    let mut owner = mem::TaskBlocks::default();
+    let p = alloc_c_string(rt, &mut owner, &units, enc)?;
+    owner.transfer();
+    Ok(p)
 }
 
 /// The code units of the NUL-terminated native string at `p`.
@@ -140,9 +151,10 @@ mod tests {
     fn round_trips() {
         let units: Vec<u16> = "h\u{e9}llo".encode_utf16().collect();
         for enc in [Enc::Utf8, Enc::Utf16] {
-            let p = alloc_c_string(&units, enc);
+            let mut owner = mem::TaskBlocks::default();
+            let mut rt = Runtime::new(crate::metadata::Universe::new());
+            let p = alloc_c_string(&mut rt, &mut owner, &units, enc).unwrap();
             assert_eq!(unsafe { read_c_string(p, enc) }, units);
-            mem::free(p);
             let mut buf = [0u8; 8];
             unsafe { write_inline(buf.as_mut_ptr() as usize, &units, 8 / enc.unit() as usize, enc) };
             let back = unsafe { read_inline(buf.as_ptr() as usize, 8 / enc.unit() as usize, enc) };

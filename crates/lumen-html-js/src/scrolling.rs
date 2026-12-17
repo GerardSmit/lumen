@@ -876,6 +876,7 @@ fn apply_offset_snapping(
 /// chain independently when the nearer scrollport has reached its extent.
 /// `overscroll-behavior` is not represented by the current style model, so the
 /// implemented profile uses the default chaining behavior.
+#[cfg(any(test, feature = "testdriver"))]
 pub(crate) fn dispatch_wheel(
     ctx: &mut Ctx,
     realm: &Rc<DomRealm>,
@@ -918,6 +919,7 @@ pub(crate) fn dispatch_wheel(
     Ok(())
 }
 
+#[cfg(any(test, feature = "testdriver"))]
 fn apply_wheel_default_action(
     ctx: &mut Ctx,
     realm: &Rc<DomRealm>,

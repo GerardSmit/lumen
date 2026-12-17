@@ -55,6 +55,7 @@ pub(crate) enum Target {
     Method(MethodId),
     Field(FieldId),
     Lookup(Lookup),
+    Literal(crate::objects::Literal),
 }
 
 /// What a runtime does with images.

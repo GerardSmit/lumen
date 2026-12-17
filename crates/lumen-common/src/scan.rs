@@ -1,8 +1,11 @@
 //! Bounded byte/UTF-16 scans shared by parsers and string adapters.
 
+use alloc::{string::String, vec, vec::Vec};
+
 /// Whether text is empty or consists only of WHATWG ASCII whitespace.
 /// Non-ASCII spaces and vertical tab are not included. This borrows the input
 /// and shares the exact byte classifier used by forgiving decoding and URLs.
+#[cfg(feature = "hosted")]
 pub fn is_ascii_whitespace_only(text: &str) -> bool {
     text.bytes().all(crate::codec::is_ascii_whitespace)
 }
@@ -555,6 +558,7 @@ pub fn fill_pattern(bytes: &mut [u8], pattern: &[u8]) {
 
 /// Find a Number in little-endian encoded buffer elements (optionally equating NaNs).
 #[allow(clippy::manual_is_multiple_of)] // is_multiple_of needs Rust 1.87; MSRV is 1.82.
+#[cfg(feature = "hosted")]
 pub fn numeric_find(
     bytes: &[u8],
     kind: crate::buffer::ElemKind,
@@ -1082,6 +1086,7 @@ pub fn utf16_is_ascii(units: &[u16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "hosted")]
     #[test]
     fn whitespace_only_preserves_non_html_spaces_and_url_text() {
         for text in ["", " ", "\t", "\n", "\u{000c}", "\r", " \t\n\u{000c}\r "] {
@@ -1207,6 +1212,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "hosted")]
     #[test]
     fn numeric_find_matches_scalar() {
         use crate::buffer::ElemKind;

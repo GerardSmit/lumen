@@ -11,7 +11,7 @@ use crate::crypto::send_error;
 /// An RSA key of `bits` bits with public exponent `e`; `pss` makes it an RSASSA-PSS key (with
 /// parameter restrictions when given).
 pub fn rsa(bits: u32, e: u32, pss: Option<Option<PssParams>>) -> KResult<AsymKey> {
-    let k = lumen_crypto::backend()
+    let k = lumen_crypto::try_backend().map_err(send_error)?
         .rsa_generate(bits, &e.to_be_bytes())
         .map_err(send_error)?;
     Ok(AsymKey::Rsa(RsaKey::from_parts(&k, pss)))
@@ -20,7 +20,7 @@ pub fn rsa(bits: u32, e: u32, pss: Option<Option<PssParams>>) -> KResult<AsymKey
 /// A DSA key with an `l`-bit prime; `divisor` is the bit length of `q` (the backend's default when
 /// `None`).
 pub fn dsa(l: u32, divisor: Option<u32>) -> KResult<AsymKey> {
-    let k = lumen_crypto::backend()
+    let k = lumen_crypto::try_backend().map_err(send_error)?
         .dsa_generate(l, divisor)
         .map_err(send_error)?;
     Ok(AsymKey::Dsa(DsaKey::from_parts(&k)))
@@ -60,7 +60,7 @@ pub fn dh(p: BigUint, g: BigUint) -> KResult<AsymKey> {
         p: p.to_bytes_be(),
         g: g.to_bytes_be(),
     };
-    let (x, y) = lumen_crypto::backend()
+    let (x, y) = lumen_crypto::try_backend().map_err(send_error)?
         .dh_generate_key(&params, None)
         .map_err(send_error)?;
     let num = |b: &[u8]| BigUint::from_bytes_be(b);
@@ -75,7 +75,7 @@ pub fn dh(p: BigUint, g: BigUint) -> KResult<AsymKey> {
 
 /// A safe prime of `bits` bits that `g` generates a subgroup of.
 pub fn safe_prime(bits: u32, g: u32) -> KResult<BigUint> {
-    let p = lumen_crypto::backend()
+    let p = lumen_crypto::try_backend().map_err(send_error)?
         .dh_generate_prime(bits, g)
         .map_err(send_error)?;
     Ok(BigUint::from_bytes_be(&p))

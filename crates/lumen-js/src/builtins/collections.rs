@@ -13,6 +13,7 @@ pub(crate) mod lookup;
 mod set_methods;
 mod strong;
 mod weak;
+#[cfg(feature = "compiler")]
 pub(crate) use iteration::make_collection_iterator;
 pub(crate) use iteration::map_set_iter_next;
 pub(crate) use iteration::map_set_iter_preview;

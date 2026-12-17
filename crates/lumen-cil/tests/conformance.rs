@@ -8,27 +8,24 @@
 //! listed as passing fails (or one is missing from the list) and reports programs that newly
 //! pass. `CIL_CONFORMANCE_UPDATE=1` rewrites the list from this run (keeping the reasons of
 //! skipped programs). `CIL_CONFORMANCE_FILTER=x` runs only programs whose path contains `x` and
-//! prints their output. Without a `dotnet` SDK that targets `TARGET_FRAMEWORK` the test does nothing.
+//! prints their output. Set `LUMEN_CIL_REQUIRE_SDK=1` to require the project's .NET SDK.
 //!
-//! Caches live in `<target dir>/cil-cs/<hash>/{proj,out,expected.txt}`.
+//! Caches live in `<target dir>/cil-cs/<hash>/{proj,out}`.
+//! Set `RUST_TEST_THREADS=1` to serialize the SDK and VM subprocesses too.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+#[path = "support/fixture.rs"]
+mod fixture;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
-const TARGET_FRAMEWORK: &str = "net11.0";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cs")
-}
-
-fn cache_root() -> PathBuf {
-    let exe = std::env::current_exe().expect("test exe");
-    let target = exe.ancestors().nth(3).expect("target dir").to_path_buf();
-    target.join("cil-cs")
 }
 
 fn programs(dir: &Path, base: &Path, out: &mut Vec<String>) {
@@ -47,79 +44,16 @@ fn normalize(s: &str) -> String {
     s.replace("\r\n", "\n").trim_end().to_string()
 }
 
-fn hash(s: &str) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.bytes().chain(TARGET_FRAMEWORK.bytes()) {
-        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
-}
-
-/// A `dotnet` SDK that can build for [`TARGET_FRAMEWORK`].
-fn have_dotnet() -> bool {
-    let want: u32 = TARGET_FRAMEWORK.trim_start_matches("net").split('.').next().and_then(|m| m.parse().ok()).unwrap_or(0);
-    Command::new("dotnet").arg("--list-sdks").stderr(Stdio::null()).output().is_ok_and(|o| {
-        String::from_utf8_lossy(&o.stdout).lines().any(|l| l.split('.').next().and_then(|m| m.trim().parse::<u32>().ok()).is_some_and(|m| m >= want))
-    })
-}
-
-fn run_with_timeout(mut cmd: Command) -> Result<(bool, String, String), String> {
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("spawn: {e}"))?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() > TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("timeout after {}s", TIMEOUT.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(format!("wait: {e}")),
-        }
-    }
-    let out = child.wait_with_output().map_err(|e| format!("output: {e}"))?;
-    Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
-}
-
-/// Build the program (cached by source hash) and return the path of its `app.dll`. Programs whose
-/// first line is `// features: runtime-async` are built with the runtime-async compiler feature.
-fn build(rel: &str, src: &str) -> Result<PathBuf, String> {
-    let csproj = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/Prog.csproj")).map_err(|e| e.to_string())?;
-    let async_feature = src.lines().next().is_some_and(|l| l.contains("features: runtime-async"));
-    let dir = cache_root().join(hash(&format!("{src}\0{csproj}\0{async_feature}")));
-    let dll = dir.join("out/app.dll");
-    if dll.exists() {
-        return Ok(dll);
-    }
-    if !have_dotnet() {
-        return Err("no cached build and no dotnet SDK".into());
-    }
-    let proj = dir.join("proj");
-    std::fs::create_dir_all(&proj).map_err(|e| e.to_string())?;
-    let file = proj.join("Program.cs");
-    std::fs::write(&file, src).map_err(|e| e.to_string())?;
-    std::fs::write(proj.join("app.csproj"), csproj.replace("<OutputType>Exe</OutputType>", "<OutputType>Exe</OutputType><AssemblyName>app</AssemblyName>")).map_err(|e| e.to_string())?;
-    let mut c = Command::new("dotnet");
-    c.args(["build", "-c", "Release", "-o"]).arg(dir.join("out")).arg("--nologo").arg("-v:q").arg(format!("-p:Src={}", file.display()));
-    if async_feature {
-        c.args(["-p:Features=runtime-async=on", "-p:EnablePreviewFeatures=true"]);
-    }
-    c.current_dir(&proj);
-    let (ok, out, err) = run_with_timeout(c)?;
-    if !ok || !dll.exists() {
-        let first = out.lines().chain(err.lines()).find(|l| l.contains("error")).unwrap_or("build failed");
-        return Err(format!("dotnet build {rel}: {first}"));
-    }
-    Ok(dll)
-}
 fn run(rel: &str) -> Result<(), (String, String)> {
     let src = std::fs::read_to_string(root().join(rel)).map_err(|e| (e.to_string(), String::new()))?;
     let want = std::fs::read_to_string(root().join(rel).with_extension("out")).map_err(|_| ("missing .out".to_string(), String::new()))?;
-    let dll = build(rel, &src).map_err(|e| (e, String::new()))?;
+    let dll = fixture::corpus(&src).map_err(|e| (e, String::new()))?;
     let mut c = Command::new(env!("CARGO_BIN_EXE_lumen-cil"));
     c.arg(&dll);
-    let (ok, out, err) = run_with_timeout(c).map_err(|e| (e, String::new()))?;
+    let output = lumen_os::child::run_timeout(&mut c, TIMEOUT).map_err(|e| (e.to_string(), String::new()))?;
+    let ok = output.status.success();
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
     let got = normalize(&out);
     let want = normalize(&want);
     if got == want && ok {
@@ -150,8 +84,8 @@ fn parse_status(text: &str) -> BTreeMap<String, (String, String)> {
 
 #[test]
 fn conformance() {
-    if !have_dotnet() {
-        eprintln!("skipped: no dotnet SDK for {TARGET_FRAMEWORK}");
+    if !fixture::have_sdk() {
+        eprintln!("skipped: missing .NET SDK for CIL conformance tests");
         return;
     }
     let mut all = Vec::new();
@@ -169,7 +103,12 @@ fn conformance() {
 
     let queue = Arc::new(Mutex::new(to_run));
     let results = Arc::new(Mutex::new(BTreeMap::new()));
-    let handles: Vec<_> = (0..3)
+    let workers = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(1, 3);
+    let handles: Vec<_> = (0..workers)
         .map(|_| {
             let (queue, results) = (queue.clone(), results.clone());
             std::thread::spawn(move || loop {

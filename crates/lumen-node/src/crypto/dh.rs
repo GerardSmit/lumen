@@ -1,8 +1,8 @@
-//! Diffie-Hellman: finite-field DH through `lumen_crypto::backend()`, ECDH and the stateless key
+//! Diffie-Hellman: finite-field DH through `lumen_crypto::try_backend()`, ECDH and the stateless key
 //! agreement of `crypto.diffieHellman` (EC, X25519, X448, DH).
 
 use lumen_js::embed::OpError;
-use lumen_crypto::{backend, DhParams, DH_CHECK_PUBKEY_TOO_LARGE, DH_CHECK_PUBKEY_TOO_SMALL};
+use lumen_crypto::{try_backend, DhParams, DH_CHECK_PUBKEY_TOO_LARGE, DH_CHECK_PUBKEY_TOO_SMALL};
 use num_bigint_dig::BigUint;
 
 use super::keys::{asn1, dh_group, with_ec_curve, x448_mul, AsymKey, EcCurve};
@@ -38,13 +38,13 @@ pub(crate) mod bindings {
     /// `DH_check`: the `verifyError` flags of the parameters.
     #[op(name = "dhVerify")]
     fn dh_verify(p: &[u8], g: &[u8]) -> Result<u32, OpError> {
-        backend().dh_check(&params(p, g)).map_err(op_error)
+        try_backend().map_err(op_error)?.dh_check(&params(p, g)).map_err(op_error)
     }
 
     /// A safe prime of `bits` bits that `g` (2 or 5) generates a subgroup of.
     #[op(name = "dhGenPrime")]
     fn dh_gen_prime(bits: u32, g: u32) -> Result<Vec<u8>, OpError> {
-        backend().dh_generate_prime(bits, g).map_err(op_error)
+        try_backend().map_err(op_error)?.dh_generate_prime(bits, g).map_err(op_error)
     }
 
     /// A key pair `[private, public]` for the parameters.
@@ -54,20 +54,20 @@ pub(crate) mod bindings {
         g: &[u8],
         private: Option<Vec<u8>>,
     ) -> Result<(Vec<u8>, Vec<u8>), OpError> {
-        backend()
+        try_backend().map_err(op_error)?
             .dh_generate_key(&params(p, g), private.as_deref())
             .map_err(op_error)
     }
 
     #[op(name = "dhPublic")]
     fn dh_public(p: &[u8], g: &[u8], x: &[u8]) -> Result<Vec<u8>, OpError> {
-        backend().dh_public(&params(p, g), x).map_err(op_error)
+        try_backend().map_err(op_error)?.dh_public(&params(p, g), x).map_err(op_error)
     }
 
     #[op(name = "dhCompute")]
     fn dh_compute(p: &[u8], g: &[u8], x: &[u8], peer: &[u8]) -> Result<Vec<u8>, OpError> {
         let params = params(p, g);
-        let backend = backend();
+        let backend = try_backend().map_err(op_error)?;
         let flags = backend.dh_check_public(&params, peer).map_err(op_error)?;
         if flags & DH_CHECK_PUBKEY_TOO_SMALL != 0 {
             return Err(OpError::range_error("Supplied key is too small")
@@ -225,7 +225,7 @@ pub(crate) mod bindings {
                     p: a.p.to_bytes_be(),
                     g: a.g.to_bytes_be(),
                 };
-                backend()
+                try_backend().map_err(op_error)?
                     .dh_compute(&dh, &x.to_bytes_be(), &b.y.to_bytes_be())
                     .map_err(op_error)
             }

@@ -1,5 +1,4 @@
 //! Native shared-memory capabilities preserve identity across actual OS-thread realms.
-#![cfg(feature = "embed")]
 use lumen_js::{Completion, Engine};
 
 fn passed(engine: &mut Engine, source: &str) {
