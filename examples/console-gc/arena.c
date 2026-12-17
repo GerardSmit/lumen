@@ -27,6 +27,47 @@ struct scene_storage lumen_pool;
 struct scene_storage lumen_pool __attribute__((aligned(LUMEN_SLAB_BYTES)));
 #endif
 
+/* Storage beyond the fixed arena: fixed-size units with one used byte each. */
+#define UNIT 1024u
+static struct {
+    unsigned char *used, *start;
+    size_t units;
+} region;
+
+void lumen_arena_extend(void *start, size_t bytes) {
+    size_t units = bytes > 2 * UNIT ? (bytes - UNIT) / (UNIT + 1) : 0;
+    region.used = start;
+    region.start = (unsigned char *)(((uintptr_t)start + units + UNIT - 1) & ~(uintptr_t)(UNIT - 1));
+    region.units = units;
+    for (size_t i = 0; i < units; ++i) region.used[i] = 0;
+}
+
+static int pooled(const void *ptr) {
+    return (uintptr_t)ptr - (uintptr_t)&lumen_pool < sizeof lumen_pool;
+}
+
+static void *grow(size_t bytes, size_t alignment) {
+    size_t count = (bytes + UNIT - 1) / UNIT, step = alignment > UNIT ? alignment / UNIT : 1;
+    if (!count) count = 1;
+    size_t at = ((0 - (uintptr_t)region.start) & (alignment - 1)) / UNIT;
+    while (at < region.units && count <= region.units - at) {
+        size_t n = 0;
+        while (n < count && !region.used[at + n]) ++n;
+        if (n == count) {
+            while (n) region.used[at + --n] = 1;
+            return region.start + at * UNIT;
+        }
+        at += (n / step + 1) * step;
+    }
+    return NULL;
+}
+
+static void shrink(void *ptr, size_t bytes) {
+    size_t at = (size_t)((unsigned char *)ptr - region.start) / UNIT, count = (bytes + UNIT - 1) / UNIT;
+    if (!count) count = 1;
+    while (count) region.used[at + --count] = 0;
+}
+
 static void *slab_start(void) {
 #ifdef LUMEN_RELOCATABLE
     size_t pad = (0 - (uintptr_t)lumen_pool.slab) & (LUMEN_SLAB_BYTES - 1);
@@ -39,7 +80,7 @@ static void *slab_start(void) {
 void *console_alloc(size_t bytes, size_t alignment) {
     if (bytes == LUMEN_SLAB_BYTES && alignment == LUMEN_SLAB_BYTES) {
         if (lumen_pool.slab_active)
-            return NULL;
+            return grow(bytes, alignment);
         /* Verify the loaded address even if the compiler assumes alignment. */
         volatile uintptr_t address = (uintptr_t)slab_start();
         if (address & (LUMEN_SLAB_BYTES - 1))
@@ -52,7 +93,7 @@ void *console_alloc(size_t bytes, size_t alignment) {
     size_t left = sizeof lumen_pool.storage - lumen_pool.used;
     size_t pad = (0 - (uintptr_t)(lumen_pool.storage + lumen_pool.used)) & (alignment - 1);
     if (pad > left || bytes > left - pad)
-        return NULL;
+        return grow(bytes, alignment);
     unsigned char *ptr = lumen_pool.storage + lumen_pool.used + pad;
     lumen_pool.used += pad + bytes;
     ++lumen_pool.outstanding;
@@ -60,9 +101,10 @@ void *console_alloc(size_t bytes, size_t alignment) {
 }
 
 void console_free(void *ptr, size_t bytes, size_t alignment) {
-    (void)bytes;
     (void)alignment;
-    if (ptr == slab_start()) {
+    if (!pooled(ptr)) {
+        shrink(ptr, bytes);
+    } else if (ptr == slab_start()) {
         lumen_pool.slab_active = 0;
     } else if (--lumen_pool.outstanding == 0) {
         lumen_pool.used = 0;

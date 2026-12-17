@@ -1,6 +1,14 @@
 //! The vector types (float and integer, 2 to 4 components) and the compound math types.
 
 use lumen_bind::{Either, NativeError, NativeResult};
+use lumen_common::geometry;
+
+/// The shape of a vector type, for hosts that rebuild the type from its description.
+pub trait VectorShape {
+    const NAME: &'static str;
+    const FIELDS: &'static [&'static str];
+    const INTEGER: bool;
+}
 
 /// Godot's `String::num_real`: integral values keep a `.0`.
 fn real(x: f64) -> String {
@@ -27,10 +35,6 @@ fn hash_parts(parts: &[u64]) -> i64 {
     (h & 0x7fff_ffff) as i64
 }
 
-fn approx(a: f64, b: f64) -> bool {
-    a == b || (a - b).abs() < (0.00001 * a.abs()).max(0.00001)
-}
-
 macro_rules! float_vector {
     ($m:ident, $name:ident, $lit:tt, $int:ident, $intmod:ident, [$($c:ident $set:ident $i:tt),+], $n:tt, [$($dname:ident [$($dv:expr),+]),*]) => {
         #[lumen_bind::module(name = $lit)]
@@ -54,6 +58,13 @@ macro_rules! float_vector {
                 const fn from_arr(a: [f64; $n]) -> Self {
                     $name { $($c: a[$i]),+ }
                 }
+                fn of(v: Vec<f64>) -> Self {
+                    let mut a = [0.0; $n];
+                    for (slot, x) in a.iter_mut().zip(v) {
+                        *slot = x;
+                    }
+                    Self::from_arr(a)
+                }
                 fn map(&self, f: impl Fn(f64) -> f64) -> Self {
                     $name { $($c: f(self.$c)),+ }
                 }
@@ -65,9 +76,6 @@ macro_rules! float_vector {
                         Either::Left(v) => self.zip(v, f),
                         Either::Right(s) => self.map(|c| f(c, s)),
                     }
-                }
-                fn dot_with(&self, o: &Self) -> f64 {
-                    0.0 $(+ self.$c * o.$c)+
                 }
                 fn cmp_lex(&self, o: &Self) -> std::cmp::Ordering {
                     let (a, b) = (self.arr(), o.arr());
@@ -201,96 +209,117 @@ macro_rules! float_vector {
                     Ok(())
                 }
                 fn length(&self) -> f64 {
-                    self.dot_with(self).sqrt()
+                    geometry::length(&self.arr())
                 }
                 fn length_squared(&self) -> f64 {
-                    self.dot_with(self)
+                    geometry::length_squared(&self.arr())
                 }
                 fn normalized(&self) -> $name {
-                    let l = self.dot_with(self).sqrt();
-                    if l == 0.0 { *self } else { self.map(|a| a / l) }
+                    Self::of(geometry::normalized(&self.arr()))
                 }
                 fn is_normalized(&self) -> bool {
-                    approx(self.dot_with(self), 1.0)
+                    geometry::is_normalized(&self.arr())
                 }
                 fn dot(&self, with: &$name) -> f64 {
-                    self.dot_with(with)
+                    geometry::dot(&self.arr(), &with.arr())
                 }
                 fn abs(&self) -> $name {
-                    self.map(f64::abs)
+                    Self::of(geometry::abs(&self.arr()))
                 }
                 fn sign(&self) -> $name {
-                    self.map(|a| if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 })
+                    Self::of(geometry::sign(&self.arr()))
                 }
                 fn floor(&self) -> $name {
-                    self.map(f64::floor)
+                    Self::of(geometry::floor(&self.arr()))
                 }
                 fn ceil(&self) -> $name {
-                    self.map(f64::ceil)
+                    Self::of(geometry::ceil(&self.arr()))
                 }
                 fn round(&self) -> $name {
-                    self.map(f64::round)
+                    Self::of(geometry::round(&self.arr()))
                 }
                 fn distance_to(&self, to: &$name) -> f64 {
-                    self.zip(to, |a, b| a - b).length()
+                    geometry::distance_to(&self.arr(), &to.arr())
                 }
                 fn distance_squared_to(&self, to: &$name) -> f64 {
-                    self.zip(to, |a, b| a - b).length_squared()
+                    geometry::distance_squared_to(&self.arr(), &to.arr())
                 }
                 fn direction_to(&self, to: &$name) -> $name {
-                    to.zip(self, |a, b| a - b).normalized()
+                    Self::of(geometry::direction_to(&self.arr(), &to.arr()))
                 }
                 fn lerp(&self, to: &$name, weight: f64) -> $name {
-                    self.zip(to, |a, b| a + (b - a) * weight)
+                    Self::of(geometry::lerp(&self.arr(), &to.arr(), weight))
                 }
                 fn min(&self, with: &$name) -> $name {
-                    self.zip(with, f64::min)
+                    Self::of(geometry::min(&self.arr(), &with.arr()))
                 }
                 fn max(&self, with: &$name) -> $name {
-                    self.zip(with, f64::max)
+                    Self::of(geometry::max(&self.arr(), &with.arr()))
                 }
                 fn minf(&self, with: f64) -> $name {
-                    self.map(|a| a.min(with))
+                    Self::of(geometry::min_scalar(&self.arr(), with))
                 }
                 fn maxf(&self, with: f64) -> $name {
-                    self.map(|a| a.max(with))
+                    Self::of(geometry::max_scalar(&self.arr(), with))
                 }
                 fn clamp(&self, min: &$name, max: &$name) -> $name {
-                    $name { $($c: self.$c.max(min.$c).min(max.$c)),+ }
+                    Self::of(geometry::clamp(&self.arr(), &min.arr(), &max.arr()))
                 }
                 fn clampf(&self, min: f64, max: f64) -> $name {
-                    self.map(|a| a.max(min).min(max))
+                    Self::of(geometry::clamp_scalar(&self.arr(), min, max))
                 }
                 fn snapped(&self, step: &$name) -> $name {
-                    self.zip(step, |a, s| if s != 0.0 { (a / s + 0.5).floor() * s } else { a })
+                    Self::of(geometry::snapped(&self.arr(), &step.arr()))
                 }
                 fn snappedf(&self, step: f64) -> $name {
-                    self.map(|a| if step != 0.0 { (a / step + 0.5).floor() * step } else { a })
+                    Self::of(geometry::snapped_scalar(&self.arr(), step))
                 }
                 fn is_equal_approx(&self, to: &$name) -> bool {
-                    $(approx(self.$c, to.$c))&&+
+                    geometry::is_equal_approx(&self.arr(), &to.arr())
                 }
                 fn is_zero_approx(&self) -> bool {
-                    $(self.$c.abs() < 0.00001)&&+
+                    geometry::is_zero_approx(&self.arr())
                 }
                 fn is_finite(&self) -> bool {
-                    $(self.$c.is_finite())&&+
+                    geometry::is_finite(&self.arr())
                 }
                 fn inverse(&self) -> $name {
-                    self.map(|a| 1.0 / a)
+                    Self::of(geometry::inverse(&self.arr()))
                 }
                 fn posmod(&self, m: f64) -> $name {
-                    self.map(|a| a.rem_euclid(m))
+                    Self::of(geometry::posmod(&self.arr(), m))
                 }
                 fn max_axis_index(&self) -> i64 {
-                    let a = self.arr();
-                    (0..$n).fold(0, |b, k| if a[k] > a[b] { k } else { b }) as i64
+                    geometry::max_axis_index(&self.arr()) as i64
                 }
                 fn min_axis_index(&self) -> i64 {
-                    let a = self.arr();
-                    (0..$n).fold(0, |b, k| if a[k] < a[b] { k } else { b }) as i64
+                    geometry::min_axis_index(&self.arr()) as i64
+                }
+                fn limit_length(&self, #[default(1.0)] length: f64) -> $name {
+                    Self::of(geometry::limit_length(&self.arr(), length))
+                }
+                fn move_toward(&self, to: &$name, delta: f64) -> $name {
+                    Self::of(geometry::move_toward(&self.arr(), &to.arr(), delta))
+                }
+                fn project(&self, b: &$name) -> $name {
+                    Self::of(geometry::project(&self.arr(), &b.arr()))
+                }
+                fn reflect(&self, n: &$name) -> $name {
+                    Self::of(geometry::reflect(&self.arr(), &n.arr()))
+                }
+                fn bounce(&self, n: &$name) -> $name {
+                    Self::of(geometry::bounce(&self.arr(), &n.arr()))
+                }
+                fn slide(&self, n: &$name) -> $name {
+                    Self::of(geometry::slide(&self.arr(), &n.arr()))
                 }
             }
+        }
+
+        impl VectorShape for $m::$name {
+        const NAME: &'static str = $lit;
+        const FIELDS: &'static [&'static str] = &[$(stringify!($c)),+];
+        const INTEGER: bool = false;
         }
     };
 }
@@ -318,6 +347,16 @@ macro_rules! int_vector {
                 }
                 const fn from_arr(a: [i64; $n]) -> Self {
                     $name { $($c: a[$i]),+ }
+                }
+                fn floats(&self) -> [f64; $n] {
+                    [$(self.$c as f64),+]
+                }
+                fn of(v: Vec<f64>) -> Self {
+                    let mut a = [0; $n];
+                    for (slot, x) in a.iter_mut().zip(v) {
+                        *slot = x as i64;
+                    }
+                    Self::from_arr(a)
                 }
                 fn map(&self, f: impl Fn(i64) -> i64) -> Self {
                     $name { $($c: f(self.$c)),+ }
@@ -468,48 +507,54 @@ macro_rules! int_vector {
                     Ok(())
                 }
                 fn length(&self) -> f64 {
-                    (0.0 $(+ (self.$c as f64) * (self.$c as f64))+).sqrt()
+                    geometry::length(&self.floats())
                 }
                 fn length_squared(&self) -> i64 {
-                    0 $(+ self.$c * self.$c)+
+                    geometry::length_squared(&self.floats()) as i64
                 }
                 fn abs(&self) -> $name {
-                    self.map(i64::abs)
+                    Self::of(geometry::abs(&self.floats()))
                 }
                 fn sign(&self) -> $name {
-                    self.map(i64::signum)
+                    Self::of(geometry::sign(&self.floats()))
                 }
                 fn min(&self, with: &$name) -> $name {
-                    self.zip(with, i64::min)
+                    Self::of(geometry::min(&self.floats(), &with.floats()))
                 }
                 fn max(&self, with: &$name) -> $name {
-                    self.zip(with, i64::max)
+                    Self::of(geometry::max(&self.floats(), &with.floats()))
                 }
                 fn mini(&self, with: i64) -> $name {
-                    self.map(|a| a.min(with))
+                    Self::of(geometry::min_scalar(&self.floats(), with as f64))
                 }
                 fn maxi(&self, with: i64) -> $name {
-                    self.map(|a| a.max(with))
+                    Self::of(geometry::max_scalar(&self.floats(), with as f64))
                 }
                 fn clamp(&self, min: &$name, max: &$name) -> $name {
-                    $name { $($c: self.$c.max(min.$c).min(max.$c)),+ }
+                    Self::of(geometry::clamp(&self.floats(), &min.floats(), &max.floats()))
                 }
                 fn clampi(&self, min: i64, max: i64) -> $name {
-                    self.map(|a| a.max(min).min(max))
+                    Self::of(geometry::clamp_scalar(&self.floats(), min as f64, max as f64))
                 }
                 fn snapped(&self, step: &$name) -> $name {
-                    self.zip(step, |a, s| if s != 0 { ((a as f64 / s as f64 + 0.5).floor() as i64) * s } else { a })
+                    Self::of(geometry::snapped(&self.floats(), &step.floats()))
                 }
                 fn snappedi(&self, step: i64) -> $name {
-                    self.map(|a| if step != 0 { ((a as f64 / step as f64 + 0.5).floor() as i64) * step } else { a })
+                    Self::of(geometry::snapped_scalar(&self.floats(), step as f64))
                 }
                 fn distance_to(&self, to: &$name) -> f64 {
-                    self.zip(to, |a, b| a - b).length()
+                    geometry::distance_to(&self.floats(), &to.floats())
                 }
                 fn distance_squared_to(&self, to: &$name) -> i64 {
-                    self.zip(to, |a, b| a - b).length_squared()
+                    geometry::distance_squared_to(&self.floats(), &to.floats()) as i64
                 }
             }
+        }
+
+        impl VectorShape for $m::$name {
+        const NAME: &'static str = $lit;
+        const FIELDS: &'static [&'static str] = &[$(stringify!($c)),+];
+        const INTEGER: bool = true;
         }
     };
 }
@@ -524,6 +569,7 @@ int_vector!(vector4i, Vector4i, "Vector4i", Vector4, vector4, [x set_x 0, y set_
 /// Rectangles, colors, planes, quaternions, boxes, bases and transforms.
 #[lumen_bind::module(name = "shapes")]
 pub mod shapes {
+    use crate::host::shape_table::{self, Part};
     use super::vector2::Vector2;
     use super::vector2i::Vector2i;
     use super::vector3::Vector3;
@@ -545,6 +591,109 @@ pub mod shapes {
     fn s4(v: &Vector4) -> String {
         format!("({}, {}, {}, {})", real(v.x), real(v.y), real(v.z), real(v.w))
     }
+    const fn dflt(f: &shape_table::Field, i: usize) -> f64 {
+        if i < f.default.len() { f.default[i] } else { 0.0 }
+    }
+    const fn dv2(f: &shape_table::Field) -> Vector2 {
+        Vector2::new(dflt(f, 0), dflt(f, 1))
+    }
+    const fn dv3(f: &shape_table::Field) -> Vector3 {
+        Vector3::new(dflt(f, 0), dflt(f, 1), dflt(f, 2))
+    }
+    const fn dv4(f: &shape_table::Field) -> Vector4 {
+        Vector4::new(dflt(f, 0), dflt(f, 1), dflt(f, 2), dflt(f, 3))
+    }
+    const fn basis_default() -> Basis {
+        let f = shape_table::basis::SHAPE.fields;
+        Basis { x: dv3(&f[0]), y: dv3(&f[1]), z: dv3(&f[2]) }
+    }
+    const fn transform2d_default() -> Transform2D {
+        let f = shape_table::transform2d::SHAPE.fields;
+        Transform2D { x: dv2(&f[0]), y: dv2(&f[1]), origin: dv2(&f[2]) }
+    }
+    const fn transform3d_default() -> Transform3D {
+        let f = shape_table::transform3d::SHAPE.fields;
+        Transform3D { basis: basis_default(), origin: dv3(&f[1]) }
+    }
+    const fn projection_default() -> Projection {
+        let f = shape_table::projection::SHAPE.fields;
+        Projection { x: dv4(&f[0]), y: dv4(&f[1]), z: dv4(&f[2]), w: dv4(&f[3]) }
+    }
+
+    const fn color_default() -> Color {
+        let f = shape_table::color::SHAPE.fields;
+        Color { r: dflt(&f[0], 0), g: dflt(&f[1], 0), b: dflt(&f[2], 0), a: dflt(&f[3], 0) }
+    }
+    const fn color_of(c: [f64; 4]) -> Color {
+        Color { r: c[0], g: c[1], b: c[2], a: c[3] }
+    }
+    const fn quaternion_default() -> Quaternion {
+        let f = shape_table::quaternion::SHAPE.fields;
+        Quaternion { x: dflt(&f[0], 0), y: dflt(&f[1], 0), z: dflt(&f[2], 0), w: dflt(&f[3], 0) }
+    }
+
+    fn a2(v: &Vector2) -> [f64; 2] {
+        [v.x, v.y]
+    }
+    fn a3(v: &Vector3) -> [f64; 3] {
+        [v.x, v.y, v.z]
+    }
+    fn rect_arr(r: &Rect2) -> [f64; 4] {
+        [r.position.x, r.position.y, r.size.x, r.size.y]
+    }
+    fn rect_of(a: &[f64]) -> Rect2 {
+        Rect2 { position: v2(a[0], a[1]), size: v2(a[2], a[3]) }
+    }
+    fn recti_arr(r: &Rect2i) -> [f64; 4] {
+        [r.position.x as f64, r.position.y as f64, r.size.x as f64, r.size.y as f64]
+    }
+    fn recti_of(a: &[f64]) -> Rect2i {
+        Rect2i { position: Vector2i::new(a[0] as i64, a[1] as i64), size: Vector2i::new(a[2] as i64, a[3] as i64) }
+    }
+    fn aabb_arr(r: &Aabb) -> [f64; 6] {
+        [r.position.x, r.position.y, r.position.z, r.size.x, r.size.y, r.size.z]
+    }
+    fn aabb_of(a: &[f64]) -> Aabb {
+        Aabb { position: v3(a[0], a[1], a[2]), size: v3(a[3], a[4], a[5]) }
+    }
+    fn plane_arr(p: &Plane) -> [f64; 4] {
+        [p.normal.x, p.normal.y, p.normal.z, p.d]
+    }
+    fn plane_of(a: &[f64]) -> Plane {
+        Plane { normal: v3(a[0], a[1], a[2]), d: a[3] }
+    }
+    fn quaternion_arr(q: &Quaternion) -> [f64; 4] {
+        [q.x, q.y, q.z, q.w]
+    }
+    fn quaternion_of(a: &[f64]) -> Quaternion {
+        Quaternion { x: a[0], y: a[1], z: a[2], w: a[3] }
+    }
+    fn basis_arr(b: &Basis) -> [f64; 9] {
+        [b.x.x, b.x.y, b.x.z, b.y.x, b.y.y, b.y.z, b.z.x, b.z.y, b.z.z]
+    }
+    fn basis_of(a: &[f64]) -> Basis {
+        Basis { x: v3(a[0], a[1], a[2]), y: v3(a[3], a[4], a[5]), z: v3(a[6], a[7], a[8]) }
+    }
+    fn transform2d_arr(t: &Transform2D) -> [f64; 6] {
+        [t.x.x, t.x.y, t.y.x, t.y.y, t.origin.x, t.origin.y]
+    }
+    fn transform2d_of(a: &[f64]) -> Transform2D {
+        Transform2D { x: v2(a[0], a[1]), y: v2(a[2], a[3]), origin: v2(a[4], a[5]) }
+    }
+    fn transform3d_arr(t: &Transform3D) -> [f64; 12] {
+        let b = basis_arr(&t.basis);
+        [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], t.origin.x, t.origin.y, t.origin.z]
+    }
+    fn transform3d_of(a: &[f64]) -> Transform3D {
+        Transform3D { basis: basis_of(&a[..9]), origin: v3(a[9], a[10], a[11]) }
+    }
+    fn color_arr(c: &Color) -> [f64; 4] {
+        [c.r, c.g, c.b, c.a]
+    }
+    fn color_from(a: &[f64]) -> Color {
+        Color { r: a[0], g: a[1], b: a[2], a: a[3] }
+    }
+
     fn bad_args() -> NativeError {
         NativeError::type_error("invalid constructor arguments")
     }
@@ -595,7 +744,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("[P: {}, S: {}]", s2(&self.position), s2(&self.size))
+            shape_table::rect2::SHAPE.render(&|p| Part::Text(match p[0] { "position" => s2(&self.position), _ => s2(&self.size) }))
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Rect2, f64>) -> bool {
@@ -610,10 +759,41 @@ pub mod shapes {
             hash_parts(&[self.position.x.to_bits(), self.position.y.to_bits(), self.size.x.to_bits(), self.size.y.to_bits()])
         }
         fn get_area(&self) -> f64 {
-            self.size.x * self.size.y
+            geometry::box_volume(&rect_arr(self))
         }
         fn has_point(&self, point: &Vector2) -> bool {
-            point.x >= self.position.x && point.y >= self.position.y && point.x < self.position.x + self.size.x && point.y < self.position.y + self.size.y
+            geometry::box_has_point(&rect_arr(self), &a2(point))
+        }
+        fn get_center(&self) -> Vector2 {
+            let c = geometry::box_center(&rect_arr(self));
+            v2(c[0], c[1])
+        }
+        fn abs(&self) -> Rect2 {
+            rect_of(&geometry::box_abs(&rect_arr(self)))
+        }
+        fn grow(&self, amount: f64) -> Rect2 {
+            rect_of(&geometry::box_grow(&rect_arr(self), amount))
+        }
+        fn merge(&self, b: &Rect2) -> Rect2 {
+            rect_of(&geometry::box_merge(&rect_arr(self), &rect_arr(b)))
+        }
+        fn intersects(&self, b: &Rect2) -> bool {
+            geometry::box_intersects(&rect_arr(self), &rect_arr(b))
+        }
+        fn intersection(&self, b: &Rect2) -> Rect2 {
+            rect_of(&geometry::box_intersection(&rect_arr(self), &rect_arr(b)))
+        }
+        fn encloses(&self, b: &Rect2) -> bool {
+            geometry::box_encloses(&rect_arr(self), &rect_arr(b))
+        }
+        fn expand(&self, to: &Vector2) -> Rect2 {
+            rect_of(&geometry::box_expand(&rect_arr(self), &a2(to)))
+        }
+        fn has_area(&self) -> bool {
+            geometry::box_has_area(&rect_arr(self))
+        }
+        fn is_equal_approx(&self, rect: &Rect2) -> bool {
+            geometry::is_equal_approx(&rect_arr(self), &rect_arr(rect))
         }
     }
 
@@ -661,7 +841,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("[P: ({}, {}), S: ({}, {})]", self.position.x, self.position.y, self.size.x, self.size.y)
+            shape_table::rect2i::SHAPE.render(&|p| Part::Text(match p[0] { "position" => format!("({}, {})", self.position.x, self.position.y), _ => format!("({}, {})", self.size.x, self.size.y) }))
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Rect2i, f64>) -> bool {
@@ -676,7 +856,34 @@ pub mod shapes {
             hash_parts(&[self.position.x as u64, self.position.y as u64, self.size.x as u64, self.size.y as u64])
         }
         fn get_area(&self) -> i64 {
-            self.size.x * self.size.y
+            geometry::box_volume(&recti_arr(self)) as i64
+        }
+        fn has_point(&self, point: &Vector2i) -> bool {
+            geometry::box_has_point(&recti_arr(self), &[point.x as f64, point.y as f64])
+        }
+        fn abs(&self) -> Rect2i {
+            recti_of(&geometry::box_abs(&recti_arr(self)))
+        }
+        fn grow(&self, amount: i64) -> Rect2i {
+            recti_of(&geometry::box_grow(&recti_arr(self), amount as f64))
+        }
+        fn merge(&self, b: &Rect2i) -> Rect2i {
+            recti_of(&geometry::box_merge(&recti_arr(self), &recti_arr(b)))
+        }
+        fn intersects(&self, b: &Rect2i) -> bool {
+            geometry::box_intersects(&recti_arr(self), &recti_arr(b))
+        }
+        fn intersection(&self, b: &Rect2i) -> Rect2i {
+            recti_of(&geometry::box_intersection(&recti_arr(self), &recti_arr(b)))
+        }
+        fn encloses(&self, b: &Rect2i) -> bool {
+            geometry::box_encloses(&recti_arr(self), &recti_arr(b))
+        }
+        fn expand(&self, to: &Vector2i) -> Rect2i {
+            recti_of(&geometry::box_expand(&recti_arr(self), &[to.x as f64, to.y as f64]))
+        }
+        fn has_area(&self) -> bool {
+            geometry::box_has_area(&recti_arr(self))
         }
     }
 
@@ -691,7 +898,7 @@ pub mod shapes {
 
     impl Default for Color {
         fn default() -> Self {
-            Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+            color_default()
         }
     }
 
@@ -701,54 +908,31 @@ pub mod shapes {
 
     fn named_color(name: &str) -> Option<Color> {
         let n: String = name.chars().filter(|c| !matches!(c, ' ' | '_' | '-')).collect::<String>().to_lowercase();
-        Some(match n.as_str() {
-            "red" => rgb(1.0, 0.0, 0.0),
-            "green" => rgb(0.0, 1.0, 0.0),
-            "blue" => rgb(0.0, 0.0, 1.0),
-            "white" => rgb(1.0, 1.0, 1.0),
-            "black" => rgb(0.0, 0.0, 0.0),
-            "yellow" => rgb(1.0, 1.0, 0.0),
-            "cyan" | "aqua" => rgb(0.0, 1.0, 1.0),
-            "magenta" | "fuchsia" => rgb(1.0, 0.0, 1.0),
-            "gray" => rgb(0.745098, 0.745098, 0.745098),
-            "transparent" => Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 },
-            _ => return None,
-        })
+        crate::host::shape_table::named_color(&n).map(|[r, g, b, a]| Color { r, g, b, a })
     }
 
     /// `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` (the `#` optional).
     fn html_color(s: &str) -> Option<Color> {
-        let h = s.strip_prefix('#').unwrap_or(s);
-        if !h.chars().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        let d: Vec<u32> = h.chars().map(|c| c.to_digit(16).unwrap_or(0)).collect();
-        let (r, g, b, a) = match d.len() {
-            3 => (d[0] * 17, d[1] * 17, d[2] * 17, 255),
-            4 => (d[0] * 17, d[1] * 17, d[2] * 17, d[3] * 17),
-            6 => (d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5], 255),
-            8 => (d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5], d[6] * 16 + d[7]),
-            _ => return None,
-        };
-        Some(Color { r: r as f64 / 255.0, g: g as f64 / 255.0, b: b as f64 / 255.0, a: a as f64 / 255.0 })
+        let [r, g, b, a] = lumen_common::hexcolor::parse_hex_rgba(s)?;
+        Some(Color { r: f64::from(r) / 255.0, g: f64::from(g) / 255.0, b: f64::from(b) / 255.0, a: f64::from(a) / 255.0 })
     }
 
     #[methods]
     impl Color {
         #[constant(name = "RED")]
-        const RED: Color = rgb(1.0, 0.0, 0.0);
+        const RED: Color = color_of(shape_table::RED);
         #[constant(name = "GREEN")]
-        const GREEN: Color = rgb(0.0, 1.0, 0.0);
+        const GREEN: Color = color_of(shape_table::GREEN);
         #[constant(name = "BLUE")]
-        const BLUE: Color = rgb(0.0, 0.0, 1.0);
+        const BLUE: Color = color_of(shape_table::BLUE);
         #[constant(name = "WHITE")]
-        const WHITE: Color = rgb(1.0, 1.0, 1.0);
+        const WHITE: Color = color_of(shape_table::WHITE);
         #[constant(name = "BLACK")]
-        const BLACK: Color = rgb(0.0, 0.0, 0.0);
+        const BLACK: Color = color_of(shape_table::BLACK);
         #[constant(name = "YELLOW")]
-        const YELLOW: Color = rgb(1.0, 1.0, 0.0);
+        const YELLOW: Color = color_of(shape_table::YELLOW);
         #[constant(name = "TRANSPARENT")]
-        const TRANSPARENT: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 };
+        const TRANSPARENT: Color = color_of(shape_table::TRANSPARENT);
 
         #[constructor]
         fn construct(#[varargs] args: Vec<Either<&Color, Either<f64, String>>>) -> NativeResult<Color> {
@@ -815,7 +999,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("({}, {}, {}, {})", real(self.r), real(self.g), real(self.b), real(self.a))
+            shape_table::color::SHAPE.render(&|p| Part::Real(match p[0] { "r" => self.r, "g" => self.g, "b" => self.b, _ => self.a }))
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Color, f64>) -> bool {
@@ -849,22 +1033,43 @@ pub mod shapes {
             Color { r: 1.0 - self.r, g: 1.0 - self.g, b: 1.0 - self.b, a: 1.0 - self.a }
         }
         fn to_html(&self, #[default(true)] with_alpha: bool) -> String {
-            let c = |x: f64| format!("{:02x}", (x.clamp(0.0, 1.0) * 255.0).round() as u8);
-            let mut s = c(self.r) + &c(self.g) + &c(self.b);
-            if with_alpha {
-                s += &c(self.a);
-            }
-            s
+            geometry::color_to_html(&color_arr(self), with_alpha)
         }
         fn inverted(&self) -> Color {
-            Color { r: 1.0 - self.r, g: 1.0 - self.g, b: 1.0 - self.b, a: self.a }
+            color_from(&geometry::color_inverted(&color_arr(self)))
         }
         fn lerp(&self, to: &Color, weight: f64) -> Color {
-            let l = |a: f64, b: f64| a + (b - a) * weight;
-            Color { r: l(self.r, to.r), g: l(self.g, to.g), b: l(self.b, to.b), a: l(self.a, to.a) }
+            color_from(&geometry::lerp(&color_arr(self), &color_arr(to), weight))
         }
         fn is_equal_approx(&self, to: &Color) -> bool {
-            approx(self.r, to.r) && approx(self.g, to.g) && approx(self.b, to.b) && approx(self.a, to.a)
+            geometry::is_equal_approx(&color_arr(self), &color_arr(to))
+        }
+        fn to_rgba32(&self) -> i64 {
+            geometry::color_packed(&color_arr(self), [0, 1, 2, 3]) as i64
+        }
+        fn to_argb32(&self) -> i64 {
+            geometry::color_packed(&color_arr(self), [3, 0, 1, 2]) as i64
+        }
+        fn to_abgr32(&self) -> i64 {
+            geometry::color_packed(&color_arr(self), [3, 2, 1, 0]) as i64
+        }
+        fn get_luminance(&self) -> f64 {
+            geometry::color_luminance(&color_arr(self))
+        }
+        fn lightened(&self, amount: f64) -> Color {
+            color_from(&geometry::color_lightened(&color_arr(self), amount))
+        }
+        fn darkened(&self, amount: f64) -> Color {
+            color_from(&geometry::color_darkened(&color_arr(self), amount))
+        }
+        fn blend(&self, over: &Color) -> Color {
+            color_from(&geometry::color_blend(&color_arr(self), &color_arr(over)))
+        }
+        fn srgb_to_linear(&self) -> Color {
+            color_from(&geometry::color_srgb_to_linear(&color_arr(self)))
+        }
+        fn linear_to_srgb(&self) -> Color {
+            color_from(&geometry::color_linear_to_srgb(&color_arr(self)))
         }
         fn html_is_valid(color: &str) -> bool {
             html_color(color).is_some()
@@ -933,7 +1138,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("[N: {}, D: {}]", s3(&self.normal), num(self.d))
+            shape_table::plane::SHAPE.render(&|p| match p[0] { "normal" => Part::Text(s3(&self.normal)), _ => Part::Real(self.d) })
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Plane, f64>) -> bool {
@@ -942,6 +1147,26 @@ pub mod shapes {
         #[proto(copy)]
         fn copy_(&self) -> Plane {
             *self
+        }
+        fn normalized(&self) -> Plane {
+            plane_of(&geometry::plane_normalized(&plane_arr(self)))
+        }
+        fn distance_to(&self, point: &Vector3) -> f64 {
+            geometry::plane_distance_to(&plane_arr(self), &a3(point))
+        }
+        fn is_point_over(&self, point: &Vector3) -> bool {
+            geometry::plane_is_point_over(&plane_arr(self), &a3(point))
+        }
+        fn get_center(&self) -> Vector3 {
+            let c = geometry::plane_center(&plane_arr(self));
+            v3(c[0], c[1], c[2])
+        }
+        fn project(&self, point: &Vector3) -> Vector3 {
+            let p = geometry::plane_project(&plane_arr(self), &a3(point));
+            v3(p[0], p[1], p[2])
+        }
+        fn is_equal_approx(&self, to: &Plane) -> bool {
+            geometry::is_equal_approx(&plane_arr(self), &plane_arr(to))
         }
     }
 
@@ -956,14 +1181,14 @@ pub mod shapes {
 
     impl Default for Quaternion {
         fn default() -> Self {
-            Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+            quaternion_default()
         }
     }
 
     #[methods]
     impl Quaternion {
         #[constant(name = "IDENTITY")]
-        const IDENTITY: Quaternion = Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+        const IDENTITY: Quaternion = quaternion_default();
 
         #[constructor]
         fn construct(#[varargs] args: Vec<Either<&Quaternion, f64>>) -> NativeResult<Quaternion> {
@@ -1009,7 +1234,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("({}, {}, {}, {})", num(self.x), num(self.y), num(self.z), num(self.w))
+            shape_table::quaternion::SHAPE.render(&|p| Part::Real(match p[0] { "x" => self.x, "y" => self.y, "z" => self.z, _ => self.w }))
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Quaternion, f64>) -> bool {
@@ -1020,7 +1245,39 @@ pub mod shapes {
             *self
         }
         fn length(&self) -> f64 {
-            (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt()
+            geometry::length(&quaternion_arr(self))
+        }
+        fn length_squared(&self) -> f64 {
+            geometry::length_squared(&quaternion_arr(self))
+        }
+        fn normalized(&self) -> Quaternion {
+            quaternion_of(&geometry::normalized(&quaternion_arr(self)))
+        }
+        fn is_normalized(&self) -> bool {
+            geometry::is_normalized(&quaternion_arr(self))
+        }
+        fn dot(&self, with: &Quaternion) -> f64 {
+            geometry::dot(&quaternion_arr(self), &quaternion_arr(with))
+        }
+        fn inverse(&self) -> Quaternion {
+            quaternion_of(&geometry::quaternion_inverse(&quaternion_arr(self)))
+        }
+        fn slerp(&self, to: &Quaternion, weight: f64) -> Quaternion {
+            quaternion_of(&geometry::quaternion_slerp(&quaternion_arr(self), &quaternion_arr(to), weight))
+        }
+        fn get_angle(&self) -> f64 {
+            geometry::quaternion_angle(&quaternion_arr(self))
+        }
+        fn get_axis(&self) -> Vector3 {
+            let a = geometry::quaternion_axis(&quaternion_arr(self));
+            v3(a[0], a[1], a[2])
+        }
+        fn get_euler(&self) -> Vector3 {
+            let e = geometry::basis_euler(&geometry::quaternion_basis(&quaternion_arr(self)));
+            v3(e[0], e[1], e[2])
+        }
+        fn is_equal_approx(&self, to: &Quaternion) -> bool {
+            geometry::is_equal_approx(&quaternion_arr(self), &quaternion_arr(to))
         }
     }
 
@@ -1061,7 +1318,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("[P: {}, S: {}]", s3(&self.position), s3(&self.size))
+            shape_table::aabb::SHAPE.render(&|p| Part::Text(match p[0] { "position" => s3(&self.position), _ => s3(&self.size) }))
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Aabb, f64>) -> bool {
@@ -1072,7 +1329,44 @@ pub mod shapes {
             *self
         }
         fn get_volume(&self) -> f64 {
-            self.size.x * self.size.y * self.size.z
+            geometry::box_volume(&aabb_arr(self))
+        }
+        fn has_point(&self, point: &Vector3) -> bool {
+            geometry::box_has_point(&aabb_arr(self), &a3(point))
+        }
+        fn get_center(&self) -> Vector3 {
+            let c = geometry::box_center(&aabb_arr(self));
+            v3(c[0], c[1], c[2])
+        }
+        fn abs(&self) -> Aabb {
+            aabb_of(&geometry::box_abs(&aabb_arr(self)))
+        }
+        fn grow(&self, amount: f64) -> Aabb {
+            aabb_of(&geometry::box_grow(&aabb_arr(self), amount))
+        }
+        fn merge(&self, b: &Aabb) -> Aabb {
+            aabb_of(&geometry::box_merge(&aabb_arr(self), &aabb_arr(b)))
+        }
+        fn intersects(&self, b: &Aabb) -> bool {
+            geometry::box_intersects(&aabb_arr(self), &aabb_arr(b))
+        }
+        fn intersection(&self, b: &Aabb) -> Aabb {
+            aabb_of(&geometry::box_intersection(&aabb_arr(self), &aabb_arr(b)))
+        }
+        fn encloses(&self, b: &Aabb) -> bool {
+            geometry::box_encloses(&aabb_arr(self), &aabb_arr(b))
+        }
+        fn expand(&self, to: &Vector3) -> Aabb {
+            aabb_of(&geometry::box_expand(&aabb_arr(self), &a3(to)))
+        }
+        fn has_volume(&self) -> bool {
+            geometry::box_has_area(&aabb_arr(self))
+        }
+        fn get_longest_axis_size(&self) -> f64 {
+            geometry::box_longest_axis_size(&aabb_arr(self))
+        }
+        fn is_equal_approx(&self, to: &Aabb) -> bool {
+            geometry::is_equal_approx(&aabb_arr(self), &aabb_arr(to))
         }
     }
 
@@ -1086,20 +1380,20 @@ pub mod shapes {
 
     impl Default for Basis {
         fn default() -> Self {
-            Basis { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0) }
+            basis_default()
         }
     }
 
     impl Basis {
         fn text(&self) -> String {
-            format!("[X: {}, Y: {}, Z: {}]", s3(&self.x), s3(&self.y), s3(&self.z))
+            shape_table::basis::SHAPE.render(&|p| Part::Text(match p[0] { "x" => s3(&self.x), "y" => s3(&self.y), _ => s3(&self.z) }))
         }
     }
 
     #[methods]
     impl Basis {
         #[constant(name = "IDENTITY")]
-        const IDENTITY: Basis = Basis { x: Vector3::new(1.0, 0.0, 0.0), y: Vector3::new(0.0, 1.0, 0.0), z: Vector3::new(0.0, 0.0, 1.0) };
+        const IDENTITY: Basis = basis_default();
 
         #[constructor]
         fn construct(#[varargs] args: Vec<Either<&Basis, &Vector3>>) -> NativeResult<Basis> {
@@ -1147,6 +1441,32 @@ pub mod shapes {
         fn copy_(&self) -> Basis {
             *self
         }
+        fn determinant(&self) -> f64 {
+            geometry::basis_determinant(&basis_arr(self))
+        }
+        fn transposed(&self) -> Basis {
+            basis_of(&geometry::basis_transposed(&basis_arr(self)))
+        }
+        fn inverse(&self) -> Basis {
+            basis_of(&geometry::basis_inverse(&basis_arr(self)))
+        }
+        fn scaled(&self, scale: &Vector3) -> Basis {
+            basis_of(&geometry::basis_scaled(&basis_arr(self), &a3(scale)))
+        }
+        fn get_scale(&self) -> Vector3 {
+            let s = geometry::basis_scale(&basis_arr(self));
+            v3(s[0], s[1], s[2])
+        }
+        fn rotated(&self, axis: &Vector3, angle: f64) -> Basis {
+            basis_of(&geometry::basis_rotated(&basis_arr(self), &a3(axis), angle))
+        }
+        fn get_euler(&self) -> Vector3 {
+            let e = geometry::basis_euler(&basis_arr(self));
+            v3(e[0], e[1], e[2])
+        }
+        fn is_equal_approx(&self, to: &Basis) -> bool {
+            geometry::is_equal_approx(&basis_arr(self), &basis_arr(to))
+        }
         /// Euler angles in YXZ order (Godot's default).
         fn from_euler(euler: &Vector3) -> Basis {
             let (sx, cx) = euler.x.sin_cos();
@@ -1172,14 +1492,14 @@ pub mod shapes {
 
     impl Default for Transform2D {
         fn default() -> Self {
-            Transform2D { x: v2(1.0, 0.0), y: v2(0.0, 1.0), origin: v2(0.0, 0.0) }
+            transform2d_default()
         }
     }
 
     #[methods]
     impl Transform2D {
         #[constant(name = "IDENTITY")]
-        const IDENTITY: Transform2D = Transform2D { x: Vector2::new(1.0, 0.0), y: Vector2::new(0.0, 1.0), origin: Vector2::new(0.0, 0.0) };
+        const IDENTITY: Transform2D = transform2d_default();
 
         #[constructor]
         fn construct(#[varargs] args: Vec<Either<&Transform2D, &Vector2>>) -> NativeResult<Transform2D> {
@@ -1217,7 +1537,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("[X: {}, Y: {}, O: {}]", s2(&self.x), s2(&self.y), s2(&self.origin))
+            shape_table::transform2d::SHAPE.render(&|p| Part::Text(match p[0] { "x" => s2(&self.x), "y" => s2(&self.y), _ => s2(&self.origin) }))
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Transform2D, f64>) -> bool {
@@ -1226,6 +1546,43 @@ pub mod shapes {
         #[proto(copy)]
         fn copy_(&self) -> Transform2D {
             *self
+        }
+        fn get_rotation(&self) -> f64 {
+            geometry::transform2d_rotation(&transform2d_arr(self))
+        }
+        fn get_scale(&self) -> Vector2 {
+            let s = geometry::transform2d_scale(&transform2d_arr(self));
+            v2(s[0], s[1])
+        }
+        fn basis_xform(&self, v: &Vector2) -> Vector2 {
+            let r = geometry::transform2d_basis_xform(&transform2d_arr(self), &a2(v));
+            v2(r[0], r[1])
+        }
+        fn xform(&self, v: &Vector2) -> Vector2 {
+            let r = geometry::transform2d_xform(&transform2d_arr(self), &a2(v));
+            v2(r[0], r[1])
+        }
+        fn xform_inv(&self, v: &Vector2) -> Vector2 {
+            let r = geometry::transform2d_xform_inv(&transform2d_arr(self), &a2(v));
+            v2(r[0], r[1])
+        }
+        fn translated(&self, offset: &Vector2) -> Transform2D {
+            transform2d_of(&geometry::transform2d_translated(&transform2d_arr(self), &a2(offset)))
+        }
+        fn scaled(&self, scale: &Vector2) -> Transform2D {
+            transform2d_of(&geometry::transform2d_scaled(&transform2d_arr(self), &a2(scale)))
+        }
+        fn rotated(&self, angle: f64) -> Transform2D {
+            transform2d_of(&geometry::transform2d_rotated(&transform2d_arr(self), angle))
+        }
+        fn affine_inverse(&self) -> Transform2D {
+            transform2d_of(&geometry::transform2d_affine_inverse(&transform2d_arr(self)))
+        }
+        fn inverse(&self) -> Transform2D {
+            transform2d_of(&geometry::transform2d_inverse(&transform2d_arr(self)))
+        }
+        fn is_equal_approx(&self, to: &Transform2D) -> bool {
+            geometry::is_equal_approx(&transform2d_arr(self), &transform2d_arr(to))
         }
     }
 
@@ -1239,10 +1596,7 @@ pub mod shapes {
     #[methods]
     impl Transform3D {
         #[constant(name = "IDENTITY")]
-        const IDENTITY: Transform3D = Transform3D {
-            basis: Basis { x: Vector3::new(1.0, 0.0, 0.0), y: Vector3::new(0.0, 1.0, 0.0), z: Vector3::new(0.0, 0.0, 1.0) },
-            origin: Vector3::new(0.0, 0.0, 0.0),
-        };
+        const IDENTITY: Transform3D = transform3d_default();
 
         #[constructor]
         fn construct(#[varargs] args: Vec<Either<&Transform3D, Either<&Basis, &Vector3>>>) -> NativeResult<Transform3D> {
@@ -1273,7 +1627,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("[X: {}, Y: {}, Z: {}, O: {}]", s3(&self.basis.x), s3(&self.basis.y), s3(&self.basis.z), s3(&self.origin))
+            shape_table::transform3d::SHAPE.render(&|p| Part::Text(match (p[0], p.get(1).copied()) { ("basis", Some("x")) => s3(&self.basis.x), ("basis", Some("y")) => s3(&self.basis.y), ("basis", _) => s3(&self.basis.z), _ => s3(&self.origin) }))
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Transform3D, f64>) -> bool {
@@ -1282,6 +1636,32 @@ pub mod shapes {
         #[proto(copy)]
         fn copy_(&self) -> Transform3D {
             *self
+        }
+        fn xform(&self, v: &Vector3) -> Vector3 {
+            let r = geometry::transform3d_xform(&transform3d_arr(self), &a3(v));
+            v3(r[0], r[1], r[2])
+        }
+        fn xform_inv(&self, v: &Vector3) -> Vector3 {
+            let r = geometry::transform3d_xform_inv(&transform3d_arr(self), &a3(v));
+            v3(r[0], r[1], r[2])
+        }
+        fn translated(&self, offset: &Vector3) -> Transform3D {
+            transform3d_of(&geometry::transform3d_translated(&transform3d_arr(self), &a3(offset)))
+        }
+        fn scaled(&self, scale: &Vector3) -> Transform3D {
+            transform3d_of(&geometry::transform3d_scaled(&transform3d_arr(self), &a3(scale)))
+        }
+        fn rotated(&self, axis: &Vector3, angle: f64) -> Transform3D {
+            transform3d_of(&geometry::transform3d_rotated(&transform3d_arr(self), &a3(axis), angle))
+        }
+        fn inverse(&self) -> Transform3D {
+            transform3d_of(&geometry::transform3d_inverse(&transform3d_arr(self)))
+        }
+        fn affine_inverse(&self) -> Transform3D {
+            transform3d_of(&geometry::transform3d_affine_inverse(&transform3d_arr(self)))
+        }
+        fn is_equal_approx(&self, to: &Transform3D) -> bool {
+            geometry::is_equal_approx(&transform3d_arr(self), &transform3d_arr(to))
         }
     }
 
@@ -1296,19 +1676,14 @@ pub mod shapes {
 
     impl Default for Projection {
         fn default() -> Self {
-            Projection::IDENTITY
+            projection_default()
         }
     }
 
     #[methods]
     impl Projection {
         #[constant(name = "IDENTITY")]
-        const IDENTITY: Projection = Projection {
-            x: Vector4::new(1.0, 0.0, 0.0, 0.0),
-            y: Vector4::new(0.0, 1.0, 0.0, 0.0),
-            z: Vector4::new(0.0, 0.0, 1.0, 0.0),
-            w: Vector4::new(0.0, 0.0, 0.0, 1.0),
-        };
+        const IDENTITY: Projection = projection_default();
         #[constant(name = "ZERO")]
         const ZERO: Projection = Projection {
             x: Vector4::new(0.0, 0.0, 0.0, 0.0),
@@ -1361,7 +1736,7 @@ pub mod shapes {
         }
         #[proto(str)]
         fn to_str(&self) -> String {
-            format!("[X: {}, Y: {}, Z: {}, W: {}]", s4(&self.x), s4(&self.y), s4(&self.z), s4(&self.w))
+            shape_table::projection::SHAPE.render(&|p| Part::Text(match p[0] { "x" => s4(&self.x), "y" => s4(&self.y), "z" => s4(&self.z), _ => s4(&self.w) }))
         }
         #[proto(eq)]
         fn eq_(&self, o: Either<&Projection, f64>) -> bool {

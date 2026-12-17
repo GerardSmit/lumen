@@ -234,30 +234,7 @@ impl Interp {
                 _ => return None,
             }
         }
-        seqs.push(bases.to_vec());
-        let mut result = vec![ty.clone()];
-        loop {
-            seqs.retain(|s| !s.is_empty());
-            if seqs.is_empty() {
-                return Some(result);
-            }
-            let mut cand: Option<Obj> = None;
-            for s in &seqs {
-                let c = &s[0];
-                let in_tail = seqs.iter().any(|t| t[1..].iter().any(|x| Obj::ptr_eq(x, c)));
-                if !in_tail {
-                    cand = Some(c.clone());
-                    break;
-                }
-            }
-            let c = cand?;
-            for s in seqs.iter_mut() {
-                if Obj::ptr_eq(&s[0], &c) {
-                    s.remove(0);
-                }
-            }
-            result.push(c);
-        }
+        lumen_common::mro::c3(ty.clone(), bases, &seqs, Obj::ptr_eq)
     }
 
     pub fn exc_type(&self, name: &str) -> Obj {

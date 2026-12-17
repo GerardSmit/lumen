@@ -24,6 +24,8 @@ use std::rc::Rc;
 pub(super) mod calls;
 mod kernel;
 mod record;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub mod dynamic;
 pub(super) mod scalar;
 pub(super) mod stats;
 
@@ -60,6 +62,12 @@ pub struct Compiler {
     closed: bool,
     #[cfg(feature = "aot-lowering")]
     managed: Option<bool>,
+    /// Numeric C wrappers requested for a dynamic program, with their arity.
+    #[cfg(feature = "aot-dynamic-lowering")]
+    dynamic_exports: Vec<(String, usize)>,
+    /// The optional runtime features the lowered dynamic program calls into.
+    #[cfg(feature = "aot-dynamic-lowering")]
+    runtime_features: std::collections::BTreeSet<&'static str>,
     #[cfg(feature = "aot-suspension")]
     suspension: Option<u32>,
     #[cfg(feature = "aot-suspension")]
@@ -241,6 +249,10 @@ impl Compiler {
             closed: false,
             #[cfg(feature = "aot-lowering")]
             managed: None,
+            #[cfg(feature = "aot-dynamic-lowering")]
+            dynamic_exports: vec![],
+            #[cfg(feature = "aot-dynamic-lowering")]
+            runtime_features: Default::default(),
             #[cfg(feature = "aot-suspension")]
             suspension: None,
             #[cfg(feature = "aot-suspension")]

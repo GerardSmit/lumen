@@ -13,40 +13,7 @@ pub use crate::repr::ascii_escape;
 
 pub use lumen_common::fmtspec::Spec;
 
-fn pad(s: &str, width: usize, fill: u32, align: char) -> String {
-    let n = lumen_common::smuggle::count_code_points(s);
-    if n >= width {
-        return s.to_string();
-    }
-    let total = width - n;
-    let (l, r) = match align {
-        '<' => (0, total),
-        '>' => (total, 0),
-        '^' => (total / 2, total - total / 2),
-        _ => (total, 0),
-    };
-    let mut out = String::with_capacity(s.len() + total);
-    for _ in 0..l {
-        lumen_common::smuggle::push_code_point(&mut out, fill);
-    }
-    out.push_str(s);
-    for _ in 0..r {
-        lumen_common::smuggle::push_code_point(&mut out, fill);
-    }
-    out
-}
-
-fn group_digits(digits: &str, sep: char, size: usize) -> String {
-    let chars: Vec<char> = digits.chars().collect();
-    let mut out = String::new();
-    for (i, c) in chars.iter().enumerate() {
-        if i > 0 && (chars.len() - i) % size == 0 {
-            out.push(sep);
-        }
-        out.push(*c);
-    }
-    out
-}
+use lumen_common::fmtspec::{group_digits, pad};
 
 impl Interp {
     pub fn parse_spec(&mut self, spec: &str, tname: &str) -> R<Spec> {
@@ -282,53 +249,7 @@ impl Interp {
         digits: &str,
         default_align: char,
     ) -> String {
-        let width = sp.width.unwrap_or(0);
-        let fill = sp.fill.unwrap_or(if sp.zero { '0' } else { ' ' } as u32);
-        let align = sp
-            .align
-            .unwrap_or(if sp.zero { '=' } else { default_align });
-        let body_len = sign.chars().count() + prefix.chars().count() + digits.chars().count();
-        if align == '=' {
-            let mut d = digits.to_string();
-            if body_len < width {
-                let need = width - body_len;
-                if fill == '0' as u32 && sp.grouping.is_some() {
-                    let sep = sp.grouping.unwrap_or(',');
-                    let size = if matches!(sp.ty, Some('b' | 'o' | 'x' | 'X')) {
-                        4
-                    } else {
-                        3
-                    };
-                    let hex = size == 4;
-                    let split = digits
-                        .find(|c: char| {
-                            !((hex && c.is_ascii_alphanumeric()) || c.is_ascii_digit() || c == sep)
-                        })
-                        .unwrap_or(digits.len());
-                    let (int_part, rest) = digits.split_at(split);
-                    let mut plain: String = int_part.chars().filter(|c| *c != sep).collect();
-                    let total = width - sign.chars().count() - prefix.chars().count();
-                    let mut g = group_digits(&plain, sep, size);
-                    while g.chars().count() + rest.chars().count() < total {
-                        plain.insert(0, '0');
-                        g = group_digits(&plain, sep, size);
-                    }
-                    d = format!("{}{}", g, rest);
-                    return format!("{}{}{}", sign, prefix, d);
-                }
-                let mut out = String::new();
-                out.push_str(sign);
-                out.push_str(prefix);
-                for _ in 0..need {
-                    lumen_common::smuggle::push_code_point(&mut out, fill);
-                }
-                out.push_str(&d);
-                return out;
-            }
-            return format!("{}{}{}", sign, prefix, d);
-        }
-        let s = format!("{}{}{}", sign, prefix, digits);
-        pad(&s, width, fill, align)
+        lumen_common::fmtspec::layout_number(sp, sign, prefix, digits, default_align)
     }
 
     fn format_int(&mut self, n: &BigInt, spec: &str) -> R<String> {

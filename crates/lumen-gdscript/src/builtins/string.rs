@@ -71,48 +71,11 @@ pub fn to_float(s: &str) -> f64 {
 }
 
 fn is_valid_int(s: &str) -> bool {
-    let t = s.strip_prefix(['-', '+']).unwrap_or(s);
-    !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
+    lumen_common::textops::is_integer(s)
 }
 
 fn is_valid_float(s: &str) -> bool {
-    let t = s.strip_prefix(['-', '+']).unwrap_or(s);
-    !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == 'e' || c == 'E' || c == '-' || c == '+') && t.parse::<f64>().is_ok()
-}
-
-fn split_words(s: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let cs: Vec<char> = s.chars().collect();
-    for (i, &c) in cs.iter().enumerate() {
-        if c == '_' || c == ' ' || c == '-' {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        let boundary = i > 0
-            && ((c.is_uppercase() && (cs[i - 1].is_lowercase() || cs[i - 1].is_ascii_digit()))
-                || (c.is_uppercase() && i + 1 < cs.len() && cs[i + 1].is_lowercase() && cs[i - 1].is_uppercase())
-                || (c.is_ascii_digit() && cs[i - 1].is_alphabetic())
-                || (c.is_alphabetic() && cs[i - 1].is_ascii_digit()));
-        if boundary && !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words
-}
-
-fn capitalize_word(w: &str) -> String {
-    let mut cs = w.chars();
-    match cs.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + &cs.as_str().to_lowercase(),
-        None => String::new(),
-    }
+    lumen_common::textops::is_real(s)
 }
 
 pub fn c_unescape(s: &str) -> String {
@@ -209,20 +172,6 @@ fn find_from(s: &str, what: &str, from: i64) -> i64 {
     }
 }
 
-/// Godot's wildcard match (`*` and `?`).
-fn wildcard(pat: &[char], s: &[char], case: bool) -> bool {
-    match (pat.first(), s.first()) {
-        (None, None) => true,
-        (Some('*'), _) => wildcard(&pat[1..], s, case) || (!s.is_empty() && wildcard(pat, &s[1..], case)),
-        (Some('?'), Some(_)) => wildcard(&pat[1..], &s[1..], case),
-        (Some(p), Some(c)) => {
-            let eq = if case { p == c } else { p.to_lowercase().eq(c.to_lowercase()) };
-            eq && wildcard(&pat[1..], &s[1..], case)
-        }
-        _ => false,
-    }
-}
-
 #[lumen_bind::module(name = "String")]
 pub mod string_methods {
     use super::*;
@@ -300,15 +249,11 @@ pub mod string_methods {
     }
     #[op]
     pub fn left(s: &str, length: i64) -> String {
-        let cs = chars(s);
-        let n = if length < 0 { (cs.len() as i64 + length).max(0) } else { length } as usize;
-        sub(&cs, 0, n)
+        lumen_common::textops::left(s, length)
     }
     #[op]
     pub fn right(s: &str, length: i64) -> String {
-        let cs = chars(s);
-        let n = if length < 0 { (cs.len() as i64 + length).max(0) } else { length.min(cs.len() as i64) } as usize;
-        sub(&cs, cs.len() - n, n)
+        lumen_common::textops::right(s, length)
     }
     #[op]
     pub fn split(s: &str, #[default("")] delimiter: &str, #[default(true)] allow_empty: bool, #[default(0)] maxsplit: i64) -> Value {
@@ -360,7 +305,7 @@ pub mod string_methods {
     }
     #[op]
     pub fn strip_escapes(s: &str) -> String {
-        s.chars().filter(|c| (*c as u32) >= 32).collect()
+        lumen_common::textops::strip_controls(s)
     }
     #[op]
     pub fn lstrip(s: &str, chars: &str) -> String {
@@ -380,20 +325,19 @@ pub mod string_methods {
     }
     #[op]
     pub fn capitalize(s: &str) -> String {
-        split_words(s).iter().map(|w| capitalize_word(w)).collect::<Vec<_>>().join(" ")
+        lumen_common::textops::capitalize(s)
     }
     #[op]
     pub fn to_snake_case(s: &str) -> String {
-        split_words(s).iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join("_")
+        lumen_common::textops::snake_case(s)
     }
     #[op]
     pub fn to_camel_case(s: &str) -> String {
-        let ws = split_words(s);
-        ws.iter().enumerate().map(|(i, w)| if i == 0 { w.to_lowercase() } else { capitalize_word(w) }).collect()
+        lumen_common::textops::camel_case(s)
     }
     #[op]
     pub fn to_pascal_case(s: &str) -> String {
-        split_words(s).iter().map(|w| capitalize_word(w)).collect()
+        lumen_common::textops::pascal_case(s)
     }
     #[op]
     pub fn replace(s: &str, what: &str, forwhat: &str) -> String {
@@ -429,15 +373,11 @@ pub mod string_methods {
     }
     #[op]
     pub fn insert(s: &str, position: i64, what: &str) -> String {
-        let b = byte_at(s, position.max(0) as usize);
-        format!("{}{}{}", &s[..b], what, &s[b..])
+        lumen_common::textops::insert(s, position, what)
     }
     #[op]
     pub fn erase(s: &str, position: i64, #[default(1)] chars: i64) -> String {
-        let cs = super::chars(s);
-        let p = (position.max(0) as usize).min(cs.len());
-        let e = (p + chars.max(0) as usize).min(cs.len());
-        cs[..p].iter().chain(cs[e..].iter()).collect()
+        lumen_common::textops::erase(s, position, chars)
     }
     #[op]
     pub fn to_int(s: &str) -> i64 {
@@ -457,49 +397,19 @@ pub mod string_methods {
     }
     #[op]
     pub fn is_valid_identifier(s: &str) -> bool {
-        let mut cs = s.chars();
-        matches!(cs.next(), Some(c) if c == '_' || c.is_alphabetic()) && cs.all(|c| c == '_' || c.is_alphanumeric())
+        lumen_common::textops::is_identifier(s)
     }
     #[op]
     pub fn is_valid_hex_number(s: &str, #[default(false)] with_prefix: bool) -> bool {
-        let t = s.strip_prefix('-').unwrap_or(s);
-        let t = if with_prefix {
-            match t.strip_prefix("0x") {
-                Some(x) => x,
-                None => return false,
-            }
-        } else {
-            t
-        };
-        !t.is_empty() && t.chars().all(|c| c.is_ascii_hexdigit())
+        lumen_common::textops::is_hex_number(s, with_prefix)
     }
     #[op]
     pub fn hex_to_int(s: &str) -> i64 {
-        let (neg, t) = match s.strip_prefix('-') {
-            Some(x) => (true, x),
-            None => (false, s),
-        };
-        let t = t.strip_prefix("0x").unwrap_or(t);
-        let v = i64::from_str_radix(t, 16).unwrap_or(0);
-        if neg {
-            -v
-        } else {
-            v
-        }
+        lumen_common::textops::hex_value(s)
     }
     #[op]
     pub fn bin_to_int(s: &str) -> i64 {
-        let (neg, t) = match s.strip_prefix('-') {
-            Some(x) => (true, x),
-            None => (false, s),
-        };
-        let t = t.strip_prefix("0b").unwrap_or(t);
-        let v = i64::from_str_radix(t, 2).unwrap_or(0);
-        if neg {
-            -v
-        } else {
-            v
-        }
+        lumen_common::textops::binary_value(s)
     }
     #[op]
     pub fn trim_prefix(s: &str, prefix: &str) -> String {
@@ -511,56 +421,19 @@ pub mod string_methods {
     }
     #[op]
     pub fn pad_zeros(s: &str, digits: i64) -> String {
-        let (sign, t) = match s.strip_prefix('-') {
-            Some(x) => ("-", x),
-            None => ("", s),
-        };
-        let int_len = t.find('.').unwrap_or(t.len());
-        let pad = (digits.max(0) as usize).saturating_sub(int_len);
-        format!("{sign}{}{t}", "0".repeat(pad))
+        lumen_common::textops::pad_zeros(s, digits)
     }
     #[op]
     pub fn pad_decimals(s: &str, digits: i64) -> String {
-        let digits = digits.max(0) as usize;
-        match s.find('.') {
-            Some(i) => {
-                let dec = &s[i + 1..];
-                if dec.len() >= digits {
-                    if digits == 0 {
-                        s[..i].to_string()
-                    } else {
-                        s[..i + 1 + digits].to_string()
-                    }
-                } else {
-                    format!("{s}{}", "0".repeat(digits - dec.len()))
-                }
-            }
-            None => {
-                if digits == 0 {
-                    s.to_string()
-                } else {
-                    format!("{s}.{}", "0".repeat(digits))
-                }
-            }
-        }
+        lumen_common::textops::pad_decimals(s, digits)
     }
     #[op]
     pub fn lpad(s: &str, min_length: i64, #[default(" ")] character: &str) -> String {
-        let n = s.chars().count();
-        let want = min_length.max(0) as usize;
-        if n >= want {
-            return s.to_string();
-        }
-        format!("{}{s}", character.repeat(want - n))
+        lumen_common::textops::pad_start(s, min_length, character)
     }
     #[op]
     pub fn rpad(s: &str, min_length: i64, #[default(" ")] character: &str) -> String {
-        let n = s.chars().count();
-        let want = min_length.max(0) as usize;
-        if n >= want {
-            return s.to_string();
-        }
-        format!("{s}{}", character.repeat(want - n))
+        lumen_common::textops::pad_end(s, min_length, character)
     }
     #[op]
     pub fn c_escape(s: &str) -> String {
@@ -576,119 +449,75 @@ pub mod string_methods {
     }
     #[op]
     pub fn quote(s: &str, #[default("\"")] quotechar: &str) -> String {
-        format!("{quotechar}{s}{quotechar}")
+        lumen_common::textops::quote(s, quotechar)
     }
     #[op]
     pub fn unquote(s: &str) -> String {
-        if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
-            s[1..s.len() - 1].to_string()
-        } else {
-            s.to_string()
-        }
+        lumen_common::textops::unquote(s)
     }
     #[op]
     pub fn unicode_at(s: &str, at: i64) -> R<i64> {
-        s.chars().nth(at.max(0) as usize).map(|c| c as i64).ok_or_else(|| err(format!("Index p_idx = {at} is out of bounds.")))
+        lumen_common::textops::code_point_at(s, at).ok_or_else(|| err(format!("Index p_idx = {at} is out of bounds.")))
     }
     #[op]
     pub fn hash(s: &str) -> i64 {
-        let mut h: u32 = 5381;
-        for c in s.chars() {
-            h = h.wrapping_mul(33).wrapping_add(c as u32);
-        }
-        h as i64
+        lumen_common::textops::hash(s)
     }
     #[op]
     pub fn get_slice(s: &str, delimiter: &str, slice: i64) -> String {
-        if delimiter.is_empty() {
-            return s.to_string();
-        }
-        s.split(delimiter).nth(slice.max(0) as usize).unwrap_or("").to_string()
+        lumen_common::textops::slice_at(s, delimiter, slice)
     }
     #[op]
     pub fn get_slice_count(s: &str, delimiter: &str) -> i64 {
-        if delimiter.is_empty() {
-            return 0;
-        }
-        s.split(delimiter).count() as i64
+        lumen_common::textops::slice_count(s, delimiter)
     }
     #[op]
     pub fn casecmp_to(s: &str, to: &str) -> i64 {
-        match s.cmp(to) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        }
+        lumen_common::textops::compare(s, to)
     }
     #[op]
     pub fn nocasecmp_to(s: &str, to: &str) -> i64 {
-        casecmp_to(&s.to_lowercase(), &to.to_lowercase())
+        lumen_common::textops::compare_ignoring_case(s, to)
     }
     #[op]
     pub fn naturalnocasecmp_to(s: &str, to: &str) -> i64 {
-        casecmp_to(&s.to_lowercase(), &to.to_lowercase())
+        lumen_common::textops::compare_ignoring_case(s, to)
     }
     #[op]
     pub fn is_subsequence_of(s: &str, text: &str) -> bool {
-        let mut it = text.chars();
-        s.chars().all(|c| it.any(|d| d == c))
+        lumen_common::textops::is_subsequence(s, text)
     }
     #[op(name = "match")]
     pub fn match_(s: &str, expr: &str) -> bool {
-        wildcard(&super::chars(expr), &super::chars(s), true)
+        lumen_common::textops::wildcard_match(expr, s, true)
     }
     #[op]
     pub fn matchn(s: &str, expr: &str) -> bool {
-        wildcard(&super::chars(expr), &super::chars(s), false)
+        lumen_common::textops::wildcard_match(expr, s, false)
     }
     #[op]
     pub fn get_extension(s: &str) -> String {
-        let f = s.rsplit('/').next().unwrap_or(s);
-        match f.rfind('.') {
-            Some(i) => f[i + 1..].to_string(),
-            None => String::new(),
-        }
+        lumen_common::textops::path_extension(s)
     }
     #[op]
     pub fn get_basename(s: &str) -> String {
-        let slash = s.rfind('/').map_or(0, |i| i + 1);
-        match s[slash..].rfind('.') {
-            Some(i) => s[..slash + i].to_string(),
-            None => s.to_string(),
-        }
+        lumen_common::textops::path_stem(s)
     }
     #[op]
     pub fn get_file(s: &str) -> String {
-        s.rsplit('/').next().unwrap_or(s).to_string()
+        lumen_common::textops::path_file(s)
     }
     #[op]
     pub fn get_base_dir(s: &str) -> String {
-        match s.rfind('/') {
-            Some(i) => {
-                let d = &s[..i];
-                if d.ends_with(':') || d.ends_with(":/") {
-                    s[..=i].to_string()
-                } else {
-                    d.to_string()
-                }
-            }
-            None => String::new(),
-        }
+        lumen_common::textops::path_directory(s)
     }
     #[op]
     pub fn path_join(s: &str, file: &str) -> String {
-        if s.is_empty() {
-            return file.to_string();
-        }
-        if s.ends_with('/') || file.starts_with('/') {
-            format!("{s}{file}")
-        } else {
-            format!("{s}/{file}")
-        }
+        lumen_common::textops::path_join(s, file)
     }
     #[op]
     pub fn is_absolute_path(s: &str) -> bool {
-        s.starts_with('/') || s.contains("://") || s.chars().nth(1) == Some(':')
+        lumen_common::textops::is_absolute_path(s)
     }
     #[op]
     pub fn is_relative_path(s: &str) -> bool {
@@ -696,7 +525,7 @@ pub mod string_methods {
     }
     #[op]
     pub fn indent(s: &str, prefix: &str) -> String {
-        s.split('\n').map(|l| if l.is_empty() { l.to_string() } else { format!("{prefix}{l}") }).collect::<Vec<_>>().join("\n")
+        lumen_common::textops::indent(s, prefix)
     }
     #[op]
     pub fn dedent(s: &str) -> String {
@@ -704,19 +533,7 @@ pub mod string_methods {
     }
     #[op]
     pub fn similarity(s: &str, text: &str) -> f64 {
-        if s == text {
-            return 1.0;
-        }
-        let bigrams = |x: &str| -> Vec<(char, char)> {
-            let cs: Vec<char> = x.chars().collect();
-            cs.windows(2).map(|w| (w[0], w[1])).collect()
-        };
-        let (a, b) = (bigrams(s), bigrams(text));
-        if a.is_empty() || b.is_empty() {
-            return 0.0;
-        }
-        let inter = a.iter().filter(|x| b.contains(x)).count();
-        2.0 * inter as f64 / (a.len() + b.len()) as f64
+        lumen_common::textops::similarity(s, text)
     }
     #[op]
     pub fn format(rt: &mut GdCtx, s: &str, values: &Value, #[default("{_}")] placeholder: &str) -> String {
@@ -762,11 +579,7 @@ pub mod string_statics {
 
     #[op]
     pub fn num(number: f64, #[default(-1)] decimals: i64) -> String {
-        if decimals < 0 {
-            let s = ops::fmt_float(number);
-            return s.strip_suffix(".0").map(str::to_string).unwrap_or(s);
-        }
-        ops::fmt_decimals(number, decimals as usize)
+        lumen_common::float::text::format_trimmed(number, usize::try_from(decimals).ok())
     }
     #[op]
     pub fn num_int64(number: i64, #[default(10)] base: i64, #[default(false)] capitalize_hex: bool) -> String {
@@ -798,6 +611,6 @@ pub mod string_statics {
     }
     #[op]
     pub fn chr(code: i64) -> String {
-        char::from_u32(code as u32).map(|c| c.to_string()).unwrap_or_default()
+        lumen_common::textops::from_code_point(code)
     }
 }

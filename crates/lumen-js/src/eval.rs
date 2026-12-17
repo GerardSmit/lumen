@@ -7839,7 +7839,7 @@ pub(crate) const DEFAULT_CTOR_ARGS: &str = "%args";
 
 /// The synthesized default class constructor. Derived: `constructor(...args) { super(...args); }`;
 /// base: `constructor() {}`.
-fn default_constructor(derived: bool) -> Function {
+pub(crate) fn default_constructor(derived: bool) -> Function {
     let body = if derived {
         vec![Stmt::Expr(Expr::Call {
             callee: Box::new(Expr::Super),

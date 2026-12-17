@@ -835,6 +835,26 @@ pub(crate) fn random_graph(seed: u64) -> Function {
 }
 
 #[test]
+fn dominators_are_the_blocks_every_path_passes() {
+    for seed in 1..=300 {
+        let f = random_graph(seed);
+        let cfg = cfg::Cfg::new(&f);
+        for &a in &cfg.rpo {
+            let mut seen = vec![false; f.blocks.len()];
+            let mut work = vec![f.entry()];
+            while let Some(b) = work.pop() {
+                if b != a && !std::mem::replace(&mut seen[b.index()], true) {
+                    work.extend(f.successors(b));
+                }
+            }
+            for &b in &cfg.rpo {
+                assert_eq!(cfg.dominates(a, b), !seen[b.index()], "seed {seed}: {a:?} {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn wasm_runs_irreducible_loops_without_a_dispatch_loop() {
     let mut funcs = Vec::new();
     for seed in 1..=300 {

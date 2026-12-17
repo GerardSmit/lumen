@@ -1,12 +1,14 @@
 //! Exponentiation: `x ** y` (exact when representable, correctly rounded otherwise) and the
 //! three-argument modular form.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use super::arith::{cmp_values, guard, invalid, zero_of};
 use super::coef::{self, big, mul_pow10, ndigits, pow10, strip_zeros, Mem, R};
 use super::transcend::{dpower, p10, roundable};
 use super::{flag, sat, Context, Decimal, Rounding, Status};
 use crate::bigint::BigInt;
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 fn str_len_i128(n: i128) -> i128 {
     n.unsigned_abs().checked_ilog10().map_or(1, |l| l as i128 + 1)

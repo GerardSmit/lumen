@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
+json = ["portable-text"]
 default = [
     "hosted", "html", "web", "audio", "import-maps", "python",
     "lua-patterns", "public-key", "regex", "webgl", "locale",
@@ -13,7 +14,7 @@ default = [
 # Basic services used by hosted language runtimes. They require std but
 # have no dependency on a URL parser, a browser or text shaping.
 hosted = [
-    "portable-text", "portable-hash", "integer-text", "dep:simdutf8",
+    "portable-text", "portable-hash", "portable-sort", "portable-library", "integer-text", "dep:simdutf8",
     "dep:libm", "dep:memchr", "dep:crc32fast",
 ]
 unicode = ["hosted"]
@@ -32,21 +33,53 @@ html = ["caches", "url", "graphics", "text-layout", "xml", "entities", "regex", 
 audio = ["hosted"]
 public-key = ["hosted"]
 lua-patterns = ["hosted"]
+# The Lua pattern matcher alone, for allocating targets without std.
+portable-patterns = ["portable-search", "alloc"]
 # Shared formatting, random generators and table helpers. Language
 # frontends can select each independently of the Python standard library.
 caches = ["hosted"]
 locale = ["hosted"]
 printf = ["hosted"]
 strftime = ["hosted"]
-mt19937 = ["hosted"]
+mt19937 = ["alloc"]
+braces = ["alloc"]
 dedent = ["hosted"]
-python = ["printf", "strftime", "mt19937", "dedent"]
+python = ["printf", "strftime", "mt19937", "dedent", "braces"]
 alloc = []
 portable-text = ["alloc"]
+# Unicode property range tables, for allocating targets without std.
+portable-unicode-props = ["alloc"]
+# Unicode normalization (NFC, NFD, NFKC, NFKD) for allocating targets without std.
+portable-unicode-norm = ["alloc"]
+# The backtracking regular-expression engine and its pattern front end without std. The
+# interrupt and heap polls of the hosted build are absent: a match is bounded by its step budget.
+portable-regex = ["portable-text", "portable-unicode-props"]
 portable-hash = []
+portable-sort = ["alloc"]
+# Neutral cores of library functions: bit fields, PCG32, UTF-8 operations, binary packing.
+portable-library = ["alloc", "portable-text"]
 # Bounded borrowed reads need no allocator. Producers opt into the writer.
 portable-image = []
 portable-numbers = []
+# Element formats and byte-order conversions of typed buffers, for targets without std.
+portable-buffer = ["portable-numbers"]
+# Arbitrary-precision integers without the host interrupt hooks.
+portable-bigint = ["alloc", "dep:libm"]
+# erf, erfc, tgamma and lgamma without std: the same bodies over the `libm` crate.
+portable-special = ["dep:libm"]
+# The decimal arithmetic core (`decimal`) without std.
+portable-decimal = ["alloc", "portable-bigint", "portable-numbers-text"]
+# Calendar arithmetic and broken-down time.
+portable-civil = ["alloc"]
+# Shortest and fixed-precision float text, integer text, rounding, printf and the
+# format-spec mini-language for allocating targets without std.
+portable-numbers-text = ["portable-numbers", "portable-text", "integer-text"]
+# zlib, raw deflate and gzip over `miniz_oxide`, without std.
+portable-deflate = ["alloc", "portable-crc32", "dep:miniz_oxide", "dep:adler2"]
+# CRC-32 over `crc32fast`, without the rest of `hosted`.
+portable-crc32 = ["dep:crc32fast"]
+# Byte and substring search over `memchr`, without the rest of `hosted`.
+portable-search = ["dep:memchr"]
 ecma-math = ["portable-numbers"]
 image-writer = ["portable-image", "alloc"]
 integer-text = ["dep:itoa"]
@@ -71,7 +104,8 @@ executable = ["hosted", "dep:object"]
 sha1 = ["hosted", "dep:digest", "dep:sha1"]
 sha2 = ["hosted", "dep:digest", "dep:sha2"]
 # `hash`: message digests, HMAC, PBKDF2, HKDF, scrypt over the RustCrypto crates.
-hash = ["sha1", "sha2", "dep:md-5", "dep:sha3", "dep:ripemd", "dep:blake2", "dep:sm3", "dep:hmac", "dep:hkdf", "dep:pbkdf2", "dep:scrypt", "dep:subtle"]
+portable-digest = ["alloc", "dep:digest", "dep:md-5", "dep:sha1", "dep:sha2", "dep:sha3", "dep:ripemd", "dep:blake2", "dep:sm3", "dep:hmac"]
+hash = ["sha1", "sha2", "portable-digest", "dep:hkdf", "dep:pbkdf2", "dep:scrypt", "dep:subtle"]
 # `deflate`: zlib / gzip / raw deflate and Adler-32 over the pure-Rust zlib-rs.
 deflate = ["hosted", "dep:libz-rs-sys"]
 brotli = ["hosted", "dep:brotli"]
@@ -114,20 +148,22 @@ serde_json = { version = "=1.0.151", default-features = false, features = ["allo
 sfv = { version = "=0.15.0", optional = true }
 # Same version as lumen-codegen's object writer; `read` brings the ELF, Mach-O and PE readers (no_std + alloc).
 object = { version = "=0.36.7", default-features = false, features = ["read"], optional = true }
-digest = { version = "0.10", optional = true }
-md-5 = { version = "0.10", optional = true }
-sha1 = { version = "0.10", optional = true }
-sha2 = { version = "0.10", optional = true }
-sha3 = { version = "0.10", optional = true }
+digest = { version = "0.10", default-features = false, features = ["core-api"], optional = true }
+md-5 = { version = "0.10", default-features = false, optional = true }
+sha1 = { version = "0.10", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+sha3 = { version = "0.10", default-features = false, optional = true }
 subtle = { version = "2.4", default-features = false, optional = true }
-ripemd = { version = "0.1", optional = true }
-blake2 = { version = "0.10", optional = true }
-sm3 = { version = "0.4", optional = true }
-hmac = { version = "0.12", optional = true }
+ripemd = { version = "0.1", default-features = false, optional = true }
+blake2 = { version = "0.10", default-features = false, optional = true }
+sm3 = { version = "0.4", default-features = false, optional = true }
+hmac = { version = "0.12", default-features = false, optional = true }
 hkdf = { version = "0.12", optional = true }
 pbkdf2 = { version = "0.12", default-features = false, optional = true }
 scrypt = { version = "0.11", default-features = false, optional = true }
 libz-rs-sys = { version = "0.6", default-features = false, features = ["std", "rust-allocator"], optional = true }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
+adler2 = { version = "2", default-features = false, optional = true }
 brotli = { version = "8", optional = true }
 # bzip2 over the pure-Rust libbz2-rs-sys backend (the crate's default), so it also builds for wasm.
 bzip2 = { version = "0.6", optional = true }

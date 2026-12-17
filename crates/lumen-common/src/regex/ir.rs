@@ -1,6 +1,7 @@
 //! The regular-expression tree a front end builds and [`super::Regex::build`] compiles.
 
 use super::charclass::{CharClass, Flavor, PreMap};
+use alloc::{boxed::Box, string::String, vec::Vec};
 
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]

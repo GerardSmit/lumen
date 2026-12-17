@@ -4,6 +4,7 @@ use super::classset::{
     builtin_class_set, class_set_to_node, property_of_strings, push_q_alternative, ClassSet,
 };
 use super::{cp_of_elem, is_regex_syntax_char, regex_ident_part, regex_ident_start};
+use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use crate::regex::{Builtin, CharClass, Flavor, Node, NEST_ERROR};
 
 pub(super) struct Parser {
@@ -88,7 +89,7 @@ impl Parser {
 
     fn enter(&mut self) -> Result<(), String> {
         self.nest += 1;
-        if self.nest > MAX_PATTERN_NEST || crate::stack::exhausted() {
+        if self.nest > MAX_PATTERN_NEST || crate::regex::limits::stack_exhausted() {
             return Err(NEST_ERROR.into());
         }
         Ok(())
@@ -506,12 +507,12 @@ impl Parser {
                                 None => return Err("unterminated \\q{...}".into()),
                                 Some('}') => {
                                     self.bump();
-                                    push_q_alternative(&mut set, std::mem::take(&mut cur));
+                                    push_q_alternative(&mut set, core::mem::take(&mut cur));
                                     break;
                                 }
                                 Some('|') => {
                                     self.bump();
-                                    push_q_alternative(&mut set, std::mem::take(&mut cur));
+                                    push_q_alternative(&mut set, core::mem::take(&mut cur));
                                 }
                                 Some('\\') => {
                                     self.bump();

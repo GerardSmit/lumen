@@ -339,7 +339,7 @@ def check(target, probe, fail_at=0, *, refusal_status=None, measure=False, trace
                     raise RuntimeError(f"unresolved platform hook {name}")
             bss = sum(s.data_size for s in elf.iter_sections() if s["sh_type"] == "SHT_NOBITS")
             pool = symbols.get_symbol_by_name("lumen_pool")[0]
-            if pool["st_value"] % target.chunk or bss > target.chunk + METADATA + 12 + 4 * len(counters):
+            if pool["st_value"] % target.chunk or bss > target.chunk + METADATA + 20 + 4 * len(counters):
                 raise RuntimeError(f"misaligned or oversized arena at {pool['st_value']:#x}, bss={bss}")
         events = []
         for name in sorted(trace):

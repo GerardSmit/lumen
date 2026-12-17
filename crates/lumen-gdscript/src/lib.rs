@@ -7,6 +7,8 @@ pub mod bind;
 pub mod builtins;
 pub mod class;
 pub mod cli;
+#[cfg(feature = "aot-dynamic")]
+pub mod dynamic;
 pub mod compile;
 pub mod format;
 pub mod host;

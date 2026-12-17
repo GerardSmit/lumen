@@ -3,6 +3,8 @@
 //! Code-point range tables for RegExp `\p{...}` property escapes. `lookup` canonicalizes a
 //! property name/value (loose matching) and returns the sorted inclusive ranges, or None.
 
+use alloc::{format, string::String};
+
 type Ranges = &'static [(u32, u32)];
 
 static T0: Ranges = &[

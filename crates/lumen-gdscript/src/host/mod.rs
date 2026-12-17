@@ -4,7 +4,8 @@
 //! Lumen host can expose them; each is a boxed object with copy-on-write in GDScript (the
 //! `copy` protocol), where Godot stores them inline in the Variant.
 
-mod math;
+pub(crate) mod math;
+pub(crate) mod shape_table;
 
 use crate::runtime::Runtime;
 

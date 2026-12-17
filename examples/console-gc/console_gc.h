@@ -13,6 +13,10 @@ void *console_alloc(size_t size, size_t alignment);
 void console_free(void *ptr, size_t size, size_t alignment);
 void console_panic(void);
 
+/* arena.c only: continue in this block once the fixed arena is full. It must
+   outlive every context. */
+void lumen_arena_extend(void *start, size_t bytes);
+
 /* With Cargo feature luau-kernel, provide the compiled movement function. */
 double lumen_move(double position, double speed);
 

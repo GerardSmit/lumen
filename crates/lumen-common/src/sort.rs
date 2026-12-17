@@ -33,7 +33,7 @@ pub fn try_sort_by<T: Default, E>(
         }
         start = end;
     }
-    let mut buf = Vec::new();
+    let mut buf = alloc::vec::Vec::new();
     let mut width = RUN;
     while width < n {
         let mut lo = 0;
@@ -45,15 +45,15 @@ pub fn try_sort_by<T: Default, E>(
                 // Elements are moved, never cloned: the left run goes to `buf` (leaving
                 // a placeholder), and `items[lo..b]` always has room for what is left of it.
                 buf.clear();
-                buf.extend(items[lo..mid].iter_mut().map(std::mem::take));
+                buf.extend(items[lo..mid].iter_mut().map(core::mem::take));
                 let (mut a, mut b, mut k) = (0usize, mid, lo);
                 let res = (|| -> Result<(), E> {
                     while a < buf.len() && b < hi {
                         if greater(&buf[a], &items[b])? {
-                            items[k] = std::mem::take(&mut items[b]);
+                            items[k] = core::mem::take(&mut items[b]);
                             b += 1;
                         } else {
-                            items[k] = std::mem::take(&mut buf[a]);
+                            items[k] = core::mem::take(&mut buf[a]);
                             a += 1;
                         }
                         k += 1;
@@ -64,7 +64,7 @@ pub fn try_sort_by<T: Default, E>(
                 // unconsumed values from the left. Restore them before
                 // propagating an error so the input remains a permutation.
                 while a < buf.len() {
-                    items[k] = std::mem::take(&mut buf[a]);
+                    items[k] = core::mem::take(&mut buf[a]);
                     a += 1;
                     k += 1;
                 }
@@ -80,6 +80,7 @@ pub fn try_sort_by<T: Default, E>(
 #[cfg(test)]
 mod tests {
     use super::try_sort_by;
+    use alloc::vec::Vec;
 
     #[test]
     fn equal_keys_stay_in_order_across_partial_runs() {

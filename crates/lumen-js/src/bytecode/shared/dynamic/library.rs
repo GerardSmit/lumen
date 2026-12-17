@@ -1,0 +1,919 @@
+//! The JavaScript library as the dynamic tier sees it: which intrinsic each global, method and
+//! property denotes.
+
+use lumen_vm::aot_abi::dynamic::{
+    self as abi, Hook, Intrinsic as I, ON_BOOL, ON_FIBER, ON_FUNCTION, ON_LIST, ON_MAP, ON_NIL, ON_NULL, ON_NUMBER, ON_OBJECT,
+    ON_BIGINT, ON_BUFFER, ON_PROMISE, ON_REGEX, ON_SET, ON_SYMBOL, ON_TEXT, ON_TYPED,
+};
+use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Global};
+
+fn native(name: &str, id: I) -> (String, Global) {
+    (name.to_string(), Global::Value(Const::Native(id)))
+}
+
+fn number(name: &str, n: f64) -> (String, Global) {
+    (name.to_string(), Global::Value(Const::Num(n)))
+}
+
+fn library(name: &str, members: Vec<(String, Global)>) -> (String, Global) {
+    (name.to_string(), Global::Library(members))
+}
+
+/// A namespace of functions that is also called, and constructed when `construct` is set.
+fn callable(name: &str, call: I, construct: Option<I>, fields: Vec<(String, Global)>) -> (String, Global) {
+    (name.to_string(), Global::Callable { call, construct, fields })
+}
+
+pub(super) fn globals() -> Vec<(String, Global)> {
+    use std::f64::consts as c;
+    let math = vec![
+        native("floor", I::Floor), native("ceil", I::Ceil), native("round", I::Round),
+        native("trunc", I::Truncate), native("sqrt", I::Sqrt), native("abs", I::Abs),
+        native("min", I::Min), native("max", I::Max), native("sin", I::Sin), native("cos", I::Cos),
+        native("tan", I::Tan), native("asin", I::Asin), native("acos", I::Acos), native("atan", I::Atan),
+        native("atan2", I::Atan2), native("exp", I::Exp), native("log", I::Log), native("log2", I::Log2),
+        native("log10", I::Log10), native("pow", I::Pow), native("hypot", I::Hypot), native("sign", I::Sign),
+        native("cbrt", I::Cbrt), native("sinh", I::Sinh), native("cosh", I::Cosh), native("tanh", I::Tanh),
+        native("random", I::RandomNext), native("fround", I::ToFloat32), native("clz32", I::BitCountLeadingZeros),
+        native("imul", I::MultiplyInt32), native("expm1", I::Expm1), native("log1p", I::Log1p),
+        native("asinh", I::Asinh), native("acosh", I::Acosh), native("atanh", I::Atanh),
+        number("PI", c::PI), number("E", c::E), number("LN2", c::LN_2), number("LN10", c::LN_10),
+        number("LOG2E", c::LOG2_E), number("LOG10E", c::LOG10_E), number("SQRT2", c::SQRT_2),
+        number("SQRT1_2", c::FRAC_1_SQRT_2),
+    ];
+    let console = vec![
+        native("log", I::Print), native("info", I::Print), native("debug", I::Print),
+        native("error", I::PrintError), native("warn", I::PrintError),
+    ];
+    let number_ns = vec![
+        native("isNaN", I::IsNan), native("isFinite", I::IsFinite), native("isInteger", I::IsInteger),
+        native("isSafeInteger", I::IsSafeInteger), native("parseFloat", I::ParseNumber),
+        native("parseInt", I::ParseInteger),
+        number("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0), number("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
+        number("EPSILON", f64::EPSILON), number("MAX_VALUE", f64::MAX), number("MIN_VALUE", 5e-324),
+        number("POSITIVE_INFINITY", f64::INFINITY), number("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+        number("NaN", f64::NAN),
+    ];
+    let object_ns = vec![
+        native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
+        native("assign", I::ObjectAssign), native("create", I::ObjectCreate), native("freeze", I::Freeze),
+        native("isFrozen", I::IsFrozen), native("getPrototypeOf", I::GetMetatable),
+        native("setPrototypeOf", I::SetMetatable), native("hasOwn", I::HasOwn),
+        native("getOwnPropertyNames", I::ObjectKeys), native("getOwnPropertySymbols", I::SymbolKeys),
+        native("getOwnPropertyDescriptor", I::Unavailable), native("getOwnPropertyDescriptors", I::Unavailable),
+        native("defineProperties", I::Unavailable), native("seal", I::Unavailable),
+        native("isSealed", I::Unavailable), native("preventExtensions", I::Unavailable),
+        native("isExtensible", I::Unavailable), native("groupBy", I::Unavailable),
+    ];
+    let reflect = vec![
+        native("ownKeys", I::ObjectKeys), native("has", I::HasAttribute), native("get", I::GetAttribute),
+        native("set", I::SetAttribute), native("getPrototypeOf", I::GetMetatable),
+        native("setPrototypeOf", I::SetMetatable), native("apply", I::ApplyWithReceiver),
+        native("construct", I::ConstructList), native("deleteProperty", I::DeleteAttribute),
+        native("defineProperty", I::Unavailable), native("getOwnPropertyDescriptor", I::Unavailable),
+        native("isExtensible", I::Unavailable), native("preventExtensions", I::Unavailable),
+    ];
+    let array_ns = vec![native("from", I::ListFrom), native("isArray", I::IsList), native("of", I::ListOf)];
+    let promise_ns = vec![
+        native("resolve", I::PromiseResolve), native("reject", I::PromiseReject), native("all", I::PromiseAll),
+        native("withResolvers", I::Unavailable), native("race", I::PromiseRace), native("allSettled", I::PromiseAllSettled), native("any", I::PromiseAny),
+    ];
+    let mut out = vec![
+        library("console", console),
+        library("Reflect", reflect),
+        native("Proxy", I::Unavailable), native("%eval", I::Unavailable), native("%import", I::Unavailable), native("structuredClone", I::Unavailable),
+        native("encodeURIComponent", I::UriEncode), native("decodeURIComponent", I::UriDecode),
+        native("encodeURI", I::Unavailable), native("decodeURI", I::Unavailable),
+        library("__host", vec![native("clock", I::ClockWall), native("parts", I::DateParts), native("globals", I::Globals),
+            native("defineAccessor", I::DefineAccessor), native("flags", I::ObjectFlags), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
+            native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::SetAttribute),
+            native("rhas", I::HasAttribute), native("rapply", I::ApplyWithReceiver), native("rconstruct", I::ConstructList), native("rdelete", I::DeleteAttribute), native("timer", I::PromiseTimer), native("uriEncode", I::UriEncode), native("uriDecode", I::UriDecode), native("bufNew", I::BufferNew),
+            native("bufFromText", I::BufferFromText), native("bufToText", I::BufferToText), native("bufLength", I::BufferLength),
+            native("readU8", I::BufferReadU8), native("writeU8", I::BufferWriteU8), native("readF32", I::BufferReadF32),
+            native("readF64", I::BufferReadF64), native("writeF32", I::BufferWriteF32), native("writeF64", I::BufferWriteF64),
+            native("typedNew", I::TypedNew), native("typedFrom", I::TypedFrom), native("typedBuffer", I::TypedBuffer),
+            native("typedOffset", I::TypedByteOffset), native("typedByteLength", I::TypedByteLength), native("typedGet", I::TypedGet),
+            native("typedPut", I::TypedPut), native("typedCompare", I::TypedCompare), native("bufResize", I::BufferResize),
+            native("bufTransfer", I::BufferTransfer), native("bufEncode", I::BufferEncode), native("bufDecode", I::BufferDecode)]),
+        library("Math", math),
+        callable("Number", I::ToNumber, None, number_ns),
+        callable("String", I::ToText, None, vec![
+            native("fromCharCode", I::TextFromUnits), native("fromCodePoint", I::TextFromCodePoints),
+            native("raw", I::Unavailable),
+        ]),
+        callable("Boolean", I::ToBool, None, vec![]),
+        library("Function", vec![]),
+        callable("Object", I::ObjectCreate, Some(I::ObjectCreate), object_ns),
+        callable("Array", I::ListConstruct, Some(I::ListConstruct), array_ns),
+        callable("Promise", I::PromiseNew, Some(I::PromiseNew), promise_ns),
+        callable("Symbol", I::UniqueKey, None, [native("%symbol", I::ToSymbol)].into_iter().chain(["iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "match", "matchAll", "replace", "search", "split"]
+            .iter()
+            .map(|n| (n.to_string(), Global::Value(Const::Text(format!("Symbol.{n}").into_bytes()))))
+            .collect::<Vec<_>>()).collect()),
+        callable("Map", I::MapFrom, Some(I::MapFrom), vec![]),
+        callable("Set", I::SetFrom, Some(I::SetFrom), vec![]),
+        callable("BigInt", I::ToBig, None, vec![native("asIntN", I::BigAsIntN), native("asUintN", I::BigAsUintN)]),
+        native("parseInt", I::ParseInteger), native("parseFloat", I::ParseNumber),
+        native("isNaN", I::IsNan), native("isFinite", I::IsFinite),
+        ("NaN".to_string(), Global::Value(Const::Num(f64::NAN))),
+        ("Infinity".to_string(), Global::Value(Const::Num(f64::INFINITY))),
+        ("undefined".to_string(), Global::Value(Const::Nil)),
+        ("Error".to_string(), Global::ErrorClass { base: None }),
+        library("JSON", vec![native("parse", I::JsonParse), native("stringify", I::JsonStringify)]),
+        native("RegExp", I::RegexCompile),
+    ];
+    for name in ["TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"] {
+        out.push((name.to_string(), Global::ErrorClass { base: Some("Error".to_string()) }));
+    }
+    out
+}
+
+pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
+    vec![
+        (ON_TEXT, "charAt", I::TextCharAt), (ON_TEXT, "at", I::TextAt), (ON_TEXT, "charCodeAt", I::TextUnitAt),
+        (ON_TEXT, "codePointAt", I::TextCodePointAt), (ON_TEXT, "indexOf", I::TextFind),
+        (ON_TEXT, "lastIndexOf", I::TextFindLast), (ON_TEXT, "includes", I::TextContains),
+        (ON_TEXT, "startsWith", I::TextStartsWith), (ON_TEXT, "endsWith", I::TextEndsWith),
+        (ON_TEXT, "split", I::PatternSplit), (ON_TEXT, "trim", I::TextTrim), (ON_TEXT, "trimStart", I::TextTrimStart),
+        (ON_TEXT, "trimEnd", I::TextTrimEnd), (ON_TEXT, "toUpperCase", I::TextUpper),
+        (ON_TEXT, "toLowerCase", I::TextLower), (ON_TEXT, "repeat", I::TextRepeat),
+        (ON_TEXT, "padStart", I::TextPadStart), (ON_TEXT, "padEnd", I::TextPadEnd), (ON_TEXT, "slice", I::TextSlice),
+        (ON_TEXT, "substring", I::TextBetween), (ON_TEXT, "substr", I::TextSubstring),
+        (ON_TEXT, "normalize", I::TextNormalizeForm), (ON_TEXT, "isWellFormed", I::TextIsWellFormed), (ON_TEXT, "toWellFormed", I::TextToWellFormed), (ON_TEXT, "toLocaleString", I::ToText), (ON_TEXT, "replace", I::PatternReplace),
+        (ON_TEXT, "replaceAll", I::PatternReplaceAll), (ON_TEXT, "match", I::PatternMatch),
+        (ON_TEXT, "matchAll", I::PatternMatchAll), (ON_TEXT, "search", I::PatternSearch),
+        (ON_TEXT, "localeCompare", I::TextCompare), (ON_TEXT, "toString", I::ToText),
+        (ON_TEXT, "valueOf", I::ToText), (ON_TEXT, "concat", I::TextConcat), (ON_TEXT, "trimLeft", I::TextTrimStart),
+        (ON_TEXT, "trimRight", I::TextTrimEnd), (ON_TEXT, "toLocaleUpperCase", I::TextUpper),
+        (ON_TEXT, "toLocaleLowerCase", I::TextLower),
+        (ON_REGEX, "test", I::PatternTest), (ON_REGEX, "exec", I::PatternExec),
+        (ON_LIST, "push", I::ListPush), (ON_LIST, "pop", I::ListPop), (ON_LIST, "shift", I::ListShift),
+        (ON_LIST, "unshift", I::ListUnshift), (ON_LIST, "slice", I::ListSlice), (ON_LIST, "splice", I::ListSplice),
+        (ON_LIST, "concat", I::ListConcat), (ON_LIST, "indexOf", I::ListIndexOf),
+        (ON_LIST, "lastIndexOf", I::ListLastIndexOf), (ON_LIST, "includes", I::ListContains),
+        (ON_LIST, "reverse", I::ListReverse), (ON_LIST, "sort", I::ListSort), (ON_LIST, "map", I::ListMap),
+        (ON_LIST, "filter", I::ListFilter), (ON_LIST, "reduce", I::ListReduce),
+        (ON_LIST, "reduceRight", I::ListReduceRight), (ON_LIST, "forEach", I::ListForEach),
+        (ON_LIST, "find", I::ListFind), (ON_LIST, "findIndex", I::ListFindIndex), (ON_LIST, "some", I::ListSome),
+        (ON_LIST, "every", I::ListEvery), (ON_LIST, "flat", I::ListFlat), (ON_LIST, "flatMap", I::ListFlatMap),
+        (ON_LIST, "fill", I::ListFill), (ON_LIST, "join", I::TextJoin),
+        (ON_LIST, "at", I::ListAt), (ON_LIST, "findLast", I::ListFindLast),
+        (ON_LIST, "findLastIndex", I::ListFindLastIndex),
+        (ON_LIST, "toString", I::TextJoin), (ON_LIST, "toReversed", I::ListReversed),
+        (ON_LIST, "toSorted", I::ListSorted), (ON_LIST, "copyWithin", I::ListCopyWithin),
+        (ON_LIST, "with", I::ListWith), (ON_LIST, "toSpliced", I::ListToSpliced),
+        (ON_TYPED, "slice", I::TypedSlice), (ON_TYPED, "subarray", I::TypedSubarray), (ON_TYPED, "fill", I::TypedFill),
+        (ON_TYPED, "set", I::TypedSet), (ON_TYPED, "copyWithin", I::TypedCopyWithin), (ON_TYPED, "forEach", I::ListForEach), (ON_TYPED, "map", I::ListMap),
+        (ON_TYPED, "filter", I::ListFilter), (ON_TYPED, "reduce", I::ListReduce), (ON_TYPED, "reduceRight", I::ListReduceRight),
+        (ON_TYPED, "find", I::ListFind), (ON_TYPED, "findIndex", I::ListFindIndex), (ON_TYPED, "findLast", I::ListFindLast),
+        (ON_TYPED, "findLastIndex", I::ListFindLastIndex), (ON_TYPED, "some", I::ListSome), (ON_TYPED, "every", I::ListEvery),
+        (ON_TYPED, "indexOf", I::ListIndexOf), (ON_TYPED, "lastIndexOf", I::ListLastIndexOf), (ON_TYPED, "includes", I::ListContains),
+        (ON_TYPED, "join", I::TextJoin), (ON_TYPED, "toString", I::TextJoin), (ON_TYPED, "at", I::ListAt),
+        (ON_TYPED, "keys", I::ListKeys), (ON_TYPED, "entries", I::ListEntries), (ON_TYPED, "values", I::ListCopy),
+        (ON_TYPED, "reverse", I::ListReverse), (ON_TYPED, "sort", I::ListSort), (ON_TYPED, "toReversed", I::ListReversed),
+        (ON_TYPED, "toSorted", I::ListSorted), (ON_BUFFER, "slice", I::TypedBufferSlice), (ON_BUFFER, "resize", I::BufferResize),
+        (ON_BUFFER, "transfer", I::BufferTransfer), (ON_BUFFER, "transferToFixedLength", I::BufferTransfer),
+        (ON_SET, "union", I::SetUnion), (ON_SET, "intersection", I::SetIntersection),
+        (ON_SET, "difference", I::SetDifference), (ON_SET, "symmetricDifference", I::SetSymmetricDifference),
+        (ON_SET, "isSubsetOf", I::SetIsSubset),
+        (ON_FIBER, "next", I::IteratorNext), (ON_FIBER, "return", I::IteratorReturn),
+        (ON_FIBER, "throw", I::IteratorThrow),
+        (ON_NUMBER, "toLocaleString", I::ToText), (ON_BOOL, "valueOf", I::ToBool),
+        (ON_NUMBER, "toPrecision", I::NumberToPrecision), (ON_NUMBER, "toExponential", I::NumberToExponential),
+        (ON_NUMBER, "valueOf", I::ToNumber),
+        (ON_MAP, "get", I::MapGet), (ON_MAP, "set", I::MapSet), (ON_MAP, "has", I::MapHas),
+        (ON_MAP, "delete", I::MapDelete), (ON_MAP, "clear", I::MapClear), (ON_MAP, "keys", I::MapKeys),
+        (ON_MAP, "values", I::MapValues), (ON_MAP, "entries", I::MapEntries), (ON_MAP, "forEach", I::MapForEach),
+        (ON_SET, "add", I::SetAdd), (ON_SET, "has", I::MapHas), (ON_SET, "delete", I::MapDelete),
+        (ON_SET, "clear", I::MapClear), (ON_SET, "values", I::MapKeys), (ON_SET, "keys", I::MapKeys),
+        (ON_SET, "forEach", I::MapForEach),
+        (ON_BIGINT, "toString", I::NumberToRadix), (ON_BIGINT, "toLocaleString", I::ToText), (ON_BIGINT, "valueOf", I::ToBig),
+        (ON_NUMBER, "toFixed", I::NumberToFixed), (ON_NUMBER, "toString", I::NumberToRadix),
+        (ON_BOOL, "toString", I::ToText),
+        (ON_FUNCTION, "call", I::CallWithReceiver), (ON_FUNCTION, "apply", I::ApplyWithReceiver),
+        (ON_FUNCTION, "bind", I::Bind),
+        (ON_PROMISE, "then", I::PromiseThen), (ON_PROMISE, "catch", I::PromiseCatch),
+        (ON_PROMISE, "finally", I::PromiseFinally),
+        (ON_OBJECT, "hasOwnProperty", I::HasOwn),
+    ]
+}
+
+pub(super) fn properties() -> Vec<(u8, &'static str, I)> {
+    vec![(ON_FUNCTION, "name", I::FunctionName), (ON_FUNCTION, "length", I::FunctionArity),
+        (ON_TEXT, "length", I::Length), (ON_LIST, "length", I::Length), (ON_MAP, "size", I::MapSize),
+        (ON_SET, "size", I::MapSize), (ON_TEXT, "description", I::SymbolDescription),
+        (ON_TYPED, "length", I::Length), (ON_TYPED, "buffer", I::TypedBuffer), (ON_TYPED, "byteOffset", I::TypedByteOffset),
+        (ON_TYPED, "byteLength", I::TypedByteLength), (ON_TYPED, "BYTES_PER_ELEMENT", I::TypedElementSize),
+        (ON_BUFFER, "byteLength", I::BufferLength), (ON_REGEX, "source", I::RegexSource), (ON_REGEX, "flags", I::RegexFlags), (ON_REGEX, "lastIndex", I::RegexLastIndex),
+        (ON_REGEX, "global", I::RegexGlobal), (ON_REGEX, "ignoreCase", I::RegexIgnoreCase), (ON_REGEX, "multiline", I::RegexMultiline),
+        (ON_REGEX, "sticky", I::RegexSticky), (ON_REGEX, "unicode", I::RegexUnicode), (ON_REGEX, "dotAll", I::RegexDotAll),
+        (ON_REGEX, "hasIndices", I::RegexHasIndices)]
+}
+
+pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
+    vec![
+        (Hook::Iterate, "Symbol.iterator"), (Hook::Next, "next"), (Hook::Return, "return"), (Hook::ToText, "toString"),
+        (Hook::Weak, "%weak"), (Hook::GetMissing, "%get"), (Hook::SetMissing, "%set"),
+        (Hook::ArithOther, "%arith"), (Hook::ToFloat, "valueOf"), (Hook::DeleteIndex, "%delete"), (Hook::Contains, "%has"), (Hook::Call, "%call"), (Hook::Construct, "%construct"), (Hook::Initialize, "%init"),
+    ]
+}
+
+pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
+    vec![(ON_TEXT, "string"), (ON_NUMBER, "number"), (ON_BOOL, "boolean"), (ON_FUNCTION, "function"),
+        (ON_LIST, "object"), (ON_MAP, "object"), (ON_SET, "object"), (ON_OBJECT, "object"),
+        (ON_PROMISE, "object"), (ON_REGEX, "object"), (ON_BUFFER, "object"), (ON_TYPED, "object"), (ON_NIL, "undefined"), (ON_NULL, "null"),
+        (ON_SYMBOL, "symbol"), (ON_BIGINT, "bigint")]
+}
+
+pub(super) fn messages() -> Vec<(u32, &'static str)> {
+    vec![
+        (abi::MSG_CALL, "{1} is not a function"),
+        (abi::MSG_NAME, "{0} is not defined"),
+        (abi::MSG_INDEX, "Cannot read properties of {0} (reading '{1}')"),
+        (abi::MSG_STORE, "Cannot set properties of {0} (setting '{1}')"),
+    ]
+}
+
+/// JavaScript for library parts no intrinsic covers. A part is compiled into a program that
+/// mentions its trigger.
+pub(super) const PRELUDE: &[(&str, &str)] = &[
+    (
+        "Error|catch",
+        "Error.prototype = { constructor: Error, name: 'Error', message: '', toString: function () { return this.message === '' ? this.name : this.name + ': ' + this.message; } };\n\
+         Error.prototype['%init'] = function (message, options) { if (message !== undefined) this.message = String(message); if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) this.cause = options.cause; };\n\
+         for (const k of [TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError]) { k.prototype = Object.create(Error.prototype); k.prototype.constructor = k; }\n\
+         TypeError.prototype.name = 'TypeError'; RangeError.prototype.name = 'RangeError'; ReferenceError.prototype.name = 'ReferenceError';\n\
+         SyntaxError.prototype.name = 'SyntaxError'; EvalError.prototype.name = 'EvalError'; URIError.prototype.name = 'URIError';\n",
+    ),
+    (
+        "Date",
+        "(function () {\n\
+           const host = __host;\n\
+           const parts = (t) => host.parts('!*t', Math.floor(t / 1000));\n\
+           const pad = (n, w) => String(n).padStart(w, '0');\n\
+           class Date {\n\
+             constructor(...a) {\n\
+               if (a.length === 0) this.t = Math.floor(host.clock() * 1000);\n\
+               else if (a.length === 1) {\n\
+                 const v = a[0];\n\
+                 this.t = typeof v === 'string' ? Date.parse(v) : typeof v === 'object' && v !== null ? v.t : Number(v);\n\
+               } else this.t = Date.UTC(...a);\n\
+             }\n\
+             getTime() { return this.t; }\n\
+             valueOf() { return this.t; }\n\
+             setTime(t) { this.t = Number(t); return this.t; }\n\
+             getUTCFullYear() { return parts(this.t).year; }\n\
+             getUTCMonth() { return parts(this.t).month - 1; }\n\
+             getUTCDate() { return parts(this.t).day; }\n\
+             getUTCDay() { return parts(this.t).wday - 1; }\n\
+             getUTCHours() { return parts(this.t).hour; }\n\
+             getUTCMinutes() { return parts(this.t).min; }\n\
+             getUTCSeconds() { return parts(this.t).sec; }\n\
+             getUTCMilliseconds() { return ((this.t % 1000) + 1000) % 1000; }\n\
+             getFullYear() { return this.getUTCFullYear(); }\n\
+             getMonth() { return this.getUTCMonth(); }\n\
+             getDate() { return this.getUTCDate(); }\n\
+             getDay() { return this.getUTCDay(); }\n\
+             getHours() { return this.getUTCHours(); }\n\
+             getMinutes() { return this.getUTCMinutes(); }\n\
+             getSeconds() { return this.getUTCSeconds(); }\n\
+             getMilliseconds() { return this.getUTCMilliseconds(); }\n\
+             getTimezoneOffset() { return 0; }\n\
+             toISOString() {\n\
+               const p = parts(this.t);\n\
+               return pad(p.year, 4) + '-' + pad(p.month, 2) + '-' + pad(p.day, 2) + 'T' + pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + '.' + pad(this.getUTCMilliseconds(), 3) + 'Z';\n\
+             }\n\
+             toJSON() { return this.toISOString(); }\n\
+           }\n\
+           const fieldsOf = (t) => { const p = parts(t); return [p.year, p.month - 1, p.day, p.hour, p.min, p.sec, ((t % 1000) + 1000) % 1000]; };\n\
+           for (const [name, at, count] of [['FullYear', 0, 3], ['Month', 1, 2], ['Date', 2, 1], ['Hours', 3, 4], ['Minutes', 4, 3], ['Seconds', 5, 2], ['Milliseconds', 6, 1]]) {\n\
+             const set = function (...a) {\n\
+               const f = fieldsOf(this.t);\n\
+               for (let i = 0; i < a.length && i < count; i++) f[at + i] = Number(a[i]);\n\
+               this.t = Date.UTC(...f);\n\
+               return this.t;\n\
+             };\n\
+             Date.prototype['setUTC' + name] = set;\n\
+             Date.prototype['set' + name] = set;\n\
+           }\n\
+           const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\n\
+           const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\n\
+           const dateText = (p) => days[p.wday - 1] + ' ' + months[p.month - 1] + ' ' + pad(p.day, 2) + ' ' + pad(p.year, 4);\n\
+           const timeText = (p) => pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2);\n\
+           const clock12 = (p) => ((p.hour % 12) || 12) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + ' ' + (p.hour < 12 ? 'AM' : 'PM');\n\
+           const P = Date.prototype;\n\
+           P.toDateString = function () { return this.t !== this.t ? 'Invalid Date' : dateText(parts(this.t)); };\n\
+           P.toTimeString = function () { return this.t !== this.t ? 'Invalid Date' : timeText(parts(this.t)) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
+           P.toString = function () { if (this.t !== this.t) return 'Invalid Date'; const p = parts(this.t); return dateText(p) + ' ' + timeText(p) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
+           P.toUTCString = function () { if (this.t !== this.t) return 'Invalid Date'; const p = parts(this.t); return days[p.wday - 1] + ', ' + pad(p.day, 2) + ' ' + months[p.month - 1] + ' ' + pad(p.year, 4) + ' ' + timeText(p) + ' GMT'; };\n\
+           P.toGMTString = P.toUTCString;\n\
+           P.toLocaleDateString = function () { const p = parts(this.t); return p.month + '/' + p.day + '/' + p.year; };\n\
+           P.toLocaleTimeString = function () { return clock12(parts(this.t)); };\n\
+           P.toLocaleString = function () { const p = parts(this.t); return p.month + '/' + p.day + '/' + p.year + ', ' + clock12(p); };\n\
+           Date.now = () => Math.floor(host.clock() * 1000);\n\
+           Date.UTC = (y, m = 0, d = 1, h = 0, mi = 0, s = 0, ms = 0) => {\n\
+             y += Math.floor(m / 12);\n\
+             m = ((m % 12) + 12) % 12;\n\
+             const base = host.clock({ year: y, month: m + 1, day: 1, hour: 0, min: 0, sec: 0 });\n\
+             return (base + (d - 1) * 86400 + h * 3600 + mi * 60 + s) * 1000 + ms;\n\
+           };\n\
+           Date.parse = (text) => {\n\
+             const m = /^(\\d{4})-(\\d{2})(?:-(\\d{2}))?(?:[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,3}))?)?)?Z?$/.exec(text);\n\
+             if (m === null) return NaN;\n\
+             const n = (i, d) => (m[i] === undefined ? d : Number(m[i]));\n\
+             return Date.UTC(n(1, 1970), n(2, 1) - 1, n(3, 1), n(4, 0), n(5, 0), n(6, 0), n(7, 0));\n\
+           };\n\
+           __host.globals().Date = Date;\n\
+         })();\n",
+    ),
+    (
+        "AggregateError",
+        r#"(function () {
+  class AggregateError extends Error {
+    constructor(errors, message, options) {
+      super(message, options);
+      this.errors = Array.from(errors);
+    }
+  }
+  AggregateError.prototype.name = 'AggregateError';
+  __host.globals().AggregateError = AggregateError;
+})();
+"#,
+    ),
+    (
+        "valueOf|Date|toPrimitive",
+        r#"__host.globals()['%arith'] = function (op, a, b) {
+  const prim = (v) => {
+    if (v === null || typeof v !== 'object') return v;
+    const tp = v[Symbol.toPrimitive];
+    if (typeof tp === 'function') return tp.call(v, 'number');
+    const vo = v.valueOf;
+    if (typeof vo === 'function') { const r = vo.call(v); if (r === null || typeof r !== 'object') return r; }
+    return String(v);
+  };
+  a = prim(a);
+  b = prim(b);
+  switch (op & 255) {
+    case 0: return [a + b];
+    case 1: return [a - b];
+    case 2: return [a * b];
+    case 3: return [a / b];
+    case 4: return [Math.floor(a / b)];
+    case 5: return [a % b];
+    case 6: return [a ** b];
+    case 7: return [a & b];
+    case 8: return [a | b];
+    case 9: return [a ^ b];
+    case 10: return [a << b];
+    case 11: return [a >> b];
+    case 12: return [a >>> b];
+  }
+  return undefined;
+};
+"#,
+    ),
+    (
+        "JSON.stringify",
+        r#"(function () {
+  const host = __host;
+  const parse = host.jsonParse;
+  const stringify = host.jsonStringify;
+  host.globals().JSON = {
+    parse: function (text, reviver) { return parse(text, reviver); },
+    stringify: function (value, replacer, indent) { return stringify(value, replacer, indent, undefined, undefined, 'toJSON'); },
+  };
+})();
+"#,
+    ),
+    (
+        "Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype",
+        r#"(function () {
+  const g = __host.globals();
+  const ext = (kind) => { const k = '\0builtin' + kind; if (g[k] === undefined) g[k] = {}; return g[k]; };
+  Array.prototype = ext(1);
+  String.prototype = ext(0);
+  Number.prototype = ext(5);
+  Boolean.prototype = ext(10);
+  Map.prototype = ext(2);
+  Set.prototype = ext(3);
+  Promise.prototype = ext(7);
+  Function.prototype = ext(4);
+  const listed = (o) => {
+    if (typeof o === 'string' || Array.isArray(o)) return o;
+    const out = [];
+    for (let i = 0; i < o.length; i++) out.push(o[i]);
+    return out;
+  };
+  ext(1)['%get'] = function (key) { return function (...args) { return listed(this)[key](...args); }; };
+  ext(0)['%get'] = function (key) { return function (...args) { return String(this)[key](...args); }; };
+  Object.prototype = {
+    toString() {
+      const v = this;
+      let tag = 'Object';
+      if (v === undefined) tag = 'Undefined';
+      else if (v === null) tag = 'Null';
+      else if (Array.isArray(v)) tag = 'Array';
+      else if (typeof v === 'function') tag = 'Function';
+      else if (typeof v === 'string') tag = 'String';
+      else if (typeof v === 'number') tag = 'Number';
+      else if (typeof v === 'boolean') tag = 'Boolean';
+      else if (typeof v === 'object' && v instanceof Error) tag = 'Error';
+      else if (typeof v === 'object' && typeof v.getTime === 'function') tag = 'Date';
+      return '[object ' + tag + ']';
+    },
+    hasOwnProperty(k) { return Object.hasOwn(this, k); },
+    propertyIsEnumerable(k) { return Object.hasOwn(this, k); },
+    valueOf() { return this; },
+    toLocaleString() { return String(this); },
+    isPrototypeOf(o) { let p = Object.getPrototypeOf(o); while (p !== undefined && p !== null) { if (p === this) return true; p = Object.getPrototypeOf(p); } return false; },
+  };
+})();
+"#,
+    ),
+    (
+        "entries|keys|values",
+        r#"(function () {
+  const g = __host.globals();
+  const ext = (kind) => { const k = '\0builtin' + kind; if (g[k] === undefined) g[k] = {}; return g[k]; };
+  const L = ext(1);
+  L.keys = function* () { for (let i = 0; i < this.length; i++) yield i; };
+  L.values = function* () { for (let i = 0; i < this.length; i++) yield this[i]; };
+  L.entries = function* () { for (let i = 0; i < this.length; i++) yield [i, this[i]]; };
+  ext(3).entries = function* () { for (const v of this) yield [v, v]; };
+})();
+"#,
+    ),
+    (
+        "isNaN|isFinite",
+        r#"(function () {
+  const g = __host.globals();
+  const num = Number, nan = num.isNaN, finite = num.isFinite;
+  g.isNaN = (v) => nan(num(v));
+  g.isFinite = (v) => finite(num(v));
+})();
+"#,
+    ),
+    (
+        "Array.from",
+        r#"(function () {
+  const from = Array.from, isArray = Array.isArray;
+  Array.from = function (src, f) {
+    let list;
+    if (src !== null && typeof src === 'object' && !isArray(src) && typeof src.length === 'number' && typeof src[Symbol.iterator] !== 'function') {
+      list = [];
+      for (let i = 0; i < src.length; i++) list.push(src[i]);
+    } else list = from(src);
+    if (f === undefined) return list;
+    const out = [];
+    for (let i = 0; i < list.length; i++) out.push(f(list[i], i));
+    return out;
+  };
+})();
+"#,
+    ),
+    (
+        "toString",
+        r#"(function () {
+  const g = __host.globals();
+  if (g['\0builtin4'] === undefined) g['\0builtin4'] = {};
+  g['\0builtin4'].toString = function () { return 'function ' + this.name + '() { [native code] }'; };
+})();
+"#,
+    ),
+    (
+        "queueMicrotask",
+        "__host.globals().queueMicrotask = function (f) { Promise.resolve().then(f); };\n",
+    ),
+    ("globalThis", "__host.globals().globalThis = __host.globals();\n"),
+    (
+        "defineProperty|defineProperties|Reflect",
+        r#"Object.defineProperty = function (o, k, d) {
+  const h = o['\0h'];
+  if (h !== undefined) {
+    if (h.defineProperty === undefined) return Object.defineProperty(o['\0t'], k, d);
+    if (!h.defineProperty(o['\0t'], k, d)) throw new TypeError("'defineProperty' on proxy: trap returned falsish");
+    return o;
+  }
+  if (d.get !== undefined || d.set !== undefined) __host.defineAccessor(o, k, d.get, d.set);
+  else if ('value' in d || !(k in o)) o[k] = d.value;
+  return o;
+};
+Object.defineProperties = function (o, props) { for (const k of Object.keys(props)) Object.defineProperty(o, k, props[k]); return o; };
+"#,
+    ),
+    (
+        "WeakMap|WeakSet|WeakRef|FinalizationRegistry",
+        r#"(function () {
+  const g = __host.globals();
+  g.WeakMap = class WeakMap {
+    constructor(entries) {
+      const m = new Map();
+      Object.setPrototypeOf(m, WeakMap.prototype);
+      if (entries !== undefined && entries !== null) for (const e of entries) m.set(e[0], e[1]);
+      return m;
+    }
+  };
+  g.WeakMap.prototype['%weak'] = 'k';
+  g.WeakSet = class WeakSet {
+    constructor(items) {
+      const s = new Set();
+      Object.setPrototypeOf(s, WeakSet.prototype);
+      if (items !== undefined && items !== null) for (const x of items) s.add(x);
+      return s;
+    }
+  };
+  g.WeakSet.prototype['%weak'] = 'k';
+  g.WeakRef = class WeakRef {
+    constructor(target) {
+      const o = {};
+      Object.setPrototypeOf(o, WeakRef.prototype);
+      o.target = target;
+      return o;
+    }
+    deref() { return this.target; }
+  };
+  g.WeakRef.prototype['%weak'] = 'v';
+  g.FinalizationRegistry = class FinalizationRegistry { constructor(callback) {} register() {} unregister() { return false; } };
+})();
+"#,
+    ),
+    (
+        "setTimeout|setInterval|setImmediate|clearTimeout|clearInterval|clearImmediate",
+        r#"(function () {
+  const g = __host.globals();
+  const timer = __host.timer;
+  const start = (f, ms, args, repeat) => {
+    const t = { cancelled: false };
+    const loop = async () => {
+      do {
+        await timer(Math.max(Number(ms) || 0, repeat ? 1 : 0));
+        if (t.cancelled) return;
+        f(...args);
+      } while (repeat && !t.cancelled);
+    };
+    loop();
+    return t;
+  };
+  const clear = (t) => { if (t !== undefined && t !== null) t.cancelled = true; };
+  g.setTimeout = (f, ms, ...args) => start(f, ms, args, false);
+  g.setInterval = (f, ms, ...args) => start(f, ms, args, true);
+  g.setImmediate = (f, ...args) => start(f, 0, args, false);
+  g.clearTimeout = clear;
+  g.clearInterval = clear;
+  g.clearImmediate = clear;
+})();
+"#,
+    ),
+    (
+        "Proxy|Reflect",
+        r#"(function () {
+  const g = __host.globals();
+  const PF = {};
+  PF['%call'] = function (...args) { const h = this['\0h'], t = this['\0t']; return h.apply !== undefined ? h.apply(t, undefined, args) : t(...args); };
+  PF['%construct'] = function (...args) { const h = this['\0h'], t = this['\0t']; return h.construct !== undefined ? h.construct(t, args, this) : new t(...args); };
+  const P = {
+    '%get': function (key) { const h = this['\0h'], t = this['\0t']; return h.get !== undefined ? h.get(t, key, this) : t[key]; },
+    '%delete': function (key) { const h = this['\0h'], t = this['\0t']; return h.deleteProperty !== undefined ? !!h.deleteProperty(t, key) : delete t[key]; },
+    '%has': function (key) { const h = this['\0h'], t = this['\0t']; return h.has !== undefined ? !!h.has(t, key) : key in t; },
+    [Symbol.iterator]: function () {
+      const h = this['\0h'], t = this['\0t'];
+      if (Array.isArray(t)) return t;
+      return h.ownKeys !== undefined ? h.ownKeys(t) : Object.keys(t);
+    },
+    '%set': function (key, value) {
+      const h = this['\0h'], t = this['\0t'];
+      if (h.set === undefined) t[key] = value;
+      else if (!h.set(t, key, value, this)) throw new TypeError("'set' on proxy: trap returned falsish for property '" + String(key) + "'");
+    },
+  };
+  const host = __host;
+  const keys = host.keys, protoOf = host.getProto, setProto = host.setProto;
+  setProto(PF, P);
+  Object.keys = function (o) {
+    const h = o !== null && typeof o === 'object' ? o['\0h'] : undefined;
+    if (h === undefined) return keys(o);
+    return h.ownKeys !== undefined ? h.ownKeys(o['\0t']) : keys(o['\0t']);
+  };
+  const entries = host.entries, values = host.values;
+  const proxied = (o) => o !== null && typeof o === 'object' && o['\0h'] !== undefined;
+  Object.entries = function (o) { return proxied(o) ? Object.keys(o).map((k) => [k, o[k]]) : entries(o); };
+  Object.values = function (o) { return proxied(o) ? Object.keys(o).map((k) => o[k]) : values(o); };
+  Object.getPrototypeOf = function (o) {
+    const h = o !== null && typeof o === 'object' ? o['\0h'] : undefined;
+    if (h === undefined) return protoOf(o);
+    return h.getPrototypeOf !== undefined ? h.getPrototypeOf(o['\0t']) : protoOf(o['\0t']);
+  };
+  Object.setPrototypeOf = function (o, p) {
+    const h = o !== null && typeof o === 'object' ? o['\0h'] : undefined;
+    if (h === undefined) return setProto(o, p);
+    if (h.setPrototypeOf !== undefined) h.setPrototypeOf(o['\0t'], p); else setProto(o['\0t'], p);
+    return o;
+  };
+  g.Proxy = class Proxy {
+    constructor(target, handler) {
+      const p = { '\0t': target, '\0h': handler };
+      setProto(p, typeof target === 'function' ? PF : P);
+      return p;
+    }
+    static revocable(target, handler) {
+      const proxy = new Proxy(target, handler);
+      return { proxy, revoke() { proxy['\0h'] = { get() { throw new TypeError('Cannot perform operation on a revoked proxy'); } }; } };
+    }
+  };
+  const attempt = (f) => { try { f(); return true; } catch (e) { return false; } };
+  g.Reflect = {
+    get: (o, k, receiver) => host.rget(o, k),
+    set: (o, k, v) => attempt(() => host.rset(o, k, v)),
+    has: (o, k) => host.rhas(o, k),
+    apply: (f, thisArg, args) => host.rapply(f, thisArg, args),
+    construct: (f, args) => host.rconstruct(f, args),
+    deleteProperty: (o, k) => { try { return !!host.rdelete(o, k); } catch (e) { return false; } },
+    defineProperty: (o, k, d) => attempt(() => Object.defineProperty(o, k, d)),
+    getOwnPropertyDescriptor: (o, k) => Object.getOwnPropertyDescriptor(o, k),
+    getPrototypeOf: (o) => Object.getPrototypeOf(o),
+    setPrototypeOf: (o, p) => attempt(() => Object.setPrototypeOf(o, p)),
+    isExtensible: (o) => Object.isExtensible(o),
+    preventExtensions: (o) => attempt(() => Object.preventExtensions(o)),
+    ownKeys: (o) => {
+      const h = o['\0h'];
+      if (h !== undefined && h.ownKeys !== undefined) return h.ownKeys(o['\0t']);
+      return Object.getOwnPropertyNames(o).concat(Object.getOwnPropertySymbols(o));
+    },
+  };
+})();
+"#,
+    ),
+    (
+        "yield|Iterator",
+        r#"(function () {
+  const g = __host.globals();
+  function* iter_map(it, f) { let i = 0; for (const x of it) yield f(x, i++); }
+  function* iter_filter(it, f) { let i = 0; for (const x of it) if (f(x, i++)) yield x; }
+  function* iter_take(it, n) { if (n <= 0) return; let i = 0; for (const x of it) { yield x; if (++i >= n) return; } }
+  function* iter_drop(it, n) { let i = 0; for (const x of it) { if (i++ >= n) yield x; } }
+  function* iter_flatMap(it, f) { let i = 0; for (const x of it) yield* f(x, i++); }
+  g['\0builtin11'] = {
+    map(f) { return iter_map(this, f); },
+    filter(f) { return iter_filter(this, f); },
+    take(n) { return iter_take(this, n); },
+    drop(n) { return iter_drop(this, n); },
+    flatMap(f) { return iter_flatMap(this, f); },
+    toArray() { const out = []; for (const x of this) out.push(x); return out; },
+    forEach(f) { let i = 0; for (const x of this) f(x, i++); },
+    some(f) { let i = 0; for (const x of this) if (f(x, i++)) return true; return false; },
+    every(f) { let i = 0; for (const x of this) if (!f(x, i++)) return false; return true; },
+    find(f) { let i = 0; for (const x of this) if (f(x, i++)) return x; return undefined; },
+    reduce(f, ...rest) {
+      let acc = rest[0], first = rest.length === 0, i = 0;
+      for (const x of this) { if (first) { acc = x; first = false; } else acc = f(acc, x, i); i++; }
+      return acc;
+    },
+  };
+  g.Iterator = { from(x) { return (function* () { yield* x; })(); } };
+})();
+"#,
+    ),
+    (
+        "fromAsync",
+        r#"Array.fromAsync = async function (source, f) {
+  const out = [];
+  let i = 0;
+  for await (const x of source) { out.push(f !== undefined ? await f(x, i) : x); i++; }
+  return out;
+};
+"#,
+    ),
+    (
+        "console.group|console.count|console.time|console.assert|console.table|console.dir|console.trace|console.log.apply",
+        r#"(function () {
+  const out = console.log;
+  let indent = '';
+  const counts = {};
+  const started = {};
+  const emit = (a) => { if (indent === '') out(...a); else if (typeof a[0] === 'string') out(indent + a[0], ...a.slice(1)); else out(indent + String(a[0]), ...a.slice(1)); };
+  console.log = (...a) => emit(a);
+  console.info = (...a) => emit(a);
+  console.debug = (...a) => emit(a);
+  console.dir = (v) => emit([v]);
+  console.group = (...a) => { if (a.length > 0) emit(a); indent += '  '; };
+  console.groupEnd = () => { indent = indent.slice(2); };
+  console.count = (label = 'default') => { counts[label] = (counts[label] || 0) + 1; emit([label + ': ' + counts[label]]); };
+  console.countReset = (label = 'default') => { counts[label] = 0; };
+  console.assert = (c, ...a) => { if (!c) console.error('Assertion failed' + (a.length > 0 ? ': ' : ''), ...a); };
+  console.time = (label = 'default') => { started[label] = Date.now(); };
+  console.timeEnd = (label = 'default') => { emit([label + ': ' + (Date.now() - started[label]) + 'ms']); };
+  console.timeLog = console.timeEnd;
+  console.trace = (...a) => console.error('Trace', ...a);
+  console.table = (v) => emit([JSON.stringify(v)]);
+})();
+"#,
+    ),
+    (
+        "asinh|acosh|atanh|expm1|log1p",
+        "Math.asinh = function (x) { return Math.log(x + Math.sqrt(x * x + 1)); };\n\
+         Math.acosh = function (x) { return Math.log(x + Math.sqrt(x * x - 1)); };\n\
+         Math.atanh = function (x) { return 0.5 * Math.log((1 + x) / (1 - x)); };\n\
+         Math.expm1 = function (x) { return Math.exp(x) - 1; };\n\
+         Math.log1p = function (x) { return Math.log(1 + x); };\n",
+    ),
+    (
+        "groupBy",
+        r#"Object.groupBy = function (items, f) { const o = {}; let i = 0; for (const x of items) { const k = f(x, i++); if (o[k] === undefined) o[k] = []; o[k].push(x); } return o; };
+Map.groupBy = function (items, f) { const m = new Map(); let i = 0; for (const x of items) { const k = f(x, i++); if (!m.has(k)) m.set(k, []); m.get(k).push(x); } return m; };
+"#,
+    ),
+    (
+        "withResolvers",
+        r#"Promise.withResolvers = function () { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+"#,
+    ),
+    (
+        "String.raw",
+        r#"String.raw = function (strings, ...subs) { const raw = strings.raw === undefined ? strings : strings.raw; let out = ''; for (let i = 0; i < raw.length; i++) { out += raw[i]; if (i + 1 < raw.length && i < subs.length) out += String(subs[i]); } return out; };
+"#,
+    ),
+    (
+        "structuredClone",
+        r#"__host.globals().structuredClone = function clone(v) {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map(clone);
+  if (typeof v.get === 'function' && v.size !== undefined) { const m = new Map(); v.forEach((x, k) => m.set(clone(k), clone(x))); return m; }
+  if (v.size !== undefined && typeof v.has === 'function') { const s = new Set(); v.forEach((x) => s.add(clone(x))); return s; }
+  const o = {}; for (const k of Object.keys(v)) o[k] = clone(v[k]); return o;
+};
+"#,
+    ),
+    (
+        "encodeURI|decodeURI",
+        r#"const __uri = __host.globals();
+__uri.encodeURI = function (s) { return __host.uriEncode(s, ";,/?:@&=+$#"); };
+__uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
+"#,
+    ),
+    (
+        "getOwnPropertyDescriptor|Reflect",
+        r#"Object.getOwnPropertyDescriptor = function (o, k) {
+  const h = o['\0h'];
+  if (h !== undefined) {
+    if (h.getOwnPropertyDescriptor !== undefined) return h.getOwnPropertyDescriptor(o['\0t'], k);
+    return Object.getOwnPropertyDescriptor(o['\0t'], k);
+  }
+  if (!Object.hasOwn(o, k)) return undefined;
+  const frozen = Object.isFrozen(o), sealed = Object.isSealed(o);
+  return { value: o[k], writable: !frozen, enumerable: true, configurable: !sealed };
+};
+Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of Object.keys(o)) r[k] = Object.getOwnPropertyDescriptor(o, k); return r; };
+"#,
+    ),
+    (
+        "seal|preventExtensions|isSealed|isExtensible|Reflect|getOwnPropertyDescriptor",
+        r#"(function () {
+  const flags = __host.flags;
+  const real = (o) => typeof o === 'object' && o !== null;
+  Object.preventExtensions = function (o) {
+    if (!real(o)) return o;
+    const h = o['\0h'];
+    if (h !== undefined) { if (h.preventExtensions !== undefined) h.preventExtensions(o['\0t']); else Object.preventExtensions(o['\0t']); return o; }
+    flags(o, flags(o) | 1);
+    return o;
+  };
+  Object.seal = function (o) { if (real(o) && o['\0h'] === undefined) flags(o, flags(o) | 17); return o; };
+  Object.isExtensible = function (o) {
+    if (!real(o)) return false;
+    const h = o['\0h'];
+    if (h !== undefined) return h.isExtensible !== undefined ? !!h.isExtensible(o['\0t']) : Object.isExtensible(o['\0t']);
+    return !Object.isFrozen(o) && (flags(o) & 1) === 0;
+  };
+  Object.isSealed = function (o) { return !real(o) || Object.isFrozen(o) || (flags(o) & 17) === 17; };
+})();
+"#,
+    ),
+    (
+        "Uint8Array|Int8Array|Uint8ClampedArray|Int16Array|Uint16Array|Int32Array|Uint32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|ArrayBuffer|DataView|TextEncoder|TextDecoder|Buffer",
+        r#"(function () {
+  const host = __host;
+  const g = host.globals();
+  const specs = [['Int8Array', 0, 1], ['Uint8Array', 1, 1], ['Uint8ClampedArray', 2, 1], ['Int16Array', 3, 2], ['Uint16Array', 4, 2], ['Int32Array', 5, 4], ['Uint32Array', 6, 4], ['Float32Array', 8, 4], ['Float64Array', 9, 8], ['BigInt64Array', 10, 8], ['BigUint64Array', 11, 8]];
+  const all = [];
+  const make = (name, kind, bytes) => {
+    const proto = {};
+    const C = function (a, offset, length) { return host.typedNew(kind, a, offset, length, proto, 1); };
+    C.prototype = proto;
+    proto.constructor = C;
+    C.BYTES_PER_ELEMENT = bytes;
+    proto.BYTES_PER_ELEMENT = bytes;
+    C.from = function (src, f) { return host.typedFrom(kind, src, f, proto, 1); };
+    C.of = function (...items) { return host.typedFrom(kind, items, undefined, proto, 1); };
+    g[name] = C;
+    all.push(C);
+    return C;
+  };
+  for (const [name, kind, bytes] of specs) make(name, kind, bytes);
+  const U8 = g.Uint8Array;
+  g.ArrayBuffer = function (n) { return host.bufNew(n === undefined ? 0 : n); };
+  g.ArrayBuffer['%buffer'] = true;
+  g.ArrayBuffer.isView = function (x) { for (const C of all) if (x instanceof C) return true; return false; };
+  const rangeCheck = (view, p, n) => { if (p < 0 || p + n > view.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); };
+  g.DataView = class DataView {
+    constructor(buffer, offset, length) {
+      const start = offset === undefined ? 0 : offset;
+      this.buffer = buffer;
+      this.byteOffset = start;
+      this.byteLength = length === undefined ? host.bufLength(buffer) - start : length;
+    }
+  };
+  for (const [name, kind, bytes] of [['Int8', 0, 1], ['Uint8', 1, 1], ['Int16', 3, 2], ['Uint16', 4, 2], ['Int32', 5, 4], ['Uint32', 6, 4], ['Float32', 8, 4], ['Float64', 9, 8], ['BigInt64', 10, 8], ['BigUint64', 11, 8]]) {
+    g.DataView.prototype['get' + name] = function (p, little) { rangeCheck(this, p, bytes); return host.typedGet(this.buffer, this.byteOffset + p, kind, !!little); };
+    g.DataView.prototype['set' + name] = function (p, x, little) { rangeCheck(this, p, bytes); host.typedPut(this.buffer, this.byteOffset + p, kind, !!little, x); };
+  }
+  g.TextEncoder = class TextEncoder {
+    constructor() { this.encoding = 'utf-8'; }
+    encode(s) { return host.typedNew(1, host.bufFromText(s === undefined ? '' : String(s)), 0, undefined, U8.prototype, 1); }
+  };
+  const labels = { 'utf-8': 'utf8', 'utf8': 'utf8', 'utf-16le': 'utf16le', 'utf-16': 'utf16le', 'latin1': 'latin1', 'iso-8859-1': 'latin1', 'ascii': 'ascii', 'us-ascii': 'ascii', 'windows-1252': 'latin1' };
+  g.TextDecoder = class TextDecoder {
+    constructor(label) {
+      const name = label === undefined ? 'utf-8' : String(label).toLowerCase();
+      if (labels[name] === undefined) throw new RangeError('The "' + label + '" encoding is not supported');
+      this.encoding = name;
+      this.enc = labels[name];
+    }
+    decode(x) {
+      if (x === undefined) return '';
+      const typed = x.buffer !== undefined;
+      const start = typed ? x.byteOffset : 0;
+      return host.bufEncode(typed ? x.buffer : x, this.enc, start, start + x.byteLength);
+    }
+  };
+  const proto = Object.create(U8.prototype);
+  const Buffer = function (a, b, c) { return host.typedNew(1, a, b, c, proto, 1); };
+  Buffer.prototype = proto;
+  proto.constructor = Buffer;
+  const fromText = (s, enc) => host.typedNew(1, host.bufDecode(s, enc), 0, undefined, proto, 1);
+  Buffer.from = function (x, a, b) {
+    if (typeof x === 'string') return fromText(x, a);
+    if (x.byteLength !== undefined && x.buffer === undefined) return host.typedNew(1, x, a, b, proto, 1);
+    return host.typedFrom(1, x, undefined, proto, 1);
+  };
+  Buffer.alloc = function (n, fill) { const r = host.typedNew(1, n, undefined, undefined, proto, 1); if (fill !== undefined) r.fill(fill); return r; };
+  Buffer.allocUnsafe = Buffer.alloc;
+  Buffer.isBuffer = function (x) { return x instanceof Buffer; };
+  Buffer.byteLength = function (s, enc) { return typeof s === 'string' ? host.bufLength(host.bufDecode(s, enc)) : s.byteLength; };
+  Buffer.concat = function (list) {
+    const out = [];
+    for (const b of list) for (let i = 0; i < b.length; i++) out.push(b[i]);
+    return host.typedFrom(1, out, undefined, proto, 1);
+  };
+  proto.toString = function (encoding, start, end) {
+    const from = start === undefined ? 0 : start;
+    const to = end === undefined ? this.length : end;
+    return host.bufEncode(this, encoding, from, to);
+  };
+  proto.toJSON = function () { return { type: 'Buffer', data: Array.from(this) }; };
+  proto.equals = function (other) { return host.typedCompare(this, other) === 0; };
+  proto.slice = function (start, end) { return this.subarray(start, end); };
+  proto.write = function (s, offset, length, enc) {
+    const at = typeof offset === 'number' ? offset : 0;
+    const bytes = host.typedNew(1, host.bufDecode(s, typeof offset === 'string' ? offset : typeof length === 'string' ? length : enc), 0, undefined, U8.prototype, 1);
+    const room = this.length - at;
+    const n = Math.min(bytes.length, room, typeof length === 'number' ? length : room);
+    this.set(bytes.subarray(0, n), at);
+    return n;
+  };
+  const readers = [['UInt8', 1, 1, null], ['Int8', 0, 1, null], ['UInt16', 4, 2, 1], ['Int16', 3, 2, 1], ['UInt32', 6, 4, 1], ['Int32', 5, 4, 1], ['Float', 8, 4, 1], ['Double', 9, 8, 1], ['BigInt64', 10, 8, 1], ['BigUInt64', 11, 8, 1]];
+  for (const [name, kind, size, order] of readers) {
+    for (const [suffix, little] of order === null ? [['', true]] : [['LE', true], ['BE', false]]) {
+      const read = function (offset) {
+        const at = offset === undefined ? 0 : offset;
+        if (at < 0 || at + size > this.length) throw new RangeError('The value of "offset" is out of range.');
+        return host.typedGet(this, at, kind, little);
+      };
+      const write = function (value, offset) {
+        const at = offset === undefined ? 0 : offset;
+        if (at < 0 || at + size > this.length) throw new RangeError('The value of "offset" is out of range.');
+        host.typedPut(this, at, kind, little, value);
+        return at + size;
+      };
+      proto['read' + name + suffix] = read;
+      proto['write' + name + suffix] = write;
+      proto['read' + name.replace('UInt', 'Uint') + suffix] = read;
+      proto['write' + name.replace('UInt', 'Uint') + suffix] = write;
+    }
+  }
+  g.Buffer = Buffer;
+})();
+"#,
+    ),
+    (
+        "Symbol.for",
+        "Symbol['for'] = function (key) { return Symbol['%symbol']('\\0for:' + key); };\n",
+    ),
+    (
+        "fromEntries",
+        "Object.fromEntries = function (entries) { const o = {}; for (const e of entries) o[e[0]] = e[1]; return o; };\n",
+    ),
+    (
+        "Object.is",
+        "Object.is = function (a, b) { return a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b); };\n",
+    ),
+];

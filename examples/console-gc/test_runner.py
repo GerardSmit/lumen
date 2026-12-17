@@ -22,6 +22,7 @@ import conformance
 import originals
 import output
 import packet
+import programs
 import suite_inventory
 import ci
 import emulators
@@ -1722,6 +1723,227 @@ class EndToEndTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale case object"):
             results.prepare(self.root, "ds", cases_dir, False)
         self.assertEqual(self.invoke("--cases", cases_dir)["total"]["errors"], 1)
+
+
+class ProgramsTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, rel, text="x"):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def result(self, status, detail="", groups=(), language="python", name="p", origin="acceptance", operation=""):
+        return programs.Result(language, name, origin, status, detail, "", operation, tuple(groups))
+
+    def test_discovery_skips_private_files_and_other_systems(self):
+        self.write("a.py", "print(1)")
+        self.write("a.out", "1\n")
+        self.write("_helper.py")
+        self.write("sub/b.py", "# corpus: only plan9\n")
+        self.write("sub/c.py", "# corpus: only linux\n")
+        found = programs.discover("python", self.root, ".py", True, "linux")
+        self.assertEqual([p.name for p in found], ["corpus/python/a", "corpus/python/sub/c"])
+        self.assertEqual(found[0].recorded, self.root / "a.out")
+        self.assertIsNone(found[1].recorded)
+        flat = programs.discover("python", self.root, ".py", False, "linux")
+        self.assertEqual([p.name for p in flat], ["corpus/python/a"])
+        self.assertEqual(programs.discover("python", self.root / "missing", ".py", True), [])
+
+    def test_gdscript_keeps_only_successful_transcripts(self):
+        self.write("ok.gd")
+        self.write("ok.out", "GDTEST_OK\nhello\n")
+        self.write("bad.gd")
+        self.write("bad.out", "GDTEST_ANALYZER_ERROR\n")
+        self.write("none.gd")
+        self.write("util.notest.gd")
+        self.write("util.notest.out", "GDTEST_OK\n")
+        found = programs.discover("gdscript", self.root, ".gd", True)
+        self.assertEqual([p.name for p in found], ["corpus/gdscript/ok"])
+        self.assertIsNone(found[0].recorded)
+
+    def test_acceptance_programs_cover_every_language_and_row(self):
+        found = programs.acceptance()
+        listed = {p.path.relative_to(programs.PROGRAMS).as_posix() for p in found}
+        on_disk = {p.relative_to(programs.PROGRAMS).as_posix() for lang in programs.LANGUAGES
+                   for p in (programs.PROGRAMS / lang).glob("*") if p.is_file()}
+        self.assertEqual(listed, on_disk)
+        self.assertEqual({p.language for p in found}, set(programs.LANGUAGES))
+        self.assertEqual({p.path.suffix for p in found if p.language == "cil"}, {".cs"})
+        self.assertEqual(len({p.name for p in found}), len(found))
+        for p in found:
+            self.assertEqual(p.path.suffix.lstrip("."), programs.SUFFIX[p.language])
+            self.assertTrue(p.groups and set(p.groups) <= set(programs.GROUPS))
+
+    def test_acceptance_rejects_unknown_programs_and_groups(self):
+        self.write("python/a.py")
+        self.write("acceptance.json", json.dumps({"python/b.py": {"groups": ["text"]}}))
+        with self.assertRaisesRegex(ValueError, "names no program"):
+            programs.acceptance(root=self.root)
+        self.write("acceptance.json", json.dumps({"python/a.py": {"groups": ["magic"]}}))
+        with self.assertRaisesRegex(ValueError, "unknown operation groups"):
+            programs.acceptance(root=self.root)
+
+    def test_select_filters_languages_origin_and_limit(self):
+        items = [programs.Program(lang, f"{origin}/{lang}/{i}", Path(f"{i}"), origin)
+                 for lang in ("python", "luau") for origin in ("acceptance", "corpus") for i in range(3)]
+        self.assertEqual(len(programs.select(items)), 12)
+        self.assertEqual({p.language for p in programs.select(items, ["luau"])}, {"luau"})
+        self.assertEqual({p.origin for p in programs.select(items, origin="corpus")}, {"corpus"})
+        self.assertEqual(len(programs.select(items, limit=2)), 4)
+        self.assertEqual([p.name for p in programs.select(items, filters=["python/1", "luau/2"], origin="corpus")],
+                         ["corpus/python/1", "corpus/luau/2"])
+
+    def test_operation_and_group_of_a_refusal(self):
+        self.assertEqual(programs.operation_of("cannot lower operation `GetField` of main"), "GetField")
+        self.assertEqual(programs.operation_of("a.py:12:3: unsupported feature 12 of x"), "unsupported feature N of x")
+        self.assertEqual(programs.operation_of("error: unsupported 'Await' here"), "Await")
+        self.assertEqual(programs.group_of("Yield"), "suspension")
+        self.assertEqual(programs.group_of("GetIndex"), "collections")
+        self.assertEqual(programs.group_of("module image"), "other")
+        self.assertEqual(programs.group_of("Throw"), "exceptions")
+
+    def test_compile_outcomes(self):
+        run = programs.Run
+        self.assertIsNone(programs.classify_compile(run(0)))
+        self.assertEqual(programs.classify_compile(run(None, timed_out=True))[0], programs.TIMEOUT)
+        status, detail = programs.classify_compile(run(1, stderr="warning: x\nerror: cannot export `Foo`\n  --> a"))
+        self.assertEqual((status, detail), (programs.REFUSED, "cannot export `Foo`"))
+        self.assertEqual(programs.classify_compile(run(101, stderr="thread panicked at x"))[0], programs.CRASH)
+        self.assertEqual(programs.classify_compile(run(1, stderr=""))[1], "exit 1")
+
+    def test_native_run_outcomes(self):
+        run = programs.Run
+        hosted = run(0, b"1\r\n2\r\n")
+        self.assertEqual(programs.classify_run(run(0, b"1\n2\n"), hosted), (programs.PASS, ""))
+        self.assertEqual(programs.classify_run(run(0, b"1\n3\n"), hosted)[0], programs.MISMATCH)
+        self.assertIn("line 2", programs.classify_run(run(0, b"1\n3\n"), hosted)[1])
+        self.assertEqual(programs.classify_run(run(1, b"1\n2\n", "boom"), hosted)[0], programs.MISMATCH)
+        failing = run(1, b"out\n")
+        self.assertEqual(programs.classify_run(run(1, b"out\n"), failing), (programs.PASS, ""))
+        self.assertEqual(programs.classify_run(run(77, stderr="unsupported call"), hosted),
+                         (programs.REFUSED, "unsupported call"))
+        for status in (134, 139, -11, 0xC0000005, 70):
+            self.assertEqual(programs.classify_run(run(status), hosted)[0], programs.CRASH)
+        self.assertEqual(programs.classify_run(run(None, timed_out=True), hosted)[0], programs.TIMEOUT)
+
+    def test_short_diff_reports_the_first_difference(self):
+        self.assertEqual(programs.short_diff(b"a\nb", b"a\nb"), "")
+        self.assertEqual(programs.short_diff(b"a\nb", b"a\nc"), "line 2: expected 'b', got 'c'")
+        self.assertEqual(programs.short_diff(b"a", b"a\nb"), "line 2: expected '<end>', got 'b'")
+        self.assertLessEqual(len(programs.clip("x" * 500)), 80)
+
+    def test_capability_statuses(self):
+        cap = programs.capability
+        self.assertEqual(cap(2, 2, 0, 0), "general")
+        self.assertEqual(cap(2, 2, 1, 0), "restricted")
+        self.assertEqual(cap(1, 2, 1, 0), "restricted")
+        self.assertEqual(cap(0, 2, 2, 0), "unsupported")
+        self.assertEqual(cap(0, 0, 0, 0), "unverified")
+        self.assertEqual(cap(0, 2, 0, 2), "unverified")
+        self.assertEqual(cap(0, 2, 1, 1), "unverified")
+        self.assertEqual(cap(1, 2, 0, 1), "restricted")
+        self.assertEqual(cap(0, 0, 1, 0), "unsupported")
+
+    def test_capabilities_come_from_results(self):
+        R, P = self.result, programs
+        results = [
+            R(P.PASS, groups=["text", "calls"]),
+            R(P.REFUSED, "cannot lower operation `Yield`", groups=["suspension"], name="q"),
+            R(P.PASS, groups=["collections"], language="luau"),
+            R(P.REFUSED, "unsupported `SetIndex`", language="luau", origin="corpus", name="c"),
+            R(P.SKIPPED, "no dotnet", groups=["text"], language="cil"),
+        ]
+        report = P.capabilities(results)
+        self.assertEqual(report["python"]["text"]["status"], "general")
+        self.assertEqual(report["python"]["suspension"]["status"], "unsupported")
+        self.assertEqual(report["python"]["control"]["status"], "unverified")
+        self.assertEqual(report["luau"]["collections"]["status"], "restricted")
+        self.assertEqual(report["cil"]["text"]["status"], "unverified")
+        self.assertEqual(set(report), set(P.LANGUAGES))
+        self.assertTrue(all(set(groups) == set(P.GROUPS) for groups in report.values()))
+
+    def test_refusals_are_grouped_by_operation_and_sorted(self):
+        R, P = self.result, programs
+        results = [R(P.REFUSED, "cannot lower operation `Await`", name="a"),
+                   R(P.REFUSED, "cannot lower operation `GetField`", name="b", language="luau"),
+                   R(P.REFUSED, "x.py:3: cannot lower operation `GetField`", name="c"),
+                   R(P.PASS, name="d")]
+        rows = P.refusal_groups(results)
+        self.assertEqual([(r["operation"], r["count"]) for r in rows], [("GetField", 2), ("Await", 1)])
+        self.assertEqual(rows[0]["languages"], ["luau", "python"])
+        lines = "\n".join(P.summary_lines(results))
+        self.assertIn("GetField", lines)
+        self.assertIn("python", lines)
+
+    def test_acceptance_failures_are_called_out(self):
+        R, P = self.result, programs
+        lines = P.summary_lines([R(P.MISMATCH, "line 1", name="programs/python/x"), R(P.MISMATCH, name="corpus/y", origin="corpus")])
+        self.assertEqual(sum(line.startswith("ACCEPTANCE") for line in lines), 1)
+
+    def test_report_round_trips_through_the_conformance_reader(self):
+        R, P = self.result, programs
+        document = P.report_document([R(P.PASS, groups=["text"]), R(P.REFUSED, "unsupported `Yield`", name="q")], "abc", "linux")
+        path = self.write("report.json", json.dumps(document))
+        caps = P.read_capabilities(path)
+        self.assertEqual(caps["python"]["text"]["status"], "general")
+        self.assertIn("| python |", "\n".join(P.capability_table(caps)))
+        document["capabilities"]["python"]["text"]["status"] = "great"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "invalid capability report"):
+            P.read_capabilities(path)
+
+    def test_source_stamp_follows_the_inputs(self):
+        file = self.write("src/lib.rs", "one")
+        self.write("src/note.txt", "ignored")
+        before = programs.source_stamp([self.root / "src"], self.root)
+        self.assertEqual(before, programs.source_stamp([self.root / "src"], self.root))
+        (self.root / "src/note.txt").write_text("changed", encoding="utf-8")
+        self.assertEqual(before, programs.source_stamp([self.root / "src"], self.root))
+        file.write_text("longer text", encoding="utf-8")
+        self.assertNotEqual(before, programs.source_stamp([self.root / "src"], self.root))
+
+    def test_hosted_outputs_are_cached_by_digest(self):
+        cache = programs.Hosted(self.root / "hosted")
+        key = programs.digest("tool", "python", b"print(1)")
+        self.assertNotEqual(key, programs.digest("tool", "python", b"print(2)"))
+        self.assertNotEqual(programs.digest("ab", "c"), programs.digest("a", "bc"))
+        self.assertIsNone(cache.get(key))
+        cache.put(key, programs.Run(None, b"", "", True))
+        self.assertIsNone(cache.get(key))
+        cache.put(key, programs.Run(3, b"out\r\n\xff", "err"))
+        run = cache.get(key)
+        self.assertEqual((run.status, run.stdout, run.stderr), (3, b"out\r\n\xff", "err"))
+
+    def test_console_driver_embeds_each_program(self):
+        text = programs.render_driver([("p0_open", "p0_main", b"hi\n", False), ("p1_open", "p1_main", b"", True)], (7, 3))
+        self.assertIn("#define LUMEN_PROGRAM_LIVE 7u", text)
+        self.assertIn("{p0_open, p0_main, expected_0, 3u, 0u},", text)
+        self.assertIn("{p1_open, p1_main, expected_1, 0u, 1u},", text)
+        self.assertIn("expected_0[] = {104, 105, 10}", text)
+        self.assertIn("expected_1[] = {0}", text)
+        self.assertNotIn('#include "dynamic.h"', text)
+        self.assertNotIn("/* PROGRAMS */", text)
+        self.assertIn("lumen_v1_set_output", text)
+        with self.assertRaisesRegex(ValueError, "needs a program"):
+            programs.render_driver([])
+
+    def test_service_option_and_compile_command(self):
+        parser = argparse.ArgumentParser()
+        console_targets.service_options(parser)
+        self.assertEqual(parser.parse_args(["--dynamic"]).services, ["dynamic"])
+        command = programs.compile_command("lumen", "a.py", "a.o", "obj")
+        self.assertEqual(command[:2], ["lumen", "compile"])
+        self.assertIn("--llvm-dynamic", command)
+        self.assertNotIn("--llvm-console", command)
+        self.assertEqual(programs.compile_command("lumen", "a.py", "a.bc", "llvm-bc", console=True)[-4:],
+                         ["--llvm-console", "portable", "--llvm-opt", "size"])
 
 
 if __name__ == "__main__":

@@ -2,14 +2,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-/// Why a run was cut short beyond its own budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Abort {
-    None,
-    Interrupt,
-    Deadline,
-    Heap,
-}
+pub use crate::abort::Abort;
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 

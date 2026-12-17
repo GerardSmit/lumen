@@ -794,6 +794,19 @@ fn expand_sat(
 /// parameters always sit before an unconditional jump. The new block is placed right after its
 /// source, which keeps a loop latch's back edge a single taken jump.
 pub fn split_critical_edges(func: &mut Function) {
+    split_edges(func, |_, _| true);
+}
+
+/// Split only the edges with arguments that share both their branch and their target with
+/// another edge, so every block passes one set of arguments to each successor. A block with
+/// thousands of argument edges keeps them direct, which LLVM would otherwise fold one by one.
+pub fn split_parallel_edges(func: &mut Function) {
+    split_edges(func, |edges, slot| {
+        edges.iter().enumerate().any(|(i, e)| i != slot && e.block == edges[slot].block)
+    });
+}
+
+fn split_edges(func: &mut Function, wanted: impl Fn(&Successors<'_>, usize) -> bool) {
     // The new layout: each split block right after its branch's block (and any earlier split
     // blocks of the same branch), built in one pass.
     let layout = std::mem::take(&mut func.layout);
@@ -808,8 +821,9 @@ pub fn split_critical_edges(func: &mut Function) {
             continue;
         }
         for slot in 0..nsucc {
-            let call = func.inst(term).successors()[slot].clone();
-            if call.args.is_empty() {
+            let edges = func.inst(term).successors();
+            let call = edges[slot].clone();
+            if call.args.is_empty() || !wanted(&edges, slot) {
                 continue;
             }
             let s = func.create_block();

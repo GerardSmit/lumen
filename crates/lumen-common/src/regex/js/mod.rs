@@ -9,6 +9,7 @@ mod emoji;
 mod parser;
 
 use super::{CaseFold, Dialect, Node, Options, Regex};
+use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 use parser::Parser;
 
 use crate::smuggle::{smuggle, smuggled};
@@ -57,11 +58,11 @@ fn uprop_has(name: &str, c: char) -> bool {
     crate::unicode_props::lookup(name, None).is_some_and(|r| {
         r.binary_search_by(|&(lo, hi)| {
             if u < lo {
-                std::cmp::Ordering::Greater
+                core::cmp::Ordering::Greater
             } else if u > hi {
-                std::cmp::Ordering::Less
+                core::cmp::Ordering::Less
             } else {
-                std::cmp::Ordering::Equal
+                core::cmp::Ordering::Equal
             }
         })
         .is_ok()
@@ -137,8 +138,7 @@ fn validate_group_names(node: &Node, names: &[(String, usize)]) -> Result<(), St
 fn collect_group_names(
     node: &Node,
     names: &[(String, usize)],
-) -> Result<std::collections::HashSet<String>, String> {
-    use std::collections::HashSet;
+) -> Result<BTreeSet<String>, String> {
     match node {
         Node::Group(idx, inner) => {
             let mut s = collect_group_names(inner, names)?;
@@ -156,7 +156,7 @@ fn collect_group_names(
         }
         Node::Modifier { inner, .. } => collect_group_names(inner, names),
         Node::Concat(children) => {
-            let mut all = HashSet::new();
+            let mut all = BTreeSet::new();
             for c in children {
                 for n in collect_group_names(c, names)? {
                     if !all.insert(n.clone()) {
@@ -167,13 +167,13 @@ fn collect_group_names(
             Ok(all)
         }
         Node::Alt(branches) => {
-            let mut union = HashSet::new();
+            let mut union = BTreeSet::new();
             for b in branches {
                 union.extend(collect_group_names(b, names)?);
             }
             Ok(union)
         }
-        _ => Ok(std::collections::HashSet::new()),
+        _ => Ok(BTreeSet::new()),
     }
 }
 

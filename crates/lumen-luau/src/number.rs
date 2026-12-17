@@ -1,9 +1,8 @@
-//! Number <-> string conversions with Luau's rules: `tostring` (shortest round-trip digits,
-//! fixed notation for decimal-point positions -5..=21, else `d.ddde+XX`) and the runtime's
-//! string coercion (`luaO_str2d`: C `strtod`, hex included, surrounding spaces allowed). Source
-//! literals (`0b`, `_` separators) are the lexer's business.
+//! Number <-> string conversions with Luau's rules: `tostring` (the shared `Plain` number text)
+//! and the runtime's string coercion (`luaO_str2d`: C `strtod`, hex included, surrounding
+//! spaces allowed). Source literals (`0b`, `_` separators) are the lexer's business.
 
-use lumen_common::float::shortest;
+use lumen_common::float::text::{push_number, NumberStyle};
 
 /// `tostring(n)` / `luai_num2str`.
 pub fn num_to_string(n: f64) -> String {
@@ -14,48 +13,7 @@ pub fn num_to_string(n: f64) -> String {
 
 /// Append `tostring(n)` to `out`.
 pub fn push_num(out: &mut String, n: f64) {
-    if n.is_nan() {
-        out.push_str("nan");
-        return;
-    }
-    if n.is_sign_negative() {
-        out.push('-');
-    }
-    if n.is_infinite() {
-        out.push_str("inf");
-        return;
-    }
-    if lumen_common::float::push_short_fixed(n.abs(), out) {
-        return;
-    }
-    let d = shortest(n);
-    let digits = d.as_str();
-    let len = digits.len() as i32;
-    let dot = d.decpt;
-    if (-5..=21).contains(&dot) {
-        if dot <= 0 {
-            out.push_str("0.");
-            out.extend(std::iter::repeat_n('0', (-dot) as usize));
-            out.push_str(digits);
-        } else if dot >= len {
-            out.push_str(digits);
-            out.extend(std::iter::repeat_n('0', (dot - len) as usize));
-        } else {
-            out.push_str(&digits[..dot as usize]);
-            out.push('.');
-            out.push_str(&digits[dot as usize..]);
-        }
-    } else {
-        out.push_str(&digits[..1]);
-        if len > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        let e = dot - 1;
-        out.push('e');
-        out.push(if e < 0 { '-' } else { '+' });
-        out.push_str(&format!("{:02}", e.abs()));
-    }
+    push_number(out, n, NumberStyle::Plain);
 }
 
 fn is_space(c: u8) -> bool {

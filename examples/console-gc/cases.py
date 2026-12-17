@@ -271,7 +271,7 @@ def hashes(folder, names):
 
 
 def write_manifest(out, names, inputs, checks=0, scenes=0, shard=1, parts=1, unsupported=None, expected_trap=None,
-                   expected_site=None, sdk_probe=False, device=False):
+                   expected_site=None, sdk_probe=False, device=False, heap=False):
     meta = {"cases": names, "checks": checks, "scenes": scenes,
             "shard": shard, "shards": parts, "inputs": hashes(out, inputs),
             "unsupported": unsupported or {}}
@@ -285,6 +285,8 @@ def write_manifest(out, names, inputs, checks=0, scenes=0, shard=1, parts=1, uns
         if not sdk_probe:
             raise ValueError("device measurements require the SDK probe")
         meta["device"] = True
+    if heap:
+        meta["heap"] = True
     meta["suite_id"] = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
     (out / "batch.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
@@ -380,6 +382,14 @@ def emit(out, platform, program="cases", *, optimize=True):
         raise ValueError(f"stale {program} inputs")
     obj = objects(out, platform, program, True, optimize=optimize)
     publish(out, platform, obj, meta)
+
+
+def clear_batches(folder):
+    """Never replay a previous successful image after a compiler failure."""
+    for path in [folder, *folder.glob("part-*")]:
+        (path / "batch.json").unlink(missing_ok=True)
+        for platform in TARGETS:
+            (path / platform / "cases.json").unlink(missing_ok=True)
 
 
 def emit_batches(batches, platforms):

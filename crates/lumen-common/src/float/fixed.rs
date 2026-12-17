@@ -1,9 +1,10 @@
 //! Allocation-free decimal text for small fixed-point numbers.
 
 use crate::integer::IntegerBuffer;
+use alloc::string::String;
 
 /// Powers of ten exactly representable as f64.
-const POW10: [f64; 23] = [
+pub(super) const POW10: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
@@ -36,7 +37,7 @@ pub fn push_short_fixed(n: f64, out: &mut String) -> bool {
             return false;
         }
         // The product may be off by an ulp, so the nearest integer is m or a neighbour.
-        let m0 = scaled.round();
+        let m0 = (scaled + 0.5) as u64 as f64;
         let mut found = None;
         for c in [m0 - 1.0, m0, m0 + 1.0] {
             if c > 0.0 && c / scale == a {

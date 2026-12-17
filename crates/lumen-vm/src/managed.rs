@@ -41,6 +41,8 @@ pub use call::*;
 mod exception;
 #[cfg(feature = "aot-exception")]
 pub use exception::*;
+#[cfg(feature = "aot-dynamic")]
+pub mod dynamic;
 #[cfg(feature = "aot-resume")]
 mod resume;
 #[cfg(feature = "aot-resume")]
@@ -67,11 +69,17 @@ enum Kind {
     Map(map::Map<u32>),
     #[cfg(feature = "aot-number-map")]
     NumberMap(map::Map<u64>),
+    #[cfg(feature = "aot-dynamic")]
+    Dynamic(dynamic::Object),
 }
 
 /// Each payload belongs to one VM slot. Fixed numeric arrays and record
 /// fields share its zeroed inline tail without a second heap allocation.
+#[cfg_attr(feature = "aot-dynamic", repr(C))]
 pub struct Payload {
+    /// What compiled code can read directly, see `VIEW_OFFSET`.
+    #[cfg(feature = "aot-dynamic")]
+    view: u64,
     scratch: GcScratch,
     kind: Kind,
     #[cfg(any(feature = "aot-array", feature = "aot-table", feature = "aot-call"))]
@@ -93,6 +101,8 @@ unsafe impl GcPayload for Payload {
             Kind::Frame(saved) => return saved.trace(from, limit, visitor),
             #[cfg(feature = "aot-call")]
             Kind::Closure { fields, .. } => return fields.trace(from, limit, visitor),
+            #[cfg(feature = "aot-dynamic")]
+            Kind::Dynamic(object) => return object.trace(from, limit, visitor),
             _ => {}
         }
         let _ = (from, limit, visitor);
@@ -101,6 +111,11 @@ unsafe impl GcPayload for Payload {
 
     fn clear(&mut self) {
         self.kind = Kind::Empty;
+    }
+
+    #[cfg(feature = "aot-dynamic")]
+    fn sweep_weak(&mut self, is_garbage: impl FnMut(&GcBox<Self>) -> bool) {
+        if let Kind::Dynamic(dynamic::Object::Table(table)) = &mut self.kind { table.sweep_weak(is_garbage); }
     }
 }
 
@@ -140,6 +155,17 @@ pub struct Context {
     #[cfg(any(feature = "aot-call", feature = "aot-resume"))]
     depth: Cell<u32>,
     owners: Cell<u32>,
+    #[cfg(feature = "aot-dynamic")]
+    dynamic: core::cell::OnceCell<Box<dynamic::State>>,
+    #[cfg(feature = "aot-dynamic")]
+    pace: Cell<(usize, usize)>,
+    /// The host sink. Outlives the open module, which a host may set it before.
+    #[cfg(feature = "aot-dynamic")]
+    output: Cell<Option<dynamic::Output>>,
+    #[cfg(feature = "aot-dynamic")]
+    clock: Cell<Option<dynamic::Clock>>,
+    #[cfg(feature = "aot-dynamic")]
+    native_stack: Cell<dynamic::NativeStack>,
     #[cfg(feature = "aot-observe")]
     metrics: Cell<Metrics>,
     #[cfg(feature = "aot-observe")]
@@ -177,6 +203,8 @@ impl Context {
             return Err(self.fail(RESOURCE, ALLOCATION));
         }
         let payload = Payload {
+            #[cfg(feature = "aot-dynamic")]
+            view: dynamic::no_view(),
             scratch: GcScratch::new(), kind: Kind::Empty,
             #[cfg(any(feature = "aot-array", feature = "aot-table", feature = "aot-call"))]
             length: _length,
@@ -255,6 +283,16 @@ pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut C
         frames: resume::Domain::new(max_live),
         #[cfg(any(feature = "aot-call", feature = "aot-resume"))]
         depth: Cell::new(0),
+        #[cfg(feature = "aot-dynamic")]
+        dynamic: core::cell::OnceCell::new(),
+        #[cfg(feature = "aot-dynamic")]
+        pace: Cell::new((0, 0)),
+        #[cfg(feature = "aot-dynamic")]
+        output: Cell::new(None),
+        #[cfg(feature = "aot-dynamic")]
+        clock: Cell::new(None),
+        #[cfg(feature = "aot-dynamic")]
+        native_stack: Cell::default(),
         #[cfg(feature = "aot-observe")]
         metrics: Cell::default(),
         #[cfg(feature = "aot-observe")]
@@ -275,6 +313,16 @@ pub unsafe extern "C" fn lumen_v1_context_close(raw: *mut Context) -> u32 {
     // A discarded exception must stop rooting the graph before the last poll.
     #[cfg(feature = "aot-exception")]
     ctx.raised.set(None);
+    // The module state roots registers, constants and globals, so it must go
+    // before the last poll collects what only cycles keep alive.
+    #[cfg(feature = "aot-dynamic")]
+    {
+        if ctx.dynamic.get().is_some_and(|s| !s.activations.borrow().is_empty()) { return LIVE; }
+        // SAFETY: the checks above leave no running call, and the owner thread
+        // holds no reference into the state while it is taken.
+        drop((*raw).dynamic.take());
+    }
+    let ctx = &*raw;
     let status = ctx.poll();
     if status != OK { return status; }
     if ctx.heap.live_objects() != 0 { return LIVE; }

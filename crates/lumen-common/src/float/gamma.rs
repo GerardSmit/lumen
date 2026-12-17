@@ -5,6 +5,8 @@
 //! with FMA (AArch64 always), so the results agree bit for bit with those builds.
 
 use super::MathError;
+#[cfg(not(feature = "hosted"))]
+use super::rmath::Libm as _;
 
 const LANCZOS_N: usize = 13;
 // Exactly 6.024680040776729583740234375 and 5.524680040776729583740234375, as CPython writes them.

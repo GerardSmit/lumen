@@ -7,23 +7,11 @@ use crate::ops;
 use crate::runtime::{LuauCtx, Runtime};
 use crate::value::Value;
 
-const PCG32_INC: u64 = 105;
-
-fn pcg32(state: &mut u64) -> u32 {
-    let old = *state;
-    *state = old.wrapping_mul(6364136223846793005).wrapping_add(PCG32_INC | 1);
-    let xorshifted = (((old >> 18) ^ old) >> 27) as u32;
-    let rot = (old >> 59) as u32;
-    xorshifted.rotate_right(rot)
-}
+use lumen_common::pcg;
 
 /// `pcg32_seed`.
 pub fn seed(rt: &mut Runtime, seed: u64) {
-    let mut s = 0u64;
-    pcg32(&mut s);
-    s = s.wrapping_add(seed);
-    pcg32(&mut s);
-    rt.rng = (s, PCG32_INC);
+    rt.rng = (pcg::seeded(seed), pcg::INCREMENT);
 }
 
 fn check_num(v: &Value, argn: usize, fname: &str) -> LResult<f64> {
@@ -287,18 +275,13 @@ pub mod math {
             check_num(v, n, "random").map(|d| (d.trunc() as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
         };
         match args.len() {
-            0 => {
-                let rl = pcg32(state) as u64;
-                let rh = pcg32(state) as u64;
-                Ok((rl | rh << 32) as f64 * 2f64.powi(-64))
-            }
+            0 => Ok(pcg::unit(state)),
             1 => {
                 let u = int(&args[0], 1)?;
                 if u < 1 {
                     return Err(LuauError::rt("invalid argument #1 to 'random' (interval is empty)"));
                 }
-                let x = u as u64 * pcg32(state) as u64;
-                Ok((1 + (x >> 32) as i64) as f64)
+                Ok(pcg::up_to(state, u as u32) as f64)
             }
             2 => {
                 let l = int(&args[0], 1)?;
@@ -306,12 +289,9 @@ pub mod math {
                 if l > u {
                     return Err(LuauError::rt("invalid argument #2 to 'random' (interval is empty)"));
                 }
-                let ul = (u as u32).wrapping_sub(l as u32);
-                if ul == u32::MAX {
-                    return Err(LuauError::rt("invalid argument #2 to 'random' (interval is too large)"));
-                }
-                let x = (ul as u64 + 1) * pcg32(state) as u64;
-                Ok((l as i64 + (x >> 32) as i64) as i32 as f64)
+                pcg::between(state, l, u)
+                    .map(f64::from)
+                    .ok_or_else(|| LuauError::rt("invalid argument #2 to 'random' (interval is too large)"))
             }
             _ => Err(LuauError::rt("wrong number of arguments")),
         }

@@ -1,7 +1,7 @@
 //! `TDateTime` (a `Double` counting days since 1899-12-30) functions.
 
 use lumen_bind::Var;
-use lumen_common::civil::{civil_from_days, days_from_civil, days_in_month, is_leap, iso_weekday};
+use lumen_common::civil::{civil_from_days, days_from_civil, days_in_month, format_pattern, is_leap, iso_weekday, Tm};
 use lumen_common::local_tz;
 
 use crate::ops::R;
@@ -68,199 +68,25 @@ fn current_year() -> i64 {
     civil(local_now().0).0
 }
 
-enum Tok {
-    Lit(String),
-    C,
-    D(usize),
-    M(usize),
-    Y(usize),
-    H(usize),
-    N(usize),
-    S(usize),
-    Z(usize),
-    T(usize),
-    AmPm(String),
-    DateSep,
-    TimeSep,
-}
-
-fn push_lit(out: &mut Vec<Tok>, s: &str) {
-    match out.last_mut() {
-        Some(Tok::Lit(l)) => l.push_str(s),
-        _ => out.push(Tok::Lit(s.to_string())),
-    }
-}
-
-fn tokenize(fmt: &str) -> Vec<Tok> {
-    let c: Vec<char> = fmt.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < c.len() {
-        let ch = c[i];
-        let lower = ch.to_ascii_lowercase();
-        match lower {
-            'c' => {
-                out.push(Tok::C);
-                i += 1;
-            }
-            'd' | 'm' | 'y' | 'h' | 'n' | 's' | 'z' | 't' => {
-                let n = c[i..].iter().take_while(|x| x.to_ascii_lowercase() == lower).count();
-                out.push(match lower {
-                    'd' => Tok::D(n),
-                    'm' => Tok::M(n),
-                    'y' => Tok::Y(n),
-                    'h' => Tok::H(n),
-                    'n' => Tok::N(n),
-                    's' => Tok::S(n),
-                    'z' => Tok::Z(n),
-                    _ => Tok::T(n),
-                });
-                i += n;
-            }
-            'a' => {
-                let rest: String = c[i..].iter().take(5).collect::<String>().to_ascii_lowercase();
-                let len = if rest.starts_with("am/pm") {
-                    5
-                } else if rest.starts_with("ampm") {
-                    4
-                } else if rest.starts_with("a/p") {
-                    3
-                } else {
-                    0
-                };
-                if len > 0 {
-                    out.push(Tok::AmPm(c[i..i + len].iter().collect()));
-                    i += len;
-                } else {
-                    push_lit(&mut out, "a");
-                    i += 1;
-                }
-            }
-            '/' => {
-                out.push(Tok::DateSep);
-                i += 1;
-            }
-            ':' => {
-                out.push(Tok::TimeSep);
-                i += 1;
-            }
-            '\'' | '"' => {
-                let start = i + 1;
-                let mut end = start;
-                while end < c.len() && c[end] != ch {
-                    end += 1;
-                }
-                let text: String = c[start..end].iter().collect();
-                push_lit(&mut out, &text);
-                i = (end + 1).min(c.len());
-            }
-            _ => {
-                push_lit(&mut out, &ch.to_string());
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-fn num(v: i64, width: usize) -> String {
-    format!("{v:0width$}")
-}
-
-fn name_of(list: &[String], i: i64) -> &str {
-    usize::try_from(i).ok().and_then(|i| list.get(i)).map_or("", String::as_str)
-}
-
-fn render(fmt: &str, dt: f64, f: &Formats, depth: u8) -> String {
-    if depth > 2 {
-        return String::new();
-    }
+fn render(fmt: &str, dt: f64) -> String {
     let (days, ms) = split(dt);
-    let (y, mo, d) = civil(days);
-    let (h, n, s, z) = clock(ms);
-    let weekday = iso_weekday(days - UNIX_DELTA) % 7;
-    let toks = tokenize(fmt);
-    let ampm = toks.iter().any(|t| matches!(t, Tok::AmPm(_)));
-    let mut out = String::new();
-    let mut after_h = false;
-    for (k, t) in toks.iter().enumerate() {
-        match t {
-            Tok::Lit(l) => out.push_str(l),
-            Tok::DateSep => out.push(f.date_sep),
-            Tok::TimeSep => out.push(f.time_sep),
-            _ => {
-                let next_is_seconds = toks[k + 1..].iter().find(|t| !matches!(t, Tok::TimeSep)).is_some_and(|t| matches!(t, Tok::S(_)));
-                match t {
-                    Tok::C => {
-                        out.push_str(&render(&f.short_date, dt, f, depth + 1));
-                        if ms != 0 {
-                            out.push(' ');
-                            out.push_str(&render(&f.long_time, dt, f, depth + 1));
-                        }
-                    }
-                    Tok::D(c) => match c {
-                        1 | 2 => out.push_str(&num(d, *c)),
-                        3 => out.push_str(name_of(&f.short_day_names, weekday)),
-                        4 => out.push_str(name_of(&f.day_names, weekday)),
-                        5 => out.push_str(&render(&f.short_date, dt, f, depth + 1)),
-                        _ => out.push_str(&render(&f.long_date, dt, f, depth + 1)),
-                    },
-                    Tok::M(c) if after_h || next_is_seconds => out.push_str(&num(n, if *c >= 2 { 2 } else { 0 })),
-                    Tok::M(c) => match c {
-                        1 | 2 => out.push_str(&num(mo, *c)),
-                        3 => out.push_str(name_of(&f.short_month_names, mo - 1)),
-                        _ => out.push_str(name_of(&f.month_names, mo - 1)),
-                    },
-                    Tok::Y(c) => out.push_str(&if *c <= 2 { num(y % 100, 2) } else { num(y, 4) }),
-                    Tok::H(c) => {
-                        let hour = if ampm { (h + 11) % 12 + 1 } else { h };
-                        out.push_str(&num(hour, if *c >= 2 { 2 } else { 0 }));
-                    }
-                    Tok::N(c) => out.push_str(&num(n, if *c >= 2 { 2 } else { 0 })),
-                    Tok::S(c) => out.push_str(&num(s, if *c >= 2 { 2 } else { 0 })),
-                    Tok::Z(c) => out.push_str(&num(z, if *c >= 2 { 3 } else { 0 })),
-                    Tok::T(c) => out.push_str(&render(if *c == 1 { &f.short_time } else { &f.long_time }, dt, f, depth + 1)),
-                    Tok::AmPm(spec) => {
-                        let pm = h >= 12;
-                        let lower = spec.to_ascii_lowercase();
-                        if lower == "ampm" {
-                            out.push_str(if pm { &f.pm } else { &f.am });
-                        } else {
-                            let word = match (lower == "a/p", pm) {
-                                (true, true) => "p",
-                                (true, false) => "a",
-                                (false, true) => "pm",
-                                (false, false) => "am",
-                            };
-                            if spec.starts_with(|c: char| c.is_ascii_uppercase()) {
-                                out.push_str(&word.to_ascii_uppercase());
-                            } else {
-                                out.push_str(word);
-                            }
-                        }
-                    }
-                    Tok::Lit(_) | Tok::DateSep | Tok::TimeSep => {}
-                }
-                after_h = matches!(t, Tok::H(_));
-            }
-        }
-    }
-    out
+    let tm = Tm::from_epoch((days - UNIX_DELTA) * 86_400 + ms / 1000, 0);
+    format_pattern(fmt, &tm, ms % 1000)
 }
 
 /// Delphi's `FormatDateTime`.
-fn format_datetime(fmt: &str, dt: f64, f: &Formats) -> String {
-    render(fmt, dt, f, 0)
+fn format_datetime(fmt: &str, dt: f64) -> String {
+    render(fmt, dt)
 }
 
 fn default_text(dt: f64, f: &Formats) -> String {
     let (days, ms) = split(dt);
     if ms == 0 {
-        render(&f.short_date, dt, f, 1)
+        render(&f.short_date, dt)
     } else if days == 0 {
-        render(&f.long_time, dt, f, 1)
+        render(&f.long_time, dt)
     } else {
-        format!("{} {}", render(&f.short_date, dt, f, 1), render(&f.long_time, dt, f, 1))
+        format!("{} {}", render(&f.short_date, dt), render(&f.long_time, dt))
     }
 }
 
@@ -513,12 +339,12 @@ pub mod fns {
 
     #[op(only(pascal))]
     pub fn date_to_str(cx: &mut PasCtx, dt: f64) -> String {
-        render(&cx.formats.short_date, dt, &cx.formats, 1)
+        render(&cx.formats.short_date, dt)
     }
 
     #[op(only(pascal))]
     pub fn time_to_str(cx: &mut PasCtx, dt: f64) -> String {
-        render(&cx.formats.long_time, dt, &cx.formats, 1)
+        render(&cx.formats.long_time, dt)
     }
 
     #[op(only(pascal))]
@@ -543,7 +369,7 @@ pub mod fns {
 
     #[op(only(pascal))]
     pub fn format_date_time(cx: &mut PasCtx, fmt: &str, dt: f64) -> String {
-        format_datetime(fmt, dt, &cx.formats)
+        format_datetime(fmt, dt)
     }
 
     #[op(only(pascal))]
@@ -670,18 +496,17 @@ mod tests {
 
     #[test]
     fn formatting() {
-        let f = Formats::default();
         let t = dt(2024, 3, 9, 15, 4, 5);
-        assert_eq!(format_datetime("yyyy-mm-dd hh:nn:ss", t, &f), "2024-03-09 15:04:05");
-        assert_eq!(format_datetime("d/m/yy", t, &f), "9-3-24");
-        assert_eq!(format_datetime("dddd d mmmm yyyy", t, &f), "Saturday 9 March 2024");
-        assert_eq!(format_datetime("ddd mmm", t, &f), "Sat Mar");
-        assert_eq!(format_datetime("h:nn am/pm", t, &f), "3:04 pm");
-        assert_eq!(format_datetime("hh:mm:ss", t, &f), "15:04:05");
-        assert_eq!(format_datetime("hh:mm AM/PM", t, &f), "03:04 PM");
-        assert_eq!(format_datetime("'at' hh", t, &f), "at 15");
-        assert_eq!(format_datetime("c", t, &f), "2024-03-09 15:04:05");
-        assert_eq!(format_datetime("zzz", t, &f), "000");
+        assert_eq!(format_datetime("yyyy-mm-dd hh:nn:ss", t), "2024-03-09 15:04:05");
+        assert_eq!(format_datetime("d/m/yy", t), "9-3-24");
+        assert_eq!(format_datetime("dddd d mmmm yyyy", t), "Saturday 9 March 2024");
+        assert_eq!(format_datetime("ddd mmm", t), "Sat Mar");
+        assert_eq!(format_datetime("h:nn am/pm", t), "3:04 pm");
+        assert_eq!(format_datetime("hh:mm:ss", t), "15:04:05");
+        assert_eq!(format_datetime("hh:mm AM/PM", t), "03:04 PM");
+        assert_eq!(format_datetime("'at' hh", t), "at 15");
+        assert_eq!(format_datetime("c", t), "2024-03-09 15:04:05");
+        assert_eq!(format_datetime("zzz", t), "000");
         assert_eq!(default_text(t.floor(), &f), "2024-03-09");
     }
 

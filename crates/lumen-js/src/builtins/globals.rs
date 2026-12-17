@@ -156,96 +156,10 @@ pub(super) fn install_console(it: &mut Interp) {
     set_builtin(&it.global, "console", Value::Obj(console));
 }
 
-fn parse_int(s: &str, mut radix: u32) -> f64 {
-    let t = s.trim_matches(is_js_ws);
-    let (neg, mut body) = match t.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
-    };
-    if radix == 0 {
-        if let Some(rest) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-            radix = 16;
-            body = rest;
-        } else {
-            radix = 10;
-        }
-    } else if radix == 16 {
-        if let Some(rest) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-            body = rest;
-        }
-    }
-    if !(2..=36).contains(&radix) {
-        return f64::NAN;
-    }
-    let mut acc = 0.0;
-    let mut any = false;
-    for c in body.chars() {
-        match c.to_digit(radix) {
-            Some(d) => {
-                acc = acc * radix as f64 + d as f64;
-                any = true;
-            }
-            None => break,
-        }
-    }
-    if !any {
-        return f64::NAN;
-    }
-    if neg { -acc } else { acc }
+fn parse_int(s: &str, radix: u32) -> f64 {
+    lumen_common::float::text::parse_integer(s.trim_matches(is_js_ws), radix, true).unwrap_or(f64::NAN)
 }
 
 fn parse_float(s: &str) -> f64 {
-    // StrDecimalLiteral: optional sign, then "Infinity" or digits [. digits] [exponent]. Scan the
-    // longest prefix that is itself a valid literal (so "1ex" -> 1, not NaN from "1e").
-    let t = s.trim_start_matches(is_js_ws);
-    let bytes = t.as_bytes();
-    let mut pos = 0;
-    let neg = match bytes.first() {
-        Some(b'-') => {
-            pos += 1;
-            true
-        }
-        Some(b'+') => {
-            pos += 1;
-            false
-        }
-        _ => false,
-    };
-    if t[pos..].starts_with("Infinity") {
-        return if neg {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    let mut digits = 0;
-    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-        pos += 1;
-        digits += 1;
-    }
-    if pos < bytes.len() && bytes[pos] == b'.' {
-        pos += 1;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            pos += 1;
-            digits += 1;
-        }
-    }
-    if digits == 0 {
-        return f64::NAN;
-    }
-    // An exponent part only counts if at least one digit follows the marker (and optional sign).
-    if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
-        let mut ep = pos + 1;
-        if ep < bytes.len() && matches!(bytes[ep], b'+' | b'-') {
-            ep += 1;
-        }
-        let exp_start = ep;
-        while ep < bytes.len() && bytes[ep].is_ascii_digit() {
-            ep += 1;
-        }
-        if ep > exp_start {
-            pos = ep;
-        }
-    }
-    t[..pos].parse::<f64>().unwrap_or(f64::NAN)
+    lumen_common::float::text::parse_number_prefix(s.trim_start_matches(is_js_ws)).unwrap_or(f64::NAN)
 }

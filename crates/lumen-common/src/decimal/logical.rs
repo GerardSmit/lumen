@@ -1,5 +1,7 @@
 //! Digit-wise logical operations, rotate and shift.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use super::arith::{guard, invalid};
 use super::coef::{Mem, MAX_DIGITS, R};
 use super::{flag, Context, Decimal, Status};
@@ -22,7 +24,7 @@ fn fitted_digits(d: &Decimal, prec: usize) -> Vec<u8> {
 
 fn from_digits(sign: bool, digits: &[u8], exp: i64) -> R<Decimal> {
     let start = digits.iter().position(|&c| c != b'0').unwrap_or(digits.len());
-    let text = std::str::from_utf8(&digits[start..]).map_err(|_| Mem)?;
+    let text = core::str::from_utf8(&digits[start..]).map_err(|_| Mem)?;
     let coef = if text.is_empty() { BigInt::zero() } else { BigInt::parse_dec(text).ok_or(Mem)? };
     Ok(Decimal::finite(sign, coef, exp))
 }
@@ -110,7 +112,7 @@ impl Decimal {
             } else {
                 let t = count as usize;
                 let mut v = digits[t..].to_vec();
-                v.extend(std::iter::repeat(b'0').take(t));
+                v.extend(core::iter::repeat(b'0').take(t));
                 v
             };
             from_digits(self.sign, &out, self.exp)

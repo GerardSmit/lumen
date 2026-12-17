@@ -957,6 +957,23 @@ pub(crate) fn function_free_identifiers(func: &Function) -> Option<std::collecti
 // Compiler
 // ---------------------------------------------------------------------------------------------
 
+thread_local! {
+    static RELAXED_ARGUMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the compiler accepting `arguments` in arrows (read from the enclosing function) and
+/// async functions, and treating `arguments` as unmapped. For targets that have no tree-walker to fall back on.
+pub(crate) fn with_relaxed_arguments<R>(f: impl FnOnce() -> R) -> R {
+    let prev = RELAXED_ARGUMENTS.replace(true);
+    let r = f();
+    RELAXED_ARGUMENTS.set(prev);
+    r
+}
+
+pub(super) fn relaxed() -> bool {
+    RELAXED_ARGUMENTS.get()
+}
+
 /// Compile `func` whole, or `None` if it uses anything outside the v0 subset.
 #[cfg(feature = "compiler")]
 pub fn compile(func: &Function) -> Option<Rc<Chunk>> {
@@ -978,14 +995,17 @@ fn compile_with_derived(func: &Function, force_derived: bool) -> Option<Rc<Chunk
     serialize::note_compile();
     let _mem = crate::memstats::enter(crate::memstats::Cat::Compile);
     let _phase = crate::cpuprof::phase(crate::cpuprof::Phase::Compile);
-    if !bail_log_enabled() {
+    if !bail_capture() {
         return compile_fresh(func, force_derived);
     }
     BAIL_REASON.with(|r| *r.borrow_mut() = None);
     let out = compile_fresh(func, force_derived);
     if out.is_none() {
         let why = BAIL_REASON.with(|r| r.borrow_mut().take());
-        eprintln!("[tier] reason: {}", why.as_deref().unwrap_or("unknown"));
+        if bail_log_enabled() {
+            eprintln!("[tier] reason: {}", why.as_deref().unwrap_or("unknown"));
+        }
+        LAST_BAIL.with(|r| *r.borrow_mut() = why);
     }
     out
 }
@@ -1048,11 +1068,15 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
         .params
         .iter()
         .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
-    if uses_arguments && (func.is_arrow || func.is_async) {
+    let relaxed = RELAXED_ARGUMENTS.get();
+    if uses_arguments && func.is_arrow && relaxed {
+        uses_arguments = false;
+    }
+    if uses_arguments && (func.is_arrow || func.is_async) && !(relaxed && func.is_async) {
         log_bail("fn", "arguments with arrow/async");
         return None;
     }
-    let mapped = !func.params.is_empty() && simple_params && !func.is_strict;
+    let mapped = !func.params.is_empty() && simple_params && !func.is_strict && !relaxed;
     // A parameter named `arguments` shadows the object (none is created).
     if uses_arguments {
         let mut pnames = std::collections::HashSet::new();
@@ -1223,7 +1247,8 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
                     return None;
                 }
             }
-            if !parameters::pattern_exprs_safe(&p.pattern, &banned) {
+            let mut ordered: std::collections::HashSet<String> = banned_owned.clone();
+            if !parameters::pattern_exprs_safe(&p.pattern, &mut ordered) {
                 log_bail("params", "unsafe destructuring parameter expression");
                 return None;
             }
@@ -1363,7 +1388,7 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
             if name != "arguments" && !shadow.contains(name) {
                 c.emit(Op::LoadCallee);
                 if captured.contains(name) {
-                    if !func.is_strict {
+                    if !func.is_strict && !relaxed {
                         log_bail("fn", "captured self-name of a sloppy function expression");
                         return None;
                     }
@@ -1736,20 +1761,32 @@ struct LoopCtx {
 
 /// Debug (`LUMEN_TIER_LOG=1`): report the AST construct a compile bail came from.
 fn log_bail(what: &str, detail: &str) {
+    if bail_capture() {
+        note_bail_reason(|| format!("{what}: {detail}"));
+    }
     if bail_log_enabled() {
         eprintln!("[tier] unsupported {what}: {detail}");
-        note_bail_reason(|| format!("{what}: {detail}"));
     }
 }
 
 thread_local! {
     /// Debug (`LUMEN_TIER_LOG=1`): the innermost construct the current compile bailed on.
     static BAIL_REASON: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static LAST_BAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The construct the last relaxed compile bailed on, once.
+pub(crate) fn take_bail_reason() -> Option<String> {
+    LAST_BAIL.with(|r| r.borrow_mut().take())
+}
+
+fn bail_capture() -> bool {
+    bail_log_enabled() || RELAXED_ARGUMENTS.get()
 }
 
 /// Record `why` as the current compile's bail reason unless an inner one was recorded first.
 fn note_bail_reason(why: impl FnOnce() -> String) {
-    if bail_log_enabled() {
+    if bail_capture() {
         BAIL_REASON.with(|r| {
             let mut r = r.borrow_mut();
             if r.is_none() {
@@ -1776,10 +1813,10 @@ fn bail_log_enabled() -> bool {
 /// Debug-formats an AST node for a bail log line, only when logging is on: a class expression's
 /// Debug output walks every member, and doing that for every bail is measurable.
 fn log_bail_node(what: &str, node: &dyn std::fmt::Debug, width: usize) {
+    if bail_capture() {
+        note_bail_reason(|| format!("{what} {}", node_kind(node)));
+    }
     if bail_log_enabled() {
-        if what != "expr" && what != "stmt" {
-            note_bail_reason(|| format!("{what} {}", node_kind(node)));
-        }
         eprintln!("[tier] unsupported {what}: {:.width$}", format!("{node:?}"));
     }
 }
@@ -2160,8 +2197,11 @@ impl Compiler {
         let spread_at = args.iter().position(|a| !matches!(a, ArrayElem::Item(_)));
         if let Some(k) = spread_at {
             if k != args.len() - 1 || !matches!(args[k], ArrayElem::Spread(_)) {
-                log_bail("expr", "spread argument (non-final)");
-                return Err(Bail);
+                if args.iter().any(|a| matches!(a, ArrayElem::Hole)) {
+                    return Err(Bail);
+                }
+                self.expr(&Expr::Array(args.to_vec()))?;
+                return Ok(true);
             }
         }
         for a in args {
@@ -2287,7 +2327,7 @@ impl Compiler {
                             return Ok(());
                         }
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpreadThis(args.len() as u16));
+                            self.emit(Op::CallSpreadThis(spread_argc(args)));
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
@@ -2307,7 +2347,7 @@ impl Compiler {
                             self.opt_link(2, shorts);
                         }
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpreadThis(args.len() as u16));
+                            self.emit(Op::CallSpreadThis(spread_argc(args)));
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
@@ -2324,7 +2364,7 @@ impl Compiler {
                             self.opt_link(2, shorts);
                         }
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpreadThis(args.len() as u16));
+                            self.emit(Op::CallSpreadThis(spread_argc(args)));
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
@@ -2339,7 +2379,7 @@ impl Compiler {
                             self.opt_link(1, shorts);
                         }
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpread(args.len() as u16));
+                            self.emit(Op::CallSpread(spread_argc(args)));
                         } else {
                             self.emit(Op::Call(args.len() as u16));
                         }
@@ -2399,12 +2439,12 @@ impl Compiler {
             None
         }
     }
-    fn fresh_slot(&mut self, name: &str) -> u16 {
+    pub(super) fn fresh_slot(&mut self, name: &str) -> u16 {
         let slot = self.slot_names.len() as u16;
         self.slot_names.push(Rc::from(name));
         slot
     }
-    fn scope_bind(&mut self, name: &str, slot: u16, is_const: bool) {
+    pub(super) fn scope_bind(&mut self, name: &str, slot: u16, is_const: bool) {
         if self.scopes.is_empty() {
             self.scopes.push(Vec::new());
         }
@@ -4031,7 +4071,7 @@ impl Compiler {
                         if self.apply_args(prop, args)? {
                             // (Emitted the call.)
                         } else if self.call_args(args)? {
-                            self.emit(Op::CallSpreadThis(args.len() as u16));
+                            self.emit(Op::CallSpreadThis(spread_argc(args)));
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
@@ -4045,7 +4085,7 @@ impl Compiler {
                         self.expr(index)?;
                         self.emit(Op::GetMethodElem);
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpreadThis(args.len() as u16));
+                            self.emit(Op::CallSpreadThis(spread_argc(args)));
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
@@ -4069,7 +4109,7 @@ impl Compiler {
                             self.emit(Op::GetPrivateMethod(n));
                         }
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpreadThis(args.len() as u16));
+                            self.emit(Op::CallSpreadThis(spread_argc(args)));
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
@@ -4087,7 +4127,7 @@ impl Compiler {
                         self.expr(index)?;
                         self.emit(Op::SuperMethodElem(lexical));
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpreadThis(args.len() as u16));
+                            self.emit(Op::CallSpreadThis(spread_argc(args)));
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
@@ -4099,7 +4139,7 @@ impl Compiler {
                         let c = self.new_name_cache();
                         self.emit(Op::LoadNameForCall(i, c));
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpreadThis(args.len() as u16));
+                            self.emit(Op::CallSpreadThis(spread_argc(args)));
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
@@ -4112,7 +4152,7 @@ impl Compiler {
                     other => {
                         self.expr(other)?;
                         if self.call_args(args)? {
-                            self.emit(Op::CallSpread(args.len() as u16));
+                            self.emit(Op::CallSpread(spread_argc(args)));
                         } else {
                             self.emit(Op::Call(args.len() as u16));
                         }
@@ -4123,7 +4163,7 @@ impl Compiler {
             Expr::New { callee, args, .. } => {
                 self.expr(callee)?;
                 if self.call_args(args)? {
-                    self.emit(Op::NewSpread(args.len() as u16));
+                    self.emit(Op::NewSpread(spread_argc(args)));
                 } else {
                     self.emit(Op::New(args.len() as u16));
                 }
@@ -4462,3 +4502,11 @@ impl Compiler {
     }
 }
 
+
+/// The operand count of a spread call: a spread that is not last is gathered into one array.
+fn spread_argc(args: &[ArrayElem]) -> u16 {
+    match args.iter().position(|a| !matches!(a, ArrayElem::Item(_))) {
+        Some(k) if k != args.len() - 1 || !matches!(args[k], ArrayElem::Spread(_)) => 1,
+        _ => args.len() as u16,
+    }
+}

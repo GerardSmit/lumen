@@ -1433,6 +1433,7 @@ dependencies = [
 name = "lumen-common"
 version = "0.1.3"
 dependencies = [
+ "adler2",
  "bcrypt",
  "blake2",
  "brotli",
@@ -1451,6 +1452,7 @@ dependencies = [
  "mediatype",
  "memchr",
  "mime_classifier",
+ "miniz_oxide 0.8.9",
  "object",
  "parse-srcset",
  "pbkdf2",

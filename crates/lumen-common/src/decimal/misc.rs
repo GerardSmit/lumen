@@ -1,10 +1,12 @@
 //! Quantization, integral rounding, scaling, neighbours, total ordering and classification.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use super::arith::{cmp_values, guard, invalid, ordering_int, zero_of};
 use super::coef::{self, big, pow10, R};
 use super::{flag, sat, Class, Context, Decimal, Kind, Rounding, Status};
 use crate::bigint::BigInt;
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 fn nan_rank(d: &Decimal) -> u8 {
     match d.kind {

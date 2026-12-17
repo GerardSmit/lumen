@@ -23,39 +23,19 @@ fn fold(args: &[Value], fname: &str, init: u32, f: fn(u32, u32) -> u32) -> LResu
     Ok(r)
 }
 
-fn shift(r: u32, i: i32) -> u32 {
-    if i < 0 {
-        r.checked_shr(i.unsigned_abs()).unwrap_or(0)
-    } else {
-        r.checked_shl(i as u32).unwrap_or(0)
-    }
-}
+use lumen_common::bitfield::{self, FieldError};
 
 fn field_args(f: i32, w: i32, farg: u32) -> LResult<(u32, u32)> {
     let name = if farg == 2 { "extract" } else { "replace" };
-    if f < 0 {
-        return Err(LuauError::rt(format!(
-            "invalid argument #{farg} to '{name}' (field cannot be negative)"
-        )));
-    }
-    if w <= 0 {
-        return Err(LuauError::rt(format!(
-            "invalid argument #{} to '{name}' (width must be positive)",
-            farg + 1
-        )));
-    }
-    if f as i64 + w as i64 > 32 {
-        return Err(LuauError::rt("trying to access non-existent bits"));
-    }
-    Ok((f as u32, w as u32))
-}
-
-fn mask(w: u32) -> u32 {
-    if w >= 32 {
-        u32::MAX
-    } else {
-        (1u32 << w) - 1
-    }
+    bitfield::field(i64::from(f), i64::from(w)).map_err(|e| match e {
+        FieldError::NegativeField => {
+            LuauError::rt(format!("invalid argument #{farg} to '{name}' ({})", e.message()))
+        }
+        FieldError::NonPositiveWidth => {
+            LuauError::rt(format!("invalid argument #{} to '{name}' ({})", farg + 1, e.message()))
+        }
+        FieldError::OutOfRange => LuauError::rt(e.message()),
+    })
 }
 
 #[lumen_bind::module(name = "bit32")]
@@ -84,21 +64,15 @@ pub mod bit32 {
     }
     #[op(coerce)]
     pub fn lshift(x: u32, disp: i32) -> u32 {
-        shift(x, disp)
+        bitfield::shift(x, disp)
     }
     #[op(coerce)]
     pub fn rshift(x: u32, disp: i32) -> u32 {
-        shift(x, disp.wrapping_neg())
+        bitfield::shift(x, disp.wrapping_neg())
     }
     #[op(coerce)]
     pub fn arshift(x: u32, disp: i32) -> u32 {
-        if disp < 0 || x & 0x8000_0000 == 0 {
-            shift(x, disp.wrapping_neg())
-        } else if disp >= 32 {
-            u32::MAX
-        } else {
-            ((x as i32) >> disp) as u32
-        }
+        bitfield::arithmetic_shift(x, disp)
     }
     #[op(coerce)]
     pub fn lrotate(x: u32, disp: i32) -> u32 {
@@ -111,13 +85,12 @@ pub mod bit32 {
     #[op(coerce)]
     pub fn extract(n: u32, field: i32, #[default(1)] width: i32) -> LResult<u32> {
         let (f, w) = field_args(field, width, 2)?;
-        Ok((n >> f) & mask(w))
+        Ok(bitfield::extract(n, f, w))
     }
     #[op(coerce)]
     pub fn replace(n: u32, v: u32, field: i32, #[default(1)] width: i32) -> LResult<u32> {
         let (f, w) = field_args(field, width, 3)?;
-        let m = mask(w);
-        Ok((n & !(m << f)) | ((v & m) << f))
+        Ok(bitfield::replace(n, v, f, w))
     }
     #[op(coerce)]
     pub fn countlz(n: u32) -> u32 {

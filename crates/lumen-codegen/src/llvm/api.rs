@@ -114,6 +114,8 @@ api! {
     LLVMGetEnumAttributeKindForName(Str, usize) -> UInt;
     LLVMCreateEnumAttribute(Context, UInt, u64) -> Attr;
     LLVMAddAttributeAtIndex(Val, UInt, Attr);
+    LLVMRemoveEnumAttributeAtIndex(Val, UInt, UInt);
+    LLVMCountBasicBlocks(Val) -> UInt;
     LLVMBuildArrayAlloca(Builder, Ty, Val, Str) -> Val;
     LLVMBuildGEP2(Builder, Ty, Val, *mut Val, UInt, Str) -> Val;
     LLVMSetDLLStorageClass(Val, UInt);

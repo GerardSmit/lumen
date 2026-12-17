@@ -1,0 +1,1663 @@
+//! Suspension of the dynamic tier: generators, coroutines, tasks, promises and
+//! signals over one [`Fiber`] payload.
+//!
+//! # Model
+//! A compiled body takes a continuation id and returns SUSPENDED to park. The
+//! status travels through every compiled frame to the driver ([`Context::resume_fiber`]).
+//! The park records one id per activation: the innermost activation's own id
+//! comes from `Yield`, `Await` or `Delegate` (imm), and each caller adds its
+//! id with `lumen_v1_continue_at` before it returns SUSPENDED. The driver
+//! then moves the activations and every register word above its base into the
+//! fiber. Resuming copies them back at the current top of the stack and
+//! re-enters the innermost activation, then the next outer one as each finishes.
+//!
+//! * After `Yield` and `Await` the continuation calls `Resumed`, which stores
+//!   the resume values or raises the injected error.
+//! * After `Delegate` the continuation calls `Delegate` again with `c == 1`.
+//! * A caller suspended at a call never sees the resume values: when its callee
+//!   finished the results were delivered by `deliver_results`. An error
+//!   injected into such a caller is pending when it is entered with
+//!   `id | 1 << 31`.
+//! * A function suspended by the `CoroutineYield` intrinsic is a call site too:
+//!   its resume values are delivered to the call's recorded destination.
+//!
+//! Closing a fiber raises [`abi::CANCELLED`] at its suspension point. Handlers
+//! other than finally-like ones must leave it pending. The fiber then finishes
+//! with the value given to the close.
+//!
+//! Promise jobs run in ECMAScript order: every reaction is its own job, a
+//! promise resolved with a native promise adopts it one job later, and an
+//! awaiting fiber always resumes from a job.
+use super::*;
+use super::library::{arg, give, give_all, reserve};
+use crate::exec::Coroutine;
+use core::mem;
+
+const SIGNAL: u32 = 16;
+/// A generator body that also awaits. Its requests wait in `items` as
+/// operation, value and promise triples.
+const ASYNC_GEN: u32 = 17;
+
+const COMBINE_ALL: u32 = 0;
+const COMBINE_RACE: u32 = 1;
+const COMBINE_SETTLED: u32 = 2;
+const COMBINE_ANY: u32 = 3;
+
+/// Set in the id of a continuation that must treat the pending exception as
+/// raised there.
+const RAISED_AT: u32 = 1 << 31;
+
+/// How a run of a fiber ended.
+pub enum Resumption {
+    /// Parked at a yield with these values.
+    Yielded(Vec<Value>),
+    /// Parked at an await of this value.
+    Waiting(Value),
+    /// The body returned these values.
+    Finished(Vec<Value>),
+}
+
+#[derive(Clone)]
+enum Settled {
+    Fulfilled(Value),
+    Rejected(Value),
+}
+
+impl Settled {
+    fn value(&self) -> &Value {
+        match self { Self::Fulfilled(v) | Self::Rejected(v) => v }
+    }
+}
+
+enum Reaction {
+    Then { on_value: Value, on_reason: Value, derived: Value },
+    Finally { callback: Value, derived: Value },
+    Resume(Value),
+    Adopt(Value),
+    Slot { target: Value, index: usize },
+    After { derived: Value, outcome: Settled },
+}
+
+impl Reaction {
+    fn edges(&self) -> [Option<&Value>; 3] {
+        match self {
+            Self::Then { on_value, on_reason, derived } => [Some(on_value), Some(on_reason), Some(derived)],
+            Self::Finally { callback, derived } => [Some(callback), Some(derived), None],
+            Self::Resume(v) | Self::Adopt(v) => [Some(v), None, None],
+            Self::Slot { target, .. } => [Some(target), None, None],
+            Self::After { derived, outcome } => [Some(derived), Some(outcome.value()), None],
+        }
+    }
+}
+
+enum Work {
+    React { reaction: Reaction, outcome: Settled },
+    Adopt { promise: Value, source: Value },
+    Thenable { promise: Value, thenable: Value },
+}
+
+/// The stack image of a parked fiber. Activation bases are relative to its start.
+#[derive(Default)]
+struct Parked {
+    acts: Vec<Activation>,
+    words: Vec<Value>,
+    /// Outermost first.
+    pcs: Vec<u32>,
+    /// The innermost activation parked at a call, not at a fiber service.
+    call_site: bool,
+}
+
+impl Parked {
+    fn edges(&self) -> impl Iterator<Item = &Value> {
+        self.words.iter().chain(self.acts.iter().map(|a| &a.function))
+    }
+}
+
+pub struct Fiber {
+    kind: u32,
+    lazy: bool,
+    handled: bool,
+    function: Value,
+    args: Vec<Value>,
+    /// The named arguments the call gave, for the first activation.
+    named: Value,
+    co: Coroutine<Parked>,
+    /// A fiber or iterator this one forwards resumptions to.
+    delegate: Value,
+    close_value: Value,
+    settled: Option<Settled>,
+    reactions: Vec<Reaction>,
+    /// Slots of a combination, or the handlers of a signal.
+    items: Vec<Value>,
+    remaining: usize,
+    combine: u32,
+    /// An async generator is serving its first request.
+    busy: bool,
+}
+
+impl Fiber {
+    pub(super) fn receiver_kind(&self) -> u8 {
+        if matches!(self.kind, PROMISE | TASK) { abi::ON_PROMISE } else { abi::ON_FIBER }
+    }
+
+    fn new(kind: u32, lazy: bool, function: Value, args: Vec<Value>) -> Self {
+        Self {
+            busy: false, kind, lazy, handled: false, function, args, named: Value::NIL, co: Coroutine::new(Parked::default()),
+            delegate: Value::NIL, close_value: Value::NIL, settled: None, reactions: Vec::new(),
+            items: Vec::new(), remaining: 0, combine: 0,
+        }
+    }
+
+    /// A promise or signal: nothing to run.
+    fn passive(kind: u32) -> Self {
+        let mut fiber = Self::new(kind, false, Value::NIL, Vec::new());
+        let _ = fiber.co.finish();
+        fiber
+    }
+
+    fn edges(&self) -> impl Iterator<Item = &Value> {
+        [&self.function, &self.delegate, &self.close_value, &self.named].into_iter()
+            .chain(self.settled.as_ref().map(Settled::value))
+            .chain(&self.args)
+            .chain(&self.items)
+            .chain(self.reactions.iter().flat_map(Reaction::edges).flatten())
+            .chain(self.co.frame().into_iter().flat_map(Parked::edges))
+    }
+
+    pub(super) fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
+        super::trace(self.edges(), from, limit, visitor)
+    }
+}
+
+/// Run `f` on the fiber of this value.
+#[track_caller]
+fn with_fiber<T>(v: &Value, f: impl FnOnce(&mut Fiber) -> T) -> Option<T> {
+    match &mut v.payload()?.borrow_mut().kind {
+        Kind::Dynamic(Object::Fiber(x)) => Some(f(x)),
+        _ => None,
+    }
+}
+
+#[track_caller]
+fn fiber_kind(v: &Value) -> Option<u32> { with_fiber(v, |f| f.kind) }
+
+/// The receiver kind of a fiber value, for method lookup and type names.
+#[track_caller]
+pub(super) fn fiber_receiver(v: &Value) -> Option<u8> {
+    with_fiber(v, |f| f.receiver_kind())
+}
+
+fn kind_of(flags: u32) -> Option<u32> {
+    let generator = flags & abi::GENERATOR_BODY != 0;
+    let asynchronous = flags & abi::ASYNC_BODY != 0;
+    match (generator, asynchronous) {
+        (true, true) => Some(ASYNC_GEN),
+        (true, false) => Some(GENERATOR),
+        (false, true) => Some(if flags & abi::PROMISE_BODY != 0 { PROMISE } else { TASK }),
+        (false, false) => Some(COROUTINE),
+    }
+}
+
+fn first(values: Vec<Value>) -> Value { values.into_iter().next().unwrap_or(Value::NIL) }
+
+/// An exception in transit: its pending kind and its thrown value.
+struct Thrown {
+    code: u32,
+    value: Value,
+}
+
+impl Thrown {
+    fn duplicate(&self) -> Self { Self { code: self.code, value: self.value.clone() } }
+}
+
+#[derive(Default)]
+enum Input {
+    /// Nothing to deliver.
+    #[default]
+    Delivered,
+    Values(Vec<Value>),
+    Raise(Thrown),
+}
+
+/// Fiber state of one context.
+pub struct Scheduler {
+    current: RefCell<Vec<Value>>,
+    queue: Jobs<Work>,
+    unhandled: RefCell<Vec<Value>>,
+    transfer: RefCell<Vec<Value>>,
+    pcs: RefCell<Vec<u32>>,
+    input: RefCell<Input>,
+    delegating: RefCell<Value>,
+    awaiting: Cell<bool>,
+    service: Cell<bool>,
+    blocked: Cell<u32>,
+    timers: RefCell<Vec<(u64, u64, Value)>>,
+    clock: Cell<u64>,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        let queue = Jobs::default();
+        queue.set_limit(u32::MAX);
+        Self {
+            current: RefCell::new(Vec::new()), queue, unhandled: RefCell::new(Vec::new()),
+            transfer: RefCell::new(Vec::new()), pcs: RefCell::new(Vec::new()),
+            input: RefCell::new(Input::Delivered), delegating: RefCell::new(Value::NIL),
+            awaiting: Cell::new(false), service: Cell::new(false), blocked: Cell::new(0),
+            timers: RefCell::new(Vec::new()), clock: Cell::new(0),
+        }
+    }
+}
+
+/// While alive, nothing may suspend: a native frame is on the stack.
+pub struct Boundary<'a>(&'a Cell<u32>);
+
+impl Drop for Boundary<'_> {
+    fn drop(&mut self) { self.0.set(self.0.get().saturating_sub(1)); }
+}
+
+enum Run {
+    Suspended { values: Vec<Value>, waiting: bool, delegate: Value },
+    Finished(Vec<Value>),
+    Failed(u32),
+}
+
+impl Context {
+    pub(super) fn native_boundary(&self) -> Boundary<'_> {
+        let blocked = &self.state().fibers.blocked;
+        blocked.set(blocked.get() + 1);
+        Boundary(blocked)
+    }
+
+    fn take_thrown(&self) -> Thrown {
+        let code = self.pending.take();
+        let value = self.state().raised.replace(Value::NIL);
+        Thrown { code, value }
+    }
+
+    fn throw(&self, thrown: Thrown) -> u32 {
+        drop(self.state().raised.replace(thrown.value));
+        self.pending.set(thrown.code);
+        EXCEPTION
+    }
+
+    fn single(&self, v: Value) -> Res<Vec<Value>> {
+        let mut out = Vec::new();
+        self.push(&mut out, v)?;
+        Ok(out)
+    }
+
+    fn list_of<const N: usize>(&self, items: [Value; N]) -> Res<Vec<Value>> {
+        let mut out = Vec::new();
+        reserve(self, &mut out, N)?;
+        out.extend(items);
+        Ok(out)
+    }
+
+    fn rest(&self, args: &[Value], from: usize) -> Res<Vec<Value>> {
+        let mut out = Vec::new();
+        reserve(self, &mut out, args.len().saturating_sub(from))?;
+        out.extend(args.iter().skip(from).cloned());
+        Ok(out)
+    }
+
+    fn unsupported<T>(&self) -> Res<T> { Err(self.fail(UNSUPPORTED, abi::MALFORMED)) }
+
+    fn role_name(&self, role: u8, default: &str) -> Res<Value> {
+        let named = self.state().module.kind_names.iter().find(|(k, _)| *k == role).map(|(_, c)| *c);
+        match named {
+            Some(c) => Ok(self.constant(c).clone()),
+            None => self.new_text(default),
+        }
+    }
+
+    fn current_fiber(&self) -> Option<Value> { self.state().fibers.current.borrow().last().cloned() }
+
+    /// The kind of the running fiber when it may suspend here and is one of `kinds`.
+    fn current_yieldable(&self, kinds: &[u32]) -> Res<u32> {
+        let sched = &self.state().fibers;
+        if sched.blocked.get() != 0 { return self.raise(abi::NOT_YIELDABLE); }
+        let kind = self.current_fiber().and_then(|f| fiber_kind(&f));
+        match kind {
+            Some(k) if kinds.contains(&k) => Ok(k),
+            _ => self.raise(abi::NOT_YIELDABLE),
+        }
+    }
+
+    /// Record the park and return SUSPENDED.
+    fn suspend<T>(&self, values: Vec<Value>, waiting: bool, delegate: Value, pc: Option<u32>) -> Res<T> {
+        let sched = &self.state().fibers;
+        if let Some(pc) = pc {
+            self.push(&mut *sched.pcs.borrow_mut(), pc)?;
+        }
+        sched.service.set(pc.is_some());
+        sched.awaiting.set(waiting);
+        let old = sched.transfer.replace(values);
+        drop(old);
+        drop(sched.delegating.replace(delegate));
+        Err(SUSPENDED)
+    }
+
+    // Stack handling.
+
+    fn clear_to(&self, new_top: usize) {
+        let st = self.state();
+        let top = st.top.get();
+        for i in new_top..top {
+            // SAFETY: the owner thread holds no reference into the stack.
+            drop(unsafe { mem::replace(&mut *st.stack[i].get(), Value::NIL) });
+        }
+        if new_top < top { st.top.set(new_top); }
+    }
+
+    /// Pop the returned top activation and give its results to its caller,
+    /// or leave them in the pack when it was the fiber's base activation.
+    fn finish_top(&self, depth: usize) -> Res<()> {
+        let results = self.take_pack();
+        self.pop_activation();
+        if self.state().activations.borrow().len() > depth {
+            self.deliver_results(results)
+        } else {
+            self.set_pack(results);
+            Ok(())
+        }
+    }
+
+    fn reset_stack(&self, depth: usize, start: usize) {
+        while self.state().activations.borrow().len() > depth { self.pop_activation(); }
+        self.clear_to(start);
+    }
+
+    /// Make room for restoring a parked fiber, leaving the fiber untouched.
+    fn reserve_resume(&self, fiber: &Value) -> Res<()> {
+        let st = self.state();
+        let need = with_fiber(fiber, |f| f.co.frame().map(|p| (p.words.len(), p.acts.len()))).flatten();
+        let Some((words, acts)) = need else { return Ok(()) };
+        if st.top.get().saturating_add(words) > st.stack.len() { return self.raise(abi::STACK_LIMIT); }
+        let reserved = st.activations.borrow_mut().try_reserve(acts).is_ok();
+        if reserved { Ok(()) } else { self.exhausted() }
+    }
+
+    /// Copy a parked fiber's words and activations back at the current top.
+    fn restore(&self, parked: &mut Parked) {
+        let st = self.state();
+        let start = st.top.get();
+        let words = mem::take(&mut parked.words);
+        let mut acts = mem::take(&mut parked.acts);
+        let count = words.len();
+        for (i, v) in words.into_iter().enumerate() {
+            // SAFETY: slots above the top are unused; the owner thread holds no reference.
+            drop(unsafe { mem::replace(&mut *st.stack[start + i].get(), v) });
+        }
+        st.top.set(start + count);
+        for a in &mut acts { a.base += start; }
+        st.activations.borrow_mut().extend(acts);
+    }
+
+    /// Move the activations above `depth` and the words above `start` into `parked`.
+    fn park_out(&self, parked: &mut Parked, depth: usize, start: usize, pcs: Vec<u32>, call_site: bool) -> Res<()> {
+        let st = self.state();
+        let top = st.top.get();
+        let count = st.activations.borrow().len().saturating_sub(depth);
+        let mut words = Vec::new();
+        reserve(self, &mut words, top.saturating_sub(start))?;
+        let mut acts = Vec::new();
+        reserve(self, &mut acts, count)?;
+        for i in start..top {
+            // SAFETY: as in `clear_to`.
+            words.push(unsafe { mem::replace(&mut *st.stack[i].get(), Value::NIL) });
+        }
+        st.top.set(start.min(top));
+        acts.extend(st.activations.borrow_mut().drain(depth..));
+        for a in &mut acts { a.base = a.base.saturating_sub(start); }
+        *parked = Parked { acts, words, pcs, call_site };
+        Ok(())
+    }
+
+    /// Run the parked activations, innermost first, until the fiber's base
+    /// activation returns or something suspends or fails.
+    fn run_restored(&self, pcs: &mut Vec<u32>, depth: usize, call_site: bool, input: Input) -> Res<()> {
+        let st = self.state();
+        let sched = &st.fibers;
+        let mut input = input;
+        let mut innermost = true;
+        loop {
+            let Some(mut pc) = pcs.pop() else { return self.raise(abi::MALFORMED) };
+            match mem::take(&mut input) {
+                Input::Raise(t) => {
+                    if innermost && !call_site {
+                        drop(sched.input.replace(Input::Raise(t)));
+                    } else {
+                        self.throw(t);
+                        pc |= RAISED_AT;
+                    }
+                }
+                Input::Values(v) => {
+                    if innermost && call_site { self.deliver_results(v)?; } else { drop(sched.input.replace(Input::Values(v))); }
+                }
+                Input::Delivered => {}
+            }
+            innermost = false;
+            let status = self.run_activation(pc);
+            let leftover = sched.input.replace(Input::Delivered);
+            let result = if status != OK {
+                Err(status)
+            } else if matches!(leftover, Input::Raise(_)) {
+                self.raise(abi::MALFORMED)
+            } else {
+                self.finish_top(depth)
+            };
+            drop(leftover);
+            match result {
+                Ok(()) => {
+                    if st.activations.borrow().len() <= depth { return Ok(()); }
+                }
+                Err(SUSPENDED) => return Err(SUSPENDED),
+                Err(EXCEPTION) => {
+                    self.pop_activation();
+                    if st.activations.borrow().len() <= depth { return Err(EXCEPTION); }
+                    input = Input::Raise(self.take_thrown());
+                }
+                Err(status) => return Err(status),
+            }
+        }
+    }
+
+    /// One uninterrupted run of the fiber's own code.
+    fn run_body(&self, kind: u32, parked: &mut Parked, start: Option<(Value, Vec<Value>)>, input: Input) -> Run {
+        let st = self.state();
+        let sched = &st.fibers;
+        let depth = st.activations.borrow().len();
+        let base = st.top.get();
+        sched.pcs.borrow_mut().clear();
+        sched.awaiting.set(false);
+        sched.service.set(false);
+        let mut pcs = mem::take(&mut parked.pcs);
+        let call_site = parked.call_site;
+        let status = match start {
+            Some((function, args)) if kind == COROUTINE => self.enter(function, args),
+            Some((function, args)) => self.run_closure(function, args),
+            None => {
+                self.restore(parked);
+                self.run_restored(&mut pcs, depth, call_site, input)
+            }
+        };
+        match status {
+            Ok(()) => {
+                self.reset_stack(depth, base);
+                Run::Finished(mem::take(&mut *st.pack.borrow_mut()))
+            }
+            Err(SUSPENDED) => {
+                let mut fresh = mem::take(&mut *sched.pcs.borrow_mut());
+                fresh.reverse();
+                if pcs.try_reserve(fresh.len()).is_err() {
+                    self.reset_stack(depth, base);
+                    return Run::Failed(self.fail(RESOURCE, ALLOCATION));
+                }
+                pcs.extend(fresh);
+                let parked_at_call = !sched.service.get();
+                let count = st.activations.borrow().len().saturating_sub(depth);
+                if pcs.len() != count {
+                    self.reset_stack(depth, base);
+                    return Run::Failed(self.fail(EXCEPTION, abi::MALFORMED));
+                }
+                if let Err(status) = self.park_out(parked, depth, base, pcs, parked_at_call) {
+                    self.reset_stack(depth, base);
+                    return Run::Failed(status);
+                }
+                Run::Suspended {
+                    values: mem::take(&mut *sched.transfer.borrow_mut()),
+                    waiting: sched.awaiting.replace(false),
+                    delegate: sched.delegating.replace(Value::NIL),
+                }
+            }
+            Err(status) => {
+                self.reset_stack(depth, base);
+                Run::Failed(status)
+            }
+        }
+    }
+
+    fn input_of(&self, op: u32, values: Vec<Value>) -> Input {
+        match op {
+            THROW => Input::Raise(Thrown { code: abi::THROWN_VALUE, value: first(values) }),
+            CLOSE => Input::Raise(Thrown { code: abi::CANCELLED, value: Value::NIL }),
+            _ => Input::Values(values),
+        }
+    }
+
+    fn finish_fiber(&self, fiber: &Value) {
+        let old = with_fiber(fiber, |f| (f.co.finish(), mem::replace(&mut f.delegate, Value::NIL)));
+        drop(old);
+    }
+
+    fn park_back(&self, fiber: &Value, parked: Parked) {
+        let _ = with_fiber(fiber, |f| f.co.park(parked));
+    }
+
+    fn forward(&self, delegate: &Value, op: u32, values: Vec<Value>) -> Res<Resumption> {
+        if fiber_kind(delegate).is_some() { return self.resume_fiber(delegate, op, values); }
+        match op {
+            NEXT => match self.advance(delegate)? {
+                Some(v) => Ok(Resumption::Yielded(self.single(v)?)),
+                None => Ok(Resumption::Finished(self.single(Value::NIL)?)),
+            },
+            THROW => self.raise_value(first(values)),
+            _ => Ok(Resumption::Finished(Vec::new())),
+        }
+    }
+
+    /// A fiber that already finished answers like an exhausted iterator.
+    fn resume_finished(&self, fiber: &Value, kind: u32, op: u32, values: Vec<Value>) -> Res<Resumption> {
+        match kind {
+            GENERATOR | ASYNC_GEN => match op {
+                THROW => self.raise_value(first(values)),
+                CLOSE => Ok(Resumption::Finished(values)),
+                _ => Ok(Resumption::Finished(Vec::new())),
+            },
+            TASK | PROMISE => {
+                let outcome = with_fiber(fiber, |f| f.settled.clone()).flatten();
+                match outcome {
+                    Some(Settled::Rejected(r)) => self.raise_value(r),
+                    Some(Settled::Fulfilled(v)) => Ok(Resumption::Finished(self.single(v)?)),
+                    None => Ok(Resumption::Finished(Vec::new())),
+                }
+            }
+            _ if op == CLOSE => Ok(Resumption::Finished(Vec::new())),
+            _ => self.detail(FRAME_STATE, "cannot resume dead coroutine"),
+        }
+    }
+
+    /// Resume the fiber. `op` is NEXT with the sent values, THROW with the
+    /// error as the only value, or CLOSE with the value to finish with.
+    /// An escaped error is pending in the context as `Err(EXCEPTION)`.
+    pub(super) fn resume_fiber(&self, fiber: &Value, op: u32, values: Vec<Value>) -> Res<Resumption> {
+        let Some((kind, running, done)) = with_fiber(fiber, |f| (f.kind, f.co.running(), f.co.done())) else {
+            return self.raise(TYPE);
+        };
+        if kind == SIGNAL { return self.raise(FRAME_STATE); }
+        if running { return self.detail(FRAME_STATE, "cannot resume non-suspended coroutine"); }
+        if done { return self.resume_finished(fiber, kind, op, values); }
+        self.reserve_resume(fiber)?;
+        let sched = &self.state().fibers;
+        let mut current = sched.current.borrow_mut();
+        if current.try_reserve(1).is_err() { drop(current); return self.exhausted(); }
+        current.push(fiber.clone());
+        drop(current);
+        let blocked = sched.blocked.replace(0);
+        let result = self.resume_inner(fiber, kind, op, values);
+        sched.blocked.set(blocked);
+        let popped = sched.current.borrow_mut().pop();
+        drop(popped);
+        result
+    }
+
+    fn resume_inner(&self, fiber: &Value, kind: u32, op: u32, values: Vec<Value>) -> Res<Resumption> {
+        let Some(Some((mut parked, fresh))) = with_fiber(fiber, |f| f.co.begin()) else {
+            return self.raise(FRAME_STATE);
+        };
+        let mut start = None;
+        let mut fwd: Option<(u32, Vec<Value>)> = None;
+        let mut input = Input::Delivered;
+        if fresh {
+            match op {
+                CLOSE => {
+                    self.finish_fiber(fiber);
+                    return Ok(Resumption::Finished(self.single(first(values))?));
+                }
+                THROW => {
+                    self.finish_fiber(fiber);
+                    return self.raise_value(first(values));
+                }
+                _ => {
+                    let taken = with_fiber(fiber, |f| (mem::take(&mut f.function), mem::take(&mut f.args), mem::take(&mut f.named)));
+                    let (function, args, named) = taken.unwrap_or_default();
+                    if !named.is_nil() { *self.state().named.borrow_mut() = named; }
+                    start = Some((function, if kind == COROUTINE { values } else { args }));
+                }
+            }
+        } else {
+            if op == CLOSE {
+                let old = with_fiber(fiber, |f| mem::replace(&mut f.close_value, first(values.clone())));
+                drop(old);
+            }
+            let delegating = with_fiber(fiber, |f| !f.delegate.is_nil()).unwrap_or(false);
+            if delegating { fwd = Some((op, values)); } else { input = self.input_of(op, values); }
+        }
+        loop {
+            if let Some((fop, fvalues)) = fwd.take() {
+                let delegate = with_fiber(fiber, |f| f.delegate.clone()).unwrap_or(Value::NIL);
+                match self.forward(&delegate, fop, fvalues) {
+                    Ok(r @ (Resumption::Yielded(_) | Resumption::Waiting(_))) => {
+                        self.park_back(fiber, parked);
+                        return Ok(r);
+                    }
+                    Ok(Resumption::Finished(v)) => {
+                        drop(with_fiber(fiber, |f| mem::replace(&mut f.delegate, Value::NIL)));
+                        input = if fop == CLOSE { self.input_of(CLOSE, Vec::new()) } else { Input::Values(v) };
+                    }
+                    Err(EXCEPTION) => {
+                        drop(with_fiber(fiber, |f| mem::replace(&mut f.delegate, Value::NIL)));
+                        input = Input::Raise(self.take_thrown());
+                    }
+                    Err(status) => {
+                        self.finish_fiber(fiber);
+                        return Err(status);
+                    }
+                }
+            }
+            match self.run_body(kind, &mut parked, start.take(), mem::take(&mut input)) {
+                Run::Suspended { values, waiting, delegate } => {
+                    if !delegate.is_nil() {
+                        drop(with_fiber(fiber, |f| mem::replace(&mut f.delegate, delegate)));
+                        fwd = Some((NEXT, Vec::new()));
+                        continue;
+                    }
+                    self.park_back(fiber, parked);
+                    return Ok(if waiting { Resumption::Waiting(first(values)) } else { Resumption::Yielded(values) });
+                }
+                Run::Finished(values) => {
+                    self.finish_fiber(fiber);
+                    return Ok(Resumption::Finished(values));
+                }
+                Run::Failed(status) => {
+                    self.finish_fiber(fiber);
+                    if status == EXCEPTION && self.pending.get() == abi::CANCELLED {
+                        self.pending.set(0);
+                        drop(self.state().raised.replace(Value::NIL));
+                        let close = with_fiber(fiber, |f| f.close_value.clone()).unwrap_or(Value::NIL);
+                        return Ok(Resumption::Finished(self.single(close)?));
+                    }
+                    return Err(status);
+                }
+            }
+        }
+    }
+
+    // Creation.
+
+    pub(super) fn new_fiber(&self, function: Value, args: Vec<Value>, flags: u32) -> Res<Value> {
+        let Some(kind) = kind_of(flags) else { return self.unsupported() };
+        let lazy = kind == TASK && self.rules().has(Rules::LAZY_ASYNC);
+        let mut made = Fiber::new(kind, lazy, function, args);
+        made.named = self.state().named.take();
+        let fiber = self.object(Object::Fiber(self.boxed(made)?))?;
+        if matches!(kind, TASK | PROMISE) && !lazy {
+            self.drive_async(&fiber, NEXT, Vec::new())?;
+        }
+        Ok(fiber)
+    }
+
+    fn passive(&self, kind: u32) -> Res<Value> {
+        self.object(Object::Fiber(self.boxed(Fiber::passive(kind))?))
+    }
+
+    fn new_promise(&self) -> Res<Value> { self.passive(PROMISE) }
+
+    fn bound_native(&self, id: Intrinsic, bound: Vec<Value>) -> Res<Value> {
+        let function = Function {
+            index: 0, upvalues: Vec::new(), receiver: Value::HOLE,
+            target: Value::plain(Word::native(id as u32)), arguments: bound, trailing: Vec::new(),
+            defaults: Vec::new(), fields: Value::NIL,
+        };
+        self.object(Object::Function(self.boxed(function)?))
+    }
+
+    /// Resume a task or promise body and apply its outcome.
+    fn drive_async(&self, fiber: &Value, op: u32, values: Vec<Value>) -> Res<()> {
+        let kind = fiber_kind(fiber).unwrap_or(TASK);
+        if kind == ASYNC_GEN {
+            self.agen_step(fiber, op, values)?;
+            return self.agen_pump(fiber);
+        }
+        match self.resume_fiber(fiber, op, values) {
+            Ok(Resumption::Finished(v)) => {
+                let v = first(v);
+                if kind == PROMISE { self.resolve_promise(fiber, v) } else { self.settle(fiber, Settled::Fulfilled(v)) }
+            }
+            Ok(Resumption::Waiting(x)) => {
+                let target = if kind == PROMISE { self.promise_resolve(&x)? } else { x };
+                self.subscribe_any(&target, Reaction::Resume(fiber.clone()))
+            }
+            Ok(Resumption::Yielded(_)) => self.raise(abi::NOT_YIELDABLE),
+            Err(EXCEPTION) => {
+                let reason = self.caught()?;
+                self.settle(fiber, Settled::Rejected(reason))
+            }
+            Err(status) => Err(status),
+        }
+    }
+
+    // Promises.
+
+    fn queue_work(&self, work: Work) -> Res<()> {
+        if self.state().fibers.queue.push(work) { Ok(()) } else { self.exhausted() }
+    }
+
+    fn settle(&self, p: &Value, outcome: Settled) -> Res<()> {
+        let taken = with_fiber(p, |f| {
+            if f.settled.is_some() { return None; }
+            f.settled = Some(outcome.clone());
+            Some((mem::take(&mut f.reactions), f.handled, f.kind))
+        }).flatten();
+        let Some((reactions, handled, kind)) = taken else { return Ok(()) };
+        if matches!(outcome, Settled::Rejected(_)) && !handled && kind == PROMISE && reactions.is_empty() {
+            self.push(&mut *self.state().fibers.unhandled.borrow_mut(), p.clone())?;
+        }
+        for reaction in reactions {
+            self.queue_work(Work::React { reaction, outcome: outcome.clone() })?;
+        }
+        Ok(())
+    }
+
+    /// Run `reaction` when `target` settles. A fiber that never settles (a
+    /// signal) keeps it until it fires it itself.
+    fn subscribe(&self, target: &Value, reaction: Reaction) -> Res<()> {
+        let mut slot = Some(reaction);
+        let state = with_fiber(target, |f| {
+            f.handled = true;
+            if let Some(o) = &f.settled { return Ok(Some(o.clone())); }
+            if f.reactions.try_reserve(1).is_err() { return Err(()); }
+            if let Some(r) = slot.take() { f.reactions.push(r); }
+            Ok(None)
+        });
+        match state {
+            None => self.raise(TYPE),
+            Some(Err(())) => self.exhausted(),
+            Some(Ok(None)) => Ok(()),
+            Some(Ok(Some(outcome))) => {
+                self.state().fibers.unhandled.borrow_mut().retain(|v| !v.same(target));
+                match slot.take() {
+                    Some(reaction) => self.queue_work(Work::React { reaction, outcome }),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    fn subscribe_any(&self, target: &Value, reaction: Reaction) -> Res<()> {
+        if matches!(fiber_kind(target), Some(PROMISE | TASK | SIGNAL)) {
+            self.subscribe(target, reaction)
+        } else {
+            self.queue_work(Work::React { reaction, outcome: Settled::Fulfilled(target.clone()) })
+        }
+    }
+
+    fn resolve_promise(&self, p: &Value, x: Value) -> Res<()> {
+        if with_fiber(p, |f| f.settled.is_some()) != Some(false) { return Ok(()); }
+        if x.same(p) {
+            let _ = self.raise::<()>(TYPE);
+            let reason = self.caught()?;
+            return self.settle(p, Settled::Rejected(reason));
+        }
+        if matches!(fiber_kind(&x), Some(PROMISE | TASK)) {
+            return self.queue_work(Work::Adopt { promise: p.clone(), source: x });
+        }
+        if x.table_kind().is_some() {
+            let name = self.role_name(abi::NAME_THEN, "then")?;
+            match self.lookup(&x, &name) {
+                Ok(Some(then)) if self.is_callable(&then) => {
+                    return self.queue_work(Work::Thenable { promise: p.clone(), thenable: x });
+                }
+                Ok(_) => {}
+                Err(EXCEPTION) => {
+                    let reason = self.caught()?;
+                    return self.settle(p, Settled::Rejected(reason));
+                }
+                Err(status) => return Err(status),
+            }
+        }
+        self.settle(p, Settled::Fulfilled(x))
+    }
+
+    fn promise_resolve(&self, x: &Value) -> Res<Value> {
+        if matches!(fiber_kind(x), Some(PROMISE | TASK)) { return Ok(x.clone()); }
+        let p = self.new_promise()?;
+        self.resolve_promise(&p, x.clone())?;
+        Ok(p)
+    }
+
+    fn promise_reject(&self, reason: Value) -> Res<Value> {
+        let p = self.new_promise()?;
+        self.settle(&p, Settled::Rejected(reason))?;
+        Ok(p)
+    }
+
+    fn then(&self, p: &Value, on_value: Value, on_reason: Value) -> Res<Value> {
+        if !matches!(fiber_kind(p), Some(PROMISE | TASK)) { return self.raise(TYPE); }
+        let derived = self.new_promise()?;
+        let on_value = if self.is_callable(&on_value) { on_value } else { Value::NIL };
+        let on_reason = if self.is_callable(&on_reason) { on_reason } else { Value::NIL };
+        self.subscribe(p, Reaction::Then { on_value, on_reason, derived: derived.clone() })?;
+        Ok(derived)
+    }
+
+    fn finally(&self, p: &Value, callback: Value) -> Res<Value> {
+        if !matches!(fiber_kind(p), Some(PROMISE | TASK)) { return self.raise(TYPE); }
+        let derived = self.new_promise()?;
+        self.subscribe(p, Reaction::Finally { callback, derived: derived.clone() })?;
+        Ok(derived)
+    }
+
+    fn new_executor(&self, executor: &Value) -> Res<Value> {
+        let p = self.new_promise()?;
+        let token = self.object(Object::Cell(Value::bool(false)))?;
+        let resolve = self.bound_native(Intrinsic::PromiseResolver, self.list_of([p.clone(), token.clone()])?)?;
+        let reject = self.bound_native(Intrinsic::PromiseRejecter, self.list_of([p.clone(), token.clone()])?)?;
+        match self.call_free(executor, self.list_of([resolve, reject])?) {
+            Ok(_) => {}
+            Err(EXCEPTION) => {
+                let reason = self.caught()?;
+                if claim(&token) { self.settle(&p, Settled::Rejected(reason))?; }
+            }
+            Err(status) => return Err(status),
+        }
+        Ok(p)
+    }
+
+    fn run_work(&self, work: Work) -> Res<()> {
+        match work {
+            Work::Adopt { promise, source } => self.subscribe(&source, Reaction::Adopt(promise)),
+            Work::Thenable { promise, thenable } => self.run_thenable(promise, thenable),
+            Work::React { reaction, outcome } => self.react(reaction, outcome),
+        }
+    }
+
+    fn run_thenable(&self, promise: Value, thenable: Value) -> Res<()> {
+        let name = self.role_name(abi::NAME_THEN, "then")?;
+        let token = self.object(Object::Cell(Value::bool(false)))?;
+        let attempt = (|| -> Res<()> {
+            let then = self.field(&thenable, &name)?;
+            let resolve = self.bound_native(Intrinsic::PromiseResolver, self.list_of([promise.clone(), token.clone()])?)?;
+            let reject = self.bound_native(Intrinsic::PromiseRejecter, self.list_of([promise.clone(), token.clone()])?)?;
+            self.intrinsic(Intrinsic::CallWithReceiver, self.list_of([then, thenable.clone(), resolve, reject])?)?;
+            Ok(())
+        })();
+        match attempt {
+            Err(EXCEPTION) => {
+                let reason = self.caught()?;
+                if claim(&token) { self.settle(&promise, Settled::Rejected(reason))?; }
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn react(&self, reaction: Reaction, outcome: Settled) -> Res<()> {
+        match reaction {
+            Reaction::Then { on_value, on_reason, derived } => {
+                let (handler, argument, rejected) = match outcome {
+                    Settled::Fulfilled(v) => (on_value, v, false),
+                    Settled::Rejected(r) => (on_reason, r, true),
+                };
+                if handler.is_nil() {
+                    let passed = if rejected { Settled::Rejected(argument) } else { Settled::Fulfilled(argument) };
+                    return self.settle(&derived, passed);
+                }
+                match self.call_free(&handler, self.single(argument)?) {
+                    Ok(result) => self.resolve_promise(&derived, result),
+                    Err(EXCEPTION) => {
+                        let reason = self.caught()?;
+                        self.settle(&derived, Settled::Rejected(reason))
+                    }
+                    Err(status) => Err(status),
+                }
+            }
+            Reaction::Finally { callback, derived } => {
+                if callback.is_nil() || !self.is_callable(&callback) { return self.settle(&derived, outcome); }
+                match self.call_free(&callback, Vec::new()) {
+                    Ok(result) if matches!(fiber_kind(&result), Some(PROMISE | TASK)) => {
+                        self.subscribe(&result, Reaction::After { derived, outcome })
+                    }
+                    Ok(_) => self.settle(&derived, outcome),
+                    Err(EXCEPTION) => {
+                        let reason = self.caught()?;
+                        self.settle(&derived, Settled::Rejected(reason))
+                    }
+                    Err(status) => Err(status),
+                }
+            }
+            Reaction::After { derived, outcome: original } => match outcome {
+                Settled::Fulfilled(_) => self.settle(&derived, original),
+                rejected => self.settle(&derived, rejected),
+            },
+            Reaction::Adopt(target) => self.settle(&target, outcome),
+            Reaction::Resume(waiter) => match outcome {
+                Settled::Fulfilled(v) => self.drive_async(&waiter, NEXT, self.single(v)?),
+                Settled::Rejected(r) => self.drive_async(&waiter, THROW, self.single(r)?),
+            },
+            Reaction::Slot { target, index } => self.combine_step(&target, index, outcome),
+        }
+    }
+
+    fn combine_promises(&self, mode: u32, iterable: &Value) -> Res<Value> {
+        let items = self.collect(iterable)?;
+        let result = self.new_promise()?;
+        let count = items.len();
+        if count == 0 {
+            match mode {
+                COMBINE_ALL | COMBINE_SETTLED => {
+                    let list = self.new_list(abi::LIST, Vec::new())?;
+                    self.settle(&result, Settled::Fulfilled(list))?;
+                }
+                COMBINE_ANY => {
+                    let reason = self.aggregate_error(Vec::new())?;
+                    self.settle(&result, Settled::Rejected(reason))?;
+                }
+                _ => {}
+            }
+            return Ok(result);
+        }
+        let mut slots = Vec::new();
+        reserve(self, &mut slots, count)?;
+        slots.extend((0..count).map(|_| Value::NIL));
+        let old = with_fiber(&result, |f| {
+            f.combine = mode;
+            f.remaining = count;
+            mem::replace(&mut f.items, slots)
+        });
+        drop(old);
+        for (index, item) in items.into_iter().enumerate() {
+            let p = self.promise_resolve(&item)?;
+            self.subscribe(&p, Reaction::Slot { target: result.clone(), index })?;
+        }
+        Ok(result)
+    }
+
+    fn aggregate_error(&self, errors: Vec<Value>) -> Res<Value> {
+        let _ = self.raise::<()>(abi::AGGREGATE);
+        let error = self.caught()?;
+        let list = self.new_list(abi::LIST, errors)?;
+        let name = self.role_name(abi::NAME_ERRORS, "errors")?;
+        self.set_field(&error, &name, list)?;
+        Ok(error)
+    }
+
+    fn settled_entry(&self, outcome: &Settled) -> Res<Value> {
+        let entry = self.new_list(abi::OBJECT, Vec::new())?;
+        let (status, field, value) = match outcome {
+            Settled::Fulfilled(v) => (self.role_name(abi::NAME_FULFILLED, "fulfilled")?, abi::NAME_VALUE, v),
+            Settled::Rejected(r) => (self.role_name(abi::NAME_REJECTED, "rejected")?, abi::NAME_REASON, r),
+        };
+        let name = self.role_name(abi::NAME_STATUS, "status")?;
+        self.set_field(&entry, &name, status)?;
+        let name = self.role_name(field, if field == abi::NAME_VALUE { "value" } else { "reason" })?;
+        self.set_field(&entry, &name, value.clone())?;
+        Ok(entry)
+    }
+
+    /// Store a member of a combination. True when it was the last one.
+    fn store_slot(&self, target: &Value, index: usize, v: Value) -> bool {
+        let stored = with_fiber(target, |f| {
+            let old = f.items.get_mut(index).map(|slot| mem::replace(slot, v));
+            f.remaining = f.remaining.saturating_sub(1);
+            (f.remaining == 0, old)
+        });
+        stored.is_some_and(|(done, _)| done)
+    }
+
+    fn take_slots(&self, target: &Value) -> Vec<Value> {
+        with_fiber(target, |f| mem::take(&mut f.items)).unwrap_or_default()
+    }
+
+    fn combine_step(&self, target: &Value, index: usize, outcome: Settled) -> Res<()> {
+        let mode = with_fiber(target, |f| f.combine).unwrap_or(COMBINE_ALL);
+        match (mode, outcome) {
+            (COMBINE_RACE, outcome) => self.settle(target, outcome),
+            (COMBINE_ALL, Settled::Fulfilled(v)) => {
+                if self.store_slot(target, index, v) {
+                    let list = self.new_list(abi::LIST, self.take_slots(target))?;
+                    self.settle(target, Settled::Fulfilled(list))?;
+                }
+                Ok(())
+            }
+            (COMBINE_ALL, rejected) => self.settle(target, rejected),
+            (COMBINE_SETTLED, outcome) => {
+                let entry = self.settled_entry(&outcome)?;
+                if self.store_slot(target, index, entry) {
+                    let list = self.new_list(abi::LIST, self.take_slots(target))?;
+                    self.settle(target, Settled::Fulfilled(list))?;
+                }
+                Ok(())
+            }
+            (_, fulfilled @ Settled::Fulfilled(_)) => self.settle(target, fulfilled),
+            (_, Settled::Rejected(reason)) => {
+                if self.store_slot(target, index, reason) {
+                    let error = self.aggregate_error(self.take_slots(target))?;
+                    self.settle(target, Settled::Rejected(error))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // Waiting from outside.
+
+    fn run_one_job(&self) -> Res<bool> {
+        let fibers = &self.state().fibers;
+        let Some(work) = fibers.queue.pop() else { return self.fire_timer() };
+        self.run_work(work)?;
+        Ok(true)
+    }
+
+    /// The monotonic clock of the host in milliseconds, or None without one.
+    fn host_milliseconds(&self) -> Option<u64> {
+        let seconds = self.read_clock(0);
+        (seconds > 0.0).then(|| (seconds * 1000.0) as u64)
+    }
+
+    /// With no other work left, wait for the earliest delay and fulfil it. The host's monotonic
+    /// clock is polled when there is one; without it the scheduler's own clock jumps.
+    fn fire_timer(&self) -> Res<bool> {
+        let fibers = &self.state().fibers;
+        let due = {
+            let mut timers = fibers.timers.borrow_mut();
+            let Some(at) = (0..timers.len()).min_by_key(|&i| (timers[i].0, timers[i].1)) else { return Ok(false) };
+            timers.remove(at)
+        };
+        match self.host_milliseconds() {
+            Some(_) => {
+                while self.host_milliseconds().is_some_and(|now| now < due.0) { core::hint::spin_loop(); }
+            }
+            None => fibers.clock.set(fibers.clock.get().max(due.0)),
+        }
+        self.settle(&due.2, Settled::Fulfilled(Value::NIL))?;
+        Ok(true)
+    }
+
+    /// Run jobs until `x` settles. A plain value is its own outcome.
+    fn await_outcome(&self, x: &Value) -> Res<Settled> {
+        loop {
+            match fiber_kind(x) {
+                None => return Ok(Settled::Fulfilled(x.clone())),
+                Some(PROMISE | TASK) => {
+                    let done = with_fiber(x, |f| {
+                        f.handled = true;
+                        f.settled.clone()
+                    }).flatten();
+                    if let Some(outcome) = done {
+                        self.state().fibers.unhandled.borrow_mut().retain(|v| !v.same(x));
+                        return Ok(outcome);
+                    }
+                }
+                _ => {}
+            }
+            if !self.run_one_job()? { return self.raise(FRAME_STATE); }
+        }
+    }
+
+    fn drive_lazy(&self, task: &Value) -> Res<Value> {
+        let mut op = NEXT;
+        let mut values = Vec::new();
+        loop {
+            match self.resume_fiber(task, op, values) {
+                Ok(Resumption::Finished(v)) => {
+                    let v = first(v);
+                    self.settle(task, Settled::Fulfilled(v.clone()))?;
+                    return Ok(v);
+                }
+                Ok(Resumption::Waiting(x)) => {
+                    (op, values) = match self.await_outcome(&x)? {
+                        Settled::Fulfilled(v) => (NEXT, self.single(v)?),
+                        Settled::Rejected(r) => (THROW, self.single(r)?),
+                    };
+                }
+                Ok(Resumption::Yielded(_)) => {
+                    self.run_one_job()?;
+                    (op, values) = (NEXT, Vec::new());
+                }
+                Err(EXCEPTION) => {
+                    let thrown = self.take_thrown();
+                    let copy = thrown.duplicate();
+                    self.throw(thrown);
+                    if let Ok(reason) = self.caught() { self.settle(task, Settled::Rejected(reason))?; }
+                    return Err(self.throw(copy));
+                }
+                Err(status) => return Err(status),
+            }
+        }
+    }
+
+    fn wait_for(&self, x: &Value) -> Res<Value> {
+        let lazy = with_fiber(x, |f| f.lazy && f.settled.is_none() && !f.co.done()).unwrap_or(false);
+        if lazy { return self.drive_lazy(x); }
+        match self.await_outcome(x)? {
+            Settled::Fulfilled(v) => Ok(v),
+            Settled::Rejected(r) => self.raise_value(r),
+        }
+    }
+
+    // Generators and coroutines.
+
+    fn yield_values(&self, values: Vec<Value>, pc: Option<u32>) -> Res<Value> {
+        self.current_yieldable(&[GENERATOR, COROUTINE, ASYNC_GEN])?;
+        self.suspend(values, false, Value::NIL, pc)
+    }
+
+    fn step_object(&self, value: Value, done: bool) -> Res<Value> {
+        let object = self.new_list(abi::OBJECT, Vec::new())?;
+        let name = self.role_name(abi::NAME_VALUE, "value")?;
+        self.set_field(&object, &name, value)?;
+        let name = self.role_name(abi::NAME_DONE, "done")?;
+        self.set_field(&object, &name, Value::bool(done))?;
+        Ok(object)
+    }
+
+    /// Queue a request on an async generator. The result is the promise the
+    /// request settles. A lazy-async module awaits it like any other task.
+    fn agen_request(&self, gen: &Value, op: u32, value: Value) -> Res<Value> {
+        let promise = self.new_promise()?;
+        let queued = with_fiber(gen, |f| {
+            if f.items.try_reserve(3).is_err() { return false; }
+            f.items.push(Value::int(i64::from(op)));
+            f.items.push(value);
+            f.items.push(promise.clone());
+            true
+        });
+        if queued != Some(true) { return self.exhausted(); }
+        self.agen_pump(gen)?;
+        Ok(promise)
+    }
+
+    /// Serve queued requests in order until one has to wait.
+    fn agen_pump(&self, gen: &Value) -> Res<()> {
+        loop {
+            let head = with_fiber(gen, |f| {
+                if f.busy || f.items.len() < 3 { return None; }
+                f.busy = true;
+                Some((f.items[0].clone(), f.items[1].clone()))
+            }).flatten();
+            let Some((op, value)) = head else { return Ok(()) };
+            let op = op.as_index().unwrap_or(0) as u32;
+            self.agen_step(gen, op, self.single(value)?)?;
+        }
+    }
+
+    fn agen_step(&self, gen: &Value, op: u32, values: Vec<Value>) -> Res<()> {
+        match self.resume_fiber(gen, op, values) {
+            Ok(Resumption::Yielded(v)) => self.agen_settle(gen, Ok((first(v), false))),
+            Ok(Resumption::Finished(v)) => self.agen_settle(gen, Ok((first(v), true))),
+            Ok(Resumption::Waiting(x)) => {
+                let p = self.promise_resolve(&x)?;
+                self.subscribe(&p, Reaction::Resume(gen.clone()))
+            }
+            Err(EXCEPTION) => {
+                let reason = self.caught()?;
+                self.agen_settle(gen, Err(reason))
+            }
+            Err(status) => Err(status),
+        }
+    }
+
+    /// Settle the first request. With record iteration the result is a
+    /// `{value, done}` record. Otherwise it is the raw value, and the end of
+    /// the iteration rejects with STOPPED (a close just yields NIL).
+    fn agen_settle(&self, gen: &Value, result: Result<(Value, bool), Value>) -> Res<()> {
+        let taken = with_fiber(gen, |f| {
+            f.busy = false;
+            if f.items.len() < 3 { return None; }
+            let removed: Vec<Value> = f.items.drain(..3).collect();
+            Some(removed)
+        }).flatten();
+        let Some(removed) = taken else { return Ok(()) };
+        let closing = removed[0].as_index() == Some(i64::from(CLOSE));
+        let promise = removed[2].clone();
+        drop(removed);
+        let outcome = match result {
+            Err(reason) => Settled::Rejected(reason),
+            Ok((value, done)) if self.rules().has(Rules::ITERATOR_RECORDS) => {
+                Settled::Fulfilled(self.step_object(value, done)?)
+            }
+            Ok((value, false)) => Settled::Fulfilled(value),
+            Ok((_, true)) if closing => Settled::Fulfilled(Value::NIL),
+            Ok((_, true)) => {
+                let _ = self.raise::<()>(abi::STOPPED);
+                Settled::Rejected(self.caught()?)
+            }
+        };
+        self.settle(&promise, outcome)
+    }
+
+    fn iterator_step(&self, fiber: &Value, op: u32, values: Vec<Value>) -> Res<Value> {
+        if fiber_kind(fiber) == Some(ASYNC_GEN) { return self.agen_request(fiber, op, first(values)); }
+        match self.resume_fiber(fiber, op, values)? {
+            Resumption::Yielded(v) => self.step_object(first(v), false),
+            Resumption::Waiting(x) => self.step_object(x, false),
+            Resumption::Finished(v) => self.step_object(first(v), true),
+        }
+    }
+
+    /// The next value of a generator, or None when it finished. Further
+    /// yielded values go to the pack.
+    pub(super) fn advance_fiber(&self, fiber: &Value) -> Res<Option<Value>> {
+        if fiber_kind(fiber) == Some(ASYNC_GEN) {
+            return Ok(Some(self.agen_request(fiber, NEXT, Value::NIL)?));
+        }
+        match self.resume_fiber(fiber, NEXT, Vec::new())? {
+            Resumption::Yielded(v) => {
+                let head = v.first().cloned();
+                if v.len() > 1 { give(self, v)?; }
+                Ok(head)
+            }
+            Resumption::Waiting(x) => Ok(Some(x)),
+            Resumption::Finished(v) => {
+                *self.state().returned.borrow_mut() = v.into_iter().next().unwrap_or(Value::NIL);
+                Ok(None)
+            }
+
+        }
+    }
+
+    fn fiber_arg(&self, args: &[Value], i: usize) -> Res<Value> {
+        let v = arg(args, i);
+        if fiber_kind(&v).is_some() { Ok(v) } else { self.raise(TYPE) }
+    }
+
+    /// `(kind, status)` of a fiber, or NIL for other values.
+    pub(super) fn fiber_info(&self, v: &Value) -> Res<Value> {
+        let Some(kind) = fiber_kind(v) else { return Ok(Value::NIL) };
+        let status = self.new_text(self.status_text(v))?;
+        let started = with_fiber(v, |f| f.co.started()).unwrap_or(true);
+        self.new_list(abi::TUPLE, alloc::vec![Value::int(i64::from(kind)), status, Value::bool(started)])
+    }
+
+    fn status_text(&self, fiber: &Value) -> &'static str {
+        let (running, done) = with_fiber(fiber, |f| (f.co.running(), f.co.done())).unwrap_or((false, true));
+        if done {
+            "dead"
+        } else if running {
+            if self.current_fiber().is_some_and(|c| c.same(fiber)) { "running" } else { "normal" }
+        } else {
+            "suspended"
+        }
+    }
+
+    fn lua_result(&self, ok: bool, mut values: Vec<Value>) -> Res<Value> {
+        let mut out = Vec::new();
+        reserve(self, &mut out, values.len() + 1)?;
+        out.push(Value::bool(ok));
+        out.append(&mut values);
+        give(self, out)
+    }
+
+    fn step_values(&self, result: Resumption) -> Res<Value> {
+        match result {
+            Resumption::Yielded(v) | Resumption::Finished(v) => {
+                if v.is_empty() { Ok(Value::NIL) } else { give(self, v) }
+            }
+            Resumption::Waiting(x) => Ok(x),
+        }
+    }
+
+    // Signals.
+
+    fn emit(&self, signal: &Value, args: Vec<Value>) -> Res<()> {
+        let count = with_fiber(signal, |f| f.items.len()).unwrap_or(0);
+        let mut handlers = Vec::new();
+        reserve(self, &mut handlers, count)?;
+        let _ = with_fiber(signal, |f| handlers.extend(f.items.iter().cloned()));
+        for handler in handlers {
+            let target = if handler.table_kind() == Some(abi::TUPLE) {
+                let _ = with_fiber(signal, |f| f.items.retain(|h| h.handle() != handler.handle()));
+                super::library::with_items(&handler, |v| v.first().cloned()).flatten().unwrap_or(Value::NIL)
+            } else {
+                handler
+            };
+            self.call_value(&target, self.rest(&args, 0)?)?;
+        }
+        let waiters = with_fiber(signal, |f| mem::take(&mut f.reactions)).unwrap_or_default();
+        for waiter in waiters {
+            let Reaction::Resume(fiber) = waiter else { continue };
+            let sent = match args.len() {
+                0 => Value::NIL,
+                1 => args[0].clone(),
+                _ => self.new_list(abi::LIST, self.rest(&args, 0)?)?,
+            };
+            self.drive_async(&fiber, NEXT, self.single(sent)?)?;
+        }
+        Ok(())
+    }
+
+    /// Library functions of fibers, promises and signals.
+    pub(super) fn fiber_intrinsic(&self, id: Intrinsic, args: Vec<Value>) -> Res<Value> {
+        match id {
+            Intrinsic::CoroutineCreate | Intrinsic::CoroutineWrap => {
+                let function = arg(&args, 0);
+                if !self.is_callable(&function) { return self.raise(abi::NOT_CALLABLE); }
+                let co = self.new_fiber(function, Vec::new(), 0)?;
+                if id == Intrinsic::CoroutineCreate { return Ok(co); }
+                let bound = self.single(co)?;
+                self.bound_native(Intrinsic::CoroutineStep, bound)
+            }
+            Intrinsic::CoroutineResume => {
+                let co = self.fiber_arg(&args, 0)?;
+                match self.resume_fiber(&co, NEXT, self.rest(&args, 1)?) {
+                    Ok(Resumption::Yielded(v) | Resumption::Finished(v)) => self.lua_result(true, v),
+                    Ok(Resumption::Waiting(x)) => self.lua_result(true, self.single(x)?),
+                    Err(EXCEPTION) => {
+                        let error = self.caught()?;
+                        let kept = error.clone();
+                        drop(with_fiber(&co, |f| f.settled.replace(Settled::Rejected(kept))));
+                        self.lua_result(false, self.single(error)?)
+                    }
+                    Err(status) => Err(status),
+                }
+            }
+            Intrinsic::CoroutineStep => {
+                let co = self.fiber_arg(&args, 0)?;
+                let result = self.resume_fiber(&co, NEXT, self.rest(&args, 1)?)?;
+                self.step_values(result)
+            }
+            Intrinsic::CoroutineStatus => {
+                let co = self.fiber_arg(&args, 0)?;
+                self.new_text(self.status_text(&co))
+            }
+            Intrinsic::CoroutineRunning => {
+                let current = self.current_fiber();
+                let main = current.is_none();
+                give_all(self, [current.unwrap_or(Value::NIL), Value::bool(main)])
+            }
+            Intrinsic::CoroutineYield => self.yield_values(args, None),
+            Intrinsic::CoroutineClose => {
+                let co = self.fiber_arg(&args, 0)?;
+                let failed = with_fiber(&co, |f| match &f.settled {
+                    Some(Settled::Rejected(r)) if f.co.done() => Some(r.clone()),
+                    _ => None,
+                }).flatten();
+                if let Some(error) = failed { return self.lua_result(false, self.single(error)?); }
+                match self.resume_fiber(&co, CLOSE, Vec::new()) {
+                    Ok(_) => Ok(Value::bool(true)),
+                    Err(EXCEPTION) => {
+                        let error = self.caught()?;
+                        self.lua_result(false, self.single(error)?)
+                    }
+                    Err(status) => Err(status),
+                }
+            }
+            Intrinsic::CoroutineIsYieldable => {
+                let blocked = self.state().fibers.blocked.get() != 0;
+                let kind = if blocked { None } else { self.current_fiber().and_then(|f| fiber_kind(&f)) };
+                Ok(Value::bool(matches!(kind, Some(GENERATOR | COROUTINE))))
+            }
+            Intrinsic::IteratorNext => {
+                let g = self.fiber_arg(&args, 0)?;
+                self.iterator_step(&g, NEXT, self.rest(&args, 1)?)
+            }
+            Intrinsic::IteratorThrow => {
+                let g = self.fiber_arg(&args, 0)?;
+                self.iterator_step(&g, THROW, self.single(arg(&args, 1))?)
+            }
+            Intrinsic::IteratorReturn => {
+                let g = self.fiber_arg(&args, 0)?;
+                self.iterator_step(&g, CLOSE, self.single(arg(&args, 1))?)
+            }
+            Intrinsic::PromiseNew => {
+                let executor = arg(&args, 0);
+                if !self.is_callable(&executor) { return self.raise(abi::NOT_CALLABLE); }
+                self.new_executor(&executor)
+            }
+            Intrinsic::PromiseResolve => self.promise_resolve(&arg(&args, 0)),
+            Intrinsic::PromiseReject => self.promise_reject(arg(&args, 0)),
+            Intrinsic::PromiseThen => self.then(&arg(&args, 0), arg(&args, 1), arg(&args, 2)),
+            Intrinsic::PromiseCatch => self.then(&arg(&args, 0), Value::NIL, arg(&args, 1)),
+            Intrinsic::PromiseFinally => self.finally(&arg(&args, 0), arg(&args, 1)),
+            Intrinsic::PromiseAll => self.combine_promises(COMBINE_ALL, &arg(&args, 0)),
+            Intrinsic::PromiseRace => self.combine_promises(COMBINE_RACE, &arg(&args, 0)),
+            Intrinsic::PromiseAllSettled => self.combine_promises(COMBINE_SETTLED, &arg(&args, 0)),
+            Intrinsic::PromiseAny => self.combine_promises(COMBINE_ANY, &arg(&args, 0)),
+            Intrinsic::PromiseResolver | Intrinsic::PromiseRejecter => {
+                let promise = arg(&args, 0);
+                if claim(&arg(&args, 1)) {
+                    if id == Intrinsic::PromiseResolver {
+                        self.resolve_promise(&promise, arg(&args, 2))?;
+                    } else {
+                        self.settle(&promise, Settled::Rejected(arg(&args, 2)))?;
+                    }
+                }
+                Ok(Value::NIL)
+            }
+            Intrinsic::SignalNew => {
+                let signal = self.passive(SIGNAL)?;
+                let name = self.single(arg(&args, 0))?;
+                let _ = with_fiber(&signal, |f| f.args = name);
+                Ok(signal)
+            }
+            Intrinsic::SignalName => {
+                let signal = arg(&args, 0);
+                if fiber_kind(&signal) != Some(SIGNAL) { return Ok(Value::NIL); }
+                Ok(with_fiber(&signal, |f| f.args.first().cloned()).flatten().unwrap_or(Value::NIL))
+            }
+            Intrinsic::SignalEmitNamed => {
+                let signal = self.field(&arg(&args, 0), &arg(&args, 1))?;
+                if fiber_kind(&signal) != Some(SIGNAL) { return self.raise(TYPE); }
+                self.emit(&signal, self.rest(&args, 2)?)?;
+                Ok(Value::NIL)
+            }
+            Intrinsic::SignalConnect => {
+                let signal = arg(&args, 0);
+                if fiber_kind(&signal) != Some(SIGNAL) { return self.raise(TYPE); }
+                let handler = arg(&args, 1);
+                if !self.is_callable(&handler) { return self.raise(abi::NOT_CALLABLE); }
+                let handler = if args.len() > 2 && self.to_int(&args[2])? & 4 != 0 { self.new_list(abi::TUPLE, vec![handler])? } else { handler };
+                let stored = with_fiber(&signal, |f| {
+                    if f.items.try_reserve(1).is_err() { return false; }
+                    f.items.push(handler);
+                    true
+                });
+                if stored == Some(true) { Ok(Value::NIL) } else { self.exhausted() }
+            }
+            Intrinsic::SignalEmit => {
+                let signal = arg(&args, 0);
+                if fiber_kind(&signal) != Some(SIGNAL) { return self.raise(TYPE); }
+                self.emit(&signal, self.rest(&args, 1)?)?;
+                Ok(Value::NIL)
+            }
+            Intrinsic::TaskWait | Intrinsic::RunUntilComplete => self.wait_for(&arg(&args, 0)),
+            Intrinsic::PromiseState => {
+                let state = with_fiber(&arg(&args, 0), |f| match &f.settled {
+                    None => 0,
+                    Some(Settled::Fulfilled(_)) => 1,
+                    Some(Settled::Rejected(_)) => 2,
+                });
+                Ok(Value::int(state.unwrap_or(1)))
+            }
+            Intrinsic::PromiseTimer => {
+                let ms = self.to_int(&arg(&args, 0))?.max(0) as u64;
+                let promise = self.new_promise()?;
+                let fibers = &self.state().fibers;
+                let mut timers = fibers.timers.borrow_mut();
+                let order = timers.iter().map(|t| t.1).max().map_or(0, |m| m + 1);
+                let base = self.host_milliseconds().unwrap_or_else(|| fibers.clock.get());
+                timers.push((base.saturating_add(ms), order, promise.clone()));
+                Ok(promise)
+            }
+            Intrinsic::RunJob => Ok(Value::bool(self.run_one_job()?)),
+            Intrinsic::PromiseReason => {
+                let reason = with_fiber(&arg(&args, 0), |f| match &f.settled {
+                    Some(Settled::Rejected(r)) => r.clone(),
+                    _ => Value::NIL,
+                });
+                Ok(reason.unwrap_or(Value::NIL))
+            }
+            _ => self.unsupported(),
+        }
+    }
+}
+
+/// Take the one-shot right of a resolving function pair. False when used.
+fn claim(token: &Value) -> bool {
+    let Some(payload) = token.payload() else { return false };
+    match &mut payload.borrow_mut().kind {
+        Kind::Dynamic(Object::Cell(v)) => {
+            if v.as_bool() == Some(true) { return false; }
+            *v = Value::bool(true);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Drain the job queue for at most `limit` jobs. SUSPENDED means jobs remain.
+/// Once the queue is empty, the reason of an unhandled rejection is raised.
+///
+/// # Safety
+/// `raw` is a live context on its owner thread and `ran` is null or writable.
+pub(super) unsafe fn run_jobs(raw: *mut Context, limit: u32, ran: *mut u32) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return INVALID };
+    if ctx.dynamic.get().is_none() || ctx.pending.get() != 0 { return INVALID; }
+    let sched = &ctx.state().fibers;
+    if sched.queue.set_draining(true) { return INVALID; }
+    let mut count = 0;
+    let mut status = OK;
+    while count < limit {
+        match ctx.run_one_job() {
+            Ok(true) => count += 1,
+            Ok(false) => break,
+            Err(s) => {
+                status = s;
+                break;
+            }
+        }
+    }
+    sched.queue.set_draining(false);
+    if !ran.is_null() { ran.write_unaligned(count); }
+    if status != OK { return status; }
+    if !sched.queue.is_empty() { return SUSPENDED; }
+    let rejected = {
+        let mut unhandled = sched.unhandled.borrow_mut();
+        if unhandled.is_empty() { None } else { Some(unhandled.remove(0)) }
+    };
+    match rejected.and_then(|p| with_fiber(&p, |f| f.settled.clone())).flatten() {
+        Some(outcome) => ctx.raise_value::<()>(outcome.value().clone()).err().unwrap_or(EXCEPTION),
+        None => OK,
+    }
+}
+
+/// Record the continuation id of the caller activation that is about to
+/// return SUSPENDED.
+///
+/// # Safety
+/// Called by compiled code under the module contract.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_continue_at(raw: *mut Context, pc: u32) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return INVALID };
+    if ctx.dynamic.get().is_none() { return INVALID; }
+    match ctx.push(&mut *ctx.state().fibers.pcs.borrow_mut(), pc) {
+        Ok(()) => OK,
+        Err(status) => status,
+    }
+}
+
+service! {
+    /// Park with the values and continue at `imm`.
+    fn lumen_d1_yield(ctx, r, a, b, c, imm) {
+        let values = if b == 0 {
+            let mut values = r.list(ctx, a, c.saturating_sub(a))?;
+            let pack = mem::take(&mut *ctx.state().pack.borrow_mut());
+            reserve(ctx, &mut values, pack.len())?;
+            values.extend(pack);
+            values
+        } else {
+            r.list(ctx, a, b - 1)?
+        };
+        ctx.yield_values(values, Some(imm)).map(drop)
+    }
+
+    /// Deliver the resume values or the injected error.
+    fn lumen_d1_resumed(ctx, r, a, b, c, imm) {
+        let input = ctx.state().fibers.input.replace(Input::Delivered);
+        match input {
+            Input::Raise(thrown) => Err(ctx.throw(thrown)),
+            Input::Values(values) => {
+                if b == 0 {
+                    give(ctx, values)?;
+                } else {
+                    let mut values = values.into_iter();
+                    for i in 0..b - 1 { r.set(a + i, values.next().unwrap_or(Value::NIL)); }
+                }
+                Ok(())
+            }
+            Input::Delivered => Ok(()),
+        }
+    }
+
+    fn lumen_d1_await(ctx, r, a, b, c, imm) {
+        let value = r.get(b);
+        let kind = ctx.current_yieldable(&[TASK, PROMISE, ASYNC_GEN])?;
+        if kind == TASK {
+            match fiber_kind(&value) {
+                Some(PROMISE | TASK) => {
+                    let (outcome, fresh) = with_fiber(&value, |f| {
+                        f.handled = f.settled.is_some() || f.handled;
+                        (f.settled.clone(), f.lazy && !f.co.started())
+                    }).unwrap_or((None, false));
+                    match outcome {
+                        Some(Settled::Fulfilled(v)) => {
+                            r.set(a, v);
+                            return Ok(());
+                        }
+                        Some(Settled::Rejected(reason)) => return ctx.raise_value(reason),
+                        None => {}
+                    }
+                    if fresh { return ctx.suspend(Vec::new(), false, value, Some(imm)); }
+                }
+                Some(_) => {}
+                None => {
+                    r.set(a, value);
+                    return Ok(());
+                }
+            }
+        }
+        let values = ctx.single(value)?;
+        ctx.suspend(values, true, Value::NIL, Some(imm))
+    }
+
+    /// Run the iterator or fiber `R(b)` to its end from the enclosing fiber.
+    fn lumen_d1_delegate(ctx, r, a, b, c, imm) {
+        if c != 0 {
+            let input = ctx.state().fibers.input.replace(Input::Delivered);
+            return match input {
+                Input::Raise(thrown) => Err(ctx.throw(thrown)),
+                Input::Values(values) => {
+                    r.set(a, first(values));
+                    Ok(())
+                }
+                Input::Delivered => {
+                    r.set(a, Value::NIL);
+                    Ok(())
+                }
+            };
+        }
+        ctx.current_yieldable(&[GENERATOR, COROUTINE, TASK, ASYNC_GEN])?;
+        let target = r.get(b);
+        let inner = if matches!(fiber_kind(&target), Some(GENERATOR | COROUTINE | TASK | ASYNC_GEN)) {
+            target
+        } else {
+            let iterator = ctx.iterate(&target, 3)?;
+            r.set(b, iterator.clone());
+            iterator
+        };
+        ctx.suspend(Vec::new(), false, inner, Some(imm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_flags_select_the_fiber_kind() {
+        assert_eq!(kind_of(0), Some(COROUTINE));
+        assert_eq!(kind_of(abi::GENERATOR_BODY), Some(GENERATOR));
+        assert_eq!(kind_of(abi::ASYNC_BODY), Some(TASK));
+        assert_eq!(kind_of(abi::ASYNC_BODY | abi::PROMISE_BODY), Some(PROMISE));
+        assert_eq!(kind_of(abi::ASYNC_BODY | abi::GENERATOR_BODY), Some(ASYNC_GEN));
+    }
+
+    #[test]
+    fn a_fresh_fiber_has_no_edges_and_parked_state_is_empty() {
+        let fiber = Fiber::new(GENERATOR, false, Value::NIL, Vec::new());
+        assert_eq!(fiber.edges().count(), 3);
+        assert!(Fiber::passive(PROMISE).co.done());
+    }
+}

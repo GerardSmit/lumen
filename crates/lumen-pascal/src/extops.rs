@@ -61,10 +61,29 @@ pub const LENGTH: u8 = EXT_BASE + 22;
 pub const SETLEN: u8 = EXT_BASE + 23;
 /// `R(A) = set R(A) with (aux 1) or without (aux 0) ordinal R(B)`. Two words.
 pub const SETBIT: u8 = EXT_BASE + 24;
+/// `R(A) = not R(B)` of a boolean (`NOT` is the integer or `Variant` form).
+pub const NOTB: u8 = EXT_BASE + 25;
+/// `BITS` on two booleans. Two words.
+pub const BOOLBITS: u8 = EXT_BASE + 26;
+/// `R(A) = R(B) op R(C)` on sets: union (aux 0), difference (1) or intersection (2). Two words.
+pub const SETOP: u8 = EXT_BASE + 27;
+/// `MKARR` for a static array: the array is copied by value.
+pub const MKSTATIC: u8 = EXT_BASE + 28;
+/// `SETLEN` of a string.
+pub const SETSTRLEN: u8 = EXT_BASE + 29;
+/// Only in standalone code: the body of library function `aux` of a standalone program. Two words.
+pub const LIBCALL: u8 = EXT_BASE + 30;
+/// Only in standalone code: gives every global its initial value.
+pub const INITGLOBALS: u8 = EXT_BASE + 31;
+/// Throws `erNullVariantError` when `R(A)` is Null.
+pub const NOTNULL: u8 = EXT_BASE + 32;
 
 /// Whether `op` is followed by an auxiliary word.
 pub const fn has_aux(op: u8) -> bool {
-    matches!(op, LDGLOB | STGLOB | BITS | FIELD | SETFIELD | REFFLD | REFGLOB | ISCLS | ASCLS | SETBIT)
+    matches!(
+        op,
+        LDGLOB | STGLOB | BITS | FIELD | SETFIELD | REFFLD | REFGLOB | ISCLS | ASCLS | SETBIT | BOOLBITS | SETOP | LIBCALL
+    )
 }
 
 /// The conversions of [`CONV`]. The integer kinds cut to that many bits (`Byte(300)` is 44).
@@ -93,10 +112,16 @@ pub enum Conv {
     Str,
     /// The code of a character, the ordinal of a boolean, or an integer as it is.
     Ord,
+    /// `Ord` of a value known to be a boolean.
+    OrdBool,
+    /// `Ord` of a value known to be a character.
+    OrdChar,
+    /// A character from a `Variant` that holds a character or a string.
+    CharOf,
 }
 
 impl Conv {
-    pub const ALL: [Conv; 14] = [
+    pub const ALL: [Conv; 17] = [
         Conv::U8,
         Conv::I8,
         Conv::U16,
@@ -111,6 +136,9 @@ impl Conv {
         Conv::Char,
         Conv::Str,
         Conv::Ord,
+        Conv::OrdBool,
+        Conv::OrdChar,
+        Conv::CharOf,
     ];
     pub fn from_u8(c: u8) -> Conv {
         Conv::ALL[c as usize]

@@ -1,0 +1,290 @@
+{
+  "cil/entity_list.cs": {
+    "row": "Grow a List<Vector2>, copy an element out and write it back, look up an entity by string and format a field. Variants: user-defined struct, other list length, second interface implementation.",
+    "groups": [
+      "collections",
+      "objects",
+      "text",
+      "calls"
+    ]
+  },
+  "cil/loop_sum.cs": {
+    "row": "Loop over an aliased double array with a conditional update, with runtime-derived arguments.",
+    "groups": [
+      "control",
+      "collections",
+      "numeric"
+    ]
+  },
+  "gdscript/collections_signals.gd": {
+    "row": "Iterate a collection on an instance and keep a field across a signal wait. Variants: two instances resumed in reverse order.",
+    "groups": [
+      "iteration",
+      "collections",
+      "suspension",
+      "objects"
+    ]
+  },
+  "javascript/async_order.js": {
+    "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
+    "groups": [
+      "suspension",
+      "calls",
+      "control"
+    ]
+  },
+  "javascript/classes.js": {
+    "row": "Build a class hierarchy with private fields, accessors, statics, super calls and instanceof checks. Variants: other hierarchy depth, field initializers versus constructor writes.",
+    "groups": [
+      "objects",
+      "calls",
+      "control"
+    ]
+  },
+  "javascript/classes_builtin.js": {
+    "row": "Use private fields and methods, static blocks, accessors, inheritance from Array, Map and Error, and super calls through a three-level hierarchy.",
+    "groups": [
+      "objects",
+      "calls",
+      "collections"
+    ]
+  },
+  "javascript/closures.js": {
+    "row": "Create counters and memoized functions over captured lets, fresh per-iteration bindings versus shared var, curried calls. Variants: other step, deeper nesting.",
+    "groups": [
+      "calls",
+      "objects",
+      "collections"
+    ]
+  },
+  "javascript/collections_weak.js": {
+    "row": "Fill Maps and Sets, group words, intersect sets, and use WeakMap, WeakSet and WeakRef on a live key. Variants: other sizes, delete during iteration.",
+    "groups": [
+      "collections",
+      "objects",
+      "iteration"
+    ]
+  },
+  "javascript/date_utc.js": {
+    "row": "Build dates from UTC parts, read and set UTC fields across month and year boundaries, parse, serialize and subtract.",
+    "groups": [
+      "numeric",
+      "text",
+      "calls"
+    ]
+  },
+  "javascript/destructuring.js": {
+    "row": "Destructure nested objects and arrays with defaults, rest, computed keys and parameter patterns. Variants: other shapes, missing fields.",
+    "groups": [
+      "objects",
+      "collections",
+      "calls"
+    ]
+  },
+  "javascript/errors.js": {
+    "row": "Throw custom error subclasses through try, catch and finally with returns, rethrows and built-in error kinds. Variants: other nesting.",
+    "groups": [
+      "control",
+      "objects",
+      "calls"
+    ]
+  },
+  "javascript/errors_cause.js": {
+    "row": "Throw and catch built-in and custom errors with causes, order finally blocks, return through finally, aggregate errors and rejected promises.",
+    "groups": [
+      "control",
+      "objects",
+      "suspension"
+    ]
+  },
+  "javascript/generators.js": {
+    "row": "Drive generators with early exit, yield delegation, sent values, finally cleanup and a generator-based iterator. Variants: other limits, infinite source.",
+    "groups": [
+      "iteration",
+      "suspension",
+      "control"
+    ]
+  },
+  "javascript/instance_getter.js": {
+    "row": "Mutate two fields on an instance, iterate a sparse array and call a getter that changes a counter. Variants: other receiver shape, hole versus explicit undefined property.",
+    "groups": [
+      "objects",
+      "collections",
+      "iteration"
+    ]
+  },
+  "javascript/iterators_helpers.js": {
+    "row": "Chain iterator helpers over an infinite generator, delegate with yield*, close generators on break, and destructure custom iterables.",
+    "groups": [
+      "iteration",
+      "calls",
+      "control"
+    ]
+  },
+  "javascript/json_roundtrip.js": {
+    "row": "Stringify and parse nested documents with escapes, indentation, a reviver and malformed input. Variants: other document shape.",
+    "groups": [
+      "text",
+      "collections",
+      "objects"
+    ]
+  },
+  "javascript/labels_switch.js": {
+    "row": "Break and continue labeled loops and blocks and run switch statements with fallthrough, default in the middle and switch(true). Variants: other grids.",
+    "groups": [
+      "control",
+      "iteration",
+      "collections"
+    ]
+  },
+  "javascript/map_set.js": {
+    "row": "Fill and query Map and Set values with mixed key types, iterate, delete and combine sets. Variants: other key mix, other sizes.",
+    "groups": [
+      "collections",
+      "iteration",
+      "objects"
+    ]
+  },
+  "javascript/numbers_bigint.js": {
+    "row": "Format numbers, convert and parse text, shift and divide integers, use BigInt, JSON with replacers and revivers, and stable sorts and array copies.",
+    "groups": [
+      "numeric",
+      "text",
+      "collections"
+    ]
+  },
+  "javascript/promises_timers.js": {
+    "row": "Order immediates, intervals, microtasks and async continuations, and settle all, race, allSettled and any.",
+    "groups": [
+      "suspension",
+      "calls",
+      "control"
+    ]
+  },
+  "javascript/proxy_reflect.js": {
+    "row": "Trap get, set, has, delete, ownKeys, apply and construct on proxies, use Reflect, revocable proxies, freeze, seal and preventExtensions.",
+    "groups": [
+      "objects",
+      "calls",
+      "control"
+    ]
+  },
+  "javascript/regex_text.js": {
+    "row": "Match, test, replace with templates and callbacks, split and scan text with regular expressions. Variants: other patterns, flags.",
+    "groups": [
+      "text",
+      "iteration",
+      "calls"
+    ]
+  },
+  "javascript/regexp_state.js": {
+    "row": "Run global and sticky expressions with lastIndex, read named groups, indices and flag properties, then replace, split, match and matchAll.",
+    "groups": [
+      "text",
+      "collections",
+      "control"
+    ]
+  },
+  "javascript/spread_rest.js": {
+    "row": "Spread arrays, objects, strings and sets into literals and calls, and collect rest parameters. Variants: other lengths, constructor spread.",
+    "groups": [
+      "collections",
+      "calls",
+      "objects"
+    ]
+  },
+  "javascript/string_methods.js": {
+    "row": "Trim, search, slice, pad, compare and convert text and numbers to strings and back. Variants: other inputs, non-ASCII text.",
+    "groups": [
+      "text",
+      "numeric",
+      "collections"
+    ]
+  },
+  "javascript/syntax_mix.js": {
+    "row": "Combine destructuring with defaults and rest, default parameters, tagged templates, labelled loops, optional chaining, logical assignment, spread and switch fallthrough.",
+    "groups": [
+      "control",
+      "calls",
+      "objects"
+    ]
+  },
+  "javascript/typed_arrays.js": {
+    "row": "Read and write ArrayBuffer views through typed arrays and a DataView in both byte orders, clamped and wrapped conversions, TextEncoder and BigInt64Array.",
+    "groups": [
+      "collections",
+      "numeric",
+      "text"
+    ]
+  },
+  "javascript/unicode_strings.js": {
+    "row": "Measure and slice strings with surrogate pairs, case-map, normalize, pad, trim, split, check well-formedness and URI-encode.",
+    "groups": [
+      "text",
+      "iteration"
+    ]
+  },
+  "lua/closure_pcall.lua": {
+    "row": "Mutable upvalue, call through a table, protected call with success flag and error payload. Variants: replaced table method, other argument counts, multiple returns.",
+    "groups": [
+      "calls",
+      "exceptions",
+      "collections"
+    ]
+  },
+  "luau/explicit_instantiation.luau": {
+    "row": "Explicit instantiation with real calls, varargs and result packs. Variants: other receiver and arguments, result count and trailing nil.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
+  "pascal/arrays_alias.pas": {
+    "row": "Copy a fixed array, resize a dynamic array, pass a nested element by reference. Variants: other lower bound, copy versus alias after a write.",
+    "groups": [
+      "collections",
+      "calls",
+      "numeric"
+    ]
+  },
+  "python/split_mutate_catch.py": {
+    "row": "Split a runtime string, mutate a list in a loop, inspect an exception caught from a nested call. Variants: other separator, negative index, shadowed built-in.",
+    "groups": [
+      "text",
+      "collections",
+      "exceptions",
+      "calls"
+    ]
+  },
+  "typescript/abstract_generics.ts": {
+    "row": "Extend an abstract generic class, constrain keys, chain generic methods and call generic helpers.",
+    "groups": [
+      "objects",
+      "calls",
+      "collections"
+    ]
+  },
+  "typescript/enums.ts": {
+    "row": "Model enums as const objects and string unions, switch over members and narrow with type guards and satisfies.",
+    "groups": [
+      "objects",
+      "control",
+      "text"
+    ]
+  },
+  "typescript/generic_records.ts": {
+    "row": "Generic function over an array of typed records with an optional property. Variants: second record layout, absent optional field.",
+    "groups": [
+      "calls",
+      "collections",
+      "objects"
+    ]
+  },
+  "typescript/namespaces.ts": {
+    "row": "Use interfaces, discriminated unions, overloads and optional tuple members over a plain object namespace.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  }
+}

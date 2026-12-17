@@ -335,6 +335,7 @@ pub(super) fn compile(
         let fields = export.fields.join(",");
         let unit_options = Options {
             program: false,
+            dynamic: None,
             function: Some(&export.entry),
             params: (!params.is_empty()).then_some(&params),
             record: (!fields.is_empty()).then_some((&fields, count)),

@@ -541,6 +541,8 @@ struct LlvmFlags<'a> {
     console: Option<&'a str>,
     closed: bool,
     depth: Option<u32>,
+    #[cfg(feature = "llvm-dynamic")]
+    dynamic: Option<Vec<(&'a str, usize)>>,
 }
 
 /// Borrow the target settings directly from the compiled-in catalog. No
@@ -605,6 +607,14 @@ impl<'a> LlvmFlags<'a> {
             }
             "--llvm-params" => self.llvm_params = Some(iter.next().ok_or("--llvm-params requires comma-separated types")?.as_str()),
             "--llvm-closed" => self.closed = true,
+            #[cfg(feature = "llvm-dynamic")]
+            "--llvm-dynamic" => { self.dynamic.get_or_insert_default(); }
+            #[cfg(feature = "llvm-dynamic")]
+            "--llvm-dynamic-export" => {
+                let err = "--llvm-dynamic-export requires name/arity";
+                let (name, arity) = iter.next().and_then(|s| s.split_once('/')).ok_or(err)?;
+                self.dynamic.get_or_insert_default().push((name, arity.parse().map_err(|_| err)?));
+            }
             "--llvm-depth" => {
                 let err = "--llvm-depth requires an integer";
                 self.depth = Some(iter.next().ok_or(err)?.parse::<u32>().map_err(|_| err)?);
@@ -618,6 +628,15 @@ impl<'a> LlvmFlags<'a> {
     }
 
     fn compile(self, project: Project, args: &[String], is_named: bool) -> Result<(), String> {
+        #[cfg(feature = "llvm-dynamic")]
+        let dynamic = self.dynamic;
+        #[cfg(not(feature = "llvm-dynamic"))]
+        let dynamic = None::<Vec<(&str, usize)>>;
+        if dynamic.is_some() && (self.llvm_function.is_some() || self.exports.is_some() || self.closed
+            || self.llvm_params.is_some() || self.llvm_record.is_some())
+        {
+            return Err("--llvm-dynamic compiles a whole program without other export options".into());
+        }
         let Self {
             emit, llvm_opt, llvm_function, exports, llvm_params, llvm_record, llvm_record_count,
             mut llvm_cpu, mut llvm_features, console, closed, depth, ..
@@ -649,7 +668,7 @@ impl<'a> LlvmFlags<'a> {
             return Err("--llvm-depth requires --llvm-closed and a scalar --llvm-function".into());
         }
         if let Some(name) = console {
-            if target.is_some() || llvm_cpu.is_some() || llvm_features.is_some() || (llvm_function.is_none() && exports.is_none()) {
+            if target.is_some() || llvm_cpu.is_some() || llvm_features.is_some() || (llvm_function.is_none() && exports.is_none() && dynamic.is_none()) {
                 return Err("--llvm-console requires --llvm-function or --llvm-exports and selects its own target settings".into());
             }
             if name == "portable" {
@@ -663,7 +682,7 @@ impl<'a> LlvmFlags<'a> {
                 llvm_features = Some(profile.features);
             }
         }
-        if target.is_some() && llvm_function.is_none() && exports.is_none() {
+        if target.is_some() && llvm_function.is_none() && exports.is_none() && dynamic.is_none() {
             return Err("LLVM VM functions require the host runtime layout. Use --llvm-function for a standalone cross-target export".into());
         }
         if target.is_none() && (llvm_cpu.is_some() || llvm_features.is_some()) {
@@ -676,6 +695,7 @@ impl<'a> LlvmFlags<'a> {
                 optimization: llvm_opt.unwrap_or("speed"),
                 function: llvm_function,
                 program: exports.is_some(),
+                dynamic: dynamic.as_deref(),
                 console: console.is_some(),
                 closed,
                 depth,

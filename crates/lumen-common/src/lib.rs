@@ -9,7 +9,10 @@ extern crate alloc;
 #[cfg(all(test, not(feature = "hosted")))]
 #[macro_use]
 extern crate std;
+pub mod hexcolor;
 
+#[cfg(any(feature = "hosted", feature = "portable-regex"))]
+pub mod abort;
 #[cfg(feature = "integer-text")]
 pub mod integer;
 #[cfg(any(feature = "hosted", feature = "portable-numbers"))]
@@ -29,9 +32,9 @@ pub mod image;
 pub mod audio;
 #[cfg(feature = "text-layout")]
 pub mod bidi;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-bigint"))]
 pub mod bigint;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-buffer"))]
 pub mod buffer;
 #[cfg(feature = "caches")]
 pub mod budget;
@@ -39,9 +42,11 @@ pub mod budget;
 pub mod byte_lru;
 #[cfg(feature = "hosted")]
 pub mod bytes;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-civil"))]
 pub mod civil;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-civil"))]
+pub mod datetext;
+#[cfg(feature = "alloc")]
 pub mod codec;
 #[cfg(feature = "graphics")]
 pub mod color;
@@ -71,17 +76,21 @@ pub mod csp_report;
 pub mod reporting;
 #[cfg(feature = "csp")]
 pub mod permissions_policy;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-crc32"))]
 pub mod crc32;
+#[cfg(feature = "portable-deflate")]
+pub mod portable_deflate;
 #[cfg(feature = "crypt")]
 pub mod crypt;
 #[cfg(feature = "python")]
 pub mod csv;
 #[cfg(feature = "hosted")]
 pub mod cycle;
+#[cfg(feature = "alloc")]
+pub mod mro;
 #[cfg(feature = "hosted")]
 pub mod deadline;
-#[cfg(feature = "python")]
+#[cfg(any(feature = "python", feature = "portable-decimal"))]
 pub mod decimal;
 #[cfg(feature = "dedent")]
 pub mod dedent;
@@ -112,15 +121,21 @@ pub mod lazy_index_table;
 pub mod numeric;
 #[cfg(feature = "caches")]
 pub mod generations;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-numbers-text"))]
+pub mod delphi_format;
+#[cfg(any(feature = "hosted", feature = "portable-numbers-text"))]
+pub mod delimited_text;
+#[cfg(any(feature = "hosted", feature = "portable-numbers-text"))]
 pub mod float;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-numbers-text"))]
+pub mod numtext;
+#[cfg(any(feature = "hosted", feature = "portable-buffer", feature = "portable-numbers-text"))]
 pub mod float16;
-#[cfg(feature = "python")]
+#[cfg(any(feature = "python", feature = "portable-numbers-text"))]
 pub mod fmtspec;
 #[cfg(feature = "font")]
 pub mod font;
-#[cfg(feature = "hash")]
+#[cfg(any(feature = "hash", feature = "portable-digest"))]
 pub mod hash;
 #[cfg(feature = "sha2")]
 pub mod integrity;
@@ -142,7 +157,7 @@ pub mod html_autofill;
 pub mod html_numbers;
 #[cfg(feature = "url")]
 pub mod http_body;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "json"))]
 pub mod json;
 #[cfg(feature = "hosted")]
 pub mod limits;
@@ -152,7 +167,7 @@ pub mod raster;
 mod linebreak;
 #[cfg(feature = "python")]
 pub mod lineno;
-#[cfg(feature = "lua-patterns")]
+#[cfg(any(feature = "lua-patterns", feature = "portable-patterns"))]
 pub mod luapat;
 #[cfg(feature = "hosted")]
 pub mod local_tz;
@@ -170,6 +185,8 @@ pub mod svg_number;
 pub mod referrer;
 #[cfg(feature = "mt19937")]
 pub mod mt19937;
+#[cfg(feature = "braces")]
+pub mod braces;
 #[cfg(feature = "web")]
 pub mod multipart;
 #[cfg(feature = "hosted")]
@@ -180,15 +197,15 @@ pub mod pointer;
 pub mod pem;
 #[cfg(feature = "python")]
 pub mod pickle;
-#[cfg(feature = "printf")]
+#[cfg(any(feature = "printf", feature = "portable-numbers-text"))]
 pub mod printf;
 #[cfg(feature = "python")]
 pub mod pypath;
 #[cfg(feature = "python")]
 pub mod pytime;
-#[cfg(feature = "regex")]
+#[cfg(any(feature = "regex", feature = "portable-regex"))]
 pub mod regex;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-numbers-text"))]
 pub mod rounding;
 #[cfg(feature = "web")]
 pub mod performance;
@@ -196,13 +213,28 @@ pub mod performance;
 pub mod scan;
 #[cfg(feature = "html")]
 pub mod scroll;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "portable-search"))]
 pub mod search;
 #[cfg(feature = "python")]
 pub mod siphash;
 #[cfg(feature = "portable-text")]
 pub mod smuggle;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "portable-library")]
+pub mod binary_format;
+#[cfg(feature = "portable-library")]
+pub mod bitfield;
+#[cfg(feature = "portable-library")]
+pub mod pcg;
+#[cfg(all(feature = "portable-library", any(feature = "hosted", feature = "portable-special")))]
+pub mod scalar;
+#[cfg(feature = "portable-library")]
+pub mod textops;
+#[cfg(all(feature = "portable-library", any(feature = "hosted", feature = "portable-special")))]
+pub mod geometry;
+pub mod random;
+#[cfg(feature = "portable-library")]
+pub mod utf8_ops;
+#[cfg(feature = "portable-sort")]
 pub mod sort;
 #[cfg(feature = "hosted")]
 pub mod stack;
@@ -210,7 +242,7 @@ pub mod stack;
 pub mod static_str;
 #[cfg(feature = "html")]
 pub mod toggle_task;
-#[cfg(feature = "strftime")]
+#[cfg(any(feature = "strftime", feature = "portable-civil"))]
 pub mod strftime;
 #[cfg(feature = "hosted")]
 pub mod target;
@@ -234,11 +266,11 @@ pub mod worker;
 #[rustfmt::skip]
 #[cfg(feature = "ucd")]
 pub mod unicode_db;
-#[cfg(feature = "unicode")]
+#[cfg(any(feature = "unicode", feature = "portable-unicode-norm"))]
 pub mod unicode_norm;
-#[cfg(feature = "unicode")]
+#[cfg(any(feature = "unicode", feature = "portable-unicode-norm"))]
 pub mod unicode_norm_impl;
-#[cfg(feature = "unicode")]
+#[cfg(any(feature = "unicode", feature = "portable-unicode-props"))]
 pub mod unicode_props;
 #[cfg(feature = "file-url")]
 pub mod file_url;

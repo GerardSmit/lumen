@@ -276,6 +276,20 @@ impl Index {
         }
     }
 
+    /// As [`Index::new`], reporting an exhausted allocator.
+    fn try_new(buckets: usize) -> Option<Self> {
+        let mut ctrl = Vec::new();
+        ctrl.try_reserve_exact(buckets).ok()?;
+        ctrl.resize(buckets, CTRL_EMPTY);
+        let mut pos = Vec::new();
+        pos.try_reserve_exact(buckets).ok()?;
+        pos.resize(buckets, 0);
+        Some(Index {
+            ctrl: ctrl.into_boxed_slice(),
+            pos: pos.into_boxed_slice(),
+        })
+    }
+
     #[inline]
     fn buckets(&self) -> usize {
         self.ctrl.len()
@@ -414,6 +428,9 @@ pub struct OrderedMap<K, V> {
     /// The last logical cursor [`OrderedMap::next_from_cursor`] returned and the position to
     /// resume from, so stepping over sparse sequence numbers needs no search.
     hint: Cell<(u64, usize)>,
+    /// Whether a removed slot is handed to the next insertion (most recently freed first), so positions never move.
+    reuse: bool,
+    freed: Vec<u32>,
 }
 
 impl<K, V> Default for OrderedMap<K, V> {
@@ -429,6 +446,8 @@ impl<K, V> Default for OrderedMap<K, V> {
             next_seq: 0,
             seqs: Vec::new(),
             hint: Cell::new((u64::MAX, 0)),
+            reuse: false,
+            freed: Vec::new(),
         }
     }
 }
@@ -448,6 +467,11 @@ impl<K, V> OrderedMap<K, V> {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Hand removed slots to later insertions, most recently removed first, instead of appending. Set before filling.
+    pub fn set_reuse(&mut self, on: bool) {
+        self.reuse = on;
     }
 
     /// Reserve a bounded linear map in one fallible allocation. Appending up to
@@ -648,8 +672,29 @@ impl<K, V> OrderedMap<K, V> {
     /// Drop tombstones and rebuild the index for `need` entries, with at least `min_buckets`
     /// buckets (no index if `need` fits a linear scan).
     fn rebuild(&mut self, need: usize, min_buckets: usize) {
-        if self.live != self.entries.len() {
-            let mut kept = Vec::with_capacity(self.live);
+        let _ = self.rebuild_with(need, min_buckets, false);
+    }
+
+    /// As [`OrderedMap::rebuild`]. A `fallible` rebuild allocates everything before changing
+    /// the map and returns false, leaving it untouched, when the allocator refuses.
+    fn rebuild_with(&mut self, need: usize, min_buckets: usize, fallible: bool) -> bool {
+        let wanted = need.max(self.live);
+        let mut kept = Vec::new();
+        let mut prepared = None;
+        if fallible {
+            if self.live != self.entries.len() && kept.try_reserve_exact(self.live).is_err() {
+                return false;
+            }
+            if wanted > LINEAR_MAX {
+                match Index::try_new(buckets_for(wanted).max(min_buckets)) {
+                    Some(index) => prepared = Some(index),
+                    None => return false,
+                }
+            }
+        } else if self.live != self.entries.len() {
+            kept.reserve_exact(self.live);
+        }
+        if self.live != self.entries.len() && !self.reuse {
             for (pos, e) in self.entries.iter().enumerate() {
                 if e.is_live() {
                     kept.push(self.seq_offset(pos));
@@ -677,12 +722,34 @@ impl<K, V> OrderedMap<K, V> {
         self.index = Index::default();
         self.epoch = self.epoch.wrapping_add(1);
         if need.max(self.entries.len()) > LINEAR_MAX {
-            let mut index = Index::new(buckets_for(need.max(self.entries.len())).max(min_buckets));
+            let mut index = prepared.unwrap_or_else(|| {
+                Index::new(buckets_for(need.max(self.entries.len())).max(min_buckets))
+            });
             for (i, e) in self.entries.iter().enumerate() {
+                if e.state() == FREE {
+                    continue;
+                }
                 index.insert(e.hash(), i as u32);
             }
             self.index = index;
         }
+        true
+    }
+
+    /// Make room for `additional` more insertions so that they allocate nothing. Returns false,
+    /// with the map still valid, when the allocator refuses. May compact (see
+    /// [`OrderedMap::generation`]).
+    pub fn try_reserve(&mut self, additional: usize) -> bool {
+        if self.entries.try_reserve(additional).is_err() {
+            return false;
+        }
+        let n = self.entries.len() + additional;
+        if n > LINEAR_MAX && (self.index.is_empty() || n > capacity(self.index.buckets()))
+            && !self.rebuild_with(self.live + additional, 0, true)
+        {
+            return false;
+        }
+        self.seqs.is_empty() || self.seqs.try_reserve(additional).is_ok()
     }
 
     /// Drop every tombstone (moving positions) and resize the index to fit.
@@ -747,6 +814,20 @@ impl<K, V> OrderedMap<K, V> {
     #[inline]
     fn insert_at(&mut self, vacant: Option<Vacant>, hash: u64, key: K, val: V) -> usize {
         let hash = hash & HASH_MASK;
+        if self.reuse {
+            while let Some(pos) = self.freed.pop() {
+                let pos = pos as usize;
+                if self.entries[pos].state() != FREE {
+                    continue;
+                }
+                self.entries[pos] = Slot::new_live(hash, key, val);
+                if !self.index.is_empty() {
+                    self.index.insert(hash, pos as u32);
+                }
+                self.live += 1;
+                return pos;
+            }
+        }
         let n = self.entries.len() + 1;
         if n > LINEAR_MAX && (self.index.is_empty() || n > capacity(self.index.buckets())) {
             self.grow();
@@ -842,7 +923,9 @@ impl<K, V> OrderedMap<K, V> {
     fn take_unindexed(&mut self, pos: usize) -> Entry<K, V> {
         let e = self.entries[pos].take_live();
         self.live -= 1;
-        if self.live == 0 && self.dead == 0 {
+        if self.reuse {
+            self.freed.push(pos as u32);
+        } else if self.live == 0 && self.dead == 0 {
             self.entries.clear();
             self.index = Index::default();
             self.generation = self.generation.wrapping_add(1);
@@ -942,6 +1025,9 @@ impl<K, V> OrderedMap<K, V> {
     /// removals have left it mostly empty. Cheap to call after every removal.
     #[inline]
     pub fn shrink_if_sparse(&mut self) {
+        if self.reuse {
+            return;
+        }
         let buckets = self.index.buckets();
         if buckets > MIN_BUCKETS && self.live < capacity(buckets) / 4 {
             self.shrink();
@@ -958,6 +1044,7 @@ impl<K, V> OrderedMap<K, V> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.freed.clear();
         self.index = Index::default();
         self.live = 0;
         self.dead = 0;
@@ -970,6 +1057,7 @@ impl<K, V> OrderedMap<K, V> {
         let generation = self.generation.wrapping_add(1);
         let next_seq = self.next_seq;
         let old = core::mem::take(self);
+        self.reuse = old.reuse;
         self.generation = generation;
         self.epoch = old.epoch.wrapping_add(1);
         self.seq_base = next_seq;

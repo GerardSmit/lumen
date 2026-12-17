@@ -65,3 +65,4 @@ mod tests {
         assert_eq!(lcm_capped(usize::MAX, usize::MAX - 1, usize::MAX), None);
     }
 }
+

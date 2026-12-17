@@ -165,7 +165,7 @@ impl<'a> Compiler<'a, '_> {
                 Type::Int(t) => How::Op(t.conv()),
                 Type::Real(r) => How::Op(real_conv(*r)),
                 Type::Bool => How::Op(Conv::Bool),
-                Type::Char => How::Op(Conv::Char),
+                Type::Char => How::Op(Conv::CharOf),
                 Type::Str => How::Op(Conv::Str),
                 Type::Enum(_) => How::Op(Conv::Ord),
                 Type::Class(c) => How::As(*c),
@@ -200,6 +200,9 @@ impl<'a> Compiler<'a, '_> {
         let r = self.reg(&v, pos)?;
         let d = self.alloc(pos)?;
         self.at(pos);
+        if matches!(*v.ty, Type::Variant) {
+            self.ext(extops::NOTNULL, r, 0, 0);
+        }
         self.ext(extops::CONV, d, r, c as u8);
         Ok(Val { ty, loc: Loc::Reg(d) })
     }
@@ -331,7 +334,7 @@ impl<'a> Compiler<'a, '_> {
             UnOp::Neg => {
                 self.f().b.abc(Op::Neg, d, r, 0);
             }
-            UnOp::Not => self.ext(extops::NOT, d, r, 0),
+            UnOp::Not => self.ext(if matches!(*v.ty, Type::Bool) { extops::NOTB } else { extops::NOT }, d, r, 0),
         }
         self.wrap(&v.ty, d);
         Ok(Val { ty: v.ty, loc: Loc::Reg(d) })
@@ -392,7 +395,8 @@ impl<'a> Compiler<'a, '_> {
             self.value_into(e, elem, r, true)?;
         }
         self.at(pos);
-        self.ext(extops::MKARR, d, d + 1, items.len() as u8);
+        let make = if matches!(**ty, Type::StaticArray { .. }) { extops::MKSTATIC } else { extops::MKARR };
+        self.ext(make, d, d + 1, items.len() as u8);
         self.f().top = mark + 1;
         Ok(Val { ty: ty.clone(), loc: Loc::Reg(d) })
     }
@@ -467,7 +471,12 @@ impl<'a> Compiler<'a, '_> {
                 return Ok(constant(ty, Value::Int(n)));
             }
         }
-        self.conv(v, Conv::Ord, ty, pos)
+        let how = match &*v.ty {
+            Type::Bool => Conv::OrdBool,
+            Type::Char => Conv::OrdChar,
+            _ => Conv::Ord,
+        };
+        self.conv(v, how, ty, pos)
     }
 
     /// The type of an expression, found by compiling it into a function that is thrown away.
@@ -625,10 +634,20 @@ impl<'a> Compiler<'a, '_> {
             _ => None,
         };
         if let Some(k) = bits {
-            self.ext2(extops::BITS, d, ra, rb, k as u32);
+            let bit_op = if matches!(*ty, Type::Bool) { extops::BOOLBITS } else { extops::BITS };
+            self.ext2(bit_op, d, ra, rb, k as u32);
             if !matches!(k, Bits::And) {
                 self.wrap(&ty, d);
             }
+            return Ok(Val { ty, loc: Loc::Reg(d) });
+        }
+        if matches!(*ty, Type::Set(_)) {
+            let which = match op {
+                BinOp::Add => 0,
+                BinOp::Sub => 1,
+                _ => 2,
+            };
+            self.ext2(extops::SETOP, d, ra, rb, which);
             return Ok(Val { ty, loc: Loc::Reg(d) });
         }
         let (plain, kind) = match op {
@@ -1394,9 +1413,10 @@ impl<'a> Compiler<'a, '_> {
                 let n = self.value_as(&args[1], &int(IntTy::I64))?;
                 let k = self.alloc(pos)?;
                 self.load_const(k, &fill);
+                let set_len = if matches!(*t, Type::Str) { extops::SETSTRLEN } else { extops::SETLEN };
                 if let Place::Slot(Slot::Plain(r)) = p {
                     self.at(pos);
-                    self.ext(extops::SETLEN, r, n, k);
+                    self.ext(set_len, r, n, k);
                 } else {
                     let a = self.alloc(pos)?;
                     self.load_into(&p, a, pos)?;
@@ -1407,7 +1427,7 @@ impl<'a> Compiler<'a, '_> {
                         self.store(&p, nil, pos)?;
                     }
                     self.at(pos);
-                    self.ext(extops::SETLEN, a, n, k);
+                    self.ext(set_len, a, n, k);
                     self.store(&p, a, pos)?;
                 }
                 self.f().top = mark;

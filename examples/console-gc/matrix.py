@@ -179,7 +179,8 @@ def summarize(folders, stages=None):
                                    "Hosted numeric references", "Guest trap source line", "State and SDK failure control",
                                    "C# managed arrays and allocation failures", "Managed storage and language adapters",
                                    "Managed calls, captures and exceptions", "Suspension and host checkpoints",
-                                   "Original reference scripts", "Native, bytecode and reload")):
+                                   "Original reference scripts", "Native, bytecode and reload",
+                                   "Dynamic-tier programs")):
             outcomes = {"success": "OK", "failure": "**FAIL**", "skipped": "skip", "cancelled": "cancel"}
             row = [outcomes.get(stages[p][i], "—") if i < len(stages.get(p, ())) else "—" for p in DEFAULTS]
             lines.append(f"| {stage} | " + " | ".join(row) + " |")

@@ -372,7 +372,7 @@ pub fn load(kind: ElemKind, b: &[u8], order: ByteOrder) -> Scalar {
     }
 }
 
-use crate::float::trunc_i32_wrapping as wrap_int;
+use crate::arithmetic::trunc_i32_wrapping as wrap_int;
 
 /// ToUint8Clamp: NaN and negatives give 0, values above 255 give 255, otherwise round half to
 /// even.
@@ -384,7 +384,7 @@ pub fn clamp_u8(n: f64) -> u8 {
     if n >= 255.0 {
         return 255;
     }
-    let f = n.floor();
+    let f = (n as u32) as f64;
     let r = if f + 0.5 < n {
         f + 1.0
     } else if n < f + 0.5 {

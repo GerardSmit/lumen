@@ -3,6 +3,7 @@
 //! (ties to even on the exact binary value), like glibc and the UCRT.
 
 use crate::float::format::{fixed, significant};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 use crate::rounding::Mode;
 
 /// A parsed conversion specification (everything between `%` and the conversion letter).

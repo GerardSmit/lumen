@@ -8,7 +8,7 @@
 //! be evaluated before the element's value is read, which the store-after-read shape can't
 //! express.
 use super::{Bail, CResult, Compiler, Home, Op};
-use crate::ast::Expr;
+use crate::ast::{ArrayElem, Expr, PropDef};
 
 impl Compiler {
     /// `target = value` with an array/object literal target; `keep`: leave the RHS value (the
@@ -19,6 +19,17 @@ impl Compiler {
         value: &Expr,
         keep: bool,
     ) -> CResult {
+        if super::relaxed() {
+            let mut leaves = Vec::new();
+            if let Some(plain) = self.without_member_leaves(target, &mut leaves).filter(|_| !leaves.is_empty()) {
+                self.destructure_assign(&plain, value, keep)?;
+                for (member, temp) in leaves {
+                    self.assign("=", &member, &Expr::Ident(temp))?;
+                    self.emit(Op::Pop);
+                }
+                return Ok(());
+            }
+        }
         let pat = crate::parser::destructuring_target(target).ok_or(Bail)?;
         self.expr(value)?;
         if keep {
@@ -28,6 +39,49 @@ impl Compiler {
         let r = self.destructure_store(&pat, crate::ast::DeclKind::Var);
         self.assign_mode = saved;
         r
+    }
+
+    /// `target` with every member leaf replaced by a hidden local that receives the value; the
+    /// member assignments follow the destructuring.
+    fn without_member_leaves(&mut self, target: &Expr, leaves: &mut Vec<(Expr, String)>) -> Option<Expr> {
+        Some(match target {
+            Expr::Member { optional: false, .. } | Expr::Index { optional: false, .. } => {
+                let name = format!("%dleaf{}%", leaves.len());
+                let slot = self.fresh_slot(&name);
+                self.scope_bind(&name, slot, false);
+                leaves.push((target.clone(), name.clone()));
+                Expr::Ident(name)
+            }
+            Expr::Assign { op: "=", target: inner, value } => Expr::Assign {
+                op: "=",
+                target: Box::new(self.without_member_leaves(inner, leaves)?),
+                value: value.clone(),
+            },
+            Expr::Array(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for el in elems {
+                    out.push(match el {
+                        ArrayElem::Hole => ArrayElem::Hole,
+                        ArrayElem::Item(t) => ArrayElem::Item(self.without_member_leaves(t, leaves)?),
+                        ArrayElem::Spread(t) => ArrayElem::Spread(self.without_member_leaves(t, leaves)?),
+                    });
+                }
+                Expr::Array(out)
+            }
+            Expr::Object(props) => {
+                let mut out = Vec::with_capacity(props.len());
+                for p in props {
+                    out.push(match p {
+                        PropDef::KeyValue { key, value } => PropDef::KeyValue { key: key.clone(), value: self.without_member_leaves(value, leaves)? },
+                        PropDef::Cover { key, value } => PropDef::Cover { key: key.clone(), value: value.clone() },
+                        PropDef::Proto(value) => PropDef::Proto(self.without_member_leaves(value, leaves)?),
+                        other => other.clone(),
+                    });
+                }
+                Expr::Object(out)
+            }
+            other => other.clone(),
+        })
     }
 
     /// Assignment-mode leaf: PutValue(name, <top of stack>), consuming it.

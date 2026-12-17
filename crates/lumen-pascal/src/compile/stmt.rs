@@ -288,15 +288,16 @@ impl<'a> Compiler<'a, '_> {
             Place::Slot(Slot::Plain(r)) if plain => r,
             _ => self.alloc(pos)?,
         };
+        let ord = if matches!(*t, Type::Bool) { Conv::OrdBool } else { Conv::OrdChar };
         if !plain {
-            self.ext(extops::CONV, limit, limit, Conv::Ord as u8);
+            self.ext(extops::CONV, limit, limit, ord as u8);
         }
         let start = self.f().b.pc();
         let mark = self.f().top;
         self.at(pos);
         self.load_into(&p, i, pos)?;
         if !plain {
-            self.ext(extops::CONV, i, i, Conv::Ord as u8);
+            self.ext(extops::CONV, i, i, ord as u8);
         }
         let done = self.f().b.cmp_jump(if down { Op::JumpIfLt } else { Op::JumpIfGt }, i, limit, false);
         self.enter_loop();
@@ -306,7 +307,7 @@ impl<'a> Compiler<'a, '_> {
         self.at(pos);
         self.load_into(&p, i, pos)?;
         if !plain {
-            self.ext(extops::CONV, i, i, Conv::Ord as u8);
+            self.ext(extops::CONV, i, i, ord as u8);
         }
         self.f().b.abc(if down { Op::SubI64 } else { Op::AddI64 }, i, i, one);
         let end = if plain {

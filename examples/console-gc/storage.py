@@ -180,10 +180,7 @@ def publish(folder, suite, group, headers, report, controls, index, parts, extra
 def assemble(folder, suite, **inputs):
     # Never replay a previous successful image after a compiler failure.
     folder.mkdir(parents=True, exist_ok=True)
-    for path in [folder, *folder.glob("part-*")]:
-        (path / "batch.json").unlink(missing_ok=True)
-        for platform in cases.TARGETS:
-            (path / platform / "cases.json").unlink(missing_ok=True)
+    cases.clear_batches(folder)
     report, accepted, complete, extra = managed_inputs.collect(folder, suite, **inputs)
     if complete and suite.name == "suspension":
         # The first image also runs cross-language controls. Keep every
@@ -248,10 +245,7 @@ def main(resume=None):
     flags = cases.emit_batches(batches, args.only)
     if args.archive_dir:
         import ci
-        if args.config:
-            flags.extend(["--config", args.config])
-        ci.script("ci.py", "--target-dir", folder.parent, "--only", *args.only, "--archive-dir",
-                  args.archive_dir, "--timeout", str(args.timeout), *flags)
+        ci.run_cases(folder.parent, args.archive_dir, args.only, args.timeout, flags, args.config)
     return int(not complete)
 
 

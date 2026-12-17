@@ -26,6 +26,20 @@ number-map = ["lumen-vm/aot-number-map"]
 array-sum = ["lumen-vm/aot-array-sum"]
 calls = ["managed", "lumen-vm/aot-call", "lumen-vm/aot-exception", "lumen-vm/aot-string"]
 suspension = ["lumen-vm/aot-jobs", "lumen-vm/aot-delegate", "lumen-vm/aot-observe"]
+# General tier shared by every frontend: tagged registers and uniform services.
+dynamic = ["lumen-vm/aot-dynamic", "lumen-vm/aot-fiber"]
+# Optional codecs of the dynamic tier. Programs that use neither stay smaller without them.
+dynamic-codecs = ["dynamic", "lumen-vm/aot-json", "lumen-vm/aot-regex", "lumen-vm/aot-buffer", "lumen-vm/aot-bigint"]
+# zlib, deflate and gzip of the dynamic tier; select it for programs that import zlib or gzip.
+dynamic-compress = ["dynamic-codecs", "lumen-vm/aot-compress"]
+# Message digests and HMAC of the dynamic tier; select it for programs that import hashlib, hmac or random with text seeds.
+dynamic-digest = ["dynamic-codecs", "lumen-vm/aot-digest"]
+# Decimal arithmetic of the dynamic tier; select it for programs that import decimal.
+dynamic-decimal = ["dynamic-codecs", "lumen-vm/aot-decimal"]
+# Unicode normalization of the dynamic tier (String.Normalize).
+dynamic-normalize = ["dynamic", "lumen-vm/aot-normalize"]
+# Name the origin of every runtime error on the error channel.
+trace = ["dynamic", "lumen-vm/aot-trace"]
 portable = ["lumen-vm/aot-init", "lumen-vm/aot-traps", "lumen-vm/aot-math"]
 minimal = ["lumen-vm/gc-minimal"]
 # The cross builds already require nightly for build-std. Also make their

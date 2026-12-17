@@ -9,6 +9,7 @@
 use super::charclass::{Builtin, BuiltinSet, CharClass, Flavor, PreMap};
 use super::ir::Node;
 use super::program::{Options, Regex};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
 pub const MAGIC: u32 = 20230612;
 pub const MAXREPEAT: u32 = u32::MAX;
@@ -331,7 +332,7 @@ impl Decoder<'_> {
         top: bool,
         stop_at_jump: bool,
     ) -> Res<(Node, usize)> {
-        if crate::stack::exhausted() {
+        if super::limits::stack_exhausted() {
             return Err(SreError::Limit(super::NEST_ERROR.into()));
         }
         if to > self.code.len() {

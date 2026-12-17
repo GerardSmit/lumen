@@ -1,6 +1,8 @@
 //! The MT19937 Mersenne Twister with the seeding and output conversions CPython's `_random` uses,
 //! so seeded sequences match bit for bit. No OS calls: entropy is supplied by the caller.
 
+use alloc::vec::Vec;
+
 pub const N: usize = 624;
 const M: usize = 397;
 const MATRIX_A: u32 = 0x9908_b0df;
@@ -130,6 +132,10 @@ impl Mt19937 {
 
     pub fn state(&self) -> (&[u32; N], usize) {
         (&self.state, self.index)
+    }
+
+    pub fn from_state(state: [u32; N], index: usize) -> Self {
+        Mt19937 { state, index: index.min(N) }
     }
 
     pub fn set_state(&mut self, state: [u32; N], index: usize) {

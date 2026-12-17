@@ -79,6 +79,12 @@ fn sci(args: core::fmt::Arguments<'_>) -> Digits {
     d
 }
 
+/// Shortest digits of `|v|` that read back as the same single-precision value; `v` must be
+/// finite and nonzero.
+pub fn shortest_f32(v: f32) -> Digits {
+    sci(format_args!("{:e}", v.abs()))
+}
+
 /// Shortest digits of `|v|`; `v` must be finite and nonzero.
 pub fn shortest(v: f64) -> Digits {
     let v = v.abs();

@@ -70,7 +70,29 @@ aot-table = ["aot-managed", "portable-table"]
 # of the compiler. Integer and interned-key tables retain their u32 layout.
 aot-number-map = ["aot-table"]
 aot-observe = ["aot-managed"]
+# Tagged registers, tables, calls and library functions for programs whose
+# types are only known at run time. Suspension is a separate choice.
+aot-dynamic = ["aot-record", "aot-call", "aot-string", "aot-table", "portable-bytecode", "dep:libm", "dep:lumen-common", "lumen-common/portable-numbers", "lumen-common/portable-numbers-text", "lumen-common/portable-search", "lumen-common/portable-patterns", "lumen-common/portable-sort", "lumen-common/portable-library", "lumen-common/portable-special", "lumen-common/ecma-math", "lumen-common/portable-civil", "lumen-common/mt19937", "lumen-common/braces"]
+# Report every runtime error with its origin on the error channel.
+aot-trace = ["aot-dynamic"]
+# Integer overflow can promote to arbitrary precision, as the module's rules ask.
+aot-bigint = ["aot-dynamic", "lumen-common/portable-bigint"]
+aot-fiber = ["aot-dynamic", "portable-coro", "aot-jobs"]
+# JSON text and regular expressions over the shared lumen-common cores. Each is opt-in so a
+# program without them links neither the parser, the writer nor the matcher and its tables.
+aot-json = ["aot-dynamic", "lumen-common/json"]
+aot-regex = ["aot-dynamic", "lumen-common/portable-regex"]
+aot-buffer = ["aot-dynamic", "lumen-common/portable-buffer", "lumen-common/portable-crc32"]
+# zlib, deflate and gzip over `miniz_oxide`: off by default, selected with the dynamic codecs.
+aot-compress = ["aot-buffer", "lumen-common/portable-deflate"]
+# Message digests and HMAC over the RustCrypto crates: off by default, selected with the dynamic codecs.
+aot-digest = ["aot-buffer", "lumen-common/portable-digest"]
+# Decimal arithmetic over the shared decimal core: off by default, selected with the dynamic codecs.
+aot-decimal = ["aot-bigint", "lumen-common/portable-decimal"]
+# Unicode normalization tables for String.Normalize; a program that does not normalize links none.
+aot-normalize = ["aot-dynamic", "lumen-common/portable-unicode-norm"]
 aot-lowering = ["llvm", "aot-abi"]
+aot-dynamic-lowering = ["aot-lowering"]
 aot-map-lowering = ["aot-lowering"]
 aot-list-lowering = ["aot-lowering"]
 aot-sum-lowering = ["aot-list-lowering"]

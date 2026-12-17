@@ -515,6 +515,18 @@ pub fn host_components(v: &Value) -> Option<Vec<Value>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The named properties of a host value, in order.
+pub fn host_fields(v: &Value, names: &[&str]) -> Option<Vec<Value>> {
+    let hc = host_class(v).filter(|_| matches!(v, Value::Host(_)))?;
+    names
+        .iter()
+        .map(|n| {
+            let f = hc.getters.get(*n).cloned()?;
+            with_rt(|rt| rt.call_fn(&f, std::slice::from_ref(v)).ok()).flatten()
+        })
+        .collect()
+}
+
 /// Install every function of module `M` as a global (utility functions).
 pub fn install_globals<M: Module<Gd>>(rt: &mut Runtime) {
     let items = ModuleItems::<Gd>::of::<M>();

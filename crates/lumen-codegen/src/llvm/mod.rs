@@ -25,6 +25,11 @@ use api::*;
 use std::ffi::{CStr, CString};
 use std::ptr;
 
+/// Basic blocks from which a function is optimized by near-linear passes only. Several
+/// passes of the full pipelines are quadratic in the blocks, and generated code this long
+/// is start-up code, such as the body of a source module.
+const LARGE_FUNCTION: u32 = 1500;
+
 pub use contract::{Import, Unwind};
 pub use target::TargetSpec;
 
@@ -41,6 +46,8 @@ pub struct Module {
     source: Option<String>,
     // Signature and native-pointer arguments for previously defined local callees.
     locals: std::collections::BTreeMap<u32, (crate::ir::Signature, abi::Abi)>,
+    // Locals that other definitions may call before their own body exists.
+    declared: std::collections::BTreeSet<u32>,
 }
 
 impl Drop for Module {
@@ -97,6 +104,7 @@ impl Module {
                 machine: Machine::NULL,
                 tuning: None,
                 locals: Default::default(),
+                declared: Default::default(),
                 contract: Default::default(),
                 source: None,
                 #[cfg(feature = "llvm-loop-simd")]
@@ -170,7 +178,8 @@ impl Module {
             sig.params.pop();
         }
         let abi = abi::Abi::private(self, &sig, indices, values)?;
-        if self.locals.contains_key(&id) {
+        let known = self.locals.get(&id);
+        if known.is_some_and(|(sig, _)| !self.declared.contains(&id) || *sig != function.sig) {
             return Err(format!("duplicate LLVM local id {id}"));
         }
         // Make the checked signature available to a self call during lowering.
@@ -178,8 +187,22 @@ impl Module {
         self.locals.insert(id, (sig, abi.clone()));
         if let Err(why) = lower::define(self, name, function, &abi, frame_bytes, Some(no_inline)) {
             self.locals.remove(&id);
+            self.declared.remove(&id);
             return Err(why);
         }
+        self.declared.remove(&id);
+        Ok(())
+    }
+
+    /// Let functions defined before the numeric local `id` call it.
+    pub fn declare_local(&mut self, id: u32, sig: &crate::ir::Signature) -> Result<(), String> {
+        if id >= crate::atomics::ADD32 || self.contract.functions.contains_key(&id) || self.locals.contains_key(&id) {
+            return Err(format!("reserved LLVM local id {id}"));
+        }
+        let abi = abi::Abi::private(self, sig, &[], &[])?;
+        lower::declare(self, &CString::new(format!("lumen_local_{id}")).unwrap(), sig, &abi);
+        self.locals.insert(id, (sig.clone(), abi));
+        self.declared.insert(id);
         Ok(())
     }
 
@@ -277,6 +300,19 @@ impl Module {
         Ok(())
     }
 
+    unsafe fn run_passes(&mut self, pipeline: &CStr) -> Result<(), String> {
+        // A null machine selects target-independent optimizations. LLVMGetErrorMessage consumes
+        // the error and returns an owned message.
+        let options = (self.api.LLVMCreatePassBuilderOptions)();
+        let error = (self.api.LLVMRunPasses)(self.raw, pipeline.as_ptr(), self.machine, options);
+        (self.api.LLVMDisposePassBuilderOptions)(options);
+        if error == Error::NULL { return Ok(()); }
+        let ptr = (self.api.LLVMGetErrorMessage)(error);
+        let text = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        (self.api.LLVMDisposeErrorMessage)(ptr);
+        Err(format!("LLVM optimization failed: {text}"))
+    }
+
     pub fn optimize(&mut self, level: Optimization) -> Result<(), String> {
         self.verify()?;
         let pipeline = match level {
@@ -284,18 +320,26 @@ impl Module {
             Optimization::Speed => c"default<O3>",
             Optimization::Size => c"default<Oz>",
         };
-        // SAFETY: the module is verified. A null machine selects target-independent
-        // optimizations. LLVMGetErrorMessage consumes the error and returns an owned message.
+        // SAFETY: the module is verified and its functions stay alive. The pipelines keep them.
         unsafe {
-            let options = (self.api.LLVMCreatePassBuilderOptions)();
-            let error =
-                (self.api.LLVMRunPasses)(self.raw, pipeline.as_ptr(), self.machine, options);
-            (self.api.LLVMDisposePassBuilderOptions)(options);
-            if error != Error::NULL {
-                let ptr = (self.api.LLVMGetErrorMessage)(error);
-                let text = CStr::from_ptr(ptr).to_string_lossy().into_owned();
-                (self.api.LLVMDisposeErrorMessage)(ptr);
-                return Err(format!("LLVM optimization failed: {text}"));
+            let api = self.api;
+            let kind = |name: &str| (api.LLVMGetEnumAttributeKindForName)(name.as_ptr().cast(), name.len());
+            let (skip, keep) = (kind("optnone"), kind("noinline"));
+            let mut large = Vec::new();
+            let mut f = (api.LLVMGetFirstFunction)(self.raw);
+            while f != Val::NULL {
+                if (api.LLVMCountBasicBlocks)(f) > LARGE_FUNCTION {
+                    for attribute in [skip, keep] {
+                        (api.LLVMAddAttributeAtIndex)(f, u32::MAX, (api.LLVMCreateEnumAttribute)(self.context, attribute, 0));
+                    }
+                    large.push(f);
+                }
+                f = (api.LLVMGetNextFunction)(f);
+            }
+            self.run_passes(pipeline)?;
+            if !large.is_empty() {
+                for f in large { (api.LLVMRemoveEnumAttributeAtIndex)(f, u32::MAX, skip); }
+                self.run_passes(c"function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>)")?;
             }
         }
         self.verify()
@@ -364,6 +408,7 @@ impl Module {
                 machine: Machine::NULL,
                 tuning: None,
                 locals: Default::default(),
+                declared: Default::default(),
                 contract: Default::default(),
                 source: None,
                 #[cfg(feature = "llvm-loop-simd")]

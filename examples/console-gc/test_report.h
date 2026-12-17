@@ -18,6 +18,9 @@
 #elif LUMEN_TEST_SITE
 extern unsigned lumen_test_cases(unsigned char *codes,
     void (*report)(unsigned, const void *, const void *, const void *));
+#elif LUMEN_TEST_HEAP
+/* Address and size of the memory left over, and the native stack in bytes. */
+extern unsigned lumen_test_cases(unsigned char *codes, const uint32_t *heap);
 #elif LUMEN_TEST_TRAP
 extern unsigned lumen_test_cases(unsigned char *codes, void (*report)(unsigned));
 #else
@@ -38,6 +41,23 @@ static uint32_t zero_ticks(void) { return 0; }
 #endif
 #define LUMEN_TEST_CLOCK zero_ticks
 #define device_end_stage() ((void)0)
+#endif
+
+#if LUMEN_TEST_HEAP
+#include <stdlib.h>
+/* The SDK keeps a part of its heap for the report. */
+static const uint32_t *spare_memory(void) {
+    static uint32_t heap[3];
+    size_t bytes = 16u << 20;
+    void *block;
+    while (!(block = malloc(bytes + bytes / 8)) && bytes > 4096) bytes -= bytes / 8;
+    free(block);
+    block = malloc(bytes);
+    heap[0] = (uint32_t)(uintptr_t)block;
+    heap[1] = block ? (uint32_t)bytes : 0;
+    heap[2] = LUMEN_TEST_STACK;
+    return heap;
+}
 #endif
 
 static unsigned char test_loop(int small) {
@@ -167,6 +187,8 @@ static void lumen_report(void) {
     device_end_stage();
 #elif LUMEN_TEST_SDK
     count += lumen_test_cases(codes + count, LUMEN_SDK_QUERY);
+#elif LUMEN_TEST_HEAP
+    count += lumen_test_cases(codes + count, spare_memory());
 #elif LUMEN_EXTRA_CASES
     count += lumen_test_cases(codes + count);
 #endif

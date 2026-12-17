@@ -44,6 +44,8 @@
 //! string bytes directly (the optimizing tier only reads them) needs no invalidation.
 
 use alloc::alloc::{alloc, dealloc, Layout};
+#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
 
@@ -129,7 +131,7 @@ impl ViewHdr {
     }
 }
 
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
 /// A lazy concatenation: `left + right` until something reads the bytes, then a counted
 /// reference to the one flat buffer holding them (`left`/`right` released). `h.len` is the
 /// total byte length from the start. Chains are flattened and dropped iteratively, so a
@@ -434,7 +436,7 @@ impl StrCore {
 
     #[inline]
     fn data(&self) -> *const u8 {
-        #[cfg(feature = "hosted")]
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
         {
             let cap = self.hdr().cap.get();
             if cap & (VIEW | CONS) != 0 {
@@ -445,28 +447,29 @@ impl StrCore {
     }
 
     #[inline(never)]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     fn data_indirect(&self, cap: u32) -> *const u8 {
         unsafe {
+            #[cfg(feature = "hosted")]
             if cap & VIEW != 0 {
-                (*(self.p.as_ptr() as *const ViewHdr)).data()
-            } else {
-                (self.flat_buffer().as_ptr() as *const u8).add(HDR)
+                return (*(self.p.as_ptr() as *const ViewHdr)).data();
             }
+            let _ = cap;
+            (self.flat_buffer().as_ptr() as *const u8).add(HDR)
         }
     }
 
     /// Whether this string is a lazy concatenation not flattened yet or already flattened
     /// (see the module docs).
     #[inline]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     pub fn is_cons(&self) -> bool {
         self.hdr().cap.get() & CONS != 0
     }
 
     /// The encoding layer's bits of a concatenation node ([`CONS_LAYER_BITS`]); 0 otherwise.
     #[inline]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     pub fn cons_layer_bits(&self) -> u32 {
         if !self.is_cons() {
             return 0;
@@ -475,19 +478,36 @@ impl StrCore {
     }
 
     /// The flat buffer of a concatenation node, building it on the first read.
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     fn flat_buffer(&self) -> NonNull<Header> {
+        match self.try_flat_buffer() {
+            Some(f) => f,
+            None => alloc::alloc::handle_alloc_error(layout(self.hdr().len.get())),
+        }
+    }
+
+    /// Build the flat buffer of a concatenation node now; false when memory is exhausted (the
+    /// node is left as it was). Every read of the bytes that follows a success is infallible.
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    pub fn try_flatten(&self) -> bool {
+        !self.is_cons() || self.try_flat_buffer().is_some()
+    }
+
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    fn try_flat_buffer(&self) -> Option<NonNull<Header>> {
         debug_assert!(self.is_cons());
         let c = unsafe { &*(self.p.as_ptr() as *const ConsHdr) };
         if let Some(f) = c.flat.get() {
-            return f;
+            return Some(f);
         }
         let total = self.hdr().len.get() as usize;
-        let out = StrCore::alloc(b"", total as u32);
+        let out = StrCore::try_alloc(b"", total as u32)?;
+        let mut stack: Vec<NonNull<Header>> = Vec::new();
+        stack.try_reserve(8).ok()?;
+        stack.push(self.p);
         unsafe {
             let dst = (out.p.as_ptr() as *mut u8).add(HDR);
             let mut at = 0;
-            let mut stack = vec![self.p];
             while let Some(n) = stack.pop() {
                 let nh = n.as_ref();
                 let leaf = if nh.cap.get() & CONS != 0 {
@@ -495,8 +515,9 @@ impl StrCore {
                     match nc.flat.get() {
                         Some(f) => f,
                         None => {
-                            stack.push(nc.right.get().expect("unflattened node"));
-                            stack.push(nc.left.get().expect("unflattened node"));
+                            stack.try_reserve(2).ok()?;
+                            stack.push(nc.right.get()?);
+                            stack.push(nc.left.get()?);
                             continue;
                         }
                     }
@@ -510,15 +531,13 @@ impl StrCore {
             }
             debug_assert_eq!(at, total);
             out.hdr().len.set(total as u32);
-            if self.hdr().spare.get() & CONS_ASCII != 0 {
-                out.mark_ascii();
-            }
+            out.and_ascii(self.hdr().spare.get() & CONS_ASCII != 0);
             let (l, r) = (c.left.take(), c.right.take());
             let flat = out.p;
             core::mem::forget(out);
             c.flat.set(Some(flat));
             release_all([l, r]);
-            flat
+            Some(flat)
         }
     }
 
@@ -527,7 +546,7 @@ impl StrCore {
     /// a node would be made: `None` refuses it (the encoding cannot join these bytes as they
     /// are), `Some(bits)` gives the node's [`CONS_LAYER_BITS`].
     #[inline]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     pub fn cons_with(
         a: &StrCore,
         b: &StrCore,
@@ -540,25 +559,25 @@ impl StrCore {
         let bits = layer()?;
         debug_assert!(bits & !CONS_LAYER_BITS == 0);
         let total = u32::try_from(total).ok().filter(|&t| t <= CAP_MASK)?;
-        Some(StrCore::cons_node(a, b, total, bits))
+        StrCore::cons_node(a, b, total, bits)
     }
 
     /// [`StrCore::cons_with`] for an encoding without layer bits.
     #[inline]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     pub fn cons(a: &StrCore, b: &StrCore) -> Option<StrCore> {
         StrCore::cons_with(a, b, || Some(0))
     }
 
-    #[cfg(feature = "hosted")]
-    fn cons_node(a: &StrCore, b: &StrCore, total: u32, mut spare: u32) -> StrCore {
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    fn cons_node(a: &StrCore, b: &StrCore, total: u32, mut spare: u32) -> Option<StrCore> {
         if a.ascii_hint() && b.ascii_hint() {
             spare |= CONS_ASCII;
         }
         unsafe {
+            #[cfg(feature = "hosted")]
             let _mem = mem_category();
-            let p = alloc(Layout::new::<ConsHdr>()) as *mut ConsHdr;
-            let p = NonNull::new(p).expect("allocation failed");
+            let p = NonNull::new(alloc(Layout::new::<ConsHdr>()) as *mut ConsHdr)?;
             bump(&a.hdr().strong);
             bump(&b.hdr().strong);
             p.as_ptr().write(ConsHdr {
@@ -572,7 +591,7 @@ impl StrCore {
                 right: Cell::new(Some(b.p)),
                 flat: Cell::new(None),
             });
-            StrCore { p: p.cast() }
+            Some(StrCore { p: p.cast() })
         }
     }
 
@@ -720,13 +739,15 @@ impl StrCore {
     }
 
     #[cold]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     unsafe fn drop_indirect(&mut self, cap: u32) {
+        #[cfg(feature = "hosted")]
         if cap & VIEW != 0 {
             self.drop_view();
-        } else {
-            release_all([Some(self.p)]);
+            return;
         }
+        let _ = cap;
+        release_all([Some(self.p)]);
     }
 
     /// Free a view whose last reference is going: unregister it and release its root.
@@ -809,7 +830,7 @@ impl StrCore {
     /// buffer (built here).
     #[inline]
     fn hash_header(&self) -> &Header {
-        #[cfg(feature = "hosted")]
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
         if self.is_cons() {
             return unsafe { &*self.flat_buffer().as_ptr() };
         }
@@ -851,7 +872,7 @@ impl StrCore {
     /// The cached hash if computed (0 otherwise); never flattens.
     #[inline]
     fn hash_if_known(&self) -> u32 {
-        #[cfg(feature = "hosted")]
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
         if self.is_cons() {
             let c = unsafe { &*(self.p.as_ptr() as *const ConsHdr) };
             return c.flat.get().map_or(0, |f| unsafe { f.as_ref() }.spare.get());
@@ -913,7 +934,7 @@ impl Drop for StrCore {
         let s = h.strong.get();
         if s == 1 {
             let cap = h.cap.get();
-            #[cfg(feature = "hosted")]
+            #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
             if cap & (VIEW | CONS) != 0 {
                 unsafe { self.drop_indirect(cap) };
                 return;
@@ -925,11 +946,14 @@ impl Drop for StrCore {
     }
 }
 
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
 /// Release one reference to each of `nodes`, freeing the ones that were the last and, for a
 /// concatenation node, the references it held — iteratively, however deep the chain.
 unsafe fn release_all<const N: usize>(nodes: [Option<NonNull<Header>>; N]) {
-    let mut stack: Vec<NonNull<Header>> = nodes.into_iter().flatten().collect();
+    // A drop cannot fail: when the pending list cannot grow, the unreached nodes leak.
+    let mut stack: Vec<NonNull<Header>> = Vec::new();
+    if stack.try_reserve(N).is_err() { return; }
+    stack.extend(nodes.into_iter().flatten());
     while let Some(n) = stack.pop() {
         let h = n.as_ref();
         let strong = h.strong.get();
@@ -943,9 +967,8 @@ unsafe fn release_all<const N: usize>(nodes: [Option<NonNull<Header>>; N]) {
         let cap = h.cap.get();
         if cap & CONS != 0 {
             let c = &*(n.as_ptr() as *const ConsHdr);
-            stack.extend(c.left.take());
-            stack.extend(c.right.take());
-            stack.extend(c.flat.take());
+            let children = [c.left.take(), c.right.take(), c.flat.take()];
+            if stack.try_reserve(3).is_ok() { stack.extend(children.into_iter().flatten()); }
             dealloc(n.as_ptr() as *mut u8, Layout::new::<ConsHdr>());
         } else {
             drop(StrCore { p: n });

@@ -42,7 +42,7 @@ pub(super) fn define(
     }
     // LLVM requires one phi input per predecessor, even when two edges with
     // different arguments start at the very same switch or branch.
-    crate::legalize::split_critical_edges(&mut f);
+    crate::legalize::split_parallel_edges(&mut f);
     let cfg = crate::cfg::Cfg::new(&f);
     // The verifier checks operands. The instruction array can also be edited
     // in place, so validate its result slots before calling the C builders.
@@ -62,8 +62,9 @@ pub(super) fn define(
     // SAFETY: all handles below are private to the same live LLVM context.
     // The verified graph fixes the types and arities of every builder call.
     unsafe {
+        let declared = (api.LLVMGetNamedFunction)(module.raw, symbol.as_ptr());
         if module.contract.reserved(&symbol)
-            || (api.LLVMGetNamedFunction)(module.raw, symbol.as_ptr()) != Val::NULL
+            || declared != Val::NULL && (local.is_none() || (api.LLVMIsDeclaration)(declared) == 0)
             || (api.LLVMGetNamedGlobal)(module.raw, symbol.as_ptr()) != Val::NULL
         {
             return Err(format!("duplicate LLVM symbol {symbol:?}"));
@@ -90,7 +91,9 @@ pub(super) fn define(
             abi,
             locals: &module.locals,
         };
-        cx.fun = (api.LLVMAddFunction)(cx.raw, symbol.as_ptr(), cx.signature(&sig, abi));
+        cx.fun = if declared != Val::NULL { declared } else {
+            (api.LLVMAddFunction)(cx.raw, symbol.as_ptr(), cx.signature(&sig, abi))
+        };
         if module.source.is_some() {
             let first = f.layout.iter().flat_map(|b| &f.blocks[b.index()].insts)
                 .map(|&i| f.position(i).line).filter(|&line| line != 0).min().unwrap_or(0);
@@ -123,6 +126,50 @@ pub(super) fn define(
             return Err(why);
         }
         Ok(())
+    }
+}
+
+unsafe fn type_in(api: &Api, context: Context, t: Type) -> Ty {
+    match t {
+        Type::I32 | Type::I64 => (api.LLVMIntTypeInContext)(context, t.bits()),
+        Type::F32 => (api.LLVMFloatTypeInContext)(context),
+        Type::F64 => (api.LLVMDoubleTypeInContext)(context),
+        Type::V128 => (api.LLVMVectorType)((api.LLVMIntTypeInContext)(context, 32), 4),
+    }
+}
+
+unsafe fn signature_in(api: &Api, context: Context, sig: &Signature, abi: &Abi) -> Ty {
+    let mut params: Vec<_> = sig.params.iter().map(|&t| type_in(api, context, t)).collect();
+    for &i in &abi.pointers {
+        params[i] = (api.LLVMPointerTypeInContext)(context, 0);
+    }
+    for &(start, len) in abi.packs.iter().rev() {
+        params[start] = (api.LLVMVectorType)(params[start], len as u32);
+        params.drain(start + 1..start + len);
+    }
+    let ret = match sig.results.as_slice() {
+        [] => (api.LLVMVoidTypeInContext)(context),
+        [_] if abi.pointer_result.is_some() => (api.LLVMPointerTypeInContext)(context, 0),
+        [t] => type_in(api, context, *t),
+        ts if abi.vector_return => (api.LLVMVectorType)(type_in(api, context, ts[0]), ts.len() as u32),
+        ts => {
+            let mut fields: Vec<_> = ts.iter().map(|&t| type_in(api, context, t)).collect();
+            (api.LLVMStructTypeInContext)(
+                context,
+                fields.as_mut_ptr(),
+                fields.len() as u32,
+                0,
+            )
+        }
+    };
+    (api.LLVMFunctionType)(ret, params.as_mut_ptr(), params.len() as u32, 0)
+}
+
+/// Add a local function whose body follows later.
+pub(super) fn declare(module: &Module, symbol: &CString, sig: &Signature, abi: &Abi) {
+    // SAFETY: the handles belong to this live module, which copies the name.
+    unsafe {
+        (module.api.LLVMAddFunction)(module.raw, symbol.as_ptr(), signature_in(module.api, module.context, sig, abi));
     }
 }
 
@@ -163,41 +210,8 @@ impl Lower<'_> {
         (self.api.LLVMIntTypeInContext)(self.context, bits)
     }
 
-    unsafe fn ty(&self, t: Type) -> Ty {
-        match t {
-            Type::I32 | Type::I64 => self.int(t.bits()),
-            Type::F32 => (self.api.LLVMFloatTypeInContext)(self.context),
-            Type::F64 => (self.api.LLVMDoubleTypeInContext)(self.context),
-            Type::V128 => (self.api.LLVMVectorType)(self.int(32), 4),
-        }
-    }
-
-    unsafe fn signature(&self, sig: &Signature, abi: &Abi) -> Ty {
-        let mut params: Vec<_> = sig.params.iter().map(|&t| self.ty(t)).collect();
-        for &i in &abi.pointers {
-            params[i] = (self.api.LLVMPointerTypeInContext)(self.context, 0);
-        }
-        for &(start, len) in abi.packs.iter().rev() {
-            params[start] = (self.api.LLVMVectorType)(params[start], len as u32);
-            params.drain(start + 1..start + len);
-        }
-        let ret = match sig.results.as_slice() {
-            [] => (self.api.LLVMVoidTypeInContext)(self.context),
-            [_] if abi.pointer_result.is_some() => (self.api.LLVMPointerTypeInContext)(self.context, 0),
-            [t] => self.ty(*t),
-            ts if abi.vector_return => (self.api.LLVMVectorType)(self.ty(ts[0]), ts.len() as u32),
-            ts => {
-                let mut fields: Vec<_> = ts.iter().map(|&t| self.ty(t)).collect();
-                (self.api.LLVMStructTypeInContext)(
-                    self.context,
-                    fields.as_mut_ptr(),
-                    fields.len() as u32,
-                    0,
-                )
-            }
-        };
-        (self.api.LLVMFunctionType)(ret, params.as_mut_ptr(), params.len() as u32, 0)
-    }
+    unsafe fn ty(&self, t: Type) -> Ty { type_in(self.api, self.context, t) }
+    unsafe fn signature(&self, sig: &Signature, abi: &Abi) -> Ty { signature_in(self.api, self.context, sig, abi) }
 
     // Build exactly the logical lanes. In particular a three-float argument
     // must not use a four-float load from the original twelve-byte object.

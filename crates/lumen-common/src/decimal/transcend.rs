@@ -5,12 +5,13 @@
 //! raise the working precision by three digits at a time until the result is unambiguously
 //! roundable, so every result is the correctly rounded one.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use super::arith::{guard, invalid, zero_of};
 use super::coef::{self, big, mul_pow10, ndigits, pow10, Mem, R};
 use super::{flag, sat, Context, Decimal, Rounding, Status};
 use crate::bigint::BigInt;
-use std::cell::RefCell;
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 pub(crate) fn p10(n: i128) -> R<BigInt> {
     if n < 0 {
@@ -83,17 +84,15 @@ fn ilog(x: &BigInt, m: &BigInt) -> BigInt {
     div_nearest(&w.mul(&y), m)
 }
 
+const LOG10_SEED: &str = "23025850929940456840179914546843642076011014886";
+
+#[cfg(feature = "hosted")]
 thread_local! {
-    static LOG10_DIGITS: RefCell<String> = RefCell::new("23025850929940456840179914546843642076011014886".to_string());
+    static LOG10_DIGITS: core::cell::RefCell<String> = core::cell::RefCell::new(LOG10_SEED.to_string());
 }
 
-/// `floor(10^p * ln(10))`.
-fn log10_digits(p: u64) -> R<BigInt> {
-    let cached = LOG10_DIGITS.with(|d| {
-        let d = d.borrow();
-        (p as usize) < d.len()
-    });
-    if !cached {
+/// The digits of `10^k * ln(10)` for a `k` of at least `p`, computed without the cache.
+fn log10_text(p: u64) -> R<String> {
         let mut extra = 3u64;
         let digits = loop {
             let m = pow10(p + extra + 2)?;
@@ -105,12 +104,34 @@ fn log10_digits(p: u64) -> R<BigInt> {
         };
         let trimmed = digits.trim_end_matches('0');
         let keep = trimmed[..trimmed.len() - 1].to_string();
-        LOG10_DIGITS.with(|d| *d.borrow_mut() = keep);
+    Ok(keep)
+}
+
+/// `floor(10^p * ln(10))`.
+fn log10_digits(p: u64) -> R<BigInt> {
+    #[cfg(feature = "hosted")]
+    {
+        let cached = LOG10_DIGITS.with(|d| (p as usize) < d.borrow().len());
+        if !cached {
+            let keep = log10_text(p)?;
+            LOG10_DIGITS.with(|d| *d.borrow_mut() = keep);
+        }
+        LOG10_DIGITS.with(|d| {
+            let d = d.borrow();
+            BigInt::parse_dec(&d[..(p as usize + 1).min(d.len())]).ok_or(Mem)
+        })
     }
-    LOG10_DIGITS.with(|d| {
-        let d = d.borrow();
+    #[cfg(not(feature = "hosted"))]
+    {
+        let computed;
+        let d = if (p as usize) < LOG10_SEED.len() {
+            LOG10_SEED
+        } else {
+            computed = log10_text(p)?;
+            &computed
+        };
         BigInt::parse_dec(&d[..(p as usize + 1).min(d.len())]).ok_or(Mem)
-    })
+    }
 }
 
 /// `x`'s decimal digit count as Python's `len(str(x))` reports it (a sign counts).

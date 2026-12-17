@@ -1,10 +1,11 @@
 //! Digit-level helpers on non-negative [`BigInt`] coefficients.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use super::Rounding;
 use crate::bigint::BigInt;
 use crate::rounding::{round_up, Tail};
-use std::cell::RefCell;
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 /// An operation needed a coefficient beyond the allocation ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,10 +16,12 @@ pub type R<T> = Result<T, Mem>;
 /// The most digits a coefficient can have (BigInt's size ceiling, in decimal digits).
 pub const MAX_DIGITS: u64 = 323_000_000;
 
+#[cfg(feature = "hosted")]
 const SMALL: usize = 1024;
 
+#[cfg(feature = "hosted")]
 thread_local! {
-    static POW10: RefCell<Vec<Option<BigInt>>> = RefCell::new(vec![None; SMALL]);
+    static POW10: core::cell::RefCell<Vec<Option<BigInt>>> = core::cell::RefCell::new(vec![None; SMALL]);
 }
 
 fn raw_pow10(n: u64) -> BigInt {
@@ -30,6 +33,10 @@ pub fn pow10(n: u64) -> R<BigInt> {
     if n >= MAX_DIGITS {
         return Err(Mem);
     }
+    if n < 20 {
+        return Ok(BigInt::from_u64(10u64.pow(n as u32)));
+    }
+    #[cfg(feature = "hosted")]
     if (n as usize) < SMALL {
         return Ok(POW10.with(|c| {
             let mut c = c.borrow_mut();
@@ -44,7 +51,7 @@ pub fn is_odd(c: &BigInt) -> bool {
     w.first().is_some_and(|w| w & 1 == 1)
 }
 
-const LOG10_2: f64 = std::f64::consts::LOG10_2;
+const LOG10_2: f64 = core::f64::consts::LOG10_2;
 
 /// The number of decimal digits of `c` (1 for zero).
 pub fn ndigits(c: &BigInt) -> u64 {
@@ -52,8 +59,8 @@ pub fn ndigits(c: &BigInt) -> u64 {
         return v.unsigned_abs().checked_ilog10().map_or(1, |l| l as u64 + 1);
     }
     let bl = c.bit_len() as f64;
-    let lo = ((bl - 1.0) * LOG10_2 - 1e-6).floor() as u64;
-    let hi = (bl * LOG10_2 + 1e-6).floor() as u64;
+    let lo = ((bl - 1.0) * LOG10_2 - 1e-6) as u64;
+    let hi = (bl * LOG10_2 + 1e-6) as u64;
     if lo == hi {
         return lo + 1;
     }

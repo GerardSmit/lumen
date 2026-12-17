@@ -1,9 +1,11 @@
 //! Rounding to the context (`fit`), comparison and the basic arithmetic.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use super::coef::{self, big, mul_pow10, ndigits, pow10, round_div_pow10, Mem, R};
 use super::{flag, sat, Context, Decimal, Kind, Rounding, Status};
 use crate::bigint::BigInt;
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 /// An invalid operation: the result is a NaN.
 pub(crate) fn invalid(st: &mut Status, bit: u32) -> Decimal {

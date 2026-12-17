@@ -4,7 +4,7 @@ use super::charclass::{CharClass, Flavor, PreMap};
 use super::compile::compile_program;
 use super::fold::{fold_eq, CaseFold};
 use super::ir::Node;
-use std::rc::Rc;
+use alloc::{boxed::Box, rc::Rc, string::String, vec, vec::Vec};
 
 /// Which language's matching rules the program follows where they differ: line terminators,
 /// `$`, unset back references, and repeat-iteration semantics.

@@ -1,6 +1,7 @@
 //! Message digests, HMAC and the password-based KDFs behind `node:crypto` and `crypto.subtle`,
 //! all from the RustCrypto crates (`digest` family, `hmac`, `pbkdf2`, `hkdf`, `scrypt`).
 
+use alloc::{vec, vec::Vec};
 use digest::core_api::{Block, Buffer, UpdateCore, VariableOutputCore};
 use digest::{Digest, ExtendableOutput, Output, Update};
 use hmac::{Mac, SimpleHmac};
@@ -372,7 +373,9 @@ pub fn hmac(algo: Algo, key: &[u8], data: &[u8]) -> Vec<u8> {
     h.finish()
 }
 
-// ---- KDFs ---------------------------------------------------------------------------------------
+#[cfg(feature = "hash")]
+mod kdf {
+    use super::*;
 
 macro_rules! define_pbkdf2 {
     ($($variant:ident => $ty:ty),*) => {
@@ -436,6 +439,10 @@ pub fn scrypt(
     scrypt::scrypt(password, salt, &params, &mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
+
+}
+#[cfg(feature = "hash")]
+pub use kdf::*;
 
 #[cfg(test)]
 mod tests {

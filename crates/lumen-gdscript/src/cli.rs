@@ -22,6 +22,9 @@ use crate::compile::{self, ErrorKind};
 use crate::runtime::{is_interrupt, Runtime};
 use crate::value::Value;
 
+/// A script run as a program starts with the first of these it defines.
+pub(crate) const ENTRY_METHODS: [&str; 2] = ["main", "test"];
+
 pub const USAGE: &str = "usage: lumen-gdscript ([--timeout=MS] script.gd | --godot-test root script.gd)";
 
 /// Run the command line `args` (after the executable name) and return the exit status. The
@@ -283,7 +286,7 @@ fn run_class(rt: &mut Runtime, class: &Value) -> i32 {
     };
     // SAFETY: as above.
     let k = unsafe { crate::class::class_ref(g) };
-    let entry = ["main", "test"].into_iter().find(|n| k.methods.contains_key(*n));
+    let entry = ENTRY_METHODS.into_iter().find(|n| k.methods.contains_key(*n));
     if let Some(n) = entry {
         if rt.interrupted() || rt.call_method(&obj, n, &[]).is_err_and(|e| is_interrupt(&e)) {
             rt.flush_raw();

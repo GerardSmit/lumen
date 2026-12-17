@@ -3,7 +3,8 @@
 //! them classifies what it discards as a [`Tail`] and asks [`round_up`]; digit strings are rounded
 //! in place by [`round_ascii`].
 
-use std::cmp::Ordering;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 /// The rounding directions of Python's `decimal` plus ECMA-402's `halfCeil` / `halfFloor`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

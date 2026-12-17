@@ -57,11 +57,16 @@ pub fn report() {
     }
 }
 
+#[cfg(feature = "llvm-dynamic")]
+mod dynamic;
 mod program;
 
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
     pub program: bool,
+    /// Compile the whole program over run-time types, with these numeric C
+    /// wrappers.
+    pub dynamic: Option<&'a [(&'a str, usize)]>,
     pub emit: &'a str,
     pub optimization: &'a str,
     pub function: Option<&'a str>,
@@ -185,6 +190,23 @@ fn compile_unit(
     let lang = Lang::from_extension(path).ok_or("unrecognized LLVM source extension")?;
     lang.require_enabled()?;
     inputs.push(entry.clone());
+    #[cfg(feature = "llvm-dynamic")]
+    if let Some(exports) = options.dynamic {
+        let mut compiler = llvm::Compiler::for_function(opt, "lumen_program_main", target)?;
+        if console {
+            compiler.set_console_abi()?;
+            compiler.set_source_file(path)?;
+        }
+        for &(name, arity) in exports { compiler.export_dynamic(name, arity)?; }
+        dynamic::compile(lang, &entry, spec, inputs, exports, &mut compiler)?;
+        let needed = compiler.runtime_features();
+        if !needed.is_empty() {
+            eprintln!("runtime features: {}", needed.join(" "));
+        }
+        let count = compiler.compiled;
+        let summary = format!("{}, {count} native functions, C ABI lumen_program_open, lumen_program_main", lang.name());
+        return Ok(Unit { module: compiler.finish()?, summary, abi: None, initializers: vec![], max_frames: None });
+    }
     let mut compiler = match function {
         Some(name) => llvm::Compiler::for_function(opt, name, target)?,
         None => llvm::Compiler::new(opt)?,

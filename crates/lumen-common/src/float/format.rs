@@ -3,7 +3,9 @@
 //! `toPrecision` round exact ties away from zero, CPython's `format()` rounds them to even. Ties
 //! are judged on the exact binary value (`0.15` is really `0.1499…`).
 
+use super::fixed::POW10;
 use crate::rounding::{round_ascii, Mode};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 
 /// Every f64's exact decimal expansion has at most 767 significant digits.
 const EXACT_DIGITS: usize = 780;
@@ -21,7 +23,7 @@ pub fn significant(v: f64, n: usize, mode: Mode) -> (String, i32) {
         return split_sci(&format!("{:.*e}", n - 1, v));
     }
     let (mut digits, mut exp) = split_sci(&format!("{v:.EXACT_DIGITS$e}"));
-    let mut bytes = std::mem::take(&mut digits).into_bytes();
+    let mut bytes = core::mem::take(&mut digits).into_bytes();
     if round_ascii(&mut bytes, n, mode, false) {
         bytes.truncate(n);
         exp += 1;
@@ -40,12 +42,12 @@ pub fn fixed(v: f64, n: usize, mode: Mode) -> String {
     // 2^40) cannot move it across a rounding boundary, the nearest integer is decided from the
     // product directly.
     if mode == Mode::HalfUp && n <= 22 {
-        let scaled = v * 10f64.powi(n as i32);
+        let scaled = v * POW10[n];
         if scaled < (1u64 << 40) as f64 {
-            let floor = scaled.floor();
-            let frac = scaled - floor;
+            let floor = scaled as u64;
+            let frac = scaled - floor as f64;
             if (frac - 0.5).abs() > 1e-3 {
-                let mut s = (floor as u64 + u64::from(frac > 0.5)).to_string();
+                let mut s = (floor + u64::from(frac > 0.5)).to_string();
                 if n > 0 {
                     while s.len() <= n {
                         s.insert(0, '0');
@@ -65,10 +67,10 @@ pub fn fixed(v: f64, n: usize, mode: Mode) -> String {
     let carried = round_ascii(&mut bytes, keep, mode, false);
     let int_len = int.len() + usize::from(carried);
     let mut out = String::with_capacity(bytes.len() + 1);
-    out.push_str(std::str::from_utf8(&bytes[..int_len]).unwrap_or_default());
+    out.push_str(core::str::from_utf8(&bytes[..int_len]).unwrap_or_default());
     if n > 0 {
         out.push('.');
-        out.push_str(std::str::from_utf8(&bytes[int_len..]).unwrap_or_default());
+        out.push_str(core::str::from_utf8(&bytes[int_len..]).unwrap_or_default());
     }
     out
 }

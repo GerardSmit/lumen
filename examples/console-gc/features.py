@@ -350,10 +350,7 @@ def main():
     if not batches:
         return 1
     flags = cases.emit_batches(batches, args.only)
-    if args.config:
-        flags.extend(["--config", args.config])
-    ci.script("ci.py", "--target-dir", base, "--archive-dir", args.archive_dir,
-              "--only", *args.only, "--timeout", str(args.timeout), *flags)
+    ci.run_cases(base, args.archive_dir, args.only, args.timeout, flags, args.config)
     return int(errors)
 
 

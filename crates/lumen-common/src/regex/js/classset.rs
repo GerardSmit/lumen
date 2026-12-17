@@ -1,6 +1,7 @@
 //! `v`-flag (unicodeSets) character classes.
 
 use crate::regex::{CharClass, Node};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
 // ---------------------------------------------------------------------------------------------
 // `v`-flag (unicodeSets) character classes: ClassSetExpressions are evaluated at parse time into
@@ -306,7 +307,7 @@ pub(super) fn class_set_to_node(mut set: ClassSet) -> Node {
         return class;
     }
     let mut strings = set.strings;
-    strings.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    strings.sort_by_key(|b| core::cmp::Reverse(b.len()));
     let has_empty = strings.last().is_some_and(|s| s.is_empty());
     let mut alts: Vec<Node> = strings
         .into_iter()
@@ -325,11 +326,11 @@ impl ClassSet {
         self.ranges
             .binary_search_by(|&(lo, hi)| {
                 if c < lo {
-                    std::cmp::Ordering::Greater
+                    core::cmp::Ordering::Greater
                 } else if c > hi {
-                    std::cmp::Ordering::Less
+                    core::cmp::Ordering::Less
                 } else {
-                    std::cmp::Ordering::Equal
+                    core::cmp::Ordering::Equal
                 }
             })
             .is_ok()

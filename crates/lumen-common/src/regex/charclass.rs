@@ -1,6 +1,7 @@
 //! Character classes: ranges, `\d \w \s` builtins in the supported dialects, and Unicode
 //! property tables, matched under a [`CaseFold`] mode.
 
+use alloc::vec::Vec;
 use super::fold::{
     canonicalize_legacy, fold_orbit, is_word_ic, js_whitespace, py_any_variant, py_is_ascii_space,
     py_is_decimal, py_is_space, py_is_word, py_lower, py_upper, CaseFold,
@@ -126,7 +127,7 @@ pub struct CharClass {
     pub pre: Option<PreMap>,
     /// Memoized ASCII membership bitmaps per `(icase, fold)` mode, filled on first match
     /// (a compiled class never changes).
-    ascii: [std::cell::Cell<Option<u128>>; 8],
+    ascii: [core::cell::Cell<Option<u128>>; 8],
 }
 
 impl CharClass {
@@ -277,11 +278,11 @@ impl CharClass {
             let in_range = ranges
                 .binary_search_by(|&(lo, hi)| {
                     if u < lo {
-                        std::cmp::Ordering::Greater
+                        core::cmp::Ordering::Greater
                     } else if u > hi {
-                        std::cmp::Ordering::Less
+                        core::cmp::Ordering::Less
                     } else {
-                        std::cmp::Ordering::Equal
+                        core::cmp::Ordering::Equal
                     }
                 })
                 .is_ok();

@@ -4,7 +4,8 @@
 // `as_chunks` needs a newer toolchain than the workspace MSRV.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
-use std::fmt;
+use alloc::{string::{String, ToString}, vec, vec::Vec};
+use core::fmt;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -47,7 +48,7 @@ impl fmt::Display for DecodeError {
     }
 }
 
-impl std::error::Error for DecodeError {}
+impl core::error::Error for DecodeError {}
 
 // ---- hex ----------------------------------------------------------------------------------------
 
@@ -364,8 +365,8 @@ pub enum Base64Error {
     IncorrectPadding,
 }
 
-impl std::fmt::Display for Base64Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Base64Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Base64Error::LeadingPadding => f.write_str("Leading padding not allowed"),
             Base64Error::ExcessPadding => f.write_str("Excess padding not allowed"),
@@ -836,16 +837,22 @@ pub fn percent_decode(src: &[u8]) -> Vec<u8> {
 
 /// Like [`percent_decode`], but a `%` that does not start a valid `%XX` escape is an error.
 pub fn percent_decode_strict(src: &[u8]) -> Option<Vec<u8>> {
+    percent_decode_except(src, |_| false)
+}
+
+/// [`percent_decode_strict`], leaving the escapes of the bytes in `keep` as they are written.
+pub fn percent_decode_except(src: &[u8], keep: impl Fn(u8) -> bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(src.len());
     let mut i = 0;
     while i < src.len() {
-        if src[i] == b'%' {
-            out.push(percent_escape_at(src, i)?);
-            i += 3;
-        } else {
+        if src[i] != b'%' {
             out.push(src[i]);
             i += 1;
+            continue;
         }
+        let b = percent_escape_at(src, i)?;
+        if keep(b) { out.extend_from_slice(&src[i..i + 3]) } else { out.push(b) }
+        i += 3;
     }
     Some(out)
 }

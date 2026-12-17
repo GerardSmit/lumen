@@ -166,7 +166,7 @@ def projection_results(jobs, numeric):
     return rows
 
 
-def summarize(jobs, root, build, cells):
+def summarize(jobs, root, build, cells, programs_report=None):
     pins, pending, numeric = check_plans()
     results, refusals = reference_results(root, build, pins)
     coverage = {"build": build, "targets": sorted(TARGETS), "languages": {},
@@ -229,6 +229,13 @@ def summarize(jobs, root, build, cells):
                 row.append(f"{passed}/{len(selected)}" if selected else "—")
             lines.append(f"| {language} / {suite} | " + " | ".join(row) + " |")
     lines.append("")
+    if programs_report:
+        # Standalone dynamic-tier evidence per operation group, from programs.py --json.
+        import programs
+        capabilities = programs.read_capabilities(programs_report)
+        for language, groups in capabilities.items():
+            coverage["languages"][language]["capabilities"] = groups
+        lines.extend(programs.capability_table(capabilities))
     coverage["failures"] = failures
     return coverage, "\n".join(lines)
 
@@ -239,11 +246,12 @@ def main():
     parser.add_argument("--build")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--matrix", action="store_true", help="include the full console matrix")
+    parser.add_argument("--programs", type=Path, help="programs.py --json report to merge as capabilities")
     parser.add_argument("--release", action="store_true", help="also fail for any pending coverage")
     args = parser.parse_args()
     if not args.artifacts:
-        if args.release or args.out or args.matrix:
-            parser.error("--release, --matrix and --out require --artifacts")
+        if args.release or args.out or args.matrix or args.programs:
+            parser.error("--release, --matrix, --programs and --out require --artifacts")
         check_plans()
         return
     if not args.build:
@@ -252,7 +260,7 @@ def main():
                 args.artifacts / ("emulator-" + p) / "features") for p in cases.TARGETS}
     evidence = feature_report.collect(jobs)
     cells, _ = evidence
-    report, markdown = summarize(jobs, args.artifacts, args.build, cells)
+    report, markdown = summarize(jobs, args.artifacts, args.build, cells, args.programs)
     report["hardware"] = hardware.collect(args.artifacts, args.build)
     print(markdown)
     if args.matrix:

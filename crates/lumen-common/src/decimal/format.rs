@@ -1,5 +1,7 @@
 //! The format mini-language of `Decimal.__format__`: `[[fill]align][sign][z][#][0][width][,_][.precision[,_]][type]`.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use super::coef::Mem;
 use super::{Context, Decimal, Kind};
 
@@ -115,14 +117,14 @@ fn format_sign(negative: bool, spec: &FormatSpec) -> &'static str {
 fn format_align(sign: &str, body: &str, spec: &FormatSpec) -> String {
     let used = sign.chars().count() + body.chars().count();
     let pad = spec.min_width.saturating_sub(used);
-    let padding: String = std::iter::repeat(spec.fill).take(pad).collect();
+    let padding: String = core::iter::repeat(spec.fill).take(pad).collect();
     match spec.align {
         '<' => format!("{sign}{body}{padding}"),
         '=' => format!("{sign}{padding}{body}"),
         '^' => {
             let half = pad / 2;
-            let left: String = std::iter::repeat(spec.fill).take(half).collect();
-            let right: String = std::iter::repeat(spec.fill).take(pad - half).collect();
+            let left: String = core::iter::repeat(spec.fill).take(half).collect();
+            let right: String = core::iter::repeat(spec.fill).take(pad - half).collect();
             format!("{left}{sign}{body}{right}")
         }
         _ => format!("{padding}{sign}{body}"),

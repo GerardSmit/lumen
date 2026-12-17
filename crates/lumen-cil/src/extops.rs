@@ -200,6 +200,8 @@ pub const ARRAY_REF: u8 = 246;
 /// Merge inherited pins and the C roots starting at B into the first
 /// reference of the outgoing argument storage A.
 pub const TAIL_PINS: u8 = 247;
+/// A step list of the dynamic tier, which only that adapter reads: `aux` indexes the list.
+pub const DYNAMIC: u8 = 250;
 
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
@@ -224,7 +226,7 @@ pub const fn len(op: u8) -> usize {
         ARITH | CONV | CMP | LDSTR | LDSFLD | STSFLD | ISTYPE | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
         NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
         FRAME..=FNPTR | MKREFANY | REFANYVAL | REFANYTYPE | ARRAY_REF => 2,
-        LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
+        LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL | DYNAMIC => 2,
         crate::generics::GLOOKUP | crate::generics::GLDSFLD | crate::generics::GSTSFLD | crate::generics::GVMTARGET => 2,
         _ => 1,
     }

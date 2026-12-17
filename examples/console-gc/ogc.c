@@ -18,6 +18,7 @@
 #define LUMEN_LOG(text) SYS_Report("%s", text)
 #define LUMEN_TEST_HALT() do { fflush(stdout); for (;;) VIDEO_WaitVSync(); } while (0)
 #define LUMEN_TEST_CLOCK gettick
+#define LUMEN_TEST_STACK (96 * 1024)
 #include "test_report.h"
 #endif
 

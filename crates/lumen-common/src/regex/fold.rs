@@ -3,7 +3,8 @@
 //! equivalence table.
 
 use super::fold_table::{FOLD_CANON, FOLD_ORBITS};
-use std::sync::OnceLock;
+#[cfg(target_has_atomic = "ptr")]
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::{Acquire, Release}};
 
 /// How `ignore_case` compares two code points.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -38,7 +39,7 @@ pub fn fold_orbit(u: u32) -> impl Iterator<Item = u32> {
     t[lo..hi]
         .iter()
         .map(|&(_, m)| m)
-        .chain(std::iter::from_fn(move || own.take()))
+        .chain(core::iter::from_fn(move || own.take()))
 }
 
 /// The legacy (non-Unicode) Canonicalize: the simple uppercase mapping, except that a non-ASCII
@@ -274,23 +275,23 @@ fn in_ranges(ranges: &[(u32, u32)], u: u32) -> bool {
     ranges
         .binary_search_by(|&(lo, hi)| {
             if u < lo {
-                std::cmp::Ordering::Greater
+                core::cmp::Ordering::Greater
             } else if u > hi {
-                std::cmp::Ordering::Less
+                core::cmp::Ordering::Less
             } else {
-                std::cmp::Ordering::Equal
+                core::cmp::Ordering::Equal
             }
         })
         .is_ok()
 }
 
-fn category(slot: &'static OnceLock<&'static [(u32, u32)]>, value: &str) -> &'static [(u32, u32)] {
-    slot.get_or_init(|| crate::unicode_props::lookup("gc", Some(value)).unwrap_or(&[]))
+fn category(slot: &'static Cached, value: &str) -> &'static [(u32, u32)] {
+    slot.get_or_init(value)
 }
 
 /// Python `str.isdecimal()`: general category Nd.
 pub fn py_is_decimal(u: u32) -> bool {
-    static ND: OnceLock<&'static [(u32, u32)]> = OnceLock::new();
+    static ND: Cached = Cached::new();
     if u < 128 {
         return (0x30..=0x39).contains(&u);
     }
@@ -299,10 +300,49 @@ pub fn py_is_decimal(u: u32) -> bool {
 
 /// A Python `\w` character under Unicode matching: `str.isalnum()` or `_`.
 pub fn py_is_word(u: u32) -> bool {
-    static LETTER: OnceLock<&'static [(u32, u32)]> = OnceLock::new();
-    static NUMBER: OnceLock<&'static [(u32, u32)]> = OnceLock::new();
+    static LETTER: Cached = Cached::new();
+    static NUMBER: Cached = Cached::new();
     if u < 128 {
         return is_word(u);
     }
     in_ranges(category(&LETTER, "L"), u) || in_ranges(category(&NUMBER, "N"), u)
+}
+
+/// A general-category table found on first use. Racing writers store the same pointer and
+/// length, and the length is published last, so a reader that sees it also sees the pointer.
+#[cfg(target_has_atomic = "ptr")]
+struct Cached {
+    ptr: AtomicPtr<(u32, u32)>,
+    len: AtomicUsize,
+}
+
+/// Without pointer atomics the table is looked up each time.
+#[cfg(not(target_has_atomic = "ptr"))]
+struct Cached;
+
+#[cfg(not(target_has_atomic = "ptr"))]
+impl Cached {
+    const fn new() -> Self { Cached }
+    fn get_or_init(&self, value: &str) -> &'static [(u32, u32)] {
+        crate::unicode_props::lookup("gc", Some(value)).unwrap_or(&[])
+    }
+}
+
+#[cfg(target_has_atomic = "ptr")]
+impl Cached {
+    const fn new() -> Self {
+        Cached { ptr: AtomicPtr::new(core::ptr::null_mut()), len: AtomicUsize::new(0) }
+    }
+
+    fn get_or_init(&self, value: &str) -> &'static [(u32, u32)] {
+        let len = self.len.load(Acquire);
+        if len != 0 {
+            // SAFETY: stored from a `'static` slice of this length before `len` was published.
+            return unsafe { core::slice::from_raw_parts(self.ptr.load(Acquire), len) };
+        }
+        let ranges = crate::unicode_props::lookup("gc", Some(value)).unwrap_or(&[]);
+        self.ptr.store(ranges.as_ptr().cast_mut(), Release);
+        self.len.store(ranges.len(), Release);
+        ranges
+    }
 }

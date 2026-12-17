@@ -3,6 +3,7 @@
 //! `ucd` supplies Python's pinned database. Hangul syllables decompose/compose algorithmically.
 
 use crate::unicode_norm::{CANON_DECOMP, CCC, COMPAT_DECOMP, COMPOSE};
+use alloc::vec::Vec;
 
 const S_BASE: u32 = 0xAC00;
 const L_BASE: u32 = 0x1100;

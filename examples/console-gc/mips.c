@@ -77,6 +77,7 @@ static void show(void) { console_render(); }
 #define LUMEN_N64
 #endif
 #define LUMEN_TEST_HALT() show()
+#define LUMEN_TEST_STACK (48 * 1024)
 #include "test_report.h"
 #endif
 

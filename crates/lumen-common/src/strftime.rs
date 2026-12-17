@@ -3,6 +3,8 @@
 //! outside 0..=9999 written the way `_yconv` writes them.
 
 use crate::civil::{is_leap, Tm};
+#[cfg(not(feature = "hosted"))]
+use alloc::{format, string::{String, ToString}, vec::Vec};
 
 const DAYS: [&str; 7] = [
     "Sunday",

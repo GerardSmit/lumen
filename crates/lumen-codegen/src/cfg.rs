@@ -1,5 +1,4 @@
-//! Control-flow analyses: reverse postorder, dominators (Cooper, Harvey & Kennedy, "A Simple,
-//! Fast Dominance Algorithm") and natural-loop depth.
+//! Control-flow analyses: reverse postorder, dominators and natural-loop depth.
 
 use crate::ir::{Block, Function};
 
@@ -136,17 +135,24 @@ impl Cfg {
         }
 
         let mut rpo = Vec::new();
+        // The same walk in preorder, with the preorder number of each block's tree parent.
+        let mut order: Vec<Block> = Vec::new();
+        let mut parent: Vec<u32> = Vec::new();
         let mut visited = vec![false; n];
         if !func.layout.is_empty() {
             let entry = func.entry();
-            let mut stack = vec![(entry, 0usize)];
+            let mut stack = vec![(entry, 0usize, 0u32)];
+            order.push(entry);
+            parent.push(0);
             visited[entry.index()] = true;
-            while let Some(&mut (b, ref mut i)) = stack.last_mut() {
+            while let Some(&mut (b, ref mut i, number)) = stack.last_mut() {
                 if let Some(&s) = succs[b.index()].get(*i) {
                     *i += 1;
                     if !visited[s.index()] {
                         visited[s.index()] = true;
-                        stack.push((s, 0));
+                        stack.push((s, 0, order.len() as u32));
+                        order.push(s);
+                        parent.push(number);
                     }
                 } else {
                     rpo.push(b);
@@ -186,28 +192,9 @@ impl Cfg {
             .iter()
             .enumerate()
             .all(|(i, b)| preds[b.index()].iter().all(|p| rpo_index[p.index()] < i));
-        if let Some(&entry) = rpo.first() {
-            idom[entry.index()] = Some(entry);
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &b in rpo.iter().skip(1) {
-                    let mut new: Option<Block> = None;
-                    for &p in &preds[b.index()] {
-                        if idom[p.index()].is_none() {
-                            continue;
-                        }
-                        new = Some(match new {
-                            None => p,
-                            Some(q) => intersect(&idom, &rpo_index, p, q),
-                        });
-                    }
-                    if new.is_some() && idom[b.index()] != new {
-                        idom[b.index()] = new;
-                        changed = !forward;
-                    }
-                }
-            }
+        // In the preorder of the walk, a block's number exceeds its dominators'.
+        for (&b, &d) in order.iter().zip(&immediate_dominators(&order, parent, &preds)) {
+            idom[b.index()] = Some(order[d as usize]);
         }
 
         // A dominator precedes what it dominates in reverse postorder, so subtree sizes
@@ -361,6 +348,53 @@ impl Cfg {
         }
         self.loop_depth = depth;
     }
+}
+
+/// Immediate dominators by preorder number (Georgiadis, "Linear-Time Algorithms for Dominators
+/// and Related Problems": semidominators, then nearest common ancestors). Near-linear also
+/// where thousands of blocks share one successor.
+fn immediate_dominators(order: &[Block], parent: Vec<u32>, preds: &Adj) -> Vec<u32> {
+    let n = order.len();
+    let mut number = vec![u32::MAX; preds.ranges.len()];
+    for (i, b) in order.iter().enumerate() {
+        number[b.index()] = i as u32;
+    }
+    let mut idom = parent.clone();
+    let mut ancestor = parent;
+    let mut label: Vec<u32> = (0..n as u32).collect();
+    let mut semi = label.clone();
+    let mut path = Vec::new();
+    for v in (1..n).rev() {
+        let mut best = idom[v];
+        for p in &preds[order[v].index()] {
+            // The least semidominator on the tree path of the finished blocks above `p`.
+            let mut u = number[p.index()];
+            while ancestor[u as usize] > v as u32 {
+                path.push(u);
+                u = ancestor[u as usize];
+            }
+            let mut least = label[u as usize];
+            let top = ancestor[u as usize];
+            while let Some(x) = path.pop() {
+                ancestor[x as usize] = top;
+                if semi[least as usize] < semi[label[x as usize] as usize] {
+                    label[x as usize] = least;
+                } else {
+                    least = label[x as usize];
+                }
+            }
+            best = best.min(semi[least as usize]);
+        }
+        semi[v] = best;
+    }
+    for v in 1..n {
+        let mut d = idom[v];
+        while d > semi[v] {
+            d = idom[d as usize];
+        }
+        idom[v] = d;
+    }
+    idom
 }
 
 fn intersect(idom: &[Option<Block>], rpo_index: &[usize], mut a: Block, mut b: Block) -> Block {

@@ -62,7 +62,16 @@ static void chart(const struct lumen_measurements *stats) {
 #define LUMEN_LOG(text) nocashMessage(text)
 #define LUMEN_TEST_HALT() for (;;) swiWaitForVBlank()
 #define LUMEN_TEST_CLOCK cpuGetTiming
+#define LUMEN_THREAD_STACK (128 * 1024)
+#define LUMEN_TEST_STACK (LUMEN_THREAD_STACK - 8 * 1024)
 #include "test_report.h"
+
+/* The main stack is the 16 KiB DTCM. Ordinary programs recurse deeper. */
+static int report(void *arg) {
+    (void)arg;
+    lumen_report();
+    return 0;
+}
 #endif
 
 static void run(void) {
@@ -101,7 +110,9 @@ static void run(void) {
 int main(void) {
     bottom = consoleDemoInit();
 #ifdef LUMEN_TESTS
-    lumen_report();
+    cothread_t thread = cothread_create(report, NULL, LUMEN_THREAD_STACK, 0);
+    while (thread && !cothread_has_joined(thread))
+        cothread_yield();
     for (;;)
         swiWaitForVBlank();
 #endif

@@ -21,6 +21,10 @@ mod translate;
 mod class;
 #[cfg(feature = "aot-map-lowering")]
 mod number_map;
+#[cfg(feature = "aot-dynamic")]
+mod dynamic;
+#[cfg(feature = "aot-dynamic")]
+pub(crate) use dynamic::compile as compile_dynamic;
 #[cfg(all(feature = "aot-lowering", not(feature = "aot-control")))]
 pub(crate) use class::lower as managed_class;
 #[cfg(feature = "aot-control")]

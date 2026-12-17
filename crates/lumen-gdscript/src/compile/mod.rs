@@ -1467,6 +1467,9 @@ impl<'r> Compiler<'r> {
         // Defaults (evaluated in the callee when the argument was not passed) and parameter
         // conversions.
         let argc = (nparams - 1) as u8;
+        if bind {
+            self.f().b.ext(ext::ARGC, argc, 0, 0);
+        }
         for (i, p) in f.params.iter().enumerate() {
             let reg = (1 + i) as u8;
             let ty = params.get(i).cloned().unwrap_or(TypeSpec::Variant);

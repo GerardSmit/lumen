@@ -13,6 +13,7 @@
 )]
 
 #[cfg(feature = "alloc")]
+#[cfg_attr(not(feature = "hosted"), allow(unused_imports), macro_use)]
 extern crate alloc;
 #[cfg(all(test, not(feature = "hosted")))]
 #[cfg_attr(feature = "heap", macro_use)]
@@ -37,7 +38,7 @@ pub mod collect;
 pub mod exec;
 #[cfg(feature = "heap")]
 pub mod heap;
-#[cfg(any(feature = "hosted", feature = "aot-math"))]
+#[cfg(any(feature = "hosted", feature = "aot-math", feature = "aot-dynamic"))]
 pub mod numeric;
 #[cfg(feature = "portable-string")]
 pub mod string;

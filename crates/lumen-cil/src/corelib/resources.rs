@@ -96,6 +96,38 @@ pub fn embedded_strings(asm: &Assembly, name: &str) -> Option<HashMap<String, St
     None
 }
 
+/// The string resources of every embedded `.resources` blob of `asm`.
+fn every_string(asm: &Assembly) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let image = asm.image();
+    let md = asm.metadata();
+    let Ok(header) = image.cli_header() else { return out };
+    let dir = header.resources;
+    let rows = md.tables().logical_row_count(TableId::ManifestResource);
+    for rid in 1..=rows {
+        let Ok(row) = md.tables().manifest_resource(rid) else { break };
+        if !asm.str(row.name).ends_with(".resources") { continue; }
+        let Ok(rest) = image.rva_slice(dir.rva + row.offset, 4) else { continue };
+        let Ok(bytes) = <[u8; 4]>::try_from(rest) else { continue };
+        let len = u32::from_le_bytes(bytes) as usize;
+        let Ok(blob) = image.rva_slice(dir.rva + row.offset + 4, len) else { continue };
+        if let Some(strings) = parse_strings(blob) { out.extend(strings); }
+    }
+    out
+}
+
+/// The message texts of any framework assembly, read once per assembly.
+pub fn assembly_strings(asm: &Assembly) -> &'static HashMap<String, String> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Vec<(String, &'static HashMap<String, String>)>> = Mutex::new(Vec::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, found)) = cache.iter().find(|(n, _)| *n == asm.name) { return found; }
+    let strings = every_string(asm);
+    let leaked: &'static HashMap<String, String> = Box::leak(Box::new(strings));
+    cache.push((asm.name.to_string(), leaked));
+    leaked
+}
+
 /// The message texts of `System.Private.CoreLib`, read once.
 pub fn corelib_strings(asm: &Assembly) -> &'static HashMap<String, String> {
     static STRINGS: OnceLock<HashMap<String, String>> = OnceLock::new();

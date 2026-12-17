@@ -6,6 +6,7 @@
 //! code-point string (see [`crate::smuggle`]), so a fill may be a lone surrogate.
 
 use crate::smuggle::code_points;
+use alloc::{string::String, vec::Vec};
 
 /// A parsed format specifier. Absent fields are `None` / `false`.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -66,6 +67,90 @@ pub fn group_fraction(frac: &str, sep: char) -> String {
     out
 }
 
+/// `s` padded to `width` code points with `fill`, aligned by `align` (`<`, `>` or `^`).
+pub fn pad(s: &str, width: usize, fill: u32, align: char) -> String {
+    let n = crate::smuggle::count_code_points(s);
+    if n >= width {
+        return String::from(s);
+    }
+    let total = width - n;
+    let (l, r) = match align {
+        '<' => (0, total),
+        '^' => (total / 2, total - total / 2),
+        _ => (total, 0),
+    };
+    let mut out = String::with_capacity(s.len() + total);
+    for _ in 0..l {
+        crate::smuggle::push_code_point(&mut out, fill);
+    }
+    out.push_str(s);
+    for _ in 0..r {
+        crate::smuggle::push_code_point(&mut out, fill);
+    }
+    out
+}
+
+/// `digits` with `sep` between groups of `size` counted from the right.
+pub fn group_digits(digits: &str, sep: char, size: usize) -> String {
+    let chars: Vec<char> = digits.chars().collect();
+    let mut out = String::with_capacity(digits.len() + digits.len() / size.max(1));
+    for (i, c) in chars.iter().enumerate() {
+        if i > 0 && (chars.len() - i) % size == 0 {
+            out.push(sep);
+        }
+        out.push(*c);
+    }
+    out
+}
+
+/// Lays out `sign`, `prefix` and `digits` (already grouped) in the field `sp` describes. With
+/// `=` alignment (or the `0` flag) the padding goes between the prefix and the digits, and
+/// zero padding of grouped digits extends the groups.
+pub fn layout_number(sp: &Spec, sign: &str, prefix: &str, digits: &str, default_align: char) -> String {
+    let width = sp.width.unwrap_or(0);
+    let fill = sp.fill.unwrap_or(if sp.zero { '0' } else { ' ' } as u32);
+    let align = sp.align.unwrap_or(if sp.zero { '=' } else { default_align });
+    let body_len = sign.chars().count() + prefix.chars().count() + digits.chars().count();
+    if align != '=' {
+        let mut s = String::with_capacity(body_len);
+        s.push_str(sign);
+        s.push_str(prefix);
+        s.push_str(digits);
+        return pad(&s, width, fill, align);
+    }
+    let mut out = String::with_capacity(body_len.max(width));
+    out.push_str(sign);
+    out.push_str(prefix);
+    if body_len >= width {
+        out.push_str(digits);
+        return out;
+    }
+    if fill == '0' as u32 && sp.grouping.is_some() {
+        let sep = sp.grouping.unwrap_or(',');
+        let size = if matches!(sp.ty, Some('b' | 'o' | 'x' | 'X')) { 4 } else { 3 };
+        let hex = size == 4;
+        let split = digits
+            .find(|c: char| !((hex && c.is_ascii_alphanumeric()) || c.is_ascii_digit() || c == sep))
+            .unwrap_or(digits.len());
+        let (int_part, rest) = digits.split_at(split);
+        let mut plain: String = int_part.chars().filter(|c| *c != sep).collect();
+        let total = width - sign.chars().count() - prefix.chars().count();
+        let mut grouped = group_digits(&plain, sep, size);
+        while grouped.chars().count() + rest.chars().count() < total {
+            plain.insert(0, '0');
+            grouped = group_digits(&plain, sep, size);
+        }
+        out.push_str(&grouped);
+        out.push_str(rest);
+        return out;
+    }
+    for _ in 0..width - body_len {
+        crate::smuggle::push_code_point(&mut out, fill);
+    }
+    out.push_str(digits);
+    out
+}
+
 fn is_align(c: char) -> bool {
     matches!(c, '<' | '>' | '^' | '=')
 }
@@ -118,7 +203,7 @@ fn parse_with(spec: &str, strict_digits: bool) -> Result<Spec, SpecError> {
         }
         start..*i
     };
-    let number = |range: std::ops::Range<usize>| -> Result<usize, SpecError> {
+    let number = |range: core::ops::Range<usize>| -> Result<usize, SpecError> {
         let mut v: usize = 0;
         for c in &chars[range] {
             v = v

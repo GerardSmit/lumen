@@ -1,5 +1,7 @@
 //! Capture spans of a successful match.
 
+use alloc::{boxed::Box, vec::Vec};
+
 const INLINE_CAPTURES: usize = 4;
 
 /// Capture spans as `(start, end)` element indices, group 0 first; `None` for an unset group.
@@ -69,7 +71,7 @@ impl Spans {
     }
 }
 
-impl std::ops::Deref for Captures {
+impl core::ops::Deref for Captures {
     type Target = [Option<(usize, usize)>];
     fn deref(&self) -> &Self::Target {
         match &self.spans {

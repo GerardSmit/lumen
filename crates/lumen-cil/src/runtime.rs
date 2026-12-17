@@ -684,3 +684,24 @@ impl LlvmAssembly {
         self.runtime.compile_llvm_input(self.id, compiler)
     }
 }
+
+#[cfg(feature = "aot-dynamic")]
+impl Runtime {
+    /// Compile the whole program of an assembly for the dynamic tier. Public static
+    /// methods named in `exports` are published next to the entry point.
+    pub fn compile_dynamic(
+        &mut self, path: &Path, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler, exports: &[String],
+    ) -> Result<(), String> {
+        let id = self.load_llvm_input(path)?;
+        crate::llvm::dynamic::compile(self, id, compiler, exports)
+    }
+}
+
+#[cfg(feature = "aot-dynamic")]
+impl LlvmAssembly {
+    pub fn compile_dynamic(
+        &mut self, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler, exports: &[String],
+    ) -> Result<(), String> {
+        crate::llvm::dynamic::compile(&mut self.runtime, self.id, compiler, exports)
+    }
+}

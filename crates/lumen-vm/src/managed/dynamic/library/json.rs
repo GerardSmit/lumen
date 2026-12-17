@@ -1,0 +1,493 @@
+//! JSON text, over the shared reader and quoting of `lumen_common::json` (ids 448..=463).
+use super::super::number;
+use super::*;
+use alloc::{rc::Rc, string::ToString};
+use core::cmp::Ordering;
+use lumen_common::json::{self, Constant, Escapes, Number, Quote, Sink, Str};
+use lumen_common::smuggle::{self, Spelling};
+
+/// Nesting both directions accept before raising STACK_LIMIT.
+const MAX_DEPTH: u32 = 512;
+
+#[inline(never)]
+pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
+    match id {
+        Intrinsic::JsonParse => parse(ctx, args),
+        Intrinsic::JsonStringify => stringify(ctx, args),
+        _ => ctx.raise(UNSUPPORTED),
+    }
+}
+
+fn failure(ctx: &Context, kind: u32) -> u32 {
+    ctx.raise::<()>(kind).err().unwrap_or(EXCEPTION)
+}
+
+fn spelling(units: u32) -> Spelling {
+    match units {
+        UTF16 => Spelling::Utf16,
+        CODE_POINTS => Spelling::CodePoints,
+        _ => Spelling::Plain,
+    }
+}
+
+fn text_str(t: &Text) -> Option<&str> {
+    t.str().or_else(|| core::str::from_utf8(t.bytes()).ok())
+}
+
+/// Calls `f` on the arguments, with the receiver first when the function takes one.
+fn call_on(ctx: &Context, f: &Value, receiver: &Value, args: &[Value]) -> Res<Value> {
+    if !ctx.wants_receiver(f) { return call_with(ctx, f, args); }
+    let mut all = Vec::new();
+    reserve(ctx, &mut all, args.len() + 1)?;
+    all.push(receiver.clone());
+    all.extend(args.iter().cloned());
+    ctx.call_value(f, all)
+}
+
+/// The value of a member as a program reads it.
+fn member(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
+    if matches!(on.table_kind(), Some(abi::OBJECT | abi::CLASS)) {
+        Ok(ctx.lookup(on, key)?.map_or(Value::NIL, unhole))
+    } else {
+        ctx.get(on, key)
+    }
+}
+
+// ---- parse ------------------------------------------------------------------------------------
+
+struct Build<'c> {
+    ctx: &'c Context,
+    depth: u32,
+    units: u32,
+    ecma: bool,
+    double: bool,
+    checked: bool,
+}
+
+impl Build<'_> {
+    fn text(&self, s: Str<'_>) -> Res<Value> {
+        if self.units == UTF16 && s.lone_surrogate {
+            if let Some(fixed) = smuggle::canonicalize_utf16(&s.text) { return self.ctx.new_spelled(&fixed); }
+        }
+        self.ctx.new_spelled(&s.text)
+    }
+}
+
+impl<'a> Sink<'a> for Build<'_> {
+    type Value = Value;
+    type Key = Value;
+    type Object = Value;
+    type Array = Vec<Value>;
+    type Error = u32;
+
+    fn error(&mut self, e: json::Error) -> u32 {
+        failure(self.ctx, if e.kind == json::ErrorKind::TooDeep { abi::STACK_LIMIT } else { abi::MALFORMED })
+    }
+    fn enter(&mut self, _: bool) -> Result<(), u32> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH { return Err(failure(self.ctx, abi::STACK_LIMIT)); }
+        Ok(())
+    }
+    fn leave(&mut self) { self.depth -= 1; }
+
+    fn null(&mut self) -> Res<Value> { Ok(if self.ecma { Value::NULL } else { Value::NIL }) }
+    fn bool(&mut self, b: bool) -> Res<Value> { Ok(Value::bool(b)) }
+    fn number(&mut self, n: Number<'a>) -> Res<Value> {
+        if self.double { return Ok(Value::num(n.to_f64())); }
+        if !n.is_float {
+            if let Some(i) = n.small_int() { return Ok(Value::int(i)); }
+            if let Ok(i) = n.text.parse::<i64>() { return Ok(Value::int(i)); }
+            if self.checked { return Err(failure(self.ctx, abi::OVERFLOW)); }
+        }
+        Ok(Value::num(n.to_f64()))
+    }
+    fn string(&mut self, s: Str<'a>) -> Res<Value> { self.text(s) }
+    fn constant(&mut self, c: Constant) -> Res<Value> {
+        Ok(Value::num(match c {
+            Constant::NaN => f64::NAN,
+            Constant::Infinity => f64::INFINITY,
+            Constant::NegInfinity => f64::NEG_INFINITY,
+        }))
+    }
+
+    fn object(&mut self) -> Res<Value> { record(self.ctx) }
+    fn key(&mut self, s: Str<'a>) -> Res<Value> { self.text(s) }
+    fn member(&mut self, obj: &mut Value, key: Value, v: Value) -> Res<()> { self.ctx.raw_set(obj, key, v) }
+    fn end_object(&mut self, obj: Value) -> Res<Value> { Ok(obj) }
+
+    fn array(&mut self) -> Res<Vec<Value>> { Ok(Vec::new()) }
+    fn element(&mut self, arr: &mut Vec<Value>, v: Value) -> Res<()> { self.ctx.push(arr, v) }
+    fn end_array(&mut self, arr: Vec<Value>) -> Res<Value> { sequence(self.ctx, arr) }
+}
+
+fn parse(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let source = text_value(ctx, &arg(args, 0))?;
+    let Some(text) = ctx.text_of(&source) else { return ctx.raise(TYPE) };
+    let Some(src) = text_str(&text) else { return ctx.raise(ENCODING) };
+    let bits = opt_int(ctx, args, 2)?.unwrap_or(0) as u32;
+    let rules = ctx.rules();
+    let units = rules.units();
+    let options = json::Options {
+        strict: bits & abi::JSON_LENIENT_STRINGS == 0,
+        constants: bits & abi::JSON_ALLOW_CONSTANTS != 0,
+        jsonc: bits & abi::JSON_COMMENTS != 0,
+        spelling: spelling(units),
+    };
+    let mut sink = Build {
+        ctx, depth: 0, units,
+        ecma: rules.has(Rules::ECMA_COERCION),
+        double: rules.has(Rules::DOUBLE_NUMBERS),
+        checked: rules.has(Rules::CHECKED_INTEGERS),
+    };
+    let root = json::Parser::new(src, options).document(&mut sink)?;
+    let Some(reviver) = opt(args, 1).filter(|f| ctx.is_callable(f)) else { return Ok(root) };
+    let holder = record(ctx)?;
+    let key = ctx.new_text("")?;
+    ctx.raw_set(&holder, key.clone(), root)?;
+    revive(ctx, reviver, &holder, &key, &key, 0)
+}
+
+/// The reviver's result for `holder[access]`, after reviving everything below it.
+fn revive(ctx: &Context, f: &Value, holder: &Value, access: &Value, shown: &Value, depth: u32) -> Res<Value> {
+    if depth > MAX_DEPTH { return ctx.raise(abi::STACK_LIMIT); }
+    let value = member(ctx, holder, access)?;
+    match value.table_kind() {
+        Some(abi::LIST | abi::TUPLE) => {
+            for i in 0..ctx.length(&value)? {
+                let name = ctx.new_text(&i.to_string())?;
+                revive_child(ctx, f, &value, &index_out(ctx, i), &name, depth)?;
+            }
+        }
+        Some(abi::OBJECT | abi::MAP) => {
+            for key in drain(ctx, &ctx.iterate(&value, 1)?)? {
+                revive_child(ctx, f, &value, &key, &key, depth)?;
+            }
+        }
+        _ => {}
+    }
+    call_on(ctx, f, holder, &[shown.clone(), value])
+}
+
+fn revive_child(ctx: &Context, f: &Value, parent: &Value, access: &Value, shown: &Value, depth: u32) -> Res<()> {
+    let revived = revive(ctx, f, parent, access, shown, depth + 1)?;
+    if revived.is_nil() {
+        ctx.remove(parent, access)?;
+    } else if matches!(parent.table_kind(), Some(abi::OBJECT | abi::CLASS)) {
+        ctx.set_field(parent, access, revived)?;
+    } else {
+        ctx.set(parent, access.clone(), revived)?;
+    }
+    Ok(())
+}
+
+// ---- stringify --------------------------------------------------------------------------------
+
+struct Writer<'c> {
+    ctx: &'c Context,
+    out: String,
+    flags: u32,
+    units: u32,
+    budget: usize,
+    indent: Rc<str>,
+    item: Rc<str>,
+    colon: Rc<str>,
+    quote: Quote,
+    undefined_nil: bool,
+    replacer: Option<Value>,
+    keep: Option<Vec<Value>>,
+    method: Option<Value>,
+    fallback: Option<Value>,
+    stack: Vec<Value>,
+}
+
+fn compare_keys(units: u32, a: &str, b: &str) -> Ordering {
+    match units {
+        UTF16 => smuggle::cmp_utf16(a, b),
+        CODE_POINTS => smuggle::cmp_code_points(a, b),
+        _ => a.as_bytes().cmp(b.as_bytes()),
+    }
+}
+
+fn spaces(n: f64) -> String {
+    if n >= 1.0 { " ".repeat(n.min(65536.0) as usize) } else { String::new() }
+}
+
+impl Writer<'_> {
+    fn has(&self, flag: u32) -> bool { self.flags & flag != 0 }
+
+    fn needs_keys(&self) -> bool { self.replacer.is_some() || self.method.is_some() }
+
+    fn check(&self) -> Res<()> {
+        if self.out.len() > self.budget { self.ctx.exhausted() } else { Ok(()) }
+    }
+
+    fn put(&mut self, s: &str) -> Res<()> {
+        append(self.ctx, &mut self.out, s)?;
+        self.check()
+    }
+
+    fn quoted(&mut self, s: &str) -> Res<()> {
+        if self.out.try_reserve(s.len().saturating_add(2)).is_err() { return self.ctx.exhausted(); }
+        json::quote_into(&mut self.out, s, &self.quote);
+        self.check()
+    }
+
+    fn newline(&mut self, level: usize) -> Res<()> {
+        if self.indent.is_empty() { return Ok(()); }
+        self.put("\n")?;
+        let unit = self.indent.clone();
+        for _ in 0..level { self.put(&unit)?; }
+        Ok(())
+    }
+
+    fn enter(&mut self, value: &Value) -> Res<()> {
+        if self.stack.iter().any(|s| s.same(value)) {
+            return self.ctx.raise(if self.has(abi::JSON_CYCLE_IS_TYPE_ERROR) { TYPE } else { abi::DOMAIN });
+        }
+        if self.stack.len() >= MAX_DEPTH as usize { return self.ctx.raise(abi::STACK_LIMIT); }
+        self.ctx.push(&mut self.stack, value.clone())
+    }
+
+    fn leave(&mut self) { self.stack.pop(); }
+
+    /// Whether the value produced text. `shown` is the key or position it is found under.
+    fn write(&mut self, holder: &Value, shown: &Value, value: Value, level: usize) -> Res<bool> {
+        let mut value = value;
+        if let Some(name) = self.method.clone() {
+            if value.table_kind().is_some() {
+                if let Some(f) = self.ctx.lookup(&value, &name)?.filter(|f| self.ctx.is_callable(f)) {
+                    value = call_on(self.ctx, &f, &value, &[shown.clone()])?;
+                }
+            }
+        }
+        if let Some(f) = self.replacer.clone() {
+            value = call_on(self.ctx, &f, holder, &[shown.clone(), value])?;
+        }
+        self.emit(value, level)
+    }
+
+    fn emit(&mut self, value: Value, level: usize) -> Res<bool> {
+        match value.tag() {
+            abi::NIL | abi::HOLE if self.undefined_nil => return Ok(false),
+            abi::NIL | abi::HOLE | abi::NULL => self.put("null")?,
+            abi::BOOL => self.put(if value.as_bool() == Some(true) { "true" } else { "false" })?,
+            abi::INT | abi::INT32 => self.put(&number::format_integer(value.word().bits as i64))?,
+            abi::NUM | abi::FLOAT32 => self.number(value.as_num().unwrap_or(f64::NAN))?,
+            abi::NATIVE => return self.unsupported(value, level),
+            _ => return self.reference(value, level),
+        }
+        Ok(true)
+    }
+
+    fn number(&mut self, n: f64) -> Res<()> {
+        if n.is_finite() { return self.put(&number::format_number(n, self.ctx.rules().format())); }
+        if self.has(abi::JSON_NAN_ERRORS) { return self.ctx.raise(abi::DOMAIN); }
+        if !self.has(abi::JSON_NAN_CONSTANTS) { return self.put("null"); }
+        self.put(if n.is_nan() { "NaN" } else if n > 0.0 { "Infinity" } else { "-Infinity" })
+    }
+
+    fn reference(&mut self, value: Value, level: usize) -> Res<bool> {
+        if let Some(text) = self.ctx.text_of(&value) {
+            let Some(s) = text_str(&text) else { return self.ctx.raise(ENCODING) };
+            self.quoted(s)?;
+            return Ok(true);
+        }
+        if self.ctx.is_callable(&value) { return self.unsupported(value, level); }
+        match value.table_kind() {
+            Some(abi::LIST | abi::TUPLE) => self.array(&value, level)?,
+            Some(abi::OBJECT) if self.has(abi::JSON_OBJECTS_AS_OBJECTS) => self.object(&value, level)?,
+            Some(abi::MAP) if self.has(abi::JSON_MAPS_AS_OBJECTS) => self.object(&value, level)?,
+            _ if self.has(abi::JSON_OPAQUE_AS_EMPTY) && value.handle().is_some() => self.put("{}")?,
+            _ => return self.unsupported(value, level),
+        }
+        Ok(true)
+    }
+
+    fn unsupported(&mut self, value: Value, level: usize) -> Res<bool> {
+        if let Some(f) = self.fallback.clone() {
+            self.enter(&value)?;
+            let replaced = call_with(self.ctx, &f, &[value])?;
+            let wrote = self.emit(replaced, level)?;
+            self.leave();
+            return Ok(wrote);
+        }
+        if self.has(abi::JSON_UNSUPPORTED_ERRORS) { return self.ctx.raise(TYPE); }
+        Ok(false)
+    }
+
+    fn array(&mut self, value: &Value, level: usize) -> Res<()> {
+        self.enter(value)?;
+        let items = snapshot(self.ctx, value)?;
+        let empty = items.is_empty();
+        self.put("[")?;
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                let sep = self.item.clone();
+                self.put(&sep)?;
+            }
+            self.newline(level + 1)?;
+            let shown = if self.needs_keys() { self.ctx.new_text(&i.to_string())? } else { Value::NIL };
+            if !self.write(value, &shown, item, level + 1)? { self.put("null")?; }
+        }
+        if !empty { self.newline(level)?; }
+        self.put("]")?;
+        self.leave();
+        Ok(())
+    }
+
+    fn key_text(&self, key: &Value) -> Res<Option<String>> {
+        let text = match key.tag() {
+            abi::BOOL => String::from(if key.as_bool() == Some(true) { "true" } else { "false" }),
+            abi::NIL | abi::NULL | abi::HOLE => String::from("null"),
+            abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => self.ctx.display(key, false)?,
+            _ if key.is_text() => self.ctx.display(key, false)?,
+            _ if self.has(abi::JSON_SKIP_BAD_KEYS) => return Ok(None),
+            _ => return self.ctx.raise(TYPE),
+        };
+        Ok(Some(text))
+    }
+
+    fn members(&self, value: &Value) -> Res<Vec<(String, Value)>> {
+        let keys = match &self.keep {
+            Some(allowed) => {
+                let mut present = Vec::new();
+                for k in allowed {
+                    if self.ctx.contains(value, k)? { self.ctx.push(&mut present, k.clone())?; }
+                }
+                present
+            }
+            None => drain(self.ctx, &self.ctx.iterate(value, 1)?)?,
+        };
+        let mut out = Vec::new();
+        reserve(self.ctx, &mut out, keys.len())?;
+        for key in keys {
+            if let Some(text) = self.key_text(&key)? { out.push((text, key)); }
+        }
+        Ok(out)
+    }
+
+    fn object(&mut self, value: &Value, level: usize) -> Res<()> {
+        self.enter(value)?;
+        let mut members = self.members(value)?;
+        if self.has(abi::JSON_SORT_KEYS) {
+            let units = self.units;
+            members.sort_by(|a, b| compare_keys(units, &a.0, &b.0));
+        }
+        self.put("{")?;
+        let mut any = false;
+        for (text, key) in members {
+            let mark = self.out.len();
+            if any {
+                let sep = self.item.clone();
+                self.put(&sep)?;
+            }
+            self.newline(level + 1)?;
+            self.quoted(&text)?;
+            let colon = self.colon.clone();
+            self.put(&colon)?;
+            let inner = member(self.ctx, value, &key)?;
+            let shown = if !self.needs_keys() { Value::NIL } else if key.is_text() { key.clone() } else { self.ctx.new_spelled(&text)? };
+            if self.write(value, &shown, inner, level + 1)? { any = true; } else { self.out.truncate(mark); }
+        }
+        if any { self.newline(level)?; }
+        self.put("}")?;
+        self.leave();
+        Ok(())
+    }
+}
+
+/// The key list of a replacer: texts, and numbers as their text, without repeats.
+fn allowed_keys(ctx: &Context, list: &Value) -> Res<Vec<Value>> {
+    let mut out: Vec<Value> = Vec::new();
+    for item in snapshot(ctx, list)? {
+        let key = if item.is_text() {
+            item
+        } else if item.as_num().is_some() {
+            ctx.new_spelled(&ctx.display(&item, false)?)?
+        } else {
+            continue;
+        };
+        if !out.iter().any(|k| ctx.identical(k, &key)) { ctx.push(&mut out, key)?; }
+    }
+    Ok(out)
+}
+
+fn stringify(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let rules = ctx.rules();
+    let units = rules.units();
+    let flags = opt_int(ctx, args, 3)?.map_or(abi::JSON_DEFAULT_WRITE, |f| f as u32);
+    let clamp = flags & abi::JSON_CLAMP_INDENT != 0;
+    let indent = match opt(args, 2) {
+        None => String::new(),
+        Some(v) if v.is_text() => {
+            let s = ctx.display(v, false)?;
+            if clamp { s.chars().take(10).collect() } else { s }
+        }
+        Some(v) => {
+            let n = ctx.to_num(v)?;
+            spaces(if clamp { n.min(10.0) } else { n })
+        }
+    };
+    let (item, colon): (String, String) = match opt(args, 4) {
+        Some(v) => {
+            let parts = snapshot(ctx, v)?;
+            let [item, colon] = parts.as_slice() else { return ctx.raise(TYPE) };
+            (ctx.display(item, false)?, ctx.display(colon, false)?)
+        }
+        None => (String::from(","), String::from(if indent.is_empty() { ":" } else { ": " })),
+    };
+    let (mut replacer, mut keep) = (None, None);
+    if let Some(r) = opt(args, 1) {
+        if r.table_kind() == Some(abi::LIST) {
+            keep = Some(allowed_keys(ctx, r)?);
+        } else if ctx.is_callable(r) {
+            replacer = Some(r.clone());
+        }
+    }
+    let mut writer = Writer {
+        ctx, out: String::new(), flags, units, budget: ctx.text_budget(),
+        indent: Rc::from(indent), item: Rc::from(item), colon: Rc::from(colon),
+        quote: Quote {
+            quote: b'"',
+            escapes: Escapes::Json,
+            ascii_only: flags & abi::JSON_ASCII_ONLY != 0,
+            lone_surrogates: units == UTF16,
+            spelling: spelling(units),
+        },
+        undefined_nil: rules.has(Rules::ECMA_COERCION),
+        replacer, keep,
+        method: opt(args, 5).filter(|m| m.is_text()).cloned(),
+        fallback: opt(args, 6).filter(|f| ctx.is_callable(f)).cloned(),
+        stack: Vec::new(),
+    };
+    let value = arg(args, 0);
+    let root = if writer.needs_keys() { ctx.new_text("")? } else { Value::NIL };
+    let wrote = if writer.replacer.is_some() {
+        let holder = record(ctx)?;
+        ctx.raw_set(&holder, root.clone(), value.clone())?;
+        writer.write(&holder, &root, value, 0)?
+    } else {
+        writer.write(&Value::NIL, &root, value, 0)?
+    };
+    if !wrote { return Ok(Value::NIL); }
+    ctx.new_spelled(&writer.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_sort_by_the_unit_order_of_the_text() {
+        assert_eq!(compare_keys(UTF16, "\u{ffff}", "\u{10000}"), Ordering::Greater);
+        assert_eq!(compare_keys(CODE_POINTS, "\u{ffff}", "\u{10000}"), Ordering::Less);
+        assert_eq!(compare_keys(BYTES, "a", "b"), Ordering::Less);
+    }
+
+    #[test]
+    fn indents_are_counts_of_spaces() {
+        assert_eq!(spaces(2.0), "  ");
+        assert_eq!(spaces(0.5), "");
+        assert_eq!(spaces(f64::NAN), "");
+    }
+}

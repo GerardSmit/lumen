@@ -525,16 +525,31 @@ impl Lang for Runtime {
                 let r = ops::convert(th.slot(b), Conv::from_u8(i.c() as u8))?;
                 th.set_slot(a, r);
             }
-            ex::BITS => {
+            ex::BITS | ex::BOOLBITS => {
                 if aux > 4 {
                     return Err(throw(INVALID_OPCODE_PARAMETER, "bit operation"));
                 }
                 let r = ops::bits(th.slot(b), th.slot(c), Bits::from_u32(i.aux))?;
                 th.set_slot(a, r);
             }
-            ex::NOT => {
+            ex::SETOP => {
+                let op = match aux {
+                    0 => ArithOp::Add,
+                    1 => ArithOp::Sub,
+                    2 => ArithOp::Mul,
+                    _ => return Err(throw(INVALID_OPCODE_PARAMETER, "set operation")),
+                };
+                let r = ops::arith(op, th.slot(b), th.slot(c))?;
+                th.set_slot(a, r);
+            }
+            ex::NOT | ex::NOTB => {
                 let r = ops::not(th.slot(b))?;
                 th.set_slot(a, r);
+            }
+            ex::NOTNULL => {
+                if matches!(th.slot(a), Value::Null) {
+                    return Err(throw(NULL_VARIANT_ERROR, ""));
+                }
             }
             ex::COPY => {
                 let r = ops::copy_value(th.slot(b));
@@ -578,7 +593,7 @@ impl Lang for Runtime {
                 drop(s);
                 th.set_slot(a, r);
             }
-            ex::MKARR => {
+            ex::MKARR | ex::MKSTATIC => {
                 let items: Vec<Value> = (0..i.c()).map(|k| th.slot(b + k).clone()).collect();
                 th.set_slot(a, ops::new_array(items));
             }
@@ -626,7 +641,7 @@ impl Lang for Runtime {
                 let n = ops::length(th.slot(b))?;
                 th.set_slot(a, Value::Int(n));
             }
-            ex::SETLEN => {
+            ex::SETLEN | ex::SETSTRLEN => {
                 let cur = th.slot(a).clone();
                 let n = ops::ordinal(th.slot(b))?;
                 let fill = th.slot(c).clone();

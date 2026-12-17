@@ -189,7 +189,7 @@ impl Lang for Interp {
     }
 
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
-        matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END | YIELD_FROM | END_ASYNC_FOR).then_some(1)
+        matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END | YIELD_FROM | END_ASYNC_FOR | AWAIT).then_some(1)
     }
 
     fn fold_uses(insn: &Insn) -> Option<FoldUses> {

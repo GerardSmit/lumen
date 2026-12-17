@@ -358,7 +358,7 @@ jobs:
           extra=(--test262-runner target/bin/test262-runner)
           if [[ "$HOSTED" == true && "$PLATFORM" == ds ]]; then extra=(--hosted-test262); fi
           if [[ "$DEVICE_METRICS" == true ]]; then extra+=(--device-metrics); fi
-          if [[ "$PLATFORM" == ds || "$PLATFORM" == gc ]]; then extra+=(--reload); fi
+          if [[ "$PLATFORM" == ds || "$PLATFORM" == gc ]]; then extra+=(--reload --dynamic); fi
           python -B examples/console-gc/ci.py --storage --number-map --array-sum --calls --suspension --integer-output --ecma-math --target-dir target/consoles --only "$PLATFORM" \
             --lumen target/bin/lumen-cli --timeout 150 --test262 target/test262 "${extra[@]}"
       - name: Collect available language jobs
@@ -399,6 +399,14 @@ jobs:
           python -B examples/console-gc/suspension.py --prepared target/languages \
             --build "$GITHUB_SHA" --out target/suspension/exports --only "$PLATFORM" \
             --archive-dir target/consoles
+      - name: Run ordinary programs through the dynamic tier
+        id: programs
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && (matrix.platform == 'ds' || matrix.platform == 'gc') }}
+        run: |
+          source "$RUNNER_TEMP/sdk/env.sh"
+          python -B examples/console-gc/programs.py --lumen target/bin/lumen-cli --origin acceptance \
+            --only "$PLATFORM" --out target/programs/exports --target-dir target/programs/work \
+            --archive-dir target/consoles --json target/programs/compile-report.json --build "$GITHUB_SHA"
       - name: Compare native and bytecode dispatch on the same AOT caller
         id: packet
         if: ${{ !cancelled() && steps.sdk.outcome == 'success' && (matrix.platform == 'ds' || matrix.platform == 'gc') }}
@@ -503,7 +511,7 @@ jobs:
         if: always()
         run: |
           mkdir -p target
-          echo "${{ steps.sdk.outcome }} ${{ steps.suite.outcome }} ${{ steps.game.outcome }} ${{ steps.negative.outcome }} ${{ steps.features.outcome }} ${{ steps.baseline.outcome }} ${{ steps.contract.outcome }} ${{ steps.numeric.outcome }} ${{ steps.source.outcome }} ${{ steps.interop.outcome }} ${{ steps.managed.outcome }} ${{ steps.storage.outcome }} ${{ steps.calls.outcome }} ${{ steps.suspension.outcome }} ${{ steps.originals.outcome }} ${{ steps.packet.outcome }}" > target/stages.txt
+          echo "${{ steps.sdk.outcome }} ${{ steps.suite.outcome }} ${{ steps.game.outcome }} ${{ steps.negative.outcome }} ${{ steps.features.outcome }} ${{ steps.baseline.outcome }} ${{ steps.contract.outcome }} ${{ steps.numeric.outcome }} ${{ steps.source.outcome }} ${{ steps.interop.outcome }} ${{ steps.managed.outcome }} ${{ steps.storage.outcome }} ${{ steps.calls.outcome }} ${{ steps.suspension.outcome }} ${{ steps.originals.outcome }} ${{ steps.packet.outcome }} ${{ steps.programs.outcome }}" > target/stages.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -531,6 +539,13 @@ jobs:
             target/suspension/tests/**/lumen.elf
             target/suspension/tests/**/manifest.json
             target/packet/
+            target/programs/exports/
+            target/programs/compile-report.json
+            target/programs/reports/
+            target/programs/tests/index.json
+            target/programs/tests/**/lumen.map
+            target/programs/tests/**/lumen.elf
+            target/programs/tests/**/manifest.json
             target/managed/exports/
             target/managed/reports/
             target/managed/tests/index.json
@@ -621,8 +636,57 @@ jobs:
             target/conformance/tests/**/*.gba
             target/conformance/tests/index.json
 
+  programs:
+    name: Programs / host
+    needs: tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LUMEN_LLVM_LIB: /usr/lib/x86_64-linux-gnu/libLLVM.so.18.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: console-tools
+          path: target/bin
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/console-gc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            11.0.x
+      - name: Install host dependencies
+        run: |
+          chmod +x target/bin/lumen-cli
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld libllvm18
+      - name: Compile and run every program, then compare with the hosted run
+        run: |
+          python -B examples/console-gc/programs.py --lumen target/bin/lumen-cli --target-dir target/programs \
+            --jobs 2 --json target/programs/report.json --build "$GITHUB_SHA"
+      - name: Publish the capability table
+        if: always()
+        run: |
+          if [[ -f target/programs/report.json ]]; then
+            python -B examples/console-gc/programs.py --capabilities target/programs/report.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: programs-report
+          path: target/programs/report.json
+          if-no-files-found: ignore
+
   summary:
-    needs: emulator
+    needs: [emulator, programs]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -633,10 +697,17 @@ jobs:
         with:
           pattern: emulator-*
           path: results
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: programs-report
+          path: programs
       - name: Check every assigned guest case and publish the language matrix
         run: |
+          extra=()
+          if [[ -f programs/report.json ]]; then extra+=(--programs programs/report.json); fi
           python3 -B examples/console-gc/conformance.py --artifacts results --build "$GITHUB_SHA" \
-            --matrix --out coverage.json >> "$GITHUB_STEP_SUMMARY"
+            --matrix --out coverage.json "${extra[@]}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

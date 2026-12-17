@@ -116,12 +116,55 @@ pub const BIN_BASE: u8 = EXT_BASE + 80;
 /// `INPLACE_BASE + binop_index(op)`: `R(A) = R(B) op= R(C)`.
 pub const INPLACE_BASE: u8 = EXT_BASE + 96;
 
+// Emitted only when translating for the dynamic tier (`translate::translate_dynamic`).
+/// `R(A)` = closure of the code constant `aux` over the window `R(A)..` (defaults, kwdefaults,
+/// annotations, closure tuple); `B` is the `MF_*` flags.
+pub const MAKE_FUNCTION_K: u8 = EXT_BASE + 120;
+/// `R(A)` = call of `R(A)` with `B` positional arguments and the keyword names in constant `aux`.
+pub const CALL_KW_K: u8 = EXT_BASE + 121;
+/// `R(A)` = attribute `aux` of `super()` for the class cell `R(B)` and the receiver `R(C)`.
+pub const GET_SUPER: u8 = EXT_BASE + 123;
+/// `R(A) = R(B)[R(C):R(C+1):R(C+2)]`.
+pub const SLICE_GET: u8 = EXT_BASE + 93;
+/// `R(A)[R(C):R(C+1):R(C+2)] = R(B)`.
+pub const SLICE_SET: u8 = EXT_BASE + 94;
+/// `R(A) = await R(A)`, then continue at `aux` like `YIELD_FROM`.
+pub const AWAIT: u8 = EXT_BASE + 95;
+/// Fail with an arity error when the call gave fewer than `A` less the length of the defaults
+/// tuple in upvalue `C` arguments.
+pub const CHECK_ARGS: u8 = EXT_BASE + 75;
+/// `R(A)` = the extra positional arguments as a tuple.
+pub const BIND_REST: u8 = EXT_BASE + 77;
+/// `R(A)` = the default of parameter `B` when the call did not supply it; the defaults tuple is
+/// upvalue `C` and `aux` is the parameter count.
+pub const BIND_DEFAULT: u8 = EXT_BASE + 76;
+/// Entry of a function that collects named arguments: the unmatched ones arrive in register
+/// `A` (the parameter count) as a map, or NIL.
+pub const BIND_NAMES: u8 = EXT_BASE + 124;
+/// `R(A)` = the named argument `aux` taken from the collected map when present; otherwise the
+/// next instruction runs.
+pub const KW_TAKE: u8 = EXT_BASE + 78;
+/// `R(A)` = the default of keyword-only parameter `aux` from the dictionary in upvalue `C`, or
+/// a missing-argument error when `C` is 255.
+pub const KW_DEFAULT: u8 = EXT_BASE + 79;
+/// `R(A)` = the named arguments left in the map, or when `A` is 255 an error unless none are.
+pub const KW_REST: u8 = EXT_BASE + 109;
+/// Locals `A..A+B` start unbound (HOLE), so reading one before assignment is detectable.
+pub const INIT_UNBOUND: u8 = EXT_BASE + 125;
+/// `R(A)` = the module imported by name `aux`, with the literal relative level `B` and the
+/// from-list constant `aux2 - 1` (`aux2 == 0`: none).
+pub const IMPORT_MODULE: u8 = EXT_BASE + 126;
+/// `R(A)` = `super()` for the class cell `R(B)` and the first parameter in `R(0)`.
+pub const SUPER_NEW: u8 = EXT_BASE + 127;
+
 /// Words of extension instruction `op`.
 pub fn ext_len(op: u8) -> usize {
     match op {
         DEL_ATTR | DEL_GLOBAL | FOR_ITER | UNPACK_EX | WITH_EXCEPT_END | IMPORT_NAME | IMPORT_FROM | INTRINSIC2 | MATCH_LEN
         | MATCH_SEQ_ITEM | MATCH_STAR_SLICE | MATCH_CLASS | YIELD_FROM | END_ASYNC_FOR | LOAD_NAME | STORE_NAME
-        | DEL_NAME | LOAD_FROM_DICT_OR_GLOBALS => 2,
+        | DEL_NAME | LOAD_FROM_DICT_OR_GLOBALS | MAKE_FUNCTION_K | CALL_KW_K | GET_SUPER | AWAIT
+        | BIND_DEFAULT | KW_TAKE | KW_DEFAULT => 2,
+        IMPORT_MODULE => 3,
         _ => 1,
     }
 }

@@ -1,5 +1,10 @@
 //! Proleptic-Gregorian calendar arithmetic over day counts since 1970-01-01.
 
+#[cfg(not(feature = "hosted"))]
+use alloc::string::String;
+#[cfg(not(feature = "hosted"))]
+use alloc::vec::Vec;
+
 #[inline]
 pub fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
@@ -115,9 +120,211 @@ impl Tm {
     }
 }
 
+const MONTH_NAMES: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+fn push_padded(out: &mut String, v: i64, width: usize) {
+    let mut digits = [0u8; 20];
+    let mut n = v.unsigned_abs();
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        out.push('-');
+    }
+    for _ in (digits.len() - at)..width {
+        out.push('0');
+    }
+    for &d in &digits[at..] {
+        out.push(d as char);
+    }
+}
+
+fn pattern_has_meridiem(c: &[char]) -> bool {
+    (0..c.len()).any(|i| {
+        c[i].eq_ignore_ascii_case(&'a') && meridiem_len(&c[i..]) > 0
+    })
+}
+
+/// The length of the `am/pm`, `ampm` or `a/p` marker at the start of `c`, or 0.
+fn meridiem_len(c: &[char]) -> usize {
+    let word = |s: &str| c.len() >= s.len() && c.iter().zip(s.chars()).all(|(x, y)| x.to_ascii_lowercase() == y);
+    if word("am/pm") {
+        5
+    } else if word("ampm") {
+        4
+    } else if word("a/p") {
+        3
+    } else {
+        0
+    }
+}
+
+/// A time as text by a pattern of letters: `d` day (`ddd`, `dddd` weekday names), `m` month
+/// (`mmm`, `mmmm` month names; the minute after `h` or before `s`), `yy`/`yyyy` year, `h` hour,
+/// `n` minute, `s` second, `z` milliseconds, `am/pm`, `ampm` and `a/p`, `c` the date and
+/// the time, `ddddd` and `dddddd` the short and long date, `t` and `tt` the short and long time.
+/// `/` is a `-`, quoted text and other characters stand for themselves. `milli` is the
+/// millisecond of the second.
+pub fn format_pattern(pattern: &str, tm: &Tm, milli: i64) -> String {
+    let mut out = String::new();
+    pattern_into(&mut out, pattern, tm, milli, 0);
+    out
+}
+
+fn pattern_into(out: &mut String, pattern: &str, tm: &Tm, milli: i64, depth: u8) {
+    if depth > 2 {
+        return;
+    }
+    let c: Vec<char> = pattern.chars().collect();
+    let weekday = ((tm.wday + 1) % 7) as usize;
+    let (hour, minute, second) = (i64::from(tm.hour), i64::from(tm.min), i64::from(tm.sec));
+    let meridiem = pattern_has_meridiem(&c);
+    let (short_date, long_date, short_time, long_time) = ("yyyy-mm-dd", "dddd, d mmmm yyyy", "hh:nn", "hh:nn:ss");
+    let mut after_hour = false;
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        let lower = ch.to_ascii_lowercase();
+        let run = c[i..].iter().take_while(|x| x.to_ascii_lowercase() == lower).count();
+        let width = if run >= 2 { 2 } else { 0 };
+        match lower {
+            '/' => {
+                out.push('-');
+                i += 1;
+                continue;
+            }
+            ':' => {
+                out.push(':');
+                i += 1;
+                continue;
+            }
+            '\'' | '"' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < c.len() && c[end] != ch {
+                    end += 1;
+                }
+                out.extend(&c[start..end]);
+                i = (end + 1).min(c.len());
+                continue;
+            }
+            'c' => {
+                pattern_into(out, short_date, tm, milli, depth + 1);
+                if hour != 0 || minute != 0 || second != 0 || milli != 0 {
+                    out.push(' ');
+                    pattern_into(out, long_time, tm, milli, depth + 1);
+                }
+                i += 1;
+            }
+            'd' => {
+                match run {
+                    1 | 2 => push_padded(out, i64::from(tm.mday), run),
+                    3 => out.push_str(&DAY_NAMES[weekday][..3]),
+                    4 => out.push_str(DAY_NAMES[weekday]),
+                    5 => pattern_into(out, short_date, tm, milli, depth + 1),
+                    _ => pattern_into(out, long_date, tm, milli, depth + 1),
+                }
+                i += run;
+            }
+            'm' => {
+                let mut ahead = i + run;
+                while ahead < c.len() && c[ahead] == ':' {
+                    ahead += 1;
+                }
+                let before_seconds = ahead < c.len() && c[ahead].eq_ignore_ascii_case(&'s');
+                if after_hour || before_seconds {
+                    push_padded(out, minute, width);
+                } else {
+                    let month = (tm.mon.clamp(1, 12) - 1) as usize;
+                    match run {
+                        1 | 2 => push_padded(out, i64::from(tm.mon), run),
+                        3 => out.push_str(&MONTH_NAMES[month][..3]),
+                        _ => out.push_str(MONTH_NAMES[month]),
+                    }
+                }
+                i += run;
+            }
+            'y' => {
+                if run <= 2 {
+                    push_padded(out, tm.year % 100, 2);
+                } else {
+                    push_padded(out, tm.year, 4);
+                }
+                i += run;
+            }
+            'h' => {
+                push_padded(out, if meridiem { (hour + 11) % 12 + 1 } else { hour }, width);
+                i += run;
+            }
+            'n' => {
+                push_padded(out, minute, width);
+                i += run;
+            }
+            's' => {
+                push_padded(out, second, width);
+                i += run;
+            }
+            'z' => {
+                push_padded(out, milli, if run >= 2 { 3 } else { 0 });
+                i += run;
+            }
+            't' => {
+                pattern_into(out, if run == 1 { short_time } else { long_time }, tm, milli, depth + 1);
+                i += run;
+            }
+            'a' => {
+                let len = meridiem_len(&c[i..]);
+                if len == 0 {
+                    out.push('a');
+                    i += 1;
+                } else {
+                    let pm = hour >= 12;
+                    let spec: String = c[i..i + len].iter().collect();
+                    let word = match (len == 3, pm) {
+                        (_, true) if len == 4 => "PM",
+                        (_, false) if len == 4 => "AM",
+                        (true, true) => "p",
+                        (true, false) => "a",
+                        (false, true) => "pm",
+                        (false, false) => "am",
+                    };
+                    if len == 4 || spec.starts_with(|x: char| x.is_ascii_uppercase()) {
+                        out.extend(word.chars().map(|x| if len == 4 { x } else { x.to_ascii_uppercase() }));
+                    } else {
+                        out.push_str(word);
+                    }
+                    i += len;
+                }
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+                continue;
+            }
+        }
+        after_hour = lower == 'h';
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patterns() {
+        let t = Tm::from_epoch(1_710_000_307, 0);
+        assert_eq!(format_pattern("yyyy-mm-dd hh:nn:ss", &t, 0), "2024-03-09 16:05:07");
+        assert_eq!(format_pattern("d/m/yyyy", &t, 0), "9-3-2024");
+        assert_eq!(format_pattern("dddd mmmm", &t, 0), "Saturday March");
+    }
 
     #[test]
     fn round_trip() {

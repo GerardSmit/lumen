@@ -1,0 +1,18 @@
+const d = new Date(Date.UTC(2024, 1, 29, 13, 45, 30, 123));
+console.log(d.toISOString(), d.getTime());
+console.log(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay());
+console.log(d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
+d.setUTCDate(d.getUTCDate() + 1);
+console.log(d.toISOString());
+d.setUTCMonth(11, 31);
+console.log(d.toISOString());
+d.setUTCFullYear(2025);
+d.setUTCHours(0, 0, 0, 0);
+console.log(d.toISOString());
+console.log(new Date('2000-01-01T00:00:00Z').getTime());
+console.log(Date.parse('1970-01-02T00:00:00.000Z'));
+console.log(new Date(0).toUTCString());
+console.log(JSON.stringify({ at: new Date(86400000) }));
+const diff = new Date(Date.UTC(2024, 2, 1)) - new Date(Date.UTC(2024, 1, 1));
+console.log(diff / 86400000);
+console.log(isNaN(new Date('nope').getTime()));

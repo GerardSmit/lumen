@@ -586,7 +586,7 @@ pub fn convert(v: &Value, c: Conv) -> R<Value> {
         },
         Conv::Currency => Ok(Value::Float((to_float(v)? * 10000.0).round() / 10000.0)),
         Conv::Bool => Ok(Value::Bool(to_bool(v)?)),
-        Conv::Char => match v {
+        Conv::Char | Conv::CharOf => match v {
             Value::Char(_) => Ok(v.clone()),
             Value::Str(_) => Ok(Value::Char(first_unit(v)?)),
             Value::Nil => Ok(Value::Char(0)),
@@ -596,7 +596,7 @@ pub fn convert(v: &Value, c: Conv) -> R<Value> {
             Value::Str(_) => Ok(v.clone()),
             _ => Ok(Value::string(variant_text(v)?)),
         },
-        Conv::Ord => match v {
+        Conv::Ord | Conv::OrdBool | Conv::OrdChar => match v {
             Value::Int(_) => Ok(v.clone()),
             Value::Char(c) => Ok(Value::Int(*c as i64)),
             Value::Bool(b) => Ok(Value::Int(*b as i64)),

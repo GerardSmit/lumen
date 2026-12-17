@@ -2,7 +2,7 @@
 
 use super::ir::Node;
 use super::program::{Dialect, Inst, Rep};
-use std::rc::Rc;
+use alloc::{boxed::Box, format, rc::Rc, string::String, vec, vec::Vec};
 
 const MAX_REPEAT: usize = 1000;
 /// Python permits counted repeats of any body up to 2^32-2; the body is unrolled, so cap the
@@ -38,7 +38,7 @@ struct Compiler {
 
 impl Compiler {
     fn compile(&mut self, node: &Node, prog: &mut Vec<Inst>) -> Result<(), String> {
-        if crate::stack::exhausted() {
+        if super::limits::stack_exhausted() {
             return Err(NEST_ERROR.into());
         }
         match node {

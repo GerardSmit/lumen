@@ -1,0 +1,1438 @@
+//! Library functions of the dynamic tier: [`Intrinsic`] and its service.
+//!
+//! Every group is a separate `#[inline(never)]` function in its own file, so a
+//! linked image keeps only the groups its module can reach.
+//!
+//! # Results
+//! A function with one result returns it. A function with several results
+//! (protected calls, `DivMod`, `Modf`, `Frexp`, `Select`, `ListUnpack`,
+//! `MapTryGet`, `NextEntry`) stores all of them in `state().pack`, replacing
+//! its previous contents, and returns the first. A single-result function never
+//! touches the pack.
+//!
+//! # Arguments
+//! Optional trailing arguments are absent from the slice. A NIL in an optional
+//! position counts as absent. Indices follow the module's index policy.
+use super::*;
+use alloc::string::String;
+
+mod bits;
+mod classes;
+mod extra;
+mod inspect;
+mod codec;
+mod collections;
+mod iteration;
+#[cfg(feature = "aot-json")]
+mod json;
+mod lists;
+mod maps;
+mod math;
+mod numeric;
+mod objects;
+mod random;
+mod scalar;
+mod braces;
+mod value;
+#[cfg(feature = "aot-buffer")]
+mod buffer;
+#[cfg(feature = "aot-buffer")]
+mod bytes_ops;
+#[cfg(feature = "aot-decimal")]
+mod decimal_ops;
+#[cfg(feature = "aot-buffer")]
+mod typed_ops;
+#[cfg(feature = "aot-buffer")]
+mod memory_ops;
+#[cfg(feature = "aot-regex")]
+pub(super) mod regex;
+#[cfg(feature = "aot-regex")]
+mod patterns;
+
+pub(super) const ARITH_DIV: u32 = 3;
+pub(super) const ARITH_IDIV: u32 = 4;
+pub(super) const ARITH_MOD: u32 = 5;
+pub(super) const CMP_LT: u32 = 2;
+pub(super) const CMP_GT: u32 = 4;
+
+service! {
+    fn lumen_d1_intrinsic(ctx, r, a, b, c, imm) {
+        let Some(id) = Intrinsic::from_id(imm) else { return ctx.raise(abi::MALFORMED) };
+        if c <= 3 {
+            if let Some(value) = ctx.quick_intrinsic(id, &r, &[b, b + 1, b + 2][..c as usize]) {
+                r.set(a, value?);
+                return Ok(());
+            }
+        }
+        let args = r.list(ctx, b, c)?;
+        let value = ctx.intrinsic(id, args)?;
+        r.set(a, value);
+        Ok(())
+    }
+}
+
+/// A named argument of an intrinsic: its position among the arguments, and
+/// an optional flag argument that supplying the name turns on.
+pub(super) struct NamedArg {
+    pub name: &'static str,
+    pub position: usize,
+    pub implies: Option<usize>,
+}
+
+const fn named(name: &'static str, position: usize) -> NamedArg { NamedArg { name, position, implies: None } }
+
+const SORT_NAMES: &[NamedArg] = &[named("cmp", 1), named("key", 2), named("reverse", 3)];
+const SPLIT_NAMES: &[NamedArg] = &[
+    named("sep", 1),
+    NamedArg { name: "maxsplit", position: 2, implies: Some(3) },
+];
+const START_NAMES: &[NamedArg] = &[named("start", 1)];
+
+/// The names an intrinsic accepts in a named call, with their positions.
+pub(super) fn named_arguments(id: Intrinsic) -> &'static [NamedArg] {
+    use Intrinsic as I;
+    match id {
+        I::ListSort | I::ListSorted | I::Sorted => SORT_NAMES,
+        I::TextSplit => SPLIT_NAMES,
+        I::Sum | I::ListSum | I::Enumerate => START_NAMES,
+        _ => &[],
+    }
+}
+
+impl Context {
+    /// The first result of an intrinsic.
+    pub(super) fn intrinsic(&self, id: Intrinsic, args: Vec<Value>) -> Res<Value> {
+        self.state().spread.set(false);
+        let value = self.dispatch(id, args)?;
+        if self.state().spread.take() { self.clear_pack(); }
+        Ok(value)
+    }
+
+    /// An operation on a plain list or map with its arguments in these registers, when the
+    /// general dispatch would do just that.
+    pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32]) -> Option<Res<Value>> {
+        use Intrinsic as I;
+        let (&on, rest) = at.split_first()?;
+        let kind = match id {
+            I::Length | I::ListPush | I::IsList => None,
+            I::MapGet | I::MapGetOr | I::MapSet | I::MapHas | I::MapSize => Some(abi::MAP),
+            _ => return None,
+        };
+        let found = r.peek(on, Value::table_kind)?;
+        if kind.is_some_and(|k| k != found) { return None; }
+        Some(match (id, rest) {
+            (I::IsList, []) => Ok(Value::bool(found == abi::LIST)),
+            (I::Length, []) if found == abi::LIST => Ok(int_out(self, r.peek(on, |v| v.with_table(|t| t.items.len()))? as i64)),
+            (I::ListPush, [value]) if found == abi::LIST && !self.rules().has(Rules::NIL_REMOVES) => {
+                let value = r.get(*value);
+                let length = r.peek(on, |v| v.with_table(|t| {
+                    if t.frozen() || t.items.try_reserve(1).is_err() { return None; }
+                    t.items.push(value);
+                    Some(t.items.len())
+                }))??;
+                Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) })
+            }
+            (I::MapGet | I::MapGetOr, [key]) => self.raw_get(&r.get(on), &r.get(*key)).map(|v| v.map_or(Value::NIL, unhole)),
+            (I::MapGet | I::MapGetOr, [key, other]) => self.raw_get(&r.get(on), &r.get(*key)).map(|v| v.map_or_else(|| r.get(*other), unhole)),
+            (I::MapHas, [key]) => self.contains(&r.get(on), &r.get(*key)).map(Value::bool),
+            (I::MapSet, [key, value]) => {
+                let map = r.get(on);
+                self.set(&map, r.get(*key), r.get(*value)).map(|()| map)
+            }
+            (I::MapSize, []) => self.length(&r.get(on)).map(|n| int_out(self, n as i64)),
+            _ => return None,
+        })
+    }
+
+    /// Run an intrinsic. With `spread` set on return, the pack holds all its
+    /// results. Otherwise the value is the only one.
+    pub(super) fn dispatch(&self, id: Intrinsic, args: Vec<Value>) -> Res<Value> {
+        use Intrinsic as I;
+        #[cfg(feature = "aot-buffer")]
+        if let Some(done) = typed_ops::via_list(self, id, &args) { return done; }
+        let silent = matches!(
+            id,
+            I::ListPush | I::ListInsert | I::ListExtend | I::ListReverse | I::ListClear | I::ListRemoveValue
+                | I::MapClear | I::MapUpdate | I::SetAdd | I::MapDelete
+        );
+        if silent && self.rules().has(Rules::NIL_MUTATORS) {
+            self.dispatch_plain(id, args)?;
+            return Ok(Value::NIL);
+        }
+        self.dispatch_plain(id, args)
+    }
+
+    fn dispatch_plain(&self, id: Intrinsic, args: Vec<Value>) -> Res<Value> {
+        self.state().native.set(id as u32);
+        match id as u32 {
+            #[cfg(feature = "aot-regex")]
+            560..=566 | 572 | 573 => patterns::call(self, id, &args),
+            567 | 569 | 570 => objects::call(self, id, &args),
+            571 => self.concat(&args),
+            703 => lists::call(self, id, &args),
+            700..=730 => extra::call(self, id, &args),
+            760..=779 => collections::call(self, id, &args),
+            780..=782 | 785..=788 => random::call(self, id, &args),
+            830..=903 => scalar::call(self, id, &args),
+            789..=790 => braces::call(self, id, &args),
+            568 => math::call(self, id, &args),
+            585..=587 | 593..=595 => math::call(self, id, &args),
+            640..=650 => math::call(self, id, &args),
+            #[cfg(feature = "aot-buffer")]
+            590..=592 | 596..=598 => bytes_ops::call(self, id, &args),
+            #[cfg(feature = "aot-buffer")]
+            651..=659 => bytes_ops::call(self, id, &args),
+            #[cfg(feature = "aot-digest")]
+            599 => bytes_ops::call(self, id, &args),
+            #[cfg(feature = "aot-decimal")]
+            600 => decimal_ops::call(self, id, &args),
+            #[cfg(feature = "aot-bigint")]
+            575..=584 => self.big_intrinsic(id, &args),
+            32..=95 => math::call(self, id, &args),
+            96..=159 => super::text::text_intrinsic(self, id, &args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
+            160..=223 => lists::call(self, id, &args),
+            224..=255 => maps::call(self, id, &args),
+            256..=287 => iteration::call(self, id, &args),
+            288..=319 => objects::call(self, id, &args),
+            320..=351 => bits::call(self, id, &args),
+            #[cfg(feature = "aot-fiber")]
+            352..=399 | 783..=784 | 795 => self.fiber_intrinsic(id, args),
+            400..=447 => codec::call(self, id, &args),
+            #[cfg(feature = "aot-json")]
+            448..=463 => json::call(self, id, &args),
+            #[cfg(feature = "aot-regex")]
+            464..=472 => regex::call(self, id, &args),
+            #[cfg(feature = "aot-buffer")]
+            820..=827 => memory_ops::call(self, id, &args),
+            #[cfg(feature = "aot-buffer")]
+            473..=479 | 731..=739 | 800..=814 => typed_ops::call(self, id, &args),
+            #[cfg(feature = "aot-buffer")]
+            480..=505 => buffer::call(self, id, &args),
+            506..=511 | 545..=552 => value::call(self, id, &args),
+            680..=682 => objects::call(self, id, &args),| 545..=552 => value::call(self, id, &args),
+            660..=679 => classes::call(self, id, &args),
+            1..=31 | 512..=659 | 680..=699 => basic(self, id, &args),
+            740..=759 => numeric::call(self, id, &args),
+            _ => self.raise(UNSUPPORTED),
+        }
+    }
+}
+
+/// The argument or NIL.
+pub(super) fn arg(args: &[Value], i: usize) -> Value {
+    args.get(i).cloned().unwrap_or(Value::NIL)
+}
+
+/// The argument unless it is absent or NIL.
+pub(super) fn opt(args: &[Value], i: usize) -> Option<&Value> {
+    args.get(i).filter(|v| !v.is_nil())
+}
+
+pub(super) fn int_arg(ctx: &Context, args: &[Value], i: usize) -> Res<i64> {
+    ctx.to_int(&arg(args, i))
+}
+
+pub(super) fn opt_int(ctx: &Context, args: &[Value], i: usize) -> Res<Option<i64>> {
+    opt(args, i).map(|v| ctx.to_int(v)).transpose()
+}
+
+pub(super) fn num_arg(ctx: &Context, args: &[Value], i: usize) -> Res<f64> {
+    ctx.to_num(&arg(args, i))
+}
+
+/// Store every result in the pack and return the first.
+pub(super) fn give(ctx: &Context, values: Vec<Value>) -> Res<Value> {
+    let first = values.first().cloned().unwrap_or(Value::NIL);
+    let old = core::mem::replace(&mut *ctx.state().pack.borrow_mut(), values);
+    drop(old);
+    ctx.state().spread.set(true);
+    Ok(first)
+}
+
+pub(super) fn give_all<const N: usize>(ctx: &Context, items: [Value; N]) -> Res<Value> {
+    let mut out = Vec::new();
+    if out.try_reserve(N).is_err() { return ctx.exhausted(); }
+    out.extend(items);
+    give(ctx, out)
+}
+
+pub(super) fn cloned(ctx: &Context, items: &[Value]) -> Res<Vec<Value>> {
+    let mut out = Vec::new();
+    reserve(ctx, &mut out, items.len())?;
+    out.extend(items.iter().cloned());
+    Ok(out)
+}
+
+pub(super) fn reserve<T>(ctx: &Context, to: &mut Vec<T>, more: usize) -> Res<()> {
+    if to.try_reserve(more).is_err() { return ctx.exhausted(); }
+    Ok(())
+}
+
+pub(super) fn append(ctx: &Context, to: &mut String, s: &str) -> Res<()> {
+    if to.try_reserve(s.len()).is_err() { return ctx.exhausted(); }
+    to.push_str(s);
+    Ok(())
+}
+
+/// An integer result, a double where every number is one.
+pub(super) fn int_out(ctx: &Context, n: i64) -> Value {
+    if ctx.rules().has(Rules::DOUBLE_NUMBERS) { Value::num(n as f64) } else { Value::int(n) }
+}
+
+/// A language index for a zero based position.
+pub(super) fn index_out(ctx: &Context, position: usize) -> Value {
+    let base = i64::from(ctx.rules().index() == crate::aot_abi::ONE_BASED);
+    int_out(ctx, position as i64 + base)
+}
+
+/// The position of a language index inside `0..len`.
+pub(super) fn position(ctx: &Context, index: i64, len: usize) -> Option<usize> {
+    let len = len as i64;
+    let policy = ctx.rules().index();
+    let pos = if policy == crate::aot_abi::ONE_BASED {
+        let from_end = index < 0;
+        if from_end { len.checked_add(index)? } else { index.checked_sub(1)? }
+    } else if policy == crate::aot_abi::FROM_END && index < 0 {
+        len.checked_add(index)?
+    } else {
+        index
+    };
+    (0..len).contains(&pos).then_some(pos as usize)
+}
+
+/// The half open positions selected by language indices. A one based
+/// convention selects an inclusive range. Out of range ends are clamped.
+pub(super) fn span(ctx: &Context, len: usize, from: Option<i64>, to: Option<i64>) -> (usize, usize) {
+    span_in(ctx, len, from, to, ctx.rules().has(Rules::RANGES_FROM_END))
+}
+
+fn span_in(ctx: &Context, len: usize, from: Option<i64>, to: Option<i64>, ranges: bool) -> (usize, usize) {
+    let len = len as i64;
+    let policy = ctx.rules().index();
+    let one = policy == crate::aot_abi::ONE_BASED;
+    let wrap = one || policy == crate::aot_abi::FROM_END || ranges;
+    let start = match from {
+        None => 0,
+        Some(i) if i < 0 => if wrap { len.saturating_add(i + i64::from(one)) } else { 0 },
+        Some(i) => i.saturating_sub(i64::from(one)),
+    };
+    let end = match to {
+        None => len,
+        Some(i) if i < 0 => if wrap { len.saturating_add(i + i64::from(one)) } else { 0 },
+        Some(i) => i,
+    };
+    let start = start.clamp(0, len);
+    let end = end.clamp(start, len);
+    (start as usize, end as usize)
+}
+
+/// Like `span` for a position where an element is inserted.
+pub(super) fn gap(ctx: &Context, len: usize, index: i64) -> usize {
+    span_in(ctx, len, Some(index), None, false).0
+}
+
+/// Equality as list searches see it: strict where the language has loose
+/// equality, the language's own otherwise.
+pub(super) fn same(ctx: &Context, a: &Value, b: &Value) -> Res<bool> {
+    if ctx.rules().has(Rules::LOOSE_EQUALITY) { ctx.compare(abi::CMP_STRICT, a, b) } else { ctx.equal(a, b) }
+}
+
+pub(super) fn unhole(v: Value) -> Value {
+    if v.tag() == abi::HOLE { Value::NIL } else { v }
+}
+
+/// How many of `wanted` leading arguments the function takes.
+pub(super) fn accepted(ctx: &Context, f: &Value, wanted: usize) -> usize {
+    if !ctx.rules().has(Rules::CHECKED_ARITY) { return wanted; }
+    let mut f = f.clone();
+    let mut bound = 0usize;
+    for _ in 0..16 {
+        let Some((index, target, given)) = f.with_function(|g| (g.index, g.target.clone(), g.arguments.len()))
+            else { return wanted.min(1) };
+        if target.handle().is_some() {
+            bound += given;
+            f = target;
+            continue;
+        }
+        let Some(info) = ctx.state().module.functions.get(index as usize) else { return wanted.min(1) };
+        if info.flags & abi::VARARG != 0 { return wanted; }
+        let receiver = usize::from(info.flags & abi::METHOD_BODY != 0);
+        return wanted.min(usize::from(info.params).saturating_sub(receiver).saturating_sub(bound));
+    }
+    wanted.min(1)
+}
+
+/// Call with the leading arguments of `all` the function accepts.
+pub(super) fn call_with(ctx: &Context, f: &Value, all: &[Value]) -> Res<Value> {
+    let n = accepted(ctx, f, all.len());
+    let mut args = Vec::new();
+    reserve(ctx, &mut args, n)?;
+    args.extend(all[..n].iter().cloned());
+    ctx.call_free(f, args)
+}
+
+/// Whether the language's sequences are maps keyed by one based integers.
+pub(super) fn keyed_sequences(ctx: &Context) -> bool {
+    let rules = ctx.rules();
+    rules.has(Rules::FIELDS_ARE_KEYS) && rules.index() == crate::aot_abi::ONE_BASED
+}
+
+/// A map that stands for a sequence.
+pub(super) fn is_keyed(ctx: &Context, v: &Value) -> bool {
+    v.table_kind() == Some(abi::MAP) && keyed_sequences(ctx)
+}
+
+fn present(ctx: &Context, map: &Value, n: usize) -> Res<bool> {
+    Ok(ctx.raw_get(map, &Value::int(n as i64))?.is_some_and(|v| !v.is_empty()))
+}
+
+/// A count `n` such that keys `1..=n` hold values and `n + 1` does not.
+pub(super) fn border(ctx: &Context, map: &Value) -> Res<usize> {
+    if !present(ctx, map, 1)? { return Ok(0); }
+    let (mut low, mut high) = (1usize, 2usize);
+    while present(ctx, map, high)? {
+        low = high;
+        let Some(next) = high.checked_mul(2) else { return Ok(low) };
+        high = next;
+    }
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if present(ctx, map, mid)? { low = mid } else { high = mid }
+    }
+    Ok(low)
+}
+
+/// The elements of an iterable, with array holes read as NIL.
+pub(super) fn snapshot(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
+    let mut out = snapshot_holes(ctx, v)?;
+    for x in &mut out {
+        if x.tag() == abi::HOLE { *x = Value::NIL; }
+    }
+    Ok(out)
+}
+
+/// The elements of an iterable, array holes kept.
+pub(super) fn snapshot_holes(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
+    if is_keyed(ctx, v) {
+        let n = border(ctx, v)?;
+        let mut out = Vec::new();
+        reserve(ctx, &mut out, n)?;
+        for i in 1..=n {
+            out.push(ctx.raw_get(v, &Value::int(i as i64))?.unwrap_or(Value::NIL));
+        }
+        return Ok(out);
+    }
+    let direct: Option<Res<Vec<Value>>> = with_items(v, |items| {
+        let mut out = Vec::new();
+        reserve(ctx, &mut out, items.len())?;
+        out.extend(items.iter().cloned());
+        Ok(out)
+    });
+    match direct {
+        Some(r) => r,
+        None => ctx.collect(v),
+    }
+}
+
+/// A new sequence: a list, or a map keyed from one.
+pub(super) fn sequence(ctx: &Context, items: Vec<Value>) -> Res<Value> {
+    if !keyed_sequences(ctx) { return ctx.new_list(abi::LIST, items); }
+    let map = ctx.new_list(abi::MAP, Vec::new())?;
+    for (i, v) in items.into_iter().enumerate() {
+        ctx.raw_set(&map, Value::int(i as i64 + 1), v)?;
+    }
+    Ok(map)
+}
+
+/// A new table for records with text keys: an object where text keys are fields, else a map.
+#[cfg(any(feature = "aot-json", feature = "aot-regex"))]
+pub(super) fn record(ctx: &Context) -> Res<Value> {
+    ctx.new_table(Table::new(if ctx.rules().has(Rules::TEXT_KEYS) { abi::OBJECT } else { abi::MAP }))
+}
+
+/// The argument as text. Other values are displayed.
+#[cfg(any(feature = "aot-json", feature = "aot-regex"))]
+pub(super) fn text_value(ctx: &Context, v: &Value) -> Res<Value> {
+    if v.is_text() { return Ok(v.clone()); }
+    let s = ctx.display(v, false)?;
+    ctx.new_spelled(&s)
+}
+
+// The only places that look inside a table. `Table` keeps the elements of
+// lists and tuples in `items`, the prototype of objects in `proto`, and the
+// frozen flag in `flags`.
+
+pub(super) fn with_items<T>(v: &Value, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
+    v.with_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| f(&mut t.items))).flatten()
+}
+
+pub(super) const READONLY: &str = "attempt to modify a readonly table";
+
+/// Run on the elements of a mutable list.
+pub(super) fn on_list<T>(ctx: &Context, v: &Value, f: impl FnOnce(&mut Vec<Value>) -> Res<T>) -> Res<T> {
+    if is_keyed(ctx, v) {
+        if is_frozen(v) { return ctx.detail(TYPE, READONLY); }
+        let mut items = snapshot(ctx, v)?;
+        let before = items.len();
+        let result = f(&mut items)?;
+        let after = items.len();
+        for (i, item) in items.into_iter().enumerate() {
+            ctx.raw_set(v, Value::int(i as i64 + 1), item)?;
+        }
+        for i in after..before {
+            ctx.remove(v, &Value::int(i as i64 + 1))?;
+        }
+        return Ok(result);
+    }
+    match v.with_table(|t| (t.kind == abi::LIST && !t.frozen()).then(|| f(&mut t.items))).flatten() {
+        Some(r) => r,
+        None => if v.table_kind().is_some() { ctx.detail(TYPE, READONLY) } else { ctx.bad_argument(1, "table", Some(v)) },
+    }
+}
+
+pub(super) fn is_frozen(v: &Value) -> bool {
+    v.with_table(|t| t.frozen() || t.kind == abi::TUPLE).unwrap_or(false)
+}
+
+pub(super) fn freeze(v: &Value) {
+    v.with_table(|t| t.freeze());
+}
+
+pub(super) fn prototype(v: &Value) -> Value {
+    v.with_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
+}
+
+/// Returns false when the value has no prototype slot.
+pub(super) fn set_prototype(v: &Value, proto: Value) -> bool {
+    let old = v.with_table(|t| core::mem::replace(&mut t.proto, proto));
+    old.is_some()
+}
+
+pub(super) fn new_cursor(ctx: &Context, cursor: super::table::Cursor) -> Res<Value> {
+    ctx.object(Object::Iterator(ctx.boxed(cursor)?))
+}
+
+/// Every value an iterator produces.
+pub(super) fn drain(ctx: &Context, iterator: &Value) -> Res<Vec<Value>> {
+    let mut out = Vec::new();
+    while let Some(v) = ctx.advance(iterator)? {
+        ctx.push(&mut out, v)?;
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
+    use Intrinsic as I;
+    match id {
+        I::Print => print(ctx, args, " ", true, 0),
+        I::PrintJoined => print(ctx, args, "", true, 0),
+        I::Invoke => ctx.call_free(&arg(args, 0), cloned(ctx, args.get(1..).unwrap_or(&[]))?),
+        I::ComponentsText => components_text(ctx, &arg(args, 0)),
+        I::TypeCode => Ok(int_out(ctx, type_code(ctx, &arg(args, 0)))),
+        I::InvokeList => ctx.call_free(&arg(args, 0), ctx.collect(&arg(args, 1))?),
+        I::FunctionName => function_name(ctx, &arg(args, 0)),
+        I::FunctionArity => function_arity(ctx, &arg(args, 0)),
+        I::BindTrailing => bind_trailing(ctx, args),
+        I::TypeLabel => {
+            let table = arg(args, 0);
+            let key = ctx.to_int(&arg(args, 1))? as u32;
+            let value = ctx.to_int(&arg(args, 2))? as u32;
+            table.with_table(|t| t.labels = (key, value));
+            let mode = ctx.to_int(&arg(args, 4))?;
+            if !arg(args, 5).is_nil() {
+                table.with_table(|t| t.name = arg(args, 5));
+            }
+            if mode != 0 {
+                if let Some(items) = with_items(&table, |items| items.clone()) {
+                    let mut out = Vec::new();
+                    reserve(ctx, &mut out, items.len())?;
+                    for item in items {
+                        out.push(coerce_element(ctx, item, mode)?);
+                    }
+                    let _ = with_items(&table, |items| *items = out);
+                }
+            }
+            Ok(table)
+        }
+        I::SameNumberKind => {
+            let (value, model) = (arg(args, 0), arg(args, 1));
+            Ok(match (value.tag(), model.tag()) {
+                (abi::NUM, abi::INT) => value.as_num().map_or(value.clone(), |n| Value::int(n as i64)),
+                (abi::INT, abi::NUM) => value.as_num().map_or(value.clone(), Value::num),
+                _ => value,
+            })
+        }
+        I::IsShared => Ok(Value::bool(arg(args, 0).with_table(|t| matches!(t.kind, abi::LIST | abi::MAP | abi::OBJECT) && t.labels.0 & abi::LABEL_COPIED == 0).unwrap_or(false))),
+        I::IsLabelled => Ok(Value::bool(arg(args, 0).with_table(|t| t.labels != (0, 0)).unwrap_or(false))),
+        I::ListAssign => {
+            let (list, source) = (arg(args, 0), arg(args, 1));
+            let items = snapshot(ctx, &source)?;
+            if with_items(&list, |v| *v = items).is_none() {
+                return ctx.bad_argument(1, "table", args.first());
+            }
+            Ok(Value::NIL)
+        }
+        I::CallMethod => {
+            let name = arg(args, 1);
+            match ctx.lookup(&arg(args, 0), &name)? {
+                Some(f) => ctx.call_free(&f, cloned(ctx, args.get(2..).unwrap_or(&[]))?),
+                None => ctx.raise(abi::MISSING_FIELD),
+            }
+        }
+        I::VariantText => {
+            let mut out = String::new();
+            variant_text(ctx, &arg(args, 0), &mut out, 0)?;
+            ctx.new_text(&out)
+        }
+        I::TypeLabelClass => Ok(arg(args, 0).with_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
+        I::TypeLabelKey => Ok(int_out(ctx, arg(args, 0).with_table(|t| i64::from(t.labels.0)).unwrap_or(0))),
+        I::TypeLabelValue => Ok(int_out(ctx, arg(args, 0).with_table(|t| i64::from(t.labels.1)).unwrap_or(0))),
+        I::ParseHexColor => {
+            let lenient = args.get(2).is_some_and(|v| v.as_bool() == Some(true));
+            let nothing = || if lenient { sequence(ctx, Vec::new()) } else { Ok(Value::NIL) };
+            let Some(text) = ctx.text_of(&arg(args, 0)).and_then(|t| t.str().map(String::from)) else { return nothing() };
+            if let Some(names) = args.get(1).filter(|v| !v.is_nil()) {
+                let spelled: String = text.chars().filter(|c| !matches!(c, ' ' | '_' | '-')).flat_map(char::to_lowercase).collect();
+                let key = ctx.new_text(&spelled)?;
+                if let Some(found) = ctx.raw_get(names, &key)? { return Ok(found); }
+            }
+            match lumen_common::hexcolor::parse_hex_rgba(&text) {
+                Some(c) => sequence(ctx, c.iter().map(|&b| Value::num(f64::from(b) / 255.0)).collect()),
+                None => nothing(),
+            }
+        }
+        I::ListTruncateNumbers => {
+            let list = arg(args, 0);
+            let _ = with_items(&list, |items| {
+                for x in items.iter_mut() {
+                    if x.tag() == abi::NUM {
+                        if let Some(n) = x.as_num() { *x = Value::int(n as i64); }
+                    }
+                }
+            });
+            Ok(list)
+        }
+        I::ListCoerceNumbers => {
+            let list = arg(args, 0);
+            let _ = with_items(&list, |items| {
+                for x in items.iter_mut() {
+                    let n = match x.tag() {
+                        abi::INT => x.word().bits as i64 as f64,
+                        abi::INT32 => f64::from(x.word().bits as u32 as i32),
+                        _ => continue,
+                    };
+                    *x = Value::num(n);
+                }
+            });
+            Ok(list)
+        }
+        I::RecordFailure => {
+            ctx.state().failed.set(true);
+            if ctx.state().failure.borrow().is_none() && !args.is_empty() {
+                let message = ctx.display(&arg(args, 0), false)?;
+                *ctx.state().failure.borrow_mut() = Some(message);
+            }
+            Ok(Value::NIL)
+        }
+        I::ClockMonotonic => Ok(Value::num(ctx.read_clock(0))),
+        I::ClockWall => wall_time(ctx, args),
+        I::DateParts => date_parts(ctx, args),
+        I::DateFormat => date_format(ctx, args),
+        I::TextFormatDirectives => super::text::format_directives(ctx, args),
+        I::TextParseDelimited => super::text::parse_delimited_items(ctx, args),
+        I::TextJoinDelimited => super::text::join_delimited_items(ctx, args),
+        I::DateField => calendar_field(ctx, args),
+        I::DateShift => date_shift(ctx, args),
+        I::DateBetween => date_between(ctx, args),
+        I::DateShiftMonths => date_shift_months(ctx, args),
+        I::DateFromParts => {
+            let (y, m, d) = (int_arg(ctx, args, 0)?, int_arg(ctx, args, 1)?, int_arg(ctx, args, 2)?);
+            let real = (1..=12).contains(&m) && d >= 1 && d <= i64::from(lumen_common::civil::days_in_month(y, m as u8));
+            Ok(if real { Value::int(lumen_common::civil::days_from_civil(y, m, d)) } else { Value::NIL })
+        }
+        I::DateDifference => {
+            let (a, b) = (num_arg(ctx, args, 0)?, num_arg(ctx, args, 1).unwrap_or(0.0));
+            Ok(Value::num(libm::trunc(a) - libm::trunc(b)))
+        }
+        I::PrintWith => {
+            let text = |i: usize, default: &str| -> Res<Vec<u8>> {
+                match opt(args, i) {
+                    Some(v) if !v.is_nil() => ctx.display_bytes(v, false),
+                    _ => Ok(default.as_bytes().to_vec()),
+                }
+            };
+            let (separator, end) = (text(0, " ")?, text(1, "\n")?);
+            let mut line: Vec<u8> = Vec::new();
+            for (i, v) in args.iter().skip(2).enumerate() {
+                let piece = ctx.display_bytes(v, false)?;
+                reserve(ctx, &mut line, piece.len() + separator.len() + end.len())?;
+                if i > 0 { line.extend_from_slice(&separator); }
+                line.extend_from_slice(&piece);
+            }
+            line.extend_from_slice(&end);
+            ctx.write(0, &line);
+            Ok(Value::NIL)
+        }
+        I::PrintTabs => print(ctx, args, "\t", true, 0),
+        I::Write => print(ctx, args, "", false, 0),
+        I::PrintError => print(ctx, args, " ", true, 1),
+        I::Assert => check_assert(ctx, args),
+        I::ToText => {
+            if args.is_empty() && strict_calls(ctx) { return ctx.missing_argument(1, "value"); }
+            text_of(ctx, args, false)
+        }
+        I::ToKey => {
+            let v = arg(args, 0);
+            if v.is_text() || v.as_num().is_some() { return Ok(v); }
+            if v.table_kind().is_some() {
+                let name = ctx.new_text("Symbol.toPrimitive")?;
+                if let Some(f) = ctx.lookup(&v, &name)? {
+                    if ctx.is_callable(&f) {
+                        let hint = ctx.new_text("string")?;
+                        let made = ctx.call_value(&f, vec![v.clone(), hint])?;
+                        if made.is_text() || made.as_num().is_some() { return Ok(made); }
+                    }
+                }
+            }
+            text_of(ctx, args, false)
+        }
+        I::ToRepresentation => text_of(ctx, args, true),
+        I::ToNumber => {
+            if args.is_empty() && strict_calls(ctx) { return ctx.missing_argument(1, "value"); }
+            to_number(ctx, args)
+        }
+        I::ToInteger => to_integer(ctx, args),
+        I::ToBool => Ok(Value::bool(ctx.truthy(&arg(args, 0))?)),
+        I::TypeName => type_name(ctx, &arg(args, 0)),
+        I::Length => {
+            let subject = arg(args, 0);
+            if subject.as_num().is_some() && ctx.rules().has(Rules::TEXT_TO_NUMBER) {
+                let shown = ctx.display(&subject, false)?;
+                return Ok(int_out(ctx, shown.len() as i64));
+            }
+            Ok(int_out(ctx, ctx.length(&subject)? as i64))
+        }
+        I::Throw => throw(ctx, args),
+        I::ProtectedCall => protected(ctx, args, None),
+        I::ProtectedCallWith => protected(ctx, args, Some(arg(args, 1))),
+        I::CallWithReceiver => call_with_receiver(ctx, args),
+        I::ApplyWithReceiver => apply_with_receiver(ctx, args),
+        I::Bind => bind(ctx, args),
+        I::ClassName => Ok(arg(args, 0).with_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
+        I::ClassChain => {
+            let class = arg(args, 0);
+            let ancestors = class.with_table(|t| t.linear.clone()).unwrap_or_default();
+            let mut chain = Vec::new();
+            reserve(ctx, &mut chain, ancestors.len() + 1)?;
+            chain.push(class);
+            chain.extend(ancestors);
+            ctx.new_list(abi::LIST, chain)
+        }
+        _ => ctx.raise(UNSUPPORTED),
+    }
+}
+
+fn print(ctx: &Context, args: &[Value], separator: &str, newline: bool, channel: u32) -> Res<Value> {
+    let mut line: Vec<u8> = Vec::new();
+    for (i, v) in args.iter().enumerate() {
+        let mut piece = match inspect::inspect_if(ctx, v)? {
+            Some(shown) => shown.into_bytes(),
+            None => ctx.display_bytes(v, false)?,
+        };
+        if ctx.rules().has(Rules::ECMA_COERCION) {
+            #[cfg(feature = "aot-bigint")]
+            if ctx.big_value(v).is_some() { piece.push(b'n'); }
+            if v.tag() == abi::NUM && v.as_num().is_some_and(|n| n == 0.0 && n.is_sign_negative()) { piece = b"-0".to_vec(); }
+        }
+        reserve(ctx, &mut line, piece.len() + separator.len() + 1)?;
+        if i > 0 { line.extend_from_slice(separator.as_bytes()); }
+        line.extend_from_slice(&piece);
+    }
+    if newline { line.push(b'\n'); }
+    ctx.write(channel, &line);
+    Ok(Value::NIL)
+}
+
+fn check_assert(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let subject = arg(args, 0);
+    if !args.is_empty() && ctx.truthy(&subject)? {
+        return give(ctx, cloned(ctx, args)?);
+    }
+    if let Some(m) = opt(args, 1) {
+        if strict_calls(ctx) && !m.is_text() && m.as_num().is_none() { return ctx.bad_argument(2, "string", Some(m)); }
+    }
+    let message = match opt(args, 1) {
+        Some(m) => m.clone(),
+        None if args.is_empty() => ctx.new_text("missing argument #1")?,
+        None => ctx.new_text("assertion failed!")?,
+    };
+    let message = positioned(ctx, message, 1)?;
+    ctx.raise_value(message)
+}
+
+/// A text message prefixed with the position of the function `level` frames up.
+fn positioned(ctx: &Context, message: Value, level: usize) -> Res<Value> {
+    if !message.is_text() { return Ok(message); }
+    let Some(prefix) = ctx.position(level) else { return Ok(message) };
+    let piece = ctx.display_bytes(&message, false)?;
+    let mut bytes: Vec<u8> = Vec::new();
+    reserve(ctx, &mut bytes, prefix.len() + piece.len())?;
+    bytes.extend_from_slice(prefix.as_bytes());
+    bytes.extend_from_slice(&piece);
+    ctx.new_bytes(&bytes)
+}
+
+fn throw(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let level = match opt(args, 1) {
+        Some(v) => usize::try_from(ctx.to_int(v)?).unwrap_or(0),
+        None => 1,
+    };
+    let value = positioned(ctx, arg(args, 0), level)?;
+    ctx.raise_value(value)
+}
+
+fn text_of(ctx: &Context, args: &[Value], quoted: bool) -> Res<Value> {
+    let v = arg(args, 0);
+    if !quoted && v.is_text() && !super::text::is_symbol(&v) { return Ok(v); }
+    let s = ctx.display(&v, quoted)?;
+    ctx.new_text(&s)
+}
+
+/// The number a value stands for, or None when it has none.
+fn numeric_of(ctx: &Context, v: &Value) -> Option<Value> {
+    let rules = ctx.rules();
+    match v.tag() {
+        abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => Some(v.clone()),
+        abi::BOOL if rules.has(Rules::BOOL_IS_INT) || rules.has(Rules::ECMA_COERCION) => {
+            Some(Value::num(f64::from(u8::from(v.as_bool() == Some(true)))))
+        }
+        abi::NULL if rules.has(Rules::ECMA_COERCION) => Some(Value::num(0.0)),
+        _ => None,
+    }
+}
+
+/// The value for an input that is no number: NaN, NIL, or an error.
+fn not_a_number(ctx: &Context) -> Res<Value> {
+    let rules = ctx.rules();
+    if rules.has(Rules::ECMA_COERCION) { Ok(Value::num(f64::NAN)) }
+    else if rules.has(Rules::MISSING_THROWS) { ctx.raise(abi::DOMAIN) }
+    else { Ok(Value::NIL) }
+}
+
+/// Like [`not_a_number`], naming the text in the error of a language that throws on it.
+/// `radix` is 0 for a number and the radix for an integer.
+fn unparsable(ctx: &Context, text: &Value, radix: i64) -> Res<Value> {
+    let rules = ctx.rules();
+    if !rules.has(Rules::MISSING_THROWS) || rules.has(Rules::ECMA_COERCION) { return not_a_number(ctx); }
+    let shown = ctx.display(text, true)?;
+    if radix == 0 { return ctx.raise_with(abi::DOMAIN, abi::MSG_NOT_NUMBER, alloc::vec![shown]); }
+    ctx.raise_with(abi::DOMAIN, abi::MSG_NOT_INTEGER, alloc::vec![shown, alloc::format!("{radix}")])
+}
+
+fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let v = arg(args, 0);
+    #[cfg(feature = "aot-bigint")]
+    if let Some(n) = ctx.big_value(&v) { return Ok(Value::num(n.to_f64())); }
+    if let Some(base) = opt_int(ctx, args, 1)? {
+        return match parse_radix(&ctx.display(&v, false)?, base) {
+            Some(n) => Ok(int_out(ctx, n)),
+            None => unparsable(ctx, &v, base),
+        };
+    }
+    if let Some(n) = numeric_of(ctx, &v) {
+        let integer = matches!(n.tag(), abi::INT | abi::INT32);
+        return Ok(if integer && ctx.rules().has(Rules::FIELD_ROLES) { Value::num(n.word().bits as i64 as f64) } else { n });
+    }
+    if let Some(done) = by_conversion_role(ctx, &v, &[Hook::ToFloat, Hook::ToIndex, Hook::ToInteger], true)? { return Ok(done); }
+    if v.is_text() {
+        let s = ctx.display(&v, false)?;
+        let format = ctx.rules().format();
+        if s.trim().is_empty() && ctx.rules().has(Rules::ECMA_COERCION) { return Ok(Value::num(0.0)); }
+        let parsed = if matches!(format, abi::NumberFormat::Repr | abi::NumberFormat::Rounded14) {
+            super::number::parse_number_with(s.trim(), format)
+        } else {
+            super::number::parse_number(s.trim())
+        };
+        return match parsed {
+            Some(n) => Ok(Value::num(n)),
+            None => unparsable(ctx, &v, 0),
+        };
+    }
+    if v.is_nil() && !ctx.rules().has(Rules::MISSING_THROWS) && !ctx.rules().has(Rules::ECMA_COERCION) {
+        return Ok(Value::NIL);
+    }
+    if v.handle().is_some() && ctx.rules().has(Rules::ECMA_COERCION) {
+        return Ok(Value::num(ctx.to_num(&v)?));
+    }
+    if ctx.rules().has(Rules::MISSING_THROWS) { return ctx.bad_argument(1, "number", Some(&v)); }
+    not_a_number(ctx)
+}
+
+/// What an object answers through the first conversion role it defines, as a float when `float`.
+fn by_conversion_role(ctx: &Context, v: &Value, roles: &[Hook], float: bool) -> Res<Option<Value>> {
+    if v.table_kind() != Some(abi::OBJECT) { return Ok(None); }
+    for role in roles {
+        let Some(function) = ctx.hook(v, *role) else { continue };
+        let answer = ctx.call_value(&function, vec![v.clone()])?;
+        return Ok(Some(if float { Value::num(ctx.to_num(&answer)?) } else { answer }));
+    }
+    if let Some(inner) = ctx.unboxed(v) {
+        let args = [inner];
+        return Ok(Some(if float { to_number(ctx, &args)? } else { to_integer(ctx, &args)? }));
+    }
+    Ok(None)
+}
+
+fn to_integer(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let v = arg(args, 0);
+    let rules = ctx.rules();
+    #[cfg(feature = "aot-bigint")]
+    if opt(args, 1).is_none() && ctx.big_value(&v).is_some() { return Ok(v); }
+    if let Some(n) = numeric_of(ctx, &v) {
+        let x = match n.tag() {
+            abi::INT | abi::INT32 => return Ok(n),
+            _ => n.as_num().unwrap_or(f64::NAN),
+        };
+        let t = libm::trunc(x);
+        if !t.is_finite() {
+            if rules.has(Rules::ECMA_COERCION) { return Ok(Value::num(if x.is_nan() { 0.0 } else { x })); }
+            return ctx.raise(if x.is_nan() { abi::DOMAIN } else { abi::OVERFLOW });
+        }
+        return Ok(if rules.has(Rules::ECMA_COERCION) { Value::num(t) } else { float_to_int(ctx, t)? });
+    }
+    if let Some(done) = by_conversion_role(ctx, &v, &[Hook::ToInteger, Hook::ToIndex], false)? { return Ok(done); }
+    if v.is_text() {
+        let s = ctx.display(&v, false)?;
+        let base = opt_int(ctx, args, 1)?;
+        let radix = base.unwrap_or(10);
+        return match parse_radix(&s, radix) {
+            Some(n) => Ok(int_out(ctx, n)),
+            None => {
+                #[cfg(feature = "aot-bigint")]
+                if rules.has(Rules::PROMOTE_INTEGERS) && ((2..=36).contains(&radix) || radix == 0) {
+                    let big = ctx.dispatch(Intrinsic::IntegerParse, alloc::vec![v.clone(), Value::int(radix)])?;
+                    if !big.is_nil() { return Ok(big); }
+                }
+                unparsable(ctx, &v, radix)
+            }
+        };
+    }
+    if rules.has(Rules::MISSING_THROWS) { return ctx.bad_argument(1, "number", Some(&v)); }
+    Ok(Value::NIL)
+}
+
+pub(super) fn fits_int(x: f64) -> Option<i64> {
+    (x >= -9.223_372_036_854_775_808e18 && x < 9.223_372_036_854_775_808e18).then_some(x as i64)
+}
+
+pub(super) fn float_to_int(ctx: &Context, x: f64) -> Res<Value> {
+    match fits_int(x) {
+        Some(i) => Ok(int_out(ctx, i)),
+        None => {
+            #[cfg(feature = "aot-bigint")]
+            if ctx.rules().has(Rules::PROMOTE_INTEGERS) {
+                return ctx.dispatch(Intrinsic::IntegerFromFloat, alloc::vec![Value::num(x)]);
+            }
+            ctx.raise(abi::OVERFLOW)
+        }
+    }
+}
+
+/// Digits of `base` (0 detects a prefix), optionally signed, with `_` separators.
+pub(super) fn parse_radix(s: &str, base: i64) -> Option<i64> {
+    let s = s.trim();
+    let (negative, rest) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let lower = |p: &str| rest.as_bytes().get(..2).is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()));
+    let (base, digits) = match base {
+        0 if lower("0x") => (16, &rest[2..]),
+        0 if lower("0o") => (8, &rest[2..]),
+        0 if lower("0b") => (2, &rest[2..]),
+        0 => (10, rest),
+        16 if lower("0x") => (16, &rest[2..]),
+        8 if lower("0o") => (8, &rest[2..]),
+        2 if lower("0b") => (2, &rest[2..]),
+        2..=36 => (base as u32, rest),
+        _ => return None,
+    };
+    let mut value: i64 = 0;
+    let mut any = false;
+    let mut previous_separator = digits.len() == rest.len();
+    for c in digits.chars() {
+        if c == '_' && !previous_separator { previous_separator = true; continue; }
+        let d = c.to_digit(base as u32)?;
+        previous_separator = false;
+        any = true;
+        value = value.checked_mul(i64::from(base))?.checked_sub(i64::from(d))?;
+    }
+    if !any || previous_separator { return None; }
+    if negative { Some(value) } else { value.checked_neg() }
+}
+
+/// The tag of a scalar, and 16 plus the receiver kind of a reference.
+fn type_code(ctx: &Context, v: &Value) -> i64 {
+    if super::text::is_symbol(v) { return abi::SYMBOL_CODE; }
+    #[cfg(feature = "aot-bigint")]
+    if v.tag() == abi::REF && ctx.big_value(v).is_some() { return 16 + i64::from(abi::ON_BIGINT); }
+    let _ = ctx;
+    if v.tag() == abi::REF { 16 + i64::from(receiver_kind(v).unwrap_or(abi::ON_OBJECT)) } else { i64::from(v.tag()) }
+}
+
+fn function_arity(ctx: &Context, f: &Value) -> Res<Value> {
+    let mut f = f.clone();
+    let mut bound = 0usize;
+    for _ in 0..16 {
+        let Some((index, target, given, receiver)) =
+            f.with_function(|g| (g.index, g.target.clone(), g.arguments.len() + g.trailing.len(), g.receiver.tag() != abi::HOLE))
+        else { break };
+        bound += given + usize::from(receiver);
+        if target.handle().is_some() {
+            f = target;
+            continue;
+        }
+        let Some(info) = ctx.state().module.functions.get(index as usize) else { break };
+        return Ok(int_out(ctx, usize::from(info.params).saturating_sub(bound) as i64));
+    }
+    ctx.raise(abi::NOT_CALLABLE)
+}
+
+pub(super) fn function_name(ctx: &Context, f: &Value) -> Res<Value> {
+    let mut f = f.clone();
+    for _ in 0..16 {
+        let Some((index, target)) = f.with_function(|g| (g.index, g.target.clone())) else { break };
+        if target.handle().is_some() {
+            f = target;
+            continue;
+        }
+        let name = ctx.state().module.functions.get(index as usize).map(|i| i.name);
+        return match name {
+            Some(c) if c != abi::NONE => Ok(ctx.constant(c).clone()),
+            _ if ctx.rules().has(Rules::ECMA_COERCION) => ctx.new_text(""),
+            _ => Ok(Value::NIL),
+        };
+    }
+    Ok(Value::NIL)
+}
+
+fn components_text(ctx: &Context, v: &Value) -> Res<Value> {
+    let mut out = String::new();
+    append(ctx, &mut out, "(")?;
+    for (i, field) in drain(ctx, &ctx.iterate(v, 0)?)?.iter().enumerate() {
+        if i > 0 { append(ctx, &mut out, ", ")?; }
+        let s = ctx.display(field, false)?;
+        append(ctx, &mut out, &s)?;
+    }
+    append(ctx, &mut out, ")")?;
+    ctx.new_text(&out)
+}
+
+fn default_kind_name(kind: u8) -> &'static str {
+    match kind {
+        abi::ON_NIL => "nil",
+        abi::ON_BOOL => "boolean",
+        abi::ON_INTEGER | abi::ON_NUMBER => "number",
+        abi::ON_TEXT => "string",
+        abi::ON_FUNCTION => "function",
+        abi::ON_LIST => "list",
+        abi::ON_MAP => "map",
+        abi::ON_SET => "set",
+        abi::ON_FROZEN_SET => "frozenset",
+        abi::ON_TUPLE => "tuple",
+        _ => "object",
+    }
+}
+
+fn type_name(ctx: &Context, v: &Value) -> Res<Value> {
+    let callable = ctx.rules().has(Rules::PROTOTYPE_FIELD)
+        && match v.table_kind() {
+            Some(abi::CLASS) => true,
+            Some(abi::OBJECT) => ctx.hook(v, abi::Hook::Call).is_some(),
+            _ => false,
+        };
+    let kind = match v.tag() {
+        abi::REF if super::text::is_symbol(v) => abi::ON_SYMBOL,
+        #[cfg(feature = "aot-bigint")]
+        abi::REF if ctx.big_value(v).is_some() && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_BIGINT) => abi::ON_BIGINT,
+        abi::REF if callable => abi::ON_FUNCTION,
+        abi::REF if v.with_table(|t| t.opaque) == Some(true) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_OPAQUE) => abi::ON_OPAQUE,
+        abi::REF if v.table_kind() == Some(abi::CLASS) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_CLASS) => abi::ON_CLASS,
+        abi::REF if v.table_kind() == Some(abi::VALUE) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_VALUE) => abi::ON_VALUE,
+        abi::NIL | abi::HOLE => abi::ON_NIL,
+        abi::NULL => abi::ON_NULL,
+        abi::BOOL => abi::ON_BOOL,
+        abi::INT | abi::INT32 => abi::ON_INTEGER,
+        abi::NUM | abi::FLOAT32 => abi::ON_NUMBER,
+        abi::NATIVE => abi::ON_FUNCTION,
+        _ => receiver_kind(v).unwrap_or(abi::ON_OBJECT),
+    };
+    let names = &ctx.state().module.kind_names;
+    let named = |k: u8| names.iter().find(|(kk, _)| *kk == k).map(|(_, c)| *c);
+    let found = (kind == abi::ON_NIL).then(|| named(abi::NAME_NIL_TYPE)).flatten()
+        .or_else(|| (v.tag() == abi::NATIVE).then(|| named(abi::NAME_NATIVE)).flatten())
+        .or(named(kind))
+        .or_else(|| (kind == abi::ON_INTEGER).then(|| named(abi::ON_NUMBER)).flatten())
+        .or_else(|| (kind == abi::ON_NULL).then(|| named(abi::ON_NIL)).flatten());
+    match found {
+        Some(c) => Ok(ctx.constant(c).clone()),
+        None => ctx.new_text(default_kind_name(kind)),
+    }
+}
+
+impl Context {
+    /// The name the module gives the kind of `v`, for error messages.
+    pub(super) fn kind_name(&self, v: &Value) -> String {
+        if v.table_kind() == Some(abi::OBJECT) && self.rules().has(Rules::FIELD_ROLES) {
+            let holder = self.t_holder(v, abi::OBJECT);
+            if let Some(n) = holder.with_table(|t| t.name.clone()).filter(Value::is_text).and_then(|n| self.display(&n, false).ok()) {
+                return n;
+            }
+        }
+        type_name(self, v).ok().and_then(|n| self.display(&n, false).ok()).unwrap_or_default()
+    }
+}
+
+fn protected(ctx: &Context, args: &[Value], handler: Option<Value>) -> Res<Value> {
+    let skip = if handler.is_some() { 2 } else { 1 };
+    let mut rest = Vec::new();
+    reserve(ctx, &mut rest, args.len().saturating_sub(skip))?;
+    rest.extend(args.iter().skip(skip).cloned());
+    let target = arg(args, 0);
+    let state = ctx.state();
+    let saved = state.direct.get();
+    if target.tag() == abi::NATIVE { state.direct.set(state.activations.borrow().len()); }
+    let result = ctx.call_values(&target, rest);
+    state.direct.set(saved);
+    let values = match result {
+        Ok(values) => return prefixed(ctx, true, values),
+        Err(status) if status == EXCEPTION => alloc::vec![ctx.caught()?],
+        Err(status) => return Err(status),
+    };
+    match handler {
+        Some(h) => {
+            let handled = ctx.call_values(&h, values)?;
+            prefixed(ctx, false, handled)
+        }
+        None => prefixed(ctx, false, values),
+    }
+}
+
+fn prefixed(ctx: &Context, ok: bool, values: Vec<Value>) -> Res<Value> {
+    let mut out = Vec::new();
+    reserve(ctx, &mut out, values.len() + 1)?;
+    out.push(Value::bool(ok));
+    out.extend(values);
+    give(ctx, out)
+}
+
+fn call_with_receiver(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let f = arg(args, 0);
+    let mut rest = Vec::new();
+    reserve(ctx, &mut rest, args.len())?;
+    if ctx.wants_receiver(&f) { rest.push(arg(args, 1)); }
+    rest.extend(args.iter().skip(2).cloned());
+    ctx.call_value(&f, rest)
+}
+
+fn apply_with_receiver(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let f = arg(args, 0);
+    let mut call = Vec::new();
+    if ctx.wants_receiver(&f) { ctx.push(&mut call, arg(args, 1))?; }
+    if let Some(list) = opt(args, 2) {
+        for v in snapshot(ctx, list)? { ctx.push(&mut call, v)?; }
+    }
+    ctx.call_value(&f, call)
+}
+
+fn bind(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let target = arg(args, 0);
+    if !ctx.is_callable(&target) { return ctx.raise(abi::NOT_CALLABLE); }
+    let mut arguments = Vec::new();
+    reserve(ctx, &mut arguments, args.len().saturating_sub(2))?;
+    arguments.extend(args.iter().skip(2).cloned());
+    let bound = Function {
+        index: 0, upvalues: Vec::new(), receiver: arg(args, 1), target, arguments, trailing: Vec::new(),
+        defaults: Vec::new(), fields: Value::NIL,
+    };
+    ctx.object(Object::Function(ctx.boxed(bound)?))
+}
+
+fn bind_trailing(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let target = arg(args, 0);
+    if !ctx.is_callable(&target) { return ctx.raise(abi::NOT_CALLABLE); }
+    let trailing = cloned(ctx, args.get(1..).unwrap_or(&[]))?;
+    let bound = Function {
+        index: 0, upvalues: Vec::new(), receiver: Value::HOLE, target, arguments: Vec::new(), trailing,
+        defaults: Vec::new(), fields: Value::NIL,
+    };
+    ctx.object(Object::Function(ctx.boxed(bound)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_radix;
+
+    #[test]
+    fn radix_parsing_handles_prefixes_signs_and_limits() {
+        assert_eq!(parse_radix(" -0x1F ", 0), Some(-31));
+        assert_eq!(parse_radix("1_000", 10), Some(1000));
+        assert_eq!(parse_radix("_1", 10), None);
+        assert_eq!(parse_radix("ff", 16), Some(255));
+        assert_eq!(parse_radix("-9223372036854775808", 10), Some(i64::MIN));
+        assert_eq!(parse_radix("9223372036854775808", 10), None);
+        assert_eq!(parse_radix("12", 2), None);
+        assert_eq!(parse_radix("", 10), None);
+    }
+}
+
+impl Context {
+    /// Seconds of a host clock, 0 when the host installed none.
+    pub(super) fn read_clock(&self, source: u32) -> f64 {
+        // SAFETY: the host promised the callback stays valid.
+        self.clock.get().map_or(0.0, |read| unsafe { read(source) })
+    }
+}
+
+fn date_field(ctx: &Context, table: &Value, name: &str, default: Option<f64>) -> Res<f64> {
+    let key = ctx.new_text(name)?;
+    let value = ctx.get(table, &key)?;
+    if !value.is_nil() { return ctx.to_num(&value); }
+    match default {
+        Some(d) => Ok(d),
+        None => ctx.detail(abi::TYPE, &alloc::format!("missing field '{name}' in date table")),
+    }
+}
+
+fn wall_time(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let Some(table) = opt(args, 0) else { return Ok(Value::num(libm::floor(ctx.read_clock(1)))) };
+    let tm = lumen_common::civil::Tm {
+        year: date_field(ctx, table, "year", None)? as i64,
+        mon: date_field(ctx, table, "month", None)? as i32,
+        mday: date_field(ctx, table, "day", None)? as i32,
+        hour: date_field(ctx, table, "hour", Some(12.0))? as i32,
+        min: date_field(ctx, table, "min", Some(0.0))? as i32,
+        sec: date_field(ctx, table, "sec", Some(0.0))? as i32,
+        ..Default::default()
+    };
+    let seconds = tm.to_epoch_utc();
+    Ok(if seconds < 0 { Value::NIL } else { Value::num(seconds as f64) })
+}
+
+fn date_format(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let pattern = ctx.display(&arg(args, 0), false)?;
+    let total = libm::round(num_arg(ctx, args, 1)? * 1000.0);
+    if !total.is_finite() || total.abs() > 2.5e14 { return ctx.raise(abi::DOMAIN); }
+    let total = total as i64;
+    let tm = lumen_common::civil::Tm::from_epoch(total.div_euclid(1000), 0);
+    ctx.new_bytes(lumen_common::civil::format_pattern(&pattern, &tm, total.rem_euclid(1000)).as_bytes())
+}
+
+fn date_parts(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let format = match opt(args, 0) {
+        Some(f) => ctx.display(f, false)?,
+        None => String::from("%c"),
+    };
+    let seconds = match opt(args, 1) {
+        Some(s) => ctx.to_num(s)?,
+        None => ctx.read_clock(1),
+    };
+    let seconds = libm::floor(seconds);
+    if seconds < 0.0 || seconds > 253_402_300_799.0 { return Ok(Value::NIL); }
+    let tm = lumen_common::civil::Tm::from_epoch(seconds as i64, 0);
+    let format = format.strip_prefix('!').unwrap_or(&format);
+    if !format.starts_with("*t") {
+        let mut chars = format.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' { continue; }
+            match chars.next() {
+                Some(spec) if "aAbBcdHIjmMpSUwWxXyYZ%".contains(spec) => {}
+                _ => return ctx.argument_error(abi::TYPE, 1, "invalid conversion specifier"),
+            }
+        }
+        let zone = lumen_common::strftime::ZoneFields { name: String::from("UTC"), offset: Some(0), epoch: seconds as i64 };
+        return ctx.new_bytes(lumen_common::strftime::strftime(format, &tm, &zone).as_bytes());
+    }
+    let table = ctx.new_table(Table::new(abi::MAP))?;
+    let fields = [
+        ("year", tm.year as f64), ("month", f64::from(tm.mon)), ("day", f64::from(tm.mday)),
+        ("hour", f64::from(tm.hour)), ("min", f64::from(tm.min)), ("sec", f64::from(tm.sec)),
+        ("wday", f64::from((tm.wday + 1) % 7 + 1)), ("yday", f64::from(tm.yday)),
+    ];
+    for (name, value) in fields {
+        let key = ctx.new_text(name)?;
+        ctx.set(&table, key, Value::num(value))?;
+    }
+    let key = ctx.new_text("isdst")?;
+    ctx.set(&table, key, Value::bool(false))?;
+    Ok(table)
+}
+
+impl Context {
+    /// Raise `kind` with a complete message of the runtime's own wording.
+    pub(super) fn detail<T>(&self, kind: u32, text: &str) -> Res<T> {
+        self.raise_with(kind, abi::MSG_DETAIL, alloc::vec![String::from(text)])
+    }
+
+    /// Raise `kind` for a library argument at `position` that has a bad value.
+    pub(super) fn argument_error<T>(&self, kind: u32, position: usize, text: &str) -> Res<T> {
+        let full = alloc::format!("invalid argument #{position} to '{}' ({text})", self.native_name());
+        self.detail(kind, &full)
+    }
+
+    /// Raise TYPE for the argument at `position` (one based) of a library function.
+    pub(super) fn bad_argument<T>(&self, position: usize, expected: &str, got: Option<&Value>) -> Res<T> {
+        let Some(got) = got else { return self.missing_argument(position, expected) };
+        let operands = alloc::vec![alloc::format!("{position}"), String::from(expected), self.kind_name(got), self.native_name()];
+        self.raise_with(abi::TYPE, abi::MSG_ARGUMENT, operands)
+    }
+
+    pub(super) fn missing_argument<T>(&self, position: usize, expected: &str) -> Res<T> {
+        let operands = alloc::vec![alloc::format!("{position}"), String::from(expected), self.native_name()];
+        self.raise_with(abi::TYPE, abi::MSG_MISSING, operands)
+    }
+
+    /// The name the module's library tables give the running intrinsic. Only error paths look it up.
+    fn native_name(&self) -> String {
+        let id = u64::from(self.state().native.get());
+        let globals = self.state().globals.clone();
+        let found = maps::pairs(self, &globals).ok().and_then(|top| {
+            for (name, value) in top {
+                if value.tag() == abi::NATIVE && value.word().bits == id { return self.display(&name, false).ok(); }
+                if value.table_kind().is_some() {
+                    for (inner, member) in maps::pairs(self, &value).ok()? {
+                        if member.tag() == abi::NATIVE && member.word().bits == id { return self.display(&inner, false).ok(); }
+                    }
+                }
+            }
+            None
+        });
+        found.unwrap_or_default()
+    }
+}
+
+/// Languages whose library functions refuse a call with no argument at all.
+pub(super) fn strict_calls(ctx: &Context) -> bool {
+    let rules = ctx.rules();
+    rules.index() == crate::aot_abi::ONE_BASED && rules.has(Rules::TEXT_TO_NUMBER)
+}
+
+/// An element as the element mode of a labelled list wants it: 1 widens integers to doubles,
+/// 2 turns symbols into plain text, 3 turns plain text into symbols.
+fn coerce_element(ctx: &Context, v: Value, mode: i64) -> Res<Value> {
+    match mode {
+        1 => Ok(match v.tag() {
+            abi::INT | abi::INT32 => v.as_num().map_or(v.clone(), Value::num),
+            _ => v,
+        }),
+        2 if super::text::is_symbol(&v) => {
+            let text = ctx.text_of(&v).and_then(|t| t.str().map(String::from));
+            match text {
+                Some(s) => ctx.new_text(&s),
+                None => Ok(v),
+            }
+        }
+        3 if v.is_text() && !super::text::is_symbol(&v) => super::text::to_symbol(ctx, &[v]),
+        _ => Ok(v),
+    }
+}
+
+fn variant_text(ctx: &Context, v: &Value, out: &mut String, depth: u32) -> Res<()> {
+    if depth > 64 { return ctx.raise(abi::TYPE); }
+    if v.is_nil() { return append(ctx, out, "null"); }
+    match v.table_kind() {
+        Some(abi::LIST) => {
+            append(ctx, out, "[")?;
+            for (i, item) in snapshot(ctx, v)?.iter().enumerate() {
+                if i > 0 { append(ctx, out, ", ")?; }
+                variant_text(ctx, item, out, depth + 1)?;
+            }
+            append(ctx, out, "]")
+        }
+        Some(abi::MAP) => {
+            let entries = maps::pairs(ctx, v)?;
+            if entries.is_empty() { return append(ctx, out, "{}"); }
+            append(ctx, out, "{\n")?;
+            for (i, (key, value)) in entries.iter().enumerate() {
+                if i > 0 { append(ctx, out, ",\n")?; }
+                variant_text(ctx, key, out, depth + 1)?;
+                append(ctx, out, ": ")?;
+                variant_text(ctx, value, out, depth + 1)?;
+            }
+            append(ctx, out, "\n}")
+        }
+        _ => {
+            let s = ctx.display(v, true)?;
+            append(ctx, out, &s)
+        }
+    }
+}
+
+const MILLIS_PER_DAY: i64 = 86_400_000;
+
+fn date_total(ctx: &Context, days: f64) -> Res<i64> {
+    let total = libm::round(days * MILLIS_PER_DAY as f64);
+    if !total.is_finite() || total.abs() > 9.0e18 { return ctx.raise(abi::DOMAIN); }
+    Ok(total as i64)
+}
+
+/// `(value, field, origin)`: a part of a date and time counted in days from `origin` days
+/// after 1970-01-01. The time of day of a negative value counts forward from midnight.
+/// Fields: 0 year, 1 month, 2 day, 3 weekday (1 is Sunday), 4 hour, 5 minute, 6 second,
+/// 7 millisecond, 8 whole days, 9 milliseconds of the day.
+fn calendar_field(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let total = date_total(ctx, num_arg(ctx, args, 0)?)?;
+    let (field, origin) = (int_arg(ctx, args, 1)?, int_arg(ctx, args, 2)?);
+    let days = total / MILLIS_PER_DAY;
+    let ms = (total % MILLIS_PER_DAY).abs();
+    let since = days.saturating_add(origin);
+    let (y, m, d) = lumen_common::civil::civil_from_days(since);
+    Ok(Value::int(match field {
+        0 => y,
+        1 => m as i64,
+        2 => d as i64,
+        3 => (lumen_common::civil::iso_weekday(since) % 7) as i64 + 1,
+        4 => ms / 3_600_000,
+        5 => ms / 60_000 % 60,
+        6 => ms / 1000 % 60,
+        7 => ms % 1000,
+        8 => days,
+        9 => ms,
+        _ => return ctx.raise(abi::DOMAIN),
+    }))
+}
+
+/// `(value, amount, unit)`: `value` days moved by `amount` units of `unit` milliseconds.
+fn date_shift(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let total = date_total(ctx, num_arg(ctx, args, 0)?)?;
+    let shift = int_arg(ctx, args, 1)?.saturating_mul(int_arg(ctx, args, 2)?);
+    Ok(Value::num(total.saturating_add(shift) as f64 / MILLIS_PER_DAY as f64))
+}
+
+/// `(a, b, unit)`: the whole `unit` milliseconds between two values in days.
+fn date_between(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let unit = int_arg(ctx, args, 2)?;
+    if unit <= 0 { return ctx.raise(abi::DOMAIN); }
+    let a = date_total(ctx, num_arg(ctx, args, 0)?)?;
+    let b = date_total(ctx, num_arg(ctx, args, 1)?)?;
+    Ok(Value::int(a.saturating_sub(b).saturating_abs() / unit))
+}
+
+/// `(value, months, origin)`: the date moved by months, the day clamped to the month, the time
+/// of day kept. NIL when the year leaves 1..9999.
+fn date_shift_months(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let total = date_total(ctx, num_arg(ctx, args, 0)?)?;
+    let (n, origin) = (int_arg(ctx, args, 1)?, int_arg(ctx, args, 2)?);
+    let days = total / MILLIS_PER_DAY;
+    let ms = (total % MILLIS_PER_DAY).abs();
+    let (y, m, d) = lumen_common::civil::civil_from_days(days.saturating_add(origin));
+    let months = y.saturating_mul(12).saturating_add(m as i64 - 1).saturating_add(n);
+    let (ny, nm) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+    if !(1..=9999).contains(&ny) { return Ok(Value::NIL); }
+    let nd = (d as i64).min(i64::from(lumen_common::civil::days_in_month(ny, nm as u8)));
+    let date = (lumen_common::civil::days_from_civil(ny, nm, nd) - origin) as f64;
+    let time = ms as f64 / MILLIS_PER_DAY as f64;
+    Ok(Value::num(if date >= 0.0 { date + time } else { date - time }))
+}

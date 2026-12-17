@@ -66,7 +66,40 @@ pub(crate) mod ext {
     /// IterStepL at the aux pc writes [value, more] at A. B = 0 pops,
     /// C = first iterator slot, below which no local is touched.
     pub(crate) const ITER_STEP: u8 = BIT_END + 8;
+    /// The prologue of a function translated for ahead-of-time dynamic code: receiver, arguments
+    /// and captured bindings of the activation.
+    #[cfg(feature = "aot-dynamic")]
+    pub(crate) const ENTER: u8 = BIT_END + 9;
+    /// Publish a module body's top-level slots as globals before it returns.
+    #[cfg(feature = "aot-dynamic")]
+    pub(crate) const ROOT_SYNC: u8 = BIT_END + 10;
+    /// `typeof R(A)` into `R(A)`.
+    #[cfg(feature = "aot-dynamic")]
+    pub(crate) const TYPEOF: u8 = BIT_END + 11;
+    /// The part of `super(...)` after the parent ran: binds `this`, runs the field initializers.
+    #[cfg(feature = "aot-dynamic")]
+    pub(crate) const SUPER_BIND: u8 = BIT_END + 12;
+    /// `super(...)` of a parent without `%init`: constructs the parent with the arguments.
+    #[cfg(feature = "aot-dynamic")]
+    pub(crate) const SUPER_NATIVE: u8 = BIT_END + 13;
+    /// A derived constructor's completion: an undefined result becomes the bound `this`.
+    #[cfg(feature = "aot-dynamic")]
+    pub(crate) const DERIVED_RETURN: u8 = BIT_END + 14;
+    /// `R(A).constructor`, which a table without a prototype answers with the `Object` global.
+    #[cfg(feature = "aot-dynamic")]
+    pub(crate) const GET_CONSTRUCTOR: u8 = BIT_END + 15;
 }
+
+/// What a function translated for ahead-of-time dynamic code needs from its environment.
+#[cfg(feature = "aot-dynamic")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dynamic {
+    pub nupvals: u8,
+    pub root: bool,
+}
+#[cfg(not(feature = "aot-dynamic"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dynamic;
 
 /// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
 pub(crate) const BIT_KINDS: [ArithKind; 6] = [
@@ -252,6 +285,8 @@ struct T<'c> {
     calls: Vec<(u32, u32)>,
     /// Constant of name `n` as a field key.
     name_k: HashMap<u32, u32>,
+    /// Translating for ahead-of-time dynamic code.
+    dynamic: Option<Dynamic>,
 }
 
 fn arith_op(k: ArithKind) -> Option<V> {
@@ -305,9 +340,35 @@ fn bit_index(k: ArithKind) -> Option<u8> {
     BIT_KINDS.iter().position(|&b| b == k).map(|i| i as u8)
 }
 
+/// The `Await` of an async close reads the value the close call left outside the stack.
+fn close_await(ops: &[Op], pc: usize) -> bool {
+    pc >= 2 && matches!(ops[pc], Op::Await) && matches!(ops[pc - 1], Op::JumpIfFalse(_)) && matches!(ops[pc - 2], Op::AsyncCloseCall(..))
+}
+
 /// Ops after which control never falls through.
 fn terminal(op: &Op) -> bool {
     matches!(op, Op::Jump(_) | Op::Return | Op::ReturnUndef | Op::Throw | Op::DerivedReturn | Op::IterAbortL(_))
+}
+
+/// Stack effects of the suspension and async iteration ops, for ahead-of-time dynamic code,
+/// which lowers them itself. An async close always takes its synchronous path there.
+fn dynamic_effect(op: &Op) -> Option<(usize, usize)> {
+    Some(match op {
+        Op::InitialYield => (0, 0),
+        Op::Await => (1, 1),
+        Op::Yield => (1, 2),
+        Op::YieldDelegate(_) => (2, 2),
+        Op::GetAsyncIter => (1, 3),
+        Op::AsyncIterNext(..) => (0, 1),
+        Op::AsyncIterResult(_) => (1, 2),
+        Op::AsyncCloseCall(..) => (0, 1),
+        Op::AsyncCloseCheck(_) => (0, 0),
+        Op::AsyncDelegateInit => (1, 3),
+        Op::AsyncDelegateCall(..) | Op::AsyncDelegateResult(..) => (1, 2),
+        Op::AsyncDelegateCloseReject(..) | Op::AsyncDelegateSpecial(_, true) => (1, 0),
+        Op::AsyncDelegateSpecial(_, false) => (0, 0),
+        _ => return None,
+    })
 }
 
 /// Ops the translation leaves to the JS interpreter entirely (their functions do not translate).
@@ -370,7 +431,7 @@ fn writes_slots(op: &Op) -> bool {
 }
 
 /// The stack depth before every op (`None`: unreachable).
-fn depths<const RESUME: bool>(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), Bail> {
+fn depths<const RESUME: bool>(chunk: &Chunk, dynamic: bool) -> Result<(Vec<Option<u32>>, u32), Bail> {
     let ops = &chunk.ops;
     let n = ops.len();
     let mut depth: Vec<Option<u32>> = vec![None; n + 1];
@@ -397,7 +458,11 @@ fn depths<const RESUME: bool>(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), 
         }
         let d = depth[pc].expect("queued");
         let op = &ops[pc];
-        let effect = if unsupported(op) {
+        let effect = if dynamic && close_await(ops, pc) {
+            Some((0, 0))
+        } else if let Some(e) = dynamic.then(|| dynamic_effect(op)).flatten() {
+            Some(e)
+        } else if unsupported(op) {
             #[cfg(not(feature = "aot-suspension"))]
             return Err(format!("{op:?}"));
             #[cfg(feature = "aot-suspension")]
@@ -445,18 +510,28 @@ fn depths<const RESUME: bool>(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), 
 
 /// Translate `chunk`, or say why it stays on the JS interpreter.
 pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
-    translate_mode::<false>(chunk)
+    translate_mode::<false>(chunk, None)
+}
+
+/// Translate `chunk` for ahead-of-time dynamic code: every function takes its receiver and
+/// arguments as varargs, keeps property names as text constants and runs its own prologue.
+#[cfg(feature = "aot-dynamic")]
+pub(super) fn dynamic(chunk: &Chunk, plan: Dynamic) -> Result<Proto<JsLang>, Bail> {
+    #[cfg(feature = "aot-suspension")]
+    return translate_mode::<true>(chunk, Some(plan));
+    #[cfg(not(feature = "aot-suspension"))]
+    translate_mode::<false>(chunk, Some(plan))
 }
 
 // A resumable prototype is temporary compiler input. Never cache it on a
 // hosted chunk, whose stack interpreter owns generator and async semantics.
 #[cfg(feature = "aot-suspension")]
 pub(super) fn resumable(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
-    translate_mode::<true>(chunk)
+    translate_mode::<true>(chunk, None)
 }
 
-fn translate_mode<const RESUME: bool>(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
-    let (depth, max) = depths::<RESUME>(chunk)?;
+fn translate_mode<const RESUME: bool>(chunk: &Chunk, dynamic: Option<Dynamic>) -> Result<Proto<JsLang>, Bail> {
+    let (depth, max) = depths::<RESUME>(chunk, dynamic.is_some())?;
     let ns = chunk.n_slots;
     let s0 = ns + 1;
     // Two scratch registers above the deepest stack, or the argument window of an `ApplyArgs`.
@@ -490,7 +565,14 @@ fn translate_mode<const RESUME: bool>(chunk: &Chunk) -> Result<Proto<JsLang>, Ba
         op if terminal(&op) => LocalFlow::Exit,
         op => crate::bytecode::jump_target(&op).map_or(LocalFlow::Next, LocalFlow::Branch),
     });
-    let mut b = Builder::<JsLang>::new(&chunk.debug_name, nparams, false);
+    let mut b = match dynamic {
+        Some(_) => Builder::<JsLang>::new(if chunk.debug_name == "<anonymous>" { "" } else { &chunk.debug_name }, 1, true),
+        None => Builder::<JsLang>::new(&chunk.debug_name, nparams, false),
+    };
+    #[cfg(feature = "aot-dynamic")]
+    if let Some(d) = dynamic {
+        b.upvals(d.nupvals);
+    }
     b.reserve((s0 + max) as u8);
     let k = [
         b.konst(Value::Num(1.0)),
@@ -512,7 +594,12 @@ fn translate_mode<const RESUME: bool>(chunk: &Chunk) -> Result<Proto<JsLang>, Ba
         marks: Vec::new(),
         calls: Vec::new(),
         name_k: HashMap::new(),
+        dynamic,
     };
+    #[cfg(feature = "aot-dynamic")]
+    if dynamic.is_some() {
+        t.ext(ext::ENTER, 0, 0, 0, 0);
+    }
     let mut pc = 0;
     while pc < chunk.ops.len() {
         t.pc_map[pc] = t.b.pc() as u32;
@@ -521,14 +608,14 @@ fn translate_mode<const RESUME: bool>(chunk: &Chunk) -> Result<Proto<JsLang>, Ba
             continue;
         };
         #[cfg(feature = "aot-delegation")]
-        if RESUME && matches!(chunk.ops[pc], Op::YieldDelegate(_)) {
+        if RESUME && dynamic.is_none() && matches!(chunk.ops[pc], Op::YieldDelegate(_)) {
             let top = t.r(d as usize - 2);
             t.ext(ext::OP, top, 2, 2, pc);
             pc += 1;
             continue;
         }
         #[cfg(feature = "aot-suspension")]
-        if RESUME && matches!(chunk.ops[pc], Op::InitialYield | Op::Await | Op::Yield) {
+        if RESUME && dynamic.is_none() && matches!(chunk.ops[pc], Op::InitialYield | Op::Await | Op::Yield) {
             if !matches!(chunk.ops[pc], Op::InitialYield) {
                 let top = t.r(d as usize - 1);
                 t.ext(ext::OP, top, 1, 1, pc);
@@ -597,7 +684,12 @@ impl T<'_> {
         if let Some(&k) = self.name_k.get(&n) {
             return k;
         }
-        let k = self.b.konst(Value::Num(n as f64));
+        let key = if self.dynamic.is_some() {
+            Value::Str(String::from(&*self.chunk.names[n as usize]).into())
+        } else {
+            Value::Num(n as f64)
+        };
+        let k = self.b.konst(key);
         self.name_k.insert(n, k);
         k
     }
@@ -633,13 +725,19 @@ impl T<'_> {
         }
     }
 
+    fn effect(&self, pc: usize) -> Option<(usize, usize)> {
+        if self.dynamic.is_some() && close_await(&self.chunk.ops, pc) { return Some((0, 0)); }
+        let found = self.chunk.jit_stack_effect(pc);
+        if self.dynamic.is_some() { found.or_else(|| dynamic_effect(&self.chunk.ops[pc])) } else { found }
+    }
+
     /// The generic path: the JS interpreter runs the op on the stack registers.
     fn generic(&mut self, pc: usize, d: usize) -> Result<usize, Bail> {
         let op = self.chunk.ops[pc];
-        let (mut pops, mut pushes) = self.chunk.jit_stack_effect(pc).ok_or_else(|| format!("{op:?}"))?;
+        let (mut pops, mut pushes) = self.effect(pc).ok_or_else(|| format!("{op:?}"))?;
         let mut len = 1;
         if let Op::InEnv(_) = op {
-            let e = self.chunk.jit_stack_effect(pc + 1).ok_or("InEnv")?;
+            let e = self.effect(pc + 1).ok_or("InEnv")?;
             pops = e.0;
             pushes = e.1;
             len = 2;
@@ -858,6 +956,10 @@ impl T<'_> {
                 self.load_k(self.r(d + 1), k);
                 self.cmp_branch(kind, x, self.r(d + 1), pc, d, target as usize)?;
             }
+            #[cfg(feature = "aot-dynamic")]
+            Op::GetProp(n, _) if self.dynamic.is_some() && &*self.chunk.names[n as usize] == "constructor" => {
+                self.ext(ext::GET_CONSTRUCTOR, top(1), 1, 1, pc);
+            }
             Op::GetProp(n, _) => {
                 let k = self.name_key(n);
                 self.b.keyed(V::GetField, top(1), top(1), k);
@@ -929,7 +1031,45 @@ impl T<'_> {
                 let a = top(argc as usize + 2);
                 self.call(a, argc as u8, pc);
             }
-            Op::New(argc) if argc <= 250 => {
+            #[cfg(feature = "aot-dynamic")]
+            Op::TypeofIs(kind, negate) if self.dynamic.is_some() => {
+                use crate::bytecode::TypeofKind as K;
+                let name = match kind {
+                    K::Undefined => "undefined",
+                    K::Object => "object",
+                    K::Boolean => "boolean",
+                    K::Number => "number",
+                    K::BigInt => "bigint",
+                    K::String => "string",
+                    K::Symbol => "symbol",
+                    K::Function => "function",
+                };
+                let k = self.b.konst(Value::Str(String::from(name).into()));
+                self.ext(ext::TYPEOF, top(1), 1, 1, pc);
+                self.load_k(self.r(d), k);
+                self.b.abc(if negate { V::Ne } else { V::Eq }, top(1), top(1), self.r(d));
+            }
+            Op::TailCall(argc, false) if argc <= 250 && self.dynamic.is_some() => {
+                let a = top(argc as usize + 1);
+                for i in (0..=argc as u8).rev() {
+                    self.b.abc(V::Move, a + 1 + i, a + i, 0);
+                }
+                self.b.abc(V::LoadNil, a, 0, 0);
+                self.call(a, argc as u8, pc);
+            }
+            Op::TailCall(argc, true) if argc <= 250 && self.dynamic.is_some() => {
+                let a = top(argc as usize + 2);
+                self.call(a, argc as u8, pc);
+            }
+            #[cfg(feature = "aot-dynamic")]
+            Op::SuperCall(_) | Op::SuperCallSpread(_) if self.dynamic.is_some() => {
+                let (pops, pushes) = self.effect(pc).ok_or("super call")?;
+                let a = self.r(d - pops);
+                self.ext(ext::SUPER_NATIVE, a, pops as u8, pushes as u8, pc);
+                self.ext(ext::OP, a, pops as u8, pushes as u8, pc);
+                self.ext(ext::SUPER_BIND, a, pops as u8, pushes as u8, pc);
+            }
+            Op::New(argc) if argc <= 250 && self.dynamic.is_none() => {
                 // A direct construct shifts the window up and puts the instance below the
                 // callee; any other runs whole and skips the call.
                 let a = top(argc as usize + 1);
@@ -941,7 +1081,8 @@ impl T<'_> {
                 debug_assert_eq!(self.b.pc(), after);
             }
             Op::ApplyArgs(s, tag)
-                if s < 250 && ((tag & !crate::bytecode::VIRT_REST) as usize) <= self.chunk.n_params =>
+                if s < 250 && ((tag & !crate::bytecode::VIRT_REST) as usize) <= self.chunk.n_params
+                    && self.dynamic.is_none() =>
             {
                 let base = tag & !crate::bytecode::VIRT_REST;
                 let w = (self.chunk.n_params - base as usize) as u8;
@@ -977,6 +1118,11 @@ impl T<'_> {
             Op::AppendProp(n, _) => {
                 let k = self.name_key(n);
                 let (obj, old, rhs) = (top(3), top(2), top(1));
+                if self.dynamic.is_some() {
+                    self.b.abc(V::Add, old, old, rhs);
+                    self.b.keyed(V::SetField, old, obj, k);
+                    return Ok(1);
+                }
                 self.b.ext(ext::APPEND_PROP, obj, 0, 0);
                 self.b.aux(pc as u32);
                 // The `+` is one word, the keyed store two.
@@ -991,10 +1137,19 @@ impl T<'_> {
             Op::ToPropKeyLocal(_) => self.ext(ext::TO_KEY, top(1), 1, 1, pc),
             // The caller applies [[Construct]] to a derived body's raw
             // result after the VM exits all of its exception regions.
+            #[cfg(feature = "aot-dynamic")]
+            Op::DerivedReturn if self.dynamic.is_some() => {
+                self.ext(ext::DERIVED_RETURN, top(1), 1, 0, pc);
+                self.b.abc(V::Return, top(1), 2, 0);
+            }
             Op::Return | Op::DerivedReturn => {
                 self.b.abc(V::Return, top(1), 2, 0);
             }
             Op::ReturnUndef => {
+                #[cfg(feature = "aot-dynamic")]
+                if self.dynamic.is_some_and(|d| d.root) {
+                    self.ext(ext::ROOT_SYNC, 0, 0, 0, pc);
+                }
                 self.b.abc(V::LoadNil, self.r(d), 0, 0);
                 self.b.abc(V::Return, self.r(d), 2, 0);
             }

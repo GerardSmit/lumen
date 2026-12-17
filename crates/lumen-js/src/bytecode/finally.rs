@@ -14,6 +14,7 @@
 //! them innermost-first. When the finally block itself completes abruptly, the pending completion
 //! is discarded, as the spec requires (its jump simply never reaches the dispatch).
 use super::{Bail, CResult, Compiler, Op, Pattern};
+use crate::ast::{DeclKind, Expr};
 use crate::ast::Stmt;
 use crate::value::Value;
 
@@ -150,8 +151,14 @@ impl Compiler {
         let Some((param, catch_body)) = handler else {
             return Err(Bail);
         };
-        if matches!(param, Some(p) if !matches!(p, Pattern::Ident(_))) {
-            return Err(Bail); // destructuring catch param
+        if let Some(pattern) = param.as_ref().filter(|p| !matches!(p, Pattern::Ident(_))) {
+            let bound = format!("%catch{}%", self.ops.len());
+            let mut body = vec![Stmt::VarDecl {
+                kind: DeclKind::Let,
+                decls: vec![(pattern.clone(), Some(Expr::Ident(bound.clone())))],
+            }];
+            body.extend(catch_body.iter().cloned());
+            return self.try_catch(block, Some(&(Some(Pattern::Ident(bound)), body)));
         }
         let push = self.emit(Op::PushHandler(0));
         self.try_depth += 1;

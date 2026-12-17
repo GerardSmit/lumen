@@ -5,6 +5,8 @@
 //! strip) and the capture state of one match attempt; [`Matcher::reset`] clears the captures
 //! before each attempt.
 
+use alloc::{format, string::{String, ToString}, vec::Vec};
+
 /// Captures a pattern may open (Luau's `LUA_MAXCAPTURES`).
 pub const MAX_CAPTURES: usize = 32;
 /// Nesting of recursive match steps before "pattern too complex" (Luau's `LUAI_MAXCCALLS`).

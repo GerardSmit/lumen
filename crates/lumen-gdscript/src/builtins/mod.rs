@@ -261,7 +261,7 @@ pub fn utility_info(name: &str) -> Option<(usize, Option<usize>, TypeSpec)> {
         }
         "floorf" | "ceilf" | "roundf" | "absf" | "signf" | "sqrt" | "fmod" | "fposmod" | "randf" | "randf_range" | "wrapf" | "minf" | "maxf" | "clampf" | "snappedf"
         | "lerpf" | "deg_to_rad" | "rad_to_deg" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "exp" | "log" | "pow" | "inverse_lerp" | "remap"
-        | "ease" | "smoothstep" | "move_toward" | "lerp_angle" | "sinh" | "cosh" | "tanh" => (0, None, types::FLOAT),
+        | "ease" | "smoothstep" | "move_toward" | "lerp_angle" | "pingpong" | "cubic_interpolate" | "sinh" | "cosh" | "tanh" => (0, None, types::FLOAT),
         "is_nan" | "is_inf" | "is_finite" | "is_zero_approx" | "is_equal_approx" | "is_instance_valid" | "is_instance_of" | "is_same" | "type_exists" => (0, None, types::BOOL),
         "char" | "var_to_str" | "error_string" => (1, Some(1), types::STRING),
         _ => return None,
@@ -649,14 +649,19 @@ pub fn is_global_enum(name: &str) -> bool {
 }
 
 /// The Callable for a global utility function value (`var f = absf`).
-pub fn utility_callable(name: &str, f: Value) -> Value {
+/// The scope Godot prints before the name of a utility function used as a value.
+pub fn utility_scope(name: &str) -> &'static str {
     const GDSCRIPT: &[&str] = &[
         "Color8", "assert", "char", "convert", "dict_to_inst", "get_stack", "inst_to_dict", "is_instance_of", "len", "load",
         "ord", "preload", "print_debug", "print_stack", "range", "type_exists",
     ];
+    if GDSCRIPT.contains(&name) { "@GDScript" } else { "@GlobalScope" }
+}
+
+pub fn utility_callable(name: &str, f: Value) -> Value {
     match &f {
         Value::Func(_) => {
-            let scope = if GDSCRIPT.contains(&name) { "@GDScript" } else { "@GlobalScope" };
+            let scope = utility_scope(name);
             ops::new_callable(CallableObj::Native { func: f, this: None, name: format!("{scope}::{name}").as_str().into() })
         }
         _ => f,

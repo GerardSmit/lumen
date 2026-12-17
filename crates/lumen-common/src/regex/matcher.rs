@@ -5,7 +5,8 @@ use super::charclass::{Flavor, PreMap};
 use super::fold::{fold_eq, is_line_terminator_u32, is_word_ic, py_is_word, CaseFold};
 use super::limits::{self, BacktrackLimit};
 use super::program::{Dialect, FirstFilter, Inst, Regex, Rep};
-use crate::limits::Abort;
+use crate::abort::Abort;
+use alloc::vec::Vec;
 
 /// Backtracking budget of one `exec` (all start positions together): `STEP_BASE` plus
 /// `STEP_PER_ELEM` per subject element. Linear-time patterns spend a small constant per element,
@@ -476,7 +477,7 @@ impl<I: ReInput> Matcher<I> {
     /// (`keep_caps` or `restore_caps`). `None` when the match must abort.
     #[inline(always)]
     fn sub_match(&mut self, sub: &[Inst], pos: usize, back: bool) -> Option<SubMatch> {
-        if crate::stack::exhausted() {
+        if limits::stack_exhausted() {
             self.overflow = true;
             return None;
         }
@@ -484,8 +485,8 @@ impl<I: ReInput> Matcher<I> {
         let hi = self.caps.len() / 2 - 1;
         self.saved.extend_from_slice(&self.caps);
         let (sub_base, sub_floor, nflags) = (self.bt.len(), self.choices, self.flags.len());
-        let saved_back = std::mem::replace(&mut self.back, back);
-        let saved_top = std::mem::replace(&mut self.top, false);
+        let saved_back = core::mem::replace(&mut self.back, back);
+        let saved_top = core::mem::replace(&mut self.top, false);
         let matched = self.run(sub, 0, pos);
         self.back = saved_back;
         self.top = saved_top;
@@ -1172,10 +1173,29 @@ struct MatchScratch {
     saved: Vec<Option<usize>>,
 }
 
+#[cfg(feature = "hosted")]
 thread_local! {
     static MATCH_SCRATCH: std::cell::RefCell<Option<MatchScratch>> =
         const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(feature = "hosted")]
+fn take_scratch() -> MatchScratch {
+    MATCH_SCRATCH.with(|s| s.borrow_mut().take()).unwrap_or_default()
+}
+
+#[cfg(feature = "hosted")]
+fn keep_scratch(scratch: MatchScratch) {
+    MATCH_SCRATCH.with(|s| *s.borrow_mut() = Some(scratch));
+}
+
+#[cfg(not(feature = "hosted"))]
+fn take_scratch() -> MatchScratch {
+    MatchScratch::default()
+}
+
+#[cfg(not(feature = "hosted"))]
+fn keep_scratch(_: MatchScratch) {}
 
 impl Regex {
     /// Match `input` and return the capture spans (element indices), or `None` for no match.
@@ -1206,9 +1226,7 @@ impl Regex {
         let elems = n as u64 + 1;
         // One matcher for the whole scan, its working buffers recycled across `exec` calls via a
         // thread-local (a matcher is single-threaded).
-        let mut scratch = MATCH_SCRATCH
-            .with(|s| s.borrow_mut().take())
-            .unwrap_or_default();
+        let mut scratch = take_scratch();
         scratch.caps.clear();
         scratch.caps.resize(self.nslots, None);
         scratch.marks.clear();
@@ -1323,14 +1341,12 @@ impl Regex {
         m.bt.shrink_to(SCRATCH_KEEP);
         m.saved.clear();
         m.saved.shrink_to(SCRATCH_KEEP);
-        MATCH_SCRATCH.with(|s| {
-            *s.borrow_mut() = Some(MatchScratch {
-                caps: m.caps,
-                marks: m.marks,
-                flags: m.flags,
-                bt: m.bt,
-                saved: m.saved,
-            });
+        keep_scratch(MatchScratch {
+            caps: m.caps,
+            marks: m.marks,
+            flags: m.flags,
+            bt: m.bt,
+            saved: m.saved,
         });
         result
     }

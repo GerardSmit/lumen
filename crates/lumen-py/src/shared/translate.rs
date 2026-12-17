@@ -22,12 +22,45 @@ use lumen_vm::bytecode::{Builder, Fold, Label, Op, Proto};
 use super::ext::*;
 use super::PyProto;
 use crate::ast::{BinOp, CmpOp};
-use crate::bytecode::{Code, Op as P, UnOp, CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR, CO_VARARGS, CO_VARKEYWORDS};
+use crate::bytecode::{Code, Op as P, UnOp, CO_ASYNC_GENERATOR, CO_CLASS_BODY, CO_COROUTINE, CO_GENERATOR, CO_VARARGS, CO_VARKEYWORDS};
 use crate::object::Value;
 use crate::vm::Interp;
 
 /// Registers a frame may use (the shared loop's operands are `u8`; one is kept back).
 const MAX_REGS: usize = 250;
+
+thread_local! {
+    /// Translating for the dynamic tier: method calls are plain attribute calls, function and
+    /// class creation name their code statically, and slices, awaits and parameter defaults
+    /// have their own ops.
+    static DYNAMIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn dynamic() -> bool {
+    DYNAMIC.with(|d| d.get())
+}
+
+/// How the dynamic tier creates the function of a code object.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Site {
+    /// Positional defaults arrive as a tuple in the upvalue after the free cells.
+    pub defaults: bool,
+    /// Keyword-only defaults arrive as a dictionary in the upvalue after the defaults tuple.
+    pub kwdefaults: bool,
+}
+
+/// The prototype of a code object for the dynamic tier. The caller sets the upvalue count.
+pub fn translate_dynamic(code: &Rc<Code>, site: Site) -> Result<Proto<Interp>, String> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DYNAMIC.with(|d| d.set(false));
+        }
+    }
+    DYNAMIC.with(|d| d.set(true));
+    let _reset = Reset;
+    translate_with(code, site)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ent {
@@ -60,8 +93,8 @@ fn effect(op: &P, depth: i32) -> Result<Effect, String> {
         P::StoreFast(_) | P::StoreGlobal(_) | P::StoreDeref(_) => f(-1),
         P::DelFast(_) | P::DelGlobal(_) | P::DelDeref(_) => f(0),
         P::LoadAttr(_) => f(0),
-        P::LoadMethod(_) => f(1),
-        P::CallMethod(argc) => f(-(argc as i32) - 1),
+        P::LoadMethod(_) => f(!dynamic() as i32),
+        P::CallMethod(argc) => f(-(argc as i32) - !dynamic() as i32),
         P::StoreAttr(_) => f(-2),
         P::DelAttr(_) => f(-1),
         P::Subscr => f(-1),
@@ -270,12 +303,19 @@ fn has(set: &[u64], i: usize) -> bool {
 
 /// The prototype of a code object, or why it does not translate.
 pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
-    let nlocals = code.varnames.len();
+    translate_with(code, Site::default())
+}
+
+fn translate_with(code: &Rc<Code>, site: Site) -> Result<Proto<Interp>, String> {
+    // A class body of the dynamic tier receives its namespace in register 0.
+    let ns_param = (dynamic() && code.has(CO_CLASS_BODY)) as usize;
+    let nlocals = code.varnames.len() + ns_param;
     let ncells = code.cellvars.len() + code.freevars.len();
     let nparams = code.argcount as usize
         + code.kwonly as usize
         + code.has(CO_VARARGS) as usize
-        + code.has(CO_VARKEYWORDS) as usize;
+        + code.has(CO_VARKEYWORDS) as usize
+        + ns_param;
     let fl = flow(code)?;
     // Locals that do not fit below the cells and the stack live past them (`hi_base..`),
     // reached through `MoveFrom` / `MoveTo`.
@@ -309,6 +349,8 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
         pcmap: Vec::new(),
         nconsts: code.consts.len() as u32,
         name_k: vec![None; code.names.len()],
+        awaiting: false,
+        super_at: None,
     };
     for v in code.consts.iter() {
         t.b.konst(v.clone());
@@ -321,6 +363,40 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
     } else if fl.target[0] {
         // Nothing branches to pc 0, so a trap there is only reached at frame entry.
         t.b.word(Op::Nop as u32);
+    }
+    if dynamic() {
+        let argc = code.argcount as usize;
+        let kwonly = code.kwonly as usize;
+        let collects = kwonly != 0 || code.has(CO_VARKEYWORDS);
+        let nfree = code.freevars.len();
+        if nparams < low {
+            t.b.ext(INIT_UNBOUND, nparams as u8, (low - nparams) as u8, 0);
+        }
+        if collects {
+            t.b.ext(BIND_NAMES, argc as u8, 0, 0);
+        }
+        if code.has(CO_VARARGS) {
+            t.b.ext(BIND_REST, (argc + kwonly) as u8, 0, 0);
+        }
+        if site.defaults {
+            t.b.ext(CHECK_ARGS, argc as u8, 0, nfree as u8);
+            for i in 0..argc {
+                t.b.ext(BIND_DEFAULT, i as u8, i as u8, nfree as u8);
+                t.b.aux(argc as u32);
+            }
+        }
+        for j in 0..kwonly {
+            let name = t.b.konst(Value::str(&code.varnames[argc + j]));
+            t.b.ext(KW_TAKE, (argc + j) as u8, 0, 0);
+            t.b.aux(name);
+            let up = if site.kwdefaults { nfree + site.defaults as usize } else { 255 };
+            t.b.ext(KW_DEFAULT, (argc + j) as u8, 0, up as u8);
+            t.b.aux(name);
+        }
+        if collects {
+            let target = if code.has(CO_VARKEYWORDS) { (argc + kwonly + code.has(CO_VARARGS) as usize) as u8 } else { 255 };
+            t.b.ext(KW_REST, target, 0, 0);
+        }
     }
     let mut fused = false;
     for i in 0..code.ops.len() {
@@ -379,6 +455,10 @@ struct Tr<'a> {
     pcmap: Vec<(usize, u32)>,
     nconsts: u32,
     name_k: Vec<Option<u32>>,
+    /// `GET_AWAITABLE` ran and its `YIELD_FROM` has not (dynamic tier).
+    awaiting: bool,
+    /// The op index of a `super()` call whose result only an attribute read may use (dynamic tier).
+    super_at: Option<usize>,
 }
 
 impl Tr<'_> {
@@ -619,6 +699,11 @@ impl Tr<'_> {
     /// Translate one op; `true` when it fused with the next one.
     fn op(&mut self, i: usize, op: &P, bound: &[u64], next_is_target: bool) -> Result<bool, String> {
         let code = self.code;
+        if dynamic() {
+            if let Some(fused) = self.dynamic_op(i, op, next_is_target)? {
+                return Ok(fused);
+            }
+        }
         match *op {
             P::Nop => {}
             P::Pop => {
@@ -1278,7 +1363,8 @@ impl Tr<'_> {
                 // writes the result over `it` and jumps to `exit`.
                 self.flush();
                 let a = self.reg(self.top(1));
-                let start = self.ext(YIELD_FROM, a, a + 1, 0);
+                let delegate = if core::mem::take(&mut self.awaiting) { AWAIT } else { YIELD_FROM };
+                let start = self.ext(delegate, a, a + 1, 0);
                 let at = self.b.pc();
                 self.aux(0);
                 self.b.jump_to(Op::JumpBack, 0, None, start).map_err(|e| e.msg)?;
@@ -1562,6 +1648,152 @@ impl Tr<'_> {
             p.tier.fstate.set(lumen_vm::exec::tier::FS_DEAD);
         }
         Ok(p)
+    }
+}
+
+impl Tr<'_> {
+    fn is_super(&self, name: u32) -> bool {
+        self.code.names.get(name as usize).is_some_and(|o| Value::Obj(o.clone()).as_str() == Some("super"))
+    }
+
+    /// Ops that translate differently for the dynamic tier. `None` keeps the shared translation.
+    fn dynamic_op(&mut self, i: usize, op: &P, next_is_target: bool) -> Result<Option<bool>, String> {
+        let code = self.code;
+        Ok(Some(match *op {
+            P::LoadMethod(n) => return self.op(i, &P::LoadAttr(n), &[], next_is_target).map(Some),
+            P::CallMethod(argc) => return self.op(i, &P::Call(argc), &[], next_is_target).map(Some),
+            P::LoadBuildClass => {
+                let r = self.reg(self.vs.len());
+                let pc = self.ext(LOAD_BUILD_CLASS, r, 0, 0);
+                self.push_def(pc);
+                false
+            }
+            P::LoadGlobal(n) if self.is_super(n) && matches!(code.ops.get(i + 1), Some(P::Call(0))) => {
+                let k = self.b.konst(Value::None);
+                self.vs.push(Ent::Const(k));
+                self.last_def = None;
+                false
+            }
+            P::Call(0) if i > 0 && matches!(code.ops[i - 1], P::LoadGlobal(n) if self.is_super(n)) => {
+                if !matches!(code.ops.get(i + 1), Some(P::LoadAttr(_) | P::LoadMethod(_))) {
+                    let Some(j) = code.cellvars.iter().chain(code.freevars.iter()).position(|c| &**c == "__class__") else {
+                        return Err("super() outside a method".into());
+                    };
+                    if code.argcount == 0 {
+                        return Err("super() in a function without parameters".into());
+                    }
+                    self.pop();
+                    let r = self.reg(self.vs.len());
+                    let pc = self.ext(SUPER_NEW, r, self.cell_base + j as u8, 0);
+                    self.push_def(pc);
+                    return Ok(Some(false));
+                }
+                self.super_at = Some(i);
+                false
+            }
+            P::LoadAttr(n) if i > 0 && self.super_at == Some(i - 1) => {
+                self.super_at = None;
+                let Some(j) = code.cellvars.iter().chain(code.freevars.iter()).position(|c| &**c == "__class__") else {
+                    return Err("super() outside a method".into());
+                };
+                if code.argcount == 0 {
+                    return Err("super() in a function without parameters".into());
+                }
+                let k = self.name_const(n);
+                self.pop();
+                let r = self.reg(self.vs.len());
+                let pc = self.ext(GET_SUPER, r, self.cell_base + j as u8, 0);
+                self.aux(k);
+                self.push_def(pc);
+                false
+            }
+            P::CallKw(argc) => {
+                let Some(&Ent::Const(k)) = self.vs.last() else {
+                    return Err("keyword names are not constant".into());
+                };
+                self.pop();
+                let m = argc as usize + 1;
+                let a = self.window(m);
+                self.pop_n(m);
+                self.ext(CALL_KW_K, a, argc as u8, 0);
+                self.aux(k);
+                self.push_win(a);
+                false
+            }
+            P::MakeFunction(flags) => {
+                let Some(&Ent::Const(k)) = self.vs.last() else {
+                    return Err("a function creation without a constant code object".into());
+                };
+                if !matches!(&code.consts[k as usize], Value::Obj(o) if matches!(o.kind, crate::object::Kind::Code(_))) {
+                    return Err("a function creation without a constant code object".into());
+                }
+                self.pop();
+                let n = popcount4(flags) as usize;
+                let a = self.window(n);
+                self.pop_n(n);
+                self.ext(MAKE_FUNCTION_K, a, flags as u8, 0);
+                self.aux(k);
+                self.push_win(a);
+                false
+            }
+            P::BuildSlice(n) => {
+                let next = code.ops.get(i + 1);
+                let store = matches!(next, Some(P::StoreSubscr));
+                let delete = matches!(next, Some(P::DelSubscr));
+                if next_is_target || !(store || delete || matches!(next, Some(P::Subscr))) {
+                    return Ok(None);
+                }
+                if n == 2 {
+                    let k = self.b.konst(Value::None);
+                    self.vs.push(Ent::Const(k));
+                }
+                let a = self.window(3);
+                self.pop_n(3);
+                if delete {
+                    let to = self.top(0);
+                    let o = self.operand(to);
+                    self.ext(SLICE_SET, o, 255, a);
+                    self.pop();
+                } else if store {
+                    let (to, tv) = (self.top(0), self.top(1));
+                    let o = self.operand(to);
+                    let v = self.operand(tv);
+                    self.ext(SLICE_SET, o, v, a);
+                    self.pop_n(2);
+                } else {
+                    let to = self.top(0);
+                    let o = self.operand(to);
+                    self.pop();
+                    let r = self.reg(self.vs.len());
+                    let pc = self.ext(SLICE_GET, r, o, a);
+                    self.push_def(pc);
+                }
+                true
+            }
+            P::ImportName(n) => {
+                let (Some(&Ent::Const(fk)), Some(&Ent::Const(lk))) = (self.vs.last(), self.vs.get(self.vs.len() - 2)) else {
+                    return Err("an import with a computed level or from-list".into());
+                };
+                let Some(Value::Int(level)) = code.consts.get(lk as usize) else {
+                    return Err("an import with a computed level".into());
+                };
+                let level = *level as u8;
+                let from = if matches!(code.consts.get(fk as usize), Some(Value::None)) { 0 } else { fk + 1 };
+                let k = self.name_const(n);
+                self.pop_n(2);
+                let r = self.reg(self.vs.len());
+                let pc = self.ext(IMPORT_MODULE, r, level, 0);
+                self.aux(k);
+                self.aux(from);
+                self.push_def(pc);
+                false
+            }
+            P::GetAwaitable => {
+                self.awaiting = true;
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        }))
     }
 }
 

@@ -107,6 +107,12 @@ llvm-suspension = [
     "llvm-managed", "lumen-vm/aot-suspension", "lumen-js?/aot-suspension",
     "lumen-cil?/aot-suspension", "lumen-py?/aot-suspension", "lumen-luau?/aot-suspension", "lumen-gdscript?/aot-suspension",
 ]
+# Whole programs whose types are known at run time only.
+llvm-dynamic = [
+    "llvm-managed", "lumen-vm/aot-dynamic-lowering", "lumen-cil?/aot-dynamic", "lumen-js?/aot-dynamic",
+    "lumen-luau?/aot-dynamic", "lumen-py?/aot-dynamic", "lumen-gdscript?/aot-dynamic", "lumen-pascal?/aot-dynamic",
+]
+llvm-dynamic-normalize = ["llvm-dynamic", "lumen-cil?/aot-normalize"]
 llvm-managed = [
     "llvm", "lumen-vm/aot-lowering", "lumen-cil?/aot-lowering", "lumen-js?/aot-lowering",
     "lumen-luau?/aot-lowering", "lumen-py?/aot-lowering", "lumen-gdscript?/aot-lowering",

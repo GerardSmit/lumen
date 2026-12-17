@@ -1954,50 +1954,8 @@ fn can_be_held_weakly(i: &Interp, v: &Value) -> bool {
 /// surrogate, or > U+10FFFF is a URIError -> None). An escape whose decoded octet is an ASCII
 /// character in `preserve` (decodeURI's reservedSet) keeps its original `%XX` text instead.
 fn uri_decode(s: &str, preserve: &str) -> Option<String> {
-    use lumen_common::codec::percent_escape_at as hex_at;
-    let bytes = s.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'%' {
-            let c = s[i..].chars().next()?;
-            out.push(c);
-            i += c.len_utf8();
-            continue;
-        }
-        let start = i;
-        let b0 = hex_at(bytes, i)?;
-        i += 3;
-        if b0 < 0x80 {
-            let c = b0 as char;
-            if preserve.contains(c) {
-                out.push_str(&s[start..i]);
-            } else {
-                out.push(c);
-            }
-            continue;
-        }
-        let cont = match b0 {
-            0xC2..=0xDF => 1,
-            0xE0..=0xEF => 2,
-            0xF0..=0xF4 => 3,
-            _ => return None,
-        };
-        let mut buf = [b0, 0, 0, 0];
-        for k in 0..cont {
-            let bc = hex_at(bytes, i)?;
-            if bc & 0xC0 != 0x80 {
-                return None;
-            }
-            buf[k + 1] = bc;
-            i += 3;
-        }
-        let decoded = std::str::from_utf8(&buf[..cont + 1]).ok()?;
-        for c in decoded.chars() {
-            crate::jstr::push_char_utf16(&mut out, c);
-        }
-    }
-    Some(out)
+    let keep = |b: u8| b.is_ascii() && preserve.as_bytes().contains(&b);
+    String::from_utf8(lumen_common::codec::percent_decode_except(s.as_bytes(), keep)?).ok()
 }
 
 // ---------------------------------------------------------------------------------------------

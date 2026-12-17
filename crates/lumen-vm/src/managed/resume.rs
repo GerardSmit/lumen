@@ -435,7 +435,7 @@ pub unsafe extern "C" fn lumen_v1_task_result(
         if !f.state.done() { return SUSPENDED; }
         f.observed = true;
         if let Some((status, code)) = f.fault { return ctx.fail(status, code); }
-        if let Some(problem) = &f.failure { return ctx.raise(problem.clone()); }
+        if let Some(problem) = &f.failure { return ctx.raise_record(problem.clone()); }
         out.write_unaligned(f.result);
         OK
     }).unwrap_or(INVALID)

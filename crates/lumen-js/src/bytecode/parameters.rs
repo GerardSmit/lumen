@@ -35,31 +35,34 @@ pub(super) fn captured_default_safe(func: &Function, name: &str, _expr: &Expr) -
 }
 
 /// [`default_expr_safe`] over every expression inside a destructuring parameter pattern
-/// (property defaults and computed keys, nested patterns included).
+/// (property defaults and computed keys, nested patterns included). Leaves bind in source
+/// order, so an expression may read a leaf bound before it: `banned` loses each name as its
+/// leaf is reached.
 pub(super) fn pattern_exprs_safe(
     p: &crate::ast::Pattern,
-    banned: &std::collections::HashSet<&str>,
+    banned: &mut std::collections::HashSet<String>,
 ) -> bool {
     use crate::ast::{ArrayPatElem, Pattern};
+    fn safe(e: &Expr, banned: &std::collections::HashSet<String>) -> bool {
+        let names: std::collections::HashSet<&str> = banned.iter().map(String::as_str).collect();
+        default_expr_safe(e, &names)
+    }
     match p {
-        Pattern::Ident(_) => true,
+        Pattern::Ident(n) => {
+            banned.remove(n);
+            true
+        }
         Pattern::Object(o) => o.props.iter().all(|prop| {
             (match &prop.key {
-                PropKey::Computed(k) => default_expr_safe(k, banned),
+                PropKey::Computed(k) => safe(k, banned),
                 _ => true,
-            }) && prop
-                .default
-                .as_ref()
-                .is_none_or(|d| default_expr_safe(d, banned))
+            }) && prop.default.as_ref().is_none_or(|d| safe(d, banned))
                 && pattern_exprs_safe(&prop.value, banned)
         }),
         Pattern::Array(elems) => elems.iter().all(|e| match e {
             ArrayPatElem::Hole => true,
             ArrayPatElem::Elem { pattern, default } => {
-                default
-                    .as_ref()
-                    .is_none_or(|d| default_expr_safe(d, banned))
-                    && pattern_exprs_safe(pattern, banned)
+                default.as_ref().is_none_or(|d| safe(d, banned)) && pattern_exprs_safe(pattern, banned)
             }
             ArrayPatElem::Rest(p) => pattern_exprs_safe(p, banned),
         }),

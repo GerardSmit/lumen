@@ -8,8 +8,8 @@
 //! offsets into the source).
 
 use crate::smuggle;
-use std::borrow::Cow;
-use std::fmt;
+use alloc::{borrow::Cow, format, string::{String, ToString}, vec, vec::Vec};
+use core::fmt;
 
 pub use crate::smuggle::Spelling;
 
@@ -256,6 +256,7 @@ impl fmt::Display for Error {
     }
 }
 
+#[cfg(feature = "hosted")]
 impl std::error::Error for Error {}
 
 /// The grammar a [`Parser`] accepts.

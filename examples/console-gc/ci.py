@@ -29,6 +29,13 @@ def script(file, *args):
     run(sys.executable, "-B", HERE / file, *args)
 
 
+def run_cases(base, archive, platforms, timeout, flags, config=None):
+    """Boot prepared case batches against archives that already exist."""
+    flags = [*flags, *(["--config", config] if config else [])]
+    script("ci.py", "--target-dir", base, "--only", *platforms, "--archive-dir", archive,
+           "--timeout", str(timeout), *flags)
+
+
 def host_tool(base, name, *features, fast=False):
     profile = ["--profile", "fast"] if fast else []
     run("cargo", "build", "--locked", "--manifest-path", REPO / "Cargo.toml",
@@ -69,8 +76,9 @@ def prepare(args, base, platforms):
     if not args.from_archives or not (args.gc_only or args.cases):
         extra = {"number-map": "llvm-number-map", "array-sum": "llvm-linq",
                  "calls": "llvm-control", "suspension": "llvm-delegation",
-                 "integer-output": "llvm-output,llvm-fnptr,llvm-stream", "ecma-math": "llvm-builtins,llvm-script"}
-        backends = [extra[s] for s in extra if s in args.services]
+                 "integer-output": "llvm-output,llvm-fnptr,llvm-stream", "ecma-math": "llvm-builtins,llvm-script",
+                 "dynamic": "llvm-dynamic", "dynamic-codecs": "llvm-dynamic", "dynamic-compress": "llvm-dynamic", "dynamic-digest": "llvm-dynamic", "dynamic-decimal": "llvm-dynamic"}
+        backends = list(dict.fromkeys(extra[s] for s in extra if s in args.services))
         if set(args.services) & {"storage", "managed"} and not set(args.services) & {"calls", "suspension"}:
             backends.append("llvm-managed")
         backend = ",".join(backends) or "llvm"

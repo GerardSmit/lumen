@@ -92,7 +92,7 @@ impl Drop for Fields {
 }
 
 impl Context {
-    unsafe fn field(
+    unsafe fn record_field(
         &self, handle: Handle, word: u32, index: u32, reference: bool,
     ) -> Result<*mut Slot, u32> {
         if !self.owns(handle) { return Err(INVALID); }
@@ -133,7 +133,7 @@ pub unsafe extern "C" fn lumen_v1_record_get_f64(
 ) -> u32 {
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if out.is_null() { return INVALID; }
-    match ctx.field(handle, word, index, false) {
+    match ctx.record_field(handle, word, index, false) {
         Ok(slot) => { out.write_unaligned((*slot).number); OK }
         Err(status) => status,
     }
@@ -146,7 +146,7 @@ pub unsafe extern "C" fn lumen_v1_record_set_f64(
     raw: *mut Context, handle: Handle, word: u32, index: u32, value: f64,
 ) -> u32 {
     let Some(ctx) = raw.as_ref() else { return INVALID };
-    match ctx.field(handle, word, index, false) {
+    match ctx.record_field(handle, word, index, false) {
         Ok(slot) => { (*slot).number = value; OK }
         Err(status) => status,
     }
@@ -160,7 +160,7 @@ pub unsafe extern "C" fn lumen_v1_record_get_ref(
 ) -> u32 {
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if out.is_null() { return INVALID; }
-    match ctx.field(handle, word, index, true) {
+    match ctx.record_field(handle, word, index, true) {
         Ok(slot) => {
             let owner = (*slot).owner;
             if owner.is_null() { out.write_unaligned(ptr::null()); OK }
@@ -179,7 +179,7 @@ pub unsafe extern "C" fn lumen_v1_record_set_ref(
 ) -> u32 {
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if !child.is_null() && !ctx.owns(child) { return INVALID; }
-    let slot = match ctx.field(handle, word, index, true) {
+    let slot = match ctx.record_field(handle, word, index, true) {
         Ok(slot) => slot,
         Err(status) => return status,
     };

@@ -636,7 +636,7 @@ impl Compiler<'_> {
                     self.f().b.keyed(Op::SetField, r, base, k);
                 } else {
                     self.emit_ext_k(ext::SETF, base, r, k);
-                    self.write_back(obj, base, line)?;
+                    self.write_back_value(obj, base, line)?;
                 }
                 Ok(())
             }
@@ -661,7 +661,7 @@ impl Compiler<'_> {
                     self.f().b.abc(Op::SetIndex, r, base, ri);
                 } else {
                     self.f().b.ext(ext::SETI, base, ri, r);
-                    self.write_back(obj, base, line)?;
+                    self.write_back_value(obj, base, line)?;
                 }
                 Ok(())
             }
@@ -692,6 +692,17 @@ impl Compiler<'_> {
             TypeSpec::Builtin(i) => matches!(*i, vt::ARRAY | vt::DICTIONARY | vt::OBJECT),
             _ => false,
         }
+    }
+
+    /// [`Self::write_back`] unless the member was set on a reference, which changed in place.
+    fn write_back_value(&mut self, e: &Expr, reg: u8, line: Line) -> CResult<()> {
+        let mark = self.f().top;
+        let t = self.alloc();
+        self.f().b.ext(ext::ISREF, t, reg, 0);
+        let skip = self.f().b.jump(Op::JumpIf, t);
+        self.f().top = mark;
+        self.write_back(e, reg, line)?;
+        self.f().b.here(skip).map_err(|_| ())
     }
 
     /// Store `reg` (a modified copy of `e`'s value) back into `e` when `e` is assignable.
@@ -738,7 +749,7 @@ impl Compiler<'_> {
                     Ok(())
                 } else {
                     self.emit_ext_k(ext::SETF, base, reg, k);
-                    self.write_back(obj, base, line)
+                    self.write_back_value(obj, base, line)
                 }
             }
             ExprKind::Index { e: obj, idx } => {
@@ -751,7 +762,7 @@ impl Compiler<'_> {
                     Ok(())
                 } else {
                     self.f().b.ext(ext::SETI, base, ri, reg);
-                    self.write_back(obj, base, line)
+                    self.write_back_value(obj, base, line)
                 }
             }
             _ => Ok(()),

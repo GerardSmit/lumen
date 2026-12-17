@@ -25,11 +25,32 @@ def validate(name, target):
         # the previous register value visible in the callee's first instruction.
         if (target["cpu"] == "mips1") != ("-disable-mips-delay-filler" in spec.get("llvm-args", ())):
             raise ValueError(f"{name}: delay-slot policy differs between Rust and LLVM")
+        # LLVM 22's shrink wrapping crashes on 64-bit division under O32.
+        if spec["llvm-target"].startswith("mipsel") != ("-enable-shrink-wrap=false" in spec.get("llvm-args", ())):
+            raise ValueError(f"{name}: shrink-wrap policy differs")
     return target
 
 
 for key, value in CATALOG.items():
     validate(key, value)
+
+# The console-gc service that provides each optional runtime feature the compiler reports
+# (`runtime features:` on the error channel of `lumen compile --llvm-dynamic`).
+RUNTIME_SERVICES = {
+    "aot-json": "dynamic-codecs", "aot-regex": "dynamic-codecs", "aot-buffer": "dynamic-codecs",
+    "aot-bigint": "dynamic-codecs", "aot-compress": "dynamic-compress", "aot-digest": "dynamic-digest", "aot-decimal": "dynamic-decimal",
+    "aot-normalize": "dynamic-normalize",
+}
+
+
+def runtime_services(stderr):
+    """The sorted console-gc services a compile asked for."""
+    found = set()
+    for line in stderr.splitlines():
+        if line.startswith("runtime features:"):
+            found.update(RUNTIME_SERVICES[f] for f in line.split(":", 1)[1].split() if f in RUNTIME_SERVICES)
+    return sorted(found)
+
 
 def service_options(parser):
     """Additive archive features. Choose only the services under test."""
@@ -45,6 +66,11 @@ def service_options(parser):
         ("array-sum", "ordered binary64 reduction over a vector prefix"),
         ("calls", "closures, dispatch and explicit exceptions"),
         ("suspension", "counted resume state and host-polled jobs"),
+        ("dynamic", "the general tagged-register tier and its fibers"),
+        ("dynamic-codecs", "the dynamic tier with JSON, patterns, buffers and big integers"),
+        ("dynamic-compress", "the dynamic codecs with zlib, deflate and gzip"),
+        ("dynamic-digest", "the dynamic codecs with message digests and HMAC"),
+        ("dynamic-decimal", "the dynamic codecs with decimal arithmetic"),
     ]:
         parser.add_argument("--" + name, dest="services", action="append_const", const=name, default=[],
                             help="include " + description)

@@ -1,6 +1,8 @@
 //! Conversions: numeric strings (to-scientific / to-engineering), integers, floats, integer
 //! ratios and the numeric hash.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use super::coef::{self, Mem, R};
 use super::{sat, Decimal, Kind};
 use crate::bigint::BigInt;
@@ -56,7 +58,7 @@ impl Decimal {
         if !tail.iter().all(u8::is_ascii_digit) {
             return Err(ParseError);
         }
-        let digits = std::str::from_utf8(tail).map_err(|_| ParseError)?.trim_start_matches('0');
+        let digits = core::str::from_utf8(tail).map_err(|_| ParseError)?.trim_start_matches('0');
         let payload = if digits.is_empty() { BigInt::zero() } else { BigInt::parse_dec(digits).ok_or(ParseError)? };
         Ok(Decimal::nan(sign, signaling, payload))
     }
@@ -106,7 +108,7 @@ impl Decimal {
         let mut all = Vec::with_capacity(int.len() + frac.len());
         all.extend_from_slice(int);
         all.extend_from_slice(frac);
-        let text = std::str::from_utf8(&all).map_err(|_| ParseError)?;
+        let text = core::str::from_utf8(&all).map_err(|_| ParseError)?;
         let trimmed = text.trim_start_matches('0');
         let coef = if trimmed.is_empty() { BigInt::zero() } else { BigInt::parse_dec(trimmed).ok_or(ParseError)? };
         Ok(Decimal::finite(sign, coef, sat(exp - frac.len() as i128)))
@@ -121,7 +123,7 @@ impl Decimal {
         if v.is_infinite() {
             return Ok(Decimal::infinity(sign));
         }
-        let bits = v.abs().to_bits();
+        let bits = v.to_bits() & !(1u64 << 63);
         let biased = ((bits >> 52) & 0x7ff) as i64;
         let frac = bits & ((1 << 52) - 1);
         let (mut m, mut e) = if biased == 0 { (frac, -1074) } else { (frac | (1 << 52), biased - 1075) };
@@ -145,7 +147,7 @@ impl Decimal {
         let neg = if self.sign { -1.0 } else { 1.0 };
         match self.kind {
             Kind::SNaN => None,
-            Kind::NaN => Some(f64::NAN.copysign(neg)),
+            Kind::NaN => Some(if self.sign { -f64::NAN } else { f64::NAN }),
             Kind::Infinity => Some(f64::INFINITY * neg),
             Kind::Finite => {
                 let text = format!("{}e{}", self.coef.to_string_radix(10), self.exp);
@@ -273,11 +275,11 @@ impl Decimal {
         out.push_str(sign);
         if dotplace <= 0 {
             out.push_str("0.");
-            out.extend(std::iter::repeat('0').take((-dotplace) as usize));
+            out.extend(core::iter::repeat('0').take((-dotplace) as usize));
             out.push_str(&digits);
         } else if dotplace >= ndig {
             out.push_str(&digits);
-            out.extend(std::iter::repeat('0').take((dotplace - ndig) as usize));
+            out.extend(core::iter::repeat('0').take((dotplace - ndig) as usize));
         } else {
             out.push_str(&digits[..dotplace as usize]);
             out.push('.');

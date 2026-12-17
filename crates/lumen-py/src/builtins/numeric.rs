@@ -1217,78 +1217,11 @@ fn float_as_ratio(it: &mut Interp, f: f64) -> R<Value> {
 }
 
 fn float_hex(f: f64) -> String {
-    if f.is_nan() || f.is_infinite() {
-        return float_repr(f);
-    }
-    if f == 0.0 {
-        return (if f.is_sign_negative() {
-            "-0x0.0p+0"
-        } else {
-            "0x0.0p+0"
-        })
-        .to_string();
-    }
-    let bits = f.to_bits();
-    let neg = (bits >> 63) != 0;
-    let exp = ((bits >> 52) & 0x7ff) as i64;
-    let frac = bits & ((1u64 << 52) - 1);
-    let (lead, e) = if exp == 0 {
-        (0, -1022)
-    } else {
-        (1, exp - 1023)
-    };
-    let hex = format!("{:013x}", frac);
-    format!(
-        "{}0x{}.{}p{}{}",
-        if neg { "-" } else { "" },
-        lead,
-        hex,
-        if e < 0 { '-' } else { '+' },
-        e.abs()
-    )
+    lumen_common::float::hexfloat::format(f)
 }
 
 pub fn parse_hex_float(s: &str) -> Option<f64> {
-    let s = s.trim();
-    let (neg, s) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    let low = s.to_ascii_lowercase();
-    match low.as_str() {
-        "inf" | "infinity" => {
-            return Some(if neg {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            });
-        }
-        "nan" => return Some(f64::NAN),
-        _ => {}
-    }
-    let body = low.strip_prefix("0x").unwrap_or(&low);
-    let (mant, exp) = match body.split_once('p') {
-        Some((m, e)) => (m, e.parse::<i64>().ok()?),
-        None => (body, 0),
-    };
-    let (ip, fp) = mant.split_once('.').unwrap_or((mant, ""));
-    if ip.is_empty() && fp.is_empty() {
-        return None;
-    }
-    let mut v: f64 = 0.0;
-    for c in ip.chars() {
-        v = v * 16.0 + c.to_digit(16)? as f64;
-    }
-    let mut scale = 1.0 / 16.0;
-    for c in fp.chars() {
-        v += c.to_digit(16)? as f64 * scale;
-        scale /= 16.0;
-    }
-    let e = exp.clamp(-3000, 3000) as i32;
-    let r = v
-        * fmath::powi(2.0, e.clamp(-1000, 1000))
-        * fmath::powi(2.0, (e - e.clamp(-1000, 1000)).clamp(-1000, 1000));
-    Some(if neg { -r } else { r })
+    lumen_common::float::hexfloat::parse(s)
 }
 
 pub fn init(it: &mut Interp) {

@@ -180,6 +180,12 @@ static int again(void) {
 #define LUMEN_LOG(text) sceIoWrite(1, text, 44)
 #endif
 #define LUMEN_TEST_HALT() while (again()) {}
+#ifdef LUMEN_GBA
+#define LUMEN_THREAD_STACK (16 * 1024)
+#else
+#define LUMEN_THREAD_STACK (256 * 1024)
+#endif
+#define LUMEN_TEST_STACK (LUMEN_THREAD_STACK * 3 / 4)
 #include "test_report.h"
 #endif
 
@@ -229,6 +235,16 @@ static void run(void) {
     PRINT(" " REPEAT "  Run again   START  Exit\n");
 #endif
 }
+
+#ifdef LUMEN_TESTS
+#if defined(LUMEN_3DS)
+u32 __stacksize__ = LUMEN_THREAD_STACK;
+#elif defined(LUMEN_VITA)
+unsigned int sceUserMainThreadStackSize = LUMEN_THREAD_STACK;
+#elif defined(LUMEN_PSP)
+PSP_MAIN_THREAD_STACK_SIZE_KB(LUMEN_THREAD_STACK / 1024);
+#endif
+#endif
 
 int main(void) {
     init();

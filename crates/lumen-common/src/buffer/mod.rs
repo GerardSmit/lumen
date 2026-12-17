@@ -81,7 +81,9 @@
 //!   `memview.rs` and `structm.rs`.
 
 pub mod format;
+#[cfg(feature = "hosted")]
 mod store;
+#[cfg(feature = "hosted")]
 pub mod view;
 
 pub use format::{
@@ -89,10 +91,12 @@ pub use format::{
     store_int_checked, store_int_wrapping, struct_code, ByteOrder, ElemKind, PackError, Scalar,
     StructCode, StructMode,
 };
+#[cfg(feature = "hosted")]
 pub use store::{
     after_gc, gc_pressure, tracked_bytes, ByteStore, Bytes, BytesMut, Export, Lend, NativeLayout,
     Snapshot, StoreSlot, NATIVE_LAYOUT,
 };
+#[cfg(feature = "hosted")]
 pub use view::{
     adjust_slice, adjust_slice_bounds, c_strides, f_strides, shape_product, span_len, CastError,
     ViewDesc,
@@ -136,10 +140,11 @@ impl BufferError {
     }
 }
 
-impl std::fmt::Display for BufferError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for BufferError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.message())
     }
 }
 
+#[cfg(feature = "hosted")]
 impl std::error::Error for BufferError {}

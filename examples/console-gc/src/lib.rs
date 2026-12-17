@@ -91,7 +91,16 @@ mod platform {
     static ALLOCATOR: Host = Host;
 
     #[panic_handler]
-    fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+        #[cfg(feature = "trace")]
+        {
+            extern "C" {
+                fn console_trace(file: *const u8, length: u32, line: u32);
+            }
+            if let Some(at) = _info.location() {
+                unsafe { console_trace(at.file().as_ptr(), at.file().len() as u32, at.line()) };
+            }
+        }
         unsafe { console_panic() }
     }
 }

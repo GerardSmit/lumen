@@ -67,7 +67,7 @@ def prepare(out, platform, cases, negative):
     objects = []
     batch, extras = expected(cases)
     trap = site = None
-    sdk = device = False
+    sdk = device = heap = False
     if cases:
         folder = cases.resolve() / platform
         suite = json.loads((folder / "cases.json").read_text(encoding="utf-8"))
@@ -89,6 +89,9 @@ def prepare(out, platform, cases, negative):
         if sdk is not suite.get("sdk_probe", False) or type(sdk) is not bool or (
                 sdk and (trap is not None or extras[-1] != "sdk/borrowed-bytes")):
             raise ValueError("invalid SDK fixture")
+        heap = spec.get("heap", False)
+        if type(heap) is not bool or heap and (sdk or trap is not None):
+            raise ValueError("a heap batch takes no other fixture")
         device = spec.get("device", False)
         if (type(device) is not bool or device is not suite.get("device", False)
                 or device and not sdk):
@@ -110,6 +113,7 @@ def prepare(out, platform, cases, negative):
         f"#define LUMEN_TEST_COUNT {len(names)}\n"
         f"#define LUMEN_TEST_SDK {int(sdk)}\n"
         f"#define LUMEN_TEST_DEVICE {int(device)}\n"
+        f"#define LUMEN_TEST_HEAP {int(heap)}\n"
         f"#define LUMEN_TEST_BAD_SDK {int(negative and sdk)}\n"
         f"#define LUMEN_TEST_FAULT {int(negative and not sdk)}\n", encoding="ascii")
     manifest = {"version": 1, "id": run_id, "platform": platform, "cases": names, "batch": batch}

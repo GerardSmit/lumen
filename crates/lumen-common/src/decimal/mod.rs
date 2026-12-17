@@ -25,6 +25,8 @@
 //! whose coefficient would exceed the allocation ceiling raise [`flag::MALLOC_ERROR`], which hosts
 //! map to an out-of-memory error.
 
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 mod arith;
 mod coef;
 mod convert;
@@ -42,7 +44,7 @@ pub use format::{parse_format_spec, FormatError, FormatSpec, Locale};
 mod tests;
 
 use crate::bigint::BigInt;
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 pub const MAX_PREC: i64 = 999_999_999_999_999_999;
 pub const MAX_EMAX: i64 = 999_999_999_999_999_999;

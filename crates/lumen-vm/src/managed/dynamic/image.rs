@@ -1,0 +1,690 @@
+//! Module images and the entry points of a dynamic-tier program. The image
+//! layout is documented at [`crate::aot_abi::dynamic::MAGIC`]. Everything in
+//! it is untrusted: every count, index and length is checked before use.
+use super::*;
+use core::{cell::{Cell, UnsafeCell}, mem, slice};
+
+/// Words of the register stack: the budget of all nested activations.
+const MAX_STACK_WORDS: usize = 1 << 18;
+const MIN_STACK_WORDS: usize = 1 << 10;
+
+enum Constant<'a> {
+    Plain(Word),
+    Text(&'a [u8]),
+    Big { negative: bool, magnitude: &'a [u8] },
+    Bytes(&'a [u8]),
+    /// A composite constant tag and the earlier constants it holds. A map has keys and values interleaved.
+    Composite(u32, Vec<u32>),
+}
+
+struct Image<'a> {
+    rules: Rules,
+    constants: Vec<Constant<'a>>,
+    functions: Vec<FunctionInfo>,
+    globals: Vec<(u32, u32)>,
+    methods: Vec<(u8, u32, u32)>,
+    hooks: [u32; abi::HOOKS],
+    kind_names: Vec<(u8, u32)>,
+    errors: Vec<(u32, u32)>,
+    exports: Vec<u32>,
+    callees: Vec<u32>,
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let part = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(part)
+    }
+    fn u8(&mut self) -> Option<u8> { self.take(1).map(|b| b[0]) }
+    fn u16(&mut self) -> Option<u16> { self.take(2).map(|b| u16::from_le_bytes([b[0], b[1]])) }
+    fn u32(&mut self) -> Option<u32> { self.take(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    /// A record count whose records, each at least `min` bytes, fit in the rest.
+    fn count(&mut self, min: usize) -> Option<usize> {
+        let n = self.u32()? as usize;
+        (n.checked_mul(min)? <= self.bytes.len() - self.pos).then_some(n)
+    }
+}
+
+fn reserved<T>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    Some(v)
+}
+
+impl<'a> Image<'a> {
+    fn text(&self, index: u32) -> Option<&'a [u8]> {
+        match self.constants.get(index as usize)? {
+            Constant::Text(t) => Some(*t),
+            _ => None,
+        }
+    }
+
+    fn constant(r: &mut Reader<'a>, rules: Rules, earlier: usize) -> Option<Constant<'a>> {
+        let tag = u32::from(r.u8()?);
+        Some(match tag {
+            abi::NIL | abi::NULL | abi::HOLE => Constant::Plain(Word { tag, aux: 0, bits: 0 }),
+            abi::BOOL => Constant::Plain(Word { tag, aux: 0, bits: u64::from(r.u8()? != 0) }),
+            abi::INT | abi::NUM => Constant::Plain(Word { tag, aux: 0, bits: r.u64()? }),
+            abi::INT32 => Constant::Plain(Word { tag, aux: 0, bits: r.u32()? as i32 as i64 as u64 }),
+            abi::FLOAT32 => Constant::Plain(Word { tag, aux: 0, bits: u64::from(r.u32()?) }),
+            abi::NATIVE => {
+                let id = r.u32()?;
+                Intrinsic::from_id(id)?;
+                Constant::Plain(Word { tag, aux: 0, bits: u64::from(id) })
+            }
+            abi::REF => {
+                let length = r.u32()? as usize;
+                let text = r.take(length)?;
+                if rules.units() != crate::aot_abi::BYTES { core::str::from_utf8(text).ok()?; }
+                Constant::Text(text)
+            }
+            abi::CONST_BIG if cfg!(feature = "aot-bigint") => {
+                let negative = match r.u8()? { 0 => false, 1 => true, _ => return None };
+                let length = r.u32()? as usize;
+                let magnitude = r.take(length)?;
+                if magnitude.last() == Some(&0) || (negative && magnitude.is_empty()) { return None; }
+                Constant::Big { negative, magnitude }
+            }
+            abi::CONST_BYTES if cfg!(feature = "aot-buffer") => {
+                let length = r.u32()? as usize;
+                Constant::Bytes(r.take(length)?)
+            }
+            abi::CONST_LIST | abi::CONST_TUPLE | abi::CONST_SET | abi::CONST_FROZEN_SET | abi::CONST_MAP => {
+                let per = if tag == abi::CONST_MAP { 2 } else { 1 };
+                let count = r.count(4 * per)?;
+                let mut items = reserved(count * per)?;
+                for _ in 0..count * per {
+                    let index = r.u32()?;
+                    if index as usize >= earlier { return None; }
+                    items.push(index);
+                }
+                Constant::Composite(tag, items)
+            }
+            _ => return None,
+        })
+    }
+
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let mut r = Reader { bytes, pos: 0 };
+        if r.u32()? != abi::MAGIC || r.u32()? != abi::IMAGE_VERSION { return None; }
+        let rules = Rules(u128::from(r.u64()?) | u128::from(r.u64()?) << 64);
+        if rules.units() > crate::aot_abi::CODE_POINTS { return None; }
+
+        let count = r.count(1)?;
+        let mut constants = reserved(count)?;
+        for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
+        let mut image = Self {
+            rules, constants, functions: Vec::new(), globals: Vec::new(), methods: Vec::new(),
+            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(),
+        };
+
+        let count = r.count(18)?;
+        image.functions = reserved(count)?;
+        for _ in 0..count {
+            let name = r.u32()?;
+            let flags = r.u32()?;
+            let (registers, params, required, upvalues, named) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?, r.u16()?);
+            if (name != abi::NONE && image.text(name).is_none()) || flags & !abi::FUNCTION_FLAGS != 0
+                || registers < params.saturating_add(u16::from(flags & abi::COLLECT_NAMED != 0 && flags & abi::VARARG == 0)) || required > params || named > params
+            {
+                return None;
+            }
+            let mut names = reserved(usize::from(named))?;
+            for _ in 0..named {
+                let n = r.u32()?;
+                image.text(n)?;
+                names.push(n);
+            }
+            image.functions.push(FunctionInfo {
+                body: Cell::new(None), name, flags, registers, params, required, upvalues, names,
+            });
+        }
+
+        let count = r.count(8)?;
+        image.globals = reserved(count)?;
+        for _ in 0..count {
+            let (name, word) = (r.u32()?, r.u32()?);
+            image.text(name)?;
+            let valid = word == abi::NONE || word == abi::NONE - 1 || word == abi::NONE - 2
+                || if word & abi::FUNCTION_GLOBAL != 0 {
+                    ((word & !abi::FUNCTION_GLOBAL) as usize) < image.functions.len()
+                } else {
+                    (word as usize) < image.constants.len()
+                };
+            if !valid { return None; }
+            image.globals.push((name, word));
+        }
+
+        let count = r.count(9)?;
+        image.methods = reserved(count)?;
+        for _ in 0..count {
+            let (kind, name, word) = (r.u8()?, r.u32()?, r.u32()?);
+            image.text(name)?;
+            if kind > abi::ON_LAST || Intrinsic::from_id(word & !abi::PROPERTY).is_none() { return None; }
+            image.methods.push((kind, name, word));
+        }
+        let mut methods = mem::take(&mut image.methods);
+        methods.sort_unstable_by(|x, y| {
+            (x.0, image.text(x.1).unwrap_or_default()).cmp(&(y.0, image.text(y.1).unwrap_or_default()))
+        });
+        image.methods = methods;
+
+        for _ in 0..r.count(5)? {
+            let (hook, name) = (r.u8()?, r.u32()?);
+            image.text(name)?;
+            *image.hooks.get_mut(usize::from(hook))? = name;
+        }
+
+        let count = r.count(5)?;
+        image.kind_names = reserved(count)?;
+        for _ in 0..count {
+            let (kind, name) = (r.u8()?, r.u32()?);
+            image.text(name)?;
+            image.kind_names.push((kind, name));
+        }
+
+        let count = r.count(8)?;
+        image.errors = reserved(count)?;
+        for _ in 0..count {
+            let (code, name) = (r.u32()?, r.u32()?);
+            image.text(name)?;
+            image.errors.push((code, name));
+        }
+
+        let count = r.count(4)?;
+        image.callees = reserved(count)?;
+        for _ in 0..count {
+            let name = r.u32()?;
+            image.text(name)?;
+            image.callees.push(name);
+        }
+
+        let count = r.count(4)?;
+        image.exports = reserved(count)?;
+        for _ in 0..count {
+            let name = r.u32()?;
+            image.text(name)?;
+            image.exports.push(name);
+        }
+        (r.pos == bytes.len()).then_some(image)
+    }
+}
+
+fn double_nul(spelled: &[u8]) -> Option<usize> { spelled.windows(2).position(|w| w == [0, 0]) }
+
+impl Context {
+    fn text_value(&self, bytes: &[u8]) -> Res<Value> {
+        if self.rules().units() == crate::aot_abi::BYTES { return self.new_bytes(bytes); }
+        match core::str::from_utf8(bytes) {
+            Ok(text) => self.new_text(text),
+            Err(_) => self.raise(abi::MALFORMED),
+        }
+    }
+
+    /// The map that holds the last segment of a `\0` separated global name.
+    fn global_map(&self, path: &[u8]) -> Res<(Value, usize)> {
+        let mut map = self.state().globals.clone();
+        let mut start = 0;
+        while let Some(at) = path[start..].iter().position(|&b| b == 0) {
+            let key = self.text_value(&path[start..start + at])?;
+            map = match self.raw_get(&map, &key)? {
+                Some(next) if matches!(next.table_kind(), Some(abi::MAP | abi::OBJECT)) => next,
+                _ => return self.raise(abi::MALFORMED),
+            };
+            start += at + 1;
+        }
+        Ok((map, start))
+    }
+
+    /// The value of a global name, which may be a `\0` separated path.
+    fn resolve_global(&self, name: &Value) -> Res<Option<Value>> {
+        let Some(text) = self.text_of(name) else { return self.raise(abi::MALFORMED) };
+        let bytes = text.bytes();
+        if !bytes.contains(&0) { return self.raw_get(&self.state().globals, name); }
+        let (map, start) = self.global_map(bytes)?;
+        let key = self.text_value(&bytes[start..])?;
+        self.raw_get(&map, &key)
+    }
+
+    fn define_error_class(&self, name: u32, base: Option<&Value>) -> Res<Value> {
+        let mut regs = [Value::NIL, base.cloned().unwrap_or_default()];
+        // SAFETY: two valid registers; the service writes register 0.
+        let status = unsafe {
+            lumen_d1_new_class(
+                self as *const Context as *mut Context, regs.as_mut_ptr().cast::<Word>(),
+                0, 1, u32::from(base.is_some()), name,
+            )
+        };
+        if status != OK { return Err(status); }
+        Ok(mem::take(&mut regs[0]))
+    }
+
+    /// A table that calls and constructs through intrinsics found on its prototype.
+    fn callable_table(&self, call: u32, construct: u32) -> Res<Value> {
+        let proto = self.new_object_with(abi::OBJECT, &Value::NIL)?;
+        for (hook, word) in [(Hook::Call, call), (Hook::Construct, construct)] {
+            let Some(native) = self.state().module.constants.get(word as usize).cloned() else {
+                return self.raise(abi::MALFORMED);
+            };
+            if native.is_nil() { continue; }
+            let index = self.state().module.hooks[hook as usize];
+            if index == abi::NONE { return self.raise(abi::MALFORMED); }
+            self.raw_set(&proto, self.constant(index).clone(), native)?;
+        }
+        self.new_object_with(abi::OBJECT, &proto)
+    }
+
+    fn define_globals(&self, image: &Image<'_>, class_names: &[u32]) -> Res<()> {
+        let state = self.state();
+        let mut skip = 0;
+        for (i, &(name, word)) in image.globals.iter().enumerate() {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let spelled = image.text(name).unwrap_or_default();
+            let (path, base) = match double_nul(spelled) {
+                Some(at) => (&spelled[..at], Some(&spelled[at + 2..])),
+                None => (spelled, None),
+            };
+            if base.is_some() && word != abi::NONE - 1 { return self.raise(abi::MALFORMED); }
+            let (map, start) = self.global_map(path)?;
+            let leaf = &path[start..];
+            let value = if word == abi::NONE {
+                self.new_list(abi::MAP, Vec::new())?
+            } else if word == abi::NONE - 2 {
+                let (Some(&(_, call)), Some(&(_, construct))) = (image.globals.get(i + 1), image.globals.get(i + 2))
+                else {
+                    return self.raise(abi::MALFORMED);
+                };
+                skip = 2;
+                self.callable_table(call, construct)?
+            } else if word == abi::NONE - 1 {
+                let base = match base {
+                    Some(b) => {
+                        let (base_map, at) = self.global_map(b)?;
+                        let key = self.text_value(&b[at..])?;
+                        match self.raw_get(&base_map, &key)? {
+                            Some(class) => Some(class),
+                            None => return self.raise(abi::MALFORMED),
+                        }
+                    }
+                    None => None,
+                };
+                self.define_error_class(class_names[i], base.as_ref())?
+            } else if word & abi::FUNCTION_GLOBAL != 0 {
+                self.new_closure(word & !abi::FUNCTION_GLOBAL)?
+            } else {
+                state.module.constants[word as usize].clone()
+            };
+            let key = self.text_value(leaf)?;
+            self.raw_set(&map, key, value)?;
+        }
+        Ok(())
+    }
+}
+
+fn empty_state(module: Module) -> State {
+    State {
+        module, globals: Value::NIL, stack: Vec::new().into_boxed_slice(), top: Cell::new(0),
+        activations: RefCell::new(Vec::new()), pack: RefCell::new(Vec::new()),
+        raised: RefCell::new(Value::NIL), frames: RefCell::new(Vec::new()), here: Cell::new(0), named: RefCell::new(Value::NIL), failed: Cell::new(false), failure: RefCell::new(None), random: Cell::new(0), unique: Cell::new(0), spread: Cell::new(false),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        #[cfg(feature = "aot-fiber")]
+        fibers: Default::default(),
+    }
+}
+
+fn bare_module(rules: Rules) -> Module {
+    Module {
+        rules, constants: Vec::new(), functions: Vec::new(), methods: Vec::new(), hooks: [abi::NONE; abi::HOOKS],
+        kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), hints: Vec::new(),
+        found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND],
+    }
+}
+
+/// Replace the open state. The previous one drops after the swap.
+///
+/// # Safety
+/// The owner thread runs this and no service or other entry point is active,
+/// so no reference into the state is live.
+unsafe fn replace_state(raw: *mut Context, next: Option<Box<State>>) {
+    let old = (*raw).dynamic.take();
+    if let Some(next) = next { let _ = (*raw).dynamic.set(next); }
+    drop(old);
+}
+
+unsafe fn open(raw: *mut Context, bytes: &[u8]) -> Res<()> {
+    let ctx = &*raw;
+    let Some(mut image) = Image::parse(bytes) else { return Err(ctx.fail(INVALID, abi::MALFORMED)) };
+    let provisional = ctx.boxed(empty_state(bare_module(image.rules)))?;
+    let _ = (*raw).dynamic.set(provisional);
+    let built = build(&*raw, &mut image);
+    match built {
+        Ok((state, class_names)) => {
+            replace_state(raw, Some(state));
+            let result = (&*raw).define_globals(&image, &class_names);
+            if result.is_err() { replace_state(raw, None); }
+            result
+        }
+        Err(status) => {
+            replace_state(raw, None);
+            Err(status)
+        }
+    }
+}
+
+fn big_constant(ctx: &Context, negative: bool, magnitude: &[u8]) -> Res<Value> {
+    #[cfg(feature = "aot-bigint")]
+    {
+        let mut words = Vec::new();
+        if words.try_reserve(magnitude.len() / 8 + 1).is_err() { return ctx.exhausted(); }
+        for chunk in magnitude.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            words.push(u64::from_le_bytes(word));
+        }
+        ctx.integer_value(lumen_common::bigint::BigInt::from_words(negative, words))
+    }
+    #[cfg(not(feature = "aot-bigint"))]
+    { let _ = (negative, magnitude); ctx.raise(UNSUPPORTED) }
+}
+
+fn bytes_constant(ctx: &Context, bytes: &[u8]) -> Res<Value> {
+    #[cfg(feature = "aot-buffer")]
+    {
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(bytes.len()).is_err() { return ctx.exhausted(); }
+        copy.extend_from_slice(bytes);
+        ctx.object(Object::Frozen(copy))
+    }
+    #[cfg(not(feature = "aot-buffer"))]
+    { let _ = bytes; ctx.raise(UNSUPPORTED) }
+}
+
+fn composite_constant(ctx: &Context, tag: u32, items: &[u32], earlier: &[Value]) -> Res<Value> {
+    let get = |i: u32| earlier[i as usize].clone();
+    let table = match tag {
+        abi::CONST_LIST | abi::CONST_TUPLE => {
+            let mut values = Vec::new();
+            if values.try_reserve_exact(items.len()).is_err() { return ctx.exhausted(); }
+            values.extend(items.iter().map(|&i| get(i)));
+            ctx.new_list(if tag == abi::CONST_LIST { abi::LIST } else { abi::TUPLE }, values)?
+        }
+        abi::CONST_MAP => {
+            let map = ctx.new_list(abi::MAP, Vec::new())?;
+            for pair in items.chunks_exact(2) { ctx.raw_set(&map, get(pair[0]), get(pair[1]))?; }
+            map
+        }
+        _ => {
+            let set = ctx.new_list(abi::SET, Vec::new())?;
+            for &i in items { ctx.raw_set(&set, get(i), Value::bool(true))?; }
+            set
+        }
+    };
+    super::library::freeze(&table);
+    Ok(table)
+}
+
+/// Everything of the final state except the global definitions. Texts are
+/// made while a provisional state names the unit mode.
+fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
+    let mut constants = Vec::new();
+    if constants.try_reserve(image.constants.len() + image.globals.len()).is_err() { return ctx.exhausted(); }
+    for constant in &image.constants {
+        constants.push(match constant {
+            Constant::Plain(word) => Value::plain(*word),
+            Constant::Text(bytes) => ctx.text_value(bytes)?,
+            Constant::Big { negative, magnitude } => big_constant(ctx, *negative, magnitude)?,
+            Constant::Bytes(bytes) => bytes_constant(ctx, bytes)?,
+            Constant::Composite(tag, items) => composite_constant(ctx, *tag, items, &constants)?,
+        });
+    }
+    let mut class_names = Vec::new();
+    if class_names.try_reserve(image.globals.len()).is_err() { return ctx.exhausted(); }
+    for &(name, word) in &image.globals {
+        let mut index = abi::NONE;
+        if word == abi::NONE - 1 {
+            let spelled = image.text(name).unwrap_or_default();
+            let end = double_nul(spelled).unwrap_or(spelled.len());
+            let leaf = spelled[..end].rsplit(|&b| b == 0).next().unwrap_or_default();
+            constants.push(ctx.text_value(leaf)?);
+            index = constants.len() as u32 - 1;
+        }
+        class_names.push(index);
+    }
+    let mut cells = Vec::new();
+    // At most a quarter of the slab budget the host states, but deep enough for
+    // ordinary recursion.
+    let words = (ctx.limits.1 / (4 * size_of::<Word>())).clamp(MIN_STACK_WORDS, MAX_STACK_WORDS);
+    if cells.try_reserve_exact(words).is_err() { return ctx.exhausted(); }
+    cells.resize_with(words, || UnsafeCell::new(Value::NIL));
+    let mut hints = Vec::new();
+    if hints.try_reserve_exact(constants.len()).is_err() { return ctx.exhausted(); }
+    for (i, c) in constants.iter_mut().enumerate() {
+        let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
+        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX) });
+    }
+    let mut state = empty_state(Module {
+        rules: image.rules, hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
+        methods: mem::take(&mut image.methods), hooks: image.hooks,
+        kind_names: mem::take(&mut image.kind_names), errors: mem::take(&mut image.errors),
+        exports: mem::take(&mut image.exports), callees: mem::take(&mut image.callees),
+    });
+    state.globals = ctx.new_list(abi::MAP, Vec::new())?;
+    state.stack = cells.into_boxed_slice();
+    Ok((ctx.boxed(state)?, class_names))
+}
+
+/// # Safety
+/// `image` is readable for `length` bytes. The context has no open module and
+/// no other call is active.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_module_open(raw: *mut Context, image: *const u8, length: u32) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return INVALID };
+    if ctx.dynamic.get().is_some() || (image.is_null() && length != 0) { return INVALID; }
+    let bytes = if length == 0 { &[][..] } else { slice::from_raw_parts(image, length as usize) };
+    match open(raw, bytes) { Ok(()) => OK, Err(status) => status }
+}
+
+/// # Safety
+/// The body follows the contract of [`Body`] for the function's registers.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_module_code(raw: *mut Context, function: u32, body: Body) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return INVALID };
+    let Some(state) = ctx.dynamic.get() else { return INVALID };
+    match state.module.functions.get(function as usize) {
+        Some(info) => { info.body.set(Some(body)); OK }
+        None => INVALID,
+    }
+}
+
+/// # Safety
+/// Called from the owner thread outside any service.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_module_run(raw: *mut Context, function: u32) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return INVALID };
+    if ctx.dynamic.get().is_none() { return INVALID; }
+    let result = ctx.new_closure(function).and_then(|f| ctx.invoke(&f, Vec::new()));
+    ctx.set_pack(Vec::new());
+    match result {
+        Ok(()) if ctx.state().failed.get() => ctx.fail(EXCEPTION, abi::REPORTED),
+        Ok(()) => OK,
+        Err(status) => status,
+    }
+}
+
+fn number_result(ctx: &Context, v: &Value) -> Res<f64> {
+    match v.tag() {
+        abi::NIL | abi::NULL | abi::HOLE => Ok(0.0),
+        abi::BOOL => Ok(f64::from(u8::from(v.word().bits != 0))),
+        _ => v.as_num().map_or_else(|| ctx.raise(TYPE), Ok),
+    }
+}
+
+/// # Safety
+/// `args` is readable for `count` doubles and `out` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_module_call(
+    raw: *mut Context, export: u32, args: *const f64, count: u32, out: *mut f64,
+) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return INVALID };
+    let Some(state) = ctx.dynamic.get() else { return INVALID };
+    if out.is_null() || (args.is_null() && count != 0) { return INVALID; }
+    let Some(&name) = state.module.exports.get(export as usize) else { return INVALID };
+    let given = if count == 0 { &[][..] } else { slice::from_raw_parts(args, count as usize) };
+    let result = (|| -> Res<f64> {
+        let Some(function) = ctx.resolve_global(ctx.constant(name))? else { return ctx.raise(abi::NOT_CALLABLE) };
+        let mut values = Vec::new();
+        if values.try_reserve(given.len()).is_err() { return ctx.exhausted(); }
+        values.extend(given.iter().map(|&n| Value::num(n)));
+        let results = ctx.call_values(&function, values)?;
+        number_result(ctx, results.first().unwrap_or(&Value::NIL))
+    })();
+    match result {
+        Ok(_) if state.failed.get() => ctx.fail(EXCEPTION, abi::REPORTED),
+        Ok(n) => { out.write_unaligned(n); OK }
+        Err(status) => status,
+    }
+}
+
+/// Writes the pending exception as `ClassName: message` and consumes it.
+/// Returns the byte count written, without the terminating zero. With no
+/// room it returns the length needed and leaves the exception pending.
+///
+/// # Safety
+/// `out` is writable for `capacity` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_module_status(raw: *mut Context, out: *mut u8, capacity: u32) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return INVALID };
+    if ctx.dynamic.get().is_none() { return 0; }
+    let Ok(Some(text)) = ctx.describe_pending() else { return 0 };
+    let bytes = text.as_bytes();
+    if out.is_null() || capacity == 0 { return bytes.len() as u32; }
+    let written = bytes.len().min(capacity as usize - 1);
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, written);
+    out.add(written).write(0);
+    ctx.pending.set(0);
+    drop(ctx.take_raised());
+    written as u32
+}
+
+/// # Safety
+/// The sink follows the contract of [`Output`] and stays valid.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_set_output(raw: *mut Context, output: Option<Output>) {
+    if let Some(ctx) = raw.as_ref() { ctx.output.set(output); }
+}
+
+/// # Safety
+/// The clock follows the contract of [`Clock`] and stays valid.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_set_clock(raw: *mut Context, clock: Option<Clock>) {
+    if let Some(ctx) = raw.as_ref() { ctx.clock.set(clock); }
+}
+
+/// Bytes of native stack the program may use below the caller's frame.
+/// # Safety
+/// `raw` is null or a live context.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_set_stack(raw: *mut Context, bytes: u32) {
+    if let Some(ctx) = raw.as_ref() { ctx.native_stack.set(NativeStack::here(bytes as usize)); }
+}
+
+/// # Safety
+/// `ran` is null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_run_jobs(raw: *mut Context, limit: u32, ran: *mut u32) -> u32 {
+    #[cfg(feature = "aot-fiber")]
+    return super::fiber::run_jobs(raw, limit, ran);
+    #[cfg(not(feature = "aot-fiber"))]
+    {
+        let _ = limit;
+        if raw.as_ref().is_none() { return INVALID; }
+        if !ran.is_null() { ran.write_unaligned(0); }
+        OK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(rules: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend(abi::MAGIC.to_le_bytes());
+        v.extend(abi::IMAGE_VERSION.to_le_bytes());
+        v.extend(u128::from(rules).to_le_bytes());
+        v
+    }
+
+    fn empty_sections(v: &mut Vec<u8>, count: usize) {
+        for _ in 0..count { v.extend(0u32.to_le_bytes()); }
+    }
+
+    #[test]
+    fn minimal_image_parses_and_truncations_do_not() {
+        let mut v = header(0);
+        empty_sections(&mut v, 9);
+        assert!(Image::parse(&v).is_some());
+        for cut in 0..v.len() { assert!(Image::parse(&v[..cut]).is_none(), "{cut}"); }
+        v.push(0);
+        assert!(Image::parse(&v).is_none());
+    }
+
+    fn composite_image(refs: &[u32]) -> Vec<u8> {
+        let mut v = header(0);
+        v.extend(2u32.to_le_bytes());
+        v.push(abi::NIL as u8);
+        v.push(abi::CONST_TUPLE as u8);
+        v.extend((refs.len() as u32).to_le_bytes());
+        for r in refs { v.extend(r.to_le_bytes()); }
+        empty_sections(&mut v, 8);
+        v
+    }
+
+    #[test]
+    fn composite_constants_refer_only_to_earlier_constants() {
+        assert!(Image::parse(&composite_image(&[0, 0])).is_some());
+        assert!(Image::parse(&composite_image(&[1])).is_none());
+        assert!(Image::parse(&composite_image(&[2])).is_none());
+    }
+
+    #[test]
+    fn counts_larger_than_the_data_are_rejected() {
+        let mut v = header(0);
+        v.extend(u32::MAX.to_le_bytes());
+        assert!(Image::parse(&v).is_none());
+    }
+
+    #[test]
+    fn references_to_missing_constants_are_rejected() {
+        let mut v = header(0);
+        v.extend(1u32.to_le_bytes());
+        v.push(abi::REF as u8);
+        v.extend(1u32.to_le_bytes());
+        v.push(b'x');
+        v.extend(0u32.to_le_bytes());
+        v.extend(1u32.to_le_bytes());
+        v.extend(7u32.to_le_bytes());
+        v.extend(abi::NONE.to_le_bytes());
+        empty_sections(&mut v, 6);
+        assert!(Image::parse(&v).is_none());
+    }
+
+    #[test]
+    fn spelled_class_names_split_on_two_zero_bytes() {
+        assert_eq!(double_nul(b"Error\0\0Base"), Some(5));
+        assert_eq!(double_nul(b"lib\0field"), None);
+    }
+}

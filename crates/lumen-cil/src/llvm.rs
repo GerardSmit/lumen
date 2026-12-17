@@ -2,6 +2,8 @@
 //! Resolve method objects by identity, not spelling. Only bytes described
 //! by a reference-free value layout can cross the C boundary.
 mod exact;
+#[cfg(feature = "aot-dynamic")]
+pub(crate) mod dynamic;
 #[cfg(any(feature = "aot-map-lowering", feature = "aot-list-lowering"))]
 mod collection;
 #[cfg(feature = "aot-list-lowering")]

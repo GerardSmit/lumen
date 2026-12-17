@@ -76,6 +76,11 @@ impl LuauClass {
         }
     }
 
+    /// The public instance property names in declaration order.
+    pub fn property_names(&self) -> Vec<Vec<u8>> {
+        self.names.iter().take(self.n_inst as usize).flatten().map(|n| n.as_bytes().to_vec()).collect()
+    }
+
     fn name_str(&self) -> String {
         String::from_utf8_lossy(&self.name).into_owned()
     }

@@ -12,6 +12,10 @@
 
 #[cfg(feature = "aot-control")]
 mod control;
+#[cfg(feature = "aot-dynamic")]
+mod dynamic;
+#[cfg(feature = "aot-dynamic")]
+pub use dynamic::compile_dynamic;
 
 use std::cell::Cell;
 use std::rc::Rc;

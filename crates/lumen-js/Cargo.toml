@@ -42,6 +42,9 @@ aot-map-lowering = ["aot-lowering", "lumen-vm/aot-map-lowering"]
 aot-control = ["aot-lowering", "lumen-vm/aot-control"]
 aot-suspension = ["aot-lowering", "lumen-vm/aot-suspension"]
 aot-delegation = ["aot-suspension", "lumen-vm/aot-delegation"]
+# General-purpose standalone code: any program over the shared dynamic tier, generators and
+# async functions included.
+aot-dynamic = ["aot-lowering", "aot-delegation", "lumen-vm/aot-dynamic-lowering"]
 # The typed tier's TypeScript/JSDoc analysis (`lumen::typescript::analyze`, the checker behind
 # `lumen typed`). TypeScript *syntax* is always parsed; this adds the type checker. Off for a
 # small build (release-small, mobile).

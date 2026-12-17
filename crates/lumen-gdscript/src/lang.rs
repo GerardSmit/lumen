@@ -77,11 +77,30 @@ pub mod ext {
     pub const MKCALLABLE: u8 = EXT_BASE + 22;
     /// `R(A) = float(R(B))` (`C == 0`) or `int(R(B))` (`C == 1`).
     pub const CONV: u8 = EXT_BASE + 23;
+    /// Binds the hidden argument-count register `A` of a function with defaults (the dispatch
+    /// loop did so on entry; the dynamic tier derives it from the arguments).
+    pub const ARGC: u8 = EXT_BASE + 24;
+    /// The one instruction of a synthesized module body (dynamic tier only).
+    pub const MODULE: u8 = EXT_BASE + 25;
+    /// `R(A) = new instance of class aux` (dynamic tier only).
+    pub const NEW: u8 = EXT_BASE + 26;
+    /// `R(A) =` a vector of type aux built from the arguments in `R(0)..` (dynamic tier only).
+    pub const VNEW: u8 = EXT_BASE + 27;
+    /// The three steps of an object iteration hook: start or advance, then read (dynamic tier only).
+    pub const ITER_START: u8 = EXT_BASE + 28;
+    pub const ITER_ADVANCE: u8 = EXT_BASE + 29;
+    pub const ITER_GET: u8 = EXT_BASE + 30;
+    /// `R(A) =` the global utility function number aux of `R(0)` (dynamic tier only).
+    pub const UTIL: u8 = EXT_BASE + 31;
+    /// `R(A) =` the vector method aux (type in the high bits) of `R(0)` and `R(1)` (dynamic tier only).
+    pub const VMETH: u8 = EXT_BASE + 32;
+    /// `R(A) = R(B)` is a reference value (an object, array or dictionary).
+    pub const ISREF: u8 = EXT_BASE + 33;
 
     /// Words an extension op takes.
     pub fn len(op: u8) -> usize {
         match op {
-            COERCE | NEWARRAY | NEWDICT | BIN | IS | AS | SETF | GETRAW | SETRAW | GETRAW_STATIC | SETRAW_STATIC | SUPER | GETNODE | MATCH_ARR | MATCH_DICT
+            COERCE | NEWARRAY | NEWDICT | BIN | IS | AS | SETF | GETRAW | SETRAW | GETRAW_STATIC | SETRAW_STATIC | SUPER | GETNODE | MATCH_ARR | MATCH_DICT | NEW | VNEW | UTIL | VMETH
             | LAMBDA | MKCALLABLE => 2,
             _ => 1,
         }
@@ -1465,6 +1484,7 @@ impl Lang for Runtime {
             ext::BIN | ext::MATCH => uses((b, 1), (c, 1), dst),
             ext::UNOP | ext::IS | ext::AS | ext::AWAIT | ext::GETRAW | ext::GETRAW_STATIC | ext::CONV | ext::MATCH_ARR | ext::MATCH_DICT
             | ext::MKCALLABLE => uses((b, 1), none, dst),
+            ext::ISREF => uses((b, 1), none, dst),
             ext::NEWARRAY => uses((b, u8::try_from(i.aux).ok()?), none, dst),
             ext::NEWDICT => uses((b, u8::try_from(i.aux.checked_mul(2)?).ok()?), none, dst),
             ext::SETF => uses(dst, (b, 1), dst),
@@ -1829,6 +1849,11 @@ impl Lang for Runtime {
                 let r = r.ok_or_else(|| err(format!("Invalid call. Nonexistent constructor of \"{ty}\" for the given arguments.")))?;
                 th.set_slot(a, r);
             }
+            ext::ISREF => {
+                let r = matches!(th.slot(b), Value::Object(_) | Value::Array(_) | Value::Dict(_));
+                th.set_slot(a, Value::Bool(r));
+            }
+            ext::ARGC | ext::ITER_START | ext::ITER_ADVANCE | ext::ITER_GET | ext::UTIL | ext::VMETH => {}
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)
@@ -2004,7 +2029,7 @@ fn conv(x: &Value, to: usize) -> Option<Value> {
     })
 }
 
-fn op_from(n: u32) -> Op {
+pub(crate) fn op_from(n: u32) -> Op {
     match n {
         0 => Op::Add,
         1 => Op::Sub,

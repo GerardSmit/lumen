@@ -1,28 +1,47 @@
 //! Floating-point algorithms whose results the languages specify more tightly than the platform
 //! libm does: shortest round-trip and correctly rounded fixed-precision formatting, exact summation, Euclidean norms, gamma and the error
-//! functions.
+//! functions. Without `hosted` only the text formatting and integer helpers remain.
 
+#[cfg(feature = "hosted")]
 pub mod complex;
+#[cfg(any(feature = "hosted", feature = "portable-special"))]
 mod erf;
 mod fixed;
 pub mod format;
+#[cfg(any(feature = "hosted", feature = "portable-library"))]
 mod fsum;
+mod neumaier;
+pub mod hexfloat;
+#[cfg(any(feature = "hosted", feature = "portable-special"))]
 mod gamma;
+#[cfg(all(feature = "portable-special", not(feature = "hosted")))]
+mod rmath;
+#[cfg(feature = "hosted")]
 mod norm;
+#[cfg(feature = "hosted")]
 mod normal;
 mod shortest;
+#[cfg(any(feature = "printf", feature = "portable-numbers-text"))]
+pub mod text;
 
+#[cfg(any(feature = "hosted", feature = "portable-special"))]
 pub use erf::{erf, erfc};
 pub use crate::integer::IntegerBuffer;
 pub use fixed::push_short_fixed;
+#[cfg(any(feature = "hosted", feature = "portable-library"))]
 pub use fsum::{fsum, Fsum, FsumError};
+pub use neumaier::Neumaier;
+#[cfg(any(feature = "hosted", feature = "portable-special"))]
 pub use gamma::{lgamma, sinpi, tgamma};
+#[cfg(feature = "hosted")]
 pub use norm::{frexp, frexp_exp, hypot, ldexp, vector_norm};
+#[cfg(feature = "hosted")]
 pub use normal::normal_inv_cdf;
-pub use shortest::{shortest, Digits};
+pub use shortest::{shortest, shortest_f32, Digits};
 pub use crate::arithmetic::{exact_u32, fmod, trunc_i32_wrapping};
 
 /// Why a math function has no finite result (C's `EDOM` / `ERANGE`).
+#[cfg(any(feature = "hosted", feature = "portable-special"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MathError {
     Domain,
@@ -31,6 +50,7 @@ pub enum MathError {
 
 /// IEEE 754 remainder `x - n*y` with `n` the integer nearest `x/y` (ties to even), computed
 /// exactly (CPython's `m_remainder`); NaN for an infinite `x` or a zero `y`.
+#[cfg(any(feature = "hosted", feature = "portable-library"))]
 pub fn remainder(x: f64, y: f64) -> f64 {
     if x.is_finite() && y.is_finite() {
         if y == 0.0 {
@@ -61,7 +81,7 @@ pub fn remainder(x: f64, y: f64) -> f64 {
     x
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "hosted"))]
 mod sys {
     extern "C" {
         pub fn asinh(x: f64) -> f64;
@@ -73,6 +93,7 @@ mod sys {
 // Rust's std computes the inverse hyperbolics with its own short formulas (hundreds of ulps off
 // near |x| = 1 for atanh); C and CPython use the platform libm, which std links on Unix.
 
+#[cfg(feature = "hosted")]
 pub fn asinh(x: f64) -> f64 {
     #[cfg(unix)]
     // SAFETY: a pure C math function on a plain double.
@@ -81,6 +102,7 @@ pub fn asinh(x: f64) -> f64 {
     return x.asinh();
 }
 
+#[cfg(feature = "hosted")]
 pub fn acosh(x: f64) -> f64 {
     #[cfg(unix)]
     // SAFETY: a pure C math function on a plain double.
@@ -89,6 +111,7 @@ pub fn acosh(x: f64) -> f64 {
     return x.acosh();
 }
 
+#[cfg(feature = "hosted")]
 pub fn atanh(x: f64) -> f64 {
     #[cfg(unix)]
     // SAFETY: a pure C math function on a plain double.
@@ -98,6 +121,7 @@ pub fn atanh(x: f64) -> f64 {
 }
 
 /// fdlibm's `atanh`, accurate where `log1p` is.
+#[cfg(feature = "hosted")]
 #[cfg_attr(unix, allow(dead_code))]
 fn fdlibm_atanh(x: f64) -> f64 {
     let ax = x.abs();
@@ -119,7 +143,7 @@ fn fdlibm_atanh(x: f64) -> f64 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted"))]
 mod tests {
     use super::*;
 

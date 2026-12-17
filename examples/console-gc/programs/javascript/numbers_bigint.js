@@ -1,0 +1,18 @@
+console.log(0.1 + 0.2, (0.1 + 0.2).toFixed(2), 1 / 3, 1e21, 1e-7, 123456789012345680000);
+console.log(Number('0x1f'), Number(' 12 '), Number('1e3'), Number(''), Number('abc'), parseInt('08'), parseFloat('3.5kg'));
+console.log((255).toString(16), (255).toString(2), (0.5).toString(2), (1234.5678).toFixed(1));
+console.log(Number.MAX_SAFE_INTEGER, Number.EPSILON > 0, Number.isInteger(5.0), Number.isSafeInteger(2 ** 53));
+console.log(7 % -3, -7 % 3, 2 ** 10, 2 ** -1, 7 / 2 | 0, -7 >> 1, -7 >>> 28, 1 << 31);
+console.log(Math.round(-0.5), Math.round(2.5), Math.trunc(-4.7), Math.sign(-3), Math.hypot(3, 4), Math.cbrt(27), Math.clz32(1));
+console.log(NaN === NaN, Object.is(NaN, NaN), Object.is(0, -0), [NaN].includes(NaN), [NaN].indexOf(NaN));
+const big = 2n ** 100n;
+console.log(big, big % 1000n, -big / 3n, typeof big, BigInt(123) + 1n, BigInt.asUintN(8, 257n));
+console.log(10n > 9, 10n == 10, 0n ? 't' : 'f', (123n).toString(16), BigInt('0xff'));
+console.log(JSON.stringify({ n: 1, s: 'x', u: undefined, nul: null, arr: [undefined, () => 1], nested: { d: new Date(0) } }));
+console.log(JSON.stringify({ b: 2, a: [1, { c: 3 }] }, null, 2));
+console.log(JSON.stringify({ a: 1, b: 2 }, ['a']), JSON.stringify({ a: 1 }, (k, v) => (typeof v === 'number' ? v + 1 : v)));
+console.log(JSON.parse('{"x":[1,2,{"y":null}]}', (k, v) => (typeof v === 'number' ? v * 10 : v)).x.join(','));
+console.log([10, 9, 1, 100].sort().join(','), [10, 9, 1, 100].sort((a, b) => a - b).join(','), ['b', undefined, 'a'].sort().join(','));
+console.log([3, 1, 2].toSorted().join(','), [1, 2, 3].toReversed().join(','), [1, 2, 3].with(1, 9).join(','), [1, 2, 3, 4].toSpliced(1, 2, 'x').join(','));
+const stable = [{ k: 1, v: 'a' }, { k: 0, v: 'b' }, { k: 1, v: 'c' }, { k: 0, v: 'd' }].sort((p, q) => p.k - q.k).map((o) => o.v).join('');
+console.log(stable, [1, [2, [3, [4]]]].flat(Infinity).join(','), [5, 1, 4].findLast((x) => x > 3));

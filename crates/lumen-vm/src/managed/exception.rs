@@ -10,7 +10,7 @@ pub(super) enum Raised {
 }
 
 impl Context {
-    pub(super) fn raise(&self, value: Raised) -> u32 {
+    pub(super) fn raise_record(&self, value: Raised) -> u32 {
         if self.pending.get() != 0 { return INVALID; }
         self.pending.set(match &value {
             Raised::Number(_) => THROWN_NUMBER,
@@ -26,7 +26,7 @@ impl Context {
 #[no_mangle]
 pub unsafe extern "C" fn lumen_v1_throw_f64(raw: *mut Context, value: f64) -> u32 {
     let Some(ctx) = raw.as_ref() else { return INVALID };
-    ctx.raise(Raised::Number(value))
+    ctx.raise_record(Raised::Number(value))
 }
 
 /// # Safety
@@ -50,7 +50,7 @@ pub unsafe extern "C" fn lumen_v1_throw_ref(raw: *mut Context, handle: Handle) -
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if !ctx.owns(handle) { return INVALID; }
     Gc::increment_strong_count(handle);
-    ctx.raise(Raised::Object(Gc::from_raw(handle)))
+    ctx.raise_record(Raised::Object(Gc::from_raw(handle)))
 }
 
 /// # Safety

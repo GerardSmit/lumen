@@ -9,10 +9,13 @@
 //! otherwise. Values are capped at [`MAX_BITS`]; the `checked_*` operations reject results past it
 //! before allocating them.
 
+use alloc::{borrow::ToOwned, boxed::Box, format, rc::Rc, string::{String, ToString}, vec, vec::Vec};
+use core::cmp::Ordering;
+
+#[cfg(feature = "hosted")]
+mod stop {
 use crate::limits::{Abort, StopFlags};
-use std::cell::{Cell, RefCell};
-use std::cmp::Ordering;
-use std::rc::Rc;
+use core::cell::{Cell, RefCell};
 
 const IDLE: u8 = 0;
 const ARMED: u8 = 1;
@@ -39,13 +42,13 @@ pub fn interruptible<T>(stop: &StopFlags, f: impl FnOnce() -> T) -> Option<T> {
 }
 
 #[inline(always)]
-fn aborted() -> bool {
+pub fn aborted() -> bool {
     STATE.get() == ABORTED
 }
 
 /// True once the host asked to stop; sticky until the enclosing [`interruptible`] returns.
 #[inline]
-fn poll() -> bool {
+pub fn poll() -> bool {
     match STATE.get() {
         IDLE => false,
         ABORTED => true,
@@ -62,6 +65,15 @@ fn poll_flags() -> bool {
     }
     hit
 }
+}
+#[cfg(feature = "hosted")]
+pub use stop::interruptible;
+#[cfg(feature = "hosted")]
+use stop::{aborted, poll};
+#[cfg(not(feature = "hosted"))]
+fn aborted() -> bool { false }
+#[cfg(not(feature = "hosted"))]
+fn poll() -> bool { false }
 
 /// Whether a decimal string of `digits` digits is past a conversion limit of `max_digits`
 /// (0 means no limit).
@@ -1205,7 +1217,7 @@ fn parse_mag(text: &str, radix: u32) -> Result<Option<Vec<u64>>, BigIntError> {
     if digits.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let min_bits = (digits.len() - 1) as f64 * (radix as f64).log2();
+    let min_bits = (digits.len() - 1) as f64 * libm::log2(radix as f64);
     if min_bits >= MAX_BITS as f64 {
         return Err(BigIntError::TooLarge);
     }
@@ -1444,7 +1456,7 @@ impl BigInt {
         let (mut a, mut b) = (self.abs(), o.abs());
         while !b.is_zero() {
             let r = a.rem(&b).expect("nonzero divisor");
-            a = std::mem::replace(&mut b, r);
+            a = core::mem::replace(&mut b, r);
         }
         a
     }
@@ -1591,7 +1603,7 @@ impl BigInt {
         for &d in &self.0.mag[self.0.mag.len() - top..] {
             lead = lead * 18446744073709551616.0 + d as f64;
         }
-        let log2 = lead.log2() + 64.0 * (self.0.mag.len() - top) as f64;
+        let log2 = libm::log2(lead) + 64.0 * (self.0.mag.len() - top) as f64;
         if (bits - 1) * e >= MAX_BITS || log2 * e as f64 > MAX_BITS as f64 + 1.0 {
             return Err(BigIntError::TooLarge);
         }
@@ -1858,10 +1870,10 @@ impl BigInt {
             return Some(Ordering::Greater);
         }
         // Compare with the integer part, then break ties on the fraction.
-        let trunc = Self::from_f64(n.trunc()).expect("finite trunc");
+        let trunc = Self::from_f64(libm::trunc(n)).expect("finite trunc");
         match self.cmp(&trunc) {
             Ordering::Equal => {
-                let frac = n - n.trunc();
+                let frac = n - libm::trunc(n);
                 if frac > 0.0 {
                     Some(Ordering::Less)
                 } else if frac < 0.0 {
@@ -1874,11 +1886,11 @@ impl BigInt {
         }
     }
     pub fn eq_f64(&self, n: f64) -> bool {
-        n.is_finite() && n.fract() == 0.0 && self.cmp_f64(n) == Some(Ordering::Equal)
+        n.is_finite() && libm::trunc(n) == n && self.cmp_f64(n) == Some(Ordering::Equal)
     }
     /// Exact conversion from an integral finite f64.
     pub fn from_f64(n: f64) -> Option<Self> {
-        if !n.is_finite() || n.fract() != 0.0 {
+        if !n.is_finite() || libm::trunc(n) != n {
             return None;
         }
         if n == 0.0 {
@@ -1916,12 +1928,12 @@ impl BigInt {
         let shift = (bl - 54) as u64;
         let head_big = mag.shr(shift);
         let head = *head_big.0.mag.first().unwrap_or(&0); // 54 bits
-        let sticky = head_big.shl(shift).cmp(&mag) != std::cmp::Ordering::Equal;
+        let sticky = head_big.shl(shift).cmp(&mag) != core::cmp::Ordering::Equal;
         let q = head >> 1;
         let round = head & 1 == 1;
         let up = round && (sticky || q & 1 == 1);
         let m = q + up as u64;
-        m as f64 * 2f64.powi(shift as i32 + 1) * sign
+        m as f64 * libm::scalbn(1.0, shift as i32 + 1) * sign
     }
 
     /// `(x, e)` with `0.5 <= |x| < 1` and `self ≈ x · 2^e`, `x` correctly rounded (ties to even);
@@ -1938,7 +1950,7 @@ impl BigInt {
             let shift = (bl - 54) as u64;
             let head_big = mag.shr(shift);
             let head = *head_big.0.mag.first().unwrap_or(&0);
-            let sticky = head_big.shl(shift).cmp(&mag) != std::cmp::Ordering::Equal;
+            let sticky = head_big.shl(shift).cmp(&mag) != core::cmp::Ordering::Equal;
             let q = head >> 1;
             let up = head & 1 == 1 && (sticky || q & 1 == 1);
             (q + up as u64, shift + 1)
@@ -1946,7 +1958,7 @@ impl BigInt {
         // m <= 2^53, so both the conversion and the scaling are exact.
         let mbits = 64 - m.leading_zeros();
         e += mbits as u64;
-        let x = m as f64 / 2f64.powi(mbits as i32);
+        let x = m as f64 / libm::scalbn(1.0, mbits as i32);
         (if self.0.neg { -x } else { x }, e)
     }
 
@@ -1981,7 +1993,7 @@ impl BigInt {
     /// (decided before converting, from the bit length).
     pub fn to_string_radix_checked(&self, radix: u32, max_len: usize) -> Option<String> {
         let sign = self.0.neg as usize;
-        let min_digits = (self.bit_len().saturating_sub(1) as f64 / (radix as f64).log2()) as usize;
+        let min_digits = (self.bit_len().saturating_sub(1) as f64 / libm::log2(radix as f64)) as usize;
         if min_digits + sign > max_len {
             return None;
         }
@@ -1998,13 +2010,13 @@ impl BigInt {
     }
     /// An upper bound on the digit count in `radix`.
     fn max_digits(&self, radix: u32) -> usize {
-        (self.bit_len() as f64 / (radix as f64).log2()) as usize + 2
+        (self.bit_len() as f64 / libm::log2(radix as f64)) as usize + 2
     }
 }
 
 #[cfg(test)]
-impl std::fmt::Display for BigInt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for BigInt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.to_string_radix(10))
     }
 }
@@ -2016,8 +2028,8 @@ impl PartialEq for BigInt {
 }
 impl Eq for BigInt {}
 
-impl std::hash::Hash for BigInt {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl core::hash::Hash for BigInt {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.0.neg.hash(state);
         self.0.mag.hash(state);
     }
@@ -2042,7 +2054,7 @@ impl From<u64> for BigInt {
 #[cfg(test)]
 mod tests {
     use super::BigInt;
-    use std::cmp::Ordering;
+    use core::cmp::Ordering;
 
     fn big(s: &str) -> BigInt {
         let (neg, digits) = match s.strip_prefix('-') {
@@ -2178,7 +2190,7 @@ mod tests {
             "1000000000000000000000"
         );
         assert_eq!(big("-9007199254740992").to_f64(), -9007199254740992.0);
-        assert_eq!(big("2").pow(&big("100")).unwrap().to_f64(), 2f64.powi(100));
+        assert_eq!(big("2").pow(&big("100")).unwrap().to_f64(), libm::scalbn(1.0, 100));
     }
 
     #[test]
@@ -2271,7 +2283,7 @@ mod tests {
         while !cur.is_empty() {
             let r = super::div_small_in_place(&mut cur, radix as u64);
             cur = super::trim(cur);
-            out.push(std::char::from_digit(r as u32, radix).unwrap());
+            out.push(core::char::from_digit(r as u32, radix).unwrap());
         }
         out.iter().rev().collect()
     }

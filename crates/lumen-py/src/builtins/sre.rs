@@ -1513,3 +1513,8 @@ fn char_arg(it: &mut Interp, v: &Value) -> R<u32> {
     let n = it.index_of(v)?;
     Ok(n.clamp(0, u32::MAX as i64) as u32)
 }
+
+/// The matcher program, group count and flags of a compiled `Pattern` object.
+pub fn pattern_program(v: &Value) -> Option<(Vec<u32>, usize, i64)> {
+    with_opaque::<Pattern, _>(v, |p| (p.code.clone(), p.groups, p.flags))
+}

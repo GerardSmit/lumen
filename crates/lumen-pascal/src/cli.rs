@@ -113,7 +113,7 @@ fn run_file(path: &Path, check: bool, rest: &[String], timeout_ms: Option<u64>) 
     watchdog.as_ref().and_then(|w| w.report("lumen-pascal")).unwrap_or(code)
 }
 
-fn file_runtime(path: &Path) -> Runtime {
+pub(crate) fn file_runtime(path: &Path) -> Runtime {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let include_dir = dir.clone();
     Runtime::with_options(Options {
@@ -194,8 +194,11 @@ fn caught(unit: &crate::ast::Unit, proto: &lumen_vm::bytecode::Proto<Runtime>)
 #[cfg(feature = "aot-stream")]
 mod output;
 
+#[cfg(feature = "aot-dynamic")]
+pub use crate::dynamic::compile_dynamic;
+
 #[cfg(feature = "llvm")]
-fn native(v: &Value) -> Option<&crate::obj::NativeFn> {
+pub(crate) fn native(v: &Value) -> Option<&crate::obj::NativeFn> {
     use crate::obj::{payload, ObjKind};
     let Value::Func(g) = v else { return None };
     // SAFETY: the live function owns the immutable descriptor.

@@ -1,6 +1,9 @@
 //! Correctly rounded floating-point summation: Shewchuk's nonoverlapping partials with CPython's
 //! `math.fsum` handling of specials and its final round-half-to-even step.
 
+#[cfg(not(feature = "hosted"))]
+use alloc::vec::Vec;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsumError {
     /// A partial overflowed although every input was finite.

@@ -4,6 +4,8 @@
 mod control;
 #[cfg(feature = "aot-stream")]
 mod output;
+#[cfg(feature = "aot-dynamic")]
+mod dynamic;
 
 use crate::dict::PyDict;
 use crate::object::*;
@@ -94,6 +96,13 @@ fn plain_declaration(f: &crate::ast::FunctionDef, resumable: bool) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Translate a program for the dynamic tier: every register a tagged word, every operation a
+/// shared service. Code the tier cannot express is an error naming the operation.
+#[cfg(feature = "aot-dynamic")]
+pub fn compile_dynamic(compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler, source: &str, path: &str) -> Result<(), String> {
+    dynamic::compile(compiler, source, path)
 }
 
 impl Interp {

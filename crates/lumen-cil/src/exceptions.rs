@@ -467,6 +467,27 @@ impl Runtime {
         self.ts.method_has_attribute(m, HIDDEN) || self.ts.type_has_attribute(self.ts.method(m).owner, HIDDEN)
     }
 
+    /// The line of a stack trace for a frame running `m`.
+    pub(crate) fn frame_line(&self, m: MethodId) -> String {
+        let md = self.ts.method(m);
+        let (owner, asm, rid) = (md.owner, md.asm, md.rid);
+        let names = self.ts.universe.get(asm).param_names(rid);
+        let params: Vec<String> = md
+            .sig()
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ty = clr_type_name(self, asm, p);
+                match names.iter().find(|(seq, _)| *seq as usize == i + 1) {
+                    Some((_, n)) if !n.is_empty() => format!("{ty} {n}"),
+                    _ => ty,
+                }
+            })
+            .collect();
+        format!("   at {}.{}({})", self.ts.ty(owner).name, md.name, params.join(", "))
+    }
+
     pub(crate) fn format_trace(&mut self, frames: &[TraceFrame]) -> String {
         let mut out = String::new();
         for f in frames {
@@ -476,28 +497,10 @@ impl Runtime {
             if !out.is_empty() {
                 out.push('\n');
             }
-            let Some(m) = f.method else {
-                out.push_str("--- End of stack trace from previous location ---");
-                continue;
-            };
-            let md = self.ts.method(m);
-            let (owner, asm, rid) = (md.owner, md.asm, md.rid);
-            let names = self.ts.universe.get(asm).param_names(rid);
-            let params: Vec<String> = md
-                .sig()
-                .params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let ty = clr_type_name(self, asm, p);
-                    match names.iter().find(|(seq, _)| *seq as usize == i + 1) {
-                        Some((_, n)) if !n.is_empty() => format!("{ty} {n}"),
-                        _ => ty,
-                    }
-                })
-                .collect();
-            let name = md.name.to_string();
-            out.push_str(&format!("   at {}.{}({})", self.ts.ty(owner).name, name, params.join(", ")));
+            match f.method {
+                Some(m) => out.push_str(&self.frame_line(m)),
+                None => out.push_str("--- End of stack trace from previous location ---"),
+            }
         }
         out
     }

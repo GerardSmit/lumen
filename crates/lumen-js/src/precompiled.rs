@@ -159,6 +159,16 @@ fn source_line(src: &str, kind: SourceKind, enabled: bool) -> impl Fn(u32) -> u3
     }
 }
 
+#[cfg(feature = "aot-dynamic")]
+/// Compile `sources` (path, text) as one standalone program on the dynamic tier. Sources are
+/// ES modules when `strict_module` is set (TypeScript files always are), otherwise classic
+/// scripts. Modules initialise in dependency order.
+pub fn compile_dynamic(
+    compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler, sources: &[(String, String)], strict_module: bool,
+) -> Result<(), String> {
+    crate::bytecode::shared::compile_dynamic(compiler, sources, strict_module)
+}
+
 #[cfg(feature = "llvm")]
 mod closed;
 #[cfg(feature = "llvm")]

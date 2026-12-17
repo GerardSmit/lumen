@@ -5,6 +5,9 @@
 #![allow(clippy::excessive_precision, clippy::needless_late_init)]
 #![cfg_attr(unix, allow(dead_code))]
 
+#[cfg(not(feature = "hosted"))]
+use super::rmath::Libm as _;
+
 #[cfg(unix)]
 mod sys {
     extern "C" {

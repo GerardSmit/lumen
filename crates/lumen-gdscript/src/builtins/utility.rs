@@ -43,37 +43,19 @@ fn vec_arg_error(name: &str) -> Value {
 
 /// Godot's Xorshift-free stand-in: a PCG step (deterministic per runtime).
 fn next_rand(rt: &mut Runtime) -> u32 {
-    let old = rt.rng;
-    rt.rng = old.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    let x = (((old >> 18) ^ old) >> 27) as u32;
-    let r = (old >> 59) as u32;
-    x.rotate_right(r)
+    lumen_common::pcg::next(&mut rt.rng)
 }
 
 fn snapped(x: f64, step: f64) -> f64 {
-    if step != 0.0 {
-        (x / step + 0.5).floor() * step
-    } else {
-        x
-    }
+    lumen_common::scalar::snap(x, step)
 }
 
 fn posmod(a: i64, b: i64) -> i64 {
-    let v = a % b;
-    if (v < 0 && b > 0) || (v > 0 && b < 0) {
-        v + b
-    } else {
-        v
-    }
+    lumen_common::scalar::floor_mod_int(a, b).unwrap_or(0)
 }
 
 pub(crate) fn fposmod(a: f64, b: f64) -> f64 {
-    let v = a % b;
-    if (v < 0.0 && b > 0.0) || (v > 0.0 && b < 0.0) {
-        v + b
-    } else {
-        v
-    }
+    lumen_common::scalar::floor_mod(a, b)
 }
 
 fn min_max(rt: &mut Runtime, args: &[Value], op: Extremum) -> R<Value> {
@@ -388,7 +370,7 @@ pub mod gd_utility {
     }
     #[op]
     pub fn inverse_lerp(from: f64, to: f64, weight: f64) -> f64 {
-        (weight - from) / (to - from)
+        lumen_common::scalar::inverse_lerp(from, to, weight)
     }
     #[op]
     pub fn remap(value: f64, istart: f64, istop: f64, ostart: f64, ostop: f64) -> f64 {
@@ -396,19 +378,11 @@ pub mod gd_utility {
     }
     #[op]
     pub fn smoothstep(from: f64, to: f64, x: f64) -> f64 {
-        if from == to {
-            return if x < from { 0.0 } else { 1.0 };
-        }
-        let s = ((x - from) / (to - from)).clamp(0.0, 1.0);
-        s * s * (3.0 - 2.0 * s)
+        lumen_common::scalar::smooth_step(from, to, x)
     }
     #[op]
     pub fn move_toward(from: f64, to: f64, delta: f64) -> f64 {
-        if (to - from).abs() <= delta {
-            to
-        } else {
-            from + (to - from).signum() * delta
-        }
+        lumen_common::scalar::move_toward(from, to, delta)
     }
     #[op]
     pub fn snapped(rt: &mut GdCtx, x: &Value, step: &Value) -> R<Value> {
@@ -433,21 +407,11 @@ pub mod gd_utility {
     }
     #[op]
     pub fn wrapi(value: i64, min: i64, max: i64) -> i64 {
-        let range = max - min;
-        if range == 0 {
-            min
-        } else {
-            min + super::posmod(value - min, range)
-        }
+        lumen_common::scalar::wrap_int(value, min, max)
     }
     #[op]
     pub fn wrapf(value: f64, min: f64, max: f64) -> f64 {
-        let range = max - min;
-        if range == 0.0 {
-            min
-        } else {
-            min + super::fposmod(value - min, range)
-        }
+        lumen_common::scalar::wrap(value, min, max)
     }
     #[op]
     pub fn wrap(value: &Value, min: &Value, max: &Value) -> R<Value> {
@@ -527,38 +491,23 @@ pub mod gd_utility {
     }
     #[op]
     pub fn nearest_po2(x: i64) -> i64 {
-        if x <= 0 {
-            0
-        } else {
-            (x as u64).next_power_of_two() as i64
-        }
+        lumen_common::scalar::nearest_power_of_two(x)
     }
     #[op]
     pub fn step_decimals(step: f64) -> i64 {
-        let s = format!("{step}");
-        match s.find('.') {
-            Some(i) => (s.len() - i - 1) as i64,
-            None => 0,
-        }
+        lumen_common::scalar::step_decimals(step)
     }
     #[op]
     pub fn ease(x: f64, curve: f64) -> f64 {
-        let x = x.clamp(0.0, 1.0);
-        if curve > 0.0 {
-            if curve < 1.0 {
-                1.0 - (1.0 - x).powf(1.0 / curve)
-            } else {
-                x.powf(curve)
-            }
-        } else if curve < 0.0 {
-            if x < 0.5 {
-                (x * 2.0).powf(-curve) * 0.5
-            } else {
-                (1.0 - (1.0 - (x - 0.5) * 2.0).powf(-curve)) * 0.5 + 0.5
-            }
-        } else {
-            0.0
-        }
+        lumen_common::scalar::ease(x, curve)
+    }
+    #[op]
+    pub fn pingpong(value: f64, length: f64) -> f64 {
+        lumen_common::scalar::ping_pong(value, length)
+    }
+    #[op]
+    pub fn cubic_interpolate(from: f64, to: f64, pre: f64, post: f64, weight: f64) -> f64 {
+        lumen_common::scalar::cubic_interpolate(from, to, pre, post, weight)
     }
     #[op]
     pub fn randi(rt: &mut GdCtx) -> i64 {
@@ -566,17 +515,15 @@ pub mod gd_utility {
     }
     #[op]
     pub fn randf(rt: &mut GdCtx) -> f64 {
-        next_rand(rt) as f64 / 4294967296.0
+        lumen_common::pcg::unit(&mut rt.rng)
     }
     #[op]
     pub fn randi_range(rt: &mut GdCtx, from: i64, to: i64) -> i64 {
-        let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
-        let span = (hi - lo + 1) as u64;
-        lo + (next_rand(rt) as u64 % span.max(1)) as i64
+        lumen_common::pcg::between_any(&mut rt.rng, from, to)
     }
     #[op]
     pub fn randf_range(rt: &mut GdCtx, from: f64, to: f64) -> f64 {
-        from + (to - from) * (next_rand(rt) as f64 / 4294967296.0)
+        from + (to - from) * lumen_common::pcg::unit(&mut rt.rng)
     }
     #[op]
     pub fn randomize(rt: &mut GdCtx) {
@@ -584,7 +531,7 @@ pub mod gd_utility {
     }
     #[op]
     pub fn seed(rt: &mut GdCtx, base: i64) {
-        rt.rng = base as u64;
+        rt.rng = lumen_common::pcg::seeded(base as u64);
     }
     #[op]
     pub fn hash(var: &Value) -> i64 {

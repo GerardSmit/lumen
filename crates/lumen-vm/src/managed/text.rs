@@ -1,25 +1,110 @@
 //! Immutable, bounded strings. Constructors take ordinary UTF-8 for text
 //! adapters, or opaque bytes for byte strings. The VM owns the spelling.
+//!
+//! A text may hold lone surrogates in the UTF-16 spelling: they travel as the
+//! private-use scalars of [`lumen_common::smuggle`], so slicing through a
+//! surrogate pair and joining the halves again is lossless.
 use super::*;
 use crate::string::{index, StrCore};
+use alloc::{borrow::Cow, vec::Vec};
 use lumen_common::smuggle::{self, Spelling};
-
-const MAX_STRING_BYTES: usize = 512;
 
 #[derive(Clone)]
 pub(super) struct Text {
-    mode: u32,
-    buffer: StrCore,
+    pub(super) mode: u32,
+    pub(super) buffer: StrCore,
+    /// A symbol: equal to the text of its characters, but its own kind of value.
+    pub(super) symbol: bool,
+}
+
+/// A smuggled high surrogate ends `a`.
+fn ends_high(a: &[u8]) -> bool {
+    a.len() >= 4 && a[a.len() - 4] == 0xF4 && a[a.len() - 3] == 0x8F && (0xA0..0xB0).contains(&a[a.len() - 2])
+}
+
+/// A smuggled low surrogate starts `b`.
+fn starts_low(b: &[u8]) -> bool {
+    b.len() >= 4 && b[0] == 0xF4 && b[1] == 0x8F && (0xB0..0xC0).contains(&b[2])
+}
+
+/// Whether joining `a` and `b` puts the halves of a surrogate pair side by side.
+pub(super) fn seam(mode: u32, a: &[u8], b: &[u8]) -> bool {
+    mode == UTF16 && ends_high(a) && starts_low(b)
+}
+
+
+/// Whether a smuggled low surrogate starts `buffer` and a smuggled high one ends it, read from a
+/// concatenation node's layer bits when it is one so a rope is never flattened for it.
+pub(super) fn edges(buffer: &StrCore) -> (bool, bool) {
+    if buffer.is_cons() {
+        let bits = buffer.cons_layer_bits();
+        return (bits & 1 != 0, bits & 2 != 0);
+    }
+    let bytes = buffer.as_bytes();
+    (starts_low(bytes), ends_high(bytes))
+}
+/// The buffer for valid `bytes` in this spelling, with a pair split by an earlier slice rejoined.
+pub(super) fn buffer_of(mode: u32, bytes: &[u8]) -> Option<StrCore> {
+    if mode == UTF16 && bytes.contains(&0xF4) {
+        if let Some(fixed) = core::str::from_utf8(bytes).ok().and_then(smuggle::canonicalize_utf16) {
+            return StrCore::try_from_bytes(fixed.as_bytes());
+        }
+    }
+    StrCore::try_from_bytes(bytes)
+}
+
+fn join_buffer(mode: u32, a: &[u8], b: &[u8]) -> Option<StrCore> {
+    if !seam(mode, a, b) { return StrCore::try_concat(a, b); }
+    let mut joined = Vec::new();
+    joined.try_reserve(a.len() + b.len()).ok()?;
+    joined.extend_from_slice(a);
+    joined.extend_from_slice(b);
+    buffer_of(mode, &joined)
+}
+
+/// The scalar for one half of the surrogate pair spelled by `c`.
+fn half(c: char, low: bool) -> char {
+    let mut units = [0u16; 2];
+    c.encode_utf16(&mut units);
+    smuggle::smuggle(units[usize::from(low)])
+}
+
+fn push_char(out: &mut Vec<u8>, c: char) {
+    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
 impl Text {
-    fn units(&self) -> u32 {
-        let n = match self.mode {
-            BYTES => self.buffer.len(),
+    /// A text from valid bytes of this spelling.
+    pub(super) fn new(mode: u32, bytes: &[u8]) -> Option<Text> {
+        Some(Text { mode, buffer: buffer_of(mode, bytes)?, symbol: false })
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] { self.buffer.as_bytes() }
+
+    /// The bytes this text holds of its own: a lazy concatenation only holds its two operands.
+    pub(super) fn cost(&self) -> usize {
+        #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+        if self.buffer.is_cons() { return 64; }
+        self.buffer.len()
+    }
+
+    /// The characters of a text spelled in UTF-8, or None for bytes.
+    pub(super) fn str(&self) -> Option<&str> { (self.mode != BYTES).then(|| self.text()) }
+
+    /// Whether every byte is one unit.
+    pub(super) fn ascii(&self) -> bool {
+        if self.buffer.ascii_hint() { return true; }
+        let ascii = self.buffer.as_bytes().is_ascii();
+        if ascii { self.buffer.mark_ascii(); }
+        ascii
+    }
+
+    pub(super) fn units(&self) -> usize {
+        if self.mode == BYTES || self.ascii() { return self.buffer.len(); }
+        match self.mode {
             UTF16 => index::unit_len::<index::Utf16>(self.text()),
             _ => index::unit_len::<index::CodePoints>(self.text()),
-        };
-        n as u32
+        }
     }
 
     fn text(&self) -> &str {
@@ -29,28 +114,79 @@ impl Text {
         unsafe { core::str::from_utf8_unchecked(self.buffer.as_bytes()) }
     }
 
-    fn at(&self, pos: usize) -> u32 {
+    /// The byte holding unit `unit` (at most the length), and whether the unit is the
+    /// second half of a surrogate pair.
+    pub(super) fn locate(&self, unit: usize) -> (usize, bool) {
+        if self.mode == BYTES || self.ascii() { return (unit, false); }
+        match self.mode {
+            UTF16 => index::locate_scan::<index::Utf16>(self.text(), unit),
+            _ => index::locate_scan::<index::CodePoints>(self.text(), unit),
+        }
+    }
+
+    /// The unit offset of a character boundary.
+    pub(super) fn unit_of_byte(&self, byte: usize) -> usize {
+        if self.mode == BYTES || self.ascii() { return byte; }
+        match self.mode {
+            UTF16 => index::unit_of_byte_scan::<index::Utf16>(self.text(), byte),
+            _ => index::unit_of_byte_scan::<index::CodePoints>(self.text(), byte),
+        }
+    }
+
+    pub(super) fn at(&self, pos: usize) -> u32 {
         match self.mode {
             BYTES => self.buffer.as_bytes()[pos] as u32,
             UTF16 => {
                 let s = self.text();
-                let (byte, mid) = index::locate_scan::<index::Utf16>(s, pos);
+                let (byte, mid) = self.locate(pos);
                 u32::from(index::utf16_unit_at_pos(s, byte, mid))
             }
             _ => {
                 let s = self.text();
-                let (byte, _) = index::locate_scan::<index::CodePoints>(s, pos);
+                let (byte, _) = self.locate(pos);
                 smuggle::decode_at(s, byte).0
             }
         }
     }
+
+    /// The units `from..to`, clamped. A cut through a surrogate pair keeps the half as a
+    /// smuggled lone surrogate.
+    pub(super) fn slice(&self, from: usize, to: usize) -> Cow<'_, [u8]> {
+        let to = to.min(self.units());
+        if from >= to { return Cow::Borrowed(&[]); }
+        let bytes = self.bytes();
+        let (b0, m0) = self.locate(from);
+        let (b1, m1) = self.locate(to);
+        if !m0 && !m1 { return Cow::Borrowed(&bytes[b0..b1]); }
+        let s = self.text();
+        let mut out = Vec::new();
+        let mut start = b0;
+        if m0 {
+            if let Some(c) = s[b0..].chars().next() {
+                push_char(&mut out, half(c, true));
+                start = b0 + c.len_utf8();
+            }
+        }
+        if start < b1 { out.extend_from_slice(&bytes[start..b1]); }
+        if m1 {
+            if let Some(c) = s[b1..].chars().next() { push_char(&mut out, half(c, false)); }
+        }
+        Cow::Owned(out)
+    }
 }
 
 impl Context {
+    /// The longest text, in bytes.
+    pub(super) fn text_budget(&self) -> usize { self.limits.1 }
+
     unsafe fn text(&self, handle: Handle) -> Result<Text, u32> {
         if !self.owns(handle) { return Err(INVALID); }
         match &(*handle).borrow().kind {
-            Kind::Text(t) => Ok(t.clone()),
+            Kind::Text(t) => {
+                #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+                if !t.buffer.try_flatten() { return Err(self.fail(RESOURCE, ALLOCATION)); }
+                Ok(t.clone())
+            }
             _ => Err(self.fail(EXCEPTION, TYPE)),
         }
     }
@@ -71,7 +207,8 @@ pub unsafe extern "C" fn lumen_v1_string_new(
 ) -> u32 {
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if mode > CODE_POINTS || (bytes.is_null() && length != 0) || out.is_null() { return INVALID; }
-    if length as usize > MAX_STRING_BYTES { return ctx.fail(RESOURCE, ALLOCATION); }
+    let budget = ctx.text_budget();
+    if length as usize > budget { return ctx.fail(RESOURCE, ALLOCATION); }
     let input = if length == 0 { &[][..] } else { core::slice::from_raw_parts(bytes, length as usize) };
     ctx.construct(length, 0, out, |_| {
         let fail = || ctx.fail(RESOURCE, ALLOCATION);
@@ -80,10 +217,10 @@ pub unsafe extern "C" fn lumen_v1_string_new(
         } else {
             let input = core::str::from_utf8(input).map_err(|_| ctx.fail(EXCEPTION, ENCODING))?;
             let spelling = if mode == UTF16 { Spelling::Utf16 } else { Spelling::CodePoints };
-            let encoded = spelling.try_text(input, MAX_STRING_BYTES).ok_or_else(fail)?;
+            let encoded = spelling.try_text(input, budget).ok_or_else(fail)?;
             StrCore::try_from_bytes(encoded.as_bytes())
         }.ok_or_else(fail)?;
-        Ok(Kind::Text(Text { mode, buffer }))
+        Ok(Kind::Text(Text { mode, buffer, symbol: false }))
     })
 }
 
@@ -94,7 +231,7 @@ pub unsafe extern "C" fn lumen_v1_string_len(raw: *mut Context, handle: Handle, 
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if out.is_null() { return INVALID; }
     match ctx.text(handle) {
-        Ok(t) => { out.write_unaligned(t.units()); OK }
+        Ok(t) => { out.write_unaligned(t.units() as u32); OK }
         Err(status) => status,
     }
 }
@@ -109,14 +246,14 @@ pub unsafe extern "C" fn lumen_v1_string_unit(
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if out.is_null() || policy > ONE_BASED { return INVALID; }
     let t = match ctx.text(handle) { Ok(t) => t, Err(status) => return status };
-    let Some(pos) = position(policy, index, t.units()) else { return ctx.fail(EXCEPTION, BOUNDS) };
+    let Some(pos) = position(policy, index, t.units() as u32) else { return ctx.fail(EXCEPTION, BOUNDS) };
     out.write_unaligned(t.at(pos as usize));
     OK
 }
 
 /// # Safety
-/// Both handles are live borrows. No split surrogate pair can arise here
-/// because this constructor accepts whole scalars only.
+/// Both handles are live borrows. A smuggled surrogate pair split between
+/// the operands is joined into its character.
 #[no_mangle]
 pub unsafe extern "C" fn lumen_v1_string_concat(
     raw: *mut Context, a: Handle, b: Handle, out: *mut Handle,
@@ -124,11 +261,11 @@ pub unsafe extern "C" fn lumen_v1_string_concat(
     let Some(ctx) = raw.as_ref() else { return INVALID };
     let (a, b) = match ctx.pair(a, b) { Ok(pair) => pair, Err(status) => return status };
     let length = a.buffer.len() + b.buffer.len();
-    if length > MAX_STRING_BYTES { return ctx.fail(RESOURCE, ALLOCATION); }
+    if length > ctx.text_budget() { return ctx.fail(RESOURCE, ALLOCATION); }
     ctx.construct(length as u32, 0, out, |_| {
-        let buffer = StrCore::try_concat(a.buffer.as_bytes(), b.buffer.as_bytes())
+        let buffer = join_buffer(a.mode, a.buffer.as_bytes(), b.buffer.as_bytes())
             .ok_or_else(|| ctx.fail(RESOURCE, ALLOCATION))?;
-        Ok(Kind::Text(Text { mode: a.mode, buffer }))
+        Ok(Kind::Text(Text { mode: a.mode, buffer, symbol: false }))
     })
 }
 
@@ -193,7 +330,7 @@ mod tests {
         unsafe {
             let ctx = lumen_v1_context_new(1, 1);
             let mut out = ptr::null();
-            let bad = [0xff; MAX_STRING_BYTES + 1];
+            let bad = alloc::vec![0xffu8; (*ctx).text_budget() + 1];
             assert_eq!(lumen_v1_string_new(ctx, UTF16, bad.as_ptr(), 1, &mut out), EXCEPTION);
             assert_eq!(lumen_v1_take_error(ctx), ENCODING);
             assert_eq!(lumen_v1_string_new(ctx, BYTES, bad.as_ptr(), bad.len() as u32, &mut out), RESOURCE);
@@ -204,5 +341,24 @@ mod tests {
             lumen_v1_release(ctx, out);
             assert_eq!(lumen_v1_context_close(ctx), OK);
         }
+    }
+}
+
+#[cfg(test)]
+mod surrogate_tests {
+    use super::*;
+
+    #[test]
+    fn slicing_through_a_pair_keeps_both_halves() {
+        let mut text = alloc::string::String::from("a");
+        text.push('\u{1f642}');
+        let t = Text::new(UTF16, text.as_bytes()).unwrap();
+        assert_eq!(t.units(), 3);
+        let high = t.slice(1, 2).into_owned();
+        let low = t.slice(2, 3).into_owned();
+        assert!(ends_high(&high) && starts_low(&low));
+        assert_eq!(t.slice(0, 2).len(), 5);
+        let joined = join_buffer(UTF16, &high, &low).unwrap();
+        assert_eq!(joined.as_bytes(), "\u{1f642}".as_bytes());
     }
 }
