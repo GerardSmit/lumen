@@ -1,0 +1,1089 @@
+//! Expressions.
+
+use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, MISSING, OBJECT, TYPE};
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, Op, Operand, Reg, Results};
+
+use super::function::{literal, Compiler, Kind, Member, Place, Res, Variable};
+use super::scope::{self, assigns, id, Opens, Text, CLASS, HOME, NEW_TARGET, PROTOTYPE, THIS};
+use crate::ast::*;
+use crate::eval::is_anonymous_fn;
+use crate::interpreter::collect_hoist_ops;
+
+/// How many registers an array literal or an argument list fills at a time.
+const RUN: usize = 64;
+
+/// What an assignment writes, with everything it is found by already evaluated.
+pub(super) enum Target {
+    Variable { name: String, var: Option<Variable>, /** The object of a `with` statement that holds it, or nil. */ on: Option<Reg> },
+    Field { on: Reg, name: Const },
+    Element { on: Reg, key: Reg },
+    Private { on: Reg, key: String, method: bool, sure: bool },
+    Parent { this: Reg, home: Reg, name: Result<Const, Reg> },
+}
+
+fn arith(op: &str) -> Option<Arith> {
+    Some(match op {
+        "+" => Arith::Add, "-" => Arith::Sub, "*" => Arith::Mul, "/" => Arith::Div, "%" => Arith::Mod, "**" => Arith::Pow,
+        "&" => Arith::And, "|" => Arith::Or, "^" => Arith::Xor, "<<" => Arith::Shl, ">>" => Arith::Shr, ">>>" => Arith::UShr,
+        _ => return None,
+    })
+}
+
+/// The comparison of an operator, and whether its result is inverted.
+fn comparison(op: &str) -> Option<(Compare, bool)> {
+    Some(match op {
+        "==" => (Compare::Eq, false), "!=" => (Compare::Ne, false), "===" => (Compare::Strict, false), "!==" => (Compare::Strict, true),
+        "<" => (Compare::Lt, false), "<=" => (Compare::Le, false), ">" => (Compare::Gt, false), ">=" => (Compare::Ge, false),
+        _ => return None,
+    })
+}
+
+fn bare(e: &Expr) -> &Expr { if let Expr::Paren(e) = e { bare(e) } else { e } }
+
+/// The parts of a template, which are all converted to text.
+fn template<'a>(e: &'a Expr, parts: &mut Vec<&'a Expr>) -> bool {
+    match e {
+        Expr::Binary { op: "+", left, right } => template(left, parts) && template(right, parts),
+        Expr::Str(_) => { parts.push(e); true }
+        Expr::ToStr(e) => { parts.push(e); true }
+        _ => false,
+    }
+}
+
+/// Whether the last operation of the expression is the only one that writes its result.
+fn writes_once(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(e) => writes_once(e),
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::BigInt(_) | Expr::Func(_) | Expr::New { .. } => true,
+        Expr::Binary { op, .. } => arith(op).is_some(),
+        Expr::Call { callee, optional: false, args, .. } => {
+            !matches!(bare(callee), Expr::Super | Expr::OptionalChain(_)) && !matches!(bare(callee), Expr::Ident(n) if n == "eval" || n == "Function")
+                && !args.iter().any(|a| matches!(a, ArrayElem::Spread(_)))
+        }
+        Expr::Member { obj, optional: false, prop } => !prop.starts_with('#') && !matches!(**obj, Expr::Super),
+        Expr::Index { obj, optional: false, .. } => !matches!(**obj, Expr::Super),
+        _ => false,
+    }
+}
+
+impl Compiler<'_> {
+    pub fn constant(&mut self, dst: Reg, value: impl Into<Const>) { self.emit(Op::Const { dst, value: value.into() }); }
+
+    /// The register of a variable that the expression names, when reading it needs nothing else.
+    fn register_of<'e>(&mut self, e: &'e Expr) -> Res<Option<(&'e str, Reg)>> {
+        let name = match bare(e) { Expr::Ident(n) => n.as_str(), Expr::This => THIS, _ => return Ok(None) };
+        let (withs, var) = self.resolve(name)?;
+        Ok(match var {
+            Some(Variable { place: Place::Reg(r), checked, .. }) if withs.is_empty() => {
+                if checked { self.check_set(r); }
+                Some((name, r))
+            }
+            _ => None,
+        })
+    }
+
+    /// The value of `e` in some register, which keeps it while `later` is evaluated.
+    pub fn operand(&mut self, e: &Expr, later: &[&Expr]) -> Res<Reg> {
+        if let Some((name, r)) = self.register_of(e)? {
+            if !later.iter().any(|l| assigns(l, name)) { return Ok(r); }
+        }
+        let dst = self.reg();
+        self.expr(e, dst)?;
+        Ok(dst)
+    }
+
+    /// Evaluate `e`, which names an anonymous function after what it is assigned to.
+    pub fn named(&mut self, e: &Expr, name: Option<&str>, dst: Reg) -> Res {
+        match (e, name) {
+            (Expr::Func(f), Some(_)) if is_anonymous_fn(e) => self.function(f, Member { name, ..Member::default() }, dst).map(|_| ()),
+            (Expr::Class(c), Some(_)) if is_anonymous_fn(e) => self.class(c, name, dst),
+            _ => self.expr(e, dst),
+        }
+    }
+
+    /// Evaluate `e` for what it does.
+    pub fn effect(&mut self, e: &Expr) -> Res {
+        self.temporary(|c| match e {
+            Expr::Paren(e) => c.effect(e),
+            Expr::Assign { op, target, value } => c.assignment(op, target, value, None),
+            Expr::Update { op, arg, .. } => c.update(op, true, arg, None),
+            Expr::Call { callee, args, optional, pos } => c.call(callee, args, *optional, *pos, None),
+            Expr::Unary { op: "void", arg } => c.effect(arg),
+            Expr::Seq(list) => list.iter().try_for_each(|e| c.effect(e)),
+            Expr::Cond { test, cons, alt } => {
+                let (other, end) = (c.b().label(), c.b().label());
+                c.jump_if(test, false, other)?;
+                c.effect(cons)?;
+                c.b().jump(end);
+                c.b().bind(other);
+                c.effect(alt)?;
+                c.b().bind(end);
+                Ok(())
+            }
+            Expr::Logical { op: op @ ("&&" | "||"), left, right } => {
+                let end = c.b().label();
+                c.jump_if(left, *op == "||", end)?;
+                c.effect(right)?;
+                c.b().bind(end);
+                Ok(())
+            }
+            Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Undefined | Expr::Null => Ok(()),
+            e => {
+                let dst = c.reg();
+                c.expr(e, dst)
+            }
+        })
+    }
+
+    /// Evaluate `e` into `dst`, which `e` must not read.
+    pub fn expr(&mut self, e: &Expr, dst: Reg) -> Res { self.temporary(|c| c.value(e, dst)) }
+
+    fn value(&mut self, e: &Expr, dst: Reg) -> Res {
+        if let Some(value) = literal(e) {
+            self.constant(dst, value);
+            return Ok(());
+        }
+        match e {
+            Expr::Paren(e) => self.expr(e, dst)?,
+            Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined => {}
+            Expr::BigInt(n) => {
+                let (negative, words) = n.words();
+                self.constant(dst, Const::Big { negative, magnitude: words.iter().flat_map(|w| w.to_le_bytes()).collect() });
+            }
+            Expr::ToStr(e) => {
+                let src = self.operand(e, &[])?;
+                self.emit(Op::Format { dst, src, quoted: false, spec: None });
+            }
+            Expr::Ident(name) => {
+                let target = self.variable(name)?;
+                self.get(&target, dst, false)?;
+            }
+            Expr::This => {
+                let var = self.internal(THIS)?;
+                self.load(&var, dst)?;
+            }
+            Expr::NewTarget => {
+                let var = self.internal(NEW_TARGET)?;
+                self.load(&var, dst)?;
+            }
+            Expr::Super => return Err("`super` on its own".into()),
+            Expr::Regex { body, flags } => {
+                let at = self.b().regs(2);
+                self.constant(at, &**body);
+                self.constant(at + 1, &**flags);
+                self.emit(Op::library(dst, I::RegexCompile, [at, at + 1]));
+            }
+            Expr::Array(items) => {
+                let list = self.reg();
+                self.list(items, list)?;
+                self.b().copy(dst, list);
+            }
+            Expr::Object(props) => self.object(props, dst)?,
+            Expr::Func(f) => { self.function(f, Member::default(), dst)?; }
+            Expr::Class(c) => self.class(c, None, dst)?,
+            Expr::Yield { delegate, arg } => {
+                // Delegation replaces the value by its iterator.
+                let src = self.reg();
+                match arg { Some(e) => self.expr(e, src)?, None => self.constant(src, Const::Nil) }
+                self.emit(if *delegate {
+                    Op::Delegate { dst, src }
+                } else {
+                    Op::Yield { values: Args::one(src), results: Results::one(dst) }
+                });
+            }
+            Expr::Await(e) => {
+                let src = self.operand(e, &[])?;
+                self.emit(Op::Await { dst, src });
+            }
+            Expr::Unary { op, arg } => self.unary(op, arg, dst)?,
+            Expr::Update { op, prefix, arg } => self.update(op, *prefix, arg, Some(dst))?,
+            Expr::Binary { op, left, right } => self.binary(op, left, right, dst)?,
+            Expr::Logical { op, left, right } => {
+                let end = self.b().label();
+                self.expr(left, dst)?;
+                match *op {
+                    "&&" => self.b().branch(dst, false, end),
+                    "||" => self.b().branch(dst, true, end),
+                    _ => self.emit(Op::BranchNil { test: dst, when: false, empty: true, to: end }),
+                }
+                self.expr(right, dst)?;
+                self.b().bind(end);
+            }
+            Expr::Cond { test, cons, alt } => {
+                let (other, end) = (self.b().label(), self.b().label());
+                self.jump_if(test, false, other)?;
+                self.expr(cons, dst)?;
+                self.b().jump(end);
+                self.b().bind(other);
+                self.expr(alt, dst)?;
+                self.b().bind(end);
+            }
+            Expr::Assign { op, target, value } => self.assignment(op, target, value, Some(dst))?,
+            Expr::Call { callee, args, optional, pos } => self.call(callee, args, *optional, *pos, Some(dst))?,
+            Expr::New { callee, args, pos } => self.new(callee, args, *pos, dst)?,
+            Expr::Member { .. } | Expr::Index { .. } => {
+                let target = self.target(e, &[])?;
+                self.get(&target, dst, false)?;
+            }
+            Expr::Seq(list) => {
+                let Some((last, first)) = list.split_last() else { return Ok(()) };
+                first.iter().try_for_each(|e| self.effect(e))?;
+                self.expr(last, dst)?;
+            }
+            Expr::OptionalChain(inner) => {
+                let (none, end) = (self.b().label(), self.b().label());
+                self.f().chains.push(none);
+                self.expr(inner, dst)?;
+                self.f().chains.pop();
+                self.b().jump(end);
+                self.b().bind(none);
+                self.constant(dst, Const::Nil);
+                self.b().bind(end);
+            }
+            Expr::PrivateIn { name, obj } => {
+                let (key, _) = self.private(name)?;
+                let on = self.operand(obj, &[])?;
+                let item = self.reg();
+                self.constant(item, key);
+                self.emit(Op::Contains { dst, item, on });
+            }
+            Expr::TaggedTemplate { tag, quasis, subs, .. } => self.tagged(tag, quasis, subs, dst)?,
+            Expr::ImportCall { spec, .. } => {
+                let text = scope::constant_text(spec).ok_or("`import()` of a name that is computed at run time")?;
+                let module = self.program.find(self.module, &text).ok_or_else(|| format!("cannot find the module {text}"))?;
+                let value = self.reg();
+                self.load(&Variable::fixed(Place::Namespace(module)), value)?;
+                self.emit(Op::library(dst, I::PromiseResolve, [value]));
+            }
+            Expr::ImportMeta => {
+                let (object, value) = (self.reg(), self.reg());
+                let path = self.program.modules[self.module].path.clone();
+                self.emit(Op::New { dst: object, kind: OBJECT, items: vec![] });
+                for (name, text) in [("url", format!("file:///{}", path.trim_start_matches('/'))), ("filename", path.clone())] {
+                    self.constant(value, text);
+                    self.b().set_field(object, name, value);
+                }
+                self.b().copy(dst, object);
+            }
+        }
+        Ok(())
+    }
+
+    // Operators.
+
+    fn unary(&mut self, op: &str, arg: &Expr, dst: Reg) -> Res {
+        match op {
+            "typeof" => {
+                let src = self.reg();
+                match bare(arg) {
+                    Expr::Ident(name) => {
+                        let target = self.variable(name)?;
+                        self.get(&target, src, true)?;
+                    }
+                    arg => self.expr(arg, src)?,
+                }
+                let (end, name) = (self.b().label(), self.reg());
+                self.emit(Op::library(name, I::TypeName, [src]));
+                self.emit(Op::BranchNil { test: src, when: false, empty: true, to: end });
+                self.constant(name, "object");
+                self.emit(Op::BranchNil { test: src, when: false, empty: false, to: end });
+                self.constant(name, "undefined");
+                self.b().bind(end);
+                self.b().copy(dst, name);
+            }
+            "void" => {
+                self.effect(arg)?;
+                self.constant(dst, Const::Nil);
+            }
+            "delete" => self.delete(arg, dst)?,
+            _ => {
+                let src = self.operand(arg, &[])?;
+                self.emit(match op {
+                    "!" => Op::Truth { dst, src, negate: true },
+                    "-" => Op::Negate { dst, src },
+                    "~" => Op::Invert { dst, src },
+                    // Subtracting zero leaves every number as it is, and converts the rest.
+                    "+" => Op::Binary { dst, op: Arith::Sub, lhs: src, rhs: Const::Num(0.0).into(), in_place: false },
+                    other => return Err(format!("unknown operator {other}")),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, arg: &Expr, dst: Reg) -> Res {
+        let result = self.reg();
+        self.constant(result, Const::Bool(true));
+        match bare(arg) {
+            Expr::OptionalChain(inner) => {
+                let end = self.b().label();
+                self.f().chains.push(end);
+                self.delete(inner, result)?;
+                self.f().chains.pop();
+                self.b().bind(end);
+            }
+            e @ (Expr::Member { .. } | Expr::Index { .. }) => {
+                let key = self.reg();
+                let (on, key) = match self.target(e, &[])? {
+                    Target::Field { on, name } => { self.constant(key, name); (on, key) }
+                    Target::Element { on, key } => (on, key),
+                    _ => { self.emit(Op::Fail { code: MISSING }); return Ok(()); }
+                };
+                let existed = self.reg();
+                self.emit(Op::Delete { on, key, existed });
+            }
+            Expr::Ident(name) => {
+                let Target::Variable { on, var, .. } = self.variable(name)? else { return Ok(()) };
+                self.constant(result, Const::Bool(var.is_none()));
+                if let Some(on) = on {
+                    let (end, key) = (self.b().label(), self.reg());
+                    self.b().branch_nil(on, true, end);
+                    self.constant(key, name.as_str());
+                    self.emit(Op::Delete { on, key, existed: result });
+                    self.b().bind(end);
+                }
+            }
+            e => self.effect(e)?,
+        }
+        self.b().copy(dst, result);
+        Ok(())
+    }
+
+    fn binary(&mut self, op: &str, left: &Expr, right: &Expr, dst: Reg) -> Res {
+        if op == "+" {
+            let mut parts = Vec::new();
+            if template(left, &mut parts) && template(right, &mut parts) { return self.concat(&parts, dst); }
+        }
+        let lhs = self.operand(left, &[right])?;
+        if let Some(op) = arith(op) {
+            let rhs = self.amount(right)?;
+            self.emit(Op::Binary { dst, op, lhs, rhs, in_place: false });
+            return Ok(());
+        }
+        let rhs = self.operand(right, &[])?;
+        match op {
+            "in" => self.emit(Op::library(dst, I::HasAttribute, [rhs, lhs])),
+            "instanceof" => self.emit(Op::InstanceOf { dst, src: lhs, class: rhs }),
+            _ => {
+                let (op, negate) = comparison(op).ok_or_else(|| format!("unknown operator {op}"))?;
+                self.emit(Op::Compare { dst, op, lhs, rhs });
+                if negate { self.emit(Op::Truth { dst, src: dst, negate: true }); }
+            }
+        }
+        Ok(())
+    }
+
+    /// The right operand of arithmetic.
+    fn amount(&mut self, e: &Expr) -> Res<Operand> {
+        match literal(e) {
+            Some(n @ Const::Num(_)) => Ok(Operand::Const(n)),
+            _ => Ok(Operand::Reg(self.operand(e, &[])?)),
+        }
+    }
+
+    fn concat(&mut self, parts: &[&Expr], dst: Reg) -> Res {
+        let mut regs = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            if matches!(part, Expr::Str(s) if s.is_empty()) { continue; }
+            let r = self.operand(part, &parts[i + 1..])?;
+            // A part is converted before the next one runs.
+            regs.push(if matches!(part, Expr::Str(_)) { r } else {
+                let text = self.reg();
+                self.emit(Op::Format { dst: text, src: r, quoted: false, spec: None });
+                text
+            });
+        }
+        match regs[..] {
+            [] => self.constant(dst, ""),
+            [one] => self.b().copy(dst, one),
+            _ => self.emit(Op::Concat { dst, parts: regs }),
+        }
+        Ok(())
+    }
+
+    /// Continue at `to` when the truth of `e` is `when`.
+    pub fn jump_if(&mut self, e: &Expr, when: bool, to: usize) -> Res { self.temporary(|c| c.test(e, when, to)) }
+
+    fn test(&mut self, e: &Expr, when: bool, to: usize) -> Res {
+        match e {
+            Expr::Paren(e) => return self.test(e, when, to),
+            Expr::Bool(b) => { if *b == when { self.b().jump(to); } return Ok(()); }
+            Expr::Unary { op: "!", arg } => return self.test(arg, !when, to),
+            Expr::Logical { op: op @ ("&&" | "||"), left, right } => {
+                // The left side decides alone when it has the value that ends the operator.
+                if (*op == "||") == when {
+                    self.jump_if(left, when, to)?;
+                    return self.jump_if(right, when, to);
+                }
+                let end = self.b().label();
+                self.jump_if(left, !when, end)?;
+                self.jump_if(right, when, to)?;
+                self.b().bind(end);
+                return Ok(());
+            }
+            Expr::Binary { op, left, right } => if let Some((compare, negate)) = comparison(op) {
+                let when = when != negate;
+                let equal = matches!(compare, Compare::Eq | Compare::Ne | Compare::Strict);
+                let (when_nil, loose) = (when != (compare == Compare::Ne), compare != Compare::Strict);
+                for (value, other) in [(left, right), (right, left)] {
+                    let nil = matches!(literal(other), Some(Const::Nil)) || loose && matches!(literal(other), Some(Const::Null));
+                    if equal && nil {
+                        let test = self.operand(value, &[])?;
+                        self.emit(Op::BranchNil { test, when: when_nil, empty: loose, to });
+                        return Ok(());
+                    }
+                }
+                let lhs = self.operand(left, &[right])?;
+                let rhs = self.operand(right, &[])?;
+                self.emit(Op::BranchCompare { op: compare, lhs, rhs, when, to });
+                return Ok(());
+            },
+            _ => {}
+        }
+        let test = self.operand(e, &[])?;
+        self.b().branch(test, when, to);
+        Ok(())
+    }
+
+    /// `x + by` of a number, or of the number another value converts to.
+    fn step(&mut self, dst: Reg, src: Reg, by: f64) {
+        self.emit(Op::Binary { dst, op: Arith::Sub, lhs: src, rhs: Const::Num(-by).into(), in_place: false });
+    }
+
+    /// `++` and `--`. The result is only needed with `dst`.
+    fn update(&mut self, op: &str, prefix: bool, arg: &Expr, dst: Option<Reg>) -> Res {
+        let by = if op == "--" { -1.0 } else { 1.0 };
+        let arg = bare(arg);
+        if let (Expr::Ident(name), false) = (arg, self.program.big) {
+            let (withs, var) = self.resolve(name)?;
+            if let Some(Variable { place: Place::Reg(r), kind: Kind::Variable, checked: false, .. }) = var {
+                if withs.is_empty() {
+                    if let (Some(dst), false) = (dst, prefix) {
+                        // The old value, as a number.
+                        let old = self.reg();
+                        self.step(old, r, 0.0);
+                        self.step(r, old, by);
+                        self.b().copy(dst, old);
+                    } else {
+                        self.step(r, r, by);
+                        if let Some(dst) = dst { self.b().copy(dst, r); }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let target = self.target(arg, &[])?;
+        let (old, new) = (self.reg(), self.reg());
+        self.get(&target, old, false)?;
+        if self.program.big {
+            let (number, end) = (self.b().label(), self.b().label());
+            let (kind, big) = (self.reg(), self.reg());
+            self.emit(Op::library(kind, I::TypeName, [old]));
+            self.constant(big, "bigint");
+            self.emit(Op::BranchCompare { op: Compare::Strict, lhs: kind, rhs: big, when: false, to: number });
+            self.constant(big, Const::Big { negative: by < 0.0, magnitude: vec![1] });
+            self.b().binary(new, Arith::Add, old, big);
+            self.b().jump(end);
+            self.b().bind(number);
+            self.step(old, old, 0.0);
+            self.step(new, old, by);
+            self.b().bind(end);
+        } else {
+            self.step(old, old, 0.0);
+            self.step(new, old, by);
+        }
+        self.put(&target, new)?;
+        if let Some(dst) = dst { self.b().copy(dst, if prefix { new } else { old }); }
+        Ok(())
+    }
+
+    // Assignment.
+
+    /// The variable a name means.
+    pub fn variable(&mut self, name: &str) -> Res<Target> {
+        let (withs, var) = self.resolve(name)?;
+        let mut on = None;
+        if !withs.is_empty() {
+            // The object that has the name is known before the rest of the expression runs.
+            let (holder, end) = (self.reg(), self.b().label());
+            for with in &withs {
+                self.load(with, holder)?;
+                self.temporary(|c| {
+                    let (key, has) = (c.reg(), c.reg());
+                    c.constant(key, name);
+                    c.emit(Op::library(has, I::HasAttribute, [holder, key]));
+                    c.b().branch(has, true, end);
+                    Ok(())
+                })?;
+            }
+            self.constant(holder, Const::Nil);
+            self.b().bind(end);
+            on = Some(holder);
+        }
+        Ok(Target::Variable { name: name.into(), var, on })
+    }
+
+    /// Evaluate what `e` is found by, which `later` must not change.
+    pub fn target(&mut self, e: &Expr, later: &[&Expr]) -> Res<Target> {
+        Ok(match bare(e) {
+            Expr::Ident(name) => self.variable(name)?,
+            Expr::Member { obj, prop, .. } if matches!(**obj, Expr::Super) => {
+                let (this, home) = self.parent()?;
+                Target::Parent { this, home, name: Ok(prop.as_str().into()) }
+            }
+            Expr::Index { obj, index, .. } if matches!(**obj, Expr::Super) => {
+                let (this, home) = self.parent()?;
+                let key = self.reg();
+                self.expr(index, key)?;
+                Target::Parent { this, home, name: Err(key) }
+            }
+            Expr::Member { obj, prop, optional } => {
+                let on = self.object_of(obj, *optional, later)?;
+                if prop.starts_with('#') {
+                    let (key, method) = self.private(prop)?;
+                    return Ok(Target::Private { on, key, method, sure: matches!(bare(obj), Expr::This) });
+                }
+                Target::Field { on, name: prop.as_str().into() }
+            }
+            Expr::Index { obj, index, optional } => {
+                let mut after = vec![&**index];
+                after.extend(later);
+                let on = self.object_of(obj, *optional, &after)?;
+                match literal(index) {
+                    // Text that spells a number can mean an element.
+                    Some(Const::Text(name)) if name.first().is_some_and(|c| !c.is_ascii_digit()) => Target::Field { on, name: Const::Text(name) },
+                    _ => Target::Element { on, key: self.operand(index, later)? },
+                }
+            }
+            _ => return Err("an assignment to something that is not a variable or property".into()),
+        })
+    }
+
+    /// The value a property is taken from, which ends an optional chain when it is missing.
+    fn object_of(&mut self, obj: &Expr, optional: bool, later: &[&Expr]) -> Res<Reg> {
+        let on = self.operand(obj, later)?;
+        if optional { self.link(on)?; }
+        Ok(on)
+    }
+    fn link(&mut self, value: Reg) -> Res {
+        let to = *self.f().chains.last().ok_or("an optional link outside a chain")?;
+        self.emit(Op::BranchNil { test: value, when: true, empty: true, to });
+        Ok(())
+    }
+
+    /// The receiver and the object whose parent `super` means.
+    fn parent(&mut self) -> Res<(Reg, Reg)> {
+        let (this, home) = (self.reg(), self.reg());
+        let var = self.internal(THIS)?;
+        self.load(&var, this)?;
+        let name = self.frames.last().and_then(|f| f.home).unwrap_or(HOME);
+        let var = self.internal(name)?;
+        self.load(&var, home)?;
+        Ok((this, home))
+    }
+
+    /// Read what `target` names. An unknown name is nil when it is only `inspected`.
+    pub fn get(&mut self, target: &Target, dst: Reg, inspected: bool) -> Res {
+        match target {
+            Target::Variable { name, var, on } => {
+                let end = self.b().label();
+                let dst_ = if on.is_some() { self.reg() } else { dst };
+                if let Some(on) = *on {
+                    let other = self.b().label();
+                    self.b().branch_nil(on, true, other);
+                    self.b().get_field(dst_, on, name.as_str());
+                    self.b().jump(end);
+                    self.b().bind(other);
+                }
+                match (var, name.as_str()) {
+                    (Some(var), _) => self.load(var, dst_)?,
+                    (None, "undefined") => self.constant(dst_, Const::Nil),
+                    (None, "NaN") => self.constant(dst_, Const::Num(f64::NAN)),
+                    (None, "Infinity") => self.constant(dst_, Const::Num(f64::INFINITY)),
+                    (None, name) => self.emit(Op::GetGlobal { dst: dst_, name: name.into(), optional: inspected }),
+                }
+                self.b().bind(end);
+                self.b().copy(dst, dst_);
+            }
+            Target::Field { on, name } => self.emit(Op::GetField { dst, on: *on, name: name.clone(), called: false }),
+            Target::Element { on, key } => self.emit(Op::GetIndex { dst, on: *on, key: *key }),
+            Target::Private { on, key, sure, .. } => {
+                let (on, value, end) = (*on, self.reg(), self.b().label());
+                self.emit(Op::GetField { dst: value, on, name: key.into(), called: false });
+                if !sure {
+                    // A missing value can mean that the object is not of this class.
+                    self.b().branch_nil(value, false, end);
+                    self.owns(on, key);
+                    self.b().bind(end);
+                }
+                self.b().copy(dst, value);
+            }
+            Target::Parent { this, home, name: Ok(name) } => {
+                self.emit(Op::GetParent { dst, receiver: *this, after: *home, name: name.clone() });
+            }
+            Target::Parent { home, name: Err(key), .. } => {
+                let parent = self.reg();
+                self.emit(Op::GetPrototype { dst: parent, src: *home });
+                self.emit(Op::GetIndex { dst, on: parent, key: *key });
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail unless the object has the private name `key`.
+    fn owns(&mut self, on: Reg, key: &str) {
+        let b = self.b();
+        let mark = b.mark();
+        let (item, test, end) = (b.reg(), b.reg(), b.label());
+        b.constant(item, key);
+        b.emit(Op::Contains { dst: test, item, on });
+        b.branch(test, true, end);
+        b.fail(TYPE);
+        b.bind(end);
+        b.release(mark);
+    }
+
+    pub fn put(&mut self, target: &Target, src: Reg) -> Res {
+        match target {
+            Target::Variable { name, var, on } => {
+                let end = self.b().label();
+                if let Some(on) = *on {
+                    let other = self.b().label();
+                    self.b().branch_nil(on, true, other);
+                    self.b().set_field(on, name.as_str(), src);
+                    self.b().jump(end);
+                    self.b().bind(other);
+                }
+                match var {
+                    Some(var) => self.assign(var, src)?,
+                    None => {
+                        if self.f().strict {
+                            self.temporary(|c| { let old = c.reg(); c.b().get_global(old, name.as_str()); Ok(()) })?;
+                        }
+                        self.b().set_global(name.as_str(), src);
+                    }
+                }
+                self.b().bind(end);
+            }
+            Target::Field { on, name } => self.emit(Op::SetField { on: *on, name: name.clone(), src }),
+            Target::Element { on, key } => self.emit(Op::SetIndex { on: *on, key: *key, src }),
+            Target::Private { method: true, .. } => self.emit(Op::Fail { code: TYPE }),
+            Target::Private { on, key, sure, .. } => {
+                if !sure { self.owns(*on, key); }
+                self.emit(Op::SetField { on: *on, name: key.into(), src });
+            }
+            Target::Parent { this, name: Ok(name), .. } => self.emit(Op::SetField { on: *this, name: name.clone(), src }),
+            Target::Parent { this, name: Err(key), .. } => self.emit(Op::SetIndex { on: *this, key: *key, src }),
+        }
+        Ok(())
+    }
+
+    fn assignment(&mut self, op: &str, target: &Expr, value: &Expr, dst: Option<Reg>) -> Res {
+        let target = bare(target);
+        if matches!(target, Expr::Array(_) | Expr::Object(_)) {
+            let pattern = crate::parser::destructuring_target(target).ok_or("an invalid destructuring target")?;
+            if dst.is_none() && self.exchange(&pattern, value)? { return Ok(()); }
+            let src = self.operand(value, &[])?;
+            self.bind_pattern(&pattern, src, None)?;
+            if let Some(dst) = dst { self.b().copy(dst, src); }
+            return Ok(());
+        }
+        let name = match target { Expr::Ident(n) => Some(n.as_str()), _ => None };
+        // A variable in a register takes the result directly.
+        let local = match name {
+            Some(n) => match self.resolve(n)? {
+                (w, Some(Variable { place: Place::Reg(r), kind: Kind::Variable, checked: false, .. })) if w.is_empty() => Some(r),
+                _ => None,
+            },
+            None => None,
+        };
+        let logical = matches!(op, "&&=" | "||=" | "??=");
+        if let (Some(r), false) = (local, logical) {
+            match op.strip_suffix('=').filter(|o| !o.is_empty()) {
+                None if writes_once(value) => self.named(value, name, r)?,
+                None => {
+                    let src = self.reg();
+                    self.named(value, name, src)?;
+                    self.b().copy(r, src);
+                }
+                Some(o) => {
+                    let o = arith(o).ok_or_else(|| format!("unknown operator {op}"))?;
+                    let lhs = if assigns(value, name.unwrap_or("")) { let old = self.reg(); self.b().copy(old, r); old } else { r };
+                    let rhs = self.amount(value)?;
+                    self.emit(Op::Binary { dst: r, op: o, lhs, rhs, in_place: false });
+                }
+            }
+            if let Some(dst) = dst { self.b().copy(dst, r); }
+            return Ok(());
+        }
+        let at = self.target(target, &[value])?;
+        if logical {
+            let (end, old) = (self.b().label(), self.reg());
+            self.get(&at, old, false)?;
+            match op {
+                "&&=" => self.b().branch(old, false, end),
+                "||=" => self.b().branch(old, true, end),
+                _ => self.emit(Op::BranchNil { test: old, when: false, empty: true, to: end }),
+            }
+            self.named(value, name, old)?;
+            self.put(&at, old)?;
+            self.b().bind(end);
+            if let Some(dst) = dst { self.b().copy(dst, old); }
+            return Ok(());
+        }
+        let src = match op.strip_suffix('=').filter(|o| !o.is_empty()) {
+            None if is_anonymous_fn(value) => {
+                let src = self.reg();
+                self.named(value, name, src)?;
+                src
+            }
+            None => self.operand(value, &[])?,
+            Some(o) => {
+                let o = arith(o).ok_or_else(|| format!("unknown operator {op}"))?;
+                let src = self.reg();
+                self.get(&at, src, false)?;
+                let rhs = self.amount(value)?;
+                self.emit(Op::Binary { dst: src, op: o, lhs: src, rhs, in_place: false });
+                src
+            }
+        };
+        self.put(&at, src)?;
+        if let Some(dst) = dst { self.b().copy(dst, src); }
+        Ok(())
+    }
+
+    /// `[a, b] = [b, a]` needs no array.
+    fn exchange(&mut self, pattern: &Pattern, value: &Expr) -> Res<bool> {
+        let (Pattern::Array(to), Expr::Array(from)) = (pattern, bare(value)) else { return Ok(false) };
+        let plain = to.len() == from.len()
+            && to.iter().all(|t| matches!(t, ArrayPatElem::Elem { default: None, .. }))
+            && from.iter().all(|f| matches!(f, ArrayElem::Item(_)));
+        if !plain { return Ok(false); }
+        let mut values = Vec::new();
+        for f in from {
+            if let ArrayElem::Item(e) = f {
+                let r = self.reg();
+                self.expr(e, r)?;
+                values.push(r);
+            }
+        }
+        for (t, r) in to.iter().zip(values) {
+            if let ArrayPatElem::Elem { pattern, .. } = t { self.bind_pattern(pattern, r, None)?; }
+        }
+        Ok(true)
+    }
+
+    // Literals.
+
+    /// A list of the items in a new register.
+    pub fn list(&mut self, items: &[ArrayElem], dst: Reg) -> Res {
+        let mut made = false;
+        let mut rest = items;
+        while !rest.is_empty() || !made {
+            if let Some((ArrayElem::Spread(e), after)) = rest.split_first() {
+                if !made { self.emit(Op::New { dst, kind: LIST, items: vec![] }); }
+                self.temporary(|c| {
+                    let from = c.operand(e, &[])?;
+                    c.emit(Op::Extend { to: dst, from });
+                    Ok(())
+                })?;
+                (made, rest) = (true, after);
+                continue;
+            }
+            let count = rest.iter().take(RUN).take_while(|i| !matches!(i, ArrayElem::Spread(_))).count();
+            let (now, after) = rest.split_at(count);
+            self.temporary(|c| {
+                let regs = c.items(now)?;
+                c.emit(if made { Op::Append { to: dst, items: regs.into() } } else { Op::New { dst, kind: LIST, items: regs } });
+                Ok(())
+            })?;
+            (made, rest) = (true, after);
+        }
+        Ok(())
+    }
+
+    /// The values of items without spreads.
+    fn items(&mut self, items: &[ArrayElem]) -> Res<Vec<Reg>> {
+        let mut regs = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let later: Vec<&Expr> = items[i + 1..].iter().filter_map(|a| match a { ArrayElem::Item(e) => Some(e), _ => None }).collect();
+            regs.push(match item {
+                ArrayElem::Item(e) => self.operand(e, &later)?,
+                _ => {
+                    let hole = self.reg();
+                    self.constant(hole, Const::Hole);
+                    hole
+                }
+            });
+        }
+        Ok(regs)
+    }
+
+    /// The key of a property: its text, or a register with it.
+    pub fn property_key(&mut self, key: &PropKey) -> Res<Result<String, Reg>> {
+        Ok(match key {
+            PropKey::Ident(n) => Ok(n.clone()),
+            PropKey::Str(s) => Ok(s.to_string()),
+            PropKey::Num(n) => Ok(super::number_text(*n)),
+            PropKey::Computed(e) => match literal(e) {
+                Some(Const::Text(t)) => Ok(String::from_utf8_lossy(&t).into_owned()),
+                _ => {
+                    let key = self.reg();
+                    self.expr(e, key)?;
+                    self.emit(Op::library(key, I::ToKey, [key]));
+                    Err(key)
+                }
+            },
+        })
+    }
+
+    pub fn key_register(&mut self, key: Result<String, Reg>) -> Reg {
+        key.unwrap_or_else(|name| {
+            let key = self.reg();
+            self.constant(key, name);
+            key
+        })
+    }
+
+    fn object(&mut self, props: &[PropDef], dst: Reg) -> Res {
+        let on = self.reg();
+        self.emit(Op::New { dst: on, kind: OBJECT, items: vec![] });
+        let home = scope::object_home(props);
+        if let Some(at) = home {
+            self.open(at);
+            self.declare_value(at, HOME, on)?;
+        }
+        for p in props {
+            self.temporary(|c| {
+                match p {
+                    PropDef::KeyValue { key, value } => {
+                        let key = c.property_key(key)?;
+                        let name = key.as_deref().ok();
+                        let src = if is_anonymous_fn(value) { let r = c.reg(); c.named(value, name, r)?; r } else { c.operand(value, &[])? };
+                        c.emit(match key {
+                            Ok(name) => Op::SetField { on, name: name.into(), src },
+                            Err(key) => Op::SetIndex { on, key, src },
+                        });
+                    }
+                    PropDef::Method { key, func } | PropDef::Getter { key, func } | PropDef::Setter { key, func } => {
+                        let key = c.property_key(key)?;
+                        let function = c.reg();
+                        let member = Member { name: key.as_deref().ok(), home: Some(HOME), ..Member::default() };
+                        c.function(func, member, function)?;
+                        if let PropDef::Method { .. } = p {
+                            c.emit(match key {
+                                Ok(name) => Op::SetField { on, name: name.into(), src: function },
+                                Err(key) => Op::SetIndex { on, key, src: function },
+                            });
+                        } else {
+                            let key = c.key_register(key);
+                            c.emit(Op::Accessor { on, key, function, setter: matches!(p, PropDef::Setter { .. }) });
+                        }
+                    }
+                    PropDef::Spread(e) => {
+                        let from = c.operand(e, &[])?;
+                        let unused = c.reg();
+                        c.emit(Op::library(unused, I::ObjectAssign, [on, from]));
+                    }
+                    PropDef::Proto(e) => {
+                        let proto = c.operand(e, &[])?;
+                        c.emit(Op::SetPrototype { on, proto });
+                    }
+                    PropDef::Cover { .. } => return Err("an object literal with an initializer".into()),
+                }
+                Ok(())
+            })?;
+        }
+        if home.is_some() { self.scopes().pop(); }
+        self.b().copy(dst, on);
+        Ok(())
+    }
+
+    /// The list of texts a tagged template passes is made once.
+    fn tagged(&mut self, tag: &Expr, quasis: &[(Option<String>, String)], subs: &[Expr], dst: Reg) -> Res {
+        let (callee, receiver) = self.callee(tag, &subs.iter().collect::<Vec<_>>())?;
+        let (texts, made) = (self.reg(), self.b().label());
+        let name = format!("%template{}", self.serial());
+        self.emit(Op::GetGlobal { dst: texts, name: name.as_str().into(), optional: true });
+        self.b().branch_nil(texts, false, made);
+        self.temporary(|c| {
+            let raw = c.reg();
+            let first = c.b().regs(quasis.len());
+            for (i, (cooked, _)) in quasis.iter().enumerate() {
+                c.constant(first + i, cooked.as_deref().map_or(Const::Nil, Const::text));
+            }
+            c.emit(Op::New { dst: texts, kind: LIST, items: run(first, quasis.len()) });
+            for (i, (_, text)) in quasis.iter().enumerate() { c.constant(first + i, text.as_str()); }
+            c.emit(Op::New { dst: raw, kind: LIST, items: run(first, quasis.len()) });
+            c.b().set_field(texts, "raw", raw);
+            for list in [raw, texts] { c.emit(Op::library(first, I::Freeze, [list])); }
+            c.b().set_global(name.as_str(), texts);
+            Ok(())
+        })?;
+        self.b().bind(made);
+        let mut args = vec![texts];
+        for (i, e) in subs.iter().enumerate() { args.push(self.operand(e, &subs[i + 1..].iter().collect::<Vec<_>>())?); }
+        self.emit(Op::Call { callee, receiver: Some(receiver), args: args.into(), results: Results::one(dst) });
+        Ok(())
+    }
+
+    // Calls.
+
+    /// The function a call runs and its receiver.
+    fn callee(&mut self, e: &Expr, later: &[&Expr]) -> Res<(Reg, Reg)> {
+        match bare(e) {
+            e @ (Expr::Member { .. } | Expr::Index { .. }) => {
+                let callee = self.reg();
+                let target = self.target(e, later)?;
+                let receiver = match &target {
+                    Target::Field { on, name } => {
+                        self.emit(Op::GetField { dst: callee, on: *on, name: name.clone(), called: true });
+                        return Ok((callee, *on));
+                    }
+                    Target::Element { on, .. } | Target::Private { on, .. } => *on,
+                    Target::Parent { this, home, name: Ok(name) } => {
+                        let (this, parent) = (*this, self.reg());
+                        self.emit(Op::GetPrototype { dst: parent, src: *home });
+                        self.emit(Op::GetField { dst: callee, on: parent, name: name.clone(), called: false });
+                        return Ok((callee, this));
+                    }
+                    Target::Parent { this, .. } => *this,
+                    Target::Variable { .. } => return Err("a property without an object".into()),
+                };
+                self.get(&target, callee, false)?;
+                Ok((callee, receiver))
+            }
+            Expr::OptionalChain(inner) => {
+                let (none, end) = (self.b().label(), self.b().label());
+                let at = self.b().regs(2);
+                self.f().chains.push(none);
+                let (callee, receiver) = self.callee(inner, later)?;
+                self.f().chains.pop();
+                self.b().copy(at, callee);
+                self.b().copy(at + 1, receiver);
+                self.b().jump(end);
+                self.b().bind(none);
+                self.emit(Op::Clear { first: at, count: 2 });
+                self.b().bind(end);
+                Ok((at, at + 1))
+            }
+            Expr::Ident(name) if matches!(self.resolve(name)?, (withs, _) if !withs.is_empty()) => {
+                let target = self.variable(name)?;
+                let callee = self.reg();
+                self.get(&target, callee, false)?;
+                let Target::Variable { on: Some(on), .. } = target else { return Err("a name without its object".into()) };
+                Ok((callee, on))
+            }
+            e => {
+                let callee = self.operand(e, later)?;
+                let receiver = self.reg();
+                self.constant(receiver, Const::Nil);
+                Ok((callee, receiver))
+            }
+        }
+    }
+
+    fn call(&mut self, callee: &Expr, args: &Vec<ArrayElem>, optional: bool, pos: u32, dst: Option<Reg>) -> Res {
+        match callee {
+            Expr::Super => return self.call_parent(args, dst),
+            Expr::Ident(n) if matches!(n.as_str(), "eval" | "Function") && self.resolve(n)?.1.is_none() => {
+                if self.text(args, dst)? { return Ok(()); }
+                if n == "eval" {
+                    let value = self.items(args)?;
+                    if let Some(dst) = dst {
+                        match value.first() { Some(&v) => self.b().copy(dst, v), None => self.constant(dst, Const::Nil) }
+                    }
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        let later: Vec<&Expr> = args.iter().filter_map(|a| match a { ArrayElem::Item(e) | ArrayElem::Spread(e) => Some(e), _ => None }).collect();
+        let (callee, receiver) = self.callee(callee, &later)?;
+        if optional { self.link(callee)?; }
+        if args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) {
+            let list = self.reg();
+            self.list(args, list)?;
+            self.position(pos);
+            let dst = dst.unwrap_or(list);
+            self.emit(Op::library(dst, I::ApplyWithReceiver, [callee, receiver, list]));
+            return Ok(());
+        }
+        let args = self.items(args)?;
+        self.position(pos);
+        let results = dst.map_or(Results::NONE, Results::one);
+        self.emit(Op::Call { callee, receiver: Some(receiver), args: args.into(), results });
+        Ok(())
+    }
+
+    fn new(&mut self, callee: &Expr, args: &Vec<ArrayElem>, pos: u32, dst: Reg) -> Res {
+        if matches!(callee, Expr::Ident(n) if n == "Function" && self.resolve(n)?.1.is_none()) && self.text(args, Some(dst))? { return Ok(()); }
+        let later: Vec<&Expr> = args.iter().filter_map(|a| match a { ArrayElem::Item(e) | ArrayElem::Spread(e) => Some(e), _ => None }).collect();
+        let class = self.operand(callee, &later)?;
+        if args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) {
+            let list = self.reg();
+            self.list(args, list)?;
+            self.position(pos);
+            self.emit(Op::library(dst, I::ConstructList, [class, list]));
+            return Ok(());
+        }
+        let args = self.items(args)?;
+        self.position(pos);
+        self.emit(Op::Construct { dst, class, args });
+        Ok(())
+    }
+
+    fn position(&mut self, pos: u32) {
+        if let Some((line, column)) = self.program.position(self.module, pos) { self.b().at(line, column); }
+    }
+
+    /// A program in constant text runs where it is written. False when there is no such text.
+    fn text(&mut self, args: &Vec<ArrayElem>, dst: Option<Reg>) -> Res<bool> {
+        let Some(text) = self.facts.texts.get(&scope::node(args)).cloned() else { return Ok(false) };
+        match text {
+            Text::Malformed(message) => {
+                let (class, value) = (self.reg(), self.reg());
+                self.b().get_global(class, "SyntaxError");
+                self.constant(value, message);
+                self.emit(Op::Construct { dst: value, class, args: vec![value] });
+                self.emit(Op::Throw { value, keeps_frames: false });
+            }
+            Text::Function(f) => {
+                // It sees the globals only.
+                let outer = std::mem::take(&mut self.frames);
+                let made = self.detached(&f);
+                self.frames = outer;
+                let function = made?;
+                let dst = match dst { Some(dst) => dst, None => self.reg() };
+                self.emit(Op::Closure { dst, function, captures: vec![] });
+            }
+            Text::Program { body, strict } => {
+                let value = self.reg();
+                self.constant(value, Const::Nil);
+                let outer = (self.f().completion.replace(value), std::mem::replace(&mut self.f().strict, strict));
+                let at = id(Opens::Block, &*body);
+                self.open(at);
+                let ops = collect_hoist_ops(&body, strict, &[]);
+                if strict { for name in crate::interpreter::hoisted_names(&ops) { self.declare_nil(at, &name)?; } }
+                self.declare_early(at, &scope::lexical_names(&*body))?;
+                for op in &ops {
+                    let HoistOp::Fn(name, f) = op else { continue };
+                    self.temporary(|c| {
+                        let function = c.reg();
+                        c.function(f, Member::default(), function)?;
+                        let target = c.variable(name)?;
+                        c.put(&target, function)
+                    })?;
+                }
+                self.statements(&body)?;
+                self.scopes().pop();
+                (self.f().completion, self.f().strict) = outer;
+                if let Some(dst) = dst { self.b().copy(dst, value); }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The prototype of the class whose method is running, or the class itself in a static one.
+    pub fn class_home(is_static: bool) -> &'static str { if is_static { CLASS } else { PROTOTYPE } }
+}

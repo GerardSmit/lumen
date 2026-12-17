@@ -1,11 +1,10 @@
 //! `System.Enum` statics over a known enum type argument.
 use super::calls::Fw;
-use super::tx::{text, Tx};
+use super::tx::Tx;
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{run, Arith, Compare, Const, Narrow, Op};
 
-const EQ: u32 = 0;
 
 impl<'g, 'r> Tx<'g, 'r> {
     pub fn enum_framework(&mut self, fw: &Fw, a0: usize, n: usize) -> Result<bool, String> {
@@ -15,28 +14,28 @@ impl<'g, 'r> Tx<'g, 'r> {
         match (fw.name.as_str(), n) {
             ("GetNames", 0) => {
                 let p = self.tmp(members.len().max(1));
-                for (i, (m, _)) in members.iter().enumerate() { self.load(p + i, text(m)); }
-                self.svc(Service::New, a0, p, members.len(), abi::LIST);
+                for (i, (m, _)) in members.iter().enumerate() { self.constant(p + i, Const::text(m)); }
+                self.emit(Op::New { dst: a0, kind: abi::LIST, items: run(p, members.len()) });
             }
             ("GetValues", 0) => {
                 let (p, v) = (self.tmp(members.len().max(1)), self.tmp(1));
                 let wide = matches!(self.rep_of_type(t)?, super::tx::Rep::I8 | super::tx::Rep::U8);
                 for (i, (_, x)) in members.iter().enumerate() {
-                    self.load(v, if wide { Const::Int(*x) } else { Const::Int32(*x as i32) });
+                    self.constant(v, if wide { Const::Int(*x) } else { Const::Int32(*x as i32) });
                     self.copy(p + i, v);
                 }
-                self.svc(Service::New, a0, p, members.len(), abi::LIST);
+                self.emit(Op::New { dst: a0, kind: abi::LIST, items: run(p, members.len()) });
             }
             ("GetName" | "IsDefined", 1) => {
                 let (v, k, c, r, hit, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
-                self.convert(v, a0, abi::INT, 0);
-                self.load(r, Const::Nil);
+                self.convert(v, a0, abi::INT, Narrow::Wrap);
+                self.constant(r, Const::Nil);
                 for (m, x) in &members {
                     let next = self.label();
-                    self.load(k, Const::Int(*x));
-                    self.compare(c, v, k, EQ);
+                    self.constant(k, Const::Int(*x));
+                    self.compare(c, Compare::Eq, v, k);
                     self.branch(c, false, next);
-                    self.load(r, text(m));
+                    self.constant(r, Const::text(m));
                     self.jump(hit);
                     self.bind(next);
                 }
@@ -60,22 +59,22 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (s, low, k, c, r, hit, miss, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.label());
                 self.copy(s, a0);
                 self.copy(low, a0);
-                self.intr(low, I::TextLower, low, 1);
+                self.library(low, I::TextLower, [low]);
                 for (m, x) in &members {
                     let (next, fold) = (self.label(), self.label());
-                    self.load(k, text(m));
-                    self.compare(c, s, k, EQ);
+                    self.constant(k, Const::text(m));
+                    self.compare(c, Compare::Eq, s, k);
                     self.branch(c, true, fold);
                     if let Some(flag) = ignore {
                         self.branch(flag, false, next);
-                        self.load(k, text(&m.to_lowercase()));
-                        self.compare(c, low, k, EQ);
+                        self.constant(k, Const::text(&m.to_lowercase()));
+                        self.compare(c, Compare::Eq, low, k);
                         self.branch(c, false, next);
                     } else {
                         self.jump(next);
                     }
                     self.bind(fold);
-                    self.load(r, Const::Int(*x));
+                    self.constant(r, Const::Int(*x));
                     self.jump(hit);
                     self.bind(next);
                 }
@@ -113,8 +112,8 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.get_global(table, super::typeinfo::ENUMS_GLOBAL);
         self.copy(p, table);
         self.copy(p + 1, a0);
-        self.load(p + 2, Const::Nil);
-        self.intr(row, I::MapGet, p, 3);
+        self.constant(p + 2, Const::Nil);
+        self.library(row, I::MapGet, [p, p + 1, p + 2]);
         let (names, values, class) = (self.tmp(1), self.tmp(1), self.tmp(1));
         let found = self.label();
         self.branch_nil(row, false, found);
@@ -128,27 +127,27 @@ impl<'g, 'r> Tx<'g, 'r> {
             "GetName" | "IsDefined" => {
                 let (v, tag, k, c, plain, at, miss, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.tmp(2), self.label(), self.label());
                 self.copy(v, a0 + 1);
-                self.intr(tag, I::TagOf, v, 1);
+                self.library(tag, I::TagOf, [v]);
                 self.int32(k, 16);
-                self.compare(c, tag, k, 2);
+                self.compare(c, Compare::Lt, tag, k);
                 self.branch(c, true, plain);
                 self.get_field(v, v, "v");
                 self.bind(plain);
-                self.convert(v, v, abi::INT, 0);
+                self.convert(v, v, abi::INT, Narrow::Wrap);
                 self.copy(at, values);
                 self.copy(at + 1, v);
-                self.intr(k, I::ListIndexOf, at, 2);
+                self.library(k, I::ListIndexOf, [at, at + 1]);
                 self.int32(c, 0);
-                self.compare(c, k, c, 2);
+                self.compare(c, Compare::Lt, k, c);
                 self.branch(c, true, miss);
                 if fw.name == "IsDefined" {
                     self.int32(a0, 1);
                 } else {
-                    self.svc(Service::GetIndex, a0, names, k, 0);
+                    self.emit(Op::GetIndex { dst: a0, on: names, key: k });
                 }
                 self.jump(end);
                 self.bind(miss);
-                if fw.name == "IsDefined" { self.int32(a0, 0); } else { self.load(a0, Const::Nil); }
+                if fw.name == "IsDefined" { self.int32(a0, 0); } else { self.constant(a0, Const::Nil); }
                 self.bind(end);
             }
             _ => {
@@ -156,31 +155,31 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (s, low, i, len, c, nm, cand, top, hit, miss, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.label(), self.label());
                 self.copy(s, a0 + 1);
                 self.copy(low, a0 + 1);
-                self.intr(low, I::TextLower, low, 1);
-                self.svc(Service::Len, len, names, 0, 0);
+                self.library(low, I::TextLower, [low]);
+                self.emit(Op::Length { dst: len, src: names });
                 self.int32(i, 0);
                 self.bind(top);
-                self.compare(c, i, len, 2);
+                self.compare(c, Compare::Lt, i, len);
                 self.branch(c, false, miss);
-                self.svc(Service::GetIndex, nm, names, i, 0);
-                self.compare(c, s, nm, EQ);
+                self.emit(Op::GetIndex { dst: nm, on: names, key: i });
+                self.compare(c, Compare::Eq, s, nm);
                 self.branch(c, true, hit);
                 if let Some(flag) = ignore {
                     let next = self.label();
                     self.branch(flag, false, next);
                     self.copy(cand, nm);
-                    self.intr(cand, I::TextLower, cand, 1);
-                    self.compare(c, low, cand, EQ);
+                    self.library(cand, I::TextLower, [cand]);
+                    self.compare(c, Compare::Eq, low, cand);
                     self.branch(c, true, hit);
                     self.bind(next);
                 }
-                self.arith_k(i, i, Const::Int32(1), 0);
+                self.binary(i, Arith::Add, i, Const::Int32(1));
                 self.jump(top);
                 self.bind(miss);
                 self.throw_new("System.ArgumentException", "Requested value was not found.");
                 self.bind(hit);
-                self.svc(Service::GetIndex, cand, values, i, 0);
-                self.svc(Service::NewObject, a0, class, 0, abi::OBJECT);
+                self.emit(Op::GetIndex { dst: cand, on: values, key: i });
+                self.emit(Op::NewObject { dst: a0, kind: abi::OBJECT, proto: class });
                 self.set_field(a0, "v", cand);
                 self.bind(end);
             }

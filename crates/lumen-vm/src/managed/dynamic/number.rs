@@ -12,7 +12,7 @@ pub(super) use text::{parse_number_prefix, MAX_DIGITS};
 
 pub(super) fn style(format: NumberFormat) -> NumberStyle {
     match format {
-        NumberFormat::Ecma => NumberStyle::Ecma,
+        NumberFormat::Shortest => NumberStyle::Ecma,
         NumberFormat::Repr => NumberStyle::Repr,
         NumberFormat::Plain => NumberStyle::Plain,
         NumberFormat::Invariant => NumberStyle::Invariant,
@@ -248,19 +248,19 @@ mod tests {
 
     #[test]
     fn radix() {
-        assert_eq!(to_radix(255.0, 16, Ecma), "ff");
-        assert_eq!(to_radix(-0.5, 2, Ecma), "-0.1");
+        assert_eq!(to_radix(255.0, 16, Shortest), "ff");
+        assert_eq!(to_radix(-0.5, 2, Shortest), "-0.1");
         assert_eq!(radix_integer(-35, 36), "-z");
     }
 
     #[test]
     fn specifications() {
         let spec = |s: &str| fmtspec::parse(s).unwrap();
-        assert_eq!(format_spec_number(Num::Int(255), &spec("#x"), Ecma).as_deref(), Some("0xff"));
-        assert_eq!(format_spec_number(Num::Int(1234567), &spec(","), Ecma).as_deref(), Some("1,234,567"));
-        assert_eq!(format_spec_number(Num::Float(3.14159), &spec("8.2f"), Ecma).as_deref(), Some("    3.14"));
-        assert_eq!(format_spec_number(Num::Int(5), &spec("05"), Ecma).as_deref(), Some("00005"));
-        assert_eq!(format_spec_number(Num::Float(0.25), &spec(".0%"), Ecma).as_deref(), Some("25%"));
+        assert_eq!(format_spec_number(Num::Int(255), &spec("#x"), Shortest).as_deref(), Some("0xff"));
+        assert_eq!(format_spec_number(Num::Int(1234567), &spec(","), Shortest).as_deref(), Some("1,234,567"));
+        assert_eq!(format_spec_number(Num::Float(3.14159), &spec("8.2f"), Shortest).as_deref(), Some("    3.14"));
+        assert_eq!(format_spec_number(Num::Int(5), &spec("05"), Shortest).as_deref(), Some("00005"));
+        assert_eq!(format_spec_number(Num::Float(0.25), &spec(".0%"), Shortest).as_deref(), Some("25%"));
         assert_eq!(format_spec_text("héllo", &spec("*^9.4")).as_deref(), Some("**héll***"));
     }
 }

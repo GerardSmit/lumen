@@ -6,20 +6,14 @@
 //! whose step function the `$next` hook calls. Operators that need every element (ordering,
 //! grouping, joins) collect them when the enumeration starts.
 use super::calls::Fw;
-use super::emit::Label;
 use super::seq::{CLOSE_HOOK, ITERATE_HOOK, NEXT_HOOK};
-use super::tx::{text, Rep, Tx};
+use super::tx::{Rep, Tx};
 use super::Gen;
 use crate::types::{MethodImpl, TypeId};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Imm, Step};
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, FuncId, Label, Narrow, Op, Results};
 
-const EQ: u32 = 0;
-const LT: u32 = 2;
-const LE: u32 = 3;
-const GT: u32 = 4;
-const GE: u32 = 5;
 
 pub(super) const SEQ_CLASS: &str = "$seq";
 pub(super) const STATE_CLASS: &str = "$lq";
@@ -35,7 +29,7 @@ const NO_MATCH: &str = "Sequence contains no matching element";
 
 impl<'r> Gen<'r> {
     /// The classes of lazy queries and of their iteration state, each with the hook it installs.
-    pub(super) fn linq_classes(&mut self) -> Result<Vec<(&'static str, Vec<(String, u64)>)>, String> {
+    pub(super) fn linq_classes(&mut self) -> Result<Vec<(&'static str, Vec<(String, FuncId)>)>, String> {
         let iterate = self.synth("$seq.iterate", 1, |tx| {
             let (m, r) = (tx.tmp(1), tx.tmp(1));
             tx.get_field(m, 0, MAKER);
@@ -55,8 +49,8 @@ impl<'r> Gen<'r> {
             for field in ["a", "b"] {
                 let next = tx.label();
                 tx.copy(p, 0);
-                tx.load(p + 1, text(field));
-                tx.intr(v, I::RawGet, p, 2);
+                tx.constant(p + 1, Const::text(field));
+                tx.library(v, I::RawGet, [p, p + 1]);
                 tx.branch_nil(v, true, next);
                 tx.close_iter(v);
                 tx.bind(next);
@@ -72,24 +66,24 @@ impl<'r> Gen<'r> {
     }
 
     /// `(a, b)`: whether the values are equal, by the equality of their class when they are objects.
-    pub(super) fn equality_function(&mut self) -> Result<u64, String> {
+    pub(super) fn equality_function(&mut self) -> Result<FuncId, String> {
         let slot = self.object_slot("Equals", 1)?;
         self.synth("$eq", 2, |tx| {
             let (r, tg, k, f, w) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(3));
             let (a_nil, plain, end, b_nil) = (tx.label(), tx.label(), tx.label(), tx.label());
             tx.branch_nil(0, true, a_nil);
-            tx.intr(tg, I::TagOf, 0, 1);
+            tx.library(tg, I::TagOf, [0]);
             tx.int32(k, USER_TAG);
-            tx.compare(f, tg, k, EQ);
+            tx.compare(f, Compare::Eq, tg, k);
             tx.branch(f, false, plain);
-            tx.svck(Service::Method, w, 0, 0, text(&slot));
+            tx.emit(Op::Method { dst: w, on: 0, name: Const::text(&slot) });
             tx.copy(w + 2, 1);
-            tx.svc(Service::Call, w, 3, 2, 0);
+            tx.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, 2), results: Results::one(w) });
             tx.copy(r, w);
             tx.jump(end);
             tx.bind(plain);
-            tx.intr(r, I::RawEqual, 0, 2);
-            tx.convert(r, r, abi::INT32, 0);
+            tx.library(r, I::RawEqual, [0, 1]);
+            tx.convert(r, r, abi::INT32, Narrow::Wrap);
             tx.jump(end);
             tx.bind(a_nil);
             tx.int32(r, 0);
@@ -103,24 +97,24 @@ impl<'r> Gen<'r> {
     }
 
     /// `(a)`: the hash code of a value, by the class of an object.
-    pub(super) fn hash_function(&mut self) -> Result<u64, String> {
+    pub(super) fn hash_function(&mut self) -> Result<FuncId, String> {
         let slot = self.object_slot("GetHashCode", 0)?;
         self.synth("$hash", 1, |tx| {
             let (r, tg, k, f, w) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2));
             let (plain, end) = (tx.label(), tx.label());
             tx.int32(r, 0);
             tx.branch_nil(0, true, end);
-            tx.intr(tg, I::TagOf, 0, 1);
+            tx.library(tg, I::TagOf, [0]);
             tx.int32(k, USER_TAG);
-            tx.compare(f, tg, k, EQ);
+            tx.compare(f, Compare::Eq, tg, k);
             tx.branch(f, false, plain);
-            tx.svck(Service::Method, w, 0, 0, text(&slot));
-            tx.svc(Service::Call, w, 2, 2, 0);
+            tx.emit(Op::Method { dst: w, on: 0, name: Const::text(&slot) });
+            tx.emit(Op::Call { callee: w, receiver: None, args: Args::one(w + 1), results: Results::one(w) });
             tx.copy(r, w);
             tx.jump(end);
             tx.bind(plain);
-            tx.intr(r, I::Hash, 0, 1);
-            tx.convert(r, r, abi::INT32, 0);
+            tx.library(r, I::Hash, [0]);
+            tx.convert(r, r, abi::INT32, Narrow::Wrap);
             tx.bind(end);
             tx.give(r);
             Ok(())
@@ -144,28 +138,28 @@ impl<'r> Gen<'r> {
         Ok(Some(self.slot(decl)))
     }
 
-    pub(super) fn dynamic_order_function(&mut self) -> Result<u64, String> {
+    pub(super) fn dynamic_order_function(&mut self) -> Result<FuncId, String> {
         let slot = self.comparable_slot()?;
         self.synth("$cmp.dynamic", 2, |tx| {
             let (r, tg, k, f, w) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(3));
             let (numeric, end, plain) = (tx.label(), tx.label(), tx.label());
-            tx.intr(tg, I::TagOf, 0, 1);
+            tx.library(tg, I::TagOf, [0]);
             if let Some(slot) = &slot {
                 tx.int32(k, USER_TAG);
-                tx.compare(f, tg, k, EQ);
+                tx.compare(f, Compare::Eq, tg, k);
                 tx.branch(f, false, plain);
-                tx.svck(Service::Method, w, 0, 0, text(slot));
+                tx.emit(Op::Method { dst: w, on: 0, name: Const::text(slot) });
                 tx.copy(w + 2, 1);
-                tx.svc(Service::Call, w, 3, 2, 0);
+                tx.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, 2), results: Results::one(w) });
                 tx.copy(r, w);
                 tx.jump(end);
                 tx.bind(plain);
             }
             tx.int32(k, (abi::REF + 1 + u32::from(abi::ON_TEXT)) as i32);
-            tx.compare(f, tg, k, EQ);
+            tx.compare(f, Compare::Eq, tg, k);
             tx.branch(f, false, numeric);
-            tx.intr(r, I::TextCompare, 0, 2);
-            tx.convert(r, r, abi::INT32, 0);
+            tx.library(r, I::TextCompare, [0, 1]);
+            tx.convert(r, r, abi::INT32, Narrow::Wrap);
             tx.jump(end);
             tx.bind(numeric);
             tx.sign_compare(r, 0, 1);
@@ -185,24 +179,24 @@ pub(super) enum Order {
 }
 
 impl<'g, 'r> Tx<'g, 'r> {
-    pub(super) fn closure(&mut self, dst: usize, key: u64) {
-        self.out.push(Step::Service { service: Service::Closure, a: dst as u32, b: 0, c: 0, imm: Imm::Function(key) });
+    pub(super) fn closure(&mut self, dst: usize, key: FuncId) {
+        self.emit(Op::Closure { dst, function: key, captures: vec![] });
     }
 
     pub(super) fn give(&mut self, reg: usize) {
-        self.out.push(Step::Return { src: Some(reg) });
+        self.emit(Op::Return { values: Args::one(reg) });
     }
 
     pub(super) fn list_of(&mut self, dst: usize, regs: &[usize]) {
         let p = self.tmp(regs.len().max(1));
         for (i, r) in regs.iter().enumerate() { self.copy(p + i, *r); }
-        self.svc(Service::New, dst, p, regs.len(), abi::LIST);
+        self.emit(Op::New { dst, kind: abi::LIST, items: run(p, regs.len()) });
     }
 
     pub(super) fn element(&mut self, dst: usize, list: usize, at: i32) {
         let k = self.tmp(1);
         self.int32(k, at);
-        self.svc(Service::GetIndex, dst, list, k, 0);
+        self.emit(Op::GetIndex { dst, on: list, key: k });
     }
 
     pub(super) fn call1(&mut self, dst: usize, f: usize, a: usize) {
@@ -216,11 +210,11 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// `R(dst)` = -1, 0 or 1 by the order of two numbers.
     pub(super) fn sign_compare(&mut self, dst: usize, a: usize, b: usize) {
         let (g, l) = (self.tmp(1), self.tmp(1));
-        self.compare(g, a, b, GT);
-        self.convert(g, g, abi::INT32, 0);
-        self.compare(l, a, b, LT);
-        self.convert(l, l, abi::INT32, 0);
-        self.arith(dst, g, l, 1);
+        self.compare(g, Compare::Gt, a, b);
+        self.convert(g, g, abi::INT32, Narrow::Wrap);
+        self.compare(l, Compare::Lt, a, b);
+        self.convert(l, l, abi::INT32, Narrow::Wrap);
+        self.binary(dst, Arith::Sub, g, l);
     }
 
     /// `R(dst)` = a fresh iterator over any enumerable: dictionaries yield their entries, text its characters.
@@ -228,32 +222,32 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (p, tg, k, f) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
         let (not_text, not_map) = (self.label(), self.label());
         self.copy(p, src);
-        self.intr(tg, I::TagOf, src, 1);
+        self.library(tg, I::TagOf, [src]);
         self.int32(k, (abi::REF + 1 + u32::from(abi::ON_TEXT)) as i32);
-        self.compare(f, tg, k, EQ);
+        self.compare(f, Compare::Eq, tg, k);
         self.branch(f, false, not_text);
         self.text_to_array(p, src);
         self.bind(not_text);
         self.int32(k, (abi::REF + 1 + u32::from(abi::ON_MAP)) as i32);
-        self.compare(f, tg, k, EQ);
+        self.compare(f, Compare::Eq, tg, k);
         self.branch(f, false, not_map);
         self.map_items(p, src);
         self.bind(not_map);
         self.enumeration_order(p);
-        self.intr(dst, I::Iterator, p, 1);
+        self.library(dst, I::Iterator, [p]);
     }
 
     /// `R(dst)` = what iterating the map in `R(src)` yields: its entries, or the groups of a lookup.
     pub(super) fn map_items(&mut self, dst: usize, src: usize) {
         let (name, want, c, entries, done) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
-        self.intr(name, I::ClassName, src, 1);
-        self.load(want, text(LOOKUP_NAME));
-        self.compare(c, name, want, EQ);
+        self.library(name, I::ClassName, [src]);
+        self.constant(want, Const::text(LOOKUP_NAME));
+        self.compare(c, Compare::Eq, name, want);
         self.branch(c, false, entries);
-        self.intr(dst, I::MapValues, src, 1);
+        self.library(dst, I::MapValues, [src]);
         self.jump(done);
         self.bind(entries);
-        self.intr(dst, I::MapEntries, src, 1);
+        self.library(dst, I::MapEntries, [src]);
         self.bind(done);
     }
 
@@ -261,11 +255,11 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub(super) fn next_item(&mut self, v: usize, it: usize, end: Label) {
         let (p, tg, hole, c) = (self.tmp(2), self.tmp(1), self.tmp(1), self.tmp(1));
         self.copy(p, it);
-        self.load(p + 1, Const::Hole);
-        self.intr(v, I::Next, p, 2);
-        self.intr(tg, I::TagOf, v, 1);
+        self.constant(p + 1, Const::Hole);
+        self.library(v, I::Next, [p, p + 1]);
+        self.library(tg, I::TagOf, [v]);
         self.int32(hole, abi::HOLE as i32);
-        self.compare(c, tg, hole, EQ);
+        self.compare(c, Compare::Eq, tg, hole);
         self.branch(c, true, end);
     }
 
@@ -282,26 +276,26 @@ impl<'g, 'r> Tx<'g, 'r> {
 
     /// Abandons the iterator in `R(it)`: a user iterator runs its disposal, a query closes its sources.
     pub(super) fn close_iter(&mut self, it: usize) {
-        self.svc(Service::CloseIterator, it, 0, 0, 0);
+        self.emit(Op::CloseIterator { iterator: it, result: None });
     }
 
     /// Throws a new exception of a library class.
     pub(super) fn throw_new(&mut self, class: &str, message: &str) {
         let (c, e, m) = (self.tmp(1), self.tmp(1), self.tmp(1));
         self.get_global(c, class);
-        self.svc(Service::NewObject, e, c, 0, abi::OBJECT);
-        self.load(m, text(message));
+        self.emit(Op::NewObject { dst: e, kind: abi::OBJECT, proto: c });
+        self.constant(m, Const::text(message));
         self.set_field(e, "message", m);
-        self.svc(Service::Throw, e, 0, 0, 0);
+        self.emit(Op::Throw { value: e, keeps_frames: false });
     }
 
     /// `R(dst)` = a lazy query that makes its iterator with `maker` from the argument registers.
-    fn lazy(&mut self, dst: usize, maker: u64, args: &[usize]) {
+    fn lazy(&mut self, dst: usize, maker: FuncId, args: &[usize]) {
         let (cls, obj, m, x) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
         self.g.linq = true;
         self.list_of(x, args);
         self.get_global(cls, SEQ_CLASS);
-        self.svc(Service::NewObject, obj, cls, 0, abi::OBJECT);
+        self.emit(Op::NewObject { dst: obj, kind: abi::OBJECT, proto: cls });
         self.closure(m, maker);
         self.set_field(obj, MAKER, m);
         self.set_field(obj, ARGS, x);
@@ -309,19 +303,19 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// `R(dst)` = iteration state for `step`, with named fields.
-    fn state(&mut self, dst: usize, step: u64, fields: &[(&str, usize)]) {
+    fn state(&mut self, dst: usize, step: FuncId, fields: &[(&str, usize)]) {
         let (cls, obj, s) = (self.tmp(1), self.tmp(1), self.tmp(1));
         self.g.linq = true;
         self.get_global(cls, STATE_CLASS);
-        self.svc(Service::NewObject, obj, cls, 0, abi::OBJECT);
+        self.emit(Op::NewObject { dst: obj, kind: abi::OBJECT, proto: cls });
         self.closure(s, step);
         self.set_field(obj, STEP, s);
-        for (name, reg) in fields { self.set_field(obj, name, *reg); }
+        for &(name, reg) in fields { self.set_field(obj, name, reg); }
         self.copy(dst, obj);
     }
 
     /// A maker: it receives the query in register 0 and its argument list in the register it passes on.
-    fn maker(&mut self, name: &str, build: impl FnOnce(&mut Tx<'_, 'r>, usize) -> Result<(), String>) -> Result<u64, String> {
+    fn maker(&mut self, name: &str, build: impl FnOnce(&mut Tx<'_, 'r>, usize) -> Result<(), String>) -> Result<FuncId, String> {
         self.g.synth(name, 1, |tx| {
             let x = tx.tmp(1);
             tx.get_field(x, 0, ARGS);
@@ -330,7 +324,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// A step: it receives the iteration state in register 0, returns the next element and ends at the label.
-    fn step_fn(&mut self, name: &str, build: impl FnOnce(&mut Tx<'_, 'r>, Label) -> Result<(), String>) -> Result<u64, String> {
+    fn step_fn(&mut self, name: &str, build: impl FnOnce(&mut Tx<'_, 'r>, Label) -> Result<(), String>) -> Result<FuncId, String> {
         self.g.synth(name, 1, |tx| {
             let stop = tx.label();
             build(tx, stop)?;
@@ -345,7 +339,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// `R(a0)` = the elements `R(src)` selected by `R(f)` as a lazy query.
-    fn select_maker(&mut self, filter: bool) -> Result<u64, String> {
+    fn select_maker(&mut self, filter: bool) -> Result<FuncId, String> {
         let (name, id) = if filter { ("$linq.where", I::Filter) } else { ("$linq.select", I::Map) };
         self.maker(name, move |tx, x| {
             let (src, f, it, p, r) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2), tx.tmp(1));
@@ -354,7 +348,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.open_iter(it, src);
             tx.copy(p, f);
             tx.copy(p + 1, it);
-            tx.intr(r, id, p, 2);
+            tx.library(r, id, [p, p + 1]);
             tx.give(r);
             Ok(())
         })
@@ -363,7 +357,7 @@ impl<'g, 'r> Tx<'g, 'r> {
 }
 
 impl<'g, 'r> Tx<'g, 'r> {
-    fn indexed_select_maker(&mut self) -> Result<u64, String> {
+    fn indexed_select_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.select_i.step", |tx, stop| {
             let (it, f, i, v, r, one) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.field0(it, "a");
@@ -372,7 +366,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.next_item(v, it, stop);
             tx.call2(r, f, v, i);
             tx.int32(one, 1);
-            tx.arith(one, i, one, 0);
+            tx.binary(one, Arith::Add, i, one);
             tx.set_field(0, "i", one);
             tx.give(r);
             Ok(())
@@ -389,7 +383,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn indexed_where_maker(&mut self) -> Result<u64, String> {
+    fn indexed_where_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.where_i.step", |tx, stop| {
             let (it, f, i, v, r, one, top) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.label());
             tx.field0(it, "a");
@@ -399,7 +393,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.next_item(v, it, stop);
             tx.call2(r, f, v, i);
             tx.int32(one, 1);
-            tx.arith(one, i, one, 0);
+            tx.binary(one, Arith::Add, i, one);
             tx.set_field(0, "i", one);
             tx.branch(r, false, top);
             tx.give(v);
@@ -417,15 +411,15 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn range_maker(&mut self) -> Result<u64, String> {
+    fn range_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.range.step", |tx, stop| {
             let (i, e, c, one, next) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.field0(i, "i");
             tx.field0(e, "e");
-            tx.compare(c, i, e, GE);
+            tx.compare(c, Compare::Ge, i, e);
             tx.branch(c, true, stop);
             tx.int32(one, 1);
-            tx.arith(next, i, one, 0);
+            tx.binary(next, Arith::Add, i, one);
             tx.set_field(0, "i", next);
             tx.give(i);
             Ok(())
@@ -434,22 +428,22 @@ impl<'g, 'r> Tx<'g, 'r> {
             let (s, c, e, r) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.element(s, x, 0);
             tx.element(c, x, 1);
-            tx.arith(e, s, c, 0);
+            tx.binary(e, Arith::Add, s, c);
             tx.state(r, step, &[("i", s), ("e", e)]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn repeat_maker(&mut self) -> Result<u64, String> {
+    fn repeat_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.repeat.step", |tx, stop| {
             let (v, n, z, c, one, next) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.field0(n, "n");
             tx.int32(z, 0);
-            tx.compare(c, n, z, LE);
+            tx.compare(c, Compare::Le, n, z);
             tx.branch(c, true, stop);
             tx.int32(one, 1);
-            tx.arith(next, n, one, 1);
+            tx.binary(next, Arith::Sub, n, one);
             tx.set_field(0, "n", next);
             tx.field0(v, "v");
             tx.give(v);
@@ -465,16 +459,16 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn take_maker(&mut self) -> Result<u64, String> {
+    fn take_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.take.step", |tx, stop| {
             let (it, n, z, c, one, next, v) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.field0(n, "n");
             tx.int32(z, 0);
-            tx.compare(c, n, z, LE);
+            tx.compare(c, Compare::Le, n, z);
             let fin = tx.label();
             tx.branch(c, true, fin);
             tx.int32(one, 1);
-            tx.arith(next, n, one, 1);
+            tx.binary(next, Arith::Sub, n, one);
             tx.set_field(0, "n", next);
             tx.field0(it, "a");
             tx.next_item(v, it, stop);
@@ -496,7 +490,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn skip_maker(&mut self) -> Result<u64, String> {
+    fn skip_maker(&mut self) -> Result<FuncId, String> {
         self.maker("$linq.skip", |tx, x| {
             let (src, n, it, i, c, v, one) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             let (top, done) = (tx.label(), tx.label());
@@ -505,11 +499,11 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.open_iter(it, src);
             tx.int32(i, 0);
             tx.bind(top);
-            tx.compare(c, i, n, LT);
+            tx.compare(c, Compare::Lt, i, n);
             tx.branch(c, false, done);
             tx.next_item(v, it, done);
             tx.int32(one, 1);
-            tx.arith(i, i, one, 0);
+            tx.binary(i, Arith::Add, i, one);
             tx.jump(top);
             tx.bind(done);
             tx.give(it);
@@ -517,7 +511,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn take_while_maker(&mut self) -> Result<u64, String> {
+    fn take_while_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.take_while.step", |tx, stop| {
             let (it, f, v, r) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.field0(it, "a");
@@ -543,7 +537,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn skip_while_maker(&mut self) -> Result<u64, String> {
+    fn skip_while_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.skip_while.step", |tx, stop| {
             let (it, f, d, v, r, one) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             let (top, out) = (tx.label(), tx.label());
@@ -573,7 +567,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn concat_maker(&mut self) -> Result<u64, String> {
+    fn concat_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.concat.step", |tx, stop| {
             let (it, p, v, one) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             let (second, first_done) = (tx.label(), tx.label());
@@ -604,7 +598,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn zip_maker(&mut self) -> Result<u64, String> {
+    fn zip_maker(&mut self) -> Result<FuncId, String> {
         self.maker("$linq.zip", |tx, x| {
             let (a, b, f, p, r) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(3), tx.tmp(1));
             tx.element(a, x, 0);
@@ -613,13 +607,13 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.copy(p, f);
             tx.open_iter(p + 1, a);
             tx.open_iter(p + 2, b);
-            tx.intr(r, I::Map, p, 3);
+            tx.library(r, I::Map, [p, p + 1, p + 2]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn select_many_maker(&mut self) -> Result<u64, String> {
+    fn select_many_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.select_many.step", |tx, stop| {
             let (inner, v, g, cur, r, u, f, it, a) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             let (top, outer, drained, plain) = (tx.label(), tx.label(), tx.label(), tx.label());
@@ -635,7 +629,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.bind(plain);
             tx.give(v);
             tx.bind(drained);
-            tx.load(inner, Const::Nil);
+            tx.constant(inner, Const::Nil);
             tx.set_field(0, "n", inner);
             tx.bind(outer);
             tx.field0(a, "a");
@@ -654,24 +648,24 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.element(src, x, 0);
             tx.element(f, x, 1);
             tx.int32(c, 3);
-            tx.svc(Service::Len, n, x, 0, 0);
-            tx.compare(r, n, c, GE);
+            tx.emit(Op::Length { dst: n, src: x });
+            tx.compare(r, Compare::Ge, n, c);
             tx.branch(r, true, has);
-            tx.load(g, Const::Nil);
+            tx.constant(g, Const::Nil);
             tx.jump(done);
             tx.bind(has);
             tx.element(g, x, 2);
             tx.bind(done);
             tx.open_iter(it, src);
-            tx.load(n, Const::Nil);
-            tx.load(c, Const::Nil);
+            tx.constant(n, Const::Nil);
+            tx.constant(c, Const::Nil);
             tx.state(r, step, &[("a", it), ("f", f), ("g", g), ("n", n), ("c", c)]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn zip_pair_maker(&mut self, tuple: TypeId) -> Result<u64, String> {
+    fn zip_pair_maker(&mut self, tuple: TypeId) -> Result<FuncId, String> {
         let name = format!("$linq.zip_pair.{}", tuple.0);
         self.maker(&name, move |tx, x| {
             let (a, b, ia, ib, va, vb, out, p, has, r, obj) =
@@ -680,7 +674,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.element(b, x, 1);
             tx.open_iter(ia, a);
             tx.open_iter(ib, b);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
             let fields = tx.instance_fields(tuple);
             let (top, end) = (tx.label(), tx.label());
             tx.bind(top);
@@ -693,18 +687,18 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             tx.copy(p, out);
             tx.copy(p + 1, obj);
-            tx.intr(has, I::ListPush, p, 2);
+            tx.library(has, I::ListPush, [p, p + 1]);
             tx.jump(top);
             tx.bind(end);
             tx.close_iter(ia);
             tx.close_iter(ib);
-            tx.intr(r, I::Iterator, out, 1);
+            tx.library(r, I::Iterator, [out]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn indexed_while_maker(&mut self, take: bool) -> Result<u64, String> {
+    fn indexed_while_maker(&mut self, take: bool) -> Result<FuncId, String> {
         let name = if take { "$linq.take_while_i" } else { "$linq.skip_while_i" };
         self.maker(name, move |tx, x| {
             let (src, f, it, v, out, p, has, r, i, one, c, skipping) =
@@ -712,7 +706,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.element(src, x, 0);
             tx.element(f, x, 1);
             tx.open_iter(it, src);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
             tx.int32(i, 0);
             tx.int32(one, 1);
             tx.int32(skipping, 1);
@@ -731,17 +725,17 @@ impl<'g, 'r> Tx<'g, 'r> {
                 tx.bind(keep);
                 tx.copy(p, out);
                 tx.copy(p + 1, v);
-                tx.intr(has, I::ListPush, p, 2);
+                tx.library(has, I::ListPush, [p, p + 1]);
                 tx.bind(next);
-                tx.arith(i, i, one, 0);
+                tx.binary(i, Arith::Add, i, one);
             });
-            tx.intr(r, I::Iterator, out, 1);
+            tx.library(r, I::Iterator, [out]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn indexed_select_many_maker(&mut self, result: bool) -> Result<u64, String> {
+    fn indexed_select_many_maker(&mut self, result: bool) -> Result<FuncId, String> {
         let name = if result { "$linq.select_many_i.result" } else { "$linq.select_many_i" };
         self.maker(name, move |tx, x| {
             let (src, f, rf, it, v, inner, iv, out, p, has, r, i, one, got, res) =
@@ -750,7 +744,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.element(f, x, 1);
             if result { tx.element(rf, x, 2); }
             tx.open_iter(it, src);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
             tx.int32(i, 0);
             tx.int32(one, 1);
             tx.each(it, v, |tx, _| {
@@ -760,24 +754,24 @@ impl<'g, 'r> Tx<'g, 'r> {
                     if result { tx.call2(res, rf, v, iv); } else { tx.copy(res, iv); }
                     tx.copy(p, out);
                     tx.copy(p + 1, res);
-                    tx.intr(has, I::ListPush, p, 2);
+                    tx.library(has, I::ListPush, [p, p + 1]);
                 });
-                tx.arith(i, i, one, 0);
+                tx.binary(i, Arith::Add, i, one);
             });
-            tx.intr(r, I::Iterator, out, 1);
+            tx.library(r, I::Iterator, [out]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn index_pair_maker(&mut self, tuple: TypeId) -> Result<u64, String> {
+    fn index_pair_maker(&mut self, tuple: TypeId) -> Result<FuncId, String> {
         let name = format!("$linq.index_pair.{}", tuple.0);
         self.maker(&name, move |tx, x| {
             let (src, it, v, out, p, has, r, obj, i, one) =
                 (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.element(src, x, 0);
             tx.open_iter(it, src);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
             tx.int32(i, 0);
             tx.int32(one, 1);
             let fields = tx.instance_fields(tuple);
@@ -790,84 +784,84 @@ impl<'g, 'r> Tx<'g, 'r> {
                 }
                 tx.copy(p, out);
                 tx.copy(p + 1, obj);
-                tx.intr(has, I::ListPush, p, 2);
-                tx.arith(i, i, one, 0);
+                tx.library(has, I::ListPush, [p, p + 1]);
+                tx.binary(i, Arith::Add, i, one);
             });
             if let Some(e) = failure { return Err(e); }
-            tx.intr(r, I::Iterator, out, 1);
+            tx.library(r, I::Iterator, [out]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn chunk_maker(&mut self) -> Result<u64, String> {
+    fn chunk_maker(&mut self) -> Result<FuncId, String> {
         self.maker("$linq.chunk", |tx, x| {
             let (src, size, it, v, cur, out, p, has, len, c, z, r) =
                 (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.element(src, x, 0);
             tx.element(size, x, 1);
             tx.open_iter(it, src);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
-            tx.svc(Service::New, cur, cur, 0, abi::LIST);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
+            tx.emit(Op::New { dst: cur, kind: abi::LIST, items: vec![] });
             tx.each(it, v, |tx, _| {
                 let skip = tx.label();
                 tx.copy(p, cur);
                 tx.copy(p + 1, v);
-                tx.intr(has, I::ListPush, p, 2);
-                tx.intr(len, I::Length, cur, 1);
-                tx.compare(c, len, size, GE);
+                tx.library(has, I::ListPush, [p, p + 1]);
+                tx.library(len, I::Length, [cur]);
+                tx.compare(c, Compare::Ge, len, size);
                 tx.branch(c, false, skip);
                 tx.copy(p, out);
                 tx.copy(p + 1, cur);
-                tx.intr(has, I::ListPush, p, 2);
-                tx.svc(Service::New, cur, cur, 0, abi::LIST);
+                tx.library(has, I::ListPush, [p, p + 1]);
+                tx.emit(Op::New { dst: cur, kind: abi::LIST, items: vec![] });
                 tx.bind(skip);
             });
             let done = tx.label();
-            tx.intr(len, I::Length, cur, 1);
+            tx.library(len, I::Length, [cur]);
             tx.int32(z, 0);
-            tx.compare(c, len, z, GT);
+            tx.compare(c, Compare::Gt, len, z);
             tx.branch(c, false, done);
             tx.copy(p, out);
             tx.copy(p + 1, cur);
-            tx.intr(has, I::ListPush, p, 2);
+            tx.library(has, I::ListPush, [p, p + 1]);
             tx.bind(done);
-            tx.intr(r, I::Iterator, out, 1);
+            tx.library(r, I::Iterator, [out]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn default_if_empty_maker(&mut self) -> Result<u64, String> {
+    fn default_if_empty_maker(&mut self) -> Result<FuncId, String> {
         self.maker("$linq.default_if_empty", |tx, x| {
             let (src, fallback, it, l, len, z, c, p, has, r) =
                 (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2), tx.tmp(1), tx.tmp(1));
             tx.element(src, x, 0);
             tx.element(fallback, x, 1);
             tx.open_iter(it, src);
-            tx.intr(l, I::ListFrom, it, 1);
+            tx.library(l, I::ListFrom, [it]);
             let full = tx.label();
-            tx.intr(len, I::Length, l, 1);
+            tx.library(len, I::Length, [l]);
             tx.int32(z, 0);
-            tx.compare(c, len, z, GT);
+            tx.compare(c, Compare::Gt, len, z);
             tx.branch(c, true, full);
             tx.copy(p, l);
             tx.copy(p + 1, fallback);
-            tx.intr(has, I::ListPush, p, 2);
+            tx.library(has, I::ListPush, [p, p + 1]);
             tx.bind(full);
-            tx.intr(r, I::Iterator, l, 1);
+            tx.library(r, I::Iterator, [l]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn of_type_maker(&mut self, t: TypeId) -> Result<u64, String> {
+    fn of_type_maker(&mut self, t: TypeId) -> Result<FuncId, String> {
         let name = format!("$linq.of_type.{}", t.0);
         self.maker(&name, move |tx, x| {
             let (src, it, v, r, out, p, has, out_it) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2), tx.tmp(1), tx.tmp(1));
             tx.element(src, x, 0);
             tx.open_iter(it, src);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
             let mut failure = None;
             tx.each(it, v, |tx, _| {
                 let skip = tx.label();
@@ -875,30 +869,30 @@ impl<'g, 'r> Tx<'g, 'r> {
                 tx.branch_nil(r, true, skip);
                 tx.copy(p, out);
                 tx.copy(p + 1, r);
-                tx.intr(has, I::ListPush, p, 2);
+                tx.library(has, I::ListPush, [p, p + 1]);
                 tx.bind(skip);
             });
             if let Some(e) = failure { return Err(e); }
-            tx.intr(out_it, I::Iterator, out, 1);
+            tx.library(out_it, I::Iterator, [out]);
             tx.give(out_it);
             Ok(())
         })
     }
 
-    fn reverse_maker(&mut self) -> Result<u64, String> {
+    fn reverse_maker(&mut self) -> Result<FuncId, String> {
         self.maker("$linq.reverse", |tx, x| {
             let (src, it, l, r) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.element(src, x, 0);
             tx.open_iter(it, src);
-            tx.intr(l, I::ListFrom, it, 1);
-            tx.intr(l, I::ListReversed, l, 1);
-            tx.intr(r, I::Iterator, l, 1);
+            tx.library(l, I::ListFrom, [it]);
+            tx.library(l, I::ListReversed, [l]);
+            tx.library(r, I::Iterator, [l]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn distinct_maker(&mut self) -> Result<u64, String> {
+    fn distinct_maker(&mut self) -> Result<FuncId, String> {
         let step = self.step_fn("$linq.distinct.step", |tx, stop| {
             let (it, seen, v, p, has) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2), tx.tmp(1));
             let top = tx.label();
@@ -908,9 +902,9 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.next_item(v, it, stop);
             tx.copy(p, seen);
             tx.copy(p + 1, v);
-            tx.intr(has, I::MapHas, p, 2);
+            tx.library(has, I::MapHas, [p, p + 1]);
             tx.branch(has, true, top);
-            tx.intr(has, I::SetAdd, p, 2);
+            tx.library(has, I::SetAdd, [p, p + 1]);
             tx.give(v);
             Ok(())
         })?;
@@ -918,7 +912,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             let (src, it, seen, r) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.element(src, x, 0);
             tx.open_iter(it, src);
-            tx.svc(Service::New, seen, seen, 0, abi::SET);
+            tx.emit(Op::New { dst: seen, kind: abi::SET, items: vec![] });
             let keying = tx.tmp(1);
             tx.element(keying, x, 1);
             tx.apply_keying(seen, keying);
@@ -929,7 +923,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// Set operations over two sources: 0 union, 1 intersection, 2 difference.
-    fn set_maker(&mut self, which: u8) -> Result<u64, String> {
+    fn set_maker(&mut self, which: u8) -> Result<FuncId, String> {
         let name = ["$linq.union", "$linq.intersect", "$linq.except"][usize::from(which)];
         self.maker(name, move |tx, x| {
             let (a, b, ia, ib, seen, other, out, v, p, has, r) =
@@ -940,15 +934,15 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.open_iter(ib, b);
             let keying = tx.tmp(1);
             tx.element(keying, x, 2);
-            tx.svc(Service::New, seen, seen, 0, abi::SET);
+            tx.emit(Op::New { dst: seen, kind: abi::SET, items: vec![] });
             tx.apply_keying(seen, keying);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
             let add = |tx: &mut Tx<'_, 'r>, v: usize, p: usize, has: usize, seen: usize, out: usize| {
                 tx.copy(p, seen);
                 tx.copy(p + 1, v);
-                tx.intr(has, I::SetAdd, p, 2);
+                tx.library(has, I::SetAdd, [p, p + 1]);
                 tx.copy(p, out);
-                tx.intr(has, I::ListPush, p, 2);
+                tx.library(has, I::ListPush, [p, p + 1]);
             };
             if which == 0 {
                 for it in [ia, ib] {
@@ -956,50 +950,50 @@ impl<'g, 'r> Tx<'g, 'r> {
                         let skip = tx.label();
                         tx.copy(p, seen);
                         tx.copy(p + 1, v);
-                        tx.intr(has, I::MapHas, p, 2);
+                        tx.library(has, I::MapHas, [p, p + 1]);
                         tx.branch(has, true, skip);
                         add(tx, v, p, has, seen, out);
                         tx.bind(skip);
                     });
                 }
             } else {
-                tx.svc(Service::New, other, other, 0, abi::SET);
+                tx.emit(Op::New { dst: other, kind: abi::SET, items: vec![] });
                 tx.apply_keying(other, keying);
                 tx.each(ib, v, |tx, _| {
                     tx.copy(p, other);
                     tx.copy(p + 1, v);
-                    tx.intr(has, I::SetInsert, p, 2);
+                    tx.library(has, I::SetInsert, [p, p + 1]);
                 });
                 tx.each(ia, v, |tx, _| {
                     let skip = tx.label();
                     tx.copy(p, seen);
                     tx.copy(p + 1, v);
-                    tx.intr(has, I::MapHas, p, 2);
+                    tx.library(has, I::MapHas, [p, p + 1]);
                     tx.branch(has, true, skip);
                     tx.copy(p, other);
-                    tx.intr(has, I::MapHas, p, 2);
+                    tx.library(has, I::MapHas, [p, p + 1]);
                     tx.branch(has, which == 2, skip);
                     add(tx, v, p, has, seen, out);
                     tx.bind(skip);
                 });
             }
-            tx.intr(r, I::Iterator, out, 1);
+            tx.library(r, I::Iterator, [out]);
             tx.give(r);
             Ok(())
         })
     }
 
     /// `(self)`: the elements of a group.
-    fn group_maker(&mut self) -> Result<u64, String> {
+    fn group_maker(&mut self) -> Result<FuncId, String> {
         self.maker("$linq.group", |tx, x| {
             let r = tx.tmp(1);
-            tx.intr(r, I::Iterator, x, 1);
+            tx.library(r, I::Iterator, [x]);
             tx.give(r);
             Ok(())
         })
     }
 
-    fn group_by_maker(&mut self, elements: bool, results: bool) -> Result<u64, String> {
+    fn group_by_maker(&mut self, elements: bool, results: bool) -> Result<FuncId, String> {
         let group = self.group_maker()?;
         let name = format!("$linq.group_by.{}.{}", u8::from(elements), u8::from(results));
         self.maker(&name, move |tx, x| {
@@ -1012,7 +1006,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.open_iter(it, src);
             let keying = tx.tmp(1);
             tx.element(keying, x, 3);
-            tx.svc(Service::New, map, map, 0, abi::MAP);
+            tx.emit(Op::New { dst: map, kind: abi::MAP, items: vec![] });
             tx.apply_keying(map, keying);
             tx.each(it, v, |tx, _| {
                 let (have, push) = (tx.label(), tx.label());
@@ -1020,29 +1014,29 @@ impl<'g, 'r> Tx<'g, 'r> {
                 if elements { tx.call1(e, ef, v); } else { tx.copy(e, v); }
                 tx.copy(p, map);
                 tx.copy(p + 1, k);
-                tx.intr(has, I::MapHas, p, 2);
+                tx.library(has, I::MapHas, [p, p + 1]);
                 tx.branch(has, true, have);
-                tx.svc(Service::New, lst, lst, 0, abi::LIST);
+                tx.emit(Op::New { dst: lst, kind: abi::LIST, items: vec![] });
                 tx.copy(p + 2, lst);
-                tx.intr(has, I::MapSet, p, 3);
+                tx.library(has, I::MapSet, [p, p + 1, p + 2]);
                 tx.jump(push);
                 tx.bind(have);
-                tx.intr(lst, I::MapGet, p, 2);
+                tx.library(lst, I::MapGet, [p, p + 1]);
                 tx.bind(push);
                 tx.copy(p, lst);
                 tx.copy(p + 1, e);
-                tx.intr(has, I::ListPush, p, 2);
+                tx.library(has, I::ListPush, [p, p + 1]);
             });
             let (entries, eit, pair, out, g, grp, cls, gm, res) =
                 (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
-            tx.intr(entries, I::MapEntries, map, 1);
-            tx.intr(eit, I::Iterator, entries, 1);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
+            tx.library(entries, I::MapEntries, [map]);
+            tx.library(eit, I::Iterator, [entries]);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
             tx.each(eit, pair, |tx, _| {
                 tx.element(k, pair, 0);
                 tx.element(lst, pair, 1);
                 tx.get_global(cls, SEQ_CLASS);
-                tx.svc(Service::NewObject, grp, cls, 0, abi::OBJECT);
+                tx.emit(Op::NewObject { dst: grp, kind: abi::OBJECT, proto: cls });
                 tx.closure(gm, group);
                 tx.set_field(grp, MAKER, gm);
                 tx.set_field(grp, ARGS, lst);
@@ -1055,17 +1049,17 @@ impl<'g, 'r> Tx<'g, 'r> {
                 }
                 tx.copy(p, out);
                 tx.copy(p + 1, g);
-                tx.intr(has, I::ListPush, p, 2);
+                tx.library(has, I::ListPush, [p, p + 1]);
             });
             let r = tx.tmp(1);
-            tx.intr(r, I::Iterator, out, 1);
+            tx.library(r, I::Iterator, [out]);
             tx.give(r);
             Ok(())
         })
     }
 
     /// Join (0) and group join (1): `(outer, inner, outer key, inner key, result)`.
-    fn join_maker(&mut self, group: bool) -> Result<u64, String> {
+    fn join_maker(&mut self, group: bool) -> Result<FuncId, String> {
         self.maker(if group { "$linq.group_join" } else { "$linq.join" }, move |tx, x| {
             let (o, i, okf, ikf, rf) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             let (io, ii, map, v, k, lst, p, has, out, u, res, r, li) =
@@ -1075,74 +1069,74 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.open_iter(ii, i);
             let keying = tx.tmp(1);
             tx.element(keying, x, 5);
-            tx.svc(Service::New, map, map, 0, abi::MAP);
+            tx.emit(Op::New { dst: map, kind: abi::MAP, items: vec![] });
             tx.apply_keying(map, keying);
             tx.each(ii, v, |tx, _| {
                 let (have, push) = (tx.label(), tx.label());
                 tx.call1(k, ikf, v);
                 tx.copy(p, map);
                 tx.copy(p + 1, k);
-                tx.intr(has, I::MapHas, p, 2);
+                tx.library(has, I::MapHas, [p, p + 1]);
                 tx.branch(has, true, have);
-                tx.svc(Service::New, lst, lst, 0, abi::LIST);
+                tx.emit(Op::New { dst: lst, kind: abi::LIST, items: vec![] });
                 tx.copy(p + 2, lst);
-                tx.intr(has, I::MapSet, p, 3);
+                tx.library(has, I::MapSet, [p, p + 1, p + 2]);
                 tx.jump(push);
                 tx.bind(have);
-                tx.intr(lst, I::MapGet, p, 2);
+                tx.library(lst, I::MapGet, [p, p + 1]);
                 tx.bind(push);
                 tx.copy(p, lst);
                 tx.copy(p + 1, v);
-                tx.intr(has, I::ListPush, p, 2);
+                tx.library(has, I::ListPush, [p, p + 1]);
             });
-            tx.svc(Service::New, out, out, 0, abi::LIST);
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
             tx.each(io, u, |tx, _| {
                 let (miss, done) = (tx.label(), tx.label());
                 tx.call1(k, okf, u);
                 tx.copy(p, map);
                 tx.copy(p + 1, k);
-                tx.intr(has, I::MapHas, p, 2);
+                tx.library(has, I::MapHas, [p, p + 1]);
                 tx.branch(has, false, miss);
-                tx.intr(lst, I::MapGet, p, 2);
+                tx.library(lst, I::MapGet, [p, p + 1]);
                 tx.jump(done);
                 tx.bind(miss);
-                tx.svc(Service::New, lst, lst, 0, abi::LIST);
+                tx.emit(Op::New { dst: lst, kind: abi::LIST, items: vec![] });
                 tx.bind(done);
                 if group {
                     tx.call2(res, rf, u, lst);
                     tx.copy(p, out);
                     tx.copy(p + 1, res);
-                    tx.intr(has, I::ListPush, p, 2);
+                    tx.library(has, I::ListPush, [p, p + 1]);
                 } else {
-                    tx.intr(li, I::Iterator, lst, 1);
+                    tx.library(li, I::Iterator, [lst]);
                     let w = tx.tmp(1);
                     tx.each(li, w, |tx, _| {
                         tx.call2(res, rf, u, w);
                         tx.copy(p, out);
                         tx.copy(p + 1, res);
-                        tx.intr(has, I::ListPush, p, 2);
+                        tx.library(has, I::ListPush, [p, p + 1]);
                     });
                 }
             });
-            tx.intr(r, I::Iterator, out, 1);
+            tx.library(r, I::Iterator, [out]);
             tx.give(r);
             Ok(())
         })
     }
 
     /// `(specs, a, b)`: the order of two elements by a list of `[key function, descending, comparison]`.
-    fn order_compare_function(&mut self) -> Result<u64, String> {
+    fn order_compare_function(&mut self) -> Result<FuncId, String> {
         self.g.synth("$linq.order_compare", 3, |tx| {
             let (n, i, c, spec, kf, d, cf, ka, kb, r, one, z) =
                 (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
             let (top, done, keep) = (tx.label(), tx.label(), tx.label());
-            tx.svc(Service::Len, n, 0, 0, 0);
+            tx.emit(Op::Length { dst: n, src: 0 });
             tx.int32(i, 0);
             tx.int32(z, 0);
             tx.bind(top);
-            tx.compare(c, i, n, LT);
+            tx.compare(c, Compare::Lt, i, n);
             tx.branch(c, false, done);
-            tx.svc(Service::GetIndex, spec, 0, i, 0);
+            tx.emit(Op::GetIndex { dst: spec, on: 0, key: i });
             tx.element(kf, spec, 0);
             tx.element(d, spec, 1);
             tx.element(cf, spec, 2);
@@ -1150,15 +1144,15 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.call1(kb, kf, 2);
             tx.call2(r, cf, ka, kb);
             tx.branch(d, false, keep);
-            tx.arith(r, z, r, 1);
+            tx.binary(r, Arith::Sub, z, r);
             tx.bind(keep);
             let next = tx.label();
-            tx.compare(c, r, z, EQ);
+            tx.compare(c, Compare::Eq, r, z);
             tx.branch(c, true, next);
             tx.give(r);
             tx.bind(next);
             tx.int32(one, 1);
-            tx.arith(i, i, one, 0);
+            tx.binary(i, Arith::Add, i, one);
             tx.jump(top);
             tx.bind(done);
             tx.int32(r, 0);
@@ -1168,21 +1162,21 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// `(source, specs)`: the elements in the order of the specs.
-    fn ordered_maker(&mut self) -> Result<u64, String> {
+    fn ordered_maker(&mut self) -> Result<FuncId, String> {
         let compare = self.order_compare_function()?;
         self.maker("$linq.order", move |tx, x| {
             let (src, specs, it, items, f, p, sorted, r) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2), tx.tmp(1), tx.tmp(1));
             tx.element(src, x, 0);
             tx.element(specs, x, 1);
             tx.open_iter(it, src);
-            tx.intr(items, I::ListFrom, it, 1);
+            tx.library(items, I::ListFrom, [it]);
             tx.closure(p, compare);
             tx.copy(p + 1, specs);
-            tx.intr(f, I::Bind, p, 2);
+            tx.library(f, I::Bind, [p, p + 1]);
             tx.copy(p, items);
             tx.copy(p + 1, f);
-            tx.intr(sorted, I::Sorted, p, 2);
-            tx.intr(r, I::Iterator, sorted, 1);
+            tx.library(sorted, I::Sorted, [p, p + 1]);
+            tx.library(r, I::Iterator, [sorted]);
             tx.give(r);
             Ok(())
         })
@@ -1220,10 +1214,10 @@ impl<'g, 'r> Tx<'g, 'r> {
         let slot = self.g.slot(decl);
         let user = self.g.synth(&format!("$comparer.{slot}"), 3, |tx| {
             let w = tx.tmp(4);
-            tx.svck(Service::Method, w, 0, 0, text(&slot));
+            tx.emit(Op::Method { dst: w, on: 0, name: Const::text(&slot) });
             tx.copy(w + 2, 1);
             tx.copy(w + 3, 2);
-            tx.svc(Service::Call, w, 4, 2, 0);
+            tx.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, 3), results: Results::one(w) });
             tx.give(w);
             Ok(())
         })?;
@@ -1234,22 +1228,22 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.bind(user_l);
         self.string_comparer_function(dst, comparer, end)?;
         let not_fn = self.label();
-        self.intr(tg, I::TagOf, comparer, 1);
+        self.library(tg, I::TagOf, [comparer]);
         self.int32(k, (abi::REF + 1 + u32::from(abi::ON_FUNCTION)) as i32);
-        self.compare(f, tg, k, EQ);
+        self.compare(f, Compare::Eq, tg, k);
         self.branch(f, false, not_fn);
         self.copy(dst, comparer);
         self.jump(end);
         self.bind(not_fn);
         self.closure(p, user);
         self.copy(p + 1, comparer);
-        self.intr(dst, I::Bind, p, 2);
+        self.library(dst, I::Bind, [p, p + 1]);
         self.bind(end);
         Ok(())
     }
 
     /// A function `(a, b)` giving -1, 0 or 1 by the default order of values of type `t`.
-    pub(super) fn order_function(&mut self, t: TypeId) -> Result<u64, String> {
+    pub(super) fn order_function(&mut self, t: TypeId) -> Result<FuncId, String> {
         let rep = self.rep_of_type(t)?;
         let tname = self.g.rt.ts.ty(t).name.to_string();
         let is_text = tname == "System.String";
@@ -1260,8 +1254,8 @@ impl<'g, 'r> Tx<'g, 'r> {
             match user {
                 Some(k) => tx.call_key(k, &[0, 1], Some(r)),
                 None if is_text => {
-                    tx.intr(r, I::TextCompare, 0, 2);
-                    tx.convert(r, r, abi::INT32, 0);
+                    tx.library(r, I::TextCompare, [0, 1]);
+                    tx.convert(r, r, abi::INT32, Narrow::Wrap);
                 }
                 None => tx.sign_compare(r, 0, 1),
             }
@@ -1270,7 +1264,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn user_order(&mut self, t: TypeId, tname: &str) -> Result<u64, String> {
+    fn user_order(&mut self, t: TypeId, tname: &str) -> Result<FuncId, String> {
         self.g.rt.ts.ensure_dispatch(t)?;
         for (i, _) in self.g.rt.ts.ty(t).interface_map.clone() {
             if !self.g.rt.ts.ty(i).name.starts_with("System.IComparable") { continue; }
@@ -1298,14 +1292,14 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// `R(dst)` = whether `R(v)` is greater (or less) than `R(best)` in the order of the element type.
-    fn better(&mut self, dst: usize, v: usize, best: usize, greater: bool, order: Option<u64>) {
+    fn better(&mut self, dst: usize, v: usize, best: usize, greater: bool, order: Option<FuncId>) {
         match order {
-            None => self.compare(dst, v, best, if greater { GT } else { LT }),
+            None => self.compare(dst, if greater { Compare::Gt } else { Compare::Lt }, v, best),
             Some(k) => {
                 let (r, z) = (self.tmp(1), self.tmp(1));
                 self.call_key(k, &[v, best], Some(r));
                 self.int32(z, 0);
-                self.compare(dst, r, z, if greater { GT } else { LT });
+                self.compare(dst, if greater { Compare::Gt } else { Compare::Lt }, r, z);
             }
         }
     }
@@ -1352,7 +1346,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.bind(done);
         self.close_iter(it);
         self.copy(a0, res);
-        if ret.is_struct() { self.svc(Service::CopyValue, a0, a0, 0, 0); }
+        if ret.is_struct() { self.emit(Op::CopyValue { dst: a0, src: a0 }); }
         Ok(())
     }
 
@@ -1361,7 +1355,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         let k = self.tmp(1);
         match at {
             Some(i) => self.comparer_keying(k, a0 + i, t.ok_or("a comparer without a key type")?)?,
-            None => self.load(k, Const::Nil),
+            None => self.constant(k, Const::Nil),
         }
         Ok(k)
     }
@@ -1401,8 +1395,8 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("Empty", 0) => {
                 let key = self.maker("$linq.empty", |tx, _| {
                     let (l, r) = (tx.tmp(1), tx.tmp(1));
-                    tx.svc(Service::New, l, l, 0, abi::LIST);
-                    tx.intr(r, I::Iterator, l, 1);
+                    tx.emit(Op::New { dst: l, kind: abi::LIST, items: vec![] });
+                    tx.library(r, I::Iterator, [l]);
                     tx.give(r);
                     Ok(())
                 })?;
@@ -1422,19 +1416,19 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (it, v, k, f, seen, out, p, has, fresh) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(2), self.tmp(1), self.tmp(1));
                 self.copy(f, a0 + 1);
                 self.open_iter(it, a0);
-                self.svc(Service::New, seen, seen, 0, abi::SET);
+                self.emit(Op::New { dst: seen, kind: abi::SET, items: vec![] });
                 self.apply_keying(seen, keying);
-                self.svc(Service::New, out, out, 0, abi::LIST);
+                self.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
                 self.each(it, v, |tx, _| {
                     let skip = tx.label();
                     tx.call1(k, f, v);
                     tx.copy(p, seen);
                     tx.copy(p + 1, k);
-                    tx.intr(fresh, I::SetInsert, p, 2);
+                    tx.library(fresh, I::SetInsert, [p, p + 1]);
                     tx.branch(fresh, false, skip);
                     tx.copy(p, out);
                     tx.copy(p + 1, v);
-                    tx.intr(has, I::ListPush, p, 2);
+                    tx.library(has, I::ListPush, [p, p + 1]);
                     tx.bind(skip);
                 });
                 self.copy(a0, out);
@@ -1443,12 +1437,12 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (it, items, len, cut, zero, c, p) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(3));
                 self.copy(cut, a0 + 1);
                 self.open_iter(it, a0);
-                self.intr(items, I::ListFrom, it, 1);
-                self.intr(len, I::Length, items, 1);
+                self.library(items, I::ListFrom, [it]);
+                self.library(len, I::Length, [items]);
                 self.int32(zero, 0);
-                self.arith(cut, len, cut, 1);
+                self.binary(cut, Arith::Sub, len, cut);
                 let ok = self.label();
-                self.compare(c, cut, zero, GE);
+                self.compare(c, Compare::Ge, cut, zero);
                 self.branch(c, true, ok);
                 self.copy(cut, zero);
                 self.bind(ok);
@@ -1460,7 +1454,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.copy(p + 1, cut);
                     self.copy(p + 2, len);
                 }
-                self.intr(a0, I::ListSlice, p, 3);
+                self.library(a0, I::ListSlice, [p, p + 1, p + 2]);
             }
             ("Index", 1) => {
                 let t = *fw.targs.first().ok_or("Index without an element type")?;
@@ -1479,8 +1473,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (&start_f, &end_f, &value_f) = (range_fields.first().ok_or("System.Range without fields")?, range_fields.get(1).ok_or("System.Range without fields")?, index_fields.first().ok_or("System.Index without fields")?);
                 self.copy(r, a0 + 1);
                 self.open_iter(it, a0);
-                self.intr(items, I::ListFrom, it, 1);
-                self.intr(len, I::Length, items, 1);
+                self.library(items, I::ListFrom, [it]);
+                self.library(len, I::Length, [items]);
                 self.copy(p, items);
                 self.int32(zero, 0);
                 for (slot, field) in [(1, start_f), (2, end_f)] {
@@ -1489,14 +1483,14 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.get_field(ix, r, &name);
                     let vname = self.field_name(value_f);
                     self.get_field(v, ix, &vname);
-                    self.compare(f, v, zero, LT);
+                    self.compare(f, Compare::Lt, v, zero);
                     self.branch(f, false, plain);
-                    self.arith(v, v, len, 0);
-                    self.arith_k(v, v, Const::Int32(1), 0);
+                    self.binary(v, Arith::Add, v, len);
+                    self.binary(v, Arith::Add, v, Const::Int32(1));
                     self.bind(plain);
                     self.copy(p + slot, v);
                 }
-                self.intr(a0, I::ListSlice, p, 3);
+                self.library(a0, I::ListSlice, [p, p + 1, p + 2]);
             }
             ("Take", 2) => {
                 let key = self.take_maker()?;
@@ -1559,10 +1553,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.get_field(x, a0, ARGS);
                 self.element(src, x, 0);
                 self.element(old, x, 1);
-                self.intr(specs, I::ListCopy, old, 1);
+                self.library(specs, I::ListCopy, [old]);
                 self.copy(p, specs);
                 self.copy(p + 1, spec);
-                self.intr(r, I::ListPush, p, 2);
+                self.library(r, I::ListPush, [p, p + 1]);
                 self.ordered(a0, src, specs)?;
             }
             ("GroupBy", 2 | 3 | 4) if n - usize::from(cmp_at.is_some()) <= 3 => {
@@ -1582,22 +1576,22 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("ToList" | "ToArray", 1) => {
                 let it = self.tmp(1);
                 self.open_iter(it, a0);
-                self.intr(a0, I::ListFrom, it, 1);
+                self.library(a0, I::ListFrom, [it]);
             }
             ("ToHashSet", 1) => {
                 let it = self.tmp(1);
                 self.open_iter(it, a0);
-                self.intr(a0, I::SetFrom, it, 1);
+                self.library(a0, I::SetFrom, [it]);
             }
             ("ToHashSet", 2) => {
                 let (keying, it, set, v, p, has) = (self.keying_arg(cmp_at, a0, key_t)?, self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(2), self.tmp(1));
                 self.open_iter(it, a0);
-                self.svc(Service::New, set, set, 0, abi::SET);
+                self.emit(Op::New { dst: set, kind: abi::SET, items: vec![] });
                 self.apply_keying(set, keying);
                 self.each(it, v, |tx, _| {
                     tx.copy(p, set);
                     tx.copy(p + 1, v);
-                    tx.intr(has, I::SetInsert, p, 2);
+                    tx.library(has, I::SetInsert, [p, p + 1]);
                 });
                 self.copy(a0, set);
             }
@@ -1609,7 +1603,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(kf, a0 + 1);
                 if n == 3 { self.copy(ef, a0 + 2); }
                 self.open_iter(it, a0);
-                self.svc(Service::New, map, map, 0, abi::MAP);
+                self.emit(Op::New { dst: map, kind: abi::MAP, items: vec![] });
                 self.apply_keying(map, keying);
                 self.each(it, v, |tx, _| {
                     let fresh = tx.label();
@@ -1617,12 +1611,12 @@ impl<'g, 'r> Tx<'g, 'r> {
                     if n == 3 { tx.call1(e, ef, v); } else { tx.copy(e, v); }
                     tx.copy(p, map);
                     tx.copy(p + 1, k);
-                    tx.intr(has, I::MapHas, p, 2);
+                    tx.library(has, I::MapHas, [p, p + 1]);
                     tx.branch(has, false, fresh);
                     tx.throw_new("System.ArgumentException", "An item with the same key has already been added.");
                     tx.bind(fresh);
                     tx.copy(p + 2, e);
-                    tx.intr(has, I::MapSet, p, 3);
+                    tx.library(has, I::MapSet, [p, p + 1, p + 2]);
                 });
                 self.copy(a0, map);
             }
@@ -1643,8 +1637,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let order = if numeric { None } else { Some(self.order_function(kt)?) };
                 let (it, v, best, best_key, have, f, k, c) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
                 self.int32(have, 0);
-                self.load(best, Const::Nil);
-                self.load(best_key, Const::Nil);
+                self.constant(best, Const::Nil);
+                self.constant(best_key, Const::Nil);
                 self.copy(f, a0 + 1);
                 self.open_iter(it, a0);
                 self.each(it, v, |tx, _| {
@@ -1662,7 +1656,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let ok = self.label();
                 self.branch(have, true, ok);
                 if matches!(fw.ret, Some(Rep::Ref | Rep::Lib | Rep::Addr) | None) {
-                    self.load(best, Const::Nil);
+                    self.constant(best, Const::Nil);
                 } else {
                     self.throw_new("System.InvalidOperationException", NO_ELEMENTS);
                 }
@@ -1696,18 +1690,18 @@ impl<'g, 'r> Tx<'g, 'r> {
                 if !self.linq_framework(&grouped, a0, n)? { return Err("Enumerable.ToLookup over this GroupBy shape".to_string()); }
                 let (it, group, map, p, k) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(3), self.tmp(1));
                 self.open_iter(it, a0);
-                self.svc(Service::New, map, map, 0, abi::MAP);
+                self.emit(Op::New { dst: map, kind: abi::MAP, items: vec![] });
                 self.apply_keying(map, keying);
                 self.each(it, group, |tx, _| {
                     tx.copy(p, group);
-                    tx.load(p + 1, text(GROUP_KEY));
-                    tx.intr(k, I::RawGet, p, 2);
+                    tx.constant(p + 1, Const::text(GROUP_KEY));
+                    tx.library(k, I::RawGet, [p, p + 1]);
                     tx.copy(p, map);
                     tx.copy(p + 1, k);
                     tx.copy(p + 2, group);
-                    tx.intr(k, I::MapSet, p, 3);
+                    tx.library(k, I::MapSet, [p, p + 1, p + 2]);
                 });
-                self.name_table(map, text(LOOKUP_NAME));
+                self.name_table(map, Const::text(LOOKUP_NAME));
                 self.copy(a0, map);
             }
             ("Zip", 2) => {
@@ -1729,8 +1723,8 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("Count" | "LongCount", 1 | 2) => {
                 let (it, v, c, f, one, r) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
                 let wide = matches!(fw.ret, Some(Rep::I8));
-                self.load(c, if wide { Const::Int(0) } else { Const::Int32(0) });
-                self.load(one, if wide { Const::Int(1) } else { Const::Int32(1) });
+                self.constant(c, if wide { Const::Int(0) } else { Const::Int32(0) });
+                self.constant(one, if wide { Const::Int(1) } else { Const::Int32(1) });
                 if n == 2 { self.copy(f, a0 + 1); }
                 self.open_iter(it, a0);
                 self.each(it, v, |tx, _| {
@@ -1738,10 +1732,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                         let skip = tx.label();
                         tx.call1(r, f, v);
                         tx.branch(r, false, skip);
-                        tx.arith(c, c, one, 0);
+                        tx.binary(c, Arith::Add, c, one);
                         tx.bind(skip);
                     } else {
-                        tx.arith(c, c, one, 0);
+                        tx.binary(c, Arith::Add, c, one);
                     }
                 });
                 self.copy(a0, c);
@@ -1752,7 +1746,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 if ps.iter().any(|p| p.contains("Nullable")) && ret == Rep::Ref {
                     let init = if average { Const::Num(0.0) } else if ps.iter().any(|p| p.contains("i8")) { Const::Int(0) } else if ps.iter().any(|p| p.contains("r8")) { Const::Num(0.0) } else if ps.iter().any(|p| p.contains("r4")) { Const::Float32(0.0) } else { Const::Int32(0) };
                     let (it, v, acc, f, x, cnt, one) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
-                    self.load(acc, init);
+                    self.constant(acc, init);
                     self.int32(cnt, 0);
                     self.int32(one, 1);
                     if n == 2 { self.copy(f, a0 + 1); }
@@ -1761,19 +1755,19 @@ impl<'g, 'r> Tx<'g, 'r> {
                         let skip = tx.label();
                         if n == 2 { tx.call1(x, f, v); } else { tx.copy(x, v); }
                         tx.branch_nil(x, true, skip);
-                        if average { tx.convert(x, x, abi::NUM, 0); }
-                        tx.arith(acc, acc, x, 0);
-                        tx.arith(cnt, cnt, one, 0);
+                        if average { tx.convert(x, x, abi::NUM, Narrow::Wrap); }
+                        tx.binary(acc, Arith::Add, acc, x);
+                        tx.binary(cnt, Arith::Add, cnt, one);
                         tx.bind(skip);
                     });
                     if average {
                         let (some, end) = (self.label(), self.label());
                         self.branch(cnt, true, some);
-                        self.load(acc, Const::Nil);
+                        self.constant(acc, Const::Nil);
                         self.jump(end);
                         self.bind(some);
-                        self.convert(cnt, cnt, abi::NUM, 0);
-                        self.arith(acc, acc, cnt, 3);
+                        self.convert(cnt, cnt, abi::NUM, Narrow::Wrap);
+                        self.binary(acc, Arith::Div, acc, cnt);
                         self.bind(end);
                     }
                     self.copy(a0, acc);
@@ -1781,24 +1775,24 @@ impl<'g, 'r> Tx<'g, 'r> {
                 }
                 if matches!(ret, Rep::Ref | Rep::Struct(_) | Rep::Lib | Rep::Addr) { return Err(format!("Enumerable.{name} over a nullable or decimal result")); }
                 let (it, v, acc, f, x, cnt, one) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
-                if average { self.load(acc, Const::Num(0.0)); } else { self.load(acc, Self::default_const(ret)); }
+                if average { self.constant(acc, Const::Num(0.0)); } else { self.constant(acc, Self::default_const(ret)); }
                 self.int32(cnt, 0);
                 self.int32(one, 1);
                 if n == 2 { self.copy(f, a0 + 1); }
                 self.open_iter(it, a0);
                 self.each(it, v, |tx, _| {
                     if n == 2 { tx.call1(x, f, v); } else { tx.copy(x, v); }
-                    if average { tx.convert(x, x, abi::NUM, 0); }
-                    tx.arith(acc, acc, x, 0);
-                    tx.arith(cnt, cnt, one, 0);
+                    if average { tx.convert(x, x, abi::NUM, Narrow::Wrap); }
+                    tx.binary(acc, Arith::Add, acc, x);
+                    tx.binary(cnt, Arith::Add, cnt, one);
                 });
                 if average {
                     let ok = self.label();
                     self.branch(cnt, true, ok);
                     self.throw_new("System.InvalidOperationException", NO_ELEMENTS);
                     self.bind(ok);
-                    self.convert(cnt, cnt, abi::NUM, 0);
-                    self.arith(acc, acc, cnt, 3);
+                    self.convert(cnt, cnt, abi::NUM, Narrow::Wrap);
+                    self.binary(acc, Arith::Div, acc, cnt);
                     self.normalize(acc, ret);
                 }
                 self.copy(a0, acc);
@@ -1810,7 +1804,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let order = if numeric { None } else { Some(self.order_function(elem.ok_or("Enumerable.Min without an element type")?)?) };
                 let (it, v, best, have, f, x, c) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
                 self.int32(have, 0);
-                self.load(best, Const::Nil);
+                self.constant(best, Const::Nil);
                 if n == 2 { self.copy(f, a0 + 1); }
                 self.open_iter(it, a0);
                 self.each(it, v, |tx, _| {
@@ -1829,7 +1823,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 if numeric || matches!(fw.ret, Some(Rep::Struct(_))) {
                     self.throw_new("System.InvalidOperationException", NO_ELEMENTS);
                 } else {
-                    self.load(best, Const::Nil);
+                    self.constant(best, Const::Nil);
                 }
                 self.bind(ok);
                 self.copy(a0, best);
@@ -1865,7 +1859,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(x, a0 + 1);
                 self.open_iter(it, a0);
                 self.int32(res, 0);
-                self.load(eqf, Const::Nil);
+                self.constant(eqf, Const::Nil);
                 let plain = self.label();
                 self.branch_nil(keying, true, plain);
                 self.element(eqf, keying, 1);
@@ -1896,13 +1890,13 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.int32(found, 0);
                 self.each(it, v, |tx, end| {
                     let skip = tx.label();
-                    tx.compare(c, i, idx, EQ);
+                    tx.compare(c, Compare::Eq, i, idx);
                     tx.branch(c, false, skip);
                     tx.copy(res, v);
                     tx.int32(found, 1);
                     tx.jump(end);
                     tx.bind(skip);
-                    tx.arith(i, i, one, 0);
+                    tx.binary(i, Arith::Add, i, one);
                 });
                 let have = self.label();
                 self.branch(found, true, have);
@@ -1918,7 +1912,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let eq = self.g.equality_function()?;
                 let keying = self.keying_arg(cmp_at, a0, key_t)?;
                 let eqf = self.tmp(1);
-                self.load(eqf, Const::Nil);
+                self.constant(eqf, Const::Nil);
                 let plain = self.label();
                 self.branch_nil(keying, true, plain);
                 self.element(eqf, keying, 1);
@@ -1986,16 +1980,16 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub(super) fn group_key(&mut self, a0: usize) {
         let p = self.tmp(2);
         self.copy(p, a0);
-        self.load(p + 1, text(GROUP_KEY));
-        self.intr(a0, I::RawGet, p, 2);
+        self.constant(p + 1, Const::text(GROUP_KEY));
+        self.library(a0, I::RawGet, [p, p + 1]);
     }
 
     /// Whether `R(reg)` is a lazy query of this module.
     pub(super) fn is_query(&mut self, dst: usize, reg: usize) {
         let p = self.tmp(2);
         self.copy(p, reg);
-        self.load(p + 1, text(MAKER));
-        self.intr(dst, I::RawGet, p, 2);
+        self.constant(p + 1, Const::text(MAKER));
+        self.library(dst, I::RawGet, [p, p + 1]);
     }
 
     /// The default member of a comparer, for the receiver that is the absent comparer.

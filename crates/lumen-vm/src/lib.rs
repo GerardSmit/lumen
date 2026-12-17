@@ -32,6 +32,8 @@ pub mod math;
 
 #[cfg(any(feature = "hosted", feature = "portable-bytecode"))]
 pub mod bytecode;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub mod ir;
 #[cfg(feature = "heap")]
 pub mod collect;
 #[cfg(any(feature = "hosted", feature = "portable-coro"))]

@@ -1,0 +1,676 @@
+//! Which variables closures share, and which can be read before they are set.
+//!
+//! The walk visits a program in the order the compiler writes it, so "before" means the same here
+//! as there. Scopes are known by the syntax node that opens them.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::ast::*;
+use crate::interpreter::{collect_hoist_ops, hoisted_names, pattern_idents, unwrap_export};
+
+pub(super) const THIS: &str = "this";
+pub(super) const NEW_TARGET: &str = "new.target";
+pub(super) const ARGUMENTS: &str = "arguments";
+pub(super) const DEFAULT: &str = "*default*";
+/// The object of a `with` statement.
+pub(super) const WITH: &str = "%with";
+/// The object literal whose parent `super` means.
+pub(super) const HOME: &str = "%home";
+/// The prototype object of a class, and the class.
+pub(super) const PROTOTYPE: &str = "%prototype";
+pub(super) const CLASS: &str = "%class";
+/// What a class extends.
+pub(super) const PARENT: &str = "%parent";
+/// The function that defines the fields of an instance.
+pub(super) const FIELDS: &str = "%fields";
+/// What decorators of a class left to run on every instance, and on the class.
+pub(super) const INITIALIZERS: &str = "%initializers";
+pub(super) const CLASS_INITIALIZERS: &str = "%class-initializers";
+
+/// What opens a scope. A node and its first child can have one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Opens { Module, Function, Name, Block, Loop, Catch, Class, Fields, Static, Home, With }
+
+pub(super) type Node = *const ();
+pub(super) type Id = (Opens, Node);
+
+pub(super) fn node<T: ?Sized>(n: &T) -> Node { (n as *const T).cast() }
+pub(super) fn id<T: ?Sized>(opens: Opens, n: &T) -> Id { (opens, node(n)) }
+
+/// The computed key of a class member, evaluated once.
+pub(super) fn key_name(member: usize) -> String { format!("%key{member}") }
+/// The functions that decorators put between the initial value of a member and the member.
+pub(super) fn transforms_name(member: usize) -> String { format!("%transforms{member}") }
+
+#[derive(Default)]
+pub(super) struct Facts {
+    shared: HashSet<(Id, String)>,
+    early: HashSet<(Id, String)>,
+    /// Programs in constant text, by the arguments they are written in.
+    pub texts: HashMap<Node, Text>,
+    /// Variables that `eval` adds to a function.
+    pub evaluated: HashMap<Id, Vec<String>>,
+    /// Source position and reason of everything that cannot be compiled.
+    pub errors: Vec<(u32, String)>,
+}
+
+#[derive(Clone)]
+pub(super) enum Text {
+    Program { body: Rc<Vec<Stmt>>, strict: bool },
+    Function(Rc<Function>),
+    /// The text is not a program.
+    Malformed(String),
+}
+
+impl Facts {
+    /// A closure uses the variable.
+    pub fn shared(&self, scope: Id, name: &str) -> bool { self.shared.contains(&(scope, name.to_string())) }
+    /// Something can read the variable before its declaration ran.
+    pub fn early(&self, scope: Id, name: &str) -> bool { self.early.contains(&(scope, name.to_string())) }
+}
+
+/// The names a statement list declares for its block, functions aside.
+pub(super) fn lexical_names<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<(String, DeclKind)> {
+    let mut out = Vec::new();
+    for stmt in stmts {
+        match unwrap_export(stmt) {
+            Stmt::VarDecl { kind, decls } if *kind != DeclKind::Var => declared(*kind, decls, &mut out),
+            Stmt::ClassDecl(c) => out.push((c.name.clone().unwrap_or_else(|| DEFAULT.into()), DeclKind::Let)),
+            Stmt::Expr(_) if matches!(stmt, Stmt::ExportDefault(_)) => out.push((DEFAULT.into(), DeclKind::Const)),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(super) fn declared(kind: DeclKind, decls: &[(Pattern, Option<Expr>)], out: &mut Vec<(String, DeclKind)>) {
+    for (pattern, _) in decls { out.extend(names_in(pattern).into_iter().map(|n| (n, kind))); }
+}
+
+pub(super) fn names_in(pattern: &Pattern) -> Vec<String> {
+    let mut names = Vec::new();
+    pattern_idents(pattern, &mut names);
+    names
+}
+
+pub(super) fn unlabeled(mut stmt: &Stmt) -> &Stmt {
+    while let Stmt::Labeled { body, .. } = stmt { stmt = body; }
+    stmt
+}
+
+/// The functions a block declares.
+pub(super) fn block_functions<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<Rc<Function>> {
+    stmts.into_iter().filter_map(|s| match unlabeled(s) { Stmt::FuncDecl(f) if f.name.is_some() => Some(f.clone()), _ => None }).collect()
+}
+
+/// Every name the parameters bind.
+pub(super) fn parameter_names(f: &Function) -> Vec<String> { f.params.iter().flat_map(|p| names_in(&p.pattern)).collect() }
+
+/// The constructor a class spells out.
+pub(super) fn constructor(class: &Class) -> Option<&Rc<Function>> {
+    class.members.iter().find(|m| m.kind == MemberKind::Constructor).and_then(|m| m.func.as_ref())
+}
+
+/// Whether an initializer gives instances this member.
+pub(super) fn is_instance_field(m: &ClassMember) -> bool {
+    !m.is_static && matches!(m.kind, MemberKind::Field | MemberKind::Accessor)
+}
+
+pub(super) fn is_decorated(class: &Class) -> bool {
+    !class.decorators.is_empty() || class.members.iter().any(|m| !m.decorators.is_empty())
+}
+
+/// The scope that names an object literal for `super` in its methods.
+pub(super) fn object_home(props: &[PropDef]) -> Option<Id> {
+    let methods: Vec<_> = props.iter().filter_map(|p| match p {
+        PropDef::Method { func, .. } | PropDef::Getter { func, .. } | PropDef::Setter { func, .. } => Some(func),
+        _ => None,
+    }).collect();
+    let first = methods.first().map(|f| id(Opens::Home, &***f));
+    if methods.iter().any(|f| f.may_use_home()) { first } else { None }
+}
+
+/// The text an expression always has.
+pub(super) fn constant_text(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Str(s) => Some(s.to_string()),
+        Expr::Paren(e) | Expr::ToStr(e) => constant_text(e),
+        Expr::Binary { op: "+", left, right } => Some(constant_text(left)? + &constant_text(right)?),
+        _ => None,
+    }
+}
+
+/// Call `f` with `e` and everything in it that runs with it, until `f` returns true.
+pub(super) fn any(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    fn items(list: &[ArrayElem], f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+        list.iter().any(|i| match i { ArrayElem::Item(e) | ArrayElem::Spread(e) => any(e, f), ArrayElem::Hole => false })
+    }
+    fn key(k: &PropKey, f: &mut dyn FnMut(&Expr) -> bool) -> bool { matches!(k, PropKey::Computed(e) if any(e, f)) }
+    if f(e) { return true; }
+    match e {
+        Expr::Paren(a) | Expr::ToStr(a) | Expr::Await(a) | Expr::OptionalChain(a) | Expr::Unary { arg: a, .. }
+        | Expr::Update { arg: a, .. } | Expr::Member { obj: a, .. } | Expr::PrivateIn { obj: a, .. } => any(a, f),
+        Expr::Array(list) => items(list, f),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            PropDef::KeyValue { key: k, value } | PropDef::Cover { key: k, value } => key(k, f) || any(value, f),
+            PropDef::Method { key: k, .. } | PropDef::Getter { key: k, .. } | PropDef::Setter { key: k, .. } => key(k, f),
+            PropDef::Spread(e) | PropDef::Proto(e) => any(e, f),
+        }),
+        Expr::Class(c) => {
+            c.superclass.as_deref().is_some_and(|e| any(e, f)) || c.decorators.iter().any(|e| any(e, f))
+                || c.members.iter().any(|m| {
+                    key(&m.key, f) || m.decorators.iter().any(|e| any(e, f)) || m.value.as_ref().is_some_and(|e| any(e, f))
+                })
+        }
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| any(e, f)),
+        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => any(left, f) || any(right, f),
+        Expr::Assign { target, value, .. } => any(target, f) || any(value, f),
+        Expr::Cond { test, cons, alt } => any(test, f) || any(cons, f) || any(alt, f),
+        Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => any(callee, f) || items(args, f),
+        Expr::Index { obj, index, .. } => any(obj, f) || any(index, f),
+        Expr::Seq(list) => list.iter().any(|e| any(e, f)),
+        Expr::TaggedTemplate { tag, subs, .. } => any(tag, f) || subs.iter().any(|e| any(e, f)),
+        Expr::ImportCall { spec, options, .. } => any(spec, f) || options.as_deref().is_some_and(|e| any(e, f)),
+        _ => false,
+    }
+}
+
+/// Whether evaluating `e` can change the variable `name` of this function.
+pub(super) fn assigns(e: &Expr, name: &str) -> bool {
+    any(e, &mut |e| match e {
+        Expr::Assign { target, .. } | Expr::Update { arg: target, .. } => {
+            any(target, &mut |t| matches!(t, Expr::Ident(n) if n == name))
+        }
+        Expr::Class(c) => c.members.iter().any(|m| m.kind == MemberKind::StaticBlock),
+        Expr::Call { callee, .. } => matches!(&**callee, Expr::Ident(n) if n == "eval"),
+        _ => false,
+    })
+}
+
+struct Scope {
+    id: Id,
+    function: usize,
+    /// Whether each name is set.
+    names: HashMap<String, bool>,
+    /// A declaration here can be skipped, so its name is never known to be set.
+    skips: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Scan {
+    pub facts: Facts,
+    scopes: Vec<Scope>,
+    /// The running functions, innermost last.
+    functions: Vec<usize>,
+    count: usize,
+    strict: Vec<bool>,
+}
+
+impl Scan {
+    fn open(&mut self, id: Id, names: impl IntoIterator<Item = (String, bool)>) {
+        let function = self.here();
+        let mut scope = Scope { id, function, names: HashMap::new(), skips: false };
+        for (name, set) in names { *scope.names.entry(name).or_default() |= set; }
+        self.scopes.push(scope);
+    }
+    fn close(&mut self) { self.scopes.pop(); }
+    fn enter(&mut self, strict: bool) {
+        self.count += 1;
+        self.functions.push(self.count);
+        self.strict.push(strict);
+    }
+    fn exit(&mut self) {
+        self.functions.pop();
+        self.strict.pop();
+    }
+    fn here(&self) -> usize { self.functions.last().copied().unwrap_or(0) }
+
+    fn refer(&mut self, name: &str) {
+        let here = self.here();
+        for scope in self.scopes.iter().rev() {
+            if scope.id.0 == Opens::With && scope.function != here { self.facts.shared.insert((scope.id, WITH.into())); }
+            let Some(&set) = scope.names.get(name) else { continue };
+            let found = (scope.id, name.to_string());
+            if !set { self.facts.early.insert(found.clone()); }
+            if scope.function != here { self.facts.shared.insert(found); }
+            return;
+        }
+    }
+
+    /// The declaration of `name` ran.
+    fn set(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.iter_mut().rev().find(|s| s.names.contains_key(name)) {
+            if !scope.skips { scope.names.insert(name.into(), true); }
+        }
+    }
+
+    /// A module, or a script whose variables are those of the program. `published` are the names
+    /// that others read.
+    pub fn module(&mut self, body: &Vec<Stmt>, strict: bool, published: impl Iterator<Item = String>) {
+        self.enter(strict);
+        let at = id(Opens::Module, body);
+        self.facts.shared.extend(published.map(|n| (at, n)));
+        self.open(at, [(THIS.to_string(), true)]);
+        self.body(body, strict, &[]);
+        self.close();
+        self.exit();
+    }
+
+    /// The statements of a function or module, in the scope that is open.
+    fn body(&mut self, body: &[Stmt], strict: bool, params: &[String]) {
+        let Some(at) = self.scopes.len().checked_sub(1) else { return };
+        let mut functions = Vec::new();
+        for op in collect_hoist_ops(body, strict, params) {
+            let (name, f) = match op {
+                HoistOp::Var(n) | HoistOp::VarForce(n) | HoistOp::AnnexB(n, _) => (n, None),
+                HoistOp::Fn(n, f) => (n, Some(f)),
+            };
+            self.scopes[at].names.insert(name, true);
+            functions.extend(f);
+        }
+        for name in self.facts.evaluated.get(&self.scopes[at].id).cloned().unwrap_or_default() {
+            self.scopes[at].names.insert(name, true);
+        }
+        for (name, _) in lexical_names(body) { self.scopes[at].names.entry(name).or_insert(false); }
+        functions.iter().for_each(|f| self.function(f));
+        body.iter().for_each(|s| self.stmt(s));
+    }
+
+    fn function(&mut self, f: &Rc<Function>) { self.function_with(f, false) }
+
+    fn function_with(&mut self, f: &Rc<Function>, derived: bool) {
+        let own = f.name.as_ref().filter(|_| f.is_fn_expr && !f.is_arrow);
+        if let Some(name) = own { self.open(id(Opens::Name, &**f), [(name.clone(), true)]); }
+        self.enter(f.is_strict);
+        let mut names = Vec::new();
+        if !f.is_arrow {
+            names.extend([(THIS.to_string(), !derived), (NEW_TARGET.to_string(), true)]);
+            if f.scan_flags() & SCAN_ARGUMENTS != 0 { names.push((ARGUMENTS.to_string(), true)); }
+        }
+        let params = parameter_names(f);
+        names.extend(params.iter().map(|n| (n.clone(), true)));
+        self.open(id(Opens::Function, &**f), names);
+        for p in &f.params {
+            if let Some(d) = &p.default { self.expr(d); }
+            self.pattern(&p.pattern, false);
+        }
+        self.body(&f.body(), f.is_strict, &params);
+        self.close();
+        self.exit();
+        if own.is_some() { self.close(); }
+    }
+
+    /// Open the scope of a statement list and visit the functions it declares.
+    fn block<'a>(&mut self, at: Id, stmts: impl IntoIterator<Item = &'a Stmt> + Clone, extra: Vec<String>, skips: bool) {
+        let mut names: Vec<_> = lexical_names(stmts.clone()).into_iter().map(|(n, _)| (n, false)).collect();
+        let functions = block_functions(stmts);
+        names.extend(functions.iter().filter_map(|f| f.name.clone()).chain(extra).map(|n| (n, true)));
+        self.open(at, names);
+        if let Some(scope) = self.scopes.last_mut() { scope.skips = skips; }
+        functions.iter().for_each(|f| self.function(f));
+    }
+
+    fn list(&mut self, at: Id, stmts: &[Stmt], extra: Vec<String>) {
+        self.block(at, stmts, extra, false);
+        stmts.iter().for_each(|s| self.stmt(s));
+        self.close();
+    }
+
+    fn decls(&mut self, kind: DeclKind, decls: &[(Pattern, Option<Expr>)]) {
+        for (pattern, value) in decls {
+            if let Some(v) = value { self.expr(v); }
+            self.pattern(pattern, kind == DeclKind::Var && value.is_some());
+            if kind != DeclKind::Var { names_in(pattern).iter().for_each(|n| self.set(n)); }
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Expr(e) => {
+                self.expr(e);
+                // A constructor whose own statement calls its parent has a receiver from here on.
+                if matches!(e, Expr::Call { callee, .. } if matches!(**callee, Expr::Super)) {
+                    let here = self.here();
+                    if let Some(scope) = self.scopes.last_mut() {
+                        if scope.id.0 == Opens::Function && scope.function == here && scope.names.contains_key(THIS) {
+                            scope.names.insert(THIS.into(), true);
+                        }
+                    }
+                }
+            }
+            Stmt::VarDecl { kind, decls } => self.decls(*kind, decls),
+            Stmt::FuncDecl(_) | Stmt::Empty | Stmt::Debugger | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_)
+            | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } => {}
+            Stmt::Return(e) => e.iter().for_each(|e| self.expr(e)),
+            Stmt::Throw(e) => self.expr(e),
+            Stmt::If { test, cons, alt } => {
+                self.expr(test);
+                self.branch(cons);
+                if let Some(a) = alt { self.branch(a); }
+            }
+            Stmt::Block(body) => self.list(id(Opens::Block, body), body, vec![]),
+            Stmt::While { test, body } => {
+                self.expr(test);
+                self.branch(body);
+            }
+            Stmt::DoWhile { body, test } => {
+                self.branch(body);
+                self.expr(test);
+            }
+            Stmt::For { init, test, update, body } => {
+                let mut names = Vec::new();
+                if let Some(ForInit::VarDecl { kind, decls }) = init.as_deref() {
+                    if *kind != DeclKind::Var { declared(*kind, decls, &mut names); }
+                }
+                let at = init.as_deref().filter(|_| !names.is_empty()).map(|i| id(Opens::Loop, i));
+                if let Some(at) = at { self.open(at, names.into_iter().map(|(n, _)| (n, false))); }
+                match init.as_deref() {
+                    Some(ForInit::VarDecl { kind, decls }) => self.decls(*kind, decls),
+                    Some(ForInit::Expr(e)) => self.expr(e),
+                    None => {}
+                }
+                if let Some(t) = test { self.expr(t); }
+                self.branch(body);
+                if let Some(u) = update { self.expr(u); }
+                if at.is_some() { self.close(); }
+            }
+            Stmt::ForInOf { decl, left, right, body, .. } => {
+                let own = matches!(decl, Some(k) if *k != DeclKind::Var);
+                let names = if own { names_in(left) } else { vec![] };
+                self.open(id(Opens::Loop, left), names.iter().map(|n| (n.clone(), false)));
+                self.expr(right);
+                self.pattern(left, !own);
+                names.iter().for_each(|n| self.set(n));
+                self.branch(body);
+                self.close();
+            }
+            Stmt::Try { block, handler, finalizer } => {
+                self.list(id(Opens::Block, block), block, vec![]);
+                if let Some(h) = handler {
+                    self.block(id(Opens::Catch, &**h), &h.1, h.0.iter().flat_map(names_in).collect(), false);
+                    if let Some(p) = &h.0 { self.pattern(p, false); }
+                    h.1.iter().for_each(|s| self.stmt(s));
+                    self.close();
+                }
+                if let Some(f) = finalizer { self.list(id(Opens::Block, f), f, vec![]); }
+            }
+            Stmt::Switch { disc, cases } => {
+                self.expr(disc);
+                self.block(id(Opens::Block, cases), cases.iter().flat_map(|c| &c.body), vec![], true);
+                cases.iter().filter_map(|c| c.test.as_ref()).for_each(|t| self.expr(t));
+                cases.iter().flat_map(|c| &c.body).for_each(|s| self.stmt(s));
+                self.close();
+            }
+            Stmt::Labeled { body, .. } => self.branch(body),
+            Stmt::With { obj, body } => {
+                self.expr(obj);
+                self.open(id(Opens::With, obj), []);
+                self.branch(body);
+                self.close();
+            }
+            Stmt::ClassDecl(c) => {
+                self.class(c);
+                self.set(c.name.as_deref().unwrap_or(DEFAULT));
+            }
+            Stmt::ExportDecl(inner) => self.stmt(inner),
+            Stmt::ExportDefault(inner) => {
+                self.stmt(inner);
+                if matches!(**inner, Stmt::Expr(_)) { self.set(DEFAULT); }
+            }
+        }
+    }
+
+    /// A statement that is the body of another one. A function declared there has its own block.
+    fn branch(&mut self, s: &Stmt) {
+        if !matches!(s, Stmt::FuncDecl(_)) { return self.stmt(s); }
+        self.block(id(Opens::Block, s), [s], vec![], false);
+        self.close();
+    }
+
+    fn key(&mut self, key: &PropKey) {
+        if let PropKey::Computed(e) = key { self.expr(e); }
+    }
+
+    /// The expressions in a pattern, and its names when it assigns them.
+    fn pattern(&mut self, p: &Pattern, assigns: bool) {
+        match p {
+            Pattern::Ident(n) => if assigns { self.refer(n); },
+            Pattern::Array(elems) => for e in elems {
+                match e {
+                    ArrayPatElem::Hole => {}
+                    ArrayPatElem::Elem { pattern, default } => {
+                        default.iter().for_each(|d| self.expr(d));
+                        self.pattern(pattern, assigns);
+                    }
+                    ArrayPatElem::Rest(p) => self.pattern(p, assigns),
+                }
+            },
+            Pattern::Object(o) => {
+                for p in &o.props {
+                    self.key(&p.key);
+                    p.default.iter().for_each(|d| self.expr(d));
+                    self.pattern(&p.value, assigns);
+                }
+                if let (true, Some(n)) = (assigns, &o.rest) { self.refer(n); }
+            }
+            Pattern::Member(e) => self.expr(e),
+        }
+    }
+
+    fn args(&mut self, args: &[ArrayElem]) {
+        for a in args {
+            if let ArrayElem::Item(e) | ArrayElem::Spread(e) = a { self.expr(e); }
+        }
+    }
+
+    fn declares(&self, name: &str) -> bool { self.scopes.iter().any(|s| s.names.contains_key(name)) }
+
+    /// A program in constant text becomes part of this one.
+    fn text(&mut self, args: &Vec<ArrayElem>, pos: u32, evaluates: bool) {
+        let at = node(args);
+        if self.facts.texts.contains_key(&at) { return self.scan_text(at); }
+        // `eval` returns anything that is not text.
+        let plain = |e: &Expr| matches!(e, Expr::Num(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Func(_) | Expr::Object(_) | Expr::Array(_));
+        if evaluates && args.first().is_none_or(|a| matches!(a, ArrayElem::Item(e) if plain(e))) { return; }
+        let parts: Option<Vec<String>> = args.iter()
+            .map(|a| match a { ArrayElem::Item(e) => constant_text(e), _ => None })
+            .collect();
+        let Some(parts) = parts else {
+            self.facts.errors.push((pos, "the text of a program must be constant, because a compiled program has no compiler".into()));
+            return;
+        };
+        let strict = self.strict.last().copied().unwrap_or(false);
+        let inside = self.declares(NEW_TARGET);
+        let parsed = crate::parser::with_eager_bodies(|| {
+            if evaluates {
+                return crate::parser::parse_script_eval(&parts[0], strict, inside, inside, &[]).map(|body| {
+                    let directive = matches!(body.first(), Some(Stmt::Expr(Expr::Str(s))) if &**s == "use strict");
+                    Text::Program { body: Rc::new(body), strict: strict || directive }
+                });
+            }
+            let (body, params) = parts.split_last().map_or(("", &[][..]), |(b, p)| (b.as_str(), p));
+            let source = format!("(function anonymous({}\n) {{\n{body}\n}})", params.join(","));
+            crate::parser::parse_dynamic_function(&source).map(|body| {
+                let mut found = None;
+                for s in &body {
+                    if let Stmt::Expr(e) = s {
+                        any(e, &mut |e| { if let Expr::Func(f) = e { found = Some(f.clone()); } found.is_some() });
+                    }
+                }
+                found.map_or(Text::Malformed("not a function".into()), Text::Function)
+            })
+        });
+        let text = parsed.unwrap_or_else(|e| Text::Malformed(e.message));
+        if let Text::Program { body, strict: false } = &text {
+            let hoisted = hoisted_names(&collect_hoist_ops(body, false, &[]));
+            let owner = self.scopes.iter().rev().find(|s| matches!(s.id.0, Opens::Function | Opens::Module));
+            if let (Some(owner), false) = (owner, hoisted.is_empty()) {
+                self.facts.evaluated.entry(owner.id).or_default().extend(hoisted);
+            }
+        }
+        self.facts.texts.insert(at, text);
+        self.scan_text(at);
+    }
+
+    fn scan_text(&mut self, at: Node) {
+        match self.facts.texts.get(&at).cloned() {
+            Some(Text::Program { body, strict }) => {
+                let ops = collect_hoist_ops(&body, strict, &[]);
+                let names = if strict { hoisted_names(&ops) } else { vec![] };
+                let lexical = lexical_names(&*body).into_iter().map(|(n, _)| (n, false));
+                self.open(id(Opens::Block, &*body), names.into_iter().map(|n| (n, true)).chain(lexical).collect::<Vec<_>>());
+                for op in &ops {
+                    if let HoistOp::Fn(n, f) = op {
+                        self.refer(n);
+                        self.function(f);
+                    }
+                }
+                body.iter().for_each(|s| self.stmt(s));
+                self.close();
+            }
+            Some(Text::Function(f)) => {
+                let outer = std::mem::take(&mut self.scopes);
+                self.function(&f);
+                self.scopes = outer;
+            }
+            _ => {}
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Num(_) | Expr::BigInt(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Regex { .. }
+            | Expr::ImportMeta => {}
+            Expr::Ident(n) => self.refer(n),
+            Expr::This => self.refer(THIS),
+            Expr::NewTarget => self.refer(NEW_TARGET),
+            Expr::Super => {
+                self.refer(THIS);
+                let literal = self.scopes.iter().rev().find_map(|s| {
+                    if s.names.contains_key(HOME) { Some(true) } else { s.names.contains_key(PROTOTYPE).then_some(false) }
+                });
+                match literal {
+                    Some(false) => [PROTOTYPE, CLASS].iter().for_each(|n| self.refer(n)),
+                    _ => self.refer(HOME),
+                }
+            }
+            Expr::Paren(a) | Expr::ToStr(a) | Expr::Await(a) | Expr::OptionalChain(a) | Expr::Unary { arg: a, .. }
+            | Expr::Update { arg: a, .. } | Expr::Member { obj: a, .. } | Expr::PrivateIn { obj: a, .. } => self.expr(a),
+            Expr::Array(list) => self.args(list),
+            Expr::Object(props) => {
+                let home = object_home(props);
+                if let Some(at) = home { self.open(at, [(HOME.to_string(), true)]); }
+                for p in props {
+                    match p {
+                        PropDef::KeyValue { key, value } | PropDef::Cover { key, value } => {
+                            self.key(key);
+                            self.expr(value);
+                        }
+                        PropDef::Method { key, func } | PropDef::Getter { key, func } | PropDef::Setter { key, func } => {
+                            self.key(key);
+                            self.function(func);
+                        }
+                        PropDef::Spread(e) | PropDef::Proto(e) => self.expr(e),
+                    }
+                }
+                if home.is_some() { self.close(); }
+            }
+            Expr::Func(f) => self.function(f),
+            Expr::Class(c) => self.class(c),
+            Expr::Yield { arg, .. } => arg.iter().for_each(|e| self.expr(e)),
+            Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            Expr::Assign { target, value, .. } => {
+                match &**target {
+                    t @ (Expr::Array(_) | Expr::Object(_)) => match crate::parser::destructuring_target(t) {
+                        Some(p) => self.pattern(&p, true),
+                        None => self.expr(t),
+                    },
+                    t => self.expr(t),
+                }
+                self.expr(value);
+            }
+            Expr::Cond { test, cons, alt } => {
+                self.expr(test);
+                self.expr(cons);
+                self.expr(alt);
+            }
+            Expr::Call { callee, args, pos, .. } => {
+                match &**callee {
+                    Expr::Super => [THIS, PROTOTYPE, PARENT, FIELDS].iter().for_each(|n| self.refer(n)),
+                    Expr::Ident(n) if n == "eval" && !self.declares(n) => self.text(args, *pos, true),
+                    Expr::Ident(n) if n == "Function" && !self.declares(n) => self.text(args, *pos, false),
+                    other => self.expr(other),
+                }
+                self.args(args);
+            }
+            Expr::New { callee, args, pos } => {
+                match &**callee {
+                    Expr::Ident(n) if n == "Function" && !self.declares(n) => self.text(args, *pos, false),
+                    other => self.expr(other),
+                }
+                self.args(args);
+            }
+            Expr::Index { obj, index, .. } => {
+                self.expr(obj);
+                self.expr(index);
+            }
+            Expr::Seq(list) => list.iter().for_each(|e| self.expr(e)),
+            Expr::TaggedTemplate { tag, subs, .. } => {
+                self.expr(tag);
+                subs.iter().for_each(|e| self.expr(e));
+            }
+            Expr::ImportCall { spec, options, .. } => {
+                self.expr(spec);
+                options.iter().for_each(|e| self.expr(e));
+            }
+        }
+    }
+
+    fn class(&mut self, c: &Rc<Class>) {
+        let fixed = [PROTOTYPE, CLASS, PARENT, FIELDS, INITIALIZERS, CLASS_INITIALIZERS];
+        let mut names: Vec<_> = fixed.iter().map(|n| (n.to_string(), true)).collect();
+        names.extend(c.name.clone().map(|n| (n, false)));
+        for (i, m) in c.members.iter().enumerate() {
+            if matches!(m.key, PropKey::Computed(_)) { names.push((key_name(i), true)); }
+            if !m.decorators.is_empty() { names.push((transforms_name(i), true)); }
+        }
+        self.open(id(Opens::Class, &**c), names);
+        c.decorators.iter().for_each(|d| self.expr(d));
+        if let Some(s) = &c.superclass { self.expr(s); }
+        for m in &c.members {
+            m.decorators.iter().for_each(|d| self.expr(d));
+            self.key(&m.key);
+            if let (Some(f), MemberKind::Method | MemberKind::Get | MemberKind::Set) = (&m.func, m.kind) { self.function(f); }
+        }
+        // The initializers of an instance run inside a function of their own.
+        self.enter(true);
+        for (i, _) in c.members.iter().enumerate().filter(|(_, m)| is_instance_field(m)) {
+            self.refer(&key_name(i));
+            self.refer(&transforms_name(i));
+        }
+        if is_decorated(c) { self.refer(INITIALIZERS); }
+        if c.superclass.is_some() { [PROTOTYPE, PARENT, FIELDS].iter().for_each(|n| self.refer(n)); }
+        self.open(id(Opens::Fields, &**c), [(THIS.to_string(), true), (NEW_TARGET.to_string(), true)]);
+        c.members.iter().filter(|m| is_instance_field(m)).filter_map(|m| m.value.as_ref()).for_each(|v| self.expr(v));
+        self.close();
+        self.exit();
+        if let Some(f) = constructor(c) { self.function_with(f, c.superclass.is_some()); }
+        if let Some(name) = &c.name { self.set(name); }
+        for m in &c.members {
+            let block = m.func.as_ref().filter(|_| m.kind == MemberKind::StaticBlock);
+            let value = m.value.as_ref().filter(|_| m.is_static);
+            if block.is_none() && value.is_none() { continue; }
+            self.open(id(Opens::Static, m), [(THIS.to_string(), true), (NEW_TARGET.to_string(), true)]);
+            self.strict.push(true);
+            if let Some(v) = value { self.expr(v); }
+            if let Some(f) = block { self.body(&f.body(), true, &[]); }
+            self.strict.pop();
+            self.close();
+        }
+        self.close();
+    }
+}

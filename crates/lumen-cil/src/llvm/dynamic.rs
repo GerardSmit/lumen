@@ -8,7 +8,6 @@
 mod arrays;
 mod calls;
 mod delegate;
-mod emit;
 mod enums;
 mod framework;
 mod il;
@@ -33,15 +32,15 @@ use crate::metadata::AsmId;
 use crate::runtime::Runtime;
 use crate::types::{FieldId, MethodId, MethodImpl, TypeId, TypeKind};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Adapter, Const, FunctionFacts, Global, Imm, Program, Step};
+use lumen_vm::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules};
+use lumen_vm::ir::{run, Args, Const, FuncId, Function, Global, Library, Module, Number, Op};
 use lumen_vm::bytecode::jit::llvm::Compiler;
-use lumen_vm::bytecode::{Insn, Proto};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
 use tx::{Tx, NULL_REFERENCE};
 
-const SYNTHETIC: u64 = 1 << 40;
+/// Functions without a method are numbered from here.
+const SYNTHETIC: FuncId = FuncId::MAX / 2;
+const INIT: FuncId = FuncId::MAX;
 pub(crate) const TOSTRING_HOOK: &str = "$tostring";
 pub(crate) const NAME_FIELD: &str = "$name";
 
@@ -86,14 +85,12 @@ pub(crate) struct Gen<'r> {
     library: BTreeMap<String, Option<String>>,
     builtin: BTreeSet<(u8, String, u32)>,
     pairs: HashSet<(TypeId, MethodId)>,
-    methods: BTreeMap<TypeId, Vec<(String, u64)>>,
+    methods: BTreeMap<TypeId, Vec<(String, FuncId)>>,
     natives: BTreeMap<TypeId, Vec<(String, Intrinsic)>>,
-    protos: HashMap<u64, Rc<Proto<Runtime>>>,
-    steps: HashMap<usize, Vec<Vec<Step>>>,
+    functions: BTreeMap<FuncId, Function>,
     pub boxes: BTreeSet<TypeId>,
     iterated: BTreeSet<TypeId>,
-    synths: BTreeMap<String, u64>,
-    asyncs: BTreeSet<usize>,
+    synths: BTreeMap<String, FuncId>,
     pub linq: bool,
     pub builders: bool,
     pub keyed: bool,
@@ -113,12 +110,12 @@ impl<'r> Gen<'r> {
         Gen {
             rt, queue: vec![], seen: HashMap::new(), current: None, classes: BTreeSet::new(), decls: BTreeSet::new(), statics: BTreeSet::new(),
             inits: BTreeSet::new(), library, builtin: BTreeSet::new(), pairs: HashSet::new(), methods: BTreeMap::new(),
-            natives: BTreeMap::new(), protos: HashMap::new(), steps: HashMap::new(), boxes: BTreeSet::new(), iterated: BTreeSet::new(), synths: BTreeMap::new(), asyncs: BTreeSet::new(), linq: false, builders: false, keyed: false, trace: false, threads: false, type_facts: false, delegates: false, reflect: false, reflect_methods: false, facts: BTreeMap::new(), typeofs: BTreeSet::new(),
+            natives: BTreeMap::new(), functions: BTreeMap::new(), boxes: BTreeSet::new(), iterated: BTreeSet::new(), synths: BTreeMap::new(), linq: false, builders: false, keyed: false, trace: false, threads: false, type_facts: false, delegates: false, reflect: false, reflect_methods: false, facts: BTreeMap::new(), typeofs: BTreeSet::new(),
         }
     }
 
     /// The key of a method whose body will be compiled.
-    pub fn want(&mut self, m: MethodId) -> Result<u64, String> {
+    pub fn want(&mut self, m: MethodId) -> Result<FuncId, String> {
         let md = self.rt.ts.method(m);
         md.check_sig()?;
         if md.imp != MethodImpl::Il {
@@ -129,36 +126,27 @@ impl<'r> Gen<'r> {
             self.queue.push(m);
             from
         });
-        Ok(u64::from(m.0))
+        Ok(m.0 as FuncId)
     }
 
     /// A constructor with IL of the program, or None for a framework one that is mapped.
-    pub fn want_ctor(&mut self, m: MethodId) -> Result<Option<u64>, String> {
+    pub fn want_ctor(&mut self, m: MethodId) -> Result<Option<FuncId>, String> {
         if self.rt.ts.is_framework(self.rt.ts.method(m).asm) { return Ok(None); }
         self.want(m).map(Some)
     }
 
-    /// A function written directly as steps, built once per name. Parameters are the
+    /// A function written here, built once per name. Parameters are the
     /// first registers.
     pub fn synth(
         &mut self, name: &str, nparams: usize, build: impl FnOnce(&mut Tx<'_, 'r>) -> Result<(), String>,
-    ) -> Result<u64, String> {
+    ) -> Result<FuncId, String> {
         if let Some(&k) = self.synths.get(name) { return Ok(k); }
-        let key = SYNTHETIC | self.synths.len() as u64;
+        let key = SYNTHETIC + self.synths.len();
         self.synths.insert(name.to_string(), key);
-        let mut tx = Tx::synthetic(self, name);
-        tx.t0 = nparams;
-        tx.tp = nparams;
-        tx.max_reg = nparams + 1;
-        tx.s0 = nparams;
+        let mut tx = Tx::synthetic(self, name, nparams);
         build(&mut tx)?;
-        tx.cut();
-        let regs = tx.max_reg;
-        let code = tx.code;
-        let (proto, lists) = code.finish(name, nparams, regs, MethodId(0))?;
-        let rc = Rc::new(proto);
-        self.steps.insert(Rc::as_ptr(&rc) as usize, lists);
-        self.protos.insert(key, rc);
+        let function = tx.code.finish()?;
+        self.functions.insert(key, function);
         Ok(key)
     }
 
@@ -223,21 +211,12 @@ impl<'r> Gen<'r> {
         if !self.rt.ts.is_framework(asm) || !has_this || name != "ToString" || !formatted { return Ok(false); }
         let n = np + 1;
         let label = format!("$mapped.{}", m.0);
-        let mut tx = Tx::synthetic(self, &label);
-        tx.t0 = n;
-        tx.tp = n;
-        tx.max_reg = n + 1;
-        tx.s0 = n;
+        let mut tx = Tx::synthetic(self, &label, n);
         let Ok(fw) = tx.fw_of(m) else { return Ok(false) };
         if !matches!(tx.framework(&fw, 0, n), Ok(true)) { return Ok(false); }
-        tx.out.push(Step::Return { src: Some(0) });
-        tx.cut();
-        let regs = tx.max_reg;
-        let code = tx.code;
-        let (proto, lists) = code.finish(&label, n, regs, MethodId(0))?;
-        let rc = Rc::new(proto);
-        self.steps.insert(Rc::as_ptr(&rc) as usize, lists);
-        self.protos.insert(u64::from(m.0), rc);
+        tx.ret([0]);
+        let function = tx.code.finish()?;
+        self.functions.insert(m.0 as FuncId, function);
         Ok(true)
     }
 
@@ -256,18 +235,15 @@ impl<'r> Gen<'r> {
     fn translate(&mut self, m: MethodId) -> Result<(), String> {
         if self.mapped_body(m)? { return Ok(()); }
         let (tx, body, _) = Tx::for_method(self, m)?;
-        let (proto, lists) = tx.lower_method(body)?;
-        let rc = Rc::new(proto);
-        let key = Rc::as_ptr(&rc) as usize;
-        if crate::async_rt::is_async(&*self.rt, m) { self.asyncs.insert(key); }
-        self.steps.insert(key, lists);
-        self.protos.insert(u64::from(m.0), rc);
+        let mut function = tx.lower_method(body)?;
+        function.traits.asynchronous = crate::async_rt::is_async(&*self.rt, m);
+        self.functions.insert(m.0 as FuncId, function);
         Ok(())
     }
 
     /// The text a value of `t` shows when formatted: its `IFormattable.ToString(null, null)`, if it has one.
     /// The function of `IFormattable.ToString(format, provider)` that `t` implements in IL.
-    pub(super) fn formattable_key(&mut self, t: TypeId) -> Result<Option<u64>, String> {
+    pub(super) fn formattable_key(&mut self, t: TypeId) -> Result<Option<FuncId>, String> {
         let Ok(iface) = self.rt.ts.known_type("System.IFormattable") else { return Ok(None) };
         if !self.rt.ts.is_assignable(t, iface) { return Ok(None); }
         let Some(decl) = self.rt.ts.method_named(iface, "ToString", 2) else { return Ok(None) };
@@ -276,16 +252,16 @@ impl<'r> Gen<'r> {
         self.want(target).map(Some)
     }
 
-    fn formattable_to_text(&mut self, t: TypeId) -> Result<Option<u64>, String> {
+    fn formattable_to_text(&mut self, t: TypeId) -> Result<Option<FuncId>, String> {
         let Some(key) = self.formattable_key(t)? else { return Ok(None) };
         let name = format!("$formattable.ToString.{}", self.rt.ts.ty(t).name);
         self.synth(&name, 1, move |tx| {
             let (w, r) = (tx.tmp(3), tx.tmp(1));
             tx.copy(w, 0);
-            tx.load(w + 1, Const::Nil);
-            tx.load(w + 2, Const::Nil);
+            tx.constant(w + 1, Const::Nil);
+            tx.constant(w + 2, Const::Nil);
             tx.call_key(key, &[w, w + 1, w + 2], Some(r));
-            tx.out.push(Step::Return { src: Some(r) });
+            tx.emit(Op::Return { values: Args::one(r) });
             Ok(())
         }).map(Some)
     }
@@ -311,7 +287,7 @@ impl<'r> Gen<'r> {
             let key = self.synth("$exception.Message", 1, |tx| {
                 let r = tx.tmp(1);
                 tx.exception_message(r, 0);
-                tx.out.push(Step::Return { src: Some(r) });
+                tx.emit(Op::Return { values: Args::one(r) });
                 Ok(())
             })?;
             self.methods.entry(t).or_default().push((slot, key));
@@ -397,7 +373,7 @@ impl<'r> Gen<'r> {
         )
     }
 
-    fn build_init(&mut self, main: MethodId) -> Result<(Proto<Runtime>, Vec<Vec<Step>>), String> {
+    fn build_init(&mut self, main: MethodId) -> Result<Function, String> {
         let mut order: Vec<TypeId> = Vec::new();
         let mut visiting = BTreeSet::new();
         fn visit(g: &mut Gen<'_>, t: TypeId, order: &mut Vec<TypeId>, seen: &mut BTreeSet<TypeId>) -> Result<(), String> {
@@ -433,7 +409,7 @@ impl<'r> Gen<'r> {
         let mut known_types = self.typeofs.clone();
         known_types.extend(self.classes.iter().copied());
         known_types.extend(self.boxes.iter().copied());
-        let mut tx = Tx::synthetic(self, "<init>");
+        let mut tx = Tx::synthetic(self, "<init>", 0);
         for (i, &t) in order.iter().enumerate() {
             let name = tx.g.rt.ts.ty(t).name.to_string();
             let bases: Vec<TypeId> = bases_of[i].iter().copied().filter(|b| order.contains(b) || tx.g.library.contains_key(&tx.g.rt.ts.ty(*b).name.to_string())).collect();
@@ -443,34 +419,31 @@ impl<'r> Gen<'r> {
                 tx.get_global(regs + k, &bn);
             }
             let cls = tx.tmp(1);
-            tx.svck(Service::NewClass, cls, regs, bases.len(), tx::text(&name));
-            tx.set_global(cls, &name);
+            tx.emit(Op::NewClass { dst: cls, name: Const::text(&name), bases: run(regs, bases.len()) });
+            tx.set_global(&name, cls);
             tx.name_class(cls, &name);
             tx.install(cls, methods.get(&t).map_or(&[][..], Vec::as_slice), natives.get(&t).map_or(&[][..], Vec::as_slice));
-            tx.cut();
         }
         for t in boxes {
             let name = tx.g.rt.ts.ty(t).name.to_string();
-            let (cls, first) = (tx.tmp(1), tx.tmp(1));
-            tx.svck(Service::NewClass, cls, first, 0, tx::text(&name));
-            tx.set_global(cls, &name);
+            let cls = tx.tmp(1);
+            tx.emit(Op::NewClass { dst: cls, name: Const::text(&name), bases: vec![] });
+            tx.set_global(&name, cls);
             tx.name_class(cls, &name);
             tx.install(cls, methods.get(&t).map_or(&[][..], Vec::as_slice), &[]);
-            tx.cut();
         }
         for (name, installed) in helpers {
-            let (cls, first) = (tx.tmp(1), tx.tmp(1));
-            tx.svck(Service::NewClass, cls, first, 0, tx::text(name));
-            tx.set_global(cls, name);
+            let cls = tx.tmp(1);
+            tx.emit(Op::NewClass { dst: cls, name: Const::text(name), bases: vec![] });
+            tx.set_global(name, cls);
             tx.install(cls, &installed, &[]);
-            tx.cut();
         }
         if type_facts { tx.emit_type_table(&known_types)?; }
         if reflect { tx.emit_reflection()?; }
         if delegates {
             let map = tx.tmp(1);
-            tx.svc(Service::New, map, map, 0, abi::MAP);
-            tx.set_global(map, tx::DELEGATES_GLOBAL);
+            tx.emit(Op::New { dst: map, kind: abi::MAP, items: vec![] });
+            tx.set_global(tx::DELEGATES_GLOBAL, map);
         }
         for name in library {
             let cls = tx.tmp(1);
@@ -480,53 +453,36 @@ impl<'r> Gen<'r> {
         for t in inits {
             let flag = format!("{}::$cctor", tx.g.rt.ts.ty(t).name);
             let r = tx.tmp(1);
-            tx.load(r, Const::Bool(false));
-            tx.set_global(r, &flag);
+            tx.constant(r, Const::Bool(false));
+            tx.set_global(&flag, r);
         }
         for f in statics {
             let rep = tx.field_rep(f)?;
             let name = tx.field_name(f);
             let r = tx.tmp(1);
             tx.default(r, rep)?;
-            if !rep.is_struct() { tx.svc(Service::NewCell, r, r, 0, 0); }
-            tx.set_global(r, &name);
+            if !rep.is_struct() { tx.emit(Op::NewCell { dst: r, src: r }); }
+            tx.set_global(&name, r);
         }
-        tx.cut();
         let owner = tx.g.rt.ts.method(main).owner;
         tx.ensure_cctor(owner, false)?;
         let key = tx.g.want(main)?;
         let takes_args = !tx.g.rt.ts.method(main).sig().params.is_empty();
         let w = tx.tmp(3);
-        tx.out.push(Step::Service { service: Service::Closure, a: w as u32, b: 0, c: 0, imm: Imm::Function(key) });
+        tx.emit(Op::Closure { dst: w, function: key, captures: vec![] });
         if takes_args {
             tx.int32(w + 2, 0);
-            tx.svck(Service::NewFilled, w + 1, w + 2, 0, Const::Nil);
-            let name = tx::text("System.String[]");
+            tx.emit(Op::NewFilled { dst: w + 1, count: w + 2, fill: Const::Nil });
+            let name = Const::text("System.String[]");
             tx.name_table(w + 1, name);
         }
         let awaited = crate::async_rt::is_async(&*tx.g.rt, main);
-        tx.svc(Service::Call, w, usize::from(takes_args) + 1, if awaited { 2 } else { 1 }, 0);
-        if awaited { tx.intr(w, Intrinsic::TaskWait, w, 1); }
+        tx.call_at(w, usize::from(takes_args), awaited);
+        if awaited { tx.library(w, Intrinsic::TaskWait, [w]); }
         tx.run_pending_threads();
-        tx.cut();
-        let regs = tx.max_reg;
-        let code = tx.code;
-        code.finish("<init>", 0, regs, main)
+        tx.code.finish()
     }
-}
 
-pub(crate) struct CilAdapter {
-    asyncs: BTreeSet<usize>,
-    protos: HashMap<u64, Rc<Proto<Runtime>>>,
-    steps: HashMap<usize, Vec<Vec<Step>>>,
-    library: Vec<(String, Option<String>)>,
-    builtin: Vec<(u8, &'static str, Intrinsic)>,
-    keyed: bool,
-    traced: Option<BTreeSet<usize>>,
-    threads: bool,
-}
-
-impl Adapter<Runtime> for CilAdapter {
     fn rules(&self) -> Rules {
         let rules = Rules::new(lumen_vm::aot_abi::ZERO_BASED, lumen_vm::aot_abi::UTF16, NumberFormat::Invariant)
             .with(Rules::MISSING_THROWS)
@@ -535,44 +491,13 @@ impl Adapter<Runtime> for CilAdapter {
             .with(Rules::TITLE_BOOLEANS)
             .with(Rules::NIL_IS_EMPTY)
             .with(Rules::COMPONENTWISE_VALUES);
-        if self.traced.is_some() { rules.with(Rules::TRACE_FRAMES) } else { rules }
+        if self.trace { rules.with(Rules::TRACE_FRAMES) } else { rules }
     }
 
-    fn constant(&self, _: &crate::value::Value) -> Option<Const> { None }
-
-    fn suspends(&self) -> bool { self.threads }
-
-    fn facts(&self, p: &Proto<Runtime>) -> FunctionFacts {
-        let key = p as *const Proto<Runtime> as usize;
-        let flags = (if self.asyncs.contains(&key) { abi::ASYNC_BODY } else { 0 })
-            | (if self.traced.as_ref().is_some_and(|t| t.contains(&key)) { abi::TRACED } else { 0 });
-        FunctionFacts { required: usize::from(p.nparams), flags, ..Default::default() }
-    }
-
-    fn extension(&self, p: &Proto<Runtime>, _pc: usize, i: &Insn) -> Result<Vec<Step>, String> {
-        let key = p as *const Proto<Runtime> as usize;
-        self.steps.get(&key).and_then(|l| l.get(i.aux as usize)).cloned()
-            .ok_or_else(|| format!("{}: unknown step list {}", p.name, i.aux))
-    }
-
-    fn function(&self, key: u64) -> Result<Rc<Proto<Runtime>>, String> {
-        self.protos.get(&key).cloned().ok_or_else(|| format!("unresolved function {key:#x}"))
-    }
-
-    fn globals(&self) -> Vec<(String, Global)> {
-        self.library.iter().map(|(n, b)| (n.clone(), Global::ErrorClass { base: b.clone() })).collect()
-    }
-
-    fn methods(&self) -> Vec<(u8, &'static str, Intrinsic)> { self.builtin.clone() }
-
-    fn hooks(&self) -> Vec<(Hook, &'static str)> {
+    fn library(&mut self) -> Library {
         let mut hooks = vec![(Hook::ToText, TOSTRING_HOOK), (Hook::Iterate, seq::ITERATE_HOOK), (Hook::Next, seq::NEXT_HOOK), (Hook::Return, seq::CLOSE_HOOK)];
         if self.keyed { hooks.extend([(Hook::Hash, keys::KEY_HASH_HOOK), (Hook::KeyEq, keys::KEY_EQ_HOOK)]); }
-        hooks
-    }
-
-    fn errors(&self) -> Vec<(u32, &'static str)> {
-        vec![
+        let errors = [
             (abi::ZERO_DIVISION, "System.DivideByZeroException"),
             (abi::OVERFLOW, "System.OverflowException"),
             (lumen_vm::aot_abi::BOUNDS, "System.IndexOutOfRangeException"),
@@ -581,7 +506,25 @@ impl Adapter<Runtime> for CilAdapter {
             (NULL_REFERENCE, "System.NullReferenceException"),
             (abi::DOMAIN, "System.FormatException"),
             (abi::MALFORMED, "System.FormatException"),
-        ]
+        ];
+        Library {
+            globals: std::mem::take(&mut self.library).into_iter().map(|(n, base)| (n, Global::ErrorClass { base })).collect(),
+            methods: std::mem::take(&mut self.builtin).into_iter()
+                .map(|(k, n, id)| (k, n, Intrinsic::from_id(id).unwrap_or(Intrinsic::ToText))).collect(),
+            hooks: hooks.into_iter().map(|(h, n)| (h, n.to_string())).collect(),
+            errors: errors.into_iter().map(|(code, n)| (code, n.to_string())).collect(),
+            ..Library::default()
+        }
+    }
+
+    /// Name the methods of the program by their source line, for stack traces.
+    fn name_frames(&mut self) {
+        for (&key, function) in &mut self.functions {
+            let m = MethodId(key as u32);
+            if key >= SYNTHETIC || self.rt.ts.is_framework(self.rt.ts.method(m).asm) { continue; }
+            function.name = self.rt.frame_line(m);
+            function.traits.traced = true;
+        }
     }
 }
 
@@ -613,26 +556,11 @@ pub(crate) fn compile(rt: &mut Runtime, id: AsmId, compiler: &mut Compiler, expo
         g.settle()?;
         if before == g.progress() { break; }
     }
-    let (init_proto, init_steps) = init;
-    let init_rc = Rc::new(init_proto);
-    g.steps.insert(Rc::as_ptr(&init_rc) as usize, init_steps);
-    let traced = g.trace.then(|| {
-        let keys: Vec<u64> = g.protos.keys().copied().filter(|&k| k < SYNTHETIC).collect();
-        let mut traced = BTreeSet::new();
-        for key in keys {
-            let m = MethodId(key as u32);
-            if g.rt.ts.is_framework(g.rt.ts.method(m).asm) { continue; }
-            let line = g.rt.frame_line(m);
-            let Some(rc) = g.protos.get_mut(&key) else { continue };
-            traced.insert(Rc::as_ptr(rc) as usize);
-            if let Some(p) = Rc::get_mut(rc) { p.name = line.into(); }
-        }
-        traced
-    });
-    let Gen { protos, steps, library, builtin, asyncs, keyed, threads, .. } = g;
-    let builtin = builtin.into_iter().map(|(k, n, i)| (k, &*Box::leak(n.into_boxed_str()), Intrinsic::from_id(i).unwrap_or(Intrinsic::ToText))).collect();
-    let adapter = CilAdapter { asyncs, protos, steps, library: library.into_iter().collect(), builtin, keyed, traced, threads };
-    let program = Program { lang: &*rt, adapter: &adapter, roots: vec![init_rc], entries };
-    compiler.add_dynamic(program)
+    if g.trace { g.name_frames(); }
+    g.functions.insert(INIT, init);
+    let mut module = Module {
+        rules: g.rules(), usual: Number::Int32, init: vec![INIT], exports: entries, suspends: g.threads, library: g.library(), ..Module::default()
+    };
+    module.link(std::mem::take(&mut g.functions))?;
+    compiler.add_program(module)
 }
-

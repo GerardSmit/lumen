@@ -17,7 +17,7 @@ struct Inspect<'a> {
 
 /// The inspected form of a table, a class or a function where the language prints values that way.
 pub(super) fn inspect_if(ctx: &Context, v: &Value) -> Res<Option<String>> {
-    if ctx.rules().has(Rules::ECMA_COERCION) { inspect(ctx, v) } else { Ok(None) }
+    if ctx.rules().has(Rules::INSPECTS_VALUES) { inspect(ctx, v) } else { Ok(None) }
 }
 
 /// The inspected form of a table, a class or a function; None for any other value.

@@ -5,7 +5,7 @@ use lumen_vm::aot_abi::dynamic::{
     self as abi, Hook, Intrinsic as I, ON_BOOL, ON_FIBER, ON_FUNCTION, ON_LIST, ON_MAP, ON_NIL, ON_NULL, ON_NUMBER, ON_OBJECT,
     ON_BIGINT, ON_BUFFER, ON_PROMISE, ON_REGEX, ON_SET, ON_SYMBOL, ON_TEXT, ON_TYPED,
 };
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Global};
+use lumen_vm::ir::{Const, Global};
 
 fn native(name: &str, id: I) -> (String, Global) {
     (name.to_string(), Global::Value(Const::Native(id)))

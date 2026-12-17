@@ -1,15 +1,16 @@
 //! A Pascal Script program as a standalone program of the dynamic tier. Global variables live in
 //! one list, procedures are published globals, and the library functions a program names become
-//! small wrapper functions whose bodies are steps over the shared intrinsics.
+//! small wrapper functions whose bodies are operations over the shared intrinsics.
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::rc::Rc;
 
-use lumen_vm::aot_abi::dynamic::{self as abi, DisplayStyle, Intrinsic, NumberFormat, Rules, Service};
+use lumen_vm::aot_abi::dynamic::{self as abi, DisplayStyle, Intrinsic, NumberFormat, Rules};
 use lumen_vm::aot_abi::{self as base, UTF16, ZERO_BASED};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Adapter, Const, FunctionFacts, Global, Program, Step};
 use lumen_vm::bytecode::jit::llvm::Compiler;
-use lumen_vm::bytecode::{Builder, Callee, Insn, Lang, Op, Proto};
+use lumen_vm::bytecode::{Builder, Callee, Insn, Lang, Op as Core, Proto};
+use lumen_vm::ir::import::{self, Facts, Source, Unit};
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, Global, Library, Narrow, Op, Operand, Results};
 
 use crate::extops::{self as ex, Bits, Conv};
 use crate::lang::PasProto;
@@ -29,20 +30,8 @@ const LIBRARY: u64 = 1 << 40;
 const MARK: &str = "\u{1}";
 const MAX_LITERAL: usize = 128;
 
-const OP_ADD: u32 = 0;
-const OP_SUB: u32 = 1;
-const OP_MUL: u32 = 2;
-const OP_DIV: u32 = 3;
-const OP_IDIV: u32 = 4;
-const OP_MOD: u32 = 5;
 const OPEN: &str = "pas.opens";
 const CLOSE: &str = "pas.closes";
-const CMP_EQ: u32 = 0;
-const CMP_NE: u32 = 1;
-const CMP_LT: u32 = 2;
-const CMP_LE: u32 = 3;
-const CMP_GT: u32 = 4;
-const CMP_GE: u32 = 5;
 
 fn proc_name(slot: usize) -> String {
     format!("pas.p.{slot}")
@@ -52,98 +41,29 @@ fn library_name(index: usize) -> String {
     format!("pas.lib.{}", LIBS[index].name)
 }
 
-fn text(s: &str) -> Const {
-    Const::Text(s.as_bytes().to_vec())
+type Out<'a> = Unit<'a, Runtime>;
+
+fn int(o: &mut Out<'_>, n: i64) -> usize {
+    let r = o.reg();
+    o.constant(r, Const::Int(n));
+    r
 }
 
-struct Out {
-    base: usize,
-    used: usize,
-    peak: usize,
-    steps: Vec<Step>,
+fn global(o: &mut Out<'_>, name: &str) -> usize {
+    let r = o.reg();
+    o.get_global(r, name);
+    r
 }
 
-impl Out {
-    fn new(base: usize) -> Self {
-        Out { base, used: 0, peak: 0, steps: Vec::new() }
-    }
-
-    fn temps(&mut self, n: usize) -> usize {
-        let first = self.base + self.used;
-        self.used += n;
-        self.peak = self.peak.max(self.used);
-        first
-    }
-
-    fn temp(&mut self) -> usize {
-        self.temps(1)
-    }
-
-    fn mark(&self) -> usize {
-        self.used
-    }
-
-    fn release(&mut self, mark: usize) {
-        self.used = mark;
-    }
-
-    fn svc(&mut self, service: Service, a: usize, b: usize, c: usize, imm: u32) {
-        self.steps.push(Step::service(service, a, b, c, imm));
-    }
-
-    fn named(&mut self, service: Service, a: usize, b: usize, c: usize, name: &str) {
-        self.steps.push(Step::named(service, a, b, c, text(name)));
-    }
-
-    fn load(&mut self, dst: usize, value: Const) {
-        self.steps.push(Step::Load { dst, value });
-    }
-
-    fn int(&mut self, n: i64) -> usize {
-        let r = self.temp();
-        self.load(r, Const::Int(n));
-        r
-    }
-
-    fn copy(&mut self, dst: usize, src: usize) {
-        if dst != src {
-            self.svc(Service::Copy, dst, src, 0, 0);
+fn range(o: &mut Out<'_>, start: Option<usize>, stop: Option<usize>) -> usize {
+    let first = o.regs(3);
+    for (k, bound) in [start, stop, None].into_iter().enumerate() {
+        match bound {
+            Some(r) => o.copy(first + k, r),
+            None => o.constant(first + k, Const::Nil),
         }
     }
-
-    fn intrinsic(&mut self, dst: usize, id: Intrinsic, args: &[usize]) {
-        let mark = self.mark();
-        let ordered = args.windows(2).all(|w| w[1] == w[0] + 1);
-        let first = match args.first() {
-            Some(&first) if ordered => first,
-            _ => {
-                let first = self.temps(args.len());
-                for (k, &arg) in args.iter().enumerate() {
-                    self.copy(first + k, arg);
-                }
-                first
-            }
-        };
-        self.steps.push(Step::Intrinsic { dst, id, first, count: args.len() });
-        self.release(mark);
-    }
-
-    fn global(&mut self, name: &str) -> usize {
-        let r = self.temp();
-        self.named(Service::GetGlobal, r, 0, 0, name);
-        r
-    }
-
-    fn range(&mut self, start: Option<usize>, stop: Option<usize>) -> usize {
-        let first = self.temps(3);
-        for (k, bound) in [start, stop, None].into_iter().enumerate() {
-            match bound {
-                Some(r) => self.copy(first + k, r),
-                None => self.load(first + k, Const::Nil),
-            }
-        }
-        first
-    }
+    first
 }
 
 enum Body {
@@ -151,7 +71,7 @@ enum Body {
     Rounded(Intrinsic),
     Real(Intrinsic),
     Format,
-    Steps(fn(&mut Out, usize) -> Result<(), String>),
+    Ops(fn(&mut Out<'_>, usize) -> Result<(), String>),
     Program(fn(&str, u8) -> Result<Rc<Proto<Runtime>>, String>),
 }
 
@@ -172,17 +92,17 @@ static LIBS: &[Lib] = &[
     lib("int64tostr", 1, Body::Format),
     lib("floattostr", 1, Body::Format),
     lib("vartostr", 1, Body::Format),
-    lib("format", 2, Body::Steps(format_text)),
-    lib("formatfloat", 2, Body::Steps(format_float)),
-    lib("!copystr", 3, Body::Steps(copy_str)),
-    lib("midstr", 3, Body::Steps(copy_str)),
-    lib("!copyarr", 3, Body::Steps(copy_array)),
-    lib("leftstr", 2, Body::Steps(left_str)),
-    lib("rightstr", 2, Body::Steps(right_str)),
-    lib("pos", 2, Body::Steps(pos)),
-    lib("delete", 3, Body::Steps(delete)),
-    lib("insert", 3, Body::Steps(insert)),
-    lib("booltostr", 2, Body::Steps(bool_to_str)),
+    lib("format", 2, Body::Ops(format_text)),
+    lib("formatfloat", 2, Body::Ops(format_float)),
+    lib("!copystr", 3, Body::Ops(copy_str)),
+    lib("midstr", 3, Body::Ops(copy_str)),
+    lib("!copyarr", 3, Body::Ops(copy_array)),
+    lib("leftstr", 2, Body::Ops(left_str)),
+    lib("rightstr", 2, Body::Ops(right_str)),
+    lib("pos", 2, Body::Ops(pos)),
+    lib("delete", 3, Body::Ops(delete)),
+    lib("insert", 3, Body::Ops(insert)),
+    lib("booltostr", 2, Body::Ops(bool_to_str)),
     lib("uppercase", 1, Body::Intrinsic(Intrinsic::TextUpper)),
     lib("ansiuppercase", 1, Body::Intrinsic(Intrinsic::TextUpper)),
     lib("lowercase", 1, Body::Intrinsic(Intrinsic::TextLower)),
@@ -190,123 +110,123 @@ static LIBS: &[Lib] = &[
     lib("trim", 1, Body::Intrinsic(Intrinsic::TextTrim)),
     lib("trimleft", 1, Body::Intrinsic(Intrinsic::TextTrimStart)),
     lib("trimright", 1, Body::Intrinsic(Intrinsic::TextTrimEnd)),
-    lib("stringofchar", 2, Body::Steps(repeat_text)),
-    lib("replicate", 2, Body::Steps(repeat_text)),
-    lib("dupestring", 2, Body::Steps(repeat_text)),
-    lib("posex", 3, Body::Steps(pos_ex)),
-    lib("padz", 2, Body::Steps(pad_zero)),
-    lib("quotedstr", 1, Body::Steps(quoted_str)),
+    lib("stringofchar", 2, Body::Ops(repeat_text)),
+    lib("replicate", 2, Body::Ops(repeat_text)),
+    lib("dupestring", 2, Body::Ops(repeat_text)),
+    lib("posex", 3, Body::Ops(pos_ex)),
+    lib("padz", 2, Body::Ops(pad_zero)),
+    lib("quotedstr", 1, Body::Ops(quoted_str)),
     lib("comparestr", 2, Body::Intrinsic(Intrinsic::TextDifference)),
     lib("ansicomparestr", 2, Body::Intrinsic(Intrinsic::TextDifference)),
-    lib("comparetext", 2, Body::Steps(compare_text)),
-    lib("ansicomparetext", 2, Body::Steps(compare_text)),
-    lib("sametext", 2, Body::Steps(same_text)),
-    lib("startstext", 2, Body::Steps(starts_text)),
-    lib("ansistartstext", 2, Body::Steps(starts_text)),
-    lib("endstext", 2, Body::Steps(ends_text)),
-    lib("ansiendstext", 2, Body::Steps(ends_text)),
-    lib("containstext", 2, Body::Steps(contains_text)),
-    lib("ansicontainstext", 2, Body::Steps(contains_text)),
-    lib("stringreplace", 4, Body::Steps(string_replace)),
-    lib("strtobool", 1, Body::Steps(str_to_bool)),
-    lib("strtobooldef", 2, Body::Steps(str_to_bool_def)),
-    lib("strtointdef", 2, Body::Steps(parse_integer_or)),
-    lib("strtoint64def", 2, Body::Steps(parse_integer_or)),
+    lib("comparetext", 2, Body::Ops(compare_text)),
+    lib("ansicomparetext", 2, Body::Ops(compare_text)),
+    lib("sametext", 2, Body::Ops(same_text)),
+    lib("startstext", 2, Body::Ops(starts_text)),
+    lib("ansistartstext", 2, Body::Ops(starts_text)),
+    lib("endstext", 2, Body::Ops(ends_text)),
+    lib("ansiendstext", 2, Body::Ops(ends_text)),
+    lib("containstext", 2, Body::Ops(contains_text)),
+    lib("ansicontainstext", 2, Body::Ops(contains_text)),
+    lib("stringreplace", 4, Body::Ops(string_replace)),
+    lib("strtobool", 1, Body::Ops(str_to_bool)),
+    lib("strtobooldef", 2, Body::Ops(str_to_bool_def)),
+    lib("strtointdef", 2, Body::Ops(parse_integer_or)),
+    lib("strtoint64def", 2, Body::Ops(parse_integer_or)),
     lib("strtofloatdef", 2, Body::Intrinsic(Intrinsic::ParseNumber)),
-    lib("inttohex", 2, Body::Steps(int_to_hex)),
-    lib("uinttostr", 1, Body::Steps(uint_to_str)),
-    lib("uint64tostr", 1, Body::Steps(uint_to_str)),
+    lib("inttohex", 2, Body::Ops(int_to_hex)),
+    lib("uinttostr", 1, Body::Ops(uint_to_str)),
+    lib("uint64tostr", 1, Body::Ops(uint_to_str)),
     lib("random", 0, Body::Intrinsic(Intrinsic::RandomNext)),
-    lib("!randomint", 1, Body::Steps(random_int)),
-    lib("randomize", 0, Body::Steps(randomize)),
-    lib("sleep", 1, Body::Steps(sleep)),
-    lib("hi", 1, Body::Steps(hi)),
-    lib("lo", 1, Body::Steps(lo)),
-    lib("logn", 2, Body::Steps(log_n)),
+    lib("!randomint", 1, Body::Ops(random_int)),
+    lib("randomize", 0, Body::Ops(randomize)),
+    lib("sleep", 1, Body::Ops(sleep)),
+    lib("hi", 1, Body::Ops(hi)),
+    lib("lo", 1, Body::Ops(lo)),
+    lib("logn", 2, Body::Ops(log_n)),
     lib("intpower", 2, Body::Intrinsic(Intrinsic::Pow)),
-    lib("encodedate", 3, Body::Steps(encode_date)),
-    lib("encodetime", 4, Body::Steps(encode_time)),
-    lib("formatdatetime", 2, Body::Steps(format_date_time)),
-    lib("strtouint64def", 2, Body::Steps(str_to_unsigned_def)),
-    lib("encodedatetime", 7, Body::Steps(encode_date_time)),
-    lib("tryencodedate", 4, Body::Steps(try_encode_date)),
-    lib("tryencodetime", 5, Body::Steps(try_encode_time)),
-    lib("decodedate", 4, Body::Steps(decode_date)),
-    lib("decodetime", 5, Body::Steps(decode_time)),
-    lib("dayofweek", 1, Body::Steps(day_of_week)),
-    lib("datetimetounix", 1, Body::Steps(date_time_to_unix)),
-    lib("unixtodatetime", 1, Body::Steps(unix_to_date_time)),
-    lib("datetostr", 1, Body::Steps(date_to_str)),
-    lib("timetostr", 1, Body::Steps(time_to_str)),
-    lib("datetimetostr", 1, Body::Steps(date_time_to_str)),
-    lib("incday", 2, Body::Steps(inc_day)),
-    lib("inchour", 2, Body::Steps(inc_hour)),
-    lib("incminute", 2, Body::Steps(inc_minute)),
-    lib("incsecond", 2, Body::Steps(inc_second)),
-    lib("incmillisecond", 2, Body::Steps(inc_milli_second)),
-    lib("incmonth", 2, Body::Steps(inc_month)),
-    lib("daysbetween", 2, Body::Steps(days_between)),
-    lib("hoursbetween", 2, Body::Steps(hours_between)),
-    lib("minutesbetween", 2, Body::Steps(minutes_between)),
-    lib("secondsbetween", 2, Body::Steps(seconds_between)),
-    lib("dayof", 1, Body::Steps(day_of)),
-    lib("monthof", 1, Body::Steps(month_of)),
-    lib("yearof", 1, Body::Steps(year_of)),
-    lib("hourof", 1, Body::Steps(hour_of)),
-    lib("minuteof", 1, Body::Steps(minute_of)),
-    lib("secondof", 1, Body::Steps(second_of)),
-    lib("dateof", 1, Body::Steps(date_of)),
-    lib("timeof", 1, Body::Steps(time_of)),
-    lib("isleapyear", 1, Body::Steps(is_leap_year)),
+    lib("encodedate", 3, Body::Ops(encode_date)),
+    lib("encodetime", 4, Body::Ops(encode_time)),
+    lib("formatdatetime", 2, Body::Ops(format_date_time)),
+    lib("strtouint64def", 2, Body::Ops(str_to_unsigned_def)),
+    lib("encodedatetime", 7, Body::Ops(encode_date_time)),
+    lib("tryencodedate", 4, Body::Ops(try_encode_date)),
+    lib("tryencodetime", 5, Body::Ops(try_encode_time)),
+    lib("decodedate", 4, Body::Ops(decode_date)),
+    lib("decodetime", 5, Body::Ops(decode_time)),
+    lib("dayofweek", 1, Body::Ops(day_of_week)),
+    lib("datetimetounix", 1, Body::Ops(date_time_to_unix)),
+    lib("unixtodatetime", 1, Body::Ops(unix_to_date_time)),
+    lib("datetostr", 1, Body::Ops(date_to_str)),
+    lib("timetostr", 1, Body::Ops(time_to_str)),
+    lib("datetimetostr", 1, Body::Ops(date_time_to_str)),
+    lib("incday", 2, Body::Ops(inc_day)),
+    lib("inchour", 2, Body::Ops(inc_hour)),
+    lib("incminute", 2, Body::Ops(inc_minute)),
+    lib("incsecond", 2, Body::Ops(inc_second)),
+    lib("incmillisecond", 2, Body::Ops(inc_milli_second)),
+    lib("incmonth", 2, Body::Ops(inc_month)),
+    lib("daysbetween", 2, Body::Ops(days_between)),
+    lib("hoursbetween", 2, Body::Ops(hours_between)),
+    lib("minutesbetween", 2, Body::Ops(minutes_between)),
+    lib("secondsbetween", 2, Body::Ops(seconds_between)),
+    lib("dayof", 1, Body::Ops(day_of)),
+    lib("monthof", 1, Body::Ops(month_of)),
+    lib("yearof", 1, Body::Ops(year_of)),
+    lib("hourof", 1, Body::Ops(hour_of)),
+    lib("minuteof", 1, Body::Ops(minute_of)),
+    lib("secondof", 1, Body::Ops(second_of)),
+    lib("dateof", 1, Body::Ops(date_of)),
+    lib("timeof", 1, Body::Ops(time_of)),
+    lib("isleapyear", 1, Body::Ops(is_leap_year)),
     lib("reversestring", 1, Body::Intrinsic(Intrinsic::TextReverse)),
     lib("padl", 2, Body::Intrinsic(Intrinsic::TextPadStart)),
     lib("padr", 2, Body::Intrinsic(Intrinsic::TextPadEnd)),
-    lib("strtoint", 1, Body::Steps(str_to_integer)),
-    lib("strtoint64", 1, Body::Steps(str_to_integer)),
-    lib("strtouint64", 1, Body::Steps(str_to_unsigned)),
-    lib("strtofloat", 1, Body::Steps(str_to_float)),
-    lib("vartype", 1, Body::Steps(var_type)),
-    lib("vararrayget", 2, Body::Steps(var_array_get)),
-    lib("vararrayset", 3, Body::Steps(var_array_set)),
-    lib("@create", 0, Body::Steps(string_list_create)),
-    lib("@add", 2, Body::Steps(string_list_add)),
-    lib("@count", 1, Body::Steps(string_list_count)),
-    lib("@free", 1, Body::Steps(string_list_free)),
-    lib("@clear", 1, Body::Steps(string_list_clear)),
-    lib("@sort", 1, Body::Steps(string_list_sort)),
-    lib("@sorted", 1, Body::Steps(string_list_sorted)),
-    lib("@set_sorted", 2, Body::Steps(string_list_set_sorted)),
-    lib("@delimiter", 1, Body::Steps(string_list_delimiter)),
-    lib("@set_delimiter", 2, Body::Steps(string_list_set_delimiter)),
-    lib("@quote_char", 1, Body::Steps(string_list_quote)),
-    lib("@set_quote_char", 2, Body::Steps(string_list_set_quote)),
-    lib("@strict_delimiter", 1, Body::Steps(string_list_strict)),
-    lib("@set_strict_delimiter", 2, Body::Steps(string_list_set_strict)),
-    lib("@strings", 2, Body::Steps(string_list_get)),
-    lib("@set_strings", 3, Body::Steps(string_list_set)),
-    lib("@names", 2, Body::Steps(string_list_name)),
-    lib("@value_from_index", 2, Body::Steps(string_list_value_from_index)),
-    lib("@set_value_from_index", 3, Body::Steps(string_list_set_value_from_index)),
-    lib("@values", 2, Body::Steps(string_list_value)),
-    lib("@set_values", 3, Body::Steps(string_list_set_value)),
-    lib("@text", 1, Body::Steps(string_list_text)),
-    lib("@set_text", 2, Body::Steps(string_list_set_text)),
-    lib("@comma_text", 1, Body::Steps(string_list_comma_text)),
-    lib("@delimited_text", 1, Body::Steps(string_list_delimited_text)),
-    lib("@set_comma_text", 2, Body::Steps(string_list_set_comma_text)),
-    lib("@set_delimited_text", 2, Body::Steps(string_list_set_delimited_text)),
-    lib("@case_sensitive", 1, Body::Steps(string_list_case_sensitive)),
-    lib("@set_case_sensitive", 2, Body::Steps(string_list_set_case_sensitive)),
-    lib("@index_of", 2, Body::Steps(string_list_index_of)),
-    lib("@index_of_name", 2, Body::Steps(string_list_index_of_name)),
-    lib("@delete", 2, Body::Steps(string_list_delete)),
-    lib("@insert", 3, Body::Steps(string_list_insert)),
-    lib("@exchange", 3, Body::Steps(string_list_exchange)),
+    lib("strtoint", 1, Body::Ops(str_to_integer)),
+    lib("strtoint64", 1, Body::Ops(str_to_integer)),
+    lib("strtouint64", 1, Body::Ops(str_to_unsigned)),
+    lib("strtofloat", 1, Body::Ops(str_to_float)),
+    lib("vartype", 1, Body::Ops(var_type)),
+    lib("vararrayget", 2, Body::Ops(var_array_get)),
+    lib("vararrayset", 3, Body::Ops(var_array_set)),
+    lib("@create", 0, Body::Ops(string_list_create)),
+    lib("@add", 2, Body::Ops(string_list_add)),
+    lib("@count", 1, Body::Ops(string_list_count)),
+    lib("@free", 1, Body::Ops(string_list_free)),
+    lib("@clear", 1, Body::Ops(string_list_clear)),
+    lib("@sort", 1, Body::Ops(string_list_sort)),
+    lib("@sorted", 1, Body::Ops(string_list_sorted)),
+    lib("@set_sorted", 2, Body::Ops(string_list_set_sorted)),
+    lib("@delimiter", 1, Body::Ops(string_list_delimiter)),
+    lib("@set_delimiter", 2, Body::Ops(string_list_set_delimiter)),
+    lib("@quote_char", 1, Body::Ops(string_list_quote)),
+    lib("@set_quote_char", 2, Body::Ops(string_list_set_quote)),
+    lib("@strict_delimiter", 1, Body::Ops(string_list_strict)),
+    lib("@set_strict_delimiter", 2, Body::Ops(string_list_set_strict)),
+    lib("@strings", 2, Body::Ops(string_list_get)),
+    lib("@set_strings", 3, Body::Ops(string_list_set)),
+    lib("@names", 2, Body::Ops(string_list_name)),
+    lib("@value_from_index", 2, Body::Ops(string_list_value_from_index)),
+    lib("@set_value_from_index", 3, Body::Ops(string_list_set_value_from_index)),
+    lib("@values", 2, Body::Ops(string_list_value)),
+    lib("@set_values", 3, Body::Ops(string_list_set_value)),
+    lib("@text", 1, Body::Ops(string_list_text)),
+    lib("@set_text", 2, Body::Ops(string_list_set_text)),
+    lib("@comma_text", 1, Body::Ops(string_list_comma_text)),
+    lib("@delimited_text", 1, Body::Ops(string_list_delimited_text)),
+    lib("@set_comma_text", 2, Body::Ops(string_list_set_comma_text)),
+    lib("@set_delimited_text", 2, Body::Ops(string_list_set_delimited_text)),
+    lib("@case_sensitive", 1, Body::Ops(string_list_case_sensitive)),
+    lib("@set_case_sensitive", 2, Body::Ops(string_list_set_case_sensitive)),
+    lib("@index_of", 2, Body::Ops(string_list_index_of)),
+    lib("@index_of_name", 2, Body::Ops(string_list_index_of_name)),
+    lib("@delete", 2, Body::Ops(string_list_delete)),
+    lib("@insert", 3, Body::Ops(string_list_insert)),
+    lib("@exchange", 3, Body::Ops(string_list_exchange)),
     lib("%find", 2, Body::Program(find_program)),
-    lib("%find_start", 0, Body::Steps(find_start)),
-    lib("%find_test", 0, Body::Steps(find_test)),
-    lib("%step", 0, Body::Steps(step)),
-    lib("%step_item", 0, Body::Steps(step_item)),
+    lib("%find_start", 0, Body::Ops(find_start)),
+    lib("%find_test", 0, Body::Ops(find_test)),
+    lib("%step", 0, Body::Ops(step)),
+    lib("%step_item", 0, Body::Ops(step_item)),
     lib("sin", 1, Body::Intrinsic(Intrinsic::Sin)),
     lib("cos", 1, Body::Intrinsic(Intrinsic::Cos)),
     lib("tan", 1, Body::Intrinsic(Intrinsic::Tan)),
@@ -331,116 +251,116 @@ static LIBS: &[Lib] = &[
     lib("ceil", 1, Body::Rounded(Intrinsic::Ceil)),
     lib("floor", 1, Body::Rounded(Intrinsic::Floor)),
     lib("int", 1, Body::Real(Intrinsic::Truncate)),
-    lib("sqr", 1, Body::Steps(sqr)),
-    lib("frac", 1, Body::Steps(frac)),
-    lib("pi", 0, Body::Steps(pi)),
-    lib("odd", 1, Body::Steps(odd)),
-    lib("raiseexception", 2, Body::Steps(raise_exception)),
-    lib("raiselastexception", 0, Body::Steps(raise_last_exception)),
-    lib("exceptiontype", 0, Body::Steps(exception_type)),
-    lib("exceptionparam", 0, Body::Steps(exception_param)),
-    lib("exceptiontostring", 2, Body::Steps(exception_to_string)),
-    lib("exceptionproc", 0, Body::Steps(exception_proc)),
-    lib("varisempty", 1, Body::Steps(var_is_empty)),
-    lib("varisclear", 1, Body::Steps(var_is_empty)),
-    lib("varisnull", 1, Body::Steps(var_is_null)),
-    lib("null", 0, Body::Steps(null)),
-    lib("unassigned", 0, Body::Steps(unassigned)),
+    lib("sqr", 1, Body::Ops(sqr)),
+    lib("frac", 1, Body::Ops(frac)),
+    lib("pi", 0, Body::Ops(pi)),
+    lib("odd", 1, Body::Ops(odd)),
+    lib("raiseexception", 2, Body::Ops(raise_exception)),
+    lib("raiselastexception", 0, Body::Ops(raise_last_exception)),
+    lib("exceptiontype", 0, Body::Ops(exception_type)),
+    lib("exceptionparam", 0, Body::Ops(exception_param)),
+    lib("exceptiontostring", 2, Body::Ops(exception_to_string)),
+    lib("exceptionproc", 0, Body::Ops(exception_proc)),
+    lib("varisempty", 1, Body::Ops(var_is_empty)),
+    lib("varisclear", 1, Body::Ops(var_is_empty)),
+    lib("varisnull", 1, Body::Ops(var_is_null)),
+    lib("null", 0, Body::Ops(null)),
+    lib("unassigned", 0, Body::Ops(unassigned)),
 ];
 
 fn library(name: &str) -> Option<usize> {
     LIBS.iter().position(|l| l.name == name)
 }
 
-fn apply(o: &mut Out, lib: &Lib, end: usize) -> Result<(), String> {
+fn apply(o: &mut Out<'_>, lib: &Lib, end: usize) -> Result<(), String> {
     let count = usize::from(lib.arity);
     match lib.body {
-        Body::Intrinsic(id) => o.steps.push(Step::Intrinsic { dst: 0, id, first: 0, count }),
+        Body::Intrinsic(id) => o.emit(Op::library(0, id, run(0, count))),
         Body::Rounded(id) => {
-            o.steps.push(Step::Intrinsic { dst: 0, id, first: 0, count });
-            o.svc(Service::Convert, 0, 0, 1, abi::INT);
+            o.emit(Op::library(0, id, run(0, count)));
+            o.emit(Op::Convert { dst: 0, src: 0, to: abi::INT, narrow: Narrow::Saturate });
         }
         Body::Real(id) => {
-            o.steps.push(Step::Intrinsic { dst: 0, id, first: 0, count });
-            o.svc(Service::Convert, 0, 0, 0, abi::NUM);
+            o.emit(Op::library(0, id, run(0, count)));
+            o.emit(Op::Convert { dst: 0, src: 0, to: abi::NUM, narrow: Narrow::Wrap });
         }
-        Body::Format => o.svc(Service::Format, 0, 0, 0, 0),
-        Body::Steps(build) => build(o, end)?,
+        Body::Format => o.emit(Op::Format { dst: 0, src: 0, quoted: false, spec: None }),
+        Body::Ops(build) => build(o, end)?,
         Body::Program(_) => return Err("a program library function has no steps".into()),
     }
     Ok(())
 }
 
-fn format_text(o: &mut Out, end: usize) -> Result<(), String> {
-    let values = o.temp();
-    o.intrinsic(values, Intrinsic::ToTuple, &[1]);
-    let formatted = o.temp();
-    o.intrinsic(formatted, Intrinsic::TextFormatDirectives, &[0, values]);
-    let one = o.int(1);
-    let message = o.temp();
-    o.intrinsic(message, Intrinsic::TextFormatDirectives, &[0, values, one]);
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let ok = o.temp();
-    o.svc(Service::Compare, ok, formatted, nil, abi::CMP_IDENTITY);
-    o.svc(Service::Test, ok, ok, 0, 1);
+fn format_text(o: &mut Out<'_>, end: usize) -> Result<(), String> {
+    let values = o.reg();
+    o.library(values, Intrinsic::ToTuple, [1]);
+    let formatted = o.reg();
+    o.library(formatted, Intrinsic::TextFormatDirectives, [0, values]);
+    let one = int(o, 1);
+    let message = o.reg();
+    o.library(message, Intrinsic::TextFormatDirectives, [0, values, one]);
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let ok = o.reg();
+    o.emit(Op::Compare { dst: ok, op: Compare::Same, lhs: formatted, rhs: nil });
+    o.emit(Op::Truth { dst: ok, src: ok, negate: true });
     o.copy(0, formatted);
     require(o, ok, message, end);
     Ok(())
 }
 
-fn format_float(o: &mut Out, _end: usize) -> Result<(), String> {
-    let kind = o.int(1 << 13);
-    o.intrinsic(0, Intrinsic::NumberFormatPicture, &[1, 0, kind]);
+fn format_float(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let kind = int(o, 1 << 13);
+    o.library(0, Intrinsic::NumberFormatPicture, [1, 0, kind]);
     Ok(())
 }
 
-fn copy_str(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (one, zero) = (o.int(1), o.int(0));
-    let from = o.temp();
-    o.intrinsic(from, Intrinsic::Max, &[1, one]);
-    let count = o.temp();
-    o.intrinsic(count, Intrinsic::Max, &[2, zero]);
-    let range = o.temps(3);
-    o.svc(Service::Arith, range, from, one, OP_SUB);
-    o.svc(Service::Arith, range + 1, range, count, OP_ADD);
-    o.load(range + 2, Const::Nil);
-    o.svc(Service::Slice, 0, 0, range, 0);
+fn copy_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (one, zero) = (int(o, 1), int(o, 0));
+    let from = o.reg();
+    o.library(from, Intrinsic::Max, [1, one]);
+    let count = o.reg();
+    o.library(count, Intrinsic::Max, [2, zero]);
+    let range = o.regs(3);
+    o.emit(Op::Binary { dst: range, op: Arith::Sub, lhs: from, rhs: Operand::Reg(one), in_place: false });
+    o.emit(Op::Binary { dst: range + 1, op: Arith::Add, lhs: range, rhs: Operand::Reg(count), in_place: false });
+    o.constant(range + 2, Const::Nil);
+    o.emit(Op::GetSlice { dst: 0, on: 0, range: [range, range + 1, range + 2] });
     Ok(())
 }
 
-fn copy_array(o: &mut Out, _end: usize) -> Result<(), String> {
-    let zero = o.int(0);
-    let from = o.temp();
-    o.intrinsic(from, Intrinsic::Max, &[1, zero]);
-    let count = o.temp();
-    o.intrinsic(count, Intrinsic::Max, &[2, zero]);
-    let range = o.temps(3);
+fn copy_array(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let zero = int(o, 0);
+    let from = o.reg();
+    o.library(from, Intrinsic::Max, [1, zero]);
+    let count = o.reg();
+    o.library(count, Intrinsic::Max, [2, zero]);
+    let range = o.regs(3);
     o.copy(range, from);
-    o.svc(Service::Arith, range + 1, from, count, OP_ADD);
-    o.load(range + 2, Const::Nil);
-    o.svc(Service::Slice, 0, 0, range, 0);
+    o.emit(Op::Binary { dst: range + 1, op: Arith::Add, lhs: from, rhs: Operand::Reg(count), in_place: false });
+    o.constant(range + 2, Const::Nil);
+    o.emit(Op::GetSlice { dst: 0, on: 0, range: [range, range + 1, range + 2] });
     Ok(())
 }
 
-fn left_str(o: &mut Out, _end: usize) -> Result<(), String> {
-    let zero = o.int(0);
-    let count = o.temp();
-    o.intrinsic(count, Intrinsic::Max, &[1, zero]);
-    let range = o.range(None, Some(count));
-    o.svc(Service::Slice, 0, 0, range, 0);
+fn left_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let zero = int(o, 0);
+    let count = o.reg();
+    o.library(count, Intrinsic::Max, [1, zero]);
+    let range = range(o, None, Some(count));
+    o.emit(Op::GetSlice { dst: 0, on: 0, range: [range, range + 1, range + 2] });
     Ok(())
 }
 
-fn right_str(o: &mut Out, _end: usize) -> Result<(), String> {
-    let zero = o.int(0);
-    let len = o.temp();
-    o.svc(Service::Len, len, 0, 0, 0);
-    let start = o.temp();
-    o.svc(Service::Arith, start, len, 1, OP_SUB);
-    o.intrinsic(start, Intrinsic::Max, &[start, zero]);
-    let range = o.range(Some(start), None);
-    o.svc(Service::Slice, 0, 0, range, 0);
+fn right_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let zero = int(o, 0);
+    let len = o.reg();
+    o.emit(Op::Length { dst: len, src: 0 });
+    let start = o.reg();
+    o.emit(Op::Binary { dst: start, op: Arith::Sub, lhs: len, rhs: Operand::Reg(1), in_place: false });
+    o.library(start, Intrinsic::Max, [start, zero]);
+    let range = range(o, Some(start), None);
+    o.emit(Op::GetSlice { dst: 0, on: 0, range: [range, range + 1, range + 2] });
     Ok(())
 }
 
@@ -461,437 +381,437 @@ fn unit_list(v: &Value) -> Vec<u16> {
     }
 }
 
-fn nonempty(o: &mut Out, text: usize) -> usize {
-    let zero = o.int(0);
-    let len = o.temp();
-    o.svc(Service::Len, len, text, 0, 0);
-    let flag = o.temp();
-    o.svc(Service::Compare, flag, len, zero, CMP_GT);
+fn nonempty(o: &mut Out<'_>, text: usize) -> usize {
+    let zero = int(o, 0);
+    let len = o.reg();
+    o.emit(Op::Length { dst: len, src: text });
+    let flag = o.reg();
+    o.emit(Op::Compare { dst: flag, op: Compare::Gt, lhs: len, rhs: zero });
     flag
 }
 
-fn as_int(o: &mut Out, flag: usize) -> usize {
-    let n = o.temp();
-    o.svc(Service::Convert, n, flag, 0, abi::INT);
+fn as_int(o: &mut Out<'_>, flag: usize) -> usize {
+    let n = o.reg();
+    o.emit(Op::Convert { dst: n, src: flag, to: abi::INT, narrow: Narrow::Wrap });
     n
 }
 
-fn or_default(o: &mut Out, value: usize, default: usize) -> usize {
-    let pair = o.temps(2);
+fn or_default(o: &mut Out<'_>, value: usize, default: usize) -> usize {
+    let pair = o.regs(2);
     o.copy(pair, value);
     o.copy(pair + 1, default);
-    let list = o.temp();
-    o.svc(Service::New, list, pair, 2, abi::LIST);
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let flag = o.temp();
-    o.svc(Service::Compare, flag, value, nil, abi::CMP_IDENTITY);
+    let list = o.reg();
+    o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![pair, pair + 1] });
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let flag = o.reg();
+    o.emit(Op::Compare { dst: flag, op: Compare::Same, lhs: value, rhs: nil });
     let at = as_int(o, flag);
-    let out = o.temp();
-    o.svc(Service::GetIndex, out, list, at, 0);
+    let out = o.reg();
+    o.emit(Op::GetIndex { dst: out, on: list, key: at });
     out
 }
 
-fn pos(o: &mut Out, _end: usize) -> Result<(), String> {
-    let found = o.temp();
-    o.intrinsic(found, Intrinsic::TextFind, &[1, 0]);
-    let one = o.int(1);
-    o.svc(Service::Arith, found, found, one, OP_ADD);
+fn pos(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let found = o.reg();
+    o.library(found, Intrinsic::TextFind, [1, 0]);
+    let one = int(o, 1);
+    o.emit(Op::Binary { dst: found, op: Arith::Add, lhs: found, rhs: Operand::Reg(one), in_place: false });
     let present = nonempty(o, 0);
     let present = as_int(o, present);
-    o.svc(Service::Arith, 0, found, present, OP_MUL);
+    o.emit(Op::Binary { dst: 0, op: Arith::Mul, lhs: found, rhs: Operand::Reg(present), in_place: false });
     Ok(())
 }
 
-fn pos_ex(o: &mut Out, _end: usize) -> Result<(), String> {
-    let one = o.int(1);
+fn pos_ex(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let one = int(o, 1);
     let offset = or_default(o, 2, one);
-    let from = o.temp();
-    o.intrinsic(from, Intrinsic::Max, &[offset, one]);
-    o.svc(Service::Arith, from, from, one, OP_SUB);
-    let len = o.temp();
-    o.svc(Service::Len, len, 1, 0, 0);
-    o.intrinsic(from, Intrinsic::Min, &[from, len]);
-    let found = o.temp();
-    o.intrinsic(found, Intrinsic::TextFind, &[1, 0, from]);
-    o.svc(Service::Arith, found, found, one, OP_ADD);
+    let from = o.reg();
+    o.library(from, Intrinsic::Max, [offset, one]);
+    o.emit(Op::Binary { dst: from, op: Arith::Sub, lhs: from, rhs: Operand::Reg(one), in_place: false });
+    let len = o.reg();
+    o.emit(Op::Length { dst: len, src: 1 });
+    o.library(from, Intrinsic::Min, [from, len]);
+    let found = o.reg();
+    o.library(found, Intrinsic::TextFind, [1, 0, from]);
+    o.emit(Op::Binary { dst: found, op: Arith::Add, lhs: found, rhs: Operand::Reg(one), in_place: false });
     let present = nonempty(o, 0);
     let present = as_int(o, present);
-    o.svc(Service::Arith, 0, found, present, OP_MUL);
+    o.emit(Op::Binary { dst: 0, op: Arith::Mul, lhs: found, rhs: Operand::Reg(present), in_place: false });
     Ok(())
 }
 
-fn repeat_text(o: &mut Out, _end: usize) -> Result<(), String> {
-    let zero = o.int(0);
-    let count = o.temp();
-    o.intrinsic(count, Intrinsic::Max, &[1, zero]);
-    o.intrinsic(0, Intrinsic::TextRepeat, &[0, count]);
+fn repeat_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let zero = int(o, 0);
+    let count = o.reg();
+    o.library(count, Intrinsic::Max, [1, zero]);
+    o.library(0, Intrinsic::TextRepeat, [0, count]);
     Ok(())
 }
 
-fn pad_zero(o: &mut Out, _end: usize) -> Result<(), String> {
-    let fill = o.temp();
-    o.load(fill, text("0"));
-    o.intrinsic(0, Intrinsic::TextPadStart, &[0, 1, fill]);
+fn pad_zero(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let fill = o.reg();
+    o.constant(fill, Const::text("0"));
+    o.library(0, Intrinsic::TextPadStart, [0, 1, fill]);
     Ok(())
 }
 
-fn quote(o: &mut Out, source: usize) -> usize {
-    let (single, double) = (o.temp(), o.temp());
-    o.load(single, text("'"));
-    o.load(double, text("''"));
-    let escaped = o.temp();
-    o.intrinsic(escaped, Intrinsic::TextReplace, &[source, single, double]);
-    let parts = o.temps(3);
+fn quote(o: &mut Out<'_>, source: usize) -> usize {
+    let (single, double) = (o.reg(), o.reg());
+    o.constant(single, Const::text("'"));
+    o.constant(double, Const::text("''"));
+    let escaped = o.reg();
+    o.library(escaped, Intrinsic::TextReplace, [source, single, double]);
+    let parts = o.regs(3);
     o.copy(parts, single);
     o.copy(parts + 1, escaped);
     o.copy(parts + 2, single);
-    let joined = o.temp();
-    o.svc(Service::Concat, joined, parts, parts + 2, 0);
+    let joined = o.reg();
+    o.emit(Op::Concat { dst: joined, parts: vec![parts, parts + 1, parts + 2] });
     joined
 }
 
-fn quoted_str(o: &mut Out, _end: usize) -> Result<(), String> {
+fn quoted_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let quoted = quote(o, 0);
     o.copy(0, quoted);
     Ok(())
 }
 
-fn upper_pair(o: &mut Out) -> usize {
-    let pair = o.temps(2);
-    o.intrinsic(pair, Intrinsic::TextUpper, &[0]);
-    o.intrinsic(pair + 1, Intrinsic::TextUpper, &[1]);
+fn upper_pair(o: &mut Out<'_>) -> usize {
+    let pair = o.regs(2);
+    o.library(pair, Intrinsic::TextUpper, [0]);
+    o.library(pair + 1, Intrinsic::TextUpper, [1]);
     pair
 }
 
-fn compare_text(o: &mut Out, _end: usize) -> Result<(), String> {
+fn compare_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let pair = upper_pair(o);
-    o.intrinsic(0, Intrinsic::TextDifference, &[pair, pair + 1]);
+    o.library(0, Intrinsic::TextDifference, [pair, pair + 1]);
     Ok(())
 }
 
-fn same_text(o: &mut Out, _end: usize) -> Result<(), String> {
+fn same_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let pair = upper_pair(o);
-    o.svc(Service::Compare, 0, pair, pair + 1, CMP_EQ);
+    o.emit(Op::Compare { dst: 0, op: Compare::Eq, lhs: pair, rhs: pair + 1 });
     Ok(())
 }
 
-fn affix(o: &mut Out, id: Intrinsic, sub: usize, whole: usize) {
-    let (a, b) = (o.temp(), o.temp());
-    o.intrinsic(a, Intrinsic::TextUpper, &[whole]);
-    o.intrinsic(b, Intrinsic::TextUpper, &[sub]);
-    let hit = o.temp();
-    o.intrinsic(hit, id, &[a, b]);
+fn affix(o: &mut Out<'_>, id: Intrinsic, sub: usize, whole: usize) {
+    let (a, b) = (o.reg(), o.reg());
+    o.library(a, Intrinsic::TextUpper, [whole]);
+    o.library(b, Intrinsic::TextUpper, [sub]);
+    let hit = o.reg();
+    o.library(hit, id, [a, b]);
     let present = nonempty(o, sub);
-    o.svc(Service::Arith, 0, hit, present, abi::ARITH_AND);
+    o.emit(Op::Binary { dst: 0, op: Arith::And, lhs: hit, rhs: Operand::Reg(present), in_place: false });
 }
 
-fn starts_text(o: &mut Out, _end: usize) -> Result<(), String> {
+fn starts_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     affix(o, Intrinsic::TextStartsWith, 0, 1);
     Ok(())
 }
 
-fn ends_text(o: &mut Out, _end: usize) -> Result<(), String> {
+fn ends_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     affix(o, Intrinsic::TextEndsWith, 0, 1);
     Ok(())
 }
 
-fn contains_text(o: &mut Out, _end: usize) -> Result<(), String> {
+fn contains_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     affix(o, Intrinsic::TextContains, 1, 0);
     Ok(())
 }
 
-fn require(o: &mut Out, ok: usize, message: usize, end: usize) {
+fn require(o: &mut Out<'_>, ok: usize, message: usize, end: usize) {
     require_kind(o, ok, exc::CUSTOM_ERROR, message, end);
 }
 
-fn select(o: &mut Out, at: usize, first: usize, second: usize) -> usize {
-    let pair = o.temps(2);
+fn select(o: &mut Out<'_>, at: usize, first: usize, second: usize) -> usize {
+    let pair = o.regs(2);
     o.copy(pair, first);
     o.copy(pair + 1, second);
-    let list = o.temp();
-    o.svc(Service::New, list, pair, 2, abi::LIST);
-    let out = o.temp();
-    o.svc(Service::GetIndex, out, list, at, 0);
+    let list = o.reg();
+    o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![pair, pair + 1] });
+    let out = o.reg();
+    o.emit(Op::GetIndex { dst: out, on: list, key: at });
     out
 }
 
 /// `R(a) = R(b) op R(c)`, where a Null operand makes the result Null.
-fn null_arith(o: &mut Out, a: usize, b: usize, c: usize, imm: u32) {
-    let null = o.temp();
-    o.load(null, Const::Null);
-    let (nb, nc) = (o.temp(), o.temp());
-    o.svc(Service::Compare, nb, b, null, abi::CMP_IDENTITY);
-    o.svc(Service::Compare, nc, c, null, abi::CMP_IDENTITY);
-    o.svc(Service::Arith, nb, nb, nc, abi::ARITH_OR);
+fn null_arith(o: &mut Out<'_>, a: usize, b: usize, c: usize, op: Arith) {
+    let null = o.reg();
+    o.constant(null, Const::Null);
+    let (nb, nc) = (o.reg(), o.reg());
+    o.emit(Op::Compare { dst: nb, op: Compare::Same, lhs: b, rhs: null });
+    o.emit(Op::Compare { dst: nc, op: Compare::Same, lhs: c, rhs: null });
+    o.emit(Op::Binary { dst: nb, op: Arith::Or, lhs: nb, rhs: Operand::Reg(nc), in_place: false });
     let any = as_int(o, nb);
-    let one = o.int(1);
+    let one = int(o, 1);
     let (left, right) = (select(o, any, b, one), select(o, any, c, one));
-    let result = o.temp();
-    o.svc(Service::Arith, result, left, right, imm);
+    let result = o.reg();
+    o.emit(Op::Binary { dst: result, op, lhs: left, rhs: Operand::Reg(right), in_place: false });
     let chosen = select(o, any, result, null);
     o.copy(a, chosen);
 }
 
-fn require_kind(o: &mut Out, ok: usize, kind: u8, message: usize, end: usize) {
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let pair = o.temps(2);
+fn require_kind(o: &mut Out<'_>, ok: usize, kind: u8, message: usize, end: usize) {
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let pair = o.regs(2);
     o.copy(pair, message);
     o.copy(pair + 1, nil);
-    let list = o.temp();
-    o.svc(Service::New, list, pair, 2, abi::LIST);
+    let list = o.reg();
+    o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![pair, pair + 1] });
     let at = as_int(o, ok);
-    let chosen = o.temp();
-    o.svc(Service::GetIndex, chosen, list, at, 0);
-    o.steps.push(Step::BranchNil { test: chosen, when: true, empty: false, target: end });
-    let kind = o.int(i64::from(kind));
+    let chosen = o.reg();
+    o.emit(Op::GetIndex { dst: chosen, on: list, key: at });
+    o.emit(Op::BranchNil { test: chosen, when: true, empty: false, to: end });
+    let kind = int(o, i64::from(kind));
     raise_kind(o, kind, chosen);
 }
 
-fn string_replace(o: &mut Out, end: usize) -> Result<(), String> {
-    let (zero, one) = (o.int(0), o.int(1));
-    let all = o.temp();
-    o.svc(Service::Contains, all, zero, 3, 0);
+fn string_replace(o: &mut Out<'_>, end: usize) -> Result<(), String> {
+    let (zero, one) = (int(o, 0), int(o, 1));
+    let all = o.reg();
+    o.emit(Op::Contains { dst: all, item: zero, on: 3 });
     let all = as_int(o, all);
-    let two = o.int(2);
-    let limit = o.temp();
-    o.svc(Service::Arith, limit, all, two, OP_MUL);
-    o.svc(Service::Arith, limit, one, limit, OP_SUB);
-    let replaced = o.temp();
-    o.intrinsic(replaced, Intrinsic::TextReplace, &[0, 1, 2, limit]);
-    let pair = o.temps(2);
+    let two = int(o, 2);
+    let limit = o.reg();
+    o.emit(Op::Binary { dst: limit, op: Arith::Mul, lhs: all, rhs: Operand::Reg(two), in_place: false });
+    o.emit(Op::Binary { dst: limit, op: Arith::Sub, lhs: one, rhs: Operand::Reg(limit), in_place: false });
+    let replaced = o.reg();
+    o.library(replaced, Intrinsic::TextReplace, [0, 1, 2, limit]);
+    let pair = o.regs(2);
     o.copy(pair, 0);
     o.copy(pair + 1, replaced);
-    let list = o.temp();
-    o.svc(Service::New, list, pair, 2, abi::LIST);
+    let list = o.reg();
+    o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![pair, pair + 1] });
     let present = nonempty(o, 1);
     let present = as_int(o, present);
-    let ignoring = o.temp();
-    o.svc(Service::Contains, ignoring, one, 3, 0);
-    o.svc(Service::GetIndex, 0, list, present, 0);
-    o.svc(Service::Test, ignoring, ignoring, 0, 1);
-    let message = o.temp();
-    o.load(message, text("StringReplace with rfIgnoreCase is not available in a standalone program"));
+    let ignoring = o.reg();
+    o.emit(Op::Contains { dst: ignoring, item: one, on: 3 });
+    o.emit(Op::GetIndex { dst: 0, on: list, key: present });
+    o.emit(Op::Truth { dst: ignoring, src: ignoring, negate: true });
+    let message = o.reg();
+    o.constant(message, Const::text("StringReplace with rfIgnoreCase is not available in a standalone program"));
     require(o, ignoring, message, end);
     Ok(())
 }
 
-fn bool_parse(o: &mut Out) -> (usize, usize) {
-    let trimmed = o.temp();
-    o.intrinsic(trimmed, Intrinsic::TextTrim, &[0]);
-    let lower = o.temp();
-    o.intrinsic(lower, Intrinsic::TextLower, &[trimmed]);
-    let (yes, no) = (o.temp(), o.temp());
-    let literal = o.temp();
-    o.load(literal, text("true"));
-    o.svc(Service::Compare, yes, lower, literal, CMP_EQ);
-    o.load(literal, text("false"));
-    o.svc(Service::Compare, no, lower, literal, CMP_EQ);
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let number = o.temp();
-    o.intrinsic(number, Intrinsic::ParseNumber, &[trimmed, nil]);
-    let numeric = o.temp();
-    o.svc(Service::Compare, numeric, number, nil, abi::CMP_IDENTITY);
-    o.svc(Service::Test, numeric, numeric, 0, 1);
-    let zero = o.int(0);
+fn bool_parse(o: &mut Out<'_>) -> (usize, usize) {
+    let trimmed = o.reg();
+    o.library(trimmed, Intrinsic::TextTrim, [0]);
+    let lower = o.reg();
+    o.library(lower, Intrinsic::TextLower, [trimmed]);
+    let (yes, no) = (o.reg(), o.reg());
+    let literal = o.reg();
+    o.constant(literal, Const::text("true"));
+    o.emit(Op::Compare { dst: yes, op: Compare::Eq, lhs: lower, rhs: literal });
+    o.constant(literal, Const::text("false"));
+    o.emit(Op::Compare { dst: no, op: Compare::Eq, lhs: lower, rhs: literal });
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let number = o.reg();
+    o.library(number, Intrinsic::ParseNumber, [trimmed, nil]);
+    let numeric = o.reg();
+    o.emit(Op::Compare { dst: numeric, op: Compare::Same, lhs: number, rhs: nil });
+    o.emit(Op::Truth { dst: numeric, src: numeric, negate: true });
+    let zero = int(o, 0);
     let known = or_default(o, number, zero);
-    let nonzero = o.temp();
-    o.svc(Service::Compare, nonzero, known, zero, CMP_NE);
-    let value = o.temp();
-    o.svc(Service::Arith, value, yes, nonzero, abi::ARITH_OR);
-    let matched = o.temp();
-    o.svc(Service::Arith, matched, yes, no, abi::ARITH_OR);
-    o.svc(Service::Arith, matched, matched, numeric, abi::ARITH_OR);
+    let nonzero = o.reg();
+    o.emit(Op::Compare { dst: nonzero, op: Compare::Ne, lhs: known, rhs: zero });
+    let value = o.reg();
+    o.emit(Op::Binary { dst: value, op: Arith::Or, lhs: yes, rhs: Operand::Reg(nonzero), in_place: false });
+    let matched = o.reg();
+    o.emit(Op::Binary { dst: matched, op: Arith::Or, lhs: yes, rhs: Operand::Reg(no), in_place: false });
+    o.emit(Op::Binary { dst: matched, op: Arith::Or, lhs: matched, rhs: Operand::Reg(numeric), in_place: false });
     (value, matched)
 }
 
-fn str_to_bool(o: &mut Out, end: usize) -> Result<(), String> {
-    let original = o.temp();
+fn str_to_bool(o: &mut Out<'_>, end: usize) -> Result<(), String> {
+    let original = o.reg();
     o.copy(original, 0);
     let (value, matched) = bool_parse(o);
-    let parts = o.temps(2);
+    let parts = o.regs(2);
     let quoted = quote(o, original);
     o.copy(parts, quoted);
-    o.load(parts + 1, text(" is not a valid boolean value"));
-    let message = o.temp();
-    o.svc(Service::Concat, message, parts, parts + 1, 0);
+    o.constant(parts + 1, Const::text(" is not a valid boolean value"));
+    let message = o.reg();
+    o.emit(Op::Concat { dst: message, parts: vec![parts, parts + 1] });
     o.copy(0, value);
     require(o, matched, message, end);
     Ok(())
 }
 
-fn str_to_bool_def(o: &mut Out, _end: usize) -> Result<(), String> {
+fn str_to_bool_def(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let (value, matched) = bool_parse(o);
-    let pair = o.temps(2);
+    let pair = o.regs(2);
     o.copy(pair, 1);
     o.copy(pair + 1, value);
-    let list = o.temp();
-    o.svc(Service::New, list, pair, 2, abi::LIST);
+    let list = o.reg();
+    o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![pair, pair + 1] });
     let at = as_int(o, matched);
-    o.svc(Service::GetIndex, 0, list, at, 0);
+    o.emit(Op::GetIndex { dst: 0, on: list, key: at });
     Ok(())
 }
 
-fn parse_integer_or(o: &mut Out, _end: usize) -> Result<(), String> {
-    let args = o.temps(4);
+fn parse_integer_or(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let args = o.regs(4);
     o.copy(args, 0);
-    o.load(args + 1, Const::Nil);
-    o.load(args + 2, Const::Nil);
+    o.constant(args + 1, Const::Nil);
+    o.constant(args + 2, Const::Nil);
     o.copy(args + 3, 1);
-    o.intrinsic(0, Intrinsic::ParseInteger, &[args, args + 1, args + 2, args + 3]);
+    o.library(0, Intrinsic::ParseInteger, [args, args + 1, args + 2, args + 3]);
     Ok(())
 }
 
-fn str_to_unsigned_def(o: &mut Out, _end: usize) -> Result<(), String> {
-    let args = o.temps(4);
+fn str_to_unsigned_def(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let args = o.regs(4);
     o.copy(args, 0);
     for k in 1..4 {
-        o.load(args + k, Const::Nil);
+        o.constant(args + k, Const::Nil);
     }
-    let value = o.temp();
-    o.intrinsic(value, Intrinsic::ParseInteger, &[args, args + 1, args + 2, args + 3]);
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let ok = o.temp();
-    o.svc(Service::Compare, ok, value, nil, abi::CMP_IDENTITY);
-    o.svc(Service::Test, ok, ok, 0, 1);
-    let zero = o.int(0);
+    let value = o.reg();
+    o.library(value, Intrinsic::ParseInteger, [args, args + 1, args + 2, args + 3]);
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let ok = o.reg();
+    o.emit(Op::Compare { dst: ok, op: Compare::Same, lhs: value, rhs: nil });
+    o.emit(Op::Truth { dst: ok, src: ok, negate: true });
+    let zero = int(o, 0);
     let known = or_default(o, value, zero);
-    let positive = o.temp();
-    o.svc(Service::Compare, positive, known, zero, CMP_GE);
-    o.svc(Service::Arith, ok, ok, positive, abi::ARITH_AND);
+    let positive = o.reg();
+    o.emit(Op::Compare { dst: positive, op: Compare::Ge, lhs: known, rhs: zero });
+    o.emit(Op::Binary { dst: ok, op: Arith::And, lhs: ok, rhs: Operand::Reg(positive), in_place: false });
     let at = as_int(o, ok);
     let chosen = select(o, at, 1, known);
     o.copy(0, chosen);
     Ok(())
 }
 
-fn int_to_hex(o: &mut Out, _end: usize) -> Result<(), String> {
-    let zero = o.int(0);
-    let lowest = o.int(i64::from(i32::MIN));
-    let (below, fits) = (o.temp(), o.temp());
-    o.svc(Service::Compare, below, 0, zero, CMP_LT);
-    o.svc(Service::Compare, fits, 0, lowest, CMP_GE);
-    o.svc(Service::Arith, below, below, fits, abi::ARITH_AND);
+fn int_to_hex(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let zero = int(o, 0);
+    let lowest = int(o, i64::from(i32::MIN));
+    let (below, fits) = (o.reg(), o.reg());
+    o.emit(Op::Compare { dst: below, op: Compare::Lt, lhs: 0, rhs: zero });
+    o.emit(Op::Compare { dst: fits, op: Compare::Ge, lhs: 0, rhs: lowest });
+    o.emit(Op::Binary { dst: below, op: Arith::And, lhs: below, rhs: Operand::Reg(fits), in_place: false });
     let wraps = as_int(o, below);
-    let span = o.int(1 << 32);
-    o.svc(Service::Arith, wraps, wraps, span, OP_MUL);
-    let adjusted = o.temp();
-    o.svc(Service::Arith, adjusted, 0, wraps, OP_ADD);
-    let negative = o.temp();
-    o.svc(Service::Compare, negative, adjusted, zero, CMP_LT);
+    let span = int(o, 1 << 32);
+    o.emit(Op::Binary { dst: wraps, op: Arith::Mul, lhs: wraps, rhs: Operand::Reg(span), in_place: false });
+    let adjusted = o.reg();
+    o.emit(Op::Binary { dst: adjusted, op: Arith::Add, lhs: 0, rhs: Operand::Reg(wraps), in_place: false });
+    let negative = o.reg();
+    o.emit(Op::Compare { dst: negative, op: Compare::Lt, lhs: adjusted, rhs: zero });
     let wide = as_int(o, negative);
-    let one = o.int(1);
-    let narrow = o.temp();
-    o.svc(Service::Arith, narrow, one, wide, OP_SUB);
-    let (four, mask, sixteen) = (o.int(4), o.int(15), o.int(16));
-    let high = o.temp();
-    o.svc(Service::Arith, high, adjusted, four, abi::ARITH_USHR);
-    let low = o.temp();
-    o.svc(Service::Arith, low, adjusted, mask, abi::ARITH_AND);
-    let parts = o.temps(3);
-    o.intrinsic(parts, Intrinsic::NumberToRadix, &[adjusted, sixteen]);
-    o.intrinsic(parts, Intrinsic::TextRepeat, &[parts, narrow]);
-    o.intrinsic(parts + 1, Intrinsic::NumberToRadix, &[high, sixteen]);
-    o.intrinsic(parts + 1, Intrinsic::TextRepeat, &[parts + 1, wide]);
-    o.intrinsic(parts + 2, Intrinsic::NumberToRadix, &[low, sixteen]);
-    o.intrinsic(parts + 2, Intrinsic::TextRepeat, &[parts + 2, wide]);
-    let joined = o.temp();
-    o.svc(Service::Concat, joined, parts, parts + 2, 0);
-    o.intrinsic(joined, Intrinsic::TextUpper, &[joined]);
-    let fill = o.temp();
-    o.load(fill, text("0"));
-    o.intrinsic(0, Intrinsic::TextPadStart, &[joined, 1, fill]);
+    let one = int(o, 1);
+    let narrow = o.reg();
+    o.emit(Op::Binary { dst: narrow, op: Arith::Sub, lhs: one, rhs: Operand::Reg(wide), in_place: false });
+    let (four, mask, sixteen) = (int(o, 4), int(o, 15), int(o, 16));
+    let high = o.reg();
+    o.emit(Op::Binary { dst: high, op: Arith::UShr, lhs: adjusted, rhs: Operand::Reg(four), in_place: false });
+    let low = o.reg();
+    o.emit(Op::Binary { dst: low, op: Arith::And, lhs: adjusted, rhs: Operand::Reg(mask), in_place: false });
+    let parts = o.regs(3);
+    o.library(parts, Intrinsic::NumberToRadix, [adjusted, sixteen]);
+    o.library(parts, Intrinsic::TextRepeat, [parts, narrow]);
+    o.library(parts + 1, Intrinsic::NumberToRadix, [high, sixteen]);
+    o.library(parts + 1, Intrinsic::TextRepeat, [parts + 1, wide]);
+    o.library(parts + 2, Intrinsic::NumberToRadix, [low, sixteen]);
+    o.library(parts + 2, Intrinsic::TextRepeat, [parts + 2, wide]);
+    let joined = o.reg();
+    o.emit(Op::Concat { dst: joined, parts: vec![parts, parts + 1, parts + 2] });
+    o.library(joined, Intrinsic::TextUpper, [joined]);
+    let fill = o.reg();
+    o.constant(fill, Const::text("0"));
+    o.library(0, Intrinsic::TextPadStart, [joined, 1, fill]);
     Ok(())
 }
 
-fn uint_to_str(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (zero, one, five, ten) = (o.int(0), o.int(1), o.int(5), o.int(10));
-    let negative = o.temp();
-    o.svc(Service::Compare, negative, 0, zero, CMP_LT);
+fn uint_to_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (zero, one, five, ten) = (int(o, 0), int(o, 1), int(o, 5), int(o, 10));
+    let negative = o.reg();
+    o.emit(Op::Compare { dst: negative, op: Compare::Lt, lhs: 0, rhs: zero });
     let wide = as_int(o, negative);
-    let narrow = o.temp();
-    o.svc(Service::Arith, narrow, one, wide, OP_SUB);
-    let half = o.temp();
-    o.svc(Service::Arith, half, 0, one, abi::ARITH_USHR);
-    let quotient = o.temp();
-    o.svc(Service::Arith, quotient, half, five, OP_IDIV);
-    let product = o.temp();
-    o.svc(Service::Arith, product, quotient, ten, OP_MUL);
-    let rest = o.temp();
-    o.svc(Service::Arith, rest, 0, product, OP_SUB);
-    let digits = o.temps(2);
-    o.svc(Service::Format, digits, quotient, 0, 0);
-    o.svc(Service::Format, digits + 1, rest, 0, 0);
-    let big = o.temp();
-    o.svc(Service::Concat, big, digits, digits + 1, 0);
-    let results = o.temps(2);
-    o.intrinsic(results, Intrinsic::TextRepeat, &[big, wide]);
-    o.svc(Service::Format, results + 1, 0, 0, 0);
-    o.intrinsic(results + 1, Intrinsic::TextRepeat, &[results + 1, narrow]);
-    o.svc(Service::Concat, 0, results, results + 1, 0);
+    let narrow = o.reg();
+    o.emit(Op::Binary { dst: narrow, op: Arith::Sub, lhs: one, rhs: Operand::Reg(wide), in_place: false });
+    let half = o.reg();
+    o.emit(Op::Binary { dst: half, op: Arith::UShr, lhs: 0, rhs: Operand::Reg(one), in_place: false });
+    let quotient = o.reg();
+    o.emit(Op::Binary { dst: quotient, op: Arith::IDiv, lhs: half, rhs: Operand::Reg(five), in_place: false });
+    let product = o.reg();
+    o.emit(Op::Binary { dst: product, op: Arith::Mul, lhs: quotient, rhs: Operand::Reg(ten), in_place: false });
+    let rest = o.reg();
+    o.emit(Op::Binary { dst: rest, op: Arith::Sub, lhs: 0, rhs: Operand::Reg(product), in_place: false });
+    let digits = o.regs(2);
+    o.emit(Op::Format { dst: digits, src: quotient, quoted: false, spec: None });
+    o.emit(Op::Format { dst: digits + 1, src: rest, quoted: false, spec: None });
+    let big = o.reg();
+    o.emit(Op::Concat { dst: big, parts: vec![digits, digits + 1] });
+    let results = o.regs(2);
+    o.library(results, Intrinsic::TextRepeat, [big, wide]);
+    o.emit(Op::Format { dst: results + 1, src: 0, quoted: false, spec: None });
+    o.library(results + 1, Intrinsic::TextRepeat, [results + 1, narrow]);
+    o.emit(Op::Concat { dst: 0, parts: vec![results, results + 1] });
     Ok(())
 }
 
-fn random_int(o: &mut Out, _end: usize) -> Result<(), String> {
-    let one = o.int(1);
-    let args = o.temps(2);
-    o.load(args, Const::Int(0));
-    o.intrinsic(args + 1, Intrinsic::Max, &[0, one]);
-    o.svc(Service::Arith, args + 1, args + 1, one, OP_SUB);
-    o.intrinsic(0, Intrinsic::RandomNext, &[args, args + 1]);
+fn random_int(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let one = int(o, 1);
+    let args = o.regs(2);
+    o.constant(args, Const::Int(0));
+    o.library(args + 1, Intrinsic::Max, [0, one]);
+    o.emit(Op::Binary { dst: args + 1, op: Arith::Sub, lhs: args + 1, rhs: Operand::Reg(one), in_place: false });
+    o.library(0, Intrinsic::RandomNext, [args, args + 1]);
     Ok(())
 }
 
-fn randomize(o: &mut Out, _end: usize) -> Result<(), String> {
-    let now = o.temp();
-    o.intrinsic(now, Intrinsic::ClockWall, &[]);
-    o.intrinsic(0, Intrinsic::RandomSeed, &[now]);
+fn randomize(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let now = o.reg();
+    o.library(now, Intrinsic::ClockWall, []);
+    o.library(0, Intrinsic::RandomSeed, [now]);
     Ok(())
 }
 
-fn sleep(_o: &mut Out, _end: usize) -> Result<(), String> {
+fn sleep(_o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn hi(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (eight, mask) = (o.int(8), o.int(255));
-    let shifted = o.temp();
-    o.svc(Service::Arith, shifted, 0, eight, abi::ARITH_USHR);
-    o.svc(Service::Arith, 0, shifted, mask, abi::ARITH_AND);
+fn hi(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (eight, mask) = (int(o, 8), int(o, 255));
+    let shifted = o.reg();
+    o.emit(Op::Binary { dst: shifted, op: Arith::UShr, lhs: 0, rhs: Operand::Reg(eight), in_place: false });
+    o.emit(Op::Binary { dst: 0, op: Arith::And, lhs: shifted, rhs: Operand::Reg(mask), in_place: false });
     Ok(())
 }
 
-fn lo(o: &mut Out, _end: usize) -> Result<(), String> {
-    let mask = o.int(255);
-    o.svc(Service::Arith, 0, 0, mask, abi::ARITH_AND);
+fn lo(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let mask = int(o, 255);
+    o.emit(Op::Binary { dst: 0, op: Arith::And, lhs: 0, rhs: Operand::Reg(mask), in_place: false });
     Ok(())
 }
 
-fn field(o: &mut Out, object: usize, name: &str) -> usize {
-    let key = o.temp();
-    o.load(key, text(name));
-    let value = o.temp();
-    o.svc(Service::GetIndex, value, object, key, 0);
+fn field(o: &mut Out<'_>, object: usize, name: &str) -> usize {
+    let key = o.reg();
+    o.constant(key, Const::text(name));
+    let value = o.reg();
+    o.emit(Op::GetIndex { dst: value, on: object, key });
     value
 }
 
-fn set_field(o: &mut Out, object: usize, name: &str, value: usize) {
-    let key = o.temp();
-    o.load(key, text(name));
-    o.svc(Service::SetIndex, value, object, key, 0);
+fn set_field(o: &mut Out<'_>, object: usize, name: &str, value: usize) {
+    let key = o.reg();
+    o.constant(key, Const::text(name));
+    o.emit(Op::SetIndex { on: object, key, src: value });
 }
 
-fn scratch(o: &mut Out, filled: bool) -> usize {
-    let list = o.temp();
+fn scratch(o: &mut Out<'_>, filled: bool) -> usize {
+    let list = o.reg();
     if filled {
-        let item = o.temp();
-        o.load(item, Const::Nil);
-        o.svc(Service::New, list, item, 1, abi::LIST);
+        let item = o.reg();
+        o.constant(item, Const::Nil);
+        o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![item] });
     } else {
-        o.svc(Service::New, list, 0, 0, abi::LIST);
+        o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![] });
     }
     list
 }
@@ -900,103 +820,103 @@ fn library_global(name: &str) -> Result<String, String> {
     library(name).map(library_name).ok_or_else(|| format!("missing library function {name}"))
 }
 
-fn call_library(o: &mut Out, name: &str, args: &[usize]) -> Result<usize, String> {
-    let frame = o.temps(args.len() + 1);
-    o.named(Service::GetGlobal, frame, 0, 0, &library_global(name)?);
+fn call_library(o: &mut Out<'_>, name: &str, args: &[usize]) -> Result<usize, String> {
+    let frame = o.regs(args.len() + 1);
+    o.emit(Op::GetGlobal { dst: frame, name: library_global(name)?.as_str().into(), optional: false });
     for (k, &arg) in args.iter().enumerate() {
         o.copy(frame + 1 + k, arg);
     }
-    o.svc(Service::Call, frame, args.len() + 1, 2, 0);
+    o.emit(Op::Call { callee: frame, receiver: None, args: Args::run(frame + 1, args.len()), results: Results::one(frame) });
     Ok(frame)
 }
 
-fn sort_list(o: &mut Out, list: usize) {
-    let args = o.temps(3);
+fn sort_list(o: &mut Out<'_>, list: usize) {
+    let args = o.regs(3);
     o.copy(args, list);
-    o.load(args + 1, Const::Nil);
-    o.load(args + 2, Const::Native(Intrinsic::TextUpper));
-    let sorted = o.temp();
-    o.intrinsic(sorted, Intrinsic::ListSort, &[args, args + 1, args + 2]);
+    o.constant(args + 1, Const::Nil);
+    o.constant(args + 2, Const::Native(Intrinsic::TextUpper));
+    let sorted = o.reg();
+    o.library(sorted, Intrinsic::ListSort, [args, args + 1, args + 2]);
 }
 
-fn string_list_create(o: &mut Out, _end: usize) -> Result<(), String> {
-    let items = o.temp();
-    o.svc(Service::New, items, 0, 0, abi::LIST);
-    let pairs = o.temps(10);
+fn string_list_create(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let items = o.reg();
+    o.emit(Op::New { dst: items, kind: abi::LIST, items: vec![] });
+    let pairs = o.regs(10);
     for (k, name) in ["items", "sorted", "delimiter", "quote", "strict"].into_iter().enumerate() {
-        o.load(pairs + 2 * k, text(name));
+        o.constant(pairs + 2 * k, Const::text(name));
     }
     o.copy(pairs + 1, items);
-    o.load(pairs + 3, Const::Bool(false));
-    o.load(pairs + 5, text(","));
-    o.load(pairs + 7, text("\""));
-    o.load(pairs + 9, Const::Bool(false));
-    o.svc(Service::New, 0, pairs, 5, abi::MAP);
+    o.constant(pairs + 3, Const::Bool(false));
+    o.constant(pairs + 5, Const::text(","));
+    o.constant(pairs + 7, Const::text("\""));
+    o.constant(pairs + 9, Const::Bool(false));
+    o.emit(Op::New { dst: 0, kind: abi::MAP, items: run(pairs, 10) });
     Ok(())
 }
 
-fn string_list_add(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_add(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let sorted = field(o, 0, "sorted");
     let sorted = as_int(o, sorted);
-    let count = o.temp();
-    o.intrinsic(count, Intrinsic::ListPush, &[items, 1]);
+    let count = o.reg();
+    o.library(count, Intrinsic::ListPush, [items, 1]);
     let empty = scratch(o, false);
     let target = select(o, sorted, empty, items);
     sort_list(o, target);
     let source = select(o, sorted, empty, items);
-    let upper = o.temp();
-    let (names, key) = (o.temp(), o.temp());
+    let upper = o.reg();
+    let (names, key) = (o.reg(), o.reg());
     o.copy(names, source);
-    o.load(key, Const::Native(Intrinsic::TextUpper));
-    o.intrinsic(upper, Intrinsic::ListMap, &[names, key]);
-    let wanted = o.temp();
-    o.intrinsic(wanted, Intrinsic::TextUpper, &[1]);
-    let zero = o.int(0);
-    let anchored = o.temp();
-    o.intrinsic(anchored, Intrinsic::ListInsert, &[upper, zero, wanted]);
-    let shifted = o.temp();
-    o.intrinsic(shifted, Intrinsic::ListLastIndexOf, &[upper, wanted]);
-    let one = o.int(1);
-    let last = o.temp();
-    o.svc(Service::Arith, last, shifted, one, OP_SUB);
-    let plain = o.temp();
-    o.svc(Service::Arith, plain, count, one, OP_SUB);
+    o.constant(key, Const::Native(Intrinsic::TextUpper));
+    o.library(upper, Intrinsic::ListMap, [names, key]);
+    let wanted = o.reg();
+    o.library(wanted, Intrinsic::TextUpper, [1]);
+    let zero = int(o, 0);
+    let anchored = o.reg();
+    o.library(anchored, Intrinsic::ListInsert, [upper, zero, wanted]);
+    let shifted = o.reg();
+    o.library(shifted, Intrinsic::ListLastIndexOf, [upper, wanted]);
+    let one = int(o, 1);
+    let last = o.reg();
+    o.emit(Op::Binary { dst: last, op: Arith::Sub, lhs: shifted, rhs: Operand::Reg(one), in_place: false });
+    let plain = o.reg();
+    o.emit(Op::Binary { dst: plain, op: Arith::Sub, lhs: count, rhs: Operand::Reg(one), in_place: false });
     let chosen = select(o, sorted, plain, last);
     o.copy(0, chosen);
     Ok(())
 }
 
-fn string_list_count(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_count(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
-    o.svc(Service::Len, 0, items, 0, 0);
+    o.emit(Op::Length { dst: 0, src: items });
     Ok(())
 }
 
-fn string_list_free(_o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_free(_o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn string_list_clear(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_clear(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
-    let cleared = o.temp();
-    o.intrinsic(cleared, Intrinsic::ListClear, &[items]);
+    let cleared = o.reg();
+    o.library(cleared, Intrinsic::ListClear, [items]);
     Ok(())
 }
 
-fn string_list_sort(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_sort(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     sort_list(o, items);
     Ok(())
 }
 
-fn string_list_sorted(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_sorted(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let sorted = field(o, 0, "sorted");
     o.copy(0, sorted);
     Ok(())
 }
 
-fn string_list_set_sorted(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_set_sorted(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     set_field(o, 0, "sorted", 1);
     let items = field(o, 0, "items");
     let on = as_int(o, 1);
@@ -1006,72 +926,72 @@ fn string_list_set_sorted(o: &mut Out, _end: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn string_list_delimiter(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_delimiter(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let value = field(o, 0, "delimiter");
     o.copy(0, value);
     Ok(())
 }
 
-fn string_list_set_delimiter(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_set_delimiter(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     set_field(o, 0, "delimiter", 1);
     Ok(())
 }
 
-fn string_list_quote(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_quote(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let value = field(o, 0, "quote");
     o.copy(0, value);
     Ok(())
 }
 
-fn string_list_set_quote(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_set_quote(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     set_field(o, 0, "quote", 1);
     Ok(())
 }
 
-fn string_list_strict(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_strict(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let value = field(o, 0, "strict");
     o.copy(0, value);
     Ok(())
 }
 
-fn string_list_set_strict(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_set_strict(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     set_field(o, 0, "strict", 1);
     Ok(())
 }
 
-fn list_index_ok(o: &mut Out, index: usize, list: usize) -> usize {
-    let zero = o.int(0);
-    let len = o.temp();
-    o.svc(Service::Len, len, list, 0, 0);
-    let (low, high) = (o.temp(), o.temp());
-    o.svc(Service::Compare, low, index, zero, CMP_GE);
-    o.svc(Service::Compare, high, index, len, CMP_LT);
-    o.svc(Service::Arith, low, low, high, abi::ARITH_AND);
+fn list_index_ok(o: &mut Out<'_>, index: usize, list: usize) -> usize {
+    let zero = int(o, 0);
+    let len = o.reg();
+    o.emit(Op::Length { dst: len, src: list });
+    let (low, high) = (o.reg(), o.reg());
+    o.emit(Op::Compare { dst: low, op: Compare::Ge, lhs: index, rhs: zero });
+    o.emit(Op::Compare { dst: high, op: Compare::Lt, lhs: index, rhs: len });
+    o.emit(Op::Binary { dst: low, op: Arith::And, lhs: low, rhs: Operand::Reg(high), in_place: false });
     low
 }
 
-fn require_list_index(o: &mut Out, ok: usize, index: usize, end: usize) {
-    let parts = o.temps(3);
-    o.load(parts, text("List index out of bounds ("));
-    o.svc(Service::Format, parts + 1, index, 0, 0);
-    o.load(parts + 2, text(")"));
-    let message = o.temp();
-    o.svc(Service::Concat, message, parts, parts + 2, 0);
+fn require_list_index(o: &mut Out<'_>, ok: usize, index: usize, end: usize) {
+    let parts = o.regs(3);
+    o.constant(parts, Const::text("List index out of bounds ("));
+    o.emit(Op::Format { dst: parts + 1, src: index, quoted: false, spec: None });
+    o.constant(parts + 2, Const::text(")"));
+    let message = o.reg();
+    o.emit(Op::Concat { dst: message, parts: vec![parts, parts + 1, parts + 2] });
     require_kind(o, ok, exc::EXCEPTION, message, end);
 }
 
-fn item_at(o: &mut Out, items: usize, index: usize) -> usize {
-    let zero = o.int(0);
-    let clamped = o.temp();
-    o.intrinsic(clamped, Intrinsic::Max, &[index, zero]);
-    let value = o.temp();
-    o.intrinsic(value, Intrinsic::ListAt, &[items, clamped]);
-    let empty = o.temp();
-    o.load(empty, text(""));
+fn item_at(o: &mut Out<'_>, items: usize, index: usize) -> usize {
+    let zero = int(o, 0);
+    let clamped = o.reg();
+    o.library(clamped, Intrinsic::Max, [index, zero]);
+    let value = o.reg();
+    o.library(value, Intrinsic::ListAt, [items, clamped]);
+    let empty = o.reg();
+    o.constant(empty, Const::text(""));
     or_default(o, value, empty)
 }
 
-fn string_list_get(o: &mut Out, end: usize) -> Result<(), String> {
+fn string_list_get(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let ok = list_index_ok(o, 1, items);
     let value = item_at(o, items, 1);
@@ -1080,210 +1000,210 @@ fn string_list_get(o: &mut Out, end: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn string_list_set(o: &mut Out, end: usize) -> Result<(), String> {
+fn string_list_set(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let ok = list_index_ok(o, 1, items);
-    let zero = o.int(0);
+    let zero = int(o, 0);
     let held = scratch(o, true);
     let ok_at = as_int(o, ok);
     let target = select(o, ok_at, held, items);
     let at = select(o, ok_at, zero, 1);
-    o.svc(Service::SetIndex, 2, target, at, 0);
+    o.emit(Op::SetIndex { on: target, key: at, src: 2 });
     require_list_index(o, ok, 1, end);
     Ok(())
 }
 
-fn string_list_name(o: &mut Out, end: usize) -> Result<(), String> {
+fn string_list_name(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let ok = list_index_ok(o, 1, items);
     let item = item_at(o, items, 1);
-    let equals = o.temp();
-    o.load(equals, text("="));
-    let at = o.temp();
-    o.intrinsic(at, Intrinsic::TextFind, &[item, equals]);
-    let zero = o.int(0);
-    let stop = o.temp();
-    o.intrinsic(stop, Intrinsic::Max, &[at, zero]);
-    let range = o.range(None, Some(stop));
-    o.svc(Service::Slice, 0, item, range, 0);
+    let equals = o.reg();
+    o.constant(equals, Const::text("="));
+    let at = o.reg();
+    o.library(at, Intrinsic::TextFind, [item, equals]);
+    let zero = int(o, 0);
+    let stop = o.reg();
+    o.library(stop, Intrinsic::Max, [at, zero]);
+    let range = range(o, None, Some(stop));
+    o.emit(Op::GetSlice { dst: 0, on: item, range: [range, range + 1, range + 2] });
     require_list_index(o, ok, 1, end);
     Ok(())
 }
 
-fn string_list_value_from_index(o: &mut Out, end: usize) -> Result<(), String> {
+fn string_list_value_from_index(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let ok = list_index_ok(o, 1, items);
     let item = item_at(o, items, 1);
-    let equals = o.temp();
-    o.load(equals, text("="));
-    let at = o.temp();
-    o.intrinsic(at, Intrinsic::TextFind, &[item, equals]);
-    let zero = o.int(0);
-    let found = o.temp();
-    o.svc(Service::Compare, found, at, zero, CMP_GE);
+    let equals = o.reg();
+    o.constant(equals, Const::text("="));
+    let at = o.reg();
+    o.library(at, Intrinsic::TextFind, [item, equals]);
+    let zero = int(o, 0);
+    let found = o.reg();
+    o.emit(Op::Compare { dst: found, op: Compare::Ge, lhs: at, rhs: zero });
     let found = as_int(o, found);
     let rest = value_of(o, item);
-    let empty = o.temp();
-    o.load(empty, text(""));
+    let empty = o.reg();
+    o.constant(empty, Const::text(""));
     let chosen = select(o, found, empty, rest);
     o.copy(0, chosen);
     require_list_index(o, ok, 1, end);
     Ok(())
 }
 
-fn string_list_set_value_from_index(o: &mut Out, end: usize) -> Result<(), String> {
+fn string_list_set_value_from_index(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let ok = list_index_ok(o, 1, items);
     let item = item_at(o, items, 1);
-    let equals = o.temp();
-    o.load(equals, text("="));
-    let at = o.temp();
-    o.intrinsic(at, Intrinsic::TextFind, &[item, equals]);
-    let zero = o.int(0);
-    let stop = o.temp();
-    o.intrinsic(stop, Intrinsic::Max, &[at, zero]);
-    let range = o.range(None, Some(stop));
-    let parts = o.temps(3);
-    o.svc(Service::Slice, parts, item, range, 0);
+    let equals = o.reg();
+    o.constant(equals, Const::text("="));
+    let at = o.reg();
+    o.library(at, Intrinsic::TextFind, [item, equals]);
+    let zero = int(o, 0);
+    let stop = o.reg();
+    o.library(stop, Intrinsic::Max, [at, zero]);
+    let range = range(o, None, Some(stop));
+    let parts = o.regs(3);
+    o.emit(Op::GetSlice { dst: parts, on: item, range: [range, range + 1, range + 2] });
     o.copy(parts + 1, equals);
     o.copy(parts + 2, 2);
-    let line = o.temp();
-    o.svc(Service::Concat, line, parts, parts + 2, 0);
+    let line = o.reg();
+    o.emit(Op::Concat { dst: line, parts: vec![parts, parts + 1, parts + 2] });
     let ok_at = as_int(o, ok);
     let held = scratch(o, true);
     let target = select(o, ok_at, held, items);
     let index = select(o, ok_at, zero, 1);
-    o.svc(Service::SetIndex, line, target, index, 0);
+    o.emit(Op::SetIndex { on: target, key: index, src: line });
     require_list_index(o, ok, 1, end);
     Ok(())
 }
 
-fn value_of(o: &mut Out, item: usize) -> usize {
-    let equals = o.temp();
-    o.load(equals, text("="));
-    let at = o.temp();
-    o.intrinsic(at, Intrinsic::TextFind, &[item, equals]);
-    let one = o.int(1);
-    o.svc(Service::Arith, at, at, one, OP_ADD);
-    let range = o.range(Some(at), None);
-    let rest = o.temp();
-    o.svc(Service::Slice, rest, item, range, 0);
+fn value_of(o: &mut Out<'_>, item: usize) -> usize {
+    let equals = o.reg();
+    o.constant(equals, Const::text("="));
+    let at = o.reg();
+    o.library(at, Intrinsic::TextFind, [item, equals]);
+    let one = int(o, 1);
+    o.emit(Op::Binary { dst: at, op: Arith::Add, lhs: at, rhs: Operand::Reg(one), in_place: false });
+    let range = range(o, Some(at), None);
+    let rest = o.reg();
+    o.emit(Op::GetSlice { dst: rest, on: item, range: [range, range + 1, range + 2] });
     rest
 }
 
-fn string_list_value(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_value(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let at = call_library(o, "%find", &[items, 1])?;
-    let zero = o.int(0);
-    let found = o.temp();
-    o.svc(Service::Compare, found, at, zero, CMP_GE);
+    let zero = int(o, 0);
+    let found = o.reg();
+    o.emit(Op::Compare { dst: found, op: Compare::Ge, lhs: at, rhs: zero });
     let found = as_int(o, found);
     let item = item_at(o, items, at);
     let rest = value_of(o, item);
-    let empty = o.temp();
-    o.load(empty, text(""));
+    let empty = o.reg();
+    o.constant(empty, Const::text(""));
     let chosen = select(o, found, empty, rest);
     o.copy(0, chosen);
     Ok(())
 }
 
-fn string_list_index_of_name(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_index_of_name(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let at = call_library(o, "%find", &[items, 1])?;
     o.copy(0, at);
     Ok(())
 }
 
-fn string_list_set_value(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_set_value(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let sorted = field(o, 0, "sorted");
     let sorted = as_int(o, sorted);
     let at = call_library(o, "%find", &[items, 1])?;
-    let (zero, one) = (o.int(0), o.int(1));
-    let found = o.temp();
-    o.svc(Service::Compare, found, at, zero, CMP_GE);
+    let (zero, one) = (int(o, 0), int(o, 1));
+    let found = o.reg();
+    o.emit(Op::Compare { dst: found, op: Compare::Ge, lhs: at, rhs: zero });
     let found = as_int(o, found);
-    let blank = o.temp();
-    o.svc(Service::Len, blank, 2, 0, 0);
-    o.svc(Service::Compare, blank, blank, zero, CMP_EQ);
+    let blank = o.reg();
+    o.emit(Op::Length { dst: blank, src: 2 });
+    o.emit(Op::Compare { dst: blank, op: Compare::Eq, lhs: blank, rhs: zero });
     let blank = as_int(o, blank);
-    let (missing, kept) = (o.temp(), o.temp());
-    o.svc(Service::Arith, missing, one, found, OP_SUB);
-    o.svc(Service::Arith, kept, one, blank, OP_SUB);
-    let parts = o.temps(3);
+    let (missing, kept) = (o.reg(), o.reg());
+    o.emit(Op::Binary { dst: missing, op: Arith::Sub, lhs: one, rhs: Operand::Reg(found), in_place: false });
+    o.emit(Op::Binary { dst: kept, op: Arith::Sub, lhs: one, rhs: Operand::Reg(blank), in_place: false });
+    let parts = o.regs(3);
     o.copy(parts, 1);
-    o.load(parts + 1, text("="));
+    o.constant(parts + 1, Const::text("="));
     o.copy(parts + 2, 2);
-    let line = o.temp();
-    o.svc(Service::Concat, line, parts, parts + 2, 0);
-    let (remove, replace, append) = (o.temp(), o.temp(), o.temp());
-    o.svc(Service::Arith, remove, found, blank, OP_MUL);
-    o.svc(Service::Arith, replace, found, kept, OP_MUL);
-    o.svc(Service::Arith, append, missing, kept, OP_MUL);
+    let line = o.reg();
+    o.emit(Op::Concat { dst: line, parts: vec![parts, parts + 1, parts + 2] });
+    let (remove, replace, append) = (o.reg(), o.reg(), o.reg());
+    o.emit(Op::Binary { dst: remove, op: Arith::Mul, lhs: found, rhs: Operand::Reg(blank), in_place: false });
+    o.emit(Op::Binary { dst: replace, op: Arith::Mul, lhs: found, rhs: Operand::Reg(kept), in_place: false });
+    o.emit(Op::Binary { dst: append, op: Arith::Mul, lhs: missing, rhs: Operand::Reg(kept), in_place: false });
     let held = scratch(o, true);
     let target = select(o, remove, held, items);
     let index = select(o, remove, zero, at);
-    let removed = o.temp();
-    o.intrinsic(removed, Intrinsic::ListRemoveAt, &[target, index]);
+    let removed = o.reg();
+    o.library(removed, Intrinsic::ListRemoveAt, [target, index]);
     let held = scratch(o, true);
     let target = select(o, replace, held, items);
     let index = select(o, replace, zero, at);
-    o.svc(Service::SetIndex, line, target, index, 0);
+    o.emit(Op::SetIndex { on: target, key: index, src: line });
     let held = scratch(o, false);
     let target = select(o, append, held, items);
-    let pushed = o.temp();
-    o.intrinsic(pushed, Intrinsic::ListPush, &[target, line]);
-    let both = o.temp();
-    o.svc(Service::Arith, both, append, sorted, OP_MUL);
+    let pushed = o.reg();
+    o.library(pushed, Intrinsic::ListPush, [target, line]);
+    let both = o.reg();
+    o.emit(Op::Binary { dst: both, op: Arith::Mul, lhs: append, rhs: Operand::Reg(sorted), in_place: false });
     let held = scratch(o, false);
     let target = select(o, both, held, items);
     sort_list(o, target);
     Ok(())
 }
 
-fn string_list_text(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
-    let (lines, one) = (o.temp(), o.int(1));
-    o.load(lines, text("\r\n"));
-    let joined = o.temp();
-    o.intrinsic(joined, Intrinsic::TextJoin, &[items, lines]);
-    let len = o.temp();
-    o.svc(Service::Len, len, items, 0, 0);
-    o.intrinsic(len, Intrinsic::Min, &[len, one]);
-    let parts = o.temps(2);
+    let (lines, one) = (o.reg(), int(o, 1));
+    o.constant(lines, Const::text("\r\n"));
+    let joined = o.reg();
+    o.library(joined, Intrinsic::TextJoin, [items, lines]);
+    let len = o.reg();
+    o.emit(Op::Length { dst: len, src: items });
+    o.library(len, Intrinsic::Min, [len, one]);
+    let parts = o.regs(2);
     o.copy(parts, joined);
-    o.intrinsic(parts + 1, Intrinsic::TextRepeat, &[lines, len]);
-    o.svc(Service::Concat, 0, parts, parts + 1, 0);
+    o.library(parts + 1, Intrinsic::TextRepeat, [lines, len]);
+    o.emit(Op::Concat { dst: 0, parts: vec![parts, parts + 1] });
     Ok(())
 }
 
-fn string_list_set_text(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (crlf, lf, cr) = (o.temp(), o.temp(), o.temp());
-    o.load(crlf, text("\r\n"));
-    o.load(lf, text("\n"));
-    o.load(cr, text("\r"));
-    let unified = o.temp();
-    o.intrinsic(unified, Intrinsic::TextReplace, &[1, crlf, lf]);
-    o.intrinsic(unified, Intrinsic::TextReplace, &[unified, cr, lf]);
-    let parts = o.temp();
-    o.intrinsic(parts, Intrinsic::TextSplit, &[unified, lf]);
-    let (zero, one) = (o.int(0), o.int(1));
-    let count = o.temp();
-    o.svc(Service::Len, count, parts, 0, 0);
-    let last = o.temp();
-    o.svc(Service::Arith, last, count, one, OP_SUB);
-    let tail = o.temp();
-    o.intrinsic(tail, Intrinsic::ListAt, &[parts, last]);
-    let width = o.temp();
-    o.svc(Service::Len, width, tail, 0, 0);
-    let blank = o.temp();
-    o.svc(Service::Compare, blank, width, zero, CMP_EQ);
+fn string_list_set_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (crlf, lf, cr) = (o.reg(), o.reg(), o.reg());
+    o.constant(crlf, Const::text("\r\n"));
+    o.constant(lf, Const::text("\n"));
+    o.constant(cr, Const::text("\r"));
+    let unified = o.reg();
+    o.library(unified, Intrinsic::TextReplace, [1, crlf, lf]);
+    o.library(unified, Intrinsic::TextReplace, [unified, cr, lf]);
+    let parts = o.reg();
+    o.library(parts, Intrinsic::TextSplit, [unified, lf]);
+    let (zero, one) = (int(o, 0), int(o, 1));
+    let count = o.reg();
+    o.emit(Op::Length { dst: count, src: parts });
+    let last = o.reg();
+    o.emit(Op::Binary { dst: last, op: Arith::Sub, lhs: count, rhs: Operand::Reg(one), in_place: false });
+    let tail = o.reg();
+    o.library(tail, Intrinsic::ListAt, [parts, last]);
+    let width = o.reg();
+    o.emit(Op::Length { dst: width, src: tail });
+    let blank = o.reg();
+    o.emit(Op::Compare { dst: blank, op: Compare::Eq, lhs: width, rhs: zero });
     let blank = as_int(o, blank);
     let held = scratch(o, true);
     let target = select(o, blank, held, parts);
     let at = select(o, blank, zero, last);
-    let removed = o.temp();
-    o.intrinsic(removed, Intrinsic::ListRemoveAt, &[target, at]);
+    let removed = o.reg();
+    o.library(removed, Intrinsic::ListRemoveAt, [target, at]);
     set_field(o, 0, "items", parts);
     let sorted = field(o, 0, "sorted");
     let on = as_int(o, sorted);
@@ -1293,27 +1213,27 @@ fn string_list_set_text(o: &mut Out, _end: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn delimited_join(o: &mut Out, delimiter: usize, quote: usize, strict: usize) {
+fn delimited_join(o: &mut Out<'_>, delimiter: usize, quote: usize, strict: usize) {
     let items = field(o, 0, "items");
-    o.intrinsic(0, Intrinsic::TextJoinDelimited, &[items, delimiter, quote, strict]);
+    o.library(0, Intrinsic::TextJoinDelimited, [items, delimiter, quote, strict]);
 }
 
-fn string_list_comma_text(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (delimiter, quote, strict) = (o.temp(), o.temp(), o.temp());
-    o.load(delimiter, text(","));
-    o.load(quote, text("\""));
-    o.load(strict, Const::Bool(false));
+fn string_list_comma_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (delimiter, quote, strict) = (o.reg(), o.reg(), o.reg());
+    o.constant(delimiter, Const::text(","));
+    o.constant(quote, Const::text("\""));
+    o.constant(strict, Const::Bool(false));
     delimited_join(o, delimiter, quote, strict);
     Ok(())
 }
 
-fn string_list_delimited_text(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_delimited_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let (delimiter, quote, strict) = (field(o, 0, "delimiter"), field(o, 0, "quote"), field(o, 0, "strict"));
     delimited_join(o, delimiter, quote, strict);
     Ok(())
 }
 
-fn replace_items(o: &mut Out, items: usize) {
+fn replace_items(o: &mut Out<'_>, items: usize) {
     set_field(o, 0, "items", items);
     let sorted = field(o, 0, "sorted");
     let on = as_int(o, sorted);
@@ -1322,152 +1242,152 @@ fn replace_items(o: &mut Out, items: usize) {
     sort_list(o, sortable);
 }
 
-fn string_list_set_comma_text(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (delimiter, quote, strict) = (o.temp(), o.temp(), o.temp());
-    o.load(delimiter, text(","));
-    o.load(quote, text("\""));
-    o.load(strict, Const::Bool(false));
-    let items = o.temp();
-    o.intrinsic(items, Intrinsic::TextParseDelimited, &[1, delimiter, quote, strict]);
+fn string_list_set_comma_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (delimiter, quote, strict) = (o.reg(), o.reg(), o.reg());
+    o.constant(delimiter, Const::text(","));
+    o.constant(quote, Const::text("\""));
+    o.constant(strict, Const::Bool(false));
+    let items = o.reg();
+    o.library(items, Intrinsic::TextParseDelimited, [1, delimiter, quote, strict]);
     replace_items(o, items);
     Ok(())
 }
 
-fn string_list_set_delimited_text(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_set_delimited_text(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let (delimiter, quote, strict) = (field(o, 0, "delimiter"), field(o, 0, "quote"), field(o, 0, "strict"));
-    let items = o.temp();
-    o.intrinsic(items, Intrinsic::TextParseDelimited, &[1, delimiter, quote, strict]);
+    let items = o.reg();
+    o.library(items, Intrinsic::TextParseDelimited, [1, delimiter, quote, strict]);
     replace_items(o, items);
     Ok(())
 }
 
-fn string_list_case_sensitive(o: &mut Out, _end: usize) -> Result<(), String> {
-    o.load(0, Const::Bool(false));
+fn string_list_case_sensitive(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    o.constant(0, Const::Bool(false));
     Ok(())
 }
 
-fn string_list_set_case_sensitive(o: &mut Out, end: usize) -> Result<(), String> {
-    let keep = o.temp();
-    o.svc(Service::Test, keep, 1, 0, 1);
-    let message = o.temp();
-    o.load(message, text("TStringList.CaseSensitive is not available in a standalone program"));
+fn string_list_set_case_sensitive(o: &mut Out<'_>, end: usize) -> Result<(), String> {
+    let keep = o.reg();
+    o.emit(Op::Truth { dst: keep, src: 1, negate: true });
+    let message = o.reg();
+    o.constant(message, Const::text("TStringList.CaseSensitive is not available in a standalone program"));
     require(o, keep, message, end);
     Ok(())
 }
 
-fn string_list_index_of(o: &mut Out, _end: usize) -> Result<(), String> {
+fn string_list_index_of(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
-    let (names, key) = (o.temp(), o.temp());
+    let (names, key) = (o.reg(), o.reg());
     o.copy(names, items);
-    o.load(key, Const::Native(Intrinsic::TextUpper));
-    let upper = o.temp();
-    o.intrinsic(upper, Intrinsic::ListMap, &[names, key]);
-    let wanted = o.temp();
-    o.intrinsic(wanted, Intrinsic::TextUpper, &[1]);
-    let pushed = o.temp();
-    o.intrinsic(pushed, Intrinsic::ListPush, &[upper, wanted]);
-    let first = o.temp();
-    o.intrinsic(first, Intrinsic::ListIndexOf, &[upper, wanted]);
-    let one = o.int(1);
-    let sentinel = o.temp();
-    o.svc(Service::Arith, sentinel, pushed, one, OP_SUB);
-    let hit = o.temp();
-    o.svc(Service::Compare, hit, first, sentinel, CMP_LT);
+    o.constant(key, Const::Native(Intrinsic::TextUpper));
+    let upper = o.reg();
+    o.library(upper, Intrinsic::ListMap, [names, key]);
+    let wanted = o.reg();
+    o.library(wanted, Intrinsic::TextUpper, [1]);
+    let pushed = o.reg();
+    o.library(pushed, Intrinsic::ListPush, [upper, wanted]);
+    let first = o.reg();
+    o.library(first, Intrinsic::ListIndexOf, [upper, wanted]);
+    let one = int(o, 1);
+    let sentinel = o.reg();
+    o.emit(Op::Binary { dst: sentinel, op: Arith::Sub, lhs: pushed, rhs: Operand::Reg(one), in_place: false });
+    let hit = o.reg();
+    o.emit(Op::Compare { dst: hit, op: Compare::Lt, lhs: first, rhs: sentinel });
     let hit = as_int(o, hit);
-    let none = o.int(-1);
+    let none = int(o, -1);
     let chosen = select(o, hit, none, first);
     o.copy(0, chosen);
     Ok(())
 }
 
-fn string_list_delete(o: &mut Out, end: usize) -> Result<(), String> {
+fn string_list_delete(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let ok = list_index_ok(o, 1, items);
-    let zero = o.int(0);
+    let zero = int(o, 0);
     let held = scratch(o, true);
     let ok_at = as_int(o, ok);
     let target = select(o, ok_at, held, items);
     let at = select(o, ok_at, zero, 1);
-    let removed = o.temp();
-    o.intrinsic(removed, Intrinsic::ListRemoveAt, &[target, at]);
+    let removed = o.reg();
+    o.library(removed, Intrinsic::ListRemoveAt, [target, at]);
     require_list_index(o, ok, 1, end);
     Ok(())
 }
 
-fn string_list_insert(o: &mut Out, end: usize) -> Result<(), String> {
+fn string_list_insert(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
-    let zero = o.int(0);
-    let len = o.temp();
-    o.svc(Service::Len, len, items, 0, 0);
-    let (low, high) = (o.temp(), o.temp());
-    o.svc(Service::Compare, low, 1, zero, CMP_GE);
-    o.svc(Service::Compare, high, 1, len, CMP_LE);
-    o.svc(Service::Arith, low, low, high, abi::ARITH_AND);
+    let zero = int(o, 0);
+    let len = o.reg();
+    o.emit(Op::Length { dst: len, src: items });
+    let (low, high) = (o.reg(), o.reg());
+    o.emit(Op::Compare { dst: low, op: Compare::Ge, lhs: 1, rhs: zero });
+    o.emit(Op::Compare { dst: high, op: Compare::Le, lhs: 1, rhs: len });
+    o.emit(Op::Binary { dst: low, op: Arith::And, lhs: low, rhs: Operand::Reg(high), in_place: false });
     let held = scratch(o, false);
     let ok_at = as_int(o, low);
     let target = select(o, ok_at, held, items);
     let at = select(o, ok_at, zero, 1);
-    o.intrinsic(len, Intrinsic::ListInsert, &[target, at, 2]);
+    o.library(len, Intrinsic::ListInsert, [target, at, 2]);
     require_list_index(o, low, 1, end);
     Ok(())
 }
 
-fn string_list_exchange(o: &mut Out, end: usize) -> Result<(), String> {
+fn string_list_exchange(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let items = field(o, 0, "items");
     let (first, second) = (list_index_ok(o, 1, items), list_index_ok(o, 2, items));
-    let ok = o.temp();
-    o.svc(Service::Arith, ok, first, second, abi::ARITH_AND);
+    let ok = o.reg();
+    o.emit(Op::Binary { dst: ok, op: Arith::And, lhs: first, rhs: Operand::Reg(second), in_place: false });
     let (a, b) = (item_at(o, items, 1), item_at(o, items, 2));
-    let zero = o.int(0);
+    let zero = int(o, 0);
     let held = scratch(o, true);
     let ok_at = as_int(o, ok);
     let target = select(o, ok_at, held, items);
     let (at_a, at_b) = (select(o, ok_at, zero, 1), select(o, ok_at, zero, 2));
-    o.svc(Service::SetIndex, b, target, at_a, 0);
-    o.svc(Service::SetIndex, a, target, at_b, 0);
+    o.emit(Op::SetIndex { on: target, key: at_a, src: b });
+    o.emit(Op::SetIndex { on: target, key: at_b, src: a });
     let first_at = as_int(o, first);
     let bad = select(o, first_at, 1, 2);
     require_list_index(o, ok, bad, end);
     Ok(())
 }
 
-fn step(o: &mut Out, _end: usize) -> Result<(), String> {
-    let one = o.int(1);
-    o.svc(Service::Arith, 3, 3, one, OP_ADD);
+fn step(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let one = int(o, 1);
+    o.emit(Op::Binary { dst: 3, op: Arith::Add, lhs: 3, rhs: Operand::Reg(one), in_place: false });
     Ok(())
 }
 
-fn step_item(o: &mut Out, _end: usize) -> Result<(), String> {
-    let one = o.int(1);
-    o.svc(Service::Arith, 5, 5, one, OP_ADD);
+fn step_item(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let one = int(o, 1);
+    o.emit(Op::Binary { dst: 5, op: Arith::Add, lhs: 5, rhs: Operand::Reg(one), in_place: false });
     Ok(())
 }
 
-fn find_start(o: &mut Out, _end: usize) -> Result<(), String> {
-    o.load(2, Const::Int(-1));
-    o.load(3, Const::Int(0));
-    o.svc(Service::Len, 4, 0, 0, 0);
-    o.intrinsic(6, Intrinsic::TextUpper, &[1]);
+fn find_start(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    o.constant(2, Const::Int(-1));
+    o.constant(3, Const::Int(0));
+    o.emit(Op::Length { dst: 4, src: 0 });
+    o.library(6, Intrinsic::TextUpper, [1]);
     Ok(())
 }
 
-fn find_test(o: &mut Out, _end: usize) -> Result<(), String> {
-    let zero = o.int(0);
-    let equals = o.temp();
-    o.load(equals, text("="));
-    let at = o.temp();
-    o.intrinsic(at, Intrinsic::TextFind, &[5, equals]);
-    let has = o.temp();
-    o.svc(Service::Compare, has, at, zero, CMP_GE);
-    let stop = o.temp();
-    o.intrinsic(stop, Intrinsic::Max, &[at, zero]);
-    let range = o.range(None, Some(stop));
-    let key = o.temp();
-    o.svc(Service::Slice, key, 5, range, 0);
-    o.intrinsic(key, Intrinsic::TextUpper, &[key]);
-    let same = o.temp();
-    o.svc(Service::Compare, same, key, 6, CMP_EQ);
-    o.svc(Service::Arith, 7, has, same, abi::ARITH_AND);
+fn find_test(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let zero = int(o, 0);
+    let equals = o.reg();
+    o.constant(equals, Const::text("="));
+    let at = o.reg();
+    o.library(at, Intrinsic::TextFind, [5, equals]);
+    let has = o.reg();
+    o.emit(Op::Compare { dst: has, op: Compare::Ge, lhs: at, rhs: zero });
+    let stop = o.reg();
+    o.library(stop, Intrinsic::Max, [at, zero]);
+    let range = range(o, None, Some(stop));
+    let key = o.reg();
+    o.emit(Op::GetSlice { dst: key, on: 5, range: [range, range + 1, range + 2] });
+    o.library(key, Intrinsic::TextUpper, [key]);
+    let same = o.reg();
+    o.emit(Op::Compare { dst: same, op: Compare::Eq, lhs: key, rhs: 6 });
+    o.emit(Op::Binary { dst: 7, op: Arith::And, lhs: has, rhs: Operand::Reg(same), in_place: false });
     Ok(())
 }
 
@@ -1482,14 +1402,14 @@ fn scan_program(name: &str, arity: u8, accumulator: u8, start: &str, test: Optio
     let mut b = Builder::<Runtime>::new(name, arity, false);
     piece(&mut b, start)?;
     let top = b.pc();
-    let done = b.cmp_jump(Op::JumpIfGe, 3 + u8::from(test.is_none()) * 2, 4 + u8::from(test.is_none()) * 2, false);
+    let done = b.cmp_jump(Core::JumpIfGe, 3 + u8::from(test.is_none()) * 2, 4 + u8::from(test.is_none()) * 2, false);
     let counter = 3 + u8::from(test.is_none()) * 2;
     let item = if test.is_some() { 5 } else { 7 };
-    b.abc(Op::GetIndex, item, 0, counter);
+    b.abc(Core::GetIndex, item, 0, counter);
     let found = match test {
         Some(test) => {
             piece(&mut b, test)?;
-            Some(b.jump(Op::JumpIf, 7))
+            Some(b.jump(Core::JumpIf, 7))
         }
         None => {
             piece(&mut b, last)?;
@@ -1501,13 +1421,13 @@ fn scan_program(name: &str, arity: u8, accumulator: u8, start: &str, test: Optio
     } else {
         piece(&mut b, "%step_item")?;
     }
-    b.jump_to(Op::JumpBack, 0, None, top).map_err(|e| e.to_string())?;
+    b.jump_to(Core::JumpBack, 0, None, top).map_err(|e| e.to_string())?;
     if let Some(found) = found {
         b.here(found).map_err(|e| e.to_string())?;
-        b.abc(Op::Move, accumulator, counter, 0);
+        b.abc(Core::Move, accumulator, counter, 0);
     }
     b.here(done).map_err(|e| e.to_string())?;
-    b.abc(Op::Return, accumulator, 2, 0);
+    b.abc(Core::Return, accumulator, 2, 0);
     let data = PasProto { name: name.into(), cols: vec![] };
     b.finish_with_ext_regs(data, |_| 10).map(Rc::new).map_err(|e| e.to_string())
 }
@@ -1524,122 +1444,122 @@ fn dependencies(name: &str) -> &'static [&'static str] {
     }
 }
 
-fn parse_checked(o: &mut Out, end: usize, integer: bool, unsigned: bool) -> Result<(), String> {
-    let original = o.temp();
+fn parse_checked(o: &mut Out<'_>, end: usize, integer: bool, unsigned: bool) -> Result<(), String> {
+    let original = o.reg();
     o.copy(original, 0);
-    let value = o.temp();
+    let value = o.reg();
     if integer {
-        let args = o.temps(4);
+        let args = o.regs(4);
         o.copy(args, 0);
         for k in 1..4 {
-            o.load(args + k, Const::Nil);
+            o.constant(args + k, Const::Nil);
         }
-        o.intrinsic(value, Intrinsic::ParseInteger, &[args, args + 1, args + 2, args + 3]);
+        o.library(value, Intrinsic::ParseInteger, [args, args + 1, args + 2, args + 3]);
     } else {
-        let nil = o.temp();
-        o.load(nil, Const::Nil);
-        o.intrinsic(value, Intrinsic::ParseNumber, &[0, nil]);
+        let nil = o.reg();
+        o.constant(nil, Const::Nil);
+        o.library(value, Intrinsic::ParseNumber, [0, nil]);
     }
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let ok = o.temp();
-    o.svc(Service::Compare, ok, value, nil, abi::CMP_IDENTITY);
-    o.svc(Service::Test, ok, ok, 0, 1);
-    let zero = o.int(0);
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let ok = o.reg();
+    o.emit(Op::Compare { dst: ok, op: Compare::Same, lhs: value, rhs: nil });
+    o.emit(Op::Truth { dst: ok, src: ok, negate: true });
+    let zero = int(o, 0);
     let known = or_default(o, value, zero);
     if unsigned {
-        let positive = o.temp();
-        o.svc(Service::Compare, positive, known, zero, CMP_GE);
-        o.svc(Service::Arith, ok, ok, positive, abi::ARITH_AND);
+        let positive = o.reg();
+        o.emit(Op::Compare { dst: positive, op: Compare::Ge, lhs: known, rhs: zero });
+        o.emit(Op::Binary { dst: ok, op: Arith::And, lhs: ok, rhs: Operand::Reg(positive), in_place: false });
     }
     o.copy(0, known);
-    let parts = o.temps(3);
-    o.load(parts, text("'"));
+    let parts = o.regs(3);
+    o.constant(parts, Const::text("'"));
     o.copy(parts + 1, original);
-    o.load(parts + 2, text(if integer { "' is not a valid integer value" } else { "' is not a valid floating point value" }));
-    let message = o.temp();
-    o.svc(Service::Concat, message, parts, parts + 2, 0);
+    o.constant(parts + 2, Const::text(if integer { "' is not a valid integer value" } else { "' is not a valid floating point value" }));
+    let message = o.reg();
+    o.emit(Op::Concat { dst: message, parts: vec![parts, parts + 1, parts + 2] });
     require(o, ok, message, end);
     Ok(())
 }
 
-fn str_to_integer(o: &mut Out, end: usize) -> Result<(), String> {
+fn str_to_integer(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     parse_checked(o, end, true, false)
 }
 
-fn str_to_unsigned(o: &mut Out, end: usize) -> Result<(), String> {
+fn str_to_unsigned(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     parse_checked(o, end, true, true)
 }
 
-fn str_to_float(o: &mut Out, end: usize) -> Result<(), String> {
+fn str_to_float(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     parse_checked(o, end, false, false)
 }
 
-fn var_type(o: &mut Out, _end: usize) -> Result<(), String> {
-    let tag = o.temp();
-    o.intrinsic(tag, Intrinsic::TypeCode, &[0]);
-    let table = o.global(VARTYPES);
-    let other = o.int(13);
-    let code = o.temp();
-    o.intrinsic(code, Intrinsic::MapGetOr, &[table, tag, other]);
-    let (integer, wide) = (o.int(i64::from(abi::INT)), o.int(20));
-    let (is_integer, low, high) = (o.temp(), o.temp(), o.temp());
-    o.svc(Service::Compare, is_integer, tag, integer, CMP_EQ);
-    let (lowest, highest) = (o.int(i64::from(i32::MIN)), o.int(i64::from(i32::MAX)));
-    o.svc(Service::Compare, low, 0, lowest, CMP_LT);
-    o.svc(Service::Compare, high, 0, highest, CMP_GT);
-    o.svc(Service::Arith, low, low, high, abi::ARITH_OR);
-    o.svc(Service::Arith, low, low, is_integer, abi::ARITH_AND);
+fn var_type(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let tag = o.reg();
+    o.library(tag, Intrinsic::TypeCode, [0]);
+    let table = global(o, VARTYPES);
+    let other = int(o, 13);
+    let code = o.reg();
+    o.library(code, Intrinsic::MapGetOr, [table, tag, other]);
+    let (integer, wide) = (int(o, i64::from(abi::INT)), int(o, 20));
+    let (is_integer, low, high) = (o.reg(), o.reg(), o.reg());
+    o.emit(Op::Compare { dst: is_integer, op: Compare::Eq, lhs: tag, rhs: integer });
+    let (lowest, highest) = (int(o, i64::from(i32::MIN)), int(o, i64::from(i32::MAX)));
+    o.emit(Op::Compare { dst: low, op: Compare::Lt, lhs: 0, rhs: lowest });
+    o.emit(Op::Compare { dst: high, op: Compare::Gt, lhs: 0, rhs: highest });
+    o.emit(Op::Binary { dst: low, op: Arith::Or, lhs: low, rhs: Operand::Reg(high), in_place: false });
+    o.emit(Op::Binary { dst: low, op: Arith::And, lhs: low, rhs: Operand::Reg(is_integer), in_place: false });
     let at = as_int(o, low);
     let chosen = select(o, at, code, wide);
     o.copy(0, chosen);
     Ok(())
 }
 
-fn array_index_ok(o: &mut Out, index: usize, array: usize) -> usize {
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let present = o.temp();
-    o.svc(Service::Compare, present, array, nil, abi::CMP_IDENTITY);
-    o.svc(Service::Test, present, present, 0, 1);
+fn array_index_ok(o: &mut Out<'_>, index: usize, array: usize) -> usize {
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let present = o.reg();
+    o.emit(Op::Compare { dst: present, op: Compare::Same, lhs: array, rhs: nil });
+    o.emit(Op::Truth { dst: present, src: present, negate: true });
     let present = as_int(o, present);
     let empty = scratch(o, false);
     let source = select(o, present, empty, array);
     list_index_ok(o, index, source)
 }
 
-fn require_array_index(o: &mut Out, ok: usize, end: usize) {
-    let message = o.temp();
-    o.load(message, text("Out of range"));
+fn require_array_index(o: &mut Out<'_>, ok: usize, end: usize) {
+    let message = o.reg();
+    o.constant(message, Const::text("Out of range"));
     require_kind(o, ok, exc::OUT_OF_RANGE, message, end);
 }
 
-fn var_array_get(o: &mut Out, end: usize) -> Result<(), String> {
+fn var_array_get(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let (key, container) = reference(o, 0);
-    let array = o.temp();
-    o.svc(Service::GetIndex, array, container, key, 0);
+    let array = o.reg();
+    o.emit(Op::GetIndex { dst: array, on: container, key });
     let ok = array_index_ok(o, 1, array);
     let ok_at = as_int(o, ok);
     let held = scratch(o, true);
     let source = select(o, ok_at, held, array);
-    let zero = o.int(0);
+    let zero = int(o, 0);
     let at = select(o, ok_at, zero, 1);
-    o.intrinsic(0, Intrinsic::ListAt, &[source, at]);
+    o.library(0, Intrinsic::ListAt, [source, at]);
     require_array_index(o, ok, end);
     Ok(())
 }
 
-fn var_array_set(o: &mut Out, end: usize) -> Result<(), String> {
+fn var_array_set(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let (key, container) = reference(o, 2);
-    let array = o.temp();
-    o.svc(Service::GetIndex, array, container, key, 0);
+    let array = o.reg();
+    o.emit(Op::GetIndex { dst: array, on: container, key });
     let ok = array_index_ok(o, 1, array);
     let ok_at = as_int(o, ok);
     let held = scratch(o, true);
     let target = select(o, ok_at, held, array);
-    let zero = o.int(0);
+    let zero = int(o, 0);
     let at = select(o, ok_at, zero, 1);
-    o.svc(Service::SetIndex, 0, target, at, 0);
+    o.emit(Op::SetIndex { on: target, key: at, src: 0 });
     require_array_index(o, ok, end);
     Ok(())
 }
@@ -1647,131 +1567,131 @@ fn var_array_set(o: &mut Out, end: usize) -> Result<(), String> {
 const UNIX_DELTA: f64 = 25_569.0;
 const SECONDS_PER_DAY: f64 = 86_400.0;
 
-fn in_range(o: &mut Out, x: usize, below: i64) -> usize {
-    let (zero, limit) = (o.int(0), o.int(below));
-    let (low, high) = (o.temp(), o.temp());
-    o.svc(Service::Compare, low, x, zero, CMP_GE);
-    o.svc(Service::Compare, high, x, limit, CMP_LT);
-    o.svc(Service::Arith, low, low, high, abi::ARITH_AND);
+fn in_range(o: &mut Out<'_>, x: usize, below: i64) -> usize {
+    let (zero, limit) = (int(o, 0), int(o, below));
+    let (low, high) = (o.reg(), o.reg());
+    o.emit(Op::Compare { dst: low, op: Compare::Ge, lhs: x, rhs: zero });
+    o.emit(Op::Compare { dst: high, op: Compare::Lt, lhs: x, rhs: limit });
+    o.emit(Op::Binary { dst: low, op: Arith::And, lhs: low, rhs: Operand::Reg(high), in_place: false });
     low
 }
 
-fn checked_date(o: &mut Out) -> (usize, usize) {
-    let days = o.temp();
-    o.intrinsic(days, Intrinsic::DateFromParts, &[0, 1, 2]);
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let real = o.temp();
-    o.svc(Service::Compare, real, days, nil, abi::CMP_IDENTITY);
-    o.svc(Service::Test, real, real, 0, 1);
-    let (one, limit) = (o.int(1), o.int(10_000));
-    let (low, high) = (o.temp(), o.temp());
-    o.svc(Service::Compare, low, 0, one, CMP_GE);
-    o.svc(Service::Compare, high, 0, limit, CMP_LT);
-    o.svc(Service::Arith, real, real, low, abi::ARITH_AND);
-    o.svc(Service::Arith, real, real, high, abi::ARITH_AND);
-    let zero = o.int(0);
+fn checked_date(o: &mut Out<'_>) -> (usize, usize) {
+    let days = o.reg();
+    o.library(days, Intrinsic::DateFromParts, [0, 1, 2]);
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let real = o.reg();
+    o.emit(Op::Compare { dst: real, op: Compare::Same, lhs: days, rhs: nil });
+    o.emit(Op::Truth { dst: real, src: real, negate: true });
+    let (one, limit) = (int(o, 1), int(o, 10_000));
+    let (low, high) = (o.reg(), o.reg());
+    o.emit(Op::Compare { dst: low, op: Compare::Ge, lhs: 0, rhs: one });
+    o.emit(Op::Compare { dst: high, op: Compare::Lt, lhs: 0, rhs: limit });
+    o.emit(Op::Binary { dst: real, op: Arith::And, lhs: real, rhs: Operand::Reg(low), in_place: false });
+    o.emit(Op::Binary { dst: real, op: Arith::And, lhs: real, rhs: Operand::Reg(high), in_place: false });
+    let zero = int(o, 0);
     let known = or_default(o, days, zero);
-    let delta = o.temp();
-    o.load(delta, Const::Num(UNIX_DELTA));
-    let value = o.temp();
-    o.svc(Service::Arith, value, known, delta, OP_ADD);
+    let delta = o.reg();
+    o.constant(delta, Const::Num(UNIX_DELTA));
+    let value = o.reg();
+    o.emit(Op::Binary { dst: value, op: Arith::Add, lhs: known, rhs: Operand::Reg(delta), in_place: false });
     (value, real)
 }
 
-fn checked_time(o: &mut Out) -> (usize, usize) {
+fn checked_time(o: &mut Out<'_>) -> (usize, usize) {
     let hour = in_range(o, 0, 24);
     let minute = in_range(o, 1, 60);
     let second = in_range(o, 2, 60);
     let milli = in_range(o, 3, 1000);
     for part in [minute, second, milli] {
-        o.svc(Service::Arith, hour, hour, part, abi::ARITH_AND);
+        o.emit(Op::Binary { dst: hour, op: Arith::And, lhs: hour, rhs: Operand::Reg(part), in_place: false });
     }
-    let (hours, minutes, seconds) = (o.int(3_600_000), o.int(60_000), o.int(1000));
-    let total = o.temp();
-    o.svc(Service::Arith, total, 0, hours, OP_MUL);
-    let piece = o.temp();
+    let (hours, minutes, seconds) = (int(o, 3_600_000), int(o, 60_000), int(o, 1000));
+    let total = o.reg();
+    o.emit(Op::Binary { dst: total, op: Arith::Mul, lhs: 0, rhs: Operand::Reg(hours), in_place: false });
+    let piece = o.reg();
     for (reg, scale) in [(1, minutes), (2, seconds)] {
-        o.svc(Service::Arith, piece, reg, scale, OP_MUL);
-        o.svc(Service::Arith, total, total, piece, OP_ADD);
+        o.emit(Op::Binary { dst: piece, op: Arith::Mul, lhs: reg, rhs: Operand::Reg(scale), in_place: false });
+        o.emit(Op::Binary { dst: total, op: Arith::Add, lhs: total, rhs: Operand::Reg(piece), in_place: false });
     }
-    o.svc(Service::Arith, total, total, 3, OP_ADD);
-    let day = o.temp();
-    o.load(day, Const::Num(SECONDS_PER_DAY * 1000.0));
-    let value = o.temp();
-    o.svc(Service::Arith, value, total, day, OP_DIV);
+    o.emit(Op::Binary { dst: total, op: Arith::Add, lhs: total, rhs: Operand::Reg(3), in_place: false });
+    let day = o.reg();
+    o.constant(day, Const::Num(SECONDS_PER_DAY * 1000.0));
+    let value = o.reg();
+    o.emit(Op::Binary { dst: value, op: Arith::Div, lhs: total, rhs: Operand::Reg(day), in_place: false });
     (value, hour)
 }
 
-fn encode_date(o: &mut Out, end: usize) -> Result<(), String> {
+fn encode_date(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let (value, real) = checked_date(o);
     o.copy(0, value);
-    let message = o.temp();
-    o.load(message, text("Invalid argument to date encode"));
+    let message = o.reg();
+    o.constant(message, Const::text("Invalid argument to date encode"));
     require(o, real, message, end);
     Ok(())
 }
 
-fn encode_time(o: &mut Out, end: usize) -> Result<(), String> {
+fn encode_time(o: &mut Out<'_>, end: usize) -> Result<(), String> {
     let (value, real) = checked_time(o);
     o.copy(0, value);
-    let message = o.temp();
-    o.load(message, text("Invalid argument to time encode"));
+    let message = o.reg();
+    o.constant(message, Const::text("Invalid argument to time encode"));
     require(o, real, message, end);
     Ok(())
 }
 
-fn encode_date_time(o: &mut Out, _end: usize) -> Result<(), String> {
+fn encode_date_time(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let date = call_library(o, "encodedate", &[0, 1, 2])?;
     let time = call_library(o, "encodetime", &[3, 4, 5, 6])?;
-    let (zero, one, two) = (o.int(0), o.int(1), o.int(2));
-    let negative = o.temp();
-    o.svc(Service::Compare, negative, date, zero, CMP_LT);
+    let (zero, one, two) = (int(o, 0), int(o, 1), int(o, 2));
+    let negative = o.reg();
+    o.emit(Op::Compare { dst: negative, op: Compare::Lt, lhs: date, rhs: zero });
     let negative = as_int(o, negative);
-    let sign = o.temp();
-    o.svc(Service::Arith, sign, negative, two, OP_MUL);
-    o.svc(Service::Arith, sign, one, sign, OP_SUB);
-    let signed = o.temp();
-    o.svc(Service::Arith, signed, time, sign, OP_MUL);
-    o.svc(Service::Arith, 0, date, signed, OP_ADD);
+    let sign = o.reg();
+    o.emit(Op::Binary { dst: sign, op: Arith::Mul, lhs: negative, rhs: Operand::Reg(two), in_place: false });
+    o.emit(Op::Binary { dst: sign, op: Arith::Sub, lhs: one, rhs: Operand::Reg(sign), in_place: false });
+    let signed = o.reg();
+    o.emit(Op::Binary { dst: signed, op: Arith::Mul, lhs: time, rhs: Operand::Reg(sign), in_place: false });
+    o.emit(Op::Binary { dst: 0, op: Arith::Add, lhs: date, rhs: Operand::Reg(signed), in_place: false });
     Ok(())
 }
 
-fn store_if(o: &mut Out, ok: usize, value: usize, target: usize) {
+fn store_if(o: &mut Out<'_>, ok: usize, value: usize, target: usize) {
     let (key, container) = reference(o, target);
     let ok = as_int(o, ok);
     let held = scratch(o, true);
-    let zero = o.int(0);
+    let zero = int(o, 0);
     let chosen = select(o, ok, held, container);
     let at = select(o, ok, zero, key);
-    o.svc(Service::SetIndex, value, chosen, at, 0);
+    o.emit(Op::SetIndex { on: chosen, key: at, src: value });
 }
 
-fn try_encode_date(o: &mut Out, _end: usize) -> Result<(), String> {
+fn try_encode_date(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let (value, real) = checked_date(o);
     store_if(o, real, value, 3);
     o.copy(0, real);
     Ok(())
 }
 
-fn try_encode_time(o: &mut Out, _end: usize) -> Result<(), String> {
+fn try_encode_time(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let (value, real) = checked_time(o);
     store_if(o, real, value, 4);
     o.copy(0, real);
     Ok(())
 }
 
-fn date_field_of(o: &mut Out, value: usize, field: i64) -> usize {
-    let (code, origin) = (o.int(field), o.temp());
-    o.load(origin, Const::Int(-(UNIX_DELTA as i64)));
-    let out = o.temp();
-    o.intrinsic(out, Intrinsic::DateField, &[value, code, origin]);
+fn date_field_of(o: &mut Out<'_>, value: usize, field: i64) -> usize {
+    let (code, origin) = (int(o, field), o.reg());
+    o.constant(origin, Const::Int(-(UNIX_DELTA as i64)));
+    let out = o.reg();
+    o.library(out, Intrinsic::DateField, [value, code, origin]);
     out
 }
 
 macro_rules! date_part {
     ($name:ident, $field:expr) => {
-        fn $name(o: &mut Out, _end: usize) -> Result<(), String> {
+        fn $name(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
             let part = date_field_of(o, 0, $field);
             o.copy(0, part);
             Ok(())
@@ -1787,440 +1707,440 @@ date_part!(hour_of, 4);
 date_part!(minute_of, 5);
 date_part!(second_of, 6);
 
-fn decode_into(o: &mut Out, fields: &[i64]) {
+fn decode_into(o: &mut Out<'_>, fields: &[i64]) {
     for (k, &field) in fields.iter().enumerate() {
         let part = date_field_of(o, 0, field);
         let (key, container) = reference(o, 1 + k);
-        o.svc(Service::SetIndex, part, container, key, 0);
+        o.emit(Op::SetIndex { on: container, key, src: part });
     }
 }
 
-fn decode_date(o: &mut Out, _end: usize) -> Result<(), String> {
+fn decode_date(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     decode_into(o, &[0, 1, 2]);
     Ok(())
 }
 
-fn decode_time(o: &mut Out, _end: usize) -> Result<(), String> {
+fn decode_time(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     decode_into(o, &[4, 5, 6, 7]);
     Ok(())
 }
 
-fn date_of(o: &mut Out, _end: usize) -> Result<(), String> {
+fn date_of(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let days = date_field_of(o, 0, 8);
-    let one = o.temp();
-    o.load(one, Const::Num(1.0));
-    o.svc(Service::Arith, 0, days, one, OP_MUL);
+    let one = o.reg();
+    o.constant(one, Const::Num(1.0));
+    o.emit(Op::Binary { dst: 0, op: Arith::Mul, lhs: days, rhs: Operand::Reg(one), in_place: false });
     Ok(())
 }
 
-fn time_of(o: &mut Out, _end: usize) -> Result<(), String> {
+fn time_of(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let ms = date_field_of(o, 0, 9);
-    let day = o.temp();
-    o.load(day, Const::Num(SECONDS_PER_DAY * 1000.0));
-    o.svc(Service::Arith, 0, ms, day, OP_DIV);
+    let day = o.reg();
+    o.constant(day, Const::Num(SECONDS_PER_DAY * 1000.0));
+    o.emit(Op::Binary { dst: 0, op: Arith::Div, lhs: ms, rhs: Operand::Reg(day), in_place: false });
     Ok(())
 }
 
-fn is_leap_year(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (zero, four, hundred, quad) = (o.int(0), o.int(4), o.int(100), o.int(400));
-    let (a, b, c) = (o.temp(), o.temp(), o.temp());
-    o.svc(Service::Arith, a, 0, four, OP_MOD);
-    o.svc(Service::Compare, a, a, zero, CMP_EQ);
-    o.svc(Service::Arith, b, 0, hundred, OP_MOD);
-    o.svc(Service::Compare, b, b, zero, CMP_NE);
-    o.svc(Service::Arith, c, 0, quad, OP_MOD);
-    o.svc(Service::Compare, c, c, zero, CMP_EQ);
-    o.svc(Service::Arith, b, b, c, abi::ARITH_OR);
-    o.svc(Service::Arith, 0, a, b, abi::ARITH_AND);
+fn is_leap_year(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (zero, four, hundred, quad) = (int(o, 0), int(o, 4), int(o, 100), int(o, 400));
+    let (a, b, c) = (o.reg(), o.reg(), o.reg());
+    o.emit(Op::Binary { dst: a, op: Arith::Mod, lhs: 0, rhs: Operand::Reg(four), in_place: false });
+    o.emit(Op::Compare { dst: a, op: Compare::Eq, lhs: a, rhs: zero });
+    o.emit(Op::Binary { dst: b, op: Arith::Mod, lhs: 0, rhs: Operand::Reg(hundred), in_place: false });
+    o.emit(Op::Compare { dst: b, op: Compare::Ne, lhs: b, rhs: zero });
+    o.emit(Op::Binary { dst: c, op: Arith::Mod, lhs: 0, rhs: Operand::Reg(quad), in_place: false });
+    o.emit(Op::Compare { dst: c, op: Compare::Eq, lhs: c, rhs: zero });
+    o.emit(Op::Binary { dst: b, op: Arith::Or, lhs: b, rhs: Operand::Reg(c), in_place: false });
+    o.emit(Op::Binary { dst: 0, op: Arith::And, lhs: a, rhs: Operand::Reg(b), in_place: false });
     Ok(())
 }
 
-fn shift_by(o: &mut Out, unit: i64) {
-    let one = o.int(1);
+fn shift_by(o: &mut Out<'_>, unit: i64) {
+    let one = int(o, 1);
     let amount = or_default(o, 1, one);
-    let unit = o.int(unit);
-    o.intrinsic(0, Intrinsic::DateShift, &[0, amount, unit]);
+    let unit = int(o, unit);
+    o.library(0, Intrinsic::DateShift, [0, amount, unit]);
 }
 
-fn inc_day(o: &mut Out, _end: usize) -> Result<(), String> {
-    let one = o.int(1);
+fn inc_day(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let one = int(o, 1);
     let amount = or_default(o, 1, one);
-    o.svc(Service::Arith, 0, 0, amount, OP_ADD);
+    o.emit(Op::Binary { dst: 0, op: Arith::Add, lhs: 0, rhs: Operand::Reg(amount), in_place: false });
     Ok(())
 }
 
-fn inc_hour(o: &mut Out, _end: usize) -> Result<(), String> {
+fn inc_hour(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     shift_by(o, 3_600_000);
     Ok(())
 }
 
-fn inc_minute(o: &mut Out, _end: usize) -> Result<(), String> {
+fn inc_minute(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     shift_by(o, 60_000);
     Ok(())
 }
 
-fn inc_second(o: &mut Out, _end: usize) -> Result<(), String> {
+fn inc_second(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     shift_by(o, 1000);
     Ok(())
 }
 
-fn inc_milli_second(o: &mut Out, _end: usize) -> Result<(), String> {
+fn inc_milli_second(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     shift_by(o, 1);
     Ok(())
 }
 
-fn inc_month(o: &mut Out, end: usize) -> Result<(), String> {
-    let one = o.int(1);
+fn inc_month(o: &mut Out<'_>, end: usize) -> Result<(), String> {
+    let one = int(o, 1);
     let amount = or_default(o, 1, one);
-    let origin = o.temp();
-    o.load(origin, Const::Int(-(UNIX_DELTA as i64)));
-    let moved = o.temp();
-    o.intrinsic(moved, Intrinsic::DateShiftMonths, &[0, amount, origin]);
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    let ok = o.temp();
-    o.svc(Service::Compare, ok, moved, nil, abi::CMP_IDENTITY);
-    o.svc(Service::Test, ok, ok, 0, 1);
+    let origin = o.reg();
+    o.constant(origin, Const::Int(-(UNIX_DELTA as i64)));
+    let moved = o.reg();
+    o.library(moved, Intrinsic::DateShiftMonths, [0, amount, origin]);
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    let ok = o.reg();
+    o.emit(Op::Compare { dst: ok, op: Compare::Same, lhs: moved, rhs: nil });
+    o.emit(Op::Truth { dst: ok, src: ok, negate: true });
     o.copy(0, moved);
-    let message = o.temp();
-    o.load(message, text("Invalid argument to date encode"));
+    let message = o.reg();
+    o.constant(message, Const::text("Invalid argument to date encode"));
     require(o, ok, message, end);
     Ok(())
 }
 
-fn between(o: &mut Out, unit: i64) {
-    let unit = o.int(unit);
-    o.intrinsic(0, Intrinsic::DateBetween, &[0, 1, unit]);
+fn between(o: &mut Out<'_>, unit: i64) {
+    let unit = int(o, unit);
+    o.library(0, Intrinsic::DateBetween, [0, 1, unit]);
 }
 
-fn days_between(o: &mut Out, _end: usize) -> Result<(), String> {
+fn days_between(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     between(o, 86_400_000);
     Ok(())
 }
 
-fn hours_between(o: &mut Out, _end: usize) -> Result<(), String> {
+fn hours_between(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     between(o, 3_600_000);
     Ok(())
 }
 
-fn minutes_between(o: &mut Out, _end: usize) -> Result<(), String> {
+fn minutes_between(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     between(o, 60_000);
     Ok(())
 }
 
-fn seconds_between(o: &mut Out, _end: usize) -> Result<(), String> {
+fn seconds_between(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     between(o, 1000);
     Ok(())
 }
 
-fn date_time_to_unix(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (delta, day) = (o.temp(), o.temp());
-    o.load(delta, Const::Num(UNIX_DELTA));
-    o.load(day, Const::Num(SECONDS_PER_DAY));
-    let seconds = o.temp();
-    o.svc(Service::Arith, seconds, 0, delta, OP_SUB);
-    o.svc(Service::Arith, seconds, seconds, day, OP_MUL);
-    o.intrinsic(0, Intrinsic::RoundAway, &[seconds]);
+fn date_time_to_unix(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (delta, day) = (o.reg(), o.reg());
+    o.constant(delta, Const::Num(UNIX_DELTA));
+    o.constant(day, Const::Num(SECONDS_PER_DAY));
+    let seconds = o.reg();
+    o.emit(Op::Binary { dst: seconds, op: Arith::Sub, lhs: 0, rhs: Operand::Reg(delta), in_place: false });
+    o.emit(Op::Binary { dst: seconds, op: Arith::Mul, lhs: seconds, rhs: Operand::Reg(day), in_place: false });
+    o.library(0, Intrinsic::RoundAway, [seconds]);
     Ok(())
 }
 
-fn unix_to_date_time(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (delta, day) = (o.temp(), o.temp());
-    o.load(delta, Const::Num(UNIX_DELTA));
-    o.load(day, Const::Num(SECONDS_PER_DAY));
-    let days = o.temp();
-    o.svc(Service::Arith, days, 0, day, OP_DIV);
-    o.svc(Service::Arith, 0, days, delta, OP_ADD);
+fn unix_to_date_time(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (delta, day) = (o.reg(), o.reg());
+    o.constant(delta, Const::Num(UNIX_DELTA));
+    o.constant(day, Const::Num(SECONDS_PER_DAY));
+    let days = o.reg();
+    o.emit(Op::Binary { dst: days, op: Arith::Div, lhs: 0, rhs: Operand::Reg(day), in_place: false });
+    o.emit(Op::Binary { dst: 0, op: Arith::Add, lhs: days, rhs: Operand::Reg(delta), in_place: false });
     Ok(())
 }
 
-fn render_pattern(o: &mut Out, pattern: &str, value: usize) -> usize {
-    let (delta, day, shape) = (o.temp(), o.temp(), o.temp());
-    o.load(delta, Const::Num(UNIX_DELTA));
-    o.load(day, Const::Num(SECONDS_PER_DAY));
-    o.load(shape, text(pattern));
-    let seconds = o.temp();
-    o.svc(Service::Arith, seconds, value, delta, OP_SUB);
-    o.svc(Service::Arith, seconds, seconds, day, OP_MUL);
-    let out = o.temp();
-    o.intrinsic(out, Intrinsic::DateFormat, &[shape, seconds]);
+fn render_pattern(o: &mut Out<'_>, pattern: &str, value: usize) -> usize {
+    let (delta, day, shape) = (o.reg(), o.reg(), o.reg());
+    o.constant(delta, Const::Num(UNIX_DELTA));
+    o.constant(day, Const::Num(SECONDS_PER_DAY));
+    o.constant(shape, Const::text(pattern));
+    let seconds = o.reg();
+    o.emit(Op::Binary { dst: seconds, op: Arith::Sub, lhs: value, rhs: Operand::Reg(delta), in_place: false });
+    o.emit(Op::Binary { dst: seconds, op: Arith::Mul, lhs: seconds, rhs: Operand::Reg(day), in_place: false });
+    let out = o.reg();
+    o.library(out, Intrinsic::DateFormat, [shape, seconds]);
     out
 }
 
-fn date_to_str(o: &mut Out, _end: usize) -> Result<(), String> {
+fn date_to_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let shown = render_pattern(o, "yyyy-mm-dd", 0);
     o.copy(0, shown);
     Ok(())
 }
 
-fn time_to_str(o: &mut Out, _end: usize) -> Result<(), String> {
+fn time_to_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let shown = render_pattern(o, "hh:nn:ss", 0);
     o.copy(0, shown);
     Ok(())
 }
 
-fn date_time_to_str(o: &mut Out, _end: usize) -> Result<(), String> {
+fn date_time_to_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     let date = render_pattern(o, "yyyy-mm-dd", 0);
     let time = render_pattern(o, "hh:nn:ss", 0);
-    let parts = o.temps(3);
+    let parts = o.regs(3);
     o.copy(parts, date);
-    o.load(parts + 1, text(" "));
+    o.constant(parts + 1, Const::text(" "));
     o.copy(parts + 2, time);
-    let both = o.temp();
-    o.svc(Service::Concat, both, parts, parts + 2, 0);
+    let both = o.reg();
+    o.emit(Op::Concat { dst: both, parts: vec![parts, parts + 1, parts + 2] });
     let (ms, days) = (date_field_of(o, 0, 9), date_field_of(o, 0, 8));
-    let zero = o.int(0);
-    let (has_time, has_date) = (o.temp(), o.temp());
-    o.svc(Service::Compare, has_time, ms, zero, CMP_NE);
-    o.svc(Service::Compare, has_date, days, zero, CMP_NE);
+    let zero = int(o, 0);
+    let (has_time, has_date) = (o.reg(), o.reg());
+    o.emit(Op::Compare { dst: has_time, op: Compare::Ne, lhs: ms, rhs: zero });
+    o.emit(Op::Compare { dst: has_date, op: Compare::Ne, lhs: days, rhs: zero });
     let (has_time, has_date) = (as_int(o, has_time), as_int(o, has_date));
-    let one = o.int(1);
-    let kind = o.temp();
-    o.svc(Service::Arith, kind, has_date, one, OP_ADD);
-    o.svc(Service::Arith, kind, kind, has_time, OP_MUL);
-    let choices = o.temps(3);
+    let one = int(o, 1);
+    let kind = o.reg();
+    o.emit(Op::Binary { dst: kind, op: Arith::Add, lhs: has_date, rhs: Operand::Reg(one), in_place: false });
+    o.emit(Op::Binary { dst: kind, op: Arith::Mul, lhs: kind, rhs: Operand::Reg(has_time), in_place: false });
+    let choices = o.regs(3);
     o.copy(choices, date);
     o.copy(choices + 1, time);
     o.copy(choices + 2, both);
-    let list = o.temp();
-    o.svc(Service::New, list, choices, 3, abi::LIST);
-    o.svc(Service::GetIndex, 0, list, kind, 0);
+    let list = o.reg();
+    o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![choices, choices + 1, choices + 2] });
+    o.emit(Op::GetIndex { dst: 0, on: list, key: kind });
     Ok(())
 }
 
-fn format_date_time(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (delta, day) = (o.temp(), o.temp());
-    o.load(delta, Const::Num(UNIX_DELTA));
-    o.load(day, Const::Num(SECONDS_PER_DAY));
-    let seconds = o.temp();
-    o.svc(Service::Arith, seconds, 1, delta, OP_SUB);
-    o.svc(Service::Arith, seconds, seconds, day, OP_MUL);
-    o.intrinsic(0, Intrinsic::DateFormat, &[0, seconds]);
+fn format_date_time(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (delta, day) = (o.reg(), o.reg());
+    o.constant(delta, Const::Num(UNIX_DELTA));
+    o.constant(day, Const::Num(SECONDS_PER_DAY));
+    let seconds = o.reg();
+    o.emit(Op::Binary { dst: seconds, op: Arith::Sub, lhs: 1, rhs: Operand::Reg(delta), in_place: false });
+    o.emit(Op::Binary { dst: seconds, op: Arith::Mul, lhs: seconds, rhs: Operand::Reg(day), in_place: false });
+    o.library(0, Intrinsic::DateFormat, [0, seconds]);
     Ok(())
 }
 
-fn log_n(o: &mut Out, _end: usize) -> Result<(), String> {
-    let (x, base) = (o.temp(), o.temp());
-    o.intrinsic(x, Intrinsic::Log, &[1]);
-    o.intrinsic(base, Intrinsic::Log, &[0]);
-    o.svc(Service::Arith, 0, x, base, OP_DIV);
+fn log_n(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let (x, base) = (o.reg(), o.reg());
+    o.library(x, Intrinsic::Log, [1]);
+    o.library(base, Intrinsic::Log, [0]);
+    o.emit(Op::Binary { dst: 0, op: Arith::Div, lhs: x, rhs: Operand::Reg(base), in_place: false });
     Ok(())
 }
 
-fn delete(o: &mut Out, _end: usize) -> Result<(), String> {
-    let one = o.int(1);
+fn delete(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let one = int(o, 1);
     let (key, container) = reference(o, 0);
-    let s = o.temp();
-    o.svc(Service::GetIndex, s, container, key, 0);
-    let len = o.temp();
-    o.svc(Service::Len, len, s, 0, 0);
-    let (from_ok, within, count_ok) = (o.temp(), o.temp(), o.temp());
-    o.svc(Service::Compare, from_ok, 1, one, CMP_GE);
-    o.svc(Service::Compare, within, 1, len, CMP_LE);
-    o.svc(Service::Compare, count_ok, 2, one, CMP_GE);
-    o.svc(Service::Arith, from_ok, from_ok, within, abi::ARITH_AND);
-    o.svc(Service::Arith, from_ok, from_ok, count_ok, abi::ARITH_AND);
-    let valid = o.temp();
-    o.svc(Service::Convert, valid, from_ok, 0, abi::INT);
-    let start = o.temp();
-    o.svc(Service::Arith, start, 1, one, OP_SUB);
-    o.svc(Service::Arith, start, start, len, OP_SUB);
-    o.svc(Service::Arith, start, start, valid, OP_MUL);
-    o.svc(Service::Arith, start, len, start, OP_ADD);
-    let count = o.temp();
-    o.svc(Service::Arith, count, 2, valid, OP_MUL);
-    o.svc(Service::Arith, count, start, count, OP_ADD);
-    let parts = o.temps(2);
-    let head = o.range(None, Some(start));
-    o.svc(Service::Slice, parts, s, head, 0);
-    let tail = o.range(Some(count), None);
-    o.svc(Service::Slice, parts + 1, s, tail, 0);
-    let joined = o.temp();
-    o.svc(Service::Concat, joined, parts, parts + 1, 0);
-    o.svc(Service::SetIndex, joined, container, key, 0);
+    let s = o.reg();
+    o.emit(Op::GetIndex { dst: s, on: container, key });
+    let len = o.reg();
+    o.emit(Op::Length { dst: len, src: s });
+    let (from_ok, within, count_ok) = (o.reg(), o.reg(), o.reg());
+    o.emit(Op::Compare { dst: from_ok, op: Compare::Ge, lhs: 1, rhs: one });
+    o.emit(Op::Compare { dst: within, op: Compare::Le, lhs: 1, rhs: len });
+    o.emit(Op::Compare { dst: count_ok, op: Compare::Ge, lhs: 2, rhs: one });
+    o.emit(Op::Binary { dst: from_ok, op: Arith::And, lhs: from_ok, rhs: Operand::Reg(within), in_place: false });
+    o.emit(Op::Binary { dst: from_ok, op: Arith::And, lhs: from_ok, rhs: Operand::Reg(count_ok), in_place: false });
+    let valid = o.reg();
+    o.emit(Op::Convert { dst: valid, src: from_ok, to: abi::INT, narrow: Narrow::Wrap });
+    let start = o.reg();
+    o.emit(Op::Binary { dst: start, op: Arith::Sub, lhs: 1, rhs: Operand::Reg(one), in_place: false });
+    o.emit(Op::Binary { dst: start, op: Arith::Sub, lhs: start, rhs: Operand::Reg(len), in_place: false });
+    o.emit(Op::Binary { dst: start, op: Arith::Mul, lhs: start, rhs: Operand::Reg(valid), in_place: false });
+    o.emit(Op::Binary { dst: start, op: Arith::Add, lhs: len, rhs: Operand::Reg(start), in_place: false });
+    let count = o.reg();
+    o.emit(Op::Binary { dst: count, op: Arith::Mul, lhs: 2, rhs: Operand::Reg(valid), in_place: false });
+    o.emit(Op::Binary { dst: count, op: Arith::Add, lhs: start, rhs: Operand::Reg(count), in_place: false });
+    let parts = o.regs(2);
+    let head = range(o, None, Some(start));
+    o.emit(Op::GetSlice { dst: parts, on: s, range: [head, head + 1, head + 2] });
+    let tail = range(o, Some(count), None);
+    o.emit(Op::GetSlice { dst: parts + 1, on: s, range: [tail, tail + 1, tail + 2] });
+    let joined = o.reg();
+    o.emit(Op::Concat { dst: joined, parts: vec![parts, parts + 1] });
+    o.emit(Op::SetIndex { on: container, key, src: joined });
     Ok(())
 }
 
-fn insert(o: &mut Out, _end: usize) -> Result<(), String> {
-    let one = o.int(1);
+fn insert(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let one = int(o, 1);
     let (key, container) = reference(o, 1);
-    let s = o.temp();
-    o.svc(Service::GetIndex, s, container, key, 0);
-    let limit = o.temp();
-    o.svc(Service::Len, limit, s, 0, 0);
-    o.svc(Service::Arith, limit, limit, one, OP_ADD);
-    let at = o.temp();
-    o.intrinsic(at, Intrinsic::Max, &[2, one]);
-    o.intrinsic(at, Intrinsic::Min, &[at, limit]);
-    o.svc(Service::Arith, at, at, one, OP_SUB);
-    let parts = o.temps(3);
-    let head = o.range(None, Some(at));
-    o.svc(Service::Slice, parts, s, head, 0);
+    let s = o.reg();
+    o.emit(Op::GetIndex { dst: s, on: container, key });
+    let limit = o.reg();
+    o.emit(Op::Length { dst: limit, src: s });
+    o.emit(Op::Binary { dst: limit, op: Arith::Add, lhs: limit, rhs: Operand::Reg(one), in_place: false });
+    let at = o.reg();
+    o.library(at, Intrinsic::Max, [2, one]);
+    o.library(at, Intrinsic::Min, [at, limit]);
+    o.emit(Op::Binary { dst: at, op: Arith::Sub, lhs: at, rhs: Operand::Reg(one), in_place: false });
+    let parts = o.regs(3);
+    let head = range(o, None, Some(at));
+    o.emit(Op::GetSlice { dst: parts, on: s, range: [head, head + 1, head + 2] });
     o.copy(parts + 1, 0);
-    let tail = o.range(Some(at), None);
-    o.svc(Service::Slice, parts + 2, s, tail, 0);
-    let joined = o.temp();
-    o.svc(Service::Concat, joined, parts, parts + 2, 0);
-    o.svc(Service::SetIndex, joined, container, key, 0);
+    let tail = range(o, Some(at), None);
+    o.emit(Op::GetSlice { dst: parts + 2, on: s, range: [tail, tail + 1, tail + 2] });
+    let joined = o.reg();
+    o.emit(Op::Concat { dst: joined, parts: vec![parts, parts + 1, parts + 2] });
+    o.emit(Op::SetIndex { on: container, key, src: joined });
     Ok(())
 }
 
-fn bool_to_str(o: &mut Out, _end: usize) -> Result<(), String> {
-    let spellings = o.temps(4);
+fn bool_to_str(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let spellings = o.regs(4);
     for (k, spelling) in ["0", "-1", "False", "True"].into_iter().enumerate() {
-        o.load(spellings + k, text(spelling));
+        o.constant(spellings + k, Const::text(spelling));
     }
-    let list = o.temp();
-    o.svc(Service::New, list, spellings, 4, abi::LIST);
-    let (flag, named) = (o.temp(), o.temp());
-    o.svc(Service::Test, flag, 0, 0, 0);
-    o.svc(Service::Convert, flag, flag, 0, abi::INT);
-    o.svc(Service::Test, named, 1, 0, 0);
-    o.svc(Service::Convert, named, named, 0, abi::INT);
-    let two = o.int(2);
-    o.svc(Service::Arith, named, named, two, OP_MUL);
-    o.svc(Service::Arith, flag, flag, named, OP_ADD);
-    o.svc(Service::GetIndex, 0, list, flag, 0);
+    let list = o.reg();
+    o.emit(Op::New { dst: list, kind: abi::LIST, items: vec![spellings, spellings + 1, spellings + 2, spellings + 3] });
+    let (flag, named) = (o.reg(), o.reg());
+    o.emit(Op::Truth { dst: flag, src: 0, negate: false });
+    o.emit(Op::Convert { dst: flag, src: flag, to: abi::INT, narrow: Narrow::Wrap });
+    o.emit(Op::Truth { dst: named, src: 1, negate: false });
+    o.emit(Op::Convert { dst: named, src: named, to: abi::INT, narrow: Narrow::Wrap });
+    let two = int(o, 2);
+    o.emit(Op::Binary { dst: named, op: Arith::Mul, lhs: named, rhs: Operand::Reg(two), in_place: false });
+    o.emit(Op::Binary { dst: flag, op: Arith::Add, lhs: flag, rhs: Operand::Reg(named), in_place: false });
+    o.emit(Op::GetIndex { dst: 0, on: list, key: flag });
     Ok(())
 }
 
-fn sqr(o: &mut Out, _end: usize) -> Result<(), String> {
-    o.svc(Service::Arith, 0, 0, 0, OP_MUL);
+fn sqr(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    o.emit(Op::Binary { dst: 0, op: Arith::Mul, lhs: 0, rhs: Operand::Reg(0), in_place: false });
     Ok(())
 }
 
-fn frac(o: &mut Out, _end: usize) -> Result<(), String> {
-    let whole = o.temp();
-    o.intrinsic(whole, Intrinsic::Truncate, &[0]);
-    o.svc(Service::Arith, 0, 0, whole, OP_SUB);
+fn frac(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let whole = o.reg();
+    o.library(whole, Intrinsic::Truncate, [0]);
+    o.emit(Op::Binary { dst: 0, op: Arith::Sub, lhs: 0, rhs: Operand::Reg(whole), in_place: false });
     Ok(())
 }
 
-fn pi(o: &mut Out, _end: usize) -> Result<(), String> {
-    o.load(0, Const::Num(std::f64::consts::PI));
+fn pi(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    o.constant(0, Const::Num(std::f64::consts::PI));
     Ok(())
 }
 
-fn odd(o: &mut Out, _end: usize) -> Result<(), String> {
-    let one = o.int(1);
-    let zero = o.int(0);
-    let low = o.temp();
-    o.svc(Service::Arith, low, 0, one, abi::ARITH_AND);
-    o.svc(Service::Compare, 0, low, zero, CMP_NE);
+fn odd(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let one = int(o, 1);
+    let zero = int(o, 0);
+    let low = o.reg();
+    o.emit(Op::Binary { dst: low, op: Arith::And, lhs: 0, rhs: Operand::Reg(one), in_place: false });
+    o.emit(Op::Compare { dst: 0, op: Compare::Ne, lhs: low, rhs: zero });
     Ok(())
 }
 
-fn raise_kind(o: &mut Out, kind: usize, message: usize) {
-    let pair = o.temps(2);
-    o.named(Service::GetGlobal, pair, 0, 0, CLASS);
+fn raise_kind(o: &mut Out<'_>, kind: usize, message: usize) {
+    let pair = o.regs(2);
+    o.emit(Op::GetGlobal { dst: pair, name: CLASS.into(), optional: false });
     o.copy(pair + 1, message);
-    o.svc(Service::Construct, pair, 2, 0, 0);
-    let base = o.int(USER_BASE);
-    let code = o.temp();
-    o.svc(Service::Arith, code, kind, base, OP_ADD);
-    o.named(Service::SetField, code, pair, 0, "code");
-    o.named(Service::SetField, message, pair, 0, "message");
-    o.svc(Service::Throw, pair, 0, 0, 0);
+    o.emit(Op::Construct { dst: pair, class: pair, args: vec![pair + 1] });
+    let base = int(o, USER_BASE);
+    let code = o.reg();
+    o.emit(Op::Binary { dst: code, op: Arith::Add, lhs: kind, rhs: Operand::Reg(base), in_place: false });
+    o.emit(Op::SetField { on: pair, name: "code".into(), src: code });
+    o.emit(Op::SetField { on: pair, name: "message".into(), src: message });
+    o.emit(Op::Throw { value: pair, keeps_frames: false });
 }
 
-fn raise_exception(o: &mut Out, _end: usize) -> Result<(), String> {
+fn raise_exception(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
     raise_kind(o, 0, 1);
     Ok(())
 }
 
-fn raise_last_exception(o: &mut Out, end: usize) -> Result<(), String> {
-    let pending = o.global(EXCEPTION);
-    o.steps.push(Step::BranchNil { test: pending, when: true, empty: false, target: end });
-    o.svc(Service::Throw, pending, 0, 0, 0);
+fn raise_last_exception(o: &mut Out<'_>, end: usize) -> Result<(), String> {
+    let pending = global(o, EXCEPTION);
+    o.emit(Op::BranchNil { test: pending, when: true, empty: false, to: end });
+    o.emit(Op::Throw { value: pending, keeps_frames: false });
     Ok(())
 }
 
-fn exception_type(o: &mut Out, end: usize) -> Result<(), String> {
-    o.load(0, Const::Int(i64::from(exc::NO_ERROR)));
-    let pending = o.global(EXCEPTION);
-    o.steps.push(Step::BranchNil { test: pending, when: true, empty: false, target: end });
-    let code = o.temp();
-    o.named(Service::GetField, code, pending, 0, "code");
-    let kinds = o.global(KINDS);
-    let fallback = o.int(i64::from(exc::INTERNAL_ERROR));
-    o.intrinsic(0, Intrinsic::MapGetOr, &[kinds, code, fallback]);
+fn exception_type(o: &mut Out<'_>, end: usize) -> Result<(), String> {
+    o.constant(0, Const::Int(i64::from(exc::NO_ERROR)));
+    let pending = global(o, EXCEPTION);
+    o.emit(Op::BranchNil { test: pending, when: true, empty: false, to: end });
+    let code = o.reg();
+    o.emit(Op::GetField { dst: code, on: pending, name: "code".into(), called: false });
+    let kinds = global(o, KINDS);
+    let fallback = int(o, i64::from(exc::INTERNAL_ERROR));
+    o.library(0, Intrinsic::MapGetOr, [kinds, code, fallback]);
     Ok(())
 }
 
-fn exception_param(o: &mut Out, end: usize) -> Result<(), String> {
-    o.load(0, text(""));
-    let pending = o.global(EXCEPTION);
-    o.steps.push(Step::BranchNil { test: pending, when: true, empty: false, target: end });
-    let code = o.temp();
-    o.named(Service::GetField, code, pending, 0, "code");
-    let base = o.int(USER_BASE);
-    let user = o.temp();
-    o.svc(Service::Compare, user, code, base, CMP_GE);
+fn exception_param(o: &mut Out<'_>, end: usize) -> Result<(), String> {
+    o.constant(0, Const::text(""));
+    let pending = global(o, EXCEPTION);
+    o.emit(Op::BranchNil { test: pending, when: true, empty: false, to: end });
+    let code = o.reg();
+    o.emit(Op::GetField { dst: code, on: pending, name: "code".into(), called: false });
+    let base = int(o, USER_BASE);
+    let user = o.reg();
+    o.emit(Op::Compare { dst: user, op: Compare::Ge, lhs: code, rhs: base });
     let user = as_int(o, user);
-    let message = o.temp();
-    o.named(Service::GetField, message, pending, 0, "message");
-    o.intrinsic(0, Intrinsic::TextRepeat, &[message, user]);
+    let message = o.reg();
+    o.emit(Op::GetField { dst: message, on: pending, name: "message".into(), called: false });
+    o.library(0, Intrinsic::TextRepeat, [message, user]);
     Ok(())
 }
 
-fn exception_to_string(o: &mut Out, _end: usize) -> Result<(), String> {
-    let empty = o.temp();
-    o.load(empty, text(""));
-    let (one, two) = (o.int(1), o.int(2));
+fn exception_to_string(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let empty = o.reg();
+    o.constant(empty, Const::text(""));
+    let (one, two) = (int(o, 1), int(o, 2));
     let mut looked = [0usize; 4];
     for (slot, (name, default)) in [(TEXTS, empty), (OPEN, empty), (CLOSE, empty), (JOINS, one)].into_iter().enumerate() {
-        let table = o.global(name);
-        looked[slot] = o.temp();
-        o.intrinsic(looked[slot], Intrinsic::MapGetOr, &[table, 0, default]);
+        let table = global(o, name);
+        looked[slot] = o.reg();
+        o.library(looked[slot], Intrinsic::MapGetOr, [table, 0, default]);
     }
     let [prefix, open, close, mode] = looked;
-    let len = o.temp();
-    o.svc(Service::Len, len, 1, 0, 0);
-    let given = o.temp();
-    o.intrinsic(given, Intrinsic::Min, &[len, one]);
-    let (always, optional) = (o.temp(), o.temp());
-    o.svc(Service::Compare, always, mode, one, CMP_EQ);
+    let len = o.reg();
+    o.emit(Op::Length { dst: len, src: 1 });
+    let given = o.reg();
+    o.library(given, Intrinsic::Min, [len, one]);
+    let (always, optional) = (o.reg(), o.reg());
+    o.emit(Op::Compare { dst: always, op: Compare::Eq, lhs: mode, rhs: one });
     let always = as_int(o, always);
-    o.svc(Service::Compare, optional, mode, two, CMP_EQ);
+    o.emit(Op::Compare { dst: optional, op: Compare::Eq, lhs: mode, rhs: two });
     let optional = as_int(o, optional);
-    o.svc(Service::Arith, optional, optional, given, OP_MUL);
-    let joined = o.temp();
-    o.svc(Service::Arith, joined, always, optional, OP_ADD);
-    let parts = o.temps(4);
+    o.emit(Op::Binary { dst: optional, op: Arith::Mul, lhs: optional, rhs: Operand::Reg(given), in_place: false });
+    let joined = o.reg();
+    o.emit(Op::Binary { dst: joined, op: Arith::Add, lhs: always, rhs: Operand::Reg(optional), in_place: false });
+    let parts = o.regs(4);
     o.copy(parts, prefix);
-    o.intrinsic(parts + 1, Intrinsic::TextRepeat, &[open, joined]);
-    o.intrinsic(parts + 2, Intrinsic::TextRepeat, &[1, joined]);
-    o.intrinsic(parts + 3, Intrinsic::TextRepeat, &[close, joined]);
-    o.svc(Service::Concat, 0, parts, parts + 3, 0);
+    o.library(parts + 1, Intrinsic::TextRepeat, [open, joined]);
+    o.library(parts + 2, Intrinsic::TextRepeat, [1, joined]);
+    o.library(parts + 3, Intrinsic::TextRepeat, [close, joined]);
+    o.emit(Op::Concat { dst: 0, parts: vec![parts, parts + 1, parts + 2, parts + 3] });
     Ok(())
 }
 
-fn exception_proc(o: &mut Out, _end: usize) -> Result<(), String> {
-    o.load(0, Const::Int(0));
+fn exception_proc(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    o.constant(0, Const::Int(0));
     Ok(())
 }
 
-fn var_is_empty(o: &mut Out, _end: usize) -> Result<(), String> {
-    let nil = o.temp();
-    o.load(nil, Const::Nil);
-    o.svc(Service::Compare, 0, 0, nil, abi::CMP_IDENTITY);
+fn var_is_empty(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let nil = o.reg();
+    o.constant(nil, Const::Nil);
+    o.emit(Op::Compare { dst: 0, op: Compare::Same, lhs: 0, rhs: nil });
     Ok(())
 }
 
-fn var_is_null(o: &mut Out, _end: usize) -> Result<(), String> {
-    let null = o.temp();
-    o.load(null, Const::Null);
-    o.svc(Service::Compare, 0, 0, null, abi::CMP_IDENTITY);
+fn var_is_null(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    let null = o.reg();
+    o.constant(null, Const::Null);
+    o.emit(Op::Compare { dst: 0, op: Compare::Same, lhs: 0, rhs: null });
     Ok(())
 }
 
-fn null(o: &mut Out, _end: usize) -> Result<(), String> {
-    o.load(0, Const::Null);
+fn null(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    o.constant(0, Const::Null);
     Ok(())
 }
 
-fn unassigned(o: &mut Out, _end: usize) -> Result<(), String> {
-    o.load(0, Const::Nil);
+fn unassigned(o: &mut Out<'_>, _end: usize) -> Result<(), String> {
+    o.constant(0, Const::Nil);
     Ok(())
 }
 
@@ -2302,22 +2222,22 @@ fn closure_proto(v: &Value) -> Option<Rc<Proto<Runtime>>> {
     }
 }
 
-fn narrow(o: &mut Out, a: usize, b: usize, mask: i64, sign: Option<i64>) {
-    let t = o.temp();
-    o.svc(Service::Convert, t, b, 0, abi::INT);
-    let m = o.int(mask);
+fn narrow(o: &mut Out<'_>, a: usize, b: usize, mask: i64, sign: Option<i64>) {
+    let t = o.reg();
+    o.emit(Op::Convert { dst: t, src: b, to: abi::INT, narrow: Narrow::Wrap });
+    let m = int(o, mask);
     match sign {
-        None => o.svc(Service::Arith, a, t, m, abi::ARITH_AND),
+        None => o.emit(Op::Binary { dst: a, op: Arith::And, lhs: t, rhs: Operand::Reg(m), in_place: false }),
         Some(bit) => {
-            let h = o.int(bit);
-            o.svc(Service::Arith, t, t, m, abi::ARITH_AND);
-            o.svc(Service::Arith, t, t, h, abi::ARITH_XOR);
-            o.svc(Service::Arith, a, t, h, OP_SUB);
+            let h = int(o, bit);
+            o.emit(Op::Binary { dst: t, op: Arith::And, lhs: t, rhs: Operand::Reg(m), in_place: false });
+            o.emit(Op::Binary { dst: t, op: Arith::Xor, lhs: t, rhs: Operand::Reg(h), in_place: false });
+            o.emit(Op::Binary { dst: a, op: Arith::Sub, lhs: t, rhs: Operand::Reg(h), in_place: false });
         }
     }
 }
 
-fn convert(o: &mut Out, a: usize, b: usize, conv: Conv) {
+fn convert(o: &mut Out<'_>, a: usize, b: usize, conv: Conv) {
     match conv {
         Conv::U8 => narrow(o, a, b, 0xff, None),
         Conv::I8 => narrow(o, a, b, 0xff, Some(0x80)),
@@ -2325,66 +2245,66 @@ fn convert(o: &mut Out, a: usize, b: usize, conv: Conv) {
         Conv::I16 => narrow(o, a, b, 0xffff, Some(0x8000)),
         Conv::U32 => narrow(o, a, b, 0xffff_ffff, None),
         Conv::I32 => narrow(o, a, b, 0xffff_ffff, Some(0x8000_0000)),
-        Conv::I64 | Conv::Ord | Conv::OrdBool => o.svc(Service::Convert, a, b, 0, abi::INT),
-        Conv::F64 => o.svc(Service::Convert, a, b, 0, abi::NUM),
+        Conv::I64 | Conv::Ord | Conv::OrdBool => o.emit(Op::Convert { dst: a, src: b, to: abi::INT, narrow: Narrow::Wrap }),
+        Conv::F64 => o.emit(Op::Convert { dst: a, src: b, to: abi::NUM, narrow: Narrow::Wrap }),
         Conv::F32 => {
-            let t = o.temp();
-            o.svc(Service::Convert, t, b, 0, abi::FLOAT32);
-            o.svc(Service::Convert, a, t, 0, abi::NUM);
+            let t = o.reg();
+            o.emit(Op::Convert { dst: t, src: b, to: abi::FLOAT32, narrow: Narrow::Wrap });
+            o.emit(Op::Convert { dst: a, src: t, to: abi::NUM, narrow: Narrow::Wrap });
         }
         Conv::Currency => {
-            let t = o.temp();
-            o.svc(Service::Convert, t, b, 0, abi::NUM);
-            let scale = o.temp();
-            o.load(scale, Const::Num(10000.0));
-            o.svc(Service::Arith, t, t, scale, OP_MUL);
-            o.intrinsic(t, Intrinsic::RoundAway, &[t]);
-            o.svc(Service::Arith, a, t, scale, OP_DIV);
+            let t = o.reg();
+            o.emit(Op::Convert { dst: t, src: b, to: abi::NUM, narrow: Narrow::Wrap });
+            let scale = o.reg();
+            o.constant(scale, Const::Num(10000.0));
+            o.emit(Op::Binary { dst: t, op: Arith::Mul, lhs: t, rhs: Operand::Reg(scale), in_place: false });
+            o.library(t, Intrinsic::RoundAway, [t]);
+            o.emit(Op::Binary { dst: a, op: Arith::Div, lhs: t, rhs: Operand::Reg(scale), in_place: false });
         }
-        Conv::Bool => o.svc(Service::Convert, a, b, 0, abi::BOOL),
-        Conv::Char => o.intrinsic(a, Intrinsic::TextFromUnits, &[b]),
+        Conv::Bool => o.emit(Op::Convert { dst: a, src: b, to: abi::BOOL, narrow: Narrow::Wrap }),
+        Conv::Char => o.library(a, Intrinsic::TextFromUnits, [b]),
         Conv::CharOf => o.copy(a, b),
-        Conv::Str => o.svc(Service::Format, a, b, 0, 0),
+        Conv::Str => o.emit(Op::Format { dst: a, src: b, quoted: false, spec: None }),
         Conv::OrdChar => {
-            let zero = o.int(0);
-            o.intrinsic(a, Intrinsic::TextUnitAt, &[b, zero]);
+            let zero = int(o, 0);
+            o.library(a, Intrinsic::TextUnitAt, [b, zero]);
         }
     }
 }
 
-fn reference(o: &mut Out, r: usize) -> (usize, usize) {
-    let (zero, one) = (o.int(0), o.int(1));
-    let (key, container) = (o.temp(), o.temp());
-    o.svc(Service::GetIndex, key, r, zero, 0);
-    o.svc(Service::GetIndex, container, r, one, 0);
+fn reference(o: &mut Out<'_>, r: usize) -> (usize, usize) {
+    let (zero, one) = (int(o, 0), int(o, 1));
+    let (key, container) = (o.reg(), o.reg());
+    o.emit(Op::GetIndex { dst: key, on: r, key: zero });
+    o.emit(Op::GetIndex { dst: container, on: r, key: one });
     (key, container)
 }
 
-fn cell_get(o: &mut Out, dst: usize, cell: usize) {
-    let (zero, one) = (o.int(0), o.int(1));
-    let boxed = o.temp();
-    o.svc(Service::GetIndex, boxed, cell, one, 0);
-    o.svc(Service::GetIndex, dst, boxed, zero, 0);
+fn cell_get(o: &mut Out<'_>, dst: usize, cell: usize) {
+    let (zero, one) = (int(o, 0), int(o, 1));
+    let boxed = o.reg();
+    o.emit(Op::GetIndex { dst: boxed, on: cell, key: one });
+    o.emit(Op::GetIndex { dst, on: boxed, key: zero });
 }
 
-fn cell_set(o: &mut Out, value: usize, cell: usize) {
-    let (zero, one) = (o.int(0), o.int(1));
-    let boxed = o.temp();
-    o.svc(Service::GetIndex, boxed, cell, one, 0);
-    o.svc(Service::SetIndex, value, boxed, zero, 0);
+fn cell_set(o: &mut Out<'_>, value: usize, cell: usize) {
+    let (zero, one) = (int(o, 0), int(o, 1));
+    let boxed = o.reg();
+    o.emit(Op::GetIndex { dst: boxed, on: cell, key: one });
+    o.emit(Op::SetIndex { on: boxed, key: zero, src: value });
 }
 
-fn table(o: &mut Out, name: &str, pairs: Vec<(Const, Const)>) {
+fn table(o: &mut Out<'_>, name: &str, pairs: Vec<(Const, Const)>) {
     let mark = o.mark();
     let count = pairs.len();
-    let first = o.temps(count * 2);
+    let first = o.regs(count * 2);
     for (k, (key, value)) in pairs.into_iter().enumerate() {
-        o.load(first + 2 * k, key);
-        o.load(first + 2 * k + 1, value);
+        o.constant(first + 2 * k, key);
+        o.constant(first + 2 * k + 1, value);
     }
-    let map = o.temp();
-    o.svc(Service::New, map, first, count, abi::MAP);
-    o.named(Service::SetGlobal, map, 0, 0, name);
+    let map = o.reg();
+    o.emit(Op::New { dst: map, kind: abi::MAP, items: run(first, 2 * count) });
+    o.emit(Op::SetGlobal { name: name.into(), src: map });
     o.release(mark);
 }
 
@@ -2421,30 +2341,29 @@ impl Standalone {
         })
     }
 
-    fn native_global(&self, o: &mut Out, v: &Value, dst: usize) -> Result<(), String> {
+    fn native_global(&self, o: &mut Out<'_>, v: &Value, dst: usize) -> Result<(), String> {
         let Some(native) = crate::cli::native(v) else {
             return Err("a Pascal procedure constant is not supported in a standalone program".into());
         };
         match library(&native_key(native)) {
             Some(index) => {
-                o.named(Service::GetGlobal, dst, 0, 0, &library_name(index));
+                o.emit(Op::GetGlobal { dst, name: library_name(index).as_str().into(), optional: false });
                 Ok(())
             }
             None => Err(format!("Pascal function {} has no standalone implementation", native.name)),
         }
     }
 
-    fn build(&self, o: &mut Out, v: &Value, dst: usize) -> Result<(), String> {
+    fn build(&self, o: &mut Out<'_>, v: &Value, dst: usize) -> Result<(), String> {
         match v {
             Value::Str(_) | Value::Char(_) if surrogates(v) => {
                 let units = unit_list(v);
                 let mark = o.mark();
-                let first = o.temps(units.len());
+                let first = o.regs(units.len());
                 for (k, unit) in units.iter().enumerate() {
-                    o.load(first + k, Const::Int(i64::from(*unit)));
+                    o.constant(first + k, Const::Int(i64::from(*unit)));
                 }
-                let args: Vec<usize> = (first..first + units.len()).collect();
-                o.intrinsic(dst, Intrinsic::TextFromUnits, &args);
+                o.library(dst, Intrinsic::TextFromUnits, run(first, units.len()));
                 o.release(mark);
                 Ok(())
             }
@@ -2457,25 +2376,25 @@ impl Standalone {
             }
             other => {
                 let value = self.scalar(other).ok_or("unsupported Pascal constant")?;
-                o.load(dst, value);
+                o.constant(dst, value);
                 Ok(())
             }
         }
     }
 
-    fn sequence(&self, o: &mut Out, items: &[Value], dst: usize) -> Result<(), String> {
+    fn sequence(&self, o: &mut Out<'_>, items: &[Value], dst: usize) -> Result<(), String> {
         let mark = o.mark();
         if items.len() > 1 && items.iter().all(|v| same(v, &items[0])) {
-            let count = o.int(items.len() as i64);
-            let element = o.temp();
+            let count = int(o, items.len() as i64);
+            let element = o.reg();
             self.build(o, &items[0], element)?;
-            o.svc(Service::NewRepeated, dst, count, element, abi::VALUE);
+            o.emit(Op::NewRepeated { dst, kind: abi::VALUE, count, fill: element });
         } else if items.len() <= MAX_LITERAL {
-            let first = o.temps(items.len());
+            let first = o.regs(items.len());
             for (k, item) in items.iter().enumerate() {
                 self.build(o, item, first + k)?;
             }
-            o.svc(Service::New, dst, first, items.len(), abi::VALUE);
+            o.emit(Op::New { dst, kind: abi::VALUE, items: run(first, items.len()) });
         } else {
             return Err(format!("a Pascal constant of {} different elements is too large", items.len()));
         }
@@ -2483,21 +2402,21 @@ impl Standalone {
         Ok(())
     }
 
-    fn set(&self, o: &mut Out, v: &Value, dst: usize) -> Result<(), String> {
+    fn set(&self, o: &mut Out<'_>, v: &Value, dst: usize) -> Result<(), String> {
         let bits = ops::set_bits(v).map_err(|_| "invalid Pascal set constant".to_string())?;
         let members: Vec<i64> = (0..256).filter(|&n| bits.has(n)).collect();
         let mark = o.mark();
-        let acc = o.temp();
-        o.svc(Service::New, acc, 0, 0, abi::SET);
+        let acc = o.reg();
+        o.emit(Op::New { dst: acc, kind: abi::SET, items: vec![] });
         for chunk in members.chunks(64) {
             let inner = o.mark();
-            let first = o.temps(chunk.len());
+            let first = o.regs(chunk.len());
             for (k, &n) in chunk.iter().enumerate() {
-                o.load(first + k, Const::Int(n));
+                o.constant(first + k, Const::Int(n));
             }
-            let part = o.temp();
-            o.svc(Service::New, part, first, chunk.len(), abi::SET);
-            o.intrinsic(acc, Intrinsic::SetUnion, &[acc, part]);
+            let part = o.reg();
+            o.emit(Op::New { dst: part, kind: abi::SET, items: run(first, chunk.len()) });
+            o.library(acc, Intrinsic::SetUnion, [acc, part]);
             o.release(inner);
         }
         o.copy(dst, acc);
@@ -2505,22 +2424,22 @@ impl Standalone {
         Ok(())
     }
 
-    fn init(&self, o: &mut Out) -> Result<(), String> {
-        let list = o.temp();
-        let count = o.int(self.globals.len() as i64);
-        let nil = o.temp();
-        o.load(nil, Const::Nil);
-        o.svc(Service::NewRepeated, list, count, nil, abi::LIST);
-        o.named(Service::SetGlobal, list, 0, 0, GLOBALS);
+    fn init(&self, o: &mut Out<'_>) -> Result<(), String> {
+        let list = o.reg();
+        let count = int(o, self.globals.len() as i64);
+        let nil = o.reg();
+        o.constant(nil, Const::Nil);
+        o.emit(Op::NewRepeated { dst: list, kind: abi::LIST, count, fill: nil });
+        o.emit(Op::SetGlobal { name: GLOBALS.into(), src: list });
         for (slot, v) in self.globals.iter().enumerate() {
             if self.is_proc(slot) || matches!(v, Value::Nil) {
                 continue;
             }
             let mark = o.mark();
-            let value = o.temp();
+            let value = o.reg();
             self.build(o, v, value)?;
-            let key = o.int(slot as i64);
-            o.svc(Service::SetIndex, value, list, key, 0);
+            let key = int(o, slot as i64);
+            o.emit(Op::SetIndex { on: list, key, src: value });
             o.release(mark);
         }
         let kinds: Vec<(Const, Const)> = runtime_kinds()
@@ -2535,17 +2454,16 @@ impl Standalone {
         let shapes: Vec<(Const, Shape)> =
             (0..=exc::CUSTOM_ERROR).map(|kind| (Const::Int(i64::from(kind)), exception_text(kind))).collect();
         let pick = |field: fn(&Shape) -> Const| shapes.iter().map(|(kind, shape)| (kind.clone(), field(shape))).collect();
-        table(o, TEXTS, pick(|s| text(&s.prefix)));
-        table(o, OPEN, pick(|s| text(&s.open)));
-        table(o, CLOSE, pick(|s| text(&s.close)));
+        table(o, TEXTS, pick(|s| Const::text(&s.prefix)));
+        table(o, OPEN, pick(|s| Const::text(&s.open)));
+        table(o, CLOSE, pick(|s| Const::text(&s.close)));
         table(o, JOINS, pick(|s| Const::Int(s.mode)));
-        o.load(nil, Const::Nil);
-        o.named(Service::SetGlobal, nil, 0, 0, EXCEPTION);
+        o.constant(nil, Const::Nil);
+        o.emit(Op::SetGlobal { name: EXCEPTION.into(), src: nil });
         Ok(())
     }
 
-    fn lower_ext(&self, p: &Proto<Runtime>, pc: usize, i: &Insn) -> Result<(Vec<Step>, usize), String> {
-        let mut o = Out::new(usize::from(p.max_stack));
+    fn lower_ext(&self, _p: &Proto<Runtime>, pc: usize, i: &Insn, o: &mut Out<'_>) -> Result<(), String> {
         let (a, b, c) = (i.a(), i.b(), i.c());
         let aux = i.aux as usize;
         match i.opcode() {
@@ -2554,253 +2472,252 @@ impl Standalone {
                     return Err(format!("Pascal global {aux} is out of range"));
                 }
                 if self.is_proc(aux) {
-                    o.named(Service::GetGlobal, a, 0, 0, &proc_name(aux));
+                    o.emit(Op::GetGlobal { dst: a, name: proc_name(aux).as_str().into(), optional: false });
                 } else {
-                    let list = o.global(GLOBALS);
-                    let key = o.int(aux as i64);
-                    o.svc(Service::GetIndex, a, list, key, 0);
+                    let list = global(o, GLOBALS);
+                    let key = int(o, aux as i64);
+                    o.emit(Op::GetIndex { dst: a, on: list, key });
                 }
             }
             ex::STGLOB => {
                 self.variable(aux, "assignment")?;
-                let list = o.global(GLOBALS);
-                let key = o.int(aux as i64);
-                o.svc(Service::SetIndex, a, list, key, 0);
+                let list = global(o, GLOBALS);
+                let key = int(o, aux as i64);
+                o.emit(Op::SetIndex { on: list, key, src: a });
             }
             ex::CONV => {
                 let conv = *Conv::ALL.get(c).ok_or("invalid Pascal conversion")?;
-                convert(&mut o, a, b, conv);
+                convert(o, a, b, conv);
             }
             ex::NOTNULL => {
-                let null = o.temp();
-                o.load(null, Const::Null);
-                let holds = o.temp();
-                o.svc(Service::Compare, holds, a, null, abi::CMP_IDENTITY);
-                o.svc(Service::Test, holds, holds, 0, 1);
-                let message = o.temp();
-                o.load(message, text(""));
-                require_kind(&mut o, holds, exc::NULL_VARIANT_ERROR, message, pc + usize::from(i.len));
+                let null = o.reg();
+                o.constant(null, Const::Null);
+                let holds = o.reg();
+                o.emit(Op::Compare { dst: holds, op: Compare::Same, lhs: a, rhs: null });
+                o.emit(Op::Truth { dst: holds, src: holds, negate: true });
+                let message = o.reg();
+                o.constant(message, Const::text(""));
+                require_kind(o, holds, exc::NULL_VARIANT_ERROR, message, pc + usize::from(i.len));
             }
             ex::BITS | ex::BOOLBITS => match Bits::from_u32(i.aux.min(4)) {
-                Bits::And => o.svc(Service::Arith, a, b, c, abi::ARITH_AND),
-                Bits::Or => o.svc(Service::Arith, a, b, c, abi::ARITH_OR),
-                Bits::Xor => o.svc(Service::Arith, a, b, c, abi::ARITH_XOR),
+                Bits::And => o.emit(Op::Binary { dst: a, op: Arith::And, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                Bits::Or => o.emit(Op::Binary { dst: a, op: Arith::Or, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                Bits::Xor => o.emit(Op::Binary { dst: a, op: Arith::Xor, lhs: b, rhs: Operand::Reg(c), in_place: false }),
                 shift => {
-                    let mask = o.int(63);
-                    let count = o.temp();
-                    o.svc(Service::Arith, count, c, mask, abi::ARITH_AND);
-                    let op = if shift == Bits::Shl { abi::ARITH_SHL } else { abi::ARITH_USHR };
-                    o.svc(Service::Arith, a, b, count, op);
+                    let mask = int(o, 63);
+                    let count = o.reg();
+                    o.emit(Op::Binary { dst: count, op: Arith::And, lhs: c, rhs: Operand::Reg(mask), in_place: false });
+                    let op = if shift == Bits::Shl { Arith::Shl } else { Arith::UShr };
+                    o.emit(Op::Binary { dst: a, op, lhs: b, rhs: Operand::Reg(count), in_place: false });
                 }
             },
-            ex::NOT => o.svc(Service::Invert, a, b, 0, 0),
-            ex::NOTB => o.svc(Service::Test, a, b, 0, 1),
-            ex::COPY => o.svc(Service::CopyValue, a, b, 0, 0),
+            ex::NOT => o.emit(Op::Invert { dst: a, src: b }),
+            ex::NOTB => o.emit(Op::Truth { dst: a, src: b, negate: true }),
+            ex::COPY => o.emit(Op::CopyValue { dst: a, src: b }),
             ex::FIELD => {
-                let key = o.int(aux as i64);
-                o.svc(Service::GetIndex, a, b, key, 0);
+                let key = int(o, aux as i64);
+                o.emit(Op::GetIndex { dst: a, on: b, key });
             }
             ex::SETFIELD => {
-                let key = o.int(aux as i64);
-                o.svc(Service::SetIndex, a, b, key, 0);
+                let key = int(o, aux as i64);
+                o.emit(Op::SetIndex { on: b, key, src: a });
             }
             ex::REFEL => {
-                let pair = o.temps(2);
+                let pair = o.regs(2);
                 o.copy(pair, c);
                 o.copy(pair + 1, b);
-                o.svc(Service::New, a, pair, 2, abi::LIST);
+                o.emit(Op::New { dst: a, kind: abi::LIST, items: vec![pair, pair + 1] });
             }
             ex::REFFLD => {
-                let pair = o.temps(2);
-                o.load(pair, Const::Int(aux as i64));
+                let pair = o.regs(2);
+                o.constant(pair, Const::Int(aux as i64));
                 o.copy(pair + 1, b);
-                o.svc(Service::New, a, pair, 2, abi::LIST);
+                o.emit(Op::New { dst: a, kind: abi::LIST, items: vec![pair, pair + 1] });
             }
             ex::REFGLOB => {
                 self.variable(aux, "a reference")?;
-                let pair = o.temps(2);
-                o.load(pair, Const::Int(aux as i64));
-                o.named(Service::GetGlobal, pair + 1, 0, 0, GLOBALS);
-                o.svc(Service::New, a, pair, 2, abi::LIST);
+                let pair = o.regs(2);
+                o.constant(pair, Const::Int(aux as i64));
+                o.emit(Op::GetGlobal { dst: pair + 1, name: GLOBALS.into(), optional: false });
+                o.emit(Op::New { dst: a, kind: abi::LIST, items: vec![pair, pair + 1] });
             }
             ex::REFGET => {
-                let (key, container) = reference(&mut o, b);
-                o.svc(Service::GetIndex, a, container, key, 0);
+                let (key, container) = reference(o, b);
+                o.emit(Op::GetIndex { dst: a, on: container, key });
             }
             ex::REFSET => {
-                let (key, container) = reference(&mut o, a);
-                o.svc(Service::SetIndex, b, container, key, 0);
+                let (key, container) = reference(o, a);
+                o.emit(Op::SetIndex { on: container, key, src: b });
             }
             ex::STRGET => {
-                let one = o.int(1);
-                let k = o.temp();
-                o.svc(Service::Arith, k, c, one, OP_SUB);
-                o.svc(Service::GetIndex, a, b, k, 0);
+                let one = int(o, 1);
+                let k = o.reg();
+                o.emit(Op::Binary { dst: k, op: Arith::Sub, lhs: c, rhs: Operand::Reg(one), in_place: false });
+                o.emit(Op::GetIndex { dst: a, on: b, key: k });
             }
             ex::STRSET => {
-                let one = o.int(1);
-                let k = o.temp();
-                o.svc(Service::Arith, k, b, one, OP_SUB);
-                let probe = o.temp();
-                o.svc(Service::GetIndex, probe, a, k, 0);
-                let head = o.range(None, Some(k));
-                let parts = o.temps(3);
-                o.svc(Service::Slice, parts, a, head, 0);
+                let one = int(o, 1);
+                let k = o.reg();
+                o.emit(Op::Binary { dst: k, op: Arith::Sub, lhs: b, rhs: Operand::Reg(one), in_place: false });
+                let probe = o.reg();
+                o.emit(Op::GetIndex { dst: probe, on: a, key: k });
+                let head = range(o, None, Some(k));
+                let parts = o.regs(3);
+                o.emit(Op::GetSlice { dst: parts, on: a, range: [head, head + 1, head + 2] });
                 o.copy(parts + 1, c);
-                let tail = o.temps(3);
-                o.svc(Service::Arith, tail, k, one, OP_ADD);
-                o.load(tail + 1, Const::Nil);
-                o.load(tail + 2, Const::Nil);
-                o.svc(Service::Slice, parts + 2, a, tail, 0);
-                o.svc(Service::Concat, a, parts, parts + 2, 0);
+                let tail = o.regs(3);
+                o.emit(Op::Binary { dst: tail, op: Arith::Add, lhs: k, rhs: Operand::Reg(one), in_place: false });
+                o.constant(tail + 1, Const::Nil);
+                o.constant(tail + 2, Const::Nil);
+                o.emit(Op::GetSlice { dst: parts + 2, on: a, range: [tail, tail + 1, tail + 2] });
+                o.emit(Op::Concat { dst: a, parts: vec![parts, parts + 1, parts + 2] });
             }
-            ex::MKARR => o.svc(Service::New, a, b, c, abi::LIST),
-            ex::MKSTATIC => o.svc(Service::New, a, b, c, abi::VALUE),
+            ex::MKARR => o.emit(Op::New { dst: a, kind: abi::LIST, items: run(b, c) }),
+            ex::MKSTATIC => o.emit(Op::New { dst: a, kind: abi::VALUE, items: run(b, c) }),
             ex::MKSET => {
-                let acc = o.temp();
-                o.svc(Service::New, acc, 0, 0, abi::SET);
-                let one = o.int(1);
+                let acc = o.reg();
+                o.emit(Op::New { dst: acc, kind: abi::SET, items: vec![] });
+                let one = int(o, 1);
                 for k in 0..c {
                     let mark = o.mark();
-                    let bounds = o.temps(2);
+                    let bounds = o.regs(2);
                     o.copy(bounds, b + 2 * k);
-                    o.svc(Service::Arith, bounds + 1, b + 2 * k + 1, one, OP_ADD);
-                    let run = o.temp();
-                    o.intrinsic(run, Intrinsic::Range, &[bounds, bounds + 1]);
-                    o.intrinsic(run, Intrinsic::SetFrom, &[run]);
-                    o.intrinsic(acc, Intrinsic::SetUnion, &[acc, run]);
+                    o.emit(Op::Binary { dst: bounds + 1, op: Arith::Add, lhs: b + 2 * k + 1, rhs: Operand::Reg(one), in_place: false });
+                    let run = o.reg();
+                    o.library(run, Intrinsic::Range, [bounds, bounds + 1]);
+                    o.library(run, Intrinsic::SetFrom, [run]);
+                    o.library(acc, Intrinsic::SetUnion, [acc, run]);
                     o.release(mark);
                 }
                 o.copy(a, acc);
             }
-            ex::IN => o.svc(Service::Contains, a, b, c, 0),
+            ex::IN => o.emit(Op::Contains { dst: a, item: b, on: c }),
             ex::SETOP => {
                 let op = match i.aux {
-                    0 => abi::ARITH_OR,
-                    1 => OP_SUB,
-                    _ => abi::ARITH_AND,
+                    0 => Arith::Or,
+                    1 => Arith::Sub,
+                    _ => Arith::And,
                 };
-                o.svc(Service::Arith, a, b, c, op);
+                o.emit(Op::Binary { dst: a, op, lhs: b, rhs: Operand::Reg(c), in_place: false });
             }
             ex::SETBIT => {
-                let single = o.temp();
-                o.svc(Service::New, single, b, 1, abi::SET);
-                let op = if i.aux == 1 { abi::ARITH_OR } else { OP_SUB };
-                o.svc(Service::Arith, a, a, single, op);
+                let single = o.reg();
+                o.emit(Op::New { dst: single, kind: abi::SET, items: vec![b] });
+                let op = if i.aux == 1 { Arith::Or } else { Arith::Sub };
+                o.emit(Op::Binary { dst: a, op, lhs: a, rhs: Operand::Reg(single), in_place: false });
             }
-            ex::THROW => o.svc(Service::Throw, a, 0, 0, 0),
-            ex::CATCH => o.named(Service::SetGlobal, a, 0, 0, EXCEPTION),
-            ex::LENGTH => o.svc(Service::Len, a, b, 0, 0),
+            ex::THROW => o.emit(Op::Throw { value: a, keeps_frames: false }),
+            ex::CATCH => o.emit(Op::SetGlobal { name: EXCEPTION.into(), src: a }),
+            ex::LENGTH => o.emit(Op::Length { dst: a, src: b }),
             ex::SETLEN => {
-                let zero = o.int(0);
-                let len = o.temp();
-                o.svc(Service::Len, len, a, 0, 0);
-                let keep = o.temp();
-                o.intrinsic(keep, Intrinsic::Min, &[len, b]);
-                o.intrinsic(keep, Intrinsic::Max, &[keep, zero]);
-                let range = o.range(None, Some(keep));
-                let head = o.temp();
-                o.svc(Service::Slice, head, a, range, 0);
-                let extra = o.temp();
-                o.svc(Service::Arith, extra, b, keep, OP_SUB);
-                let tail = o.temp();
-                o.svc(Service::NewRepeated, tail, extra, c, abi::LIST);
-                o.intrinsic(a, Intrinsic::ListConcat, &[head, tail]);
+                let zero = int(o, 0);
+                let len = o.reg();
+                o.emit(Op::Length { dst: len, src: a });
+                let keep = o.reg();
+                o.library(keep, Intrinsic::Min, [len, b]);
+                o.library(keep, Intrinsic::Max, [keep, zero]);
+                let range = range(o, None, Some(keep));
+                let head = o.reg();
+                o.emit(Op::GetSlice { dst: head, on: a, range: [range, range + 1, range + 2] });
+                let extra = o.reg();
+                o.emit(Op::Binary { dst: extra, op: Arith::Sub, lhs: b, rhs: Operand::Reg(keep), in_place: false });
+                let tail = o.reg();
+                o.emit(Op::NewRepeated { dst: tail, kind: abi::LIST, count: extra, fill: c });
+                o.library(a, Intrinsic::ListConcat, [head, tail]);
             }
             ex::SETSTRLEN => {
-                let fill = o.temp();
-                o.load(fill, Const::Text(vec![0]));
-                let pad = o.temp();
-                o.intrinsic(pad, Intrinsic::TextRepeat, &[fill, b]);
-                let parts = o.temps(2);
+                let fill = o.reg();
+                o.constant(fill, Const::Text(vec![0]));
+                let pad = o.reg();
+                o.library(pad, Intrinsic::TextRepeat, [fill, b]);
+                let parts = o.regs(2);
                 o.copy(parts, a);
                 o.copy(parts + 1, pad);
-                let joined = o.temp();
-                o.svc(Service::Concat, joined, parts, parts + 1, 0);
-                let range = o.range(None, Some(b));
-                o.svc(Service::Slice, a, joined, range, 0);
+                let joined = o.reg();
+                o.emit(Op::Concat { dst: joined, parts: vec![parts, parts + 1] });
+                let range = range(o, None, Some(b));
+                o.emit(Op::GetSlice { dst: a, on: joined, range: [range, range + 1, range + 2] });
             }
-            ex::ISCLS => o.load(a, Const::Bool(false)),
+            ex::ISCLS => o.constant(a, Const::Bool(false)),
             ex::ASCLS => {
                 o.copy(a, b);
-                o.steps.push(Step::BranchNil { test: b, when: true, empty: false, target: pc + usize::from(i.len) });
-                let (kind, message) = (o.int(i64::from(exc::INTERFACE_NOT_SUPPORTED)), o.temp());
-                o.load(message, text(""));
-                raise_kind(&mut o, kind, message);
+                o.emit(Op::BranchNil { test: b, when: true, empty: false, to: pc + usize::from(i.len) });
+                let (kind, message) = (int(o, i64::from(exc::INTERFACE_NOT_SUPPORTED)), o.reg());
+                o.constant(message, Const::text(""));
+                raise_kind(o, kind, message);
             }
             ex::LIBCALL => {
                 let lib = LIBS.get(aux).ok_or("invalid Pascal library function")?;
-                apply(&mut o, lib, pc + usize::from(i.len))?;
+                apply(o, lib, pc + usize::from(i.len))?;
             }
-            ex::INITGLOBALS => self.init(&mut o)?,
+            ex::INITGLOBALS => self.init(o)?,
             other => return Err(format!("unsupported Pascal extension opcode {other}")),
         }
-        Ok((o.steps, o.peak))
+        Ok(())
     }
 
-    fn lower_core(&self, p: &Proto<Runtime>, i: &Insn) -> Result<Option<(Vec<Step>, usize)>, String> {
-        let Some(op) = i.op() else { return Ok(None) };
-        let mut o = Out::new(usize::from(p.max_stack));
+    fn lower_core(&self, p: &Proto<Runtime>, i: &Insn, o: &mut Out<'_>) -> Result<bool, String> {
+        let Some(op) = i.op() else { return Ok(false) };
         let (a, b) = (i.a(), i.b());
         match op {
-            Op::NewCell => {
-                let pair = o.temps(2);
-                let holder = o.temp();
+            Core::NewCell => {
+                let pair = o.regs(2);
+                let holder = o.reg();
                 o.copy(holder, b);
-                o.svc(Service::New, pair + 1, holder, 1, abi::LIST);
-                o.load(pair, Const::Int(0));
-                o.svc(Service::New, a, pair, 2, abi::LIST);
+                o.emit(Op::New { dst: pair + 1, kind: abi::LIST, items: vec![holder] });
+                o.constant(pair, Const::Int(0));
+                o.emit(Op::New { dst: a, kind: abi::LIST, items: vec![pair, pair + 1] });
             }
-            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
-                let imm = match op {
-                    Op::Add => OP_ADD,
-                    Op::Sub => OP_SUB,
-                    Op::Mul => OP_MUL,
-                    Op::Div => OP_DIV,
-                    _ => OP_MOD,
+            Core::Add | Core::Sub | Core::Mul | Core::Div | Core::Mod => {
+                let arith = match op {
+                    Core::Add => Arith::Add,
+                    Core::Sub => Arith::Sub,
+                    Core::Mul => Arith::Mul,
+                    Core::Div => Arith::Div,
+                    _ => Arith::Mod,
                 };
-                null_arith(&mut o, a, b, i.c(), imm);
+                null_arith(o, a, b, i.c(), arith);
             }
-            Op::Neg => {
-                let null = o.temp();
-                o.load(null, Const::Null);
-                let holds = o.temp();
-                o.svc(Service::Compare, holds, b, null, abi::CMP_IDENTITY);
-                let any = as_int(&mut o, holds);
-                let one = o.int(1);
-                let operand = select(&mut o, any, b, one);
-                let negated = o.temp();
-                o.svc(Service::Neg, negated, operand, 0, 0);
-                let chosen = select(&mut o, any, negated, null);
+            Core::Neg => {
+                let null = o.reg();
+                o.constant(null, Const::Null);
+                let holds = o.reg();
+                o.emit(Op::Compare { dst: holds, op: Compare::Same, lhs: b, rhs: null });
+                let any = as_int(o, holds);
+                let one = int(o, 1);
+                let operand = select(o, any, b, one);
+                let negated = o.reg();
+                o.emit(Op::Negate { dst: negated, src: operand });
+                let chosen = select(o, any, negated, null);
                 o.copy(a, chosen);
             }
-            Op::GetCell => cell_get(&mut o, a, b),
-            Op::SetCell => cell_set(&mut o, b, a),
-            Op::GetUpvalCell => {
-                let cell = o.temp();
-                o.svc(Service::GetUpvalue, cell, b, 0, 0);
-                cell_get(&mut o, a, cell);
+            Core::GetCell => cell_get(o, a, b),
+            Core::SetCell => cell_set(o, b, a),
+            Core::GetUpvalCell => {
+                let cell = o.reg();
+                o.emit(Op::GetCapture { dst: cell, index: b });
+                cell_get(o, a, cell);
             }
-            Op::SetUpvalCell => {
-                let cell = o.temp();
-                o.svc(Service::GetUpvalue, cell, b, 0, 0);
-                cell_set(&mut o, a, cell);
+            Core::SetUpvalCell => {
+                let cell = o.reg();
+                o.emit(Op::GetCapture { dst: cell, index: b });
+                cell_set(o, a, cell);
             }
-            Op::LoadK | Op::LoadKX => {
-                let k = if op == Op::LoadK { i.du() } else { i.aux as usize };
+            Core::LoadK | Core::LoadKX => {
+                let k = if op == Core::LoadK { i.du() } else { i.aux as usize };
                 let v = p.consts.get(k).ok_or("constant out of range")?;
                 if !(matches!(v, Value::Array(_) | Value::Record(_) | Value::Set(_) | Value::Func(_)) || surrogates(v)) {
-                    return Ok(None);
+                    return Ok(false);
                 }
-                self.build(&mut o, v, a)?;
+                self.build(o, v, a)?;
             }
-            _ => return Ok(None),
+            _ => return Ok(false),
         }
-        Ok(Some((o.steps, o.peak)))
+        Ok(true)
     }
 }
 
-impl Adapter<Runtime> for Standalone {
+impl Source<Runtime> for Standalone {
     fn rules(&self) -> Rules {
         Rules::new(ZERO_BASED, UTF16, NumberFormat::Significant15)
             .with_display(DisplayStyle::Plain)
@@ -2822,26 +2739,17 @@ impl Adapter<Runtime> for Standalone {
         self.scalar(value)
     }
 
-    fn facts(&self, p: &Proto<Runtime>) -> FunctionFacts {
-        let mut temporaries = 0;
-        for (pc, i) in p.insns() {
-            let peak = if i.is_ext() {
-                self.lower_ext(p, pc, &i).map(|(_, peak)| peak)
-            } else {
-                self.lower_core(p, &i).map(|steps| steps.map_or(0, |(_, peak)| peak))
-            };
-            temporaries = temporaries.max(peak.unwrap_or(0));
-        }
+    fn facts(&self, p: &Proto<Runtime>) -> Facts {
         let required = if p.name.starts_with("pas.lib.") { 0 } else { usize::from(p.nparams) };
-        FunctionFacts { required, temporaries, ..Default::default() }
+        Facts { required, ..Facts::default() }
     }
 
-    fn extension(&self, p: &Proto<Runtime>, pc: usize, i: &Insn) -> Result<Vec<Step>, String> {
-        self.lower_ext(p, pc, i).map(|(steps, _)| steps)
-    }
-
-    fn core(&self, p: &Proto<Runtime>, _pc: usize, i: &Insn) -> Result<Option<Vec<Step>>, String> {
-        Ok(self.lower_core(p, i)?.map(|(steps, _)| steps))
+    fn instruction(&self, p: &Proto<Runtime>, pc: usize, i: &Insn, out: &mut Out<'_>) -> Result<bool, String> {
+        if i.is_ext() {
+            self.lower_ext(p, pc, i, out)?;
+            return Ok(true);
+        }
+        self.lower_core(p, i, out)
     }
 
     fn function(&self, key: u64) -> Result<Rc<Proto<Runtime>>, String> {
@@ -2860,20 +2768,13 @@ impl Adapter<Runtime> for Standalone {
             .ok_or_else(|| format!("unresolved Pascal procedure {key}"))
     }
 
-    fn globals(&self) -> Vec<(String, Global)> {
-        vec![(CLASS.to_string(), Global::ErrorClass { base: None })]
-    }
-
-    fn methods(&self) -> Vec<(u8, &'static str, Intrinsic)> {
-        Vec::new()
-    }
-
-    fn kind_names(&self) -> Vec<(u8, &'static str)> {
-        vec![(abi::ON_NULL, "Null")]
-    }
-
-    fn errors(&self) -> Vec<(u32, &'static str)> {
-        runtime_kinds().into_iter().map(|(code, _)| (code, CLASS)).collect()
+    fn library(&self) -> Library {
+        Library {
+            globals: vec![(CLASS.to_string(), Global::ErrorClass { base: None })],
+            kinds: vec![(abi::ON_NULL, "Null".to_string())],
+            errors: runtime_kinds().into_iter().map(|(code, _)| (code, CLASS.to_string())).collect(),
+            ..Library::default()
+        }
     }
 }
 
@@ -2886,7 +2787,7 @@ fn wrapper(index: usize) -> Result<Rc<Proto<Runtime>>, String> {
     let mut b = Builder::<Runtime>::new(&name, lib.arity, false);
     b.ext(ex::LIBCALL, 0, 0, 0);
     b.aux(index as u32);
-    b.abc(Op::Return, 0, 2, 0);
+    b.abc(Core::Return, 0, 2, 0);
     let bound = usize::from(lib.arity).max(2);
     let data = PasProto { name: name.as_str().into(), cols: vec![] };
     b.finish_with_ext_regs(data, |_| bound).map(Rc::new).map_err(|e| e.to_string())
@@ -2895,7 +2796,7 @@ fn wrapper(index: usize) -> Result<Rc<Proto<Runtime>>, String> {
 fn initializer() -> Result<Rc<Proto<Runtime>>, String> {
     let mut b = Builder::<Runtime>::new("pas.init", 0, false);
     b.ext(ex::INITGLOBALS, 0, 0, 0);
-    b.abc(Op::Return, 0, 1, 0);
+    b.abc(Core::Return, 0, 1, 0);
     let data = PasProto { name: "pas.init".into(), cols: vec![] };
     b.finish_with_ext_regs(data, |_| 1).map(Rc::new).map_err(|e| e.to_string())
 }
@@ -2925,8 +2826,8 @@ fn native_key(native: &crate::obj::NativeFn) -> String {
 fn scan(p: &Proto<Runtime>, used: &mut BTreeSet<usize>, missing: &mut BTreeSet<String>) {
     for (_, i) in p.insns() {
         let k = match i.op() {
-            Some(Op::LoadK) => i.du(),
-            Some(Op::LoadKX) => i.aux as usize,
+            Some(Core::LoadK) => i.du(),
+            Some(Core::LoadKX) => i.aux as usize,
             _ => continue,
         };
         if let Some(value) = p.consts.get(k) {
@@ -2978,7 +2879,7 @@ pub fn compile_dynamic(compiler: &mut Compiler, source: &str, path: &str) -> Res
     }
     let adapter = Standalone { globals, wrappers };
     let roots = vec![initializer()?, main];
-    compiler.add_dynamic(Program { lang: &rt, adapter: &adapter, roots, entries })
+    compiler.add_program(import::module(&adapter, &roots, &entries)?)
 }
 
 #[cfg(test)]
@@ -3005,26 +2906,6 @@ mod tests {
                 assert_eq!(rebuilt, ops::exc_text(kind, param), "kind {kind} param {param:?}");
             }
         }
-    }
-
-    #[test]
-    fn arguments_are_made_contiguous() {
-        let mut o = Out::new(5);
-        o.intrinsic(0, Intrinsic::Max, &[3, 1]);
-        match o.steps.last() {
-            Some(Step::Intrinsic { first, count, .. }) => assert_eq!((*first, *count), (5, 2)),
-            other => panic!("unexpected step {other:?}"),
-        }
-        assert_eq!(o.peak, 2);
-        assert_eq!(o.mark(), 0);
-    }
-
-    #[test]
-    fn adjacent_arguments_are_used_in_place() {
-        let mut o = Out::new(5);
-        o.intrinsic(0, Intrinsic::Max, &[1, 2]);
-        assert_eq!(o.steps.len(), 1);
-        assert_eq!(o.peak, 0);
     }
 
     #[test]

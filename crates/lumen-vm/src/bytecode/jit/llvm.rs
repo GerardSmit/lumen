@@ -25,7 +25,7 @@ pub(super) mod calls;
 mod kernel;
 mod record;
 #[cfg(feature = "aot-dynamic-lowering")]
-pub mod dynamic;
+mod dynamic;
 pub(super) mod scalar;
 pub(super) mod stats;
 

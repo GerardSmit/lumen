@@ -1,5 +1,5 @@
 //! Encoder of the module image read by `managed::dynamic::image`.
-use super::{Const, Global};
+use crate::ir::{Const, Global};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,0 +1,50 @@
+//! Drops instructions and functions that nothing reaches.
+use super::{fit::moved, successors, FuncId, Function, Module, Op};
+
+/// Which instructions can run.
+pub(super) fn reachable(f: &Function) -> Result<Vec<bool>, String> {
+    let mut reached = vec![false; f.code.len()];
+    let mut work: Vec<usize> = std::iter::once(0).chain(f.frame_handler.map(|h| h.at)).collect();
+    while let Some(at) = work.pop() {
+        let i = f.code.get(at).ok_or_else(|| format!("cannot compile {}: control leaves the function at {at}", f.name))?;
+        if std::mem::replace(&mut reached[at], true) { continue; }
+        work.extend(successors(at, &i.op));
+        if let Op::Enter { handler, .. } = i.op { work.push(handler); }
+    }
+    Ok(reached)
+}
+
+pub(super) fn function(f: &mut Function, reached: &[bool]) {
+    let keeps = |at: usize, op: &Op| reached[at] && !matches!(op, Op::Nop);
+    let mut kept = 0;
+    let mut places: Vec<usize> = f.code.iter().enumerate().map(|(at, i)| {
+        let place = kept;
+        kept += usize::from(keeps(at, &i.op));
+        place
+    }).collect();
+    places.push(kept);
+    if kept == f.code.len() { return; }
+    f.code = std::mem::take(&mut f.code).into_iter().enumerate().filter(|(at, i)| keeps(*at, &i.op)).map(|(_, i)| i).collect();
+    moved(f, &places);
+}
+
+/// Drop the functions that nothing calls by name or makes a closure of.
+pub(super) fn module(m: &mut Module) {
+    let mut reached = vec![false; m.functions.len()];
+    let mut work: Vec<FuncId> = m.init.iter().copied().chain(m.exports.iter().map(|e| e.1)).collect();
+    while let Some(id) = work.pop() {
+        // A missing function is reported by the verifier.
+        let Some(f) = m.functions.get(id) else { return };
+        if std::mem::replace(&mut reached[id], true) { continue; }
+        work.extend(f.code.iter().filter_map(|i| match i.op { Op::Closure { function, .. } => Some(function), _ => None }));
+    }
+    if reached.iter().all(|&r| r) { return; }
+    let mut count = 0;
+    let ids: Vec<FuncId> = reached.iter().map(|&r| { let id = count; count += usize::from(r); id }).collect();
+    let mut at = 0;
+    m.functions.retain(|_| { at += 1; reached[at - 1] });
+    for i in m.functions.iter_mut().flat_map(|f| &mut f.code) {
+        if let Op::Closure { function, .. } = &mut i.op { *function = ids[*function]; }
+    }
+    for id in m.init.iter_mut().chain(m.exports.iter_mut().map(|e| &mut e.1)) { *id = ids[*id]; }
+}

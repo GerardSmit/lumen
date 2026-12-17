@@ -6,13 +6,11 @@
 //! `TextToBytes`, 0, and the `StringComparison` the comparer stands for. A `StringReader` is the list
 //! `[text, position]`.
 use super::calls::Fw;
-use super::tx::{text, Rep, Tx};
+use super::tx::{Rep, Tx};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{run, Arith, Compare, Const, Narrow, Op};
 
-const EQ: u32 = 0;
-const GE: u32 = 5;
 const UNSIGNED: i64 = 1 << 8;
 const FLOAT: i64 = 1 << 9;
 const BIG: i64 = 1 << 11;
@@ -97,8 +95,8 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn number_call(&mut self, dst: usize, id: I, args: &[usize], kind: i64) {
         let p = self.tmp(args.len() + 1);
         for (i, &a) in args.iter().enumerate() { self.copy(p + i, a); }
-        self.load(p + args.len(), Const::Int(kind));
-        self.intr(dst, id, p, args.len() + 1);
+        self.constant(p + args.len(), Const::Int(kind));
+        self.library(dst, id, run(p, args.len() + 1));
     }
 
     /// The text `R(reg)` holds for a text-like parameter.
@@ -123,10 +121,10 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.span_part(arr, span, super::span::ARRAY);
         self.span_part(start, span, super::span::START);
         self.span_part(len, span, super::span::LENGTH);
-        self.svc(Service::Len, count, bytes, 0, 0);
-        self.convert(count, count, abi::INT32, 0);
+        self.emit(Op::Length { dst: count, src: bytes });
+        self.convert(count, count, abi::INT32, Narrow::Wrap);
         self.int32(zero, 0);
-        self.compare(c, count, len, 4);
+        self.compare(c, Compare::Gt, count, len);
         self.branch(c, false, ok);
         self.fail(lumen_vm::aot_abi::BOUNDS);
         self.bind(ok);
@@ -152,36 +150,36 @@ impl<'g, 'r> Tx<'g, 'r> {
             "System.TimeSpan" => {
                 let k = self.real_field("System.TimeSpan", "_ticks");
                 self.get_field(p, r, &k);
-                self.intr(dst, I::TimeSpanFormat, p, 1);
+                self.library(dst, I::TimeSpanFormat, [p]);
             }
             "System.Half" => {
                 let k = self.real_field("System.Half", "_value");
                 self.get_field(p, r, &k);
                 match spec {
                     Some(s) => self.copy(p + 1, s),
-                    None => self.load(p + 1, Const::Nil),
+                    None => self.constant(p + 1, Const::Nil),
                 }
-                self.load(p + 2, Const::Int(16 | FLOAT));
-                self.intr(dst, I::NumberFormatPicture, p, 3);
+                self.constant(p + 2, Const::Int(16 | FLOAT));
+                self.library(dst, I::NumberFormatPicture, [p, p + 1, p + 2]);
             }
             "System.Decimal" => {
-                self.load(p, Const::Int(1));
+                self.constant(p, Const::Int(1));
                 for (i, f) in ["_flags", "_hi32", "_lo64"].into_iter().enumerate() {
                     let k = self.real_field("System.Decimal", f);
                     self.get_field(p + 1 + i, r, &k);
                 }
                 if let Some(s) = spec { self.copy(p + 4, s); }
-                self.intr(dst, I::WideNumberFormat, p, if spec.is_some() { 5 } else { 4 });
+                self.library(dst, I::WideNumberFormat, run(p, if spec.is_some() { 5 } else { 4 }));
             }
             "System.Int128" | "System.UInt128" => {
                 let ty = if owner == "System.Int128" { "System.Int128" } else { "System.UInt128" };
                 let (upper, lower) = (self.real_field(ty, "_upper"), self.real_field(ty, "_lower"));
-                self.load(p, Const::Int(if owner == "System.Int128" { 2 } else { 3 }));
-                self.load(p + 1, Const::Int(0));
+                self.constant(p, Const::Int(if owner == "System.Int128" { 2 } else { 3 }));
+                self.constant(p + 1, Const::Int(0));
                 self.get_field(p + 2, r, &upper);
                 self.get_field(p + 3, r, &lower);
                 if let Some(s) = spec { self.copy(p + 4, s); }
-                self.intr(dst, I::WideNumberFormat, p, if spec.is_some() { 5 } else { 4 });
+                self.library(dst, I::WideNumberFormat, run(p, if spec.is_some() { 5 } else { 4 }));
             }
             _ => return false,
         }
@@ -193,10 +191,10 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub(super) fn store_text_in_span(&mut self, dst: usize, span: usize, written: usize, text_reg: usize) {
         let (src, room, len, zero, c, arr, start, fits, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
         self.text_to_array(src, text_reg);
-        self.svc(Service::Len, len, src, 0, 0);
-        self.convert(len, len, abi::INT32, 0);
+        self.emit(Op::Length { dst: len, src });
+        self.convert(len, len, abi::INT32, Narrow::Wrap);
         self.span_part(room, span, super::span::LENGTH);
-        self.compare(c, len, room, 4);
+        self.compare(c, Compare::Gt, len, room);
         self.branch(c, false, fits);
         self.int32(zero, 0);
         self.store_through(written, zero);
@@ -219,8 +217,8 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.get_global(table, super::typeinfo::ENUMS_GLOBAL);
         self.copy(p, table);
         self.get_type_name(p + 1, a0);
-        self.load(p + 2, Const::Nil);
-        self.intr(row, I::MapGet, p, 3);
+        self.constant(p + 2, Const::Nil);
+        self.library(row, I::MapGet, [p, p + 1, p + 2]);
         let (to_text, kind, wrapper) = (self.tmp(1), self.tmp(1), self.tmp(1));
         self.element(to_text, row, 3);
         self.element(kind, row, 4);
@@ -228,15 +226,15 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.get_field(v, wrapper, "v");
         self.branch_nil(a0 + 1, true, general);
         for g in ["G", "g", "F", "f"] {
-            self.load(k, text(g));
-            self.compare(c, a0 + 1, k, EQ);
+            self.constant(k, Const::text(g));
+            self.compare(c, Compare::Eq, a0 + 1, k);
             self.branch(c, true, general);
         }
         let q = self.tmp(3);
         self.copy(q, v);
         self.copy(q + 1, a0 + 1);
         self.copy(q + 2, kind);
-        self.intr(a0, I::NumberFormatPicture, q, 3);
+        self.library(a0, I::NumberFormatPicture, [q, q + 1, q + 2]);
         self.jump(end);
         self.bind(general);
         self.call_value(to_text, &[wrapper], Some(a0));
@@ -257,20 +255,20 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn code_point_text(&mut self, dst: usize, cp: usize) {
         let (c, k, wide, end, u) = (self.tmp(1), self.tmp(1), self.label(), self.label(), self.tmp(2));
         let v = self.tmp(1);
-        self.convert(v, cp, abi::INT, 0);
-        self.load(k, Const::Int(0x10000));
-        self.compare(c, v, k, GE);
+        self.convert(v, cp, abi::INT, Narrow::Wrap);
+        self.constant(k, Const::Int(0x10000));
+        self.compare(c, Compare::Ge, v, k);
         self.branch(c, true, wide);
-        self.intr(dst, I::TextFromUnits, v, 1);
+        self.library(dst, I::TextFromUnits, [v]);
         self.jump(end);
         self.bind(wide);
-        self.arith_k(v, v, Const::Int(0x10000), 1);
+        self.binary(v, Arith::Sub, v, Const::Int(0x10000));
         self.copy(u, v);
-        self.arith_k(u, u, Const::Int(10), abi::ARITH_USHR);
-        self.arith_k(u, u, Const::Int(0xd800), 0);
-        self.arith_k(u + 1, v, Const::Int(0x3ff), abi::ARITH_AND);
-        self.arith_k(u + 1, u + 1, Const::Int(0xdc00), 0);
-        self.intr(dst, I::TextFromUnits, u, 2);
+        self.binary(u, Arith::UShr, u, Const::Int(10));
+        self.binary(u, Arith::Add, u, Const::Int(0xd800));
+        self.binary(u + 1, Arith::And, v, Const::Int(0x3ff));
+        self.binary(u + 1, Arith::Add, u + 1, Const::Int(0xdc00));
+        self.library(dst, I::TextFromUnits, [u, u + 1]);
         self.bind(end);
     }
 
@@ -279,19 +277,19 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (v, zero, c, from_end, end, hat) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.tmp(2));
         let key = self.real_field("System.Index", "_value");
         self.get_field(v, index, &key);
-        self.convert(v, v, abi::INT32, 0);
+        self.convert(v, v, abi::INT32, Narrow::Wrap);
         self.int32(zero, 0);
-        self.compare(c, v, zero, 2);
+        self.compare(c, Compare::Lt, v, zero);
         self.branch(c, true, from_end);
         self.copy(dst, v);
-        self.intr(dst, I::ToText, dst, 1);
+        self.library(dst, I::ToText, [dst]);
         self.jump(end);
         self.bind(from_end);
         self.int32(zero, -1);
-        self.arith(v, zero, v, 1);
-        self.intr(hat + 1, I::ToText, v, 1);
-        self.load(hat, text("^"));
-        self.svc(Service::Concat, dst, hat, hat + 1, 0);
+        self.binary(v, Arith::Sub, zero, v);
+        self.library(hat + 1, I::ToText, [v]);
+        self.constant(hat, Const::text("^"));
+        self.emit(Op::Concat { dst, parts: vec![hat, hat + 1] });
         self.bind(end);
     }
 
@@ -303,7 +301,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let spec = if matches!(rest.first(), Some(&"string")) { Some(a0 + 1) } else { None };
                 if !self.wide_text(a0, a0, owner, spec) { return Ok(false); }
             }
-            (_, "get_IsHardwareAccelerated" | "get_IsSupported", []) if !fw.has_this && (owner.starts_with("System.Runtime.Intrinsics") || owner.starts_with("System.Numerics.Vector") || owner.starts_with("System.Numerics.BitOperations")) => self.load(a0, Const::Bool(false)),
+            (_, "get_IsHardwareAccelerated" | "get_IsSupported", []) if !fw.has_this && (owner.starts_with("System.Runtime.Intrinsics") || owner.starts_with("System.Numerics.Vector") || owner.starts_with("System.Numerics.BitOperations")) => self.constant(a0, Const::Bool(false)),
             ("System.Char", "ConvertFromUtf32", ["i4"]) if !fw.has_this => self.code_point_text(a0, a0),
             ("System.Text.Rune", "ToString", []) if fw.has_this => {
                 let r = self.tmp(1);
@@ -316,11 +314,11 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let k = self.real_field("System.DateTime", "_dateData");
                 self.get_field(p, a0, &k);
                 if rest.first() == Some(&"string") { self.copy(p + 1, a0 + 1); }
-                self.intr(a0, I::DateTimeFormat, p, if rest.first() == Some(&"string") { 2 } else { 1 });
+                self.library(a0, I::DateTimeFormat, run(p, if rest.first() == Some(&"string") { 2 } else { 1 }));
             }
             ("System.String", "Create", ["i4", _, d]) if !fw.has_this && d.contains("SpanAction") => {
                 let (arr, zero, span, w, t) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(3), self.tmp(1));
-                self.svck(Service::NewFilled, arr, a0, 0, Const::Int32(0));
+                self.emit(Op::NewFilled { dst: arr, count: a0, fill: Const::Int32(0) });
                 self.int32(zero, 0);
                 self.span_make(span, arr, zero, a0);
                 self.copy(w, a0 + 2);
@@ -330,24 +328,24 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.array_to_text(t, arr);
                 self.copy(a0, t);
             }
-            ("System.String", "CreateFromChar", ["char"]) if !fw.has_this => self.intr(a0, I::TextFromUnits, a0, 1),
-            ("System.String", "CreateFromChar", ["char", "char"]) if !fw.has_this => self.intr(a0, I::TextFromUnits, a0, 2),
+            ("System.String", "CreateFromChar", ["char"]) if !fw.has_this => self.library(a0, I::TextFromUnits, [a0]),
+            ("System.String", "CreateFromChar", ["char", "char"]) if !fw.has_this => self.library(a0, I::TextFromUnits, [a0, a0 + 1]),
             ("System.String", "Normalize" | "IsNormalized", _) if !cfg!(feature = "aot-normalize") => {
                 return Err("String.Normalize needs the normalization tables: build the compiler with the llvm-dynamic-normalize feature and the runtime with dynamic-normalize".into());
             }
             ("System.String", "Normalize", rest) if fw.has_this && matches!(rest, [] | ["System.Text.NormalizationForm"]) => {
                 let p = self.tmp(2);
                 self.copy(p, a0);
-                if rest.is_empty() { self.int32(p + 1, 1); } else { self.convert(p + 1, a0 + 1, abi::INT, 0); }
-                self.intr(a0, I::TextNormalize, p, 2);
+                if rest.is_empty() { self.int32(p + 1, 1); } else { self.convert(p + 1, a0 + 1, abi::INT, Narrow::Wrap); }
+                self.library(a0, I::TextNormalize, [p, p + 1]);
             }
             ("System.String", "IsNormalized", rest) if fw.has_this && matches!(rest, [] | ["System.Text.NormalizationForm"]) => {
                 let (p, t, c) = (self.tmp(2), self.tmp(1), self.tmp(1));
                 self.copy(p, a0);
-                if rest.is_empty() { self.int32(p + 1, 1); } else { self.convert(p + 1, a0 + 1, abi::INT, 0); }
-                self.intr(t, I::TextNormalize, p, 2);
-                self.compare(c, t, a0, EQ);
-                self.convert(a0, c, abi::INT32, 0);
+                if rest.is_empty() { self.int32(p + 1, 1); } else { self.convert(p + 1, a0 + 1, abi::INT, Narrow::Wrap); }
+                self.library(t, I::TextNormalize, [p, p + 1]);
+                self.compare(c, Compare::Eq, t, a0);
+                self.convert(a0, c, abi::INT32, Narrow::Wrap);
             }
             ("System.Runtime.InteropServices.Marshal", "GetLastPInvokeError" | "GetLastWin32Error", []) => {
                 let (g, end) = (self.tmp(1), self.label());
@@ -357,7 +355,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.int32(a0, 0);
                 self.bind(end);
             }
-            ("System.Runtime.InteropServices.Marshal", "SetLastPInvokeError" | "SetLastSystemError", ["i4"]) => self.set_global(a0, "$lastError"),
+            ("System.Runtime.InteropServices.Marshal", "SetLastPInvokeError" | "SetLastSystemError", ["i4"]) => self.set_global("$lastError", a0),
             ("System.BitConverter", "get_IsLittleEndian", []) => self.int32(a0, 1),
             ("System.Char", name @ ("IsPunctuation" | "IsSymbol" | "IsSeparator" | "IsNumber" | "IsControl" | "IsSurrogate" | "IsHighSurrogate" | "IsLowSurrogate" | "GetNumericValue"), [p, rest @ ..])
                 if !fw.has_this && (*p == "char" && rest.is_empty() || *p == "string" && rest == ["i4"]) =>
@@ -366,25 +364,25 @@ impl<'g, 'r> Tx<'g, 'r> {
                     let q = self.tmp(2);
                     self.copy(q, a0);
                     self.copy(q + 1, a0 + 1);
-                    self.intr(a0, I::TextUnitAt, q, 2);
+                    self.library(a0, I::TextUnitAt, [q, q + 1]);
                 }
                 if name == "GetNumericValue" {
-                    self.intr(a0, I::CharNumericValue, a0, 1);
+                    self.library(a0, I::CharNumericValue, [a0]);
                 } else {
                     let class = match name { "IsPunctuation" => 0, "IsSymbol" => 1, "IsSeparator" => 2, "IsNumber" => 3, "IsControl" => 4, "IsSurrogate" => 5, "IsHighSurrogate" => 6, _ => 7 };
                     let q = self.tmp(2);
-                    self.convert(q, a0, abi::INT, 0);
+                    self.convert(q, a0, abi::INT, Narrow::Wrap);
                     self.int32(q + 1, class);
-                    self.intr(a0, I::CharClass, q, 2);
+                    self.library(a0, I::CharClass, [q, q + 1]);
                 }
             }
             ("System.String", "CopyTo" | "TryCopyTo", [p]) if fw.has_this && p.starts_with("System.Span`1<char>") => {
                 let (src, len, room, c, arr, start, zero, fits, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
                 self.text_to_array(src, a0);
-                self.svc(Service::Len, len, src, 0, 0);
-                self.convert(len, len, abi::INT32, 0);
+                self.emit(Op::Length { dst: len, src });
+                self.convert(len, len, abi::INT32, Narrow::Wrap);
                 self.span_part(room, a0 + 1, super::span::LENGTH);
-                self.compare(c, len, room, 4);
+                self.compare(c, Compare::Gt, len, room);
                 self.branch(c, false, fits);
                 if name == "CopyTo" {
                     self.throw_new("System.ArgumentException", "Destination is too short.");
@@ -407,12 +405,12 @@ impl<'g, 'r> Tx<'g, 'r> {
                 if *t == SPAN_CHAR { self.span_to_text(source, a0); } else { self.copy(source, a0); }
                 match rest.iter().position(|q| q.ends_with("NumberStyles")) {
                     Some(i) => self.copy(styles, a0 + 1 + i),
-                    None => self.load(styles, Const::Int(0x6f)),
+                    None => self.constant(styles, Const::Int(0x6f)),
                 }
                 self.copy(p, source);
                 self.copy(p + 1, styles);
-                self.load(p + 2, Const::Int(i64::from(attempt)));
-                self.intr(row, I::DecimalParse, p, 3);
+                self.constant(p + 2, Const::Int(i64::from(attempt)));
+                self.library(row, I::DecimalParse, [p, p + 1, p + 2]);
                 if attempt { self.branch_nil(row, true, bad); }
                 self.new_instance(obj, ty, abi::VALUE)?;
                 for (i, f) in ["_flags", "_hi32", "_lo64"].into_iter().enumerate() {
@@ -442,8 +440,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.get_field(p + 2, r, &end_key);
                 self.index_text(p, p);
                 self.index_text(p + 2, p + 2);
-                self.load(p + 1, text(".."));
-                self.svc(Service::Concat, a0, p, p + 2, 0);
+                self.constant(p + 1, Const::text(".."));
+                self.emit(Op::Concat { dst: a0, parts: vec![p, p + 1, p + 2] });
             }
             ("System.Text.Encoding", g, []) if encoding_number(g).is_some() => self.int32(a0, encoding_number(g).unwrap_or(0)),
             ("System.Text.Encoding", "GetBytes", [p]) if fw.has_this => {
@@ -451,16 +449,16 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let t = self.tmp(2);
                 self.copy(t, a0 + 1);
                 self.copy(t + 1, a0);
-                self.intr(a0, I::TextToBytes, t, 2);
+                self.library(a0, I::TextToBytes, [t, t + 1]);
             }
             ("System.Text.Encoding", "GetByteCount", [p]) if fw.has_this => {
                 self.text_param(a0 + 1, p);
                 let t = self.tmp(2);
                 self.copy(t, a0 + 1);
                 self.copy(t + 1, a0);
-                self.intr(a0, I::TextToBytes, t, 2);
-                self.svc(Service::Len, a0, a0, 0, 0);
-                self.convert(a0, a0, abi::INT32, 0);
+                self.library(a0, I::TextToBytes, [t, t + 1]);
+                self.emit(Op::Length { dst: a0, src: a0 });
+                self.convert(a0, a0, abi::INT32, Narrow::Wrap);
             }
             ("System.Text.Encoding", "GetString", [p, rest @ ..]) if fw.has_this && is_bytes(p) => {
                 self.byte_list(a0 + 1, p);
@@ -471,7 +469,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.copy(t + 2, a0 + 2);
                     self.copy(t + 3, a0 + 3);
                 }
-                self.intr(a0, I::TextFromBytes, t, if rest.len() == 2 { 4 } else { 2 });
+                self.library(a0, I::TextFromBytes, run(t, if rest.len() == 2 { 4 } else { 2 }));
             }
             ("System.BitConverter", "GetBytes", [p]) if param_kind(p).is_some() => {
                 let kind = param_kind(p).unwrap_or(32);
@@ -492,22 +490,22 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.byte_list(a0, b);
                 let t = self.tmp(3);
                 self.copy(t, a0);
-                if rest.is_empty() { self.load(t + 1, Const::Nil); } else { self.copy(t + 1, a0 + 1); }
-                self.load(t + 2, Const::Int(kind));
-                self.intr(a0, I::NumberFromBytes, t, 3);
+                if rest.is_empty() { self.constant(t + 1, Const::Nil); } else { self.copy(t + 1, a0 + 1); }
+                self.constant(t + 2, Const::Int(kind));
+                self.library(a0, I::NumberFromBytes, [t, t + 1, t + 2]);
             }
             ("System.BitConverter", "ToString", [b, rest @ ..]) if is_bytes(b) => {
                 self.byte_list(a0, b);
                 let t = self.tmp(4);
                 self.copy(t, a0);
-                self.load(t + 1, Const::Int(DASHED));
+                self.constant(t + 1, Const::Int(DASHED));
                 match rest.len() {
                     0 => {}
                     1 => {
                         self.copy(t + 2, a0 + 1);
                         let (len, c) = (self.tmp(1), self.tmp(1));
-                        self.svc(Service::Len, len, a0, 0, 0);
-                        self.arith(c, len, a0 + 1, 1);
+                        self.emit(Op::Length { dst: len, src: a0 });
+                        self.binary(c, Arith::Sub, len, a0 + 1);
                         self.copy(t + 3, c);
                     }
                     _ => {
@@ -515,7 +513,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                         self.copy(t + 3, a0 + 2);
                     }
                 }
-                self.intr(a0, I::BytesToText, t, if rest.is_empty() { 2 } else { 4 });
+                self.library(a0, I::BytesToText, run(t, if rest.is_empty() { 2 } else { 4 }));
             }
             ("System.Convert", "ToBase64String" | "ToHexString" | "ToHexStringLower", [b, ..]) if is_bytes(b) => {
                 self.byte_list(a0, b);
@@ -540,9 +538,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.byte_list(a0, s);
                     let t = self.tmp(3);
                     self.copy(t, a0);
-                    self.load(t + 1, Const::Nil);
-                    self.load(t + 2, Const::Int(kind));
-                    self.intr(a0, I::NumberFromBytes, t, 3);
+                    self.constant(t + 1, Const::Nil);
+                    self.constant(t + 2, Const::Int(kind));
+                    self.library(a0, I::NumberFromBytes, [t, t + 1, t + 2]);
                 } else {
                     let bytes = self.tmp(1);
                     self.number_call(bytes, I::NumberToBytes, &[a0 + 1], kind);
@@ -553,7 +551,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("System.Globalization.CultureInfo", ".ctor", _) => self.int32(a0, 0),
             ("System.Globalization.CultureInfo", "GetCultureInfo" | "CreateSpecificCulture", _) => self.int32(a0, 0),
             ("System.Globalization.CultureInfo", s, _) if s.starts_with("set_") => {}
-            ("System.Globalization.CultureInfo", "get_Name" | "get_DisplayName" | "ToString", _) if fw.has_this => self.load(a0, text("")),
+            ("System.Globalization.CultureInfo", "get_Name" | "get_DisplayName" | "ToString", _) if fw.has_this => self.constant(a0, Const::text("")),
             ("System.StringComparer", g, []) if comparison_number(g).is_some() => self.int32(a0, comparison_number(g).unwrap_or(4)),
             ("System.StringComparer", "Compare", ["string", "string"]) => {
                 let (culture, ignore, r) = (self.tmp(1), self.tmp(1), self.tmp(1));
@@ -567,33 +565,33 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.compare_texts(r, a0 + 1, a0 + 2, ignore, culture);
                 let zero = self.tmp(1);
                 self.int32(zero, 0);
-                self.compare(a0, r, zero, EQ);
-                self.convert(a0, a0, abi::INT32, 0);
+                self.compare(a0, Compare::Eq, r, zero);
+                self.convert(a0, a0, abi::INT32, Narrow::Wrap);
             }
             ("System.StringComparer", "GetHashCode", ["string"]) => {
                 let t = self.tmp(1);
                 self.copy(t, a0 + 1);
                 self.fold_when(t, t, a0);
-                self.intr(a0, I::Hash, t, 1);
-                self.convert(a0, a0, abi::INT32, 0);
+                self.library(a0, I::Hash, [t]);
+                self.convert(a0, a0, abi::INT32, Narrow::Wrap);
             }
             ("System.String", "ToUpper" | "ToLower", [c]) if c.ends_with("CultureInfo") => {
-                self.intr(a0, if name == "ToUpper" { I::TextUpper } else { I::TextLower }, a0, 1);
+                self.library(a0, if name == "ToUpper" { I::TextUpper } else { I::TextLower }, [a0]);
             }
             ("System.String", "ReplaceLineEndings", rest) if rest.len() <= 1 => {
                 let t = self.tmp(3);
                 self.copy(t, a0);
-                self.load(t + 1, text("\r\n"));
-                self.load(t + 2, text("\n"));
-                self.intr(a0, I::TextReplace, t, 3);
+                self.constant(t + 1, Const::text("\r\n"));
+                self.constant(t + 2, Const::text("\n"));
+                self.library(a0, I::TextReplace, [t, t + 1, t + 2]);
                 self.copy(t, a0);
-                self.load(t + 1, text("\r"));
-                self.intr(a0, I::TextReplace, t, 3);
+                self.constant(t + 1, Const::text("\r"));
+                self.library(a0, I::TextReplace, [t, t + 1, t + 2]);
                 if rest.len() == 1 {
                     self.copy(t, a0);
-                    self.load(t + 1, text("\n"));
+                    self.constant(t + 1, Const::text("\n"));
                     self.copy(t + 2, a0 + 1);
-                    self.intr(a0, I::TextReplace, t, 3);
+                    self.library(a0, I::TextReplace, [t, t + 1, t + 2]);
                 }
             }
             ("System.String", "Format", [prov, "string", ..]) if prov.ends_with("IFormatProvider") => {
@@ -602,7 +600,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let array = ps.len() == 3 && ps[2].ends_with("[]");
                 if self.format_template(a0, n - 1, array)? { return Ok(true); }
                 if array { return self.format_array(a0); }
-                self.intr(a0, I::TextFormatBraces, a0, n - 1);
+                self.library(a0, I::TextFormatBraces, run(a0, n - 1));
             }
             ("System.Enum", "ToString", ["string"]) => {
                 let Some(t) = self.cur_enum else { return self.enum_format_by_class(a0).map(|()| true) };
@@ -611,8 +609,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (named, end, k, c) = (self.label(), self.label(), self.tmp(1), self.tmp(1));
                 self.branch_nil(a0 + 1, true, named);
                 for general in ["G", "g", "F", "f"] {
-                    self.load(k, text(general));
-                    self.compare(c, a0 + 1, k, EQ);
+                    self.constant(k, Const::text(general));
+                    self.compare(c, Compare::Eq, a0 + 1, k);
                     self.branch(c, true, named);
                 }
                 let digits = match self.rep_of_type(t)? {
@@ -623,10 +621,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 };
                 for hex in ["X", "x"] {
                     let skip = self.label();
-                    self.load(k, text(hex));
-                    self.compare(c, a0 + 1, k, EQ);
+                    self.constant(k, Const::text(hex));
+                    self.compare(c, Compare::Eq, a0 + 1, k);
                     self.branch(c, false, skip);
-                    self.load(a0 + 1, text(&format!("{hex}{digits}")));
+                    self.constant(a0 + 1, Const::text(&format!("{hex}{digits}")));
                     self.bind(skip);
                 }
                 self.format_number(a0, a0, a0 + 1, (kind & !FLOAT) | ENUM);
@@ -639,7 +637,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let p = self.tmp(2);
                 self.copy(p, a0);
                 self.int32(p + 1, 0);
-                self.svc(Service::New, a0, p, 2, abi::LIST);
+                self.emit(Op::New { dst: a0, kind: abi::LIST, items: vec![p, p + 1] });
             }
             ("System.IO.StringReader" | "System.IO.TextReader", m, _) if fw.has_this => return self.reader_member(m, a0),
             ("System.Runtime.InteropServices.MemoryMarshal", "AsBytes" | "Cast", _) => {
@@ -653,10 +651,10 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// The flags of the `StringComparison` the comparer in `R(comparer)` stands for.
     pub(super) fn comparer_flags(&mut self, comparer: usize, ignore: usize, culture: usize) {
         let (c, k) = (self.tmp(1), self.tmp(1));
-        self.convert(c, comparer, abi::INT32, 0);
+        self.convert(c, comparer, abi::INT32, Narrow::Wrap);
         self.copy(ignore, c);
         self.int32(k, 4);
-        self.compare(culture, c, k, 2);
+        self.compare(culture, Compare::Lt, c, k);
     }
 
     fn reader_member(&mut self, member: &str, a0: usize) -> Result<bool, String> {
@@ -667,15 +665,15 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(rd, a0);
         self.int32(k0, 0);
         self.int32(k1, 1);
-        self.svc(Service::GetIndex, txt, rd, k0, 0);
-        self.svc(Service::GetIndex, pos, rd, k1, 0);
-        self.intr(len, I::Length, txt, 1);
-        self.convert(len, len, abi::INT32, 0);
-        self.compare(c, pos, len, GE);
+        self.emit(Op::GetIndex { dst: txt, on: rd, key: k0 });
+        self.emit(Op::GetIndex { dst: pos, on: rd, key: k1 });
+        self.library(len, I::Length, [txt]);
+        self.convert(len, len, abi::INT32, Narrow::Wrap);
+        self.compare(c, Compare::Ge, pos, len);
         self.branch(c, false, more);
         match member {
-            "ReadToEnd" => self.load(a0, text("")),
-            "ReadLine" => self.load(a0, Const::Nil),
+            "ReadToEnd" => self.constant(a0, Const::text("")),
+            "ReadLine" => self.constant(a0, Const::Nil),
             _ => self.int32(a0, -1),
         }
         self.jump(end);
@@ -684,48 +682,48 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(p + 1, pos);
         match member {
             "ReadToEnd" => {
-                self.intr(a0, I::TextSubstring, p, 2);
-                self.svc(Service::SetIndex, len, rd, k1, 0);
+                self.library(a0, I::TextSubstring, [p, p + 1]);
+                self.emit(Op::SetIndex { on: rd, key: k1, src: len });
             }
             "ReadLine" => {
                 let (stop, next, zero, found, cut) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
-                self.load(p + 1, text("\n"));
+                self.constant(p + 1, Const::text("\n"));
                 self.copy(p + 2, pos);
-                self.intr(stop, I::TextFind, p, 3);
-                self.convert(stop, stop, abi::INT32, 0);
+                self.library(stop, I::TextFind, [p, p + 1, p + 2]);
+                self.convert(stop, stop, abi::INT32, Narrow::Wrap);
                 self.int32(zero, 0);
-                self.compare(c, stop, zero, GE);
+                self.compare(c, Compare::Ge, stop, zero);
                 self.branch(c, true, found);
                 self.copy(stop, len);
                 self.copy(next, len);
                 self.jump(cut);
                 self.bind(found);
-                self.arith_k(next, stop, Const::Int32(1), 0);
+                self.binary(next, Arith::Add, stop, Const::Int32(1));
                 self.bind(cut);
                 self.copy(p + 1, pos);
-                self.arith(p + 2, stop, pos, 1);
-                self.intr(a0, I::TextSubstring, p, 3);
-                self.svc(Service::SetIndex, next, rd, k1, 0);
+                self.binary(p + 2, Arith::Sub, stop, pos);
+                self.library(a0, I::TextSubstring, [p, p + 1, p + 2]);
+                self.emit(Op::SetIndex { on: rd, key: k1, src: next });
                 let (plain, tail) = (self.label(), self.tmp(2));
                 self.copy(tail, a0);
-                self.load(tail + 1, text("\r"));
-                self.intr(c, I::TextEndsWith, tail, 2);
+                self.constant(tail + 1, Const::text("\r"));
+                self.library(c, I::TextEndsWith, [tail, tail + 1]);
                 self.branch(c, false, plain);
                 self.copy(p, a0);
                 self.int32(p + 1, 0);
-                self.intr(len, I::Length, a0, 1);
-                self.convert(len, len, abi::INT32, 0);
-                self.arith_k(p + 2, len, Const::Int32(1), 1);
-                self.intr(a0, I::TextSubstring, p, 3);
+                self.library(len, I::Length, [a0]);
+                self.convert(len, len, abi::INT32, Narrow::Wrap);
+                self.binary(p + 2, Arith::Sub, len, Const::Int32(1));
+                self.library(a0, I::TextSubstring, [p, p + 1, p + 2]);
                 self.bind(plain);
             }
             _ => {
-                self.intr(a0, I::TextUnitAt, p, 2);
-                self.convert(a0, a0, abi::INT32, 0);
+                self.library(a0, I::TextUnitAt, [p, p + 1]);
+                self.convert(a0, a0, abi::INT32, Narrow::Wrap);
                 if member == "Read" {
                     let next = self.tmp(1);
-                    self.arith_k(next, pos, Const::Int32(1), 0);
-                    self.svc(Service::SetIndex, next, rd, k1, 0);
+                    self.binary(next, Arith::Add, pos, Const::Int32(1));
+                    self.emit(Op::SetIndex { on: rd, key: k1, src: next });
                 }
             }
         }

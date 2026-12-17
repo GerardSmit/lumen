@@ -230,18 +230,19 @@ struct Run {
     names: Vec<(String, usize)>,
     sticky: bool,
     indices: bool,
-    python: bool,
+    /// An empty match does not move the next search on: it only may not be empty there again.
+    retries_empty: bool,
 }
 
 fn prepare(ctx: &Context, regex: &Value, text: &Value) -> Res<Run> {
     let shape = with(regex, |c| {
         (c.unicode, c.sticky, c.indices, c.program.options().dialect == Dialect::Python, c.program.names.clone())
     });
-    let Some((unicode, sticky, indices, python, names)) = shape else { return ctx.raise(TYPE) };
+    let Some((unicode, sticky, indices, retries_empty, names)) = shape else { return ctx.raise(TYPE) };
     let text = text_value(ctx, text)?;
     let Some(t) = ctx.text_of(&text) else { return ctx.raise(TYPE) };
     let subject = Subject::new(ctx, &t, unicode)?;
-    Ok(Run { regex: regex.clone(), text, subject, names, sticky, indices, python })
+    Ok(Run { regex: regex.clone(), text, subject, names, sticky, indices, retries_empty })
 }
 
 impl Run {
@@ -283,7 +284,7 @@ impl Run {
             let Some((start, end)) = found[0] else { break };
             if end != start {
                 (from, must_advance) = (end, false);
-            } else if self.python {
+            } else if self.retries_empty {
                 (from, must_advance) = (end, true);
             } else {
                 (from, must_advance) = (end + 1, false);

@@ -1,12 +1,12 @@
-//! Lower one prototype over register words. Values live in memory between
+//! Lower one function over register words. Values live in memory between
 //! instructions, so every join and backedge is trivially consistent. Tags
 //! already proven in the current block skip their check.
 use super::program::{body_signature, Build, Host, Refs};
 use super::twin::{self, Kind, Sites};
-use super::{Const, Imm, Step};
 use crate::aot_abi::{self, dynamic::{self as abi, Intrinsic, Rules, Service}};
 use crate::bytecode::jit::translate::{fcc, icc};
-use crate::bytecode::{ArithOp, CmpOp, Insn, Lang, Op, Proto, CAPTURE_REG, CMP_NEGATE};
+use crate::ir::fit::{counted, first};
+use crate::ir::{self, Arith, Capture, Compare, Const, Flow, Node, Number, Op, Operand, Results, Spread};
 use lumen_codegen::{
     BinaryOp as Bin, Block, CheckedOp, ConvOp, FloatCC, Function, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value,
 };
@@ -15,156 +15,17 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Bit of a continuation id: an exception is pending at that point.
 const RAISED: u32 = 1 << 31;
 
-/// `(landing pc, exception register)`, innermost last.
-type Handlers = Vec<(usize, u32)>;
-
 pub(super) mod typed;
-
-/// An instruction under one set of active handlers: `(state, pc)`. Paths that
-/// reach a pc with different handlers are lowered separately.
-type Node = (usize, usize);
-
-/// Nesting no source program reaches. A path that pushes without popping does.
-const MAX_HANDLERS: usize = 256;
-
-pub(super) struct Plan {
-    pub steps: BTreeMap<usize, Vec<Step>>,
-    /// Every reachable node, with the state after it.
-    pub nodes: BTreeMap<Node, usize>,
-    states: States,
-}
-
-/// The distinct sets of active handlers of a function.
-pub(super) struct States {
-    all: Vec<Handlers>,
-    /// The handler of the whole function.
-    base: Handlers,
-}
-
-impl Plan {
-    /// The landing pads of a handler state.
-    pub(super) fn pads(&self, state: usize) -> impl Iterator<Item = usize> + '_ { self.states.all[state].iter().map(|h| h.0) }
-}
-
-impl States {
-    fn id(&mut self, stack: Handlers) -> usize {
-        self.all.iter().position(|s| *s == stack).unwrap_or_else(|| {
-            self.all.push(stack);
-            self.all.len() - 1
-        })
-    }
-    /// The node entered by control that reaches `pc` in `state`.
-    fn node(&mut self, state: usize, pc: usize) -> Node {
-        if self.ends(state, pc) { (self.id(vec![]), pc) } else { (state, pc) }
-    }
-    /// Whether ordinary control falls into the frame handler, which guards nothing.
-    fn ends(&self, state: usize, pc: usize) -> bool {
-        self.base.first().is_some_and(|&(pad, _)| pad == pc) && self.all[state] == self.base
-    }
-}
-
-/// Where the next instruction starts. Capture words belong to their closure.
-pub(super) fn after<L: Lang>(p: &Proto<L>, pc: usize, i: &Insn) -> usize {
-    let captures = if i.op() == Some(Op::NewClosure) { usize::from(p.protos[i.du()].nupvals) } else { 0 };
-    pc + i.len as usize + captures
-}
-
-fn core_successors(pc: usize, next: usize, i: &Insn) -> Vec<usize> {
-    match i.op() {
-        Some(Op::Jump | Op::JumpBack | Op::JumpX | Op::LoadBool | Op::ForGenPrep) => i.target(pc).into_iter().collect(),
-        Some(Op::Return | Op::TailCall) => vec![],
-        Some(Op::PushHandler) => vec![next],
-        _ => std::iter::once(next).chain(i.target(pc)).collect(),
-    }
-}
-
-pub(super) fn successors<L: Lang>(p: &Proto<L>, pc: usize, i: &Insn, steps: Option<&Vec<Step>>) -> Vec<usize> {
-    let next = after(p, pc, i);
-    let Some(steps) = steps else { return core_successors(pc, next, i) };
-    let mut out = Vec::new();
-    for s in steps {
-        match s {
-            Step::Branch { target, .. } | Step::BranchNil { target, .. } => out.push(*target),
-            Step::Jump { target } => {
-                out.push(*target);
-                return out;
-            }
-            Step::Return { .. } => return out,
-            Step::Service { service: Service::Throw | Service::Fail, .. } => return out,
-            Step::Core(i) => {
-                let core = core_successors(pc, next, i);
-                let falls = core.contains(&next);
-                out.extend(core.into_iter().filter(|&n| n != next));
-                if !falls { return out; }
-            }
-            _ => {}
-        }
-    }
-    out.push(next);
-    out
-}
-
-/// Branch targets, which need a block even when they are the next instruction.
-fn explicit_targets(pc: usize, i: &Insn, steps: Option<&Vec<Step>>) -> Vec<usize> {
-    let Some(steps) = steps else { return i.target(pc).into_iter().collect() };
-    steps.iter().filter_map(|s| match s {
-        Step::Branch { target, .. } | Step::BranchNil { target, .. } | Step::Jump { target } => Some(*target),
-        Step::Core(i) => i.target(pc),
-        _ => None,
-    }).collect()
-}
-
-pub(super) fn plan<L: Lang>(build: &Build<'_, L>, p: &Proto<L>) -> Result<Plan, String> {
-    let log = std::env::var_os("LUMEN_VM_JIT_LOG").is_some();
-    let mut steps = BTreeMap::new();
-    let mut nodes: BTreeMap<Node, usize> = BTreeMap::new();
-    let base: Handlers = L::frame_catch(p).map(|(pc, r)| (pc, u32::from(r))).into_iter().collect();
-    let mut states = States { all: vec![], base: base.clone() };
-    let start = states.id(base.clone());
-    let mut work = vec![states.node(start, 0)];
-    if let Some(&(pad, _)) = base.first() { work.push((states.id(vec![]), pad)); }
-    while let Some((state, pc)) = work.pop() {
-        if nodes.contains_key(&(state, pc)) { continue; }
-        let i = p.insn(pc).ok_or_else(|| format!("control leaves the function at pc {pc}"))?;
-        if !steps.contains_key(&pc) {
-            let own = if i.is_ext() { Some(build.adapter.extension(p, pc, &i)) }
-                else { build.adapter.core(p, pc, &i).transpose() };
-            if let Some(own) = own {
-                let own = own.map_err(|why| format!("line {}, pc {pc}: {why}", p.line_at(pc)))?;
-                if log { eprintln!("[llvm] {} pc {pc}: {own:?}", p.name); }
-                steps.insert(pc, own);
-            }
-        }
-        let mut stack = states.all[state].clone();
-        match i.op() {
-            Some(Op::PushHandler) => {
-                let pad = i.target(pc).ok_or("missing handler address")?;
-                work.push(states.node(state, pad));
-                stack.push((pad, i.a() as u32));
-                if stack.len() > MAX_HANDLERS {
-                    return Err(format!("line {}, pc {pc}: handlers pile up in a loop", p.line_at(pc)));
-                }
-            }
-            Some(Op::PopHandler) => { stack.pop().ok_or("unbalanced handler exit")?; }
-            _ => {}
-        }
-        let out = states.id(stack);
-        nodes.insert((state, pc), out);
-        for next in successors(p, pc, &i, steps.get(&pc)) { work.push(states.node(out, next)); }
-    }
-    Ok(Plan { steps, nodes, states })
-}
 
 /// Branches that share one returning block. A function with thousands of calls would give
 /// a single one that many predecessors, which costs the backend quadratic time.
 const EXIT_USES: u32 = 64;
 
-struct Lower<'a, 'f, 'p, L: Lang> {
-    build: &'a mut Build<'p, L>,
+struct Lower<'a, 'f, 'p> {
+    build: &'a mut Build<'p>,
     sites: &'a Sites,
+    f: &'p ir::Function,
     pc: usize,
-    /// The step being lowered, within the instruction at `pc`.
-    step: usize,
     b: FunctionBuilder<'f>,
     refs: Refs,
     unit: u32,
@@ -186,7 +47,6 @@ struct Lower<'a, 'f, 'p, L: Lang> {
     known: BTreeMap<u32, u32>,
     /// How the function in a register was named by the instruction that loaded it, in the current block.
     spellings: BTreeMap<u32, String>,
-    open: Option<u32>,
     blocks: BTreeMap<Node, Block>,
     /// The landing pad of each state whose instructions can fail.
     pads: BTreeMap<usize, Block>,
@@ -198,7 +58,7 @@ struct Lower<'a, 'f, 'p, L: Lang> {
     ended: Option<Block>,
     /// Present while the typed body is lowered.
     overlay: Option<typed::Overlay>,
-    states: States,
+    flow: Flow,
     /// The state of the current instruction, and the one after it.
     state: usize,
     out: usize,
@@ -206,47 +66,58 @@ struct Lower<'a, 'f, 'p, L: Lang> {
     resumes: Vec<(Block, Option<Block>)>,
 }
 
-pub(super) fn lower<L: Lang>(
-    build: &mut Build<'_, L>, sites: &Sites, plan: Plan, typed: Option<typed::Typed>, (iterators, ranges): (BTreeMap<usize, u32>, BTreeMap<u32, u32>), (callees, receivers): (BTreeMap<usize, u32>, BTreeMap<u32, u32>), unit: u32, p: &Proto<L>, registers: u32,
-) -> Result<Function, String> {
+/// What the analysis of a function lets its lowering do.
+pub(super) struct Plan {
+    pub flow: Flow,
+    pub typed: Option<typed::Typed>,
+    /// Where an iterator is made that only `Next` reads, with its register.
+    pub iterators: BTreeMap<usize, u32>,
+    /// The attribute reads whose result is only called, with its register.
+    pub callees: BTreeMap<usize, u32>,
+}
+
+/// Returns the function and how many registers its activation needs.
+pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32) -> Result<(Function, usize), String> {
+    let p = &build.ir.functions[unit as usize];
+    let Plan { flow, typed, iterators, callees } = plan;
+    let distinct: BTreeSet<u32> = iterators.values().copied().collect();
+    let ranges: BTreeMap<u32, u32> = distinct.into_iter().zip((p.regs as u32..).step_by(3)).collect();
+    let registers = p.regs + 3 * ranges.len();
+    let distinct: BTreeSet<u32> = callees.values().copied().collect();
+    let receivers: BTreeMap<u32, u32> = distinct.into_iter().zip(registers as u32..).collect();
+    let registers = registers + receivers.len();
     let mut f = Function::new(&*p.name, body_signature());
     let mut b = FunctionBuilder::new(&mut f);
     let entry = b.create_entry_block();
     let (ctx, base, at) = (b.block_params(entry)[0], b.block_params(entry)[1], b.block_params(entry)[2]);
-    let Plan { steps: own, nodes, mut states } = plan;
-    let first = states.id(states.base.clone());
-    let first = states.node(first, 0);
-    let order: Vec<(Node, usize)> = nodes.iter().map(|(&n, &out)| (n, out)).collect();
+    let first = flow.entry();
+    let order: Vec<(Node, usize)> = flow.nodes.iter().map(|(&n, &out)| (n, out)).collect();
     let mut leaders = BTreeSet::from([first]);
     let mut loops = Vec::new();
     for (n, &((state, pc), out)) in order.iter().enumerate() {
-        let i = p.insn(pc).ok_or("invalid instruction")?;
+        let op = &p.code[pc].op;
         let following = order.get(n + 1).map(|&(node, _)| node);
-        let next = successors(p, pc, &i, own.get(&pc));
-        loops.extend(next.iter().filter(|&&to| to <= pc).map(|&to| (to, pc)));
-        let alone = next == [after(p, pc, &i)];
-        for to in next {
-            let to = states.node(out, to);
-            if !alone || Some(to) != following { leaders.insert(to); }
-        }
-        if i.op() == Some(Op::PushHandler) { leaders.extend(i.target(pc).map(|pad| states.node(state, pad))); }
-        else { leaders.extend(explicit_targets(pc, &i, own.get(&pc)).into_iter().map(|to| states.node(out, to))); }
+        loops.extend(op.target().filter(|&to| to <= pc).map(|to| (to, pc)));
+        leaders.extend(op.target().map(|to| flow.node(out, to)));
+        let apart = matches!(op, Op::ForInLoop { .. });
+        if !op.ends() && (apart || Some(flow.node(out, pc + 1)) != following) { leaders.insert(flow.node(out, pc + 1)); }
+        if let Op::Enter { handler, .. } = op { leaders.insert(flow.node(state, *handler)); }
     }
-    let frame = states.id(vec![]);
-    leaders.extend(L::frame_catch(p).map(|(pad, _)| (frame, pad)));
+    let frame = flow.none();
+    leaders.extend(p.frame_handler.map(|h| (frame, h.at)));
     // Where the typed body can fall back to this one.
     let labels = leaders.clone();
     if let Some(t) = &typed { leaders.extend(t.fallbacks()); }
     let blocks = leaders.into_iter().map(|node| (node, b.create_block())).collect();
-    let rules = build.adapter.rules();
+    let rules = build.ir.rules;
     let mut l = Lower {
-        build, sites, pc: 0, step: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers, iterators, ranges, loops, callees, receivers, typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), open: None,
-        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, states, state: 0, out: 0, resumes: vec![],
+        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, iterators, ranges, loops, callees, receivers,
+        typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
+        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, flow, state: 0, out: 0, resumes: vec![],
     };
     // Where control falls from the previous instruction.
     let mut falls = None;
     for ((state, pc), out) in order {
-        let i = p.insn(pc).ok_or("invalid instruction")?;
         if let Some(&block) = l.blocks.get(&(state, pc)) {
             if let Some((from, to)) = falls.take() {
                 let to = l.reach(from, to)?;
@@ -254,37 +125,29 @@ pub(super) fn lower<L: Lang>(
             }
             l.b.switch_to_block(block);
             l.known.clear();
-            if labels.contains(&(state, pc)) {
-                l.spellings.clear();
-                l.open = None;
-            }
-        } else if falls.take().map(|(from, to)| l.states.node(from, to)) != Some((state, pc)) {
-            return Err(format!("pc {pc} has no incoming edge"));
+            if labels.contains(&(state, pc)) { l.spellings.clear(); }
+        } else if falls.take().map(|(from, to)| l.flow.node(from, to)) != Some((state, pc)) {
+            return Err(format!("the instruction at {pc} has no incoming edge"));
         }
-        (l.state, l.out, l.pc, l.step) = (state, out, pc, 0);
-        let line = p.line_at(pc);
-        l.b.set_source(line, 0);
-        let next = after(p, pc, &i);
-        let live = match own.get(&pc) {
-            Some(steps) => l.steps(p, pc, next, 0, steps),
-            None => l.core(p, pc, next, &i),
-        }.map_err(|why| format!("line {line}, pc {pc}: {why}"))?;
-        if live { falls = Some((out, next)); }
+        (l.state, l.out, l.pc) = (state, out, pc);
+        let place = p.code[pc].at;
+        l.b.set_source(place.line, place.column);
+        if l.op().map_err(|why| format!("line {}, at {pc}: {why}", place.line))? { falls = Some((out, pc + 1)); }
     }
     if let Some((from, to)) = falls {
         let to = l.reach(from, to)?;
         l.b.jump(to, &[]);
     }
-    let quick = typed.map(|t| l.typed_body(p, &own, t, &labels)).transpose()?;
-    if let (Some(block), Some((pad, reg))) = (l.ended, L::frame_catch(p)) {
+    let quick = typed.map(|t| l.typed_body(t, &labels)).transpose()?;
+    if let (Some(block), Some(h)) = (l.ended, p.frame_handler) {
         (l.state, l.out) = (frame, frame);
         l.b.switch_to_block(block);
         l.known.clear();
-        l.load(u32::from(reg), &Const::Nil)?;
-        let to = l.entry((frame, pad))?;
+        l.load(h.value as u32, &Const::Nil)?;
+        let to = l.entry((frame, h.at))?;
         l.b.jump(to, &[]);
     }
-    l.landing_pads(p)?;
+    l.landing_pads()?;
     for (exit, _) in std::mem::take(&mut l.exits) {
         l.b.switch_to_block(exit);
         let status = l.b.block_params(exit)[0];
@@ -306,10 +169,10 @@ pub(super) fn lower<L: Lang>(
     let first = quick.unwrap_or(l.blocks[&first]);
     l.b.jump(first, &[]);
     l.b.finish();
-    Ok(f)
+    Ok((f, registers))
 }
 
-impl<L: Lang> Lower<'_, '_, '_, L> {
+impl Lower<'_, '_, '_> {
     fn int(&mut self, n: u32) -> Value { self.b.iconst(Type::I32, i64::from(n as i32)) }
 
     fn tag(&mut self, r: u32) -> Value {
@@ -363,7 +226,7 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
     }
     /// Where a nonzero status goes from the current instruction.
     fn failure(&mut self) -> Block {
-        if self.states.all[self.state].is_empty() { return self.exit_block(); }
+        if self.flow.handlers(self.state).is_empty() { return self.exit_block(); }
         if let Some(&block) = self.pads.get(&self.state) { return block; }
         let block = self.status_block();
         self.pads.insert(self.state, block);
@@ -376,7 +239,7 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
         self.raised.insert(self.state, block);
         block
     }
-    fn landing_pads(&mut self, p: &Proto<L>) -> Result<(), String> {
+    fn landing_pads(&mut self) -> Result<(), String> {
         for (state, block) in std::mem::take(&mut self.raised) {
             self.state = state;
             let fail = self.failure();
@@ -385,19 +248,18 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
             self.b.jump(fail, &[exception]);
         }
         for (state, block) in std::mem::take(&mut self.pads) {
-            let mut outer = self.states.all[state].clone();
-            let Some((pc, reg)) = outer.pop() else { continue };
-            let outer = self.states.id(outer);
+            let mut outer = self.flow.handlers(state).to_vec();
+            let Some(handler) = outer.pop() else { continue };
+            let outer = self.flow.id(outer);
             self.b.switch_to_block(block);
             let status = self.b.block_params(block)[0];
             let hit = self.is_status(status, aot_abi::EXCEPTION);
             let (claim, exit) = (self.b.create_block(), self.exit_block());
             self.b.brif(hit, claim, &[], exit, &[status]);
             self.b.switch_to_block(claim);
-            let guarded = u32::from(!self.build.adapter.cleanup(p, pc));
-            let status = self.raw(Service::Catch, reg, guarded, 0, 0)?;
+            let status = self.raw(Service::Catch, handler.value as u32, u32::from(!handler.cleanup), 0, 0)?;
             let ok = self.is_status(status, aot_abi::OK);
-            let pad = self.entry((outer, pc))?;
+            let pad = self.entry((outer, handler.at))?;
             self.b.brif(ok, pad, &[], exit, &[status]);
         }
         Ok(())
@@ -415,7 +277,7 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
         let next = self.b.create_block();
         let fail = self.failure();
         let calls = matches!(service, Service::Call | Service::CallList | Service::Construct);
-        if self.build.suspends && calls {
+        if self.build.ir.suspends && calls {
             let (slow, park) = (self.b.create_block(), self.b.create_block());
             self.b.brif(ok, next, &[], slow, &[]);
             self.b.switch_to_block(slow);
@@ -440,7 +302,7 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
     /// A call, through the numeric twin of the callee when the operands allow it.
     fn call_function(&mut self, a: u32, b: u32, c: u32, imm: u32) -> Result<(), String> {
         let imm = if b == 0 { imm } else { self.receivers.get(&a).map_or(0, |r| r + 1) };
-        let Some(site) = self.sites.get(&(self.unit, self.pc, self.step)) else { return self.call(Service::Call, a, b, c, imm) };
+        let Some(site) = self.sites.get(&(self.unit, self.pc)) else { return self.call(Service::Call, a, b, c, imm) };
         let [quick, deliver, failed, slow, done] = std::array::from_fn(|_| self.b.create_block());
         let counter = self.b.symbol_addr(site.failures);
         let count = self.b.load(MemKind::I32, counter, 0);
@@ -557,17 +419,19 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
         }, |l| l.call(Service::Copy, dst, src, 0, 0))
     }
 
-    fn arith(&mut self, p: &Proto<L>, op: ArithOp, constant_rhs: bool, a: u32, x: u32, y: u32) -> Result<(), String> {
-        let k = if constant_rhs { Some(self.build.constant(p, y as usize)?) } else { None };
-        let (c, imm) = match &k {
+    fn arith(&mut self, op: Arith, a: u32, x: u32, rhs: &Operand, in_place: bool) -> Result<(), String> {
+        let (k, y) = match rhs { Operand::Const(k) => (Some(k), 0), Operand::Reg(r) => (None, *r as u32) };
+        let (c, imm) = match k {
             Some(k) => (self.build.pool.add(k), op as u32 | abi::CONSTANT),
             None => (y, op as u32),
         };
-        let imm = if self.build.adapter.in_place(p, self.pc) { imm | abi::IN_PLACE } else { imm };
+        let imm = if in_place { imm | abi::IN_PLACE } else { imm };
         let slow = move |l: &mut Self| l.call(Service::Arith, a, x, c, imm);
-        if let (Some(Const::Int(n)), Some(op)) = (&k, match op {
-            ArithOp::Add => Some(CheckedOp::IaddOv),
-            ArithOp::Sub => Some(CheckedOp::IsubOv),
+        // A program on 32-bit integers rarely gets here with a double.
+        if self.build.ir.usual == Number::Int32 { return slow(self); }
+        if let (Some(Const::Int(n)), Some(op)) = (k, match op {
+            Arith::Add => Some(CheckedOp::IaddOv),
+            Arith::Sub => Some(CheckedOp::IsubOv),
             _ => None,
         }) {
             let (t, d) = (self.has_tag(x, abi::INT), self.plain(a));
@@ -592,14 +456,14 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
             return Ok(());
         }
         let float = match op {
-            ArithOp::Add => Bin::Fadd,
-            ArithOp::Sub => Bin::Fsub,
-            ArithOp::Mul => Bin::Fmul,
-            ArithOp::Div if !self.rules.has(Rules::ZERO_DIVISION_THROWS) => Bin::Fdiv,
+            Arith::Add => Bin::Fadd,
+            Arith::Sub => Bin::Fsub,
+            Arith::Mul => Bin::Fmul,
+            Arith::Div if !self.rules.has(Rules::ZERO_DIVISION_THROWS) => Bin::Fdiv,
             _ => return slow(self),
         };
         let rhs = match k {
-            Some(Const::Num(n)) => Some(n),
+            Some(Const::Num(n)) => Some(*n),
             Some(_) => return slow(self),
             None => None,
         };
@@ -615,7 +479,12 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
     }
 
     /// An I32 truth value of a comparison.
-    fn compare(&mut self, op: CmpOp, x: u32, y: u32) -> Result<Value, String> {
+    fn compare(&mut self, op: Compare, x: u32, y: u32) -> Result<Value, String> {
+        let s = self.scratch;
+        let Some(number) = op.number() else {
+            self.call(Service::Compare, s, x, y, op as u32)?;
+            return Ok(self.flag(s));
+        };
         let out = self.status_block();
         let (nums, mixed) = (self.b.create_block(), self.b.create_block());
         let (ints, slow) = (self.b.create_block(), self.b.create_block());
@@ -627,18 +496,17 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
         self.b.brif(guard, nums, &[], mixed, &[]);
         self.b.switch_to_block(nums);
         let (a, b) = (self.bits(MemKind::F64, x), self.bits(MemKind::F64, y));
-        let v = self.b.fcmp(fcc(op), a, b);
+        let v = self.b.fcmp(fcc(number), a, b);
         self.b.jump(out, &[v]);
         self.b.switch_to_block(mixed);
         let guard = both(self, abi::INT);
         self.b.brif(guard, ints, &[], slow, &[]);
         self.b.switch_to_block(ints);
         let (a, b) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
-        let v = self.b.icmp(icc(op), a, b);
+        let v = self.b.icmp(icc(number), a, b);
         self.b.jump(out, &[v]);
         self.b.switch_to_block(slow);
         // A hook may return any value. Branches test its truth.
-        let s = self.scratch;
         self.call(Service::Compare, s, x, y, op as u32)?;
         let v = self.truth(s)?;
         self.b.jump(out, &[v]);
@@ -694,8 +562,8 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
     fn at(&mut self, pc: usize) -> Result<Block, String> { self.reach(self.out, pc) }
     fn in_loop(&self) -> bool { self.loops.iter().any(|&(from, to)| (from..=to).contains(&self.pc)) }
 
-    fn access(&mut self, service: Service, a: u32, b: u32, c: u32) -> Result<(), String> {
-        if self.direct(service, a, b, c, 0)? { Ok(()) } else { self.call(service, a, b, c, 0) }
+    fn access(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<(), String> {
+        if self.direct(service, a, b, c, imm)? { Ok(()) } else { self.call(service, a, b, c, imm) }
     }
 
     /// Lower a service that loops use on elements, cells and ranges with its common case inline.
@@ -777,7 +645,7 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
         self.even(view, true, slow);
         let float = match self.known.get(&key) {
             Some(&tag) => tag == abi::NUM,
-            None => matches!(self.build.adapter.constant(&L::from_int(1)), Some(Const::Num(_))),
+            None => self.build.ir.usual == Number::Double,
         };
         let index = if float {
             let fits = self.has_tag(key, abi::NUM);
@@ -898,7 +766,7 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
             self.returns.push((block, (state, pc)));
             return Ok(block);
         }
-        if self.states.ends(state, pc) {
+        if self.flow.ends(state, pc) {
             return Ok(*self.ended.get_or_insert_with(|| self.b.create_block()));
         }
         self.entry((state, pc))
@@ -908,11 +776,6 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
         if when { self.b.brif(v, to, &[], next, &[]); } else { self.b.brif(v, next, &[], to, &[]); }
         self.b.switch_to_block(next);
         Ok(())
-    }
-    /// The register where the open pack starts, for a zero count operand.
-    fn window(&self, count: u32) -> Result<u32, String> {
-        if count != 0 { return Ok(0); }
-        self.open.ok_or_else(|| "open value window without a producer in this block".into())
     }
     fn return_values(&mut self, a: u32, count: u32, open: u32) -> Result<bool, String> {
         self.call(Service::Return, a, count, 0, open)?;
@@ -947,184 +810,76 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
         self.b.switch_to_block(resume);
         Ok(id)
     }
-    fn yield_values(&mut self, a: u32, b: u32, into: u32, c: u32) -> Result<(), String> {
-        let open = self.window(b)?;
-        self.park(Service::Yield, a, b, open, None)?;
-        self.call(Service::Resumed, into, c, 0, 0)
+    /// Remember how the source names what an instruction loads, for errors about calling it.
+    fn spell(&mut self, op: &Op) {
+        if !self.rules.has(Rules::NAMES_CALLEES) { return; }
+        let named = match op {
+            Op::GetGlobal { dst, name: Const::Text(name), .. } => Some((*dst, None, name)),
+            Op::GetField { dst, on, name: Const::Text(name), .. } => Some((*dst, Some((*on, '.')), name)),
+            Op::Method { dst, on, name: Const::Text(name) } => Some((*dst, Some((*on, ':')), name)),
+            _ => None,
+        };
+        let spelled = named.map(|(dst, on, name)| {
+            let name = String::from_utf8_lossy(name);
+            let on = on.and_then(|(on, joint)| {
+                let local = || self.f.locals.iter().find(|l| l.reg == on && (l.from..l.to).contains(&self.pc)).map(|l| l.name.to_string());
+                self.spellings.get(&(on as u32)).cloned().or_else(local).map(|on| format!("{on}{joint}"))
+            });
+            (dst as u32, format!("{}{name}", on.unwrap_or_default()))
+        });
+        op.visit(&mut |r, writes| if writes { self.spellings.remove(&(r as u32)); });
+        self.spellings.extend(spelled);
     }
 
-    /// Lower steps, the first of which is step `from` of its instruction. Whether control
-    /// continues after the last.
-    fn steps(&mut self, p: &Proto<L>, pc: usize, next: usize, from: usize, steps: &[Step]) -> Result<bool, String> {
-        for (n, step) in (from..).zip(steps) {
-            self.step = n;
-            match step {
-                Step::Service { service, a, b, c, imm } => {
-                    if *service as u32 >= Service::Yield as u32 {
-                        return Err("a suspension must use its own step".into());
-                    }
-                    if self.rules.has(Rules::NAMES_CALLEES) {
-                        if let (Imm::Const(Const::Text(bytes)), Service::GetGlobal | Service::GetField) = (imm, service) {
-                            let name = String::from_utf8_lossy(bytes).into_owned();
-                            let spelled = match service {
-                                Service::GetGlobal => name,
-                                _ => self.spellings.get(b).map_or_else(|| name.clone(), |r| format!("{r}.{name}")),
-                            };
-                            self.spellings.insert(*a, spelled);
-                        }
-                    }
-                    let mut imm = self.build.immediate(self.unit, imm)?;
-                    if *service == Service::Call && *b == 0 { imm = self.window(0)?; }
-                    if *service == Service::Line {
-                        self.position(*a, imm);
-                        continue;
-                    }
-                    if self.direct(*service, *a, *b, *c, imm)? { continue; }
-                    if *service == Service::Call { self.call_function(*a, *b, *c, imm)?; } else { self.call(*service, *a, *b, *c, imm)?; }
-                    if matches!(service, Service::Throw | Service::Fail) {
-                        // Unreachable: the service never reports success.
-                        let (exit, status) = (self.exit_block(), self.int(aot_abi::INVALID));
-                        self.b.jump(exit, &[status]);
-                        return Ok(false);
-                    }
-                    if *service == Service::Call { self.open = (*c == 0).then_some(*a); }
-                }
-                Step::Load { dst, value } => self.load(*dst as u32, value)?,
-                Step::Intrinsic { dst, id: Intrinsic::Length, first, count: 1 } if self.in_loop() => {
-                    self.build.pool.natives.insert(Intrinsic::Length as u32);
-                    let (dst, on) = (*dst as u32, *first as u32);
-                    self.length(dst, on, |l| l.call(Service::Intrinsic, dst, on, 1, Intrinsic::Length as u32))?;
-                }
-                Step::Intrinsic { dst, id: Intrinsic::GetAttribute, first, count: 3 } if self.callees.get(&pc) == Some(&(*dst as u32)) => {
-                    let receiver = self.receivers[&(*dst as u32)];
-                    self.call(Service::GetCallee, *dst as u32, *first as u32, receiver, 0)?;
-                }
-                Step::Intrinsic { dst, id, first, count } => {
-                    self.build.pool.natives.insert(*id as u32);
-                    self.call(Service::Intrinsic, *dst as u32, *first as u32, *count as u32, *id as u32)?
-                }
-                Step::Branch { test, when, target } => {
-                    let v = self.truth(*test as u32)?;
-                    self.branch(v, *when, *target)?;
-                }
-                Step::BranchNil { test, when, empty, target } => {
-                    let tag = self.tag(*test as u32);
-                    let limit = self.int(if *empty { abi::NULL } else { abi::NIL });
-                    let v = self.b.icmp(IntCC::Ule, tag, limit);
-                    self.branch(v, *when, *target)?;
-                }
-                Step::Jump { target } => {
-                    let to = self.at(*target)?;
-                    self.b.jump(to, &[]);
-                    return Ok(false);
-                }
-                Step::Return { src } => {
-                    let (a, n) = src.map_or((0, 1), |r| (r as u32, 2));
-                    return self.return_values(a, n, 0);
-                }
-                Step::Yield { dst, src } => self.yield_values(*src as u32, 2, *dst as u32, 2)?,
-                Step::Await { dst, src } => {
-                    let done = self.b.create_block();
-                    self.park(Service::Await, *dst as u32, *src as u32, 0, Some(done))?;
-                    self.call(Service::Resumed, *dst as u32, 2, 0, 0)?;
-                    self.b.jump(done, &[]);
-                    self.b.switch_to_block(done);
-                }
-                Step::Delegate { dst, src } => {
-                    let done = self.b.create_block();
-                    let (a, b) = (*dst as u32, *src as u32);
-                    let id = self.park(Service::Delegate, a, b, 0, Some(done))?;
-                    // Every later resumption enters the same continuation.
-                    let status = self.raw(Service::Delegate, a, b, 1, id)?;
-                    self.parked(status, Some(done));
-                    self.b.switch_to_block(done);
-                }
-                Step::OpenPack { first } => self.open = Some(*first as u32),
-                Step::Core(i) => if !self.core(p, pc, next, i)? { return Ok(false); },
-            }
-        }
-        Ok(true)
-    }
-
-    fn core(&mut self, p: &Proto<L>, pc: usize, next: usize, i: &Insn) -> Result<bool, String> {
-        let (a, b, c) = (i.a() as u32, i.b() as u32, i.c() as u32);
-        let op = i.op().ok_or("extension without a lowering")?;
+    /// Lower the instruction at `pc`. Whether control continues with the next one.
+    fn op(&mut self) -> Result<bool, String> {
+        let f = self.f;
+        let op = &f.code[self.pc].op;
+        let site = match op {
+            Op::Call { callee, .. } if self.rules.has(Rules::NAMES_CALLEES) =>
+                self.spellings.get(&(*callee as u32)).cloned().map_or(0, |s| self.build.callee(&s)),
+            _ => 0,
+        };
+        self.spell(op);
+        let r = |r: &usize| *r as u32;
         let s = self.scratch;
-        let target = || i.target(pc).ok_or("invalid branch");
-        if let Some(arith) = ArithOp::of(op) {
-            self.arith(p, arith, op.arithmetic_constant(), a, b, c)?;
-            return Ok(true);
-        }
         match op {
-            Op::Nop | Op::Capture | Op::PushHandler | Op::PopHandler => {}
-            Op::Move => self.copy(a, b)?,
-            Op::MoveFrom => self.copy(a, i.aux)?,
-            Op::MoveTo => self.copy(i.aux, a)?,
-            Op::LoadNil => self.call(Service::Clear, a, b, 0, 0)?,
-            Op::LoadBool => {
-                self.load(a, &Const::Bool(b != 0))?;
-                let to = self.at(target()?)?;
-                self.b.jump(to, &[]);
-                return Ok(false);
-            }
-            Op::LoadInt => {
-                let value = self.build.adapter.constant(&L::from_int(i.d() as i64)).ok_or("integer constant")?;
-                self.load(a, &value)?;
-            }
-            Op::LoadK | Op::LoadKX => {
-                let value = self.build.constant(p, if op == Op::LoadK { i.du() } else { i.aux as usize })?;
-                self.load(a, &value)?;
-            }
-            Op::GetUpval => self.call(Service::GetUpvalue, a, b, 0, 0)?,
-            Op::GetUpvalCell => self.call(Service::GetUpvalueCell, a, b, 0, 0)?,
-            Op::SetUpvalCell => self.call(Service::SetUpvalueCell, a, b, 0, 0)?,
-            Op::NewCell => self.call(Service::NewCell, a, b, 0, 0)?,
-            Op::GetCell => self.access(Service::GetCell, a, b, 0)?,
-            Op::SetCell => self.access(Service::SetCell, a, b, 0)?,
-            Op::NewClosure => {
+            Op::Nop | Op::Enter { .. } | Op::Leave => {}
+            Op::Const { dst, value } => self.load(r(dst), value)?,
+            Op::Copy { dst, src } => self.copy(r(dst), r(src))?,
+            Op::Clear { count: 0, .. } => {}
+            Op::Clear { first, count } => self.call(Service::Clear, r(first), r(count) - 1, 0, 0)?,
+
+            Op::NewCell { dst, src } => self.call(Service::NewCell, r(dst), r(src), 0, 0)?,
+            Op::GetCell { dst, cell, unset } => self.access(Service::GetCell, r(dst), r(cell), u32::from(*unset), 0)?,
+            Op::SetCell { cell, src } => self.access(Service::SetCell, r(cell), r(src), 0, 0)?,
+            Op::GetCapture { dst, index } => self.call(Service::GetUpvalue, r(dst), r(index), 0, 0)?,
+            Op::GetCapturedCell { dst, index } => self.call(Service::GetUpvalueCell, r(dst), r(index), 0, 0)?,
+            Op::SetCapturedCell { index, src } => self.call(Service::SetUpvalueCell, r(src), r(index), 0, 0)?,
+            Op::Closure { dst, function, captures } => {
                 // A capture may name the destination, so build it aside.
-                let f = self.build.immediate(self.unit, &Imm::Child(i.du()))?;
-                self.call(Service::Closure, s + 1, 0, 0, f)?;
-                for n in 0..usize::from(p.protos[i.du()].nupvals) {
-                    let capture = p.insn(pc + i.len as usize + n).ok_or("missing capture")?;
-                    let outer = u32::from(capture.a() != CAPTURE_REG as usize);
-                    self.call(Service::Capture, s + 1, n as u32, capture.b() as u32, outer)?;
+                let aside = captures.contains(&Capture::Reg(*dst));
+                let at = if aside { s + 1 } else { r(dst) };
+                self.call(Service::Closure, at, 0, 0, r(function))?;
+                for (n, capture) in captures.iter().enumerate() {
+                    let (from, outer) = match capture { Capture::Reg(from) => (from, 0), Capture::Outer(from) => (from, 1) };
+                    self.call(Service::Capture, at, n as u32, r(from), outer)?;
                 }
-                self.call(Service::Copy, a, s + 1, 0, 0)?;
-                self.call(Service::Clear, s + 1, 0, 0, 0)?;
-            }
-            Op::GetGlobal | Op::SetGlobal | Op::GetField | Op::SetField | Op::Method => {
-                let name = self.build.constant(p, i.k())?;
-                let k = self.build.pool.add(&name);
-                if let Const::Text(bytes) = &name {
-                    let field = String::from_utf8_lossy(bytes).into_owned();
-                    let spelled = match op {
-                        Op::GetGlobal => Some(field),
-                        Op::GetField | Op::Method => {
-                            let receiver = self.spellings.get(&b).cloned()
-                                .or_else(|| p.locals_at(pc).find(|l| u32::from(l.reg) == b).map(|l| l.name.to_string()));
-                            let joint = if op == Op::Method { ':' } else { '.' };
-                            Some(receiver.map_or(field.clone(), |r| format!("{r}{joint}{field}")))
-                        }
-                        _ => None,
-                    };
-                    match spelled {
-                        Some(s) => { self.spellings.insert(a, s); }
-                        None => { self.spellings.remove(&a); }
-                    }
+                if aside {
+                    self.call(Service::Copy, r(dst), at, 0, 0)?;
+                    self.call(Service::Clear, at, 0, 0, 0)?;
                 }
-                let service = match op {
-                    Op::GetGlobal => Service::GetGlobal,
-                    Op::SetGlobal => Service::SetGlobal,
-                    Op::GetField => Service::GetField,
-                    Op::SetField => Service::SetField,
-                    _ => Service::Method,
-                };
-                self.call(service, a, b, 0, k)?;
             }
-            Op::GetIndex => self.access(Service::GetIndex, a, b, c)?,
-            Op::SetIndex => self.access(Service::SetIndex, a, b, c)?,
-            Op::Neg => {
+
+            Op::GetGlobal { dst, name, optional } => {
+                let name = self.build.pool.add(name);
+                self.call(Service::GetGlobal, r(dst), 0, u32::from(*optional), name)?;
+            }
+            Op::SetGlobal { name, src } => { let name = self.build.pool.add(name); self.call(Service::SetGlobal, r(src), 0, 0, name)?; }
+
+            Op::Binary { dst, op, lhs, rhs, in_place } => self.arith(*op, r(dst), r(lhs), rhs, *in_place)?,
+            Op::Negate { dst, src } => {
+                let (a, b) = (r(dst), r(src));
                 let tests = [self.has_tag(b, abi::NUM), self.plain(a)];
                 let guard = self.all(&tests);
                 self.fast(guard, |l| {
@@ -1133,79 +888,177 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
                     l.put(a, tag, MemKind::F64, v);
                 }, |l| l.call(Service::Neg, a, b, 0, 0))?;
             }
-            Op::Not => self.call(Service::Test, a, b, 0, 1)?,
-            Op::Len => self.access(Service::Len, a, b, 0)?,
-            Op::Concat => self.call(Service::Concat, a, b, c, 0)?,
-            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge =>
-                self.call(Service::Compare, a, b, c, CmpOp::of(op).unwrap() as u32)?,
-            Op::Jump | Op::JumpBack | Op::JumpX => {
-                let to = self.at(target()?)?;
-                self.b.jump(to, &[]);
-                return Ok(false);
+            Op::Invert { dst, src } => self.call(Service::Invert, r(dst), r(src), 0, 0)?,
+            Op::Truth { dst, src, negate } => self.call(Service::Test, r(dst), r(src), 0, u32::from(*negate))?,
+            Op::Compare { dst, op, lhs, rhs } => self.call(Service::Compare, r(dst), r(lhs), r(rhs), *op as u32)?,
+            Op::Convert { dst, src, to, narrow } => self.call(Service::Convert, r(dst), r(src), *narrow as u32, *to)?,
+            Op::Length { dst, src } => self.access(Service::Len, r(dst), r(src), 0, 0)?,
+            Op::Concat { dst, parts } => { let at = first(parts); self.call(Service::Concat, r(dst), at, at + parts.len() as u32 - 1, 0)?; }
+            Op::Format { dst, src, quoted, spec } => self.call(Service::Format, r(dst), r(src), spec.map_or(0, |r| r as u32), u32::from(*quoted))?,
+
+            Op::GetIndex { dst, on, key } => self.access(Service::GetIndex, r(dst), r(on), r(key), 0)?,
+            Op::SetIndex { on, key, src } => self.access(Service::SetIndex, r(src), r(on), r(key), 0)?,
+            Op::GetField { dst, on, name, called } => {
+                let name = self.build.pool.add(name);
+                self.call(Service::GetField, r(dst), r(on), u32::from(*called), name)?;
             }
-            Op::JumpIf | Op::JumpIfNot => {
-                let v = self.truth(a)?;
-                self.branch(v, op == Op::JumpIf, target()?)?;
+            Op::SetField { on, name, src } => { let name = self.build.pool.add(name); self.call(Service::SetField, r(src), r(on), 0, name)?; }
+            Op::Method { dst, on, name } => { let name = self.build.pool.add(name); self.call(Service::Method, r(dst), r(on), 0, name)?; }
+            Op::Delete { on, key, existed } => self.call(Service::Delete, r(on), r(key), r(existed), 0)?,
+            Op::Contains { dst, item, on } => self.call(Service::Contains, r(dst), r(item), r(on), 0)?,
+            Op::GetSlice { dst, on, range } => self.call(Service::Slice, r(dst), r(on), first(range), 0)?,
+            Op::SetSlice { on, range, src } => self.call(Service::SetSlice, r(on), r(src), first(range), 0)?,
+            Op::GetParent { dst, receiver, after, name } => {
+                let name = self.build.pool.add(name);
+                self.call(Service::GetSuper, r(dst), r(receiver), r(after), name)?;
             }
-            Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
-                let v = self.compare(CmpOp::of(op).unwrap(), a, i.aux & 0xff)?;
-                self.branch(v, i.aux & CMP_NEGATE == 0, target()?)?;
+            Op::Accessor { on, key, function, setter } => self.call(Service::Accessor, r(on), r(key), r(function), u32::from(*setter))?,
+
+            Op::New { dst, kind, items } => {
+                let pairs = matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS);
+                self.call(Service::New, r(dst), first(items), items.len() as u32 / if pairs { 2 } else { 1 }, *kind)?;
             }
-            Op::Call | Op::CallWide => {
-                let args = if op == Op::CallWide { i.aux + 1 } else { b };
-                let open = self.window(args)?;
-                let site = if self.rules.has(Rules::NAMES_CALLEES) {
-                    self.spellings.get(&a).cloned().map_or(0, |s| self.build.callee(&s))
-                } else { 0 };
-                self.call_function(a, args, c | site << abi::SITE_SHIFT, open)?;
-                self.spellings.remove(&a);
-                self.open = (c == 0).then_some(a);
+            Op::NewObject { dst, kind, proto } => self.call(Service::NewObject, r(dst), r(proto), 0, *kind)?,
+            Op::NewClass { dst, name, bases } => {
+                let name = self.build.pool.add(name);
+                self.call(Service::NewClass, r(dst), first(bases), bases.len() as u32, name)?;
             }
-            Op::TailCall => {
-                let open = self.window(b)?;
-                self.call(Service::Call, a, b, 0, open)?;
-                return self.return_values(a, 0, a);
+            Op::NewFilled { dst, count, fill } => { let fill = self.build.pool.add(fill); self.call(Service::NewFilled, r(dst), r(count), 0, fill)?; }
+            Op::NewRepeated { dst, kind, count, fill } => self.call(Service::NewRepeated, r(dst), r(count), r(fill), *kind)?,
+            Op::Append { to, items } => self.call(Service::Append, r(to), first(&items.regs), items.regs.len() as u32, u32::from(items.open))?,
+            Op::Extend { to, from } => self.call(Service::Extend, r(to), r(from), 0, 0)?,
+            Op::SetRun { on, at, items } => {
+                let open = if items.open { abi::OPEN_PACK } else { 0 };
+                self.call(Service::SetRun, r(on), first(&items.regs), items.regs.len() as u32, at | open)?;
             }
-            Op::Return => {
-                let open = self.window(b)?;
-                return self.return_values(a, b, open);
+            Op::CopyValue { dst, src } => self.call(Service::CopyValue, r(dst), r(src), 0, 0)?,
+            Op::GetPrototype { dst, src } => self.call(Service::GetPrototype, r(dst), r(src), 0, 0)?,
+            Op::SetPrototype { on, proto } => self.call(Service::SetPrototype, r(on), r(proto), 0, 0)?,
+            Op::InstanceOf { dst, src, class } => self.call(Service::InstanceOf, r(dst), r(src), r(class), 0)?,
+
+            Op::Call { callee, receiver, args, results } => {
+                let (count, open) = counted(r(callee) + 1, args);
+                let want = match results { Results::To { count, .. } => *count as u32 + 1, Results::Open => 0 };
+                let passes = if receiver.is_some() { abi::RECEIVER } else { 0 };
+                self.call_function(r(callee), count, want | passes | site << abi::SITE_SHIFT, open)?;
             }
-            Op::Varargs => {
-                self.call(Service::Varargs, a, b, 0, 0)?;
-                self.open = (b == 0).then_some(a);
+            Op::TailCall { callee, args } => {
+                let (count, open) = counted(r(callee) + 1, args);
+                self.call(Service::Call, r(callee), count, 0, open)?;
+                return self.return_values(r(callee), 0, r(callee));
             }
-            Op::ForNPrep => {
-                self.call(Service::ForPrep, a, s, 0, 0)?;
+            Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
+            Op::Construct { dst, args, .. } => self.call(Service::Construct, r(dst), args.len() as u32 + 1, 0, 0)?,
+            Op::Return { values } => {
+                let at = first(&values.regs);
+                let (count, open) = counted(at, values);
+                return self.return_values(at, count, open);
+            }
+            Op::Varargs { results } => { let (at, count) = wanted(results); self.call(Service::Varargs, at, count, 0, 0)?; }
+            Op::RestList { dst, tuple } => self.call(Service::RestList, r(dst), 0, 0, u32::from(*tuple))?,
+            Op::ArgCount { dst } => self.call(Service::ArgCount, r(dst), 0, 0, 0)?,
+
+            Op::ForPrep { at, exit } => {
+                self.call(Service::ForPrep, r(at), s, 0, 0)?;
                 let v = self.flag(s);
-                self.branch(v, false, target()?)?;
+                self.branch(v, false, *exit)?;
             }
-            Op::ForNLoop => self.for_loop(a, target()?)?,
-            Op::ForGenPrep => {
-                self.call(Service::ForInPrep, a, 0, 0, 0)?;
-                let to = self.at(target()?)?;
-                self.b.jump(to, &[]);
-                return Ok(false);
+            Op::ForLoop { at, body } => self.for_loop(r(at), *body)?,
+            Op::ForInPrep { at, to } => {
+                self.call(Service::ForInPrep, r(at), 0, 0, 0)?;
+                return self.jump(*to);
             }
-            Op::ForGenCall => self.call(Service::ForInNext, a, c, 0, 0)?,
-            Op::ForGenLoop => {
+            Op::ForInNext { at, count } => self.call(Service::ForInNext, r(at), r(count), 0, 0)?,
+            Op::ForInLoop { at, body } => {
+                let a = r(at);
                 let tag = self.tag(a + 3);
                 let nil = self.int(abi::NIL);
                 let more = self.b.icmp(IntCC::Ne, tag, nil);
-                let (body, done) = (self.b.create_block(), self.at(next)?);
-                self.b.brif(more, body, &[], done, &[]);
-                self.b.switch_to_block(body);
+                let (next, done) = (self.b.create_block(), self.at(self.pc + 1)?);
+                self.b.brif(more, next, &[], done, &[]);
+                self.b.switch_to_block(next);
                 self.copy(a + 2, a + 3)?;
-                let to = self.at(target()?)?;
-                self.b.jump(to, &[]);
-                return Ok(false);
+                return self.jump(*body);
             }
-            Op::Yield => {
-                self.yield_values(a, b, a, c)?;
-                self.open = (c == 0).then_some(a);
+            Op::Iterate { dst, src, over } => self.access(Service::Iterate, r(dst), r(src), 0, *over as u32)?,
+            Op::Next { dst, iterator, has } => self.access(Service::Next, r(dst), r(iterator), r(has), 0)?,
+            Op::Unpack { first, count, src, how } => {
+                let how = match how { Spread::Pad => 0, Spread::Exact => 1, Spread::Rest(n) => 2 + *n as u32 };
+                self.call(Service::Unpack, r(first), r(src), r(count), how)?;
             }
-            other => return Err(format!("no dynamic lowering for {other:?}")),
+            Op::CloseIterator { iterator, result } => {
+                let (value, called) = result.unwrap_or_default();
+                self.call(Service::CloseIterator, r(iterator), r(&value), r(&called), u32::from(result.is_some()))?;
+            }
+
+            Op::Throw { value, keeps_frames } => return self.leave(Service::Throw, r(value), if *keeps_frames { abi::THROW_KEEPS_FRAMES } else { 0 }),
+            Op::Fail { code } => return self.leave(Service::Fail, 0, *code),
+
+            Op::Yield { values, results } => {
+                let at = first(&values.regs);
+                let (count, open) = counted(at, values);
+                self.park(Service::Yield, at, count, open, None)?;
+                let (into, count) = wanted(results);
+                self.call(Service::Resumed, into, count, 0, 0)?;
+            }
+            Op::Await { dst, src } => {
+                let done = self.b.create_block();
+                self.park(Service::Await, r(dst), r(src), 0, Some(done))?;
+                self.call(Service::Resumed, r(dst), 2, 0, 0)?;
+                self.b.jump(done, &[]);
+                self.b.switch_to_block(done);
+            }
+            Op::Delegate { dst, src } => {
+                let done = self.b.create_block();
+                let (a, b) = (r(dst), r(src));
+                let id = self.park(Service::Delegate, a, b, 0, Some(done))?;
+                // Every later resumption enters the same continuation.
+                let status = self.raw(Service::Delegate, a, b, 1, id)?;
+                self.parked(status, Some(done));
+                self.b.switch_to_block(done);
+            }
+
+            Op::Library { dst, id, args } => {
+                self.build.pool.natives.insert(*id as u32);
+                let (dst, at, count) = (r(dst), first(args), args.len() as u32);
+                match (id, self.callees.get(&self.pc)) {
+                    (Intrinsic::Length, _) if count == 1 && self.in_loop() =>
+                        self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
+                    (Intrinsic::GetAttribute, Some(&to)) if to == dst => {
+                        let receiver = self.receivers[&dst];
+                        self.call(Service::GetCallee, dst, at, receiver, 0)?;
+                    }
+                    _ => self.call(Service::Intrinsic, dst, at, count, *id as u32)?,
+                }
+            }
+            Op::Line { line, chunk } => { let chunk = self.build.pool.add(chunk); self.position(*line, chunk); }
+
+            Op::Jump { to } => return self.jump(*to),
+            Op::Branch { test, when, to } => { let v = self.truth(r(test))?; self.branch(v, *when, *to)?; }
+            Op::BranchNil { test, when, empty, to } => {
+                let tag = self.tag(r(test));
+                let limit = self.int(if *empty { abi::NULL } else { abi::NIL });
+                let v = self.b.icmp(IntCC::Ule, tag, limit);
+                self.branch(v, *when, *to)?;
+            }
+            Op::BranchCompare { op, lhs, rhs, when, to } => { let v = self.compare(*op, r(lhs), r(rhs))?; self.branch(v, *when, *to)?; }
         }
         Ok(true)
+    }
+
+    fn jump(&mut self, to: usize) -> Result<bool, String> {
+        let to = self.at(to)?;
+        self.b.jump(to, &[]);
+        Ok(false)
+    }
+
+    /// Call a service that raises an error.
+    fn leave(&mut self, service: Service, a: u32, imm: u32) -> Result<bool, String> {
+        self.call(service, a, 0, 0, imm)?;
+        // Unreachable: the service never reports success.
+        let (exit, status) = (self.exit_block(), self.int(aot_abi::INVALID));
+        self.b.jump(exit, &[status]);
+        Ok(false)
     }
 
     fn for_loop(&mut self, a: u32, body: usize) -> Result<(), String> {
@@ -1234,4 +1087,9 @@ impl<L: Lang> Lower<'_, '_, '_, L> {
         self.known.clear();
         Ok(())
     }
+}
+
+/// The first register of results and their number plus one, or zero for all.
+fn wanted(results: &Results) -> (u32, u32) {
+    match results { Results::To { first, count } => (*first as u32, *count as u32 + 1), Results::Open => (0, 0) }
 }

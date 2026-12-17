@@ -1,7 +1,7 @@
 //! GDScript's utility functions and builtin type methods as intrinsics.
 
 use lumen_vm::aot_abi::dynamic::{self as abi, Intrinsic as I};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Global};
+use lumen_vm::ir::{Const, Global};
 
 pub fn globals() -> Vec<(String, Global)> {
     let table: &[(&str, I)] = &[

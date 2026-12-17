@@ -9,11 +9,9 @@ use super::calls::Fw;
 use super::span::{ARRAY, LENGTH, START};
 use super::tx::{Rep, Tx};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{Arith, Const, Narrow, Op};
 
-const MUL: u32 = 2;
-const DIV: u32 = 3;
 
 const BYTE: i32 = abi::ELEM_U8 as i32;
 
@@ -67,9 +65,9 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(p, bytes);
         match code {
             Some(c) => self.int32(p + 1, c),
-            None => self.load(p + 1, Const::Nil),
+            None => self.constant(p + 1, Const::Nil),
         }
-        self.intr(dst, I::MemNew, p, 2);
+        self.library(dst, I::MemNew, [p, p + 1]);
     }
 
     /// `R(dst)` = memory at byte `R(offset)` of `R(backing)`, read as `code` elements, `count` of them
@@ -81,13 +79,13 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.int32(p + 2, code);
         match stored {
             Some(s) => self.int32(p + 3, s),
-            None => self.load(p + 3, Const::Nil),
+            None => self.constant(p + 3, Const::Nil),
         }
         match count {
             Some(c) => self.copy(p + 4, c),
-            None => self.load(p + 4, Const::Nil),
+            None => self.constant(p + 4, Const::Nil),
         }
-        self.intr(dst, I::MemOf, p, 5);
+        self.library(dst, I::MemOf, [p, p + 1, p + 2, p + 3, p + 4]);
     }
 
     /// `R(dst)` = the address in `R(addr)` as a pointer whose elements are `rep`.
@@ -96,38 +94,38 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(p, addr);
         match view {
             Some(c) => self.int32(p + 1, c),
-            None => self.load(p + 1, Const::Nil),
+            None => self.constant(p + 1, Const::Nil),
         }
         match stored {
             Some(c) => self.int32(p + 2, c),
-            None => self.load(p + 2, Const::Nil),
+            None => self.constant(p + 2, Const::Nil),
         }
-        self.intr(dst, I::MemFromAddress, p, 3);
+        self.library(dst, I::MemFromAddress, [p, p + 1, p + 2]);
     }
 
     pub(super) fn mem_cast(&mut self, dst: usize, mem: usize, code: i32) {
         let p = self.tmp(2);
         self.copy(p, mem);
         self.int32(p + 1, code);
-        self.intr(dst, I::MemCast, p, 2);
+        self.library(dst, I::MemCast, [p, p + 1]);
     }
 
     /// `R(dst)` = the element address `R(addr)` moved by `R(count)` elements of `size` bytes.
     fn shift_address(&mut self, dst: usize, addr: usize, count: usize, size: i32) {
         let (list, pair, end, flag) = (self.tmp(1), self.label(), self.label(), self.tmp(1));
-        self.intr(flag, I::IsList, addr, 1);
+        self.library(flag, I::IsList, [addr]);
         self.branch(flag, true, pair);
         let bytes = self.tmp(1);
-        self.arith_k(bytes, count, Const::Int32(size), MUL);
-        self.arith(dst, addr, bytes, 0);
+        self.binary(bytes, Arith::Mul, count, Const::Int32(size));
+        self.binary(dst, Arith::Add, addr, bytes);
         self.jump(end);
         self.bind(pair);
         let (k, table, key) = (self.tmp(1), self.tmp(1), self.tmp(1));
         self.int32(k, 0);
-        self.svc(Service::GetIndex, table, addr, k, 0);
+        self.emit(Op::GetIndex { dst: table, on: addr, key: k });
         self.int32(k, 1);
-        self.svc(Service::GetIndex, key, addr, k, 0);
-        self.arith(key, key, count, 0);
+        self.emit(Op::GetIndex { dst: key, on: addr, key: k });
+        self.binary(key, Arith::Add, key, count);
         self.pair(list, table, key);
         self.copy(dst, list);
         self.bind(end);
@@ -156,8 +154,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.span_part(arr, a0, ARRAY);
                 self.span_part(start, a0, START);
                 self.span_part(len, a0, LENGTH);
-                self.arith_k(off, start, Const::Int32(size), MUL);
-                self.arith_k(count, len, Const::Int32(size), MUL);
+                self.binary(off, Arith::Mul, start, Const::Int32(size));
+                self.binary(count, Arith::Mul, len, Const::Int32(size));
                 self.mem_of(mem, arr, off, BYTE, Some(code), Some(count));
                 self.span_over(a0, mem, count);
             }
@@ -167,9 +165,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.span_part(arr, a0, ARRAY);
                 self.span_part(start, a0, START);
                 self.span_part(len, a0, LENGTH);
-                self.arith_k(off, start, Const::Int32(code_size(from)), MUL);
-                self.arith_k(bytes, len, Const::Int32(code_size(from)), MUL);
-                self.arith_k(count, bytes, Const::Int32(code_size(to)), DIV);
+                self.binary(off, Arith::Mul, start, Const::Int32(code_size(from)));
+                self.binary(bytes, Arith::Mul, len, Const::Int32(code_size(from)));
+                self.binary(count, Arith::Div, bytes, Const::Int32(code_size(to)));
                 self.mem_of(mem, arr, off, to, Some(from), Some(count));
                 self.span_over(a0, mem, count);
             }
@@ -178,7 +176,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (arr, start, pair, mem, plain, end, flag) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.tmp(1));
                 self.span_part(arr, a0, ARRAY);
                 self.span_part(start, a0, START);
-                self.intr(flag, I::IsList, arr, 1);
+                self.library(flag, I::IsList, [arr]);
                 self.branch(flag, true, plain);
                 self.shift_address(mem, arr, start, code_size(code));
                 self.copy(a0, mem);
@@ -201,7 +199,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (_, code) = first(self, 0)?;
                 let (flag, list, mem, zero, span, end) = (self.tmp(1), self.label(), self.tmp(1), self.tmp(1), self.tmp(1), self.label());
                 let (table, key, k) = (self.tmp(1), self.tmp(1), self.tmp(1));
-                self.intr(flag, I::IsList, a0, 1);
+                self.library(flag, I::IsList, [a0]);
                 self.branch(flag, true, list);
                 self.copy(mem, a0);
                 self.int32(zero, 0);
@@ -210,9 +208,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.jump(end);
                 self.bind(list);
                 self.int32(k, 0);
-                self.svc(Service::GetIndex, table, a0, k, 0);
+                self.emit(Op::GetIndex { dst: table, on: a0, key: k });
                 self.int32(k, 1);
-                self.svc(Service::GetIndex, key, a0, k, 0);
+                self.emit(Op::GetIndex { dst: key, on: a0, key: k });
                 self.span_make(span, table, key, a0 + 1);
                 self.copy(a0, span);
                 self.bind(end);
@@ -225,7 +223,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("System.Runtime.CompilerServices.Unsafe", "As" | "AsRef" | "AsPointer" | "AsRef`1") if n == 1 => {}
             ("System.Runtime.CompilerServices.Unsafe", "Add" | "Subtract") if n == 2 => {
                 let (_, code) = first(self, 0)?;
-                if name == "Subtract" { self.arith_k(a0 + 1, a0 + 1, Const::Int32(-1), MUL); }
+                if name == "Subtract" { self.binary(a0 + 1, Arith::Mul, a0 + 1, Const::Int32(-1)); }
                 let d = self.tmp(1);
                 self.shift_address(d, a0, a0 + 1, code_size(code));
                 self.copy(a0, d);
@@ -243,7 +241,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let p = self.tmp(2);
                 self.copy(p, mem);
                 self.int32(p + 1, code);
-                self.intr(a0, I::MemLoad, p, 2);
+                self.library(a0, I::MemLoad, [p, p + 1]);
             }
             ("System.Runtime.CompilerServices.Unsafe", "WriteUnaligned" | "Write") if n == 2 => {
                 let (_, code) = first(self, 0)?;
@@ -253,14 +251,14 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(p, mem);
                 self.int32(p + 1, code);
                 self.copy(p + 2, a0 + 1);
-                self.intr(a0, I::MemStore, p, 3);
+                self.library(a0, I::MemStore, [p, p + 1, p + 2]);
             }
             ("System.String", "GetPinnableReference") => {
                 let (arr, last, zero, pair) = (self.tmp(1), self.tmp(2), self.tmp(1), self.tmp(1));
                 self.text_to_array(arr, a0);
                 self.copy(last, arr);
                 self.int32(last + 1, 0);
-                self.intr(zero, I::ListPush, last, 2);
+                self.library(zero, I::ListPush, [last, last + 1]);
                 self.int32(zero, 0);
                 self.pair(pair, arr, zero);
                 self.copy(a0, pair);
@@ -276,7 +274,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.pending_elem = canonical_rep_of(code);
             }
             ("System.Runtime.InteropServices.Marshal", "AllocHGlobal" | "AllocCoTaskMem") => {
-                self.convert(a0, a0, abi::INT32, 0);
+                self.convert(a0, a0, abi::INT32, Narrow::Wrap);
                 let d = self.tmp(1);
                 self.mem_new(d, a0, None);
                 self.copy(a0, d);
@@ -287,8 +285,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let p = self.tmp(3);
                 self.copy(p, a0);
                 self.int32(p + 1, code);
-                if n == 2 { self.copy(p + 2, a0 + 1); } else { self.load(p + 2, Const::Nil); }
-                self.intr(a0, I::MemLoad, p, 3);
+                if n == 2 { self.copy(p + 2, a0 + 1); } else { self.constant(p + 2, Const::Nil); }
+                self.library(a0, I::MemLoad, [p, p + 1, p + 2]);
             }
             ("System.Runtime.InteropServices.Marshal", "WriteByte" | "WriteInt16" | "WriteInt32" | "WriteInt64" | "WriteIntPtr") if n == 2 || n == 3 => {
                 let code = match name { "WriteByte" => abi::ELEM_U8, "WriteInt16" => abi::ELEM_I16, "WriteInt32" => abi::ELEM_I32, _ => abi::ELEM_I64 } as i32;
@@ -296,8 +294,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(p, a0);
                 self.int32(p + 1, code);
                 self.copy(p + 2, a0 + n - 1);
-                if n == 3 { self.copy(p + 3, a0 + 1); } else { self.load(p + 3, Const::Nil); }
-                self.intr(a0, I::MemStore, p, 4);
+                if n == 3 { self.copy(p + 3, a0 + 1); } else { self.constant(p + 3, Const::Nil); }
+                self.library(a0, I::MemStore, [p, p + 1, p + 2, p + 3]);
             }
             ("System.Runtime.InteropServices.Marshal", "Copy") if n == 4 => {
                 let first_is_array = fw.params.first().is_some_and(|p| p.ends_with("[]"));
@@ -307,14 +305,14 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let size = code_size(code);
                 let (array, start, pointer, length) = if first_is_array { (a0, a0 + 1, a0 + 2, a0 + 3) } else { (a0 + 1, a0 + 2, a0, a0 + 3) };
                 let (off, bytes, view, p) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(3));
-                self.arith_k(off, start, Const::Int32(size), MUL);
-                self.arith_k(bytes, length, Const::Int32(size), MUL);
+                self.binary(off, Arith::Mul, start, Const::Int32(size));
+                self.binary(bytes, Arith::Mul, length, Const::Int32(size));
                 self.mem_of(view, array, off, code, Some(code), None);
                 let (dst, src) = if first_is_array { (pointer, view) } else { (view, pointer) };
                 self.copy(p, dst);
                 self.copy(p + 1, src);
                 self.copy(p + 2, bytes);
-                self.intr(a0, I::MemCopy, p, 3);
+                self.library(a0, I::MemCopy, [p, p + 1, p + 2]);
             }
             _ => return Ok(false),
         }

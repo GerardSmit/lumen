@@ -1,13 +1,11 @@
-//! Compile every function reachable from a closed program, then emit its
-//! image and the host entry points.
-use super::{body, image, twin, Adapter, Const, Global, Imm, Program, Step};
+//! Compile every function of a program, then emit its image and the host entry points.
+use super::{body, image, twin};
 use crate::aot_abi::dynamic::{self as abi, Service};
 use crate::bytecode::jit::llvm::Compiler;
-use crate::bytecode::{Lang, Proto};
+use crate::ir::{self, Global};
 use lumen_codegen::llvm::{Import, Module, Unwind};
 use lumen_codegen::{FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 
 const SERVICE: u32 = (1 << 25) + 0x1000;
 const HOST: u32 = (1 << 25) + 0x2000;
@@ -31,24 +29,22 @@ impl Host {
     }
 }
 
-/// One function of the program. Children keep their own identity.
-pub(super) struct Unit<L: Lang> {
-    pub proto: Rc<Proto<L>>,
-    pub children: Vec<u32>,
-}
-
-pub(super) struct Build<'p, L: Lang> {
-    pub adapter: &'p dyn Adapter<L>,
+pub(super) struct Build<'p> {
+    pub ir: &'p ir::Module,
     pub module: &'p mut Module,
-    pub units: Vec<Unit<L>>,
-    pub by_key: BTreeMap<u64, u32>,
-    by_proto: BTreeMap<*const Proto<L>, u32>,
     pub pool: image::Pool,
     declared: BTreeSet<u32>,
-    /// Some activation can park, so every call site needs a continuation.
-    pub suspends: bool,
     callees: Vec<u32>,
     callee_sites: BTreeMap<String, u32>,
+}
+
+/// The flags of a function in the image.
+pub(super) fn flags(t: &ir::Traits) -> u32 {
+    [
+        (t.variadic, abi::VARARG), (t.generator, abi::GENERATOR_BODY), (t.asynchronous, abi::ASYNC_BODY), (t.promise, abi::PROMISE_BODY),
+        (t.method, abi::METHOD_BODY), (t.collects_named, abi::COLLECT_NAMED), (t.defaults_captured, abi::DEFAULTS_UPVALUE),
+        (t.named_defaults_captured, abi::NAMED_DEFAULTS_UPVALUE), (t.traced, abi::TRACED),
+    ].into_iter().fold(0, |flags, (on, bit)| flags | if on { bit } else { 0 })
 }
 
 pub(super) type Refs = BTreeMap<u32, FuncRef>;
@@ -57,7 +53,7 @@ pub(super) fn body_signature() -> Signature {
     Signature::new(vec![Type::I64, Type::I64, Type::I32], vec![Type::I32])
 }
 
-impl<L: Lang> Build<'_, L> {
+impl Build<'_> {
     /// The call site number (one based) of a callee spelling.
     pub(super) fn callee(&mut self, spelling: &str) -> u32 {
         if let Some(&site) = self.callee_sites.get(spelling) { return site; }
@@ -91,36 +87,6 @@ impl<L: Lang> Build<'_, L> {
         refs.insert(id, f);
         Ok(f)
     }
-
-    fn unit(&mut self, proto: Rc<Proto<L>>) -> u32 {
-        if let Some(&n) = self.by_proto.get(&Rc::as_ptr(&proto)) { return n; }
-        let n = self.units.len() as u32;
-        self.by_proto.insert(Rc::as_ptr(&proto), n);
-        self.units.push(Unit { proto, children: vec![] });
-        n
-    }
-
-    pub(super) fn immediate(&mut self, parent: u32, imm: &Imm) -> Result<u32, String> {
-        Ok(match imm {
-            Imm::Raw(n) => *n,
-            Imm::Const(c) => self.pool.add(c),
-            Imm::Child(n) => *self.units[parent as usize].children.get(*n).ok_or("missing child function")?,
-            Imm::Function(key) => self.keyed(*key)?,
-        })
-    }
-
-    fn keyed(&mut self, key: u64) -> Result<u32, String> {
-        if let Some(&n) = self.by_key.get(&key) { return Ok(n); }
-        let proto = self.adapter.function(key)?;
-        let n = self.unit(proto);
-        self.by_key.insert(key, n);
-        Ok(n)
-    }
-
-    pub(super) fn constant(&self, p: &Proto<L>, k: usize) -> Result<Const, String> {
-        let value = p.consts.get(k).ok_or("constant out of range")?;
-        self.adapter.constant(value).ok_or_else(|| format!("constant {k} has no standalone representation"))
-    }
 }
 
 /// Library entries a program cannot name are left out of its image.
@@ -144,69 +110,34 @@ impl Compiler {
     /// Add a whole program. Exports `lumen_program_open` and
     /// `lumen_program_main`, and one wrapper per requested numeric export
     /// with the managed C ABI: context, doubles, pointer to the result.
-    pub fn add_dynamic<L: Lang>(&mut self, program: Program<'_, L>) -> Result<(), String> {
+    pub fn add_program(&mut self, mut program: ir::Module) -> Result<(), String> {
         if !self.standalone() || self.compiled != 0 {
             return Err("a dynamic program needs its own standalone module".into());
         }
-        let Program { adapter, roots, entries, .. } = program;
+        program.prepare()?;
+        if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
         let requested = std::mem::take(&mut self.dynamic_exports);
-        let log = std::env::var_os("LUMEN_VM_JIT_LOG").is_some();
         let mut build = Build {
-            adapter, module: &mut self.module, units: vec![], by_key: BTreeMap::new(), by_proto: BTreeMap::new(),
-            pool: image::Pool::default(), declared: BTreeSet::new(), suspends: adapter.suspends(),
+            ir: &program, module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(),
         };
-        let mut run: Vec<u32> = roots.into_iter().map(|p| build.unit(p)).collect();
         let mut functions = Vec::new();
-        let mut published = Vec::new();
-        for (name, key) in entries {
-            let n = build.keyed(key)?;
-            if name.is_empty() { run.push(n); } else { published.push((name, n)); }
-        }
-        let mut plans = Vec::new();
-        while plans.len() < build.units.len() {
-            let n = plans.len();
-            let proto = build.units[n].proto.clone();
-            if log { eprintln!("[llvm] {} dynamic bytecode\n{}", proto.name, proto.disassemble()); }
-            let children = proto.protos.iter().map(|p| build.unit(p.clone())).collect();
-            build.units[n].children = children;
-            let plan = body::plan(&build, &proto).map_err(|why| format!("cannot compile {}: {why}", proto.name))?;
-            for step in plan.steps.values().flatten() {
-                if let Step::Service { imm: Imm::Function(key), .. } = step {
-                    build.keyed(*key).map_err(|why| format!("cannot compile {}: {why}", proto.name))?;
-                }
-            }
-            plans.push(plan);
-        }
-        let twin::Found { sites, typed, iterators, callees } = twin::define(&mut build, &plans, &run)?;
-        for (n, ((plan, typed), (iterators, callees))) in plans.into_iter().zip(typed).zip(iterators.into_iter().zip(callees)).enumerate() {
-            let proto = build.units[n].proto.clone();
-            let facts = adapter.facts(&proto);
-            let params = facts.parameters.unwrap_or(usize::from(proto.nparams));
-            let registers = usize::from(proto.max_stack).max(params) + facts.temporaries;
-            let distinct: BTreeSet<u32> = iterators.values().copied().collect();
-            let ranges: BTreeMap<u32, u32> = distinct.into_iter().zip((registers as u32..).step_by(3)).collect();
-            let registers = registers + 3 * ranges.len();
-            let distinct: BTreeSet<u32> = callees.values().copied().collect();
-            let receivers: BTreeMap<u32, u32> = distinct.into_iter().zip(registers as u32..).collect();
-            let registers = registers + receivers.len();
-            if facts.required > params || facts.names.len() > params {
-                return Err(format!("{}: {} required and {} named of {params} parameters",
-                    proto.name, facts.required, facts.names.len()));
-            }
-            let f = body::lower(&mut build, &sites, plan, typed, (iterators, ranges), (callees, receivers), n as u32, &proto, registers as u32)
-                .map_err(|why| format!("cannot compile {}: {why}", proto.name))?;
+        let (sites, plans) = twin::define(&mut build)?;
+        for (n, plan) in plans.into_iter().enumerate() {
+            let info = &program.functions[n];
+            let (f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
             let id = BODY + n as u32;
             build.module.define_local(id, &f, &[0, 1], &[], 0, true)?;
             build.module.callback(id, id, &body_signature(), &[0, 1])?;
+            let small = |n: usize, what: &str| u16::try_from(n).map_err(|_| format!("cannot compile {}: too many {what}", info.name));
             functions.push(image::FunctionRecord {
-                name: build.pool.text(&proto.name),
-                flags: facts.flags | if proto.vararg { abi::VARARG } else { 0 },
-                registers: u16::try_from(registers).map_err(|_| "too many registers")?,
-                params: params as u16,
-                required: facts.required as u16,
-                upvalues: u16::from(proto.nupvals),
-                names: facts.names.iter().map(|s| build.pool.text(s)).collect(),
+                name: build.pool.text(&info.name),
+                flags: flags(&info.traits),
+                registers: small(registers, "registers")?,
+                params: small(info.params, "parameters")?,
+                required: small(info.required, "parameters")?,
+                upvalues: small(info.captures, "captures")?,
+                names: info.names.iter().map(|s| build.pool.text(s)).collect(),
             });
         }
 
@@ -216,29 +147,30 @@ impl Compiler {
             hooks: Default::default(), kinds: Default::default(), errors: Default::default(), callees: Default::default(), exports: Default::default(),
         };
         for &text in &callees { img.callees.add(None, &[text]); }
-        for (code, name) in adapter.errors() {
+        let library = &program.library;
+        for (code, name) in &library.errors {
             let name = img.pool.text(name);
-            img.errors.add(None, &[code, name]);
+            img.errors.add(None, &[*code, name]);
         }
-        for (variant, template) in adapter.messages() {
+        for (variant, template) in &library.messages {
             let name = img.pool.text(template);
             img.errors.add(None, &[abi::MESSAGE | variant, name]);
         }
-        for (hook, name) in adapter.hooks() {
+        for (hook, name) in &library.hooks {
             let name = img.pool.text(name);
-            img.hooks.add(Some(hook as u8), &[name]);
+            img.hooks.add(Some(*hook as u8), &[name]);
         }
-        for (kind, name) in adapter.kind_names() {
+        for (kind, name) in &library.kinds {
             let name = img.pool.text(name);
-            img.kinds.add(Some(kind), &[name]);
+            img.kinds.add(Some(*kind), &[name]);
         }
-        for (name, f) in published {
-            let name = img.pool.text(&name);
-            img.globals.add(None, &[name, abi::FUNCTION_GLOBAL | f]);
+        for (name, f) in &program.exports {
+            let name = img.pool.text(name);
+            img.globals.add(None, &[name, abi::FUNCTION_GLOBAL | *f as u32]);
         }
         let named = img.pool.texts.clone();
-        let keep = |name: &str| adapter.reflects() || named.contains(name.as_bytes());
-        let mut globals = adapter.globals();
+        let keep = |name: &str| library.reflects || named.contains(name.as_bytes());
+        let mut globals = library.globals.clone();
         // The loader creates classes in order, so a base goes before what derives from it.
         let bases: BTreeMap<String, String> = globals.iter().filter_map(|(name, g)| match g {
             Global::ErrorClass { base: Some(base) } => Some((name.clone(), base.to_string())),
@@ -249,12 +181,12 @@ impl Compiler {
         });
         for (name, value) in globals {
             if matches!(value, Global::ErrorClass { .. }) || keep(&name) {
-                let value = if adapter.reflects() { value } else { used(&value, &named) };
+                let value = if library.reflects { value } else { used(&value, &named) };
                 image::add_global(&mut img.pool, &mut img.globals, &name, &value);
             }
         }
-        let methods = adapter.methods().into_iter().map(|(k, n, id)| (k, n, id as u32))
-            .chain(adapter.properties().into_iter().map(|(k, n, id)| (k, n, id as u32 | abi::PROPERTY)));
+        let methods = library.methods.iter().map(|(k, n, id)| (*k, n, *id as u32))
+            .chain(library.properties.iter().map(|(k, n, id)| (*k, n, *id as u32 | abi::PROPERTY)));
         for (kind, name, id) in methods {
             if keep(name) {
                 img.pool.natives.insert(id & !abi::PROPERTY);
@@ -268,10 +200,10 @@ impl Compiler {
         }
         let features: Vec<&'static str> = img.pool.natives.iter()
             .filter_map(|&id| abi::Intrinsic::from_id(id).and_then(abi::Intrinsic::runtime_feature)).collect();
-        let bytes = img.encode(adapter.rules().0);
+        let bytes = img.encode(program.rules.0);
         let length = build.module.byte_literal(IMAGE, &bytes)?;
 
-        let count = build.units.len() as u32;
+        let count = program.functions.len() as u32;
         entry(&mut build, "lumen_program_open", |build, b, refs, ctx| {
             let open = build.host(b, refs, Host::Open)?;
             let (ptr, len) = (b.symbol_addr(IMAGE), b.iconst(Type::I32, i64::from(length)));
@@ -287,8 +219,8 @@ impl Compiler {
         })?;
         entry(&mut build, "lumen_program_main", |build, b, refs, ctx| {
             let host = build.host(b, refs, Host::Run)?;
-            for &n in &run {
-                let index = b.iconst(Type::I32, i64::from(n));
+            for &n in &program.init {
+                let index = b.iconst(Type::I32, n as i64);
                 let status = b.call_fn(host, &[ctx, index])[0];
                 check(b, status);
             }
@@ -332,9 +264,9 @@ fn check(b: &mut FunctionBuilder<'_>, status: Value) {
     b.switch_to_block(next);
 }
 
-fn entry<'p, L: Lang>(
-    build: &mut Build<'p, L>, name: &str,
-    emit: impl FnOnce(&mut Build<'p, L>, &mut FunctionBuilder<'_>, &mut Refs, Value) -> Result<(), String>,
+fn entry<'p>(
+    build: &mut Build<'p>, name: &str,
+    emit: impl FnOnce(&mut Build<'p>, &mut FunctionBuilder<'_>, &mut Refs, Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut f = Function::new(name, Signature::new(vec![Type::I64], vec![Type::I32]));
     let mut b = FunctionBuilder::new(&mut f);
@@ -347,7 +279,7 @@ fn entry<'p, L: Lang>(
     build.module.define_aligned(name, &f, &[(0, 1)], 0)
 }
 
-fn wrapper<L: Lang>(build: &mut Build<'_, L>, index: u32, name: &str, arity: usize) -> Result<(), String> {
+fn wrapper(build: &mut Build<'_>, index: u32, name: &str, arity: usize) -> Result<(), String> {
     let mut params = vec![Type::I64];
     params.extend(std::iter::repeat_n(Type::F64, arity));
     params.extend([Type::I64, Type::I64]);

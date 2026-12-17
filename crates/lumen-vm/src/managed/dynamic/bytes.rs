@@ -117,7 +117,7 @@ impl Context {
 }
 
 impl Context {
-    /// The literal spelling `b'...'`, with the quote CPython picks and `\xNN` for unprintable bytes;
+    /// The literal spelling `b'...'`, with the quote the text needs and `\xNN` for unprintable bytes;
     /// `bytearray(b'...')` for changeable bytes.
     pub(super) fn spell_bytes(&self, b: &[u8]) -> alloc::string::String {
         use alloc::string::String;

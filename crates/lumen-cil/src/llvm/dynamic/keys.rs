@@ -1,9 +1,10 @@
 //! Keys that compare by an equality of their own: the roles of user classes that override `Equals` and
 //! `GetHashCode`, and the `IEqualityComparer<T>` a collection or query was given.
-use super::tx::{text, Tx};
+use super::tx::Tx;
 use super::Gen;
 use crate::types::{MethodId, MethodImpl, TypeId, TypeKind};
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{Args, Const, FuncId, Op, Results};
 
 pub(super) const KEY_HASH_HOOK: &str = "$hash";
 pub(super) const KEY_EQ_HOOK: &str = "$keyeq";
@@ -71,7 +72,7 @@ impl<'r> Gen<'r> {
     }
 
     /// The functions `(comparer, a)` and `(comparer, a, b)` that hash and compare through an `IEqualityComparer<t>`.
-    fn comparer_callables(&mut self, t: TypeId) -> Result<(u64, u64), String> {
+    fn comparer_callables(&mut self, t: TypeId) -> Result<(FuncId, FuncId), String> {
         let iface = self.rt.ts.known_type("System.Collections.Generic.IEqualityComparer`1")?;
         let inst = self.rt.ts.instantiate_type(iface, &[t])?;
         let hash_decl = self.rt.ts.method_named(inst, "GetHashCode", 1).ok_or("IEqualityComparer<T>.GetHashCode is missing")?;
@@ -81,18 +82,18 @@ impl<'r> Gen<'r> {
         let (hash_slot, equals_slot) = (self.slot(hash_decl), self.slot(equals_decl));
         let hash = self.synth(&format!("$comparer.hash.{hash_slot}"), 2, |tx| {
             let w = tx.tmp(3);
-            tx.svck(Service::Method, w, 0, 0, text(&hash_slot));
+            tx.emit(Op::Method { dst: w, on: 0, name: Const::text(&hash_slot) });
             tx.copy(w + 2, 1);
-            tx.svc(Service::Call, w, 3, 2, 0);
+            tx.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, 2), results: Results::one(w) });
             tx.give(w);
             Ok(())
         })?;
         let equals = self.synth(&format!("$comparer.equals.{equals_slot}"), 3, |tx| {
             let w = tx.tmp(4);
-            tx.svck(Service::Method, w, 0, 0, text(&equals_slot));
+            tx.emit(Op::Method { dst: w, on: 0, name: Const::text(&equals_slot) });
             tx.copy(w + 2, 1);
             tx.copy(w + 3, 2);
-            tx.svc(Service::Call, w, 4, 2, 0);
+            tx.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, 3), results: Results::one(w) });
             tx.give(w);
             Ok(())
         })?;
@@ -106,15 +107,15 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (hash, equals) = self.g.comparer_callables(t)?;
         self.g.keyed = true;
         let (end, p, q, h, e) = (self.label(), self.tmp(2), self.tmp(2), self.tmp(1), self.tmp(1));
-        self.load(dst, lumen_vm::bytecode::jit::llvm::dynamic::Const::Nil);
+        self.constant(dst, Const::Nil);
         self.branch_nil(comparer, true, end);
         self.string_comparer_keying(dst, comparer, end)?;
         self.closure(p, hash);
         self.copy(p + 1, comparer);
-        self.intr(h, I::Bind, p, 2);
+        self.library(h, I::Bind, [p, p + 1]);
         self.closure(q, equals);
         self.copy(q + 1, comparer);
-        self.intr(e, I::Bind, q, 2);
+        self.library(e, I::Bind, [q, q + 1]);
         self.list_of(dst, &[h, e]);
         self.bind(end);
         Ok(())
@@ -127,7 +128,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(args, table);
         self.element(args + 1, keying, 0);
         self.element(args + 2, keying, 1);
-        self.intr(r, I::TableKeying, args, 3);
+        self.library(r, I::TableKeying, [args, args + 1, args + 2]);
         self.bind(skip);
     }
 

@@ -1,26 +1,16 @@
 //! Lowering of the IL of one method.
-use super::emit::Label;
-use super::tx::{text, Rep, Tx, INVALID_CAST, K};
+use super::tx::{Rep, Tx, INVALID_CAST, K};
 use super::Gen;
 use crate::generics::GenericArgs;
-use crate::metadata::{IlBody, SigType};
+use crate::metadata::{IlBody};
 use crate::types::{MethodId, MethodImpl, TypeKind};
 use cildec::{HandlerKind, OpCode, Operand};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Imm, Step};
-use lumen_vm::bytecode::Proto;
-use lumen_vm::bytecode::jit::llvm::dynamic::Step as S;
-use std::collections::{BTreeSet, HashMap};
+use lumen_vm::aot_abi::dynamic::Intrinsic;
+use lumen_vm::ir::{Args, Arith, Builder, Compare, Const, Function, Label, Narrow, Op};
+use std::collections::{HashMap};
 use std::rc::Rc;
-use crate::runtime::Runtime;
 
-const EQ: u32 = 0;
-const NE: u32 = 1;
-const LT: u32 = 2;
-const LE: u32 = 3;
-const GT: u32 = 4;
-const GE: u32 = 5;
 
 struct Clause {
     kind: HandlerKind,
@@ -66,7 +56,7 @@ struct Flow {
     regions: Vec<Region>,
     labels: HashMap<(u32, usize), Label>,
     depth: HashMap<u32, Vec<K>>,
-    tails: Vec<(Label, usize, Vec<Step>)>,
+    tails: Vec<(Label, usize, Vec<Op>)>,
     next_cont: i32,
     variant: u32,
     copies: Vec<FilterCopy>,
@@ -90,7 +80,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (asm, rid) = (sd.asm, sd.rid);
         let assembly = g.rt.ts.universe.get(asm).clone();
         let body = Rc::new(IlBody::decode(&assembly, rid)?.ok_or_else(|| format!("{name} has no IL body"))?);
-        let mut t = Tx::synthetic(g, &name);
+        let mut t = Tx::synthetic(g, &name, 0);
         t.mid = Some(m);
         t.asm = asm;
         t.gargs = gargs;
@@ -110,6 +100,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             t.loc_rep.push(r);
         }
         t.nargs = t.arg_rep.len();
+        t.code = Builder::new(name, t.nargs);
         Ok((t, body, locals))
     }
 
@@ -120,7 +111,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         v.get(i).copied().ok_or_else(|| "variable out of range".to_string())
     }
 
-    pub fn lower_method(mut self, body: Rc<IlBody>) -> Result<(Proto<Runtime>, Vec<Vec<Step>>), String> {
+    pub fn lower_method(mut self, body: Rc<IlBody>) -> Result<Function, String> {
         let nloc = self.loc_rep.len();
         self.s0 = self.nargs + nloc;
         let mut regions: Vec<Region> = Vec::new();
@@ -151,14 +142,13 @@ impl<'g, 'r> Tx<'g, 'r> {
         }
         self.t0 = next_reg;
         self.tp = self.t0;
-        self.max_reg = self.t0 + 8;
         if !regions.is_empty() && self.s0 > 250 {
             return Err(format!("{}: frame too large for handlers", self.name));
         }
         for r in &mut regions {
-            r.pad = self.code.label();
-            r.disp = self.code.label();
-            r.tests = (0..=r.clauses.len()).map(|_| self.code.label()).collect();
+            r.pad = self.label();
+            r.disp = self.label();
+            r.tests = (0..=r.clauses.len()).map(|_| self.label()).collect();
         }
         // Outermost region first at a shared start offset.
         regions.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
@@ -180,7 +170,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let rep = self.arg_rep[i];
                 self.memory_cell(i, rep);
             } else if self.cells.contains(&i) {
-                self.svc(Service::NewCell, i, i, 0, 0);
+                self.emit(Op::NewCell { dst: i, src: i });
             }
         }
         for i in 0..nloc {
@@ -190,10 +180,9 @@ impl<'g, 'r> Tx<'g, 'r> {
             if self.memory_vars.contains(&r) {
                 self.memory_cell(r, rep);
             } else if self.cells.contains(&r) {
-                self.svc(Service::NewCell, r, r, 0, 0);
+                self.emit(Op::NewCell { dst: r, src: r });
             }
         }
-        self.cut();
 
         let mut flow = Flow { regions, labels: HashMap::new(), depth: HashMap::new(), tails: vec![], next_cont: 0, variant: 0, copies: vec![] };
         for r in &flow.regions {
@@ -212,7 +201,6 @@ impl<'g, 'r> Tx<'g, 'r> {
         for (idx, ins) in body.insns.iter().enumerate() {
             let off = ins.first_offset;
             self.reset_tmp();
-            self.cut();
             let pad_here = flow.regions.iter().position(|r| r.first_offset() == off);
             if let Some(ri) = pad_here { self.dispatch_stub(&mut flow, ri, off)?; self.reset_tmp(); }
             if let Some(s) = flow.depth.get(&off) { self.stack = s.clone(); } else if dead { self.stack.clear(); }
@@ -221,22 +209,19 @@ impl<'g, 'r> Tx<'g, 'r> {
             let starts: Vec<usize> = (0..flow.regions.len()).filter(|&i| flow.regions[i].start == off).collect();
             for (k, &ri) in starts.iter().enumerate() {
                 let (reg, pad) = (self.s0, flow.regions[ri].pad);
-                self.cut();
-                self.code.push_handler(reg, pad);
-                for c in flow.regions[ri].caches.clone() { self.load(c, Const::Nil); }
+                self.enter(pad, reg);
+                for c in flow.regions[ri].caches.clone() { self.constant(c, Const::Nil); }
                 let l = self.il_label(&mut flow, off, k + 1);
                 self.bind(l);
             }
             dead = self.insn(&mut flow, &body, idx)?;
-            self.cut();
         }
         self.filter_copies(&mut flow, &body)?;
         let tails = std::mem::take(&mut flow.tails);
-        for (l, pops, steps) in tails {
+        for (l, pops, ops) in tails {
             self.bind(l);
-            for _ in 0..pops { self.code.pop_handler(); }
-            self.out = steps;
-            self.cut();
+            for _ in 0..pops { self.leave(); }
+            self.extend(ops);
         }
         for ri in 0..flow.regions.len() {
             let (disp, exc, sel) = (flow.regions[ri].disp, flow.regions[ri].exc, flow.regions[ri].sel);
@@ -246,14 +231,12 @@ impl<'g, 'r> Tx<'g, 'r> {
             for (id, l) in conts {
                 let (k, c) = (self.tmp(1), self.tmp(1));
                 self.int32(k, id);
-                self.compare(c, sel, k, EQ);
+                self.compare(c, Compare::Eq, sel, k);
                 self.branch(c, true, l);
             }
-            self.svc(Service::Throw, exc, 0, 0, abi::THROW_KEEPS_FRAMES);
-            self.cut();
+            self.emit(Op::Throw { value: exc, keeps_frames: true });
         }
-        let (name, nargs, regs, mid) = (self.name.clone(), self.nargs, self.max_reg, self.mid.unwrap_or(MethodId(0)));
-        self.code.finish(&name, nargs, regs, mid)
+        self.code.finish()
     }
 
     /// Whether a pointer is made of the address of the variable, which then holds its value in memory.
@@ -278,7 +261,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(value, r);
         self.int32(bytes, super::pointers::code_size(code));
         self.mem_new(memory, bytes, Some(code));
-        self.svc(Service::SetCell, memory, value, 0, 0);
+        self.emit(Op::SetCell { cell: memory, src: value });
         self.copy(r, memory);
     }
 
@@ -298,7 +281,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn il_label(&mut self, flow: &mut Flow, off: u32, k: usize) -> Label {
         let key = (off, k + flow.variant as usize * 4096);
         if let Some(&l) = flow.labels.get(&key) { return l; }
-        let l = self.code.label();
+        let l = self.label();
         flow.labels.insert(key, l);
         l
     }
@@ -333,7 +316,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                         } else {
                             let (c, r) = (self.tmp(1), self.tmp(1));
                             self.class_of(c, t);
-                            self.svc(Service::InstanceOf, r, exc, c, 0);
+                            self.emit(Op::InstanceOf { dst: r, src: exc, class: c });
                             self.branch(r, true, done);
                         }
                     }
@@ -345,17 +328,15 @@ impl<'g, 'r> Tx<'g, 'r> {
                         self.branch_nil(cache, false, ready);
                         self.copy(flow.regions[oi].exc, exc);
                         self.copy(s0, exc);
-                        self.cut();
-                        for _ in 0..=k { self.code.pop_handler(); }
+                        for _ in 0..=k { self.leave(); }
                         flow.variant = variant;
                         let f = self.il_label(flow, filter_offset, 0);
                         flow.variant = 0;
                         self.jump(f);
                         self.bind(back);
-                        self.cut();
                         for &j in chain[..=k].iter().rev() {
                             let pad = flow.regions[j].pad;
-                            self.code.push_handler(s0, pad);
+                            self.enter(pad, s0);
                         }
                         self.bind(ready);
                         self.branch(cache, true, done);
@@ -378,12 +359,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let off = ins.first_offset;
                 if off < start || off >= end { continue; }
                 self.reset_tmp();
-                self.cut();
                 if let Some(s) = flow.depth.get(&off) { self.stack = s.clone(); } else if dead { self.stack.clear(); }
                 let l0 = self.il_label(flow, off, 0);
                 self.bind(l0);
                 dead = self.insn(flow, body, idx)?;
-                self.cut();
             }
         }
         flow.variant = 0;
@@ -405,7 +384,6 @@ impl<'g, 'r> Tx<'g, 'r> {
             let body = self.il_label(flow, h_off, 0);
             self.first_pass(flow, ri)?;
             self.jump(body);
-            self.cut();
             return Ok(());
         }
         let n = flow.regions[ri].clauses.len();
@@ -423,7 +401,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     if &*self.g.rt.ts.ty(t).name != "System.Object" {
                         let (c, r) = (self.tmp(1), self.tmp(1));
                         self.class_of(c, t);
-                        self.svc(Service::InstanceOf, r, exc, c, 0);
+                        self.emit(Op::InstanceOf { dst: r, src: exc, class: c });
                         self.branch(r, false, next);
                     }
                     self.copy(s0, exc);
@@ -434,7 +412,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.copy(s0, exc);
                     self.branch_nil(cache, true, run);
                     self.copy(flag, cache);
-                    self.load(cache, Const::Nil);
+                    self.constant(cache, Const::Nil);
                     self.branch(flag, true, body);
                     self.jump(next);
                     self.bind(run);
@@ -443,12 +421,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 }
                 _ => return self.err(off, "unexpected handler kind"),
             }
-            self.cut();
         }
         let last = flow.regions[ri].tests[n];
         self.bind(last);
-        self.svc(Service::Throw, exc, 0, 0, abi::THROW_KEEPS_FRAMES);
-        self.cut();
+        self.emit(Op::Throw { value: exc, keeps_frames: true });
         Ok(())
     }
 
@@ -457,9 +433,9 @@ impl<'g, 'r> Tx<'g, 'r> {
         let r = self.reg_of_var(local, i);
         let d = self.push(rep.kind());
         if self.cells.contains(&r) {
-            self.svc(Service::GetCell, d, r, 0, 0);
+            self.emit(Op::GetCell { dst: d, cell: r, unset: false });
         } else if rep.is_struct() {
-            self.svc(Service::CopyValue, d, r, 0, 0);
+            self.emit(Op::CopyValue { dst: d, src: r });
         } else {
             self.copy(d, r);
         }
@@ -477,7 +453,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         }
         self.narrow(s, rep);
         if self.cells.contains(&r) {
-            self.svc(Service::SetCell, r, s, 0, 0);
+            self.emit(Op::SetCell { cell: r, src: s });
         } else {
             self.copy(r, s);
         }
@@ -494,7 +470,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// `div` and `rem`: the one signed overflow, the minimum value over -1, throws.
-    fn signed_division(&mut self, op: u32, off: u32) -> Result<(), String> {
+    fn signed_division(&mut self, op: Arith, off: u32) -> Result<(), String> {
         let depth = self.stack.len();
         if depth < 2 { return self.err(off, "evaluation stack underflow"); }
         let (ka, kb) = (self.stack[depth - 2], self.stack[depth - 1]);
@@ -502,11 +478,11 @@ impl<'g, 'r> Tx<'g, 'r> {
         if matches!(join(ka, kb), K::I4 | K::I8) {
             let wide = join(ka, kb) == K::I8;
             let (m, c, k, ok) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label());
-            if wide { self.load(k, Const::Int(-1)); } else { self.int32(k, -1); }
-            self.compare(c, b, k, EQ);
+            if wide { self.constant(k, Const::Int(-1)); } else { self.int32(k, -1); }
+            self.compare(c, Compare::Eq, b, k);
             self.branch(c, false, ok);
-            if wide { self.load(m, Const::Int(i64::MIN)); } else { self.int32(m, i32::MIN); }
-            self.compare(c, a, m, EQ);
+            if wide { self.constant(m, Const::Int(i64::MIN)); } else { self.int32(m, i32::MIN); }
+            self.compare(c, Compare::Eq, a, m);
             self.branch(c, false, ok);
             self.fail(abi::OVERFLOW);
             self.bind(ok);
@@ -514,29 +490,29 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.bin(op, off)
     }
 
-    fn bin(&mut self, op: u32, off: u32) -> Result<(), String> {
+    fn bin(&mut self, op: Arith, off: u32) -> Result<(), String> {
         let (b, kb) = self.pop()?;
         let (a, ka) = self.pop()?;
         let d = self.push(join(ka, kb));
         let _ = off;
-        self.arith(d, a, b, op);
+        self.binary(d, op, a, b);
         Ok(())
     }
 
-    fn shift(&mut self, op: u32) -> Result<(), String> {
+    fn shift(&mut self, op: Arith) -> Result<(), String> {
         let (b, _) = self.pop()?;
         let (a, ka) = self.pop()?;
         let d = self.push(ka);
-        self.arith(d, a, b, op);
+        self.binary(d, op, a, b);
         Ok(())
     }
 
     fn zext(&mut self, dst: usize, src: usize) {
-        self.convert(dst, src, abi::INT, 0);
-        self.arith_k(dst, dst, Const::Int(0xffff_ffff), abi::ARITH_AND);
+        self.convert(dst, src, abi::INT, Narrow::Wrap);
+        self.binary(dst, Arith::And, dst, Const::Int(0xffff_ffff));
     }
 
-    fn unsigned_div(&mut self, op: u32, intr: Intrinsic) -> Result<(), String> {
+    fn unsigned_div(&mut self, op: Arith, intr: Intrinsic) -> Result<(), String> {
         let (b, kb) = self.pop()?;
         let (a, ka) = self.pop()?;
         let d = self.push(join(ka, kb));
@@ -544,52 +520,52 @@ impl<'g, 'r> Tx<'g, 'r> {
             let (x, y) = (self.tmp(1), self.tmp(1));
             self.zext(x, a);
             self.zext(y, b);
-            self.arith(x, x, y, op);
-            self.convert(d, x, abi::INT32, 0);
+            self.binary(x, op, x, y);
+            self.convert(d, x, abi::INT32, Narrow::Wrap);
         } else {
             let (p, zero, c, ok) = (self.tmp(2), self.tmp(1), self.tmp(1), self.label());
-            self.load(zero, Const::Int(0));
-            self.compare(c, b, zero, EQ);
+            self.constant(zero, Const::Int(0));
+            self.compare(c, Compare::Eq, b, zero);
             self.branch(c, false, ok);
             self.fail(abi::ZERO_DIVISION);
             self.bind(ok);
             self.copy(p, a);
             self.copy(p + 1, b);
-            self.intr(d, intr, p, 2);
+            self.library(d, intr, [p, p + 1]);
         }
         Ok(())
     }
 
     /// A register whose truth is the comparison, and the truth that means it held.
-    fn cond(&mut self, op: u32, unsigned: bool) -> Result<(usize, bool), String> {
+    fn cond(&mut self, op: Compare, unsigned: bool) -> Result<(usize, bool), String> {
         let (b, kb) = self.pop()?;
         let (a, ka) = self.pop()?;
         let r = self.tmp(1);
         let float = matches!(ka, K::R4 | K::R8) || matches!(kb, K::R4 | K::R8);
         if !unsigned {
-            self.compare(r, a, b, op);
+            self.compare(r, op, a, b);
             return Ok((r, true));
         }
         if float {
-            let inv = match op { LT => GE, LE => GT, GT => LE, GE => LT, EQ => NE, _ => EQ };
-            self.compare(r, a, b, inv);
+            let inv = match op { Compare::Lt => Compare::Ge, Compare::Le => Compare::Gt, Compare::Gt => Compare::Le, Compare::Ge => Compare::Lt, Compare::Eq => Compare::Ne, _ => Compare::Eq };
+            self.compare(r, inv, a, b);
             return Ok((r, false));
         }
         if join(ka, kb) == K::I4 {
             let (x, y) = (self.tmp(1), self.tmp(1));
             self.zext(x, a);
             self.zext(y, b);
-            self.compare(r, x, y, op);
+            self.compare(r, op, x, y);
         } else if ka == K::O || kb == K::O {
-            self.compare(r, a, b, if op == GT { NE } else { op });
+            self.compare(r, if op == Compare::Gt { Compare::Ne } else { op }, a, b);
         } else {
             let p = self.tmp(2);
             self.copy(p, a);
             self.copy(p + 1, b);
             let c = self.tmp(2);
-            self.intr(c, Intrinsic::UnsignedCompare, p, 2);
+            self.library(c, Intrinsic::UnsignedCompare, [p, p + 1]);
             self.int32(c + 1, 0);
-            self.compare(r, c, c + 1, op);
+            self.compare(r, op, c, c + 1);
         }
         Ok((r, true))
     }
@@ -622,24 +598,24 @@ impl<'g, 'r> Tx<'g, 'r> {
             OpCode::ConvI1 | OpCode::ConvI2 | OpCode::ConvU1 | OpCode::ConvU2 | OpCode::ConvI4 | OpCode::ConvU4 => {
                 self.copy(d, s);
                 let saturate = op == OpCode::ConvI4 && matches!(k, K::R4 | K::R8);
-                self.convert(d, d, abi::INT32, u32::from(saturate));
+                self.convert(d, d, abi::INT32, if saturate { Narrow::Saturate } else { Narrow::Wrap });
                 self.narrow(d, rep);
             }
             OpCode::ConvU8 | OpCode::ConvU if k == K::I4 => self.zext(d, s),
-            OpCode::ConvU8 | OpCode::ConvU if matches!(k, K::R4 | K::R8) => self.convert(d, s, abi::INT, 3),
-            OpCode::ConvI8 | OpCode::ConvI | OpCode::ConvU8 | OpCode::ConvU => self.convert(d, s, abi::INT, 0),
-            OpCode::ConvR4 => self.convert(d, s, abi::FLOAT32, 0),
-            OpCode::ConvR8 => self.convert(d, s, abi::NUM, 0),
+            OpCode::ConvU8 | OpCode::ConvU if matches!(k, K::R4 | K::R8) => self.convert(d, s, abi::INT, Narrow::Unsigned),
+            OpCode::ConvI8 | OpCode::ConvI | OpCode::ConvU8 | OpCode::ConvU => self.convert(d, s, abi::INT, Narrow::Wrap),
+            OpCode::ConvR4 => self.convert(d, s, abi::FLOAT32, Narrow::Wrap),
+            OpCode::ConvR8 => self.convert(d, s, abi::NUM, Narrow::Wrap),
             _ => {
                 if k == K::I4 {
                     self.zext(d, s);
-                    self.convert(d, d, abi::NUM, 0);
+                    self.convert(d, d, abi::NUM, Narrow::Wrap);
                 } else if matches!(k, K::R4 | K::R8) {
-                    self.convert(d, s, abi::NUM, 0);
+                    self.convert(d, s, abi::NUM, Narrow::Wrap);
                 } else {
                     let p = self.tmp(1);
                     self.copy(p, s);
-                    self.intr(d, Intrinsic::UnsignedToFloat, p, 1);
+                    self.library(d, Intrinsic::UnsignedToFloat, [p]);
                 }
             }
         }
@@ -650,19 +626,19 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// (a boxed enum). Any other box is an invalid cast.
     fn unbox_primitive(&mut self, dst: usize, src: usize, tag: u32) {
         let (t, k, c, ok, wrapped, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.label());
-        self.intr(t, Intrinsic::TagOf, src, 1);
+        self.library(t, Intrinsic::TagOf, [src]);
         self.int32(k, tag as i32);
-        self.compare(c, t, k, EQ);
+        self.compare(c, Compare::Eq, t, k);
         self.branch(c, true, ok);
         self.int32(k, abi::REF as i32);
-        self.compare(c, t, k, GT);
+        self.compare(c, Compare::Gt, t, k);
         self.branch(c, true, wrapped);
         self.fail(INVALID_CAST);
         self.bind(wrapped);
         let p = self.tmp(2);
         self.copy(p, src);
-        self.load(p + 1, text("v"));
-        self.intr(dst, Intrinsic::RawGet, p, 2);
+        self.constant(p + 1, Const::text("v"));
+        self.library(dst, Intrinsic::RawGet, [p, p + 1]);
         self.branch_nil(dst, false, end);
         self.fail(INVALID_CAST);
         self.bind(ok);
@@ -681,17 +657,17 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// Overflows unless `lo <= R(v) <= hi`.
     fn range_check(&mut self, v: usize, lo: i64, hi: Option<i64>) {
         let (k, c) = (self.tmp(1), self.tmp(1));
-        self.load(k, Const::Int(lo));
-        self.compare(c, v, k, GE);
+        self.constant(k, Const::Int(lo));
+        self.compare(c, Compare::Ge, v, k);
         self.overflow_unless(c);
         if let Some(hi) = hi {
-            self.load(k, Const::Int(hi));
-            self.compare(c, v, k, LE);
+            self.constant(k, Const::Int(hi));
+            self.compare(c, Compare::Le, v, k);
             self.overflow_unless(c);
         }
     }
 
-    fn checked(&mut self, op: u32, unsigned: bool, off: u32) -> Result<(), String> {
+    fn checked(&mut self, op: Arith, unsigned: bool, off: u32) -> Result<(), String> {
         let (b, kb) = self.pop()?;
         let (a, ka) = self.pop()?;
         let k = join(ka, kb);
@@ -699,66 +675,66 @@ impl<'g, 'r> Tx<'g, 'r> {
         let d = self.push(k);
         if k == K::I4 {
             let (x, y) = (self.tmp(1), self.tmp(1));
-            if unsigned { self.zext(x, a); self.zext(y, b); } else { self.convert(x, a, abi::INT, 0); self.convert(y, b, abi::INT, 0); }
-            self.arith(x, x, y, op);
+            if unsigned { self.zext(x, a); self.zext(y, b); } else { self.convert(x, a, abi::INT, Narrow::Wrap); self.convert(y, b, abi::INT, Narrow::Wrap); }
+            self.binary(x, op, x, y);
             if unsigned {
                 self.range_check(x, 0, Some(0xffff_ffff));
-                self.convert(d, x, abi::INT32, 0);
+                self.convert(d, x, abi::INT32, Narrow::Wrap);
             } else {
-                self.convert(d, x, abi::INT32, 2);
+                self.convert(d, x, abi::INT32, Narrow::Check);
             }
             return Ok(());
         }
         let (x, y, r, z, t, c) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
-        self.convert(x, a, abi::INT, 0);
-        self.convert(y, b, abi::INT, 0);
-        self.arith(r, x, y, op);
-        self.load(z, Const::Int(0));
+        self.convert(x, a, abi::INT, Narrow::Wrap);
+        self.convert(y, b, abi::INT, Narrow::Wrap);
+        self.binary(r, op, x, y);
+        self.constant(z, Const::Int(0));
         match (op, unsigned) {
-            (0, false) | (1, false) => {
+            (Arith::Add | Arith::Sub, false) => {
                 let (u, v) = (self.tmp(1), self.tmp(1));
-                if op == 0 {
-                    self.arith(u, x, r, abi::ARITH_XOR);
-                    self.arith(v, y, r, abi::ARITH_XOR);
+                if op == Arith::Add {
+                    self.binary(u, Arith::Xor, x, r);
+                    self.binary(v, Arith::Xor, y, r);
                 } else {
-                    self.arith(u, x, y, abi::ARITH_XOR);
-                    self.arith(v, x, r, abi::ARITH_XOR);
+                    self.binary(u, Arith::Xor, x, y);
+                    self.binary(v, Arith::Xor, x, r);
                 }
-                self.arith(t, u, v, abi::ARITH_AND);
-                self.compare(c, t, z, GE);
+                self.binary(t, Arith::And, u, v);
+                self.compare(c, Compare::Ge, t, z);
                 self.overflow_unless(c);
             }
-            (2, false) => {
+            (_, false) => {
                 let (skip, other) = (self.label(), self.label());
-                self.compare(c, x, z, EQ);
+                self.compare(c, Compare::Eq, x, z);
                 self.branch(c, true, skip);
-                self.arith(t, r, x, 3);
-                self.compare(c, t, y, EQ);
+                self.binary(t, Arith::Div, r, x);
+                self.compare(c, Compare::Eq, t, y);
                 self.overflow_unless(c);
-                self.load(t, Const::Int(-1));
-                self.compare(c, x, t, EQ);
+                self.constant(t, Const::Int(-1));
+                self.compare(c, Compare::Eq, x, t);
                 self.branch(c, false, other);
-                self.load(t, Const::Int(i64::MIN));
-                self.compare(c, y, t, NE);
+                self.constant(t, Const::Int(i64::MIN));
+                self.compare(c, Compare::Ne, y, t);
                 self.overflow_unless(c);
                 self.bind(other);
                 self.bind(skip);
             }
-            (0, true) | (1, true) => {
+            (Arith::Add | Arith::Sub, true) => {
                 let p = self.tmp(2);
-                if op == 0 { self.copy(p, r); self.copy(p + 1, x); } else { self.copy(p, x); self.copy(p + 1, y); }
-                self.intr(t, Intrinsic::UnsignedCompare, p, 2);
-                self.compare(c, t, z, GE);
+                if op == Arith::Add { self.copy(p, r); self.copy(p + 1, x); } else { self.copy(p, x); self.copy(p + 1, y); }
+                self.library(t, Intrinsic::UnsignedCompare, [p, p + 1]);
+                self.compare(c, Compare::Ge, t, z);
                 self.overflow_unless(c);
             }
             _ => {
                 let (skip, p) = (self.label(), self.tmp(2));
-                self.compare(c, x, z, EQ);
+                self.compare(c, Compare::Eq, x, z);
                 self.branch(c, true, skip);
                 self.copy(p, r);
                 self.copy(p + 1, x);
-                self.intr(t, Intrinsic::UnsignedDivide, p, 2);
-                self.compare(c, t, y, EQ);
+                self.library(t, Intrinsic::UnsignedDivide, [p, p + 1]);
+                self.compare(c, Compare::Eq, t, y);
                 self.overflow_unless(c);
                 self.bind(skip);
             }
@@ -790,14 +766,14 @@ impl<'g, 'r> Tx<'g, 'r> {
         let d = self.push(kind);
         let v = self.tmp(1);
         if matches!(k, K::R4 | K::R8) {
-            self.convert(v, s, abi::INT, 2);
+            self.convert(v, s, abi::INT, Narrow::Check);
         } else if un && k == K::I4 {
             self.zext(v, s);
         } else {
-            self.convert(v, s, abi::INT, 0);
+            self.convert(v, s, abi::INT, Narrow::Wrap);
         }
         if !matches!(op, ConvOvfU8Un | ConvOvfUUn) && !(lo == i64::MIN && hi.is_none()) { self.range_check(v, lo, hi); }
-        if narrow { self.convert(d, v, abi::INT32, 0); } else { self.copy(d, v); }
+        if narrow { self.convert(d, v, abi::INT32, Narrow::Wrap); } else { self.copy(d, v); }
         Ok(())
     }
 
@@ -841,11 +817,11 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.int32(i, 0);
         let (top, end) = (self.label(), self.label());
         self.bind(top);
-        self.compare(c, i, len, LT);
+        self.compare(c, Compare::Lt, i, len);
         self.branch(c, false, end);
         self.new_struct(e, t)?;
-        self.svc(Service::SetIndex, e, arr, i, 0);
-        self.arith_k(i, i, Const::Int32(1), 0);
+        self.emit(Op::SetIndex { on: arr, key: i, src: e });
+        self.binary(i, Arith::Add, i, Const::Int32(1));
         self.jump(top);
         self.bind(end);
         Ok(())
@@ -886,7 +862,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             StargS | Starg => self.var_store(false, var(&operand))?,
             LdargaS | Ldarga => self.var_addr(false, var(&operand))?,
             LdlocaS | Ldloca => self.var_addr(true, var(&operand))?,
-            Ldnull => { let d = self.push(K::O); self.load(d, Const::Nil); }
+            Ldnull => { let d = self.push(K::O); self.constant(d, Const::Nil); }
             LdcI4M1 | LdcI40 | LdcI41 | LdcI42 | LdcI43 | LdcI44 | LdcI45 | LdcI46 | LdcI47 | LdcI48 | LdcI4S | LdcI4 => {
                 let n = match (&operand, op) {
                     (Operand::I32(n), _) => *n,
@@ -908,23 +884,23 @@ impl<'g, 'r> Tx<'g, 'r> {
             LdcI8 => {
                 let Operand::I64(n) = operand else { return self.err(off, "bad ldc.i8") };
                 let d = self.push(K::I8);
-                self.load(d, Const::Int(n));
+                self.constant(d, Const::Int(n));
             }
             LdcR4 => {
                 let Operand::R32(n) = operand else { return self.err(off, "bad ldc.r4") };
                 let d = self.push(K::R4);
-                self.load(d, Const::Float32(n));
+                self.constant(d, Const::Float32(n));
             }
             LdcR8 => {
                 let Operand::R64(n) = operand else { return self.err(off, "bad ldc.r8") };
                 let d = self.push(K::R8);
-                self.load(d, Const::Num(n));
+                self.constant(d, Const::Num(n));
             }
             Ldstr => {
                 let Operand::String(tok) = operand else { return self.err(off, "bad ldstr") };
                 let s = self.g.rt.ts.universe.get(asm).user_string(tok);
                 let d = self.push(K::O);
-                self.load(d, text(&s));
+                self.constant(d, Const::text(&s));
                 self.lits.insert(d, Rc::from(s.as_str()));
             }
             Dup => {
@@ -941,30 +917,30 @@ impl<'g, 'r> Tx<'g, 'r> {
                 };
                 // The variable takes a struct of its own.
                 let value = match stored { Some(i) => self.rep_of_var(true, i)?.is_struct(), None => false };
-                if value { self.svc(Service::CopyValue, a + 1, s, 0, 0); } else { self.copy(a + 1, s); }
+                if value { self.emit(Op::CopyValue { dst: a + 1, src: s }); } else { self.copy(a + 1, s); }
             }
             Pop => { self.pop()?; }
-            Add => self.bin(0, off)?,
-            Sub => self.bin(1, off)?,
-            Mul => self.bin(2, off)?,
-            Div => self.signed_division(3, off)?,
-            Rem => self.signed_division(5, off)?,
-            And => self.bin(abi::ARITH_AND, off)?,
-            Or => self.bin(abi::ARITH_OR, off)?,
-            Xor => self.bin(abi::ARITH_XOR, off)?,
-            Shl => self.shift(abi::ARITH_SHL)?,
-            Shr => self.shift(abi::ARITH_SHR)?,
-            ShrUn => self.shift(abi::ARITH_USHR)?,
-            DivUn => self.unsigned_div(3, Intrinsic::UnsignedDivide)?,
-            RemUn => self.unsigned_div(5, Intrinsic::UnsignedRemainder)?,
-            AddOvf => self.checked(0, false, off)?,
-            SubOvf => self.checked(1, false, off)?,
-            MulOvf => self.checked(2, false, off)?,
-            AddOvfUn => self.checked(0, true, off)?,
-            SubOvfUn => self.checked(1, true, off)?,
-            MulOvfUn => self.checked(2, true, off)?,
-            Neg => { let (s, k) = self.pop()?; let d = self.push(k); self.svc(Service::Neg, d, s, 0, 0); }
-            Not => { let (s, k) = self.pop()?; let d = self.push(k); self.svc(Service::Invert, d, s, 0, 0); }
+            Add => self.bin(Arith::Add, off)?,
+            Sub => self.bin(Arith::Sub, off)?,
+            Mul => self.bin(Arith::Mul, off)?,
+            Div => self.signed_division(Arith::Div, off)?,
+            Rem => self.signed_division(Arith::Mod, off)?,
+            And => self.bin(Arith::And, off)?,
+            Or => self.bin(Arith::Or, off)?,
+            Xor => self.bin(Arith::Xor, off)?,
+            Shl => self.shift(Arith::Shl)?,
+            Shr => self.shift(Arith::Shr)?,
+            ShrUn => self.shift(Arith::UShr)?,
+            DivUn => self.unsigned_div(Arith::Div, Intrinsic::UnsignedDivide)?,
+            RemUn => self.unsigned_div(Arith::Mod, Intrinsic::UnsignedRemainder)?,
+            AddOvf => self.checked(Arith::Add, false, off)?,
+            SubOvf => self.checked(Arith::Sub, false, off)?,
+            MulOvf => self.checked(Arith::Mul, false, off)?,
+            AddOvfUn => self.checked(Arith::Add, true, off)?,
+            SubOvfUn => self.checked(Arith::Sub, true, off)?,
+            MulOvfUn => self.checked(Arith::Mul, true, off)?,
+            Neg => { let (s, k) = self.pop()?; let d = self.push(k); self.emit(Op::Negate { dst: d, src: s }); }
+            Not => { let (s, k) = self.pop()?; let d = self.push(k); self.emit(Op::Invert { dst: d, src: s }); }
             ConvI1 | ConvI2 | ConvI4 | ConvI8 | ConvR4 | ConvR8 | ConvU4 | ConvU8 | ConvU2 | ConvU1 | ConvI | ConvU | ConvRUn => {
                 self.convert_op(op)?;
             }
@@ -972,7 +948,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (s, _) = self.pop()?;
                 let (k, tag) = if op == ConvOvfI4 { (K::I4, abi::INT32) } else { (K::I8, abi::INT) };
                 let d = self.push(k);
-                self.convert(d, s, tag, 2);
+                self.convert(d, s, tag, Narrow::Check);
             }
             ConvOvfI1 | ConvOvfI2 | ConvOvfU1 | ConvOvfU2 | ConvOvfU4 | ConvOvfU8 | ConvOvfU | ConvOvfI1Un | ConvOvfI2Un
             | ConvOvfI4Un | ConvOvfI8Un | ConvOvfU1Un | ConvOvfU2Un | ConvOvfU4Un | ConvOvfU8Un | ConvOvfIUn | ConvOvfUUn => {
@@ -993,25 +969,25 @@ impl<'g, 'r> Tx<'g, 'r> {
                         self.g.typeofs.insert(t);
                         if self.g.rt.ts.ty(t).kind == crate::types::TypeKind::Enum { self.g.boxes.insert(t); }
                         let name = super::tx::display_type(&self.g.rt.ts.ty(t).name);
-                        self.load(d, text(&name));
+                        self.constant(d, Const::text(&name));
                     }
                     crate::types::TokenHandle::Field(f) => {
-                        self.load(d, Const::Nil);
+                        self.constant(d, Const::Nil);
                         self.field_handles.insert(d, f);
                     }
                     crate::types::TokenHandle::Method(m) => {
                         let md = self.g.rt.ts.method(m);
                         let name = format!("{}::{}", self.g.rt.ts.ty(md.owner).name, md.name);
-                        self.load(d, text(&name));
+                        self.constant(d, Const::text(&name));
                     }
                 }
             }
             Ceq | Clt | Cgt | CltUn | CgtUn => {
-                let (cmp, un) = match op { Ceq => (EQ, false), Clt => (LT, false), Cgt => (GT, false), CltUn => (LT, true), _ => (GT, true) };
+                let (cmp, un) = match op { Ceq => (Compare::Eq, false), Clt => (Compare::Lt, false), Cgt => (Compare::Gt, false), CltUn => (Compare::Lt, true), _ => (Compare::Gt, true) };
                 let (r, when) = self.cond(cmp, un)?;
                 let d = self.push(K::I4);
                 self.bool_to_int(d, r);
-                if !when { self.arith_k(d, d, Const::Int32(1), abi::ARITH_XOR); }
+                if !when { self.binary(d, Arith::Xor, d, Const::Int32(1)); }
             }
             Br | BrS => {
                 let Operand::BranchTarget(t) = operand else { return self.err(off, "bad branch") };
@@ -1033,16 +1009,16 @@ impl<'g, 'r> Tx<'g, 'r> {
             | BleUn | BleUnS | BltUn | BltUnS => {
                 let Operand::BranchTarget(t) = operand else { return self.err(off, "bad branch") };
                 let (cmp, un) = match op {
-                    Beq | BeqS => (EQ, false),
-                    Bge | BgeS => (GE, false),
-                    Bgt | BgtS => (GT, false),
-                    Ble | BleS => (LE, false),
-                    Blt | BltS => (LT, false),
-                    BneUn | BneUnS => (NE, true),
-                    BgeUn | BgeUnS => (GE, true),
-                    BgtUn | BgtUnS => (GT, true),
-                    BleUn | BleUnS => (LE, true),
-                    _ => (LT, true),
+                    Beq | BeqS => (Compare::Eq, false),
+                    Bge | BgeS => (Compare::Ge, false),
+                    Bgt | BgtS => (Compare::Gt, false),
+                    Ble | BleS => (Compare::Le, false),
+                    Blt | BltS => (Compare::Lt, false),
+                    BneUn | BneUnS => (Compare::Ne, true),
+                    BgeUn | BgeUnS => (Compare::Ge, true),
+                    BgtUn | BgtUnS => (Compare::Gt, true),
+                    BleUn | BleUnS => (Compare::Le, true),
+                    _ => (Compare::Lt, true),
                 };
                 let (r, when) = self.cond(cmp, un)?;
                 let l = self.target_label(flow, t, off);
@@ -1054,7 +1030,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 for (i, t) in targets.iter().enumerate() {
                     let (k, c) = (self.tmp(1), self.tmp(1));
                     self.int32(k, i as i32);
-                    self.compare(c, s, k, EQ);
+                    self.compare(c, Compare::Eq, s, k);
                     let l = self.target_label(flow, *t, off);
                     self.branch(c, true, l);
                 }
@@ -1063,21 +1039,21 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let async_body = self.in_async_body();
                 if async_body && crate::async_rt::body_result(&self.sig.ret).is_some() {
                     let (s, _) = self.pop()?;
-                    self.out.push(Step::Return { src: Some(s) });
+                    self.emit(Op::Return { values: Args::one(s) });
                 } else if async_body {
-                    self.out.push(Step::Return { src: None });
+                    self.emit(Op::Return { values: Args::none() });
                 } else if self.sig.returns_value() {
                     let (s, _) = self.pop()?;
-                    self.out.push(Step::Return { src: Some(s) });
+                    self.emit(Op::Return { values: Args::one(s) });
                 } else {
-                    self.out.push(Step::Return { src: None });
+                    self.emit(Op::Return { values: Args::none() });
                 }
                 return Ok(true);
             }
             Throw => {
                 let (s, _) = self.pop()?;
                 self.null_check(s);
-                self.svc(Service::Throw, s, 0, 0, 0);
+                self.emit(Op::Throw { value: s, keeps_frames: false });
                 return Ok(true);
             }
             Rethrow => {
@@ -1086,7 +1062,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 }).min_by_key(|r| r.end - r.start);
                 let Some(r) = r else { return self.err(off, "rethrow outside a handler") };
                 let exc = r.exc;
-                self.svc(Service::Throw, exc, 0, 0, abi::THROW_KEEPS_FRAMES);
+                self.emit(Op::Throw { value: exc, keeps_frames: true });
                 return Ok(true);
             }
             Leave | LeaveS => {
@@ -1100,32 +1076,31 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let fin_at: Vec<usize> = (0..exited.len()).filter(|&k| flow.regions[exited[k]].clauses[0].kind == HandlerKind::Finally).collect();
                 let first_pops = fin_at.first().map_or(exited.len(), |&k| k + 1);
                 for _ in 0..first_pops {
-                    self.cut();
-                    self.code.pop_handler();
+                    self.leave();
                 }
                 if fin_at.is_empty() {
                     self.jump(dest);
                 } else {
                     let ids: Vec<i32> = fin_at.iter().map(|_| { let id = flow.next_cont; flow.next_cont += 1; id }).collect();
-                    let stubs: Vec<Label> = fin_at.iter().map(|_| self.code.label()).collect();
+                    let stubs: Vec<Label> = fin_at.iter().map(|_| self.label()).collect();
                     for (j, &k) in fin_at.iter().enumerate() {
                         flow.regions[exited[k]].conts.push((ids[j], stubs[j]));
                     }
-                    let enter = |tx: &mut Self, flow: &mut Flow, j: usize, steps: &mut Vec<Step>| {
+                    let enter = |tx: &mut Self, flow: &mut Flow, j: usize, ops: &mut Vec<Op>| {
                         let ri = exited[fin_at[j]];
                         let h = flow.regions[ri].clauses[0].h_off;
                         let body = tx.il_label(flow, h, 0);
-                        steps.push(Step::Load { dst: flow.regions[ri].sel, value: Const::Int32(ids[j]) });
-                        steps.push(Step::Jump { target: body });
+                        ops.push(Op::Const { dst: flow.regions[ri].sel, value: Const::Int32(ids[j]) });
+                        ops.push(Op::Jump { to: body });
                     };
                     let mut first = Vec::new();
                     enter(self, flow, 0, &mut first);
-                    self.out.extend(first);
+                    self.extend(first);
                     for j in 0..fin_at.len() {
-                        let mut steps = Vec::new();
+                        let mut ops = Vec::new();
                         let pops = if j + 1 < fin_at.len() { fin_at[j + 1] - fin_at[j] } else { exited.len() - fin_at[j] - 1 };
-                        if j + 1 < fin_at.len() { enter(self, flow, j + 1, &mut steps); } else { steps.push(Step::Jump { target: dest }); }
-                        flow.tails.push((stubs[j], pops, steps));
+                        if j + 1 < fin_at.len() { enter(self, flow, j + 1, &mut ops); } else { ops.push(Op::Jump { to: dest }); }
+                        flow.tails.push((stubs[j], pops, ops));
                     }
                 }
                 return Ok(true);
@@ -1172,7 +1147,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (n, _) = self.pop()?;
                 let (zero, neg, okn) = (self.tmp(1), self.tmp(1), self.label());
                 self.int32(zero, 0);
-                self.compare(neg, n, zero, LT);
+                self.compare(neg, Compare::Lt, n, zero);
                 self.branch(neg, false, okn);
                 self.fail(abi::OVERFLOW);
                 self.bind(okn);
@@ -1181,10 +1156,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 if rep.is_struct() {
                     let len = self.tmp(1);
                     self.copy(len, n);
-                    self.svck(Service::NewFilled, d, len, 0, Const::Nil);
+                    self.emit(Op::NewFilled { dst: d, count: len, fill: Const::Nil });
                     if let Rep::Struct(st) = rep { self.fill_array_structs(d, len, st)?; }
                 } else {
-                    self.svck(Service::NewFilled, d, n, 0, Self::default_const(rep));
+                    self.emit(Op::NewFilled { dst: d, count: n, fill: Self::default_const(rep) });
                 }
                 self.name_array(d, t);
             }
@@ -1192,8 +1167,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (s, _) = self.pop()?;
                 self.null_check(s);
                 let d = self.push(K::N);
-                self.svc(Service::Len, d, s, 0, 0);
-                self.convert(d, d, abi::INT, 0);
+                self.emit(Op::Length { dst: d, src: s });
+                self.convert(d, d, abi::INT, Narrow::Wrap);
             }
             LdelemI1 | LdelemU1 | LdelemI2 | LdelemU2 | LdelemI4 | LdelemU4 | LdelemI8 | LdelemI | LdelemR4 | LdelemR8
             | LdelemRef | Ldelem => {
@@ -1203,8 +1178,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (a, _) = self.pop()?;
                 self.null_check(a);
                 let d = self.push(rep.kind());
-                self.svc(Service::GetIndex, d, a, i, 0);
-                if rep.is_struct() { self.svc(Service::CopyValue, d, d, 0, 0); }
+                self.emit(Op::GetIndex { dst: d, on: a, key: i });
+                if rep.is_struct() { self.emit(Op::CopyValue { dst: d, src: d }); }
             }
             StelemI | StelemI1 | StelemI2 | StelemI4 | StelemI8 | StelemR4 | StelemR8 | StelemRef | Stelem => {
                 let tok = if let Operand::Type(t) = operand { Some(t) } else { None };
@@ -1215,7 +1190,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.null_check(a);
                 self.narrow(v, rep);
                 if op == StelemRef { self.string_array_store_check(a, v); }
-                self.svc(Service::SetIndex, v, a, i, 0);
+                self.emit(Op::SetIndex { on: a, key: i, src: v });
             }
             Ldelema => {
                 let t = token_type(self, &operand)?;
@@ -1225,7 +1200,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.null_check(a);
                 let d = self.push(K::O);
                 if rep.is_struct() || rep == Rep::Lib {
-                    self.svc(Service::GetIndex, d, a, i, 0);
+                    self.emit(Op::GetIndex { dst: d, on: a, key: i });
                 } else {
                     self.pair(d, a, i);
                     self.elems.insert(d, rep);
@@ -1241,8 +1216,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 } else {
                     match rep {
                         Rep::I4 | Rep::I8 | Rep::R4 | Rep::R8 | Rep::Ref | Rep::Lib => self.copy(d, s),
-                        Rep::Struct(_) => self.svc(Service::CopyValue, d, s, 0, 0),
-                        Rep::Bool => self.convert(d, s, abi::BOOL, 0),
+                        Rep::Struct(_) => self.emit(Op::CopyValue { dst: d, src: s }),
+                        Rep::Bool => self.convert(d, s, abi::BOOL, Narrow::Wrap),
                         _ => return self.err(off, format!("boxing of {:?}", rep)),
                     }
                 }
@@ -1259,11 +1234,11 @@ impl<'g, 'r> Tx<'g, 'r> {
                 match rep {
                     Rep::Struct(_) => {
                         self.null_check(s);
-                        if op == UnboxAny { self.svc(Service::CopyValue, d, s, 0, 0); } else { self.copy(d, s); }
+                        if op == UnboxAny { self.emit(Op::CopyValue { dst: d, src: s }); } else { self.copy(d, s); }
                     }
                     Rep::Ref | Rep::Lib => self.copy(d, s),
                     _ if op == Unbox => return self.err(off, "unbox of a primitive"),
-                    Rep::Bool => { self.null_check(s); self.unbox_primitive(d, s, abi::BOOL); self.convert(d, d, abi::INT32, 0); }
+                    Rep::Bool => { self.null_check(s); self.unbox_primitive(d, s, abi::BOOL); self.convert(d, d, abi::INT32, Narrow::Wrap); }
                     Rep::I4 | Rep::I8 | Rep::R4 | Rep::R8 => {
                         let tag = match rep { Rep::I4 => abi::INT32, Rep::I8 => abi::INT, Rep::R4 => abi::FLOAT32, _ => abi::NUM };
                         self.null_check(s);
@@ -1283,7 +1258,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let Operand::Method(tok) = operand else { return self.err(off, "bad ldftn") };
                 let key = self.method_key(tok, off)?;
                 let d = self.push(K::O);
-                self.out.push(Step::Service { service: Service::Closure, a: d as u32, b: 0, c: 0, imm: Imm::Function(key) });
+                self.emit(Op::Closure { dst: d, function: key, captures: vec![] });
             }
             Initobj => {
                 let t = token_type(self, &operand)?;
@@ -1317,14 +1292,14 @@ impl<'g, 'r> Tx<'g, 'r> {
                         let p = self.tmp(3);
                         self.copy(p, a);
                         self.int32(p + 1, code);
-                        self.load(p + 2, Const::Nil);
+                        self.constant(p + 2, Const::Nil);
                         let d = self.push(rep.kind());
-                        self.intr(d, Intrinsic::MemLoad, p, 3);
+                        self.library(d, Intrinsic::MemLoad, [p, p + 1, p + 2]);
                         return Ok(false);
                     }
                 }
                 let d = self.push(rep.kind());
-                if rep.is_struct() { self.svc(Service::CopyValue, d, a, 0, 0); } else if rep == Rep::Lib { self.copy(d, a); } else { self.deref(d, a); }
+                if rep.is_struct() { self.emit(Op::CopyValue { dst: d, src: a }); } else if rep == Rep::Lib { self.copy(d, a); } else { self.deref(d, a); }
             }
             StindRef | StindI1 | StindI2 | StindI4 | StindI8 | StindR4 | StindR8 | StindI | Stobj => {
                 let rep = match op {
@@ -1341,9 +1316,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                         self.copy(p, a);
                         self.int32(p + 1, code);
                         self.copy(p + 2, v);
-                        self.load(p + 3, Const::Nil);
+                        self.constant(p + 3, Const::Nil);
                         let sink = self.tmp(1);
-                        self.intr(sink, Intrinsic::MemStore, p, 4);
+                        self.library(sink, Intrinsic::MemStore, [p, p + 1, p + 2, p + 3]);
                         return Ok(false);
                     }
                 }
@@ -1387,7 +1362,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.copy(p + 1, src);
                     self.copy(p + 2, size);
                     let sink = self.tmp(1);
-                    self.intr(sink, Intrinsic::MemCopy, p, 3);
+                    self.library(sink, Intrinsic::MemCopy, [p, p + 1, p + 2]);
                     return Ok(false);
                 };
                 let field = self.g.rt.ts.resolve_field_token(asm, tok, &args)?;
@@ -1411,7 +1386,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(p + 1, value);
                 self.copy(p + 2, size);
                 let sink = self.tmp(1);
-                self.intr(sink, Intrinsic::MemFill, p, 3);
+                self.library(sink, Intrinsic::MemFill, [p, p + 1, p + 2]);
             }
             Jmp | Cpobj | Mkrefany | Refanyval | Refanytype
             | Arglist | Ckfinite => return self.err(off, format!("{op:?}")),
@@ -1448,7 +1423,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.null_check(o);
                 let d = self.push(rep.kind());
                 self.get_field(d, o, &name);
-                if rep.is_struct() { self.svc(Service::CopyValue, d, d, 0, 0); }
+                if rep.is_struct() { self.emit(Op::CopyValue { dst: d, src: d }); }
             }
             Stfld => {
                 let (v, _) = self.pop()?;
@@ -1465,21 +1440,21 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.get_field(d, o, &name);
                 } else {
                     let k = self.tmp(1);
-                    self.load(k, text(&name));
+                    self.constant(k, Const::text(&name));
                     self.pair(d, o, k);
                 }
             }
             Ldsfld | Ldsflda => {
                 if self.g.rt.ts.is_framework(self.g.rt.ts.field(f).asm) && name == "System.String::Empty" {
                     let d = self.push(K::O);
-                    self.load(d, text(""));
-                    if op == Ldsflda { self.svc(Service::NewCell, d, d, 0, 0); }
+                    self.constant(d, Const::text(""));
+                    if op == Ldsflda { self.emit(Op::NewCell { dst: d, src: d }); }
                     return Ok(());
                 }
                 if self.g.rt.ts.is_framework(self.g.rt.ts.field(f).asm) && name == "System.BitConverter::IsLittleEndian" {
                     let d = self.push(if op == Ldsflda { K::O } else { K::I4 });
                     self.int32(d, 1);
-                    if op == Ldsflda { self.svc(Service::NewCell, d, d, 0, 0); }
+                    if op == Ldsflda { self.emit(Op::NewCell { dst: d, src: d }); }
                     return Ok(());
                 }
                 self.ensure_cctor(owner, true)?;
@@ -1490,7 +1465,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 if rep.is_struct() {
                     let d = self.push(rep.kind());
                     self.get_global(d, &name);
-                    if op == Ldsfld { self.svc(Service::CopyValue, d, d, 0, 0); }
+                    if op == Ldsfld { self.emit(Op::CopyValue { dst: d, src: d }); }
                 } else if op == Ldsflda {
                     let d = self.push(K::O);
                     self.get_global(d, &name);
@@ -1498,7 +1473,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     let c = self.tmp(1);
                     let d = self.push(rep.kind());
                     self.get_global(c, &name);
-                    self.svc(Service::GetCell, d, c, 0, 0);
+                    self.emit(Op::GetCell { dst: d, cell: c, unset: false });
                 }
             }
             _ => {
@@ -1510,11 +1485,11 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (v, _) = self.pop()?;
                 self.narrow(v, rep);
                 if rep.is_struct() {
-                    self.set_global(v, &name);
+                    self.set_global(&name, v);
                 } else {
                     let c = self.tmp(1);
                     self.get_global(c, &name);
-                    self.svc(Service::SetCell, c, v, 0, 0);
+                    self.emit(Op::SetCell { cell: c, src: v });
                 }
             }
         }
@@ -1562,29 +1537,29 @@ impl<'g, 'r> Tx<'g, 'r> {
         };
         if let Some(tags) = tags {
             let (tag, k, f) = (self.tmp(1), self.tmp(1), self.tmp(1));
-            self.intr(tag, Intrinsic::TagOf, src, 1);
+            self.library(tag, Intrinsic::TagOf, [src]);
             for want in tags {
                 self.int32(k, want as i32);
-                self.compare(f, tag, k, EQ);
+                self.compare(f, Compare::Eq, tag, k);
                 self.branch(f, true, yes);
             }
             if kind == TypeKind::Interface && matches!(super::tx::open_name(&name), "System.Collections.Generic.IList`1" | "System.Collections.Generic.ICollection`1" | "System.Collections.Generic.IReadOnlyList`1" | "System.Collections.Generic.IReadOnlyCollection`1" | "System.Collections.IList" | "System.Collections.ICollection" | "System.Collections.Generic.IEnumerable`1" | "System.Collections.IEnumerable")
                 || kind == TypeKind::Interface && matches!(super::tx::open_name(&name), "System.IComparable" | "System.IComparable`1" | "System.IEquatable`1" | "System.IConvertible" | "System.IFormattable") {
                 let (c, flag) = (self.tmp(1), self.tmp(1));
                 self.class_of(c, t);
-                self.svc(Service::InstanceOf, flag, src, c, 0);
+                self.emit(Op::InstanceOf { dst: flag, src, class: c });
                 self.branch(flag, true, yes);
             }
             self.jump(no);
         } else if name == "System.Enum" {
             let (tag, k, f, p, v) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(2), self.tmp(1));
-            self.intr(tag, Intrinsic::TagOf, src, 1);
+            self.library(tag, Intrinsic::TagOf, [src]);
             self.int32(k, 16);
-            self.compare(f, tag, k, LT);
+            self.compare(f, Compare::Lt, tag, k);
             self.branch(f, true, no);
             self.copy(p, src);
-            self.load(p + 1, text("v"));
-            self.intr(v, Intrinsic::RawGet, p, 2);
+            self.constant(p + 1, Const::text("v"));
+            self.library(v, Intrinsic::RawGet, [p, p + 1]);
             self.branch_nil(v, true, no);
             self.jump(yes);
         } else if matches!(kind, TypeKind::Class | TypeKind::Interface | TypeKind::Struct | TypeKind::Enum)
@@ -1593,7 +1568,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         {
             let (c, flag) = (self.tmp(1), self.tmp(1));
             self.class_of(c, t);
-            self.svc(Service::InstanceOf, flag, src, c, 0);
+            self.emit(Op::InstanceOf { dst: flag, src, class: c });
             self.branch(flag, true, yes);
             self.jump(no);
         } else {
@@ -1608,16 +1583,16 @@ impl<'g, 'r> Tx<'g, 'r> {
         };
         if let Some(want) = label.filter(|_| rep_is_table) {
             let (n, w, c) = (self.tmp(1), self.tmp(1), self.tmp(1));
-            self.intr(n, Intrinsic::ClassName, src, 1);
+            self.library(n, Intrinsic::ClassName, [src]);
             self.branch_nil(n, true, done);
-            self.load(w, text(&want));
-            self.compare(c, n, w, EQ);
+            self.constant(w, Const::text(&want));
+            self.compare(c, Compare::Eq, n, w);
             self.branch(c, true, done);
             self.jump(no);
         }
         self.jump(done);
         self.bind(no);
-        if cast { self.fail(INVALID_CAST); } else { self.load(dst, Const::Nil); }
+        if cast { self.fail(INVALID_CAST); } else { self.constant(dst, Const::Nil); }
         self.bind(done);
         Ok(())
     }
@@ -1634,9 +1609,6 @@ pub(super) fn join(a: K, b: K) -> K {
         _ => I4,
     }
 }
-
-#[allow(unused)]
-fn unused(_: BTreeSet<u8>, _: SigType, _: S) {}
 
 fn tags_need_table(name: &str, kind: TypeKind) -> bool {
     kind == TypeKind::SzArray || matches!(super::tx::open_name(name), "System.Collections.Generic.List`1" | "System.Collections.Generic.Stack`1" | "System.Collections.Generic.Queue`1")

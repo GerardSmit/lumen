@@ -740,7 +740,7 @@ fn print(ctx: &Context, args: &[Value], separator: &str, newline: bool, channel:
             Some(shown) => shown.into_bytes(),
             None => ctx.display_bytes(v, false)?,
         };
-        if ctx.rules().has(Rules::ECMA_COERCION) {
+        if ctx.rules().has(Rules::INSPECTS_VALUES) {
             #[cfg(feature = "aot-bigint")]
             if ctx.big_value(v).is_some() { piece.push(b'n'); }
             if v.tag() == abi::NUM && v.as_num().is_some_and(|n| n == 0.0 && n.is_sign_negative()) { piece = b"-0".to_vec(); }
@@ -804,10 +804,10 @@ fn numeric_of(ctx: &Context, v: &Value) -> Option<Value> {
     let rules = ctx.rules();
     match v.tag() {
         abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => Some(v.clone()),
-        abi::BOOL if rules.has(Rules::BOOL_IS_INT) || rules.has(Rules::ECMA_COERCION) => {
+        abi::BOOL if rules.has(Rules::BOOL_IS_INT) || rules.has(Rules::COERCES_TO_NUMBER) => {
             Some(Value::num(f64::from(u8::from(v.as_bool() == Some(true)))))
         }
-        abi::NULL if rules.has(Rules::ECMA_COERCION) => Some(Value::num(0.0)),
+        abi::NULL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Value::num(0.0)),
         _ => None,
     }
 }
@@ -815,7 +815,7 @@ fn numeric_of(ctx: &Context, v: &Value) -> Option<Value> {
 /// The value for an input that is no number: NaN, NIL, or an error.
 fn not_a_number(ctx: &Context) -> Res<Value> {
     let rules = ctx.rules();
-    if rules.has(Rules::ECMA_COERCION) { Ok(Value::num(f64::NAN)) }
+    if rules.has(Rules::COERCES_TO_NUMBER) { Ok(Value::num(f64::NAN)) }
     else if rules.has(Rules::MISSING_THROWS) { ctx.raise(abi::DOMAIN) }
     else { Ok(Value::NIL) }
 }
@@ -824,7 +824,7 @@ fn not_a_number(ctx: &Context) -> Res<Value> {
 /// `radix` is 0 for a number and the radix for an integer.
 fn unparsable(ctx: &Context, text: &Value, radix: i64) -> Res<Value> {
     let rules = ctx.rules();
-    if !rules.has(Rules::MISSING_THROWS) || rules.has(Rules::ECMA_COERCION) { return not_a_number(ctx); }
+    if !rules.has(Rules::MISSING_THROWS) || rules.has(Rules::COERCES_TO_NUMBER) { return not_a_number(ctx); }
     let shown = ctx.display(text, true)?;
     if radix == 0 { return ctx.raise_with(abi::DOMAIN, abi::MSG_NOT_NUMBER, alloc::vec![shown]); }
     ctx.raise_with(abi::DOMAIN, abi::MSG_NOT_INTEGER, alloc::vec![shown, alloc::format!("{radix}")])
@@ -848,7 +848,7 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     if v.is_text() {
         let s = ctx.display(&v, false)?;
         let format = ctx.rules().format();
-        if s.trim().is_empty() && ctx.rules().has(Rules::ECMA_COERCION) { return Ok(Value::num(0.0)); }
+        if s.trim().is_empty() && ctx.rules().has(Rules::COERCES_TO_NUMBER) { return Ok(Value::num(0.0)); }
         let parsed = if matches!(format, abi::NumberFormat::Repr | abi::NumberFormat::Rounded14) {
             super::number::parse_number_with(s.trim(), format)
         } else {
@@ -859,10 +859,10 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
             None => unparsable(ctx, &v, 0),
         };
     }
-    if v.is_nil() && !ctx.rules().has(Rules::MISSING_THROWS) && !ctx.rules().has(Rules::ECMA_COERCION) {
+    if v.is_nil() && !ctx.rules().has(Rules::MISSING_THROWS) && !ctx.rules().has(Rules::COERCES_TO_NUMBER) {
         return Ok(Value::NIL);
     }
-    if v.handle().is_some() && ctx.rules().has(Rules::ECMA_COERCION) {
+    if v.handle().is_some() && ctx.rules().has(Rules::COERCES_TO_NUMBER) {
         return Ok(Value::num(ctx.to_num(&v)?));
     }
     if ctx.rules().has(Rules::MISSING_THROWS) { return ctx.bad_argument(1, "number", Some(&v)); }
@@ -896,10 +896,10 @@ fn to_integer(ctx: &Context, args: &[Value]) -> Res<Value> {
         };
         let t = libm::trunc(x);
         if !t.is_finite() {
-            if rules.has(Rules::ECMA_COERCION) { return Ok(Value::num(if x.is_nan() { 0.0 } else { x })); }
+            if rules.has(Rules::COERCES_TO_NUMBER) { return Ok(Value::num(if x.is_nan() { 0.0 } else { x })); }
             return ctx.raise(if x.is_nan() { abi::DOMAIN } else { abi::OVERFLOW });
         }
-        return Ok(if rules.has(Rules::ECMA_COERCION) { Value::num(t) } else { float_to_int(ctx, t)? });
+        return Ok(if rules.has(Rules::COERCES_TO_NUMBER) { Value::num(t) } else { float_to_int(ctx, t)? });
     }
     if let Some(done) = by_conversion_role(ctx, &v, &[Hook::ToInteger, Hook::ToIndex], false)? { return Ok(done); }
     if v.is_text() {
@@ -1011,7 +1011,7 @@ pub(super) fn function_name(ctx: &Context, f: &Value) -> Res<Value> {
         let name = ctx.state().module.functions.get(index as usize).map(|i| i.name);
         return match name {
             Some(c) if c != abi::NONE => Ok(ctx.constant(c).clone()),
-            _ if ctx.rules().has(Rules::ECMA_COERCION) => ctx.new_text(""),
+            _ if ctx.rules().has(Rules::EMPTY_NAMES) => ctx.new_text(""),
             _ => Ok(Value::NIL),
         };
     }

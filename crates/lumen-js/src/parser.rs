@@ -99,82 +99,6 @@ pub fn lazy_bodies() -> bool {
 
 thread_local! {
     static EAGER_OVERRIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static RUNTIME_REFUSALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static DYNAMIC_IMPORTS: std::cell::RefCell<Vec<Rc<str>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Run `f` so that `with`, direct `eval` and `import()` parse into code that fails or resolves when
-/// it executes, instead of constructs the compiler refuses. The literal specifiers of `import()`
-/// come back in the order of the placeholders `%ns0`, `%ns1`, ... the parse used for their namespaces.
-pub fn with_runtime_refusals<R>(f: impl FnOnce() -> R) -> (R, Vec<Rc<str>>) {
-    let prev = RUNTIME_REFUSALS.replace(true);
-    DYNAMIC_IMPORTS.with(|l| l.borrow_mut().clear());
-    let r = f();
-    RUNTIME_REFUSALS.set(prev);
-    (r, DYNAMIC_IMPORTS.with(|l| std::mem::take(&mut *l.borrow_mut())))
-}
-
-fn runtime_refusals() -> bool {
-    RUNTIME_REFUSALS.get()
-}
-
-fn refusal_error(message: &str) -> Expr {
-    Expr::New {
-        callee: Box::new(Expr::Ident("Error".to_string())),
-        args: vec![ArrayElem::Item(Expr::Str(Rc::from(message)))],
-        pos: NO_POS,
-    }
-}
-
-/// A tagged template as an ordinary call of the tag with the strings array (carrying `raw`) and the substitutions.
-fn plain_tagged_call(tag: Expr, quasis: Vec<(Option<String>, String)>, subs: Vec<Expr>) -> Expr {
-    let cooked = quasis
-        .iter()
-        .map(|(c, _)| ArrayElem::Item(c.as_deref().map_or(Expr::Undefined, |s| Expr::Str(Rc::from(s)))))
-        .collect();
-    let raw = quasis.iter().map(|(_, r)| ArrayElem::Item(Expr::Str(Rc::from(r.as_str())))).collect();
-    let strings = Expr::Call {
-        callee: Box::new(Expr::Member {
-            obj: Box::new(Expr::Ident("Object".to_string())),
-            prop: "assign".to_string(),
-            optional: false,
-        }),
-        args: vec![
-            ArrayElem::Item(Expr::Array(cooked)),
-            ArrayElem::Item(Expr::Object(vec![PropDef::KeyValue {
-                key: PropKey::Ident("raw".to_string()),
-                value: Expr::Array(raw),
-            }])),
-        ],
-        optional: false,
-        pos: NO_POS,
-    };
-    let mut args = vec![ArrayElem::Item(strings)];
-    args.extend(subs.into_iter().map(ArrayElem::Item));
-    Expr::Call { callee: Box::new(tag), args, optional: false, pos: NO_POS }
-}
-
-fn import_placeholder(spec: Expr) -> Expr {
-    let call = |callee: Expr, arg: Expr| Expr::Call {
-        callee: Box::new(callee),
-        args: vec![ArrayElem::Item(arg)],
-        optional: false,
-        pos: NO_POS,
-    };
-    match spec {
-        Expr::Str(s) => {
-            let index = DYNAMIC_IMPORTS.with(|l| {
-                let mut l = l.borrow_mut();
-                l.iter().position(|x| *x == s).unwrap_or_else(|| {
-                    l.push(s.clone());
-                    l.len() - 1
-                })
-            });
-            let resolve = Expr::Member { obj: Box::new(Expr::Ident("Promise".to_string())), prop: "resolve".to_string(), optional: false };
-            call(resolve, Expr::Ident(format!("%ns{index}")))
-        }
-        other => call(Expr::Ident("%import".to_string()), other),
-    }
 }
 
 /// Run `f` with every function body parsed eagerly on this thread — for a test that asserts a
@@ -2220,13 +2144,6 @@ impl Parser {
 
     fn parse_with(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
-        if runtime_refusals() {
-            self.expect_punct("(")?;
-            self.parse_expr()?;
-            self.expect_punct(")")?;
-            self.parse_substatement(false)?;
-            return Ok(Stmt::Throw(refusal_error("'with' statements are not supported")));
-        }
         if self.strict {
             return self.err("'with' statements are not allowed in strict mode");
         }
@@ -3912,9 +3829,6 @@ impl Parser {
                     })
                 } else {
                     let (spec, options) = self.parse_import_call_args()?;
-                    if runtime_refusals() && options.is_none() {
-                        return Ok(import_placeholder(spec));
-                    }
                     Ok(Expr::ImportCall {
                         spec: Box::new(spec),
                         phase: ImportPhase::Evaluation,
@@ -3962,7 +3876,6 @@ impl Parser {
                 }
                 match name.as_str() {
                     "undefined" => Ok(Expr::Undefined),
-                    "eval" if runtime_refusals() => Ok(Expr::Ident("%eval".to_string())),
                     _ => Ok(Expr::Ident(name.to_string())),
                 }
             }
@@ -4138,9 +4051,6 @@ impl Parser {
                     subs.push(e);
                 }
             }
-        }
-        if runtime_refusals() {
-            return Ok(plain_tagged_call(tag, quasis, subs));
         }
         let start = self.toks[self.pos - 1].start;
         let offset = self.src.byte_range(start, start).map_or(0, |(b, _)| b);

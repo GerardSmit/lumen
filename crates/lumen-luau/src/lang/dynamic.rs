@@ -1,16 +1,18 @@
-//! Luau for the dynamic tier: the [`Adapter`] that maps the language's rules, library and
-//! extension opcodes to the shared lowering (`lumen_vm::bytecode::jit::llvm::dynamic`).
+//! Luau for Lumen IR: the [`Source`] that maps the language's rules, library and extension
+//! opcodes to the shared translation in `lumen_vm::ir::import`.
 //!
 //! Only what Luau decides lives here. Tables are maps whose fields are keys, numbers are
 //! doubles, text is bytes, and metamethods are hooks. A library member the tier has no
 //! intrinsic for is absent, so reading it gives nil as for any missing field.
 
-use super::{bc, extops, Op, Proto, Runtime, Value};
+use super::{bc, extops, Op as Core, Proto, Runtime, Value};
 use std::rc::Rc;
-use bc::jit::llvm::dynamic::{Adapter, Const, FunctionFacts, Global, Program, Step};
+use bc::jit::llvm::Compiler;
 use bc::Insn;
-use lumen_vm::aot_abi::dynamic::{self as abi, Hook, Intrinsic, NumberFormat, Rules, Service};
+use lumen_vm::aot_abi::dynamic::{self as abi, Hook, Intrinsic, NumberFormat};
 use lumen_vm::aot_abi::{BYTES, ONE_BASED};
+use lumen_vm::ir::import::{self, Facts, Source, Unit};
+use lumen_vm::ir::{run, Args, Const, Global, Library, Op, Rules, Traits};
 
 struct Luau {
     globals: Vec<(String, Global)>,
@@ -129,34 +131,34 @@ fn private_key(kind: char, aux: u32) -> Vec<u8> {
 }
 
 /// Store a constant under `key` in the class in register `class`, skipping the closed-class checks.
-fn raw_store(p: &Proto<Runtime>, class: usize, key: &[u8], value: Const) -> Vec<Step> {
+fn raw_store(p: &Proto<Runtime>, class: usize, key: &[u8], value: Const) -> Vec<Op> {
     let first = usize::from(p.max_stack);
     vec![
-        Step::service(Service::Copy, first, class, 0, 0),
-        Step::Load { dst: first + 1, value: Const::Text(key.to_vec()) },
-        Step::Load { dst: first + 2, value },
-        Step::Intrinsic { dst: first, id: Intrinsic::RawSet, first, count: 3 },
+        Op::Copy { dst: first, src: class },
+        Op::Const { dst: first + 1, value: Const::Text(key.to_vec()) },
+        Op::Const { dst: first + 2, value },
+        Op::library(first, Intrinsic::RawSet, [first, first + 1, first + 2]),
     ]
 }
 
-fn raw_store_register(p: &Proto<Runtime>, class: usize, key: &[u8], value: usize) -> Vec<Step> {
+fn raw_store_register(p: &Proto<Runtime>, class: usize, key: &[u8], value: usize) -> Vec<Op> {
     let first = usize::from(p.max_stack);
     vec![
-        Step::service(Service::Copy, first, class, 0, 0),
-        Step::Load { dst: first + 1, value: Const::Text(key.to_vec()) },
-        Step::service(Service::Copy, first + 2, value, 0, 0),
-        Step::Intrinsic { dst: first, id: Intrinsic::RawSet, first, count: 3 },
+        Op::Copy { dst: first, src: class },
+        Op::Const { dst: first + 1, value: Const::Text(key.to_vec()) },
+        Op::Copy { dst: first + 2, src: value },
+        Op::library(first, Intrinsic::RawSet, [first, first + 1, first + 2]),
     ]
 }
 
-/// Raise `message` unless `object` is an instance of the class in `class`. Uses the two step temporaries.
-fn instance_check(p: &Proto<Runtime>, pc: usize, object: usize, class: usize, message: &str) -> Vec<Step> {
+/// Raise `message` unless `object` is an instance of the class in `class`. Uses the two registers after the prototype's own.
+fn instance_check(p: &Proto<Runtime>, pc: usize, object: usize, class: usize, message: &str) -> Vec<Op> {
     let (flag, text) = (usize::from(p.max_stack), usize::from(p.max_stack) + 1);
     vec![
-        Step::service(Service::InstanceOf, flag, object, class, 0),
-        Step::Branch { test: flag, when: true, target: pc + 2 },
-        Step::Load { dst: text, value: Const::Text(message.as_bytes().to_vec()) },
-        Step::Intrinsic { dst: text, id: Intrinsic::Throw, first: text, count: 1 },
+        Op::InstanceOf { dst: flag, src: object, class },
+        Op::Branch { test: flag, when: true, to: pc + 2 },
+        Op::Const { dst: text, value: Const::Text(message.as_bytes().to_vec()) },
+        Op::library(text, Intrinsic::Throw, [text]),
     ]
 }
 
@@ -169,8 +171,8 @@ const NEEDS_RUNTIME: [&[u8]; 3] = [b"loadstring", b"getfenv", b"setfenv"];
 fn open_window(p: &Proto<Runtime>, pc: usize) -> Result<usize, String> {
     let before = pc.checked_sub(1).and_then(|last| p.insn(p.insn_start(last)));
     match before {
-        Some(i) if matches!(i.op(), Some(Op::Call | Op::CallWide)) && i.c() == 0 => Ok(i.a()),
-        Some(i) if i.op() == Some(Op::Varargs) && i.b() == 0 => Ok(i.a()),
+        Some(i) if matches!(i.op(), Some(Core::Call | Core::CallWide)) && i.c() == 0 => Ok(i.a()),
+        Some(i) if i.op() == Some(Core::Varargs) && i.b() == 0 => Ok(i.a()),
         _ => Err(format!("Luau SetList without an open value window in {}", p.name)),
     }
 }
@@ -179,9 +181,96 @@ impl Luau {
     fn new(chunk: &str) -> Self {
         Self { globals: library(), chunk: chunk.to_owned() }
     }
+
+    fn extension(&self, p: &Proto<Runtime>, pc: usize, i: &Insn, out: &mut Unit<'_, Runtime>) -> Result<(), String> {
+        let (a, b, c) = (i.a(), i.b(), i.c());
+        match i.opcode() {
+            extops::NEW_TABLE => out.emit(Op::New { dst: a, kind: abi::MAP, items: vec![] }),
+            extops::SET_LIST => {
+                if i.aux >= abi::OPEN_PACK {
+                    return Err(format!("Luau table constructor index {} is too large", i.aux));
+                }
+                let items = if c == 0 {
+                    let first = open_window(p, pc)?;
+                    Args::open(b, first.checked_sub(b).ok_or("malformed Luau SetList window")?)
+                } else {
+                    Args::run(b, c - 1)
+                };
+                out.emit(Op::SetRun { on: a, at: i.aux, items });
+            }
+            extops::TO_STRING => out.emit(Op::library(a, Intrinsic::ToText, [b])),
+            extops::GET_IMPORT => {
+                let first = i.aux as usize;
+                let path = (1..=c).map(|n| text(p, first + n)).collect::<Result<Vec<_>, _>>()?;
+                if path.is_empty() {
+                    return Err(format!("malformed Luau import in {}", p.name));
+                }
+                if path.len() == 1 && NEEDS_RUNTIME.contains(&path[0].as_slice()) {
+                    let guarded = p.insn(pc + 2).is_some_and(|next| {
+                        matches!(next.op(), Some(Core::JumpIf | Core::JumpIfNot | Core::Not | Core::JumpIfEq | Core::JumpIfNe))
+                    });
+                    if !guarded {
+                        let message = format!(
+                            "`{}` needs a compiler or function environments at run time, which the standalone tier does not have",
+                            String::from_utf8_lossy(&path[0])
+                        );
+                        out.emit(Op::Const { dst: a, value: Const::Text(message.into_bytes()) });
+                        out.emit(Op::library(a, Intrinsic::Throw, [a]));
+                        return Ok(());
+                    }
+                }
+                out.emit(match path[0].as_slice() {
+                    b"_G" | b"shared" => Op::library(a, Intrinsic::Globals, []),
+                    root => Op::GetGlobal { dst: a, name: Const::Text(root.to_vec()), optional: false },
+                });
+                for name in &path[1..] {
+                    out.emit(Op::GetField { dst: a, on: a, name: Const::Text(name.clone()), called: false });
+                }
+            }
+            extops::GET_UDATA_FIELD => {
+                out.emit(Op::GetField { dst: a, on: b, name: Const::Text(text(p, i.aux as usize)?), called: false });
+            }
+            extops::COVERAGE | extops::TRAP => {}
+            extops::NEW_CLASS => {
+                let Some(Value::Class(class)) = p.consts.get(i.aux as usize) else {
+                    return Err(format!("malformed Luau class constant in {}", p.name));
+                };
+                let (name, props) = {
+                    let class = crate::class::class_ref(class);
+                    (class.name.as_bytes().to_vec(), class.property_names().join(&b','))
+                };
+                let bases = usize::from(b != usize::from(extops::NO_SUPER));
+                out.emit(Op::NewClass { dst: a, name: Const::Text(name), bases: run(b, bases) });
+                out.extend(raw_store(p, a, b"\0props", Const::Text(props)));
+                if bases == 0 {
+                    out.extend(raw_store(p, a, b"__init", Const::Native(Intrinsic::ClassInit)));
+                }
+            }
+            extops::CLASS_METHOD => {
+                let key = if b == usize::from(extops::VIS_PUBLIC) { text(p, i.aux as usize)? } else { private_key('s', i.aux) };
+                out.extend(raw_store_register(p, a, &key, c));
+            }
+            extops::GET_PRIVATE => {
+                let (kind, from) = if i.aux & extops::PRIVATE_STATIC != 0 { ('s', c) } else { ('p', b) };
+                if kind == 'p' {
+                    out.extend(instance_check(p, pc, b, c, "attempt to illegally access private field"));
+                }
+                if i.aux & extops::PRIVATE_NAMECALL != 0 {
+                    out.emit(Op::Copy { dst: a + 1, src: b });
+                }
+                out.emit(Op::GetField { dst: a, on: from, name: Const::Text(private_key(kind, i.aux)), called: false });
+            }
+            extops::SET_PRIVATE => {
+                out.extend(instance_check(p, pc, b, c, "attempt to assign private field of an object with a different class"));
+                out.emit(Op::SetField { on: b, name: Const::Text(private_key('p', i.aux)), src: a });
+            }
+            op => return Err(format!("unsupported Luau extension opcode {op}")),
+        }
+        Ok(())
+    }
 }
 
-impl Adapter<Runtime> for Luau {
+impl Source<Runtime> for Luau {
     fn rules(&self) -> Rules {
         Rules::new(ONE_BASED, BYTES, NumberFormat::Plain)
             .with_display(abi::DisplayStyle::Plain)
@@ -210,190 +299,99 @@ impl Adapter<Runtime> for Luau {
         })
     }
 
-    fn facts(&self, p: &Proto<Runtime>) -> FunctionFacts {
-        let needs = p.insns().map(|(_, i)| match i.opcode() {
-            extops::NEW_CLASS | extops::CLASS_METHOD => 3,
-            extops::GET_PRIVATE | extops::SET_PRIVATE => 2,
-            _ => 0,
-        }).max().unwrap_or(0);
-        let temporaries = p.consts.iter().map(|k| if matches!(k, Value::Vector(_)) { 4 } else { 0 }).max().unwrap_or(0).max(needs);
-        FunctionFacts { flags: if p.vararg { abi::VARARG } else { 0 }, temporaries, ..Default::default() }
+    fn facts(&self, p: &Proto<Runtime>) -> Facts {
+        Facts { traits: Traits { variadic: p.vararg, ..Traits::default() }, ..Facts::default() }
     }
 
-    fn core(&self, p: &Proto<Runtime>, pc: usize, i: &Insn) -> Result<Option<Vec<Step>>, String> {
-        Ok(match i.op() {
-            Some(op @ (Op::LoadK | Op::LoadKX)) => {
-                let index = if op == Op::LoadK { i.du() } else { i.aux as usize };
-                let Some(Value::Vector(v)) = p.consts.get(index) else { return Ok(None) };
-                let first = usize::from(p.max_stack);
-                let steps = [v.x, v.y, v.z].iter().enumerate()
-                    .map(|(n, c)| Step::Load { dst: first + n, value: Const::Num(f64::from(*c)) })
-                    .chain([Step::Intrinsic { dst: i.a(), id: Intrinsic::ValueNew, first, count: 3 }])
-                    .collect();
-                Some(steps)
+    fn instruction(&self, p: &Proto<Runtime>, pc: usize, i: &Insn, out: &mut Unit<'_, Runtime>) -> Result<bool, String> {
+        if i.is_ext() {
+            self.extension(p, pc, i, out)?;
+            return Ok(true);
+        }
+        match i.op() {
+            Some(op @ (Core::LoadK | Core::LoadKX)) => {
+                let index = if op == Core::LoadK { i.du() } else { i.aux as usize };
+                let Some(Value::Vector(v)) = p.consts.get(index) else { return Ok(false) };
+                let first = out.regs(3);
+                for (n, c) in [v.x, v.y, v.z].iter().enumerate() {
+                    out.emit(Op::Const { dst: first + n, value: Const::Num(f64::from(*c)) });
+                }
+                out.emit(Op::library(i.a(), Intrinsic::ValueNew, [first, first + 1, first + 2]));
+                Ok(true)
             }
             // Every Luau number is a double, also a small integer literal.
-            Some(Op::LoadInt) => Some(vec![Step::Load { dst: i.a(), value: Const::Num(i.d() as f64) }]),
+            Some(Core::LoadInt) => {
+                out.emit(Op::Const { dst: i.a(), value: Const::Num(i.d() as f64) });
+                Ok(true)
+            }
             // Errors raised by the callee or the call itself report the line of the call.
-            Some(op) if op.info().flags & (bc::flags::CALL | bc::flags::SLOW) != 0 || matches!(op, Op::Call | Op::CallWide | Op::TailCall) => Some(vec![
-                Step::named(Service::Line, p.line_at(pc) as usize, 0, 0, Const::Text(self.chunk.clone().into_bytes())),
-                Step::Core(*i),
-            ]),
-            _ => None,
-        })
-    }
-
-    fn extension(&self, p: &Proto<Runtime>, pc: usize, i: &Insn) -> Result<Vec<Step>, String> {
-        let (a, b, c) = (i.a(), i.b(), i.c());
-        Ok(match i.opcode() {
-            extops::NEW_TABLE => vec![Step::service(Service::New, a, 0, 0, abi::MAP)],
-            extops::SET_LIST => {
-                if i.aux >= abi::OPEN_PACK {
-                    return Err(format!("Luau table constructor index {} is too large", i.aux));
-                }
-                let (count, open) = if c == 0 {
-                    let first = open_window(p, pc)?;
-                    (first.checked_sub(b).ok_or("malformed Luau SetList window")?, abi::OPEN_PACK)
-                } else {
-                    (c - 1, 0)
-                };
-                vec![Step::service(Service::SetRun, a, b, count, i.aux | open)]
+            Some(op) if op.info().flags & (bc::flags::CALL | bc::flags::SLOW) != 0 || matches!(op, Core::Call | Core::CallWide | Core::TailCall) => {
+                out.emit(Op::Line { line: p.line_at(pc), chunk: Const::Text(self.chunk.clone().into_bytes()) });
+                out.core(pc, i)?;
+                Ok(true)
             }
-            extops::TO_STRING => vec![Step::Intrinsic { dst: a, id: Intrinsic::ToText, first: b, count: 1 }],
-            extops::GET_IMPORT => {
-                let first = i.aux as usize;
-                let path = (1..=c).map(|n| text(p, first + n)).collect::<Result<Vec<_>, _>>()?;
-                if path.is_empty() {
-                    return Err(format!("malformed Luau import in {}", p.name));
-                }
-                if path.len() == 1 && NEEDS_RUNTIME.contains(&path[0].as_slice()) {
-                    let guarded = p.insn(pc + 2).is_some_and(|next| {
-                        matches!(next.op(), Some(Op::JumpIf | Op::JumpIfNot | Op::Not | Op::JumpIfEq | Op::JumpIfNe))
-                    });
-                    if !guarded {
-                        let message = format!(
-                            "`{}` needs a compiler or function environments at run time, which the standalone tier does not have",
-                            String::from_utf8_lossy(&path[0])
-                        );
-                        return Ok(vec![
-                            Step::Load { dst: a, value: Const::Text(message.into_bytes()) },
-                            Step::Intrinsic { dst: a, id: Intrinsic::Throw, first: a, count: 1 },
-                        ]);
-                    }
-                }
-                let mut steps = match path[0].as_slice() {
-                    b"_G" | b"shared" => vec![Step::Intrinsic { dst: a, id: Intrinsic::Globals, first: a, count: 0 }],
-                    root => vec![Step::named(Service::GetGlobal, a, 0, 0, Const::Text(root.to_vec()))],
-                };
-                steps.extend(path[1..].iter().map(|name| Step::named(Service::GetField, a, a, 0, Const::Text(name.clone()))));
-                steps
-            }
-            extops::GET_UDATA_FIELD => {
-                vec![Step::named(Service::GetField, a, b, 0, Const::Text(text(p, i.aux as usize)?))]
-            }
-            extops::COVERAGE | extops::TRAP => vec![],
-            extops::NEW_CLASS => {
-                let Some(Value::Class(class)) = p.consts.get(i.aux as usize) else {
-                    return Err(format!("malformed Luau class constant in {}", p.name));
-                };
-                let (name, props) = {
-                    let class = crate::class::class_ref(class);
-                    (class.name.as_bytes().to_vec(), class.property_names().join(&b','))
-                };
-                let bases = usize::from(b != usize::from(extops::NO_SUPER));
-                let mut steps = vec![Step::named(Service::NewClass, a, b, bases, Const::Text(name))];
-                steps.extend(raw_store(p, a, b"\0props", Const::Text(props)));
-                if bases == 0 {
-                    steps.extend(raw_store(p, a, b"__init", Const::Native(Intrinsic::ClassInit)));
-                }
-                steps
-            }
-            extops::CLASS_METHOD => {
-                let key = if b == usize::from(extops::VIS_PUBLIC) { text(p, i.aux as usize)? } else { private_key('s', i.aux) };
-                raw_store_register(p, a, &key, c)
-            }
-            extops::GET_PRIVATE => {
-                let (kind, from) = if i.aux & extops::PRIVATE_STATIC != 0 { ('s', c) } else { ('p', b) };
-                let mut steps = Vec::new();
-                if kind == 'p' {
-                    steps.extend(instance_check(p, pc, b, c, "attempt to illegally access private field"));
-                }
-                if i.aux & extops::PRIVATE_NAMECALL != 0 {
-                    steps.push(Step::service(Service::Copy, a + 1, b, 0, 0));
-                }
-                steps.push(Step::named(Service::GetField, a, from, 0, Const::Text(private_key(kind, i.aux))));
-                steps
-            }
-            extops::SET_PRIVATE => {
-                let mut steps = instance_check(p, pc, b, c, "attempt to assign private field of an object with a different class");
-                steps.push(Step::named(Service::SetField, a, b, 0, Const::Text(private_key('p', i.aux))));
-                steps
-            }
-            op => return Err(format!("unsupported Luau extension opcode {op}")),
-        })
+            _ => Ok(false),
+        }
     }
 
     fn suspends(&self) -> bool {
         true
     }
 
-    fn reflects(&self) -> bool {
-        true
-    }
-
-    fn messages(&self) -> Vec<(u32, &'static str)> {
-        vec![
-            (abi::MSG_CALL, "attempt to call a {0} value"),
-            (abi::MSG_ARITH, "attempt to perform arithmetic ({0}) on {1} and {2}"),
-            (abi::MSG_COMPARE, "attempt to compare {0} {2} {1}"),
-            (abi::MSG_COMPARE_SAME, "attempt to compare two {0} values"),
-            (abi::MSG_INDEX, "attempt to index {0} with '{1}'"),
-            (abi::MSG_STORE, "attempt to index {0} with '{1}'"),
-            (abi::MSG_CONCAT, "attempt to concatenate {0} with {1}"),
-            (abi::MSG_LENGTH, "attempt to get length of a {0} value"),
-            (abi::MSG_NEGATE, "attempt to perform arithmetic (unm) on {0}"),
-            (abi::MSG_ARGUMENT, "invalid argument #{0} to '{3}' ({1} expected, got {2})"),
-            (abi::MSG_MISSING, "missing argument #{0} to '{2}' ({1} expected)"),
-            (abi::MSG_DETAIL, "{0}"),
-            (abi::MSG_CALL_METHOD, "attempt to call missing method '{1}' of {2}"),
-        ]
-    }
-
-    fn globals(&self) -> Vec<(String, Global)> {
-        self.globals.clone()
-    }
-
-    fn methods(&self) -> Vec<(u8, &'static str, Intrinsic)> {
+    fn library(&self) -> Library {
         use Intrinsic as I;
-        [
-            ("byte", I::TextUnitAt), ("find", I::TextPatternFind), ("format", I::TextFormatPercent),
-            ("gmatch", I::TextPatternIterate), ("gsub", I::TextPatternReplace), ("len", I::Length),
-            ("lower", I::TextLower), ("match", I::TextPatternMatch), ("rep", I::TextRepeat),
-            ("reverse", I::TextReverse), ("split", I::TextSplit), ("sub", I::TextSliceInclusive),
-            ("upper", I::TextUpper),
-        ]
-        .into_iter()
-        .map(|(name, id)| (abi::ON_TEXT, name, id))
-        .collect()
-    }
-
-    fn hooks(&self) -> Vec<(Hook, &'static str)> {
-        vec![
-            (Hook::Add, "__add"), (Hook::Sub, "__sub"), (Hook::Mul, "__mul"), (Hook::Div, "__div"),
-            (Hook::IDiv, "__idiv"), (Hook::Mod, "__mod"), (Hook::Pow, "__pow"), (Hook::Neg, "__unm"),
-            (Hook::Eq, "__eq"), (Hook::Lt, "__lt"), (Hook::Le, "__le"), (Hook::Len, "__len"),
-            (Hook::Concat, "__concat"), (Hook::GetMissing, "__index"), (Hook::SetMissing, "__newindex"),
-            (Hook::Call, "__call"), (Hook::Iterate, "__iter"), (Hook::ToText, "__tostring"),
-            (Hook::Protect, "__metatable"), (Hook::Weak, "__mode"), (Hook::Initialize, "__init"),
-        ]
-    }
-
-    fn kind_names(&self) -> Vec<(u8, &'static str)> {
-        vec![
-            (abi::ON_NIL, "nil"), (abi::ON_BOOL, "boolean"), (abi::ON_NUMBER, "number"), (abi::ON_TEXT, "string"),
-            (abi::ON_MAP, "table"), (abi::ON_LIST, "table"), (abi::ON_TUPLE, "table"), (abi::ON_OBJECT, "table"),
-            (abi::ON_FUNCTION, "function"), (abi::ON_ITERATOR, "function"), (abi::ON_FIBER, "thread"), (abi::ON_BUFFER, "buffer"), (abi::ON_VALUE, "vector"), (abi::ON_OPAQUE, "userdata"), (abi::ON_CLASS, "class"),
-        ]
+        Library {
+            globals: self.globals.clone(),
+            methods: [
+                ("byte", I::TextUnitAt), ("find", I::TextPatternFind), ("format", I::TextFormatPercent),
+                ("gmatch", I::TextPatternIterate), ("gsub", I::TextPatternReplace), ("len", I::Length),
+                ("lower", I::TextLower), ("match", I::TextPatternMatch), ("rep", I::TextRepeat),
+                ("reverse", I::TextReverse), ("split", I::TextSplit), ("sub", I::TextSliceInclusive),
+                ("upper", I::TextUpper),
+            ]
+            .into_iter()
+            .map(|(name, id)| (abi::ON_TEXT, name.to_owned(), id))
+            .collect(),
+            hooks: [
+                (Hook::Add, "__add"), (Hook::Sub, "__sub"), (Hook::Mul, "__mul"), (Hook::Div, "__div"),
+                (Hook::IDiv, "__idiv"), (Hook::Mod, "__mod"), (Hook::Pow, "__pow"), (Hook::Neg, "__unm"),
+                (Hook::Eq, "__eq"), (Hook::Lt, "__lt"), (Hook::Le, "__le"), (Hook::Len, "__len"),
+                (Hook::Concat, "__concat"), (Hook::GetMissing, "__index"), (Hook::SetMissing, "__newindex"),
+                (Hook::Call, "__call"), (Hook::Iterate, "__iter"), (Hook::ToText, "__tostring"),
+                (Hook::Protect, "__metatable"), (Hook::Weak, "__mode"), (Hook::Initialize, "__init"),
+            ]
+            .into_iter()
+            .map(|(hook, name)| (hook, name.to_owned()))
+            .collect(),
+            kinds: [
+                (abi::ON_NIL, "nil"), (abi::ON_BOOL, "boolean"), (abi::ON_NUMBER, "number"), (abi::ON_TEXT, "string"),
+                (abi::ON_MAP, "table"), (abi::ON_LIST, "table"), (abi::ON_TUPLE, "table"), (abi::ON_OBJECT, "table"),
+                (abi::ON_FUNCTION, "function"), (abi::ON_ITERATOR, "function"), (abi::ON_FIBER, "thread"), (abi::ON_BUFFER, "buffer"), (abi::ON_VALUE, "vector"), (abi::ON_OPAQUE, "userdata"), (abi::ON_CLASS, "class"),
+            ]
+            .into_iter()
+            .map(|(kind, name)| (kind, name.to_owned()))
+            .collect(),
+            messages: [
+                (abi::MSG_CALL, "attempt to call a {0} value"),
+                (abi::MSG_ARITH, "attempt to perform arithmetic ({0}) on {1} and {2}"),
+                (abi::MSG_COMPARE, "attempt to compare {0} {2} {1}"),
+                (abi::MSG_COMPARE_SAME, "attempt to compare two {0} values"),
+                (abi::MSG_INDEX, "attempt to index {0} with '{1}'"),
+                (abi::MSG_STORE, "attempt to index {0} with '{1}'"),
+                (abi::MSG_CONCAT, "attempt to concatenate {0} with {1}"),
+                (abi::MSG_LENGTH, "attempt to get length of a {0} value"),
+                (abi::MSG_NEGATE, "attempt to perform arithmetic (unm) on {0}"),
+                (abi::MSG_ARGUMENT, "invalid argument #{0} to '{3}' ({1} expected, got {2})"),
+                (abi::MSG_MISSING, "missing argument #{0} to '{2}' ({1} expected)"),
+                (abi::MSG_DETAIL, "{0}"),
+                (abi::MSG_CALL_METHOD, "attempt to call missing method '{1}' of {2}"),
+            ]
+            .into_iter()
+            .map(|(code, template)| (code, template.to_owned()))
+            .collect(),
+            reflects: true,
+            ..Library::default()
+        }
     }
 }
 
@@ -401,31 +399,31 @@ impl Adapter<Runtime> for Luau {
 /// the function they call. Their frames have no line, so error levels skip them as for a C function.
 fn protected_calls() -> Rc<Proto<Runtime>> {
     let mut b = bc::Builder::<Runtime>::new("pcall", 1, true);
-    let catch = b.jump(Op::PushHandler, 1);
-    b.abc(Op::LoadBool, 1, 1, 0);
-    b.abc(Op::Move, 2, 0, 0);
-    b.abc(Op::Varargs, 3, 0, 0);
-    b.abc(Op::Call, 2, 0, 0);
-    b.abc(Op::Return, 1, 0, 0);
+    let catch = b.jump(Core::PushHandler, 1);
+    b.abc(Core::LoadBool, 1, 1, 0);
+    b.abc(Core::Move, 2, 0, 0);
+    b.abc(Core::Varargs, 3, 0, 0);
+    b.abc(Core::Call, 2, 0, 0);
+    b.abc(Core::Return, 1, 0, 0);
     b.here(catch).expect("short branch");
-    b.abc(Op::LoadBool, 0, 0, 0);
-    b.abc(Op::Return, 0, 3, 0);
+    b.abc(Core::LoadBool, 0, 0, 0);
+    b.abc(Core::Return, 0, 3, 0);
     b.reserve(4);
     let pcall = super::finish(b);
 
     let mut b = bc::Builder::<Runtime>::new("xpcall", 2, true);
-    let catch = b.jump(Op::PushHandler, 2);
-    b.abc(Op::LoadBool, 2, 1, 0);
-    b.abc(Op::Move, 3, 0, 0);
-    b.abc(Op::Varargs, 4, 0, 0);
-    b.abc(Op::Call, 3, 0, 0);
-    b.abc(Op::Return, 2, 0, 0);
+    let catch = b.jump(Core::PushHandler, 2);
+    b.abc(Core::LoadBool, 2, 1, 0);
+    b.abc(Core::Move, 3, 0, 0);
+    b.abc(Core::Varargs, 4, 0, 0);
+    b.abc(Core::Call, 3, 0, 0);
+    b.abc(Core::Return, 2, 0, 0);
     b.here(catch).expect("short branch");
-    b.abc(Op::Move, 3, 1, 0);
-    b.abc(Op::Move, 4, 2, 0);
-    b.abc(Op::LoadBool, 2, 0, 0);
-    b.abc(Op::Call, 3, 2, 0);
-    b.abc(Op::Return, 2, 0, 0);
+    b.abc(Core::Move, 3, 1, 0);
+    b.abc(Core::Move, 4, 2, 0);
+    b.abc(Core::LoadBool, 2, 0, 0);
+    b.abc(Core::Call, 3, 2, 0);
+    b.abc(Core::Return, 2, 0, 0);
     b.reserve(5);
     let xpcall = super::finish(b);
 
@@ -434,62 +432,50 @@ fn protected_calls() -> Rc<Proto<Runtime>> {
         let child = b.child(body);
         b.closure(0, child, &[]);
         let k = b.konst(Value::str(name.as_bytes()));
-        b.keyed(Op::SetGlobal, 0, 0, k);
+        b.keyed(Core::SetGlobal, 0, 0, k);
     }
-    b.abc(Op::Return, 0, 1, 0);
+    b.abc(Core::Return, 0, 1, 0);
     b.reserve(2);
     super::finish(b)
 }
 
 /// Compile a Luau chunk for the dynamic tier. The chunk runs as the module body.
-pub fn compile_dynamic(compiler: &mut bc::jit::llvm::Compiler, source: &[u8], path: &str) -> Result<(), String> {
+pub fn compile_dynamic(compiler: &mut Compiler, source: &[u8], path: &str) -> Result<(), String> {
     let mut rt = Runtime::new();
     let root = rt.compile_proto(source, &format!("@{path}")).map_err(|e| e.message())?;
-    let adapter = Luau::new(&super::chunk_id(&format!("@{path}")));
-    compiler.add_dynamic(Program { lang: &rt, adapter: &adapter, roots: vec![protected_calls(), root], entries: vec![] })
+    compiler.add_program(import::module(&Luau::new(&super::chunk_id(&format!("@{path}"))), &[protected_calls(), root], &[])?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bc::jit::llvm::dynamic::Imm;
 
-    fn translate(source: &str) -> Result<Vec<Step>, String> {
+    fn translate(source: &str) -> Result<Vec<Op>, String> {
         let mut rt = Runtime::new();
         let root = rt.compile_proto(source.as_bytes(), "=test").map_err(|e| e.message())?;
-        let adapter = Luau::new("test");
-        let mut out = Vec::new();
-        for (pc, i) in root.insns().filter(|(_, i)| i.is_ext()) {
-            out.extend(adapter.extension(&root, pc, &i)?);
-        }
-        Ok(out)
+        let module = import::module(&Luau::new("test"), &[root], &[])?;
+        let entry = module.init[0];
+        Ok(module.functions[entry].code.iter().map(|i| i.op.clone()).collect())
     }
 
     #[test]
     fn constructor_runs_become_raw_stores() {
-        let steps = translate("local x = ...; local t = {x, 2, x, 4}; return t").unwrap();
-        assert!(matches!(steps[0], Step::Service { service: Service::New, .. }));
-        assert!(matches!(
-            steps[1],
-            Step::Service { service: Service::SetRun, c: 4, imm: Imm::Raw(1), .. }
-        ));
+        let ops = translate("local x = ...; local t = {x, 2, x, 4}; return t").unwrap();
+        assert!(ops.iter().any(|op| matches!(op, Op::New { kind, items, .. } if *kind == abi::MAP && items.is_empty())));
+        assert!(ops.iter().any(|op| matches!(op, Op::SetRun { at: 1, items, .. } if !items.open && items.regs.len() == 4)));
     }
 
     #[test]
     fn open_constructor_run_includes_the_pack() {
-        let steps = translate("local function f(...) return ... end; local x = ...; return {x, f(x)}").unwrap();
-        let run = steps.iter().find_map(|s| match s {
-            Step::Service { service: Service::SetRun, c, imm: Imm::Raw(imm), .. } => Some((*c, *imm)),
-            _ => None,
-        });
-        assert_eq!(run, Some((1, 1 | abi::OPEN_PACK)));
+        let ops = translate("local function f(...) return ... end; local x = ...; return {x, f(x)}").unwrap();
+        assert!(ops.iter().any(|op| matches!(op, Op::SetRun { at: 1, items, .. } if items.open && items.regs.len() == 1)));
     }
 
     #[test]
     fn imports_walk_the_library_path() {
-        let steps = translate("local x = ...; return math.floor(x)").unwrap();
-        assert!(matches!(steps[0], Step::Service { service: Service::GetGlobal, .. }));
-        assert!(matches!(steps[1], Step::Service { service: Service::GetField, .. }));
+        let ops = translate("local x = ...; return math.floor(x)").unwrap();
+        let at = ops.iter().position(|op| matches!(op, Op::GetGlobal { name, .. } if *name == Const::text("math"))).unwrap();
+        assert!(matches!(&ops[at + 1], Op::GetField { name, .. } if *name == Const::text("floor")));
     }
 
     #[test]
@@ -500,8 +486,8 @@ mod tests {
 
     #[test]
     fn the_global_table_is_an_intrinsic() {
-        let steps = translate("return _G.print").unwrap();
-        assert!(matches!(steps[0], Step::Intrinsic { id: Intrinsic::Globals, .. }));
+        let ops = translate("return _G.print").unwrap();
+        assert!(ops.iter().any(|op| matches!(op, Op::Library { id: Intrinsic::Globals, .. })));
     }
 
     #[test]

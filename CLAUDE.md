@@ -59,6 +59,18 @@ Report the findings and resolve them (or schedule a pass to resolve them) as par
   CPython's own test suite (`crates/cpython-test-runner`, checkout via `scripts/cpython-fetch.sh`),
   and differential runs against a local `python3`.
 
+## Ahead-of-time compilation: Lumen IR (`crates/lumen-vm/src/ir`)
+
+- A language ends at Lumen IR. Everything after it (checks, passes, LLVM lowering, runtime) is written
+  once, for every language. Read `docs/lumen-ir.md` before touching a frontend or the lowering.
+- Never lower a language privately: no runtime services, `lumen-codegen` or LLVM in a frontend, no
+  recognizing of instruction sequences, no compiler or parser switch that only AOT uses.
+- Never ask "which language is this?" after the frontend, also not through a rule that only one
+  language sets and that stands for all its habits. A rule names one behavior.
+- An operation that is missing is added to the IR, with its lowering and a case in `ir/tests.rs`.
+- `cargo test -p lumen-vm --features llvm,aot-dynamic-lowering --test boundary` checks this. Never add
+  an exception to it for new code.
+
 ## Native bindings (`crates/lumen-bind`)
 
 - Every native, in every language, is a typed Rust fn/struct declared once with `lumen_bind`

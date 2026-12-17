@@ -181,12 +181,12 @@ impl Context {
     fn text_number(&self, v: &Value) -> Option<Nv> {
         let text = self.display(v, false).ok()?;
         let t = text.trim();
-        let ecma = self.rules().has(Rules::ECMA_COERCION);
-        if t.is_empty() { return ecma.then_some(Nv::Float(0.0)); }
+        let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);
+        if t.is_empty() { return coerces.then_some(Nv::Float(0.0)); }
         if let Ok(i) = t.parse::<i64>() { return Some(Nv::Int(i)); }
         match parse_number(t) {
             Some(f) => Some(Nv::Float(f)),
-            None => ecma.then_some(Nv::Float(f64::NAN)),
+            None => coerces.then_some(Nv::Float(f64::NAN)),
         }
     }
 
@@ -208,9 +208,9 @@ impl Context {
         if let Some(n) = self.plain_number(v) { return Some(n); }
         let rules = self.rules();
         match v.tag() {
-            abi::BOOL if rules.has(Rules::ECMA_COERCION) => Some(Nv::Float(f64::from(u8::from(v.word().bits != 0)))),
-            abi::NIL if rules.has(Rules::ECMA_COERCION) => Some(Nv::Float(f64::NAN)),
-            abi::NULL if rules.has(Rules::ECMA_COERCION) => Some(Nv::Float(0.0)),
+            abi::BOOL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(f64::from(u8::from(v.word().bits != 0)))),
+            abi::NIL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(f64::NAN)),
+            abi::NULL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(0.0)),
             abi::REF if text && rules.has(Rules::TEXT_TO_NUMBER) && v.is_text() => self.text_number(v),
             _ => None,
         }
@@ -263,10 +263,10 @@ impl Context {
             None if v.table_kind() == Some(abi::OBJECT) => match self.converted(v, &[Hook::ToFloat, Hook::ToIndex, Hook::ToInteger])? {
                 Some(n) => self.to_num(&n),
                 None if self.unboxed(v).is_some() => self.to_num(&self.unboxed(v).unwrap_or(Value::NIL)),
-                None if self.rules().has(Rules::ECMA_COERCION) => self.num_of_text(v),
+                None if self.rules().has(Rules::COERCES_TO_NUMBER) => self.num_of_text(v),
                 None => self.raise_with(TYPE, abi::MSG_NUMBER_REQUIRED, alloc::vec![self.kind_name(v)]),
             },
-            None if self.rules().has(Rules::ECMA_COERCION) && v.table_kind().is_some() => self.num_of_text(v),
+            None if self.rules().has(Rules::COERCES_TO_NUMBER) && v.table_kind().is_some() => self.num_of_text(v),
             None => self.raise_with(TYPE, abi::MSG_NUMBER_REQUIRED, alloc::vec![self.kind_name(v)]),
         }
     }
@@ -280,7 +280,7 @@ impl Context {
     pub(super) fn to_int(&self, v: &Value) -> Res<i64> {
         match self.operand(v, true) {
             Some(n) if n.is_int() => Ok(n.int()),
-            Some(n) if self.rules().has(Rules::ECMA_COERCION) => {
+            Some(n) if self.rules().has(Rules::COERCES_TO_NUMBER) => {
                 let f = n.float();
                 Ok(if f.is_nan() { 0 } else { libm::trunc(f).clamp(i64::MIN as f64, i64::MAX as f64) as i64 })
             }
@@ -387,7 +387,7 @@ impl Context {
             if let (Some(x), Some(y)) = (self.operand(a, true), self.operand(b, true)) {
                 return Ok(num_cmp(x, y) == Some(Ordering::Equal));
             }
-            if rules.has(Rules::ECMA_COERCION) && a.table_kind().is_some() != b.table_kind().is_some() {
+            if rules.has(Rules::COERCES_TO_NUMBER) && a.table_kind().is_some() != b.table_kind().is_some() {
                 let (object, other, flip) = if a.table_kind().is_some() { (a, b, false) } else { (b, a, true) };
                 let primitive = match self.converted(object, &[Hook::ToFloat])? {
                     Some(n) => n,
@@ -630,8 +630,8 @@ impl Context {
         #[cfg(feature = "aot-buffer")]
         if let Some(order) = self.frozen_cmp(a, b) { return Ok(Some(order)); }
         if a.is_text() && b.is_text() { return Ok(self.text_order(a, b)); }
-        let ecma = self.rules().has(Rules::ECMA_COERCION);
-        if let (Some(x), Some(y)) = (self.operand(a, ecma), self.operand(b, ecma)) { return Ok(num_cmp(x, y)); }
+        let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);
+        if let (Some(x), Some(y)) = (self.operand(a, coerces), self.operand(b, coerces)) { return Ok(num_cmp(x, y)); }
         if let (Some(ka), Some(kb)) = (a.table_kind(), b.table_kind()) {
             if ka == kb && matches!(ka, abi::LIST | abi::TUPLE) && self.rules().has(Rules::STRUCTURAL_EQUALITY) {
                 let (x, y) = (self.collect(a)?, self.collect(b)?);
@@ -847,7 +847,7 @@ impl Context {
             MOD => fmod(a, b),
             POW => {
                 if zero_throws && a == 0.0 && b < 0.0 { return self.raise(abi::ZERO_DIVISION); }
-                if rules.has(Rules::ECMA_COERCION) { lumen_common::ecma_math::pow(a, b, libm::pow) } else { libm::pow(a, b) }
+                if rules.has(Rules::INDEFINITE_POWER) { lumen_common::ecma_math::pow(a, b, libm::pow) } else { libm::pow(a, b) }
             }
             _ => return self.raise(abi::MALFORMED),
         };
@@ -895,7 +895,7 @@ impl Context {
         }
         if let (Nv::Int32(l), Nv::Int32(r)) = (x, y) { return narrow(l, r).map(int32); }
         if x.is_int() && y.is_int() { return self.wide_bitwise(op, x.int(), y.int()); }
-        if rules.has(Rules::ECMA_COERCION) {
+        if rules.has(Rules::COERCES_TO_NUMBER) {
             let r = narrow(trunc_i32_wrapping(x.float()), trunc_i32_wrapping(y.float()))?;
             return Ok(Value::num(if op == abi::ARITH_USHR { f64::from(r as u32) } else { f64::from(r) }));
         }
@@ -964,7 +964,7 @@ impl Context {
             Some(Nv::Int(i)) => Ok(Value::int(!i)),
             Some(Nv::Int32(i)) => Ok(int32(!i)),
             Some(n) if rules.has(Rules::UNSIGNED_BITS) => Ok(Value::num(f64::from(!(trunc_i32_wrapping(n.float()) as u32)))),
-            Some(n) if rules.has(Rules::ECMA_COERCION) => Ok(Value::num(f64::from(!trunc_i32_wrapping(n.float())))),
+            Some(n) if rules.has(Rules::COERCES_TO_NUMBER) => Ok(Value::num(f64::from(!trunc_i32_wrapping(n.float())))),
             Some(n) => exact_i64(n.float()).map_or_else(|| self.raise(TYPE), |i| Ok(Value::int(!i))),
             None => self.raise(TYPE),
         }

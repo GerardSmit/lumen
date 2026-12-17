@@ -2,7 +2,7 @@
 //! hooks and kind names, and the error classes.
 use lumen_vm::aot_abi::dynamic::{self as abi, Hook, Intrinsic as I};
 use lumen_vm::aot_abi::{ALLOCATION, BOUNDS, ENCODING, MISSING, TYPE};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Global};
+use lumen_vm::ir::{Const, Global};
 
 /// Exception classes, bases first. Each is also the class of a runtime error code.
 const CLASSES: &[(&str, Option<&str>)] = &[

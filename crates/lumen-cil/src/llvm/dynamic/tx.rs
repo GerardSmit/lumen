@@ -1,13 +1,13 @@
-//! The state of one method being lowered, and the step builders every opcode uses.
-use super::emit::{Code, Label};
+//! The state of one method being translated, and what every opcode uses to write its operations.
 use super::Gen;
 use crate::generics::GenericArgs;
 use crate::metadata::{AsmId, IlBody, MethodSignature, SigType};
 use crate::types::{FieldId, MethodId, Prim, TypeId, TypeKind};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Imm, Step};
+use lumen_vm::aot_abi::dynamic::Intrinsic;
+use lumen_vm::ir::{Args, Arith, Builder, Const, Narrow, Op, Results};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 pub(super) const NULL_REFERENCE: u32 = 0x4c00_0c01;
@@ -43,13 +43,11 @@ pub(super) struct Tx<'g, 'r> {
     pub gargs: GenericArgs,
     pub body: Option<Rc<IlBody>>,
     pub sig: Rc<MethodSignature>,
-    pub code: Code,
-    pub out: Vec<Step>,
+    pub code: Builder,
     pub nargs: usize,
     pub s0: usize,
     pub t0: usize,
     pub tp: usize,
-    pub max_reg: usize,
     pub stack: Vec<K>,
     pub arg_rep: Vec<Rep>,
     pub loc_rep: Vec<Rep>,
@@ -70,31 +68,26 @@ pub(super) struct Tx<'g, 'r> {
     pub memory_vars: BTreeSet<usize>,
 }
 
+impl Deref for Tx<'_, '_> {
+    type Target = Builder;
+    fn deref(&self) -> &Builder { &self.code }
+}
+impl DerefMut for Tx<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Builder { &mut self.code }
+}
+
 impl<'g, 'r> Tx<'g, 'r> {
-    pub fn synthetic(g: &'g mut Gen<'r>, name: &str) -> Self {
+    pub fn synthetic(g: &'g mut Gen<'r>, name: &str, nparams: usize) -> Self {
         Tx {
             g, name: name.into(), mid: None, asm: AsmId(0), gargs: GenericArgs::default(), body: None,
-            sig: Rc::new(MethodSignature::empty()), code: Code::default(), out: Vec::new(), nargs: 0, s0: 0, t0: 8, tp: 8,
-            max_reg: 8, stack: Vec::new(), arg_rep: Vec::new(), loc_rep: Vec::new(), cells: BTreeSet::new(), cur_enum: None, lits: BTreeMap::new(), field_handles: BTreeMap::new(), last_elem: None, variables: BTreeMap::new(), elems: BTreeMap::new(), var_elems: BTreeMap::new(), pending_elem: None, memory_vars: BTreeSet::new(),
+            sig: Rc::new(MethodSignature::empty()), code: Builder::new(name, nparams), nargs: nparams, s0: nparams, t0: nparams, tp: nparams,
+            stack: Vec::new(), arg_rep: Vec::new(), loc_rep: Vec::new(), cells: BTreeSet::new(), cur_enum: None, lits: BTreeMap::new(), field_handles: BTreeMap::new(), last_elem: None, variables: BTreeMap::new(), elems: BTreeMap::new(), var_elems: BTreeMap::new(), pending_elem: None, memory_vars: BTreeSet::new(),
         }
     }
-
-    pub fn cut(&mut self) {
-        let steps = std::mem::take(&mut self.out);
-        self.code.emit(steps);
-    }
-
-    pub fn bind(&mut self, l: Label) {
-        self.cut();
-        self.code.bind(l);
-    }
-
-    pub fn label(&mut self) -> Label { self.code.label() }
 
     pub fn tmp(&mut self, n: usize) -> usize {
         let r = self.tp;
         self.tp += n;
-        self.max_reg = self.max_reg.max(self.tp);
         r
     }
 
@@ -106,7 +99,6 @@ impl<'g, 'r> Tx<'g, 'r> {
 
     pub fn depth(&self) -> usize { self.stack.len() }
     pub fn slot(&self, d: usize) -> usize { self.s0 + d }
-    pub fn top(&self) -> usize { self.s0 + self.stack.len() - 1 }
 
     pub fn push(&mut self, k: K) -> usize {
         self.lits.remove(&(self.s0 + self.stack.len()));
@@ -114,7 +106,6 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.variables.remove(&(self.s0 + self.stack.len()));
         self.elems.remove(&(self.s0 + self.stack.len()));
         self.stack.push(k);
-        self.max_reg = self.max_reg.max(self.s0 + self.stack.len() + 1);
         self.s0 + self.stack.len() - 1
     }
 
@@ -127,81 +118,17 @@ impl<'g, 'r> Tx<'g, 'r> {
         Err(format!("{} at IL offset {off:#x}: {what}", self.name))
     }
 
-    // ---- steps ----------------------------------------------------------------------------
-
-    pub fn svc(&mut self, s: Service, a: usize, b: usize, c: usize, imm: u32) {
-        self.out.push(Step::service(s, a, b, c, imm));
-    }
-
-    pub fn svck(&mut self, s: Service, a: usize, b: usize, c: usize, k: Const) {
-        self.out.push(Step::named(s, a, b, c, k));
-    }
-
-    pub fn load(&mut self, dst: usize, value: Const) {
-        self.out.push(Step::Load { dst, value });
-    }
-
-    pub fn copy(&mut self, dst: usize, src: usize) {
-        if dst != src { self.svc(Service::Copy, dst, src, 0, 0); }
-    }
-
-    pub fn arith(&mut self, dst: usize, b: usize, c: usize, op: u32) {
-        self.svc(Service::Arith, dst, b, c, op);
-    }
-
-    pub fn arith_k(&mut self, dst: usize, b: usize, k: Const, op: u32) {
-        let t = self.tmp(1);
-        self.load(t, k);
-        self.arith(dst, b, t, op);
-    }
-
-    pub fn compare(&mut self, dst: usize, b: usize, c: usize, op: u32) {
-        self.svc(Service::Compare, dst, b, c, op);
-    }
-
-    pub fn convert(&mut self, dst: usize, src: usize, tag: u32, mode: u32) {
-        self.svc(Service::Convert, dst, src, mode as usize, tag);
-    }
-
-    pub fn intr(&mut self, dst: usize, id: Intrinsic, first: usize, count: usize) {
-        self.out.push(Step::Intrinsic { dst, id, first, count });
-    }
-
-    pub fn get_field(&mut self, dst: usize, obj: usize, name: &str) {
-        self.svck(Service::GetField, dst, obj, 0, text(name));
-    }
-
-    pub fn set_field(&mut self, obj: usize, name: &str, src: usize) {
-        self.svck(Service::SetField, src, obj, 0, text(name));
-    }
-
-    pub fn get_global(&mut self, dst: usize, name: &str) {
-        self.svck(Service::GetGlobal, dst, 0, 0, text(name));
-    }
+    // ---- operations ------------------------------------------------------------------------
 
     /// A global that may be unset: nil instead of an error.
     pub fn get_global_or_nil(&mut self, dst: usize, name: &str) {
-        self.svck(Service::GetGlobal, dst, 0, 1, text(name));
+        self.emit(Op::GetGlobal { dst, name: name.into(), optional: true });
     }
 
-    pub fn set_global(&mut self, src: usize, name: &str) {
-        self.svck(Service::SetGlobal, src, 0, 0, text(name));
-    }
-
-    pub fn branch(&mut self, test: usize, when: bool, target: Label) {
-        self.out.push(Step::Branch { test, when, target });
-    }
-
-    pub fn branch_nil(&mut self, test: usize, when: bool, target: Label) {
-        self.out.push(Step::BranchNil { test, when, empty: false, target });
-    }
-
-    pub fn jump(&mut self, target: Label) {
-        self.out.push(Step::Jump { target });
-    }
-
-    pub fn fail(&mut self, code: u32) {
-        self.svc(Service::Fail, 0, 0, 0, code);
+    /// Run `w` with the arguments behind it. The result, if wanted, replaces it.
+    pub fn call_at(&mut self, w: usize, nargs: usize, result: bool) {
+        let results = if result { Results::one(w) } else { Results::NONE };
+        self.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, nargs), results });
     }
 
     pub fn null_check(&mut self, reg: usize) {
@@ -211,11 +138,11 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.bind(ok);
     }
 
-    pub fn int32(&mut self, dst: usize, n: i32) { self.load(dst, Const::Int32(n)); }
+    pub fn int32(&mut self, dst: usize, n: i32) { self.constant(dst, Const::Int32(n)); }
 
     /// `R(dst) = INT32 0 or 1` from a BOOL.
     pub fn bool_to_int(&mut self, dst: usize, src: usize) {
-        self.convert(dst, src, abi::INT32, 0);
+        self.convert(dst, src, abi::INT32, Narrow::Wrap);
     }
 
     // ---- types ----------------------------------------------------------------------------
@@ -333,7 +260,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub fn default(&mut self, dst: usize, rep: Rep) -> Result<(), String> {
         match rep {
             Rep::Struct(t) => self.new_struct(dst, t),
-            _ => { self.load(dst, Self::default_const(rep)); Ok(()) }
+            _ => { self.constant(dst, Self::default_const(rep)); Ok(()) }
         }
     }
 
@@ -356,7 +283,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (len, list) = (self.tmp(1), self.tmp(1));
         self.int32(len, n as i32);
         let fill = if rep.is_struct() { Const::Nil } else { Self::default_const(rep) };
-        self.svck(Service::NewFilled, list, len, 0, fill);
+        self.emit(Op::NewFilled { dst: list, count: len, fill });
         let name = self.field_name(*f);
         self.set_field(obj, &name, list);
         Ok(())
@@ -366,7 +293,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub fn new_instance(&mut self, dst: usize, t: TypeId, kind: u32) -> Result<(), String> {
         let c = self.tmp(1);
         self.class_of(c, t);
-        self.svc(Service::NewObject, dst, c, 0, kind);
+        self.emit(Op::NewObject { dst, kind, proto: c });
         let fields = self.instance_fields(t);
         for &f in &fields {
             let rep = self.field_rep(f)?;
@@ -398,10 +325,10 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// Wrap to the width of a stored representation.
     pub fn narrow(&mut self, reg: usize, rep: Rep) {
         match rep {
-            Rep::I1 => { self.convert(reg, reg, abi::INT32, 0); self.arith_k(reg, reg, Const::Int32(24), abi::ARITH_SHL); self.arith_k(reg, reg, Const::Int32(24), abi::ARITH_SHR); }
-            Rep::I2 => { self.convert(reg, reg, abi::INT32, 0); self.arith_k(reg, reg, Const::Int32(16), abi::ARITH_SHL); self.arith_k(reg, reg, Const::Int32(16), abi::ARITH_SHR); }
-            Rep::U1 => { self.convert(reg, reg, abi::INT32, 0); self.arith_k(reg, reg, Const::Int32(0xff), abi::ARITH_AND); }
-            Rep::U2 | Rep::Char => { self.convert(reg, reg, abi::INT32, 0); self.arith_k(reg, reg, Const::Int32(0xffff), abi::ARITH_AND); }
+            Rep::I1 => { self.convert(reg, reg, abi::INT32, Narrow::Wrap); self.binary(reg, Arith::Shl, reg, Const::Int32(24)); self.binary(reg, Arith::Shr, reg, Const::Int32(24)); }
+            Rep::I2 => { self.convert(reg, reg, abi::INT32, Narrow::Wrap); self.binary(reg, Arith::Shl, reg, Const::Int32(16)); self.binary(reg, Arith::Shr, reg, Const::Int32(16)); }
+            Rep::U1 => { self.convert(reg, reg, abi::INT32, Narrow::Wrap); self.binary(reg, Arith::And, reg, Const::Int32(0xff)); }
+            Rep::U2 | Rep::Char => { self.convert(reg, reg, abi::INT32, Narrow::Wrap); self.binary(reg, Arith::And, reg, Const::Int32(0xffff)); }
             _ => {}
         }
     }
@@ -409,11 +336,11 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// Convert a library result to the representation of the .NET type.
     pub fn normalize(&mut self, reg: usize, rep: Rep) {
         match rep {
-            Rep::Bool => { self.convert(reg, reg, abi::INT32, 0); }
-            Rep::Char | Rep::I1 | Rep::U1 | Rep::I2 | Rep::U2 | Rep::I4 | Rep::U4 => self.convert(reg, reg, abi::INT32, 0),
-            Rep::I8 | Rep::U8 | Rep::N => self.convert(reg, reg, abi::INT, 0),
-            Rep::R4 => self.convert(reg, reg, abi::FLOAT32, 0),
-            Rep::R8 => self.convert(reg, reg, abi::NUM, 0),
+            Rep::Bool => { self.convert(reg, reg, abi::INT32, Narrow::Wrap); }
+            Rep::Char | Rep::I1 | Rep::U1 | Rep::I2 | Rep::U2 | Rep::I4 | Rep::U4 => self.convert(reg, reg, abi::INT32, Narrow::Wrap),
+            Rep::I8 | Rep::U8 | Rep::N => self.convert(reg, reg, abi::INT, Narrow::Wrap),
+            Rep::R4 => self.convert(reg, reg, abi::FLOAT32, Narrow::Wrap),
+            Rep::R8 => self.convert(reg, reg, abi::NUM, Narrow::Wrap),
             _ => {}
         }
     }
@@ -423,17 +350,17 @@ impl<'g, 'r> Tx<'g, 'r> {
         if let Some(&r) = self.variables.get(&addr) { return self.copy(dst, r); }
         let (pair, end) = (self.label(), self.label());
         let flag = self.tmp(1);
-        self.intr(flag, Intrinsic::IsList, addr, 1);
+        self.library(flag, Intrinsic::IsList, [addr]);
         self.branch(flag, true, pair);
-        self.svc(Service::GetCell, dst, addr, 0, 0);
+        self.emit(Op::GetCell { dst, cell: addr, unset: false });
         self.jump(end);
         self.bind(pair);
         let (k, t, key) = (self.tmp(1), self.tmp(1), self.tmp(1));
         self.int32(k, 0);
-        self.svc(Service::GetIndex, t, addr, k, 0);
+        self.emit(Op::GetIndex { dst: t, on: addr, key: k });
         self.int32(k, 1);
-        self.svc(Service::GetIndex, key, addr, k, 0);
-        self.svc(Service::GetIndex, dst, t, key, 0);
+        self.emit(Op::GetIndex { dst: key, on: addr, key: k });
+        self.emit(Op::GetIndex { dst, on: t, key });
         self.bind(end);
     }
 
@@ -442,17 +369,17 @@ impl<'g, 'r> Tx<'g, 'r> {
         if let Some(&r) = self.variables.get(&addr) { return self.copy(r, src); }
         let (pair, end) = (self.label(), self.label());
         let flag = self.tmp(1);
-        self.intr(flag, Intrinsic::IsList, addr, 1);
+        self.library(flag, Intrinsic::IsList, [addr]);
         self.branch(flag, true, pair);
-        self.svc(Service::SetCell, addr, src, 0, 0);
+        self.emit(Op::SetCell { cell: addr, src });
         self.jump(end);
         self.bind(pair);
         let (k, t, key) = (self.tmp(1), self.tmp(1), self.tmp(1));
         self.int32(k, 0);
-        self.svc(Service::GetIndex, t, addr, k, 0);
+        self.emit(Op::GetIndex { dst: t, on: addr, key: k });
         self.int32(k, 1);
-        self.svc(Service::GetIndex, key, addr, k, 0);
-        self.svc(Service::SetIndex, src, t, key, 0);
+        self.emit(Op::GetIndex { dst: key, on: addr, key: k });
+        self.emit(Op::SetIndex { on: t, key, src });
         self.bind(end);
     }
 
@@ -461,7 +388,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         let p = self.tmp(2);
         self.copy(p, table);
         self.copy(p + 1, key);
-        self.svc(Service::New, dst, p, 2, abi::LIST);
+        self.emit(Op::New { dst, kind: abi::LIST, items: vec![p, p + 1] });
     }
 
     /// Run the type's static constructor once, unless this code already runs inside it.
@@ -480,18 +407,14 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (done, f) = (self.label(), self.tmp(1));
         self.get_global(f, &flag);
         self.branch(f, true, done);
-        self.load(f, Const::Bool(true));
-        self.set_global(f, &flag);
+        self.constant(f, Const::Bool(true));
+        self.set_global(&flag, f);
         let w = self.tmp(1);
-        self.out.push(Step::Service { service: Service::Closure, a: w as u32, b: 0, c: 0, imm: Imm::Function(key) });
-        self.svc(Service::Call, w, 1, 1, 0);
+        self.emit(Op::Closure { dst: w, function: key, captures: vec![] });
+        self.emit(Op::Call { callee: w, receiver: None, args: Args::none(), results: Results::NONE });
         self.bind(done);
         Ok(())
     }
-}
-
-pub(super) fn text(s: &str) -> Const {
-    Const::Text(s.as_bytes().to_vec())
 }
 
 /// A type's name without its generic arguments.

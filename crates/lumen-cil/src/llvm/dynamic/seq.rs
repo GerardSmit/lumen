@@ -1,16 +1,14 @@
 //! Enumeration: enumerators over library collections, key-value pairs and the
 //! iteration hooks that let the library iterate user types.
 use super::calls::Fw;
-use super::tx::{text, Tx};
+use super::tx::Tx;
 use super::Gen;
 use crate::types::{MethodId, MethodImpl, TypeId, TypeKind};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Imm, Step};
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{Args, Compare, Const, Narrow, Op, Results};
 
-const EQ: u32 = 0;
 const STACK_NAME: &str = "System.Collections.Generic.Stack`1";
-const GT: u32 = 4;
 const ITERATOR_KEY: &str = "i";
 const SOURCE_KEY: &str = "s";
 const LENGTH_KEY: &str = "n";
@@ -48,36 +46,36 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub fn enum_new(&mut self, dst: usize, src: usize) {
         let (p, it, e, tg, k, f, not_map) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label());
         self.copy(p, src);
-        self.intr(tg, I::TagOf, src, 1);
+        self.library(tg, I::TagOf, [src]);
         self.int32(k, (abi::REF + 1 + u32::from(abi::ON_MAP)) as i32);
-        self.compare(f, tg, k, EQ);
+        self.compare(f, Compare::Eq, tg, k);
         self.branch(f, false, not_map);
         self.map_items(p, src);
         self.bind(not_map);
-        self.intr(it, I::Iterator, p, 1);
-        self.svc(Service::New, e, e, 0, abi::MAP);
+        self.library(it, I::Iterator, [p]);
+        self.emit(Op::New { dst: e, kind: abi::MAP, items: vec![] });
         let key = self.tmp(1);
-        self.load(key, text(ITERATOR_KEY));
-        self.svc(Service::SetIndex, it, e, key, 0);
+        self.constant(key, Const::text(ITERATOR_KEY));
+        self.emit(Op::SetIndex { on: e, key, src: it });
         let (track, skip, len) = (self.label(), self.label(), self.tmp(1));
         for on in [abi::ON_LIST, abi::ON_MAP, abi::ON_SET] {
             self.int32(k, (abi::REF + 1 + u32::from(on)) as i32);
-            self.compare(f, tg, k, EQ);
+            self.compare(f, Compare::Eq, tg, k);
             self.branch(f, true, track);
         }
         self.jump(skip);
         self.bind(track);
-        self.intr(len, I::Length, src, 1);
-        self.load(key, text(LENGTH_KEY));
-        self.svc(Service::SetIndex, len, e, key, 0);
-        self.load(key, text(SOURCE_KEY));
-        self.svc(Service::SetIndex, src, e, key, 0);
+        self.library(len, I::Length, [src]);
+        self.constant(key, Const::text(LENGTH_KEY));
+        self.emit(Op::SetIndex { on: e, key, src: len });
+        self.constant(key, Const::text(SOURCE_KEY));
+        self.emit(Op::SetIndex { on: e, key, src });
         self.int32(k, (abi::REF + 1 + u32::from(abi::ON_LIST)) as i32);
-        self.compare(f, tg, k, EQ);
+        self.compare(f, Compare::Eq, tg, k);
         self.branch(f, true, skip);
-        self.load(key, text(GROWTH_KEY));
+        self.constant(key, Const::text(GROWTH_KEY));
         self.int32(len, 1);
-        self.svc(Service::SetIndex, len, e, key, 0);
+        self.emit(Op::SetIndex { on: e, key, src: len });
         self.bind(skip);
         self.copy(dst, e);
     }
@@ -85,22 +83,22 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// `R(reg)` = the elements of the list in `R(reg)` in the order enumeration shows them: a stack yields its top first.
     pub fn enumeration_order(&mut self, reg: usize) {
         let (tg, k, f, name, want, done) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label());
-        self.intr(tg, I::TagOf, reg, 1);
+        self.library(tg, I::TagOf, [reg]);
         self.int32(k, (abi::REF + 1 + u32::from(abi::ON_LIST)) as i32);
-        self.compare(f, tg, k, EQ);
+        self.compare(f, Compare::Eq, tg, k);
         self.branch(f, false, done);
-        self.intr(name, I::ClassName, reg, 1);
-        self.load(want, text(STACK_NAME));
-        self.compare(f, name, want, EQ);
+        self.library(name, I::ClassName, [reg]);
+        self.constant(want, Const::text(STACK_NAME));
+        self.compare(f, Compare::Eq, name, want);
         self.branch(f, false, done);
-        self.intr(reg, I::ListReversed, reg, 1);
+        self.library(reg, I::ListReversed, [reg]);
         self.bind(done);
     }
 
     /// An enumerator over the elements of `R(src)` in last-in-first-out order.
     pub fn enum_new_reversed(&mut self, dst: usize, src: usize) {
         let r = self.tmp(1);
-        self.intr(r, I::ListReversed, src, 1);
+        self.library(r, I::ListReversed, [src]);
         self.enum_new(dst, r);
     }
 
@@ -108,23 +106,23 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn check_unchanged(&mut self, e: usize) {
         let (p, src, before, now, c, ok) = (self.tmp(3), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label());
         self.copy(p, e);
-        self.load(p + 1, text(SOURCE_KEY));
-        self.load(p + 2, Const::Nil);
-        self.intr(src, I::MapGet, p, 3);
+        self.constant(p + 1, Const::text(SOURCE_KEY));
+        self.constant(p + 2, Const::Nil);
+        self.library(src, I::MapGet, [p, p + 1, p + 2]);
         self.branch_nil(src, true, ok);
-        self.load(p + 1, text(LENGTH_KEY));
-        self.intr(before, I::MapGet, p, 3);
-        self.intr(now, I::Length, src, 1);
+        self.constant(p + 1, Const::text(LENGTH_KEY));
+        self.library(before, I::MapGet, [p, p + 1, p + 2]);
+        self.library(now, I::Length, [src]);
         let (strict, bad) = (self.label(), self.label());
-        self.load(p + 1, text(GROWTH_KEY));
+        self.constant(p + 1, Const::text(GROWTH_KEY));
         let growth = self.tmp(1);
-        self.intr(growth, I::MapGet, p, 3);
+        self.library(growth, I::MapGet, [p, p + 1, p + 2]);
         self.branch_nil(growth, true, strict);
-        self.compare(c, now, before, GT);
+        self.compare(c, Compare::Gt, now, before);
         self.branch(c, true, bad);
         self.jump(ok);
         self.bind(strict);
-        self.compare(c, now, before, EQ);
+        self.compare(c, Compare::Eq, now, before);
         self.branch(c, true, ok);
         self.bind(bad);
         self.throw_new("System.InvalidOperationException", MODIFIED);
@@ -141,30 +139,30 @@ impl<'g, 'r> Tx<'g, 'r> {
             Seq::Dispose => {
                 let (p, it) = (self.tmp(2), self.tmp(1));
                 self.copy(p, a0);
-                self.load(p + 1, text(ITERATOR_KEY));
-                self.intr(it, I::RawGet, p, 2);
+                self.constant(p + 1, Const::text(ITERATOR_KEY));
+                self.library(it, I::RawGet, [p, p + 1]);
                 self.close_iter(it);
             }
             Seq::Current => {
                 let k = self.tmp(1);
-                self.load(k, text(CURRENT_KEY));
-                self.svc(Service::GetIndex, a0, a0, k, 0);
+                self.constant(k, Const::text(CURRENT_KEY));
+                self.emit(Op::GetIndex { dst: a0, on: a0, key: k });
             }
             Seq::MoveNext => {
                 let (key, it, p, v, tg, hole, c) = (self.tmp(1), self.tmp(1), self.tmp(2), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
                 let (done, end) = (self.label(), self.label());
                 self.check_unchanged(a0);
-                self.load(key, text(ITERATOR_KEY));
-                self.svc(Service::GetIndex, it, a0, key, 0);
+                self.constant(key, Const::text(ITERATOR_KEY));
+                self.emit(Op::GetIndex { dst: it, on: a0, key });
                 self.copy(p, it);
-                self.load(p + 1, Const::Hole);
-                self.intr(v, I::Next, p, 2);
-                self.intr(tg, I::TagOf, v, 1);
+                self.constant(p + 1, Const::Hole);
+                self.library(v, I::Next, [p, p + 1]);
+                self.library(tg, I::TagOf, [v]);
                 self.int32(hole, abi::HOLE as i32);
-                self.compare(c, tg, hole, EQ);
+                self.compare(c, Compare::Eq, tg, hole);
                 self.branch(c, true, done);
-                self.load(key, text(CURRENT_KEY));
-                self.svc(Service::SetIndex, v, a0, key, 0);
+                self.constant(key, Const::text(CURRENT_KEY));
+                self.emit(Op::SetIndex { on: a0, key, src: v });
                 self.int32(a0, 1);
                 self.jump(end);
                 self.bind(done);
@@ -180,9 +178,9 @@ impl<'g, 'r> Tx<'g, 'r> {
         &mut self, what: Seq, a0: usize, user: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         let (library, end, tg, k, f) = (self.label(), self.label(), self.tmp(1), self.tmp(1), self.tmp(1));
-        self.intr(tg, I::TagOf, a0, 1);
+        self.library(tg, I::TagOf, [a0]);
         self.int32(k, USER_TAG);
-        self.compare(f, tg, k, EQ);
+        self.compare(f, Compare::Eq, tg, k);
         self.branch(f, false, library);
         let query = self.tmp(1);
         self.is_query(query, a0);
@@ -224,8 +222,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                     return Ok(true);
                 }
                 (r, "get_Count") if r.contains("Collection") && !super::keys::from_il(owner) => {
-                    self.intr(a0, I::Length, a0, 1);
-                    self.convert(a0, a0, abi::INT32, 0);
+                    self.library(a0, I::Length, [a0]);
+                    self.convert(a0, a0, abi::INT32, Narrow::Wrap);
                     return Ok(true);
                 }
                 (r, "get_Key") if r.starts_with("KeyValuePair") => {
@@ -242,7 +240,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.copy(p, a0 + 1);
                     self.copy(p + 1, a0 + 2);
                     let pair = self.tmp(1);
-                    self.svc(Service::New, pair, p, 2, abi::LIST);
+                    self.emit(Op::New { dst: pair, kind: abi::LIST, items: vec![p, p + 1] });
                     self.store_through(a0, pair);
                     return Ok(true);
                 }
@@ -269,7 +267,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn pair_item(&mut self, a0: usize, at: i32) {
         let k = self.tmp(1);
         self.int32(k, at);
-        self.svc(Service::GetIndex, a0, a0, k, 0);
+        self.emit(Op::GetIndex { dst: a0, on: a0, key: k });
     }
 }
 
@@ -292,10 +290,10 @@ impl<'r> Gen<'r> {
             let key = self.want(get)?;
             let wrapper = self.synth(&format!("$iterate#{}", get.0), 1, |tx| {
                 let w = tx.tmp(2);
-                tx.out.push(Step::Service { service: Service::Closure, a: w as u32, b: 0, c: 0, imm: Imm::Function(key) });
+                tx.emit(Op::Closure { dst: w, function: key, captures: vec![] });
                 tx.copy(w + 1, 0);
-                tx.svc(Service::Call, w, 2, 2, 0);
-                tx.out.push(Step::Return { src: Some(w) });
+                tx.emit(Op::Call { callee: w, receiver: None, args: Args::one(w + 1), results: Results::one(w) });
+                tx.emit(Op::Return { values: Args::one(w) });
                 Ok(())
             })?;
             self.methods.entry(t).or_default().push((ITERATE_HOOK.to_string(), wrapper));
@@ -310,14 +308,14 @@ impl<'r> Gen<'r> {
             let cur_key = self.want(cur)?;
             let wrapper = self.synth(&format!("$next#{}", step.0), 1, |tx| {
                 let (w, c, done) = (tx.tmp(2), tx.tmp(2), tx.label());
-                tx.out.push(Step::Service { service: Service::Closure, a: w as u32, b: 0, c: 0, imm: Imm::Function(step_key) });
+                tx.emit(Op::Closure { dst: w, function: step_key, captures: vec![] });
                 tx.copy(w + 1, 0);
-                tx.svc(Service::Call, w, 2, 2, 0);
+                tx.emit(Op::Call { callee: w, receiver: None, args: Args::one(w + 1), results: Results::one(w) });
                 tx.branch(w, false, done);
-                tx.out.push(Step::Service { service: Service::Closure, a: c as u32, b: 0, c: 0, imm: Imm::Function(cur_key) });
+                tx.emit(Op::Closure { dst: c, function: cur_key, captures: vec![] });
                 tx.copy(c + 1, 0);
-                tx.svc(Service::Call, c, 2, 2, 0);
-                tx.out.push(Step::Return { src: Some(c) });
+                tx.emit(Op::Call { callee: c, receiver: None, args: Args::one(c + 1), results: Results::one(c) });
+                tx.emit(Op::Return { values: Args::one(c) });
                 tx.bind(done);
                 tx.fail(abi::STOPPED);
                 Ok(())

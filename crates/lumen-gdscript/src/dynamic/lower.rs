@@ -1,40 +1,34 @@
-//! Extension opcodes and the core opcodes whose GDScript semantics differ, as steps.
+//! Operations for the extension opcodes and for the core opcodes whose GDScript semantics differ.
 
-use lumen_vm::aot_abi::dynamic::{self as abi, Intrinsic, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Step};
-use lumen_vm::bytecode::{Insn, Op, Proto};
+use lumen_vm::aot_abi::dynamic::{self as abi, Intrinsic};
+use lumen_vm::bytecode::{Insn, Op as Core, Proto};
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, Narrow, Op, Operand, Over, Results};
 
 use super::plan::{value_type_named, value_type_of_id, zero_vector, ClassRef, Handle, Plan, VALUE_TYPES};
-use crate::host::shape_table::Kind;
-use super::steps::{self, class_global, raw_field_key, raw_static_key, Emit, ITER_STATE};
+use super::steps::{self, class_global, load_handle, raw_field_key, raw_static_key, spec, Out, ITER_STATE};
 use super::Gd;
+use crate::host::shape_table::Kind;
 use crate::lang::{ext, op_from};
 use crate::ops::Op as BinOp;
 use crate::runtime::Runtime;
 use crate::types::TypeSpec;
 use crate::value::{vt, Value};
 
-type Lowered = Result<(Vec<Step>, usize), String>;
-
-const CMP_EQ: u32 = 0;
-const CMP_GE: u32 = 5;
-const ARITH_SUB: u32 = 1;
-
-fn code_test(e: &mut Emit, x: usize, dst: usize, code: i64) {
+fn code_test(e: &mut Out<'_>, x: usize, dst: usize, code: i64) {
     let t = e.regs(2);
-    e.intrinsic(t, Intrinsic::TypeCode, x, 1);
-    e.load(t + 1, Const::Int(code));
-    e.svc(Service::Compare, dst, t, t + 1, CMP_EQ);
+    e.library(t, Intrinsic::TypeCode, [x]);
+    e.constant(t + 1, Const::Int(code));
+    e.emit(Op::Compare { dst, op: Compare::Eq, lhs: t, rhs: t + 1 });
 }
 
 /// The language conversion of `R(b)`, then the representation the target type requires.
-fn convert(e: &mut Emit, a: usize, b: usize, id: Intrinsic, tag: u32) {
-    e.intrinsic(a, id, b, 1);
-    e.svc(Service::Convert, a, a, 0, tag);
+fn convert(e: &mut Out<'_>, a: usize, b: usize, id: Intrinsic, tag: u32) {
+    e.library(a, id, [b]);
+    e.emit(Op::Convert { dst: a, src: a, to: tag, narrow: Narrow::Wrap });
 }
 
 /// Label the collection in `a` with the element types of its static type.
-pub(super) fn label_elements(e: &mut Emit, plan: &Plan, a: usize, t: &TypeSpec) {
+pub(super) fn label_elements(e: &mut Out<'_>, plan: &Plan, a: usize, t: &TypeSpec) {
     let code = |t: &TypeSpec| t.builtin_id().unwrap_or(0);
     let (key, value, mode) = match t {
         TypeSpec::Array(el) => {
@@ -70,17 +64,17 @@ pub(super) fn label_elements(e: &mut Emit, plan: &Plan, a: usize, t: &TypeSpec) 
         TypeSpec::Array(el) => match &**el {
             TypeSpec::Object(g) => match plan.ref_of(g) {
                 Some(Handle::Global(name)) => e.get_global(r + 5, name),
-                _ => e.load(r + 5, Const::Nil),
+                _ => e.constant(r + 5, Const::Nil),
             },
-            _ => e.load(r + 5, Const::Nil),
+            _ => e.constant(r + 5, Const::Nil),
         },
-        _ => e.load(r + 5, Const::Nil),
+        _ => e.constant(r + 5, Const::Nil),
     }
-    e.load(r + 1, Const::Int(key));
-    e.load(r + 2, Const::Int(value));
-    e.load(r + 3, Const::Int(0));
-    e.load(r + 4, Const::Int(mode));
-    e.intrinsic(a, Intrinsic::TypeLabel, r, 6);
+    e.constant(r + 1, Const::Int(key));
+    e.constant(r + 2, Const::Int(value));
+    e.constant(r + 3, Const::Int(0));
+    e.constant(r + 4, Const::Int(mode));
+    e.library(a, Intrinsic::TypeLabel, [r, r + 1, r + 2, r + 3, r + 4, r + 5]);
 }
 
 fn kind_code(kind: u8) -> i64 {
@@ -96,14 +90,14 @@ impl Gd {
         p.consts.get(k).and_then(Value::as_text).map(str::to_owned).ok_or_else(|| "a member name that is not text".to_owned())
     }
 
-    fn type_test(&self, e: &mut Emit, t: &TypeSpec, x: usize, dst: usize) -> Result<(), String> {
-        let instance_of = |e: &mut Emit, class: &str| {
+    fn type_test(&self, e: &mut Out<'_>, t: &TypeSpec, x: usize, dst: usize) -> Result<(), String> {
+        let instance_of = |e: &mut Out<'_>, class: &str| {
             let r = e.reg();
             e.get_global(r, class);
-            e.svc(Service::InstanceOf, dst, x, r, 0);
+            e.emit(Op::InstanceOf { dst, src: x, class: r });
         };
         match t {
-            TypeSpec::Variant => e.load(dst, Const::Bool(true)),
+            TypeSpec::Variant => e.constant(dst, Const::Bool(true)),
             TypeSpec::Builtin(id) => match *id {
                 vt::NIL => code_test(e, x, dst, 0),
                 vt::BOOL => code_test(e, x, dst, 3),
@@ -126,39 +120,37 @@ impl Gd {
             TypeSpec::Object(g) => {
                 let h = self.plan.ref_of(g).ok_or("a type test against an unregistered class")?.clone();
                 let r = e.reg();
-                e.load_handle(r, &h);
-                e.svc(Service::InstanceOf, dst, x, r, 0);
+                load_handle(e, r, &h);
+                e.emit(Op::InstanceOf { dst, src: x, class: r });
             }
             _ => return Err("a type test against this type".into()),
         }
         Ok(())
     }
 
-    pub(super) fn lower_ext(&self, p: &Proto<Runtime>, pc: usize, i: &Insn) -> Lowered {
-        let base = usize::from(p.max_stack);
+    pub(super) fn lower_ext(&self, p: &Proto<Runtime>, pc: usize, i: &Insn, e: &mut Out<'_>) -> Result<(), String> {
         let next = pc + usize::from(i.len);
         let (a, b, c) = (i.a(), i.b(), i.c());
         let aux = i.aux as usize;
-        let mut e = Emit::new(base);
         match i.opcode() {
-            ext::MODULE => return Ok(steps::module(&self.plan, base)),
-            ext::NEW => return Ok(steps::instance(&self.plan, aux, base, usize::from(p.nparams))),
-            ext::VNEW => return Ok(steps::value(aux, base, usize::from(p.nparams), next)),
+            ext::MODULE => return steps::module(e, &self.plan),
+            ext::NEW => return steps::instance(e, &self.plan, aux, usize::from(p.nparams)),
+            ext::VNEW => return steps::value(e, aux, usize::from(p.nparams), next),
             ext::UTIL => {
                 let arg = 0;
                 match aux {
                     n if n >= 0x100 && n & 0xff == super::CALLABLE_FORWARD as usize => {
                         let name = self.plan.callable_names.get(n >> 8).ok_or("a utility callable that is not registered")?;
                         let t = e.regs(3);
-                        e.svc(Service::RestList, t, 0, 0, 0);
+                        e.emit(Op::RestList { dst: t, tuple: false });
                         e.get_global(t + 1, name);
-                        e.svc(Service::CallList, t + 2, t + 1, t, 0);
+                        e.emit(Op::CallList { dst: t + 2, callee: t + 1, list: t, names: None });
                         e.copy(a, t + 2);
                     }
                     0..=2 => {
                         let id = [Intrinsic::Floor, Intrinsic::Ceil, Intrinsic::Round][aux];
-                        e.intrinsic(a, id, arg, 1);
-                        e.svc(Service::Convert, a, a, 0, abi::INT);
+                        e.library(a, id, [arg]);
+                        e.emit(Op::Convert { dst: a, src: a, to: abi::INT, narrow: Narrow::Wrap });
                     }
                     3 => {
                         let t = e.reg();
@@ -174,86 +166,86 @@ impl Gd {
                             (kind_code(abi::ON_FUNCTION), vt::CALLABLE),
                         ];
                         for (code, id) in cases {
-                            e.load(a, Const::Int(id));
-                            code_test(&mut e, arg, t, code);
-                            e.push(Step::Branch { test: t, when: true, target: next });
+                            e.constant(a, Const::Int(id));
+                            code_test(e, arg, t, code);
+                            e.emit(Op::Branch { test: t, when: true, to: next });
                         }
                         for v in VALUE_TYPES {
                             let id = vt::by_name(v.name).ok_or("a vector type without a type id")?;
                             let g = e.reg();
-                            e.load(a, Const::Int(id));
+                            e.constant(a, Const::Int(id));
                             e.get_global(g, &format!("@v.{}", v.name));
-                            e.svc(Service::InstanceOf, t, arg, g, 0);
-                            e.push(Step::Branch { test: t, when: true, target: next });
+                            e.emit(Op::InstanceOf { dst: t, src: arg, class: g });
+                            e.emit(Op::Branch { test: t, when: true, to: next });
                         }
-                        e.load(a, Const::Int(vt::OBJECT));
+                        e.constant(a, Const::Int(vt::OBJECT));
                     }
                     4 => {
                         let t = e.regs(3);
-                        e.svc(Service::RestList, t, 0, 0, 0);
-                        e.intrinsic(t, Intrinsic::ListTruncateNumbers, t, 1);
-                        e.load(t + 1, Const::Native(Intrinsic::Range));
-                        e.svc(Service::CallList, t + 2, t + 1, t, 0);
-                        e.intrinsic(a, Intrinsic::ListFrom, t + 2, 1);
+                        e.emit(Op::RestList { dst: t, tuple: false });
+                        e.library(t, Intrinsic::ListTruncateNumbers, [t]);
+                        e.constant(t + 1, Const::Native(Intrinsic::Range));
+                        e.emit(Op::CallList { dst: t + 2, callee: t + 1, list: t, names: None });
+                        e.library(a, Intrinsic::ListFrom, [t + 2]);
                     }
                     7 => {
-                        e.load(a, Const::Nil);
-                        e.push(Step::BranchNil { test: 0, when: true, empty: false, target: next });
-                        e.svc(Service::GetIndex, a, 0, 1, 0);
+                        e.constant(a, Const::Nil);
+                        e.emit(Op::BranchNil { test: 0, when: true, empty: false, to: next });
+                        e.emit(Op::GetIndex { dst: a, on: 0, key: 1 });
                     }
                     n if n >= 0x100 && n & 0xff == super::PACKED_NEW as usize => {
                         let t = e.regs(3);
-                        e.svc(Service::RestList, t, 0, 0, 0);
-                        e.load(t + 1, Const::Native(Intrinsic::ListFrom));
-                        e.svc(Service::CallList, a, t + 1, t, 0);
-                        label_elements(&mut e, &self.plan, a, &TypeSpec::Builtin((n >> 8) as i64));
+                        e.emit(Op::RestList { dst: t, tuple: false });
+                        e.constant(t + 1, Const::Native(Intrinsic::ListFrom));
+                        e.emit(Op::CallList { dst: a, callee: t + 1, list: t, names: None });
+                        label_elements(e, &self.plan, a, &TypeSpec::Builtin((n >> 8) as i64));
                     }
                     8 => {
                         let t = e.regs(2);
-                        e.intrinsic(a, Intrinsic::IsShared, arg, 1);
-                        e.push(Step::Branch { test: a, when: false, target: next });
+                        e.library(a, Intrinsic::IsShared, [arg]);
+                        e.emit(Op::Branch { test: a, when: false, to: next });
                         e.get_global(t, "@freed");
-                        e.svc(Service::InstanceOf, t, arg, t, 0);
-                        e.load(t + 1, Const::Bool(false));
-                        e.svc(Service::Compare, a, t, t + 1, CMP_EQ);
+                        e.emit(Op::InstanceOf { dst: t, src: arg, class: t });
+                        e.constant(t + 1, Const::Bool(false));
+                        e.emit(Op::Compare { dst: a, op: Compare::Eq, lhs: t, rhs: t + 1 });
                     }
                     13 => {
                         let t = e.regs(2);
-                        e.svc(Service::RestList, t, 0, 0, 0);
-                        e.load(t + 1, Const::Native(Intrinsic::TextJoined));
-                        e.svc(Service::CallList, a, t + 1, t, 0);
+                        e.emit(Op::RestList { dst: t, tuple: false });
+                        e.constant(t + 1, Const::Native(Intrinsic::TextJoined));
+                        e.emit(Op::CallList { dst: a, callee: t + 1, list: t, names: None });
                     }
-                    14 => e.intrinsic(a, Intrinsic::TextFromCode, arg, 1),
+                    14 => e.library(a, Intrinsic::TextFromCode, [arg]),
                     15 => {
                         let t = e.regs(2);
                         e.copy(t, 0);
                         e.copy(t + 1, 1);
-                        e.intrinsic(a, Intrinsic::NumberText, t, 2);
+                        e.library(a, Intrinsic::NumberText, [t, t + 1]);
                     }
                     10 | 11 => {
                         let t = e.regs(2);
                         let prefix: &[u8] = if aux == 10 { b">> ERROR: " } else { b">> WARNING: " };
-                        e.load(t, Const::Text(prefix.to_vec()));
-                        e.svc(Service::RestList, t + 1, 0, 0, 0);
-                        e.intrinsic(a, Intrinsic::PrintListError, t, 2);
+                        e.constant(t, Const::Text(prefix.to_vec()));
+                        e.emit(Op::RestList { dst: t + 1, tuple: false });
+                        e.library(a, Intrinsic::PrintListError, [t, t + 1]);
                     }
                     5 => {
                         let t = e.regs(2);
-                        e.intrinsic(t, Intrinsic::Abs, arg, 1);
-                        e.load(t + 1, Const::Num(0.00001));
-                        e.svc(Service::Compare, a, t, t + 1, 2);
+                        e.library(t, Intrinsic::Abs, [arg]);
+                        e.constant(t + 1, Const::Num(0.00001));
+                        e.emit(Op::Compare { dst: a, op: Compare::Lt, lhs: t, rhs: t + 1 });
                     }
                     6 => {
                         let t = e.regs(3);
-                        e.svc(Service::Compare, a, 0, 1, CMP_EQ);
-                        e.push(Step::Branch { test: a, when: true, target: next });
-                        e.intrinsic(t, Intrinsic::Abs, 0, 1);
-                        e.load(t + 1, Const::Num(0.00001));
-                        e.svc(Service::Arith, t, t, t + 1, 2);
-                        e.intrinsic(t, Intrinsic::Max, t, 2);
-                        e.svc(Service::Arith, t + 1, 0, 1, ARITH_SUB);
-                        e.intrinsic(t + 1, Intrinsic::Abs, t + 1, 1);
-                        e.svc(Service::Compare, a, t + 1, t, 2);
+                        e.emit(Op::Compare { dst: a, op: Compare::Eq, lhs: 0, rhs: 1 });
+                        e.emit(Op::Branch { test: a, when: true, to: next });
+                        e.library(t, Intrinsic::Abs, [0]);
+                        e.constant(t + 1, Const::Num(0.00001));
+                        e.emit(Op::Binary { dst: t, op: Arith::Mul, lhs: t, rhs: Operand::Reg(t + 1), in_place: false });
+                        e.library(t, Intrinsic::Max, [t, t + 1]);
+                        e.emit(Op::Binary { dst: t + 1, op: Arith::Sub, lhs: 0, rhs: Operand::Reg(1), in_place: false });
+                        e.library(t + 1, Intrinsic::Abs, [t + 1]);
+                        e.emit(Op::Compare { dst: a, op: Compare::Lt, lhs: t + 1, rhs: t });
                     }
                     _ => return Err("an unknown utility function".into()),
                 }
@@ -263,47 +255,47 @@ impl Gd {
                 let f = e.regs(5);
                 let (l, c) = (e.reg(), e.reg());
                 if method == super::COLOR_HTML_VALID {
-                    e.intrinsic(l, Intrinsic::ParseHexColor, 1, 1);
-                    e.load(a, Const::Bool(false));
-                    e.push(Step::BranchNil { test: l, when: true, empty: false, target: next });
-                    e.load(a, Const::Bool(true));
-                    return Ok((e.steps, e.max));
+                    e.library(l, Intrinsic::ParseHexColor, [1]);
+                    e.constant(a, Const::Bool(false));
+                    e.emit(Op::BranchNil { test: l, when: true, empty: false, to: next });
+                    e.constant(a, Const::Bool(true));
+                    return Ok(());
                 }
                 if method == super::COLOR_FROM_STRING {
                     e.copy(a, 2);
                     let q = e.regs(3);
                     e.copy(q, 1);
                     e.get_global(q + 1, "@colors");
-                    e.load(q + 2, Const::Bool(true));
-                    e.intrinsic(l, Intrinsic::ParseHexColor, q, 3);
-                    e.intrinsic(c, Intrinsic::Length, l, 1);
+                    e.constant(q + 2, Const::Bool(true));
+                    e.library(l, Intrinsic::ParseHexColor, [q, q + 1, q + 2]);
+                    e.library(c, Intrinsic::Length, [l]);
                     let four = e.reg();
-                    e.load(four, Const::Int(4));
-                    e.svc(Service::Compare, four, c, four, CMP_EQ);
-                    e.push(Step::Branch { test: four, when: false, target: next });
+                    e.constant(four, Const::Int(4));
+                    e.emit(Op::Compare { dst: four, op: Compare::Eq, lhs: c, rhs: four });
+                    e.emit(Op::Branch { test: four, when: false, to: next });
                 }
                 e.get_global(f, "@t.Color");
                 if method == super::COLOR_HTML {
-                    e.intrinsic(l, Intrinsic::ParseHexColor, 1, 1);
+                    e.library(l, Intrinsic::ParseHexColor, [1]);
                 }
                 for k in 0..4usize {
                     let dst = f + 1 + k;
                     if method == super::COLOR_HTML || method == super::COLOR_FROM_STRING {
-                        e.load(c, Const::Int(k as i64));
-                        e.svc(Service::GetIndex, dst, l, c, 0);
+                        e.constant(c, Const::Int(k as i64));
+                        e.emit(Op::GetIndex { dst, on: l, key: c });
                     } else {
-                        e.load(c, Const::Int(24 - 8 * k as i64));
-                        e.svc(Service::Arith, dst, 1, c, abi::ARITH_SHR);
-                        e.load(c, Const::Int(0xff));
-                        e.svc(Service::Arith, dst, dst, c, abi::ARITH_AND);
+                        e.constant(c, Const::Int(24 - 8 * k as i64));
+                        e.emit(Op::Binary { dst, op: Arith::Shr, lhs: 1, rhs: Operand::Reg(c), in_place: false });
+                        e.constant(c, Const::Int(0xff));
+                        e.emit(Op::Binary { dst, op: Arith::And, lhs: dst, rhs: Operand::Reg(c), in_place: false });
                     }
                     if method == super::COLOR_HEX {
-                        e.svc(Service::Convert, dst, dst, 0, abi::NUM);
-                        e.load(c, Const::Num(255.0));
-                        e.svc(Service::Arith, dst, dst, c, 3);
+                        e.emit(Op::Convert { dst, src: dst, to: abi::NUM, narrow: Narrow::Wrap });
+                        e.constant(c, Const::Num(255.0));
+                        e.emit(Op::Binary { dst, op: Arith::Div, lhs: dst, rhs: Operand::Reg(c), in_place: false });
                     }
                 }
-                e.svc(Service::Call, f, 5, 2, 0);
+                e.emit(Op::Call { callee: f, receiver: None, args: Args::run(f + 1, 4), results: Results::one(f) });
                 e.copy(a, f);
             }
             ext::VMETH if aux & 0xff == super::SHAPE_METHOD as usize => {
@@ -329,7 +321,7 @@ impl Gd {
                     _ => false,
                 };
                 let code = e.regs(1 + kinds.len());
-                e.load(code, Const::Int(i64::from(m.op as u16) | if integers { 0x1_0000 } else { 0 }));
+                e.constant(code, Const::Int(i64::from(m.op as u16) | if integers { 0x1_0000 } else { 0 }));
                 for (k, (register, name)) in kinds.iter().enumerate() {
                     let slot = code + 1 + k;
                     if name.is_empty() {
@@ -341,17 +333,17 @@ impl Gd {
                     for (n, path) in paths.iter().enumerate() {
                         e.get_field(parts + n, *register, path[0]);
                         for step in &path[1..] {
-                            e.get_field(parts + n, parts + n, step);
+                            e.get_field(parts + n, parts + n, *step);
                         }
                     }
-                    e.intrinsic(slot, Intrinsic::ListOf, parts, paths.len());
+                    e.library(slot, Intrinsic::ListOf, run(parts, paths.len()));
                 }
                 let result = e.reg();
-                e.intrinsic(result, Intrinsic::ShapeOp, code, 1 + kinds.len());
+                e.library(result, Intrinsic::ShapeOp, run(code, 1 + kinds.len()));
                 match m.ret {
                     lumen_common::geometry::Ret::Shape(name) => {
                         let mut at = 0;
-                        let built = build_value(&mut e, name, result, &mut at)?;
+                        let built = build_value(e, name, result, &mut at)?;
                         e.copy(a, built);
                     }
                     _ => e.copy(a, result),
@@ -359,17 +351,17 @@ impl Gd {
             }
             ext::VMETH if aux & 0xff == super::OBJECT_CLASS_NAME as usize => {
                 let name = self.plan.object_names.get(aux >> 8).ok_or("a class name that is not registered")?;
-                e.load(a, Const::Text(name.as_bytes().to_vec()));
+                e.constant(a, Const::Text(name.as_bytes().to_vec()));
             }
-            ext::VMETH if aux & 0xff == super::FREED_TEXT as usize => e.load(a, Const::Text(b"<Freed Object>".to_vec())),
+            ext::VMETH if aux & 0xff == super::FREED_TEXT as usize => e.constant(a, Const::Text(b"<Freed Object>".to_vec())),
             ext::VMETH if aux & 0xff == super::OBJECT_FREE as usize => {
                 let t = e.reg();
-                e.intrinsic(t, Intrinsic::MapClear, 0, 1);
+                e.library(t, Intrinsic::MapClear, [0]);
                 e.get_global(t, "@freed");
-                e.svc(Service::SetPrototype, 0, t, 0, 0);
-                e.load(a, Const::Nil);
+                e.emit(Op::SetPrototype { on: 0, proto: t });
+                e.constant(a, Const::Nil);
             }
-            ext::VMETH if aux & 0xff == super::NATIVE_NEW as usize => e.svc(Service::NewObject, a, 0, 0, abi::OBJECT),
+            ext::VMETH if aux & 0xff == super::NATIVE_NEW as usize => e.emit(Op::NewObject { dst: a, kind: abi::OBJECT, proto: 0 }),
             ext::VMETH if aux & 0xff == super::RAW_GETTER as usize => {
                 let (class, field) = (aux >> 16, (aux >> 8) & 0xff);
                 let key = raw_field_key(&self.plan, class, field).ok_or("a raw read of an unknown field")?;
@@ -380,16 +372,16 @@ impl Gd {
                 if aux & 0xff == super::TEXT_METHOD as usize {
                     let shape = t.shape.ok_or("a print form for a type without a shape")?;
                     let f = e.regs(1 + shape.args.len());
-                    e.load(f, Const::Text(shape.template.as_bytes().to_vec()));
+                    e.constant(f, Const::Text(shape.template.as_bytes().to_vec()));
                     for (k, path) in shape.args.iter().enumerate() {
                         let r = f + 1 + k;
                         e.get_field(r, 0, path[0]);
                         for step in &path[1..] {
-                            e.get_field(r, r, step);
+                            e.get_field(r, r, *step);
                         }
                     }
-                    e.intrinsic(a, Intrinsic::TextFormatBraces, f, 1 + shape.args.len());
-                    return Ok((e.steps, e.max));
+                    e.library(a, Intrinsic::TextFormatBraces, run(f, 1 + shape.args.len()));
+                    return Ok(());
                 }
                 return Err("a method of a type without a print form".into());
             }
@@ -399,148 +391,148 @@ impl Gd {
                 let arg = e.reg();
                 e.get_field(arg, 0, ITER_STATE);
                 if starting {
-                    e.push(Step::BranchNil { test: arg, when: false, empty: false, target: advance });
-                    e.svc(Service::New, arg, arg, 1, abi::LIST);
-                    e.set_field(arg, 0, ITER_STATE);
+                    e.emit(Op::BranchNil { test: arg, when: false, empty: false, to: advance });
+                    e.emit(Op::New { dst: arg, kind: abi::LIST, items: vec![arg] });
+                    e.set_field(0, ITER_STATE, arg);
                 }
                 let f = e.regs(3);
-                e.named(Service::Method, f, 0, 0, if starting { "_iter_init" } else { "_iter_next" });
+                e.emit(Op::Method { dst: f, on: 0, name: if starting { "_iter_init" } else { "_iter_next" }.into() });
                 e.copy(f + 2, arg);
-                e.svc(Service::Call, f, 3, 2, 0);
-                e.push(Step::Branch { test: f, when: true, target: if starting { get_ok } else { advance } });
-                e.load(arg, Const::Nil);
-                e.set_field(arg, 0, ITER_STATE);
-                e.svc(Service::Fail, 0, 0, 0, abi::STOPPED);
+                e.emit(Op::Call { callee: f, receiver: None, args: Args::run(f + 1, 2), results: Results::one(f) });
+                e.emit(Op::Branch { test: f, when: true, to: if starting { get_ok } else { advance } });
+                e.constant(arg, Const::Nil);
+                e.set_field(0, ITER_STATE, arg);
+                e.emit(Op::Fail { code: abi::STOPPED });
             }
             ext::ITER_GET => {
                 let t = e.regs(3);
                 e.get_field(t, 0, ITER_STATE);
-                e.load(t + 1, Const::Int(0));
-                e.svc(Service::GetIndex, t, t, t + 1, 0);
+                e.constant(t + 1, Const::Int(0));
+                e.emit(Op::GetIndex { dst: t, on: t, key: t + 1 });
                 let f = e.regs(3);
-                e.named(Service::Method, f, 0, 0, "_iter_get");
+                e.emit(Op::Method { dst: f, on: 0, name: "_iter_get".into() });
                 e.copy(f + 2, t);
-                e.svc(Service::Call, f, 3, 2, 0);
+                e.emit(Op::Call { callee: f, receiver: None, args: Args::run(f + 1, 2), results: Results::one(f) });
                 e.copy(a, f);
             }
             ext::ARGC => {
                 let nuser = p.data.nuser as usize;
                 let t = e.regs(2);
-                e.svc(Service::ArgCount, t, 0, 0, 0);
-                e.load(t + 1, Const::Int(1));
-                e.svc(Service::Arith, t, t, t + 1, ARITH_SUB);
-                e.load(t + 1, Const::Int(nuser as i64));
-                e.intrinsic(a, Intrinsic::Min, t, 2);
+                e.emit(Op::ArgCount { dst: t });
+                e.constant(t + 1, Const::Int(1));
+                e.emit(Op::Binary { dst: t, op: Arith::Sub, lhs: t, rhs: Operand::Reg(t + 1), in_place: false });
+                e.constant(t + 1, Const::Int(nuser as i64));
+                e.library(a, Intrinsic::Min, [t, t + 1]);
                 if p.data.rest {
-                    e.svc(Service::RestList, 1 + nuser, 0, 0, 0);
+                    e.emit(Op::RestList { dst: 1 + nuser, tuple: false });
                 }
             }
             ext::COERCE => {
                 let t = p.data.types.get(aux).ok_or("a coercion to an unknown type")?;
-                label_elements(&mut e, &self.plan, a, t);
+                label_elements(e, &self.plan, a, t);
                 match t {
-                    TypeSpec::Builtin(vt::INT) | TypeSpec::Enum(_) => e.svc(Service::Convert, a, a, 0, abi::INT),
-                    TypeSpec::Builtin(vt::FLOAT) => e.svc(Service::Convert, a, a, 0, abi::NUM),
+                    TypeSpec::Builtin(vt::INT) | TypeSpec::Enum(_) => e.emit(Op::Convert { dst: a, src: a, to: abi::INT, narrow: Narrow::Wrap }),
+                    TypeSpec::Builtin(vt::FLOAT) => e.emit(Op::Convert { dst: a, src: a, to: abi::NUM, narrow: Narrow::Wrap }),
                     TypeSpec::Builtin(vt::ARRAY) | TypeSpec::Array(_) if b == 1 => {
-                        e.push(Step::BranchNil { test: a, when: false, empty: false, target: next });
-                        e.svc(Service::New, a, 0, 0, abi::LIST);
-                        label_elements(&mut e, &self.plan, a, t);
+                        e.emit(Op::BranchNil { test: a, when: false, empty: false, to: next });
+                        e.emit(Op::New { dst: a, kind: abi::LIST, items: vec![] });
+                        label_elements(e, &self.plan, a, t);
                     }
                     TypeSpec::Builtin(vt::DICTIONARY) | TypeSpec::Dict(..) if b == 1 => {
-                        e.push(Step::BranchNil { test: a, when: false, empty: false, target: next });
-                        e.svc(Service::New, a, 0, 0, abi::MAP);
-                        label_elements(&mut e, &self.plan, a, t);
+                        e.emit(Op::BranchNil { test: a, when: false, empty: false, to: next });
+                        e.emit(Op::New { dst: a, kind: abi::MAP, items: vec![] });
+                        label_elements(e, &self.plan, a, t);
                     }
                     TypeSpec::Builtin(id) if b == 1 && (29..=38).contains(id) => {
-                        e.push(Step::BranchNil { test: a, when: false, empty: false, target: next });
-                        e.svc(Service::New, a, 0, 0, abi::LIST);
-                        label_elements(&mut e, &self.plan, a, t);
+                        e.emit(Op::BranchNil { test: a, when: false, empty: false, to: next });
+                        e.emit(Op::New { dst: a, kind: abi::LIST, items: vec![] });
+                        label_elements(e, &self.plan, a, t);
                     }
                     TypeSpec::Builtin(id) if b == 1 => {
                         if let Some(ty) = value_type_of_id(*id) {
-                            e.push(Step::BranchNil { test: a, when: false, empty: false, target: next });
-                            e.spec(&zero_vector(ty), a);
+                            e.emit(Op::BranchNil { test: a, when: false, empty: false, to: next });
+                            spec(e, &zero_vector(ty), a);
                         }
                     }
                     _ => {}
                 }
             }
-            ext::ISREF => e.intrinsic(a, Intrinsic::IsShared, b, 1),
-            ext::NEWARRAY => e.svc(Service::New, a, b, aux, abi::LIST),
-            ext::NEWDICT => e.svc(Service::New, a, b, aux, abi::MAP),
+            ext::ISREF => e.library(a, Intrinsic::IsShared, [b]),
+            ext::NEWARRAY => e.emit(Op::New { dst: a, kind: abi::LIST, items: run(b, aux) }),
+            ext::NEWDICT => e.emit(Op::New { dst: a, kind: abi::MAP, items: run(b, 2 * aux) }),
             ext::BIN => match op_from(i.aux) {
                 BinOp::Mod => {
                     let t = e.regs(2);
                     e.copy(t, b);
                     e.copy(t + 1, c);
-                    e.intrinsic(a, Intrinsic::TextFormatPercent, t, 2);
+                    e.library(a, Intrinsic::TextFormatPercent, [t, t + 1]);
                 }
-                BinOp::Shl => e.svc(Service::Arith, a, b, c, abi::ARITH_SHL),
-                BinOp::Shr => e.svc(Service::Arith, a, b, c, abi::ARITH_SHR),
-                BinOp::BitAnd => e.svc(Service::Arith, a, b, c, abi::ARITH_AND),
-                BinOp::BitOr => e.svc(Service::Arith, a, b, c, abi::ARITH_OR),
-                BinOp::BitXor => e.svc(Service::Arith, a, b, c, abi::ARITH_XOR),
-                BinOp::In => e.svc(Service::Contains, a, b, c, 0),
-                BinOp::Eq => e.svc(Service::Compare, a, b, c, 0),
-                BinOp::Ne => e.svc(Service::Compare, a, b, c, 1),
-                BinOp::Lt => e.svc(Service::Compare, a, b, c, 2),
-                BinOp::Le => e.svc(Service::Compare, a, b, c, 3),
-                BinOp::Gt => e.svc(Service::Compare, a, b, c, 4),
-                BinOp::Ge => e.svc(Service::Compare, a, b, c, CMP_GE),
-                BinOp::Add => e.svc(Service::Arith, a, b, c, 0),
-                BinOp::Sub => e.svc(Service::Arith, a, b, c, ARITH_SUB),
-                BinOp::Mul => e.svc(Service::Arith, a, b, c, 2),
-                BinOp::Div => e.svc(Service::Arith, a, b, c, 3),
-                BinOp::Pow => e.svc(Service::Arith, a, b, c, 6),
+                BinOp::Shl => e.emit(Op::Binary { dst: a, op: Arith::Shl, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::Shr => e.emit(Op::Binary { dst: a, op: Arith::Shr, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::BitAnd => e.emit(Op::Binary { dst: a, op: Arith::And, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::BitOr => e.emit(Op::Binary { dst: a, op: Arith::Or, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::BitXor => e.emit(Op::Binary { dst: a, op: Arith::Xor, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::In => e.emit(Op::Contains { dst: a, item: b, on: c }),
+                BinOp::Eq => e.emit(Op::Compare { dst: a, op: Compare::Eq, lhs: b, rhs: c }),
+                BinOp::Ne => e.emit(Op::Compare { dst: a, op: Compare::Ne, lhs: b, rhs: c }),
+                BinOp::Lt => e.emit(Op::Compare { dst: a, op: Compare::Lt, lhs: b, rhs: c }),
+                BinOp::Le => e.emit(Op::Compare { dst: a, op: Compare::Le, lhs: b, rhs: c }),
+                BinOp::Gt => e.emit(Op::Compare { dst: a, op: Compare::Gt, lhs: b, rhs: c }),
+                BinOp::Ge => e.emit(Op::Compare { dst: a, op: Compare::Ge, lhs: b, rhs: c }),
+                BinOp::Add => e.emit(Op::Binary { dst: a, op: Arith::Add, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::Sub => e.emit(Op::Binary { dst: a, op: Arith::Sub, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::Mul => e.emit(Op::Binary { dst: a, op: Arith::Mul, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::Div => e.emit(Op::Binary { dst: a, op: Arith::Div, lhs: b, rhs: Operand::Reg(c), in_place: false }),
+                BinOp::Pow => e.emit(Op::Binary { dst: a, op: Arith::Pow, lhs: b, rhs: Operand::Reg(c), in_place: false }),
             },
             ext::UNOP => {
                 if c == 0 {
                     e.copy(a, b);
                 } else {
-                    e.svc(Service::Invert, a, b, 0, 0);
+                    e.emit(Op::Invert { dst: a, src: b });
                 }
             }
             ext::IS => {
                 let t = p.data.types.get(aux).ok_or("a type test against an unknown type")?;
-                self.type_test(&mut e, t, b, a)?;
+                self.type_test(e, t, b, a)?;
                 if c == 1 {
-                    e.svc(Service::Test, a, a, 0, 1);
+                    e.emit(Op::Truth { dst: a, src: a, negate: true });
                 }
             }
             ext::AS => {
                 let t = p.data.types.get(aux).ok_or("a cast to an unknown type")?;
                 match t {
-                    TypeSpec::Builtin(vt::INT) | TypeSpec::Enum(_) => convert(&mut e, a, b, Intrinsic::ToInteger, abi::INT),
-                    TypeSpec::Builtin(vt::FLOAT) => convert(&mut e, a, b, Intrinsic::ToNumber, abi::NUM),
-                    TypeSpec::Builtin(vt::BOOL) => e.intrinsic(a, Intrinsic::ToBool, b, 1),
-                    TypeSpec::Builtin(vt::STRING) => e.intrinsic(a, Intrinsic::ToText, b, 1),
+                    TypeSpec::Builtin(vt::INT) | TypeSpec::Enum(_) => convert(e, a, b, Intrinsic::ToInteger, abi::INT),
+                    TypeSpec::Builtin(vt::FLOAT) => convert(e, a, b, Intrinsic::ToNumber, abi::NUM),
+                    TypeSpec::Builtin(vt::BOOL) => e.library(a, Intrinsic::ToBool, [b]),
+                    TypeSpec::Builtin(vt::STRING) => e.library(a, Intrinsic::ToText, [b]),
                     TypeSpec::Object(_) => {
                         let ok = e.reg();
-                        self.type_test(&mut e, t, b, ok)?;
+                        self.type_test(e, t, b, ok)?;
                         e.copy(a, b);
-                        e.push(Step::Branch { test: ok, when: true, target: next });
-                        e.load(a, Const::Nil);
+                        e.emit(Op::Branch { test: ok, when: true, to: next });
+                        e.constant(a, Const::Nil);
                     }
                     _ => e.copy(a, b),
                 }
             }
             ext::SETF => {
                 let name = Self::text_const(p, aux)?;
-                e.svc(Service::CopyValue, a, a, 0, 0);
+                e.emit(Op::CopyValue { dst: a, src: a });
                 let old = e.regs(3);
                 e.copy(old, a);
-                e.load(old + 1, Const::Text(name.as_bytes().to_vec()));
-                e.load(old + 2, Const::Nil);
-                e.intrinsic(old, Intrinsic::MapGetOr, old, 3);
+                e.constant(old + 1, Const::Text(name.as_bytes().to_vec()));
+                e.constant(old + 2, Const::Nil);
+                e.library(old, Intrinsic::MapGetOr, [old, old + 1, old + 2]);
                 let pair = e.regs(2);
                 e.copy(pair, b);
                 e.copy(pair + 1, old);
-                e.intrinsic(pair, Intrinsic::SameNumberKind, pair, 2);
-                e.set_field(pair, a, &name);
+                e.library(pair, Intrinsic::SameNumberKind, [pair, pair + 1]);
+                e.set_field(a, &name, pair);
             }
             ext::SETI => {
-                e.svc(Service::CopyValue, a, a, 0, 0);
-                e.svc(Service::SetIndex, c, a, b, 0);
+                e.emit(Op::CopyValue { dst: a, src: a });
+                e.emit(Op::SetIndex { on: a, key: b, src: c });
             }
             ext::GETRAW => {
                 let key = raw_field_key(&self.plan, self.class_of(p)?, aux).ok_or("a raw read of an unknown field")?;
@@ -558,10 +550,10 @@ impl Gd {
                 match tag {
                     Some(tag) => {
                         let t = e.reg();
-                        e.svc(Service::Convert, t, a, 0, tag);
-                        e.set_field(t, b, &key);
+                        e.emit(Op::Convert { dst: t, src: a, to: tag, narrow: Narrow::Wrap });
+                        e.set_field(b, &key, t);
                     }
-                    None => e.set_field(a, b, &key),
+                    None => e.set_field(b, &key, a),
                 }
             }
             ext::GETRAW_STATIC => {
@@ -570,7 +562,7 @@ impl Gd {
             }
             ext::SETRAW_STATIC => {
                 let key = raw_static_key(&self.plan, self.class_of(p)?, &Self::text_const(p, aux)?);
-                e.set_field(a, b, &key);
+                e.set_field(b, &key, a);
             }
             ext::SUPER => {
                 let class = self.class_of(p)?;
@@ -586,131 +578,123 @@ impl Gd {
                 }
                 let t = e.regs(3);
                 e.get_global(t, &class_global(&self.plan, &owner));
-                e.load(t + 1, Const::Text(name.as_bytes().to_vec()));
-                e.load(t + 2, Const::Nil);
-                e.intrinsic(a, Intrinsic::MapGetOr, t, 3);
+                e.constant(t + 1, Const::Text(name.as_bytes().to_vec()));
+                e.constant(t + 2, Const::Nil);
+                e.library(a, Intrinsic::MapGetOr, [t, t + 1, t + 2]);
             }
-            ext::AWAIT => e.push(Step::Await { dst: a, src: b }),
+            ext::AWAIT => e.emit(Op::Await { dst: a, src: b }),
             ext::RANGE => {
                 let t = e.regs(4);
                 match c {
                     1 => {
-                        e.load(t, Const::Int(0));
-                        e.svc(Service::Convert, t + 1, b, 0, abi::INT);
+                        e.constant(t, Const::Int(0));
+                        e.emit(Op::Convert { dst: t + 1, src: b, to: abi::INT, narrow: Narrow::Wrap });
                     }
                     _ => {
-                        e.svc(Service::Convert, t, b, 0, abi::INT);
-                        e.svc(Service::Convert, t + 1, b + 1, 0, abi::INT);
+                        e.emit(Op::Convert { dst: t, src: b, to: abi::INT, narrow: Narrow::Wrap });
+                        e.emit(Op::Convert { dst: t + 1, src: b + 1, to: abi::INT, narrow: Narrow::Wrap });
                     }
                 }
                 if c >= 3 {
-                    e.svc(Service::Convert, t + 2, b + 2, 0, abi::INT);
+                    e.emit(Op::Convert { dst: t + 2, src: b + 2, to: abi::INT, narrow: Narrow::Wrap });
                 } else {
-                    e.load(t + 2, Const::Int(1));
+                    e.constant(t + 2, Const::Int(1));
                 }
-                e.intrinsic(t + 3, Intrinsic::Sign, t + 2, 1);
-                e.svc(Service::Convert, t + 3, t + 3, 0, abi::INT);
-                e.svc(Service::Arith, a, t + 1, t + 3, ARITH_SUB);
+                e.library(t + 3, Intrinsic::Sign, [t + 2]);
+                e.emit(Op::Convert { dst: t + 3, src: t + 3, to: abi::INT, narrow: Narrow::Wrap });
+                e.emit(Op::Binary { dst: a, op: Arith::Sub, lhs: t + 1, rhs: Operand::Reg(t + 3), in_place: false });
                 e.copy(a + 1, t + 2);
                 e.copy(a + 2, t);
             }
-            ext::MATCH => e.svc(Service::Compare, a, b, c, abi::CMP_STRICT),
+            ext::MATCH => e.emit(Op::Compare { dst: a, op: Compare::Strict, lhs: b, rhs: c }),
             ext::MATCH_ARR | ext::MATCH_DICT => {
                 let kind = if i.opcode() == ext::MATCH_ARR { abi::ON_LIST } else { abi::ON_MAP };
-                code_test(&mut e, b, a, kind_code(kind));
-                e.push(Step::Branch { test: a, when: false, target: next });
+                code_test(e, b, a, kind_code(kind));
+                e.emit(Op::Branch { test: a, when: false, to: next });
                 let t = e.regs(2);
-                e.svc(Service::Len, t, b, 0, 0);
-                e.load(t + 1, Const::Int(aux as i64));
-                e.svc(Service::Compare, a, t, t + 1, if c == 1 { CMP_GE } else { CMP_EQ });
+                e.emit(Op::Length { dst: t, src: b });
+                e.constant(t + 1, Const::Int(aux as i64));
+                e.emit(Op::Compare { dst: a, op: if c == 1 { Compare::Ge } else { Compare::Eq }, lhs: t, rhs: t + 1 });
             }
             ext::ASSERT => {
                 let t = e.regs(2);
                 e.copy(t, a);
                 e.copy(t + 1, b);
-                e.intrinsic(t, Intrinsic::Assert, t, 2);
+                e.library(t, Intrinsic::Assert, [t, t + 1]);
             }
             ext::LAMBDA => {
                 let t = e.regs(2);
                 e.copy(t, a);
                 e.copy(t + 1, 0);
-                e.intrinsic(a, Intrinsic::Bind, t, 2);
+                e.library(a, Intrinsic::Bind, [t, t + 1]);
             }
             ext::MKCALLABLE => e.copy(a, b),
-            ext::CONV if c == 0 => convert(&mut e, a, b, Intrinsic::ToNumber, abi::NUM),
-            ext::CONV => convert(&mut e, a, b, Intrinsic::ToInteger, abi::INT),
+            ext::CONV if c == 0 => convert(e, a, b, Intrinsic::ToNumber, abi::NUM),
+            ext::CONV => convert(e, a, b, Intrinsic::ToInteger, abi::INT),
             ext::GETNODE => return Err("GDScript node paths ($ and %)".into()),
             op => return Err(format!("GDScript extension opcode {op}")),
         }
-        Ok((e.steps, e.max))
+        Ok(())
     }
 
-    pub(super) fn lower_core(&self, p: &Proto<Runtime>, pc: usize, i: &Insn) -> Result<Option<Vec<Step>>, String> {
+    /// Operations for a core instruction whose GDScript meaning differs. False leaves the instruction
+    /// to the shared translation.
+    pub(super) fn lower_core(&self, p: &Proto<Runtime>, pc: usize, i: &Insn, e: &mut Out<'_>) -> Result<bool, String> {
         let a = i.a();
-        let constant = |k: usize| -> Result<Option<Vec<Step>>, String> {
-            let g = match p.consts.get(k) {
-                Some(Value::Class(g) | Value::Array(g) | Value::Dict(g) | Value::Host(g)) => g,
-                Some(v @ Value::Callable(_)) if super::plan::utility_callable(v).is_some() => {
-                    let mut e = Emit::new(usize::from(p.max_stack));
-                    e.get_global(a, &format!("@u.{}", super::plan::utility_callable(v).unwrap_or_default()));
-                    return Ok(Some(e.steps));
-                }
-                Some(Value::StrName(s)) => {
-                    let mut e = Emit::new(usize::from(p.max_stack));
-                    e.load(a, Const::Text(s.as_str().as_bytes().to_vec()));
-                    e.intrinsic(a, Intrinsic::ToSymbol, a, 1);
-                    return Ok(Some(e.steps));
-                }
-                _ => return Ok(None),
-            };
-            let h = self.plan.ref_of(g).ok_or("a constant that was not collected")?.clone();
-            let mut e = Emit::new(usize::from(p.max_stack));
-            e.load_handle(a, &h);
-            Ok(Some(e.steps))
-        };
-        Ok(match i.op() {
-            Some(Op::LoadK) => constant(i.du())?,
-            Some(Op::LoadKX) => constant(i.aux as usize)?,
-            Some(Op::GetUpval) if i.b() == 0 => {
+        match i.op() {
+            Some(Core::LoadK) => self.load_constant(p, a, i.du(), e),
+            Some(Core::LoadKX) => self.load_constant(p, a, i.aux as usize, e),
+            Some(Core::GetUpval) if i.b() == 0 => {
                 let class = self.class_of(p)?;
-                let mut e = Emit::new(usize::from(p.max_stack));
                 e.get_global(a, &format!("@c{class}"));
-                Some(e.steps)
+                Ok(true)
             }
-            Some(Op::LoadNil) if p.data.catch == Some((pc, a as u8)) => {
-                let mut e = Emit::new(usize::from(p.max_stack));
+            Some(Core::LoadNil) if p.data.catch == Some((pc, a as u8)) => {
                 // Ordinary control also ends here, with nothing caught.
-                e.push(Step::BranchNil { test: a, when: true, empty: false, target: pc + 1 });
+                e.emit(Op::BranchNil { test: a, when: true, empty: false, to: pc + 1 });
                 let t = e.reg();
-                e.intrinsic(t, Intrinsic::RecordFailure, a, 1);
-                e.intrinsic(a, Intrinsic::PrintError, a, 1);
-                e.load(a, Const::Nil);
-                Some(e.steps)
+                e.library(t, Intrinsic::RecordFailure, [a]);
+                e.library(a, Intrinsic::PrintError, [a]);
+                e.constant(a, Const::Nil);
+                Ok(true)
             }
-            Some(Op::ForGenPrep) => {
+            Some(Core::ForGenPrep) => {
                 let target = i.target(pc).ok_or("a malformed loop")?;
-                Some(vec![Step::service(Service::Iterate, a + 1, a, 0, 3), Step::Jump { target }])
+                e.emit(Op::Iterate { dst: a + 1, src: a, over: Over::Default });
+                e.emit(Op::Jump { to: target });
+                Ok(true)
             }
-            Some(Op::ForGenCall) => Some(vec![Step::service(Service::Next, a + 4, a + 1, a + 3, 0)]),
-            Some(Op::ForGenLoop) => {
+            Some(Core::ForGenCall) => {
+                e.emit(Op::Next { dst: a + 4, iterator: a + 1, has: a + 3 });
+                Ok(true)
+            }
+            Some(Core::ForGenLoop) => {
                 let target = i.target(pc).ok_or("a malformed loop")?;
-                Some(vec![Step::Branch { test: a + 3, when: true, target }])
+                e.emit(Op::Branch { test: a + 3, when: true, to: target });
+                Ok(true)
             }
-            _ => None,
-        })
+            _ => Ok(false),
+        }
     }
 
-    /// Scratch registers an instruction needs beyond the prototype's own.
-    pub(super) fn scratch(&self, p: &Proto<Runtime>) -> usize {
-        let mut most = usize::from(p.data.catch.is_some());
-        for (pc, i) in p.insns() {
-            if i.is_ext() {
-                if let Ok((_, n)) = self.lower_ext(p, pc, &i) {
-                    most = most.max(n);
-                }
+    /// Load constant `k` into register `a`, when it is a value the module holds as a global.
+    fn load_constant(&self, p: &Proto<Runtime>, a: usize, k: usize, e: &mut Out<'_>) -> Result<bool, String> {
+        let g = match p.consts.get(k) {
+            Some(Value::Class(g) | Value::Array(g) | Value::Dict(g) | Value::Host(g)) => g,
+            Some(v @ Value::Callable(_)) if super::plan::utility_callable(v).is_some() => {
+                e.get_global(a, &format!("@u.{}", super::plan::utility_callable(v).unwrap_or_default()));
+                return Ok(true);
             }
-        }
-        most
+            Some(Value::StrName(s)) => {
+                e.constant(a, Const::Text(s.as_str().as_bytes().to_vec()));
+                e.library(a, Intrinsic::ToSymbol, [a]);
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        let h = self.plan.ref_of(g).ok_or("a constant that was not collected")?.clone();
+        load_handle(e, a, &h);
+        Ok(true)
     }
 }
 
@@ -737,7 +721,7 @@ fn flat_paths(name: &str) -> Vec<Vec<&'static str>> {
 }
 
 /// Builds a value of a type from the numbers of the list in `list`, starting at `at`.
-fn build_value(e: &mut Emit, name: &str, list: usize, at: &mut i64) -> Result<usize, String> {
+fn build_value(e: &mut Out<'_>, name: &str, list: usize, at: &mut i64) -> Result<usize, String> {
     let ty = value_type_named(name).ok_or("a result of an unknown type")?;
     let t = &VALUE_TYPES[ty];
     let parts: Vec<Option<&'static str>> = match t.shape {
@@ -753,8 +737,8 @@ fn build_value(e: &mut Emit, name: &str, list: usize, at: &mut i64) -> Result<us
         match part {
             None => {
                 let index = e.reg();
-                e.load(index, Const::Int(*at));
-                e.svc(Service::GetIndex, f + 1 + k, list, index, 0);
+                e.constant(index, Const::Int(*at));
+                e.emit(Op::GetIndex { dst: f + 1 + k, on: list, key: index });
                 *at += 1;
             }
             Some(inner) => {
@@ -763,6 +747,6 @@ fn build_value(e: &mut Emit, name: &str, list: usize, at: &mut i64) -> Result<us
             }
         }
     }
-    e.svc(Service::Call, f, parts.len() + 1, 2, 0);
+    e.emit(Op::Call { callee: f, receiver: None, args: Args::run(f + 1, parts.len()), results: Results::one(f) });
     Ok(f)
 }

@@ -187,7 +187,7 @@ fn log(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn pow(ctx: &Context, args: &[Value]) -> Res<Value> {
     let (x, y) = (num_arg(ctx, args, 0)?, num_arg(ctx, args, 1)?);
     domain_checked(ctx, x == 0.0 && y < 0.0)?;
-    if ctx.rules().has(Rules::ECMA_COERCION) {
+    if ctx.rules().has(Rules::INDEFINITE_POWER) {
         return real(ctx, &[x, y], ecma_math::pow(x, y, libm::pow));
     }
     real(ctx, &[x, y], libm::pow(x, y))
@@ -308,7 +308,7 @@ fn better(ctx: &Context, op: Extremum, best: &Value, candidate: &Value) -> Res<b
 }
 
 fn extremum(ctx: &Context, args: &[Value], op: Extremum) -> Res<Value> {
-    if ctx.rules().has(Rules::ECMA_COERCION) && !(args.len() == 1 && args[0].table_kind().is_some())
+    if ctx.rules().has(Rules::COERCES_TO_NUMBER) && !(args.len() == 1 && args[0].table_kind().is_some())
         && (args.is_empty() || args.iter().any(|v| v.as_num().is_none() && int_value(v).is_none()))
     {
         let mut best = if op == Extremum::Min { f64::INFINITY } else { f64::NEG_INFINITY };

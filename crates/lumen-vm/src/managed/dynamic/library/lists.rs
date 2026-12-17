@@ -567,13 +567,13 @@ pub(super) fn sorted_values(
     let comparator = comparator.filter(|c| !c.is_nil());
     let key = key.filter(|k| !k.is_nil());
     let reverse = match reverse { Some(r) => ctx.truthy(r)?, None => false };
-    let ecma = ctx.rules().has(Rules::ECMA_COERCION);
-    let textual = ecma && comparator.is_none() && key.is_none();
+    let nil_last = ctx.rules().has(Rules::DISTINCT_NULL);
+    let textual = ctx.rules().has(Rules::ORDERS_BY_TEXT) && comparator.is_none() && key.is_none();
     let mut absent = 0usize;
     let mut keyed: Vec<(Value, Value)> = Vec::new();
     reserve(ctx, &mut keyed, items.len())?;
     for item in items {
-        if ecma && item.is_nil() { absent += 1; continue; }
+        if nil_last && item.is_nil() { absent += 1; continue; }
         let k = match key {
             Some(f) => call_with(ctx, f, core::slice::from_ref(&item))?,
             None if textual => {

@@ -5,16 +5,16 @@
 //!
 //! A register that holds a number here is out of date in the activation, but its slot there
 //! never holds a reference, so writing it back is a plain store.
-use super::{after, Lower, Node, Plan};
+use super::Lower;
 use super::super::twin::{arith_kind, comparable, const_kind, converts, counter_kind, join, put, rhs_kind, Act, Acts, Kind, Numbers, Regs, Rhs, Vars};
-use super::super::{Const, Step};
 use crate::aot_abi::dynamic::{self as abi, Rules, Service};
-use crate::bytecode::{ArithOp, CmpOp, Lang, Proto};
+use crate::bytecode::{ArithOp, CmpOp};
+use crate::ir::{self, successors, Const, Flow, Node};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, MemKind, Type, UnaryOp, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Larger functions only get the general body.
-const MAX_INSTRUCTIONS: usize = 2000;
+const MAX_INSTRUCTIONS: usize = 4000;
 const MAX_ROUNDS: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -216,33 +216,32 @@ fn target(act: &Act) -> Option<usize> {
 }
 
 impl Typed {
-    pub fn of<L: Lang>(p: &Proto<L>, plan: &Plan, acts: &Acts, policy: Policy) -> Option<Self> {
-        let loops = acts.iter().any(|(&pc, acts)| acts.iter().any(|(_, a)| target(a).is_some_and(|to| to <= pc)));
+    pub fn of(f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy) -> Option<Self> {
+        let loops = acts.iter().any(|(&pc, acts)| acts.iter().any(|a| target(a).is_some_and(|to| to <= pc)));
         if !loops || acts.len() > MAX_INSTRUCTIONS { return None; }
-        let nodes = plan.nodes.iter().map(|(&(state, pc), &out)| {
-            ((state, pc), (out, plan.states.all[state].iter().map(|h| h.0).collect()))
+        let nodes = flow.nodes.iter().map(|(&(state, pc), &out)| {
+            ((state, pc), (out, flow.handlers(state).iter().map(|h| h.at).collect()))
         }).collect();
-        let first = plan.states.all.iter().position(|s| *s == plan.states.base)?;
-        let end = plan.states.base.first().map(|&(pad, _)| (first, pad));
+        let first = flow.start();
+        let end = f.frame_handler.map(|h| (first, h.at));
         let mut acts = acts.clone();
-        for (pc, acts) in &mut acts {
+        for acts in acts.values_mut() {
             // One lowering builds a closure with all it captures.
-            if plan.steps.contains_key(pc) || acts.len() < 2 { continue; }
-            if let Act::Func(a, _) = acts[0].1 {
-                let reads = acts.iter().filter_map(|(_, act)| match act { Act::Capture { from, outer: false, .. } => Some(*from), _ => None });
-                *acts = vec![(0, Act::Effect { reads: reads.collect(), writes: vec![a], result: Some(Kind::Object), pure: false })];
+            if acts.len() < 2 { continue; }
+            if let Act::Func(a, _) = acts[0] {
+                let reads = acts.iter().filter_map(|act| match act { Act::Capture { from, outer: false, .. } => Some(*from), _ => None });
+                *acts = vec![Act::Effect { reads: reads.collect(), writes: vec![a], result: Some(Kind::Object), pure: false }];
             }
         }
         // Control the operations do not describe needs the general body.
         for (&pc, acts) in &acts {
-            let i = p.insn(pc)?;
-            let mut to: BTreeSet<usize> = acts.iter().filter_map(|(_, a)| target(a)).collect();
-            to.insert(after(p, pc, &i));
-            if super::successors(p, pc, &i, plan.steps.get(&pc)).iter().any(|n| !to.contains(n)) { return None; }
+            let mut to: BTreeSet<usize> = acts.iter().filter_map(target).collect();
+            to.insert(pc + 1);
+            if successors(pc, &f.code[pc].op).any(|n| !to.contains(&n)) { return None; }
         }
         let mut t = Self { acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy };
-        t.liveness(p, plan)?;
-        t.solve(p)?;
+        t.liveness(f);
+        t.solve()?;
         Some(t)
     }
 
@@ -254,19 +253,18 @@ impl Typed {
 
     pub fn fallbacks(&self) -> impl Iterator<Item = Node> + '_ { self.falls_back.iter().copied() }
 
-    fn liveness<L: Lang>(&mut self, p: &Proto<L>, plan: &Plan) -> Option<()> {
-        let all: BTreeSet<u32> = self.acts.values().flatten().filter_map(|(_, a)| uses(a, &Regs::new(), false))
+    fn liveness(&mut self, f: &ir::Function) {
+        let all: BTreeSet<u32> = self.acts.values().flatten().filter_map(|a| uses(a, &Regs::new(), false))
             .flat_map(|u| u.reads.into_iter().chain(u.writes)).collect();
         let mut pads: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for ((_, pc), (_, handlers)) in &self.nodes { pads.entry(*pc).or_default().extend(handlers); }
         loop {
             let mut changed = false;
             for (&pc, acts) in self.acts.iter().rev() {
-                let i = p.insn(pc)?;
                 let at = |live: &BTreeMap<usize, BTreeSet<u32>>, pc| live.get(&pc).cloned().unwrap_or_default();
-                let falls = super::successors(p, pc, &i, plan.steps.get(&pc)).contains(&after(p, pc, &i));
-                let mut live = if falls { at(&self.live, after(p, pc, &i)) } else { BTreeSet::new() };
-                for (_, act) in acts.iter().rev() {
+                let falls = successors(pc, &f.code[pc].op).any(|to| to == pc + 1);
+                let mut live = if falls { at(&self.live, pc + 1) } else { BTreeSet::new() };
+                for act in acts.iter().rev() {
                     if let Act::Goto(to) = act { live = at(&self.live, *to); continue; }
                     if matches!(act, Act::Return(_) | Act::Leave(_)) { live.clear(); }
                     if let Some(to) = target(act) { live.extend(at(&self.live, to)); }
@@ -281,18 +279,18 @@ impl Typed {
                 for pad in &pads[&pc] { live.extend(at(&self.live, *pad)); }
                 if self.live.get(&pc) != Some(&live) { self.live.insert(pc, live); changed = true; }
             }
-            if !changed { return Some(()); }
+            if !changed { return; }
         }
     }
 
     /// What every path into an instruction knows, where `promoted` values are read on entry
     /// to a loop because the loop itself keeps them in registers.
-    fn solve<L: Lang>(&mut self, p: &Proto<L>) -> Option<()> {
+    fn solve(&mut self) -> Option<()> {
         let mut promoted: BTreeMap<Node, Regs> = BTreeMap::new();
         let mut banned: BTreeSet<(Node, u32)> = BTreeSet::new();
         for _ in 0..MAX_ROUNDS {
             self.falls_back.clear();
-            let edges = self.flow(p, &promoted)?;
+            let edges = self.flow(&promoted)?;
             let mut into: BTreeMap<Node, Vec<(bool, &Regs)>> = BTreeMap::new();
             for (from, to, regs) in &edges { into.entry(*to).or_default().push((to.1 <= from.1, regs)); }
             let mut changed = false;
@@ -324,7 +322,7 @@ impl Typed {
     }
 
     /// Solve the states and return what is known along every edge.
-    fn flow<L: Lang>(&mut self, p: &Proto<L>, promoted: &BTreeMap<Node, Regs>) -> Option<Vec<(Node, Node, Regs)>> {
+    fn flow(&mut self, promoted: &BTreeMap<Node, Regs>) -> Option<Vec<(Node, Node, Regs)>> {
         self.states = BTreeMap::from([((self.first, 0), Regs::new())]);
         let mut work = vec![(self.first, 0usize)];
         let mut out: BTreeMap<Node, Vec<(Node, Regs)>> = BTreeMap::new();
@@ -332,15 +330,14 @@ impl Typed {
             let pc = node.1;
             let state = self.nodes.get(&node)?.0;
             let mut regs = self.states[&node].clone();
-            let i = p.insn(pc)?;
             let (mut edges, mut live, mut committed) = (Vec::new(), true, false);
-            for (_, act) in self.acts.get(&pc)? {
+            for act in self.acts.get(&pc)? {
                 let needs = self.policy.apply(act, &mut regs, &self.live[&pc], &mut committed);
                 if needs.is_some_and(|n| risky(act) || !n.is_empty()) { self.falls_back.insert(node); }
                 edges.extend(target(act).map(|to| ((state, to), regs.clone())));
                 if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
             }
-            if live && self.acts.contains_key(&after(p, pc, &i)) { edges.push(((state, after(p, pc, &i)), regs)); }
+            if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), regs)); }
             edges.retain(|(to, _)| Some(*to) != self.end);
             for (to, regs) in &mut edges {
                 let live = self.live.get(&to.1)?;
@@ -375,7 +372,7 @@ impl Overlay {
     }
 }
 
-impl<'f, L: Lang> Lower<'_, 'f, '_, L> {
+impl<'f> Lower<'_, 'f, '_> {
     fn overlay(&mut self) -> Result<&mut Overlay, String> { self.overlay.as_mut().ok_or_else(|| "no typed body".into()) }
 
     fn numbers(&mut self, bail: Block) -> Result<Numbers<'_, 'f>, String> {
@@ -437,25 +434,22 @@ impl<'f, L: Lang> Lower<'_, 'f, '_, L> {
     }
 
     /// Lower the typed body and return its entry.
-    pub(super) fn typed_body(
-        &mut self, p: &Proto<L>, steps: &BTreeMap<usize, Vec<Step>>, t: Typed, labels: &BTreeSet<Node>,
-    ) -> Result<Block, String> {
+    pub(super) fn typed_body(&mut self, t: Typed, labels: &BTreeSet<Node>) -> Result<Block, String> {
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
         self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![] });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             (self.state, self.out) = (state, *out);
-            let i = p.insn(pc).ok_or("invalid instruction")?;
-            let next = after(p, pc, &i);
             self.b.switch_to_block(blocks[&(state, pc)]);
             self.known.clear();
-            if labels.contains(&(state, pc)) { self.spellings.clear(); self.open = None; }
-            (self.pc, self.step) = (pc, 0);
-            self.b.set_source(p.line_at(pc), 0);
+            if labels.contains(&(state, pc)) { self.spellings.clear(); }
+            self.pc = pc;
+            let place = self.f.code[pc].at;
+            self.b.set_source(place.line, place.column);
             let bail = self.b.create_block();
             let start = self.held(entering, |_| true)?;
             let (mut regs, mut committed, mut live) = (entering.clone(), false, true);
-            for (n, act) in &t.acts[&pc] {
+            for act in &t.acts[&pc] {
                 let before = regs.clone();
                 let Some(needs) = t.policy.apply(act, &mut regs, &t.live[&pc], &mut committed) else {
                     let used = uses(act, &before, t.policy.suspends);
@@ -465,10 +459,7 @@ impl<'f, L: Lang> Lower<'_, 'f, '_, L> {
                     })?;
                     self.write_back(&values)?;
                     self.overlay()?.regs = regs.clone();
-                    live = match steps.get(&pc) {
-                        Some(steps) => self.steps(p, pc, next, *n, &steps[*n..=*n])?,
-                        None => self.core(p, pc, next, &i)?,
-                    };
+                    live = self.op()?;
                     if !live { break; }
                     if let Some(Uses { writes, result: Some(kind), .. }) = used {
                         if let Some(ty) = kind.ty() {
@@ -485,7 +476,7 @@ impl<'f, L: Lang> Lower<'_, 'f, '_, L> {
                 if !live { break; }
             }
             if live {
-                let to = self.reach(*out, next)?;
+                let to = self.reach(*out, pc + 1)?;
                 self.b.jump(to, &[]);
             }
             self.b.switch_to_block(bail);
@@ -570,7 +561,7 @@ impl<'f, L: Lang> Lower<'_, 'f, '_, L> {
             Act::Set(r, k) => (*r, n.constant(k).ok_or("invalid constant")?.0),
             Act::Copy(a, b) => (*a, n.get(*b, kind(*b).and_then(Kind::ty).ok_or("invalid copy")?)),
             Act::Arith(op, a, x, y) => {
-                let mut read = |n: &mut Numbers<'_, '_>, r: u32| -> Result<(Value, Kind), String> {
+                let read = |n: &mut Numbers<'_, '_>, r: u32| -> Result<(Value, Kind), String> {
                     if let Some((_, v)) = wide.filter(|w| w.0 == r) { return Ok((v, Kind::Num)); }
                     let k = kind(r).ok_or("an unknown operand")?;
                     Ok((n.get(r, k.ty().ok_or("invalid operand")?), k))

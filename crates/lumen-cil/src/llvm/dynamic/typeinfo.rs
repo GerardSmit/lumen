@@ -4,8 +4,8 @@ use super::tx::Tx;
 use super::Gen;
 use crate::types::{TypeId, TypeKind};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{run, Arith, Compare, Const, Narrow, Op};
 use std::collections::BTreeSet;
 
 pub(super) const TYPES_GLOBAL: &str = "$types";
@@ -79,7 +79,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// Builds the table of type facts the `Type` members read.
     pub(super) fn emit_type_table(&mut self, types: &BTreeSet<TypeId>) -> Result<(), String> {
         let map = self.tmp(1);
-        self.svc(Service::New, map, map, 0, abi::MAP);
+        self.emit(Op::New { dst: map, kind: abi::MAP, items: vec![] });
         for &t in types {
             let name = super::tx::display_type(&self.g.rt.ts.ty(t).name);
             let Ok(row) = self.g.type_row(t) else { continue };
@@ -87,41 +87,41 @@ impl<'g, 'r> Tx<'g, 'r> {
             for (i, fact) in row.into_iter().enumerate() {
                 let r = regs + i;
                 match fact {
-                    Fact::Nil => self.load(r, Const::Nil),
+                    Fact::Nil => self.constant(r, Const::Nil),
                     Fact::Flag(b) => self.int32(r, i32::from(b)),
-                    Fact::Text(s) => self.load(r, super::tx::text(&s)),
+                    Fact::Text(s) => self.constant(r, Const::text(&s)),
                     Fact::Texts(list) => {
                         let items = self.tmp(list.len().max(1));
-                        for (k, s) in list.iter().enumerate() { self.load(items + k, super::tx::text(s)); }
-                        self.svc(Service::New, r, items, list.len(), abi::LIST);
+                        for (k, s) in list.iter().enumerate() { self.constant(items + k, Const::text(s)); }
+                        self.emit(Op::New { dst: r, kind: abi::LIST, items: run(items, list.len()) });
                     }
                 }
             }
             let (row_list, p) = (self.tmp(1), self.tmp(3));
-            self.svc(Service::New, row_list, regs, FACTS, abi::LIST);
+            self.emit(Op::New { dst: row_list, kind: abi::LIST, items: run(regs, FACTS) });
             self.copy(p, map);
-            self.load(p + 1, super::tx::text(&name));
+            self.constant(p + 1, Const::text(&name));
             self.copy(p + 2, row_list);
-            self.intr(p, I::MapSet, p, 3);
+            self.library(p, I::MapSet, [p, p + 1, p + 2]);
         }
-        self.set_global(map, TYPES_GLOBAL);
+        self.set_global(TYPES_GLOBAL, map);
         self.emit_enum_table(types)
     }
 
     /// The members of each enum a program names, by type name: `[names, values, class]`.
     fn emit_enum_table(&mut self, types: &BTreeSet<TypeId>) -> Result<(), String> {
         let table = self.tmp(1);
-        self.svc(Service::New, table, table, 0, abi::MAP);
+        self.emit(Op::New { dst: table, kind: abi::MAP, items: vec![] });
         for &t in types {
             if self.g.rt.ts.ty(t).kind != TypeKind::Enum || !self.g.boxes.contains(&t) { continue; }
             let name = self.g.rt.ts.ty(t).name.to_string();
             let members = self.g.enum_members(t);
             let (names, values, row, p) = (self.tmp(1), self.tmp(1), self.tmp(3), self.tmp(3));
             let items = self.tmp(members.len().max(1));
-            for (i, (m, _)) in members.iter().enumerate() { self.load(items + i, super::tx::text(m)); }
-            self.svc(Service::New, names, items, members.len(), abi::LIST);
-            for (i, (_, x)) in members.iter().enumerate() { self.load(items + i, Const::Int(*x)); }
-            self.svc(Service::New, values, items, members.len(), abi::LIST);
+            for (i, (m, _)) in members.iter().enumerate() { self.constant(items + i, Const::text(m)); }
+            self.emit(Op::New { dst: names, kind: abi::LIST, items: run(items, members.len()) });
+            for (i, (_, x)) in members.iter().enumerate() { self.constant(items + i, Const::Int(*x)); }
+            self.emit(Op::New { dst: values, kind: abi::LIST, items: run(items, members.len()) });
             self.copy(row, names);
             self.copy(row + 1, values);
             self.get_global(row + 2, &name);
@@ -132,15 +132,15 @@ impl<'g, 'r> Tx<'g, 'r> {
             self.copy(rows + 2, row + 2);
             self.closure(rows + 3, to_text);
             let number_kind = super::numbers::rep_kind(self.rep_of_type(t)?).unwrap_or(32) & !(1 << 9) | (1 << 12);
-            self.load(kind, Const::Int(number_kind));
+            self.constant(kind, Const::Int(number_kind));
             self.copy(rows + 4, kind);
-            self.svc(Service::New, entry, rows, 5, abi::LIST);
+            self.emit(Op::New { dst: entry, kind: abi::LIST, items: vec![rows, rows + 1, rows + 2, rows + 3, rows + 4] });
             self.copy(p, table);
-            self.load(p + 1, super::tx::text(&name));
+            self.constant(p + 1, Const::text(&name));
             self.copy(p + 2, entry);
-            self.intr(p, I::MapSet, p, 3);
+            self.library(p, I::MapSet, [p, p + 1, p + 2]);
         }
-        self.set_global(table, ENUMS_GLOBAL);
+        self.set_global(ENUMS_GLOBAL, table);
         Ok(())
     }
 
@@ -150,14 +150,14 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.get_global(g, TYPES_GLOBAL);
         self.copy(p, g);
         self.copy(p + 1, name);
-        self.load(p + 2, Const::Nil);
-        self.intr(dst, I::MapGet, p, 3);
+        self.constant(p + 2, Const::Nil);
+        self.library(dst, I::MapGet, [p, p + 1, p + 2]);
     }
 
     fn type_fact(&mut self, dst: usize, name: usize, at: i32, flag: bool) {
         let (row, skip) = (self.tmp(1), self.label());
         self.type_row_of(row, name);
-        if flag { self.int32(dst, 0); } else { self.load(dst, Const::Nil); }
+        if flag { self.int32(dst, 0); } else { self.constant(dst, Const::Nil); }
         self.branch_nil(row, true, skip);
         self.element(dst, row, at);
         self.bind(skip);
@@ -180,11 +180,11 @@ impl<'g, 'r> Tx<'g, 'r> {
             "GetNullableUnderlyingType" => {
                 let (row, open, want, same, args, done) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label());
                 self.type_row_of(row, a0);
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 self.branch_nil(row, true, done);
                 self.element(open, row, OPEN);
-                self.load(want, super::tx::text("System.Nullable`1"));
-                self.compare(same, open, want, 0);
+                self.constant(want, Const::text("System.Nullable`1"));
+                self.compare(same, Compare::Eq, open, want);
                 self.branch(same, false, done);
                 self.element(args, row, ARGUMENTS);
                 self.element(a0, args, 0);
@@ -195,29 +195,29 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (v, i) = (self.tmp(1), self.tmp(1));
                 self.type_fact(v, a0, VALUE, true);
                 self.type_fact(i, a0, INTERFACE, true);
-                self.arith(v, v, i, abi::ARITH_OR);
-                self.arith_k(a0, v, Const::Int32(1), abi::ARITH_XOR);
+                self.binary(v, Arith::Or, v, i);
+                self.binary(a0, Arith::Xor, v, Const::Int32(1));
                 return Ok(true);
             }
             "IsAssignableFrom" | "IsSubclassOf" | "IsAssignableTo" => {
                 let (sub, sup) = if fw.name == "IsAssignableFrom" { (a0 + 1, a0) } else if fw.name == "IsAssignableTo" { (a0, a0 + 1) } else { (a0, a0 + 1) };
                 let (row, supers, p, same, c, done) = (self.tmp(1), self.tmp(1), self.tmp(2), self.tmp(1), self.tmp(1), self.label());
-                self.compare(same, sub, sup, 0);
-                self.convert(same, same, abi::INT32, 0);
+                self.compare(same, Compare::Eq, sub, sup);
+                self.convert(same, same, abi::INT32, Narrow::Wrap);
                 self.int32(c, 0);
                 self.type_row_of(row, sub);
                 self.branch_nil(row, true, done);
                 self.element(supers, row, SUPERS);
                 self.copy(p, supers);
                 self.copy(p + 1, sup);
-                self.intr(c, I::ListContains, p, 2);
-                self.convert(c, c, abi::INT32, 0);
+                self.library(c, I::ListContains, [p, p + 1]);
+                self.convert(c, c, abi::INT32, Narrow::Wrap);
                 self.bind(done);
                 if fw.name == "IsSubclassOf" {
-                    self.arith_k(same, same, Const::Int32(1), abi::ARITH_XOR);
-                    self.arith(a0, c, same, abi::ARITH_AND);
+                    self.binary(same, Arith::Xor, same, Const::Int32(1));
+                    self.binary(a0, Arith::And, c, same);
                 } else {
-                    self.arith(a0, c, same, abi::ARITH_OR);
+                    self.binary(a0, Arith::Or, c, same);
                 }
                 return Ok(true);
             }

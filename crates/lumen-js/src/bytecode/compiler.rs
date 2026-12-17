@@ -957,23 +957,6 @@ pub(crate) fn function_free_identifiers(func: &Function) -> Option<std::collecti
 // Compiler
 // ---------------------------------------------------------------------------------------------
 
-thread_local! {
-    static RELAXED_ARGUMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `f` with the compiler accepting `arguments` in arrows (read from the enclosing function) and
-/// async functions, and treating `arguments` as unmapped. For targets that have no tree-walker to fall back on.
-pub(crate) fn with_relaxed_arguments<R>(f: impl FnOnce() -> R) -> R {
-    let prev = RELAXED_ARGUMENTS.replace(true);
-    let r = f();
-    RELAXED_ARGUMENTS.set(prev);
-    r
-}
-
-pub(super) fn relaxed() -> bool {
-    RELAXED_ARGUMENTS.get()
-}
-
 /// Compile `func` whole, or `None` if it uses anything outside the v0 subset.
 #[cfg(feature = "compiler")]
 pub fn compile(func: &Function) -> Option<Rc<Chunk>> {
@@ -1005,7 +988,6 @@ fn compile_with_derived(func: &Function, force_derived: bool) -> Option<Rc<Chunk
         if bail_log_enabled() {
             eprintln!("[tier] reason: {}", why.as_deref().unwrap_or("unknown"));
         }
-        LAST_BAIL.with(|r| *r.borrow_mut() = why);
     }
     out
 }
@@ -1068,15 +1050,11 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
         .params
         .iter()
         .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
-    let relaxed = RELAXED_ARGUMENTS.get();
-    if uses_arguments && func.is_arrow && relaxed {
-        uses_arguments = false;
-    }
-    if uses_arguments && (func.is_arrow || func.is_async) && !(relaxed && func.is_async) {
+    if uses_arguments && (func.is_arrow || func.is_async) {
         log_bail("fn", "arguments with arrow/async");
         return None;
     }
-    let mapped = !func.params.is_empty() && simple_params && !func.is_strict && !relaxed;
+    let mapped = !func.params.is_empty() && simple_params && !func.is_strict;
     // A parameter named `arguments` shadows the object (none is created).
     if uses_arguments {
         let mut pnames = std::collections::HashSet::new();
@@ -1388,7 +1366,7 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
             if name != "arguments" && !shadow.contains(name) {
                 c.emit(Op::LoadCallee);
                 if captured.contains(name) {
-                    if !func.is_strict && !relaxed {
+                    if !func.is_strict {
                         log_bail("fn", "captured self-name of a sloppy function expression");
                         return None;
                     }
@@ -1772,16 +1750,10 @@ fn log_bail(what: &str, detail: &str) {
 thread_local! {
     /// Debug (`LUMEN_TIER_LOG=1`): the innermost construct the current compile bailed on.
     static BAIL_REASON: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static LAST_BAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The construct the last relaxed compile bailed on, once.
-pub(crate) fn take_bail_reason() -> Option<String> {
-    LAST_BAIL.with(|r| r.borrow_mut().take())
 }
 
 fn bail_capture() -> bool {
-    bail_log_enabled() || RELAXED_ARGUMENTS.get()
+    bail_log_enabled()
 }
 
 /// Record `why` as the current compile's bail reason unless an inner one was recorded first.

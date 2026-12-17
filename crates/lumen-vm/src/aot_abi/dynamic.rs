@@ -63,7 +63,7 @@ pub struct Direct {
 
 /// Absent value: nil, None, undefined. A zeroed register is NIL.
 pub const NIL: u32 = 0;
-/// A second, distinct empty value (ECMAScript null).
+/// A second, distinct empty value (a null beside an undefined).
 pub const NULL: u32 = 1;
 /// An uninitialized binding or an array hole. Never reaches a program.
 pub const HOLE: u32 = 2;
@@ -124,8 +124,8 @@ impl Rules {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum NumberFormat {
-    /// Shortest round trip, ECMAScript exponent thresholds, integral without point.
-    Ecma = 0,
+    /// Shortest round trip, with an exponent from 1e21 and below 1e-6, integral without point.
+    Shortest = 0,
     /// Shortest round trip with a trailing `.0` for integral doubles.
     Repr = 1,
     /// Shortest round trip, integral without point, `nan`, `inf`.
@@ -163,7 +163,7 @@ impl DisplayStyle {
 
 impl NumberFormat {
     const fn from_bits(n: u64) -> Self {
-        match n { 1 => Self::Repr, 2 => Self::Plain, 3 => Self::Invariant, 4 => Self::Significant15, 5 => Self::Rounded14, _ => Self::Ecma }
+        match n { 1 => Self::Repr, 2 => Self::Plain, 3 => Self::Invariant, 4 => Self::Significant15, 5 => Self::Rounded14, _ => Self::Shortest }
     }
 }
 
@@ -217,8 +217,9 @@ rules! {
     STRUCTURAL_EQUALITY = 37;
     /// Maps iterate keys. Otherwise a generic for yields key and value.
     ITERATES_KEYS = 38;
-    /// NIL in arithmetic is NaN, and booleans are 0 or 1.
-    ECMA_COERCION = 39;
+    /// Every value stands for a number: booleans are 0 or 1, NULL is 0, NIL and text that is no
+    /// number are NaN, and an object is the number of its text. Conversions never fail.
+    COERCES_TO_NUMBER = 39;
     /// Booleans are integers in arithmetic and comparison.
     BOOL_IS_INT = 40;
     /// Iterating a list yields its one-based position and its element.
@@ -326,6 +327,21 @@ rules! {
     IGNORED_WRITES = 78;
     /// A list, map or set that can change is no key: hashing one raises MSG_UNHASHABLE.
     FROZEN_KEYS = 79;
+    /// Programs use both NIL and NULL: the null of a document reads as NULL, entries holding NIL are
+    /// not written to one, and NIL sorts after everything else.
+    DISTINCT_NULL = 80;
+    /// Sorting without a comparator or key orders by displayed text.
+    ORDERS_BY_TEXT = 81;
+    /// Printing shows the structure of tables and functions, the sign of a zero and the suffix of an
+    /// arbitrary-precision integer.
+    INSPECTS_VALUES = 82;
+    /// Parsing takes the longest start of the text that is a number, and yields a double. Otherwise
+    /// the whole text has to be one.
+    PARSES_PREFIXES = 83;
+    /// One raised to an infinite power is NaN. Otherwise it is 1.
+    INDEFINITE_POWER = 84;
+    /// A function without a name has an empty one. Otherwise it has NIL.
+    EMPTY_NAMES = 85;
 }
 
 /// Additional errors of this tier. The parent module holds the shared ones.
@@ -1525,8 +1541,8 @@ intrinsics! {
     /// (`0.00`, `#,##0.###`, `0.0E+00`, `;` sections, quoted text). An integer is read as `kind & 255`
     /// bits, unsigned with bit 8 set, and defaults to its tag's width. A specification that does not
     /// apply to the number raises MALFORMED. A value that is no number is displayed. With bit 13 of
-    /// `kind` the specification is only a picture, spelled and rounded as `FormatFloat` of the
-    /// Delphi dialect does (`NAN`, `INF`, `.` and `,` separators), and the number is read as a double.
+    /// `kind` the specification is only a picture, with `NAN` and `INF` for those values
+    /// and `.` and `,` as separators, and the number is read as a double.
     NumberFormatPicture = 740;
     /// `(text, styles, kind)`: the number a text spells under style flags (leading and trailing white
     /// space 1 and 2, leading and trailing sign 4 and 8, parentheses 16, decimal point 32, thousands 64,
@@ -1631,7 +1647,7 @@ intrinsics! {
     PrintListError = 855;
     /// `(values...)`: the display of every value, without separators, as one text.
     TextJoined = 856;
-    /// `(number, decimals)`: the number as Godot writes it: whole numbers with `.0`, others to 14 digits; with a non-negative `decimals`, fixed to that many digits. Zeros after the point and a bare point are removed, so a whole number has no `.0` for a given `decimals` or for none.
+    /// `(number, decimals)`: whole numbers with `.0`, others to 14 digits; with a non-negative `decimals`, fixed to that many digits. Zeros after the point and a bare point are removed, so a whole number has no `.0` for a given `decimals` or for none.
     NumberText = 858;
     /// `(code)`: the character of a code point, empty text when it is none.
     TextFromCode = 859;
@@ -1673,7 +1689,7 @@ intrinsics! {
     TextSnakeCase = 870;
     /// `(text)`: the words of the text in camel case.
     TextCamelCase = 871;
-    /// `(text)`: the words of the text in Pascal case.
+    /// `(text)`: the words of the text capitalized and joined.
     TextPascalCase = 872;
     /// `(text, digits)`: the integer part of a number text padded with zeros.
     TextPadZeros = 873;
@@ -1785,7 +1801,7 @@ pub const ON_FIBER: u8 = 11;
 /// Only used to name kinds: absent values and integers.
 pub const ON_NIL: u8 = 12;
 pub const ON_INTEGER: u8 = 13;
-/// Spellings of the empty value, ECMAScript null and the booleans, as displayed.
+/// Spellings of NIL, NULL and the booleans, as displayed.
 pub const ON_NULL: u8 = 14;
 pub const ON_TRUE: u8 = 15;
 pub const ON_FALSE: u8 = 16;

@@ -1,0 +1,447 @@
+//! The operations.
+use super::{Const, FuncId, Intrinsic, Reg};
+use crate::aot_abi::dynamic as abi;
+use crate::bytecode::{ArithOp, CmpOp};
+
+/// A two operand operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum Arith {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    IDiv = 4,
+    Mod = 5,
+    Pow = 6,
+    And = abi::ARITH_AND,
+    Or = abi::ARITH_OR,
+    Xor = abi::ARITH_XOR,
+    Shl = abi::ARITH_SHL,
+    Shr = abi::ARITH_SHR,
+    UShr = abi::ARITH_USHR,
+}
+
+impl Arith {
+    pub const ALL: [Self; 13] = [
+        Self::Add, Self::Sub, Self::Mul, Self::Div, Self::IDiv, Self::Mod, Self::Pow, Self::And, Self::Or, Self::Xor,
+        Self::Shl, Self::Shr, Self::UShr,
+    ];
+    /// The operator of an `ARITH_*` number.
+    pub fn from_id(id: u32) -> Option<Self> { Self::ALL.into_iter().find(|a| *a as u32 == id) }
+    /// The same operator on numbers, when it is not bitwise.
+    pub fn number(self) -> Option<ArithOp> {
+        Some(match self {
+            Self::Add => ArithOp::Add,
+            Self::Sub => ArithOp::Sub,
+            Self::Mul => ArithOp::Mul,
+            Self::Div => ArithOp::Div,
+            Self::IDiv => ArithOp::IDiv,
+            Self::Mod => ArithOp::Mod,
+            Self::Pow => ArithOp::Pow,
+            _ => return None,
+        })
+    }
+}
+
+impl From<ArithOp> for Arith {
+    fn from(op: ArithOp) -> Self { Self::ALL[op as usize] }
+}
+
+/// A comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum Compare {
+    Eq = 0,
+    Ne = 1,
+    Lt = 2,
+    Le = 3,
+    Gt = 4,
+    Ge = 5,
+    /// The same object, or the same value of the same type.
+    Same = abi::CMP_IDENTITY,
+    /// Equal without converting either operand.
+    Strict = abi::CMP_STRICT,
+}
+
+impl Compare {
+    pub const ALL: [Self; 8] = [Self::Eq, Self::Ne, Self::Lt, Self::Le, Self::Gt, Self::Ge, Self::Same, Self::Strict];
+    pub fn from_id(id: u32) -> Option<Self> { Self::ALL.into_iter().find(|c| *c as u32 == id) }
+    /// What it does with two numbers of one type.
+    pub fn number(self) -> Option<CmpOp> {
+        Some(match self {
+            Self::Eq | Self::Strict => CmpOp::Eq,
+            Self::Ne => CmpOp::Ne,
+            Self::Lt => CmpOp::Lt,
+            Self::Le => CmpOp::Le,
+            Self::Gt => CmpOp::Gt,
+            Self::Ge => CmpOp::Ge,
+            Self::Same => return None,
+        })
+    }
+}
+
+impl From<CmpOp> for Compare {
+    fn from(op: CmpOp) -> Self { Self::ALL[op as usize] }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Reg(Reg),
+    Const(Const),
+}
+
+impl From<Reg> for Operand {
+    fn from(r: Reg) -> Self { Self::Reg(r) }
+}
+impl From<Const> for Operand {
+    fn from(c: Const) -> Self { Self::Const(c) }
+}
+
+/// What a new closure holds: a register of its creator, or a capture of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capture {
+    Reg(Reg),
+    Outer(usize),
+}
+
+/// Values passed on. With `open`, the values an operation with [`Results::Open`] left follow them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Args {
+    pub regs: Vec<Reg>,
+    pub open: bool,
+}
+
+impl Args {
+    pub fn none() -> Self { Self::default() }
+    pub fn one(r: Reg) -> Self { Self { regs: vec![r], open: false } }
+    /// `count` registers from `first`.
+    pub fn run(first: Reg, count: usize) -> Self { Self { regs: (first..first + count).collect(), open: false } }
+    /// `count` registers from `first`, then the open values.
+    pub fn open(first: Reg, count: usize) -> Self { Self { open: true, ..Self::run(first, count) } }
+}
+
+impl From<Vec<Reg>> for Args {
+    fn from(regs: Vec<Reg>) -> Self { Self { regs, open: false } }
+}
+impl<const N: usize> From<[Reg; N]> for Args {
+    fn from(regs: [Reg; N]) -> Self { Self { regs: regs.to_vec(), open: false } }
+}
+
+/// Where the results of a call go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Results {
+    /// `count` registers from `first`. Missing results are NIL.
+    To { first: Reg, count: usize },
+    /// All of them, for the next operation that takes open values.
+    Open,
+}
+
+impl Results {
+    pub const NONE: Self = Self::To { first: 0, count: 0 };
+    pub fn one(dst: Reg) -> Self { Self::To { first: dst, count: 1 } }
+}
+
+/// How a value is brought into a smaller number type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Narrow {
+    Wrap = 0,
+    Saturate = 1,
+    Check = 2,
+    /// Numbers from 2^63 become the signed integer with the bits of the unsigned one.
+    Unsigned = 3,
+}
+
+/// What an iterator yields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Over {
+    Values = 0,
+    Keys = 1,
+    Pairs = 2,
+    /// What the rules say iteration means.
+    Default = 3,
+}
+
+/// What happens when an iterable and the registers it is unpacked into differ in length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spread {
+    /// Missing values are NIL, extra ones are dropped.
+    Pad,
+    /// Any difference is an error.
+    Exact,
+    /// The register at this position receives a list of everything the others do not take.
+    Rest(usize),
+}
+
+/// One operation. `dst` is always the register written.
+///
+/// Operations follow the rules of their function unless the instruction carries its own. Where an
+/// operand list is given, its registers may be any registers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Nop,
+
+    // Values.
+    Const { dst: Reg, value: Const },
+    Copy { dst: Reg, src: Reg },
+    /// Set `count` registers from `first` to NIL.
+    Clear { first: Reg, count: usize },
+
+    // Variables that closures share.
+    NewCell { dst: Reg, src: Reg },
+    /// Reading a cell that holds HOLE is an error unless `unset` is allowed.
+    GetCell { dst: Reg, cell: Reg, unset: bool },
+    SetCell { cell: Reg, src: Reg },
+    GetCapture { dst: Reg, index: usize },
+    GetCapturedCell { dst: Reg, index: usize },
+    SetCapturedCell { index: usize, src: Reg },
+    Closure { dst: Reg, function: FuncId, captures: Vec<Capture> },
+
+    // Globals.
+    /// An undefined name is an error when the rules say so, unless it is `optional`.
+    GetGlobal { dst: Reg, name: Const, optional: bool },
+    SetGlobal { name: Const, src: Reg },
+
+    // Arithmetic and tests.
+    /// With `in_place`, the left operand may be changed and returned.
+    Binary { dst: Reg, op: Arith, lhs: Reg, rhs: Operand, in_place: bool },
+    Negate { dst: Reg, src: Reg },
+    /// The bitwise complement.
+    Invert { dst: Reg, src: Reg },
+    /// The truth of a value as a bool, inverted with `negate`.
+    Truth { dst: Reg, src: Reg, negate: bool },
+    Compare { dst: Reg, op: Compare, lhs: Reg, rhs: Reg },
+    /// `to` is a tag of `aot_abi::dynamic`: NUM, INT, BOOL, INT32, FLOAT32, or REF for text.
+    Convert { dst: Reg, src: Reg, to: u32, narrow: Narrow },
+    Length { dst: Reg, src: Reg },
+    /// The text of every part, joined.
+    Concat { dst: Reg, parts: Vec<Reg> },
+    /// The text of a value: for display, or as a literal of the language when `quoted`.
+    Format { dst: Reg, src: Reg, quoted: bool, spec: Option<Reg> },
+
+    // Access.
+    GetIndex { dst: Reg, on: Reg, key: Reg },
+    SetIndex { on: Reg, key: Reg, src: Reg },
+    /// `called` promises that the result is only called, with `on` as its receiver.
+    GetField { dst: Reg, on: Reg, name: Const, called: bool },
+    SetField { on: Reg, name: Const, src: Reg },
+    /// Look up a method to call: `dst` receives the function and `dst + 1` the receiver.
+    Method { dst: Reg, on: Reg, name: Const },
+    /// `existed` receives whether the key was there.
+    Delete { on: Reg, key: Reg, existed: Reg },
+    Contains { dst: Reg, item: Reg, on: Reg },
+    /// A range of start, end and step. NIL selects the default of each.
+    GetSlice { dst: Reg, on: Reg, range: [Reg; 3] },
+    SetSlice { on: Reg, range: [Reg; 3], src: Reg },
+    /// The member `name` found after the class `after`, bound to `receiver`.
+    GetParent { dst: Reg, receiver: Reg, after: Reg, name: Const },
+    /// Define a computed property: a getter, or a setter.
+    Accessor { on: Reg, key: Reg, function: Reg, setter: bool },
+
+    // Containers and objects. `kind` is a table kind of `aot_abi::dynamic`.
+    /// Kinds with keys take alternating keys and values.
+    New { dst: Reg, kind: u32, items: Vec<Reg> },
+    NewObject { dst: Reg, kind: u32, proto: Reg },
+    NewClass { dst: Reg, name: Const, bases: Vec<Reg> },
+    /// A list of `count` copies of a constant.
+    NewFilled { dst: Reg, count: Reg, fill: Const },
+    NewRepeated { dst: Reg, kind: u32, count: Reg, fill: Reg },
+    Append { to: Reg, items: Args },
+    /// Append everything the iterable yields, or merge a map.
+    Extend { to: Reg, from: Reg },
+    /// Store items at consecutive positions from `at`, without hooks. NIL is skipped.
+    SetRun { on: Reg, at: u32, items: Args },
+    /// Copy a value type. Anything else is shared.
+    CopyValue { dst: Reg, src: Reg },
+    GetPrototype { dst: Reg, src: Reg },
+    SetPrototype { on: Reg, proto: Reg },
+    /// `class` may be a tuple of classes.
+    InstanceOf { dst: Reg, src: Reg, class: Reg },
+
+    // Calls.
+    /// `receiver` is passed first to a function with [`super::Traits::method`].
+    Call { callee: Reg, receiver: Option<Reg>, args: Args, results: Results },
+    /// Return what the callee returns.
+    TailCall { callee: Reg, args: Args },
+    /// Call with the arguments in a list, and named ones in a map.
+    CallList { dst: Reg, callee: Reg, list: Reg, names: Option<Reg> },
+    Construct { dst: Reg, class: Reg, args: Vec<Reg> },
+    Return { values: Args },
+    /// The arguments after the parameters.
+    Varargs { results: Results },
+    RestList { dst: Reg, tuple: bool },
+    ArgCount { dst: Reg },
+
+    // Loops.
+    /// Prepare a counting loop over limit, step and index in three registers from `at`.
+    ForPrep { at: Reg, exit: usize },
+    ForLoop { at: Reg, body: usize },
+    /// Prepare a loop over generator, state and control in three registers from `at`.
+    ForInPrep { at: Reg, to: usize },
+    /// The next `count` values, from register `at + 3`.
+    ForInNext { at: Reg, count: usize },
+    ForInLoop { at: Reg, body: usize },
+    Iterate { dst: Reg, src: Reg, over: Over },
+    /// `has` receives whether there was a value.
+    Next { dst: Reg, iterator: Reg, has: Reg },
+    Unpack { first: Reg, count: usize, src: Reg, how: Spread },
+    /// Tell an unfinished iterator that the loop is over. `result` receives what that returned, and
+    /// whether anything was called.
+    CloseIterator { iterator: Reg, result: Option<(Reg, Reg)> },
+
+    // Errors.
+    Throw { value: Reg, keeps_frames: bool },
+    /// Raise a runtime error by its code.
+    Fail { code: u32 },
+    /// Until the matching [`Op::Leave`], an error continues at `handler` with the exception in
+    /// `value`. A handler for `cleanup` also runs when a suspended function is closed.
+    Enter { handler: usize, value: Reg, cleanup: bool },
+    Leave,
+
+    // Suspension.
+    Yield { values: Args, results: Results },
+    Await { dst: Reg, src: Reg },
+    /// Yield everything another iterator yields.
+    Delegate { dst: Reg, src: Reg },
+
+    /// Call a library function.
+    Library { dst: Reg, id: Intrinsic, args: Vec<Reg> },
+    /// Record the source position for error messages.
+    Line { line: u32, chunk: Const },
+
+    // Control.
+    Jump { to: usize },
+    Branch { test: Reg, when: bool, to: usize },
+    /// Continue at `to` when `test` is NIL, or also NULL with `empty`.
+    BranchNil { test: Reg, when: bool, empty: bool, to: usize },
+    BranchCompare { op: Compare, lhs: Reg, rhs: Reg, when: bool, to: usize },
+}
+
+impl Op {
+    pub fn text(dst: Reg, s: &str) -> Self { Self::Const { dst, value: Const::text(s) } }
+    pub fn library(dst: Reg, id: Intrinsic, args: impl Into<Args>) -> Self { Self::Library { dst, id, args: args.into().regs } }
+
+    /// Whether control never continues with the next instruction.
+    pub fn ends(&self) -> bool {
+        matches!(self, Self::Jump { .. } | Self::Return { .. } | Self::TailCall { .. } | Self::Throw { .. } | Self::Fail { .. }
+            | Self::ForInPrep { .. })
+    }
+
+    /// Where ordinary control can continue other than at the next instruction. The handler of
+    /// [`Op::Enter`] is not one of them.
+    pub fn target(&self) -> Option<usize> {
+        Some(match self {
+            Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
+            | Self::ForInPrep { to, .. } => *to,
+            Self::ForPrep { exit, .. } => *exit,
+            Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => *body,
+            _ => return None,
+        })
+    }
+
+    /// The reference to another instruction, also of a handler.
+    pub fn target_mut(&mut self) -> Option<&mut usize> {
+        Some(match self {
+            Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
+            | Self::ForInPrep { to, .. } => to,
+            Self::ForPrep { exit, .. } => exit,
+            Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => body,
+            Self::Enter { handler, .. } => handler,
+            _ => return None,
+        })
+    }
+
+    /// Call `f` with every register operand, and whether it is written.
+    pub fn visit(&self, f: &mut dyn FnMut(Reg, bool)) {
+        fn all(f: &mut dyn FnMut(Reg, bool), rs: &[Reg]) { rs.iter().for_each(|&r| f(r, false)); }
+        fn results(f: &mut dyn FnMut(Reg, bool), r: &Results) {
+            if let Results::To { first, count } = r { (*first..first + count).for_each(|r| f(r, true)); }
+        }
+        match self {
+            Self::Nop | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
+            Self::Const { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
+            | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } => f(*dst, true),
+            Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
+            | Self::Truth { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
+            | Self::CopyValue { dst, src } | Self::GetPrototype { dst, src } | Self::Iterate { dst, src, .. }
+            | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::GetCell { dst, cell: src, .. }
+            | Self::GetField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
+            | Self::NewObject { dst, proto: src, .. } => { f(*src, false); f(*dst, true); }
+            Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
+            Self::SetCell { cell, src } => all(f, &[*cell, *src]),
+            Self::SetCapturedCell { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),
+            Self::Closure { dst, captures, .. } => {
+                for c in captures { if let Capture::Reg(r) = c { f(*r, false); } }
+                f(*dst, true);
+            }
+            Self::Binary { dst, lhs, rhs, .. } => {
+                f(*lhs, false);
+                if let Operand::Reg(r) = rhs { f(*r, false); }
+                f(*dst, true);
+            }
+            Self::Compare { dst, lhs, rhs, .. } => { all(f, &[*lhs, *rhs]); f(*dst, true); }
+            Self::Concat { dst, parts } => { all(f, parts); f(*dst, true); }
+            Self::Format { dst, src, spec, .. } => { f(*src, false); spec.iter().for_each(|&r| f(r, false)); f(*dst, true); }
+            Self::GetIndex { dst, on, key } | Self::Contains { dst, item: key, on } => { all(f, &[*on, *key]); f(*dst, true); }
+            Self::SetIndex { on, key, src } | Self::Accessor { on, key, function: src, .. } => all(f, &[*on, *key, *src]),
+            Self::SetField { on, src, .. } | Self::SetPrototype { on, proto: src } | Self::Extend { to: on, from: src } => all(f, &[*on, *src]),
+            Self::Method { dst, on, .. } => { f(*on, false); f(*dst, true); f(dst + 1, true); }
+            Self::Delete { on, key, existed } => { all(f, &[*on, *key]); f(*existed, true); }
+            Self::GetSlice { dst, on, range } => { f(*on, false); all(f, range); f(*dst, true); }
+            Self::SetSlice { on, range, src } => { all(f, &[*on, *src]); all(f, range); }
+            Self::GetParent { dst, receiver, after, .. } => { all(f, &[*receiver, *after]); f(*dst, true); }
+            Self::New { dst, items, .. } | Self::NewClass { dst, bases: items, .. } | Self::Library { dst, args: items, .. } => {
+                all(f, items);
+                f(*dst, true);
+            }
+            Self::NewRepeated { dst, count, fill, .. } => { all(f, &[*count, *fill]); f(*dst, true); }
+            Self::Append { to, items } | Self::SetRun { on: to, items, .. } => { f(*to, false); all(f, &items.regs); }
+            Self::InstanceOf { dst, src, class } => { all(f, &[*src, *class]); f(*dst, true); }
+            Self::Call { callee, receiver, args, results: r } => {
+                f(*callee, false);
+                receiver.iter().for_each(|&r| f(r, false));
+                all(f, &args.regs);
+                results(f, r);
+            }
+            Self::TailCall { callee, args } => { f(*callee, false); all(f, &args.regs); }
+            Self::CallList { dst, callee, list, names } => {
+                all(f, &[*callee, *list]);
+                names.iter().for_each(|&r| f(r, false));
+                f(*dst, true);
+            }
+            Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
+            Self::Return { values } => all(f, &values.regs),
+            Self::Varargs { results: r } => results(f, r),
+            Self::ForPrep { at, .. } | Self::ForLoop { at, .. } | Self::ForInPrep { at, .. } => {
+                all(f, &[*at, at + 1, at + 2]);
+                (*at..at + 3).for_each(|r| f(r, true));
+            }
+            Self::ForInNext { at, count } => { all(f, &[*at, at + 1, at + 2]); (at + 3..at + 3 + count).for_each(|r| f(r, true)); }
+            Self::ForInLoop { at, .. } => { f(at + 3, false); f(at + 2, true); }
+            Self::Next { dst, iterator, has } => { f(*iterator, false); f(*dst, true); f(*has, true); }
+            Self::Unpack { first, count, src, .. } => { f(*src, false); (*first..first + count).for_each(|r| f(r, true)); }
+            Self::CloseIterator { iterator, result } => {
+                f(*iterator, false);
+                if let Some((a, b)) = result { f(*a, true); f(*b, true); }
+            }
+            Self::Throw { value, .. } => f(*value, false),
+            Self::Enter { value, .. } => f(*value, true),
+            Self::Yield { values, results: r } => { all(f, &values.regs); results(f, r); }
+            Self::Branch { test, .. } | Self::BranchNil { test, .. } => f(*test, false),
+            Self::BranchCompare { lhs, rhs, .. } => all(f, &[*lhs, *rhs]),
+        }
+    }
+
+    /// The open values it takes or leaves: `(takes, leaves)`.
+    pub fn open(&self) -> (bool, bool) {
+        match self {
+            Self::Call { args, results, .. } | Self::Yield { values: args, results } => (args.open, *results == Results::Open),
+            Self::TailCall { args, .. } | Self::Return { values: args } | Self::Append { items: args, .. } | Self::SetRun { items: args, .. } =>
+                (args.open, false),
+            Self::Varargs { results } => (false, *results == Results::Open),
+            _ => (false, false),
+        }
+    }
+}

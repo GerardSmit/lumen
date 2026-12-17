@@ -3,12 +3,12 @@
 //! directly. It has no effects, so it can give up at any point (overflow, division by
 //! zero, deep recursion) and its caller repeats the call through the general body.
 use super::body::typed::{touches, Policy, Typed};
-use super::body::{after, successors, Plan};
-use super::program::{Build, Unit};
-use super::{Const, Imm, Step};
-use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules, Service};
+use super::body::Plan;
+use super::program::{flags, Build};
+use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::jit::translate::{fcc, icc};
-use crate::bytecode::{ArithOp, CmpOp, Insn, Lang, Op, CAPTURE_REG, CMP_NEGATE};
+use crate::bytecode::{ArithOp, CmpOp};
+use crate::ir::{self, successors, Capture, Compare, Const, Flow, Function as Unit, Number, Op, Operand, Results};
 use lumen_codegen::{
     BinaryOp as Bin, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, Signature, Type,
     UnaryOp, Value, Variable,
@@ -66,21 +66,14 @@ impl Kind {
 
 pub(super) type Regs = BTreeMap<u32, Kind>;
 
-fn effect(reads: impl IntoIterator<Item = u32>, writes: impl IntoIterator<Item = u32>) -> Act {
-    Act::Effect { reads: reads.into_iter().collect(), writes: writes.into_iter().collect(), result: None, pure: false }
-}
 /// Another function cannot rely on how this one was found.
 fn forget_self(key: &mut Key) {
     for k in &mut key.args { if matches!(k, Some(Kind::Receiver(_))) { *k = None; } }
 }
-fn object(reads: impl IntoIterator<Item = u32>, to: u32) -> Act {
-    Act::Effect { reads: reads.into_iter().collect(), writes: vec![to], result: Some(Kind::Object), pure: false }
-}
-
 #[derive(Clone, Debug)]
 pub(super) enum Rhs { Reg(u32), Const(Const) }
 
-/// One neutral operation, decoded from a core instruction or a step.
+/// What an instruction means to the analysis.
 #[derive(Clone, Debug)]
 pub(super) enum Act {
     Set(u32, Const),
@@ -148,15 +141,16 @@ pub(super) struct Site {
     pub verify: Option<u32>,
 }
 
-/// `(unit, pc, step)` to call site.
-pub(super) type Acts = BTreeMap<usize, Vec<(usize, Act)>>;
-pub(super) type Sites = BTreeMap<(u32, usize, usize), Site>;
+/// The operations of every instruction.
+pub(super) type Acts = BTreeMap<usize, Vec<Act>>;
+/// `(unit, pc)` to call site.
+pub(super) type Sites = BTreeMap<(u32, usize), Site>;
 
 type CellSite = (u32, usize);
 
-struct Analysis<'a, 'p, L: Lang> {
-    build: &'a Build<'p, L>,
-    plans: &'a [Plan],
+struct Analysis<'a> {
+    ir: &'a ir::Module,
+    flows: &'a [Flow],
     rules: Rules,
     /// Image flags and parameter count of each function.
     facts: Vec<(u32, usize)>,
@@ -175,7 +169,7 @@ struct Analysis<'a, 'p, L: Lang> {
     index: BTreeMap<Key, usize>,
 }
 
-struct Flow { states: BTreeMap<usize, Regs>, returns: Outcome }
+struct Known { states: BTreeMap<usize, Regs>, returns: Outcome }
 
 /// Keep what both agree on. True when something was lost.
 pub(super) fn join(into: &mut Regs, from: &Regs) -> bool {
@@ -241,40 +235,37 @@ pub(super) fn arith_kind(rules: Rules, op: ArithOp, x: Kind, y: Kind) -> Option<
     })
 }
 
-impl<L: Lang> Analysis<'_, '_, L> {
-    fn unit(&self, n: u32) -> &Unit<L> { &self.build.units[n as usize] }
+impl<'a> Analysis<'a> {
+    fn unit(&self, n: u32) -> &'a Unit { &self.ir.functions[n as usize] }
     /// The name a lookup finds a function by.
     fn method_name(&self, u: u32) -> &[u8] {
-        let name: &str = &self.unit(u).proto.name;
+        let name: &str = &self.unit(u).name;
         name.rsplit([':', '.']).next().unwrap_or(name).as_bytes()
     }
-    fn acts_at(&self, u: u32, pc: usize) -> Vec<(usize, Act)> {
+    fn acts_at(&self, u: u32, pc: usize) -> Vec<Act> {
         self.acts[u as usize].get(&pc).cloned().unwrap_or_default()
     }
 
     /// Of the values that instructions put in registers, those which every path only uses as
     /// `user` allows: `None` forbids the use, `Some(true)` consumes the value.
-    fn confined(&self, u: u32, made: Vec<(usize, u32)>, user: impl Fn(usize, usize, &Act, u32) -> Option<bool>) -> BTreeMap<usize, u32> {
-        let plan = &self.plans[u as usize];
-        let p = &self.unit(u).proto;
+    fn confined(&self, u: u32, made: Vec<(usize, u32)>, user: impl Fn(usize, &Act, u32) -> Option<bool>) -> BTreeMap<usize, u32> {
+        let flow = &self.flows[u as usize];
+        let code = &self.unit(u).code;
         let acts = &self.acts[u as usize];
         let mut pads: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for (&(state, pc), &out) in &plan.nodes { pads.entry(pc).or_default().extend(plan.pads(state).chain(plan.pads(out))); }
-        let next = |pc: usize| -> Vec<usize> {
-            let Some(i) = p.insn(pc) else { return vec![] };
-            let mut to = successors(p, pc, &i, plan.steps.get(&pc));
-            to.extend(pads.get(&pc).into_iter().flatten());
-            to
-        };
+        for (&(state, pc), &out) in &flow.nodes {
+            pads.entry(pc).or_default().extend(flow.handlers(state).iter().chain(flow.handlers(out)).map(|h| h.at));
+        }
+        let next = |pc: usize| -> Vec<usize> { successors(pc, &code[pc].op).chain(pads.get(&pc).into_iter().flatten().copied()).collect() };
         made.into_iter().filter(|&(pc, r)| {
             let (mut work, mut seen) = (next(pc), BTreeSet::new());
             'paths: while let Some(at) = work.pop() {
                 if !seen.insert(at) { continue; }
                 let Some(acts) = acts.get(&at) else { return false };
-                for (n, act) in acts {
+                for act in acts {
                     match touches(act) {
                         None => return false,
-                        Some((reads, _)) if reads.contains(&r) => match user(at, *n, act, r) {
+                        Some((reads, _)) if reads.contains(&r) => match user(at, act, r) {
                             None => return false,
                             Some(true) => continue 'paths,
                             Some(false) => {}
@@ -291,126 +282,103 @@ impl<L: Lang> Analysis<'_, '_, L> {
 
     /// The attribute reads whose result is only called.
     fn callees(&self, u: u32) -> BTreeMap<usize, u32> {
-        let made = self.plans[u as usize].steps.iter().filter_map(|(&pc, steps)| steps.iter().find_map(|s| match s {
-            Step::Intrinsic { dst, id: Intrinsic::GetAttribute, count: 3, .. } => Some((pc, *dst as u32)),
+        let made = self.unit(u).code.iter().enumerate().filter_map(|(pc, i)| match &i.op {
+            Op::Library { dst, id: Intrinsic::GetAttribute, args } if args.len() == 3 => Some((pc, *dst as u32)),
             _ => None,
-        })).collect();
-        self.confined(u, made, |_, _, act, r| {
-            matches!(act, Act::Call { at, args, receiver: None, .. } if *at == r && !args.contains(&r)).then_some(true)
+        }).collect();
+        let code = &self.unit(u).code;
+        // A lookup that found nothing leaves HOLE, so it can be told apart without a bound method.
+        let hole = |pc: usize, r: usize| matches!(pc.checked_sub(1).map(|n| &code[n].op), Some(Op::Const { dst, value: Const::Hole }) if *dst == r);
+        self.confined(u, made, |pc, act, r| match (act, &code[pc].op) {
+            (Act::Call { at, args, receiver: None, .. }, _) if *at == r && !args.contains(&r) => Some(true),
+            (_, Op::Compare { op: Compare::Same, lhs, rhs, .. }) if *lhs as u32 == r && hole(pc, *rhs) => Some(false),
+            _ => None,
         })
     }
 
     /// The new iterators only `Next` reads.
     fn iterators(&self, u: u32) -> BTreeMap<usize, u32> {
-        let steps = &self.plans[u as usize].steps;
-        let made = steps.iter().filter_map(|(&pc, steps)| match steps.iter().rfind(|s| !matches!(s, Step::Jump { .. }))? {
-            Step::Service { service: Service::Iterate, a, .. } => Some((pc, *a)),
-            _ => None,
-        }).collect();
-        self.confined(u, made, |pc, n, _, r| match steps.get(&pc)?.get(n)? {
-            Step::Service { service: Service::Next, a, b, c, .. } if *b == r && *a != r && *c != r => Some(false),
+        let code = &self.unit(u).code;
+        let made = code.iter().enumerate().filter_map(|(pc, i)| match i.op { Op::Iterate { dst, .. } => Some((pc, dst as u32)), _ => None }).collect();
+        self.confined(u, made, |pc, _, r| match code[pc].op {
+            Op::Next { dst, iterator, has } if iterator as u32 == r && dst != iterator && has != iterator => Some(false),
             _ => None,
         })
     }
 
-    fn decode_core(&self, u: u32, pc: usize, i: &Insn) -> Act {
-        let p = &self.unit(u).proto;
-        let (a, b, c) = (i.a() as u32, i.b() as u32, i.c() as u32);
-        let Some(op) = i.op() else { return Act::Unknown };
-        let constant = |k: usize| self.build.constant(p, k).ok();
-        if let Some(arith) = ArithOp::of(op) {
-            return if op.arithmetic_constant() {
-                constant(c as usize).map_or(Act::Unknown, |k| Act::Arith(arith, a, b, Rhs::Const(k)))
-            } else {
-                Act::Arith(arith, a, b, Rhs::Reg(c))
-            };
-        }
-        let target = i.target(pc);
-        let text = |k: usize| match constant(k) { Some(Const::Text(t)) => Some(t), _ => None };
-        match op {
-            Op::Nop | Op::Capture | Op::PushHandler | Op::PopHandler => Act::Nop,
-            Op::Move => Act::Copy(a, b),
-            Op::MoveFrom => Act::Copy(a, i.aux),
-            Op::MoveTo => Act::Copy(i.aux, a),
-            Op::LoadNil if b == 0 => Act::Set(a, Const::Nil),
-            Op::LoadNil => effect([], a..=a + b),
-            Op::LoadInt => self.build.adapter.constant(&L::from_int(i.d() as i64)).map_or(Act::Unknown, |k| Act::Set(a, k)),
-            Op::LoadK => constant(i.du()).map_or(Act::Unknown, |k| Act::Set(a, k)),
-            Op::LoadKX => constant(i.aux as usize).map_or(Act::Unknown, |k| Act::Set(a, k)),
-            Op::Neg => Act::Neg(a, b),
-            Op::Not => Act::Truth { dst: a, src: b, negate: true },
-            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => Act::Cmp(CmpOp::of(op).unwrap(), a, b, c),
-            Op::Jump | Op::JumpBack | Op::JumpX => target.map_or(Act::Unknown, Act::Goto),
-            Op::JumpIf | Op::JumpIfNot => target.map_or(Act::Unknown, |to| Act::If { test: a, when: op == Op::JumpIf, to }),
-            Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe =>
-                target.map_or(Act::Unknown, |to| Act::IfCmp {
-                    op: CmpOp::of(op).unwrap(), x: a, y: i.aux & 0xff, when: i.aux & CMP_NEGATE == 0, to,
-                }),
-            Op::GetGlobal => text(i.k()).map_or(Act::Unknown, |t| Act::Global(a, t)),
-            Op::SetGlobal => text(i.k()).map_or(Act::Unknown, |t| Act::StoreGlobal(t, a)),
-            Op::Call if b != 0 && c != 0 =>
-                Act::Call { at: a, args: (a + 1..a + b).collect(), receiver: None, want: c },
-            Op::Return if b == 1 => Act::Return(None),
-            Op::Return if b == 2 => Act::Return(Some(a)),
-            Op::ForNPrep => target.map_or(Act::Unknown, |to| Act::ForPrep(a, to)),
-            Op::ForNLoop => target.map_or(Act::Unknown, |to| Act::ForLoop(a, to)),
-            Op::NewClosure => self.unit(u).children.get(i.du()).map_or(Act::Unknown, |&n| Act::Func(a, n)),
-            Op::NewCell => Act::NewCell(a, b),
-            Op::SetCell => Act::SetCell(a, b),
-            Op::GetCell => Act::GetCell(a, b),
-            Op::GetUpvalCell => Act::Upvalue(a, b),
-            Op::SetUpvalCell => Act::SetUpvalue(b, a),
-            Op::GetField => text(i.k()).map_or(Act::Unknown, |name| Act::Lookup { dst: a, on: b, receiver: None, name }),
-            Op::Method => text(i.k()).map_or(Act::Unknown, |name| Act::Lookup { dst: a, on: b, receiver: Some(a + 1), name }),
-            Op::Len => effect([b], [a]),
-            Op::GetIndex => effect([b, c], [a]),
-            Op::GetUpval => effect([], [a]),
-            Op::Concat => object(b..=c, a),
-            Op::SetField => effect([a, b], []),
-            Op::SetIndex => effect([a, b, c], []),
-            _ => Act::Unknown,
-        }
-    }
-
-    /// The operations of one instruction, each with the index of its step.
-    fn decode(&self, u: u32, pc: usize, i: &Insn) -> Vec<(usize, Act)> {
-        let p = &self.unit(u).proto;
-        let Some(steps) = self.plans[u as usize].steps.get(&pc) else {
-            if i.op() == Some(Op::LoadBool) {
-                return vec![
-                    (0, Act::Set(i.a() as u32, Const::Bool(i.b() != 0))),
-                    (0, i.target(pc).map_or(Act::Unknown, Act::Goto)),
-                ];
-            }
-            // The general lowering of the first operation covers the whole instruction.
-            let (a, to) = (i.a() as u32, i.target(pc));
-            let advance = |writes| if self.build.suspends { Act::Unknown } else { effect(a..a + 3, writes) };
-            match (i.op(), to) {
-                (Some(Op::ForGenPrep), Some(to)) => return vec![(0, advance(a..a + 3)), (0, Act::Goto(to))],
-                (Some(Op::ForGenCall), _) => return vec![(0, advance(a..a + 3 + (i.c() as u32).max(1)))],
-                (Some(Op::ForGenLoop), Some(to)) =>
-                    return vec![(0, effect([a + 3], [a + 2])), (0, Act::IfNil { test: a + 3, when: false, to })],
-                _ => {}
-            }
-            let mut out = vec![(0, self.decode_core(u, pc, i))];
-            if i.op() == Some(Op::NewClosure) {
-                for n in 0..usize::from(p.protos[i.du()].nupvals) {
-                    let Some(w) = p.insn(pc + i.len as usize + n) else { break };
-                    let outer = w.a() != CAPTURE_REG as usize;
-                    out.push((0, Act::Capture { closure: i.a() as u32, index: n as u32, from: w.b() as u32, outer }));
-                }
-            }
-            return out;
+    /// What an instruction means.
+    fn decode(&self, op: &Op) -> Vec<Act> {
+        let text = |name: &Const| match name { Const::Text(t) => Some(t.clone()), _ => None };
+        let range = |first: usize, count: usize| (first as u32..(first + count) as u32).collect::<Vec<_>>();
+        // Anything else only uses its operands, but can run other functions.
+        let used = || {
+            let (mut reads, mut writes) = (vec![], vec![]);
+            op.visit(&mut |r, written| if written { writes.push(r as u32) } else { reads.push(r as u32) });
+            (reads, writes)
         };
-        steps.iter().enumerate().map(|(n, s)| (n, match s {
-            Step::Load { dst, value } => Act::Set(*dst as u32, value.clone()),
-            Step::Branch { test, when, target } => Act::If { test: *test as u32, when: *when, to: *target },
-            Step::BranchNil { test, when, target, .. } => Act::IfNil { test: *test as u32, when: *when, to: *target },
-            Step::Jump { target } => Act::Goto(*target),
-            Step::Return { src } => Act::Return(src.map(|r| r as u32)),
-            Step::Core(i) => self.decode_core(u, pc, i),
-            Step::Intrinsic { dst, id, first, count } => Act::Effect {
-                reads: (*first as u32..(first + count) as u32).collect(), writes: vec![*dst as u32],
+        let effect = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: None, pure: false } };
+        let object = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: Some(Kind::Object), pure: false } };
+        vec![match op {
+            Op::Nop | Op::Enter { .. } | Op::Leave => Act::Nop,
+            Op::Const { dst, value } => Act::Set(*dst as u32, value.clone()),
+            Op::Copy { dst, src } => Act::Copy(*dst as u32, *src as u32),
+            Op::Clear { first, count: 1 } => Act::Set(*first as u32, Const::Nil),
+            Op::NewCell { dst, src } => Act::NewCell(*dst as u32, *src as u32),
+            Op::GetCell { dst, cell, .. } => Act::GetCell(*dst as u32, *cell as u32),
+            Op::SetCell { cell, src } => Act::SetCell(*cell as u32, *src as u32),
+            Op::GetCapturedCell { dst, index } => Act::Upvalue(*dst as u32, *index as u32),
+            Op::SetCapturedCell { index, src } => Act::SetUpvalue(*index as u32, *src as u32),
+            Op::Closure { dst, function, captures } => {
+                let closure = *dst as u32;
+                return std::iter::once(Act::Func(closure, *function as u32)).chain(captures.iter().enumerate().map(|(n, c)| {
+                    let (from, outer) = match c { Capture::Reg(r) => (*r, false), Capture::Outer(r) => (*r, true) };
+                    Act::Capture { closure, index: n as u32, from: from as u32, outer }
+                })).collect();
+            }
+            Op::GetGlobal { dst, name, .. } => text(name).map_or_else(effect, |name| Act::Global(*dst as u32, name)),
+            Op::SetGlobal { name, src } => text(name).map_or(Act::Unknown, |name| Act::StoreGlobal(name, *src as u32)),
+            Op::Binary { dst, op, lhs, rhs, .. } => op.number().map_or_else(effect, |op| {
+                let rhs = match rhs { Operand::Reg(r) => Rhs::Reg(*r as u32), Operand::Const(k) => Rhs::Const(k.clone()) };
+                Act::Arith(op, *dst as u32, *lhs as u32, rhs)
+            }),
+            Op::Negate { dst, src } => Act::Neg(*dst as u32, *src as u32),
+            Op::Truth { dst, src, negate } => Act::Truth { dst: *dst as u32, src: *src as u32, negate: *negate },
+            Op::Compare { dst, op, lhs, rhs } => op.number().map_or_else(effect, |op| Act::Cmp(op, *dst as u32, *lhs as u32, *rhs as u32)),
+            Op::Convert { dst, src, to, narrow } => match *to {
+                abi::INT => Act::Convert(*dst as u32, *src as u32, Kind::Int, *narrow as u32),
+                abi::INT32 => Act::Convert(*dst as u32, *src as u32, Kind::Int32, *narrow as u32),
+                abi::NUM => Act::Convert(*dst as u32, *src as u32, Kind::Num, *narrow as u32),
+                _ => effect(),
+            },
+            Op::GetField { dst, on, name, .. } => text(name).map_or_else(effect, |name| Act::Lookup { dst: *dst as u32, on: *on as u32, receiver: None, name }),
+            Op::Method { dst, on, name } =>
+                text(name).map_or_else(effect, |name| Act::Lookup { dst: *dst as u32, on: *on as u32, receiver: Some(*dst as u32 + 1), name }),
+            Op::Concat { .. } | Op::New { .. } | Op::NewObject { .. } | Op::NewClass { .. } | Op::NewFilled { .. } | Op::NewRepeated { .. }
+            | Op::RestList { .. } | Op::Iterate { .. } => object(),
+            Op::Call { callee, receiver, args, results: Results::To { count, .. } } if !args.open => Act::Call {
+                at: *callee as u32, args: args.regs.iter().map(|&r| r as u32).collect(), receiver: receiver.map(|r| r as u32), want: *count as u32 + 1,
+            },
+            Op::Return { values } if !values.open && values.regs.len() < 2 => Act::Return(values.regs.first().map(|&r| r as u32)),
+            Op::Varargs { results: Results::To { first, count } } => Act::Args { first: *first as u32, count: *count as u32 },
+            Op::Throw { value, .. } => Act::Leave(vec![*value as u32]),
+            Op::Fail { .. } => Act::Leave(vec![]),
+            Op::Line { .. } => Act::Line,
+            Op::Jump { to } => Act::Goto(*to),
+            Op::Branch { test, when, to } => Act::If { test: *test as u32, when: *when, to: *to },
+            Op::BranchNil { test, when, to, .. } => Act::IfNil { test: *test as u32, when: *when, to: *to },
+            Op::BranchCompare { op, lhs, rhs, when, to } =>
+                op.number().map_or(Act::Unknown, |op| Act::IfCmp { op, x: *lhs as u32, y: *rhs as u32, when: *when, to: *to }),
+            Op::ForPrep { at, exit } => Act::ForPrep(*at as u32, *exit),
+            Op::ForLoop { at, body } => Act::ForLoop(*at as u32, *body),
+            // The lowering of the first operation covers the whole instruction.
+            Op::ForInPrep { at, to } => return vec![self.advance(range(*at, 3), range(*at, 3)), Act::Goto(*to)],
+            Op::ForInNext { at, count } => self.advance(range(*at, 3), range(*at, 3 + count)),
+            Op::ForInLoop { at, body } => return vec![
+                Act::Effect { reads: range(at + 3, 1), writes: range(at + 2, 1), result: None, pure: false },
+                Act::IfNil { test: *at as u32 + 3, when: false, to: *body },
+            ],
+            Op::Library { dst, id, args } => Act::Effect {
+                reads: args.iter().map(|&r| r as u32).collect(), writes: vec![*dst as u32],
                 result: match id {
                     Intrinsic::Length if self.rules.has(Rules::DOUBLE_NUMBERS) => Some(Kind::Num),
                     Intrinsic::Length => Some(Kind::Int),
@@ -418,75 +386,15 @@ impl<L: Lang> Analysis<'_, '_, L> {
                 },
                 pure: matches!(id, Intrinsic::Length | Intrinsic::IsList | Intrinsic::TagOf | Intrinsic::MapSize),
             },
-            Step::Service { service, a, b, c, imm } => self.decode_service(u, *service, (*a, *b, *c), imm),
-            _ => Act::Unknown,
-        })).collect()
+            Op::CallList { .. } | Op::Construct { .. } if self.ir.suspends => Act::Unknown,
+            Op::Call { .. } | Op::TailCall { .. } | Op::Return { .. } | Op::Varargs { .. } | Op::Yield { .. } | Op::Await { .. } | Op::Delegate { .. } => Act::Unknown,
+            _ => effect(),
+        }]
     }
 
-    fn decode_service(&self, u: u32, service: Service, (a, b, c): (u32, u32, u32), imm: &Imm) -> Act {
-        const ARITH: [ArithOp; 6] = [ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div, ArithOp::IDiv, ArithOp::Mod];
-        const COMPARE: [CmpOp; 6] = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
-        let raw = match imm { Imm::Raw(n) => Some(*n), _ => None };
-        let text = match imm { Imm::Const(Const::Text(t)) => Some(t.clone()), _ => None };
-        match service {
-            Service::Copy => Act::Copy(a, b),
-            Service::Throw => Act::Leave(vec![a]),
-            Service::Fail => Act::Leave(vec![]),
-            Service::Line => Act::Line,
-            Service::Clear if b == 0 => Act::Set(a, Const::Nil),
-            Service::Clear => effect([], a..=a + b),
-            Service::Arith => match raw.and_then(|op| ARITH.get((op & !abi::IN_PLACE) as usize)) {
-                Some(&op) => Act::Arith(op, a, b, Rhs::Reg(c)),
-                None => effect(if raw.is_some_and(|op| op & abi::CONSTANT != 0) { vec![b] } else { vec![b, c] }, [a]),
-            },
-            Service::Compare => match raw.and_then(|op| COMPARE.get(op as usize)) {
-                Some(&op) => Act::Cmp(op, a, b, c),
-                None => effect([b, c], [a]),
-            },
-            Service::Test => raw.map_or(Act::Unknown, |n| Act::Truth { dst: a, src: b, negate: n != 0 }),
-            Service::Varargs if b != 0 => Act::Args { first: a, count: b - 1 },
-            Service::GetGlobal => text.map_or(Act::Unknown, |t| Act::Global(a, t)),
-            Service::SetGlobal => text.map_or(Act::Unknown, |t| Act::StoreGlobal(t, a)),
-            Service::Closure => {
-                let n = match imm {
-                    Imm::Function(key) => self.build.by_key.get(key),
-                    Imm::Child(n) => self.unit(u).children.get(*n),
-                    _ => None,
-                };
-                n.map_or(object([], a), |&n| Act::Func(a, n))
-            }
-            Service::Capture => Act::Capture { closure: a, index: b, from: c, outer: raw != Some(0) },
-            Service::Call => {
-                let want = c & (abi::RECEIVER - 1);
-                if b == 0 || want == 0 { return Act::Unknown; }
-                let receiver = (c & abi::RECEIVER != 0 && a > 0).then(|| a - 1);
-                Act::Call { at: a, args: (a + 1..a + b).collect(), receiver, want }
-            }
-            Service::NewCell => Act::NewCell(a, b),
-            Service::SetCell => Act::SetCell(a, b),
-            Service::GetCell => Act::GetCell(a, b),
-            Service::GetUpvalueCell => Act::Upvalue(a, b),
-            Service::SetUpvalueCell => Act::SetUpvalue(b, a),
-            Service::GetField => text.map_or_else(|| effect([b], [a]), |name| Act::Lookup { dst: a, on: b, receiver: None, name }),
-            Service::Method => text.map_or_else(|| effect([b], [a, a + 1]), |name| Act::Lookup { dst: a, on: b, receiver: Some(a + 1), name }),
-            Service::Len => effect([b], [a]),
-            Service::Convert => match raw {
-                Some(abi::INT) => Act::Convert(a, b, Kind::Int, c),
-                Some(abi::INT32) => Act::Convert(a, b, Kind::Int32, c),
-                Some(abi::NUM) => Act::Convert(a, b, Kind::Num, c),
-                _ => effect([b], [a]),
-            },
-            Service::GetIndex => effect([b, c], [a]),
-            Service::GetUpvalue => effect([], [a]),
-            Service::Concat => object(b..=c, a),
-            Service::NewObject => object([b], a),
-            Service::New => object(b..b + if raw == Some(abi::MAP) { 2 * c } else { c }, a),
-            Service::SetField => effect([a, b], []),
-            Service::SetIndex => effect([a, b, c], []),
-            Service::Next => effect([b], [a, c]),
-            Service::Iterate => object([b], a),
-            _ => Act::Unknown,
-        }
+    /// A generic loop can suspend in its generator.
+    fn advance(&self, reads: Vec<u32>, writes: Vec<u32>) -> Act {
+        if self.ir.suspends { Act::Unknown } else { Act::Effect { reads, writes, result: None, pure: false } }
     }
 
     /// The twin a call would use, and the registers of its arguments.
@@ -496,7 +404,7 @@ impl<L: Lang> Analysis<'_, '_, L> {
         let mut from = Vec::new();
         if flags & abi::METHOD_BODY != 0 { from.extend(receiver); }
         from.extend_from_slice(args);
-        let surplus = from.len() > params && !self.unit(callee).proto.vararg;
+        let surplus = from.len() > params && !self.unit(callee).traits.variadic;
         if from.len() > MAX_ARGS || from.len() < params || (surplus && self.rules.has(Rules::CHECKED_ARITY)) { return None; }
         let known = |r: &u32| match regs.get(r) {
             Some(&Kind::Receiver(SELF)) if args.first().or(receiver.as_ref()) == Some(r) || receiver == Some(*r) => Some(Kind::Receiver(SELF)),
@@ -634,21 +542,25 @@ impl<L: Lang> Analysis<'_, '_, L> {
     }
 
     /// What is known before every reachable instruction, for a twin or for the general body.
-    fn flow(&mut self, u: u32, key: Option<&Key>) -> Result<Flow, ()> {
-        let p = self.unit(u).proto.clone();
+    fn flow(&mut self, u: u32, key: Option<&Key>) -> Result<Known, ()> {
+        let f = self.unit(u);
         let mut first = Regs::new();
         if let Some(key) = key {
             for (r, k) in key.args.iter().take(self.facts[u as usize].1).enumerate() { put(&mut first, r as u32, *k); }
         }
         let mut states = BTreeMap::from([(0usize, first)]);
         let mut work = vec![0usize];
+        if let (None, Some(h)) = (key, f.frame_handler) {
+            states.entry(h.at).or_default().clear();
+            work.push(h.at);
+        }
         let mut returns = Outcome::Pending;
         while let Some(pc) = work.pop() {
             let mut regs = states[&pc].clone();
-            let i = p.insn(pc).ok_or(())?;
+            let op = &f.code[pc].op;
             let mut edges: Vec<(usize, Regs)> = Vec::new();
             let mut live = true;
-            for (_, act) in self.acts_at(u, pc) {
+            for act in self.acts_at(u, pc) {
                 live = self.apply(u, pc, key, &act, &mut regs)?;
                 if !live { break; }
                 match act {
@@ -669,11 +581,12 @@ impl<L: Lang> Analysis<'_, '_, L> {
                 }
                 if !live { break; }
             }
-            if live { edges.push((after(&p, pc, &i), regs)); }
+            if live && !op.ends() { edges.push((pc + 1, regs)); }
             if key.is_none() {
                 // Control that the operations do not describe starts from nothing.
                 let described: BTreeSet<usize> = edges.iter().map(|e| e.0).collect();
-                for to in successors(&p, pc, &i, self.plans[u as usize].steps.get(&pc)).into_iter().chain(i.target(pc)) {
+                let handler = match op { Op::Enter { handler, .. } => Some(*handler), _ => None };
+                for to in successors(pc, op).chain(handler) {
                     if !described.contains(&to) { edges.push((to, Regs::new())); }
                 }
             }
@@ -684,7 +597,7 @@ impl<L: Lang> Analysis<'_, '_, L> {
                 }
             }
         }
-        Ok(Flow { states, returns })
+        Ok(Known { states, returns })
     }
 
     /// Find the globals and captured variables that only ever hold one function.
@@ -696,28 +609,31 @@ impl<L: Lang> Analysis<'_, '_, L> {
         let mut written: BTreeSet<(u32, u32)> = BTreeSet::new();
         // Functions with a cell this analysis lost track of.
         let mut opaque: BTreeSet<u32> = BTreeSet::new();
-        // Registers that hold a closure the instruction before made.
-        let mut fresh: BTreeSet<(u32, u32, usize)> = BTreeSet::new();
         for u in 0..self.acts.len() as u32 {
             let Ok(flow) = self.flow(u, None) else { opaque.insert(u); continue };
+            let joins: BTreeSet<usize> = self.unit(u).code.iter()
+                .filter_map(|i| match i.op { Op::Enter { handler, .. } => Some(handler), _ => i.op.target() }).collect();
+            // Registers that hold a closure nothing can have run since it was made.
+            let mut fresh: BTreeSet<u32> = BTreeSet::new();
+            // Registers that were only cleared, while a module body has not run anything.
+            let mut blank: Option<BTreeSet<u32>> = roots.contains(&u).then(BTreeSet::new);
+            let mut before = None;
             for (&pc, state) in &flow.states {
                 let mut regs = state.clone();
-                let mut blank: BTreeSet<u32> = BTreeSet::new();
-                let mut made = None;
-                for (_, act) in self.acts_at(u, pc) {
+                if joins.contains(&pc) || before.is_some_and(|b: usize| b + 1 != pc) { fresh.clear(); blank = None; }
+                before = Some(pc);
+                for act in self.acts_at(u, pc) {
                     let func = |r: &u32| match regs.get(r) { Some(&Kind::Func(n)) => Some(n), _ => None };
                     match &act {
-                        Act::Set(r, Const::Nil | Const::Hole) => { blank.insert(*r); }
                         // Declaring a name before anything runs is not a second value for it.
-                        Act::StoreGlobal(_, v) if pc == 0 && roots.contains(&u) && blank.contains(v) && func(v).is_none() => {}
+                        Act::StoreGlobal(_, v) if blank.as_ref().is_some_and(|b| b.contains(v)) && func(v).is_none() => {}
                         Act::StoreGlobal(name, v) => { stores.entry(name.clone()).or_default().insert(func(v)); }
                         Act::NewCell(_, v) if regs.get(v) == Some(&Kind::Nil) => {}
                         Act::NewCell(_, v) => { cells.entry((u, pc)).or_default().insert(func(v)); }
                         // A closure stored right where it is made cannot have run before.
                         Act::SetCell(cell, v) => match regs.get(cell) {
                             Some(&Kind::Cell(site)) => {
-                                let made = fresh.contains(&(u, *v, pc)) || made == Some(*v);
-                                cells.entry((u, site)).or_default().insert(func(v).filter(|_| made));
+                                cells.entry((u, site)).or_default().insert(func(v).filter(|_| fresh.contains(v)));
                             }
                             _ => { opaque.insert(u); }
                         },
@@ -737,11 +653,18 @@ impl<L: Lang> Analysis<'_, '_, L> {
                         }
                         _ => {}
                     }
-                    if !matches!(act, Act::Set(..)) { if let Act::Copy(a, _) | Act::Func(a, _) = act { blank.remove(&a); } }
-                    if let Act::Func(a, _) = act {
-                        made = Some(a);
-                        let p = &self.unit(u).proto;
-                        if let Some(i) = p.insn(pc) { fresh.insert((u, a, after(p, pc, &i))); }
+                    match &act {
+                        Act::Func(a, _) => { fresh.insert(*a); }
+                        Act::Copy(a, b) => if fresh.contains(b) { fresh.insert(*a); } else { fresh.remove(a); },
+                        Act::Set(a, _) | Act::NewCell(a, _) | Act::GetCell(a, _) | Act::Upvalue(a, _) => { fresh.remove(a); }
+                        Act::Capture { .. } | Act::SetCell(..) | Act::SetUpvalue(..) | Act::StoreGlobal(..) | Act::Nop | Act::Line => {}
+                        _ => fresh.clear(),
+                    }
+                    match (&act, &mut blank) {
+                        (Act::Set(r, Const::Nil | Const::Hole), Some(blank)) => { blank.insert(*r); }
+                        (Act::Set(r, _) | Act::Func(r, _) | Act::Copy(r, _) | Act::NewCell(r, _), Some(blank)) => { blank.remove(r); }
+                        (Act::StoreGlobal(..) | Act::Capture { .. } | Act::SetCell(..) | Act::Nop | Act::Line, _) => {}
+                        _ => blank = None,
                     }
                     let _ = self.apply(u, pc, None, &act, &mut regs);
                 }
@@ -785,26 +708,11 @@ impl<L: Lang> Analysis<'_, '_, L> {
             }
         }
         let mut out = BTreeSet::new();
-        for (u, plan) in self.plans.iter().enumerate() {
-            let p = &self.build.units[u].proto;
-            for (pc, i) in p.insns() {
-                if plan.steps.contains_key(&pc) { continue; }
-                let k = match i.op() {
-                    Some(Op::LoadK) => i.du(),
-                    Some(Op::LoadKX) => i.aux as usize,
-                    Some(Op::SetField) => i.k(),
-                    _ => continue,
-                };
-                if let Ok(k) = self.build.constant(p, k) { add(&k, &mut out); }
-            }
-            for s in plan.steps.values().flatten() {
-                match s {
-                    Step::Load { value, .. } => add(value, &mut out),
-                    Step::Service { service: Service::GetGlobal | Service::SetGlobal | Service::GetField | Service::Method
-                        | Service::NewClass | Service::Line, .. } => {}
-                    Step::Service { imm: Imm::Const(value), .. } => add(value, &mut out),
-                    _ => {}
-                }
+        for i in self.ir.functions.iter().flat_map(|f| &f.code) {
+            match &i.op {
+                Op::Const { value, .. } | Op::SetField { name: value, .. } | Op::GetParent { name: value, .. }
+                | Op::NewFilled { fill: value, .. } | Op::Binary { rhs: Operand::Const(value), .. } => add(value, &mut out),
+                _ => {}
             }
         }
         out
@@ -813,14 +721,14 @@ impl<L: Lang> Analysis<'_, '_, L> {
     /// Record which functions each root has bound wherever it can run something else.
     fn ordering(&mut self, roots: &[u32]) {
         for (n, &root) in roots.iter().enumerate() {
-            let p = self.unit(root).proto.clone();
+            let code = &self.unit(root).code;
             let mut stored: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::from([(0, BTreeSet::new())]);
             let mut work = vec![0usize];
             let mut points: BTreeMap<(usize, usize), BTreeSet<u32>> = BTreeMap::new();
             let mut owned = BTreeSet::new();
             while let Some(pc) = work.pop() {
                 let mut have = stored[&pc].clone();
-                for (n, (_, act)) in self.acts_at(root, pc).into_iter().enumerate() {
+                for (n, act) in self.acts_at(root, pc).into_iter().enumerate() {
                     match &act {
                         Act::StoreGlobal(name, _) => if let Some(&f) = self.globals.get(name) { have.insert(f); owned.insert(f); },
                         Act::Call { .. } | Act::Effect { .. } | Act::Unknown | Act::Arith(..) | Act::Cmp(..) | Act::IfCmp { .. } => {
@@ -829,8 +737,8 @@ impl<L: Lang> Analysis<'_, '_, L> {
                         _ => {}
                     }
                 }
-                let Some(i) = p.insn(pc) else { continue };
-                for to in successors(&p, pc, &i, self.plans[root as usize].steps.get(&pc)).into_iter().chain(i.target(pc)) {
+                let handler = match code[pc].op { Op::Enter { handler, .. } => Some(handler), _ => None };
+                for to in successors(pc, &code[pc].op).chain(handler) {
                     match stored.get_mut(&to) {
                         None => { stored.insert(to, have.clone()); work.push(to); }
                         Some(old) => {
@@ -869,39 +777,24 @@ impl<L: Lang> Analysis<'_, '_, L> {
     }
 }
 
-/// Find and define the twins of a program. Returns the call sites that can use them.
-/// What the analysis of a program found.
-pub(super) struct Found {
-    pub sites: Sites,
-    pub typed: Vec<Option<Typed>>,
-    /// Per function, where an iterator is made that only `Next` reads, with its register.
-    pub iterators: Vec<BTreeMap<usize, u32>>,
-    /// Per function, the attribute reads whose result is only called, with its register.
-    pub callees: Vec<BTreeMap<usize, u32>>,
-}
-
-pub(super) fn define<L: Lang>(build: &mut Build<'_, L>, plans: &[Plan], roots: &[u32]) -> Result<Found, String> {
-    let units = plans.len();
-    let facts = build.units.iter().map(|u| {
-        let facts = build.adapter.facts(&u.proto);
-        (facts.flags, facts.parameters.unwrap_or(usize::from(u.proto.nparams)))
-    }).collect();
+/// Find and define the twins of a program. Returns the call sites that can use them, and what the
+/// analysis found about each function.
+pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String> {
+    let m = build.ir;
+    let units = m.functions.len();
+    let flows = m.functions.iter().map(Flow::of).collect::<Result<Vec<_>, _>>()?;
+    let facts = m.functions.iter().map(|f| (flags(&f.traits), f.params)).collect();
+    let roots: Vec<u32> = m.init.iter().map(|&id| id as u32).collect();
     let mut a = Analysis {
-        plans, rules: build.adapter.rules(), facts, acts: vec![BTreeMap::new(); units],
+        ir: m, flows: &flows, rules: m.rules, facts, acts: vec![],
         globals: BTreeMap::new(), upvalues: BTreeMap::new(), methods: BTreeMap::new(), stable: BTreeSet::new(), order: BTreeMap::new(),
-        root_of: vec![0; units], twins: vec![], index: BTreeMap::new(), build: &*build,
+        root_of: vec![0; units], twins: vec![], index: BTreeMap::new(),
     };
-    for u in 0..units as u32 {
-        let p = a.unit(u).proto.clone();
-        let pcs: BTreeSet<usize> = plans[u as usize].nodes.keys().map(|n| n.1).collect();
-        for pc in pcs {
-            if let Some(i) = p.insn(pc) { let acts = a.decode(u, pc, &i); a.acts[u as usize].insert(pc, acts); }
-        }
-    }
+    a.acts = m.functions.iter().map(|f| f.code.iter().enumerate().map(|(pc, i)| (pc, a.decode(&i.op))).collect()).collect();
     for (n, &root) in roots.iter().enumerate() {
         let (mut work, mut seen) = (vec![root], BTreeSet::new());
         while let Some(u) = work.pop() {
-            if seen.insert(u) { a.root_of[u as usize] = n; work.extend(&a.unit(u).children); }
+            if seen.insert(u) { a.root_of[u as usize] = n; work.extend(a.unit(u).code.iter().filter_map(|i| match i.op { Op::Closure { function, .. } => Some(function as u32), _ => None })); }
         }
     }
     let mut shared = BTreeSet::new();
@@ -910,23 +803,22 @@ pub(super) fn define<L: Lang>(build: &mut Build<'_, L>, plans: &[Plan], roots: &
         if a.methods.insert(name.clone(), u).is_some() { shared.insert(name); }
     }
     a.methods.retain(|name, _| !shared.contains(name));
-    a.bindings(roots);
-    a.ordering(roots);
-    // An argument nothing is known about is expected to be a number of the language.
-    // A language with typed integers has no such number, and mostly uses the 32-bit one.
-    let guess = Some(a.build.adapter.constant(&L::from_int(1)).and_then(|k| const_kind(&k)).unwrap_or(Kind::Int32));
+    a.bindings(&roots);
+    a.ordering(&roots);
+    // An argument nothing is known about is expected to be the usual number.
+    let guess = Some(match m.usual { Number::Double => Kind::Num, Number::Int => Kind::Int, Number::Int32 => Kind::Int32 });
     let mut wanted = Vec::new();
     for u in 0..units as u32 {
         let Ok(flow) = a.flow(u, None) else { continue };
         for (&pc, state) in &flow.states {
             let mut regs = state.clone();
-            for (step, act) in a.acts_at(u, pc) {
+            for act in a.acts_at(u, pc) {
                 if let Act::Call { at, args, receiver, want: want @ 1..=2 } = &act {
                     if let Some(&(Kind::Func(callee) | Kind::Method(callee))) = regs.get(at) {
                         let verify = matches!(regs[at], Kind::Method(_)).then_some(callee);
                         if let Some((key, from)) = a.key(*at, callee, &regs, args, *receiver, guess) {
                             a.demand(&key);
-                            wanted.push(((u, pc, step), key, from, *want, verify));
+                            wanted.push(((u, pc), key, from, *want, verify));
                         }
                     }
                 }
@@ -935,13 +827,13 @@ pub(super) fn define<L: Lang>(build: &mut Build<'_, L>, plans: &[Plan], roots: &
         }
     }
     a.solve();
-    let typed = (0..units).map(|u| {
+    let typed: Vec<_> = (0..units).map(|u| {
         let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0;
-        let policy = Policy { rules: a.rules, guess: guess?, suspends: a.build.suspends };
-        usual.then(|| Typed::of(&a.build.units[u].proto, &plans[u], &a.acts[u], policy))?
+        let policy = Policy { rules: a.rules, guess: guess?, suspends: m.suspends };
+        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy))?
     }).collect();
-    let callees = (0..units as u32).map(|u| a.callees(u)).collect();
-    let iterators = (0..units as u32).map(|u| a.iterators(u)).collect();
+    let callees: Vec<_> = (0..units as u32).map(|u| a.callees(u)).collect();
+    let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
     let mut bodies = Vec::new();
     for n in 0..a.twins.len() {
         let (key, outcome) = a.twins[n].clone();
@@ -964,7 +856,9 @@ pub(super) fn define<L: Lang>(build: &mut Build<'_, L>, plans: &[Plan], roots: &
         let args = from.iter().zip(&key.args).filter_map(|(&r, k)| Some((r, k.filter(|k| k.tag().is_some())?))).collect();
         Some((at, Site { id: TWIN + n as u32, failures: FAILURES + n as u32, args, result, want, verify }))
     }).collect();
-    Ok(Found { sites, typed, iterators, callees })
+    let plans = flows.into_iter().zip(typed).zip(iterators.into_iter().zip(callees))
+        .map(|((flow, typed), (iterators, callees))| Plan { flow, typed, iterators, callees }).collect();
+    Ok((sites, plans))
 }
 
 /// A status, then the result when it is a number. The first parameter is the remaining depth.
@@ -1212,8 +1106,8 @@ impl Numbers<'_, '_> {
     }
 }
 
-fn lower<L: Lang>(a: &mut Analysis<'_, '_, L>, key: &Key, result: Kind, flow: &Flow) -> Result<Function, String> {
-    let p = a.unit(key.unit).proto.clone();
+fn lower(a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known) -> Result<Function, String> {
+    let p = a.unit(key.unit);
     let params = a.facts[key.unit as usize].1;
     let mut f = Function::new(&*p.name, signature(key.args.iter().flatten().copied(), result));
     let mut b = FunctionBuilder::new(&mut f);
@@ -1235,11 +1129,10 @@ fn lower<L: Lang>(a: &mut Analysis<'_, '_, L>, key: &Key, result: Kind, flow: &F
     let kind = |regs: &Regs, r: u32| regs.get(&r).copied().ok_or("an unknown value in a numeric twin");
     for (&pc, state) in &flow.states {
         l.b.switch_to_block(blocks[&pc]);
-        let i = p.insn(pc).ok_or("invalid instruction")?;
-        l.b.set_source(p.line_at(pc), 0);
+        l.b.set_source(p.code[pc].at.line, p.code[pc].at.column);
         let mut regs = state.clone();
         let mut live = true;
-        for (_, act) in a.acts_at(key.unit, pc) {
+        for act in a.acts_at(key.unit, pc) {
             match &act {
                 Act::Set(r, k) => if let Some((v, ty)) = l.constant(k) { l.set(*r, v, ty); },
                 Act::Copy(d, s) => if let Some(ty) = regs.get(s).copied().and_then(Kind::ty) {
@@ -1330,7 +1223,7 @@ fn lower<L: Lang>(a: &mut Analysis<'_, '_, L>, key: &Key, result: Kind, flow: &F
             if !live { break; }
             if a.apply(key.unit, pc, Some(key), &act, &mut regs) != Ok(true) { return Err("inconsistent numeric analysis".into()); }
         }
-        if live { l.b.jump(at(after(&p, pc, &i))?, &[]); }
+        if live { l.b.jump(at(pc + 1)?, &[]); }
     }
     l.b.switch_to_block(bail);
     let failed = l.b.iconst(Type::I32, 1);

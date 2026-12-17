@@ -1,0 +1,94 @@
+//! Puts operand lists where the runtime services expect them: in consecutive registers, and those
+//! of a call right behind the callee. Frontends that already place them there lose nothing. Others
+//! get copies to registers of their own, which all instructions of the function share.
+use super::{Args, Function, Inst, Op, Reg, Results};
+
+fn consecutive(regs: &[Reg]) -> bool { regs.windows(2).all(|w| w[0] + 1 == w[1]) }
+/// Whether the registers follow directly on `before`.
+fn behind(before: Reg, regs: &[Reg]) -> bool { consecutive(regs) && regs.first().is_none_or(|&r| r == before + 1) }
+
+struct Fit {
+    /// The first shared register, and how many of them are in use.
+    window: Reg,
+    size: usize,
+    before: Vec<Op>,
+    after: Vec<Op>,
+}
+
+impl Fit {
+    /// Copy registers to the window from `offset`.
+    fn gather(&mut self, offset: usize, regs: &mut [Reg]) {
+        for (n, r) in regs.iter_mut().enumerate() {
+            let to = self.window + offset + n;
+            self.before.push(Op::Copy { dst: to, src: *r });
+            *r = to;
+        }
+        self.size = self.size.max(offset + regs.len());
+    }
+    fn line_up(&mut self, regs: &mut [Reg]) { if !consecutive(regs) { self.gather(0, regs); } }
+
+    fn op(&mut self, op: &mut Op) {
+        match op {
+            Op::Concat { dst, parts } if parts.is_empty() => *op = Op::text(*dst, ""),
+            Op::Concat { parts: regs, .. } | Op::New { items: regs, .. } | Op::NewClass { bases: regs, .. } | Op::Library { args: regs, .. } => self.line_up(regs),
+            Op::Append { items: args, .. } | Op::SetRun { items: args, .. } | Op::Return { values: args } | Op::Yield { values: args, .. } =>
+                self.line_up(&mut args.regs),
+            Op::GetSlice { range, .. } | Op::SetSlice { range, .. } => self.line_up(range),
+            // The service takes register zero for no specification.
+            Op::Format { spec: Some(spec), .. } if *spec == 0 => self.gather(1, std::slice::from_mut(spec)),
+            Op::TailCall { callee, args } if !behind(*callee, &args.regs) => {
+                self.gather(0, std::slice::from_mut(callee));
+                self.gather(1, &mut args.regs);
+            }
+            Op::Construct { dst, class, args } if dst != class || !behind(*class, args) => {
+                self.gather(0, std::slice::from_mut(class));
+                self.gather(1, args);
+                self.after.push(Op::Copy { dst: std::mem::replace(dst, *class), src: *class });
+            }
+            Op::Call { callee, receiver, args, results } => {
+                let placed = match results { Results::To { first, count } => first == callee || *count == 0, Results::Open => true };
+                if placed && behind(*callee, &args.regs) && receiver.is_none_or(|r| r + 1 == *callee) { return; }
+                if let Some(r) = receiver { self.gather(0, std::slice::from_mut(r)); }
+                self.gather(1, std::slice::from_mut(callee));
+                self.gather(2, &mut args.regs);
+                if let Results::To { first, count } = results {
+                    self.size = self.size.max(1 + *count);
+                    self.after.extend((0..*count).map(|n| Op::Copy { dst: *first + n, src: *callee + n }));
+                    *first = *callee;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn function(f: &mut Function) {
+    let mut fit = Fit { window: f.regs, size: 0, before: vec![], after: vec![] };
+    let mut places = Vec::with_capacity(f.code.len() + 1);
+    let mut code = Vec::with_capacity(f.code.len());
+    for Inst { mut op, at } in std::mem::take(&mut f.code) {
+        places.push(code.len());
+        fit.op(&mut op);
+        code.extend(fit.before.drain(..).chain([op]).chain(fit.after.drain(..)).map(|op| Inst { op, at }));
+    }
+    places.push(code.len());
+    f.regs += fit.size;
+    f.code = code;
+    moved(f, &places);
+}
+
+/// Adjust every reference to a place in the code, given where each old instruction and the end are.
+pub(super) fn moved(f: &mut Function, places: &[usize]) {
+    for i in &mut f.code { if let Some(to) = i.op.target_mut() { *to = places[*to]; } }
+    if let Some(h) = &mut f.frame_handler { h.at = places[h.at]; }
+    for l in &mut f.locals { (l.from, l.to) = (places[l.from], places[l.to]); }
+}
+
+/// The first of consecutive registers, or zero when there are none.
+pub(crate) fn first(regs: &[Reg]) -> u32 { regs.first().map_or(0, |&r| r as u32) }
+
+/// The operands of a service that takes `count + 1`, or zero and where the open values start.
+pub(crate) fn counted(first: u32, args: &Args) -> (u32, u32) {
+    let count = args.regs.len() as u32;
+    if args.open { (0, first + count) } else { (count + 1, 0) }
+}

@@ -10,11 +10,12 @@ mod steps;
 use std::path::Path;
 use std::rc::Rc;
 
-use lumen_vm::aot_abi::dynamic::{self as abi, DisplayStyle, Hook, Intrinsic, NumberFormat, Rules};
+use lumen_vm::aot_abi::dynamic::{self as abi, DisplayStyle, Hook, NumberFormat};
 use lumen_vm::aot_abi::{CODE_POINTS, FROM_END};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Adapter, Const, FunctionFacts, Global, Program, Step};
 use lumen_vm::bytecode::jit::llvm::Compiler;
-use lumen_vm::bytecode::{Builder, Insn, Op, Proto};
+use lumen_vm::bytecode::{Builder, Insn, Op as Core, Proto};
+use lumen_vm::ir::import::{Facts, Source, Unit};
+use lumen_vm::ir::{Const, Library, Rules};
 
 use crate::compile::{self, GdProto};
 use crate::lang::ext;
@@ -26,12 +27,12 @@ use plan::{Plan, VALUE_TYPES};
 const MODULE_NAME: &str = "@module";
 const VALUE_NAME: &str = "@value";
 
-/// The adapter: rules, constants and the lowering of the GDScript extension opcodes.
+/// The source of the module: rules, constants and the operations of the GDScript extension opcodes.
 pub struct Gd {
     plan: Plan,
 }
 
-impl Adapter<Runtime> for Gd {
+impl Source<Runtime> for Gd {
     fn rules(&self) -> Rules {
         Rules::new(FROM_END, CODE_POINTS, NumberFormat::Rounded14)
             .with_display(DisplayStyle::Bracketed)
@@ -66,78 +67,65 @@ impl Adapter<Runtime> for Gd {
         })
     }
 
-    fn facts(&self, p: &Proto<Runtime>) -> FunctionFacts {
-        let mut f = FunctionFacts { required: usize::from(p.nparams), ..Default::default() };
+    fn facts(&self, p: &Proto<Runtime>) -> Facts {
+        let mut f = Facts { required: usize::from(p.nparams), ..Facts::default() };
         let key = Plan::proto_key(p);
         if self.plan.receiver_funcs.contains(&key) {
-            f.flags |= abi::METHOD_BODY;
+            f.traits.method = true;
         }
         if self.plan.proto_class.contains_key(&key) {
-            f.flags |= abi::METHOD_BODY;
+            f.traits.method = true;
             if p.data.coroutine {
-                f.flags |= abi::ASYNC_BODY;
+                f.traits.asynchronous = true;
             }
         }
         let declared = 1 + p.data.nuser as usize;
         if usize::from(p.nparams) > declared {
-            f.parameters = Some(declared);
+            f.params = Some(declared);
             f.required = declared;
             if p.data.rest {
-                f.flags |= abi::VARARG;
+                f.traits.variadic = true;
             }
         }
-        f.temporaries = if &*p.name == MODULE_NAME {
-            steps::module(&self.plan, 0).1
-        } else {
-            self.scratch(p)
-        };
         f
     }
 
-    fn extension(&self, p: &Proto<Runtime>, pc: usize, i: &Insn) -> Result<Vec<Step>, String> {
-        self.lower_ext(p, pc, i).map(|(steps, _)| steps)
+    fn instruction(&self, p: &Proto<Runtime>, pc: usize, i: &Insn, out: &mut Unit<'_, Runtime>) -> Result<bool, String> {
+        if i.is_ext() {
+            self.lower_ext(p, pc, i, out)?;
+            Ok(true)
+        } else {
+            self.lower_core(p, pc, i, out)
+        }
     }
 
-    fn core(&self, p: &Proto<Runtime>, pc: usize, i: &Insn) -> Result<Option<Vec<Step>>, String> {
-        self.lower_core(p, pc, i)
-    }
-
-    fn globals(&self) -> Vec<(String, Global)> {
-        library::globals()
-    }
-
-    fn methods(&self) -> Vec<(u8, &'static str, Intrinsic)> {
-        library::methods()
-    }
-
-    fn hooks(&self) -> Vec<(Hook, &'static str)> {
-        vec![(Hook::ToText, "_to_string"), (Hook::Next, "@iter_next")]
-    }
-
-    fn kind_names(&self) -> Vec<(u8, &'static str)> {
-        vec![
-            (abi::ON_TEXT, "String"),
-            (abi::ON_LIST, "Array"),
-            (abi::ON_MAP, "Dictionary"),
-            (abi::ON_FUNCTION, "Callable"),
-            (abi::ON_NUMBER, "float"),
-            (abi::ON_BOOL, "bool"),
-            (abi::ON_OBJECT, "Object"),
-            (abi::ON_INTEGER, "int"),
-            (abi::ON_NIL, "<null>"),
-        ]
-    }
-
-    fn messages(&self) -> Vec<(u32, &'static str)> {
-        vec![
-            (abi::MSG_CALL_METHOD, "Invalid call. Nonexistent function '{1}' in base '{2}'."),
-            (abi::MSG_ARITH, "Invalid operands '{1}' and '{2}' in operator '{0}'."),
-            (abi::MSG_FIELD, "Invalid access to property or key '{1}' on a base object of type '{0}'."),
-            (abi::MSG_INDEX, "Invalid access to property or key '{1}' on a base object of type '{0}'."),
-            (abi::MSG_KEY, "Invalid access to property or key {0} on a base object of type 'Dictionary'."),
-            (abi::MSG_STORE, "Invalid assignment of property or key '{1}' on a base object of type '{0}'."),
-            (abi::MSG_NAME, "Identifier \"{0}\" not declared in the current scope."),
-        ]
+    fn library(&self) -> Library {
+        Library {
+            globals: library::globals(),
+            methods: library::methods().into_iter().map(|(kind, name, id)| (kind, name.to_string(), id)).collect(),
+            hooks: vec![(Hook::ToText, "_to_string".into()), (Hook::Next, "@iter_next".into())],
+            kinds: vec![
+                (abi::ON_TEXT, "String".into()),
+                (abi::ON_LIST, "Array".into()),
+                (abi::ON_MAP, "Dictionary".into()),
+                (abi::ON_FUNCTION, "Callable".into()),
+                (abi::ON_NUMBER, "float".into()),
+                (abi::ON_BOOL, "bool".into()),
+                (abi::ON_OBJECT, "Object".into()),
+                (abi::ON_INTEGER, "int".into()),
+                (abi::ON_NIL, "<null>".into()),
+            ],
+            messages: vec![
+                (abi::MSG_CALL_METHOD, "Invalid call. Nonexistent function '{1}' in base '{2}'.".into()),
+                (abi::MSG_ARITH, "Invalid operands '{1}' and '{2}' in operator '{0}'.".into()),
+                (abi::MSG_FIELD, "Invalid access to property or key '{1}' on a base object of type '{0}'.".into()),
+                (abi::MSG_INDEX, "Invalid access to property or key '{1}' on a base object of type '{0}'.".into()),
+                (abi::MSG_KEY, "Invalid access to property or key {0} on a base object of type 'Dictionary'.".into()),
+                (abi::MSG_STORE, "Invalid assignment of property or key '{1}' on a base object of type '{0}'.".into()),
+                (abi::MSG_NAME, "Identifier \"{0}\" not declared in the current scope.".into()),
+            ],
+            ..Library::default()
+        }
     }
 
     fn suspends(&self) -> bool {
@@ -171,7 +159,7 @@ fn synthetic(name: &str, params: usize, op: u8, aux: u32, vararg: bool) -> Resul
     b.reserve(params as u8 + 1);
     b.ext(op, params as u8, 0, 0);
     b.aux(aux);
-    b.abc(Op::Return, params as u8, 2, 0);
+    b.abc(Core::Return, params as u8, 2, 0);
     let p = b.finish(data(name, params as u32)).map_err(|e| format!("{name}: {e}"))?;
     Ok(Rc::new(p))
 }
@@ -219,7 +207,7 @@ fn iteration() -> Result<Rc<Proto<Runtime>>, String> {
     for op in [ext::ITER_START, ext::ITER_ADVANCE, ext::ITER_GET] {
         b.ext(op, 1, 0, 0);
     }
-    b.abc(Op::Return, 1, 2, 0);
+    b.abc(Core::Return, 1, 2, 0);
     let p = b.finish(data("@iter_next", 1)).map_err(|e| format!("iteration hook: {e}"))?;
     Ok(Rc::new(p))
 }
@@ -374,10 +362,11 @@ pub fn compile_dynamic(compiler: &mut Compiler, source: &str, path: &str) -> Res
         b.child(f.clone());
     }
     b.ext(ext::MODULE, 0, 0, 0);
-    b.abc(Op::LoadNil, 0, 0, 0);
-    b.abc(Op::Return, 0, 1, 0);
+    b.abc(Core::LoadNil, 0, 0, 0);
+    b.abc(Core::Return, 0, 1, 0);
     let root = Rc::new(b.finish(data(MODULE_NAME, 0)).map_err(|e| format!("module body: {e}"))?);
 
     let adapter = Gd { plan };
-    compiler.add_dynamic(Program { lang: &rt, adapter: &adapter, roots: vec![root], entries: Vec::new() })
+    let entries: Vec<(String, u64)> = Vec::new();
+    compiler.add_program(lumen_vm::ir::import::module(&adapter, &[root], &entries)?)
 }

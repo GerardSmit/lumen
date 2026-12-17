@@ -5,8 +5,8 @@ use crate::metadata::SigType;
 use crate::types::{CallTarget, MethodId, MethodImpl, TypeId, TypeKind};
 use cildec::{OpCode, Token};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Imm, Step};
+use lumen_vm::aot_abi::dynamic::Intrinsic;
+use lumen_vm::ir::{Args, Arith, Compare, Const, FuncId, Op, Results};
 
 /// Identity of a framework member, independent of the instantiation.
 #[derive(Clone)]
@@ -47,7 +47,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         Ok(Fw { owner: owner.into(), name, params, has_this: sig.has_this, targs: vec![], ret, owner_type: None })
     }
 
-    pub fn method_key(&mut self, tok: Token, off: u32) -> Result<u64, String> {
+    pub fn method_key(&mut self, tok: Token, off: u32) -> Result<FuncId, String> {
         let (asm, args) = (self.asm, self.gargs.clone());
         match self.g.rt.ts.resolve_callee_in(asm, tok, &args)? {
             CallTarget::Method(m) => self.g.want(m).map_err(|e| format!("{} at IL offset {off:#x}: {e}", self.name)),
@@ -64,7 +64,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         let d = self.push(K::O);
         if !self.g.rt.ts.method(m).is_virtual() {
             let key = self.g.want(m).map_err(|e| format!("{} at IL offset {off:#x}: {e}", self.name))?;
-            self.out.push(Step::Service { service: Service::Closure, a: d as u32, b: 0, c: 0, imm: Imm::Function(key) });
+            self.emit(Op::Closure { dst: d, function: key, captures: vec![] });
             return Ok(());
         }
         let fw = self.fw_of(m)?;
@@ -72,7 +72,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.g.slot_used(m, &fw);
         let slot = self.g.slot(m);
         let w = self.tmp(2);
-        self.svck(Service::Method, w, o, 0, super::tx::text(&slot));
+        self.emit(Op::Method { dst: w, on: o, name: Const::text(&slot) });
         self.copy(d, w);
         Ok(())
     }
@@ -87,12 +87,11 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (p, _) = self.pop()?;
         for _ in 0..n { self.pop()?; }
         let a0 = self.s0 + self.depth();
-        self.max_reg = self.max_reg.max(a0 + n + 3);
         let w = self.tmp(n + 1);
         self.copy(w, p);
         for i in 0..n { self.copy(w + 1 + i, a0 + i); }
         let ret = sig.returns_value();
-        self.svc(Service::Call, w, n + 1, if ret { 2 } else { 1 }, 0);
+        self.call_at(w, n, ret);
         if ret {
             let rep = self.rep_of(&sig.ret, asm)?;
             let d = self.push(rep.kind());
@@ -138,7 +137,6 @@ impl<'g, 'r> Tx<'g, 'r> {
         for _ in 0..n { self.pop()?; }
         let a0 = self.s0 + self.depth();
         let ret_value = sig.returns_value() || newobj;
-        self.max_reg = self.max_reg.max(a0 + n + 2);
         let res = (|| -> Result<(), String> {
             if m.is_some() && self.inline_array_call(&fw, a0, n)? { return Ok(()); }
             if newobj { return self.new_object(m, &fw, a0, n, off); }
@@ -217,9 +215,9 @@ impl<'g, 'r> Tx<'g, 'r> {
         let key = self.g.want(m).map_err(|e| format!("{} at IL offset {off:#x}: {e}", self.name))?;
         let ret = self.g.rt.ts.method(m).sig().returns_value();
         let w = self.tmp(n + 1);
-        self.out.push(Step::Service { service: Service::Closure, a: w as u32, b: 0, c: 0, imm: Imm::Function(key) });
+        self.emit(Op::Closure { dst: w, function: key, captures: vec![] });
         for i in 0..n { self.copy(w + 1 + i, a0 + i); }
-        self.svc(Service::Call, w, n + 1, if ret { 2 } else { 1 }, 0);
+        self.call_at(w, n, ret);
         if ret { self.copy(a0, w); }
         Ok(())
     }
@@ -230,9 +228,9 @@ impl<'g, 'r> Tx<'g, 'r> {
         }
         if matches!(fw.owner.as_str(), "System.IComparable" | "System.IComparable`1") && fw.name == "CompareTo" && n == 2 {
             let (tg, k, f, user, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
-            self.intr(tg, Intrinsic::TagOf, a0, 1);
+            self.library(tg, Intrinsic::TagOf, [a0]);
             self.int32(k, (abi::REF + 1 + u32::from(abi::ON_OBJECT)) as i32);
-            self.compare(f, tg, k, 0);
+            self.compare(f, Compare::Eq, tg, k);
             self.branch(f, true, user);
             let order = self.g.dynamic_order_function()?;
             self.call_key(order, &[a0, a0 + 1], Some(a0));
@@ -260,13 +258,13 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// Throws when the list in `R(list)` is an array, whose size cannot change.
     fn refuse_fixed_size(&mut self, list: usize) {
         let (name, at, p, ok) = (self.tmp(1), self.tmp(1), self.tmp(2), self.label());
-        self.intr(name, Intrinsic::ClassName, list, 1);
+        self.library(name, Intrinsic::ClassName, [list]);
         self.branch_nil(name, true, ok);
         self.copy(p, name);
-        self.load(p + 1, super::tx::text("[]"));
-        self.intr(at, Intrinsic::TextFind, p, 2);
+        self.constant(p + 1, Const::text("[]"));
+        self.library(at, Intrinsic::TextFind, [p, p + 1]);
         self.int32(p, -1);
-        self.compare(p + 1, at, p, 0);
+        self.compare(p + 1, Compare::Eq, at, p);
         self.branch(p + 1, true, ok);
         self.throw_new("System.NotSupportedException", "Collection was of a fixed size.");
         self.bind(ok);
@@ -278,9 +276,9 @@ impl<'g, 'r> Tx<'g, 'r> {
         let slot = self.g.slot(decl);
         let ret = self.g.rt.ts.method(decl).sig().returns_value();
         let w = self.tmp(n + 2);
-        self.svck(Service::Method, w, a0, 0, super::tx::text(&slot));
+        self.emit(Op::Method { dst: w, on: a0, name: Const::text(&slot) });
         for i in 1..n { self.copy(w + 1 + i, a0 + i); }
-        self.svc(Service::Call, w, n + 1, if ret { 2 } else { 1 }, 0);
+        self.call_at(w, n, ret);
         if ret { self.copy(a0, w); }
         Ok(())
     }
@@ -293,9 +291,9 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.get_global(g, super::tx::DELEGATES_GLOBAL);
         self.copy(p, g);
         self.copy(p + 1, f);
-        self.intr(p + 1, Intrinsic::FunctionName, p + 1, 1);
-        self.load(p + 2, super::tx::text(&name));
-        self.intr(p, Intrinsic::MapSet, p, 3);
+        self.library(p + 1, Intrinsic::FunctionName, [p + 1]);
+        self.constant(p + 2, Const::text(&name));
+        self.library(p, Intrinsic::MapSet, [p, p + 1, p + 2]);
     }
 
     pub(super) fn new_object(&mut self, m: Option<MethodId>, fw: &Fw, a0: usize, n: usize, off: u32) -> Result<(), String> {
@@ -309,7 +307,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             self.copy(p, a0 + 1);
             self.copy(p + 1, a0);
             self.branch_nil(a0, true, stat);
-            self.intr(a0, Intrinsic::Bind, p, 2);
+            self.library(a0, Intrinsic::Bind, [p, p + 1]);
             self.jump(end);
             self.bind(stat);
             self.copy(a0, p);
@@ -319,13 +317,13 @@ impl<'g, 'r> Tx<'g, 'r> {
         }
         if framework && kind == TypeKind::Struct && !super::keys::from_il(&fw.owner) && matches!(self.rep_of_type(owner)?, Rep::Lib | Rep::Ref) {
             let t = self.tmp(n + 1);
-            self.load(t, Const::Nil);
-            self.svc(Service::NewCell, t, t, 0, 0);
+            self.constant(t, Const::Nil);
+            self.emit(Op::NewCell { dst: t, src: t });
             for i in 0..n { self.copy(t + 1 + i, a0 + i); }
             let mut fwc = self.fw_of(m)?;
             fwc.has_this = true;
             if !self.framework(&fwc, t, n + 1)? { return self.err(off, format!("constructor {}::.ctor({})", fw.owner, fw.params.join(", "))); }
-            self.svc(Service::GetCell, a0, t, 0, 0);
+            self.emit(Op::GetCell { dst: a0, cell: t, unset: false });
             return Ok(());
         }
         if framework && self.new_framework(fw, owner, a0, n)? { return Ok(()); }
@@ -339,7 +337,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             let c = self.tmp(1);
             let name = self.g.rt.ts.ty(owner).name.to_string();
             self.get_global(c, &name);
-            self.svc(Service::NewObject, obj, c, 0, abi::OBJECT);
+            self.emit(Op::NewObject { dst: obj, kind: abi::OBJECT, proto: c });
         } else {
             let k = if kind == TypeKind::Struct { abi::VALUE } else { abi::OBJECT };
             self.new_instance(obj, owner, k)?;
@@ -364,10 +362,10 @@ impl<'g, 'r> Tx<'g, 'r> {
         }
         match key {
             Some(key) => {
-                self.out.push(Step::Service { service: Service::Closure, a: w as u32, b: 0, c: 0, imm: Imm::Function(key) });
+                self.emit(Op::Closure { dst: w, function: key, captures: vec![] });
                 self.copy(w + 1, obj);
                 for i in 0..n { self.copy(w + 2 + i, a0 + i); }
-                self.svc(Service::Call, w, n + 2, 1, 0);
+                self.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, n + 1), results: Results::NONE });
             }
             None => {}
         }
@@ -392,7 +390,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             "System.IO.StringReader" | "System.Globalization.CultureInfo" => return self.platform_framework(fw, a0, n),
             "System.Object" => {
-                self.svc(Service::New, a0, a0, 0, abi::OBJECT);
+                self.emit(Op::New { dst: a0, kind: abi::OBJECT, items: vec![] });
                 return Ok(true);
             }
             "System.String" => {
@@ -403,8 +401,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                         self.copy(a0, t);
                     }
                     [a, b] if a == "char" && b == "i4" => {
-                        self.intr(a0, Intrinsic::TextFromUnits, a0, 1);
-                        self.intr(a0, Intrinsic::TextRepeat, a0, 2);
+                        self.library(a0, Intrinsic::TextFromUnits, [a0]);
+                        self.library(a0, Intrinsic::TextRepeat, [a0, a0 + 1]);
                     }
                     _ => return self.string_ctor(fw, a0),
                 }
@@ -421,14 +419,14 @@ impl<'g, 'r> Tx<'g, 'r> {
             let (cmp, src) = (self.tmp(1), self.tmp(1));
             self.copy(cmp, a0 + c);
             self.copy(src, a0);
-            self.svc(Service::New, a0, a0, 0, kind);
+            self.emit(Op::New { dst: a0, kind, items: vec![] });
             self.keyed_by(a0, cmp, t)?;
             if items == Some(0) && kind == abi::SET {
                 let p = self.tmp(3);
                 self.copy(p, a0);
                 self.copy(p + 1, src);
                 self.int32(p + 2, 0);
-                self.intr(p, Intrinsic::SetModify, p, 3);
+                self.library(p, Intrinsic::SetModify, [p, p + 1, p + 2]);
             } else if items == Some(0) || dictionary_items {
                 self.fill_map(a0, src);
             }
@@ -437,33 +435,31 @@ impl<'g, 'r> Tx<'g, 'r> {
         let from_items = n == 1 && items == Some(0);
         if from_items {
             let id = match kind { abi::LIST => Intrinsic::ListFrom, abi::SET => Intrinsic::SetFrom, _ => Intrinsic::MapFrom };
-            self.intr(a0, id, a0, 1);
+            self.library(a0, id, [a0]);
         } else if dictionary_items {
             let src = self.tmp(1);
             self.copy(src, a0);
-            self.svc(Service::New, a0, a0, 0, kind);
+            self.emit(Op::New { dst: a0, kind, items: vec![] });
             self.fill_map(a0, src);
         } else if kind == abi::LIST && n == 1 && fw.params[0] == "i4" {
             let t = self.tmp(2);
             self.copy(t + 1, a0);
-            self.svc(Service::New, t, t, 0, kind);
-            self.intr(a0, Intrinsic::ListCapacity, t, 2);
+            self.emit(Op::New { dst: t, kind, items: vec![] });
+            self.library(a0, Intrinsic::ListCapacity, [t, t + 1]);
             self.copy(a0, t);
         } else {
-            self.svc(Service::New, a0, a0, 0, kind);
+            self.emit(Op::New { dst: a0, kind, items: vec![] });
         }
         if kind == abi::MAP || kind == abi::SET {
             let t = self.tmp(1);
-            self.intr(t, Intrinsic::ReuseSlots, a0, 1);
+            self.library(t, Intrinsic::ReuseSlots, [a0]);
         }
         if kind == abi::LIST {
-            let name = super::tx::text(&fw.owner);
+            let name = Const::text(&fw.owner);
             self.name_table(a0, name);
         }
         Ok(true)
     }
-
-    pub fn const_text(s: &str) -> Const { Const::Text(s.as_bytes().to_vec()) }
 
     /// `newobj`, `Get`, `Set` and `Address` of a multi-dimensional array, held as nested lists.
     fn array_method(&mut self, array: TypeId, aop: crate::types::ArrayOp, sig: &crate::metadata::MethodSignature, off: u32) -> Result<(), String> {
@@ -474,7 +470,6 @@ impl<'g, 'r> Tx<'g, 'r> {
         if self.depth() < n { return self.err(off, "evaluation stack underflow at call"); }
         for _ in 0..n { self.pop()?; }
         let a0 = self.s0 + self.depth();
-        self.max_reg = self.max_reg.max(a0 + n + 2);
         let elem = self.g.rt.ts.ty(array).element.ok_or("array without an element type")?;
         let rep = self.rep_of_type(elem)?;
         match aop {
@@ -491,14 +486,14 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.null_check(a0);
                 let cur = self.tmp(1);
                 self.copy(cur, a0);
-                for i in 0..rank - 1 { self.svc(Service::GetIndex, cur, cur, a0 + 1 + i, 0); }
+                for i in 0..rank - 1 { self.emit(Op::GetIndex { dst: cur, on: cur, key: a0 + 1 + i }); }
                 let last = a0 + rank;
                 if aop == ArrayOp::Address {
-                    if rep.is_struct() || rep == Rep::Lib { self.svc(Service::GetIndex, a0, cur, last, 0); } else { self.pair(a0, cur, last); }
+                    if rep.is_struct() || rep == Rep::Lib { self.emit(Op::GetIndex { dst: a0, on: cur, key: last }); } else { self.pair(a0, cur, last); }
                     self.push(K::O);
                 } else {
-                    self.svc(Service::GetIndex, a0, cur, last, 0);
-                    if rep.is_struct() { self.svc(Service::CopyValue, a0, a0, 0, 0); }
+                    self.emit(Op::GetIndex { dst: a0, on: cur, key: last });
+                    if rep.is_struct() { self.emit(Op::CopyValue { dst: a0, src: a0 }); }
                     self.push(rep.kind());
                 }
             }
@@ -506,10 +501,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.null_check(a0);
                 let cur = self.tmp(1);
                 self.copy(cur, a0);
-                for i in 0..rank - 1 { self.svc(Service::GetIndex, cur, cur, a0 + 1 + i, 0); }
+                for i in 0..rank - 1 { self.emit(Op::GetIndex { dst: cur, on: cur, key: a0 + 1 + i }); }
                 let (last, v) = (a0 + rank, a0 + rank + 1);
                 self.narrow(v, rep);
-                self.svc(Service::SetIndex, v, cur, last, 0);
+                self.emit(Op::SetIndex { on: cur, key: last, src: v });
             }
         }
         Ok(())
@@ -517,19 +512,19 @@ impl<'g, 'r> Tx<'g, 'r> {
 
     fn md_alloc(&mut self, dst: usize, dims: &[usize], init: Const, rep: Rep) -> Result<(), String> {
         if dims.len() == 1 {
-            self.svck(Service::NewFilled, dst, dims[0], 0, init);
+            self.emit(Op::NewFilled { dst, count: dims[0], fill: init });
             if let Rep::Struct(st) = rep { self.fill_array_structs(dst, dims[0], st)?; }
             return Ok(());
         }
-        self.svck(Service::NewFilled, dst, dims[0], 0, Const::Nil);
+        self.emit(Op::NewFilled { dst, count: dims[0], fill: Const::Nil });
         let (i, c, row, top, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
         self.int32(i, 0);
         self.bind(top);
-        self.compare(c, i, dims[0], 2);
+        self.compare(c, Compare::Lt, i, dims[0]);
         self.branch(c, false, end);
         self.md_alloc(row, &dims[1..], init, rep)?;
-        self.svc(Service::SetIndex, row, dst, i, 0);
-        self.arith_k(i, i, Const::Int32(1), 0);
+        self.emit(Op::SetIndex { on: dst, key: i, src: row });
+        self.binary(i, Arith::Add, i, Const::Int32(1));
         self.jump(top);
         self.bind(end);
         Ok(())
@@ -552,9 +547,9 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// `TryGetValue` of a dictionary interface: the library answers for its own maps, the receiver's method for user types.
     fn dual_map_try_get(&mut self, decl: MethodId, fw: &Fw, a0: usize, n: usize, off: u32) -> Result<(), String> {
         let (library, end, tg, k, f) = (self.label(), self.label(), self.tmp(1), self.tmp(1), self.tmp(1));
-        self.intr(tg, Intrinsic::TagOf, a0, 1);
+        self.library(tg, Intrinsic::TagOf, [a0]);
         self.int32(k, (abi::REF + 1 + u32::from(abi::ON_MAP)) as i32);
-        self.compare(f, tg, k, 0);
+        self.compare(f, Compare::Eq, tg, k);
         self.branch(f, true, library);
         self.virtual_call_user(decl, fw, a0, n, off)?;
         self.jump(end);
@@ -576,7 +571,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.copy(p, map);
             tx.element(p + 1, pair, 0);
             tx.element(p + 2, pair, 1);
-            tx.intr(p, Intrinsic::MapSet, p, 3);
+            tx.library(p, Intrinsic::MapSet, [p, p + 1, p + 2]);
         });
     }
 }

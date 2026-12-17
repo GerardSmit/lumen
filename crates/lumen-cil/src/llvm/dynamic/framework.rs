@@ -1,12 +1,10 @@
 //! Framework members bound by exact identity to library intrinsics.
 use super::calls::Fw;
-use super::tx::{text, Rep, Tx};
+use super::tx::{Rep, Tx};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{run, Arith, Compare, Const, Narrow, Op};
 
-const EQ: u32 = 0;
-const NE: u32 = 1;
 
 /// Intrinsics a virtual framework member reaches on a library receiver.
 pub(super) fn native_for(owner: &str, name: &str, params: usize) -> Option<(Vec<u8>, I)> {
@@ -27,7 +25,7 @@ pub(super) fn native_all(owner: &str, name: &str, params: usize) -> Vec<(Vec<u8>
 
 impl<'g, 'r> Tx<'g, 'r> {
     pub(super) fn char_text(&mut self, reg: usize) {
-        self.intr(reg, I::TextFromUnits, reg, 1);
+        self.library(reg, I::TextFromUnits, [reg]);
     }
 
     pub(super) fn prim_owner(owner: &str) -> bool {
@@ -37,7 +35,7 @@ impl<'g, 'r> Tx<'g, 'r> {
 
     /// The result of an intrinsic over the arguments, normalised to the .NET type.
     pub(super) fn plain(&mut self, fw: &Fw, id: I, a0: usize, n: usize) {
-        self.intr(a0, id, a0, n);
+        self.library(a0, id, run(a0, n));
         if let Some(r) = fw.ret { self.normalize(a0, r); }
     }
 
@@ -45,11 +43,11 @@ impl<'g, 'r> Tx<'g, 'r> {
         match n {
             0 => {}
             1 => match fw.params[0].as_str() {
-                "bool" => self.convert(a0, a0, abi::BOOL, 0),
+                "bool" => self.convert(a0, a0, abi::BOOL, Narrow::Wrap),
                 "char" => self.char_text(a0),
                 "u4" => {
-                    self.convert(a0, a0, abi::INT, 0);
-                    self.arith_k(a0, a0, Const::Int(0xffff_ffff), abi::ARITH_AND);
+                    self.convert(a0, a0, abi::INT, Narrow::Wrap);
+                    self.binary(a0, Arith::And, a0, Const::Int(0xffff_ffff));
                 }
                 "u8" => self.u64_text(a0, a0),
                 "object[]" | "char[]" | "string[]" => return Ok(false),
@@ -60,18 +58,18 @@ impl<'g, 'r> Tx<'g, 'r> {
                     return Ok(false);
                 }
                 if !self.format_template(a0, n, false)? {
-                    self.intr(a0, I::TextFormatBraces, a0, n);
+                    self.library(a0, I::TextFormatBraces, run(a0, n));
                 }
             }
         }
-        self.intr(a0, id, a0, if n == 0 { 0 } else { 1 });
+        self.library(a0, id, run(a0, if n == 0 { 0 } else { 1 }));
         Ok(true)
     }
 
     pub fn framework(&mut self, fw: &Fw, a0: usize, n: usize) -> Result<bool, String> {
         if !self.mapped_member(fw, a0, n)? { return Ok(false); }
         // Collections hold their own structs, so what leaves one is a copy.
-        if fw.ret.is_some_and(|r| r.is_struct()) { self.svc(Service::CopyValue, a0, a0, 0, 0); }
+        if fw.ret.is_some_and(|r| r.is_struct()) { self.emit(Op::CopyValue { dst: a0, src: a0 }); }
         if matches!(fw.name.as_str(), "ToArray" | "ToList" | "GetRange" | "Clone") {
             if let Some(&t) = fw.targs.first() {
                 if self.rep_of_type(t).is_ok_and(|r| r.is_struct()) { self.own_elements(a0)?; }
@@ -84,15 +82,15 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn own_elements(&mut self, list: usize) -> Result<(), String> {
         let key = self.g.synth("$own.elements", 1, |tx| {
             let (i, n, c, v, top, end) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.label(), tx.label());
-            tx.svc(Service::Len, n, 0, 0, 0);
+            tx.emit(Op::Length { dst: n, src: 0 });
             tx.int32(i, 0);
             tx.bind(top);
-            tx.compare(c, i, n, 2);
+            tx.compare(c, Compare::Lt, i, n);
             tx.branch(c, false, end);
-            tx.svc(Service::GetIndex, v, 0, i, 0);
-            tx.svc(Service::CopyValue, v, v, 0, 0);
-            tx.svc(Service::SetIndex, v, 0, i, 0);
-            tx.arith_k(i, i, lumen_vm::bytecode::jit::llvm::dynamic::Const::Int32(1), 0);
+            tx.emit(Op::GetIndex { dst: v, on: 0, key: i });
+            tx.emit(Op::CopyValue { dst: v, src: v });
+            tx.emit(Op::SetIndex { on: 0, key: i, src: v });
+            tx.binary(i, Arith::Add, i, Const::Int32(1));
             tx.jump(top);
             tx.bind(end);
             tx.give(0);
@@ -123,7 +121,6 @@ impl<'g, 'r> Tx<'g, 'r> {
         }
         if self.collection_members(fw, a0, n)? { return Ok(true); }
         let ps: Vec<&str> = fw.params.iter().map(String::as_str).collect();
-        let r = fw.ret;
         let p = |tx: &mut Self, id: I| { tx.plain(fw, id, a0, n); Ok(true) };
         match (owner, name, ps.as_slice()) {
             ("System.Object" | "System.ValueType" | "System.Enum", ".ctor", []) => Ok(true),
@@ -131,7 +128,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (e, t) = (self.tmp(1), self.tmp(1));
                 self.copy(e, a0);
                 self.exception_trace(t, e);
-                self.svc(Service::New, a0, a0, 0, abi::OBJECT);
+                self.emit(Op::New { dst: a0, kind: abi::OBJECT, items: vec![] });
                 self.set_field(a0, "e", e);
                 self.set_field(a0, "t", t);
                 Ok(true)
@@ -144,14 +141,14 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (e, w) = (self.tmp(1), self.tmp(3));
                 self.get_field(e, a0, "e");
                 self.get_field(w, a0, "t");
-                self.load(w + 1, text("\n--- End of stack trace from previous location ---"));
-                self.svc(Service::Concat, w, w, w + 1, 0);
+                self.constant(w + 1, Const::text("\n--- End of stack trace from previous location ---"));
+                self.emit(Op::Concat { dst: w, parts: vec![w, w + 1] });
                 self.set_field(e, "$trace", w);
-                self.svc(Service::Throw, e, 0, 0, abi::THROW_KEEPS_FRAMES);
+                self.emit(Op::Throw { value: e, keeps_frames: true });
                 Ok(true)
             }
             ("System.Collections.Generic.EqualityComparer`1" | "System.Collections.Generic.Comparer`1", "get_Default", []) => {
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 Ok(true)
             }
             ("System.SR", _, _) => self.resource_text(fw, a0, n),
@@ -173,7 +170,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             ("System.String", "Concat", ps) if (2..=4).contains(&ps.len()) && !ps.iter().any(|x| x.ends_with("[]") || x.contains('`')) => {
                 for (i, x) in ps.iter().enumerate() { if *x == "char" { self.char_text(a0 + i); } }
-                self.svc(Service::Concat, a0, a0, a0 + n - 1, 0);
+                self.emit(Op::Concat { dst: a0, parts: (a0..=a0 + n - 1).collect() });
                 Ok(true)
             }
             ("System.String", "Substring", [_] | [_, _]) => { self.check_substring(a0, n); p(self, I::TextSubstring) }
@@ -196,19 +193,19 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let t = self.tmp(2);
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.intr(a0, I::TextJoin, t, 2);
+                self.library(a0, I::TextJoin, [t, t + 1]);
                 Ok(true)
             }
             ("System.String", "ToString", []) => Ok(true),
-            ("System.String", "op_Equality" | "Equals", ["string", "string"]) => { self.eq_int(a0, a0, a0 + 1, EQ); Ok(true) }
-            ("System.String", "Equals", ["string"]) => { self.eq_int(a0, a0, a0 + 1, EQ); Ok(true) }
-            ("System.String", "op_Inequality", ["string", "string"]) => { self.eq_int(a0, a0, a0 + 1, NE); Ok(true) }
+            ("System.String", "op_Equality" | "Equals", ["string", "string"]) => { self.eq_int(a0, a0, a0 + 1, Compare::Eq); Ok(true) }
+            ("System.String", "Equals", ["string"]) => { self.eq_int(a0, a0, a0 + 1, Compare::Eq); Ok(true) }
+            ("System.String", "op_Inequality", ["string", "string"]) => { self.eq_int(a0, a0, a0 + 1, Compare::Ne); Ok(true) }
             ("System.String", "IsNullOrEmpty", ["string"]) => {
                 let (yes, end) = (self.label(), self.label());
                 self.branch_nil(a0, true, yes);
-                self.svc(Service::Len, a0, a0, 0, 0);
+                self.emit(Op::Length { dst: a0, src: a0 });
                 self.int32(a0 + 1, 0);
-                self.eq_int(a0, a0, a0 + 1, EQ);
+                self.eq_int(a0, a0, a0 + 1, Compare::Eq);
                 self.jump(end);
                 self.bind(yes);
                 self.int32(a0, 1);
@@ -218,8 +215,8 @@ impl<'g, 'r> Tx<'g, 'r> {
 
             ("System.Math", "Abs", [t]) if matches!(*t, "i4" | "i8") => {
                 let (k, c, ok) = (self.tmp(1), self.tmp(1), self.label());
-                if *t == "i4" { self.load(k, Const::Int32(i32::MIN)); } else { self.load(k, Const::Int(i64::MIN)); }
-                self.compare(c, a0, k, EQ);
+                if *t == "i4" { self.constant(k, Const::Int32(i32::MIN)); } else { self.constant(k, Const::Int(i64::MIN)); }
+                self.compare(c, Compare::Eq, a0, k);
                 self.branch(c, false, ok);
                 self.fail(abi::OVERFLOW);
                 self.bind(ok);
@@ -239,8 +236,8 @@ impl<'g, 'r> Tx<'g, 'r> {
 
             ("System.Collections.Generic.List`1", "Add", [_]) => p(self, I::ListPush),
             ("System.Collections.Generic.List`1" | "System.Collections.Generic.Stack`1" | "System.Collections.Generic.Queue`1", "get_Count", []) => p(self, I::Length),
-            ("System.Collections.Generic.List`1", "get_Item", [_]) => { self.svc(Service::GetIndex, a0, a0, a0 + 1, 0); Ok(true) }
-            ("System.Collections.Generic.List`1", "set_Item", [_, _]) => { self.svc(Service::SetIndex, a0 + 2, a0, a0 + 1, 0); Ok(true) }
+            ("System.Collections.Generic.List`1", "get_Item", [_]) => { self.emit(Op::GetIndex { dst: a0, on: a0, key: a0 + 1 }); Ok(true) }
+            ("System.Collections.Generic.List`1", "set_Item", [_, _]) => { self.emit(Op::SetIndex { on: a0, key: a0 + 1, src: a0 + 2 }); Ok(true) }
             ("System.Collections.Generic.List`1" | "System.Collections.Generic.Stack`1" | "System.Collections.Generic.Queue`1", "Clear", []) => p(self, I::ListClear),
             ("System.Collections.Generic.List`1", "Contains", [_]) => p(self, I::ListContains),
             ("System.Collections.Generic.List`1", "IndexOf", [_]) => p(self, I::ListIndexOf),
@@ -250,9 +247,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (c, t, no, end) = (self.tmp(1), self.tmp(2), self.label(), self.label());
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.intr(c, I::ListContains, t, 2);
+                self.library(c, I::ListContains, [t, t + 1]);
                 self.branch(c, false, no);
-                self.intr(c, I::ListRemoveValue, t, 2);
+                self.library(c, I::ListRemoveValue, [t, t + 1]);
                 self.int32(a0, 1);
                 self.jump(end);
                 self.bind(no);
@@ -271,16 +268,16 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let vt = *fw.targs.get(1).ok_or("GetValueOrDefault without a value type")?;
                 let rep = self.rep_of_type(vt)?;
                 self.default(a0 + 2, rep)?;
-                self.intr(a0, I::MapGet, a0, 3);
+                self.library(a0, I::MapGet, [a0, a0 + 1, a0 + 2]);
                 Ok(true)
             }
             ("System.Collections.Generic.Dictionary`2", "TryAdd", [_, _]) => {
                 let (c, t, no, end) = (self.tmp(1), self.tmp(2), self.label(), self.label());
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.intr(c, I::MapHas, t, 2);
+                self.library(c, I::MapHas, [t, t + 1]);
                 self.branch(c, true, no);
-                self.intr(c, I::MapSet, a0, 3);
+                self.library(c, I::MapSet, [a0, a0 + 1, a0 + 2]);
                 self.int32(a0, 1);
                 self.jump(end);
                 self.bind(no);
@@ -299,8 +296,8 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("System.Collections.Generic.Queue`1", "Dequeue", []) => p(self, I::ListShift),
             ("System.Collections.Generic.Queue`1", "Peek", []) => p(self, I::ListFirst),
 
-            ("System.Collections.Generic.Dictionary`2", "get_Item", [_]) => { self.svc(Service::GetIndex, a0, a0, a0 + 1, 0); Ok(true) }
-            ("System.Collections.Generic.Dictionary`2", "set_Item", [_, _]) => { self.svc(Service::SetIndex, a0 + 2, a0, a0 + 1, 0); Ok(true) }
+            ("System.Collections.Generic.Dictionary`2", "get_Item", [_]) => { self.emit(Op::GetIndex { dst: a0, on: a0, key: a0 + 1 }); Ok(true) }
+            ("System.Collections.Generic.Dictionary`2", "set_Item", [_, _]) => { self.emit(Op::SetIndex { on: a0, key: a0 + 1, src: a0 + 2 }); Ok(true) }
             ("System.Collections.Generic.Dictionary`2", "Add", [_, _]) => p(self, I::MapSet),
             ("System.Collections.Generic.Dictionary`2", "ContainsKey", [_]) => p(self, I::MapHas),
             ("System.Collections.Generic.Dictionary`2", "get_Count", []) => p(self, I::MapSize),
@@ -316,10 +313,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(t + 1, a0 + 1);
                 let out = a0 + 2;
                 let found = self.tmp(1);
-                self.intr(found, I::MapHas, t, 2);
+                self.library(found, I::MapHas, [t, t + 1]);
                 self.branch(found, false, miss);
                 let v = self.tmp(1);
-                self.intr(v, I::MapGet, t, 2);
+                self.library(v, I::MapGet, [t, t + 1]);
                 self.store_through(out, v);
                 self.int32(a0, 1);
                 self.jump(end);
@@ -338,10 +335,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (has, t) = (self.tmp(1), self.tmp(2));
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.intr(has, I::MapHas, t, 2);
-                self.intr(t, I::SetAdd, t, 2);
-                self.convert(has, has, abi::INT32, 0);
-                self.arith_k(a0, has, Const::Int32(1), abi::ARITH_XOR);
+                self.library(has, I::MapHas, [t, t + 1]);
+                self.library(t, I::SetAdd, [t, t + 1]);
+                self.convert(has, has, abi::INT32, Narrow::Wrap);
+                self.binary(a0, Arith::Xor, has, Const::Int32(1));
                 Ok(true)
             }
 
@@ -358,8 +355,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(cur, a0);
                 self.bind(top);
                 self.copy(p, cur);
-                self.load(p + 1, text("inner"));
-                self.intr(inner, I::RawGet, p, 2);
+                self.constant(p + 1, Const::text("inner"));
+                self.library(inner, I::RawGet, [p, p + 1]);
                 self.branch_nil(inner, true, done);
                 self.copy(cur, inner);
                 self.jump(top);
@@ -375,21 +372,21 @@ impl<'g, 'r> Tx<'g, 'r> {
                 Ok(true)
             }
             (_, "get_Source" | "get_HelpLink" | "get_TargetSite", []) if self.exception_owner(fw) => {
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 Ok(true)
             }
             (_, "get_HResult", []) if self.exception_owner(fw) => {
-                self.load(a0, Const::Int32(-2_146_233_088));
+                self.constant(a0, Const::Int32(-2_146_233_088));
                 Ok(true)
             }
             (_, "get_Data", []) if self.exception_owner(fw) => {
                 let (d, ok) = (self.tmp(1), self.label());
                 let p = self.tmp(2);
                 self.copy(p, a0);
-                self.load(p + 1, text("data"));
-                self.intr(d, I::RawGet, p, 2);
+                self.constant(p + 1, Const::text("data"));
+                self.library(d, I::RawGet, [p, p + 1]);
                 self.branch_nil(d, false, ok);
-                self.svc(Service::New, d, d, 0, abi::MAP);
+                self.emit(Op::New { dst: d, kind: abi::MAP, items: vec![] });
                 self.set_field(a0, "data", d);
                 self.bind(ok);
                 self.copy(a0, d);
@@ -398,15 +395,15 @@ impl<'g, 'r> Tx<'g, 'r> {
             (_, "get_InnerException", []) if self.exception_owner(fw) => {
                 let p = self.tmp(2);
                 self.copy(p, a0);
-                self.load(p + 1, text("inner"));
-                self.intr(a0, I::RawGet, p, 2);
+                self.constant(p + 1, Const::text("inner"));
+                self.library(a0, I::RawGet, [p, p + 1]);
                 Ok(true)
             }
 
             ("System.UInt32", "ToString", []) => {
-                self.convert(a0, a0, abi::INT, 0);
-                self.arith_k(a0, a0, Const::Int(0xffff_ffff), abi::ARITH_AND);
-                self.intr(a0, I::ToText, a0, 1);
+                self.convert(a0, a0, abi::INT, Narrow::Wrap);
+                self.binary(a0, Arith::And, a0, Const::Int(0xffff_ffff));
+                self.library(a0, I::ToText, [a0]);
                 Ok(true)
             }
             ("System.UInt64", "ToString", []) => {
@@ -414,7 +411,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 Ok(true)
             }
             ("System.Int32" | "System.Int64" | "System.Double" | "System.Single", "ToString", []) => {
-                self.intr(a0, I::ToText, a0, 1);
+                self.library(a0, I::ToText, [a0]);
                 Ok(true)
             }
             ("System.Int32" | "System.Int64", "Parse", ["string"]) => p(self, I::ParseInteger),
@@ -444,18 +441,18 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.text_framework(fw, a0, n)
     }
 
-    fn eq_int(&mut self, dst: usize, a: usize, b: usize, op: u32) {
-        self.compare(dst, a, b, op);
-        self.convert(dst, dst, abi::INT32, 0);
+    fn eq_int(&mut self, dst: usize, a: usize, b: usize, op: Compare) {
+        self.compare(dst, op, a, b);
+        self.convert(dst, dst, abi::INT32, Narrow::Wrap);
     }
 
     pub(super) fn bool_text(&mut self, a0: usize) -> Result<bool, String> {
         let (f, end) = (self.label(), self.label());
         self.branch(a0, false, f);
-        self.load(a0, text("True"));
+        self.constant(a0, Const::text("True"));
         self.jump(end);
         self.bind(f);
-        self.load(a0, text("False"));
+        self.constant(a0, Const::text("False"));
         self.bind(end);
         Ok(true)
     }
@@ -471,7 +468,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             "GetResourceString" => {
                 let key = self.lit(a0).ok_or("SR.GetResourceString with a key that is not a literal")?;
                 let message = strings.get(&*key).cloned().unwrap_or_else(|| key.to_string());
-                self.load(a0, text(&message));
+                self.constant(a0, Const::text(&message));
             }
             "Format" => {
                 let mut formatted = fw.clone();
@@ -481,7 +478,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             "UsingResourceKeys" | "get_UsingResourceKeys" => self.int32(a0, 0),
             _ if name.starts_with("get_") && fw.params.is_empty() => {
                 let message = strings.get(&name[4..]).ok_or_else(|| format!("the framework text {}", &name[4..]))?;
-                self.load(a0, text(message));
+                self.constant(a0, Const::text(message));
             }
             _ => return Ok(false),
         }
@@ -516,8 +513,8 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn exception_field(&mut self, a0: usize, name: &str) {
         let p = self.tmp(2);
         self.copy(p, a0);
-        self.load(p + 1, text(name));
-        self.intr(a0, I::RawGet, p, 2);
+        self.constant(p + 1, Const::text(name));
+        self.library(a0, I::RawGet, [p, p + 1]);
     }
 
     fn exception_owner(&mut self, fw: &Fw) -> bool {

@@ -321,7 +321,7 @@ impl Show<'_> {
     fn show_ref(&mut self, v: &Value, quoted: bool, depth: u32) -> Res<()> {
         let ctx = self.ctx;
         if let Some(t) = ctx.text_of(v) {
-            if self.hooks && !quoted && ctx.rules().has(Rules::ECMA_COERCION) && is_symbol(v) {
+            if self.hooks && !quoted && is_symbol(v) {
                 let described = ctx.intrinsic(abi::Intrinsic::SymbolDescription, vec![v.clone()])?;
                 let mut shown = b"Symbol(".to_vec();
                 if let Some(d) = ctx.text_of(&described) { shown.extend_from_slice(d.bytes()); }
@@ -1712,7 +1712,7 @@ fn to_radix(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn no_number(ctx: &Context) -> Res<Value> {
     let rules = ctx.rules();
-    if rules.has(Rules::ECMA_COERCION) { Ok(Value::num(f64::NAN)) }
+    if rules.has(Rules::COERCES_TO_NUMBER) { Ok(Value::num(f64::NAN)) }
     else if rules.has(Rules::MISSING_THROWS) { ctx.raise(abi::DOMAIN) }
     else { Ok(Value::NIL) }
 }
@@ -1720,10 +1720,11 @@ fn no_number(ctx: &Context) -> Res<Value> {
 fn parse_integer(ctx: &Context, args: &[Value]) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
     let radix = opt_int(ctx, args, 1)?.unwrap_or(0);
-    let prefix = flag(ctx, args, 2)? || ctx.rules().has(Rules::ECMA_COERCION);
+    let prefixes = ctx.rules().has(Rules::PARSES_PREFIXES);
+    let prefix = flag(ctx, args, 2)? || prefixes;
     let parsed = as_str(&t).zip(u32::try_from(radix).ok()).and_then(|(s, r)| number::parse_integer(s, r, prefix));
     match parsed {
-        Some(n) if n == libm::trunc(n) && n.abs() < 9.2e18 && !ctx.rules().has(Rules::ECMA_COERCION) => Ok(Value::int(n as i64)),
+        Some(n) if n == libm::trunc(n) && n.abs() < 9.2e18 && !prefixes => Ok(Value::int(n as i64)),
         Some(n) => Ok(Value::num(n)),
         None => parse_failed(ctx, args, 3),
     }
@@ -1731,7 +1732,7 @@ fn parse_integer(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn parse_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
-    let prefix = ctx.rules().has(Rules::ECMA_COERCION);
+    let prefix = ctx.rules().has(Rules::PARSES_PREFIXES);
     let parse = |s| if prefix { number::parse_number_prefix(s) } else { number::parse_number_with(s, ctx.rules().format()) };
     match as_str(&t).and_then(parse) {
         Some(n) => Ok(Value::num(n)),

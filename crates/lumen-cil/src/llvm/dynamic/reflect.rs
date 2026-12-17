@@ -1,14 +1,14 @@
 //! Fields and custom attributes of the types a program names, read from metadata when it is compiled.
 use super::calls::Fw;
-use super::tx::{display_type, text, Tx};
+use super::tx::{display_type, Tx};
 use super::Gen;
 use crate::generics::GenericArgs;
 use crate::metadata::{attribute::Reader, AsmId};
 use crate::types::{FieldId, MethodId, Prim, TokenHandle, TypeId};
 use cildec::{TableId, Token};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, FuncId, Label, Narrow, Op, Results};
 
 const FIELDS_GLOBAL: &str = "$fields";
 const METHODS_GLOBAL: &str = "$methods";
@@ -18,21 +18,21 @@ const TYPE_ATTRIBUTES_GLOBAL: &str = "$typeattrs";
 #[derive(Clone)]
 pub(super) struct Attribute {
     name: String,
-    factory: u64,
+    factory: FuncId,
 }
 
 pub(super) struct Facts {
     fields: Vec<(String, Vec<Attribute>)>,
     own: Vec<Attribute>,
-    activator: Option<u64>,
+    activator: Option<FuncId>,
     methods: Option<Vec<MethodFact>>,
 }
 
 #[derive(Clone)]
 pub(super) struct MethodFact {
     name: String,
-    invoke: u64,
-    function: u64,
+    invoke: FuncId,
+    function: FuncId,
     is_static: bool,
 }
 
@@ -58,7 +58,7 @@ fn primitive(r: &mut Reader<'_>, p: Prim) -> Option<Const> {
 
 fn string(r: &mut Reader<'_>) -> Option<Const> {
     Some(match r.string()? {
-        Some(s) => text(s),
+        Some(s) => Const::text(s),
         None => Const::Nil,
     })
 }
@@ -125,10 +125,10 @@ impl<'r> Gen<'r> {
                 for i in 0..params {
                     let at = tx.tmp(1);
                     tx.int32(at, i as i32);
-                    tx.svc(Service::GetIndex, w + usize::from(has_this) + i, 1, at, 0);
+                    tx.emit(Op::GetIndex { dst: w + usize::from(has_this) + i, on: 1, key: at });
                 }
                 tx.direct_call(m, w, n, 0)?;
-                if returns { tx.give(w); } else { tx.load(w, Const::Nil); tx.give(w); }
+                if returns { tx.give(w); } else { tx.constant(w, Const::Nil); tx.give(w); }
                 Ok(())
             })?;
             out.push(MethodFact { name, invoke, function, is_static });
@@ -137,7 +137,7 @@ impl<'r> Gen<'r> {
     }
 
     /// A function making an instance of the class with its parameterless constructor, when it has one.
-    fn activator_of(&mut self, t: TypeId) -> Result<Option<u64>, String> {
+    fn activator_of(&mut self, t: TypeId) -> Result<Option<FuncId>, String> {
         let kind = self.rt.ts.ty(t).kind;
         if kind != crate::types::TypeKind::Class { return Ok(None); }
         let Some(ctor) = self.rt.ts.method_named(t, ".ctor", 0) else { return Ok(None) };
@@ -216,18 +216,18 @@ impl<'r> Gen<'r> {
     }
 
     /// A function that makes one instance of the attribute, running its constructor and setting its named arguments.
-    fn attribute_factory(&mut self, ctor: MethodId, call: Call) -> Result<u64, String> {
+    fn attribute_factory(&mut self, ctor: MethodId, call: Call) -> Result<FuncId, String> {
         let name = format!("$attr#{}#{}", ctor.0, self.synths.len());
         self.synth(&name, 0, move |tx| {
             let n = call.args.len();
             let a0 = tx.tmp(n.max(2) + 2);
-            for (i, c) in call.args.iter().enumerate() { tx.load(a0 + i, c.clone()); }
+            for (i, c) in call.args.iter().enumerate() { tx.constant(a0 + i, c.clone()); }
             let fw = tx.fw_of(ctor)?;
             tx.new_object(Some(ctor), &fw, a0, n, 0)?;
             let owner = tx.g.rt.ts.method(ctor).owner;
             for (member, is_field, value) in call.named {
                 let v = tx.tmp(1);
-                tx.load(v, value);
+                tx.constant(v, value);
                 if is_field {
                     let f = tx.g.find_field(owner, &member)?;
                     let key = tx.field_name(f);
@@ -244,45 +244,45 @@ impl<'r> Gen<'r> {
     }
 
     /// A function `(member, filter)` returning the attributes of a field or type, those named `filter` only when it is given.
-    fn attribute_collector(&mut self) -> Result<u64, String> {
+    fn attribute_collector(&mut self) -> Result<FuncId, String> {
         self.synth("$attrs.collect", 2, |tx| {
             let (attrs, tag, k, f, out, n, i, pair, name, w, p, take, top, done) = (
                 tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(3),
                 tx.label(), tx.label(), tx.label(),
             );
             let (field, ready) = (tx.label(), tx.label());
-            tx.intr(tag, I::TagOf, 0, 1);
+            tx.library(tag, I::TagOf, [0]);
             tx.int32(k, (abi::REF + 1 + u32::from(abi::ON_LIST)) as i32);
-            tx.compare(f, tag, k, 0);
+            tx.compare(f, Compare::Eq, tag, k);
             tx.branch(f, true, field);
             tx.get_global(p, TYPE_ATTRIBUTES_GLOBAL);
             tx.copy(p + 1, 0);
-            tx.load(p + 2, Const::Nil);
-            tx.intr(attrs, I::MapGet, p, 3);
+            tx.constant(p + 2, Const::Nil);
+            tx.library(attrs, I::MapGet, [p, p + 1, p + 2]);
             tx.jump(ready);
             tx.bind(field);
             tx.element(attrs, 0, 1);
             tx.bind(ready);
-            tx.svc(Service::New, out, out, 0, abi::LIST);
-            tx.name_table(out, text("System.Attribute[]"));
+            tx.emit(Op::New { dst: out, kind: abi::LIST, items: vec![] });
+            tx.name_table(out, Const::text("System.Attribute[]"));
             tx.branch_nil(attrs, true, done);
-            tx.svc(Service::Len, n, attrs, 0, 0);
+            tx.emit(Op::Length { dst: n, src: attrs });
             tx.int32(i, 0);
             tx.bind(top);
-            tx.compare(f, i, n, 2);
+            tx.compare(f, Compare::Lt, i, n);
             tx.branch(f, false, done);
-            tx.svc(Service::GetIndex, pair, attrs, i, 0);
+            tx.emit(Op::GetIndex { dst: pair, on: attrs, key: i });
             tx.branch_nil(1, true, take);
             tx.element(name, pair, 0);
-            tx.compare(f, name, 1, 0);
+            tx.compare(f, Compare::Eq, name, 1);
             tx.branch(f, false, take);
             tx.jump_next_attribute(i, top);
             tx.bind(take);
             tx.element(w, pair, 1);
-            tx.svc(Service::Call, w, 1, 2, 0);
+            tx.emit(Op::Call { callee: w, receiver: None, args: Args::none(), results: Results::one(w) });
             tx.copy(p, out);
             tx.copy(p + 1, w);
-            tx.intr(k, I::ListPush, p, 2);
+            tx.library(k, I::ListPush, [p, p + 1]);
             tx.jump_next_attribute(i, top);
             tx.bind(done);
             tx.give(out);
@@ -292,17 +292,17 @@ impl<'r> Gen<'r> {
 }
 
 impl<'g, 'r> Tx<'g, 'r> {
-    fn jump_next_attribute(&mut self, i: usize, top: super::emit::Label) {
-        self.arith_k(i, i, Const::Int32(1), 0);
+    fn jump_next_attribute(&mut self, i: usize, top: Label) {
+        self.binary(i, Arith::Add, i, Const::Int32(1));
         self.jump(top);
     }
 
     /// The tables of fields and attributes of the types the program names.
     pub(super) fn emit_reflection(&mut self) -> Result<(), String> {
         let (fields, types, p, makers) = (self.tmp(1), self.tmp(1), self.tmp(3), self.tmp(1));
-        self.svc(Service::New, makers, makers, 0, abi::MAP);
-        self.svc(Service::New, fields, fields, 0, abi::MAP);
-        self.svc(Service::New, types, types, 0, abi::MAP);
+        self.emit(Op::New { dst: makers, kind: abi::MAP, items: vec![] });
+        self.emit(Op::New { dst: fields, kind: abi::MAP, items: vec![] });
+        self.emit(Op::New { dst: types, kind: abi::MAP, items: vec![] });
         let facts: Vec<TypeId> = self.g.facts.keys().copied().collect();
         for t in facts {
             let name = display_type(&self.g.rt.ts.ty(t).name);
@@ -312,65 +312,65 @@ impl<'g, 'r> Tx<'g, 'r> {
             };
             if let Some(key) = self.g.facts[&t].activator {
                 self.copy(p, makers);
-                self.load(p + 1, text(&name));
+                self.constant(p + 1, Const::text(&name));
                 self.closure(p + 2, key);
-                self.intr(p, I::MapSet, p, 3);
+                self.library(p, I::MapSet, [p, p + 1, p + 2]);
             }
             let own_list = self.attribute_list(&own);
             self.copy(p, types);
-            self.load(p + 1, text(&name));
+            self.constant(p + 1, Const::text(&name));
             self.copy(p + 2, own_list);
-            self.intr(p, I::MapSet, p, 3);
+            self.library(p, I::MapSet, [p, p + 1, p + 2]);
             let members = self.tmp(1);
-            self.svc(Service::New, members, members, 0, abi::MAP);
+            self.emit(Op::New { dst: members, kind: abi::MAP, items: vec![] });
             for (field, attrs) in &rows {
                 let entry = self.tmp(3);
-                self.load(entry, text(field));
+                self.constant(entry, Const::text(field));
                 let list = self.attribute_list(attrs);
                 self.copy(entry + 1, list);
-                self.load(entry + 2, text(&name));
+                self.constant(entry + 2, Const::text(&name));
                 let e = self.tmp(1);
-                self.svc(Service::New, e, entry, 3, abi::LIST);
+                self.emit(Op::New { dst: e, kind: abi::LIST, items: vec![entry, entry + 1, entry + 2] });
                 self.copy(p, members);
-                self.load(p + 1, text(field));
+                self.constant(p + 1, Const::text(field));
                 self.copy(p + 2, e);
-                self.intr(p, I::MapSet, p, 3);
+                self.library(p, I::MapSet, [p, p + 1, p + 2]);
             }
             self.copy(p, fields);
-            self.load(p + 1, text(&name));
+            self.constant(p + 1, Const::text(&name));
             self.copy(p + 2, members);
-            self.intr(p, I::MapSet, p, 3);
+            self.library(p, I::MapSet, [p, p + 1, p + 2]);
         }
         let methods = self.tmp(1);
-        self.svc(Service::New, methods, methods, 0, abi::MAP);
+        self.emit(Op::New { dst: methods, kind: abi::MAP, items: vec![] });
         for t in self.g.facts.keys().copied().collect::<Vec<_>>() {
             let Some(list) = self.g.facts[&t].methods.clone() else { continue };
             let name = display_type(&self.g.rt.ts.ty(t).name);
             let table = self.tmp(1);
-            self.svc(Service::New, table, table, 0, abi::MAP);
+            self.emit(Op::New { dst: table, kind: abi::MAP, items: vec![] });
             for m in list {
                 let entry = self.tmp(5);
-                self.load(entry, text(&m.name));
+                self.constant(entry, Const::text(&m.name));
                 self.closure(entry + 1, m.invoke);
-                self.load(entry + 2, text(&name));
+                self.constant(entry + 2, Const::text(&name));
                 self.closure(entry + 3, m.function);
                 self.int32(entry + 4, i32::from(m.is_static));
                 let e = self.tmp(1);
-                self.svc(Service::New, e, entry, 5, abi::LIST);
+                self.emit(Op::New { dst: e, kind: abi::LIST, items: vec![entry, entry + 1, entry + 2, entry + 3, entry + 4] });
                 self.copy(p, table);
-                self.load(p + 1, text(&m.name));
+                self.constant(p + 1, Const::text(&m.name));
                 self.copy(p + 2, e);
-                self.intr(p, I::MapSet, p, 3);
+                self.library(p, I::MapSet, [p, p + 1, p + 2]);
             }
             self.copy(p, methods);
-            self.load(p + 1, text(&name));
+            self.constant(p + 1, Const::text(&name));
             self.copy(p + 2, table);
-            self.intr(p, I::MapSet, p, 3);
+            self.library(p, I::MapSet, [p, p + 1, p + 2]);
         }
-        self.set_global(methods, METHODS_GLOBAL);
-        self.set_global(makers, ACTIVATORS_GLOBAL);
-        self.set_global(fields, FIELDS_GLOBAL);
-        self.set_global(types, TYPE_ATTRIBUTES_GLOBAL);
+        self.set_global(METHODS_GLOBAL, methods);
+        self.set_global(ACTIVATORS_GLOBAL, makers);
+        self.set_global(FIELDS_GLOBAL, fields);
+        self.set_global(TYPE_ATTRIBUTES_GLOBAL, types);
         Ok(())
     }
 
@@ -378,12 +378,12 @@ impl<'g, 'r> Tx<'g, 'r> {
         let items = self.tmp(attrs.len().max(1));
         for (i, a) in attrs.iter().enumerate() {
             let pair = self.tmp(2);
-            self.load(pair, text(&a.name));
+            self.constant(pair, Const::text(&a.name));
             self.closure(pair + 1, a.factory);
-            self.svc(Service::New, items + i, pair, 2, abi::LIST);
+            self.emit(Op::New { dst: items + i, kind: abi::LIST, items: vec![pair, pair + 1] });
         }
         let list = self.tmp(1);
-        self.svc(Service::New, list, items, attrs.len(), abi::LIST);
+        self.emit(Op::New { dst: list, kind: abi::LIST, items: run(items, attrs.len()) });
         list
     }
 
@@ -396,12 +396,12 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.g.reflect = true;
                 let (row, p, done) = (self.tmp(1), self.tmp(3), self.label());
                 self.field_row(row, a0);
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 self.branch_nil(row, true, done);
                 self.copy(p, row);
                 self.copy(p + 1, a0 + 1);
-                self.load(p + 2, Const::Nil);
-                self.intr(a0, I::MapGet, p, 3);
+                self.constant(p + 2, Const::Nil);
+                self.library(a0, I::MapGet, [p, p + 1, p + 2]);
                 self.bind(done);
                 Ok(true)
             }
@@ -411,13 +411,13 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (row, p, done) = (self.tmp(1), self.tmp(3), self.label());
                 self.get_global(p, METHODS_GLOBAL);
                 self.copy(p + 1, a0);
-                self.load(p + 2, Const::Nil);
-                self.intr(row, I::MapGet, p, 3);
-                self.load(a0, Const::Nil);
+                self.constant(p + 2, Const::Nil);
+                self.library(row, I::MapGet, [p, p + 1, p + 2]);
+                self.constant(a0, Const::Nil);
                 self.branch_nil(row, true, done);
                 self.copy(p, row);
                 self.copy(p + 1, a0 + 1);
-                self.intr(a0, I::MapGet, p, 3);
+                self.library(a0, I::MapGet, [p, p + 1, p + 2]);
                 self.bind(done);
                 Ok(true)
             }
@@ -428,7 +428,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.element(w, a0, 1);
                 self.copy(w + 1, a0 + 1);
                 self.copy(w + 2, a0 + 2);
-                self.svc(Service::Call, w, 3, 2, 0);
+                self.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, 2), results: Results::one(w) });
                 self.copy(a0, w);
                 Ok(true)
             }
@@ -445,7 +445,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.branch(is_static, true, done);
                     self.copy(p, function);
                     self.copy(p + 1, a0 + 1);
-                    self.intr(a0, I::Bind, p, 2);
+                    self.library(a0, I::Bind, [p, p + 1]);
                 }
                 self.bind(done);
                 Ok(true)
@@ -454,9 +454,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.g.reflect = true;
                 let (row, done) = (self.tmp(1), self.label());
                 self.field_row(row, a0);
-                self.svc(Service::New, a0, a0, 0, abi::LIST);
+                self.emit(Op::New { dst: a0, kind: abi::LIST, items: vec![] });
                 self.branch_nil(row, true, done);
-                self.intr(a0, I::MapValues, row, 1);
+                self.library(a0, I::MapValues, [row]);
                 self.bind(done);
                 Ok(true)
             }
@@ -466,9 +466,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let generic = fw.targs.first().copied();
                 if let Some(t) = generic {
                     let name = display_type(&self.g.rt.ts.ty(t).name);
-                    self.load(a0 + 1, text(&name));
+                    self.constant(a0 + 1, Const::text(&name));
                 } else if fw.params.len() == 1 && fw.name == "GetCustomAttributes" {
-                    self.load(a0 + 1, Const::Nil);
+                    self.constant(a0 + 1, Const::Nil);
                 } else if fw.params.len() < 2 {
                     return Ok(false);
                 }
@@ -476,21 +476,21 @@ impl<'g, 'r> Tx<'g, 'r> {
                 match fw.name.as_str() {
                     "IsDefined" => {
                         let (len, zero) = (self.tmp(1), self.tmp(1));
-                        self.svc(Service::Len, len, a0, 0, 0);
+                        self.emit(Op::Length { dst: len, src: a0 });
                         self.int32(zero, 0);
-                        self.compare(a0, len, zero, 1);
-                        self.convert(a0, a0, abi::INT32, 0);
+                        self.compare(a0, Compare::Ne, len, zero);
+                        self.convert(a0, a0, abi::INT32, Narrow::Wrap);
                     }
                     "GetCustomAttribute" => {
                         let (len, zero, none, end, f) = (self.tmp(1), self.tmp(1), self.label(), self.label(), self.tmp(1));
-                        self.svc(Service::Len, len, a0, 0, 0);
+                        self.emit(Op::Length { dst: len, src: a0 });
                         self.int32(zero, 0);
-                        self.compare(f, len, zero, 0);
+                        self.compare(f, Compare::Eq, len, zero);
                         self.branch(f, true, none);
-                        self.svc(Service::GetIndex, a0, a0, zero, 0);
+                        self.emit(Op::GetIndex { dst: a0, on: a0, key: zero });
                         self.jump(end);
                         self.bind(none);
-                        self.load(a0, Const::Nil);
+                        self.constant(a0, Const::Nil);
                         self.bind(end);
                     }
                     _ => {}
@@ -509,11 +509,11 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (p, maker, fail, end) = (self.tmp(3), self.tmp(1), self.label(), self.label());
                 self.get_global(p, ACTIVATORS_GLOBAL);
                 self.copy(p + 1, a0);
-                self.load(p + 2, Const::Nil);
-                self.intr(maker, I::MapGet, p, 3);
+                self.constant(p + 2, Const::Nil);
+                self.library(maker, I::MapGet, [p, p + 1, p + 2]);
                 self.branch_nil(maker, true, fail);
                 self.copy(a0, maker);
-                self.svc(Service::Call, a0, 1, 2, 0);
+                self.emit(Op::Call { callee: a0, receiver: None, args: Args::none(), results: Results::one(a0) });
                 self.jump(end);
                 self.bind(fail);
                 self.throw_new("System.MissingMethodException", "No parameterless constructor is defined for this type.");
@@ -536,7 +536,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         let p = self.tmp(3);
         self.get_global(p, FIELDS_GLOBAL);
         self.copy(p + 1, ty);
-        self.load(p + 2, Const::Nil);
-        self.intr(row, I::MapGet, p, 3);
+        self.constant(p + 2, Const::Nil);
+        self.library(row, I::MapGet, [p, p + 1, p + 2]);
     }
 }

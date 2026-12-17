@@ -2,14 +2,12 @@
 //! cancellation, semaphores, events, threads that run when they are joined, thread locals.
 use super::calls::Fw;
 use super::task::{PROMISE, REJECT, RESOLVE};
-use super::tx::{text, Rep, Tx, K};
+use super::tx::{Rep, Tx, K};
 use cildec::OpCode;
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Imm, Step};
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, FuncId, Narrow, Op};
 
-const LT: u32 = 2;
-const GT: u32 = 4;
 const CANCELED: &str = "canceled";
 const CALLBACKS: &str = "cbs";
 const COUNT: &str = "count";
@@ -24,7 +22,7 @@ const VALUE: &str = "v";
 
 impl<'g, 'r> Tx<'g, 'r> {
     fn new_table(&mut self, dst: usize, kind: u32) {
-        self.svc(Service::New, dst, dst, 0, kind);
+        self.emit(Op::New { dst, kind, items: vec![] });
     }
 
     fn flag_of(&mut self, dst: usize, object: usize, name: &str) {
@@ -46,22 +44,22 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.bind(ok);
     }
 
-    fn cancel_function(&mut self) -> Result<u64, String> {
+    fn cancel_function(&mut self) -> Result<FuncId, String> {
         self.g.synth("$cts.cancel", 1, |tx| {
             let (c, l, n, i, f, one, end, top, done) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.label(), tx.label(), tx.label());
             tx.flag_of(c, 0, CANCELED);
             tx.branch(c, true, end);
             tx.set_int(0, CANCELED, 1);
             tx.get_field(l, 0, CALLBACKS);
-            tx.svc(Service::Len, n, l, 0, 0);
+            tx.emit(Op::Length { dst: n, src: l });
             tx.int32(i, 0);
             tx.int32(one, 1);
             tx.bind(top);
-            tx.compare(c, i, n, LT);
+            tx.compare(c, Compare::Lt, i, n);
             tx.branch(c, false, done);
-            tx.svc(Service::GetIndex, f, l, i, 0);
+            tx.emit(Op::GetIndex { dst: f, on: l, key: i });
             tx.invoke_delegate(f, 1, false);
-            tx.arith(i, i, one, 0);
+            tx.binary(i, Arith::Add, i, one);
             tx.jump(top);
             tx.bind(done);
             tx.bind(end);
@@ -90,7 +88,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.new_table(o, abi::OBJECT);
                 if n >= 1 {
                     let f = self.tmp(1);
-                    self.convert(f, a0, abi::INT32, 0);
+                    self.convert(f, a0, abi::INT32, Narrow::Wrap);
                     self.set_field(o, FLAG, f);
                 } else {
                     self.set_int(o, FLAG, 0);
@@ -106,12 +104,12 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.set_int(o, DONE, 0);
                 self.set_int(o, "background", 0);
                 let arg = self.tmp(1);
-                self.load(arg, Const::Nil);
+                self.constant(arg, Const::Nil);
                 self.set_field(o, VALUE, arg);
             }
             "System.Threading.ThreadLocal`1" => {
                 let (f, m) = (self.tmp(1), self.tmp(1));
-                if n >= 1 && fw.params[0].contains("Func") { self.copy(f, a0); } else { self.load(f, Const::Nil); }
+                if n >= 1 && fw.params[0].contains("Func") { self.copy(f, a0); } else { self.constant(f, Const::Nil); }
                 self.new_table(o, abi::OBJECT);
                 self.set_field(o, FACTORY, f);
                 self.new_table(m, abi::MAP);
@@ -123,7 +121,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             "System.Threading.AsyncLocal`1" => {
                 self.new_table(o, abi::OBJECT);
                 let v = self.tmp(1);
-                self.load(v, Const::Nil);
+                self.constant(v, Const::Nil);
                 self.set_field(o, VALUE, v);
             }
             _ => return Ok(false),
@@ -149,7 +147,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("System.GC", "Collect" | "KeepAlive" | "SuppressFinalize" | "ReRegisterForFinalize" | "WaitForPendingFinalizers" | "AddMemoryPressure" | "RemoveMemoryPressure", _) => {}
             ("System.GC", "get_MaxGeneration", _) => self.int32(a0, 2),
             ("System.GC", "CollectionCount" | "GetGeneration", _) => self.int32(a0, 0),
-            ("System.GC", "GetTotalMemory", _) => self.load(a0, Const::Int(0)),
+            ("System.GC", "GetTotalMemory", _) => self.constant(a0, Const::Int(0)),
             ("System.Runtime.InteropServices.GCHandle", "Alloc", _) => {
                 let (o, v) = (self.tmp(1), self.tmp(1));
                 self.copy(v, a0);
@@ -176,8 +174,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 if ps.first().is_some_and(|p| p.contains("TimeSpan")) {
                     let k = self.real_field("System.TimeSpan", "_ticks");
                     self.get_field(a0, a0, &k);
-                    self.arith_k(a0, a0, Const::Int(10_000), 3);
-                    self.convert(a0, a0, abi::INT32, 0);
+                    self.binary(a0, Arith::Div, a0, Const::Int(10_000));
+                    self.convert(a0, a0, abi::INT32, Narrow::Wrap);
                 }
                 self.thread_sleep_for(a0)?;
             }
@@ -195,7 +193,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.int32(a0, 0);
                 self.bind(end);
             }
-            ("System.Threading.CancellationToken", "get_None", []) => self.load(a0, Const::Nil),
+            ("System.Threading.CancellationToken", "get_None", []) => self.constant(a0, Const::Nil),
             ("System.Threading.CancellationTokenSource" | "System.Threading.CancellationToken", "ThrowIfCancellationRequested", []) => {
                 let ok = self.label();
                 self.token_flag(a0);
@@ -209,11 +207,11 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             ("System.Threading.CancellationTokenSource", "CancelAfter", ["i4"]) => {
                 let (t, p) = (self.tmp(1), self.tmp(3));
-                self.intr(t, I::PromiseTimer, a0 + 1, 1);
+                self.library(t, I::PromiseTimer, [a0 + 1]);
                 self.cancel_callback(p + 1, a0)?;
                 self.copy(p, t);
                 self.copy(p + 2, p + 1);
-                self.intr(t, I::PromiseThen, p, 3);
+                self.library(t, I::PromiseThen, [p, p + 1, p + 2]);
             }
             ("System.Threading.CancellationTokenSource", "CreateLinkedTokenSource", _) if n <= 2 && !ps.first().is_some_and(|p| p.contains("[]")) => {
                 let linked = self.tmp(1);
@@ -235,7 +233,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.cancel_callback(cb, linked)?;
                     self.get_field(pair, tok, CALLBACKS);
                     self.copy(pair + 1, cb);
-                    self.intr(flag, I::ListPush, pair, 2);
+                    self.library(flag, I::ListPush, [pair, pair + 1]);
                     self.bind(end);
                 }
                 self.copy(a0, linked);
@@ -247,7 +245,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     let b = self.tmp(2);
                     self.copy(b, a0 + 1);
                     self.copy(b + 1, a0 + 2);
-                    self.intr(a0 + 1, I::Bind, b, 2);
+                    self.library(a0 + 1, I::Bind, [b, b + 1]);
                 }
                 self.branch_nil(a0, true, end);
                 self.flag_of(flag, a0, CANCELED);
@@ -259,7 +257,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.get_field(l, a0, CALLBACKS);
                 self.copy(pair, l);
                 self.copy(pair + 1, a0 + 1);
-                self.intr(flag, I::ListPush, pair, 2);
+                self.library(flag, I::ListPush, [pair, pair + 1]);
                 self.bind(end);
             }
             ("System.Threading.CancellationTokenRegistration", _, _) => {}
@@ -273,12 +271,12 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(a0, this);
                 self.get_field(c, a0, COUNT);
                 self.int32(z, 0);
-                self.compare(z, c, z, GT);
+                self.compare(z, Compare::Gt, c, z);
                 self.branch(z, true, ok);
                 self.int32(a0, 0);
                 self.jump(end);
                 self.bind(ok);
-                self.arith_k(c, c, Const::Int32(1), 1);
+                self.binary(c, Arith::Sub, c, Const::Int32(1));
                 self.set_field(a0, COUNT, c);
                 self.int32(a0, 1);
                 self.bind(end);
@@ -287,22 +285,22 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (c, z, imm, end, src, l) = (self.tmp(1), self.tmp(1), self.label(), self.label(), self.tmp(1), self.tmp(1));
                 self.get_field(c, a0, COUNT);
                 self.int32(z, 0);
-                self.compare(z, c, z, GT);
+                self.compare(z, Compare::Gt, c, z);
                 self.branch(z, true, imm);
                 self.task_source(src)?;
                 self.get_field(l, a0, WAITERS);
                 let pair = self.tmp(2);
                 self.copy(pair, l);
                 self.copy(pair + 1, src);
-                self.intr(z, I::ListPush, pair, 2);
-                self.load(z, text(PROMISE));
-                self.svc(Service::GetIndex, a0, src, z, 0);
+                self.library(z, I::ListPush, [pair, pair + 1]);
+                self.constant(z, Const::text(PROMISE));
+                self.emit(Op::GetIndex { dst: a0, on: src, key: z });
                 self.jump(end);
                 self.bind(imm);
-                self.arith_k(c, c, Const::Int32(1), 1);
+                self.binary(c, Arith::Sub, c, Const::Int32(1));
                 self.set_field(a0, COUNT, c);
-                self.load(a0, Const::Nil);
-                self.intr(a0, I::PromiseResolve, a0, 1);
+                self.constant(a0, Const::Nil);
+                self.library(a0, I::PromiseResolve, [a0]);
                 self.bind(end);
             }
             ("System.Threading.SemaphoreSlim", "Release", _) => {
@@ -311,19 +309,19 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let wake = self.label();
                 self.get_field(c, a0, COUNT);
                 self.get_field(l, a0, WAITERS);
-                self.svc(Service::Len, n0, l, 0, 0);
+                self.emit(Op::Length { dst: n0, src: l });
                 self.int32(nil, 0);
-                self.compare(nil, n0, nil, GT);
+                self.compare(nil, Compare::Gt, n0, nil);
                 self.branch(nil, true, wake);
                 self.copy(a0, c);
-                self.arith_k(c, c, Const::Int32(1), 0);
+                self.binary(c, Arith::Add, c, Const::Int32(1));
                 self.set_field(this, COUNT, c);
                 self.jump(end);
                 self.bind(wake);
-                self.intr(w, I::ListShift, l, 1);
-                self.load(f, text(RESOLVE));
-                self.svc(Service::GetIndex, f, w, f, 0);
-                self.load(nil, Const::Nil);
+                self.library(w, I::ListShift, [l]);
+                self.constant(f, Const::text(RESOLVE));
+                self.emit(Op::GetIndex { dst: f, on: w, key: f });
+                self.constant(nil, Const::Nil);
                 self.call_value(f, &[nil], None);
                 self.copy(a0, c);
                 self.bind(end);
@@ -377,8 +375,8 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("System.Threading.Thread", "get_Name", []) => {
                 let p = self.tmp(2);
                 self.copy(p, a0);
-                self.load(p + 1, text("name"));
-                self.intr(a0, I::RawGet, p, 2);
+                self.constant(p + 1, Const::text("name"));
+                self.library(a0, I::RawGet, [p, p + 1]);
             }
             ("System.Threading.Thread", "set_Name", _) => self.set_field(a0, "name", a0 + 1),
 
@@ -388,19 +386,19 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.current_thread(id);
                 self.copy(has, m);
                 self.copy(has + 1, id);
-                self.intr(has, I::MapHas, has, 2);
+                self.library(has, I::MapHas, [has, has + 1]);
                 let missing = self.label();
                 self.branch(has, false, missing);
-                self.svc(Service::GetIndex, a0, m, id, 0);
+                self.emit(Op::GetIndex { dst: a0, on: m, key: id });
                 self.jump(end);
                 self.bind(missing);
                 let (f, none) = (self.tmp(1), self.label());
                 self.get_field(f, a0, FACTORY);
-                self.load(v, Const::Nil);
+                self.constant(v, Const::Nil);
                 self.branch_nil(f, true, none);
                 self.invoke_delegate_value(f, v);
                 self.bind(none);
-                self.svc(Service::SetIndex, v, m, id, 0);
+                self.emit(Op::SetIndex { on: m, key: id, src: v });
                 self.copy(a0, v);
                 self.bind(end);
             }
@@ -408,7 +406,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (m, id) = (self.tmp(1), self.tmp(1));
                 self.get_field(m, a0, VALUES);
                 self.current_thread(id);
-                self.svc(Service::SetIndex, a0 + 1, m, id, 0);
+                self.emit(Op::SetIndex { on: m, key: id, src: a0 + 1 });
             }
             ("System.Threading.AsyncLocal`1", "get_Value", []) => self.get_field(a0, a0, VALUE),
             ("System.Threading.AsyncLocal`1", "set_Value", _) => self.set_field(a0, VALUE, a0 + 1),
@@ -436,18 +434,18 @@ impl<'g, 'r> Tx<'g, 'r> {
             Some(r) => self.copy(clock, r),
             None => {
                 let (c, ok) = (self.tmp(1), self.label());
-                self.intr(clock, I::ClockWall, clock, 0);
-                self.convert(clock, clock, abi::INT, 0);
+                self.library(clock, I::ClockWall, []);
+                self.convert(clock, clock, abi::INT, Narrow::Wrap);
                 self.get_global_or_nil(c, "$random.count");
                 self.branch_nil(c, false, ok);
                 self.int32(c, 0);
                 self.bind(ok);
-                self.arith_k(c, c, Const::Int32(1), 0);
-                self.set_global(c, "$random.count");
-                self.arith(clock, clock, c, 0);
+                self.binary(c, Arith::Add, c, Const::Int32(1));
+                self.set_global("$random.count", c);
+                self.binary(clock, Arith::Add, clock, c);
             }
         }
-        self.intr(s, I::SubtractiveSeed, clock, 1);
+        self.library(s, I::SubtractiveSeed, [clock]);
         self.new_table(o, abi::OBJECT);
         self.set_field(o, GENERATOR, s);
         self.copy(dst, o);
@@ -462,14 +460,14 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.get_field(p, a0, GENERATOR);
                 for i in 1..n { self.copy(p + i, a0 + i); }
                 let id = if fw.name == "Next" { I::SubtractiveNext } else { I::SubtractiveDouble };
-                self.intr(a0, id, p, n);
+                self.library(a0, id, run(p, n));
             }
             "get_Shared" => {
                 let ok = self.label();
                 self.get_global_or_nil(a0, "$random.shared");
                 self.branch_nil(a0, false, ok);
                 self.random_new(a0, None);
-                self.set_global(a0, "$random.shared");
+                self.set_global("$random.shared", a0);
                 self.bind(ok);
             }
             _ => return Ok(false),
@@ -483,18 +481,18 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// after it stays inside the text.
     pub fn check_substring(&mut self, a0: usize, n: usize) {
         let (len, zero, c, bad, ok, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.tmp(1));
-        self.svc(Service::Len, len, a0, 0, 0);
+        self.emit(Op::Length { dst: len, src: a0 });
         self.int32(zero, 0);
-        self.compare(c, a0 + 1, zero, LT);
+        self.compare(c, Compare::Lt, a0 + 1, zero);
         self.branch(c, true, bad);
         if n == 3 {
-            self.compare(c, a0 + 2, zero, LT);
+            self.compare(c, Compare::Lt, a0 + 2, zero);
             self.branch(c, true, bad);
-            self.arith(end, a0 + 1, a0 + 2, 0);
+            self.binary(end, Arith::Add, a0 + 1, a0 + 2);
         } else {
             self.copy(end, a0 + 1);
         }
-        self.compare(c, end, len, GT);
+        self.compare(c, Compare::Gt, end, len);
         self.branch(c, false, ok);
         self.bind(bad);
         self.throw_new("System.ArgumentOutOfRangeException", "Index and length must refer to a location within the string.");
@@ -512,21 +510,21 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.get_global_or_nil(m, &table);
         self.branch_nil(m, false, ready);
         self.new_table(m, abi::MAP);
-        self.set_global(m, &table);
+        self.set_global(&table, m);
         self.bind(ready);
         self.current_thread(id);
         let entry = self.label();
         self.copy(has, m);
         self.copy(has + 1, id);
-        self.intr(pair, I::MapHas, has, 2);
+        self.library(pair, I::MapHas, [has, has + 1]);
         self.branch(pair, true, entry);
         self.default(v, rep)?;
-        self.svc(Service::SetIndex, v, m, id, 0);
+        self.emit(Op::SetIndex { on: m, key: id, src: v });
         self.bind(entry);
         match (op, value) {
             (OpCode::Ldsflda, _) if rep.is_struct() => {
                 let d = self.push(K::O);
-                self.svc(Service::GetIndex, d, m, id, 0);
+                self.emit(Op::GetIndex { dst: d, on: m, key: id });
             }
             (OpCode::Ldsflda, _) => {
                 let d = self.push(K::O);
@@ -534,13 +532,13 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             (OpCode::Ldsfld, _) => {
                 let d = self.push(rep.kind());
-                self.svc(Service::GetIndex, d, m, id, 0);
-                if rep.is_struct() { self.svc(Service::CopyValue, d, d, 0, 0); }
+                self.emit(Op::GetIndex { dst: d, on: m, key: id });
+                if rep.is_struct() { self.emit(Op::CopyValue { dst: d, src: d }); }
             }
             (_, Some(v)) => {
                 self.narrow(v, rep);
-                if rep.is_struct() { self.svc(Service::CopyValue, v, v, 0, 0); }
-                self.svc(Service::SetIndex, v, m, id, 0);
+                if rep.is_struct() { self.emit(Op::CopyValue { dst: v, src: v }); }
+                self.emit(Op::SetIndex { on: m, key: id, src: v });
             }
             _ => {}
         }
@@ -553,9 +551,9 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn cancel_callback(&mut self, dst: usize, source: usize) -> Result<(), String> {
         let key = self.cancel_function()?;
         let b = self.tmp(2);
-        self.out.push(Step::Service { service: Service::Closure, a: b as u32, b: 0, c: 0, imm: Imm::Function(key) });
+        self.emit(Op::Closure { dst: b, function: key, captures: vec![] });
         self.copy(b + 1, source);
-        self.intr(dst, I::Bind, b, 2);
+        self.library(dst, I::Bind, [b, b + 1]);
         Ok(())
     }
 }
@@ -579,12 +577,12 @@ impl<'g, 'r> Tx<'g, 'r> {
 
     fn yield_thread(&mut self) {
         let f = self.tmp(1);
-        self.load(f, Const::Native(I::CoroutineYield));
+        self.constant(f, Const::Native(I::CoroutineYield));
         self.call_value(f, &[], None);
     }
 
     /// A thread body: the delegate runs inside a coroutine, which the scheduler steps.
-    fn thread_main(&mut self) -> Result<u64, String> {
+    fn thread_main(&mut self) -> Result<FuncId, String> {
         self.g.synth("$thread.main", 1, |tx| {
             let w = tx.tmp(2);
             tx.get_field(w, 0, ENTRY);
@@ -595,7 +593,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn thread_step(&mut self) -> Result<u64, String> {
+    fn thread_step(&mut self) -> Result<FuncId, String> {
         self.g.synth("$thread.step", 1, |tx| {
             let (c, co, old, id, st, dead, r, end) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.label());
             tx.flag_of(c, 0, DONE);
@@ -603,12 +601,12 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.get_field(co, 0, "co");
             tx.current_thread(old);
             tx.get_field(id, 0, "id");
-            tx.set_global(id, "$thread.id");
-            tx.intr(r, I::CoroutineStep, co, 1);
-            tx.set_global(old, "$thread.id");
-            tx.intr(st, I::CoroutineStatus, co, 1);
-            tx.load(dead, text("dead"));
-            tx.compare(c, st, dead, 0);
+            tx.set_global("$thread.id", id);
+            tx.library(r, I::CoroutineStep, [co]);
+            tx.set_global("$thread.id", old);
+            tx.library(st, I::CoroutineStatus, [co]);
+            tx.constant(dead, Const::text("dead"));
+            tx.compare(c, Compare::Eq, st, dead);
             tx.branch(c, false, end);
             tx.set_int(0, DONE, 1);
             tx.bind(end);
@@ -617,7 +615,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// Steps every started thread once and returns how many are still alive.
-    fn thread_round(&mut self) -> Result<u64, String> {
+    fn thread_round(&mut self) -> Result<FuncId, String> {
         self.g.synth("$thread.round", 0, |tx| {
             let step = tx.thread_step()?;
             let (l, n, i, one, z, c, t, live, none, top, end, next) =
@@ -627,28 +625,28 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.int32(z, 0);
             tx.get_global_or_nil(l, "$thread.pending");
             tx.branch_nil(l, true, none);
-            tx.svc(Service::Len, n, l, 0, 0);
+            tx.emit(Op::Length { dst: n, src: l });
             tx.int32(i, 0);
             tx.bind(top);
-            tx.compare(c, i, n, LT);
+            tx.compare(c, Compare::Lt, i, n);
             tx.branch(c, false, end);
-            tx.svc(Service::GetIndex, t, l, i, 0);
+            tx.emit(Op::GetIndex { dst: t, on: l, key: i });
             tx.call_key(step, &[t], None);
             tx.flag_of(c, t, DONE);
             tx.branch(c, true, next);
-            tx.arith(live, live, one, 0);
+            tx.binary(live, Arith::Add, live, one);
             tx.bind(next);
-            tx.arith(i, i, one, 0);
+            tx.binary(i, Arith::Add, i, one);
             tx.jump(top);
             tx.bind(end);
             tx.bind(none);
-            tx.out.push(Step::Return { src: Some(live) });
+            tx.emit(Op::Return { values: Args::one(live) });
             Ok(())
         })
     }
 
     /// Schedules rounds until no thread is alive, or `cap` rounds went by.
-    fn thread_idle(&mut self, name: &str, cap: i32) -> Result<u64, String> {
+    fn thread_idle(&mut self, name: &str, cap: i32) -> Result<FuncId, String> {
         self.g.synth(name, 0, move |tx| {
             let round = tx.thread_round()?;
             let (i, one, lim, z, c, live, ran, top, end) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.label(), tx.label());
@@ -658,11 +656,11 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.int32(lim, cap);
             tx.bind(top);
             tx.call_key(round, &[], Some(live));
-            tx.intr(ran, I::RunJob, ran, 0);
-            tx.compare(c, live, z, GT);
+            tx.library(ran, I::RunJob, []);
+            tx.compare(c, Compare::Gt, live, z);
             tx.branch(c, false, end);
-            tx.arith(i, i, one, 0);
-            tx.compare(c, i, lim, LT);
+            tx.binary(i, Arith::Add, i, one);
+            tx.compare(c, Compare::Lt, i, lim);
             tx.branch(c, false, end);
             tx.jump(top);
             tx.bind(end);
@@ -670,11 +668,11 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn thread_sleep(&mut self) -> Result<u64, String> {
+    fn thread_sleep(&mut self) -> Result<FuncId, String> {
         self.g.synth("$thread.sleep", 0, |tx| {
             let idle = tx.thread_idle("$thread.settle", 1000)?;
             let (y, main, end) = (tx.tmp(1), tx.label(), tx.label());
-            tx.intr(y, I::CoroutineIsYieldable, y, 0);
+            tx.library(y, I::CoroutineIsYieldable, []);
             tx.branch(y, false, main);
             tx.yield_thread();
             tx.jump(end);
@@ -686,7 +684,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// Waits until the predicate in register 0 holds: a thread yields, the main thread runs the others.
-    fn thread_block(&mut self) -> Result<u64, String> {
+    fn thread_block(&mut self) -> Result<FuncId, String> {
         self.g.synth("$thread.block", 1, |tx| {
             let round = tx.thread_round()?;
             let (i, one, lim, z, c, live, r, y, ran, top, main, cont, end) =
@@ -698,55 +696,55 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.bind(top);
             tx.call_value(0, &[], Some(r));
             tx.branch(r, true, end);
-            tx.intr(y, I::CoroutineIsYieldable, y, 0);
+            tx.library(y, I::CoroutineIsYieldable, []);
             tx.branch(y, false, main);
             tx.yield_thread();
             tx.jump(top);
             tx.bind(main);
             tx.call_key(round, &[], Some(live));
-            tx.intr(ran, I::RunJob, ran, 0);
-            tx.compare(c, live, z, GT);
+            tx.library(ran, I::RunJob, []);
+            tx.compare(c, Compare::Gt, live, z);
             tx.branch(c, true, cont);
             tx.branch(ran, false, end);
             tx.bind(cont);
-            tx.arith(i, i, one, 0);
-            tx.compare(c, i, lim, LT);
+            tx.binary(i, Arith::Add, i, one);
+            tx.compare(c, Compare::Lt, i, lim);
             tx.branch(c, false, end);
             tx.jump(top);
             tx.bind(end);
             tx.call_value(0, &[], Some(r));
-            tx.out.push(Step::Return { src: Some(r) });
+            tx.emit(Op::Return { values: Args::one(r) });
             Ok(())
         })
     }
 
     /// Blocks until the function `pred`, bound to the object in `R(obj)`, returns true.
-    fn block_until(&mut self, pred: u64, obj: usize) -> Result<(), String> {
+    fn block_until(&mut self, pred: FuncId, obj: usize) -> Result<(), String> {
         let block = self.thread_block()?;
         let (b, p) = (self.tmp(2), self.tmp(1));
-        self.out.push(Step::Service { service: Service::Closure, a: b as u32, b: 0, c: 0, imm: Imm::Function(pred) });
+        self.emit(Op::Closure { dst: b, function: pred, captures: vec![] });
         self.copy(b + 1, obj);
-        self.intr(p, I::Bind, b, 2);
+        self.library(p, I::Bind, [b, b + 1]);
         self.call_key(block, &[p], None);
         Ok(())
     }
 
-    fn available_predicate(&mut self) -> Result<u64, String> {
+    fn available_predicate(&mut self) -> Result<FuncId, String> {
         self.g.synth("$semaphore.available", 1, |tx| {
             let (r, c, z) = (tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.get_field(c, 0, COUNT);
             tx.int32(z, 0);
-            tx.compare(r, c, z, GT);
-            tx.out.push(Step::Return { src: Some(r) });
+            tx.compare(r, Compare::Gt, c, z);
+            tx.emit(Op::Return { values: Args::one(r) });
             Ok(())
         })
     }
 
-    fn field_predicate(&mut self, name: &str, field: &'static str) -> Result<u64, String> {
+    fn field_predicate(&mut self, name: &str, field: &'static str) -> Result<FuncId, String> {
         self.g.synth(name, 1, move |tx| {
             let r = tx.tmp(1);
             tx.get_field(r, 0, field);
-            tx.out.push(Step::Return { src: Some(r) });
+            tx.emit(Op::Return { values: Args::one(r) });
             Ok(())
         })
     }
@@ -761,24 +759,24 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.int32(id, 1);
             tx.bind(ok);
             tx.int32(one, 1);
-            tx.arith(id, id, one, 0);
-            tx.set_global(id, "$thread.count");
+            tx.binary(id, Arith::Add, id, one);
+            tx.set_global("$thread.count", id);
             tx.set_field(0, "id", id);
-            tx.out.push(Step::Service { service: Service::Closure, a: b as u32, b: 0, c: 0, imm: Imm::Function(main) });
+            tx.emit(Op::Closure { dst: b, function: main, captures: vec![] });
             tx.copy(b + 1, 0);
-            tx.intr(f, I::Bind, b, 2);
-            tx.intr(co, I::CoroutineCreate, f, 1);
+            tx.library(f, I::Bind, [b, b + 1]);
+            tx.library(co, I::CoroutineCreate, [f]);
             tx.set_field(0, "co", co);
             tx.get_global_or_nil(l, "$thread.pending");
             tx.branch_nil(l, false, have);
             tx.new_table(l, abi::LIST);
-            tx.set_global(l, "$thread.pending");
+            tx.set_global("$thread.pending", l);
             tx.bind(have);
             tx.copy(pair, l);
             tx.copy(pair + 1, 0);
-            tx.intr(r, I::ListPush, pair, 2);
-            tx.out.push(Step::Service { service: Service::Closure, a: f as u32, b: 0, c: 0, imm: Imm::Function(idle) });
-            tx.set_global(f, "$thread.drain");
+            tx.library(r, I::ListPush, [pair, pair + 1]);
+            tx.emit(Op::Closure { dst: f, function: idle, captures: vec![] });
+            tx.set_global("$thread.drain", f);
             tx.call_key(step, &[0], None);
             Ok(())
         })?;
@@ -790,7 +788,7 @@ impl<'g, 'r> Tx<'g, 'r> {
 impl<'g, 'r> Tx<'g, 'r> {
     /// A function of (milliseconds, token) giving a task that completes after the delay, or is
     /// canceled when the token is.
-    pub(super) fn delay_with_token(&mut self) -> Result<u64, String> {
+    pub(super) fn delay_with_token(&mut self) -> Result<FuncId, String> {
         let cancel = self.g.synth("$delay.cancel", 1, |tx| {
             let (f, e, c) = (tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.canceled_exception(e, c);
@@ -802,7 +800,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             let (m, t, f, r, c, l, b, cb, pair, pending, done) =
                 (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(2), tx.tmp(1), tx.tmp(2), tx.label(), tx.label());
             tx.task_source(m)?;
-            tx.intr(t, I::PromiseTimer, 0, 1);
+            tx.library(t, I::PromiseTimer, [0]);
             tx.field_of(f, m, RESOLVE);
             tx.after(r, t, f);
             tx.branch_nil(1, true, done);
@@ -811,16 +809,16 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.call_key(cancel, &[m], None);
             tx.jump(done);
             tx.bind(pending);
-            tx.out.push(Step::Service { service: Service::Closure, a: b as u32, b: 0, c: 0, imm: Imm::Function(cancel) });
+            tx.emit(Op::Closure { dst: b, function: cancel, captures: vec![] });
             tx.copy(b + 1, m);
-            tx.intr(cb, I::Bind, b, 2);
+            tx.library(cb, I::Bind, [b, b + 1]);
             tx.get_field(l, 1, CALLBACKS);
             tx.copy(pair, l);
             tx.copy(pair + 1, cb);
-            tx.intr(r, I::ListPush, pair, 2);
+            tx.library(r, I::ListPush, [pair, pair + 1]);
             tx.bind(done);
             tx.field_of(r, m, PROMISE);
-            tx.out.push(Step::Return { src: Some(r) });
+            tx.emit(Op::Return { values: Args::one(r) });
             Ok(())
         })
     }
@@ -831,8 +829,8 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub(super) fn exception_trace(&mut self, dst: usize, exc: usize) {
         let p = self.tmp(2);
         self.copy(p, exc);
-        self.load(p + 1, text("$trace"));
-        self.intr(dst, I::RawGet, p, 2);
+        self.constant(p + 1, Const::text("$trace"));
+        self.library(dst, I::RawGet, [p, p + 1]);
     }
 }
 
@@ -864,45 +862,45 @@ impl<'g, 'r> Tx<'g, 'r> {
         Ok(())
     }
 
-    fn monitor_state(&mut self) -> Result<u64, String> {
+    fn monitor_state(&mut self) -> Result<FuncId, String> {
         self.g.synth("$monitor.get", 1, |tx| {
             let (m, has, mon, l, ready, found, out) = (tx.tmp(1), tx.tmp(2), tx.tmp(1), tx.tmp(1), tx.label(), tx.label(), tx.label());
             tx.get_global_or_nil(m, "$monitors");
             tx.branch_nil(m, false, ready);
             tx.new_table(m, abi::MAP);
-            tx.set_global(m, "$monitors");
+            tx.set_global("$monitors", m);
             tx.bind(ready);
             tx.copy(has, m);
             tx.copy(has + 1, 0);
-            tx.intr(has, I::MapHas, has, 2);
+            tx.library(has, I::MapHas, [has, has + 1]);
             tx.branch(has, true, found);
             tx.new_table(mon, abi::OBJECT);
             tx.set_int(mon, "count", 0);
             tx.set_int(mon, "owner", 0);
             tx.new_table(l, abi::LIST);
             tx.set_field(mon, "waiters", l);
-            tx.svc(Service::SetIndex, mon, m, 0, 0);
+            tx.emit(Op::SetIndex { on: m, key: 0, src: mon });
             tx.jump(out);
             tx.bind(found);
-            tx.svc(Service::GetIndex, mon, m, 0, 0);
+            tx.emit(Op::GetIndex { dst: mon, on: m, key: 0 });
             tx.bind(out);
-            tx.out.push(Step::Return { src: Some(mon) });
+            tx.emit(Op::Return { values: Args::one(mon) });
             Ok(())
         })
     }
 
-    fn free_predicate(&mut self) -> Result<u64, String> {
+    fn free_predicate(&mut self) -> Result<FuncId, String> {
         self.g.synth("$monitor.free", 1, |tx| {
             let (r, c, z) = (tx.tmp(1), tx.tmp(1), tx.tmp(1));
             tx.get_field(c, 0, "count");
             tx.int32(z, 0);
-            tx.compare(r, c, z, 0);
-            tx.out.push(Step::Return { src: Some(r) });
+            tx.compare(r, Compare::Eq, c, z);
+            tx.emit(Op::Return { values: Args::one(r) });
             Ok(())
         })
     }
 
-    fn monitor_enter(&mut self) -> Result<u64, String> {
+    fn monitor_enter(&mut self) -> Result<FuncId, String> {
         self.g.synth("$monitor.enter", 1, |tx| {
             let (state, free) = (tx.monitor_state()?, tx.free_predicate()?);
             let (l, m, cur, c, z, o, take, end) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.label(), tx.label());
@@ -912,15 +910,15 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.current_thread(cur);
             tx.get_field(c, m, "count");
             tx.int32(z, 0);
-            tx.compare(c, c, z, GT);
+            tx.compare(c, Compare::Gt, c, z);
             tx.branch(c, false, take);
             tx.get_field(o, m, "owner");
-            tx.compare(c, o, cur, 0);
+            tx.compare(c, Compare::Eq, o, cur);
             tx.branch(c, true, take);
             tx.block_until(free, m)?;
             tx.bind(take);
             tx.get_field(c, m, "count");
-            tx.arith_k(c, c, Const::Int32(1), 0);
+            tx.binary(c, Arith::Add, c, Const::Int32(1));
             tx.set_field(m, "count", c);
             tx.set_field(m, "owner", cur);
             tx.bind(end);
@@ -928,7 +926,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn monitor_exit(&mut self) -> Result<u64, String> {
+    fn monitor_exit(&mut self) -> Result<FuncId, String> {
         self.g.synth("$monitor.exit", 1, |tx| {
             let state = tx.monitor_state()?;
             let (l, m, c, z, end, still) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.label(), tx.label());
@@ -937,12 +935,12 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.call_key(state, &[0], Some(m));
             tx.get_field(c, m, "count");
             tx.int32(z, 0);
-            tx.compare(z, c, z, GT);
+            tx.compare(z, Compare::Gt, c, z);
             tx.branch(z, false, end);
-            tx.arith_k(c, c, Const::Int32(1), 1);
+            tx.binary(c, Arith::Sub, c, Const::Int32(1));
             tx.set_field(m, "count", c);
             tx.int32(z, 0);
-            tx.compare(z, c, z, GT);
+            tx.compare(z, Compare::Gt, c, z);
             tx.branch(z, true, still);
             tx.set_int(m, "owner", 0);
             tx.bind(still);
@@ -951,7 +949,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn monitor_wait(&mut self) -> Result<u64, String> {
+    fn monitor_wait(&mut self) -> Result<FuncId, String> {
         self.g.synth("$monitor.wait", 1, |tx| {
             let (state, free) = (tx.monitor_state()?, tx.free_predicate()?);
             let signaled = tx.field_predicate("$monitor.signaled", "signaled")?;
@@ -966,7 +964,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.get_field(waiters, m, "waiters");
             tx.copy(pair, waiters);
             tx.copy(pair + 1, tok);
-            tx.intr(l, I::ListPush, pair, 2);
+            tx.library(l, I::ListPush, [pair, pair + 1]);
             tx.get_field(saved, m, "count");
             tx.set_int(m, "count", 0);
             tx.set_int(m, "owner", 0);
@@ -976,12 +974,12 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.set_field(m, "count", saved);
             tx.set_field(m, "owner", cur);
             tx.bind(end);
-            tx.out.push(Step::Return { src: Some(r) });
+            tx.emit(Op::Return { values: Args::one(r) });
             Ok(())
         })
     }
 
-    fn monitor_pulse(&mut self, all: bool) -> Result<u64, String> {
+    fn monitor_pulse(&mut self, all: bool) -> Result<FuncId, String> {
         self.g.synth(if all { "$monitor.pulse_all" } else { "$monitor.pulse" }, 1, move |tx| {
             let state = tx.monitor_state()?;
             let (l, m, waiters, n, z, c, tok, one, top, end) =
@@ -993,10 +991,10 @@ impl<'g, 'r> Tx<'g, 'r> {
             tx.int32(z, 0);
             tx.int32(one, 1);
             tx.bind(top);
-            tx.svc(Service::Len, n, waiters, 0, 0);
-            tx.compare(c, n, z, GT);
+            tx.emit(Op::Length { dst: n, src: waiters });
+            tx.compare(c, Compare::Gt, n, z);
             tx.branch(c, false, end);
-            tx.intr(tok, I::ListShift, waiters, 1);
+            tx.library(tok, I::ListShift, [waiters]);
             tx.set_int(tok, "signaled", 1);
             if all { tx.jump(top); }
             tx.bind(end);
@@ -1004,13 +1002,13 @@ impl<'g, 'r> Tx<'g, 'r> {
         })
     }
 
-    fn promise_done_predicate(&mut self) -> Result<u64, String> {
+    fn promise_done_predicate(&mut self) -> Result<FuncId, String> {
         self.g.synth("$promise.done", 1, |tx| {
             let (r, s, z) = (tx.tmp(1), tx.tmp(1), tx.tmp(1));
-            tx.intr(s, I::PromiseState, 0, 1);
+            tx.library(s, I::PromiseState, [0]);
             tx.int32(z, 0);
-            tx.compare(r, s, z, GT);
-            tx.out.push(Step::Return { src: Some(r) });
+            tx.compare(r, Compare::Gt, s, z);
+            tx.emit(Op::Return { values: Args::one(r) });
             Ok(())
         })
     }
@@ -1018,7 +1016,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// Sleeps the running thread for the milliseconds in `R(ms)` on the shared timers.
     pub(super) fn thread_sleep_for(&mut self, ms: usize) -> Result<(), String> {
         let (p, pred) = (self.tmp(1), self.promise_done_predicate()?);
-        self.intr(p, I::PromiseTimer, ms, 1);
+        self.library(p, I::PromiseTimer, [ms]);
         self.block_until(pred, p)
     }
 }

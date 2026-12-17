@@ -2,15 +2,9 @@
 use super::calls::Fw;
 use super::tx::Tx;
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, Op, Results};
 
-const EQ: u32 = 0;
-const NE: u32 = 1;
-const LT: u32 = 2;
-const GT: u32 = 4;
-const GE: u32 = 5;
-const ADD: u32 = 0;
 
 const LIST: &str = "System.Collections.Generic.List`1";
 const STACK: &str = "System.Collections.Generic.Stack`1";
@@ -99,16 +93,16 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn found(&mut self, dst: usize, found: usize) {
         let k = self.tmp(1);
         self.int32(k, -1);
-        self.compare(dst, found, k, NE);
+        self.compare(dst, Compare::Ne, found, k);
     }
 
     fn check_index(&mut self, list: usize, index: usize, inclusive: bool) {
         let (len, zero, f, bad, ok) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
-        self.intr(len, I::Length, list, 1);
+        self.library(len, I::Length, [list]);
         self.int32(zero, 0);
-        self.compare(f, index, zero, LT);
+        self.compare(f, Compare::Lt, index, zero);
         self.branch(f, true, bad);
-        self.compare(f, index, len, if inclusive { GT } else { GE });
+        self.compare(f, if inclusive { Compare::Gt } else { Compare::Ge }, index, len);
         self.branch(f, false, ok);
         self.bind(bad);
         self.throw_new("System.ArgumentOutOfRangeException", INDEX_RANGE);
@@ -117,14 +111,14 @@ impl<'g, 'r> Tx<'g, 'r> {
 
     fn check_range(&mut self, list: usize, index: usize, count: usize) {
         let (len, zero, end, f, bad, ok) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
-        self.intr(len, I::Length, list, 1);
+        self.library(len, I::Length, [list]);
         self.int32(zero, 0);
-        self.compare(f, index, zero, LT);
+        self.compare(f, Compare::Lt, index, zero);
         self.branch(f, true, bad);
-        self.compare(f, count, zero, LT);
+        self.compare(f, Compare::Lt, count, zero);
         self.branch(f, true, bad);
-        self.arith(end, index, count, ADD);
-        self.compare(f, end, len, GT);
+        self.binary(end, Arith::Add, index, count);
+        self.compare(f, Compare::Gt, end, len);
         self.branch(f, false, ok);
         self.bind(bad);
         self.throw_new("System.ArgumentException", COUNT_RANGE);
@@ -133,9 +127,9 @@ impl<'g, 'r> Tx<'g, 'r> {
 
     fn nonempty(&mut self, list: usize, message: &str) {
         let (len, zero, f, ok) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label());
-        self.intr(len, I::Length, list, 1);
+        self.library(len, I::Length, [list]);
         self.int32(zero, 0);
-        self.compare(f, len, zero, GT);
+        self.compare(f, Compare::Gt, len, zero);
         self.branch(f, true, ok);
         self.throw_new("System.InvalidOperationException", message);
         self.bind(ok);
@@ -143,14 +137,14 @@ impl<'g, 'r> Tx<'g, 'r> {
 
     fn sort_function(&mut self, dst: usize, t: crate::types::TypeId) -> Result<(), String> {
         let nil = self.tmp(1);
-        self.load(nil, Const::Nil);
+        self.constant(nil, Const::Nil);
         self.comparer_function(dst, nil, t)
     }
 
     /// `R(a0)` = the first element a predicate accepts, or the default of the element type.
     fn find_default(&mut self, a0: usize, id: I, rep: super::tx::Rep) -> Result<(), String> {
         let end = self.label();
-        self.intr(a0, id, a0, 2);
+        self.library(a0, id, [a0, a0 + 1]);
         self.branch_nil(a0, false, end);
         self.default(a0, rep)?;
         self.bind(end);
@@ -163,11 +157,11 @@ impl<'g, 'r> Tx<'g, 'r> {
         let rep = self.rep_of_type(t)?;
         let (len, zero, f, none, end, v) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.tmp(1));
         let out = a0 + 1;
-        self.intr(len, I::Length, a0, 1);
+        self.library(len, I::Length, [a0]);
         self.int32(zero, 0);
-        self.compare(f, len, zero, GT);
+        self.compare(f, Compare::Gt, len, zero);
         self.branch(f, false, none);
-        self.intr(v, take, a0, 1);
+        self.library(v, take, [a0]);
         self.store_through(out, v);
         self.int32(a0, 1);
         self.jump(end);
@@ -204,13 +198,13 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(f, a0 + 2);
                 self.int32(one, 1);
                 self.bind(top);
-                self.compare(c, i, to, LT);
+                self.compare(c, Compare::Lt, i, to);
                 self.branch(c, false, end);
                 self.call_value(f, &[i], None);
-                self.arith(i, i, one, ADD);
+                self.binary(i, Arith::Add, i, one);
                 self.jump(top);
                 self.bind(end);
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 return Ok(true);
             }
             ("System.Threading.Tasks.Parallel", "ForEach", [_, f]) if f.contains("Action") && !f.contains("ParallelLoopState") => {
@@ -218,36 +212,36 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(f, a0 + 1);
                 self.open_iter(it, a0);
                 self.each(it, v, |tx, _| tx.call_value(f, &[v], None));
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 return Ok(true);
             }
             ("System.Threading.Tasks.Parallel", "Invoke", [_]) => {
                 let (it, v) = (self.tmp(1), self.tmp(1));
                 self.open_iter(it, a0);
                 self.each(it, v, |tx, _| tx.call_value(v, &[], None));
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 return Ok(true);
             }
             ("System.Collections.Frozen.FrozenSet", "ToFrozenSet", [_] | [_, _]) => {
                 let t = *fw.targs.first().ok_or("ToFrozenSet without an element type")?;
                 let (src, cmp) = (self.tmp(1), self.tmp(1));
                 self.copy(src, a0);
-                if n == 2 { self.copy(cmp, a0 + 1); } else { self.load(cmp, Const::Nil); }
-                self.svc(Service::New, a0, a0, 0, abi::SET);
+                if n == 2 { self.copy(cmp, a0 + 1); } else { self.constant(cmp, Const::Nil); }
+                self.emit(Op::New { dst: a0, kind: abi::SET, items: vec![] });
                 self.keyed_by(a0, cmp, t)?;
                 let p = self.tmp(3);
                 self.copy(p, a0);
                 self.copy(p + 1, src);
                 self.int32(p + 2, 0);
-                self.intr(p, I::SetModify, p, 3);
+                self.library(p, I::SetModify, [p, p + 1, p + 2]);
                 return Ok(true);
             }
             ("System.Collections.Frozen.FrozenDictionary", "ToFrozenDictionary", [_] | [_, _]) if ps[0].contains("KeyValuePair") || ps[0].contains("IEnumerable") && fw.targs.len() == 2 => {
                 let t = *fw.targs.first().ok_or("ToFrozenDictionary without a key type")?;
                 let (src, cmp) = (self.tmp(1), self.tmp(1));
                 self.copy(src, a0);
-                if n == 2 { self.copy(cmp, a0 + 1); } else { self.load(cmp, Const::Nil); }
-                self.svc(Service::New, a0, a0, 0, abi::MAP);
+                if n == 2 { self.copy(cmp, a0 + 1); } else { self.constant(cmp, Const::Nil); }
+                self.emit(Op::New { dst: a0, kind: abi::MAP, items: vec![] });
                 self.keyed_by(a0, cmp, t)?;
                 self.fill_map(a0, src);
                 return Ok(true);
@@ -258,12 +252,12 @@ impl<'g, 'r> Tx<'g, 'r> {
         match (owner, name, ps.as_slice()) {
             (LIST, "get_Item", [_]) => {
                 self.check_index(a0, a0 + 1, false);
-                self.svc(Service::GetIndex, a0, a0, a0 + 1, 0);
+                self.emit(Op::GetIndex { dst: a0, on: a0, key: a0 + 1 });
                 Ok(true)
             }
             (LIST, "set_Item", [_, _]) => {
                 self.check_index(a0, a0 + 1, false);
-                self.svc(Service::SetIndex, a0 + 2, a0, a0 + 1, 0);
+                self.emit(Op::SetIndex { on: a0, key: a0 + 1, src: a0 + 2 });
                 Ok(true)
             }
             (LIST, "RemoveAt", [_]) => {
@@ -276,37 +270,37 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             (LIST | STACK | QUEUE, "Contains", [_]) => {
                 let r = self.tmp(1);
-                self.intr(r, I::ListSearch, a0, 2);
+                self.library(r, I::ListSearch, [a0, a0 + 1]);
                 self.found(a0, r);
                 Ok(true)
             }
             (LIST, "Slice", [_, _]) => {
                 self.check_range(a0, a0 + 1, a0 + 2);
-                self.arith(a0 + 2, a0 + 1, a0 + 2, ADD);
-                self.intr(a0, I::ListSlice, a0, 3);
+                self.binary(a0 + 2, Arith::Add, a0 + 1, a0 + 2);
+                self.library(a0, I::ListSlice, [a0, a0 + 1, a0 + 2]);
                 Ok(true)
             }
             ("System.Runtime.InteropServices.CollectionsMarshal", "SetCount", [_, _]) => {
                 let t = *fw.targs.first().ok_or("SetCount without an element type")?;
                 let rep = self.rep_of_type(t)?;
                 let (len, c, d, has, grow, top, end, p) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.label(), self.tmp(3));
-                self.intr(len, I::Length, a0, 1);
-                self.compare(c, a0 + 1, len, LT);
+                self.library(len, I::Length, [a0]);
+                self.compare(c, Compare::Lt, a0 + 1, len);
                 self.branch(c, false, grow);
                 self.copy(p, a0);
                 self.copy(p + 1, a0 + 1);
-                self.arith(p + 2, len, a0 + 1, 1);
-                self.intr(has, I::ListReplace, p, 3);
+                self.binary(p + 2, Arith::Sub, len, a0 + 1);
+                self.library(has, I::ListReplace, [p, p + 1, p + 2]);
                 self.jump(end);
                 self.bind(grow);
                 self.copy(p, a0);
                 self.bind(top);
-                self.compare(c, len, a0 + 1, LT);
+                self.compare(c, Compare::Lt, len, a0 + 1);
                 self.branch(c, false, end);
                 self.default(d, rep)?;
                 self.copy(p + 1, d);
-                self.intr(has, I::ListPush, p, 2);
-                self.arith_k(len, len, Const::Int32(1), ADD);
+                self.library(has, I::ListPush, [p, p + 1]);
+                self.binary(len, Arith::Add, len, Const::Int32(1));
                 self.jump(top);
                 self.bind(end);
                 Ok(true)
@@ -315,21 +309,21 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let t = self.tmp(3);
                 self.copy(t, a0);
                 self.int32(t + 1, 0);
-                self.intr(t + 2, I::Length, t, 1);
-                self.intr(a0, I::ListClearRange, t, 3);
+                self.library(t + 2, I::Length, [t]);
+                self.library(a0, I::ListClearRange, [t, t + 1, t + 2]);
                 Ok(true)
             }
             ("System.Array", "Clear", [_, _, _]) => {
                 self.check_range(a0, a0 + 1, a0 + 2);
-                self.intr(a0, I::ListClearRange, a0, 3);
+                self.library(a0, I::ListClearRange, [a0, a0 + 1, a0 + 2]);
                 Ok(true)
             }
             ("System.Array", "Sort", [_, y]) if !y.contains("Comparison") && !y.contains("IComparer") => {
                 let t = self.tmp(3);
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.load(t + 2, Const::Nil);
-                self.intr(a0, I::ListSortPaired, t, 3);
+                self.constant(t + 2, Const::Nil);
+                self.library(a0, I::ListSortPaired, [t, t + 1, t + 2]);
                 Ok(true)
             }
             ("System.Array", "Sort", [_, _, c]) if c.contains("IComparer") && !c.contains("IComparer`1") => {
@@ -337,7 +331,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
                 self.object_comparer(t + 2, a0 + 2)?;
-                self.intr(a0, I::ListSortPaired, t, 3);
+                self.library(a0, I::ListSortPaired, [t, t + 1, t + 2]);
                 Ok(true)
             }
             ("System.Array", "Sort", [_, c]) if c.contains("IComparer") => {
@@ -348,7 +342,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 } else {
                     self.object_comparer(t + 1, a0 + 1)?;
                 }
-                self.intr(a0, I::ListSort, t, 2);
+                self.library(a0, I::ListSort, [t, t + 1]);
                 Ok(true)
             }
             ("System.Array", "Sort", [_, _, _]) | ("System.Array", "Sort", [_, _, _, _]) if ps[1] == "i4" => {
@@ -358,26 +352,26 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(list, a0);
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.arith(t + 2, a0 + 1, a0 + 2, ADD);
-                self.intr(r, I::ListSlice, t, 3);
+                self.binary(t + 2, Arith::Add, a0 + 1, a0 + 2);
+                self.library(r, I::ListSlice, [t, t + 1, t + 2]);
                 self.copy(s, r);
-                if n == 4 { self.object_comparer(s + 1, a0 + 3)?; } else { self.load(s + 1, Const::Nil); }
-                self.intr(s, I::ListSort, s, if n == 4 { 2 } else { 1 });
+                if n == 4 { self.object_comparer(s + 1, a0 + 3)?; } else { self.constant(s + 1, Const::Nil); }
+                self.library(s, I::ListSort, run(s, if n == 4 { 2 } else { 1 }));
                 self.copy(t, list);
                 self.copy(t + 1, a0 + 1);
                 self.copy(t + 2, a0 + 2);
                 self.copy(t + 3, r);
-                self.intr(a0, I::ListReplace, t, 4);
+                self.library(a0, I::ListReplace, [t, t + 1, t + 2, t + 3]);
                 Ok(true)
             }
             ("System.Array", "BinarySearch", [_, _]) | ("System.Array", "BinarySearch", [_, _, _]) => {
                 let t = self.tmp(5);
                 self.copy(t, a0);
                 self.int32(t + 1, 0);
-                self.intr(t + 2, I::Length, t, 1);
+                self.library(t + 2, I::Length, [t]);
                 self.copy(t + 3, a0 + 1);
-                if n == 3 { self.object_comparer(t + 4, a0 + 2)?; } else { self.load(t + 4, Const::Nil); }
-                self.intr(a0, I::ListBinarySearch, t, 5);
+                if n == 3 { self.object_comparer(t + 4, a0 + 2)?; } else { self.constant(t + 4, Const::Nil); }
+                self.library(a0, I::ListBinarySearch, [t, t + 1, t + 2, t + 3, t + 4]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
                 Ok(true)
             }
@@ -390,14 +384,14 @@ impl<'g, 'r> Tx<'g, 'r> {
                         None => self.object_comparer(t + 4, a0 + 4)?,
                     }
                 } else {
-                    self.load(t + 4, Const::Nil);
+                    self.constant(t + 4, Const::Nil);
                 }
-                self.intr(a0, I::ListBinarySearch, t, 5);
+                self.library(a0, I::ListBinarySearch, [t, t + 1, t + 2, t + 3, t + 4]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
                 Ok(true)
             }
             (LIST, "IndexOf", [_] | [_, _] | [_, _, _]) => {
-                self.intr(a0, I::ListSearch, a0, n);
+                self.library(a0, I::ListSearch, run(a0, n));
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
                 Ok(true)
             }
@@ -407,9 +401,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
                 self.int32(first, 0);
-                self.load(count, Const::Nil);
+                self.constant(count, Const::Nil);
                 self.int32(flag, 1);
-                self.intr(a0, I::ListSearch, t, 5);
+                self.library(a0, I::ListSearch, [t, t + 1, t + 2, t + 3, t + 4]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
                 Ok(true)
             }
@@ -417,13 +411,13 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (r, t, no, end) = (self.tmp(1), self.tmp(4), self.label(), self.label());
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.intr(r, I::ListSearch, t, 2);
+                self.library(r, I::ListSearch, [t, t + 1]);
                 self.int32(t + 1, -1);
-                self.compare(t + 2, r, t + 1, EQ);
+                self.compare(t + 2, Compare::Eq, r, t + 1);
                 self.branch(t + 2, true, no);
                 self.copy(t + 1, r);
                 self.int32(t + 2, 1);
-                self.intr(r, I::ListReplace, t, 3);
+                self.library(r, I::ListReplace, [t, t + 1, t + 2]);
                 self.int32(a0, 1);
                 self.jump(end);
                 self.bind(no);
@@ -433,20 +427,20 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             (LIST, "RemoveRange", [_, _]) => {
                 self.check_range(a0, a0 + 1, a0 + 2);
-                self.intr(a0, I::ListReplace, a0, 3);
+                self.library(a0, I::ListReplace, [a0, a0 + 1, a0 + 2]);
                 Ok(true)
             }
             (LIST, "InsertRange", [_, _]) => {
                 self.check_index(a0, a0 + 1, true);
                 let t = self.block(&[a0, a0 + 1, a0 + 1, a0 + 2]);
                 self.int32(t + 2, 0);
-                self.intr(a0, I::ListReplace, t, 4);
+                self.library(a0, I::ListReplace, [t, t + 1, t + 2, t + 3]);
                 Ok(true)
             }
             (LIST, "GetRange", [_, _]) => {
                 self.check_range(a0, a0 + 1, a0 + 2);
-                self.arith(a0 + 2, a0 + 1, a0 + 2, ADD);
-                self.intr(a0, I::ListSlice, a0, 3);
+                self.binary(a0 + 2, Arith::Add, a0 + 1, a0 + 2);
+                self.library(a0, I::ListSlice, [a0, a0 + 1, a0 + 2]);
                 Ok(true)
             }
             (LIST, "get_Capacity", []) => plain(self, I::ListCapacity),
@@ -454,20 +448,20 @@ impl<'g, 'r> Tx<'g, 'r> {
             (LIST | STACK | QUEUE, "TrimExcess", []) => {
                 let t = self.tmp(2);
                 self.copy(t, a0);
-                self.intr(t + 1, I::Length, t, 1);
-                self.intr(a0, I::ListCapacity, t, 2);
+                self.library(t + 1, I::Length, [t]);
+                self.library(a0, I::ListCapacity, [t, t + 1]);
                 Ok(true)
             }
             (LIST | STACK | QUEUE, "EnsureCapacity", [_]) => {
                 let (cap, f, skip, t) = (self.tmp(1), self.tmp(1), self.label(), self.tmp(2));
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.intr(cap, I::ListCapacity, t, 1);
-                self.compare(f, a0 + 1, cap, GT);
+                self.library(cap, I::ListCapacity, [t]);
+                self.compare(f, Compare::Gt, a0 + 1, cap);
                 self.branch(f, false, skip);
-                self.intr(cap, I::ListCapacity, t, 2);
+                self.library(cap, I::ListCapacity, [t, t + 1]);
                 self.bind(skip);
-                self.intr(a0, I::ListCapacity, t, 1);
+                self.library(a0, I::ListCapacity, [t]);
                 Ok(true)
             }
             (LIST | SET, "RemoveAll" | "RemoveWhere", [_]) => plain(self, I::TableRemoveIf),
@@ -487,10 +481,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let t = self.tmp(5);
                 self.copy(t, a0);
                 self.int32(t + 1, 0);
-                self.intr(t + 2, I::Length, t, 1);
+                self.library(t + 2, I::Length, [t]);
                 self.copy(t + 3, a0 + 1);
-                self.load(t + 4, Const::Nil);
-                self.intr(a0, I::ListBinarySearch, t, 5);
+                self.constant(t + 4, Const::Nil);
+                self.library(a0, I::ListBinarySearch, [t, t + 1, t + 2, t + 3, t + 4]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
                 Ok(true)
             }
@@ -498,10 +492,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let t = self.tmp(5);
                 self.copy(t, a0);
                 self.int32(t + 1, 0);
-                self.intr(t + 2, I::Length, t, 1);
+                self.library(t + 2, I::Length, [t]);
                 self.copy(t + 3, a0 + 1);
                 self.comparer_function(t + 4, a0 + 2, elem.ok_or("List without an element type")?)?;
-                self.intr(a0, I::ListBinarySearch, t, 5);
+                self.library(a0, I::ListBinarySearch, [t, t + 1, t + 2, t + 3, t + 4]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
                 Ok(true)
             }
@@ -512,7 +506,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(t + 2, a0 + 2);
                 self.copy(t + 3, a0 + 3);
                 self.comparer_function(t + 4, a0 + 4, elem.ok_or("List without an element type")?)?;
-                self.intr(a0, I::ListBinarySearch, t, 5);
+                self.library(a0, I::ListBinarySearch, [t, t + 1, t + 2, t + 3, t + 4]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
                 Ok(true)
             }
@@ -520,8 +514,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let t = self.tmp(2);
                 self.copy(t, a0);
                 match elem.map(|e| self.sort_function(t + 1, e)) {
-                    Some(Ok(())) => { self.intr(a0, I::ListSort, t, 2); }
-                    _ => self.intr(a0, I::ListSort, t, 1),
+                    Some(Ok(())) => { self.library(a0, I::ListSort, [t, t + 1]); }
+                    _ => self.library(a0, I::ListSort, [t]),
                 }
                 Ok(true)
             }
@@ -529,7 +523,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let t = self.tmp(2);
                 self.copy(t, a0);
                 self.comparer_function(t + 1, a0 + 1, elem.ok_or("List without an element type")?)?;
-                self.intr(a0, I::ListSort, t, 2);
+                self.library(a0, I::ListSort, [t, t + 1]);
                 Ok(true)
             }
             (LIST, "Sort", [_, _, _]) => {
@@ -539,17 +533,17 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(list, a0);
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
-                self.arith(t + 2, a0 + 1, a0 + 2, ADD);
-                self.intr(r, I::ListSlice, t, 3);
+                self.binary(t + 2, Arith::Add, a0 + 1, a0 + 2);
+                self.library(r, I::ListSlice, [t, t + 1, t + 2]);
                 let s = self.tmp(2);
                 self.copy(s, r);
                 self.comparer_function(s + 1, a0 + 3, elem.ok_or("List without an element type")?)?;
-                self.intr(s, I::ListSort, s, 2);
+                self.library(s, I::ListSort, [s, s + 1]);
                 self.copy(t, list);
                 self.copy(t + 1, a0 + 1);
                 self.copy(t + 2, a0 + 2);
                 self.copy(t + 3, r);
-                self.intr(a0, I::ListReplace, t, 4);
+                self.library(a0, I::ListReplace, [t, t + 1, t + 2, t + 3]);
                 Ok(true)
             }
             (LIST, "AsReadOnly", []) => {
@@ -583,7 +577,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.copy(t, a0);
                 self.copy(t + 1, a0 + 1);
                 self.copy(t + 2, a0 + 2);
-                self.intr(r, I::MapInsert, t, 3);
+                self.library(r, I::MapInsert, [t, t + 1, t + 2]);
                 self.branch(r, true, ok);
                 self.throw_new("System.ArgumentException", "An item with the same key has already been added.");
                 self.bind(ok);
@@ -600,11 +594,11 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (has, v, miss, end, k) = (self.tmp(1), self.tmp(1), self.label(), self.label(), self.tmp(2));
                 self.copy(k, a0);
                 self.copy(k + 1, a0 + 1);
-                self.intr(has, I::MapHas, k, 2);
+                self.library(has, I::MapHas, [k, k + 1]);
                 self.branch(has, false, miss);
-                self.intr(v, I::MapGet, k, 2);
+                self.library(v, I::MapGet, [k, k + 1]);
                 self.store_through(a0 + 2, v);
-                self.intr(has, I::MapDelete, k, 2);
+                self.library(has, I::MapDelete, [k, k + 1]);
                 self.int32(a0, 1);
                 self.jump(end);
                 self.bind(miss);
@@ -614,17 +608,17 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.bind(end);
                 Ok(true)
             }
-            (MAP | SET, "get_Comparer", []) => { self.load(a0, Const::Nil); Ok(true) }
+            (MAP | SET, "get_Comparer", []) => { self.constant(a0, Const::Nil); Ok(true) }
             (SET, "Add", [_]) => plain(self, I::SetInsert),
             (SET, "Clear", []) => plain(self, I::MapClear),
             (SET, "UnionWith" | "IntersectWith" | "ExceptWith" | "SymmetricExceptWith", [_]) => {
                 self.int32(a0 + 2, match name { "UnionWith" => 0, "IntersectWith" => 1, "ExceptWith" => 2, _ => 3 });
-                self.intr(a0, I::SetModify, a0, 3);
+                self.library(a0, I::SetModify, [a0, a0 + 1, a0 + 2]);
                 Ok(true)
             }
             (SET, "IsSubsetOf" | "IsProperSubsetOf" | "IsSupersetOf" | "IsProperSupersetOf" | "Overlaps" | "SetEquals", [_]) => {
                 self.int32(a0 + 2, match name { "IsSubsetOf" => 0, "IsProperSubsetOf" => 1, "IsSupersetOf" => 2, "IsProperSupersetOf" => 3, "Overlaps" => 4, _ => 5 });
-                self.intr(a0, I::SetRelation, a0, 3);
+                self.library(a0, I::SetRelation, [a0, a0 + 1, a0 + 2]);
                 Ok(true)
             }
             ("System.Runtime.CompilerServices.RuntimeHelpers", "IsReferenceOrContainsReferences", []) => {
@@ -640,11 +634,11 @@ impl<'g, 'r> Tx<'g, 'r> {
                 Ok(true)
             }
             ("System.RuntimeTypeHandle", "CreateInstanceForAnotherGenericParameter", _) => {
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 Ok(true)
             }
             ("System.Collections.Generic.ComparerHelpers", "CreateDefaultComparer" | "CreateDefaultEqualityComparer" | "CreateInstanceForAnotherGenericParameter" | "TryCreateNullableComparer" | "TryCreateNullableEqualityComparer", _) => {
-                self.load(a0, Const::Nil);
+                self.constant(a0, Const::Nil);
                 Ok(true)
             }
             ("System.SZArrayHelper" | "System.Array", "GetEnumerator", []) | ("System.SZArrayHelper", "GetEnumerator", [_]) => {
@@ -678,21 +672,21 @@ impl<'g, 'r> Tx<'g, 'r> {
         let slot = self.g.slot(decl);
         let user = self.g.synth(&format!("$comparer.{slot}"), 3, |tx| {
             let w = tx.tmp(4);
-            tx.svck(Service::Method, w, 0, 0, super::tx::text(&slot));
+            tx.emit(Op::Method { dst: w, on: 0, name: Const::text(&slot) });
             tx.copy(w + 2, 1);
             tx.copy(w + 3, 2);
-            tx.svc(Service::Call, w, 4, 2, 0);
+            tx.emit(Op::Call { callee: w, receiver: None, args: Args::run(w + 1, 3), results: Results::one(w) });
             tx.give(w);
             Ok(())
         })?;
         let (end, keep, p) = (self.label(), self.label(), self.tmp(2));
         self.branch_nil(comparer, false, keep);
-        self.load(dst, Const::Nil);
+        self.constant(dst, Const::Nil);
         self.jump(end);
         self.bind(keep);
         self.closure(p, user);
         self.copy(p + 1, comparer);
-        self.intr(dst, I::Bind, p, 2);
+        self.library(dst, I::Bind, [p, p + 1]);
         self.bind(end);
         Ok(())
     }

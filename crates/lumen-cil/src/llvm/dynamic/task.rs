@@ -3,11 +3,11 @@
 //! A task, a value task and an awaiter are the promise itself. A builder or a
 //! completion source is a map holding the promise and its resolving functions.
 use super::calls::Fw;
-use super::tx::{text, Rep, Tx};
+use super::tx::{Rep, Tx};
 use crate::types::TypeId;
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Const, Imm, Step};
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{Args, Arith, Compare, Const, FuncId, Narrow, Op};
 
 pub(super) const PROMISE: &str = "p";
 pub(super) const RESOLVE: &str = "y";
@@ -15,11 +15,11 @@ pub(super) const REJECT: &str = "n";
 const ASYNC: &str = "System.Runtime.CompilerServices.";
 
 impl<'g, 'r> Tx<'g, 'r> {
-    pub fn call_key(&mut self, key: u64, args: &[usize], dst: Option<usize>) {
+    pub fn call_key(&mut self, key: FuncId, args: &[usize], dst: Option<usize>) {
         let w = self.tmp(args.len() + 1);
-        self.out.push(Step::Service { service: Service::Closure, a: w as u32, b: 0, c: 0, imm: Imm::Function(key) });
+        self.emit(Op::Closure { dst: w, function: key, captures: vec![] });
         for (i, a) in args.iter().enumerate() { self.copy(w + 1 + i, *a); }
-        self.svc(Service::Call, w, args.len() + 1, if dst.is_some() { 2 } else { 1 }, 0);
+        self.call_at(w, args.len(), dst.is_some());
         if let Some(d) = dst { self.copy(d, w); }
     }
 
@@ -27,32 +27,32 @@ impl<'g, 'r> Tx<'g, 'r> {
         let w = self.tmp(args.len() + 1);
         self.copy(w, f);
         for (i, a) in args.iter().enumerate() { self.copy(w + 1 + i, *a); }
-        self.svc(Service::Call, w, args.len() + 1, if dst.is_some() { 2 } else { 1 }, 0);
+        self.call_at(w, args.len(), dst.is_some());
         if let Some(d) = dst { self.copy(d, w); }
     }
 
     pub(super) fn field_of(&mut self, dst: usize, table: usize, key: &str) {
         let k = self.tmp(1);
-        self.load(k, text(key));
-        self.svc(Service::GetIndex, dst, table, k, 0);
+        self.constant(k, Const::text(key));
+        self.emit(Op::GetIndex { dst, on: table, key: k });
     }
 
     /// A pending promise with the functions that settle it, in a map.
     pub fn task_source(&mut self, dst: usize) -> Result<(), String> {
         let executor = self.g.synth("$task.executor", 2, |tx| {
-            tx.set_global(0, "$task.resolve");
-            tx.set_global(1, "$task.reject");
+            tx.set_global("$task.resolve", 0);
+            tx.set_global("$task.reject", 1);
             Ok(())
         })?;
         let (w, p, res, rej, m, k) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
-        self.out.push(Step::Service { service: Service::Closure, a: w as u32, b: 0, c: 0, imm: Imm::Function(executor) });
-        self.intr(p, I::PromiseNew, w, 1);
+        self.emit(Op::Closure { dst: w, function: executor, captures: vec![] });
+        self.library(p, I::PromiseNew, [w]);
         self.get_global(res, "$task.resolve");
         self.get_global(rej, "$task.reject");
-        self.svc(Service::New, m, m, 0, abi::MAP);
+        self.emit(Op::New { dst: m, kind: abi::MAP, items: vec![] });
         for (key, v) in [(PROMISE, p), (RESOLVE, res), (REJECT, rej)] {
-            self.load(k, text(key));
-            self.svc(Service::SetIndex, v, m, k, 0);
+            self.constant(k, Const::text(key));
+            self.emit(Op::SetIndex { on: m, key: k, src: v });
         }
         self.copy(dst, m);
         Ok(())
@@ -61,21 +61,21 @@ impl<'g, 'r> Tx<'g, 'r> {
     /// `R(dst) = 1` when the promise in `R(src)` has settled, else 0.
     fn promise_done(&mut self, dst: usize, src: usize) {
         let (s, z) = (self.tmp(1), self.tmp(1));
-        self.intr(s, I::PromiseState, src, 1);
+        self.library(s, I::PromiseState, [src]);
         self.int32(z, 0);
-        self.compare(dst, s, z, 1);
-        self.convert(dst, dst, abi::INT32, 0);
+        self.compare(dst, Compare::Ne, s, z);
+        self.convert(dst, dst, abi::INT32, Narrow::Wrap);
     }
 
     fn promise_state_is(&mut self, dst: usize, src: usize, state: i32) {
         let (s, z) = (self.tmp(1), self.tmp(1));
-        self.intr(s, I::PromiseState, src, 1);
+        self.library(s, I::PromiseState, [src]);
         self.int32(z, state);
-        self.compare(dst, s, z, 0);
-        self.convert(dst, dst, abi::INT32, 0);
+        self.compare(dst, Compare::Eq, s, z);
+        self.convert(dst, dst, abi::INT32, Narrow::Wrap);
     }
 
-    fn state_machine_key(&mut self, machine: TypeId) -> Result<u64, String> {
+    fn state_machine_key(&mut self, machine: TypeId) -> Result<FuncId, String> {
         let iface = self.g.rt.ts.known_type("System.Runtime.CompilerServices.IAsyncStateMachine")?;
         let decl = self.g.rt.ts.method_named(iface, "MoveNext", 0).ok_or("IAsyncStateMachine.MoveNext is missing")?;
         let (target, _) = self.g.rt.ts.resolve_virtual(machine, decl)?;
@@ -83,11 +83,11 @@ impl<'g, 'r> Tx<'g, 'r> {
     }
 
     /// `R(dst)` = a callable that runs `MoveNext` of the state machine in `R(machine)`.
-    fn continuation(&mut self, dst: usize, key: u64, machine: usize) {
+    fn continuation(&mut self, dst: usize, key: FuncId, machine: usize) {
         let p = self.tmp(2);
-        self.out.push(Step::Service { service: Service::Closure, a: p as u32, b: 0, c: 0, imm: Imm::Function(key) });
+        self.emit(Op::Closure { dst: p, function: key, captures: vec![] });
         self.copy(p + 1, machine);
-        self.intr(dst, I::Bind, p, 2);
+        self.library(dst, I::Bind, [p, p + 1]);
     }
 
     pub(super) fn after(&mut self, dst: usize, promise: usize, cont: usize) {
@@ -95,7 +95,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(p, promise);
         self.copy(p + 1, cont);
         self.copy(p + 2, cont);
-        self.intr(dst, I::PromiseThen, p, 3);
+        self.library(dst, I::PromiseThen, [p, p + 1, p + 2]);
     }
 
     pub fn task_framework(&mut self, fw: &Fw, a0: usize, n: usize) -> Result<bool, String> {
@@ -109,7 +109,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             return Ok(match name {
                 "get_IsCompleted" => { self.promise_done(a0, a0); true }
                 "GetResult" => {
-                    self.intr(a0, I::TaskWait, a0, 1);
+                    self.library(a0, I::TaskWait, [a0]);
                     true
                 }
                 "GetAwaiter" => true,
@@ -123,7 +123,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         }
         match (owner, name) {
             ("System.Runtime.CompilerServices.AsyncHelpers", "Await" | "AwaitAwaiter" | "UnsafeAwaitAwaiter") => {
-                if self.in_async_body() { self.out.push(Step::Await { dst: a0, src: a0 }); } else { self.intr(a0, I::TaskWait, a0, 1); }
+                if self.in_async_body() { self.emit(Op::Await { dst: a0, src: a0 }); } else { self.library(a0, I::TaskWait, [a0]); }
                 Ok(true)
             }
             (o, _) if o.starts_with("System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore") => self.core_member(fw, a0, n),
@@ -147,7 +147,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             "SetResult" => {
                 let f = self.tmp(1);
                 self.field_of(f, a0, RESOLVE);
-                if n == 1 { self.load(a0 + 1, Const::Nil); }
+                if n == 1 { self.constant(a0 + 1, Const::Nil); }
                 self.call_value(f, &[a0 + 1], None);
             }
             "SetException" => {
@@ -190,8 +190,8 @@ impl<'g, 'r> Tx<'g, 'r> {
         match (name, ps.as_slice()) {
             (".ctor", []) => {
                 let r = self.tmp(1);
-                self.load(r, Const::Nil);
-                self.intr(r, I::PromiseResolve, r, 1);
+                self.constant(r, Const::Nil);
+                self.library(r, I::PromiseResolve, [r]);
                 self.store_through(a0, r);
             }
             (".ctor", [_, _]) => {
@@ -201,7 +201,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             (".ctor", [_]) => {
                 let r = self.tmp(1);
-                self.intr(r, I::PromiseResolve, a0 + 1, 1);
+                self.library(r, I::PromiseResolve, [a0 + 1]);
                 self.store_through(a0, r);
             }
             ("GetAwaiter" | "ConfigureAwait" | "AsTask", _) => {}
@@ -213,64 +213,62 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("get_IsCompletedSuccessfully", []) => self.promise_state_is(a0, a0, 1),
             ("get_Result" | "Wait", []) => {
                 let (exc, pad, end) = (self.tmp(1), self.label(), self.label());
-                self.cut();
-                self.code.push_handler(exc, pad);
-                self.intr(a0, I::TaskWait, a0, 1);
-                self.cut();
-                self.code.pop_handler();
+                self.enter(pad, exc);
+                self.library(a0, I::TaskWait, [a0]);
+                self.leave();
                 self.jump(end);
                 self.bind(pad);
                 let (agg, c, m) = (self.tmp(1), self.tmp(1), self.tmp(1));
                 self.get_global(c, "System.AggregateException");
-                self.svc(Service::NewObject, agg, c, 0, abi::OBJECT);
-                self.load(m, text("One or more errors occurred."));
+                self.emit(Op::NewObject { dst: agg, kind: abi::OBJECT, proto: c });
+                self.constant(m, Const::text("One or more errors occurred."));
                 self.set_field(agg, "message", m);
                 self.set_field(agg, "inner", exc);
-                self.svc(Service::Throw, agg, 0, 0, 0);
+                self.emit(Op::Throw { value: agg, keeps_frames: false });
                 self.bind(end);
             }
-            ("FromResult", [_]) => self.intr(a0, I::PromiseResolve, a0, 1),
-            ("FromException", [_]) => self.intr(a0, I::PromiseReject, a0, 1),
+            ("FromResult", [_]) => self.library(a0, I::PromiseResolve, [a0]),
+            ("FromException", [_]) => self.library(a0, I::PromiseReject, [a0]),
             ("get_CompletedTask", []) => {
-                self.load(a0, Const::Nil);
-                self.intr(a0, I::PromiseResolve, a0, 1);
+                self.constant(a0, Const::Nil);
+                self.library(a0, I::PromiseResolve, [a0]);
             }
             ("Delay", [first, rest @ ..]) => {
                 if first.contains("TimeSpan") {
                     let k = self.real_field("System.TimeSpan", "_ticks");
                     self.get_field(a0, a0, &k);
-                    self.arith_k(a0, a0, Const::Int(10_000), 3);
-                    self.convert(a0, a0, abi::INT32, 0);
+                    self.binary(a0, Arith::Div, a0, Const::Int(10_000));
+                    self.convert(a0, a0, abi::INT32, Narrow::Wrap);
                 }
                 if rest.first().is_some_and(|t| t.contains("CancellationToken")) {
                     let key = self.delay_with_token()?;
                     self.call_key(key, &[a0, a0 + 1], Some(a0));
                 } else {
-                    self.intr(a0, I::PromiseTimer, a0, 1);
+                    self.library(a0, I::PromiseTimer, [a0]);
                 }
             }
             ("Yield", []) => {
                 let (p, noop) = (self.tmp(3), self.g.synth("$task.noop", 0, |_| Ok(()))?);
-                self.load(p, Const::Nil);
-                self.intr(p, I::PromiseResolve, p, 1);
-                self.out.push(Step::Service { service: Service::Closure, a: (p + 1) as u32, b: 0, c: 0, imm: Imm::Function(noop) });
+                self.constant(p, Const::Nil);
+                self.library(p, I::PromiseResolve, [p]);
+                self.emit(Op::Closure { dst: p + 1, function: noop, captures: vec![] });
                 self.copy(p + 2, p + 1);
-                self.intr(a0, I::PromiseThen, p, 3);
+                self.library(a0, I::PromiseThen, [p, p + 1, p + 2]);
             }
             ("Run", [_]) => {
                 let p = self.tmp(3);
-                self.load(p, Const::Nil);
-                self.intr(p, I::PromiseResolve, p, 1);
+                self.constant(p, Const::Nil);
+                self.library(p, I::PromiseResolve, [p]);
                 self.copy(p + 1, a0);
-                self.load(p + 2, Const::Nil);
-                self.intr(a0, I::PromiseThen, p, 3);
+                self.constant(p + 2, Const::Nil);
+                self.library(a0, I::PromiseThen, [p, p + 1, p + 2]);
             }
             ("WhenAny", ps) if !ps.is_empty() => {
                 if ps.len() == 2 && n == 2 {
                     let (p, l) = (self.tmp(2), self.tmp(1));
                     self.copy(p, a0);
                     self.copy(p + 1, a0 + 1);
-                    self.svc(Service::New, l, p, 2, abi::LIST);
+                    self.emit(Op::New { dst: l, kind: abi::LIST, items: vec![p, p + 1] });
                     self.copy(a0, l);
                 } else if ps[0].contains("Span") {
                     let l = self.tmp(1);
@@ -280,31 +278,31 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let key = self.g.synth("$task.whenany", 1, |tx| {
                     let (len, out, i, one, c, p, f, m) = (tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1), tx.tmp(1));
                     let (b, t, ident, top, end) = (tx.tmp(2), tx.tmp(3), tx.g.synth("$task.self", 2, |tx| {
-                        tx.out.push(Step::Return { src: Some(0) });
+                        tx.emit(Op::Return { values: Args::one(0) });
                         Ok(())
                     })?, tx.label(), tx.label());
-                    tx.svc(Service::Len, len, 0, 0, 0);
-                    tx.svck(Service::NewFilled, out, len, 0, Const::Nil);
+                    tx.emit(Op::Length { dst: len, src: 0 });
+                    tx.emit(Op::NewFilled { dst: out, count: len, fill: Const::Nil });
                     tx.int32(i, 0);
                     tx.int32(one, 1);
                     tx.bind(top);
-                    tx.compare(c, i, len, 2);
+                    tx.compare(c, Compare::Lt, i, len);
                     tx.branch(c, false, end);
-                    tx.svc(Service::GetIndex, p, 0, i, 0);
-                    tx.out.push(Step::Service { service: Service::Closure, a: b as u32, b: 0, c: 0, imm: Imm::Function(ident) });
+                    tx.emit(Op::GetIndex { dst: p, on: 0, key: i });
+                    tx.emit(Op::Closure { dst: b, function: ident, captures: vec![] });
                     tx.copy(b + 1, p);
-                    tx.intr(f, I::Bind, b, 2);
+                    tx.library(f, I::Bind, [b, b + 1]);
                     tx.copy(t, p);
                     tx.copy(t + 1, f);
                     tx.copy(t + 2, f);
-                    tx.intr(m, I::PromiseThen, t, 3);
-                    tx.svc(Service::SetIndex, m, out, i, 0);
-                    tx.arith(i, i, one, 0);
+                    tx.library(m, I::PromiseThen, [t, t + 1, t + 2]);
+                    tx.emit(Op::SetIndex { on: out, key: i, src: m });
+                    tx.binary(i, Arith::Add, i, one);
                     tx.jump(top);
                     tx.bind(end);
                     let r = tx.tmp(1);
-                    tx.intr(r, I::PromiseRace, out, 1);
-                    tx.out.push(Step::Return { src: Some(r) });
+                    tx.library(r, I::PromiseRace, [out]);
+                    tx.emit(Op::Return { values: Args::one(r) });
                     Ok(())
                 })?;
                 self.call_key(key, &[a0], Some(a0));
@@ -312,35 +310,35 @@ impl<'g, 'r> Tx<'g, 'r> {
             ("FromCanceled", _) => {
                 let (c, e) = (self.tmp(1), self.tmp(1));
                 self.canceled_exception(e, c);
-                self.intr(a0, I::PromiseReject, e, 1);
+                self.library(a0, I::PromiseReject, [e]);
             }
             ("WhenAll", [p]) => {
                 if p.contains("Span") { let l = self.tmp(1); self.span_to_list(l, a0); self.copy(a0, l); }
-                self.intr(a0, I::PromiseAll, a0, 1)
+                self.library(a0, I::PromiseAll, [a0])
             }
             ("ContinueWith", [_] | [_, _]) => {
                 let key = self.g.synth("$task.continue", 2, |tx| {
                     let (f, t, r) = (tx.tmp(1), tx.tmp(1), tx.tmp(1));
                     let k = tx.tmp(1);
                     tx.int32(k, 0);
-                    tx.svc(Service::GetIndex, f, 0, k, 0);
+                    tx.emit(Op::GetIndex { dst: f, on: 0, key: k });
                     tx.int32(k, 1);
-                    tx.svc(Service::GetIndex, t, 0, k, 0);
+                    tx.emit(Op::GetIndex { dst: t, on: 0, key: k });
                     tx.call_value(f, &[t], Some(r));
-                    tx.out.push(Step::Return { src: Some(r) });
+                    tx.emit(Op::Return { values: Args::one(r) });
                     Ok(())
                 })?;
                 let (pair, list, b, cont, p) = (self.tmp(2), self.tmp(1), self.tmp(2), self.tmp(1), self.tmp(3));
                 self.copy(pair, a0 + 1);
                 self.copy(pair + 1, a0);
-                self.svc(Service::New, list, pair, 2, abi::LIST);
-                self.out.push(Step::Service { service: Service::Closure, a: b as u32, b: 0, c: 0, imm: Imm::Function(key) });
+                self.emit(Op::New { dst: list, kind: abi::LIST, items: vec![pair, pair + 1] });
+                self.emit(Op::Closure { dst: b, function: key, captures: vec![] });
                 self.copy(b + 1, list);
-                self.intr(cont, I::Bind, b, 2);
+                self.library(cont, I::Bind, [b, b + 1]);
                 self.copy(p, a0);
                 self.copy(p + 1, cont);
                 self.copy(p + 2, cont);
-                self.intr(a0, I::PromiseThen, p, 3);
+                self.library(a0, I::PromiseThen, [p, p + 1, p + 2]);
             }
             _ => { let _ = n; return Ok(false) }
         }
@@ -354,7 +352,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             "SetResult" | "TrySetResult" => {
                 let f = self.tmp(1);
                 self.field_of(f, a0, RESOLVE);
-                if n == 1 { self.load(a0 + 1, Const::Nil); }
+                if n == 1 { self.constant(a0 + 1, Const::Nil); }
                 self.call_value(f, &[a0 + 1], None);
                 if fw.name == "TrySetResult" { self.int32(a0, 1); }
             }
@@ -381,8 +379,8 @@ impl<'g, 'r> Tx<'g, 'r> {
         let one = |tx: &mut Self, delta: i32| {
             let (v, k) = (tx.tmp(1), tx.tmp(1));
             tx.deref(v, a0);
-            tx.load(k, if wide { Const::Int(i64::from(delta)) } else { Const::Int32(delta) });
-            tx.arith(v, v, k, 0);
+            tx.constant(k, if wide { Const::Int(i64::from(delta)) } else { Const::Int32(delta) });
+            tx.binary(v, Arith::Add, v, k);
             tx.store_through(a0, v);
             tx.copy(a0, v);
         };
@@ -392,7 +390,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             "Add" => {
                 let v = self.tmp(1);
                 self.deref(v, a0);
-                self.arith(v, v, a0 + 1, 0);
+                self.binary(v, Arith::Add, v, a0 + 1);
                 self.store_through(a0, v);
                 self.copy(a0, v);
             }
@@ -405,7 +403,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             "CompareExchange" => {
                 let (v, c, skip) = (self.tmp(1), self.tmp(1), self.label());
                 self.deref(v, a0);
-                self.compare(c, v, a0 + 2, 0);
+                self.compare(c, Compare::Eq, v, a0 + 2);
                 self.branch(c, false, skip);
                 self.store_through(a0, a0 + 1);
                 self.bind(skip);
@@ -422,8 +420,8 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub(super) fn canceled_exception(&mut self, dst: usize, class: usize) {
         let m = self.tmp(1);
         self.get_global(class, "System.Threading.Tasks.TaskCanceledException");
-        self.svc(Service::NewObject, dst, class, 0, abi::OBJECT);
-        self.load(m, text("A task was canceled."));
+        self.emit(Op::NewObject { dst, kind: abi::OBJECT, proto: class });
+        self.constant(m, Const::text("A task was canceled."));
         self.set_field(dst, "message", m);
     }
 }
@@ -433,17 +431,17 @@ impl<'g, 'r> Tx<'g, 'r> {
     fn promise_status(&mut self, a0: usize, what: u32) {
         let (state, reason, c, flag, k, end, rejected, canceled) =
             (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.label());
-        self.intr(state, I::PromiseState, a0, 1);
-        self.intr(reason, I::PromiseReason, a0, 1);
+        self.library(state, I::PromiseState, [a0]);
+        self.library(reason, I::PromiseReason, [a0]);
         self.int32(k, 2);
-        self.compare(c, state, k, 0);
+        self.compare(c, Compare::Eq, state, k);
         self.branch(c, true, rejected);
         match what {
             0 => self.int32(a0, 0),
             1 => {
                 self.int32(k, 0);
-                self.compare(c, state, k, 0);
-                self.convert(c, c, abi::INT32, 0);
+                self.compare(c, Compare::Eq, state, k);
+                self.convert(c, c, abi::INT32, Narrow::Wrap);
                 self.int32(a0, 5);
                 let pending = self.label();
                 self.branch(c, true, pending);
@@ -451,12 +449,12 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.bind(pending);
                 self.int32(a0, 1);
             }
-            _ => self.load(a0, Const::Nil),
+            _ => self.constant(a0, Const::Nil),
         }
         self.jump(end);
         self.bind(rejected);
         self.get_global(c, "System.OperationCanceledException");
-        self.svc(Service::InstanceOf, flag, reason, c, 0);
+        self.emit(Op::InstanceOf { dst: flag, src: reason, class: c });
         self.branch(flag, true, canceled);
         match what {
             0 => self.int32(a0, 0),
@@ -464,8 +462,8 @@ impl<'g, 'r> Tx<'g, 'r> {
             _ => {
                 let (agg, m) = (self.tmp(1), self.tmp(1));
                 self.get_global(c, "System.AggregateException");
-                self.svc(Service::NewObject, agg, c, 0, abi::OBJECT);
-                self.load(m, text("One or more errors occurred."));
+                self.emit(Op::NewObject { dst: agg, kind: abi::OBJECT, proto: c });
+                self.constant(m, Const::text("One or more errors occurred."));
                 self.set_field(agg, "message", m);
                 self.set_field(agg, "inner", reason);
                 self.copy(a0, agg);
@@ -476,7 +474,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         match what {
             0 => self.int32(a0, 1),
             1 => self.int32(a0, 6),
-            _ => self.load(a0, Const::Nil),
+            _ => self.constant(a0, Const::Nil),
         }
         self.bind(end);
     }
@@ -502,30 +500,30 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (m, f) = (self.tmp(1), self.tmp(1));
                 source(self, m);
                 self.field_of(f, m, if fw.name == "SetResult" { RESOLVE } else { REJECT });
-                if n == 1 { self.load(a0 + 1, Const::Nil); }
+                if n == 1 { self.constant(a0 + 1, Const::Nil); }
                 self.call_value(f, &[a0 + 1], None);
             }
             "GetResult" => {
                 let m = self.tmp(1);
                 source(self, m);
                 self.field_of(a0, m, PROMISE);
-                self.intr(a0, I::TaskWait, a0, 1);
+                self.library(a0, I::TaskWait, [a0]);
             }
             "GetStatus" => {
                 let m = self.tmp(1);
                 source(self, m);
                 self.field_of(m, m, PROMISE);
-                self.intr(a0, I::PromiseState, m, 1);
+                self.library(a0, I::PromiseState, [m]);
             }
             "OnCompleted" => {
                 let key = self.g.synth("$vts.continue", 2, |tx| {
                     let (f, s, k) = (tx.tmp(1), tx.tmp(1), tx.tmp(1));
                     tx.int32(k, 0);
-                    tx.svc(Service::GetIndex, f, 0, k, 0);
+                    tx.emit(Op::GetIndex { dst: f, on: 0, key: k });
                     tx.int32(k, 1);
-                    tx.svc(Service::GetIndex, s, 0, k, 0);
+                    tx.emit(Op::GetIndex { dst: s, on: 0, key: k });
                     tx.call_value(f, &[s], None);
-                    tx.out.push(Step::Return { src: None });
+                    tx.emit(Op::Return { values: Args::none() });
                     Ok(())
                 })?;
                 let (m, pair, list, b, cont, r) = (self.tmp(1), self.tmp(2), self.tmp(1), self.tmp(2), self.tmp(1), self.tmp(1));
@@ -533,10 +531,10 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.field_of(m, m, PROMISE);
                 self.copy(pair, a0 + 1);
                 self.copy(pair + 1, a0 + 2);
-                self.svc(Service::New, list, pair, 2, abi::LIST);
-                self.out.push(Step::Service { service: Service::Closure, a: b as u32, b: 0, c: 0, imm: Imm::Function(key) });
+                self.emit(Op::New { dst: list, kind: abi::LIST, items: vec![pair, pair + 1] });
+                self.emit(Op::Closure { dst: b, function: key, captures: vec![] });
                 self.copy(b + 1, list);
-                self.intr(cont, I::Bind, b, 2);
+                self.library(cont, I::Bind, [b, b + 1]);
                 self.after(r, m, cont);
             }
             _ => return Ok(false),

@@ -1,6 +1,6 @@
-//! Python on the dynamic tier: every code object of a program translates to the shared register
-//! bytecode (`shared::translate::translate_dynamic`), and this adapter says what Python's
-//! extension opcodes, constants and library names mean to the shared lowering.
+//! Python on the dynamic tier: every code object of a program translates to the shared bytecode
+//! (`shared::translate::translate_dynamic`), and `PySource` gives the Lumen IR operations of
+//! Python's extension opcodes, and says what its constants and library names mean.
 //!
 //! A Python prelude (`prelude.py` and one file per importable module) is compiled ahead of the
 //! program. It defines what is easier written in Python than as an intrinsic: `print`, `sorted`,
@@ -15,10 +15,11 @@ use crate::object::{Kind, Value};
 use crate::platform::{parent_dir, FoundModule};
 use crate::shared::translate::{translate_dynamic, Site};
 use crate::vm::Interp;
-use lumen_vm::aot_abi::dynamic::{self as abi, DisplayStyle, Hook, Intrinsic, NumberFormat, Rules};
+use lumen_vm::aot_abi::dynamic::{DisplayStyle, NumberFormat, Rules};
 use lumen_vm::aot_abi::{CODE_POINTS, FROM_END};
-use lumen_vm::bytecode::jit::llvm::dynamic::{Adapter, Const, FunctionFacts, Global, Program, Step};
 use lumen_vm::bytecode::jit::llvm::Compiler;
+use lumen_vm::ir::import::{self, Facts, Unit};
+use lumen_vm::ir::{Const, Traits};
 use lumen_vm::bytecode::{Insn, Proto};
 
 mod extension;
@@ -335,7 +336,7 @@ impl Library {
     }
 }
 
-pub(super) struct PyAdapter {
+pub(super) struct PySource {
     protos: Vec<Rc<Proto<Interp>>>,
     index: BTreeMap<*const Code, u64>,
     sites: Vec<Site>,
@@ -350,7 +351,7 @@ pub(super) struct PyAdapter {
 }
 
 
-impl PyAdapter {
+impl PySource {
     fn key_of(&self, code: &Rc<Code>) -> Result<u64, String> {
         self.index.get(&Rc::as_ptr(code)).copied().ok_or_else(|| format!("{} was not collected", code.qualname))
     }
@@ -364,7 +365,7 @@ impl PyAdapter {
     }
 }
 
-impl Adapter<Interp> for PyAdapter {
+impl import::Source<Interp> for PySource {
     fn rules(&self) -> Rules {
         [
             Rules::FALSY_ZERO,
@@ -407,95 +408,68 @@ impl Adapter<Interp> for PyAdapter {
         constant(value)
     }
 
-    fn facts(&self, p: &Proto<Interp>) -> FunctionFacts {
+    fn facts(&self, p: &Proto<Interp>) -> Facts {
         let Some(code) = p.data.code.upgrade() else {
-            return FunctionFacts { required: usize::from(p.nparams), ..Default::default() };
+            return Facts { required: usize::from(p.nparams), ..Facts::default() };
         };
         let positional = code.argcount as usize + usize::from(code.has(CO_CLASS_BODY));
-        let mut flags = 0;
-        if code.has(CO_VARARGS) {
-            flags |= abi::VARARG;
-        }
-        if code.has(CO_GENERATOR) || code.has(CO_ASYNC_GENERATOR) {
-            flags |= abi::GENERATOR_BODY;
-        }
-        if code.has(CO_COROUTINE) || code.has(CO_ASYNC_GENERATOR) {
-            flags |= abi::ASYNC_BODY;
-        }
-        if code.kwonly != 0 || code.has(CO_VARKEYWORDS) {
-            flags |= abi::COLLECT_NAMED;
-        }
         let site = self.site_of(&code);
-        if site.defaults {
-            flags |= abi::DEFAULTS_UPVALUE;
-        }
-        if site.kwdefaults {
-            flags |= abi::NAMED_DEFAULTS_UPVALUE;
-        }
-        let slots = p.consts.iter().map(extension::tuple_slots).max().unwrap_or(0);
-        FunctionFacts {
-            flags,
-            parameters: Some(positional),
-            required: if self.site_of(&code).defaults { 0 } else { positional },
+        Facts {
+            traits: Traits {
+                variadic: code.has(CO_VARARGS),
+                generator: code.has(CO_GENERATOR) || code.has(CO_ASYNC_GENERATOR),
+                asynchronous: code.has(CO_COROUTINE) || code.has(CO_ASYNC_GENERATOR),
+                collects_named: code.kwonly != 0 || code.has(CO_VARKEYWORDS),
+                defaults_captured: site.defaults,
+                named_defaults_captured: site.kwdefaults,
+                ..Traits::default()
+            },
+            params: Some(positional),
+            required: if site.defaults { 0 } else { positional },
             names: code.varnames.iter().take(code.argcount as usize).map(|n| n.to_string()).collect(),
-            temporaries: 24 + 3 * slots,
+            kept: 0,
         }
     }
 
     fn in_place(&self, p: &Proto<Interp>, pc: usize) -> bool { p.data.is_inplace(pc) }
 
-    fn extension(&self, p: &Proto<Interp>, pc: usize, i: &Insn) -> Result<Vec<Step>, String> {
-        match self.extension_steps(p, pc, i) {
-            Err(why) if self.in_library(p) => Ok(extension::raise_unsupported(&why, usize::from(p.max_stack), pc)),
-            steps => steps,
-        }
-    }
-
-    fn core(&self, p: &Proto<Interp>, pc: usize, i: &Insn) -> Result<Option<Vec<Step>>, String> {
-        match self.core_steps(p, pc, i) {
-            Err(why) if self.in_library(p) => Ok(Some(extension::raise_unsupported(&why, usize::from(p.max_stack), pc))),
-            steps => steps,
-        }
+    fn instruction(&self, p: &Proto<Interp>, pc: usize, i: &Insn, out: &mut Unit<'_, Interp>) -> Result<bool, String> {
+        let ops = if i.is_ext() {
+            self.extension_ops(p, pc, i, out)
+        } else {
+            match self.core_ops(p, pc, i) {
+                Ok(Some(ops)) => Ok(ops),
+                Ok(None) => return Ok(false),
+                Err(why) => Err(why),
+            }
+        };
+        let ops = match ops {
+            Err(why) if self.in_library(p) => extension::raise_unsupported(&why, usize::from(p.max_stack), pc),
+            ops => ops?,
+        };
+        out.extend(ops);
+        Ok(true)
     }
 
     fn function(&self, key: u64) -> Result<Rc<Proto<Interp>>, String> {
         self.protos.get(key as usize).cloned().ok_or_else(|| format!("unresolved function {key:#x}"))
     }
 
-    fn globals(&self) -> Vec<(String, Global)> {
-        library::globals()
-    }
-
-    fn methods(&self) -> Vec<(u8, &'static str, Intrinsic)> {
-        library::methods()
-    }
-
-    fn properties(&self) -> Vec<(u8, &'static str, Intrinsic)> {
-        library::properties()
-    }
-
-    fn hooks(&self) -> Vec<(Hook, &'static str)> {
-        library::hooks()
-    }
-
-    fn kind_names(&self) -> Vec<(u8, &'static str)> {
-        library::kind_names()
-    }
-
-    fn errors(&self) -> Vec<(u32, &'static str)> {
-        library::errors()
-    }
-
-    fn messages(&self) -> Vec<(u32, &'static str)> {
-        library::messages()
+    fn library(&self) -> lumen_vm::ir::Library {
+        lumen_vm::ir::Library {
+            globals: library::globals(),
+            methods: library::methods().into_iter().map(|(k, n, f)| (k, n.to_string(), f)).collect(),
+            properties: library::properties().into_iter().map(|(k, n, f)| (k, n.to_string(), f)).collect(),
+            hooks: library::hooks().into_iter().map(|(h, n)| (h, n.to_string())).collect(),
+            kinds: library::kind_names().into_iter().map(|(k, n)| (k, n.to_string())).collect(),
+            errors: library::errors().into_iter().map(|(c, n)| (c, n.to_string())).collect(),
+            messages: library::messages().into_iter().map(|(c, n)| (c, n.to_string())).collect(),
+            reflects: self.reflecting,
+        }
     }
 
     fn suspends(&self) -> bool {
         self.suspending
-    }
-
-    fn reflects(&self) -> bool {
-        self.reflecting
     }
 }
 
@@ -600,7 +574,7 @@ pub(super) fn compile(compiler: &mut Compiler, source: &str, path: &str) -> Resu
         protos.push(built);
     }
     let roots = vec![protos[prelude_key as usize].clone(), protos[user_key as usize].clone()];
-    let adapter = PyAdapter {
+    let py = PySource {
         protos,
         index: std::mem::take(&mut table.index),
         sites: table.codes.iter().map(|c| c.1).collect(),
@@ -613,7 +587,7 @@ pub(super) fn compile(compiler: &mut Compiler, source: &str, path: &str) -> Resu
         qualnames: needs.names.contains(".__qualname__") || reflecting,
         formats: table.codes.iter().any(|(c, _)| c.qualname.to_string().ends_with("__format__")),
     };
-    compiler.add_dynamic(Program { lang: &it, adapter: &adapter, roots, entries: vec![] })
+    compiler.add_program(import::module(&py, &roots, &[])?)
 }
 
 #[cfg(test)]
@@ -622,26 +596,19 @@ mod tests {
 
     #[test]
     fn constants_keep_their_kind() {
-        assert_eq!(constant(&Value::None), Some(Const::Nil));
-        assert_eq!(constant(&Value::Int(7)), Some(Const::Int(7)));
-        assert_eq!(constant(&Value::Bool(true)), Some(Const::Bool(true)));
-        assert_eq!(constant(&Value::str("é")), Some(Const::Text("é".as_bytes().to_vec())));
-        assert_eq!(constant(&Value::Ellipsis), None);
-        assert_eq!(constant(&Value::tuple(vec![Value::Int(1)])), Some(Const::Tuple(vec![Const::Int(1)])));
-        assert_eq!(constant(&Value::tuple(vec![Value::Ellipsis])), None);
-    }
-
-    #[test]
-    fn tuple_slots_count_nested_items() {
-        let inner = Value::tuple(vec![Value::Int(1), Value::Int(2)]);
-        let outer = Value::tuple(vec![inner, Value::None]);
-        assert_eq!(extension::tuple_slots(&outer), 5);
-        assert_eq!(extension::tuple_slots(&Value::Int(1)), 0);
+        assert!(constant(&Value::None) == Some(Const::Nil));
+        assert!(constant(&Value::Int(7)) == Some(Const::Int(7)));
+        assert!(constant(&Value::Bool(true)) == Some(Const::Bool(true)));
+        assert!(constant(&Value::str("é")) == Some(Const::Text("é".as_bytes().to_vec())));
+        assert!(constant(&Value::Ellipsis).is_none());
+        assert!(constant(&Value::tuple(vec![Value::Int(1)])) == Some(Const::Tuple(vec![Const::Int(1)])));
+        assert!(constant(&Value::tuple(vec![Value::Ellipsis])).is_none());
     }
 
     #[test]
     fn rules_use_python_policies() {
-        let adapter = PyAdapter {
+        use lumen_vm::ir::import::Source as _;
+        let py = PySource {
             protos: vec![],
             index: BTreeMap::new(),
             sites: vec![],
@@ -654,7 +621,7 @@ mod tests {
             qualnames: false,
             formats: false,
         };
-        let rules = adapter.rules();
+        let rules = py.rules();
         assert_eq!(rules.index(), FROM_END);
         assert_eq!(rules.units(), CODE_POINTS);
         assert_eq!(rules.format(), NumberFormat::Repr);

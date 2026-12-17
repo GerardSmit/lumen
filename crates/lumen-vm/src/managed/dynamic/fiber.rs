@@ -25,7 +25,7 @@
 //! other than finally-like ones must leave it pending. The fiber then finishes
 //! with the value given to the close.
 //!
-//! Promise jobs run in ECMAScript order: every reaction is its own job, a
+//! Promise jobs run in a fixed order: every reaction is its own job, a
 //! promise resolved with a native promise adopts it one job later, and an
 //! awaiting fiber always resumes from a job.
 use super::*;
@@ -1272,7 +1272,7 @@ impl Context {
         }
     }
 
-    fn lua_result(&self, ok: bool, mut values: Vec<Value>) -> Res<Value> {
+    fn with_status(&self, ok: bool, mut values: Vec<Value>) -> Res<Value> {
         let mut out = Vec::new();
         reserve(self, &mut out, values.len() + 1)?;
         out.push(Value::bool(ok));
@@ -1332,13 +1332,13 @@ impl Context {
             Intrinsic::CoroutineResume => {
                 let co = self.fiber_arg(&args, 0)?;
                 match self.resume_fiber(&co, NEXT, self.rest(&args, 1)?) {
-                    Ok(Resumption::Yielded(v) | Resumption::Finished(v)) => self.lua_result(true, v),
-                    Ok(Resumption::Waiting(x)) => self.lua_result(true, self.single(x)?),
+                    Ok(Resumption::Yielded(v) | Resumption::Finished(v)) => self.with_status(true, v),
+                    Ok(Resumption::Waiting(x)) => self.with_status(true, self.single(x)?),
                     Err(EXCEPTION) => {
                         let error = self.caught()?;
                         let kept = error.clone();
                         drop(with_fiber(&co, |f| f.settled.replace(Settled::Rejected(kept))));
-                        self.lua_result(false, self.single(error)?)
+                        self.with_status(false, self.single(error)?)
                     }
                     Err(status) => Err(status),
                 }
@@ -1364,12 +1364,12 @@ impl Context {
                     Some(Settled::Rejected(r)) if f.co.done() => Some(r.clone()),
                     _ => None,
                 }).flatten();
-                if let Some(error) = failed { return self.lua_result(false, self.single(error)?); }
+                if let Some(error) = failed { return self.with_status(false, self.single(error)?); }
                 match self.resume_fiber(&co, CLOSE, Vec::new()) {
                     Ok(_) => Ok(Value::bool(true)),
                     Err(EXCEPTION) => {
                         let error = self.caught()?;
-                        self.lua_result(false, self.single(error)?)
+                        self.with_status(false, self.single(error)?)
                     }
                     Err(status) => Err(status),
                 }

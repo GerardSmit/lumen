@@ -1,15 +1,11 @@
 //! Numeric format strings, `Parse` and `TryParse` with number styles, rounding, bit patterns and bit
 //! counts: the CLR's public numeric members over the runtime's number text and bit intrinsics.
 use super::calls::Fw;
-use super::tx::{text, Rep, Tx};
+use super::tx::{Rep, Tx};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, Service};
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::aot_abi::dynamic::Intrinsic as I;
+use lumen_vm::ir::{Arith, Compare, Const, Narrow, Op};
 
-const EQ: u32 = 0;
-const NE: u32 = 1;
-const LT: u32 = 2;
-const GT: u32 = 4;
 const UNSIGNED: i64 = 1 << 8;
 const FLOAT: i64 = 1 << 9;
 const TRY: i64 = 1 << 10;
@@ -125,8 +121,8 @@ impl<'g, 'r> Tx<'g, 'r> {
         let p = self.tmp(3);
         self.copy(p, value);
         self.copy(p + 1, spec);
-        self.load(p + 2, Const::Int(kind));
-        self.intr(dst, I::NumberFormatPicture, p, 3);
+        self.constant(p + 2, Const::Int(kind));
+        self.library(dst, I::NumberFormatPicture, [p, p + 1, p + 2]);
     }
 
     /// Pads `R(piece)` to the width of a hole's alignment.
@@ -135,7 +131,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         let p = self.tmp(2);
         self.copy(p, piece);
         self.int32(p + 1, width.unsigned_abs().min(i32::MAX as u64) as i32);
-        self.intr(piece, if width > 0 { I::TextPadStart } else { I::TextPadEnd }, p, 2);
+        self.library(piece, if width > 0 { I::TextPadStart } else { I::TextPadEnd }, [p, p + 1]);
     }
 
     /// `string.Format` over a template that is a literal with alignments or format specifications in
@@ -147,15 +143,15 @@ impl<'g, 'r> Tx<'g, 'r> {
         let special = segs.iter().any(|s| matches!(s, Seg::Hole { align, spec, .. } if align.is_some() || spec.is_some()));
         if !special { return Ok(false); }
         let (out, piece, value) = (self.tmp(1), self.tmp(1), self.tmp(1));
-        self.load(out, text(""));
+        self.constant(out, Const::text(""));
         for seg in segs {
             match seg {
-                Seg::Text(t) => self.load(piece, text(&t)),
+                Seg::Text(t) => self.constant(piece, Const::text(&t)),
                 Seg::Hole { index, align, spec } => {
                     if array {
                         let k = self.tmp(1);
                         self.int32(k, index as i32);
-                        self.svc(Service::GetIndex, value, a0 + 1, k, 0);
+                        self.emit(Op::GetIndex { dst: value, on: a0 + 1, key: k });
                     } else {
                         if index + 1 >= n { return Err(format!("format hole {index} without an argument")); }
                         self.copy(value, a0 + 1 + index);
@@ -165,17 +161,17 @@ impl<'g, 'r> Tx<'g, 'r> {
                     match spec {
                         Some(s) => {
                             let k = self.tmp(1);
-                            self.load(k, text(&s));
+                            self.constant(k, Const::text(&s));
                             self.format_number(piece, value, k, 0);
                         }
                         None => {
                             self.copy(piece, value);
-                            self.intr(piece, I::ToText, piece, 1);
+                            self.library(piece, I::ToText, [piece]);
                         }
                     }
                     self.jump(end);
                     self.bind(empty);
-                    self.load(piece, text(""));
+                    self.constant(piece, Const::text(""));
                     self.bind(end);
                     if let Some(w) = align { self.align_piece(piece, w); }
                 }
@@ -200,10 +196,10 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(p, text_reg);
         match styles {
             Some(s) => self.copy(p + 1, s),
-            None => self.load(p + 1, Const::Int(if kind & FLOAT != 0 { FLOAT_STYLES } else { INTEGER_STYLES })),
+            None => self.constant(p + 1, Const::Int(if kind & FLOAT != 0 { FLOAT_STYLES } else { INTEGER_STYLES })),
         }
-        self.load(p + 2, Const::Int(kind));
-        self.intr(dst, I::NumberParse, p, 3);
+        self.constant(p + 2, Const::Int(kind));
+        self.library(dst, I::NumberParse, [p, p + 1, p + 2]);
     }
 
     pub(super) fn numbers_framework(&mut self, fw: &Fw, a0: usize, n: usize) -> Result<bool, String> {
@@ -217,13 +213,13 @@ impl<'g, 'r> Tx<'g, 'r> {
                 }
                 ("ToString", []) if fw.has_this => {
                     let nil = self.tmp(1);
-                    self.load(nil, Const::Nil);
+                    self.constant(nil, Const::Nil);
                     self.format_number(a0, a0, nil, kind);
                     return Ok(true);
                 }
                 ("ToString", ["System.IFormatProvider"]) => {
                     let nil = self.tmp(1);
-                    self.load(nil, Const::Nil);
+                    self.constant(nil, Const::Nil);
                     self.format_number(a0, a0, nil, kind);
                     return Ok(true);
                 }
@@ -254,7 +250,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                     self.int32(a0, 1);
                     self.jump(end);
                     self.bind(bad);
-                    self.load(r, Self::default_const(rep));
+                    self.constant(r, Self::default_const(rep));
                     self.store_through(a0 + n - 1, r);
                     self.int32(a0, 0);
                     self.bind(end);
@@ -268,39 +264,39 @@ impl<'g, 'r> Tx<'g, 'r> {
         }
         match (owner, name, ps.as_slice()) {
             ("System.Math" | "System.MathF", "FusedMultiplyAdd", [_, _, _]) => {
-                self.intr(a0, I::Fma, a0, 3);
+                self.library(a0, I::Fma, [a0, a0 + 1, a0 + 2]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
             }
             ("System.Math" | "System.MathF", "Round", [_, d]) if *d == "i4" => {
-                self.load(a0 + 2, Const::Int32(0));
-                self.intr(a0, I::RoundDigits, a0, 3);
+                self.constant(a0 + 2, Const::Int32(0));
+                self.library(a0, I::RoundDigits, [a0, a0 + 1, a0 + 2]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
             }
             ("System.Math" | "System.MathF", "Round", [_, d, m]) if *d == "i4" && m.ends_with("MidpointRounding") => {
-                self.intr(a0, I::RoundDigits, a0, 3);
+                self.library(a0, I::RoundDigits, [a0, a0 + 1, a0 + 2]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
             }
             ("System.Math" | "System.MathF", "Round", [_, m]) if m.ends_with("MidpointRounding") => {
                 self.copy(a0 + 2, a0 + 1);
                 self.int32(a0 + 1, 0);
-                self.intr(a0, I::RoundDigits, a0, 3);
+                self.library(a0, I::RoundDigits, [a0, a0 + 1, a0 + 2]);
                 if let Some(r) = fw.ret { self.normalize(a0, r); }
             }
             ("System.BitConverter", "DoubleToInt64Bits" | "DoubleToUInt64Bits", [_]) => {
                 self.int32(a0 + 1, 64);
-                self.intr(a0, I::FloatBits, a0, 2);
+                self.library(a0, I::FloatBits, [a0, a0 + 1]);
             }
             ("System.BitConverter", "SingleToInt32Bits" | "SingleToUInt32Bits", [_]) => {
                 self.int32(a0 + 1, 32);
-                self.intr(a0, I::FloatBits, a0, 2);
+                self.library(a0, I::FloatBits, [a0, a0 + 1]);
             }
             ("System.BitConverter", "Int64BitsToDouble" | "UInt64BitsToDouble", [_]) => {
                 self.int32(a0 + 1, 64);
-                self.intr(a0, I::FloatFromBits, a0, 2);
+                self.library(a0, I::FloatFromBits, [a0, a0 + 1]);
             }
             ("System.BitConverter", "Int32BitsToSingle" | "UInt32BitsToSingle", [_]) => {
                 self.int32(a0 + 1, 32);
-                self.intr(a0, I::FloatFromBits, a0, 2);
+                self.library(a0, I::FloatFromBits, [a0, a0 + 1]);
             }
             ("System.Numerics.BitOperations", _, [p, ..]) => {
                 let Some(width) = param_width(p) else { return Ok(false) };
@@ -317,18 +313,18 @@ impl<'g, 'r> Tx<'g, 'r> {
         let signed = fw.params.first().is_some_and(|p| p.starts_with('i')) || fw.owner == "System.Int32" || fw.owner == "System.Int64";
         let wide = width == 64;
         match name {
-            "PopCount" => self.intr(a0, I::BitPopCount, a0, 1),
-            "LeadingZeroCount" => self.intr(a0, I::BitCountLeadingZeros, a0, 1),
-            "TrailingZeroCount" => self.intr(a0, I::BitCountTrailingZeros, a0, 1),
+            "PopCount" => self.library(a0, I::BitPopCount, [a0]),
+            "LeadingZeroCount" => self.library(a0, I::BitCountLeadingZeros, [a0]),
+            "TrailingZeroCount" => self.library(a0, I::BitCountTrailingZeros, [a0]),
             "Log2" => {
                 let bits = self.tmp(1);
-                self.intr(a0, I::BitCountLeadingZeros, a0, 1);
+                self.library(a0, I::BitCountLeadingZeros, [a0]);
                 self.int32(bits, width as i32 - 1);
-                self.convert(a0, a0, abi::INT32, 0);
-                self.arith(a0, bits, a0, 1);
+                self.convert(a0, a0, abi::INT32, Narrow::Wrap);
+                self.binary(a0, Arith::Sub, bits, a0);
                 let (ok, c, zero) = (self.label(), self.tmp(1), self.tmp(1));
                 self.int32(zero, 0);
-                self.compare(c, a0, zero, LT);
+                self.compare(c, Compare::Lt, a0, zero);
                 self.branch(c, false, ok);
                 self.int32(a0, 0);
                 self.bind(ok);
@@ -336,14 +332,14 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             "IsPow2" => {
                 let (zero, t, c, no, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label());
-                if wide { self.load(zero, Const::Int(0)); } else { self.int32(zero, 0); }
-                self.compare(c, a0, zero, if signed { GT } else { NE });
+                if wide { self.constant(zero, Const::Int(0)); } else { self.int32(zero, 0); }
+                self.compare(c, if signed { Compare::Gt } else { Compare::Ne }, a0, zero);
                 self.branch(c, false, no);
                 let one = self.tmp(1);
-                if wide { self.load(one, Const::Int(1)); } else { self.int32(one, 1); }
-                self.arith(t, a0, one, 1);
-                self.arith(t, a0, t, abi::ARITH_AND);
-                self.compare(c, t, zero, EQ);
+                if wide { self.constant(one, Const::Int(1)); } else { self.int32(one, 1); }
+                self.binary(t, Arith::Sub, a0, one);
+                self.binary(t, Arith::And, a0, t);
+                self.compare(c, Compare::Eq, t, zero);
                 self.branch(c, false, no);
                 self.int32(a0, 1);
                 self.jump(end);
@@ -354,48 +350,48 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             "RoundUpToPowerOf2" => {
                 let (one, zero, t, c, big, small, end) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.label(), self.label(), self.label());
-                if wide { self.load(one, Const::Int(1)); self.load(zero, Const::Int(0)); } else { self.int32(one, 1); self.int32(zero, 0); }
-                self.compare(c, a0, one, GT);
+                if wide { self.constant(one, Const::Int(1)); self.constant(zero, Const::Int(0)); } else { self.int32(one, 1); self.int32(zero, 0); }
+                self.compare(c, Compare::Gt, a0, one);
                 self.branch(c, true, big);
                 self.copy(a0, one);
                 self.jump(end);
                 self.bind(big);
-                self.arith(t, a0, one, 1);
-                self.intr(t, I::BitCountLeadingZeros, t, 1);
-                self.convert(t, t, abi::INT32, 0);
+                self.binary(t, Arith::Sub, a0, one);
+                self.library(t, I::BitCountLeadingZeros, [t]);
+                self.convert(t, t, abi::INT32, Narrow::Wrap);
                 let bits = self.tmp(1);
                 self.int32(bits, width as i32);
-                self.arith(t, bits, t, 1);
-                self.compare(c, t, bits, EQ);
+                self.binary(t, Arith::Sub, bits, t);
+                self.compare(c, Compare::Eq, t, bits);
                 self.branch(c, false, small);
                 self.copy(a0, zero);
                 self.jump(end);
                 self.bind(small);
-                self.arith(a0, one, t, abi::ARITH_SHL);
+                self.binary(a0, Arith::Shl, one, t);
                 self.bind(end);
                 return Ok(true);
             }
             "RotateLeft" | "RotateRight" if !wide => {
-                self.intr(a0, if name == "RotateLeft" { I::BitRotateLeft } else { I::BitRotateRight }, a0, 2);
-                self.convert(a0, a0, abi::INT32, 0);
+                self.library(a0, if name == "RotateLeft" { I::BitRotateLeft } else { I::BitRotateRight }, [a0, a0 + 1]);
+                self.convert(a0, a0, abi::INT32, Narrow::Wrap);
                 return Ok(true);
             }
             "RotateLeft" | "RotateRight" => {
                 let (k, back, hi, lo, mask) = (self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1), self.tmp(1));
-                self.load(mask, Const::Int32(63));
-                self.arith(k, a0 + 1, mask, abi::ARITH_AND);
+                self.constant(mask, Const::Int32(63));
+                self.binary(k, Arith::And, a0 + 1, mask);
                 self.int32(back, 64);
-                self.arith(back, back, k, 1);
-                self.arith(back, back, mask, abi::ARITH_AND);
+                self.binary(back, Arith::Sub, back, k);
+                self.binary(back, Arith::And, back, mask);
                 let (left, right) = if name == "RotateLeft" { (k, back) } else { (back, k) };
-                self.arith(hi, a0, left, abi::ARITH_SHL);
-                self.arith(lo, a0, right, abi::ARITH_USHR);
-                self.arith(a0, hi, lo, abi::ARITH_OR);
+                self.binary(hi, Arith::Shl, a0, left);
+                self.binary(lo, Arith::UShr, a0, right);
+                self.binary(a0, Arith::Or, hi, lo);
                 return Ok(true);
             }
             _ => return Ok(false),
         }
-        self.convert(a0, a0, abi::INT32, 0);
+        self.convert(a0, a0, abi::INT32, Narrow::Wrap);
         Ok(true)
     }
 }

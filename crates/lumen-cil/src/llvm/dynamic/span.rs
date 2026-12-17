@@ -2,12 +2,8 @@
 use super::calls::Fw;
 use super::tx::{Rep, Tx};
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::aot_abi::dynamic::Service;
-use lumen_vm::bytecode::jit::llvm::dynamic::Const;
+use lumen_vm::ir::{Arith, Compare, Const, Narrow, Op};
 
-const EQ: u32 = 0;
-const LT: u32 = 2;
-const GT: u32 = 4;
 pub(super) const ARRAY: i32 = 0;
 pub(super) const START: i32 = 1;
 pub(super) const LENGTH: i32 = 2;
@@ -20,7 +16,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub(super) fn span_part(&mut self, dst: usize, span: usize, part: i32) {
         let k = self.tmp(1);
         self.int32(k, part);
-        self.svc(Service::GetIndex, dst, span, k, 0);
+        self.emit(Op::GetIndex { dst, on: span, key: k });
     }
 
     pub(super) fn span_make(&mut self, dst: usize, array: usize, start: usize, len: usize) {
@@ -28,7 +24,7 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.copy(p, array);
         self.copy(p + 1, start);
         self.copy(p + 2, len);
-        self.svc(Service::New, dst, p, 3, abi::LIST);
+        self.emit(Op::New { dst, kind: abi::LIST, items: vec![p, p + 1, p + 2] });
     }
 
     /// Fails with an out of range error unless `0 <= start <= length - len`.
@@ -36,12 +32,12 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (zero, c, end, ok) = (self.tmp(1), self.tmp(1), self.tmp(1), self.label());
         self.int32(zero, 0);
         let bad = self.label();
-        self.compare(c, start, zero, LT);
+        self.compare(c, Compare::Lt, start, zero);
         self.branch(c, true, bad);
-        self.compare(c, len, zero, LT);
+        self.compare(c, Compare::Lt, len, zero);
         self.branch(c, true, bad);
-        self.arith(end, start, len, 0);
-        self.compare(c, end, total, GT);
+        self.binary(end, Arith::Add, start, len);
+        self.compare(c, Compare::Gt, end, total);
         self.branch(c, false, ok);
         self.bind(bad);
         self.fail(lumen_vm::aot_abi::BOUNDS);
@@ -53,10 +49,10 @@ impl<'g, 'r> Tx<'g, 'r> {
         let (i, c, top, end) = (self.tmp(1), self.tmp(1), self.label(), self.label());
         self.int32(i, 0);
         self.bind(top);
-        self.compare(c, i, len, LT);
+        self.compare(c, Compare::Lt, i, len);
         self.branch(c, false, end);
         body(self, i);
-        self.arith_k(i, i, Const::Int32(1), 0);
+        self.binary(i, Arith::Add, i, Const::Int32(1));
         self.jump(top);
         self.bind(end);
     }
@@ -75,19 +71,19 @@ impl<'g, 'r> Tx<'g, 'r> {
         self.span_part(arr, span, ARRAY);
         self.span_part(start, span, START);
         self.span_part(len, span, LENGTH);
-        self.svck(Service::NewFilled, dst, len, 0, Const::Nil);
+        self.emit(Op::NewFilled { dst, count: len, fill: Const::Nil });
         self.span_loop(len, |tx, i| {
             let (k, v) = (tx.tmp(1), tx.tmp(1));
-            tx.arith(k, start, i, 0);
-            tx.svc(Service::GetIndex, v, arr, k, 0);
-            tx.svc(Service::SetIndex, v, dst, i, 0);
+            tx.binary(k, Arith::Add, start, i);
+            tx.emit(Op::GetIndex { dst: v, on: arr, key: k });
+            tx.emit(Op::SetIndex { on: dst, key: i, src: v });
         });
     }
 
     /// `R(dst)` = a span of no elements.
     pub(super) fn empty_span(&mut self, dst: usize) {
         let (arr, zero) = (self.tmp(1), self.tmp(1));
-        self.svc(Service::New, arr, arr, 0, abi::LIST);
+        self.emit(Op::New { dst: arr, kind: abi::LIST, items: vec![] });
         self.int32(zero, 0);
         self.span_make(dst, arr, zero, zero);
     }
@@ -95,7 +91,7 @@ impl<'g, 'r> Tx<'g, 'r> {
     pub(super) fn whole_span(&mut self, dst: usize, array: usize) {
         let (zero, len) = (self.tmp(1), self.tmp(1));
         self.int32(zero, 0);
-        self.svc(Service::Len, len, array, 0, 0);
+        self.emit(Op::Length { dst: len, src: array });
         self.span_make(dst, array, zero, len);
     }
 
@@ -116,7 +112,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                         let (len, total) = (self.tmp(1), self.tmp(1));
                         self.span_part(total, s, LENGTH);
                         if n == 2 {
-                            self.arith(len, total, a0 + 1, 1);
+                            self.binary(len, Arith::Sub, total, a0 + 1);
                         } else {
                             self.copy(len, a0 + 2);
                         }
@@ -149,7 +145,7 @@ impl<'g, 'r> Tx<'g, 'r> {
             }
             (".ctor", [_, _, _]) => {
                 let (total, s) = (self.tmp(1), self.tmp(1));
-                self.svc(Service::Len, total, a0 + 1, 0, 0);
+                self.emit(Op::Length { dst: total, src: a0 + 1 });
                 self.span_check(a0 + 2, a0 + 3, total);
                 self.span_make(s, a0 + 1, a0 + 2, a0 + 3);
                 self.store_through(a0, s);
@@ -168,8 +164,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let (len, zero) = (self.tmp(1), self.tmp(1));
                 self.span_part(len, a0, LENGTH);
                 self.int32(zero, 0);
-                self.compare(a0, len, zero, EQ);
-                self.convert(a0, a0, abi::INT32, 0);
+                self.compare(a0, Compare::Eq, len, zero);
+                self.convert(a0, a0, abi::INT32, Narrow::Wrap);
             }
             ("get_Item", [_]) => {
                 let rep = self.span_element_rep(fw)?;
@@ -181,9 +177,9 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.int32(one, 1);
                 self.span_check(a0 + 1, one, len);
                 let k = self.tmp(1);
-                self.arith(k, start, a0 + 1, 0);
+                self.binary(k, Arith::Add, start, a0 + 1);
                 if rep.is_struct() || rep == Rep::Lib {
-                    self.svc(Service::GetIndex, a0, arr, k, 0);
+                    self.emit(Op::GetIndex { dst: a0, on: arr, key: k });
                 } else {
                     self.pair(a0, arr, k);
                 }
@@ -194,12 +190,12 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.span_part(start, a0, START);
                 self.span_part(total, a0, LENGTH);
                 if n == 2 {
-                    self.arith(len, total, a0 + 1, 1);
+                    self.binary(len, Arith::Sub, total, a0 + 1);
                 } else {
                     self.copy(len, a0 + 2);
                 }
                 self.span_check(a0 + 1, len, total);
-                self.arith(ns, start, a0 + 1, 0);
+                self.binary(ns, Arith::Add, start, a0 + 1);
                 self.copy(nl, len);
                 self.span_make(a0, arr, ns, nl);
             }
@@ -218,16 +214,16 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.span_part(dl, a0 + 1, LENGTH);
                 let c = self.tmp(1);
                 let ok = self.label();
-                self.compare(c, sl, dl, GT);
+                self.compare(c, Compare::Gt, sl, dl);
                 self.branch(c, false, ok);
                 self.fail(lumen_vm::aot_abi::BOUNDS);
                 self.bind(ok);
                 self.span_loop(sl, |tx, i| {
                     let (k, v) = (tx.tmp(1), tx.tmp(1));
-                    tx.arith(k, ss, i, 0);
-                    tx.svc(Service::GetIndex, v, sa, k, 0);
-                    tx.arith(k, ds, i, 0);
-                    tx.svc(Service::SetIndex, v, da, k, 0);
+                    tx.binary(k, Arith::Add, ss, i);
+                    tx.emit(Op::GetIndex { dst: v, on: sa, key: k });
+                    tx.binary(k, Arith::Add, ds, i);
+                    tx.emit(Op::SetIndex { on: da, key: k, src: v });
                 });
             }
             ("Fill", [_]) => {
@@ -237,8 +233,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.span_part(len, a0, LENGTH);
                 self.span_loop(len, |tx, i| {
                     let k = tx.tmp(1);
-                    tx.arith(k, start, i, 0);
-                    tx.svc(Service::SetIndex, a0 + 1, arr, k, 0);
+                    tx.binary(k, Arith::Add, start, i);
+                    tx.emit(Op::SetIndex { on: arr, key: k, src: a0 + 1 });
                 });
             }
             ("Clear", []) => {
@@ -251,8 +247,8 @@ impl<'g, 'r> Tx<'g, 'r> {
                 self.default(z, rep)?;
                 self.span_loop(len, |tx, i| {
                     let k = tx.tmp(1);
-                    tx.arith(k, start, i, 0);
-                    tx.svc(Service::SetIndex, z, arr, k, 0);
+                    tx.binary(k, Arith::Add, start, i);
+                    tx.emit(Op::SetIndex { on: arr, key: k, src: z });
                 });
             }
             _ => return Ok(false),
@@ -278,7 +274,7 @@ impl<'g, 'r> Tx<'g, 'r> {
                 let k = self.tmp(1);
                 if n == 1 { self.int32(k, 0); } else { self.copy(k, a0 + 1); }
                 let by_value = rep.is_struct() || rep == Rep::Lib || fw.name == "InlineArrayElement";
-                if by_value { self.svc(Service::GetIndex, a0, list, k, 0); } else { self.pair(a0, list, k); }
+                if by_value { self.emit(Op::GetIndex { dst: a0, on: list, key: k }); } else { self.pair(a0, list, k); }
             }
             ("InlineArrayAsSpan" | "InlineArrayAsReadOnlySpan", 2) => {
                 let zero = self.tmp(1);

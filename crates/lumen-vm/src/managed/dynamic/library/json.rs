@@ -59,7 +59,7 @@ struct Build<'c> {
     ctx: &'c Context,
     depth: u32,
     units: u32,
-    ecma: bool,
+    distinct_null: bool,
     double: bool,
     checked: bool,
 }
@@ -90,7 +90,7 @@ impl<'a> Sink<'a> for Build<'_> {
     }
     fn leave(&mut self) { self.depth -= 1; }
 
-    fn null(&mut self) -> Res<Value> { Ok(if self.ecma { Value::NULL } else { Value::NIL }) }
+    fn null(&mut self) -> Res<Value> { Ok(if self.distinct_null { Value::NULL } else { Value::NIL }) }
     fn bool(&mut self, b: bool) -> Res<Value> { Ok(Value::bool(b)) }
     fn number(&mut self, n: Number<'a>) -> Res<Value> {
         if self.double { return Ok(Value::num(n.to_f64())); }
@@ -135,7 +135,7 @@ fn parse(ctx: &Context, args: &[Value]) -> Res<Value> {
     };
     let mut sink = Build {
         ctx, depth: 0, units,
-        ecma: rules.has(Rules::ECMA_COERCION),
+        distinct_null: rules.has(Rules::DISTINCT_NULL),
         double: rules.has(Rules::DOUBLE_NUMBERS),
         checked: rules.has(Rules::CHECKED_INTEGERS),
     };
@@ -192,7 +192,7 @@ struct Writer<'c> {
     item: Rc<str>,
     colon: Rc<str>,
     quote: Quote,
-    undefined_nil: bool,
+    skips_nil: bool,
     replacer: Option<Value>,
     keep: Option<Vec<Value>>,
     method: Option<Value>,
@@ -268,7 +268,7 @@ impl Writer<'_> {
 
     fn emit(&mut self, value: Value, level: usize) -> Res<bool> {
         match value.tag() {
-            abi::NIL | abi::HOLE if self.undefined_nil => return Ok(false),
+            abi::NIL | abi::HOLE if self.skips_nil => return Ok(false),
             abi::NIL | abi::HOLE | abi::NULL => self.put("null")?,
             abi::BOOL => self.put(if value.as_bool() == Some(true) { "true" } else { "false" })?,
             abi::INT | abi::INT32 => self.put(&number::format_integer(value.word().bits as i64))?,
@@ -454,7 +454,7 @@ fn stringify(ctx: &Context, args: &[Value]) -> Res<Value> {
             lone_surrogates: units == UTF16,
             spelling: spelling(units),
         },
-        undefined_nil: rules.has(Rules::ECMA_COERCION),
+        skips_nil: rules.has(Rules::DISTINCT_NULL),
         replacer, keep,
         method: opt(args, 5).filter(|m| m.is_text()).cloned(),
         fallback: opt(args, 6).filter(|f| ctx.is_callable(f)).cloned(),

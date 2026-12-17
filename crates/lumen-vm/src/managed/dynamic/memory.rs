@@ -73,7 +73,7 @@ impl Context {
         }
     }
 
-    /// The value of an element of the CIL stack representation: small integers are 32 bit, floats
+    /// The value of an element as an evaluation stack holds it: small integers are 32 bit, floats
     /// keep their width.
     fn memory_value(&self, kind: ElemKind, bytes: &[u8]) -> Value {
         if kind == ElemKind::F32 { return Value::plain(Word::float32(load_f64(kind, bytes, ORDER) as f32)); }
