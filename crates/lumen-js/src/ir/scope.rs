@@ -59,6 +59,12 @@ pub(super) struct Facts {
     pub big: bool,
     /// Source position and reason of everything that cannot be compiled.
     pub errors: Vec<(u32, String)>,
+    /// Variables the program assigns after their declaration, and those of them a closure assigns.
+    assigned: HashSet<(Id, String)>,
+    assigned_inside: HashSet<(Id, String)>,
+    /// Functions, by their scope, whose `arguments` something writes or hands on, so that it can
+    /// change other than through their parameters.
+    exposed: HashSet<Id>,
 }
 
 #[derive(Clone)]
@@ -74,6 +80,31 @@ impl Facts {
     pub fn shared(&self, scope: Id, name: &str) -> bool { self.shared.contains(&(scope, name.to_string())) }
     /// Something can read the variable before its declaration ran.
     pub fn early(&self, scope: Id, name: &str) -> bool { self.early.contains(&(scope, name.to_string())) }
+    /// Something assigns the variable after its declaration ran, `inside` a closure.
+    pub fn assigned(&self, scope: Id, name: &str, inside: bool) -> bool {
+        let key = (scope, name.to_string());
+        if inside { self.assigned_inside.contains(&key) } else { self.assigned.contains(&key) }
+    }
+    /// The `arguments` of the function is written or handed on.
+    pub fn exposed(&self, scope: Id) -> bool { self.exposed.contains(&scope) }
+}
+
+/// Whether the expression is `arguments`.
+fn is_arguments(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(e) => is_arguments(e),
+        Expr::Ident(n) => n == ARGUMENTS,
+        _ => false,
+    }
+}
+
+/// Whether the expression is a property of `arguments`.
+fn in_arguments(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(e) => in_arguments(e),
+        Expr::Member { obj, .. } | Expr::Index { obj, .. } => is_arguments(obj),
+        _ => false,
+    }
 }
 
 /// The names a statement list declares for its block, functions aside.
@@ -271,6 +302,34 @@ impl Scan {
         }
     }
 
+    /// The scope that declares `name` and the function it belongs to.
+    fn declaring(&self, name: &str) -> Option<(Id, usize)> {
+        self.scopes.iter().rev().find(|s| s.names.contains_key(name)).map(|s| (s.id, s.function))
+    }
+
+    /// The program assigns `name`.
+    fn wrote(&mut self, name: &str) {
+        let Some((at, function)) = self.declaring(name) else { return };
+        let key = (at, name.to_string());
+        if function != self.here() { self.facts.assigned_inside.insert(key.clone()); }
+        self.facts.assigned.insert(key);
+    }
+
+    /// The `arguments` in reach can change other than through the parameters.
+    fn expose(&mut self) {
+        if let Some((at, _)) = self.declaring(ARGUMENTS) { self.facts.exposed.insert(at); }
+    }
+
+    /// An assignment to `target` other than to a pattern.
+    fn assigning(&mut self, target: &Expr) {
+        match target {
+            Expr::Paren(e) => self.assigning(e),
+            Expr::Ident(n) => self.wrote(n),
+            e if in_arguments(e) => self.expose(),
+            _ => {}
+        }
+    }
+
     /// The declaration of `name` ran.
     fn set(&mut self, name: &str) {
         if let Some(scope) = self.scopes.iter_mut().rev().find(|s| s.names.contains_key(name)) {
@@ -413,7 +472,7 @@ impl Scan {
                 let own = matches!(decl, Some(k) if *k != DeclKind::Var);
                 let names = if own { names_in(left) } else { vec![] };
                 self.open(id(Opens::Loop, left), names.iter().map(|n| (n.clone(), false)));
-                self.expr(right);
+                if is_arguments(right) { self.refer(ARGUMENTS) } else { self.expr(right) }
                 self.pattern(left, !own);
                 names.iter().for_each(|n| self.set(n));
                 self.branch(body);
@@ -469,7 +528,7 @@ impl Scan {
     /// The expressions in a pattern, and its names when it assigns them.
     fn pattern(&mut self, p: &Pattern, assigns: bool) {
         match p {
-            Pattern::Ident(n) => if assigns { self.refer(n); },
+            Pattern::Ident(n) => if assigns { self.refer(n); self.wrote(n); },
             Pattern::Array(elems) => for e in elems {
                 match e {
                     ArrayPatElem::Hole => {}
@@ -488,13 +547,38 @@ impl Scan {
                 }
                 if let Some(rest) = &o.rest { self.pattern(rest, assigns); }
             }
-            Pattern::Member(e) => self.expr(e),
+            Pattern::Member(e) => {
+                if in_arguments(e) { self.expose(); }
+                self.expr(e)
+            }
         }
     }
 
     fn args(&mut self, args: &[ArrayElem]) {
         for a in args {
-            if let ArrayElem::Item(e) | ArrayElem::Spread(e) = a { self.expr(e); }
+            match a {
+                // Spreading reads the elements.
+                ArrayElem::Spread(e) if is_arguments(e) => self.refer(ARGUMENTS),
+                ArrayElem::Item(e) | ArrayElem::Spread(e) => self.expr(e),
+                ArrayElem::Hole => {}
+            }
+        }
+    }
+
+    /// The arguments of a call that only reads the elements of `arguments` when it is one of them:
+    /// `f.apply(this, arguments)`, `x.slice.call(arguments, ...)` and `Array.from(arguments)`.
+    fn reading_args(&mut self, callee: &Expr, args: &[ArrayElem]) {
+        let at = match callee {
+            Expr::Member { prop, .. } if prop == "apply" => Some(1),
+            Expr::Member { obj, prop, .. } if prop == "call" && matches!(&**obj, Expr::Member { prop, .. } if prop == "slice") => Some(0),
+            Expr::Member { obj, prop, .. } if prop == "from" && matches!(&**obj, Expr::Ident(n) if n == "Array") => Some(0),
+            _ => None,
+        };
+        for (i, a) in args.iter().enumerate() {
+            match a {
+                ArrayElem::Item(e) if Some(i) == at && is_arguments(e) => self.refer(ARGUMENTS),
+                a => self.args(core::slice::from_ref(a)),
+            }
         }
     }
 
@@ -577,7 +661,11 @@ impl Scan {
             Expr::BigInt(_) => self.facts.big = true,
             Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Regex { .. }
             | Expr::ImportMeta => {}
-            Expr::Ident(n) => self.refer(n),
+            Expr::Ident(n) => {
+                // What only reads `arguments` is matched before it gets here.
+                if n == ARGUMENTS { self.expose(); }
+                self.refer(n)
+            }
             Expr::This => self.refer(THIS),
             Expr::NewTarget => self.refer(NEW_TARGET),
             Expr::Super => {
@@ -590,11 +678,19 @@ impl Scan {
                     _ => self.refer(HOME),
                 }
             }
-            Expr::Paren(a) | Expr::ToStr(a) | Expr::Await(a) | Expr::OptionalChain(a) | Expr::Unary { arg: a, .. }
-            | Expr::Update { arg: a, .. } => self.expr(a),
+            Expr::Unary { op: "typeof", arg } if is_arguments(arg) => self.refer(ARGUMENTS),
+            Expr::Unary { op: "delete", arg } if in_arguments(arg) => {
+                self.expose();
+                self.expr(arg);
+            }
+            Expr::Update { arg, .. } => {
+                self.assigning(arg);
+                self.expr(arg);
+            }
+            Expr::Paren(a) | Expr::ToStr(a) | Expr::Await(a) | Expr::OptionalChain(a) | Expr::Unary { arg: a, .. } => self.expr(a),
             Expr::Member { obj, prop, .. } => {
                 if prop.starts_with('#') { self.refer(&private_var(prop)); }
-                self.expr(obj);
+                if is_arguments(obj) { self.refer(ARGUMENTS) } else { self.expr(obj) }
             }
             Expr::PrivateIn { name, obj } => {
                 self.refer(&private_var(name));
@@ -632,7 +728,10 @@ impl Scan {
                         Some(p) => self.pattern(&p, true),
                         None => self.expr(t),
                     },
-                    t => self.expr(t),
+                    t => {
+                        self.assigning(t);
+                        self.expr(t);
+                    }
                 }
                 self.expr(value);
             }
@@ -644,11 +743,19 @@ impl Scan {
             Expr::Call { callee, args, pos, .. } => {
                 match &**callee {
                     Expr::Super => [THIS, NEW_TARGET, RECEIVER, PROTOTYPE, CLASS, PARENT, FIELDS].iter().for_each(|n| self.refer(n)),
-                    Expr::Ident(n) if n == "eval" && !self.declares(n) => self.text(args, *pos, true),
+                    Expr::Ident(n) if n == "eval" && !self.declares(n) => {
+                        // The text can do anything with `arguments`.
+                        self.expose();
+                        self.text(args, *pos, true)
+                    }
                     Expr::Ident(n) if n == "Function" && !self.declares(n) => self.text(args, *pos, false),
-                    other => self.expr(other),
+                    // A method of `arguments` receives it.
+                    other => {
+                        if in_arguments(other) { self.expose(); }
+                        self.expr(other)
+                    }
                 }
-                self.args(args);
+                self.reading_args(callee, args);
             }
             Expr::New { callee, args, pos } => {
                 match &**callee {
@@ -658,7 +765,7 @@ impl Scan {
                 self.args(args);
             }
             Expr::Index { obj, index, .. } => {
-                self.expr(obj);
+                if is_arguments(obj) { self.refer(ARGUMENTS) } else { self.expr(obj) }
                 self.expr(index);
             }
             Expr::Seq(list) => list.iter().for_each(|e| self.expr(e)),

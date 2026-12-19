@@ -159,7 +159,7 @@ fn revive(ctx: &Context, f: &Value, holder: &Value, access: &Value, shown: &Valu
             }
         }
         Some(abi::OBJECT | abi::MAP) => {
-            for key in drain(ctx, &ctx.iterate(&value, 1)?)? {
+            for key in drain(ctx, &ctx.iterate_own(&value, 1)?)? {
                 revive_child(ctx, f, &value, &key, &key, depth)?;
             }
         }
@@ -356,7 +356,7 @@ impl Writer<'_> {
                 }
                 present
             }
-            None => drain(self.ctx, &self.ctx.iterate(value, 1)?)?,
+            None => drain(self.ctx, &self.ctx.iterate_own(value, 1)?)?,
         };
         let mut out = Vec::new();
         reserve(self.ctx, &mut out, keys.len())?;

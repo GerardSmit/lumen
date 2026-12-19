@@ -4,7 +4,7 @@ use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, MISSING, OBJECT, TYPE};
 use lumen_vm::ir::{run, Args, Arith, Compare, Const, Op, Operand, Reg, Results};
 
 use super::function::{literal, Compiler, Kind, Member, Place, Res, Variable};
-use super::scope::{self, assigns, id, Opens, Text, ARGUMENTS, CLASS, HOME, NEW_TARGET, PROTOTYPE, THIS};
+use super::scope::{self, assigns, id, Opens, Text, CLASS, HOME, NEW_TARGET, PROTOTYPE, THIS};
 use crate::ast::*;
 use crate::eval::is_anonymous_fn;
 use crate::interpreter::collect_hoist_ops;
@@ -16,8 +16,7 @@ const RUN: usize = 64;
 pub(super) enum Target {
     Variable { name: String, var: Option<Variable>, /** The object of a `with` statement that holds it, or nil. */ on: Option<Reg> },
     Field { on: Reg, name: Const },
-    /// `arguments` marks the `arguments` list of this function.
-    Element { on: Reg, key: Reg, arguments: bool },
+    Element { on: Reg, key: Reg },
     Private { on: Reg, key: Reg, method: bool, sure: bool },
     Parent { this: Reg, home: Reg, name: Result<Const, Reg> },
 }
@@ -325,7 +324,7 @@ impl Compiler<'_> {
                 let key = self.reg();
                 let (on, key) = match self.target(e, &[])? {
                     Target::Field { on, name } => { self.constant(key, name); (on, key) }
-                    Target::Element { on, key, .. } => (on, key),
+                    Target::Element { on, key } => (on, key),
                     _ => { self.emit(Op::Fail { code: MISSING }); return Ok(()); }
                 };
                 self.emit(Op::Delete { on, key, existed: result });
@@ -543,11 +542,7 @@ impl Compiler<'_> {
                 match literal(index) {
                     // Text that spells a number can mean an element.
                     Some(Const::Text(name)) if name.first().is_some_and(|c| !c.is_ascii_digit()) => Target::Field { on, name: Const::Text(name) },
-                    _ => {
-                        let arguments = matches!(bare(obj), Expr::Ident(n) if n == ARGUMENTS) && self.f().mapped.is_some()
-                            && matches!(self.resolve(ARGUMENTS)?.1, Some(Variable { place: Place::Reg(_) | Place::Cell(_), .. }));
-                        Target::Element { on, key: self.operand(index, later)?, arguments }
-                    }
+                    _ => Target::Element { on, key: self.operand(index, later)? },
                 }
             }
             _ => return Err("an assignment to something that is not a variable or property".into()),
@@ -601,7 +596,7 @@ impl Compiler<'_> {
                 self.b().copy(dst, dst_);
             }
             Target::Field { on, name } => self.emit(Op::GetField { dst, on: *on, name: name.clone(), called: false }),
-            Target::Element { on, key, .. } => self.emit(Op::GetIndex { dst, on: *on, key: *key }),
+            Target::Element { on, key } => self.emit(Op::GetIndex { dst, on: *on, key: *key }),
             Target::Private { on, key, sure, .. } => {
                 let (on, key, value, end) = (*on, *key, self.reg(), self.b().label());
                 self.emit(Op::GetIndex { dst: value, on, key });
@@ -660,10 +655,7 @@ impl Compiler<'_> {
                 self.b().bind(end);
             }
             Target::Field { on, name } => self.emit(Op::SetField { on: *on, name: name.clone(), src }),
-            Target::Element { on, key, arguments } => {
-                if *arguments { self.mirror_argument(*key, src)?; }
-                self.emit(Op::SetIndex { on: *on, key: *key, src });
-            }
+            Target::Element { on, key } => self.emit(Op::SetIndex { on: *on, key: *key, src }),
             Target::Private { method: true, .. } => self.emit(Op::Fail { code: TYPE }),
             Target::Private { on, key, sure, .. } => {
                 if !sure { self.owns(*on, *key); }

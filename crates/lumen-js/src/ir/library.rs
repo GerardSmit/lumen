@@ -252,7 +252,7 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
 pub(super) const HELPERS: &[(&str, &str)] = &[
     ("__decorate", "@"), ("__transform", "@"), ("__metadata", "@"), ("__runInitializers", "@"), ("__setParent", "@"), ("__defineMetadata", "@"),
     ("__use", "using"), ("__dispose", "using"), ("__disposeAsync", "using"),
-    ("__privateKey", "#"),
+    ("__privateKey", "#"), ("__arguments", "arguments"),
 ];
 
 /// The [`PRELUDE`] part with this trigger.
@@ -263,6 +263,25 @@ pub(super) fn part(trigger: &str) -> Option<&'static str> {
 /// JavaScript for library parts no intrinsic covers. A part is compiled into a program that
 /// mentions its trigger.
 pub(super) const PRELUDE: &[(&str, &str)] = &[
+    (
+        "arguments",
+        r#"(function () {
+  const proto = {};
+  proto[Symbol.iterator] = function () {
+    const o = this;
+    let i = 0;
+    const it = { next() { return i < o.length ? { value: o[i++], done: false } : { value: undefined, done: true }; } };
+    it[Symbol.iterator] = function () { return this; };
+    return it;
+  };
+  __host.globals().__arguments = function (list) {
+    const o = Object.create(proto);
+    for (let i = 0; i < list.length; i++) o[i] = list[i];
+    return o;
+  };
+})();
+"#,
+    ),
     (
         "Error|catch",
         "Error.prototype = { constructor: Error, name: 'Error', message: '', toString: function () { return this.message === '' ? this.name : this.name + ': ' + this.message; } };\n\

@@ -62,7 +62,7 @@ pub(super) fn entry(ctx: &Context, v: &Value) -> Res<(Value, Value)> {
 /// The entries of a map, or the pairs of any other iterable.
 pub(super) fn pairs(ctx: &Context, v: &Value) -> Res<Vec<(Value, Value)>> {
     let items = if matches!(v.table_kind(), Some(abi::MAP | abi::OBJECT)) {
-        drain(ctx, &ctx.iterate(v, 2)?)?
+        drain(ctx, &ctx.iterate_own(v, 2)?)?
     } else {
         members(ctx, v)?
     };

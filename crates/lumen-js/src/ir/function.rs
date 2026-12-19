@@ -69,6 +69,16 @@ pub(super) struct Target {
     pub plain: bool,
 }
 
+/// How the `arguments` of a sloppy function with plain parameters follows them.
+#[derive(Clone, Copy)]
+enum Mapping {
+    None,
+    /// The parameters are mirrored into the list on every assignment of this function.
+    List(Reg),
+    /// The elements of the object are accessors of the parameters.
+    Object { object: Reg, list: Reg },
+}
+
 /// What a function needs from the one that encloses it while it is written.
 pub(super) struct Frame {
     pub b: Builder,
@@ -92,8 +102,8 @@ pub(super) struct Frame {
     pub root: bool,
     /// The label and the register where every return of a derived constructor meets.
     pub ending: Option<(Label, Reg)>,
-    /// The `arguments` list of a sloppy function and the parameters it mirrors: the key of each
-    /// variable, its position and its cell.
+    /// The `arguments` list of a sloppy function and the parameters its assignments mirror there:
+    /// the key of each variable, its position and its cell.
     pub mapped: Option<(Reg, Vec<(u32, usize, Reg)>)>,
 }
 
@@ -289,16 +299,37 @@ impl<'a> Compiler<'a> {
         }
         self.receiver(f, member)?;
         let scope = id(Opens::Function, &**f);
-        let mut mapped = None;
+        let mut mapping = Mapping::None;
         if uses_arguments {
             let list = self.reg();
             self.emit(Op::RestList { dst: list, tuple: false });
             self.arguments.insert(at, list);
-            self.declare_value(scope, ARGUMENTS, list)?;
             let simple = f.params.iter().all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
-            if simple && !f.is_strict { mapped = Some(list); }
+            let mapped = simple && !f.is_strict;
+            let names = scope::parameter_names(f);
+            let facts = self.facts;
+            let assigned = |inside| mapped && names.iter().any(|n| facts.assigned(scope, n, inside));
+            // The list of the arguments serves while nothing but the parameters of this function
+            // changes it; else it is an object of its own whose length is a property.
+            if facts.exposed(scope) || assigned(true) {
+                let object = self.reg();
+                self.helper("__arguments", &[list], object);
+                self.temporary(|c| {
+                    let (key, length) = (c.reg(), c.reg());
+                    c.constant(key, "length");
+                    c.emit(Op::Length { dst: length, src: list });
+                    c.emit(Op::Define { on: object, key, src: length, enumerable: false });
+                    Ok(())
+                })?;
+                self.declare_value(scope, ARGUMENTS, object)?;
+                if mapped { mapping = Mapping::Object { object, list }; }
+            } else {
+                let assigned = assigned(false);
+                self.declare_value(scope, ARGUMENTS, list)?;
+                if assigned { mapping = Mapping::List(list); }
+            }
         }
-        self.parameters(f, scope, first, rest, mapped)?;
+        self.parameters(f, scope, first, rest, mapping)?;
         // The defaults and patterns of a generator's parameters run at its call.
         let computed = |p: &crate::ast::Param| !matches!(p.pattern, Pattern::Ident(_)) || p.default.as_deref().is_some_and(|d| literal(d).is_none());
         if f.is_generator && !f.is_async && f.params.iter().any(computed) {
@@ -372,7 +403,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn parameters(&mut self, f: &Rc<Function>, scope: Id, first: Reg, rest: bool, mapped: Option<Reg>) -> Res {
+    fn parameters(&mut self, f: &Rc<Function>, scope: Id, first: Reg, rest: bool, mapping: Mapping) -> Res {
         let plain = f.params.len() - usize::from(rest);
         for (i, p) in f.params[..plain].iter().enumerate() {
             if let Some(value) = p.default.as_deref().and_then(literal) {
@@ -386,23 +417,33 @@ impl<'a> Compiler<'a> {
         let mut cells = Vec::new();
         for (i, p) in f.params[..plain].iter().enumerate() {
             match &p.pattern {
-                Pattern::Ident(n) if p.default.is_none() && mapped.is_some() => {
+                Pattern::Ident(n) if p.default.is_none() && !matches!(mapping, Mapping::None) => {
                     let cell = self.reg();
                     self.emit(Op::NewCell { dst: cell, src: first + i });
                     self.bind(n, Place::Cell(cell), Kind::Variable, false);
-                    cells.push((n, self.keys, i, cell));
+                    cells.push((n, i, self.own(n).ok_or("a parameter without its variable")?));
                 }
                 Pattern::Ident(n) if p.default.is_none() => self.declare_value(scope, n, first + i)?,
                 pattern => for n in scope::names_in(pattern) { self.declare_nil(scope, &n)?; },
             }
         }
-        if let Some(list) = mapped {
-            // Of a repeated name only the last parameter is mapped.
-            let params = cells.iter().enumerate()
-                .filter(|(k, (n, ..))| !cells[k + 1..].iter().any(|(m, ..)| m == n))
-                .map(|(_, &(_, key, i, cell))| (key, i, cell))
-                .collect();
-            self.f().mapped = Some((list, params));
+        // Of a repeated name only the last parameter is mapped.
+        let last: Vec<(usize, Variable)> = cells.iter().enumerate()
+            .filter(|(k, (n, ..))| !cells[k + 1..].iter().any(|(m, ..)| m == n))
+            .map(|(_, (_, i, var))| (*i, var.clone()))
+            .collect();
+        match mapping {
+            Mapping::None => {}
+            Mapping::List(list) => {
+                let params = last.iter().filter_map(|(i, var)| match var.place {
+                    Place::Cell(cell) => Some((var.key, *i, cell)),
+                    _ => None,
+                }).collect();
+                self.f().mapped = Some((list, params));
+            }
+            Mapping::Object { object, list } => {
+                for (i, var) in last { self.map_argument(object, list, i, var)?; }
+            }
         }
         for (i, p) in f.params[..plain].iter().enumerate() {
             if matches!((&p.pattern, &p.default), (Pattern::Ident(_), None)) { continue; }
@@ -723,24 +764,36 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// Before `arguments[key] = src`, set the parameter at that position, while the call passed it.
-    pub fn mirror_argument(&mut self, key: Reg, src: Reg) -> Res {
-        let Some((list, params)) = self.f().mapped.clone() else { return Ok(()) };
-        for (_, at, cell) in params {
-            self.temporary(|c| {
-                let (index, test, length, skip) = (c.reg(), c.reg(), c.reg(), c.b().label());
-                c.emit(Op::Const { dst: index, value: Const::Num(at as f64) });
-                c.emit(Op::Compare { dst: test, op: Compare::Strict, lhs: key, rhs: index });
-                c.b().branch(test, false, skip);
-                c.emit(Op::Length { dst: length, src: list });
-                c.emit(Op::Compare { dst: test, op: Compare::Lt, lhs: index, rhs: length });
-                c.b().branch(test, false, skip);
-                c.emit(Op::SetCell { cell, src });
-                c.b().bind(skip);
-                Ok(())
-            })?;
-        }
-        Ok(())
+    /// Make element `at` of the `arguments` object read and write the parameter `var`, while the
+    /// call passed it.
+    fn map_argument(&mut self, object: Reg, list: Reg, at: usize, var: Variable) -> Res {
+        let depth = self.frames.len() - 1;
+        let name = var.name.clone();
+        self.temporary(|c| {
+            let (index, inside, length, function, skip) = (c.reg(), c.reg(), c.reg(), c.reg(), c.b().label());
+            c.emit(Op::Length { dst: length, src: list });
+            c.emit(Op::Const { dst: index, value: Const::Num(at as f64) });
+            c.emit(Op::Compare { dst: inside, op: Compare::Lt, lhs: index, rhs: length });
+            c.b().branch(inside, false, skip);
+            for setter in [false, true] {
+                let var = var.clone();
+                c.synthetic(&name, usize::from(setter), function, |s| {
+                    let shared = s.reach(depth, var)?;
+                    if setter {
+                        s.store(&shared, 1)?;
+                        s.b().ret(Args::none());
+                    } else {
+                        let value = s.reg();
+                        s.load(&shared, value)?;
+                        s.b().ret(Args::one(value));
+                    }
+                    Ok(())
+                })?;
+                c.emit(Op::Accessor { on: object, key: index, function, setter, enumerable: true });
+            }
+            c.b().bind(skip);
+            Ok(())
+        })
     }
 
     /// An assignment in the program.

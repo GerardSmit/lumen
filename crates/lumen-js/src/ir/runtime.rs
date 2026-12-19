@@ -372,7 +372,7 @@ fn define(l: &mut JsLang, on: &Value, key: &Value, value: Value, enumerable: boo
     };
     let property = match &*key {
         "prototype" if o.borrow().is_constructor => Property::data(value, false, false, false),
-        "length" | "name" if !value.is_callable() => Property::data(value, false, false, true),
+        "length" | "name" if !value.is_callable() && on.is_callable() => Property::data(value, false, false, true),
         _ => Property::data(value, true, false, true),
     };
     o.borrow_mut().props.insert(key, property);
