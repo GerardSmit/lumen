@@ -530,21 +530,32 @@ pub mod array_methods {
     }
     #[op]
     pub fn get_typed_class_name(a: ArrayArg) -> Value {
-        match elem(&a.0).as_deref() {
-            Some(TypeSpec::Object(c)) => {
-                // SAFETY: classes are immutable once built.
-                let k = unsafe { crate::class::class_ref(c) };
-                Value::name(&k.native)
-            }
-            _ => Value::name(""),
-        }
+        typed_class_name(elem(&a.0).as_deref())
     }
     #[op]
     pub fn get_typed_script(a: ArrayArg) -> Value {
-        match elem(&a.0).as_deref() {
-            Some(TypeSpec::Object(c)) if unsafe { crate::class::class_ref(c) }.is_script => Value::Class(c.clone()),
-            _ => Value::Nil,
+        typed_script(elem(&a.0).as_deref())
+    }
+}
+
+/// The native class name of an element type: empty for no object type.
+pub(crate) fn typed_class_name(t: Option<&TypeSpec>) -> Value {
+    match t {
+        Some(TypeSpec::Object(c)) => {
+            // SAFETY: classes are immutable once built.
+            let k = unsafe { crate::class::class_ref(c) };
+            Value::name(&k.native)
         }
+        _ => Value::name(""),
+    }
+}
+
+/// The script class of an element type, or null.
+pub(crate) fn typed_script(t: Option<&TypeSpec>) -> Value {
+    match t {
+        // SAFETY: classes are immutable once built.
+        Some(TypeSpec::Object(c)) if unsafe { crate::class::class_ref(c) }.is_script => Value::Class(c.clone()),
+        _ => Value::Nil,
     }
 }
 

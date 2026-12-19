@@ -134,20 +134,7 @@ impl Context {
                 if let Some(made) = self.t_sequence_iterator(v)? { return self.t_iterate(&made, 3, depth + 1); }
             }
             if let Some(inner) = self.unboxed(v) { return self.t_iterate(&inner, mode, depth + 1); }
-            let mode = self.t_mode(kind, mode);
-            if (kind == abi::OBJECT || kind == abi::CLASS) && rules.has(Rules::TEXT_KEYS) {
-                if let Some(keys) = self.t_ordered_keys(v)? {
-                    return self.t_new_cursor(Cursor::Ordered { source: v.clone(), keys, next: 0, mode });
-                }
-            }
-            let cursor = match kind {
-                abi::LIST | abi::TUPLE => Cursor::Items { source: v.clone(), next: 0, mode },
-                _ => {
-                    let watched = rules.has(Rules::MUTATION_CHECK) && matches!(kind, abi::MAP | abi::SET);
-                    Cursor::Entries { source: v.clone(), array: 0, cursor: 0, mode, size: if watched { v.with_table(|t| t.items.len() + t.entries()).unwrap_or(usize::MAX) } else { usize::MAX } }
-                }
-            };
-            return self.t_new_cursor(cursor);
+            return self.t_iterate_table(v, kind, mode);
         }
         #[cfg(feature = "aot-buffer")]
         if let Some(items) = self.typed_items(v) { return self.iterate(&items?, mode); }
@@ -173,6 +160,78 @@ impl Context {
         self.raise(abi::NOT_ITERABLE)
     }
 
+    /// An iterator over the own elements of a value. An object's own way to iterate plays no part.
+    pub(in crate::managed::dynamic) fn iterate_own(&self, v: &Value, mode: u32) -> Res<Value> {
+        match self.t_shape(v) {
+            Some((kind @ (abi::OBJECT | abi::CLASS), _)) if self.unboxed(v).is_none() => self.t_iterate_table(v, kind, mode),
+            _ => self.iterate(v, mode),
+        }
+    }
+
+    /// The entry after `key` in the order a cursor of pairs visits a map, found without walking
+    /// the entries before it: `Some(None)` after the last one. `None` when this map is iterated
+    /// another way, or holds an accessor there.
+    pub(in crate::managed::dynamic) fn t_next_pair(&self, map: &Value, key: &Value) -> Res<Option<Option<(Value, Value)>>> {
+        if map.table_kind() != Some(abi::MAP) || self.hook(map, Hook::Iterate).is_some() || self.hook(map, Hook::Next).is_some() {
+            return Ok(None);
+        }
+        let rules = self.rules();
+        let base = i64::from(rules.index() == ONE_BASED);
+        let Some(me) = map.handle() else { return Ok(None) };
+        let norm = if key.is_nil() { Value::NIL } else { self.t_normal(abi::MAP, key)? };
+        let (hash, stored) = if key.is_nil() { (0, None) } else { self.t_hashing(map, &norm)? };
+        let norm = stored.unwrap_or(norm);
+        let step = map.read_table(|t| {
+            let listed = |i: i64| usize::try_from(i - base).ok().filter(|&p| p < t.items.len());
+            let (mut i, mut cursor) = if key.is_nil() {
+                (0, 0)
+            } else if let Some(p) = key.as_index().and_then(listed) {
+                (p + 1, 0)
+            } else {
+                let at = t.find(hash, |k| self.t_same(me, k, &norm))?;
+                (t.items.len(), t.cursor_after(at))
+            };
+            while let Some(v) = t.items.get(i) {
+                if v.tag() != abi::HOLE { return Some(Some((Value::int(i as i64 + base), Prop::Plain(v.clone())))); }
+                i += 1;
+            }
+            Some(t.entry_at(&mut cursor))
+        });
+        Ok(match step {
+            None => None,
+            Some(None) => return self.detail(abi::DOMAIN, "invalid key to 'next'"),
+            Some(Some(None)) => Some(None),
+            Some(Some(Some((k, Prop::Plain(v))))) => Some(Some((k, v))),
+            Some(Some(Some((_, Prop::Getset(_))))) => None,
+        })
+    }
+
+    fn t_iterate_table(&self, v: &Value, kind: u32, mode: u32) -> Res<Value> {
+        let rules = self.rules();
+        let mode = self.t_mode(kind, mode);
+        if (kind == abi::OBJECT || kind == abi::CLASS) && rules.has(Rules::TEXT_KEYS) {
+            let shown: Vec<Value> = v.with_table(|t| t.first_keys().cloned().collect()).unwrap_or_default();
+            if let Some(keys) = self.t_ordered_keys(&shown)? {
+                return self.t_new_cursor(Cursor::Ordered { source: v.clone(), keys, next: 0, mode });
+            }
+        }
+        self.t_new_cursor(match kind {
+            abi::LIST | abi::TUPLE => Cursor::Items { source: v.clone(), next: 0, mode },
+            _ => {
+                let watched = rules.has(Rules::MUTATION_CHECK) && matches!(kind, abi::MAP | abi::SET);
+                let size = if watched { v.with_table(|t| t.items.len() + t.entries()).unwrap_or(usize::MAX) } else { usize::MAX };
+                Cursor::Entries { source: v.clone(), array: 0, cursor: 0, mode, size }
+            }
+        })
+    }
+
+    /// The own keys of a value, also those that enumeration skips, in the order of the language.
+    pub(in crate::managed::dynamic) fn every_key(&self, v: &Value) -> Res<Vec<Value>> {
+        if !matches!(self.t_shape(v), Some((abi::OBJECT | abi::CLASS, _))) { return super::super::library::drain(self, &self.iterate(v, 1)?); }
+        let all: Vec<Value> = v.with_table(|t| t.every_key().cloned().collect()).unwrap_or_default();
+        Ok(self.t_ordered_keys(&all)?.unwrap_or(all))
+    }
+
     /// An iterator over an object that only has an index hook: the global function `__sequence_iter` of the
     /// module makes it, as the language reads positions until the index is out of range.
     fn t_sequence_iterator(&self, v: &Value) -> Res<Option<Value>> {
@@ -182,20 +241,19 @@ impl Context {
         self.call_value(&f, alloc::vec![v.clone()]).map(Some)
     }
 
-    /// The own keys of an object when its language orders or hides some of them: index keys
+    /// Keys of an object when its language orders or hides some of them: index keys
     /// ascend first and keys starting with NUL are skipped.
-    fn t_ordered_keys(&self, v: &Value) -> Res<Option<Vec<Value>>> {
-        let all: Vec<Value> = v.with_table(|t| t.first_entries().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+    fn t_ordered_keys(&self, all: &[Value]) -> Res<Option<Vec<Value>>> {
         let mut indexed: Vec<(u32, Value)> = Vec::new();
         let mut rest = Vec::new();
         let mut changed = false;
-        for key in all {
+        for key in all.iter().cloned() {
             let Some(text) = self.text_of(&key) else {
                 self.push(&mut rest, key)?;
                 continue;
             };
             let bytes = text.bytes();
-            if bytes.first() == Some(&0) {
+            if bytes.first() == Some(&0) || super::super::text::is_symbol(&key) {
                 changed = true;
             } else if let Some(n) = index_of(bytes) {
                 changed = true;
@@ -213,7 +271,16 @@ impl Context {
         Ok(Some(keys))
     }
 
-    fn t_new_hooked(&self, object: &Value) -> Res<Value> {
+    /// What the `Next` role of a hooked iterator answers, before it is read as a record. None for other iterators.
+    pub(in crate::managed::dynamic) fn t_hook_step(&self, it: &Value) -> Res<Option<Value>> {
+        let Some(object) = on_cursor(it, |c| match c { Cursor::Hooked { object, .. } => Some(object.clone()), _ => None }).flatten() else {
+            return Ok(None);
+        };
+        let Some(next) = self.hook(&object, Hook::Next) else { return self.raise(abi::NOT_ITERABLE) };
+        self.call_value(&next, vec![object]).map(Some)
+    }
+
+    pub(in crate::managed::dynamic) fn t_new_hooked(&self, object: &Value) -> Res<Value> {
         let (done, value) = if self.rules().has(Rules::ITERATOR_RECORDS) {
             (self.t_spelling(abi::NAME_DONE, "done")?, self.t_spelling(abi::NAME_VALUE, "value")?)
         } else {

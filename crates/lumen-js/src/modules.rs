@@ -1405,6 +1405,17 @@ impl Interp {
         deps.iter().all(|d| self.ready_for_sync(d, seen))
     }
 
+    /// The statements of a linked module, run in its environment.
+    fn run_module_body(&mut self, body: &[Stmt], env: &Env) -> Result<Value, Abrupt> {
+        #[cfg(feature = "compiler")]
+        if self.tier != crate::bytecode::Tier::Interp {
+            if let Some(done) = crate::ir::run_module(self, body, env) {
+                return done.map(|()| Value::Undefined).map_err(Abrupt::Throw);
+            }
+        }
+        self.run_stmt_list(body, env)
+    }
+
     fn evaluate_module(&mut self, key: &ModuleKey) -> Result<(), Abrupt> {
         {
             let rec = &self.module_recs[key];
@@ -1463,7 +1474,7 @@ impl Interp {
         let saved_strict = self.strict;
         self.import_meta = Some(meta);
         self.strict = true;
-        let result = self.with_script_frame(src, false, |i| i.run_stmt_list(&body, &env));
+        let result = self.with_script_frame(src, false, |i| i.run_module_body(&body, &env));
         self.import_meta = saved_meta;
         self.strict = saved_strict;
 
@@ -1799,7 +1810,7 @@ impl Interp {
         self.import_meta = Some(meta);
         self.strict = true;
         self.module_recs.get_mut(key).unwrap().evaluating = true;
-        let result = self.with_script_frame(src, false, |i| i.run_stmt_list(&body, &env));
+        let result = self.with_script_frame(src, false, |i| i.run_module_body(&body, &env));
         self.import_meta = saved_meta;
         self.strict = saved_strict;
         self.module_recs.get_mut(key).unwrap().evaluating = false;

@@ -5,7 +5,7 @@
 
 use super::{bad_internal_call, builtin, call_builtin, system_error};
 use crate::builtins::funcs::{frame_globals, locals_value};
-use crate::bytecode::{Code, Op};
+use crate::bytecode::Code;
 use crate::object::*;
 use crate::vm::{dict_del_str, dict_get_str, dict_set_str, Interp};
 use std::cell::RefCell;
@@ -75,8 +75,7 @@ fn new_empty_code(filename: &str, name: &str, first_line: i64) -> Rc<Code> {
         qualname: name.into(),
         filename: filename.into(),
         first_line: line,
-        ops: vec![Op::LoadConst(0), Op::ReturnValue],
-        lines: vec![line, line],
+        line_table: std::cell::OnceCell::from(vec![line]),
         consts: vec![Value::None],
         names: Vec::new(),
         varnames: Vec::new(),

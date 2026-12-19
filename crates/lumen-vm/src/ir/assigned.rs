@@ -1,0 +1,82 @@
+//! Removes the checks of variables that are set on every path.
+//!
+//! A variable is unset where it holds the hole that the program start or a deletion put there. A
+//! forward analysis over the paths of `ir/flow.rs` follows those holes through copies. The result of
+//! an operation counts as a value, whatever it is: assigning it sets the variable.
+use super::{successors, Const, Flow, Function, Module, Op, Reg};
+
+/// Largest table, in words.
+const MAX_WORDS: usize = 4_000_000;
+
+pub(super) fn module(m: &mut Module) { m.functions.iter_mut().for_each(function); }
+
+fn has(row: &[u64], r: Reg) -> bool { row[r / 64] >> (r % 64) & 1 != 0 }
+
+fn set(row: &mut [u64], r: Reg, unset: bool) {
+    let bit = 1 << (r % 64);
+    if unset { row[r / 64] |= bit } else { row[r / 64] &= !bit }
+}
+
+/// Which registers can be unset after the instruction, given those before it.
+fn apply(op: &Op, row: &mut [u64]) {
+    match op {
+        Op::Enter { .. } => {}
+        Op::CheckSet { src, .. } => set(row, *src, false),
+        Op::Copy { dst, src } => { let unset = has(row, *src); set(row, *dst, unset); }
+        _ => {
+            op.visit(&mut |r, written| if written { set(row, r, false) });
+            match op {
+                Op::Const { dst, value: Const::Hole } | Op::GetCell { dst, unset: true, .. } | Op::GetCapture { dst, .. } => set(row, *dst, true),
+                Op::Method { dst, .. } => set(row, dst + 1, true),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn function(f: &mut Function) {
+    let (n, words) = (f.code.len(), f.regs.div_ceil(64).max(1));
+    if n.saturating_mul(words) > MAX_WORDS || !f.code.iter().any(|i| matches!(i.op, Op::CheckSet { .. })) { return; }
+    let Ok(flow) = Flow::of(f) else { return };
+    let mut pads: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &((state, at), out) in &flow.nodes {
+        for h in flow.handlers(state).iter().chain(flow.handlers(out)) {
+            if !pads[at].contains(&h.at) { pads[at].push(h.at); }
+        }
+    }
+    let mut unset = vec![0u64; n * words];
+    let mut seen = vec![false; n];
+    if f.traits.marks_missing { for r in f.required..f.params { set(&mut unset[..words], r, true); } }
+    seen[0] = true;
+    let mut work = vec![0];
+    let (mut before, mut after) = (vec![0u64; words], vec![0u64; words]);
+    while let Some(at) = work.pop() {
+        let op = &f.code[at].op;
+        before.copy_from_slice(&unset[at * words..(at + 1) * words]);
+        after.copy_from_slice(&before);
+        apply(op, &mut after);
+        let mut arrive = |to: usize, row: &[u64], given: Option<Reg>| {
+            let mut changed = !std::mem::replace(&mut seen[to], true);
+            for (n, (there, from)) in unset[to * words..(to + 1) * words].iter_mut().zip(row).enumerate() {
+                let given = given.filter(|r| r / 64 == n).map_or(0, |r| 1 << (r % 64));
+                let new = from & !given & !*there;
+                *there |= new;
+                changed |= new != 0;
+            }
+            if changed { work.push(to); }
+        };
+        for to in successors(at, op) {
+            let given = match op { Op::BranchGiven { param, to: there } if *there == to => Some(*param), _ => None };
+            arrive(to, &after, given);
+        }
+        if let Op::Enter { handler, .. } = op { arrive(*handler, &before, None); }
+        // An error leaves the registers as they were before the instruction, or after it.
+        for &to in &pads[at] {
+            arrive(to, &before, None);
+            arrive(to, &after, None);
+        }
+    }
+    for (at, i) in f.code.iter_mut().enumerate() {
+        if matches!(i.op, Op::CheckSet { src, .. } if seen[at] && !has(&unset[at * words..(at + 1) * words], src)) { i.op = Op::Nop; }
+    }
+}

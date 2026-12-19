@@ -4,8 +4,9 @@
 //! wrappers. Dynamically typed hosts ignore all of it; only [`Host::to_enum`] and the like have
 //! defaults that read an enumeration as an integer.
 
-use std::borrow::Cow;
-use std::marker::PhantomData;
+use alloc::borrow::Cow;
+use alloc::{boxed::Box, format, string::String, vec::Vec};
+use core::marker::PhantomData;
 
 use crate::convert::{Either, Elem, Flag, FromArg, Index, IntoRet, Lenient, Passed};
 use crate::desc::{fixed, ClassDesc, Slot};
@@ -66,13 +67,13 @@ pub struct Out<T>(pub T);
 
 macro_rules! cell_deref {
     ($($w:ident),*) => {$(
-        impl<T> std::ops::Deref for $w<T> {
+        impl<T> core::ops::Deref for $w<T> {
             type Target = T;
             fn deref(&self) -> &T {
                 &self.0
             }
         }
-        impl<T> std::ops::DerefMut for $w<T> {
+        impl<T> core::ops::DerefMut for $w<T> {
             fn deref_mut(&mut self) -> &mut T {
                 &mut self.0
             }
@@ -172,8 +173,8 @@ impl<T: Enum> Default for EnumSet<T> {
         EnumSet::from_bits([0; 4])
     }
 }
-impl<T: Enum> std::fmt::Debug for EnumSet<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: Enum> core::fmt::Debug for EnumSet<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EnumSet").field("bits", &self.bits).finish()
     }
 }

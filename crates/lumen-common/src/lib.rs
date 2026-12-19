@@ -109,6 +109,8 @@ pub mod executable;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "hosted")]
 pub mod fastalloc;
+#[cfg(feature = "class-lists")]
+pub mod classlists;
 #[cfg(feature = "mem-stats")]
 pub mod memsites;
 #[cfg(feature = "portable-hash")]
@@ -189,7 +191,7 @@ pub mod mt19937;
 pub mod braces;
 #[cfg(feature = "web")]
 pub mod multipart;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "native")]
 pub mod native;
 #[cfg(feature = "html")]
 pub mod pointer;

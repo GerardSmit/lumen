@@ -1,29 +1,37 @@
 //! The JavaScript library as the dynamic tier sees it: which intrinsic each global, method and
 //! property denotes.
 
+#[cfg(feature = "aot-dynamic")]
 use lumen_vm::aot_abi::dynamic::{
     self as abi, Hook, Intrinsic as I, ON_BOOL, ON_FIBER, ON_FUNCTION, ON_LIST, ON_MAP, ON_NIL, ON_NULL, ON_NUMBER, ON_OBJECT,
     ON_BIGINT, ON_BUFFER, ON_PROMISE, ON_REGEX, ON_SET, ON_SYMBOL, ON_TEXT, ON_TYPED,
 };
+#[cfg(feature = "aot-dynamic")]
 use lumen_vm::ir::{Const, Global};
 
+#[cfg(feature = "aot-dynamic")]
 fn native(name: &str, id: I) -> (String, Global) {
     (name.to_string(), Global::Value(Const::Native(id)))
 }
 
+#[cfg(feature = "aot-dynamic")]
 fn number(name: &str, n: f64) -> (String, Global) {
     (name.to_string(), Global::Value(Const::Num(n)))
 }
 
+#[cfg(feature = "aot-dynamic")]
 fn library(name: &str, members: Vec<(String, Global)>) -> (String, Global) {
     (name.to_string(), Global::Library(members))
 }
 
+#[cfg(feature = "aot-dynamic")]
 /// A namespace of functions that is also called, and constructed when `construct` is set.
-fn callable(name: &str, call: I, construct: Option<I>, fields: Vec<(String, Global)>) -> (String, Global) {
+fn callable(name: &str, call: I, construct: Option<I>, mut fields: Vec<(String, Global)>) -> (String, Global) {
+    fields.push(("name".to_string(), Global::Value(Const::text(name))));
     (name.to_string(), Global::Callable { call, construct, fields })
 }
 
+#[cfg(feature = "aot-dynamic")]
 pub(super) fn globals() -> Vec<(String, Global)> {
     use std::f64::consts as c;
     let math = vec![
@@ -34,7 +42,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("atan2", I::Atan2), native("exp", I::Exp), native("log", I::Log), native("log2", I::Log2),
         native("log10", I::Log10), native("pow", I::Pow), native("hypot", I::Hypot), native("sign", I::Sign),
         native("cbrt", I::Cbrt), native("sinh", I::Sinh), native("cosh", I::Cosh), native("tanh", I::Tanh),
-        native("random", I::RandomNext), native("fround", I::ToFloat32), native("clz32", I::BitCountLeadingZeros),
+        native("random", I::RandomNext), native("fround", I::ToFloat32), native("clz32", I::BitCountLeadingZeros32),
         native("imul", I::MultiplyInt32), native("expm1", I::Expm1), native("log1p", I::Log1p),
         native("asinh", I::Asinh), native("acosh", I::Acosh), native("atanh", I::Atanh),
         number("PI", c::PI), number("E", c::E), number("LN2", c::LN_2), number("LN10", c::LN_10),
@@ -59,7 +67,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("assign", I::ObjectAssign), native("create", I::ObjectCreate), native("freeze", I::Freeze),
         native("isFrozen", I::IsFrozen), native("getPrototypeOf", I::GetMetatable),
         native("setPrototypeOf", I::SetMetatable), native("hasOwn", I::HasOwn),
-        native("getOwnPropertyNames", I::ObjectKeys), native("getOwnPropertySymbols", I::SymbolKeys),
+        native("getOwnPropertyNames", I::OwnKeys), native("getOwnPropertySymbols", I::SymbolKeys),
         native("getOwnPropertyDescriptor", I::Unavailable), native("getOwnPropertyDescriptors", I::Unavailable),
         native("defineProperties", I::Unavailable), native("seal", I::Unavailable),
         native("isSealed", I::Unavailable), native("preventExtensions", I::Unavailable),
@@ -67,7 +75,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
     ];
     let reflect = vec![
         native("ownKeys", I::ObjectKeys), native("has", I::HasAttribute), native("get", I::GetAttribute),
-        native("set", I::SetAttribute), native("getPrototypeOf", I::GetMetatable),
+        native("set", I::TrySetAttribute), native("getPrototypeOf", I::GetMetatable),
         native("setPrototypeOf", I::SetMetatable), native("apply", I::ApplyWithReceiver),
         native("construct", I::ConstructList), native("deleteProperty", I::DeleteAttribute),
         native("defineProperty", I::Unavailable), native("getOwnPropertyDescriptor", I::Unavailable),
@@ -84,9 +92,9 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("Proxy", I::Unavailable), native("%eval", I::Unavailable), native("%import", I::Unavailable), native("structuredClone", I::Unavailable),
         native("encodeURIComponent", I::UriEncode), native("decodeURIComponent", I::UriDecode),
         native("encodeURI", I::Unavailable), native("decodeURI", I::Unavailable),
-        library("__host", vec![native("clock", I::ClockWall), native("parts", I::DateParts), native("globals", I::Globals),
+        library("__host", vec![native("clock", I::ClockWall), native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic), native("parts", I::DateParts), native("globals", I::Globals),
             native("defineAccessor", I::DefineAccessor), native("flags", I::ObjectFlags), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
-            native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::SetAttribute),
+            native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
             native("rhas", I::HasAttribute), native("rapply", I::ApplyWithReceiver), native("rconstruct", I::ConstructList), native("rdelete", I::DeleteAttribute), native("timer", I::PromiseTimer), native("uriEncode", I::UriEncode), native("uriDecode", I::UriDecode), native("bufNew", I::BufferNew),
             native("bufFromText", I::BufferFromText), native("bufToText", I::BufferToText), native("bufLength", I::BufferLength),
             native("readU8", I::BufferReadU8), native("writeU8", I::BufferWriteU8), native("readF32", I::BufferReadF32),
@@ -96,7 +104,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
             native("typedPut", I::TypedPut), native("typedCompare", I::TypedCompare), native("bufResize", I::BufferResize),
             native("bufTransfer", I::BufferTransfer), native("bufEncode", I::BufferEncode), native("bufDecode", I::BufferDecode)]),
         library("Math", math),
-        callable("Number", I::ToNumber, None, number_ns),
+        callable("Number", I::NumberOf, None, number_ns),
         callable("String", I::ToText, None, vec![
             native("fromCharCode", I::TextFromUnits), native("fromCodePoint", I::TextFromCodePoints),
             native("raw", I::Unavailable),
@@ -106,9 +114,9 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         callable("Object", I::ObjectCreate, Some(I::ObjectCreate), object_ns),
         callable("Array", I::ListConstruct, Some(I::ListConstruct), array_ns),
         callable("Promise", I::PromiseNew, Some(I::PromiseNew), promise_ns),
-        callable("Symbol", I::UniqueKey, None, [native("%symbol", I::ToSymbol)].into_iter().chain(["iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "match", "matchAll", "replace", "search", "split"]
+        callable("Symbol", I::UniqueKey, None, [native("%symbol", I::ToSymbol)].into_iter().chain(["iterator", "asyncIterator", "hasInstance", "metadata", "toPrimitive", "toStringTag", "match", "matchAll", "replace", "search", "split"]
             .iter()
-            .map(|n| (n.to_string(), Global::Value(Const::Text(format!("Symbol.{n}").into_bytes()))))
+            .map(|n| (n.to_string(), Global::Value(super::symbol(n))))
             .collect::<Vec<_>>()).collect()),
         callable("Map", I::MapFrom, Some(I::MapFrom), vec![]),
         callable("Set", I::SetFrom, Some(I::SetFrom), vec![]),
@@ -128,6 +136,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
     out
 }
 
+#[cfg(feature = "aot-dynamic")]
 pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
     vec![
         (ON_TEXT, "charAt", I::TextCharAt), (ON_TEXT, "at", I::TextAt), (ON_TEXT, "charCodeAt", I::TextUnitAt),
@@ -180,7 +189,7 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_FIBER, "throw", I::IteratorThrow),
         (ON_NUMBER, "toLocaleString", I::ToText), (ON_BOOL, "valueOf", I::ToBool),
         (ON_NUMBER, "toPrecision", I::NumberToPrecision), (ON_NUMBER, "toExponential", I::NumberToExponential),
-        (ON_NUMBER, "valueOf", I::ToNumber),
+        (ON_NUMBER, "valueOf", I::NumberOf),
         (ON_MAP, "get", I::MapGet), (ON_MAP, "set", I::MapSet), (ON_MAP, "has", I::MapHas),
         (ON_MAP, "delete", I::MapDelete), (ON_MAP, "clear", I::MapClear), (ON_MAP, "keys", I::MapKeys),
         (ON_MAP, "values", I::MapValues), (ON_MAP, "entries", I::MapEntries), (ON_MAP, "forEach", I::MapForEach),
@@ -198,8 +207,9 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
     ]
 }
 
+#[cfg(feature = "aot-dynamic")]
 pub(super) fn properties() -> Vec<(u8, &'static str, I)> {
-    vec![(ON_FUNCTION, "name", I::FunctionName), (ON_FUNCTION, "length", I::FunctionArity),
+    vec![(ON_FUNCTION, "name", I::FunctionName), (ON_FUNCTION, "length", I::FunctionRequired),
         (ON_TEXT, "length", I::Length), (ON_LIST, "length", I::Length), (ON_MAP, "size", I::MapSize),
         (ON_SET, "size", I::MapSize), (ON_TEXT, "description", I::SymbolDescription),
         (ON_TYPED, "length", I::Length), (ON_TYPED, "buffer", I::TypedBuffer), (ON_TYPED, "byteOffset", I::TypedByteOffset),
@@ -210,14 +220,16 @@ pub(super) fn properties() -> Vec<(u8, &'static str, I)> {
         (ON_REGEX, "hasIndices", I::RegexHasIndices)]
 }
 
+#[cfg(feature = "aot-dynamic")]
 pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
     vec![
-        (Hook::Iterate, "Symbol.iterator"), (Hook::Next, "next"), (Hook::Return, "return"), (Hook::ToText, "toString"),
+        (Hook::Iterate, "Symbol.iterator"), (Hook::IterateAsync, "Symbol.asyncIterator"), (Hook::Next, "next"), (Hook::Return, "return"), (Hook::ToText, "toString"),
         (Hook::Weak, "%weak"), (Hook::GetMissing, "%get"), (Hook::SetMissing, "%set"),
-        (Hook::ArithOther, "%arith"), (Hook::ToFloat, "valueOf"), (Hook::DeleteIndex, "%delete"), (Hook::Contains, "%has"), (Hook::Call, "%call"), (Hook::Construct, "%construct"), (Hook::Initialize, "%init"),
+        (Hook::ArithOther, "%arith"), (Hook::ToFloat, "valueOf"), (Hook::DeleteIndex, "%delete"), (Hook::Contains, "%has"), (Hook::Call, "%call"), (Hook::Construct, "%construct"), (Hook::Initialize, "\0init"),
     ]
 }
 
+#[cfg(feature = "aot-dynamic")]
 pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
     vec![(ON_TEXT, "string"), (ON_NUMBER, "number"), (ON_BOOL, "boolean"), (ON_FUNCTION, "function"),
         (ON_LIST, "object"), (ON_MAP, "object"), (ON_SET, "object"), (ON_OBJECT, "object"),
@@ -225,6 +237,7 @@ pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
         (ON_SYMBOL, "symbol"), (ON_BIGINT, "bigint")]
 }
 
+#[cfg(feature = "aot-dynamic")]
 pub(super) fn messages() -> Vec<(u32, &'static str)> {
     vec![
         (abi::MSG_CALL, "{1} is not a function"),
@@ -234,16 +247,30 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
     ]
 }
 
+/// The helpers the frontend calls by name, with the trigger of the [`PRELUDE`] part that defines
+/// each.
+pub(super) const HELPERS: &[(&str, &str)] = &[
+    ("__decorate", "@"), ("__transform", "@"), ("__metadata", "@"), ("__runInitializers", "@"), ("__setParent", "@"), ("__defineMetadata", "@"),
+    ("__use", "using"), ("__dispose", "using"), ("__disposeAsync", "using"),
+    ("__privateKey", "#"),
+];
+
+/// The [`PRELUDE`] part with this trigger.
+pub(super) fn part(trigger: &str) -> Option<&'static str> {
+    PRELUDE.iter().find(|(t, _)| *t == trigger).map(|(_, code)| *code)
+}
+
 /// JavaScript for library parts no intrinsic covers. A part is compiled into a program that
 /// mentions its trigger.
 pub(super) const PRELUDE: &[(&str, &str)] = &[
     (
         "Error|catch",
         "Error.prototype = { constructor: Error, name: 'Error', message: '', toString: function () { return this.message === '' ? this.name : this.name + ': ' + this.message; } };\n\
-         Error.prototype['%init'] = function (message, options) { if (message !== undefined) this.message = String(message); if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) this.cause = options.cause; };\n\
+         Error.prototype['\\0init'] = function (message, options) { if (message !== undefined) this.message = String(message); if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) this.cause = options.cause; };\n\
          for (const k of [TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError]) { k.prototype = Object.create(Error.prototype); k.prototype.constructor = k; }\n\
          TypeError.prototype.name = 'TypeError'; RangeError.prototype.name = 'RangeError'; ReferenceError.prototype.name = 'ReferenceError';\n\
-         SyntaxError.prototype.name = 'SyntaxError'; EvalError.prototype.name = 'EvalError'; URIError.prototype.name = 'URIError';\n",
+         SyntaxError.prototype.name = 'SyntaxError'; EvalError.prototype.name = 'EvalError'; URIError.prototype.name = 'URIError';\n\
+         for (const k of [Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError]) k.name = k.prototype.name;\n",
     ),
     (
         "Date",
@@ -253,7 +280,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
            const pad = (n, w) => String(n).padStart(w, '0');\n\
            class Date {\n\
              constructor(...a) {\n\
-               if (a.length === 0) this.t = Math.floor(host.clock() * 1000);\n\
+               if (a.length === 0) this.t = Math.floor(host.epoch() * 1000);\n\
                else if (a.length === 1) {\n\
                  const v = a[0];\n\
                  this.t = typeof v === 'string' ? Date.parse(v) : typeof v === 'object' && v !== null ? v.t : Number(v);\n\
@@ -310,7 +337,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
            P.toLocaleDateString = function () { const p = parts(this.t); return p.month + '/' + p.day + '/' + p.year; };\n\
            P.toLocaleTimeString = function () { return clock12(parts(this.t)); };\n\
            P.toLocaleString = function () { const p = parts(this.t); return p.month + '/' + p.day + '/' + p.year + ', ' + clock12(p); };\n\
-           Date.now = () => Math.floor(host.clock() * 1000);\n\
+           Date.now = () => Math.floor(host.epoch() * 1000);\n\
            Date.UTC = (y, m = 0, d = 1, h = 0, mi = 0, s = 0, ms = 0) => {\n\
              y += Math.floor(m / 12);\n\
              m = ((m % 12) + 12) % 12;\n\
@@ -386,7 +413,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype",
+        "Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array",
         r#"(function () {
   const g = __host.globals();
   const ext = (kind) => { const k = '\0builtin' + kind; if (g[k] === undefined) g[k] = {}; return g[k]; };
@@ -404,9 +431,12 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     for (let i = 0; i < o.length; i++) out.push(o[i]);
     return out;
   };
-  ext(1)['%get'] = function (key) { return function (...args) { return listed(this)[key](...args); }; };
-  ext(0)['%get'] = function (key) { return function (...args) { return String(this)[key](...args); }; };
-  Object.prototype = {
+  const internal = (key) => typeof key === 'string' && key.charCodeAt(0) === 0;
+  ext(1)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return listed(this)[key](...args); }; };
+  ext(0)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return String(this)[key](...args); }; };
+  Object.prototype = ext(9);
+  for (const [kind, type] of [[0, String], [1, Array], [2, Map], [3, Set], [4, Function], [5, Number], [7, Promise], [9, Object], [10, Boolean]]) ext(kind).constructor = type;
+  Object.assign(Object.prototype, {
     toString() {
       const v = this;
       let tag = 'Object';
@@ -426,7 +456,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     valueOf() { return this; },
     toLocaleString() { return String(this); },
     isPrototypeOf(o) { let p = Object.getPrototypeOf(o); while (p !== undefined && p !== null) { if (p === this) return true; p = Object.getPrototypeOf(p); } return false; },
-  };
+  });
 })();
 "#,
     ),
@@ -485,6 +515,14 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         "__host.globals().queueMicrotask = function (f) { Promise.resolve().then(f); };\n",
     ),
     ("globalThis", "__host.globals().globalThis = __host.globals();\n"),
+    (
+        "performance",
+        "(function () {\n\
+           const host = __host;\n\
+           const start = host.monotonic();\n\
+           host.globals().performance = { timeOrigin: host.epoch() * 1000, now: () => (host.monotonic() - start) * 1000 };\n\
+         })();\n",
+    ),
     (
         "defineProperty|defineProperties|Reflect",
         r#"Object.defineProperty = function (o, k, d) {
@@ -623,7 +661,7 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
   const attempt = (f) => { try { f(); return true; } catch (e) { return false; } };
   g.Reflect = {
     get: (o, k, receiver) => host.rget(o, k),
-    set: (o, k, v) => attempt(() => host.rset(o, k, v)),
+    set: (o, k, v) => { try { return host.rset(o, k, v); } catch (e) { return false; } },
     has: (o, k) => host.rhas(o, k),
     apply: (f, thisArg, args) => host.rapply(f, thisArg, args),
     construct: (f, args) => host.rconstruct(f, args),
@@ -763,6 +801,20 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
   return { value: o[k], writable: !frozen, enumerable: true, configurable: !sealed };
 };
 Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of Object.keys(o)) r[k] = Object.getOwnPropertyDescriptor(o, k); return r; };
+"#,
+    ),
+    (
+        "getOwnPropertyNames|ownKeys",
+        r#"(function () {
+  const names = Object.getOwnPropertyNames;
+  Object.getOwnPropertyNames = function (o) {
+    const h = typeof o === 'object' && o !== null ? o['\0h'] : undefined;
+    if (h !== undefined) return h.ownKeys !== undefined ? h.ownKeys(o['\0t']).filter((k) => typeof k === 'string') : Object.getOwnPropertyNames(o['\0t']);
+    const found = names(o);
+    if (Array.isArray(o) || typeof o === 'string') found.push('length');
+    return found;
+  };
+})();
 "#,
     ),
     (
@@ -915,5 +967,127 @@ Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of 
     (
         "Object.is",
         "Object.is = function (a, b) { return a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b); };\n",
+    ),
+    (
+        "using",
+        r#"__host.globals().__use = function (list, value, waits) {
+  if (value === null || value === undefined) return value;
+  let method = waits ? value['Symbol.asyncDispose'] : undefined;
+  if (method === undefined) method = value['Symbol.dispose'];
+  if (typeof method !== 'function') throw new TypeError('the value of a using declaration has no dispose method');
+  list.push([value, method]);
+  return value;
+};
+__host.globals().__dispose = function (list, failed, error) {
+  let pending = failed, failure = error;
+  for (let i = list.length - 1; i >= 0; i--) {
+    try { list[i][1].call(list[i][0]); } catch (e) {
+      failure = pending && typeof SuppressedError === 'function' ? new SuppressedError(e, failure, 'An error was suppressed during disposal.') : e;
+      pending = true;
+    }
+  }
+  if (pending) throw failure;
+};
+__host.globals().__disposeAsync = async function (list, failed, error) {
+  let pending = failed, failure = error;
+  for (let i = list.length - 1; i >= 0; i--) {
+    try { await list[i][1].call(list[i][0]); } catch (e) {
+      failure = pending && typeof SuppressedError === 'function' ? new SuppressedError(e, failure, 'An error was suppressed during disposal.') : e;
+      pending = true;
+    }
+  }
+  if (pending) throw failure;
+};
+"#,
+    ),
+    (
+        "#",
+        r#"(function () {
+  let count = 0;
+  __host.globals().__privateKey = function (name) { count++; return '#' + name + '\u0001' + count; };
+})();
+"#,
+    ),
+    (
+        "@",
+        r#"(function () {
+  const g = __host.globals();
+  const calls = (f) => typeof f === 'function';
+  g.__decorate = function (decorators, value, kind, key, hidden, isStatic, initializers, metadata) {
+    const transforms = [];
+    const name = hidden !== undefined ? hidden : typeof key === 'number' ? String(key) : key;
+    for (let i = decorators.length - 1; i >= 0; i--) {
+      const decorator = decorators[i];
+      if (!calls(decorator)) throw new TypeError('decorator is not callable');
+      const access = {};
+      if (kind !== 'setter' && kind !== 'class') access.get = function (o) { return o[key]; };
+      if (kind === 'setter' || kind === 'field' || kind === 'accessor') access.set = function (o, v) { o[key] = v; };
+      const addInitializer = function (f) {
+        if (!calls(f)) throw new TypeError('addInitializer expects a callable');
+        initializers.push(f);
+      };
+      const context = { kind, name, static: isStatic, private: hidden !== undefined, access, addInitializer, metadata };
+      const made = decorator(kind === 'accessor' ? { get: value.get, set: value.set } : value, context);
+      if (made === undefined) continue;
+      if (kind === 'accessor') {
+        if (made === null || (typeof made !== 'object' && !calls(made))) throw new TypeError('accessor decorator must return an object or undefined');
+        if (calls(made.get)) value.get = made.get;
+        if (calls(made.set)) value.set = made.set;
+        if (calls(made.init)) transforms.push(made.init);
+      } else if (!calls(made)) {
+        throw new TypeError((kind === 'field' ? 'field ' : '') + 'decorator must return a function or undefined');
+      } else if (kind === 'field') {
+        transforms.push(made);
+      } else {
+        value = made;
+      }
+    }
+    if (kind === 'field') return transforms;
+    if (kind === 'accessor') value.init = transforms;
+    return value;
+  };
+  g.__transform = function (transforms, value, receiver) {
+    for (let i = 0; i < transforms.length; i++) value = transforms[i].call(receiver, value);
+    return value;
+  };
+  g.__defineMetadata = function (target, metadata) {
+    Object.defineProperty(target, Symbol.metadata, { value: metadata, writable: false, enumerable: false, configurable: true });
+  };
+  g.__setParent = function (home, receiver, key, value, strict) {
+    const parent = Object.getPrototypeOf(home);
+    if (parent === null || parent === undefined) throw new TypeError('Cannot set properties of a null super base');
+    if (!Reflect.set(parent, key, value, receiver) && strict) throw new TypeError("Cannot assign to read only property '" + String(key) + "'");
+  };
+  g.__runInitializers = function (list, receiver) {
+    for (let i = 0; i < list.length; i++) list[i].call(receiver);
+  };
+  g.__metadata = function (parent) {
+    const inherited = parent === undefined || parent === null ? undefined : parent[Symbol.metadata];
+    return Object.create(inherited === undefined ? null : inherited);
+  };
+})();
+"#,
+    ),
+    (
+        "getPrototypeOf",
+        r#"(function () {
+  const explicit = Object.getPrototypeOf;
+  Object.getPrototypeOf = Reflect.getPrototypeOf = function (v) {
+    const own = explicit(v);
+    if (own !== undefined) return own;
+    if (Array.isArray(v)) return Array.prototype;
+    switch (typeof v) {
+      case 'function': return Function.prototype;
+      case 'string': return String.prototype;
+      case 'number': return Number.prototype;
+      case 'boolean': return Boolean.prototype;
+    }
+    if (v instanceof Map) return Map.prototype;
+    if (v instanceof Set) return Set.prototype;
+    if (v instanceof Promise) return Promise.prototype;
+    return v === Object.prototype ? null : Object.prototype;
+  };
+})();
+"#,
     ),
 ];

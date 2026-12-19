@@ -6,8 +6,8 @@ header, with closers (`}`, `end`) on their own line: the minimizer removes whole
 
 from gen import M, S
 
-EXT = {'js': '.js', 'py': '.py', 'luau': '.luau', 'gd': '.gd', 'cs': '.cs'}
-COMMENT = {'js': '//', 'py': '#', 'luau': '--', 'gd': '#', 'cs': '//'}
+EXT = {'js': '.js', 'py': '.py', 'luau': '.luau', 'gd': '.gd'}
+COMMENT = {'js': '//', 'py': '#', 'luau': '--', 'gd': '#'}
 
 
 def assigned_globals(stmts, out):
@@ -315,141 +315,6 @@ class JS(Brace):
     def main(self):
         self.body_fn(0, 'function main()', self.p.main)
         self.ln(0, 'main();')
-
-
-class CS(Brace):
-    INT = 'long'
-    H = {'out': 'Out', 'nz': 'Nz', 'lsum': 'Lsum', 'chk': 'Chk'}
-    TY = {'int': 'long', 'bool': 'bool', 'str': 'string', 'fn': 'Func<long, long>', 'obj': 'K'}
-
-    def klass(self, m):
-        return [(1, 'class K {'), (2, 'public long x;'), (2, 'public long y;'), (2, 'public K(long x, long y) {'),
-                (3, 'this.x = x;'), (3, 'this.y = y;'), (2, '}'), (2, 'public long m(long a) {'), (3, f'return {m};'),
-                (2, '}'), (1, '}')]
-
-    def x_lit(self, e):
-        v = e.a[0]
-        return f'({v}L)' if v < 0 else f'{v}L'
-
-    def x_md(self, e):
-        return f'((({self.x(e.a[0])} % {M}L) + {M}L) % {M}L)'
-
-    def x_div(self, e):
-        op, a, b = e.a[0], self.x(e.a[1]), self.x(e.a[2])
-        return {'fdiv': f'Fdiv({a}, {b})', 'fmod': f'Fmod({a}, {b})', 'tdiv': f'({a} / {b})', 'tmod': f'({a} % {b})'}[op]
-
-    def x_cmp(self, e):
-        return f'({self.x(e.a[1])} {e.a[0]} {self.x(e.a[2])})'
-
-    def x_tern(self, e):
-        return f'({self.x(e.a[0])} ? {self.x(e.a[1])} : {self.x(e.a[2])})'
-
-    def x_b2i(self, e):
-        return f'({self.x(e.a[0])} ? 1L : 0L)'
-
-    def x_ncall(self, e):
-        return f'new List<long> {{ {self.x(e.a[1])} }}.ConvertAll(new Converter<long, long>({e.a[0]}))[0]'
-
-    def x_idx(self, e):
-        return f'{e.a[0]}[(int){self.x(e.a[1])}]'
-
-    def x_len(self, e):
-        return f'{e.a[0]}.Count'
-
-    def x_slen(self, e):
-        return f'{self.x(e.a[0])}.Length'
-
-    def x_at(self, e):
-        return f'{e.a[0]}[(int)Fmod({self.x(e.a[1])}, {e.a[0]}.Count)]'
-
-    def x_str(self, e):
-        return f'({self.x(e.a[0])}).ToString()'
-
-    def s_let(self, lvl, n, ty, e):
-        self.ln(lvl, f'{self.TY[ty]} {n} = {self.x(e)};')
-
-    def s_letlist(self, lvl, n, ty, items):
-        if ty == 'fnlist':
-            self.ln(lvl, f'var {n} = new List<Func<long, long>>();')
-        else:
-            self.ln(lvl, f'var {n} = new List<long> {{ {self.xs(items)} }};')
-
-    def s_push(self, lvl, n, e):
-        self.ln(lvl, f'{n}.Add({self.x(e)});')
-
-    def s_setat(self, lvl, n, i, e):
-        self.ln(lvl, f'{n}[(int)Fmod({self.x(i)}, {n}.Count)] = {self.x(e)};')
-
-    def catch(self, lvl, code, ex):
-        self.ln(lvl, f'}} catch (Exception {ex}) {{')
-        self.ln(lvl + 1, f'long {code} = Code({ex});')
-
-    def s_throw(self, lvl, e):
-        self.ln(lvl, f'throw new E({self.x(e)});')
-
-    def s_sort(self, lvl, dst, src, f, x1, x2):
-        self.ln(lvl, f'var {dst} = new List<long>({src});')
-        self.ln(lvl, f'{dst}.Sort((long {x1}, long {x2}) => {f}({x1}, {x2}) ? -1 : ({f}({x2}, {x1}) ? 1 : 0));')
-
-    def s_map(self, lvl, dst, src, f, closure, x):
-        self.ln(lvl, f'var {dst} = {src}.ConvertAll((long {x}) => {f}({x}));')
-
-    def s_filter(self, lvl, dst, src, f, x):
-        self.ln(lvl, f'var {dst} = {src}.FindAll((long {x}) => {f}({x}));')
-
-    def s_letfn(self, lvl, n, x, e):
-        self.ln(lvl, f'Func<long, long> {n} = (long {x}) => {self.x(e)};')
-
-    def prelude(self):
-        for s in [
-            'using System;',
-            'using System.Collections.Generic;',
-            'namespace Prog;',
-            'class E : Exception {',
-            '  public long Code;',
-            '  public E(long c) { Code = c; }',
-            '}',
-            'static class P {',
-            '  static void Out(long x) { Console.WriteLine(x); }',
-            '  static void Out(string x) { Console.WriteLine(x); }',
-            '  static long cks = 7;',
-            f'  static void Chk(long x) {{ cks = (((cks * 31 + x) % {M}) + {M}) % {M}; }}',
-            '  static long Nz(long x) { return x == 0 ? 1 : x; }',
-            '  static long Fdiv(long a, long b) { long q = a / b; if (a % b != 0 && ((a < 0) != (b < 0))) q--; return q; }',
-            '  static long Fmod(long a, long b) { long r = a % b; if (r != 0 && ((r < 0) != (b < 0))) r += b; return r; }',
-            f'  static long Lsum(List<long> a) {{ long h = 7; foreach (long x in a) h = (((h * 31 + x) % {M}) + {M}) % {M}; return h; }}',
-            '  static long Code(Exception x) { for (Exception? e = x; e != null; e = e.InnerException) if (e is E k) return k.Code; throw new Exception("unexpected " + x.GetType().Name); }',
-        ]:
-            self.lines.append(s)
-
-    def global_decl(self, g, v):
-        self.ln(1, f'static long {g} = {v}L;')
-
-    def params(self, f):
-        return ', '.join(f'long {n}' for n, _ in f.params)
-
-    def fn_plain(self, f):
-        self.body_fn(1, f'static {self.TY[f.ret]} {f.name}({self.params(f)})', f.body)
-
-    def fn_mk(self, f):
-        x, e = f.extra['x'], f.extra['expr']
-        self.ln(1, f'static Func<long, long> {f.name}({self.params(f)}) {{')
-        self.ln(2, f'return (long {x}) => {self.x(e)};')
-        self.ln(1, '}')
-
-    def fn_ctr(self, f):
-        x, cnt = f.extra['x'], f.extra['cnt']
-        self.ln(1, f'static Func<long, long> {f.name}({self.params(f)}) {{')
-        self.ln(2, f'long {cnt} = {f.params[0][0]};')
-        self.ln(2, f'return (long {x}) => {{')
-        self.ln(3, f'{cnt} = {self.x(f.extra["step"])};')
-        self.ln(3, f'return {cnt};')
-        self.ln(2, '};')
-        self.ln(1, '}')
-
-    def main(self):
-        self.body_fn(1, 'public static void Main()', self.p.main)
-        self.ln(0, '}')
 
 
 class Indent(Base):
@@ -920,7 +785,7 @@ class LUAU(Base):
         self.ln(0, 'main()')
 
 
-RENDERERS = {'js': JS, 'py': PY, 'luau': LUAU, 'gd': GD, 'cs': CS}
+RENDERERS = {'js': JS, 'py': PY, 'luau': LUAU, 'gd': GD}
 
 
 def render(p):

@@ -36,11 +36,11 @@ impl Interp {
             Err(e) => return Err(self.syntax_error(&e.msg, filename, e.line, Some(e.col), text)),
         };
         if module.body.len() == 1 {
-            if let StmtKind::Expr(e) = &module.body[0].kind {
-                return match crate::compile::compile_eval(e, filename) {
-                    Ok(c) => Ok(c),
-                    Err(e) => Err(self.syntax_error(&e.msg, filename, e.line, None, text)),
-                };
+            if let StmtKind::Expr(_) = &module.body[0].kind {
+                return crate::ir::bytecode(module, filename, crate::ir::Mode::Eval).map_err(|e| match e {
+                    crate::ir::Refusal::Syntax(f) => self.syntax_error(&f.msg, filename, f.line, None, text),
+                    crate::ir::Refusal::Other(msg) => self.new_exc_str("SystemError", &msg),
+                });
             }
         }
         Err(self.syntax_error("invalid syntax", filename, 1, None, text))

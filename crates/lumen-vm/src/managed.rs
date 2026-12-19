@@ -141,7 +141,12 @@ pub struct Metrics {
     pub owners: u32,
 }
 
+/// `repr(C)` keeps [`Context::call_stack`] the first word, where compiled code finds it.
+#[repr(C)]
 pub struct Context {
+    /// The call stack of the open module, or null.
+    #[cfg(feature = "aot-dynamic")]
+    call_stack: Cell<*mut crate::aot_abi::dynamic::CallStack>,
     heap: Heap<Payload>,
     // Boxes point back to heap. Never form &mut Context with live boxes.
     workspace: RefCell<Workspace<Payload>>,
@@ -284,6 +289,8 @@ pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut C
         #[cfg(any(feature = "aot-call", feature = "aot-resume"))]
         depth: Cell::new(0),
         #[cfg(feature = "aot-dynamic")]
+        call_stack: Cell::new(core::ptr::null_mut()),
+        #[cfg(feature = "aot-dynamic")]
         dynamic: core::cell::OnceCell::new(),
         #[cfg(feature = "aot-dynamic")]
         pace: Cell::new((0, 0)),
@@ -320,6 +327,7 @@ pub unsafe extern "C" fn lumen_v1_context_close(raw: *mut Context) -> u32 {
         if ctx.dynamic.get().is_some_and(|s| !s.activations.borrow().is_empty()) { return LIVE; }
         // SAFETY: the checks above leave no running call, and the owner thread
         // holds no reference into the state while it is taken.
+        (*raw).call_stack.set(core::ptr::null_mut());
         drop((*raw).dynamic.take());
     }
     let ctx = &*raw;

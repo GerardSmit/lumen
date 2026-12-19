@@ -274,6 +274,11 @@ impl CollectHost<Object> for JsCollect<'_> {
         });
         // A proxy's target and handler are edges of the proxy object (traced when it is marked),
         // so a cycle through them (a `vm` context's global proxy) is collectable.
+        for cells in interp.mapped_cells.values() {
+            for cell in cells.iter().flatten() {
+                c.edge(cell);
+            }
+        }
         for (t, h) in interp.proxies.values() {
             for v in [t, h] {
                 if let Value::Obj(o) = v {
@@ -571,6 +576,7 @@ impl CollectHost<Object> for JsCollect<'_> {
             async_gen_busy,
             async_gen_queue,
             mapped_arguments,
+            mapped_cells,
             deferred_ns,
             module_ns,
             gc_pins
@@ -676,6 +682,11 @@ impl Interp {
     }
 
     fn trace_anchor_edges(&self, ptr: usize, m: &mut Marker<Object>, scopes: &mut Vec<ScopePtr>) {
+        if let Some(cells) = self.mapped_cells.get(&ptr) {
+            for cell in cells.iter().flatten() {
+                m.mark(cell);
+            }
+        }
         if let Some((t, h)) = self.proxies.get(&ptr) {
             for v in [t, h] {
                 if let Value::Obj(c) = v {
@@ -709,6 +720,7 @@ impl Interp {
     fn gc_anchors(&self, host_owners: &[usize]) -> FastSet<usize> {
         let mut out = Vec::new();
         out.extend(self.proxies.keys().copied());
+        out.extend(self.mapped_cells.keys().copied());
         self.lang.intrinsic_anchors(&mut out);
         if self.multi_realm() {
             out.extend(self.realms.iter().filter(|(_, r)| r.collectable).map(|(k, _)| *k));
@@ -803,6 +815,7 @@ impl Interp {
         shrink(&mut self.temporal);
         shrink(&mut self.shared_buffers);
         shrink(&mut self.mapped_arguments);
+        shrink(&mut self.mapped_cells);
         shrink(&mut self.deferred_ns);
         shrink(&mut self.module_ns);
         shrink(&mut self.async_gen_queue);
@@ -916,6 +929,7 @@ mod tests {
             shared_buffers,
             generators,
             mapped_arguments,
+            mapped_cells,
             deferred_ns,
             module_ns,
             gc_pins

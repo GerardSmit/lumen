@@ -42,61 +42,6 @@ pub type Suspend = lumen_vm::exec::Suspend<Value>;
 struct Handoff(Resume);
 unsafe impl Send for Handoff {}
 
-/// Where a suspended JS body (bytecode [`VmCoro`](crate::bytecode::VmCoro) or ahead-of-time
-/// native code) is parked, from the op at or before its pc.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Parked {
-    /// Before the first statement of a generator (or an async body not yet started).
-    Start,
-    /// At an `await`: the resume value is the settled result.
-    Await,
-    /// At a `yield`: the resume pushes `[received, returning]`.
-    Yield,
-    /// At a `yield*` step: the resume pushes `[received, mode]` and re-runs it.
-    Delegate,
-}
-
-/// Deliver `signal` to a body that has run before and is parked at `parked`: push what its
-/// resume op expects onto its operand stack, raise a throw at the suspension (a rejected await,
-/// `gen.throw(e)`), or complete it without running (`return(v)` outside a `yield`).
-pub(crate) fn deliver(
-    parked: Parked,
-    signal: Resume,
-    stack: &mut Vec<Value>,
-) -> lumen_vm::exec::Delivery<Value> {
-    use lumen_vm::exec::Delivery;
-    let run = Delivery::Run {
-        pending_throw: None,
-    };
-    match signal {
-        Resume::Next(v) => {
-            match parked {
-                Parked::Yield => stack.extend([v, Value::Bool(false)]),
-                Parked::Delegate => stack.extend([v, Value::Num(0.0)]),
-                // The settled value of the await we parked at.
-                _ => stack.push(v),
-            }
-            run
-        }
-        Resume::Throw(e) if parked == Parked::Delegate => {
-            stack.extend([e, Value::Num(1.0)]);
-            run
-        }
-        Resume::Throw(e) => Delivery::Run {
-            pending_throw: Some(e),
-        },
-        Resume::Return(v) if parked == Parked::Yield => {
-            stack.extend([v, Value::Bool(true)]);
-            run
-        }
-        Resume::Return(v) if parked == Parked::Delegate => {
-            stack.extend([v, Value::Num(2.0)]);
-            run
-        }
-        Resume::Return(v) => Delivery::Finish(Suspend::Done(v)),
-    }
-}
-
 /// A `*mut Interp` carried to the generator thread. Sound only under the strict ping-pong handoff:
 /// when the generator thread dereferences it the driver is parked (not touching the interpreter),
 /// and vice versa, so the two `&mut` reborrows are never *used* concurrently.
@@ -146,11 +91,13 @@ pub fn in_async_gen() -> bool {
 
 /// The driver side of one coroutine, stored on the generator object in `Interp.generators`. Either
 /// an OS-thread-backed coroutine (generators, and async bodies the bytecode compiler declined) or a
-/// frame-based one (bytecode [`VmCoro`](crate::bytecode::VmCoro), ahead-of-time native code) —
+/// frame-based one (code that Lumen IR wrote, ahead-of-time native code) —
 /// all implement [`lumen_vm::exec::Resumable`], so `drive_async`/`drive_generator` are agnostic.
 pub enum Coroutine {
     Thread(ThreadCoro),
-    Vm(crate::bytecode::VmCoro),
+    /// A body that Lumen IR wrote, on a thread of the shared loop.
+    #[cfg(feature = "compiler")]
+    Ir(Box<crate::ir::suspend::IrCoro>),
 }
 
 impl Coroutine {
@@ -161,7 +108,8 @@ impl Coroutine {
         let started = self.started();
         let frame = match self {
             Coroutine::Thread(c) => &c.frame,
-            Coroutine::Vm(c) => &c.frame,
+            #[cfg(feature = "compiler")]
+            Coroutine::Ir(c) => &c.frame,
         };
         // An await job can be drained while a different document is entered.
         // Every module step, including resumed steps, uses its captured settings.
@@ -178,7 +126,8 @@ impl Coroutine {
         let pushed = i.enter_resume_frame(frame, started);
         let s = i.with_script_entry(|i| match self {
             Coroutine::Thread(c) => c.resume(i, signal),
-            Coroutine::Vm(c) => c.resume(i, signal),
+            #[cfg(feature = "compiler")]
+            Coroutine::Ir(c) => c.resume(i, signal),
         });
         i.leave_resume_frame(pushed);
         if let Some(saved) = saved_realm { i.restore_realm(&saved); }
@@ -188,7 +137,8 @@ impl Coroutine {
     pub(crate) fn set_frame(&mut self, frame: crate::interpreter::stack_trace::ResumeFrame) {
         match self {
             Coroutine::Thread(c) => c.frame = frame,
-            Coroutine::Vm(c) => c.frame = frame,
+            #[cfg(feature = "compiler")]
+            Coroutine::Ir(c) => c.frame = frame,
         }
     }
     /// Whether the body has finished (further resumes are no-ops).
@@ -196,7 +146,8 @@ impl Coroutine {
     pub fn done(&self) -> bool {
         match self {
             Coroutine::Thread(c) => c.done(),
-            Coroutine::Vm(c) => c.done(),
+            #[cfg(feature = "compiler")]
+            Coroutine::Ir(c) => c.done(),
         }
     }
     /// Whether the first resume has happened (distinguishes suspendedStart from a suspended yield).
@@ -204,22 +155,12 @@ impl Coroutine {
     pub fn started(&self) -> bool {
         match self {
             Coroutine::Thread(c) => c.started(),
-            Coroutine::Vm(c) => c.started(),
+            #[cfg(feature = "compiler")]
+            Coroutine::Ir(c) => c.started(),
         }
     }
 }
 
-impl Resumable<Interp, Value> for crate::bytecode::VmCoro {
-    fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
-        crate::bytecode::VmCoro::resume(self, i, signal)
-    }
-    fn done(&self) -> bool {
-        crate::bytecode::VmCoro::done(self)
-    }
-    fn started(&self) -> bool {
-        crate::bytecode::VmCoro::started(self)
-    }
-}
 
 impl Resumable<Interp, Value> for ThreadCoro {
     fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {

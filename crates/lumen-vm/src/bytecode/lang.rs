@@ -536,8 +536,7 @@ pub trait Lang: Sized + 'static {
     }
 
     /// The language keeps state per frame ([`Lang::frame_enter`] / [`Lang::frame_leave`]: a
-    /// receiver, an activation environment, the engine's own call bookkeeping). Such a
-    /// language does not emit `TailCall`.
+    /// receiver, an activation environment, the engine's own call bookkeeping).
     const FRAME_HOOKS: bool = false;
     /// A frame was pushed for a call of a closure (only with [`Lang::FRAME_HOOKS`]), before
     /// its first instruction runs. The hook may write the frame's registers
@@ -546,6 +545,20 @@ pub trait Lang: Sized + 'static {
     fn frame_enter(&mut self, th: &mut Thread<Self>, at: FrameEntry) -> Result<(), Self::Value> {
         let _ = (th, at);
         Ok(())
+    }
+    /// Whether a `TailCall` may replace the innermost frame now (only with [`Lang::FRAME_HOOKS`]).
+    /// When it may not, it calls as `Call` does, wanting every result, and the `Return` after it
+    /// passes them on.
+    fn tail_call_ok(&mut self, th: &Thread<Self>) -> bool {
+        let _ = th;
+        true
+    }
+    /// [`Lang::frame_enter`] of a frame a `TailCall` pushed in place of the innermost one (only
+    /// with [`Lang::FRAME_HOOKS`]). The replaced frame is already off the thread and gets no
+    /// [`Lang::frame_leave`]: the language drops its state for it here, once the new frame's is
+    /// in place. On an error the replaced frame comes back and its state must still be there.
+    fn frame_tail(&mut self, th: &mut Thread<Self>, at: FrameEntry) -> Result<(), Self::Value> {
+        self.frame_enter(th, at)
     }
     /// The innermost frame is about to be popped (only with [`Lang::FRAME_HOOKS`]): it
     /// returns the `n` values at slot `src` (`ret`, which the hook may rewrite in place), or it
@@ -902,16 +915,6 @@ pub trait Lang: Sized + 'static {
     /// the language's exception path.
     const CONSTANT_FLOAT_DIVISION: bool = false;
 
-    /// A signed 64-bit lane wraps on negation and MIN / -1. Shift counts
-    /// are taken modulo 64. Division rounding is still given by the JIT spec.
-    #[cfg(feature = "aot-integers")]
-    const WRAPPING_I64: bool = false;
-
-    /// Pure integer extensions otherwise delegated to a hosted helper.
-    /// Operands are B and C (only B for complement), destination is A.
-    #[cfg(feature = "aot-integers")]
-    fn wrapping_op(_i: &Insn) -> Option<super::jit::llvm::WrappingOp> { None }
-
     /// Equality tests native code decides inline (see [`EqSpec`]); `None` leaves every test of
     /// values that are not both numbers to the helper.
     #[cfg(feature = "jit")]
@@ -1137,24 +1140,6 @@ pub trait Lang: Sized + 'static {
     #[cfg(feature = "jit")]
     fn jit_can_adopt_pin(&self, _owner: &Self::Value) -> bool {
         false
-    }
-    /// Prove bounded, statically bound numeric callees for LLVM. The default
-    /// keeps ordinary dispatch at every site.
-    #[cfg(feature = "llvm")]
-    fn llvm_calls(&mut self, _p: &Proto<Self>) -> super::jit::llvm::KernelCalls {
-        Default::default()
-    }
-    /// Recheck live method identity and any instrumentation or initialization
-    /// state immediately before entering a specialized managed call.
-    #[cfg(feature = "llvm")]
-    fn llvm_can_call(&self, _callee: &Self::Value, _expected: &Self::Value) -> bool {
-        false
-    }
-    /// Storage for a reference-free result, valid until the next call.
-    /// Must not call user code, collect or move the register stack.
-    #[cfg(feature = "llvm")]
-    fn llvm_value_buffer(&mut self, _bytes: usize) -> usize {
-        unreachable!("aggregate call result without an LLVM value buffer")
     }
     /// A boxed scalar operation that can replace an extension leaf when
     /// operand tags match. Other inputs still reach the original leaf.

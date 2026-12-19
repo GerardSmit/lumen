@@ -13,15 +13,9 @@ doctest = false
 workspace = true
 
 [features]
-default = ["jit", "llvm"]
+default = ["jit"]
 jit = ["lumen-vm/jit"]
-llvm = ["jit", "lumen-vm/llvm"]
-aot-lowering = ["llvm", "lumen-vm/aot-lowering"]
-aot-dynamic = ["aot-lowering", "lumen-vm/aot-dynamic-lowering"]
-aot-builtins =["llvm", "lumen-vm/aot-builtins"]
-aot-control = ["aot-lowering", "lumen-vm/aot-control"]
-aot-suspension = ["aot-lowering", "lumen-vm/aot-suspension"]
-aot-delegation = ["aot-suspension", "lumen-vm/aot-delegation"]
+aot-dynamic = ["jit", "lumen-vm/aot-dynamic-lowering"]
 gc-embedded = ["lumen-vm/gc-embedded"]
 gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 
@@ -29,7 +23,7 @@ gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 lumen-bind = { path = "../lumen-bind" }
 lumen-common = { path = "../lumen-common", default-features = false, features = ["lua-patterns", "printf", "strftime"] }
 lumen-os = { path = "../lumen-os", default-features = false }
-lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted"] }
+lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted", "ir"] }
 
 [[test]]
 name = "jit"

@@ -437,7 +437,6 @@ impl Builder {
                 derived,
                 instance_initializers: initializers,
                 private_members: members,
-                field_code: crate::interpreter::class_fields::FieldCode::new(),
                 plan: Default::default(),
             },
         );

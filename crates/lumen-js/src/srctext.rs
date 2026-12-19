@@ -33,37 +33,14 @@ impl MappedText {
         let text: &'static str = unsafe { &*(text as *const str) };
         Some(MappedText { text, _owner: owner })
     }
-
-    pub fn as_str(&self) -> &str {
-        self.text
-    }
 }
 
 pub struct DynSrc {
     head: Box<str>,
     body: LStr,
-    #[cfg(feature = "typed")]
-    jsdoc: std::cell::OnceCell<Option<Box<crate::typescript::TypeTable>>>,
 }
 
 impl DynSrc {
-    /// CommonJS loads JavaScript through the Function constructor. Its JSDoc
-    /// describes the file body, while function ranges include the virtual head.
-    #[cfg(feature = "typed")]
-    pub(crate) fn jsdoc_at(&self, start: u32, end: u32) -> Option<&crate::typescript::FnTypes> {
-        use crate::typescript::{analyze, AnalyzeOptions, Lang};
-        let start = start.checked_sub(self.head.len() as u32)?;
-        let table = self.jsdoc.get_or_init(|| {
-            let body = self.body.as_str();
-            if !body.contains("/**") {
-                return None;
-            }
-            let opts = AnalyzeOptions { lang: Lang::Js, ..Default::default() };
-            Some(Box::new(analyze(body, &opts).ok()?.table))
-        });
-        table.as_ref()?.fn_at(start).filter(|f| f.end == end - self.head.len() as u32)
-    }
-
     fn parts(&self) -> [&str; 3] {
         [&self.head, self.body.as_str(), DYN_TAIL]
     }
@@ -138,8 +115,6 @@ impl Src {
         Src::Dyn(Rc::new(DynSrc {
             head: head.into_boxed_str(),
             body,
-            #[cfg(feature = "typed")]
-            jsdoc: Default::default(),
         }))
     }
 
@@ -152,6 +127,7 @@ impl Src {
     }
 
     /// The contiguous text of a source that is one string (every typed / JSX parse).
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     pub fn flat(&self) -> &Rc<str> {
         match self {
             Src::Flat(s) => s,
@@ -160,6 +136,7 @@ impl Src {
         }
     }
 
+    #[cfg(test)]
     pub fn is_rc(&self, rc: &Rc<str>) -> bool {
         matches!(self, Src::Flat(s) if Rc::ptr_eq(s, rc))
     }

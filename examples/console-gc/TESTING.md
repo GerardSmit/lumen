@@ -5,14 +5,13 @@ more consoles. Use [run_tests.py](run_tests.py) to replay existing images.
 Both default to all eleven targets. Missing emulators, crashes, timeouts,
 unreadable results and failed cases cause a nonzero exit.
 
-The [default suite](cases/suite.json) exercises all six VM frontends
-through JavaScript, TypeScript, Lua, Luau, Python, GDScript, Pascal and
-a compiled C# assembly. Each update runs with native inputs and drives
+The [default suite](cases/suite.json) exercises all five VM frontends
+through JavaScript, TypeScript, Lua, Luau, Python, GDScript and Pascal.
+Each update runs with native inputs and drives
 the [same two-actor scene](scene.c) for 64 frames. The host transfers its
 counted root, polls the GC between calls, verifies positions and checks
 that the graph dies at unload. A second update in each language modifies
-the numeric fields of a managed object. Other cases cover CIL
-integer wraparound, Python loops, packed values, cycle collection and repeated scene loads.
+the numeric fields of a managed object. Other cases cover Python loops, packed values, cycle collection and repeated scene loads.
 
 The guest includes the freestanding Lumen heap, target support code and
 compiled functions. The examples keep managed state in the C and Rust
@@ -24,8 +23,7 @@ language runtime. See the [ownership rules](../../docs/console-gc.md#llvm-owners
 
 Run from the repository root with Python 3.10 or later. For the DS,
 install the [CPU toolchain](README.md#build-and-run-the-cpu-checks),
-[BlocksDS](https://blocksds.skylyrac.net/docs/setup/linux/) and the .NET
-8 SDK or a compatible SDK with its targeting pack. A complete run also
+[BlocksDS](https://blocksds.skylyrac.net/docs/setup/linux/). A complete run also
 needs the other [SDKs](README.md#build-console-applications) and the
 [68000 tools](README.md#experimental-cpus). On Linux with SGDK set
 `M68K_PREFIX=m68k-linux-gnu-` and install the cross GCC and binutils.
@@ -38,7 +36,7 @@ python -B examples/console-gc/run_tests.py --target-dir target/consoles --only d
 ```
 
 Omit `--only` for the whole matrix or pass several names. Use `--gc-only`
-for just the built-in probes without a .NET build or an extra suite.
+for just the built-in probes without an extra suite.
 Use `--lumen` and `--test262-runner` to reuse host executables. To reuse
 a matching set of `--client` archives and precompiled cases, run
 
@@ -52,8 +50,8 @@ On Ubuntu 24.04 x86-64, [setup_linux.py](setup_linux.py) downloads the
 pinned SDKs and emulators for GameCube, Wii, Wii U, 3DS and GBA. It
 installs under a new directory and checks SHA-256 digests before using
 any download. No Docker daemon, system SDK install or firmware is
-required for these tests. Install the [CPU toolchain](README.md#build-and-run-the-cpu-checks),
-.NET and the Python packages above. The corresponding system dependencies
+required for these tests. Install the [CPU toolchain](README.md#build-and-run-the-cpu-checks)
+and the Python packages above. The corresponding system dependencies
 are listed in the [workflow](../../.github/workflows/consoles.yml).
 
 ```sh
@@ -213,7 +211,7 @@ updates `body.x` and returns the new value. The guest checks the return
 value, both fields and the lifetimes of both objects over 64 calls.
 Only one caller handle survives each handoff. A final collection has to
 reclaim both objects. Field order deliberately differs from the Pascal
-and C# declarations.
+declaration.
 
 For a record case use `["record.py", "lumen_integrate", ["F64*"], "F64"]`
 in `functions`, then `{"name":"motion/fields","record":"update"}` in
@@ -228,7 +226,6 @@ guest. Numeric vectors cannot provide pointers.
 | [Python](cases/record.py) | Direct attribute reads and writes |
 | [GDScript](cases/record.gd) | A static function on a plain record |
 | [Pascal](cases/record.pas) | A top-level function with a `var` record parameter and `Double` fields |
-| [CIL](csharp/Body.cs) | A static method with a class argument and instance fields of type `double` |
 
 This is an explicit C binding. Supply the listed doubles in a live array
 for the whole call. A language object with custom getters, overloaded
@@ -352,7 +349,7 @@ language jobs. After building a platform's archives, run the contract
 test with the SDK environment active.
 
 ```sh
-cargo build --locked -p lumen-codegen --example console_contract
+cargo build --locked -p lumen-llvm --example console_contract
 python -B examples/console-gc/contract.py --only ds \
   --compiler target/debug/examples/console_contract --out target/contract/exports
 python -B examples/console-gc/ci.py --target-dir target/contract --only ds \
@@ -404,9 +401,7 @@ and replaces affected floating point operations for Cemu.
 
 The [feature runner](features.py) tries each source example separately
 with the standalone LLVM exporter. [Script fixtures](feature_sources.py)
-cover seven inputs. [C# fixtures](features/Probes.cs) are compiled to IL
-before export. Install .NET 8 targeting packs and the .NET 11 runtime
-for CoreLib resolution. Use the same CLI and console archives as the
+cover seven inputs. Use the same CLI and console archives as the
 language tests. For example, after a DS run use
 
 ```sh
@@ -414,7 +409,7 @@ python -B examples/console-gc/features.py --lumen target/bin/lumen-cli \
   --archive-dir target/consoles --target-dir target/features --only ds
 ```
 
-The workflow has eight language preparation jobs and eleven SDK and
+The workflow has seven language preparation jobs and eleven SDK and
 emulator jobs, each matrix with fail-fast disabled. Each language job
 builds its scalar and managed bitcode and runs its hosted references,
 suspension traces and rejection tests once. It also prepares any
@@ -431,7 +426,7 @@ controls. `exports/features.json` reports the individual programs.
 Larger groups use multiple images with room for four GC controls each.
 
 To prepare Python scalar and storage inputs without an SDK, then
-consume the artifacts from all eight language jobs on one machine, use
+consume the artifacts from all seven language jobs on one machine, use
 
 ```sh
 python -B examples/console-gc/features.py --language python --build "$GITHUB_SHA" \
@@ -524,10 +519,6 @@ on a recursive export. Call the reported start function exactly as
 The [fixture](interop.py) compares state, failure and retry with hosted
 programs. It links several independent programs into one test executable.
 The JS graph checks dependency order, live imports, cycles and failures.
-CIL static fields share one lazy guard per type. Precise constructors run
-before the method body. A `beforefieldinit` method that never touches
-a field can run without the guard. Guarded methods return a status and
-write their last argument only on success.
 
 The caller supplies each `bytes` argument as a borrowed `const uint8_t *`
 and a `uint32_t` length. The probe includes an empty range and an embedded
@@ -565,50 +556,19 @@ Each emitted test object has a `.link.json` report with actual ELF
 imports, function sizes and static references to software double helpers.
 The counts describe relocation sites. They do not measure execution time.
 
-## Managed array experiment
-
-Build the CLI with `llvm-managed` and `cil`. The console archive needs
-`--managed` for these probes. The private ABI is for compiler and runtime
-testing. The only array type accepted in this experiment is a fixed CIL
-`System.Double[]`. A status of zero makes the output valid. On failure
-the caller can take the pending error and the previous output is untouched.
-
-Use the same `Probes.dll` as the [feature run](#standalone-aot-feature-probes).
-The following commands assume the DS and GameCube tools are installed.
-Select a single platform in each command when testing one SDK at a time.
-
-```sh
-python -B examples/console-gc/check.py --lumen target/bin/lumen-cli --client --managed \
-  --target-dir target/consoles --only ds gc
-python -B examples/console-gc/managed.py --lumen target/bin/lumen-cli \
-  --assembly target/features/sources/dotnet/bin/Probes/release/Probes.dll \
-  --archive-dir target/consoles --out target/managed/exports --only ds gc
-python -B examples/console-gc/ci.py --target-dir target/managed --archive-dir target/consoles \
-  --cases target/managed/exports/none --cases target/managed/exports/size --only ds gc
-```
-
-[The CPU controls](managed.py) compare scalar and managed ELFs, maps,
-helper call order and allocation peaks. They repeat the managed call with
-each allocation refused in turn. Each `measurement.json` stores five
-host timings under Unicorn. Device timing requires a physical console.
-[The SDK tests](managed/driver.c) exercise collection while an owner is
-live, rejection after a partial write, both index bounds, a zero-length
-array, one-object budget exhaustion and recovery. Each optimization
-level boots separately. Check the guest report as well as the CPU controls.
-
 ## Bounded storage fixtures
 
-Build the selected frontends with `llvm-number-map,llvm-linq`. Both
-include `llvm-managed`. Run the suite with `--storage --number-map --array-sum`
+Build the selected frontends with `llvm-number-map`, which includes
+`llvm-managed`. Run the suite with `--storage --number-map`
 to include the array, record, text, table and observation services in the
 test archive. The numeric keys can be omitted from archives used for
 other suites. This also works on the separate 68000 build.
-Run `features.py` first. Its source files and
-managed assembly are the inputs for both the hosted and native comparisons.
+Run `features.py` first. Its source files are the inputs for both the
+hosted and native comparisons.
 
 ```sh
 python -B examples/console-gc/numeric_reference.py --lumen target/bin/lumen-cli \
-  --assembly target/features/sources/dotnet/bin/Probes/release/Probes.dll --out target/reference
+  --out target/reference
 python -B examples/console-gc/storage.py --lumen target/bin/lumen-cli \
   --sources target/features/sources --out target/storage/exports --only ds
 python -B examples/console-gc/ci.py --target-dir target/storage --archive-dir target/consoles \
@@ -624,26 +584,18 @@ per-entry bitcode and declarations, the native link map and the guest
 verdict. A missing result remains untested. The managed stage fails when
 a required export regresses.
 
-The JavaScript, TypeScript and C# collection cases test replacement,
+The JavaScript and TypeScript collection cases test replacement,
 membership, count and numeric retrieval. The set probes add repeated
 zero signs and NaNs. A direct C control checks missing reads, out-of-space
 writes, equality across NaN payloads, and handle type errors. Rejection
 witnesses cover unknown keys in JavaScript, wrong methods, custom
 constructors and unproved key types.
 
-The C# `List<double>` fixture reads the count before and after an alias
-adds an item, then replaces an element through the indexer. LINQ cases
-check empty sums, a mean before list growth, and enumeration order when
-a large magnitude would absorb a small addend. Reading a reserved slot
-before insertion and averaging an empty list must fail compilation.
-
 The Unicode cases distinguish byte length (Lua and Luau), code points
-(Python and GDScript) and UTF-16 code units (JavaScript, TypeScript,
-Pascal and C#). Inputs cover an empty string, a supplementary character
-and an accented character. C# also includes an embedded zero. The
-compiler must reject an unpaired C# surrogate for this storage profile,
-a user-defined `get_Length`, a shadowed Python `len` and a numeric
-argument passed to it.
+(Python and GDScript) and UTF-16 code units (JavaScript, TypeScript and
+Pascal). Inputs cover an empty string, a supplementary character and an
+accented character. The compiler must reject a shadowed Python `len` and
+a numeric argument passed to it.
 
 The direct C tests exercise seven additional behaviors, including a detached
 cycle, replacement at table capacity, invalid UTF-8 and bounds failures.
@@ -703,8 +655,8 @@ the same read-only constants as the hosted Math and Number objects.
 ### Signed integer output
 
 `llvm-output` accepts a named `output` import on a closed GDScript
-or CIL procedure with no arguments. Declare exactly one `i64` for
-GDScript `print` or `i32` for C# `Console.WriteLine`, result `void`,
+procedure with no arguments. Declare exactly one `i64` for
+GDScript `print`, result `void`,
 and `nounwind` true. Selecting an import affects just that export.
 The host supplies the output policy. For example, an unshadowed
 GDScript print on a stateless class uses this program file.
@@ -796,9 +748,7 @@ each language probe. The report credits a closure or handler only when
 the corresponding call image returned a guest verdict. A missing image,
 a compiler error and a wrong result stay distinguishable.
 
-Use the subtraction variants to detect argument permutation. The C#
-receiver also has a same-name public method with a different result.
-Only an interface call selects the intended body. Five handlers that
+Use the subtraction variants to detect argument permutation. Five handlers that
 discard an error check negative zero, NaN and allocation refusal in
 addition to the hosted vectors. The driver fills the one-object
 budget before throwing. The resource status must escape the catch,
@@ -807,8 +757,7 @@ keep the output untouched and leave the existing owner live.
 ## Host-driven suspension
 
 Use `llvm-delegation` for the CLI and `--suspension` for the archive.
-They can be combined with `llvm-control` and `--calls`. Rebuild the C#
-fixtures through `features.py` before collecting the reference.
+They can be combined with `llvm-control` and `--calls`.
 
 ```sh
 python -B examples/console-gc/suspension.py --lumen target/bin/lumen-cli \
@@ -965,7 +914,7 @@ reaches half the 2 GiB limit. This accounts for suspended coroutine stacks that 
 heap allocation counter cannot see.
 The summary job combines the `emulator-*` artifacts. Its table shows
 the outcome of each stage and the passed and reported cases by
-language and console. C# uses the `cil` cases. The Test262 row covers
+language and console. The Test262 row covers
 the numeric adapter only. Full hosted Test262 counts appear separately
 when available. CPU checks do not count as emulator passes. A dash means
 no result, ERR indicates a missing or failed boot, and partial counts

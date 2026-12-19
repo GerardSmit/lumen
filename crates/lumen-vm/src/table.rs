@@ -20,7 +20,6 @@ pub mod entry_vec;
 pub mod ordered_map;
 #[cfg(feature = "hosted")]
 pub mod packed_vec;
-#[cfg(feature = "hosted")]
 pub mod record;
 #[cfg(feature = "hosted")]
 pub mod shapes;
@@ -35,7 +34,6 @@ pub use entry_vec::EntryVec;
 pub use ordered_map::{Entry, KeyEq, Lookup, OrderedMap, Vacant};
 #[cfg(feature = "hosted")]
 pub use packed_vec::{DenseSlot, PackedVec};
-#[cfg(feature = "hosted")]
 pub use record::RecordCache;
 #[cfg(feature = "hosted")]
 pub use shapes::{Shape, ShapeKeys, ShapeTable, ShapeTableCensus};

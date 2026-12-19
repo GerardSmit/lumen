@@ -23,15 +23,10 @@ iced-x86 = { version = "1", default-features = false, features = ["std", "decode
 wasmprinter = "0.2"
 
 [features]
-default = ["llvm"]
-llvm = []
-# Recognize parallel loop-carried fields before LLVM instruction selection.
-llvm-loop-simd = ["llvm"]
+default = []
+# Seeded random IR generators for differential tests in other crates.
+random = []
 standalone-object = ["dep:object"]
-
-[[example]]
-name = "console_contract"
-required-features = ["llvm"]
 
 [lints]
 workspace = true

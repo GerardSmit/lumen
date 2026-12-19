@@ -149,10 +149,7 @@ What this says:
 | Need | In Lumen today |
 |---|---|
 | Source positions without PDBs | Every prototype carries `(pc, line)` and a name (`Proto::lines`, `Proto::line_at`); one debugger core does breakpoints, stepping, variables, tracing (`bytecode::debug`); `lumen-dap` speaks DAP to VS Code and others. A Rust front end fills these from MIR spans; panics, backtraces and `#[track_caller]` locations come from the same table. Nothing is written to disk. |
-| Pointers as addresses | C# (`lumen-cil`) represents managed, `ref` and unmanaged pointers as raw addresses (`Value::Ptr`) with address arithmetic (`ldflda`, `ldind`/`stind`, `Unsafe`). |
-| Calling native code | `lumen-cil/src/pinvoke/`: native calls, callbacks into managed code, C-ABI struct classification on x86-64 and AArch64. |
 | Flat linear memory + native code generation | The WebAssembly engine (`lumen-web/src/wasm/`, ~8 k lines) translates a flat-memory ISA to `lumen-codegen` IR. |
-| Lazy translation of typed IR | `lumen-cil` translates IL per method on first call into the shared register bytecode, with exact types for the JIT. |
 | Interrupts, `--timeout`, safepoints | Shared VM, every language. |
 
 Missing: a value model for Rust's flat memory (structs by value, enums with niches, slices,
@@ -199,7 +196,7 @@ Rust code with rustc's (unstable but fixed-per-version) ABI.
 
 1. **Native interop (unknown, highest).** Calling native Rust from Lumen and back needs rustc's
    Rust ABI for that compiler version and identical layouts, plus `dyn` vtables and panics crossing
-   the boundary. The C# P/Invoke work covers the C ABI only.
+   the boundary.
 2. **Runtime speed (unknown).** Unoptimised MIR on Lumen's interpreter and JIT, against a native
    debug build. A game loop has to stay interactive. Not measured; needs the prototype.
 3. **`std`, intrinsics and derives (large, known, measured on `ember-core`).** `std` is Rust over

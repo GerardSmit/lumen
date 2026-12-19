@@ -24,6 +24,5 @@ serde_json = "1"
 [features]
 default = ["luau"]
 jit = ["lumen-vm/jit", "lumen-luau?/jit", "lumen-py?/jit"]
-llvm = ["jit", "lumen-vm/llvm", "lumen-luau?/llvm", "lumen-py?/llvm"]
 luau = ["dep:lumen-luau"]
 python = ["dep:lumen-py"]

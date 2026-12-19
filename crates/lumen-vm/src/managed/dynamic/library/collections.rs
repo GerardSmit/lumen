@@ -76,7 +76,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ListSortPaired => sort_paired(ctx, args),
         I::ReuseSlots => {
             let table = arg(args, 0);
-            drop(table.with_table(|t| t.reuse_entries()));
+            let _ = table.with_table(|t| t.reuse_entries());
             Ok(Value::NIL)
         }
         I::UnitsDifference => {
@@ -106,8 +106,9 @@ fn keying(ctx: &Context, args: &[Value]) -> Res<Value> {
     let table = arg(args, 0);
     let (hash, equal) = (arg(args, 1), arg(args, 2));
     let pair = if hash.is_nil() && equal.is_nil() { Value::NIL } else { ctx.new_list(abi::LIST, alloc::vec![hash, equal])? };
-    match table.with_table(|t| core::mem::replace(&mut t.keys, pair)) {
-        Some(old) => drop(old),
+    match table.with_table(|t| t.dictionary().then(|| core::mem::replace(&mut t.keys, pair))) {
+        Some(Some(old)) => drop(old),
+        Some(None) => return ctx.exhausted(),
         None => return ctx.bad_argument(1, "table", args.first()),
     }
     Ok(table)
@@ -184,7 +185,7 @@ fn binary_search(ctx: &Context, args: &[Value]) -> Res<Value> {
 /// A set with the keying of `like` that holds `items`.
 fn keyed_like(ctx: &Context, like: &Value, items: Vec<Value>) -> Res<Value> {
     let set = ctx.new_list(abi::SET, Vec::new())?;
-    let keys = like.with_table(|t| t.keys.clone()).unwrap_or(Value::NIL);
+    let keys = like.read_table(|t| t.keys.clone()).unwrap_or(Value::NIL);
     drop(set.with_table(|t| core::mem::replace(&mut t.keys, keys)));
     for v in items {
         if !ctx.contains(&set, &v)? { ctx.raw_set(&set, v, Value::bool(true))?; }

@@ -68,41 +68,6 @@ fn collection_iter(i: &mut Interp, this: &Value, kind: u8) -> Result<Value, Valu
     Ok(Value::Obj(obj))
 }
 
-/// A Map/Set iterator over `coll` positioned at backing index `idx` (`done`: already
-/// exhausted) — what `collection_iter` builds, for a protocol-free for-of state that must turn
-/// into a real iterator object (see `bytecode::iter_fast`).
-#[cfg(feature = "compiler")]
-pub(crate) fn make_collection_iterator(
-    i: &Interp,
-    coll: Value,
-    kind: u8,
-    idx: f64,
-    done: bool,
-) -> Value {
-    let is_set = coll
-        .as_obj()
-        .and_then(|o| i.map_data.get(&(Gc::as_ptr(o) as usize)))
-        .is_some_and(|d| d.kind() == CollectionKind::Set);
-    let key = if is_set {
-        "%SetIteratorPrototype%"
-    } else {
-        "%MapIteratorPrototype%"
-    };
-    let proto = i
-        .extra_protos
-        .get(key)
-        .cloned()
-        .or_else(|| i.extra_protos.get("%IteratorPrototype%").cloned());
-    let obj = Object::new(proto);
-    set_builtin(&obj, "__ci_coll", coll);
-    set_builtin(&obj, "__ci_index", Value::Num(idx));
-    set_builtin(&obj, "__ci_kind", Value::Num(kind as f64));
-    if done {
-        set_internal(&obj, "__ci_done", Value::Bool(true));
-    }
-    Value::Obj(obj)
-}
-
 /// `next()` for a Map/Set iterator: reads the live backing entries at the current index (so entries
 /// appended during iteration are observed). The `__ci_coll` slot is the brand.
 pub(crate) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {

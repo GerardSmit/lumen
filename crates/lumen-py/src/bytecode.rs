@@ -1,6 +1,5 @@
-//! Bytecode: the instruction set and code objects.
+//! Code objects and the constants their instructions name.
 
-use crate::ast::{BinOp, CmpOp};
 use crate::object::{Kind, Obj, Object, Value, WeakObj};
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -11,161 +10,6 @@ pub enum UnOp {
     Pos,
     Invert,
     Not,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Op {
-    Nop,
-    Pop,
-    Dup,
-    DupTwo,
-    /// Swap TOS with the n-th item from the top (`Swap(2)` swaps the top two).
-    Swap(u32),
-    /// `a b c -> c a b`
-    Rot3,
-    /// `a b c d -> d a b c`
-    Rot4,
-
-    LoadConst(u32),
-    LoadFast(u32),
-    StoreFast(u32),
-    DelFast(u32),
-    LoadName(u32),
-    StoreName(u32),
-    DelName(u32),
-    LoadGlobal(u32),
-    StoreGlobal(u32),
-    DelGlobal(u32),
-    LoadDeref(u32),
-    StoreDeref(u32),
-    DelDeref(u32),
-    LoadClosure(u32),
-    LoadClassDeref(u32),
-    LoadAttr(u32),
-    StoreAttr(u32),
-    DelAttr(u32),
-    LoadMethod(u32),
-    Subscr,
-    StoreSubscr,
-    DelSubscr,
-
-    Binary(BinOp),
-    Inplace(BinOp),
-    Unary(UnOp),
-    Compare(CmpOp),
-
-    Jump(u32),
-    JumpIfFalse(u32),
-    JumpIfTrue(u32),
-    JumpIfFalseKeep(u32),
-    JumpIfTrueKeep(u32),
-    ForIter(u32),
-    GetIter,
-
-    BuildTuple(u32),
-    BuildList(u32),
-    BuildSet(u32),
-    BuildSetConst(u32),
-    BuildMap(u32),
-    BuildSlice(u32),
-    BuildString(u32),
-    ListAppend(u32),
-    SetAdd(u32),
-    MapAdd(u32),
-    ListExtend(u32),
-    SetUpdate(u32),
-    DictUpdate(u32),
-    KwMerge,
-    ListToTuple,
-    UnpackSequence(u32),
-    UnpackEx(u32, u32),
-    FormatValue(u8, bool),
-
-    MakeFunction(u32),
-    Call(u32),
-    CallKw(u32),
-    CallEx(u32),
-    /// Pops `(self, args...)` style method call prepared by `LoadMethod`: `CallMethod(argc)`.
-    CallMethod(u32),
-    ReturnValue,
-
-    Raise(u32),
-    SetupBlock(u32),
-    PopBlock,
-    PushExcInfo,
-    PopExcInfo(u32),
-    UnwindExc(u32),
-    CheckExcMatch,
-    ExcStarWrap,
-    ExcStarSplit,
-    ExcStarEnd,
-    Reraise,
-    CleanupReraise,
-    EndFinally,
-
-    SetupWith(u32),
-    BeforeAsyncWith,
-    WithCallExit,
-    WithExceptStart,
-    WithExceptEnd(u32),
-
-    ImportName(u32),
-    ImportFrom(u32),
-    ImportStar,
-    LoadBuildClass,
-
-    YieldValue,
-    YieldFrom,
-    GetAwaitable,
-    GetYieldFromIter,
-    GetAIter,
-    GetANext,
-    EndAsyncFor(u32),
-    AsyncGenWrap,
-
-    LoadAssertionError,
-    SetupAnnotations,
-
-    /// Pushes the frame's local namespace (a class body's namespace).
-    LoadLocals,
-    /// Pops a mapping and pushes the value of cell `i`'s name in it, else the cell's value.
-    LoadFromDictOrDeref(u32),
-    /// Pops a mapping and pushes the value of `names[i]` in it, else the global or builtin.
-    LoadFromDictOrGlobals(u32),
-    /// `TOS = intrinsic(TOS)`, one of the `INTRINSIC1_*` functions.
-    CallIntrinsic1(u32),
-    /// `TOS = intrinsic(TOS1, TOS)`, one of the `INTRINSIC2_*` functions.
-    CallIntrinsic2(u32),
-
-    /// Pattern matching helpers.
-    MatchClass(u32, u32),
-    MatchMapping,
-    MatchSequence,
-    MatchKeys(u32),
-    MatchLen(u32, bool),
-    MatchStarSlice(u32, u32),
-    MatchSeqItem(i32),
-    MatchRest(u32),
-}
-
-impl Op {
-    /// The instruction index this op can transfer control to besides falling through (jumps,
-    /// loop exits, exception-handler entries).
-    pub fn jump_target(&self) -> Option<u32> {
-        match self {
-            Op::Jump(t)
-            | Op::JumpIfFalse(t)
-            | Op::JumpIfTrue(t)
-            | Op::JumpIfFalseKeep(t)
-            | Op::JumpIfTrueKeep(t)
-            | Op::ForIter(t)
-            | Op::SetupBlock(t)
-            | Op::SetupWith(t)
-            | Op::WithExceptEnd(t)
-            | Op::EndAsyncFor(t) => Some(*t),
-            _ => None,
-        }
-    }
 }
 
 pub const CO_VARARGS: u32 = 1;
@@ -201,8 +45,8 @@ pub struct Code {
     pub qualname: Rc<str>,
     pub filename: Rc<str>,
     pub first_line: u32,
-    pub ops: Vec<Op>,
-    pub lines: Vec<u32>,
+    /// The line of each instruction; see [`Code::lines`].
+    pub line_table: OnceCell<Vec<u32>>,
     pub consts: Vec<Value>,
     pub names: Vec<Obj>,
     pub varnames: Vec<Rc<str>>,
@@ -224,12 +68,15 @@ pub struct Code {
     pub shared: crate::shared::CodeSlot,
 }
 
-/// Per-instruction facts the tracer needs, derived once from `ops` and `lines`.
+/// Per-instruction facts the tracer needs.
+#[derive(Clone)]
 pub struct CodeInfo {
     /// Instructions a line event can fire on ([`lumen_common::lineno::line_starts`]).
     pub line_starts: Vec<bool>,
     /// Instructions some jump or handler entry lands on.
     pub targets: Vec<bool>,
+    /// For code written from Lumen IR, what its blocks keep at the instructions lines start on.
+    pub(crate) blocks: Option<crate::jump::IrBlocks>,
 }
 
 impl Drop for Code {
@@ -240,17 +87,11 @@ impl Drop for Code {
 
 impl Code {
     pub fn info(&self) -> &CodeInfo {
+        self.shared.write();
         self.info.get_or_init(|| {
-            let mut targets = vec![false; self.ops.len() + 1];
-            for op in &self.ops {
-                if let Some(t) = op.jump_target() {
-                    if let Some(slot) = targets.get_mut(t as usize) {
-                        *slot = true;
-                    }
-                }
-            }
-            let line_starts = lumen_common::lineno::line_starts(&self.lines, &targets);
-            CodeInfo { line_starts, targets }
+            let targets = vec![false; self.lines().len() + 1];
+            let line_starts = lumen_common::lineno::line_starts(self.lines(), &targets);
+            CodeInfo { line_starts, targets, blocks: None }
         })
     }
 
@@ -269,6 +110,13 @@ impl Code {
     }
 
     pub fn line_at(&self, pc: usize) -> u32 {
-        self.lines.get(pc).copied().unwrap_or(self.first_line)
+        self.lines().get(pc).copied().filter(|&l| l != 0).unwrap_or(self.first_line)
+    }
+
+    /// The line of each instruction. Code from Lumen IR has them once its bytecode is written,
+    /// by IR instruction.
+    pub fn lines(&self) -> &[u32] {
+        self.shared.write();
+        self.line_table.get().map_or(&[], Vec::as_slice)
     }
 }

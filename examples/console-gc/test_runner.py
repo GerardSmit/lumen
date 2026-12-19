@@ -207,16 +207,14 @@ class CoverageTest(unittest.TestCase):
         for platform in cases.TARGETS:
             by_key = {k: spec for k, spec in originals.selection(platform).items()
                       if k.startswith("lines-") and originals.language(spec) in output.IMPORTS}
-            self.assertEqual(len(by_key), 2)
-            self.assertEqual(sum(originals.checks(k, v) for k, v in by_key.items()), 11)
+            self.assertEqual(len(by_key), 1)
+            self.assertEqual(sum(originals.checks(k, v) for k, v in by_key.items()), 7)
             self.assertEqual({row["stdout"] for v in by_key.values() for row in v["scripts"]},
-                             {"0\n1\n2\n3\n4\n", "42\n7\n"})
+                             {"0\n1\n2\n3\n4\n"})
             for key, spec in by_key.items():
                 self.assertEqual(len(spec["scripts"]), 1)
                 self.assertEqual(len(list(originals.entries(key, spec))), 2)
                 c = originals.driver(key, spec)
-                if originals.language(spec) == "cil":
-                    self.assertIn("52, 50, 10, 55, 10", c)
                 self.assertEqual(c.count("codes[n++]"), 2)
                 self.assertTrue(all(not row.get("script") for row in originals.entries(key, spec)))
 
@@ -313,7 +311,7 @@ class CoverageTest(unittest.TestCase):
             self.assertTrue(all(extension == feature_sources.LANGUAGES[lang]
                                 for _, extension, *_ in originals.rows(key, spec)))
         with self.assertRaises(ValueError):
-            originals.language({"scripts": [{"language": "cil"}, {"language": "gdscript"}]})
+            originals.language({"scripts": [{"language": "python"}, {"language": "gdscript"}]})
 
     def test_failed_language_keeps_dense_batches_and_fails_required_count(self):
         with tempfile.TemporaryDirectory() as work:
@@ -356,8 +354,6 @@ class CoverageTest(unittest.TestCase):
         for lang in feature_sources.LANGUAGES:
             targets = features.references(lang)
             refs = {f"{lang}/{name}": feature_sources.expected(lang, name) for name in targets}
-            if lang == "cil":
-                refs["cil/static-initialization"] = reference.CIL_INIT
             rejected = {key: why for key, _, why in reference.negatives(lang)}
             good = dict(language=lang, build="job", reference=refs, rejected=rejected)
             reference.validate(good, lang, "job")
@@ -398,7 +394,7 @@ class CoverageTest(unittest.TestCase):
                 features.load_language(base, src, lang, "job")
 
     def test_output_rejects_wrong_width_missing_return_and_forged_bytes(self):
-        key, spec = next((k, v) for k, v in originals.selection("ds").items() if k.startswith("lines-cil-"))
+        key, spec = next((k, v) for k, v in originals.selection("ds").items() if k.startswith("lines-gdscript-"))
         native = [dict(imp, unwind=False, declaration="void {}(int{}_t);".format(
                   imp["symbol"], imp["params"][0][1:])) for imp in output.imports(spec)]
         exports = [dict(item, params=[], result="void", requires=[output.IMPORTS[row["language"]]["symbol"]])
@@ -414,13 +410,8 @@ class CoverageTest(unittest.TestCase):
             (folder / "inputs").mkdir()
             for item, (_, row) in zip(exports, output.records(key, spec), strict=True):
                 path = folder / item["source"]
-                if row["language"] == "cil":
-                    path.write_bytes(b"fixture")
-                    path = path.with_suffix(".cs")
                 path.write_bytes(output.source(row["language"], row["test"]))
-            stamp = originals.metadata(key, spec, "build", "hash", folder)
-            (folder / exports[0]["source"]).write_bytes(b"different assembly")
-            self.assertNotEqual(stamp, originals.metadata(key, spec, "build", "hash", folder))
+            originals.metadata(key, spec, "build", "hash", folder)
             path.write_bytes(b"forged")
             with self.assertRaisesRegex(ValueError, "changed output source"):
                 originals.metadata(key, spec, "build", "hash", folder)
@@ -514,8 +505,8 @@ class CoverageTest(unittest.TestCase):
             base = Path(work)
             report = base / "reports/summary.json"
             report.parent.mkdir()
-            verdict = {"cases": {"cil/loop": True}}
-            for invalid in [{"gc": verdict}, {"ds": {"cases": {"cil/loop": "false"}}},
+            verdict = {"cases": {"pascal/loop": True}}
+            for invalid in [{"gc": verdict}, {"ds": {"cases": {"pascal/loop": "false"}}},
                             {"batch-1/ds": verdict, "batch-2/ds": verdict}]:
                 report.write_text(json.dumps({"runs": invalid}))
                 with self.assertRaises(ValueError):
@@ -616,7 +607,7 @@ class HardwareTest(unittest.TestCase):
     def test_capture_tied_to_exact_images_and_build(self):
         dest, report, run, _ = self.prepared()
         hardware.write(dest / "capture.json", report)
-        self.assertEqual(hardware.inspect(dest, "gc", "job")["total"], 18)
+        self.assertEqual(hardware.inspect(dest, "gc", "job")["total"], 15)
         with self.assertRaises(ValueError):
             hardware.inspect(dest, "gc", "old")
         for changed in (dict(ticks_per_second=True), dict(model=" "), dict(captured_at="2026-01-01"),
@@ -639,8 +630,8 @@ class HardwareTest(unittest.TestCase):
         hardware.write(dest / "capture.json", report)
         path = dest / "evidence" / run["evidence"]
         grid(data).save(path)
-        self.assertEqual(hardware.inspect(dest, "gc", "job")["passed"], 18)
-        grid(record(18, (1 << 18) - 2, 1)).save(path)
+        self.assertEqual(hardware.inspect(dest, "gc", "job")["passed"], 15)
+        grid(record(15, (1 << 15) - 2, 1)).save(path)
         status = hardware.collect(self.root, "job", 3)
         self.assertTrue(status["errors"])
         self.assertEqual(status["platforms"]["gc"]["status"], "Failed")
@@ -702,13 +693,13 @@ class BaselineTest(unittest.TestCase):
     def test_inventory_requires_guest_evidence_for_every_export(self):
         names = {f"{language}/{feature}" for language in feature_sources.LANGUAGES
                  for feature in features.required(language)}
-        self.assertEqual(sum(len(features.original(l)) for l in feature_sources.LANGUAGES), 37)
-        self.assertEqual(sum(len(features.candidates(l)) for l in feature_sources.LANGUAGES), 48)
-        self.assertEqual(len(names), 85)
+        self.assertEqual(sum(len(features.original(l)) for l in feature_sources.LANGUAGES), 28)
+        self.assertEqual(sum(len(features.candidates(l)) for l in feature_sources.LANGUAGES), 45)
+        self.assertEqual(len(names), 73)
         outcomes = {name: {"status": "exported"} for name in names}
         linked = {"ds": {"cases": dict.fromkeys(names, True)}}
         self.assertEqual(baseline.inventory(outcomes, linked)["required"], sorted(names))
-        missing = "cil/vector"
+        missing = "pascal/helper"
         del linked["ds"]["cases"][missing]
         with self.assertRaisesRegex(ValueError, "guest cases"):
             baseline.inventory(outcomes, linked)
@@ -951,14 +942,15 @@ class ManagedTest(unittest.TestCase):
             self.assertIn("| Python / await | M | — | **FAIL** |", text)
 
     def test_diagnostic_batch_reports_all_bad_rejections(self):
-        with mock.patch.object(managed, "compile_program", side_effect=[ValueError("one"), None, ValueError("two")]) as run:
+        with mock.patch.object(managed, "reject_edit", side_effect=[ValueError("one"), None, ValueError("two")]) as run:
             with self.assertRaisesRegex(ValueError, "one\\ntwo"):
-                managed.rejection_group(None, None, None, None, [("a", ""), ("b", ""), ("c", "")], [])
+                managed.rejection_group(None, None, Path("."), [("a.js", "a", "", "", ""), ("b.js", "b", "", "", ""),
+                                                                ("c.js", "c", "", "", "")])
             self.assertEqual(run.call_count, 3)
 
 
     def test_error_carrier_and_constructor_are_part_of_the_abi(self):
-        for language in ("javascript", "typescript", "lua", "luau", "python", "pascal", "cil"):
+        for language in ("javascript", "typescript", "lua", "luau", "python", "pascal"):
             self.assertIn("exceptions", feature_sources.CALLS[language])
             imports, services = calls.KINDS[calls.service(language, "exceptions")]
             self.assertIn("aot-exception", services)
@@ -966,19 +958,18 @@ class ManagedTest(unittest.TestCase):
                 self.assertEqual(imports, {"throw_f64", "catch_f64", "poll"})
             else:
                 self.assertTrue({"throw_ref", "catch_ref", "release"} <= imports)
-                self.assertIn("record_new" if language in ("cil", "python") else "string_new", imports)
+                self.assertIn("record_new" if language == "python" else "string_new", imports)
 
     def test_dispatch_preserves_argument_order_and_capture_requirements(self):
-        for language in ("javascript", "typescript", "lua", "luau", "python", "cil"):
+        for language in ("javascript", "typescript", "lua", "luau", "python"):
             self.assertTrue({"dispatch", "dispatch_difference"} <= set(feature_sources.CALLS[language]))
-            if language != "cil":
-                variants = feature_sources.programs()[language]
-                self.assertNotEqual(variants["dispatch"], variants["dispatch_difference"])
+            variants = feature_sources.programs()[language]
+            self.assertNotEqual(variants["dispatch"], variants["dispatch_difference"])
             self.assertEqual(feature_sources.expected(language, "dispatch_difference"),
                              [x - y for x, y in feature_sources.INPUTS])
             imports, _ = calls.KINDS[calls.service(language, "dispatch")]
             self.assertEqual("record_new" in imports, language in ("lua", "luau"))
-        for language in ("javascript", "typescript", "cil"):
+        for language in ("javascript", "typescript"):
             self.assertEqual(storage.service(language, "allocation"), "record")
 
     def test_storage_uses_the_same_oracle_in_every_language(self):
@@ -989,27 +980,14 @@ class ManagedTest(unittest.TestCase):
             for name in probes:
                 self.assertIn(storage.service(lang, name), storage.SERVICES)
                 self.assertEqual(len(feature_sources.expected(lang, name)), len(feature_sources.INPUTS))
-        self.assertEqual(storage.service("cil", "allocation"), "record")
+        self.assertEqual(storage.service("javascript", "allocation"), "record")
         self.assertEqual(storage.service("lua", "allocation"), "table")
         self.assertEqual(storage.service("javascript", "strings"), "string")
 
-    def test_closed_lists_separate_storage_from_ordered_reduction(self):
-        for case in ("list_window", "list_sum", "list_order"):
-            self.assertIn(case, feature_sources.STORAGE["cil"])
-            self.assertIn(case, features.references("cil"))
-            self.assertNotIn(case, features.required("cil"))
-            kind = storage.service("cil", case)
-            self.assertEqual("array_sum_f64" in storage.SERVICES[kind], case != "list_window")
-        inputs = feature_sources.INPUTS
-        self.assertEqual(feature_sources.EXPECTED["list_window"], [21 + y - x for x, y in inputs])
-        self.assertEqual(feature_sources.EXPECTED["list_sum"], [3*x + y for x, y in inputs])
-        self.assertEqual(feature_sources.EXPECTED["list_order"], [(1e20 + x) - 1e20 + y for x, y in inputs])
-
     def test_numeric_collections_require_exact_methods_and_keys(self):
-        for lang in ("javascript", "typescript", "cil"):
+        for lang in ("javascript", "typescript"):
             probes = set(feature_sources.STORAGE[lang])
-            self.assertTrue({"number_map", "number_has"} <= probes)
-            self.assertEqual("number_set" in probes, lang != "cil")
+            self.assertTrue({"number_map", "number_has", "number_set"} <= probes)
             for name in probes & storage.NUMBER_KEYS.keys():
                 self.assertEqual(storage.service(lang, name), name)
                 self.assertIn(name, features.references(lang))
@@ -1027,11 +1005,10 @@ class ManagedTest(unittest.TestCase):
 
     def test_unicode_vectors_observe_each_language_unit_and_empty_strings(self):
         for language, first in zip(("javascript", "typescript", "lua", "luau", "python",
-                                    "gdscript", "pascal", "cil"), (3, 3, 6, 6, 2, 2, 3, 4), strict=True):
+                                    "gdscript", "pascal"), (3, 3, 6, 6, 2, 2, 3), strict=True):
             self.assertEqual(feature_sources.expected(language, "unicode"), [first, 0, 0, first])
             self.assertIn("unicode", feature_sources.STORAGE[language])
             self.assertEqual(storage.service(language, "unicode"), "string")
-        self.assertIn("generic_type", features.required("cil"))
 
     def test_shared_string_graph_excludes_hosted_features(self):
         tree = ("lumen-vm v0.1.3|alloc,portable-string\n"
@@ -1049,13 +1026,13 @@ class ManagedTest(unittest.TestCase):
             root = Path(tmp)
             for path in ("features", "storage/exports", "storage/reports"):
                 (root / path).mkdir(parents=True)
-            test = "cil/arrays"
+            test = "pascal/arrays"
             exports = {test: {"status": "unsupported", "reason": "requires managed storage"}}
             (root / "features/features.json").write_text(json.dumps(exports))
             (root / "storage/exports/features.json").write_text(json.dumps({test: {"status": "exported"}}))
             def row():
                 text = feature_report.render({"ds": (root / "consoles", root / "features")}, matrix.LANGUAGES)
-                return next(line for line in text.splitlines() if "C# (CIL) / arrays" in line)
+                return next(line for line in text.splitlines() if "Pascal / arrays" in line)
             self.assertIn("—", row())
             for verdict in (False, True):
                 data = {"runs": {"ds": {"cases": {test: verdict}}}}
@@ -1064,25 +1041,6 @@ class ManagedTest(unittest.TestCase):
             exports[test]["status"] = "error"
             (root / "features/features.json").write_text(json.dumps(exports))
             self.assertIn("**ERR**", row())
-
-    def test_service_requirements_are_exact_per_export(self):
-        imports = managed.REQUIRED | {"lumen_v1_observe"}
-        report = {"imports": sorted(imports), "exports": []}
-        for name in ("array_sum", "array_observed", "array_indexed"):
-            params = ["LumenContext*", "F64", "F64"]
-            if name == "array_indexed":
-                params.append("I32")
-            required = imports if name == "array_observed" else managed.REQUIRED
-            report["exports"].append(dict(symbol=name, requires=sorted(required),
-                                          params=[*params, "F64*"], result="I32"))
-        managed.validate(report)
-        report["exports"][0]["requires"].append("lumen_v1_observe")
-        with self.assertRaisesRegex(ValueError, "helper set"):
-            managed.validate(report)
-        report["exports"][0]["requires"].pop()
-        report["exports"][2]["params"][0] = "I64"
-        with self.assertRaisesRegex(ValueError, "incorrect managed ABI"):
-            managed.validate(report)
 
     def test_profiles_reject_a_transitive_host_or_build_dependency(self):
         features = ("portable-interpreter",)
@@ -1096,42 +1054,12 @@ class ManagedTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unexpected"):
                     profiles.dependencies(Path(tmp), features, {})
 
-    def test_cpu_measurements_do_not_imply_a_guest_pass(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            folder = root / "emulator-ds/managed"
-            cpu = folder / "exports/size/ds"
-            cpu.mkdir(parents=True)
-            data = {"managed": {"peak_requested": 1024, "stack_touched": 120,
-                                "oom_sites_verified": 6, "median_host_ns": 2000000},
-                    "delta": {"text": 52}}
-            (cpu / "measurement.json").write_text(json.dumps(data), encoding="utf-8")
-            self.assertIn("| DS | size | — | +52 |", matrix.managed_results(root))
-            (folder / "reports").mkdir()
-            summary = {"runs": {"batch-2/ds": {"cases": {"gc/smoke": True,
-                        "managed/size/sum": True, "managed/size/collection": False}}}}
-            (folder / "reports/summary.json").write_text(json.dumps(summary), encoding="utf-8")
-            self.assertIn("| DS | size | 1/2 |", matrix.managed_results(root))
-
-    def test_reference_has_one_arrays_row(self):
-        self.assertEqual(features.references("cil").count("arrays"), 1)
-        self.assertEqual(len(set(managed.CHECKS)), 12)
-
-
 class ProtocolTest(unittest.TestCase):
-    def test_cil_inventory_comes_from_the_declared_signatures(self):
-        probes = features.cil_probes()
-        self.assertEqual(probes["vector"], "F32")
-        self.assertEqual(probes["signed_shift"], "I32")
-        self.assertEqual(probes["absolute"], "F64")
-        self.assertNotIn("word_math", probes)
-        self.assertNotIn("wrong_exception", probes)
-
     def test_feature_inventory_and_baselines(self):
         configured = {key for group in feature_report.GROUPS.values() for key in group}
         self.assertEqual(configured - {"managed-scene", "record-fields"}, set(feature_sources.EXPECTED))
         scripts = feature_sources.programs()
-        self.assertEqual(set(scripts) | {"cil"}, set(feature_sources.LANGUAGES))
+        self.assertEqual(set(scripts), set(feature_sources.LANGUAGES))
         for language, sources in scripts.items():
             self.assertTrue(features.BASELINE <= sources.keys())
             self.assertTrue(sources.keys() <= configured)
@@ -1141,8 +1069,6 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(features.rejection("javascript", "exceptions", 1, reason))
         self.assertFalse(features.rejection("javascript", "loop", 1, reason))
         self.assertFalse(features.rejection("javascript", "exceptions", -11, reason))
-        self.assertFalse(features.rejection("cil", "exceptions", 1, "cannot resolve type System.Exception"))
-        self.assertFalse(features.rejection("cil", "vector", 1, "vector requires the runtime"))
         for language in feature_sources.LANGUAGES:
             for candidate in features.candidates(language):
                 self.assertFalse(features.rejection(language, candidate, 1, "call needs managed storage"))
@@ -1158,18 +1084,18 @@ class ProtocolTest(unittest.TestCase):
             root = Path(tmp)
             out = root / "features"
             (out / "reports").mkdir(parents=True)
-            exports = {"cil/loop": {"status": "exported"},
-                       "cil/vector": {"status": "exported"},
-                       "cil/absolute": {"status": "error", "reason": "compiler crash"},
-                       "cil/closure": {"status": "unsupported", "reason": "needs <storage>"}}
+            exports = {"pascal/loop": {"status": "exported"},
+                       "pascal/helper": {"status": "exported"},
+                       "pascal/absolute": {"status": "error", "reason": "compiler crash"},
+                       "pascal/closure": {"status": "unsupported", "reason": "needs <storage>"}}
             (out / "features.json").write_text(json.dumps(exports))
-            runs = {"batch-1/ds": {"cases": {"cil/loop": False}}, "batch-2/ds": {"error": "timeout"}}
+            runs = {"batch-1/ds": {"cases": {"pascal/loop": False}}, "batch-2/ds": {"error": "timeout"}}
             (out / "reports/summary.json").write_text(json.dumps({"runs": runs}))
             report = feature_report.render({"ds": (root, out)}, matrix.LANGUAGES)
-            self.assertIn("C# (CIL) / loop | **FAIL**", report)
-            self.assertIn("C# (CIL) / vector | —", report)
-            self.assertIn("C# (CIL) / absolute | **ERR**", report)
-            self.assertIn("C# (CIL) / closure | U", report)
+            self.assertIn("Pascal / loop | **FAIL**", report)
+            self.assertIn("Pascal / helper | —", report)
+            self.assertIn("Pascal / absolute | **ERR**", report)
+            self.assertIn("Pascal / closure | U", report)
             self.assertIn("needs &lt;storage&gt;", report)
             self.assertIn("timeout", report)
 
@@ -1181,14 +1107,14 @@ class ProtocolTest(unittest.TestCase):
                 reports = job / "consoles/reports"
                 reports.mkdir(parents=True)
                 ok = platform == "ds"
-                run = {"cases": {"cil/move": ok}, "first_error": 0 if ok else 1}
+                run = {"cases": {"pascal/move": ok}, "first_error": 0 if ok else 1}
                 (reports / "summary.json").write_text(json.dumps({"runs": {platform: run}}))
                 suite = "success" if ok else "failure"
                 (job / "stages.txt").write_text(f"success {suite} success success")
             report = matrix.artifacts(root)
             self.assertIn("| Language suite | OK | **FAIL** | —", report)
-            self.assertIn("| C# (CIL) | 1/1 | **FAIL 0/1** | —", report)
-            self.assertIn("emulator-gba/consoles/gba: cil/move", report)
+            self.assertIn("| Pascal | 1/1 | **FAIL 0/1** | —", report)
+            self.assertIn("emulator-gba/consoles/gba: pascal/move", report)
 
     def test_console_matrix(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1197,9 +1123,9 @@ class ProtocolTest(unittest.TestCase):
             (base / "tests").mkdir(parents=True)
             (base / "reports").mkdir()
             (game / "reports").mkdir(parents=True)
-            plan = [[{}, ["cil/score", "test262-numeric/a"]], [{}, ["test262-numeric/b", "lua/move"]]]
+            plan = [[{}, ["pascal/score", "test262-numeric/a"]], [{}, ["test262-numeric/b", "lua/move"]]]
             (base / "tests/index.json").write_text(json.dumps(plan))
-            first = {"cases": {"cil/score": False, "test262-numeric/a": True},
+            first = {"cases": {"pascal/score": False, "test262-numeric/a": True},
                      "first_error": 5, "batch": {"unsupported": {"syntax": 42}}}
             runs = {"batch-1/ds": first, "batch-1/gba": first,
                     "batch-2/ds": {"error": "timeout <boot>"},
@@ -1208,8 +1134,8 @@ class ProtocolTest(unittest.TestCase):
             (game / "reports/summary.json").write_text(json.dumps({
                 "runs": {"ds": {"cases": {"game/integration": True}}}}))
             report = matrix.render(base, game)
-            self.assertIn("| C# (CIL) | **FAIL 0/1** |", report)
-            self.assertIn("batch-1/ds: cil/score", report)
+            self.assertIn("| Pascal | **FAIL 0/1** |", report)
+            self.assertIn("batch-1/ds: pascal/score", report)
             self.assertIn("| Test262 (numeric) | 1/1 partial | 2/2 | —", report)
             self.assertIn("| Lua | ERR | 1/1 |", report)
             self.assertIn("| Mixed game | 1/1 | —", report)
@@ -1470,7 +1396,7 @@ class GameTest(unittest.TestCase):
         self.assertIn("lumen_field_x = 1,", header)
         self.assertIn("LUMEN_FIELD_COUNT = 2", header)
         game, fields, _ = library.describe(cases.read_manifest(HERE / "game/game.json"), HERE)
-        self.assertEqual(len(game), 16)
+        self.assertEqual(len(game), 14)
         self.assertIn("double lumen_game_collide_js(double *, double *, double);",
                       library.header(game, fields))
 
@@ -1775,7 +1701,6 @@ class ProgramsTests(unittest.TestCase):
                    for p in (programs.PROGRAMS / lang).glob("*") if p.is_file()}
         self.assertEqual(listed, on_disk)
         self.assertEqual({p.language for p in found}, set(programs.LANGUAGES))
-        self.assertEqual({p.path.suffix for p in found if p.language == "cil"}, {".cs"})
         self.assertEqual(len({p.name for p in found}), len(found))
         for p in found:
             self.assertEqual(p.path.suffix.lstrip("."), programs.SUFFIX[p.language])
@@ -1858,14 +1783,14 @@ class ProgramsTests(unittest.TestCase):
             R(P.REFUSED, "cannot lower operation `Yield`", groups=["suspension"], name="q"),
             R(P.PASS, groups=["collections"], language="luau"),
             R(P.REFUSED, "unsupported `SetIndex`", language="luau", origin="corpus", name="c"),
-            R(P.SKIPPED, "no dotnet", groups=["text"], language="cil"),
+            R(P.SKIPPED, "no clang", groups=["text"], language="pascal"),
         ]
         report = P.capabilities(results)
         self.assertEqual(report["python"]["text"]["status"], "general")
         self.assertEqual(report["python"]["suspension"]["status"], "unsupported")
         self.assertEqual(report["python"]["control"]["status"], "unverified")
         self.assertEqual(report["luau"]["collections"]["status"], "restricted")
-        self.assertEqual(report["cil"]["text"]["status"], "unverified")
+        self.assertEqual(report["pascal"]["text"]["status"], "unverified")
         self.assertEqual(set(report), set(P.LANGUAGES))
         self.assertTrue(all(set(groups) == set(P.GROUPS) for groups in report.values()))
 

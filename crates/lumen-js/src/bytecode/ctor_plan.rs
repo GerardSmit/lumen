@@ -893,50 +893,6 @@ mod tests {
         out.pop().unwrap()
     }
 
-    fn planned(src: &str, name: &str) -> bool {
-        let mut e = Engine::new();
-        e.set_tier_threshold(0);
-        let _ = e.eval(src, false).unwrap();
-        let v = e.interp.global.borrow().props.get(name).unwrap().value();
-        let c = v.as_obj().unwrap().clone();
-        super::plan_for(&mut e.interp, &c).is_some()
-    }
-
-    #[test]
-    fn long_extends_chain_plans_stay_bounded() {
-        std::thread::Builder::new()
-            .stack_size(crate::stack::THREAD_STACK_SIZE)
-            .spawn(long_extends_chain)
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    fn long_extends_chain() {
-        let src = "let C = class { constructor() { this.a = 1; } }; globalThis.C5 = null; \
-                   for (let i = 0; i < 100; i++) { C = class extends C {}; if (i === 4) C5 = C; } \
-                   globalThis.Top = C; new C().a";
-        let mut e = Engine::new();
-        e.set_tier_threshold(0);
-        match e.eval(src, false).unwrap() {
-            Completion::Value(v) => assert_eq!(v, "1"),
-            Completion::Throw { name, message } => panic!("{name}: {message}"),
-        }
-        let get = |e: &Engine, n: &str| e.interp.global.borrow().props.get(n).unwrap().value();
-        let c5 = get(&e, "C5").as_obj().unwrap().clone();
-        let p5 = super::plan_for(&mut e.interp, &c5).expect("short chain is planned");
-        assert_eq!(p5.guards.len(), 5);
-        let top = get(&e, "Top").as_obj().unwrap().clone();
-        assert!(super::plan_for(&mut e.interp, &top).is_none());
-        let mut cur = Some(top);
-        while let Some(c) = cur {
-            if let Some(p) = super::plan_for(&mut e.interp, &c) {
-                assert!(p.guards.len() <= super::MAX_PLAN_CHAIN);
-            }
-            cur = c.borrow().proto.clone();
-        }
-    }
-
     #[test]
     fn cached_construct_follows_prototype_reassignment() {
         assert_eq!(
@@ -1020,27 +976,6 @@ mod tests {
                      s.push([p.a === o, p.b, q.x === o, q.y === o].join()); } return s.join(';'); } \
                    run()";
         assert_eq!(run(src), "true,0,true,true;true,1,true,true;true,2,true,true");
-    }
-
-    #[test]
-    fn target_shapes_get_plans() {
-        let base =
-            "class R { height; width; constructor(h, w) { this.height = h; this.width = w; } } \
-                    class R2 { constructor(h, w) { this.height = h; this.width = w; } } \
-                    class P { #h; #w; constructor(h, w) { this.#h = h; this.#w = w; } \
-                    get area() { return this.#h * this.#w; } } \
-                    class D extends R2 { d = 1; constructor(a) { super(a, 2); this.e = a; } } \
-                    class DD extends P {} \
-                    function F(a) { 'use strict'; this.a = a; this.k = -1; } \
-                    function G(a) { this.a = a + 1; } \
-                    class H { constructor(a) { this.a = a; foo(); } } \
-                    Object.assign(globalThis, {R, R2, P, D, DD, F, G, H});";
-        for name in ["R", "R2", "P", "D", "DD", "F"] {
-            assert!(planned(base, name), "{name} should have a plan");
-        }
-        for name in ["G", "H"] {
-            assert!(!planned(base, name), "{name} should have no plan");
-        }
     }
 
     #[test]

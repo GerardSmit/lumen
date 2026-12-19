@@ -135,30 +135,6 @@ pub const SEC_LINES: u32 = 7;
 /// Optional execution requirements; omitted for portable bytecode bundles.
 pub const SEC_TARGET: u32 = 8;
 
-#[cfg(feature = "aot-script")]
-mod script;
-#[cfg(feature = "aot-script")]
-pub use script::compile_script;
-
-#[cfg(feature = "llvm")]
-fn source_line(src: &str, kind: SourceKind, enabled: bool) -> impl Fn(u32) -> u32 + '_ {
-    let starts: Vec<_> = if enabled {
-        src.match_indices('\n').map(|(i, _)| i).collect()
-    } else {
-        vec![]
-    };
-    move |pos: u32| -> u32 {
-        let mut offset = pos as usize;
-        if kind == SourceKind::CommonJs {
-            let skip = if src.starts_with("#!") { src.find('\n').unwrap_or(src.len()) } else { 0 };
-            let Some(at) = offset.checked_sub(CJS_WRAPPER_HEAD.len()) else { return 0 };
-            offset = at.saturating_add(skip);
-        }
-        if offset > src.len() { return 0; }
-        starts.partition_point(|&i| i < offset) as u32 + 1
-    }
-}
-
 #[cfg(feature = "aot-dynamic")]
 /// Compile `sources` (path, text) as one standalone program on the dynamic tier. Sources are
 /// ES modules when `strict_module` is set (TypeScript files always are), otherwise classic
@@ -166,13 +142,8 @@ fn source_line(src: &str, kind: SourceKind, enabled: bool) -> impl Fn(u32) -> u3
 pub fn compile_dynamic(
     compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler, sources: &[(String, String)], strict_module: bool,
 ) -> Result<(), String> {
-    crate::bytecode::shared::compile_dynamic(compiler, sources, strict_module)
+    crate::ir::compile(compiler, sources, strict_module)
 }
-
-#[cfg(feature = "llvm")]
-mod closed;
-#[cfg(feature = "llvm")]
-pub use closed::NumericModules;
 
 /// The uncompressed size of a store block: the unit of decompression.
 pub const STORE_BLOCK: usize = 16 * 1024;
@@ -349,134 +320,6 @@ impl CompiledUnit {
         jsx: Option<(bool, &crate::JsxOptions)>,
     ) -> Result<CompiledUnit, String> {
         Self::compile_with_functions(src, kind, opts, jsx, |_, _| Ok(()))
-    }
-
-    /// Feed the shared VM compiler before the stripped AST loses source offsets.
-    /// This also includes functions that can run but cannot be serialized.
-    #[cfg(feature = "llvm")]
-    pub fn compile_llvm(
-        src: &str,
-        kind: SourceKind,
-        opts: CompileOptions,
-        jsx: Option<(bool, &crate::JsxOptions)>,
-        original_ts: Option<&str>,
-        compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler,
-    ) -> Result<CompiledUnit, String> {
-        let mut modules = NumericModules::default();
-        let unit = modules.compile(std::path::Path::new(""), src, kind, opts, jsx, original_ts, compiler)?;
-        if compiler.closed_numeric() {
-            let selected = compiler.selected_module();
-            modules.finish(compiler, vec![], |_| Ok(selected))?;
-        }
-        Ok(unit)
-    }
-
-    #[cfg(feature = "llvm")]
-    #[allow(clippy::too_many_arguments)]
-    fn compile_into(
-        path: &std::path::Path,
-        src: &str,
-        kind: SourceKind,
-        opts: CompileOptions,
-        jsx: Option<(bool, &crate::JsxOptions)>,
-        original_ts: Option<&str>,
-        compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler,
-        modules: &mut NumericModules,
-    ) -> Result<CompiledUnit, String> {
-        use crate::bytecode::{shared, JsLang};
-        #[cfg(feature = "typed")]
-        let types = {
-            use crate::typescript::{analyze, AnalyzeOptions, Lang};
-            let ts = original_ts.is_some() || jsx.is_some_and(|(ts, _)| ts);
-            let opts = AnalyzeOptions { lang: if ts { Lang::Ts } else { Lang::Js }, ..Default::default() };
-            (ts || src.contains("/**")).then(|| analyze(original_ts.unwrap_or(src), &opts).ok()).flatten()
-        };
-        #[cfg(not(feature = "typed"))]
-        let _ = original_ts;
-        Self::compile_with_functions(src, kind, opts, jsx, |functions, body| {
-            let mut engine = crate::Engine::new();
-            let lang = JsLang::of(&mut engine.interp);
-            let mut chunks = Vec::new();
-            #[cfg(feature = "aot-control")]
-            let mut managed = Vec::new();
-            #[cfg(feature = "aot-suspension")]
-            let mut suspended = Vec::new();
-            let line = source_line(src, kind, compiler.standalone());
-            for f in functions {
-                let first = if compiler.standalone() {
-                    match &f.source {
-                        crate::ast::FnSource::Range { start, .. } => line(*start),
-                        _ => 0,
-                    }
-                } else { 0 };
-                #[cfg(feature = "aot-suspension")]
-                if compiler.resume_mode().is_some() {
-                    let (chunk, cleanup) = crate::bytecode::compile_suspended(f)
-                        .ok_or("no bytecode for suspended JS function")?;
-                    suspended.push((f.clone(), chunk, first, cleanup));
-                    continue;
-                }
-                let Some(chunk) = crate::bytecode::compile(f) else {
-                    compiler.skipped.push((f.name.clone().unwrap_or_default(), "no JS bytecode".into()));
-                    continue;
-                };
-                if compiler.standalone() {
-                    shared::source_lines(&chunk, first, &line);
-                }
-                let Some(c) = shared::closure(&chunk) else {
-                    compiler.skipped.push((f.name.clone().unwrap_or_default(), "no shared-loop translation".into()));
-                    continue;
-                };
-                #[cfg(feature = "typed")]
-                if let (Some(types), crate::ast::FnSource::Range { start, .. }) = (&types, &f.source) {
-                    // The bundle parser wraps CommonJS in a synthetic function.
-                    // The checker and the live parser use file offsets.
-                    let mut at = Some(*start);
-                    if kind == SourceKind::CommonJs {
-                        let skip = if src.starts_with("#!") { src.find('\n').unwrap_or(src.len()) } else { 0 };
-                        at = start.checked_sub(CJS_WRAPPER_HEAD.len() as u32).and_then(|i| i.checked_add(skip as u32));
-                    }
-                    if let Some(facts) = at.and_then(|at| types.table.fn_at(at)) {
-                        shared::guard_params(&chunk, facts);
-                    }
-                }
-                if compiler.closed_numeric() {
-                    chunks.push((chunk, f.params.len()));
-                    continue;
-                }
-                #[cfg(feature = "aot-lowering")]
-                if compiler.managed() {
-                    #[cfg(feature = "aot-control")]
-                    managed.push((f.clone(), chunk));
-                    #[cfg(not(feature = "aot-control"))]
-                    if compiler.wants_function(&c.proto.name)
-                        && !shared::managed_class(lang, f, &chunk, body, compiler)?
-                    {
-                        shared::managed_body(lang, &chunk, f.params.len(), compiler)?;
-                    }
-                    continue;
-                }
-                // The VM also passes initialized local slots and the receiver.
-                compiler.add_with_fields(lang, &c.proto, 0..f.params.len(), 0, |i, fields| {
-                    fields.keyed(i, |k| shared::standalone_field(&chunk, c.proto.consts.get(k)?))
-                })?;
-            }
-            #[cfg(feature = "aot-suspension")]
-            if compiler.resume_mode().is_some() {
-                return shared::resumable(&suspended, body, line, compiler);
-            }
-            #[cfg(feature = "aot-control")]
-            if compiler.managed() {
-                shared::managed_unit(lang, &managed, body, compiler)?;
-            }
-            if compiler.closed_numeric() {
-                if chunks.len() != functions.len() {
-                    return Err("closed JS binding has no shared bytecode".into());
-                }
-                modules.push(path, body, functions, chunks, compiler, line)?;
-            }
-            Ok(())
-        })
     }
 
     fn compile_with_functions(
@@ -772,31 +615,9 @@ impl PrecompileBundle {
         Ok(())
     }
 
-    /// Machine code for every unit with bytecode, stored after its section.
-    #[cfg(feature = "jit")]
-    fn attach_native(&mut self) {
-        use std::sync::Arc;
-        let mut engine = crate::Engine::new();
-        let lang = crate::bytecode::JsLang::of(&mut engine.interp);
-        for u in &mut self.units {
-            let Some(section) = &mut u.bytecode else {
-                continue;
-            };
-            let (ast, bodies, base): (Arc<[u8]>, Arc<[u8]>, Arc<[u8]>) =
-                (u.ast.as_slice().into(), u.bodies.as_slice().into(), section.as_slice().into());
-            if let Ok(Some(tail)) = crate::bytecode::shared::image::native_tail(lang, &ast, &bodies, &base) {
-                section.extend_from_slice(&tail);
-            }
-        }
-    }
-
     /// Serialize the blob.
-    #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
+    #[allow(unused_mut)]
     pub fn finish(mut self) -> Vec<u8> {
-        #[cfg(feature = "jit")]
-        if self.shared_native {
-            self.attach_native();
-        }
         // Stores: every unit's bodies, bytecode and kept text concatenated, (offset, len) each.
         let mut bodies = Vec::new();
         let mut bytecode = Vec::new();
@@ -1406,10 +1227,6 @@ impl KeptRef {
 pub struct AotBody {
     pub(crate) unit: std::rc::Rc<snapshot::SplitUnit>,
     pub(crate) idx: usize,
-    /// An interpreted parent has no bytecode templates to keep the installed
-    /// code of its nested functions alive between lazy body decodes.
-    #[cfg(feature = "jit")]
-    pub(crate) native_children: std::cell::OnceCell<Box<[std::rc::Rc<crate::ast::Function>]>>,
 }
 
 /// Decode a deferred body (see [`crate::ast::Function::ensure_body`]).
@@ -1720,45 +1537,10 @@ fn read_manifest(m: &[u8], sections: &[(u32, u32, Bytes)]) -> Result<Parsed, Str
     Ok(Parsed { units, entry })
 }
 
-/// Decode one unit's AST and attach its bytecode: refusals at once, chunks on demand (decoded
-/// when the function first runs) unless `LUMEN_AOT_EAGER` is set, which decodes every chunk
-/// now. A unit with a native image decodes every chunk and
-/// installs the machine code before anything runs.
-#[cfg_attr(not(feature = "jit"), allow(unused_variables))]
-pub(crate) fn decode_unit(u: &UnitData, interp: &mut Interp) -> Result<Vec<Stmt>, String> {
-    let unit = u.split_unit()?;
-    if let Some(bc) = u.bytecode()? {
-        static EAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let eager = *EAGER.get_or_init(|| std::env::var_os("LUMEN_AOT_EAGER").is_some());
-        crate::bytecode::serialize::attach_unit(bc, &unit)?;
-        #[cfg(feature = "jit")]
-        if let Some(tail) = crate::bytecode::serialize::native_tail(&unit) {
-            let body = unit.decode_top()?;
-            let funcs = unit.all_functions()?;
-            for f in &funcs {
-                crate::bytecode::serialize::attach_now(f);
-            }
-            match crate::bytecode::shared::image::install_native(interp, &unit, &tail) {
-                Ok(0) => {}
-                Ok(_) => unit.retain_native_children(&funcs)?,
-                Err(e) if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() => {
-                    eprintln!("[vm-jit] native image not loaded: {e}");
-                }
-                Err(_) => {}
-            }
-            return Ok(body);
-        }
-        if eager {
-            // Every function and chunk now: the unit's functions stay alive through the
-            // top-level AST and the chunks that reference them.
-            let body = unit.decode_top()?;
-            for f in unit.all_functions()? {
-                crate::bytecode::serialize::attach_now(&f);
-            }
-            return Ok(body);
-        }
-    }
-    unit.decode_top()
+/// Decode one unit's AST. The unit's bytecode section, if an older blob carries one, is ignored:
+/// its functions compile when they run.
+pub(crate) fn decode_unit(u: &UnitData, _interp: &mut Interp) -> Result<Vec<Stmt>, String> {
+    u.split_unit()?.decode_top()
 }
 
 /// Every unit's kept function text, by key (for tooling and tests: e.g. to check what a
@@ -2245,32 +2027,6 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
-    #[test]
-    fn native_children_survive_a_lazy_interpreted_parent_without_pinning_the_unit() {
-        let src = "function outer() { with ({}) {} function child(x) { return x + 1; } return child; }";
-        let mut b = PrecompileBundle::new();
-        b.set_shared_native(true);
-        b.add("app.js", src, SourceKind::Script).unwrap();
-        let image = Precompiled::from_bytes(b.finish().into());
-        let parsed = parse_blob(&image).unwrap();
-        let mut e = crate::Engine::new();
-        let body = decode_unit(&parsed.units[0].data, &mut e.interp).unwrap();
-        let Stmt::FuncDecl(outer) = &body[0] else { panic!("missing outer") };
-        assert!(outer.body_is_aot_deferred());
-        let unit = outer.lazy.borrow().as_ref().unwrap().aot.as_ref().unwrap().unit.clone();
-        let child = unit.function(1).unwrap();
-        let chunk = child.code.get().unwrap().as_ref().unwrap();
-        assert!(crate::bytecode::shared::closure(chunk).unwrap().proto.jit.has_code());
-        let weak = std::rc::Rc::downgrade(&child);
-        drop(child);
-        outer.ensure_body().unwrap();
-        outer.release_body();
-        assert!(weak.upgrade().is_some(), "releasing the AST must preserve machine code");
-        drop(body);
-        assert!(weak.upgrade().is_none(), "the unit must not own its own functions");
-        drop(unit);
-    }
 
     /// Bodies stay in the blob until used: a precompiled function that runs on its chunk never
     /// decodes its body, one that runs on the tree-walker decodes it on its first call.

@@ -382,7 +382,6 @@ fn standard(src: Source, letter: char, precision: Option<usize>, sym: &Symbols) 
         }
         if matches!(upper, 'D' | 'X' | 'B') { return Err(BadFormat); }
     }
-    let single = matches!(src, Source::Single(_));
     let mut out = String::new();
     match upper {
         'F' | 'N' | 'C' => {

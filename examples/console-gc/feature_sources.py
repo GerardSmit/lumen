@@ -8,7 +8,7 @@ from textwrap import indent
 from suite_inventory import DATA, read
 
 LANGUAGES = {"javascript": "js", "typescript": "ts", "lua": "lua", "luau": "luau",
-             "python": "py", "gdscript": "gd", "pascal": "pas", "cil": "dll"}
+             "python": "py", "gdscript": "gd", "pascal": "pas"}
 
 INPUTS = [(4, 2), (-3, 1), (0, 3), (5, 0)]
 # Managed coverage uses the very same source files, inputs and oracle as
@@ -49,22 +49,15 @@ EXPECTED = {
     "exceptions": [4, 1, 0, 5],
     "dispatch": [6, -2, 3, 5],
     "dispatch_difference": [2, -4, -3, 5],
-    "list_window": [19, 25, 24, 16],
-    "list_sum": [14, -8, 3, 15],
-    "list_order": [2, 1, 3, 0],
     "number_map": [12, -8, -1, 17],
     "number_has": [2, 2, 2, 5],
     "number_set": [4, 4, 3, 3],
-    "generic": [4, -3, 0, 5],
-    "generic_type": [6, -2, 3, 5],
     # Supplementary scalar, one non-ASCII BMP character and an empty
-    # alternative. The CIL fixture also embeds a zero code unit.
+    # alternative.
     "unicode": {lang: [n, 0, 0, n] for lang, n in {
         "javascript": 3, "typescript": 3, "lua": 6, "luau": 6,
-        "python": 2, "gdscript": 2, "pascal": 3, "cil": 4,
+        "python": 2, "gdscript": 2, "pascal": 3,
     }.items()},
-    "vector": [20, 10, 9, 25],
-    "struct_copy": [6, -2, 3, 5],
     "signed_shift": [1, -2, 0, 5],
 }
 

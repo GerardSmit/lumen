@@ -63,6 +63,10 @@ impl Pool {
                 put(abi::CONST_BYTES, &(b.len() as u32).to_le_bytes());
                 put_bytes(&mut record, b);
             }
+            Const::Symbol(s) => {
+                put(abi::CONST_SYMBOL, &(s.len() as u32).to_le_bytes());
+                put_bytes(&mut record, s);
+            }
             Const::Text(s) => {
                 put(abi::REF, &(s.len() as u32).to_le_bytes());
                 put_bytes(&mut record, s);
@@ -89,6 +93,10 @@ pub(super) struct FunctionRecord {
     pub required: u16,
     pub upvalues: u16,
     pub names: Vec<u32>,
+    pub only_positional: u16,
+    pub only_named: u16,
+    /// A constant per parameter, [`abi::NONE`] where it has no constant default. Shortened after the last default.
+    pub defaults: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -152,24 +160,28 @@ pub(super) struct Image {
 }
 
 impl Image {
-    pub(super) fn encode(self, rules: u128) -> Vec<u8> {
+    /// `sets` holds the rules of the module first, then those that functions and operations
+    /// follow instead.
+    pub(super) fn encode(self, sets: &[abi::Rules]) -> Vec<u8> {
+        let (module, others) = sets.split_first().map_or((abi::Rules::default(), &[][..]), |(first, rest)| (*first, rest));
         let mut out = Vec::new();
         out.extend_from_slice(&abi::MAGIC.to_le_bytes());
         out.extend_from_slice(&abi::IMAGE_VERSION.to_le_bytes());
-        out.extend_from_slice(&rules.to_le_bytes());
+        out.extend_from_slice(&module.0.to_le_bytes());
         out.extend_from_slice(&(self.pool.index.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.pool.bytes);
         out.extend_from_slice(&(self.functions.len() as u32).to_le_bytes());
         for f in &self.functions {
             for w in [f.name, f.flags] { out.extend_from_slice(&w.to_le_bytes()); }
-            for n in [f.registers, f.params, f.required, f.upvalues, f.names.len() as u16] {
-                out.extend_from_slice(&n.to_le_bytes());
-            }
-            for w in &f.names { out.extend_from_slice(&w.to_le_bytes()); }
+            let counts = [f.registers, f.params, f.required, f.upvalues, f.names.len() as u16, f.only_positional, f.only_named, f.defaults.len() as u16];
+            for n in counts { out.extend_from_slice(&n.to_le_bytes()); }
+            for w in f.names.iter().chain(&f.defaults) { out.extend_from_slice(&w.to_le_bytes()); }
         }
         for section in [&self.globals, &self.methods, &self.hooks, &self.kinds, &self.errors, &self.callees, &self.exports] {
             section.write(&mut out);
         }
+        out.extend_from_slice(&(others.len() as u32).to_le_bytes());
+        for set in others { out.extend_from_slice(&set.0.to_le_bytes()); }
         out
     }
 }

@@ -13,7 +13,7 @@ from run_tests import DEFAULTS
 LANGUAGES = {
     "javascript": "JavaScript", "typescript": "TypeScript", "lua": "Lua",
     "luau": "Luau", "python": "Python", "gdscript": "GDScript",
-    "pascal": "Pascal", "cil": "C# (CIL)", "test262-numeric": "Test262 (numeric)",
+    "pascal": "Pascal", "test262-numeric": "Test262 (numeric)",
     "gc": "GC probes", "game": "Mixed game",
 }
 
@@ -35,7 +35,7 @@ def artifacts(root, evidence=None, hardware_report=None):
             stages[platform] = status.read_text(encoding="utf-8").split()
     device = "" if hardware_report is None else hardware.render(hardware_report)
     return (summarize(folders, stages) + "\n" + device + "\n" + measurements(root)
-            + packet_results(root) + managed_results(root) + feature_report.render(jobs, LANGUAGES, evidence))
+            + packet_results(root) + feature_report.render(jobs, LANGUAGES, evidence))
 
 
 def packet_results(root):
@@ -59,31 +59,6 @@ def packet_results(root):
                       "All images use the same SDK shell and AOT caller. Deltas include embedded packages and test code.", "",
                       "| Target | Comparison | Checks | Packages (B) | Δ text (B) | Δ data (B) | Δ BSS (B) |",
                       "|---|---|---:|---:|---:|---:|---:|", *rows, "", ""])
-
-
-def managed_results(root):
-    rows = []
-    for platform in ("ds", "gc"):
-        folder = root / f"emulator-{platform}" / "managed"
-        runs = read(folder / "reports/summary.json", {}).get("runs", {})
-        for mode in ("none", "size"):
-            data = read(folder / "exports" / mode / platform / "measurement.json", None)
-            if not data:
-                continue
-            result = data["managed"]
-            values = [value for run in runs.values() for case, value in run.get("cases", {}).items()
-                      if case.startswith(f"managed/{mode}/")]
-            guest = f"{sum(values)}/{len(values)}" if values else "—"
-            rows.append(f"| {platform.upper()} | {mode} | {guest} | {data['delta']['text']:+,} | "
-                        f"{result['peak_requested']:,} | {result['stack_touched']:,} | "
-                        f"{result['oom_sites_verified']} | {result['median_host_ns'] / 1e6:.3f} |")
-    if not rows:
-        return ""
-    return "\n".join(["## Managed array experiment", "",
-                      "Guest results come from SDK images. Size deltas, requested bytes, stack, refused "
-                      "allocations and median host elapsed time come from separate CPU model runs.", "",
-                      "| Target | LLVM | Guest | Text delta (B) | Peak (B) | Stack (B) | Refusals | Host ms |",
-                      "|---|---|---:|---:|---:|---:|---:|---:|", *rows, "", ""])
 
 
 def measurements(root):
@@ -177,7 +152,7 @@ def summarize(folders, stages=None):
     if stages is not None:
         for i, stage in enumerate(("SDK", "Language suite", "Game", "Negative control", "Feature probes", "Baseline", "Native ABI, math and traps",
                                    "Hosted numeric references", "Guest trap source line", "State and SDK failure control",
-                                   "C# managed arrays and allocation failures", "Managed storage and language adapters",
+                                   "Managed storage and language adapters",
                                    "Managed calls, captures and exceptions", "Suspension and host checkpoints",
                                    "Original reference scripts", "Native, bytecode and reload",
                                    "Dynamic-tier programs")):

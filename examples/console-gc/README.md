@@ -8,8 +8,8 @@ The [Rust binding](src/api.rs) owns a graph of actors. The [C loop](scene.c)
 moves a counted root between them, calls the compiled function and polls
 the GC. The [test header](console_gc.h) documents ownership. For full Luau
 scripts on a hosted machine, see [the desktop test](../../docs/console-gc.md#reproduce-the-checks).
-Standalone export supports scalar functions, borrowed arrays of named
-doubles and [C# numeric structs](GAME.md#check-the-c-struct-abi) such as `Vector3`.
+Standalone export supports scalar functions and borrowed arrays of named
+doubles.
 The language runtimes provide general tables, closures,
 exceptions and other dynamic behavior.
 
@@ -17,7 +17,7 @@ See [Test compiled game updates](GAME.md) for test functions,
 a generated C header and a shared actor with up to 64 numeric fields.
 For a local or CI run, start with [Testing all consoles](TESTING.md).
 The [shared suite](cases/suite.json) feeds the same managed scene to
-JavaScript, TypeScript, Luau, Lua, Python, GDScript, Pascal and C# via CIL.
+JavaScript, TypeScript, Luau, Lua, Python, GDScript and Pascal.
 It runs in each emulator and reports individual cases as JSON and JUnit.
 
 ## Build and run the CPU checks
@@ -31,7 +31,7 @@ on Windows. Use a virtual environment for the Python dependencies.
 ```sh
 rustup component add rust-src --toolchain nightly
 python -m pip install unicorn==2.1.4 pyelftools==0.33 llvmlite==0.50.0
-cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,cil,typed,llvm-control
+cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,typed,llvm-control
 python -B examples/console-gc/check.py --lumen target/debug/lumen-cli --client --only ds gc wii
 ```
 
@@ -76,17 +76,14 @@ Python results and checks normalization by the number of leading zeros.
 The [Luau](move.luau), [Lua](cases/advance.lua), [TypeScript](move.ts),
 [JavaScript](cases/advance.js),
 [Python](cases/advance.py), [GDScript](cases/advance.gd),
-[Pascal](cases/advance.pas) and [C#](csharp/Position.cs) updates export the
+[Pascal](cases/advance.pas) updates export the
 same C function,
 `double lumen_move(double position, double speed)`. The checks expect
-position plus speed with a single wrap at 256. The CLI compiles the C#
-assembly on the host. The console does not need .NET.
+position plus speed with a single wrap at 256.
 
 ```sh
 python -B examples/console-gc/check.py --lumen target/debug/lumen-cli --client --kernel examples/console-gc/move.ts
 python -B examples/console-gc/check.py --lumen target/debug/lumen-cli --client --kernel examples/console-gc/cases/advance.py --only ds
-dotnet build examples/console-gc/csharp/Scene.csproj -c Release
-python -B examples/console-gc/check.py --lumen target/debug/lumen-cli --client --kernel examples/console-gc/csharp/bin/Release/net8.0/Scene.dll
 ```
 
 Each invocation replaces its target's objects. Choose separate target

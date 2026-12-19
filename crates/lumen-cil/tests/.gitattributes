@@ -1,4 +1,0 @@
-cs/**/*.out -text
-cs/**/*.cs text eol=lf
-il/bringup/*.cs -text
-il/LICENSE -text

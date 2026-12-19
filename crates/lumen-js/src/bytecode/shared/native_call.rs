@@ -14,8 +14,6 @@ pub(super) const SITE_INLINE: u64 = 1 << 35;
 const SITE_NEW: u64 = 1 << 36;
 /// The callee reads `this`.
 const SITE_THIS: u64 = 1 << 37;
-/// The callee's `arguments` / rest parameter is virtual (`Chunk::virt_base`).
-const SITE_VIRT: u64 = 1 << 38;
 /// Where a `SITE_FAST` word holds the callee's parameter and slot counts (each below
 /// `1 << SITE_COUNT_BITS`).
 const SITE_PARAMS_SHIFT: u32 = 40;
@@ -33,15 +31,18 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     let b = o.borrow();
     let crate::value::Callable::User(u) = &b.call else { return [0; 4] };
     let Some(Some(chunk)) = u.func.code.get() else { return [0; 4] };
+    // Native code enters the closure that `JIT_RESOLVE` gave it for this function.
+    if u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & (FN_SUSPENDS | FN_DERIVED) != 0) {
+        return [0; 4];
+    }
     // A native-to-native first call can precede enter_direct. Establish
     // the same binding facts before considering a frame-free self call.
     if caller.data.fn_flags.get() == 0 && std::ptr::eq(caller.data.chunk(), &**chunk) {
         caller.data.fn_flags.set(fn_flags_of(u, chunk));
     }
     let site = caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32);
-    let simple = chunk.activation_layout.is_none()
-        && (chunk.virt_base.is_some() || (chunk.arguments_slot.is_none() && chunk.rest_slot.is_none()))
-        && chunk.var_force_resets.is_empty()
+    let simple = chunk.arguments_slot.is_none()
+        && chunk.rest_slot.is_none()
         && !i.class_info.contains_key(&fn_ptr)
         && chunk.n_params < (1 << SITE_COUNT_BITS)
         && chunk.n_slots < (1 << SITE_COUNT_BITS);
@@ -56,10 +57,7 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     if chunk.uses_this() {
         w |= SITE_THIS;
     }
-    if chunk.virt_base.is_some() {
-        w |= SITE_VIRT;
-    }
-    if simple && plain_call && chunk.virt_base.is_none() {
+    if simple && plain_call {
         w |= SITE_INLINE;
     }
     if u.func.is_strict {
@@ -99,10 +97,6 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     let nargs = nargs as usize;
     let count = (1usize << SITE_COUNT_BITS) - 1;
     let (np, ns) = ((w >> SITE_PARAMS_SHIFT) as usize & count, (w >> SITE_SLOTS_SHIFT) as usize & count);
-    // Virtual `arguments` / rest: the count when every argument is in its slot.
-    if w & SITE_VIRT != 0 && nargs > np {
-        return 1;
-    }
     let construct = w & SITE_NEW != 0 && i.vm_shared.construct_next;
     #[cfg(feature = "profiler")]
     if i.call_trace.is_some() {
@@ -139,6 +133,10 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     });
     i.cur_site = NO_SITE;
     let this_in = std::mem::take(&mut *regs.sub(2));
+    if construct {
+        // The instance stays below the callee for `leave_fast`.
+        put(regs.sub(2), this_in.clone());
+    }
     let this_val = if w & SITE_THIS == 0 {
         discard(this_in);
         Value::Undefined
@@ -163,12 +161,6 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     for k in np.min(nargs)..nargs.max(ns) {
         put(regs.add(k), Value::Undefined);
     }
-    if w & SITE_VIRT != 0 {
-        let chunk = &*chunk;
-        let base = chunk.virt_base.expect("a virtual site");
-        let s = chunk.arguments_slot.or(chunk.rest_slot).expect("virtual object slot");
-        put(regs.add(s as usize), Value::Num(nargs.saturating_sub(base as usize) as f64));
-    }
     put(regs.add(ns), this_val);
     // SAFETY: the function in the callee slot owns the environment for the whole call; the
     // frame borrows it (no `F_OWNED`).
@@ -189,9 +181,9 @@ pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8, regs: *mut u8, ret: *m
     if i.call_trace.is_some() {
         return 1;
     }
-    let (construct, chunk) = match i.vm_shared.frames.last() {
+    let construct = match i.vm_shared.frames.last() {
         Some(f) if f.bits & F_DIRECT == 0 => return 0,
-        Some(f) => (f.bits & F_CONSTRUCT != 0, f.chunk),
+        Some(f) => f.bits & F_CONSTRUCT != 0,
         None => return 1,
     };
     if construct {
@@ -199,12 +191,12 @@ pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8, regs: *mut u8, ret: *m
             return 1;
         }
         let (regs, ret) = (regs as *mut Value, ret as *mut Value);
-        let inst = &*regs.add((*chunk).n_slots);
-        if let (Value::Obj(ctor), Value::Obj(o)) = (&*regs.sub(1), inst) {
+        let inst = std::mem::take(&mut *regs.sub(2));
+        if let (Value::Obj(ctor), Value::Obj(o)) = (&*regs.sub(1), &inst) {
             i.observe_construct_capacity(ctor, o);
         }
         if !matches!(*ret, Value::Obj(_)) {
-            *ret = inst.clone();
+            put(ret, inst);
         }
     }
     let (bits, _, nt) = i.vm_shared.pop_direct().expect("a direct frame");

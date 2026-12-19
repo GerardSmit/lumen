@@ -2,6 +2,9 @@
 //! environment or hidden allocator. Generating declarations never retains a
 //! Rust function address in the emitted program.
 use crate::{FnDesc, Scalar};
+use alloc::{format, string::String, vec::Vec};
+#[cfg(test)]
+use alloc::vec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Argument {

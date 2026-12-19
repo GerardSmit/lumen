@@ -26,11 +26,10 @@ from that release, commit `d87dca35`).
   interpreter, as upstream's native code exits to the VM at its entry check. A field read of a
   parameter typed as one of `Options::userdata_types` compiles to `GET_UDATA_FIELD`, which in
   native code asks `Runtime::userdata_access` first (upstream's codegen `userdataAccess` hook).
-- `compile.rs` compiles the resolved AST to `lumen_vm::bytecode` through a `CompileTarget: Lang`
-  trait. It folds constants as Luau does, keeps captured-and-assigned locals in cells (fresh per
-  loop iteration), and rewrites functions whose branches do not fit 16-bit offsets with 24-bit
-  trampolines. `return f(...)` is a `TailCall` only with `Options::tail_calls` (off by default, as
-  upstream). `shape.rs` predicts table sizes for empty table literals as upstream's
+- `ir/` writes the resolved AST as Lumen IR, and `lumen_vm::ir::encode` turns it into
+  `lumen_vm::bytecode` for the runtime. `compile.rs` holds `Options`, the `CompileTarget: Lang`
+  trait and the parameter types and class shapes it passes on. `return f(...)` is a `TailCall`
+  only with `Options::tail_calls` (off by default, as upstream). `shape.rs` predicts table sizes for empty table literals as upstream's
   `TableShape.cpp` does, which decides `next` order.
 - `lumen-luau --disasm script.luau` prints the compiled bytecode.
 

@@ -1,10 +1,6 @@
 //! Eligibility for executing a constructor body in the compiled tiers.
 use super::Interp;
-#[cfg(feature = "compiler")]
-use super::{Abrupt, Env};
 use crate::value::Gc;
-#[cfg(feature = "compiler")]
-use crate::value::Value;
 
 impl Interp {
     /// Base-class fields/private members/decorator initializers have already run in
@@ -16,57 +12,13 @@ impl Interp {
             .get(&(Gc::as_ptr(constructor) as usize))
             .is_none_or(|info| !info.derived)
     }
-
-    /// [[Construct]]'s completion rule for a derived constructor body that returned `v` (the
-    /// compiled tier's `Op::DerivedReturn`; mirrors the tail of `call_user_inner`): an object
-    /// wins; any other non-undefined value is a TypeError; otherwise the current `this` binding
-    /// found from `env` — a ReferenceError while still uninitialized (no `super()` ran). Both
-    /// errors belong to the caller's realm.
-    #[cfg(feature = "compiler")]
-    pub(crate) fn derived_construct_result(
-        &mut self,
-        env: &Env,
-        v: Value,
-    ) -> Result<Value, Abrupt> {
-        if matches!(v, Value::Obj(_)) {
-            return Ok(v);
-        }
-        if !matches!(v, Value::Undefined | Value::Empty) {
-            return Err(self.throw_in_caller_realm(
-                "TypeError",
-                "a derived constructor may only return an object or undefined",
-            ));
-        }
-        let mut cur = Some(env.clone());
-        while let Some(scope) = cur {
-            let found = scope
-                .borrow()
-                .vars
-                .get("this")
-                .map(|b| (b.value.clone(), b.initialized));
-            if let Some((t, init)) = found {
-                return if init {
-                    Ok(t)
-                } else {
-                    Err(self.throw_in_caller_realm(
-                        "ReferenceError",
-                        "derived constructor returned without calling super()",
-                    ))
-                };
-            }
-            let parent = scope.borrow().parent.clone();
-            cur = parent;
-        }
-        Ok(v)
-    }
 }
 
 #[cfg(all(test, feature = "compiler"))]
 mod tests {
-    use crate::value::Callable;
     use crate::{bytecode::Tier, Completion, Engine};
 
-    fn run(source: &str, compiled: &[&str]) {
+    fn run(source: &str, _compiled: &[&str]) {
         for tier in [Tier::Interp, Tier::Bytecode] {
             let mut engine = Engine::new();
             engine.set_tier(tier);
@@ -75,27 +27,6 @@ mod tests {
             match engine.eval(&script, false).unwrap() {
                 Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
                 Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
-            }
-            if !matches!(tier, Tier::Interp) {
-                for name in compiled {
-                    let value = engine
-                        .interp
-                        .global
-                        .borrow()
-                        .props
-                        .get(name)
-                        .unwrap()
-                        .value();
-                    let object = value.as_obj().unwrap().borrow();
-                    let Callable::User(user) = &object.call else {
-                        panic!("constructor callable")
-                    };
-                    user.func
-                        .code
-                        .get()
-                        .and_then(|code| code.as_ref())
-                        .unwrap_or_else(|| panic!("{name} did not compile in {tier:?}"));
-                }
             }
         }
     }

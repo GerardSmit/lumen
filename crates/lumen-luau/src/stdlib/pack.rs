@@ -7,6 +7,8 @@ use crate::value::Value;
 use lumen_bind::Index;
 use lumen_common::binary_format::{self, Item, Out, Want};
 
+use super::string::MAX_STRING;
+
 fn failure(function: &str, e: binary_format::Error) -> LuauError {
     match e.argument {
         Some(n) => LuauError::rt(format!("invalid argument #{n} to '{function}' ({})", e.message)),
@@ -15,7 +17,7 @@ fn failure(function: &str, e: binary_format::Error) -> LuauError {
 }
 
 pub fn pack(fmt: &[u8], args: &[Value]) -> LResult<Vec<u8>> {
-    binary_format::pack(fmt, |n, want| {
+    binary_format::pack(fmt, MAX_STRING, |n, want| {
         let value = args.get(n - 2);
         let got = value.map_or("no value", Value::type_name);
         let v = value.unwrap_or(&Value::Nil);
@@ -30,12 +32,12 @@ pub fn pack(fmt: &[u8], args: &[Value]) -> LResult<Vec<u8>> {
 }
 
 pub fn packsize(fmt: &[u8]) -> LResult<f64> {
-    binary_format::size(fmt).map(|n| n as f64).map_err(|e| failure("packsize", e))
+    binary_format::size(fmt, MAX_STRING).map(|n| n as f64).map_err(|e| failure("packsize", e))
 }
 
 pub fn unpack(fmt: &[u8], data: &[u8], pos: Index) -> LResult<Vec<Value>> {
     let start = pos.resolve(data.len()).max(0) as usize;
-    let (values, next) = binary_format::unpack(fmt, data, start).map_err(|e| failure("unpack", e))?;
+    let (values, next) = binary_format::unpack(fmt, MAX_STRING, data, start).map_err(|e| failure("unpack", e))?;
     let mut out: Vec<Value> = values
         .into_iter()
         .map(|v| match v {

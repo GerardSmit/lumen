@@ -117,6 +117,7 @@ pub(super) fn twin_data(p: &Proto<Interp>, map: &[usize]) -> PyProto {
         gen: d.gen,
         ns_at: d.ns_at,
         twin: true,
+        ir: d.ir,
     }
 }
 

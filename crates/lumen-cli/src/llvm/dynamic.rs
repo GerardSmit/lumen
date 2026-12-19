@@ -5,7 +5,7 @@ use lumen_vm::bytecode::jit::llvm::Compiler;
 use std::path::{Path, PathBuf};
 
 pub(super) fn compile(
-    lang: Lang, entry: &Path, spec: lumen_aot::build::Spec, inputs: &mut Vec<PathBuf>, exports: &[(&str, usize)],
+    lang: Lang, entry: &Path, spec: lumen_aot::build::Spec, inputs: &mut Vec<PathBuf>,
     compiler: &mut Compiler,
 ) -> Result<(), String> {
     let path = entry.to_str().ok_or("entry path must be UTF-8")?;
@@ -20,16 +20,11 @@ pub(super) fn compile(
             lumen_luau::compile_dynamic(compiler, &bytes, path)
         }
         #[cfg(feature = "gdscript")]
-        Lang::Gd => lumen_gdscript::dynamic::compile_dynamic(compiler, &source()?, path),
+        Lang::Gd => lumen_gdscript::ir::compile_dynamic(compiler, &source()?, path),
         #[cfg(feature = "py")]
         Lang::Py => lumen_py::import::compile_dynamic(compiler, &source()?, path),
         #[cfg(feature = "pascal")]
         Lang::Pascal => lumen_pascal::cli::compile_dynamic(compiler, &source()?, path),
-        #[cfg(feature = "cil")]
-        Lang::Cil => {
-            let names: Vec<String> = exports.iter().map(|(name, _)| name.to_string()).collect();
-            lumen_cil::runtime::LlvmAssembly::load(entry)?.compile_dynamic(compiler, &names)
-        }
         #[cfg(feature = "js")]
         Lang::Js => {
             let (mut sources, mut modules) = (Vec::new(), false);

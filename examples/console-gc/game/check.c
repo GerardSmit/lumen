@@ -16,7 +16,7 @@ static unsigned check_collisions(lumen_scene *scene, lumen_actor *player) {
     static const collision handlers[] = {
         lumen_game_collide_js, lumen_game_collide_py, lumen_game_collide_ts,
         lumen_game_collide_lua, lumen_game_collide_luau, lumen_game_collide_gd,
-        lumen_game_collide_pas, lumen_game_collide_cil
+        lumen_game_collide_pas
     };
     /* Reuse the slot freed earlier. The second actor only has a managed
        owner during the next collection, then we borrow both field arrays. */
@@ -94,9 +94,9 @@ unsigned lumen_check_game(void) {
         goto done;
     if (lumen_game_step_ts(p) != 7.0 || lumen_game_step_lua(p) != 6.0 ||
         lumen_game_step_luau(p) != 5.0 || lumen_game_step_gd(p) != 4.0 ||
-        lumen_game_step_pas(p) != 3.0 || lumen_game_step_cil(p) != 2.0)
+        lumen_game_step_pas(p) != 3.0)
         goto done;
-    if (p[lumen_field_x] == 2.0 && p[lumen_field_limit] == 8.0)
+    if (p[lumen_field_x] == 3.0 && p[lumen_field_limit] == 8.0)
         result = check_collisions(scene, actor);
 done:
     lumen_actor_release(actor);

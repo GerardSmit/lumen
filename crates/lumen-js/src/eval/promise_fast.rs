@@ -282,7 +282,8 @@ pub(crate) struct PromiseCaches {
     /// drain loop is running; consumed by the next `drive_async`.
     job_root: Cell<bool>,
     /// A pending `Call; Await` fusion request: the callee object's address and the call depth
-    /// its body runs at (see [`Interp::note_await_call`]); `(0, 0)` when none.
+    /// its body runs at (see [`Interp::take_await_call`]); `(0, 0)` when none.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     await_call: Cell<(usize, u32)>,
 }
 
@@ -698,29 +699,8 @@ impl Interp {
             Some(c) if !c.accessor() && matches!(c.value(), Value::Obj(f) if Gc::ptr_eq(&f, &intr.ctor)))
     }
 
-    /// The VM is about to execute a call whose result feeds straight into `Op::Await`. If the
-    /// callee turns out to be a compiled async function reached directly (same object, one call
-    /// level down - never a nested call made by some other callee), it may hand back a
-    /// primitive result instead of a promise (see `call_compiled_async`).
-    #[inline]
-    #[cfg(feature = "compiler")]
-    pub(crate) fn note_await_call(&self, callee: &Value) {
-        if let Value::Obj(o) = callee {
-            self.lang
-                .promise
-                .await_call
-                .set((Gc::as_ptr(o) as usize, self.depth + 1));
-        }
-    }
-
-    /// Withdraw an unconsumed fusion request after the call.
-    #[inline]
-    #[cfg(feature = "compiler")]
-    pub(crate) fn clear_await_call(&self) {
-        self.lang.promise.await_call.set((0, 0));
-    }
-
     /// Consume the fusion request if it targets this very call of `fn_obj`.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     pub(crate) fn take_await_call(&self, fn_obj: &Gc) -> bool {
         let (ptr, depth) = self.lang.promise.await_call.get();
         if ptr == 0 {
@@ -730,6 +710,7 @@ impl Interp {
         ptr == Gc::as_ptr(fn_obj) as usize && depth == self.depth
     }
 
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     /// Whether `Get(p, "constructor")` on a fresh promise of this realm (no own properties)
     /// cannot run user code.
     pub(crate) fn fresh_promise_ctor_get_is_silent(&self) -> bool {

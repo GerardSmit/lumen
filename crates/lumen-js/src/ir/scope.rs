@@ -11,6 +11,8 @@ use crate::interpreter::{collect_hoist_ops, hoisted_names, pattern_idents, unwra
 
 pub(super) const THIS: &str = "this";
 pub(super) const NEW_TARGET: &str = "new.target";
+/// The object a derived constructor starts with, which `super(...)` passes to its parent.
+pub(super) const RECEIVER: &str = "%receiver";
 pub(super) const ARGUMENTS: &str = "arguments";
 pub(super) const DEFAULT: &str = "*default*";
 /// The object of a `with` statement.
@@ -27,6 +29,8 @@ pub(super) const FIELDS: &str = "%fields";
 /// What decorators of a class left to run on every instance, and on the class.
 pub(super) const INITIALIZERS: &str = "%initializers";
 pub(super) const CLASS_INITIALIZERS: &str = "%class-initializers";
+/// The object that decorators of a class share.
+pub(super) const METADATA: &str = "%metadata";
 
 /// What opens a scope. A node and its first child can have one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +55,8 @@ pub(super) struct Facts {
     pub texts: HashMap<Node, Text>,
     /// Variables that `eval` adds to a function.
     pub evaluated: HashMap<Id, Vec<String>>,
+    /// The program writes an integer of any size.
+    pub big: bool,
     /// Source position and reason of everything that cannot be compiled.
     pub errors: Vec<(u32, String)>,
 }
@@ -115,6 +121,33 @@ pub(super) fn constructor(class: &Class) -> Option<&Rc<Function>> {
 /// Whether an initializer gives instances this member.
 pub(super) fn is_instance_field(m: &ClassMember) -> bool {
     !m.is_static && matches!(m.kind, MemberKind::Field | MemberKind::Accessor)
+}
+
+/// The variable that holds the key of the private name `name` for as long as a class evaluation lasts.
+pub(super) fn private_var(name: &str) -> String { format!("%private{name}") }
+
+/// The private name a member declares.
+pub(super) fn private_name(m: &ClassMember) -> Option<&str> {
+    match &m.key { PropKey::Ident(n) if n.starts_with('#') => Some(n), _ => None }
+}
+
+/// A private method or accessor of instances: each instance is stamped with the brand of the class.
+pub(super) fn needs_brand(m: &ClassMember) -> bool {
+    !m.is_static && matches!(m.kind, MemberKind::Method | MemberKind::Get | MemberKind::Set) && private_name(m).is_some()
+}
+
+/// The names that get a key of their own each time a class is evaluated, and whether the name is a
+/// method: the brand, the private names, and the backing fields of accessors.
+pub(super) fn private_names(class: &Class) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    if class.members.iter().any(needs_brand) { out.push(("%brand".into(), false)); }
+    for (i, m) in class.members.iter().enumerate() {
+        if let Some(n) = private_name(m) {
+            if !out.iter().any(|(o, _)| o == n) { out.push((n.to_string(), m.kind == MemberKind::Method)); }
+        }
+        if m.kind == MemberKind::Accessor { out.push((format!("%accessor{i}"), false)); }
+    }
+    out
 }
 
 pub(super) fn is_decorated(class: &Class) -> bool {
@@ -286,6 +319,7 @@ impl Scan {
         let mut names = Vec::new();
         if !f.is_arrow {
             names.extend([(THIS.to_string(), !derived), (NEW_TARGET.to_string(), true)]);
+            if derived { names.push((RECEIVER.to_string(), true)); }
             if f.scan_flags() & SCAN_ARGUMENTS != 0 { names.push((ARGUMENTS.to_string(), true)); }
         }
         let params = parameter_names(f);
@@ -452,7 +486,7 @@ impl Scan {
                     p.default.iter().for_each(|d| self.expr(d));
                     self.pattern(&p.value, assigns);
                 }
-                if let (true, Some(n)) = (assigns, &o.rest) { self.refer(n); }
+                if let Some(rest) = &o.rest { self.pattern(rest, assigns); }
             }
             Pattern::Member(e) => self.expr(e),
         }
@@ -540,7 +574,8 @@ impl Scan {
 
     fn expr(&mut self, e: &Expr) {
         match e {
-            Expr::Num(_) | Expr::BigInt(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Regex { .. }
+            Expr::BigInt(_) => self.facts.big = true,
+            Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Regex { .. }
             | Expr::ImportMeta => {}
             Expr::Ident(n) => self.refer(n),
             Expr::This => self.refer(THIS),
@@ -556,7 +591,15 @@ impl Scan {
                 }
             }
             Expr::Paren(a) | Expr::ToStr(a) | Expr::Await(a) | Expr::OptionalChain(a) | Expr::Unary { arg: a, .. }
-            | Expr::Update { arg: a, .. } | Expr::Member { obj: a, .. } | Expr::PrivateIn { obj: a, .. } => self.expr(a),
+            | Expr::Update { arg: a, .. } => self.expr(a),
+            Expr::Member { obj, prop, .. } => {
+                if prop.starts_with('#') { self.refer(&private_var(prop)); }
+                self.expr(obj);
+            }
+            Expr::PrivateIn { name, obj } => {
+                self.refer(&private_var(name));
+                self.expr(obj);
+            }
             Expr::Array(list) => self.args(list),
             Expr::Object(props) => {
                 let home = object_home(props);
@@ -600,7 +643,7 @@ impl Scan {
             }
             Expr::Call { callee, args, pos, .. } => {
                 match &**callee {
-                    Expr::Super => [THIS, PROTOTYPE, PARENT, FIELDS].iter().for_each(|n| self.refer(n)),
+                    Expr::Super => [THIS, NEW_TARGET, RECEIVER, PROTOTYPE, CLASS, PARENT, FIELDS].iter().for_each(|n| self.refer(n)),
                     Expr::Ident(n) if n == "eval" && !self.declares(n) => self.text(args, *pos, true),
                     Expr::Ident(n) if n == "Function" && !self.declares(n) => self.text(args, *pos, false),
                     other => self.expr(other),
@@ -631,13 +674,15 @@ impl Scan {
     }
 
     fn class(&mut self, c: &Rc<Class>) {
-        let fixed = [PROTOTYPE, CLASS, PARENT, FIELDS, INITIALIZERS, CLASS_INITIALIZERS];
+        let fixed = [PROTOTYPE, CLASS, PARENT, FIELDS, INITIALIZERS, CLASS_INITIALIZERS, METADATA];
         let mut names: Vec<_> = fixed.iter().map(|n| (n.to_string(), true)).collect();
         names.extend(c.name.clone().map(|n| (n, false)));
         for (i, m) in c.members.iter().enumerate() {
             if matches!(m.key, PropKey::Computed(_)) { names.push((key_name(i), true)); }
             if !m.decorators.is_empty() { names.push((transforms_name(i), true)); }
         }
+        let private = private_names(c);
+        names.extend(private.iter().map(|(n, _)| (private_var(n), true)));
         self.open(id(Opens::Class, &**c), names);
         c.decorators.iter().for_each(|d| self.expr(d));
         if let Some(s) = &c.superclass { self.expr(s); }
@@ -648,12 +693,13 @@ impl Scan {
         }
         // The initializers of an instance run inside a function of their own.
         self.enter(true);
+        private.iter().for_each(|(n, _)| self.refer(&private_var(n)));
         for (i, _) in c.members.iter().enumerate().filter(|(_, m)| is_instance_field(m)) {
             self.refer(&key_name(i));
             self.refer(&transforms_name(i));
         }
         if is_decorated(c) { self.refer(INITIALIZERS); }
-        if c.superclass.is_some() { [PROTOTYPE, PARENT, FIELDS].iter().for_each(|n| self.refer(n)); }
+        if c.superclass.is_some() { [PROTOTYPE, CLASS, PARENT, FIELDS].iter().for_each(|n| self.refer(n)); }
         self.open(id(Opens::Fields, &**c), [(THIS.to_string(), true), (NEW_TARGET.to_string(), true)]);
         c.members.iter().filter(|m| is_instance_field(m)).filter_map(|m| m.value.as_ref()).for_each(|v| self.expr(v));
         self.close();

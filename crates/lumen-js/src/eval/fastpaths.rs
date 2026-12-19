@@ -88,9 +88,6 @@ struct Intrinsics {
     values: Gc,
     next: Gc,
     aip: Gc,
-    /// `%ArrayIteratorStepIntrinsic%` is installed (the bytecode step elision is enabled).
-    #[cfg(feature = "compiler")]
-    step_enabled: bool,
 }
 
 /// Per-interpreter memo state for the fast paths (see the module docs).
@@ -133,9 +130,6 @@ pub(crate) struct LangCaches {
     regexp_weak_next: std::cell::Cell<usize>,
     /// Promise side-table ownership and resolving-function parts (see `promise_fast`).
     pub(crate) promise: super::promise_fast::PromiseCaches,
-    /// Inlined array callback guard memos (see `bytecode::inline_callback`).
-    #[cfg(feature = "compiler")]
-    pub(crate) array_cb: crate::bytecode::inline_callback::CbCache,
 }
 
 impl LangCaches {
@@ -146,8 +140,6 @@ impl LangCaches {
             }
         }
         self.iter_proof.count_intrinsic_edges(visit);
-        #[cfg(feature = "compiler")]
-        self.array_cb.count_intrinsic_edges(visit);
         self.promise.count_intrinsic_edges(visit);
     }
 
@@ -157,8 +149,6 @@ impl LangCaches {
             if let Some(intr) = cache.as_ref() { out.push(Gc::as_ptr(&intr.array_proto) as usize); }
         }
         self.iter_proof.anchors(out);
-        #[cfg(feature = "compiler")]
-        self.array_cb.anchors(out);
         self.promise.anchors(out);
     }
 
@@ -169,8 +159,6 @@ impl LangCaches {
             }
         }
         self.iter_proof.trace_intrinsic_edges(pointer, visit);
-        #[cfg(feature = "compiler")]
-        self.array_cb.trace_intrinsic_edges(pointer, visit);
         self.promise.trace_intrinsic_edges(pointer, visit);
     }
 
@@ -179,8 +167,6 @@ impl LangCaches {
             if cache.as_ref().is_some_and(|intr| garbage.iter().any(|object| Gc::ptr_eq(object, &intr.array_proto))) { *cache = None; }
         }
         self.iter_proof.sweep_intrinsics(garbage);
-        #[cfg(feature = "compiler")]
-        self.array_cb.sweep_intrinsics(garbage);
         self.promise.sweep_intrinsics(garbage);
     }
 }
@@ -222,10 +208,6 @@ impl Interp {
             values,
             next,
             aip,
-            #[cfg(feature = "compiler")]
-            step_enabled: self
-                .extra_protos
-                .contains_key("%ArrayIteratorStepIntrinsic%"),
         });
         let c = c.as_ref()?;
         Some((addr(&c.values), addr(&c.next), &c.aip as *const Gc))
@@ -338,19 +320,6 @@ impl Interp {
             .borrow()
             .as_ref()
             .map(|c| c.next.clone())
-    }
-
-    /// Whether `f` is the intrinsic `next` and the bytecode step elision is enabled.
-    #[inline]
-    #[cfg(feature = "compiler")]
-    pub(crate) fn is_elidable_array_iter_next(&self, f: &Gc) -> bool {
-        self.is_array_iter_next(f)
-            && self
-                .lang
-                .intrinsics
-                .borrow()
-                .as_ref()
-                .is_some_and(|c| c.step_enabled)
     }
 
     /// Whether `f` is the intrinsic `%ArrayIteratorPrototype%.next`.

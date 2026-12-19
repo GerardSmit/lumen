@@ -86,6 +86,7 @@ const SPLIT_NAMES: &[NamedArg] = &[
     named("sep", 1),
     NamedArg { name: "maxsplit", position: 2, implies: Some(3) },
 ];
+const SPLIT_MAX_NAMES: &[NamedArg] = &[named("sep", 1), named("maxsplit", 2)];
 const START_NAMES: &[NamedArg] = &[named("start", 1)];
 
 /// The names an intrinsic accepts in a named call, with their positions.
@@ -94,6 +95,7 @@ pub(super) fn named_arguments(id: Intrinsic) -> &'static [NamedArg] {
     match id {
         I::ListSort | I::ListSorted | I::Sorted => SORT_NAMES,
         I::TextSplit => SPLIT_NAMES,
+        I::TextSplitMax => SPLIT_MAX_NAMES,
         I::Sum | I::ListSum | I::Enumerate => START_NAMES,
         _ => &[],
     }
@@ -113,8 +115,13 @@ impl Context {
     pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32]) -> Option<Res<Value>> {
         use Intrinsic as I;
         let (&on, rest) = at.split_first()?;
+        if id == I::ToText && rest.is_empty() {
+            // Text and numbers, which no hook of the program displays.
+            let v = r.peek(on, |v| (v.is_text() || v.as_num().is_some()).then(|| v.clone()))?;
+            return Some(text_of(self, &[v], false));
+        }
         let kind = match id {
-            I::Length | I::ListPush | I::IsList => None,
+            I::Length | I::ListPush | I::IsList | I::SetMetatable => None,
             I::MapGet | I::MapGetOr | I::MapSet | I::MapHas | I::MapSize => Some(abi::MAP),
             _ => return None,
         };
@@ -122,7 +129,7 @@ impl Context {
         if kind.is_some_and(|k| k != found) { return None; }
         Some(match (id, rest) {
             (I::IsList, []) => Ok(Value::bool(found == abi::LIST)),
-            (I::Length, []) if found == abi::LIST => Ok(int_out(self, r.peek(on, |v| v.with_table(|t| t.items.len()))? as i64)),
+            (I::Length, []) if found == abi::LIST => Ok(int_out(self, r.peek(on, |v| v.read_table(|t| t.items.len()))? as i64)),
             (I::ListPush, [value]) if found == abi::LIST && !self.rules().has(Rules::NIL_REMOVES) => {
                 let value = r.get(*value);
                 let length = r.peek(on, |v| v.with_table(|t| {
@@ -140,6 +147,10 @@ impl Context {
                 self.set(&map, r.get(*key), r.get(*value)).map(|()| map)
             }
             (I::MapSize, []) => self.length(&r.get(on)).map(|n| int_out(self, n as i64)),
+            (I::SetMetatable, [meta]) => {
+                let subject = r.get(on);
+                self.t_set_prototype(&subject, r.get(*meta)).map(|()| subject)
+            }
             _ => return None,
         })
     }
@@ -209,10 +220,16 @@ impl Context {
             #[cfg(feature = "aot-buffer")]
             480..=505 => buffer::call(self, id, &args),
             506..=511 | 545..=552 => value::call(self, id, &args),
-            680..=682 => objects::call(self, id, &args),| 545..=552 => value::call(self, id, &args),
+            680..=682 | 698 => objects::call(self, id, &args),
             660..=679 => classes::call(self, id, &args),
             1..=31 | 512..=659 | 680..=699 => basic(self, id, &args),
             740..=759 => numeric::call(self, id, &args),
+            1100 => Ok(Value::NIL),
+            905 => objects::call(self, id, &args),
+            #[cfg(feature = "aot-bind")]
+            904 => super::bind::module(self, &args),
+            #[cfg(not(feature = "aot-bind"))]
+            904 => Ok(Value::NIL),
             _ => self.raise(UNSUPPORTED),
         }
     }
@@ -415,6 +432,17 @@ pub(super) fn snapshot(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
 pub(super) fn snapshot_holes(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
     if is_keyed(ctx, v) {
         let n = border(ctx, v)?;
+        // The sequence part holds the keys it covers.
+        let quick = v.read_table(|t| {
+            let mut out = Vec::new();
+            out.try_reserve(n).ok()?;
+            for i in 1..=n {
+                let item = &t.items[position(ctx, i as i64, t.items.len())?];
+                out.push(if item.tag() == abi::HOLE { Value::NIL } else { item.clone() });
+            }
+            Some(out)
+        }).flatten();
+        if let Some(out) = quick { return Ok(out); }
         let mut out = Vec::new();
         reserve(ctx, &mut out, n)?;
         for i in 1..=n {
@@ -462,8 +490,24 @@ pub(super) fn text_value(ctx: &Context, v: &Value) -> Res<Value> {
 // lists and tuples in `items`, the prototype of objects in `proto`, and the
 // frozen flag in `flags`.
 
+/// Run `f` on the elements of a list, or of a keyed table's sequence part when they lie in one
+/// run, borrowed in place. None when they do not, or when `f` declines. `f` runs while the table
+/// is borrowed: it must not reach the program.
+pub(super) fn with_sequence<T>(ctx: &Context, v: &Value, f: impl FnOnce(&[Value]) -> Option<T>) -> Res<Option<T>> {
+    if !is_keyed(ctx, v) {
+        return Ok(v.read_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| f(&t.items)).flatten()).flatten());
+    }
+    let n = border(ctx, v)?;
+    Ok(v.read_table(|t| {
+        if n == 0 { return f(&[]); }
+        let first = position(ctx, 1, t.items.len())?;
+        let run = t.items.get(first..first.checked_add(n)?)?;
+        (position(ctx, n as i64, t.items.len())? == first + n - 1).then(|| f(run)).flatten()
+    }).flatten())
+}
+
 pub(super) fn with_items<T>(v: &Value, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
-    v.with_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| f(&mut t.items))).flatten()
+    v.with_elements(|t| matches!(t.kind, abi::LIST | abi::TUPLE), f)
 }
 
 pub(super) const READONLY: &str = "attempt to modify a readonly table";
@@ -484,7 +528,7 @@ pub(super) fn on_list<T>(ctx: &Context, v: &Value, f: impl FnOnce(&mut Vec<Value
         }
         return Ok(result);
     }
-    match v.with_table(|t| (t.kind == abi::LIST && !t.frozen()).then(|| f(&mut t.items))).flatten() {
+    match v.with_elements(|t| t.kind == abi::LIST && !t.frozen(), f) {
         Some(r) => r,
         None => if v.table_kind().is_some() { ctx.detail(TYPE, READONLY) } else { ctx.bad_argument(1, "table", Some(v)) },
     }
@@ -499,7 +543,7 @@ pub(super) fn freeze(v: &Value) {
 }
 
 pub(super) fn prototype(v: &Value) -> Value {
-    v.with_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
+    v.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
 }
 
 /// Returns false when the value has no prototype slot.
@@ -533,6 +577,7 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::InvokeList => ctx.call_free(&arg(args, 0), ctx.collect(&arg(args, 1))?),
         I::FunctionName => function_name(ctx, &arg(args, 0)),
         I::FunctionArity => function_arity(ctx, &arg(args, 0)),
+        I::FunctionRequired => function_required(ctx, &arg(args, 0)),
         I::BindTrailing => bind_trailing(ctx, args),
         I::TypeLabel => {
             let table = arg(args, 0);
@@ -585,7 +630,7 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             variant_text(ctx, &arg(args, 0), &mut out, 0)?;
             ctx.new_text(&out)
         }
-        I::TypeLabelClass => Ok(arg(args, 0).with_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
+        I::TypeLabelClass => Ok(arg(args, 0).read_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
         I::TypeLabelKey => Ok(int_out(ctx, arg(args, 0).with_table(|t| i64::from(t.labels.0)).unwrap_or(0))),
         I::TypeLabelValue => Ok(int_out(ctx, arg(args, 0).with_table(|t| i64::from(t.labels.1)).unwrap_or(0))),
         I::ParseHexColor => {
@@ -637,6 +682,7 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::ClockMonotonic => Ok(Value::num(ctx.read_clock(0))),
         I::ClockWall => wall_time(ctx, args),
+        I::ClockEpoch => Ok(Value::num(ctx.read_clock(1))),
         I::DateParts => date_parts(ctx, args),
         I::DateFormat => date_format(ctx, args),
         I::TextFormatDirectives => super::text::format_directives(ctx, args),
@@ -698,6 +744,7 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             text_of(ctx, args, false)
         }
         I::ToRepresentation => text_of(ctx, args, true),
+        I::NumberOf => to_number(ctx, args.get(..1).unwrap_or(args)),
         I::ToNumber => {
             if args.is_empty() && strict_calls(ctx) { return ctx.missing_argument(1, "value"); }
             to_number(ctx, args)
@@ -718,11 +765,12 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ProtectedCallWith => protected(ctx, args, Some(arg(args, 1))),
         I::CallWithReceiver => call_with_receiver(ctx, args),
         I::ApplyWithReceiver => apply_with_receiver(ctx, args),
+        I::ConstructorCall => ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args)),
         I::Bind => bind(ctx, args),
-        I::ClassName => Ok(arg(args, 0).with_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
+        I::ClassName => Ok(arg(args, 0).read_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
         I::ClassChain => {
             let class = arg(args, 0);
-            let ancestors = class.with_table(|t| t.linear.clone()).unwrap_or_default();
+            let ancestors = class.read_table(|t| t.linear.clone()).unwrap_or_default();
             let mut chain = Vec::new();
             reserve(ctx, &mut chain, ancestors.len() + 1)?;
             chain.push(class);
@@ -795,8 +843,7 @@ fn throw(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn text_of(ctx: &Context, args: &[Value], quoted: bool) -> Res<Value> {
     let v = arg(args, 0);
     if !quoted && v.is_text() && !super::text::is_symbol(&v) { return Ok(v); }
-    let s = ctx.display(&v, quoted)?;
-    ctx.new_text(&s)
+    ctx.display_text(&v, quoted)
 }
 
 /// The number a value stands for, or None when it has none.
@@ -804,7 +851,7 @@ fn numeric_of(ctx: &Context, v: &Value) -> Option<Value> {
     let rules = ctx.rules();
     match v.tag() {
         abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => Some(v.clone()),
-        abi::BOOL if rules.has(Rules::BOOL_IS_INT) || rules.has(Rules::COERCES_TO_NUMBER) => {
+        abi::BOOL if [Rules::BOOL_IS_INT, Rules::COERCES_TO_NUMBER, Rules::BOOL_CONVERTS].into_iter().any(|r| rules.has(r)) => {
             Some(Value::num(f64::from(u8::from(v.as_bool() == Some(true)))))
         }
         abi::NULL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Value::num(0.0)),
@@ -824,6 +871,7 @@ fn not_a_number(ctx: &Context) -> Res<Value> {
 /// `radix` is 0 for a number and the radix for an integer.
 fn unparsable(ctx: &Context, text: &Value, radix: i64) -> Res<Value> {
     let rules = ctx.rules();
+    if rules.has(Rules::UNPARSABLE_IS_ZERO) { return Ok(if radix == 0 { Value::num(0.0) } else { Value::int(0) }); }
     if !rules.has(Rules::MISSING_THROWS) || rules.has(Rules::COERCES_TO_NUMBER) { return not_a_number(ctx); }
     let shown = ctx.display(text, true)?;
     if radix == 0 { return ctx.raise_with(abi::DOMAIN, abi::MSG_NOT_NUMBER, alloc::vec![shown]); }
@@ -849,12 +897,7 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
         let s = ctx.display(&v, false)?;
         let format = ctx.rules().format();
         if s.trim().is_empty() && ctx.rules().has(Rules::COERCES_TO_NUMBER) { return Ok(Value::num(0.0)); }
-        let parsed = if matches!(format, abi::NumberFormat::Repr | abi::NumberFormat::Rounded14) {
-            super::number::parse_number_with(s.trim(), format)
-        } else {
-            super::number::parse_number(s.trim())
-        };
-        return match parsed {
+        return match super::number::parse_number_with(s.trim(), format) {
             Some(n) => Ok(Value::num(n)),
             None => unparsable(ctx, &v, 0),
         };
@@ -862,7 +905,7 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     if v.is_nil() && !ctx.rules().has(Rules::MISSING_THROWS) && !ctx.rules().has(Rules::COERCES_TO_NUMBER) {
         return Ok(Value::NIL);
     }
-    if v.handle().is_some() && ctx.rules().has(Rules::COERCES_TO_NUMBER) {
+    if abi::compound(v.tag()) && ctx.rules().has(Rules::COERCES_TO_NUMBER) {
         return Ok(Value::num(ctx.to_num(&v)?));
     }
     if ctx.rules().has(Rules::MISSING_THROWS) { return ctx.bad_argument(1, "number", Some(&v)); }
@@ -979,28 +1022,47 @@ fn type_code(ctx: &Context, v: &Value) -> i64 {
     #[cfg(feature = "aot-bigint")]
     if v.tag() == abi::REF && ctx.big_value(v).is_some() { return 16 + i64::from(abi::ON_BIGINT); }
     let _ = ctx;
-    if v.tag() == abi::REF { 16 + i64::from(receiver_kind(v).unwrap_or(abi::ON_OBJECT)) } else { i64::from(v.tag()) }
+    if abi::compound(v.tag()) { 16 + i64::from(receiver_kind(v).unwrap_or(abi::ON_OBJECT)) } else { i64::from(v.tag()) }
 }
 
-fn function_arity(ctx: &Context, f: &Value) -> Res<Value> {
+/// The parameters a call still gives a function after its bound arguments, and how many of them it must
+/// give. The receiver of a method never counts. A receiver bound to a function without a receiver
+/// register is its first argument.
+fn function_parameters(ctx: &Context, f: &Value) -> Res<(usize, usize)> {
     let mut f = f.clone();
-    let mut bound = 0usize;
+    let (mut arguments, mut receiver) = (0usize, false);
     for _ in 0..16 {
-        let Some((index, target, given, receiver)) =
+        let Some((index, target, given, bound)) =
             f.with_function(|g| (g.index, g.target.clone(), g.arguments.len() + g.trailing.len(), g.receiver.tag() != abi::HOLE))
         else { break };
-        bound += given + usize::from(receiver);
+        arguments += given;
+        receiver |= bound;
         if target.handle().is_some() {
             f = target;
             continue;
         }
         let Some(info) = ctx.state().module.functions.get(index as usize) else { break };
-        return Ok(int_out(ctx, usize::from(info.params).saturating_sub(bound) as i64));
+        let slot = usize::from(info.flags & abi::METHOD_BODY != 0);
+        let taken = arguments + usize::from(receiver && slot == 0);
+        let left = |n: u16| usize::from(n).saturating_sub(slot).saturating_sub(taken);
+        return Ok((left(info.params), left(info.required)));
     }
     ctx.raise(abi::NOT_CALLABLE)
 }
 
+fn function_arity(ctx: &Context, f: &Value) -> Res<Value> {
+    Ok(int_out(ctx, function_parameters(ctx, f)?.0 as i64))
+}
+
+fn function_required(ctx: &Context, f: &Value) -> Res<Value> {
+    Ok(int_out(ctx, function_parameters(ctx, f)?.1 as i64))
+}
+
 pub(super) fn function_name(ctx: &Context, f: &Value) -> Res<Value> {
+    #[cfg(feature = "aot-bind")]
+    if f.tag() == abi::NATIVE {
+        if let Some(name) = ctx.bound_name(f.word().bits) { return ctx.new_text(name); }
+    }
     let mut f = f.clone();
     for _ in 0..16 {
         let Some((index, target)) = f.with_function(|g| (g.index, g.target.clone())) else { break };
@@ -1054,11 +1116,11 @@ fn type_name(ctx: &Context, v: &Value) -> Res<Value> {
             _ => false,
         };
     let kind = match v.tag() {
-        abi::REF if super::text::is_symbol(v) => abi::ON_SYMBOL,
+        abi::REF | abi::TEXT if super::text::is_symbol(v) => abi::ON_SYMBOL,
         #[cfg(feature = "aot-bigint")]
         abi::REF if ctx.big_value(v).is_some() && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_BIGINT) => abi::ON_BIGINT,
         abi::REF if callable => abi::ON_FUNCTION,
-        abi::REF if v.with_table(|t| t.opaque) == Some(true) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_OPAQUE) => abi::ON_OPAQUE,
+        abi::REF if v.read_table(|t| t.opaque) == Some(true) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_OPAQUE) => abi::ON_OPAQUE,
         abi::REF if v.table_kind() == Some(abi::CLASS) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_CLASS) => abi::ON_CLASS,
         abi::REF if v.table_kind() == Some(abi::VALUE) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_VALUE) => abi::ON_VALUE,
         abi::NIL | abi::HOLE => abi::ON_NIL,
@@ -1087,7 +1149,7 @@ impl Context {
     pub(super) fn kind_name(&self, v: &Value) -> String {
         if v.table_kind() == Some(abi::OBJECT) && self.rules().has(Rules::FIELD_ROLES) {
             let holder = self.t_holder(v, abi::OBJECT);
-            if let Some(n) = holder.with_table(|t| t.name.clone()).filter(Value::is_text).and_then(|n| self.display(&n, false).ok()) {
+            if let Some(n) = holder.read_table(|t| t.name.clone()).filter(Value::is_text).and_then(|n| self.display(&n, false).ok()) {
                 return n;
             }
         }
@@ -1155,7 +1217,7 @@ fn bind(ctx: &Context, args: &[Value]) -> Res<Value> {
     arguments.extend(args.iter().skip(2).cloned());
     let bound = Function {
         index: 0, upvalues: Vec::new(), receiver: arg(args, 1), target, arguments, trailing: Vec::new(),
-        defaults: Vec::new(), fields: Value::NIL,
+        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
     };
     ctx.object(Object::Function(ctx.boxed(bound)?))
 }
@@ -1166,7 +1228,7 @@ fn bind_trailing(ctx: &Context, args: &[Value]) -> Res<Value> {
     let trailing = cloned(ctx, args.get(1..).unwrap_or(&[]))?;
     let bound = Function {
         index: 0, upvalues: Vec::new(), receiver: Value::HOLE, target, arguments: Vec::new(), trailing,
-        defaults: Vec::new(), fields: Value::NIL,
+        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
     };
     ctx.object(Object::Function(ctx.boxed(bound)?))
 }
@@ -1297,6 +1359,8 @@ impl Context {
     /// The name the module's library tables give the running intrinsic. Only error paths look it up.
     fn native_name(&self) -> String {
         let id = u64::from(self.state().native.get());
+        #[cfg(feature = "aot-bind")]
+        if let Some(name) = self.bound_name(id) { return String::from(name); }
         let globals = self.state().globals.clone();
         let found = maps::pairs(self, &globals).ok().and_then(|top| {
             for (name, value) in top {

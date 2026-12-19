@@ -5,24 +5,24 @@
 //! `Throw`, while statements additionally produce `Return`/`Break`/`Continue` completions.
 
 mod arrays;
+#[cfg(feature = "compiler")]
 mod async_body;
 pub(crate) mod bindings;
+#[cfg(feature = "compiler")]
 pub(crate) mod class_fields;
 mod collect;
 mod constructor_body;
+#[cfg(feature = "compiler")]
 mod generator_body;
 mod heap_snapshot;
 pub(crate) mod name_cache;
 pub(crate) mod ta_meta;
 mod this_binding;
-pub(crate) use bindings::BindingLayout;
 pub use bindings::VarMap;
 
 use crate::ast::*;
 use crate::value::*;
 use lumen_common::buffer::{span_len, ByteStore, StoreSlot};
-#[cfg(feature = "compiler")]
-use lumen_common::limits::size;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -436,14 +436,6 @@ impl Scope {
         self.vars.scope_flags() & SCOPE_CATCH_PARAM != 0
     }
 
-    /// Replace the binding map, keeping the scope's flags.
-    #[cfg(feature = "compiler")]
-    pub(crate) fn set_vars(&mut self, vars: VarMap) {
-        let flags = self.vars.scope_flags();
-        self.vars = vars;
-        self.vars.set_scope_flags(flags);
-    }
-
     pub fn lexical_names(&self) -> std::slice::Iter<'_, Rc<str>> {
         self.rare
             .as_ref()
@@ -790,7 +782,7 @@ pub fn pattern_idents(pat: &Pattern, out: &mut Vec<String>) {
                 pattern_idents(&p.value, out);
             }
             if let Some(r) = &o.rest {
-                out.push(r.clone());
+                pattern_idents(r, out);
             }
         }
         Pattern::Member(_) => {}
@@ -858,11 +850,8 @@ pub struct Interp {
     pub(crate) tier_threshold: u32,
     /// Recycled (slots, operand stack) buffers for bytecode-VM activations, so a hot call tree
     /// doesn't allocate two `Vec`s per call (see `bytecode::run`).
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     pub(crate) vm_pool: lumen_vm::exec::FramePool<Value>,
-    /// Recycled inline-frame stacks for `bytecode::drive_vm` (bytecode→bytecode calls run as
-    /// frames on the caller's loop), so a root run doesn't allocate one per call tree.
-    #[cfg(feature = "compiler")]
-    pub(crate) vm_frame_pool: lumen_vm::exec::Pool<Vec<crate::bytecode::InlineFrame>, 16>,
     /// Recycled single frame records for `bytecode::call_compiled` (`Interp::call`'s shortcut),
     /// boxed so taking and returning one moves a pointer rather than the record.
     #[cfg(feature = "compiler")]
@@ -1263,6 +1252,9 @@ pub struct Interp {
     /// once unmapped by delete/defineProperty). Reads/writes of still-mapped indices alias the
     /// parameter bindings.
     pub(crate) mapped_arguments: crate::fasthash::FastMap<usize, (Env, Vec<Option<String>>)>,
+    /// For an `arguments` object whose parameters are cells of compiled code: the cell each
+    /// still-mapped index aliases. Such an object has its `mapped_arguments` entry too.
+    pub(crate) mapped_cells: crate::fasthash::FastMap<usize, Vec<Option<Gc>>>,
     /// Shared maps of legacy function closures, per function (see `reflect::LegacyFnProps`).
     pub(crate) legacy_fn_cache: std::cell::RefCell<crate::bytecode::reflect::LegacyFnCache>,
     /// Finished `arguments` maps by `2 * argc + unmapped` (small counts): indices, `length`,
@@ -1362,8 +1354,6 @@ pub struct ClassInfo {
     /// Instance private methods and accessors, stamped as own properties on each instance when
     /// `this` is created (before the fields run). Stamping twice is a TypeError.
     pub private_members: Vec<(String, crate::value::Property)>,
-    /// The compiled field initializer (see [`class_fields`]).
-    pub(crate) field_code: class_fields::FieldCode,
     /// The constructor template (see [`crate::bytecode::ctor_plan`]).
     pub(crate) plan: crate::bytecode::ctor_plan::PlanState,
 }
@@ -2017,8 +2007,6 @@ impl Interp {
                 .unwrap_or(if cfg!(target_arch = "wasm32") { 0 } else { 8 }),
             vm_pool: lumen_vm::exec::FramePool::new(),
             #[cfg(feature = "compiler")]
-            vm_frame_pool: lumen_vm::exec::Pool::new(),
-            #[cfg(feature = "compiler")]
             vm_frame_one: lumen_vm::exec::Pool::new(),
             #[cfg(feature = "compiler")]
             vm_shared: Default::default(),
@@ -2121,6 +2109,7 @@ impl Interp {
             str_key_ic: StrKeyIc::new(),
             deferred_ns_objs: Default::default(),
             mapped_arguments: Default::default(),
+            mapped_cells: Default::default(),
             legacy_fn_cache: Default::default(),
             args_tpls: Vec::new(),
             module_source_objs: Default::default(),
@@ -3134,6 +3123,7 @@ impl Interp {
         let ctx = frames::NativeCtx {
             prev: self.native_top,
             site,
+            frames: self.fn_frames.len(),
             construct: self.constructing,
             hidden: std::cell::Cell::new(false),
             id: match call {
@@ -4170,6 +4160,14 @@ impl Interp {
                 return Ok(());
             }
         }
+        if let Value::Undefined | Value::Null = base {
+            let shown = match key {
+                Value::Str(k) => format!(" (setting '{k}')"),
+                Value::Num(n) => format!(" (setting '{}')", self.num_to_str(*n)),
+                _ => String::new(),
+            };
+            return Err(self.throw("TypeError", format!("Cannot set properties of {}{shown}", type_name(base))));
+        }
         let k = self.to_property_key(key)?;
         self.set_member(base, &k, v)
     }
@@ -4869,59 +4867,6 @@ impl Interp {
     /// The `SetProp` inline-cache fast path; `false` means "take the slow path". Writes cache
     /// own slots only (`depth` 0): an own writable data property wins OrdinarySet regardless of
     /// the prototype chain.
-    /// The fused `obj.k += v` fast path (`bytecode::Op::AppendProp`): when the property still
-    /// holds the exact string the compound read produced (`lval` — nothing replaced it while the
-    /// RHS evaluated), both sides are strings, and the slot is an own writable data property on a
-    /// plain object, append **in place**: taking the value out of the slot and dropping the
-    /// stack copy makes it uniquely referenced, so `LStr::append_in_place` (or a capacity-doubled
-    /// rebuild) applies — the amortized-O(append) accumulator loop, instead of copying the whole
-    /// accumulation per step. `Err(lval)` = not applicable, nothing touched, caller runs the
-    /// generic Add + set.
-    pub(crate) fn append_prop_fast(
-        &mut self,
-        o: &Gc,
-        name: &str,
-        lval: Value,
-        x: &crate::lstr::LStr,
-    ) -> Result<(), Value> {
-        let Value::Str(lv) = &lval else {
-            return Err(lval);
-        };
-        // Too long: the generic path raises the RangeError. A smuggled high surrogate meeting a
-        // smuggled low must join canonically (`jstr::concat`), which a byte append would skip.
-        if size::sum(lv.len(), x.len(), MAX_STR_LEN).is_err()
-            || crate::jstr::needs_join_fixup(lv, x)
-        {
-            return Err(lval);
-        }
-        let mut b = o.borrow_mut();
-        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) {
-            return Err(lval);
-        }
-        let Some(p) = b.props.get_mut(name) else {
-            return Err(lval);
-        };
-        if p.accessor() || !p.writable() {
-            return Err(lval);
-        }
-        let same = matches!(p.value(), Value::Str(cur) if crate::lstr::LStr::ptr_eq(&cur, lv));
-        if !same {
-            return Err(lval);
-        }
-        // Take the slot's handle and release the stack copy: unique unless shared elsewhere
-        // (then the grow-copy path runs once and the rebuilt handle is unique from here on).
-        let mut cur = match p.take_value() {
-            Value::Str(s) => s,
-            _ => unreachable!("checked above"),
-        };
-        drop(lval);
-        if !cur.append_in_place(x) {
-            cur = cur.concat_grown(x);
-        }
-        p.set_value(Value::Str(cur));
-        Ok(())
-    }
-
     pub(crate) fn try_ic_set(
         &mut self,
         o: &Gc,
@@ -5352,17 +5297,8 @@ impl Interp {
                 let ptr = Gc::as_ptr(&o) as usize;
                 // A mapped `arguments` index aliases its parameter binding.
                 if !self.mapped_arguments.is_empty() {
-                    if let Some(name) = self.mapped_arg_name(ptr, key) {
-                        if let Some((env, _)) = self.mapped_arguments.get(&ptr) {
-                            let v = env
-                                .borrow()
-                                .vars
-                                .get(name.as_str())
-                                .map(|b| b.value.clone());
-                            if let Some(v) = v {
-                                return Ok(v);
-                            }
-                        }
+                    if let Some(v) = self.mapped_arg_value(ptr, key) {
+                        return Ok(v);
                     }
                 }
                 // String wrapper (`new String(...)`/`Object("...")`): own indexed chars + `length`.
@@ -5644,6 +5580,8 @@ impl Interp {
     pub fn mark_html_dda(&mut self, value: &Value) {
         if let Value::Obj(object) = value {
             object.borrow().ic_plain.set(false);
+            #[cfg(feature = "compiler")]
+            crate::bytecode::shared::HTML_DDA.store(true, std::sync::atomic::Ordering::Relaxed);
             self.html_dda.retain(|d| d.strong_count() > 0);
             if !self.html_dda.iter().any(|d| d.as_ptr() == Gc::as_ptr(object)) {
                 self.html_dda.push(Gc::downgrade(object));
@@ -5676,9 +5614,24 @@ impl Interp {
         names.get(idx)?.clone()
     }
 
+    /// The cell a still-mapped `arguments[key]` of compiled code aliases.
+    fn mapped_cell(&self, ptr: usize, key: &str) -> Option<&Gc> {
+        if self.mapped_cells.is_empty() {
+            return None;
+        }
+        let idx: usize = key.parse().ok()?;
+        self.mapped_cells.get(&ptr)?.get(idx)?.as_ref()
+    }
+
     /// The current parameter value a mapped `arguments[key]` aliases, if the map is live.
     pub(crate) fn mapped_arg_value(&self, ptr: usize, key: &str) -> Option<Value> {
         let name = self.mapped_arg_name(ptr, key)?;
+        if let Some(cell) = self.mapped_cell(ptr, key) {
+            return Some(match &cell.borrow().call {
+                Callable::Cell(v) => v.unpack(),
+                _ => Value::Undefined,
+            });
+        }
         let (env, _) = self.mapped_arguments.get(&ptr)?;
         env.borrow()
             .vars
@@ -5691,6 +5644,14 @@ impl Interp {
         let Some(name) = self.mapped_arg_name(ptr, key) else {
             return false;
         };
+        if let Some(cell) = self.mapped_cell(ptr, key) {
+            let old = match &mut cell.borrow_mut().call {
+                Callable::Cell(slot) => std::mem::replace(slot, crate::value::PackedValue::pack(v)),
+                _ => return false,
+            };
+            drop(old);
+            return true;
+        }
         let Some((env, _)) = self.mapped_arguments.get(&ptr) else {
             return false;
         };
@@ -5806,12 +5767,9 @@ impl Interp {
         if !self.mapped_arguments.is_empty() {
             if let Value::Obj(o) = base {
                 let ptr = Gc::as_ptr(o) as usize;
-                if let Some(name) = self.mapped_arg_name(ptr, key) {
-                    if let Some((env, _)) = self.mapped_arguments.get(&ptr) {
-                        let env = env.clone();
-                        if let Some(b) = env.borrow_mut().vars.get_mut(&name) {
-                            b.value = value.clone();
-                        }
+                if self.mapped_arg_name(ptr, key).is_some() {
+                    {
+                        self.mapped_arg_write(ptr, key, value.clone());
                         // Update the own property's value in place — its attributes (e.g. a
                         // configurable:false from defineProperty) must survive.
                         let mut b = o.borrow_mut();
@@ -6543,14 +6501,6 @@ impl Interp {
             || (crate::cpuprof::pending() && self.cpu_prof.is_some())
     }
 
-    /// Count a frame-free call only if the ordinary entry would not poll.
-    /// On a miss, ordinary entry consumes this same tick with a real frame.
-    #[cfg(feature = "compiler")]
-    #[inline]
-    pub(crate) fn try_leaf_tick(&mut self) -> bool {
-        self.try_leaf_ticks(1)
-    }
-
     /// Calls available before the next periodic GC/interrupt poll.
     #[cfg(feature = "compiler")]
     #[inline]
@@ -6907,7 +6857,7 @@ impl Interp {
         // An already-compiled ordinary callee (the hot case: VM-to-VM calls from JIT code,
         // callbacks from natives, tree-walker calls) skips the generic dispatch chain.
         #[cfg(feature = "compiler")]
-        let mut r = match crate::bytecode::inline_callee(self, &callee) {
+        let mut r = match crate::bytecode::compiled_callee(self, &callee) {
             Some(c) => crate::bytecode::call_compiled(self, callee, this, args, c),
             None => self.call_inner(callee, this, args),
         };
@@ -7029,6 +6979,7 @@ impl Interp {
         let ctx = frames::NativeCtx {
             prev: self.native_top,
             site,
+            frames: self.fn_frames.len(),
             construct: false,
             hidden: std::cell::Cell::new(false),
             id: f as usize,
@@ -7286,7 +7237,11 @@ impl Interp {
             self.new_target = Value::Undefined;
         }
         let r = match call {
-            Callable::None | Callable::Promise(_) | Callable::SplitView(_) => {
+            Callable::None
+            | Callable::Promise(_)
+            | Callable::SplitView(_)
+            | Callable::Cell(_)
+            | Callable::Iterator(_) => {
                 Err(self.throw("TypeError", "value is not a function"))
             }
             Callable::Native(_) | Callable::NativeData(_) => self
@@ -7785,24 +7740,9 @@ impl Interp {
         p
     }
 
-    /// Materialize the dedicated arguments slot of a compiled parameterless function. The active
-    /// [`FnFrame`] supplies the observable `callee` identity for both ordinary and activation-aware
-    /// moved-frame entries.
-    pub(crate) fn make_compiled_arguments_object(&mut self, args: &[Value], scope: &Env) -> Gc {
-        let fn_obj = self
-            .fn_frames
-            .last()
-            .expect("compiled arguments object requires an active function frame")
-            .callee();
-        let func = match &fn_obj.borrow().call {
-            Callable::User(user) => user.func.clone(),
-            _ => unreachable!("compiled arguments object belongs to a user function"),
-        };
-        self.make_arguments_object(&func, args, scope, &fn_obj)
-    }
-
-    /// [`Interp::make_compiled_arguments_object`] with no index mapped: a virtual `arguments`
-    /// materialized (see `Chunk::virt_base`), whose parameters are never written.
+    /// A compiled `arguments` object with no index mapped: a virtual `arguments` materialized
+    /// (see `Chunk::virt_base`), whose parameters are never written.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     pub(crate) fn make_compiled_arguments_unaliased(&mut self, args: &[Value]) -> Gc {
         let fn_obj = self
             .fn_frames
@@ -7849,6 +7789,55 @@ impl Interp {
             other @ Value::Obj(_) => other,
             prim => crate::builtins::box_primitive_pub(self, prim),
         }
+    }
+
+    /// A call of a function that Lumen IR wrote: its body runs on the shared loop, a generator or an
+    /// asynchronous one as a coroutine.
+    #[cfg(feature = "compiler")]
+    #[allow(clippy::too_many_arguments)]
+    fn call_ir(
+        &mut self,
+        func: &Rc<Function>,
+        body: Rc<lumen_vm::bytecode::Closure<crate::bytecode::JsLang>>,
+        closure: Env,
+        this: Value,
+        args: &[Value],
+        is_construct: bool,
+        fn_obj: &Gc,
+    ) -> Result<Value, Abrupt> {
+        if func.is_generator {
+            return self.call_ir_generator(func, body, &closure, &this, args, fn_obj);
+        }
+        if func.is_async {
+            return self.call_ir_async(func, body, &closure, &this, args, fn_obj);
+        }
+        let chunk = body.proto.data.chunk();
+        let this_val = self.bind_compiled_this_flags(func.is_strict, chunk, this, is_construct);
+        let saved_new_target = if is_construct {
+            let target = std::mem::take(&mut self.pending_new_target);
+            Some(std::mem::replace(&mut self.new_target, target))
+        } else if !func.is_arrow {
+            Some(std::mem::take(&mut self.new_target))
+        } else {
+            None
+        };
+        let saved_strict = std::mem::replace(&mut self.strict, func.is_strict);
+        let saved_tco = std::mem::replace(&mut self.tco_ok, false);
+        let saved_field_init = self.in_field_init_code;
+        let saved_agb = self.in_async_gen_body;
+        if !func.is_arrow {
+            self.in_field_init_code = false;
+            self.in_async_gen_body = false;
+        }
+        let r = crate::bytecode::run_body(self, chunk, &body, &closure, this_val, args);
+        self.strict = saved_strict;
+        self.tco_ok = saved_tco;
+        self.in_field_init_code = saved_field_init;
+        self.in_async_gen_body = saved_agb;
+        if let Some(target) = saved_new_target {
+            self.new_target = target;
+        }
+        r
     }
 
     /// Run an already-compiled chunk on the bytecode VM, saving/restoring the per-body engine
@@ -7962,6 +7951,10 @@ impl Interp {
         is_construct: bool,
         fn_obj: &Gc,
     ) -> Result<Value, Abrupt> {
+        #[cfg(feature = "compiler")]
+        if let Some(body) = crate::bytecode::shared::body_of(fn_obj) {
+            return self.call_ir(func, body, closure, this, args, is_construct, fn_obj);
+        }
         // A body the parser skipped is parsed here, on the first call; a SyntaxError in it
         // surfaces as a throw from that call rather than at load. An ahead-of-time body is
         // decoded only if the function does not run on its precompiled chunk (below).
@@ -7974,18 +7967,6 @@ impl Interp {
                 return Err(self.throw("SyntaxError", e.message));
             }
         }
-        // A generator whose body compiles runs on a bytecode coroutine (`VmCoro`).
-        if func.is_generator {
-            if let Some(r) = self.call_compiled_generator(func, &closure, &this, args, fn_obj) {
-                return r;
-            }
-        } else if func.is_async && !is_construct {
-            // Likewise an async body: no activation scope, a coroutine seeded from `args`.
-            if let Some(r) = self.call_compiled_async(func, &closure, &this, args, fn_obj) {
-                return r;
-            }
-        }
-
         // Eligible synchronous bodies use compiled slots, with a real activation only when
         // capture analysis requires one. Compiler refusals retain the tree-walker fallback.
         // Plain and base-class constructor bodies qualify: run_constructor_on has already
@@ -8009,7 +7990,17 @@ impl Interp {
                 // A body with a loop compiles on its first call: one call can run a million
                 // iterations, so the call-count threshold would leave it on the tree-walker.
                 if n > self.tier_threshold || func.scan_flags() & crate::ast::SCAN_HAS_LOOP != 0 {
-                    let compiled = crate::bytecode::compile(func);
+                    #[cfg(feature = "compiler")]
+                    let compiled = if self.class_info.contains_key(&(Gc::as_ptr(fn_obj) as usize)) {
+                        None
+                    } else {
+                        crate::ir::compile_function(self, func)
+                    };
+                    #[cfg(not(feature = "compiler"))]
+                    let compiled: Option<Rc<crate::bytecode::Chunk>> = None;
+                    if compiled.is_some() {
+                        crate::bytecode::serialize::note_compile();
+                    }
                     if compiled.is_none() && std::env::var_os("LUMEN_TIER_LOG").is_some() {
                         let head = func.source.head(70).unwrap_or_else(|| "<no source>".to_string());
                         eprintln!("[tier] bail: {}", head.replace('\n', " "));
@@ -8237,7 +8228,7 @@ impl Interp {
                 self.reject_promise(&promise, reason);
                 return Ok(promise);
             }
-            let r = self.run_async(func, &body, param_seed, args);
+            let r = self.run_async(func, &body, param_seed);
             self.strict = saved_strict;
             self.new_target = saved_new_target;
             self.in_field_init_code = saved_field_init;
@@ -8454,57 +8445,13 @@ impl Interp {
     /// Start an async function: spawn its coroutine, return a promise that settles when the body
     /// finishes. Each `await` parks the coroutine; a microtask resumes it once the awaited value
     /// settles.
-    /// The compiled chunk for an async function if it should run on the bytecode VM: the bytecode
-    /// tier is on and the body has been called past the tier threshold and fits the VM subset.
-    /// Mirrors the sync-call tiering in `call_inner`.
-    fn async_vm_chunk(&self, func: &Rc<Function>) -> Option<Rc<crate::bytecode::Chunk>> {
-        if matches!(self.tier, crate::bytecode::Tier::Interp) {
-            return None;
-        }
-        if func.code.get().is_none() {
-            let n = func.calls.get().saturating_add(1);
-            func.calls.set(n);
-            // Loop-bearing bodies compile on first call, like the sync path.
-            if n > self.tier_threshold || func.scan_flags() & crate::ast::SCAN_HAS_LOOP != 0 {
-                let compiled = crate::bytecode::compile(func);
-                if compiled.is_some() {
-                    func.release_body();
-                }
-                let _ = func.code.set(compiled);
-            }
-        }
-        match func.code.get() {
-            Some(Some(chunk)) => Some(chunk.clone()),
-            _ => None,
-        }
-    }
-
     fn run_async(
         &mut self,
         func: &Rc<Function>,
         scope: &Env,
         param_seed: Option<Env>,
-        args: &[Value],
     ) -> Result<Value, Abrupt> {
-        // Fast path: an async body that compiles runs on the bytecode VM, suspending at each `await`
-        // without an OS-thread coroutine (see `bytecode::VmCoro`). Params seed straight into slots
-        // from `args`; the activation scope is only the root for free-name resolution.
-        let mut coro = if let Some(chunk) = self.async_vm_chunk(func) {
-            let this_val = if chunk.uses_this() {
-                self.get_var("this", scope)?
-            } else {
-                Value::Undefined
-            };
-            crate::coroutine::Coroutine::Vm(crate::bytecode::VmCoro::new(
-                self,
-                chunk,
-                scope.clone(),
-                this_val,
-                args,
-            ))
-        } else {
-            self.spawn_async_thread(func, scope, param_seed)?
-        };
+        let mut coro = self.spawn_async_thread(func, scope, param_seed)?;
         // Resumes after the first (which runs right here, inside the call) need the frame.
         coro.set_frame(self.resume_frame_for(func, true));
         let promise = self.new_promise();
@@ -9121,6 +9068,8 @@ impl Interp {
             Callable::None
             | Callable::Promise(_)
             | Callable::SplitView(_)
+            | Callable::Cell(_)
+            | Callable::Iterator(_)
             | Callable::Resolver(..)
             | Callable::WrappedShadow(_)
             | Callable::WrappedCross(_)
@@ -9368,6 +9317,12 @@ impl Interp {
     fn run_program_body(&mut self, body: &[Stmt]) -> Result<Value, Value> {
         // Top-level `let`/`const` are pre-declared in their temporal dead zone.
         self.declare_block_lexicals(body, &self.global_env.clone(), false);
+        #[cfg(feature = "compiler")]
+        if self.tier != crate::bytecode::Tier::Interp {
+            if let Some(done) = crate::ir::run_script(self, body) {
+                return done;
+            }
+        }
         let env = self.global_env.clone();
         let mut last = Value::Undefined;
         for stmt in body {

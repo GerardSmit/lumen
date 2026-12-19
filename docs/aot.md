@@ -162,8 +162,8 @@ that instantiates such modules against the engine's exports. That is a backend c
 the native path needs the translation done at compile time). Native images that survive a
 rebuild need a stable helper table instead of anchor-relative helper addresses. Further language-specific
 field layouts can opt into the relocated cache hook described above.
-JavaScript images move to the shared codec once every chunk translates (the bundle still
-carries the stack-VM chunks that generators, async functions and derived constructors run).
+JavaScript functions compile through Lumen IR when they first run; the bytecode section of a
+bundle is empty.
 
 ## Ownership and shared formats
 

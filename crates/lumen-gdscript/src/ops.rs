@@ -1033,3 +1033,30 @@ fn elem_eq(a: &Value, b: &Value) -> bool {
         _ => variant_eq(a, b),
     }
 }
+
+/// The operation a binary operator of the syntax stands for, when it is one operation on two values
+/// (`and`, `or` and `not in` are not).
+pub fn op_of(op: crate::ast::BinOp) -> Option<Op> {
+    use crate::ast::BinOp;
+    Some(match op {
+        BinOp::Add => Op::Add,
+        BinOp::Sub => Op::Sub,
+        BinOp::Mul => Op::Mul,
+        BinOp::Div => Op::Div,
+        BinOp::Mod => Op::Mod,
+        BinOp::Pow => Op::Pow,
+        BinOp::Shl => Op::Shl,
+        BinOp::Shr => Op::Shr,
+        BinOp::BitAnd => Op::BitAnd,
+        BinOp::BitOr => Op::BitOr,
+        BinOp::BitXor => Op::BitXor,
+        BinOp::Eq => Op::Eq,
+        BinOp::Ne => Op::Ne,
+        BinOp::Lt => Op::Lt,
+        BinOp::Le => Op::Le,
+        BinOp::Gt => Op::Gt,
+        BinOp::Ge => Op::Ge,
+        BinOp::In => Op::In,
+        BinOp::And | BinOp::Or | BinOp::NotIn => return None,
+    })
+}

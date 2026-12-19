@@ -115,19 +115,6 @@ pub(crate) fn walk() -> HeapWalk {
             }
         }
     });
-    // Chunks reference inner function nodes that may not have a closure yet.
-    let mut k = 0;
-    while k < fns.len() {
-        let f = fns[k].clone();
-        k += 1;
-        if let Some(Some(chunk)) = f.code.get() {
-            for inner in chunk.inner_functions() {
-                if nodes.insert(Rc::as_ptr(inner)) {
-                    fns.push(inner.clone());
-                }
-            }
-        }
-    }
     let rc_box = 2 * size_of::<usize>();
     for f in &fns {
         w.fn_nodes += 1;

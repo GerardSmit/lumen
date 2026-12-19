@@ -75,7 +75,7 @@ pub mod ext {
     pub const LAMBDA: u8 = EXT_BASE + 21;
     /// `R(A) = Callable(R(B))` for a utility function used as a value; name K(k).
     pub const MKCALLABLE: u8 = EXT_BASE + 22;
-    /// `R(A) = float(R(B))` (`C == 0`) or `int(R(B))` (`C == 1`).
+    /// `R(A) = float(R(B))` (`C == 0`), `int(R(B))` (`C == 1`) or `bool(R(B))` (`C == 2`).
     pub const CONV: u8 = EXT_BASE + 23;
     /// Binds the hidden argument-count register `A` of a function with defaults (the dispatch
     /// loop did so on entry; the dynamic tier derives it from the arguments).
@@ -96,12 +96,32 @@ pub mod ext {
     pub const VMETH: u8 = EXT_BASE + 32;
     /// `R(A) = R(B)` is a reference value (an object, array or dictionary).
     pub const ISREF: u8 = EXT_BASE + 33;
+    /// `R(A) =` the iterator over `R(B)`: an array holding the sequence, the position and the control.
+    pub const ITER_NEW: u8 = EXT_BASE + 35;
+    /// `R(A) =` the next value of iterator `R(B)`, and `R(C)` is whether there was one.
+    pub const ITER_NEXT: u8 = EXT_BASE + 36;
+    /// `R(A) =` the code of the type of `R(B)` that `abi::TypeCode` returns.
+    pub const TYPE_CODE: u8 = EXT_BASE + 37;
+    /// `R(A) =` the collection `R(B)` labelled with the types in `R(B+1)..R(B+5)`: key, value, flags, mode, class.
+    pub const TYPE_LABEL: u8 = EXT_BASE + 38;
+    /// `R(A) = R(B)` is an instance of class `R(C)`.
+    pub const INSTANCEOF: u8 = EXT_BASE + 39;
+    /// `R(A) = R(B)`, a copy when it is a value type that others share.
+    pub const COPYVALUE: u8 = EXT_BASE + 40;
+    /// `R(A) =` method K(aux) of the parent of class `R(C)`.
+    pub const PARENT: u8 = EXT_BASE + 41;
+    /// `R(A) = Callable(function R(B), self = R(C))`.
+    pub const BIND: u8 = EXT_BASE + 42;
+    /// Jump to aux when `R(A)` is null (`B == 1`) or is not (`B == 0`); with `C == 1` also when it is empty.
+    pub const JNIL: u8 = EXT_BASE + 43;
+    /// `R(A) =` the callable of the utility function `R(B)`, which knows its name.
+    pub const CALLABLE: u8 = EXT_BASE + 44;
 
     /// Words an extension op takes.
     pub fn len(op: u8) -> usize {
         match op {
             COERCE | NEWARRAY | NEWDICT | BIN | IS | AS | SETF | GETRAW | SETRAW | GETRAW_STATIC | SETRAW_STATIC | SUPER | GETNODE | MATCH_ARR | MATCH_DICT | NEW | VNEW | UTIL | VMETH
-            | LAMBDA | MKCALLABLE => 2,
+            | LAMBDA | MKCALLABLE | PARENT | JNIL => 2,
             _ => 1,
         }
     }
@@ -180,6 +200,60 @@ impl Runtime {
     #[inline]
     fn set_th(&mut self, th: &mut VmThread) {
         self.th = th;
+    }
+
+    /// The sequence, position and control that a loop over `it` keeps.
+    pub(crate) fn iter_start(&mut self, it: Value) -> R<[Value; 3]> {
+        let (seq, state) = match &it {
+            Value::Array(_) | Value::Packed(_) => (it.clone(), Value::Int(0)),
+            Value::Dict(g) => (ops::new_array(ops::dict_entries(g).into_iter().map(|e| e.0).collect(), None), Value::Int(0)),
+            Value::Int(_) => (it.clone(), Value::Int(0)),
+            Value::Float(f) => (Value::Int(f.ceil() as i64), Value::Int(0)),
+            Value::Str(s) | Value::StrName(s) => (ops::new_array(s.chars().map(|c| Value::string(c.to_string())).collect(), None), Value::Int(0)),
+            Value::Object(_) => {
+                let arg = ops::new_array(vec![Value::Nil], None);
+                let ok = self.call_method(&it, "_iter_init", std::slice::from_ref(&arg)).map_err(|_| {
+                    err(format!("Unable to iterate on object of type '{}'.", ops::type_name(&it)))
+                })?;
+                return Ok([it, arg, Value::Bool(ops::truthy(&ok))]);
+            }
+            Value::Host(_) => match crate::bind::host_iter(self, &it) {
+                Some(items) => (ops::new_array(items, None), Value::Int(0)),
+                None => return Err(err(format!("Unable to iterate on value of type '{}'.", ops::type_name(&it)))),
+            },
+            _ => return Err(err(format!("Unable to iterate on value of type '{}'.", ops::type_name(&it)))),
+        };
+        Ok([seq, state, Value::Bool(true)])
+    }
+
+    /// The next step of a loop: the new control and the value, or `None` at its end.
+    pub(crate) fn iter_step(&mut self, seq: &Value, state: &mut Value, flag: &Value) -> R<Option<(Value, Value)>> {
+        let Value::Int(i) = state.clone() else {
+            let arg = state.clone();
+            let first = matches!(flag, Value::Bool(_));
+            if first {
+                if !ops::truthy(flag) {
+                    return Ok(None);
+                }
+            } else {
+                let more = self.call_method(seq, "_iter_next", std::slice::from_ref(&arg))?;
+                if !ops::truthy(&more) {
+                    return Ok(None);
+                }
+            }
+            let v = self.call_method(seq, "_iter_get", &[ops::array_items(&arg).and_then(|x| x.first().cloned()).unwrap_or_default()])?;
+            return Ok(Some((Value::Int(1), v)));
+        };
+        let item = match seq {
+            Value::Array(g) => ops::with_array(g, |x| x.items.get(i as usize).cloned()),
+            Value::Packed(g) => ops::with_packed(g, |p| p.get(i as usize)),
+            Value::Int(n) => (i < *n).then_some(Value::Int(i)),
+            _ => None,
+        };
+        Ok(item.map(|v| {
+            *state = Value::Int(i + 1);
+            (Value::Int(i + 1), v)
+        }))
     }
 }
 
@@ -276,6 +350,9 @@ pub fn has_property(_rt: &mut Runtime, obj: &Value, name: &str) -> bool {
 
 /// Read member `name` of `obj` (`GetField` slow path).
 pub fn get_member(rt: &mut Runtime, obj: &Value, name: &str) -> R<Value> {
+    if let Some(raw) = name.strip_prefix("@raw.") {
+        return Ok(raw_get(obj, raw));
+    }
     match obj {
         Value::Object(g) => {
             // SAFETY: as above.
@@ -357,6 +434,9 @@ fn static_get(rt: &mut Runtime, class: &Gc<Obj>, name: &str) -> Option<R<Value>>
 
 /// Write member `name` of `obj` (`SetField` slow path).
 pub fn set_member(rt: &mut Runtime, obj: &Value, name: &str, val: Value) -> R<()> {
+    if let Some(raw) = name.strip_prefix("@raw.") {
+        return raw_set(rt, obj, raw, val);
+    }
     match obj {
         Value::Object(g) => {
             // SAFETY: as above.
@@ -975,7 +1055,14 @@ impl Lang for Runtime {
     }
 
     fn len_slow(&mut self, _th: &mut VmThread, v: Value) -> R<Value> {
-        Err(err(format!("Invalid call. Nonexistent function 'size' in base '{}'.", ops::type_name(&v))))
+        let n = match &v {
+            Value::Array(g) => ops::with_array(g, |a| a.items.len()),
+            Value::Dict(g) => ops::with_dict(g, |d| d.map.len()),
+            Value::Str(s) | Value::StrName(s) => s.chars().count(),
+            Value::Packed(g) => ops::with_packed(g, |p| p.len()),
+            _ => return Err(err(format!("Invalid call. Nonexistent function 'size' in base '{}'.", ops::type_name(&v)))),
+        };
+        Ok(Value::Int(n as i64))
     }
 
     fn concat(&mut self, th: &mut VmThread, first: usize, n: usize) -> R<Value> {
@@ -1228,6 +1315,9 @@ impl Lang for Runtime {
             ic.set(Ic { key: 0, val: i as usize, kind: IC_GLOBAL, tag: 0 });
             return Ok(self.globals[i as usize].clone());
         }
+        if let Some(v) = self.global_class(n) {
+            return Ok(v);
+        }
         Err(err(format!("Identifier '{n}' not declared in the current scope.")))
     }
 
@@ -1385,69 +1475,26 @@ impl Lang for Runtime {
     fn iter_prep(&mut self, th: &mut VmThread, a: usize) -> R<()> {
         self.set_th(th);
         let it = th.slot(a).clone();
-        let (seq, state) = match &it {
-            Value::Array(_) | Value::Packed(_) => (it.clone(), Value::Int(0)),
-            Value::Dict(g) => (ops::new_array(ops::dict_entries(g).into_iter().map(|e| e.0).collect(), None), Value::Int(0)),
-            Value::Int(_) => (it.clone(), Value::Int(0)),
-            Value::Float(f) => (Value::Int(f.ceil() as i64), Value::Int(0)),
-            Value::Str(s) | Value::StrName(s) => (ops::new_array(s.chars().map(|c| Value::string(c.to_string())).collect(), None), Value::Int(0)),
-            Value::Object(_) => {
-                let arg = ops::new_array(vec![Value::Nil], None);
-                let ok = self.call_method(&it, "_iter_init", std::slice::from_ref(&arg)).map_err(|_| {
-                    err(format!("Unable to iterate on object of type '{}'.", ops::type_name(&it)))
-                })?;
-                th.set_slot(a + 2, Value::Bool(ops::truthy(&ok)));
-                th.set_slot(a + 1, arg);
-                return Ok(());
-            }
-            Value::Host(_) => match crate::bind::host_iter(self, &it) {
-                Some(items) => (ops::new_array(items, None), Value::Int(0)),
-                None => return Err(err(format!("Unable to iterate on value of type '{}'.", ops::type_name(&it)))),
-            },
-            _ => return Err(err(format!("Unable to iterate on value of type '{}'.", ops::type_name(&it)))),
-        };
+        let [seq, state, flag] = self.iter_start(it)?;
         th.set_slot(a, seq);
         th.set_slot(a + 1, state);
-        th.set_slot(a + 2, Value::Bool(true));
+        th.set_slot(a + 2, flag);
         Ok(())
     }
 
     fn iter_next(&mut self, th: &mut VmThread, a: usize, _nvars: usize) -> R<IterStep> {
+        self.set_th(th);
         let seq = th.slot(a).clone();
-        let Value::Int(i) = th.slot(a + 1).clone() else {
-            // Object iterator protocol: `_iter_next` after the first step.
-            self.set_th(th);
-            let arg = th.slot(a + 1).clone();
-            let first = matches!(th.slot(a + 2), Value::Bool(_));
-            if first {
-                if !ops::truthy(th.slot(a + 2)) {
-                    return Ok(IterStep::Done);
-                }
-            } else {
-                let more = self.call_method(&seq, "_iter_next", std::slice::from_ref(&arg))?;
-                if !ops::truthy(&more) {
-                    return Ok(IterStep::Done);
-                }
-            }
-            let v = self.call_method(&seq, "_iter_get", &[ops::array_items(&arg).and_then(|x| x.first().cloned()).unwrap_or_default()])?;
-            th.set_slot(a + 3, Value::Int(1));
-            th.set_slot(a + 4, v);
-            return Ok(IterStep::Values);
-        };
-        let item = match &seq {
-            Value::Array(g) => ops::with_array(g, |x| x.items.get(i as usize).cloned()),
-            Value::Packed(g) => ops::with_packed(g, |p| p.get(i as usize)),
-            Value::Int(n) => (i < *n).then_some(Value::Int(i)),
-            _ => None,
-        };
-        match item {
-            Some(v) => {
-                th.set_slot(a + 1, Value::Int(i + 1));
-                th.set_slot(a + 3, Value::Int(i + 1));
-                th.set_slot(a + 4, v);
+        let mut state = th.slot(a + 1).clone();
+        let flag = th.slot(a + 2).clone();
+        match self.iter_step(&seq, &mut state, &flag)? {
+            None => Ok(IterStep::Done),
+            Some((control, value)) => {
+                th.set_slot(a + 1, state);
+                th.set_slot(a + 3, control);
+                th.set_slot(a + 4, value);
                 Ok(IterStep::Values)
             }
-            None => Ok(IterStep::Done),
         }
     }
 
@@ -1549,7 +1596,7 @@ impl Lang for Runtime {
             ext::COERCE if c != 0 => ExtJit::Pass { reg: a, tags: 1 << (c - 1), writes: Some((a, 1)) },
             ext::RANGE => ExtJit::Call { writes: Some((a, 3)), branch: None },
             ext::SETRAW | ext::SETRAW_STATIC | ext::ASSERT => ExtJit::Call { writes: None, branch: None },
-            ext::AWAIT => ExtJit::Deopt,
+            ext::AWAIT | ext::CALLABLE | ext::ITER_NEW | ext::ITER_NEXT | ext::TYPE_CODE | ext::TYPE_LABEL | ext::INSTANCEOF | ext::COPYVALUE | ext::PARENT | ext::BIND | ext::JNIL => ExtJit::Deopt,
             _ => one,
         }
     }
@@ -1853,6 +1900,132 @@ impl Lang for Runtime {
                 let r = matches!(th.slot(b), Value::Object(_) | Value::Array(_) | Value::Dict(_));
                 th.set_slot(a, Value::Bool(r));
             }
+            ext::ITER_NEW => {
+                let x = th.slot(b).clone();
+                let [seq, state, flag] = self.iter_start(x)?;
+                th.set_slot(a, ops::new_array(vec![seq, state, flag], None));
+            }
+            ext::ITER_NEXT => {
+                let it = th.slot(b).clone();
+                let Value::Array(g) = &it else { return Err(err("Unable to iterate on a value that is not an iterator.")) };
+                let [seq, mut state, flag]: [Value; 3] = ops::array_items(&it).and_then(|v| v.try_into().ok()).unwrap_or_default();
+                match self.iter_step(&seq, &mut state, &flag)? {
+                    Some((control, value)) => {
+                        ops::with_array_mut(g, |x| {
+                            x.items[1] = state;
+                            x.items[2] = control;
+                        });
+                        th.set_slot(a, value);
+                        th.set_slot(c, Value::Bool(true));
+                    }
+                    None => {
+                        th.set_slot(a, Value::Nil);
+                        th.set_slot(c, Value::Bool(false));
+                    }
+                }
+            }
+            ext::TYPE_CODE => {
+                let code = type_code(th.slot(b));
+                th.set_slot(a, Value::Int(code));
+            }
+            ext::TYPE_LABEL => {
+                let v = th.slot(b).clone();
+                let id = |k: usize| match th.slot(b + k) {
+                    Value::Int(n) => *n,
+                    _ => 0,
+                };
+                let (key, value, flags) = (id(1), id(2), id(3));
+                let spec = |n: i64, class: &Value| match (n, class) {
+                    (0, _) => TypeSpec::Variant,
+                    (n, Value::Class(g)) if n == vt::OBJECT => TypeSpec::Object(g.clone()),
+                    (n, _) => TypeSpec::Builtin(n),
+                };
+                let class = th.slot(b + 5).clone();
+                let r = match &v {
+                    Value::Array(_) if flags == 0 && value != 0 => ops::coerce(self, v.clone(), &TypeSpec::Array(Rc::new(spec(value, &class))), ops::Coerce::Literal)?,
+                    Value::Dict(_) if flags == 0 && (key != 0 || value != 0) => {
+                        ops::coerce(self, v.clone(), &TypeSpec::Dict(Rc::new(spec(key, &Value::Nil)), Rc::new(spec(value, &class))), ops::Coerce::Literal)?
+                    }
+                    _ => v,
+                };
+                th.set_slot(a, r);
+            }
+            ext::INSTANCEOF => {
+                let x = th.slot(b).clone();
+                let r = match th.slot(c) {
+                    Value::Class(g) if !x.is_nil() => {
+                        // SAFETY: as above.
+                        let k = unsafe { class_ref(g) };
+                        if k.host.is_some() || matches!(x, Value::Host(_)) {
+                            ops::type_name(&x) == *k.name
+                        } else {
+                            ops::type_matches(self, &x, &TypeSpec::Object(g.clone()))
+                        }
+                    }
+                    _ => false,
+                };
+                th.set_slot(a, Value::Bool(r));
+            }
+            ext::COPYVALUE => {
+                let mut x = th.slot(b).clone();
+                if let Value::Host(g) = &x {
+                    if Gc::strong_count(g) > 2 {
+                        x = crate::bind::host_clone(&x);
+                    }
+                }
+                th.set_slot(a, x);
+            }
+            ext::PARENT => {
+                let name = cx.proto.consts[aux() as usize].clone();
+                let n = name.as_text().unwrap_or("");
+                let Value::Class(cg) = th.slot(c).clone() else { return Err(err("super outside a class")) };
+                // SAFETY: as above.
+                let base = unsafe { class_ref(&cg) }.base.clone();
+                let f = match &base {
+                    Some(bc) => {
+                        let k = unsafe { class_ref(bc) };
+                        match k.methods.get(n) {
+                            Some(m) if !m.func.is_nil() => m.func.clone(),
+                            _ => k.natives.get(n).cloned().unwrap_or_default(),
+                        }
+                    }
+                    None => Value::Nil,
+                };
+                if f.is_nil() {
+                    return Err(err(format!("Function \"{n}()\" not found in the parent class.")));
+                }
+                th.set_slot(a, f);
+            }
+            ext::BIND => {
+                let f = th.slot(b).clone();
+                let this = th.slot(c).clone();
+                let name: String = match &f {
+                    Value::Func(g) => match &g.borrow().kind {
+                        ObjKind::Closure(x) | ObjKind::CoClosure(x) => x.cl.proto.data.func.rsplit('.').next().unwrap_or("").to_string(),
+                        _ => "".into(),
+                    },
+                    _ => "".into(),
+                };
+                th.set_slot(a, ops::new_callable(CallableObj::Lambda { func: f, this, name: name.as_str().into() }));
+            }
+            ext::CALLABLE => {
+                let f = th.slot(b).clone();
+                let name: String = match &f {
+                    Value::Func(g) => match &g.borrow().kind {
+                        ObjKind::Native(n) => n.name.to_string(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                th.set_slot(a, crate::builtins::utility_callable(&name, f));
+            }
+            ext::JNIL => {
+                let x = th.slot(a);
+                let hit = x.is_nil() || (i.c() == 1 && matches!(x, Value::Str(s) if s.as_str().is_empty()));
+                if hit == (i.b() == 1) {
+                    return Ok(ExtFlow::Jump(aux() as usize));
+                }
+            }
             ext::ARGC | ext::ITER_START | ext::ITER_ADVANCE | ext::ITER_GET | ext::UTIL | ext::VMETH => {}
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
@@ -2054,3 +2227,78 @@ pub(crate) fn op_from(n: u32) -> Op {
 
 #[allow(dead_code)]
 fn unused(_: &Instance, _: Rc<str>) {}
+
+/// The code `abi::TypeCode` gives a value: its kind, as the shared frontend tests it.
+fn type_code(v: &Value) -> i64 {
+    use lumen_vm::aot_abi::dynamic as abi;
+    let kind = |k: u8| 16 + i64::from(k);
+    match v {
+        Value::Nil => 0,
+        Value::Bool(_) => 3,
+        Value::Int(_) => 4,
+        Value::Float(_) => 5,
+        Value::Str(_) | Value::NodePath(_) => kind(abi::ON_TEXT),
+        Value::StrName(_) => abi::SYMBOL_CODE,
+        Value::Array(_) => kind(abi::ON_LIST),
+        Value::Dict(_) => kind(abi::ON_MAP),
+        Value::Func(_) | Value::Callable(_) => kind(abi::ON_FUNCTION),
+        Value::Object(_) | Value::Host(_) | Value::Class(_) | Value::Signal(_) => kind(abi::ON_OBJECT),
+        _ => -1,
+    }
+}
+
+/// The stored value of field or static `name`, past its getter.
+fn raw_get(obj: &Value, name: &str) -> Value {
+    match obj {
+        // SAFETY: as above.
+        Value::Object(g) => unsafe { instance_ref(g) }
+            .and_then(|i| unsafe { class_ref(&i.class) }.field_map.get(name).and_then(|&k| i.fields.get(k as usize).cloned()))
+            .unwrap_or_default(),
+        Value::Class(g) => match ClassObj::static_slot(g, name) {
+            Some((cc, k)) => unsafe { class_ref(&cc) }.statics[k].value.clone(),
+            None => Value::Nil,
+        },
+        _ => Value::Nil,
+    }
+}
+
+/// Store field or static `name` past its setter.
+fn raw_set(rt: &mut Runtime, obj: &Value, name: &str, val: Value) -> R<()> {
+    match obj {
+        Value::Object(g) => {
+            // SAFETY: as above.
+            let Some(i) = (unsafe { instance_ref(g) }) else { return Ok(()) };
+            let k = unsafe { class_ref(&i.class) };
+            if let Some(&idx) = k.field_map.get(name) {
+                let ty = k.fields[idx as usize].ty.clone();
+                let v = if ty.is_variant() { val } else { ops::coerce(rt, val, &ty, ops::Coerce::Literal)? };
+                set_field(g, idx as usize, v);
+            }
+        }
+        Value::Class(g) => {
+            if let Some((cc, k)) = ClassObj::static_slot(g, name) {
+                let ty = unsafe { class_ref(&cc) }.statics[k].ty.clone();
+                let v = ops::coerce(rt, val, &ty, ops::Coerce::Literal)?;
+                raw_static_set(&cc, k, v);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl Runtime {
+    /// A class a script names without declaring it: an engine or host class, a value type under the
+    /// name the shared frontend gives its constructor, or a script with a `class_name`.
+    fn global_class(&mut self, name: &str) -> Option<Value> {
+        let plain = ["@t.", "@v.", "@n."].iter().find_map(|p| name.strip_prefix(p)).unwrap_or(name);
+        if let Some(c) = self.class(plain) {
+            return Some(Value::Class(c));
+        }
+        let path = self.global_scripts.get(plain).cloned()?;
+        if let Some(c) = self.loading_classes.get(&path) {
+            return Some(Value::Class(c.clone()));
+        }
+        crate::compile::load_script(self, &path).ok()
+    }
+}

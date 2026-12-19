@@ -55,6 +55,8 @@ pub struct NativeCtx {
     /// `Interp::cur_site` when it was called: the JS caller's call site, or (called by another
     /// native) that native's [`SITE_NATIVE`]-tagged one.
     pub site: u32,
+    /// How many JS frames were running when it was called: the innermost of them called it.
+    pub frames: usize,
     /// Entered through [[Construct]] (`new Promise`).
     pub construct: bool,
     /// A call adaptor V8 does not show (`Function.prototype.call`, see
@@ -156,9 +158,6 @@ pub struct ReflectStash {
     pub args: Rc<[Value]>,
     /// Tree-walker: the scope holding the parameter bindings.
     pub scope: Option<Env>,
-    /// Compiled frame: its slot array (parameter `k` lives in slot `k`), valid while the frame
-    /// is on the stack; null for a tree-walker frame.
-    pub slots: *const Value,
 }
 
 impl FnFrame {

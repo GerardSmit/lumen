@@ -1,6 +1,0 @@
-Person { Name = Ann, Age = 30 } True True False True
-Person { Name = Ann, Age = 31 } 30 True
-Ann30
-Ann 25
-Emp { Name = Bob, Age = 40, Dept = eng } False True Emp { Name = Bob, Age = 40, Dept = ops }
-Person Person

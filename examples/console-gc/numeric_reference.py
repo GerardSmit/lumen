@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from feature_sources import expected as oracle, INPUTS, LANGUAGES, integer_probe, programs
-from features import build_probes, references
+from features import references
 from suite_inventory import read
 
 HERE = Path(__file__).resolve().parent
@@ -40,31 +40,16 @@ def hosted(source, lang, test=None):
     return source + "\n" + "\n".join(f"print({c})" for c in calls)
 
 
-CIL_INIT = ["7", "8", "5", "3", "10", "TypeInitializationException", "TypeInitializationException"]
-
-
-def verify(lumen, out, assembly=None, selected=None):
+def verify(lumen, out, selected=None):
     out.mkdir(parents=True, exist_ok=True)
     report = {}
     fixtures = programs()
     for lang in [selected] if selected else LANGUAGES:
         tests = references(lang)
-        if lang == "cil":
-            lines = run(lumen, assembly or build_probes(out / "cil")).splitlines()
-            expected = CIL_INIT
-            if lines[-len(expected):] != expected:
-                raise ValueError(f"unexpected CIL static initialization: {lines}")
-            report["cil/static-initialization"] = lines[-len(expected):]
-            lines = lines[:-len(expected)]
-            if len(lines) != len(INPUTS) * len(tests):
-                raise ValueError(f"unexpected CIL output: {lines}")
-        for i, test in enumerate(tests):
-            if lang == "cil":
-                values = lines[i * len(INPUTS):(i + 1) * len(INPUTS)]
-            else:
-                path = out / f"{test}.{hosted_extension(lang)}"
-                path.write_text(hosted(fixtures[lang][test].rstrip(), lang, test) + "\n", encoding="utf-8")
-                values = run(lumen, path).splitlines()
+        for test in tests:
+            path = out / f"{test}.{hosted_extension(lang)}"
+            path.write_text(hosted(fixtures[lang][test].rstrip(), lang, test) + "\n", encoding="utf-8")
+            values = run(lumen, path).splitlines()
             parse = int if integer_probe(lang, test) else float
             result = [parse(v) for v in values]
             if result != oracle(lang, test):
@@ -149,8 +134,6 @@ def validate(record, lang, build):
     if not build or record["build"] != build or record["language"] != lang:
         raise ValueError(f"{lang}: wrong hosted reference identity")
     expected = {f"{lang}/{name}": oracle(lang, name) for name in references(lang)}
-    if lang == "cil":
-        expected["cil/static-initialization"] = CIL_INIT
     if record["reference"] != expected:
         raise ValueError(f"{lang}: missing or failed hosted comparison")
     observed = record["rejected"]
@@ -189,18 +172,17 @@ def main():
     source.add_argument("--prepared", type=Path)
     parser.add_argument("--language", choices=LANGUAGES)
     parser.add_argument("--build")
-    parser.add_argument("--assembly", type=Path, help="reuse Probes.dll from features.py")
     args = parser.parse_args()
     if (args.language or args.prepared) and not args.build:
         parser.error("--build is required with language artifacts")
     out = args.out.resolve()
     if args.prepared:
-        if args.assembly or args.language:
+        if args.language:
             parser.error("--prepared merges hosted results for every language")
         return merge(args.prepared, out, args.build)
     path = out / "hosted.json"
     path.unlink(missing_ok=True)
-    refs = verify(args.lumen.resolve(), out, args.assembly, args.language)
+    refs = verify(args.lumen.resolve(), out, args.language)
     errors = rejected(args.lumen.resolve(), out / "negative", args.language)
     if args.language:
         record = dict(build=args.build, language=args.language, reference=refs, rejected=errors)

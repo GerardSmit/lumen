@@ -14,7 +14,7 @@ default = [
 # Basic services used by hosted language runtimes. They require std but
 # have no dependency on a URL parser, a browser or text shaping.
 hosted = [
-    "portable-text", "portable-hash", "portable-sort", "portable-library", "integer-text", "dep:simdutf8",
+    "native", "class-lists", "portable-text", "portable-hash", "portable-sort", "portable-library", "integer-text", "dep:simdutf8",
     "dep:libm", "dep:memchr", "dep:crc32fast",
 ]
 unicode = ["hosted"]
@@ -46,6 +46,8 @@ braces = ["alloc"]
 dedent = ["hosted"]
 python = ["printf", "strftime", "mt19937", "dedent", "braces"]
 alloc = []
+# The language-neutral error of a native binding (`native`), for lumen-bind hosts.
+native = ["alloc"]
 portable-text = ["alloc"]
 # Unicode property range tables, for allocating targets without std.
 portable-unicode-props = ["alloc"]
@@ -55,6 +57,8 @@ portable-unicode-norm = ["alloc"]
 # interrupt and heap polls of the hosted build are absent: a match is bounded by its step budget.
 portable-regex = ["portable-text", "portable-unicode-props"]
 portable-hash = []
+# Size-class free lists in front of an allocator (no OS).
+class-lists = []
 portable-sort = ["alloc"]
 # Neutral cores of library functions: bit fields, PCG32, UTF-8 operations, binary packing.
 portable-library = ["alloc", "portable-text"]
@@ -99,8 +103,8 @@ csp = ["url", "dep:content-security-policy", "dep:serde_json", "dep:sfv"]
 mem-stats = ["hosted"]
 # `executable`: ELF / Mach-O / PE structure of standalone stubs, read through the `object` crate.
 executable = ["hosted", "dep:object"]
-# CIL public-key tokens and native cache keys use fixed digests. Neither
-# needs the dynamic algorithm registry, HMAC or password derivation.
+# Fixed digests for cache keys. Neither needs the dynamic algorithm
+# registry, HMAC or password derivation.
 sha1 = ["hosted", "dep:digest", "dep:sha1"]
 sha2 = ["hosted", "dep:digest", "dep:sha2"]
 # `hash`: message digests, HMAC, PBKDF2, HKDF, scrypt over the RustCrypto crates.

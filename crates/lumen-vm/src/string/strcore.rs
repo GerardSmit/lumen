@@ -399,34 +399,38 @@ impl StrCore {
 
     /// A single flat buffer, with no intermediate or deferred allocation.
     pub fn try_concat(a: &[u8], b: &[u8]) -> Option<StrCore> {
-        let total = a.len().checked_add(b.len())?;
-        let s = StrCore::try_alloc(b"", u32::try_from(total).ok()?)?;
-        unsafe {
-            let data = (s.p.as_ptr() as *mut u8).add(HDR);
-            core::ptr::copy_nonoverlapping(a.as_ptr(), data, a.len());
-            core::ptr::copy_nonoverlapping(b.as_ptr(), data.add(a.len()), b.len());
-            s.hdr().len.set(total as u32);
-        }
-        s.and_ascii(a.is_ascii() && b.is_ascii());
+        Self::try_concat_n(&[a, b])
+    }
+
+    /// The parts concatenated in one allocation. None when it is too large or memory ran out.
+    pub fn try_concat_n(parts: &[&[u8]]) -> Option<StrCore> {
+        let total = parts.iter().try_fold(0usize, |sum, p| sum.checked_add(p.len()))?;
+        StrCore::try_filled(total, |out| {
+            let mut at = 0;
+            for p in parts {
+                out[at..at + p.len()].copy_from_slice(p);
+                at += p.len();
+            }
+        })
+    }
+
+    /// A string of `len` bytes that `fill` writes, in one allocation. None when it is too large
+    /// or memory ran out.
+    pub fn try_filled(len: usize, fill: impl FnOnce(&mut [u8])) -> Option<StrCore> {
+        let s = StrCore::try_alloc(b"", u32::try_from(len).ok()?)?;
+        // SAFETY: the buffer has room for `len` bytes and nothing else refers to it yet.
+        let out = unsafe { core::slice::from_raw_parts_mut((s.p.as_ptr() as *mut u8).add(HDR), len) };
+        out.fill(0);
+        fill(out);
+        s.hdr().len.set(len as u32);
+        s.and_ascii(out.is_ascii());
         Some(s)
     }
 
     /// The parts concatenated in one allocation.
     #[cfg(feature = "hosted")]
     pub fn concat_n(parts: &[&[u8]]) -> StrCore {
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        let s = StrCore::alloc(b"", u32::try_from(total).expect("string too large"));
-        let mut at = 0;
-        unsafe {
-            let data = (s.p.as_ptr() as *mut u8).add(HDR);
-            for p in parts {
-                core::ptr::copy_nonoverlapping(p.as_ptr(), data.add(at), p.len());
-                at += p.len();
-            }
-            s.hdr().len.set(total as u32);
-        }
-        s.and_ascii(parts.iter().all(|p| p.is_ascii()));
-        s
+        Self::try_concat_n(parts).expect("string too large or allocation failed")
     }
 
     #[inline]
@@ -788,6 +792,32 @@ impl StrCore {
     #[inline]
     pub fn as_ptr(&self) -> *const u8 {
         self.p.as_ptr() as *const u8
+    }
+
+    /// The header address, keeping this reference: [`StrCore::from_raw`] takes it back.
+    #[inline]
+    pub fn into_raw(self) -> *const u8 {
+        let p = self.p.as_ptr() as *const u8;
+        core::mem::forget(self);
+        p
+    }
+
+    /// The reference [`StrCore::into_raw`] gave.
+    ///
+    /// # Safety
+    /// `p` came from `into_raw`, and its reference is taken back once.
+    #[inline]
+    pub unsafe fn from_raw(p: *const u8) -> StrCore {
+        StrCore { p: NonNull::new_unchecked(p as *mut Header) }
+    }
+
+    /// One more reference to the string at `p`, as cloning it gives.
+    ///
+    /// # Safety
+    /// `p` came from `into_raw` and its string is live.
+    #[inline]
+    pub unsafe fn retain_raw(p: *const u8) {
+        bump(&(*(p as *const Header)).strong);
     }
 
     #[inline]

@@ -488,6 +488,12 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: &ExtCtx<'_, Runtime>) -> LRe
                 add_private_static(&g, (i.aux & 0xff) as usize, f);
             }
         }
+        extops::DEFINE => {
+            let (Value::Class(g), Value::Str(name)) = (th.slot(r(i.a())).clone(), th.slot(r(i.b())).clone()) else {
+                unreachable!("DEFINE on a non-class")
+            };
+            add_public_static(&g, &name, th.slot(r(i.c())).clone())?;
+        }
         extops::GET_PRIVATE => {
             let src = th.slot(r(i.b())).clone();
             let clsv = th.slot(r(i.c())).clone();

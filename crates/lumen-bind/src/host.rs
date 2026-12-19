@@ -7,6 +7,7 @@ use crate::desc::{ClassDesc, FnDesc, ModuleDesc, Slot};
 use crate::types::{EnumDesc, Ty, TyOf};
 use lumen_common::bigint::BigInt;
 use lumen_common::native::NativeError;
+use alloc::{string::String, vec::Vec};
 
 /// The kind of a Rust integer parameter, for [`Host::to_int`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,17 +355,17 @@ pub trait Class: 'static {
     /// Drops the references the instance's state holds, breaking the cycles it is part of.
     fn gc_clear(&mut self) {}
 
-    fn view(&self, ty: std::any::TypeId) -> Option<&dyn std::any::Any>
+    fn view(&self, ty: core::any::TypeId) -> Option<&dyn core::any::Any>
     where
         Self: Sized,
     {
-        (ty == std::any::TypeId::of::<Self>()).then_some(self)
+        (ty == core::any::TypeId::of::<Self>()).then_some(self)
     }
-    fn view_mut(&mut self, ty: std::any::TypeId) -> Option<&mut dyn std::any::Any>
+    fn view_mut(&mut self, ty: core::any::TypeId) -> Option<&mut dyn core::any::Any>
     where
         Self: Sized,
     {
-        if ty == std::any::TypeId::of::<Self>() {
+        if ty == core::any::TypeId::of::<Self>() {
             Some(self)
         } else {
             None
@@ -476,7 +477,7 @@ impl<H: Host> ModuleItems<H> {
 /// `slf: This<Py<Self>>`. A class member with a `This<_>` parameter is an instance member.
 pub struct This<T>(pub T);
 
-impl<T> std::ops::Deref for This<T> {
+impl<T> core::ops::Deref for This<T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.0
@@ -496,14 +497,14 @@ impl<T> State<T> {
     }
 }
 
-impl<T> std::ops::Deref for State<T> {
+impl<T> core::ops::Deref for State<T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.0
     }
 }
 
-impl<T> std::ops::DerefMut for State<T> {
+impl<T> core::ops::DerefMut for State<T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.0
     }

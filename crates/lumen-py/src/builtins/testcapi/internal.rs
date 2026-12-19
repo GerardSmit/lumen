@@ -58,16 +58,6 @@ fn optimizer_unsupported(it: &mut Interp) -> Obj {
     it.new_exc_str("NotImplementedError", "the optimizer is not supported")
 }
 
-fn op_tuple(op: &crate::bytecode::Op, line: u32) -> Value {
-    let text = format!("{op:?}");
-    let (name, arg) = match text.split_once('(') {
-        Some((name, rest)) => (name.to_string(), rest.trim_end_matches(')').parse::<i64>().unwrap_or(0)),
-        None => (text, 0),
-    };
-    let line = Value::Int(i64::from(line));
-    Value::tuple(vec![Value::string(name), Value::Int(arg), line.clone(), line, Value::Int(0), Value::Int(0)])
-}
-
 const ERROR_HANDLERS: [&str; 3] = ["strict", "surrogateescape", "surrogatepass"];
 
 fn locale_handler(it: &mut Interp, errors: Option<&str>) -> R<String> {
@@ -359,16 +349,12 @@ pub mod _testinternalcapi {
             _ => return Err(it.value_error("compile_mode must be 0, 1 or 2")),
         };
         let args = vec![ast.clone(), filename.clone(), Value::str(mode), Value::Int(0), Value::Bool(false), Value::Int(optimize)];
-        let code = call_builtin(it, "compile", args)?;
-        let c = match &code {
-            Value::Obj(o) => match &o.kind {
-                Kind::Code(c) => c.clone(),
-                _ => return Err(system_error(it, "compile() returned a non-code object")),
-            },
+        match call_builtin(it, "compile", args)? {
+            Value::Obj(o) if matches!(o.kind, Kind::Code(_)) => {}
             _ => return Err(system_error(it, "compile() returned a non-code object")),
-        };
-        let items: Vec<Value> = c.ops.iter().enumerate().map(|(i, op)| op_tuple(op, c.lines.get(i).copied().unwrap_or(c.first_line))).collect();
-        Ok(Value::list(items))
+        }
+        // Code has no CPython instructions to list: Lumen IR writes the shared VM's.
+        Ok(Value::list(Vec::new()))
     }
 
     /// optimize_cfg(instructions, consts, nlocals) -> (instructions, consts): the compiler

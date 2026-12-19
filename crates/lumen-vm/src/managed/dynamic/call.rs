@@ -9,6 +9,23 @@ use super::*;
 use alloc::{string::String, vec};
 use core::mem;
 
+/// The most arguments a call of a native module function passes without a list.
+#[cfg(feature = "aot-bind")]
+const QUICK_ARGS: usize = 8;
+
+/// Bodies a direct call cannot enter: they make a fiber or take named arguments.
+const GENERAL_BODY: u32 = abi::GENERATOR_BODY | abi::ASYNC_BODY | abi::COLLECT_NAMED;
+
+/// The initializer a construction enters, with its body, function index, register count and
+/// whether it reads the class it constructs.
+struct Initializer {
+    init: Value,
+    body: Body,
+    index: u32,
+    size: usize,
+    reads_target: bool,
+}
+
 /// Stack a host that states none is assumed to have.
 const DEFAULT_NATIVE_STACK: usize = 512 << 10;
 
@@ -32,6 +49,16 @@ impl Default for NativeStack {
 }
 const MAX_WRAPPERS: usize = 64;
 
+/// The arguments of a call after names were matched to parameters.
+struct Bound {
+    /// A value for every parameter, HOLE where the call gave none, then the surplus arguments of a variadic function.
+    values: Vec<Value>,
+    /// The names no parameter takes, as a map, for a function that collects them. NIL when there are none.
+    collected: Value,
+    /// How many arguments the call supplied.
+    given: usize,
+}
+
 /// Message of a runtime error that a program has no class for.
 pub(super) fn error_text(kind: u32) -> &'static str {
     match kind {
@@ -39,7 +66,7 @@ pub(super) fn error_text(kind: u32) -> &'static str {
         ALLOCATION => "out of memory",
         TYPE => "type error",
         ENCODING => "invalid encoding",
-        MISSING | abi::MISSING_KEY | abi::MISSING_FIELD | abi::MISSING_NAME => "missing value",
+        MISSING | abi::MISSING_KEY | abi::MISSING_FIELD | abi::MISSING_NAME | abi::UNSET_NAME => "missing value",
         CALL_DEPTH => "stack overflow",
         SIGNATURE | METHOD => "invalid call",
         abi::OVERFLOW => "integer overflow",
@@ -111,20 +138,17 @@ impl Context {
         upvalues.resize(count, Value::NIL);
         let function = Function {
             index, upvalues, receiver: Value::HOLE, target: Value::NIL,
-            arguments: Vec::new(), trailing: Vec::new(), defaults: Vec::new(), fields: Value::NIL,
+            arguments: Vec::new(), trailing: Vec::new(), defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
         };
         self.object(Object::Function(self.boxed(function)?))
     }
 
-    fn current_function(&self) -> Option<Value> {
-        self.state().activations.borrow().last().map(|a| a.function.clone())
-    }
-
     fn upvalue(&self, index: u32) -> Res<Value> {
-        let Some(function) = self.current_function() else { return self.raise(abi::MALFORMED) };
-        match function.with_function(|f| f.upvalues.get(index as usize).cloned()) {
-            Some(Some(v)) => Ok(v),
-            _ => self.raise(abi::MALFORMED),
+        let found = self.state().activations.borrow().last()
+            .and_then(|a| a.function.with_function(|f| f.upvalues.get(index as usize).cloned()).flatten());
+        match found {
+            Some(v) => Ok(v),
+            None => self.raise(abi::MALFORMED),
         }
     }
 
@@ -156,6 +180,7 @@ impl Context {
     }
 
     pub(super) fn clear_pack(&self) {
+        if self.state().pack.borrow().is_empty() { return; }
         let mut values = self.take_pack();
         values.clear();
         *self.state().pack.borrow_mut() = values;
@@ -171,14 +196,22 @@ impl Context {
     }
 
     fn with_native_depth<T>(&self, run: impl FnOnce() -> Res<T>) -> Res<T> {
+        /// Native stack one body's frame is taken to need at most, and the direct calls compiled
+        /// code may nest before the runtime measures the stack again.
+        const BODY_FRAME: usize = 4096;
+        const DIRECT_RUN: usize = 64;
         let depth = self.depth.get();
         let NativeStack { origin, bytes } = self.native_stack.get();
         let used = origin.saturating_sub(NativeStack::here(0).origin);
         let reserve = if self.state().overflowing.get() { bytes / 32 } else { bytes / 8 };
         if used > bytes - reserve { return self.raise(abi::STACK_LIMIT); }
+        let calls = &self.state().activations;
+        let budget = calls.budget();
+        calls.set_budget(((bytes - reserve - used) / BODY_FRAME).min(DIRECT_RUN) as u64);
         self.depth.set(depth + 1);
         let result = run();
         self.depth.set(depth);
+        calls.set_budget(budget);
         result
     }
 
@@ -197,63 +230,99 @@ impl Context {
         let Some(info) = state.module.functions.get(index as usize) else { return self.raise(abi::MALFORMED) };
         let params = usize::from(info.params);
         let vararg = info.flags & abi::VARARG != 0;
-        let collect = info.flags & abi::COLLECT_NAMED != 0 && !vararg;
         let named = state.named.take();
-        let given = args.len() - usize::from(collect && args.len() > params);
-        if state.module.rules.has(Rules::CHECKED_ARITY)
-            && (given < usize::from(info.required) || (given > params && !vararg))
-        {
-            return self.arity_failure(&function, info, given);
+        let mut target = Value::NIL;
+        if state.constructing.get() {
+            state.constructing.set(false);
+            if info.flags & abi::READS_NEW_TARGET != 0 { target = state.target.take(); }
         }
-        let extra = if vararg { given.saturating_sub(params) } else { 0 };
-        let start = state.top.get();
+        let rules = self.rules();
+        let (args, collected, given) = if named.is_nil() && info.only_named == 0 {
+            let given = args.len();
+            self.check_arity(&function, info, given)?;
+            (args, Value::NIL, given)
+        } else {
+            let bound = self.bind(&function, info, args, &named)?;
+            (bound.values, bound.collected, bound.given)
+        };
+        let supplied = args.len();
+        let extra = if vararg { supplied.saturating_sub(params) } else { 0 };
+        let start = state.top();
         let base = start + extra;
         let end = base + usize::from(info.registers) + SCRATCH;
-        let room = if state.overflowing.get() { 0 } else { state.stack.len() / 8 };
-        if end + room > state.stack.len() { return self.raise(abi::STACK_LIMIT); }
-        let keep_holes = state.module.rules.has(Rules::HOLE_PARAMETERS);
-        let needs_defaults = default_count != 0
-            && (given < params || (!keep_holes && args.iter().take(params).any(|a| a.tag() == abi::HOLE)));
-        let defaults = if needs_defaults {
+        if !self.stack_reaches(end) { return self.raise(abi::STACK_LIMIT); }
+        let marks = info.flags & abi::MARKS_MISSING != 0;
+        let keep_holes = marks || rules.has(Rules::HOLE_PARAMETERS);
+        let needs_defaults = (default_count != 0 || !info.defaults.is_empty() || marks)
+            && (supplied < params || (!keep_holes && args.iter().take(params).any(|a| a.tag() == abi::HOLE)) || marks);
+        let defaults = if needs_defaults && default_count != 0 {
             function.with_function(|f| f.defaults.clone()).unwrap_or_default()
         } else {
             Vec::new()
         };
         {
-            let mut activations = state.activations.borrow_mut();
-            self.push(&mut *activations, Activation { function, info: index, base, varargs: extra, given, site: (0, 0) })?;
+            let activation = Activation { function, target, base: base as u32, varargs: extra as u32, given: given as u32, info: index, site: [0, 0] };
+            if !state.activations.borrow_mut().push(activation) { return self.exhausted(); }
         }
-        state.top.set(end);
+        state.set_top(end);
         let first_default = params.saturating_sub(defaults.len());
-        let default_for = |i: usize| i.checked_sub(first_default).and_then(|d| defaults.get(d)).cloned();
-        for (i, value) in args.into_iter().enumerate() {
-            if collect && i == params {
-                if value.is_nil() || value.table_kind() == Some(abi::MAP) {
-                    // SAFETY: the register after the parameters is inside the reserved range.
-                    drop(unsafe { mem::replace(&mut *self.slot(base + i), value) });
-                }
-                break;
+        let default_for = |i: usize| -> Option<Value> {
+            match i.checked_sub(first_default).and_then(|d| defaults.get(d)) {
+                Some(value) => Some(value.clone()),
+                None => info.defaults.get(i).filter(|&&n| n != abi::NONE).map(|&n| self.constant(n).clone()),
             }
+        };
+        for (i, value) in args.into_iter().enumerate() {
             let target = if i < params { base + i } else if vararg { start + (i - params) } else { break };
-            let value = if value.tag() == abi::HOLE && !(keep_holes && i < params) {
-                default_for(i).unwrap_or(Value::NIL)
-            } else {
+            let value = if value.tag() != abi::HOLE {
                 value
+            } else if i >= params {
+                Value::NIL
+            } else {
+                match default_for(i) {
+                    Some(default) if marks || !keep_holes => default,
+                    _ if keep_holes => value,
+                    _ => Value::NIL,
+                }
             };
             // SAFETY: inside the range reserved above; the slot holds NIL.
             drop(unsafe { mem::replace(&mut *self.slot(target), value) });
         }
-        for i in given.min(params)..params {
-            if let Some(value) = default_for(i) {
+        if needs_defaults {
+            for i in supplied.min(params)..params {
+                let value = match default_for(i) {
+                    Some(value) => value,
+                    None if marks => Value::HOLE,
+                    None => continue,
+                };
                 // SAFETY: as above.
                 drop(unsafe { mem::replace(&mut *self.slot(base + i), value) });
             }
         }
-        if vararg && !named.is_nil() && info.flags & abi::COLLECT_NAMED != 0 && params < usize::from(info.registers) + SCRATCH {
-            // SAFETY: inside the range reserved above.
-            drop(unsafe { mem::replace(&mut *self.slot(base + params), named) });
+        if info.flags & abi::COLLECT_NAMED != 0 && !collected.is_nil() {
+            // SAFETY: the register after the parameters is inside the reserved range.
+            drop(unsafe { mem::replace(&mut *self.slot(base + params), collected) });
         }
         Ok(self.base_pointer(base))
+    }
+
+    /// Whether registers up to `end` fit the stack, with the room kept for errors unless an
+    /// overflow is being raised.
+    fn stack_reaches(&self, end: usize) -> bool {
+        let state = self.state();
+        let room = if state.overflowing.get() { 0 } else { state.stack.len() / 8 };
+        end + room <= state.stack.len()
+    }
+
+    /// Run `body` from `pc` on the registers of the innermost activation, which start at `base`. The
+    /// rule set the caller recorded is back when the body returns or parks.
+    fn enter_body(&self, body: Body, base: usize, pc: u32) -> u32 {
+        let activations = &self.state().activations;
+        let rules = activations.rule_set();
+        // SAFETY: the base addresses the registers of the innermost activation.
+        let status = unsafe { body(self as *const Context as *mut Context, self.base_pointer(base), pc) };
+        activations.set_rule_set(rules);
+        status
     }
 
     /// Run the body of the innermost activation, from `pc`: 0 for a new
@@ -262,33 +331,37 @@ impl Context {
     pub(super) fn run_activation(&self, pc: u32) -> u32 {
         let state = self.state();
         let (info, base) = match state.activations.borrow().last() {
-            Some(a) => (a.info, a.base),
+            Some(a) => (a.info, a.base as usize),
             None => return INVALID,
         };
         let Some(body) = state.module.functions[info as usize].body.get() else {
             return self.fail(UNSUPPORTED, abi::MALFORMED);
         };
-        // SAFETY: the base addresses the registers of the innermost activation.
-        unsafe { body(self as *const Context as *mut Context, self.base_pointer(base), pc) }
+        let status = self.enter_body(body, base, pc);
+        if status != crate::aot_abi::RETURNED { return status; }
+        // SAFETY: register 0 of the activation that returned, which is still in place.
+        let value = unsafe { mem::replace(&mut *self.slot(base), Value::NIL) };
+        match self.fill_pack(|pack| self.push(pack, value)) { Ok(()) => OK, Err(status) => status }
     }
 
     /// Remove the innermost activation and release its varargs and registers.
     pub(super) fn pop_activation(&self) {
         let state = self.state();
         let depth = state.activations.borrow().len();
+        let traces = self.rules().has(Rules::TRACE_FRAMES);
         let Some(activation) = state.activations.borrow_mut().pop() else { return };
-        if self.rules().has(Rules::TRACE_FRAMES) {
-            let shown = state.here.get() == depth;
-            if state.here.get() >= depth { state.here.set(0); }
+        if traces {
+            let shown = state.activations.marked() == depth;
+            if state.activations.marked() >= depth { state.activations.set_marked(0); }
             if self.pending.get() != 0 && !shown { self.record_frame(activation.info); }
         }
         let registers = usize::from(state.module.functions[activation.info as usize].registers);
-        let start = activation.base - activation.varargs;
-        for i in start..activation.base + registers + SCRATCH {
-            // SAFETY: inside the activation's range.
-            drop(unsafe { mem::replace(&mut *self.slot(i), Value::NIL) });
+        let (base, start) = (activation.base as usize, (activation.base - activation.varargs) as usize);
+        for cell in &state.stack[start..base + registers + SCRATCH] {
+            // SAFETY: inside the activation's range, which no reference points into now.
+            drop(unsafe { mem::replace(&mut *cell.get(), Value::NIL) });
         }
-        state.top.set(start);
+        state.set_top(start);
     }
 
     /// Store the results of a call at the recorded site of the innermost
@@ -297,7 +370,7 @@ impl Context {
     pub(super) fn deliver_results(&self, results: Vec<Value>) -> Res<()> {
         let state = self.state();
         let (base, (dest, want)) = match state.activations.borrow().last() {
-            Some(a) => (a.base, a.site),
+            Some(a) => (a.base as usize, (a.site[0], a.site[1])),
             None => return Err(INVALID),
         };
         self.set_pack(results);
@@ -310,21 +383,17 @@ impl Context {
     /// Move the pack into registers (`want != 0`) and empty it.
     pub(super) fn deliver_pack(&self, regs: &Regs, dest: u32, want: u32) {
         if want == 0 { return; }
-        let pack = &self.state().pack;
-        for i in 0..want - 1 {
-            let value = {
-                let mut values = pack.borrow_mut();
-                values.get_mut(i as usize).map_or(Value::NIL, mem::take)
-            };
-            regs.set(dest + i, value);
-        }
-        self.clear_pack();
+        let mut values = self.take_pack();
+        let mut taken = values.drain(..);
+        for i in 0..want - 1 { regs.set(dest + i, taken.next().unwrap_or(Value::NIL)); }
+        drop(taken);
+        self.set_pack(values);
     }
 
     /// Record where the results of the call in progress go.
     #[cfg(feature = "aot-fiber")]
     fn mark_site(&self, dest: u32, want: u32) {
-        if let Some(a) = self.state().activations.borrow_mut().last_mut() { a.site = (dest, want); }
+        if let Some(a) = self.state().activations.borrow_mut().last_mut() { a.site = [dest, want]; }
     }
     #[cfg(not(feature = "aot-fiber"))]
     fn mark_site(&self, _dest: u32, _want: u32) {}
@@ -334,7 +403,7 @@ impl Context {
     fn unwrap_bound(&self, mut f: Value, mut args: Vec<Value>) -> Res<(Value, Vec<Value>)> {
         for _ in 0..MAX_WRAPPERS {
             let Some((plain, target)) = f.with_function(|g| {
-                (g.target.is_nil() && g.receiver.tag() == abi::HOLE && g.arguments.is_empty() && g.trailing.is_empty(), g.target.clone())
+                (g.unbound(), g.target.clone())
             }) else { return Ok((f, args)) };
             if plain { return Ok((f, args)); }
             let (receiver, bound, trailing) = f.with_function(|g| (g.receiver.clone(), g.arguments.clone(), g.trailing.clone())).unwrap_or_default();
@@ -360,6 +429,7 @@ impl Context {
         if flags & (abi::GENERATOR_BODY | abi::ASYNC_BODY) != 0 {
             #[cfg(feature = "aot-fiber")]
             {
+                self.check_arguments(&function, &args)?;
                 let fiber = self.new_fiber(function, args, flags)?;
                 self.set_pack(vec![fiber]);
                 return Ok(());
@@ -387,44 +457,237 @@ impl Context {
         }
     }
 
-    /// Call the unbound closure in register `a` with arguments that match its parameters,
-    /// moving them from register to register. `None` when the call needs the general path.
-    fn call_direct(&self, r: &Regs, a: u32, count: u32, has_receiver: bool, want: u32) -> Option<Res<()>> {
-        const GENERAL: u32 = abi::GENERATOR_BODY | abi::ASYNC_BODY | abi::COLLECT_NAMED;
-        let function = r.get(a);
-        let index = function.with_function(|f| {
-            (f.target.is_nil() && f.receiver.tag() == abi::HOLE && f.arguments.is_empty()
-                && f.trailing.is_empty() && f.defaults.is_empty()).then_some(f.index)
-        })??;
-        let state = self.state();
-        let info = state.module.functions.get(index as usize)?;
+    /// How a call from register `a` with `count` arguments enters `function` directly, moving its
+    /// arguments from register to register. `None` when the call needs the general path.
+    fn direct_entry(&self, function: &Value, a: u32, count: u32, has_receiver: bool) -> Option<Entry> {
+        let index = function.with_function(|f| (f.unbound() && f.defaults.is_empty()).then_some(f.index))??;
+        let info = self.state().module.functions.get(index as usize)?;
+        let body = info.body.get()?;
         let passes = has_receiver && info.flags & abi::METHOD_BODY != 0;
-        let first = if passes { a - 1 } else { a + 1 };
         let given = count as usize + usize::from(passes);
         let params = usize::from(info.params);
         let vararg = info.flags & abi::VARARG != 0;
-        if info.flags & GENERAL != 0 || !state.named.borrow().is_nil() { return None; }
-        if state.module.rules.has(Rules::CHECKED_ARITY) && (given < usize::from(info.required) || (given > params && !vararg)) { return None; }
-        let source = |i: usize| if passes && i > 0 { first + 1 + i as u32 } else { first + i as u32 };
+        if info.flags & GENERAL_BODY != 0 || info.only_named != 0 { return None; }
+        if given < params && (info.flags & abi::MARKS_MISSING != 0 || !info.defaults.is_empty()) { return None; }
+        if self.rules().has(Rules::CHECKED_ARITY) && (given < usize::from(info.required) || (given > params && !vararg)) { return None; }
         let bound = if vararg { given } else { given.min(params) };
-        let extra = bound.saturating_sub(params);
-        if (0..bound).any(|i| r.word(source(i)).tag == abi::HOLE) { return None; }
-        let start = state.top.get();
-        let base = start + extra;
-        let end = base + usize::from(info.registers) + SCRATCH;
-        let room = if state.overflowing.get() { 0 } else { state.stack.len() / 8 };
-        if end + room > state.stack.len() { return None; }
+        let size = usize::from(info.registers) + SCRATCH;
+        let first = if passes { a - 1 } else { a + 1 };
+        Some(Entry { body, info: index, size, params, given, bound, extra: bound.saturating_sub(params), first, passes })
+    }
+
+    /// Call the unbound closure in register `a` with arguments that match its parameters.
+    /// `None` when the call needs the general path.
+    fn call_direct(&self, r: &Regs, a: u32, count: u32, has_receiver: bool, want: u32) -> Option<Res<()>> {
+        let entry = r.peek(a, |f| self.direct_entry(f, a, count, has_receiver))?;
+        self.enter_direct(r, a, want, entry)
+    }
+
+    /// Run the closure in register `a` as `entry` says, storing the results the call wants.
+    /// `None` when an argument is missing or the stack has no room for the activation.
+    fn enter_direct(&self, r: &Regs, a: u32, want: u32, entry: Entry) -> Option<Res<()>> {
+        let state = self.state();
+        if (0..entry.given).any(|i| r.word(entry.source(i)).tag == abi::HOLE) || !state.named.borrow().is_nil() { return None; }
+        let start = state.top();
+        let base = start + entry.extra;
+        let end = base + entry.size;
+        if !self.stack_reaches(end) { return None; }
         Some(self.with_native_depth(|| {
-            self.mark_site(a, want);
-            self.push(&mut *state.activations.borrow_mut(), Activation { function, info: index, base, varargs: extra, given, site: (0, 0) })?;
-            state.top.set(end);
-            for i in 0..bound {
-                // SAFETY: inside the range reserved above; the slot holds NIL.
-                let target = if i < params { base + i } else { start + (i - params) };
-                drop(unsafe { mem::replace(&mut *self.slot(target), r.get(source(i))) });
+            {
+                let mut activations = state.activations.borrow_mut();
+                if let Some(caller) = activations.last_mut() { caller.site = [a, want]; }
+                let activation = Activation {
+                    function: r.get(a), target: Value::NIL, base: base as u32, varargs: entry.extra as u32, given: entry.given as u32, info: entry.info, site: [0, 0],
+                };
+                if !activations.push(activation) { drop(activations); return self.exhausted(); }
             }
-            self.run_pushed()
-        }).map(|()| self.deliver_pack(r, a, want)))
+            state.set_top(end);
+            for i in 0..entry.bound {
+                let target = if i < entry.params { base + i } else { start + (i - entry.params) };
+                // SAFETY: inside the range reserved above; the slot holds NIL.
+                drop(unsafe { mem::replace(&mut *self.slot(target), r.get(entry.source(i))) });
+            }
+            self.clear_pack();
+            let status = self.enter_body(entry.body, base, 0);
+            self.leave_direct(r, a, want, status)
+        }))
+    }
+
+    /// Finish a direct call whose body ended with `status`: pop its activation and store the
+    /// results the call wants. A suspended body keeps its activation.
+    fn leave_direct(&self, r: &Regs, a: u32, want: u32, status: u32) -> Res<()> {
+        match status {
+            crate::aot_abi::RETURNED => {
+                let base = self.state().activations.borrow().last().map_or(0, |top| top.base as usize);
+                // SAFETY: register 0 of the activation that returned.
+                let value = unsafe { mem::replace(&mut *self.slot(base), Value::NIL) };
+                self.pop_activation();
+                match want {
+                    1 => drop(value),
+                    2 => r.set(a, value),
+                    _ => { self.fill_pack(|pack| self.push(pack, value))?; self.deliver_pack(r, a, want); }
+                }
+                Ok(())
+            }
+            OK => { self.pop_activation(); self.deliver_pack(r, a, want); Ok(()) }
+            SUSPENDED => Err(SUSPENDED),
+            status => { self.pop_activation(); Err(status) }
+        }
+    }
+
+    /// The general call of [`Service::Call`].
+    fn call_any(&self, r: &Regs, a: u32, b: u32, c: u32, imm: u32) -> Res<()> {
+        let (ctx, mut b) = (self, b);
+        if b > 1 && r.word(a + 1).tag == abi::HOLE && ctx.rules().has(Rules::FIELD_ROLES) {
+            // The lookup of the method says that it takes no receiver.
+            for to in a + 1..a + b - 1 { r.set(to, r.take(to + 1)); }
+            b -= 1;
+        }
+        let want = c & (abi::RECEIVER - 1);
+        let has_receiver = c & abi::RECEIVER != 0;
+        let failed = |status| ctx.call_failed(r, a, c, status);
+        let native = r.word(a);
+        let at = a.wrapping_sub(1);
+        let passes = has_receiver && native.tag == abi::NATIVE && native.bits & abi::NATIVE_METHOD != 0;
+        #[cfg(feature = "aot-bind")]
+        if native.tag == abi::NATIVE && native.bits as u32 >= abi::BOUND_NATIVE && b != 0 && want <= 2 && !passes {
+            let count = b as usize - 1;
+            if count <= QUICK_ARGS {
+                let args: [Value; QUICK_ARGS] = core::array::from_fn(|i| if i < count { r.get(a + 1 + i as u32) } else { Value::NIL });
+                let value = match ctx.call_bound(native.bits as u32, &args[..count], &[]) { Ok(v) => v, Err(status) => return failed(status) };
+                match want {
+                    0 => ctx.fill_pack(|pack| ctx.push(pack, value))?,
+                    2 => r.set(a, value),
+                    _ => drop(value),
+                }
+                return Ok(());
+            }
+        }
+        if native.tag == abi::NATIVE && b != 0 && want <= 2 {
+            let first = if passes { [at, a + 1, a + 2] } else { [a + 1, a + 2, a + 3] };
+            let count = b as usize - usize::from(!passes);
+            if let Some(id) = first.get(..count).and_then(|_| Intrinsic::from_id(native.bits as u32)) {
+                if let Some(done) = ctx.quick_intrinsic(id, &r, &first[..count]) {
+                    let value = match done { Ok(v) => v, Err(status) => return failed(status) };
+                    match want {
+                        0 => ctx.fill_pack(|pack| ctx.push(pack, value))?,
+                        2 => r.set(a, value),
+                        _ => r.set(a, Value::NIL),
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if b != 0 {
+            if let Some(done) = ctx.call_direct(&r, a, b - 1, has_receiver, want) { return done.or_else(failed); }
+        }
+        // A class that a call constructs, as the construction it kept last.
+        if b != 0 && !has_receiver && want <= 2 && native.tag == abi::REF && !ctx.rules().has(Rules::CLASS_NEEDS_NEW) {
+            let class = r.get(a);
+            ctx.mark_site(a, want);
+            if let Some(made) = ctx.construct_known(r, a, b - 1, &class) {
+                let value = match made { Ok(v) => v, Err(status) => return failed(status) };
+                ctx.clear_pack();
+                match want {
+                    0 => ctx.fill_pack(|pack| ctx.push(pack, value))?,
+                    2 => r.set(a, value),
+                    _ => drop(value),
+                }
+                return Ok(());
+            }
+        }
+        // A native whose first result alone is wanted leaves no pack behind.
+        if native.tag == abi::NATIVE && b != 0 && matches!(want, 1 | 2) {
+            if let Some(id) = Intrinsic::from_id(native.bits as u32) {
+                let mut args = Vec::new();
+                if args.try_reserve(b as usize).is_err() { return ctx.exhausted(); }
+                if passes { args.push(r.get(at)); }
+                args.extend((a + 1..a + b).map(|i| r.get(i)));
+                ctx.mark_site(a, want);
+                let value = match ctx.intrinsic(id, args) { Ok(v) => v, Err(status) => return failed(status) };
+                ctx.clear_pack();
+                if want == 2 { r.set(a, value); } else { drop(value); }
+                return Ok(());
+            }
+        }
+        let f = r.get(a);
+        let mut args = if b == 0 { r.list(ctx, a + 1, imm.saturating_sub(a + 1))? } else { r.list(ctx, a + 1, b - 1)? };
+        if b == 0 {
+            let open = ctx.take_pack();
+            if args.try_reserve(open.len()).is_err() { return ctx.exhausted(); }
+            args.extend(open);
+        }
+        if passes || has_receiver && ctx.wants_receiver(&f) {
+            if args.try_reserve(1).is_err() { return ctx.exhausted(); }
+            args.insert(0, r.get(at));
+        }
+        ctx.mark_site(a, want);
+        if let Err(status) = ctx.invoke(&f, args) { return failed(status); }
+        ctx.deliver_pack(&r, a, want);
+        Ok(())
+    }
+
+    /// Name the callee of a failed call at its site.
+    fn call_failed(&self, r: &Regs, a: u32, c: u32, status: u32) -> Res<()> {
+        let receiver = if c & abi::RECEIVER != 0 { r.get(a - 1) } else { r.get(a + 1) };
+        self.name_callee(c >> abi::SITE_SHIFT, Some(receiver));
+        Err(status)
+    }
+
+    /// Call the closure in register `a` through call site `site` when the site called it last,
+    /// without the checks the site made when it learned the closure.
+    fn call_cached(&self, r: &Regs, a: u32, count: u32, c: u32, site: usize) -> Option<Res<()>> {
+        let (want, has_receiver) = (c & (abi::RECEIVER - 1), c & abi::RECEIVER != 0);
+        let word = r.word(a);
+        let entry = self.state().calls.borrow().get(site)
+            .filter(|s| word.tag == abi::REF && s.function.tag() == abi::REF && s.function.word().bits == word.bits)
+            .and_then(|s| s.entry);
+        let Some(entry) = entry else {
+            self.learn_call(r, a, count, has_receiver, site);
+            return None;
+        };
+        self.enter_direct(r, a, want, entry)
+    }
+
+    /// Keep the closure in register `a` at call site `site`, with how a call enters it directly.
+    fn learn_call(&self, r: &Regs, a: u32, count: u32, has_receiver: bool, site: usize) {
+        const LEARNS: u32 = 4;
+        let state = self.state();
+        if state.calls.borrow().get(site).is_some_and(|s| s.learned >= LEARNS) { return; }
+        let entry = r.peek(a, |f| self.direct_entry(f, a, count, has_receiver));
+        let mut sites = state.calls.borrow_mut();
+        if sites.len() <= site {
+            let more = site + 1 - sites.len();
+            if sites.try_reserve(more).is_err() { return; }
+            sites.resize_with(site + 1, CallSite::default);
+        }
+        let learned = sites[site].learned + 1;
+        let function = if entry.is_some() { r.get(a) } else { Value::NIL };
+        let old = mem::replace(&mut sites[site], CallSite { function, entry, learned });
+        drop(sites);
+        // Compiled code enters a callee itself only when the arguments, and a receiver it takes,
+        // fill its parameters.
+        let record = entry.filter(|e| e.extra == 0 && e.bound == e.given && e.given == count as usize + usize::from(e.passes))
+            .map_or(abi::Site::EMPTY, |e| abi::Site {
+                function: r.word(a).bits, body: e.body as usize as u64, size: e.size as u32, info: e.info, passes: u32::from(e.passes), spare: 0,
+            });
+        state.activations.set_site(site, record);
+        drop(old);
+    }
+
+    /// Call the native module function `f`, leaving its result in the pack.
+    fn invoke_bound(&self, f: &Value, args: Vec<Value>, named: &[(Value, Value)]) -> Res<()> {
+        #[cfg(feature = "aot-bind")]
+        if f.word().bits as u32 >= abi::BOUND_NATIVE {
+            let first = self.call_bound(f.word().bits as u32, &args, named)?;
+            self.clear_pack();
+            let mut results = self.take_pack();
+            self.push(&mut results, first)?;
+            self.set_pack(results);
+            return Ok(());
+        }
+        let _ = (f, args, named);
+        self.raise(abi::NOT_CALLABLE)
     }
 
     fn not_callable<T>(&self, f: &Value) -> Res<T> {
@@ -432,7 +695,7 @@ impl Context {
     }
 
     fn invoke_native(&self, f: &Value, args: Vec<Value>) -> Res<()> {
-        let Some(id) = Intrinsic::from_id(f.word().bits as u32) else { return self.raise(abi::NOT_CALLABLE) };
+        let Some(id) = Intrinsic::from_id(f.word().bits as u32) else { return self.invoke_bound(f, args, &[]) };
         self.state().spread.set(false);
         let first = self.dispatch(id, args)?;
         if !self.state().spread.take() {
@@ -523,13 +786,13 @@ impl Context {
     /// Named arguments of an intrinsic bind by the positions of its name table.
     /// Print takes `sep` and `end`, and the map constructor takes its names as entries.
     fn invoke_native_keywords(&self, f: &Value, mut args: Vec<Value>, named: &Value) -> Res<()> {
-        let Some(id) = Intrinsic::from_id(f.word().bits as u32) else { return self.raise(abi::NOT_CALLABLE) };
         let keys = self.iterate(named, 1)?;
         let mut pairs = Vec::new();
         while let Some(key) = self.advance(&keys)? {
             let value = self.raw_get(named, &key)?.unwrap_or_default();
             self.push(&mut pairs, (key, value))?;
         }
+        let Some(id) = Intrinsic::from_id(f.word().bits as u32) else { return self.invoke_bound(f, args, &pairs) };
         let is_name = |key: &Value, name: &str| self.text_of(key).is_some_and(|t| t.bytes() == name.as_bytes());
         match id {
             Intrinsic::MapFrom => {
@@ -582,54 +845,106 @@ impl Context {
         self.invoke_native(f, args)
     }
 
-    fn unexpected_keyword<T>(&self, callee: &Value, key: &Value) -> Res<T> {
-        let name = self.display_plain(key, false).unwrap_or_default();
-        let owner = self.callee_prefix(callee);
-        self.detail(TYPE, &alloc::format!("{owner}got an unexpected keyword argument '{name}'"))
-    }
-
-    /// `name() ` for a language that names the callee in call errors, else nothing.
-    fn callee_prefix(&self, f: &Value) -> String {
-        if !self.rules().has(Rules::CHECKED_ARITY) { return String::new(); }
+    /// The name of the callee for a language that names it in call errors.
+    fn callee_name(&self, f: &Value) -> Option<String> {
+        if !self.rules().has(Rules::CHECKED_ARITY) { return None; }
         match library::function_name(self, f) {
-            Ok(name) if !name.is_nil() => alloc::format!("{}() ", self.display(&name, false).unwrap_or_default()),
-            _ => String::new(),
+            Ok(name) if !name.is_nil() => self.display(&name, false).ok(),
+            _ => None,
         }
     }
 
-    fn arity_failure<T>(&self, f: &Value, info: &FunctionInfo, given: usize) -> Res<T> {
-        let owner = self.callee_prefix(f);
-        if owner.is_empty() { return self.raise(abi::ARITY); }
-        let (params, required) = (usize::from(info.params), usize::from(info.required));
-        let text = if given < required {
-            let quoted: Vec<String> = (given..required)
-                .filter_map(|i| info.names.get(i))
-                .map(|&n| alloc::format!("'{}'", self.display(self.constant(n), false).unwrap_or_default()))
-                .collect();
-            let listing = match quoted.as_slice() {
-                [one] => one.clone(),
-                [a, b] => alloc::format!("{a} and {b}"),
-                [rest @ .., last] => alloc::format!("{}, and {last}", rest.join(", ")),
-                [] => String::new(),
-            };
-            let s = if quoted.len() == 1 { "" } else { "s" };
-            alloc::format!("{owner}missing {} required positional argument{s}: {listing}", quoted.len())
-        } else {
-            let takes = if params == required {
-                alloc::format!("{params} positional argument{}", if params == 1 { "" } else { "s" })
-            } else {
-                alloc::format!("from {required} to {params} positional arguments")
-            };
-            let was = if given == 1 { "was" } else { "were" };
-            alloc::format!("{owner}takes {takes} but {given} {was} given")
-        };
-        self.detail(abi::ARITY, &text)
+    /// Raise `kind` with the template of `variant`, whose first operand is the callee. Without a name for
+    /// the callee the error has its generic text.
+    fn call_failure<T>(&self, kind: u32, variant: u32, f: &Value, mut operands: Vec<String>) -> Res<T> {
+        let Some(name) = self.callee_name(f) else { return self.raise(kind) };
+        operands.insert(0, name);
+        self.raise_with(kind, variant, operands)
     }
 
-    fn repeated_keyword<T>(&self, callee: &Value, key: &Value) -> Res<T> {
-        let name = self.display_plain(key, false).unwrap_or_default();
-        let owner = self.callee_prefix(callee);
-        self.detail(abi::ARITY, &alloc::format!("{owner}got multiple values for argument '{name}'"))
+    fn unexpected_keyword<T>(&self, callee: &Value, key: &Value) -> Res<T> {
+        self.name_failure(TYPE, abi::MSG_NAME_UNKNOWN, callee, key)
+    }
+
+    pub(super) fn name_failure<T>(&self, kind: u32, variant: u32, callee: &Value, key: &Value) -> Res<T> {
+        let name = self.display_plain(key, true).unwrap_or_default();
+        self.call_failure(kind, variant, callee, alloc::vec![name])
+    }
+
+    /// Raise ARITY for `missing` parameters that a call must supply.
+    fn missing_failure<T>(&self, f: &Value, info: &FunctionInfo, missing: &[usize], by_name: bool) -> Res<T> {
+        let spelled: Vec<String> = missing.iter()
+            .filter_map(|&i| info.names.get(i))
+            .map(|&n| self.display_plain(self.constant(n), true).unwrap_or_default())
+            .collect();
+        self.missing_spelled(f, spelled, by_name)
+    }
+
+    /// Raise ARITY for the parameters `names`, which a call must supply.
+    #[cfg(feature = "aot-bind")]
+    pub(super) fn missing_named<T>(&self, f: &Value, names: &[&str], by_name: bool) -> Res<T> {
+        let mut spelled = Vec::new();
+        for name in names {
+            let text = self.new_text(name)?;
+            spelled.push(self.display_plain(&text, true).unwrap_or_default());
+        }
+        self.missing_spelled(f, spelled, by_name)
+    }
+
+    fn missing_spelled<T>(&self, f: &Value, spelled: Vec<String>, by_name: bool) -> Res<T> {
+        let base = if by_name { abi::MSG_NAMED_MISSING_ONE } else { abi::MSG_ARGS_MISSING_ONE };
+        match spelled.as_slice() {
+            [] => self.raise(abi::ARITY),
+            [one] => self.call_failure(abi::ARITY, base, f, alloc::vec![one.clone()]),
+            [a, b] => self.call_failure(abi::ARITY, base + 1, f, alloc::vec![a.clone(), b.clone()]),
+            [rest @ .., last] => {
+                let operands = alloc::vec![alloc::format!("{}", spelled.len()), rest.join(", "), last.clone()];
+                self.call_failure(abi::ARITY, base + 2, f, operands)
+            }
+        }
+    }
+
+    /// Raise ARITY for `given` positional arguments, more than the function takes.
+    fn too_many_failure<T>(&self, f: &Value, info: &FunctionInfo, given: usize) -> Res<T> {
+        let params = usize::from(info.params - info.only_named);
+        self.too_many(f, params, usize::from(info.required), given)
+    }
+
+    /// Raise ARITY for `given` positional arguments to `f`, which takes `params`, `required` of them
+    /// without a default.
+    pub(super) fn too_many<T>(&self, f: &Value, params: usize, required: usize, given: usize) -> Res<T> {
+        let required = required.min(params);
+        let shown = |n: usize| alloc::format!("{n}");
+        let (variant, operands) = if params != required {
+            (abi::MSG_ARGS_TOO_MANY_RANGE, alloc::vec![shown(required), shown(params), shown(given)])
+        } else if params == 1 {
+            (abi::MSG_ARGS_TOO_MANY_ONE, alloc::vec![shown(given)])
+        } else if given == 1 {
+            (abi::MSG_ARGS_TOO_MANY_ONE_GIVEN, alloc::vec![shown(params)])
+        } else {
+            (abi::MSG_ARGS_TOO_MANY, alloc::vec![shown(params), shown(given)])
+        };
+        self.call_failure(abi::ARITY, variant, f, operands)
+    }
+
+    /// Raise ARITY when a call without names gives too few or too many arguments, in a module that checks.
+    #[inline]
+    fn check_arity(&self, function: &Value, info: &FunctionInfo, given: usize) -> Res<()> {
+        let (params, required) = (usize::from(info.params), usize::from(info.required));
+        let varargs = info.flags & abi::VARARG != 0;
+        if (given >= required && (given <= params || varargs)) || !self.rules().has(Rules::CHECKED_ARITY) { return Ok(()); }
+        self.arity_failure(function, info, given)
+    }
+
+    #[cold]
+    fn arity_failure<T>(&self, f: &Value, info: &FunctionInfo, given: usize) -> Res<T> {
+        let required = usize::from(info.required);
+        if given < required {
+            let missing: Vec<usize> = (given..required).collect();
+            self.missing_failure(f, info, &missing, false)
+        } else {
+            self.too_many_failure(f, info, given)
+        }
     }
 
     fn map_of(&self, pairs: Vec<(Value, Value)>) -> Res<Value> {
@@ -651,50 +966,85 @@ impl Context {
             }
             return self.not_callable(f);
         }
-        let (g, mut positional) = self.unwrap_bound(f.clone(), args)?;
+        let (g, positional) = self.unwrap_bound(f.clone(), args)?;
         if g.tag() == abi::NATIVE { return self.invoke_native_keywords(&g, positional, named); }
-        let Some(index) = g.with_function(|x| x.index) else { return self.not_callable(&g) };
-        let Some(info) = self.state().module.functions.get(index as usize) else { return self.raise(abi::MALFORMED) };
+        if g.with_function(|_| ()).is_none() { return self.not_callable(&g); }
+        *self.state().named.borrow_mut() = named.clone();
+        let result = self.run_function(g, positional);
+        drop(self.state().named.take());
+        result
+    }
+
+    /// Match the arguments of a call to the parameters of `info`, by position and by the names in `named` (a map,
+    /// or NIL). The one place where a call binds its arguments: ordinary calls, suspended functions and
+    /// constructors all end in it. Raises what the call gets wrong, before anything runs.
+    fn bind(&self, function: &Value, info: &FunctionInfo, mut args: Vec<Value>, named: &Value) -> Res<Bound> {
         let params = usize::from(info.params);
-        let given = positional.len();
-        let mut overflow = Vec::new();
-        let keys = self.iterate(named, 1)?;
-        while let Some(key) = self.advance(&keys)? {
-            let value = self.raw_get(named, &key)?.unwrap_or_default();
-            let slot = info.names.iter().position(|&n| self.identical(self.constant(n), &key)).filter(|&i| i < params);
-            match slot {
-                Some(i) if i < given => return self.repeated_keyword(&g, &key),
-                Some(i) => {
-                    if positional.len() <= i {
-                        if positional.try_reserve(i + 1 - positional.len()).is_err() { return self.exhausted(); }
-                        positional.resize(i + 1, Value::HOLE);
-                    }
-                    if positional[i].tag() != abi::HOLE { return self.repeated_keyword(&g, &key); }
-                    positional[i] = value;
+        let positional = params - usize::from(info.only_named);
+        let vararg = info.flags & abi::VARARG != 0;
+        let collect = info.flags & abi::COLLECT_NAMED != 0;
+        let given = args.len();
+        let mut surplus = if given > positional { args.split_off(positional) } else { Vec::new() };
+        if !surplus.is_empty() && !vararg && self.rules().has(Rules::CHECKED_ARITY) {
+            return self.too_many_failure(function, info, given);
+        }
+        if args.try_reserve(params - args.len()).is_err() { return self.exhausted(); }
+        args.resize(params, Value::HOLE);
+        let mut leftover = Vec::new();
+        let mut matched = 0;
+        if !named.is_nil() {
+            let keys = self.iterate(named, 1)?;
+            while let Some(key) = self.advance(&keys)? {
+                let value = self.raw_get(named, &key)?.unwrap_or_default();
+                let slot = info.names.iter()
+                    .position(|&n| self.identical(self.constant(n), &key))
+                    .filter(|&i| i >= usize::from(info.only_positional));
+                match slot {
+                    Some(i) if args[i].tag() != abi::HOLE => return self.name_failure(abi::ARITY, abi::MSG_NAME_REPEATED, function, &key),
+                    Some(i) => { args[i] = value; matched += 1; }
+                    None if collect || vararg => self.push(&mut leftover, (key, value))?,
+                    None => return self.name_failure(TYPE, abi::MSG_NAME_UNKNOWN, function, &key),
                 }
-                None if info.flags & (abi::VARARG | abi::COLLECT_NAMED) != 0 => self.push(&mut overflow, (key, value))?,
-                None => return self.unexpected_keyword(&g, &key),
             }
         }
-        let collect = info.flags & abi::COLLECT_NAMED != 0 && info.flags & abi::VARARG == 0;
-        if collect && positional.len() > params { return self.arity_failure(&g, info, positional.len()); }
-        if (!overflow.is_empty() || collect) && positional.len() < params {
-            positional.resize(params, Value::HOLE);
+        let unmatched = if leftover.is_empty() { Value::NIL } else { self.map_of(leftover)? };
+        let collected = if collect { unmatched } else {
+            if !unmatched.is_nil() { surplus.push(unmatched); }
+            Value::NIL
+        };
+        let marks = info.flags & abi::MARKS_MISSING != 0;
+        let captured = if marks || info.only_named == 0 { 0 } else { function.with_function(|f| f.defaults.len()).unwrap_or(0) };
+        let mut absent = Vec::new();
+        let mut absent_named = Vec::new();
+        for (i, value) in args.iter().enumerate() {
+            if value.tag() != abi::HOLE { continue; }
+            let defaulted = info.defaults.get(i).is_some_and(|&n| n != abi::NONE) || i + captured >= params;
+            if i >= positional {
+                if !marks && !defaulted { absent_named.push(i); }
+            } else if i < usize::from(info.required) && self.rules().has(Rules::CHECKED_ARITY) {
+                absent.push(i);
+            }
         }
-        if collect {
-            let map = if overflow.is_empty() { Value::NIL } else { self.map_of(overflow)? };
-            self.push(&mut positional, map)?;
-        } else if !overflow.is_empty() && info.flags & abi::COLLECT_NAMED != 0 {
-            let map = self.map_of(overflow)?;
-            *self.state().named.borrow_mut() = map;
-            let result = self.run_function(g, positional);
-            drop(self.state().named.take());
-            return result;
-        } else if !overflow.is_empty() {
-            let map = self.map_of(overflow)?;
-            self.push(&mut positional, map)?;
+        if !absent.is_empty() { return self.missing_failure(function, info, &absent, false); }
+        if !absent_named.is_empty() { return self.missing_failure(function, info, &absent_named, true); }
+        if vararg {
+            if args.try_reserve(surplus.len()).is_err() { return self.exhausted(); }
+            args.extend(surplus);
         }
-        self.run_function(g, positional)
+        Ok(Bound { values: args, collected, given: given.min(positional) + matched })
+    }
+
+    /// Raise what binding `args` would raise, for a function that runs later.
+    #[cfg(feature = "aot-fiber")]
+    fn check_arguments(&self, function: &Value, args: &[Value]) -> Res<()> {
+        let Some(index) = function.with_function(|f| f.index) else { return Ok(()) };
+        let Some(info) = self.state().module.functions.get(index as usize) else { return Ok(()) };
+        let named = self.state().named.borrow().clone();
+        if named.is_nil() && info.only_named == 0 { return self.check_arity(function, info, args.len()); }
+        let mut copy = Vec::new();
+        if copy.try_reserve(args.len()).is_err() { return self.exhausted(); }
+        copy.extend_from_slice(args);
+        self.bind(function, info, copy, &named).map(drop)
     }
 
     /// Call the hook `hook` found on `on` with exactly `args`. None when the
@@ -737,24 +1087,123 @@ impl Context {
         Ok(mem::take(&mut regs[0]))
     }
 
+    /// The instance of `class` its allocator or the runtime made, and the function that initializes
+    /// it, when it is an instance of the class. What the runtime made is kept for the next one.
+    fn construction(&self, class: &Value, args: &[Value], named: Option<&Value>, roles: bool) -> Res<(Value, Option<Value>)> {
+        let allocator = if roles {
+            self.t_role(class, Hook::Construct)
+        } else if self.rules().has(Rules::CONSTRUCTOR_RESULT) {
+            None
+        } else {
+            self.hook(class, Hook::Construct)
+        };
+        let (object, proto) = match allocator.filter(|a| !(roles && self.t_is_allocate(a))) {
+            Some(allocator) => {
+                let mut all = vec![class.clone()];
+                all.extend(args.iter().cloned());
+                let made = self.constructing(class, &allocator, || match named {
+                    Some(named) if roles => self.call_keywords(&allocator, all, named),
+                    _ => self.call_value(&allocator, all),
+                })?;
+                if made.table_kind().is_none() || !self.instance_of(&made, class)? { return Ok((made, None)); }
+                (made, None)
+            }
+            None => {
+                let (object, proto) = self.instantiate_from(class)?;
+                (object, Some(proto))
+            }
+        };
+        let init = if roles && object.table_kind() == Some(abi::CLASS) {
+            self.t_role(&self.t_holder(&object, abi::CLASS), Hook::Initialize)
+        } else {
+            self.hook(&object, Hook::Initialize)
+        }.filter(|i| !(roles && self.t_is_ignore(i)));
+        if let Some(proto) = proto { self.keep_construction(class, &object, proto, init.clone()); }
+        Ok((object, init))
+    }
+
+    /// The prototype and initializer kept for constructing `class`, while nothing they came from changed.
+    fn kept_construction(&self, class: &Value) -> Option<(Value, Option<Value>)> {
+        self.kept_plan(class).map(|(proto, init, _)| (proto, init))
+    }
+
+    /// [`Context::kept_construction`] with the plan of its initializer.
+    fn kept_plan(&self, class: &Value) -> Option<(Value, Option<Value>, Option<Plan>)> {
+        let changes = table::changes();
+        if changes == u32::MAX { return None; }
+        let made = self.state().made.borrow();
+        let found = made.iter().find(|m| m.changes == changes && m.class.same(class))?;
+        if class.read_table(|t| t.flags & REFUSES != 0) != Some(false) { return None; }
+        Some((found.proto.clone(), (!found.init.is_nil()).then(|| found.init.clone()), found.plan))
+    }
+
+    /// How compiled code or the runtime enters `init` directly, when it may: an unbound function
+    /// without defaults whose body takes its parameters as they are.
+    fn plan(&self, init: &Value) -> Option<Plan> {
+        let index = init.with_function(|f| (f.unbound() && f.defaults.is_empty()).then_some(f.index))??;
+        let info = self.state().module.functions.get(index as usize)?;
+        let body = info.body.get()?;
+        if info.flags & (GENERAL_BODY | abi::VARARG) != 0 || info.only_named != 0 { return None; }
+        let size = usize::from(info.registers) + SCRATCH;
+        Some(Plan { body, index, size, params: usize::from(info.params), reads_target: info.flags & abi::READS_NEW_TARGET != 0 })
+    }
+
+    fn keep_construction(&self, class: &Value, object: &Value, proto: Value, init: Option<Value>) {
+        if object.table_kind() == Some(abi::CLASS) || !self.t_watch_construction(class, object) { return; }
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
+        let plan = init.as_ref().and_then(|init| self.plan(init));
+        let made = Made { class: class.clone(), changes, proto, init: init.unwrap_or(Value::NIL), plan };
+        let mut kept = self.state().made.borrow_mut();
+        kept.retain(|m| !m.class.same(class));
+        if kept.len() >= MADE { drop(kept.pop()); }
+        if kept.try_reserve(1).is_ok() { kept.insert(0, made); }
+    }
+
+    /// A new instance of `class` that inherits from `proto`, with the slots and flags the class gives.
+    fn instance_with(&self, class: &Value, proto: &Value) -> Res<Value> {
+        let (shape, inherited) = class.read_table(|t| (t.shape().cloned(), t.flags & (CLOSED | BOXED))).unwrap_or((None, 0));
+        let fixed = match shape {
+            Some(shape) => Some(self.t_born_slots(shape)?),
+            None => None,
+        };
+        self.new_table_with(abi::OBJECT, |t| {
+            t.proto = proto.clone();
+            if let Some(fixed) = fixed { t.use_fixed(fixed); }
+            t.flags |= inherited;
+        })
+    }
+
+    /// The text `prototype`.
+    pub(super) fn prototype_name(&self) -> Res<Value> {
+        let state = self.state();
+        let kept = state.prototype.borrow().clone();
+        if !kept.is_nil() { return Ok(kept); }
+        let name = self.new_text("prototype")?;
+        *state.prototype.borrow_mut() = name.clone();
+        Ok(name)
+    }
+
     pub(super) fn instantiate(&self, class: &Value) -> Res<Value> {
-        if class.with_table(|t| t.flags & REFUSES != 0) == Some(true) {
+        self.instantiate_from(class).map(|(object, _)| object)
+    }
+
+    /// A new instance of `class`, and the prototype it inherits from.
+    fn instantiate_from(&self, class: &Value) -> Res<(Value, Value)> {
+        if class.read_table(|t| t.flags & REFUSES != 0) == Some(true) {
             let key = self.new_text("\0refusal")?;
             let reason = self.raw_get(class, &key)?.and_then(|v| self.display(&v, false).ok()).unwrap_or_default();
             return self.detail(TYPE, &reason);
         }
         let mut proto = class.clone();
         if self.rules().has(Rules::PROTOTYPE_FIELD) {
-            let key = self.new_text("prototype")?;
+            let key = self.prototype_name()?;
             if let Some(found) = self.lookup(class, &key)? {
                 if found.table_kind().is_some() { proto = found; }
             }
         }
-        let object = self.new_object_with(abi::OBJECT, &proto)?;
-        if let Some(inherited) = class.with_table(|t| t.flags & (CLOSED | BOXED)) {
-            if inherited != 0 { object.with_table(|t| t.flags |= inherited); }
-        }
-        Ok(object)
+        let object = self.instance_with(class, &proto)?;
+        Ok((object, proto))
     }
 
     /// Construct an instance. The result is the only value left in the pack.
@@ -776,43 +1225,138 @@ impl Context {
         self.construct_raw(class, args, named)
     }
 
+    /// Construct an instance of `class`, with the `count` arguments in the registers after `a`, as
+    /// a kept construction says, running its initializer as a direct call does. None when the
+    /// construction needs the general path.
+    /// What a construction of `class` with the `count` arguments from `R(a + 1)` keeps: the
+    /// prototype of its instances and, unless the class has no initializer, the initializer when
+    /// those arguments fill its parameters as they are. None when it keeps nothing so.
+    fn construction_entry(&self, r: &Regs, a: u32, count: u32, class: &Value) -> Option<(Value, Option<Initializer>)> {
+        if class.table_kind() != Some(abi::CLASS) { return None; }
+        if self.rules().has(Rules::FIELD_ROLES) && self.t_guard(class, abi::CLASS) & GUARD_CALL != 0 { return None; }
+        let (proto, init, plan) = self.kept_plan(class)?;
+        let state = self.state();
+        let Some(init) = init else { return Some((proto, None)) };
+        let Plan { body, index, size, params, reads_target } = plan?;
+        if params != count as usize + 1 || !state.named.borrow().is_nil() || (0..count).any(|i| r.word(a + 1 + i).tag == abi::HOLE) { return None; }
+        if !self.stack_reaches(state.top() + size) { return None; }
+        Some((proto, Some(Initializer { init, body, index, size, reads_target })))
+    }
+
+    /// Push the activation of the initializer of a construction of `class` at the top of the
+    /// stack, with `object` and the `count` arguments from `R(a + 1)` in its registers. Returns
+    /// its base.
+    fn push_construction(&self, r: &Regs, a: u32, count: u32, class: &Value, object: &Value, entry: &Initializer) -> Res<usize> {
+        let state = self.state();
+        let start = state.top();
+        {
+            let target = if entry.reads_target { class.clone() } else { Value::NIL };
+            let activation = Activation { function: entry.init.clone(), target, base: start as u32, varargs: 0, given: count + 1, info: entry.index, site: [0, 0] };
+            let mut activations = state.activations.borrow_mut();
+            if !activations.push(activation) { drop(activations); return self.exhausted(); }
+        }
+        state.set_top(start + entry.size);
+        // SAFETY: inside the range `construction_entry` found the stack to reach; the slots hold NIL.
+        drop(unsafe { mem::replace(&mut *self.slot(start), object.clone()) });
+        for i in 0..count {
+            // SAFETY: as above.
+            drop(unsafe { mem::replace(&mut *self.slot(start + 1 + i as usize), r.get(a + 1 + i)) });
+        }
+        self.clear_pack();
+        Ok(start)
+    }
+
+    fn construct_known(&self, r: &Regs, a: u32, count: u32, class: &Value) -> Option<Res<Value>> {
+        let (proto, entry) = self.construction_entry(r, a, count, class)?;
+        let object = match self.instance_with(class, &proto) {
+            Ok(object) => object,
+            Err(status) => return Some(Err(status)),
+        };
+        let Some(entry) = entry else { return Some(Ok(object)) };
+        #[cfg(feature = "aot-fiber")]
+        let _boundary = self.native_boundary();
+        let result = self.with_native_depth(|| {
+            let start = self.push_construction(r, a, count, class, &object, &entry)?;
+            match self.enter_body(entry.body, start, 0) {
+                crate::aot_abi::RETURNED => {
+                    // SAFETY: register 0 of the activation that returned.
+                    let value = unsafe { mem::replace(&mut *self.slot(start), Value::NIL) };
+                    self.pop_activation();
+                    Ok(value)
+                }
+                OK => {
+                    self.pop_activation();
+                    let mut results = self.take_pack();
+                    Ok(if results.is_empty() { Value::NIL } else { results.swap_remove(0) })
+                }
+                SUSPENDED => Err(SUSPENDED),
+                status => { self.pop_activation(); Err(status) }
+            }
+        });
+        Some(match result {
+            Ok(result) if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) => Ok(result),
+            Ok(_) => Ok(object),
+            Err(status) => Err(status),
+        })
+    }
+
+    /// Enter the construction of `R(a)` with the `count` arguments from `a + 1` for compiled code
+    /// to finish: the instance replaces the class in `R(a)`, the activation of the initializer is
+    /// pushed with it and the arguments, and `R(body)` gets the address of the initializer's body.
+    /// The status is UNSUPPORTED, with nothing changed, for a construction not entered so; the
+    /// initializer of one inside a fiber must not suspend, which compiled code would not see.
+    fn construct_enter(&self, r: &Regs, a: u32, count: u32, body: u32) -> Res<()> {
+        #[cfg(feature = "aot-fiber")]
+        if self.in_fiber() { return Err(crate::aot_abi::UNSUPPORTED); }
+        let class = r.get(a);
+        let Some((proto, Some(entry))) = self.construction_entry(r, a, count, &class) else { return Err(crate::aot_abi::UNSUPPORTED) };
+        let object = self.instance_with(&class, &proto)?;
+        self.push_construction(r, a, count, &class, &object, &entry)?;
+        r.set(body, Value::plain(Word { tag: abi::NIL, aux: 0, bits: entry.body as usize as u64 }));
+        r.set(a, object);
+        Ok(())
+    }
+
+    /// Finish a construction [`Context::construct_enter`] entered, whose initializer's body
+    /// returned `status`: pop its activation, and let what it returned replace the instance in
+    /// `R(a)` where the rules say so.
+    fn construct_leave(&self, r: &Regs, a: u32, status: u32) -> Res<()> {
+        let result = match status {
+            crate::aot_abi::RETURNED => {
+                let base = self.state().activations.borrow().last().map_or(0, |top| top.base as usize);
+                // SAFETY: register 0 of the activation that returned.
+                let value = unsafe { mem::replace(&mut *self.slot(base), Value::NIL) };
+                self.pop_activation();
+                value
+            }
+            OK => {
+                self.pop_activation();
+                let mut results = self.take_pack();
+                if results.is_empty() { Value::NIL } else { results.swap_remove(0) }
+            }
+            SUSPENDED => return Err(SUSPENDED),
+            status => { self.pop_activation(); return Err(status); }
+        };
+        if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { r.set(a, result); }
+        Ok(())
+    }
+
     /// Construct an instance without asking the metaclass of the class.
     pub(super) fn construct_raw(&self, class: &Value, args: Vec<Value>, named: Option<&Value>) -> Res<()> {
         let roles = self.rules().has(Rules::FIELD_ROLES);
         let object = if class.table_kind() == Some(abi::CLASS) {
-            let allocator = if roles {
-                self.t_role(class, Hook::Construct)
-            } else if self.rules().has(Rules::CONSTRUCTOR_RESULT) {
-                None
-            } else {
-                self.hook(class, Hook::Construct)
+            let (mut object, init) = match self.kept_construction(class) {
+                Some((proto, init)) => (self.instance_with(class, &proto)?, init),
+                None => self.construction(class, &args, named, roles)?,
             };
-            let (object, made_here) = match allocator.filter(|a| !(roles && self.t_is_allocate(a))) {
-                Some(allocator) => {
-                    let mut all = vec![class.clone()];
-                    all.extend(args.iter().cloned());
-                    let made = match named {
-                        Some(named) if roles => self.call_keywords(&allocator, all, named)?,
-                        _ => self.call_value(&allocator, all)?,
-                    };
-                    (made, false)
-                }
-                None => (self.instantiate(class)?, true),
-            };
-            let mut object = object;
-            if object.table_kind().is_some() && (made_here || self.instance_of(&object, class)?) {
-                let init = if roles && object.table_kind() == Some(abi::CLASS) {
-                    self.t_role(&self.t_holder(&object, abi::CLASS), Hook::Initialize)
-                } else {
-                    self.hook(&object, Hook::Initialize)
-                }.filter(|i| !(roles && self.t_is_ignore(i)));
+            if object.table_kind().is_some() {
                 if let Some(init) = init {
                     let mut all = vec![object.clone()];
                     all.extend(args);
-                    let result = match named {
-                        Some(named) => self.call_keywords(&init, all, named)?,
-                        None => self.call_value(&init, all)?,
-                    };
+                    let result = self.constructing(class, &init, || match named {
+                        Some(named) => self.call_keywords(&init, all, named),
+                        None => self.call_value(&init, all),
+                    })?;
                     if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { object = result; }
                 }
             }
@@ -823,7 +1367,7 @@ impl Context {
             } else {
                 let mut all = vec![class.clone()];
                 all.extend(args);
-                self.call_value(&hook, all)?
+                self.constructing(class, &hook, || self.call_value(&hook, all))?
             };
             self.set_pack(vec![object]);
             return Ok(());
@@ -834,10 +1378,10 @@ impl Context {
             if all.try_reserve(args.len() + 1).is_err() { return self.exhausted(); }
             if method { all.push(object.clone()); }
             all.extend(args);
-            let result = match named {
-                Some(named) => self.call_keywords(class, all, named)?,
-                None => self.call_value(class, all)?,
-            };
+            let result = self.constructing(class, class, || match named {
+                Some(named) => self.call_keywords(class, all, named),
+                None => self.call_value(class, all),
+            })?;
             if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { result } else { object }
         } else if class.tag() == abi::NATIVE {
             self.call_value(class, args)?
@@ -846,6 +1390,23 @@ impl Context {
         };
         self.set_pack(vec![object]);
         Ok(())
+    }
+
+    /// Run `call` as the construction of `class`: the first activation of `function` that it makes keeps
+    /// the class for `NewTarget`.
+    pub(super) fn constructing<T>(&self, class: &Value, function: &Value, call: impl FnOnce() -> Res<T>) -> Res<T> {
+        let state = self.state();
+        let armed = function.with_function(|_| ()).is_some();
+        if armed {
+            *state.target.borrow_mut() = class.clone();
+            state.constructing.set(true);
+        }
+        let result = call();
+        if armed {
+            state.constructing.set(false);
+            drop(state.target.take());
+        }
+        result
     }
 
     fn replaces_instance(&self, result: &Value) -> bool {
@@ -921,7 +1482,7 @@ impl Context {
         let errors = &self.state().module.errors;
         let find = |code: u32| errors.iter().find(|(c, _)| *c == code).map(|&(_, name)| name);
         find(kind).or_else(|| {
-            matches!(kind, abi::MISSING_KEY | abi::MISSING_FIELD | abi::MISSING_NAME).then(|| find(MISSING)).flatten()
+            matches!(kind, abi::MISSING_KEY | abi::MISSING_FIELD | abi::MISSING_NAME | abi::UNSET_NAME).then(|| find(MISSING)).flatten()
         })
     }
 
@@ -991,7 +1552,7 @@ impl Context {
                 Ok(Some(n)) if n.is_text() => self.display(&n, false).ok(),
                 _ => {
                     let proto = super::library::prototype(&value);
-                    match proto.with_table(|t| t.name.clone()) {
+                    match proto.read_table(|t| t.name.clone()) {
                         Some(n) if n.is_text() => self.display(&n, false).ok(),
                         _ => class,
                     }
@@ -1011,11 +1572,11 @@ impl Context {
     }
 
     fn vararg_count(&self) -> usize {
-        self.state().activations.borrow().last().map_or(0, |a| a.varargs)
+        self.state().activations.borrow().last().map_or(0, |a| a.varargs as usize)
     }
 
     fn vararg(&self, index: usize) -> Value {
-        let slot = self.state().activations.borrow().last().map(|a| a.base - a.varargs + index);
+        let slot = self.state().activations.borrow().last().map(|a| (a.base - a.varargs) as usize + index);
         // SAFETY: the index is below the activation's vararg count.
         slot.map_or(Value::NIL, |s| unsafe { (*self.slot(s)).clone() })
     }
@@ -1033,7 +1594,7 @@ impl Context {
             let caller = activations.len().checked_sub(level).map(|i| &activations[i])?;
             let registers = usize::from(state.module.functions[caller.info as usize].registers);
             // SAFETY: the position register is inside the activation's range.
-            let word = unsafe { (*self.slot(caller.base + registers + abi::POSITION as usize)).word() };
+            let word = unsafe { (*self.slot(caller.base as usize + registers + abi::POSITION as usize)).word() };
             (word.aux, word.bits as u32)
         };
         if line == 0 { return None; }
@@ -1068,7 +1629,7 @@ impl Context {
             let top = state.activations.borrow().last().map(|a| a.info);
             if let Some(info) = top {
                 self.record_frame(info);
-                state.here.set(state.activations.borrow().len());
+                state.activations.set_marked(state.activations.borrow().len());
             }
         }
         let frames = mem::take(&mut *state.frames.borrow_mut());
@@ -1138,48 +1699,18 @@ service! {
             _ => ctx.raise(abi::MALFORMED),
         }
     }
-    fn lumen_d1_call(ctx, r, a, b, c, imm) {
-        let want = c & (abi::RECEIVER - 1);
-        let has_receiver = c & abi::RECEIVER != 0;
-        let failed = |status| {
-            let receiver = if has_receiver { r.get(a - 1) } else { r.get(a + 1) };
-            ctx.name_callee(c >> abi::SITE_SHIFT, Some(receiver));
-            Err(status)
-        };
-        let native = r.word(a);
-        // Where the receiver of a library method is.
-        let at = if b != 0 && imm != 0 { imm - 1 } else { a.wrapping_sub(1) };
-        let passes = (has_receiver || b != 0 && imm != 0) && native.tag == abi::NATIVE && native.bits & abi::NATIVE_METHOD != 0;
-        if native.tag == abi::NATIVE && b != 0 && matches!(want, 1 | 2) {
-            let first = if passes { [at, a + 1, a + 2] } else { [a + 1, a + 2, a + 3] };
-            let count = b as usize - usize::from(!passes);
-            if let Some(id) = first.get(..count).and_then(|_| Intrinsic::from_id(native.bits as u32)) {
-                if let Some(done) = ctx.quick_intrinsic(id, &r, &first[..count]) {
-                    let value = match done { Ok(v) => v, Err(status) => return failed(status) };
-                    if at != a.wrapping_sub(1) { r.set(at, Value::NIL); }
-                    r.set(a, if want == 2 { value } else { Value::NIL });
-                    return Ok(());
-                }
-            }
+    fn lumen_d1_call(ctx, r, a, b, c, imm) { ctx.call_any(&r, a, b, c, imm) }
+    fn lumen_d1_call_site(ctx, r, a, b, c, imm) {
+        match ctx.call_cached(&r, a, b - 1, c, imm as usize - 1) {
+            Some(done) => done.or_else(|status| ctx.call_failed(&r, a, c, status)),
+            None => ctx.call_any(&r, a, b, c, 0),
         }
-        if b != 0 {
-            if let Some(done) = ctx.call_direct(&r, a, b - 1, has_receiver, want) { return done.or_else(failed); }
-        }
-        let f = r.get(a);
-        let mut args = if b == 0 { r.list(ctx, a + 1, imm.saturating_sub(a + 1))? } else { r.list(ctx, a + 1, b - 1)? };
-        if b == 0 {
-            let open = ctx.take_pack();
-            if args.try_reserve(open.len()).is_err() { return ctx.exhausted(); }
-            args.extend(open);
-        }
-        if passes || has_receiver && ctx.wants_receiver(&f) {
-            if args.try_reserve(1).is_err() { return ctx.exhausted(); }
-            args.insert(0, if !passes { r.get(a - 1) } else if has_receiver { r.get(at) } else { r.take(at) });
-        }
-        ctx.mark_site(a, want);
-        if let Err(status) = ctx.invoke(&f, args) { return failed(status); }
-        ctx.deliver_pack(&r, a, want);
-        Ok(())
+    }
+    fn lumen_d1_call_native(ctx, r, a, b, c, imm) {
+        ctx.call_any(&r, a, b, c, 0)
+    }
+    fn lumen_d1_leave(ctx, r, a, b, c, imm) {
+        ctx.leave_direct(&r, a, c & (abi::RECEIVER - 1), imm).or_else(|status| ctx.call_failed(&r, a, c, status))
     }
     fn lumen_d1_call_list(ctx, r, a, b, c, imm) {
         let f = r.get(b);
@@ -1189,10 +1720,20 @@ service! {
         ctx.deliver_pack(&r, a, 2);
         Ok(())
     }
+    fn lumen_d1_construct_enter(ctx, r, a, b, c, imm) {
+        ctx.construct_enter(&r, a, b.saturating_sub(1), c)
+    }
+    fn lumen_d1_construct_leave(ctx, r, a, b, c, imm) {
+        ctx.construct_leave(&r, a, imm)
+    }
     fn lumen_d1_construct(ctx, r, a, b, c, imm) {
         let class = r.get(a);
-        let args = r.list(ctx, a + 1, b.saturating_sub(1))?;
         ctx.mark_site(a, 2);
+        if let Some(made) = ctx.construct_known(&r, a, b.saturating_sub(1), &class) {
+            r.set(a, made?);
+            return Ok(());
+        }
+        let args = r.list(ctx, a + 1, b.saturating_sub(1))?;
         ctx.construct_pack(&class, args, None)?;
         ctx.deliver_pack(&r, a, 2);
         Ok(())
@@ -1204,6 +1745,15 @@ service! {
     }
     fn lumen_d1_return(ctx, r, a, b, c, imm) {
         let count = if b == 0 { imm.saturating_sub(a) } else { b - 1 };
+        // The open values are in the pack already. One value alone returns as a fixed one does.
+        if b == 0 && count == 0 {
+            let mut open = ctx.take_pack();
+            if open.len() != 1 { ctx.set_pack(open); return Ok(()); }
+            let value = open.pop().unwrap_or(Value::NIL);
+            ctx.set_pack(open);
+            r.set(0, value);
+            return Err(crate::aot_abi::RETURNED);
+        }
         if b == 0 {
             let head = r.list(ctx, a, count)?;
             let mut open = ctx.take_pack();
@@ -1212,9 +1762,10 @@ service! {
             ctx.set_pack(open);
             Ok(())
         } else {
+            // Nothing of the function runs after its return, so its registers give their values up.
             ctx.fill_pack(|pack| {
                 if pack.try_reserve(count as usize).is_err() { return ctx.exhausted(); }
-                pack.extend((0..count).map(|i| r.get(a + i)));
+                pack.extend((0..count).map(|i| r.take(a + i)));
                 Ok(())
             })
         }
@@ -1240,6 +1791,11 @@ service! {
         r.set(a, Value::int(given as i64));
         Ok(())
     }
+    fn lumen_d1_new_target(ctx, r, a, b, c, imm) {
+        let target = ctx.state().activations.borrow().last().map_or(Value::NIL, |a| a.target.clone());
+        r.set(a, target);
+        Ok(())
+    }
     fn lumen_d1_rest_list(ctx, r, a, b, c, imm) {
         let total = ctx.vararg_count();
         let mut items = Vec::new();
@@ -1263,5 +1819,9 @@ service! {
     }
     fn lumen_d1_fail(ctx, r, a, b, c, imm) {
         ctx.raise(imm)
+    }
+    fn lumen_d1_unset(ctx, r, a, b, c, imm) {
+        let name = ctx.display_plain(ctx.constant(imm), false)?;
+        ctx.raise_with(abi::UNSET_NAME, abi::MSG_UNSET, vec![name])
     }
 }

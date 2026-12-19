@@ -89,6 +89,11 @@ fn range(ctx: &Context, args: &[Value]) -> Res<Value> {
 /// The entry after `key` in iteration order, or the first without a key.
 /// Leaves key and value in the pack.
 fn next_entry(ctx: &Context, table: &Value, key: Option<&Value>) -> Res<Value> {
+    match ctx.t_next_pair(table, key.unwrap_or(&Value::NIL))? {
+        Some(Some((k, v))) => return give_all(ctx, [k, v]),
+        Some(None) => return give_all(ctx, [Value::NIL]),
+        None => {}
+    }
     let it = ctx.iterate(table, 2)?;
     let mut seen = key.is_none();
     while let Some(item) = ctx.advance(&it)? {
@@ -111,13 +116,36 @@ fn is_iterator(v: &Value) -> bool {
 
 /// The positional index after `i` and its element, or nothing.
 fn index_step(ctx: &Context, table: &Value, i: i64) -> Res<Value> {
-    let next = i.saturating_add(1);
-    let item = match with_items(table, |items| position(ctx, next, items.len()).map(|p| items[p].clone())) {
-        Some(found) => found,
-        None => ctx.raw_get(table, &Value::int(next))?,
-    };
-    match item.filter(|v| !v.is_empty()) {
-        Some(v) => give_all(ctx, [int_out(ctx, next), v]),
+    match index_after(ctx, table, i)? {
+        Some((next, v)) => give_all(ctx, [next, v]),
         None => give_all(ctx, [Value::NIL]),
+    }
+}
+
+fn index_after(ctx: &Context, table: &Value, i: i64) -> Res<Option<(Value, Value)>> {
+    let next = i.saturating_add(1);
+    // The sequence part of any table holds the integer keys it covers; the rest are looked up.
+    let found = table.read_table(|t| (matches!(t.kind, abi::LIST | abi::TUPLE), position(ctx, next, t.items.len()).map(|p| t.items[p].clone())));
+    let item = match found {
+        Some((true, item)) => item,
+        Some((false, Some(item))) => Some(item),
+        _ => ctx.raw_get(table, &Value::int(next))?,
+    };
+    Ok(item.filter(|v| !v.is_empty()).map(|v| (int_out(ctx, next), v)))
+}
+
+impl Context {
+    /// A step of a loop over the step functions `pairs` and `ipairs` give, taken without calling
+    /// them: the next key and value, or `Some(None)` at the end. `None` for any other generator.
+    pub(in crate::managed::dynamic) fn native_step(&self, generator: &Value, state: &Value, control: &Value) -> Res<Option<Option<(Value, Value)>>> {
+        if generator.tag() != abi::NATIVE { return Ok(None); }
+        match Intrinsic::from_id(generator.word().bits as u32) {
+            Some(Intrinsic::Next) if !is_iterator(state) => self.t_next_pair(state, control),
+            Some(Intrinsic::IndexStep) => match control.as_index() {
+                Some(i) => index_after(self, state, i).map(Some),
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
     }
 }

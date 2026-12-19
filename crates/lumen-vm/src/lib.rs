@@ -27,12 +27,12 @@ pub mod managed;
 pub mod init;
 #[cfg(feature = "aot-traps")]
 pub mod traps;
-#[cfg(any(feature = "aot-math", feature = "aot-builtins"))]
+#[cfg(feature = "aot-math")]
 pub mod math;
 
 #[cfg(any(feature = "hosted", feature = "portable-bytecode"))]
 pub mod bytecode;
-#[cfg(feature = "aot-dynamic-lowering")]
+#[cfg(feature = "ir")]
 pub mod ir;
 #[cfg(feature = "heap")]
 pub mod collect;

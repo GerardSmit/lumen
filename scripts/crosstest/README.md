@@ -13,7 +13,7 @@ export CROSSTEST_LUMEN=path/to/lumen-cli        # else target/{fast,release,debu
 export CROSSTEST_LUAU=path/to/luau              # default: luau on PATH
 export CROSSTEST_GODOT=path/to/godot-console    # default: godot on PATH (Godot 4.x)
 export CROSSTEST_WORK=/tmp/crosstest            # scratch dir, default <tmp>/lumen-crosstest
-# also CROSSTEST_NODE, CROSSTEST_PYTHON, CROSSTEST_DOTNET (default node, python3/python, dotnet)
+# also CROSSTEST_NODE, CROSSTEST_PYTHON (default node, python3/python)
 
 python3 -B scripts/crosstest/crosstest.py fuzz --lang all --seed 1 --count 2000 --jobs 12
 python3 -B scripts/crosstest/crosstest.py stress --lang all
@@ -23,7 +23,7 @@ python3 -B scripts/crosstest/crosstest.py minimize some/program.luau  # minimize
 python3 -B scripts/crosstest/crosstest.py gen --lang py --seed 7      # print a generated program
 ```
 
-`--lang` takes `js`, `py`, `luau`, `gd`, `cs`, `all` or a comma list. Other options: `--jobs`
+`--lang` takes `js`, `py`, `luau`, `gd`, `all` or a comma list. Other options: `--jobs`
 (default: half the CPUs), `--timeout` (seconds per run, default 30), `--configs default,eager`,
 `--no-minimize`, `--no-archive` (keep minimized findings in the work dir), `--per-bucket` and
 `--max-tests` (minimizer effort), `--no-report`.
@@ -49,13 +49,11 @@ derived from the signature, and replaces it in place when a smaller example turn
 and depth), each diverging config with its exact environment, the reference runtime and command,
 and the Lumen binary, version and git commit; the source file carries the same in its header.
 
-When a bug is fixed its case stays in the corpus as a regression test (like dotnet/runtime's
-`Runtime_<issue>.cs` tests): `replay` then reports it as passing, and fails again if it regresses.
+When a bug is fixed its case stays in the corpus as a regression test: `replay` then reports it as passing, and fails again if it regresses.
 
 ## References
 
-C# programs are compiled with the .NET SDK in batches (one assembly per batch, the case picked by
-`CROSSTEST_CASE`), using `crates/lumen-cil/tests/corpus/Prog.csproj`. Godot runs a program through
+Godot runs a program through
 `godot_main.gd`, which loads it and calls `main()`, the entry point lumen-cli calls.
 
 ## Configurations
@@ -72,7 +70,7 @@ behind the references.
 
 ## The generator
 
-`gen.py` builds one typed AST that `render.py` prints as JavaScript, Python, Luau, GDScript or C#.
+`gen.py` builds one typed AST that `render.py` prints as JavaScript, Python, Luau or GDScript.
 It stays in the subset where the languages agree: integers whose bound is tracked through every
 expression and reduced with a positive modulo before it could leave 2^48 (so doubles, int64 and
 bigints agree), floor and truncating division/modulo through helpers, ASCII strings, 0-based lists
@@ -87,8 +85,8 @@ If the reference rejects generated programs, fix the generator rather than the c
 
 ## Adding a stress template
 
-Add `templates/<name>.<ext>` (`.js .py .luau .gd .cs`). The first line is a comment of the form
+Add `templates/<name>.<ext>` (`.js .py .luau .gd`). The first line is a comment of the form
 `crosstest-stress: depths=1,8,96,120,500 iters=20`; `__N__` and `__ITERS__` in the body are replaced
 by each depth and the iteration count. GDScript templates are a `RefCounted` script with
-`func main()`; C# templates keep `namespace Prog;` and a `static class P` with `Main()`. Keep the
+`func main()`. Keep the
 output deterministic across implementations (no hash order, float formatting, GC timing).

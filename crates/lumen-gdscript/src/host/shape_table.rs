@@ -23,10 +23,12 @@ pub struct Shape {
     pub template: &'static str,
     /// The field path each placeholder takes.
     pub args: &'static [&'static [&'static str]],
+    /// The components the constructor also takes instead of the fields.
+    pub parts: &'static [&'static [&'static str]],
 }
 
 macro_rules! shape {
-    ($m:ident, $name:literal, [$($f:literal : $kind:expr, $def:expr);+ $(;)?], $tpl:literal, [$([$($p:literal),+]),+ $(,)?]) => {
+    ($m:ident, $name:literal, [$($f:literal : $kind:expr, $def:expr);+ $(;)?], $tpl:literal, [$([$($p:literal),+]),+ $(,)?] $(, [$([$($q:literal),+]),+])?) => {
         pub mod $m {
             use super::*;
             pub const NAMES: &[&str] = &[$($f),+];
@@ -36,6 +38,7 @@ macro_rules! shape {
                 fields: &[$(Field { name: $f, kind: $kind, default: $def }),+],
                 template: $tpl,
                 args: &[$(&[$($p),+]),+],
+                parts: &[$($(&[$($q),+]),+)?],
             };
         }
     };
@@ -44,11 +47,11 @@ macro_rules! shape {
 shape!(color, "Color", ["r": Kind::Num, &[0.0]; "g": Kind::Num, &[0.0]; "b": Kind::Num, &[0.0]; "a": Kind::Num, &[1.0]],
     "({}, {}, {}, {})", [["r"], ["g"], ["b"], ["a"]]);
 shape!(rect2, "Rect2", ["position": Kind::Of("Vector2"), &[]; "size": Kind::Of("Vector2"), &[]],
-    "[P: {}, S: {}]", [["position"], ["size"]]);
+    "[P: {}, S: {}]", [["position"], ["size"]], [["position", "x"], ["position", "y"], ["size", "x"], ["size", "y"]]);
 shape!(rect2i, "Rect2i", ["position": Kind::Of("Vector2i"), &[]; "size": Kind::Of("Vector2i"), &[]],
-    "[P: {}, S: {}]", [["position"], ["size"]]);
+    "[P: {}, S: {}]", [["position"], ["size"]], [["position", "x"], ["position", "y"], ["size", "x"], ["size", "y"]]);
 shape!(plane, "Plane", ["normal": Kind::Of("Vector3"), &[]; "d": Kind::Num, &[0.0]],
-    "[N: {}, D: {:g}]", [["normal"], ["d"]]);
+    "[N: {}, D: {:g}]", [["normal"], ["d"]], [["normal", "x"], ["normal", "y"], ["normal", "z"], ["d"]]);
 shape!(quaternion, "Quaternion", ["x": Kind::Num, &[0.0]; "y": Kind::Num, &[0.0]; "z": Kind::Num, &[0.0]; "w": Kind::Num, &[1.0]],
     "({:g}, {:g}, {:g}, {:g})", [["x"], ["y"], ["z"], ["w"]]);
 shape!(aabb, "AABB", ["position": Kind::Of("Vector3"), &[]; "size": Kind::Of("Vector3"), &[]],
@@ -58,22 +61,9 @@ shape!(basis, "Basis", ["x": Kind::Of("Vector3"), &[1.0, 0.0, 0.0]; "y": Kind::O
 shape!(transform2d, "Transform2D", ["x": Kind::Of("Vector2"), &[1.0, 0.0]; "y": Kind::Of("Vector2"), &[0.0, 1.0]; "origin": Kind::Of("Vector2"), &[]],
     "[X: {}, Y: {}, O: {}]", [["x"], ["y"], ["origin"]]);
 shape!(transform3d, "Transform3D", ["basis": Kind::Of("Basis"), &[]; "origin": Kind::Of("Vector3"), &[]],
-    "[X: {}, Y: {}, Z: {}, O: {}]", [["basis", "x"], ["basis", "y"], ["basis", "z"], ["origin"]]);
+    "[X: {}, Y: {}, Z: {}, O: {}]", [["basis", "x"], ["basis", "y"], ["basis", "z"], ["origin"]], [["basis", "x"], ["basis", "y"], ["basis", "z"], ["origin"]]);
 shape!(projection, "Projection", ["x": Kind::Of("Vector4"), &[1.0, 0.0, 0.0, 0.0]; "y": Kind::Of("Vector4"), &[0.0, 1.0, 0.0, 0.0]; "z": Kind::Of("Vector4"), &[0.0, 0.0, 1.0, 0.0]; "w": Kind::Of("Vector4"), &[0.0, 0.0, 0.0, 1.0]],
     "[X: {}, Y: {}, Z: {}, W: {}]", [["x"], ["y"], ["z"], ["w"]]);
-
-pub const SHAPES: &[&Shape] = &[
-    &color::SHAPE,
-    &rect2::SHAPE,
-    &rect2i::SHAPE,
-    &plane::SHAPE,
-    &quaternion::SHAPE,
-    &aabb::SHAPE,
-    &basis::SHAPE,
-    &transform2d::SHAPE,
-    &transform3d::SHAPE,
-    &projection::SHAPE,
-];
 
 /// Color names by their normalized spelling (lowercase, no space, `_` or `-`), with the
 /// spellings that share a value.

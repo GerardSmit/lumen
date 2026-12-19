@@ -15,9 +15,8 @@ lumen-host = { path = "../lumen-host", default-features = false }
 lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler"] }
 
 [features]
-default = ["full-host", "napi", "precompile", "jit", "llvm", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+default = ["full-host", "napi", "precompile", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 jit = ["lumen-runtime/jit"]
-llvm = ["jit", "lumen-runtime/llvm"]
 intl = ["lumen-runtime/intl"]
 typed = ["lumen-runtime/typed"]
 parallel = ["lumen-runtime/parallel"]

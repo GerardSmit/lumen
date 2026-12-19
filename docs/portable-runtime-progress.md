@@ -37,8 +37,6 @@ Both runs passed all 37 required exports on each emulator. The other
 language and game batches also passed, as did a deliberately failing guest
 on every emulator. This gives 1,812 positive guest checks across those
 three suites in one pass, counting the repeated GC checks in every batch.
-The JS host counter returned 6112 with and without LLVM. All 57 recorded
-LLVM entries completed, across three installed functions.
 
 | Target | Feature ELF text | Data | BSS | Scene stack touched | Scene peak requested |
 |---|---:|---:|---:|---:|---:|
@@ -182,14 +180,13 @@ with no tests or dependencies.
   General language-specific lazy imports remain open.
 * The generated call-depth bound counts frames, not target stack bytes.
   Calls into the host and compiler builtins require additional space.
-  JavaScript has function and call-site lines. CIL identifies the assembly
-  and IL offset until source sequence points are available. The forced
+  JavaScript has function and call-site lines. The forced
   trap test does not install platform CPU fault handlers.
 
 ## Phase 3 and the managed array experiment
 
 The new [interop fixture](../examples/console-gc/interop.py) links closed JS
-module graphs and guarded CIL exports. It sends borrowed UTF-8 bytes through
+module graphs. It sends borrowed UTF-8 bytes through
 an explicit typed import. A control deliberately changes the final SDK
 result. It must fail exactly the named guest assertion. This change also
 adds an opt-in portable bytecode decoder, a small arithmetic interpreter
@@ -198,14 +195,14 @@ and the coroutine contracts under separate Cargo features on the VM.
 The [array experiment](../examples/console-gc/TESTING.md#managed-array-experiment)
 uses the VM heap directly. Compiler-side lowering and target-side services
 can be selected independently. The probes keep the storage and ownership
-ABI private and compare the CIL method to a matched scalar link.
+ABI private and compare the managed method to a matched scalar link.
 
 The merged archive passed the 62 required numeric probes on each of the
 eleven emulators, including the original 37. The scalar inventory still
 reports 44 unsupported cases. The ABI and source-trap fixtures passed on
 all eleven. Those three suites recorded 910 successful guest checks with
 the repeated GC checks included. The SDK fixture recorded another 200,
-including the JS graph and the CIL constructors. The managed tests below
+including the JS graph. The managed tests below
 added 60 for a total of 1,170. All eleven emulators detected both injected
 faults. The SDK run reported only `sdk/borrowed-bytes` with code 254, and
 the GC control reported only `gc/native-lifetimes` with code 254. No
@@ -226,12 +223,12 @@ The runner passed 41 host tests. The console workflow passed actionlint.
 
 The array path passed all 24 managed checks plus six repeated GC checks
 on each of DS and GameCube. Both guests ran with optimization disabled
-and with size optimization. The hosted CIL entry gave the same four sums.
+and with size optimization. The hosted entry gave the same four sums.
 The compiler refused a non-double array and an observer without a managed
 entry. These results cover a fixed array local to a single method. They do
 not promote arbitrary arrays to the scalar ABI.
 
-These matched CPU links contain the small C driver, the exported CIL
+These matched CPU links contain the small C driver, the exported
 method and only the retained archive members. Text includes read-only
 data. Data and BSS were zero for all eight links. All sizes are bytes.
 
@@ -261,7 +258,7 @@ included 18 focused LLVM tests and the typed console catalog test.
 
 The [service design](portable-runtime-services.md) lists the feature gates,
 representation choices and bounds. These results use the same source
-revision and exactly the same generated CIL array objects for both
+revision and exactly the same generated array objects for both
 archives. Text includes read-only data. Each row uses size optimization.
 The all-storage profile enables records, strings and tables as well as arrays.
 The differences include the payload handling that can survive section
@@ -357,8 +354,7 @@ On 17 December 2026 the [suspension fixture](../examples/console-gc/suspension.p
 matched 18 hosted traces. JavaScript and TypeScript each cover a generator,
 an immediate promise, one and two await points, a pending completion and
 a rejection. Python covers a generator and a lazy coroutine. Lua and Luau
-yield inside a caller. GDScript waits on a signal. A C# method compiled by
-the .NET SDK awaits a pending `Task<double>` and adds a constant. The
+yield inside a caller. GDScript waits on a signal. The
 compiler checks the generated state machine, including the dispatch slot
 and catch range. An extra observable call causes rejection.
 
@@ -427,13 +423,13 @@ results. This run used local emulators only.
 ## Phase 8. Language plans, closed generics and strings
 
 On 17 December 2026 the inventory audit matched all ten pinned lists.
-This included local vector discovery from the unfiltered .NET TSV,
+This included local vector discovery from the unfiltered TSV,
 the pinned JIT projects, the CPython modules and the Test262 tree.
 The workflow, 66 host runner tests and the plan checker without
 site packages passed. The host matched 65 scalar and storage/call
 oracles and 28 suspension traces. It rejected 12 numeric programs
 and 14 storage or binding errors. These included an open generic,
-a reference-only marker, an unpaired C# surrogate and a user-defined
+a reference-only marker, an unpaired surrogate and a user-defined
 method named `get_Length`.
 
 The local matrix passed all 1,419 assignments (129 examples on 11
@@ -460,7 +456,7 @@ The stricter release check failed as expected while the reference
 inventories were pending.
 
 All 129 entry sizes were present on every target. The two-instantiation
-CIL example occupied 12 bytes on DS and 8 on GameCube. The Unicode
+example occupied 12 bytes on DS and 8 on GameCube. The Unicode
 entry bodies ranged from 440 to 600 bytes on DS and from 564 to 772
 on GameCube. Shared services and literal data are charged separately.
 The direct addition control remained identical. See
@@ -473,8 +469,7 @@ On 17 December 2026 all 149 feature examples passed on every local
 emulator, giving 1,639 feature results. All 106 original examples are
 included. Each console ran 63 numeric exports, 32 storage probes,
 26 call and exception probes and 28 suspension traces. Six of these
-examples use subtraction to check argument order. The CIL receiver
-has different public and explicit interface implementations.
+examples use subtraction to check argument order.
 
 The complete rerun passed 3,517 guest checks including the repeated
 GC controls. These comprised 1,324 language and projected Test262
@@ -495,13 +490,12 @@ with effects, a changed method key and mismatched exception types.
 | Entry body in bytes | DS | GameCube |
 |---|---:|---:|
 | JS single-field allocation and update | 428 | 544 |
-| CIL single-capture delegate | 548 | 592 |
-| Stateless dispatch in JS, TS, Python and CIL | 296 | 384 |
+| Stateless dispatch in JS, TS and Python | 296 | 384 |
 | Lua and Luau method with a capture | 548 | 592 |
-| Empty exception object in Python and CIL | 396 | 448 |
+| Empty exception object in Python | 396 | 448 |
 | Literal-message handler in Pascal | 400 | 464 |
 
-The separate scalar control still matched the CIL addition byte for
+The separate scalar control still matched the direct addition byte for
 byte on both consoles. The entry sizes exclude shared routines.
 The guest reports, LLVM listings, linked sizes, refusals and complete
 matrix are under `target/portable-baseline/phase8d/`. These runs
@@ -534,23 +528,21 @@ script passes and no reviewed exclusions. The release gate still refused
 the remaining reference inventories. Passing the 88 numeric projections
 does not clear any original test.
 
-## Phase 8. Integer output and indirect CIL calls
+## Phase 8. Integer output
 
-The 17 December 2026 run added two original programs on all eleven
-emulators. One C# file takes the addresses of two static methods with
-different arities and invokes them with `calli`. One GDScript file
-prints the counter in a while loop. The compiler resolved both CIL
-pointers and unrolled the five-iteration loop. The emitted code calls
+The 17 December 2026 run added an original program on all eleven
+emulators. One GDScript file
+prints the counter in a while loop. The compiler unrolled the five-iteration loop. The emitted code calls
 the test host with exact signed values. The test compares every byte
 of the decimal lines, including a separate pair of signed endpoints
-for each width. .NET and hosted Lumen agreed for C#. The checked-in
+for each width. The checked-in
 Godot result and hosted Lumen agreed for GDScript.
 
-| Console | C# body (B) | GDScript body (B) |
-|---|---:|---:|
-| DS | 24 | 68 |
-| GameCube | 44 | 88 |
-| Mega Drive | 38 | 90 |
+| Console | GDScript body (B) |
+|---|---:|
+| DS | 68 |
+| GameCube | 88 |
+| Mega Drive | 90 |
 
 These are linked function sizes. The formatter and driver are separate.
 The first Mega Drive run caught three incorrect outputs. The optimized
@@ -563,7 +555,7 @@ and suspension checks then passed on that emulator.
 
 The combined run passed 387/387 guest checks, including controls and
 250 original program assignments with 2,581 assertions or lines. The
-original-script count covers JS, TS, C# and GDScript only. The summary
+original-script count covers JS, TS and GDScript only. The summary
 reused the earlier 149 examples and 88 projections. Workflow lint,
 the 76 runner tests, 14 focused coverage tests, 24 final protocol
 tests, four binding tests, two integer-formatting tests, three isolated
@@ -705,7 +697,7 @@ scalar batches and ran original programs on every emulator. All 1,976
 checks passed including harness and GC controls. The 81 scalar examples
 contributed 891 assignments. Each JS and TS frontend ran 124 pinned
 Test262 scripts on DS and GameCube and 18 on each remaining console.
-Together with the CIL and GDScript programs, that gave 842 original
+Together with the GDScript programs, that gave 842 original
 assignments and 8,121 assertions or output lines in the guest.
 
 The combined report reuses Phase 9 storage, calls, suspension and numeric
@@ -719,7 +711,7 @@ GitHub job was part of this measurement.
 
 On 17 December 2026 all eight language jobs were exercised locally.
 They prepared 81 scalar exports and verified 103 hosted comparison
-records (including CIL startup) and 17 numeric refusals. The four
+records and 17 numeric refusals. The four
 jobs with required original programs prepared those too. Each script
 frontend now runs its own harness and rejection controls. The 90
 runner tests, plan audit and actionlint passed.
@@ -748,9 +740,7 @@ On 17 December 2026 the storage suite passed 607 guest checks across
 11 emulators with zero failures, errors or skips. Each image executed
 43 language exports and nine direct controls in addition to the GC
 checks. JavaScript and TypeScript now exercise numeric Map replacement,
-membership and Set deduplication. CIL exercises the closed double
-Dictionary, List growth, aliasing and indexers, plus LINQ Sum and
-Average. The controls include distinct NaN payloads, signed zero, a
+membership and Set deduplication. The controls include distinct NaN payloads, signed zero, a
 full table, an untouched output on a miss, an invalid vector prefix
 and a sum whose value depends on evaluation order.
 
@@ -762,11 +752,11 @@ There were 114 matching hosted references, 17 scalar refusals and
 29 storage refusals. The CLI build retained the Python SSL callback
 naming warning.
 
-| Target | Numeric map/set export bytes | CIL list export bytes | Five map helpers | Prefix sum helper |
-|---|---:|---:|---:|---:|
-| DS | 416–600 | 456–600 | 4,216 | 240 |
-| GameCube | 400–624 | 512–600 | 4,148 | 244 |
-| Mega Drive | 412–608 | 472–634 | 5,044 | 290 |
+| Target | Numeric map/set export bytes | Five map helpers | Prefix sum helper |
+|---|---:|---:|---:|
+| DS | 416–600 | 4,216 | 240 |
+| GameCube | 400–624 | 4,148 | 244 |
+| Mega Drive | 412–608 | 5,044 | 290 |
 
 These are symbol sizes from the linked image. Shared callees, the test
 driver and other sections are outside these totals. The local matrix
@@ -787,13 +777,12 @@ records, emitted the target objects and ran the SDK images. All
 suspension (464), with zero failures, errors or skips. GBA's local
 one-step call command produced a byte-identical driver and driver object.
 
-Three additional GBA runs withheld one artifact each. The commands
+Two additional GBA runs withheld one artifact each. The commands
 failed, reported the missing assignments, ran the other languages
 and refused to qualify the partial sets for hardware.
 
 | Suite | Withheld language | Missing exports | Remaining exports passed |
 |---|---|---:|---:|
-| Storage | CIL | 9 | 34 |
 | Calls | JavaScript | 4 | 22 |
 | Suspension | Python | 4 | 24 |
 

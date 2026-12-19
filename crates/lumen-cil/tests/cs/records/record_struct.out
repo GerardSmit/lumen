@@ -1,6 +1,0 @@
-P { X = 1, Y = 2 } True True P { X = 5, Y = 2 }
-M { X = 2 }
-R { V = 3 } 3
-3
-found
-True

@@ -31,11 +31,10 @@ lumen-aot = { path = "../lumen-aot", default-features = false, features = ["bund
 lumen-os = { path = "../lumen-os", default-features = false, features = ["child"] }
 
 [features]
-default = ["compiler", "jit", "llvm", "intl", "typed", "full-host", "napi", "precompile", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+default = ["compiler", "jit", "intl", "typed", "full-host", "napi", "precompile", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 # Engine capabilities never select an optional provider.
 compiler = ["lumen-js/compiler", "lumen-host/compiler", "lumen-node?/compiler", "lumen-web?/compiler", "lumen-webstreams?/compiler", "lumen-html-js?/compiler"]
 jit = ["compiler", "lumen-js/jit", "lumen-host/jit", "lumen-node?/jit", "lumen-web?/jit", "lumen-webstreams?/jit"]
-llvm = ["jit", "lumen-js/llvm"]
 intl = ["lumen-js/intl", "lumen-host/intl", "lumen-node?/intl", "lumen-web?/intl"]
 typed = ["compiler", "lumen-js/typed", "lumen-host/typed", "lumen-node?/typed", "lumen-web?/typed", "lumen-webstreams?/typed"]
 parallel = ["compiler", "lumen-js/parallel", "lumen-host/parallel", "lumen-node?/parallel", "lumen-web?/parallel"]

@@ -88,6 +88,8 @@ pub struct Program {
     pub main: Value,
     pub first_global: u32,
     pub globals: u32,
+    /// Variables that others refer to are lists of a key and a container (see `ops::pair_ref`).
+    pub pairs: bool,
 }
 
 /// What a call of a script procedure gave back.
@@ -179,7 +181,7 @@ impl Runtime {
     }
 
     pub fn load(&mut self, name: &str, src: &str) -> Result<Program, CompileError> {
-        crate::compile::compile(self, name, src)
+        crate::ir::bytecode(self, name, src)
     }
 
     pub fn run_main(&mut self, p: &Program) -> R<()> {
@@ -209,7 +211,7 @@ impl Runtime {
             .enumerate()
             .map(|(i, (param, a))| {
                 if param.by_ref() {
-                    let c = ops::new_cell(a.clone());
+                    let c = if p.pairs { ops::new_pair_cell(a.clone()) } else { ops::new_cell(a.clone()) };
                     cells.push((i, c.clone()));
                     c
                 } else {
@@ -218,7 +220,7 @@ impl Runtime {
             })
             .collect();
         let ret = self.call_fn(&f, &full)?;
-        let vars = cells.into_iter().map(|(i, c)| (i, ops::cell_get(&c))).collect();
+        let vars = cells.into_iter().map(|(i, c)| (i, if p.pairs { ops::pair_cell_get(self, &c) } else { ops::cell_get(&c) })).collect();
         Ok(Outcome { ret, vars })
     }
 

@@ -41,7 +41,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(subject)
         }
         I::IsFrozen => Ok(Value::bool(is_frozen(&subject))),
-        I::ObjectKeys => sequence(ctx, drain(ctx, &ctx.iterate(&subject, 1)?)?),
+        I::ObjectKeys => sequence(ctx, drain(ctx, &ctx.iterate_own(&subject, 1)?)?),
         I::UniqueKey => {
             let n = ctx.state().unique.get() + 1;
             ctx.state().unique.set(n);
@@ -55,13 +55,15 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if let Some(rest) = s.strip_prefix("\0for:") { return ctx.new_text(rest); }
             match (s.strip_prefix("\0sym"), s.split_once('\u{1}')) {
                 (Some(_), Some((_, d))) => ctx.new_text(d),
+                _ if super::super::text::is_symbol(&subject) => ctx.new_text(s),
                 _ => Ok(Value::NIL),
             }
         }
         I::SymbolKeys => {
-            let all: Vec<Value> = subject.with_table(|t| t.first_entries().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+            let all: Vec<Value> = subject.with_table(|t| t.every_key().cloned().collect()).unwrap_or_default();
             sequence(ctx, all.into_iter().filter(super::super::text::is_symbol).collect())
         }
+        I::OwnKeys => sequence(ctx, ctx.every_key(&subject)?.into_iter().filter(|k| !super::super::text::is_symbol(k)).collect()),
         I::AllKeys => all_keys(ctx, &subject, &arg(args, 1)),
         I::ConstructList => {
             let items = snapshot(ctx, &arg(args, 1))?;
@@ -69,8 +71,8 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::Globals => Ok(ctx.state().globals.clone()),
         I::Unavailable => ctx.raise(UNSUPPORTED),
-        I::ObjectValues => sequence(ctx, drain(ctx, &ctx.iterate(&subject, 0)?)?),
-        I::ObjectEntries => sequence(ctx, drain(ctx, &ctx.iterate(&subject, 2)?)?),
+        I::ObjectValues => sequence(ctx, drain(ctx, &ctx.iterate_own(&subject, 0)?)?),
+        I::ObjectEntries => sequence(ctx, drain(ctx, &ctx.iterate_own(&subject, 2)?)?),
         I::ObjectAssign => {
             for source in args.iter().skip(1).filter(|s| !s.is_empty()) {
                 for (k, v) in pairs(ctx, source)? { ctx.set(&subject, k, v)?; }
@@ -131,6 +133,11 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             ctx.set_field(&subject, &arg(args, 1), arg(args, 2))?;
             Ok(Value::NIL)
         }
+        I::TrySetAttribute => {
+            if ctx.write_refused(&subject, &arg(args, 1))? { return Ok(Value::bool(false)); }
+            ctx.set_field(&subject, &arg(args, 1), arg(args, 2))?;
+            Ok(Value::bool(true))
+        }
         I::HasAttribute => {
             if ctx.rules().has(Rules::PROTOTYPE_FIELD) {
                 if let Some(h) = ctx.hook(&subject, abi::Hook::Contains) {
@@ -182,7 +189,7 @@ fn all_keys(ctx: &Context, subject: &Value, marker: &Value) -> Res<Value> {
     for depth in 0..4096 {
         let hidden = depth > 0 && !marker.is_nil() && ctx.raw_get(&current, marker)?.is_some();
         if !hidden {
-            for key in drain(ctx, &ctx.iterate(&current, 1)?)? {
+            for key in drain(ctx, &ctx.iterate_own(&current, 1)?)? {
                 if out.iter().any(|seen| ctx.identical(seen, &key)) { continue; }
                 reserve(ctx, &mut out, 1)?;
                 out.push(key);

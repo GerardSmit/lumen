@@ -1,26 +1,30 @@
-//! The compiler: GDScript syntax trees to `lumen_vm` prototypes and class objects. It is also
-//! the analyzer: it resolves names and types, reports Godot's analyzer errors and warnings, and
-//! uses static types to skip run-time checks and to hint the JIT.
+//! The compiler: GDScript syntax trees to `lumen_vm` prototypes and class objects. A script goes
+//! through three passes: its classes are declared and resolved (base classes, members, method
+//! signatures, constants), the analyzer (`check.rs`) reports Godot's errors and warnings for the
+//! code, and only a script without errors gets code, from Lumen IR (`bytecode.rs`). The analyzer
+//! and the IR frontend share name resolution and type inference; static types skip run-time
+//! checks and hint the JIT.
 //!
 //! Calling convention: register 0 of every function is `self` (the class for static
 //! functions), parameters follow, and functions with defaults or a rest parameter get one more
 //! hidden register holding the argument count (`Lang::bind_args` writes it). Upvalue 0 of every
 //! closure is the class the function belongs to.
 
+mod bytecode;
+mod check;
 mod expr;
 mod stmt;
 mod usage;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use lumen_vm::bytecode::{Builder, Closure, Fold, Label, Op};
 use lumen_vm::heap::Gc;
 
 use crate::ast::{self, Class as AstClass, Expr, ExprKind, Func, Member, TypeRef};
 use crate::class::{class_ref, ClassObj, FieldInfo, MethodInfo, StaticVar};
-use crate::lang::ext;
-use crate::obj::{alloc, payload, GdFn, Obj, ObjKind};
+use crate::ir::{always_returns, contains_await};
+use crate::obj::{alloc, Obj, ObjKind};
 use crate::parser::{self, Warning};
 use crate::runtime::Runtime;
 use crate::types::{self, TypeSpec};
@@ -219,28 +223,17 @@ struct Local {
     is_const: bool,
     line: Line,
     used: bool,
-    assigned: bool,
     /// Declared but not yet initialized (`var x = x` sees the outer `x`).
     pending: bool,
 }
 
-struct LoopCtx {
-    breaks: Vec<Label>,
-    continues: Vec<Label>,
-    /// The pc `continue` jumps back to, when known before the body.
-    cont: Option<usize>,
-}
+#[derive(Default)]
+struct LoopCtx;
 
-/// A function being compiled.
+/// A function being analyzed.
 struct FnState {
-    b: Builder<Runtime>,
-    /// Registers below the locals: `self`, the parameters and the hidden argument count.
-    nparams: u8,
-    /// Registers below this hold temporaries that outlive statements (a `match` subject).
-    pinned: u8,
     locals: Vec<Local>,
     scopes: Vec<usize>,
-    top: u8,
     /// Upvalues: (name, capture kind, index in the enclosing function); index 0 is the class.
     upvals: Vec<(Rc<str>, u8, u8, TypeSpec)>,
     loops: Vec<LoopCtx>,
@@ -248,26 +241,15 @@ struct FnState {
     is_lambda: bool,
     name: Rc<str>,
     ret: TypeSpec,
-    ret_void: bool,
-    types: Vec<TypeSpec>,
-    coroutine: bool,
     class: usize,
-    /// Field accessor being compiled (bare uses of the field are raw).
-    accessor_of: Option<Rc<str>>,
-    debug_locals: Vec<(u8, Rc<str>)>,
     /// `true` inside a static variable initializer (calling instance methods is an error).
     static_init: bool,
-    catch: Option<(usize, u8)>,
 }
 
 pub struct Compiler<'r> {
     rt: &'r mut Runtime,
     /// The binary expression being compiled is a compound assignment (`a += b`).
     assign_op: bool,
-    /// The comparison being compiled is a condition: it branches (to `fused`) when false
-    /// instead of producing a boolean.
-    fuse_cmp: bool,
-    fused: Option<Label>,
     path: Rc<str>,
     errors: Vec<(Line, String)>,
     warnings: Vec<Warning>,
@@ -288,8 +270,6 @@ impl<'r> Compiler<'r> {
         Compiler {
             rt,
             assign_op: false,
-            fuse_cmp: false,
-            fused: None,
             path: path.into(),
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -325,31 +305,16 @@ impl<'r> Compiler<'r> {
         if !self.errors.is_empty() {
             return None;
         }
-        self.compile_class_bodies(id);
+        self.analyze(id);
+        if !self.errors.is_empty() {
+            return None;
+        }
+        self.compile_bodies_ir(id);
         if !self.errors.is_empty() {
             return None;
         }
         self.link_inherited();
-        self.warn_unused_members();
         Some(self.classes[id].obj.clone())
-    }
-
-    fn warn_unused_members(&mut self) {
-        for i in 0..self.classes.len() {
-            let ast = self.classes[i].ast.clone();
-            let used = usage::names_used(&ast);
-            for m in &ast.members {
-                match m {
-                    Member::Var(v) if v.name.starts_with('_') && !used.contains(&v.name) => {
-                        self.warn(v.line, "UNUSED_PRIVATE_CLASS_VARIABLE", format!("The class variable \"{}\" is declared but never used in the class.", v.name));
-                    }
-                    Member::Signal(s) if !used.contains(&s.name) => {
-                        self.warn(s.line, "UNUSED_SIGNAL", format!("The signal \"{}\" is declared but never explicitly used in the class.", s.name));
-                    }
-                    _ => {}
-                }
-            }
-        }
     }
 
     /// Inherited methods were copied from the bases before their bodies were compiled: point
@@ -493,11 +458,16 @@ impl<'r> Compiler<'r> {
     /// inner classes.
     fn resolve_class(&mut self, id: usize) {
         self.resolve_base(id);
-        let inner: Vec<usize> = (0..self.classes.len()).filter(|&i| self.classes[i].outer == Some(id)).collect();
+        let inner = self.inner_classes(id);
         self.resolve_members(id);
         for i in inner {
             self.resolve_class(i);
         }
+    }
+
+    /// The inner classes of class `id`, in declaration order.
+    fn inner_classes(&self, id: usize) -> Vec<usize> {
+        (0..self.classes.len()).filter(|&i| self.classes[i].outer == Some(id)).collect()
     }
 
     fn resolve_base(&mut self, id: usize) {
@@ -1024,10 +994,7 @@ impl<'r> Compiler<'r> {
                 return Some(TypeSpec::Builtin(i));
             }
         }
-        if (t.path.len() == 1 && crate::builtins::is_global_enum(first))
-            || (t.path.len() == 2 && first == "Variant" && matches!(&*t.path[1], "Type" | "Operator"))
-            || (t.path.len() == 2 && &*t.path[1] == "Axis" && first.starts_with("Vector"))
-        {
+        if crate::builtins::is_engine_enum(&t.path) {
             return Some(types::INT);
         }
         // Scoped names: local constants, class members along the outer chain, globals.
@@ -1166,134 +1133,37 @@ impl<'r> Compiler<'r> {
 
     // ---- bodies ----------------------------------------------------------------------------------
 
-    fn compile_class_bodies(&mut self, id: usize) {
-        let ast = self.classes[id].ast.clone();
-        let obj = self.classes[id].obj.clone();
-        self.cur = id;
-        // Field initializers.
-        let fields: Vec<&ast::VarDecl> = ast
-            .members
-            .iter()
-            .filter_map(|m| match m {
-                Member::Var(v) if !v.is_static => Some(v),
-                _ => None,
-            })
-            .collect();
-        if !fields.is_empty() {
-            if let Some(f) = self.compile_field_init(id, &fields, false) {
-                let mut o = obj.borrow_mut();
-                if let ObjKind::Class(k) = &mut o.kind {
-                    k.init = Some(f);
-                }
-            }
-        }
-        let statics: Vec<&ast::VarDecl> = ast
-            .members
-            .iter()
-            .filter_map(|m| match m {
-                Member::Var(v) if v.is_static => Some(v),
-                _ => None,
-            })
-            .collect();
-        let has_static_init = unsafe { class_ref(&obj) }.methods.get("_static_init").is_some_and(|m| m.script)
-            && ast.members.iter().any(|m| matches!(m, Member::Func(f) if f.name.as_deref() == Some("_static_init")));
-        // Accessors and methods.
-        for m in &ast.members {
-            match m {
-                Member::Func(f) => self.compile_method(id, f),
-                Member::Var(v) => self.compile_accessors(id, v),
-                _ => {}
-            }
-        }
-        if !statics.is_empty() || has_static_init {
-            if let Some(f) = self.compile_field_init(id, &statics, has_static_init) {
-                let mut o = obj.borrow_mut();
-                if let ObjKind::Class(k) = &mut o.kind {
-                    k.constants.insert("@static_init".into(), f);
-                }
-            }
-        }
-        let inner: Vec<usize> = (0..self.classes.len()).filter(|&i| self.classes[i].outer == Some(id)).collect();
-        for i in inner {
-            self.compile_class_bodies(i);
-            self.cur = id;
-        }
+    /// Whether class `id` declares `_static_init`, which its static initializer then calls.
+    fn has_static_init(&self, id: usize) -> bool {
+        let c = &self.classes[id];
+        // SAFETY: as above.
+        unsafe { class_ref(&c.obj) }.methods.get("_static_init").is_some_and(|m| m.script)
+            && c.ast.members.iter().any(|m| matches!(m, Member::Func(f) if f.name.as_deref() == Some("_static_init")))
     }
 
-    fn new_fn(&mut self, name: &str, nparams: u8, id: usize, is_static: bool, is_lambda: bool) -> FnState {
-        let b = Builder::new(name, nparams, false);
+    fn new_fn(&mut self, name: &str, id: usize, is_static: bool, is_lambda: bool) -> FnState {
         FnState {
-            b,
-            nparams,
-            pinned: 0,
             locals: Vec::new(),
             scopes: vec![0],
-            top: nparams,
             upvals: vec![("@class".into(), lumen_vm::bytecode::CAPTURE_UPVAL, 0, TypeSpec::Variant)],
             loops: Vec::new(),
             is_static,
             is_lambda,
             name: name.into(),
             ret: TypeSpec::Variant,
-            ret_void: false,
-            types: Vec::new(),
-            coroutine: false,
             class: id,
-            accessor_of: None,
-            debug_locals: Vec::new(),
             static_init: false,
-            catch: None,
         }
     }
 
-    /// The function initializing a class's own fields (or static variables, which also runs
-    /// `_static_init`).
-    fn compile_field_init(&mut self, id: usize, vars: &[&ast::VarDecl], static_init: bool) -> Option<Value> {
+    /// The state of the function initializing `vars`, the fields of class `id` or its static
+    /// variables (which then run `_static_init`).
+    fn init_fn(&mut self, id: usize, vars: &[&ast::VarDecl], static_init: bool) -> FnState {
         let is_static = vars.first().is_some_and(|v| v.is_static) || static_init;
         let name = if is_static { "@static_init" } else { "@implicit_new" };
-        let mut f = self.new_fn(name, 1, id, is_static, false);
+        let mut f = self.new_fn(name, id, is_static, false);
         f.static_init = is_static;
-        self.funcs.push(f);
-        for v in vars {
-            let Some(init) = &v.value else { continue };
-            if v.annotations.iter().any(|a| &*a.name == "onready") {
-                continue;
-            }
-            self.f().b.line(v.line);
-            let mark = self.f().top;
-            let ty = self.member_type(id, &v.name, v.is_static);
-            let (r, st) = match self.expr(init) {
-                Ok(x) => x,
-                Err(()) => {
-                    self.f().top = mark;
-                    continue;
-                }
-            };
-            self.check_assign(v.line, &st, &ty, Some(init));
-            let r = self.coerce_reg(r, &st, &ty, Some(init));
-            if v.is_static {
-                let cls = self.alloc();
-                self.f().b.abc(Op::GetUpval, cls, 0, 0);
-                let k = self.str_k(&v.name);
-                self.emit_ext_k(ext::SETRAW_STATIC, r, cls, k);
-            } else {
-                let idx = self.field_index(id, &v.name);
-                self.emit_ext_k(ext::SETRAW, r, 0, idx);
-            }
-            self.f().top = mark;
-        }
-        if static_init {
-            let mark = self.f().top;
-            let base = self.alloc();
-            let _ = self.alloc();
-            let k = self.str_k("_static_init");
-            self.f().b.abc(Op::Move, base + 1, 0, 0);
-            self.f().b.keyed(Op::Method, base, 0, k);
-            self.f().b.abc(Op::Call, base, 2, 1);
-            self.f().top = mark;
-        }
-        self.implicit_return();
-        self.finish_fn(id, None)
+        f
     }
 
     fn member_type(&self, id: usize, name: &str, is_static: bool) -> TypeSpec {
@@ -1306,152 +1176,60 @@ impl<'r> Compiler<'r> {
         }
     }
 
-    fn field_index(&self, id: usize, name: &str) -> u32 {
+    /// The hidden method that stands for the inline setter or getter of `v`.
+    fn accessor_info(&self, id: usize, v: &ast::VarDecl, is_set: bool) -> MethodInfo {
+        let ty = self.member_type(id, &v.name, v.is_static);
+        let params = if is_set { vec![ty.clone()] } else { vec![] };
+        MethodInfo {
+            name: format!("{}{}", if is_set { "@set_" } else { "@get_" }, v.name).into(),
+            func: Value::Nil,
+            is_static: v.is_static,
+            params: params.clone(),
+            param_names: if is_set { vec!["value".into()] } else { vec![] },
+            required: params.len() as u32,
+            rest: false,
+            ret: if is_set { TypeSpec::Void } else { ty },
+            is_coroutine: false,
+            is_abstract: false,
+            script: false,
+        }
+    }
+
+    /// The name errors show for the inline setter or getter of `v` in class `id`.
+    fn accessor_display(&self, id: usize, v: &ast::VarDecl, is_set: bool) -> Rc<str> {
+        format!("{}@{}_{}", self.classes[id].prefix, v.name, if is_set { "setter" } else { "getter" }).into()
+    }
+
+    /// The name errors show for method `name` of class `id`.
+    fn function_display(&self, id: usize, name: &str) -> Rc<str> {
+        format!("{}{}", self.classes[id].prefix, name).into()
+    }
+
+    /// The parameter and result types class `id` declares for method `name`.
+    fn method_types(&self, id: usize, name: &str) -> (Vec<TypeSpec>, TypeSpec) {
         // SAFETY: as above.
-        unsafe { class_ref(&self.classes[id].obj) }.field_map.get(name).copied().unwrap_or(0)
-    }
-
-    fn compile_accessors(&mut self, id: usize, v: &ast::VarDecl) {
-        for (acc, is_set) in [(&v.setter, true), (&v.getter, false)] {
-            let Some(ast::Accessor::Inline { param, body, line }) = acc else { continue };
-            let fname: Rc<str> = format!("{}{}", if is_set { "@set_" } else { "@get_" }, v.name).into();
-            let ty = self.member_type(id, &v.name, v.is_static);
-            let func = Func {
-                name: Some(fname.clone()),
-                params: if is_set {
-                    vec![ast::Param { name: param.clone().unwrap_or_else(|| "value".into()), ty: None, infer: false, default: None, line: *line }]
-                } else {
-                    vec![]
-                },
-                rest: None,
-                ret: None,
-                ret_void: false,
-                body: body.clone(),
-                is_static: v.is_static,
-                annotations: vec![],
-                line: *line,
-                end_line: *line,
-                is_lambda: false,
-                bodyless: false,
-            };
-            let params = if is_set { vec![ty.clone()] } else { vec![] };
-            let info = MethodInfo {
-                name: fname.clone(),
-                func: Value::Nil,
-                is_static: v.is_static,
-                params: params.clone(),
-                param_names: if is_set { vec!["value".into()] } else { vec![] },
-                required: params.len() as u32,
-                rest: false,
-                ret: if is_set { TypeSpec::Void } else { ty.clone() },
-                is_coroutine: false,
-                is_abstract: false,
-                script: false,
-            };
-            {
-                let obj = self.classes[id].obj.clone();
-                let mut o = obj.borrow_mut();
-                if let ObjKind::Class(k) = &mut o.kind {
-                    k.methods.insert(fname.clone(), Rc::new(info));
-                }
-            }
-            let display: Rc<str> = format!("{}{}", self.classes[id].prefix, if is_set { format!("@{}_setter", v.name) } else { format!("@{}_getter", v.name) }).into();
-            self.compile_function(id, &Rc::new(func), Some(v.name.clone()), Some(params), display);
+        match unsafe { class_ref(&self.classes[id].obj) }.methods.get(name) {
+            Some(m) => (m.params.clone(), m.ret.clone()),
+            None => (Vec::new(), TypeSpec::Variant),
         }
     }
 
-    fn compile_method(&mut self, id: usize, f: &Rc<Func>) {
-        if f.bodyless {
-            return;
-        }
-        let name = f.name.clone().unwrap_or_else(|| "?".into());
-        let display: Rc<str> = format!("{}{}", self.classes[id].prefix, name).into();
-        self.compile_function(id, f, None, None, display);
-    }
-
-    /// Compile a method (or accessor) and store its function value in the class.
-    fn compile_function(&mut self, id: usize, f: &Rc<Func>, accessor_of: Option<Rc<str>>, param_types: Option<Vec<TypeSpec>>, display: Rc<str>) {
-        let name = f.name.clone().unwrap_or_else(|| "?".into());
-        let info = unsafe { class_ref(&self.classes[id].obj) }.methods.get(&name).cloned();
-        let params = param_types.or_else(|| info.as_ref().map(|m| m.params.clone())).unwrap_or_default();
-        let ret = info.as_ref().map_or(TypeSpec::Variant, |m| m.ret.clone());
-        let Some(func) = self.compile_body(id, f, params, ret, accessor_of, display, false) else { return };
-        let obj = self.classes[id].obj.clone();
-        let mut o = obj.borrow_mut();
-        if let ObjKind::Class(k) = &mut o.kind {
-            if let Some(m) = k.methods.get(&name).cloned() {
-                let mut m = (*m).clone();
-                m.func = func;
-                k.methods.insert(name, Rc::new(m));
-            }
-        }
-    }
-
-    /// Compile a function body (method, accessor or lambda) and return its function value
-    /// (`None` on errors). Lambdas return their prototype through the builder of the enclosing
-    /// function instead (see `expr::lambda`).
-    #[allow(clippy::too_many_arguments)]
-    fn compile_body(
-        &mut self,
-        id: usize,
-        f: &Rc<Func>,
-        params: Vec<TypeSpec>,
-        ret: TypeSpec,
-        accessor_of: Option<Rc<str>>,
-        display: Rc<str>,
-        lambda: bool,
-    ) -> Option<Value> {
-        let st = self.begin_body(id, f, params, ret, accessor_of, display, lambda);
-        if st.is_err() {
-            self.funcs.pop();
-            return None;
-        }
-        self.finish_fn(id, Some(f))
-    }
-
-    /// Push the function state for `f`, emit its prologue and body.
-    #[allow(clippy::too_many_arguments)]
-    fn begin_body(
-        &mut self,
-        id: usize,
-        f: &Rc<Func>,
-        params: Vec<TypeSpec>,
-        ret: TypeSpec,
-        accessor_of: Option<Rc<str>>,
-        display: Rc<str>,
-        lambda: bool,
-    ) -> CResult<()> {
-        let nuser = f.params.len();
-        let bind = f.params.iter().any(|p| p.default.is_some()) || f.rest.is_some();
-        let nparams = 1 + nuser + f.rest.is_some() as usize + bind as usize;
-        let mut st = self.new_fn(&display, nparams as u8, id, f.is_static, lambda);
+    /// The state of function `f` of class `id`, before its parameters are declared.
+    fn body_fn(&mut self, id: usize, f: &Func, ret: &TypeSpec, display: &str, lambda: bool) -> FnState {
+        let mut st = self.new_fn(display, id, f.is_static, lambda);
         st.ret = ret.clone();
-        st.ret_void = f.ret_void;
-        st.accessor_of = accessor_of;
-        st.coroutine = contains_await(&f.body);
-        if bind {
-            st.b.bind(true);
-        }
-        st.b.line(f.line);
-        self.funcs.push(st);
+        st
+    }
+
+    /// The locals of the parameters of `f`, typed `params`, from register 1 on, then the local of
+    /// its rest parameter.
+    fn declare_params(&mut self, f: &Func, params: &[TypeSpec]) {
         for (i, p) in f.params.iter().enumerate() {
             let ty = params.get(i).cloned().unwrap_or(TypeSpec::Variant);
-            self.check_shadow(&p.name, p.line, "parameter");
-            self.f().locals.push(Local {
-                name: p.name.clone(),
-                reg: (1 + i) as u8,
-                ty,
-                constant: None,
-                is_const: false,
-                line: p.line,
-                used: false,
-                assigned: false,
-                pending: false,
-            });
-            self.f().debug_locals.push(((1 + i) as u8, p.name.clone()));
+            self.new_local(p.name.clone(), (1 + i) as u8, ty, p.line);
         }
         if let Some(r) = &f.rest {
-            let reg = (1 + nuser) as u8;
+            let reg = (1 + f.params.len()) as u8;
             self.f().locals.push(Local {
                 name: r.name.clone(),
                 reg,
@@ -1460,143 +1238,8 @@ impl<'r> Compiler<'r> {
                 is_const: false,
                 line: r.line,
                 used: false,
-                assigned: false,
                 pending: false,
             });
-        }
-        // Defaults (evaluated in the callee when the argument was not passed) and parameter
-        // conversions.
-        let argc = (nparams - 1) as u8;
-        if bind {
-            self.f().b.ext(ext::ARGC, argc, 0, 0);
-        }
-        for (i, p) in f.params.iter().enumerate() {
-            let reg = (1 + i) as u8;
-            let ty = params.get(i).cloned().unwrap_or(TypeSpec::Variant);
-            if let Some(d) = &p.default {
-                let mark = self.f().top;
-                let n = self.alloc();
-                self.f().b.load_int(n, i as i64 + 1);
-                let skip = self.f().b.cmp_jump(Op::JumpIfGe, argc, n, false);
-                self.f().top = mark;
-                self.f().b.line(p.line);
-                let dt = self.expr_to(d, reg)?;
-                self.check_assign(p.line, &dt, &ty, Some(d));
-                let literal = matches!(d.kind, ExprKind::Array(_) | ExprKind::Dict(_));
-                if !ty.is_variant() && (literal || !types::assignable(&dt, &ty)) {
-                    self.emit_coerce(reg, &ty, literal);
-                }
-                let done = self.f().b.jump(Op::Jump, 0);
-                self.f().b.here(skip).map_err(|_| ())?;
-                if !ty.is_variant() {
-                    self.emit_coerce(reg, &ty, false);
-                }
-                self.f().b.here(done).map_err(|_| ())?;
-            } else if !ty.is_variant() {
-                self.emit_coerce(reg, &ty, false);
-            }
-        }
-        // `_init` without an explicit `super()` call runs the parent's first.
-        if f.name.as_deref() == Some("_init") && !lambda && !calls_super_init(&f.body) {
-            let base = unsafe { class_ref(&self.classes[id].obj) }.base.clone();
-            if let Some(b) = base {
-                if unsafe { class_ref(&b) }.methods.get("_init").is_some_and(|m| m.script) {
-                    let mark = self.f().top;
-                    let r = self.alloc();
-                    let _ = self.alloc();
-                    let k = self.str_k("_init");
-                    self.emit_ext_k(ext::SUPER, r, 0, k);
-                    self.f().b.abc(Op::Move, r + 1, 0, 0);
-                    self.f().b.abc(Op::Call, r, 2, 1);
-                    self.f().top = mark;
-                }
-            }
-        }
-        self.block(&f.body)?;
-        // Implicit `return` (null; typed non-void functions error unless every path returns).
-        self.f().b.line(f.end_line.max(f.line));
-        self.implicit_return();
-        if !ret.is_variant() && !matches!(ret, TypeSpec::Void) && !lambda && !always_returns(&f.body) && !f.bodyless {
-            self.error(f.line, "Not all code paths return a value.");
-        }
-        self.warn_unused_params(f, lambda);
-        Ok(())
-    }
-
-    /// The `return null` ending every function, which is also where a run-time error lands
-    /// (`Lang::frame_catch`).
-    fn implicit_return(&mut self) {
-        let r = self.alloc();
-        let pc = self.f().b.pc();
-        self.f().catch = Some((pc, r));
-        self.f().b.abc(Op::LoadNil, r, 0, 0);
-        self.f().b.abc(Op::Return, r, 2, 0);
-    }
-
-    /// Finish the function on top of the stack into a function value.
-    fn finish_fn(&mut self, id: usize, f: Option<&Rc<Func>>) -> Option<Value> {
-        let st = self.funcs.pop()?;
-        let proto = self.build_proto(st, f)?;
-        let class = Value::Class(self.classes[id].obj.clone());
-        let co = proto.data.coroutine;
-        let cl = Closure { proto: Rc::new(proto), upvals: vec![class].into_boxed_slice() };
-        let kind = if co { ObjKind::CoClosure(GdFn { cl }) } else { ObjKind::Closure(GdFn { cl }) };
-        Some(Value::Func(alloc(kind)))
-    }
-
-    fn build_proto(&mut self, st: FnState, f: Option<&Rc<Func>>) -> Option<lumen_vm::bytecode::Proto<Runtime>> {
-        // Native-code hints from the static types: scalar parameters are guarded to their tag,
-        // and fully typed functions compile at their first entry.
-        let nuser_params = f.map_or(0, |f| f.params.len());
-        let param_ty = |i: usize| st.locals.iter().find(|l| l.reg as usize == i + 1).map(|l| l.ty.clone()).unwrap_or(TypeSpec::Variant);
-        let masks: Vec<u64> = std::iter::once(0)
-            .chain((0..nuser_params).map(|i| match crate::lang::coerce_hint(&param_ty(i)) {
-                0 => 0,
-                c => 1u64 << (c - 1),
-            }))
-            .collect();
-        let typed = f.is_some_and(|f| f.rest.is_none())
-            && masks[1..].iter().all(|&m| m != 0)
-            && (st.ret_void || crate::lang::coerce_hint(&st.ret) != 0)
-            && !st.coroutine;
-        let FnState { mut b, nparams, upvals, name, types, coroutine, is_static, ret, debug_locals, catch, .. } = st;
-        b.upvals(upvals.len() as u8);
-        b.upval_names(upvals.iter().map(|u| lumen_vm::bytecode::debug::UpvalName { name: u.0.clone(), cell: false }).collect());
-        let (nuser, required, rest) = match f {
-            Some(f) => (f.params.len() as u32, f.params.iter().take_while(|p| p.default.is_none()).count() as u32, f.rest.is_some()),
-            None => (0, 0, false),
-        };
-        let data = GdProto {
-            path: self.path.clone(),
-            func: name,
-            types,
-            nuser,
-            required,
-            rest,
-            coroutine,
-            is_static,
-            ret,
-            locals: debug_locals,
-            catch,
-        };
-        b.fold(Fold { temps: nparams as usize, entries: catch.iter().map(|c| c.0).collect() });
-        match b.finish(data) {
-            Ok(p) => {
-                if std::env::var_os("LUMEN_GD_DISASM").is_some() {
-                    eprintln!("{}", p.disassemble());
-                }
-                if masks.iter().any(|&m| m != 0) {
-                    p.set_param_guards(masks);
-                }
-                if typed {
-                    p.request_native();
-                }
-                Some(p)
-            }
-            Err(e) => {
-                self.error(f.map_or(1, |f| f.line), format!("internal compiler error: {e}"));
-                None
-            }
         }
     }
 
@@ -1611,124 +1254,34 @@ impl<'r> Compiler<'r> {
     fn f(&mut self) -> &mut FnState {
         self.funcs.last_mut().expect("no function")
     }
-
-    fn alloc(&mut self) -> u8 {
-        let f = self.f();
-        let r = f.top;
-        f.top = f.top.checked_add(1).expect("too many registers");
-        f.b.reserve(f.top);
-        r
-    }
-
-    fn konst(&mut self, v: Value) -> u32 {
-        self.f().b.konst(v)
-    }
-
-    fn str_k(&mut self, s: &str) -> u32 {
-        let v = self.rt.intern(s);
-        self.konst(v)
-    }
-
-    fn type_k(&mut self, t: &TypeSpec) -> u32 {
-        let f = self.f();
-        if let Some(i) = f.types.iter().position(|x| x == t) {
-            return i as u32;
-        }
-        f.types.push(t.clone());
-        (f.types.len() - 1) as u32
-    }
-
-    /// An extension op `A B` with a constant / index operand in its aux word.
-    fn emit_ext_k(&mut self, op: u8, a: u8, b: u8, k: u32) {
-        self.f().b.ext(op, a, b, 0);
-        self.f().b.aux(k);
-    }
-
-    /// Convert register `r` to type `t` in place (run-time check).
-    fn emit_coerce(&mut self, r: u8, t: &TypeSpec, literal: bool) {
-        if t.is_variant() || matches!(t, TypeSpec::Void) {
-            return;
-        }
-        let k = self.type_k(t);
-        self.f().b.ext(ext::COERCE, r, literal as u8, crate::lang::coerce_hint(t));
-        self.f().b.aux(k);
-    }
-
-    fn check_shadow(&mut self, name: &str, line: Line, what: &str) {
-        let _ = what;
-        let cur = self.cur;
-        if self.classes[cur].declared.contains_key(name) && (what == "parameter" || !self.f().is_lambda) {
-            let kind = self.member_kind(cur, name);
-            let mline = self.classes[cur].declared[name];
-            self.warn(
-                line,
-                "SHADOWED_VARIABLE",
-                format!("The local {} \"{}\" is shadowing an already-declared {} at line {} in the current class.", what_word(what), name, kind, mline),
-            );
-            return;
-        }
-        let base = unsafe { class_ref(&self.classes[cur].obj) }.base.clone();
-        if let Some(b) = base {
-            // SAFETY: as above.
-            let k = unsafe { class_ref(&b) };
-            if k.is_script && (k.field_map.contains_key(name) || k.methods.get(name).is_some_and(|m| m.script)) {
-                let kind = if k.field_map.contains_key(name) { "variable" } else { "method" };
-                self.warn(
-                    line,
-                    "SHADOWED_VARIABLE_BASE_CLASS",
-                    format!("The local {} \"{}\" is shadowing an already-declared {} in the base class \"{}\".", what_word(what), name, kind, class_display(&b)),
-                );
-            } else if (!k.is_script || k.native.as_ref() != "RefCounted")
-                && k.natives.contains_key(name) {
-                    self.warn(
-                        line,
-                        "SHADOWED_VARIABLE_BASE_CLASS",
-                        format!("The local {} \"{}\" is shadowing an already-declared method in the base class \"{}\".", what_word(what), name, k.native),
-                    );
-                }
-        }
-        if crate::builtins::is_global_name(self.rt, name) {
-            let kind = crate::builtins::global_kind(self.rt, name);
-            self.warn(line, "SHADOWED_GLOBAL_IDENTIFIER", format!("The {} \"{}\" has the same name as a {}.", what_word(what), name, kind));
-        }
-    }
-
-    fn member_kind(&self, id: usize, name: &str) -> &'static str {
-        for m in &self.classes[id].ast.members {
-            match m {
-                Member::Var(v) if &*v.name == name => return "variable",
-                Member::Const(c) if &*c.name == name => return "constant",
-                Member::Func(f) if f.name.as_deref() == Some(name) => return "function",
-                Member::Signal(s) if &*s.name == name => return "signal",
-                Member::Enum(e) if e.name.as_deref() == Some(name) => return "enum",
-                Member::Enum(e) if e.values.iter().any(|v| &*v.0 == name) => return "enum member",
-                Member::Class(c) if c.name.as_deref() == Some(name) => return "class",
-                _ => {}
-            }
-        }
-        "variable"
-    }
-
-    fn warn_unused_params(&mut self, f: &Func, lambda: bool) {
-        if f.bodyless {
-            return;
-        }
-        let fname = if lambda { f.name.as_deref().unwrap_or("<anonymous lambda>") } else { f.name.as_deref().unwrap_or("") }.to_string();
-        let unused: Vec<(Rc<str>, Line)> = f
-            .params
-            .iter()
-            .filter(|p| !p.name.starts_with('_'))
-            .filter(|p| self.f().locals.iter().any(|l| l.name == p.name && l.line == p.line && !l.used))
-            .map(|p| (p.name.clone(), p.line))
-            .collect();
-        for (n, line) in unused {
-            self.warn(line, "UNUSED_PARAMETER", format!("The parameter \"{n}\" is never used in the function \"{fname}()\". If this is intended, prefix it with an underscore: \"_{n}\"."));
-        }
-    }
 }
 
-fn what_word(w: &str) -> &str {
-    if w == "parameter" { "function parameter" } else { w }
+/// The variables class `ast` declares, its static ones or its instance fields.
+fn vars(ast: &AstClass, statics: bool) -> Vec<&ast::VarDecl> {
+    ast.members
+        .iter()
+        .filter_map(|m| match m {
+            Member::Var(v) if v.is_static == statics => Some(v),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The value a variable's initializer stores, unless `@onready` defers it to the scene tree.
+fn initializer(v: &ast::VarDecl) -> Option<&Expr> {
+    v.value.as_ref().filter(|_| !v.annotations.iter().any(|a| &*a.name == "onready"))
+}
+
+/// The functions the inline accessors of property `v` stand for: (whether it is the setter, the
+/// function).
+fn inline_accessors(v: &ast::VarDecl) -> Vec<(bool, Rc<Func>)> {
+    [(&v.setter, true), (&v.getter, false)]
+        .into_iter()
+        .filter_map(|(a, setter)| match a {
+            Some(ast::Accessor::Inline { param, body, line }) => Some((setter, Rc::new(Func::accessor(&v.name, setter, param, body, *line, v.is_static)))),
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn path_display(p: &str) -> String {
@@ -1808,93 +1361,10 @@ pub fn signature_text(m: &MethodInfo) -> String {
     format!("{}({}) -> {}", m.name, ps.join(", "), ret)
 }
 
-pub fn contains_await(body: &[ast::Stmt]) -> bool {
-    fn ex(e: &Expr) -> bool {
-        use ExprKind::*;
-        match &e.kind {
-            Await(_) => true,
-            Lambda(_) => false,
-            Array(xs) => xs.iter().any(ex),
-            Dict(xs) => xs.iter().any(|(k, v)| ex(k) || ex(v)),
-            Unary(_, a) | Is { e: a, .. } | As { e: a, .. } | Attr { e: a, .. } | Preload(a) => ex(a),
-            Binary(_, a, b) | Index { e: a, idx: b } => ex(a) || ex(b),
-            Ternary { cond, then, other } => ex(cond) || ex(then) || ex(other),
-            Call { callee, args } => ex(callee) || args.iter().any(ex),
-            Super { args, .. } => args.as_ref().is_some_and(|a| a.iter().any(ex)),
-            Assign { target, value, .. } => ex(target) || ex(value),
-            _ => false,
-        }
-    }
-    fn st(s: &ast::Stmt) -> bool {
-        use ast::StmtKind::*;
-        match &s.kind {
-            Var(v) => v.value.as_ref().is_some_and(ex),
-            Const(c) => ex(&c.value),
-            Expr(e) => ex(e),
-            Assign { target, value, .. } => ex(target) || ex(value),
-            If { cond, then, elifs, other } => {
-                ex(cond) || contains_await(then) || elifs.iter().any(|(c, b)| ex(c) || contains_await(b)) || other.as_ref().is_some_and(|o| contains_await(o))
-            }
-            While { cond, body } => ex(cond) || contains_await(body),
-            For { iter, body, .. } => ex(iter) || contains_await(body),
-            Match { subject, branches } => ex(subject) || branches.iter().any(|b| b.guard.as_ref().is_some_and(ex) || contains_await(&b.body)),
-            Return(Some(e)) => ex(e),
-            Assert { cond, msg } => ex(cond) || msg.as_ref().is_some_and(ex),
-            _ => false,
-        }
-    }
-    body.iter().any(st)
-}
-
-fn calls_super_init(body: &[ast::Stmt]) -> bool {
-    body.iter().any(|s| match &s.kind {
-        ast::StmtKind::Expr(e) => matches!(&e.kind, ExprKind::Super { name: None, args: Some(_) } | ExprKind::Super { name: Some(_), .. } if matches!(&e.kind, ExprKind::Super { name: None, .. } | ExprKind::Super { name: Some(_), .. }) && super_init(e)),
-        _ => false,
-    })
-}
-
-fn super_init(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Super { name: None, args: Some(_) } => true,
-        ExprKind::Super { name: Some(n), args: Some(_) } => &**n == "_init",
-        _ => false,
-    }
-}
-
-/// Whether every path through `body` ends in `return` (or never falls through).
-pub fn always_returns(body: &[ast::Stmt]) -> bool {
-    body.iter().any(|s| match &s.kind {
-        ast::StmtKind::Return(_) => true,
-        ast::StmtKind::If { then, elifs, other: Some(o), .. } => always_returns(then) && elifs.iter().all(|(_, b)| always_returns(b)) && always_returns(o),
-        ast::StmtKind::Match { branches, .. } => {
-            branches.iter().any(|b| b.guard.is_none() && b.patterns.iter().any(|p| matches!(p, ast::Pattern::Wildcard | ast::Pattern::Bind(..))))
-                && branches.iter().all(|b| always_returns(&b.body))
-        }
-        ast::StmtKind::While { cond, body } => {
-            matches!(cond.kind, ExprKind::Lit(ast::Lit::Bool(true))) && !contains_break(body)
-        }
-        _ => false,
-    })
-}
-
-fn contains_break(body: &[ast::Stmt]) -> bool {
-    body.iter().any(|s| match &s.kind {
-        ast::StmtKind::Break => true,
-        ast::StmtKind::If { then, elifs, other, .. } => contains_break(then) || elifs.iter().any(|(_, b)| contains_break(b)) || other.as_ref().is_some_and(|o| contains_break(o)),
-        ast::StmtKind::Match { branches, .. } => branches.iter().any(|b| contains_break(&b.body)),
-        _ => false,
-    })
-}
-
 impl TypeSpec {
     /// A named enum's dictionary type, remembered by its qualified name.
     fn with_enum(self, q: &Rc<str>) -> TypeSpec {
         let _ = q;
         TypeSpec::Builtin(vt::DICTIONARY)
     }
-}
-
-#[allow(dead_code)]
-fn unused(_: HashSet<u8>, _: &Gc<Obj>) {
-    let _ = payload;
 }

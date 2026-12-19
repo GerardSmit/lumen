@@ -884,7 +884,8 @@ impl CodeType {
     #[method(hint(py(text_signature = "")))]
     fn co_positions(slf: This<CodeRef>, it: &mut Interp) -> R<Value> {
         let code = &slf.0 .0;
-        let items = (0..code.ops.len())
+        // The code keeps a line per IR instruction.
+        let items = (0..code.lines().len())
             .map(|i| {
                 let line = Value::Int(code.line_at(i) as i64);
                 Value::tuple(vec![line.clone(), line, Value::None, Value::None])
@@ -988,8 +989,7 @@ impl CodeType {
             qualname: co_qualname.map_or_else(|| c.qualname.clone(), Rc::from),
             filename: co_filename.map_or_else(|| c.filename.clone(), Rc::from),
             first_line: count(it, co_firstlineno, c.first_line, "co_firstlineno")?,
-            ops: c.ops.clone(),
-            lines: c.lines.clone(),
+            line_table: std::cell::OnceCell::from(c.lines().to_vec()),
             consts: consts.unwrap_or_else(|| c.consts.clone()),
             names,
             varnames: strings(it, varnames, &c.varnames, "co_varnames")?,
@@ -1005,6 +1005,11 @@ impl CodeType {
             info: Default::default(),
             shared: Default::default(),
         };
+        // The copy runs the same prototype.
+        if let Some(proto) = crate::shared::CodeSlot::proto(c) {
+            code.shared.preset(proto.clone());
+        }
+        let _ = code.info.set(c.info().clone());
         let obj = Object::new(Kind::Code(Rc::new(code)));
         it.code_created(&obj);
         Ok(Value::Obj(obj))
@@ -1014,7 +1019,7 @@ impl CodeType {
     #[method(hint(py(text_signature = "")))]
     fn co_lines(slf: This<CodeRef>, it: &mut Interp) -> R<Value> {
         let code = &slf.0 .0;
-        let items = lumen_common::lineno::line_ranges(&code.lines)
+        let items = lumen_common::lineno::line_ranges(code.lines())
             .into_iter()
             .map(|(start, end, line)| {
                 Value::tuple(vec![

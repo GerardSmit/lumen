@@ -86,8 +86,12 @@ static Status execute(const Program *program, Output sink, char *message, uint32
 #include <malloc.h>
 #endif
 
+/* malloc already aligns to two pointers; only larger alignments pay for _aligned_malloc's header. */
+#define LUMEN_MALLOC_ALIGN (2 * sizeof(void *))
+
 void *console_alloc(size_t size, size_t alignment) {
 #ifdef _WIN32
+    if (alignment <= LUMEN_MALLOC_ALIGN) return malloc(size ? size : 1);
     return _aligned_malloc(size, alignment);
 #else
     if (alignment < sizeof(void *)) alignment = sizeof(void *);
@@ -97,10 +101,11 @@ void *console_alloc(size_t size, size_t alignment) {
 
 void console_free(void *ptr, size_t size, size_t alignment) {
     (void)size;
-    (void)alignment;
 #ifdef _WIN32
-    _aligned_free(ptr);
+    if (alignment <= LUMEN_MALLOC_ALIGN) free(ptr);
+    else _aligned_free(ptr);
 #else
+    (void)alignment;
     free(ptr);
 #endif
 }
@@ -121,11 +126,17 @@ static void emit(uint32_t channel, const uint8_t *bytes, uint32_t length) {
 
 extern Status lumen_program_open(Context *);
 extern Status lumen_program_main(Context *);
+#ifdef LUMEN_NATIVE_MODULES
+extern void lumen_console_register_modules(void);
+#endif
 
 int main(void) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
+#endif
+#ifdef LUMEN_NATIVE_MODULES
+    lumen_console_register_modules();
 #endif
     static const Program program = {lumen_program_open, lumen_program_main, 0, 0, 0};
     char message[512];

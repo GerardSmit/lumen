@@ -1,6 +1,6 @@
 //! Private C contract between the standalone emitter and the selected VM
 //! services. No host VM layout, Rust enum or process address is serialized.
-#[cfg(any(feature = "aot-dynamic", feature = "aot-dynamic-lowering"))]
+#[cfg(any(feature = "aot-dynamic", feature = "ir"))]
 pub mod dynamic;
 
 pub const VERSION: u32 = 1;
@@ -11,6 +11,9 @@ pub const UNSUPPORTED: u32 = 3;
 pub const INVALID: u32 = 4;
 pub const LIVE: u32 = 5;
 pub const SUSPENDED: u32 = 6;
+/// A body returned one value, left in its register 0, instead of filling the result pack. Its
+/// other registers are NIL: it released what they held.
+pub const RETURNED: u32 = 7;
 pub const BOUNDS: u32 = 0x4c000401;
 pub const ALLOCATION: u32 = 0x4c000402;
 pub const TYPE: u32 = 0x4c000403;
@@ -255,37 +258,6 @@ services! {
     FrameBank = 118, "aot-resume", lumen_v1_frame_bank(Context, U32, OutOwner) -> Status, RW | Effects::ALLOCATE;
     Enqueue = 120, "aot-jobs", lumen_v1_enqueue(Context, Borrow, U32, F64) -> Status, RW;
     PollJobs = 121, "aot-jobs", lumen_v1_poll_jobs(Context, U32, OutU32) -> Status, Effects::UNKNOWN.0;
-}
-
-#[cfg(feature = "aot-lowering")]
-impl AbiType {
-    fn c_type(self) -> &'static str {
-        match self {
-            Self::Context => "struct LumenContext *",
-            Self::Borrow => "const struct LumenHandle *",
-            Self::BorrowMut | Self::Owner => "struct LumenHandle *",
-            Self::OutOwner => "struct LumenHandle **",
-            Self::Callback => "uint32_t (*)(struct LumenContext *, const struct LumenHandle *, double, double, double *)",
-            Self::ResumeEntry => "uint32_t (*)(struct LumenContext *, const struct LumenHandle *, const struct LumenHandle *, uint32_t, uint32_t, double, double *)",
-            Self::Methods => "const struct LumenMethod *",
-            Self::Slot => "struct LumenHandle *const *",
-            Self::Bytes => "const uint8_t *",
-            Self::OutU32 => "uint32_t *",
-            Self::U32 | Self::Status => "uint32_t",
-            Self::F64 => "double",
-            Self::OutF64 => "double *",
-            Self::Void => "void",
-        }
-    }
-}
-
-#[cfg(feature = "aot-lowering")]
-impl Descriptor {
-    /// Include stdint.h and forward-declare the two opaque structs first.
-    pub fn declaration(&self) -> String {
-        let args = self.args.iter().map(|t| t.c_type()).collect::<Vec<_>>().join(", ");
-        format!("{} {}({args});", self.result.c_type(), self.name)
-    }
 }
 
 #[cfg(test)]

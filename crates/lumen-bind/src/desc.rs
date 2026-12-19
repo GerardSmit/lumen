@@ -2,6 +2,7 @@
 //! vocabulary. Each host derives its own names, arities, signatures and error wording from them.
 
 use crate::types::{Mode, TyOf};
+use alloc::string::String;
 
 /// How a script-visible parameter may be passed. Hosts without keywords (JS) pass every named
 /// parameter positionally, in declaration order.
@@ -234,6 +235,7 @@ pub struct FnDesc {
 }
 
 impl FnDesc {
+    #[cfg(feature = "std")]
     pub fn signature_hash(&self) -> u64 {
         lumen_common::aot::fingerprint::binding_signature_hash(self.rust_signature)
     }
@@ -336,19 +338,20 @@ impl ModuleDesc {
     }
 }
 
-fn exposed(only: &[&str], skip: &[&str], host: &str) -> bool {
-    (only.is_empty() || only.contains(&host)) && !skip.contains(&host)
+pub(crate) fn exposed<S: AsRef<str>>(only: &[S], skip: &[S], host: &str) -> bool {
+    (only.is_empty() || only.iter().any(|h| h.as_ref() == host))
+        && !skip.iter().any(|h| h.as_ref() == host)
 }
 
-pub(crate) fn fixed(
-    renames: &[(&'static str, &'static str)],
-    explicit: Option<&'static str>,
+pub(crate) fn fixed<'a, S: AsRef<str>>(
+    renames: &'a [(S, S)],
+    explicit: Option<&'a str>,
     host: &str,
-) -> Option<&'static str> {
+) -> Option<&'a str> {
     renames
         .iter()
-        .find(|(h, _)| *h == host)
-        .map(|(_, n)| *n)
+        .find(|(h, _)| h.as_ref() == host)
+        .map(|(_, n)| n.as_ref())
         .or(explicit)
 }
 

@@ -8,11 +8,11 @@ import suite_inventory
 from feature_sources import LANGUAGES, PLANS
 
 GROUPS = {
-    "Native compilation": ("multiply_add", "divide", "loop", "helper", "recursion", "struct_copy", "vector"),
+    "Native compilation": ("multiply_add", "divide", "loop", "helper", "recursion"),
     "Numeric built-ins": ("heading", "round_and_root", "rounding", "extrema", "word_math", "elementary"),
     "Integer semantics": ("logical_shift", "word_wrap", "integer_divide", "minimum_quotient"),
-    "Language semantics": ("logical_and", "signed_shift", "absolute", "strings", "unicode", "arrays", "generic", "generic_type"),
-    "Numeric collections": ("number_map", "number_set", "number_has", "list_window", "list_sum", "list_order"),
+    "Language semantics": ("logical_and", "signed_shift", "absolute", "strings", "unicode", "arrays"),
+    "Numeric collections": ("number_map", "number_set", "number_has"),
     "Runtime integration": ("record-fields", "managed-scene", "allocation", "closure", "exceptions", "dispatch", "dispatch_difference"),
 }
 

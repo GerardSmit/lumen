@@ -23,8 +23,6 @@ pub(crate) use date::time_clip;
 mod disposable;
 mod errors;
 pub(crate) mod function_proto;
-#[cfg(feature = "compiler")]
-pub(crate) use function_proto::nf_function_call;
 mod globals;
 mod host;
 mod json;
@@ -34,8 +32,6 @@ pub(crate) fn parse_json_module_default(i:&mut Interp,text:&str)->Result<Value,V
 pub(crate) mod math;
 pub(crate) mod natives;
 mod primitives;
-#[cfg(feature = "aot-script")]
-pub(crate) use primitives::NUMBER_CONSTANTS;
 mod promise;
 pub(crate) use promise::{make_aggregate_error_value, promise_then_is_silent};
 pub(crate) mod proxy;
@@ -45,8 +41,6 @@ mod shadowrealm;
 mod string_code_point;
 mod string_substring;
 pub(crate) mod vm_context;
-#[cfg(feature = "compiler")]
-pub(crate) use collections::make_collection_iterator;
 pub(crate) use string_code_point::nf_code_point_at;
 pub(crate) mod typedarray;
 pub(crate) mod weakrefs;
@@ -5452,7 +5446,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(&ctor, "fromAsync", 1, array_from_async);
     install_species(it, &ctor);
     #[cfg(feature = "compiler")]
-    crate::bytecode::inline_callback::record_intrinsics(it, ap, &ctor);
+    crate::bytecode::inline_callback::record_intrinsics(it, &ctor);
     set_builtin(&it.global, "Array", Value::Obj(ctor));
 }
 

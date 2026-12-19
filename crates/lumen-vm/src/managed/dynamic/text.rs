@@ -8,10 +8,10 @@
 //! A split limit is the maximum number of pieces, or of splits with a truthy next argument. A text argument that is a number is
 //! formatted first. Templates take `{name.attr[index]:spec}` fields with nested `{}` in the
 //! specification, and `%(name)s` and `*` in printf conversions.
-use super::library::{arg, drain, gap, give, index_out, opt, opt_int, position, reserve, snapshot, span};
+use super::library::{arg, drain, gap, give, index_out, opt, opt_int, position, reserve, snapshot, span, with_sequence};
 use super::number::{self, Num};
 use super::*;
-use crate::managed::text::edges;
+use crate::managed::text::{edges, units_in};
 use alloc::{format, string::{String, ToString}, vec, vec::Vec};
 use crate::aot_abi::dynamic::DisplayStyle;
 use lumen_common::delphi_format::{self, Arg, Locale};
@@ -37,10 +37,7 @@ fn spell(ctx: &Context, kind: u8, default: &str) -> Vec<u8> {
 
 fn alloc_text(ctx: &Context, text: Text) -> Res<Value> {
     ctx.pace(text.cost());
-    if ctx.heap.live_objects() >= i64::from(ctx.limits.0) { let _ = ctx.poll(); }
-    let root = ctx.allocate(0, 0)?;
-    root.borrow_mut().kind = Kind::Text(text);
-    Ok(Value::object(root))
+    Ok(Value::text(text))
 }
 
 /// A text value from valid bytes in the module's unit mode.
@@ -48,6 +45,7 @@ fn make(ctx: &Context, bytes: &[u8]) -> Res<Value> {
     let mode = ctx.rules().units();
     if bytes.len() > ctx.text_budget() { return ctx.exhausted(); }
     if mode != BYTES && lumen_common::utf::from_utf8(bytes).is_err() { return ctx.raise(ENCODING); }
+    if let Some(v) = Value::short(mode, bytes) { return Ok(v); }
     match Text::new(mode, bytes) {
         Some(t) => alloc_text(ctx, t),
         None => ctx.exhausted(),
@@ -124,6 +122,7 @@ impl Context {
 
     /// As `text_of` without flattening a concatenation.
     pub(super) fn text_raw(&self, v: &Value) -> Option<Text> {
+        if let Some(t) = v.with_text(Text::clone) { return Some(t); }
         match &v.payload()?.borrow().kind {
             Kind::Text(t) => Some(t.clone()),
             _ => None,
@@ -159,6 +158,7 @@ impl Context {
     pub(super) fn new_spelled(&self, s: &str) -> Res<Value> { make(self, s.as_bytes()) }
 
     pub(super) fn text_units(&self, v: &Value) -> usize {
+        if let Some(s) = super::Short::of(v.word()) { return units_in(s.mode(), s.bytes()); }
         self.text_of(v).map_or(0, |t| t.units())
     }
 
@@ -204,11 +204,42 @@ impl Context {
         make(self, &out)
     }
 
-    /// Two long texts as a lazy concatenation, so a loop that appends to a text neither copies
-    /// nor revalidates the whole of it on every step. Both are valid in the same spelling, so
-    /// the join is valid unless it puts the halves of a surrogate pair side by side.
+    /// Two texts joined without revalidating them: long ones as a lazy concatenation, so a loop
+    /// that appends to a text does not copy the whole of it on every step, short ones in one
+    /// copy. Both are valid in the same spelling, so the join is valid unless it puts the
+    /// halves of a surrogate pair side by side.
     fn lazy_join(&self, a: &Value, b: &Value) -> Res<Option<Value>> {
         let (Some(x), Some(y)) = (self.text_raw(a), self.text_raw(b)) else { return Ok(None) };
+        self.join_pair(&x, &y)
+    }
+
+    /// Two texts of the module's spelling joined, or None for anything else.
+    pub(super) fn join_plain(&self, a: &Value, b: &Value) -> Option<Res<Value>> {
+        let mode = self.rules().units();
+        if mode == UTF16 { return None; }
+        if a.tag() == abi::SHORT || b.tag() == abi::SHORT {
+            return with_plain_bytes(a, mode, |x| with_plain_bytes(b, mode, |y| self.join_bytes(mode, x, y))).flatten();
+        }
+        let plain = |w: Word| w.tag == abi::TEXT && w.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) == mode;
+        if !plain(a.word()) || !plain(b.word()) { return None; }
+        // SAFETY: `a` and `b` own their texts while they are borrowed.
+        let (x, y) = unsafe { (super::text_view(a.word()), super::text_view(b.word())) };
+        self.join_pair(&x, &y).transpose()
+    }
+
+    fn join_bytes(&self, mode: u32, x: &[u8], y: &[u8]) -> Res<Value> {
+        if x.len() + y.len() > self.text_budget() { return self.exhausted(); }
+        if x.len() + y.len() <= abi::SHORT_BYTES {
+            let mut both = [0u8; abi::SHORT_BYTES];
+            both[..x.len()].copy_from_slice(x);
+            both[x.len()..x.len() + y.len()].copy_from_slice(y);
+            if let Some(v) = Value::short(mode, &both[..x.len() + y.len()]) { return Ok(v); }
+        }
+        let Some(buffer) = crate::string::StrCore::try_concat(x, y) else { return self.exhausted() };
+        alloc_text(self, Text { mode, buffer, symbol: false })
+    }
+
+    fn join_pair(&self, x: &Text, y: &Text) -> Res<Option<Value>> {
         if x.mode != y.mode { return Ok(None); }
         if x.buffer.len() + y.buffer.len() > self.text_budget() { return self.exhausted(); }
         let bits = if x.mode == UTF16 {
@@ -218,7 +249,9 @@ impl Context {
         } else {
             0
         };
-        let Some(buffer) = crate::string::StrCore::cons_with(&x.buffer, &y.buffer, || Some(bits)) else { return Ok(None) };
+        let joined = crate::string::StrCore::cons_with(&x.buffer, &y.buffer, || Some(bits))
+            .or_else(|| crate::string::StrCore::try_concat(x.buffer.as_bytes(), y.buffer.as_bytes()));
+        let Some(buffer) = joined else { return self.exhausted() };
         alloc_text(self, Text { mode: x.mode, buffer, symbol: false }).map(Some)
     }
 
@@ -253,14 +286,123 @@ impl Context {
 
     /// The text of a value. `quoted` selects the representation that reads back as a literal.
     /// Byte text that is not UTF-8 loses its invalid bytes; use `display_bytes` to keep them.
+    /// The text value a value displays as, as [`Context::display`] spells it.
+    pub(super) fn display_text(&self, v: &Value, quoted: bool) -> Res<Value> {
+        // Numbers display in ASCII, which reads the same in every unit mode: no check needed.
+        if is_number(v) {
+            let mode = self.rules().units();
+            let made = self.with_shown(|shown| {
+                push_shown(self, v.word(), shown);
+                Value::short(mode, shown.as_bytes()).map(Ok).or_else(|| Text::new(mode, shown.as_bytes()).map(Err))
+            });
+            return match made { Some(Ok(v)) => Ok(v), Some(Err(t)) => alloc_text(self, t), None => self.exhausted() };
+        }
+        let s = self.display(v, quoted)?;
+        self.new_text(&s)
+    }
+
+    /// Run `f` with the empty buffer numbers are spelled in.
+    fn with_shown<T>(&self, f: impl FnOnce(&mut String) -> T) -> T {
+        let mut shown = core::mem::take(&mut *self.state().shown.borrow_mut());
+        shown.clear();
+        let out = f(&mut shown);
+        *self.state().shown.borrow_mut() = shown;
+        out
+    }
+
+    /// The texts and plain numbers of registers `first..first + count` joined into one text, as
+    /// [`Context::concat`] joins them but without its copies. None when a register holds anything
+    /// else, a text of another spelling or a symbol, or when the module counts UTF-16 units.
+    pub(super) fn concat_quick(&self, r: &Regs, first: u32, count: u32) -> Option<Res<Value>> {
+        const MOST: usize = 8;
+        if count < 2 || count as usize > MOST { return None; }
+        let mode = self.rules().units();
+        if mode == UTF16 { return None; }
+        let mut texts: [Option<core::mem::ManuallyDrop<Text>>; MOST] = [const { None }; MOST];
+        let mut shorts: [Option<super::Short>; MOST] = [None; MOST];
+        for i in 0..count as usize {
+            let word = r.word(first + i as u32);
+            if number_tag(word.tag) { continue; }
+            if let Some(s) = super::Short::of(word) {
+                if s.mode() != mode { return None; }
+                shorts[i] = Some(s);
+                continue;
+            }
+            if word.tag != abi::TEXT || word.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return None; }
+            // SAFETY: the register owns its text until the result is stored.
+            texts[i] = Some(unsafe { super::text_view(word) });
+        }
+        if let (2, Some(x), Some(y)) = (count, &texts[0], &texts[1]) {
+            return self.join_pair(x, y).transpose();
+        }
+        Some(self.with_shown(|shown| {
+            let mut ends = [0usize; MOST];
+            for i in 0..count as usize {
+                if texts[i].is_none() && shorts[i].is_none() { push_shown(self, r.word(first + i as u32), shown); }
+                ends[i] = shown.len();
+            }
+            let mut slices: [&[u8]; MOST] = [&[]; MOST];
+            let (mut start, mut total) = (0, 0usize);
+            for i in 0..count as usize {
+                slices[i] = match &texts[i] {
+                    Some(t) if !t.buffer.try_flatten() => return self.exhausted(),
+                    Some(t) => t.buffer.as_bytes(),
+                    None => match &shorts[i] {
+                        Some(s) => s.bytes(),
+                        None => &shown.as_bytes()[start..ends[i]],
+                    },
+                };
+                start = ends[i];
+                total = total.saturating_add(slices[i].len());
+            }
+            if total > self.text_budget() { return self.exhausted(); }
+            if total <= abi::SHORT_BYTES {
+                let mut all = [0u8; abi::SHORT_BYTES];
+                let mut at = 0;
+                for s in &slices[..count as usize] { all[at..at + s.len()].copy_from_slice(s); at += s.len(); }
+                if let Some(v) = Value::short(mode, &all[..at]) { return Ok(v); }
+            }
+            let Some(buffer) = crate::string::StrCore::try_concat_n(&slices[..count as usize]) else { return self.exhausted() };
+            alloc_text(self, Text { mode, buffer, symbol: false })
+        }))
+    }
+
     pub(super) fn display(&self, v: &Value, quoted: bool) -> Res<String> {
         let bytes = self.display_bytes(v, quoted)?;
         Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 }
 
-fn is_number(v: &Value) -> bool {
-    matches!(v.tag(), abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32)
+fn is_number(v: &Value) -> bool { number_tag(v.tag()) }
+
+/// Run `f` on the bytes of a text of unit mode `mode` that is no symbol, held in its word or flat in
+/// its buffer. None for anything else.
+fn with_plain_bytes<T>(v: &Value, mode: u32, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    let word = v.word();
+    if let Some(s) = super::Short::of(word) { return (s.mode() == mode).then(|| f(s.bytes())); }
+    if word.tag != abi::TEXT || word.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return None; }
+    // SAFETY: `v` owns its text while `f` runs.
+    let text = unsafe { super::text_view(word) };
+    text.buffer.try_flatten().then(|| f(text.buffer.as_bytes()))
+}
+
+fn number_tag(tag: u32) -> bool { matches!(tag, abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32) }
+
+/// How a number displays, or None for anything else.
+fn number_shown(ctx: &Context, v: &Value) -> Option<String> {
+    let mut out = String::new();
+    push_shown(ctx, v.word(), &mut out).then_some(out)
+}
+
+/// Append how the number in `word` displays. False for anything else.
+fn push_shown(ctx: &Context, word: Word, out: &mut String) -> bool {
+    match word.tag {
+        abi::INT | abi::INT32 => number::push_integer(out, word.bits as i64),
+        abi::NUM => number::push_number(out, f64::from_bits(word.bits), ctx.rules().format()),
+        abi::FLOAT32 => out.push_str(&number::format_float32(f32::from_bits(word.bits as u32), ctx.rules().format())),
+        _ => return false,
+    }
+    true
 }
 
 struct Show<'a> {
@@ -299,12 +441,7 @@ impl Show<'_> {
             abi::NULL => self.word(abi::ON_NULL, "null"),
             abi::BOOL if v.as_bool() == Some(true) => self.word(abi::ON_TRUE, "true"),
             abi::BOOL => self.word(abi::ON_FALSE, "false"),
-            abi::INT | abi::INT32 => self.put(number::format_integer(v.word().bits as i64).as_bytes()),
-            abi::NUM => self.put(number::format_number(v.as_num().unwrap_or(f64::NAN), self.ctx.rules().format()).as_bytes()),
-            abi::FLOAT32 => {
-                let n = f32::from_bits(v.word().bits as u32);
-                self.put(number::format_float32(n, self.ctx.rules().format()).as_bytes())
-            }
+            abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => self.put(number_shown(self.ctx, v).unwrap_or_default().as_bytes()),
             abi::NATIVE => {
                 let mut s = spell(self.ctx, abi::ON_FUNCTION, "function");
                 s.extend_from_slice(b": builtin");
@@ -376,7 +513,7 @@ impl Show<'_> {
                 if self.style == DisplayStyle::Plain && !quoted { return self.opaque(v, "table"); }
                 if literal && kind == Some(abi::CLASS) {
                     let named = ctx.state().module.kind_names.iter().any(|(k, c)| *k == abi::NAME_CLASS && *c != abi::NONE);
-                    let class = v.with_table(|t| t.name.clone()).and_then(|n| ctx.text_of(&n).map(|t| t.bytes().to_vec()));
+                    let class = v.read_table(|t| t.name.clone()).and_then(|n| ctx.text_of(&n).map(|t| t.bytes().to_vec()));
                     if let (true, Some(class)) = (named, class) {
                         let mut s = b"<".to_vec();
                         s.extend(spell(ctx, abi::NAME_CLASS, "class"));
@@ -486,7 +623,7 @@ impl Show<'_> {
         let result = (|| {
             let iterator = ctx.iterate(v, 1)?;
             let keys = drain(ctx, &iterator)?;
-            if keys.is_empty() && self.style == DisplayStyle::Bracketed { return self.put(b"{ }"); }
+            if keys.is_empty() && self.style == DisplayStyle::Bracketed { return self.put(b"{  }"); }
             self.put(if self.style == DisplayStyle::Bracketed { &b"{ "[..] } else { &b"{"[..] })?;
             for (i, k) in keys.iter().enumerate() {
                 if i > 0 { self.put(b", ")?; }
@@ -594,6 +731,7 @@ pub(super) fn to_symbol(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 /// Whether the value is a symbol.
 pub(super) fn is_symbol(v: &Value) -> bool {
+    if v.tag() == abi::TEXT { return v.word().aux & abi::TEXT_SYMBOL != 0; }
     v.payload().is_some_and(|p| matches!(&p.borrow().kind, Kind::Text(t) if t.symbol))
 }
 
@@ -666,6 +804,10 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
         I::TextStartsWith => edge(ctx, args, true),
         I::TextEndsWith => edge(ctx, args, false),
         I::TextSplit => split(ctx, args),
+        I::TextSplitMax => {
+            let by_splits = [arg(args, 0), arg(args, 1), arg(args, 2), Value::bool(true)];
+            split(ctx, &by_splits)
+        }
         I::TextSplitWhitespace => split_whitespace(ctx, args),
         I::TextSplitLines => split_lines(ctx, args),
         I::TextJoin => join(ctx, args),
@@ -707,8 +849,8 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
         I::NumberToPrecision => to_precision(ctx, args),
         I::ToSymbol => to_symbol(ctx, args),
         I::TypeLabelClassName => {
-            let class = arg(args, 0).with_table(|t| t.name.clone()).unwrap_or(Value::NIL);
-            let name = class.with_table(|t| t.name.clone()).unwrap_or(Value::NIL);
+            let class = arg(args, 0).read_table(|t| t.name.clone()).unwrap_or(Value::NIL);
+            let name = class.read_table(|t| t.name.clone()).unwrap_or(Value::NIL);
             if name.is_nil() { ctx.new_text("") } else { Ok(name) }
         }
         I::NumberToRadix => to_radix(ctx, args),
@@ -960,22 +1102,37 @@ fn join(ctx: &Context, args: &[Value]) -> Res<Value> {
         (arg(args, 0), opt_text(ctx, args, 1)?)
     };
     let style = ctx.rules().display();
+    let mode = ctx.rules().units();
     let default: &[u8] = if style == DisplayStyle::Join { b"," } else { b"" };
     let sep_bytes = sep.as_ref().map_or(default, |s| s.bytes());
-    let mut out = Vec::new();
-    let all = snapshot(ctx, &items)?;
     let strict = super::library::strict_calls(ctx);
+    let whole = !strict || (opt(args, 2).is_none() && opt(args, 3).is_none());
+    if whole && mode != UTF16 && sep.as_ref().is_none_or(|s| s.mode == mode) {
+        let budget = ctx.text_budget();
+        match with_sequence(ctx, &items, |all| join_texts(all, sep_bytes, mode, budget))? {
+            Some(Some(buffer)) => return alloc_text(ctx, Text { mode, buffer, symbol: false }),
+            Some(None) => return ctx.exhausted(),
+            None => {}
+        }
+    }
+    let all = snapshot(ctx, &items)?;
     let (from, to) = if strict {
         inclusive(ctx, all.len(), opt_int(ctx, args, 2)?, opt_int(ctx, args, 3)?)
     } else {
         (0, all.len())
     };
+    // Texts of the module's spelling and numbers, which show in ASCII, join into a valid text,
+    // except that UTF-16 may join the halves of a pair.
+    let mut valid = mode != UTF16 && sep.as_ref().is_none_or(|s| s.mode == mode);
+    let mut pieces = Vec::new();
+    reserve(ctx, &mut pieces, to - from)?;
+    let mut total = 0usize;
     for (i, e) in all[from..to].iter().enumerate() {
         let piece = match ctx.text_of(e) {
-            Some(t) => t.bytes().to_vec(),
-            None if is_number(e) => ctx.display_bytes(e, false)?,
-            None if e.is_empty() && style == DisplayStyle::Join => Vec::new(),
-            None if style == DisplayStyle::Join => ctx.display_bytes(e, false)?,
+            Some(t) => { valid &= t.mode == mode; Piece::Text(t) }
+            None if is_number(e) => Piece::Shown(ctx.display_bytes(e, false)?),
+            None if e.is_empty() && style == DisplayStyle::Join => Piece::Shown(Vec::new()),
+            None if style == DisplayStyle::Join => { valid = false; Piece::Shown(ctx.display_bytes(e, false)?) }
             None if strict => {
                 return ctx.detail(TYPE, &alloc::format!("invalid value (at index {}) in table for 'concat'", from + i + 1));
             }
@@ -984,12 +1141,76 @@ fn join(ctx: &Context, args: &[Value]) -> Res<Value> {
                 return ctx.detail(TYPE, &alloc::format!("sequence item {i}: expected str instance, {kind} found"));
             }
         };
-        reserve(ctx, &mut out, piece.len() + sep_bytes.len())?;
-        if i > 0 { out.extend_from_slice(sep_bytes); }
-        out.extend_from_slice(&piece);
-        if out.len() > ctx.text_budget() { return ctx.exhausted(); }
+        total = total.saturating_add(piece.bytes().len() + if i > 0 { sep_bytes.len() } else { 0 });
+        if total > ctx.text_budget() { return ctx.exhausted(); }
+        pieces.push(piece);
     }
-    make(ctx, &out)
+    let mut parts = Vec::new();
+    reserve(ctx, &mut parts, pieces.len() * 2)?;
+    for (i, piece) in pieces.iter().enumerate() {
+        if i > 0 && !sep_bytes.is_empty() { parts.push(sep_bytes); }
+        parts.push(piece.bytes());
+    }
+    if !valid {
+        let mut out = Vec::new();
+        reserve(ctx, &mut out, total)?;
+        for part in &parts { out.extend_from_slice(part); }
+        return make(ctx, &out);
+    }
+    let Some(buffer) = crate::string::StrCore::try_concat_n(&parts) else { return ctx.exhausted() };
+    alloc_text(ctx, Text { mode, buffer, symbol: false })
+}
+
+/// `all` joined by `sep` when every one is a text of the spelling `mode`, or None. Some(None)
+/// when the result would pass `budget` or memory ran out.
+fn join_texts(all: &[Value], sep: &[u8], mode: u32, budget: usize) -> Option<Option<crate::string::StrCore>> {
+    let mut total = sep.len().saturating_mul(all.len().saturating_sub(1));
+    for v in all {
+        let word = v.word();
+        if let Some(s) = super::Short::of(word) {
+            if s.mode() != mode { return None; }
+            total = total.saturating_add(s.bytes().len());
+            continue;
+        }
+        if word.tag != abi::TEXT || word.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return None; }
+        // SAFETY: the borrowed sequence owns its texts.
+        let text = unsafe { super::text_view(word) };
+        if !text.buffer.try_flatten() { return Some(None); }
+        total = total.saturating_add(text.buffer.len());
+    }
+    if total > budget { return Some(None); }
+    Some(crate::string::StrCore::try_filled(total, |out| {
+        let mut at = 0;
+        for (i, v) in all.iter().enumerate() {
+            if i > 0 {
+                out[at..at + sep.len()].copy_from_slice(sep);
+                at += sep.len();
+            }
+            if let Some(s) = super::Short::of(v.word()) {
+                let bytes = s.bytes();
+                out[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+                continue;
+            }
+            // SAFETY: as above.
+            let text = unsafe { super::text_view(v.word()) };
+            let bytes = text.buffer.as_bytes();
+            out[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        }
+    }))
+}
+
+/// One piece of a join: a text, or the bytes a value shows as.
+enum Piece {
+    Text(Text),
+    Shown(Vec<u8>),
+}
+
+impl Piece {
+    fn bytes(&self) -> &[u8] {
+        match self { Self::Text(t) => t.bytes(), Self::Shown(b) => b }
+    }
 }
 
 fn replace(ctx: &Context, args: &[Value], first_only: bool) -> Res<Value> {
@@ -1744,6 +1965,7 @@ fn parse_number(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn parse_failed(ctx: &Context, args: &[Value], at: usize) -> Res<Value> {
     match args.get(at) {
         Some(fallback) => Ok(fallback.clone()),
+        None if ctx.rules().has(Rules::UNPARSABLE_IS_ZERO) => Ok(if at == 3 { Value::int(0) } else { Value::num(0.0) }),
         None => no_number(ctx),
     }
 }

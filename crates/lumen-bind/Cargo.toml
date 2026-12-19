@@ -10,22 +10,28 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"] }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["portable-bigint", "native"] }
 lumen-bind-macros = { path = "macros" }
 
 [features]
+default = ["std"]
+# Without `std` the crate is `no_std + alloc`.
+std = ["lumen-common/hosted"]
 # Compiler-side freestanding C declarations, independent of hosted adapters.
 freestanding = []
 integer-output = ["freestanding"]
 # The macros record each parameter's, result's and constant's static type ([`Ty`]) in the
 # descriptors; without it every type reads as `Ty::Any`.
 types = []
+# The `signature` module: what a module declares as JSON text, for compilers that resolve names
+# and check calls before the module exists.
+signature = ["lumen-common/json"]
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-lumen-bind = { path = ".", features = ["types"] }
+lumen-bind = { path = ".", features = ["types", "signature"] }
 lumen-js = { path = "../lumen-js", default-features = false, features = ["embed", "compiler"] }
 lumen-py = { path = "../lumen-py" }
 lumen-luau = { path = "../lumen-luau" }

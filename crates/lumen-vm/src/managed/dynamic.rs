@@ -19,6 +19,8 @@ use alloc::vec::Vec;
 mod arith;
 #[cfg(feature = "aot-bigint")]
 mod big;
+#[cfg(feature = "aot-bind")]
+pub mod bind;
 #[cfg(feature = "aot-buffer")]
 mod bytes;
 mod call;
@@ -58,6 +60,28 @@ pub type Res<T> = Result<T, u32>;
 #[derive(Debug)]
 pub struct Value(Word);
 
+/// The text of a TEXT word, without counting another owner: it never drops the buffer.
+///
+/// # Safety
+/// Something owns the word's text for as long as the view is used.
+pub(super) unsafe fn text_view(word: Word) -> core::mem::ManuallyDrop<Text> {
+    core::mem::ManuallyDrop::new(Text {
+        mode: word.aux & abi::TEXT_MODE,
+        buffer: crate::string::StrCore::from_raw(word.bits as usize as *const u8),
+        symbol: word.aux & abi::TEXT_SYMBOL != 0,
+    })
+}
+
+/// The bytes of a text held in its word (see [`abi::SHORT`]).
+#[derive(Clone, Copy)]
+pub(super) struct Short([u8; 8]);
+
+impl Short {
+    pub(super) fn of(word: Word) -> Option<Self> { (word.tag == abi::SHORT).then(|| Self(word.bits.to_le_bytes())) }
+    pub(super) fn mode(&self) -> u32 { u32::from(self.0[7] >> 4) }
+    pub(super) fn bytes(&self) -> &[u8] { &self.0[..usize::from(self.0[7] & 15)] }
+}
+
 impl Value {
     pub const NIL: Self = Self(Word::NIL);
     pub const HOLE: Self = Self(Word { tag: abi::HOLE, aux: 0, bits: 0 });
@@ -65,13 +89,44 @@ impl Value {
     pub const fn num(n: f64) -> Self { Self(Word::num(n)) }
     pub const fn int(n: i64) -> Self { Self(Word::int(n)) }
     pub const fn bool(b: bool) -> Self { Self(Word::bool(b)) }
-    pub const fn plain(word: Word) -> Self { assert!(word.tag != abi::REF); Self(word) }
+    pub const fn plain(word: Word) -> Self { assert!(!abi::counted(word.tag)); Self(word) }
     pub fn object(root: Gc<Payload>) -> Self {
         Self(Word { tag: abi::REF, aux: 0, bits: Gc::into_raw(root) as usize as u64 })
     }
+    /// A text value, owning the text's buffer.
+    pub(super) fn text(text: Text) -> Self {
+        if !text.symbol && text.buffer.len() <= abi::SHORT_BYTES {
+            if let Some(v) = Self::short(text.mode, text.buffer.as_bytes()) { return v; }
+        }
+        let aux = text.mode | if text.symbol { abi::TEXT_SYMBOL } else { 0 };
+        Self(Word { tag: abi::TEXT, aux, bits: text.buffer.into_raw() as usize as u64 })
+    }
+    /// The text of `bytes` in unit mode `mode` held in its word, when it is that short.
+    pub(super) fn short(mode: u32, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > abi::SHORT_BYTES { return None; }
+        let mut all = [0u8; 8];
+        all[..bytes.len()].copy_from_slice(bytes);
+        all[7] = bytes.len() as u8 | (mode as u8) << 4;
+        Some(Self(Word { tag: abi::SHORT, aux: mode & abi::TEXT_MODE, bits: u64::from_le_bytes(all) }))
+    }
+    /// Run `f` on the text of a TEXT word, without counting another owner. A text held in its word
+    /// gets a buffer of its own for `f`.
+    pub(super) fn with_text<T>(&self, f: impl FnOnce(&Text) -> T) -> Option<T> {
+        if let Some(s) = Short::of(self.0) {
+            let text = Text { mode: s.mode(), buffer: crate::string::StrCore::try_from_bytes(s.bytes())?, symbol: false };
+            return Some(f(&text));
+        }
+        if self.0.tag != abi::TEXT { return None; }
+        // SAFETY: this value owns the buffer while `f` runs.
+        let text = unsafe { text_view(self.0) };
+        Some(f(&text))
+    }
     /// Mark a text constant with its index, which every copy of the value keeps.
     pub(super) fn name_constant(&mut self, index: usize) {
-        if let Ok(n) = u32::try_from(index + 1) { self.0.aux = n; }
+        if self.0.tag != abi::TEXT && self.0.tag != abi::SHORT { return; }
+        if let Some(n) = u32::try_from(index + 1).ok().filter(|n| *n < 1 << (32 - abi::TEXT_NAME_SHIFT)) {
+            self.0.aux = self.0.aux & ((1 << abi::TEXT_NAME_SHIFT) - 1) | n << abi::TEXT_NAME_SHIFT;
+        }
     }
     pub const fn word(&self) -> Word { self.0 }
     pub const fn tag(&self) -> u32 { self.0.tag }
@@ -120,6 +175,68 @@ impl Value {
             Kind::Dynamic(Object::Table(t)) => {
                 let out = f(t);
                 t.expose();
+                t.absent.set(0);
+                if t.flags & table::WATCHED != 0 { table::changed(); }
+                if t.scope { table::wrote(); }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+    /// Replace one plain value of this table's hashed part as [`Table::replace_plain_at`] does.
+    /// Compiled code sees the same of the table after, and every key finds the entry it found, so
+    /// unlike [`Value::with_table`] no count of changes moves.
+    pub(super) fn replace_plain_at(&self, pos: usize, key: &Value, value: Value) -> Result<Value, Value> {
+        let Some(payload) = self.payload() else { return Err(value) };
+        match &mut payload.borrow_mut().kind {
+            Kind::Dynamic(Object::Table(t)) => t.replace_plain_at(pos, key, value),
+            _ => Err(value),
+        }
+    }
+    /// Run `f` on this value's table, which added a field to the shape the table grows when it
+    /// answers. Only then is what compiled code sees of its fields refreshed.
+    pub(super) fn add_to_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+        match &mut self.payload()?.borrow_mut().kind {
+            Kind::Dynamic(Object::Table(t)) => {
+                let out = f(t)?;
+                t.expose_fields();
+                t.absent.set(0);
+                if t.flags & table::WATCHED != 0 { table::changed(); }
+                if t.scope { table::wrote(); }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+    /// Run `f` on the elements of this value's table when `takes` accepts the table. Unlike
+    /// [`Value::with_table`], only what compiled code sees of the elements is refreshed after.
+    pub(super) fn with_elements<T>(&self, takes: impl FnOnce(&Table) -> bool, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
+        match &mut self.payload()?.borrow_mut().kind {
+            Kind::Dynamic(Object::Table(t)) if takes(t) => {
+                let out = t.items.vec(f);
+                t.expose_items();
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+    /// Read this value's table. Unlike [`Value::with_table`] it leaves the table's view as it is,
+    /// which only a change needs to refresh.
+    pub fn read_table<T>(&self, f: impl FnOnce(&Table) -> T) -> Option<T> {
+        match &self.payload()?.borrow().kind {
+            Kind::Dynamic(Object::Table(t)) => Some(f(t)),
+            _ => None,
+        }
+    }
+    /// Change this value's table in a way no lookup sees, such as what it caches about itself:
+    /// unlike [`Value::with_table`], what was cached about its answers stays.
+    pub(super) fn adjust_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> {
+        match &mut self.payload()?.borrow_mut().kind {
+            Kind::Dynamic(Object::Table(t)) => {
+                let out = f(t);
+                t.expose();
+                // What the global records allow compiled code depends on the flags of the scope.
+                if t.scope { table::wrote(); }
                 Some(out)
             }
             _ => None,
@@ -132,9 +249,9 @@ impl Value {
         }
     }
     /// Table kind, or None for every other value.
-    pub fn table_kind(&self) -> Option<u32> { self.with_table(|t| t.kind) }
+    pub fn table_kind(&self) -> Option<u32> { self.read_table(|t| t.kind) }
     pub fn is_text(&self) -> bool {
-        self.payload().is_some_and(|p| matches!(p.borrow().kind, Kind::Text(_)))
+        matches!(self.0.tag, abi::TEXT | abi::SHORT) || self.payload().is_some_and(|p| matches!(p.borrow().kind, Kind::Text(_)))
     }
 }
 
@@ -142,6 +259,8 @@ impl Clone for Value {
     fn clone(&self) -> Self {
         // SAFETY: an owned reference is live.
         if let Some(h) = self.handle() { unsafe { Gc::increment_strong_count(h); } }
+        // SAFETY: as above, for the buffer a text owns.
+        if self.0.tag == abi::TEXT { unsafe { crate::string::StrCore::retain_raw(self.0.bits as usize as *const u8) } }
         Self(self.0)
     }
 }
@@ -150,6 +269,8 @@ impl Drop for Value {
     fn drop(&mut self) {
         // SAFETY: consumes exactly the count this value owns.
         if let Some(h) = self.handle() { unsafe { Gc::decrement_strong_count(h); } }
+        // SAFETY: as above, for the buffer a text owns.
+        if self.0.tag == abi::TEXT { drop(unsafe { crate::string::StrCore::from_raw(self.0.bits as usize as *const u8) }) }
     }
 }
 
@@ -157,7 +278,129 @@ impl Default for Value {
     fn default() -> Self { Self::NIL }
 }
 
-static EMPTY: abi::Direct = abi::Direct { data: 0, readable: 0, writable: 0, count: 0 };
+const _: () = assert!(
+    crate::heap::GcBox::<crate::managed::Payload>::STRONG_OFFSET == abi::STRONG_OFFSET as usize
+        && crate::heap::STRONG_STICKY == abi::STRONG_STICKY
+        && !<crate::managed::Payload as crate::heap::GcPayload>::LAST_BUT_ONE
+        && crate::string::STRONG_OFFSET == abi::STRONG_OFFSET as usize
+        && crate::string::STRONG_STICKY == abi::STRONG_STICKY
+);
+
+static EMPTY: abi::Direct = abi::Direct { data: 0, readable: 0, writable: 0, count: 0, room: 0, fields: 0, stores: 0, shape: 0, slots: 0, writes: 0, proto: 0, length: 0 };
+
+/// The function a method call site found on receivers of one shape and prototype, or on one
+/// class, while no table that lookup went through changed. Compiled code reads it as an
+/// [`abi::Method`].
+#[derive(Default)]
+#[repr(C)]
+pub(in crate::managed::dynamic) struct MethodSite {
+    /// The shape of the receivers, or zero for the one receiver `proto`.
+    pub shape: u64,
+    /// The prototype as [`abi::Direct::proto`] names it, or zero for a class.
+    pub key: u64,
+    pub function: Value,
+    pub changes: u32,
+    /// Whether the receiver is passed to the function: 1 or 0.
+    pub passes: u32,
+    /// The prototype of those receivers, or that one receiver.
+    pub proto: Value,
+    /// For a field read, one more than the slot those receivers hold the field in; else zero.
+    pub slot: u32,
+    spare: u32,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<MethodSite>() == size_of::<abi::Method>());
+    assert!(offset_of!(MethodSite, shape) == offset_of!(abi::Method, shape));
+    assert!(offset_of!(MethodSite, key) == offset_of!(abi::Method, proto));
+    assert!(offset_of!(MethodSite, function) == offset_of!(abi::Method, function));
+    assert!(offset_of!(MethodSite, changes) == offset_of!(abi::Method, changes));
+    assert!(offset_of!(MethodSite, passes) == offset_of!(abi::Method, passes));
+    assert!(offset_of!(MethodSite, proto) == offset_of!(abi::Method, owner));
+    assert!(offset_of!(MethodSite, slot) == offset_of!(abi::Method, slot));
+};
+
+/// What constructing an instance of `class` found: the prototype of its instances and the function
+/// that initializes them, or NIL, with what entering that function directly takes. Kept while no
+/// table it read changed.
+pub(in crate::managed::dynamic) struct Made {
+    pub class: Value,
+    pub changes: u32,
+    pub proto: Value,
+    pub init: Value,
+    pub plan: Option<Plan>,
+}
+
+/// What entering an initializer directly takes: its body, function index, registers with the
+/// scratch ones, parameters, and whether it reads the class it constructs.
+#[derive(Clone, Copy)]
+pub(in crate::managed::dynamic) struct Plan {
+    pub body: Body,
+    pub index: u32,
+    pub size: usize,
+    pub params: usize,
+    pub reads_target: bool,
+}
+
+/// The classes whose constructions are kept at once.
+pub(in crate::managed::dynamic) const MADE: usize = 4;
+
+/// Where the value of a global is while the globals did not change, by the constant that names it.
+/// Compiled code reads it as an [`abi::Global`].
+#[repr(C)]
+pub(in crate::managed::dynamic) struct GlobalSite {
+    pub cell: u64,
+    pub writes: u32,
+    pub replaces: u32,
+}
+
+impl Default for GlobalSite {
+    fn default() -> Self { Self { cell: 0, writes: u32::MAX, replaces: 0 } }
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<GlobalSite>() == size_of::<abi::Global>());
+    assert!(offset_of!(GlobalSite, cell) == offset_of!(abi::Global, cell));
+    assert!(offset_of!(GlobalSite, writes) == offset_of!(abi::Global, writes));
+    assert!(offset_of!(GlobalSite, replaces) == offset_of!(abi::Global, replaces));
+};
+
+/// How a call enters a closure directly: its body, the registers of its activation and where the
+/// `given` arguments from `first` go: `params` to parameters, the rest of `bound` to `extra` varargs.
+#[derive(Clone, Copy)]
+pub(in crate::managed::dynamic) struct Entry {
+    pub body: Body,
+    pub info: u32,
+    /// Registers of an activation, scratch included.
+    pub size: usize,
+    pub params: usize,
+    pub given: usize,
+    pub bound: usize,
+    pub extra: usize,
+    pub first: u32,
+    /// Whether the receiver below the callee is passed first.
+    pub passes: bool,
+}
+
+impl Entry {
+    /// The register of argument `i`.
+    pub fn source(&self, i: usize) -> u32 {
+        if self.passes && i > 0 { self.first + 1 + i as u32 } else { self.first + i as u32 }
+    }
+}
+
+/// What a call site of compiled code called last: a closure it enters directly while it calls
+/// that closure again.
+#[derive(Default)]
+pub(in crate::managed::dynamic) struct CallSite {
+    /// The closure, kept so that its address names it.
+    pub function: Value,
+    pub entry: Option<Entry>,
+    /// How often the site learned a callee. One that keeps changing is left to the general call.
+    pub learned: u32,
+}
 
 /// The view of an object without elements.
 pub(super) fn no_view() -> u64 { core::ptr::from_ref(&EMPTY) as usize as u64 }
@@ -244,9 +487,16 @@ pub struct Function {
     pub defaults: Vec<Value>,
     /// Own properties (a prototype object, attributes). NIL until used.
     pub fields: Value,
+    /// What compiled code reads of the function: `data` is the address of the captures, which
+    /// keep their place for the life of the function, or 0 without any.
+    pub captures: abi::Direct,
 }
 
 impl Function {
+    /// A closure as written: bound to no receiver, target or arguments.
+    pub fn unbound(&self) -> bool {
+        self.target.is_nil() && self.receiver.tag() == abi::HOLE && self.arguments.is_empty() && self.trailing.is_empty()
+    }
     fn edges(&self) -> impl Iterator<Item = &Value> {
         self.upvalues.iter().chain([&self.receiver, &self.target, &self.fields])
             .chain(&self.arguments).chain(&self.trailing).chain(&self.defaults)
@@ -263,29 +513,254 @@ pub struct FunctionInfo {
     pub required: u16,
     pub upvalues: u16,
     pub names: Vec<u32>,
+    /// How many of the first parameters cannot be named, and how many of the last ones can only be.
+    pub only_positional: u16,
+    pub only_named: u16,
+    /// The constant of the default of each parameter, [`abi::NONE`] for none. Without any default it is empty.
+    pub defaults: Vec<u32>,
 }
 
-/// One active compiled call. Registers start at `base` in the stack and
-/// `varargs` values sit directly below them, so the activation owns the stack
-/// range `base - varargs .. base + registers + SCRATCH`.
+/// One active compiled call, laid out as [`abi::Frame`]. Registers start at `base` in the stack
+/// and `varargs` values sit directly below them, so the activation owns the stack range
+/// `base - varargs .. base + registers + SCRATCH`.
+#[repr(C)]
 pub struct Activation {
     pub function: Value,
-    pub info: u32,
-    pub base: usize,
-    pub varargs: usize,
+    /// The class whose construction made the call, for a function with `READS_NEW_TARGET`. Otherwise NIL.
+    pub target: Value,
+    pub base: u32,
+    pub varargs: u32,
     /// Arguments the call supplied, before defaults and dropping.
-    pub given: usize,
+    pub given: u32,
+    pub info: u32,
     /// Destination register and result count operand (`c` of Call) of the
     /// call in progress, for delivering results after a suspension.
-    pub site: (u32, u32),
+    pub site: [u32; 2],
 }
 
-/// Registers past `FunctionInfo::registers` that compiled code may use.
-pub const SCRATCH: usize = 5;
+const _: () = assert!(
+    core::mem::size_of::<Activation>() == core::mem::size_of::<abi::Frame>()
+        && core::mem::offset_of!(Activation, target) == core::mem::offset_of!(abi::Frame, target)
+        && core::mem::offset_of!(Activation, base) == core::mem::offset_of!(abi::Frame, base)
+        && core::mem::offset_of!(Activation, varargs) == core::mem::offset_of!(abi::Frame, varargs)
+        && core::mem::offset_of!(Activation, given) == core::mem::offset_of!(abi::Frame, given)
+        && core::mem::offset_of!(Activation, info) == core::mem::offset_of!(abi::Frame, info)
+        && core::mem::offset_of!(Activation, site) == core::mem::offset_of!(abi::Frame, dest)
+);
+
+/// The activations, innermost last, kept in records compiled code can push and pop itself:
+/// [`abi::CallStack`] says where they and the registers are.
+pub struct Activations {
+    stack: core::cell::UnsafeCell<abi::CallStack>,
+    records: core::cell::UnsafeCell<Vec<core::mem::MaybeUninit<Activation>>>,
+    sites: core::cell::UnsafeCell<Vec<abi::Site>>,
+    flag: RefCell<()>,
+}
+
+/// The live activations, read.
+pub struct Records<'a> {
+    _flag: core::cell::Ref<'a, ()>,
+    items: &'a [Activation],
+}
+
+impl core::ops::Deref for Records<'_> {
+    type Target = [Activation];
+    fn deref(&self) -> &[Activation] { self.items }
+}
+
+/// The live activations, changed.
+pub struct RecordsMut<'a> {
+    _flag: core::cell::RefMut<'a, ()>,
+    owner: &'a Activations,
+}
+
+impl Activations {
+    fn new() -> Self {
+        let stack = abi::CallStack {
+            cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, budget: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
+            methods: 0, method_count: 0, changes: table::changes_address(),
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0,
+        };
+        Self {
+            stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
+            sites: core::cell::UnsafeCell::new(Vec::new()), flag: RefCell::new(()),
+        }
+    }
+    /// Use `cells` as the register stack, keeping `room` words for errors from direct calls.
+    fn bind(&mut self, cells: &[core::cell::UnsafeCell<Value>], room: usize, constants: &[Value]) {
+        let stack = self.stack.get_mut();
+        stack.cells = cells.as_ptr() as usize as u64;
+        stack.end = cells.len().saturating_sub(room) as u64;
+        stack.constants = constants.as_ptr() as usize as u64;
+    }
+    /// What compiled code reads and changes.
+    pub fn header(&self) -> *mut abi::CallStack { self.stack.get() }
+    /// The rule set compiled code recorded last, and set it.
+    pub fn rule_set(&self) -> u64 {
+        // SAFETY: as in `depth`.
+        unsafe { (*self.stack.get()).rules }
+    }
+    pub fn set_rule_set(&self, set: u64) {
+        // SAFETY: as in `depth`.
+        unsafe { (*self.stack.get()).rules = set }
+    }
+    fn depth(&self) -> usize {
+        // SAFETY: compiled code changes the header only while it runs, never during a borrow.
+        unsafe { (*self.stack.get()).depth as usize }
+    }
+    pub fn top(&self) -> usize {
+        // SAFETY: as in `depth`.
+        unsafe { (*self.stack.get()).top as usize }
+    }
+    pub fn set_top(&self, top: usize) {
+        // SAFETY: as in `depth`.
+        unsafe { (*self.stack.get()).top = top as u64 }
+    }
+    /// Depth of the activation whose own frame a handler added to the trace, or 0, and set it.
+    pub fn marked(&self) -> usize {
+        // SAFETY: as in `depth`.
+        unsafe { (*self.stack.get()).marked as usize }
+    }
+    pub fn set_marked(&self, depth: usize) {
+        // SAFETY: as in `depth`.
+        unsafe { (*self.stack.get()).marked = depth as u64 }
+    }
+    /// Direct calls compiled code may nest, and set it.
+    pub fn budget(&self) -> u64 {
+        // SAFETY: as in `depth`.
+        unsafe { (*self.stack.get()).budget }
+    }
+    pub fn set_budget(&self, budget: u64) {
+        // SAFETY: as in `depth`.
+        unsafe { (*self.stack.get()).budget = budget }
+    }
+    fn items(&self) -> &[Activation] {
+        // SAFETY: the records below the depth are live and initialized.
+        unsafe { core::slice::from_raw_parts((*self.records.get()).as_ptr().cast::<Activation>(), self.depth()) }
+    }
+    /// Set what compiled code finds for call site `site`. A record past the ones kept that
+    /// memory has no room for stays absent, which compiled code treats as a zero record.
+    pub fn set_site(&self, site: usize, record: abi::Site) {
+        // SAFETY: compiled code reads the records only between services, and this runs in one.
+        let sites = unsafe { &mut *self.sites.get() };
+        if sites.get(site).is_some_and(|s| (s.function, s.body, s.size, s.info) == (record.function, record.body, record.size, record.info)) { return; }
+        if sites.len() <= site {
+            if sites.try_reserve(site + 1 - sites.len()).is_err() { return; }
+            sites.resize(site + 1, abi::Site::EMPTY);
+        }
+        sites[site] = record;
+        let (at, count) = (sites.as_ptr() as usize as u64, sites.len() as u64);
+        // SAFETY: as above.
+        let stack = unsafe { &mut *self.stack.get() };
+        (stack.sites, stack.site_count) = (at, count);
+    }
+    /// Tell compiled code where the method records are now.
+    pub(in crate::managed::dynamic) fn set_methods(&self, sites: &[MethodSite]) {
+        // SAFETY: compiled code reads the header only between services, and this runs in one.
+        let stack = unsafe { &mut *self.stack.get() };
+        (stack.methods, stack.method_count) = (sites.as_ptr() as usize as u64, sites.len() as u64);
+    }
+    /// Tell compiled code where the global records are now.
+    pub(in crate::managed::dynamic) fn set_globals(&self, sites: &[GlobalSite]) {
+        // SAFETY: as for `set_methods`.
+        let stack = unsafe { &mut *self.stack.get() };
+        (stack.globals, stack.global_count) = (sites.as_ptr() as usize as u64, sites.len() as u64);
+    }
+    pub fn borrow(&self) -> Records<'_> { Records { _flag: self.flag.borrow(), items: self.items() } }
+    pub fn try_borrow(&self) -> Result<Records<'_>, core::cell::BorrowError> {
+        Ok(Records { _flag: self.flag.try_borrow()?, items: self.items() })
+    }
+    pub fn borrow_mut(&self) -> RecordsMut<'_> { RecordsMut { _flag: self.flag.borrow_mut(), owner: self } }
+}
+
+impl Drop for Activations {
+    fn drop(&mut self) {
+        let depth = self.depth();
+        for record in &mut self.records.get_mut()[..depth] {
+            // SAFETY: the record is live; the depth drops to zero below.
+            unsafe { record.assume_init_drop() };
+        }
+        self.stack.get_mut().depth = 0;
+    }
+}
+
+impl RecordsMut<'_> {
+    fn stack(&self) -> &mut abi::CallStack {
+        // SAFETY: the mutable borrow excludes every other use of the header from Rust.
+        unsafe { &mut *self.owner.stack.get() }
+    }
+    fn records(&self) -> &mut Vec<core::mem::MaybeUninit<Activation>> {
+        // SAFETY: as in `stack`.
+        unsafe { &mut *self.owner.records.get() }
+    }
+    /// Make room for `more` records. False when memory ran out.
+    pub fn try_reserve(&mut self, more: usize) -> bool {
+        let depth = self.stack().depth as usize;
+        let records = self.records();
+        if depth + more <= records.len() { return true; }
+        let wanted = (depth + more).max(records.len() * 2).max(16);
+        if records.try_reserve_exact(wanted - records.len()).is_err() { return false; }
+        records.resize_with(wanted, core::mem::MaybeUninit::uninit);
+        let (frames, room) = (records.as_ptr() as usize as u64, records.len() as u64);
+        let stack = self.stack();
+        (stack.frames, stack.room) = (frames, room);
+        true
+    }
+    /// Push an activation. False when memory ran out.
+    pub fn push(&mut self, activation: Activation) -> bool {
+        if !self.try_reserve(1) { return false; }
+        let depth = self.stack().depth as usize;
+        self.records()[depth].write(activation);
+        self.stack().depth += 1;
+        true
+    }
+    pub fn pop(&mut self) -> Option<Activation> {
+        let depth = (self.stack().depth as usize).checked_sub(1)?;
+        self.stack().depth = depth as u64;
+        // SAFETY: the record was live and no longer counts.
+        Some(unsafe { self.records()[depth].assume_init_read() })
+    }
+    /// Push every activation of `items` after room was made for them.
+    pub fn extend(&mut self, items: impl IntoIterator<Item = Activation>) {
+        for item in items { let _ = self.push(item); }
+    }
+    /// The activations from `depth` up, removed.
+    pub fn drain_from(&mut self, depth: usize) -> Vec<Activation> {
+        let live = self.stack().depth as usize;
+        let mut out = Vec::with_capacity(live.saturating_sub(depth));
+        for i in depth..live {
+            // SAFETY: each live record is read once; the depth drops below them next.
+            out.push(unsafe { self.records()[i].assume_init_read() });
+        }
+        self.stack().depth = depth.min(live) as u64;
+        out
+    }
+}
+
+impl core::ops::Deref for RecordsMut<'_> {
+    type Target = [Activation];
+    fn deref(&self) -> &[Activation] { self.owner.items() }
+}
+
+impl core::ops::DerefMut for RecordsMut<'_> {
+    fn deref_mut(&mut self) -> &mut [Activation] {
+        let depth = self.stack().depth as usize;
+        // SAFETY: the records below the depth are live; the borrow is exclusive.
+        unsafe { core::slice::from_raw_parts_mut(self.records().as_mut_ptr().cast::<Activation>(), depth) }
+    }
+}
+
+/// Registers past `FunctionInfo::registers` that compiled code may use, with the one the
+/// runtime reads: [`abi::POSITION`].
+pub const SCRATCH: usize = abi::SCRATCH as usize;
+const _: () = assert!((abi::POSITION as usize) < SCRATCH && (abi::SITE as usize) < SCRATCH);
 
 /// Immutable module data, decoded once.
 pub struct Module {
     pub rules: Rules,
+    /// The rule sets that functions and operations follow instead of `rules`: set `k` of the
+    /// compiled code is `rules` for 0, else `sets[k - 1]`. Empty for a program with one set.
+    pub sets: Vec<Rules>,
     pub constants: Vec<Value>,
     pub functions: Vec<FunctionInfo>,
     /// Sorted by kind then by constant text at open.
@@ -313,6 +788,13 @@ pub struct NameHint {
     pub global: Cell<u32>,
     /// Where a field of that name was last found in its table, or `u32::MAX`.
     pub field: Cell<u32>,
+    /// The prototype, the closed bit and the count of changes at which adding a field of that name
+    /// to an object was found to be a plain store. See [`Context::t_add_known`].
+    pub adds: RefCell<(Value, bool, u32)>,
+    /// The shape the last such add grew from, by address, and the shape it led to.
+    pub(in crate::managed::dynamic) step: RefCell<Option<(u64, alloc::rc::Rc<table::Shape>)>>,
+    /// The kind and the shape of the last literal whose first key was this name.
+    pub(in crate::managed::dynamic) literal: RefCell<Option<(u32, alloc::rc::Rc<table::Shape>)>>,
 }
 
 /// Mutable state of this tier. Present after `lumen_v1_module_open`.
@@ -322,18 +804,21 @@ pub struct State {
     pub globals: Value,
     /// Fixed capacity, so register addresses stay stable during a call.
     pub stack: Box<[core::cell::UnsafeCell<Value>]>,
-    pub top: Cell<usize>,
-    pub activations: RefCell<Vec<Activation>>,
+    pub activations: Activations,
     pub pack: RefCell<Vec<Value>>,
     /// The thrown value while THROWN_VALUE is pending.
     pub raised: RefCell<Value>,
     /// Names of the traced frames the pending exception left, innermost first.
     pub frames: RefCell<Vec<Value>>,
-    /// Depth of the activation whose own frame a handler just added to the trace, or 0.
-    pub here: Cell<usize>,
+    /// Where numbers are spelled on their way into a text, kept to spare an allocation each.
+    pub shown: RefCell<alloc::string::String>,
     /// Named arguments for the next activation of a function that takes both varargs and a
     /// named-argument map. NIL when there are none.
     pub named: RefCell<Value>,
+    /// The class being constructed while the constructor is about to be entered, when `constructing`.
+    /// The first activation takes it.
+    pub target: RefCell<Value>,
+    pub constructing: Cell<bool>,
     /// A failure was recorded by `RecordFailure`: the host entry that returns next reports it.
     pub failed: Cell<bool>,
     /// The first message `RecordFailure` was given.
@@ -355,12 +840,35 @@ pub struct State {
     pub native: Cell<u32>,
     /// Counts the changes to classes that invalidate the guard bits cached in their tables.
     pub epoch: Cell<u32>,
+    /// The empty shapes that maps and objects grow their fields from.
+    pub(in crate::managed::dynamic) roots: [alloc::rc::Rc<table::Shape>; 2],
+    /// The shape of each layout constant, by its index, which the program keeps until it ends.
+    pub(in crate::managed::dynamic) layouts: RefCell<Vec<Option<alloc::rc::Rc<table::Shape>>>>,
+    /// What each method call site of compiled code found last, by site.
+    pub(in crate::managed::dynamic) methods: RefCell<Vec<MethodSite>>,
+    /// What each global compiled code read was, by the constant naming it.
+    pub(in crate::managed::dynamic) global_sites: RefCell<Vec<GlobalSite>>,
+    /// The text `prototype`, made once for languages whose instances inherit from that field.
+    pub(in crate::managed::dynamic) prototype: RefCell<Value>,
+    /// The constructions kept last, the newest first.
+    pub(in crate::managed::dynamic) made: RefCell<Vec<Made>>,
+    /// What each call site of compiled code called last, by site.
+    pub(in crate::managed::dynamic) calls: RefCell<Vec<CallSite>>,
     /// What the generator that just finished returned, for the STOPPED error that reports it.
     pub returned: RefCell<Value>,
     /// The key a missing-key error is about, for the error object that reports it.
     pub culprit: RefCell<Value>,
     #[cfg(feature = "aot-fiber")]
     pub fibers: fiber::Scheduler,
+    /// The native modules the program asked for.
+    #[cfg(feature = "aot-bind")]
+    pub bound: bind::Bound,
+}
+
+impl State {
+    /// The first register no activation holds.
+    pub fn top(&self) -> usize { self.activations.top() }
+    pub fn set_top(&self, top: usize) { self.activations.set_top(top) }
 }
 
 impl Context {
@@ -368,7 +876,21 @@ impl Context {
     pub(super) fn state(&self) -> &State {
         self.dynamic.get().expect("no open module")
     }
-    pub(super) fn rules(&self) -> Rules { self.state().module.rules }
+    /// The rules of the operation that runs: those the innermost activation recorded, or the
+    /// module's when the program has one set or nothing runs.
+    #[inline]
+    pub(super) fn rules(&self) -> Rules {
+        let state = self.state();
+        if state.module.sets.is_empty() { state.module.rules } else { self.recorded_rules(state) }
+    }
+    #[cold]
+    fn recorded_rules(&self, state: &State) -> Rules {
+        let module = &state.module;
+        match state.activations.rule_set() {
+            0 => module.rules,
+            k => module.sets.get(k as usize - 1).copied().unwrap_or(module.rules),
+        }
+    }
     pub(super) fn constant(&self, index: u32) -> &Value { &self.state().module.constants[index as usize] }
 
     /// Raise a runtime error of this kind.
@@ -434,8 +956,9 @@ impl Context {
     /// What is remembered about a text that is a constant of the module, with its index.
     #[inline]
     pub(super) fn name_hint(&self, name: &Value) -> Option<(u32, &NameHint)> {
-        if name.0.tag != abi::REF || name.0.aux == 0 { return None; }
-        let (index, module) = (name.0.aux - 1, &self.state().module);
+        let n = name.0.aux >> abi::TEXT_NAME_SHIFT;
+        if !matches!(name.0.tag, abi::TEXT | abi::SHORT) || n == 0 { return None; }
+        let (index, module) = (n - 1, &self.state().module);
         let same = module.constants.get(index as usize).is_some_and(|c| c.same(name));
         Some((index, module.hints.get(index as usize).filter(|_| same)?))
     }
@@ -451,13 +974,29 @@ impl Context {
             payload.view = match &mut payload.kind {
                 Kind::Dynamic(Object::Table(t)) => t.expose(),
                 Kind::Dynamic(Object::Cell(v)) => core::ptr::from_mut(v) as usize as u64 | 1,
+                Kind::Dynamic(Object::Function(f)) => {
+                    f.captures = abi::Direct { data: if f.upvalues.is_empty() { 0 } else { f.upvalues.as_ptr() as usize as u64 }, ..abi::Direct::default() };
+                    core::ptr::from_ref(&f.captures) as usize as u64
+                }
                 _ => no_view(),
             };
         }
         Ok(Value::object(root))
     }
     pub(super) fn new_table(&self, table: Table) -> Res<Value> {
-        self.object(Object::Table(self.boxed(table)?))
+        self.new_boxed_table(self.boxed(table)?)
+    }
+    /// A new table of `kind` that `fill` sets up where it stays, with no copy of the table.
+    pub(super) fn new_table_with(&self, kind: u32, fill: impl FnOnce(&mut Table)) -> Res<Value> {
+        let mut table = self.boxed(Table::new(kind))?;
+        fill(&mut table);
+        self.new_boxed_table(table)
+    }
+    pub(super) fn new_boxed_table(&self, mut table: Box<Table>) -> Res<Value> {
+        let rules = self.rules();
+        table.counted = table::counts_array(table.kind, rules);
+        table.appends = table.counted && !rules.has(Rules::PROTOTYPE_FIELD);
+        self.object(Object::Table(table))
     }
     pub(super) fn new_list(&self, kind: u32, items: Vec<Value>) -> Res<Value> {
         self.new_table(Table::from_items(kind, items))

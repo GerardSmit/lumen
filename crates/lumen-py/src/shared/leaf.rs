@@ -116,7 +116,7 @@ pub(super) unsafe extern "C" fn int_bits_leaf(_lang: *mut u8, proto: *const u8, 
 /// Whether [`int_bits_leaf`] covers binary operator index `k`.
 pub(super) fn is_bits(k: u8) -> bool {
     matches!(
-        super::translate::binop_of(k),
+        super::ext::binop_of(k),
         crate::ast::BinOp::BitAnd | crate::ast::BinOp::BitOr | crate::ast::BinOp::BitXor | crate::ast::BinOp::LShift | crate::ast::BinOp::RShift
     )
 }

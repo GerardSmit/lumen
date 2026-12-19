@@ -46,6 +46,7 @@ pub mod aot;
 #[cfg(feature = "llvm")]
 pub mod llvm;
 mod analyze;
+mod emit;
 mod helpers;
 mod hint;
 mod layout;
@@ -1128,10 +1129,8 @@ const _: () = assert!(VALUE_LAYOUT.size == 16 && VALUE_LAYOUT.tag_offset == 0);
 pub(super) struct Native {
     _keep: Box<dyn std::any::Any>,
     entry: usize,
-    /// Log the first observed transfer into this image or LLVM body.
+    /// Log the first observed transfer into this image.
     log_image_entry: Cell<bool>,
-    #[cfg(feature = "llvm")]
-    llvm: bool,
     /// An OSR-only region, with no function entry or direct-call target.
     trace: bool,
     /// Another independent trace of this prototype. The compile budget bounds
@@ -1182,11 +1181,6 @@ impl Native {
     fn log_first_entry(&self, name: &str, entry: u32) {
         if self.log_image_entry.get() {
             self.log_image_entry.set(false);
-            #[cfg(feature = "llvm")]
-            if self.llvm {
-                log(format_args!("{name}: entered LLVM code"));
-                return;
-            }
             log(format_args!("entering native image for {name} (entry {entry})"));
         }
     }
@@ -1256,12 +1250,6 @@ pub struct ProtoJit {
     /// directly) and the constants it runs against.
     pub(super) dentry: Cell<usize>,
     pub(super) dconsts: Cell<usize>,
-    /// Per-instance imports for LLVM code, owned by its Native::_keep.
-    #[cfg(feature = "llvm")]
-    pub(super) llvm_imports: Cell<usize>,
-    /// Avoid repeating a failed module lookup while an entry waits for inlining.
-    #[cfg(feature = "llvm")]
-    llvm_missed: Cell<bool>,
     /// Code replaced or retired. Native activations do not hold a reference to code they called
     /// directly, so it is kept until the prototype dies (at most `MAX_COMPILES` per prototype).
     old: RefCell<Vec<Rc<Native>>>,
@@ -1490,10 +1478,6 @@ pub(super) fn backend_available<L: Lang>() -> bool {
     if !L::JIT.is_some_and(|s| !L::HAS_INT || s.int_tag.is_some()) {
         return false;
     }
-    #[cfg(feature = "llvm")]
-    if llvm::enabled() {
-        return true;
-    }
     native::has_backend()
 }
 
@@ -1508,13 +1492,6 @@ fn enabled<L: Lang>(lang: &L) -> bool {
 #[inline(never)]
 pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
     let st = p.tier.fstate.get();
-    #[cfg(feature = "llvm")]
-    if st == FS_PENDING && p.jit.compiles.get() == 0 && !p.debug.locked()
-        && enabled(lang) && (lang.jit_mode() != JitMode::AotOnly || llvm::linked())
-        && llvm::try_install(lang, p)
-    {
-        return true;
-    }
     if st != FS_CODE {
         lang.hot_entry(p);
         if L::INLINE_CALLS && p.inlined.is_none() {
@@ -1820,23 +1797,7 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
         // PC are valid, and no guard failed. Recording this as an OSR
         // miss can retire an otherwise healthy hot loop.
         th.frames.last_mut().expect("suspended native frame").pc = pc as u32;
-        #[cfg(feature = "llvm")]
-        if native.llvm {
-            llvm::stats::exit("", pc, EXIT_SUSPEND);
-        }
         return Outcome::Resume;
-    }
-    #[cfg(feature = "llvm")]
-    if native.llvm {
-        // A fast return may already have released the last reference to
-        // the original prototype. Resume PCs describe the live innermost
-        // frame, possibly a direct callee of the entry we started with.
-        let name = if matches!(kind, EXIT_RESUME | EXIT_ENTRY_FAIL) {
-            th.frames.last().map_or("", |inner| inner.proto().name.as_ref())
-        } else {
-            ""
-        };
-        llvm::stats::exit(name, pc, kind);
     }
     if kind == EXIT_DONE {
         return Outcome::Returned(f.func as usize, f.want as usize);
@@ -2218,10 +2179,6 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         }
     };
     let _pause = Pause::after_this();
-    #[cfg(feature = "llvm")]
-    if j.compiles.get() == 0 && llvm::try_install(lang, p) {
-        return;
-    }
     if !native::has_backend() {
         p.tier.fstate.set(FS_DEAD);
         return;
@@ -2358,7 +2315,7 @@ fn install<L: Lang>(
             let mut s = p.jit.starved.get();
             s.clear();
             p.jit.starved.set(s);
-            place_translated(p, rest, l.entry, l.keep, false);
+            place_translated(p, rest, l.entry, l.keep);
         }
         Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED => {
             let mut s = p.jit.starved.get();
@@ -2378,15 +2335,13 @@ fn install<L: Lang>(
 }
 
 /// Make `code` the native code of `p`.
-fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>, llvm: bool) {
+fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>) {
     place(
         p,
         Native {
             _keep: keep,
             entry,
-            log_image_entry: Cell::new(llvm && log_enabled()),
-            #[cfg(feature = "llvm")]
-            llvm,
+            log_image_entry: Cell::new(false),
             trace: rest.trace,
             next_trace: Default::default(),
             osr: rest.osr,

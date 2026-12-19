@@ -7,6 +7,26 @@ extern crate alloc;
 mod api;
 #[cfg(feature = "packet")]
 mod packet;
+#[cfg(feature = "native-vecmath")]
+mod vecmath;
+
+/// Offer the native modules of this build to the programs that run after this.
+#[cfg(feature = "native-vecmath")]
+#[no_mangle]
+pub extern "C" fn lumen_console_register_modules() {
+    lumen_vm::managed::dynamic::bind::register::<vecmath::vecmath::Module>();
+}
+
+/// The signatures of the native modules, which the compiler reads with `--llvm-native NAME=FILE`.
+/// Written to the file `LUMEN_NATIVE_SIGNATURES` names, when set.
+#[cfg(all(test, feature = "native-vecmath"))]
+#[test]
+fn native_module_signatures() {
+    let text = lumen_bind::signature::of::<lumen_vm::managed::dynamic::bind::Compiled, vecmath::vecmath::Module>();
+    let read = lumen_bind::signature::Module::parse_named("vecmath", &text, "pascal").unwrap();
+    assert_eq!(read.functions.len(), 8);
+    if let Ok(path) = std::env::var("LUMEN_NATIVE_SIGNATURES") { std::fs::write(path, text).unwrap(); }
+}
 
 /// Render one signed integer and its line ending for the output test host.
 ///
@@ -65,11 +85,50 @@ mod platform {
         if live == 0 { peak } else { 0 }
     }
 
+    #[cfg(feature = "class-cache")]
+    mod cache {
+        use lumen_common::classlists::{caps_within, ClassLists, CLASSES};
+
+        /// Freed blocks kept for reuse, in all. Small enough for the consoles with the least memory;
+        /// a desktop keeps enough for the strings and objects of a large batch.
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        const KEPT: usize = 128 * 1024;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        const KEPT: usize = 16 * 1024 * 1024;
+        static CAPS: [usize; CLASSES] = caps_within(KEPT);
+
+        pub(super) struct Lists(pub(super) ClassLists);
+        // SAFETY: the runtime allocates on one thread only (see console_gc.h).
+        unsafe impl Sync for Lists {}
+        pub(super) static LISTS: Lists = Lists(ClassLists::new(&CAPS, KEPT));
+    }
+
+    unsafe fn host_alloc(layout: Layout) -> *mut u8 {
+        #[cfg(feature = "class-cache")]
+        if let Some(class) = lumen_common::classlists::class_of(layout.size(), layout.align()) {
+            let kept = cache::LISTS.0.take(class);
+            if !kept.is_null() { return kept; }
+            let size = lumen_common::classlists::class_bytes(class);
+            return console_alloc(size, lumen_common::classlists::STEP);
+        }
+        console_alloc(layout.size(), layout.align())
+    }
+
+    unsafe fn host_free(p: *mut u8, layout: Layout) {
+        #[cfg(feature = "class-cache")]
+        if let Some(class) = lumen_common::classlists::class_of(layout.size(), layout.align()) {
+            if cache::LISTS.0.keep(class, p) { return; }
+            let size = lumen_common::classlists::class_bytes(class);
+            return console_free(p, size, lumen_common::classlists::STEP);
+        }
+        console_free(p, layout.size(), layout.align())
+    }
+
     struct Host;
     // SAFETY: the host implements the allocator contract in console_gc.h.
     unsafe impl GlobalAlloc for Host {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let ptr = console_alloc(layout.size(), layout.align());
+            let ptr = host_alloc(layout);
             #[cfg(feature = "allocation-metrics")]
             if !ptr.is_null() {
                 lumen_test_live_bytes += layout.size() as u32;
@@ -83,7 +142,7 @@ mod platform {
             {
                 lumen_test_live_bytes -= layout.size() as u32;
             }
-            console_free(p, layout.size(), layout.align())
+            host_free(p, layout)
         }
     }
 

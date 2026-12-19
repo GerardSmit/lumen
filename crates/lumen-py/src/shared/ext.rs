@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use lumen_vm::bytecode::{ExtCtx, ExtFlow, Thread, EXT_BASE};
 use lumen_vm::exec::Suspend;
 
-use super::translate::binop_of;
 use crate::bytecode::{UnOp, MF_ANNOTATIONS, MF_CLOSURE, MF_DEFAULTS, MF_KWDEFAULTS};
 use crate::dict::PyDict;
 use crate::object::*;
@@ -15,7 +14,17 @@ use crate::vm::{cell_name, dict_del_name, dict_get_name, dict_get_str, dict_set_
 
 pub const CHECK_BOUND: u8 = EXT_BASE;
 
-/// The local a `CHECK_BOUND` / `DEL_FAST` names (see `translate::bound_operands`).
+/// `CHECK_BOUND` / `DEL_FAST` operands for local `x` whose value is in register `r`: the local's
+/// index is `r` itself, or `b | (c - 1) << 8` when `c != 0`.
+pub(crate) fn bound_operands(x: usize, r: u8) -> (u8, u8, u8) {
+    if x == r as usize {
+        (r, 0, 0)
+    } else {
+        (r, x as u8, (x >> 8) as u8 + 1)
+    }
+}
+
+/// The local a `CHECK_BOUND` / `DEL_FAST` names (see [`bound_operands`]).
 fn local_of(a: usize, b: usize, c: usize) -> usize {
     if c == 0 {
         a
@@ -103,6 +112,8 @@ pub const ASYNC_GEN_WRAP: u8 = EXT_BASE + 73;
 pub const BEFORE_ASYNC_WITH: u8 = EXT_BASE + 74;
 /// Name ops over the frame's namespace (class bodies, module code); aux: the name constant.
 pub const LOAD_NAME: u8 = EXT_BASE + 110;
+/// With B set, `R(A)` is read for the last time: the store takes it, so that a value it replaces
+/// can go at once.
 pub const STORE_NAME: u8 = EXT_BASE + 111;
 pub const DEL_NAME: u8 = EXT_BASE + 112;
 pub const LOAD_CLASSDEREF: u8 = EXT_BASE + 113;
@@ -111,12 +122,31 @@ pub const LOAD_FROM_DICT_OR_GLOBALS: u8 = EXT_BASE + 115;
 pub const LOAD_LOCALS: u8 = EXT_BASE + 116;
 pub const SETUP_ANNOTATIONS: u8 = EXT_BASE + 117;
 pub const IMPORT_STAR: u8 = EXT_BASE + 118;
-/// `BIN_BASE + binop_index(op)`: `R(A) = R(B) op R(C)` (operators without a core op).
+/// `BIN_BASE + k`: `R(A) = R(B) op R(C)` for the operator [`binop_of`]`(k)`.
 pub const BIN_BASE: u8 = EXT_BASE + 80;
-/// `INPLACE_BASE + binop_index(op)`: `R(A) = R(B) op= R(C)`.
+/// `INPLACE_BASE + k`: `R(A) = R(B) op= R(C)`.
 pub const INPLACE_BASE: u8 = EXT_BASE + 96;
 
-// Emitted only when translating for the dynamic tier (`translate::translate_dynamic`).
+/// The operator of `BIN_BASE + k` and `INPLACE_BASE + k`.
+pub fn binop_of(k: u8) -> crate::ast::BinOp {
+    use crate::ast::BinOp;
+    [
+        BinOp::Add,
+        BinOp::Sub,
+        BinOp::Mult,
+        BinOp::MatMult,
+        BinOp::Div,
+        BinOp::Mod,
+        BinOp::Pow,
+        BinOp::LShift,
+        BinOp::RShift,
+        BinOp::BitOr,
+        BinOp::BitXor,
+        BinOp::BitAnd,
+        BinOp::FloorDiv,
+    ][k as usize]
+}
+
 /// `R(A)` = closure of the code constant `aux` over the window `R(A)..` (defaults, kwdefaults,
 /// annotations, closure tuple); `B` is the `MF_*` flags.
 pub const MAKE_FUNCTION_K: u8 = EXT_BASE + 120;
@@ -128,6 +158,9 @@ pub const GET_SUPER: u8 = EXT_BASE + 123;
 pub const SLICE_GET: u8 = EXT_BASE + 93;
 /// `R(A)[R(C):R(C+1):R(C+2)] = R(B)`.
 pub const SLICE_SET: u8 = EXT_BASE + 94;
+/// `R(A + k)` = item `k` of the iterable `R(B)`, `C` items. `aux` is zero for exactly `C`, else one
+/// more than the position of the item that takes the rest as a list.
+pub const UNPACK_FWD: u8 = EXT_BASE + 122;
 /// `R(A) = await R(A)`, then continue at `aux` like `YIELD_FROM`.
 pub const AWAIT: u8 = EXT_BASE + 95;
 /// Fail with an arity error when the call gave fewer than `A` less the length of the defaults
@@ -160,7 +193,7 @@ pub const SUPER_NEW: u8 = EXT_BASE + 127;
 /// Words of extension instruction `op`.
 pub fn ext_len(op: u8) -> usize {
     match op {
-        DEL_ATTR | DEL_GLOBAL | FOR_ITER | UNPACK_EX | WITH_EXCEPT_END | IMPORT_NAME | IMPORT_FROM | INTRINSIC2 | MATCH_LEN
+        UNPACK_FWD | DEL_ATTR | DEL_GLOBAL | FOR_ITER | UNPACK_EX | WITH_EXCEPT_END | IMPORT_NAME | IMPORT_FROM | INTRINSIC2 | MATCH_LEN
         | MATCH_SEQ_ITEM | MATCH_STAR_SLICE | MATCH_CLASS | YIELD_FROM | END_ASYNC_FOR | LOAD_NAME | STORE_NAME
         | DEL_NAME | LOAD_FROM_DICT_OR_GLOBALS | MAKE_FUNCTION_K | CALL_KW_K | GET_SUPER | AWAIT
         | BIND_DEFAULT | KW_TAKE | KW_DEFAULT => 2,
@@ -183,6 +216,15 @@ pub fn ns_of(cx: &ExtCtx<'_, Interp>) -> Obj {
 
 fn err(e: Obj) -> Value {
     Value::Obj(e)
+}
+
+/// The empty set `to` and the set or frozenset `from`, which can be copied in table order.
+fn empty_set_and_set<'v>(to: &'v Value, from: &'v Value) -> Option<(&'v RefCell<PyDict>, &'v RefCell<PyDict>)> {
+    let (Value::Obj(to), Value::Obj(from)) = (to, from) else { return None };
+    match (&to.kind, &from.kind) {
+        (Kind::Set(to), Kind::Set(from) | Kind::FrozenSet(from)) if to.borrow().is_empty() => Some((to, from)),
+        _ => None,
+    }
 }
 
 impl Interp {
@@ -309,7 +351,12 @@ impl Interp {
                 }
             }
             BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_SET_CONST | BUILD_STRING | BUILD_SLICE => {
-                let items: Vec<Value> = th.slots_mut(base + a, b).iter_mut().map(std::mem::take).collect();
+                // With `C`, the items are copied from `R(C - 1)` on; else they are taken from `R(A)` on.
+                let items: Vec<Value> = if c != 0 && matches!(op, BUILD_TUPLE | BUILD_LIST | BUILD_SET) {
+                    th.slots_mut(base + c - 1, b).to_vec()
+                } else {
+                    th.slots_mut(base + a, b).iter_mut().map(std::mem::take).collect()
+                };
                 let v = match op {
                     BUILD_TUPLE => Value::tuple(items),
                     BUILD_LIST => Value::list(items),
@@ -342,13 +389,16 @@ impl Interp {
                 set!(a, v);
             }
             BUILD_MAP => {
-                let items = th.slots_mut(base + a, 2 * b);
+                let copied = c != 0;
+                let items = th.slots_mut(base + if copied { c - 1 } else { a }, 2 * b);
                 let packed = self.sh.records.as_ref().and_then(|r| PyDict::literal(&r.hints, items));
                 let d = if let Some(dict) = packed {
-                    items.fill(Value::Unbound);
+                    if !copied {
+                        items.fill(Value::Unbound);
+                    }
                     Object::new(Kind::Dict(RefCell::new(dict)))
                 } else {
-                    let items: Vec<Value> = items.iter_mut().map(std::mem::take).collect();
+                    let items: Vec<Value> = if copied { items.to_vec() } else { items.iter_mut().map(std::mem::take).collect() };
                     let d = Object::new(Kind::Dict(RefCell::new(PyDict::new())));
                     let mut it = items.into_iter();
                     while let (Some(k), Some(v)) = (it.next(), it.next()) {
@@ -362,6 +412,11 @@ impl Interp {
                 let v = r(th, b);
                 if let Some(l) = list_of(th.slot(base + a)) {
                     l.borrow_mut().push(v);
+                } else {
+                    let s = r(th, a);
+                    if matches!(&s, Value::Obj(o) if matches!(o.kind, Kind::Set(_))) {
+                        t!(self.set_add(&s, v));
+                    }
                 }
             }
             SET_ADD => {
@@ -370,9 +425,20 @@ impl Interp {
             }
             LIST_EXTEND => {
                 let (l, v) = (r(th, a), r(th, b));
-                let items = t!(self.iterate_to_vec(&v));
-                if let Some(l) = list_of(&l) {
-                    l.borrow_mut().extend(items);
+                match &l {
+                    Value::Obj(d) if matches!(d.kind, Kind::Dict(_)) => t!(self.dict_update_from(d, &v)),
+                    _ => {
+                        let items = t!(self.iterate_to_vec(&v));
+                        if let Some(list) = list_of(&l) {
+                            list.borrow_mut().extend(items);
+                        } else if let Some((to, from)) = empty_set_and_set(&l, &v) {
+                            to.borrow_mut().merge_set(&from.borrow());
+                        } else if matches!(&l, Value::Obj(o) if matches!(o.kind, Kind::Set(_))) {
+                            for x in items {
+                                t!(self.set_add(&l, x));
+                            }
+                        }
+                    }
                 }
             }
             SET_UPDATE => {
@@ -562,13 +628,25 @@ impl Interp {
             }
             YIELD_FROM => {
                 let (it, v) = (r(th, a), r(th, a + 1));
-                match t!(self.send_to_iter(&it, v)) {
+                let sent = self.send_to_iter(&it, v);
+                // With `c`, StopAsyncIteration ends the delegation too, and R(c - 1) says whether a value arrived.
+                let stopped = c != 0 && matches!(&sent, Err(e) if self.exc_is(e, "StopAsyncIteration"));
+                if stopped {
+                    set!(a + 1, Value::Unbound);
+                    set!(a, Value::None);
+                    set!(c - 1, Value::Bool(false));
+                    return Ok(ExtFlow::Jump(i.aux as usize));
+                }
+                match t!(sent) {
                     GenResult::Yield(y) => {
                         return Ok(ExtFlow::Suspend { s: Suspend::Yield(y), dst: (a + 1) as u8, want: 1 });
                     }
                     GenResult::Return(x) => {
                         set!(a + 1, Value::Unbound);
                         set!(a, x);
+                        if c != 0 {
+                            set!(c - 1, Value::Bool(true));
+                        }
                         return Ok(ExtFlow::Jump(i.aux as usize));
                     }
                 }
@@ -607,6 +685,30 @@ impl Interp {
                 set!(b, Value::Unbound);
                 return Ok(ExtFlow::Jump(i.aux as usize));
             }
+            UNPACK_FWD => {
+                let v = r(th, b);
+                let items = if i.aux == 0 {
+                    t!(self.unpack_items(&v, c, None))
+                } else {
+                    let before = i.aux as usize - 1;
+                    t!(self.unpack_items(&v, before, Some(c - 1 - before)))
+                };
+                for (k, x) in items.into_iter().enumerate() {
+                    set!(a + k, x);
+                }
+            }
+            SLICE_GET => {
+                let on = r(th, b);
+                let s = Value::Obj(Object::new(Kind::Slice(r(th, c), r(th, c + 1), r(th, c + 2))));
+                let v = t!(self.getitem(&on, &s));
+                set!(a, v);
+            }
+            SLICE_SET => {
+                let (on, v) = (r(th, a), r(th, b));
+                let s = Value::Obj(Object::new(Kind::Slice(r(th, c), r(th, c + 1), r(th, c + 2))));
+                t!(self.setitem(&on, s, v));
+                self.drain_pending();
+            }
             LOAD_NAME => {
                 let name = self.const_name(&cx, i.aux);
                 let ns = ns_of(&cx);
@@ -620,7 +722,7 @@ impl Interp {
             STORE_NAME => {
                 let name = self.const_name(&cx, i.aux);
                 let ns = ns_of(&cx);
-                let v = r(th, a);
+                let v = if b != 0 { th.take_reg(a) } else { r(th, a) };
                 if ns.cls.is_some() {
                     t!(self.setitem(&Value::Obj(ns), Value::Obj(name), v));
                 } else {
@@ -891,7 +993,7 @@ impl Interp {
 
     /// Runs the pending weakref callbacks and watcher events.
     #[inline]
-    pub(super) fn drain_pending(&mut self) {
+    pub(crate) fn drain_pending(&mut self) {
         if crate::weak::has_pending() {
             self.run_weak_callbacks();
         }

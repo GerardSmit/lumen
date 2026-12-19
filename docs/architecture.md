@@ -30,7 +30,8 @@ shared core, and how a new language is added. The shared core itself is specifie
 |---|---|---|
 | Languages | `lumen` (JS/TS), `lumen-py`, `lumen-luau` | Lexer, parser, compiler, value enum, language semantics, standard library, CLI |
 | Shared VM core | `lumen-vm` | Heap and cycle collector, value layout contract and NaN-box packing, string core, ordered map / dense array / shapes, frames, handlers, coroutines, tiering, inline-cache pages, register bytecode, dispatch loop, JIT front end |
-| Code generation | `lumen-codegen` | Target-neutral SSA IR, optimizer, register allocator, x86-64 / AArch64 / ARM / wasm backends. `lumen-vm::exec::native` turns its output into runnable code |
+| Code generation | `lumen-codegen` | Typed low-level IR (codegen IR), its passes, and Lumen's own x86-64 / AArch64 / ARM / wasm machine code emitters. `lumen-vm::exec::native` turns its output into runnable code |
+| LLVM code generation | `lumen-llvm` | Turns codegen IR into LLVM IR, and that into native code |
 | Native bindings | `lumen-bind` (+ `macros`) | `#[op]`, `#[class]`, `#[module]` declarations, the `Host` trait each language implements, `Index` and the other neutral argument types |
 | Neutral algorithms | `lumen-common` | Bigint, Unicode, byte codecs, civil dates and time zones, hashing, compression, the cycle-collection schedule. No OS calls, so it can become `no_std + alloc` |
 | OS services | `lumen-os` | File-system primitives and the `vfs` backends, sockets, processes, signals, scheduler, reactor, executable memory, errno |
@@ -65,8 +66,8 @@ how errors are worded) cannot be shared, so the base exposes them as hooks.
 
 Current state of the migration: Luau is built on the shared core throughout. Python runs on the
 shared heap and collector. JS uses the shared heap, collector, strings and containers, and
-its compiled code runs on the shared loop and JIT; generators, async functions and derived
-constructors still run on its own stack VM (see [languages/js.md](languages/js.md) and
+its compiled code is written through Lumen IR and runs on the shared loop and JIT; functions IR
+does not write stay on the tree-walker (see [languages/js.md](languages/js.md) and
 [roadmap.md](roadmap.md)).
 
 ## How things flow through the shared core
@@ -134,9 +135,10 @@ The steps, with the Luau files:
    (`lexer.rs`, `parser.rs`, `ast.rs`). Luau's type annotations are parsed and skipped.
    Language features that change parsing (attributes, `const`, `class`, if-local) are covered by
    parsing every upstream conformance script in a test.
-2. **Compiler to the shared ISA.** `compile.rs` targets `lumen_vm::bytecode` through a
-   `CompileTarget: Lang` trait, so the compiler is also testable against a stub language. It
-   uses the core ops and emits the language's extension ops from `extops.rs` (`EXT_BASE`..255:
+2. **Lumen IR to the shared ISA.** `ir/` writes the syntax tree as Lumen IR and `lumen_vm::ir::encode`
+   produces the `lumen_vm::bytecode` prototypes; `compile.rs` keeps the options, parameter types
+   and class shapes it hands to the `CompileTarget: Lang` trait. The bytecode uses the core ops
+   and the language's extension ops from `extops.rs` (`EXT_BASE`..255:
    `NEW_TABLE`, `SET_LIST`, `TO_STRING`, class ops, imports, coverage, private members).
    Table-size prediction (`shape.rs`) mirrors upstream's so `next` order matches.
 3. **Values and objects.** `value.rs` defines the `Value` enum under the layout contract and the

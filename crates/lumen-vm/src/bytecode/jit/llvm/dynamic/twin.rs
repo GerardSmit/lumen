@@ -4,11 +4,11 @@
 //! zero, deep recursion) and its caller repeats the call through the general body.
 use super::body::typed::{touches, Policy, Typed};
 use super::body::Plan;
-use super::program::{flags, Build};
+use super::program::{function_flags, Build};
 use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
-use crate::bytecode::jit::translate::{fcc, icc};
+use crate::bytecode::jit::emit;
 use crate::bytecode::{ArithOp, CmpOp};
-use crate::ir::{self, successors, Capture, Compare, Const, Flow, Function as Unit, Number, Op, Operand, Results};
+use crate::ir::{self, infer, successors, Capture, Const, Flow, Function as Unit, Number, Op, Operand, Results};
 use lumen_codegen::{
     BinaryOp as Bin, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, Signature, Type,
     UnaryOp, Value, Variable,
@@ -44,6 +44,26 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    /// The kind that holds values of a type of the IR.
+    fn of(t: ir::Type) -> Option<Self> {
+        Some(match t {
+            ir::Type::Num => Self::Num,
+            ir::Type::Int => Self::Int,
+            ir::Type::Int32 => Self::Int32,
+            ir::Type::Bool => Self::Bool,
+            _ => return None,
+        })
+    }
+    /// The type of the IR for values of this kind.
+    fn number(self) -> Option<ir::Type> {
+        Some(match self {
+            Self::Num => ir::Type::Num,
+            Self::Int => ir::Type::Int,
+            Self::Int32 => ir::Type::Int32,
+            Self::Bool => ir::Type::Bool,
+            _ => return None,
+        })
+    }
     pub(super) fn ty(self) -> Option<Type> {
         Some(match self {
             Self::Num => Type::F64,
@@ -151,7 +171,6 @@ type CellSite = (u32, usize);
 struct Analysis<'a> {
     ir: &'a ir::Module,
     flows: &'a [Flow],
-    rules: Rules,
     /// Image flags and parameter count of each function.
     facts: Vec<(u32, usize)>,
     acts: Vec<Acts>,
@@ -187,14 +206,8 @@ fn only(values: &BTreeSet<Option<u32>>) -> Option<u32> {
 }
 
 pub(super) fn const_kind(value: &Const) -> Option<Kind> {
-    Some(match value {
-        Const::Nil => Kind::Nil,
-        Const::Bool(_) => Kind::Bool,
-        Const::Int(_) => Kind::Int,
-        Const::Int32(_) => Kind::Int32,
-        Const::Num(_) => Kind::Num,
-        _ => return None,
-    })
+    if matches!(value, Const::Nil) { return Some(Kind::Nil); }
+    infer::const_type(value).and_then(Kind::of)
 }
 
 pub(super) fn rhs_kind(regs: &Regs, rhs: &Rhs) -> Option<Kind> {
@@ -202,37 +215,29 @@ pub(super) fn rhs_kind(regs: &Regs, rhs: &Rhs) -> Option<Kind> {
 }
 
 pub(super) fn comparable(op: CmpOp, x: Option<Kind>, y: Option<Kind>) -> bool {
-    match (x, y) {
-        (Some(Kind::Bool), Some(Kind::Bool)) => matches!(op, CmpOp::Eq | CmpOp::Ne),
-        (Some(Kind::Num), Some(Kind::Num)) | (Some(Kind::Int | Kind::Int32), Some(Kind::Int | Kind::Int32)) => true,
+    match (x.and_then(Kind::number), y.and_then(Kind::number)) {
+        (Some(x), Some(y)) => infer::comparable(op, x, y),
         _ => false,
     }
 }
 
 /// The kind a counted loop in the three registers from `a` runs on.
 pub(super) fn counter_kind(regs: &Regs, a: u32) -> Option<Kind> {
-    let kind = *regs.get(&a).filter(|k| matches!(k, Kind::Num | Kind::Int))?;
-    (a + 1..a + 3).all(|r| regs.get(&r) == Some(&kind)).then_some(kind)
+    let at = |r: u32| regs.get(&r).copied().and_then(Kind::number);
+    infer::counter_type([at(a), at(a + 1), at(a + 2)]).and_then(Kind::of)
 }
 
 /// Whether registers can convert between these kinds.
 pub(super) fn converts(from: Kind, to: Kind) -> bool {
-    matches!(from, Kind::Num | Kind::Int | Kind::Int32 | Kind::Bool) && matches!(to, Kind::Num | Kind::Int | Kind::Int32)
+    match (from.number(), to.number()) {
+        (Some(from), Some(to)) => infer::converts(from, to),
+        _ => false,
+    }
 }
 
 /// What an operation on these operands produces, when registers can compute it.
 pub(super) fn arith_kind(rules: Rules, op: ArithOp, x: Kind, y: Kind) -> Option<Kind> {
-    use Kind::{Int, Int32, Num};
-    let true_division = op == ArithOp::Div && rules.has(Rules::TRUE_DIVISION);
-    if op == ArithOp::Pow { return None; }
-    Some(match (x, y) {
-        (Int, Int) if true_division => Num,
-        (Int32, Int32) if true_division => return None,
-        (Int, Int) => Int,
-        (Int32, Int32) => Int32,
-        (Num, Num) | (Num, Int) | (Int, Num) => Num,
-        _ => return None,
-    })
+    infer::arith_type(rules, op, x.number()?, y.number()?).and_then(Kind::of)
 }
 
 impl<'a> Analysis<'a> {
@@ -253,7 +258,7 @@ impl<'a> Analysis<'a> {
         let code = &self.unit(u).code;
         let acts = &self.acts[u as usize];
         let mut pads: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for (&(state, pc), &out) in &flow.nodes {
+        for &((state, pc), out) in &flow.nodes {
             pads.entry(pc).or_default().extend(flow.handlers(state).iter().chain(flow.handlers(out)).map(|h| h.at));
         }
         let next = |pc: usize| -> Vec<usize> { successors(pc, &code[pc].op).chain(pads.get(&pc).into_iter().flatten().copied()).collect() };
@@ -280,34 +285,20 @@ impl<'a> Analysis<'a> {
         }).collect()
     }
 
-    /// The attribute reads whose result is only called.
-    fn callees(&self, u: u32) -> BTreeMap<usize, u32> {
-        let made = self.unit(u).code.iter().enumerate().filter_map(|(pc, i)| match &i.op {
-            Op::Library { dst, id: Intrinsic::GetAttribute, args } if args.len() == 3 => Some((pc, *dst as u32)),
-            _ => None,
-        }).collect();
-        let code = &self.unit(u).code;
-        // A lookup that found nothing leaves HOLE, so it can be told apart without a bound method.
-        let hole = |pc: usize, r: usize| matches!(pc.checked_sub(1).map(|n| &code[n].op), Some(Op::Const { dst, value: Const::Hole }) if *dst == r);
-        self.confined(u, made, |pc, act, r| match (act, &code[pc].op) {
-            (Act::Call { at, args, receiver: None, .. }, _) if *at == r && !args.contains(&r) => Some(true),
-            (_, Op::Compare { op: Compare::Same, lhs, rhs, .. }) if *lhs as u32 == r && hole(pc, *rhs) => Some(false),
-            _ => None,
-        })
-    }
-
     /// The new iterators only `Next` reads.
     fn iterators(&self, u: u32) -> BTreeMap<usize, u32> {
         let code = &self.unit(u).code;
         let made = code.iter().enumerate().filter_map(|(pc, i)| match i.op { Op::Iterate { dst, .. } => Some((pc, dst as u32)), _ => None }).collect();
         self.confined(u, made, |pc, _, r| match code[pc].op {
             Op::Next { dst, iterator, has } if iterator as u32 == r && dst != iterator && has != iterator => Some(false),
+            // Closing a range kept in registers finds nothing in the iterator register.
+            Op::CloseIterator { iterator, result: None } if iterator as u32 == r => Some(false),
             _ => None,
         })
     }
 
     /// What an instruction means.
-    fn decode(&self, op: &Op) -> Vec<Act> {
+    fn decode(&self, rules: Rules, op: &Op) -> Vec<Act> {
         let text = |name: &Const| match name { Const::Text(t) => Some(t.clone()), _ => None };
         let range = |first: usize, count: usize| (first as u32..(first + count) as u32).collect::<Vec<_>>();
         // Anything else only uses its operands, but can run other functions.
@@ -319,10 +310,10 @@ impl<'a> Analysis<'a> {
         let effect = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: None, pure: false } };
         let object = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: Some(Kind::Object), pure: false } };
         vec![match op {
-            Op::Nop | Op::Enter { .. } | Op::Leave => Act::Nop,
+            Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => Act::Nop,
             Op::Const { dst, value } => Act::Set(*dst as u32, value.clone()),
             Op::Copy { dst, src } => Act::Copy(*dst as u32, *src as u32),
-            Op::Clear { first, count: 1 } => Act::Set(*first as u32, Const::Nil),
+            Op::Clear { first, count: 1 } | Op::Release { src: first } => Act::Set(*first as u32, Const::Nil),
             Op::NewCell { dst, src } => Act::NewCell(*dst as u32, *src as u32),
             Op::GetCell { dst, cell, .. } => Act::GetCell(*dst as u32, *cell as u32),
             Op::SetCell { cell, src } => Act::SetCell(*cell as u32, *src as u32),
@@ -351,9 +342,11 @@ impl<'a> Analysis<'a> {
                 _ => effect(),
             },
             Op::GetField { dst, on, name, .. } => text(name).map_or_else(effect, |name| Act::Lookup { dst: *dst as u32, on: *on as u32, receiver: None, name }),
+            // The receiver may be a hole there.
+            Op::Method { .. } if rules.has(Rules::FIELD_ROLES) => effect(),
             Op::Method { dst, on, name } =>
                 text(name).map_or_else(effect, |name| Act::Lookup { dst: *dst as u32, on: *on as u32, receiver: Some(*dst as u32 + 1), name }),
-            Op::Concat { .. } | Op::New { .. } | Op::NewObject { .. } | Op::NewClass { .. } | Op::NewFilled { .. } | Op::NewRepeated { .. }
+            Op::Concat { .. } | Op::New { .. } | Op::NewSized { .. } | Op::NewObject { .. } | Op::NewClass { .. } | Op::NewFilled { .. } | Op::NewRepeated { .. }
             | Op::RestList { .. } | Op::Iterate { .. } => object(),
             Op::Call { callee, receiver, args, results: Results::To { count, .. } } if !args.open => Act::Call {
                 at: *callee as u32, args: args.regs.iter().map(|&r| r as u32).collect(), receiver: receiver.map(|r| r as u32), want: *count as u32 + 1,
@@ -366,6 +359,8 @@ impl<'a> Analysis<'a> {
             Op::Jump { to } => Act::Goto(*to),
             Op::Branch { test, when, to } => Act::If { test: *test as u32, when: *when, to: *to },
             Op::BranchNil { test, when, to, .. } => Act::IfNil { test: *test as u32, when: *when, to: *to },
+            // A function that marks missing parameters has no twin, so only the edge matters.
+            Op::BranchGiven { param, to } => Act::If { test: *param as u32, when: true, to: *to },
             Op::BranchCompare { op, lhs, rhs, when, to } =>
                 op.number().map_or(Act::Unknown, |op| Act::IfCmp { op, x: *lhs as u32, y: *rhs as u32, when: *when, to: *to }),
             Op::ForPrep { at, exit } => Act::ForPrep(*at as u32, *exit),
@@ -380,14 +375,15 @@ impl<'a> Analysis<'a> {
             Op::Library { dst, id, args } => Act::Effect {
                 reads: args.iter().map(|&r| r as u32).collect(), writes: vec![*dst as u32],
                 result: match id {
-                    Intrinsic::Length if self.rules.has(Rules::DOUBLE_NUMBERS) => Some(Kind::Num),
+                    Intrinsic::Length if rules.has(Rules::DOUBLE_NUMBERS) => Some(Kind::Num),
                     Intrinsic::Length => Some(Kind::Int),
                     _ => None,
                 },
                 pure: matches!(id, Intrinsic::Length | Intrinsic::IsList | Intrinsic::TagOf | Intrinsic::MapSize),
             },
             Op::CallList { .. } | Op::Construct { .. } if self.ir.suspends => Act::Unknown,
-            Op::Call { .. } | Op::TailCall { .. } | Op::Return { .. } | Op::Varargs { .. } | Op::Yield { .. } | Op::Await { .. } | Op::Delegate { .. } => Act::Unknown,
+            Op::Call { .. } | Op::TailCall { .. } | Op::Return { .. } | Op::Varargs { .. } | Op::Yield { .. } | Op::Await { .. } | Op::Delegate { .. }
+            | Op::IterateAsync { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. } | Op::NewTarget { .. } => Act::Unknown,
             _ => effect(),
         }]
     }
@@ -398,14 +394,14 @@ impl<'a> Analysis<'a> {
     }
 
     /// The twin a call would use, and the registers of its arguments.
-    fn key(&self, at: u32, callee: u32, regs: &Regs, args: &[u32], receiver: Option<u32>, guess: Option<Kind>) -> Option<(Key, Vec<u32>)> {
+    fn key(&self, rules: Rules, at: u32, callee: u32, regs: &Regs, args: &[u32], receiver: Option<u32>, guess: Option<Kind>) -> Option<(Key, Vec<u32>)> {
         let (flags, params) = self.facts[callee as usize];
-        if flags & (abi::GENERATOR_BODY | abi::ASYNC_BODY | abi::COLLECT_NAMED) != 0 { return None; }
+        if flags & (abi::GENERATOR_BODY | abi::ASYNC_BODY | abi::COLLECT_NAMED | abi::MARKS_MISSING | abi::READS_NEW_TARGET) != 0 || self.unit(callee).only_named != 0 { return None; }
         let mut from = Vec::new();
         if flags & abi::METHOD_BODY != 0 { from.extend(receiver); }
         from.extend_from_slice(args);
         let surplus = from.len() > params && !self.unit(callee).traits.variadic;
-        if from.len() > MAX_ARGS || from.len() < params || (surplus && self.rules.has(Rules::CHECKED_ARITY)) { return None; }
+        if from.len() > MAX_ARGS || from.len() < params || (surplus && rules.has(Rules::CHECKED_ARITY)) { return None; }
         let known = |r: &u32| match regs.get(r) {
             Some(&Kind::Receiver(SELF)) if args.first().or(receiver.as_ref()) == Some(r) || receiver == Some(*r) => Some(Kind::Receiver(SELF)),
             Some(&Kind::Receiver(of)) if of == at && from.first() == Some(r) => Some(Kind::Receiver(SELF)),
@@ -450,7 +446,7 @@ impl<'a> Analysis<'a> {
             Act::Copy(a, b) => { let k = regs.get(b).copied(); put(regs, *a, k); }
             Act::Func(a, n) => put(regs, *a, Some(Kind::Func(*n))),
             Act::Arith(op, a, x, y) => {
-                let k = match (regs.get(x), rhs_kind(regs, y)) { (Some(&x), Some(y)) => arith_kind(self.rules, *op, x, y), _ => None };
+                let k = match (regs.get(x), rhs_kind(regs, y)) { (Some(&x), Some(y)) => arith_kind(self.ir.rules_at(self.unit(u), pc), *op, x, y), _ => None };
                 if twin && k.is_none() { return Err(()); }
                 put(regs, *a, k);
             }
@@ -492,7 +488,7 @@ impl<'a> Analysis<'a> {
                 }
                 let Some(&Kind::Func(callee)) = regs.get(at) else { return Err(()) };
                 if *want > 2 { return Err(()); }
-                let (mut key, _) = self.key(*at, callee, regs, args, *receiver, None).ok_or(())?;
+                let (mut key, _) = self.key(self.ir.rules_at(self.unit(u), pc), *at, callee, regs, args, *receiver, None).ok_or(())?;
                 if callee != u { forget_self(&mut key); }
                 match self.demand(&key) {
                     Outcome::Pending => return Ok(false),
@@ -639,9 +635,14 @@ impl<'a> Analysis<'a> {
                         },
                         Act::SetUpvalue(n, _) => { written.insert((u, *n)); }
                         Act::Capture { closure, index, from, outer } => {
+                            // A value captured as it is cannot change a cell of this function.
+                            let by_value = func(closure)
+                                .and_then(|child| self.ir.functions.get(child as usize)?.captured.get(*index as usize))
+                                .is_some_and(|c| !c.cell);
                             let source = match regs.get(from) {
                                 _ if *outer => Some(Err((u, *from))),
                                 Some(&Kind::Cell(site)) => Some(Ok((u, site))),
+                                _ if by_value => None,
                                 _ => { opaque.insert(u); None }
                             };
                             match (func(closure), source) {
@@ -670,7 +671,7 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
-        let mentioned = self.mentions();
+        let mentioned = infer::mentions(self.ir);
         self.globals = stores.into_iter().filter(|(name, _)| !mentioned.contains(name))
             .filter_map(|(name, values)| Some((name, only(&values)?))).collect();
         let sources = |start: (u32, u32)| {
@@ -694,28 +695,6 @@ impl<'a> Analysis<'a> {
             let values: BTreeSet<Option<u32>> = sites.iter().flat_map(|site| cells[site].iter().copied()).collect();
             Some((at, only(&values)?))
         }).collect();
-    }
-
-    /// Texts a program uses for anything but reading, storing or calling by that name. Such a
-    /// text can reach a global through reflection.
-    fn mentions(&self) -> BTreeSet<Vec<u8>> {
-        fn add(value: &Const, out: &mut BTreeSet<Vec<u8>>) {
-            match value {
-                Const::Text(t) => { out.insert(t.clone()); }
-                Const::List(v) | Const::Tuple(v) | Const::Set(v) | Const::FrozenSet(v) => v.iter().for_each(|c| add(c, out)),
-                Const::Map(v) => v.iter().for_each(|(k, c)| { add(k, out); add(c, out); }),
-                _ => {}
-            }
-        }
-        let mut out = BTreeSet::new();
-        for i in self.ir.functions.iter().flat_map(|f| &f.code) {
-            match &i.op {
-                Op::Const { value, .. } | Op::SetField { name: value, .. } | Op::GetParent { name: value, .. }
-                | Op::NewFilled { fill: value, .. } | Op::Binary { rhs: Operand::Const(value), .. } => add(value, &mut out),
-                _ => {}
-            }
-        }
-        out
     }
 
     /// Record which functions each root has bound wherever it can run something else.
@@ -783,14 +762,14 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
     let m = build.ir;
     let units = m.functions.len();
     let flows = m.functions.iter().map(Flow::of).collect::<Result<Vec<_>, _>>()?;
-    let facts = m.functions.iter().map(|f| (flags(&f.traits), f.params)).collect();
+    let facts = m.functions.iter().map(|f| (function_flags(f), f.params)).collect();
     let roots: Vec<u32> = m.init.iter().map(|&id| id as u32).collect();
     let mut a = Analysis {
-        ir: m, flows: &flows, rules: m.rules, facts, acts: vec![],
+        ir: m, flows: &flows, facts, acts: vec![],
         globals: BTreeMap::new(), upvalues: BTreeMap::new(), methods: BTreeMap::new(), stable: BTreeSet::new(), order: BTreeMap::new(),
         root_of: vec![0; units], twins: vec![], index: BTreeMap::new(),
     };
-    a.acts = m.functions.iter().map(|f| f.code.iter().enumerate().map(|(pc, i)| (pc, a.decode(&i.op))).collect()).collect();
+    a.acts = m.functions.iter().map(|f| f.code.iter().enumerate().map(|(pc, i)| (pc, a.decode(m.rules_at(f, pc), &i.op))).collect()).collect();
     for (n, &root) in roots.iter().enumerate() {
         let (mut work, mut seen) = (vec![root], BTreeSet::new());
         while let Some(u) = work.pop() {
@@ -816,7 +795,7 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
                 if let Act::Call { at, args, receiver, want: want @ 1..=2 } = &act {
                     if let Some(&(Kind::Func(callee) | Kind::Method(callee))) = regs.get(at) {
                         let verify = matches!(regs[at], Kind::Method(_)).then_some(callee);
-                        if let Some((key, from)) = a.key(*at, callee, &regs, args, *receiver, guess) {
+                        if let Some((key, from)) = a.key(m.rules_at(a.unit(u), pc), *at, callee, &regs, args, *receiver, guess) {
                             a.demand(&key);
                             wanted.push(((u, pc), key, from, *want, verify));
                         }
@@ -827,12 +806,13 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         }
     }
     a.solve();
+    let ends: Vec<_> = m.functions.iter().map(ir::live::Ends::of).collect();
+    let cleans: Vec<_> = (0..units).map(|u| ir::live::Clean::of(&m.functions[u], &build.types[u], &ends[u])).collect();
     let typed: Vec<_> = (0..units).map(|u| {
         let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0;
-        let policy = Policy { rules: a.rules, guess: guess?, suspends: m.suspends };
-        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy))?
+        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends };
+        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u]))?
     }).collect();
-    let callees: Vec<_> = (0..units as u32).map(|u| a.callees(u)).collect();
     let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
     let mut bodies = Vec::new();
     for n in 0..a.twins.len() {
@@ -856,8 +836,8 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         let args = from.iter().zip(&key.args).filter_map(|(&r, k)| Some((r, k.filter(|k| k.tag().is_some())?))).collect();
         Some((at, Site { id: TWIN + n as u32, failures: FAILURES + n as u32, args, result, want, verify }))
     }).collect();
-    let plans = flows.into_iter().zip(typed).zip(iterators.into_iter().zip(callees))
-        .map(|((flow, typed), (iterators, callees))| Plan { flow, typed, iterators, callees }).collect();
+    let plans = flows.into_iter().zip(typed).zip(iterators).zip(ends).zip(cleans)
+        .map(|((((flow, typed), iterators), ends), clean)| Plan { flow, typed, iterators, ends, clean }).collect();
     Ok((sites, plans))
 }
 
@@ -922,10 +902,8 @@ impl Numbers<'_, '_> {
         let [x, y] = [x, y].map(|(v, from)| {
             if kind != Kind::Num || from != Kind::Int { return v; }
             if exact {
-                let (half, whole) = (self.b.iconst(Type::I64, 1 << 53), self.b.iconst(Type::I64, 1 << 54));
-                let shifted = self.b.binary(Bin::Iadd, v, half);
-                let bad = self.b.icmp(IntCC::Ugt, shifted, whole);
-                self.bail_if(bad);
+                let fits = emit::exact_range(self.b, v);
+                self.branch(fits, false, self.bail);
             }
             self.b.convert(ConvOp::FromSint, Type::F64, v)
         });
@@ -940,83 +918,39 @@ impl Numbers<'_, '_> {
                 let bad = self.b.fcmp(FloatCC::Eq, y, zero);
                 self.bail_if(bad);
             }
+            if let Some(float) = emit::float_op(op) { return self.b.binary(float, x, y); }
             return match op {
-                ArithOp::Add => self.b.binary(Bin::Fadd, x, y),
-                ArithOp::Sub => self.b.binary(Bin::Fsub, x, y),
-                ArithOp::Mul => self.b.binary(Bin::Fmul, x, y),
-                ArithOp::Div => self.b.binary(Bin::Fdiv, x, y),
                 ArithOp::IDiv => {
                     let q = self.b.binary(Bin::Fdiv, x, y);
                     self.b.unary(if floors { UnaryOp::Floor } else { UnaryOp::Trunc }, q)
                 }
+                // What the runtime computes for doubles alone.
+                ArithOp::Mod if floors && self.rules.has(Rules::DOUBLE_NUMBERS) => emit::float_floor_mod(self.b, x, y),
                 _ => self.float_rem(x, y),
             };
         }
-        let ty = if kind == Kind::Int { Type::I64 } else { Type::I32 };
-        let checked = match op {
-            ArithOp::Add => CheckedOp::IaddOv,
-            ArithOp::Sub => CheckedOp::IsubOv,
-            _ => CheckedOp::ImulOv,
-        };
-        match op {
-            ArithOp::Mul if kind == Kind::Int => {
-                // The product of two 32-bit numbers always fits. The service takes wider ones.
-                for v in [x, y] {
-                    let (half, whole) = (self.b.iconst(ty, 1 << 31), self.b.iconst(ty, 1 << 32));
-                    let shifted = self.b.binary(Bin::Iadd, v, half);
-                    let wide = self.b.icmp(IntCC::Uge, shifted, whole);
-                    self.bail_if(wide);
-                }
-                self.b.binary(Bin::Imul, x, y)
-            }
-            ArithOp::Add | ArithOp::Sub | ArithOp::Mul if kind == Kind::Int || self.rules.has(Rules::CHECKED_INTEGERS) => {
-                let (v, overflow) = self.b.checked_binary(checked, x, y);
-                self.bail_if(overflow);
-                v
-            }
-            ArithOp::Add => self.b.binary(Bin::Iadd, x, y),
-            ArithOp::Sub => self.b.binary(Bin::Isub, x, y),
-            ArithOp::Mul => self.b.binary(Bin::Imul, x, y),
-            _ => {
-                // A divisor of zero raises and one of minus one can overflow.
-                let (one, two) = (self.b.iconst(ty, 1), self.b.iconst(ty, 2));
-                let shifted = self.b.binary(Bin::Iadd, y, one);
-                let bad = self.b.icmp(IntCC::Ult, shifted, two);
-                self.bail_if(bad);
-                let rem = self.b.binary(Bin::Srem, x, y);
-                let quotient = op != ArithOp::Mod;
-                let plain = if quotient { self.b.binary(Bin::Sdiv, x, y) } else { rem };
-                if !floors || op == ArithOp::Div { return plain; }
-                let zero = self.zero(ty);
-                let signs = self.b.binary(Bin::Bxor, rem, y);
-                let (inexact, apart) = (self.b.icmp(IntCC::Ne, rem, zero), self.b.icmp(IntCC::Slt, signs, zero));
-                let adjust = self.b.binary(Bin::Band, inexact, apart);
-                let moved = if quotient { self.b.binary(Bin::Isub, plain, one) } else { self.b.binary(Bin::Iadd, rem, y) };
-                self.b.select(adjust, moved, plain)
-            }
+        if let Some(checked) = emit::checked_op(op).filter(|_| kind == Kind::Int || self.rules.has(Rules::CHECKED_INTEGERS)) {
+            // A product of wider numbers is the service's.
+            let (v, overflow) = emit::checked(self.b, checked, x, y);
+            self.bail_if(overflow);
+            return v;
         }
+        if let Some(wrapping) = emit::wrapping_op(op) { return self.b.binary(wrapping, x, y); }
+        // A divisor of zero raises and one of minus one can overflow.
+        let bad = emit::divisor_is_special(self.b, y);
+        self.bail_if(bad);
+        let round = if floors && op != ArithOp::Div { emit::Round::Floor } else { emit::Round::Trunc };
+        emit::int_divide(self.b, x, y, op != ArithOp::Mod, round)
     }
 
     /// The remainder of two whole numbers, the dividend not negative. Other operands give up.
     pub fn float_rem(&mut self, x: Value, y: Value) -> Value {
-        let limit = self.b.f64const(9007199254740992.0);
         let (zero, one) = (self.b.f64const(0.0), self.b.f64const(1.0));
         let sign = self.b.binary(Bin::Fcopysign, one, x);
-        let tests = [
-            self.b.fcmp(FloatCC::Gt, sign, zero), self.b.fcmp(FloatCC::Le, x, limit),
-            self.b.fcmp(FloatCC::Ge, y, one), self.b.fcmp(FloatCC::Le, y, limit),
-        ];
-        let fine = tests[1..].iter().fold(tests[0], |a, &t| self.b.binary(Bin::Band, a, t));
+        let tests = [self.b.fcmp(FloatCC::Gt, sign, zero), self.b.fcmp(FloatCC::Ge, y, one)];
+        let fine = emit::all(self.b, &tests);
         self.branch(fine, false, self.bail);
-        let [a, b] = [x, y].map(|v| {
-            let n = self.b.convert(ConvOp::ToSint, Type::I64, v);
-            let back = self.b.convert(ConvOp::FromSint, Type::F64, n);
-            let bad = self.b.fcmp(FloatCC::Ne, back, v);
-            self.bail_if(bad);
-            n
-        });
-        let r = self.b.binary(Bin::Srem, a, b);
-        self.b.convert(ConvOp::FromSint, Type::F64, r)
+        emit::float_rem_whole(self.b, x, y, self.bail)
     }
 
     /// Start or advance the counted loop in `r`. Whether its body runs.
@@ -1024,26 +958,20 @@ impl Numbers<'_, '_> {
         let float = kind == Kind::Num;
         let ty = if float { Type::F64 } else { Type::I64 };
         let [limit, step, mut index] = [r, r + 1, r + 2].map(|r| self.get(r, ty));
-        let zero = self.zero(ty);
-        let up = if float { self.b.fcmp(FloatCC::Gt, step, zero) } else { self.b.icmp(IntCC::Sgt, step, zero) };
+        let up = emit::counts_up(self.b, step);
         if prepares {
-            let down = if float { self.b.fcmp(FloatCC::Lt, step, zero) } else { self.b.icmp(IntCC::Slt, step, zero) };
+            let down = emit::counts_down(self.b, step);
             let moves = self.b.binary(Bin::Bor, up, down);
             self.branch(moves, false, self.bail);
         } else {
             index = if float { self.b.binary(Bin::Fadd, index, step) } else {
-                let (next, overflow) = self.b.checked_binary(CheckedOp::IaddOv, index, step);
+                let (next, overflow) = emit::checked(self.b, CheckedOp::IaddOv, index, step);
                 self.bail_if(overflow);
                 next
             };
             self.set(r + 2, index, ty);
         }
-        let [below, above] = if float {
-            [FloatCC::Le, FloatCC::Ge].map(|cc| self.b.fcmp(cc, index, limit))
-        } else {
-            [IntCC::Sle, IntCC::Sge].map(|cc| self.b.icmp(cc, index, limit))
-        };
-        self.b.select(up, below, above)
+        emit::before_limit(self.b, up, index, limit, true)
     }
 
     /// The number in `r` as another kind. `mode` is 2 to fail and 1 to saturate where it
@@ -1056,11 +984,7 @@ impl Numbers<'_, '_> {
             (_, Kind::Num) => self.b.convert(ConvOp::FromSint, Type::F64, v),
             (Kind::Num, _) => {
                 // The service decides for values out of range.
-                let range = if to == Kind::Int { 9.2e18 } else { 2147483648.0 };
-                let (size, range) = (self.b.unary(UnaryOp::Fabs, v), self.b.f64const(range));
-                let fits = self.b.fcmp(FloatCC::Lt, size, range);
-                self.branch(fits, false, self.bail);
-                self.b.convert(ConvOp::ToSint, to.ty().ok_or("invalid conversion")?, v)
+                emit::float_to_int(self.b, v, to.ty().ok_or("invalid conversion")?, self.bail)
             }
             _ => {
                 let low = self.b.convert(ConvOp::Wrap, Type::I32, v);
@@ -1080,7 +1004,7 @@ impl Numbers<'_, '_> {
             if kx != ky && k == Kind::Int32 { self.b.convert(ConvOp::Sext, Type::I64, v) } else { v }
         }));
         let (a, b) = (a.ok_or("an invalid comparison")?, b.ok_or("an invalid comparison")?);
-        Ok(if kx == Kind::Num { self.b.fcmp(fcc(op), a, b) } else { self.b.icmp(icc(op), a, b) })
+        Ok(emit::compare(self.b, op, a, b))
     }
 
     pub fn truth(&mut self, r: u32, kind: Kind) -> Value {
@@ -1088,18 +1012,13 @@ impl Numbers<'_, '_> {
             Kind::Bool => self.get(r, Type::I32),
             Kind::Nil => self.b.iconst(Type::I32, 0),
             Kind::Num if self.rules.has(Rules::FALSY_ZERO) => {
-                let (v, zero) = (self.get(r, Type::F64), self.b.f64const(0.0));
-                if self.rules.has(Rules::FALSY_NAN) {
-                    let v = self.b.unary(UnaryOp::Fabs, v);
-                    self.b.fcmp(FloatCC::Gt, v, zero)
-                } else {
-                    self.b.fcmp(FloatCC::Ne, v, zero)
-                }
+                let v = self.get(r, Type::F64);
+                emit::float_truth(self.b, v, self.rules.has(Rules::FALSY_NAN))
             }
             Kind::Int | Kind::Int32 if self.rules.has(Rules::FALSY_ZERO) => {
                 let ty = if kind == Kind::Int { Type::I64 } else { Type::I32 };
-                let (v, zero) = (self.get(r, ty), self.b.iconst(ty, 0));
-                self.b.icmp(IntCC::Ne, v, zero)
+                let v = self.get(r, ty);
+                emit::int_truth(self.b, v)
             }
             _ => self.b.iconst(Type::I32, 1),
         }
@@ -1119,7 +1038,7 @@ fn lower(a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known) -> Result<
     let blocks: BTreeMap<usize, Block> = flow.states.keys().map(|&pc| (pc, b.create_block())).collect();
     let bail = b.create_block();
     let (mut vars, mut refs) = (Vars::new(), BTreeMap::<u32, FuncRef>::new());
-    let mut l = Numbers { b: &mut b, vars: &mut vars, bail, rules: a.rules };
+    let mut l = Numbers { b: &mut b, vars: &mut vars, bail, rules: a.ir.function_rules(p) };
     for (r, arg) in args.iter().take(params).enumerate() {
         if let Some((v, ty)) = *arg { l.set(r as u32, v, ty); }
     }
@@ -1130,6 +1049,7 @@ fn lower(a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known) -> Result<
     for (&pc, state) in &flow.states {
         l.b.switch_to_block(blocks[&pc]);
         l.b.set_source(p.code[pc].at.line, p.code[pc].at.column);
+        l.rules = a.ir.rules_at(p, pc);
         let mut regs = state.clone();
         let mut live = true;
         for act in a.acts_at(key.unit, pc) {
@@ -1141,7 +1061,7 @@ fn lower(a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known) -> Result<
                 },
                 Act::Arith(op, d, x, y) => {
                     let (kx, ky) = (kind(&regs, *x)?, rhs_kind(&regs, y).ok_or("an unknown operand")?);
-                    let k = arith_kind(a.rules, *op, kx, ky).ok_or("invalid operands")?;
+                    let k = arith_kind(l.rules, *op, kx, ky).ok_or("invalid operands")?;
                     let vx = l.get(*x, kx.ty().ok_or("invalid operand")?);
                     let vy = match y {
                         Rhs::Reg(r) => l.get(*r, ky.ty().ok_or("invalid operand")?),
@@ -1181,7 +1101,7 @@ fn lower(a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known) -> Result<
                 },
                 Act::Call { at: callee, args, receiver, want } => {
                     let Kind::Func(unit) = kind(&regs, *callee)? else { return Err("an unknown callee".into()) };
-                    let (mut next, from) = a.key(*callee, unit, &regs, args, *receiver, None).ok_or("an invalid direct call")?;
+                    let (mut next, from) = a.key(l.rules, *callee, unit, &regs, args, *receiver, None).ok_or("an invalid direct call")?;
                     if unit != key.unit { forget_self(&mut next); }
                     let n = a.index[&next];
                     let Outcome::Returns(result) = a.twins[n].1 else { return Err("a rejected callee".into()) };

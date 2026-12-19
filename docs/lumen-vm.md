@@ -208,7 +208,7 @@ resumes normal dispatch at that instruction. Run
   before publishing it. A front end provides a scratch range, a description of its
   relocatable extension operands (`LeafOp`) and proof that eliding the call is allowed.
   Unsupported bodies, branches, argument writes and insufficient scratch space leave
-  the caller unchanged. CIL uses it for simple expressions and value constructors.
+  the caller unchanged.
   Virtual dispatch, debugging, class initialization and explicit no-inline flags constrain
   which calls the translator can substitute.
 
@@ -303,8 +303,6 @@ resumes normal dispatch at that instruction. Run
 - **Virtual calls** can use `exec::VirtualCache` to cache resolved method handles across call
   sites in one runtime. Each hit checks both the selector and receiver identity. If method
   tables can change, include a version in the receiver key or clear the cache before changes.
-  The CIL adapter caches method IDs and whether the receiver needs unboxing. It reads the
-  current callable on every hit so host rebinding takes effect immediately.
 - **Performance** (toy language of `crates/lumen-vm/tests/support/toy.rs`, `cargo bench -p
   lumen-vm --bench bytecode --profile fast`, against `crates/lumen-js` at `--profile fast` with
   `LUMEN_NO_JIT=1` on the same programs, Windows x86-64): fib(30) 105 ms vs 225-231 ms; a 10M-turn
@@ -495,7 +493,7 @@ resumes normal dispatch at that instruction. Run
     ops produce a denied tag, and an extension op writes one only into a register its checked
     moves read.
   - *32-bit integers.* `Lang::JIT_I32: Option<u8>` names a tag of trivial values holding an
-    `i32` at the payload offset (C#'s `int32`, next to its `int64` integer tag). They stay
+    `i32` at the payload offset (next to its `int64` integer tag). They stay
     boxed, and native code works on their slots: truthiness and compare-and-jumps of two boxed
     registers test the tag and compare the `i32`s inline (before the integer and number paths),
     `ExtJit::ToNum` converts them, and `ExtJit::I32 { op: I32Op, dst, x, y, leaf }` computes
@@ -617,7 +615,7 @@ resumes normal dispatch at that instruction. Run
   The usual entry guards, debug traps and compilation budget also apply to these methods.
 - **Code variants** (`Proto::specialize` / `Proto::variant`, `kind_key`). One function can run as
   several specialised copies chosen by a small *context key* (`u128`) the language supplies:
-  an instantiation's type arguments (CIL generics), the kinds of the arguments at a call site
+  an instantiation's type arguments, the kinds of the arguments at a call site
   (function splitting in a dynamic language). A variant is the base prototype with some
   constants replaced (`overrides: (constant index, value)`) and `Proto::ctx_key` set; it has its
   own tier counters, inline caches and `ProtoJit`, so the shared JIT compiles it as an
@@ -628,10 +626,9 @@ resumes normal dispatch at that instruction. Run
   builds the variant (`make` returns the overrides and the variant's `ProtoData`, or `None` to
   decline), later ones return the same `Rc`; after `Proto::MAX_VARIANTS` (16) keys, and for a
   declined or invalid build, the base prototype is returned, so a megamorphic site runs one
-  shared body (CIL's canonical, dictionary-driven code is such a base). The key `0` is the base.
+  shared body (a canonical, dictionary-driven body is such a base). The key `0` is the base.
   `kind_key(values)` packs the layout-contract tags of up to 15 values into a key. There is no
-  hook on the call path: the language chooses the variant where it creates the closure (CIL: the
-  closure of an exact instantiation) or, for call-site splitting, in `call_other` (return
+  hook on the call path: the language chooses the variant where it creates the closure or, for call-site splitting, in `call_other` (return
   `Callee::Other` for the generic closure, compute the key from the arguments, retry on the
   variant). Tests: `crates/lumen-vm/tests/variants.rs` on the toy language.
 
@@ -711,18 +708,13 @@ the shared one (`lumen_vm::bytecode::jit`, policy from `Engine::set_jit_mode` /
 `LUMEN_VM_JIT`). Code: `crates/lumen-js/src/bytecode/shared{.rs,/translate.rs,/lang.rs,/ext.rs}`,
 the JS emitters the shared JIT calls in `shared/emit{.rs,/layout.rs,/mem.rs}`.
 
-- **Front end.** The JS compiler is unchanged: each compiled `Chunk` is translated to a
-  `Proto<JsLang>` on its first run (`shared::closure`, cached in `Chunk::shared`). A chunk that
-  does not translate (generators, async functions, more than 250
-  registers, the `f.arguments` reflection) runs on the JS stack VM (`bytecode::drive_vm`);
-  `LUMEN_JS_LOOP_LOG=1` prints why.
-- **Registers.** Slots `0..n_slots`, then `this`, then the operand stack: stack depth `d` is
-  register `n_slots + 1 + d` (the depth at every pc is known statically, `translate::depths`),
-  then two scratch registers. Constants: `1`, `0`, the TDZ marker, `null`, then the chunk's
-  constants, then field names as `Num(name index)` (the IC miss path maps them back to the
-  chunk's interned `Rc<str>`).
-- **Entry.** `bytecode::run`, `call_compiled` (`Interp::call`'s shortcut) and the prepared
-  calls seed the slots exactly as for the stack VM (`seed_slots`, `enter_frame`) and hand
+- **Front end.** Lumen IR writes each JS function as a `Proto<JsLang>`; its `Chunk` (cached in
+  `Chunk::shared`) holds the frame layout and the name caches. A function IR cannot write runs
+  on the tree-walker; `LUMEN_IR_LOG=1` prints why.
+- **Registers.** Slots `0..n_slots` (the parameters, then the hidden ones), then `this`, then the
+  registers the IR allocated (`ir/bytecode.rs`).
+- **Entry.** `bytecode::run`, `call_compiled` (`Interp::call`'s shortcut) seed the slots
+  (`body_slots`, `enter_frame`) and hand
   them to `shared::run_frame`, which runs the prototype on a pooled `Thread<JsLang>`
   (`lumen_vm::bytecode::call_closure`) with a `shared::Frame { chunk, env }` pushed for the
   extension ops. A non-throw completion (`Abrupt::Return` etc. out of a generic op) travels as
@@ -821,16 +813,15 @@ by v8-v7 payoff.
 | 31 | Alias classes for loads and stores (`mem.rs`), loop versioning / guard hoisting, the `i < a.length` bounds fact | yes but the bounds fact: classes by address origin (`exec::mem_class`), registers as cells, loop versioning hoisting the emitters' `stable` loads (the array view: kind, storage pointers) and binding reads out of loops |
 | 32 | Safepoint budget at backedges; background compiles; executable-memory eviction | yes |
 | 33 | Cheap clones of non-number words read inline | yes (`store_word`): trivial tags, booleans and counted handles inline |
-| 34 | Generators / async bodies | no (JS stack VM) |
+| 34 | Generators / async bodies | yes (Lumen IR coroutines, `ir/suspend.rs`) |
 | 35 | `f.apply(this, arguments)` over virtual arguments | yes: `APPLY_PREP` + a direct `Call` per argument count |
 | 36 | `instanceof` cache hit; RegExp / closure / array / object literals | partial: `OP_LEAF` leaf calls |
 
-### What stays of the JS stack VM
+### The JS stack VM is gone
 
-The stack-VM dispatch (`bytecode::drive_vm`, `run_vm_frames`, inline frames `InlineFrames` /
-`push_inline` / `leave_inline`) still runs the chunks that do not translate, and its one-step
-mode (`run_vm::<true>`) is the generic ext op of the shared loop. Both go once every chunk
-translates and every op has a native mapping; the compiler and `Chunk` stay as the front end.
+The per-function JS compiler, the stack-VM dispatch (`drive_vm`, `run_vm_frames`, inline frames),
+its coroutines and the translation of its chunks to the shared loop are deleted. `Chunk` stays
+as the description of a function that Lumen IR wrote.
 
 ### Remaining work
 
@@ -847,26 +838,15 @@ translates and every op has a native mapping; the compiler and `Chunk` stay as t
 
 ## Python on the shared loop
 
-The only way Python runs: Python's own stack-VM dispatch loop and its JIT are gone. Code:
-`crates/lumen-py/src/shared/{mod.rs,translate.rs,lang.rs,ext.rs,attr_ic.rs,jit_field.rs}`.
-`LUMEN_PY_LOOP_DIS=1` prints each translation (Python ops, then shared code). The compiler
-still emits Python's stack bytecode (`crate::bytecode::Op`), which the code calls "legacy ops"
-(`legacy_pc`, `PyProto::pcmap`): the translator's input and the unit of line and `f_lasti`
-positions.
+The only way Python runs: Python's own stack-VM dispatch loop, its JIT, its stack bytecode and the
+translator from it are gone. Code: `crates/lumen-py/src/shared/{mod.rs,lang.rs,ext.rs,attr_ic.rs,jit_field.rs}`.
 
-- **Front end.** The Python compiler is unchanged. Each `Code` is translated to a
-  `Proto<Interp>` on the first call of a function using it (`CodeSlot` on `Code`, the closure
-  in `FnSlot` on `Function`, rebuilt after `__code__` is reassigned; earlier closures stay alive for calls still running them). Module code and class
-  bodies run shared too (`run_ns`: a temporary closure whose last upvalue is the namespace
-  dict; name ops are ext ops over it). Rejected: inconsistent stack depths (none in the
-  corpus); running one raises `SystemError`. The compiler follows CPython's
-  `STACK_USE_GUIDELINE` (30): longer list / tuple / set / dict displays and calls are built
-  one item at a time (`LIST_APPEND`, `MAP_ADD`, `CALL_EX`), so the operand stack stays small.
-  Functions with more locals than fit below register 250 keep the first ones (parameters
-  included) low and the rest above the stack, in wide registers: `LoadFast` of a high local
-  is `MoveFrom` into a stack register, `StoreFast` a `MoveTo`, `DeleteFast` both around
-  `DEL_FAST`; `CHECK_BOUND` / `DEL_FAST` name the local in their `B` / `C` operands
-  (`PyProto::local_reg` maps a local index to its register for frames and `f_locals`).
+- **Front end.** Python compiles only through Lumen IR (`crates/lumen-py/src/ir`). `ir::target`
+  writes the `Proto<Interp>` of each code object the first time it runs (`CodeSlot::write`), with
+  a line per instruction for tracing and the blocks `f_lineno` jumps check (`jump::IrBlocks`).
+  Module code and class bodies run shared too (`run_ns`: a temporary closure whose last upvalue
+  is the namespace dict; name ops are ext ops over it). `CHECK_BOUND` / `DEL_FAST` name the local
+  in their `B` / `C` operands (`shared::ext::bound_operands`).
 - **Generators, coroutines, async generators.** A generator object keeps a `Frame`
   shell, whose `sh` field holds a parked `Thread<Interp>` (`shared/gen.rs`, built with
   `Thread::prepare_closure`). `yield` / `await` are `ExtFlow::Suspend`; `yield from` / `await`

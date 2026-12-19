@@ -187,7 +187,7 @@ pub(super) unsafe fn follow_tails<L: Lang>(f: *mut Frame<L>, mut word: u64) -> (
         // A direct caller reconstructs its slots from this exact window
         // after any stack growth. Leave varargs, hidden owners, pending
         // debugger requests and a nested callee's exit to normal dispatch.
-        if frame.base != frame.func + 1 || th.attention != 0
+        if frame.base != frame.func + 1 || th.attention != 0 || (L::CALL_RECEIVER && frame.func == 0)
             || (*f).slots != th.stack.as_mut_ptr().add(base)
             || !std::ptr::eq((*f).chunk, frame.proto())
         {
@@ -223,10 +223,6 @@ pub(super) unsafe fn follow_tails<L: Lang>(f: *mut Frame<L>, mut word: u64) -> (
         let current = th.frames.last().unwrap_unchecked().proto();
         let body = current.jit.native.borrow().clone();
         let Some(body) = body.filter(|n| !n.trace) else { return (exit(0, EXIT_RESUME), true) };
-        #[cfg(feature = "llvm")]
-        if body.llvm {
-            super::llvm::stats::count(|s| s.tail_calls += 1);
-        }
         replaced = true;
         word = super::invoke::<L>(f, &body, 0);
     }
@@ -282,7 +278,7 @@ pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Fram
             clear_slot::<L>(v);
         }
     }
-    match crate::bytecode::run::frame_enter(lang, th, func, base, nargs) {
+    match crate::bytecode::run::frame_enter(lang, th, func, base, nargs, false) {
         Ok(()) => {
             (*jf).slots = th.stack.as_mut_ptr().add(base);
             STATUS_OK

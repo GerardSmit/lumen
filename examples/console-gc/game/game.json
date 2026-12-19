@@ -9,14 +9,12 @@
     "step_luau": ["../cases/record.luau", "lumen_integrate", ["F64*"], "F64"],
     "step_gd": ["../cases/record.gd", "lumen_integrate", ["F64*"], "F64"],
     "step_pas": ["../cases/record.pas", "lumen_integrate", ["F64*"], "F64"],
-    "step_cil": ["../csharp/bin/Release/net8.0/Scene.dll", "lumen_integrate", ["F64*"], "F64"],
     "collide_js": ["drive.js", "lumen_collide", ["F64*", "F64*", "F64"], "F64"],
     "collide_py": ["damp.py", "lumen_collide", ["F64*", "F64*", "F64"], "F64"],
     "collide_ts": ["../cases/record.ts", "lumen_collide", ["F64*", "F64*", "F64"], "F64"],
     "collide_lua": ["../cases/record.lua", "lumen_collide", ["F64*", "F64*", "F64"], "F64"],
     "collide_luau": ["../cases/record.luau", "lumen_collide", ["F64*", "F64*", "F64"], "F64"],
     "collide_gd": ["../cases/record.gd", "lumen_collide", ["F64*", "F64*", "F64"], "F64"],
-    "collide_pas": ["../cases/record.pas", "lumen_collide", ["F64*", "F64*", "F64"], "F64"],
-    "collide_cil": ["../csharp/bin/Release/net8.0/Scene.dll", "lumen_collide", ["F64*", "F64*", "F64"], "F64"]
+    "collide_pas": ["../cases/record.pas", "lumen_collide", ["F64*", "F64*", "F64"], "F64"]
   }
 }

@@ -24,7 +24,7 @@ and the N-API addon loader's `dlopen` bridge.
 | | JavaScript / TypeScript | Python | Luau |
 |---|---|---|---|
 | Crate | `crates/lumen-js` | `crates/lumen-py` | `crates/lumen-luau` |
-| Executes on | the shared register bytecode loop and JIT (generators, async functions and derived constructors on its stack VM) | its own bytecode VM on the shared heap and collector | the shared register bytecode loop and JIT |
+| Executes on | the shared register bytecode loop and JIT, written through Lumen IR (functions IR cannot write stay on the tree-walker) | its own bytecode VM on the shared heap and collector | the shared register bytecode loop and JIT |
 | Semantics target | ECMAScript (latest), TypeScript syntax parsed | CPython 3.14 | Luau release 750 |
 | Reference check | test262: 53,577/53,577, on the bytecode tier and `LUMEN_TIER=interp` | corpus compared with CPython output; CPython's own `Lib/test` | 53 of 55 runnable upstream conformance scripts |
 | CLI | `lumen-cli` (all languages); `lumen` (test262 host) | `lumen-cli`, `lumen-py` | `lumen-cli`, `lumen-luau` |
@@ -102,14 +102,13 @@ source — see below.
 
 ### One CLI for every language
 
-The default `lumen-cli` runs JavaScript/TypeScript, Python, Luau, GDScript,
-Pascal Script and C# assemblies. The script extension or shebang selects the
-language. Override it with `--lang js|py|luau|gd|pascal|cs`. The first enabled
+The default `lumen-cli` runs JavaScript/TypeScript, Python, Luau, GDScript
+and Pascal Script. The script extension or shebang selects the
+language. Override it with `--lang js|py|luau|gd|pascal`. The first enabled
 frontend in that order is the default.
 
 ```sh
 cargo build --release -p lumen-cli
-./target/release/lumen-cli Program.dll [args]      # managed C# assembly
 ./target/release/lumen-cli file.js [args]          # run a script (JS: to loop quiescence)
 ./target/release/lumen-cli script.py [args]        # Python: sys.argv
 ./target/release/lumen-cli script.luau [args]      # Luau: `...` and `arg`
@@ -125,12 +124,9 @@ Exit codes and uncaught-error output follow each language (`Uncaught ...` for JS
 for Python, the message and `stacktrace:` for Luau). Language-specific flags work when that
 language is selected (`-m module` for Python, `--disasm` for Luau). The `compile` command works
 across languages. The [LLVM backend](docs/llvm.md) emits binary bitcode by default with
-`lumen-cli compile app.ts --backend llvm`. Use `--llvm-function NAME` for a standalone scalar
-or numeric struct function with a C ABI.
+`lumen-cli compile app.ts --backend llvm`. Native code is always lowered from Lumen IR.
 
-For just the C# interpreter use `cargo build -p lumen-cli --no-default-features --features cil`.
-Choose `cil,llvm` to include LLVM compilation and native tiering. Add `interop`
-for native library calls. See [CLI feature combinations](docs/cli-features.md)
+See [CLI feature combinations](docs/cli-features.md)
 for selecting frontends, host services and the debugger independently.
 
 ### JavaScript
@@ -176,8 +172,8 @@ an alias for it) or `LUMEN_TIER=interp` to force the reference tree-walker. Func
 after a call-count threshold, immediately if the body contains a loop. Compiled JS runs on the
 shared register loop of `lumen-vm` with its JIT, like the other languages (see
 [docs/lumen-vm.md](docs/lumen-vm.md)). JIT switches: `LUMEN_VM_JIT=off|on|eager`,
-`LUMEN_NO_JIT`; `LUMEN_TIER_LOG=1` reports compile bails and `LUMEN_JS_LOOP_LOG=1` why a
-function stayed on the JS stack VM (generators, async functions, derived constructors).
+`LUMEN_NO_JIT`; `LUMEN_TIER_LOG=1` reports compile bails and `LUMEN_IR_LOG=1` why Lumen IR declined a
+function, which then stays on the tree-walker.
 
 Feature flags of the engine crate: `intl` (default on, ~3 MB of the release binary; build with
 `--no-default-features` for a small engine without `Intl`), `jit`, `typed`, `embed`, `parallel`.
@@ -450,7 +446,8 @@ lumen-luau     the Luau implementation and its `lumen-luau` CLI
 
 Shared core
 lumen-vm       heap, collector, strings, containers, frames/coroutines, register bytecode loop, shared JIT front end
-lumen-codegen  target-neutral SSA IR and x86-64 / AArch64 / ARM / wasm backends
+lumen-codegen  typed low-level IR (codegen IR), its passes and Lumen's own x86-64 / AArch64 / ARM / wasm machine code emitters
+lumen-llvm     turns codegen IR into LLVM IR, and that into native code
 lumen-bind     language-neutral native-binding framework (`#[op]`, `#[class]`, `#[module]`)
 lumen-common   engine-neutral, OS-free code: bigint, Unicode, byte codecs, civil dates, tz tables, cycle schedule; optional `hash` / `compress` features
 lumen-os       engine-neutral OS services: files, the `vfs` backends (OS, in-memory, overlay), sockets, processes, scheduler, reactor, executable memory, errno

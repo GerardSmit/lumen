@@ -8,6 +8,7 @@ use lumen_common::{pcg, scalar, textops};
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {
+        I::TextSplitMax => super::super::text::text_intrinsic(ctx, id, args).unwrap_or_else(|| ctx.raise(crate::aot_abi::UNSUPPORTED)),
         I::FloorModInt => match scalar::floor_mod_int(int_arg(ctx, args, 0)?, int_arg(ctx, args, 1)?) {
             Some(n) => Ok(Value::int(n)),
             None => ctx.raise(abi::DOMAIN),

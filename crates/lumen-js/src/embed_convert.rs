@@ -2003,7 +2003,7 @@ impl RecordHost for JsHost {
         let cache = &cx.interp().record_fields;
         let result = cache.records.gather(
             record::Source {
-                shape: Some(props.shape()),
+                shape: Some(u64::from(props.shape())),
                 len,
                 packed: props.packed_record(),
             },

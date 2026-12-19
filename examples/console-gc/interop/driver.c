@@ -9,11 +9,6 @@ extern uint32_t cycle_start(void);
 extern double graph_read(double);
 extern double graph_update(double);
 extern double graph_shared(double);
-extern uint32_t guard_add(double, double *);
-extern uint32_t guard_read(double, double *);
-extern uint32_t guard_broken(double, double *);
-extern uint32_t guard_field(double, double *);
-extern double before_field(double);
 static volatile uint32_t order;
 
 double host_order(double n) {
@@ -87,18 +82,11 @@ unsigned lumen_test_cases(unsigned char *codes, sdk_query query) {
     codes[9] = graph_update(7) != 8 || graph_read(1) != 20 ||
                graph_shared(2) != 10 || graph_read(0) != 20 || order != 1234;
     codes[10] = cycle_start() != 0x4c000211u || cycle_start() != 0x4c000211u || order != 12345;
-    double value = -83.0;
-    codes[11] = guard_add(3, &value) || value != 7 || guard_read(1, &value) ||
-                value != 8 || guard_add(-2, &value) || value != 5;
-    codes[12] = before_field(3) != 3 || guard_field(1, &value) || value != 10;
-    value = -83.0;
-    codes[13] = guard_broken(4, &value) != 0x80131534u || value != -83.0 ||
-                guard_broken(4, &value) != 0x80131534u || value != -83.0;
-    codes[14] = counter_lengthResult(0) == 3 && counter_add(1) == 41 &&
+    codes[11] = counter_lengthResult(0) == 3 && counter_add(1) == 41 &&
                counter_read(0) == 41 && calls == 5 ? 0 : 254;
     query_length = 0;
 #if LUMEN_TEST_DEVICE
     *peak = lumen_test_peak();
 #endif
-    return 15;
+    return 12;
 }

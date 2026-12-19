@@ -1,7 +1,7 @@
 //! Puts operand lists where the runtime services expect them: in consecutive registers, and those
 //! of a call right behind the callee. Frontends that already place them there lose nothing. Others
 //! get copies to registers of their own, which all instructions of the function share.
-use super::{Args, Function, Inst, Op, Reg, Results};
+use super::{Function, Inst, Op, Reg, Results};
 
 fn consecutive(regs: &[Reg]) -> bool { regs.windows(2).all(|w| w[0] + 1 == w[1]) }
 /// Whether the registers follow directly on `before`.
@@ -36,9 +36,10 @@ impl Fit {
             Op::GetSlice { range, .. } | Op::SetSlice { range, .. } => self.line_up(range),
             // The service takes register zero for no specification.
             Op::Format { spec: Some(spec), .. } if *spec == 0 => self.gather(1, std::slice::from_mut(spec)),
-            Op::TailCall { callee, args } if !behind(*callee, &args.regs) => {
-                self.gather(0, std::slice::from_mut(callee));
-                self.gather(1, &mut args.regs);
+            Op::TailCall { callee, receiver, args } if !behind(*callee, &args.regs) || receiver.is_some_and(|r| r + 1 != *callee) => {
+                if let Some(r) = receiver { self.gather(0, std::slice::from_mut(r)); }
+                self.gather(1, std::slice::from_mut(callee));
+                self.gather(2, &mut args.regs);
             }
             Op::Construct { dst, class, args } if dst != class || !behind(*class, args) => {
                 self.gather(0, std::slice::from_mut(class));
@@ -66,10 +67,10 @@ pub(super) fn function(f: &mut Function) {
     let mut fit = Fit { window: f.regs, size: 0, before: vec![], after: vec![] };
     let mut places = Vec::with_capacity(f.code.len() + 1);
     let mut code = Vec::with_capacity(f.code.len());
-    for Inst { mut op, at } in std::mem::take(&mut f.code) {
+    for Inst { mut op, at, rules } in std::mem::take(&mut f.code) {
         places.push(code.len());
         fit.op(&mut op);
-        code.extend(fit.before.drain(..).chain([op]).chain(fit.after.drain(..)).map(|op| Inst { op, at }));
+        code.extend(fit.before.drain(..).chain([op]).chain(fit.after.drain(..)).map(|op| Inst { op, at, rules }));
     }
     places.push(code.len());
     f.regs += fit.size;
@@ -84,11 +85,3 @@ pub(super) fn moved(f: &mut Function, places: &[usize]) {
     for l in &mut f.locals { (l.from, l.to) = (places[l.from], places[l.to]); }
 }
 
-/// The first of consecutive registers, or zero when there are none.
-pub(crate) fn first(regs: &[Reg]) -> u32 { regs.first().map_or(0, |&r| r as u32) }
-
-/// The operands of a service that takes `count + 1`, or zero and where the open values start.
-pub(crate) fn counted(first: u32, args: &Args) -> (u32, u32) {
-    let count = args.regs.len() as u32;
-    if args.open { (0, first + count) } else { (count + 1, 0) }
-}

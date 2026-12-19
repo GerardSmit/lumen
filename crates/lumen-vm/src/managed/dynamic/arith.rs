@@ -1,12 +1,11 @@
 //! Truth, equality, ordering, arithmetic and conversion of the dynamic tier.
 //! Every decision comes from [`Rules`], hooks or the operand tags.
 use super::*;
-use super::number::parse_number;
+use super::number::parse_number_with;
 use crate::bytecode::{ArithOp, CmpOp};
 use alloc::vec;
 use core::cmp::Ordering;
 use lumen_common::arithmetic::{fmod, trunc_i32_wrapping};
-use lumen_common::fasthash::{fnv1a64, FNV1A64_OFFSET};
 
 const ADD: u32 = ArithOp::Add as u32;
 const SUB: u32 = ArithOp::Sub as u32;
@@ -149,7 +148,7 @@ impl Context {
 
     fn is_object(&self, v: &Value) -> bool {
         v.table_kind().is_some_and(is_object_kind)
-            || v.with_table(|t| t.kind == abi::MAP && !t.proto.is_nil()).unwrap_or(false)
+            || v.read_table(|t| t.kind == abi::MAP && !t.proto.is_nil()).unwrap_or(false)
     }
 
     /// Ask the operands for a hook, left first. A HOLE result declines.
@@ -168,6 +167,12 @@ impl Context {
     }
 
     fn text_bytes_equal(&self, a: &Value, b: &Value) -> bool {
+        // Every text that short is held in its word.
+        match (a.tag(), b.tag()) {
+            (abi::SHORT, abi::SHORT) => return a.same(b),
+            (abi::SHORT, abi::TEXT) | (abi::TEXT, abi::SHORT) => return false,
+            _ => {}
+        }
         match (self.text_of(a), self.text_of(b)) {
             (Some(x), Some(y)) => x.bytes() == y.bytes(),
             _ => false,
@@ -184,7 +189,7 @@ impl Context {
         let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);
         if t.is_empty() { return coerces.then_some(Nv::Float(0.0)); }
         if let Ok(i) = t.parse::<i64>() { return Some(Nv::Int(i)); }
-        match parse_number(t) {
+        match parse_number_with(t, self.rules().format()) {
             Some(f) => Some(Nv::Float(f)),
             None => coerces.then_some(Nv::Float(f64::NAN)),
         }
@@ -211,7 +216,7 @@ impl Context {
             abi::BOOL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(f64::from(u8::from(v.word().bits != 0)))),
             abi::NIL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(f64::NAN)),
             abi::NULL if rules.has(Rules::COERCES_TO_NUMBER) => Some(Nv::Float(0.0)),
-            abi::REF if text && rules.has(Rules::TEXT_TO_NUMBER) && v.is_text() => self.text_number(v),
+            abi::REF | abi::TEXT | abi::SHORT if text && rules.has(Rules::TEXT_TO_NUMBER) && v.is_text() => self.text_number(v),
             _ => None,
         }
     }
@@ -227,7 +232,7 @@ impl Context {
                 let zero = rules.has(Rules::FALSY_ZERO);
                 !(zero && n == 0.0) && !(zero && rules.has(Rules::FALSY_NAN) && n.is_nan())
             }
-            abi::REF => return self.truthy_ref(v),
+            abi::REF | abi::TEXT | abi::SHORT => return self.truthy_ref(v),
             _ => true,
         })
     }
@@ -296,7 +301,7 @@ impl Context {
 
     /// The value a boxed object stands for: its own field named by `NAME_BOXED`.
     pub(super) fn unboxed(&self, v: &Value) -> Option<Value> {
-        if v.with_table(|t| t.kind == abi::OBJECT && t.flags & BOXED != 0) != Some(true) { return None; }
+        if v.read_table(|t| t.kind == abi::OBJECT && t.flags & BOXED != 0) != Some(true) { return None; }
         let constant = self.state().module.kind_names.iter().find(|(k, _)| *k == abi::NAME_BOXED).map(|(_, c)| *c)?;
         let inner = self.raw_get(v, self.constant(constant)).ok().flatten()?;
         (inner.tag() != abi::HOLE).then_some(inner)
@@ -365,8 +370,8 @@ impl Context {
         if a.is_empty() || b.is_empty() {
             return Ok(if loose { a.is_empty() && b.is_empty() } else { ta == tb });
         }
-        if ta == abi::REF && tb == abi::REF {
-            if a.handle() == b.handle() { return Ok(true); }
+        if abi::compound(ta) && abi::compound(tb) {
+            if a.same(b) { return Ok(true); }
             if a.is_text() && b.is_text() { return Ok(self.text_bytes_equal(a, b)); }
         }
         #[cfg(feature = "aot-bigint")]
@@ -495,9 +500,9 @@ impl Context {
         #[cfg(feature = "aot-buffer")]
         if let Some(order) = self.frozen_cmp(a, b) { return order == Ordering::Equal; }
         let (ta, tb) = (a.tag(), b.tag());
-        if ta == abi::REF || tb == abi::REF {
+        if abi::counted(ta) || abi::counted(tb) {
             if ta != tb { return false; }
-            if a.handle() == b.handle() { return true; }
+            if a.same(b) { return true; }
             if a.is_text() { return b.is_text() && self.text_bytes_equal(a, b); }
             if a.table_kind() == Some(abi::VALUE) && b.table_kind() == Some(abi::VALUE) {
                 let (pa, pb) = (super::library::prototype(a), super::library::prototype(b));
@@ -528,8 +533,11 @@ impl Context {
         }
     }
 
+    /// The hash of a text: the one its buffer caches, spread over 64 bits.
     pub(super) fn text_hash(&self, v: &Value) -> u64 {
-        self.text_of(v).map_or(0, |t| fnv1a64(FNV1A64_OFFSET, t.bytes()))
+        if let Some(s) = super::Short::of(v.word()) { return mix(u64::from(crate::string::StrCore::hash_of(s.bytes()))); }
+        let cached = v.with_text(|t| t.buffer.cached_hash()).or_else(|| self.text_of(v).map(|t| t.buffer.cached_hash()));
+        cached.map_or(0, |h| mix(u64::from(h)))
     }
 
     pub(super) fn hash(&self, v: &Value) -> Res<u64> {
@@ -539,7 +547,10 @@ impl Context {
         if let Some(h) = self.big_hash(v) { return Ok(h); }
         #[cfg(feature = "aot-buffer")]
         if let Some(h) = self.frozen_hash(v) { return Ok(h); }
-        if v.tag() == abi::REF {
+        if v.tag() == abi::SHORT {
+            return Ok(self.name_hint(v).map_or_else(|| self.text_hash(v), |(_, hint)| hint.hash));
+        }
+        if abi::counted(v.tag()) {
             if v.is_text() {
                 return Ok(self.name_hint(v).map_or_else(|| self.text_hash(v), |(_, hint)| hint.hash));
             }
@@ -651,19 +662,25 @@ impl Context {
     }
 
     pub(super) fn arith(&self, op: u32, a: &Value, b: &Value) -> Res<Value> {
+        if op == ADD && self.rules().has(Rules::ADD_TEXT) {
+            if let Some(v) = self.join_plain(a, b) { return v; }
+        }
         #[cfg(feature = "aot-bigint")]
         if let Some(v) = self.big_binary(op, a, b)? { return Ok(v); }
         #[cfg(feature = "aot-buffer")]
         if let Some(v) = self.memory_binary(op, a, b)? { return Ok(v); }
         #[cfg(feature = "aot-buffer")]
         if let Some(v) = self.frozen_binary(op, a, b)? { return Ok(v); }
-        if a.tag() == abi::REF || b.tag() == abi::REF {
+        if abi::compound(a.tag()) || abi::compound(b.tag()) {
             if let Some(v) = self.arith_refs(op, a, b)? { return Ok(v); }
         }
         let (Some(x), Some(y)) = (self.operand(a, true), self.operand(b, true)) else {
             if let Some((x, y)) = self.unboxed_pair(a, b) { return self.arith(op, &x, &y); }
             if let Some((x, y)) = self.valued_pair(a, b)? { return self.arith(op, &x, &y); }
             if let Some(done) = self.arith_other(op, a, b)? { return Ok(done); }
+            if op != ADD && self.rules().has(Rules::COERCES_TO_NUMBER) {
+                return self.arith(op, &Value::num(self.to_num(a)?), &Value::num(self.to_num(b)?));
+            }
             if op == ADD && a.is_text() && self.rules().has(Rules::FIELD_ROLES) {
                 return self.raise_with(TYPE, abi::MSG_CONCAT_TEXT, alloc::vec![self.kind_name(b)]);
             }
@@ -723,7 +740,7 @@ impl Context {
                             if items.try_reserve(more.len()).is_err() { return self.exhausted(); }
                             items.extend(more);
                             let joined = self.new_list(ka, items)?;
-                            let (la, lb) = (a.with_table(|t| (t.labels, t.name.clone())), b.with_table(|t| t.labels));
+                            let (la, lb) = (a.with_table(|t| (t.labels, t.name.clone())), b.read_table(|t| t.labels));
                             if let (Some((labels, class)), Some(other)) = (la, lb) {
                                 if labels == other && labels != (0, 0) {
                                     joined.with_table(|t| { t.labels = labels; t.name = class; });
@@ -953,6 +970,22 @@ impl Context {
         }
     }
 
+    /// `v + by` in the kind of number `v` is, overflowing as addition does. Other values become numbers first.
+    pub(super) fn increment(&self, v: &Value, by: i32) -> Res<Value> {
+        let by = i64::from(by);
+        #[cfg(feature = "aot-bigint")]
+        if let Some(big) = self.big_value(v) {
+            return self.big_op(ADD, &big, &lumen_common::bigint::BigInt::from_i64(by));
+        }
+        match self.plain_number(v) {
+            Some(Nv::Int(i)) => self.int_op(ADD, i, by, false),
+            Some(Nv::Int32(i)) => self.int_op(ADD, i64::from(i), by, true),
+            Some(Nv::Float(f)) => Ok(Value::num(f + by as f64)),
+            Some(Nv::Float32(f)) => Ok(Value::plain(Word::float32(f + by as f32))),
+            None => Ok(Value::num(self.to_num(v)? + by as f64)),
+        }
+    }
+
     fn complement(&self, v: &Value) -> Res<Value> {
         #[cfg(feature = "aot-bigint")]
         if let Some(r) = self.big_complement(v) { return r; }
@@ -973,7 +1006,7 @@ impl Context {
     fn length_of(&self, v: &Value) -> Res<Value> {
         if v.is_text() { return Ok(Value::int(self.text_units(v) as i64)); }
         if v.table_kind().is_none() {
-            return if v.tag() <= abi::HOLE && self.rules().has(Rules::NIL_IS_EMPTY) { Ok(Value::int(0)) } else { self.raise(TYPE) };
+            return if v.tag() <= abi::HOLE && self.rules().has(Rules::NIL_IS_EMPTY) { Ok(Value::int(0)) } else { self.raise_with(TYPE, abi::MSG_LENGTH, alloc::vec![self.kind_name(v)]) };
         }
         if let Some(h) = self.hook(v, Hook::Len) { return self.call_value(&h, vec![v.clone()]); }
         Ok(Value::int(self.length(v)? as i64))
@@ -1137,6 +1170,11 @@ service! {
         r.set(a, v);
         Ok(())
     }
+    fn lumen_d1_increment(ctx, r, a, b, c, imm) {
+        let v = ctx.increment(&r.get(b), imm as i32)?;
+        r.set(a, v);
+        Ok(())
+    }
     fn lumen_d1_invert(ctx, r, a, b, c, imm) {
         let v = ctx.complement(&r.get(b))?;
         r.set(a, v);
@@ -1162,8 +1200,10 @@ service! {
     }
     fn lumen_d1_concat(ctx, r, a, b, c, imm) {
         let count = c.saturating_sub(b).saturating_add(1);
-        let parts = r.list(ctx, b, count)?;
-        let v = ctx.concat_all(parts)?;
+        let v = match ctx.concat_quick(&r, b, count) {
+            Some(v) => v?,
+            None => ctx.concat_all(r.list(ctx, b, count)?)?,
+        };
         r.set(a, v);
         Ok(())
     }

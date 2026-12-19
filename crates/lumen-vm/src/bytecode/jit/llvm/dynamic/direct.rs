@@ -1,0 +1,450 @@
+//! Calls compiled code makes itself. One helper per argument count enters the closure a call site
+//! learned (see [`abi::Site`]): it pushes the activation on the call stack the context's first word
+//! points to, moves the arguments, calls the body, and pops the activation again when the body
+//! returned one value. Everything else goes to the runtime: a call the site did not learn to
+//! [`Service::CallSite`], a body that ended otherwise to [`Service::Leave`]. Constructions run
+//! the body of the initializer [`Service::ConstructEnter`] pushes in the same way.
+use super::program::{body_signature, Build, Refs};
+use crate::aot_abi::{self, dynamic::{self as abi, Service}};
+use crate::bytecode::jit::emit;
+use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value};
+use std::mem::{offset_of, size_of};
+
+const DIRECT: u32 = (1 << 27) + 0x30_0000;
+/// The most arguments a call passes through a helper; calls with more use the service.
+pub(super) const ARGS: u32 = 8;
+
+/// `(context, registers, a, c, imm)`: the operands of [`Service::CallSite`] but `b`, which the
+/// helper's argument count gives.
+fn signature() -> Signature {
+    Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32], vec![Type::I32])
+}
+
+/// Helpers that move the arguments come after those that copy them, those of constructions after
+/// both, and those of calls with a receiver last.
+const HANDS: u32 = 16;
+const MAKES: u32 = 32;
+const RECEIVES: u32 = 48;
+
+/// The helper for calls with `count` arguments, defined on first use. It makes the call as
+/// [`Service::CallSite`] does and returns its status. With `hands` it moves the closure and the
+/// arguments out of the caller's registers, which nothing reads after the call. With `receives`
+/// the call has a receiver, in the register before the closure, which a callee that takes it gets
+/// first.
+pub(super) fn helper(
+    build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receives: bool,
+) -> Result<FuncRef, String> {
+    let variant = count + if hands { HANDS } else { 0 } + if receives { RECEIVES } else { 0 };
+    let id = DIRECT + variant;
+    if let Some(&f) = refs.get(&id) { return Ok(f); }
+    if build.direct & (1 << variant) == 0 {
+        define(build, count, hands, receives, id)?;
+        build.direct |= 1 << variant;
+    }
+    let f = b.func.import_function(signature(), id);
+    refs.insert(id, f);
+    Ok(f)
+}
+
+/// The helper for constructions with `count` arguments, defined on first use. It makes the
+/// construction as [`Service::Construct`] does and returns its status. Its `c` is a scratch
+/// register, its `imm` unused.
+pub(super) fn construction(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32) -> Result<FuncRef, String> {
+    let variant = MAKES + count;
+    let id = DIRECT + variant;
+    if let Some(&f) = refs.get(&id) { return Ok(f); }
+    if build.direct & (1 << variant) == 0 {
+        define_construction(build, count, id)?;
+        build.direct |= 1 << variant;
+    }
+    let f = b.func.import_function(signature(), id);
+    refs.insert(id, f);
+    Ok(f)
+}
+
+/// Add 1 to the count of what `bits` points to when `tag` is counted.
+pub(super) fn retain(b: &mut FunctionBuilder<'_>, tag: Value, bits: Value) {
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let counted = b.icmp(IntCC::Uge, tag, reference);
+    let (yes, done) = (b.create_block(), b.create_block());
+    b.brif(counted, yes, &[], done, &[]);
+    b.switch_to_block(yes);
+    let count = b.load(MemKind::I32, bits, abi::STRONG_OFFSET);
+    let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
+    let below = b.icmp(IntCC::Ne, count, sticky);
+    let more = b.binary(Bin::Iadd, count, below);
+    b.store(MemKind::I32, bits, more, abi::STRONG_OFFSET);
+    b.jump(done, &[]);
+    b.switch_to_block(done);
+}
+
+/// Whether an object with `count` owners has others besides one, so that one can let go of it
+/// inline. False for the last owner and a sticky count.
+pub(super) fn shared(b: &mut FunctionBuilder<'_>, count: Value) -> Value {
+    let two = b.iconst(Type::I32, 2);
+    let others = b.binary(Bin::Isub, count, two);
+    let limit = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY.wrapping_sub(2) as i32));
+    b.icmp(IntCC::Ult, others, limit)
+}
+
+fn check(b: &mut FunctionBuilder<'_>, test: Value, otherwise: Block) {
+    let next = b.create_block();
+    b.brif(test, next, &[], otherwise, &[]);
+    b.switch_to_block(next);
+}
+
+fn field(offset: usize) -> i32 { offset as i32 }
+
+/// Let go of the word `index` (an I32) of the registers at `regs`, whose address is `cell`, for
+/// it to be overwritten. The last owner of an object goes to [`Service::Clear`].
+pub(super) fn release(b: &mut FunctionBuilder<'_>, clear: FuncRef, ctx: Value, regs: Value, index: Value, cell: Value) {
+    let [counted, inline, last, done] = std::array::from_fn(|_| b.create_block());
+    let tag = b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let plain = b.icmp(IntCC::Ult, tag, reference);
+    b.brif(plain, done, &[], counted, &[]);
+    b.switch_to_block(counted);
+    let handle = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
+    let count = b.load(MemKind::I32, handle, abi::STRONG_OFFSET);
+    let fine = shared(b, count);
+    b.brif(fine, inline, &[], last, &[]);
+    b.switch_to_block(inline);
+    let one = b.iconst(Type::I32, 1);
+    let fewer = b.binary(Bin::Isub, count, one);
+    b.store(MemKind::I32, handle, fewer, abi::STRONG_OFFSET);
+    b.jump(done, &[]);
+    b.switch_to_block(last);
+    b.mark_cold();
+    let zero = b.iconst(Type::I32, 0);
+    b.call_fn(clear, &[ctx, regs, index, zero, zero, zero]);
+    b.jump(done, &[]);
+    b.switch_to_block(done);
+}
+
+fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u32) -> Result<(), String> {
+    let name = format!("direct_call_{count}{}{}", if hands { "_moved" } else { "" }, if receives { "_received" } else { "" });
+    let mut f = Function::new(&name, signature());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let (ctx, regs, a, c, site) = (p[0], p[1], p[2], p[3], p[4]);
+    let mut refs = Refs::new();
+    let clear = build.service(&mut b, &mut refs, Service::Clear)?;
+    let leave = build.service(&mut b, &mut refs, Service::Leave)?;
+    let general = build.service(&mut b, &mut refs, Service::CallSite)?;
+    let native = build.service(&mut b, &mut refs, Service::CallNative)?;
+    let missed = b.create_block();
+    let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+    let operands = b.iconst(Type::I32, i64::from(count + 1));
+    let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
+
+    // The closure, its arguments and the site's record.
+    let wide = b.convert(ConvOp::Uext, Type::I64, a);
+    let skip = b.binary(Bin::Imul, wide, word);
+    let callee = b.binary(Bin::Iadd, regs, skip);
+    let tag = b.load(MemKind::I32, callee, abi::TAG_OFFSET as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let mut tests = vec![b.icmp(IntCC::Eq, tag, reference)];
+    let hole = b.iconst(Type::I32, i64::from(abi::HOLE));
+    let mut tags = Vec::new();
+    for i in 1..=count {
+        let tag = b.load(MemKind::I32, callee, (i * abi::WORD_BYTES + abi::TAG_OFFSET) as i32);
+        tests.push(b.icmp(IntCC::Ne, tag, hole));
+        tags.push(tag);
+    }
+    let stack = b.load(MemKind::I64, ctx, 0);
+    let known = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, site_count)));
+    let index = b.convert(ConvOp::Uext, Type::I64, site);
+    let index = b.binary(Bin::Isub, index, one);
+    tests.push(b.icmp(IntCC::Ult, index, known));
+    let guard = emit::all(&mut b, &tests);
+    check(&mut b, guard, missed);
+
+    let sites = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, sites)));
+    let record_bytes = b.iconst(Type::I64, size_of::<abi::Site>() as i64);
+    let skip = b.binary(Bin::Imul, index, record_bytes);
+    let record = b.binary(Bin::Iadd, sites, skip);
+    let function = b.load(MemKind::I64, record, field(offset_of!(abi::Site, function)));
+    let bits = b.load(MemKind::I64, callee, abi::BITS_OFFSET as i32);
+    let same = b.icmp(IntCC::Eq, function, bits);
+    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
+    let budgeted = b.icmp(IntCC::Ne, budget, zero);
+    let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
+    let size = b.load(MemKind::I32, record, field(offset_of!(abi::Site, size)));
+    let size = b.convert(ConvOp::Uext, Type::I64, size);
+    let next = b.binary(Bin::Iadd, top, size);
+    let end = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, end)));
+    let fits = b.icmp(IntCC::Ule, next, end);
+    let depth = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, depth)));
+    let room = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, room)));
+    let spare = b.icmp(IntCC::Ult, depth, room);
+    // A callee that takes the receiver only from a call that has one, which is no hole.
+    let passes = b.load(MemKind::I32, record, field(offset_of!(abi::Site, passes)));
+    let none32 = b.iconst(Type::I32, 0);
+    let receiver = b.binary(Bin::Isub, callee, word);
+    let taken = if receives {
+        let tag = b.load(MemKind::I32, receiver, abi::TAG_OFFSET as i32);
+        let (absent, present) = (b.icmp(IntCC::Eq, passes, none32), b.icmp(IntCC::Ne, tag, hole));
+        b.binary(Bin::Bor, absent, present)
+    } else {
+        b.icmp(IntCC::Eq, passes, none32)
+    };
+    let guard = emit::all(&mut b, &[same, budgeted, fits, spare, taken]);
+    check(&mut b, guard, missed);
+
+    // Push the activation. The caller's record says where the results go, for a callee that suspends.
+    let frames = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, frames)));
+    let frame_bytes = b.iconst(Type::I64, size_of::<abi::Frame>() as i64);
+    let skip = b.binary(Bin::Imul, depth, frame_bytes);
+    let frame = b.binary(Bin::Iadd, frames, skip);
+    let caller = b.binary(Bin::Isub, frame, frame_bytes);
+    let mask = b.iconst(Type::I32, i64::from(abi::RECEIVER - 1));
+    let want = b.binary(Bin::Band, c, mask);
+    b.store(MemKind::I32, caller, a, field(offset_of!(abi::Frame, dest)));
+    b.store(MemKind::I32, caller, want, field(offset_of!(abi::Frame, want)));
+    let head = b.load(MemKind::I64, callee, 0);
+    if hands {
+        b.store(MemKind::I64, callee, zero, 0);
+        b.store(MemKind::I64, callee, zero, abi::BITS_OFFSET as i32);
+    } else {
+        retain(&mut b, reference, bits);
+    }
+    let held = field(offset_of!(abi::Frame, function));
+    b.store(MemKind::I64, frame, head, held);
+    b.store(MemKind::I64, frame, bits, held + abi::BITS_OFFSET as i32);
+    let target = field(offset_of!(abi::Frame, target));
+    b.store(MemKind::I64, frame, zero, target);
+    b.store(MemKind::I64, frame, zero, target + abi::BITS_OFFSET as i32);
+    let base = b.convert(ConvOp::Wrap, Type::I32, top);
+    let none = b.iconst(Type::I32, 0);
+    let given = b.iconst(Type::I32, i64::from(count));
+    let given = if receives { b.binary(Bin::Iadd, given, passes) } else { given };
+    let info = b.load(MemKind::I32, record, field(offset_of!(abi::Site, info)));
+    for (offset, value) in [
+        (offset_of!(abi::Frame, base), base), (offset_of!(abi::Frame, varargs), none), (offset_of!(abi::Frame, given), given),
+        (offset_of!(abi::Frame, info), info), (offset_of!(abi::Frame, dest), none), (offset_of!(abi::Frame, want), none),
+    ] {
+        b.store(MemKind::I32, frame, value, field(offset));
+    }
+    let (deeper, less) = (b.binary(Bin::Iadd, depth, one), b.binary(Bin::Isub, budget, one));
+    b.store(MemKind::I64, stack, deeper, field(offset_of!(abi::CallStack, depth)));
+    b.store(MemKind::I64, stack, next, field(offset_of!(abi::CallStack, top)));
+    b.store(MemKind::I64, stack, less, field(offset_of!(abi::CallStack, budget)));
+
+    let cells = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, cells)));
+    let skip = b.binary(Bin::Imul, top, word);
+    let own = b.binary(Bin::Iadd, cells, skip);
+    // The receiver goes first, and the arguments after it.
+    let into = if receives {
+        let (copy, copied) = (b.create_block(), b.create_block());
+        let takes = b.icmp(IntCC::Ne, passes, none32);
+        b.brif(takes, copy, &[], copied, &[]);
+        b.switch_to_block(copy);
+        let (head, bits) = (b.load(MemKind::I64, receiver, 0), b.load(MemKind::I64, receiver, abi::BITS_OFFSET as i32));
+        let tag = b.load(MemKind::I32, receiver, abi::TAG_OFFSET as i32);
+        retain(&mut b, tag, bits);
+        b.store(MemKind::I64, own, head, 0);
+        b.store(MemKind::I64, own, bits, abi::BITS_OFFSET as i32);
+        b.jump(copied, &[]);
+        b.switch_to_block(copied);
+        let wide = b.convert(ConvOp::Uext, Type::I64, passes);
+        let shift = b.binary(Bin::Imul, wide, word);
+        b.binary(Bin::Iadd, own, shift)
+    } else {
+        own
+    };
+    for (i, tag) in (1..=count).zip(tags) {
+        let from = (i * abi::WORD_BYTES) as i32;
+        let (head, bits) = (b.load(MemKind::I64, callee, from), b.load(MemKind::I64, callee, from + abi::BITS_OFFSET as i32));
+        if hands {
+            b.store(MemKind::I64, callee, zero, from);
+            b.store(MemKind::I64, callee, zero, from + abi::BITS_OFFSET as i32);
+        } else {
+            retain(&mut b, tag, bits);
+        }
+        let to = ((i - 1) * abi::WORD_BYTES) as i32;
+        b.store(MemKind::I64, into, head, to);
+        b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
+    }
+
+    let body = b.load(MemKind::I64, record, field(offset_of!(abi::Site, body)));
+    let body_sig = b.func.import_signature(body_signature());
+    let start = b.iconst(Type::I32, 0);
+    // The callee records its own rule set; the caller's is back for what follows here and after.
+    let rules = field(offset_of!(abi::CallStack, rules));
+    let saved = (build.sets.len() > 1).then(|| b.load(MemKind::I64, stack, rules));
+    let status = b.call_indirect(body_sig, body, &[ctx, own, start])[0];
+    if let Some(saved) = saved { b.store(MemKind::I64, stack, saved, rules); }
+    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
+    let more = b.binary(Bin::Iadd, budget, one);
+    b.store(MemKind::I64, stack, more, field(offset_of!(abi::CallStack, budget)));
+
+    // A body that returned one value is popped here, unless its activation is marked for a trace
+    // or its record holds the last reference to the closure.
+    let [quick, take, keep, popped, put, done, other] = std::array::from_fn(|_| b.create_block());
+    let returned = b.iconst(Type::I32, i64::from(aot_abi::RETURNED));
+    let returned = b.icmp(IntCC::Eq, status, returned);
+    let marked = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, marked)));
+    let unmarked = b.icmp(IntCC::Ule, marked, depth);
+    let owners = b.load(MemKind::I32, bits, abi::STRONG_OFFSET);
+    let others = shared(&mut b, owners);
+    let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
+    let sticky = b.icmp(IntCC::Eq, owners, sticky);
+    let kept = b.binary(Bin::Bor, others, sticky);
+    let guard = emit::all(&mut b, &[returned, unmarked, kept]);
+    b.brif(guard, quick, &[], other, &[]);
+
+    // The body left its other registers NIL (see `aot_abi::RETURNED`): only register 0 is left.
+    b.switch_to_block(quick);
+    let two = b.iconst(Type::I32, 2);
+    let wants = b.icmp(IntCC::Eq, want, two);
+    let result = (b.load(MemKind::I64, own, 0), b.load(MemKind::I64, own, abi::BITS_OFFSET as i32));
+    b.brif(wants, take, &[], keep, &[]);
+    b.switch_to_block(keep);
+    let none = b.iconst(Type::I32, 0);
+    release(&mut b, clear, ctx, own, none, own);
+    b.jump(take, &[]);
+    b.switch_to_block(take);
+    b.store(MemKind::I64, own, zero, 0);
+    b.store(MemKind::I64, own, zero, abi::BITS_OFFSET as i32);
+    b.jump(popped, &[]);
+
+    // Then its record.
+    b.switch_to_block(popped);
+    let fewer = b.binary(Bin::Isub, owners, others);
+    b.store(MemKind::I32, bits, fewer, abi::STRONG_OFFSET);
+    b.store(MemKind::I64, stack, depth, field(offset_of!(abi::CallStack, depth)));
+    b.store(MemKind::I64, stack, top, field(offset_of!(abi::CallStack, top)));
+    b.brif(wants, put, &[], done, &[]);
+
+    b.switch_to_block(put);
+    if !hands { release(&mut b, clear, ctx, regs, a, callee); }
+    b.store(MemKind::I64, callee, result.0, 0);
+    b.store(MemKind::I64, callee, result.1, abi::BITS_OFFSET as i32);
+    b.jump(done, &[]);
+    b.switch_to_block(done);
+    let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
+    b.ret(&[ok]);
+
+    b.switch_to_block(other);
+    let status = b.call_fn(leave, &[ctx, regs, a, operands, c, status])[0];
+    b.ret(&[status]);
+
+    // A built-in runs without the site.
+    b.switch_to_block(missed);
+    let [builtin, closure] = std::array::from_fn(|_| b.create_block());
+    let tag = b.load(MemKind::I32, callee, abi::TAG_OFFSET as i32);
+    let builtin_tag = b.iconst(Type::I32, i64::from(abi::NATIVE));
+    let is_native = b.icmp(IntCC::Eq, tag, builtin_tag);
+    b.brif(is_native, builtin, &[], closure, &[]);
+    b.switch_to_block(builtin);
+    let status = b.call_fn(native, &[ctx, regs, a, operands, c, site])[0];
+    b.ret(&[status]);
+    b.switch_to_block(closure);
+    let status = b.call_fn(general, &[ctx, regs, a, operands, c, site])[0];
+    b.ret(&[status]);
+    b.finish();
+    build.module.define_local(id, &f, &[0, 1], &[], 0, true)
+}
+
+/// [`Service::ConstructEnter`] makes the instance and pushes the activation of the initializer;
+/// the helper runs its body, and pops the activation when the body returned a value that is no
+/// reference and that activation holds nothing compiled code cannot let go of.
+fn define_construction(build: &mut Build<'_>, count: u32, id: u32) -> Result<(), String> {
+    let mut f = Function::new(&format!("construct_{count}"), signature());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let (ctx, regs, a, scratch) = (p[0], p[1], p[2], p[3]);
+    let mut refs = Refs::new();
+    let enter = build.service(&mut b, &mut refs, Service::ConstructEnter)?;
+    let leave = build.service(&mut b, &mut refs, Service::ConstructLeave)?;
+    let general = build.service(&mut b, &mut refs, Service::Construct)?;
+    let [entered, run, quick, other, failed, missed] = std::array::from_fn(|_| b.create_block());
+    let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+    let (operands, none) = (b.iconst(Type::I32, i64::from(count + 1)), b.iconst(Type::I32, 0));
+    let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+
+    let stack = b.load(MemKind::I64, ctx, 0);
+    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
+    let budgeted = b.icmp(IntCC::Ne, budget, zero);
+    check(&mut b, budgeted, missed);
+    let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
+    let depth = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, depth)));
+    let begun = b.call_fn(enter, &[ctx, regs, a, operands, scratch, none])[0];
+    let unsupported = b.iconst(Type::I32, i64::from(aot_abi::UNSUPPORTED));
+    let declined = b.icmp(IntCC::Eq, begun, unsupported);
+    b.brif(declined, missed, &[], entered, &[]);
+    b.switch_to_block(entered);
+    let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
+    let began = b.icmp(IntCC::Eq, begun, ok);
+    b.brif(began, run, &[], failed, &[]);
+
+    b.switch_to_block(run);
+    let index = b.convert(ConvOp::Uext, Type::I64, scratch);
+    let skip = b.binary(Bin::Imul, index, word);
+    let cell = b.binary(Bin::Iadd, regs, skip);
+    let body = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
+    let cells = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, cells)));
+    let skip = b.binary(Bin::Imul, top, word);
+    let own = b.binary(Bin::Iadd, cells, skip);
+    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
+    let less = b.binary(Bin::Isub, budget, one);
+    b.store(MemKind::I64, stack, less, field(offset_of!(abi::CallStack, budget)));
+    let body_sig = b.func.import_signature(body_signature());
+    let start = b.iconst(Type::I32, 0);
+    let rules = field(offset_of!(abi::CallStack, rules));
+    let saved = (build.sets.len() > 1).then(|| b.load(MemKind::I64, stack, rules));
+    let status = b.call_indirect(body_sig, body, &[ctx, own, start])[0];
+    if let Some(saved) = saved { b.store(MemKind::I64, stack, saved, rules); }
+    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
+    let more = b.binary(Bin::Iadd, budget, one);
+    b.store(MemKind::I64, stack, more, field(offset_of!(abi::CallStack, budget)));
+
+    // What the body returned stays out of the instance unless it is a reference.
+    let returned = b.iconst(Type::I32, i64::from(aot_abi::RETURNED));
+    let returned = b.icmp(IntCC::Eq, status, returned);
+    let marked = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, marked)));
+    let unmarked = b.icmp(IntCC::Ule, marked, depth);
+    let result = b.load(MemKind::I32, own, abi::TAG_OFFSET as i32);
+    let plain = b.icmp(IntCC::Ult, result, reference);
+    let frames = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, frames)));
+    let frame_bytes = b.iconst(Type::I64, size_of::<abi::Frame>() as i64);
+    let skip = b.binary(Bin::Imul, depth, frame_bytes);
+    let frame = b.binary(Bin::Iadd, frames, skip);
+    let target = b.load(MemKind::I32, frame, field(offset_of!(abi::Frame, target)) + abi::TAG_OFFSET as i32);
+    let untargeted = b.icmp(IntCC::Ult, target, reference);
+    let held = field(offset_of!(abi::Frame, function)) + abi::BITS_OFFSET as i32;
+    let function = b.load(MemKind::I64, frame, held);
+    let owners = b.load(MemKind::I32, function, abi::STRONG_OFFSET);
+    let others = shared(&mut b, owners);
+    let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
+    let sticky = b.icmp(IntCC::Eq, owners, sticky);
+    let kept = b.binary(Bin::Bor, others, sticky);
+    let guard = emit::all(&mut b, &[returned, unmarked, plain, untargeted, kept]);
+    b.brif(guard, quick, &[], other, &[]);
+
+    // The body left its other registers NIL (see `aot_abi::RETURNED`), and register 0 owns nothing.
+    b.switch_to_block(quick);
+    b.store(MemKind::I64, own, zero, 0);
+    b.store(MemKind::I64, own, zero, abi::BITS_OFFSET as i32);
+    let fewer = b.binary(Bin::Isub, owners, others);
+    b.store(MemKind::I32, function, fewer, abi::STRONG_OFFSET);
+    b.store(MemKind::I64, stack, depth, field(offset_of!(abi::CallStack, depth)));
+    b.store(MemKind::I64, stack, top, field(offset_of!(abi::CallStack, top)));
+    b.ret(&[ok]);
+
+    b.switch_to_block(other);
+    let status = b.call_fn(leave, &[ctx, regs, a, operands, none, status])[0];
+    b.ret(&[status]);
+
+    b.switch_to_block(failed);
+    b.ret(&[begun]);
+
+    b.switch_to_block(missed);
+    let status = b.call_fn(general, &[ctx, regs, a, operands, none, none])[0];
+    b.ret(&[status]);
+    b.finish();
+    build.module.define_local(id, &f, &[0, 1], &[], 0, true)
+}

@@ -1,0 +1,24 @@
+# LLVM code generation for the shared codegen IR: builds LLVM IR from `lumen-codegen` functions and
+# emits native code through LLVM, loaded at run time rather than linked.
+[package]
+name = "lumen-llvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+lumen-codegen = { path = "../lumen-codegen", default-features = false }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["jitmem"] }
+
+[dev-dependencies]
+lumen-codegen = { path = "../lumen-codegen", default-features = false, features = ["random"] }
+
+[features]
+default = []
+# Recognize parallel loop-carried fields before LLVM instruction selection.
+loop-simd = []
+
+[lints]
+workspace = true

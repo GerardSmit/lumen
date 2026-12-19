@@ -1,6 +1,6 @@
 use super::*;
 use crate::bytecode::jit::llvm::Compiler;
-use lumen_codegen::llvm::Optimization;
+use lumen_llvm::Optimization;
 
 fn module(functions: Vec<Function>) -> Module { Module { functions, init: vec![0], ..Module::default() } }
 
@@ -33,6 +33,7 @@ fn operands_can_be_anywhere() {
     b.ret([0]);
     let mut m = module(vec![b.finish().unwrap()]);
     m.prepare().unwrap();
+    m.fit();
     let f = &m.functions[0];
     let call = f.code.iter().find_map(|i| match &i.op { Op::Call { callee, args, results, .. } => Some((*callee, args.clone(), *results)), _ => None }).unwrap();
     assert_eq!((call.1.regs, call.2), (vec![call.0 + 1, call.0 + 2], Results::one(call.0)));
@@ -50,6 +51,26 @@ fn consecutive_operands_cost_nothing() {
     assert_eq!((m.functions[0].code.len(), m.functions[0].regs), (f.code.len(), f.regs));
 }
 
+#[test]
+fn a_value_ends_where_it_is_read_for_the_last_time() {
+    let mut b = Builder::new("f", 1);
+    let (x, y, z) = (b.reg(), b.reg(), b.reg());
+    b.get_global(x, "g");
+    b.copy(y, x);
+    b.copy(z, y);
+    b.ret([z, y]);
+    let f = b.finish().unwrap();
+    let ends = live::Ends::of(&f);
+    let at = |is: &dyn Fn(&Op) -> bool| f.code.iter().position(|i| is(&i.op)).unwrap();
+    let (first, second) = (at(&|op| *op == Op::Copy { dst: y, src: x }), at(&|op| *op == Op::Copy { dst: z, src: y }));
+    let ret = at(&|op| matches!(op, Op::Return { .. }));
+    // The parameter stays; `x` ends at its copy, `y` at the return.
+    assert!(!ends.ends(first, 0));
+    assert!(ends.ends(first, x));
+    assert!(!ends.ends(second, y));
+    assert!(ends.ends(ret, y) && ends.ends(ret, z));
+}
+
 fn rejected(build: impl FnOnce(&mut Builder)) -> String {
     let mut b = Builder::new("f", 1);
     build(&mut b);
@@ -61,10 +82,13 @@ fn rejected(build: impl FnOnce(&mut Builder)) -> String {
 fn mistakes_name_their_place() {
     assert!(rejected(|b| { b.at(7, 0); b.emit(Op::GetCapture { dst: 0, index: 1 }); }).contains("line 7"));
     assert!(rejected(|b| b.emit(Op::Leave)).contains("not entered"));
+    assert!(rejected(|b| b.emit(Op::NextAsync { dst: 0, iterator: 0, has: 0 })).contains("not asynchronous"));
     assert!(rejected(|b| b.emit(Op::Append { to: 0, items: Args::open(0, 0) })).contains("open values"));
     assert!(rejected(|b| b.emit(Op::Closure { dst: 0, function: 5, captures: vec![] })).contains("missing function"));
     assert!(rejected(|b| b.emit(Op::GetField { dst: 0, on: 0, name: Const::Int(1), called: false })).contains("not text"));
 }
+
+const PRIVATE: Private = Private { class: 0, index: 1, shared: false };
 
 #[test]
 fn every_operation_lowers() {
@@ -76,7 +100,7 @@ fn every_operation_lowers() {
     let ops = [
         Op::Nop, Op::Clear { first: r, count: 3 }, Op::NewCell { dst: 1, src: 0 }, Op::SetCell { cell: 1, src: 0 }, Op::GetCell { dst: 0, cell: 1, unset: true },
         Op::GetCapture { dst: 0, index: 0 }, Op::GetCapturedCell { dst: 0, index: 1 }, Op::SetCapturedCell { index: 1, src: 0 },
-        Op::Closure { dst: 2, function: 0, captures: vec![Capture::Reg(2), Capture::Outer(0)] },
+        Op::Closure { dst: 2, function: 0, captures: vec![Capture::Reg(2), Capture::Outer(0)] }, Op::Closure { dst: 2, function: 1, captures: vec![] },
         Op::GetGlobal { dst: 0, name: name(), optional: true }, Op::SetGlobal { name: name(), src: 0 },
         Op::Binary { dst: 0, op: Arith::Shl, lhs: 1, rhs: Operand::Reg(2), in_place: false }, Op::Binary { dst: 0, op: Arith::Add, lhs: 1, rhs: Const::Num(1.0).into(), in_place: true },
         Op::Negate { dst: 0, src: 1 }, Op::Invert { dst: 0, src: 1 }, Op::Truth { dst: 0, src: 1, negate: true }, Op::Compare { dst: 0, op: Compare::Same, lhs: 1, rhs: 2 },
@@ -84,8 +108,8 @@ fn every_operation_lowers() {
         Op::GetIndex { dst: 0, on: 1, key: 2 }, Op::SetIndex { on: 0, key: 1, src: 2 }, Op::GetField { dst: 0, on: 1, name: name(), called: true }, Op::SetField { on: 0, name: name(), src: 1 },
         Op::Method { dst: 0, on: 2, name: name() }, Op::Delete { on: 0, key: 1, existed: 2 }, Op::Contains { dst: 0, item: 1, on: 2 },
         Op::GetSlice { dst: 0, on: 1, range: [4, 2, 3] }, Op::SetSlice { on: 0, range: [1, 2, 3], src: 4 }, Op::GetParent { dst: 0, receiver: 1, after: 2, name: name() },
-        Op::Accessor { on: 0, key: 1, function: 2, setter: true }, Op::New { dst: 0, kind: abi::MAP, items: vec![1, 2, 3, 4] }, Op::NewObject { dst: 0, kind: abi::OBJECT, proto: 1 },
-        Op::NewClass { dst: 0, name: name(), bases: vec![1] }, Op::NewFilled { dst: 0, count: 1, fill: Const::Nil }, Op::NewRepeated { dst: 0, kind: abi::LIST, count: 1, fill: 2 },
+        Op::Accessor { on: 0, key: 1, function: 2, setter: true, enumerable: false }, Op::CheckSet { src: 0, name: name() }, Op::Release { src: 0 }, Op::New { dst: 0, kind: abi::MAP, items: vec![1, 2, 3, 4] }, Op::NewObject { dst: 0, kind: abi::OBJECT, proto: 1 }, Op::NewSized { dst: 0, kind: abi::MAP, items: 1, keys: 2 }, Op::Reached,
+        Op::NewClass { dst: 0, name: name(), bases: vec![1], members: None }, Op::GetPrivate { dst: 0, on: 1, class: 2, member: PRIVATE }, Op::SetPrivate { on: 0, class: 1, member: PRIVATE, src: 2 }, Op::NewFilled { dst: 0, count: 1, fill: Const::Nil }, Op::NewRepeated { dst: 0, kind: abi::LIST, count: 1, fill: 2 },
         Op::Append { to: 0, items: Args::run(1, 2) }, Op::Extend { to: 0, from: 1 }, Op::SetRun { on: 0, at: 1, items: Args::one(2) }, Op::CopyValue { dst: 0, src: 1 },
         Op::GetPrototype { dst: 0, src: 1 }, Op::SetPrototype { on: 0, proto: 1 }, Op::InstanceOf { dst: 0, src: 1, class: 2 },
         Op::Call { callee: 1, receiver: Some(0), args: Args::one(2), results: Results::Open }, Op::Append { to: 0, items: Args::open(1, 1) },
@@ -93,6 +117,8 @@ fn every_operation_lowers() {
         Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 },
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
         Op::CloseIterator { iterator: 0, result: Some((1, 2)) }, Op::Yield { values: Args::one(0), results: Results::one(1) }, Op::Await { dst: 0, src: 1 }, Op::Delegate { dst: 0, src: 1 },
+        Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
+        Op::IterateAsync { dst: 0, src: 1 }, Op::NextAsync { dst: 1, iterator: 0, has: 2 }, Op::NextAsync { dst: 0, iterator: 0, has: 2 }, Op::CloseAsync { iterator: 0 },
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
     ];
     b.extend(ops);
@@ -110,7 +136,7 @@ fn every_operation_lowers() {
     b.emit(Op::ForInPrep { at: 0, to: step });
     b.bind(body);
     b.branch(4, true, step);
-    b.emit(Op::TailCall { callee: 4, args: Args::one(0) });
+    b.emit(Op::TailCall { callee: 4, receiver: None, args: Args::one(0) });
     b.bind(step);
     b.emit(Op::ForInNext { at: 0, count: 2 });
     b.emit(Op::ForInLoop { at: 0, body });
@@ -119,10 +145,1036 @@ fn every_operation_lowers() {
     b.emit(Op::Throw { value: 3, keeps_frames: true });
     let mut f = b.finish().unwrap();
     f.traits.asynchronous = true;
-    let m = module(vec![f]);
+    let mut g = Builder::new("g", 1);
+    g.emit(Op::NewTarget { dst: 0 });
+    g.ret([0]);
+    let m = module(vec![f, g.finish().unwrap()]);
     let shown = m.to_string();
     let text = compile(m).unwrap_or_else(|why| panic!("{why}\n{shown}"));
-    for name in ["lumen_d1_unpack", "lumen_d1_await", "lumen_d1_set_slice"] {
+    for name in [
+        "lumen_d1_unpack", "lumen_d1_await", "lumen_d1_set_slice", "lumen_d1_increment", "lumen_d1_define", "lumen_d1_get_private", "lumen_d1_set_private", "lumen_d1_new_target",
+        "lumen_d1_iterate_async", "lumen_d1_next_async", "lumen_d1_close_iterator",
+    ] {
         assert!(text.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
     }
+}
+
+fn lowers(f: Function) -> Module {
+    let m = module(vec![f]);
+    let shown = m.to_string();
+    let mut prepared = m.clone();
+    prepared.prepare().unwrap_or_else(|why| panic!("{why}\n{shown}"));
+    compile(m).unwrap_or_else(|why| panic!("{why}\n{shown}"));
+    prepared
+}
+
+fn count(m: &Module, is: impl Fn(&Op) -> bool) -> usize { m.functions[0].code.iter().filter(|i| is(&i.op)).count() }
+
+fn work(b: &mut Builder, name: &str) {
+    let mark = b.mark();
+    let t = b.reg();
+    b.get_global(t, name);
+    b.call(t, t, Args::none());
+    b.release(mark);
+}
+
+#[test]
+fn jumps_leave_a_loop_through_blocks_that_run_last() {
+    let mut b = Builder::new("f", 1);
+    let (head, end, kept, next, catch, done) = (b.label(), b.label(), b.label(), b.label(), b.label(), b.label());
+    let error = b.reg();
+    b.open_targets(&[end]);
+    b.bind(head);
+    b.open_targets(&[head]);
+    b.open_finally();
+    b.branch(0, false, kept);
+    b.exit(end);
+    b.bind(kept);
+    b.branch(0, true, next);
+    b.exit(head);
+    b.bind(next);
+    b.open_try(catch, error);
+    work(&mut b, "body");
+    b.exit(head);
+    b.close_try();
+    b.jump(done);
+    b.bind(catch);
+    b.exit(end);
+    b.bind(done);
+    b.begin_last();
+    work(&mut b, "after");
+    b.end_last();
+    b.close_targets();
+    b.jump(head);
+    b.close_targets();
+    b.bind(end);
+    b.ret([0]);
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(count(&m, |op| matches!(op, Op::BranchCompare { .. })), 3);
+    assert_eq!(count(&m, |op| matches!(op, Op::Throw { keeps_frames: true, .. })), 1);
+}
+
+#[test]
+fn a_return_passes_every_block_that_runs_last() {
+    let mut b = Builder::new("f", 2);
+    b.open_finally();
+    b.open_finally();
+    b.exit_return([0, 1]);
+    b.begin_last();
+    work(&mut b, "inner");
+    b.end_last();
+    b.begin_last();
+    work(&mut b, "outer");
+    b.end_last();
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(count(&m, |op| matches!(op, Op::Unpack { count: 2, .. })), 2);
+    assert_eq!(count(&m, |op| matches!(op, Op::Return { .. })), 2);
+
+    let mut b = Builder::new("g", 1);
+    b.open_finally();
+    b.exit_return([0]);
+    b.begin_last();
+    b.end_last();
+    lowers(b.finish().unwrap());
+}
+
+#[test]
+fn a_way_out_of_the_last_part_replaces_the_pending_one() {
+    let mut b = Builder::new("f", 1);
+    b.open_finally();
+    work(&mut b, "body");
+    b.begin_last();
+    b.exit_return([0]);
+    b.end_last();
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(count(&m, |op| matches!(op, Op::Throw { .. })), 0);
+    assert_eq!(count(&m, |op| matches!(op, Op::Return { .. })), 1);
+
+    let mut b = Builder::new("g", 1);
+    let (head, end) = (b.label(), b.label());
+    b.open_targets(&[head, end]);
+    b.bind(head);
+    b.open_finally();
+    work(&mut b, "body");
+    b.exit(head);
+    b.begin_last();
+    b.exit(end);
+    b.end_last();
+    b.jump(head);
+    b.close_targets();
+    b.bind(end);
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(count(&m, |op| matches!(op, Op::Throw { .. })), 0);
+}
+
+fn iterator_loop(name: &str, asynchronous: bool) -> Function {
+    let mut b = Builder::new(name, 1);
+    let (it, value, has) = (b.reg(), b.reg(), b.reg());
+    let (head, end, kept, next, catch, again) = (b.label(), b.label(), b.label(), b.label(), b.label(), b.label());
+    let cleanup = if asynchronous { Cleanup::AsyncIterator(it) } else { Cleanup::Iterator(it) };
+    b.emit(if asynchronous { Op::IterateAsync { dst: it, src: 0 } } else { Op::Iterate { dst: it, src: 0, over: Over::Default } });
+    b.open_targets(&[end]);
+    b.bind(head);
+    b.emit(if asynchronous { Op::NextAsync { dst: value, iterator: it, has } } else { Op::Next { dst: value, iterator: it, has } });
+    b.branch(has, false, end);
+    b.open_cleanup(cleanup);
+    b.open_targets(&[again]);
+    b.branch(value, false, kept);
+    b.exit(end);
+    b.bind(kept);
+    b.branch(value, true, next);
+    b.exit(again);
+    b.bind(next);
+    b.branch(value, true, catch);
+    b.exit_return([value]);
+    b.bind(catch);
+    work(&mut b, "body");
+    b.bind(again);
+    b.close_targets();
+    b.close_cleanup();
+    b.jump(head);
+    b.close_targets();
+    b.bind(end);
+    let mut f = b.finish().unwrap();
+    f.traits.asynchronous = asynchronous;
+    f
+}
+
+#[test]
+fn an_iterator_is_closed_by_every_way_out_but_the_end() {
+    let m = lowers(iterator_loop("f", false));
+    assert_eq!(count(&m, |op| matches!(op, Op::CloseIterator { .. })), 3);
+    let m = lowers(iterator_loop("g", true));
+    assert_eq!(count(&m, |op| matches!(op, Op::CloseAsync { .. })), 3);
+}
+
+#[test]
+fn a_generator_can_yield_inside_what_it_guards() {
+    let mut b = Builder::new("f", 1);
+    let (it, got) = (b.reg(), b.reg());
+    b.emit(Op::Iterate { dst: it, src: 0, over: Over::Default });
+    b.open_cleanup(Cleanup::Iterator(it));
+    b.open_finally();
+    b.emit(Op::Yield { values: Args::one(0), results: Results::one(got) });
+    b.exit_return([got]);
+    b.begin_last();
+    work(&mut b, "after");
+    b.end_last();
+    b.close_cleanup();
+    let mut f = b.finish().unwrap();
+    f.traits.generator = true;
+    let m = lowers(f);
+    assert_eq!(count(&m, |op| matches!(op, Op::CloseIterator { .. })), 2);
+}
+
+#[test]
+fn open_values_can_only_leave_handlers() {
+    let mut b = Builder::new("f", 1);
+    let (catch, error) = (b.label(), b.reg());
+    b.open_try(catch, error);
+    b.emit(Op::Call { callee: 0, receiver: None, args: Args::none(), results: Results::Open });
+    b.exit_return(Args::open(0, 0));
+    b.close_try();
+    b.bind(catch);
+    lowers(b.finish().unwrap());
+}
+
+fn unbalanced(build: impl FnOnce(&mut Builder)) -> String {
+    let mut b = Builder::new("f", 1);
+    build(&mut b);
+    b.finish().unwrap_err()
+}
+
+#[test]
+fn unbalanced_exits_are_errors() {
+    assert!(unbalanced(|b| b.close_try()).starts_with("f:"));
+    assert!(unbalanced(|b| b.close_cleanup()).contains("open_cleanup"));
+    assert!(unbalanced(|b| b.close_targets()).contains("open_targets"));
+    assert!(unbalanced(|b| b.end_last()).contains("begin_last"));
+    assert!(unbalanced(|b| { b.open_finally(); b.end_last(); }).contains("begin_last"));
+    assert!(unbalanced(|b| b.exit(3)).contains("not open"));
+    assert!(unbalanced(|b| b.open_targets(&[1])).contains("never closed"));
+    assert!(unbalanced(|b| {
+        b.open_finally();
+        b.exit_return(Args::open(0, 0));
+        b.begin_last();
+        b.end_last();
+    })
+    .contains("collect"));
+}
+
+fn writer(name: &str, rules: Option<Rules>) -> Function {
+    use crate::aot_abi::dynamic as abi;
+    let mut b = Builder::new(name, 0);
+    let (on, key, value) = (b.reg(), b.reg(), b.reg());
+    b.emit(Op::New { dst: on, kind: abi::MAP, items: vec![] });
+    b.constant(key, "k");
+    b.emit(Op::Const { dst: value, value: Const::Int(1) });
+    b.emit(Op::SetIndex { on, key, src: value });
+    b.ret([on]);
+    let mut f = b.finish().unwrap();
+    f.rules = rules;
+    f
+}
+
+fn calls_second(mut main: Function) -> Function {
+    let t = main.regs;
+    main.regs += 1;
+    let at = main.code.len() - 1;
+    let inst = |op| Inst { op, at: Position::default(), rules: None };
+    main.code.splice(at..at, [
+        inst(Op::Closure { dst: t, function: 1, captures: vec![] }),
+        inst(Op::Call { callee: t, receiver: None, args: Args::none(), results: Results::one(t) }),
+    ]);
+    main
+}
+
+fn lowers_module(m: Module) -> Module {
+    let shown = m.to_string();
+    let mut prepared = m.clone();
+    prepared.prepare().unwrap_or_else(|why| panic!("{why}\n{shown}"));
+    compile(m).unwrap_or_else(|why| panic!("{why}\n{shown}"));
+    prepared
+}
+
+#[test]
+fn a_function_can_follow_rules_the_module_does_not() {
+    let (strict, lax) = (Rules::default(), Rules::default().with(Rules::IGNORED_WRITES));
+    let m = Module { rules: strict, init: vec![0], functions: vec![calls_second(writer("strict", None)), writer("quiet", Some(lax))], ..Module::default() };
+    let m = lowers_module(m);
+    let (strict_function, lax_function) = (&m.functions[0], &m.functions[1]);
+    let write = |f: &Function| f.code.iter().position(|i| matches!(i.op, Op::SetIndex { .. })).unwrap();
+    assert_eq!(m.rules_at(strict_function, write(strict_function)), strict);
+    assert_eq!(m.rules_at(lax_function, write(lax_function)), lax);
+    assert_eq!(m.rule_sets(), [strict, lax]);
+}
+
+#[test]
+fn an_operation_can_follow_rules_of_its_own() {
+    use crate::aot_abi::dynamic as abi;
+    let (strict, lax) = (Rules::default(), Rules::default().with(Rules::IGNORED_WRITES));
+    let mut b = Builder::new("mixed", 0);
+    let (on, key, value) = (b.reg(), b.reg(), b.reg());
+    b.emit(Op::New { dst: on, kind: abi::MAP, items: vec![] });
+    b.constant(key, "k");
+    b.emit(Op::Const { dst: value, value: Const::Int(1) });
+    b.rules(Some(lax));
+    b.emit(Op::SetIndex { on, key, src: value });
+    b.rules(None);
+    b.emit(Op::SetIndex { on, key, src: value });
+    b.ret([on]);
+    let mut f = b.finish().unwrap();
+    f.rules = Some(strict);
+    let m = lowers_module(Module { rules: strict, init: vec![0], functions: vec![f], ..Module::default() });
+    let f = &m.functions[0];
+    let writes: Vec<usize> = (0..f.code.len()).filter(|&pc| matches!(f.code[pc].op, Op::SetIndex { .. })).collect();
+    assert_eq!(writes.len(), 2);
+    assert_eq!((m.rules_at(f, writes[0]), m.rules_at(f, writes[1])), (lax, strict));
+    assert_eq!(m.rule_sets(), [strict, lax]);
+}
+
+#[test]
+fn an_operation_beats_its_function_and_the_function_beats_the_module() {
+    let (a, b, c) = (Rules::default(), Rules::default().with(Rules::IGNORED_WRITES), Rules::default().with(Rules::SPARSE_LISTS));
+    let mut f = writer("f", Some(b));
+    f.code[3].rules = Some(c);
+    let m = Module { rules: a, functions: vec![f], ..Module::default() };
+    let f = &m.functions[0];
+    assert_eq!((m.rules_at(f, 0), m.rules_at(f, 3)), (b, c));
+    assert_eq!(m.function_rules(f), b);
+    assert_eq!(m.function_rules(&Function::default()), a);
+    assert_eq!(m.rule_sets(), [a, b, c]);
+}
+
+#[test]
+fn rules_that_describe_data_cannot_differ() {
+    let own = Rules::default().with(Rules::DOUBLE_NUMBERS);
+    let why = module(vec![writer("number_maker", Some(own))]).prepare().unwrap_err();
+    assert!(why.contains("number_maker") && why.contains("DOUBLE_NUMBERS"), "{why}");
+
+    let mut f = writer("indexer", None);
+    f.code[3].rules = Some(Rules::new(1, 0, NumberFormat::Shortest));
+    let why = module(vec![f]).prepare().unwrap_err();
+    assert!(why.contains("indexer") && why.contains("index base"), "{why}");
+
+    let printed = Module { functions: vec![writer("quiet", Some(Rules::default().with(Rules::IGNORED_WRITES)))], ..Module::default() }.to_string();
+    assert!(printed.contains("IGNORED_WRITES"), "{printed}");
+}
+
+/// A function of `params` parameters named `a`, `b`, ... that returns its first parameter.
+fn signature(params: usize) -> Builder {
+    let mut b = Builder::new("f", params);
+    b.function().names = (0..params).map(|i| char::from(b'a' + i as u8).to_string()).collect();
+    b.ret([0]);
+    b
+}
+
+#[test]
+fn constant_defaults_belong_to_the_function_and_are_printed() {
+    let mut b = signature(3);
+    b.function().required = 1;
+    b.function().defaults = vec![None, Some(Const::Int(7)), Some(Const::text("fallback"))];
+    let f = b.finish().unwrap();
+    let shown = lowers(f.clone()).to_string();
+    assert!(shown.contains("a, b = 7i64, c = \"fallback\""), "{shown}");
+
+    let twin = Function { name: "g".into(), ..f.clone() };
+    compile(Module { functions: vec![f, twin], init: vec![0], ..Module::default() }).unwrap();
+}
+
+#[test]
+fn a_default_that_is_code_asks_whether_the_parameter_was_given() {
+    let mut b = Builder::new("f", 2);
+    b.function().traits.marks_missing = true;
+    b.function().required = 1;
+    let given = b.label();
+    b.branch_given(1, given);
+    b.constant(1, "computed");
+    b.bind(given);
+    b.ret([1]);
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(count(&m, |op| matches!(op, Op::BranchGiven { param: 1, to } if *to == 2)), 1);
+    assert!(m.to_string().contains("marks-missing"));
+}
+
+#[test]
+fn only_a_variable_that_can_be_unset_is_checked() {
+    let checks = |m: &Module| count(m, |op| matches!(op, Op::CheckSet { .. }));
+    let mut b = Builder::new("f", 1);
+    let (x, y) = (b.reg(), b.reg());
+    b.constant(x, Const::Hole);
+    b.constant(y, Const::Hole);
+    let end = b.label();
+    b.constant(x, Const::Int(1));
+    b.branch(0, true, end);
+    b.copy(y, 0);
+    b.bind(end);
+    b.check_set(0, "a");
+    b.check_set(x, "x");
+    b.check_set(y, "y");
+    b.check_set(y, "y");
+    b.ret([x, y]);
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(checks(&m), 1, "{m}");
+
+    // A handler sees the variable as it was before the assignment that failed.
+    let mut b = Builder::new("f", 1);
+    let (x, e) = (b.reg(), b.reg());
+    let handler = b.label();
+    b.constant(x, Const::Hole);
+    b.open_try(handler, e);
+    b.call(x, 0, []);
+    b.check_set(x, "x");
+    b.close_try();
+    b.ret([x]);
+    b.bind(handler);
+    b.check_set(x, "x");
+    b.ret([x]);
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(checks(&m), 1, "{m}");
+
+    // A parameter that was not given is unset until something sets it.
+    let mut b = Builder::new("f", 2);
+    b.function().traits.marks_missing = true;
+    b.function().required = 1;
+    let given = b.label();
+    b.check_set(1, "b");
+    b.branch_given(1, given);
+    b.constant(1, "computed");
+    b.bind(given);
+    b.check_set(1, "b");
+    b.ret([1]);
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(checks(&m), 1, "{m}");
+}
+
+#[test]
+fn parameters_can_be_positional_only_named_only_and_collect_the_rest() {
+    let mut b = signature(4);
+    {
+        let f = b.function();
+        f.only_positional = 1;
+        f.only_named = 1;
+        f.required = 2;
+        f.defaults = vec![None, None, None, Some(Const::Nil)];
+        f.traits.collects_named = true;
+    }
+    b.reg();
+    let shown = lowers(b.finish().unwrap()).to_string();
+    assert!(shown.contains("positional a, b, c, named d = nil"), "{shown}");
+    assert!(shown.contains("collects-named"), "{shown}");
+}
+
+#[test]
+fn mistakes_in_how_arguments_bind_are_rejected() {
+    let said = |why: String, part: &str| assert!(why.contains(part), "{part} in {why}");
+    said(rejected(|b| { let at = b.here(); b.branch_given(0, at); }), "does not mark missing parameters");
+    said(rejected(|b| { b.function().traits.marks_missing = true; b.function().regs = 3; let at = b.here(); b.branch_given(2, at); }), "no parameter");
+    said(rejected(|b| b.function().defaults = vec![Some(Const::Nil)]), "required and has a default");
+    said(rejected(|b| { b.function().required = 0; b.function().defaults = vec![Some(Const::List(vec![]))]; }), "can change");
+    said(rejected(|b| { b.function().required = 0; b.function().defaults = vec![Some(Const::Map(vec![]))]; }), "can change");
+    said(rejected(|b| { b.function().required = 0; b.function().defaults = vec![Some(Const::Set(vec![]))]; }), "can change");
+    said(rejected(|b| { b.function().required = 0; b.function().defaults = vec![Some(Const::Tuple(vec![Const::Int(1), Const::List(vec![])]))]; }), "can change");
+    said(rejected(|b| { b.function().required = 0; b.function().defaults = vec![None, Some(Const::Nil)]; }), "defaults for 1 parameters");
+    said(rejected(|b| { b.function().only_positional = 1; b.function().only_named = 1; }), "cannot be named");
+    said(rejected(|b| { b.function().only_named = 1; b.function().names.clear(); }), "must be named");
+}
+
+#[test]
+fn immutable_constants_are_fine_defaults() {
+    let mut b = signature(4);
+    b.function().required = 0;
+    b.function().defaults = vec![
+        Some(Const::Tuple(vec![Const::Int(1), Const::text("x")])), Some(Const::FrozenSet(vec![Const::Int(1)])),
+        Some(Const::Bytes(vec![1, 2])), Some(Const::Hole),
+    ];
+    lowers(b.finish().unwrap());
+}
+
+fn layout_field(name: &str, ty: Type) -> (String, Type) { (name.to_string(), ty) }
+
+fn layout_of(name: &str, base: Option<usize>, fields: Vec<(String, Type)>) -> Layout { Layout { name: name.into(), base, fields } }
+
+/// A base class and a class that extends it.
+fn layout_classes() -> Vec<Layout> {
+    vec![
+        layout_of("Base", None, vec![layout_field("x", Type::Int), layout_field("label", Type::Any)]),
+        layout_of("Derived", Some(0), vec![layout_field("y", Type::Num)]),
+    ]
+}
+
+fn mentions(bytes: &[u8], name: &str) -> bool { bytes.windows(name.len()).any(|w| w == name.as_bytes()) }
+
+#[test]
+fn layouts_are_checked() {
+    let prepare = |layouts: Vec<Layout>| {
+        let mut m = module(vec![Builder::new("f", 0).finish().unwrap()]);
+        m.layouts = layouts;
+        m.prepare()
+    };
+    assert!(prepare(layout_classes()).is_ok());
+    assert!(prepare(vec![layout_of("a", Some(0), vec![])]).unwrap_err().contains("does not come before"));
+    assert!(prepare(vec![layout_of("a", None, vec![]), layout_of("b", Some(1), vec![])]).unwrap_err().contains("does not come before"));
+    let twice = vec![layout_of("a", None, vec![layout_field("x", Type::Int)]), layout_of("b", Some(0), vec![layout_field("x", Type::Num)])];
+    assert!(prepare(twice).unwrap_err().contains("twice"));
+    assert!(prepare(vec![layout_of("a", None, vec![layout_field("x", Type::Object(3))])]).unwrap_err().contains("layout 3"));
+    assert!(rejected(|b| b.function().param_types = vec![Type::Int, Type::Int]).contains("parameter types"));
+    assert!(rejected(|b| b.typed(0, Type::Object(0), false)).contains("layout 0"));
+    assert!(rejected(|b| b.emit(Op::UseLayout { class: 0, layout: 0 })).contains("layout 0"));
+}
+
+#[test]
+fn a_layout_starts_with_the_fields_of_its_base() {
+    let m = Module { layouts: layout_classes(), ..Module::default() };
+    assert_eq!(m.field_slot(1, b"x"), Some((0, Type::Int)));
+    assert_eq!(m.field_slot(1, b"label"), Some((1, Type::Any)));
+    assert_eq!(m.field_slot(1, b"y"), Some((2, Type::Num)));
+    assert_eq!(m.field_slot(0, b"y"), None);
+    assert_eq!(m.field_slot(1, b"other"), None);
+}
+
+#[test]
+fn typed_parameters_need_no_tests() {
+    let add = |types: &[Type]| {
+        let mut b = Builder::new("f", 2);
+        b.function().param_types = types.to_vec();
+        let sum = b.reg();
+        b.binary(sum, Arith::Add, 0, 1);
+        b.ret([sum]);
+        compile(module(vec![b.finish().unwrap()])).unwrap()
+    };
+    assert!(mentions(&add(&[]), "lumen_d1_arith"));
+    assert!(!mentions(&add(&[Type::Num, Type::Num]), "lumen_d1_arith"));
+    assert!(mentions(&add(&[Type::Int, Type::Int]), "lumen_d1_arith"));
+}
+
+#[test]
+fn a_checked_type_fails_with_type_and_a_proven_one_costs_nothing() {
+    let typed = |ty: Type, proven: bool| {
+        let mut b = Builder::new("f", 1);
+        b.typed(0, ty, proven);
+        b.ret([0]);
+        compile(module(vec![b.finish().unwrap()])).unwrap()
+    };
+    assert!(mentions(&typed(Type::Int, false), "lumen_d1_fail"));
+    assert!(!mentions(&typed(Type::Int, true), "lumen_d1_fail"));
+    assert!(mentions(&typed(Type::Text, false), "lumen_d1_check"));
+    assert!(!mentions(&typed(Type::Text, true), "lumen_d1_check"));
+
+    let mut b = Builder::new("f", 2);
+    b.typed(0, Type::Num, false);
+    b.typed(1, Type::Num, false);
+    let sum = b.reg();
+    b.binary(sum, Arith::Mul, 0, 1);
+    b.ret([sum]);
+    let bytes = compile(module(vec![b.finish().unwrap()])).unwrap();
+    assert!(mentions(&bytes, "lumen_d1_fail") && !mentions(&bytes, "lumen_d1_arith"));
+}
+
+#[test]
+fn fields_of_a_class_with_a_layout_are_found_by_place() {
+    let mut b = Builder::new("f", 2);
+    b.function().param_types = vec![Type::Any, Type::Object(1)];
+    let (base, class, value) = (b.reg(), b.reg(), b.reg());
+    b.emit(Op::NewClass { dst: base, name: "Base".into(), bases: vec![], members: None });
+    b.emit(Op::UseLayout { class: base, layout: 0 });
+    b.emit(Op::NewClass { dst: class, name: "Derived".into(), bases: vec![base], members: None });
+    b.emit(Op::UseLayout { class, layout: 1 });
+    b.constant(value, Const::Num(1.0));
+    b.set_field(1, "y", value);
+    b.get_field(value, 1, "x");
+    b.ret([value]);
+    let known = compile(Module { layouts: layout_classes(), ..module(vec![b.finish().unwrap()]) }).unwrap();
+    for service in ["lumen_d1_use_layout", "lumen_d1_get_slot", "lumen_d1_set_slot"] { assert!(mentions(&known, service), "{service}"); }
+    assert!(!mentions(&known, "lumen_d1_get_field") && !mentions(&known, "lumen_d1_set_field"));
+
+    let mut b = Builder::new("f", 2);
+    b.function().param_types = vec![Type::Any, Type::Object(1)];
+    let value = b.reg();
+    b.get_field(value, 0, "x");
+    b.get_field(value, 1, "other");
+    b.ret([value]);
+    let unknown = compile(Module { layouts: layout_classes(), ..module(vec![b.finish().unwrap()]) }).unwrap();
+    assert!(mentions(&unknown, "lumen_d1_get_field") && !mentions(&unknown, "lumen_d1_get_slot"));
+}
+
+fn inferred(functions: Vec<Function>) -> Vec<infer::Types> { infer::module(&module(functions)) }
+
+fn optimized(f: Function) -> Vec<Op> {
+    let mut m = module(vec![f]);
+    m.prepare().unwrap();
+    m.functions[0].code.iter().map(|i| i.op.clone()).collect()
+}
+
+fn typed_params(params: &[Type]) -> Builder {
+    let mut b = Builder::new("f", params.len());
+    b.function().param_types = params.to_vec();
+    b
+}
+
+#[test]
+fn types_survive_a_loop_that_only_keeps_what_it_knew() {
+    let mut b = Builder::new("f", 0);
+    let r = b.regs(4);
+    b.constant(r, Const::Int(0));
+    b.constant(r + 1, Const::Int(1));
+    let top = b.here();
+    b.binary(r, Arith::Add, r, r + 1);
+    b.constant(r + 2, Const::Int(10));
+    b.compare(r + 3, Compare::Lt, r, r + 2);
+    b.branch(r + 3, true, top);
+    b.ret([r]);
+    let types = inferred(vec![b.finish().unwrap()]);
+    assert_eq!(types[0].get(2, r), Type::Int);
+    assert_eq!(types[0].get(2, r + 1), Type::Int);
+    assert_eq!(types[0].get(5, r + 3), Type::Bool);
+    assert_eq!(types[0].get(6, r), Type::Int);
+    assert_eq!(types[0].result, Type::Int);
+}
+
+#[test]
+fn a_loop_releases_on_the_way_in_what_it_only_keeps_numbers_in() {
+    let mut b = Builder::new("f", 0);
+    let r = b.regs(5);
+    b.constant(r + 2, Const::Text(b"before".to_vec()));
+    b.constant(r, Const::Int(0));
+    b.constant(r + 1, Const::Int(1));
+    b.constant(r + 3, Const::Int(10));
+    let top = b.here();
+    b.binary(r + 2, Arith::Mul, r, r + 1);
+    b.binary(r, Arith::Add, r, r + 2);
+    b.compare(r + 4, Compare::Lt, r, r + 3);
+    b.branch(r + 4, true, top);
+    b.ret([r]);
+    let f = b.finish().unwrap();
+    let head = f.code.iter().position(|i| matches!(i.op, Op::Binary { .. })).unwrap();
+    let back = f.code.iter().position(|i| matches!(i.op, Op::Branch { .. })).unwrap();
+    let types = inferred(vec![f.clone()]);
+    let clean = live::Clean::of(&f, &types[0], &live::Ends::of(&f));
+    // The text before the loop keeps the temporary from holding no reference everywhere; the
+    // test only ever holds bools.
+    assert!(!types[0].plain(r + 2) && types[0].plain(r + 4));
+    // Released on the way in, the loop keeps only numbers in it.
+    assert!(clean.at(head, r + 2) && clean.at(back, r + 2) && !clean.at(0, r + 2));
+    assert_eq!(clean.entering(0, head), Some(&[r + 2][..]));
+    assert_eq!(clean.entering(back, head), None);
+    // The counter only ever holds integers.
+    assert!(types[0].plain(r) && clean.at(0, r));
+}
+
+#[test]
+fn a_merge_keeps_only_what_both_paths_agree_on() {
+    let mut b = Builder::new("f", 1);
+    let r = b.regs(2);
+    let (other, end) = (b.label(), b.label());
+    b.branch(0, true, other);
+    b.constant(r, Const::Int(1));
+    b.constant(r + 1, Const::Int(1));
+    b.jump(end);
+    b.bind(other);
+    b.constant(r, Const::Int(2));
+    b.constant(r + 1, Const::Num(1.0));
+    b.bind(end);
+    b.emit(Op::Return { values: Args::from(vec![r, r + 1]) });
+    let types = inferred(vec![b.finish().unwrap()]);
+    assert_eq!(types[0].get(6, r), Type::Int);
+    assert_eq!(types[0].get(6, r + 1), Type::Any);
+}
+
+#[test]
+fn a_handler_starts_from_what_held_anywhere_in_the_region() {
+    let mut b = Builder::new("f", 0);
+    let r = b.regs(3);
+    let (handler, done) = (b.label(), b.label());
+    b.constant(r, Const::Int(1));
+    b.enter(handler, r + 2);
+    b.constant(r, Const::Num(1.0));
+    b.constant(r + 1, Const::Int(5));
+    b.leave();
+    b.jump(done);
+    b.bind(handler);
+    b.ret([r]);
+    b.bind(done);
+    b.ret([r]);
+    let types = inferred(vec![b.finish().unwrap()]);
+    assert_eq!(types[0].get(6, r), Type::Any);
+    assert_eq!(types[0].get(7, r), Type::Num);
+}
+
+#[test]
+fn a_branch_on_a_tag_tells_the_type_on_one_side() {
+    let mut b = Builder::new("f", 1);
+    let (tag, want) = (b.reg(), b.reg());
+    let other = b.label();
+    b.library(tag, Intrinsic::TagOf, [0]);
+    b.constant(want, Const::Int(crate::aot_abi::dynamic::INT as i64));
+    b.emit(Op::BranchCompare { op: Compare::Eq, lhs: tag, rhs: want, when: false, to: other });
+    b.ret([0]);
+    b.bind(other);
+    b.ret([0]);
+    let types = inferred(vec![b.finish().unwrap()]);
+    assert_eq!(types[0].get(3, 0), Type::Int);
+    assert_eq!(types[0].get(4, 0), Type::Any);
+}
+
+#[test]
+fn a_test_of_a_class_with_a_layout_tells_the_fields() {
+    let mut b = Builder::new("f", 1);
+    let (class, test, value) = (b.reg(), b.reg(), b.reg());
+    let other = b.label();
+    b.emit(Op::NewClass { dst: class, name: "C".into(), bases: vec![], members: None });
+    b.emit(Op::UseLayout { class, layout: 0 });
+    b.emit(Op::InstanceOf { dst: test, src: 0, class });
+    b.branch(test, false, other);
+    b.get_field(value, 0, "x");
+    b.ret([value]);
+    b.bind(other);
+    b.ret([0]);
+    let mut m = module(vec![b.finish().unwrap()]);
+    m.layouts = vec![layout_of("C", None, vec![layout_field("x", Type::Int)])];
+    let types = infer::module(&m);
+    assert_eq!(types[0].get(4, 0), Type::Object(0));
+    assert_eq!(types[0].get(5, value), Type::Int);
+    assert_eq!(types[0].get(6, 0), Type::Any);
+}
+
+#[test]
+fn declared_and_checked_types_hold_from_where_they_are_given() {
+    let mut b = typed_params(&[Type::Int, Type::Any]);
+    b.typed(1, Type::Num, false);
+    b.ret([0, 1]);
+    let types = inferred(vec![b.finish().unwrap()]);
+    assert_eq!(types[0].get(1, 0), Type::Int);
+    assert_eq!(types[0].get(0, 1), Type::Any);
+    assert_eq!(types[0].get(1, 1), Type::Num);
+}
+
+fn doubler() -> Function {
+    let mut b = Builder::new("double", 1);
+    let sum = b.reg();
+    b.binary(sum, Arith::Add, 0, 0);
+    b.ret([sum]);
+    b.finish().unwrap()
+}
+
+#[test]
+fn a_closure_that_is_only_called_gets_the_types_of_its_arguments() {
+    let mut b = Builder::new("main", 0);
+    let (arg, f, out) = (b.reg(), b.reg(), b.reg());
+    b.constant(arg, Const::Int(21));
+    b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+    b.call(out, f, [arg]);
+    b.ret([out]);
+    let types = inferred(vec![b.finish().unwrap(), doubler()]);
+    assert_eq!(types[1].get(0, 0), Type::Int);
+    assert_eq!(types[1].result, Type::Int);
+    assert_eq!(types[0].result, Type::Int);
+}
+
+#[test]
+fn a_function_that_gets_out_of_sight_has_unknown_parameters() {
+    let mut b = Builder::new("main", 0);
+    let (arg, f, out) = (b.reg(), b.reg(), b.reg());
+    b.constant(arg, Const::Int(21));
+    b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+    b.call(out, f, [arg]);
+    b.ret([f]);
+    let types = inferred(vec![b.finish().unwrap(), doubler()]);
+    assert_eq!(types[1].get(0, 0), Type::Any);
+    assert_eq!(types[1].result, Type::Any);
+}
+
+#[test]
+fn a_recursive_function_finds_the_type_of_its_own_result() {
+    let mut main = Builder::new("main", 0);
+    let (f, arg, callee, out) = (main.reg(), main.reg(), main.reg(), main.reg());
+    main.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+    main.set_global("count", f);
+    main.constant(arg, Const::Int(10));
+    main.get_global(callee, "count");
+    main.call(out, callee, [arg]);
+    main.ret([out]);
+
+    let mut b = Builder::new("count", 1);
+    let (two, small, one, down, callee, out) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+    let base = b.label();
+    b.constant(two, Const::Int(2));
+    b.compare(small, Compare::Lt, 0, two);
+    b.branch(small, true, base);
+    b.constant(one, Const::Int(1));
+    b.binary(down, Arith::Sub, 0, one);
+    b.get_global(callee, "count");
+    b.call(out, callee, [down]);
+    b.ret([out]);
+    b.bind(base);
+    b.ret([0]);
+    let types = inferred(vec![main.finish().unwrap(), b.finish().unwrap()]);
+    assert_eq!(types[1].get(1, 0), Type::Int);
+    assert_eq!(types[1].result, Type::Int);
+    assert_eq!(types[0].result, Type::Int);
+}
+
+#[test]
+fn operations_on_known_numbers_become_constants() {
+    let mut b = Builder::new("f", 0);
+    let r = b.regs(3);
+    b.at(7, 3);
+    b.constant(r, Const::Int(2));
+    b.constant(r + 1, Const::Int(3));
+    b.binary(r + 2, Arith::Add, r, r + 1);
+    b.ret([r + 2]);
+    let mut m = module(vec![b.finish().unwrap()]);
+    m.prepare().unwrap();
+    let code = &m.functions[0].code;
+    assert_eq!(code.iter().map(|i| i.op.clone()).collect::<Vec<_>>(), [Op::Const { dst: 2, value: Const::Int(5) }, Op::Return { values: Args::one(2) }]);
+    assert_eq!(code[0].at.line, 7);
+}
+
+#[test]
+fn an_operation_that_can_overflow_is_not_computed_ahead() {
+    let mut b = Builder::new("f", 0);
+    let r = b.regs(3);
+    b.constant(r, Const::Int(i64::MAX));
+    b.constant(r + 1, Const::Int(1));
+    b.binary(r + 2, Arith::Add, r, r + 1);
+    b.ret([r + 2]);
+    let code = optimized(b.finish().unwrap());
+    assert!(code.iter().any(|op| matches!(op, Op::Binary { op: Arith::Add, .. } | Op::Increment { by: 1, .. })));
+    assert!(!code.iter().any(|op| matches!(op, Op::Const { value: Const::Int(_), dst: 2 })));
+}
+
+#[test]
+fn a_branch_on_a_known_value_goes_one_way() {
+    let mut b = Builder::new("f", 0);
+    let r = b.regs(2);
+    let taken = b.label();
+    b.constant(r, Const::Bool(true));
+    b.branch(r, true, taken);
+    b.constant(r + 1, Const::Int(7));
+    b.ret([r + 1]);
+    b.bind(taken);
+    b.constant(r + 1, Const::Int(8));
+    b.ret([r + 1]);
+    let code = optimized(b.finish().unwrap());
+    assert!(!code.iter().any(|op| matches!(op, Op::Branch { .. })));
+    assert!(!code.iter().any(|op| matches!(op, Op::Const { value: Const::Int(7), .. })));
+    assert!(code.iter().any(|op| matches!(op, Op::Const { value: Const::Int(8), .. })));
+}
+
+#[test]
+fn a_branch_on_a_parameter_stays() {
+    let mut b = Builder::new("f", 1);
+    let r = b.reg();
+    let taken = b.label();
+    b.branch(0, true, taken);
+    b.constant(r, Const::Int(7));
+    b.ret([r]);
+    b.bind(taken);
+    b.constant(r, Const::Int(8));
+    b.ret([r]);
+    let code = optimized(b.finish().unwrap());
+    assert!(code.iter().any(|op| matches!(op, Op::Branch { .. })));
+    assert_eq!(code.iter().filter(|op| matches!(op, Op::Const { .. })).count(), 2);
+}
+
+#[test]
+fn a_copy_is_read_through_where_nothing_is_known_about_it() {
+    let mut b = Builder::new("f", 1);
+    let (copy, sum) = (b.reg(), b.reg());
+    b.copy(copy, 0);
+    b.binary(sum, Arith::Add, copy, copy);
+    b.ret([sum]);
+    let code = optimized(b.finish().unwrap());
+    assert_eq!(code, [Op::Binary { dst: 2, op: Arith::Add, lhs: 0, rhs: Operand::Reg(0), in_place: false }, Op::Return { values: Args::one(2) }]);
+}
+
+#[test]
+fn a_copy_is_not_read_through_past_a_join_or_a_write() {
+    let mut b = Builder::new("f", 1);
+    let (copy, sum) = (b.reg(), b.reg());
+    b.copy(copy, 0);
+    let again = b.here();
+    b.binary(sum, Arith::Add, copy, copy);
+    b.branch(sum, true, again);
+    b.ret([sum]);
+    let code = optimized(b.finish().unwrap());
+    assert!(code.iter().any(|op| matches!(op, Op::Copy { dst: 1, src: 0 })));
+    assert!(code.iter().any(|op| matches!(op, Op::Binary { lhs: 1, .. })));
+
+    let mut b = Builder::new("f", 1);
+    let (copy, sum) = (b.reg(), b.reg());
+    b.copy(copy, 0);
+    b.constant(0, Const::Int(1));
+    b.binary(sum, Arith::Add, copy, copy);
+    b.ret([sum, 0]);
+    let code = optimized(b.finish().unwrap());
+    assert!(code.iter().any(|op| matches!(op, Op::Binary { lhs: 1, .. })));
+}
+
+#[test]
+fn an_operation_without_effects_and_results_nobody_reads_goes() {
+    let mut b = typed_params(&[Type::Num, Type::Num]);
+    let r = b.regs(3);
+    b.constant(r, Const::Int(1));
+    b.copy(r + 1, 0);
+    b.binary(r + 2, Arith::Mul, 0, 1);
+    b.ret(Args::none());
+    assert_eq!(optimized(b.finish().unwrap()), [Op::Return { values: Args::none() }]);
+}
+
+#[test]
+fn an_operation_that_can_fail_or_run_code_is_never_removed() {
+    let mut b = Builder::new("f", 2);
+    let r = b.regs(4);
+    b.binary(r, Arith::Add, 0, 1);
+    b.call(r + 1, 0, [1]);
+    b.get_field(r + 2, 0, "x");
+    b.emit(Op::Concat { dst: r + 3, parts: vec![0, 1] });
+    b.ret(Args::none());
+    let code = optimized(b.finish().unwrap());
+    for found in [
+        code.iter().any(|op| matches!(op, Op::Binary { .. })),
+        code.iter().any(|op| matches!(op, Op::Call { .. })),
+        code.iter().any(|op| matches!(op, Op::GetField { .. })),
+        code.iter().any(|op| matches!(op, Op::Concat { .. })),
+    ] {
+        assert!(found);
+    }
+}
+
+#[test]
+fn an_integer_that_can_overflow_under_the_rules_is_not_dropped() {
+    let mut b = typed_params(&[Type::Int, Type::Int]);
+    let sum = b.reg();
+    b.binary(sum, Arith::Add, 0, 1);
+    b.ret(Args::none());
+    let mut m = Module { rules: Rules::default().with(Rules::CHECKED_INTEGERS), ..module(vec![b.finish().unwrap()]) };
+    m.prepare().unwrap();
+    assert!(m.functions[0].code.iter().any(|i| matches!(i.op, Op::Binary { .. })));
+}
+
+#[test]
+fn adding_a_small_whole_number_to_a_number_increments_it() {
+    let mut b = typed_params(&[Type::Int]);
+    let r = b.reg();
+    b.binary(r, Arith::Add, 0, Const::Int(1));
+    b.ret([r]);
+    assert_eq!(optimized(b.finish().unwrap())[0], Op::Increment { dst: 1, src: 0, by: 1 });
+
+    let mut b = typed_params(&[Type::Num]);
+    let r = b.reg();
+    b.binary(r, Arith::Sub, 0, Const::Num(2.0));
+    b.ret([r]);
+    assert_eq!(optimized(b.finish().unwrap())[0], Op::Increment { dst: 1, src: 0, by: -2 });
+}
+
+#[test]
+fn only_a_number_of_the_same_kind_is_incremented() {
+    for (ty, one) in [(Type::Any, Const::Int(1)), (Type::Int, Const::Num(1.0)), (Type::Int, Const::Int(i64::MAX)), (Type::Num, Const::Num(0.5))] {
+        let mut b = typed_params(&[ty]);
+        let r = b.reg();
+        b.binary(r, Arith::Add, 0, one);
+        b.ret([r]);
+        let code = optimized(b.finish().unwrap());
+        assert!(!code.iter().any(|op| matches!(op, Op::Increment { .. })), "{ty:?}");
+    }
+}
+
+#[test]
+fn the_truth_of_a_bool_is_the_bool() {
+    let mut b = typed_params(&[Type::Bool]);
+    let r = b.reg();
+    b.emit(Op::Truth { dst: r, src: 0, negate: false });
+    b.ret([r]);
+    assert_eq!(optimized(b.finish().unwrap())[0], Op::Copy { dst: 1, src: 0 });
+
+    let mut b = typed_params(&[Type::Bool]);
+    let r = b.reg();
+    b.emit(Op::Truth { dst: r, src: 0, negate: true });
+    b.ret([r]);
+    assert!(matches!(optimized(b.finish().unwrap())[0], Op::Truth { negate: true, .. }));
+
+    let mut b = typed_params(&[Type::Any]);
+    let r = b.reg();
+    b.emit(Op::Truth { dst: r, src: 0, negate: false });
+    b.ret([r]);
+    assert!(matches!(optimized(b.finish().unwrap())[0], Op::Truth { .. }));
+}
+
+/// `fib`, which calls itself through the captured cell that holds it.
+fn self_calling_fib() -> Function {
+    let mut b = Builder::new("fib", 1);
+    let (two, small, one, callee, down, x, y, sum) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+    let base = b.label();
+    b.constant(two, Const::Int(2));
+    b.compare(small, Compare::Lt, 0, two);
+    b.branch(small, true, base);
+    b.constant(one, Const::Int(1));
+    b.binary(down, Arith::Sub, 0, one);
+    b.emit(Op::GetCapturedCell { dst: callee, index: 0 });
+    b.call(x, callee, [down]);
+    b.binary(down, Arith::Sub, 0, two);
+    b.emit(Op::GetCapturedCell { dst: callee, index: 0 });
+    b.call(y, callee, [down]);
+    b.binary(sum, Arith::Add, x, y);
+    b.ret([sum]);
+    b.bind(base);
+    b.ret([0]);
+    let mut f = b.finish().unwrap();
+    f.captures = 1;
+    f.captured = vec![Captured { name: "fib".into(), cell: true }];
+    f
+}
+
+/// The functions the native module of a program defines: one per function, and one more for each
+/// numeric twin.
+fn native_functions(functions: Vec<Function>) -> usize {
+    let mut c = Compiler::for_function(Optimization::None, "program", None).unwrap();
+    c.add_program(module(functions)).unwrap();
+    c.finish().unwrap().ir().unwrap().matches("\ndefine ").count()
+}
+
+#[test]
+fn a_closure_holding_a_value_leaves_the_numeric_twin_of_its_neighbour() {
+    let program = |calls: bool, holds: bool| {
+        let mut b = Builder::new("main", 0);
+        let (nil, cell, f, table, g, arg, out) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+        b.constant(nil, Const::Nil);
+        b.emit(Op::NewCell { dst: cell, src: nil });
+        b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(cell)] });
+        b.emit(Op::SetCell { cell, src: f });
+        if holds {
+            b.emit(Op::New { dst: table, kind: crate::aot_abi::dynamic::MAP, items: vec![] });
+            b.emit(Op::Closure { dst: g, function: 2, captures: vec![Capture::Reg(table)] });
+        }
+        b.constant(arg, Const::Int(20));
+        if calls { b.call(out, f, [arg]); } else { b.constant(out, Const::Int(0)); }
+        b.ret([out]);
+        let mut holder = Builder::new("holder", 0);
+        holder.ret(Args::none());
+        let mut holder = holder.finish().unwrap();
+        holder.captures = 1;
+        holder.captured = vec![Captured { name: "table".into(), cell: false }];
+        native_functions(vec![b.finish().unwrap(), self_calling_fib(), holder])
+    };
+    assert_eq!(program(true, false), program(false, false) + 1);
+    assert_eq!(program(true, true), program(false, true) + 1);
+}
+
+#[test]
+fn a_native_module_is_named_by_a_register_and_lowers() {
+    let binding = Binding { host: "some", records: crate::aot_abi::dynamic::OBJECT, camel: true };
+    let mut b = Builder::new("f", 1);
+    let (named, by_register) = (b.reg(), b.reg());
+    b.bound_module(named, "vecmath", binding);
+    b.bound_module_of(by_register, 0, binding);
+    b.ret([named]);
+    let f = b.finish().unwrap();
+    let calls: Vec<&Vec<Reg>> = f.code.iter().filter_map(|i| match &i.op {
+        Op::Library { id: Intrinsic::BoundModule, args, .. } => Some(args),
+        _ => None,
+    }).collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|args| args.len() == 4));
+    compile(module(vec![f])).unwrap();
 }

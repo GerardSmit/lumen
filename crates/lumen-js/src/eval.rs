@@ -225,14 +225,9 @@ impl Interp {
                         None => self.bind_pattern(&prop.value, v, env, mode)?,
                     }
                 }
-                if let Some(rest_name) = &objpat.rest {
+                if let Some(rest) = &objpat.rest {
                     let obj = self.copy_data_properties(&value, &used)?;
-                    self.bind_pattern(
-                        &Pattern::Ident(rest_name.clone()),
-                        Value::Obj(obj),
-                        env,
-                        mode,
-                    )?;
+                    self.bind_pattern(rest, Value::Obj(obj), env, mode)?;
                 }
                 Ok(())
             }
@@ -1714,19 +1709,6 @@ impl Interp {
         Ok(out)
     }
 
-    /// Whether the constructor running in `env` is a synthesized default derived one.
-    #[cfg(feature = "compiler")]
-    pub(crate) fn in_default_derived_ctor(&self, env: &Env) -> bool {
-        let Some(Value::Obj(c)) = self.peek_binding("%thisctor%", env) else {
-            return false;
-        };
-        let b = c.borrow();
-        matches!(&b.call, Callable::User(u) if matches!(
-            u.func.params.as_slice(),
-            [Param { pattern: Pattern::Ident(n), rest: true, .. }] if n == DEFAULT_CTOR_ARGS
-        ))
-    }
-
     /// Drive the iterator protocol on `v` using an already-resolved `@@iterator` method `itfn`
     /// (so callers that fetched it via GetMethod don't re-read the property).
     pub(crate) fn iterate_with(&mut self, v: &Value, itfn: Value) -> Result<Vec<Value>, Abrupt> {
@@ -1911,7 +1893,7 @@ impl Interp {
     /// Whether `name` resolves to a declared-but-uninitialized (TDZ) lexical binding — following a
     /// live module import through to the exporter's binding (so `typeof importedName` throws when the
     /// exporter has not yet initialized it).
-    fn binding_in_tdz(&self, name: &str, env: &Env) -> bool {
+    pub(crate) fn binding_in_tdz(&self, name: &str, env: &Env) -> bool {
         let mut cur = Some(env.clone());
         while let Some(s) = cur {
             let (import_ref, uninit, found) = {
@@ -1956,18 +1938,6 @@ impl Interp {
 
     pub(crate) fn get_var(&mut self, name: &str, env: &Env) -> Result<Value, Abrupt> {
         self.get_var_with(name, env).map(|(v, _)| v)
-    }
-
-    /// Compiled `typeof freeName`: unlike an ordinary name load, an unresolved name produces the
-    /// string "undefined". A declared lexical still in its TDZ continues to throw.
-    #[cfg(feature = "compiler")]
-    pub(crate) fn typeof_name_vm(&mut self, name: &str, env: &Env) -> Result<Value, Abrupt> {
-        match self.get_var(name, env) {
-            Ok(v) if self.is_htmldda(&v) => Ok(Value::str("undefined")),
-            Ok(v) => Ok(Value::from_string(v.type_of().to_string())),
-            Err(e) if self.binding_in_tdz(name, env) => Err(e),
-            Err(_) => Ok(Value::str("undefined")),
-        }
     }
 
     /// Resolve like [`Interp::get_var`], also yielding the `with` object the binding came from —
@@ -5119,7 +5089,6 @@ impl Interp {
                 derived,
                 instance_initializers: instance_inits,
                 private_members: priv_members,
-                field_code: crate::interpreter::class_fields::FieldCode::new(),
                 plan: Default::default(),
             },
         );
@@ -5724,9 +5693,6 @@ impl Interp {
         ctor: &Value,
         this: &Value,
     ) -> Result<(), Abrupt> {
-        if let Some(r) = self.init_instance_fields_compiled(ctor, this) {
-            return r;
-        }
         let obj = match ctor {
             Value::Obj(o) => o.clone(),
             _ => return Ok(()),
@@ -5879,30 +5845,12 @@ impl Interp {
         self.put_reference(&mut r, v)
     }
 
-    /// A plain-data object literal for the bytecode VM (`{ a: 1, b: 2 }` — no accessors,
-    /// methods, spreads, computed keys, or `__proto__`; the compiler bails on those).
-    #[cfg(feature = "compiler")]
-    pub(crate) fn make_plain_object_vm(
-        &mut self,
-        keys: &[std::rc::Rc<str>],
-        values: Vec<Value>,
-    ) -> Value {
-        let obj = crate::value::Object::new(Some(self.object_proto.clone()));
-        {
-            let mut b = obj.borrow_mut();
-            for (k, v) in keys.iter().zip(values) {
-                b.props.insert(k.clone(), crate::value::Property::plain(v));
-            }
-        }
-        Value::Obj(obj)
-    }
-
-    /// [`Interp::make_plain_object_vm`] through a per-site pre-shaped map (distinct keys only —
-    /// the compiler guarantees it): the first execution builds the final `Props` once via the
+    /// A plain-data object through a per-site pre-shaped map (distinct keys only —
+    /// the caller guarantees it): the first execution builds the final `Props` once via the
     /// insert path with placeholder values; every later instance takes its shape (one refcount
     /// bump) and builds the entry vector straight from the values — no hashing, no shape
     /// transitions. Values arrive in key order, one slot per key.
-    #[cfg(any(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "embed")]
     pub(crate) fn make_plain_object_templated<I>(
         &mut self,
         tmpl: &std::cell::OnceCell<crate::value::Props>,
@@ -5926,7 +5874,7 @@ impl Interp {
         ))
     }
 
-    #[cfg(any(feature = "compiler", feature = "embed"))]
+    #[cfg(feature = "embed")]
     pub(crate) fn plain_template<'a>(
         tmpl: &'a std::cell::OnceCell<crate::value::Props>,
         keys: &[std::rc::Rc<str>],
@@ -7297,133 +7245,7 @@ impl Interp {
         Ok(Value::Bool(self.ordinary_has_instance(r, l)?))
     }
 
-    /// The cached fast path of [`Interp::instanceof_ic`]: `Some(result)` when the cache proves
-    /// `r` is an ordinary constructor with the intrinsic `@@hasInstance` (runs no JS).
-    #[cfg(feature = "compiler")]
-    pub(crate) fn instanceof_ic_hit(
-        &self,
-        l: &Value,
-        r: &Value,
-        cache: &std::cell::Cell<crate::bytecode::IcState>,
-    ) -> Option<bool> {
-        let key = crate::builtins::well_known_key(self, "hasInstance");
-        // The cached RHS shape proves no own @@hasInstance appeared, while the inherited
-        // intrinsic is read live.
-        let cached = cache.get();
-        if self.inline_ic_safe.get() && cached.depth == 0 {
-            if let (Some(key), Value::Obj(rhs)) = (key.as_deref(), r) {
-                let canonical = self
-                    .function_proto
-                    .borrow()
-                    .props
-                    .get(key)
-                    .filter(|property| !property.accessor())
-                    .map(|p| p.value())
-                    .is_some_and(|value| {
-                        matches!(
-                            value,
-                            Value::Obj(ref function)
-                                if matches!(
-                                    function.borrow().call,
-                                    Callable::Native(native)
-                                        if native as usize
-                                            == crate::builtins::default_has_instance
-                                                as *const () as usize
-                                )
-                        )
-                    });
-                let target = if canonical {
-                    let b = rhs.borrow();
-                    (b.is_constructor
-                        && !matches!(b.call, Callable::Bound(_))
-                        && matches!(b.exotic, Exotic::None)
-                        && b.ic_plain.get()
-                        && b.props.shape() == cached.recv_shape
-                        && b.proto
-                            .as_ref()
-                            .is_some_and(|p| Gc::ptr_eq(p, &self.function_proto)))
-                    .then(|| {
-                        b.props
-                            .entry_at(cached.slot as usize)
-                            .and_then(|property| (!property.accessor()).then(|| property.value()))
-                    })
-                    .flatten()
-                } else {
-                    None
-                };
-                if let Some(Value::Obj(target)) = target {
-                    // OrdinaryHasInstance: a primitive is never an instance.
-                    let Value::Obj(lhs) = l else {
-                        return Some(false);
-                    };
-                    let mut cur = Some(lhs.clone());
-                    while let Some(object) = cur {
-                        let next = object.borrow().proto.clone();
-                        match next {
-                            Some(proto) if Gc::ptr_eq(&proto, &target) => {
-                                return Some(true);
-                            }
-                            Some(proto) => cur = Some(proto),
-                            None => return Some(false),
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
 
-    /// Execute `instanceof` through a narrow ordinary-constructor cache. Filling is
-    /// observationally inert: the real abstract operation still runs on every miss, and a hit
-    /// revalidates every fact captured here.
-    #[cfg(feature = "compiler")]
-    pub(crate) fn instanceof_ic(
-        &mut self,
-        l: &Value,
-        r: &Value,
-        cache: &std::cell::Cell<crate::bytecode::IcState>,
-    ) -> Result<Value, Abrupt> {
-        if let Some(hit) = self.instanceof_ic_hit(l, r, cache) {
-            return Ok(Value::Bool(hit));
-        }
-        let key = crate::builtins::well_known_key(self, "hasInstance");
-        let fill = match (key.as_deref(), r) {
-            (Some(key), Value::Obj(o)) if self.ordinary_get_ptr(Gc::as_ptr(o) as usize) => {
-                let b = o.borrow();
-                if b.is_constructor
-                    && !matches!(b.call, Callable::Bound(_))
-                    && matches!(b.exotic, Exotic::None)
-                    && b.ic_plain.get()
-                    && b.proto
-                        .as_ref()
-                        .is_some_and(|p| Gc::ptr_eq(p, &self.function_proto))
-                    && !b.props.contains(key)
-                {
-                    b.props.prototype_slot().and_then(|slot| {
-                        let prop = b.props.get("prototype")?;
-                        (!prop.accessor() && matches!(prop.value(), Value::Obj(_)))
-                            .then_some((b.props.shape(), slot))
-                    })
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        let out = self.instanceof(l, r)?;
-        if let Some((shape, slot)) = fill {
-            cache.set(crate::bytecode::IcState {
-                recv_shape: shape,
-                holder_shape: shape,
-                slot,
-                depth: 0,
-                mid_ok: 0,
-                mid_shape: 0,
-                mid2_shape: 0,
-            });
-        }
-        Ok(out)
-    }
 
     /// OrdinaryHasInstance(C, O): unwrap bound functions to their target, then test whether `C`'s
     /// `prototype` appears on `O`'s prototype chain.

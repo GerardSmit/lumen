@@ -39,8 +39,7 @@ pub struct EntryVec<T> {
 
 /// `cap` bit marking inline storage (see the module docs); the low bits are the slot count.
 pub const INLINE_FLAG: u32 = 1 << 31;
-/// Width of a small record in the inline tail, in value words.
-pub const RECORD_SLOTS: usize = 4;
+pub use super::record::RECORD_SLOTS;
 /// Reference-free packed slots for an inline record. Only the shape's prefix is visible.
 pub type InlineRecord = [u64; RECORD_SLOTS];
 /// Largest distance from an inline `EntryVec` to its storage: both live in one heap box.

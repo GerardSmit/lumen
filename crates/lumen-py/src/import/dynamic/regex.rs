@@ -8,9 +8,9 @@ use crate::object::Value;
 use crate::vm::Interp;
 
 /// Functions of `re` whose first argument is a pattern.
-pub(super) const FUNCTIONS: &[&str] = &["compile", "match", "search", "fullmatch", "findall", "finditer", "sub", "subn", "split"];
+pub(crate) const FUNCTIONS: &[&str] = &["compile", "match", "search", "fullmatch", "findall", "finditer", "sub", "subn", "split"];
 
-pub(super) fn flag_value(name: &str) -> Option<i64> {
+pub(crate) fn flag_value(name: &str) -> Option<i64> {
     Some(match name {
         "A" | "ASCII" => 256,
         "DEBUG" => 128,
@@ -52,7 +52,7 @@ fn combinations(flags: &BTreeSet<i64>) -> Vec<i64> {
 }
 
 /// Python source filling `_re_table` with the matcher program of each pattern and flag combination.
-pub(super) fn table_source(it: &mut Interp, patterns: &BTreeSet<String>, flags: &BTreeSet<i64>) -> String {
+pub(crate) fn table_source(it: &mut Interp, patterns: &BTreeSet<String>, flags: &BTreeSet<i64>) -> String {
     let mut out = String::new();
     let Ok(re) = it.import_module("re") else { return out };
     let re = Value::Obj(re);

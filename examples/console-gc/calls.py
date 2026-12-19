@@ -26,20 +26,14 @@ def service(language, probe):
         # have no observable constructor or instance storage.
         return "closure" if language in {"lua", "luau"} else "dispatch"
     if probe == "exceptions":
-        if language in {"cil", "python"}:
+        if language == "python":
             return "object_error"
         if language in {"lua", "luau", "pascal"}:
             return "literal_error"
     return probe
 
 
-def rejections(folder, lumen, dll, sources, language):
-    methods = [
-        ("delegate_pair", "delegate_pair has unproved operations"),
-        ("dispatch_init", "constructor contains user code"),
-        ("dispatch_flip", "unproved operations"),
-        ("wrong_exception", "unproved CIL exception type")
-    ]
+def rejections(folder, lumen, sources, language):
     changes = [
         ("dispatch.js", "different-key", ".add(x, y)", ".sub(x, y)", "outside proven class layout"),
         ("dispatch.ts", "uses-this", "return a + b", "return this.x + b", "receiver-dependent"),
@@ -53,7 +47,7 @@ def rejections(folder, lumen, dll, sources, language):
         ("exceptions.luau", "nonliteral", "error('negative')", "error(x)", "literal Lua error"),
         ("exceptions.pas", "different-code", "erException", "erNullPointerException", "unproved Pascal exception code"),
     ]
-    managed.rejection_group(folder, lumen, dll, sources, methods, changes, language=language)
+    managed.rejection_group(folder, lumen, sources, changes, language=language)
 
 
 def contract(report, symbol, kind):

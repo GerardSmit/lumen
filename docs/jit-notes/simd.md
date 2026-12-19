@@ -103,7 +103,7 @@ Now:
 
 - **Natives.** The wasm build enables `simd128`. Every `scan` routine has a simd128 path;
   `utf::from_utf8` validates with `simdutf8`; JSON parse/stringify skip plain runs with the scan
-  kernels; `clr_text` and `clr_span` (C#) go through the same kernels. Mixed blocks in the
+  kernels. Mixed blocks in the
   transcoders take their ASCII prefix and then a scalar window that doubles while the vectors keep
   failing (otherwise Latin-1-heavy text was slower than scalar on wasm).
 - **IR.** One `V128` value type; lane-typed ops (`VectorOp`, `Lane`), `Vconst`, `Vsplat`,
@@ -117,7 +117,7 @@ Now:
 
 ### Mapping .NET's `Vector128<T>` (and `Vector2/3/4`) onto the IR
 
-C# (and any language with a portable vector API) maps onto the same IR:
+A language with a portable vector API maps onto the same IR:
 
 | `Vector128` API | IR |
 |---|---|
@@ -130,7 +130,7 @@ C# (and any language with a portable vector API) maps onto the same IR:
 | `Load/Store(Unsafe)` | `MemKind::V128` |
 | `Vector3` (12 bytes) | a `V128` whose lane 3 is ignored; load/store as 8+4 bytes where a 16-byte access could cross into unmapped memory (RyuJIT's `SIMD12`) |
 
-Not there yet, in the order C# maths and CoreLib need them: `I8x16`/`I16x8`/`I64x2` lanes,
+Not there yet, in the order library maths needs them: `I8x16`/`I16x8`/`I64x2` lanes,
 `Neg/Abs/Sqrt` (today `Xor`/`And` with sign masks), `Vreplace` (WithElement), shuffles
 (`Shuffle`, and the fixed ones `Dot`/`Sum` lower to), `bitmask`/`any_true`
 (`ExtractMostSignificantBits`, `== Zero`), narrowing/widening. Each new op needs an x64, aarch64

@@ -6,6 +6,8 @@ use alloc::{format, string::String, vec::Vec};
 const MAX_INT_SIZE: usize = 16;
 const SZINT: usize = 8;
 const MAX_ALIGN: usize = 8;
+/// The largest packed size and count a format may name, as Lua 5.4 has it. A language with
+/// smaller strings passes its own.
 pub const MAX_SIZE: usize = i32::MAX as usize;
 
 /// A failure. `argument` is the number of the argument at fault, when there is one.
@@ -84,6 +86,7 @@ fn header() -> Header {
 struct Format<'a> {
     f: &'a [u8],
     i: usize,
+    max: usize,
 }
 
 impl Format<'_> {
@@ -102,7 +105,7 @@ impl Format<'_> {
                 break;
             }
         }
-        if a > MAX_SIZE as i64 || self.peek().is_ascii_digit() {
+        if a > self.max as i64 || self.peek().is_ascii_digit() {
             return Err(plain("size specifier is too large"));
         }
         Ok(a)
@@ -210,8 +213,8 @@ fn pack_int(out: &mut Vec<u8>, mut n: u64, little: bool, size: usize, negative: 
 
 /// Pack the values `value(argument, kind)` supplies. Argument numbers count
 /// from 2: the format is argument 1. A value error is the text of its message.
-pub fn pack(fmt: &[u8], mut value: impl FnMut(usize, Want) -> Result<Item, String>) -> Result<Vec<u8>, Error> {
-    let mut f = Format { f: terminated(fmt), i: 0 };
+pub fn pack(fmt: &[u8], max: usize, mut value: impl FnMut(usize, Want) -> Result<Item, String>) -> Result<Vec<u8>, Error> {
+    let mut f = Format { f: terminated(fmt), i: 0, max };
     let mut h = header();
     let mut out = Vec::new();
     let mut arg = 1usize;
@@ -307,8 +310,8 @@ pub fn pack(fmt: &[u8], mut value: impl FnMut(usize, Want) -> Result<Item, Strin
 }
 
 /// The size of the packed data, for a format without variable length options.
-pub fn size(fmt: &[u8]) -> Result<usize, Error> {
-    let mut f = Format { f: terminated(fmt), i: 0 };
+pub fn size(fmt: &[u8], max: usize) -> Result<usize, Error> {
+    let mut f = Format { f: terminated(fmt), i: 0, max };
     let mut h = header();
     let mut total = 0usize;
     while !f.done() {
@@ -317,7 +320,7 @@ pub fn size(fmt: &[u8]) -> Result<usize, Error> {
             return Err(argument(1, "variable-length format"));
         }
         let size = size + pad;
-        if total > MAX_SIZE - size {
+        if total > max - size.min(max) || size > max {
             return Err(argument(1, "format result too large"));
         }
         total += size;
@@ -357,17 +360,17 @@ pub enum Out {
 
 /// Unpack from the zero based position `pos`. Returns the values and the
 /// zero based position after the last byte read.
-pub fn unpack(fmt: &[u8], data: &[u8], pos: usize) -> Result<(Vec<Out>, usize), Error> {
-    unpack_with(fmt, data, pos, false)
+pub fn unpack(fmt: &[u8], max: usize, data: &[u8], pos: usize) -> Result<(Vec<Out>, usize), Error> {
+    unpack_with(fmt, max, data, pos, false)
 }
 
 /// [`unpack`] with integers as [`Out::Integer`], exact up to 64 bits.
-pub fn unpack_exact(fmt: &[u8], data: &[u8], pos: usize) -> Result<(Vec<Out>, usize), Error> {
-    unpack_with(fmt, data, pos, true)
+pub fn unpack_exact(fmt: &[u8], max: usize, data: &[u8], pos: usize) -> Result<(Vec<Out>, usize), Error> {
+    unpack_with(fmt, max, data, pos, true)
 }
 
-fn unpack_with(fmt: &[u8], data: &[u8], pos: usize, exact: bool) -> Result<(Vec<Out>, usize), Error> {
-    let mut f = Format { f: terminated(fmt), i: 0 };
+fn unpack_with(fmt: &[u8], max: usize, data: &[u8], pos: usize, exact: bool) -> Result<(Vec<Out>, usize), Error> {
+    let mut f = Format { f: terminated(fmt), i: 0, max };
     let mut h = header();
     let ld = data.len();
     let mut pos = pos;
@@ -433,11 +436,12 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut args = [Item::Number(-2.0), Item::Bytes(b"hi".to_vec()), Item::Number(1.5)].into_iter();
-        let data = pack(b"<i2s1d", |_, _| args.next().ok_or_else(|| String::from("missing"))).unwrap();
-        let (out, end) = unpack(b"<i2s1d", &data, 0).unwrap();
+        let data = pack(b"<i2s1d", MAX_SIZE, |_, _| args.next().ok_or_else(|| String::from("missing"))).unwrap();
+        let (out, end) = unpack(b"<i2s1d", MAX_SIZE, &data, 0).unwrap();
         assert_eq!(out, [Out::Number(-2.0), Out::Bytes(b"hi".to_vec()), Out::Number(1.5)]);
         assert_eq!(end, data.len());
-        assert_eq!(size(b"<i2d"), Ok(10));
-        assert!(size(b"s").is_err());
+        assert_eq!(size(b"<i2d", MAX_SIZE), Ok(10));
+        assert!(size(b"c1073741824c1", 1 << 30).is_err());
+        assert!(size(b"s", MAX_SIZE).is_err());
     }
 }

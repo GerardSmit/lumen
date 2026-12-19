@@ -23,8 +23,8 @@ default = ["runtime"]
 runtime = ["hosted", "jit", "llvm"]
 hosted = ["heap", "portable-bytecode", "portable-coro", "portable-string", "portable-table", "lumen-common/hosted", "dep:lumen-os", "dep:web-time"]
 jit = ["hosted", "dep:lumen-codegen", "lumen-os/native"]
-llvm = ["jit", "lumen-codegen/llvm", "lumen-common/sha2"]
-llvm-loop-simd = ["llvm", "lumen-codegen/llvm-loop-simd"]
+llvm = ["jit", "dep:lumen-llvm", "lumen-common/sha2"]
+llvm-loop-simd = ["llvm", "lumen-llvm/loop-simd"]
 # The empty feature set is core-only. The heap and collector share the
 # payload, tracing and value contracts and are always enabled together.
 alloc = []
@@ -91,27 +91,16 @@ aot-digest = ["aot-buffer", "lumen-common/portable-digest"]
 aot-decimal = ["aot-bigint", "lumen-common/portable-decimal"]
 # Unicode normalization tables for String.Normalize; a program that does not normalize links none.
 aot-normalize = ["aot-dynamic", "lumen-common/portable-unicode-norm"]
-aot-lowering = ["llvm", "aot-abi"]
-aot-dynamic-lowering = ["aot-lowering"]
-aot-map-lowering = ["aot-lowering"]
-aot-list-lowering = ["aot-lowering"]
-aot-sum-lowering = ["aot-list-lowering"]
-aot-output = ["llvm"]
-# Output fragments plus an integer process status, independent of kernel I/O.
-aot-stream = ["llvm"]
-# Wrapping signed 64-bit arithmetic for languages that prove these semantics.
-aot-integers = ["llvm"]
-aot-fnptr = ["llvm"]
-aot-control = ["aot-lowering"]
-aot-suspension = ["aot-lowering"]
-aot-delegation = ["aot-suspension"]
+# Native modules declared with `lumen_bind` (`#[module]`, `#[op]`, `#[record]`) for compiled
+# programs; the embedder registers them (`managed::dynamic::bind::register`).
+aot-bind = ["aot-dynamic", "dep:lumen-bind"]
+aot-dynamic-lowering = ["llvm", "aot-abi", "ir"]
+# Lumen IR and its writing as bytecode, without LLVM.
+ir = ["hosted", "aot-abi"]
 # Independent C ABI services for native programs. None enables alloc.
 aot-init = []
 aot-traps = []
 aot-math = ["dep:libm"]
-# Host-side lowering reads the helper catalogue without selecting libm.
-aot-builtins = ["llvm"]
-aot-literal-calls = ["llvm"]
 aot-ecma-math = ["aot-math", "dep:lumen-common", "lumen-common/ecma-math"]
 # Browser embeds can opt into the shared WebAssembly JIT host.
 wasm-host = ["jit", "dep:wasm-bindgen", "dep:js-sys"]
@@ -130,12 +119,15 @@ libm = { version = "=0.2.16", default-features = false, optional = true }
 wasm-bindgen = { version = "0.2.127", optional = true }
 js-sys = { version = "0.3", optional = true }
 lumen-common = { path = "../lumen-common", default-features = false, optional = true }
+lumen-bind = { path = "../lumen-bind", default-features = false, optional = true }
 # Page size and page release for the object slab.
 lumen-os = { path = "../lumen-os", default-features = false, optional = true }
 # `Instant` that works on wasm32-unknown-unknown (std's panics there); std's own elsewhere.
 web-time = { version = "1", optional = true }
 # The JIT: IR, optimizer and backends the shared front end (`bytecode::jit`) compiles to.
 lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
+# LLVM code generation and the host JIT, on top of the shared IR in `lumen-codegen`.
+lumen-llvm = { path = "../lumen-llvm", default-features = false, optional = true }
 
 [[example]]
 name = "pack_kernel"
@@ -174,6 +166,10 @@ required-features = ["hosted"]
 [[test]]
 name = "inline"
 required-features = ["hosted"]
+
+[[test]]
+name = "ir_encode"
+required-features = ["hosted", "aot-dynamic-lowering"]
 
 [[test]]
 name = "jit"

@@ -8,9 +8,10 @@ crate is planned to be renamed `crates/lumen-js`; see [../roadmap.md](../roadmap
 - `lexer.rs`, `parser.rs`: the full language, including ES modules (top-level await,
   `import defer`, source phase), and TypeScript syntax (types are stripped with positions
   preserved).
-- `bytecode/compiler.rs` compiles each function to the JS stack bytecode (`bytecode.rs`,
-  slot-homed locals, per-site inline caches for properties and free names). `Chunk` is the
-  compiled function.
+- JS compiles through Lumen IR (`ir/`, see [../lumen-ir.md](../lumen-ir.md)): scripts, modules
+  and the functions that tier up. `bytecode.rs` keeps the `Chunk` of such a function (frame layout,
+  name caches, call-site positions). A function that Lumen IR cannot write (an arrow or a method
+  called outside a program that IR ran, a body the IR does not cover) stays on the tree-walker.
 - `typescript/` (feature `typed`): the TypeScript / JSDoc analysis behind `lumen-cli typed`.
   This is the front-end half of the design in [../typed-tier.md](../typed-tier.md); code
   generation from the facts is not implemented.
@@ -50,8 +51,7 @@ JS runs on these shared pieces: the heap and collector (`Gc<Object>` with
 the string core and shapes (`jstr.rs`, `lstr.rs`, `value/props/shapes.rs`), frame and tier
 state, the register bytecode loop and the JIT (`lumen_vm::bytecode`, `exec::native`). It adds:
 the object payload with inline property and element slots, JS scopes (`Env`), the JS encoding
-layer on strings (UTF-8 plus UTF-16 index), the compiler to JS stack bytecode and the stack VM
-that still runs what does not translate.
+layer on strings (UTF-8 plus UTF-16 index) and the Lumen IR front end of the shared loop.
 
 ## The shared loop
 
@@ -60,18 +60,14 @@ that still runs what does not translate.
 | Interpreter | `lumen_vm::bytecode` dispatch loop, register machine, `Lang` impl `JsLang` |
 | JIT | the shared JIT of `lumen-vm`; JS layout emitters in `bytecode/shared/emit/` |
 | JIT policy | `Engine::set_jit_mode`, `LUMEN_VM_JIT`, `LUMEN_NO_JIT` |
-| Fallback | `bytecode::drive_vm` / `run_vm_frames`, the JS stack VM |
+| Fallback | the tree-walker (`Interp`) for functions Lumen IR does not write |
 
-The JS compiler is unchanged. Each compiled `Chunk` is translated to a `Proto<JsLang>` on its
-first run (`bytecode/shared.rs`, `shared/translate.rs`, `shared/lang.rs`, `shared/ext.rs`).
-Operand-stack depth maps to registers; ops with a core equivalent use it (arithmetic, compares,
-jumps, `GetField` / `SetField` with the JS property cache, `GetIndex` / `SetIndex`, handlers);
-JS-specific ops are extension ops (bitwise operators with inline 32-bit integer JIT support,
-loose equality, name and capture loads and stores over the chunk's caches, `CALL`, `NEW`); every
-other op runs the stack VM's own arm for that op as a single step. Functions that do not
-translate (generators, async functions, derived constructors, more than 250 registers,
-`f.arguments`) run on the stack VM; `LUMEN_JS_LOOP_LOG=1` prints why. The register layout,
-the opcode mapping table and the full design are in [../lumen-vm.md](../lumen-vm.md).
+Lumen IR writes each function as a `Proto<JsLang>` (`ir/bytecode.rs`, `ir/runtime.rs`); the
+adapter is `bytecode/shared.rs`, `shared/translate.rs`, `shared/lang.rs`, `shared/ext.rs`. JS-specific
+operations are extension ops (bitwise operators with inline 32-bit integer JIT support, loose
+equality, `NEW_PREP`, and the IR runtime ops). A function either has an IR body or runs on the
+tree-walker; `LUMEN_IR_LOG=1` prints why IR declined one and `LUMEN_TIER_LOG=1` reports bails.
+The register layout and the full design are in [../lumen-vm.md](../lumen-vm.md).
 
 The JS-specific JIT and its native AOT tier (container format 7) are deleted; ahead-of-time
 machine code for JS is the shared JIT's, carried in the bytecode bundle (see

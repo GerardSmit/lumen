@@ -318,8 +318,11 @@ fn date_time_format(ctx: &Context, args: &[Value]) -> Res<Value> {
 }
 
 #[cfg(not(feature = "aot-normalize"))]
-fn text_normalize(ctx: &Context, _args: &[Value]) -> Res<Value> {
-    ctx.detail(UNSUPPORTED, "String.Normalize needs the aot-normalize runtime feature")
+fn text_normalize(ctx: &Context, args: &[Value]) -> Res<Value> {
+    let text = ctx.display(&arg(args, 0), false)?;
+    // Every normalization form leaves ASCII as it is.
+    if text.is_ascii() { return ctx.new_text(&text); }
+    ctx.detail(UNSUPPORTED, "normalizing text beyond ASCII needs the aot-normalize runtime feature")
 }
 
 #[cfg(feature = "aot-normalize")]

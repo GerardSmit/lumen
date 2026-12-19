@@ -44,6 +44,8 @@ pub enum RefObj {
     Field(Value, usize),
     /// A global slot of the runtime.
     Global(u32),
+    /// The container that indexes the global slots of the runtime.
+    Globals,
 }
 
 pub struct ExcObj {
@@ -125,7 +127,7 @@ unsafe impl GcPayload for Obj {
             }
             ObjKind::Cell(x) => val(x, v),
             ObjKind::Ref(RefObj::Elem(x, _) | RefObj::Field(x, _)) => val(x, v),
-            ObjKind::Ref(RefObj::Global(_)) | ObjKind::Set(_) | ObjKind::Native(_) | ObjKind::Host(_) | ObjKind::Exc(_) => {}
+            ObjKind::Ref(RefObj::Global(_) | RefObj::Globals) | ObjKind::Set(_) | ObjKind::Native(_) | ObjKind::Host(_) | ObjKind::Exc(_) => {}
         }
         None
     }

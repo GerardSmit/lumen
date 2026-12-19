@@ -33,7 +33,7 @@ impl JsLang {
     /// The thrown value of `a`; a non-throw completion is parked in the state and travels as
     /// the uncatchable `Empty`.
     #[cold]
-    pub(super) fn abrupt(&mut self, a: Abrupt) -> Value {
+    pub(crate) fn abrupt(&mut self, a: Abrupt) -> Value {
         match a {
             Abrupt::Throw(v) => v,
             other => {
@@ -43,23 +43,27 @@ impl JsLang {
         }
     }
 
-    fn lift<T>(&mut self, r: Result<T, Abrupt>) -> Result<T, Value> {
+    pub(crate) fn lift<T>(&mut self, r: Result<T, Abrupt>) -> Result<T, Value> {
         r.map_err(|a| self.abrupt(a))
     }
 
     /// The chunk name of a field key constant (see `translate::T::name_key`).
-    fn field_name(&self, key: &Value) -> std::rc::Rc<str> {
-        self.field_name_ref(key).clone()
+    pub(crate) fn field_name(&self, key: &Value) -> std::rc::Rc<str> {
+        self.field_name_ref(key).into_owned()
     }
 
+    /// A field key is a name index of the frame's chunk, or the text itself in code that Lumen IR wrote.
     #[inline(always)]
-    fn field_name_ref<'a>(&self, key: &Value) -> &'a std::rc::Rc<str> {
-        let Value::Num(n) = key else {
-            unreachable!("field keys are name indices")
-        };
-        let f = self.0.vm_shared.frames.last().expect("a JS frame runs");
-        // SAFETY: the frame's chunk is alive while the frame runs, and its names never change.
-        unsafe { &(&*f.chunk).names[*n as usize] }
+    fn field_name_ref<'a>(&self, key: &Value) -> std::borrow::Cow<'a, std::rc::Rc<str>> {
+        match key {
+            Value::Num(n) => {
+                let f = self.0.vm_shared.frames.last().expect("a JS frame runs");
+                // SAFETY: the frame's chunk is alive while the frame runs, and its names never change.
+                std::borrow::Cow::Borrowed(unsafe { &(&*f.chunk).names[*n as usize] })
+            }
+            Value::Str(s) => std::borrow::Cow::Owned(std::rc::Rc::from(s.as_str())),
+            _ => unreachable!("field keys are name indices or text"),
+        }
     }
 }
 
@@ -174,29 +178,13 @@ impl Lang for JsLang {
     const KIND_FEEDBACK: bool = true;
 
     #[cfg(feature = "jit")]
-    fn jit_ext_reads(p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
+    fn jit_ext_reads(_: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
         const NONE: (u8, u8) = (0, 0);
-        let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
+        let (b, c) = (insn.b() as u8, insn.c() as u8);
         Some(match insn.opcode() {
-            // A virtual `arguments` op reads the count's slot and the parameters.
-            ext::OP_LEAF
-                if matches!(
-                    p.data.chunk().ops.get(insn.aux as usize),
-                    Some(crate::bytecode::Op::ArgsLen(..) | crate::bytecode::Op::ArgsGet(..))
-                ) =>
-            {
-                [(a, b), (0, p.data.s0 - 1)]
-            }
-            ext::OP | ext::OP_LEAF | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
-            ext::ITER_STEP => [(c, a - c), NONE],
-            ext::LOAD_LOCAL => [(b, 1), NONE],
             ext::LOOSE_EQ | ext::LOOSE_NE => [(b, 1), (c, 1)],
             op if (ext::BIT..ext::BIT_END).contains(&op) => [(b, 1), (c, 1)],
-            ext::LOAD_NAME | ext::LOAD_NAME_CALL => [NONE, NONE],
-            ext::STORE_NAME => [(a, 1), NONE],
-            ext::NEW_PREP => [(a, b.saturating_add(1)), NONE],
-            ext::APPLY_PREP => [(a, 3), (0, p.data.s0 - 1)],
-            ext::APPEND_PROP => [(a, 3), NONE],
+            ext::NEW_PREP => [(insn.a() as u8, b.saturating_add(1)), NONE],
             _ => return None,
         })
     }
@@ -204,70 +192,38 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     fn jit_ext(insn: &Insn) -> ExtJit {
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
-        let range = |first: u8, n: u16| match n {
-            0 => None,
-            n => Some((first, n.min(255 - first as u16) as u8)),
-        };
-        let writes = match insn.opcode() {
-            ext::OP => range(a, c as u16),
-            ext::OP_LEAF => return ExtJit::Leaf { writes: range(a, b.max(c) as u16), leaf: super::ext::op_leaf },
-            // The fallback may materialize the iterator pair. Keep unrelated
-            // locals below it (including loop counters) in their native form.
-            ext::ITER_STEP => return ExtJit::Leaf {
-                writes: range(c, (a - c) as u16 + 2),
-                leaf: super::ext::op_leaf,
+        match insn.opcode() {
+            ext::NEW_PREP => ExtJit::LeafBranch {
+                writes: match b as u16 + 2 {
+                    0 => None,
+                    n => Some((a, n.min(255 - a as u16) as u8)),
+                },
+                leaf: super::ext::new_leaf,
+                branch: insn.aux2 as usize,
+                idle: None,
             },
-            ext::OP_SLOTS => range(0, a as u16 + c as u16),
-            ext::APPLY_PREP => {
-                return ExtJit::LeafBranch {
-                    writes: Some((a, 255 - a)),
-                    leaf: super::ext::apply_leaf,
-                    branch: insn.aux2 as usize,
-                    idle: None,
-                }
-            }
-            ext::APPEND_PROP => {
-                return ExtJit::LeafBranch {
-                    writes: range(a, 3),
-                    leaf: super::ext::append_leaf,
-                    branch: insn.aux2 as usize,
-                    idle: Some((a + 1, a + 2)),
-                }
-            }
-            ext::NEW_PREP => {
-                return ExtJit::LeafBranch {
-                    writes: range(a, b as u16 + 2),
-                    leaf: super::ext::new_leaf,
-                    branch: insn.aux2 as usize,
-                    idle: None,
-                }
-            }
             ext::LOOSE_EQ | ext::LOOSE_NE => {
                 const BIT: fn(u8) -> u64 = |t| 1 << t;
-                return ExtJit::Equal {
+                // Value tags: Bool, Num, Sym, Obj compare by payload; Undefined and Null alike,
+                // unless an object can equal them too.
+                let nullish = BIT(0) | BIT(2);
+                let dda = super::HTML_DDA.load(std::sync::atomic::Ordering::Relaxed);
+                ExtJit::Equal {
                     dst: a,
                     x: b,
                     y: c,
                     negate: insn.opcode() == ext::LOOSE_NE,
-                    // Value tags: Bool, Num, Sym, Obj compare by payload; Undefined and Null alike.
-                    identity: BIT(3) | BIT(4) | BIT(7) | BIT(8),
-                    alike: BIT(0) | BIT(2),
-                };
+                    identity: BIT(3) | BIT(4) | BIT(7) | BIT(8) | if dda { nullish } else { 0 },
+                    alike: if dda { 0 } else { nullish },
+                }
             }
-            ext::TO_KEY => return ExtJit::Pass { reg: a, tags: 1 << 4 | 1 << 6, // Num, Str
-                writes: range(a, 1) },
-            // A TDZ read: a plain move unless the slot holds `Empty` (tag 1).
-            ext::LOAD_LOCAL => return ExtJit::Move { dst: a, src: b, deny: 1 << 1 },
-            ext::LOAD_NAME => return name_jit(range(a, 1), a),
-            ext::LOAD_NAME_CALL => return name_jit(range(a, 2), a + 1),
-            ext::STORE_NAME => return store_jit(a),
             op if (ext::BIT..ext::BIT_END).contains(&op) => {
                 const OPS: [Int32Op; 6] = [Int32Op::And, Int32Op::Or, Int32Op::Xor, Int32Op::Shl, Int32Op::Shr, Int32Op::UShr];
-                return ExtJit::Int32 { op: OPS[(op - ext::BIT) as usize], dst: a, x: b, y: c };
+                ExtJit::Int32 { op: OPS[(op - ext::BIT) as usize], dst: a, x: b, y: c }
             }
-            _ => return ExtJit::Deopt,
-        };
-        ExtJit::Call { writes, branch: None }
+            op if (ext::IR..ext::IR_END).contains(&op) => crate::ir::runtime::jit(insn),
+            _ => ExtJit::Deopt,
+        }
     }
 
     #[inline(always)]
@@ -331,7 +287,6 @@ impl Lang for JsLang {
             let kind = match m {
                 Mark::Inc => UpdKind::PreInc,
                 Mark::Dec => UpdKind::PreDec,
-                Mark::ToNumeric => UpdKind::PostInc,
             };
             let r = crate::bytecode::step_value(&mut self.0, kind, a, |_, _| Ok(()));
             return self.lift(r).map(|v| v.unwrap_or_default());
@@ -385,12 +340,35 @@ impl Lang for JsLang {
         Ok(self.0.to_boolean(&v))
     }
 
-    fn len_slow(&mut self, _: &mut JsThread, _: Value) -> Result<Value, Value> {
-        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::Len as u8)))
+    fn len_slow(&mut self, _: &mut JsThread, v: Value) -> Result<Value, Value> {
+        let r = self.0.get_member(&v, "length");
+        self.lift(r)
     }
 
-    fn concat(&mut self, _: &mut JsThread, _: usize, _: usize) -> Result<Value, Value> {
-        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::Concat as u8)))
+    fn concat(&mut self, th: &mut JsThread, first: usize, n: usize) -> Result<Value, Value> {
+        let mut parts = Vec::with_capacity(n);
+        for k in 0..n {
+            parts.push(match th.slot(first + k).clone() {
+                Value::Str(s) => s,
+                other => {
+                    let r = self.0.to_string(&other);
+                    self.lift(r)?
+                }
+            });
+        }
+        if parts.iter().map(|p| p.len()).sum::<usize>() > crate::interpreter::MAX_STR_LEN {
+            let e = self.0.throw("RangeError", "Invalid string length");
+            return Err(self.abrupt(e));
+        }
+        let refs: Vec<&crate::lstr::LStr> = parts.iter().collect();
+        match crate::lstr::LStr::concat_all(&refs) {
+            Some(s) => Ok(Value::Str(s)),
+            None => {
+                let mut joined = parts[0].clone();
+                for p in &parts[1..] { joined = crate::lstr::LStr::join(&joined, p); }
+                Ok(Value::Str(joined))
+            }
+        }
     }
 
     #[inline]
@@ -436,7 +414,7 @@ impl Lang for JsLang {
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
         match obj {
             Value::Obj(_) => Interp::ic_data_hit(obj, ic),
-            Value::Str(_) => self.0.ic_string_proto_hit(self.field_name_ref(name), ic),
+            Value::Str(_) => self.0.ic_string_proto_hit(&**self.field_name_ref(name), ic),
             _ => None,
         }
     }
@@ -453,7 +431,7 @@ impl Lang for JsLang {
             Value::Obj(o) => {
                 Interp::ic_set_hit(o, val, ic) || {
                     let name = self.field_name_ref(name);
-                    self.0.try_ic_set(o, name, val, ic)
+                    self.0.try_ic_set(o, &name, val, ic)
                 }
             }
             _ => false,
@@ -473,23 +451,104 @@ impl Lang for JsLang {
         self.lift(r)
     }
 
-    fn get_global_slow(&mut self, _: &mut JsThread, _: &Value, _: &Cell<IcState>) -> Result<Value, Value> {
-        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::GetGlobal as u8)))
+    fn get_global_slow(&mut self, _: &mut JsThread, name: &Value, _: &Cell<IcState>) -> Result<Value, Value> {
+        let name = self.field_name(name);
+        let env = crate::interpreter::Env::clone(&self.0.vm_shared.frames.last().expect("a JS frame runs").env);
+        let r = self.0.get_var(&name, &env);
+        self.lift(r)
     }
 
-    fn set_global_slow(&mut self, _: &mut JsThread, _: &Value, _: Value, _: &Cell<IcState>) -> Result<(), Value> {
-        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::SetGlobal as u8)))
+    fn set_global_slow(&mut self, _: &mut JsThread, name: &Value, val: Value, _: &Cell<IcState>) -> Result<(), Value> {
+        let name = self.field_name(name);
+        let env = crate::interpreter::Env::clone(&self.0.vm_shared.frames.last().expect("a JS frame runs").env);
+        let r = self.0.assign_var(&name, val, &env);
+        self.lift(r)
+    }
+
+    // Code that Lumen IR wrote reads and stores globals by the place of their op in its chunk.
+    #[inline]
+    fn get_global_fast_in(&mut self, cl: &lumen_vm::bytecode::Closure<Self>, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
+        let Value::Num(op) = name else { return self.get_global_fast(name, ic) };
+        let chunk = cl.proto.data.chunk();
+        let (_, c) = chunk.name_op(*op as usize);
+        let f = self.0.vm_shared.frames.last()?;
+        chunk.name_ic_hit(&self.0, &f.env, c)
+    }
+
+    fn get_global_slow_in(
+        &mut self,
+        th: &mut JsThread,
+        cl: &lumen_vm::bytecode::Closure<Self>,
+        name: &Value,
+        ic: &Cell<IcState>,
+    ) -> Result<Value, Value> {
+        let Value::Num(op) = name else { return self.get_global_slow(th, name, ic) };
+        let chunk = cl.proto.data.chunk();
+        let (n, c) = chunk.name_op(*op as usize);
+        let env = crate::interpreter::Env::clone(&self.0.vm_shared.frames.last().expect("a JS frame runs").env);
+        let r = chunk.load_name_ic(&mut self.0, &env, n, c);
+        self.lift(r)
+    }
+
+    #[inline]
+    fn set_global_fast_in(
+        &mut self,
+        cl: &lumen_vm::bytecode::Closure<Self>,
+        name: &Value,
+        val: &Value,
+        _: &Cell<IcState>,
+    ) -> bool {
+        let Value::Num(op) = name else { return false };
+        let chunk = cl.proto.data.chunk();
+        let (_, c) = chunk.name_op(*op as usize);
+        let Some(f) = self.0.vm_shared.frames.last() else { return false };
+        chunk.store_name_hit(&self.0, &f.env, c, val.clone()).is_ok()
+    }
+
+    fn set_global_slow_in(
+        &mut self,
+        th: &mut JsThread,
+        cl: &lumen_vm::bytecode::Closure<Self>,
+        name: &Value,
+        val: Value,
+        ic: &Cell<IcState>,
+    ) -> Result<(), Value> {
+        let Value::Num(op) = name else { return self.set_global_slow(th, name, val, ic) };
+        let chunk = cl.proto.data.chunk();
+        let (n, c) = chunk.name_op(*op as usize);
+        let env = crate::interpreter::Env::clone(&self.0.vm_shared.frames.last().expect("a JS frame runs").env);
+        let val = match initialize_binding(&env, chunk.name_text(n), val) {
+            Ok(()) => return Ok(()),
+            Err(v) => v,
+        };
+        let r = chunk.store_name_ic(&mut self.0, &env, n, c, val);
+        self.lift(r)
     }
 
     fn new_cell(&mut self, v: Value) -> Value {
-        v
+        let cell = crate::value::Object::new_bare(None);
+        cell.borrow_mut().call = crate::value::Callable::Cell(crate::value::PackedValue::pack(v));
+        Value::Obj(cell)
     }
+    #[inline]
     fn cell_get(cell: &Value) -> Value {
-        cell.clone()
+        let Value::Obj(o) = cell else { return Value::Undefined };
+        match &o.borrow().call {
+            crate::value::Callable::Cell(v) => v.unpack(),
+            _ => Value::Undefined,
+        }
     }
-    fn cell_set(_: &Value, _: Value) {}
-    fn new_closure(&mut self, _: lumen_vm::bytecode::Closure<Self>) -> Value {
-        Value::Undefined
+    #[inline]
+    fn cell_set(cell: &Value, v: Value) {
+        let Value::Obj(o) = cell else { return };
+        let old = match &mut o.borrow_mut().call {
+            crate::value::Callable::Cell(slot) => std::mem::replace(slot, crate::value::PackedValue::pack(v)),
+            _ => return,
+        };
+        drop(old);
+    }
+    fn new_closure(&mut self, c: lumen_vm::bytecode::Closure<Self>) -> Value {
+        super::function_object(&mut self.0, c)
     }
 
     #[inline]
@@ -509,9 +568,28 @@ impl Lang for JsLang {
         if let Some((jpc, _)) = site {
             self.0.cur_site = crate::interpreter::frames::SITE_PC | jpc as u32;
         }
+        let leaf = self.0.leaf_native(callee);
+        // `f.call(receiver, ...args)` of a function with a frame runs `f` in a frame of this
+        // thread, as a direct call would, instead of nesting a run of the VM under the native.
+        if leaf.is_some_and(|f| f as usize == crate::builtins::function_proto::nf_function_call as crate::value::NativeFn as usize) {
+            if let Value::Obj(target) = &this {
+                if super::direct_closure(target).is_some() {
+                    let (first, n) = (call.first(), call.nargs);
+                    let receiver = if n > 0 { th.slot(first).clone() } else { Value::Undefined };
+                    for k in 1..n {
+                        let v = th.slot(first + k).clone();
+                        th.set_slot(first + k - 1, v);
+                    }
+                    if n > 0 { th.set_slot(first + n - 1, Value::Undefined); }
+                    th.set_callee(&call, this);
+                    th.window_mut(call.func - 1, call.func)[0] = receiver;
+                    return Ok(CallOther::Retry { nargs: n.saturating_sub(1) });
+                }
+            }
+        }
         // Consult the actual callee on each invocation, including at a JIT call site.
         // The native wrapper knows its argument layouts even for an aliased op.
-        let result = if let Some(f) = self.0.leaf_native(callee) {
+        let result = if let Some(f) = leaf {
             self.0.call_native_fast(f, this, th.args(&call))
         } else {
             self.0.call(callee.clone(), this, th.args(&call))
@@ -566,19 +644,7 @@ impl Lang for JsLang {
         let params = chunk.n_params.min(chunk.n_slots);
         let depth = (i.depth_limit - i.depth - 1).min(i.max_depth - i.depth);
         let budget = budget.limit(i.leaf_ticks_left(), depth);
-        let result = lumen_vm::bytecode::NumericLeaf::direct_in(&closure.proto, params, args, budget, |load| {
-            if load.opcode() != ext::LOAD_NAME_CALL { return false; }
-            let Some(crate::bytecode::Op::LoadNameForCall(_, cache)) = chunk.ops.get(load.aux as usize) else {
-                return false;
-            };
-            let Value::Obj(o) = callee else { return false };
-            let b = o.borrow();
-            let crate::value::Callable::User(u) = &b.call else { return false };
-            // A plain function does not install an activation. Prove each
-            // name still denotes this exact function in its live environment.
-            matches!(chunk.name_ic_hit(i, &u.env, *cache), Some(Value::Obj(v))
-                if crate::value::Gc::as_ptr(o) == crate::value::Gc::as_ptr(&v))
-        })?;
+        let result = lumen_vm::bytecode::NumericLeaf::direct_in(&closure.proto, params, args, budget, |_| false)?;
         if flags & super::translate::FN_ARROW == 0 && !i.class_info.is_empty() {
             let Value::Obj(o) = callee else { return None };
             if i.class_info.contains_key(&(crate::value::Gc::as_ptr(o) as usize)) {
@@ -597,6 +663,16 @@ impl Lang for JsLang {
     #[inline]
     fn frame_leave(&mut self, th: &mut JsThread, ret: Option<(usize, usize)>) {
         super::leave_direct(&mut self.0, th, ret);
+    }
+
+    #[inline]
+    fn tail_call_ok(&mut self, _: &JsThread) -> bool {
+        super::tail_call_ok(&self.0)
+    }
+
+    fn frame_tail(&mut self, th: &mut JsThread, at: FrameEntry) -> Result<(), Value> {
+        let r = super::tail_direct(&mut self.0, th, at);
+        self.lift(r)
     }
 
     #[cfg(feature = "jit")]
@@ -635,32 +711,23 @@ impl Lang for JsLang {
     }
 
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
-        matches!(insn.opcode(), ext::NEW_PREP | ext::APPLY_PREP | ext::APPEND_PROP).then_some(2)
+        match insn.opcode() {
+            ext::NEW_PREP => Some(2),
+            op if crate::ir::runtime::jumps(op) => Some(1),
+            _ => None,
+        }
     }
 
     fn fold_uses(insn: &Insn) -> Option<FoldUses> {
         const NONE: (u8, u8) = (0, 0);
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         let (reads, writes) = match insn.opcode() {
-            // The operands leave their registers, the results arrive in the same ones.
-            ext::OP | ext::OP_LEAF => ([(a, b), NONE], (a, b.max(c))),
-            // The input state may be materialized on fallback. Only the
-            // resulting (value, more) pair is always overwritten.
-            ext::ITER_STEP => ([(c, a - c), NONE], (c, a - c + 2)),
-            ext::LOAD_LOCAL => ([(b, 1), NONE], (a, 1)),
             ext::LOOSE_EQ | ext::LOOSE_NE => ([(b, 1), (c, 1)], (a, 1)),
             op if (ext::BIT..ext::BIT_END).contains(&op) => ([(b, 1), (c, 1)], (a, 1)),
-            ext::LOAD_NAME => ([NONE, NONE], (a, 1)),
-            ext::LOAD_NAME_CALL => ([NONE, NONE], (a, 2)),
-            ext::STORE_NAME | ext::TO_KEY => ([(a, 1), NONE], (a, 1)),
             ext::NEW_PREP => ([(a, b.saturating_add(1)), NONE], (a, b.saturating_add(2))),
             _ => return None,
         };
         Some(FoldUses { reads, writes })
-    }
-
-    fn fold_ext_defines(insn: &Insn, reg: usize) -> bool {
-        insn.opcode() == ext::ITER_STEP && (insn.a()..insn.a() + 2).contains(&reg)
     }
 
     fn fold_ext<'a>(insn: &Insn, reg: &dyn Fn(usize) -> Option<&'a Value>) -> Option<Value> {
@@ -683,21 +750,6 @@ impl Lang for JsLang {
             },
             _ => None,
         }
-    }
-
-    fn fold_ext_idle(insn: &Insn, prev: &Insn, known: Option<&Value>) -> bool {
-        use lumen_vm::bytecode::Op as V;
-        if insn.opcode() != ext::APPEND_PROP || prev.a() != insn.a() + 2 {
-            return false;
-        }
-        // Only a pair of existing strings can use the in-place append. Even
-        // with user coercions, these operations produce a number, bigint or
-        // boolean, or throw. Keep the normal Add and SetField in every case.
-        known.is_some_and(|v| !matches!(v, Value::Str(_)))
-            || matches!(prev.op(), Some(
-                V::Sub | V::Mul | V::Div | V::Mod | V::Pow | V::Neg | V::SubK | V::MulK | V::DivK
-                | V::ModK | V::PowK | V::LoadInt | V::Not | V::Eq | V::Ne | V::Lt | V::Le | V::Gt | V::Ge
-            ))
     }
 
     fn fold_moved(data: &mut Data, moved: &Moved) {
@@ -783,7 +835,7 @@ impl Lang for JsLang {
     }
 
     fn ext_len(op: u8, _: u32) -> usize {
-        if op == ext::NEW_PREP || op == ext::APPLY_PREP || op == ext::APPEND_PROP {
+        if op == ext::NEW_PREP {
             3
         } else {
             2
@@ -797,18 +849,10 @@ impl Lang for JsLang {
     const EXT_LEAF: bool = true;
 
     #[inline(always)]
-    unsafe fn ext_leaf(&mut self, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, regs: *mut Value) -> bool {
+    unsafe fn ext_leaf(&mut self, _: &lumen_vm::bytecode::Proto<Self>, _: usize, insn: &Insn, regs: *mut Value) -> bool {
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         let op = insn.opcode();
         match op {
-            ext::LOAD_LOCAL => {
-                let src = &*regs.add(b);
-                if matches!(src, Value::Empty) {
-                    return false;
-                }
-                put_reg(regs.add(a), src.clone());
-                true
-            }
             ext::LOOSE_EQ | ext::LOOSE_NE => {
                 let eq = match (&*regs.add(b), &*regs.add(c)) {
                     (Value::Num(x), Value::Num(y)) => x == y,
@@ -828,18 +872,6 @@ impl Lang for JsLang {
                 let v = Value::Num(BIT_KINDS[(op - ext::BIT) as usize].num(*x, *y));
                 put_reg(regs.add(a), v);
                 true
-            }
-            ext::APPEND_PROP => {
-                !matches!((&*regs.add(a + 1), &*regs.add(a + 2)), (Value::Str(_), Value::Str(_)))
-            }
-            ext::LOAD_NAME | ext::LOAD_NAME_CALL => {
-                super::ext::name_leaf(self as *mut Self as *mut u8, p as *const _ as *const u8, pc as u32, regs as *mut u8) == 0
-            }
-            ext::STORE_NAME => {
-                super::ext::store_leaf(self as *mut Self as *mut u8, p as *const _ as *const u8, pc as u32, regs as *mut u8) == 0
-            }
-            ext::OP_LEAF | ext::ITER_STEP => {
-                super::ext::op_leaf(self as *mut Self as *mut u8, p as *const _ as *const u8, pc as u32, regs as *mut u8) == 0
             }
             _ => false,
         }
@@ -875,6 +907,30 @@ impl Lang for JsLang {
         let r = self.0.gc_check();
         self.lift(r)
     }
+}
+
+/// The store of a binding that is still in its dead zone initializes it. A declaration does that; code
+/// that assigns a variable before its declaration ran reads it first, which fails.
+fn initialize_binding(env: &crate::interpreter::Env, name: &str, v: Value) -> Result<(), Value> {
+    let mut cur = Some(env.clone());
+    while let Some(scope) = cur {
+        let mut b = scope.borrow_mut();
+        if b.with_obj().is_some() {
+            return Err(v);
+        }
+        if let Some(bd) = b.vars.get_mut(name) {
+            if bd.initialized || bd.import {
+                return Err(v);
+            }
+            bd.value = v;
+            bd.initialized = true;
+            return Ok(());
+        }
+        let parent = b.parent.clone();
+        drop(b);
+        cur = parent;
+    }
+    Err(v)
 }
 
 /// Overwrite register `dst`, skipping the drop of a trivial old value.
@@ -998,125 +1054,6 @@ unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
 // The IC layouts agree: a JS property site's ways are a shared IC slot's.
 const _: () = assert!(lumen_vm::bytecode::IC_WAYS == crate::bytecode::PROP_IC_WAYS);
 
-/// `ext::LOAD_NAME` / `LOAD_NAME_CALL` writing the value to `R(reg)`: the name cache's
-/// global entry inline, else the leaf.
-#[cfg(feature = "jit")]
-fn name_jit(writes: Option<(u8, u8)>, reg: u8) -> ExtJit {
-    ExtJit::LeafRead {
-        writes,
-        leaf: super::ext::name_leaf,
-        read: lumen_vm::bytecode::jit::ExtRead {
-            get: name_read,
-            words: PackFns::of::<crate::value::JsPack>(),
-            slot: Some(binding_read),
-            slot_flags: super::emit::layout::binding_flags(),
-            reg,
-        },
-    }
-}
-
-/// `ExtRead::get` of a name read whose cache resolves to the global object (or a static path
-/// to it): the entry's word, through the engine's name-cache emitter under the innermost
-/// frame's environment (`State::cur_env`).
-#[cfg(feature = "jit")]
-fn name_read(
-    fb: &mut lumen_codegen::FunctionBuilder<'_>,
-    lang: lumen_codegen::Value,
-    proto: *const u8,
-    pc: usize,
-    miss: lumen_codegen::Block,
-) -> Option<lumen_codegen::Value> {
-    use lumen_codegen::BinaryOp;
-    use std::mem::offset_of;
-    // SAFETY: the shared JIT passes a prototype of this language.
-    let p = unsafe { &*(proto as *const lumen_vm::bytecode::Proto<JsLang>) };
-    let chunk = p.data.chunk();
-    let c = match chunk.ops[*p.code.get(pc + 1)? as usize] {
-        crate::bytecode::Op::LoadName(_, c) | crate::bytecode::Op::LoadNameForCall(_, c) => c,
-        _ => return None,
-    };
-    if chunk.name_site_kind(c) != Some(true) {
-        return None;
-    }
-    let ptr = lumen_vm::exec::native::PTR;
-    let io = fb.iconst(ptr, offset_of!(JsLang, 0) as i64);
-    let interp = fb.binary(BinaryOp::Iadd, lang, io);
-    let eo = fb.iconst(ptr, (offset_of!(Interp, vm_shared) + offset_of!(super::State, cur_env)) as i64);
-    let envp = fb.binary(BinaryOp::Iadd, interp, eo);
-    let e = super::emit::glob_entry_ir(fb, chunk, envp, interp, c, miss)?;
-    Some(super::emit::layout::entry_word(fb, e, 0, miss))
-}
-
-/// `ext::STORE_NAME` moving `R(reg)` into a binding: the chunk's caches inline, else the op.
-#[cfg(feature = "jit")]
-fn store_jit(reg: u8) -> ExtJit {
-    let store = lumen_vm::bytecode::jit::ExtStore {
-        slot: binding_store,
-        flags: super::emit::layout::binding_flags(),
-        leaf: Some(super::ext::store_leaf),
-    };
-    ExtJit::Store { reg, store }
-}
-
-/// `ExtStore::slot` of a store to an initialized captured binding or through a free name
-/// resolving to a scope binding (see [`binding_read`]).
-#[cfg(feature = "jit")]
-fn binding_store(
-    fb: &mut lumen_codegen::FunctionBuilder<'_>,
-    lang: lumen_codegen::Value,
-    proto: *const u8,
-    pc: usize,
-    miss: lumen_codegen::Block,
-) -> Option<lumen_codegen::Value> {
-    // SAFETY: the shared JIT passes a prototype of this language.
-    let p = unsafe { &*(proto as *const lumen_vm::bytecode::Proto<JsLang>) };
-    let chunk = p.data.chunk();
-    match chunk.ops[*p.code.get(pc + 1)? as usize] {
-        crate::bytecode::Op::StoreCap(n) => {
-            let envp = env_addr(fb, lang);
-            super::emit::cap_value_ir(fb, chunk, envp, n, miss)
-        }
-        crate::bytecode::Op::StoreNameCached(_, c) => {
-            let envp = env_addr(fb, lang);
-            super::emit::name_store_ir(fb, chunk, envp, c, miss)
-        }
-        _ => None,
-    }
-}
-
-/// The address of the innermost frame's environment (`State::cur_env`) off the `*mut JsLang`.
-#[cfg(feature = "jit")]
-fn env_addr(fb: &mut lumen_codegen::FunctionBuilder<'_>, lang: lumen_codegen::Value) -> lumen_codegen::Value {
-    use std::mem::offset_of;
-    let eo = offset_of!(JsLang, 0) + offset_of!(Interp, vm_shared) + offset_of!(super::State, cur_env);
-    let eo = fb.iconst(lumen_vm::exec::native::PTR, eo as i64);
-    fb.binary(lumen_codegen::BinaryOp::Iadd, lang, eo)
-}
-/// `ExtRead::slot` of a read of a captured binding or of a free name resolving to a scope
-/// binding: the binding's value through the chunk's caches under the innermost frame's
-/// environment (`State::cur_env`).
-#[cfg(feature = "jit")]
-fn binding_read(
-    fb: &mut lumen_codegen::FunctionBuilder<'_>,
-    lang: lumen_codegen::Value,
-    proto: *const u8,
-    pc: usize,
-    miss: lumen_codegen::Block,
-) -> Option<lumen_codegen::Value> {
-    // SAFETY: the shared JIT passes a prototype of this language.
-    let p = unsafe { &*(proto as *const lumen_vm::bytecode::Proto<JsLang>) };
-    let chunk = p.data.chunk();
-    let op = chunk.ops[*p.code.get(pc + 1)? as usize];
-
-    let envp = env_addr(fb, lang);
-    match op {
-        crate::bytecode::Op::LoadCap(n) => super::emit::cap_value_ir(fb, chunk, envp, n, miss),
-        crate::bytecode::Op::LoadName(_, c) | crate::bytecode::Op::LoadNameForCall(_, c) => {
-            super::emit::name_value_ir(fb, chunk, envp, c, miss)
-        }
-        _ => None,
-    }
-}
 /// `FieldNum::key`: the key constant names `length`.
 #[cfg(feature = "jit")]
 fn length_key(proto: *const u8, k: usize) -> bool {

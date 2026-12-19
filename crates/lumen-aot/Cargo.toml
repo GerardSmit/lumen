@@ -13,7 +13,6 @@ rust-version.workspace = true
 # With defaults off, the data-only build::Spec is usable by other language drivers.
 default = ["bundle", "macros", "jit"]
 bundle = ["dep:lumen-js", "dep:lumen-common"]
-aot-script = ["bundle", "lumen-js/aot-script"]
 
 macros = ["bundle", "dep:lumen-aot-macros"]
 # A language-independent driver can enable jit without selecting the JS bundle compiler.

@@ -11,13 +11,13 @@ on:
       - "crates/lumen-os/**"
       - "crates/lumen-cli/**"
       - "crates/lumen-codegen/**"
+      - "crates/lumen-llvm/**"
       - "crates/lumen-common/**"
       - "crates/lumen-luau/**"
       - "crates/lumen-gdscript/**"
       - "crates/lumen-js/**"
       - "crates/lumen-py/**"
       - "crates/lumen-pascal/**"
-      - "crates/lumen-cil/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/test262-runner/**"
@@ -67,9 +67,9 @@ jobs:
           echo "languages=$(python3 -B examples/console-gc/originals.py --languages)" >> "$GITHUB_OUTPUT"
       - name: Build shared host tools
         run: |
-          cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,cil,typed,llvm-script,llvm-builtins,llvm-number-map,llvm-linq,llvm-control,llvm-delegation,llvm-output,llvm-fnptr,llvm-stream
+          cargo build --locked -p lumen-cli --no-default-features --features js,py,luau,gdscript,pascal,typed,llvm
           cargo build --locked -p test262-runner --features console
-          cargo build --locked -p lumen-codegen --example console_contract
+          cargo build --locked -p lumen-llvm --example console_contract
           cargo build --locked -p lumen-vm --no-default-features --features portable-package-builder,portable-generator --example pack_kernel
       - uses: actions/upload-artifact@v4
         with:
@@ -89,23 +89,11 @@ jobs:
       fail-fast: false
       matrix:
         profile:
-          - llvm-script
-          - js,llvm-builtins
-          - llvm-script,llvm-builtins
-          - py,llvm-builtins
-          - py,llvm-stream
-          - luau,llvm-builtins
-          - gdscript,llvm-builtins
-          - pascal,llvm-builtins
-          - pascal,llvm-integers
-          - pascal,llvm-stream
-          - gdscript,llvm-output
-          - cil,llvm-output
-          - cil,llvm-fnptr
-          - js,llvm-number-map
-          - cil,llvm-number-map
-          - cil,llvm-list
-          - cil,llvm-linq
+          - js,llvm
+          - py,llvm
+          - luau,llvm
+          - gdscript,llvm
+          - pascal,llvm
     steps:
       - uses: actions/checkout@v4
         with:
@@ -192,12 +180,6 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: .github/workflows/consoles.yml
-      - uses: actions/setup-dotnet@v4
-        if: matrix.language == 'cil'
-        with:
-          dotnet-version: |
-            8.0.x
-            11.0.x
       - name: Set up host compiler
         id: compiler
         run: |
@@ -234,8 +216,7 @@ jobs:
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: |
           python -B examples/console-gc/numeric_reference.py --lumen target/bin/lumen-cli \
-            --out "target/languages/reference/$PROBE_LANGUAGE" --language "$PROBE_LANGUAGE" --build "$GITHUB_SHA" \
-            --assembly target/languages/features/cil/sources/dotnet/bin/Probes/release/Probes.dll
+            --out "target/languages/reference/$PROBE_LANGUAGE" --language "$PROBE_LANGUAGE" --build "$GITHUB_SHA"
       - uses: actions/checkout@v4
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' && matrix.test262 }}
         with:
@@ -258,7 +239,6 @@ jobs:
           name: language-${{ matrix.language }}
           path: |
             target/languages/
-            !target/languages/features/cil/sources/dotnet/obj/
           if-no-files-found: error
           retention-days: 1
 
@@ -296,11 +276,6 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: .github/workflows/consoles.yml
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            8.0.x
-            11.0.x
       - uses: actions/cache@v4
         with:
           path: ~/.cache/lumen-console
@@ -415,17 +390,6 @@ jobs:
           python -B examples/console-gc/packet.py --reload --out target/packet --only "$PLATFORM" \
             --lumen target/bin/lumen-cli --producer target/bin/examples/pack_kernel \
             --archive-dir target/consoles
-      - name: Verify CIL managed arrays, cleanup and each allocation refusal
-        id: managed
-        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && (matrix.platform == 'ds' || matrix.platform == 'gc') }}
-        run: |
-          source "$RUNNER_TEMP/sdk/env.sh"
-          python -B examples/console-gc/managed.py --lumen target/bin/lumen-cli \
-            --assembly target/features/sources/dotnet/bin/Probes/release/Probes.dll \
-            --archive-dir target/consoles --out target/managed/exports --only "$PLATFORM"
-          python -B examples/console-gc/ci.py --target-dir target/managed --only "$PLATFORM" \
-            --archive-dir target/consoles --cases target/managed/exports/none \
-            --cases target/managed/exports/size --timeout 150
       - name: Check the hosted comparisons and refusals for every language
         id: numeric
         if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
@@ -449,7 +413,6 @@ jobs:
           measure=()
           if [[ "$DEVICE_METRICS" == true ]]; then measure+=(--device); fi
           python -B examples/console-gc/interop.py --lumen target/bin/lumen-cli "${measure[@]}" \
-            --assembly target/features/sources/dotnet/bin/Probes/release/Probes.dll \
             --out target/interop/exports --only "$PLATFORM"
           python -B examples/console-gc/ci.py --target-dir target/interop --only "$PLATFORM" \
             --archive-dir target/consoles --cases target/interop/exports --timeout 150
@@ -511,7 +474,7 @@ jobs:
         if: always()
         run: |
           mkdir -p target
-          echo "${{ steps.sdk.outcome }} ${{ steps.suite.outcome }} ${{ steps.game.outcome }} ${{ steps.negative.outcome }} ${{ steps.features.outcome }} ${{ steps.baseline.outcome }} ${{ steps.contract.outcome }} ${{ steps.numeric.outcome }} ${{ steps.source.outcome }} ${{ steps.interop.outcome }} ${{ steps.managed.outcome }} ${{ steps.storage.outcome }} ${{ steps.calls.outcome }} ${{ steps.suspension.outcome }} ${{ steps.originals.outcome }} ${{ steps.packet.outcome }} ${{ steps.programs.outcome }}" > target/stages.txt
+          echo "${{ steps.sdk.outcome }} ${{ steps.suite.outcome }} ${{ steps.game.outcome }} ${{ steps.negative.outcome }} ${{ steps.features.outcome }} ${{ steps.baseline.outcome }} ${{ steps.contract.outcome }} ${{ steps.numeric.outcome }} ${{ steps.source.outcome }} ${{ steps.interop.outcome }} ${{ steps.storage.outcome }} ${{ steps.calls.outcome }} ${{ steps.suspension.outcome }} ${{ steps.originals.outcome }} ${{ steps.packet.outcome }} ${{ steps.programs.outcome }}" > target/stages.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -546,12 +509,6 @@ jobs:
             target/programs/tests/**/lumen.map
             target/programs/tests/**/lumen.elf
             target/programs/tests/**/manifest.json
-            target/managed/exports/
-            target/managed/reports/
-            target/managed/tests/index.json
-            target/managed/tests/**/lumen.map
-            target/managed/tests/**/lumen.elf
-            target/managed/tests/**/manifest.json
             target/interop/exports/
             target/interop/reports/
             target/interop/tests/**/lumen.map
@@ -658,11 +615,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            8.0.x
-            11.0.x
       - name: Install host dependencies
         run: |
           chmod +x target/bin/lumen-cli

@@ -101,10 +101,7 @@ impl Text {
 
     pub(super) fn units(&self) -> usize {
         if self.mode == BYTES || self.ascii() { return self.buffer.len(); }
-        match self.mode {
-            UTF16 => index::unit_len::<index::Utf16>(self.text()),
-            _ => index::unit_len::<index::CodePoints>(self.text()),
-        }
+        units_in(self.mode, self.buffer.as_bytes())
     }
 
     fn text(&self) -> &str {
@@ -281,6 +278,17 @@ pub unsafe extern "C" fn lumen_v1_string_equal(
     let (a, b) = match ctx.pair(a, b) { Ok(pair) => pair, Err(status) => return status };
     out.write_unaligned(u32::from(a.buffer == b.buffer));
     OK
+}
+
+/// How many units of unit mode `mode` the valid text bytes `bytes` hold.
+pub(crate) fn units_in(mode: u32, bytes: &[u8]) -> usize {
+    if mode == BYTES || bytes.is_ascii() { return bytes.len(); }
+    // SAFETY: the bytes of a text of any other mode are UTF-8.
+    let s = unsafe { core::str::from_utf8_unchecked(bytes) };
+    match mode {
+        UTF16 => index::unit_len::<index::Utf16>(s),
+        _ => index::unit_len::<index::CodePoints>(s),
+    }
 }
 
 #[cfg(test)]

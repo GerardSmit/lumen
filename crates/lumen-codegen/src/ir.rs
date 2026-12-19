@@ -1357,7 +1357,7 @@ impl Function {
     }
 
     /// The types an instruction produces: up to two directly, or a signature's results.
-    pub(crate) fn result_types(&self, data: &InstData) -> ([Option<Type>; 2], Option<usize>) {
+    pub fn result_types(&self, data: &InstData) -> ([Option<Type>; 2], Option<usize>) {
         let ty = |v: Value| self.value_type(v);
         let one = |t: Type| ([Some(t), None], None);
         match data {

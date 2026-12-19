@@ -1,18 +1,15 @@
 //! Functions, their scopes and their variables.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, MISSING, TYPE};
-use lumen_vm::ir::{Builder, Capture, Compare, Const, FuncId, Function as Code, Label, Op, Reg, Results};
+use lumen_vm::aot_abi::dynamic::{Intrinsic as I, TYPE};
+use lumen_vm::ir::{Args, Builder, Capture, Compare, Const, FuncId, Function as Code, Label, Local, Op, Reg, Results};
 
-use super::scope::{self, id, Facts, Id, Opens, ARGUMENTS, DEFAULT, NEW_TARGET, THIS, WITH};
-use super::Program;
+use super::scope::{self, id, Facts, Id, Opens, ARGUMENTS, DEFAULT, NEW_TARGET, RECEIVER, THIS, WITH};
+use super::{rules, Program};
 use crate::ast::*;
 use crate::interpreter::{collect_hoist_ops, unwrap_export};
-
-/// The running function itself.
-const CALLEE: &str = "%callee";
 
 pub(super) type Res<T = ()> = Result<T, String>;
 
@@ -42,54 +39,42 @@ pub(super) enum Kind {
 
 #[derive(Clone, Debug)]
 pub(super) struct Variable {
-    key: u32,
+    pub key: u32,
     pub place: Place,
     pub kind: Kind,
     /// It can be read before its declaration ran.
     pub checked: bool,
+    pub name: Rc<str>,
 }
 
 impl Variable {
     /// Something that is not a variable of a scope.
-    pub fn fixed(place: Place) -> Self { Self { key: 0, place, kind: Kind::Constant, checked: false } }
+    pub fn fixed(place: Place) -> Self { Self { key: 0, place, kind: Kind::Constant, checked: false, name: "".into() } }
 }
 
 pub(super) struct Scope {
     pub id: Id,
     pub names: HashMap<String, Variable>,
-    /// The private names of a class: the key, and whether it is a method that cannot be assigned.
+    /// The private names of a class: the variable that holds the key of each, and whether it is a method that cannot be assigned.
     pub private: HashMap<String, (String, bool)>,
 }
 
-/// What a jump out of a statement passes.
-pub(super) enum Exit {
-    /// A loop or `switch`, or a labeled statement when it is not `plain`. `kept` of the exits above it stay
-    /// when the loop continues.
-    Target { labels: Vec<String>, end: Label, next: Option<Label>, plain: bool, kept: usize },
-    /// An active handler.
-    Handler,
-    Iterator(Source),
-    Finally { at: Label, kind: Reg, value: Reg, uses: Vec<Use> },
+/// A loop, `switch` or labeled statement that jumps can name.
+pub(super) struct Target {
+    pub names: Vec<String>,
+    pub end: Label,
+    /// Where `continue` goes. Only loops have one.
+    pub next: Option<Label>,
+    /// An unlabeled `break` reaches it.
+    pub plain: bool,
 }
 
-/// What a loop takes values from. With `waits`, that register tells whether it is an iterator whose
-/// results are awaited.
-#[derive(Clone, Copy)]
-pub(super) struct Source { pub iterator: Reg, pub waits: Option<Reg> }
-
-/// How control goes on after a `finally` block.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Use { Return, Jump { to: Label, depth: usize } }
-
-/// What kind of class member a function is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Role { Plain, Constructor { derived: bool } }
-
+/// What a function needs from the one that encloses it while it is written.
 pub(super) struct Frame {
     pub b: Builder,
     pub scopes: Vec<Scope>,
     captures: Vec<(u32, Capture)>,
-    pub exits: Vec<Exit>,
+    pub targets: Vec<Target>,
     /// Where an optional chain goes when a value is missing.
     pub chains: Vec<Label>,
     pub strict: bool,
@@ -102,8 +87,19 @@ pub(super) struct Frame {
     pub completion: Option<Reg>,
     /// Functions in blocks that also set a variable of this function.
     pub promoted: Vec<*const Function>,
+    /// The list of the resources a `using` block disposes when it ends.
+    pub resources: Option<Reg>,
     pub root: bool,
+    /// The label and the register where every return of a derived constructor meets.
+    pub ending: Option<(Label, Reg)>,
+    /// The `arguments` list of a sloppy function and the parameters it mirrors: the key of each
+    /// variable, its position and its cell.
+    pub mapped: Option<(Reg, Vec<(u32, usize, Reg)>)>,
 }
+
+/// What kind of class member a function is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role { Plain, Constructor { derived: bool } }
 
 /// How a function is created.
 #[derive(Clone, Copy)]
@@ -128,11 +124,29 @@ pub(super) struct Compiler<'a> {
     keys: u32,
     /// Numbers things that need a name of their own.
     pub serial: usize,
+    /// Some function can be suspended.
+    pub suspends: bool,
+    /// What is compiled comes from text in the program, so its positions are not those of the file.
+    pub quoted: bool,
+    /// The function of the source that each function of the module comes from.
+    pub sources: BTreeMap<FuncId, Rc<Function>>,
+    /// The register that receives the `arguments` list of a function that uses it, by function.
+    pub arguments: BTreeMap<FuncId, Reg>,
+    /// A module function returns the value of its last expression statement.
+    pub completes: bool,
+    /// The constructors of derived classes.
+    pub derived: BTreeSet<FuncId>,
+    /// A debugger is attached: the names of local variables stay alive for it to show.
+    pub debug: bool,
 }
 
 impl<'a> Compiler<'a> {
     pub fn new(program: &'a Program, facts: &'a Facts) -> Self {
-        Self { program, facts, module: 0, functions: BTreeMap::new(), frames: vec![], keys: 0, serial: 0 }
+        Self {
+            program, facts, module: 0, functions: BTreeMap::new(), frames: vec![], keys: 0, serial: 0, suspends: false, quoted: false,
+            sources: BTreeMap::new(), arguments: BTreeMap::new(), completes: false, derived: BTreeSet::new(),
+            debug: false,
+        }
     }
 
     pub fn f(&mut self) -> &mut Frame { self.frames.last_mut().expect("a function is being compiled") }
@@ -153,16 +167,23 @@ impl<'a> Compiler<'a> {
 
     // Functions.
 
-    fn frame(&mut self, name: &str, params: usize, strict: bool) -> Frame {
+    pub fn frame(&mut self, name: &str, params: usize, strict: bool) -> Frame {
         Frame {
-            b: Builder::new(name, params), scopes: vec![], captures: vec![], exits: vec![], chains: vec![], strict,
-            generator: false, asynchronous: false, role: Role::Plain, home: None, completion: None, promoted: vec![], root: false,
+            b: Builder::new(name, params), scopes: vec![], captures: vec![], targets: vec![], chains: vec![], strict,
+            generator: false, asynchronous: false, role: Role::Plain, home: None, completion: None, promoted: vec![],
+            resources: None, root: false, ending: None, mapped: None,
         }
     }
 
     /// End the innermost function and create its closure in `dst`.
     fn close_function(&mut self, at: FuncId, dst: Reg) -> Res {
-        let frame = self.frames.pop().ok_or("no function to end")?;
+        let mut frame = self.frames.pop().ok_or("no function to end")?;
+        if self.debug {
+            let end = frame.b.here();
+            for l in &mut frame.b.function().locals {
+                if l.to == l.from { l.to = end; }
+            }
+        }
         let mut code = frame.b.finish()?;
         code.captures = frame.captures.len();
         self.functions.insert(at, code);
@@ -173,10 +194,15 @@ impl<'a> Compiler<'a> {
 
     /// A function the compiler writes: a method of `params` parameters, after its receiver.
     pub fn synthetic(&mut self, name: &str, params: usize, dst: Reg, body: impl FnOnce(&mut Self) -> Res) -> Res {
+        self.synthetic_with(name, params, false, dst, body)
+    }
+
+    pub fn synthetic_with(&mut self, name: &str, params: usize, variadic: bool, dst: Reg, body: impl FnOnce(&mut Self) -> Res) -> Res {
         let at = self.serial();
         let home = self.frames.last().and_then(|f| f.home);
         let mut frame = self.frame(name, params + 1, true);
         frame.b.function().traits.method = true;
+        frame.b.function().traits.variadic = variadic;
         frame.home = home;
         self.frames.push(frame);
         body(self)?;
@@ -191,11 +217,19 @@ impl<'a> Compiler<'a> {
         frame.asynchronous = waits;
         let traits = &mut frame.b.function().traits;
         (traits.asynchronous, traits.promise) = (waits, waits);
+        if waits { self.suspends = true; }
         self.frames.push(frame);
         self.open(id(Opens::Module, body));
         let this = if self.program.modules[self.module].script { Place::Globals } else { Place::Const(Const::Nil) };
         self.bind(THIS, this, Kind::Constant, false);
+        let completion = self.completes.then(|| {
+            let value = self.reg();
+            self.emit(Op::Const { dst: value, value: Const::Nil });
+            value
+        });
+        self.f().completion = completion;
         self.body(body, strict, &[])?;
+        if let Some(value) = completion.filter(|_| self.b().reaches_end()) { self.b().ret(vec![value]); }
         self.scopes().pop();
         let frame = self.frames.pop().ok_or("no module to end")?;
         self.functions.insert(at, frame.b.finish()?);
@@ -208,19 +242,26 @@ impl<'a> Compiler<'a> {
         let name_scope = id(Opens::Name, &**f);
         let mark = self.b().mark();
         let mut itself = None;
-        // Only its own identity tells a function whether `new` called it.
-        let constructible = !f.is_arrow && !f.is_method && member.role == Role::Plain && f.scan_flags() & SCAN_NEW_TARGET != 0;
         let used = own.filter(|n| self.facts.shared(name_scope, n));
         self.open(name_scope);
-        if constructible || used.is_some() {
+        if let Some(name) = used {
             let cell = self.reg();
             self.emit(Op::Const { dst: cell, value: Const::Nil });
             self.emit(Op::NewCell { dst: cell, src: cell });
-            self.bind(CALLEE, Place::Cell(cell), Kind::Constant, false);
-            if let Some(name) = used { self.bind(name, Place::Cell(cell), Kind::Own, false); }
+            self.bind(name, Place::Cell(cell), Kind::Own, false);
             itself = Some(cell);
         }
         let at = self.serial();
+        let text = match member.class {
+            Some(class) if matches!(member.role, Role::Constructor { .. }) && class.source.is_some() => {
+                let mut whole = (**f).clone();
+                whole.source = class.source.clone();
+                Rc::new(whole)
+            }
+            _ => f.clone(),
+        };
+        self.sources.insert(at, text);
+        if member.role == (Role::Constructor { derived: true }) { self.derived.insert(at); }
         let uses_arguments = !f.is_arrow && f.scan_flags() & SCAN_ARGUMENTS != 0 && !scope::parameter_names(f).iter().any(|n| n == ARGUMENTS);
         let receiver = usize::from(!f.is_arrow);
         let rest = f.params.last().is_some_and(|p| p.rest);
@@ -236,6 +277,8 @@ impl<'a> Compiler<'a> {
         code.traits.generator = f.is_generator;
         code.traits.asynchronous = f.is_async;
         code.traits.promise = f.is_async && !f.is_generator;
+        if f.is_strict != self.program.modules[self.module].strict { code.rules = Some(rules(f.is_strict)); }
+        if f.is_generator || f.is_async { self.suspends = true; }
         (frame.generator, frame.asynchronous, frame.role) = (f.is_generator, f.is_async, member.role);
         frame.home = member.home.or_else(|| self.frames.last().and_then(|f| f.home));
         self.frames.push(frame);
@@ -246,14 +289,37 @@ impl<'a> Compiler<'a> {
         }
         self.receiver(f, member)?;
         let scope = id(Opens::Function, &**f);
+        let mut mapped = None;
         if uses_arguments {
             let list = self.reg();
             self.emit(Op::RestList { dst: list, tuple: false });
+            self.arguments.insert(at, list);
             self.declare_value(scope, ARGUMENTS, list)?;
+            let simple = f.params.iter().all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
+            if simple && !f.is_strict { mapped = Some(list); }
         }
-        self.parameters(f, scope, first, rest)?;
+        self.parameters(f, scope, first, rest, mapped)?;
+        // The defaults and patterns of a generator's parameters run at its call.
+        let computed = |p: &crate::ast::Param| !matches!(p.pattern, Pattern::Ident(_)) || p.default.as_deref().is_some_and(|d| literal(d).is_none());
+        if f.is_generator && !f.is_async && f.params.iter().any(computed) {
+            self.b().function().traits.primed = true;
+            self.emit(Op::Yield { values: Args::none(), results: Results::NONE });
+        }
+        let derived = matches!(member.role, Role::Constructor { derived: true });
+        if derived {
+            let (end, result) = (self.b().label(), self.reg());
+            self.b().open_targets(&[end]);
+            self.f().ending = Some((end, result));
+        }
         self.body(&f.body(), f.is_strict, &scope::parameter_names(f))?;
-        if matches!(member.role, Role::Constructor { derived: true }) && self.b().falls() { self.return_(None)?; }
+        if let Some((end, result)) = self.f().ending.take() {
+            if self.b().reaches_end() { self.constant(result, Const::Nil); }
+            self.b().close_targets();
+            self.b().bind(end);
+            self.complete_derived(result)?;
+        } else if self.b().reaches_end() {
+            self.return_(None)?;
+        }
         self.close_function(at, dst)?;
         if let Some(cell) = itself { self.emit(Op::SetCell { cell, src: dst }); }
         self.scopes().pop();
@@ -280,7 +346,8 @@ impl<'a> Compiler<'a> {
         self.open(scope);
         if f.is_arrow { return Ok(()); }
         let uses = f.scan_flags();
-        if member.role == (Role::Constructor { derived: true }) {
+        let derived = member.role == (Role::Constructor { derived: true });
+        if derived {
             // The receiver is not there until the parent returned it.
             let unset = self.reg();
             self.emit(Op::Const { dst: unset, value: Const::Hole });
@@ -292,44 +359,50 @@ impl<'a> Compiler<'a> {
             };
             let checked = self.facts.early(scope, THIS);
             self.bind(THIS, place, Kind::Variable, checked);
+            self.declare_value(scope, RECEIVER, 0)?;
         } else if uses & SCAN_THIS != 0 {
             if !f.is_strict && !f.is_method { self.emit(Op::library(0, I::NilToGlobals, [0])); }
             self.declare_value(scope, THIS, 0)?;
         }
-        if uses & SCAN_NEW_TARGET != 0 {
+        if derived || uses & SCAN_NEW_TARGET != 0 {
             let target = self.reg();
-            self.new_target(f, member, target)?;
+            self.emit(Op::NewTarget { dst: target });
             self.declare_value(scope, NEW_TARGET, target)?;
         }
         Ok(())
     }
 
-    /// What `new` was applied to: an instance knows its class.
-    fn new_target(&mut self, f: &Rc<Function>, member: Member, dst: Reg) -> Res {
-        if member.role != Role::Plain { self.b().get_field(dst, 0, "constructor"); return Ok(()); }
-        self.emit(Op::Const { dst, value: Const::Nil });
-        if f.is_method { return Ok(()); }
-        self.temporary(|c| {
-            let (callee, end) = (c.reg(), c.b().label());
-            let var = c.internal(CALLEE)?;
-            c.load(&var, callee)?;
-            c.emit(Op::BranchNil { test: 0, when: true, empty: true, to: end });
-            c.emit(Op::InstanceOf { dst: callee, src: 0, class: callee });
-            c.b().branch(callee, false, end);
-            c.b().get_field(dst, 0, "constructor");
-            c.b().bind(end);
-            Ok(())
-        })
-    }
-
-    fn parameters(&mut self, f: &Rc<Function>, scope: Id, first: Reg, rest: bool) -> Res {
+    fn parameters(&mut self, f: &Rc<Function>, scope: Id, first: Reg, rest: bool, mapped: Option<Reg>) -> Res {
         let plain = f.params.len() - usize::from(rest);
+        for (i, p) in f.params[..plain].iter().enumerate() {
+            if let Some(value) = p.default.as_deref().and_then(literal) {
+                let n = self.b().function().params;
+                let defaults = &mut self.b().function().defaults;
+                if defaults.len() < n { defaults.resize(n, None); }
+                if let Some(slot) = defaults.get_mut(first + i) { *slot = Some(value); }
+            }
+        }
         // Every name exists before the first default value runs.
+        let mut cells = Vec::new();
         for (i, p) in f.params[..plain].iter().enumerate() {
             match &p.pattern {
+                Pattern::Ident(n) if p.default.is_none() && mapped.is_some() => {
+                    let cell = self.reg();
+                    self.emit(Op::NewCell { dst: cell, src: first + i });
+                    self.bind(n, Place::Cell(cell), Kind::Variable, false);
+                    cells.push((n, self.keys, i, cell));
+                }
                 Pattern::Ident(n) if p.default.is_none() => self.declare_value(scope, n, first + i)?,
                 pattern => for n in scope::names_in(pattern) { self.declare_nil(scope, &n)?; },
             }
+        }
+        if let Some(list) = mapped {
+            // Of a repeated name only the last parameter is mapped.
+            let params = cells.iter().enumerate()
+                .filter(|(k, (n, ..))| !cells[k + 1..].iter().any(|(m, ..)| m == n))
+                .map(|(_, &(_, key, i, cell))| (key, i, cell))
+                .collect();
+            self.f().mapped = Some((list, params));
         }
         for (i, p) in f.params[..plain].iter().enumerate() {
             if matches!((&p.pattern, &p.default), (Pattern::Ident(_), None)) { continue; }
@@ -414,8 +487,16 @@ impl<'a> Compiler<'a> {
 
     pub fn bind(&mut self, name: &str, place: Place, kind: Kind, checked: bool) {
         self.keys += 1;
-        let var = Variable { key: self.keys, place, kind, checked };
+        let shown = match &place {
+            Place::Reg(reg) | Place::Cell(reg) if self.debug && !name.starts_with('%') && !matches!(name, THIS | NEW_TARGET) => Some(*reg),
+            _ => None,
+        };
+        let var = Variable { key: self.keys, place, kind, checked, name: name.into() };
         if let Some(s) = self.scopes().last_mut() { s.names.insert(name.into(), var); }
+        if let Some(reg) = shown {
+            let from = self.b().here();
+            self.b().function().locals.push(Local { name: name.into(), reg, from, to: from });
+        }
     }
 
     /// Whether variables of the scope `at` that closures use are globals.
@@ -440,6 +521,11 @@ impl<'a> Compiler<'a> {
 
     /// A variable that is undefined until it is set.
     pub fn declare_nil(&mut self, at: Id, name: &str) -> Res {
+        if self.publishes(at) && self.facts.shared(at, name) && self.program.modules[self.module].declared {
+            let key = self.program.key(self.module, name);
+            self.bind(name, Place::Global(key), Kind::Variable, false);
+            return Ok(());
+        }
         let value = self.reg();
         self.emit(Op::Const { dst: value, value: Const::Nil });
         self.declare_value(at, name, value)
@@ -548,7 +634,7 @@ impl<'a> Compiler<'a> {
         let withs = withs.into_iter().map(|(d, v)| self.reach(d, v)).collect::<Res<Vec<_>>>()?;
         let var = match found {
             Some((d, v)) => Some(self.reach(d, v)?),
-            None => self.program.imported(self.module, name).map(|place| Variable { key: 0, place, kind: Kind::Constant, checked: false }),
+            None => self.program.imported(self.module, name).map(|place| Variable { key: 0, place, kind: Kind::Constant, checked: false, name: name.into() }),
         };
         Ok((withs, var))
     }
@@ -558,7 +644,7 @@ impl<'a> Compiler<'a> {
         self.resolve(name)?.1.ok_or_else(|| format!("`{}` outside of where it has a meaning", name.trim_start_matches('%')))
     }
 
-    /// The key of a private name, and whether it is a method.
+    /// The variable that holds the key of a private name, and whether it is a method.
     pub fn private(&self, name: &str) -> Res<(String, bool)> {
         self.frames.iter().rev().flat_map(|f| f.scopes.iter().rev()).find_map(|s| s.private.get(name).cloned())
             .ok_or_else(|| format!("{name} is not declared in an enclosing class"))
@@ -568,8 +654,12 @@ impl<'a> Compiler<'a> {
         match &var.place {
             Place::Reg(r) => {
                 let r = *r;
-                if var.checked { self.check_set(r); }
+                if var.checked { self.check_set(r, &var.name); }
                 self.b().copy(dst, r);
+            }
+            Place::Cell(_) | Place::Captured(_) if var.checked => {
+                self.load_unset(var, dst)?;
+                self.check_set(dst, &var.name);
             }
             Place::Cell(cell) => self.emit(Op::GetCell { dst, cell: *cell, unset: false }),
             Place::Captured(index) => self.emit(Op::GetCapturedCell { dst, index: *index }),
@@ -584,27 +674,71 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// Fail when the variable in `r` was not set yet.
-    pub fn check_set(&mut self, r: Reg) {
-        let b = self.b();
-        let mark = b.mark();
-        let (hole, test, end) = (b.reg(), b.reg(), b.label());
-        b.constant(hole, Const::Hole);
-        b.compare(test, Compare::Same, r, hole);
-        b.branch(test, false, end);
-        b.fail(MISSING);
-        b.bind(end);
-        b.release(mark);
+    /// The value of `var`, which is a hole while it is not set.
+    pub fn load_unset(&mut self, var: &Variable, dst: Reg) -> Res {
+        match var.place {
+            Place::Cell(cell) => self.emit(Op::GetCell { dst, cell, unset: true }),
+            Place::Captured(index) => {
+                self.emit(Op::GetCapture { dst, index });
+                self.emit(Op::GetCell { dst, cell: dst, unset: true });
+            }
+            _ => self.load(&Variable { checked: false, ..var.clone() }, dst)?,
+        }
+        Ok(())
     }
+
+    /// Fail when the variable `name` in `r` was not set yet.
+    pub fn check_set(&mut self, r: Reg, name: &str) { self.b().check_set(r, name); }
 
     /// Set the variable, whatever its kind.
     pub fn store(&mut self, var: &Variable, src: Reg) -> Res {
         match &var.place {
             Place::Reg(r) => { let r = *r; self.b().copy(r, src); }
-            Place::Cell(cell) => self.emit(Op::SetCell { cell: *cell, src }),
+            Place::Cell(cell) => {
+                self.emit(Op::SetCell { cell: *cell, src });
+                self.mirror_parameter(var.key, src)?;
+            }
             Place::Captured(index) => self.emit(Op::SetCapturedCell { index: *index, src }),
             Place::Global(name) => self.emit(Op::SetGlobal { name: name.as_str().into(), src }),
             Place::Const(_) | Place::Namespace(_) | Place::Globals => self.emit(Op::Fail { code: TYPE }),
+        }
+        Ok(())
+    }
+
+    /// A parameter of a sloppy function shares its value with the element of `arguments` at its
+    /// position while the call passed that many arguments.
+    fn mirror_parameter(&mut self, key: u32, src: Reg) -> Res {
+        let Some((list, params)) = &self.f().mapped else { return Ok(()) };
+        let list = *list;
+        let Some(&(_, at, _)) = params.iter().find(|(k, ..)| *k == key) else { return Ok(()) };
+        self.temporary(|c| {
+            let (index, inside, length, skip) = (c.reg(), c.reg(), c.reg(), c.b().label());
+            c.emit(Op::Length { dst: length, src: list });
+            c.emit(Op::Const { dst: index, value: Const::Num(at as f64) });
+            c.emit(Op::Compare { dst: inside, op: Compare::Lt, lhs: index, rhs: length });
+            c.b().branch(inside, false, skip);
+            c.emit(Op::SetIndex { on: list, key: index, src });
+            c.b().bind(skip);
+            Ok(())
+        })
+    }
+
+    /// Before `arguments[key] = src`, set the parameter at that position, while the call passed it.
+    pub fn mirror_argument(&mut self, key: Reg, src: Reg) -> Res {
+        let Some((list, params)) = self.f().mapped.clone() else { return Ok(()) };
+        for (_, at, cell) in params {
+            self.temporary(|c| {
+                let (index, test, length, skip) = (c.reg(), c.reg(), c.reg(), c.b().label());
+                c.emit(Op::Const { dst: index, value: Const::Num(at as f64) });
+                c.emit(Op::Compare { dst: test, op: Compare::Strict, lhs: key, rhs: index });
+                c.b().branch(test, false, skip);
+                c.emit(Op::Length { dst: length, src: list });
+                c.emit(Op::Compare { dst: test, op: Compare::Lt, lhs: index, rhs: length });
+                c.b().branch(test, false, skip);
+                c.emit(Op::SetCell { cell, src });
+                c.b().bind(skip);
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -618,7 +752,7 @@ impl<'a> Compiler<'a> {
         match var.kind {
             Kind::Variable => self.store(var, src),
             Kind::Own if !self.f().strict => Ok(()),
-            _ => { self.emit(Op::Fail { code: TYPE }); Ok(()) }
+            _ => self.throw_new("TypeError", "Assignment to constant variable."),
         }
     }
 
@@ -639,11 +773,11 @@ impl<'a> Compiler<'a> {
                 c.emit(Op::Const { dst: key, value: export.as_str().into() });
                 c.synthetic(&export, 0, value, |c| {
                     let r = c.reg();
-                    c.load(&Variable { key: 0, place, kind: Kind::Constant, checked: false }, r)?;
+                    c.load(&Variable { key: 0, place, kind: Kind::Constant, checked: false, name: export.as_str().into() }, r)?;
                     c.b().ret(vec![r]);
                     Ok(())
                 })?;
-                c.emit(Op::Accessor { on: object, key, function: value, setter: false });
+                c.emit(Op::Accessor { on: object, key, function: value, setter: false, enumerable: true });
             }
             c.b().copy(dst, object);
             Ok(())
@@ -671,3 +805,4 @@ pub(super) fn literal(e: &Expr) -> Option<Const> {
         _ => return None,
     })
 }
+

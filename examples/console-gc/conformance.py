@@ -19,7 +19,6 @@ SUITES = {
     "javascript": {"test262"}, "typescript": {"test262", "typescript"},
     "lua": {"luau"}, "luau": {"luau"}, "python": {"python", "cpython"},
     "gdscript": {"gdscript"}, "pascal": {"pascal"},
-    "cil": {"cil", "runtime-jit", "runtime-vectors"},
 }
 ACTIVE = ("scalar", "storage", "calls", "suspension")
 TARGETS = frozenset(cases.TARGETS)
@@ -70,7 +69,7 @@ def check_plans():
     if set(SUITES) != set(LANGUAGES) or set().union(*SUITES.values()) != inventories.keys():
         raise ValueError("language suite inventory changed")
     for language, plan in PLANS.items():
-        sources = features.cil_probes() if language == "cil" else programs_by_language[language]
+        sources = programs_by_language[language]
         profiles(language, plan, set(sources), set(suspension.PROBES.get(language, {})))
         for suite, policy in plan["suites"].items():
             pending[language, suite] = classify(suite, inventories[suite], policy)

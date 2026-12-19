@@ -18,18 +18,16 @@ DATA = HERE / "conformance"
 SOURCES = {
     "test262": ("tc39/test262", "be13516fb6441b950ba8a3df97eb34062c186972"),
     "cpython": ("python/cpython", "8e6e75d9102e39bed2a2b279203a396741180f12"),
-    "runtime": ("dotnet/runtime", "062afa530d5376213bd017b25414d9bdaf324308"),
 }
 LUAU = "d87dca357ec377579c12e68651356f7d08fbedfb"
 LOCAL = {
     "python": ("py/tests/py", ".py"),
     "gdscript": ("gdscript/tests/conformance", ".gd"),
-    "cil": ("cil/tests/cs", ".cs"),
     "pascal": ("pascal/tests/scripts", ".pas"),
     "luau": ("luau/tests/conformance", ".luau"),
     "typescript": ("js/tests/ts_fixtures", (".ts", ".js", ".tsx")),
 }
-EXTERNAL = {"test262", "cpython", "runtime-jit", "runtime-vectors"}
+EXTERNAL = {"test262", "cpython"}
 
 
 def unique(items):
@@ -117,7 +115,7 @@ def tree(name, repo, root):
     return git(repo, "ls-tree", "-r", "--name-only", "-z", commit + ":" + root).decode().split("\0")[:-1]
 
 
-def external(name, repo, calls=None):
+def external(name, repo):
     if name == "test262":
         return identities(p for p in tree(name, repo, "test")
                           if p.endswith(".js") and not p.endswith("_FIXTURE.js"))
@@ -128,32 +126,19 @@ def external(name, repo, calls=None):
                           if p.startswith("test_") and
                           ("/" not in p and p.endswith(".py")
                            or p.count("/") == 1 and p.endswith("/__init__.py")))
-    if name == "runtime-jit":
-        return identities(p for p in tree("runtime", repo, "src/tests/JIT")
-                          if p.endswith((".csproj", ".ilproj")))
-    if name != "runtime-vectors" or not calls:
-        raise ValueError("vector discovery requires the unfiltered calls.tsv from numerics.py")
-    # Keep one identity per xUnit invocation and hash its generated arguments.
-    # A row index alone would silently follow a theory data reorder.
-    rows = []
-    for line in calls.read_text(encoding="utf-8-sig").splitlines():
-        fixture, method, row, expression = line.split("\t")
-        if not row.isdecimal() or not expression:
-            raise ValueError("invalid vector theory row")
-        rows.append(f"{fixture}/{method}/{row}@{digest(expression.encode())}")
-    return identities(rows)
+    raise ValueError(f"no discovery for {name}")
 
 
 def owner(suite):
-    return "runtime" if suite.startswith("runtime-") else suite
+    return suite
 
 
 def inventory_file(folder, suite):
-    suffix = ".txt.gz" if suite in {"test262", "runtime-jit", "runtime-vectors"} else ".txt"
+    suffix = ".txt.gz" if suite == "test262" else ".txt"
     return folder / (suite + suffix)
 
 
-def propose(out, repos, calls):
+def propose(out, repos):
     out.mkdir(parents=True, exist_ok=False)
     pins = {}
     for suite in sorted(set(LOCAL) | EXTERNAL):
@@ -164,7 +149,7 @@ def propose(out, repos, calls):
                 pin["commit"] = LUAU
         else:
             repo = owner(suite)
-            names = external(suite, repos[repo], calls)
+            names = external(suite, repos[repo])
             pin = {"commit": SOURCES[repo][1]}
         path = inventory_file(out, suite)
         raw = encode(names)
@@ -194,21 +179,18 @@ def load(folder=DATA):
     return pins, inventories
 
 
-def audit(repos, calls=None):
+def audit(repos):
     pins, inventories = load()
     for suite, pinned in inventories.items():
         if suite in LOCAL:
             names, content = local(suite)
             if pins[suite]["content"] != content:
                 raise ValueError(f"{suite}: local corpus or expected outputs changed, review the pin")
-        elif suite == "runtime-vectors" and not calls:
-            print("runtime-vectors: pinned rows only, discovery was not repeated")
-            continue
         elif owner(suite) not in repos:
             print(f"{suite}: checked-in inventory only")
             continue
         else:
-            names = external(suite, repos[owner(suite)], calls)
+            names = external(suite, repos[owner(suite)])
         actual = set(names)
         if pinned != actual:
             raise ValueError(f"{suite}: removed {sorted(pinned-actual)[:5]}, added {sorted(actual-pinned)[:5]}")
@@ -219,7 +201,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--propose", type=Path, help="write new inventories for review")
     parser.add_argument("--fetch", type=Path, help="cache missing upstream trees as bare Git repositories")
-    parser.add_argument("--calls", type=Path, help="unfiltered System.Numerics.Vectors discovery TSV")
     parser.add_argument("--revision", choices=SOURCES, help="print the revision used by CI")
     for name in SOURCES:
         parser.add_argument("--" + name, type=Path, help="existing local Git repository")
@@ -232,11 +213,11 @@ def main():
         for name in sorted(SOURCES.keys() - repos.keys()):
             repos[name] = fetch(name, args.fetch)
     if args.propose:
-        if repos.keys() != SOURCES.keys() or not args.calls:
-            parser.error("proposal needs all pinned sources and --calls")
-        propose(args.propose, repos, args.calls)
+        if repos.keys() != SOURCES.keys():
+            parser.error("proposal needs all pinned sources")
+        propose(args.propose, repos)
     else:
-        audit(repos, args.calls)
+        audit(repos)
 
 
 if __name__ == "__main__":

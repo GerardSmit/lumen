@@ -24,8 +24,9 @@ pub mod table;
 pub mod value;
 pub mod yieldable;
 
+pub mod ir;
 #[cfg(feature = "aot-dynamic")]
-pub use lang::compile_dynamic;
+pub use ir::compile_dynamic;
 pub use error::{LResult, LuauError};
 pub use runtime::{LuauCtx, Runtime};
 pub use value::Value;

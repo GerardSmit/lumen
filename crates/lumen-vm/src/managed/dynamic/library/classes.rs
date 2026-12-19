@@ -34,13 +34,13 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(ctx.t_holder(&subject, abi::CLASS))
         }
         I::ClassFlags | I::ObjectFlags => {
-            let Some(flags) = subject.with_table(|t| t.flags) else { return ctx.raise(abi::TYPE) };
+            let Some(flags) = subject.read_table(|t| t.flags) else { return ctx.raise(abi::TYPE) };
             if let Some(set) = opt(args, 1) {
-                let bits = (ctx.to_int(set)? as u8) & (CLOSED | REFUSES | BOXED | SEALED);
-                subject.with_table(|t| t.flags = (t.flags & !(CLOSED | REFUSES | BOXED | SEALED)) | bits);
+                let bits = (ctx.to_int(set)? as u8) & (CLOSED | REFUSES | BOXED | SEALED | OWN_MEMBER);
+                subject.with_table(|t| t.flags = (t.flags & !(CLOSED | REFUSES | BOXED | SEALED | OWN_MEMBER)) | bits);
                 ctx.t_changed();
             }
-            Ok(int_out(ctx, i64::from(flags & (CLOSED | REFUSES | BOXED | SEALED))))
+            Ok(int_out(ctx, i64::from(flags & (CLOSED | REFUSES | BOXED | SEALED | OWN_MEMBER))))
         }
         I::SetClassName => {
             subject.with_table(|t| t.name = arg(args, 1));

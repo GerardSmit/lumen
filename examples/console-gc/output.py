@@ -2,20 +2,16 @@
 from collections import defaultdict
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 
 import cases
 from feature_sources import LANGUAGES, PLANS
 from suite_inventory import DATA, digest, local_root, read
 
 HERE = Path(__file__).resolve().parent
-IMPORTS = {
-    lang: dict(binding=name, symbol="reference_line_" + ty, params=[ty], result="void", nounwind=True)
-    for lang, name, ty in [("cil", "WriteLine", "i32"), ("gdscript", "print", "i64")]
-}
+IMPORTS = {"gdscript": dict(binding="print", symbol="reference_line_i64", params=["i64"], result="void", nounwind=True)}
+NARROW = dict(binding="WriteLine", symbol="reference_line_i32", params=["i32"], result="void", nounwind=True)
 SINKS = {
     key: dict(binding=key, symbol="reference_" + key, params=[param], result="void", nounwind=True)
     for key, param in (("out", "bytes"), ("err", "bytes"), ("integer", "i64"))
@@ -35,8 +31,6 @@ CONTROLS = {
                'print("", "A\\x00é")\nprint(int("1_2"))\n'
                'try:\n    print("must not print", int("x"))\nfinally:\n    sys.exit(0)\n',
                CONTROL_OUTCOME["python"]["stdout"]),
-    "cil": ("Program::<Main>$", "Console.WriteLine(int.MinValue);\nConsole.WriteLine(int.MaxValue);\n",
-            "-2147483648\n2147483647\n"),
     "gdscript": ("main", "func main():\n\tprint(-9223372036854775807 - 1)\n\tprint(9223372036854775807)\n",
                  "-9223372036854775808\n9223372036854775807\n"),
 }
@@ -168,22 +162,6 @@ def driver(key, spec):
             .replace("/* CHECKS */", "\n    ".join(checks)))
 
 
-def build_cil(src, path, work, run):
-    """Use the exact CIL corpus project with the installed SDK, as in fixture.rs."""
-    project = local_root("cil").parent / "corpus" / "Prog.csproj"
-    text = project.read_text(encoding="utf-8")
-    major = int(run("dotnet", "--version").strip().split(".")[0])
-    proj = work / project.name
-    proj.write_text(re.sub(r"<TargetFramework>[^<]+", f"<TargetFramework>net{major}.0", text),
-                    encoding="utf-8")
-    run("dotnet", "build", proj, "-c", "Release", "-v:q", "--artifacts-path", work / "out",
-        "-m:1", "-p:UseSharedCompilation=false", f"-p:Src={src.resolve()}")
-    dll = work / "out/bin/Prog/release/Prog.dll"
-    native = run("dotnet", dll)
-    shutil.copyfile(dll, path)
-    return native
-
-
 def process_outcome(*args, traceback=False):
     # The script entry reports the terminal diagnostic. Hosted backtraces
     # include paths and frame locations that are checked separately.
@@ -200,13 +178,7 @@ def prepare(folder, lumen, key, spec):
     for (name, row), item in zip(records(key, spec), entries(key, spec), strict=True):
         lang = row["language"]
         path = folder / item["source"]
-        src = path.with_suffix(".cs") if lang == "cil" else path
-        src.write_bytes(source(lang, row["test"]))
-        if lang == "cil":
-            with tempfile.TemporaryDirectory() as work:
-                actual = build_cil(src, path, Path(work), run)
-            if actual != row["stdout"]:
-                raise ValueError(f"{name}: .NET produced {actual!r}")
+        path.write_bytes(source(lang, row["test"]))
         if lang in STREAMS:
             if lang == "python":
                 reference = process_outcome(sys.executable, "-I", "-S", "-B", "-X", "utf8", path, traceback=True)
@@ -222,16 +194,9 @@ def prepare(folder, lumen, key, spec):
 
 
 def check_sources(folder, key, spec):
-    assemblies = {}
     for (name, row), item in zip(records(key, spec), entries(key, spec), strict=True):
-        path = folder / item["source"]
-        src = path
-        if row["language"] == "cil":
-            src = path.with_suffix(".cs")
-            assemblies[item["source"]] = digest(path.read_bytes())
-        if digest(src.read_bytes()) != row["sha256"]:
+        if digest((folder / item["source"]).read_bytes()) != row["sha256"]:
             raise ValueError(f"{name}: changed output source")
-    return assemblies
 
 
 def validate_abi(key, spec, abi):
@@ -267,8 +232,6 @@ def rejections(bad, lumen, language):
         return reject_python(bad, lumen)
     if language == "pascal":
         return reject_pascal(bad, lumen)
-    if language == "cil":
-        return reject_cil(bad, lumen)
     if language != "gdscript":
         raise ValueError(f"{language}: unknown line output adapter")
     for name, data, diagnostic in [
@@ -286,44 +249,13 @@ def rejections(bad, lumen, language):
     for key, binding, imp, why in [
         ("foreign", "absent", IMPORTS["gdscript"], "expected a closed output procedure"),
         ("unwind", "print", dict(IMPORTS["gdscript"], nounwind=False), "unwind contract"),
-        ("narrow", "WriteLine", IMPORTS["cil"], "no scalar representation for I32"),
+        ("narrow", "WriteLine", NARROW, "no scalar representation for I32"),
     ]:
         path = bad / (key + ".gd")
         path.write_text("func run():\n\tprint(1)\n", encoding="utf-8")
         cases.compile_program(bad, lumen, "size", key,
                               [dict(source=path.name, entry="run", closed=True, output=binding, symbol="negative")],
                               imports=[imp], reject=why)
-
-
-def reject_cil(bad, lumen):
-    from numeric_reference import run
-    # A cast cannot redefine the result or argument count of a private entry.
-    path = bad / "mismatch.dll"
-    path.with_suffix(".cs").write_text("""
-unsafe {
-    delegate*<int, int> f = &Identity;
-    Console.WriteLine(f(7));
-}
-static int Identity(int x) => x;
-static unsafe class Attempts {
-    static int Id(int x) => x;
-    public static long Width() {
-        delegate*<int, int> f = &Id;
-        return ((delegate*<int, long>)(void*)f)(1);
-    }
-    public static int Count() {
-        delegate*<int, int> f = &Id;
-        return ((delegate*<int, int, int>)(void*)f)(1, 2);
-    }
-}
-""", encoding="utf-8")
-    with tempfile.TemporaryDirectory() as work:
-        build_cil(path.with_suffix(".cs"), path, Path(work), run)
-    for method, why in [("Width", "int32 function pointer signature"),
-                        ("Count", "function pointer does not match the call site")]:
-        cases.compile_program(bad, lumen, "size", "fnptr-" + method,
-                              [dict(source=path.name, entry="Attempts::" + method, symbol="negative")],
-                              reject=why)
 
 
 def reject_python(bad, lumen):

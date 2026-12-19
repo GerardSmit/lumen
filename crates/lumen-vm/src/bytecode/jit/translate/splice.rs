@@ -90,7 +90,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return None;
         }
         let h = q.jit.hints::<L::Value>(&[], None, self.call_epoch, q.native_requested());
-        let (an, widen, ints, nums) = assumed::<L>(&q, &self.spec, &h, None).ok()?;
+        let (an, widen, ints, nums) = assumed::<L>(&q, &self.spec, &h).ok()?;
         if !an.headers.is_empty() {
             return None;
         }

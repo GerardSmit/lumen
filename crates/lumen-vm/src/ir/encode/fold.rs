@@ -1,0 +1,341 @@
+//! Changes to the IR that the bytecode needs or that make the interpreter faster.
+use super::assign::fixed_end;
+use super::live;
+use super::rewrite::{clobbers, runs, Edit, Work};
+use crate::ir::fit::moved;
+use crate::ir::{successors, Args, Compare, Const, Function, Inst, Intrinsic, Op, Reg, Results};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Services that are ordinary functions are called like any other.
+pub(super) fn services(f: &mut Function, calls: &dyn Fn(Intrinsic) -> bool) {
+    if !f.code.iter().any(|i| matches!(i.op, Op::Library { id, .. } if calls(id))) { return; }
+    let callee = f.regs;
+    f.regs += 1;
+    let mut places = Vec::with_capacity(f.code.len() + 1);
+    let mut code = Vec::with_capacity(f.code.len());
+    for Inst { op, at, rules } in std::mem::take(&mut f.code) {
+        places.push(code.len());
+        match op {
+            Op::Library { dst, id, args } if calls(id) => {
+                code.push(Inst { op: Op::Const { dst: callee, value: Const::Native(id) }, at, rules });
+                let results = Results::To { first: dst, count: 1 };
+                code.push(Inst { op: Op::Call { callee, receiver: None, args: args.into(), results }, at, rules });
+            }
+            op => code.push(Inst { op, at, rules }),
+        }
+    }
+    places.push(code.len());
+    f.code = code;
+    moved(f, &places);
+}
+
+/// A jump to a jump goes to the end of the chain, and what nothing reaches any more is dropped.
+pub(super) fn thread_jumps(w: &mut Work) {
+    let n = w.f.code.len();
+    let dest: Vec<usize> = (0..n).map(|start| {
+        let mut at = start;
+        for _ in 0..64 {
+            match w.f.code[at].op {
+                Op::Jump { to } if to != at => at = to,
+                _ => break,
+            }
+        }
+        at
+    }).collect();
+    for inst in &mut w.f.code {
+        if let Some(to) = inst.op.target_mut() { *to = dest[*to]; }
+    }
+    let mut reached = vec![false; n];
+    let mut work: Vec<usize> = std::iter::once(0).chain(w.f.frame_handler.map(|h| h.at)).collect();
+    while let Some(at) = work.pop() {
+        if std::mem::replace(&mut reached[at], true) { continue; }
+        let op = &w.f.code[at].op;
+        work.extend(successors(at, op));
+        if let Op::Enter { handler, .. } = op { work.push(*handler); }
+    }
+    w.retain(&reached);
+}
+
+/// The values a `Yield` resumes with arrive where it yielded from. Others get a window of their own.
+pub(super) fn yields(w: &mut Work) {
+    let cases: Vec<usize> = w.f.code.iter().enumerate().filter_map(|(at, i)| match &i.op {
+        Op::Yield { values, results: Results::To { first, count } }
+            if *count > 0 && !values.open && values.regs.first().is_some_and(|f| f != first) => Some(at),
+        _ => None,
+    }).collect();
+    let mut edits = BTreeMap::new();
+    for at in cases {
+        let Op::Yield { values, results: Results::To { first, count } } = w.f.code[at].op.clone() else { continue };
+        let win = w.fresh(values.regs.len().max(count));
+        edits.insert(at, Edit {
+            before: values.regs.iter().enumerate().map(|(k, &src)| Op::Copy { dst: win + k, src }).collect(),
+            op: Op::Yield { values: Args::run(win, values.regs.len()), results: Results::To { first: win, count } },
+            after: (0..count).map(|k| Op::Copy { dst: first + k, src: win + k }).collect(),
+        });
+    }
+    w.splice(edits);
+}
+
+/// A branch on a comparison that the interpreter has no instruction for tests the result of the comparison.
+pub(super) fn compare_first(w: &mut Work, has: &dyn Fn(Compare) -> bool) {
+    let cases: Vec<usize> = w.f.code.iter().enumerate()
+        .filter_map(|(at, i)| matches!(i.op, Op::BranchCompare { op, .. } if !has(op)).then_some(at)).collect();
+    if cases.is_empty() { return; }
+    let dst = w.fresh(1);
+    let mut edits = BTreeMap::new();
+    for at in cases {
+        let Op::BranchCompare { op, lhs, rhs, when, to } = w.f.code[at].op else { continue };
+        edits.insert(at, Edit { before: vec![Op::Compare { dst, op, lhs, rhs }], op: Op::Branch { test: dst, when, to }, after: vec![] });
+    }
+    w.splice(edits);
+}
+
+/// Where the values that a call or a `Varargs` leaves open start, and which operations take them.
+/// A role is `2 * instruction` for taking open values and `2 * instruction + 1` for leaving them.
+pub(super) fn open_flows(w: &mut Work) -> Result<(), String> {
+    let known = w.f.regs;
+    // The places behind the last register count as registers too.
+    w.f.regs = w.f.code.iter().filter_map(|i| fixed_end(&i.op)).map(|last| last + 2).fold(w.f.regs, usize::max);
+    if !w.f.code.iter().any(|i| { let (takes, leaves) = i.op.open(); takes || leaves }) { return Ok(()); }
+    let live = live::analyze(w)?;
+    let n = w.f.code.len();
+    let keeps = |op: &Op| matches!(op, Op::Nop | Op::Reached | Op::Const { .. } | Op::Copy { .. } | Op::Line { .. } | Op::Leave | Op::Jump { .. });
+    let mut pending: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut seen = vec![false; n];
+    seen[0] = true;
+    let mut work = vec![0];
+    while let Some(at) = work.pop() {
+        let op = &w.f.code[at].op;
+        let out: BTreeSet<usize> = if op.open().1 {
+            BTreeSet::from([at])
+        } else if keeps(op) {
+            pending[at].clone()
+        } else {
+            BTreeSet::new()
+        };
+        let handler = match op { Op::Enter { handler, .. } => Some(*handler), _ => None };
+        let targets: Vec<usize> = successors(at, op).chain(handler).collect();
+        for to in targets {
+            let before = pending[to].len();
+            pending[to].extend(out.iter().copied());
+            let first = !std::mem::replace(&mut seen[to], true);
+            if first || pending[to].len() != before { work.push(to); }
+        }
+    }
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut parent: Vec<usize> = (0..2 * n).collect();
+    let mut roles = BTreeSet::new();
+    for at in 0..n {
+        let (takes, leaves) = w.f.code[at].op.open();
+        if takes && seen[at] {
+            roles.insert(2 * at);
+            for &p in &pending[at] {
+                roles.insert(2 * p + 1);
+                let (a, b) = (find(&mut parent, 2 * at), find(&mut parent, 2 * p + 1));
+                parent[a] = b;
+            }
+        }
+        if leaves && seen[at] { roles.insert(2 * at + 1); }
+    }
+    let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &role in &roles {
+        let root = find(&mut parent, role);
+        classes.entry(root).or_default().push(role);
+    }
+    for class in classes.values() {
+        // Whether a register holds nothing else while these values are open.
+        let free = |r: Reg| r >= known || class.iter().filter(|&role| role % 2 == 1).all(|role| {
+            let from = role / 2;
+            !live.out[from].has(r) && (0..n).all(|at| !pending[at].contains(&from) || !matches!(w.f.code[at].op, Op::Const { dst, .. } | Op::Copy { dst, .. } if dst == r))
+        });
+        let mut starts: Vec<Reg> = vec![];
+        for &role in class {
+            let op = &w.f.code[role / 2].op;
+            if role % 2 == 0 {
+                starts.extend(fixed_end(op).map(|last| last + 1));
+            } else {
+                match op {
+                    Op::Call { callee, .. } => starts.push(*callee),
+                    Op::Yield { values, .. } => starts.extend(values.regs.first().copied()),
+                    _ => {}
+                }
+            }
+        }
+        let anchor = match starts.first() {
+            Some(&a) if starts.iter().all(|&s| s == a) && free(a) => a,
+            Some(_) => {
+                let anchor = w.fresh(1);
+                w.apart.insert(anchor);
+                anchor
+            }
+            None => w.fresh(1),
+        };
+        for &role in class {
+            let map = if role % 2 == 0 { &mut w.anchors } else { &mut w.outs };
+            map.insert(role / 2, anchor);
+        }
+    }
+    Ok(())
+}
+
+/// Move the open values that cannot start behind the fixed ones where those are.
+pub(super) fn place_open(w: &mut Work) -> Result<(), String> {
+    for anchor in std::mem::take(&mut w.apart) {
+        // Moving some also moves the ones they are tied to.
+        if w.anchors.values().chain(w.outs.values()).any(|&a| a == anchor) { rebuild_open(w, anchor)?; }
+    }
+    Ok(())
+}
+
+/// Give open values, the operations that leave them and those that take them registers of their own.
+/// A call that takes some and leaves others ties them together: `f(a, g(b, ...))` needs
+/// `f a g b ...` behind each other.
+fn rebuild_open(w: &mut Work, from: Reg) -> Result<(), String> {
+    // How many registers a call has before the open values it takes, from where it leaves its own.
+    let gap = |op: &Op| match op {
+        Op::Call { args, .. } => 1 + args.regs.len() as isize,
+        Op::Yield { values, .. } => values.regs.len() as isize,
+        _ => 0,
+    };
+    let mut starts: BTreeMap<Reg, isize> = BTreeMap::from([(from, 0)]);
+    let mut grew = true;
+    while std::mem::take(&mut grew) {
+        for (at, &takes) in &w.anchors {
+            let Some(&leaves) = w.outs.get(at) else { continue };
+            let gap = gap(&w.f.code[*at].op);
+            match (starts.get(&takes).copied(), starts.get(&leaves).copied()) {
+                (Some(t), None) => { starts.insert(leaves, t - gap); grew = true; }
+                (None, Some(l)) => { starts.insert(takes, l + gap); grew = true; }
+                (Some(t), Some(l)) if t != l + gap => {
+                    return Err(format!("line {}, at {at}: open values that would have to start in different registers", w.f.code[*at].at.line));
+                }
+                _ => {}
+            }
+        }
+    }
+    // Where the first fixed operand of each operation goes.
+    let mut firsts: BTreeMap<usize, (isize, isize)> = BTreeMap::new();
+    for (map, takes) in [(&w.anchors, true), (&w.outs, false)] {
+        for (&at, anchor) in map {
+            let Some(&start) = starts.get(anchor) else { continue };
+            let op = &w.f.code[at].op;
+            let (lead, count) = match op {
+                Op::Call { callee: _, receiver, args, .. } => (isize::from(receiver.is_some()), 1 + args.regs.len() as isize),
+                Op::TailCall { receiver, args, .. } => (isize::from(receiver.is_some()), 1 + args.regs.len() as isize),
+                Op::Return { values: a } | Op::Append { items: a, .. } | Op::SetRun { items: a, .. } | Op::Yield { values: a, .. } => (0, a.regs.len() as isize),
+                _ => (0, 0),
+            };
+            let first = if takes { start - count } else { start };
+            firsts.insert(at, (first - lead, first + count));
+        }
+    }
+    let low = firsts.values().map(|f| f.0).chain(starts.values().copied()).min().unwrap_or(0);
+    let high = firsts.values().map(|f| f.1).chain(starts.values().map(|s| s + 1)).max().unwrap_or(1);
+    let base = w.fresh((high - low) as usize);
+    let place = |n: isize| base + (n - low) as usize;
+    for map in [&mut w.anchors, &mut w.outs] {
+        for a in map.values_mut() { if let Some(&start) = starts.get(a) { *a = place(start); } }
+    }
+    w.own.extend(starts.values().map(|&s| place(s)));
+    let mut edits = BTreeMap::new();
+    for (at, (first, _)) in firsts {
+        let mut next = place(first);
+        let mut before = vec![];
+        let mut op = w.f.code[at].op.clone();
+        let mut take = |r: &mut Reg| {
+            if *r != next { before.push(Op::Copy { dst: next, src: *r }); }
+            *r = next;
+            next += 1;
+        };
+        let mut back = None;
+        match &mut op {
+            Op::Call { callee, receiver, args, results } => {
+                receiver.iter_mut().for_each(&mut take);
+                take(callee);
+                args.regs.iter_mut().for_each(&mut take);
+                if let Results::To { first, count } = results { back = Some((std::mem::replace(first, *callee), *callee, *count)); }
+            }
+            Op::TailCall { callee, receiver, args } => {
+                receiver.iter_mut().for_each(&mut take);
+                take(callee);
+                args.regs.iter_mut().for_each(&mut take);
+            }
+            Op::Yield { values, results } => {
+                values.regs.iter_mut().for_each(&mut take);
+                let at = values.regs.first().copied().or_else(|| w.anchors.get(&at).copied());
+                if let (Results::To { first, count }, Some(at)) = (results, at) { back = Some((std::mem::replace(first, at), at, *count)); }
+            }
+            Op::Return { values: a } | Op::Append { items: a, .. } | Op::SetRun { items: a, .. } => a.regs.iter_mut().for_each(&mut take),
+            _ => {}
+        }
+        let after = back.map_or_else(Vec::new, |(to, from, count)| (0..count).map(|k| Op::Copy { dst: to + k, src: from + k }).collect());
+        edits.insert(at, Edit { before, op, after });
+    }
+    w.splice(edits);
+    Ok(())
+}
+
+/// A call without open values.
+fn plain_call(op: &Op) -> bool { matches!(op, Op::Call { args, results, .. } if !args.open && *results != Results::Open) }
+
+/// The start of open values that the operation passes on, and that can still move.
+fn loose(w: &Work, at: usize) -> Option<Reg> {
+    w.anchors.get(&at).or_else(|| w.outs.get(&at)).copied().filter(|a| !w.own.contains(a))
+}
+
+/// Whether an operation can be given a window of its own.
+pub(super) fn movable(w: &Work, at: usize) -> bool { plain_call(&w.f.code[at].op) || loose(w, at).is_some() }
+
+/// A call whose callee and arguments cannot stay where they are gets a window of its own.
+pub(super) fn rebuild_calls(w: &mut Work, bad: &[usize]) -> Result<(), String> {
+    if let (Some(&at), false) = (bad.first(), bad.iter().any(|&at| movable(w, at))) {
+        let inst = &w.f.code[at];
+        return Err(format!("line {}, at {at}: {:?} needs registers that no place in the frame can give it", inst.at.line, inst.op));
+    }
+    if !bad.iter().any(|&at| plain_call(&w.f.code[at].op)) {
+        return match bad.iter().find_map(|&at| loose(w, at)) {
+            Some(anchor) => rebuild_open(w, anchor),
+            None => Ok(()),
+        };
+    }
+    let mut edits = BTreeMap::new();
+    for &at in bad {
+        let inst = &w.f.code[at];
+        let Op::Call { callee, receiver, args, results } = inst.op.clone() else { continue };
+        if !plain_call(&inst.op) { continue; }
+        let lead = usize::from(receiver.is_some());
+        let win = w.fresh(lead + 1 + args.regs.len());
+        let callee_at = win + lead;
+        let mut before: Vec<Op> = receiver.iter().map(|&src| Op::Copy { dst: win, src }).collect();
+        before.push(Op::Copy { dst: callee_at, src: callee });
+        before.extend(args.regs.iter().enumerate().map(|(k, &src)| Op::Copy { dst: callee_at + 1 + k, src }));
+        let (results, after) = match results {
+            Results::To { first, count } if count > 0 => (
+                Results::To { first: callee_at, count },
+                (0..count).map(|k| Op::Copy { dst: first + k, src: callee_at + k }).collect::<Vec<Op>>(),
+            ),
+            other => (other, vec![]),
+        };
+        let op = Op::Call { callee: callee_at, receiver: receiver.map(|_| win), args: Args::run(callee_at + 1, args.regs.len()), results };
+        edits.insert(at, Edit { before, op, after });
+    }
+    w.splice(edits);
+    Ok(())
+}
+
+/// Make the register count of the work cover everything the operations name.
+pub(super) fn cover(w: &mut Work) {
+    let mut top = w.anchors.values().chain(w.outs.values()).map(|&r| r + 1).fold(w.f.regs, usize::max);
+    for inst in &w.f.code {
+        inst.op.visit(&mut |r, _| top = top.max(r + 1));
+        for (first, len) in runs(&inst.op) { top = top.max(first + len); }
+        top = top.max(clobbers(&inst.op).into_iter().max().map_or(0, |r| r + 1));
+    }
+    w.f.regs = top;
+}

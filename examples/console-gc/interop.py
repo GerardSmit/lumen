@@ -9,8 +9,7 @@ import cases
 HERE = Path(__file__).resolve().parent / "interop"
 CHECKS = ["init/once", "module/shared-state", "native/typed-f64", "init/failed-once",
           "init/retry", "init/cyclic-read", "module/isolation", "native/utf8-bytes", "init/dependency-order",
-          "module/live-imports", "init/cyclic-failure", "cil/constructor-once",
-          "cil/beforefieldinit", "cil/constructor-sticky-failure", "sdk/borrowed-bytes"]
+          "module/live-imports", "init/cyclic-failure", "sdk/borrowed-bytes"]
 BINDING = {"binding": "nativeSum", "symbol": "host_sum", "params": ["f64", "f64"],
            "result": "f64", "nounwind": True}
 ORDER = {"binding": "nativeOrder", "symbol": "host_order", "params": ["f64"],
@@ -105,30 +104,7 @@ def compile_module(out, lumen, name, entries):
     return llvm.parse_bitcode(bc.read_bytes()), [item["declaration"] for item in report["native"]]
 
 
-def guarded_module(out, lumen, assembly):
-    from llvmlite import binding as llvm
-    entries = [("GuardAdd", "guard_add"), ("GuardRead", "guard_read"), ("GuardBroken", "guard_broken"),
-               ("GuardField", "guard_field"), ("BeforeField", "before_field")]
-    exports = [dict(source=str(assembly), entry=entry, symbol=symbol, closed=True, guarded=entry != "BeforeField")
-               for entry, symbol in entries]
-    spec = out / "guarded.json"
-    spec.write_text(json.dumps({"version": 1, "exports": exports}, indent=2) + "\n", encoding="utf-8")
-    bc = out / "guarded.bc"
-    run(lumen, "compile", "--backend", "llvm", "--llvm-exports", spec,
-        "--llvm-console", "portable", "--llvm-opt", "size", "--emit", "llvm-bc", "-o", bc)
-    report = json.loads(bc.with_suffix(".bc.json").read_text(encoding="utf-8"))
-    if report["start"] or report["imports"] != ["lumen_v1_initialize"]:
-        raise ValueError(f"static initialization must remain lazy: {report}")
-    for item in report["exports"]:
-        guarded = item["symbol"] != "before_field"
-        if (item["params"] != (["F64", "F64*"] if guarded else ["F64"])
-                or item["result"] != ("I32" if guarded else "F64")
-                or item["requires"] != (["lumen_v1_initialize"] if guarded else [])):
-            raise ValueError(f"incorrect static initialization ABI: {item}")
-    return llvm.parse_bitcode(bc.read_bytes())
-
-
-def prepare(out, lumen, assembly=None, *, device=False):
+def prepare(out, lumen, *, device=False):
     out.mkdir(parents=True, exist_ok=True)
     reference(out, lumen)
     counter, signatures = compile_module(out, lumen, "counter", ["add", "read", "bytes", "lengthResult"])
@@ -142,10 +118,6 @@ def prepare(out, lumen, assembly=None, *, device=False):
         module, declarations = compile_module(out, lumen, name, entries)
         counter.link_in(module)
         signatures.extend(d for d in declarations if d not in signatures)
-    if assembly is None:
-        from features import build_probes
-        assembly = build_probes(out / "sources")
-    counter.link_in(guarded_module(out, lumen, assembly.resolve()))
     counter.verify()
     cases.save_module(out, "cases", counter)
     driver = "#include <stdint.h>\n" + "\n".join(signatures) + "\n" + (HERE / "driver.c").read_text(encoding="utf-8")
@@ -160,12 +132,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--lumen", type=Path, required=True)
-    parser.add_argument("--assembly", type=Path, help="reuse Probes.dll from features.py")
     parser.add_argument("--only", choices=cases.TARGETS, nargs="+", default=cases.TARGETS)
     parser.add_argument("--device", action="store_true", help="enable device clocks, stack and heap measurements")
     args = parser.parse_args()
     out = args.out.resolve()
-    prepare(out, args.lumen.resolve(), args.assembly, device=args.device)
+    prepare(out, args.lumen.resolve(), device=args.device)
     for platform in args.only:
         cases.emit(out, platform)
 

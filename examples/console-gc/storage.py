@@ -32,11 +32,9 @@ def service(language, probe):
         return probe
     if probe in ("strings", "unicode"):
         return "string"
-    if probe in ("list_sum", "list_order"):
-        return "array-sum"
-    if probe in ("arrays", "list_window") or language == "pascal":
+    if probe == "arrays" or language == "pascal":
         return "array"
-    return "record" if language in {"cil", "javascript", "typescript"} else "table"
+    return "record" if language in {"javascript", "typescript"} else "table"
 
 
 def contract(report, symbol, kind):
@@ -53,26 +51,7 @@ def contract(report, symbol, kind):
     return managed.header(report, features)
 
 
-def negative(folder, lumen, dll, sources, language):
-    if language == "cil":
-        for method, reason in [("Id", "open generic method"), ("reference_marker", "managed")]:
-            managed.compile_program(folder, lumen, dll, "size", "reject-" + method,
-                                    [dict(entry=method, symbol="negative", closed=True)], reject=reason)
-    methods = [
-        ("fake_length", "unproved call on a managed string"),
-        ("lone_surrogate", "unpaired surrogate"),
-        ("custom_ctor", "constructor contains user code"),
-        ("finalizable", "expected a sealed class"),
-        ("narrow_field", "only exact double record fields"),
-        ("wrong_key", "expected the framework Dictionary<double, double>"),
-        ("duplicate_add", "unsupported closed dictionary member Add"),
-        ("sized_dictionary", "direct default constructor"),
-        ("wrong_list", "expected the framework List<double>"),
-        ("read_spare_slot", "index outside proven dense storage"),
-        ("list_remove", "unsupported closed list member RemoveAt"),
-        ("empty_average", "average of an empty list needs an exception"),
-        ("user_sum", "unproved numeric sequence reduction"),
-    ]
+def negative(folder, lumen, sources, language):
     changes = [
         ("number_map.js", "absent-key", "m.get(x)", "m.get(x + y)", "definitely present numeric key"),
         ("number_map.js", "wrong-method", "m.set(x, y);", "m.add(x);", "wrong collection receiver"),
@@ -84,7 +63,7 @@ def negative(folder, lumen, dll, sources, language):
         ("allocation.js", "wrong-field", "return b.value;", "return b.other;", "property outside proven class layout"),
         ("strings.py", "wrong-length", "len(s)", "len(x)", "unproven managed reference"),
     ]
-    managed.rejection_group(folder, lumen, dll, sources, methods, changes, language=language)
+    managed.rejection_group(folder, lumen, sources, changes, language=language)
     if language == "python":
         strings = sources / "strings.py"
         managed.reject_managed(folder, lumen, strings, "shadowed-length", "shadowed Python len",
@@ -140,7 +119,7 @@ def publish(folder, suite, group, headers, report, controls, index, parts, extra
         row = report[job.label]
         if job.param:
             declarations.append(f"extern Status {symbol}(Context *, double, Handle **);")
-            handler = "signal" if job.language == "cil" else job.name
+            handler = job.name
             expression = f"test_{handler}({symbol})"
             count += 1
         else:

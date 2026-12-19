@@ -1,6 +1,6 @@
 //! Hash-free lexical resolution through guarded scope paths, including fresh activations.
 use super::Chunk;
-use crate::interpreter::{Binding, BindingLayout, Env, Interp, Scope};
+use crate::interpreter::{Binding, Env, Interp, Scope};
 use crate::value::{Exotic, Gc, Value};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -8,7 +8,6 @@ use std::rc::{Rc, Weak};
 const MAX_DEPTH: usize = 8;
 
 enum ScopeGuard {
-    Layout(Weak<BindingLayout>),
     Exact {
         scope: Weak<RefCell<Scope>>,
         generation: u32,
@@ -17,12 +16,9 @@ enum ScopeGuard {
 
 impl ScopeGuard {
     fn new(env: &Env, scope: &Scope) -> Self {
-        match scope.vars.template_layout() {
-            Some(layout) => Self::Layout(Rc::downgrade(layout)),
-            None => Self::Exact {
-                scope: Rc::downgrade(env),
-                generation: scope.vars.generation(),
-            },
+        Self::Exact {
+            scope: Rc::downgrade(env),
+            generation: scope.vars.generation(),
         }
     }
 
@@ -31,10 +27,6 @@ impl ScopeGuard {
             return false;
         }
         match self {
-            Self::Layout(expected) => scope
-                .vars
-                .template_layout()
-                .is_some_and(|layout| Rc::as_ptr(layout) == expected.as_ptr()),
             Self::Exact {
                 scope: expected,
                 generation,
@@ -46,8 +38,6 @@ impl ScopeGuard {
 enum Holder {
     /// The final exact-scope guard proves this entry has not moved.
     Binding(*const Binding),
-    /// The final layout guard proves the index names the same binding in a fresh activation.
-    Slot(usize),
     Global {
         object: crate::value::WeakGc,
         shape: u32,
@@ -80,14 +70,9 @@ impl NamePath {
     /// The binding a scope-holder path resolves to, when it is initialized, no import, and (for
     /// `write`) mutable. Its address is stable until JS runs (only JS restructures a scope).
     fn binding_ptr(&self, env: &Env, write: bool) -> Option<*mut Binding> {
-        let pointer = self.resolve(env)?;
+        self.resolve(env)?;
         let b: *mut Binding = match &self.holder {
             Holder::Binding(p) => *p as *mut Binding,
-            Holder::Slot(slot) => {
-                let mut scope = unsafe { &*pointer }.try_borrow_mut().ok()?;
-                let layout = scope.vars.template_layout()?.clone();
-                scope.vars.layout_binding_mut(&layout, *slot)? as *mut Binding
-            }
             Holder::Global { .. } => return None,
         };
         let bd = unsafe { &*b };
@@ -124,7 +109,7 @@ impl NamePath {
                 return None;
             }
             if index + 1 == self.guards.len() {
-                return self.read_holder(interp, pointer, &scope);
+                return self.read_holder(interp, pointer);
             }
             pointer = Rc::as_ptr(scope.parent.as_ref()?);
         }
@@ -135,11 +120,9 @@ impl NamePath {
         &self,
         interp: &Interp,
         scope_pointer: *const RefCell<Scope>,
-        scope: &Scope,
     ) -> Option<Value> {
         let binding = match &self.holder {
             Holder::Binding(pointer) => unsafe { &**pointer },
-            Holder::Slot(slot) => scope.vars.template_binding(*slot)?,
             Holder::Global {
                 object,
                 shape,
@@ -171,10 +154,7 @@ impl NamePath {
                 if depth == 0 || !binding.initialized || binding.import {
                     return None;
                 }
-                let holder = match scope.vars.template_layout() {
-                    Some(layout) => Holder::Slot(layout.slot(name)?),
-                    None => Holder::Binding(binding as *const Binding),
-                };
+                let holder = Holder::Binding(binding as *const Binding);
                 return Some((Self { guards, holder }, binding.value.clone()));
             }
             if Rc::ptr_eq(&current, &interp.global_env) {
@@ -275,13 +255,6 @@ impl Chunk {
         }
     }
 
-    /// Whether cache `cache` holds a path, and whether it ends at the global object.
-    #[cfg(feature = "jit")]
-    pub(crate) fn name_path_kind(&self, cache: u32) -> Option<bool> {
-        let paths = self.name_paths.get(cache as usize)?.borrow();
-        Some(matches!(paths.as_ref()?.holder, Holder::Global { .. }))
-    }
-
     pub(super) fn name_path_hit(&self, interp: &Interp, env: &Env, cache: u32) -> Option<Value> {
         self.name_paths[cache as usize]
             .borrow()
@@ -306,21 +279,9 @@ impl Chunk {
 
     /// Seed the static-path mode of cache `cache` (see [`crate::bytecode::NameIc`]) when the
     /// guarded path just built ends in a chain of at most `STATIC_CHAIN` plain scopes under the
-    /// global scope, starting at the anchor (the pristine activation's parent, for a chunk with
-    /// an activation).
+    /// global scope, starting at the run environment.
     fn seed_static_global(&self, interp: &Interp, env: &Env, cache: u32, shape: u32, slot: usize) {
-        let anchor = if self.activation_layout.is_some() {
-            let activation = env.borrow();
-            if activation.vars.generation() != 0 || activation.vars.template_layout().is_none() {
-                return;
-            }
-            match &activation.parent {
-                Some(parent) => parent.clone(),
-                None => return,
-            }
-        } else {
-            env.clone()
-        };
+        let anchor = env.clone();
         let mut chain = super::NameChain::EMPTY;
         let mut anchor_gen = 0;
         let mut current = anchor.clone();
@@ -369,12 +330,9 @@ impl Chunk {
 #[cfg(test)]
 mod tests {
     use super::NamePath;
-    use crate::interpreter::{
-        new_scope, new_var_scope_with_bindings, Binding, BindingLayout, VarMap,
-    };
+    use crate::interpreter::{new_scope, new_var_scope_with_bindings, Binding, VarMap};
     use crate::value::Value;
     use crate::Engine;
-    use std::rc::Rc;
 
     #[test]
     fn paths_follow_live_values_and_reject_shadowing_and_different_ancestors() {
@@ -384,16 +342,12 @@ mod tests {
             .borrow_mut()
             .vars
             .insert("x", Binding::data(Value::Num(7.0), true, true));
-        let layout = BindingLayout::new([Rc::from("local")]);
-        let first =
-            new_var_scope_with_bindings(Some(parent.clone()), VarMap::from_layout(layout.clone()));
+        let first = new_var_scope_with_bindings(Some(parent.clone()), VarMap::default());
         let (path, value) = NamePath::build(&engine.interp, &first, "x").unwrap();
         assert!(matches!(value, Value::Num(7.0)));
-        let second =
-            new_var_scope_with_bindings(Some(parent.clone()), VarMap::from_layout(layout.clone()));
         parent.borrow_mut().vars.get_mut("x").unwrap().value = Value::Num(9.0);
         assert!(matches!(
-            path.read(&engine.interp, &second),
+            path.read(&engine.interp, &first),
             Some(Value::Num(9.0))
         ));
         let other = new_scope(Some(engine.interp.global_env.clone()));
@@ -401,53 +355,15 @@ mod tests {
             .borrow_mut()
             .vars
             .insert("x", Binding::data(Value::Num(11.0), true, true));
-        let third = new_var_scope_with_bindings(Some(other), VarMap::from_layout(layout));
+        let third = new_var_scope_with_bindings(Some(other), VarMap::default());
         assert!(path.read(&engine.interp, &third).is_none());
-        second
+        first
             .borrow_mut()
             .vars
             .insert("x", Binding::data(Value::Num(13.0), true, true));
-        assert!(path.read(&engine.interp, &second).is_none());
+        assert!(path.read(&engine.interp, &first).is_none());
         parent.borrow_mut().vars.remove("x");
         assert!(path.read(&engine.interp, &first).is_none());
-    }
-
-    #[test]
-    fn layout_holders_read_the_current_activation_and_tdz_flag() {
-        let engine = Engine::new();
-        let layout = BindingLayout::new([Rc::from("x")]);
-        let parent = new_var_scope_with_bindings(
-            Some(engine.interp.global_env.clone()),
-            VarMap::from_layout(layout.clone()),
-        );
-        let child_layout = BindingLayout::new([Rc::from("local")]);
-        let child =
-            new_var_scope_with_bindings(Some(parent), VarMap::from_layout(child_layout.clone()));
-        let (path, _) = NamePath::build(&engine.interp, &child, "x").unwrap();
-        let fresh = new_var_scope_with_bindings(
-            Some(engine.interp.global_env.clone()),
-            VarMap::from_layout(layout.clone()),
-        );
-        fresh
-            .borrow_mut()
-            .vars
-            .layout_binding_mut(&layout, 0)
-            .unwrap()
-            .value = Value::Num(17.0);
-        let reader =
-            new_var_scope_with_bindings(Some(fresh.clone()), VarMap::from_layout(child_layout));
-        assert!(matches!(
-            path.read(&engine.interp, &reader),
-            Some(Value::Num(17.0))
-        ));
-        fresh
-            .borrow_mut()
-            .vars
-            .layout_binding_mut(&layout, 0)
-            .unwrap()
-            .initialized = false;
-        assert!(path.read(&engine.interp, &reader).is_none());
-        assert!(NamePath::build(&engine.interp, &reader, "x").is_none());
     }
 
     #[test]

@@ -19,6 +19,7 @@ impl Interp {
 
     /// [`Interp::make_array`] from an exact-size run of owned values (an array literal's operand
     /// stack slice): packed elements, the array one heap block when small.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     pub(crate) fn make_array_iter(&self, items: impl ExactSizeIterator<Item = Value>) -> Value {
         let len = items.len();
         if len != 0 && !compact_arrays() {

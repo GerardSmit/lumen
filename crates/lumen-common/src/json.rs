@@ -772,6 +772,55 @@ impl Value {
             _ => None,
         }
     }
+
+    /// This value as JSON text: the members of the outer `levels` arrays and objects one per line,
+    /// indented by two spaces a level, the rest on one line. A number that is not finite is `null`.
+    pub fn to_text(&self, levels: usize) -> String {
+        let mut out = String::new();
+        self.write_into(&mut out, levels, 0);
+        out
+    }
+
+    fn write_into(&self, out: &mut String, levels: usize, depth: usize) {
+        match self {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Num(n) if n.is_finite() => out.push_str(&format!("{n}")),
+            Value::Num(_) => out.push_str("null"),
+            Value::Str(s) => quote_into(out, s, &Quote::JSON),
+            Value::Arr(items) => write_members(out, items.iter().map(|v| (None, v)), ('[', ']'), levels, depth),
+            Value::Obj(members) => write_members(out, members.iter().map(|(k, v)| (Some(k.as_str()), v)), ('{', '}'), levels, depth),
+        }
+    }
+}
+
+fn write_members<'a>(
+    out: &mut String, members: impl Iterator<Item = (Option<&'a str>, &'a Value)>, (open, close): (char, char), levels: usize, depth: usize,
+) {
+    let broken = depth < levels;
+    let indent = |out: &mut String, n: usize| (0..n).for_each(|_| out.push_str("  "));
+    out.push(open);
+    let mut any = false;
+    for (i, (key, v)) in members.enumerate() {
+        if i > 0 { out.push(','); }
+        if broken {
+            out.push('\n');
+            indent(out, depth + 1);
+        } else if i > 0 {
+            out.push(' ');
+        }
+        if let Some(k) = key {
+            quote_into(out, k, &Quote::JSON);
+            out.push_str(": ");
+        }
+        v.write_into(out, levels, depth + 1);
+        any = true;
+    }
+    if broken && any {
+        out.push('\n');
+        indent(out, depth);
+    }
+    out.push(close);
 }
 
 /// Parse a JSON document.

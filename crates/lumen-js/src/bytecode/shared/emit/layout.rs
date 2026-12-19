@@ -1392,12 +1392,6 @@ pub(crate) fn prop_plain_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, 
     addr
 }
 
-/// How a binding's value is read: environment memory, valid once the cache that names the
-/// binding was checked against its scope.
-pub(crate) fn binding_flags() -> lumen_codegen::ir::MemFlags {
-    super::mem::scope().stable()
-}
-
 /// The alias class of property and element value words.
 pub(crate) const VALUE_CLASS: lumen_codegen::ir::AliasClass = super::mem::VAL;
 
@@ -1536,27 +1530,6 @@ pub(crate) fn live_field(
     Some(bin_imm(fb, BinaryOp::Iadd, PTR, prop, l.prop_packed as i64))
 }
 
-/// The address of data entry `slot` (a `PTR` entry number) of the object at `gc` (a live `Gc`
-/// box address), validated as a cached global name is: not borrowed at all (the address is
-/// written through), an ordinary plain object whose shape id is `shape` (I32), the entry in
-/// bounds and not an accessor. Misses on anything else.
-pub(crate) fn gc_data_entry(
-    fb: &mut FunctionBuilder,
-    gc: IrValue,
-    shape: IrValue,
-    slot: IrValue,
-    miss: Block,
-) -> IrValue {
-    let Some(l) = layout() else {
-        always_miss(fb, miss);
-        return fb.iconst(PTR, 0);
-    };
-    let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
-    let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
-    guard(fb, free, miss);
-    matching_entry(fb, l, gc, shape, slot, false, miss)
-}
-
 /// Both a cached global and an own field must still name a plain data
 /// property. The caller has checked the object and its borrow state.
 fn matching_entry(
@@ -1586,31 +1559,6 @@ fn matching_entry(
 }
 
 // ----- entries ---------------------------------------------------------------------------------
-
-/// The byte offset of entry `slot`, when representable.
-fn entry_off(l: &Layout, slot: u32) -> Option<i32> {
-    (slot as i64)
-        .checked_mul(l.prop_size)
-        .and_then(|o| i32::try_from(o).ok())
-}
-
-/// The NaN-boxed word of entry `slot` of the entry block at `base`; misses on an accessor.
-pub(crate) fn entry_word(
-    fb: &mut FunctionBuilder,
-    base: IrValue,
-    slot: u32,
-    miss: Block,
-) -> IrValue {
-    let Some((l, off)) = layout().and_then(|l| Some((l, entry_off(l, slot)?))) else {
-        always_miss(fb, miss);
-        return fb.iconst(Type::I64, 0);
-    };
-    let meta = fb.load_with(PTR_MEM, base, off + l.prop_meta, super::mem::obj());
-    let acc = bin_imm(fb, BinaryOp::Band, PTR, meta, PROP_ACCESSOR as i64);
-    let data = cmp_imm(fb, IntCC::Eq, PTR, acc, 0);
-    guard(fb, data, miss);
-    fb.load_with(MemKind::I64, base, off + l.prop_packed, super::mem::val())
-}
 
 /// The NaN-boxed word of the number `n` (F64; NaN canonicalized as `PackedValue` stores it).
 pub(crate) fn num_word(fb: &mut FunctionBuilder, n: IrValue) -> IrValue {

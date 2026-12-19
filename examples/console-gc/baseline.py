@@ -145,7 +145,7 @@ def tool_versions(name, lumen):
                 else [digest(HERE / s) for s in ("setup_linux.py", "setup_extra.py")]}
     if os.environ.get("LUMEN_LLVM_LIB"):
         versions["host_llvm"] = Path(os.environ["LUMEN_LLVM_LIB"]).name
-    for cmd in (["rustc", nightly, "-V"], ["rustc", "-V"], ["dotnet", "--version"],
+    for cmd in (["rustc", nightly, "-V"], ["rustc", "-V"],
                 ["clang-24" if name == "md" else "clang", "--version"],
                 ["llc-24" if name == "md" else "ld.lld", "--version"]):
         versions[" ".join(cmd[:-1])] = command(*cmd).stdout.splitlines()[0]

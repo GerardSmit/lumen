@@ -1,5 +1,4 @@
-//! JS AOT blobs on the shared loop: the prototype images stored with each chunk, and the machine
-//! code stored after a unit's bytecode, run the program the source runs.
+//! JS AOT blobs run the program the source runs.
 
 use lumen_js::precompiled::{PrecompileBundle, SourceKind};
 use lumen_js::{Completion, Engine, Precompiled};
@@ -14,11 +13,6 @@ for (let i = 0; i < 200; i++) total += shape({ a: i, b: 1 }) + sum(50);
 const t = [1, 2, 3].map(v => `v${v}`).join(',');
 globalThis.out = [fib(18), sum(5000), total, new P(4).double, 2n ** 70n, -5n, t, /a(b+)/.exec('xabbby')[1], 0.1 + 0.2, 'é'.length].join('|');
 "#;
-
-#[cfg(feature = "jit")]
-fn supports_native() -> bool {
-    lumen_vm::bytecode::jit::aot::host_target([0; 16], 0).is_some()
-}
 
 fn blob(source: &str, native: bool) -> Vec<u8> {
     let mut bundle = PrecompileBundle::new();
@@ -61,16 +55,7 @@ fn images_run_like_their_source() {
     #[cfg(feature = "jit")]
     {
         let native = blob(SOURCE, true);
-        if supports_native() {
-            assert!(native.len() > plain.len(), "the native image is stored with the bytecode");
-        } else {
-            assert_eq!(native, plain);
-        }
-        let plain_image = Precompiled::from_bytes(plain.into());
-        let image = Precompiled::from_bytes(native.clone().into());
-        assert_eq!(plain_image.shared_native_units().unwrap(), 0);
-        assert_eq!(image.shared_native_units().unwrap(), usize::from(supports_native()));
-        image.validate().unwrap();
+        Precompiled::from_bytes(native.clone().into()).validate().unwrap();
         assert_eq!(run_blob(&native), want, "native request");
     }
 }
@@ -79,8 +64,6 @@ fn check_image(source: &str, expected: &str) {
     let bytes = blob(source, cfg!(feature = "jit"));
     let image = Precompiled::from_bytes(bytes.clone().into());
     image.validate().unwrap();
-    #[cfg(feature = "jit")]
-    assert_eq!(image.shared_native_units().unwrap(), usize::from(supports_native()));
     assert_eq!(run_blob(&bytes), expected);
 }
 

@@ -99,34 +99,15 @@ working in one mode says little about which services it needs in another.
 | Existing path | What executes | What a successful run establishes |
 |---|---|---|
 | [AOT-BC](aot.md) | Packaged language data, bytecode and any permitted deferred paths | The host can load and execute the package under that profile. Some paths can still need AST data. |
-| [AOT-MC](aot.md#shared-vm-languages) and [hosted LLVM modules](llvm.md#vm-modules) | Native bodies integrated with the VM | The program runs with its host. Check execution counters to establish whether a particular call stayed native. |
-| [Standalone LLVM exports](llvm.md#standalone-functions-and-cross-compilation) | Target-native functions with a C ABI, including supported records and numeric aggregates | A particular exported function can run without a hosted VM. |
+| [AOT-MC](aot.md#shared-vm-languages) | Native bodies integrated with the VM | The program runs with its host. A build with different helpers runs the bytecode instead. |
+| [Standalone LLVM exports](llvm.md#cross-compilation) | Target-native functions with a C ABI, including supported records and numeric aggregates | A particular exported function can run without a hosted VM. |
 | [Console examples](../examples/console-gc/TESTING.md) | Standalone functions linked with target support code and a freestanding heap | The tested inputs produced the expected results on the named emulator. |
 
 The distinction is visible in the source. [Standalone lowering](../crates/lumen-vm/src/bytecode/jit/llvm.rs)
 checks whether an export can be represented with the requested inputs.
-[CIL call-graph construction](../crates/lumen-cil/src/llvm.rs) can resolve
-some numeric callees while rejecting managed calls, handlers or lookups.
 [The VM core](../crates/lumen-vm/src/lib.rs) already exposes a small
 `no_std` configuration without the default `runtime` feature. The full
 bytecode interpreter is not available in that configuration today.
-
-### Compared with .NET
-
-The closest .NET equivalents show which job each path has.
-
-| Lumen | .NET equivalent | Role |
-|---|---|---|
-| JIT | RyuJIT | Compiles while the program runs on a desktop host. |
-| AOT-MC | ReadyToRun | Ships native code beside bytecode for faster startup. Needs the VM and falls back to bytecode. |
-| Standalone LLVM | NativeAOT | Native code with no VM or JIT on the device. The route for consoles. |
-| AOT-BC | An assembly containing IL | Portable program package. |
-| Bytecode interpreter | Mono interpreter | Runs bytecode where no native code is available. |
-
-The comparison has limits. ReadyToRun code survives servicing updates of the
-runtime. AOT-MC checks a hash of Lumen's helpers, so a different build normally
-rejects the native code and runs the bytecode. Standalone LLVM covers far less
-of each language than NativeAOT does of C#, which is the subject of this proposal.
 
 AOT-MC stays as it is. It reuses the JIT's code generator, supports x86-64 and
 AArch64 and is not part of the console plan. New native targets use LLVM.
@@ -148,23 +129,17 @@ pairs. The other 69 examples were rejected **before** target execution.
 | Python | 3 | 10 |
 | GDScript | 4 | 7 |
 | Pascal | 3 | 8 |
-| C# compiled to CIL | 9 | 8 |
 | **Total** | **37** | **69** |
 
 These are deliberately selected examples. They carry different weight
 and cannot be converted into a language coverage percentage. The run did
 not measure real hardware, GitHub-hosted runners or native ARM64 replay.
-See the [fixtures](../examples/console-gc/feature_sources.py),
-[C# methods](../examples/console-gc/features/Probes.cs) and
+See the [fixtures](../examples/console-gc/feature_sources.py) and
 [runner](../examples/console-gc/features.py) to reproduce or extend it.
 
 * All eight inputs passed multiply-add, a loop and a logical condition.
   Python and Pascal division required dynamic dispatch for the chosen inputs.
-* C# also exported a helper call, `Math.Abs`, `Vector2.Dot`, a struct copy
-  and a signed shift. A value-type vector can disappear into scalar registers.
-  That does not establish support for arbitrary managed objects.
-* JavaScript `try/catch` reached an unsupported `PushHandler`. CIL rejected
-  the handler during call-graph construction. LLVM can represent the control
+* JavaScript `try/catch` reached an unsupported `PushHandler`. LLVM can represent the control
   flow. Lumen still has to specify the exception value, handler lookup,
   cleanup, ownership and propagation across calls.
 * Some rejections occurred before the intended operation. For example, a
@@ -184,11 +159,11 @@ for compilation without a managed runtime. None has been demonstrated yet.
 
 | Probe | Rejected inputs | What has to be proven or added |
 |---|---:|---|
-| Helper call | 7 | A resolved call graph, which only CIL supplies today, and known argument and result types. |
+| Helper call | 7 | A resolved call graph and known argument and result types. |
 | Recursion | 8 | The same, plus a stack limit that behaves like the language's own overflow error or is a documented difference. |
 | Absolute value | 7 | The built-in is not replaced, and the argument has the exact numeric type. |
 | Divide | 2 | The divisor is a nonzero constant and both operands are floating point. A variable divisor needs exceptions. |
-| Generic identity | 1 | A closed CIL instantiation over `double`. |
+| Generic identity | 1 | A closed generic instantiation over `double`. |
 | **Candidates** | **25** | |
 | Strings, arrays, closures, allocation, exceptions, dispatch | 44 | Managed services from this proposal. |
 
@@ -208,7 +183,7 @@ them, so a green console matrix does not show that they are solved.
 
 | Gap | Evidence | Consequence | Required change |
 |---|---|---|---|
-| Runtime calls have the wrong pointer width | The shared IR has [no pointer type](../crates/lumen-codegen/src/ir.rs). [External calls](../crates/lumen-codegen/src/llvm/lower.rs) declare addresses as `i64`. | On ten consoles a handle takes two argument words, so a C helper reads the wrong arguments. N64's N32 convention uses one register but expects a sign-extended address. | Mark pointer parameters and results on imports, as exports and local callees already do for parameters. |
+| Runtime calls have the wrong pointer width | The shared IR has [no pointer type](../crates/lumen-codegen/src/ir.rs). [External calls](../crates/lumen-llvm/src/lower.rs) declare addresses as `i64`. | On ten consoles a handle takes two argument words, so a C helper reads the wrong arguments. N64's N32 convention uses one register but expects a sign-extended address. | Mark pointer parameters and results on imports, as exports and local callees already do for parameters. |
 | Runtime symbols are numbered | Calls use `lumen_import_N`. Addresses come from 64-bit slots named `lumen_symbol_N`. | Numbers are only meaningful inside one module. A 32-bit linker cannot fill a 64-bit address slot portably. | Named helper symbols and direct pointer-sized references. |
 | Traps have no implementation | The lowering calls `lumen_trap`. No runtime or console example defines it. | The first function that can trap fails to link. | Define it in the target archive and report the code before halting. |
 | Memory accesses claim no alignment | Every LLVM load and store is emitted with alignment 1. | CPUs without unaligned access load fields byte by byte. See the measurement below. | Carry known alignment from the parameter contract into each access. |
@@ -233,7 +208,7 @@ alignment promised by the caller and the field offset. Keep 1 when unknown.
 ## Execution model
 
 ```text
- Language source or CIL
+ Language source
            |
            v
  Existing frontend and language-specific metadata
@@ -279,7 +254,7 @@ a language function, object graph or reload point from LLVM IR.
 For example, `a[i] += x` on a proven dense numeric buffer may become a
 checked load, arithmetic and a store. A JavaScript array with a hole or
 accessor may require property lookup and user code. A Python subscript may
-invoke a special method. A CIL array has element type and bounds rules.
+invoke a special method. An array has element type and bounds rules.
 Share storage and checked primitives where the contracts agree. Preserve
 each language's evaluation order, exceptions and visible side effects.
 
@@ -306,7 +281,7 @@ test entry points, so each needs a general form for arbitrary program exports.
 * **Pick the object emitter per target.** The LLVM 22.1 Windows build
   used for these checks has no PowerPC, MIPS or M68k backend. Seven of the
   eleven consoles need one of them. The builder already falls back to llvmlite for PowerPC and MIPS.
-  Mega Drive uses `llc-24`. The CLI [target list](../crates/lumen-codegen/src/llvm/target.rs)
+  Mega Drive uses `llc-24`. The CLI [target list](../crates/lumen-llvm/src/target.rs)
   also omits M68k, so it cannot use an LLVM library that has it.
 * **Hand over bitcode.** CI exports with LLVM 18.1 on most jobs, emits with
   llvmlite (LLVM 22) and uses LLVM 24 for Mega Drive. These steps exchange
@@ -390,7 +365,6 @@ loses them, emit a small address-to-line file from the same IR positions.
 
 ### Numbers on CPUs without double hardware
 
-Only CIL exposes 32-bit integers and `float` to the standalone exporter today.
 Numbers in JavaScript, Lua, Luau and Python probes are `double`. Six consoles
 therefore run every addition through a software routine.
 
@@ -431,7 +405,6 @@ when one fails, is visible to the program.
 
 | Language | Rule to preserve |
 |---|---|
-| C# | A static constructor runs once, before the first access that triggers it. Types marked `beforefieldinit` allow more freedom. If it throws, every later access throws `TypeInitializationException` and it does not run again. |
 | JavaScript and TypeScript | Modules run in dependency order, including cycles. Reading a binding before its initialization throws. A failed module stays failed. Top-level `await` can suspend. |
 | Python | A module body runs at its first import, which can be inside a function. A cycle can see a partly initialized module. A failed import can be retried. |
 | Lua and Luau | The chunk runs from top to bottom. A required module runs at its first `require`. |
@@ -439,9 +412,7 @@ when one fails, is visible to the program.
 
 Guard each lazy initializer with a state of *not started*, *running*, *done* or
 *failed*. Remove the guard, or run the initializer at build time, only when the
-compiler proves that nobody can observe the difference. The standalone CIL
-exporter currently rejects types whose static constructor must run at a precise
-point. Keep that rejection until the guards exist. Return a startup failure to
+compiler proves that nobody can observe the difference. Return a startup failure to
 the host as a status with the language's error.
 
 ### Typed host imports
@@ -549,7 +520,7 @@ running on the build machine and the libraries linked into the target.
 
 | Work package | Change | Acceptance criteria |
 |---|---|---|
-| CLI and REPL | Make each language optional, including JS. Gate commands, imports, registration, debugger adapters, JS bundling, REPL and host dependencies together. | A `lumen-cli` build with defaults off and only `cil` runs a C# fixture without building JS, Node, Web, HTML, fonts or other language frontends. Repeat for each frontend with its own fixture. |
+| CLI and REPL | Make each language optional, including JS. Gate commands, imports, registration, debugger adapters, JS bundling, REPL and host dependencies together. | A `lumen-cli` build with defaults off and only `luau` runs a Luau fixture without building JS, Node, Web, HTML, fonts or other language frontends. Repeat for each frontend with its own fixture. |
 | Hosted extensions | Independently gate Node, Web, streams, DOM, image, text, fonts, timers and optional services. Propagate flags through host, runtime, CLI and executable wrappers. | The minimal host omits unused extensions. Enabling one pulls in only documented prerequisites. Full defaults retain all existing behavior. |
 | Execution and code generation | Separate interpreter, JIT, native code generation and LLVM requirements. Audit the JS → VM feature path and optional build scripts. | Interpreter-only execution does not enable JIT codegen. AOT compiler dependencies stay off the target. An LLVM-free selection requires no LLVM tooling. |
 | Shared JS behavior | Consolidate string literal escaping in AOT, CLI and runtime. Reconcile CommonJS export discovery in the bundler and runtime, including property definitions and object exports. | One implementation per operation. The same fixtures produce matching exports and escaping under bundling and hosted execution. |
@@ -685,7 +656,6 @@ references to prove the managed path really ran.
 | Strings | Reuse the shared string storage and hashing where compatible | Specify indexing units, comparison and conversion. Test a non-BMP character, embedded zero and empty input. |
 | Calls and closures | Function identity, signature, environment handle and invocation | Keep receiver binding, mutable captures, default arguments and language calling rules in adapters. |
 | Virtual and interface dispatch | Type ID, method slot, guarded lookup and invalidation | Start with a preallocated receiver. Add construction separately so the test identifies the failing operation. |
-| CIL generics | Closed instantiations and bounded metadata | Start with known value types. Measure code growth before supporting runtime generic lookups or reflection. |
 | Exceptions | Explicit outcome, owned exception and cleanup edges | Preserve catch matching, rethrow, finally blocks and language-specific exception values. |
 | Async and generators | Suspended frame, roots, resume entry and cancellation | Preserve each language's ordering and cleanup. See [Async, generators and coroutines](#async-generators-and-coroutines). |
 
@@ -759,7 +729,6 @@ frame, and LLVM's coroutine frames do not describe them.
 | JavaScript and Python generators | Asynchronous return to the requester | Preserve delegation with `yield*` and `yield from`, and early close with `finally`. |
 | Python `async def` | Coroutine chain through `await` | The call creates a coroutine object and runs nothing. `await` passes the pause outward to the task that drives it. Support `send`, `throw` and `close`. |
 | GDScript `await` | Asynchronous return | The caller continues unless it also uses `await`. Resume from a signal or timer. |
-| C# `async` and iterators | Asynchronous return | The C# compiler normally emits state machines as plain IL. These need objects, interfaces and generics, with no extra mechanism. [Runtime async](languages/csharp.md) can also pause a chain of directly awaited calls. Add it later. |
 | Lua and Luau coroutines | Coroutine suspension at any call depth | The hardest case. Nearly every indirect call can suspend, so measure the code growth. |
 | Pascal | None | No work needed. |
 
@@ -818,7 +787,6 @@ number of exclusions next to every pass count.
 | Lua and Luau | Tables, metatables, closures, coroutines, `string`, `table`, `math` | [Upstream scripts](languages/luau.md#conformance) | `loadstring` and host-only test functions |
 | GDScript | Built-in types, arrays, dictionaries, classes, signals and `await` | [Conformance tests](../crates/lumen-gdscript/tests/conformance.rs) | Scripts loaded at run time, engine node APIs without an adapter |
 | Pascal | Records, strings, arrays, classes, exceptions | [Script tests](../crates/lumen-pascal/tests/scripts.rs) | Imports from Windows libraries |
-| C# through CIL | Classes, structs, interfaces, closed generics, delegates, exceptions, strings, `List`, `Dictionary`, LINQ over them and `async` | [Conformance tests](../crates/lumen-cil/tests/conformance.rs) and [dotnet/runtime tests](../crates/lumen-cil/tests/il/RUNTIME.md) | `Reflection.Emit`, loading assemblies, unrestricted reflection |
 
 Review these lists with representative programs per language before fixing them.
 
@@ -986,7 +954,7 @@ See the [implementation log](portable-runtime-progress.md) for measured results 
 ### General-purpose standalone AOT
 
 This work takes precedence over the original phase order. Compile ordinary,
-unmodified programs in C# via CIL, JavaScript, TypeScript, Lua, Luau, Python,
+unmodified programs in JavaScript, TypeScript, Lua, Luau, Python,
 GDScript and Pascal Script. Use the same rule for every future frontend.
 Standalone builds must run without a hosted VM, interpreter fallback or JIT.
 
@@ -1047,7 +1015,7 @@ are known.
 | 5. Shared storage | `no_std` string and table cores, strings, record descriptors, managed field writes, rooted object creation and adapter-specific indexing. | Run differential tests per language. Prove cycle collection and self-assignment work. Extend the accepted probes to all targets. |
 | 6. Calls and exceptions | Static and indirect managed calls, captures, cleanup edges and explicit exception status. | Test nested handlers, throws across calls, closure lifetime and a preallocated dispatch receiver. Confirm the scalar fast path remains direct. |
 | 7. Async and generators | Asynchronous return, coroutine suspension, heap frames, resume entries, cancellation and host-driven polling with language-defined ordering. | Ordering matches the hosted reference per language, including a caller that continues before an async callee finishes. Collection during suspension, errors after resume, dropped frames and nested Lua yields pass. |
-| 8. Language coverage | [Coverage manifests](#language-coverage-targets), built-ins, CIL closed generics and language-specific slow paths, one capability at a time. | Each capability has positive, negative and boundary cases and a measured cost. A language is done when it meets every [completion condition](#language-coverage-targets). |
+| 8. Language coverage | [Coverage manifests](#language-coverage-targets), built-ins and language-specific slow paths, one capability at a time. | Each capability has positive, negative and boundary cases and a measured cost. A language is done when it meets every [completion condition](#language-coverage-targets). |
 | 9. Hardware validation | Runtime and ABI probes on physical devices with measured costs. | Record conformance, peak memory, stack, timing and GC pauses on all 11 consoles. Mark missing device results explicitly. |
 | 10. Optional bytecode | Parser-free interpreter subset, entry dispatch, package validation and resource limits. | A mixed native/bytecode fixture boots on DS without a JIT. Missing capabilities fail before execution. Native-only builds still omit the interpreter. |
 | 11. Optional reload | Versioned slots, publication at a host-selected safe point, retirement, compatibility checks and overlap accounting. Ember owns reload orchestration and game-state migration. | Repeated compatible reloads preserve state and recover memory. Incompatible, malformed and over-budget updates leave the old program usable. |
@@ -1071,13 +1039,13 @@ experiment has produced real sizes and timings.
 |---|---|
 | [VM core](../crates/lumen-vm/src/lib.rs), [heap](../crates/lumen-vm/src/heap.rs) and [collector](../crates/lumen-vm/src/collect/compact.rs) | Expose a narrow freestanding service surface. Audit setup, growth and failure paths. Reuse current ownership primitives. |
 | [Bytecode translation](../crates/lumen-vm/src/bytecode/jit/translate.rs) and [LLVM exports](../crates/lumen-vm/src/bytecode/jit/llvm.rs) | Distinguish pure, helper-backed and unavailable operations. Preserve effects and exceptional edges. |
-| [Codegen](../crates/lumen-codegen/src/llvm) | Reuse call and branch lowering. Add pointer-typed imports, named symbols, alignment, function attributes, sections and line tables. Add target ABI checks and test emitted symbols. Keep language policy above the backend. |
+| [Codegen](../crates/lumen-llvm/src) | Reuse call and branch lowering. Add pointer-typed imports, named symbols, alignment, function attributes, sections and line tables. Add target ABI checks and test emitted symbols. Keep language policy above the backend. |
 | [`lumen-common`](../crates/lumen-common/src/lib.rs) and the gated VM modules | Split `no_std + alloc` parts of the string, table, hashing and number formatting code. Check that each compiles for the targets without atomics. |
 | [`lumen-bind`](bind.md) | Evaluate a freestanding C host for platform imports. |
 | [Shared IR](../crates/lumen-codegen/src/ir.rs) | Carry source positions. Represent suspension points and resume entries, or lower them before this level. |
 | [Coroutine contracts](../crates/lumen-vm/src/exec/coro.rs) | Reuse the resume and suspend states where they can build without `std`. |
 | Console fixtures | Keep minimal startup, SDK probes and result reporting in the test harness. |
-| [CIL](../crates/lumen-cil/src/llvm.rs) and other frontends | Preserve target-independent metadata, expose precise failure reasons and select helpers with correct semantics. Avoid parser changes unless a fixture reveals a frontend defect. |
+| Other frontends | Preserve target-independent metadata, expose precise failure reasons and select helpers with correct semantics. Avoid parser changes unless a fixture reveals a frontend defect. |
 | [Packaging](aot.md) and [CLI](../crates/lumen-cli/src/llvm.rs) | Select profiles, resolve capabilities and describe compatibility. Extend existing formats only after reviewing their versioning contracts. |
 | [Console harness](../examples/console-gc/TESTING.md) and [CI](../.github/workflows/consoles.yml) | Add feature probes, negative controls, size reports and per-target baselines. Keep SDK failures visible. |
 
@@ -1103,7 +1071,7 @@ The managed array experiment follows.
    away and a separate bounds-failure case.
 2. Introduce the smallest private helper interface needed for those tests.
    Use one numeric element type, a fixed length and explicit ownership.
-3. Route one frontend through it. CIL `double[]` is a useful candidate
+3. Route one frontend through it. A `double[]` array is a useful candidate
    because the element type and intended layout are explicit. Do not
    silently extend these semantics to arbitrary JavaScript arrays.
 4. Compare the hosted reference result, standalone guest value, helper call

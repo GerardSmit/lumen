@@ -128,7 +128,7 @@ impl Inspect<'_> {
 
     fn class(&self, v: &Value) -> Res<String> {
         let name = self.class_name(v)?;
-        let base = v.with_table(|t| t.proto.clone()).filter(|p| p.table_kind().is_some());
+        let base = v.read_table(|t| t.proto.clone()).filter(|p| p.table_kind().is_some());
         let parent = match base {
             Some(p) => self.constructor_name(&p)?,
             None => None,

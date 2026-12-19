@@ -73,15 +73,12 @@ class Tools:
         self.python = os.environ.get('CROSSTEST_PYTHON', 'python' if IS_WIN else 'python3')
         self.luau = os.environ.get('CROSSTEST_LUAU', 'luau')
         self.godot = os.environ.get('CROSSTEST_GODOT', 'godot')
-        self.dotnet = os.environ.get('CROSSTEST_DOTNET', 'dotnet')
         self.timeout = a.timeout
         self.jobs = a.jobs
         self.work = Path(a.work or os.environ.get('CROSSTEST_WORK') or Path(tempfile.gettempdir()) / 'lumen-crosstest')
         self.work.mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith('LUMEN_')}
         env['PYTHONDONTWRITEBYTECODE'] = '1'
-        env['DOTNET_CLI_TELEMETRY_OPTOUT'] = '1'
-        env['DOTNET_NOLOGO'] = '1'
         self.env = env
 
     def ref_cmd(self, lang, target):
@@ -91,9 +88,7 @@ class Tools:
             return [self.python, '-B', target.path]
         if lang == 'luau':
             return [self.luau, target.path]
-        if lang == 'gd':
-            return [self.godot, '--headless', '--script', str(HERE / 'godot_main.gd'), '--', target.path]
-        return [self.dotnet, target.path]
+        return [self.godot, '--headless', '--script', str(HERE / 'godot_main.gd'), '--', target.path]
 
 
 class Target:
@@ -180,49 +175,6 @@ def run_lumen(t, lang, target, cfg_env):
     return r
 
 
-# ---- C# batches ------------------------------------------------------------------------------
-
-CS_ERR = re.compile(r'([A-Za-z0-9_]+)\.cs\(\d+,\d+\): error (CS\d+: .*?)(?: \[|$)')
-
-
-def cs_build(t, slot, sources):
-    """Build `sources` (case name -> C# program) into one assembly in work/cs/<slot>; returns
-    case -> Target. Cases that do not compile get a Target with build_error set."""
-    d = t.work / 'cs' / slot
-    (d / 'src').mkdir(parents=True, exist_ok=True)
-    for case, src in sources.items():
-        (d / 'src' / f'{case}.cs').write_text(src.replace('namespace Prog;', f'namespace {case};', 1), encoding='utf-8')
-    base = (ROOT / 'crates' / 'lumen-cil' / 'tests' / 'corpus' / 'Prog.csproj').read_text(encoding='utf-8')
-    base = base.replace('<OutputType>Exe</OutputType>',
-                        '<OutputType>Exe</OutputType><AssemblyName>app</AssemblyName><StartupObject>Dispatch</StartupObject>')
-    failed = {}
-    good = list(sources)
-    for _ in range(4):
-        cases = '\n'.join(f'      case "{c}": {c}.P.Main(); break;' for c in good)
-        (d / 'Dispatch.cs').write_text(
-            'static class Dispatch {\n  public static void Main() {\n'
-            '    switch (System.Environment.GetEnvironmentVariable("CROSSTEST_CASE")) {\n'
-            f'{cases}\n    }}\n  }}\n}}\n', encoding='utf-8')
-        items = '\n'.join([f'    <Compile Include="src\\{c}.cs" />' for c in good] + ['    <Compile Include="Dispatch.cs" />'])
-        proj = re.sub(r'<ItemGroup>.*?</ItemGroup>', lambda _: f'<ItemGroup>\n{items}\n  </ItemGroup>', base, flags=re.S)
-        (d / 'app.csproj').write_text(proj, encoding='utf-8')
-        r = run_proc([t.dotnet, 'build', 'app.csproj', '-c', 'Release', '-o', 'out', '--nologo', '-v:q', '-clp:NoSummary'],
-                     t.env, 900, str(d))
-        if r.status == 'ok':
-            break
-        bad = {}
-        for m in CS_ERR.finditer(r.out + '\n' + r.err):
-            if m.group(1) in sources:
-                bad.setdefault(m.group(1), m.group(2))
-        if not bad:
-            msg = (r.out + r.err)[-2000:]
-            return {c: Target(d / 'out' / 'app.dll', c, 'C# build failed: ' + msg) for c in sources}
-        failed.update(bad)
-        good = [c for c in good if c not in bad]
-    dll = d / 'out' / 'app.dll'
-    return {c: Target(dll, c, f'C# compile error: {failed[c]}' if c in failed else None) for c in sources}
-
-
 # ---- execution -------------------------------------------------------------------------------
 
 class Outcome:
@@ -231,9 +183,6 @@ class Outcome:
 
 
 def prepare(t, lang, sources, slot='p'):
-    if lang == 'cs':
-        built = cs_build(t, slot, {f'C{i}': s for i, s in enumerate(sources)})
-        return [built[f'C{i}'] for i in range(len(sources))]
     out = []
     for i, s in enumerate(sources):
         d = t.work / 'run' / lang / slot / str(i)
@@ -473,9 +422,7 @@ def ref_info(t, lang):
             return first_line([t.python, '--version'])
         if lang == 'luau':
             return 'Luau CLI (' + Path(t.luau).name + ')'
-        if lang == 'gd':
-            return 'Godot ' + first_line([t.godot, '--headless', '--version'])
-        return '.NET SDK ' + first_line([t.dotnet, '--version'])
+        return 'Godot ' + first_line([t.godot, '--headless', '--version'])
     return cached(('ref', lang), version)
 
 
@@ -631,7 +578,7 @@ class Report:
             else:
                 out += [f'Raw program: `{e["raw"]}` (not minimized)', '']
             if e.get('src'):
-                fence = {'js': 'js', 'py': 'python', 'luau': 'lua', 'gd': 'gdscript', 'cs': 'csharp'}[lg]
+                fence = {'js': 'js', 'py': 'python', 'luau': 'lua', 'gd': 'gdscript'}[lg]
                 out += [f'```{fence}', e['src'].rstrip('\n'), '```', '']
             if e.get('expected') is not None:
                 out += ['Expected (reference):', '```', '\n'.join(e['expected'][:30]), '```',
@@ -717,7 +664,7 @@ def cmd_fuzz(t, args, report):
         seeds = per_lang[lg]
         hits, reffail = [], []
         t0 = time.time()
-        chunk = args.chunk if lg != 'cs' else max(args.chunk, 150)
+        chunk = args.chunk
         for k in range(0, len(seeds), chunk):
             part = seeds[k:k + chunk]
             srcs = [render.render(gen.generate(s, lg, args.disable)) for s in part]

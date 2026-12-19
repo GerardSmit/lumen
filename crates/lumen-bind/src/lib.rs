@@ -231,6 +231,10 @@
 //! Add `FromArg` / `IntoRet` impls for the host's own value types. Nothing in the macros
 //! changes for a new host.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
 mod convert;
 mod desc;
 #[cfg(feature = "freestanding")]
@@ -239,6 +243,8 @@ mod host;
 pub mod hosts;
 mod callback;
 mod record;
+#[cfg(feature = "signature")]
+pub mod signature;
 mod trace;
 mod types;
 mod views;
@@ -271,6 +277,7 @@ pub use views::{class_view, class_view_mut, register_class};
 pub mod __private {
     use super::*;
     pub use crate::host::__this as this;
+    pub use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 
     /// Autoref probes behind the `gc_trace` / `gc_clear` a `#[class]` generates: a field whose
     /// type implements [`Trace`] is reported, any other field is skipped (no trait bound on the

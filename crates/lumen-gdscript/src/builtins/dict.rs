@@ -146,6 +146,22 @@ pub mod dict_methods {
         ops::with_dict(&d.0, |x| x.val.as_deref().and_then(|t| t.builtin_id()).unwrap_or(vt::NIL))
     }
     #[op]
+    pub fn get_typed_key_class_name(d: DictArg) -> Value {
+        ops::with_dict(&d.0, |x| crate::builtins::array::typed_class_name(x.key.as_deref()))
+    }
+    #[op]
+    pub fn get_typed_value_class_name(d: DictArg) -> Value {
+        ops::with_dict(&d.0, |x| crate::builtins::array::typed_class_name(x.val.as_deref()))
+    }
+    #[op]
+    pub fn get_typed_key_script(d: DictArg) -> Value {
+        ops::with_dict(&d.0, |x| crate::builtins::array::typed_script(x.key.as_deref()))
+    }
+    #[op]
+    pub fn get_typed_value_script(d: DictArg) -> Value {
+        ops::with_dict(&d.0, |x| crate::builtins::array::typed_script(x.val.as_deref()))
+    }
+    #[op]
     pub fn is_same_typed(d: DictArg, dictionary: DictArg) -> bool {
         let a = ops::with_dict(&d.0, |x| (x.key.clone(), x.val.clone()));
         let b = ops::with_dict(&dictionary.0, |x| (x.key.clone(), x.val.clone()));

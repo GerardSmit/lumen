@@ -17,9 +17,12 @@ pub fn line_ranges(lines: &[u32]) -> Vec<(usize, usize, u32)> {
 }
 
 /// The instructions a line event can fire on: the first one, each one whose line differs from its
-/// predecessor's, and each jump target (`targets[i]`, may be shorter than `lines`).
+/// predecessor's, and each jump target (`targets[i]`, may be shorter than `lines`). An
+/// instruction on line 0 is on no line and starts none.
 pub fn line_starts(lines: &[u32], targets: &[bool]) -> Vec<bool> {
-    (0..lines.len()).map(|i| i == 0 || lines[i] != lines[i - 1] || targets.get(i).copied().unwrap_or(false)).collect()
+    (0..lines.len())
+        .map(|i| lines[i] != 0 && (i == 0 || lines[i] != lines[i - 1] || targets.get(i).copied().unwrap_or(false)))
+        .collect()
 }
 
 /// Whether executing an instruction on line `cur` is a line event. `candidate` is the
@@ -55,6 +58,7 @@ mod tests {
     fn starts_and_events() {
         let s = line_starts(&[1, 1, 2, 2], &[false, false, false, true]);
         assert_eq!(s, vec![true, false, true, true]);
+        assert_eq!(line_starts(&[0, 0, 3], &[false; 3]), vec![false, false, true]);
         assert!(line_event_due(true, 1, 2, false));
         assert!(!line_event_due(true, 2, 2, false));
         assert!(line_event_due(true, 2, 2, true));

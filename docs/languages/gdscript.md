@@ -25,7 +25,7 @@ script as Godot's GDScript test runner does and prints the runner's output forma
   run-time checks on typed operands, and pick specialised instructions; `COERCE` converts or
   checks values at typed boundaries (assignments, parameters, returns, typed collections).
   Constant expressions are folded (`const_eval`), including class, enum and preload constants.
-  `LUMEN_GD_DISASM=1` prints every compiled prototype.
+  `LUMEN_IR_LOG=1` prints the Lumen IR of each program and the bytecode written from it.
 
 ## Runtime
 

@@ -131,9 +131,9 @@ def driver(key, spec):
 def metadata(key, spec, build, bitcode, folder=None):
     if spec.get("format") == "lines":
         pins = read(DATA / "suites.json")
+        output.check_sources(folder, key, spec)
         return {"build": build, "set": key, "bitcode": bitcode,
-                "revisions": {lang: pins[lang]["content"] for lang in output.languages(spec)},
-                "assemblies": output.check_sources(folder, key, spec), **spec}
+                "revisions": {lang: pins[lang]["content"] for lang in output.languages(spec)}, **spec}
     return {"build": build, "suite": "test262", "revision": SOURCES["test262"][1],
             "set": key, "modes": list(MODES), "bitcode": bitcode, **spec}
 

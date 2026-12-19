@@ -8,9 +8,11 @@
 //! that picks its references out of the `&dyn Any` edges; the language-neutral containers below
 //! are provided here.
 
-use std::any::Any;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use core::any::Any;
+use core::cell::RefCell;
+use alloc::{boxed::Box, collections::{BTreeMap, VecDeque}, vec::Vec};
+#[cfg(feature = "std")]
+use std::collections::HashMap;
 
 /// Receives the references a value holds. The target is the host's own handle type (a
 /// `Value`, an object handle, ...); a host's visitor downcasts the ones it knows and ignores the
@@ -94,6 +96,7 @@ impl<T: Trace> Trace for RefCell<T> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<K: Trace, V: Trace, S> Trace for HashMap<K, V, S> {
     fn trace(&self, v: &mut dyn Visit) {
         for (k, x) in self {

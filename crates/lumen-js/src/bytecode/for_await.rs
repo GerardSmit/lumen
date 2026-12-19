@@ -1,4 +1,4 @@
-//! `for await (… of …)` on the bytecode VM.
+//! `for await (… of …)` in a function that Lumen IR wrote.
 //!
 //! The loop keeps three hidden slots: the iterator, its `next` method and a *state* number:
 //! `0` for an async iterator (each `next()` result is awaited, then unpacked), or, for a sync
@@ -7,21 +7,7 @@
 //! the sync iterator inside the wrapper's reaction job — closeOnRejection). The tree-walker's tick structure is reproduced exactly:
 //! an async-from-sync value settles through a `then` of its resolved promise and the loop's
 //! `Await` adds the outer tick.
-//!
-//! Emitted shape (the for-of arm of `Compiler::stmt`, plus the `Compiler` helpers below):
-//!
-//! ```text
-//! head: AsyncIterNext(it, next, st) Await AsyncIterResult(st) JumpIfFalse(exit)
-//!       <bind> PushHandler(body_pad) <body> PopHandler Jump(head)
-//! body_pad: <throw-mode AsyncIteratorClose, errors swallowed> rethrow
-//! exit: Pop
-//! ```
-//!
-//! A normal-mode close (`break`/`return`) is `AsyncCloseCall(it, st) JumpIfFalse(L) Await
-//! AsyncCloseCheck(st) L:` — no `return` method means no await at all.
-#[cfg(feature = "compiler")]
-use super::Compiler;
-use super::{Op, PushValue};
+use super::PushValue;
 use crate::interpreter::{Abrupt, Interp};
 use crate::value::Value;
 
@@ -214,51 +200,4 @@ pub(crate) fn close_check(
         return Err(i.throw("TypeError", "iterator result is not an object"));
     }
     Ok(())
-}
-
-#[cfg(feature = "compiler")]
-impl Compiler {
-    /// A normal-mode AsyncIteratorClose (a `break`/`return` leaving a `for await`).
-    pub(crate) fn emit_async_close(&mut self, it: u16, st: u16) {
-        self.emit(Op::AsyncCloseCall(it, st));
-        let jf = self.emit(Op::JumpIfFalse(0));
-        self.emit(Op::Await);
-        self.emit(Op::AsyncCloseCheck(st));
-        self.patch(jf);
-    }
-
-    /// Close the for-of iterator in slot `it` in normal mode (sync or async loop).
-    pub(crate) fn emit_iter_close(&mut self, it: u16) {
-        let st = self
-            .loops
-            .iter()
-            .rev()
-            .find(|c| c.foreach_iter == Some(it))
-            .and_then(|c| c.foreach_async);
-        match st {
-            Some(st) => self.emit_async_close(it, st),
-            None => {
-                self.emit(Op::IterCloseL(it));
-            }
-        }
-    }
-
-    /// The body's throw pad of a `for await`: the exception is on the stack. Close in throw
-    /// mode (the close's own errors are swallowed, but its awaits still happen) and rethrow.
-    pub(crate) fn emit_async_abort(&mut self, it: u16, st: u16) {
-        let exc = self.fresh_slot("%exc%");
-        self.emit(Op::StoreLocal(exc));
-        let push = self.emit(Op::PushHandler(0));
-        self.emit_async_close(it, st);
-        self.emit(Op::PopHandler);
-        self.emit(Op::LoadLocal(exc));
-        self.emit(Op::Throw);
-        let pad = self.ops.len() as u32;
-        if let Op::PushHandler(t) = &mut self.ops[push] {
-            *t = pad;
-        }
-        self.emit(Op::Pop);
-        self.emit(Op::LoadLocal(exc));
-        self.emit(Op::Throw);
-    }
 }

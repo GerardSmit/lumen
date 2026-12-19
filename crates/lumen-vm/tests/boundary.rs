@@ -13,15 +13,11 @@ const SHARED: &[&str] = &[
 
 /// The part of each frontend that writes Lumen IR.
 const FRONTENDS: &[&str] = &[
-    "lumen-cil/src/llvm/dynamic",
-    "lumen-cil/src/llvm/dynamic.rs",
-    "lumen-gdscript/src/dynamic",
-    "lumen-js/src/bytecode/shared/dynamic",
-    "lumen-js/src/bytecode/shared/dynamic.rs",
-    "lumen-luau/src/lang/dynamic.rs",
-    "lumen-pascal/src/dynamic.rs",
-    "lumen-py/src/import/dynamic",
-    "lumen-py/src/import/dynamic.rs",
+    "lumen-gdscript/src/ir",
+    "lumen-js/src/ir",
+    "lumen-luau/src/ir",
+    "lumen-pascal/src/ir",
+    "lumen-py/src/ir",
 ];
 
 const LANGUAGES: &[&str] = &[
@@ -32,8 +28,7 @@ const LANGUAGES: &[&str] = &[
 /// Frontends of the older compiler for closed numeric exports, which matches instruction sequences of
 /// one language. This list may only get shorter: new work goes through Lumen IR.
 const OLDER: &[&str] = &[
-    "lumen-cil/src/llvm.rs", "lumen-cil/src/llvm/collection.rs", "lumen-cil/src/llvm/control.rs", "lumen-cil/src/llvm/list.rs",
-    "lumen-cil/src/llvm/number_map.rs", "lumen-gdscript/src/image.rs", "lumen-js/src/bytecode/shared.rs",
+    "lumen-gdscript/src/image.rs", "lumen-js/src/bytecode/shared.rs",
     "lumen-js/src/bytecode/shared/class.rs", "lumen-js/src/bytecode/shared/managed.rs",
     "lumen-js/src/bytecode/shared/number_map.rs", "lumen-js/src/precompiled.rs", "lumen-luau/src/lang.rs",
     "lumen-luau/src/lang/control.rs", "lumen-pascal/src/cli.rs", "lumen-py/src/import.rs", "lumen-py/src/import/control.rs",

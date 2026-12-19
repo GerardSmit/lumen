@@ -18,11 +18,11 @@ use crate::exec::tier::{exit, ENTRY_BUDGET, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, E
 use crate::value::{VmValue, VALUE_LAYOUT};
 use std::rc::Rc;
 
+use super::emit;
+pub(super) use super::emit::{fcc, icc};
 mod facts;
 pub(super) use facts::plain_regs;
 mod inline;
-#[cfg(feature = "llvm")]
-mod kernel;
 mod math;
 pub(super) use math::math_inline;
 mod memory;
@@ -30,8 +30,6 @@ mod params;
 mod record;
 mod scalar;
 pub(super) use scalar::{int_binary, narrow64};
-#[cfg(feature = "llvm")]
-pub(super) use scalar::{bitcast_target, float_compare, int_cast, int_result, negate, scalar_math, scalar_repr};
 mod splice;
 mod table;
 
@@ -159,8 +157,6 @@ struct Tr<'a, 'f, L: Lang> {
     /// The instruction being translated brought `facts` up to date itself.
     keep_tags: bool,
     fixed: Vec<(usize, super::FixedSlot)>,
-    #[cfg(feature = "llvm")]
-    kernels: Option<&'a super::llvm::KernelCalls>,
     kv: Vec<Kind>,
     blocks: Vec<Option<Block>>,
     /// Exit blocks by the unboxed registers they write back.
@@ -209,7 +205,6 @@ pub(super) fn assumed<L: Lang>(
     p: &Proto<L>,
     spec: &JitSpec,
     h: &Hints<'_, L::Value>,
-    effects: Option<&analyze::Effects<'_>>,
 ) -> Result<(Analysis, Vec<u32>, Vec<u32>, Vec<u32>), String> {
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
@@ -221,7 +216,6 @@ pub(super) fn assumed<L: Lang>(
     nums.sort_unstable();
     let assume = Assume {
         regs: h.regs,
-        effects,
         header: h.header,
         widen_pcs: &mut widen,
         int_pcs: &ints,
@@ -260,26 +254,6 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
 pub(super) fn build_region<L: Lang>(
     p: &Proto<L>, h: &Hints<'_, L::Value>, region: Option<&Region>,
 ) -> Result<(Function, Rest), String> {
-    build_with_kernels(
-        p,
-        h,
-        region,
-        #[cfg(feature = "llvm")]
-        None,
-        #[cfg(feature = "llvm")]
-        false,
-    )
-}
-
-pub(super) fn build_with_kernels<L: Lang>(
-    p: &Proto<L>,
-    h: &Hints<'_, L::Value>,
-    region: Option<&Region>,
-    #[cfg(feature = "llvm")]
-    kernels: Option<&super::llvm::KernelCalls>,
-    #[cfg(feature = "llvm")]
-    trace_entries: bool,
-) -> Result<(Function, Rest), String> {
     let spec = L::JIT.ok_or("no JIT spec")?;
     if L::HAS_INT && spec.int_tag.is_none() {
         return Err("no integer tag".into());
@@ -288,7 +262,7 @@ pub(super) fn build_with_kernels<L: Lang>(
         return Err(format!("{} registers", p.max_stack));
     }
     let h_exit_pcs = h.exit_pcs.clone();
-    let (an, widen, ints, nums) = assumed(p, &spec, h, None)?;
+    let (an, widen, ints, nums) = assumed(p, &spec, h)?;
     let mut func = Function::new(format!("vm:{}", p.name), Signature::new(vec![PTR], vec![Type::I64]));
     func.reserve(p.code.len() * INSTS_PER_WORD);
     let mut fb = FunctionBuilder::new(&mut func);
@@ -338,8 +312,6 @@ pub(super) fn build_with_kernels<L: Lang>(
         back,
         keep_tags: false,
         fixed: h.slots.clone(),
-        #[cfg(feature = "llvm")]
-        kernels,
         kv: vec![Kind::Boxed; n],
         blocks: vec![None; nblocks],
         tails: Vec::new(),
@@ -366,11 +338,6 @@ pub(super) fn build_with_kernels<L: Lang>(
         spliced: 0,
         failed: None,
     };
-    #[cfg(feature = "llvm")]
-    if trace_entries {
-        let f = tr.helper(super::llvm::stats::observe::<L> as *const () as usize, &[PTR], None);
-        tr.fb.call_fn(f, &[frame]);
-    }
     tr.reload();
     // A loop that leaves native code on every iteration (a generator's `yield`) would pay an
     // entry and an exit per iteration: it gets no entry and stays interpreted when resumed.
@@ -1351,8 +1318,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.brif(is_i, ib, &[], next, &[]);
             self.fb.switch_to_block(ib);
             let x = self.payload_i32(r);
-            let z = self.i32c(0);
-            let v = self.fb.icmp(IntCC::Ne, x, z);
+            let v = emit::int_truth(&mut self.fb, x);
             self.fb.jump(join, &[v]);
             self.fb.switch_to_block(next);
         }
@@ -1365,10 +1331,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Truthiness of an unboxed integer as I32 0 / 1.
     fn int_truth(&mut self, x: V) -> V {
         match self.spec.truth_of(self.int_tag()) {
-            Truth::Nonzero | Truth::NonzeroNotNan => {
-                let z = self.i64c(0);
-                self.fb.icmp(IntCC::Ne, x, z)
-            }
+            Truth::Nonzero | Truth::NonzeroNotNan => emit::int_truth(&mut self.fb, x),
             Truth::False => self.i32c(0),
             _ => self.i32c(1),
         }
@@ -1377,16 +1340,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         Some(match self.spec.truth_of(self.spec.num_tag) {
             Truth::True => self.i32c(1),
             Truth::False => self.i32c(0),
-            Truth::Nonzero => {
-                let z = self.fb.f64const(0.0);
-                self.fb.fcmp(FloatCC::Ne, x, z)
-            }
-            Truth::NonzeroNotNan => {
-                let z = self.fb.f64const(0.0);
-                let nz = self.fb.fcmp(FloatCC::Ne, x, z);
-                let ord = self.fb.fcmp(FloatCC::Eq, x, x);
-                self.fb.binary(BinaryOp::Band, nz, ord)
-            }
+            Truth::Nonzero => emit::float_truth(&mut self.fb, x, false),
+            Truth::NonzeroNotNan => emit::float_truth(&mut self.fb, x, true),
             _ => return None,
         })
     }
@@ -1487,7 +1442,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                     Kind::Int if self.spec.num_ints => {
                         let f = self.payload_f64(r);
                         let bounds = self.an.entry_ints[e].iter().find(|&&(er, _)| er as usize == r).map(|&(_, b)| b);
-                        let i = self.num_int(f, bounds.unwrap_or((-(1 << 53), 1 << 53)), fail);
+                        let (lo, hi) = bounds.unwrap_or((-emit::EXACT, emit::EXACT));
+                        let i = emit::integer_within(&mut self.fb, f, lo, hi, fail);
                         // Negative zero is no integer.
                         let bits = self.payload_i64(r);
                         let nz = self.i64c(i64::MIN);
@@ -1723,29 +1679,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         s
     }
 
-    /// The integer within `bounds` the number `f` is (else to `miss`). Negative zero passes as
-    /// zero.
-    fn num_int(&mut self, f: V, bounds: (i64, i64), miss: Block) -> V {
-        let i = self.fb.convert(ConvOp::ToSintSat, Type::I64, f);
-        let back = self.fb.convert(ConvOp::FromSint, Type::F64, i);
-        let exact = self.fb.fcmp(FloatCC::Eq, back, f);
-        self.guard_or(exact, miss);
-        let lo = self.i64c(bounds.0);
-        let t = self.fb.binary(BinaryOp::Isub, i, lo);
-        let span = self.i64c(bounds.1 - bounds.0);
-        let ok = self.fb.icmp(IntCC::Ule, t, span);
-        self.guard_or(ok, miss);
-        i
-    }
-
-    /// Whether integer `i` is within the magnitude a number keeps exact (2^53).
-    fn num_int_range(&mut self, i: V) -> V {
-        let lim = self.i64c(1 << 53);
-        let t = self.fb.binary(BinaryOp::Iadd, i, lim);
-        let top = self.i64c(1 << 54);
-        self.fb.icmp(IntCC::Ule, t, top)
-    }
-
     fn op(&mut self, pc: usize, insn: &Insn, region: Option<&Region>) -> Result<(), String> {
         let Some(op) = insn.op() else {
             return self.ext(pc, insn);
@@ -1965,13 +1898,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 };
                 let aop = ArithOp::of(op).ok_or("arith")?;
                 let z = if self.spec.is_ieee(aop) {
-                    let bop = match aop {
-                        ArithOp::Add => BinaryOp::Fadd,
-                        ArithOp::Sub => BinaryOp::Fsub,
-                        ArithOp::Mul => BinaryOp::Fmul,
-                        ArithOp::Div => BinaryOp::Fdiv,
-                        _ => return Err(format!("{aop:?} is not an IEEE operation")),
-                    };
+                    let bop = emit::float_op(aop).ok_or_else(|| format!("{aop:?} is not an IEEE operation"))?;
                     self.fb.binary(bop, x, y)
                 } else if let (ArithOp::Mod, Some(fm)) = (aop, self.spec.float_mod) {
                     self.float_mod(pc, fm, x, y)
@@ -2123,10 +2050,6 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.exit(pc, EXIT_RESUME);
                     return Ok(());
                 }
-                #[cfg(feature = "llvm")]
-                if self.kernels.is_some() && self.kernel_call(pc, a)? {
-                    return Ok(());
-                }
                 if self.spec.call.is_some() {
                     if b == 0 || !self.inline_memory_call(pc, a, b - 1, c, region)? {
                         self.direct_call(pc, a, b.checked_sub(1), c);
@@ -2150,19 +2073,19 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
-                let go = self.int_in_range(step, i, lim);
+                let go = emit::within_limit(&mut self.fb, step, i, lim, true);
                 self.branch(go, next, insn.target(pc).ok_or("for target")?);
             }
             Op::ForNLoop if analyze::int_loop(&self.kv, a, !self.widened(pc), self.int_fb(pc)) && self.int_index(a + 2, pc) => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
-                let (n, ov) = self.checked_i64(CheckedOp::IaddOv, i, step);
+                let (n, ov) = emit::checked(&mut self.fb, CheckedOp::IaddOv, i, step);
                 let out = self.to(next);
                 let no = self.fb.create_block();
                 self.fb.brif(ov, out, &[], no, &[]);
                 self.fb.switch_to_block(no);
-                let go = self.int_in_range(step, n, lim);
+                let go = emit::within_limit(&mut self.fb, step, n, lim, true);
                 let cont = self.fb.create_block();
                 self.fb.brif(go, cont, &[], out, &[]);
                 self.fb.switch_to_block(cont);
@@ -2173,7 +2096,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let lim = self.num_in(a, pc);
                 let step = self.num_in(a + 1, pc);
                 let i = self.num_in(a + 2, pc);
-                let go = self.in_range(step, i, lim);
+                let go = emit::within_limit(&mut self.fb, step, i, lim, true);
                 self.branch(go, next, insn.target(pc).ok_or("for target")?);
             }
             Op::ForNLoop => {
@@ -2182,7 +2105,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let step = self.num_in(a + 1, pc);
                 let i = self.num_in(a + 2, pc);
                 let n = self.fb.binary(BinaryOp::Fadd, i, step);
-                let go = self.in_range(step, n, lim);
+                let go = emit::within_limit(&mut self.fb, step, n, lim, true);
                 let cont = self.fb.create_block();
                 let out = self.to(next);
                 self.fb.brif(go, cont, &[], out, &[]);
@@ -2228,38 +2151,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
-    /// `l op r` on I64, wrapping, and whether it overflowed (I32 0 / 1). A product counts as
-    /// overflowing unless both operands fit in 32 bits.
-    fn checked_i64(&mut self, op: CheckedOp, l: V, r: V) -> (V, V) {
-        match op {
-            CheckedOp::IaddOv | CheckedOp::IsubOv => self.fb.checked_binary(op, l, r),
-            CheckedOp::ImulOv => {
-                let z = self.fb.binary(BinaryOp::Imul, l, r);
-                let bias = self.i64c(1 << 31);
-                let max = self.i64c(u32::MAX as i64);
-                let mut wide = None;
-                for v in [l, r] {
-                    let biased = self.fb.binary(BinaryOp::Iadd, v, bias);
-                    let ne = self.fb.icmp(IntCC::Ugt, biased, max);
-                    wide = Some(match wide {
-                        None => ne,
-                        Some(w) => self.fb.binary(BinaryOp::Bor, w, ne),
-                    });
-                }
-                (z, wide.expect("operands"))
-            }
-        }
-    }
-
-    /// [`Tr::in_range`] on integers.
-    fn int_in_range(&mut self, step: V, i: V, lim: V) -> V {
-        let z = self.i64c(0);
-        let up = self.fb.icmp(IntCC::Sgt, step, z);
-        let le = self.fb.icmp(IntCC::Sle, i, lim);
-        let ge = self.fb.icmp(IntCC::Sge, i, lim);
-        self.fb.select(up, le, ge)
-    }
-
     /// An unboxed register that is not a number (a bool or an integer): no inline float path.
     fn unboxed_other(&self, r: usize) -> bool {
         match self.kind(r) {
@@ -2300,9 +2191,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         };
         let (l, r) = y.expect("operands");
-        let (z, ov) = self.checked_i64(cop, l, r);
-        let one = self.i32c(1);
-        let ok = self.fb.binary(BinaryOp::Bxor, ov, one);
+        let (z, ov) = emit::checked(&mut self.fb, cop, l, r);
+        let ok = emit::not(&mut self.fb, ov);
         match self.undoable(op, a, b, c) {
             Some(add) => self.deopt_unless_undo(ok, pc, a, z, r, add),
             None => self.deopt_unless(ok, pc),
@@ -2339,9 +2229,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let z = if in_range {
                     self.fb.binary(BinaryOp::Imul, x, y)
                 } else {
-                    let (z, ov) = self.checked_i64(CheckedOp::ImulOv, x, y);
-                    let one = self.i32c(1);
-                    ok = Some(self.fb.binary(BinaryOp::Bxor, ov, one));
+                    let (z, ov) = emit::checked(&mut self.fb, CheckedOp::ImulOv, x, y);
+                    ok = Some(emit::not(&mut self.fb, ov));
                     z
                 };
                 if !no_neg_zero {
@@ -2359,7 +2248,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         };
         if !in_range {
-            let inr = self.num_int_range(z);
+            let inr = emit::exact_range(&mut self.fb, z);
             ok = Some(match ok {
                 Some(o) => self.fb.binary(BinaryOp::Band, o, inr),
                 None => inr,
@@ -2389,39 +2278,15 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `x % y` on floats per [`FloatMod`] (`JitSpec::float_mod`), as F64.
     fn float_mod(&mut self, pc: usize, fm: FloatMod, x: V, y: V) -> V {
         if fm == FloatMod::Floored {
-            let q = self.fb.binary(BinaryOp::Fdiv, x, y);
-            let f = self.fb.unary(UnaryOp::Floor, q);
-            let p = self.fb.binary(BinaryOp::Fmul, f, y);
-            return self.fb.binary(BinaryOp::Fsub, x, p);
+            return emit::float_floor_mod(&mut self.fb, x, y);
         }
         // Operands that are integers of magnitude at most 2^53 (so `Srem` is `fmod` exactly) take
         // the integer remainder; a zero result has the dividend's sign. Everything else (fractions,
         // NaN, infinities, a zero divisor) is the helper's.
-        let xi = self.fb.convert(ConvOp::ToSintSat, Type::I64, x);
-        let yi = self.fb.convert(ConvOp::ToSintSat, Type::I64, y);
-        let xb = self.fb.convert(ConvOp::FromSint, Type::F64, xi);
-        let yb = self.fb.convert(ConvOp::FromSint, Type::F64, yi);
-        let zero = self.i64c(0);
-        let mut ok = self.fb.fcmp(FloatCC::Eq, xb, x);
-        let yexact = self.fb.fcmp(FloatCC::Eq, yb, y);
-        let xr = self.num_int_range(xi);
-        let yr = self.num_int_range(yi);
-        let ynz = self.fb.icmp(IntCC::Ne, yi, zero);
-        for c in [yexact, xr, yr, ynz] {
-            ok = self.fb.binary(BinaryOp::Band, ok, c);
-        }
-        let fast = self.fb.create_block();
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let res = self.fb.append_block_param(join, Type::F64);
-        self.fb.brif(ok, fast, &[], slow, &[]);
-        self.fb.switch_to_block(fast);
-        let r = self.fb.binary(BinaryOp::Srem, xi, yi);
-        let rf = self.fb.convert(ConvOp::FromSint, Type::F64, r);
-        let z0 = self.fb.f64const(0.0);
-        let signed_zero = self.fb.binary(BinaryOp::Fcopysign, z0, x);
-        let is_zero = self.fb.icmp(IntCC::Eq, r, zero);
-        let z = self.fb.select(is_zero, signed_zero, rf);
+        let z = emit::float_rem_whole(&mut self.fb, x, y, slow);
         self.fb.jump(join, &[z]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
@@ -2440,40 +2305,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         } else {
             self.int_in(c, pc)
         };
-        let zero = self.i64c(0);
-        let nonzero = self.fb.icmp(IntCC::Ne, y, zero);
-        self.deopt_unless(nonzero, pc);
         let rem = ArithOp::of(op) == Some(ArithOp::Mod);
-        if !rem || d.checked_rem {
-            let min = self.i64c(i64::MIN);
-            let minus1 = self.i64c(-1);
-            let xm = self.fb.icmp(IntCC::Eq, x, min);
-            let ym = self.fb.icmp(IntCC::Eq, y, minus1);
-            let ov = self.fb.binary(BinaryOp::Band, xm, ym);
-            let one = self.i32c(1);
-            let ok = self.fb.binary(BinaryOp::Bxor, ov, one);
-            self.deopt_unless(ok, pc);
-        }
-        let r = self.fb.binary(BinaryOp::Srem, x, y);
-        let q = (!rem).then(|| self.fb.binary(BinaryOp::Sdiv, x, y));
-        let z = match d.round {
-            IntRound::Trunc => q.unwrap_or(r),
-            IntRound::Floor => {
-                // The remainder is nonzero with the divisor's opposite sign: round down.
-                let rz = self.fb.icmp(IntCC::Ne, r, zero);
-                let sx = self.fb.binary(BinaryOp::Bxor, r, y);
-                let neg = self.fb.icmp(IntCC::Slt, sx, zero);
-                let adj = self.fb.binary(BinaryOp::Band, rz, neg);
-                let adj = self.fb.convert(ConvOp::Uext, Type::I64, adj);
-                match q {
-                    Some(q) => self.fb.binary(BinaryOp::Isub, q, adj),
-                    None => {
-                        let m = self.fb.binary(BinaryOp::Imul, adj, y);
-                        self.fb.binary(BinaryOp::Iadd, r, m)
-                    }
-                }
-            }
+        let defined = emit::division_defined(&mut self.fb, x, y, !rem || d.checked_rem);
+        self.deopt_unless(defined, pc);
+        let round = match d.round {
+            IntRound::Trunc => emit::Round::Trunc,
+            IntRound::Floor => emit::Round::Floor,
         };
+        let z = emit::int_divide(&mut self.fb, x, y, !rem, round);
         self.store_int(a, z)
     }
 
@@ -2510,7 +2349,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::Sub | Op::SubK => CheckedOp::IsubOv,
             _ => CheckedOp::ImulOv,
         };
-        let (z, ov) = self.checked_i64(cop, x, y);
+        let (z, ov) = emit::checked(&mut self.fb, cop, x, y);
         let done = self.fb.create_block();
         self.fb.brif(ov, slow, &[], done, &[]);
         self.fb.switch_to_block(done);
@@ -2519,15 +2358,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic_join(pc, insn, join)
-    }
-
-    /// `step > 0 ? i <= lim : i >= lim` as I32.
-    fn in_range(&mut self, step: V, i: V, lim: V) -> V {
-        let z = self.fb.f64const(0.0);
-        let up = self.fb.fcmp(FloatCC::Gt, step, z);
-        let le = self.fb.fcmp(FloatCC::Le, i, lim);
-        let ge = self.fb.fcmp(FloatCC::Ge, i, lim);
-        self.fb.select(up, le, ge)
     }
 
     /// Split on whether registers `x` and `y` (each a number or boxed) both hold numbers:
@@ -2933,12 +2763,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let miss = self.fb.create_block();
         let a = self.source(x, tag, MemKind::F32, miss);
         let b = self.source(y, tag, MemKind::F32, miss);
-        let bop = match op {
-            Op::AddF32 => BinaryOp::Fadd,
-            Op::SubF32 => BinaryOp::Fsub,
-            Op::MulF32 => BinaryOp::Fmul,
-            Op::DivF32 => BinaryOp::Fdiv,
-            _ => {
+        let bop = match ArithOp::of(op).and_then(emit::float_op) {
+            Some(bop) => bop,
+            None => {
                 // A dividend smaller than the divisor is the remainder.
                 let (m, n) = (self.fb.unary(UnaryOp::Fabs, a), self.fb.unary(UnaryOp::Fabs, b));
                 let smaller = self.fb.fcmp(FloatCC::Lt, m, n);
@@ -2983,18 +2810,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let b = self.source(y, tag, MemKind::I32, miss);
         let z = match op {
             I32Op::Div | I32Op::Rem | I32Op::DivUn | I32Op::RemUn => {
-                let zero = self.i32c(0);
-                let mut ok = self.fb.icmp(IntCC::Ne, b, zero);
-                if matches!(op, I32Op::Div | I32Op::Rem) {
-                    let min = self.i32c(i32::MIN as i64);
-                    let m1 = self.i32c(-1);
-                    let is_min = self.fb.icmp(IntCC::Eq, a, min);
-                    let is_m1 = self.fb.icmp(IntCC::Eq, b, m1);
-                    let both = self.fb.binary(BinaryOp::Band, is_min, is_m1);
-                    let one = self.i32c(1);
-                    let fine = self.fb.binary(BinaryOp::Bxor, both, one);
-                    ok = self.fb.binary(BinaryOp::Band, ok, fine);
-                }
+                let ok = emit::division_defined(&mut self.fb, a, b, matches!(op, I32Op::Div | I32Op::Rem));
                 self.guard_or(ok, miss);
                 let bop = match op {
                     I32Op::Div => BinaryOp::Sdiv,
@@ -3116,8 +2932,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let z = self.fb.binary(bop, xv, yv);
             return self.store_int(dst, z);
         }
-        let max = self.i64c(63);
-        let ok = self.fb.icmp(IntCC::Ule, yv, max);
+        let ok = emit::shift_count_in_range(&mut self.fb, Type::I64, yv);
         let fast = self.fb.create_block();
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
@@ -3625,9 +3440,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 // compare, then the plain truncation, which is exact there); anything else,
                 // NaN included, takes the modular reduction off the hot path.
                 let f = self.num_unguarded(r);
-                let mag = self.fb.unary(UnaryOp::Fabs, f);
-                let lim = self.fb.f64const(9223372036854775808.0);
-                let ok = self.fb.fcmp(FloatCC::Lt, mag, lim);
+                let ok = emit::magnitude_below(&mut self.fb, f, 9223372036854775808.0);
                 let (fast, slow, join) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
                 let res = self.fb.append_block_param(join, Type::I32);
                 self.fb.brif(ok, fast, &[], slow, &[]);
@@ -3959,28 +3772,6 @@ pub(super) fn int_cc(op: I32Op) -> IntCC {
         I32Op::LeUn => IntCC::Ule,
         I32Op::GtUn => IntCC::Ugt,
         _ => IntCC::Uge,
-    }
-}
-
-pub(super) fn icc(c: CmpOp) -> IntCC {
-    match c {
-        CmpOp::Eq => IntCC::Eq,
-        CmpOp::Ne => IntCC::Ne,
-        CmpOp::Lt => IntCC::Slt,
-        CmpOp::Le => IntCC::Sle,
-        CmpOp::Gt => IntCC::Sgt,
-        CmpOp::Ge => IntCC::Sge,
-    }
-}
-
-pub(super) fn fcc(c: CmpOp) -> FloatCC {
-    match c {
-        CmpOp::Eq => FloatCC::Eq,
-        CmpOp::Ne => FloatCC::Ne,
-        CmpOp::Lt => FloatCC::Lt,
-        CmpOp::Le => FloatCC::Le,
-        CmpOp::Gt => FloatCC::Gt,
-        CmpOp::Ge => FloatCC::Ge,
     }
 }
 

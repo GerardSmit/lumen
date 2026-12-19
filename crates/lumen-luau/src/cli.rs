@@ -101,6 +101,8 @@ pub fn run(args: &[String]) -> i32 {
 pub fn run_command(cmd: Command) -> i32 {
     let mut rt = Runtime::new();
     install_cli_extensions(&mut rt);
+    // Upstream's CLI runs every script in a sandboxed thread (`luaL_sandbox`, `luaL_sandboxthread`).
+    rt.sandbox();
     let (src, chunk, arg0) = match &cmd.source {
         Source::Repl => return repl(&mut rt),
         Source::File(path) => match std::fs::read(path) {
@@ -184,7 +186,7 @@ pub fn error_report(rt: &Runtime, e: &LuauError) -> String {
 /// `--disasm`: print the bytecode of `src` and its nested functions.
 pub fn disasm(rt: &Runtime, src: &[u8], chunk: &str) -> i32 {
     let compiled = crate::parser::parse(src, chunk).map_err(|e| (e.line, e.msg)).and_then(|body| {
-        crate::compile::compile_with::<Runtime>(&body, chunk, &rt.compile_opts).map_err(|e| (e.line, e.msg))
+        crate::lang::compile_body(&body, chunk, &rt.compile_opts).map_err(|e| (e.line, e.msg))
     });
     match compiled {
         Ok(p) => {

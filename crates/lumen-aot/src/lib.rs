@@ -128,10 +128,6 @@ pub mod build {
     #[cfg(feature = "bundle")]
     use std::path::{Path, PathBuf};
 
-    /// Apply the bundler's BOM handling and offset-preserving TS erasure.
-    #[cfg(feature = "aot-script")]
-    pub use crate::walk::read as read_script;
-
     #[cfg(feature = "bundle")]
     pub use crate::walk::{bundle_visiting, bundle_with, Bundle};
 

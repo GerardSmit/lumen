@@ -9,8 +9,7 @@ previous implementation.
 
 1. **JS on the shared loop.** The JS-specific loop's JIT and native AOT tier are deleted; compiled
    JS runs on the shared loop and JIT (see [languages/js.md](languages/js.md)). Open items:
-   - generators, async functions and derived constructors on the shared coroutine support (they
-     run on the JS stack VM, `bytecode::drive_vm`, which goes once nothing needs it);
+   - (done) generators, async functions and derived constructors run through Lumen IR;
    - the shared-JIT rows marked "no" or "partial" in [lumen-vm.md](lumen-vm.md#mechanisms-of-the-deleted-js-jit-shared-jit-status)
      (calls not run in place, general inlining, `Math` and string intrinsics, typed arrays,
      collection methods).

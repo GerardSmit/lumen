@@ -124,26 +124,6 @@ const PURE: &[(&str, NativeFn, F64Op)] = &[
     ("atan2", nf_math_atan2, F64Op::Call2(atan2)),
 ];
 
-/// The hosted compiler and the closed compiler must agree on which
-/// properties really name pure functions. The latter also resolves the
-/// exact target ABI rather than serializing a hosted function pointer.
-#[cfg(feature = "aot-builtins")]
-pub(crate) fn closed_name(name: &str) -> Option<&str> {
-    if name != "hypot" && !PURE.iter().any(|&(n, _, _)| n == name) {
-        return None;
-    }
-    Some(match name {
-        "sign" => "js_sign",
-        "clz32" => "js_clz32",
-        "imul" => "js_imul",
-        "pow" => "js_pow",
-        "round" => "js_round",
-        "min" => "minimum",
-        "max" => "maximum",
-        name => name,
-    })
-}
-
 #[cfg(feature = "compiler")]
 fn math_table() -> MathTable {
     let fns: Vec<(usize, MathFn)> = PURE.iter().map(|&(_, f, op)| (f as usize, MathFn::new(op))).collect();

@@ -16,7 +16,6 @@ lumen-py = { path = "../lumen-py", default-features = false, optional = true }
 lumen-luau = { path = "../lumen-luau", default-features = false, optional = true }
 lumen-gdscript = { path = "../lumen-gdscript", default-features = false, optional = true }
 lumen-pascal = { path = "../lumen-pascal", default-features = false, optional = true }
-lumen-cil = { path = "../lumen-cil", default-features = false, optional = true }
 lumen-dap = { path = "../lumen-dap", default-features = false, optional = true }
 lumen-host = { path = "../lumen-host", default-features = false, optional = true }
 lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler"], optional = true }
@@ -27,8 +26,8 @@ lumen-html-js = { path = "../lumen-html-js", default-features = false, optional 
 lumen-html-text = { path = "../lumen-html-text", default-features = false, features = ["std"], optional = true }
 lumen-aot = { path = "../lumen-aot", default-features = false, optional = true }
 lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
+lumen-llvm = { path = "../lumen-llvm", default-features = false, optional = true }
 lumen-crypto = { path = "../lumen-crypto", default-features = false, features = ["native-signature"], optional = true }
-lumen-bind = { path = "../lumen-bind", default-features = false, optional = true }
 serialport = { version = "4.10", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -39,9 +38,9 @@ lumen-os = { path = "../lumen-os", default-features = false, features = ["child"
 
 [features]
 default = [
-    "js", "py", "luau", "gdscript", "pascal", "cil", "dap",
+    "js", "py", "luau", "gdscript", "pascal", "dap",
     "llvm", "aot", "link", "signing", "transport",
-    "jit", "interop", "typed", "intl", "repl", "full-host", "render", "precompile",
+    "jit", "typed", "intl", "repl", "full-host", "render", "precompile",
     "napi", "bun", "http2", "cluster", "dgram", "wasi",
     "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto",
 ]
@@ -51,73 +50,20 @@ py = ["dep:lumen-py", "lumen-dap?/python"]
 luau = ["dep:lumen-luau", "lumen-dap?/luau"]
 gdscript = ["dep:lumen-gdscript"]
 pascal = ["dep:lumen-pascal"]
-cil = ["dep:lumen-cil"]
 dap = ["dep:lumen-dap"]
 
 # Compiler drivers share a project parser and the data-only bundle description.
-# Only a JS frontend needs the module walker. Loading bitcode and writing
-# objects through LLVM need neither a native image stub nor a system linker.
+# Only a JS frontend needs the module walker. Writing objects through LLVM
+# needs neither a native image stub nor a system linker.
 compile = ["dep:lumen-aot", "dep:serde", "dep:serde_json", "dep:toml"]
 llvm = [
-    "compile", "jit", "lumen-codegen/llvm", "lumen-bind/freestanding", "lumen-vm/llvm",
-    "lumen-runtime?/llvm", "lumen-repl?/llvm", "lumen-dap?/llvm", "lumen-py?/llvm", "lumen-luau?/llvm",
-    "lumen-gdscript?/llvm", "lumen-pascal?/llvm", "lumen-cil?/llvm",
+    "compile", "jit", "dep:lumen-codegen", "dep:lumen-llvm", "lumen-vm/llvm", "lumen-vm/aot-dynamic-lowering",
+    "lumen-js?/aot-dynamic", "lumen-py?/aot-dynamic", "lumen-luau?/aot-dynamic",
+    "lumen-gdscript?/aot-dynamic", "lumen-pascal?/aot-dynamic",
 ]
 # Pack independent loop recurrences for standalone SIMD targets only.
 llvm-loop-simd = ["llvm", "lumen-vm/llvm-loop-simd"]
-# Standalone, declaration-free JS/TS scripts with typed host bindings.
-llvm-script = ["llvm", "js", "lumen-aot/aot-script", "lumen-vm/aot-literal-calls"]
-llvm-builtins = [
-    "llvm", "lumen-js?/aot-builtins", "lumen-py?/aot-builtins",
-    "lumen-luau?/aot-builtins", "lumen-gdscript?/aot-builtins", "lumen-pascal?/aot-builtins",
-]
-llvm-integers = ["llvm", "lumen-pascal?/aot-integers"]
-# Freestanding scripts can have two UTF-8 sinks and an exact decimal sink.
-llvm-stream = [
-    "llvm", "lumen-bind/integer-output", "lumen-vm/aot-stream",
-    "lumen-py?/aot-stream", "lumen-pascal?/aot-stream",
-]
-llvm-output = [
-    "llvm", "lumen-bind/integer-output", "lumen-vm/aot-output",
-    "lumen-cil?/aot-output", "lumen-gdscript?/aot-output",
-]
-llvm-fnptr = ["llvm", "lumen-cil?/aot-fnptr"]
-
-# Compile a managed entry point for selected frontends without linking
-# target-side services into the CLI.
-# Only selected frontends receive the new closed numeric collection path.
-llvm-number-map = [
-    "llvm-managed", "lumen-vm/aot-map-lowering", "lumen-js?/aot-map-lowering",
-    "lumen-cil?/aot-map-lowering",
-]
-# A closed CIL list reuses array storage. Only reductions need extra target code.
-llvm-list = ["llvm-managed", "lumen-cil?/aot-list-lowering"]
-llvm-linq = ["llvm-list", "lumen-cil?/aot-linq"]
-# Structured calls and exceptions are optional additions to storage lowering.
-llvm-control = [
-    "llvm-managed", "lumen-vm/aot-control", "lumen-js?/aot-control",
-    "lumen-luau?/aot-control", "lumen-gdscript?/aot-control", "lumen-py?/aot-control",
-    "lumen-cil?/aot-control", "lumen-pascal?/aot-control",
-]
-llvm-delegation = [
-    "llvm-suspension", "lumen-vm/aot-delegation", "lumen-js?/aot-delegation",
-    "lumen-py?/aot-delegation", "lumen-luau?/aot-delegation",
-]
-llvm-suspension = [
-    "llvm-managed", "lumen-vm/aot-suspension", "lumen-js?/aot-suspension",
-    "lumen-cil?/aot-suspension", "lumen-py?/aot-suspension", "lumen-luau?/aot-suspension", "lumen-gdscript?/aot-suspension",
-]
-# Whole programs whose types are known at run time only.
-llvm-dynamic = [
-    "llvm-managed", "lumen-vm/aot-dynamic-lowering", "lumen-cil?/aot-dynamic", "lumen-js?/aot-dynamic",
-    "lumen-luau?/aot-dynamic", "lumen-py?/aot-dynamic", "lumen-gdscript?/aot-dynamic", "lumen-pascal?/aot-dynamic",
-]
-llvm-dynamic-normalize = ["llvm-dynamic", "lumen-cil?/aot-normalize"]
-llvm-managed = [
-    "llvm", "lumen-vm/aot-lowering", "lumen-cil?/aot-lowering", "lumen-js?/aot-lowering",
-    "lumen-luau?/aot-lowering", "lumen-py?/aot-lowering", "lumen-gdscript?/aot-lowering",
-    "lumen-pascal?/aot-lowering",
-]
+llvm-dynamic-normalize = ["llvm"]
 aot = ["compile", "lumen-common/sha2", "lumen-os/embedded"]
 link = ["aot", "js", "lumen-codegen/standalone-object"]
 signing = ["aot", "dep:lumen-crypto"]
@@ -126,11 +72,8 @@ transport = ["dep:serialport"]
 jit = [
     "lumen-vm/jit", "lumen-aot?/jit", "lumen-repl?/jit", "lumen-dap?/jit",
     "lumen-runtime?/jit", "lumen-py?/jit", "lumen-luau?/jit",
-    "lumen-gdscript?/jit", "lumen-pascal?/jit", "lumen-cil?/jit",
+    "lumen-gdscript?/jit", "lumen-pascal?/jit",
 ]
-# CIL's native interop thunks do not require the VM JIT.
-interop = ["lumen-cil?/interop"]
-frozen-literals = ["lumen-cil?/frozen-literals"]
 # The JS engine can run plain scripts and ES modules on its own.
 typed = ["js", "lumen-runtime/typed"]
 intl = ["js", "lumen-runtime/intl"]
@@ -192,10 +135,6 @@ required-features = ["node"]
 [[test]]
 name = "limits"
 required-features = ["node"]
-
-[[test]]
-name = "llvm"
-required-features = ["llvm"]
 
 [[test]]
 name = "stdin"

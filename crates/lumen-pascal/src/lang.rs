@@ -153,19 +153,6 @@ impl Lang for Runtime {
     const HAS_INT: bool = true;
     const TYPED_ARITH: bool = true;
     const CONSTANT_FLOAT_DIVISION: bool = true;
-    #[cfg(feature = "aot-integers")]
-    const WRAPPING_I64: bool = true;
-
-    #[cfg(feature = "aot-integers")]
-    fn wrapping_op(i: &Insn) -> Option<lumen_vm::bytecode::jit::llvm::WrappingOp> {
-        use lumen_vm::bytecode::jit::llvm::WrappingOp;
-        match i.opcode() {
-            ex::BITS if i.aux == Bits::Shr as u32 => Some(WrappingOp::LogicalRight),
-            ex::NOT => Some(WrappingOp::Complement),
-            _ => None,
-        }
-    }
-
 
     #[cfg(feature = "jit")]
     const JIT: Option<JitSpec> = Some(JitSpec {
@@ -320,11 +307,16 @@ impl Lang for Runtime {
                 return usize::try_from(*i).ok().and_then(|i| a.get(i)).cloned();
             }
         }
+        if let (Value::Ref(_), Value::Int(i)) = (obj, key) {
+            if ops::is_globals_container(obj) {
+                return usize::try_from(*i).ok().and_then(|i| self.globals.get(i)).cloned();
+            }
+        }
         None
     }
 
     fn get_index_slow(&mut self, _th: &mut VmThread, obj: Value, key: Value) -> R<Value> {
-        ops::index_get(&obj, &key)
+        ops::container_get(self, &obj, &key)
     }
 
     #[inline]
@@ -343,27 +335,43 @@ impl Lang for Runtime {
             drop(old);
             return true;
         }
+        if let (Value::Ref(_), Value::Int(i)) = (obj, key) {
+            if ops::is_globals_container(obj) {
+                if let Some(slot) = usize::try_from(*i).ok().and_then(|i| self.globals.get_mut(i)) {
+                    let old = std::mem::replace(slot, val.clone());
+                    drop(old);
+                    return true;
+                }
+            }
+        }
         false
     }
 
     fn set_index_slow(&mut self, _th: &mut VmThread, obj: Value, key: Value, val: Value) -> R<()> {
-        ops::index_set(&obj, &key, val)
+        ops::container_set(self, &obj, &key, val)
     }
 
     fn get_field_slow(&mut self, _th: &mut VmThread, _obj: Value, _name: &Value, _ic: &Cell<Ic>) -> R<Value> {
         Err(mismatch())
     }
 
-    fn set_field_slow(&mut self, _th: &mut VmThread, _obj: Value, _name: &Value, _val: Value, _ic: &Cell<Ic>) -> R<()> {
-        Err(mismatch())
+    fn set_field_slow(&mut self, _th: &mut VmThread, obj: Value, name: &Value, val: Value, _ic: &Cell<Ic>) -> R<()> {
+        let Some(name) = ops::text(name) else { return Err(mismatch()) };
+        ops::set_exception_field(&obj, &name, &val, ex::USER_BASE)
     }
 
     fn get_global_slow(&mut self, _th: &mut VmThread, _name: &Value, _ic: &Cell<Ic>) -> R<Value> {
         Err(throw(INTERNAL_ERROR, "named globals"))
     }
 
-    fn set_global_slow(&mut self, _th: &mut VmThread, _name: &Value, _val: Value, _ic: &Cell<Ic>) -> R<()> {
-        Err(throw(INTERNAL_ERROR, "named globals"))
+    fn set_global_slow(&mut self, _th: &mut VmThread, name: &Value, val: Value, _ic: &Cell<Ic>) -> R<()> {
+        match ops::text(name).as_deref() {
+            Some(ex::EXCEPTION_GLOBAL) => {
+                self.current_exc = Some(val);
+                Ok(())
+            }
+            _ => Err(throw(INTERNAL_ERROR, "named globals")),
+        }
     }
 
     // ---- cells and closures -----------------------------------------------------------------------
@@ -458,6 +466,10 @@ impl Lang for Runtime {
         false
     }
 
+    fn ext_target_aux(insn: &Insn) -> Option<usize> {
+        matches!(insn.opcode(), ex::BRNIL | ex::BRSAME).then_some(1)
+    }
+
     fn fold_moved(data: &mut PasProto, moved: &Moved) {
         for (pc, _) in &mut data.cols {
             if (*pc as usize) < moved.old_len() {
@@ -472,7 +484,8 @@ impl Lang for Runtime {
         match i.opcode() {
             ex::LDGLOB | ex::LENGTH | ex::FIELD => ExtJit::Leaf { writes: Some((a, 1)), leaf: fast_leaf },
             ex::STGLOB => ExtJit::Leaf { writes: None, leaf: fast_leaf },
-            ex::SETFIELD | ex::REFSET | ex::CATCH | ex::THROW => ExtJit::Call { writes: None, branch: None },
+            ex::SETFIELD | ex::REFSET | ex::CATCH | ex::THROW | ex::APPEND | ex::RESIZE => ExtJit::Call { writes: None, branch: None },
+            ex::BRNIL | ex::BRSAME => ExtJit::Call { writes: None, branch: Some(i.aux as usize) },
             ex::BITS => {
                 let op = match Bits::from_u32(i.aux.min(4)) {
                     Bits::And => Int64Op::And,
@@ -624,6 +637,11 @@ impl Lang for Runtime {
                 let r = class.is_some_and(|k| self.is_instance(th.slot(b), k));
                 th.set_slot(a, Value::Bool(r));
             }
+            ex::ISOF => {
+                let class = ops::text(th.slot(c)).and_then(|name| self.class_named(&name));
+                let r = class.is_some_and(|k| self.is_instance(th.slot(b), k));
+                th.set_slot(a, Value::Bool(r));
+            }
             ex::ASCLS => {
                 let v = th.slot(b).clone();
                 let ok = v.tag() == 0 || self.class_named(&Self::const_text(&cx, i.aux)).is_some_and(|k| self.is_instance(&v, k));
@@ -649,9 +667,86 @@ impl Lang for Runtime {
                 drop(cur);
                 th.set_slot(a, r);
             }
+            ex::RESIZE => {
+                let n = ops::element_count(ops::ordinal(th.slot(b))?)?;
+                ops::resize(th.slot(a), n, th.slot(c))?;
+            }
             ex::SETBIT => {
                 let n = ops::ordinal(th.slot(b))?;
                 let r = ops::set_with(th.slot(a), n, i.aux == 1)?;
+                th.set_slot(a, r);
+            }
+            ex::APPEND => {
+                let values: Vec<Value> = (0..i.c()).map(|k| th.slot(b + k).clone()).collect();
+                ops::append(th.slot(a), values)?;
+            }
+            ex::TORECORD => {
+                let r = ops::make_record(th.slot(a))?;
+                th.set_slot(a, r);
+            }
+            ex::NEWEXC => {
+                let r = ops::new_exception(th.slot(b))?;
+                th.set_slot(a, r);
+            }
+            ex::SAME => {
+                let r = ops::same(th.slot(b), th.slot(c));
+                th.set_slot(a, Value::Bool(r));
+            }
+            ex::BRNIL => {
+                let empty = ops::is_empty(th.slot(a), i.b() & 2 != 0);
+                if empty == (i.b() & 1 != 0) {
+                    return Ok(ExtFlow::Jump(aux));
+                }
+            }
+            ex::BRSAME => {
+                if ops::same(th.slot(a), th.slot(b)) == (i.c() != 0) {
+                    return Ok(ExtFlow::Jump(aux));
+                }
+            }
+            ex::SLICE => {
+                let r = ops::slice(th.slot(b), th.slot(c), th.slot(c + 1))?;
+                th.set_slot(a, r);
+            }
+            ex::RANGE => {
+                let r = ops::ordinal_range(ops::ordinal(th.slot(b))?, ops::ordinal(th.slot(c))?);
+                th.set_slot(a, r);
+            }
+            ex::SETFROM => {
+                let r = ops::set_of_array(th.slot(b))?;
+                th.set_slot(a, r);
+            }
+            ex::SETOF => {
+                let values: Vec<Value> = (0..i.c()).map(|k| th.slot(b + k).clone()).collect();
+                let r = ops::set_of_values(&values)?;
+                th.set_slot(a, r);
+            }
+            ex::FILLED => {
+                let r = ops::filled(ops::ordinal(th.slot(b))?, th.slot(c))?;
+                th.set_slot(a, r);
+            }
+            ex::REPEAT => {
+                let r = ops::repeat_text(th.slot(b), ops::ordinal(th.slot(c))?)?;
+                th.set_slot(a, r);
+            }
+            ex::UNITS => {
+                let values: Vec<Value> = (0..i.c()).map(|k| th.slot(b + k).clone()).collect();
+                let r = ops::text_of_units(&values)?;
+                th.set_slot(a, r);
+            }
+            ex::UNITAT => {
+                let r = ops::unit_at(th.slot(b), ops::ordinal(th.slot(c))?)?;
+                th.set_slot(a, r);
+            }
+            ex::ROUND => {
+                let r = ops::round_away(th.slot(b))?;
+                th.set_slot(a, r);
+            }
+            ex::BITSK => {
+                if i.c() > 4 {
+                    return Err(throw(INVALID_OPCODE_PARAMETER, "bit operation"));
+                }
+                let k = cx.proto.consts.get(aux).cloned().unwrap_or_default();
+                let r = ops::bits(th.slot(b), &k, Bits::from_u32(i.c() as u32))?;
                 th.set_slot(a, r);
             }
             op => return Err(self.vm_error(VmError::BadOp(op))),

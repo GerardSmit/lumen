@@ -42,6 +42,20 @@ pub(super) unsafe fn enter<L: Lang>(
     nargs: usize,
     want: i32,
 ) -> Result<bool, L::Value> {
+    enter_as(lang, th, c, func, nargs, want, false)
+}
+
+/// [`enter`], for a tail call (`tail`: see [`Lang::frame_tail`]).
+#[inline(always)]
+unsafe fn enter_as<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    c: *const Closure<L>,
+    func: usize,
+    nargs: usize,
+    want: i32,
+    tail: bool,
+) -> Result<bool, L::Value> {
     let p: &Proto<L> = &(*c).proto;
     let depth = th.frames.len() as u32 + 1;
     if over_depth(depth, th.max_depth, &mut th.limit) {
@@ -86,7 +100,7 @@ pub(super) unsafe fn enter<L: Lang>(
         want,
     });
     if L::FRAME_HOOKS {
-        frame_enter(lang, th, func, base, nargs)?;
+        frame_enter(lang, th, func, base, nargs, tail)?;
     }
     if p.tier.entry_due(|| eager(lang)) {
         return Ok(entry_hook(lang, th, p));
@@ -100,8 +114,8 @@ pub(super) unsafe fn enter<L: Lang>(
 ///
 /// # Safety
 /// The innermost frame is live with its PC saved. `c` is held at `func`,
-/// followed by `nargs` arguments. Nonzero `hold` names a register plus one.
-/// Languages with frame hooks must never emit a tail transfer.
+/// followed by `nargs` arguments. Nonzero `hold` names a register plus one. With
+/// [`Lang::CALL_RECEIVER`] the receiver below the callee moves along, and nothing is held.
 #[inline]
 pub(super) unsafe fn enter_tail<L: Lang>(
     lang: &mut L,
@@ -124,15 +138,17 @@ pub(super) unsafe fn enter_tail<L: Lang>(
     // raises while the old frame still has to unwind.
     let previous = std::mem::take(&mut th.stack[result]);
     let s = th.stack.as_mut_ptr();
+    let below = usize::from(L::CALL_RECEIVER);
+    debug_assert!(below == 0 || owner.is_none(), "a call with a receiver holds no owner");
     if dst != func {
-        for i in 0..=nargs {
-            let v = ptr::replace(s.add(func + i), Default::default());
-            *s.add(dst + i) = v;
+        for i in 0..=nargs + below {
+            let v = ptr::replace(s.add(func - below + i), Default::default());
+            *s.add(dst - below + i) = v;
         }
     }
     let hi = (f.extent as usize).max(func + 1 + nargs);
     th.clear(dst + 1 + nargs, hi);
-    match enter(lang, th, c, dst, nargs, f.want) {
+    match enter_as(lang, th, c, dst, nargs, f.want, true) {
         Ok(native) => {
             if let Some(owner) = owner {
                 // enter may have grown the stack. Put the
@@ -153,7 +169,16 @@ pub(super) unsafe fn enter_tail<L: Lang>(
     }
 }
 
-/// [`Lang::frame_enter`] for the frame just pushed; on an error the frame is popped again.
+/// Whether a `TailCall` runs as a call instead, wanting every result for the `Return` after it: the
+/// language keeps the frame ([`Lang::tail_call_ok`]), or a frame at the bottom of the stack has no
+/// slot below it for the receiver.
+#[inline(always)]
+pub(super) fn keeps_frame<L: Lang>(lang: &mut L, th: &Thread<L>) -> bool {
+    (L::CALL_RECEIVER && th.frames.last().is_some_and(|f| f.func == 0)) || (L::FRAME_HOOKS && !lang.tail_call_ok(th))
+}
+
+/// [`Lang::frame_enter`] (or for a tail call [`Lang::frame_tail`]) for the frame just pushed; on
+/// an error the frame is popped again.
 #[inline]
 pub(super) fn frame_enter<L: Lang>(
     lang: &mut L,
@@ -161,8 +186,10 @@ pub(super) fn frame_enter<L: Lang>(
     func: usize,
     base: usize,
     nargs: usize,
+    tail: bool,
 ) -> Result<(), L::Value> {
-    let r = lang.frame_enter(th, super::lang::FrameEntry { func, base, nargs });
+    let at = super::lang::FrameEntry { func, base, nargs };
+    let r = if tail { lang.frame_tail(th, at) } else { lang.frame_enter(th, at) };
     if r.is_err() {
         th.frames.pop();
     }
@@ -222,16 +249,12 @@ fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
     if L::JIT.is_some() && p.tier.fstate.get() == crate::exec::tier::FS_CODE {
         // The outermost frame of a thread (a call from native code) running a short function
         // without loop entries returns before native code would pay for its entry and exit;
-        // calls it makes enter native code as usual. Explicit modes and
-        // installed LLVM bodies always enter, including tiny functions.
+        // calls it makes enter native code as usual. Explicit modes always enter, including
+        // tiny functions.
         let mode = lang.jit_mode();
-        #[cfg(feature = "llvm")]
-        let linked = p.jit.llvm_imports.get() != 0;
-        #[cfg(not(feature = "llvm"))]
-        let linked = false;
         return mode != JitMode::Off
             && (th.frames.len() > 1 || p.tier.has_code.get() || p.code.len() > SHORT_ENTRY
-                || matches!(mode, JitMode::Eager | JitMode::AotOnly) || linked);
+                || matches!(mode, JitMode::Eager | JitMode::AotOnly));
     }
     #[cfg(feature = "jit")]
     if L::JIT.is_some() {
@@ -1305,8 +1328,13 @@ fn dispatch_loop<L: Lang>(
                         };
                         call!(func, nargs, c_of(w) as i32 - 1);
                     }
+                    Op::TailCall if keeps_frame(lang, th) => {
+                        let b = b_of(w);
+                        let func = base!() + a_of(w);
+                        let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
+                        call!(func, nargs, -1);
+                    }
                     Op::TailCall => {
-                        debug_assert!(!L::FRAME_HOOKS, "frame-hook languages do not emit TailCall");
                         let (a, b) = (a_of(w), b_of(w));
                         let func = base!() + a;
                         let mut nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };

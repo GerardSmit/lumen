@@ -9,7 +9,6 @@ pub enum Lang {
     Luau,
     Gd,
     Pascal,
-    Cil,
 }
 
 impl Lang {
@@ -20,7 +19,6 @@ impl Lang {
             Lang::Luau => "Luau",
             Lang::Gd => "GDScript",
             Lang::Pascal => "Pascal Script",
-            Lang::Cil => "C# (IL)",
         }
     }
 
@@ -31,7 +29,6 @@ impl Lang {
             "luau" | "lua" => Lang::Luau,
             "gd" | "gdscript" => Lang::Gd,
             "pas" | "pascal" => Lang::Pascal,
-            "cs" | "cil" | "csharp" | "dotnet" => Lang::Cil,
             _ => return None,
         })
     }
@@ -57,7 +54,6 @@ impl Lang {
             "luau" | "lua" => Lang::Luau,
             "gd" => Lang::Gd,
             "pas" => Lang::Pascal,
-            "dll" => Lang::Cil,
             "lbc" | "lmc" => return Lang::of_image(path),
             _ => return None,
         })
@@ -119,8 +115,6 @@ const LANGUAGES: &[(Lang, &str)] = &[
     (Lang::Gd, "gd"),
     #[cfg(feature = "pascal")]
     (Lang::Pascal, "pascal"),
-    #[cfg(feature = "cil")]
-    (Lang::Cil, "cs"),
 ];
 
 fn default_lang() -> Option<Lang> {
@@ -323,7 +317,7 @@ pub fn select(args: &[String]) -> Result<Selection, String> {
                 args.insert(0, "--repl".to_string());
             }
         }
-        Lang::Gd | Lang::Pascal | Lang::Cil => {}
+        Lang::Gd | Lang::Pascal => {}
     }
     Ok(Selection::Run { lang, args })
 }
@@ -426,13 +420,6 @@ GDScript (--lang gd): runs the script's `main()` (or `test()`) function; --godot
 Pascal Script (--lang pascal): [--timeout=MS] [--check] script.pas [Procedure [args...]] runs the
   main block, then the named procedure with the arguments; units of `uses` load from the
   script's directory
-"
-        }
-        Lang::Cil => {
-            "
-C# (--lang cs)
-  lumen-cli [--framework DIR | --trimmed] [--timeout=MS] app.dll [args...]
-  lumen-cli --lang cs --icalls [FRAMEWORK_DIR]
 "
         }
     });

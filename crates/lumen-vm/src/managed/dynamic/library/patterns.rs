@@ -9,8 +9,7 @@ fn is_regex(v: &Value) -> bool {
 
 fn subject(ctx: &Context, v: &Value) -> Res<Value> {
     if v.is_text() { return Ok(v.clone()); }
-    let s = ctx.display(v, false)?;
-    ctx.new_text(&s)
+    ctx.display_text(v, false)
 }
 
 /// The expression for a pattern: a regular expression stays, a text matches itself.

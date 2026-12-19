@@ -19,15 +19,12 @@
 //! back to the system (`Drop`); allocation during teardown falls through to the system
 //! (`try_with`).
 
+use crate::classlists::{class_bytes, class_layout, class_of, ClassLists, CLASSES as NUM_CLASSES};
+#[cfg(feature = "mem-stats")]
+use crate::classlists::STEP;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
-
-/// Largest cached block size, in bytes.
-const MAX_CLASS: usize = 1024;
-/// 16-byte class granularity (also the maximum supported alignment for cached blocks).
-const STEP: usize = 16;
-const NUM_CLASSES: usize = MAX_CLASS / STEP;
 /// Maximum cached storage for one size class. Keeping the bound in bytes rather than items is
 /// important: a 65,536-item limit allowed the 64 classes to retain just over 2 GiB per thread.
 const BYTES_PER_CLASS: usize = 128 * 1024;
@@ -46,7 +43,7 @@ const fn class_caps() -> [usize; NUM_CLASSES] {
     let mut caps = [0; NUM_CLASSES];
     let mut class = 0;
     while class < NUM_CLASSES {
-        let size = (class + 1) * STEP;
+        let size = class_bytes(class);
         caps[class] = if size <= SMALL_CLASS_BYTES {
             BYTES_PER_SMALL_CLASS / size
         } else {
@@ -417,10 +414,8 @@ macro_rules! stat {
 }
 
 struct Cache {
-    heads: [Cell<*mut u8>; NUM_CLASSES],
-    counts: [Cell<usize>; NUM_CLASSES],
-    /// Bytes on all the lists (see [`TOTAL_CACHE_BYTES`]).
-    bytes: Cell<usize>,
+    /// At most [`TOTAL_CACHE_BYTES`] in all.
+    lists: ClassLists,
     /// [`GUARD_NONE`] until the first cached free registers the teardown guard, then
     /// [`GUARD_LIVE`]; [`GUARD_DEAD`] once the guard drained the lists at thread exit (later
     /// frees go straight to the system).
@@ -456,9 +451,7 @@ impl Drop for Guard {
 thread_local! {
     static CACHE: Cache = const {
         Cache {
-            heads: [const { Cell::new(std::ptr::null_mut()) }; NUM_CLASSES],
-            counts: [const { Cell::new(0) }; NUM_CLASSES],
-            bytes: Cell::new(0),
+            lists: ClassLists::new(&CLASS_CAPS, TOTAL_CACHE_BYTES),
             guard: Cell::new(GUARD_NONE),
             pending: Cell::new(0),
             live: Cell::new(0),
@@ -593,12 +586,12 @@ pub fn thread_cache_stats() -> ThreadCacheStats {
         live_requested_bytes: cache.live.get(),
         ..ThreadCacheStats::default()
     };
-    for (class, count) in cache.counts.iter().enumerate() {
-        let blocks = count.get();
+    for class in 0..NUM_CLASSES {
+        let blocks = cache.lists.count(class);
         if blocks == 0 {
             continue;
         }
-        let block_bytes = (class + 1) * STEP;
+        let block_bytes = class_bytes(class);
         stats.cached_bytes += block_bytes * blocks;
         stats.cached_blocks += blocks;
         stats.classes.push(ClassCacheStats { block_bytes, blocks });
@@ -608,14 +601,7 @@ pub fn thread_cache_stats() -> ThreadCacheStats {
 
 #[doc(hidden)]
 pub fn cached_bytes_for_test() -> usize {
-    CACHE.with(|cache| {
-        cache
-            .counts
-            .iter()
-            .enumerate()
-            .map(|(class, count)| count.get() * (class + 1) * STEP)
-            .sum()
-    })
+    CACHE.with(|cache| cache.lists.bytes())
 }
 
 #[cold]
@@ -624,15 +610,6 @@ fn register_guard(c: &Cache) {
     // Mark first: registering the destructor may itself allocate and free.
     c.guard.set(GUARD_LIVE);
     let _ = GUARD.try_with(|_| {});
-}
-
-#[inline]
-fn class_of(size: usize, align: usize) -> Option<usize> {
-    if align <= STEP && size <= MAX_CLASS && size > 0 {
-        Some(size.div_ceil(STEP) - 1)
-    } else {
-        None
-    }
 }
 
 /// Bytes between a normally aligned user's requested payload and the complete inner layout
@@ -648,26 +625,11 @@ fn class_alloc_overhead(size: usize) -> usize {
     backing_size - size
 }
 
-#[inline]
-fn class_layout(class: usize) -> Layout {
-    // Size is a non-zero multiple of STEP with STEP alignment: always valid.
-    unsafe { Layout::from_size_align_unchecked((class + 1) * STEP, STEP) }
-}
-
 fn drain(cache: &Cache) {
-    for (k, head) in cache.heads.iter().enumerate() {
-        let layout = class_layout(k);
-        let mut p = head.replace(std::ptr::null_mut());
-        stat!(cached(-((cache.counts[k].get() * layout.size()) as isize)));
-        cache.counts[k].set(0);
-        while !p.is_null() {
-            let next = unsafe { *(p as *mut *mut u8) };
-            unsafe { System.dealloc(p, layout) };
-            p = next;
-        }
-    }
-    HEAP_BYTES.fetch_sub(cache.bytes.get() as isize, Relaxed);
-    cache.bytes.set(0);
+    let bytes = cache.lists.bytes();
+    stat!(cached(-(bytes as isize)));
+    cache.lists.drain(|p, layout| unsafe { System.dealloc(p, layout) });
+    HEAP_BYTES.fetch_sub(bytes as isize, Relaxed);
 }
 
 /// Return cached small blocks to the system and ask the platform allocator to release unused
@@ -710,15 +672,12 @@ impl ClassAlloc {
         let c = cache();
         c.live.set(c.live.get() + layout.size() as isize);
         if let Some(class) = class_of(layout.size(), layout.align()) {
-            let p = c.heads[class].get();
+            let p = c.lists.take(class);
             if !p.is_null() {
-                c.heads[class].set(unsafe { *(p as *mut *mut u8) });
-                c.counts[class].set(c.counts[class].get() - 1);
-                c.bytes.set(c.bytes.get() - (class + 1) * STEP);
                 stat!(cached(-(class_layout(class).size() as isize)));
                 return p;
             }
-            note(c, ((class + 1) * STEP) as isize);
+            note(c, class_bytes(class) as isize);
             let p = System.alloc(class_layout(class));
             if p.is_null() {
                 c.live.set(c.live.get() - layout.size() as isize);
@@ -740,21 +699,16 @@ impl ClassAlloc {
         if let Some(class) = class_of(layout.size(), layout.align()) {
             if c.guard.get() != GUARD_LIVE {
                 if c.guard.get() == GUARD_DEAD {
-                    note_dead(-(((class + 1) * STEP) as isize));
+                    note_dead(-(class_bytes(class) as isize));
                     return System.dealloc(ptr, class_layout(class));
                 }
                 register_guard(c);
             }
-            let bytes = c.bytes.get() + (class + 1) * STEP;
-            if c.counts[class].get() < CLASS_CAPS[class] && bytes <= TOTAL_CACHE_BYTES {
-                unsafe { *(ptr as *mut *mut u8) = c.heads[class].get() };
-                c.heads[class].set(ptr);
-                c.counts[class].set(c.counts[class].get() + 1);
-                c.bytes.set(bytes);
+            if unsafe { c.lists.keep(class, ptr) } {
                 stat!(cached(class_layout(class).size() as isize));
                 return;
             }
-            note(c, -(((class + 1) * STEP) as isize));
+            note(c, -(class_bytes(class) as isize));
             return System.dealloc(ptr, class_layout(class));
         }
         if c.guard.get() == GUARD_DEAD {
@@ -920,6 +874,7 @@ unsafe impl GlobalAlloc for ClassAlloc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classlists::MAX_CLASS;
 
     #[cfg(feature = "mem-stats")]
     #[test]

@@ -1,5 +1,5 @@
 //! Execution of JavaScript and TypeScript. Other frontends do not link this module.
-use super::{die, dotenv, full_version, lang, options, report};
+use super::{die, dotenv, full_version, lang, options};
 use std::io::{IsTerminal, Read};
 use std::sync::OnceLock;
 
@@ -197,12 +197,6 @@ pub(super) fn run(argv0: &str, mut args: Vec<String>) {
     }
     if let Some(n) = threshold {
         runtime.engine().set_tier_threshold(n);
-    }
-    #[cfg(feature = "llvm")]
-    if threshold.is_none() && lumen_vm::bytecode::jit::llvm::enabled() {
-        // Even a short function called once needs to reach the shared VM
-        // before it can use its LLVM implementation.
-        runtime.engine().set_tier_threshold(0);
     }
     let heap_mb = match opts.string("--max-old-space-size") {
         None => None,
@@ -487,7 +481,6 @@ fn finish(runtime: &mut Runtime) -> ! {
     let code = runtime.finish_process();
     exit_if_timed_out();
     mem_report(runtime);
-    report();
     runtime.exit(code)
 }
 

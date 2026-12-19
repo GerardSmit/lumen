@@ -32,7 +32,19 @@ pub(super) fn format_float32(n: f32, format: NumberFormat) -> String {
 
 /// The decimal text of an integer.
 pub(super) fn format_integer(n: i64) -> String {
-    n.to_string()
+    let mut out = String::new();
+    push_integer(&mut out, n);
+    out
+}
+
+/// Append the decimal text of an integer.
+pub(super) fn push_integer(out: &mut String, n: i64) {
+    out.push_str(lumen_common::integer::IntegerBuffer::default().signed(n));
+}
+
+/// Append the text [`format_number`] gives.
+pub(super) fn push_number(out: &mut String, n: f64, format: NumberFormat) {
+    text::push_number(out, n, style(format))
 }
 
 pub(super) fn to_fixed(n: f64, digits: usize, format: NumberFormat) -> String {
@@ -49,10 +61,6 @@ pub(super) fn to_precision(n: f64, precision: usize, format: NumberFormat) -> St
 
 pub(super) fn parse_number_with(s: &str, format: NumberFormat) -> Option<f64> {
     text::parse_number_with(s, style(format))
-}
-
-pub fn parse_number(s: &str) -> Option<f64> {
-    text::parse_number_with(s, NumberStyle::Ecma)
 }
 
 pub(super) fn parse_integer(s: &str, radix: u32, prefix: bool) -> Option<f64> {

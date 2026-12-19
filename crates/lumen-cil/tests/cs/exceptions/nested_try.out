@@ -1,7 +1,0 @@
-f1
-c1 inner
-f2
-wrapped <- inner
-rethrown a
-swallowed b
-final a

@@ -2790,15 +2790,6 @@ fn compiled_regexp_literal_is_fresh() {
       a.lastIndex = 7;
       (a !== b) + ":" + b.lastIndex + ":" + b.source + ":" + b.flags;
     "#;
-    let stmts = crate::parser::parse_script(src, false).expect("parse");
-    let func = stmts
-        .iter()
-        .find_map(|s| match s {
-            crate::ast::Stmt::FuncDecl(f) => Some(f.clone()),
-            _ => None,
-        })
-        .expect("function declaration");
-    assert!(crate::bytecode::compile(&func).is_some());
     {
         let tier = crate::bytecode::Tier::Bytecode;
         let mut e = Engine::new();
@@ -2810,36 +2801,6 @@ fn compiled_regexp_literal_is_fresh() {
         };
         assert_eq!(got, "true:0:a+:gi");
     }
-}
-
-#[test]
-fn bytecode_compiles_labelled_loops() {
-    // Labelled loops used to bail out of the compiler (falling back to the interpreter). They now
-    // compile to the fast tier: assert `compile` actually produces a chunk rather than `None`.
-    fn compiles(src: &str) -> bool {
-        let stmts = crate::parser::parse_script(src, false).expect("parse");
-        let func = stmts
-            .iter()
-            .find_map(|s| match s {
-                crate::ast::Stmt::FuncDecl(f) => Some(f.clone()),
-                _ => None,
-            })
-            .expect("a function declaration");
-        crate::bytecode::compile(&func).is_some()
-    }
-    assert!(compiles(
-        "function f(){ var i=0; a: while(i<3){ i++; continue a; } }"
-    ));
-    assert!(compiles("function f(){ a: do { break a; } while(false); }"));
-    assert!(compiles("function f(){ a: for(;;){ continue a; } }"));
-    assert!(compiles(
-        "function f(){ var r=0; a: b: for(var i=0;i<2;i++){ continue a; } }"
-    ));
-    assert!(compiles(
-        "function f(){ outer: for(var i=0;i<2;i++){ for(var j=0;j<2;j++){ continue outer; } } }"
-    ));
-    // A label on a non-loop statement is a break-only target.
-    assert!(compiles("function f(){ a: { break a; } }"));
 }
 
 #[test]

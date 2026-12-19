@@ -1,0 +1,1024 @@
+//! Finds the types of registers, for every output.
+//!
+//! A forward data-flow analysis over the paths of `ir/flow.rs`. It knows constants, what operations
+//! produce under the rules, [`Op::Typed`], the declared parameter and result types, the fields of
+//! layouts, and what a branch on a test of a type or a class tells about the tested register. Where
+//! paths meet it keeps what all of them agree on; handlers receive what held anywhere inside the
+//! region they guard.
+//!
+//! Calls of known functions carry types across functions: a global that is stored once with a
+//! function and a closure called through the register it was made in. A function that is only
+//! called like that gets the join of its arguments as parameter types; any other use of its value
+//! makes its parameters unknown. Calls that cannot return yet are treated as not returning, which
+//! lets a recursive function find the type of its own result.
+//!
+//! The analysis is exact about nothing it does not say: a register without an entry holds any value.
+use super::{Arith, Compare, Const, FuncId, Function, Handler, LayoutId, Module, Op, Operand, Reg, Results, Type};
+use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
+use crate::bytecode::{ArithOp, CmpOp};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Functions with more instructions get no types.
+const MAX_CODE: usize = 100_000;
+/// Work, in registers visited, one function may cost before it gets no types.
+const BUDGET: u64 = 400_000_000;
+/// How often a function is analyzed again because what it depends on changed.
+const MAX_ROUNDS: u32 = 48;
+/// Facts about tests that are kept at once.
+const MAX_TESTS: usize = 16;
+
+/// The types that hold whenever a function runs.
+///
+/// Types are stored for the registers an instruction names, read or written, and describe them
+/// before the instruction runs. Other registers, and instructions that no path reaches, are `Any`.
+#[derive(Clone, Debug, Default)]
+pub struct Types {
+    /// `starts[at]..starts[at + 1]` are the entries of instruction `at`, ordered by register.
+    starts: Vec<u32>,
+    known: Vec<(u32, Type)>,
+    /// What the function returns as its first value.
+    pub result: Type,
+    /// One bit per register that never holds a reference anywhere in the function.
+    plain: Vec<u64>,
+    /// The instructions, with a register they write, that may leave a reference in it, in order.
+    leaves: Vec<(u32, u32)>,
+    /// Whether the function was analyzed: without that every write may leave a reference.
+    analyzed: bool,
+}
+
+impl Types {
+    /// The type of `reg` before instruction `at`, when that instruction names the register.
+    pub fn get(&self, at: usize, reg: Reg) -> Type {
+        let (Some(&from), Some(&to)) = (self.starts.get(at), self.starts.get(at + 1)) else { return Type::Any };
+        let part = &self.known[from as usize..to as usize];
+        part.binary_search_by_key(&(reg as u32), |e| e.0).map_or(Type::Any, |i| part[i].1)
+    }
+
+    /// Whether `reg` never holds a reference: the function only ever stores nil, bools and numbers in
+    /// it, and it starts as nil or as a parameter of such a type.
+    pub fn plain(&self, reg: Reg) -> bool {
+        self.plain.get(reg / 64).is_some_and(|w| w & (1 << (reg % 64)) != 0)
+    }
+
+    /// Whether instruction `at` may leave a reference in `reg`, which it writes.
+    pub fn leaves_reference(&self, at: usize, reg: Reg) -> bool {
+        !self.analyzed || self.leaves.binary_search(&(at as u32, reg as u32)).is_ok()
+    }
+
+    /// The registers instruction `at` names whose type is known, with their types.
+    pub fn at(&self, at: usize) -> impl Iterator<Item = (Reg, Type)> + '_ {
+        let range = match (self.starts.get(at), self.starts.get(at + 1)) {
+            (Some(&from), Some(&to)) => from as usize..to as usize,
+            _ => 0..0,
+        };
+        self.known[range].iter().map(|&(r, t)| (r as Reg, t))
+    }
+}
+
+/// The types in every function of a prepared module.
+pub fn module(m: &Module) -> Vec<Types> {
+    run(m, false).or_else(|| run(m, true)).unwrap_or_else(|| nothing(m))
+}
+
+/// The types in function `id` alone, as if anything could call it and nothing were known of the others.
+pub fn function(m: &Module, id: FuncId) -> Types {
+    let cx = Cx::new(m, true);
+    analyze(&cx, id).map_or_else(|| Types { result: m.functions[id].result, ..Types::default() }, |(types, _)| types)
+}
+
+fn nothing(m: &Module) -> Vec<Types> { m.functions.iter().map(|f| Types { result: f.result, ..Types::default() }).collect() }
+
+// What numbers do. These rules are shared with the lowering that keeps numbers in machine registers.
+
+/// The type of a constant, when it has one.
+pub fn const_type(value: &Const) -> Option<Type> {
+    Some(match value {
+        Const::Bool(_) => Type::Bool,
+        Const::Int(_) => Type::Int,
+        Const::Int32(_) => Type::Int32,
+        Const::Float32(_) => Type::Float32,
+        Const::Num(_) => Type::Num,
+        Const::Text(_) => Type::Text,
+        _ => return None,
+    })
+}
+
+/// What an operation on two numbers produces, when the numbers compute it themselves. Whether
+/// integers can overflow is not a question of types and not considered here.
+pub fn arith_type(rules: Rules, op: ArithOp, x: Type, y: Type) -> Option<Type> {
+    let true_division = op == ArithOp::Div && rules.has(Rules::TRUE_DIVISION);
+    if op == ArithOp::Pow { return None; }
+    Some(match (x, y) {
+        (Type::Int, Type::Int) if true_division => Type::Num,
+        (Type::Int32, Type::Int32) if true_division => return None,
+        (Type::Int, Type::Int) => Type::Int,
+        (Type::Int32, Type::Int32) => Type::Int32,
+        (Type::Num, Type::Num) | (Type::Num, Type::Int) | (Type::Int, Type::Num) => Type::Num,
+        _ => return None,
+    })
+}
+
+/// Whether two types compare as machine values, with the same result as the general comparison.
+pub fn comparable(op: CmpOp, x: Type, y: Type) -> bool {
+    match (x, y) {
+        (Type::Bool, Type::Bool) => matches!(op, CmpOp::Eq | CmpOp::Ne),
+        (Type::Num, Type::Num) | (Type::Int | Type::Int32, Type::Int | Type::Int32) => true,
+        _ => false,
+    }
+}
+
+/// Whether a value of one type converts to a number of another.
+pub fn converts(from: Type, to: Type) -> bool {
+    matches!(from, Type::Num | Type::Int | Type::Int32 | Type::Bool) && matches!(to, Type::Num | Type::Int | Type::Int32)
+}
+
+/// The type of a counted loop whose limit, step and index have these types.
+pub fn counter_type(types: [Option<Type>; 3]) -> Option<Type> {
+    let kind = types[0].filter(|k| matches!(k, Type::Num | Type::Int))?;
+    types[1..].iter().all(|t| *t == Some(kind)).then_some(kind)
+}
+
+fn scalar(t: Type) -> bool { matches!(t, Type::Bool | Type::Int32 | Type::Int | Type::Float32 | Type::Num | Type::Text) }
+
+/// Whether values of this type hold no reference.
+fn unreferenced(t: Type) -> bool { matches!(t, Type::Bool | Type::Int32 | Type::Int | Type::Float32 | Type::Num) }
+
+/// Whether this constant holds no reference.
+fn unreferenced_const(c: &Const) -> bool {
+    matches!(c, Const::Nil | Const::Null | Const::Hole | Const::Bool(_) | Const::Int(_) | Const::Num(_) | Const::Int32(_) | Const::Float32(_))
+}
+
+/// What `x op y` is, for operands of known types. `Any` when it can be anything, including the
+/// big integer that an overflow becomes under the rules that promote.
+pub fn binary_type(rules: Rules, op: Arith, x: Type, y: Type) -> Type {
+    let integer = |t: Type| matches!(t, Type::Int | Type::Int32);
+    if let Some(n) = op.number() {
+        if op == Arith::Add && rules.has(Rules::ADD_TEXT) {
+            let texts = x == Type::Text && y == Type::Text;
+            let formats = rules.has(Rules::ADD_FORMATS) && (x == Type::Text && scalar(y) || y == Type::Text && scalar(x));
+            if texts || formats { return Type::Text; }
+        }
+        return match arith_type(rules, n, x, y) {
+            Some(t) if integer(t) && rules.has(Rules::PROMOTE_INTEGERS) => Type::Any,
+            Some(t) => t,
+            None => Type::Any,
+        };
+    }
+    match op {
+        Arith::And | Arith::Or | Arith::Xor if x == y && integer(x) && !rules.has(Rules::UNSIGNED_BITS) => x,
+        _ => Type::Any,
+    }
+}
+
+/// What negating or incrementing a value of this type gives.
+fn unary_type(rules: Rules, t: Type) -> Type {
+    match t {
+        Type::Num => Type::Num,
+        Type::Int | Type::Int32 if !rules.has(Rules::PROMOTE_INTEGERS) => t,
+        _ => Type::Any,
+    }
+}
+
+/// The type a conversion to this tag produces.
+pub(super) fn convert_type(to: u32) -> Type {
+    match to {
+        abi::NUM => Type::Num,
+        abi::INT => Type::Int,
+        abi::BOOL => Type::Bool,
+        abi::INT32 => Type::Int32,
+        abi::FLOAT32 => Type::Float32,
+        abi::REF => Type::Text,
+        _ => Type::Any,
+    }
+}
+
+/// The type a tag number stands for, see [`Intrinsic::TagOf`].
+fn tag_type(c: &Const) -> Option<Type> {
+    let n = match c {
+        Const::Int(n) => *n,
+        Const::Int32(n) => i64::from(*n),
+        Const::Num(n) if n.fract() == 0.0 && n.abs() < 1e9 => *n as i64,
+        _ => return None,
+    };
+    Some(match u32::try_from(n).ok()? {
+        abi::BOOL => Type::Bool,
+        abi::INT => Type::Int,
+        abi::NUM => Type::Num,
+        abi::INT32 => Type::Int32,
+        abi::FLOAT32 => Type::Float32,
+        t if t == abi::REF + 1 + u32::from(abi::ON_TEXT) => Type::Text,
+        _ => return None,
+    })
+}
+
+/// Texts a program uses for anything but reading, storing or calling by that name. Such a text can
+/// reach a global through reflection.
+pub(crate) fn mentions(m: &Module) -> BTreeSet<Vec<u8>> {
+    fn add(value: &Const, out: &mut BTreeSet<Vec<u8>>) {
+        match value {
+            Const::Text(t) => { out.insert(t.clone()); }
+            Const::List(v) | Const::Tuple(v) | Const::Set(v) | Const::FrozenSet(v) => v.iter().for_each(|c| add(c, out)),
+            Const::Map(v) => v.iter().for_each(|(k, c)| { add(k, out); add(c, out); }),
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    for i in m.functions.iter().flat_map(|f| &f.code) {
+        match &i.op {
+            Op::Const { value, .. } | Op::SetField { name: value, .. } | Op::GetParent { name: value, .. }
+            | Op::NewFilled { fill: value, .. } | Op::Binary { rhs: Operand::Const(value), .. } => add(value, &mut out),
+            _ => {}
+        }
+    }
+    out
+}
+
+// What is known at one point.
+
+#[derive(Clone, PartialEq)]
+enum Slot {
+    Is(Type),
+    /// A number or bool with its value.
+    Value(Const),
+    /// The function a closure was made of, or a global holds.
+    Func(FuncId),
+    /// A class whose instances have a layout.
+    Class(LayoutId),
+}
+
+impl Slot {
+    fn ty(&self) -> Type {
+        match self {
+            Self::Is(t) => *t,
+            Self::Value(c) => const_type(c).unwrap_or(Type::Any),
+            Self::Func(_) | Self::Class(_) => Type::Any,
+        }
+    }
+}
+
+/// What a register that holds a bool or a tag says about another one.
+#[derive(Clone, Copy, PartialEq)]
+enum Test {
+    /// The tag of the register, see [`Intrinsic::TagOf`].
+    Tag(Reg),
+    /// True when the register has this type, or when it has not with `same` unset.
+    Is { reg: Reg, ty: Type, same: bool },
+}
+
+/// The registers something is known of, in order. Few are, and states are copied at every branch,
+/// so a sorted vector beats a tree.
+#[derive(Clone, Default, PartialEq)]
+struct Regs(Vec<(Reg, Slot)>);
+
+impl Regs {
+    fn find(&self, r: Reg) -> Result<usize, usize> { self.0.binary_search_by_key(&r, |e| e.0) }
+    fn get(&self, r: &Reg) -> Option<&Slot> { self.find(*r).ok().map(|i| &self.0[i].1) }
+    fn insert(&mut self, r: Reg, s: Slot) {
+        match self.find(r) {
+            Ok(i) => self.0[i].1 = s,
+            Err(i) => self.0.insert(i, (r, s)),
+        }
+    }
+    fn remove(&mut self, r: &Reg) {
+        if let Ok(i) = self.find(*r) { self.0.remove(i); }
+    }
+    fn len(&self) -> usize { self.0.len() }
+}
+
+impl<'a> IntoIterator for &'a Regs {
+    type Item = (&'a Reg, &'a Slot);
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (Reg, Slot)>, fn(&'a (Reg, Slot)) -> (&'a Reg, &'a Slot)>;
+    fn into_iter(self) -> Self::IntoIter { self.0.iter().map(|(r, s)| (r, s)) }
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct State {
+    regs: Regs,
+    tests: Vec<(Reg, Test)>,
+}
+
+impl State {
+    fn ty(&self, r: Reg) -> Type { self.regs.get(&r).map_or(Type::Any, Slot::ty) }
+    fn value(&self, r: Reg) -> Option<&Const> {
+        match self.regs.get(&r) { Some(Slot::Value(c)) => Some(c), _ => None }
+    }
+    /// Forget everything about a register that is written.
+    fn forget(&mut self, r: Reg) {
+        self.regs.remove(&r);
+        if !self.tests.is_empty() {
+            self.tests.retain(|&(d, t)| d != r && match t { Test::Tag(x) => x != r, Test::Is { reg, .. } => reg != r });
+        }
+    }
+    fn test(&mut self, dst: Reg, t: Test) {
+        if self.tests.len() >= MAX_TESTS { self.tests.remove(0); }
+        self.tests.push((dst, t));
+    }
+    /// Keep what both states say. True when this one lost something.
+    fn join(&mut self, other: &State, m: &Module, lost: &mut BTreeSet<FuncId>) -> bool {
+        let mut changes: Vec<(Reg, Option<Slot>)> = Vec::new();
+        for (r, a) in &self.regs {
+            let joined = other.regs.get(r).and_then(|b| join_slot(m, a, b));
+            if joined.as_ref() != Some(a) {
+                if let Slot::Func(f) = a { lost.insert(*f); }
+                changes.push((*r, joined));
+            }
+        }
+        let mut changed = !changes.is_empty();
+        for (r, slot) in changes {
+            match slot {
+                Some(s) => { self.regs.insert(r, s); }
+                None => { self.regs.remove(&r); }
+            }
+        }
+        for (r, b) in &other.regs {
+            if let Slot::Func(g) = b { if self.regs.get(r) != Some(b) { lost.insert(*g); } }
+        }
+        let before = self.tests.len();
+        self.tests.retain(|t| other.tests.contains(t));
+        changed |= self.tests.len() != before;
+        changed
+    }
+}
+
+fn extends(m: &Module, mut a: LayoutId, b: LayoutId) -> bool {
+    for _ in 0..=m.layouts.len() {
+        if a == b { return true; }
+        match m.layouts.get(a).and_then(|l| l.base) {
+            Some(base) => a = base,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The nearest layout both extend.
+fn common(m: &Module, a: LayoutId, b: LayoutId) -> Option<LayoutId> {
+    let mut at = Some(a);
+    for _ in 0..=m.layouts.len() {
+        let c = at?;
+        if extends(m, b, c) { return Some(c); }
+        at = m.layouts.get(c).and_then(|l| l.base);
+    }
+    None
+}
+
+pub(crate) fn join_type(m: &Module, a: Type, b: Type) -> Type {
+    match (a, b) {
+        _ if a == b => a,
+        (Type::Object(x), Type::Object(y)) => common(m, x, y).map_or(Type::Any, Type::Object),
+        _ => Type::Any,
+    }
+}
+
+fn join_slot(m: &Module, a: &Slot, b: &Slot) -> Option<Slot> {
+    if a == b { return Some(a.clone()); }
+    match (a, b) {
+        (Slot::Func(_) | Slot::Class(_), _) | (_, Slot::Func(_) | Slot::Class(_)) => None,
+        _ => match join_type(m, a.ty(), b.ty()) {
+            Type::Any => None,
+            t => Some(Slot::Is(t)),
+        },
+    }
+}
+
+fn const_slot(value: &Const) -> Option<Slot> {
+    match value {
+        Const::Bool(_) | Const::Int(_) | Const::Int32(_) => Some(Slot::Value(value.clone())),
+        Const::Num(n) if n.is_finite() => Some(Slot::Value(value.clone())),
+        _ => const_type(value).map(Slot::Is),
+    }
+}
+
+/// A comparison of a tag with a constant tag: the tested register, the type, and whether equal
+/// means that it has the type.
+fn tag_test(st: &State, op: Compare, lhs: Reg, rhs: Reg) -> Option<(Reg, Type, bool)> {
+    if !matches!(op, Compare::Eq | Compare::Ne | Compare::Strict) { return None; }
+    let tag_of = |r: Reg| st.tests.iter().find_map(|&(d, t)| match t { Test::Tag(x) if d == r => Some(x), _ => None });
+    for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+        if let (Some(x), Some(c)) = (tag_of(a), st.value(b)) {
+            if let Some(ty) = tag_type(c) { return Some((x, ty, op != Compare::Ne)); }
+        }
+    }
+    None
+}
+
+// What is known about functions and globals.
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bound { Func(FuncId), Other }
+
+#[derive(Clone, Default)]
+struct Summary {
+    /// Callers that are not known: the parameters are the declared ones.
+    open: bool,
+    called: bool,
+    /// The join of the arguments of every known call.
+    params: Vec<Type>,
+    /// None until a return is found.
+    result: Option<Type>,
+    callers: BTreeSet<FuncId>,
+}
+
+struct Cx<'a> {
+    m: &'a Module,
+    /// Nothing is known across functions.
+    isolated: bool,
+    reflects: bool,
+    summaries: Vec<Summary>,
+    globals: BTreeMap<Vec<u8>, Bound>,
+    hostile: BTreeSet<Vec<u8>>,
+}
+
+impl<'a> Cx<'a> {
+    fn new(m: &'a Module, isolated: bool) -> Self {
+        let n = m.functions.len();
+        let mut summaries = vec![Summary::default(); n];
+        let mut globals = BTreeMap::new();
+        let mut hostile = BTreeSet::new();
+        if isolated {
+            summaries.iter_mut().for_each(|s| s.open = true);
+        } else {
+            for &id in &m.init { if let Some(s) = summaries.get_mut(id) { s.open = true; } }
+            for (_, id) in &m.exports { if let Some(s) = summaries.get_mut(*id) { s.open = true; } }
+            hostile = mentions(m);
+            hostile.extend(m.library.hooks.iter().map(|(_, name)| name.as_bytes().to_vec()));
+            for (name, _) in &m.library.globals { globals.insert(name.as_bytes().to_vec(), Bound::Other); }
+            for (name, id) in &m.exports {
+                let key = name.as_bytes().to_vec();
+                let bound = if globals.contains_key(&key) || hostile.contains(&key) { Bound::Other } else { Bound::Func(*id) };
+                globals.insert(key, bound);
+            }
+        }
+        Self { m, isolated, reflects: m.library.reflects, summaries, globals, hostile }
+    }
+
+    fn global(&self, name: &Const) -> Option<FuncId> {
+        if self.isolated || self.reflects { return None; }
+        let Const::Text(t) = name else { return None };
+        match self.globals.get(t) { Some(Bound::Func(f)) => Some(*f), _ => None }
+    }
+
+    fn param_types(&self, id: FuncId) -> Vec<Type> {
+        let f = &self.m.functions[id];
+        let s = &self.summaries[id];
+        (0..f.params).map(|i| {
+            let declared = f.param_types.get(i).copied().unwrap_or(Type::Any);
+            if declared != Type::Any { declared }
+            else if s.open || self.isolated { Type::Any }
+            else { s.params.get(i).copied().unwrap_or(Type::Any) }
+        }).collect()
+    }
+
+    /// Fold the arguments of a call into the parameters. True when they changed.
+    fn bind(&mut self, id: FuncId, args: &[Type]) -> bool {
+        let m = self.m;
+        let s = &mut self.summaries[id];
+        if s.open { return false; }
+        if !s.called {
+            s.called = true;
+            s.params = args.to_vec();
+            return true;
+        }
+        let mut changed = false;
+        for (old, new) in s.params.iter_mut().zip(args) {
+            let joined = join_type(m, *old, *new);
+            changed |= joined != *old;
+            *old = joined;
+        }
+        changed
+    }
+
+    /// Give up what is known about the callers of a function. True when that is new.
+    fn open(&mut self, id: FuncId) -> bool { !std::mem::replace(&mut self.summaries[id].open, true) }
+
+    /// Record a store to a global. Returns the functions whose callers are no longer all known, and
+    /// whether what readers see changed.
+    fn store(&mut self, name: &[u8], value: Option<FuncId>) -> (bool, Vec<FuncId>) {
+        let now = match (self.globals.get(name).copied(), value) {
+            (None, Some(f)) => Bound::Func(f),
+            (Some(Bound::Func(old)), Some(f)) if old == f => return (false, vec![]),
+            _ => Bound::Other,
+        };
+        let mut opened = Vec::new();
+        if now == Bound::Other {
+            if let Some(Bound::Func(old)) = self.globals.get(name) { opened.push(*old); }
+            opened.extend(value);
+        }
+        let changed = self.globals.insert(name.to_vec(), now) != Some(now);
+        (changed, opened)
+    }
+}
+
+/// What the analysis of one function tells the others.
+#[derive(Default)]
+struct Effects {
+    result: Option<Type>,
+    calls: Vec<(FuncId, Vec<Type>)>,
+    escapes: BTreeSet<FuncId>,
+    stores: Vec<(Vec<u8>, Option<FuncId>)>,
+    reads: BTreeSet<Vec<u8>>,
+}
+
+fn joined_result(m: &Module, old: Option<Type>, new: Type) -> Option<Type> {
+    Some(old.map_or(new, |old| join_type(m, old, new)))
+}
+
+fn summary_result(f: &Function, inferred: Option<Type>) -> Option<Type> {
+    if f.traits.generator || f.traits.asynchronous || f.traits.promise { return Some(Type::Any); }
+    if f.result != Type::Any { return Some(f.result); }
+    inferred
+}
+
+/// The types of the parameters of `target` when called like this.
+fn bind(target: &Function, receiver: Option<Type>, args: &[Type]) -> Vec<Type> {
+    let mut given: Vec<Type> = Vec::new();
+    if target.traits.method {
+        match receiver {
+            Some(t) => given.push(t),
+            None => return vec![Type::Any; target.params],
+        }
+    }
+    given.extend_from_slice(args);
+    let named = target.params.saturating_sub(target.only_named);
+    (0..target.params).map(|i| if i >= named { Type::Any } else { given.get(i).copied().unwrap_or(Type::Any) }).collect()
+}
+
+fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
+    let n = m.functions.len();
+    let mut cx = Cx::new(m, isolated);
+    let mut out = nothing(m);
+    let mut work: VecDeque<FuncId> = VecDeque::new();
+    let mut queued = vec![false; n];
+    let mut rounds = vec![0u32; n];
+    let mut readers: BTreeMap<Vec<u8>, BTreeSet<FuncId>> = BTreeMap::new();
+    fn enqueue(work: &mut VecDeque<FuncId>, queued: &mut [bool], id: FuncId) {
+        if !std::mem::replace(&mut queued[id], true) { work.push_back(id); }
+    }
+    for id in 0..n { if cx.summaries[id].open { enqueue(&mut work, &mut queued, id); } }
+    while let Some(id) = work.pop_front() {
+        queued[id] = false;
+        let s = &cx.summaries[id];
+        if !(s.open || s.called) { continue; }
+        rounds[id] += 1;
+        if rounds[id] > MAX_ROUNDS {
+            if super::logging() { eprintln!("[ir] types across functions: gave up, {} changed too often", m.functions[id].name); }
+            return None;
+        }
+        let Some((types, fx)) = analyze(&cx, id) else {
+            if isolated { continue; }
+            if super::logging() { eprintln!("[ir] types across functions: gave up, {} is too large to follow", m.functions[id].name); }
+            return None;
+        };
+        out[id] = types;
+        if isolated { continue; }
+        let result = summary_result(&m.functions[id], fx.result);
+        if cx.summaries[id].result != result {
+            cx.summaries[id].result = result;
+            for caller in cx.summaries[id].callers.clone() { enqueue(&mut work, &mut queued, caller); }
+        }
+        out[id].result = result.unwrap_or(Type::Any);
+        for name in fx.reads { readers.entry(name).or_default().insert(id); }
+        for (callee, args) in fx.calls {
+            cx.summaries[callee].callers.insert(id);
+            if cx.bind(callee, &args) { enqueue(&mut work, &mut queued, callee); }
+        }
+        for g in fx.escapes { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
+        for (name, value) in fx.stores {
+            let (changed, opened) = cx.store(&name, value);
+            for g in opened { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
+            if changed {
+                for r in readers.get(&name).cloned().unwrap_or_default() { enqueue(&mut work, &mut queued, r); }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
+    let f = &cx.m.functions[id];
+    let n = f.code.len();
+    if n > MAX_CODE { return None; }
+    let flow = super::Flow::of(f).ok()?;
+    let mut pads: Vec<Vec<Handler>> = vec![Vec::new(); n];
+    for &((state, pc), out) in &flow.nodes {
+        for h in flow.handlers(state).iter().chain(flow.handlers(out)) {
+            if !pads[pc].contains(h) { pads[pc].push(*h); }
+        }
+    }
+    let mut leader = vec![false; n];
+    if n > 0 { leader[0] = true; }
+    for i in &f.code {
+        if let Some(to) = i.op.target() { if to < n { leader[to] = true; } }
+        if let Op::Enter { handler, .. } = i.op { if handler < n { leader[handler] = true; } }
+    }
+    if let Some(h) = f.frame_handler { if h.at < n { leader[h.at] = true; } }
+    // Registers start as nil, the parameters and the values handlers receive excepted. Open values
+    // are no registers.
+    let mut held = vec![false; f.regs];
+    let params = cx.param_types(id);
+    for r in 0..f.params.min(f.regs) {
+        if !params.get(r).is_some_and(|&t| unreferenced(t)) { held[r] = true; }
+    }
+    for h in pads.iter().flatten().chain(f.frame_handler.iter()) {
+        if let Some(r) = held.get_mut(h.value) { *r = true; }
+    }
+    let mut fun = Fun {
+        cx, f, pads, leader, entry: vec![None; n], work: Vec::new(), lost: BTreeSet::new(), budget: BUDGET,
+        replay: false, seen: Vec::new(), fx: Effects::default(), out: Vec::new(), tests: Vec::new(),
+        held, copies: Vec::new(), leaves: Vec::new(),
+    };
+    if n > 0 {
+        let mut st = State::default();
+        for (r, &t) in params.iter().enumerate() {
+            if t != Type::Any && r < f.regs { st.regs.insert(r, Slot::Is(t)); }
+        }
+        fun.entry[0] = Some(st);
+        fun.work.push(0);
+        while let Some(pc) = fun.work.pop() {
+            let Some(st) = fun.entry[pc].clone() else { continue };
+            fun.block(pc, st)?;
+        }
+        fun.replay = true;
+        for pc in 0..n {
+            if !fun.leader[pc] { continue; }
+            let Some(st) = fun.entry[pc].take() else { continue };
+            fun.block(pc, st)?;
+        }
+    }
+    let Fun { lost, mut seen, mut fx, mut held, copies, mut leaves, .. } = fun;
+    leaves.sort_unstable();
+    leaves.dedup();
+    fx.escapes.extend(lost);
+    // A copy holds a reference when its source ever does.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(dst, src) in &copies {
+            if held.get(src).is_none_or(|&h| h) && !held[dst] { held[dst] = true; changed = true; }
+        }
+    }
+    let mut plain = vec![0u64; f.regs.div_ceil(64)];
+    for (r, _) in held.iter().enumerate().filter(|(_, h)| !**h) { plain[r / 64] |= 1 << (r % 64); }
+    seen.sort_unstable_by_key(|&(pc, r, _)| (pc, r));
+    seen.dedup_by_key(|e| (e.0, e.1));
+    let mut starts = vec![0u32; n + 1];
+    let mut known = Vec::with_capacity(seen.len());
+    let mut next = 0;
+    for pc in 0..n {
+        starts[pc] = known.len() as u32;
+        while next < seen.len() && seen[next].0 as usize == pc {
+            known.push((seen[next].1, seen[next].2));
+            next += 1;
+        }
+    }
+    starts[n] = known.len() as u32;
+    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true }, fx))
+}
+
+/// The analysis of one function.
+struct Fun<'a> {
+    cx: &'a Cx<'a>,
+    f: &'a Function,
+    /// The handlers that can receive control from each instruction.
+    pads: Vec<Vec<Handler>>,
+    leader: Vec<bool>,
+    entry: Vec<Option<State>>,
+    work: Vec<usize>,
+    /// Functions whose value was joined with another one.
+    lost: BTreeSet<FuncId>,
+    budget: u64,
+    /// The states are final: record types and effects.
+    replay: bool,
+    seen: Vec<(u32, u32, Type)>,
+    fx: Effects,
+    /// Buffers of [`Fun::step`], kept between instructions.
+    out: Vec<(Reg, Slot)>,
+    tests: Vec<(Reg, Test)>,
+    /// By register: whether it may hold a reference somewhere.
+    held: Vec<bool>,
+    /// Copies whose source was not known to be plain where they ran: `(dst, src)`.
+    copies: Vec<(Reg, Reg)>,
+    /// The writes that may leave a reference: `(pc, reg)`.
+    leaves: Vec<(u32, u32)>,
+}
+
+impl Fun<'_> {
+    /// Run the instructions from a point where control can arrive from elsewhere.
+    fn block(&mut self, start: usize, mut st: State) -> Option<()> {
+        let f = self.f;
+        let n = f.code.len();
+        let mut pc = start;
+        loop {
+            let i = &f.code[pc];
+            let cost = st.regs.len() as u64 + 8;
+            if self.budget < cost { return None; }
+            self.budget -= cost;
+            if self.replay {
+                self.note(pc, &i.op, &st);
+                self.reads(&i.op, &st);
+            } else if !self.pads[pc].is_empty() {
+                self.to_pads(pc, &st);
+            }
+            let rules = i.rules.or(f.rules).unwrap_or(self.cx.m.rules);
+            if !self.step(&i.op, rules, &mut st) { return Some(()); }
+            if self.replay { self.wrote(pc, &i.op, &st); }
+            if !self.replay && !self.pads[pc].is_empty() { self.to_pads(pc, &st); }
+            let mut fall = st;
+            if let Some(to) = i.op.target() {
+                let (taken, fell) = self.split(&i.op, fall, !self.replay);
+                if let Some(taken) = taken { self.merge(to, taken); }
+                fall = fell;
+            }
+            if i.op.ends() || pc + 1 >= n { return Some(()); }
+            pc += 1;
+            if self.leader[pc] {
+                self.merge(pc, fall);
+                return Some(());
+            }
+            st = fall;
+        }
+    }
+
+    fn merge(&mut self, at: usize, st: State) {
+        if self.replay { return; }
+        let m = self.cx.m;
+        if let Some(old) = self.entry[at].as_mut() {
+            if old.join(&st, m, &mut self.lost) { self.work.push(at); }
+        } else {
+            self.entry[at] = Some(st);
+            self.work.push(at);
+        }
+    }
+
+    /// Whatever held before or after an instruction may be what a handler starts from.
+    fn to_pads(&mut self, pc: usize, st: &State) {
+        for k in 0..self.pads[pc].len() {
+            let h = self.pads[pc][k];
+            let m = self.cx.m;
+            match self.entry[h.at].as_mut() {
+                Some(old) => {
+                    let mut changed = old.join(st, m, &mut self.lost);
+                    if let Some(Slot::Func(f)) = old.regs.get(&h.value) { self.lost.insert(*f); }
+                    let before = (old.regs.len(), old.tests.len());
+                    old.forget(h.value);
+                    changed |= before != (old.regs.len(), old.tests.len());
+                    if changed { self.work.push(h.at); }
+                }
+                None => {
+                    let mut s = st.clone();
+                    s.forget(h.value);
+                    self.entry[h.at] = Some(s);
+                    self.work.push(h.at);
+                }
+            }
+        }
+    }
+
+    fn note(&mut self, pc: usize, op: &Op, st: &State) {
+        let seen = &mut self.seen;
+        op.visit(&mut |r, _| {
+            let t = st.ty(r);
+            if t != Type::Any { seen.push((pc as u32, r as u32, t)); }
+        });
+    }
+
+    /// Note which registers `op` may have left a reference in, from the state after it.
+    fn wrote(&mut self, pc: usize, op: &Op, st: &State) {
+        let plain = |r: Reg| match st.regs.get(&r) {
+            Some(Slot::Is(t)) => unreferenced(*t),
+            Some(Slot::Value(c)) => unreferenced_const(c),
+            _ => false,
+        };
+        let at = pc as u32;
+        match op {
+            Op::Clear { .. } => {}
+            Op::Const { value, .. } if unreferenced_const(value) => {}
+            // The exception arrives where the handler starts.
+            Op::Enter { value, .. } => {
+                if let Some(h) = self.held.get_mut(*value) { *h = true; }
+                self.leaves.push((at, *value as u32));
+            }
+            Op::Copy { dst, src } | Op::CopyValue { dst, src } if !plain(*dst) => {
+                self.copies.push((*dst, *src));
+                self.leaves.push((at, *dst as u32));
+            }
+            _ => {
+                let (held, leaves) = (&mut self.held, &mut self.leaves);
+                op.visit(&mut |r, written| {
+                    if written && !plain(r) {
+                        if let Some(h) = held.get_mut(r) { *h = true; }
+                        leaves.push((at, r as u32));
+                    }
+                });
+            }
+        }
+    }
+
+    fn escape(&mut self, f: Option<FuncId>) { if let Some(f) = f { self.fx.escapes.insert(f); } }
+
+    /// Record how the operation uses functions: calls pass arguments on, anything else lets the
+    /// function out of sight.
+    fn reads(&mut self, op: &Op, st: &State) {
+        let func = |r: Reg| match st.regs.get(&r) { Some(Slot::Func(g)) => Some(*g), _ => None };
+        match op {
+            Op::Copy { .. } => {}
+            Op::Call { callee, receiver, args, .. } => {
+                for r in receiver.iter().chain(&args.regs) { self.escape(func(*r)); }
+                let types: Vec<Type> = args.regs.iter().map(|&r| st.ty(r)).collect();
+                self.call(func(*callee), receiver.map(|r| st.ty(r)), &types);
+            }
+            Op::TailCall { callee, receiver, args } => {
+                for r in receiver.iter().chain(&args.regs) { self.escape(func(*r)); }
+                let types: Vec<Type> = args.regs.iter().map(|&r| st.ty(r)).collect();
+                let known = func(*callee);
+                self.call(known, receiver.map(|r| st.ty(r)), &types);
+                let result = match known.filter(|_| !self.cx.isolated) {
+                    Some(g) => summary_result(&self.cx.m.functions[g], self.cx.summaries[g].result),
+                    None => Some(Type::Any),
+                };
+                if let Some(t) = result { self.fx.result = joined_result(self.cx.m, self.fx.result, t); }
+            }
+            Op::Return { values } => {
+                for r in &values.regs { self.escape(func(*r)); }
+                let t = match values.regs.first() { Some(&r) if !values.open => st.ty(r), _ => Type::Any };
+                self.fx.result = joined_result(self.cx.m, self.fx.result, t);
+            }
+            Op::SetGlobal { name: Const::Text(name), src } => {
+                let value = func(*src);
+                if self.cx.isolated || self.cx.reflects || self.cx.hostile.contains(name) {
+                    self.escape(value);
+                } else {
+                    self.fx.stores.push((name.clone(), value));
+                }
+            }
+            Op::GetGlobal { name: Const::Text(name), .. } => { if !self.fx.reads.contains(name) { self.fx.reads.insert(name.clone()); } }
+            _ => {
+                let escapes = &mut self.fx.escapes;
+                op.visit(&mut |r, written| if !written { if let Some(g) = func(r) { escapes.insert(g); } });
+            }
+        }
+    }
+
+    fn call(&mut self, callee: Option<FuncId>, receiver: Option<Type>, args: &[Type]) {
+        let Some(g) = callee.filter(|_| !self.cx.isolated) else { return };
+        let bound = bind(&self.cx.m.functions[g], receiver, args);
+        self.fx.calls.push((g, bound));
+    }
+
+    /// The type of the first result of a call of a known function. None when it cannot return yet.
+    fn returns(&self, g: FuncId) -> Option<Type> {
+        summary_result(&self.cx.m.functions[g], self.cx.summaries[g].result)
+    }
+
+    fn refine(&self, st: &mut State, x: Reg, ty: Type) {
+        if ty == Type::Any { return; }
+        let slot = match st.regs.get(&x) {
+            Some(Slot::Value(c)) if const_type(c) == Some(ty) => return,
+            Some(Slot::Func(_) | Slot::Class(_)) => return,
+            Some(Slot::Is(Type::Object(old))) => match ty {
+                Type::Object(new) if extends(self.cx.m, *old, new) => return,
+                _ => Slot::Is(ty),
+            },
+            _ => Slot::Is(ty),
+        };
+        st.regs.insert(x, slot);
+    }
+
+    /// What a branch on a register that stands for a test tells, when the register is `truth`.
+    fn narrow(&self, st: &mut State, test: Reg, truth: bool) {
+        let found = st.tests.iter().find_map(|&(d, t)| match t {
+            Test::Is { reg, ty, same } if d == test && same == truth => Some((reg, ty)),
+            _ => None,
+        });
+        if let Some((x, ty)) = found { self.refine(st, x, ty); }
+    }
+
+    /// The states on the edge to the target, when `taken` asks for it, and on the one that falls
+    /// through.
+    fn split(&self, op: &Op, st: State, taken: bool) -> (Option<State>, State) {
+        let test = match op { Op::BranchCompare { op: c, lhs, rhs, .. } => tag_test(&st, *c, *lhs, *rhs), _ => None };
+        let (mut taken, mut fell) = (taken.then(|| st.clone()), st);
+        match op {
+            Op::Branch { test, when, .. } => {
+                if let Some(taken) = &mut taken { self.narrow(taken, *test, *when); }
+                self.narrow(&mut fell, *test, !*when);
+            }
+            Op::BranchCompare { when, .. } => {
+                if let Some((x, ty, same)) = test {
+                    if same == *when { if let Some(taken) = &mut taken { self.refine(taken, x, ty); } }
+                    if same != *when { self.refine(&mut fell, x, ty); }
+                }
+            }
+            _ => {}
+        }
+        (taken, fell)
+    }
+
+    fn field(&self, layout: LayoutId, name: &[u8]) -> Option<Type> {
+        let m = self.cx.m;
+        let mut at = Some(layout);
+        for _ in 0..=m.layouts.len() {
+            let l = m.layouts.get(at?)?;
+            if let Some((_, t)) = l.fields.iter().find(|(n, _)| n.as_bytes() == name) {
+                return Some(*t).filter(|t| *t != Type::Any);
+            }
+            at = l.base;
+        }
+        None
+    }
+
+    /// Apply an instruction to what is known. False when control cannot continue after it.
+    fn step(&mut self, op: &Op, rules: Rules, st: &mut State) -> bool {
+        match op {
+            Op::Typed { reg, ty, .. } => {
+                self.refine(st, *reg, *ty);
+                return true;
+            }
+            Op::UseLayout { class, layout } => {
+                st.regs.insert(*class, Slot::Class(*layout));
+                return true;
+            }
+            // The register of the exception is set where the handler starts.
+            Op::Enter { .. } => return true,
+            _ => {}
+        }
+        let count = if rules.has(Rules::DOUBLE_NUMBERS) { Type::Num } else { Type::Int };
+        let mut out = std::mem::take(&mut self.out);
+        let mut tests = std::mem::take(&mut self.tests);
+        out.clear();
+        tests.clear();
+        match op {
+            Op::Const { dst, value } => out.extend(const_slot(value).map(|s| (*dst, s))),
+            Op::Copy { dst, src } | Op::CopyValue { dst, src } => out.extend(st.regs.get(src).map(|s| (*dst, s.clone()))),
+            Op::Closure { dst, function, .. } => out.push((*dst, Slot::Func(*function))),
+            Op::GetGlobal { dst, name, .. } => out.extend(self.cx.global(name).map(|g| (*dst, Slot::Func(g)))),
+            Op::Binary { dst, op: arith, lhs, rhs, .. } => {
+                let y = match rhs { Operand::Reg(r) => st.ty(*r), Operand::Const(c) => const_type(c).unwrap_or(Type::Any) };
+                out.push((*dst, Slot::Is(binary_type(rules, *arith, st.ty(*lhs), y))));
+            }
+            Op::Negate { dst, src } | Op::Increment { dst, src, .. } => out.push((*dst, Slot::Is(unary_type(rules, st.ty(*src))))),
+            Op::Invert { dst, src } => {
+                let t = st.ty(*src);
+                if matches!(t, Type::Int | Type::Int32) && !rules.has(Rules::UNSIGNED_BITS) { out.push((*dst, Slot::Is(t))); }
+            }
+            Op::Truth { dst, .. } | Op::Contains { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::Compare { dst, op: c, lhs, rhs } => {
+                if *c == Compare::Same || scalar(st.ty(*lhs)) && scalar(st.ty(*rhs)) { out.push((*dst, Slot::Is(Type::Bool))); }
+                if let Some((x, ty, same)) = tag_test(st, *c, *lhs, *rhs) {
+                    if x != *dst { tests.push((*dst, Test::Is { reg: x, ty, same })); }
+                }
+            }
+            Op::InstanceOf { dst, src, class } => {
+                out.push((*dst, Slot::Is(Type::Bool)));
+                if let (Some(Slot::Class(l)), true) = (st.regs.get(class), src != dst) {
+                    tests.push((*dst, Test::Is { reg: *src, ty: Type::Object(*l), same: true }));
+                }
+            }
+            Op::Convert { dst, to, .. } => out.push((*dst, Slot::Is(convert_type(*to)))),
+            Op::Length { dst, .. } | Op::ArgCount { dst } => out.push((*dst, Slot::Is(count))),
+            Op::Concat { dst, .. } | Op::Format { dst, .. } => out.push((*dst, Slot::Is(Type::Text))),
+            Op::Delete { existed, .. } => out.push((*existed, Slot::Is(Type::Bool))),
+            Op::Next { has, .. } | Op::NextAsync { has, .. } => out.push((*has, Slot::Is(Type::Bool))),
+            Op::CloseIterator { result: Some((_, called)), .. } => out.push((*called, Slot::Is(Type::Bool))),
+            Op::GetField { dst, on, name: Const::Text(name), .. } => {
+                if let Type::Object(l) = st.ty(*on) {
+                    out.extend(self.field(l, name).map(|t| (*dst, Slot::Is(t))));
+                }
+            }
+            Op::NewObject { dst, proto, .. } => {
+                if let Some(Slot::Class(l)) = st.regs.get(proto) { out.push((*dst, Slot::Is(Type::Object(*l)))); }
+            }
+            Op::Construct { dst, class, .. } if !rules.has(Rules::CONSTRUCTOR_RESULT) => {
+                if let Some(Slot::Class(l)) = st.regs.get(class) { out.push((*dst, Slot::Is(Type::Object(*l)))); }
+            }
+            Op::Library { dst, id, args } => match id {
+                Intrinsic::Length => out.push((*dst, Slot::Is(count))),
+                Intrinsic::TagOf if args.len() == 1 => {
+                    out.push((*dst, Slot::Is(count)));
+                    if args[0] != *dst { tests.push((*dst, Test::Tag(args[0]))); }
+                }
+                _ => {}
+            },
+            Op::ForPrep { at, .. } | Op::ForLoop { at, .. } => {
+                let types = [*at, at + 1, at + 2].map(|r| st.regs.get(&r).map(Slot::ty));
+                if let Some(t) = counter_type(types) { out.extend((*at..at + 3).map(|r| (r, Slot::Is(t)))); }
+            }
+            Op::Call { callee, args: _, results, .. } => {
+                let known = match st.regs.get(callee) { Some(Slot::Func(g)) if !self.cx.isolated => Some(*g), _ => None };
+                if let Some(g) = known {
+                    let Some(t) = self.returns(g) else { return false };
+                    if let (Results::To { first, count }, true) = (results, t != Type::Any) {
+                        if *count >= 1 { out.push((*first, Slot::Is(t))); }
+                    }
+                }
+            }
+            _ => {}
+        }
+        op.visit(&mut |r, written| if written { st.forget(r) });
+        for (r, s) in out.drain(..) { st.regs.insert(r, s); }
+        for (d, t) in tests.drain(..) { st.test(d, t); }
+        self.out = out;
+        self.tests = tests;
+        true
+    }
+}

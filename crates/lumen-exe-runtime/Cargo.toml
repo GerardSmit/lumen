@@ -17,11 +17,10 @@ lumen-runtime = { path = "../lumen-runtime", default-features = false, features 
 
 [features]
 default = ["full"]
-full = ["compiler", "jit", "llvm", "intl", "typed", "full-host", "napi", "precompile", "bun", "http2", "cluster", "dgram", "wasi"]
+full = ["compiler", "jit", "intl", "typed", "full-host", "napi", "precompile", "bun", "http2", "cluster", "dgram", "wasi"]
 nojit = ["compiler", "intl", "typed", "full-host", "napi", "sqlite", "precompile"]
 compiler = ["lumen-runtime/compiler"]
 jit = ["lumen-runtime/jit"]
-llvm = ["jit", "lumen-runtime/llvm"]
 intl = ["lumen-runtime/intl"]
 typed = ["lumen-runtime/typed"]
 parallel = ["lumen-runtime/parallel"]

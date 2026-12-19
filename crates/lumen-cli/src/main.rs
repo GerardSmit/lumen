@@ -31,17 +31,8 @@ static GLOBAL_ALLOC: lumen_common::fastalloc::ClassAlloc = lumen_common::fastall
 
 /// The interpreters and recursive parsers run on a thread with the main stack size.
 fn main() {
-    let code = lumen_os::thread::run_on_main_stack("lumen-main", || {
-        let code = real_main();
-        report();
-        code
-    });
+    let code = lumen_os::thread::run_on_main_stack("lumen-main", real_main);
     std::process::exit(code.unwrap_or(1));
-}
-
-fn report() {
-    #[cfg(feature = "llvm")]
-    llvm::report();
 }
 
 fn real_main() -> i32 {
@@ -66,22 +57,6 @@ fn real_main() -> i32 {
         #[cfg(not(all(feature = "dap", any(feature = "py", feature = "luau"))))]
         die(2, "lumen-cli: dap requires the dap feature with py or luau");
     }
-    #[cfg(feature = "llvm")]
-    let all_args = {
-        let mut args = all_args;
-        if let Err(message) = llvm::runtime_options(&mut args) {
-            die(1, &message);
-        }
-        args
-    };
-    #[cfg(not(feature = "llvm"))]
-    if matches!(
-        all_args.get(1).map(String::as_str),
-        Some("--llvm" | "--llvm-bitcode" | "--llvm-stats" | "--llvm-library")
-    ) {
-        die(2, "lumen-cli: built without LLVM support (enable the llvm feature)");
-    }
-
     match lang::select(&all_args[1..]) {
         Ok(lang::Selection::Help(l)) => print!("{}", lang::help_text(l)),
         Ok(lang::Selection::Version) => println!("{}", lang::version_text(&full_version())),
@@ -144,11 +119,6 @@ fn run_other(lang: lang::Lang, args: &[String]) -> i32 {
     if let Err(message) = lang.require_enabled() {
         die(2, &format!("lumen-cli: {message}"));
     }
-    #[cfg(feature = "llvm")]
-    if lang != lang::Lang::Cil && lumen_vm::bytecode::jit::llvm::on_demand() {
-        use lumen_vm::bytecode::jit::JitMode;
-        JitMode::set_process_default(Some(JitMode::Eager));
-    }
     match lang {
         #[cfg(feature = "py")]
         lang::Lang::Py => lumen_py::run_main(args),
@@ -158,8 +128,6 @@ fn run_other(lang: lang::Lang, args: &[String]) -> i32 {
         lang::Lang::Gd => lumen_gdscript::cli::run(args),
         #[cfg(feature = "pascal")]
         lang::Lang::Pascal => lumen_pascal::cli::run(args),
-        #[cfg(feature = "cil")]
-        lang::Lang::Cil => lumen_cil::cli::run(args),
         #[allow(unreachable_patterns)]
         _ => {
             let _ = args;
@@ -171,7 +139,6 @@ fn run_other(lang: lang::Lang, args: &[String]) -> i32 {
 fn die(code: i32, message: &str) -> ! {
     #[cfg(feature = "js")]
     js::exit_if_timed_out();
-    report();
     eprintln!("{message}");
     std::process::exit(code);
 }

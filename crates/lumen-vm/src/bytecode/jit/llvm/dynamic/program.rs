@@ -1,9 +1,9 @@
 //! Compile every function of a program, then emit its image and the host entry points.
 use super::{body, image, twin};
-use crate::aot_abi::dynamic::{self as abi, Service};
+use crate::aot_abi::dynamic::{self as abi, Rules, Service};
 use crate::bytecode::jit::llvm::Compiler;
 use crate::ir::{self, Global};
-use lumen_codegen::llvm::{Import, Module, Unwind};
+use lumen_llvm::{Import, Module, Unwind};
 use lumen_codegen::{FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +15,20 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(super) enum Host { Open, Code, Run, Call, ContinueAt }
+
+/// Prints how long the steps of a compilation take when `LUMEN_OPT_STATS` is set.
+struct Phases(Option<std::time::Instant>);
+
+impl Phases {
+    fn new() -> Self { Self(std::env::var_os("LUMEN_OPT_STATS").map(|_| std::time::Instant::now())) }
+
+    fn end(&mut self, name: &str) {
+        if let Some(start) = &mut self.0 {
+            eprintln!("[native] {name}: {} ms", start.elapsed().as_millis());
+            *start = std::time::Instant::now();
+        }
+    }
+}
 
 impl Host {
     fn contract(self) -> (&'static str, Vec<Type>, &'static [(usize, u32)]) {
@@ -36,6 +50,18 @@ pub(super) struct Build<'p> {
     declared: BTreeSet<u32>,
     callees: Vec<u32>,
     callee_sites: BTreeMap<String, u32>,
+    /// The rule sets of the program, the module's first. See `ir::Module::rule_sets`.
+    pub sets: Vec<Rules>,
+    /// What is known about the registers of every function, see `ir::infer`.
+    pub types: Vec<ir::infer::Types>,
+    /// Field sites given a cache so far.
+    pub caches: u32,
+    /// Method call sites given a cache so far.
+    pub methods: u32,
+    /// Call sites that keep their callee so far, numbered from 1.
+    pub calls: u32,
+    /// The argument counts whose direct call helper is defined, one bit each.
+    pub direct: u128,
 }
 
 /// The flags of a function in the image.
@@ -43,8 +69,15 @@ pub(super) fn flags(t: &ir::Traits) -> u32 {
     [
         (t.variadic, abi::VARARG), (t.generator, abi::GENERATOR_BODY), (t.asynchronous, abi::ASYNC_BODY), (t.promise, abi::PROMISE_BODY),
         (t.method, abi::METHOD_BODY), (t.collects_named, abi::COLLECT_NAMED), (t.defaults_captured, abi::DEFAULTS_UPVALUE),
-        (t.named_defaults_captured, abi::NAMED_DEFAULTS_UPVALUE), (t.traced, abi::TRACED),
+        (t.named_defaults_captured, abi::NAMED_DEFAULTS_UPVALUE), (t.traced, abi::TRACED), (t.marks_missing, abi::MARKS_MISSING),
+        (t.primed, abi::PRIMED_BODY),
     ].into_iter().fold(0, |flags, (on, bit)| flags | if on { bit } else { 0 })
+}
+
+/// The flags of a function: its traits, and whether it reads the class that constructs it.
+pub(super) fn function_flags(f: &ir::Function) -> u32 {
+    let reads_target = f.code.iter().any(|i| matches!(i.op, ir::Op::NewTarget { .. }));
+    flags(&f.traits) | if reads_target { abi::READS_NEW_TARGET } else { 0 }
 }
 
 pub(super) type Refs = BTreeMap<u32, FuncRef>;
@@ -54,6 +87,16 @@ pub(super) fn body_signature() -> Signature {
 }
 
 impl Build<'_> {
+    /// The index of a set of rules in the image, which services find in the frame of the caller.
+    /// None when the program has one set: services then read the module's.
+    pub(super) fn rule_index(&self, rules: Rules) -> Result<Option<u32>, String> {
+        if self.sets.len() < 2 { return Ok(None); }
+        match self.sets.iter().position(|set| *set == rules) {
+            Some(n) => Ok(Some(n as u32)),
+            None => Err("an operation follows rules the program does not list".into()),
+        }
+    }
+
     /// The call site number (one based) of a callee spelling.
     pub(super) fn callee(&mut self, spelling: &str) -> u32 {
         if let Some(&site) = self.callee_sites.get(spelling) { return site; }
@@ -114,15 +157,23 @@ impl Compiler {
         if !self.standalone() || self.compiled != 0 {
             return Err("a dynamic program needs its own standalone module".into());
         }
+        let mut phases = Phases::new();
+        program.spell();
         program.prepare()?;
+        program.declare();
+        program.fit();
+        phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
         let requested = std::mem::take(&mut self.dynamic_exports);
         let mut build = Build {
             ir: &program, module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
-            callees: Vec::new(), callee_sites: BTreeMap::new(),
+            callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types: ir::infer::module(&program),
+            caches: 0, methods: 0, calls: 0, direct: 0,
         };
+        phases.end("types");
         let mut functions = Vec::new();
         let (sites, plans) = twin::define(&mut build)?;
+        phases.end("twins");
         for (n, plan) in plans.into_iter().enumerate() {
             let info = &program.functions[n];
             let (f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
@@ -132,14 +183,22 @@ impl Compiler {
             let small = |n: usize, what: &str| u16::try_from(n).map_err(|_| format!("cannot compile {}: too many {what}", info.name));
             functions.push(image::FunctionRecord {
                 name: build.pool.text(&info.name),
-                flags: flags(&info.traits),
+                flags: function_flags(info),
                 registers: small(registers, "registers")?,
                 params: small(info.params, "parameters")?,
                 required: small(info.required, "parameters")?,
                 upvalues: small(info.captures, "captures")?,
                 names: info.names.iter().map(|s| build.pool.text(s)).collect(),
+                only_positional: small(info.only_positional, "parameters")?,
+                only_named: small(info.only_named, "parameters")?,
+                defaults: {
+                    let last = info.defaults.iter().rposition(Option::is_some).map_or(0, |at| at + 1);
+                    info.defaults[..last].iter().map(|d| d.as_ref().map_or(abi::NONE, |value| build.pool.add(value))).collect()
+                },
             });
         }
+
+        phases.end("functions");
 
         let callees = std::mem::take(&mut build.callees);
         let mut img = image::Image {
@@ -200,7 +259,7 @@ impl Compiler {
         }
         let features: Vec<&'static str> = img.pool.natives.iter()
             .filter_map(|&id| abi::Intrinsic::from_id(id).and_then(abi::Intrinsic::runtime_feature)).collect();
-        let bytes = img.encode(program.rules.0);
+        let bytes = img.encode(&build.sets);
         let length = build.module.byte_literal(IMAGE, &bytes)?;
 
         let count = program.functions.len() as u32;

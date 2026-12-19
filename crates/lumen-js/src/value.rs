@@ -493,6 +493,13 @@ pub enum Callable {
     /// Not callable: a lazy split result's source string and piece offsets (see
     /// [`Exotic::SplitView`]).
     SplitView(Rc<crate::split_view::SplitView>),
+    /// Not callable, and no script can reach it: a variable that closures share.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+    Cell(PackedValue),
+    /// Not callable, and no script can reach it: an iterator of running code, its `next` method and
+    /// the state of an asynchronous one (see `bytecode::iter_fast` and `bytecode::for_await`).
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+    Iterator(Box<[Value; 3]>),
 }
 
 /// Cold payloads boxed out of [`Callable`], so every non-callable ordinary object does not pay
@@ -516,6 +523,10 @@ pub struct UserCallable {
     /// direct). See `bytecode::shared::direct_closure`.
     #[cfg(feature = "compiler")]
     pub(crate) direct: std::cell::Cell<*const u8>,
+    /// The body and the captured variables of a function that Lumen IR wrote. Calls run it instead of
+    /// the code of `func`, which then only describes the function.
+    #[cfg(feature = "compiler")]
+    pub(crate) body: Option<Rc<lumen_vm::bytecode::Closure<crate::bytecode::JsLang>>>,
 }
 
 #[derive(Clone)]
@@ -537,7 +548,11 @@ impl Callable {
     pub(crate) fn is_fn(&self) -> bool {
         !matches!(
             self,
-            Callable::None | Callable::Promise(_) | Callable::SplitView(_)
+            Callable::None
+                | Callable::Promise(_)
+                | Callable::SplitView(_)
+                | Callable::Cell(_)
+                | Callable::Iterator(_)
         )
     }
 
@@ -548,6 +563,8 @@ impl Callable {
             env,
             #[cfg(feature = "compiler")]
             direct: std::cell::Cell::new(std::ptr::null()),
+            #[cfg(feature = "compiler")]
+            body: None,
         }))
     }
 

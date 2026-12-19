@@ -77,12 +77,48 @@ pub const LIBCALL: u8 = EXT_BASE + 30;
 pub const INITGLOBALS: u8 = EXT_BASE + 31;
 /// Throws `erNullVariantError` when `R(A)` is Null.
 pub const NOTNULL: u8 = EXT_BASE + 32;
+/// Add the C values R(B), R(B+1), .. to the end of array R(A).
+pub const APPEND: u8 = EXT_BASE + 33;
+/// Array R(A), which nothing else holds, becomes a record with the same fields.
+pub const TORECORD: u8 = EXT_BASE + 34;
+/// `R(A) = a new exception` with the message R(B).
+pub const NEWEXC: u8 = EXT_BASE + 35;
+/// `R(A) = R(B)` and `R(C)` are the same: equal scalars of one kind, or one object.
+pub const SAME: u8 = EXT_BASE + 36;
+/// Continue at `aux` when R(A) is nil (or Null when B is 2) as B bit 0 says. Two words.
+pub const BRNIL: u8 = EXT_BASE + 37;
+/// Continue at `aux` when R(A) and R(B) are the same as C says. Two words.
+pub const BRSAME: u8 = EXT_BASE + 38;
+/// `R(A) = R(B)[R(C) : R(C+1)]` of a string or an array: counted from 0, clamped, nil is the end.
+pub const SLICE: u8 = EXT_BASE + 39;
+/// `R(A) = the integers R(B) .. R(C)` (end exclusive) that a set can hold, as an array.
+pub const RANGE: u8 = EXT_BASE + 40;
+/// `R(A) = a set of the ordinals in array R(B)`.
+pub const SETFROM: u8 = EXT_BASE + 41;
+/// `R(A) = a set of the C ordinals R(B), R(B+1), ..`.
+pub const SETOF: u8 = EXT_BASE + 42;
+/// `R(A) = an array of R(B) copies (as `COPY`) of R(C)`.
+pub const FILLED: u8 = EXT_BASE + 43;
+/// `R(A) = text R(B) repeated R(C) times`.
+pub const REPEAT: u8 = EXT_BASE + 44;
+/// `R(A) = the text of the C character codes R(B), R(B+1), ..`.
+pub const UNITS: u8 = EXT_BASE + 45;
+/// `R(A) = the code of the UTF-16 unit at index R(C) (from 0) of text R(B)`.
+pub const UNITAT: u8 = EXT_BASE + 46;
+/// `R(A) = R(B) rounded to the nearest whole number, halves away from zero`.
+pub const ROUND: u8 = EXT_BASE + 47;
+/// `R(A) = R(B) op K(aux)` with the [`Bits`] operation C, on integers or booleans. Two words.
+pub const BITSK: u8 = EXT_BASE + 48;
+/// Give the array in `A` itself `R[B]` elements, new ones as `R[C]`.
+pub const RESIZE: u8 = EXT_BASE + 49;
+/// `R(A) = R(B) is a host object of the class named R(C) or of one that extends it`.
+pub const ISOF: u8 = EXT_BASE + 50;
 
 /// Whether `op` is followed by an auxiliary word.
 pub const fn has_aux(op: u8) -> bool {
     matches!(
         op,
-        LDGLOB | STGLOB | BITS | FIELD | SETFIELD | REFFLD | REFGLOB | ISCLS | ASCLS | SETBIT | BOOLBITS | SETOP | LIBCALL
+        LDGLOB | STGLOB | BITS | FIELD | SETFIELD | REFFLD | REFGLOB | ISCLS | ASCLS | SETBIT | BOOLBITS | SETOP | LIBCALL | BRNIL | BRSAME | BITSK
     )
 }
 
@@ -164,3 +200,9 @@ impl Bits {
         [Bits::And, Bits::Or, Bits::Xor, Bits::Shl, Bits::Shr][n as usize]
     }
 }
+
+/// Added to the kind of an exception to give the `code` that compiled programs store.
+pub const USER_BASE: i64 = 0x5041_5300;
+
+/// The global that holds the exception a handler received.
+pub const EXCEPTION_GLOBAL: &str = "pas.exc";

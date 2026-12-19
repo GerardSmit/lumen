@@ -340,8 +340,9 @@ fn digits_value(s: &str, radix: u32) -> Option<f64> {
     Some(if wide { approx } else { exact as f64 })
 }
 
+/// White space around a number: Unicode white space but NEXT LINE (U+0085), and the byte order mark.
 fn trim_space(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
 /// The number the longest literal at the start of a text spells: digits with a fraction and an

@@ -29,11 +29,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      # lumen-cil runs on .NET 11's CoreLib; its tests build C# programs with this SDK.
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
-          dotnet-quality: preview
       - name: Install OpenSSL headers (lumen-tls links the system OpenSSL on Unix)
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - name: Download V8 benchmark test fixtures
@@ -60,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: [cil, "cil,jit", "cil,interop", "cil,llvm", js, py, luau, "luau,aot", gdscript, pascal]
+        features: [js, "js,jit", "luau,llvm", py, luau, "luau,aot", gdscript, pascal]
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -72,15 +67,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cli-${{ matrix.features }}
-      - uses: actions/setup-dotnet@v4
-        if: startsWith(matrix.features, 'cil')
-        with:
-          dotnet-version: "11.0.x"
-      - name: Require managed test fixtures
-        if: startsWith(matrix.features, 'cil')
-        run: echo "LUMEN_CIL_REQUIRE_SDK=1" >> "$GITHUB_ENV"
-      - name: Require LLVM for CIL export tests
-        if: matrix.features == 'cil,llvm'
+      - name: Require LLVM for the compiler tests
+        if: matrix.features == 'luau,llvm'
         run: |
           sudo apt-get update
           sudo apt-get install -y libllvm18
@@ -89,27 +77,20 @@ jobs:
         run: |
           suites=(--test langs)
           case "$FEATURES" in
-            cil,llvm) suites+=(--test llvm) ;;
             luau,aot) suites+=(--test aot) ;;
           esac
           cargo test --locked -p lumen-cli --no-default-features --features "$FEATURES" "${suites[@]}"
           python3 -B scripts/cli_features.py --features "$FEATURES" --binary target/debug/lumen-cli
-      - name: Check interpreter debugging, managed pointers and disabled native calls
-        if: matrix.features == 'cil'
+      - name: Check interpreter debugging and child processes
+        if: matrix.features == 'luau'
         run: |
           cargo test --locked -p lumen-vm --no-default-features --features hosted --test debug
-          cargo test --locked -p lumen-cil --no-default-features --test runtime_portable_interop --test runtime_vectors --test runtime_allocations
           cargo test --locked -p lumen-os --no-default-features --features child --lib -- child::
-          cargo test --locked -p lumen-cil --no-default-features --test runtime_pointer dynamic_stack_storage
       - name: Check standalone compiler and destination service separation
-        if: matrix.features == 'cil,llvm'
+        if: matrix.features == 'luau,llvm'
         run: |
-          python3 -B scripts/cli_features.py --features cil,llvm-managed
-          python3 -B scripts/cli_features.py --features cil,llvm-loop-simd
-          python3 -B scripts/cli_features.py --features cil,frozen-literals
-          python3 -B scripts/cli_features.py --features luau,frozen-literals
-          cargo test --locked -p lumen-cil --no-default-features --features frozen-literals --lib --test runtime_allocations -- --test-threads=1
-          cargo test --locked -p lumen-codegen --no-default-features --features llvm-loop-simd --lib -- llvm::tests::loop_vectors
+          python3 -B scripts/cli_features.py --features luau,llvm-loop-simd
+          cargo test --locked -p lumen-llvm --no-default-features --features loop-simd --lib -- tests::loop_vectors
       - name: Check host extension isolation
         if: matrix.features == 'js'
         run: |

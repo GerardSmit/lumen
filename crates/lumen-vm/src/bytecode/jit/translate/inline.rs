@@ -12,7 +12,7 @@ use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemKind, Type, Valu
 
 use super::{fcc, Fallback, Src, Tr, PAYLOAD};
 use crate::bytecode::jit::analyze::Kind;
-use crate::bytecode::jit::{off, EntryReg, ExtJit, PackFns};
+use crate::bytecode::jit::{emit, off, EntryReg, ExtJit, PackFns};
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{ArithOp, Callee, Lang, Proto};
 use crate::exec::native::PTR;
@@ -260,12 +260,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                         let y = self.entry_value(q, &mut path.env, ic, a, nargs, bail)?;
                         self.value_num(y, bail)?
                     };
-                    let bop = match op {
-                        Op::Add | Op::AddK => BinaryOp::Fadd,
-                        Op::Sub | Op::SubK => BinaryOp::Fsub,
-                        Op::Mul | Op::MulK => BinaryOp::Fmul,
-                        _ => BinaryOp::Fdiv,
-                    };
+                    let bop = emit::float_op(ArithOp::of(op)?)?;
                     let v = self.fb.binary(bop, x, y);
                     *path.env.get_mut(ia)? = Some(Iv::Num(v));
                 }
@@ -665,15 +660,8 @@ impl<L: Lang> Expression<L> {
                     if ty == Type::F64 && !L::JIT?.ieee.contains(&ArithOp::of(op)?) {
                         return None;
                     }
-                    let op = match (ty, op.untyped()) {
-                        (Type::I32, Op::Add) => BinaryOp::Iadd,
-                        (Type::I32, Op::Sub) => BinaryOp::Isub,
-                        (Type::I32, Op::Mul) => BinaryOp::Imul,
-                        (_, Op::Add | Op::AddK) => BinaryOp::Fadd,
-                        (_, Op::Sub | Op::SubK) => BinaryOp::Fsub,
-                        (_, Op::Mul | Op::MulK) => BinaryOp::Fmul,
-                        _ => BinaryOp::Fdiv,
-                    };
+                    let aop = ArithOp::of(op)?;
+                    let op = if ty == Type::I32 { emit::wrapping_op(aop)? } else { emit::float_op(aop)? };
                     let y = if matches!(i.op()?, Op::AddK | Op::SubK | Op::MulK | Op::DivK) {
                         self.number(q.consts.get(c)?)?
                     } else {

@@ -71,10 +71,6 @@ pub(super) fn ics() -> MemFlags {
     MemFlags::new(ICS)
 }
 
-pub(super) fn scope() -> MemFlags {
-    MemFlags::new(SCOPE)
-}
-
 pub(super) fn rc() -> MemFlags {
     MemFlags::new(RC)
 }

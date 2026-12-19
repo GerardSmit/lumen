@@ -70,10 +70,9 @@ every assigned feature and control appears once across all images.
 
 ## Run the assigned original scripts
 
-Build the CLI with `--no-default-features --features llvm-script,llvm-builtins,cil,gdscript,py,pascal,llvm-output,llvm-fnptr,llvm-stream`
+Build the CLI with `--no-default-features --features llvm-script,llvm-builtins,gdscript,py,pascal,llvm-output,llvm-fnptr,llvm-stream`
 or add these features to the combined compiler profile. Include
-`--integer-output --ecma-math` when building the test archive. Use the .NET SDK
-for the original C# files. With the pinned Test262 checkout, the test
+`--integer-output --ecma-math` when building the test archive. With the pinned Test262 checkout, the test
 archive and the target's SDK environment, run
 
 ```sh
@@ -85,7 +84,7 @@ python -B examples/console-gc/originals.py --sets target/original-sets \
 
 Use the same nonempty build ID for both commands and the summary.
 `originals.py` groups programs by language and assigned consoles.
-Use `--language cil` to prepare only the C# corpus. Each language
+Use `--language gdscript` to prepare only the GDScript corpus. Each language
 job can be retried separately. `--languages` prints the workflow matrix.
 Only JS and TS need `--test262`. Compilation produces
 one portable module per group. Only the assigned modules need object
@@ -109,15 +108,12 @@ driver, case list, image hash and raw result record. A standalone
 passed status cannot replace this evidence. The optional `results.json`
 is reserved for diagnostics on reviewed exclusions.
 
-The second adapter compiles the original C# and GDScript files pinned
+The second adapter compiles the original GDScript files pinned
 by `integer-output.json`. It checks the complete stdout against both
-hosted Lumen and the language oracle. GDScript has a paired Godot
-`.out`. C# uses the existing corpus project and runs the same assembly
-under .NET. Each signed integer is delivered to a typed host function.
+hosted Lumen and the paired Godot `.out`. Each signed integer is delivered to a typed host function.
 The guest checks its decimal text, LF, ordering and total output length.
 Minima and maxima are separate controls. A failed control invalidates
-the entire batch. The C# sources, assembly digests and ABI declarations
-remain in the artifact.
+the entire batch. The sources and ABI declarations remain in the artifact.
 
 `streams.json` assigns complete Python scripts. The language job runs
 each source under isolated CPython and hosted Lumen. Each must match

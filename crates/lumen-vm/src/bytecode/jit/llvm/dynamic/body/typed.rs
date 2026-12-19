@@ -47,7 +47,12 @@ pub(in super::super) struct Typed {
     live: BTreeMap<usize, BTreeSet<u32>>,
     /// Nodes at which the general body may take over.
     falls_back: BTreeSet<Node>,
+    /// The rules of the function.
     policy: Policy,
+    /// The instructions that follow rules of their own.
+    special: BTreeMap<usize, Rules>,
+    /// The registers whose slot in the activation holds no reference.
+    clean: ir::live::Clean,
 }
 
 /// The registers an operation uses when the general lowering runs it. None means all.
@@ -164,7 +169,8 @@ impl Policy {
     /// Apply an operation to what is known. Returns what it reads first, or None when the
     /// general lowering runs it. After an effect nothing may fall back, as the instruction
     /// would repeat.
-    fn apply(&self, act: &Act, regs: &mut Regs, live: &BTreeSet<u32>, committed: &mut bool) -> Option<Vec<Need>> {
+    /// `clean` tells which slots of the activation hold no reference here.
+    fn apply(&self, act: &Act, regs: &mut Regs, live: &BTreeSet<u32>, committed: &mut bool, clean: &dyn Fn(u32) -> bool) -> Option<Vec<Need>> {
         let risky = risky(act);
         let Some(needs) = self.native(act, regs).filter(|needs| !*committed || needs.is_empty() && !risky) else {
             // An instruction can repeat what only fills registers that it does not read itself.
@@ -195,7 +201,7 @@ impl Policy {
         };
         if let Some((r, kind)) = result {
             // The activation may hold a reference there, which is released first.
-            *committed |= live.contains(&r) && regs.get(&r).is_none_or(|k| k.ty().is_none());
+            *committed |= live.contains(&r) && regs.get(&r).is_none_or(|k| k.ty().is_none()) && !clean(r);
             put(regs, r, kind);
         }
         Some(needs)
@@ -216,10 +222,10 @@ fn target(act: &Act) -> Option<usize> {
 }
 
 impl Typed {
-    pub fn of(f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy) -> Option<Self> {
+    pub fn of(f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy, clean: &ir::live::Clean) -> Option<Self> {
         let loops = acts.iter().any(|(&pc, acts)| acts.iter().any(|a| target(a).is_some_and(|to| to <= pc)));
         if !loops || acts.len() > MAX_INSTRUCTIONS { return None; }
-        let nodes = flow.nodes.iter().map(|(&(state, pc), &out)| {
+        let nodes = flow.nodes.iter().map(|&((state, pc), out)| {
             ((state, pc), (out, flow.handlers(state).iter().map(|h| h.at).collect()))
         }).collect();
         let first = flow.start();
@@ -239,10 +245,22 @@ impl Typed {
             to.insert(pc + 1);
             if successors(pc, &f.code[pc].op).any(|n| !to.contains(&n)) { return None; }
         }
-        let mut t = Self { acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy };
+        let special = f.code.iter().enumerate().filter_map(|(pc, i)| i.rules.map(|rules| (pc, rules))).collect();
+        let mut t = Self {
+            acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
+            clean: clean.clone(),
+        };
         t.liveness(f);
         t.solve()?;
         Some(t)
+    }
+
+    /// The policy of the instruction at `pc`.
+    fn policy_at(&self, pc: usize) -> Policy {
+        match self.special.get(&pc) {
+            Some(&rules) => Policy { rules, ..self.policy },
+            None => self.policy,
+        }
     }
 
     /// The instructions at which control can enter when the numbers known there are present.
@@ -331,8 +349,9 @@ impl Typed {
             let state = self.nodes.get(&node)?.0;
             let mut regs = self.states[&node].clone();
             let (mut edges, mut live, mut committed) = (Vec::new(), true, false);
+            let policy = self.policy_at(pc);
             for act in self.acts.get(&pc)? {
-                let needs = self.policy.apply(act, &mut regs, &self.live[&pc], &mut committed);
+                let needs = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize));
                 if needs.is_some_and(|n| risky(act) || !n.is_empty()) { self.falls_back.insert(node); }
                 edges.extend(target(act).map(|to| ((state, to), regs.clone())));
                 if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
@@ -444,6 +463,8 @@ impl<'f> Lower<'_, 'f, '_> {
             self.known.clear();
             if labels.contains(&(state, pc)) { self.spellings.clear(); }
             self.pc = pc;
+            self.rules = self.build.ir.rules_at(self.f, pc);
+            let policy = t.policy_at(pc);
             let place = self.f.code[pc].at;
             self.b.set_source(place.line, place.column);
             let bail = self.b.create_block();
@@ -451,7 +472,7 @@ impl<'f> Lower<'_, 'f, '_> {
             let (mut regs, mut committed, mut live) = (entering.clone(), false, true);
             for act in &t.acts[&pc] {
                 let before = regs.clone();
-                let Some(needs) = t.policy.apply(act, &mut regs, &t.live[&pc], &mut committed) else {
+                let Some(needs) = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize)) else {
                     let used = uses(act, &before, t.policy.suspends);
                     let values = self.held(&before, |r| {
                         // A handler continues in the general body.
@@ -497,6 +518,15 @@ impl<'f> Lower<'_, 'f, '_> {
                     let ended = *self.ended.get_or_insert_with(|| self.b.create_block());
                     self.b.jump(ended, &[]);
                     continue;
+                }
+                // Entering a loop that releases registers on the way in. A handler continues in the
+                // general body with what it reads.
+                if let Some(released) = t.clean.entering(self.pc, to.1) {
+                    let released: Vec<u32> = released.iter().map(|&r| r as u32).collect();
+                    let handlers = &t.nodes[&to].1;
+                    let values = self.held(&regs, |r| handlers.iter().any(|pad| t.live[pad].contains(&r)))?;
+                    self.write_back(&values)?;
+                    self.release_entering(to, &released)?;
                 }
                 let (expected, live) = (t.states.get(&to).ok_or("a branch leaves the typed body")?, &t.live[&to.1]);
                 let missing: Vec<Need> = expected.iter().filter(|(r, k)| k.ty().is_some() && !regs.contains_key(r))
@@ -618,7 +648,7 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             _ => return Ok(true),
         };
-        if before.get(&to).is_none_or(|k| k.ty().is_none()) {
+        if before.get(&to).is_none_or(|k| k.ty().is_none()) && !self.never_held(to) {
             let (held, free) = (self.b.create_block(), self.b.create_block());
             let plain = self.plain(to);
             self.b.brif(plain, free, &[], held, &[]);

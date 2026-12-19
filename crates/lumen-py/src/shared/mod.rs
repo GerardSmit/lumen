@@ -1,7 +1,7 @@
 //! Python on the shared register bytecode, dispatch loop and JIT (`lumen_vm::bytecode`).
 //!
-//! A function's code is translated on its first call ([`translate`]); code that does not
-//! translate raises `SystemError` when it is run. See docs/lumen-vm.md, "Python on the shared
+//! Lumen IR writes a function's code on its first call ([`CodeSlot::write`]); code without a
+//! prototype raises `SystemError` when it is run. See docs/lumen-vm.md, "Python on the shared
 //! loop".
 //!
 //! Frames: each entry into the shared loop from Rust runs on its own [`PyThread`] and records a
@@ -22,7 +22,6 @@ mod jit_field;
 #[cfg(feature = "jit")]
 pub(crate) use jit_field::note_records;
 mod lang;
-pub mod translate;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ptr::NonNull;
@@ -40,7 +39,6 @@ pub type PyClosure = Closure<Interp>;
 pub type PyProtoRef = Rc<Proto<Interp>>;
 
 /// Language data of a translated prototype.
-#[cfg_attr(feature = "aot-control", derive(Default))]
 pub struct PyProto {
     pub code: Weak<Code>,
     /// The Python op each word of the shared code came from (positions, `f_lasti`).
@@ -65,6 +63,8 @@ pub struct PyProto {
     pub ns_at: usize,
     /// A trap twin ([`trace`]): `TRACE` before every Python op.
     pub twin: bool,
+    /// Written from Lumen IR: a namespace body takes its namespace as its first parameter.
+    pub ir: bool,
 }
 
 impl PyProto {
@@ -107,6 +107,17 @@ impl PyProto {
     }
 }
 
+/// A generator body parks at every `yield`, which native code exits for: it would enter and
+/// leave native code on every resume.
+pub(crate) fn keep_interpreted(proto: &Proto<Interp>) {
+    #[cfg(feature = "jit")]
+    if proto.data.gen {
+        proto.tier.fstate.set(lumen_vm::exec::tier::FS_DEAD);
+    }
+    #[cfg(not(feature = "jit"))]
+    let _ = proto;
+}
+
 /// Whether some tool listens (`sys.settrace`, `sys.setprofile`, `sys.monitoring`): calls then
 /// run the trap twins ([`trace`]).
 static MONITORED: AtomicBool = AtomicBool::new(false);
@@ -129,26 +140,37 @@ pub fn debugged() -> bool {
     DEBUGGED.load(Ordering::Relaxed)
 }
 
-/// The translated prototype of a code object, made on first use (an error: why it does not
-/// translate).
+/// The prototype of a code object, written on first use (an error: why it has none).
 #[derive(Default)]
 pub struct CodeSlot {
     plain: OnceCell<Result<PyProtoRef, String>>,
     twin: OnceCell<Option<PyProtoRef>>,
     /// Registered with the attached debugger.
     seen: Cell<bool>,
+    /// The module written from Lumen IR that writes the prototype on first use, and the function.
+    pub(crate) later: RefCell<Option<(Rc<crate::ir::target::Unit>, lumen_vm::ir::FuncId)>>,
 }
 
 impl CodeSlot {
+    /// Gives `code` the prototype it was written as.
+    pub fn preset(&self, proto: PyProtoRef) {
+        let _ = self.plain.set(Ok(proto));
+    }
+
+    /// Writes the prototype of code that comes from Lumen IR, when it has not been written yet.
+    pub fn write(&self) {
+        let later = self.later.borrow_mut().take();
+        if let Some((unit, id)) = later {
+            let _ = self.plain.set(unit.write(id));
+        }
+    }
+
     pub fn proto(code: &Rc<Code>) -> Option<&PyProtoRef> {
+        code.shared.write();
         code.shared
             .plain
             .get_or_init(|| {
-                let p = translate::translate(code)?;
-                if std::env::var_os("LUMEN_PY_LOOP_DIS").is_some() {
-                    eprintln!("== {} ({}:{})\n{:?}\n{}", code.qualname, code.filename, code.first_line, code.ops, p.disassemble());
-                }
-                Ok(Rc::new(p))
+                Err(format!("{} was not written from Lumen IR", code.qualname))
             })
             .as_ref()
             .ok()
@@ -386,11 +408,14 @@ impl Interp {
         if proto.data.gen {
             return Err(self.new_exc_str("SystemError", "a generator body cannot run as a namespace body"));
         }
-        let params = vec![Value::Unbound; proto.nparams as usize];
+        let mut params = vec![Value::Unbound; proto.nparams as usize];
         let mut upvals = Vec::with_capacity(2 + cells.len());
         upvals.push(Value::Obj(globals.clone()));
         upvals.extend(cells.iter().map(|c| Value::Obj(c.clone())));
-        upvals.push(Value::Obj(ns.clone()));
+        match params.first_mut() {
+            Some(first) if proto.data.ir && code.has(crate::bytecode::CO_CLASS_BODY) => *first = Value::Obj(ns.clone()),
+            _ => upvals.push(Value::Obj(ns.clone())),
+        }
         let cl = Closure { proto, upvals: upvals.into_boxed_slice() };
         self.run_closure(&cl, params)
     }

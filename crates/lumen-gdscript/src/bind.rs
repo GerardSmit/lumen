@@ -542,6 +542,16 @@ pub fn install_globals<M: Module<Gd>>(rt: &mut Runtime) {
     }
 }
 
+/// Install module `M` as the global of its name, whose members scripts call as
+/// `module.function(...)`.
+pub fn install_module<M: Module<Gd>>(rt: &mut Runtime) -> R<()> {
+    let object = Gd::module_object::<M>(rt)?;
+    let module = lumen_bind::signature::Module::of::<Gd, M>();
+    rt.set_global(module.name_for(Gd::NAME), object);
+    rt.modules.push(Rc::new(module));
+    Ok(())
+}
+
 /// Every function of module `M` by name (a builtin type's method table).
 pub fn method_table<M: Module<Gd>>() -> HashMap<Rc<str>, Value> {
     let items = ModuleItems::<Gd>::of::<M>();

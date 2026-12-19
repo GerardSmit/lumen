@@ -396,63 +396,6 @@ pub(super) fn array_for_each(i: &mut Interp, this: Value, args: &[Value]) -> Res
     Ok(Value::Undefined)
 }
 
-#[cfg(feature = "compiler")]
-enum NumericVisit<'a> {
-    Map(&'a mut Vec<Value>),
-    Filter(&'a mut Vec<Value>),
-    Reduce(&'a mut Value),
-}
-
-/// Walk a prefix under a single borrow. The callback has no side effects
-/// on this path and the output is unobservable. Stop *before* any poll,
-/// coercion or hole and retry that element through the ordinary call.
-/// No borrowed element survives a call into the realm or the collector.
-#[cfg(feature = "compiler")]
-fn numeric_run(
-    i: &mut Interp,
-    o: &Gc,
-    f: &PreparedCall,
-    step: &mut usize,
-    len: usize,
-    right: bool,
-    mut visit: NumericVisit<'_>,
-) {
-    // Growing the output may invoke an embedder's heap-limit hook.
-    if len - *step < 4 || i.heap_limit != 0 {
-        return;
-    }
-    let Some(leaf) = f.numbers(i) else { return };
-    let b = o.borrow();
-    if !plain_elems(&b) {
-        return;
-    }
-    let Some(packed) = b.props.packed_elements() else { return };
-    while *step < len {
-        let k = if right { len - 1 - *step } else { *step };
-        let Some(n) = packed.get(k).and_then(|p| p.as_num()) else { break };
-        let args = match &visit {
-            NumericVisit::Reduce(acc) => match acc {
-                Value::Num(x) => (*x, n),
-                _ => break,
-            },
-            _ => (n, k as f64),
-        };
-        let Some(v) = leaf.eval_numbers(args.0, args.1) else { break };
-        if !i.try_leaf_tick() {
-            break;
-        }
-        match &mut visit {
-            NumericVisit::Map(out) => crate::value::push_value(out, v),
-            NumericVisit::Filter(out) => {
-                if i.to_boolean(&v) {
-                    crate::value::push_value(out, Value::Num(n));
-                }
-            }
-            NumericVisit::Reduce(acc) => **acc = v,
-        }
-        *step += 1;
-    }
-}
 
 pub(super) fn array_map(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
@@ -464,13 +407,6 @@ pub(super) fn array_map(i: &mut Interp, this: Value, args: &[Value]) -> Result<V
     let mut f = PreparedCall::new(i, cb, cb_this);
     let mut k = 0;
     while k < len {
-        #[cfg(feature = "compiler")]
-        if out.slow.is_none() && out.fast.len() == k {
-            numeric_run(i, &o, &f, &mut k, len, false, NumericVisit::Map(&mut out.fast));
-            if k == len {
-                break;
-            }
-        }
         if let Some(v) = has_get(i, &o, &ov, k)? {
             let mapped = f.call3(i, v, Value::Num(k as f64), &ov)?;
             out.put(i, k, mapped)?;
@@ -497,14 +433,6 @@ pub(super) fn array_filter(i: &mut Interp, this: Value, args: &[Value]) -> Resul
     let mut f = PreparedCall::new(i, cb, cb_this);
     let mut k = 0;
     while k < len {
-        #[cfg(feature = "compiler")]
-        if out.slow.is_none() {
-            numeric_run(i, &o, &f, &mut k, len, false, NumericVisit::Filter(&mut out.fast));
-            to = out.fast.len();
-            if k == len {
-                break;
-            }
-        }
         if let Some(v) = has_get(i, &o, &ov, k)? {
             let keep = f.call3(i, v.clone(), Value::Num(k as f64), &ov)?;
             if i.to_boolean(&keep) {
@@ -617,13 +545,6 @@ pub(super) fn array_reduce(
     };
     let mut f = PreparedCall::new(i, cb, Value::Undefined);
     while s < len {
-        #[cfg(feature = "compiler")]
-        {
-            numeric_run(i, &o, &f, &mut s, len, right, NumericVisit::Reduce(&mut acc));
-            if s == len {
-                break;
-            }
-        }
         let k = at(s);
         s += 1;
         if let Some(v) = has_get(i, &o, &ov, k)? {

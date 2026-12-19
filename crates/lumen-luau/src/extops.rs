@@ -13,6 +13,7 @@
 //! | [`TO_STRING`] `A B` | 1 | `R(A) = tostring(R(B))` as string interpolation converts (`luaL_tolstring`, honouring `__tostring`, which must return a string) |
 //! | [`NEW_CLASS`] `A B C` | 2 | `R(A) = K(aux)`, the class object the declaration starts from (see `CompileTarget::class_const`), open when bit 0 of `C` is set; with a superclass `R(B)` (`B != 255`) a new class flattening `R(B)` and `K(aux)` (`luaR_inheritclass`) |
 //! | [`CLASS_METHOD`] `A B C` | 2 | store the function `R(C)` as a method of the class `R(A)`: public (`B` = [`VIS_PUBLIC`]) under the name `K(aux)`, private under private method index `aux` |
+//! | [`DEFINE`] `A B C` | 1 | store the function `R(C)` as the public method `R(B)` of the class `R(A)` |
 //! | [`GET_PRIVATE`] `A B C` | 2 | `R(A) =` the private member of `R(B)` declared by the class `R(C)`; aux: the index among that class's own private fields (or private methods with bit 8), bit 9 ([`PRIVATE_NAMECALL`]) also sets `R(A + 1) = R(B)` |
 //! | [`SET_PRIVATE`] `A B C` | 2 | store `R(A)` in the private field of `R(B)` declared by the class `R(C)`; aux as for [`GET_PRIVATE`] |
 //! | [`GET_IMPORT`] `A C` | 2 | `R(A) =` the global `K(aux + 1)`, indexed by `K(aux + 2)` and `K(aux + 3)` for `C` = 2, 3 (`luaV_getimport`); `K(aux)` caches the value resolved when the chunk was loaded into a safe environment, used while the closure's environment stays safe |
@@ -42,6 +43,8 @@ pub const SET_PRIVATE: u8 = EXT_BASE + 6;
 pub const GET_IMPORT: u8 = EXT_BASE + 7;
 pub const COVERAGE: u8 = EXT_BASE + 8;
 pub const GET_UDATA_FIELD: u8 = EXT_BASE + 9;
+/// Store `R(C)` under the name `R(B)` in the class `R(A)`.
+pub const DEFINE: u8 = EXT_BASE + 11;
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = EXT_BASE + 10;
 
@@ -64,7 +67,7 @@ pub const CLASS_OPEN: u8 = 1;
 pub const fn ext_len(op: u8) -> usize {
     match op {
         NEW_TABLE | SET_LIST | NEW_CLASS | CLASS_METHOD | GET_PRIVATE | SET_PRIVATE | GET_IMPORT | GET_UDATA_FIELD => 2,
-        TO_STRING | COVERAGE | TRAP => 1,
+        TO_STRING | COVERAGE | TRAP | DEFINE => 1,
         _ => 0,
     }
 }
@@ -83,6 +86,7 @@ pub const fn name(op: u8) -> Option<&'static str> {
         COVERAGE => "Coverage",
         GET_UDATA_FIELD => "GetUdataField",
         TRAP => "Trap",
+        DEFINE => "Define",
         _ => return None,
     })
 }

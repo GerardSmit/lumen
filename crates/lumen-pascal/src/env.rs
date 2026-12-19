@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use lumen_bind::{ClassDesc, EnumDesc, FnDesc, Host, Mode, Role, Ty};
+use lumen_bind::signature::{self, Enumeration};
+use lumen_bind::{ClassDesc, FnDesc, Host, Mode, Role, Ty};
 
 use crate::ast::ParamMode;
 use crate::bind::Pas;
@@ -137,7 +138,12 @@ pub struct Env {
     pub events: HashMap<String, (Rc<str>, Sig)>,
     /// Units a `uses` clause may name without a source (lower case).
     pub units: HashSet<String>,
+    /// Host functions named like a type, by lower-case name: a call of the type's name runs them
+    /// (`Vec3(1, 2, 3)`), and the name stays the type's.
+    pub constructors: HashMap<String, Rc<HostProc>>,
     class_ids: HashMap<String, u32>,
+    /// Classes by their Rust names, as signatures name them.
+    class_names: HashMap<String, u32>,
 }
 
 impl Default for Env {
@@ -155,6 +161,8 @@ impl Env {
             events: HashMap::new(),
             units: HashSet::new(),
             class_ids: HashMap::new(),
+            class_names: HashMap::new(),
+            constructors: HashMap::new(),
         };
         let int = |t| Type::Int(t);
         let real = |t| Type::Real(t);
@@ -237,13 +245,54 @@ impl Env {
         ty
     }
 
-    fn enum_of(&mut self, d: &EnumDesc) -> TypeRef {
+    /// Declare host procedure `p` under its name. A procedure named like a type leaves the name to
+    /// the type, and a call of the type's name runs it.
+    pub fn add_proc(&mut self, p: Rc<HostProc>) {
+        let key = p.name.to_ascii_lowercase();
+        if matches!(self.symbols.get(&key), Some(Symbol::Type(_))) {
+            self.constructors.insert(key, p);
+        } else {
+            self.symbols.insert(key, Symbol::Proc(p));
+        }
+    }
+
+    /// The host procedure a call of type `ty`, named `key` (lower case), runs: none when a script
+    /// declared the type.
+    pub fn constructor(&self, key: &str, ty: &TypeRef) -> Option<Rc<HostProc>> {
+        match self.symbols.get(key) {
+            Some(Symbol::Type(t)) if Rc::ptr_eq(t, ty) => self.constructors.get(key).cloned(),
+            _ => None,
+        }
+    }
+
+    fn enum_of(&mut self, d: &Enumeration) -> TypeRef {
         let name = d.name_for(Pas::NAME);
         if let Some(t) = self.type_named(name) {
             return t;
         }
-        let values: Vec<(&str, i64)> = d.values.iter().map(|(n, o)| (*n, *o as i64)).collect();
+        let values: Vec<(&str, i64)> = d.values.iter().map(|(n, o)| (n.as_str(), i64::from(*o))).collect();
         self.add_enum(name, &values)
+    }
+
+    /// The class a signature names by its Rust name; a class no descriptor declared is declared
+    /// without base or members.
+    fn class_named(&mut self, rust_name: &str) -> u32 {
+        if let Some(id) = self.class_names.get(rust_name) {
+            return *id;
+        }
+        let key = rust_name.to_ascii_lowercase();
+        let id = match self.class_ids.get(&key) {
+            Some(id) => *id,
+            None => {
+                let id = self.classes.len() as u32;
+                self.classes.push(ClassType { name: rust_name.into(), ..ClassType::default() });
+                self.class_ids.insert(key, id);
+                self.add_type(rust_name, Rc::new(Type::Class(id)));
+                id
+            }
+        };
+        self.class_names.insert(rust_name.into(), id);
+        id
     }
 
     /// The class with this name, declared without members when it is new.
@@ -251,11 +300,14 @@ impl Env {
         let name = d.name_for(Pas::NAME);
         let key = name.to_ascii_lowercase();
         if let Some(id) = self.class_ids.get(&key) {
-            return *id;
+            let id = *id;
+            self.class_names.entry(d.name.into()).or_insert(id);
+            return id;
         }
         let base = d.base.map(|b| self.class_id(b));
         let id = self.classes.len() as u32;
         self.classes.push(ClassType { name: name.into(), base, ..ClassType::default() });
+        self.class_names.insert(d.name.into(), id);
         self.class_ids.insert(key, id);
         self.add_type(name, Rc::new(Type::Class(id)));
         id
@@ -300,11 +352,32 @@ impl Env {
     /// The Pascal type of a bound type, declaring the enumerations, records and classes it
     /// names. `None` for nothing (`()`).
     pub fn type_of(&mut self, ty: &Ty) -> Option<TypeRef> {
+        self.declare_classes(ty);
+        self.declared_type(&signature::Type::of(ty))
+    }
+
+    /// Declare the classes `ty` names, with their bases.
+    fn declare_classes(&mut self, ty: &Ty) {
+        match *ty {
+            Ty::Class(d) => {
+                self.class_id(d);
+            }
+            Ty::Option(t) | Ty::List(t) => self.declare_classes(t),
+            Ty::Tuple(ts) => ts.iter().for_each(|t| self.declare_classes(t)),
+            Ty::Record(d) => d.fields.iter().for_each(|f| self.declare_classes(&(f.ty)())),
+            _ => {}
+        }
+    }
+
+    /// The Pascal type of a type a signature names, declaring the enumerations and records it
+    /// names. `None` for nothing (`()`).
+    pub fn declared_type(&mut self, ty: &signature::Type) -> Option<TypeRef> {
+        use signature::Type as T;
         Some(Rc::new(match ty {
-            Ty::Void => return None,
-            Ty::Any => Type::Variant,
-            Ty::Bool => Type::Bool,
-            Ty::Int(k) => Type::Int(match (k.bits, k.signed) {
+            T::Void => return None,
+            T::Any => Type::Variant,
+            T::Bool => Type::Bool,
+            T::Int(k) => Type::Int(match (k.bits, k.signed) {
                 (8, false) => IntTy::U8,
                 (8, true) => IntTy::I8,
                 (16, false) => IntTy::U16,
@@ -314,30 +387,30 @@ impl Env {
                 (_, false) => IntTy::U64,
                 (_, true) => IntTy::I64,
             }),
-            Ty::Index => Type::Int(IntTy::I32),
-            Ty::BigInt => Type::Int(IntTy::I64),
-            Ty::Float(32) => Type::Real(RealTy::Single),
-            Ty::Float(_) => Type::Real(RealTy::Double),
-            Ty::Char => Type::Char,
-            Ty::Str | Ty::Bytes => Type::Str,
-            Ty::Option(t) => match self.type_of(t).as_deref() {
+            T::Index => Type::Int(IntTy::I32),
+            T::BigInt => Type::Int(IntTy::I64),
+            T::Float(32) => Type::Real(RealTy::Single),
+            T::Float(_) => Type::Real(RealTy::Double),
+            T::Char => Type::Char,
+            T::Str | T::Bytes => Type::Str,
+            T::Option(t) => match self.declared_type(t).as_deref() {
                 Some(Type::Class(c)) => Type::Class(*c),
                 _ => Type::Variant,
             },
-            Ty::List(t) => Type::Array(self.type_of(t).unwrap_or_else(|| Rc::new(Type::Variant))),
-            Ty::Tuple(_) => Type::Array(Rc::new(Type::Variant)),
-            Ty::Class(d) => Type::Class(self.class_id(d)),
-            Ty::Enum(d) => return Some(self.enum_of(d)),
-            Ty::Set(d) => Type::Set(self.enum_of(d)),
-            Ty::Record(d) => {
-                let name = d.name_for(Pas::NAME);
+            T::List(t) => Type::Array(self.declared_type(t).unwrap_or_else(|| Rc::new(Type::Variant))),
+            T::Tuple(_) => Type::Array(Rc::new(Type::Variant)),
+            T::Class(name) => Type::Class(self.class_named(name)),
+            T::Enum(e) => return Some(self.enum_of(e)),
+            T::Set(e) => Type::Set(self.enum_of(e)),
+            T::Record(r) => {
+                let name = r.name_for(Pas::NAME);
                 if let Some(t) = self.type_named(name) {
                     return Some(t);
                 }
-                let fields = d
+                let fields = r
                     .fields
                     .iter()
-                    .map(|f| (Rc::from(pascal_name(f.name.snake)), self.type_of(&(f.ty)()).unwrap_or_else(|| Rc::new(Type::Variant))))
+                    .map(|f| (Rc::from(pascal_name(&f.snake)), self.declared_type(&f.ty).unwrap_or_else(|| Rc::new(Type::Variant))))
                     .collect();
                 let t = Rc::new(Type::Record(Rc::new(RecordType { name: name.into(), fields })));
                 self.add_type(name, t.clone());
@@ -346,26 +419,39 @@ impl Env {
         }))
     }
 
+    /// A parameter of a bound function.
+    fn param_of(&mut self, name: &str, mode: Mode, optional: bool, ty: &signature::Type) -> SigParam {
+        // `Option<T>` that may be left out takes a `T` when it is passed.
+        let ty = match (ty, optional) {
+            (signature::Type::Option(t), true) => &**t,
+            _ => ty,
+        };
+        SigParam {
+            name: pascal_name(name).into(),
+            mode: match mode {
+                Mode::Value => ParamMode::Const,
+                Mode::Var => ParamMode::Var,
+                Mode::Out => ParamMode::Out,
+            },
+            ty: self.declared_type(ty),
+            optional: optional && mode == Mode::Value,
+        }
+    }
+
+    /// The signature of a function of a native module, as its signatures say.
+    pub fn declared_sig(&mut self, f: &signature::Function) -> Sig {
+        let params = f.named().map(|p| self.param_of(&p.name, p.mode, p.optional(), &p.ty)).collect();
+        Sig { params, ret: self.declared_type(&f.ret) }
+    }
+
     /// The signature of a bound function, without its receiver.
     pub fn sig_of(&mut self, d: &'static FnDesc) -> Sig {
         let params = d
             .named()
             .map(|p| {
-                let mut ty = (p.ty)();
-                // `Option<T>` that may be left out takes a `T` when it is passed.
-                if let (Ty::Option(t), true) = (ty, p.optional()) {
-                    ty = *t;
-                }
-                SigParam {
-                    name: pascal_name(p.name).into(),
-                    mode: match p.mode {
-                        Mode::Value => ParamMode::Const,
-                        Mode::Var => ParamMode::Var,
-                        Mode::Out => ParamMode::Out,
-                    },
-                    ty: self.type_of(&ty),
-                    optional: p.optional() && p.mode == Mode::Value,
-                }
+                let ty = (p.ty)();
+                self.declare_classes(&ty);
+                self.param_of(p.name, p.mode, p.optional(), &signature::Type::of(&ty))
             })
             .collect();
         let ret = match d.role {

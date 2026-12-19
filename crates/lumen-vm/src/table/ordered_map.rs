@@ -537,6 +537,15 @@ impl<K, V> OrderedMap<K, V> {
         self.entries.get(pos)?.key()
     }
 
+    /// The key of a live entry, to replace with one that hashes and compares the same.
+    #[inline]
+    pub fn key_mut(&mut self, pos: usize) -> Option<&mut K> {
+        self.entries
+            .get_mut(pos)
+            .and_then(Slot::live_mut)
+            .map(|e| &mut e.key)
+    }
+
     #[inline]
     pub fn val_mut(&mut self, pos: usize) -> Option<&mut V> {
         self.entries
@@ -995,6 +1004,12 @@ impl<K, V> OrderedMap<K, V> {
         // Offsets rise by at least one per position, so the answer is at most `target`.
         let end = target.min(len as u64) as usize;
         self.seqs[..end].partition_point(|&seq| (seq as u64) < target)
+    }
+
+    /// The cursor of [`OrderedMap::next_from_cursor`] that continues after the entry at `pos`.
+    #[inline]
+    pub fn cursor_after(&self, pos: usize) -> u64 {
+        if self.seqs.is_empty() { self.seq_base + pos as u64 + 1 } else { self.seq_base + self.seqs[pos] as u64 + 1 }
     }
 
     /// Logical iteration that survives every mutation, including compaction and

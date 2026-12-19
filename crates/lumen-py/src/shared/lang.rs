@@ -28,7 +28,7 @@ use crate::vm::{dict_get_name, dict_set_name, Interp};
 /// `x op y` for the bitwise binary operator of index `k`, when there is nothing to raise and the
 /// result fits.
 pub(super) fn int_bits(k: u8, x: i64, y: i64) -> Option<i64> {
-    Some(match super::translate::binop_of(k) {
+    Some(match super::ext::binop_of(k) {
         BinOp::BitAnd => x & y,
         BinOp::BitOr => x | y,
         BinOp::BitXor => x ^ y,
@@ -165,7 +165,8 @@ impl Lang for Interp {
     #[cfg(feature = "jit")]
     fn jit_visible(p: &lumen_vm::bytecode::Proto<Self>) -> usize {
         let d = &p.data;
-        if d.low < d.nlocals {
+        // Code written from Lumen IR keeps a variable in any register.
+        if d.ir || d.low < d.nlocals {
             return p.max_stack as usize;
         }
         d.cell_base as usize + d.ncells as usize
@@ -182,6 +183,7 @@ impl Lang for Interp {
             IS | IS_NOT | IN | NOT_IN => two(b, c),
             _ if is_binop(op) => two(b, c),
             LIST_APPEND | SET_ADD | LIST_EXTEND | SET_UPDATE | DICT_UPDATE | DEL_SUBSCR => two(a, b),
+            BUILD_TUPLE | BUILD_LIST | BUILD_SET if c != 0 => [(c - 1, b), (a, 0)],
             BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_STRING | BUILD_SLICE => [(a, b), (a, 0)],
             FORMAT => [(a, 1 + (c != 0) as u8), (a, 0)],
             _ => return None,
@@ -203,6 +205,7 @@ impl Lang for Interp {
             IS | IS_NOT | IN | NOT_IN => ([(b, 1), (c, 1)], (a, 1)),
             _ if is_binop(op) => ([(b, 1), (c, 1)], (a, 1)),
             LIST_APPEND | SET_ADD | LIST_EXTEND | SET_UPDATE | DICT_UPDATE | DEL_SUBSCR => ([(a, 1), (b, 1)], (b, 1)),
+            BUILD_TUPLE | BUILD_LIST | BUILD_SET if c != 0 => ([(c - 1, b), NONE], (a, 1)),
             BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_SET_CONST | BUILD_STRING | BUILD_SLICE => {
                 ([(a, b), NONE], (a, b.max(1)))
             }
@@ -224,7 +227,8 @@ impl Lang for Interp {
                 _ => None,
             },
             BUILD_TUPLE => {
-                let items = (0..b).map(|i| reg(insn.a() + i).cloned()).collect::<Option<Vec<Value>>>()?;
+                let first = if insn.c() != 0 { insn.c() - 1 } else { insn.a() };
+                let items = (0..b).map(|i| reg(first + i).cloned()).collect::<Option<Vec<Value>>>()?;
                 Some(Value::tuple(items))
             }
             _ if is_binop(op) => {
@@ -297,7 +301,7 @@ impl Lang for Interp {
                 idle: None,
             },
             BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_STRING | BUILD_SLICE => ExtJit::Call {
-                writes: Some((a, b.max(1))),
+                writes: Some((a, if insn.c() != 0 { 1 } else { b.max(1) })),
                 branch: None,
             },
             WITH_EXCEPT_END | END_ASYNC_FOR => ExtJit::Call { writes: Some((0, 255)), branch: Some(insn.aux as usize) },
@@ -481,8 +485,15 @@ impl Lang for Interp {
         self.len_of(&v).map(|n| Value::Int(n as i64)).map_err(err)
     }
 
-    fn concat(&mut self, _th: &mut Th, _first: usize, _n: usize) -> Result<Value, Value> {
-        Err(err(self.new_exc_str("SystemError", "Concat is not a Python op")))
+    fn concat(&mut self, th: &mut Th, first: usize, n: usize) -> Result<Value, Value> {
+        let mut s = String::new();
+        for i in first..first + n {
+            match th.slot(i).as_str() {
+                Some(part) => s.push_str(part),
+                None => return Err(err(self.new_exc_str("TypeError", "can only concatenate str to str"))),
+            }
+        }
+        Ok(Value::string(s))
     }
 
     #[inline(always)]
@@ -698,12 +709,23 @@ impl Lang for Interp {
         }
     }
 
-    fn new_closure(&mut self, _c: Closure<Self>) -> Value {
-        Value::None
+    /// The function object of a closure written from Lumen IR: its upvalues are the globals, then the
+    /// cells it shares.
+    fn new_closure(&mut self, c: Closure<Self>) -> Value {
+        let (Some(code), Some(Value::Obj(globals))) = (c.proto.data.code.upgrade(), c.upvals.first()) else {
+            return Value::None;
+        };
+        let cells = c.upvals[1..].to_vec();
+        let closure = if cells.is_empty() { None } else { Some(Value::tuple(cells)) };
+        let code = Value::Obj(crate::bytecode::Code::object(&code));
+        self.make_function_in(globals.clone(), code, closure, None, None, None).unwrap_or(Value::None)
     }
 
     /// A frame moved onto its debugging twin holds the twin closure in an opaque object.
     fn new_closure_in(&mut self, _parent: &Closure<Self>, c: Closure<Self>) -> Value {
+        if c.proto.data.ir {
+            return self.new_closure(c);
+        }
         crate::builtins::native::new_opaque(&self.types.object.clone(), c)
     }
 

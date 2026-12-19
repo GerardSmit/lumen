@@ -11,6 +11,7 @@ const MIN_STACK_WORDS: usize = 1 << 10;
 enum Constant<'a> {
     Plain(Word),
     Text(&'a [u8]),
+    Symbol(&'a [u8]),
     Big { negative: bool, magnitude: &'a [u8] },
     Bytes(&'a [u8]),
     /// A composite constant tag and the earlier constants it holds. A map has keys and values interleaved.
@@ -28,6 +29,7 @@ struct Image<'a> {
     errors: Vec<(u32, u32)>,
     exports: Vec<u32>,
     callees: Vec<u32>,
+    sets: Vec<Rules>,
 }
 
 struct Reader<'a> {
@@ -82,11 +84,11 @@ impl<'a> Image<'a> {
                 Intrinsic::from_id(id)?;
                 Constant::Plain(Word { tag, aux: 0, bits: u64::from(id) })
             }
-            abi::REF => {
+            abi::REF | abi::CONST_SYMBOL => {
                 let length = r.u32()? as usize;
                 let text = r.take(length)?;
                 if rules.units() != crate::aot_abi::BYTES { core::str::from_utf8(text).ok()?; }
-                Constant::Text(text)
+                if tag == abi::REF { Constant::Text(text) } else { Constant::Symbol(text) }
             }
             abi::CONST_BIG if cfg!(feature = "aot-bigint") => {
                 let negative = match r.u8()? { 0 => false, 1 => true, _ => return None };
@@ -125,17 +127,20 @@ impl<'a> Image<'a> {
         for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
         let mut image = Self {
             rules, constants, functions: Vec::new(), globals: Vec::new(), methods: Vec::new(),
-            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(),
+            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(),
         };
 
-        let count = r.count(18)?;
+        let count = r.count(24)?;
         image.functions = reserved(count)?;
         for _ in 0..count {
             let name = r.u32()?;
             let flags = r.u32()?;
             let (registers, params, required, upvalues, named) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?, r.u16()?);
+            let (only_positional, only_named, defaults) = (r.u16()?, r.u16()?, r.u16()?);
             if (name != abi::NONE && image.text(name).is_none()) || flags & !abi::FUNCTION_FLAGS != 0
                 || registers < params.saturating_add(u16::from(flags & abi::COLLECT_NAMED != 0 && flags & abi::VARARG == 0)) || required > params || named > params
+                || u32::from(only_positional) + u32::from(only_named) > u32::from(params) || defaults > params
+                || (only_named != 0 && named != params)
             {
                 return None;
             }
@@ -145,8 +150,15 @@ impl<'a> Image<'a> {
                 image.text(n)?;
                 names.push(n);
             }
+            let mut constants = reserved(usize::from(defaults))?;
+            for _ in 0..defaults {
+                let n = r.u32()?;
+                if n != abi::NONE && n as usize >= image.constants.len() { return None; }
+                constants.push(n);
+            }
             image.functions.push(FunctionInfo {
                 body: Cell::new(None), name, flags, registers, params, required, upvalues, names,
+                only_positional, only_named, defaults: constants,
             });
         }
 
@@ -215,6 +227,14 @@ impl<'a> Image<'a> {
             let name = r.u32()?;
             image.text(name)?;
             image.exports.push(name);
+        }
+
+        let count = r.count(16)?;
+        image.sets = reserved(count)?;
+        for _ in 0..count {
+            let set = Rules(u128::from(r.u64()?) | u128::from(r.u64()?) << 64);
+            if rules.data_difference(set).is_some() { return None; }
+            image.sets.push(set);
         }
         (r.pos == bytes.len()).then_some(image)
     }
@@ -336,18 +356,20 @@ impl Context {
 
 fn empty_state(module: Module) -> State {
     State {
-        module, globals: Value::NIL, stack: Vec::new().into_boxed_slice(), top: Cell::new(0),
-        activations: RefCell::new(Vec::new()), pack: RefCell::new(Vec::new()),
-        raised: RefCell::new(Value::NIL), frames: RefCell::new(Vec::new()), here: Cell::new(0), named: RefCell::new(Value::NIL), failed: Cell::new(false), failure: RefCell::new(None), random: Cell::new(0), unique: Cell::new(0), spread: Cell::new(false),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        module, globals: Value::NIL, stack: Vec::new().into_boxed_slice(),
+        activations: Activations::new(), pack: RefCell::new(Vec::new()),
+        raised: RefCell::new(Value::NIL), frames: RefCell::new(Vec::new()), shown: RefCell::new(alloc::string::String::new()), named: RefCell::new(Value::NIL), target: RefCell::new(Value::NIL), constructing: Cell::new(false), failed: Cell::new(false), failure: RefCell::new(None), random: Cell::new(0), unique: Cell::new(0), spread: Cell::new(false),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], methods: RefCell::new(Vec::new()), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
+        #[cfg(feature = "aot-bind")]
+        bound: Default::default(),
     }
 }
 
 fn bare_module(rules: Rules) -> Module {
     Module {
-        rules, constants: Vec::new(), functions: Vec::new(), methods: Vec::new(), hooks: [abi::NONE; abi::HOOKS],
+        rules, sets: Vec::new(), constants: Vec::new(), functions: Vec::new(), methods: Vec::new(), hooks: [abi::NONE; abi::HOOKS],
         kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), hints: Vec::new(),
         found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND],
     }
@@ -359,6 +381,7 @@ fn bare_module(rules: Rules) -> Module {
 /// The owner thread runs this and no service or other entry point is active,
 /// so no reference into the state is live.
 unsafe fn replace_state(raw: *mut Context, next: Option<Box<State>>) {
+    (*raw).call_stack.set(next.as_ref().map_or(core::ptr::null_mut(), |s| s.activations.header()));
     let old = (*raw).dynamic.take();
     if let Some(next) = next { let _ = (*raw).dynamic.set(next); }
     drop(old);
@@ -368,7 +391,7 @@ unsafe fn open(raw: *mut Context, bytes: &[u8]) -> Res<()> {
     let ctx = &*raw;
     let Some(mut image) = Image::parse(bytes) else { return Err(ctx.fail(INVALID, abi::MALFORMED)) };
     let provisional = ctx.boxed(empty_state(bare_module(image.rules)))?;
-    let _ = (*raw).dynamic.set(provisional);
+    replace_state(raw, Some(provisional));
     let built = build(&*raw, &mut image);
     match built {
         Ok((state, class_names)) => {
@@ -445,6 +468,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
         constants.push(match constant {
             Constant::Plain(word) => Value::plain(*word),
             Constant::Text(bytes) => ctx.text_value(bytes)?,
+            Constant::Symbol(bytes) => super::text::to_symbol(ctx, &[ctx.text_value(bytes)?])?,
             Constant::Big { negative, magnitude } => big_constant(ctx, *negative, magnitude)?,
             Constant::Bytes(bytes) => bytes_constant(ctx, bytes)?,
             Constant::Composite(tag, items) => composite_constant(ctx, *tag, items, &constants)?,
@@ -473,16 +497,19 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     if hints.try_reserve_exact(constants.len()).is_err() { return ctx.exhausted(); }
     for (i, c) in constants.iter_mut().enumerate() {
         let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
-        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX) });
+        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), adds: RefCell::new((Value::NIL, false, 0)), step: RefCell::new(None), literal: RefCell::new(None) });
     }
     let mut state = empty_state(Module {
-        rules: image.rules, hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
+        rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
         methods: mem::take(&mut image.methods), hooks: image.hooks,
         kind_names: mem::take(&mut image.kind_names), errors: mem::take(&mut image.errors),
         exports: mem::take(&mut image.exports), callees: mem::take(&mut image.callees),
     });
     state.globals = ctx.new_list(abi::MAP, Vec::new())?;
+    state.globals.adjust_table(|t| t.scope = true);
     state.stack = cells.into_boxed_slice();
+    let room = state.stack.len() / 8;
+    state.activations.bind(&state.stack, room, &state.module.constants);
     Ok((ctx.boxed(state)?, class_names))
 }
 
@@ -635,11 +662,24 @@ mod tests {
     #[test]
     fn minimal_image_parses_and_truncations_do_not() {
         let mut v = header(0);
-        empty_sections(&mut v, 9);
+        empty_sections(&mut v, 10);
         assert!(Image::parse(&v).is_some());
         for cut in 0..v.len() { assert!(Image::parse(&v[..cut]).is_none(), "{cut}"); }
         v.push(0);
         assert!(Image::parse(&v).is_none());
+    }
+
+    #[test]
+    fn rule_sets_differ_only_in_what_is_not_data() {
+        let image = |set: Rules| {
+            let mut v = header(0);
+            empty_sections(&mut v, 9);
+            v.extend(1u32.to_le_bytes());
+            v.extend(set.0.to_le_bytes());
+            v
+        };
+        assert_eq!(Image::parse(&image(Rules::IGNORED_WRITES)).map(|i| i.sets), Some(vec![Rules::IGNORED_WRITES]));
+        assert!(Image::parse(&image(Rules::DOUBLE_NUMBERS)).is_none());
     }
 
     fn composite_image(refs: &[u32]) -> Vec<u8> {
@@ -649,7 +689,7 @@ mod tests {
         v.push(abi::CONST_TUPLE as u8);
         v.extend((refs.len() as u32).to_le_bytes());
         for r in refs { v.extend(r.to_le_bytes()); }
-        empty_sections(&mut v, 8);
+        empty_sections(&mut v, 9);
         v
     }
 
@@ -678,7 +718,7 @@ mod tests {
         v.extend(1u32.to_le_bytes());
         v.extend(7u32.to_le_bytes());
         v.extend(abi::NONE.to_le_bytes());
-        empty_sections(&mut v, 6);
+        empty_sections(&mut v, 7);
         assert!(Image::parse(&v).is_none());
     }
 

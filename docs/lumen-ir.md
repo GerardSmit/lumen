@@ -1,9 +1,8 @@
 # Lumen IR: one program format for every language
 
 ```
-syntax tree of any language --\
-                               >-- Lumen IR --+--> bytecode -> interpreter and JIT
-C# assembly ------------------/               \--> LLVM IR  -> object file
+syntax tree of any language --> Lumen IR --+--> bytecode -> interpreter and JIT
+                                           \--> LLVM IR  -> object file
 ```
 
 That is the design. A language is translated once, to Lumen IR, and everything that runs programs
@@ -15,7 +14,8 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 | Part | Place |
 |---|---|
 | Format, builder, checks, printing | `crates/lumen-vm/src/ir/` |
-| Bytecode to IR, shared by all bytecode languages | `crates/lumen-vm/src/ir/import.rs` |
+| Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
+| IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
 | IR to LLVM IR | `crates/lumen-vm/src/bytecode/jit/llvm/dynamic/` |
 | Runtime that compiled programs call | `crates/lumen-vm/src/managed/dynamic/`, contract in `src/aot_abi/dynamic.rs` |
 
@@ -26,7 +26,7 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 2. **No language names after the frontend.** The IR, the lowering and the runtime do not mention a
    language, not even in a comment. The same test checks that.
 3. **Meaning is data.** When two languages differ, the difference is an operand of the operation or a
-   rule of the module. It is never a check for the language.
+   rule of the module, of a function or of one operation. It is never a check for the language.
 4. **A missing operation is added to the IR**, with its lowering, a line in `ir/verify.rs` when it can
    be wrong, and a case in `ir/tests.rs`. It is not expanded privately in one frontend when another
    language has the same concept.
@@ -43,7 +43,7 @@ A `Module` is a closed program:
 | `functions` | Every function that can run |
 | `init` | Module bodies in order, called without arguments |
 | `exports` | Functions published as globals |
-| `rules` | What operators and accesses do where languages differ (`Rules`) |
+| `rules` | What operators and accesses do where languages differ (`Rules`). The default of every function and operation |
 | `usual` | Which number type untyped operands usually have. Only a hint for speed |
 | `suspends` | Whether an ordinary call can suspend the program |
 | `library` | Names the language gives to intrinsics, hooks, types, errors and messages |
@@ -51,6 +51,29 @@ A `Module` is a closed program:
 A `Function` has parameters (first registers), captures, traits (variadic, generator, asynchronous,
 method, ...), an optional handler that covers the whole body, names of local variables, and `code`: a
 flat list of instructions, each with a source position.
+
+### Rules of a function and of an operation
+
+`Function.rules` and `Inst.rules` (`Builder::rules(Some(r))` for the next operations) replace the
+rules of the module for the operations they cover, such as strict mode of one function or one read that
+yields NIL for a missing key. They are whole sets, not differences. The rules an operation follows are
+the first present of: its own, its function's, the module's. `Module::rules_at(function, pc)` gives
+them, and every pass and lowering step asks it instead of reading `Module.rules`.
+
+A rule that describes data cannot differ inside a program, because values cross functions: the index
+base, the text unit mode, the number format and display style, how keys hash and compare, and how
+numbers, null and bigints are represented (`Rules::DATA`). `ir/verify.rs` rejects a function or
+operation whose set differs from the module's in one of them, with an error naming the function and the
+rule. Every other rule may differ per function or per operation.
+
+In the compiled program, the image lists the rule sets (`Module::rule_sets()`, the module's first). A
+program with one set carries nothing more and pays nothing. With several, each service call is
+preceded by one store of the set index into `abi::CallStack::rules`, and the runtime's
+`Context::rules()` reads that one word. Compiled code stores it again before every service call, so a
+callee that returned to compiled code leaves nothing stale behind; the runtime saves the word before it
+enters a compiled body and puts it back when the body returns or parks, for the service that is still
+running. Arity and default binding of a call follow the rules of the call operation; the frame trace
+of a returning function follows its own.
 
 Registers are mutable, untyped and unlimited in number. The IR is not SSA, which keeps frontends
 simple. Lowering finds number types and builds SSA.
@@ -64,19 +87,50 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Values | `Const` `Copy` `Clear` |
 | Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
-| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `Convert` `Length` `Concat` `Format` |
-| Access | `GetIndex` `SetIndex` `GetField` `SetField` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Accessor` |
+| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `Convert` `Increment` `Length` `Concat` `Format` |
+| Access | `GetIndex` `SetIndex` `GetField` `SetField` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewFilled` `NewRepeated` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` |
-| Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` |
-| Errors | `Throw` `Fail` `Enter` `Leave` |
+| Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` `NewTarget` |
+| Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
+| Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
+| Lifetime | `Release` |
 | Suspension | `Yield` `Await` `Delegate` |
 | Control | `Jump` `Branch` `BranchNil` `BranchCompare` |
 | Other | `Library` (call an intrinsic) `Line` `Nop` |
 
+What an operation does where languages differ is decided by the rules it follows (section 2), not by
+the operation. Only operations that read a rule are affected: arithmetic, truth, access, calls (arity,
+defaults), iteration, printing and the intrinsics.
+
 Operands are complete: a call lists its argument registers, which may be any registers, and says
 where its results go. A pass (`ir/fit.rs`) makes operand runs consecutive where the runtime needs that,
 and adds no copy when they already are.
+
+`Increment` adds a small integer to a number of any kind and keeps the kind (doubles, 64 and 32 bit
+integers inline, the rest and every overflow in the runtime). `NewTarget` reads the class whose
+construction entered the function; only functions that contain it keep it in their frame, and nested
+ordinary calls see NIL. `Define` stores an own property without setters or prototypes; with
+`enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
+need an asynchronous function and suspend through the same `Await` as every other wait: an
+asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects
+(without it the ordinary iterator is used and each value is awaited), and `NextAsync` and
+`CloseAsync` await what the iterator answers.
+
+`Method { dst, on, name }` leaves the function in `dst` and the receiver in `dst + 1`, and the call
+passes that receiver first. Under `FIELD_ROLES`, where a field can hold any function, the receiver is
+a hole for a function that takes none, and the call drops it: a library method gets its receiver, a
+function stored in a field does not. Under `FIELD_ROLES` a field that nothing has can still be answered:
+`Hook::Absent` names the global function `(object, name)` that does.
+
+`CheckSet { src, name }` fails with `UNSET_NAME` (and `MSG_UNSET` with the name) when the variable in
+`src` holds a hole: a variable read before anything set it, or after a deletion. A frontend writes it
+before every read of a variable that can be unset; `ir/assigned.rs` removes the checks of variables
+that are set on every path, so they cost nothing in ordinary code.
+
+`Release { src }` lets go of a value that nothing reads again, at once, and runs what letting go of it
+runs: a language with finalizers that run when the last reference goes (Python's `__del__` after an
+expression statement) writes it where that moment is part of the meaning. The register holds NIL after
+it, and no copy of the value shares its register.
 
 Error handling is a stack: `Enter { handler, value }` until the matching `Leave`. `ir/flow.rs` computes
 which handlers are active at every place, and reports code that can be reached with different ones.
@@ -111,8 +165,159 @@ impl Source<Runtime> for MyLanguage {
 compiler.add_program(import::module(&MyLanguage, &roots, &entries)?)
 ```
 
-A frontend without bytecode, such as C#, writes `Function`s with `ir::Builder`, puts them in a `Module`
+A frontend can also write `Function`s with `ir::Builder`, puts them in a `Module`
 with `Module::link` and calls the same `add_program`.
+
+### Loops, `try`, `finally` and `return`
+
+A frontend never writes `Enter` and `Leave` pairs or the exits of a block by hand. It opens what it
+writes, and `Builder::exit` and `Builder::exit_return` write what a way out must do: leave handlers,
+close iterators, and run the code of every `finally` block that is passed. What is open is a stack
+(`ir/exits.rs`); the ways out are checked by `ir/flow.rs`.
+
+| Source | Calls |
+|---|---|
+| Loop, `switch`, named statement | `open_targets(&[labels])` before the body, `close_targets()` after it. `break` is `exit(end)` |
+| `continue` | `open_targets(&[next])` around the body only, inside the loop's own `open_targets(&[end])`: `exit(next)` leaves the body and keeps the loop |
+| `try ... catch` | `open_try(handler, error)`, the guarded part, `close_try()`, `jump(done)`, `bind(handler)`, the catch part, `bind(done)` |
+| Loop over an iterator | `open_cleanup(Cleanup::Iterator(it))` around one round, `close_cleanup()` after it |
+| `try ... finally` | `open_finally()`, the guarded part, `let e = begin_last()`, the code that always runs, `end_last()` |
+| `return` | `exit_return(values)` |
+| `return f(x)` in tail position | `TailCall`, where `returns_plainly()` holds and the language makes tail calls |
+
+```rust
+// for (x of xs) { if (a) break; if (b) continue; if (c) return x; }
+let (head, end, next) = (b.label(), b.label(), b.label());
+b.emit(Op::Iterate { dst: it, src: xs, over: Over::Default });
+b.open_targets(&[end]);
+b.bind(head);
+b.emit(Op::Next { dst: x, iterator: it, has });
+b.branch(has, false, end);
+b.open_cleanup(Cleanup::Iterator(it));
+b.open_targets(&[next]);
+/* the body: b.exit(end) for break, b.exit(next) for continue, b.exit_return([x]) for return */
+b.close_targets();
+b.close_cleanup();
+b.jump(head);
+b.close_targets();
+b.bind(end);
+```
+
+- `exit(label)` walks what is open, innermost first, up to the targets that hold `label`. A handler is
+  left, an iterator is closed. A `finally` block stops the walk: the way out is stored in the `kind` of
+  its `Ending` (`value` holds what is returned), control jumps to the code that runs last, and
+  `end_last` goes on with the stored way, which can meet the next `finally` block. `end_last` also
+  continues normally (`Ending::NORMAL`) or throws the stored error again (`Ending::FAILED`).
+- `begin_last` gives the registers `kind` and `value`. `value` holds the exception while `kind` is
+  `Ending::FAILED`. A frontend may read them, for example to give a `catch` the error. It must keep
+  both registers alive until `end_last`.
+- A way out inside the code that runs last (`break`, `continue`, `return`, `throw`) replaces the pending
+  way out, because that code is no longer inside the guarded part.
+- Code after an `exit` or `exit_return` is unreachable. Write it anyway when the source has it, labels
+  included: `Module::prepare` removes it.
+- `open_cleanup` also guards errors: on an error the iterator is closed and the error is thrown again,
+  unless closing fails too, then the first error stays. On the normal end, nothing is closed. Use
+  `Cleanup::AsyncIterator` with `IterateAsync` and `NextAsync` for loops over values that arrive later.
+- Several returned values pass a `finally` block as a list. Open values (`Args::open`) cannot pass a
+  `finally` block or an iterator that is closed, because code runs between producing and returning
+  them. `finish` reports it: put them in a list with `Append` first.
+- A `close_*` without its `open_*`, an `exit` to a label that is not open, or a block never closed is
+  an error from `Builder::finish`, with the name of the function.
+- A generator may `Yield` inside any guarded part: handlers and `finally` code run when the suspended
+  function is closed too.
+- `returns_plainly()` tells whether a return here passes nothing: no handler, iterator to close or
+  guarded part is open (the code of a `finally` block and loop targets are fine). Only then may a
+  frontend write `TailCall`, which ends the function as its callee's frame takes its place. A
+  `receiver` sits right below the callee, as for `Call`. Where the runtime keeps the frame after all
+  (`Lang::tail_call_ok`, a `[[Construct]]` frame in JS), the call runs as `Call` wanting every result
+  and the encoder's `Return` after it passes them on.
+- `Builder::kept()` gives a register that nothing else in the function uses, also after releases, for
+  a value a runtime looks up by register (Python's previous exception while a handler runs).
+
+### Parameters, defaults and names
+
+A call binds its arguments once, in the runtime, from what the `Function` says. A frontend does not write
+the binding out. Parameters arrive in the first registers (the receiver of a `method` is register 0 and
+counts as parameter 0).
+
+| Field | Meaning |
+|---|---|
+| `params`, `required` | How many parameters, and how many of the first ones a caller must give. Where the module checks arity (`Rules::CHECKED_ARITY`), too few or too many arguments is an error |
+| `names` | The name of each parameter, for calls with named arguments (`CallList { names }`). Needed for every parameter when `only_named` is set |
+| `only_positional` | The first parameters cannot be named. A name that equals one is no match: it is an unknown name, or is collected |
+| `only_named` | The last parameters take no positional argument and are filled by name. One without a default (and in a function that does not mark missing parameters) is required |
+| `defaults` | The constant default of a parameter, by position. The call itself fills it in when the caller gave nothing, or gave HOLE |
+| `traits.marks_missing` | A parameter nothing filled in arrives as HOLE instead of NIL. `Op::BranchGiven { param, to }` (`b.branch_given`) continues at `to` when it is not HOLE, which is how a default that is code is written |
+| `traits.collects_named` | Names no parameter takes arrive as a map in the register after the parameters (NIL when there are none). Without it they are an error. A variadic function without it gets that map as one more of its extra arguments |
+
+Rules for the defaults:
+
+- A default is a constant, made once and stored in the program image next to the function; equal constants
+  share one entry with the rest of the constant table. A container that can change (`List`, `Set`, `Map`, or a
+  tuple that holds one) is no constant: `verify.rs` rejects it. A default that must be fresh, or computed from
+  other arguments, is code behind `BranchGiven`.
+- A parameter that is required (`index < required`) has no default.
+- A parameter with no default, in a function that marks missing parameters, arrives as HOLE: the missing
+  ones after the given arguments, and the ones a call skipped by naming a later one.
+
+What a bad call raises, from the module's `Library.messages` (`MSG_ARGS_MISSING_*`, `MSG_NAMED_MISSING_*`,
+`MSG_ARGS_TOO_MANY*`, `MSG_NAME_UNKNOWN`, `MSG_NAME_REPEATED`). They carry the callee name and counts, never
+words: the language writes its own text, and plural forms are different variants. A language without a
+template gets the generic text of the error code.
+
+A call with exactly the positional arguments of its callee takes the fast path and binds nothing. A call that
+misses an argument of a function with defaults or marked missing parameters, a call with named arguments, and
+a call to a function with `only_named` parameters takes the binding path (`Context::bind`). Suspended
+functions, constructors and ordinary calls end in the same function: a generator or asynchronous function
+checks its arguments when it is called, and binds them when it first runs.
+
+The length of a function as a value is `Intrinsic::FunctionArity` (all parameters after the bound ones) or
+`Intrinsic::FunctionRequired` (only the required ones). The receiver of a method never counts.
+
+### Known types and class layouts
+
+A language that knows more than "any value" says so, and every later step uses it. Fewer tests and fewer
+lookups are the point: a handheld with a slow processor and a few megabytes pays for each one.
+
+**Types.** `Type` is `Any`, `Bool`, `Int32`, `Int`, `Float32`, `Num`, `Text` or `Object(layout)`.
+
+| Where | Meaning |
+|---|---|
+| `Function.param_types` | What every caller passes. The parameters have these types at entry, with nothing checked. Missing entries are `Any`, and the list may not be longer than `params` |
+| `Function.result` | What the function returns first |
+| `b.typed(reg, ty, proven)` | From here on `reg` has type `ty`. With `proven` the language guarantees it and the operation costs nothing. Without it the operation checks and raises `TYPE`: the tag for a number or bool, the payload for `Text`, and the class for `Object` |
+
+`ir::infer::module` carries these types through the function (see its header). Lowering reads them from
+there and does not analyze again. An operation whose operands have a known type leaves out the tests it
+otherwise makes: arithmetic and comparisons on two `Num`, `Int` or `Int32` registers, `Truth`, `Convert`
+between known types, branches, the choice of an index. Integers still go to the service when they
+overflow, which applies the rules of the module. Where a result is stored over a register that may hold a
+reference, that reference is released first.
+
+**Layouts.** `Module.layouts` lists the classes whose fields are known. A `Layout` has a name, an optional base
+and fields with their types. `verify.rs` requires that a base comes before what extends it (so there is no
+cycle), that no name repeats along a chain, that every layout and type it names exists, and that a layout has
+at most 65535 fields. The slot of a field is its place in the list of the base's fields followed by its own:
+`Module::field_slot(layout, name)`.
+
+`Op::UseLayout { class, layout }` makes the instances of `class` hold their fields in slots, in that order.
+An instance is born with every field of the layout, holding nil.
+The slots are part of the object (`managed/dynamic/table.rs`, a fixed part next to the hashed one), so an
+instance of such a class is smaller than one with a hash entry per field, and a slot costs no lookup. A slot
+holds HOLE until the field is set. An instance of a class that extends one with a layout has the slots of the
+base at the same places, so a register of type `Object(base)` may hold it.
+
+- `GetField` and `SetField` on a register of type `Object(layout)` whose name is in the layout are a load or
+  a store at a constant offset. A bool or number is copied inline. Other values, and a slot that is not set,
+  go through `Service::GetSlot` and `SetSlot`, which still look up nothing by name. A table that is closed or
+  frozen refuses inline stores.
+- Everything else sees the fields as ordinary own fields, in layout order before the others: reading by name
+  or by key, `Delete`, `Contains`, enumeration, copying, printing and the collector. A name that is not in the
+  layout is stored in the hashed part. An accessor for a name in the layout moves that name out of its slot.
+- A class with a layout must have no field hooks (setters of its field names, a missing-field handler, field
+  roles that intercept reads and writes): the inline access does not call them.
+- An unproven `Typed` to `Object(layout)` checks that the object has slots that start with the names of that
+  layout, which is how a language checks a cast.
 
 ## 5. Checks
 
@@ -121,6 +326,247 @@ with `Module::link` and calls the same `add_program`.
 - `Module` prints as text. `LUMEN_VM_JIT_LOG=1` shows the module that lowering receives.
 - `ir/tests.rs` builds modules without any language. One test lowers every operation.
 - `tests/boundary.rs` enforces rules 1 and 2.
+
+### What is shared after Lumen IR
+
+Two translators write `lumen-codegen` IR: the JIT (`bytecode/jit/translate*`, from bytecode) and native
+lowering (`bytecode/jit/llvm/dynamic`, from Lumen IR). They cannot be one program: the JIT guesses types and
+leaves for the interpreter when it is wrong, native code has no interpreter. What lies between a tested value
+and the machine operation is written once, in `bytecode/jit/emit.rs`, on values that are already unboxed:
+
+- Comparison codes, the float and wrapping operator of an `ArithOp`, `checked` add, subtract and multiply (a
+  64-bit product is exact only when both operands fit in 32 bits).
+- Integer division: `division_defined` (zero, `MIN / -1`), `divisor_is_special`, `int_divide` with `Round`;
+  float remainders (`float_floor_mod`, `float_rem_whole`); doubles as integers (`integer_within`,
+  `exact_range`, `float_to_int`).
+- Truth of a number (`int_truth`, `float_truth`), shift count test, counting loops (`counts_up`,
+  `before_limit`, `within_limit`), and `element_address` for lists and field entries.
+
+A function in `emit.rs` returns a flag (I32 0 or 1) or takes the block to continue at; what happens when an
+operation cannot finish stays with the caller (deopt to the interpreter, bail to the general body, a service
+call). A new operation that both translators write goes into `emit.rs` with a test in `emit/tests.rs`, which
+runs the function with `lumen_codegen::interp`.
+
+### Fields and methods in native code
+
+The runtime of native code (`managed/dynamic`) keeps the same table for every language, so its fast paths
+serve all of them:
+
+- **Shapes.** A map or object without a hashed part grows its fields along shared shapes
+  (`table::Shape`): every table that added the same names in the same order has the same shape and keeps
+  each field in the same slot. Grown shapes stay until the program ends, so their address names them. A
+  removal, an accessor, a hidden or weak entry, a key callable or more than 32 names turns the table back
+  into a hashed one.
+- **Field sites.** Each `GetField` and `SetField` site has two words of module storage: the shape it last
+  found the field in and the slot. A table of that shape has the field there, so a bool or number is read or
+  replaced inline. Otherwise the service runs and tells the site, in scratch register `abi::SITE`, where it
+  found the field. A table a cached lookup went through (`table::WATCHED`) refuses inline stores.
+- **Method sites.** Each `Method` site has a number. The service keeps what the site found through
+  prototypes, for receivers of one shape and prototype, in an `abi::Method` record that
+  `abi::CallStack::methods` points to. Any change to a watched table counts in `table::changes()` and
+  drops every cached method. Native code reads the record itself: a table whose view (`abi::Direct`) has
+  the record's shape and prototype (`Direct::proto`, set only when the shape names all its own fields)
+  while the count of changes is the record's gets the function without the service. A value without
+  fields of its own (a text, a list, a map) finds the methods of its kind first. Where fields are keys
+  that holds for a table without keyed entries, unless the language has prototypes.
+- **Global reads.** The service keeps what a global held, by the constant that names it, in an
+  `abi::Global` record that `abi::CallStack::globals` points to. Every change to the globals table counts in
+  `table::writes()`; native code takes the value from the record while the count is the one it was kept
+  at. Compiled code never stores in the fields of the globals table itself, so no change escapes the count.
+- **Elements.** A table's view (`abi::Direct`) tells native code where its elements are and how many can be
+  read and replaced. A map that grows its array part by one at the end with no hook in the way (one-based
+  indexing, no prototype, no hashed entries) also has `room`, the capacity of its elements, and the address
+  of their length (`table::Items` keeps it at a known place). A store one past the end below `room` appends
+  in place: native code stores the value, counts its owner and raises the length itself. A change to the
+  elements alone (a list method) refreshes only that part of the view.
+- **Built-in calls.** A call site whose callee is a built-in (`abi::NATIVE`) goes to
+  `Service::CallNative`, which runs the intrinsic without looking at what the site learned.
+- **Constructions.** Constructing an instance of a class keeps, per class, the prototype its instances
+  inherit from, the function that initializes them and what entering that function takes. It watches
+  the class, its ancestors and those of the instance. While none of them changed, native code constructs
+  with at most eight fixed arguments through a helper, as a direct call does:
+  - `Service::ConstructEnter` makes the instance and pushes the initializer's activation;
+  - the helper runs the body itself;
+  - it pops the activation inline when the body returned a value that is no reference.
+
+  Anything else finishes in `Service::ConstructLeave`, and a construction the runtime does not enter so
+  goes to `Service::Construct`. Inside a fiber the runtime constructs itself, so an initializer never
+  suspends where compiled code would not see it.
+- **Added fields.** Adding a field that a name hint already found to be a plain add for objects of that
+  prototype grows the object's shape directly. The hint also keeps the shape that add started from and
+  the shape it led to. An object of that prototype with the same shape takes the next one in a single
+  step, without looking anything up. A table that starts growing its fields gets room for four. Its
+  entries outside a shape are allocated with the first of them.
+- **Own fields under roles.** Where fields go through roles, an object's own field still answers first when
+  its holder takes over no reads or writes and has no members. A member flagged `OWN_MEMBER` stands for the
+  receiver's own entry, so it does not count as one. No site caches this answer, since the holder can
+  change.
+- **Call sites.** A `Call` with fixed arguments that wants one result or none has a number
+  (`Service::CallSite`). The site keeps the closure it called last when that closure takes plain parameters
+  (no defaults, varargs or generator). While the site calls it again, the runtime pushes the activation and
+  calls its body directly, without the checks of a general call. A site that changed callee four times
+  stays with the general call.
+- **Direct calls in native code.** The activations live in C-layout records (`abi::CallStack`,
+  `abi::Frame`) that the context's first word points to, and every learned site has an `abi::Site`
+  record. A call site calls one helper per argument count (`dynamic/direct.rs`), defined once per
+  module. Where the site's record names the closure in the callee register and the arguments fill the
+  callee's parameters, the helper checks the stack room and a budget of nested direct calls, pushes the
+  frame, moves the arguments, and calls the body itself. A body that returned one value is popped there
+  too: the value is moved, the body cleared the other registers. A site that did not learn the closure goes to
+  `Service::CallSite`; the last reference to an object, a frame marked for a trace and every other status
+  go to `Service::Leave`. The runtime refills the budget whenever it measures the native stack.
+- **Last reads.** `ir::live::Ends` tells, per instruction, which registers no path reads again (never
+  a parameter or a named local). A `Copy` from such a register moves the value and leaves the source
+  NIL, and a direct call whose argument registers end there moves the arguments into the callee, so
+  neither counts an owner it drops again right after.
+- **Plain registers.** `ir::infer` notes which writes may leave a reference. A register that no write
+  ever leaves one in holds no reference anywhere (`Types::plain`). `ir::live::Clean` adds, per loop, the
+  registers the loop only stores nil, bools and numbers in whose value no path reads where control enters
+  it (no parameter, no named local visible there). Both bodies release those on every edge into the loop;
+  inside it, writing them needs no release, a store of a number is a plain store, and the typed body keeps
+  them in machine registers without giving up on a release it could not undo. A loop a handler starts in
+  has none.
+- **One result.** A `Return` of one register moves the value to register 0 and returns `RETURNED`
+  instead of filling the result pack. The caller takes it from there; the runtime turns it into a pack for
+  everything else. Every such return leaves through one exit of the body, which releases the other
+  registers and leaves them NIL: a frame of up to 64 registers tests all their tags at once and, when none
+  holds a reference, clears them with plain stores.
+- **Texts.** A text is a word of its own tag (`abi::TEXT`) whose bits point at the shared string
+  buffer, one allocation per text. Its `aux` holds the unit mode, the symbol flag and, for a constant of
+  the module, its index (`abi::TEXT_NAME_SHIFT`). The buffer keeps its count of owners where a heap
+  object does (`abi::STRONG_OFFSET`, `abi::STRONG_STICKY`), so compiled code counts every tag from
+  `abi::REF` up (`abi::counted`) the same way, and it moves whole words (tag and `aux` together). A text
+  constant loads inline from the module's constants, which `abi::CallStack::constants` points to.
+  A text of at most `abi::SHORT_BYTES` bytes that is no symbol is held in its word instead (`abi::SHORT`):
+  its bytes, length and unit mode are in `bits`, so it owns no count and two such texts are equal exactly
+  when their words' tags and bits are. Every text that short is held so. Making, joining, hashing and
+  measuring them needs no buffer; any other text operation gets a temporary one.
+- **Compares.** `Compare` of two integers or two doubles is inline whatever the analysis proves; the
+  service decides every other pair, since a hook may give any value.
+- **Small blocks.** Hosts without the engine's allocator keep freed blocks of up to 1 KiB on size-class
+  lists (`lumen_common::classlists`, also the core of `fastalloc`), within a fixed budget.
+- **Code that runs once.** In a function of more than `LARGE` instructions (`dynamic/body.rs`), what runs
+  outside its loops lowers to the services alone, without inline cases or site caches. Such code is the
+  body of a module or similar setup, and the inline cases only made the object larger and LLVM slower.
+- **Literals of named fields.** `New` of a `MAP` or `OBJECT` with key and value pairs whose keys are
+  names of the program, each once, makes the table on the lasting shape those names reach
+  (`t_new_shaped`), with every slot filled at once. Each name remembers the last step it took from one
+  shape to the next (`NameHint::step`), so a literal of a known layout repeats no lookup. A frontend whose
+  literals have only such fields emits that `New` instead of an empty table and a store per field.
+- **Native modules.** A module declared with `lumen_bind` (`#[module]`, `#[op]`, `#[record]`) is
+  available to compiled programs of every language when the runtime registers it
+  (`managed::dynamic::bind::register`, feature `aot-bind`) and the compiler is told its name
+  (`Compiler::add_native`, `--llvm-native NAME`). A frontend loads it with `Builder::bound_module` or
+  `bound_module_of`, which call `Intrinsic::BoundModule` with a `Binding`: the `lumen_bind` host name
+  whose `only`, `skip` and `rename` apply, the table kind records are made as, and whether names are
+  camel case. The result is an object of the module's functions and constants, or NIL when the runtime
+  has no such module. The runtime converts arguments by the program's rules (`CHECKED_ARITY`,
+  `DOUBLE_NUMBERS`, `COERCES_TO_NUMBER`, ...). A record argument of numeric fields is read through the
+  slots of its lasting shape by a shared `RecordCache` plan, and a record result is made on the shape
+  the program's own names reach, so the program's field sites keep hitting. With records of the `VALUE`
+  kind the fields are the table's elements, in declaration order, as positional records keep them.
+  Classes, callbacks and writable buffers of native modules are not available to compiled programs yet.
+
+  A language that resolves names or checks calls before the program runs needs the module's
+  signatures too. `lumen_bind::signature` (feature `signature`) writes them as JSON from the
+  descriptors (`signature::of::<Host, Module>()`, run in a build that links the module) and reads them
+  back (`signature::Module::parse_named`); `--llvm-native NAME=FILE` hands the file to the compiler
+  (`Compiler::add_native_signatures`, `native_signatures`). The frontend declares what they list in
+  its own environment, as an interpreter that installs the module would, so the lowering it writes is
+  the same on every route: GDScript names the module as a global and calls its functions without a
+  receiver; Pascal declares its records, enumerations and functions (with their parameter and result
+  types) and reads the members it calls into globals before the main block. Only the loading differs:
+  the compiled program asks the runtime for the module, the interpreter is given it by its embedder.
+
+### Types and passes for every output
+
+`ir/infer.rs` and `ir/opt.rs` work on the IR, so bytecode and LLVM get the same speed-ups.
+
+`infer::module(&Module) -> Vec<Types>` is a forward data-flow analysis over the paths of `ir/flow.rs`. Where
+paths meet it keeps what all of them agree on. A handler starts from what held anywhere inside the region it
+guards. It knows constants, what operations produce under the rules (`binary_type`, with the shared number
+rules `arith_type`, `comparable`, `converts`, `counter_type`), `Op::Typed`, `param_types`, `Function.result`,
+the fields of `Object(layout)` and the layout of a class after `UseLayout`. A branch on a test narrows the
+tested register on one edge: `InstanceOf` against a class with a layout, and the tag of a value (`TagOf`)
+compared with a constant tag.
+
+- `Types::get(instruction, register)` is the type before the instruction. Types are kept for the registers an
+  instruction names, read or written, so memory stays small for functions with thousands of registers and
+  instructions. Other registers and unreachable instructions are `Any`. `Types::result` is what the function
+  returns first.
+- Across functions it follows calls of known functions: a global that is stored once with a function, and a
+  closure called through the register it was made in. Such a function gets the join of its arguments as the
+  types of its parameters, unless a declared type says more. Any other use of its value (stored, passed,
+  returned, joined with another one, or a name that reflection can reach) makes its parameters unknown. A call
+  of a function that has not returned yet continues nowhere, so a recursive function finds the type of its own
+  result.
+- Integer arithmetic is `Any` under the rules that promote on overflow. Whether other integers overflow is
+  not a question of types: operations that can raise an error are never taken as pure.
+- A module that cannot be analyzed within its limits gets no types. A function with more than 100000
+  instructions gets none either.
+
+`assigned::module` runs first: a forward analysis of which registers can hold the hole of an unset
+variable (written by `Const` of a hole, `GetCell` with `unset`, `GetCapture`, the receiver of `Method`,
+and copies of those; a parameter of a function that marks missing ones until `BranchGiven` says it was
+given). `CheckSet` of a register that cannot be unset goes. A handler sees the registers as they were
+before and after each instruction it guards.
+
+`opt::module` runs in `Module::prepare` after verification and before the operands are fitted. Every pass keeps
+the operations that can raise an error or run code of the program where they are, with their positions,
+rules and handlers. What it knows about constants and copies ends at a place where control can arrive from
+elsewhere (a branch target or a handler), and writes of registers that a debugger shows by name stay.
+
+| Pass | Does |
+|---|---|
+| Constant folding | `Binary`, `Negate`, `Invert`, `Truth`, `Compare` and `Convert` of known numbers, bools and texts become `Const`, never where the result would overflow, divide by zero or need the rules of text. `Branch`, `BranchNil` and `BranchCompare` on known values become `Jump` or nothing |
+| Constant form | A `Binary` whose right operand is a number held in a register reads it as `Operand::Const` |
+| Copy propagation | A scalar operand reads the original of a copy, when the copy has no type of its own that the original lacks |
+| Typed forms | `Binary` of `Add` or `Sub` with a small whole constant on an `Int`, `Int32` or `Num` of the same kind is `Op::Increment`. `Truth` of a `Bool` and `Convert` to its own type are `Copy` |
+| Dead operations | An operation without effects whose results are never read goes. Only constants, copies, closures and cells, and arithmetic, comparison and conversion on operands whose types make them unable to fail |
+
+`twin.rs` and the typed body use the number rules of `infer` (`const_type`, `arith_type`, `comparable`,
+`converts`, `counter_type`) and its `mentions`. They still run their own guarded analysis for what must be
+checked at run time.
+
+### IR to bytecode
+
+`ir::encode::module(&Module, &dyn Target<L>)` writes a prepared module as the register bytecode that the
+interpreter and the JIT run (`ir/encode.rs` and `ir/encode/*.rs`). One encoder serves every language. A
+`Target` gives it the language's constants (`constant`, and `small` for those `LoadInt` makes), the data a
+language keeps with a prototype (`data`, which also receives where every instruction and handler ended up in
+`Placed`) and the operations that have no core instruction (`operation`). `operation` receives the operation
+with the registers of the bytecode, writes words through `Out` (a `bytecode::Builder`) and returns false when
+the language has none. The encoder then fails with the function, the line and the operation. `takes` lets a
+language write an operation itself that has a core instruction, such as the names of a Python module body,
+which live in the namespace the body runs in. `compares` says which comparisons the interpreter's own
+instruction does; the others reach `operation` as values. `binds` says that the language binds the
+arguments of every call of a function itself. `calls` turns a service the interpreter has as a value
+into a call. `Out::temp` gives up to four temporary registers for one instruction and `Out::operand`
+puts a constant operand into one.
+
+| Step | What it does |
+|---|---|
+| Jumps | A jump to a jump goes to the end, unreachable code goes. A forward branch that does not reach is written again with far jumps |
+| Registers | Liveness over `ir/flow.rs` (a handler's reads are alive in its whole guarded part). Registers alive together get different places, both sides of a `Copy` the same one when they can. Parameters keep their places. Runs of operands (calls, `Concat`, `Return`, loops over `at..at+3`) are placed as one block |
+| Calls | A callee frame starts at its callee and covers everything above, so what is alive after a call lives below the callee, and below its receiver when it has one: the callee may take the receiver out of its place. A call whose callee or arguments are needed afterwards, or that cannot be placed so, gets a window of its own with copies |
+| Open values | The register where open values start is the same for every operation that leaves them and takes them. If they would have to start in different registers, encoding fails |
+| Too many registers | At most 255 of them are narrow. What does not fit moves to a wide register (`MoveFrom`, `MoveTo`) and takes a narrow one for the instruction that uses it. Only registers that are not part of a run and not alive across a call can move |
+| Folding | A constant operand of `Binary` is the constant form. A `Compare` that only the next `Branch` reads is one compare-and-jump. A `Copy` between equal places is dropped. `Binary` of two registers of the same known type (`infer`) is the typed form when the language sets `TYPED_ARITH` |
+| Handlers | `Enter` and `Leave` are `PushHandler` and `PopHandler`. `Placed::handlers` tells the language which handlers also run when a suspended function is closed |
+| Debug data | Lines, and the names of local variables with their registers (wide ones too). The bytecode keeps no columns |
+
+Operations with no core instruction, which every language has to write through `Target::operation`:
+`Invert`, `Convert`, `Increment`, `Format`, `Delete`, `Contains`, `GetSlice`, `SetSlice`, `GetParent`, `Define`,
+`Accessor`, `New`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
+`CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`,
+`NewTarget`, `Iterate`, `Next`, `Unpack`, `CloseIterator`, `IterateAsync`, `NextAsync`, `CloseAsync`, `Throw`,
+`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, an unproven `Typed`, and these forms of
+core operations: `Call` and `TailCall` with a receiver, `GetCell` with `unset`, `GetGlobal` with `optional`, `Binary` of a
+bitwise operator, `Compare` and `BranchCompare` of `Same` and `Strict`. `Binary { in_place }` is written as the
+ordinary instruction; a language that needs the difference finds it through `Placed::main`.
+
+Functions that create closures of each other cannot be written: a bytecode closure holds the prototype of its
+function. Branches inside a function reach 32767 words, handlers too.
 
 ## 6. What still cannot be compiled ahead of time
 
@@ -131,8 +577,9 @@ Only source text that first exists while the program runs: `eval(input)`, `new F
 
 | Work | Why |
 |---|---|
-| Rules per operation instead of per module | JS strictness belongs to a function, Python's missing key to a read. Both are module-wide now |
-| Proven and expected register types, class layouts | C#, Pascal and typed GDScript know more than lowering uses |
-| `finally` as a region | Each frontend still writes every exit of a cleanup block itself |
-| Argument binding from a signature | Defaults and named parameters are still written out by frontends |
-| Encode the interpreter's bytecode from IR | JS still compiles through its own stack bytecode first |
+| Rules of functions and operations in bytecode output | LLVM output follows them. `ir/encode.rs` produces bytecode, which has one set of rules, so a module with several sets cannot go there yet |
+| Types in the numeric twin and the typed body | They share the number rules of `infer` but still find what registers hold by their own guarded analysis (`Act`, `Kind`, speculation on unknown arguments). `infer::Types` does not carry what must be checked at run time |
+| Layouts for non-tables and enumeration flags | `UseLayout` takes a table class. A property made non-enumerable stays visible when its name is in a layout |
+| Frontends use the signature | The bytecode importers still write defaults and named parameters out themselves; they should fill `defaults`, `names`, `only_*` and `marks_missing` instead |
+| Switch frontends to `ir::encode` | Luau, Pascal, GDScript and Python write their bytecode only through it; their old compilers are deleted, and Python writes each function when it first runs. JS runs scripts, modules and `new Function` through it; a script whose function runs `eval` of text made at run time still goes to the tree-walker |
+| Native code only from Lumen IR | Done: the routes that read a language's bytecode and lowered it to LLVM are deleted |

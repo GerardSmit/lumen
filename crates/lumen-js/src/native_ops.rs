@@ -32,37 +32,3 @@ pub(crate) fn unary(i: &mut Interp, operator: &str, value: Value) -> Result<Valu
     }
 }
 
-#[cfg(feature = "compiler")]
-pub(crate) fn delete_property(
-    i: &mut Interp,
-    base: Value,
-    key: &str,
-    strict: bool,
-) -> Result<Value, Abrupt> {
-    if matches!(base, Value::Undefined | Value::Null) {
-        return Err(i.throw(
-            "TypeError",
-            format!("cannot delete property '{key}' of null or undefined"),
-        ));
-    }
-    i.delete_prop_with(base, key, strict)
-}
-
-#[cfg(feature = "compiler")]
-pub(crate) fn delete_element(
-    i: &mut Interp,
-    base: Value,
-    key: Value,
-    strict: bool,
-) -> Result<Value, Abrupt> {
-    let key = i.to_property_key(&key)?;
-    delete_property(i, base, &key, strict)
-}
-
-#[cfg(feature = "compiler")]
-pub(crate) fn destructure_guard(i: &mut Interp, value: &Value) -> Result<(), Abrupt> {
-    if matches!(value, Value::Undefined | Value::Null) {
-        return Err(i.throw("TypeError", "cannot destructure null or undefined"));
-    }
-    Ok(())
-}

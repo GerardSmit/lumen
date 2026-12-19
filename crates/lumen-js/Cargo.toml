@@ -11,7 +11,7 @@ license.workspace = true
 
 [dependencies]
 lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
-lumen-common = { path = "../lumen-common", default-features = false, features = ["import-maps", "regex", "deflate", "ecma-math"] }
+lumen-common = { path = "../lumen-common", default-features = false, features = ["import-maps", "regex", "deflate", "ecma-math", "portable-numbers-text"] }
 lumen-os = { path = "../lumen-os", default-features = false }
 # `Instant` that works on wasm32-unknown-unknown (std's panics there); std's own elsewhere.
 web-time = "1"
@@ -28,23 +28,14 @@ lumen-bind = { path = "../lumen-bind" }
 [features]
 gc-embedded = ["lumen-vm/gc-embedded"]
 gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
-default = ["compiler", "intl", "typed", "jit", "llvm"]
-compiler = ["lumen-common/entities"]
+default = ["compiler", "intl", "typed", "jit"]
+# Functions compiled to bytecode through Lumen IR. Without it scripts run on the tree-walker.
+compiler = ["lumen-common/entities", "lumen-vm/ir"]
 # Native code for hot functions (the shared JIT). Without it scripts run in the bytecode loop.
 jit = ["compiler", "dep:lumen-codegen", "lumen-vm/jit"]
-# LLVM exports and on-demand compilation use the shared native lowering hooks.
-llvm = ["jit", "lumen-vm/llvm"]
-aot-script = ["compiler", "llvm", "lumen-vm/aot-literal-calls"]
-aot-builtins = ["llvm", "lumen-vm/aot-builtins"]
-
-aot-lowering = ["llvm", "lumen-vm/aot-lowering"]
-aot-map-lowering = ["aot-lowering", "lumen-vm/aot-map-lowering"]
-aot-control = ["aot-lowering", "lumen-vm/aot-control"]
-aot-suspension = ["aot-lowering", "lumen-vm/aot-suspension"]
-aot-delegation = ["aot-suspension", "lumen-vm/aot-delegation"]
 # General-purpose standalone code: any program over the shared dynamic tier, generators and
 # async functions included.
-aot-dynamic = ["aot-lowering", "aot-delegation", "lumen-vm/aot-dynamic-lowering"]
+aot-dynamic = ["compiler", "jit", "lumen-vm/aot-dynamic-lowering"]
 # The typed tier's TypeScript/JSDoc analysis (`lumen::typescript::analyze`, the checker behind
 # `lumen typed`). TypeScript *syntax* is always parsed; this adds the type checker. Off for a
 # small build (release-small, mobile).

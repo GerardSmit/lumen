@@ -9,7 +9,10 @@
 //! JS reads camelCase properties and returns ordinary objects. Python reads
 //! snake_case dict items or attributes and returns ordinary dictionaries.
 
-use std::borrow::Cow;
+use alloc::borrow::Cow;
+use alloc::{format, string::ToString, vec::Vec};
+#[cfg(test)]
+use alloc::vec;
 
 use crate::convert::FromArg;
 use crate::desc::Slot;
@@ -137,7 +140,7 @@ pod!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 /// `size_of::<T>()`.
 pub struct View<'a, T: Pod>(Cow<'a, [T]>);
 
-impl<T: Pod> std::ops::Deref for View<'_, T> {
+impl<T: Pod> core::ops::Deref for View<'_, T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         &self.0
@@ -153,14 +156,14 @@ impl<T: Pod> View<'_, T> {
 
 /// `bytes` as `[T]`: borrowed when aligned, else copied. `None` when the length does not fit.
 pub fn cast_slice<T: Pod>(bytes: &[u8]) -> Option<Cow<'_, [T]>> {
-    let size = std::mem::size_of::<T>();
+    let size = core::mem::size_of::<T>();
     if size == 0 || !bytes.len().is_multiple_of(size) {
         return None;
     }
     let n = bytes.len() / size;
-    if (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+    if (bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<T>()) {
         // SAFETY: aligned, `n * size` bytes in bounds, and `T: Pod` is valid for any bits.
-        return Some(Cow::Borrowed(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), n) }));
+        return Some(Cow::Borrowed(unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), n) }));
     }
     let owned = (0..n)
         // SAFETY: in bounds; `read_unaligned` allows any address; `T: Pod`.
@@ -171,12 +174,12 @@ pub fn cast_slice<T: Pod>(bytes: &[u8]) -> Option<Cow<'_, [T]>> {
 
 /// `bytes` as `&mut [T]` in place. `None` when the length or the address does not fit `T`.
 pub fn cast_slice_mut<T: Pod>(bytes: &mut [u8]) -> Option<&mut [T]> {
-    let size = std::mem::size_of::<T>();
-    if size == 0 || !bytes.len().is_multiple_of(size) || !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+    let size = core::mem::size_of::<T>();
+    if size == 0 || !bytes.len().is_multiple_of(size) || !(bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<T>()) {
         return None;
     }
     // SAFETY: aligned, in bounds, exclusively borrowed, and `T: Pod` accepts any bits written.
-    Some(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<T>(), bytes.len() / size) })
+    Some(unsafe { core::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<T>(), bytes.len() / size) })
 }
 
 fn size_error<H: RecordHost, T>(cx: &H::Cx<'_>, at: Slot, len: usize) -> H::Error {
@@ -185,8 +188,8 @@ fn size_error<H: RecordHost, T>(cx: &H::Cx<'_>, at: Slot, len: usize) -> H::Erro
         at,
         &format!(
             "must be a buffer of {}-byte elements ({} is {len} bytes)",
-            std::mem::size_of::<T>(),
-            std::any::type_name::<T>().rsplit("::").next().unwrap_or("T")
+            core::mem::size_of::<T>(),
+            core::any::type_name::<T>().rsplit("::").next().unwrap_or("T")
         ),
     )
 }
@@ -206,14 +209,14 @@ impl<'a, H: RecordHost, T: Pod> FromArg<'a, H> for View<'a, T> {
 /// script after the call. The buffer must be aligned for `T` and a whole number of elements.
 pub struct ViewMut<'a, T: Pod>(&'a mut [T]);
 
-impl<T: Pod> std::ops::Deref for ViewMut<'_, T> {
+impl<T: Pod> core::ops::Deref for ViewMut<'_, T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         self.0
     }
 }
 
-impl<T: Pod> std::ops::DerefMut for ViewMut<'_, T> {
+impl<T: Pod> core::ops::DerefMut for ViewMut<'_, T> {
     fn deref_mut(&mut self) -> &mut [T] {
         self.0
     }
@@ -239,7 +242,7 @@ mod tests {
     fn aligned_bytes_are_borrowed_and_misaligned_ones_copied() {
         let words: Vec<u32> = vec![1, 2, 3, 0x0403_0201];
         // SAFETY: four `u32`s are 16 initialised bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 16) };
+        let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 16) };
         let view = cast_slice::<f32>(bytes).unwrap();
         assert!(matches!(view, Cow::Borrowed(_)));
         assert_eq!(view.len(), 4);
@@ -254,7 +257,7 @@ mod tests {
     fn mutable_views_write_in_place_or_refuse() {
         let mut words = [0u64; 2];
         // SAFETY: two `u64`s are 16 bytes, exclusively borrowed here.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 16) };
+        let bytes = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 16) };
         cast_slice_mut::<f32>(bytes).unwrap()[1] = 1.0;
         assert!(cast_slice_mut::<f32>(&mut bytes[1..9]).is_none(), "misaligned");
         assert!(cast_slice_mut::<f64>(&mut bytes[..12]).is_none(), "not whole f64s");

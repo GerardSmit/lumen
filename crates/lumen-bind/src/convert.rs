@@ -6,7 +6,11 @@ use crate::desc::Slot;
 use crate::host::{Class, Host};
 use lumen_common::bigint::BigInt;
 use lumen_common::native::{Data, ErrorKind, NativeError};
-use std::borrow::Cow;
+use alloc::borrow::{Cow, ToOwned};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::vec;
 
 /// A parameter type. `'a` is the lifetime of the call context: `&'a str`, byte slices and class
 /// borrows point into the arguments or into storage the context holds until the call returns.
@@ -638,6 +642,7 @@ impl<H: Host> IntoError<H> for &'static str {
 }
 
 /// An OS error: its errno and code (`ENOENT`) when known.
+#[cfg(feature = "std")]
 impl<H: Host> IntoError<H> for std::io::Error {
     fn into_error(self, ctx: &mut H::Ctx) -> H::Error {
         H::error(ctx, NativeError::from(self))

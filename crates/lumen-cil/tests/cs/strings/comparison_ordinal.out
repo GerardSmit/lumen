@@ -1,8 +1,0 @@
-eq
-True
-32 0
--1 1 -1 1
-Apple,Banana,apple,banana,cherry
-apple,apple,banana,banana,cherry
-True 2
-1

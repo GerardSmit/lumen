@@ -7,20 +7,27 @@
 //!
 //! The format is described in `docs/lumen-ir.md`.
 
+mod assigned;
 mod build;
+pub mod encode;
+mod exits;
 pub(crate) mod fit;
 mod flow;
-pub mod import;
+pub mod infer;
+mod layout;
+pub mod live;
 mod op;
+mod opt;
 mod print;
 mod prune;
-#[cfg(test)]
+#[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;
 
-pub use build::{Builder, Label};
+pub use build::{Binding, Builder, Label};
+pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
-pub use op::{Args, Arith, Capture, Compare, Narrow, Op, Operand, Over, Results, Spread};
+pub use op::{Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 pub use crate::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules};
 use std::collections::BTreeMap;
@@ -34,6 +41,12 @@ pub type FuncId = usize;
 
 /// `count` registers from `first`.
 pub fn run(first: Reg, count: usize) -> Vec<Reg> { (first..first + count).collect() }
+
+/// Whether `LUMEN_IR_LOG` asks for the program and its bytecode on stderr.
+pub fn logging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LUMEN_IR_LOG").is_some())
+}
 
 /// A constant. Equal constants are stored once.
 #[derive(Clone, PartialEq)]
@@ -50,6 +63,8 @@ pub enum Const {
     Native(Intrinsic),
     /// Valid spelling of the module's unit mode: UTF-8, or raw bytes.
     Text(Vec<u8>),
+    /// A symbol with this description: it equals the text, but it is another type and listings of keys skip it.
+    Symbol(Vec<u8>),
     /// An integer of any size: sign and little endian magnitude.
     Big { negative: bool, magnitude: Vec<u8> },
     /// Immutable bytes.
@@ -88,6 +103,35 @@ pub struct Position {
 pub struct Inst {
     pub op: Op,
     pub at: Position,
+    /// The rules of this operation, when they differ from those of its function.
+    pub rules: Option<Rules>,
+}
+
+/// The shape of a class: its fields at fixed places.
+pub type LayoutId = usize;
+
+/// What is known about a value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Type {
+    #[default]
+    Any,
+    Bool,
+    Int32,
+    /// 64 bits.
+    Int,
+    Float32,
+    Num,
+    Text,
+    /// An instance of a class with this layout, or of one that extends it.
+    Object(LayoutId),
+}
+
+/// The fields of a class, after those of its base.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub name: String,
+    pub base: Option<LayoutId>,
+    pub fields: Vec<(String, Type)>,
 }
 
 /// How a function is called and what its body may do.
@@ -96,6 +140,9 @@ pub struct Traits {
     /// Extra arguments are kept, see [`Op::Varargs`] and [`Op::RestList`].
     pub variadic: bool,
     pub generator: bool,
+    /// A generator that runs when it is called, up to its first [`Op::Yield`], whose values nobody
+    /// sees: what comes before that yield, such as defaults of parameters, belongs to the call.
+    pub primed: bool,
     pub asynchronous: bool,
     /// The body of an asynchronous function that returns a promise at its first suspension.
     pub promise: bool,
@@ -109,6 +156,9 @@ pub struct Traits {
     pub named_defaults_captured: bool,
     /// Its frames show in the trace of an exception.
     pub traced: bool,
+    /// Parameters the caller did not supply, and that have no constant default, arrive as HOLE instead of
+    /// NIL. A HOLE argument counts as not supplied. [`Op::BranchGiven`] tells them apart.
+    pub marks_missing: bool,
 }
 
 /// A variable as the source names it, for error messages and debuggers.
@@ -121,17 +171,43 @@ pub struct Local {
     pub to: usize,
 }
 
+/// A captured variable as the source names it.
+#[derive(Clone, Debug)]
+pub struct Captured {
+    pub name: Rc<str>,
+    /// It is held in a cell, so it can change.
+    pub cell: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Function {
     pub name: String,
+    /// The number the frontend gave it ([`Module::link`]), to find data it keeps beside the module.
+    pub origin: FuncId,
     pub traits: Traits,
     /// Parameters arrive in the first registers.
     pub params: usize,
-    /// How many of them a caller must supply.
+    /// How many of the first parameters a caller must supply, where the language checks arity. A parameter
+    /// that must be named is required unless it has a default or the function marks missing parameters.
     pub required: usize,
-    /// Parameter names for calls with named arguments. Empty when the language has none.
+    /// Parameter names for calls with named arguments, by parameter. Empty when the language has none.
     pub names: Vec<String>,
+    /// How many of the first parameters cannot be named, and how many of the last ones can only be. The
+    /// parameters that must be named take no positional argument. All of them need a name.
+    pub only_positional: usize,
+    pub only_named: usize,
+    /// Constant values of parameters the caller did not supply, by parameter, which the call itself fills in.
+    /// A container that can change is no constant. Other defaults are code behind [`Op::BranchGiven`]
+    /// in a function with [`Traits::marks_missing`].
+    pub defaults: Vec<Option<Const>>,
+    /// The types the parameters and the result are guaranteed to have. Missing ones are `Any`.
+    pub param_types: Vec<Type>,
+    pub result: Type,
+    /// The rules of its operations, when they differ from those of the module.
+    pub rules: Option<Rules>,
     pub captures: usize,
+    /// The captured variables as the source names them, where the language keeps the names.
+    pub captured: Vec<Captured>,
     pub regs: usize,
     /// Branch targets are indexes into this list. Execution starts at the first instruction.
     pub code: Vec<Inst>,
@@ -197,30 +273,124 @@ pub struct Module {
     /// The program can be suspended inside an ordinary call, not only at its own suspensions.
     pub suspends: bool,
     pub library: Library,
+    /// The classes whose fields are known.
+    pub layouts: Vec<Layout>,
 }
 
 impl Module {
+    /// The rules of the operations of `f` that carry none of their own.
+    pub fn function_rules(&self, f: &Function) -> Rules { f.rules.unwrap_or(self.rules) }
+
+    /// The rules the operation at `pc` of `f` follows: its own, else those of its function, else
+    /// those of the module.
+    pub fn rules_at(&self, f: &Function, pc: usize) -> Rules { f.code[pc].rules.unwrap_or_else(|| self.function_rules(f)) }
+
+    /// Every set of rules some operation follows. The module's comes first, the others in the
+    /// order of their first use.
+    pub fn rule_sets(&self) -> Vec<Rules> {
+        let mut sets = vec![self.rules];
+        let own = self.functions.iter().flat_map(|f| f.rules.into_iter().chain(f.code.iter().filter_map(|i| i.rules)));
+        for rules in own { if !sets.contains(&rules) { sets.push(rules); } }
+        sets
+    }
+
     /// Take the functions of a frontend that numbers them itself. Closures, `init` and `exports`
     /// refer to them by that number.
     pub fn link(&mut self, functions: BTreeMap<FuncId, Function>) -> Result<(), String> {
         let ids: BTreeMap<FuncId, FuncId> = functions.keys().enumerate().map(|(id, &key)| (key, id)).collect();
         let place = |id: &mut FuncId| ids.get(id).map(|&at| *id = at).ok_or_else(|| format!("missing function {id}"));
-        self.functions = functions.into_values().collect();
+        self.functions = functions.into_iter().map(|(origin, f)| Function { origin, ..f }).collect();
         for i in self.functions.iter_mut().flat_map(|f| &mut f.code) {
             if let Op::Closure { function, .. } = &mut i.op { place(function)?; }
         }
         self.init.iter_mut().chain(self.exports.iter_mut().map(|e| &mut e.1)).try_for_each(place)
     }
 
-    /// Drop what cannot run, check the module and bring it into the form lowering reads.
+    /// Drop what cannot run, check the module and simplify it.
     pub fn prepare(&mut self) -> Result<(), String> {
+        self.check()?;
+        opt::module(self);
+        for f in &mut self.functions {
+            let reached = prune::reachable(f)?;
+            prune::function(f, &reached);
+        }
+        Ok(())
+    }
+
+    /// Drop what cannot run and check the module, leaving the simplifications to
+    /// [`encode::Prepared::lazy`], which makes them function by function.
+    pub fn check(&mut self) -> Result<(), String> {
         for f in &mut self.functions {
             let reached = prune::reachable(f)?;
             prune::function(f, &reached);
         }
         prune::module(self);
         verify::module(self)?;
-        self.functions.iter_mut().for_each(fit::function);
+        assigned::module(self);
         Ok(())
     }
+
+    /// Replace lookups that only a language with a cache or a host for them can do in one step.
+    pub fn spell(&mut self) {
+        for f in &mut self.functions {
+            if !f.code.iter().any(|i| matches!(i.op, Op::GetPath { .. } | Op::GetHostField { .. })) { continue; }
+            let mut places = Vec::with_capacity(f.code.len() + 1);
+            let mut code = Vec::with_capacity(f.code.len());
+            for Inst { op, at, rules } in std::mem::take(&mut f.code) {
+                places.push(code.len());
+                match op {
+                    Op::GetPath { dst, names } => {
+                        let mut names = names.into_iter();
+                        let global = names.next().map(|name| Op::GetGlobal { dst, name, optional: false });
+                        let fields = names.map(|name| Op::GetField { dst, on: dst, name, called: false });
+                        code.extend(global.into_iter().chain(fields).map(|op| Inst { op, at, rules }));
+                    }
+                    Op::GetHostField { dst, on, name, .. } => code.push(Inst { op: Op::GetField { dst, on, name, called: false }, at, rules }),
+                    op => code.push(Inst { op, at, rules }),
+                }
+            }
+            places.push(code.len());
+            f.code = code;
+            fit::moved(f, &places);
+        }
+    }
+
+    /// Spell out what classes declare, as the native runtime reads it: the names of the fields, and the
+    /// initializer that takes them from a table.
+    pub fn declare(&mut self) {
+        let initialize = self.library.hooks.iter().find(|(hook, _)| *hook == crate::aot_abi::dynamic::Hook::Initialize).map(|(_, name)| name.clone());
+        for f in &mut self.functions {
+            if !f.code.iter().any(|i| matches!(i.op, Op::NewClass { members: Some(_), .. })) { continue; }
+            let (key, value) = (f.regs, f.regs + 1);
+            f.regs += 2;
+            let mut places = Vec::with_capacity(f.code.len() + 1);
+            let mut code = Vec::with_capacity(f.code.len());
+            for mut inst in std::mem::take(&mut f.code) {
+                places.push(code.len());
+                let (at, rules) = (inst.at, inst.rules);
+                let mut define = vec![];
+                if let Op::NewClass { dst, members, bases, .. } = &mut inst.op {
+                    if let Some(members) = members.take() {
+                        let fields: Vec<&[u8]> = members.fields.iter().filter_map(|f| match f { Const::Text(t) => Some(&t[..]), _ => None }).collect();
+                        let initializer = initialize.as_ref().filter(|_| bases.is_empty()).map(|name| (name.as_bytes().to_vec(), Const::Native(Intrinsic::ClassInit), true));
+                        let names = (b"\0props".to_vec(), Const::Text(fields.join(&b',')), false);
+                        for (name, member, enumerable) in std::iter::once(names).chain(initializer) {
+                            define.push(Op::Const { dst: key, value: Const::Text(name) });
+                            define.push(Op::Const { dst: value, value: member });
+                            define.push(Op::Define { on: *dst, key, src: value, enumerable });
+                        }
+                    }
+                }
+                code.push(inst);
+                code.extend(define.into_iter().map(|op| Inst { op, at, rules }));
+            }
+            places.push(code.len());
+            f.code = code;
+            fit::moved(f, &places);
+        }
+    }
+
+    /// Put the operands of every operation behind each other, as bytecode and the services of the
+    /// native runtime expect them.
+    pub fn fit(&mut self) { self.functions.iter_mut().for_each(fit::function); }
 }

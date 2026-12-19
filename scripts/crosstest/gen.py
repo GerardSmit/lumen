@@ -14,14 +14,13 @@ VB = 1 << 21          # bound of every variable, parameter and return value
 LIM = 1 << 48         # bound of any intermediate value
 DEPTH_B = 2000        # bound of a recursion depth parameter
 
-LANGS = ['js', 'py', 'luau', 'gd', 'cs']
+LANGS = ['js', 'py', 'luau', 'gd']
 
 CAPS = {
     'js': {'exc', 'gen', 'mutcap'},
     'py': {'exc', 'gen', 'mutcap'},
     'luau': {'exc', 'gen', 'mutcap'},
     'gd': set(),
-    'cs': {'exc', 'mutcap'},
 }
 
 # Recursion depths per language, kept under each reference's stack limit (Godot ~1024 frames,
@@ -31,14 +30,12 @@ DEPTHS = {
     'py': [8, 50, 95, 96, 97, 100, 120, 128, 200, 300, 400],
     'luau': [8, 50, 95, 96, 97, 100, 120, 128, 200, 500, 1000],
     'gd': [8, 50, 95, 96, 97, 100, 120, 128, 200, 300, 400],
-    'cs': [8, 50, 95, 96, 97, 100, 120, 128, 200, 500, 1000],
 }
 CB_DEPTHS = {
     'js': [8, 50, 95, 96, 97, 100, 120, 200],
     'py': [8, 50, 95, 96, 97, 100, 120],
     'luau': [8, 50, 95, 96, 97, 100, 120, 140],
     'gd': [8, 50, 95, 96, 97, 100, 120, 200],
-    'cs': [8, 50, 95, 96, 97, 100, 120, 200],
 }
 LOOP_NS = [1, 2, 3, 5, 7, 10, 16, 20, 30, 50, 64, 100, 128, 200, 300]
 

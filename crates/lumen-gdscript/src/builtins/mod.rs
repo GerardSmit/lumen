@@ -621,6 +621,16 @@ const ENUM_TABLES: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Whether a type annotation names an engine enum: one of `@GlobalScope`, `Variant.Type`,
+/// `Variant.Operator` or `VectorN.Axis`. Their values are plain `int`s here.
+pub fn is_engine_enum(path: &[std::rc::Rc<str>]) -> bool {
+    match path {
+        [name] => is_global_enum(name),
+        [first, second] => (&**first == "Variant" && matches!(&**second, "Type" | "Operator")) || (&**second == "Axis" && first.starts_with("Vector")),
+        _ => false,
+    }
+}
+
 /// Names of `@GlobalScope` enum types (their values are plain `int`s here).
 pub fn is_global_enum(name: &str) -> bool {
     matches!(

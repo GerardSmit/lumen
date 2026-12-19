@@ -3,7 +3,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -14,58 +13,8 @@ from suite_inventory import read
 from feature_sources import EXPECTED, INPUTS, LANGUAGES, STORAGE, CALLS, PLANS, expected, integer_probe, programs
 
 HERE = Path(__file__).resolve().parent
-PROBES = "dotnet/bin/Probes/release/Probes"
-DLL = PROBES + ".dll"
-
-
-def cil_probes():
-    """Only methods with an oracle and a scalar probe signature are tests.
-
-    Script-only oracles must not synthesize missing CIL methods. C# also
-    defines separate deliberately invalid methods for rejection tests.
-    """
-    source = (HERE / "features/Probes.cs").read_text(encoding="utf-8")
-    kinds = {"int": "I32", "float": "F32", "double": "F64"}
-    methods = {}
-    pattern = r"(?m)^\s*public static (int|float|double)\s+(\w+)\(\1 x, \1 y\)"
-    for ty, name in re.findall(pattern, source):
-        if name not in EXPECTED:
-            continue
-        if name in methods:
-            raise ValueError(f"duplicate CIL probe {name}")
-        methods[name] = kinds[ty]
-    return methods
-
-
 def references(language):
     return [*sorted(candidates(language)), *STORAGE[language], *CALLS.get(language, ())]
-
-
-def build_probes(out):
-    """Compile the CIL fixture once for hosted and both native profiles."""
-    out.mkdir(parents=True, exist_ok=True)
-    project = HERE / "features/Probes.csproj"
-    (out / "Probes.cs").write_bytes(project.with_suffix(".cs").read_bytes())
-    main = out / "Entry.cs"
-    calls = [f"Console.WriteLine(Probes.{test}({x}.0,{y}.0));"
-             for test in references("cil") for x, y in INPUTS]
-    calls.extend([
-        "Console.WriteLine(PreciseCounter.GuardAdd(3));",
-        "Console.WriteLine(PreciseCounter.GuardRead(1));",
-        "Console.WriteLine(PreciseCounter.GuardAdd(-2));",
-        "Console.WriteLine(LazyCounter.BeforeField(3));",
-        "Console.WriteLine(LazyCounter.GuardField(1));",
-        "for (int i = 0; i < 2; ++i) {",
-        "try { Console.WriteLine(BrokenCounter.GuardBroken(4)); }",
-        'catch (TypeInitializationException) { Console.WriteLine("TypeInitializationException"); }',
-        "}",
-    ])
-    main.write_text("using System; class Entry { static void Main(string[] args) {\n"
-                    'if (args.Length != 0 && args[0] == "await") { Probes.CheckAwait(); return; }\n'
-                    + "\n".join(calls) + "\n}}\n", encoding="utf-8")
-    ci.run("dotnet", "build", project, "-c", "Release", "-v:q", "-m:1", "-p:UseSharedCompilation=false",
-           "--artifacts-path", out / "dotnet", f"-p:ProbeEntry={main.resolve()}")
-    return out / DLL
 
 
 def fixtures(out, selected=None, *, fresh=True, only=None):
@@ -82,19 +31,10 @@ def fixtures(out, selected=None, *, fresh=True, only=None):
                 raise ValueError(f"{path}: stale fixture")
             kind = "I64" if integer_probe(language, feature) else "F64"
             yield language, feature, (path, "probe", [kind, kind], kind)
-    if not selected or selected == "cil":
-        dll = build_probes(out) if fresh else out / DLL
-        if not fresh and (out / "Probes.cs").read_bytes() != (HERE / "features/Probes.cs").read_bytes():
-            raise ValueError("stale CIL fixture")
-        for feature, kind in cil_probes().items():
-            if only is not None and feature not in only:
-                continue
-            yield "cil", feature, (dll, feature, [kind, kind], kind)
 
 # Keep a newly broken export from becoming a green "unsupported" result.
 BASELINE = {"multiply_add", "loop", "logical_and"}
-EXTRA = {"javascript": {"signed_shift"}, "typescript": {"signed_shift"},
-         "cil": {"helper", "absolute", "vector", "struct_copy", "signed_shift"}}
+EXTRA = {"javascript": {"signed_shift"}, "typescript": {"signed_shift"}}
 
 
 def original(language):
@@ -120,7 +60,6 @@ BINDINGS = {
     "luau": "local declaration identity and read-only capture or safe import",
     "gdscript": "static method of the selected class or unshadowed builtin",
     "pascal": "procedure slot or bound native descriptor in an initializer-free program",
-    "cil": "resolved static MethodId and exact double signature, no runtime lookup",
 }
 
 
@@ -140,8 +79,6 @@ def proof(language, feature, source, bitcode):
         "minimum_quotient": "wrapping minimum / -1 and zero remainder without signed overflow",
         "elementary": "closed sign, exponentiation and cosine using private math imports",
         "divide": "finite nonzero F64 constant divisor, no dynamic dispatch",
-        "generic": "closed method arguments resolved to System.Double before translating IL",
-        "generic_type": "two distinct MethodSpecs with a closed declaring type and struct constraints",
     }
     binding = BINDINGS[language] if feature != "divide" else "constant operand"
     if integer_probe(language, feature):
@@ -194,8 +131,7 @@ def compile_probes(lumen, base, selected=None):
         else:
             report[name] = {"status": "exported"}
             if candidate:
-                source = base / "sources/Probes.cs" if language == "cil" else function[0]
-                report[name]["proof"] = proof(language, feature, source, ir.as_bitcode())
+                report[name]["proof"] = proof(language, feature, function[0], ir.as_bitcode())
                 (base / "sources" / f"{language}-{feature}.ll").write_text(str(ir), encoding="utf-8")
             accepted.append(accepted_probe(language, feature, function, ir))
         if report[name]["status"] != "exported":
@@ -206,13 +142,11 @@ def compile_probes(lumen, base, selected=None):
 
 
 def source_files(language):
-    if language == "cil":
-        return ["Probes.cs", "Entry.cs", DLL, PROBES + ".deps.json", PROBES + ".runtimeconfig.json"]
     return [f"{test}.{LANGUAGES[language]}" for test in programs()[language]]
 
 
 def inventory(base, language, build, report):
-    names = cil_probes() if language == "cil" else programs()[language]
+    names = programs()[language]
     if not build or set(report) != {f"{language}/{name}" for name in names}:
         raise ValueError(f"{language}: incomplete scalar inventory")
     paths = ["features.json", *("sources/" + path for path in source_files(language))]
@@ -261,8 +195,7 @@ def load_language(base, source, language, build):
         except NameError as err:
             raise ValueError(f"{name}: missing scalar definition") from err
         if feature in candidates(lang):
-            path = source / "sources/Probes.cs" if lang == "cil" else function[0]
-            if row["proof"] != proof(lang, feature, path, bitcode):
+            if row["proof"] != proof(lang, feature, function[0], bitcode):
                 raise ValueError(f"{name}: stale specialization proof")
             (base / "sources" / f"{lang}-{feature}.ll").write_text(str(ir), encoding="utf-8")
         accepted.append(accepted_probe(lang, feature, function, ir))
@@ -280,12 +213,10 @@ def collect(base, prepared, build):
             rows, probes = load_language(base, prepared / lang, lang, build)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError) as err:
             print(f"{lang}: {err}", file=sys.stderr)
-            names = cil_probes() if lang == "cil" else programs()[lang]
-            rows = {f"{lang}/{name}": {"status": "error", "reason": str(err)} for name in names}
+            rows = {f"{lang}/{name}": {"status": "error", "reason": str(err)} for name in programs()[lang]}
             probes = []
-            if lang != "cil":
-                # Keep independent storage and call fixtures available.
-                list(fixtures(base / "sources", lang))
+            # Keep independent storage and call fixtures available.
+            list(fixtures(base / "sources", lang))
         report.update(rows)
         accepted.extend(probes)
     (base / "features.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

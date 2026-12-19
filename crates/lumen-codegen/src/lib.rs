@@ -2,8 +2,9 @@
 //!
 //! Pipeline: front end → [`builder`] (SSA IR, [`ir`]) → [`opt`] → lowering → register
 //! allocation → machine code for x86-64, ARM64 or ARM32. The same SSA graph can instead
-//! produce WebAssembly ([`wasm`]) or LLVM bitcode (`llvm`). [`interp`] runs IR directly and is the
-//! reference every later stage is differentially tested against. See docs/jit.md.
+//! produce WebAssembly ([`wasm`]). LLVM code generation for the same IR is the crate `lumen-llvm`,
+//! which depends on this one. [`interp`] runs IR directly and is the reference every later stage
+//! is differentially tested against. See docs/jit.md.
 
 pub mod aarch64;
 pub mod arm32;
@@ -20,10 +21,10 @@ pub mod ir;
 pub mod jitmem;
 pub mod legalize;
 pub mod licm;
-#[cfg(feature = "llvm")]
-pub mod llvm;
 pub mod machinst;
 pub mod opt;
+#[cfg(any(test, feature = "random"))]
+pub mod random;
 pub mod regalloc;
 pub mod target_codegen;
 pub mod unroll;

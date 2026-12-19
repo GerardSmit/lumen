@@ -119,7 +119,7 @@ impl Context {
             if step == 1 {
                 let to = to.max(from);
                 t.items.try_reserve(values.len()).map_err(|_| Shortfall::Full)?;
-                return Ok(t.items.splice(from as usize..to as usize, values).collect());
+                return Ok(t.items.vec(|v| v.splice(from as usize..to as usize, values).collect()));
             }
             if slice_count(from, to, step) != values.len() { return Err(Shortfall::Size); }
             let mut out = Vec::new();

@@ -422,7 +422,7 @@ fn pack(ctx: &Context, args: &[Value]) -> Res<Value> {
     use lumen_common::binary_format::{self as format, Item, Want};
     let fmt = format_of(ctx, &arg(args, 0))?;
     let values = snapshot(ctx, &arg(args, 1))?;
-    let packed = format::pack(&fmt, |n, want| {
+    let packed = format::pack(&fmt, format::MAX_SIZE, |n, want| {
         let Some(v) = values.get(n - 2) else { return Err(alloc::string::String::from("not enough arguments")) };
         match want {
             Want::Bytes => ctx
@@ -452,7 +452,7 @@ fn unpack(ctx: &Context, args: &[Value]) -> Res<Value> {
     let data = bytes_of(ctx, &arg(args, 1))?;
     let start = opt_int(ctx, args, 2)?.unwrap_or(0);
     let Ok(start) = usize::try_from(start) else { return ctx.detail(abi::DOMAIN, "offset out of range") };
-    match format::unpack_exact(&fmt, &data, start) {
+    match format::unpack_exact(&fmt, format::MAX_SIZE, &data, start) {
         Ok((values, _)) => {
             let mut out = Vec::new();
             reserve(ctx, &mut out, values.len())?;

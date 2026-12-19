@@ -63,9 +63,10 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(Value::plain(Word::int32(r as i32)))
         }
         I::ToFloat32 => Ok(Value::plain(Word::float32(num_arg(ctx, args, 0)? as f32))),
+        I::BitCountLeadingZeros32 => Ok(int_out(ctx, ecma_math::clz32(num_arg(ctx, args, 0)?) as i64)),
         I::TagOf => {
             let v = arg(args, 0);
-            let tag = if v.tag() == abi::REF {
+            let tag = if abi::compound(v.tag()) {
                 i64::from(abi::REF) + 1 + i64::from(receiver_kind(&v).unwrap_or(abi::ON_OBJECT))
             } else {
                 i64::from(v.tag())

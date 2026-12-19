@@ -13,6 +13,7 @@ use lumen_bind::{
     flags, setter_property, BigInt, CallHost, Class, Data, EnumDesc, Field, FnDesc, Host, Index, IntKind, IntoError,
     IntoRet, Kind, Methods, Mode, Module, ModuleItems, Native, NativeError, NextRet, RecordDesc, RecordHost, Role, Slot,
 };
+use lumen_bind::signature;
 use lumen_common::smuggle::{smuggle, smuggled};
 use lumen_vm::heap::{Gc, Ref, RefMut};
 
@@ -87,7 +88,7 @@ impl<'s> Cx<'s> {
 }
 
 fn is_ref(v: &Value) -> bool {
-    matches!(v, Value::Cell(_) | Value::Ref(_))
+    matches!(v, Value::Cell(_) | Value::Ref(_)) || ops::pair_ref(v).is_some()
 }
 
 fn call<N: Native<Pas>>(rt: &mut Runtime, args: &[Value]) -> Result<Value, Value> {
@@ -295,6 +296,13 @@ impl Host for Pas {
     fn to_char(cx: &Cx<'_>, v: &Value, at: Slot) -> Result<char, Value> {
         match v {
             Value::Char(c) => Ok(char::from_u32(*c as u32).unwrap_or_else(|| smuggle(*c))),
+            Value::Str(s) => {
+                let units = lumen_common::smuggle::utf16_units(s.as_str());
+                match units[..] {
+                    [c] => Ok(char::from_u32(u32::from(c)).unwrap_or_else(|| smuggle(c))),
+                    _ => Err(cx.type_error(at, "Char")),
+                }
+            }
             _ => Err(cx.type_error(at, "Char")),
         }
     }
@@ -493,7 +501,7 @@ fn install_items(rt: &mut Runtime, items: ModuleItems<Pas>) -> Result<(), Value>
     for f in items.functions.iter().filter(|f| f.desc.exposed_to(Pas::NAME) && !matches!(f.desc.role, Role::Proto(_))) {
         let name = f.desc.fixed_name(Pas::NAME).map(str::to_string).unwrap_or_else(|| pascal_name(f.desc.name));
         let proc = Rc::new(proc_of(rt, &name, f.desc, f.entry));
-        rt.env.symbols.insert(name.to_ascii_lowercase(), Symbol::Proc(proc));
+        rt.env.add_proc(proc);
     }
     for k in &items.constants {
         let v = (k.value)(rt)?;
@@ -506,9 +514,69 @@ fn install_items(rt: &mut Runtime, items: ModuleItems<Pas>) -> Result<(), Value>
     Ok(())
 }
 
-/// Declare everything module `M` has: its types, classes, functions and constants.
+/// Declare everything module `M` has: its types, classes, functions and constants. A `uses`
+/// clause may name it as a unit.
 pub fn install_module<M: Module<Pas>>(rt: &mut Runtime) -> Result<(), String> {
+    rt.env.units.insert(M::DESC.name_for(Pas::NAME).to_ascii_lowercase());
     install_items(rt, ModuleItems::<Pas>::of::<M>()).map_err(|e| rt.error_text(&e))
+}
+
+/// What the functions [`declare_module`] declares are: each stands for a member of a native
+/// module, which a compiled program loads from the runtime it links with when it starts.
+static BOUND: FnDesc = FnDesc {
+    name: "",
+    explicit: None,
+    renames: &[],
+    only: &[],
+    skip: &[],
+    hints: &[],
+    owner: lumen_bind::Owner::None,
+    role: Role::Function,
+    doc: None,
+    params: &[],
+    max_pos: 0,
+    min_pos: 0,
+    flags: 0,
+    rust_signature: "",
+    scalar: None,
+    ret: any_type,
+};
+
+fn any_type() -> lumen_bind::Ty {
+    lumen_bind::Ty::Any
+}
+
+/// Between the module and the member in the name of a function [`declare_module`] declares.
+const MEMBER: char = '\u{1f}';
+
+fn unlinked(_: &mut Runtime, _: &[Value]) -> Result<Value, Value> {
+    Err(ops::throw(EXCEPTION, "a function of a native module runs only in a program compiled with the module"))
+}
+
+/// Declare what the signatures of a native module say it has, for a program compiled to load it
+/// from the runtime it links with: its records and enumerations, and its functions with their
+/// signatures. A `uses` clause may name it as a unit.
+pub fn declare_module(rt: &mut Runtime, module: &signature::Module) {
+    let unit = module.name_for(Pas::NAME);
+    rt.env.units.insert(unit.to_ascii_lowercase());
+    for t in &module.types {
+        rt.env.declared_type(t);
+    }
+    for f in module.functions.iter().filter(|f| f.exposed_to(Pas::NAME)) {
+        let name = f.fixed_name(Pas::NAME).map(str::to_string).unwrap_or_else(|| pascal_name(&f.name));
+        let sig = rt.env.declared_sig(f);
+        let native = NativeFn { f: unlinked, name: Rc::from(format!("{unit}{MEMBER}{}", f.member(Pas::NAME))), desc: &BOUND };
+        let func = Value::Func(alloc(ObjKind::Native(native)));
+        rt.env.add_proc(Rc::new(HostProc { name: Rc::from(name.as_str()), sig, varargs: f.has_varargs(), func }));
+    }
+}
+
+/// The native module and the member a function [`declare_module`] declared stands for.
+pub(crate) fn bound_member(native: &NativeFn) -> Option<(&str, &str)> {
+    if !std::ptr::eq(native.desc, &BOUND) {
+        return None;
+    }
+    native.name.split_once(MEMBER)
 }
 
 impl RecordHost for Pas {

@@ -1,9 +1,4 @@
 {
-  "cil": {
-    "content": "d356f060d28de696b163251f6f071e0a24132a95efc92f47225cdd05b4a8cca3",
-    "count": 259,
-    "sha256": "a23606fd0cb1bff89660a6f8960f2016fb525c5d13a0e2cac8fa631247a55728"
-  },
   "cpython": {
     "commit": "8e6e75d9102e39bed2a2b279203a396741180f12",
     "count": 434,
@@ -29,16 +24,6 @@
     "content": "3d67afa2b16b4f9563cddb42271f744763b4627713820abd58630fcdb022477a",
     "count": 366,
     "sha256": "5780ad98ae0673d89b0148b0733e47cac9a0db83fc8e1ab9c146bcbb54a64233"
-  },
-  "runtime-jit": {
-    "commit": "062afa530d5376213bd017b25414d9bdaf324308",
-    "count": 5242,
-    "sha256": "1c38a58b5061cf7cef51432c61904d455f475bb8618baed9c037550d02b31cd9"
-  },
-  "runtime-vectors": {
-    "commit": "062afa530d5376213bd017b25414d9bdaf324308",
-    "count": 7435,
-    "sha256": "2927b4715696f14e0fd7f9f36a6a3ba5ee77e0c7135fbe2e86c2c6a33c9c81aa"
   },
   "test262": {
     "commit": "be13516fb6441b950ba8a3df97eb34062c186972",

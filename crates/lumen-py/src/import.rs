@@ -1,11 +1,6 @@
 //! Module system: file imports, packages, relative imports, `sys.modules`, and the program entry.
 
-#[cfg(feature = "aot-control")]
-mod control;
-#[cfg(feature = "aot-stream")]
-mod output;
-#[cfg(feature = "aot-dynamic")]
-mod dynamic;
+pub(crate) mod dynamic;
 
 use crate::dict::PyDict;
 use crate::object::*;
@@ -79,30 +74,11 @@ struct ImportlibHooks {
     init_module_attrs: Option<Value>,
 }
 
-#[cfg(feature = "llvm")]
-fn plain_declaration(f: &crate::ast::FunctionDef, resumable: bool) -> Result<(), String> {
-    use crate::ast::ExprKind;
-    if (f.is_async && !resumable) || !f.decorators.is_empty()
-        || !f.type_params.is_empty() || f.args.vararg.is_some() || f.args.kwarg.is_some()
-        || !f.args.defaults.is_empty() || !f.args.kwonlyargs.is_empty()
-    {
-        return Err(format!("{} is not a unique, plain Python function", f.name));
-    }
-    for annotation in f.args.posonlyargs.iter().chain(&f.args.args)
-        .filter_map(|a| a.annotation.as_ref()).chain(f.returns.iter())
-    {
-        if !matches!(&annotation.kind, ExprKind::Name { id, .. } if &**id == "float") {
-            return Err("closed Python annotations must be float".into());
-        }
-    }
-    Ok(())
-}
-
 /// Translate a program for the dynamic tier: every register a tagged word, every operation a
 /// shared service. Code the tier cannot express is an error naming the operation.
 #[cfg(feature = "aot-dynamic")]
 pub fn compile_dynamic(compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler, source: &str, path: &str) -> Result<(), String> {
-    dynamic::compile(compiler, source, path)
+    crate::ir::compile(compiler, source, path)
 }
 
 impl Interp {
@@ -240,13 +216,12 @@ impl Interp {
     fn compile_parsed_source(
         &mut self, module: &crate::ast::Module, src: &str, filename: &str, interactive: bool,
     ) -> R<Rc<crate::bytecode::Code>> {
-        let mut warnings = Vec::new();
-        let compiled = crate::compile::compile_module(module, filename, interactive, &mut warnings);
-        self.emit_syntax_warnings(&warnings, filename, src)?;
-        match compiled {
-            Ok(c) => Ok(c),
-            Err(e) => Err(self.syntax_error(&e.msg, filename, e.line, None, src)),
-        }
+        self.emit_syntax_warnings(&crate::compile::tree_warnings(module), filename, src)?;
+        let mode = if interactive { crate::ir::Mode::Single } else { crate::ir::Mode::Exec };
+        crate::ir::bytecode(module.clone(), filename, mode).map_err(|e| match e {
+            crate::ir::Refusal::Syntax(f) => self.syntax_error(&f.msg, filename, f.line, None, src),
+            crate::ir::Refusal::Other(msg) => self.new_exc_str("SystemError", &msg),
+        })
     }
 
     /// `_PyErr_EmitSyntaxWarning` for each warning; one that the filters turn into an error is
@@ -362,318 +337,6 @@ impl Interp {
         let filename = self.platform.borrow_mut().canonicalize(path);
         let code = self.compile_source(&src, &filename).map_err(|e| self.format_exception(&e))?;
         Ok((filename, code))
-    }
-
-    #[cfg(feature = "aot-suspension")]
-    fn lower_resume(
-        &self, codes: &[&Rc<crate::bytecode::Code>], cleanups: &std::collections::BTreeSet<String>,
-        compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler,
-    ) -> Result<(), String> {
-        use crate::bytecode::{CO_GENERATOR, CO_COROUTINE};
-        use crate::shared::{ext, CodeSlot};
-        use lumen_vm::bytecode::{Op, jit::llvm::{ManagedOp, ResumeBody, ResumeOp}};
-        use lumen_vm::aot_abi as abi;
-        let mut bodies = Vec::new();
-        for &code in codes {
-            let mode = match code.flags {
-                CO_GENERATOR => abi::GENERATOR,
-                CO_COROUTINE => abi::COROUTINE,
-                _ => return Err("expected a Python generator or async def".into()),
-            };
-            let p = CodeSlot::proto(code).ok_or("missing Python resume body")?;
-            if code.kwonly != 0 || !code.freevars.is_empty() || !code.cellvars.is_empty() {
-                return Err("Python suspension needs plain positional parameters".into());
-            }
-            let mut plan = ResumeBody::new(p, 0..usize::from(p.nparams), mode);
-            plan.unconditional_cleanup = cleanups.contains(&*code.qualname);
-            // Both await and yield from end in the same initial None and
-            // send/backedge pair. Prove the whole protocol before skipping it.
-            let continuation = |at: usize, dst: usize| -> Result<usize, String> {
-                let initial = p.insn(at).ok_or("missing initial send")?;
-                let pc = at + usize::from(initial.len);
-                let send = p.insn(pc).ok_or("missing yield-from send")?;
-                let next = pc + usize::from(send.len);
-                let back = p.insn(next).ok_or("missing send loop")?;
-                if !ManagedOp::literal(&initial).and_then(|k| p.consts.get(k)).is_some_and(Value::is_none)
-                    || initial.a() != dst + 1 || send.opcode() != ext::YIELD_FROM
-                    || send.a() != dst || send.b() != dst + 1
-                    || back.op() != Some(Op::JumpBack) || back.target(next) != Some(pc)
-                    || send.aux as usize != next + usize::from(back.len) {
-                    return Err("unexpected await or yield-from continuation".into());
-                }
-                Ok(send.aux as usize)
-            };
-            for (pc, i) in p.insns() {
-                let (dst, src) = (i.a(), i.b());
-                let next = pc + usize::from(i.len);
-                let op = match i.opcode() {
-                    ext::YIELD if mode == abi::GENERATOR => {
-                        // A bare yield discards the scalar send immediately.
-                        // A general DISCARD could run finalizers, so only kill
-                        // this known result, at its own continuation.
-                        if p.insn(next).is_some_and(|op| op.opcode() == ext::DISCARD && op.a() == dst) {
-                            plan.ops.insert(next, ResumeOp::Metadata { dst });
-                        }
-                        ResumeOp::Pause { dst, src, reason: abi::YIELDED, next }
-                    }
-                    ext::GET_AWAITABLE if mode == abi::COROUTINE =>
-                        ResumeOp::Pause { src, dst, reason: abi::WAITING, next: continuation(next, dst)? },
-                    #[cfg(feature = "aot-delegation")]
-                    _ if i.op() == Some(Op::GetGlobal) && mode == abi::GENERATOR => {
-                        let name = p.consts[i.k()].as_str().ok_or("missing generator binding")?;
-                        let target = codes.iter().position(|g| g.qualname.as_ref() == name)
-                            .ok_or("unresolved Python generator")?;
-                        let (call, after) = plan.scalar_call(pc, dst)?;
-                        let it = p.insn(after).ok_or("missing yield-from iterator")?;
-                        if it.opcode() != ext::GET_YIELD_FROM_ITER || it.b() != dst {
-                            return Err("expected immediate yield from of a fresh generator".into());
-                        }
-                        let exit = continuation(after + usize::from(it.len), it.a())?;
-                        plan.delegate(call, target, dst + 1, it.a(), exit);
-                        continue;
-                    }
-                    _ => continue,
-                };
-                plan.ops.insert(pc, op);
-            }
-            bodies.push(plan);
-        }
-        let root = bodies.iter().position(|p| compiler.wants_function(&p.proto.name))
-            .ok_or("missing Python resume entry")?;
-        #[cfg(feature = "aot-delegation")]
-        return compiler.add_resume_graph(&bodies, root);
-        #[cfg(not(feature = "aot-delegation"))]
-        compiler.add_resumable(bodies.swap_remove(root))
-    }
-
-    /// Translate the module and nested code objects, without running imports.
-    #[cfg(feature = "llvm")]
-    pub fn compile_llvm(&mut self, path: &str, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
-        use crate::shared::CodeSlot;
-        #[cfg(feature = "aot-suspension")]
-        let resumable = compiler.resume_mode().is_some();
-        #[cfg(not(feature = "aot-suspension"))]
-        let resumable = false;
-        #[cfg(feature = "aot-lowering")]
-        let managed = compiler.managed();
-        #[cfg(not(feature = "aot-lowering"))]
-        let managed = false;
-        if compiler.closed_numeric() || resumable || managed {
-            use crate::ast::StmtKind;
-            #[cfg(feature = "aot-suspension")]
-            use crate::ast::ExprKind;
-            use lumen_vm::bytecode::{Op, jit::llvm::{NumericBody, NumericTarget}};
-            let bytes = self.platform.borrow_mut().read_file(path).map_err(|e| format!("{path}: {e}"))?;
-            let src = self.decode_source(&bytes, path).map_err(|e| self.exc_message(&e))?;
-            let tree = crate::limits::with_literal_digit_limit(self.int_max_str_digits, || {
-                crate::parser::parse(&src, path)
-            }).map_err(|e| e.to_string())?;
-            #[cfg(feature = "aot-stream")]
-            if compiler.stream() {
-                // Check the entire module, including syntactically invalid
-                // statements that follow an unconditional exit.
-                let module = self.compile_parsed_source(&tree, &src, path, false).map_err(|e| self.exc_message(&e))?;
-                return output::compile(self, compiler, &tree, &module);
-            }
-            #[cfg(feature = "aot-suspension")]
-            let (tree, cleanups) = {
-                let mut tree = tree;
-                let mut cleanups = std::collections::BTreeSet::new();
-                // Reading an argument has no side effects. An unconditional
-                // finally return consumes normal send, throw and GeneratorExit.
-                // Never erase handlers in the general bytecode path.
-                if resumable {
-                    for stmt in &mut tree.body {
-                        let StmtKind::FunctionDef(f) = &mut stmt.kind else { continue };
-                        let [outer] = f.body.as_slice() else { continue };
-                        let StmtKind::Try { body, handlers, orelse, finalbody, is_star: false } = &outer.kind
-                            else { continue };
-                        if f.is_async || !handlers.is_empty() || !orelse.is_empty() { continue; }
-                        let ([pause], [end]) = (body.as_slice(), finalbody.as_slice()) else { continue };
-                        let StmtKind::Expr(value) = &pause.kind else { continue };
-                        let ExprKind::Yield(Some(arg)) = &value.kind else { continue };
-                        let ExprKind::Name { id, .. } = &arg.kind else { continue };
-                        if f.args.posonlyargs.iter().chain(&f.args.args).any(|p| &p.arg == id)
-                            && matches!(&end.kind, StmtKind::Return(Some(_)))
-                        {
-                            cleanups.insert(f.name.to_string());
-                            f.body = vec![pause.clone(), end.clone()];
-                        }
-                    }
-                }
-                (tree, cleanups)
-            };
-            let mut names = std::collections::BTreeSet::new();
-            #[cfg(feature = "aot-builtins")]
-            let mut math = std::collections::BTreeMap::<&str, &str>::new();
-            #[cfg(feature = "aot-control")]
-            let mut class = None;
-            for statement in &tree.body {
-                #[cfg(feature = "aot-builtins")]
-                if !managed && !resumable {
-                    if let StmtKind::ImportFrom { module: Some(module), level: 0, names: imports } = &statement.kind {
-                        if module.as_ref() != "math" {
-                            return Err("only a fixed Python math import is available".into());
-                        }
-                        // Lumen resolves its built-in math module before file
-                        // imports. Only total functions with a float result
-                        // are safe without a Python error continuation.
-                        for import in imports {
-                            let op = match import.name.as_ref() {
-                                "fabs" => "abs",
-                                "atan" | "atan2" | "copysign" => import.name.as_ref(),
-                                _ => return Err(format!("unsupported closed Python math import {}", import.name)),
-                            };
-                            let local = import.asname.as_ref().unwrap_or(&import.name).as_ref();
-                            if local == "float" || math.insert(local, op).is_some() {
-                                return Err(format!("ambiguous Python math binding {local}"));
-                            }
-                        }
-                        continue;
-                    }
-                }
-                #[cfg(feature = "aot-control")]
-                if managed && !resumable {
-                    if let StmtKind::ClassDef(c) = &statement.kind {
-                        if class.replace(c.as_ref()).is_some() { return Err("multiple Python classes".into()); }
-                        continue;
-                    }
-                }
-                let StmtKind::FunctionDef(f) = &statement.kind else {
-                    return Err("closed Python module contains an executable top-level statement".into());
-                };
-                if !names.insert(f.name.as_ref()) { return Err(format!("duplicate Python function {}", f.name)); }
-                plain_declaration(f, resumable)?;
-            }
-            #[cfg(feature = "aot-control")]
-            if class.is_some_and(|c| names.len() != 1 || names.contains(c.name.as_ref())
-                || matches!(c.name.as_ref(), "float" | "len" | "__build_class__"))
-            {
-                return Err("ambiguous Python class binding".into());
-            }
-            #[cfg(feature = "aot-builtins")]
-            if names.iter().any(|name| math.contains_key(name)) {
-                return Err("shadowed Python math binding".into());
-            }
-            if names.contains("float") {
-                return Err("shadowed Python float binding".into());
-            }
-            let module = self.compile_parsed_source(&tree, &src, path, false).map_err(|e| self.format_exception(&e))?;
-            let mut graph = Vec::new();
-            #[cfg(feature = "aot-suspension")]
-            let mut suspension = Vec::new();
-            for value in &module.consts {
-                let Value::Obj(o) = value else { continue };
-                let Kind::Code(code) = &o.kind else { continue };
-                // Deferred annotation thunks are not declarations in the module.
-                if !names.contains(code.qualname.as_ref()) {
-                    continue;
-                }
-                let p = CodeSlot::proto(code).ok_or_else(|| CodeSlot::why(code))?;
-                #[cfg(feature = "aot-suspension")]
-                if resumable {
-                    suspension.push(code);
-                    continue;
-                }
-                #[cfg(feature = "aot-lowering")]
-                if managed {
-                    use crate::shared::ext;
-                    use lumen_vm::bytecode::jit::llvm::ManagedOp as M;
-                    use lumen_vm::aot_abi::{CODE_POINTS, FROM_END};
-                    if !compiler.wants_function(&p.name) { continue; }
-                    #[cfg(feature = "aot-control")]
-                    if let Some(c) = class {
-                        self.lower_instance(&module, c, code, compiler)?;
-                        continue;
-                    }
-                    #[cfg(feature = "aot-control")]
-                    if p.insns().any(|(_, i)| i.op() == Some(Op::PushHandler)) {
-                        let f = tree.body.iter().find_map(|s| match &s.kind {
-                            StmtKind::FunctionDef(f) if f.name == code.qualname => Some(f),
-                            _ => None,
-                        }).ok_or("missing Python handler declaration")?;
-                        if names.contains("ValueError") { return Err("shadowed Python ValueError".into()); }
-                        let proof = control::caught(f)?;
-                        compiler.add_caught_return(self, p, Default::default(), proof)?;
-                        continue;
-                    }
-                    let length = p.insns().any(|(_, i)| i.op() == Some(Op::GetGlobal)
-                        && p.consts.get(i.k()).and_then(Value::as_str) == Some("len"));
-                    if length && names.contains("len") { return Err("shadowed Python len binding".into()); }
-                    #[cfg(feature = "aot-control")]
-                    if compiler.wants_function(&p.name) && p.insns().any(|(_, i)| i.opcode() == ext::MAKE_FUNCTION) {
-                        self.lower_closure(code, compiler)?;
-                        continue;
-                    }
-                    compiler.add_managed(self, p, 0..usize::from(p.nparams), None, |_, i| {
-                        let (a, b, c) = (i.a(), i.b(), i.c());
-                        if let Some(key) = M::literal(i).and_then(|k| p.consts.get(k)?.as_str()) {
-                            let bytes = key.as_bytes().to_vec();
-                            return Ok(Some(if length { M::Text { dst: a, mode: CODE_POINTS, bytes } }
-                                else { M::Key { dst: a, bytes } }));
-                        }
-                        Ok(match i.opcode() {
-                            _ if length && i.op() == Some(Op::GetGlobal)
-                                && p.consts.get(i.k()).and_then(Value::as_str) == Some("len") =>
-                                Some(M::LengthFunction { dst: a }),
-                            _ if length && i.op() == Some(Op::Call) => M::length_call(i, false),
-                            ext::BUILD_LIST => Some(M::Dense { dst: a, first: Some(a), count: b, policy: FROM_END, integer_only: true }),
-                            ext::BUILD_MAP => Some(M::Dictionary { dst: a, first: Some(a), capacity: b }),
-                            // Numeric operands are immutable. In-place addition
-                            // cannot invoke user code once both are exact floats.
-                            ext::INPLACE_BASE => Some(M::Arithmetic { dst: a, left: b, right: c, op: Op::Add }),
-                            _ => None,
-                        })
-                    })?;
-                    continue;
-                }
-                let mut body = NumericBody::new(p, 0..usize::from(p.nparams));
-                for (pc, i) in p.insns().filter(|(_, i)| i.op() == Some(Op::GetGlobal)) {
-                    let name = p.consts[i.k()].as_str().ok_or("missing global name")?;
-                    #[cfg(feature = "aot-builtins")]
-                    if let Some(&op) = math.get(name) {
-                        body.bind(pc, i.a(), compiler.math_target(op)?);
-                        continue;
-                    }
-                    let target = if name == "abs" && !names.contains("abs") {
-                        NumericTarget::Absolute
-                    } else {
-                        NumericTarget::Function(name.into())
-                    };
-                    body.bind(pc, i.a(), target);
-                }
-                graph.push(body);
-            }
-            #[cfg(feature = "aot-suspension")]
-            if resumable && suspension.len() == names.len() {
-                return self.lower_resume(&suspension, &cleanups, compiler);
-            }
-            if managed && !resumable { return Ok(()); }
-            if graph.len() != names.len() {
-                return Err("closed Python binding has no unique bytecode body".into());
-            }
-            compiler.add_numeric(self, &graph)?;
-            return Ok(());
-        }
-        let (_, module) = self.compile_file_code(path)?;
-        let mut pending = vec![module];
-        while let Some(code) = pending.pop() {
-            if let Some(p) = CodeSlot::proto(&code) {
-                compiler.add_with_fields(self, p, 0..usize::from(p.nparams), 0, |i, fields| {
-                    fields.keyed(i, |k| p.consts.get(k)?.as_str())
-                })?;
-            } else {
-                compiler.skipped.push((code.qualname.to_string(), CodeSlot::why(&code)));
-            }
-            for value in code.consts.iter().rev() {
-                if let Value::Obj(o) = value {
-                    if let Kind::Code(child) = &o.kind {
-                        pending.push(child.clone());
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     fn run_main_code(&mut self, filename: &str, code: impl FnOnce(&mut Self) -> R<Rc<crate::bytecode::Code>>) -> i32 {

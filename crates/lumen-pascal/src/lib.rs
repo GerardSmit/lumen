@@ -7,8 +7,7 @@ pub mod ast;
 pub mod bind;
 pub mod cli;
 pub mod compile;
-#[cfg(feature = "aot-dynamic")]
-pub mod dynamic;
+pub mod ir;
 pub mod env;
 pub mod error;
 pub mod extops;

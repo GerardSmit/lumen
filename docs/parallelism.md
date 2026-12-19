@@ -31,7 +31,7 @@ language-specific safety guarantees.
 
 **Non-goals for the first release.** No automatic parallelization of promises,
 arbitrary closure serialization, blocking page joins, transparent movement of live
-VM stacks, or changes to the meaning of C# locks. This design does not require
+VM stacks, or changes to the meaning of language locks. This design does not require
 every language to target the browser.
 
 ## Current implementation
@@ -40,9 +40,8 @@ every language to target the browser.
 | --- | --- |
 | Platform | [Scheduler and reactor](scheduler.md) provide native threads, blocking jobs, timers and parking. The default wasm32 scheduler cannot spawn threads. Worker creation belongs in the browser host. |
 | VM | A [VM thread](../crates/lumen-vm/src/bytecode/thread.rs) owns execution frames. Its name says nothing about OS scheduling. The [embedding contract](embedding.md#the-engines-at-a-glance) describes thread-affine engines. |
-| LLVM | The [hosted loader](llvm.md#embedding) registers code on the execution thread. See [LLVM execution on workers](#llvm-execution-on-workers) and the [implementation milestones](#llvm-implementation-milestones). |
+| LLVM | Only whole programs compiled ahead of time from Lumen IR. See [Native code on workers](#native-code-on-workers). |
 | JavaScript | [Native workers](native-workers.md) already have ports, realms and backend-specific execution. The [native runtime](../crates/lumen-runtime/src/worker.rs) spawns OS threads. [Structured clone](native-clone.md) supports transfer and shared buffer backing. |
-| C# / IL | [Runtime async](../crates/lumen-cil/src/async_rt.rs) suspends coroutine frames. [Managed threads and waits](../crates/lumen-cil/src/corelib/natives/threading.rs) use a cooperative queue. A passing `Parallel.For` result test alone does not demonstrate overlap. |
 | Browser | The [example](../crates/lumen-wasm/example/runtime-worker.js) hosts Wasm in a worker. For synchronous host calls the [bridge](../crates/lumen-wasm/js/bridge.js) blocks that worker on a shared buffer while a helper performs the operation. JSPI is contemplated in the [browser design](browser-runtime.md), but the bridge does not install it. |
 
 The browser helper solves a specific problem with synchronous operations such as
@@ -103,14 +102,13 @@ destroy thread-affine engines on their owner. Keep three decisions independent:
 | Language | Preserve by default | First parallel path | Further work |
 | --- | --- | --- | --- |
 | JavaScript | Run-to-completion in each agent, existing promise and microtask ordering | Standard Workers and explicit module jobs | Opt-in shared data types |
-| C# / IL | Existing cooperative waits and task continuations | Explicit isolated assembly entry points with copied data | Shared managed heap for ordinary delegates, threads and `Parallel.For` |
 | Python | Interpreter ownership and the existing [GIL](languages/python.md) | Independent interpreter jobs after checking extension and process-global state | Verify lock scope and CPU overlap before advertising multicore Python |
 | Luau | Local coroutine and runtime ownership | Independent actors with mailboxes | Explicit sharing rules for host objects |
 | GDScript | Owner-bound signals, object identity and await | Pure data jobs, return scene changes to the owning thread | Host-specific object affinity checks |
 | Pascal | Existing sequential execution | Independent compiled entry points after an adapter exists | Define unit initialization and global state lifetime |
 
 An adapter must declare its capabilities. A language without an adapter keeps
-its current behavior. In particular, copying a C# delegate's captured state into
+its current behavior. In particular, copying a delegate's captured state into
 another heap would change observable writes, type identity and exceptions.
 Do not implement ordinary `Task.Run` that way. Likewise, a JavaScript
 `Promise.all` aggregates results and never implicitly schedules CPU jobs.
@@ -414,10 +412,6 @@ guarantees, confine the feature to explicitly created experimental runtimes.
   shape transitions, reference counts, code publication, invalidation and
   deoptimization. Disable unverified optimizations in shared mode. Include
   interpreter, JIT and AOT execution in the same correctness suite.
-- **C# semantics.** Implement real monitor ownership and recursion, wait/pulse,
-  interlocked and volatile operations, thread statics, execution context,
-  synchronization context, type initialization and exception propagation.
-  Dedicated managed threads may need stable identities even when tasks migrate.
   Revisit native callbacks and thread-affine interop before enabling shared work.
 - **Migration.** Allow stealing unopened jobs first. A suspended continuation
   becomes eligible only at a verified safe point with transferable roots, no
@@ -429,57 +423,14 @@ Sharing Wasm linear memory does not by itself share JavaScript objects, browser
 handles or a safely initialized runtime. Shared memory, closure sharing and
 migration each need their own capability flag and tests.
 
-## LLVM execution on workers
+## Native code on workers
 
 The scheduler chooses **where** a job runs. The worker's VM chooses **how**
-each function runs. A job may enter LLVM code, call an interpreter helper and
-resume in bytecode without changing its owner, cancellation token or completion
-channel. Use the same pool and admission limits for LLVM and other execution
-tiers. Compiling a function alone never authorizes parallel execution.
-
-### What can be reused
-
-The [LLVM backend](llvm.md) has two different contracts. Hosted functions use
-the VM frame ABI and runtime bindings. Standalone exports use a C ABI with no
-VM frame or import table. Keep that distinction in the job descriptor.
-
-| Execution path | What workers can reuse | What each worker must do |
-| --- | --- | --- |
-| Hosted, on demand | Trusted program inputs and compile settings | Call `enable()` on the execution thread and compile eligible bodies locally |
-| Hosted, cached bitcode | Immutable bitcode bytes | Call `load_bitcode` locally. This path still creates a JIT engine |
-| Hosted, native AOT | Compatible library or statically linked code | Call `load_library` or register `lumen_llvm_exports_v1` with `load_native` on each execution thread |
-| Standalone kernel | A target-compatible export with a verified signature | Validate inputs, partition data and call the export directly within a worker job |
-
-The [loader](../crates/lumen-vm/src/bytecode/jit/llvm.rs) stores its mode in
-thread-local state. Configure it before constructing prototypes. Creating a pool
-on an LLVM-enabled parent thread does not configure its children. Pass a trusted
-artifact identifier and configuration to worker startup. Never accept native
-addresses, library paths or arbitrary bitcode from a guest job.
-
-### Hosted worker lifecycle
-
-1. **Start.** Resolve the host-approved artifact for the runtime build, target,
-   CPU features and frame ABI. Load it on the owner thread. Keep the original
-   program for initializers, closures, constants and bytecode fallback. A cache
-   digest checks compatibility and cannot establish trust.
-2. **Bind.** Match prototype shape and the digest of typed SSA, imports and
-   layout. Reconstruct helper addresses, inline caches and data pointers for
-   this VM instance. Share immutable artifacts only. Keep engine handles,
-   mutable caches and bound entries local. Partition pools by loader configuration
-   until worker reset and rebinding are verified.
-3. **Run.** Preserve guard checks, debugger exits, GC polls and the VM's
-   exception and yield conventions. A cache miss or unsupported body follows
-   ordinary VM tiering. Report artifact load failures separately from per-body
-   misses. Never repeat a job to recover from an exit after observable writes.
-4. **Suspend and resume.** On a yield, retain the rooted VM state and arrange
-   a single wakeup on the owner. Resume at the VM-recorded continuation using
-   the existing [dispatch loop](../crates/lumen-vm/src/bytecode/run.rs).
-   A request to continue in bytecode is distinct from a wait for an external
-   event. No LLVM coroutine transformation is required for this first path.
-5. **Retire.** Stop admission, settle or cancel pending work, unwind active
-   frames and drop bound prototypes before releasing their code. A worker
-   restart must recreate its own bindings. Never transfer an active native
-   stack, a JIT engine or a suspended JSPI activation to a replacement worker.
+each function runs: interpreted, or compiled by the JIT, which does not use
+LLVM. LLVM code comes only from a whole program compiled ahead of time from
+[Lumen IR](lumen-ir.md), which runs as its own process or guest. Use the same
+pool and admission limits for every execution tier. Compiling a function alone
+never authorizes parallel execution.
 
 ### Standalone kernels and browser builds
 
@@ -493,7 +444,7 @@ cancellation is required. A standalone call has no VM polling guarantee.
 
 Hosted VM objects depend on the Rust build's layout. A native VM object cannot
 be loaded into a browser Worker. For the browser experiment, start with a
-[standalone export](llvm.md#standalone-functions-and-cross-compilation) built
+[standalone export](llvm.md#cross-compilation) built
 and linked by a Wasm-capable toolchain. Instantiate it in each Worker and
 compare results against the native reference. A pure kernel needs no JSPI.
 If a future hosted Wasm path calls the page synchronously, verify the entire
@@ -533,31 +484,6 @@ stable. The first useful browser release needs milestones 1 and 3. Include
 milestone 2 when synchronous guest interop is required on a JSPI-capable host.
 Shared execution remains a separate release decision.
 
-### LLVM implementation milestones
-
-These steps extend the numbered plan above. L1 and L2 cover native hosted
-execution. L3 and L4 can proceed independently once the pool contract is stable.
-L5 and L6 apply only to shared execution and migration respectively.
-
-| Step | Integration point and work | Exit criterion |
-| --- | --- | --- |
-| L1. Worker setup | Milestone 3. Add a host-owned loader configuration, initialize each worker and collect per-worker LLVM counters | Two workers execute the same eligible function with distinct instance data. Both record LLVM entries and return their own values after worker restart |
-| L2. Hosted execution | Milestones 3–4. Exercise on-demand, cached bitcode, dynamic libraries and prelinked AOT through the same job API | Compare with bytecode for guard misses, exceptions, yields and cancellation. A changed body falls back safely. A prelinked run succeeds with `LUMEN_VM_JIT=aot-only` |
-| L3. Standalone CPU jobs | Milestone 3. Register trusted kernel signatures, partition buffers and bound cancellation latency | Show multicore overlap with the CPU trace test below. Check uneven partitions, empty inputs and rejected overlapping writes |
-| L4. Browser target | Milestones 1–3. Build a standalone Wasm kernel and run it in Web Workers. Test JSPI separately with a host-calling Wasm fixture | Kernel results match the reference with JSPI disabled. The fixture completes a nested page request without re-entry when JSPI is enabled |
-| L5. Shared managed data | Milestone 5. Audit atomic lowering, GC roots, helper effects and optimization assumptions | Publication, contention and collection stress tests agree with the language contract under `--llvm-opt none`, `speed` and `size` |
-| L6. Optional migration | Milestone 6. Reconstruct eligible VM continuations and rebind on a new owner | Force a worker change and verify exactly one resume, correct thread-local state and no stale code references. Ineligible frames stay pinned |
-
-Use [LLVM execution statistics](llvm.md#measuring-hosted-execution) on **each
-execution thread**. Record the CLI's `vm_entries` counter
-([`Stats::entries`](../crates/lumen-vm/src/bytecode/jit/llvm/stats.rs) in Rust)
-and outcomes alongside `installed`.
-An installation alone cannot prove a worker entered compiled code. Compare
-`resumed` (bytecode fallback) with `suspended` (yield), and track guard failures
-and exceptions separately. For standalone exports, instrument the host call
-directly. Measure loading, compilation, first invocation and steady-state
-throughput separately for one worker and several workers.
-
 ### Verification
 
 1. **Progress under nested calls.** In a real browser, deliberately defer the
@@ -580,9 +506,8 @@ throughput separately for one worker and several workers.
    a multicore scheduler trace. A barrier alone proves concurrent progress,
    not simultaneous CPU execution. Compare against a one-worker baseline.
 5. **Compatibility.** Reuse the [browser smoke harness](../crates/lumen-wasm/example/smoke-runner.js)
-   and [C# async cases](../crates/lumen-cil/tests/cs/async). Run JS microtask,
+   and run JS microtask,
    worker, structured clone and Atomics tests plus each adapter's language suite.
-   Compare shared C# behavior against .NET, including observable captured writes.
 6. **Shared-mode stress.** Force collection at suspension and resume, race
    completion against cancellation, invalidate optimized code under load and
    check thread-local state after every permitted migration. Run race detection

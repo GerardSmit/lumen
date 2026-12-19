@@ -4,8 +4,10 @@
 //! (Python: `TypeError`, `ValueError`, `OverflowError`, `OSError`...; JS: `TypeError`,
 //! `RangeError`, `Error`...). The mapping lives next to each language's conversion traits.
 
-use std::borrow::Cow;
-use std::fmt;
+use alloc::borrow::{Cow, ToOwned};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 /// What went wrong, in terms both languages can express.
 ///
@@ -172,9 +174,11 @@ impl fmt::Display for NativeError {
     }
 }
 
+#[cfg(feature = "hosted")]
 impl std::error::Error for NativeError {}
 
 /// An `Os` error: the OS errno when there is one, and a POSIX code (`ENOENT`) from the kind.
+#[cfg(feature = "hosted")]
 impl From<std::io::Error> for NativeError {
     fn from(e: std::io::Error) -> NativeError {
         use std::io::ErrorKind as K;

@@ -27,7 +27,6 @@ Size. Record the effective pipeline separately from requested settings.
 
 | Deliberately redundant fixture | Default link | Safe ICF | Aggressive ICF | Calls checked across configurations |
 |---|---:|---:|---:|---:|
-| C# and Pascal | 92 B | 92 B | 72 B | 384 |
 | JavaScript and TypeScript | 56 B | 56 B | 28 B | 432 |
 
 These are file-backed allocated section sums for two tiny fixtures. They
@@ -38,9 +37,7 @@ alone cannot prove correct semantics. Different addresses can hide a shared
 body behind distinct stubs.
 
 The linker discarded unused exports. Borrowed UTF-8 bytes pooled within
-each JS and TS object. Two numeric literal patterns remained in the CIL
-fixture. The loader returned one assembly ID and retained the second input
-buffer. Reference generics, table access and reflection were rejected on
+each JS and TS object. Reference generics, table access and reflection were rejected on
 the tested export path. Their sharing remains unverified. Missing markers
 do not establish general metadata trimming.
 
@@ -56,15 +53,13 @@ section names, then restored them for console emission.
 | File-backed allocated bytes | Baseline | Merge before target optimization | Merge after target optimization |
 |---|---:|---:|---:|
 | JS and TS | 56 | 56 | 44 |
-| C# and Pascal | 92 | 92 | 84 |
-| C# integer mix | 76 | 76 | 60 |
 | Private LLVM IR control | 92 | 68 | 68 |
 
 These columns use LLVM 19 bitcode, the console LLVM 22 emitter and LLD 18
 without linker ICF. Both merge columns defer generated sections for public
 exports. The private control has no explicit section. All public addresses
-remained distinct. Three JS/TS negations forwarded to one body. C# doubling
-shared a body, while the trivial C# and Pascal identities stayed separate.
+remained distinct. Three JS/TS negations forwarded to one body. The trivial
+Pascal identities stayed separate.
 The private control retained two callers and one leaf. A matched LLVM 18
 direct `llc` run reproduced the public savings without the console optimizer.
 The objects lacked address-significance tables. Safe linker folding remains
@@ -125,27 +120,6 @@ harness. Preserve the existing fixtures as historical comparisons.
    If there are no profitable candidates, stop after reporting and the loader
    fix. Graph work can still proceed for independently measured trimming wins.
 
-### 1. Fix duplicate image retention independently
-
-In [Universe](../crates/lumen-cil/src/metadata/resolve.rs), parse a borrowed
-image and check identity before [promoting the buffer](../crates/lumen-cil/src/metadata/assembly.rs)
-to metadata lifetime. Share the existing explicit-context validation path
-where semantics agree. Preserve the default binder's documented resolution
-rules. Specify and test conflicts before changing same-name behavior.
-Never substitute by simple name or digest alone. Verify bytes on a digest
-hit. Keep distinct assembly identities, statics, caches, initialization and
-unload behavior across load contexts even when immutable image bytes match.
-
-Test identical bytes from two paths, repeated loads, invalid bytes, a
-same-name different image, version and public key differences, and private
-contexts. Watch exact duplicate allocations during repeated loads. A single
-ID is insufficient. Report host memory separately from target bytes.
-Parse and compare through immutable borrows of the same owned buffer. Do not
-reopen a file or borrow caller-mutable storage between validation and adoption.
-Reject malformed images and drop duplicate inputs before returning. The
-current accepted image uses `Box::leak` for static metadata references.
-This fix does not reclaim that first image or promise reclamation on unload.
-
 ### 2. Establish the program graph and roots
 
 The [CLI program driver](../crates/lumen-cli/src/llvm/program.rs) identifies
@@ -181,9 +155,8 @@ calling define_local. The current per-unit LLVM link step cannot recover
 discarded Lumen IR. Keep a streaming fallback for ineligible units and
 single-export compilation.
 
-Start at the [closed numeric graph](../crates/lumen-vm/src/bytecode/jit/llvm/scalar/numeric.rs)
-and [kernel graph](../crates/lumen-vm/src/bytecode/jit/llvm/kernel.rs).
-Both currently define locals immediately. Have them feed one program builder
+Start at the kernel graph.
+It currently defines locals immediately. Have them feed one program builder
 that allocates local IDs across units, remaps calls and emits one LLVM module
 for an eligible group before invoking the optimizer. The current CLI calls
 `Compiler::finish` per unit and the linker rejects symbol conflicts. Merely
@@ -221,7 +194,7 @@ contracts. Unknown or replaceable helpers remain ineligible.
 4. Choose a stable representative. Redirect private direct calls. For public
    entries preserve distinct symbols and addresses with ABI-correct wrappers
    only if profitable and source attribution survives. Otherwise skip.
-   Keep the mapping through [LLVM linking](../crates/lumen-codegen/src/llvm/link.rs)
+   Keep the mapping through [LLVM linking](../crates/lumen-llvm/src/link.rs)
    and verify final symbols after optimization and linking.
 5. Reject a transformation that changes linkage, stack bounds, traps, unwind
    behavior or caller-visible identity. Charge wrappers, extra branches,
@@ -260,8 +233,7 @@ actual retained records and relocations, not just string searches.
 ### 5. Research generic sharing separately
 
 Defer implementation until the reference-generic probe compiles, runs and
-shows real duplicate bodies. Begin with closed CIL reference instantiations once the exporter can
-represent them. Keep one logical method per instantiation. Share a body
+shows real duplicate bodies. Keep one logical method per instantiation. Share a body
 only when calling convention, GC layout, constraints, dispatch, type tests,
 boxing, static storage and exception behavior agree or are supplied by an
 explicit context. Charge dictionary loads and storage to the result.
@@ -297,7 +269,7 @@ Keep host compiler cost separate from target cost.
 |---|---|
 | Loader and reporting | Duplicate buffers released, context isolation intact, malformed input rejected, stable reports, report-only output unchanged. |
 | Graph and private folding | Same results with sharing off and on. One proven private body, distinct controls, preserved entry identities and no missing live imports. Test duplicate paths, diamonds, cycles, forced hash collisions and input order permutations that preserve initialization. |
-| Language coverage | JS and TS closures with independent captures, live module bindings and distinct function objects. C# delegates, statics and exceptions. Pascal, GDScript, Python, Lua and Luau numeric pairs through the same shared pass. Track unsupported features explicitly. |
+| Language coverage | JS and TS closures with independent captures, live module bindings and distinct function objects. Pascal, GDScript, Python, Lua and Luau numeric pairs through the same shared pass. Track unsupported features explicitly. |
 | Data and generics | Live and dead metadata controls, independent mutation, GC during calls, distinct generic statics and correct reflection results. A rejection never counts as sharing. |
 | Target rollout | Start with host, DS ARM9 and big-endian GameCube. Track each of the [eleven targets](portable-runtime.md#console-matrix) independently. Verify each target's actual SDK link. Report CPU model, emulator and physical hardware results separately. |
 
@@ -318,8 +290,7 @@ Keep host compiler cost separate from target cost.
 
 ### Proposed promotion thresholds
 
-Start with the existing [multi-language movement](../examples/console-gc/game/game.json)
-and [C# physics](../examples/console-gc/game/vectors.json) fixtures. These are
+Start with the existing [multi-language movement](../examples/console-gc/game/game.json) fixtures. These are
 integration controls. Before changing defaults, add a pinned real application
 workload, such as an Ember gameplay module with its actual host imports.
 Record its revision, export manifest, inputs and expected results. If there

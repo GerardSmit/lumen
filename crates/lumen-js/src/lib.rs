@@ -38,6 +38,8 @@ mod embed_clone;
 #[cfg(feature = "embed")]
 mod embed_realms;
 mod eval;
+#[cfg(feature = "compiler")]
+mod ir;
 mod native_ops;
 /// The engine's size-class caching allocator — allocation-bound workloads (one refcounted box
 /// per JS object/scope) run 15-30% faster than on the system allocator. NOT registered here: a
@@ -476,12 +478,10 @@ impl Default for Engine {
 }
 
 /// With the last engine on this thread gone, drop the thread-local caches that still hold strong
-/// handles to its strings, symbols, layouts and parsed sources, so the final collection is not
-/// pinned by them. All of them are pure caches or registries that a new engine resets.
+/// handles to its strings, symbols and parsed sources, so the final collection is not pinned by
+/// them. All of them are pure caches or registries that a new engine resets.
 fn release_thread_realm_roots() {
     interpreter::sym_for_reset();
-    #[cfg(feature = "compiler")]
-    interpreter::bindings::clear_copy_layouts();
     drop(interpreter::stack_trace::take_parsed_source());
 }
 

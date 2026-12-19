@@ -28,7 +28,7 @@ impl Context {
     }
 
     fn t_keying(&self, on: &Value, key: &Value) -> Option<Keying> {
-        if let Some(own) = on.with_table(|t| t.keys.clone()) {
+        if let Some(own) = on.read_table(|t| t.keys.clone()) {
             if !own.is_nil() {
                 return own.with_table(|k| match (k.items.first(), k.items.get(1)) {
                     (Some(hash), Some(equal)) => Some(Keying { hash: hash.clone(), equal: equal.clone(), free: true }),

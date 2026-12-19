@@ -1,6 +1,0 @@
-{
-  "functions": {
-    "predict": ["../csharp/bin/Release/net8.0/Scene.dll", "Physics::lumen_predict", ["const {F32,F32,F32}*", "const {F32,F32,F32}*", "F32", "out {F32,F32,F32}*"], "void"],
-    "tick": ["../csharp/bin/Release/net8.0/Scene.dll", "Physics::lumen_tick", ["{F32,F32,F32,F32,F32,F32,F32,F32}*", "F32", "I32"], "void"]
-  }
-}

@@ -4,11 +4,16 @@
 //! producer put them. Keep the permutation, never the object's values or a pointer into it.
 //! Each cache belongs to one shape-id domain, just like a property inline cache.
 
-use super::entry_vec::RECORD_SLOTS;
-use std::cell::Cell;
+use core::cell::Cell;
+use core::mem::size_of;
 
+#[cfg(feature = "hosted")]
 mod numeric;
+#[cfg(feature = "hosted")]
 pub use numeric::{Number, NumericRecord};
+
+/// Width of a small record in the inline tail of an entry vector, in value words.
+pub const RECORD_SLOTS: usize = 4;
 
 /// A one-byte key in the disjoint set of odd identities. Longer string keys
 /// can use aligned handles. See the JIT's `record::string_identity`.
@@ -22,7 +27,7 @@ pub fn byte_key(byte: u8) -> usize {
 /// pass `None` and resolve against the live keys. A hash is never a proof of identity.
 #[derive(Clone, Copy)]
 pub struct Source {
-    pub shape: Option<u32>,
+    pub shape: Option<u64>,
     pub len: usize,
     pub packed: bool,
 }
@@ -90,7 +95,7 @@ pub struct Templates<K: 'static, T>([Option<(&'static [K], T)>; RECORD_SLOTS - 1
 
 impl<K: 'static, T> Default for Templates<K, T> {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| None))
+        Self(core::array::from_fn(|_| None))
     }
 }
 
@@ -105,7 +110,7 @@ impl<K: 'static, T> Templates<K, T> {
             return None;
         }
         let entry = &mut self.0[names.len() - 2];
-        if !matches!(entry, Some((old, _)) if std::ptr::eq(*old, names)) {
+        if !matches!(entry, Some((old, _)) if core::ptr::eq(*old, names)) {
             #[cold]
             fn prepare_cold<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
                 f()
@@ -135,7 +140,7 @@ pub fn literal<V, W: Copy + Default>(
             words[i] = word;
         } else {
             let mut fields: [Option<V>; RECORD_SLOTS] =
-                std::array::from_fn(|j| (j < i).then(|| unpack(words[j])));
+                core::array::from_fn(|j| (j < i).then(|| unpack(words[j])));
             fields[i] = Some(v);
             for (dst, v) in fields[i + 1..n].iter_mut().zip(values) {
                 *dst = Some(v);
@@ -152,7 +157,7 @@ const WAYS: usize = 16;
 #[derive(Clone, Copy, Default)]
 struct Plan {
     layout: usize,
-    shape: u32,
+    shape: u64,
     len: u8,
     missing: u8,
     // Live inline slots covered by the consumer, independent of aliases.
@@ -162,7 +167,7 @@ struct Plan {
 
 impl Plan {
     #[inline]
-    fn matches(self, shape: u32, layout: usize, len: usize) -> bool {
+    fn matches(self, shape: u64, layout: usize, len: usize) -> bool {
         self.layout == layout && self.shape == shape && self.len as usize == len
     }
 }
@@ -180,7 +185,7 @@ impl RecordCache {
     #[inline]
     pub fn read<K: 'static, const N: usize>(
         &self,
-        shape: u32,
+        shape: u64,
         fields: &'static [K],
         find: impl Fn(&K) -> Option<usize>,
         read: impl Fn(usize) -> Option<f64>,
@@ -221,7 +226,9 @@ impl RecordCache {
             // Two ways per set. Keep the first probe as cheap as a direct map.
             // Two declarations used together (e.g. vector and quaternion) can
             // land on the same index depending on the linker and shape order.
-            let index = ((layout >> 4) ^ (layout >> 9) ^ shape as usize) % WAYS;
+            // Shape addresses are aligned: fold their higher bits in.
+            let id = shape as usize;
+            let index = ((layout >> 4) ^ (layout >> 9) ^ id ^ (id >> 4)) % WAYS;
             let first = self.0[index].get();
             if first.matches(shape, layout, N) {
                 first
@@ -263,7 +270,7 @@ impl RecordCache {
     fn fill<K>(
         &self,
         index: usize,
-        shape: u32,
+        shape: u64,
         layout: usize,
         fields: &[K],
         find: impl Fn(&K) -> Option<usize>,
@@ -278,7 +285,7 @@ impl RecordCache {
 
     #[inline]
     fn resolve<K>(
-        shape: u32,
+        shape: u64,
         layout: usize,
         fields: &[K],
         find: impl Fn(&K) -> Option<usize>,
@@ -506,7 +513,8 @@ mod tests {
         static FIELDS: [usize; 2] = [0, 1];
         let cache = RecordCache::default();
         for i in [0, 1, 0, 1, 2, 0, 2, 1, 0] {
-            let shape = 1 + i * WAYS as u32;
+            // Aligned like the addresses of shapes, and all in one way.
+            let shape = u64::from(1 + i * WAYS as u32) << 8;
             let fields = match i {
                 0 => [Some(0), Some(1)],
                 1 => [Some(1), Some(0)],

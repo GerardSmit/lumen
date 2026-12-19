@@ -25,6 +25,7 @@ pub mod collect;
 pub mod heap;
 pub mod image;
 pub mod import;
+pub(crate) mod ir;
 pub mod iter;
 pub mod jump;
 pub mod lexer;

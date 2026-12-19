@@ -9,8 +9,8 @@ belong to the test harness. They define no public game API. See the
 its velocity on impact. [damp.py](game/damp.py) changes its velocity. Both
 functions work on the same actor. [check.c](game/check.c) keeps one player
 alive while a temporary actor is collected. TypeScript, Lua, Luau,
-GDScript, Pascal and C# then advance the player in turn. Finally, all
-eight inputs simulate a collision between the player and a second actor.
+GDScript and Pascal then advance the player in turn. Finally, all
+seven inputs simulate a collision between the player and a second actor.
 The actors exchange velocities and move for the rest of the frame.
 
 The fixture specifies the field order in [game.json](game/game.json).
@@ -23,11 +23,8 @@ All compilation happens on the development machine.
 
 Use the [build prerequisites](README.md#build-and-run-the-cpu-checks).
 Run from the repository root. Add `.exe` to the Lumen CLI path on Windows.
-This example needs .NET 8 or later on the build machine to produce the CIL
-input. A smaller fixture can omit that input.
 
 ```sh
-dotnet build examples/console-gc/csharp/Scene.csproj -c Release -m:2
 python -B examples/console-gc/library.py --lumen target/debug/lumen-cli \
   --out target/game/exports --only ds gc wii
 ```
@@ -37,44 +34,6 @@ The result is a shared `target/game/exports/game.h` and, for example,
 and [console_gc.h](console_gc.h). It links against `game.o` and the test
 archive `liblumen_scene.a` built with `check.py --client`. A standalone
 math check can instead pass an ordinary C array of the declared length.
-
-## Check the C# struct ABI
-
-[Physics.cs](csharp/Physics.cs) updates a position and velocity, resolves a
-floor collision and returns a prediction by value. The private integration
-helper deliberately keeps its call boundary. The actor owns the eight
-`float` values of `BodyState`, including a floor and a restitution factor.
-No managed reference is stored in this payload.
-
-After building Scene.dll above, run the following from the repository root.
-
-```sh
-python -B examples/console-gc/library.py --lumen target/debug/lumen-cli \
-  --manifest examples/console-gc/game/vectors.json --test examples/console-gc/game/vectors.c \
-  --out target/game/vectors --only ds 3ds
-python -B examples/console-gc/check.py --target-dir target/game/probes \
-  --game target/game/vectors --only ds 3ds
-```
-
-The second command uses the [CPU model prerequisites](README.md) and needs
-no console SDK. It verifies the client and game object digests, links them
-with the target GC and runs the client on ARM946E-S and ARM11. Expect 67
-game calls per CPU, including the prediction and a zero-step update.
-
-The [manifest](game/vectors.json) uses `const {F32,F32,F32}*` for each
-copied vector and a final `out {F32,F32,F32}*` with a `void` return for
-the prediction. Mutable references such as the body passed to `tick` use
-a bare `{...}*`. A uniform layout produces a typed C pointer. A mixed layout
-produces `void *` with a layout comment in the generated header.
-
-[The C client](game/vectors.c) uses `lumen_scene_open_bytes` to reserve
-32 bytes per actor and `lumen_actor_storage` to borrow exactly that size.
-The fixture accepts 1 to 512 bytes and provides eight-byte alignment. Keep the
-actor rooted across the call and take a fresh borrow after every collection
-step. The client writes the prediction in place, drops an actor cycle and
-runs another 128 steps across 64 frames. Follow the [console test
-instructions](#run-the-game-as-a-console-test) with the vector output directory
-and rebuild the scene archives when changing the C API.
 
 ## Define a test case
 
@@ -189,8 +148,7 @@ int collide(lumen_scene *scene, lumen_actor *player, double dt) {
 If `player` links to itself, the two arguments refer to the same array.
 The example deliberately permits both updates to affect that array.
 Check `other != player` as well if your game should ignore self-collisions.
-For Pascal, use `var` parameters of the same record type. For CIL, use
-the same class for both arguments.
+For Pascal, use `var` parameters of the same record type.
 
 ## Run the game as a console test
 

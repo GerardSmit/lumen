@@ -13,16 +13,6 @@ macro_rules! math {
             }
         )+
 
-        #[cfg(feature = "aot-builtins")]
-        pub fn $group(name: &str) -> Option<(&'static str, usize)> {
-            match name {
-                $(stringify!($name) => Some((
-                    concat!("lumen_math_", stringify!($name)),
-                    [$(stringify!($x)),+].len(),
-                )),)+
-                _ => None,
-            }
-        }
     };
     (@body $name:ident($($x:ident),+) => $body:expr) => { $body };
     (@body $name:ident($($x:ident),+)) => { libm::$name($($x),+) };

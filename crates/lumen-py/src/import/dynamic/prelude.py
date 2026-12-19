@@ -7,6 +7,7 @@ _keys = __keys
 _cell_get = __cell_get
 _super_get = __super_get
 _allocate = __allocate
+_typecode = __typecode
 __ready = False
 # Defined at the end of the prelude, which already tests for them.
 bytes = bytearray = memoryview = None
@@ -14,6 +15,21 @@ bytes = bytearray = memoryview = None
 
 def __is_class(x):
     return __typecode(x) == 25 and __class_name(x) is not None
+
+
+# Calls that pass `**` use it, from the first class the prelude makes on.
+def __kw_merge(d, other, f):
+    # A plain dict is read directly: the prelude defines its methods later.
+    if __typecode(other) == 18:
+        keys = _keys(other)
+    elif hasattr(other, "keys"):
+        keys = other.keys()
+    else:
+        raise TypeError(f"{getattr(f, '__qualname__', 'function')}() argument after ** must be a mapping, not {type(other).__name__}")
+    for k in keys:
+        if k in d:
+            raise TypeError(f"{getattr(f, '__qualname__', 'function')}() got multiple values for keyword argument '{k}'")
+        d[k] = other[k]
 
 
 __class_meta(object, type)
@@ -36,6 +52,49 @@ def __inplace_op(op, a, b):
     if r is NotImplemented:
         return None
     return (r,)
+
+
+def __matmul(a, b):
+    ta, tb = type(a), type(b)
+    f = __getattr(ta, "__matmul__", None)
+    g = None if ta is tb else __getattr(tb, "__rmatmul__", None)
+    if g is not None and issubclass(tb, ta) and g is not __getattr(ta, "__rmatmul__", None):
+        r = g(b, a)
+        if r is not NotImplemented:
+            return r
+        g = None
+    if f is not None:
+        r = f(a, b)
+        if r is not NotImplemented:
+            return r
+    if g is not None:
+        r = g(b, a)
+        if r is not NotImplemented:
+            return r
+    raise TypeError(f"unsupported operand type(s) for @: '{ta.__name__}' and '{tb.__name__}'")
+
+
+def __imatmul(a, b):
+    f = __getattr(type(a), "__imatmul__", None)
+    if f is not None:
+        r = f(a, b)
+        if r is not NotImplemented:
+            return r
+    try:
+        return __matmul(a, b)
+    except TypeError:
+        raise TypeError(
+            f"unsupported operand type(s) for @=: '{type(a).__name__}' and '{type(b).__name__}'"
+        ) from None
+
+
+def __pos(x):
+    f = __getattr(type(x), "__pos__", None)
+    if f is not None:
+        return f(x)
+    if isinstance(x, (int, float, complex)):
+        return -(-x)
+    raise TypeError(f"bad operand type for unary +: '{type(x).__name__}'")
 
 
 def __slice_key(start, stop, step):
@@ -302,7 +361,9 @@ def __type_new(mcs, name, bases=None, ns=None, **kw):
     if "__doc__" not in ns:
         __rawset(cls, "__doc__", None)
     for s in slot_names:
-        __rawset(cls, s, _Slot(s))
+        member = _Slot(s)
+        __class_flags(member, 128)
+        __rawset(cls, s, member)
     flags = 1 if closed else 0
     for b in real:
         flags |= __class_flags(b) & 8
@@ -524,12 +585,21 @@ def __chain(e, prev):
             pass
 
 
+def __context(mgr, is_async):
+    enter, exit = ("__aenter__", "__aexit__") if is_async else ("__enter__", "__exit__")
+    t = type(mgr)
+    if __getattr(t, enter, None) is None or __getattr(t, exit, None) is None:
+        what = "asynchronous context manager" if is_async else "context manager"
+        raise TypeError(f"'{t.__name__}' object does not support the {what} protocol")
+    return (getattr(mgr, exit), getattr(mgr, enter))
+
+
 def __with_exit(exit, exc):
     global __handled
     saved = __handled
     __handled = exc
     try:
-        return exit(type(exc), exc, None)
+        return exit(type(exc), exc, getattr(exc, "__traceback__", None))
     finally:
         __handled = saved
 
@@ -647,7 +717,7 @@ class _Slot:
         if obj is None:
             return self
         if not _hasown(obj, self._name):
-            raise AttributeError(self._name)
+            raise AttributeError("'" + type(obj).__name__ + "' object has no attribute '" + self._name + "'")
         return _rawget(obj, self._name)
 
     def __set__(self, obj, value):
@@ -655,7 +725,7 @@ class _Slot:
 
     def __delete__(self, obj):
         if not _raw_remove(obj, self._name):
-            raise AttributeError(self._name)
+            raise AttributeError("'" + type(obj).__name__ + "' object has no attribute '" + self._name + "'")
 
 
 class _Cell:
@@ -768,7 +838,7 @@ class super:
         try:
             return _super_get(_rawget(self, "_t"), o, name)
         except AttributeError:
-            inner = _rawget(o, "\x00v") if __typecode(o) == 25 else None
+            inner = _rawget(o, "\x00v") if _typecode(o) == 25 else None
             if inner is None:
                 raise
             return getattr(inner, name)
@@ -1467,10 +1537,10 @@ def __l_sort(l, key=None, reverse=False):
 
 
 def __d_popitem(d):
-    for k in d.keys():
-        v = d.pop(k)
-        return (k, v)
-    raise KeyError("popitem(): dictionary is empty")
+    if not d:
+        raise KeyError("popitem(): dictionary is empty")
+    k = list(d)[-1]
+    return (k, d.pop(k))
 
 
 def __dict_fromkeys(keys, value=None):

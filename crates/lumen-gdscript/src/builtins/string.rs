@@ -575,8 +575,6 @@ fn regex_lite_ci(what: &str) -> String {
 /// `String` static functions (`String.num`, `String.chr`).
 #[lumen_bind::module(name = "String.static")]
 pub mod string_statics {
-    use super::*;
-
     #[op]
     pub fn num(number: f64, #[default(-1)] decimals: i64) -> String {
         lumen_common::float::text::format_trimmed(number, usize::try_from(decimals).ok())

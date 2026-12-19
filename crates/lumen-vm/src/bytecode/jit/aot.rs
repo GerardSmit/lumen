@@ -390,8 +390,6 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
                 _keep: Box::new(keep.clone()),
                 entry,
                 log_image_entry: std::cell::Cell::new(super::log_enabled()),
-                #[cfg(feature = "llvm")]
-                llvm: false,
                 trace: false,
                 next_trace: Default::default(),
                 osr: u.osr,

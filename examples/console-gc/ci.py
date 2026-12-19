@@ -16,7 +16,7 @@ import run_tests
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-LANGUAGES = "js,py,luau,gdscript,pascal,cil,typed"
+LANGUAGES = "js,py,luau,gdscript,pascal,typed"
 TEST262_DIRS = ["annexB", "built-ins", "harness", "intl402", "language", "staging"]
 
 
@@ -74,7 +74,7 @@ def run_hosted(args, base):
 
 def prepare(args, base, platforms):
     if not args.from_archives or not (args.gc_only or args.cases):
-        extra = {"number-map": "llvm-number-map", "array-sum": "llvm-linq",
+        extra = {"number-map": "llvm-number-map",
                  "calls": "llvm-control", "suspension": "llvm-delegation",
                  "integer-output": "llvm-output,llvm-fnptr,llvm-stream", "ecma-math": "llvm-builtins,llvm-script",
                  "dynamic": "llvm-dynamic", "dynamic-codecs": "llvm-dynamic", "dynamic-compress": "llvm-dynamic", "dynamic-digest": "llvm-dynamic", "dynamic-decimal": "llvm-dynamic"}
@@ -95,8 +95,6 @@ def prepare(args, base, platforms):
     if args.gc_only or args.cases:
         return args.cases or [None]
     suites = args.suite or [HERE / "cases/suite.json"]
-    if not args.suite:
-        run("dotnet", "build", HERE / "csharp/Scene.csproj", "-c", "Release", "-v:q", timeout=300)
     if args.test262:
         features = "console,lumen-js/gc-minimal" if args.hosted_test262 else "console"
         runner = args.test262_runner or host_tool(base, "test262-runner", "--features", features,

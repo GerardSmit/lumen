@@ -30,17 +30,16 @@ class Suite:
             yield Probe(language, name, service, param, source, self)
 
     def verify_controls(self, folder, lumen, sources, language):
-        dll = sources / features.DLL
         if self.name == "suspension":
-            self.adapter.negative(folder, lumen, dll, language)
+            self.adapter.negative(folder, lumen, language)
         elif self.name == "calls":
             if language == "javascript":
                 self.adapter.prepare_controls(folder, lumen)
                 self.adapter.controls(folder)
-            self.adapter.rejections(folder, lumen, dll, sources, language)
+            self.adapter.rejections(folder, lumen, sources, language)
             self.adapter.extra_rejections(folder, lumen, language)
         else:
-            self.adapter.negative(folder, lumen, dll, sources, language)
+            self.adapter.negative(folder, lumen, sources, language)
 
 
 @dataclass(frozen=True)
@@ -62,14 +61,12 @@ class Probe:
         return f"{group}_{self.language}_{self.name}"
 
     def source(self, folder, sources):
-        if self.language == "cil":
-            return sources / features.DLL
         root = folder if self.param else sources
         return root / (self.name + "." + LANGUAGES[self.language])
 
     def compile(self, folder, lumen, sources):
         path = self.source(folder, sources)
-        options = dict(entry=self.name if self.language == "cil" else "probe",
+        options = dict(entry="probe",
                        symbol=self.symbol, managed=True, params=["f64", "f64"])
         if self.param:
             if self.script is not None:
@@ -153,8 +150,8 @@ def load(folder, sources, suite, language, build):
     error = stamp["controls_error"]
     if stamp != inventory(folder, suite, language, build, rows, error):
         raise ValueError(f"{language}: stale {suite.name} build, ABI or bitcode")
-    if suite.name != "suspension" or language == "cil":
-        # Reuse the scalar job's source and assembly identity checks.
+    if suite.name != "suspension":
+        # Reuse the scalar job's source identity checks.
         selected = {job.name for job in suite.probes(language) if rows[job.label]["status"] == "exported"}
         if selected:
             list(features.fixtures(sources, language, fresh=False, only=selected))

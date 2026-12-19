@@ -13,21 +13,14 @@ doctest = false
 workspace = true
 
 [features]
-default = ["jit", "llvm"]
+default = ["jit"]
 jit = ["lumen-vm/jit"]
-llvm = ["jit", "lumen-vm/llvm"]
-aot-dynamic = ["aot-lowering", "lumen-vm/aot-dynamic-lowering"]
-aot-lowering = ["llvm", "lumen-vm/aot-lowering"]
-aot-builtins = ["llvm", "lumen-vm/aot-builtins"]
-aot-integers = ["llvm", "lumen-vm/aot-integers"]
-# Pascal stream procedures use the scalar compiler for integer expressions.
-aot-stream = ["aot-integers", "lumen-vm/aot-stream"]
-aot-control = ["aot-lowering", "lumen-vm/aot-control"]
+aot-dynamic = ["jit", "lumen-vm/aot-dynamic-lowering"]
 gc-embedded = ["lumen-vm/gc-embedded"]
 gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 
 [dependencies]
-lumen-bind = { path = "../lumen-bind", features = ["types"] }
+lumen-bind = { path = "../lumen-bind", features = ["types", "signature"] }
 lumen-common = { path = "../lumen-common", default-features = false, features = ["mt19937"] }
 lumen-os = { path = "../lumen-os", default-features = false }
-lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted"] }
+lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted", "ir"] }

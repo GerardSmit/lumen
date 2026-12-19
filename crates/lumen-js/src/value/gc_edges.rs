@@ -75,6 +75,35 @@ fn visit_object_head<V: Visitor<Object>>(object: &Object, v: &mut V) {
                 }
             }
         }
+        Callable::Cell(value) => {
+            if let Some(p) = value.obj_ptr() {
+                // SAFETY: a packed object word is a live handle; it is only borrowed.
+                v.strong(&ManuallyDrop::new(unsafe { Gc::from_raw(p) }));
+            }
+        }
+        Callable::Iterator(parts) => {
+            for part in parts.iter() {
+                if let Value::Obj(object) = part {
+                    v.strong(object);
+                }
+            }
+        }
+        // Function objects that share a body (a proxy of a function) share one reference per
+        // captured variable, so none of them may count it.
+        #[cfg(feature = "compiler")]
+        Callable::User(user) => {
+            let Some(body) = &user.body else { return };
+            let owned = std::rc::Rc::strong_count(body) == 1;
+            for captured in body.upvals.iter() {
+                if let Value::Obj(object) = captured {
+                    if owned {
+                        v.strong(object);
+                    } else {
+                        v.reach(object);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }

@@ -1,5 +1,0 @@
-{ X = 1, Y = s } True False True False
-y,x
-{ X = 1, Z = 3 }
-{ X = 5, Y = s }
-True

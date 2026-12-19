@@ -22,11 +22,11 @@ impl Context {
     ) -> Res<Option<R>> {
         let mut cur = start.clone();
         for _ in 0..MAX_CHAIN {
-            let Some((next, linear)) = cur.with_table(|t| (t.proto.clone(), t.linear.len())) else { return Ok(None) };
+            let Some((next, linear)) = cur.read_table(|t| (t.proto.clone(), t.linear.len())) else { return Ok(None) };
             if let Some(r) = visit(&cur)? { return Ok(Some(r)); }
             if linear > 0 {
                 for i in 0..linear {
-                    let Some(base) = cur.with_table(|t| t.linear.get(i).cloned()).flatten() else { break };
+                    let Some(base) = cur.read_table(|t| t.linear.get(i).cloned()).flatten() else { break };
                     if let Some(r) = visit(&base)? { return Ok(Some(r)); }
                 }
                 return Ok(None);
@@ -40,10 +40,10 @@ impl Context {
     pub(super) fn t_walk_from<R>(
         &self, on: &Value, mut visit: impl FnMut(&Value) -> Res<Option<R>>,
     ) -> Res<Option<R>> {
-        let Some((proto, linear)) = on.with_table(|t| (t.proto.clone(), t.linear.len())) else { return Ok(None) };
+        let Some((proto, linear)) = on.read_table(|t| (t.proto.clone(), t.linear.len())) else { return Ok(None) };
         if linear == 0 { return self.t_walk(&proto, visit); }
         for i in 0..linear {
-            let Some(base) = on.with_table(|t| t.linear.get(i).cloned()).flatten() else { break };
+            let Some(base) = on.read_table(|t| t.linear.get(i).cloned()).flatten() else { break };
             if let Some(r) = visit(&base)? { return Ok(Some(r)); }
         }
         Ok(None)
@@ -62,7 +62,21 @@ impl Context {
 
     pub(super) fn t_own_prop(&self, class: &Value, key: &Value, hash: u64) -> Option<Prop> {
         let me = class.handle()?;
-        class.with_table(|t| if t.map.is_empty() { None } else { t.find_prop(hash, |k| self.t_same(me, k, key)) }).flatten()
+        let hint = self.name_hint(key).map(|(_, hint)| &hint.field);
+        let known = class.read_table(|t| match hint {
+            _ if t.bare() => Some(None),
+            Some(at) => t.plain_at(at.get() as usize, key).map(|v| Some(Prop::Plain(v))),
+            None => Some(t.find_prop(hash, |k| self.t_same(me, k, key))),
+        })?;
+        if let Some(found) = known { return found; }
+        let hint = hint?;
+        let (at, adopt, prop) = class.read_table(|t| {
+            let at = t.find(hash, |k| self.t_same(me, k, key))?;
+            hint.set(at as u32);
+            Some((at, key.is_text() && !t.key_is(at, key), t.prop(at)))
+        }).flatten()?;
+        if adopt { class.adjust_table(|t| t.adopt_key(at, key)); }
+        prop
     }
 
     pub(super) fn t_is_function(&self, v: &Value) -> bool {
@@ -84,6 +98,21 @@ impl Context {
         }
     }
 
+    /// The function a method call on `on` reaches, unbound, when the read would bind `on` to it as
+    /// its first argument: an unbound function on the prototypes, where `on` holds no field of
+    /// that name and its holder takes over no reads and has no members. None otherwise.
+    pub(super) fn t_plain_method(&self, on: &Value, name: &Value) -> Res<Option<Value>> {
+        if on.table_kind() != Some(abi::OBJECT) || !self.rules().has(Rules::BINDS_METHODS) { return Ok(None); }
+        if self.t_guard(on, abi::OBJECT) & (GUARD_READ | GUARD_MEMBERS) != 0 { return Ok(None); }
+        if !matches!(self.t_raw(on, abi::OBJECT, name)?, Raw::Absent) { return Ok(None); }
+        let hash = self.hash(name)?;
+        let found = self.t_walk_from(on, |class| Ok(self.t_own_prop(class, name, hash)))?;
+        Ok(match found {
+            Some(Prop::Plain(f)) if f.with_function(|g| g.unbound()) == Some(true) => Some(f),
+            _ => None,
+        })
+    }
+
     /// A member found on a prototype or a class, as a read of `on` presents it: its `MemberRead`
     /// role runs, and a function binds the receiver unless the receiver is a class.
     pub(super) fn t_member(&self, on: &Value, kind: u32, v: Value, want: Want) -> Res<Value> {
@@ -101,7 +130,7 @@ impl Context {
 
     /// The table whose roles apply to `on`: the prototype of an object, the metaclass of a class.
     pub(in crate::managed::dynamic) fn t_holder(&self, on: &Value, kind: u32) -> Value {
-        on.with_table(|t| if kind == abi::CLASS { t.meta.clone() } else { t.proto.clone() }).unwrap_or(Value::NIL)
+        on.read_table(|t| if kind == abi::CLASS { t.meta.clone() } else { t.proto.clone() }).unwrap_or(Value::NIL)
     }
 
     /// The function a role is spelled as, found from `start` itself on.
@@ -148,12 +177,12 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_guard(&self, on: &Value, kind: u32) -> u8 {
         let holder = self.t_holder(on, kind);
         let epoch = self.state().epoch.get();
-        match holder.with_table(|t| t.guard) {
+        match holder.read_table(|t| t.guard) {
             None => 0,
             Some((seen, bits)) if seen == epoch => bits,
             Some(_) => {
                 let bits = self.t_scan_guard(&holder);
-                holder.with_table(|t| t.guard = (epoch, bits));
+                holder.adjust_table(|t| t.guard = (epoch, bits));
                 bits
             }
         }
@@ -172,14 +201,14 @@ impl Context {
                 if !self.t_default_role(&v) { bits |= bit; }
             }
         }
-        let members = self.t_walk(holder, |c| Ok(c.with_table(|t| t.flags & HAS_MEMBERS != 0).filter(|has| *has).map(drop)));
+        let members = self.t_walk(holder, |c| Ok(c.read_table(|t| t.flags & HAS_MEMBERS != 0).filter(|has| *has).map(drop)));
         if matches!(members, Ok(Some(()))) { bits |= GUARD_MEMBERS; }
         bits
     }
 
     /// A member among the holders of the roles of `on` named `key`: found through the prototypes of an
     /// object, through the metaclass of a class.
-    fn t_find_member(&self, on: &Value, kind: u32, key: &Value) -> Res<Option<Value>> {
+    pub(super) fn t_find_member(&self, on: &Value, kind: u32, key: &Value) -> Res<Option<Value>> {
         let hash = self.hash(key)?;
         let found = if kind == abi::CLASS {
             let meta = self.t_holder(on, kind);
@@ -194,6 +223,11 @@ impl Context {
         }
     }
 
+    /// Whether a member stands for the receiver's own entry, see [`OWN_MEMBER`].
+    pub(super) fn own_member(&self, member: &Value) -> bool {
+        member.read_table(|t| t.flags & OWN_MEMBER != 0) == Some(true)
+    }
+
     /// The member named `key` and the function of `role`, when the member has that role.
     pub(super) fn t_member_role(&self, on: &Value, kind: u32, key: &Value, role: Hook) -> Res<Option<(Value, Value)>> {
         let Some(member) = self.t_find_member(on, kind, key)? else { return Ok(None) };
@@ -204,6 +238,9 @@ impl Context {
     /// The value of a member that takes priority over the receiver's own entries.
     pub(super) fn t_data_member(&self, on: &Value, kind: u32, key: &Value) -> Res<Option<Value>> {
         let Some(member) = self.t_find_member(on, kind, key)? else { return Ok(None) };
+        if self.own_member(&member) {
+            if let Raw::Plain(v) = self.t_raw(on, kind, key)? { return Ok(Some(v)); }
+        }
         let (Some(read), true) = (
             self.hook(&member, Hook::MemberRead),
             self.hook(&member, Hook::MemberWrite).is_some() || self.hook(&member, Hook::MemberErase).is_some(),
@@ -236,7 +273,7 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_class_label(&self, on: &Value) -> String {
         let kind = on.table_kind().unwrap_or(abi::OBJECT);
         let named = if kind == abi::CLASS { on.clone() } else { self.t_holder(on, kind) };
-        named.with_table(|t| t.name.clone())
+        named.read_table(|t| t.name.clone())
             .filter(Value::is_text)
             .and_then(|n| self.display(&n, false).ok())
             .unwrap_or_else(|| self.kind_name(on))
@@ -256,7 +293,7 @@ impl Context {
 
     /// Note a store into a class: members with write roles and field overrides change what instances do.
     pub(in crate::managed::dynamic) fn t_note_class_store(&self, class: &Value, key: &Value, value: &Value) {
-        let member = value.table_kind() == Some(abi::OBJECT)
+        let member = value.read_table(|t| t.kind == abi::OBJECT && t.flags & OWN_MEMBER == 0) == Some(true)
             && (self.hook(value, Hook::MemberWrite).is_some() || self.hook(value, Hook::MemberErase).is_some());
         if member { class.with_table(|t| t.flags |= HAS_MEMBERS); }
         let named = key.is_text() && [Hook::FieldRead, Hook::FieldWrite, Hook::FieldErase, Hook::Call].iter().any(|h| {
@@ -301,10 +338,14 @@ impl Context {
         if call { Ok(Some(Value::plain(Word { bits: native.word().bits | abi::NATIVE_METHOD, ..native.word() }))) } else { self.t_bind(&native, on).map(Some) }
     }
 
-    /// The library method of a value without fields of its own, to call with a receiver.
+    /// The library method of a value without fields of its own, to call with a receiver. Where
+    /// fields are keys, a table without keyed entries has none of its own, and nothing it inherits
+    /// answers before the library unless the language has prototypes.
     pub(super) fn t_library_method(&self, on: &Value, name: &Value) -> Res<Option<Value>> {
-        if on.tag() != abi::REF || self.rules().has(Rules::FIELDS_ARE_KEYS) || !name.is_text() { return Ok(None); }
-        if !on.is_text() && !on.table_kind().is_some_and(|k| !fielded(k)) { return Ok(None); }
+        let rules = self.rules();
+        let keys = rules.has(Rules::FIELDS_ARE_KEYS);
+        if !abi::compound(on.tag()) || keys && rules.has(Rules::PROTOTYPE_FIELD) || !name.is_text() { return Ok(None); }
+        if !on.is_text() && on.read_table(|t| !fielded(t.kind) && (!keys || t.keyless())) != Some(true) { return Ok(None); }
         Ok(self.t_method_word(on, name)?.filter(|word| word & abi::PROPERTY == 0).map(|id| {
             let native = Word::native(id);
             Value::plain(Word { bits: native.bits | abi::NATIVE_METHOD, ..native })
@@ -315,18 +356,37 @@ impl Context {
     /// the module global `\0builtin<kind>` holds.
     fn t_extension(&self, on: &Value, name: &Value, call: bool) -> Res<Option<Value>> {
         if !self.rules().has(Rules::PROTOTYPE_FIELD) { return Ok(None); }
-        let Some(kind) = receiver_kind(on).filter(|&k| k != abi::ON_OBJECT) else { return Ok(None) };
-        let globals = self.state().globals.clone();
-        if globals.table_kind().is_none() || on.same(&globals) { return Ok(None); }
-        let key = self.new_text(&alloc::format!("\0builtin{kind}"))?;
-        let Some(table) = self.raw_get(&globals, &key)? else { return Ok(None) };
-        if table.table_kind().is_none() { return Ok(None); }
-        let Some(found) = self.raw_get(&table, name)? else { return Ok(None) };
-        if !self.is_callable(&found) { return Ok(Some(found)); }
-        if call { Ok(Some(found)) } else { self.t_bind(&found, on).map(Some) }
+        let Some(kind) = receiver_kind(on) else { return Ok(None) };
+        if on.same(&self.state().globals) { return Ok(None); }
+        for table in self.t_builtin_prototypes(on, kind)?.into_iter().flatten() {
+            let Some(found) = self.raw_get(&table, name)? else { continue };
+            let native = found.tag() == abi::NATIVE && !call;
+            return if native { self.t_bind(&found, on).map(Some) } else { Ok(Some(found)) };
+        }
+        Ok(None)
     }
 
-    fn t_method_word(&self, on: &Value, name: &Value) -> Res<Option<u32>> {
+    /// The tables of what the program added to the kind of `on`, and to objects, which all kinds
+    /// inherit from. An object made without a prototype has none.
+    fn t_builtin_prototypes(&self, on: &Value, kind: u8) -> Res<[Option<Value>; 2]> {
+        if on.read_table(|t| t.proto.tag() == abi::NULL) == Some(true) { return Ok([None, None]); }
+        let globals = self.state().globals.clone();
+        if globals.table_kind().is_none() || matches!(kind, abi::ON_NIL | abi::ON_NULL) { return Ok([None, None]); }
+        let table = |kind: u8| -> Res<Option<Value>> {
+            let key = self.new_text(&alloc::format!("\0builtin{kind}"))?;
+            Ok(self.raw_get(&globals, &key)?.filter(|t| t.table_kind().is_some()))
+        };
+        Ok([if kind == abi::ON_OBJECT { None } else { table(kind)? }, table(abi::ON_OBJECT)?])
+    }
+
+    /// Whether `proto` is what a value without a prototype of its own inherits from.
+    fn t_is_builtin_prototype(&self, v: &Value, proto: &Value) -> Res<bool> {
+        if v.tag() != abi::REF || v.is_text() { return Ok(false); }
+        let Some(kind) = receiver_kind(v) else { return Ok(false) };
+        Ok(self.t_builtin_prototypes(v, kind)?.iter().flatten().any(|t| t.same(proto)))
+    }
+
+    pub(super) fn t_method_word(&self, on: &Value, name: &Value) -> Res<Option<u32>> {
         let Some(kind) = receiver_kind(on) else { return Ok(None) };
         let found = &self.state().module.found;
         // A constant name finds the same method every time.
@@ -339,7 +399,7 @@ impl Context {
             if held == key { return Ok((word != abi::NONE).then_some(word)); }
         }
         let mut word = self.t_method_in(kind, name)?;
-        if word.is_none() && kind != abi::ON_OBJECT { word = self.t_method_in(abi::ON_OBJECT, name)?; }
+        if word.is_none() && !matches!(kind, abi::ON_OBJECT | abi::ON_NIL) { word = self.t_method_in(abi::ON_OBJECT, name)?; }
         if let Some((slot, key)) = slot { slot.set((key, word.unwrap_or(abi::NONE))); }
         Ok(word)
     }
@@ -365,12 +425,19 @@ impl Context {
         let index = *self.state().module.hooks.get(hook as usize)?;
         if index == abi::NONE { return None; }
         let own = self.rules().has(Rules::PROTOTYPE_FIELD);
-        if !own && !on.with_table(|t| !t.proto.is_nil() || !t.linear.is_empty())? { return None; }
-        let name = self.constant(index).clone();
-        let hash = self.hash(&name).ok()?;
-        let found = match if own { self.t_own_prop(on, &name, hash) } else { None } {
+        if !own && !on.read_table(|t| !t.proto.is_nil() || !t.linear.is_empty())? { return None; }
+        let name = self.constant(index);
+        let hash = self.hash(name).ok()?;
+        let bit = 1u64 << (hook as u32);
+        let own_hook = |class: &Value| {
+            if class.read_table(|t| t.absent.get() & bit != 0) == Some(true) { return None; }
+            let found = self.t_own_prop(class, name, hash);
+            if found.is_none() { class.read_table(|t| t.absent.set(t.absent.get() | bit)); }
+            found
+        };
+        let found = match if own { own_hook(on) } else { None } {
             Some(p) => p,
-            None => self.t_walk_from(on, |class| Ok(self.t_own_prop(class, &name, hash))).ok().flatten()?,
+            None => self.t_walk_from(on, |class| Ok(own_hook(class))).ok().flatten()?,
         };
         match found {
             Prop::Plain(v) if !v.is_nil() => Some(v),
@@ -390,7 +457,7 @@ impl Context {
         match class.table_kind() {
             Some(abi::TUPLE) => {
                 let mut i = 0;
-                while let Some(c) = class.with_table(|t| t.items.get(i).cloned()).flatten() {
+                while let Some(c) = class.read_table(|t| t.items.get(i).cloned()).flatten() {
                     if self.instance_of(v, &c)? { return Ok(true); }
                     i += 1;
                 }
@@ -404,19 +471,24 @@ impl Context {
             Some(_) if v.table_kind().is_some_and(|k| k != abi::CLASS) => {
                 if self.t_walk_from(v, |c| Ok(c.same(class).then_some(())))?.is_some() { return Ok(true); }
                 if !self.rules().has(Rules::PROTOTYPE_FIELD) { return Ok(false); }
-                let key = self.new_text("prototype")?;
+                let key = self.prototype_name()?;
                 match self.lookup(class, &key)? {
                     Some(proto) if proto.table_kind().is_some() => {
-                        Ok(self.t_walk_from(v, |c| Ok(c.same(&proto).then_some(())))?.is_some())
+                        Ok(self.t_walk_from(v, |c| Ok(c.same(&proto).then_some(())))?.is_some() || self.t_is_builtin_prototype(v, &proto)?)
                     }
                     _ => Ok(false),
                 }
+            }
+            Some(_) if self.rules().has(Rules::PROTOTYPE_FIELD) && self.t_is_function(v) => {
+                let key = self.prototype_name()?;
+                let proto = self.lookup(class, &key)?.unwrap_or(Value::NIL);
+                Ok(proto.table_kind().is_some() && self.t_is_builtin_prototype(v, &proto)?)
             }
             None if self.rules().has(Rules::PROTOTYPE_FIELD)
                 && v.table_kind().is_some_and(|k| k != abi::CLASS)
                 && class.with_function(|f| f.index).is_some() =>
             {
-                let key = self.new_text("prototype")?;
+                let key = self.prototype_name()?;
                 match self.lookup(class, &key)? {
                     Some(proto) if proto.table_kind().is_some() => {
                         Ok(self.t_walk_from(v, |c| Ok(c.same(&proto).then_some(())))?.is_some())
@@ -434,7 +506,7 @@ impl Context {
         if proto.table_kind().is_none() { return Ok(false); }
         let mut target = Value::NIL;
         if self.rules().has(Rules::PROTOTYPE_FIELD) {
-            let key = self.new_text("prototype")?;
+            let key = self.prototype_name()?;
             target = self.lookup(class, &key)?.unwrap_or(Value::NIL);
         }
         let matches = |c: &Value| c.same(class) || (!target.is_nil() && c.same(&target));
@@ -555,12 +627,55 @@ impl Context {
         }
     }
 
+    /// Give an object an own property, replacing any accessor, without calling setters or reading prototypes.
+    /// A property that is not `enumerable` is skipped by iteration and by the functions that list keys.
+    pub(in crate::managed::dynamic) fn t_define(&self, on: &Value, key: &Value, value: Value, enumerable: bool) -> Res<()> {
+        let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
+        if locked { return self.raise(abi::TYPE); }
+        let norm = self.t_normal(kind, key)?;
+        self.t_store(on, kind, &norm, value)?;
+        if enumerable && on.read_table(|t| t.hidden.is_empty()) == Some(true) { return Ok(()); }
+        self.t_hide(on, &norm, !enumerable)
+    }
+
+    /// Whether code of `class` may reach its private members through `on`.
+    fn t_reaches(&self, on: &Value, class: &Value, shared: bool) -> Res<bool> {
+        if shared && on.table_kind() == Some(abi::CLASS) {
+            return Ok(on.same(class) || self.t_walk_from(on, |c| Ok(c.same(class).then_some(())))?.is_some());
+        }
+        self.instance_of(on, class)
+    }
+
+    pub(in crate::managed::dynamic) fn t_get_private(&self, on: &Value, class: &Value, key: &Value, shared: bool) -> Res<Value> {
+        if !self.t_reaches(on, class, shared)? { return self.raise_with(abi::TYPE, abi::MSG_PRIVATE_GET, Vec::new()); }
+        Ok(self.raw_get(if shared { class } else { on }, key)?.unwrap_or(Value::NIL))
+    }
+
+    pub(in crate::managed::dynamic) fn t_set_private(&self, on: &Value, class: &Value, key: &Value, value: Value, shared: bool) -> Res<()> {
+        if !self.t_reaches(on, class, shared)? { return self.raise_with(abi::TYPE, abi::MSG_PRIVATE_SET, Vec::new()); }
+        self.t_define(if shared { class } else { on }, key, value, false)
+    }
+
+    /// Whether iteration and the functions that list keys skip the property `key`.
+    pub(in crate::managed::dynamic) fn t_hide(&self, on: &Value, key: &Value, hidden: bool) -> Res<()> {
+        let Some((kind, _)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
+        let norm = self.t_normal(kind, key)?;
+        let Some(me) = on.handle() else { return self.raise(abi::TYPE) };
+        let (hash, stored) = self.t_hashing(on, &norm)?;
+        let key = stored.as_ref().unwrap_or(&norm);
+        match on.with_table(|t| t.set_hidden(hash, |k| self.t_same(me, k, key), hidden)) {
+            None => self.raise(abi::TYPE),
+            Some(false) => self.exhausted(),
+            Some(true) => Ok(()),
+        }
+    }
+
     /// The prototype a reader sees: a protected value replaces it.
     pub(in crate::managed::dynamic) fn t_get_prototype(&self, on: &Value) -> Value {
         if let Some(shown) = self.hook(on, Hook::Protect) { return shown; }
         #[cfg(feature = "aot-buffer")]
         if let Some(info) = self.typed_info(on) { return info.proto; }
-        on.with_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
+        on.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
     }
 
     pub(in crate::managed::dynamic) fn t_set_prototype(&self, on: &Value, proto: Value) -> Res<()> {
@@ -581,13 +696,18 @@ impl Context {
 
     /// Recompute which parts of a table are weak after its prototype changed.
     pub fn refresh_weak(&self, on: &Value) -> Res<()> {
+        // A prototype without prototypes of its own that is known to lack the hook leaves the table strong.
+        let bit = 1u64 << (Hook::Weak as u32);
+        let plain = |t: &Table| t.weak == 0 && t.linear.is_empty()
+            && t.proto.read_table(|p| p.absent.get() & bit != 0 && p.proto.is_nil() && p.linear.is_empty()) == Some(true);
+        if !self.rules().has(Rules::PROTOTYPE_FIELD) && on.read_table(plain) == Some(true) { return Ok(()); }
         let mode = match self.hook(on, Hook::Weak) {
             Some(m) if m.is_text() => Some(self.display(&m, false)?),
             _ => None,
         };
         let has = |c: char| mode.as_ref().is_some_and(|m| m.contains(c));
         let bits = (if has('k') { WEAK_KEYS } else { 0 }) | (if has('v') { WEAK_VALUES } else { 0 });
-        on.with_table(|t| t.weak = bits);
+        if on.with_table(|t| t.set_weak(bits)) == Some(false) { return self.exhausted(); }
         Ok(())
     }
 }

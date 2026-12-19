@@ -33,6 +33,9 @@ pub struct Runtime {
     pub classes: HashMap<Rc<str>, Gc<Obj>>,
     /// Host value classes by Rust type.
     pub host_classes: HashMap<TypeId, Gc<Obj>>,
+    /// Native modules (`lumen_bind` `#[module]`) scripts name as globals of their names, with what
+    /// they declare.
+    pub modules: Vec<Rc<lumen_bind::signature::Module>>,
     /// Global script classes (`class_name`): name to script path.
     pub global_scripts: HashMap<Rc<str>, Rc<str>>,
     /// Loaded scripts by path.
@@ -89,6 +92,7 @@ impl Runtime {
             global_map: HashMap::new(),
             classes: HashMap::new(),
             host_classes: HashMap::new(),
+            modules: Vec::new(),
             global_scripts: HashMap::new(),
             scripts: HashMap::new(),
             loading: Vec::new(),

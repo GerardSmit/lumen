@@ -107,12 +107,12 @@ fn binary(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     let format = bytes(ctx, &arg(args, 0))?;
     match id {
-        I::BinarySize => match binary_format::size(&format) {
+        I::BinarySize => match binary_format::size(&format, binary_format::MAX_SIZE) {
             Ok(n) => Ok(int_out(ctx, n as i64)),
             Err(e) => failed(ctx, e),
         },
         I::BinaryPack => {
-            let packed = binary_format::pack(&format, |n, want| {
+            let packed = binary_format::pack(&format, binary_format::MAX_SIZE, |n, want| {
                 let v = args.get(n - 1).cloned().unwrap_or(Value::NIL);
                 match want {
                     Want::Number => match ctx.to_num(&v) {
@@ -143,7 +143,7 @@ fn binary(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                 Some(i) => utf8_ops::relative(i, data.len()).max(1) as usize - 1,
                 None => 0,
             };
-            match binary_format::unpack(&format, &data, start) {
+            match binary_format::unpack(&format, binary_format::MAX_SIZE, &data, start) {
                 Ok((values, next)) => {
                     let mut out = Vec::new();
                     reserve(ctx, &mut out, values.len() + 1)?;

@@ -357,6 +357,7 @@ fn index_of(key: &Value) -> R<i64> {
 pub fn index_get(obj: &Value, key: &Value) -> R<Value> {
     match obj {
         Value::Array(_) | Value::Nil => elem_get(obj, index_of(key)?),
+        Value::Record(_) => field_get(obj, usize::try_from(index_of(key)?).map_err(|_| out_of_range())?),
         Value::Str(s) => str_char(s, index_of(key)?.wrapping_add(1)).map(Value::Char).ok_or_else(out_of_range),
         _ => Err(tm()),
     }
@@ -369,6 +370,7 @@ pub fn index_set(obj: &Value, key: &Value, val: Value) -> R<()> {
             let i = usize::try_from(index_of(key)?).map_err(|_| out_of_range())?;
             elem_set(g, i, val)
         }
+        Value::Record(g) => field_set(g, usize::try_from(index_of(key)?).map_err(|_| out_of_range())?, val),
         Value::Nil => Err(out_of_range()),
         _ => Err(tm()),
     }
@@ -376,13 +378,7 @@ pub fn index_set(obj: &Value, key: &Value, val: Value) -> R<()> {
 
 /// `SetLength` of a dynamic array (copied when others share it) or a string.
 pub fn set_length(cur: &Value, n: i64, fill: &Value) -> R<Value> {
-    if n < 0 {
-        return Err(out_of_range());
-    }
-    if n > MAX_ELEMS {
-        return Err(throw(OUT_OF_MEMORY, ""));
-    }
-    let n = n as usize;
+    let n = element_count(n)?;
     match cur {
         Value::Nil => Ok(new_array((0..n).map(|_| copy_value(fill)).collect())),
         Value::Array(g) => {
@@ -394,19 +390,7 @@ pub fn set_length(cur: &Value, n: i64, fill: &Value) -> R<Value> {
                 v.extend((len..n).map(|_| copy_value(fill)));
                 return Ok(new_array(v));
             }
-            if n < len {
-                let dropped = {
-                    let mut b = g.try_borrow_mut().map_err(|_| busy())?;
-                    let ObjKind::Array(a) = &mut b.kind else { return Err(tm()) };
-                    a.split_off(n)
-                };
-                drop(dropped);
-            } else if n > len {
-                let extra: Vec<Value> = (len..n).map(|_| copy_value(fill)).collect();
-                let mut b = g.try_borrow_mut().map_err(|_| busy())?;
-                let ObjKind::Array(a) = &mut b.kind else { return Err(tm()) };
-                a.extend(extra);
-            }
+            resize(cur, n, fill)?;
             Ok(cur.clone())
         }
         Value::Str(s) => {
@@ -959,6 +943,10 @@ pub fn read_ref(rt: &Runtime, r: &Value) -> Value {
                 _ => Value::Nil,
             }
         }
+        Value::Array(_) => match pair_ref(r) {
+            Some((key, container)) => container_get(rt, &container, &Value::Int(key)).unwrap_or_default(),
+            None => r.clone(),
+        },
         _ => r.clone(),
     }
 }
@@ -976,6 +964,7 @@ pub fn write_ref(rt: &mut Runtime, r: &Value, v: Value) -> R<()> {
                     RefObj::Elem(a, i) => RefObj::Elem(a.clone(), *i),
                     RefObj::Field(rec, i) => RefObj::Field(rec.clone(), *i),
                     RefObj::Global(i) => RefObj::Global(*i),
+                    RefObj::Globals => RefObj::Globals,
                 },
                 _ => return Err(throw(INTERNAL_ERROR, "not a reference")),
             };
@@ -991,6 +980,239 @@ pub fn write_ref(rt: &mut Runtime, r: &Value, v: Value) -> R<()> {
                 _ => Err(out_of_range()),
             }
         }
+        Value::Array(_) => match pair_ref(r) {
+            Some((key, container)) => container_set(rt, &container, &Value::Int(key), v),
+            None => Err(throw(INTERNAL_ERROR, "not a reference")),
+        },
         _ => Err(throw(INTERNAL_ERROR, "not a reference")),
     }
+}
+
+// ---- references made of a key and a container ---------------------------------------------------
+
+/// The container that indexes the global slots of the runtime.
+pub fn globals_container() -> Value {
+    Value::Ref(alloc(ObjKind::Ref(RefObj::Globals)))
+}
+
+pub fn is_globals_container(v: &Value) -> bool {
+    match v {
+        // SAFETY: references are immutable once made.
+        Value::Ref(g) => matches!(unsafe { &payload(g).kind }, ObjKind::Ref(RefObj::Globals)),
+        _ => false,
+    }
+}
+
+/// A variable that others refer to, as the compiled code of a program makes it: a list of the key
+/// and the container that the key indexes. A cell is the key 0 and a list of one element.
+pub fn pair_ref(v: &Value) -> Option<(i64, Value)> {
+    let Value::Array(g) = v else { return None };
+    // SAFETY: as in `items`.
+    match unsafe { &payload(g).kind } {
+        ObjKind::Array(a) if a.len() == 2 => match (&a[0], &a[1]) {
+            (Value::Int(key), c @ (Value::Array(_) | Value::Record(_))) => Some((*key, c.clone())),
+            (Value::Int(key), c) if is_globals_container(c) => Some((*key, c.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A new variable holding `v`, in the form of [`pair_ref`].
+pub fn new_pair_cell(v: Value) -> Value {
+    new_array(vec![Value::Int(0), new_array(vec![v])])
+}
+
+/// What a variable made by [`new_pair_cell`] holds.
+pub fn pair_cell_get(rt: &Runtime, cell: &Value) -> Value {
+    read_ref(rt, cell)
+}
+
+/// `container[key]` where the container may be the global slots.
+pub fn container_get(rt: &Runtime, container: &Value, key: &Value) -> R<Value> {
+    if is_globals_container(container) {
+        let slot = usize::try_from(index_of(key)?).map_err(|_| throw(OUT_OF_GLOBAL_VARS_RANGE, ""))?;
+        return rt.globals.get(slot).cloned().ok_or_else(|| throw(OUT_OF_GLOBAL_VARS_RANGE, ""));
+    }
+    index_get(container, key)
+}
+
+/// `container[key] := val` where the container may be the global slots.
+pub fn container_set(rt: &mut Runtime, container: &Value, key: &Value, val: Value) -> R<()> {
+    if is_globals_container(container) {
+        let slot = usize::try_from(index_of(key)?).map_err(|_| throw(OUT_OF_GLOBAL_VARS_RANGE, ""))?;
+        let cell = rt.globals.get_mut(slot).ok_or_else(|| throw(OUT_OF_GLOBAL_VARS_RANGE, ""))?;
+        let old = std::mem::replace(cell, val);
+        drop(old);
+        return Ok(());
+    }
+    index_set(container, key, val)
+}
+
+// ---- operations the compiled code of a program needs ---------------------------------------------
+
+/// `v[start:stop]` of a string, in UTF-16 units, or of an array, counted from 0 and clamped. A
+/// missing bound (nil) is the start or the end.
+pub fn slice(v: &Value, start: &Value, stop: &Value) -> R<Value> {
+    let bound = |b: &Value, default: usize, len: usize| -> R<usize> {
+        match b {
+            Value::Nil => Ok(default),
+            b => Ok(usize::try_from(to_int(b)?.max(0)).unwrap_or(usize::MAX).min(len)),
+        }
+    };
+    match v {
+        Value::Str(_) | Value::Char(_) => {
+            let units = utf16_units(&text(v).unwrap_or_default());
+            let from = bound(start, 0, units.len())?;
+            let to = bound(stop, units.len(), units.len())?.max(from);
+            Ok(Value::string(chars_to_string(&units[from..to])))
+        }
+        Value::Array(_) | Value::Nil => {
+            let items = items(v);
+            let from = bound(start, 0, items.len())?;
+            let to = bound(stop, items.len(), items.len())?.max(from);
+            Ok(new_array(items[from..to].to_vec()))
+        }
+        _ => Err(tm()),
+    }
+}
+
+/// A requested number of elements that an array may have.
+pub fn element_count(n: i64) -> R<usize> {
+    if n < 0 {
+        return Err(out_of_range());
+    }
+    if n > MAX_ELEMS {
+        return Err(throw(OUT_OF_MEMORY, ""));
+    }
+    Ok(n as usize)
+}
+
+/// Give array `arr` itself `n` elements, whoever else refers to it.
+pub fn resize(arr: &Value, n: usize, fill: &Value) -> R<()> {
+    let Value::Array(g) = arr else { return Err(tm()) };
+    let len = array_len(g);
+    let extra: Vec<Value> = (len..n).map(|_| copy_value(fill)).collect();
+    let dropped = {
+        let mut b = g.try_borrow_mut().map_err(|_| busy())?;
+        let ObjKind::Array(a) = &mut b.kind else { return Err(tm()) };
+        a.extend(extra);
+        a.split_off(n)
+    };
+    drop(dropped);
+    Ok(())
+}
+
+/// Add the values to the end of array `arr`.
+pub fn append(arr: &Value, values: Vec<Value>) -> R<()> {
+    let Value::Array(g) = arr else { return Err(tm()) };
+    let mut b = g.try_borrow_mut().map_err(|_| busy())?;
+    let ObjKind::Array(a) = &mut b.kind else { return Err(tm()) };
+    a.extend(values);
+    Ok(())
+}
+
+/// Make the array `arr`, which nothing else holds yet, a record with the same fields.
+pub fn make_record(arr: &Value) -> R<Value> {
+    let Value::Array(g) = arr else { return Err(tm()) };
+    let mut b = g.try_borrow_mut().map_err(|_| busy())?;
+    let ObjKind::Array(a) = &mut b.kind else { return Err(tm()) };
+    let fields = std::mem::take(a);
+    b.kind = ObjKind::Record(fields);
+    Ok(Value::Record(g.clone()))
+}
+
+/// A new exception with `message` that the compiled code of a program gives its kind.
+pub fn new_exception(message: &Value) -> R<Value> {
+    let text = variant_text(message)?;
+    Ok(throw(CUSTOM_ERROR, &text))
+}
+
+/// Set a field of an exception made by [`new_exception`]. `code` is the kind plus `base`.
+pub fn set_exception_field(exc: &Value, name: &str, value: &Value, base: i64) -> R<()> {
+    let Value::Exc(g) = exc else { return Err(tm()) };
+    let mut b = g.try_borrow_mut().map_err(|_| busy())?;
+    let ObjKind::Exc(e) = &mut b.kind else { return Err(tm()) };
+    match name {
+        "code" => e.kind = u8::try_from(to_int(value)?.wrapping_sub(base)).unwrap_or(CUSTOM_ERROR).min(CUSTOM_ERROR),
+        "message" => e.param = Rc::from(variant_text(value)?),
+        _ => return Err(tm()),
+    }
+    Ok(())
+}
+
+/// Whether two values are the same: equal scalars of one kind, or one object.
+pub fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Nil, Value::Nil) | (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::Char(x), Value::Char(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x.as_str() == y.as_str(),
+        _ => match (a.as_obj(), b.as_obj()) {
+            (Some(x), Some(y)) => std::mem::discriminant(a) == std::mem::discriminant(b) && Gc::ptr_eq(x, y),
+            _ => false,
+        },
+    }
+}
+
+/// The integers `lo..hi` that a set can hold, as an array.
+pub fn ordinal_range(lo: i64, hi: i64) -> Value {
+    new_array((lo.max(0)..hi.min(256)).map(Value::Int).collect())
+}
+
+/// A set of the ordinals of the elements of an array.
+pub fn set_of_array(arr: &Value) -> R<Value> {
+    let mut bits = SetBits::default();
+    for v in items(arr) {
+        bits.set(ordinal(&v)?, true);
+    }
+    Ok(new_set(bits))
+}
+
+/// A set of the `count` ordinals in `values`.
+pub fn set_of_values(values: &[Value]) -> R<Value> {
+    let mut bits = SetBits::default();
+    for v in values {
+        bits.set(ordinal(v)?, true);
+    }
+    Ok(new_set(bits))
+}
+
+/// `text` repeated `count` times.
+pub fn repeat_text(v: &Value, count: i64) -> R<Value> {
+    let t = text(v).ok_or_else(tm)?;
+    Ok(Value::string(t.repeat(usize::try_from(count.max(0)).unwrap_or(0))))
+}
+
+/// The text of the character codes in `units`.
+pub fn text_of_units(units: &[Value]) -> R<Value> {
+    let mut codes = Vec::with_capacity(units.len());
+    for u in units {
+        codes.push(to_int(u)? as u16);
+    }
+    Ok(Value::string(chars_to_string(&codes)))
+}
+
+/// The code of the UTF-16 unit of a string at `index` (from 0).
+pub fn unit_at(v: &Value, index: i64) -> R<Value> {
+    let t = text(v).ok_or_else(tm)?;
+    let units = utf16_units(&t);
+    usize::try_from(index).ok().and_then(|i| units.get(i)).map(|u| Value::Int(i64::from(*u))).ok_or_else(out_of_range)
+}
+
+/// `x` rounded to the nearest integer, halves away from zero, as a float.
+pub fn round_away(v: &Value) -> R<Value> {
+    Ok(Value::Float(to_float(v)?.round()))
+}
+
+/// Whether `v` is nil, or Null when `null` also counts.
+pub fn is_empty(v: &Value, null: bool) -> bool {
+    matches!(v, Value::Nil) || (null && matches!(v, Value::Null))
+}
+
+/// An array of `count` copies of `fill`.
+pub fn filled(count: i64, fill: &Value) -> R<Value> {
+    set_length(&Value::Nil, count, fill)
 }

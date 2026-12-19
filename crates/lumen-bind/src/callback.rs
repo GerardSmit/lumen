@@ -4,8 +4,10 @@ use crate::convert::{FromArg, IntoRet};
 use crate::desc::Slot;
 use crate::host::Host;
 use lumen_common::native::{Data, ErrorKind, NativeError, NativeResult};
-use std::any::Any;
-use std::cell::RefCell;
+use core::any::Any;
+#[cfg(feature = "std")]
+use core::cell::RefCell;
+use alloc::{boxed::Box, vec::Vec};
 
 /// Hosts that can call a script function from a native ([`Callback`] parameters).
 pub trait CallHost: Host {
@@ -37,17 +39,39 @@ impl Callback<'_> {
     }
 }
 
+#[cfg(feature = "std")]
 thread_local! {
     /// The host error a callback raised, while it travels out of the native as a
     /// [`NativeError`] (the host error type is the host's, so it waits here).
     static PENDING: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
 }
 
+#[cfg(feature = "std")]
+fn with_pending<R>(f: impl FnOnce(&mut Option<Box<dyn Any>>) -> R) -> R {
+    PENDING.with(|p| f(&mut p.borrow_mut()))
+}
+
+#[cfg(not(feature = "std"))]
+struct Pending(core::cell::UnsafeCell<Option<Box<dyn Any>>>);
+
+// SAFETY: no_std hosts run bindings on one thread, so the cell is never accessed concurrently.
+#[cfg(not(feature = "std"))]
+unsafe impl Sync for Pending {}
+
+#[cfg(not(feature = "std"))]
+static PENDING: Pending = Pending(core::cell::UnsafeCell::new(None));
+
+#[cfg(not(feature = "std"))]
+fn with_pending<R>(f: impl FnOnce(&mut Option<Box<dyn Any>>) -> R) -> R {
+    // SAFETY: single-threaded (see `Pending`); `f` does not re-enter `with_pending`.
+    f(unsafe { &mut *PENDING.0.get() })
+}
+
 const PENDING_KIND: ErrorKind = ErrorKind::Named("lumen_bind::callback_error");
 
 fn park<H: Host>(e: H::Error) -> NativeError
 {
-    PENDING.with(|p| *p.borrow_mut() = Some(Box::new(e)));
+    with_pending(|p| *p = Some(Box::new(e)));
     NativeError::new(PENDING_KIND, "error raised by a callback")
 }
 
@@ -57,7 +81,7 @@ pub(crate) fn take_pending<H: Host>(e: &NativeError) -> Option<H::Error>
     if e.kind != PENDING_KIND {
         return None;
     }
-    PENDING.with(|p| p.borrow_mut().take())?.downcast::<H::Error>().ok().map(|b| *b)
+    with_pending(|p| p.take())?.downcast::<H::Error>().ok().map(|b| *b)
 }
 
 impl<'a, H: CallHost> FromArg<'a, H> for Callback<'a>

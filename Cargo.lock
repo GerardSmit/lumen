@@ -390,12 +390,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cildec"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa8ed235a4fd6644c38c94bf4827ebe5f6f6cc55eddd20db77cf0063d92070c2"
-
-[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1372,27 +1366,10 @@ name = "lumen-bind-macros"
 version = "0.1.3"
 
 [[package]]
-name = "lumen-cil"
-version = "0.1.3"
-dependencies = [
- "cildec",
- "libm",
- "lumen-bind",
- "lumen-codegen",
- "lumen-common",
- "lumen-os",
- "lumen-vm",
- "memchr",
- "web-time",
-]
-
-[[package]]
 name = "lumen-cli"
 version = "0.1.3"
 dependencies = [
  "lumen-aot",
- "lumen-bind",
- "lumen-cil",
  "lumen-codegen",
  "lumen-common",
  "lumen-crypto",
@@ -1404,6 +1381,7 @@ dependencies = [
  "lumen-html-js",
  "lumen-html-text",
  "lumen-js",
+ "lumen-llvm",
  "lumen-luau",
  "lumen-os",
  "lumen-pascal",
@@ -1623,6 +1601,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-llvm"
+version = "0.1.3"
+dependencies = [
+ "lumen-codegen",
+ "lumen-os",
+]
+
+[[package]]
 name = "lumen-luau"
 version = "0.1.3"
 dependencies = [
@@ -1777,8 +1763,10 @@ version = "0.1.3"
 dependencies = [
  "js-sys",
  "libm",
+ "lumen-bind",
  "lumen-codegen",
  "lumen-common",
+ "lumen-llvm",
  "lumen-os",
  "wasm-bindgen",
  "web-time",

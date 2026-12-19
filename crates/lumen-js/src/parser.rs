@@ -2033,7 +2033,7 @@ impl Parser {
         let mut rest = None;
         while !self.is_punct("}") {
             if self.eat_punct("...") {
-                rest = Some(self.parse_binding_ident_name()?);
+                rest = Some(Box::new(Pattern::Ident(self.parse_binding_ident_name()?)));
                 break;
             }
             let key = self.parse_prop_key()?;
@@ -6300,7 +6300,7 @@ fn pattern_names(pat: &Pattern, out: &mut Vec<String>) {
                 pattern_names(&p.value, out);
             }
             if let Some(r) = &o.rest {
-                out.push(r.clone());
+                pattern_names(r, out);
             }
         }
         Pattern::Member(_) => {} // an assignment target binds no new names
@@ -6439,7 +6439,9 @@ fn expr_to_pattern(e: &Expr) -> Option<Pattern> {
                             default,
                         });
                     }
-                    PropDef::Spread(Expr::Ident(name)) => pat.rest = Some(name.clone()),
+                    PropDef::Spread(t @ (Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. })) => {
+                        pat.rest = Some(Box::new(expr_to_pattern(t)?));
+                    }
                     _ => return None,
                 }
             }

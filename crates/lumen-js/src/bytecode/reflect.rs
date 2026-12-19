@@ -135,24 +135,6 @@ pub(crate) fn is_legacy(func: &Function) -> bool {
     !func.is_strict && !func.is_arrow && !func.is_method && !func.is_generator && !func.is_async
 }
 
-/// Record the innermost (just pushed) compiled frame's arguments: `head` then `tail` are the
-/// actual arguments (split because the leading ones may have been moved into the slots), and
-/// `slots` the frame's slot array.
-#[cfg(feature = "compiler")]
-#[cold]
-#[inline(never)]
-pub(super) fn stash_compiled(i: &mut Interp, head: &[Value], tail: &[Value], slots: *const Value) {
-    let args: Rc<[Value]> = head.iter().chain(tail).cloned().collect();
-    put(
-        i,
-        ReflectStash {
-            args,
-            scope: None,
-            slots,
-        },
-    );
-}
-
 /// Record the innermost (just pushed) tree-walker frame's arguments and parameter scope.
 #[cold]
 #[inline(never)]
@@ -162,7 +144,6 @@ pub(crate) fn stash_tree(i: &mut Interp, args: &[Value], scope: &Env) {
         ReflectStash {
             args: Rc::from(args),
             scope: Some(scope.clone()),
-            slots: std::ptr::null(),
         },
     );
 }
@@ -297,7 +278,7 @@ pub(crate) fn read_arguments(i: &mut Interp, this: &Value) -> Value {
                 .extra
                 .as_deref()
                 .and_then(|x| x.reflect.as_ref())
-                .map(|s| (s.args.clone(), s.scope.clone(), s.slots))
+                .map(|s| (s.args.clone(), s.scope.clone()))
         })
     });
     let Some(stash) = found else {
@@ -305,18 +286,14 @@ pub(crate) fn read_arguments(i: &mut Interp, this: &Value) -> Value {
     };
     let mut vals: Vec<Value> = Vec::new();
     let mut scope_for_obj = i.global_env.clone();
-    if let Some((args, scope, slots)) = stash {
+    if let Some((args, scope)) = stash {
         vals = args.to_vec();
         let live = live_params(&func);
         for (k, v) in vals.iter_mut().enumerate().take(live.len()) {
             if !live[k] {
                 continue;
             }
-            if !slots.is_null() {
-                // SAFETY: the frame is on the stack, so its slot array (at least one slot per
-                // positional parameter) is alive and not reallocated.
-                *v = unsafe { (*slots.add(k)).clone() };
-            } else if let (Some(s), Pattern::Ident(name)) = (&scope, &func.params[k].pattern) {
+            if let (Some(s), Pattern::Ident(name)) = (&scope, &func.params[k].pattern) {
                 if let Some(b) = s.borrow().vars.get(name) {
                     *v = b.value.clone();
                 }

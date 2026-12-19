@@ -371,9 +371,6 @@ fn help_and_version_list_the_compiled_languages() {
     if cfg!(feature = "pascal") {
         langs.push("pascal");
     }
-    if cfg!(feature = "cil") {
-        langs.push("cs");
-    }
     let r = run(&["--version"]);
     assert!(
         ok(&r).contains(&format!("languages: {}\n", langs.join(", "))),
@@ -437,57 +434,6 @@ fn no_javascript_frontend_or_host_commands() {
         let r = run(&["compile", path.to_str().unwrap(), "--backend", "llvm"]);
         assert_eq!(r.code, Some(1));
         assert!(r.err.contains("built without JavaScript support"), "{}", r.err);
-    }
-}
-
-#[cfg(not(feature = "llvm"))]
-#[test]
-fn disabled_llvm_is_diagnosed_before_program_startup() {
-    let r = run(&["--llvm", "missing.dll"]);
-    assert_eq!(r.code, Some(2));
-    assert!(r.err.contains("built without LLVM support"), "{}", r.err);
-    assert!(!ok(&run(&["--help"])).contains("--llvm"));
-}
-
-#[cfg(feature = "cil")]
-#[path = "../../lumen-cil/tests/support/fixture.rs"]
-mod managed;
-
-#[cfg(feature = "cil")]
-#[test]
-fn runs_managed_code_with_value_arguments_and_returns() {
-    let Some(dll) = managed::build_for_installed_sdk("cil-cli-langs", r#"
-        using System.Numerics;
-        using System.Runtime.CompilerServices;
-        class Program {
-            [MethodImpl(MethodImplOptions.NoInlining)]
-            static Vector3 Advance(Vector3 p, Vector3 v) => p + v * 0.5f;
-            static void Main(string[] args) {
-                var p = Advance(new Vector3(3, 5, 7), new Vector3(2, 4, 6));
-                System.Console.WriteLine(args[0]);
-                System.Console.WriteLine((int)Vector3.Dot(p, new Vector3(2, 2, 2)));
-            }
-        }"#) else { return };
-    for args in [
-        &[path(&dll), "input"][..],
-        &["--lang", "cs", path(&dll), "input"],
-    ] {
-        assert_eq!(ok(&run(args)), "input\n42\n");
-    }
-}
-
-#[cfg(feature = "cil")]
-#[test]
-fn dll_reaches_the_cil_loader_with_and_without_language_selection() {
-    let input = script("invalid.dll", "invalid assembly");
-    for args in [
-        &[path(&input)][..],
-        &["--lang", "cs", path(&input)],
-        &["run", "--lang=dotnet", path(&input)],
-    ] {
-        let r = run(args);
-        assert_eq!(r.code, Some(1), "{}", r.err);
-        assert!(r.err.contains("lumen-cil:"), "{}", r.err);
     }
 }
 

@@ -245,6 +245,7 @@ pub struct LazyBody {
     pub aot: Option<Rc<crate::precompiled::AotBody>>,
     /// The persistent body cache of the classic script this body belongs to, shared by all of
     /// its bodies: a first call decodes the body from it when it holds the range.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     pub body_cache: Option<Rc<crate::snapshot::BodyCache>>,
 }
 
@@ -268,6 +269,7 @@ pub struct PrivateScope {
 
 impl PrivateScope {
     /// The declared names of this class and every enclosing one, innermost last.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     pub fn visible_names(self: &Rc<Self>) -> Vec<Vec<String>> {
         let mut chain = Vec::new();
         let mut cur = Some(self.clone());
@@ -374,8 +376,19 @@ pub enum ArrayPatElem {
 #[derive(Debug, Clone)]
 pub struct ObjectPat {
     pub props: Vec<ObjPatProp>,
-    /// `...rest` — a plain identifier collecting the remaining own enumerable keys.
-    pub rest: Option<String>,
+    /// `...rest` — the variable, or in an assignment also the property, that takes the remaining own
+    /// enumerable keys.
+    pub rest: Option<Box<Pattern>>,
+}
+
+impl ObjectPat {
+    /// The variable that takes the remaining keys.
+    pub fn rest_name(&self) -> Option<&String> {
+        match self.rest.as_deref() {
+            Some(Pattern::Ident(name)) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -658,6 +671,7 @@ pub const SCAN_NEEDS_HOME: u8 = 128;
 
 impl Function {
     /// An eager, zero-parameter body synthesized by a compiler adapter.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     pub(crate) fn synthetic(name: Option<String>, body: Vec<Stmt>, is_strict: bool, is_method: bool) -> Self {
         use std::cell::{Cell, OnceCell, RefCell};
         Function {
@@ -1034,11 +1048,6 @@ fn scan_expr(e: &Expr, flags: &mut u8) {
             if matches!(&**callee, Expr::Ident(n) if n == "eval") {
                 *flags |= SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS;
             }
-            // `arr.map(x => …)` compiles to a loop (see `bytecode::inline_callback`).
-            #[cfg(feature = "compiler")]
-            if crate::bytecode::inline_callback::is_loop_call(callee, args) {
-                *flags |= SCAN_HAS_LOOP;
-            }
             scan_expr(callee, flags);
             for a in args {
                 match a {
@@ -1151,8 +1160,8 @@ fn scan_pattern(p: &Pattern, flags: &mut u8) {
                     scan_expr(d, flags);
                 }
             }
-            if op.rest.as_deref() == Some("arguments") {
-                *flags |= SCAN_ARGUMENTS;
+            if let Some(rest) = &op.rest {
+                scan_pattern(rest, flags);
             }
         }
         Pattern::Member(e) => scan_expr(e, flags),

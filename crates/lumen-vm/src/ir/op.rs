@@ -1,7 +1,36 @@
 //! The operations.
-use super::{Const, FuncId, Intrinsic, Reg};
+use super::{Const, FuncId, Intrinsic, LayoutId, Reg, Type};
 use crate::aot_abi::dynamic as abi;
 use crate::bytecode::{ArithOp, CmpOp};
+
+/// What a class declares before its body runs, for languages whose instances have no other members.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Members {
+    /// The fields of every instance. Without an initializer of its own or an inherited one, a class
+    /// takes them from a table.
+    pub fields: Vec<Const>,
+    pub methods: Vec<Const>,
+    pub private_fields: usize,
+    pub private_methods: usize,
+    /// Whether other classes may derive from it.
+    pub open: bool,
+}
+
+/// A member that only the code of its class can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Private {
+    /// The number of the class declaration in the program.
+    pub class: u32,
+    /// Its place among the private fields, or the shared private members, of that class.
+    pub index: u32,
+    /// The class holds it, not the instances.
+    pub shared: bool,
+}
+
+impl Private {
+    /// A name that no source can spell.
+    pub fn key(self) -> Const { Const::Text(format!("\0{}{}:{}", if self.shared { 's' } else { 'p' }, self.class, self.index).into_bytes()) }
+}
 
 /// A two operand operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -215,6 +244,8 @@ pub enum Op {
     Compare { dst: Reg, op: Compare, lhs: Reg, rhs: Reg },
     /// `to` is a tag of `aot_abi::dynamic`: NUM, INT, BOOL, INT32, FLOAT32, or REF for text.
     Convert { dst: Reg, src: Reg, to: u32, narrow: Narrow },
+    /// Add `by` to a number of any kind, which keeps its kind. Other values are converted to one first.
+    Increment { dst: Reg, src: Reg, by: i32 },
     Length { dst: Reg, src: Reg },
     /// The text of every part, joined.
     Concat { dst: Reg, parts: Vec<Reg> },
@@ -224,10 +255,17 @@ pub enum Op {
     // Access.
     GetIndex { dst: Reg, on: Reg, key: Reg },
     SetIndex { on: Reg, key: Reg, src: Reg },
+    /// The global of the first name, then the field of each other name. Languages may look the whole
+    /// path up ahead and keep the result while nothing on it can change.
+    GetPath { dst: Reg, names: Vec<Const> },
+    /// A field of a value that the source declares to be of the host's type `class`.
+    GetHostField { dst: Reg, on: Reg, name: Const, class: u32 },
     /// `called` promises that the result is only called, with `on` as its receiver.
     GetField { dst: Reg, on: Reg, name: Const, called: bool },
     SetField { on: Reg, name: Const, src: Reg },
-    /// Look up a method to call: `dst` receives the function and `dst + 1` the receiver.
+    /// Look up a method to call: `dst` receives the function and `dst + 1` the receiver, which the call
+    /// passes first. Where a field can hold any function (FIELD_ROLES), the receiver is a hole for one that
+    /// takes none, and the call drops it.
     Method { dst: Reg, on: Reg, name: Const },
     /// `existed` receives whether the key was there.
     Delete { on: Reg, key: Reg, existed: Reg },
@@ -237,14 +275,24 @@ pub enum Op {
     SetSlice { on: Reg, range: [Reg; 3], src: Reg },
     /// The member `name` found after the class `after`, bound to `receiver`.
     GetParent { dst: Reg, receiver: Reg, after: Reg, name: Const },
+    /// A private member of `on`, which must be an instance of `class`. Shared members can also be
+    /// reached through that class and those derived from it.
+    GetPrivate { dst: Reg, on: Reg, class: Reg, member: Private },
+    SetPrivate { on: Reg, class: Reg, member: Private, src: Reg },
+    /// Give an object a property of its own, without running setters or looking at its prototypes.
+    Define { on: Reg, key: Reg, src: Reg, enumerable: bool },
     /// Define a computed property: a getter, or a setter.
-    Accessor { on: Reg, key: Reg, function: Reg, setter: bool },
+    Accessor { on: Reg, key: Reg, function: Reg, setter: bool, enumerable: bool },
 
     // Containers and objects. `kind` is a table kind of `aot_abi::dynamic`.
     /// Kinds with keys take alternating keys and values.
     New { dst: Reg, kind: u32, items: Vec<Reg> },
+    /// An empty list or map with room for items and keys that are expected to follow.
+    NewSized { dst: Reg, kind: u32, items: u32, keys: u32 },
     NewObject { dst: Reg, kind: u32, proto: Reg },
-    NewClass { dst: Reg, name: Const, bases: Vec<Reg> },
+    NewClass { dst: Reg, name: Const, bases: Vec<Reg>, members: Option<Box<Members>> },
+    /// Instances of `class` hold their fields as the layout says, each nil until stored.
+    UseLayout { class: Reg, layout: LayoutId },
     /// A list of `count` copies of a constant.
     NewFilled { dst: Reg, count: Reg, fill: Const },
     NewRepeated { dst: Reg, kind: u32, count: Reg, fill: Reg },
@@ -263,8 +311,8 @@ pub enum Op {
     // Calls.
     /// `receiver` is passed first to a function with [`super::Traits::method`].
     Call { callee: Reg, receiver: Option<Reg>, args: Args, results: Results },
-    /// Return what the callee returns.
-    TailCall { callee: Reg, args: Args },
+    /// Return what the callee returns. The callee takes the place of this function's frame.
+    TailCall { callee: Reg, receiver: Option<Reg>, args: Args },
     /// Call with the arguments in a list, and named ones in a map.
     CallList { dst: Reg, callee: Reg, list: Reg, names: Option<Reg> },
     Construct { dst: Reg, class: Reg, args: Vec<Reg> },
@@ -273,6 +321,12 @@ pub enum Op {
     Varargs { results: Results },
     RestList { dst: Reg, tuple: bool },
     ArgCount { dst: Reg },
+    /// The class whose construction called the running function, or NIL for an ordinary call.
+    NewTarget { dst: Reg },
+
+    // Types.
+    /// From here on, the value in `reg` has this type. Without `proven` that is checked.
+    Typed { reg: Reg, ty: Type, proven: bool },
 
     // Loops.
     /// Prepare a counting loop over limit, step and index in three registers from `at`.
@@ -290,9 +344,19 @@ pub enum Op {
     /// Tell an unfinished iterator that the loop is over. `result` receives what that returned, and
     /// whether anything was called.
     CloseIterator { iterator: Reg, result: Option<(Reg, Reg)> },
+    /// Like `Iterate`, `Next` and `CloseIterator` for values that take time to arrive. They suspend the
+    /// function. An iterable without an asynchronous iterator gives its ordinary values, awaited.
+    IterateAsync { dst: Reg, src: Reg },
+    NextAsync { dst: Reg, iterator: Reg, has: Reg },
+    CloseAsync { iterator: Reg },
 
     // Errors.
     Throw { value: Reg, keeps_frames: bool },
+    /// Fail when the variable `name`, which lives in `src`, is unset: when `src` holds a hole.
+    CheckSet { src: Reg, name: Const },
+    /// The value in `src`, which nothing reads again, goes now, and so does what its going runs (a
+    /// finalizer). `src` holds NIL after it.
+    Release { src: Reg },
     /// Raise a runtime error by its code.
     Fail { code: u32 },
     /// Until the matching [`Op::Leave`], an error continues at `handler` with the exception in
@@ -308,6 +372,8 @@ pub enum Op {
 
     /// Call a library function.
     Library { dst: Reg, id: Intrinsic, args: Vec<Reg> },
+    /// The code here ran, for hosts that count which parts of a program do.
+    Reached,
     /// Record the source position for error messages.
     Line { line: u32, chunk: Const },
 
@@ -317,6 +383,9 @@ pub enum Op {
     /// Continue at `to` when `test` is NIL, or also NULL with `empty`.
     BranchNil { test: Reg, when: bool, empty: bool, to: usize },
     BranchCompare { op: Compare, lhs: Reg, rhs: Reg, when: bool, to: usize },
+    /// Continue at `to` when the caller supplied this parameter. Needs
+    /// [`super::Traits::marks_missing`].
+    BranchGiven { param: Reg, to: usize },
 }
 
 impl Op {
@@ -334,7 +403,7 @@ impl Op {
     pub fn target(&self) -> Option<usize> {
         Some(match self {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
-            | Self::ForInPrep { to, .. } => *to,
+            | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => *to,
             Self::ForPrep { exit, .. } => *exit,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => *body,
             _ => return None,
@@ -345,7 +414,7 @@ impl Op {
     pub fn target_mut(&mut self) -> Option<&mut usize> {
         Some(match self {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
-            | Self::ForInPrep { to, .. } => to,
+            | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => to,
             Self::ForPrep { exit, .. } => exit,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => body,
             Self::Enter { handler, .. } => handler,
@@ -360,14 +429,15 @@ impl Op {
             if let Results::To { first, count } = r { (*first..first + count).for_each(|r| f(r, true)); }
         }
         match self {
-            Self::Nop | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
+            Self::Nop | Self::Reached | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
             Self::Const { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
-            | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } => f(*dst, true),
+            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::NewTarget { dst } => f(*dst, true),
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
             | Self::Truth { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
             | Self::CopyValue { dst, src } | Self::GetPrototype { dst, src } | Self::Iterate { dst, src, .. }
-            | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::GetCell { dst, cell: src, .. }
-            | Self::GetField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
+            | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src }
+            | Self::GetCell { dst, cell: src, .. }
+            | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
             | Self::NewObject { dst, proto: src, .. } => { f(*src, false); f(*dst, true); }
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
             Self::SetCell { cell, src } => all(f, &[*cell, *src]),
@@ -385,7 +455,10 @@ impl Op {
             Self::Concat { dst, parts } => { all(f, parts); f(*dst, true); }
             Self::Format { dst, src, spec, .. } => { f(*src, false); spec.iter().for_each(|&r| f(r, false)); f(*dst, true); }
             Self::GetIndex { dst, on, key } | Self::Contains { dst, item: key, on } => { all(f, &[*on, *key]); f(*dst, true); }
-            Self::SetIndex { on, key, src } | Self::Accessor { on, key, function: src, .. } => all(f, &[*on, *key, *src]),
+            Self::SetIndex { on, key, src } | Self::Accessor { on, key, function: src, .. } | Self::Define { on, key, src, .. } => all(f, &[*on, *key, *src]),
+            // Written too, so that no other register shares its place through a copy.
+            Self::Release { src } => { f(*src, false); f(*src, true); }
+            Self::CheckSet { src: r, .. } | Self::UseLayout { class: r, .. } | Self::Typed { reg: r, .. } | Self::CloseAsync { iterator: r } | Self::BranchGiven { param: r, .. } => f(*r, false),
             Self::SetField { on, src, .. } | Self::SetPrototype { on, proto: src } | Self::Extend { to: on, from: src } => all(f, &[*on, *src]),
             Self::Method { dst, on, .. } => { f(*on, false); f(*dst, true); f(dst + 1, true); }
             Self::Delete { on, key, existed } => { all(f, &[*on, *key]); f(*existed, true); }
@@ -398,6 +471,8 @@ impl Op {
             }
             Self::NewRepeated { dst, count, fill, .. } => { all(f, &[*count, *fill]); f(*dst, true); }
             Self::Append { to, items } | Self::SetRun { on: to, items, .. } => { f(*to, false); all(f, &items.regs); }
+            Self::GetPrivate { dst, on, class, .. } => { all(f, &[*on, *class]); f(*dst, true); }
+            Self::SetPrivate { on, class, src, .. } => all(f, &[*on, *class, *src]),
             Self::InstanceOf { dst, src, class } => { all(f, &[*src, *class]); f(*dst, true); }
             Self::Call { callee, receiver, args, results: r } => {
                 f(*callee, false);
@@ -405,7 +480,11 @@ impl Op {
                 all(f, &args.regs);
                 results(f, r);
             }
-            Self::TailCall { callee, args } => { f(*callee, false); all(f, &args.regs); }
+            Self::TailCall { callee, receiver, args } => {
+                f(*callee, false);
+                receiver.iter().for_each(|&r| f(r, false));
+                all(f, &args.regs);
+            }
             Self::CallList { dst, callee, list, names } => {
                 all(f, &[*callee, *list]);
                 names.iter().for_each(|&r| f(r, false));
@@ -420,7 +499,7 @@ impl Op {
             }
             Self::ForInNext { at, count } => { all(f, &[*at, at + 1, at + 2]); (at + 3..at + 3 + count).for_each(|r| f(r, true)); }
             Self::ForInLoop { at, .. } => { f(at + 3, false); f(at + 2, true); }
-            Self::Next { dst, iterator, has } => { f(*iterator, false); f(*dst, true); f(*has, true); }
+            Self::Next { dst, iterator, has } | Self::NextAsync { dst, iterator, has } => { f(*iterator, false); f(*dst, true); f(*has, true); }
             Self::Unpack { first, count, src, .. } => { f(*src, false); (*first..first + count).for_each(|r| f(r, true)); }
             Self::CloseIterator { iterator, result } => {
                 f(*iterator, false);

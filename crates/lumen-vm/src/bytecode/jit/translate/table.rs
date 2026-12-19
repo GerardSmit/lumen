@@ -9,7 +9,7 @@ use super::{Sym, Tr, PAYLOAD, RC_CLASS, VS};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::jit::analyze::{self, Kind};
 use crate::bytecode::jit::{
-    helpers, off, ArraySpec, FieldSpec, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
+    emit, helpers, off, ArraySpec, FieldSpec, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
     Width, Zero,
 };
 use crate::bytecode::op::Op;
@@ -164,10 +164,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn element(&mut self, a: &ArraySpec, h: V, idx: V, slow: Block) -> V {
         let vec = (a.vec)();
         let len = self.fb.load(MemKind::I64U32, h, vec + PACKED_LEN as i32);
-        self.fb.guard_in_bounds(idx, len, slow);
-        let elems = self.fb.load(PTR_MEM, h, vec + PACKED_PTR as i32);
-        let idx = self.i64_to_ptr(idx);
-        self.fb.scaled_addr(elems, idx, 8)
+        emit::element_address(&mut self.fb, idx, len, 8, slow, |fb| fb.load(PTR_MEM, h, vec + PACKED_PTR as i32))
     }
 
     /// Whether word `w` holds a number (its bits above the payload are no tag).
@@ -547,9 +544,8 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         let idx = self.fb.binary(BinaryOp::Isub, hint, one);
         let cnt = self.fb.load(PTR_MEM, h, (fs.count)());
-        self.fb.guard_in_bounds(idx, cnt, slow);
-        let base = self.fb.load(PTR_MEM, h, (fs.entries)());
-        let ent = self.fb.scaled_addr(base, idx, fs.entry_size as i64);
+        let entries = (fs.entries)();
+        let ent = emit::element_address(&mut self.fb, idx, cnt, fs.entry_size as i64, slow, |fb| fb.load(PTR_MEM, h, entries));
         let kv = &self.p.consts[k];
         // SAFETY: the layout contract: the tag byte first, the handle word at the payload offset.
         let (ktag, kword) = unsafe {

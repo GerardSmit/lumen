@@ -16,7 +16,6 @@ and work delegated to other agents.
   Check all paths that can re-enable a dependency through feature unification.
   A runtime switch alone cannot remove build work.
 - Each CLI language must work without unrelated frontends or host extensions.
-  CIL alone must exclude JS, Node, browser, HTML and font dependencies.
   Numeric AOT must work without an allocator. Managed AOT must reuse the VM
   heap and GC without requiring the interpreter, JIT, OS or compiler on target.
 - Document supported combinations and cover them in isolated CI jobs.

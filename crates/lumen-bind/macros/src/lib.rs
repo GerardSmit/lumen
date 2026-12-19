@@ -288,14 +288,14 @@ fn expand_class(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
         .collect();
     let inheritance = match opts.get("extends") {
         Some(base) => format!(
-            "fn view(&self, ty: ::std::any::TypeId) -> Option<&dyn ::std::any::Any> {{ if ty == ::std::any::TypeId::of::<Self>() {{ Some(self) }} else {{ <{base} as {B}::Class>::view(&self.base, ty) }} }}
-             fn view_mut(&mut self, ty: ::std::any::TypeId) -> Option<&mut dyn ::std::any::Any> {{ if ty == ::std::any::TypeId::of::<Self>() {{ Some(self) }} else {{ <{base} as {B}::Class>::view_mut(&mut self.base, ty) }} }}"
+            "fn view(&self, ty: ::core::any::TypeId) -> Option<&dyn ::core::any::Any> {{ if ty == ::core::any::TypeId::of::<Self>() {{ Some(self) }} else {{ <{base} as {B}::Class>::view(&self.base, ty) }} }}
+             fn view_mut(&mut self, ty: ::core::any::TypeId) -> Option<&mut dyn ::core::any::Any> {{ if ty == ::core::any::TypeId::of::<Self>() {{ Some(self) }} else {{ <{base} as {B}::Class>::view_mut(&mut self.base, ty) }} }}"
         ),
         None => String::new(),
     };
     let base_impl = match opts.get("extends") {
-        Some(base) => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} where {base}: {B}::Methods<H> {{ fn base_class(ctx: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ {B}::register_class::<{ty}>(); H::class_object::<{base}>(ctx).map(Some) }} fn base_members(out: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{ <{base} as {B}::Methods<H>>::base_members(out); <{base} as {B}::Methods<H>>::members(out); }} }}"),
-        None => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} {{ fn base_class(_: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ Ok(None) }} fn base_members(_: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{}} }}"),
+        Some(base) => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} where {base}: {B}::Methods<H> {{ fn base_class(ctx: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ {B}::register_class::<{ty}>(); H::class_object::<{base}>(ctx).map(Some) }} fn base_members(out: &mut {B}::__private::Vec<{B}::FnItem<H>>) {{ <{base} as {B}::Methods<H>>::base_members(out); <{base} as {B}::Methods<H>>::members(out); }} }}"),
+        None => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} {{ fn base_class(_: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ Ok(None) }} fn base_members(_: &mut {B}::__private::Vec<{B}::FnItem<H>>) {{}} }}"),
     };
     let base_desc = match opts.get("extends") {
         Some(base) => format!("::core::option::Option::Some(<{base} as {B}::Class>::DESC)"),
@@ -562,7 +562,7 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
         let push = format!("out.push({B}::FnItem::of::<{modname}::{m}>());");
         let g = Gate {
             name: format!("__BindGate_{self_ty}_{m}"),
-            out_ty: format!("::std::vec::Vec<{B}::FnItem<H>>"),
+            out_ty: format!("{B}::__private::Vec<{B}::FnItem<H>>"),
             cfgs: &cfgs,
             hosts,
         };
@@ -586,7 +586,7 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
         );
         let gate = Gate {
             name: format!("__BindGate_{self_ty}_C{n}"),
-            out_ty: format!("::std::vec::Vec<{B}::ConstItem<H>>"),
+            out_ty: format!("{B}::__private::Vec<{B}::ConstItem<H>>"),
             cfgs: &cfgs,
             hosts: None,
         };
@@ -609,9 +609,9 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
          #[allow(private_bounds)]\n\
          impl<H: {B}::Host> {B}::Methods<H> for {self_ty} where {self_ty}: {B}::Inheritance<H>, {bounds} {{\n\
            fn base_class(ctx: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ <Self as {B}::Inheritance<H>>::base_class(ctx) }}\n\
-           fn base_members(out: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{ <Self as {B}::Inheritance<H>>::base_members(out) }}\n\
-           fn members(out: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{\n{pushes}\n}}\n\
-           fn constants(out: &mut ::std::vec::Vec<{B}::ConstItem<H>>) {{\n{const_pushes}\n}}\n\
+           fn base_members(out: &mut {B}::__private::Vec<{B}::FnItem<H>>) {{ <Self as {B}::Inheritance<H>>::base_members(out) }}\n\
+           fn members(out: &mut {B}::__private::Vec<{B}::FnItem<H>>) {{\n{pushes}\n}}\n\
+           fn constants(out: &mut {B}::__private::Vec<{B}::ConstItem<H>>) {{\n{const_pushes}\n}}\n\
          }}\n"
     );
     let mut ts: TokenStream = out.into_iter().collect();

@@ -519,9 +519,6 @@ impl<L: Lang> Builder<L> {
             native_hint: Cell::new(false),
             guards: RefCell::default(),
             numeric: Default::default(),
-            #[cfg(feature = "llvm")]
-            tier: super::jit::llvm::initial_tier(code.len(), nparams, &name),
-            #[cfg(not(feature = "llvm"))]
             tier: TierCounters::default(),
             code: Code::new(code),
             consts: consts.into(),

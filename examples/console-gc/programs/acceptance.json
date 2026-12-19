@@ -1,21 +1,4 @@
 {
-  "cil/entity_list.cs": {
-    "row": "Grow a List<Vector2>, copy an element out and write it back, look up an entity by string and format a field. Variants: user-defined struct, other list length, second interface implementation.",
-    "groups": [
-      "collections",
-      "objects",
-      "text",
-      "calls"
-    ]
-  },
-  "cil/loop_sum.cs": {
-    "row": "Loop over an aliased double array with a conditional update, with runtime-derived arguments.",
-    "groups": [
-      "control",
-      "collections",
-      "numeric"
-    ]
-  },
   "gdscript/collections_signals.gd": {
     "row": "Iterate a collection on an instance and keep a field across a signal wait. Variants: two instances resumed in reverse order.",
     "groups": [

@@ -26,11 +26,11 @@ impl std::ops::Index<usize> for Adj {
     }
 }
 
-pub(crate) struct Loop {
-    pub(crate) header: Block,
+pub struct Loop {
+    pub header: Block,
     /// The header first, then the rest in reverse postorder.
     pub(crate) blocks: Vec<Block>,
-    pub(crate) latches: Vec<Block>,
+    pub latches: Vec<Block>,
 }
 
 fn find_loops(cfg: &Cfg) -> Vec<Loop> {
@@ -238,7 +238,7 @@ impl Cfg {
 
     /// One natural loop per header, in inner-first order. Irreducible
     /// cycles with no dominating header deliberately do not qualify.
-    pub(crate) fn natural_loops(&self) -> &[Loop] {
+    pub fn natural_loops(&self) -> &[Loop] {
         if self.forward {
             return &[];
         }

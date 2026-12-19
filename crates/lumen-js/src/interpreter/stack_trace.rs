@@ -87,6 +87,21 @@ pub(crate) struct ScriptFrame {
     /// The source its positions are offsets into (a [`Sources`] key).
     pub(crate) src: Src,
     pub(crate) eval: bool,
+    /// The code of the top-level activation, when its call sites are numbers of its instructions.
+    pub(crate) chunk: RefCell<Option<Rc<crate::bytecode::Chunk>>>,
+}
+
+impl ScriptFrame {
+    /// The source position of call site `site` made by this activation.
+    pub(crate) fn position(&self, site: u32) -> u32 {
+        if site == NO_SITE {
+            NO_POS
+        } else if site & SITE_PC != 0 {
+            self.chunk.borrow().as_ref().map_or(NO_POS, |c| c.call_site_pos((site & !SITE_PC) as usize))
+        } else {
+            site
+        }
+    }
 }
 
 /// What a coroutine pushes as its frame each time it resumes (a resumed generator or async
@@ -851,7 +866,7 @@ impl Interp {
         let previous_depth = self.depth;
         let depth = self.fn_frames.len();
         if let Some(src) = src {
-            self.push_script_frame(Rc::new(ScriptFrame { src, eval }));
+            self.push_script_frame(Rc::new(ScriptFrame { src, eval, chunk: RefCell::default() }));
         }
         let saved_in_native = std::mem::replace(&mut self.in_native_call, false);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -970,7 +985,7 @@ impl Interp {
 
     /// The resume frame for a module body with top-level `await`.
     pub(crate) fn resume_frame_script(src: Option<Src>, settings: usize) -> ResumeFrame {
-        ResumeFrame::Script(Box::new(ModuleResumeFrame { source:src.map(|src|Rc::new(ScriptFrame {src,eval:false})),settings }))
+        ResumeFrame::Script(Box::new(ModuleResumeFrame { source:src.map(|src|Rc::new(ScriptFrame {src,eval:false,chunk:RefCell::default()})),settings }))
     }
 
     /// `Error.stackTraceLimit` as a frame count; `None` (no stack at all) when it is not a
@@ -1019,28 +1034,12 @@ impl Interp {
         let mut cursor = 0;
         for k in (0..n).rev() {
             let fr = frames[k];
-            // The natives this frame is calling, innermost first: runs of natives another native
-            // called (their sites carry the tag), each ending in one this frame called at the
-            // position it is at. A call adaptor clears the tag, so its callee ends a run too.
+            // The natives this frame is calling, innermost first: those called while it was the
+            // innermost frame.
             if cursor < natives.len() {
-                let pos = site_pos(if k + 1 == n {
-                    self.cur_site
-                } else {
-                    frames[k + 1].caller_site
-                });
                 let start = cursor;
-                if pos != NO_SITE {
-                    loop {
-                        let mut e = cursor;
-                        while e < natives.len() && site_is_native(natives[e].site) {
-                            e += 1;
-                        }
-                        if e < natives.len() && site_pos(natives[e].site) == pos {
-                            cursor = e + 1;
-                        } else {
-                            break;
-                        }
-                    }
+                while cursor < natives.len() && natives[cursor].frames == k + 1 {
+                    cursor += 1;
                 }
                 if skipping.is_none() {
                     for (j, c) in natives[start..cursor].iter().enumerate() {
@@ -1084,11 +1083,7 @@ impl Interp {
                 let Some(sf) = fr.extra.as_ref().and_then(|x| x.script.clone()) else {
                     continue;
                 };
-                let pos = if site == NO_SITE || site & SITE_PC != 0 {
-                    NO_POS
-                } else {
-                    site
-                };
+                let pos = sf.position(site);
                 let (file, lc, _) = self.sources.borrow_mut().describe(&sf.src, pos);
                 let (line, col) = lc.map_or((-1.0, 0.0), |(l, c)| (l as f64, c as f64));
                 let (flags, extra) = if sf.eval {
@@ -1104,60 +1099,6 @@ impl Interp {
                     extra,
                 ]);
             } else {
-                // A call site inside inlined array callbacks: the arrow's and the builtin's
-                // frames first, then this one at the method call (see `inline_callback`).
-                #[cfg(feature = "compiler")]
-                let mut site = site;
-                #[cfg(feature = "compiler")]
-                if site != NO_SITE
-                    && site & SITE_PC != 0
-                    && crate::bytecode::inline_callback::used()
-                {
-                    let callee = fr.callee();
-                    if let Some((func, mut pos, regions)) = crate::bytecode::inline_callback::expand(
-                        &callee,
-                        (site & !SITE_PC) as usize,
-                    ) {
-                        let src = source_of(&func);
-                        for (call_pos, name) in regions {
-                            if count >= limit {
-                                break;
-                            }
-                            let (file, lc) = match &src {
-                                Some(s) => {
-                                    let (f, lc, _) = self.sources.borrow_mut().describe(s, pos);
-                                    (f, lc)
-                                }
-                                None => (Value::str("<anonymous>"), None),
-                            };
-                            let (line, col) = lc.map_or((-1.0, 0.0), |(l, c)| (l as f64, c as f64));
-                            out.extend([
-                                Value::Undefined,
-                                Value::Num(line),
-                                Value::Num(col),
-                                Value::Num(F_PSEUDO as f64),
-                                file,
-                            ]);
-                            count += 1;
-                            if count >= limit {
-                                break;
-                            }
-                            out.extend([
-                                Value::Undefined,
-                                Value::Num(-1.0),
-                                Value::Num(0.0),
-                                Value::Num((F_PSEUDO | F_NATIVE) as f64),
-                                Value::str(name),
-                            ]);
-                            count += 1;
-                            pos = call_pos;
-                        }
-                        if count >= limit {
-                            break;
-                        }
-                        site = if pos == NO_POS { NO_SITE } else { pos };
-                    }
-                }
                 let flags = if fr.construct { F_CONSTRUCT } else { 0 };
                 out.extend([
                     Value::Obj(fr.callee()),
@@ -1178,11 +1119,7 @@ impl Interp {
         let caller = match k.checked_sub(1).map(|j| &self.fn_frames[j]) {
             Some(fr) if fr.fn_ptr != 0 => Some(self.resolve_fn(&Value::Obj(fr.callee()), site, 0)),
             Some(fr) => fr.extra.as_ref().and_then(|x| x.script.clone()).map(|sf| {
-                let pos = if site == NO_SITE || site & SITE_PC != 0 {
-                    NO_POS
-                } else {
-                    site
-                };
+                let pos = sf.position(site);
                 let (file, line, _) = self.sources.borrow_mut().describe(&sf.src, pos);
                 Resolved {
                     func: Value::Undefined,
@@ -1572,7 +1509,7 @@ impl Interp {
             let site = site_pos(if k + 1 == n { self.cur_site } else { self.fn_frames[k + 1].caller_site });
             let (file, location) = if frame.fn_ptr == 0 {
                 let Some(source) = frame.extra.as_ref().and_then(|extra| extra.script.as_ref()) else { continue };
-                let pos = if site == NO_SITE || site & SITE_PC != 0 { NO_POS } else { site };
+                let pos = source.position(site);
                 let (file, location, _) = self.sources.borrow_mut().describe(&source.src, pos);
                 (file, location)
             } else {

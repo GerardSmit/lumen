@@ -1,70 +1,19 @@
-//! Class construction on the bytecode tier.
-//!
-//! * Instance field initializers (see `interpreter::class_fields`, which synthesizes the
-//!   initializer method): the `%definefield%(key, init, named)` intrinsic statement compiles to
-//!   `LoadThis; <init>; DefineField` — never reachable from source (`%` is not an identifier
-//!   character), and the synthetic method only ever runs compiled.
-//! * Class constructor bodies run as VM frames ([`run_class_body`]) instead of through
-//!   `run_constructor_on` → `call_user` → `call_user_inner` → `run`: `new C()` of a base class
-//!   from bytecode enters an inline frame ([`inline_class_ctor`]); other constructs
-//!   ([`construct_class`]) and `super(…)` reaching a class parent ([`run_class_ctor_on`]) run
-//!   the body on a fresh driver.
-#[cfg(feature = "compiler")]
-use super::{ArrayElem, Op};
-#[cfg(feature = "compiler")]
-use super::{Bail, CResult, Compiler};
-#[cfg(feature = "compiler")]
-use crate::ast::Expr;
+//! Class construction on functions that Lumen IR wrote: class constructor bodies run as VM frames
+//! ([`run_class_body`]) instead of through `run_constructor_on` -> `call_user` -> `call_user_inner`.
+//! Constructs ([`construct_class`]) and `super(...)` reaching a class parent ([`run_class_ctor_on`])
+//! run the body on a fresh frame.
 #[cfg(feature = "compiler")]
 use crate::interpreter::{Abrupt, Interp};
 #[cfg(feature = "compiler")]
 use crate::value::Callable;
 use crate::value::{Gc, Value};
-#[cfg(feature = "compiler")]
-use std::rc::Rc;
-
-/// The intrinsic's callee name.
-pub(crate) const DEFINE_FIELD: &str = "%definefield%";
-
-#[cfg(feature = "compiler")]
-impl Compiler {
-    /// `%definefield%("key", init, named)`: evaluates to undefined.
-    pub(super) fn define_field_intrinsic(&mut self, args: &[ArrayElem]) -> CResult {
-        let [ArrayElem::Item(Expr::Str(key)), ArrayElem::Item(init), ArrayElem::Item(Expr::Bool(named))] =
-            args
-        else {
-            return Err(Bail);
-        };
-        self.expr(&Expr::This)?;
-        self.expr(init)?;
-        let n = self.name_idx(key);
-        self.emit(Op::DefineField(n, *named));
-        self.emit(Op::Undef);
-        Ok(())
-    }
-}
-
-/// `Op::DefineField`: name an anonymous function value after the field, then DefineField.
-#[inline]
-#[cfg(feature = "compiler")]
-pub(crate) fn define_field(
-    i: &mut Interp,
-    this: Value,
-    key: &Rc<str>,
-    named: bool,
-    v: Value,
-) -> Result<(), Abrupt> {
-    if named {
-        i.set_fn_name(&v, crate::eval::private_display(key));
-    }
-    i.define_instance_field(&this, key, v)
-}
 
 /// A compiled class constructor that may run as a VM frame, and whether its class is derived
 /// (a derived construct runs only a derived-mode chunk and a base one only a plain chunk, see
 /// `Interp::call_user_inner`); `allow_derived` admits derived classes at all. The instance
 /// fields are the caller's job.
 #[inline]
+
 #[cfg(feature = "compiler")]
 fn class_ctor(
     i: &Interp,
@@ -108,19 +57,9 @@ fn class_ctor(
         env: u.env.clone(),
         strict: f.is_strict,
         arrow: false,
-        class_fields: !derived,
+        body: u.body.clone()?,
     };
     Some((ic, derived))
-}
-
-/// [`super::inline_ctor`] for a *base* class constructor (`new C()` from the bytecode VM): its
-/// compiled body runs as an inline frame after `enter_inline` has initialized the instance's
-/// fields (the ordinary path's `run_constructor_on` order). Derived classes (their `this` is
-/// created by `super()`) run through [`construct_class`] instead.
-#[inline]
-#[cfg(feature = "compiler")]
-pub(crate) fn inline_class_ctor(i: &Interp, callee: &Value) -> Option<super::InlineCallee> {
-    class_ctor(i, callee, false).map(|(ic, _)| ic)
 }
 
 /// A user function's own `prototype` value. Every user function's `prototype` is a
@@ -139,7 +78,8 @@ pub(super) fn own_prototype(o: &Gc) -> Option<Value> {
 /// Run class constructor `ctor`'s compiled body on `inst` as a VM frame, with the active
 /// new.target `new_target` (`run_constructor_on`'s user arm → `call_user` → `call_user_inner`,
 /// net): `super(…)` is legal exactly in a derived body. Returns the body's completion value (a
-/// derived body's is already the [[Construct]] result, see `Op::DerivedReturn`).
+/// derived body's is already the [[Construct]] result).
+
 #[cfg(feature = "compiler")]
 fn run_class_body(
     i: &mut Interp,
@@ -160,6 +100,7 @@ fn run_class_body(
 /// `C` with a compiled constructor and a non-proxy user-function new.target:
 /// OrdinaryCreateFromConstructor, a base class's instance fields, then the body as a VM frame
 /// with the [[Construct]] return rule. `None`: not eligible (nothing was done).
+
 #[cfg(feature = "compiler")]
 pub(crate) fn construct_class(
     i: &mut Interp,
@@ -229,6 +170,7 @@ pub(crate) fn construct_class(
 /// compiled constructor running on the existing object `this`, with the pending new.target:
 /// a base class's fields, then the body as a VM frame. Returns the body's completion value.
 /// `None`: not eligible (nothing was done).
+
 #[cfg(feature = "compiler")]
 pub(crate) fn run_class_ctor_on(
     i: &mut Interp,

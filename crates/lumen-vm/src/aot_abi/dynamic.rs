@@ -35,17 +35,133 @@ pub struct Word {
 }
 
 pub const WORD_BYTES: u32 = 16;
+
+/// The activations and registers of the open module, as compiled code finds them through the first
+/// word of the context to push and pop a direct call itself.
+#[repr(C)]
+pub struct CallStack {
+    /// The address of register word 0.
+    pub cells: u64,
+    /// The first register no activation holds.
+    pub top: u64,
+    /// Where the registers of a direct call must end: the stack less the room kept for errors.
+    pub end: u64,
+    /// The address of the first activation record ([`Frame`]).
+    pub frames: u64,
+    /// The activations live, and room for how many.
+    pub depth: u64,
+    pub room: u64,
+    /// Direct calls compiled code may still nest before the runtime measures the native stack.
+    pub budget: u64,
+    /// The address of the first [`Site`], and how many there are.
+    pub sites: u64,
+    pub site_count: u64,
+    /// Depth of the activation whose own frame a handler added to the trace of an exception, or
+    /// 0. Popping that activation is the runtime's.
+    pub marked: u64,
+    /// The address of the module's first constant word, a constant of index `k` at `k` words on.
+    pub constants: u64,
+    /// The address of the first [`Method`], and how many there are.
+    pub methods: u64,
+    pub method_count: u64,
+    /// The address of the `u32` count of changes to the tables a kept method lookup read.
+    pub changes: u64,
+    /// The address of the first [`Global`], and how many there are.
+    pub globals: u64,
+    pub global_count: u64,
+    /// The address of the `u32` count of changes to the globals.
+    pub writes: u64,
+    /// The rule set of the running operation: its index into the image's rule sets, 0 for those of
+    /// the module. Only programs with several rule sets write it, before every service call.
+    pub rules: u64,
+}
+
+/// What a call site of [`Service::CallSite`] learned: compiled code that finds the closure
+/// `function` (the bits of its word) in the callee register pushes an activation of `size`
+/// registers for function `info`, moves its arguments to the first registers and calls `body`.
+/// Only a call whose arguments are exactly the callee's parameters gets one; a zero record
+/// matches no closure. With `passes` 1 the callee's first parameter is the receiver of a call
+/// that has one ([`RECEIVER`]), in the register before the callee, and its arguments follow.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub function: u64,
+    pub body: u64,
+    pub size: u32,
+    pub info: u32,
+    pub passes: u32,
+    pub spare: u32,
+}
+
+impl Site {
+    pub const EMPTY: Self = Self { function: 0, body: 0, size: 0, info: 0, passes: 0, spare: 0 };
+}
+
+/// What a method call site of [`Service::Method`] found: a receiver whose [`Direct`] has the shape
+/// `shape` and the prototype `proto`, while the count of changes is still `changes`, finds
+/// `function`, and passes itself to it when `passes` is not zero. `owner` keeps the prototype
+/// alive. A zero record matches no receiver.
+/// A record of a field read of [`Service::GetKept`] has no function: its receivers hold the field
+/// in the slot one less than `slot`, which is zero in every other record.
+#[repr(C)]
+pub struct Method {
+    pub shape: u64,
+    pub proto: u64,
+    pub function: Word,
+    pub changes: u32,
+    pub passes: u32,
+    pub owner: Word,
+    pub slot: u32,
+    pub spare: u32,
+}
+
+/// Where the global named by the constant of the same index keeps its value: compiled code that
+/// reads that global while the count of changes to the globals is still `writes` reads the word at
+/// `cell`, and replaces a bool or number there by another when `replaces` is not zero. Replacing
+/// the value of a plain global is no change to the globals. A record that holds nothing has
+/// `writes` at `u32::MAX`, which the count never reaches.
+#[repr(C)]
+pub struct Global {
+    pub cell: u64,
+    pub writes: u32,
+    pub replaces: u32,
+}
+
+/// An activation record: the closure that runs and the class constructing it or NIL, its first
+/// register with the varargs below it, the arguments the call gave, the function, and where the
+/// results of the call it makes go.
+#[repr(C)]
+pub struct Frame {
+    pub function: Word,
+    pub target: Word,
+    pub base: u32,
+    pub varargs: u32,
+    pub given: u32,
+    pub info: u32,
+    pub dest: u32,
+    pub want: u32,
+}
 pub const TAG_OFFSET: u32 = 0;
 pub const AUX_OFFSET: u32 = 4;
 pub const BITS_OFFSET: u32 = 8;
 /// The scratch register with the source position: a nil word whose other fields are the line,
 /// 0 when none is recorded, and the constant naming the chunk.
 pub const POSITION: u32 = 4;
+/// The scratch register a field service fills for the cache of its site: a word whose `bits` are
+/// the shape the field was found in and whose `aux` is its slot, or a nil word.
+pub const SITE: u32 = 6;
+/// The slot a field site keeps for a read that found the length of containers of the shape it
+/// keeps, which their [`Direct::count`] gives.
+pub const LENGTH_SLOT: u32 = u32::MAX;
+/// Registers every activation has past those of its function, from register `registers`: the
+/// scratch registers above among them.
+pub const SCRATCH: u32 = 7;
 
 // What compiled code reads of an object without a service. Every field is little more than
 // a cache: a miss goes to the service.
 /// From the address in a [`REF`] to the 64-bit address of the [`Direct`] of a table, or of
-/// the word in a cell with bit 0 set. Other objects have an empty [`Direct`].
+/// the word in a cell with bit 0 set. A function's [`Direct`] has only `data`: the address of
+/// its captures, or 0. Other objects have an empty [`Direct`].
 pub const VIEW_OFFSET: u32 = 8;
 
 /// The elements of a list, tuple or array part that no prototype or hook can affect.
@@ -59,6 +175,28 @@ pub struct Direct {
     pub writable: u32,
     /// One more than the length of a list or tuple, or 0 to ask the service.
     pub count: u32,
+    /// How many elements fit in the allocation of a map that grows by one at its end with no
+    /// hook in the way, else zero. Compiled code appends a value below it in place: it stores
+    /// the value, the new length at [`Self::length`], and one more in `readable`, `writable` and
+    /// `count`.
+    pub room: u32,
+    /// The fields of a class with a layout, as words from `data`. Its elements are not
+    /// readable then. Zero for every other table.
+    pub fields: u16,
+    /// How many of them a store may replace without a service: none when the table is closed or frozen.
+    pub stores: u16,
+    /// The shape of the table's fields: tables with the same shape hold the same names in the same
+    /// slots. Zero when its fields have no shape.
+    pub shape: u64,
+    /// The address of slot 0 of a table with a shape.
+    pub slots: u64,
+    /// The same address when a store may replace the value of a slot without a service, else zero.
+    pub writes: u64,
+    /// What the methods of a table whose shape names all its own fields come from: the address of
+    /// its prototype, or 1 when it has none. Zero for every other table.
+    pub proto: u64,
+    /// The address of the length of the elements, a u64, when `room` is not zero.
+    pub length: u64,
 }
 
 /// Absent value: nil, None, undefined. A zeroed register is NIL.
@@ -74,8 +212,31 @@ pub const INT32: u32 = 6;
 pub const FLOAT32: u32 = 7;
 /// An [`Intrinsic`] as a first-class function. `bits` is its id.
 pub const NATIVE: u32 = 8;
-/// A counted handle. The payload kind identifies text, table, function, ...
+/// A text of at most [`SHORT_BYTES`] bytes held in the word itself. `bits` has its bytes from the
+/// lowest and, in the top byte, its length and unit mode (`len | mode << 4`); `aux` is as a
+/// [`TEXT`]'s, never a symbol. Every text that short is held so, which makes two of them equal
+/// exactly when their tags and bits are. Not counted.
+pub const SHORT: u32 = 9;
+/// The most bytes a [`SHORT`] text holds.
+pub const SHORT_BYTES: usize = 7;
+/// A counted handle. The payload kind identifies table, function, ...
 pub const REF: u32 = 16;
+/// A text: `bits` point at its string buffer. `aux` holds its unit mode ([`TEXT_MODE`]),
+/// [`TEXT_SYMBOL`] for a symbol, and from bit [`TEXT_NAME_SHIFT`] one more than its index when
+/// it is a constant of the module. Counted as a reference is.
+pub const TEXT: u32 = 17;
+pub const TEXT_MODE: u32 = 3;
+pub const TEXT_SYMBOL: u32 = 4;
+pub const TEXT_NAME_SHIFT: u32 = 4;
+/// Whether a word of this tag owns a count, kept where [`STRONG_OFFSET`] says from its `bits`.
+pub const fn counted(tag: u32) -> bool { tag >= REF }
+/// Whether a word of this tag is a reference or a text: more than an empty value, a bool, a number
+/// or a built-in.
+pub const fn compound(tag: u32) -> bool { tag >= REF || tag == SHORT }
+/// Where the `u32` count of owners of a counted word's object lives, from its `bits`.
+pub const STRONG_OFFSET: i32 = 0;
+/// A count of owners that no longer changes: the object lives until the program ends.
+pub const STRONG_STICKY: u32 = u32::MAX;
 
 impl Word {
     pub const NIL: Self = Self { tag: NIL, aux: 0, bits: 0 };
@@ -90,7 +251,11 @@ impl Word {
 
 macro_rules! rules {
     ($( $(#[$m:meta])* $name:ident = $shift:literal ; )+) => {
-        impl Rules { $( $(#[$m])* pub const $name: Self = Self(1 << $shift); )+ }
+        impl Rules {
+            $( $(#[$m])* pub const $name: Self = Self(1 << $shift); )+
+            /// Every flag with its name, for messages.
+            pub const FLAGS: &'static [(&'static str, Self)] = &[ $( (stringify!($name), Self(1 << $shift)) ),+ ];
+        }
         /// Every flag has a bit of its own, above the policy fields.
         const _: () = {
             let mut taken = 0x3fff_u128;
@@ -342,6 +507,35 @@ rules! {
     INDEFINITE_POWER = 84;
     /// A function without a name has an empty one. Otherwise it has NIL.
     EMPTY_NAMES = 85;
+    /// Converting text that is no number gives zero.
+    UNPARSABLE_IS_ZERO = 86;
+    /// Converting a bool gives one or zero.
+    BOOL_CONVERTS = 87;
+    /// A number stored in a field of a value becomes the kind of number the field holds.
+    FIELDS_KEEP_KIND = 88;
+}
+
+impl Rules {
+    /// The flags that describe data: how it is spelled, printed, numbered, hashed and compared.
+    /// Values cross functions, so one program cannot have two answers to them.
+    pub const DATA: Self = Self(
+        0x3fff
+            | Self::FIELDS_ARE_KEYS.0 | Self::NUMERIC_KEYS_UNIFY.0 | Self::TEXT_KEYS.0 | Self::NIL_REMOVES.0
+            | Self::STRUCTURAL_EQUALITY.0 | Self::STRUCTURAL_KEYS.0 | Self::FROZEN_KEYS.0 | Self::BOOL_IS_INT.0
+            | Self::DOUBLE_NUMBERS.0 | Self::FLOAT32_VALUES.0 | Self::COMPONENTWISE_VALUES.0 | Self::DISTINCT_BIGINTS.0
+            | Self::DISTINCT_NULL.0 | Self::FIELD_ROLES.0 | Self::TITLE_BOOLEANS.0 | Self::INSPECTS_VALUES.0
+            | Self::TRUNCATED_POSITIONS.0,
+    );
+
+    /// The name of the first rule describing data on which the two sets disagree.
+    pub fn data_difference(self, other: Self) -> Option<&'static str> {
+        if self.index() != other.index() { return Some("index base"); }
+        if self.units() != other.units() { return Some("text units"); }
+        if self.format() != other.format() { return Some("number format"); }
+        if self.display() != other.display() { return Some("display style"); }
+        let differing = (self.0 ^ other.0) & Self::DATA.0;
+        Self::FLAGS.iter().find(|(_, flag)| differing & flag.0 != 0).map(|(name, _)| *name)
+    }
 }
 
 /// Additional errors of this tier. The parent module holds the shared ones.
@@ -375,10 +569,17 @@ pub const UNPACK_COUNT: u32 = 0x4c00_080e;
 pub const MISSING_KEY: u32 = 0x4c00_080f;
 pub const MISSING_FIELD: u32 = 0x4c00_0810;
 pub const MISSING_NAME: u32 = 0x4c00_0811;
+/// A variable that was read before anything set it.
+pub const UNSET_NAME: u32 = 0x4c00_0814;
 /// A run that continued after errors the program already reported.
 pub const REPORTED: u32 = 0x4c00_0812;
 /// A table changed size while an iterator walked it.
 pub const CHANGED: u32 = 0x4c00_0813;
+/// A native failed in a way no other kind names.
+pub const FAILED: u32 = 0x4c00_0815;
+/// [`NATIVE`] bits from here up name a function of a native module (see
+/// [`Intrinsic::BoundModule`]): the bits less this are its index among those the program made.
+pub const BOUND_NATIVE: u32 = 0x4000_0000;
 
 /// Function flags in a module image.
 pub const VARARG: u32 = 1;
@@ -406,8 +607,16 @@ pub const DEFAULTS_UPVALUE: u32 = 64;
 pub const NAMED_DEFAULTS_UPVALUE: u32 = 128;
 /// A frame of the function shows in the trace of an exception (with [`Rules::TRACE_FRAMES`]).
 pub const TRACED: u32 = 256;
+/// Parameters the caller did not supply and that have no default arrive as HOLE, and so do
+/// parameters the caller skipped by naming later ones.
+pub const MARKS_MISSING: u32 = 512;
+/// The function reads the class whose construction called it ([`Service::NewTarget`]). Only
+/// calls of such functions keep it in their frame.
+pub const READS_NEW_TARGET: u32 = 1024;
+/// A generator body that runs at its call up to its first yield, whose values nobody sees.
+pub const PRIMED_BODY: u32 = 2048;
 /// Every flag a function record may carry.
-pub const FUNCTION_FLAGS: u32 = TRACED * 2 - 1;
+pub const FUNCTION_FLAGS: u32 = PRIMED_BODY * 2 - 1;
 /// [`Service::Throw`] `imm`: the value was thrown before and keeps the frames it recorded.
 pub const THROW_KEEPS_FRAMES: u32 = 1;
 
@@ -427,6 +636,8 @@ pub const IN_PLACE: u32 = 1 << 9;
 /// A table label (the key label of `Intrinsic::TypeLabel`) with this bit set marks a list that is copied
 /// when it is stored into, as a value-kind table is, and is not shared by identity.
 pub const LABEL_COPIED: u32 = 1 << 31;
+/// A flag of the immediate of `Accessor`: iteration and the functions that list keys skip the property.
+pub const ACCESSOR_HIDDEN: u32 = 2;
 /// An entry of the error section whose code has this bit names a message template
 /// for the variant in the other bits. `{0}`, `{1}`, ... stand for the operands the
 /// raising operation names. Without a template the error has its generic text.
@@ -491,8 +702,42 @@ pub const MSG_CLASS_FIELD: u32 = 36;
 pub const MSG_CONCAT_TEXT: u32 = 37;
 /// A value that can change, used as a key (FROZEN_KEYS): its kind.
 pub const MSG_UNHASHABLE: u32 = 38;
+/// Parameters a call did not supply, which the caller cannot leave out. Operands: the callee name,
+/// then the parameter names spelled as literals: one name (`_ONE`), two (`_TWO`), or the count,
+/// all but the last joined by `, ` and the last one (`_MANY`).
+pub const MSG_ARGS_MISSING_ONE: u32 = 40;
+pub const MSG_ARGS_MISSING_TWO: u32 = 41;
+pub const MSG_ARGS_MISSING_MANY: u32 = 42;
+/// The same for parameters that can only be given by name.
+pub const MSG_NAMED_MISSING_ONE: u32 = 43;
+pub const MSG_NAMED_MISSING_TWO: u32 = 44;
+pub const MSG_NAMED_MISSING_MANY: u32 = 45;
+/// More positional arguments than a function takes. Operands: the callee name, the number of
+/// parameters that take one, the number given. `_ONE` is for one parameter (operands: callee, given),
+/// `_ONE_GIVEN` for one argument given to a function with another number of parameters (callee, parameters),
+/// `_RANGE` for a function with optional parameters (callee, required, parameters, given).
+pub const MSG_ARGS_TOO_MANY: u32 = 46;
+pub const MSG_ARGS_TOO_MANY_ONE: u32 = 47;
+pub const MSG_ARGS_TOO_MANY_ONE_GIVEN: u32 = 48;
+pub const MSG_ARGS_TOO_MANY_RANGE: u32 = 49;
+/// A name that no parameter takes. Operands: the callee name, the name spelled as a literal.
+pub const MSG_NAME_UNKNOWN: u32 = 50;
+/// A parameter given twice, by position and name. Operands as for [`MSG_NAME_UNKNOWN`].
+pub const MSG_NAME_REPEATED: u32 = 51;
+/// Reading, and assigning, a private member of something that is no instance of the class.
+pub const MSG_PRIVATE_GET: u32 = 52;
+pub const MSG_PRIVATE_SET: u32 = 53;
+/// A variable that was read before anything set it. Operand: its name.
+pub const MSG_UNSET: u32 = 54;
+/// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
+pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.
 pub const OPEN_PACK: u32 = 1 << 31;
+/// [`Service::Check`] types.
+pub const CHECK_TEXT: u32 = 1;
+pub const CHECK_OBJECT: u32 = 2;
+/// The most fields a layout can have: a [`Direct`] counts them in 16 bits.
+pub const MAX_FIELDS: usize = u16::MAX as usize;
 /// [`Service::Compare`] immediate, after the order of `bytecode::CmpOp`.
 pub const CMP_IDENTITY: u32 = 6;
 /// Strict equality regardless of LOOSE_EQUALITY.
@@ -566,17 +811,32 @@ services! {
     /// FLOAT32, or REF for text). `c` selects a saturating (1), wrapping (0)
     /// or checked (2) narrowing.
     Convert = 11, "aot-dynamic", lumen_d1_convert, ANY;
+    /// `R(a) = R(b) + imm` as a signed integer, in the kind of number `R(b)` is. Other values are
+    /// converted to a number first.
+    Increment = 12, "aot-dynamic", lumen_d1_increment, ANY;
 
     /// `R(a) = R(b)[R(c)]`.
     GetIndex = 16, "aot-dynamic", lumen_d1_get_index, ANY;
     /// `R(b)[R(c)] = R(a)`.
     SetIndex = 17, "aot-dynamic", lumen_d1_set_index, ANY;
     /// `R(a) = R(b).K(imm)`.
-    /// With `c` 1 the result is only called, with `R(b)` as its [`RECEIVER`].
+    /// With bit 0 of `c` set the result is only called, with `R(b)` as its [`RECEIVER`]. The rest
+    /// of `c`, when not zero, is the scratch register the service tells the site's cache in, see [`SITE`].
     GetField = 18, "aot-dynamic", lumen_d1_get_field, ANY;
-    /// `R(b).K(imm) = R(a)`.
+    /// `R(a) = R(b).K(imm)`, a value that is only called, with `R(b)` as its [`RECEIVER`]. `c`,
+    /// when not zero, is one more than the number of the call site, whose last lookup on the
+    /// prototypes the service keeps, in the [`Method`] record of that number, as [`Service::Method`].
+    GetCalled = 31, "aot-dynamic", lumen_d1_get_called, ANY;
+    /// `R(a) = R(b).K(imm)` where fields go through roles. `c`, when not zero, is one more than the
+    /// number of the site, whose last read of an own field the service keeps, in the [`Method`]
+    /// record of that number, while the classes that read went through stay as they are.
+    GetKept = 13, "aot-dynamic", lumen_d1_get_kept, ANY;
+    /// `R(b).K(imm) = R(a)`. `c`, when not zero, is the scratch register for the site's cache.
     SetField = 19, "aot-dynamic", lumen_d1_set_field, ANY;
     /// `R(a+1) = R(b); R(a) = method R(b).K(imm)`.
+    /// With FIELD_ROLES, `R(a+1)` is a hole when the method takes no receiver, and a call drops a first
+    /// argument that is a hole. `c`, when not zero, is one more than the number of the call site,
+    /// whose last lookup the service keeps, in the [`Method`] record of that number.
     Method = 20, "aot-dynamic", lumen_d1_method, ANY;
     GetGlobal = 21, "aot-dynamic", lumen_d1_get_global, ANY;
     /// `globals[K(imm)] = R(a)`.
@@ -593,8 +853,15 @@ services! {
     /// the receiver `R(b)`.
     GetSuper = 27, "aot-dynamic", lumen_d1_get_super, ANY;
 
+    /// `R(a) =` the private member of `R(b)` that the class `R(c)` declares under the key K(imm).
+    /// [`SHARED_MEMBER`] in `imm`: the class holds it.
+    GetPrivate = 29, "aot-dynamic", lumen_d1_get_private, ANY;
+    /// Store `R(a)` in the private member of `R(b)`. Operands as for `GetPrivate`.
+    SetPrivate = 30, "aot-dynamic", lumen_d1_set_private, ANY;
+
     /// `R(a) =` a table of kind `imm` holding `c` registers from `b`. A map
-    /// takes `c` key and value pairs.
+    /// takes `c` key and value pairs. With `c` 0, `b` is how many elements, or entries of a
+    /// map, to make room for.
     New = 32, "aot-dynamic", lumen_d1_new, ANY;
     /// `R(a) =` an object of kind `imm` whose prototype is `R(b)`.
     NewObject = 33, "aot-dynamic", lumen_d1_new_object, ANY;
@@ -610,6 +877,9 @@ services! {
     NewClass = 38, "aot-dynamic", lumen_d1_new_class, ANY;
     /// Define `R(a)[R(b)]` as an accessor calling `R(c)`. `imm`: 0 getter, 1 setter.
     Accessor = 39, "aot-dynamic", lumen_d1_accessor, ANY;
+    /// Store `R(c)` as the own property `R(b)` of `R(a)`, without setters and prototypes. With `imm` 0
+    /// the property is skipped by enumeration.
+    Define = 28, "aot-dynamic", lumen_d1_define, ANY;
     /// `R(a) = BOOL(R(b) is an instance of R(c))`, or of any class in a tuple.
     InstanceOf = 40, "aot-dynamic", lumen_d1_instance_of, ANY;
     /// `R(a) =` a copy of the value table `R(b)`. Other values are shared.
@@ -644,18 +914,51 @@ services! {
     /// Upvalue `b` of the closure `R(a)` is `R(c)` (`imm` 0) or `U(c)` (1).
     Capture = 55, "aot-dynamic", lumen_d1_capture, ANY;
 
+    /// Instances of the class `R(a)` keep their fields in fixed slots, named by the list `K(imm)`
+    /// in slot order, base class fields first.
+    UseLayout = 60, "aot-dynamic", lumen_d1_use_layout, ANY;
+    /// Raise TYPE unless `R(a)` has the type `b`: [`CHECK_TEXT`], or [`CHECK_OBJECT`] for an
+    /// instance of a class whose slots start with the names of the list `K(imm)`.
+    Check = 61, "aot-dynamic", lumen_d1_check, ANY;
+    /// `R(a) = R(b).K(imm)` where `c` is the slot of that name in the layout of `R(b)`.
+    GetSlot = 62, "aot-dynamic", lumen_d1_get_slot, ANY;
+    /// `R(b).K(imm) = R(a)` where `c` is the slot of that name in the layout of `R(b)`.
+    SetSlot = 63, "aot-dynamic", lumen_d1_set_slot, ANY;
+
     /// Call `R(a)` with `b - 1` arguments from `a+1` and store `c - 1`
     /// results from `a`. `b == 0`: arguments run up to register `imm`, then
     /// the pack. `c == 0`: leave all results in the pack. With [`RECEIVER`] in
     /// `c`, `R(a-1)` is passed first to a function with [`METHOD_BODY`].
     Call = 64, "aot-dynamic", lumen_d1_call, ANY;
+    /// [`Service::Call`] with `b - 1` arguments and one result wanted or none (`c` 1 or 2,
+    /// with [`RECEIVER`]), through call site `imm - 1`: the site keeps the closure it called last
+    /// and calls its body directly while it calls that closure again.
+    CallSite = 74, "aot-dynamic", lumen_d1_call_site, ANY;
+    /// Finish a call compiled code made directly through a [`Site`]: the callee's body returned
+    /// status `imm`. Pops its activation and stores the result as [`Service::CallSite`] does.
+    Leave = 75, "aot-dynamic", lumen_d1_leave, ANY;
+    /// [`Service::CallSite`] where `R(a)` holds a [`NATIVE`]: the intrinsic runs at once, and the
+    /// site learns nothing.
+    CallNative = 76, "aot-dynamic", lumen_d1_call_native, ANY;
     /// Call `R(b)` with the list `R(c)` and, when `imm != 0`, the name to value
     /// map in register `imm - 1`. `R(a)` receives the result.
     CallList = 65, "aot-dynamic", lumen_d1_call_list, ANY;
     /// Construct `R(a)` with `b - 1` arguments from `a+1` into `R(a)`.
     Construct = 66, "aot-dynamic", lumen_d1_construct, ANY;
+    /// Begin [`Service::Construct`] for compiled code to finish: the instance replaces the class
+    /// in `R(a)`, the activation of the class's initializer is pushed at the top of the stack with
+    /// the instance in its register 0 and the arguments after it, and `R(c)` gets a nil word whose
+    /// `bits` are the address of the initializer's body. Returns [`crate::aot_abi::UNSUPPORTED`],
+    /// with nothing changed, when it does not begin so.
+    ConstructEnter = 77, "aot-dynamic", lumen_d1_construct_enter, ANY;
+    /// Finish a construction [`Service::ConstructEnter`] began, whose initializer's body returned
+    /// status `imm`: pops its activation, and stores in `R(a)` what the body returned where that
+    /// replaces the instance.
+    ConstructLeave = 78, "aot-dynamic", lumen_d1_construct_leave, ANY;
     /// Return `b - 1` registers from `a`. `b == 0`: registers up to `imm`,
-    /// then the pack.
+    /// then the pack. A body that returns one value may instead move it to its register 0 and
+    /// return [`crate::aot_abi::RETURNED`]. The service does that itself, with that status, when
+    /// the pack alone holds one value.
     Return = 67, "aot-dynamic", lumen_d1_return, ANY;
     /// `R(a..a+b-1)` = varargs, or leave them in the pack when `b == 0`.
     Varargs = 68, "aot-dynamic", lumen_d1_varargs, ANY;
@@ -663,14 +966,16 @@ services! {
     RestList = 69, "aot-dynamic", lumen_d1_rest_list, ANY;
     /// `R(a) =` the number of arguments the running call was given, receiver included.
     ArgCount = 70, "aot-dynamic", lumen_d1_arg_count, ANY;
+    /// `R(a) =` the class whose construction called the running function, or NIL. Only functions
+    /// with [`READS_NEW_TARGET`] have one.
+    NewTarget = 73, "aot-dynamic", lumen_d1_new_target, ANY;
 
     /// OK when `R(a)` is function `imm` of the module, neither bound nor with bound arguments.
     /// Any other status says no and leaves nothing pending.
     Runs = 71, "aot-dynamic", lumen_d1_runs, PURE;
-    /// `R(a) =` the field `R(b + 1)` of `R(b)`, or `R(b + 2)` when there is none. The program
-    /// only calls the result: a library method is not bound, and its receiver goes to `R(c)`
-    /// for a [`Service::Call`] with `imm` `c + 1`.
-    GetCallee = 72, "aot-dynamic", lumen_d1_get_callee, ANY;
+
+    /// Raise [`UNSET_NAME`] for the variable `K(imm)`.
+    Unset = 72, "aot-dynamic", lumen_d1_unset, ANY;
 
     /// Numeric `for` prologue on limit, step and index at `a`.
     /// `R(b) = BOOL(runs)`.
@@ -723,6 +1028,15 @@ services! {
     /// Delegate to the iterator `R(b)` until it finishes. Parks like Yield.
     /// `R(a)` receives the delegate's result.
     Delegate = 131, "aot-fiber", lumen_d1_delegate, ANY;
+    /// `R(a) =` the iterator of `R(b)` for asynchronous iteration: an asynchronous generator, the
+    /// result of the `IterateAsync` hook, or else the ordinary iterator.
+    IterateAsync = 132, "aot-fiber", lumen_d1_iterate_async, ANY;
+    /// One step of the iterator `R(b)` for asynchronous iteration, in two phases. With `imm` 0
+    /// `R(a)` receives what the body awaits and `R(c)` how to read it: BOOL false when the iterator
+    /// is finished, else 1 for a value, 2 for a `(value, done)` tuple. With `imm` 1 `R(a)` holds
+    /// the awaited result, read as `R(c)` says, and receives the value, and `R(c)` BOOL whether
+    /// there was one.
+    NextAsync = 133, "aot-fiber", lumen_d1_next_async, ANY;
 }
 
 /// First-class library functions. A frontend maps its own names to these in
@@ -756,6 +1070,8 @@ intrinsics! {
     ToText = 6;
     ToRepresentation = 7;
     ToNumber = 8;
+    /// ToNumber of argument 0. Further arguments, which a call of it for each element gives, are ignored.
+    NumberOf = 699;
     ToInteger = 9;
     ToBool = 10;
     /// Type name from the module's kind names.
@@ -770,6 +1086,9 @@ intrinsics! {
     CallWithReceiver = 16;
     /// argument 0 `.apply(this, list)`.
     ApplyWithReceiver = 17;
+    /// `(function, receiver, list, class)`: argument 0 `.apply(receiver, list)` as part of the construction of `class`,
+    /// which `NewTarget` gives in the function.
+    ConstructorCall = 697;
     /// argument 0 `.bind(this, ...)`.
     Bind = 18;
     /// Convert a value to a property key: text and numbers stay, everything else is displayed.
@@ -789,13 +1108,15 @@ intrinsics! {
     FunctionName = 517;
     /// How many arguments the function in argument 0 takes after its bound ones (a receiver counts as bound).
     FunctionArity = 518;
+    /// How many arguments a caller must give the function in argument 0 after its bound ones. A receiver never counts.
+    FunctionRequired = 696;
     /// Record that the run failed. The host entry reports REPORTED when it returns.
     RecordFailure = 512;
     /// `(function, values...)`: the function with `values` bound after the arguments of each call.
     BindTrailing = 515;
     /// `(list)`: the list with every integer element replaced by the double of the same value.
     ListCoerceNumbers = 519;
-    /// `(table, key, value, key mode, value mode)`: label the table with the element type codes of its keys and values (a list has values only), convert the elements of a list as the value mode says (1 integers to doubles, 2 symbols to text, 3 text to symbols), and return the table.
+    /// `(table, key, value, key mode, value mode)`: label the table with the element type codes of its keys and values (a list has values only), convert the elements of a list as the value mode says (1 integers to doubles, 2 symbols to text, 3 text to symbols), and return the table. A sixth argument is the class of object elements (of the values of a map).
     TypeLabel = 520;
     /// `(table)`: the label of the keys, 0 when unlabelled.
     TypeLabelKey = 521;
@@ -824,9 +1145,11 @@ intrinsics! {
     PrintWith = 31;
     /// Seconds from the host clock's monotonic source, or 0 without a clock.
     ClockMonotonic = 24;
-    /// Seconds since 1970-01-01 UTC, or 0 without a clock. With a table of `year`, `month`, `day`
-    /// and optional `hour`, `min`, `sec` fields: the seconds of that UTC date.
+    /// Whole seconds since 1970-01-01 UTC, or 0 without a clock. With a table of `year`, `month`,
+    /// `day` and optional `hour`, `min`, `sec` fields: the seconds of that UTC date.
     ClockWall = 25;
+    /// Seconds since 1970-01-01 UTC with their fraction, or 0 without a clock.
+    ClockEpoch = 28;
     /// `(format, seconds)`: for the format `*t` or `!*t`, a table of `year`, `month`, `day`, `hour`,
     /// `min`, `sec`, `wday` (1 is Sunday), `yday` and `isdst` of the UTC time. Other formats are C `strftime` conversions in UTC; a negative or out of range time gives NIL.
     DateParts = 26;
@@ -850,8 +1173,10 @@ intrinsics! {
     IsSafeInteger = 568;
     /// `(symbol)`: the description a symbol was made with, or NIL for none.
     SymbolDescription = 569;
-    /// `(object)`: the own keys of an object that are symbols.
+    /// `(object)`: the own keys of an object that are symbols, also those that enumeration skips.
     SymbolKeys = 570;
+    /// `(object)`: the own keys of an object that are no symbols, also those that enumeration skips.
+    OwnKeys = 698;
     /// `(text, ...)`: the text followed by the display of every other argument.
     TextConcat = 571;
     /// `(base, exponent, modulus)`: `base ** exponent` modulo `modulus` with the sign of the modulus.
@@ -935,7 +1260,11 @@ intrinsics! {
     TextDifference = 154;
 
     ListPush = 160; ListPop = 161; ListShift = 162; ListUnshift = 163; ListInsert = 164; ListRemoveAt = 165;
-    ListRemoveValue = 166; ListIndexOf = 167; ListLastIndexOf = 168; ListContains = 169; ListReverse = 170;
+    ListRemoveValue = 166; ListIndexOf = 167; ListLastIndexOf = 168;
+    /// `(list, value, from)`: whether an element at or after position `from` is the same as the value,
+    /// a NaN matching a NaN.
+    ListContains = 169;
+    ListReverse = 170;
     ListSort = 171; ListSorted = 172; ListSlice = 173; ListSplice = 174; ListConcat = 175; ListFill = 176;
     ListClear = 177; ListCopy = 178; ListResize = 179; ListMap = 180; ListFilter = 181; ListReduce = 182;
     ListForEach = 183; ListFind = 184; ListFindIndex = 185; ListSome = 186; ListEvery = 187; ListFlat = 188;
@@ -1078,6 +1407,8 @@ intrinsics! {
     BitAnd = 320; BitOr = 321; BitXor = 322; BitNot = 323; BitShiftLeft = 324; BitShiftRight = 325;
     BitArithmeticShiftRight = 326; BitCountLeadingZeros = 327; BitCountTrailingZeros = 328; BitPopCount = 329;
     MultiplyInt32 = 330; ToFloat32 = 331;
+    /// `(number)`: the leading zero bits of the number wrapped to an unsigned 32-bit integer, 32 for zero.
+    BitCountLeadingZeros32 = 337;
     /// `(n, position, width)`, `(n, value, position, width)` on 32 bit fields.
     BitExtract = 340; BitReplace = 341;
     BitRotateLeft = 342; BitRotateRight = 343; BitByteSwap = 344;
@@ -1661,8 +1992,13 @@ intrinsics! {
     MapFindKey = 901;
     /// `(map, other, overwrite)`: a copy of the map with the entries of `other` added.
     MapMerged = 902;
+    /// `(object, name, value)`: store the field as `SetAttribute` does. False, storing nothing, when the
+    /// object refuses the write because it is locked or closed to a name it does not hold; true otherwise.
+    TrySetAttribute = 905;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
+    /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.
+    BreakIntoDebugger = 1100;
     /// `(code, parts...)`: a geometry operation (`lumen_common::geometry::Op` in the low 16 bits of `code`, bit 16 set for integer results) on the flattened components of its arguments. Each part is a list of numbers, a number, a boolean or NIL. Returns a number, a boolean, text or a list of numbers.
     ShapeOp = 857;
     /// `(text, count)`: the first count characters, all but the last -count for a negative count.
@@ -1739,6 +2075,15 @@ intrinsics! {
     TextCountFolded = 895;
     /// `(text, part, from)`: the position of the lowercased part in the lowercased text, or -1.
     TextFindFolded = 896;
+    /// `(text, sep, limit)`: as `TextSplit`, where the limit counts splits rather than pieces.
+    TextSplitMax = 897;
+    /// `(name, host, record kind, camel)`: the object of the native module `name` the embedder
+    /// registered (`lumen_bind` `#[module]`, feature `aot-bind`), or NIL when there is none.
+    /// `host` is the `lumen_bind` host name its `only`, `skip` and `rename` lists use. Records
+    /// come back as tables of `record kind`, and are read from those, OBJECT and VALUE tables.
+    /// VALUE records keep their fields as elements, in declaration order.
+    /// `camel` is true where members and record fields are spelled in camelCase.
+    BoundModule = 904;
 }
 
 // `JsonParse` options.
@@ -1872,7 +2217,7 @@ pub const NAME_REJECTED: u8 = 247;
 
 /// Hook names are resolved by role. A frontend maps its spelling of a role
 /// (a metamethod, dunder or well-known method) to one of these.
-pub const HOOKS: usize = 60;
+pub const HOOKS: usize = 62;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hook {
@@ -1931,8 +2276,16 @@ pub enum Hook {
     Format,
     /// The absolute value of an object: `role(object)`.
     Abs,
+    /// The iterator for asynchronous iteration: `role(object)`. Its `Next` hook returns what the loop awaits:
+    /// a record with the `done` and `value` roles (ITERATOR_RECORDS), or else the value, and the iteration
+    /// ends when that is rejected with [`STOPPED`].
+    IterateAsync,
+    /// The name of a global function that answers the read of a field which nothing else has: `(object, name)`.
+    Absent,
 }
-const _: () = assert!(Hook::Abs as usize + 1 == HOOKS);
+const _: () = assert!(Hook::Absent as usize + 1 == HOOKS);
+// A table keeps the hooks it lacks as one bit each.
+const _: () = assert!(HOOKS <= 64);
 
 /// Section tags of a module image. All integers are little endian.
 ///
@@ -1942,8 +2295,10 @@ const _: () = assert!(Hook::Abs as usize + 1 == HOOKS);
 ///   `u32 length, bytes` (REF: text in the module's unit mode), or one of the
 ///   `CONST_*` records below. A composite refers to constants that come before it.
 /// * functions: `u32 n`, each `u32 name constant, u32 flags, u16 registers,
-///   u16 parameters, u16 required, u16 upvalues, u16 parameter names`, then one
-///   `u32` constant per parameter name
+///   u16 parameters, u16 required, u16 upvalues, u16 parameter names,
+///   u16 positional-only parameters, u16 named-only parameters, u16 defaults`, then one
+///   `u32` constant per parameter name, then one `u32` constant per default ([`NONE`] for a
+///   parameter without a constant default; the default of parameter `i` is entry `i`)
 /// * globals: `u32 n`, each `u32 name constant, u32 value word`. The value
 ///   word is [`NONE`] for a library (an empty map), `NONE - 1` for an error
 ///   class, `NONE - 2` for a callable library, a function index with
@@ -1963,12 +2318,16 @@ const _: () = assert!(Hook::Abs as usize + 1 == HOOKS);
 /// * callees: `u32 n`, each a text constant spelling the callee of a call site
 ///   (a call's `c` holds the site plus one from [`SITE_SHIFT`] up)
 /// * exports: `u32 n`, each `u32 name constant`, resolved as a global
+/// * rule sets: `u32 n`, each a `u128` that differs from the header's only in flags that do not
+///   describe data ([`Rules::DATA`]). Set `k` of [`RULES`] is the header's for 0, else record `k - 1`.
 /// Constant tags beyond the word tags. BIG: `u8 sign (1 negative), u32 length,
 /// little endian magnitude`. BYTES: `u32 length, bytes`. LIST, TUPLE, SET and
 /// FROZEN_SET: `u32 count`, then a `u32` constant each. MAP: `u32 count`, then a
 /// key and a value constant each. Every composite is immutable and created once at load.
 pub const CONST_BIG: u32 = 0x40;
 pub const CONST_BYTES: u32 = 0x41;
+/// The description of a symbol, as the text record spells text.
+pub const CONST_SYMBOL: u32 = 0x47;
 pub const CONST_LIST: u32 = 0x42;
 pub const CONST_TUPLE: u32 = 0x43;
 pub const CONST_SET: u32 = 0x44;
@@ -1976,7 +2335,7 @@ pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 1;
+pub const IMAGE_VERSION: u32 = 2;
 /// Index of no constant.
 pub const NONE: u32 = u32::MAX;
 /// Bit of an intrinsic word in the methods section: evaluate on field read.
@@ -2041,7 +2400,7 @@ impl Intrinsic {
             599 => "aot-digest",
             600 => "aot-decimal",
             575..=584 => "aot-bigint",
-            756 => "aot-normalize",
+            714 | 756 => "aot-normalize",
             473..=505 | 590..=592 | 598 | 651..=659 | 731..=739 | 800..=814 | 820..=827 => "aot-buffer",
             _ => return None,
         })

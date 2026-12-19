@@ -36,14 +36,13 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 CRATES = REPO / "crates"
 PROGRAMS = HERE / "programs"
-CIL_PROJECT = CRATES / "lumen-cil/tests/corpus/Prog.csproj"
 
 PASS, REFUSED, LINK_ERROR, CRASH, TIMEOUT, MISMATCH, SKIPPED = (
     "pass", "compile-refused", "link-error", "crash", "timeout", "mismatch", "skipped")
 STATUSES = (PASS, REFUSED, LINK_ERROR, CRASH, TIMEOUT, MISMATCH, SKIPPED)
 FAILURES = frozenset({LINK_ERROR, CRASH, TIMEOUT, MISMATCH})
 
-SUFFIX = {**LANGUAGES, "cil": "cs"}
+SUFFIX = LANGUAGES
 GROUPS = ("numeric", "control", "calls", "text", "collections", "objects", "exceptions",
           "iteration", "suspension")
 CAPABILITIES = ("general", "restricted", "unsupported", "unverified")
@@ -64,7 +63,6 @@ CORPORA = {
     "javascript": [(CRATES / "lumen-js/tests/fixtures", ".js", False),
                    (CRATES / "lumen-js/tests/ts_fixtures", ".js", False)],
     "typescript": [(CRATES / "lumen-js/tests/ts_fixtures", ".ts", False)],
-    "cil": [(CRATES / "lumen-cil/tests/cs", ".cs", True)],
 }
 # GDScript's recorded files are Godot test-runner transcripts, not program output.
 TRANSCRIPTS = frozenset({"gdscript"})
@@ -538,7 +536,6 @@ class Toolchain:
     hosted: Hosted
     cli: str
     timeouts: dict
-    dotnet: threading.Semaphore = field(default_factory=lambda: threading.Semaphore(2))
     target: Path = None
     rebuild: bool = False
     archives: dict = field(default_factory=dict)
@@ -576,36 +573,6 @@ def slug(name):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[-40:] + "-" + digest(name)[:8]
 
 
-def build_assembly(tools, program, folder):
-    """Build a C# program with the corpus project, as lumen-cil's conformance test does."""
-    source = program.path.read_bytes()
-    project = CIL_PROJECT.read_bytes()
-    first = source.decode("utf-8", "replace").splitlines()[:1]
-    runtime_async = bool(first) and "features: runtime-async" in first[0]
-    dll = folder / "out" / "app.dll"
-    if dll.is_file():
-        return dll
-    if not shutil.which("dotnet"):
-        raise Skip("dotnet is not installed")
-    proj = folder / "proj"
-    proj.mkdir(parents=True, exist_ok=True)
-    (proj / "Program.cs").write_bytes(source)
-    (proj / "app.csproj").write_bytes(project)
-    cmd = ["dotnet", "build", "-c", "Release", "-o", folder / "out", "--nologo", "-v:q", "-m:2",
-           "-p:NuGetAudit=false", f"-p:Src={proj / 'Program.cs'}"]
-    if runtime_async:
-        cmd.extend(["-p:Features=runtime-async=on", "-p:EnablePreviewFeatures=true"])
-    with tools.dotnet:
-        done = run_process(cmd, tools.timeouts["dotnet"], cwd=proj)
-    if done.status != 0 or not dll.is_file():
-        raise Skip("dotnet build failed: " + clip(first_line(done.stdout.decode("utf-8", "replace") + done.stderr), 200))
-    return dll
-
-
-def entry_for(tools, program, folder):
-    return build_assembly(tools, program, folder) if program.language == "cil" else program.path
-
-
 def hosted_run(tools, program, entry):
     key = digest(tools.cli, program.language, entry.read_bytes())
     run = tools.hosted.get(key)
@@ -627,7 +594,7 @@ def execute(tools, program):
                       program.groups, recorded, round(time.monotonic() - start, 2))
 
     try:
-        entry = entry_for(tools, program, folder)
+        entry = program.path
         hosted = hosted_run(tools, program, entry)
         if hosted.timed_out:
             return done(TIMEOUT, "hosted run exceeded its time limit", "hosted")
@@ -688,7 +655,7 @@ def prepare_console(tools, program):
                       round(time.monotonic() - start, 2))
 
     try:
-        entry = entry_for(tools, program, folder)
+        entry = program.path
         hosted = hosted_run(tools, program, entry)
         if hosted.timed_out:
             return skipped(TIMEOUT, "hosted run exceeded its time limit", "hosted")
@@ -834,7 +801,7 @@ def build_tools(args):
     archive = runtime_archive(target, args.rebuild) if hosted_only else None
     driver = driver_object(target, clang) if hosted_only else None
     timeouts = {"hosted": args.timeout, "run": args.timeout, "compile": args.compile_timeout,
-                "link": args.compile_timeout, "dotnet": 600}
+                "link": args.compile_timeout}
     return Toolchain(lumen, clang, archive, driver, target / "work", Hosted(target / "hosted"),
                      file_digest(lumen), timeouts, target=target, rebuild=args.rebuild)
 

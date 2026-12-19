@@ -3,17 +3,11 @@
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, OBJECT, TYPE};
-use lumen_vm::ir::{Arith, Compare, Const, Label, Op, Over, Reg, Results, Spread};
+use lumen_vm::ir::{Args, Arith, Cleanup, Compare, Const, Ending, Label, Op, Over, Reg, Results};
 
-use super::function::{literal, name_of, Compiler, Exit, Kind, Place, Res, Role, Source, Use};
-use super::scope::{self, id, names_in, Id, Opens, DEFAULT, THIS, WITH};
+use super::function::{literal, name_of, Compiler, Kind, Place, Res, Role, Target};
+use super::scope::{self, id, names_in, Id, Opens, DEFAULT, WITH};
 use crate::ast::*;
-
-/// The kind a `finally` block starts with when nothing went wrong, and when an error did. Other jumps
-/// count on from there.
-const NORMAL: f64 = 0.0;
-const FAILED: f64 = 1.0;
-const FIRST_USE: usize = 2;
 
 impl Compiler<'_> {
     pub fn statements(&mut self, list: &[Stmt]) -> Res { list.iter().try_for_each(|s| self.statement(s)) }
@@ -21,6 +15,12 @@ impl Compiler<'_> {
     pub fn statement(&mut self, s: &Stmt) -> Res { self.labeled(s, vec![]) }
 
     fn labeled(&mut self, s: &Stmt, labels: Vec<String>) -> Res {
+        if let Some(dst) = self.f().completion {
+            if matches!(s, Stmt::If { .. } | Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } | Stmt::ForInOf { .. }
+                | Stmt::Switch { .. } | Stmt::Try { .. } | Stmt::With { .. }) {
+                self.constant(dst, Const::Nil);
+            }
+        }
         match s {
             Stmt::Expr(e) => match self.f().completion {
                 Some(dst) => {
@@ -33,7 +33,13 @@ impl Compiler<'_> {
             },
             Stmt::VarDecl { kind, decls } => self.declarations(*kind, decls)?,
             Stmt::FuncDecl(f) => self.promote(f)?,
-            Stmt::Empty | Stmt::Debugger | Stmt::Import(_) | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } => {}
+            Stmt::Debugger => {
+                let unused = self.reg();
+                self.emit(Op::library(unused, I::BreakIntoDebugger, Args::none()));
+                self.b().release(unused);
+            }
+            Stmt::Empty | Stmt::Import(_) | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } => {}
+            Stmt::Return(Some(e)) if self.tail_calls() => self.temporary(|c| c.tail(e))?,
             Stmt::Return(e) => self.temporary(|c| {
                 let value = e.as_ref().map(|e| c.operand(e, &[])).transpose()?;
                 c.return_(value)
@@ -60,13 +66,13 @@ impl Compiler<'_> {
             Stmt::While { test, body } => {
                 let (head, end) = (self.b().here(), self.b().label());
                 self.jump_if(test, false, end)?;
-                self.looped(labels, end, head, 0, |c| c.branch(body))?;
+                self.targets(labels, end, Some(head), true, |c| c.branch(body))?;
                 self.b().jump(head);
                 self.b().bind(end);
             }
             Stmt::DoWhile { body, test } => {
                 let (head, next, end) = (self.b().here(), self.b().label(), self.b().label());
-                self.looped(labels, end, next, 0, |c| c.branch(body))?;
+                self.targets(labels, end, Some(next), true, |c| c.branch(body))?;
                 self.b().bind(next);
                 self.jump_if(test, true, head)?;
                 self.b().bind(end);
@@ -154,8 +160,8 @@ impl Compiler<'_> {
         self.temporary(|c| {
             c.open(at);
             first(c)?;
-            c.functions(at, body)?;
             c.declare_early(at, &scope::lexical_names(body))?;
+            c.functions(at, body)?;
             c.disposing(body, |c| c.statements(body))?;
             c.scopes().pop();
             Ok(())
@@ -253,13 +259,20 @@ impl Compiler<'_> {
         for p in &o.props {
             let key = self.property_key(&p.key)?;
             self.temporary(|c| {
+                let target = match (&p.value, declares) {
+                    (Pattern::Member(e), None) => Some(c.target(e, &[])?),
+                    _ => None,
+                };
                 let value = c.reg();
                 c.emit(match &key {
                     Ok(name) => Op::GetField { dst: value, on: src, name: name.into(), called: false },
                     Err(key) => Op::GetIndex { dst: value, on: src, key: *key },
                 });
                 if let Some(d) = &p.default { c.default(value, d, name_of(&p.value))?; }
-                c.bind_pattern(&p.value, value, declares)
+                match target {
+                    Some(target) => c.put(&target, value),
+                    None => c.bind_pattern(&p.value, value, declares),
+                }
             })?;
             taken.push(key);
         }
@@ -271,35 +284,44 @@ impl Compiler<'_> {
             let key = self.key_register(key);
             self.emit(Op::Delete { on: object, key, existed });
         }
-        self.bind_pattern(&Pattern::Ident(rest.clone()), object, declares)
+        self.bind_pattern(rest, object, declares)
     }
 
     fn bind_array(&mut self, elems: &[ArrayPatElem], src: Reg, declares: Option<DeclKind>) -> Res {
-        let first = self.b().regs(elems.len());
-        let rest = matches!(elems.last(), Some(ArrayPatElem::Rest(_)));
-        if rest {
-            let (iterator, has) = (self.reg(), self.reg());
-            self.emit(Op::Iterate { dst: iterator, src, over: Over::Default });
-            for i in 0..elems.len() - 1 { self.emit(Op::Next { dst: first + i, iterator, has }); }
-            let list = first + elems.len() - 1;
-            self.emit(Op::New { dst: list, kind: LIST, items: vec![] });
-            self.emit(Op::Extend { to: list, from: iterator });
-        } else {
-            let from = self.reg();
-            self.b().copy(from, src);
-            self.emit(Op::Unpack { first, count: elems.len(), src: from, how: Spread::Pad });
-        }
-        for (i, e) in elems.iter().enumerate() {
-            let value = first + i;
-            match e {
-                ArrayPatElem::Hole => {}
-                ArrayPatElem::Elem { pattern, default } => {
-                    if let Some(d) = default { self.default(value, d, name_of(pattern))?; }
-                    self.bind_pattern(pattern, value, declares)?;
+        let (iterator, has) = (self.reg(), self.reg());
+        self.emit(Op::Iterate { dst: iterator, src, over: Over::Default });
+        self.b().open_cleanup(Cleanup::Iterator(iterator));
+        for e in elems {
+            self.temporary(|c| {
+                let (pattern, default, rest) = match e {
+                    ArrayPatElem::Hole => {
+                        let skipped = c.reg();
+                        c.emit(Op::Next { dst: skipped, iterator, has });
+                        return Ok(());
+                    }
+                    ArrayPatElem::Elem { pattern, default } => (pattern, default.as_ref(), false),
+                    ArrayPatElem::Rest(pattern) => (pattern, None, true),
+                };
+                let target = match (pattern, declares) {
+                    (Pattern::Member(e), None) => Some(c.target(e, &[])?),
+                    _ => None,
+                };
+                let value = c.reg();
+                if rest {
+                    c.emit(Op::New { dst: value, kind: LIST, items: vec![] });
+                    c.emit(Op::Extend { to: value, from: iterator });
+                } else {
+                    c.emit(Op::Next { dst: value, iterator, has });
                 }
-                ArrayPatElem::Rest(p) => self.bind_pattern(p, value, declares)?,
-            }
+                if let Some(d) = default { c.default(value, d, name_of(pattern))?; }
+                match target {
+                    Some(target) => c.put(&target, value),
+                    None => c.bind_pattern(pattern, value, declares),
+                }
+            })?;
         }
+        self.b().close_cleanup();
+        self.emit(Op::CloseIterator { iterator, result: None });
         Ok(())
     }
 
@@ -309,110 +331,133 @@ impl Compiler<'_> {
     fn exit_named(&mut self, labels: Vec<String>, body: impl FnOnce(&mut Self) -> Res) -> Res {
         if labels.is_empty() { return body(self); }
         let end = self.b().label();
-        self.f().exits.push(Exit::Target { labels, end, next: None, plain: false, kept: 0 });
-        body(self)?;
-        self.f().exits.pop();
+        self.targets(labels, end, None, false, body)?;
         self.b().bind(end);
         Ok(())
     }
 
-    fn looped(&mut self, labels: Vec<String>, end: Label, next: Label, kept: usize, body: impl FnOnce(&mut Self) -> Res) -> Res {
-        self.f().exits.push(Exit::Target { labels, end, next: Some(next), plain: true, kept });
+    /// Run `body` where jumps to `end`, and to `next` when there is one, are targets.
+    fn targets(&mut self, names: Vec<String>, end: Label, next: Option<Label>, plain: bool, body: impl FnOnce(&mut Self) -> Res) -> Res {
+        let opens: Vec<Label> = std::iter::once(end).chain(next).collect();
+        self.b().open_targets(&opens);
+        self.f().targets.push(Target { names, end, next, plain });
         body(self)?;
-        self.f().exits.pop();
+        self.f().targets.pop();
+        self.b().close_targets();
         Ok(())
     }
 
     fn jump_out(&mut self, label: Option<&str>, continues: bool) -> Res {
-        let found = self.f().exits.iter().enumerate().rev().find_map(|(i, e)| match e {
-            Exit::Target { labels, end, next, plain, kept } => {
-                let named = label.map_or(*plain && (!continues || next.is_some()), |l| labels.iter().any(|n| n == l));
-                let to = if continues { next.map(|n| (n, i + 1 + kept)) } else { Some((*end, i + 1)) };
-                if named { to } else { None }
-            }
-            _ => None,
+        let found = self.f().targets.iter().rev().find_map(|t| {
+            let hit = match label {
+                Some(l) => t.names.iter().any(|n| n == l),
+                None if continues => t.next.is_some(),
+                None => t.plain,
+            };
+            hit.then_some(t)
         });
-        let (to, depth) = found.ok_or("a jump without a target")?;
-        self.leave(depth, Use::Jump { to, depth }, None)
-    }
-
-    /// Leave everything above `depth`, and then go where `target` says.
-    fn leave(&mut self, depth: usize, target: Use, value: Option<Reg>) -> Res {
-        for i in (depth..self.f().exits.len()).rev() {
-            match &mut self.f().exits[i] {
-                Exit::Target { .. } => {}
-                Exit::Handler => self.b().leave(),
-                Exit::Iterator(source) => {
-                    let source = *source;
-                    self.close_source(source)?;
-                }
-                Exit::Finally { at, kind, value: kept, uses } => {
-                    let (at, kind, kept) = (*at, *kind, *kept);
-                    let n = uses.iter().position(|u| *u == target).unwrap_or_else(|| { uses.push(target); uses.len() - 1 });
-                    if target == Use::Return {
-                        match value { Some(v) => self.b().copy(kept, v), None => self.constant(kept, Const::Nil) }
-                    }
-                    self.constant(kind, Const::Num((FIRST_USE + n) as f64));
-                    self.b().jump(at);
-                    return Ok(());
-                }
-            }
-        }
-        match target {
-            Use::Jump { to, .. } => self.b().jump(to),
-            Use::Return => self.b().ret(value.into_iter().collect::<Vec<_>>()),
-        }
+        let target = found.ok_or("a jump without a target")?;
+        let to = if continues { target.next.ok_or("a continue outside a loop")? } else { target.end };
+        self.b().exit(to);
         Ok(())
     }
 
     pub fn return_(&mut self, value: Option<Reg>) -> Res {
-        if self.f().role != (Role::Constructor { derived: true }) { return self.leave(0, Use::Return, value); }
-        // A constructor returns its receiver, unless it returns another object.
-        let result = self.reg();
-        let end = self.b().label();
-        match value {
-            Some(v) => {
-                self.b().copy(result, v);
-                self.b().branch_nil(result, false, end);
+        // A derived constructor checks what it returns after everything that guards its body is left.
+        if let Some((end, result)) = self.f().ending {
+            match value {
+                Some(v) => self.b().copy(result, v),
+                None => self.constant(result, Const::Nil),
             }
-            None => {}
+            self.b().exit(end);
+            return Ok(());
         }
-        let this = self.internal(THIS)?;
-        self.load(&this, result)?;
-        self.b().bind(end);
-        self.leave(0, Use::Return, Some(result))
+        // A function that can be constructed always returns a value: a construct that gets none
+        // has no value to replace with the instance.
+        let values = match value {
+            Some(v) => Args::one(v),
+            None if self.f().generator || self.f().asynchronous || self.f().root => Args::none(),
+            None => {
+                let nil = self.reg();
+                self.constant(nil, Const::Nil);
+                Args::one(nil)
+            }
+        };
+        self.b().exit_return(values);
+        Ok(())
+    }
+
+    /// Whether a call a `return` gives the value of replaces this function's frame: in strict code
+    /// that is not a constructor, a generator or asynchronous, with nothing open that the return
+    /// would have to pass.
+    fn tail_calls(&mut self) -> bool {
+        let f = self.f();
+        let plain = f.strict && !f.generator && !f.asynchronous && !f.root && f.ending.is_none() && f.role == Role::Plain;
+        plain && self.b().returns_plainly()
+    }
+
+    /// `return e`, with the calls in tail position of `e` replacing this function's frame.
+    fn tail(&mut self, e: &Expr) -> Res {
+        match e {
+            Expr::Paren(e) => self.tail(e),
+            Expr::Call { callee, args, optional, pos }
+                if !args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) && !special_callee(callee) =>
+            {
+                let later: Vec<&Expr> = args.iter().filter_map(|a| match a { ArrayElem::Item(e) => Some(e), _ => None }).collect();
+                let (callee, receiver) = self.callee(callee, &later)?;
+                if *optional { self.link(callee)?; }
+                let args = self.items(args)?;
+                self.position(*pos);
+                self.emit(Op::TailCall { callee, receiver: Some(receiver), args: args.into() });
+                Ok(())
+            }
+            Expr::Cond { test, cons, alt } => {
+                let other = self.b().label();
+                self.jump_if(test, false, other)?;
+                self.temporary(|c| c.tail(cons))?;
+                self.b().bind(other);
+                self.temporary(|c| c.tail(alt))
+            }
+            Expr::Seq(list) if !list.is_empty() => {
+                let (last, first) = list.split_last().ok_or("an empty sequence")?;
+                first.iter().try_for_each(|e| self.effect(e))?;
+                self.tail(last)
+            }
+            Expr::Logical { op, left, right } => {
+                let (value, right_side) = (self.reg(), self.b().label());
+                self.expr(left, value)?;
+                match *op {
+                    "&&" => self.b().branch(value, true, right_side),
+                    "||" => self.b().branch(value, false, right_side),
+                    _ => self.emit(Op::BranchNil { test: value, when: true, empty: true, to: right_side }),
+                }
+                self.return_(Some(value))?;
+                self.b().bind(right_side);
+                self.temporary(|c| c.tail(right))
+            }
+            Expr::OptionalChain(inner) => {
+                let none = self.b().label();
+                self.f().chains.push(none);
+                let outcome = self.temporary(|c| c.tail(inner));
+                self.f().chains.pop();
+                outcome?;
+                self.b().bind(none);
+                self.return_(None)
+            }
+            e => {
+                let value = self.operand(e, &[])?;
+                self.return_(Some(value))
+            }
+        }
     }
 
     /// Run `last` after `body`, however that ends. `last` receives the kind of the end and its value.
     pub fn finally(&mut self, body: impl FnOnce(&mut Self) -> Res, last: impl FnOnce(&mut Self, Reg, Reg) -> Res) -> Res {
-        let (kind, value) = (self.reg(), self.reg());
-        let (handler, at, end) = (self.b().label(), self.b().label(), self.b().label());
-        self.b().enter(handler, value);
-        let exits = &mut self.f().exits;
-        exits.push(Exit::Finally { at, kind, value, uses: vec![] });
-        exits.push(Exit::Handler);
+        self.b().open_finally();
         self.temporary(body)?;
-        self.f().exits.pop();
-        self.b().leave();
-        self.constant(kind, Const::Num(NORMAL));
-        self.b().jump(at);
-        self.b().bind(handler);
-        self.constant(kind, Const::Num(FAILED));
-        self.b().bind(at);
-        let Some(Exit::Finally { uses, .. }) = self.f().exits.pop() else { return Err("unbalanced exits".into()) };
-        self.temporary(|c| last(c, kind, value))?;
-        self.b().branch(kind, false, end);
-        for (n, target) in uses.into_iter().enumerate() {
-            let other = self.b().label();
-            let expected = self.reg();
-            self.constant(expected, Const::Num((FIRST_USE + n) as f64));
-            self.emit(Op::BranchCompare { op: Compare::Strict, lhs: kind, rhs: expected, when: false, to: other });
-            let depth = match target { Use::Return => 0, Use::Jump { depth, .. } => depth };
-            self.leave(depth, target, Some(value).filter(|_| target == Use::Return))?;
-            self.b().bind(other);
-        }
-        self.emit(Op::Throw { value, keeps_frames: true });
-        self.b().bind(end);
+        let ending = self.b().begin_last();
+        self.temporary(|c| last(c, ending.kind, ending.value))?;
+        self.b().end_last();
         Ok(())
     }
 
@@ -421,11 +466,9 @@ impl Compiler<'_> {
         let Some(h) = handler else { return self.block(at, block, |_| Ok(())) };
         let error = self.reg();
         let (catch, end) = (self.b().label(), self.b().label());
-        self.emit(Op::Enter { handler: catch, value: error, cleanup: false });
-        self.f().exits.push(Exit::Handler);
+        self.b().open_try(catch, error);
         self.block(at, block, |_| Ok(()))?;
-        self.f().exits.pop();
-        self.b().leave();
+        self.b().close_try();
         self.b().jump(end);
         self.b().bind(catch);
         self.block(id(Opens::Catch, h), &h.1, |c| match &h.0 {
@@ -447,8 +490,8 @@ impl Compiler<'_> {
         let at = id(Opens::Block, cases);
         let body = || cases.iter().flat_map(|c| &c.body);
         self.open(at);
-        self.functions(at, body())?;
         self.declare_early(at, &scope::lexical_names(body()))?;
+        self.functions(at, body())?;
         // A case can be reached without the declarations before it.
         for (name, kind) in scope::lexical_names(body()) { self.declare_unset(&name, kind)?; }
         let end = self.b().label();
@@ -463,12 +506,13 @@ impl Compiler<'_> {
         }
         let other = cases.iter().position(|c| c.test.is_none()).map_or(end, |i| first + i);
         self.b().jump(other);
-        self.f().exits.push(Exit::Target { labels, end, next: None, plain: true, kept: 0 });
-        for (i, case) in cases.iter().enumerate() {
-            self.b().bind(first + i);
-            self.statements(&case.body)?;
-        }
-        self.f().exits.pop();
+        self.targets(labels, end, None, true, |c| {
+            for (i, case) in cases.iter().enumerate() {
+                c.b().bind(first + i);
+                c.statements(&case.body)?;
+            }
+            Ok(())
+        })?;
         self.b().bind(end);
         self.scopes().pop();
         Ok(())
@@ -493,7 +537,7 @@ impl Compiler<'_> {
         }
         let (head, next, end) = (self.b().here(), self.b().label(), self.b().label());
         if let Some(test) = test { self.jump_if(test, false, end)?; }
-        self.looped(labels, end, next, 0, |c| c.branch(body))?;
+        self.targets(labels, end, Some(next), true, |c| c.branch(body))?;
         self.b().bind(next);
         // Closures made in one round keep the variables of that round.
         for (name, _) in &names {
@@ -523,37 +567,42 @@ impl Compiler<'_> {
         self.open(at);
         let names: Vec<_> = kind.iter().flat_map(|k| names_in(left).into_iter().map(|n| (n, *k))).collect();
         self.declare_early(at, &names)?;
-        let (head, end) = (self.b().label(), self.b().label());
+        let (head, end, next) = (self.b().label(), self.b().label(), self.b().label());
         let value = self.reg();
         if !of {
             self.keys(right, value, head, end)?;
-            self.looped(labels, end, head, 0, |c| c.round(kind, &names, left, value, body))?;
+            self.targets(labels, end, Some(head), true, |c| c.round(kind, &names, left, value, body))?;
             self.b().jump(head);
             self.b().bind(end);
             self.scopes().pop();
             return Ok(());
         }
-        let source = if waits { self.awaited(right, value, head, end)? } else { self.values(right, value, head, end)? };
-        let (error, abort) = (self.reg(), self.b().label());
-        self.b().enter(abort, error);
-        self.looped(labels, end, head, 1, |c| {
-            c.f().exits.push(Exit::Iterator(source));
-            c.f().exits.push(Exit::Handler);
-            c.round(kind, &names, left, value, body)?;
-            c.f().exits.truncate(c.frames_exits() - 2);
+        let (iterator, has) = (self.reg(), self.reg());
+        self.temporary(|c| {
+            let src = c.operand(right, &[])?;
+            c.emit(if waits { Op::IterateAsync { dst: iterator, src } } else { Op::Iterate { dst: iterator, src, over: Over::Default } });
             Ok(())
         })?;
-        self.b().leave();
+        self.b().bind(head);
+        self.emit(if waits { Op::NextAsync { dst: value, iterator, has } } else { Op::Next { dst: value, iterator, has } });
+        self.b().branch(has, false, end);
+        // A break leaves the loop and closes the iterator; a continue only goes to the next round.
+        let cleanup = if waits { Cleanup::AsyncIterator(iterator) } else { Cleanup::Iterator(iterator) };
+        self.b().open_targets(&[end]);
+        self.b().open_cleanup(cleanup);
+        self.f().targets.push(Target { names: labels, end, next: Some(next), plain: true });
+        self.b().open_targets(&[next]);
+        self.round(kind, &names, left, value, body)?;
+        self.b().close_targets();
+        self.b().bind(next);
+        self.b().close_cleanup();
+        self.f().targets.pop();
+        self.b().close_targets();
         self.b().jump(head);
-        self.b().bind(abort);
-        self.close_source(source)?;
-        self.emit(Op::Throw { value: error, keeps_frames: true });
         self.b().bind(end);
         self.scopes().pop();
         Ok(())
     }
-
-    fn frames_exits(&mut self) -> usize { self.f().exits.len() }
 
     /// One round of a loop over values.
     fn round(&mut self, kind: Option<DeclKind>, names: &[(String, DeclKind)], left: &Pattern, value: Reg, body: &Stmt) -> Res {
@@ -589,102 +638,32 @@ impl Compiler<'_> {
 
     /// The names of the properties of an object and its prototypes, one per round.
     fn keys(&mut self, right: &Expr, value: Reg, head: Label, end: Label) -> Res {
-        let (keys, at, count) = (self.reg(), self.reg(), self.reg());
+        let (keys, at, count, object) = (self.reg(), self.reg(), self.reg(), self.reg());
         self.expr(right, keys)?;
         self.emit(Op::BranchNil { test: keys, when: true, empty: true, to: end });
+        self.b().copy(object, keys);
         self.constant(at, "constructor");
         self.emit(Op::library(keys, I::AllKeys, [keys, at]));
+        // Only an object can lose a property while the loop runs.
+        let (kind, name, live, decided) = (self.reg(), self.reg(), self.reg(), self.b().label());
+        self.emit(Op::library(kind, I::TypeName, [object]));
+        self.constant(name, "object");
+        self.emit(Op::Compare { dst: live, op: Compare::Strict, lhs: kind, rhs: name });
+        self.b().branch(live, true, decided);
+        self.constant(name, "function");
+        self.emit(Op::Compare { dst: live, op: Compare::Strict, lhs: kind, rhs: name });
+        self.b().bind(decided);
         self.constant(at, Const::Num(0.0));
         self.b().bind(head);
         self.emit(Op::Length { dst: count, src: keys });
         self.emit(Op::BranchCompare { op: Compare::Lt, lhs: at, rhs: count, when: false, to: end });
         self.emit(Op::GetIndex { dst: value, on: keys, key: at });
         self.b().binary(at, Arith::Add, at, Const::Num(1.0));
-        Ok(())
-    }
-
-    fn values(&mut self, right: &Expr, value: Reg, head: Label, end: Label) -> Res<Source> {
-        let (iterator, has) = (self.reg(), self.reg());
-        self.temporary(|c| {
-            let src = c.operand(right, &[])?;
-            c.emit(Op::Iterate { dst: iterator, src, over: Over::Default });
-            Ok(())
-        })?;
-        self.b().bind(head);
-        self.emit(Op::Next { dst: value, iterator, has });
-        self.b().branch(has, false, end);
-        Ok(Source { iterator, waits: None })
-    }
-
-    /// Values that can take time to arrive: of an asynchronous iterator, or of another one whose values
-    /// are promises.
-    fn awaited(&mut self, right: &Expr, value: Reg, head: Label, end: Label) -> Res<Source> {
-        let (iterator, has, waits, settles) = (self.reg(), self.reg(), self.reg(), self.reg());
-        self.temporary(|c| {
-            let (src, method) = (c.reg(), c.reg());
-            c.expr(right, src)?;
-            let (own, plain) = (c.b().label(), c.b().label());
-            c.constant(waits, Const::Bool(true));
-            c.constant(settles, Const::Bool(false));
-            c.b().get_field(method, src, "Symbol.asyncIterator");
-            c.emit(Op::BranchNil { test: method, when: false, empty: true, to: own });
-            // A generator is its own iterator.
-            c.constant(settles, Const::Bool(true));
-            c.b().copy(iterator, src);
-            c.b().get_field(method, src, "next");
-            c.emit(Op::BranchNil { test: method, when: true, empty: true, to: plain });
-            c.b().jump(head);
-            c.b().bind(plain);
-            c.constant(waits, Const::Bool(false));
-            c.emit(Op::Iterate { dst: iterator, src, over: Over::Default });
-            c.b().jump(head);
-            c.b().bind(own);
-            c.emit(Op::Call { callee: method, receiver: Some(src), args: vec![].into(), results: Results::one(iterator) });
-            Ok(())
-        })?;
-        self.b().bind(head);
-        let (cursor, settle, ready) = (self.b().label(), self.b().label(), self.b().label());
-        self.b().branch(waits, false, cursor);
-        self.temporary(|c| {
-            let (method, result) = (c.reg(), c.reg());
-            c.b().get_field(method, iterator, "next");
-            c.emit(Op::Call { callee: method, receiver: Some(iterator), args: vec![].into(), results: Results::one(result) });
-            c.emit(Op::Await { dst: result, src: result });
-            c.b().get_field(has, result, "done");
-            c.b().branch(has, true, end);
-            c.b().get_field(value, result, "value");
-            c.b().branch(settles, false, ready);
-            c.b().jump(settle);
-            Ok(())
-        })?;
-        self.b().bind(cursor);
-        self.emit(Op::Next { dst: value, iterator, has });
-        self.b().branch(has, false, end);
-        self.b().bind(settle);
-        self.emit(Op::Await { dst: value, src: value });
-        self.b().bind(ready);
-        Ok(Source { iterator, waits: Some(waits) })
-    }
-
-    /// Tell an iterator that nothing more is taken from it.
-    fn close_source(&mut self, source: Source) -> Res {
-        let Source { iterator, waits } = source;
-        let (end, cursor) = (self.b().label(), self.b().label());
-        if let Some(waits) = waits {
-            self.b().branch(waits, false, cursor);
-            self.temporary(|c| {
-                let method = c.reg();
-                c.b().get_field(method, iterator, "return");
-                c.emit(Op::BranchNil { test: method, when: true, empty: true, to: end });
-                c.emit(Op::Call { callee: method, receiver: Some(iterator), args: vec![].into(), results: Results::one(method) });
-                c.emit(Op::Await { dst: method, src: method });
-                c.b().jump(end);
-                Ok(())
-            })?;
-        }
-        self.b().bind(cursor);
-        self.emit(Op::CloseIterator { iterator, result: None });
-        self.b().bind(end);
+        let (has, present) = (self.reg(), self.b().label());
+        self.b().branch(live, false, present);
+        self.emit(Op::library(has, I::HasAttribute, [object, value]));
+        self.b().branch(has, false, head);
+        self.b().bind(present);
         Ok(())
     }
 
@@ -704,7 +683,7 @@ impl Compiler<'_> {
         let outer = self.f().resources.replace(list);
         self.finally(run, |c, kind, value| {
             let (failed, result, one) = (c.reg(), c.reg(), c.reg());
-            c.constant(one, Const::Num(FAILED));
+            c.constant(one, Const::Num(Ending::FAILED));
             c.emit(Op::Compare { dst: failed, op: Compare::Strict, lhs: kind, rhs: one });
             c.helper(if waits { "__disposeAsync" } else { "__dispose" }, &[list, failed, value], result);
             if waits { c.emit(Op::Await { dst: result, src: result }); }
@@ -733,5 +712,15 @@ impl Compiler<'_> {
         b.constant(receiver, Const::Nil);
         b.emit(Op::Call { callee, receiver: Some(receiver), args: args.to_vec().into(), results: Results::one(dst) });
         b.release(mark);
+    }
+}
+
+/// A callee a call treats apart from others: `super`, or what may be the global `eval` or `Function`.
+fn special_callee(callee: &Expr) -> bool {
+    match callee {
+        Expr::Paren(e) => special_callee(e),
+        Expr::Super => true,
+        Expr::Ident(n) => n == "eval" || n == "Function",
+        _ => false,
     }
 }

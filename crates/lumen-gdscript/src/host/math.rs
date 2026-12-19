@@ -15,12 +15,6 @@ fn real(x: f64) -> String {
     crate::ops::fmt_float(x)
 }
 
-/// Godot's `rtos` / `String::num`: no `.0` on integral values.
-fn num(x: f64) -> String {
-    let s = real(x);
-    s.strip_suffix(".0").map(str::to_string).unwrap_or(s)
-}
-
 fn div_zero(op: &str) -> NativeError {
     let what = if op == "%" { "Modulo" } else { "Division" };
     NativeError::value_error(format!("{what} by zero error in operator '{op}'."))

@@ -259,8 +259,7 @@ fn usage() {
     #[cfg(feature = "llvm")]
     {
             println!("LLVM: compile ENTRY --backend llvm [--emit llvm-bc|llvm-ir|obj] [--llvm-opt none|speed|size] [-o OUTPUT]");
-            println!("multi-export module: compile --backend llvm --llvm-exports MODULE.json [--llvm-console portable|TARGET] [--emit llvm-bc|llvm-ir|obj] -o OUTPUT");
-            println!("standalone numeric export: --llvm-function NAME [--llvm-record x,speed [--llvm-record-count N]] [--llvm-params f64,f64] [--target LLVM_TRIPLE [--llvm-cpu CPU] [--llvm-features +FEATURE,-FEATURE]]");
+            println!("C wrappers and targets: [--llvm-dynamic-export NAME/ARITY] [--llvm-native MODULE[=SIGNATURES.json]] [--llvm-console portable|TARGET] [--target LLVM_TRIPLE [--llvm-cpu CPU] [--llvm-features +FEATURE,-FEATURE]]");
     }
     #[cfg(feature = "js")]
     println!("  --script   --module FILE   --node-modules   --source-root DIR   --keep-source   --compression false|auto|lzh   --trim false|modules");
@@ -531,24 +530,17 @@ struct LlvmFlags<'a> {
     has_options: bool,
     emit: Option<&'a str>,
     llvm_opt: Option<&'a str>,
-    llvm_function: Option<&'a str>,
-    exports: Option<PathBuf>,
-    llvm_params: Option<&'a str>,
-    llvm_record: Option<&'a str>,
-    llvm_record_count: Option<usize>,
     llvm_cpu: Option<&'a str>,
     llvm_features: Option<&'a str>,
     console: Option<&'a str>,
-    closed: bool,
-    depth: Option<u32>,
-    #[cfg(feature = "llvm-dynamic")]
-    dynamic: Option<Vec<(&'a str, usize)>>,
+    dynamic: Vec<(&'a str, usize)>,
+    natives: Vec<&'a str>,
 }
 
 /// Borrow the target settings directly from the compiled-in catalog. No
 /// reference to an allocated JSON value escapes the parser.
 #[cfg(feature = "llvm")]
-fn console_profile(name: &str) -> Result<lumen_codegen::llvm::TargetSpec<'static>, String> {
+fn console_profile(name: &str) -> Result<lumen_llvm::TargetSpec<'static>, String> {
     #[derive(serde::Deserialize)]
     struct Target<'a> {
         triple: &'a str,
@@ -559,7 +551,7 @@ fn console_profile(name: &str) -> Result<lumen_codegen::llvm::TargetSpec<'static
         include_str!("../../../examples/console-gc/targets.json")
     ).map_err(|e| format!("invalid console targets: {e}"))?;
     let row = catalog.get(name).ok_or_else(|| format!("unknown LLVM console {name:?}"))?;
-    Ok(lumen_codegen::llvm::TargetSpec {
+    Ok(lumen_llvm::TargetSpec {
         triple: row.triple,
         cpu: row.cpu,
         features: row.features,
@@ -593,32 +585,13 @@ impl<'a> LlvmFlags<'a> {
             }
             "--emit" => self.emit = Some(iter.next().ok_or("--emit requires llvm-bc, llvm-ir or obj")?.as_str()),
             "--llvm-opt" => self.llvm_opt = Some(iter.next().ok_or("--llvm-opt requires none, speed or size")?.as_str()),
-            "--llvm-exports" => {
-                let file = iter.next().ok_or("--llvm-exports requires a module description")?;
-                if self.exports.replace(PathBuf::from(file)).is_some() {
-                    return Err("duplicate --llvm-exports".into());
-                }
-            }
-            "--llvm-function" => self.llvm_function = Some(iter.next().ok_or("--llvm-function requires a name")?.as_str()),
-            "--llvm-record" => self.llvm_record = Some(iter.next().ok_or("--llvm-record requires comma-separated field names")?.as_str()),
-            "--llvm-record-count" => {
-                let err = "--llvm-record-count requires the number of leading record arguments";
-                self.llvm_record_count = Some(iter.next().ok_or(err)?.parse::<usize>().map_err(|_| err)?);
-            }
-            "--llvm-params" => self.llvm_params = Some(iter.next().ok_or("--llvm-params requires comma-separated types")?.as_str()),
-            "--llvm-closed" => self.closed = true,
-            #[cfg(feature = "llvm-dynamic")]
-            "--llvm-dynamic" => { self.dynamic.get_or_insert_default(); }
-            #[cfg(feature = "llvm-dynamic")]
+            "--llvm-dynamic" => {}
             "--llvm-dynamic-export" => {
                 let err = "--llvm-dynamic-export requires name/arity";
                 let (name, arity) = iter.next().and_then(|s| s.split_once('/')).ok_or(err)?;
-                self.dynamic.get_or_insert_default().push((name, arity.parse().map_err(|_| err)?));
+                self.dynamic.push((name, arity.parse().map_err(|_| err)?));
             }
-            "--llvm-depth" => {
-                let err = "--llvm-depth requires an integer";
-                self.depth = Some(iter.next().ok_or(err)?.parse::<u32>().map_err(|_| err)?);
-            }
+            "--llvm-native" => self.natives.push(iter.next().ok_or("--llvm-native requires a module name, optionally with =SIGNATURES")?.as_str()),
             "--llvm-console" => self.console = Some(iter.next().ok_or("--llvm-console requires a console or portable")?.as_str()),
             "--llvm-cpu" => self.llvm_cpu = Some(iter.next().ok_or("--llvm-cpu requires a CPU name")?.as_str()),
             "--llvm-features" => self.llvm_features = Some(iter.next().ok_or("--llvm-features requires a feature list")?.as_str()),
@@ -628,21 +601,9 @@ impl<'a> LlvmFlags<'a> {
     }
 
     fn compile(self, project: Project, args: &[String], is_named: bool) -> Result<(), String> {
-        #[cfg(feature = "llvm-dynamic")]
-        let dynamic = self.dynamic;
-        #[cfg(not(feature = "llvm-dynamic"))]
-        let dynamic = None::<Vec<(&str, usize)>>;
-        if dynamic.is_some() && (self.llvm_function.is_some() || self.exports.is_some() || self.closed
-            || self.llvm_params.is_some() || self.llvm_record.is_some())
-        {
-            return Err("--llvm-dynamic compiles a whole program without other export options".into());
-        }
-        let Self {
-            emit, llvm_opt, llvm_function, exports, llvm_params, llvm_record, llvm_record_count,
-            mut llvm_cpu, mut llvm_features, console, closed, depth, ..
-        } = self;
+        let Self { emit, llvm_opt, mut llvm_cpu, mut llvm_features, console, dynamic, natives, .. } = self;
         let Project { config, image, mut target, spec, .. } = project;
-        let crate::aot_config::Config { entry, output, script, file, signing_key, .. } = config;
+        let crate::aot_config::Config { entry, output, file, signing_key, .. } = config;
         let host_inputs = file.into_iter().collect();
         if image.executable || signing_key.is_some() || image.stub.is_some() || image.runtime_lib.is_some()
             || args.iter().any(|a| matches!(a.as_str(), "--tier" | "--profile" | "--os" | "--linker" | "--link-arg" | "--asset" | "--icon" | "--windows-subsystem"))
@@ -652,24 +613,9 @@ impl<'a> LlvmFlags<'a> {
         if is_named {
             return Err("LLVM expects a target triple instead of a named Lumen image target".into());
         }
-        if exports.is_some() && (entry.is_some() || llvm_function.is_some() || script || closed || depth.is_some()) {
-            return Err("--llvm-exports provides its own sources, functions and specialization options".into());
-        }
-        if llvm_record_count.is_some() && llvm_record.is_none() {
-            return Err("--llvm-record-count requires --llvm-record".into());
-        }
-        if llvm_record.is_some() && llvm_function.is_none() {
-            return Err("--llvm-record requires --llvm-function".into());
-        }
-        if llvm_params.is_some() && llvm_function.is_none() {
-            return Err("--llvm-params requires --llvm-function".into());
-        }
-        if (depth.is_some() && !closed) || (closed && (llvm_function.is_none() || llvm_record.is_some())) {
-            return Err("--llvm-depth requires --llvm-closed and a scalar --llvm-function".into());
-        }
         if let Some(name) = console {
-            if target.is_some() || llvm_cpu.is_some() || llvm_features.is_some() || (llvm_function.is_none() && exports.is_none() && dynamic.is_none()) {
-                return Err("--llvm-console requires --llvm-function or --llvm-exports and selects its own target settings".into());
+            if target.is_some() || llvm_cpu.is_some() || llvm_features.is_some() {
+                return Err("--llvm-console selects its own target settings".into());
             }
             if name == "portable" {
                 if matches!(emit, Some("obj" | "shared" | "dylib")) {
@@ -682,31 +628,23 @@ impl<'a> LlvmFlags<'a> {
                 llvm_features = Some(profile.features);
             }
         }
-        if target.is_some() && llvm_function.is_none() && exports.is_none() && dynamic.is_none() {
-            return Err("LLVM VM functions require the host runtime layout. Use --llvm-function for a standalone cross-target export".into());
-        }
         if target.is_none() && (llvm_cpu.is_some() || llvm_features.is_some()) {
             return Err("--llvm-cpu and --llvm-features require --target".into());
         }
         crate::llvm::compile(
-            entry.or_else(|| exports.clone()).ok_or("LLVM compilation requires a source or --llvm-exports")?,
+            entry.ok_or("LLVM compilation requires a source")?,
             output, crate::llvm::Options {
                 emit: emit.unwrap_or("llvm-bc"),
                 optimization: llvm_opt.unwrap_or("speed"),
-                function: llvm_function,
-                program: exports.is_some(),
-                dynamic: dynamic.as_deref(),
+                dynamic: &dynamic,
+                natives: &natives,
                 console: console.is_some(),
-                closed,
-                depth,
-                params: llvm_params,
-                record: llvm_record.map(|fields| (fields, llvm_record_count.unwrap_or(1))),
-                target: target.as_deref().map(|triple| lumen_codegen::llvm::TargetSpec {
+                target: target.as_deref().map(|triple| lumen_llvm::TargetSpec {
                     triple,
                     cpu: llvm_cpu.unwrap_or(""),
                     features: llvm_features.unwrap_or(""),
                 }),
-            }, script, spec, host_inputs,
+            }, spec, host_inputs,
         )
     }
 }

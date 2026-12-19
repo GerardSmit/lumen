@@ -1,7 +1,0 @@
-try
-after yield
-finally
-finally after yield
-1
-catch e
-catch resumed

@@ -334,7 +334,14 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             found(ctx, None)
         }
-        I::ListContains => Ok(Value::bool(find(ctx, &snapshot(ctx, &subject)?, &arg(args, 1), 0)?.is_some())),
+        I::ListContains => {
+            let items = snapshot(ctx, &subject)?;
+            let needle = arg(args, 1);
+            let from = opt_int(ctx, args, 2)?.map_or(0, |i| span(ctx, items.len(), Some(i), None).0);
+            let nan = |v: &Value| matches!(v.tag(), abi::NUM | abi::FLOAT32) && v.as_num().is_some_and(f64::is_nan);
+            if nan(&needle) { return Ok(Value::bool(items.iter().skip(from).any(nan))); }
+            Ok(Value::bool(find(ctx, &items, &needle, from)?.is_some()))
+        }
         I::ListCount => {
             let items = snapshot(ctx, &subject)?;
             let Some(needle) = args.get(1) else { return Ok(int_out(ctx, items.len() as i64)) };

@@ -368,7 +368,7 @@ pub mod fns {
     }
 
     #[op(only(pascal))]
-    pub fn format_date_time(cx: &mut PasCtx, fmt: &str, dt: f64) -> String {
+    pub fn format_date_time(_cx: &mut PasCtx, fmt: &str, dt: f64) -> String {
         format_datetime(fmt, dt)
     }
 
@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(format_datetime("'at' hh", t), "at 15");
         assert_eq!(format_datetime("c", t), "2024-03-09 15:04:05");
         assert_eq!(format_datetime("zzz", t), "000");
-        assert_eq!(default_text(t.floor(), &f), "2024-03-09");
+        assert_eq!(default_text(t.floor(), &Formats::default()), "2024-03-09");
     }
 
     #[test]

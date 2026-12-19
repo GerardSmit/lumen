@@ -178,6 +178,31 @@ pub struct Func {
     pub bodyless: bool,
 }
 
+impl Func {
+    /// The function an inline accessor of `property` stands for: `@set_<property>(value)` or
+    /// `@get_<property>()`.
+    pub fn accessor(property: &str, setter: bool, param: &Option<Rc<str>>, body: &[Stmt], line: Line, is_static: bool) -> Func {
+        Func {
+            name: Some(format!("{}_{property}", if setter { "@set" } else { "@get" }).into()),
+            params: if setter {
+                vec![Param { name: param.clone().unwrap_or_else(|| "value".into()), ty: None, infer: false, default: None, line }]
+            } else {
+                vec![]
+            },
+            rest: None,
+            ret: None,
+            ret_void: false,
+            body: body.to_vec(),
+            is_static,
+            annotations: vec![],
+            line,
+            end_line: line,
+            is_lambda: false,
+            bodyless: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Accessor {
     /// `set(value): body` / `get: body`

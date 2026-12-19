@@ -68,7 +68,6 @@ def probe(x):
         "await": ("coroutine", "awaitable", "async def probe(gate):\n    n = await gate\n    return n + 1.0"),
     },
     "lua": LUA, "luau": LUA,
-    "cil": {"async_wait": ("task", "awaitable", None)},
     "gdscript": {"signal": ("task", "awaitable", """extends Node
 static func probe(gate):
     var n = await gate
@@ -79,8 +78,6 @@ CHECKS = ("delegate", "early-close", "cancel-job", "throw", "unhandled", "fifo",
 
 
 def host_driver(lang, name, source):
-    if lang == "cil":
-        return None, [1, 3]
     if lang in ("javascript", "typescript"):
         if name == "override":
             return source + """
@@ -180,12 +177,9 @@ func main():
 
 def hosted(folder, lumen, lang, name, source):
     body, expected = host_driver(lang, name, source)
-    if lang == "cil":
-        lines = numeric_reference.run(lumen, source, "await")
-    else:
-        ref = folder / ("host-" + name + "." + numeric_reference.hosted_extension(lang))
-        ref.write_text(body, encoding="utf-8")
-        lines = numeric_reference.run(lumen, ref)
+    ref = folder / ("host-" + name + "." + numeric_reference.hosted_extension(lang))
+    ref.write_text(body, encoding="utf-8")
+    lines = numeric_reference.run(lumen, ref)
     outputs = [float(v) for v in lines.splitlines()]
     if outputs != expected:
         raise ValueError(f"{lang}/{name} hosted order: {outputs}, expected {expected}")
@@ -222,12 +216,7 @@ def contract(abi, symbol, mode, param):
     return managed.header(abi, expected)
 
 
-def negative(folder, lumen, dll, language):
-    if language == "cil":
-        managed.compile_program(folder, lumen, dll, "size", "side-effect",
-                                [dict(entry="async_effect", symbol="negative", managed=True,
-                                      resume="task", params=["awaitable"])],
-                                reject="unsupported CIL task")
+def negative(folder, lumen, language):
     for name, ext, source, mode, param, reason in [
         ("rebound", "js", JS["stream"][2] + "\nprobe = () => 0;",
          "generator", "f64", "closed function declarations"),

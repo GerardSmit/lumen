@@ -30,7 +30,7 @@ defines the phase criteria. Hardware runs are still required.
 * Frontends select semantics. An immutable string can be indexed by UTF-16
   code unit, Unicode code point or byte. Dense storage can be zero-based,
   one-based or accept offsets from the end. Reject an unproved shape or
-  index policy. A fixed CIL array cannot stand in for a dynamic JS array.
+  index policy. A fixed array cannot stand in for a dynamic JS array.
 * Compare the same vectors with the hosted language. Include an empty value,
   embedded zero, non-BMP text, an invalid index, unequal keys, replacement,
   a detached cycle, collection between writes and allocation refusal. Show
@@ -46,13 +46,12 @@ defines the phase criteria. Hardware runs are still required.
 | `aot-table` | Portable table and the counted heap | Eight distinct integer keys. Frontends assign IDs to equal literal spellings. |
 | `aot-number-map` | `aot-table` | Eight distinct binary64 keys with both zero signs equal and all NaN payloads equal. Values preserve their bits. |
 | `aot-record` | Counted heap and inline tail | Sixteen fields. One descriptor word carries a local type ID, field count and reference bitmap. |
-| `aot-array` | Counted heap and inline tail | Sixty-four doubles per vector. Dynamic indices use checked access in CIL. |
+| `aot-array` | Counted heap and inline tail | Sixty-four doubles per vector. Dynamic indices use checked access. |
 
 These are explicit limits of the first ABI. Native literal accesses to
 dense lists require proof that the index is in range. Python rejects
-floating indices. A Lua table hint alone cannot prove a list. A CIL
-constructor that runs user code needs managed call lowering. A record
-allocated by this initial CIL adapter stays local to the function.
+floating indices. A Lua table hint alone cannot prove a list. A record
+allocated by the initial adapters stays local to the function.
 
 The CLI flag `llvm-managed` forwards the compiler capability only to
 selected frontends. It requires no target heap in the generated image
@@ -128,8 +127,7 @@ For an async return, publish an owned task or iterator and return normally
 to the caller. For a nested yield, suspend the caller chain and resume the
 innermost frame first. The host chooses poll points and the work allowance.
 JS jobs resume at a microtask checkpoint. Python coroutine creation is lazy.
-The Lua adapter propagates a nested yield. CIL can use its compiled state
-machine. Synchronous entries acquire no frame.
+The Lua adapter propagates a nested yield. Synchronous entries acquire no frame.
 
 Compare event order with each hosted reference. Exercise a caller continuing
 before completion, cancellation, a rejected continuation, unobserved errors,
@@ -179,11 +177,7 @@ the queue is empty and all external counts have been returned.
 
 The initial adapters accept straight-line scalar segments. They reject
 unproved branch targets, general handlers across pauses, unsupported live types,
-and escapes of a host token. The CIL adapter checks both paths of a closed
-`Task<double>` builder with one pending await and a scalar continuation.
-It verifies framework type and method identities, exact field use, the
-handler and all branch targets. Additional side effects require another
-lowering.
+and escapes of a host token.
 
 For delegation, JS and TS accept `yield* child(x)`, Python accepts
 `yield from child(x)` and Lua and Luau accept a direct call to a local
@@ -207,9 +201,7 @@ Keep actual results keyed by test identity, platform and build separately.
 Fail on missing or renamed cases, duplicate IDs, missing guest results for
 required tests, and unreviewed exclusions. List unfinished cases explicitly.
 
-Start with closed CIL instantiations and bounded metadata. Account for each
-body and keep the open-generic diagnostic. Expand one adapter capability at
-a time. Record a positive result, a negative control, an edge case and
+Expand one adapter capability at a time. Record a positive result, a negative control, an edge case and
 the linked cost of each promotion. Use DS and GameCube for opposite byte
 orders, then the remaining assigned targets. Keep the full upstream
 inventory distinct from the smaller feature fixture.
@@ -232,51 +224,28 @@ runner executes it with its harness. The summary distinguishes these
 two columns. ELF symbol sizes count an entry's own body. Use the paired
 linked images to account for callbacks, storage and shared helpers.
 
-### Closed instantiations and length
-
-The CIL adapter reuses the type system's exact signature, constraint and
-body resolution. Graph identity includes the instantiated owner and
-method arguments through their resolved method ID. Two calls with the
-same displayed method name can therefore use different instantiations.
-The current subset requires concrete numeric layouts even for generic
-arguments absent from the returned value. Open definitions and reference
-arguments requiring a runtime dictionary stay unsupported.
+### Length
 
 A length operation requires known text and an exact language binding.
-The CIL adapter checks both paths for the framework getter, since a
-definition and an internal call have distinct callable caches. It
-preserves the signed int32 result through the common numeric conversion.
-Metadata literals retain embedded zeros. Unpaired CIL surrogates need
-a wider input representation and fail compilation. Python checks the
+Python checks the
 closed declaration set before accepting the built-in, and GDScript
 checks its static scope. The text service applies the unit convention
 chosen by the adapter. The hosted oracle and guest use the same inputs.
 
 ### Closed classes, bound calls and handled failures
 
-A JS or TS class with one numeric field uses the same fixed record
-as CIL. The adapter verifies its constructor before it allocates the
-record. The numeric field update follows the ordinary add and store.
+A JS or TS class with one numeric field uses a fixed record. The
+adapter verifies its constructor before it allocates the record. The numeric field update follows the ordinary add and store.
 String append needs a different proof. A method that never observes
 its receiver can use a stateless binding. In Python the class must
 have a plain undecorated method. In Lua the table must be a fresh
 local with a single method and the same key at definition and call.
 Its lexical upvalue still uses the shared closure environment.
 
-For CIL the adapter checks the receiver, constructor, bridge and
-interface signature. The type system resolves the virtual slot,
-including an explicit interface implementation. A closed delegate
-can instead use one double in a compiler-created display class.
-The compiler translates the selected method body normally. The
-binding and call use the VM's existing closure ABI. Within a method
-call window the compiler tracks the binding site across block
-arguments, so two SSA names for the same handle remain a pair.
-No binding-site table is needed in the guest.
-
 A second form covers handlers which test a number, construct an
 error and discard the caught value. Each frontend proves the exact
 handler and its language's binding rules before using this form.
-Python and CIL carry an opaque object. Lua and Pascal carry a literal
+Python carries an opaque object. Lua and Pascal carry a literal
 message. The throw still transfers an owner to the context. The
 catch claims and releases it. A failed allocation bypasses the
 language catch and preserves the caller's output. The shared register
@@ -317,16 +286,8 @@ non-reentrant, non-throwing call by value. The closed graph represents
 the target as a typed reference until the call checks the input register.
 Other imports in the same manifest do not select this mode. GDScript
 checks the class from the original parse and the implicit nil return.
-CIL resolves the actual framework method or internal call by identity.
 A dead receiver or command-line argument vector has no C parameter or
 initial register. An attempt to read it fails compilation.
-
-The independent `llvm-fnptr` option keeps a private method identity
-through CIL `ldftn` and register moves. Resolving `calli` requires a
-static managed signature over `int32`, the same arity and the exact
-method body. No integer address escapes. The optimizer may inline the
-resolved target. Dynamic selection, unmanaged calls and changed
-signatures are outside this subset.
 
 Only the test archive enables `integer-output` to format a signed
 integer into at most 20 bytes and one line ending with the existing
@@ -463,7 +424,7 @@ this interface. Failed publication cannot undo external side effects.
 ## Numeric collection keys
 
 `llvm-number-map` enables `llvm-managed` and the optional `aot-map-lowering`
-proof in the VM compiler and selected JavaScript or CIL frontend.
+proof in the VM compiler and selected JavaScript frontend.
 The target selects `aot-number-map` independently. The same ordered table
 backs interned keys and binary64 keys with separate handle kinds. The
 hosted JS collections and the freestanding helpers share numeric key
@@ -478,32 +439,3 @@ key in straight-line code. An unknown key would require an `undefined`
 result. An unproved call, an iterable constructor or a shadowed binding
 is rejected. The compiler counts insertion sites as an upper bound and
 rejects loops and more than eight sites. Multiple aliases share one owner.
-
-CIL uses the closed framework `Dictionary<double, double>`, its parameterless
-constructor and default comparer. The indexer, `ContainsKey` and `Count`
-require framework method identity and exact signatures. A missing indexer
-read leaves via the managed error status. There is no `Add` specialization
-because it must reject duplicates. A custom comparer, an open type or
-another key representation needs separate proof.
-
-## Closed lists and numeric reductions
-
-`llvm-list` forwards `aot-list-lowering` to the selected CIL frontend.
-A single fresh `List<double>` with its default constructor can use `Add`,
-`Count` and the indexer. The compiler verifies the framework type, method
-signature and exact argument window, then counts insertions in straight-line
-code. It allocates a fixed vector through `aot-array`, with up to 64 slots.
-Aliases use the same increasing prefix length. Both reads and replacements
-reuse the dense index proof, so even a constant index within capacity
-must already have been initialized. A branch, a nonliteral index, a
-removal, or a call that could expose the list needs a wider proof.
-
-`llvm-linq` adds `aot-linq` in CIL and `aot-sum-lowering` in the compiler.
-Only the direct `Enumerable.Sum` and `Enumerable.Average` overloads on
-`IEnumerable<double>` from the selected framework directory are eligible.
-On target, `aot-array-sum` extends `aot-array` with a checked read of
-the initialized prefix in enumeration order. The accumulator starts at
-positive zero. The compiler divides by the proven nonzero length for
-`Average`. Empty averages require an exception and are rejected here.
-The implementation calls no enumerator or delegate and allocates no
-intermediate buffers.

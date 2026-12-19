@@ -1,6 +1,5 @@
 //! The paths through a function.
 use super::{Function, Op, Reg};
-use std::collections::BTreeMap;
 
 /// Where an error continues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,10 +21,14 @@ pub type Node = (usize, usize);
 
 /// Nesting no source program reaches. A path that enters handlers without leaving them does.
 const MAX_HANDLERS: usize = 256;
+/// An instruction that no path reaches in a state.
+const UNSEEN: u32 = u32::MAX;
 
 pub struct Flow {
-    /// Every reachable node, with the state after it.
-    pub nodes: BTreeMap<Node, usize>,
+    /// Every reachable node, with the state after it, in order.
+    pub nodes: Vec<(Node, usize)>,
+    /// Per state, the state after every instruction reached in it.
+    seen: Vec<Vec<u32>>,
     states: Vec<Handlers>,
     /// The handler of the whole function.
     base: Handlers,
@@ -41,28 +44,39 @@ pub fn successors(at: usize, op: &Op) -> impl Iterator<Item = usize> {
 impl Flow {
     pub fn of(f: &Function) -> Result<Self, String> {
         let base: Handlers = f.frame_handler.into_iter().collect();
-        let mut flow = Self { nodes: BTreeMap::new(), states: vec![], base: base.clone(), start: 0, none: 0 };
+        let mut flow = Self { nodes: Vec::new(), seen: Vec::new(), states: vec![], base: base.clone(), start: 0, none: 0 };
         flow.start = flow.id(base);
         flow.none = flow.id(vec![]);
         let mut work = vec![flow.entry()];
         work.extend(f.frame_handler.map(|h| (flow.none, h.at)));
         while let Some((state, at)) = work.pop() {
-            if flow.nodes.contains_key(&(state, at)) { continue; }
             let i = f.code.get(at).ok_or_else(|| format!("control leaves the function at {at}"))?;
+            if flow.seen.len() <= state { flow.seen.resize(state + 1, Vec::new()); }
+            let seen = &mut flow.seen[state];
+            if seen.is_empty() { seen.resize(f.code.len(), UNSEEN); }
+            if seen[at] != UNSEEN { continue; }
             let fail = |why: &str| Err(format!("line {}, at {at}: {why}", i.at.line));
-            let mut active = flow.states[state].clone();
-            match i.op {
+            let out = match i.op {
                 Op::Enter { handler, value, cleanup } => {
                     work.push(flow.node(state, handler));
+                    let mut active = flow.states[state].clone();
                     active.push(Handler { at: handler, value, cleanup });
                     if active.len() > MAX_HANDLERS { return fail("handlers pile up in a loop"); }
+                    flow.id(active)
                 }
-                Op::Leave if active.pop().is_none() => return fail("leaves a handler that was not entered"),
-                _ => {}
-            }
-            let out = flow.id(active);
-            flow.nodes.insert((state, at), out);
+                Op::Leave => {
+                    let mut active = flow.states[state].clone();
+                    if active.pop().is_none() { return fail("leaves a handler that was not entered"); }
+                    flow.id(active)
+                }
+                _ => state,
+            };
+            flow.seen[state][at] = out as u32;
             for to in successors(at, &i.op) { work.push(flow.node(out, to)); }
+        }
+        let seen = std::mem::take(&mut flow.seen);
+        for (state, outs) in seen.iter().enumerate() {
+            flow.nodes.extend(outs.iter().enumerate().filter(|e| *e.1 != UNSEEN).map(|(at, &out)| ((state, at), out as usize)));
         }
         Ok(flow)
     }

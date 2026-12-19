@@ -7,7 +7,7 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LANGUAGES = {"js": "js", "py": "py", "luau": "luau", "gdscript": "gd", "pascal": "pascal", "cil": "cs"}
+LANGUAGES = {"js": "js", "py": "py", "luau": "luau", "gdscript": "gd", "pascal": "pascal"}
 HOSTS = {"lumen-html", "lumen-html-js", "lumen-html-image", "lumen-html-text",
          "lumen-node", "lumen-repl", "lumen-web", "lumen-webstreams", "lumen-timers"}
 FONTS = {"fontdue", "read-fonts", "rustybuzz", "ttf-parser", "wuff", "unicode-bidi", "unicode-script"}
@@ -38,7 +38,7 @@ def audit(selection, binary):
     disabled = HOSTS | FONTS | BROWSER | {
         "lumen-dap", "lumen-aot-macros", "lumen-standalone", "serialport", "ruzstd", "zstd", "zstd-sys",
     }
-    native = "jit" in flags or "link" in flags or {"cil", "interop"} <= flags
+    native = "jit" in flags or "link" in flags
     if "py" not in flags:
         disabled.update(DIGESTS | {"unicode-linebreak", "unicode-segmentation", "bzip2", "brotli", "lzma-rust2"})
     if "signing" not in flags:
@@ -50,6 +50,8 @@ def audit(selection, binary):
         disabled.add("lumen-aot")
     if not native:
         disabled.add("lumen-codegen")
+    if "llvm" not in flags:
+        disabled.add("lumen-llvm")
 
     unexpected = disabled.intersection(packages)
     if unexpected:
@@ -60,30 +62,23 @@ def audit(selection, binary):
             raise SystemExit(f"{package}/{feature} expected {expected} in {selection}")
 
     require("lumen-vm", "hosted", True)
-    require("lumen-cil", "frozen-literals", {"cil", "frozen-literals"} <= flags)
     # A compiler profile may know the ABI without shipping a second copy
     # of the services the program will link on its destination.
     for feature in ("default", "runtime", "aot-managed", "aot-init", "aot-math",
                     "aot-traps", "aot-array", "aot-record", "aot-string", "aot-table",
                     "aot-call", "aot-exception", "aot-resume", "aot-delegate", "aot-jobs", "aot-observe"):
         require("lumen-vm", feature, False)
-    require("lumen-vm", "aot-abi", "llvm-managed" in flags)
+    require("lumen-vm", "aot-abi", "llvm" in flags)
     for component in ("vm", *LANGUAGES):
         package = "lumen-" + component
         if package not in packages:
             continue
         require(package, "jit", "jit" in flags)
-        require(package, "llvm", "llvm" in flags)
-        require(package, "aot-lowering", "llvm-managed" in flags)
-        for part in ("control", "suspension", "delegation"):
-            # A frontend may have no adapter for this capability. Any
-            # enabled adapter still needs its corresponding CLI feature.
-            if component == "vm" or "aot-" + part in packages[package]:
-                require(package, "aot-" + part, "llvm-" + part in flags)
-    require("lumen-bind", "freestanding", "llvm" in flags)
-    require("lumen-codegen", "llvm", "llvm" in flags)
-    for package in ("lumen-codegen", "lumen-vm"):
-        require(package, "llvm-loop-simd", "llvm-loop-simd" in flags)
+        require(package, "llvm" if component == "vm" else "aot-dynamic", "llvm" in flags)
+    if "llvm" in flags and "lumen-llvm" not in packages:
+        raise SystemExit(f"{selection} needs lumen-llvm for llvm")
+    require("lumen-llvm", "loop-simd", "llvm-loop-simd" in flags)
+    require("lumen-vm", "llvm-loop-simd", "llvm-loop-simd" in flags)
     require("lumen-codegen", "standalone-object", "link" in flags)
     require("lumen-crypto", "asymmetric", False)
     require("lumen-crypto", "native-signature", "signing" in flags)
@@ -96,25 +91,24 @@ def audit(selection, binary):
         require("lumen-common", service, "js" in flags)
     for service in ("deflate", "regex", "unicode"):
         require("lumen-common", service, bool(flags & {"js", "py"}))
-    require("lumen-common", "locale", bool(flags & {"intl", "cil"}))
+    require("lumen-common", "locale", "intl" in flags)
     require("lumen-common", "mt19937", bool(flags & {"py", "pascal"}))
     require("lumen-common", "printf", bool(flags & {"gdscript", "py", "luau"}))
     require("lumen-common", "strftime", bool(flags & {"py", "luau"}))
     require("lumen-common", "dedent", bool(flags & {"py", "gdscript"}))
     require("lumen-common", "lua-patterns", "luau" in flags)
-    require("lumen-common", "file-url", bool(flags & {"js", "cil"}))
-    require("lumen-common", "sha1", bool(flags & {"py", "cil"}))
+    require("lumen-common", "file-url", "js" in flags)
+    require("lumen-common", "sha1", "py" in flags)
     require("lumen-common", "sha2", bool(flags & {"py", "jit", "aot"}))
     for service in ("default", "fonts", "http", "uv", "child"):
         require("lumen-os", service, False)
     for service in ("net", "channel", "ipc", "spawn", "syslog", "consts", "ident"):
         require("lumen-os", service, "py" in flags)
-    require("lumen-os", "fault", "cil" in flags)
-    require("lumen-os", "native-heap", {"cil", "interop"} <= flags)
+    require("lumen-os", "fault", False)
+    require("lumen-os", "native-heap", False)
     require("lumen-os", "vfs", bool(flags & {"js", "py"}))
     require("lumen-os", "native", "jit" in flags)
     require("lumen-os", "jitmem", native)
-    require("lumen-cil", "interop", "cil" in flags and "interop" in flags)
     require("lumen-aot", "bundle", "js" in flags and "compile" in flags)
     for name in sorted(packages):
         if name.startswith("lumen-"):
@@ -138,10 +132,8 @@ def audit(selection, binary):
         forbidden += ["lumen_common::url::", "lumen_common::import_maps::"]
     if "py" not in flags:
         forbidden += ["lumen_common::hash::", "lumen_os::net::"]
-    if "llvm-managed" not in flags:
-        forbidden += ["lumen_vm::bytecode::jit::llvm::scalar::managed::"]
     if "llvm" not in flags:
-        forbidden += ["lumen_codegen::llvm::", "lumen_vm::bytecode::jit::llvm::"]
+        forbidden += ["lumen_llvm::", "lumen_vm::bytecode::jit::llvm::"]
     if "jit" not in flags:
         forbidden.append("lumen_vm::bytecode::jit::")
     for item in forbidden:
@@ -151,7 +143,7 @@ def audit(selection, binary):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--features", required=True, help="frontends with optional jit, interop, llvm, aot, signing or link")
+    parser.add_argument("--features", required=True, help="frontends with optional jit, llvm, aot, signing or link")
     parser.add_argument("--binary", type=Path, help="also inspect the matching unstripped ELF CLI with GNU nm")
     args = parser.parse_args()
     audit(args.features, args.binary)

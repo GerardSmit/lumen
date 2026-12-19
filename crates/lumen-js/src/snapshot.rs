@@ -905,10 +905,6 @@ fn decode_inner(bytes: &[u8], src: crate::srctext::Src, collect: bool) -> R<Deco
 /// Where a split unit's function bodies are: `(start, len)` within its body store, as bytes.
 pub(crate) type BodyBytes = Box<dyn Fn(usize, usize) -> R<std::borrow::Cow<'static, [u8]>>>;
 
-/// Called with each function the unit decodes, by function index, once (see
-/// [`SplitUnit::set_hook`]).
-pub(crate) type FunctionHook = Box<dyn Fn(usize, &Rc<Function>)>;
-
 /// One [`encode_split`] unit, decoded on demand: a function's header (name, parameters, flags)
 /// is decoded when something first refers to it — the unit's top level, the body of the
 /// function it is written in, or a precompiled chunk that creates its closure — and its body
@@ -932,9 +928,6 @@ pub(crate) struct SplitUnit {
     /// Decoded functions by index. Weak: a function lives as long as the AST or closures that
     /// hold it; one that died is decoded again if referred to again.
     funcs: RefCell<Vec<std::rc::Weak<Function>>>,
-    hook: RefCell<Option<Rc<dyn Fn(usize, &Rc<Function>)>>>,
-    /// The unit's undecoded bytecode chunks (see `bytecode::serialize::attach_unit`).
-    chunks: RefCell<Option<Rc<crate::bytecode::serialize::LazyUnit>>>,
 }
 
 impl SplitUnit {
@@ -984,14 +977,7 @@ impl SplitUnit {
             src,
             kept,
             funcs: RefCell::new((0..n).map(|_| std::rc::Weak::new()).collect()),
-            hook: RefCell::new(None),
-            chunks: RefCell::new(None),
         }))
-    }
-
-    /// How many functions the unit has.
-    pub(crate) fn fn_count(&self) -> usize {
-        self.n
     }
 
     /// Row `i` of the function table: (owner stream, descendants' end, header offset, body
@@ -1013,31 +999,6 @@ impl SplitUnit {
         Ok((from..to).filter(|&j| self.row(j).0 == code).collect())
     }
 
-    pub(crate) fn set_chunks(&self, chunks: Rc<crate::bytecode::serialize::LazyUnit>) {
-        *self.chunks.borrow_mut() = Some(chunks);
-    }
-
-    pub(crate) fn chunks(&self) -> Option<Rc<crate::bytecode::serialize::LazyUnit>> {
-        self.chunks.borrow().clone()
-    }
-
-    /// Install the hook every later-decoded function is passed to (the bytecode attach: see
-    /// `bytecode::serialize::attach_unit`), and pass it the functions decoded so far.
-    pub(crate) fn set_hook(&self, hook: FunctionHook) {
-        let hook: Rc<dyn Fn(usize, &Rc<Function>)> = Rc::from(hook);
-        *self.hook.borrow_mut() = Some(hook.clone());
-        let live: Vec<(usize, Rc<Function>)> = self
-            .funcs
-            .borrow()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, f)| f.upgrade().map(|f| (i, f)))
-            .collect();
-        for (i, f) in live {
-            hook(i, &f);
-        }
-    }
-
     /// Function `i`, decoding its header if it is not alive.
     pub(crate) fn function(self: &Rc<Self>, i: usize) -> R<Rc<Function>> {
         if let Some(f) = self.funcs.borrow().get(i).and_then(std::rc::Weak::upgrade) {
@@ -1048,10 +1009,6 @@ impl SplitUnit {
         }
         let f = self.decode_header(i)?;
         self.funcs.borrow_mut()[i] = Rc::downgrade(&f);
-        let hook = self.hook.borrow().clone();
-        if let Some(hook) = hook {
-            hook(i, &f);
-        }
         Ok(f)
     }
 
@@ -1123,8 +1080,6 @@ impl SplitUnit {
             aot: Some(Rc::new(crate::precompiled::AotBody {
                 unit: self.clone(),
                 idx: i,
-                #[cfg(feature = "jit")]
-                native_children: OnceCell::new(),
             })),
             body_cache: None,
         };
@@ -1165,31 +1120,6 @@ impl SplitUnit {
             return Err("snapshot: trailing data in split unit".into());
         }
         Ok(body)
-    }
-
-    /// A native image installs code before any deferred body runs. A parent
-    /// without a chunk would lose its nested functions when the loader drops
-    /// its temporary list, then re-decode fresh prototypes on the first call.
-    /// Keep edges strictly parent to child. The unit itself owns only weak
-    /// references, so releasing a top-level function still releases its tree.
-    #[cfg(feature = "jit")]
-    pub(crate) fn retain_native_children(&self, funcs: &[Rc<Function>]) -> R<()> {
-        for (i, f) in funcs.iter().enumerate() {
-            if matches!(f.code.get(), Some(Some(_))) {
-                continue;
-            }
-            let (_, end, _, _) = self.row(i);
-            let indices = self.stream(i + 1, end, 2 * i as u64 + 1)?;
-            if indices.is_empty() {
-                continue;
-            }
-            let lazy = f.lazy.borrow();
-            if let Some(aot) = lazy.as_ref().and_then(|l| l.aot.as_ref()) {
-                let children = indices.into_iter().map(|j| funcs[j].clone()).collect();
-                let _ = aot.native_children.set(children);
-            }
-        }
-        Ok(())
     }
 
     /// The deferred body of function `i`.
@@ -2175,7 +2105,13 @@ fn enc_pattern(w: &mut Writer, p: &Pattern) {
                 enc_pattern(w, &prop.value);
                 enc_opt_expr(w, &prop.default);
             }
-            enc_opt_str(w, &op.rest);
+            match &op.rest {
+                Some(rest) if op.rest_name().is_none() => {
+                    w.u8(2);
+                    enc_pattern(w, rest);
+                }
+                _ => enc_opt_str(w, &op.rest_name().cloned()),
+            }
         }
         Pattern::Member(e) => {
             w.u8(3);
@@ -2215,7 +2151,11 @@ fn dec_pattern(r: &mut Reader) -> R<Pattern> {
             }
             Pattern::Object(ObjectPat {
                 props,
-                rest: dec_opt_str(r)?,
+                rest: match r.u8()? {
+                    0 => None,
+                    1 => Some(Box::new(Pattern::Ident(r.str()?.to_string()))),
+                    _ => Some(Box::new(dec_pattern(r)?)),
+                },
             })
         }
         3 => Pattern::Member(Box::new(dec_expr(r)?)),
