@@ -2387,10 +2387,14 @@ impl Compiler {
         (self.consts.len() - 1) as u32
     }
     fn name_idx(&mut self, name: &str) -> u32 {
-        if let Some(i) = self.names.iter().position(|n| &**n == name) {
+        // Literal and object-rest key ranges can contain chunk-local strings. Their
+        // addresses may be reused after the chunk dies. Only an interned name can
+        // serve as a property site's key in the interpreter-wide stub cache.
+        let name = intern_name(name);
+        if let Some(i) = self.names.iter().position(|n| Rc::ptr_eq(n, &name)) {
             return i as u32;
         }
-        self.names.push(intern_name(name));
+        self.names.push(name);
         (self.names.len() - 1) as u32
     }
     /// Compile `test` and a jump taken when it is falsy; returns the jump to patch. A comparison

@@ -1062,6 +1062,17 @@ impl PropIc {
     }
 }
 
+impl Layout {
+    fn record_tail(&self) -> lumen_vm::bytecode::jit::record::Tail {
+        lumen_vm::bytecode::jit::record::Tail {
+            capacity: self.entries_cap,
+            pointer: self.entries_ptr,
+            header: super::mem::obj(),
+            values: super::mem::val(),
+        }
+    }
+}
+
 /// The NaN-boxed word of `v.<prop>` via the baked IC: guard `v` is an object with one of the
 /// IC's shapes and the entry a data property.
 fn prop_word_l(
@@ -1102,7 +1113,11 @@ fn prop_word_l(
             exotic_is(fb, l, gc, PLAIN, miss);
         }
         let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
-        guard(fb, inb, miss);
+        if cfg!(feature = "embed") {
+            l.record_tail().load(fb, gc, inb, slot, miss, got);
+        } else {
+            guard(fb, inb, miss);
+        }
         let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
         let meta = fb.load_with(PTR_MEM, base, off + l.prop_meta, super::mem::obj());
         let acc = bin_imm(fb, BinaryOp::Band, PTR, meta, PROP_ACCESSOR as i64);
@@ -1352,11 +1367,17 @@ pub(crate) fn prop_create(
         };
         let ok = fb.icmp(IntCC::Eq, pp, proto);
         guard(fb, ok, miss);
-        // No element entries after the named prefix, and room for one more.
+        // A descriptor vector needs a free entry after the named prefix. A packed
+        // record has zero entries and grows by changing only the word and shape.
         let ok = cmp_imm(fb, IntCC::Eq, Type::I32, len, w.slot as i64);
         let ok2 = cmp_imm(fb, IntCC::Ugt, Type::I32, cap, w.slot as i64);
         let ok = fb.binary(BinaryOp::Band, ok, ok2);
-        guard(fb, ok, miss);
+        let publish = if crate::value::Props::jit_record_append(w.child, w.slot) {
+            l.record_tail().append(fb, gc, ok, w.slot, miss, word, is_num_bits)
+        } else {
+            guard(fb, ok, miss);
+            None
+        };
 
         let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
         fb.store_with(MemKind::I64, base, word, off + l.prop_packed, super::mem::val());
@@ -1364,6 +1385,11 @@ pub(crate) fn prop_create(
         fb.store_with(PTR_MEM, base, meta, off + l.prop_meta, super::mem::obj());
         let n = fb.iconst(Type::I32, w.slot as i64 + 1);
         fb.store_with(MemKind::I32, gc, n, l.entries_len, super::mem::obj());
+        if let Some(publish) = publish {
+            fb.jump(publish, &[]);
+            fb.seal_block(publish);
+            fb.switch_to_block(publish);
+        }
         let id = fb.iconst(Type::I32, w.child as i32 as i64);
         fb.store_with(MemKind::I32, gc, id, l.shape, super::mem::obj());
         // Release the old shape (a shared one: the table keeps it alive), take the child.
@@ -1394,7 +1420,7 @@ pub(crate) fn prop_create(
     fb.switch_to_block(done);
 }
 
-/// The `Property` a store `v.<prop> = x` of a number, a boolean or nil through the baked IC
+/// The value word a store `v.<prop> = x` of a number, a boolean or nil through the baked IC
 /// overwrites ([`prop_put_plain`]): an existing own writable data property of an ordinary object holding a
 /// trivially-droppable value. Misses otherwise (setters, frozen / non-writable, shared
 /// copy-on-write entries, new properties...).
@@ -1403,7 +1429,9 @@ pub(crate) fn prop_plain_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, 
         always_miss(fb, miss);
         return fb.iconst(PTR, 0);
     };
-    let prop = prop_ref_l(fb, l, v, ic, miss);
+    let got = fb.create_block();
+    let addr = fb.append_block_param(got, PTR);
+    let prop = prop_ref_l(fb, l, v, ic, miss, Some(got));
     let old = fb.load_with(MemKind::I64, prop, l.prop_packed, super::mem::val());
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, old, 48);
     let empty = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_EMPTY);
@@ -1415,7 +1443,11 @@ pub(crate) fn prop_plain_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, 
     let bad = fb.binary(BinaryOp::Bor, bad, obj);
     let droppable = cmp_imm(fb, IntCC::Eq, Type::I32, bad, 0);
     guard(fb, droppable, miss);
-    prop
+    let word = bin_imm(fb, BinaryOp::Iadd, PTR, prop, l.prop_packed as i64);
+    fb.jump(got, &[word]);
+    fb.seal_block(got);
+    fb.switch_to_block(got);
+    addr
 }
 
 /// How a binding's value is read: environment memory, valid once the cache that names the
@@ -1433,7 +1465,8 @@ pub(crate) fn prop_word_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, m
         always_miss(fb, miss);
         return fb.iconst(PTR, 0);
     };
-    let prop = prop_ref_l(fb, l, v, ic, miss);
+    // This store can install a handle, so an inline record must expand first.
+    let prop = prop_ref_l(fb, l, v, ic, miss, None);
     let o = fb.iconst(PTR, l.prop_packed as i64);
     fb.binary(BinaryOp::Iadd, prop, o)
 }
@@ -1444,6 +1477,7 @@ fn prop_ref_l(
     v: IrValue,
     ic: &PropIc,
     miss: Block,
+    record: Option<Block>,
 ) -> IrValue {
     let gc = object(fb, l, v, miss, true);
     exotic_is(fb, l, gc, &[Exotic::None], miss);
@@ -1465,7 +1499,11 @@ fn prop_ref_l(
 
         fb.switch_to_block(hit);
         let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
-        guard(fb, inb, miss);
+        if let Some(got) = record.filter(|_| cfg!(feature = "embed")) {
+            l.record_tail().plain_ref(fb, gc, inb, slot, miss, got);
+        } else {
+            guard(fb, inb, miss);
+        }
         let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
         let sl = fb.iconst(PTR, slot as i64);
         let p = scaled(fb, base, sl, l.prop_size);
@@ -1490,12 +1528,9 @@ fn prop_ref_l(
     prop
 }
 
-/// Store the packed `word` into the `Property` at `prop`; neither it nor the old value needs a
-/// drop.
-pub(crate) fn prop_put_plain(fb: &mut FunctionBuilder, prop: IrValue, word: IrValue) {
-    if let Some(l) = layout() {
-        fb.store_with(MemKind::I64, prop, word, l.prop_packed, super::mem::val());
-    }
+/// Store at the address returned by `prop_plain_ref`. Neither value needs a drop.
+pub(crate) fn prop_put_plain(fb: &mut FunctionBuilder, addr: IrValue, word: IrValue) {
+    fb.store_with(MemKind::I64, addr, word, 0, super::mem::val());
 }
 
 /// The address of data entry `slot` (a `PTR` entry number) of the object at `gc` (a live `Gc`

@@ -124,3 +124,41 @@ fn get(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, _name: *const u8,
 }
 
 pub(super) const SPEC: SlotSpec<PyIc> = SlotSpec { layout: SlotLayout::Value, class: lumen_codegen::ir::AliasClass::HEAP, get: Some(get), set: None };
+
+#[test]
+fn record_training_preserves_a_cached_global_address() {
+    use crate::dict::PyDict;
+    use lumen_vm::table::record::Hints;
+    use std::cell::RefCell;
+
+    let mut table = PyDict::new();
+    let Value::Obj(name) = Value::str("x") else { unreachable!() };
+    table.insert_new(hash_str("x"), Value::Obj(name.clone()), Value::Int(3));
+    table.insert_new(hash_str("y"), Value::str("y"), Value::Float(2.));
+    let g = Object::new(Kind::Dict(RefCell::new(table)));
+    let Kind::Dict(data) = &g.kind else { unreachable!() };
+    let pages = IcPages::<PyIc, IC_WAYS>::new(IC_WAYS);
+    let ic = pages.at(0);
+    assert!(matches!(fill(&g, &g, &name, ic), Some(Value::Int(3))));
+    let hints = Hints::default();
+    {
+        let mut d = data.borrow_mut();
+        let tag = d.version_tag();
+        assert_ne!(tag, 0);
+        let row = d.candidate().unwrap();
+        d.promote(&hints, row);
+        assert!(d.row().is_none());
+        assert_eq!(d.version_tag(), tag);
+        let current = &d.get(0).unwrap().val as *const Value as u64;
+        assert_eq!(way(ic, 3).get().0, current);
+    }
+    assert!(matches!(hit(&g, &g, ic), Some(Value::Int(3))));
+    {
+        let mut d = data.borrow_mut();
+        d.set_val(0, Value::Int(4));
+        let row = d.candidate().unwrap();
+        d.promote(&hints, row);
+        assert!(d.row().is_some());
+    }
+    assert!(hit(&g, &g, ic).is_none());
+}

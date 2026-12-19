@@ -25,6 +25,8 @@ mod class;
 mod convert;
 mod hosted;
 pub mod path;
+mod record;
+pub(crate) use record::Records;
 
 pub use crate::object::{Obj, Value, R};
 pub use crate::pyint::BigInt;

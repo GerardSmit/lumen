@@ -17,6 +17,7 @@ pub mod dense;
 pub mod entry_vec;
 pub mod ordered_map;
 pub mod packed_vec;
+pub mod record;
 pub mod shapes;
 
 pub use dense::{
@@ -26,4 +27,5 @@ pub use dense::{
 pub use entry_vec::EntryVec;
 pub use ordered_map::{Entry, KeyEq, Lookup, OrderedMap, Vacant};
 pub use packed_vec::{DenseSlot, PackedVec};
+pub use record::RecordCache;
 pub use shapes::{Shape, ShapeKeys, ShapeTable, ShapeTableCensus};

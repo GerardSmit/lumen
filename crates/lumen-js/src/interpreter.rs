@@ -2806,7 +2806,9 @@ impl Interp {
                 ent_len += c.entries_len;
                 ent_cap += c.entries_cap;
             }
-            elem_entries += c.entries_len - c.named_len;
+            // A packed record has named slots but no descriptor entries.
+            let properties = c.entries_len.max(c.named_len);
+            elem_entries += properties - c.named_len;
             if c.owned_shape_keys != 0 {
                 owned_shapes += 1;
                 owned_keys += c.owned_shape_keys;
@@ -2814,10 +2816,10 @@ impl Interp {
             if c.has_sidecar {
                 with_sidecar += 1;
             }
-            if c.entries_len == 0 {
+            if properties == 0 {
                 empty_props += 1;
             }
-            hist[c.entries_len.min(8)] += 1;
+            hist[properties.min(8)] += 1;
             match (&b.call, &b.exotic) {
                 (Callable::User(_), _) => funcs += 1,
                 (_, Exotic::Array) => arrays += 1,
@@ -4395,13 +4397,7 @@ impl Interp {
         if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.props.shape() != st.recv_shape {
             return false;
         }
-        match b.props.entry_at_mut(st.slot as usize) {
-            Some(p) if !p.accessor() && p.writable() => {
-                p.set_value(v.clone());
-                true
-            }
-            _ => false,
-        }
+        b.props.write_data_slot(st.slot as usize, v)
     }
 
     /// `o[n]` read for an own dense element of a plain array or object under one borrow, ahead
@@ -4676,7 +4672,7 @@ impl Interp {
             if recv_shape_ok && rb.ic_plain.get() && rb.props.shape() == st.recv_shape {
                 if depth == 0 {
                     if let Some(p) = rb.props.entry_at(st.slot as usize) {
-                        return read(p);
+                        return read(&p);
                     }
                 } else if let Some(pr) = rb.proto.as_ref() {
                     let mut hp = Gc::as_ptr(pr);
@@ -4705,7 +4701,7 @@ impl Interp {
                     if holder_exotic_ok && hb.ic_plain.get() && hb.props.shape() == st.holder_shape
                     {
                         if let Some(p) = hb.props.entry_at(st.slot as usize) {
-                            return read(p);
+                            return read(&p);
                         }
                     }
                 }
@@ -5035,14 +5031,8 @@ impl Interp {
                 continue;
             }
             if st.depth == 0 {
-                if let Some(p) = b.props.entry_at(st.slot as usize) {
-                    if !p.accessor() && p.writable() {
-                        b.props
-                            .entry_at_mut(st.slot as usize)
-                            .unwrap()
-                            .set_value(v.clone());
-                        return true;
-                    }
+                if b.props.write_data_slot(st.slot as usize, v) {
+                    return true;
                 }
             } else if st.depth == crate::bytecode::IC_CREATE {
                 creation = true;
@@ -5084,26 +5074,18 @@ impl Interp {
         {
             let e = self.stub_entry(shape, name);
             if e.name == name.as_ptr() as usize && e.st.recv_shape == shape && e.st.depth == 0 {
-                if let Some(p) = b.props.entry_at(e.st.slot as usize) {
-                    if !p.accessor() && p.writable() {
-                        b.props
-                            .entry_at_mut(e.st.slot as usize)
-                            .unwrap()
-                            .set_value(v.clone());
-                        self.ic_insert(cache, e.st);
-                        return true;
-                    }
+                if b.props.write_data_slot(e.st.slot as usize, v) {
+                    self.ic_insert(cache, e.st);
+                    return true;
                 }
             }
         }
         match b.props.slot_of(name) {
             Some(slot) => {
-                let p = b.props.entry_at(slot).unwrap();
-                if p.accessor() || !p.writable() {
+                if !b.props.write_data_slot(slot, v) {
                     return false; // setter, or non-writable (strict-throw) — slow path
                 }
                 let shape = b.props.shape();
-                b.props.entry_at_mut(slot).unwrap().set_value(v.clone());
                 let st = crate::bytecode::IcState {
                     depth: 0,
                     slot: slot as u32,

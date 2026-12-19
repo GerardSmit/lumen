@@ -133,7 +133,8 @@ impl Lang for Interp {
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
     const JIT_FRAME_VISIBLE: bool = true;
     const JIT_FAST_HOOKS: bool = true;
-    const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::jit_field::SPEC);
+    const JIT_RECORD_FIELD: Option<lumen_vm::bytecode::jit::record::Field<PyIc>> = Some(super::jit_field::entry);
+    const JIT_RECORD_INDEX: Option<lumen_vm::bytecode::jit::record::Index> = Some(super::jit_field::index);
     const JIT_SLOT_GLOBAL: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::global_ic::SPEC);
 
     /// Frame introspection reads the locals and cells (`shared_snapshot`), not the operand stack.
@@ -459,7 +460,10 @@ impl Lang for Interp {
 
     #[inline(always)]
     fn get_index_fast(&mut self, obj: &Value, key: &Value) -> Option<Value> {
-        let Value::Int(i) = key else { return None };
+        let Value::Int(i) = key else {
+            let Kind::Dict(d) = &exact_obj(obj)?.kind else { return None };
+            return d.try_borrow().ok()?.record_get(key);
+        };
         let o = exact_obj(obj)?;
         match &o.kind {
             Kind::List(l) => {
@@ -480,7 +484,11 @@ impl Lang for Interp {
 
     #[inline(always)]
     fn set_index_fast(&mut self, obj: &Value, key: &Value, val: &Value) -> bool {
-        let (Value::Int(i), Some(o)) = (key, exact_obj(obj)) else { return false };
+        let Some(o) = exact_obj(obj) else { return false };
+        let Value::Int(i) = key else {
+            let Kind::Dict(d) = &o.kind else { return false };
+            return d.try_borrow_mut().is_ok_and(|mut d| d.record_set(key, val));
+        };
         if let Kind::List(l) = &o.kind {
             if let Ok(mut l) = l.try_borrow_mut() {
                 if let Some(j) = index_in(*i, l.len()) {
@@ -514,7 +522,7 @@ impl Lang for Interp {
         let Kind::Dict(dd) = &d.as_ref()?.kind else { return None };
         let dd = dd.try_borrow().ok()?;
         let i = attr_ic::dict_pos(&dd, n, ic)?;
-        dd.get(i).map(|e| e.val.clone())
+        dd.value(i)
     }
 
     fn get_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, ic: &Cell<PyIc>) -> Result<Value, Value> {
@@ -567,7 +575,7 @@ impl Lang for Interp {
         let Ok(mut dd) = dd.try_borrow_mut() else { return false };
         match attr_ic::dict_pos(&dd, n, ic) {
             Some(i) => {
-                let old = dd.get(i).map(|e| e.val.clone());
+                let old = dd.value(i);
                 dd.set_val(i, val.clone());
                 drop(dd);
                 drop(old);

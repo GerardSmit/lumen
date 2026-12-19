@@ -37,7 +37,7 @@ impl Props {
                 return None;
             }
         }
-        self.find(key).map(|i| PropRef::of(&self.entries[i]))
+        self.entry_at(self.find(key)?)
     }
 
     /// The memoized own `prototype` slot, for guarded constructor fast paths.
@@ -60,16 +60,18 @@ impl Props {
         if key.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
             self.mirror_invalidate(); // could be an element (see `mirror`)
         }
-        match self.slot_of(key) {
-            Some(i) => Some(&mut self.entries[i]),
-            None => None,
-        }
+        let i = self.slot_of(key)?;
+        self.expand_record();
+        Some(&mut self.entries[i])
     }
 
     /// Overwrite the value of own data property `key`, keeping its attributes (a packed
     /// element stays packed, where [`get_mut`](Props::get_mut) would unpack). `false` when
     /// there is no such property.
     pub(crate) fn set_existing_value(&mut self, key: &str, v: crate::value::Value) -> bool {
+        if self.packed_record() {
+            return self.find(key).is_some_and(|i| self.write_data_slot(i, &v));
+        }
         if let Some(n) = canonical_index(key) {
             if let Some(w) = self
                 .elems
@@ -126,13 +128,17 @@ impl Props {
     /// The property at `slot`, or `None` if out of range. A cached slot is only trusted after
     /// the shape matched — the named prefix of `entries` is pinned by the shape.
     #[inline]
-    pub(crate) fn entry_at(&self, slot: usize) -> Option<&Property> {
-        self.entries.get(slot)
+    pub(crate) fn entry_at(&self, slot: usize) -> Option<PropRef<'_>> {
+        if let Some(p) = self.entries.get(slot) {
+            return Some(PropRef::of(p));
+        }
+        self.record_slots().get(slot).map(PropRef::elem)
     }
 
     /// Mutable [`entry_at`], for the property write inline cache.
     #[inline]
     pub(crate) fn entry_at_mut(&mut self, slot: usize) -> Option<&mut Property> {
+        self.expand_record();
         // A mirror lives in the sidecar: without one there is nothing to invalidate, and the
         // key check (a walk of a shared shape's chain) is skipped for every plain object.
         if self.elems.is_present()
@@ -218,20 +224,20 @@ impl Props {
 
     /// Every keyed entry — named keys in slot order, then element-region entries ascending.
     /// Packed elements have no entries and are not visited (see [`keys`] / [`values`]).
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (Rc<str>, &Property)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Rc<str>, PropRef<'_>)> {
         self.shape_keys()
             .iter()
             .cloned()
-            .zip(self.entries.iter())
+            .zip(self.all_entries())
             .chain(
                 self.element_region()
-                    .map(|(n, slot)| (index_key(n), &self.entries[slot])),
+                    .map(|(n, slot)| (index_key(n), PropRef::of(&self.entries[slot]))),
             )
     }
 
     /// Named (shape-keyed) entries only, in slot order, borrowing the keys.
-    pub(crate) fn iter_named(&self) -> impl Iterator<Item = (&Rc<str>, &Property)> {
-        self.shape_keys().iter().zip(self.entries.iter())
+    pub(crate) fn iter_named(&self) -> impl Iterator<Item = (&Rc<str>, PropRef<'_>)> {
+        self.shape_keys().iter().zip(self.all_entries())
     }
 
     /// Every live property value, including keyless packed elements (for GC tracing).
@@ -242,7 +248,7 @@ impl Props {
             .flat_map(|p| p.iter())
             .filter(|p| !p.is_hole())
             .map(PropRef::elem)
-            .chain(self.entries.iter().map(PropRef::of))
+            .chain(self.all_entries())
     }
 
     pub(crate) fn highest_nonconfig_index_from(&self, from: usize) -> Option<usize> {
@@ -267,9 +273,9 @@ impl Props {
         self.elems
             .packed_ref()
             .is_none_or(|p| p.iter().all(PackedValue::is_hole))
-            && self.entries[named..].iter().all(valid)
+            && self.entries.iter().skip(named).all(valid)
             && self
                 .iter_named()
-                .all(|(k, p)| crate::interpreter::Interp::is_private_key(k) || valid(p))
+                .all(|(k, p)| crate::interpreter::Interp::is_private_key(k) || valid(&p))
     }
 }

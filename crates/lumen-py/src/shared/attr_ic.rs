@@ -94,7 +94,11 @@ pub fn key_is(k: &Value, n: &Obj) -> bool {
 #[inline(always)]
 pub fn dict_pos(d: &crate::dict::PyDict, n: &Obj, ic: &Cell<PyIc>) -> Option<usize> {
     let h = hint(ic);
-    if d.get(h).is_some_and(|e| key_is(&e.key, n)) {
+    if let Some(row) = d.row() {
+        if row.key(h).is_some_and(|k| Obj::ptr_eq(k, n) || k.as_str_kind() == n.as_str_kind()) {
+            return Some(h);
+        }
+    } else if d.get(h).is_some_and(|e| key_is(&e.key, n)) {
         return Some(h);
     }
     let Kind::Str(s) = &n.kind else { return None };

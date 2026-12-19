@@ -146,7 +146,7 @@ impl Props {
             }
         }
         for (k, p) in self.iter() {
-            f(Err(k), p);
+            f(Err(k), &p);
         }
     }
 }

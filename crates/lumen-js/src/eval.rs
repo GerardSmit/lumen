@@ -3121,6 +3121,12 @@ impl Interp {
                 }
             }
         }
+        #[cfg(feature = "embed")]
+        if lumen_vm::table::record::inline_width(own)
+            && self.record_fields.hints.prefers_inline(obj.borrow().props.shape())
+        {
+            obj.borrow_mut().props.pack_numbers();
+        }
         Ok(Value::Obj(obj))
     }
 
@@ -5901,19 +5907,44 @@ impl Interp {
         I: IntoIterator<Item = Value>,
         I::IntoIter: ExactSizeIterator,
     {
-        let map = tmpl.get_or_init(|| {
+        let map = Self::plain_template(tmpl, keys);
+        let values = values.into_iter();
+        #[cfg(feature = "embed")]
+        if self.record_fields.hints.prefers_inline(map.shape()) && map.float_template(values.len()) {
+            return self.make_record_literal(map, values);
+        }
+        Value::Obj(crate::value::Object::new_from_template(
+            Some(self.object_proto.clone()),
+            map,
+            values,
+        ))
+    }
+
+    pub(crate) fn plain_template<'a>(
+        tmpl: &'a std::cell::OnceCell<crate::value::Props>,
+        keys: &[std::rc::Rc<str>],
+    ) -> &'a crate::value::Props {
+        tmpl.get_or_init(|| {
             let mut p = crate::value::Props::new();
             for k in keys {
                 p.insert(k.clone(), crate::value::Property::plain(Value::Undefined));
             }
             p
-        });
-        let obj = crate::value::Object::new_from_template(
-            Some(self.object_proto.clone()),
-            map,
-            values.into_iter(),
-        );
-        Value::Obj(obj)
+        })
+    }
+
+    #[cfg(feature = "embed")]
+    fn make_record_literal(
+        &self,
+        map: &crate::value::Props,
+        values: impl ExactSizeIterator<Item = Value>,
+    ) -> Value {
+        let proto = self.object_proto.clone();
+        let pack = |v: &Value| if let Value::Num(x) = v { Some(*x) } else { None };
+        Value::Obj(match lumen_vm::table::record::literal(values, pack, Value::Num) {
+            Ok(numbers) => crate::value::Object::new_float_record(proto, map, numbers),
+            Err(fields) => crate::value::Object::new_from_template(Some(proto), map, fields),
+        })
     }
 
     #[inline(never)]

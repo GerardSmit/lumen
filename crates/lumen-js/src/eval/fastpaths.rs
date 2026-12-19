@@ -40,7 +40,7 @@ impl Default for SlotCache {
 impl SlotCache {
     /// The own property `key` (a named, non-index key) of `props`, or `None` when absent.
     #[inline]
-    pub(crate) fn get<'a>(&self, props: &'a Props, key: &str) -> Option<&'a Property> {
+    pub(crate) fn get<'a>(&self, props: &'a Props, key: &str) -> Option<crate::value::PropRef<'a>> {
         let sh = props.shape();
         if self.shape.get() == sh {
             let s = self.slot.get();
@@ -72,7 +72,7 @@ impl SlotCache {
 
 /// Whether `p` is a data property holding exactly the object at address `expected`.
 #[inline]
-fn holds(p: Option<&Property>, expected: usize) -> bool {
+fn holds(p: Option<crate::value::PropRef<'_>>, expected: usize) -> bool {
     match p {
         Some(p) if !p.accessor() => {
             matches!(p.value(), Value::Obj(f) if Gc::as_ptr(&f) as usize == expected)

@@ -733,6 +733,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(Op::GetIndex) if self.get_index_elem_inlines(insn) => self.get_index_elem(pc, insn),
             Some(Op::GetField) if self.get_field_inlines(insn) => self.get_field_inline(pc, insn),
             Some(Op::GetField) if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn),
+            _ if self.record_inlines(pc, insn) => self.record_access(pc, insn),
             Some(Op::GetField) if self.slot_field_inlines(insn) => self.slot_field_get(pc, insn),
             _ => self.generic(pc, insn),
         };

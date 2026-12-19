@@ -14,7 +14,10 @@
 //! inside that object. Only object construction installs it, and nothing may move it out of a
 //! live object (it is replaced by assignment, which drops the old one in place). Growing past the
 //! inline slots moves the entries to an ordinary heap buffer. A JIT only needs `cap != 0`
-//! ("owned, writable in place"), which inline mode satisfies.
+//! ("owned, writable in place"), which inline mode satisfies. The reserved zero-capacity
+//! inline form holds a small numeric record in place of entries. Its entry length and
+//! capacity are both zero, so ordinary entry loads and appends must miss their bounds guard.
+//! The owning table supplies the shape and expands the record before mutating entries.
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -36,6 +39,10 @@ pub struct EntryVec<T> {
 
 /// `cap` bit marking inline storage (see the module docs); the low bits are the slot count.
 pub const INLINE_FLAG: u32 = 1 << 31;
+/// Width of a small record in the inline tail, in value words.
+pub const RECORD_SLOTS: usize = 4;
+/// Reference-free packed slots for an inline record. Only the shape's prefix is visible.
+pub type InlineRecord = [u64; RECORD_SLOTS];
 /// Largest distance from an inline `EntryVec` to its storage: both live in one heap box.
 const INLINE_REACH: usize = 256;
 
@@ -115,11 +122,60 @@ impl<T> EntryVec<T> {
         len: usize,
         cap: usize,
     ) -> Self {
+        assert!(cap != 0 && cap < INLINE_FLAG as usize && len <= cap);
         EntryVec {
             ptr: NonNull::new_unchecked(buf),
             len: len as u32,
             cap: cap as u32 | INLINE_FLAG,
         }
+    }
+
+    /// Store a record in the object's trailing space. It owns no `T` entries. Cloning the
+    /// ordinary entry slice therefore copies no fields: the host must clone the words.
+    ///
+    /// # Safety
+    /// As for [`Self::inline_raw`], but `buf` must hold an aligned [`InlineRecord`] and
+    /// also satisfy the alignment of `T`. It must be in the box that will contain the vector.
+    #[inline]
+    pub unsafe fn inline_record(buf: *mut T, values: InlineRecord) -> Self {
+        buf.cast::<InlineRecord>().write(values);
+        Self { ptr: NonNull::new_unchecked(buf), len: 0, cap: INLINE_FLAG }
+    }
+
+    /// Replace the entries in an existing inline tail, without moving the owner or
+    /// changing the size of its box. Leaves other storage and short tails untouched.
+    pub fn pack_inline(&mut self, values: InlineRecord) -> bool {
+        if !self.is_inline()
+            || align_of::<T>() < align_of::<InlineRecord>()
+            || self.cap_slots().saturating_mul(size_of::<T>()) < size_of::<InlineRecord>()
+        {
+            return false;
+        }
+        self.check_inline_home();
+        self.clear();
+        // SAFETY: this is the original tail, large enough and aligned, without live entries.
+        unsafe { self.ptr.as_ptr().cast::<InlineRecord>().write(values) };
+        self.cap = INLINE_FLAG;
+        true
+    }
+
+    /// True for [`Self::inline_record`] or a successful [`Self::pack_inline`].
+    /// A zero-slot inline vector is otherwise invalid.
+    #[inline]
+    pub fn is_packed_record(&self) -> bool {
+        self.cap == INLINE_FLAG
+    }
+
+    #[inline]
+    pub fn record_words(&self) -> Option<&InlineRecord> {
+        // SAFETY: both paths that install the marker initialize the entire record.
+        self.is_packed_record().then(|| unsafe { &*self.ptr.as_ptr().cast() })
+    }
+
+    #[inline]
+    pub fn record_words_mut(&mut self) -> Option<&mut InlineRecord> {
+        // SAFETY: as for record_words, with exclusive access to the owning table.
+        self.is_packed_record().then(|| unsafe { &mut *self.ptr.as_ptr().cast() })
     }
 
     /// Move an owned buffer of at most `n` entries (or nothing at all) into `buf`, making it this
@@ -129,9 +185,10 @@ impl<T> EntryVec<T> {
     /// `buf` must be the inline area of the heap box that contains `self`, valid for `n`
     /// properties for as long as that box's object lives.
     pub unsafe fn move_to_inline(&mut self, buf: *mut T, n: usize) {
-        if self.is_shared() || self.is_inline() || self.len as usize > n {
+        if n == 0 || self.is_shared() || self.is_inline() || self.len as usize > n {
             return;
         }
+        assert!(n < INLINE_FLAG as usize);
         let len = self.len as usize;
         if self.cap != 0 {
             std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), buf, len);
@@ -224,7 +281,8 @@ impl<T> EntryVec<T> {
     fn grow_to(&mut self, cap: usize) {
         debug_assert!(!self.is_shared());
         debug_assert!(cap >= self.len as usize);
-        let cap_u32: u32 = cap.try_into().expect("entry vector exceeds u32 capacity");
+        assert!(cap < INLINE_FLAG as usize, "entry vector exceeds slot count");
+        let cap_u32 = cap as u32;
         let _mem = lumen_common::memcat::enter_if_generic(lumen_common::memcat::CategoryTag::PROPS);
         let new_layout = Self::owned_layout(cap);
         if self.is_inline() {
@@ -588,6 +646,31 @@ mod tests {
         let expected = if cfg!(target_pointer_width = "64") { 16 } else { 12 };
         assert_eq!(std::mem::size_of::<EntryVec<Item>>(), expected);
         assert_eq!(std::mem::size_of::<EntryVec<u64>>(), expected);
+    }
+
+    #[test]
+    fn inline_words_are_not_entries() {
+        #[repr(C)]
+        struct Object {
+            entries: EntryVec<u64>,
+            tail: InlineRecord,
+        }
+        let mut obj = Box::new(Object { entries: EntryVec::new(), tail: [0; RECORD_SLOTS] });
+        assert!(!obj.entries.pack_inline([1, 2, 3, 0]));
+        // SAFETY: the aligned tail lives in the same fixed box until the vector drops.
+        obj.entries = unsafe { EntryVec::inline_raw(obj.tail.as_mut_ptr(), 3, RECORD_SLOTS) };
+        assert!(obj.entries.pack_inline([1, 2, 3, 0]));
+        assert!(obj.entries.is_packed_record());
+        assert!(obj.entries.is_inline_storage());
+        assert!(obj.entries.is_empty());
+        assert_eq!(obj.entries.capacity(), 0);
+        assert_eq!(obj.entries.record_words(), Some(&[1, 2, 3, 0]));
+        obj.entries.record_words_mut().unwrap()[2] = 4;
+        assert_eq!(obj.entries.record_words().unwrap()[2], 4);
+        assert!(!obj.entries.clone().is_packed_record());
+        obj.entries.push(5);
+        assert!(obj.entries.record_words().is_none());
+        assert_eq!(&*obj.entries, &[5]);
     }
 
     #[test]

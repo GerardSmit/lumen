@@ -632,15 +632,26 @@ pub struct RangeData {
     pub step: i64,
 }
 
+/// The native subscript guard reads the one-byte discriminant before
+/// accessing the dictionary payload.
+pub(crate) const STR_KIND: u8 = 1;
+pub(crate) const DICT_KIND: u8 = 7;
+
+// A repr(u8) payload variant has the layout of its C tag/payload pair.
+#[repr(C)]
+struct StrVariant(u8, PyStr);
+pub(crate) const STR_CORE: usize = std::mem::offset_of!(StrVariant, 1) + std::mem::offset_of!(PyStr, s);
+
+#[repr(u8)]
 pub enum Kind {
     Instance,
-    Str(PyStr),
+    Str(PyStr) = STR_KIND,
     Int(BigInt),
     Float(f64),
     Complex(f64, f64),
     Tuple(Vec<Value>),
     List(RefCell<Vec<Value>>),
-    Dict(RefCell<PyDict>),
+    Dict(RefCell<PyDict>) = DICT_KIND,
     Set(RefCell<PyDict>),
     FrozenSet(RefCell<PyDict>),
     Bytes(Vec<u8>),

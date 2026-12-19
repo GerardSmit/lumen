@@ -47,6 +47,7 @@ mod analyze;
 mod helpers;
 mod hint;
 mod layout;
+pub mod record;
 mod trace;
 mod translate;
 

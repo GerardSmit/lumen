@@ -48,6 +48,7 @@ use lumen_bind::{
 };
 use lumen_common::buffer::{ByteStore, Snapshot, StoreSlot};
 use lumen_common::native::{Data, NativeError};
+use lumen_vm::table::{entry_vec::RECORD_SLOTS, record};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -1960,19 +1961,119 @@ impl RecordHost for JsHost {
             Value::Str(_) => Kind::Str,
             Value::Sym(_) => Kind::Other,
             Value::Obj(o) => {
-                if o.borrow().exotic.is_array() {
+                let b = o.borrow();
+                let i = cx.interp();
+                let p = Gc::as_ptr(o) as usize;
+                if b.exotic.is_array() {
                     Kind::List
-                } else if v.is_callable() {
+                } else if b.call.is_fn() {
                     Kind::Other
-                } else if cx.interp().ta_info_cached(Gc::as_ptr(o) as usize).is_some()
-                    || matches!(resolve_view(cx.interp(), v), Ok(_) | Err(ViewErr::Detached))
+                } else if i.ta_info_cached(p).is_some()
+                    || i.data_views.contains_key(&p)
+                    || i.array_buffers.contains_key(&p)
+                    || b.props.contains("\u{0}ab_max_byte_length")
                 {
+                    // Detached and out-of-bounds views are still byte arguments.
+                    // Resolve the backing store and validate the range in to_bytes.
                     Kind::Bytes
                 } else {
                     Kind::Record
                 }
             }
         }
+    }
+
+    #[inline]
+    fn try_read_floats<const N: usize>(
+        cx: &ArgCx<'_>,
+        v: &Value,
+        names: &'static [Field],
+        defaults: Option<[f64; N]>,
+    ) -> Option<[f64; N]> {
+        let Value::Obj(o) = v else { return None };
+        let b = o.try_borrow().ok()?;
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
+            return None;
+        }
+        let props = &b.props;
+        let len = props.field_count();
+        if defaults.is_none() && len < N {
+            return None;
+        }
+        let cache = &cx.interp().record_fields;
+        let result = cache.records.gather(
+            record::Source {
+                shape: Some(props.shape()),
+                len,
+                packed: props.packed_record(),
+            },
+            names,
+            |name| props.slot_of(name.camel).filter(|&s| s < len),
+            |slot| props.float_at(slot),
+            |missing| {
+                let values = defaults?;
+                // Only the absence of an own named slot is cached. An inherited
+                // value, including a getter added after training, must run via [[Get]].
+                let proto = match &b.proto {
+                    None => None,
+                    Some(p) if Gc::ptr_eq(p, &cx.interp().object_proto) => {
+                        let obj = p.try_borrow().ok()?;
+                        if obj.proto.is_some() || !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::None) {
+                            return None;
+                        }
+                        Some(obj)
+                    }
+                    _ => return None,
+                };
+                for (i, field) in names.iter().enumerate() {
+                    if missing & (1 << i) != 0 && (crate::value::canonical_index(field.camel).is_some()
+                        || field.camel.starts_with('\0')
+                        || proto.as_ref().is_some_and(|p| p.props.contains(field.camel))) {
+                        return None;
+                    }
+                }
+                Some(values)
+            },
+        )?;
+        if result.specialize {
+            props.train_record(&cache.hints);
+            drop(b);
+            if let Ok(mut b) = o.try_borrow_mut() {
+                b.props.pack_numbers();
+            }
+        }
+        Some(result.values)
+    }
+
+    fn try_write_floats<const N: usize>(
+        ctx: &mut Interp,
+        names: &'static [Field],
+        values: [f64; N],
+    ) -> Option<Value> {
+        if names.len() != N {
+            return None;
+        }
+        if record::inline_width(N) {
+            let cache = &mut ctx.record_fields;
+            let template = cache.outputs.get_or_prepare(names, || {
+                let template = record_template(&mut ctx.host_state, names)?;
+                let map = Interp::plain_template(&template.props, &template.keys);
+                if !map.float_template(N) {
+                    return None;
+                }
+                map.train_record(&cache.hints);
+                Some(template)
+            })?;
+            let map = template.props.get()?;
+            let mut numbers = [0.; RECORD_SLOTS];
+            numbers[..N].copy_from_slice(&values);
+            return Some(Value::Obj(Object::new_float_record(ctx.object_proto.clone(), map, numbers)));
+        }
+        let t = record_template(&mut ctx.host_state, names)?;
+        let map = Interp::plain_template(&t.props, &t.keys);
+        Some(Value::Obj(Object::new_from_template(
+            Some(ctx.object_proto.clone()), map, values.into_iter().map(Value::Num),
+        )))
     }
 
     /// `v[name.camel]` through `[[Get]]` (getters and proxies run); `undefined` is absent.
@@ -1989,7 +2090,7 @@ impl RecordHost for JsHost {
 
     fn record(ctx: &mut Interp, names: &[Field], values: &[Value]) -> Result<Value, Value> {
         if names.len() == values.len() {
-            if let Some(t) = record_template(ctx, names) {
+            if let Some(t) = record_template(&mut ctx.host_state, names) {
                 return Ok(ctx.make_plain_object_templated(&t.props, &t.keys, values.iter().cloned()));
             }
         }
@@ -2022,13 +2123,23 @@ fn field_slow(cx: &ArgCx<'_>, v: &Value, name: &'static str) -> Result<Value, Va
 /// a plain object holding it as an own data property and its slot. A shape fixes the keys at
 /// each slot, so a matching shape proves the slot still holds that name (the value and the
 /// data/accessor kind are read live), exactly like the bytecode property caches.
-pub(crate) struct FieldCache([Cell<(usize, usize, u32, u32)>; FIELD_CACHE_WAYS]);
+pub(crate) struct FieldCache {
+    fields: [Cell<(usize, usize, u32, u32)>; FIELD_CACHE_WAYS],
+    records: lumen_vm::table::RecordCache,
+    pub(crate) hints: record::Hints,
+    outputs: record::Templates<Field, Rc<RecordTemplate>>,
+}
 
 const FIELD_CACHE_WAYS: usize = 64;
 
 impl Default for FieldCache {
     fn default() -> Self {
-        FieldCache(std::array::from_fn(|_| Cell::new((0, 0, 0, 0))))
+        FieldCache {
+            fields: std::array::from_fn(|_| Cell::new((0, 0, 0, 0))),
+            records: Default::default(),
+            hints: Default::default(),
+            outputs: Default::default(),
+        }
     }
 }
 
@@ -2036,7 +2147,7 @@ impl FieldCache {
     #[inline]
     fn way(&self, name: &'static str) -> &Cell<(usize, usize, u32, u32)> {
         let p = name.as_ptr() as usize;
-        &self.0[(p ^ (p >> 6)) % FIELD_CACHE_WAYS]
+        &self.fields[(p ^ (p >> 6)) % FIELD_CACHE_WAYS]
     }
 
     /// The field's value when the cache proves where it is (`None`: ask `[[Get]]`).
@@ -2086,7 +2197,7 @@ struct RecordTemplates(FastMap<(usize, usize), Rc<RecordTemplate>>);
 
 /// The template for `names`; `None` for an empty list or one with a repeated name (those take
 /// the insertion path, which has the duplicate semantics).
-fn record_template(ctx: &mut Interp, names: &[Field]) -> Option<Rc<RecordTemplate>> {
+fn record_template(state: &mut crate::host::OpState, names: &[Field]) -> Option<Rc<RecordTemplate>> {
     if names.is_empty() {
         return None;
     }
@@ -2095,7 +2206,7 @@ fn record_template(ctx: &mut Interp, names: &[Field]) -> Option<Rc<RecordTemplat
         t.names.iter().zip(names).all(|(&a, f)| a == f.camel.as_ptr() as usize)
             && t.keys.iter().zip(names).all(|(k, f)| k.len() == f.camel.len())
     };
-    if let Some(t) = ctx.host_state.get::<RecordTemplates>().and_then(|m| m.0.get(&key)) {
+    if let Some(t) = state.get::<RecordTemplates>().and_then(|m| m.0.get(&key)) {
         if same(t) {
             return Some(t.clone());
         }
@@ -2110,10 +2221,10 @@ fn record_template(ctx: &mut Interp, names: &[Field]) -> Option<Rc<RecordTemplat
         keys: names.iter().map(|f| Rc::from(f.camel)).collect(),
         props: std::cell::OnceCell::new(),
     });
-    if ctx.host_state.get::<RecordTemplates>().is_none() {
-        ctx.host_state.put(RecordTemplates::default());
+    if state.get::<RecordTemplates>().is_none() {
+        state.put(RecordTemplates::default());
     }
-    ctx.host_state.get_mut::<RecordTemplates>()?.0.insert(key, t.clone());
+    state.get_mut::<RecordTemplates>()?.0.insert(key, t.clone());
     Some(t)
 }
 

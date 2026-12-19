@@ -703,7 +703,7 @@ impl Inspector<'_> {
                     return Err(Bail);
                 }
                 if p.enumerable() {
-                    extras.push((k.to_string(), Self::slot_of(p)));
+                    extras.push((k.to_string(), Self::slot_of(&p)));
                 }
             }
         }

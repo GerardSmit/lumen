@@ -298,12 +298,20 @@ impl Interp {
                 set!(a, v);
             }
             BUILD_MAP => {
-                let items: Vec<Value> = th.slots_mut(base + a, 2 * b).iter_mut().map(std::mem::take).collect();
-                let d = Object::new(Kind::Dict(RefCell::new(PyDict::new())));
-                let mut it = items.into_iter();
-                while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                    t!(self.dict_set(&d, k, v));
-                }
+                let items = th.slots_mut(base + a, 2 * b);
+                let packed = self.sh.records.as_ref().and_then(|r| PyDict::literal(&r.hints, items));
+                let d = if let Some(dict) = packed {
+                    items.fill(Value::Unbound);
+                    Object::new(Kind::Dict(RefCell::new(dict)))
+                } else {
+                    let items: Vec<Value> = items.iter_mut().map(std::mem::take).collect();
+                    let d = Object::new(Kind::Dict(RefCell::new(PyDict::new())));
+                    let mut it = items.into_iter();
+                    while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                        t!(self.dict_set(&d, k, v));
+                    }
+                    d
+                };
                 set!(a, Value::Obj(d));
             }
             LIST_APPEND => {

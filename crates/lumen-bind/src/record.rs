@@ -6,11 +6,8 @@
 //! record; [`View`] / [`ViewMut`] borrow a byte buffer as `&[T]` / `&mut [T]` of a [`Pod`] type
 //! (a `Float32Array` as `&[f32]`, an `ArrayBuffer` as `&[MyStruct]`) without copying.
 //!
-//! Host implementations: JS in `lumen` (`JsHost`: objects with camelCase keys, plain objects as
-//! results). Python (`lumen-py`) is not implemented yet; it would read `dict` items (or
-//! attributes) under the snake_case name, classify by type (`bytes`/`bytearray`/`memoryview` as
-//! [`Kind::Bytes`], `list`/`tuple` as [`Kind::List`], `dict` as [`Kind::Record`]) and build a
-//! `dict` (or a `types.SimpleNamespace`) for results.
+//! JS reads camelCase properties and returns ordinary objects. Python reads
+//! snake_case dict items or attributes and returns ordinary dictionaries.
 
 use std::borrow::Cow;
 
@@ -62,6 +59,33 @@ pub trait RecordHost: Host {
     fn field(cx: &Self::Cx<'_>, v: &Self::Value, name: Field, at: Slot) -> Result<Option<Self::Value>, Self::Error>;
     /// A new record with `names[i]` = `values[i]`.
     fn record(ctx: &mut Self::Ctx, names: &[Field], values: &[Self::Value]) -> Result<Self::Value, Self::Error>;
+    /// Try a floating-point record in declaration order. Only succeed when each field
+    /// is equivalent to an ordinary field read followed by `Host::to_f64`, or a proven
+    /// absent field has a caller-supplied default. Without defaults require every field.
+    /// Never run user code or retain a borrow. On a miss the caller restarts field-by-field, including
+    /// any defaults, getters and conversions. The static field list identifies the layout,
+    /// independently of the function which accepts it or the optional `types` feature.
+    #[inline]
+    fn try_read_floats<const N: usize>(
+        _cx: &Self::Cx<'_>,
+        _v: &Self::Value,
+        _names: &'static [Field],
+        _defaults: Option<[f64; N]>,
+    ) -> Option<[f64; N]> {
+        None
+    }
+
+    /// Build the same record as `record` with `Host::from_f64` fields, when the host can
+    /// do so without boxing them individually. Hosts with nominal record types can decline
+    /// and keep using `record_of`. A miss must have no observable effects.
+    #[inline]
+    fn try_write_floats<const N: usize>(
+        _ctx: &mut Self::Ctx,
+        _names: &'static [Field],
+        _values: [f64; N],
+    ) -> Option<Self::Value> {
+        None
+    }
     /// Field `i` of `desc` (a `#[record]`) of record `v`; the default reads it by name.
     fn field_at(
         cx: &Self::Cx<'_>,

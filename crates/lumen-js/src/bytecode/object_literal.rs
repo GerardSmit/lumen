@@ -81,6 +81,21 @@ mod tests {
     use crate::bytecode::{compile, Op};
 
     #[test]
+    fn property_sites_after_literals_use_permanent_cache_keys() {
+        let stmts = crate::parser::parse_script(
+            "function f() { const v = {x:1, y:2, z:3}; return v.x; }",
+            false,
+        ).unwrap_or_else(|e| panic!("{}", e.message));
+        let Stmt::FuncDecl(f) = &stmts[0] else { panic!("function expected") };
+        let chunk = compile(f).expect("record literal should compile");
+        let i = chunk.jit_ops().iter().find_map(|op| match op {
+            Op::GetPropLocal(_, n, _) | Op::GetProp(n, _) => Some(*n as usize),
+            _ => None,
+        }).expect("property read");
+        assert!(std::rc::Rc::ptr_eq(&chunk.names[i], &super::super::intern_name("x")));
+    }
+
+    #[test]
     fn computed_constant_keys_use_the_object_template_path() {
         let stmts = crate::parser::parse_script(
             "function f(v) { return {['x']:v, [('y')]:v, ['__proto__']:v}; }",

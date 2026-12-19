@@ -552,11 +552,12 @@ impl<P: PackSpec> Packed<P> {
     /// The number held, if any (no handle is touched).
     #[inline(always)]
     pub fn as_num(&self) -> Option<f64> {
-        if P::is_tag(self.tag()) {
-            None
-        } else {
-            Some(f64::from_bits(self.0))
-        }
+        // num_word canonicalizes NaNs. valid_tags requires every immediate
+        // and handle to be above that boundary for either sign. A packed
+        // record can therefore check each coordinate with one comparison.
+        let number = (self.0 >> TAG_SHIFT) & 0x7fff <= CANON_NAN >> TAG_SHIFT;
+        debug_assert_eq!(number, !P::is_tag(self.tag()));
+        number.then(|| f64::from_bits(self.0))
     }
 
     /// The handle held under `tag`, borrowed (no refcount traffic).
@@ -790,6 +791,17 @@ mod tests {
         assert!(Rc::ptr_eq(&h, &o));
         assert!(unsafe { p.handle::<Rc<String>>(T_STR) }.is_none());
         assert_eq!(Rc::strong_count(&o), 2);
+    }
+
+    #[test]
+    fn packed_number_cutoff_covers_both_signs() {
+        for high in 0..=u16::MAX {
+            for low in [0, PAYLOAD_MASK] {
+                let n = f64::from_bits((u64::from(high) << TAG_SHIFT) | low);
+                let word = P::pack(Toy::Num(n));
+                assert_eq!(word.as_num().map(f64::to_bits), Some(num_word(n)));
+            }
+        }
     }
 
     #[test]

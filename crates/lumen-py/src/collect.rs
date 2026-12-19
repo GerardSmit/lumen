@@ -162,7 +162,10 @@ pub fn is_tracked(o: &Obj) -> bool {
         return false;
     }
     match &o.kind {
-        Kind::Dict(d) => d.try_borrow().map(|d| d.iter().any(|e| holds_tracked(&e.key) || holds_tracked(&e.val))).unwrap_or(true),
+        Kind::Dict(d) => d.try_borrow().map(|d| {
+            // Inline records own only exact strings and immediate numbers.
+            d.row().is_none() && d.iter().any(|e| holds_tracked(&e.key) || holds_tracked(&e.val))
+        }).unwrap_or(true),
         _ => true,
     }
 }

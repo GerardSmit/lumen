@@ -24,6 +24,7 @@ mod inline;
 mod math;
 mod memory;
 mod params;
+mod record;
 mod scalar;
 mod splice;
 mod table;
@@ -167,6 +168,9 @@ struct Tr<'a, 'f, L: Lang> {
     loose: Vec<u32>,
     /// The destination of the typed read being lowered (written boxed, then unboxed).
     typed: Option<(usize, Block)>,
+    /// Dynamic record probes are sizeable. When a backedge triggered compilation,
+    /// keep the cold setup and epilogue on the normal subscript helper.
+    record_indices: std::ops::Range<usize>,
     speculate: bool,
     cells: Vec<Box<[super::CallCell<L>; super::CALL_WAYS]>>,
     /// Prototypes run in place of a call: held weakly so the address the code compares stays theirs.
@@ -310,6 +314,7 @@ pub(super) fn build_region<L: Lang>(
         fact_exits: Vec::new(),
         loose: h.loose_pcs.clone(),
         typed: None,
+        record_indices: 0..p.code.len(),
         speculate: h.speculate,
         cells: Vec::new(),
         inlined: Vec::new(),
@@ -355,6 +360,13 @@ pub(super) fn build_region<L: Lang>(
         let entries = tr.entries(&enter);
         (osr, entries)
     };
+    if L::JIT_RECORD_INDEX.is_some() && h.header.is_some() {
+        // Use the span of all loops with native entries. Calls that reach
+        // the entry threshold independently can specialize the whole body.
+        if let Some((lo, hi)) = loops.iter().copied().reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b))) {
+            tr.record_indices = lo as usize..hi as usize + 1;
+        }
+    }
     tr.body(region)?;
     if let Some(e) = tr.failed.take() {
         return Err(e);
@@ -1772,6 +1784,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetField if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn)?,
             Op::SetField if self.set_field_inlines(insn) => self.set_field_inline(pc, insn)?,
             Op::SetField if self.ic_field_set_inlines(insn) => self.ic_field_set(pc, insn)?,
+            Op::GetField | Op::SetField | Op::GetIndex | Op::SetIndex if self.record_inlines(pc, insn) => self.record_access(pc, insn)?,
             Op::GetField if self.slot_field_inlines(insn) => self.slot_field_get(pc, insn)?,
             Op::SetField if self.slot_field_set_inlines(insn) => self.slot_field_set(pc, insn)?,
             Op::GetGlobal if self.slot_global_inlines() => self.slot_global_get(pc, insn)?,

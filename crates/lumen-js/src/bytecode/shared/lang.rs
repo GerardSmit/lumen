@@ -490,13 +490,20 @@ impl Lang for JsLang {
     }
 
     fn call_other(&mut self, th: &mut JsThread, call: NativeCall) -> Result<CallOther, Value> {
-        let callee = th.slot(call.func).clone();
+        let callee = th.slot(call.func);
         let this = th.slot(call.func - 1).clone();
         let site = th.frames().next().and_then(|f| Some((f.proto.data.call_site(f.pc.checked_sub(1)?)?, f.proto.data.chunk)));
         if let Some((jpc, _)) = site {
             self.0.cur_site = crate::interpreter::frames::SITE_PC | jpc as u32;
         }
-        match self.0.call(callee.clone(), this, th.args(&call)) {
+        // Consult the actual callee on each invocation, including at a JIT call site.
+        // The native wrapper knows its argument layouts even for an aliased op.
+        let result = if let Some(f) = self.0.leaf_native(callee) {
+            self.0.call_native_fast(f, this, th.args(&call))
+        } else {
+            self.0.call(callee.clone(), this, th.args(&call))
+        };
+        match result {
             Ok(v) => {
                 th.push(v);
                 Ok(CallOther::Return(1))
@@ -504,7 +511,7 @@ impl Lang for JsLang {
             Err(e) => {
                 let e = match site {
                     // SAFETY: the chunk owns the running prototype.
-                    Some((jpc, chunk)) => crate::bytecode::call_error(&mut self.0, unsafe { &*chunk }, jpc, &callee, e),
+                    Some((jpc, chunk)) => crate::bytecode::call_error(&mut self.0, unsafe { &*chunk }, jpc, callee, e),
                     None => e,
                 };
                 Err(self.abrupt(e))

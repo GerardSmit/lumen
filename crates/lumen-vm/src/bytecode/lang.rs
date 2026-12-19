@@ -875,6 +875,12 @@ pub trait Lang: Sized + 'static {
     const JIT_FAST_HOOKS: bool = false;
     /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
     const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
+    /// Like `JIT_SLOT_FIELD` for a language whose plain field can also be in
+    /// a numeric record. The probe returns both paths after shared guards.
+    const JIT_RECORD_FIELD: Option<super::jit::record::Field<Self::Ic>> = None;
+    /// Optional dynamic key probe into a numeric record. Exact int/float
+    /// loads and stores are emitted by the VM with the host's value tags.
+    const JIT_RECORD_INDEX: Option<super::jit::record::Index> = None;
     /// Field reads and stores over memory the language finds from the site cache (see
     /// [`SlotSpec`]): reads tried after `JIT_TABLE` and `JIT_FIELD`, stores of any value over an
     /// existing field after `JIT_TABLE` and `FieldSet::num`.

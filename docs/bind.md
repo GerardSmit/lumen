@@ -783,10 +783,9 @@ try { paint.successor(2); assert(false); } catch (e) {
 ```
 
 `#[record]` declares a struct with named fields as a record (`#[name("..")]` on a field gives it
-the name both spellings of `Field` use). It converts on the hosts that implement `RecordHost`
-(JS today), field by field through `RecordHost::field_at` and `RecordHost::record_of`; a field
-the script leaves out converts like a missing argument, so an `Option` field is `None`. Field
-types must be owned types.
+the name both spellings of `Field` use). Hosts implement `RecordHost::field_at` and
+`RecordHost::record_of` to read and build records. A field the script leaves out converts
+like a missing argument, so an `Option` field is `None`. Field types must be owned types.
 
 <!-- from: crates/lumen-bind/tests/types.rs -->
 ```rust
@@ -817,6 +816,89 @@ assert(shapes.area({ x: 0, y: 0, w: 3, height: 4 }) === 12);
 const r = shapes.grow({ x: 1, y: 2, w: 3, height: 4, label: "a" }, 1);
 assert(r.x === 1 && r.w === 4 && r.height === 5 && r.label === "a");
 ```
+
+#### Small floating-point records
+
+For records with one to eight fields declared as `f32` or `f64`, the macro also offers
+`RecordHost::try_read_floats` and `try_write_floats` a static field list in declaration
+order. These hooks work with the `types` feature disabled. Their default implementation
+declines the conversion, so hosts can opt in independently. Generated bindings with
+field defaults can supply them on read. A regular `#[record]` requires every field for
+the fast path and keeps the normal missing-argument rules on a miss.
+
+The binding wrapper that actually runs supplies the field list. This works through
+an alias or a dynamic call that changes target. Compiling a call site does not fix
+the argument's layout. A field plan stores the permutation and a missing-field mask.
+The host reads the current values and rechecks any dynamic lookup rules on every use.
+
+**Shared VM support.** [RecordCache::gather](../crates/lumen-vm/src/table/record.rs)
+takes a `Source` with the live width, storage kind and an optional shape ID. With
+a stable shape it caches the plan by shape and declaration. Each set has two
+slots so two layouts used together can share an index without evicting each
+other. Keep one cache per shape domain. Without a shape the VM resolves the
+live keys each time. A successful read covering the whole object can train
+`Hints` for layouts of two to four fields and their prefixes. Unshaped
+hosts can use `fingerprints` for allocation hints only.
+A hash collision must never count as a key match. `Templates` reuses validated
+return layouts inside the owning runtime.
+
+The [VM JIT](../crates/lumen-vm/src/bytecode/jit/record.rs) supports both packed
+tagged words and [separate integer and float tags](../crates/lumen-vm/src/table/record/numeric.rs).
+A host with an inline `EntryVec` uses `Tail` after guarding its shape and descriptors.
+A host using `NumericRecord<K>` can supply `Lang::JIT_RECORD_FIELD` and
+`Lang::JIT_RECORD_INDEX` to locate the storage and prove that direct access is safe.
+The VM emits the slot guards, loads and stores, including tag updates and optional
+version invalidation. An unmatched guard takes the ordinary language path.
+When a loop triggers compilation, the VM limits dynamic subscript probes in
+the outer function to the span of loops with native entries. Setup and return
+code can still access compact data through the usual helper. A hot function
+compiled at entry can use probes throughout its body.
+
+New hosts can implement `RecordHost` first and opt into each optimization separately.
+The [two-host test](../crates/lumen-py/tests/dual_lang.rs) binds one `Extent`
+declaration in both engines. The same Rust function accepts either of these
+calls and returns a fresh object with the corresponding field names.
+
+<!-- from: crates/lumen-py/tests/dual_lang.rs -->
+```js
+demo.stretch({maxX: 3, minX: 1}).maxX === 6
+```
+
+<!-- from: crates/lumen-py/tests/dual_lang.rs -->
+```python
+import demo
+assert demo.stretch({'max_x': 3, 'min_x': 1}) == {'min_x': 1, 'max_x': 6}
+```
+
+**JavaScript.** The shape tracks which keys exist, so `p.z = undefined` and
+`delete p.z` remain distinct. Using a default requires a fresh check for inherited
+properties. Getters, proxies and coercions use ordinary conversion in field order.
+After a successful binding conversion the engine can pack the original object in
+place. Later literals and results can use smaller boxes. This includes constructing
+`{x, y}` and then assigning `p.z = 5`. A native append checks extensibility,
+the prototype and its epoch before publishing the new shape. A reference, a custom
+descriptor or a fifth key restores ordinary property entries on the same object.
+
+**Python.** [PyHost](../crates/lumen-py/src/bind/record.rs) reads snake_case dict
+keys or instance attributes and returns a built-in dict. Small exact dictionaries
+and plain instance dictionaries can store numeric words inline. The ordered keys
+give presence, and a separate mask keeps each integer exact until conversion to
+the binding type. An absent key and a present `None` have different meanings.
+Subscriptions on subclasses, descriptors, hooks and user-defined conversions
+keep their normal behavior. Iteration that needs borrowed entries materializes
+the table with the original keys in insertion order. A table with an assigned
+version tag stays at its current address so cached global lookups remain valid.
+The attribute and subscript JIT guards check live storage, borrows and key
+identities. A distinct string object can still match by normal equality.
+`Interp::set_record_specialization(false)`
+disables new specialization and clears feedback for that interpreter. Existing
+packed objects remain usable.
+
+Custom Python code emitters that use `lumen_py::dict::DICT_LAYOUT` must check
+`kind` before using `entries` or `record`. The old `set` pointer offset has been
+replaced by the storage tag. Use `DictLayout::TABLE` (0), `DictLayout::SET` (1)
+and `DictLayout::RECORD` (2). A record whose entries have been materialized
+keeps its tag with an empty numeric row. Check the slot and key before use.
 
 A host named `"pascal"` (`hosts::Pascal`) is known by name: `rename(pascal = "..")`, `only(pascal)` and
 `skip(pascal)` work like the other hosts' options.
@@ -1829,8 +1911,11 @@ language idiom or a missing mechanism; `guide.rs` exercises them.
   table carrying `kind`, `message`, `code` and `errno`, whose `tostring` is the message.
 - **Async.** Only JS runs `#[op(async)]` off the script thread; Python returns an awaitable and
   Luau a plain result, both computed when the native is called.
-- **Records.** `RecordHost` and `View<T>` (struct and typed-array arguments), class constants,
-  `#[init]` with a JS context and lazy globals are JS only.
+- **Records.** JS and Python can specialize [small floating-point records](#small-floating-point-records).
+  Pascal uses the ordinary `RecordHost` conversion. `View<T>` accepts a byte buffer
+  when the host can expose its bytes.
+- **JS integration.** Class constants, `#[init]` with a JS context and lazy globals
+  are JS only.
 
 ## Testing a declaration
 
