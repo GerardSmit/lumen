@@ -606,6 +606,10 @@ ops! {
         if !(*(*st).lang).set_field_fast(of, &*consts.add(key), v, (*(*st).proto).ic(ic)) {
             return ip;
         }
+        #[cfg(feature = "jit")]
+        if L::JIT_FIELD.is_some() {
+            note(st, to, v);
+        }
         next(to, regs, consts, st)
     }
 

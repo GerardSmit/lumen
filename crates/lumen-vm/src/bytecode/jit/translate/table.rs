@@ -374,7 +374,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let hi = self.fb.binary(BinaryOp::Band, w, npm);
         let pm = self.i64c(lay.payload_mask as i64);
         let pay = self.fb.binary(BinaryOp::Band, w, pm);
-        for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
+        // Of what is no number, most are of the tag whose words are above all others, if there is one.
+        let top = lay.top().map(|(shift, bits)| bits << shift);
+        let mut tags: Vec<(usize, u64)> = lay.by_tag.iter().copied().enumerate().take(64).collect();
+        tags.sort_by_key(|&(_, bw)| Some(bw) != top);
+        for (t, bw) in tags {
             let unique = lay.by_tag.iter().filter(|&&x| x == bw).count() == 1;
             if t as u8 == lay.num_tag || bw == lay.hole || !unique {
                 continue;
@@ -1159,6 +1163,17 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// counted handle, else the encoding's `release`.
     pub(super) fn release_word(&mut self, old: V, words: PackFns, join: Block) {
         let lay = words.layout;
+        let rel = self.fb.create_block();
+        if let Some(held) = self.word_holds_handle(lay, old) {
+            let hd = self.fb.create_block();
+            self.fb.brif(held, hd, &[], join, &[]);
+            self.fb.switch_to_block(hd);
+            let pm = self.i64c(lay.payload_mask as i64);
+            let ptr = self.fb.binary(BinaryOp::Band, old, pm);
+            self.count_down(ptr, rel, join);
+            self.release_last(old, words, rel, join);
+            return;
+        }
         let not_num = self.fb.create_block();
         let isn = self.word_is_num(lay, old);
         self.fb.brif(isn, join, &[], not_num, &[]);
@@ -1166,7 +1181,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let pm = self.i64c(lay.payload_mask as i64);
         let ptr = self.fb.binary(BinaryOp::Band, old, pm);
         let hi = self.fb.binary(BinaryOp::Bxor, old, ptr);
-        let rel = self.fb.create_block();
         let handles = self.inline_handles_of(lay);
         let bt = <L::Value as VmValue>::BOOL_TAG;
         let mut seen: Vec<u64> = Vec::new();
@@ -1206,24 +1220,36 @@ impl<L: Lang> Tr<'_, '_, L> {
         if let Some(hd) = handle_dec {
             // Every counted handle tag shares the decrement.
             self.fb.switch_to_block(hd);
-            let rc = self.spec.rc.expect("rc spec");
-            let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
-            let ptr = self.i64_to_ptr(ptr);
-            let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
-            let one = self.fb.iconst(ty, 1);
-            let mut last = self.fb.icmp(IntCC::Ule, n, one);
-            if rc.sticky {
-                let max = self.fb.iconst(ty, -1);
-                let stuck = self.fb.icmp(IntCC::Eq, n, max);
-                last = self.fb.binary(BinaryOp::Bor, last, stuck);
-            }
-            let dec = self.fb.create_block();
-            self.fb.brif(last, rel, &[], dec, &[]);
-            self.fb.switch_to_block(dec);
-            let n1 = self.fb.binary(BinaryOp::Isub, n, one);
-            self.fb.store_with(mk, ptr, n1, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
-            self.fb.jump(join, &[]);
+            self.count_down(ptr, rel, join);
         }
+        self.release_last(old, words, rel, join);
+    }
+
+    /// Take one owner from the handle `ptr` and go to `join`; to `rel`, nothing done, for the last one.
+    fn count_down(&mut self, ptr: V, rel: Block, join: Block) {
+        let rc = self.spec.rc.expect("rc spec");
+        let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
+        let ptr = self.i64_to_ptr(ptr);
+        let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
+        let one = self.fb.iconst(ty, 1);
+        // Neither one nor, where such a count stays, the greatest there is.
+        let last = if rc.sticky {
+            let up = self.fb.binary(BinaryOp::Iadd, n, one);
+            let two = self.fb.iconst(ty, 2);
+            self.fb.icmp(IntCC::Ule, up, two)
+        } else {
+            self.fb.icmp(IntCC::Ule, n, one)
+        };
+        let dec = self.fb.create_block();
+        self.fb.brif(last, rel, &[], dec, &[]);
+        self.fb.switch_to_block(dec);
+        let n1 = self.fb.binary(BinaryOp::Isub, n, one);
+        self.fb.store_with(mk, ptr, n1, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
+        self.fb.jump(join, &[]);
+    }
+
+    /// The code of `rel`: release the value of the word `old` out of line, then `join`.
+    fn release_last(&mut self, old: V, words: PackFns, rel: Block, join: Block) {
         self.fb.switch_to_block(rel);
         let f = self.helper(words.release as usize, &[Type::I64], None);
         let effects = self.drops();

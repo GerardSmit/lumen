@@ -31,7 +31,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Whether the addition of `x` and `y` that ends before `after` in `q` joins texts, by what is known
     /// of them or by what it gave so far.
     pub(super) fn adds_text(&self, q: &Frozen<L>, after: usize, x: Iv, y: Iv) -> bool {
-        let seen = self.known_text(x) || self.known_text(y) || q.jit.elem_other(after - 1);
+        let seen = self.known_text(x) || self.known_text(y) || q.jit.gave_other(after - 1);
         seen && self.joins().is_some_and(|j| (j.adds)(q.at().cast(), after))
     }
 

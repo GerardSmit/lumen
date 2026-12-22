@@ -34,6 +34,9 @@ unsafe extern "C" fn make<L: Lang>(lang: *mut u8, m: *const Making) -> u64 {
 
 pub(super) use crate::bytecode::jit::ROOM_CLASS;
 
+/// The most references that a stretch takes over on one way.
+const MOST_OWED: usize = 8;
+
 /// The most fields of an object [`make`] makes.
 const MAX_FIELDS: usize = crate::bytecode::jit::MOST_VALUES;
 
@@ -181,6 +184,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// that keeps a value the stretch still names: then it must not be the last one.
     fn replace(&mut self, s: &mut State, (to, class): (V, AliasClass), v: Iv, words: PackFns, borrows: bool, bail: Block) -> Option<()> {
         let old = self.fb.load_with(MemKind::I64, to, 0, MemFlags::new(class));
+        // When a value goes tells nobody anything where that runs no code of the language.
+        let late = self.stretch.on && self.stretch.turning == 0 && self.spec.rc.is_some_and(|rc| rc.quiet);
+        if borrows && late && s.owed.len() < MOST_OWED {
+            let w = self.owned(s, v, words, bail)?;
+            self.fb.store_with(MemKind::I64, to, w, 0, MemFlags::new(class));
+            s.owed.push((old, words));
+            return Some(());
+        }
         let on = self.fb.create_block();
         if matches!(v, Iv::Word(..) | Iv::Reg(_) | Iv::Mem(..)) {
             // The value that is there already moves no counts.
@@ -390,11 +401,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn handle_in(&mut self, words: PackFns, w: V, miss: Block) -> Option<(V, V)> {
         let lay = words.layout;
         let rc = self.spec.rc?.tags;
-        let all = lay.by_tag.iter().enumerate().take(64).filter(|(_, &w)| w != 0).fold(0u64, |m, (t, _)| m | 1 << t);
-        if all & !(self.spec.trivial | self.inline_handles_of(lay)) == 0 {
-            let none = self.word_holds_no_handle(lay, w);
-            let zero = self.i32c(0);
-            let counted = self.fb.icmp(IntCC::Eq, none, zero);
+        if let Some(counted) = self.word_holds_handle(lay, w) {
             let mask = self.i64c(lay.payload_mask as i64);
             return Some((counted, self.fb.binary(BinaryOp::Band, w, mask)));
         }

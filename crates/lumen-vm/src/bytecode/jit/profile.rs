@@ -202,8 +202,8 @@ pub(super) trait Samples {
         self.feedback(last) & (FB_ELEM_VIEW | FB_ELEM_GREW) == FB_ELEM_GREW
     }
 
-    /// Whether the element read ending at `last` gave something else than a number.
-    fn elem_other(&self, last: usize) -> bool {
+    /// Whether the instruction ending at `last` read or stored something else than a number.
+    fn gave_other(&self, last: usize) -> bool {
         self.feedback(last) & FB_OTHER != 0
     }
 

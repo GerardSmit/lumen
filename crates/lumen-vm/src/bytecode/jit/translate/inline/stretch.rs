@@ -143,6 +143,8 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     misses: Rc<Misses>,
     /// `Miss::most` of the stretch evaluated.
     most: u32,
+    /// The loops around the instruction evaluated that the stretch evaluates.
+    pub(super) turning: usize,
 }
 
 /// See [`Stretching::kept`].
@@ -184,6 +186,7 @@ impl Stretching {
             blamed: Vec::new(),
             misses: Rc::default(),
             most: 0,
+            turning: 0,
         }
     }
 
@@ -871,7 +874,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         let one = &edges[0].1;
         let handled = edges[1..].iter().all(|(_, s)| s.handlers == one.handlers && s.popped == one.popped);
         let same = edges[1..].iter().all(|(_, s)| {
-            s.writes.len() == one.writes.len() && s.writes.iter().zip(&one.writes).all(|(x, y)| x.same(*y)) && s.point == one.point
+            s.writes.len() == one.writes.len()
+                && s.writes.iter().zip(&one.writes).all(|(x, y)| x.same(*y))
+                && s.point == one.point
+                && s.owed.iter().map(|o| o.0).eq(one.owed.iter().map(|o| o.0))
         });
         let apart = !same || edges.iter().any(|(_, s)| s.fresh);
         if !handled || (apart && !(self.stretch.on && body.resumes())) {
@@ -1067,9 +1073,19 @@ impl<L: Lang> Tr<'_, '_, L> {
             let depth = self.handlers_after(entered + s.handlers.len() as u32);
             self.fb.store(PTR_MEM, self.th, depth, self.lay.t_hlen);
         }
+        self.pay(s);
         self.an.leader[to] = true;
         self.goto(t);
         Some(())
+    }
+
+    /// Give up the references that the stretch took over on the way of the state `s`.
+    pub(super) fn pay(&mut self, s: &State) {
+        for &(w, words) in &s.owed {
+            let on = self.fb.create_block();
+            self.release_word(w, words, on);
+            self.fb.switch_to_block(on);
+        }
     }
 
     /// Count one more owner of `handle` if `counted`.

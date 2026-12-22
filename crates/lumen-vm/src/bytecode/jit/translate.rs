@@ -1939,6 +1939,45 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.generic_join(pc, insn, join)
     }
 
+    /// Whether word `w` (encoding `lay`) holds a counted handle, when the words of all the tags that do
+    /// tell them and only take a count to copy.
+    fn word_holds_handle(&mut self, lay: crate::value::PackLayoutInfo, w: V) -> Option<V> {
+        let handles = self.inline_handles_of(lay);
+        let all = lay.by_tag.iter().enumerate().take(64).filter(|(_, &w)| w != 0).fold(0u64, |m, (t, _)| m | 1 << t);
+        if handles == 0 || all & !(self.spec.trivial | handles) != 0 {
+            return None;
+        }
+        let step = lay.payload_mask.wrapping_add(1);
+        let mut heads: Vec<u64> = lay.by_tag.iter().enumerate().take(64).filter(|(t, _)| handles >> t & 1 != 0).map(|(_, &w)| w).collect();
+        heads.sort_unstable();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for w in heads {
+            match ranges.last_mut() {
+                Some((_, last)) if last.wrapping_add(step) == w => *last = w,
+                _ => ranges.push((w, w)),
+            }
+        }
+        let mut any = None;
+        for (first, last) in ranges.into_iter().rev() {
+            let is = if first == last {
+                let npm = self.i64c(!lay.payload_mask as i64);
+                let hi = self.fb.binary(BinaryOp::Band, w, npm);
+                let c = self.i64c(first as i64);
+                self.fb.icmp(IntCC::Eq, hi, c)
+            } else {
+                let from = self.i64c(first as i64);
+                let past = self.fb.binary(BinaryOp::Isub, w, from);
+                let len = self.i64c((last - first).wrapping_add(step) as i64);
+                self.fb.icmp(IntCC::Ult, past, len)
+            };
+            any = Some(match any {
+                Some(any) => self.fb.binary(BinaryOp::Bor, any, is),
+                None => is,
+            });
+        }
+        any
+    }
+
     /// Whether word `w` (encoding `lay`) is a number or a value of a tag that holds no handle.
     fn word_holds_no_handle(&mut self, lay: crate::value::PackLayoutInfo, w: V) -> V {
         let mut ok = self.word_is_num(lay, w);
@@ -4636,7 +4675,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Whether `switch` is off.
-    fn is_off(&mut self, switch: &'static Switch) -> V {
+    pub(super) fn is_off(&mut self, switch: &'static Switch) -> V {
         let at = self.static_addr(switch.byte() as usize);
         let on = self.fb.load(MemKind::I32U8, at, 0);
         let zero = self.i32c(0);

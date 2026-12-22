@@ -224,6 +224,9 @@ struct State {
     made: Vec<(Iv, Option<Iv>)>,
     /// The instruction of the function itself evaluated last on this way.
     last: usize,
+    /// Words that lost their place to another value, with the references the places had: what was read
+    /// from there, or from what they keep, is good as long as the stretch has these.
+    owed: Vec<(V, PackFns)>,
 }
 
 impl State {
@@ -239,6 +242,7 @@ impl State {
             fresh: false,
             made: Vec::new(),
             last: 0,
+            owed: Vec::new(),
         }
     }
 
@@ -1110,15 +1114,35 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             })
             .copied()
             .collect();
+        // A way that owes less than another owes nil.
+        let most = edges.iter().map(|(_, s)| s.owed.len()).max().unwrap_or(0);
+        let mut owed: Vec<(V, PackFns)> = Vec::with_capacity(most);
+        let mut unlike = Vec::new();
+        for k in 0..most {
+            let of = |s: &State| s.owed.get(k).copied();
+            let (first, words) = edges.iter().find_map(|(_, s)| of(s))?;
+            if edges.iter().all(|(_, s)| of(s).is_some_and(|o| o.0 == first)) {
+                owed.push((first, words));
+                continue;
+            }
+            owed.push((self.fb.append_block_param(merged, Type::I64), words));
+            unlike.push((k, words));
+        }
         for (way, (b, s)) in edges.iter().enumerate() {
             self.fb.switch_to_block(*b);
             let bail = self.bail(body, s);
-            let mut args = Vec::with_capacity(params.len());
+            let mut args = Vec::with_capacity(params.len() + unlike.len());
             for (joined, given) in &params {
                 args.push(match (*joined, given[way]) {
                     (Iv::Word(_, words), v) => self.word_of(v, words, bail)?,
                     (_, Iv::Num(x) | Iv::Bool(x)) => x,
                     _ => return None,
+                });
+            }
+            for &(k, words) in &unlike {
+                args.push(match s.owed.get(k) {
+                    Some(o) => o.0,
+                    None => self.nil_word(Iv::Nil, words)?,
                 });
             }
             if apart {
@@ -1129,7 +1153,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.switch_to_block(merged);
         let cells = env.split_off(n);
         let last = edges.iter().map(|(_, s)| s.last).max()?;
-        Some(State { env, reads, writes, handlers, popped, cells, point, fresh: apart, made, last })
+        Some(State { env, reads, writes, handlers, popped, cells, point, fresh: apart, made, last, owed })
     }
 
     /// What `slots`, of one register on each way into the block `merged`, are there: the values that
@@ -1405,7 +1429,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     if loose.is_some() && x.unmade() != y.unmade() {
                         return None;
                     }
-                    let e = self.value_equal(x, y, identity, alike == 0 && loose.is_none(), bail)?;
+                    let e = if alike == 0 {
+                        self.value_equal(x, y, identity, loose.is_none(), bail)?
+                    } else {
+                        self.value_alike(x, y, identity, (alike, loose), bail)?
+                    };
                     let v = if negate {
                         let one = self.i32c(1);
                         self.fb.binary(BinaryOp::Bxor, e, one)
@@ -1796,7 +1824,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 let whole = obj;
                 let obj = self.value_addr(obj, es.tags, bail)?;
-                let other = q.jit.elem_other(at + i.len as usize - 1) || self.stretch.wide();
+                let other = q.jit.gave_other(at + i.len as usize - 1) || self.stretch.wide();
                 let leaf = leaf.filter(|_| !self.trusts());
                 let miss = if leaf.is_some() { self.fb.create_block() } else { bail };
                 let w = match (path, es.get_view) {
@@ -1907,11 +1935,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     self.set_record_field(s, rec, q, i.k(), v)?;
                     return Some(Flow::Next);
                 }
-                // A value over one that need no release, unless storing one failed here.
+                // A value over one that need no release, unless other ones were stored here or storing
+                // one failed.
+                let other = !self.aot && body.resumes() && q.jit.gave_other(at + i.len as usize - 1);
                 let any = match v {
                     Iv::Num(_) => false,
                     Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => true,
-                    _ => self.stretch.wide(),
+                    Iv::Bool(_) => self.stretch.wide(),
+                    _ => other || self.stretch.wide(),
                 };
                 if any {
                     self.put_field(body, s, at, i, obj, v)?;
@@ -2526,11 +2557,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     if deny >> t & 1 == 0 {
                         continue;
                     }
-                    if lay.by_tag.get(t as usize) != Some(&lay.hole) {
-                        return None;
-                    }
-                    let hole = self.i64c(lay.hole as i64);
-                    let ok = self.fb.icmp(IntCC::Ne, w, hole);
+                    let ok = if lay.by_tag.get(t as usize) == Some(&lay.hole) {
+                        let hole = self.i64c(lay.hole as i64);
+                        self.fb.icmp(IntCC::Ne, w, hole)
+                    } else {
+                        let is = self.iv_tag_is(v, t)?;
+                        let one = self.i32c(1);
+                        self.fb.binary(BinaryOp::Bxor, is, one)
+                    };
                     self.guard_or(ok, bail);
                 }
                 return Some(());
@@ -2837,6 +2871,95 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let (x, y) = (self.word_of(x, words, bail)?, self.word_of(y, words, bail)?);
         self.word_equal(x, y, words, identity, strict, bail)
+    }
+
+    /// [`Tr::value_equal`] where the values of the tags `alike` equal each other and, while `loose` is
+    /// off, nothing else.
+    fn value_alike(&mut self, x: Iv, y: Iv, identity: u64, (alike, loose): (u64, Option<&'static crate::bytecode::jit::Switch>), bail: Block) -> Option<V> {
+        let (ax, ay) = (self.in_tags(x, alike)?, self.in_tags(y, alike)?);
+        match (self.fb.func.const_bits(ax), self.fb.func.const_bits(ay)) {
+            (Some(0), Some(0)) => return self.value_equal(x, y, identity, false, bail),
+            (Some(kx), Some(ky)) if kx != 0 && ky != 0 => return Some(self.i32c(1)),
+            (Some(k), _) | (_, Some(k)) if k != 0 => {
+                let both = self.fb.binary(BinaryOp::Band, ax, ay);
+                self.guard_unlike(both, x.unmade() || y.unmade(), loose, bail);
+                return Some(both);
+            }
+            _ => {}
+        }
+        let (some, none, done) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
+        let e = self.fb.append_block_param(done, Type::I32);
+        let any = self.fb.binary(BinaryOp::Bor, ax, ay);
+        self.fb.brif(any, some, &[], none, &[]);
+        self.fb.switch_to_block(some);
+        let both = self.fb.binary(BinaryOp::Band, ax, ay);
+        self.guard_unlike(both, false, loose, bail);
+        self.fb.jump(done, &[both]);
+        self.fb.switch_to_block(none);
+        let same = self.value_equal(x, y, identity, false, bail)?;
+        self.fb.jump(done, &[same]);
+        self.fb.switch_to_block(done);
+        Some(e)
+    }
+
+    /// Guard that a value of [`Tr::value_alike`] equals no other one, unless `both` are alike or one is an
+    /// object that was not made.
+    fn guard_unlike(&mut self, both: V, unmade: bool, loose: Option<&'static crate::bytecode::jit::Switch>, bail: Block) {
+        let Some(switch) = loose.filter(|_| !unmade) else { return };
+        let off = self.is_off(switch);
+        let sure = self.fb.binary(BinaryOp::Bor, both, off);
+        self.guard_or(sure, bail);
+    }
+
+    /// Whether the tag of `v` is in `tags`, as an `I32` truth value.
+    fn in_tags(&mut self, v: Iv, tags: u64) -> Option<V> {
+        let known = |t: u8| (tags >> t & 1) as i64;
+        Some(match v {
+            Iv::Num(_) => self.i32c(known(self.spec.num_tag)),
+            Iv::Bool(_) => self.i32c(known(<L::Value as VmValue>::BOOL_TAG)),
+            Iv::Nil => self.i32c(known(self.spec.nil_tag)),
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => {
+                let t = self.unmade_tag(v)?;
+                self.i32c(known(t))
+            }
+            Iv::Reg(r) => {
+                let t = self.tag(r);
+                self.in_mask(tags, t)
+            }
+            Iv::Mem(p, o) => {
+                let t = self.fb.load(MemKind::I32U8, p, o);
+                self.in_mask(tags, t)
+            }
+            Iv::Word(w, words) => {
+                let lay = words.layout;
+                let told = |w: u64| w != lay.hole && lay.by_tag.iter().filter(|&&o| o == w).count() == 1;
+                let of: Vec<u64> = (0..64).filter(|t| tags >> t & 1 != 0).map(|t| lay.by_tag.get(t).copied().filter(|&w| told(w))).collect::<Option<_>>()?;
+                let head = !lay.payload_mask;
+                if let Some(bits) = self.fb.func.const_bits(w) {
+                    return Some(self.i32c(of.contains(&(bits & head)) as i64));
+                }
+                // Two tags of which one bit tells take one test.
+                let (first, bit) = match of[..] {
+                    [one] => (one, 0),
+                    [x, y] if (x ^ y).is_power_of_two() => (x & y, x ^ y),
+                    _ => {
+                        let mut any = self.i32c(0);
+                        let hm = self.i64c(head as i64);
+                        let hi = self.fb.binary(BinaryOp::Band, w, hm);
+                        for t in of {
+                            let c = self.i64c(t as i64);
+                            let is = self.fb.icmp(IntCC::Eq, hi, c);
+                            any = self.fb.binary(BinaryOp::Bor, any, is);
+                        }
+                        return Some(any);
+                    }
+                };
+                let hm = self.i64c((head & !bit) as i64);
+                let hi = self.fb.binary(BinaryOp::Band, w, hm);
+                let c = self.i64c(first as i64);
+                self.fb.icmp(IntCC::Eq, hi, c)
+            }
+        })
     }
 
     /// The word of `v` when it is one or nil.
@@ -3350,7 +3473,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
     match i.op() {
         Some(Op::Jump | Op::JumpX) => {}
         // It is no operation on numbers.
-        Some(op @ (Op::Add | Op::AddK)) if q.jit.elem_other(at + i.len as usize - 1) && !(stretch && L::JIT_JOIN.is_some()) => {
+        Some(op @ (Op::Add | Op::AddK)) if q.jit.gave_other(at + i.len as usize - 1) && !(stretch && L::JIT_JOIN.is_some()) => {
             return Some(Why::Op(op, at));
         }
         Some(Op::Concat) if stretch && L::JIT_JOIN.is_some() => {}

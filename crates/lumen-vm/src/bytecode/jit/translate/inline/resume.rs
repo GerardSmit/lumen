@@ -74,6 +74,8 @@ struct Resume {
     levels: Vec<Level>,
     /// The function's exception handlers that stay, and those entered since (register, catch pc).
     handlers: Option<(usize, Vec<(usize, usize)>)>,
+    /// The words of `State::owed`.
+    owed: Vec<(usize, PackFns)>,
 }
 
 /// A place a stretch can be left at after effects.
@@ -214,6 +216,9 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
         let v = all.value(lang, th, v);
         L::cell_set(&all.cells[k], v);
     }
+    for &(k, words) in &r.owed {
+        (words.release)(raw(k));
+    }
     th.jit.rebuilt = true;
     th.jit.above = (th.frames.len() - depth) as u32;
     word
@@ -259,8 +264,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             (b, env, pc) = (site.up, site.env.clone(), site.pc + site.len);
         }
         levels.reverse();
+        let owed = s.owed.iter().map(|&(w, words)| (plan.raw(w, MemKind::I64), words)).collect();
         let mut resume = plan.resume;
         resume.levels = levels;
+        resume.owed = owed;
         if !s.handlers.is_empty() || s.popped != 0 {
             let keep = self.an.handlers.get(self.cur)?.checked_sub(s.popped)?;
             resume.handlers = Some((keep as usize, s.handlers.clone()));

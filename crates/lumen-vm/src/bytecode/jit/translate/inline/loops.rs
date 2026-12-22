@@ -177,7 +177,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.point(body, &mut at, h)?;
         }
         let turns = self.turn_poll(&at, turns);
+        self.stretch.turning += 1;
         let mut ends = self.region(body, (h, end), Some(h), at.clone(), budget);
+        self.stretch.turning -= 1;
         if self.stretch.stuck() {
             return None;
         }
