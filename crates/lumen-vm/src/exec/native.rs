@@ -307,8 +307,8 @@ pub mod worker {
 
         struct Jobs {
             first: VecDeque<Job>,
-            /// Those to do when none of `first` is left, the one of the least work first. One thread
-            /// takes none of them, if there are more: a job that comes first finds one that is free.
+            /// Those to do when none of `first` is left, the one of the least work first. Few threads take
+            /// them: they are long and use much memory, which slows down the thread that waits for them.
             later: Vec<(usize, Job)>,
             doing_later: usize,
             most_later: usize,
@@ -362,7 +362,7 @@ pub mod worker {
                 .get_or_init(|| {
                     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
                     let n = threads(cores);
-                    QUEUE.lock().most_later = (n - 1).max(1);
+                    QUEUE.lock().most_later = (n / 3).max(1);
                     let start = |_: &usize| {
                         let thread = std::thread::Builder::new().name("lumen-jit".into()).stack_size(16 << 20);
                         // What a job frees was allocated by the thread that asked for it.
