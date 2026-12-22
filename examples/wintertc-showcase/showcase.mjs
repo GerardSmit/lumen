@@ -80,6 +80,8 @@ const wasmBytes = new Uint8Array([
 line("validate", WebAssembly.validate(wasmBytes));
 const { instance } = await WebAssembly.instantiate(wasmBytes);
 line("instance.exports.mul(6,7)", instance.exports.mul(6, 7));
+const tag = new WebAssembly.Tag({ parameters: ["i32"] });
+line("exception payload", new WebAssembly.Exception(tag, [42]).getArg(tag, 0));
 
 // ---- performance / timers ----
 section("Platform");

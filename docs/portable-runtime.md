@@ -1187,7 +1187,7 @@ benchmarks and emulator matrices for milestones or explicit requests.
 
 ### Evidence and CI
 
-Use the [console runner instructions](../examples/console-gc/TESTING.md#standalone-aot-feature-probes)
+Use the [console runner instructions](../examples/console-gc/TESTING.md#standalone-programs)
 for a local run. Archive the source fixture, compiler diagnostic, requested
 services, target identity, link map, guest report and tool versions for
 each experiment. The current workflow records only part of that inventory.

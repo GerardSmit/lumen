@@ -23,8 +23,6 @@ Remaining work on the program format is in [lumen-ir.md](lumen-ir.md#7-remaining
    `test-stream-consumers`, `test-v8-flags`, memory tests that take too long (`test-gc-*`,
    `test-v8-serialize-leak`), and `test-tls-zero-clear-in`, which times out.
    `--disallow-code-generation-from-strings` has no effect yet.
-7. **WebAssembly exceptions**: `WebAssembly.Tag` and `WebAssembly.Exception`, the two interfaces of the
-   WinterTC Minimum Common API that are missing.
 
 ## Luau
 

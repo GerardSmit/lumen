@@ -55,8 +55,9 @@ fn branch_can_enter_in_the_middle_of_adjacent_extensions() {
     b.ext(EXT_ADDI, 0, 0, 8);
     b.abc(Op::Return, 0, 2, 0);
     let p = build(b);
+    let f = func(p.clone());
     for (flag, answer) in [(true, 13.0), (false, 16.0)] {
-        assert_eq!(run_fn(&mut toy, func(p.clone()), &[num(1.0), Value::Bool(flag)]).unwrap(), [num(answer)]);
+        assert_eq!(run_fn(&mut toy, f.clone(), &[num(1.0), Value::Bool(flag)]).unwrap(), [num(answer)]);
         assert!(p.jit.has_code());
     }
 }

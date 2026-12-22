@@ -252,7 +252,7 @@ fn truncation_removes_named_and_element_indices_in_one_pass() {
 
 #[test]
 fn cloning_an_owned_shape_gives_each_map_its_own_key_list() {
-    let mut a = own_shape(&["x", "z"]);
+    let a = own_shape(&["x", "z"]);
     let mut b = a.clone();
     assert_ne!(a.shape(), b.shape());
     assert_eq!(keys(&b), ["x", "z"]);

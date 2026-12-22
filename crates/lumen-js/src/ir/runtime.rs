@@ -231,20 +231,6 @@ pub(crate) fn raises(op: u8) -> bool {
     matches!(op, code::FAIL | code::THROW)
 }
 
-/// What the leaf of an instruction may write when it only makes a record or a list, starts a loop or
-/// takes a list apart, and counts what that holds or what was there: it collects nothing and runs no
-/// code.
-#[cfg(feature = "jit")]
-pub(crate) fn leaf_writes(insn: &lumen_vm::bytecode::Insn) -> Option<&'static [lumen_codegen::ir::AliasClass]> {
-    use crate::bytecode::shared::emit::layout::{LOOP_WRITES, RECORD_WRITES};
-    match insn.opcode() {
-        code::NEW_RECORD | code::NEW_LIST | code::NEW_COPY => Some(RECORD_WRITES),
-        code::NEW_OBJECT if insn.c() == 0 => Some(RECORD_WRITES),
-        code::ITERATE | code::UNPACK => Some(LOOP_WRITES),
-        _ => None,
-    }
-}
-
 /// How native code runs an instruction.
 #[cfg(feature = "jit")]
 pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::ExtJit {

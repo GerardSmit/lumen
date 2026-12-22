@@ -486,31 +486,24 @@ impl Module {
         Ok(())
     }
 
-    /// Replace lookups that only a language with a cache or a host for them can do in one step, and
-    /// constants that only a language with a representation of its own for them can keep.
-    pub fn spell(&mut self) {
+    /// Replace each operation that `which` finds by those that `each` writes. It gets the first register
+    /// that is free and gives the one after the last it used.
+    fn rewrite(&mut self, which: fn(&Op) -> bool, each: impl Fn(Op, Reg, &mut Vec<Op>) -> Reg) {
         for f in &mut self.functions {
-            if !f.code.iter().any(|i| matches!(i.op, Op::GetPath { .. } | Op::GetHostField { .. } | Op::Const { value: Const::Value(_), .. })) { continue; }
-            let first = f.regs;
+            if !f.code.iter().any(|i| which(&i.op)) { continue; }
+            let free = f.regs;
             let mut places = Vec::with_capacity(f.code.len() + 1);
             let mut code = Vec::with_capacity(f.code.len());
-            for Inst { op, at, rules } in std::mem::take(&mut f.code) {
+            let mut ops = vec![];
+            for inst in std::mem::take(&mut f.code) {
                 places.push(code.len());
-                match op {
-                    Op::GetPath { dst, names } => {
-                        let mut names = names.into_iter();
-                        let global = names.next().map(|name| Op::GetGlobal { dst, name, optional: false });
-                        let fields = names.map(|name| Op::GetField { dst, on: dst, name, called: false });
-                        code.extend(global.into_iter().chain(fields).map(|op| Inst { op, at, rules }));
-                    }
-                    Op::GetHostField { dst, on, name, .. } => code.push(Inst { op: Op::GetField { dst, on, name, called: false }, at, rules }),
-                    Op::Const { dst, value: Const::Value(value) } => {
-                        let mut ops = vec![];
-                        f.regs = f.regs.max(value.spell(dst, first, &mut ops));
-                        code.extend(ops.into_iter().map(|op| Inst { op, at, rules }));
-                    }
-                    op => code.push(Inst { op, at, rules }),
+                if !which(&inst.op) {
+                    code.push(inst);
+                    continue;
                 }
+                let Inst { op, at, rules } = inst;
+                f.regs = f.regs.max(each(op, free, &mut ops));
+                code.extend(ops.drain(..).map(|op| Inst { op, at, rules }));
             }
             places.push(code.len());
             f.code = code;
@@ -518,45 +511,51 @@ impl Module {
         }
     }
 
+    /// Replace lookups that only a language with a cache or a host for them can do in one step, and
+    /// constants that only a language with a representation of its own for them can keep.
+    pub fn spell(&mut self) {
+        let which = |op: &Op| matches!(op, Op::GetPath { .. } | Op::GetHostField { .. } | Op::Const { value: Const::Value(_), .. });
+        self.rewrite(which, |op, free, out| {
+            match op {
+                Op::GetPath { dst, names } => {
+                    let mut names = names.into_iter();
+                    out.extend(names.next().map(|name| Op::GetGlobal { dst, name, optional: false }));
+                    out.extend(names.map(|name| Op::GetField { dst, on: dst, name, called: false }));
+                }
+                Op::GetHostField { dst, on, name, .. } => out.push(Op::GetField { dst, on, name, called: false }),
+                Op::Const { dst, value: Const::Value(value) } => return value.spell(dst, free, out),
+                op => out.push(op),
+            }
+            free
+        });
+    }
+
     /// Make what [`Op::Literal`] holds piece by piece, and spell out other operations that stand for a
     /// few simpler ones, for a runtime that cannot do them at once.
     pub fn unfold(&mut self) {
-        for f in &mut self.functions {
-            if !f.code.iter().any(|i| matches!(i.op, Op::Literal { .. } | Op::NewCopy { .. } | Op::DefineField { .. })) { continue; }
-            let free = f.regs;
-            let mut places = Vec::with_capacity(f.code.len() + 1);
-            let mut code = Vec::with_capacity(f.code.len());
-            for Inst { op, at, rules } in std::mem::take(&mut f.code) {
-                places.push(code.len());
-                match op {
-                    Op::Literal { dst, value, maps } => {
-                        let end = literal::pieces(dst, Arc::unwrap_or_clone(value), maps, free, &mut |op| code.push(Inst { op, at, rules }));
-                        f.regs = f.regs.max(end);
-                    }
-                    Op::NewCopy { dst, kind, from, room } => {
-                        let on = if dst == from { free } else { dst };
-                        let copy = if kind == crate::aot_abi::dynamic::OBJECT {
-                            Op::library(free + 1, Intrinsic::CopyProperties, [on, from])
-                        } else {
-                            Op::Extend { to: on, from }
-                        };
-                        let end = (on != dst).then_some(Op::Copy { dst, src: on });
-                        let ops = [Op::NewSized { dst: on, kind, items: 0, keys: room }, copy].into_iter().chain(end);
-                        code.extend(ops.map(|op| Inst { op, at, rules }));
-                        f.regs = f.regs.max(free + 2);
-                    }
-                    Op::DefineField { on, name, src } => {
-                        let ops = [Op::Const { dst: free, value: name }, Op::Define { on, key: free, src, enumerable: true }];
-                        code.extend(ops.map(|op| Inst { op, at, rules }));
-                        f.regs = f.regs.max(free + 1);
-                    }
-                    op => code.push(Inst { op, at, rules }),
-                }
+        let which = |op: &Op| matches!(op, Op::Literal { .. } | Op::NewCopy { .. } | Op::DefineField { .. });
+        self.rewrite(which, |op, free, out| match op {
+            Op::Literal { dst, value, maps } => literal::pieces(dst, Arc::unwrap_or_clone(value), maps, free, &mut |op| out.push(op)),
+            Op::NewCopy { dst, kind, from, room } => {
+                let on = if dst == from { free } else { dst };
+                let copy = if kind == crate::aot_abi::dynamic::OBJECT {
+                    Op::library(free + 1, Intrinsic::CopyProperties, [on, from])
+                } else {
+                    Op::Extend { to: on, from }
+                };
+                out.extend([Op::NewSized { dst: on, kind, items: 0, keys: room }, copy]);
+                out.extend((on != dst).then_some(Op::Copy { dst, src: on }));
+                free + 2
             }
-            places.push(code.len());
-            f.code = code;
-            fit::moved(f, &places);
-        }
+            Op::DefineField { on, name, src } => {
+                out.extend([Op::Const { dst: free, value: name }, Op::Define { on, key: free, src, enumerable: true }]);
+                free + 1
+            }
+            op => {
+                out.push(op);
+                free
+            }
+        });
     }
 
     /// Settle what the source declares, for the native runtime. Functions get bodies for the types they

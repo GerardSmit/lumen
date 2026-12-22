@@ -133,7 +133,8 @@ for current numbers.
 - Per-area deferred items (N-API surface, `fs.glob` options, package `imports` patterns) are listed in
   the README's runtime section.
 - `--disallow-code-generation-from-strings` is accepted and has no effect.
-- WebAssembly exceptions: `WebAssembly.Tag` and `WebAssembly.Exception` do not exist.
+- WebAssembly: no tables of `exnref`, no `(ref exn)` types and no `compileStreaming`
+  ([../native-wasm.md](../native-wasm.md)).
 
 ## CLI
 

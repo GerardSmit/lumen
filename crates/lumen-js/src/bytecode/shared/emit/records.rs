@@ -142,6 +142,20 @@ impl RecordKind for Joined {
     }
 }
 
+/// What the leaf of an instruction may write when it only makes a record or a list, starts a loop or
+/// takes a list apart, and counts what that holds or what was there: it collects nothing and runs no
+/// code.
+pub(crate) fn leaf_writes(insn: &lumen_vm::bytecode::Insn) -> Option<&'static [AliasClass]> {
+    use super::layout::LOOP_WRITES;
+    use crate::ir::runtime::code;
+    match insn.opcode() {
+        code::NEW_RECORD | code::NEW_LIST | code::NEW_COPY => Some(RECORD_WRITES),
+        code::NEW_OBJECT if insn.c() == 0 => Some(RECORD_WRITES),
+        code::ITERATE | code::UNPACK => Some(LOOP_WRITES),
+        _ => None,
+    }
+}
+
 type Pins = Vec<std::rc::Rc<dyn std::any::Any>>;
 
 /// The values of `words`: those with their bit in `moved` take over its reference.

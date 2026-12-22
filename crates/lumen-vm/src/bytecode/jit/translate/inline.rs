@@ -1901,7 +1901,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Self::set(s, ia, Iv::Bool(v))?;
             }
             Op::SetField => {
-                let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
+                L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let (v, obj) = (self.read(body, s, ia)?, self.read(body, s, ib)?);
                 if let Iv::Rec(rec) = obj {
                     self.set_record_field(s, rec, q, i.k(), v)?;

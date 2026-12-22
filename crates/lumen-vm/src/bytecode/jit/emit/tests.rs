@@ -283,7 +283,7 @@ fn whole_remainder(x: f64, y: f64) -> Option<f64> {
 
 #[test]
 fn whole_remainder_matches_the_integer_remainder() {
-    let exact = 9007199254740992.0f64;
+    let exact = REM_EXACT;
     let cases = [
         (7.0, 3.0), (-7.0, 3.0), (7.0, -3.0), (-7.0, -3.0), (6.0, 3.0), (0.0, 5.0), (exact, 3.0), (-exact, 7.0),
         (exact, exact), (5.0, 1.0), (5.0, exact),
@@ -320,10 +320,17 @@ fn whole_remainder_widens_signed_sources_before_dividing() {
 }
 
 #[test]
+fn whole_remainder_of_a_fraction_is_exact() {
+    for (x, y) in [(7.5, 2.0), (-7.5, 2.0), (0.3, 1.0), (1234.5678, 360.0), (REM_EXACT - 0.5, 7.0), (5.999999999999999, 3.0), (-0.25, -4.0)] {
+        assert_eq!(whole_remainder(x, y), Some(x % y), "{x} % {y}");
+    }
+}
+
+#[test]
 fn whole_remainder_gives_up_on_anything_else() {
-    let beyond = 9007199254740994.0f64;
+    let beyond = REM_EXACT + 1.0;
     let cases = [
-        (7.5, 2.0), (7.0, 2.5), (7.0, 0.0), (7.0, -0.0), (f64::NAN, 2.0), (7.0, f64::NAN), (f64::INFINITY, 2.0),
+        (7.0, 2.5), (7.0, 0.0), (7.0, -0.0), (f64::NAN, 2.0), (7.0, f64::NAN), (f64::INFINITY, 2.0),
         (7.0, f64::INFINITY), (f64::NEG_INFINITY, 2.0), (beyond, 3.0), (7.0, beyond), (-beyond, 3.0), (1e300, 7.0),
         (i64::MAX as f64, 3.0), (i64::MIN as f64, 3.0),
     ];

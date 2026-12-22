@@ -357,7 +357,7 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     fn jit_leaf_writes(insn: &Insn) -> Option<&'static [lumen_codegen::ir::AliasClass]> {
-        (ext::IR..ext::IR_END).contains(&insn.opcode()).then(|| crate::ir::runtime::leaf_writes(insn)).flatten()
+        (ext::IR..ext::IR_END).contains(&insn.opcode()).then(|| super::emit::records::leaf_writes(insn)).flatten()
     }
 
     #[cfg(feature = "jit")]

@@ -465,9 +465,9 @@ mod tests {
         jit.note_branch(1, true);
         let cells = jit.fb.get().unwrap();
         assert_eq!(cells.len(), 1024);
-        assert_eq!(jit.feedback(1), 16);
+        assert_eq!(jit.branch_counts(0, cmp), (0, 1));
         jit.note_branch(2, false);
-        assert_eq!(cells[2].get(), 1);
+        assert_eq!(cells[2].get() & 0xff, 1);
     }
 
     #[test]
