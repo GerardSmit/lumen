@@ -78,9 +78,9 @@ pub(crate) fn walk() -> HeapWalk {
         }
         let c = b.props.census();
         if !c.entries_shared {
-            w.prop_len += c.entries_len;
-            w.prop_cap += c.entries_cap;
-            let slack = c.entries_cap - c.entries_len;
+            w.prop_len += c.entries_len * c.entry_cells;
+            w.prop_cap += c.entries_cap * c.entry_cells;
+            let slack = (c.entries_cap - c.entries_len) * c.entry_cells;
             if c.entries_inline {
                 w.inline_slack += slack;
                 w.inline_hist[c.entries_cap.min(8)][c.entries_len.min(8)] += 1;

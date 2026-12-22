@@ -1087,7 +1087,6 @@ impl Lang for Runtime {
     type Value = Value;
     type Ic = Ic;
     type ProtoData = ProtoInfo;
-    #[cfg(feature = "jit")]
     type JitView = ();
 
     const DYNAMIC_NUMBER_PARAMS: bool = true;

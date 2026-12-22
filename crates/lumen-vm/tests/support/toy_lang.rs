@@ -270,7 +270,6 @@ impl Lang for Toy {
     type Value = Value;
     type Ic = ToyIc;
     type ProtoData = ();
-    #[cfg(feature = "jit")]
     type JitView = ();
 
     const HAS_INT: bool = TOY_INT;

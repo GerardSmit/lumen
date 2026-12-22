@@ -174,7 +174,6 @@ pub trait Lang: Sized + 'static {
     /// What the emitters of native code read of the language's state, as it was when a compile was
     /// asked for ([`Lang::jit_view`]): they run on another thread. `()` when they read none. All
     /// its counted references are its own: what it shares with the language it holds behind them.
-    #[cfg(feature = "jit")]
     type JitView: Default + 'static;
     /// Language data on each prototype.
     type ProtoData;
@@ -1196,6 +1195,12 @@ pub trait Lang: Sized + 'static {
     /// takes more than replacing the value.
     #[cfg(feature = "jit")]
     const JIT_GLOBAL_SET: Option<super::jit::GlobalSetFn<Self>> = None;
+    /// Whether something reads which function runs, as a profile does: native code compiled now runs no
+    /// loop of a callee in place, whose safepoints are the callee's.
+    #[cfg(feature = "jit")]
+    fn jit_apart(&self) -> bool {
+        false
+    }
     /// The state [`Lang::JitView`] is of, without what single instructions need.
     #[cfg(feature = "jit")]
     fn jit_view(&mut self) -> Self::JitView {

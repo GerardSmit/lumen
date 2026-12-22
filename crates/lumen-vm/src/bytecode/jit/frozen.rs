@@ -140,6 +140,8 @@ pub(super) struct Frozen<L: Lang> {
     pub entry: usize,
     /// It has native code or is getting it.
     pub native: bool,
+    /// Its loops run in its own code only ([`Lang::jit_apart`]).
+    pub apart: bool,
     /// What a compile of it would start from, where that is asked.
     pub hints: Option<Box<Hints>>,
     children: Vec<(u32, *const Frozen<L>)>,
@@ -185,6 +187,7 @@ impl<L: Lang> Frozen<L> {
             locked: p.debug.locked(),
             entry: p.jit.dentry.get(),
             native: p.jit.dentry.get() != 0 || p.jit.pending.borrow().is_some(),
+            apart: false,
             hints: None,
             children: Vec::new(),
             functions: Vec::new(),
@@ -347,13 +350,15 @@ pub(super) struct Unit<L: Lang> {
     values: FastMap<u64, *const L::Value>,
     /// `Lang::jit_call_epoch` as it was.
     pub epoch: u32,
+    /// [`Lang::jit_apart`].
+    apart: bool,
     pub view: L::JitView,
 }
 
 impl<L: Lang> Unit<L> {
     /// `p` alone, for code that rests on nothing it did.
     pub fn alone(p: &Proto<L>) -> Unit<L> {
-        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), epoch: 0, view: Default::default() };
+        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), epoch: 0, apart: false, view: Default::default() };
         unit.add(p, None, 0);
         unit
     }
@@ -363,7 +368,7 @@ impl<L: Lang> Unit<L> {
         let epoch = lang.jit_call_epoch();
         // SAFETY: it lives as long as the language.
         let epoch = if epoch.is_null() { 0 } else { unsafe { *epoch } };
-        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), epoch, view: lang.jit_view() };
+        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), epoch, apart: lang.jit_apart(), view: lang.jit_view() };
         unit.add(p, keep, 0);
         if let Some(c) = only {
             unit.capture(0, c);
@@ -391,6 +396,7 @@ impl<L: Lang> Unit<L> {
         }
         self.known.insert(p, self.all.len());
         let mut f = Box::new(Frozen::of(p, keep, depth));
+        f.apart = self.apart && depth != 0;
         if depth == 1 && translate::splices(&f) {
             f.hints = Some(Box::new(p.jit.hints(Vec::new(), None, 0, p.native_requested(), false)));
         }

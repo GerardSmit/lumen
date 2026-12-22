@@ -81,3 +81,20 @@ fn only_a_canonical_number_is_a_position() {
         "1|1|1|1|1|0,0,2,0,0,0,0,0|0,0,2,0,0,0,0,0|01|0,1,01|9",
     );
 }
+
+#[test]
+fn halves_of_a_pair_join_in_every_tier() {
+    check(
+        "const face = '\\u{1F600}', low = '\\uDE00';
+         function join(high) { return high + low; }
+         function around(high) { return `<${high}${low}${1}>`; }
+         let same = 0, known = 0;
+         for (let i = 0; i < 3000; i++) {
+           const high = String.fromCharCode(0xD83D);
+           if (join(high) === face) same++;
+           if (around(high) === '<\\u{1F600}1>' && around(high).length === 5) known++;
+         }
+         [same, known, '\\uD834' + '\\uDF06' === '\\u{1D306}', ('a' + '\\uD834' + '\\uDF06').length, [...join('\\uD83D')].length].join()",
+        "3000,3000,true,3,1",
+    );
+}

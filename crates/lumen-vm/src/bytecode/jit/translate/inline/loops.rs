@@ -56,6 +56,9 @@ impl Carried {
 /// The loops of `q`, each by its first pc and the end of the last jump back to it; `None` when one
 /// is entered anywhere else.
 pub(super) fn loops_of<L: Lang>(q: &Frozen<L>) -> Option<Vec<(usize, usize)>> {
+    if q.apart {
+        return None;
+    }
     let mut loops: Vec<(usize, usize)> = Vec::new();
     for (pc, i) in q.insns().filter(|(_, i)| i.op() == Some(Op::JumpBack)) {
         let (h, end) = (i.target(pc).filter(|&t| t <= pc)?, pc + i.len as usize);

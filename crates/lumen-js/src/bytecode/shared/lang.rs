@@ -104,8 +104,8 @@ impl JsLang {
         let mut out = [0u8; MOST];
         let mut at = 0;
         let mut put = |text: &[u8]| {
-            // (The second half of a pair joins the first in one character.)
-            if at != 0 && text.first() == Some(&0xED) {
+            // The second half of a pair joins the first in one character. Alone it is one of the last plane.
+            if at != 0 && text.first() == Some(&0xF4) {
                 return None;
             }
             out.get_mut(at..at + text.len())?.copy_from_slice(text);
@@ -220,6 +220,8 @@ impl Lang for JsLang {
     type Ic = IcState;
     #[cfg(feature = "jit")]
     type JitView = super::emit::layout::View;
+    #[cfg(not(feature = "jit"))]
+    type JitView = ();
     type ProtoData = Data;
 
     // `===`: undefined and null are units, booleans, numbers and objects compare by payload,
@@ -1070,6 +1072,11 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     fn jit_view(&mut self) -> Self::JitView {
         super::emit::layout::View::new(&self.0)
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_apart(&self) -> bool {
+        self.0.cpu_prof.is_some()
     }
 
     #[cfg(feature = "jit")]

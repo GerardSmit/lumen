@@ -29,8 +29,10 @@ pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
 /// object alone (its key list is then per-object memory).
 pub struct PropsCensus {
     pub entries_len: usize,
-    /// Owned capacity, in cells of a word; zero for a map sharing a template's entry block.
+    /// Owned capacity; zero for a map sharing a template's entry block.
     pub entries_cap: usize,
+    /// Cells of a word that an entry takes: its value, and its attributes when those of one are unusual.
+    pub entry_cells: usize,
     pub entries_shared: bool,
     /// The entries live in the object's own box (their capacity is a slot class, not a heap block).
     pub entries_inline: bool,
@@ -301,7 +303,8 @@ impl Props {
     pub fn census(&self) -> PropsCensus {
         PropsCensus {
             entries_len: self.entries.len(),
-            entries_cap: if self.entries.is_shared() { 0 } else { self.entries.cells() },
+            entries_cap: self.entries.capacity(),
+            entry_cells: 1 + usize::from(self.entries.is_noted()),
             entries_shared: self.entries.is_shared(),
             entries_inline: self.entries.is_inline_storage(),
             named_len: self.named_len(),

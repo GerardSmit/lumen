@@ -885,7 +885,6 @@ impl Lang for Runtime {
     type Value = Value;
     type Ic = Ic;
     type ProtoData = GdProto;
-    #[cfg(feature = "jit")]
     type JitView = ();
 
     const HAS_INT: bool = true;

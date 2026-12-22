@@ -2797,8 +2797,8 @@ impl Interp {
                 shared_maps += 1;
                 shared_entries += c.entries_len;
             } else {
-                ent_len += c.entries_len;
-                ent_cap += c.entries_cap;
+                ent_len += c.entries_len * c.entry_cells;
+                ent_cap += c.entries_cap * c.entry_cells;
             }
             // A packed record has named slots but no descriptor entries.
             let properties = c.entries_len.max(c.named_len);
