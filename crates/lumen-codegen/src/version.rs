@@ -106,9 +106,11 @@ const MAX_LOOPS: usize = 16;
 
 /// Copies stop once the function has grown to this many times its instructions (outside rarely
 /// executed blocks) before the first round, plus [`GROWTH_SLACK`]: a loop copied around copies of
-/// the loops inside it doubles them again, so nests grow with the power of their depth.
+/// the loops inside it doubles them again, so nests grow with the power of their depth. More than
+/// [`GROWTH_MOST`] are not worth what compiling them takes.
 const GROWTH: usize = 5;
 const GROWTH_SLACK: usize = 2000;
+const GROWTH_MOST: usize = 4000;
 
 /// The instructions of the blocks in the layout.
 pub(crate) fn live_insts(func: &Function) -> usize {
@@ -117,7 +119,7 @@ pub(crate) fn live_insts(func: &Function) -> usize {
 
 /// What [`version_loops_cached`] lets a function of `insts` instructions grow to.
 pub(crate) fn growth_limit(insts: usize) -> usize {
-    insts * GROWTH / 2 + GROWTH_SLACK
+    insts + (insts * (GROWTH - 2) / 2).min(GROWTH_MOST) + GROWTH_SLACK
 }
 
 struct Plan {

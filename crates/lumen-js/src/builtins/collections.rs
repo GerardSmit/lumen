@@ -62,6 +62,9 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
     if f as usize == super::nf_array_push as NativeFn as usize {
         return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept });
     }
+    if f as usize == super::flat_append as NativeFn as usize {
+        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept });
+    }
     if f as usize == insert::map_set as NativeFn as usize {
         return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept });
     }
@@ -140,6 +143,12 @@ pub(super) fn kept_word(v: Option<Value>) -> u64 {
 unsafe extern "C" fn word_push(lang: *mut u8, this: u64, v: u64, _: u64) -> u64 {
     let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
     kept_word(super::push_dense(i, &borrowed(this), &borrowed(v)))
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_flat_append(lang: *mut u8, _: u64, to: u64, element: u64) -> u64 {
+    let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
+    kept_word(super::array_fast::append_plain(i, &borrowed(to), &borrowed(element)).then_some(Value::Undefined))
 }
 
 /// [`word_push`] of `v` where the index `at` is that of the new element.
