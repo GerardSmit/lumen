@@ -5,13 +5,13 @@
 
 use std::rc::Rc;
 
-use super::{Frame, STATUS_DEOPT, STATUS_SUSPEND};
+use super::{Frame, STATUS_DEOPT, STATUS_LEFT, STATUS_SUSPEND};
 use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
 use crate::bytecode::step;
 use crate::bytecode::lang::{Callee, ExtCtx, ExtFlow, IterStep, NativeRet, VmError};
 use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
 use crate::bytecode::run::{builtin, finish_native, native, pop_return, suspend_values};
-use crate::bytecode::thread::{call_at, Thread};
+use crate::bytecode::thread::{call_at, land, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
 use crate::value::VALUE_LAYOUT;
@@ -97,6 +97,13 @@ pub(super) unsafe extern "C" fn h_num<L: Lang>(f: *mut Frame<L>, op: u32) -> u32
     }
 }
 
+/// Write the empty value's tag over a value that holds nothing: the whole word, so that a load of
+/// it forwards.
+#[inline(always)]
+unsafe fn put_nil(v: *mut u8, nil: u8) {
+    v.add(VALUE_LAYOUT.tag_offset).cast::<u64>().write((nil as u64).to_le());
+}
+
 /// Reset `v` to the empty value; a trivial value only gets the nil tag (no drop glue call).
 #[inline(always)]
 fn clear_slot<L: Lang>(v: &mut L::Value) {
@@ -105,42 +112,35 @@ fn clear_slot<L: Lang>(v: &mut L::Value) {
         let tag = unsafe { (v as *mut L::Value as *mut u8).add(VALUE_LAYOUT.tag_offset) };
         // SAFETY: as above.
         if s.trivial >> (unsafe { *tag } & 63) & 1 != 0 {
-            unsafe { *tag = s.nil_tag };
+            unsafe { put_nil((v as *mut L::Value).cast(), s.nil_tag) };
             return;
         }
     }
     *v = Default::default();
 }
 
-/// Overwrite slot `r` of the frame (signed: -1 is the callee slot) with the empty value,
-/// dropping what it held.
-pub(super) unsafe extern "C" fn h_drop<L: Lang>(f: *mut Frame<L>, r: u32) {
-    *(*f).slots.offset(r as i32 as isize) = Default::default();
-}
-
-/// [`h_drop`] for the slots `base + i` of each bit `i` set in `mask`. As native code releases
-/// inline: a trivial value only gets the nil tag, and a counted handle that is neither the last
+/// Overwrite the slots `base + i` of a frame's `slots` for each bit `i` set in `mask` with the empty value,
+/// dropping what they held. As native code releases inline: a trivial value only gets the nil tag, and a counted handle that is neither the last
 /// reference nor sticky a decrement; only the rest run the value's drop.
-pub(super) unsafe extern "C" fn h_drop_mask<L: Lang>(f: *mut Frame<L>, base: u32, mask: u64) {
+pub(super) unsafe extern "C" fn h_drop_mask<L: Lang>(slots: *mut L::Value, base: u32, mask: u64) {
     let (trivial, rc, nil) = match L::JIT {
         Some(s) => (s.trivial, s.rc, s.nil_tag),
         None => (0, None, 0),
     };
-    let slots = (*f).slots.add(base as usize);
+    let slots = slots.add(base as usize);
     let mut m = mask;
     while m != 0 {
         let i = m.trailing_zeros();
         m &= m - 1;
         let v = slots.add(i as usize);
-        let tag = (v as *mut u8).add(VALUE_LAYOUT.tag_offset);
-        let t = *tag & 63;
+        let t = *(v as *mut u8).add(VALUE_LAYOUT.tag_offset) & 63;
         if trivial >> t & 1 != 0 {
-            *tag = nil;
+            put_nil(v.cast(), nil);
             continue;
         }
         if let Some(rc) = rc {
             if rc.tags >> t & 1 != 0 && release_shared(v as *const u8, rc) {
-                *tag = nil;
+                put_nil(v.cast(), nil);
                 continue;
             }
         }
@@ -222,7 +222,7 @@ pub(super) unsafe fn follow_tails<L: Lang>(f: *mut Frame<L>, mut word: u64) -> (
         }
         let current = th.frames.last().unwrap_unchecked().proto();
         let body = current.jit.native.borrow().clone();
-        let Some(body) = body.filter(|n| !n.trace) else { return (exit(0, EXIT_RESUME), true) };
+        let Some(body) = body.filter(|n| !n.trace).map(|n| n.at_start().clone()) else { return (exit(0, EXIT_RESUME), true) };
         replaced = true;
         word = super::invoke::<L>(f, &body, 0);
     }
@@ -237,10 +237,49 @@ pub(super) unsafe extern "C" fn h_tail<L: Lang>(f: *mut Frame<L>, word: u64) -> 
 
 pub(super) type HTail<L> = unsafe extern "C" fn(*mut Frame<L>, u64) -> u64;
 
-/// Finish the return of the innermost frame, which exited with `word` (`EXIT_RETURN`) after a
-/// direct call from native code: its results placed as the caller wants them, the frame popped.
-pub(super) unsafe extern "C" fn h_finish<L: Lang>(f: *mut Frame<L>, word: u64) {
+/// The callee that the native code of `f` called directly, `jf` its native frame, exited with `word`
+/// before it was done with its frame: finish its return, or let the interpreter run what is left of
+/// it. Then `f` goes on, unless that needs the callee to be innermost (`STATUS_LEFT`): it exits with
+/// `word` too, and has the callee's exception.
+pub(super) unsafe extern "C" fn h_land<L: Lang>(f: *mut Frame<L>, jf: *mut Frame<L>, word: u64) -> u32 {
+    use crate::exec::tier::{exit_kind, EXIT_RETURN};
     let (lang, th) = parts(f);
+    if exit_kind(word) == EXIT_RETURN {
+        finish(lang, th, word);
+        refresh(f, th);
+        return STATUS_OK;
+    }
+    let above = std::mem::take(&mut th.jit.above);
+    let callee = th.frames.len() - 1 - above as usize;
+    if th.yield_pending() || super::super::debug::wanted(lang, th) || !calls_may_nest(th) {
+        th.jit.above = above + 1;
+        let base = th.frames[callee - 1].base as usize;
+        (*f).slots = th.stack.as_mut_ptr().add(base);
+        (*f).exception = std::mem::take(&mut (*jf).exception);
+        (*f).tail.raised = (*jf).tail.raised;
+        return STATUS_LEFT;
+    }
+    let mark = std::mem::replace(&mut th.native_caller, callee as u32);
+    let r = land(lang, th, &mut *jf, word, callee);
+    super::hint::unmark(th, mark);
+    match r {
+        Ok(()) => {
+            refresh(f, th);
+            STATUS_OK
+        }
+        Err((e, raised)) => {
+            let s = fail(f, th, e);
+            (*f).tail.raised = raised as u64;
+            s
+        }
+    }
+}
+
+pub(super) type HLand<L> = unsafe extern "C" fn(*mut Frame<L>, *mut Frame<L>, u64) -> u32;
+
+/// Finish the return of the innermost frame, whose native code exited with `word` (`EXIT_RETURN`):
+/// its results placed as the caller wants them, the frame popped.
+unsafe fn finish<L: Lang>(lang: &mut L, th: &mut Thread<L>, word: u64) {
     let fr = *th.frames.last().unwrap_unchecked();
     let p = fr.proto();
     let w = p.code[crate::exec::tier::exit_pc(word)];
@@ -302,48 +341,106 @@ pub(super) type HDefaults<L> = unsafe extern "C" fn(*mut <L as Lang>::Value, u32
 /// generic path. The bound way's address is left in the frame's scratch word, 0 when the site
 /// has stopped rebinding (the call only resolves).
 pub(super) unsafe extern "C" fn h_bind<L: Lang>(f: *mut Frame<L>, site: *mut super::CallCell<L>, reg: u32, pc: u32) -> *const u8 {
+    bind_way(f, site, &*(*f).slots.add(reg as usize), proto(f), pc)
+}
+
+/// [`h_bind`] for the value at `v`, called by the instruction at `pc` of `p`: a callee native
+/// code runs in place.
+pub(super) unsafe extern "C" fn h_bind_at<L: Lang>(
+    f: *mut Frame<L>,
+    site: *mut super::CallCell<L>,
+    v: *const L::Value,
+    p: *const Proto<L>,
+    pc: u32,
+) -> *const u8 {
+    bind_way(f, site, &*v, &*p, pc)
+}
+
+unsafe fn bind_way<L: Lang>(f: *mut Frame<L>, site: *mut super::CallCell<L>, v: &L::Value, p: &Proto<L>, pc: u32) -> *const u8 {
     let (lang, _) = parts(f);
-    let v = &*(*f).slots.add(reg as usize);
+    let (closure, way) = bind(lang, site, v, p, pc);
+    let scratch = &mut (*f).tail.scratch as *mut [f64; 2] as *mut usize;
+    *scratch = way as usize;
+    closure.cast()
+}
+
+/// [`h_bind`] for the function whose handle word is `word`, called by the instruction at `pc` of
+/// `p`. No harm is done when it is not called after all.
+pub(super) unsafe extern "C" fn h_bind_early<L: Lang>(
+    f: *mut Frame<L>, site: *mut super::CallCell<L>, word: u64, p: *const Proto<L>, pc: u32,
+) {
+    let (lang, _) = parts(f);
+    let Some(cs) = L::JIT.and_then(|spec| spec.call) else { return };
+    // The payload of a live value, which keeps its handle.
+    let v = std::mem::ManuallyDrop::new(crate::value::from_words::<L::Value>(cs.tag.into(), word));
+    bind(lang, site, &v, &*p, pc);
+}
+
+pub(super) type HBindEarly<L> = unsafe extern "C" fn(*mut Frame<L>, *mut super::CallCell<L>, u64, *const Proto<L>, u32);
+
+/// Bind a way of `site` to the callee `v` of the instruction at `pc` of `p`: its closure (null for
+/// one native code does not enter) and the way (null when the site has stopped rebinding).
+///
+/// # Safety
+/// `site` points to a site's ways that nothing else refers to now.
+pub(super) unsafe fn bind<L: Lang>(
+    lang: &mut L, site: *mut super::CallCell<L>, v: &L::Value, p: &Proto<L>, pc: u32,
+) -> (*const Closure<L>, *const super::CallCell<L>) {
     let cl = match L::callee(v) {
         Callee::Closure(c) => c as *const Closure<L>,
-        _ => return std::ptr::null(),
+        _ => return (std::ptr::null(), std::ptr::null()),
     };
-    let scratch = &mut (*f).tail.scratch as *mut [f64; 2] as *mut usize;
     let ways = std::slice::from_raw_parts_mut(site, super::CALL_WAYS);
     let e = lang.jit_call_epoch();
     let epoch = if e.is_null() { 0 } else { *e };
     let binds = ways[0].rebinds;
-    let first = ways[1].rebinds as usize;
+    // Pointer-wide: on 32-bit hosts the payload's upper half is padding.
+    let word = *((v as *const L::Value as *const u8).add(crate::value::VALUE_LAYOUT.payload_offset) as *const usize) as u64;
+    // Native code looks at the first way itself: one found often in a row takes its place.
+    if let Some(mut k) = ways.iter().position(|w| w.key == word && w.epoch == epoch) {
+        let run = ways[3].rebinds;
+        let times = if (run >> 8) as usize == k { (run & 0xff) + 1 } else { 1 };
+        ways[3].rebinds = (k as u32) << 8 | times;
+        if k != 0 && times >= super::CALL_TURNS {
+            ways[3].rebinds = 0;
+            let (first, rest) = ways.split_at_mut(1);
+            first[0].trade(&mut rest[k - 1]);
+            k = 0;
+        }
+        return (ways[k].closure, &ways[k]);
+    }
+    // The first way where it can be: a function made anew for a loop around the call is called again.
     // SAFETY: a bound way pins its callee, which holds the closure.
-    let twin = (0..super::CALL_WAYS).map(|k| (first + k) % super::CALL_WAYS).find(|&k| {
+    let twin = (0..super::CALL_WAYS).find(|&k| {
         ways[k].key != 0 && ways[k].epoch == epoch && Rc::ptr_eq(&(*ways[k].closure).proto, &(*cl).proto)
     });
+    let free = ways.iter().position(|w| w.key == 0);
+    let alternates = binds < super::CALL_REBINDS && free.is_some() && ways.iter().any(|w| w.left == word);
     let way = match twin {
-        Some(k) if binds as usize >= super::CALL_WAYS => {
-            ways[1].rebinds = (k as u32 + 1) % super::CALL_WAYS as u32;
-            lang.jit_rebind(v, &mut ways[k].words, proto(f), pc as usize);
+        Some(k) if !alternates => {
+            let oldest = ways[2].rebinds as usize;
+            ways[oldest].left = ways[k].key;
+            ways[2].rebinds = (oldest as u32 + 1) % super::CALL_WAYS as u32;
+            lang.jit_rebind(v, &mut ways[k].words, p, pc as usize);
             k
         }
         _ if binds >= super::CALL_REBINDS => {
-            *scratch = 0;
-            return cl as *const u8;
+            return (cl, std::ptr::null());
         }
         _ => {
             ways[0].rebinds = binds + 1;
-            let k = binds as usize % super::CALL_WAYS;
-            ways[k].words = lang.jit_bind(v, proto(f), pc as usize);
+            let k = free.unwrap_or(binds as usize % super::CALL_WAYS);
+            ways[k].words = lang.jit_bind(v, p, pc as usize);
             k
         }
     };
     let c = &mut ways[way];
-    *scratch = c as *mut super::CallCell<L> as usize;
     c.key = 0;
     c.pin = v.clone();
     c.closure = cl;
     c.epoch = epoch;
-    // Pointer-wide: on 32-bit hosts the payload's upper half is padding.
-    c.key = *((v as *const L::Value as *const u8).add(crate::value::VALUE_LAYOUT.payload_offset) as *const usize) as u64;
-    cl as *const u8
+    c.key = word;
+    (cl, c)
 }
 
 /// A loop header's poll (the thread's attention word nonzero, or the safepoint budget spent),
@@ -356,6 +453,10 @@ pub(super) unsafe extern "C" fn h_poll<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     if super::super::debug::wanted(lang, th) {
         th.attention |= super::super::debug::attn::DEBUG;
         return 2;
+    }
+    super::warm(lang, th, proto(f));
+    if super::replaced(proto(f)) {
+        return STATUS_DEOPT;
     }
     if !L::SAFEPOINTS && th.attention & super::super::debug::attn::POLL == 0 {
         return STATUS_OK;
@@ -519,7 +620,7 @@ unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
         Op::Method => {
             tri!(step::method(lang, th, &mut regs, a, b, &p.consts[i.k()], p.ic(i.ic()), at));
         }
-        Op::SetField => tri!(step::set_field(lang, th, &mut regs, a, b, &p.consts[i.k()], p.ic(i.ic()), at)),
+        Op::SetField => tri!(step::set_field(lang, th, &mut regs, a, b, &p.consts[i.k()], p.ic(i.ic()), i.defines(), at)),
         Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
         | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK => {
             let x = regs.add(b);
@@ -535,6 +636,9 @@ unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
         }
         Op::Len => {
             tri!(step::len(lang, th, &mut regs, a, b, at));
+        }
+        Op::IterNext => {
+            tri!(step::iter_next(lang, th, &mut regs, a, b, c, at));
         }
         Op::Concat => {
             tri!(step::concat(lang, th, &mut regs, a, b, c, at));
@@ -630,7 +734,7 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
         p.note_call(pc as usize, (nargs != 0).then(|| &th.stack[func + 1]));
     }
     if (L::MATH || L::NATIVE_LEAVES)
-        && !matches!(L::callee(&th.stack[func]), Callee::Closure(_))
+        && matches!(L::callee(&th.stack[func]), Callee::Native | Callee::Other)
         && builtin(lang, th, p, pc as usize, func, nargs, want)
     {
         return STATUS_OK;
@@ -810,15 +914,19 @@ pub(super) type H1<L> = unsafe extern "C" fn(*mut Frame<L>, u32) -> u32;
 pub(super) type H2<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u32;
 /// `h_ext_run`.
 pub(super) type HExtRun<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u64;
-/// `h_drop`.
-pub(super) type HDrop<L> = unsafe extern "C" fn(*mut Frame<L>, u32);
 /// `h_drop_mask`.
-pub(super) type HDropMask<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u64);
-/// `h_finish`.
-pub(super) type HFinish<L> = unsafe extern "C" fn(*mut Frame<L>, u64);
+pub(super) type HDropMask<L> = unsafe extern "C" fn(*mut <L as Lang>::Value, u32, u64);
 
 /// Drop the value whose two words native code moved out of memory it overwrote.
 pub(super) unsafe extern "C" fn h_drop_words<L: Lang>(w0: u64, w1: u64) {
+    if let Some((s, rc)) = L::JIT.and_then(|s| Some((s, s.rc?))) {
+        let words = [w0, w1];
+        let v = words.as_ptr().cast::<u8>();
+        let t = *v.add(VALUE_LAYOUT.tag_offset) & 63;
+        if s.trivial >> t & 1 != 0 || (rc.tags >> t & 1 != 0 && release_shared(v, rc)) {
+            return;
+        }
+    }
     drop(std::mem::transmute_copy::<[u64; 2], L::Value>(&[w0, w1]));
 }
 
@@ -827,5 +935,7 @@ pub(super) type HDropWords = unsafe extern "C" fn(u64, u64);
 
 /// `h_enter`.
 pub(super) type HBind<L> = unsafe extern "C" fn(*mut Frame<L>, *mut super::CallCell<L>, u32, u32) -> *const u8;
+pub(super) type HBindAt<L> =
+    unsafe extern "C" fn(*mut Frame<L>, *mut super::CallCell<L>, *const <L as Lang>::Value, *const Proto<L>, u32) -> *const u8;
 pub(super) type HEnter<L> = unsafe extern "C" fn(*mut Frame<L>, *mut Frame<L>, u32) -> u32;
 

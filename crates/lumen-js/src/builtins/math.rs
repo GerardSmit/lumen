@@ -60,6 +60,11 @@ pure_fn! {
     atan, nf_math_atan, f64::atan;
 }
 
+#[cfg(feature = "compiler")]
+extern "C" fn hypot(x: f64, y: f64) -> f64 {
+    ecma_math::hypot(&[x, y], f64::sqrt)
+}
+
 macro_rules! pure_fn2 {
     ($($name:ident, $native:ident, $f:expr;)*) => {$(
         extern "C" fn $name(x: f64, y: f64) -> f64 {
@@ -76,6 +81,15 @@ pure_fn2! {
     imul, nf_math_imul, ecma_math::imul;
     pow, nf_math_pow, |x, y| ecma_math::pow(x, y, f64::powf);
     atan2, nf_math_atan2, f64::atan2;
+}
+
+fn nf_math_hypot(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
+    // Every argument is coerced (in order) before any is inspected.
+    let mut coords = Vec::with_capacity(a.len());
+    for v in a {
+        coords.push(ab(i.to_number(v))?);
+    }
+    Ok(Value::Num(ecma_math::hypot(&coords, f64::sqrt)))
 }
 
 /// The math operation of the native at address `f`, if it is one of the `Math` functions that
@@ -119,14 +133,21 @@ const PURE: &[(&str, NativeFn, F64Op)] = &[
     ("asin", nf_math_asin, F64Op::Call(asin)),
     ("acos", nf_math_acos, F64Op::Call(acos)),
     ("atan", nf_math_atan, F64Op::Call(atan)),
-    ("imul", nf_math_imul, F64Op::Call2(imul)),
+    ("imul", nf_math_imul, F64Op::WrapMul),
     ("pow", nf_math_pow, F64Op::Call2(pow)),
     ("atan2", nf_math_atan2, F64Op::Call2(atan2)),
+    ("hypot", nf_math_hypot, F64Op::Call2(hypot)),
 ];
 
 #[cfg(feature = "compiler")]
 fn math_table() -> MathTable {
-    let fns: Vec<(usize, MathFn)> = PURE.iter().map(|&(_, f, op)| (f as usize, MathFn::new(op))).collect();
+    let mut fns: Vec<(usize, MathFn)> = PURE
+        .iter()
+        .map(|&(_, f, op)| (f as usize, MathFn { many: matches!(op, F64Op::Min | F64Op::Max), ..MathFn::new(op) }))
+        .collect();
+    // Number(x) of a number is x; any other argument takes the call, which converts.
+    fns.push((super::primitives::nf_number as NativeFn as usize, MathFn::new(F64Op::Copy).bools()));
+    fns.push((super::primitives::nf_number_is_integer as NativeFn as usize, MathFn::new(F64Op::Whole).boolean()));
     MathTable::new(&fns)
 }
 
@@ -258,14 +279,7 @@ pub(super) fn install_math(it: &mut Interp) {
         };
         Ok(Value::Num(result))
     });
-    it.def_method(&math, "hypot", 2, |i, _t, a| {
-        // Every argument is coerced (in order) before any is inspected.
-        let mut coords = Vec::with_capacity(a.len());
-        for v in a {
-            coords.push(ab(i.to_number(v))?);
-        }
-        Ok(Value::Num(lumen_common::float::hypot(&mut coords)))
-    });
+    it.def_method(&math, "hypot", 2, nf_math_hypot);
     it.def_method(&math, "imul", 2, nf_math_imul);
     it.def_method(&math, "random", 0, |_i, _t, _a| {
         Ok(Value::Num(next_random()))

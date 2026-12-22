@@ -46,6 +46,12 @@ pub trait Target<L: Lang> {
     /// Whether a value goes as soon as nothing holds it, so that what its going runs (a finalizer)
     /// runs then. A copy to a variable that reads a register for the last time then clears it.
     fn releases(&self) -> bool { false }
+    /// Whether an iterator takes two registers: a sequence stepped by index and the index of its next
+    /// element, or any other iterator and nothing (see [`bc::Op::IterNext`]).
+    fn steps(&self) -> bool { false }
+    /// The data of a function whose code is [elsewhere](super::Traits::elsewhere). Its bytecode is a
+    /// [shell](Proto::shell).
+    fn later(&self, module: &Module, function: FuncId) -> Option<L::ProtoData> { let _ = (module, function); None }
     /// The data of a function that the language keeps with its bytecode, such as the places of its
     /// handlers or of operations with a meaning of their own.
     fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> L::ProtoData;
@@ -91,11 +97,13 @@ pub struct Placed {
 pub type Protos<'a, L> = &'a dyn Fn(FuncId) -> Option<Rc<Proto<L>>>;
 
 /// Gives every function the calls it can make and finds the types of its registers.
-fn fit<L: Lang>(module: &mut Module, target: &dyn Target<L>) -> Vec<Types> {
-    module.functions.iter_mut().for_each(|f| fold::services(f, &|id| target.calls(id)));
+fn fit(module: &mut Module, calls: &dyn Fn(Intrinsic) -> bool, apart: bool) -> Vec<Types> {
+    module.functions.iter_mut().for_each(|f| fold::services(f, calls));
     module.fit();
     if super::logging() { eprintln!("[ir] program\n{module}"); }
-    infer::module(module)
+    if !apart { return infer::module(module); }
+    let types = |(id, f): (FuncId, &Function)| if f.traits.elsewhere { Types::default() } else { infer::function(module, id) };
+    module.functions.iter().enumerate().map(types).collect()
 }
 
 /// A module whose functions are written one at a time, when they are first needed.
@@ -109,7 +117,7 @@ pub struct Prepared {
 impl Prepared {
     /// A [prepared](Module::prepare) module, fitted and typed as a whole.
     pub fn new<L: Lang>(mut module: Module, target: &dyn Target<L>) -> Self {
-        let types = fit(&mut module, target);
+        let types = fit(&mut module, &|id| target.calls(id), false);
         let ready = vec![true; module.functions.len()];
         Self { module, types, ready }
     }
@@ -137,7 +145,8 @@ impl Prepared {
     /// what `protos` gives for its function, which may be a [`Prepared::shell`].
     pub fn function<L: Lang>(&self, target: &dyn Target<L>, id: FuncId, protos: Protos<'_, L>) -> Result<Proto<L>, String> {
         if self.ready.get(id) != Some(&true) { return Err(format!("function {id} is not ready to be written")); }
-        function(&self.module, target, &self.types[id], id, protos)
+        let ready = shape(&self.module.functions[id], &Needs::of(target))?;
+        function(&self.module, target, &self.types[id], id, ready, protos)
     }
 
     /// Drops the body of function `id` once it is written.
@@ -152,29 +161,105 @@ impl Prepared {
     /// Bytecode with the name, parameters and captures of function `id` that only returns: what
     /// closures refer to when the language finds the code it runs elsewhere.
     pub fn shell<L: Lang>(&self, id: FuncId, data: L::ProtoData) -> Result<Proto<L>, String> {
-        let f = self.module.functions.get(id).ok_or("no such function")?;
-        let nparams = u8::try_from(f.params).map_err(|_| format!("{} parameters", f.params))?;
-        let nupvals = u8::try_from(f.captures).map_err(|_| format!("{} captures", f.captures))?;
-        let mut b = bc::Builder::<L>::new(&f.name, nparams, f.traits.variadic);
-        b.upvals(nupvals);
-        b.abc(bc::Op::Return, 0, 1, 0);
-        b.finish(data).map_err(|why| why.to_string())
+        shell(self.module.functions.get(id).ok_or("no such function")?, data)
     }
+}
+
+fn shell<L: Lang>(f: &Function, data: L::ProtoData) -> Result<Proto<L>, String> {
+    let nparams = u8::try_from(f.params).map_err(|_| format!("{} parameters", f.params))?;
+    let nupvals = u8::try_from(f.captures).map_err(|_| format!("{} captures", f.captures))?;
+    let mut b = bc::Builder::<L>::new(&f.name, nparams, f.traits.variadic);
+    b.upvals(nupvals).shell();
+    b.abc(bc::Op::Return, 0, 1, 0);
+    b.finish(data).map_err(|why| why.to_string())
 }
 
 /// The functions of the module, in its order. A closure refers to the bytecode of its function, so
 /// functions that create each other cannot be written.
 pub fn module<L: Lang>(module: &mut Module, target: &dyn Target<L>) -> Result<Vec<Rc<Proto<L>>>, String> {
-    let types = fit(module, target);
-    let module = &*module;
-    let mut done: Vec<Option<Rc<Proto<L>>>> = vec![None; module.functions.len()];
-    let mut active = vec![];
-    for id in 0..module.functions.len() { build(module, target, &types, id, &mut done, &mut active)?; }
-    Ok(done.into_iter().flatten().collect())
+    let mut ready = Ready::new(std::mem::take(module), &|id| target.calls(id), &Needs::of(target), false);
+    let protos = ready.write(target);
+    *module = ready.module;
+    protos
+}
+
+/// A module with everything done to write it that takes no values of the language, so that any thread
+/// can make it ready.
+pub struct Ready {
+    pub module: Module,
+    types: Vec<Types>,
+    shaped: Vec<Option<Result<Shaped, String>>>,
+}
+
+impl Ready {
+    /// `module` is prepared, and `calls` is [`Target::calls`]. What functions tell about each other is
+    /// not looked for when they are `apart`.
+    pub fn new(mut module: Module, calls: &dyn Fn(Intrinsic) -> bool, needs: &Needs, apart: bool) -> Self {
+        let types = fit(&mut module, calls, apart);
+        let shaped = lumen_os::parallel::each(&module.functions, super::MUCH, |f| f.code.len(), |f| (!f.traits.elsewhere).then(|| shape(f, needs)));
+        Self { module, types, shaped }
+    }
+
+    /// The functions, in the order of the module. A closure refers to the bytecode of its function, so
+    /// functions that create each other cannot be written.
+    pub fn write<L: Lang>(&mut self, target: &dyn Target<L>) -> Result<Vec<Rc<Proto<L>>>, String> {
+        let Self { module, types, shaped } = self;
+        let mut done: Vec<Option<Rc<Proto<L>>>> = Vec::with_capacity(module.functions.len());
+        for (id, f) in module.functions.iter().enumerate() {
+            done.push(match f.traits.elsewhere {
+                true => Some(Rc::new(shell(f, target.later(module, id).ok_or("a function without its code")?)?)),
+                false => None,
+            });
+        }
+        let mut active = vec![];
+        for id in 0..module.functions.len() { build(module, target, types, id, shaped, &mut done, &mut active)?; }
+        Ok(done.into_iter().flatten().collect())
+    }
+}
+
+/// What the registers and the order of the instructions of a function depend on, of the target.
+pub struct Needs {
+    /// The comparisons with an instruction of the interpreter.
+    compares: Vec<Compare>,
+    steps: bool,
+}
+
+impl Needs {
+    /// From [`Target::compares`] and [`Target::steps`].
+    pub fn new(compares: impl Fn(Compare) -> bool, steps: bool) -> Self {
+        Self { compares: Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && compares(op)).collect(), steps }
+    }
+
+    fn of<L: Lang>(target: &dyn Target<L>) -> Self { Self::new(|op| target.compares(op), target.steps()) }
+}
+
+/// A function with its instructions as they will be written, and the places of its registers.
+struct Shaped {
+    w: Work,
+    live: Live,
+    assignment: Assignment,
+    scratch: usize,
+}
+
+fn shape(f: &Function, needs: &Needs) -> Result<Shaped, String> {
+    let fail = |why: String| format!("cannot encode {}: {why}", f.name);
+    let mut w = Work::new(f);
+    fold::cover(&mut w);
+    fold::thread_jumps(&mut w);
+    fold::yields(&mut w);
+    fold::compare_first(&mut w, &|op| needs.compares.contains(&op));
+    fold::open_flows(&mut w).map_err(fail)?;
+    fold::cover(&mut w);
+    webs::split(&mut w).map_err(fail)?;
+    if needs.steps { fold::iterators(&mut w); }
+    fold::place_open(&mut w).map_err(fail)?;
+    let (live, assignment, scratch) = place(&mut w).map_err(fail)?;
+    Ok(Shaped { w, live, assignment, scratch })
 }
 
 fn build<L: Lang>(
-    m: &Module, target: &dyn Target<L>, types: &[Types], id: FuncId, done: &mut Vec<Option<Rc<Proto<L>>>>, active: &mut Vec<FuncId>,
+    m: &Module, target: &dyn Target<L>, types: &[Types], id: FuncId, shaped: &mut [Option<Result<Shaped, String>>],
+    done: &mut Vec<Option<Rc<Proto<L>>>>, active: &mut Vec<FuncId>,
 ) -> Result<(), String> {
     if done[id].is_some() { return Ok(()); }
     if active.contains(&id) {
@@ -182,32 +267,24 @@ fn build<L: Lang>(
     }
     active.push(id);
     for inst in &m.functions[id].code {
-        if let Op::Closure { function, .. } = inst.op { build(m, target, types, function, done, active)?; }
+        if let Op::Closure { function, .. } = inst.op { build(m, target, types, function, shaped, done, active)?; }
     }
     active.pop();
     let none = Types::default();
-    let p = function(m, target, types.get(id).unwrap_or(&none), id, &|f| done.get(f).cloned().flatten())?;
+    let ready = shaped[id].take().ok_or("a function that is already written")??;
+    let p = function(m, target, types.get(id).unwrap_or(&none), id, ready, &|f| done.get(f).cloned().flatten())?;
     done[id] = Some(Rc::new(p));
     Ok(())
 }
 
 fn function<L: Lang>(
-    m: &Module, target: &dyn Target<L>, types: &Types, id: FuncId, protos: Protos<'_, L>,
+    m: &Module, target: &dyn Target<L>, types: &Types, id: FuncId, ready: Shaped, protos: Protos<'_, L>,
 ) -> Result<Proto<L>, String> {
     let f = &m.functions[id];
     let fail = |why: String| format!("cannot encode {}: {why}", f.name);
     let nparams = u8::try_from(f.params).map_err(|_| fail(format!("{} parameters", f.params)))?;
     let nupvals = u8::try_from(f.captures).map_err(|_| fail(format!("{} captures", f.captures)))?;
-    let mut w = Work::new(f);
-    fold::cover(&mut w);
-    fold::thread_jumps(&mut w);
-    fold::yields(&mut w);
-    fold::compare_first(&mut w, &|op| ops::compare(op).is_some() && target.compares(op));
-    fold::open_flows(&mut w).map_err(&fail)?;
-    fold::cover(&mut w);
-    webs::split(&mut w).map_err(&fail)?;
-    fold::place_open(&mut w).map_err(&fail)?;
-    let (live, assignment, scratch) = place(&mut w).map_err(&fail)?;
+    let Shaped { w, live, assignment, scratch } = ready;
     let targets = jump_targets(&w);
     let n = w.f.code.len();
     let mut far = false;
@@ -216,7 +293,7 @@ fn function<L: Lang>(
         b.upvals(nupvals).bind(target.binds(f));
         let out = Out {
             b, target, w: &w, live: &live, loc: &assignment.loc, types, protos, function: f, places: vec![None; n + 1],
-            pending: vec![], rules: m.function_rules(f), far, scratch, held: 0, changed: vec![], consts: BTreeMap::new(), children: BTreeMap::new(), open: None,
+            pending: vec![], rules: m.function_rules(f), far, raise: assignment.raise.then(|| assignment.wide.max(256) as u32), scratch, held: 0, changed: vec![], consts: BTreeMap::new(), children: BTreeMap::new(), open: None,
             open_out: None, at: 0, last_term: false, targets: targets.clone(), handled: vec![], mains: vec![0; n], usual: m.usual,
         };
         match out.run(f.params) {
@@ -228,7 +305,7 @@ fn function<L: Lang>(
     };
     let mut b = written.b;
     b.reserve_wide(assignment.wide);
-    b.upval_names(f.captured.iter().map(|c| bc::debug::UpvalName { name: c.name.clone(), cell: c.cell }).collect());
+    b.upval_names(f.captured.iter().map(|c| bc::debug::UpvalName { name: Rc::from(&*c.name), cell: c.cell }).collect());
     let cells: BTreeSet<Reg> = w.f.code.iter().filter_map(|i| match i.op {
         Op::NewCell { dst: r, .. } | Op::GetCell { cell: r, .. } | Op::SetCell { cell: r, .. } => Some(r),
         _ => None,
@@ -272,28 +349,56 @@ const TEMPS: usize = 4;
 /// does not fit. The registers from the last number on are for moves in and out of wide ones and for
 /// temporary values.
 fn place(w: &mut Work) -> Result<(Live, Assignment, usize), String> {
-    let (mut spill, mut limit, mut rebuilt) = (false, 256 - TEMPS, 0);
+    let (mut spill, mut raise, mut limit, mut rebuilt) = (false, false, 256 - TEMPS, 0);
+    // Only rebuilt calls change the code; the other retries keep its liveness and graph.
+    let mut known: Option<(Live, assign::Graph)> = None;
     loop {
         fold::cover(w);
-        let mut live = live::analyze(w)?;
-        live.show(&w.f.locals);
-        match assign::allocate(w, &live, limit, spill) {
+        let (live, graph) = match &known {
+            Some((live, graph)) => (live, graph),
+            None => {
+                let mut live = live::analyze(w)?;
+                live.show(&w.f.locals);
+                let graph = assign::graph(w, &live);
+                let (live, graph) = known.insert((live, graph));
+                (&*live, &*graph)
+            }
+        };
+        match assign::allocate(w, live, graph, limit, spill, raise) {
             Ok(assignment) => {
                 let free = if spill { limit } else { assignment.used };
-                return Ok((live, assignment, free));
+                return Ok((known.unwrap().0, assignment, free));
             }
             Err(Failure::Windows(bad)) => {
                 rebuilt += 1;
                 if rebuilt > w.f.code.len() + 8 { return Err("calls cannot be given windows".into()); }
                 fold::rebuild_calls(w, &bad)?;
+                known = None;
             }
             Err(Failure::Exhausted(why)) => {
-                if spill { return Err(why); }
-                spill = true;
-                limit = 256 - scratch_need(w, &live);
+                if !spill {
+                    spill = true;
+                    limit = 256 - scratch_need(w, live);
+                } else if !raise && raisable(w) {
+                    raise = true;
+                } else {
+                    return Err(why);
+                }
             }
         }
     }
+}
+
+/// Whether every operation that runs a frame above its registers can run raised: calls and
+/// constructions without open values, in a function that neither suspends nor catches for its
+/// whole frame.
+fn raisable(w: &Work) -> bool {
+    let f = &w.f;
+    f.frame_handler.is_none() && !f.traits.generator && !f.traits.asynchronous && w.anchors.is_empty() && w.outs.is_empty()
+        && f.code.iter().all(|i| match &i.op {
+            Op::TailCall { .. } | Op::ForInNext { .. } | Op::Yield { .. } => false,
+            op => op.open() == (false, false),
+        })
 }
 
 /// How many registers the widest instruction needs for the wide registers it uses.

@@ -98,12 +98,17 @@ pub struct Bound {
     modules: RefCell<Vec<(&'static Registered, View, Value)>>,
     /// Where records keep their fields, for each spelling of the field names.
     plans: [RecordCache; 2],
-    /// The shape a record result of a field list is born with, by the list's address.
-    shapes: RefCell<Vec<(usize, View, Rc<table::Shape>)>>,
+    /// Two static field lists can share a starting address but have different lengths.
+    shapes: RefCell<Vec<(&'static [Field], View, Rc<table::Shape>)>>,
+    /// Module constants never move to another index during a session.
+    /// Keep a lookup result, including absence, but no owned record value.
+    field_names: RefCell<Vec<(&'static str, Option<usize>)>>,
 }
 
 /// The most shapes of record results kept.
 const SHAPES: usize = 16;
+/// Bound the fallback cache even if many modules describe distinct records.
+const FIELD_NAMES: usize = 32;
 
 /// The engine context a native and its result conversions run with.
 pub struct Session {
@@ -179,6 +184,9 @@ fn status(r: Res<()>) -> u32 { r.err().unwrap_or(abi::TYPE) }
 fn native_word(bits: u32) -> Value { Value::plain(Word { tag: abi::NATIVE, aux: 0, bits: u64::from(bits) }) }
 
 fn same_text(ctx: &Context, v: &Value, s: &str) -> bool {
+    // Field names often fit in the word. Compare their existing bytes
+    // without first constructing a text buffer for the host lookup.
+    if let Some(short) = Short::of(v.word()) { return short.bytes() == s.as_bytes(); }
     ctx.text_raw(v).is_some_and(|t| t.bytes() == s.as_bytes())
 }
 
@@ -267,29 +275,88 @@ impl Context {
 
     /// A field name as a text: the program's own constant when it has one, so tables that get
     /// the field from the program and from a native share their shapes.
-    fn field_name(&self, name: &str) -> Res<Value> {
-        let found = self.state().module.constants.iter().find(|c| c.is_text() && same_text(self, c, name));
-        match found {
-            Some(c) => Ok(c.clone()),
+    /// Resolve against this module only. No guest allocation or property
+    /// access is allowed while a record's storage is borrowed.
+    fn field_index(&self, name: &'static str) -> Option<usize> {
+        let state = self.state();
+        let fields = &state.bound.field_names;
+        // The entire spelled name identifies the lookup. A static prefix
+        // can share the address of a longer field in another declaration.
+        let cached = fields.borrow().iter()
+            .find(|(prior, _)| core::ptr::eq(*prior, name)).map(|(_, index)| *index);
+        cached.unwrap_or_else(|| {
+            let at = state.module.constants.iter().position(|v|
+                v.is_text() && !text::is_symbol(v) && same_text(self, v, name));
+            let mut entries = fields.borrow_mut();
+            if entries.len() == FIELD_NAMES { entries.remove(0); }
+            if entries.try_reserve(1).is_ok() { entries.push((name, at)); }
+            at
+        })
+    }
+
+    fn field_name(&self, name: &'static str) -> Res<Value> {
+        // No cache borrow survives a possible allocation or collection.
+        match self.field_index(name) {
+            Some(at) => Ok(self.state().module.constants[at].clone()),
             None => self.new_text(name),
         }
     }
 
-    /// The shape of a record of `names` as `view` spells and builds them.
-    fn record_shape(&self, names: &'static [Field], view: View) -> Option<Rc<table::Shape>> {
-        let key = names.as_ptr() as usize;
-        let bound = &self.state().bound;
-        if let Some((.., shape)) = bound.shapes.borrow().iter().find(|(k, v, _)| *k == key && *v == view) {
-            return Some(shape.clone());
+    /// A dictionary has no reusable key-to-slot identity. Gather live
+    /// positive own data properties while the same table stays borrowed.
+    /// A miss, getter or conversion returns to the original binding in
+    /// declaration order. Never guess a default for an inherited name.
+    fn dictionary_floats<const N: usize>(
+        &self, on: &Value, t: &Table, view: View, fields: &'static [Field], plans: &RecordCache,
+    ) -> Option<[f64; N]> {
+        if t.kind != abi::OBJECT || t.weak != 0 || !t.keys.is_nil() || t.flags & table::BOXED != 0
+            || self.rules().has(Rules::FIELD_ROLES) || t.entries() < N { return None; }
+        let me = on.handle()?;
+        let source = crate::table::record::Source { shape: None, len: t.entries(), packed: false };
+        plans.gather(source, fields, |field| {
+            let at = self.field_index(view.spell(*field))?;
+            let name = &self.state().module.constants[at];
+            let (_, hint) = self.name_hint(name)?;
+            let (_, slot) = self.t_hint_at(t, me, name, hint).ok()??;
+            Some(slot)
+        }, |at| t.plain_value(at, None)?.as_num(), |_| None).map(|r| r.values)
+    }
+
+    fn named_record(&self, kind: u32, fields: impl Iterator<Item = Res<(Value, Value)>>) -> Res<Value> {
+        let record = self.new_table(Table::new(kind))?;
+        for field in fields {
+            let (key, value) = field?;
+            self.raw_set(&record, key, value)?;
         }
-        let mut spelled = Vec::new();
-        spelled.try_reserve_exact(names.len()).ok()?;
-        for f in names { spelled.push(self.field_name(view.spell(*f)).ok()?); }
-        let shape = self.t_shape_of(view.records, &spelled)?;
-        let mut shapes = bound.shapes.borrow_mut();
-        if shapes.len() >= SHAPES { shapes.remove(0); }
-        if shapes.try_reserve(1).is_ok() { shapes.push((key, view, shape.clone())); }
-        Some(shape)
+        Ok(record)
+    }
+
+    fn named_floats(&self, names: &'static [Field], view: View, values: &[f64]) -> Res<Option<Value>> {
+        let bound = &self.state().bound;
+        let known = bound.shapes.borrow().iter().find(|(k, v, _)| core::ptr::eq(*k, names) && *v == view)
+            .map(|(_, _, shape)| shape.clone());
+        let shape = if let Some(shape) = known { shape } else {
+            if self.t_root(view.records).is_none() || !Field::distinct_names(names, |f| view.spell(f)) {
+                return Ok(None);
+            }
+            let mut spelled = Vec::new();
+            if spelled.try_reserve_exact(names.len()).is_err() { return Ok(None); }
+            // Preparing a key can allocate or collect. From here on, finish
+            // this result exactly once, even if the shape tree is full.
+            for f in names { spelled.push(self.field_name(view.spell(*f))?); }
+            let Some(shape) = self.t_shape_of(view.records, &spelled) else {
+                let fields = spelled.into_iter().zip(values).map(|(key, &x)| Ok((key, Value::num(x))));
+                return self.named_record(view.records, fields).map(Some);
+            };
+            let mut shapes = bound.shapes.borrow_mut();
+            if shapes.len() >= SHAPES { shapes.remove(0); }
+            if shapes.try_reserve(1).is_ok() { shapes.push((names, view, shape.clone())); }
+            shape
+        };
+        let Some(fixed) = table::Fixed::filled(shape, values.iter().map(|&x| Value::num(x))) else {
+            return self.exhausted();
+        };
+        self.new_table_with(view.records, |t| t.use_fixed(fixed)).map(Some)
     }
 }
 
@@ -305,9 +372,17 @@ impl Host for Compiled {
     fn entry<N: Native<Self>>() -> Self::Entry { N::call }
 
     fn bind<'c, const N: usize>(cx: &'c Cx<'_>) -> Result<[Option<&'c Value>; N], u32> {
+        let positional = usize::from(cx.desc.max_pos);
+        // The registered descriptor certifies a required positional prefix.
+        // This only selects argument slots. Each generated conversion still
+        // checks its input, including a record's current fields and layout.
+        if cx.named.is_empty() && cx.args.len() == N && positional == N
+            && usize::from(cx.desc.min_pos) == N && cx.desc.params.len() == N
+        {
+            return Ok(core::array::from_fn(|i| Some(&cx.args[i])));
+        }
         let mut out = [None; N];
         let checked = cx.context.rules().has(Rules::CHECKED_ARITY);
-        let positional = usize::from(cx.desc.max_pos);
         for (i, p) in cx.desc.named().enumerate().take(N) {
             out[i] = match cx.args.get(i).filter(|_| i < positional) {
                 // Where an absent parameter is NIL, a NIL argument is absent too.
@@ -424,12 +499,27 @@ impl Host for Compiled {
     fn from_bool(_: &mut Session, b: bool) -> Value { Value::bool(b) }
     fn from_f64(_: &mut Session, x: f64) -> Value { Value::num(x) }
     fn from_int(s: &mut Session, n: i128) -> Result<Value, u32> {
+        // Several hosts use doubles. The binding's JS view selects the
+        // safe-integer contract, including in a mixed-language program.
+        if s.view.host() == "js" {
+            return match lumen_bind::hosts::Js::int_result(n) {
+                Ok(x) => Ok(Value::num(x)),
+                Err(message) => s.context().detail(abi::DOMAIN, &message),
+            };
+        }
         match i64::try_from(n) {
             Ok(n) => Ok(library::int_out(s.context(), n)),
             Err(_) => Self::from_bigint(s, BigInt::from_i128(n)),
         }
     }
     fn from_bigint(s: &mut Session, n: BigInt) -> Result<Value, u32> {
+        // Even a small explicit BigInt must retain its distinct type.
+        if s.context().rules().has(Rules::DISTINCT_BIGINTS) {
+            #[cfg(feature = "aot-bigint")]
+            return s.context().integer_value(n);
+            #[cfg(not(feature = "aot-bigint"))]
+            return s.context().detail(abi::DOMAIN, "BigInt results require aot-bigint");
+        }
         if let Some(k) = n.to_i64() { return Ok(library::int_out(s.context(), k)); }
         #[cfg(feature = "aot-bigint")]
         if !s.context().rules().has(Rules::DOUBLE_NUMBERS) { return s.context().integer_value(n); }
@@ -487,7 +577,7 @@ impl RecordHost for Compiled {
                 Some(abi::LIST | abi::TUPLE) => Sort::List,
                 Some(kind) if cx.view.reads(kind) => Sort::Record,
                 #[cfg(feature = "aot-bigint")]
-                _ if cx.context.big_value(v).is_some() => Sort::BigInt,
+                _ if cx.context.is_big(v) => Sort::BigInt,
                 _ => Sort::Other,
             },
         }
@@ -512,11 +602,8 @@ impl RecordHost for Compiled {
     fn record(s: &mut Session, names: &[Field], values: &[Value]) -> Result<Value, u32> {
         let ctx = s.context();
         if s.view.positional() { return ctx.new_list(abi::VALUE, library::cloned(ctx, values)?); }
-        let record = ctx.new_table(Table::new(s.view.records))?;
-        for (f, v) in names.iter().zip(values) {
-            ctx.raw_set(&record, ctx.field_name(s.view.spell(*f))?, v.clone())?;
-        }
-        Ok(record)
+        let fields = names.iter().zip(values).map(|(f, v)| Ok((ctx.field_name(s.view.spell(*f))?, v.clone())));
+        ctx.named_record(s.view.records, fields)
     }
 
     #[inline]
@@ -530,11 +617,20 @@ impl RecordHost for Compiled {
             })?;
             if floats.is_some() { return floats; }
         }
-        let kind = v.table_kind().filter(|&k| cx.view.reads(k))?;
-        if !cx.context.t_slots_answer(v, kind) { return None; }
+        // Role guards may refresh a prototype. Finish them before
+        // borrowing storage. Otherwise one borrow covers both the
+        // receiver kind and the live fields of the exact same object.
+        let roles = cx.context.rules().has(Rules::FIELD_ROLES);
+        if roles {
+            let kind = v.table_kind().filter(|&k| cx.view.reads(k))?;
+            if !cx.context.t_slots_answer(v, kind) { return None; }
+        }
         let plans = &cx.context.state().bound.plans[usize::from(cx.view.camel)];
         v.read_table(|t| {
-            let (shape, keys, slots) = t.fixed_fields()?;
+            if !cx.view.reads(t.kind) || (!roles && !cx.context.t_slots_answer(v, t.kind)) { return None; }
+            let Some((shape, keys, slots)) = t.fixed_fields() else {
+                return cx.context.dictionary_floats(v, t, cx.view, names, plans);
+            };
             plans.read(
                 shape,
                 names,
@@ -547,22 +643,16 @@ impl RecordHost for Compiled {
     }
 
     #[inline]
-    fn try_write_floats<const N: usize>(s: &mut Session, names: &'static [Field], values: [f64; N]) -> Option<Value> {
+    fn try_write_floats_checked<const N: usize>(s: &mut Session, names: &'static [Field], values: [f64; N]) -> Res<Option<Value>> {
         let ctx = s.context();
-        if names.len() != N { return None; }
+        if names.len() != N { return Ok(None); }
         if s.view.positional() {
             let mut items = Vec::new();
-            items.try_reserve_exact(N).ok()?;
+            if items.try_reserve_exact(N).is_err() { return ctx.exhausted(); }
             items.extend(values.iter().map(|&x| Value::num(x)));
-            return ctx.new_list(abi::VALUE, items).ok();
+            return ctx.new_list(abi::VALUE, items).map(Some);
         }
-        let shape = ctx.record_shape(names, s.view)?;
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(N).ok()?;
-        slots.extend(values.iter().map(|&x| Value::num(x)));
-        let mut table = Table::new(s.view.records);
-        table.use_fixed(table::Fixed::filled(shape, slots));
-        ctx.new_table(table).ok()
+        ctx.named_floats(names, s.view, &values)
     }
 }
 
@@ -582,3 +672,244 @@ impl IntoRet<Compiled> for Value {
 }
 
 impl lumen_bind::Elem for Value {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use image::tests::{with_module, with_names};
+
+    #[test]
+    fn js_integer_results_are_safe_numbers_or_range_errors() {
+        let rules = Rules::DOUBLE_NUMBERS.with(Rules::DISTINCT_BIGINTS);
+        let view = View::new(b"js", abi::OBJECT, true).unwrap();
+        let limit = (1i128 << 53) - 1;
+        with_names(rules, &[], |ctx| {
+            let mut session = Session::new(ctx, view);
+            for n in [-limit, 0, limit] {
+                let v = Compiled::from_int(&mut session, n).unwrap();
+                assert_eq!(v.tag(), abi::NUM);
+                assert_eq!(v.as_num(), Some(n as f64));
+            }
+        });
+        for n in [-limit - 1, limit + 1, i128::MIN, i128::MAX] {
+            with_names(rules, &[], |ctx| {
+                let mut session = Session::new(ctx, view);
+                assert!(Compiled::from_int(&mut session, n).is_err());
+                assert_eq!(ctx.pending.get(), abi::DOMAIN);
+            });
+        }
+    }
+
+    #[test]
+    fn explicit_bigint_results_keep_their_type_or_fail_when_unavailable() {
+        let rules = Rules::DOUBLE_NUMBERS.with(Rules::DISTINCT_BIGINTS);
+        with_names(rules, &[], |ctx| {
+            let mut session = Session::new(ctx, View::new(b"js", abi::OBJECT, true).unwrap());
+            #[cfg(feature = "aot-bigint")]
+            for n in [0, 7, -7, 1i128 << 53, i128::MIN, i128::MAX] {
+                let value = Compiled::from_bigint(&mut session, BigInt::from_i128(n)).unwrap();
+                assert_eq!(ctx.big_value(&value).and_then(|b| b.to_i128()), Some(n));
+            }
+            #[cfg(not(feature = "aot-bigint"))]
+            assert!(Compiled::from_bigint(&mut session, BigInt::from_i128(7)).is_err());
+        });
+    }
+
+    #[test]
+    fn record_results_binding_preserves_required_nil_defaulted_and_named_arguments() {
+        use lumen_bind::{Mode, Owner, Param, ParamKind, Ty};
+        const X: Param = Param {
+            name: "x", kind: ParamKind::PosOrKw, default: None, pass_undefined: false,
+            mode: Mode::Value, ty: || Ty::Any,
+        };
+        const Y: Param = Param { name: "y", ..X };
+        const REQUIRED: FnDesc = FnDesc {
+            name: "pair", explicit: None, renames: &[], only: &[], skip: &[], hints: &[], owner: Owner::None,
+            role: Role::Function, doc: None, params: &[X, Y], max_pos: 2, min_pos: 2,
+            flags: 0, rust_signature: "", scalar: None, ret: || Ty::Any,
+        };
+        static OPTIONAL: FnDesc = FnDesc { min_pos: 1, params: &[X, Param { default: Some("0"), ..Y }], ..REQUIRED };
+        with_names(Rules(0), &["y"], |ctx| {
+            let args = [Value::int(9), Value::NIL];
+            let mut cx = Cx {
+                context: ctx, view: View::new(b"js", abi::OBJECT, true).unwrap(), bits: abi::BOUND_NATIVE,
+                args: &args, this: &NOTHING, named: &[], desc: &REQUIRED, keep: RefCell::new(Vec::new()),
+            };
+            let full = Compiled::bind::<2>(&cx).unwrap();
+            assert!(core::ptr::eq(full[0].unwrap(), &args[0]) && core::ptr::eq(full[1].unwrap(), &args[1]));
+            cx.desc = &OPTIONAL;
+            assert!(Compiled::bind::<2>(&cx).unwrap()[1].is_none());
+            cx.desc = &REQUIRED;
+            cx.args = &args[..1];
+            assert!(Compiled::bind::<2>(&cx).unwrap()[1].is_none());
+            let named = [(ctx.constant(0).clone(), Value::int(7))];
+            cx.named = &named;
+            let fields = Compiled::bind::<2>(&cx).unwrap();
+            assert_eq!(fields[1].unwrap().as_index(), Some(7));
+        });
+    }
+
+    #[test]
+    fn record_results_finish_prepared_fields_when_a_shape_cannot_grow() {
+        static FIELDS: [Field; 2] = [Field::new("x", "x"), Field::new("last", "last")];
+        with_module(|ctx| {
+            let first = ctx.field_name("x").unwrap();
+            for i in 0..=u8::MAX {
+                let key = ctx.new_text(&format!("other{i}")).unwrap();
+                if ctx.t_shape_of(abi::OBJECT, &[first.clone(), key]).is_none() { break; }
+            }
+            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false).unwrap());
+            let record = Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().unwrap();
+            assert!(ctx.state().bound.shapes.borrow().is_empty());
+            for (field, expected) in FIELDS.iter().zip([1., 2.]) {
+                let key = ctx.field_name(field.snake).unwrap();
+                assert_eq!(ctx.raw_get(&record, &key).unwrap().unwrap().as_num(), Some(expected));
+            }
+            assert_eq!(ctx.pending.get(), 0);
+        });
+    }
+
+    #[test]
+    fn record_results_revalidate_unshaped_fields_with_each_host_spelling() {
+        static FIELDS: [Field; 2] = [Field::new("x_part", "xPart"), Field::new("y", "y")];
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["x_part", "xPart", "y"], |ctx| {
+            let record = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for i in [2, 0, 1] {
+                ctx.raw_set(&record, ctx.constant(i).clone(), Value::num(i as f64 + 1.)).unwrap();
+            }
+            assert_eq!(record.with_table(|t| t.dictionary()), Some(true));
+            let read = |camel: bool| {
+                let view = View::new(b"test", abi::OBJECT, camel).unwrap();
+                let plans = &ctx.state().bound.plans[usize::from(camel)];
+                record.read_table(|t| ctx.dictionary_floats::<2>(&record, t, view, &FIELDS, plans)).flatten()
+            };
+            assert_eq!(read(false), Some([1., 3.]));
+            assert_eq!(read(true), Some([2., 3.]));
+            let y = ctx.constant(2);
+            assert!(ctx.t_remove_own(&record, y).unwrap());
+            ctx.raw_set(&proto, y.clone(), Value::num(8.)).unwrap();
+            ctx.t_set_prototype(&record, proto).unwrap();
+            assert!(read(true).is_none());
+            assert_eq!(ctx.field(&record, y).unwrap().as_num(), Some(8.));
+            ctx.raw_set(&record, y.clone(), Value::num(9.)).unwrap();
+            assert_eq!(read(true), Some([2., 9.]));
+            ctx.raw_set(&record, y.clone(), ctx.new_text("11").unwrap()).unwrap();
+            assert!(read(false).is_none());
+            assert_eq!(ctx.pending.get(), 0);
+        });
+    }
+
+    #[test]
+    fn record_results_cache_the_complete_spelling_and_the_current_module_only() {
+        const NAME: &str = "range";
+        let prefix: &'static str = &NAME[..1];
+        for names in [["range", "r"], ["r", "range"]] {
+            with_names(Rules::default(), &names, |ctx| {
+                assert!(ctx.state().bound.field_names.borrow().is_empty());
+                for _ in 0..3 {
+                    for name in [prefix, NAME, "missing"] {
+                        let value = ctx.field_name(name).unwrap();
+                        assert!(same_text(ctx, &value, name));
+                        let at = names.iter().position(|&s| s == name);
+                        if let Some(i) = at {
+                            assert_eq!(ctx.state().module.constants[i].word(), value.word());
+                        }
+                        assert!(ctx.state().bound.field_names.borrow().iter()
+                            .any(|&(n, remembered)| n == name && remembered == at));
+                    }
+                }
+                assert_eq!(ctx.state().bound.field_names.borrow().len(), 3);
+            });
+        }
+    }
+
+    #[test]
+    fn record_results_match_the_whole_field_name() {
+        with_module(|ctx| {
+            for name in ["x", "x\0y", "xy", "radiusX", "diameter", "very_long_label"] {
+                let value = ctx.field_name(name).unwrap();
+                assert!(same_text(ctx, &value, name));
+                assert!(!same_text(ctx, &value, &name[1..]));
+                assert!(!same_text(ctx, &value, &format!("{name}_")));
+            }
+            assert!(!same_text(ctx, &Value::num(3.0), "3"));
+        });
+    }
+
+    #[test]
+    fn record_results_propagate_exhaustion_for_named_and_positional_records() {
+        static FIELDS: [Field; 2] = [Field::new("x", "x"), Field::new("y", "y")];
+        for kind in [abi::OBJECT, abi::VALUE] {
+            with_module(|ctx| {
+                let mut session = Session::new(ctx, View::new(b"test", kind, false).unwrap());
+                // Keep every remaining heap object rooted across the allocation poll.
+                let mut roots = Vec::new();
+                for _ in ctx.heap.live_objects()..i64::from(ctx.limits.0) {
+                    roots.push(ctx.new_table(Table::new(abi::OBJECT)).unwrap());
+                }
+                let result = Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]);
+                assert!(matches!(result, Err(RESOURCE)));
+                assert_eq!(ctx.pending.get(), ALLOCATION);
+                drop(roots);
+            });
+        }
+    }
+
+    #[test]
+    fn record_results_decline_before_allocating_fields() {
+        static FIELDS: [Field; 1] = [Field::new("a_long_uninterned_key", "aLongUninternedKey")];
+        with_module(|ctx| {
+            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false).unwrap());
+            let before = (ctx.heap.live_objects(), ctx.pace.get());
+            // The old hook has no error channel. Unsupported layouts and
+            // mismatched widths must also leave the fallback free to run.
+            assert!(Compiled::try_write_floats(&mut session, &FIELDS, [1.]).is_none());
+            assert!(Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().is_none());
+            session.view.records = abi::CLASS;
+            assert!(Compiled::try_write_floats_checked(&mut session, &FIELDS, [1.]).unwrap().is_none());
+            assert_eq!(ctx.pending.get(), 0);
+            assert_eq!((ctx.heap.live_objects(), ctx.pace.get()), before);
+        });
+    }
+
+    #[test]
+    fn record_results_distinguish_shared_prefixes() {
+        static AXES: [Field; 3] = [Field::new("x", "x"), Field::new("y", "y"), Field::new("z_axis", "zAxis")];
+        with_module(|ctx| {
+            for camel in [true, false] {
+                let view = View::new(b"test", abi::OBJECT, camel).unwrap();
+                let mut session = Session::new(ctx, view);
+                for short in [camel, !camel, camel] {
+                    let value = if short {
+                        Compiled::try_write_floats_checked(&mut session, &AXES[..2], [1., 2.])
+                    } else {
+                        Compiled::try_write_floats_checked(&mut session, &AXES, [1., 2., 3.])
+                    }.unwrap().unwrap();
+                    for (i, &field) in AXES.iter().enumerate() {
+                        let key = ctx.field_name(view.spell(field)).unwrap();
+                        let got = ctx.raw_get(&value, &key).unwrap();
+                        assert_eq!(got.and_then(|v| v.as_num()), (!short || i < 2).then_some((i + 1) as f64));
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn record_results_decline_colliding_spellings() {
+        static FIELDS: [Field; 2] = [Field::new("a_b", "aB"), Field::new("aB", "aB")];
+        with_module(|ctx| {
+            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false).unwrap());
+            assert!(Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().is_some());
+            session.view.camel = true;
+            assert!(Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().is_none());
+            assert_eq!(ctx.pending.get(), 0);
+            let record = Compiled::record(&mut session, &FIELDS, &[Value::num(1.), Value::num(2.)]).unwrap();
+            let key = ctx.field_name("aB").unwrap();
+            assert_eq!(ctx.raw_get(&record, &key).unwrap().unwrap().as_num(), Some(2.));
+        });
+    }
+}

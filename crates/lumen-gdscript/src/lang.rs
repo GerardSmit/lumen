@@ -140,6 +140,10 @@ pub struct Ic {
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic { key: 0, val: 0, kind: 0, tag: 0 };
+
+    fn is_empty(&self) -> bool {
+        self.kind == 0
+    }
 }
 
 const IC_FIELD: u8 = 1;
@@ -849,7 +853,7 @@ fn wait_on(rt: &mut Runtime, on: &Value, waiter: Value) {
 /// Call a coroutine function: run it on its own thread until it returns (its value) or awaits
 /// (a function state the caller can await).
 fn call_coroutine(rt: &mut Runtime, f: &GdFn, args: &[Value]) -> R<Value> {
-    let fv = Value::Func(alloc(ObjKind::Closure(GdFn { cl: Closure { proto: f.cl.proto.clone(), upvals: f.cl.upvals.clone() } })));
+    let fv = Value::Func(alloc(ObjKind::Closure(GdFn { cl: Closure::new(f.cl.proto.clone(), f.cl.upvals.clone()) })));
     let mut th = Box::new(VmThread::new());
     th.set_yieldable(true);
     th.set_max_depth(crate::runtime::MAX_DEPTH);
@@ -889,6 +893,7 @@ impl Lang for Runtime {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 3,
         nil_tag: 0,
+        null_tag: None,
         trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3,
         truth: &[Truth::False, Truth::Bool, Truth::Nonzero, Truth::Slow],
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
@@ -897,8 +902,9 @@ impl Lang for Runtime {
             offset: 0,
             wide: false,
             sticky: true,
+            quiet: false,
         }),
-        cell: Some(CellSpec { tag: T_CELL, offset: cell_offset }),
+        cell: Some(CellSpec { tag: T_CELL, offset: cell_offset, packed: None, kind: None, kind_class: lumen_vm::bytecode::jit::HEAP, class: lumen_vm::bytecode::jit::HEAP }),
         call: Some(CallSpec { tag: T_FUNC, kind: Some((kind_offset, 1)), closure: closure_offset }),
         int_tag: Some(2),
         num_ints: false,
@@ -949,7 +955,7 @@ impl Lang for Runtime {
             ArithOp::Sub => Some(a - b),
             ArithOp::Mul => Some(a * b),
             ArithOp::Div => Some(a / b),
-            ArithOp::Pow => Some(a.powf(b)),
+            ArithOp::Pow => Some(lumen_vm::bytecode::lang::power(a, b)),
             _ => None,
         }
     }

@@ -1,6 +1,6 @@
 //! Arbitrary-precision integers for modules whose rules promote on overflow
-//! ([`Rules::PROMOTE_INTEGERS`]). A big value is never one that fits INT, so
-//! equal numbers have one representation.
+//! ([`Rules::PROMOTE_INTEGERS`]) or have a distinct integer type. Keep a
+//! single unsigned limb in the word until an operation needs more precision.
 use super::*;
 use super::arith::mix;
 use core::cmp::Ordering;
@@ -15,7 +15,13 @@ const MOD: u32 = 5;
 const POW: u32 = 6;
 
 impl Context {
+    pub(super) fn is_big(&self, v: &Value) -> bool {
+        v.tag() == abi::BIG_UINT || v.payload().is_some_and(|p| p.try_borrow().is_ok_and(|g|
+            matches!(&g.kind, Kind::Dynamic(Object::Big(_)))))
+    }
+
     pub(super) fn big_value(&self, v: &Value) -> Option<BigInt> {
+        if v.tag() == abi::BIG_UINT { return Some(BigInt::from_u64(v.word().bits)); }
         let payload = v.payload()?;
         let guard = payload.try_borrow().ok()?;
         match &guard.kind {
@@ -24,12 +30,24 @@ impl Context {
         }
     }
 
-    /// An INT when the value fits one, else a big payload.
+    /// Promoting languages keep INT as their canonical small integer.
+    fn unsigned_integer(&self, n: u64) -> Value {
+        Value::plain(Word::unsigned_integer(n, self.distinct_bigints()))
+    }
+
     pub(super) fn integer_value(&self, value: BigInt) -> Res<Value> {
-        match value.to_i64() {
-            Some(i) if !self.distinct_bigints() => Ok(Value::int(i)),
-            _ => self.object(Object::Big(value)),
+        if let Some(n) = value.to_i128() {
+            if let Ok(u) = u64::try_from(n) { return Ok(self.unsigned_integer(u)); }
+            if !self.distinct_bigints() {
+                if let Ok(i) = i64::try_from(n) { return Ok(Value::int(i)); }
+            }
         }
+        self.object(Object::Big(value))
+    }
+
+    pub(super) fn big_float(&self, v: &Value) -> Option<f64> {
+        if v.tag() == abi::BIG_UINT { return Some(v.word().bits as f64); }
+        self.big_value(v).map(|n| n.to_f64())
     }
 
     pub(super) fn distinct_bigints(&self) -> bool { self.rules().has(Rules::DISTINCT_BIGINTS) }
@@ -50,13 +68,31 @@ impl Context {
 
     /// Arithmetic with a big operand. None when neither operand is big.
     pub(super) fn big_binary(&self, op: u32, a: &Value, b: &Value) -> Res<Option<Value>> {
+        if a.tag() == abi::BIG_UINT && b.tag() == abi::BIG_UINT {
+            let (x, y) = (a.word().bits, b.word().bits);
+            let limb = match op {
+                ADD => x.checked_add(y),
+                SUB => x.checked_sub(y),
+                MUL => x.checked_mul(y),
+                DIV if self.rules().has(Rules::TRUE_DIVISION) && !self.distinct_bigints() => None,
+                DIV | IDIV => x.checked_div(y),
+                MOD => x.checked_rem(y),
+                abi::ARITH_AND => Some(x & y),
+                abi::ARITH_OR => Some(x | y),
+                abi::ARITH_XOR => Some(x ^ y),
+                abi::ARITH_SHL if y < 64 => u64::try_from(u128::from(x) << y).ok(),
+                abi::ARITH_SHR | abi::ARITH_USHR if y < 64 => Some(x >> y),
+                _ => None,
+            };
+            if let Some(n) = limb { return Ok(Some(self.unsigned_integer(n))); }
+        }
         let (x, y) = (self.big_value(a), self.big_value(b));
         if x.is_none() && y.is_none() { return Ok(None); }
         if self.distinct_bigints() {
             return match (x, y) {
                 (Some(x), Some(y)) => self.big_op(op, &x, &y).map(Some),
                 _ => {
-                    let other = if self.big_value(a).is_some() { b } else { a };
+                    let other = if self.is_big(a) { b } else { a };
                     let joins = op == ADD && self.rules().has(Rules::ADD_TEXT) && other.is_text();
                     if joins || other.table_kind().is_some() { return Ok(None); }
                     self.detail(TYPE, "Cannot mix BigInt and other types, use explicit conversions")
@@ -130,10 +166,16 @@ impl Context {
         Some(self.integer_value(n.not()))
     }
 
-    pub(super) fn big_is_zero(&self, v: &Value) -> Option<bool> { self.big_value(v).map(|n| n.is_zero()) }
+    pub(super) fn big_is_zero(&self, v: &Value) -> Option<bool> {
+        if v.tag() == abi::BIG_UINT { return Some(v.word().bits == 0); }
+        self.big_value(v).map(|n| n.is_zero())
+    }
 
     /// Order of two values when either is big. The outer None means neither is.
     pub(super) fn big_cmp(&self, a: &Value, b: &Value) -> Option<Option<Ordering>> {
+        if a.tag() == abi::BIG_UINT && b.tag() == abi::BIG_UINT {
+            return Some(Some(a.word().bits.cmp(&b.word().bits)));
+        }
         let (x, y) = (self.big_value(a), self.big_value(b));
         let other = |v: &Value, big: &BigInt| -> Option<Ordering> {
             match v.tag() {
@@ -151,10 +193,11 @@ impl Context {
 
     /// Whether strict equality sees exactly one of the values as big.
     pub(super) fn big_mismatch(&self, a: &Value, b: &Value) -> bool {
-        self.distinct_bigints() && self.big_value(a).is_some() != self.big_value(b).is_some()
+        self.distinct_bigints() && self.is_big(a) != self.is_big(b)
     }
 
     pub(super) fn big_same(&self, a: &Value, b: &Value) -> Option<bool> {
+        if a.tag() == abi::BIG_UINT && b.tag() == abi::BIG_UINT { return Some(a.same(b)); }
         match (self.big_value(a), self.big_value(b)) {
             (None, None) => None,
             (Some(x), Some(y)) => Some(x == y),
@@ -163,15 +206,18 @@ impl Context {
     }
 
     pub(super) fn big_hash(&self, v: &Value) -> Option<u64> {
-        let (negative, words) = {
-            let big = self.big_value(v)?;
-            let (negative, words) = big.words();
-            (negative, words.to_vec())
-        };
+        if v.tag() == abi::BIG_UINT {
+            // The canonical magnitude of zero has no words.
+            let seed = mix(0x6269_67);
+            return Some(if v.word().bits == 0 { seed } else { mix(seed ^ v.word().bits) });
+        }
+        let big = self.big_value(v)?;
+        let (negative, words) = big.words();
         Some(words.iter().fold(mix(u64::from(negative) + 0x6269_67), |h, &w| mix(h ^ w)))
     }
 
     pub(super) fn big_text(&self, v: &Value) -> Option<alloc::string::String> {
+        if v.tag() == abi::BIG_UINT { return Some(alloc::string::ToString::to_string(&v.word().bits)); }
         self.big_value(v).map(|b| b.to_string_radix(10))
     }
 }
@@ -255,7 +301,12 @@ impl Context {
             I::ToBig => self.to_big(&arg(0)),
             I::BigAsIntN | I::BigAsUintN => {
                 let Some(bits) = arg(0).as_index().and_then(|b| u64::try_from(b).ok()) else { return self.raise(abi::DOMAIN) };
-                let n = self.integer_operand(&arg(1))?;
+                let operand = arg(1);
+                if id == I::BigAsUintN && operand.tag() == abi::BIG_UINT && self.distinct_bigints() {
+                    let mask = 1u64.checked_shl(bits.min(64) as u32).unwrap_or(0).wrapping_sub(1);
+                    return Ok(Value::plain(Word::big_uint(operand.word().bits & mask)));
+                }
+                let n = self.integer_operand(&operand)?;
                 if id == I::BigAsIntN { self.integer_value(n.as_int_n(bits)) } else {
                     match n.as_uint_n(bits) { Ok(r) => self.integer_value(r), Err(e) => self.big_error(e) }
                 }
@@ -265,7 +316,12 @@ impl Context {
     }
 
     fn to_big(&self, v: &Value) -> Res<Value> {
-        if self.big_value(v).is_some() { return Ok(v.clone()); }
+        if self.is_big(v) { return Ok(v.clone()); }
+        if self.distinct_bigints() {
+            if let Some(i) = v.as_index().and_then(|i| u64::try_from(i).ok()) {
+                return Ok(Value::plain(Word::big_uint(i)));
+            }
+        }
         if let Some(b) = v.as_bool() { return self.integer_value(BigInt::from_i64(i64::from(b))); }
         if let Some(i) = v.as_index() { return self.integer_value(BigInt::from_i64(i)); }
         if let Some(x) = v.as_num() {
@@ -324,4 +380,54 @@ fn prefixed(digits: &str, radix: u32) -> Option<(u32, alloc::string::String)> {
     }
     if separator && !rest.is_empty() { return None; }
     Some((radix, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+
+    #[test]
+    fn word_integers_keep_exact_type_hash_and_full_products() {
+        with_names(Rules::DISTINCT_BIGINTS, &[], |ctx| {
+            for n in [0, 1, 1 << 63, u64::MAX] {
+                let x = ctx.integer_value(BigInt::from_u64(n)).unwrap();
+                assert_eq!((x.tag(), x.word().bits), (abi::BIG_UINT, n));
+                let boxed = ctx.object(Object::Big(BigInt::from_u64(n))).unwrap();
+                assert_eq!(ctx.big_hash(&x), ctx.big_hash(&boxed));
+                assert_eq!(ctx.big_same(&x, &boxed), Some(true));
+                assert_eq!(ctx.big_cmp(&x, &boxed), Some(Some(Ordering::Equal)));
+                assert_eq!(ctx.big_is_zero(&x), Some(n == 0));
+                assert!(ctx.big_mismatch(&x, &Value::num(n as f64)));
+            }
+            let top = ctx.unsigned_integer(u64::MAX);
+            let one = ctx.unsigned_integer(1);
+            let product = ctx.big_binary(MUL, &top, &top).unwrap().unwrap();
+            assert_eq!(product.tag(), abi::REF);
+            let quotient = ctx.big_binary(DIV, &product, &top).unwrap().unwrap();
+            assert_eq!(quotient.tag(), abi::BIG_UINT);
+            assert_eq!(quotient.word().bits, u64::MAX);
+            let wide = ctx.big_binary(ADD, &top, &one).unwrap().unwrap();
+            assert_eq!(ctx.big_text(&wide).as_deref(), Some("18446744073709551616"));
+            let neg = ctx.big_binary(SUB, &one, &wide).unwrap().unwrap();
+            assert_eq!(ctx.big_text(&neg).as_deref(), Some("-18446744073709551615"));
+            for bits in [0, 1, 8, 63, 64, 65] {
+                let low = ctx.big_intrinsic(Intrinsic::BigAsUintN, &[Value::int(bits), top.clone()]).unwrap();
+                assert_eq!(low.tag(), abi::BIG_UINT);
+                assert_eq!(low.word().bits, 1_u64.checked_shl(bits as u32).unwrap_or(0).wrapping_sub(1));
+            }
+        });
+    }
+
+    #[test]
+    fn promotion_recovers_small_signed_integers_and_true_division() {
+        with_names(Rules::PROMOTE_INTEGERS.with(Rules::TRUE_DIVISION), &[], |ctx| {
+            let wide = ctx.promote(ADD, i64::MAX, 1).unwrap();
+            assert_eq!((wide.tag(), wide.word().bits), (abi::BIG_UINT, 1 << 63));
+            let small = ctx.big_binary(SUB, &wide, &wide).unwrap().unwrap();
+            assert_eq!((small.tag(), small.as_index()), (abi::INT, Some(0)));
+            let quotient = ctx.big_binary(DIV, &wide, &wide).unwrap().unwrap();
+            assert_eq!((quotient.tag(), quotient.as_num()), (abi::NUM, Some(1.0)));
+        });
+    }
 }

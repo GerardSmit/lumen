@@ -39,6 +39,13 @@ pub fn parse_script(src: &str, strict: bool) -> Result<Vec<Stmt>, ParseError> {
     parse_script_inner(src, strict, false, false, &[], lazy_bodies(), false)
 }
 
+/// [`parse_script`] for TypeScript, with the text and the positions [`parse_module_ts`] leaves.
+#[cfg(feature = "aot-dynamic")]
+pub(crate) fn parse_script_ts(src: &str) -> Result<Vec<Stmt>, ParseError> {
+    parse_script_impl(src, false, false, false, &[], lazy_bodies(), false, true, false, None)
+        .map(|(body, ..)| body)
+}
+
 /// Classic-script hosts need the parser's actual directive-prologue result,
 /// including later directives and escaped string literals.
 pub(crate) fn parse_classic_script(src: &str) -> Result<(Vec<Stmt>, bool), ParseError> {
@@ -515,6 +522,7 @@ pub(crate) fn parse_cjs_function_jsx(
         is_generator: false,
         is_async: false,
         is_method: false,
+        fields: None,
         is_fn_expr: true,
         source,
     })
@@ -1397,6 +1405,7 @@ impl Parser {
             Tok::Keyword(word) => format!("Unexpected token '{word}'"),
             Tok::Punct(p) => format!("Unexpected token '{p}'"),
             Tok::Regex(_) => "Unexpected regular expression".to_string(),
+            Tok::Data(text) => format!("Unexpected token '{}'", &text[..1]),
             Tok::Skim => "Unexpected token '{'".to_string(),
         }
     }
@@ -3734,6 +3743,10 @@ impl Parser {
                     .push(element.clone());
                 self.build_jsx(&element)
             }
+            Tok::Data(text) => {
+                self.advance();
+                Ok(Expr::Data(text.into_inner()))
+            }
             Tok::Regex(re) => {
                 self.advance();
                 let RegexTok { body, flags } = (*re).clone();
@@ -4424,6 +4437,7 @@ impl Parser {
             is_generator,
             is_async,
             is_method: false,
+            fields: None,
             is_fn_expr: is_expr,
             source: self.src_slice(start, self.prev_end()),
         };
@@ -4715,6 +4729,7 @@ impl Parser {
                 is_generator: false,
                 is_async: false,
                 is_method: false,
+                fields: None,
                 is_fn_expr: false,
                 source: FnSource::None,
             };
@@ -4921,6 +4936,7 @@ impl Parser {
             is_generator,
             is_async,
             is_method: true,
+            fields: None,
             is_fn_expr: false,
             source: self.src_slice(start, self.prev_end()),
         })
@@ -5448,6 +5464,7 @@ impl Parser {
                 is_generator: false,
                 is_async,
                 is_method: false,
+                fields: None,
                 is_fn_expr: false,
                 source: self.src_slice(start, self.prev_end()),
             }
@@ -5497,6 +5514,7 @@ impl Parser {
                 is_generator: false,
                 is_async,
                 is_method: false,
+                fields: None,
                 is_fn_expr: false,
                 source: self.src_slice(start, self.prev_end()),
             }

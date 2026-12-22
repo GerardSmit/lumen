@@ -43,7 +43,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let obj = self.slot_addr(insn.b());
         let (ordinary, packed) = if matches!(insn.op(), Some(Op::GetField | Op::SetField)) {
             let field = L::JIT_RECORD_FIELD.ok_or("no record field emitter")?;
-            let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+            let cells = self.p.ic(insn.ic());
             let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
             let Some(found) = field(&mut self.fb, cells, name, obj, slow, store) else {
                 self.fb.jump(slow, &[]);

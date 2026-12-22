@@ -13,6 +13,24 @@ use core::mem;
 #[cfg(feature = "aot-bind")]
 const QUICK_ARGS: usize = 8;
 
+/// Keep owned arguments across a host call, which can run guest code and
+/// move the frame. The common short calls only initialize and drop their
+/// own values. The maximum here is an inline storage limit, never an arity.
+#[cfg(feature = "aot-bind")]
+fn with_quick_args<T>(r: &Regs, first: u32, count: usize, call: impl FnOnce(&[Value]) -> T) -> T {
+    let get = |i: usize| r.get(first + i as u32);
+    match count {
+        0 => call(&[]),
+        1 => call(&[get(0)]),
+        2 => call(&core::array::from_fn::<_, 2, _>(get)),
+        3 => call(&core::array::from_fn::<_, 3, _>(get)),
+        _ => {
+            let args: [Value; QUICK_ARGS] = core::array::from_fn(|i| if i < count { get(i) } else { Value::NIL });
+            call(&args[..count])
+        }
+    }
+}
+
 /// Bodies a direct call cannot enter: they make a fiber or take named arguments.
 const GENERAL_BODY: u32 = abi::GENERATOR_BODY | abi::ASYNC_BODY | abi::COLLECT_NAMED;
 
@@ -346,6 +364,12 @@ impl Context {
 
     /// Remove the innermost activation and release its varargs and registers.
     pub(super) fn pop_activation(&self) {
+        self.pop_frame(false);
+    }
+
+    /// A RETURNED body cleared its registers and scratch. Once register
+    /// zero has been taken, only varargs below its base can still own values.
+    fn pop_frame(&self, returned: bool) {
         let state = self.state();
         let depth = state.activations.borrow().len();
         let traces = self.rules().has(Rules::TRACE_FRAMES);
@@ -355,9 +379,9 @@ impl Context {
             if state.activations.marked() >= depth { state.activations.set_marked(0); }
             if self.pending.get() != 0 && !shown { self.record_frame(activation.info); }
         }
-        let registers = usize::from(state.module.functions[activation.info as usize].registers);
         let (base, start) = (activation.base as usize, (activation.base - activation.varargs) as usize);
-        for cell in &state.stack[start..base + registers + SCRATCH] {
+        let end = if returned { base } else { base + usize::from(state.module.functions[activation.info as usize].registers) + SCRATCH };
+        for cell in &state.stack[start..end] {
             // SAFETY: inside the activation's range, which no reference points into now.
             drop(unsafe { mem::replace(&mut *cell.get(), Value::NIL) });
         }
@@ -392,11 +416,11 @@ impl Context {
 
     /// Record where the results of the call in progress go.
     #[cfg(feature = "aot-fiber")]
-    fn mark_site(&self, dest: u32, want: u32) {
+    pub(super) fn mark_site(&self, dest: u32, want: u32) {
         if let Some(a) = self.state().activations.borrow_mut().last_mut() { a.site = [dest, want]; }
     }
     #[cfg(not(feature = "aot-fiber"))]
-    fn mark_site(&self, _dest: u32, _want: u32) {}
+    pub(super) fn mark_site(&self, _dest: u32, _want: u32) {}
 
     /// Merge a bound receiver and bound arguments into the argument list,
     /// following wrappers to the closure that runs. Other values pass unchanged.
@@ -457,10 +481,10 @@ impl Context {
         }
     }
 
-    /// How a call from register `a` with `count` arguments enters `function` directly, moving its
-    /// arguments from register to register. `None` when the call needs the general path.
-    fn direct_entry(&self, function: &Value, a: u32, count: u32, has_receiver: bool) -> Option<Entry> {
-        let index = function.with_function(|f| (f.unbound() && f.defaults.is_empty()).then_some(f.index))??;
+    /// How a call from register `a`, or from a callback argument slice, enters
+    /// `function` directly. Only register calls use Entry::source.
+    fn direct_entry(&self, function: &Value, a: Option<u32>, count: u32, has_receiver: bool) -> Option<Entry> {
+        let index = function.with_function(Function::direct_index)??;
         let info = self.state().module.functions.get(index as usize)?;
         let body = info.body.get()?;
         let passes = has_receiver && info.flags & abi::METHOD_BODY != 0;
@@ -472,22 +496,49 @@ impl Context {
         if self.rules().has(Rules::CHECKED_ARITY) && (given < usize::from(info.required) || (given > params && !vararg)) { return None; }
         let bound = if vararg { given } else { given.min(params) };
         let size = usize::from(info.registers) + SCRATCH;
-        let first = if passes { a - 1 } else { a + 1 };
+        let first = a.map_or(0, |a| if passes { a - 1 } else { a + 1 });
         Some(Entry { body, info: index, size, params, given, bound, extra: bound.saturating_sub(params), first, passes })
     }
 
     /// Call the unbound closure in register `a` with arguments that match its parameters.
     /// `None` when the call needs the general path.
     fn call_direct(&self, r: &Regs, a: u32, count: u32, has_receiver: bool, want: u32) -> Option<Res<()>> {
-        let entry = r.peek(a, |f| self.direct_entry(f, a, count, has_receiver))?;
+        let entry = r.peek(a, |f| self.direct_entry(f, Some(a), count, has_receiver))?;
         self.enter_direct(r, a, want, entry)
     }
 
     /// Run the closure in register `a` as `entry` says, storing the results the call wants.
     /// `None` when an argument is missing or the stack has no room for the activation.
     fn enter_direct(&self, r: &Regs, a: u32, want: u32, entry: Entry) -> Option<Res<()>> {
+        if (0..entry.given).any(|i| r.word(entry.source(i)).tag == abi::HOLE) { return None; }
+        self.direct_frame(r.get(a), entry, Some([a, want]), |i| r.get(entry.source(i)),
+            |status| self.leave_direct(r, a, want, status))
+    }
+
+    /// A library callback has no receiver. An unbound method gets the NIL
+    /// prefix of call_free. Its caller has no register result site to record.
+    pub(super) fn direct_callback(&self, f: &Value, args: &[Value]) -> Option<Res<Value>> {
+        let entry = self.direct_entry(f, None, u32::try_from(args.len()).ok()?, true)?;
+        if self.state().constructing.get() || args.iter().any(|v| v.tag() == abi::HOLE) { return None; }
+        let prefix = usize::from(entry.passes);
+        let result = {
+            #[cfg(feature = "aot-fiber")]
+            let _boundary = self.native_boundary();
+            self.direct_frame(f.clone(), entry, None,
+                |i| if i < prefix { Value::NIL } else { args[i - prefix].clone() },
+                |status| self.finish_direct(status, true))?
+        };
+        Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
+    }
+
+    /// Enter an already checked, unbound closure. No input slice or caller
+    /// register is used as the frame. Only arguments bound by the body are copied.
+    fn direct_frame<T>(
+        &self, function: Value, entry: Entry, site: Option<[u32; 2]>,
+        argument: impl Fn(usize) -> Value, finish: impl FnOnce(u32) -> Res<T>,
+    ) -> Option<Res<T>> {
         let state = self.state();
-        if (0..entry.given).any(|i| r.word(entry.source(i)).tag == abi::HOLE) || !state.named.borrow().is_nil() { return None; }
+        if !state.named.borrow().is_nil() { return None; }
         let start = state.top();
         let base = start + entry.extra;
         let end = base + entry.size;
@@ -495,9 +546,9 @@ impl Context {
         Some(self.with_native_depth(|| {
             {
                 let mut activations = state.activations.borrow_mut();
-                if let Some(caller) = activations.last_mut() { caller.site = [a, want]; }
+                if let (Some(site), Some(caller)) = (site, activations.last_mut()) { caller.site = site; }
                 let activation = Activation {
-                    function: r.get(a), target: Value::NIL, base: base as u32, varargs: entry.extra as u32, given: entry.given as u32, info: entry.info, site: [0, 0],
+                    function, target: Value::NIL, base: base as u32, varargs: entry.extra as u32, given: entry.given as u32, info: entry.info, site: [0, 0],
                 };
                 if !activations.push(activation) { drop(activations); return self.exhausted(); }
             }
@@ -505,34 +556,52 @@ impl Context {
             for i in 0..entry.bound {
                 let target = if i < entry.params { base + i } else { start + (i - entry.params) };
                 // SAFETY: inside the range reserved above; the slot holds NIL.
-                drop(unsafe { mem::replace(&mut *self.slot(target), r.get(entry.source(i))) });
+                drop(unsafe { mem::replace(&mut *self.slot(target), argument(i)) });
             }
             self.clear_pack();
             let status = self.enter_body(entry.body, base, 0);
-            self.leave_direct(r, a, want, status)
+            finish(status)
         }))
     }
 
-    /// Finish a direct call whose body ended with `status`: pop its activation and store the
-    /// results the call wants. A suspended body keeps its activation.
-    fn leave_direct(&self, r: &Regs, a: u32, want: u32, status: u32) -> Res<()> {
+    /// A register result or None for a result pack. A callback would replace
+    /// the old pack with its single result and immediately take it again.
+    /// Preserve the clearing order without allocating that temporary vector.
+    fn finish_direct(&self, status: u32, callback: bool) -> Res<Option<Value>> {
         match status {
             crate::aot_abi::RETURNED => {
                 let base = self.state().activations.borrow().last().map_or(0, |top| top.base as usize);
                 // SAFETY: register 0 of the activation that returned.
                 let value = unsafe { mem::replace(&mut *self.slot(base), Value::NIL) };
-                self.pop_activation();
-                match want {
-                    1 => drop(value),
-                    2 => r.set(a, value),
-                    _ => { self.fill_pack(|pack| self.push(pack, value))?; self.deliver_pack(r, a, want); }
-                }
-                Ok(())
+                if callback { self.clear_pack(); }
+                self.pop_frame(true);
+                Ok(Some(value))
             }
-            OK => { self.pop_activation(); self.deliver_pack(r, a, want); Ok(()) }
+            OK => { self.pop_activation(); Ok(None) }
             SUSPENDED => Err(SUSPENDED),
             status => { self.pop_activation(); Err(status) }
         }
+    }
+
+    /// Keep a single result's pack capacity. Drop any surplus values only
+    /// after releasing the borrow and in the order used by call_value.
+    fn first_result(&self) -> Value {
+        let mut pack = self.state().pack.borrow_mut();
+        if pack.len() <= 1 { return pack.pop().unwrap_or(Value::NIL); }
+        let mut results = mem::take(&mut *pack);
+        drop(pack);
+        results.swap_remove(0)
+    }
+
+    /// Finish a direct call whose body ended with `status` and store the results the caller wants.
+    fn leave_direct(&self, r: &Regs, a: u32, want: u32, status: u32) -> Res<()> {
+        match self.finish_direct(status, false)? {
+            Some(value) if want == 1 => drop(value),
+            Some(value) if want == 2 => r.set(a, value),
+            Some(value) => { self.fill_pack(|pack| self.push(pack, value))?; self.deliver_pack(r, a, want); }
+            None => self.deliver_pack(r, a, want),
+        }
+        Ok(())
     }
 
     /// The general call of [`Service::Call`].
@@ -553,8 +622,8 @@ impl Context {
         if native.tag == abi::NATIVE && native.bits as u32 >= abi::BOUND_NATIVE && b != 0 && want <= 2 && !passes {
             let count = b as usize - 1;
             if count <= QUICK_ARGS {
-                let args: [Value; QUICK_ARGS] = core::array::from_fn(|i| if i < count { r.get(a + 1 + i as u32) } else { Value::NIL });
-                let value = match ctx.call_bound(native.bits as u32, &args[..count], &[]) { Ok(v) => v, Err(status) => return failed(status) };
+                let result = with_quick_args(r, a + 1, count, |args| ctx.call_bound(native.bits as u32, args, &[]));
+                let value = match result { Ok(v) => v, Err(status) => return failed(status) };
                 match want {
                     0 => ctx.fill_pack(|pack| ctx.push(pack, value))?,
                     2 => r.set(a, value),
@@ -567,7 +636,7 @@ impl Context {
             let first = if passes { [at, a + 1, a + 2] } else { [a + 1, a + 2, a + 3] };
             let count = b as usize - usize::from(!passes);
             if let Some(id) = first.get(..count).and_then(|_| Intrinsic::from_id(native.bits as u32)) {
-                if let Some(done) = ctx.quick_intrinsic(id, &r, &first[..count]) {
+                if let Some(done) = ctx.quick_intrinsic(id, &r, &first[..count], Some((a, want))) {
                     let value = match done { Ok(v) => v, Err(status) => return failed(status) };
                     match want {
                         0 => ctx.fill_pack(|pack| ctx.push(pack, value))?,
@@ -639,14 +708,45 @@ impl Context {
     fn call_cached(&self, r: &Regs, a: u32, count: u32, c: u32, site: usize) -> Option<Res<()>> {
         let (want, has_receiver) = (c & (abi::RECEIVER - 1), c & abi::RECEIVER != 0);
         let word = r.word(a);
-        let entry = self.state().calls.borrow().get(site)
+        let state = self.state();
+        let same = state.calls.borrow().get(site)
             .filter(|s| word.tag == abi::REF && s.function.tag() == abi::REF && s.function.word().bits == word.bits)
-            .and_then(|s| s.entry);
-        let Some(entry) = entry else {
-            self.learn_call(r, a, count, has_receiver, site);
-            return None;
-        };
-        self.enter_direct(r, a, want, entry)
+            .map(|s| (s.entry, s.conversion_epoch));
+        match same {
+            Some((Some(entry), _)) => return self.enter_direct(r, a, want, entry),
+            Some((None, epoch)) => {
+                // A failed argument guard needs the ordinary call. A
+                // watched write, even on an unrelated prototype, needs
+                // a fresh hook proof, not another callee identity.
+                let current = table::changes();
+                if current != epoch {
+                    let renewed = r.peek(a, |f| self.conversion_site(f));
+                    state.calls.borrow_mut()[site].conversion_epoch = current;
+                    state.activations.set_site(site, renewed.unwrap_or(abi::Site::EMPTY));
+                }
+            }
+            None => self.learn_call(r, a, count, has_receiver, site),
+        }
+        None
+    }
+
+    /// A native conversion can live behind a mutable call hook. Retain
+    /// the object and monitor every table that participates in lookup.
+    fn conversion_site(&self, f: &Value) -> Option<abi::Site> {
+        let numbers = self.rules().has(Rules::COERCES_TO_NUMBER);
+        #[cfg(feature = "aot-bigint")]
+        let big = self.distinct_bigints();
+        #[cfg(not(feature = "aot-bigint"))]
+        let big = false;
+        if !(numbers || big) || f.table_kind() != Some(abi::OBJECT) { return None; }
+        let hook = self.hook(f, Hook::Call)?.word();
+        let number = hook.bits == Intrinsic::NumberOf as u64 || hook.bits == Intrinsic::ToNumber as u64;
+        if hook.tag != abi::NATIVE || !(number || big && hook.bits == Intrinsic::ToBig as u64)
+            || !self.t_watch_call(f) { return None; }
+        let changes = table::changes();
+        (changes != u32::MAX).then_some(abi::Site {
+            body: f.word().bits, size: changes, spare: hook.bits as u32, ..abi::Site::EMPTY
+        })
     }
 
     /// Keep the closure in register `a` at call site `site`, with how a call enters it directly.
@@ -654,7 +754,8 @@ impl Context {
         const LEARNS: u32 = 4;
         let state = self.state();
         if state.calls.borrow().get(site).is_some_and(|s| s.learned >= LEARNS) { return; }
-        let entry = r.peek(a, |f| self.direct_entry(f, a, count, has_receiver));
+        let entry = r.peek(a, |f| self.direct_entry(f, Some(a), count, has_receiver));
+        let conversion = (entry.is_none() && count == 1).then(|| r.peek(a, |f| self.conversion_site(f))).flatten();
         let mut sites = state.calls.borrow_mut();
         if sites.len() <= site {
             let more = site + 1 - sites.len();
@@ -662,15 +763,12 @@ impl Context {
             sites.resize_with(site + 1, CallSite::default);
         }
         let learned = sites[site].learned + 1;
-        let function = if entry.is_some() { r.get(a) } else { Value::NIL };
-        let old = mem::replace(&mut sites[site], CallSite { function, entry, learned });
+        let function = if entry.is_some() || conversion.is_some() { r.get(a) } else { Value::NIL };
+        let conversion_epoch = conversion.map_or(0, |s| s.size);
+        let old = mem::replace(&mut sites[site], CallSite { function, entry, learned, conversion_epoch });
         drop(sites);
-        // Compiled code enters a callee itself only when the arguments, and a receiver it takes,
-        // fill its parameters.
-        let record = entry.filter(|e| e.extra == 0 && e.bound == e.given && e.given == count as usize + usize::from(e.passes))
-            .map_or(abi::Site::EMPTY, |e| abi::Site {
-                function: r.word(a).bits, body: e.body as usize as u64, size: e.size as u32, info: e.info, passes: u32::from(e.passes), spare: 0,
-            });
+        let record = entry.filter(|e| e.given == count as usize + usize::from(e.passes))
+            .map_or_else(|| conversion.unwrap_or(abi::Site::EMPTY), |e| e.site(r.word(a).bits));
         state.activations.set_site(site, record);
         drop(old);
     }
@@ -744,15 +842,22 @@ impl Context {
     /// Call a function value. The results are left in the pack.
     pub(super) fn enter(&self, function: Value, args: Vec<Value>) -> Res<()> { self.invoke(&function, args) }
 
-    pub(super) fn call_values(&self, f: &Value, args: Vec<Value>) -> Res<Vec<Value>> {
+    fn invoke_from_native(&self, f: &Value, args: Vec<Value>) -> Res<()> {
         #[cfg(feature = "aot-fiber")]
         let _boundary = self.native_boundary();
-        self.invoke(f, args)?;
+        self.invoke(f, args)
+    }
+
+    pub(super) fn call_values(&self, f: &Value, args: Vec<Value>) -> Res<Vec<Value>> {
+        self.invoke_from_native(f, args)?;
         Ok(self.take_pack())
     }
 
     /// Whether the function takes a receiver as its first argument.
     pub(super) fn wants_receiver(&self, f: &Value) -> bool {
+        // A built-in method looked up for a call is the intrinsic that takes its receiver first.
+        let word = f.word();
+        if word.tag == abi::NATIVE && word.bits & abi::NATIVE_METHOD != 0 { return true; }
         let Some((index, bound)) = f.with_function(|g| (g.index, !g.target.is_nil())) else { return false };
         !bound && self.state().module.functions.get(index as usize).is_some_and(|i| i.flags & abi::METHOD_BODY != 0)
             && f.with_function(|g| g.receiver.tag() == abi::HOLE) == Some(true)
@@ -768,8 +873,8 @@ impl Context {
     }
 
     pub(super) fn call_value(&self, f: &Value, args: Vec<Value>) -> Res<Value> {
-        let mut results = self.call_values(f, args)?;
-        Ok(if results.is_empty() { Value::NIL } else { results.swap_remove(0) })
+        self.invoke_from_native(f, args)?;
+        Ok(self.first_result())
     }
 
     /// Call with `named` as a map from parameter names to values. Names bind
@@ -1140,7 +1245,7 @@ impl Context {
     /// How compiled code or the runtime enters `init` directly, when it may: an unbound function
     /// without defaults whose body takes its parameters as they are.
     fn plan(&self, init: &Value) -> Option<Plan> {
-        let index = init.with_function(|f| (f.unbound() && f.defaults.is_empty()).then_some(f.index))??;
+        let index = init.with_function(Function::direct_index)??;
         let info = self.state().module.functions.get(index as usize)?;
         let body = info.body.get()?;
         if info.flags & (GENERAL_BODY | abi::VARARG) != 0 || info.only_named != 0 { return None; }
@@ -1277,21 +1382,8 @@ impl Context {
         let _boundary = self.native_boundary();
         let result = self.with_native_depth(|| {
             let start = self.push_construction(r, a, count, class, &object, &entry)?;
-            match self.enter_body(entry.body, start, 0) {
-                crate::aot_abi::RETURNED => {
-                    // SAFETY: register 0 of the activation that returned.
-                    let value = unsafe { mem::replace(&mut *self.slot(start), Value::NIL) };
-                    self.pop_activation();
-                    Ok(value)
-                }
-                OK => {
-                    self.pop_activation();
-                    let mut results = self.take_pack();
-                    Ok(if results.is_empty() { Value::NIL } else { results.swap_remove(0) })
-                }
-                SUSPENDED => Err(SUSPENDED),
-                status => { self.pop_activation(); Err(status) }
-            }
+            let status = self.enter_body(entry.body, start, 0);
+            self.finish_direct(status, false).map(|v| v.unwrap_or_else(|| self.first_result()))
         });
         Some(match result {
             Ok(result) if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) => Ok(result),
@@ -1321,22 +1413,7 @@ impl Context {
     /// returned `status`: pop its activation, and let what it returned replace the instance in
     /// `R(a)` where the rules say so.
     fn construct_leave(&self, r: &Regs, a: u32, status: u32) -> Res<()> {
-        let result = match status {
-            crate::aot_abi::RETURNED => {
-                let base = self.state().activations.borrow().last().map_or(0, |top| top.base as usize);
-                // SAFETY: register 0 of the activation that returned.
-                let value = unsafe { mem::replace(&mut *self.slot(base), Value::NIL) };
-                self.pop_activation();
-                value
-            }
-            OK => {
-                self.pop_activation();
-                let mut results = self.take_pack();
-                if results.is_empty() { Value::NIL } else { results.swap_remove(0) }
-            }
-            SUSPENDED => return Err(SUSPENDED),
-            status => { self.pop_activation(); return Err(status); }
-        };
+        let result = self.finish_direct(status, false)?.unwrap_or_else(|| self.first_result());
         if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { r.set(a, result); }
         Ok(())
     }
@@ -1690,7 +1767,7 @@ service! {
     }
     fn lumen_d1_capture(ctx, r, a, b, c, imm) {
         let cell = if imm == 0 { r.get(c) } else { ctx.upvalue(c)? };
-        let outcome = r.get(a).with_function(|f| match f.upvalues.get_mut(b as usize) {
+        let outcome = r.get(a).change_function(|f| match f.upvalues.get_mut(b as usize) {
             Some(slot) => Ok(mem::replace(slot, cell)),
             None => Err(cell),
         });
@@ -1739,8 +1816,7 @@ service! {
         Ok(())
     }
     fn lumen_d1_runs(ctx, r, a, b, c, imm) {
-        let same = r.peek(a, |v| v.with_function(|f| f.index == imm && f.receiver.tag() == abi::HOLE
-            && f.target.is_nil() && f.arguments.is_empty() && f.trailing.is_empty()));
+        let same = r.peek(a, |v| v.with_function(|f| f.index == imm && f.unbound()));
         if same == Some(true) { Ok(()) } else { Err(crate::aot_abi::UNSUPPORTED) }
     }
     fn lumen_d1_return(ctx, r, a, b, c, imm) {
@@ -1823,5 +1899,488 @@ service! {
     fn lumen_d1_unset(ctx, r, a, b, c, imm) {
         let name = ctx.display_plain(ctx.constant(imm), false)?;
         ctx.raise_with(abi::UNSET_NAME, abi::MSG_UNSET, vec![name])
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_callback;
+
+    unsafe extern "C" fn echo(ctx: *mut Context, base: *mut Word, _: u32) -> u32 {
+        // SAFETY: with_callback supplies four registers in the active context.
+        let (ctx, r) = unsafe { (&*ctx, Regs::new(base)) };
+        let state = ctx.state();
+        let given = if ctx.rules().has(Rules::CHECKED_ARITY) { 2 } else { 4 };
+        let extra = if state.module.functions[0].flags & abi::VARARG != 0 { given - 2 } else { 0 };
+        if !state.activations.borrow().last().is_some_and(|a| a.given == given && a.varargs == extra)
+            || r.word(0) != Word::NIL || r.word(2) != Word::NIL { return INVALID; }
+        r.set(0, r.take(1));
+        if !ctx.rules().has(Rules::CHECKED_ARITY) && state.activations.borrow().len() > 1 {
+            ctx.set_pack(vec![Value::int(-1)]);
+        }
+        crate::aot_abi::RETURNED
+    }
+
+    unsafe extern "C" fn packed(ctx: *mut Context, base: *mut Word, _: u32) -> u32 {
+        // SAFETY: with_callback supplies four registers in the active context.
+        let (ctx, r) = unsafe { (&*ctx, Regs::new(base)) };
+        r.set(3, Value::int(42));
+        match r.get(1).as_index() {
+            Some(0) => ctx.set_pack(Vec::new()),
+            Some(1) => ctx.set_pack(vec![Value::int(7)]),
+            Some(2) => ctx.set_pack(vec![Value::int(8), Value::int(9)]),
+            _ => return INVALID,
+        }
+        OK
+    }
+
+    fn cleared(ctx: &Context, start: usize, extra: usize) {
+        assert_eq!(ctx.state().top(), start);
+        for cell in &ctx.state().stack[start..start + extra + 4 + SCRATCH] {
+            // SAFETY: the callee has returned and these cells are above the stack top.
+            assert!(unsafe { &*cell.get() }.is_nil());
+        }
+    }
+
+    #[test]
+    fn callback_direct_keeps_caller_site_and_releases_varargs() {
+        for flags in [abi::METHOD_BODY, abi::METHOD_BODY | abi::VARARG] {
+            with_callback(Rules::default(), flags, echo, |ctx, f| {
+                ctx.push_activation(f.clone(), vec![Value::NIL, Value::int(1)]).unwrap();
+                let state = ctx.state();
+                state.activations.borrow_mut().last_mut().unwrap().site = [2, 3];
+                let top = state.top();
+                let item = ctx.new_text("callback text").unwrap();
+                let args = [item.clone(), Value::int(42), f.clone()];
+                let slow = ctx.call_free(&f, args.to_vec()).unwrap();
+                let fast = ctx.direct_callback(&f, &args).unwrap().unwrap();
+                assert!(slow.same(&item) && fast.same(&item));
+                assert!(state.pack.borrow().is_empty());
+                assert_eq!(state.activations.borrow().len(), 1);
+                assert_eq!(state.activations.borrow().last().unwrap().site, [2, 3]);
+                cleared(ctx, top, if flags & abi::VARARG != 0 { 2 } else { 0 });
+                ctx.pop_activation();
+            });
+        }
+    }
+
+    #[test]
+    fn callback_direct_guards_and_checked_argument_prefix() {
+        with_callback(Rules::CHECKED_ARITY, abi::METHOD_BODY, echo, |ctx, f| {
+            let args = [Value::int(13), Value::int(7), Value::int(42)];
+            let state = ctx.state();
+            ctx.set_pack(vec![Value::int(45)]);
+            assert!(ctx.direct_callback(&f, &[]).is_none());
+            assert!(ctx.direct_callback(&f, &args).is_none());
+            assert!(ctx.direct_callback(&f, &[Value::HOLE]).is_none());
+            state.constructing.set(true);
+            assert!(ctx.direct_callback(&f, &args[..1]).is_none());
+            state.constructing.set(false);
+            state.named.replace(Value::int(2));
+            assert!(ctx.direct_callback(&f, &args[..1]).is_none());
+            assert_eq!(state.named.take().word(), Word::int(2));
+            assert_eq!(state.pack.borrow()[0].word(), Word::int(45));
+            assert_eq!(library::call_with(ctx, &f, &args).unwrap().word(), Word::int(13));
+            f.change_function(|g| g.defaults.push(Value::int(5))).unwrap();
+            assert!(ctx.direct_callback(&f, &args[..1]).is_none());
+            f.change_function(|g| { g.defaults.clear(); g.receiver = Value::int(3); }).unwrap();
+            assert!(ctx.direct_callback(&f, &args[..1]).is_none());
+            assert_eq!(state.top(), 0);
+        });
+    }
+
+    #[test]
+    fn callback_direct_identity_changes_with_binding_or_defaults() {
+        with_callback(Rules::default(), 0, echo, |_, f| {
+            let marker = || f.with_function(|g| g.captures.length).unwrap();
+            let id = f.with_function(|g| abi::closure_marker(g.index, g.upvalues.len() as u16)).unwrap();
+            assert_eq!(marker(), id);
+            f.change_function(|g| g.receiver = Value::NIL).unwrap();
+            assert_eq!(marker(), 0);
+            f.change_function(|g| { g.receiver = Value::HOLE; g.arguments.push(Value::int(2)); }).unwrap();
+            assert_eq!(marker(), 0);
+            f.change_function(|g| { g.arguments.clear(); g.trailing.push(Value::int(3)); }).unwrap();
+            assert_eq!(marker(), 0);
+            f.change_function(|g| { g.trailing.clear(); g.target = Value::int(4); }).unwrap();
+            assert_eq!(marker(), 0);
+            f.change_function(|g| { g.target = Value::NIL; g.defaults.push(Value::int(5)); }).unwrap();
+            assert_eq!(marker(), 0);
+            f.change_function(|g| { g.defaults.clear(); g.fields = Value::int(8); }).unwrap();
+            assert_eq!(marker(), id);
+        });
+    }
+
+    #[test]
+    fn callback_direct_preserves_pack_and_error_exits() {
+        with_callback(Rules::default(), 0, packed, |ctx, f| {
+            let item = ctx.new_text("retained argument").unwrap();
+            for (count, expected) in [(0, Word::NIL), (1, Word::int(7)), (2, Word::int(8))] {
+                let first = ctx.direct_callback(&f, &[item.clone(), Value::int(count)]).unwrap().unwrap();
+                assert_eq!(first.word(), expected);
+                assert!(ctx.state().pack.borrow().is_empty());
+                if count == 1 { assert!(ctx.state().pack.borrow().capacity() >= 1); }
+                cleared(ctx, 0, 0);
+            }
+            assert_eq!(ctx.direct_callback(&f, &[item, Value::int(-1)]).unwrap().err(), Some(INVALID));
+            cleared(ctx, 0, 0);
+        });
+    }
+
+    #[test]
+    fn callback_direct_shares_register_call_teardown() {
+        with_callback(Rules::default(), abi::METHOD_BODY, echo, |ctx, f| {
+            let mut cells = [Value::NIL, f, Value::int(23), Value::int(42), Value::int(7)];
+            // SAFETY: all five caller slots live across the register calls.
+            let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            let c = abi::RECEIVER | 2;
+            assert!(ctx.call_cached(&r, 1, 3, c, 0).is_none());
+            ctx.call_cached(&r, 1, 3, c, 0).unwrap().unwrap();
+            assert_eq!(r.word(1), Word::int(23));
+            assert_eq!(r.word(2), Word::int(23));
+            cleared(ctx, 0, 0);
+        });
+    }
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+    use Intrinsic as I;
+
+    fn with_regs(rules: Rules, test: impl FnOnce(&Context, &Regs)) {
+        with_names(rules, &[], |ctx| {
+            let mut frame = [Value::NIL, Value::NIL, Value::NIL, Value::NIL];
+            // SAFETY: this test owns all four register slots for the full call.
+            let r = unsafe { Regs::new(frame.as_mut_ptr().cast()) };
+            test(ctx, &r);
+        });
+    }
+
+    #[test]
+    fn register_conversion_revalidates_epochs_without_exhausting_identities() {
+        use crate::managed::dynamic::image::tests::with_hooks;
+        let rules = Rules::COERCES_TO_NUMBER.with(Rules::PROTOTYPE_FIELD);
+        with_hooks(rules, &["call"], &[], &[(Hook::Call, 0)], |ctx| {
+            let f = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = ctx.constant(0).clone();
+            let native = |i: I| Value::plain(Word::native(i as u32));
+            ctx.raw_set(&f, key.clone(), native(I::NumberOf)).unwrap();
+            let mut frame = [f.clone(), Value::NIL];
+            // SAFETY: this test owns both registers throughout the call.
+            let r = unsafe { Regs::new(frame.as_mut_ptr().cast()) };
+            let record = || {
+                // SAFETY: no compiled code or service writes during inspection.
+                unsafe { (&*ctx.state().activations.sites.get())[0] }
+            };
+            for _ in 0..10 {
+                table::changed();
+                assert!(ctx.call_cached(&r, 0, 1, 2, 0).is_none());
+                let site = record();
+                assert_eq!((site.body, site.spare), (f.word().bits, I::NumberOf as u32));
+                assert_eq!(site.size, table::changes());
+                assert_eq!(ctx.state().calls.borrow()[0].learned, 1);
+            }
+            ctx.raw_set(&f, key.clone(), native(I::Throw)).unwrap();
+            assert!(ctx.call_cached(&r, 0, 1, 2, 0).is_none());
+            assert_eq!(record().body, 0);
+            ctx.raw_set(&f, key, native(I::ToNumber)).unwrap();
+            assert!(ctx.call_cached(&r, 0, 1, 2, 0).is_none());
+            assert_eq!(record().spare, I::ToNumber as u32);
+            r.set(0, Value::NIL);
+            assert!(ctx.call_cached(&r, 0, 1, 2, 0).is_none());
+            assert_eq!(ctx.state().calls.borrow()[0].learned, 2);
+            assert_eq!(record().body, 0);
+        });
+    }
+
+    #[test]
+    fn register_push_reloads_length_and_preserves_element_identity() {
+        with_regs(Rules::DOUBLE_NUMBERS, |ctx, r| {
+            let list = ctx.new_list(abi::LIST, vec![]).unwrap();
+            let record = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            r.set(0, list.clone());
+            r.set(1, record.clone());
+            for n in 1..=40 {
+                let value = ctx.quick_intrinsic(I::ListPush, r, &[0, 1], None).unwrap().unwrap();
+                assert_eq!(value.word(), Word::num(f64::from(n)));
+                assert!(ctx.get(&list, &Value::int(i64::from(n) - 1)).unwrap().same(&record));
+                assert_eq!(ctx.length(&list).unwrap(), n as usize);
+            }
+            assert!(list.read_table(|t| t.items.iter().all(|v| v.same(&record))).unwrap());
+            list.with_table(|t| t.flags |= table::WATCHED);
+            let before = table::changes();
+            assert_eq!(ctx.quick_intrinsic(I::ListPush, r, &[0, 1], None).unwrap().unwrap().as_index(), Some(41));
+            assert_ne!(before, table::changes());
+            assert_eq!(ctx.length(&list).unwrap(), 41);
+            r.set(0, record);
+            assert!(ctx.quick_intrinsic(I::ListPush, r, &[0, 1], None).is_none());
+        });
+    }
+
+    #[test]
+    fn register_map_read_borrows_inputs_and_keeps_only_the_selected_result() {
+        with_regs(Rules(0), |ctx, r| {
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            let key = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let value = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.set(&map, key.clone(), value.clone()).unwrap();
+            r.set(0, map.clone());
+            r.set(1, key.clone());
+            r.set(2, Value::int(901));
+            let hit = ctx.quick_intrinsic(I::MapGet, r, &[0, 1], None).unwrap().unwrap();
+            assert!(hit.same(&value));
+            ctx.set(&map, key.clone(), Value::int(7)).unwrap();
+            let get = || ctx.quick_intrinsic(I::MapGetOr, r, &[0, 1, 2], None).unwrap().unwrap();
+            assert_eq!(get().word(), Word::int(7));
+            ctx.remove(&map, &key).unwrap();
+            assert_eq!(get().word(), Word::int(901));
+            assert!(r.get(0).same(&map) && r.get(1).same(&key) && hit.same(&value));
+            ctx.set(&map, map.clone(), Value::int(5)).unwrap();
+            assert_eq!(ctx.quick_intrinsic(I::MapGet, r, &[0, 0], None).unwrap().unwrap().word(), Word::int(5));
+            ctx.remove(&map, &map).unwrap();
+        });
+    }
+
+    #[cfg(feature = "aot-bind")]
+    #[test]
+    fn register_bound_args_survive_reentry_and_keep_only_the_requested_range() {
+        with_names(Rules(0), &[], |ctx| {
+            let value = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let mut frame: [Value; QUICK_ARGS + 1] = core::array::from_fn(|_| Value::NIL);
+            // SAFETY: this test owns the full frame up to the inline limit.
+            let r = unsafe { Regs::new(frame.as_mut_ptr().cast()) };
+            for count in 0..=QUICK_ARGS {
+                r.set(0, Value::int(42));
+                for i in 1..=count { r.set(i as u32, if i == 1 { value.clone() } else { Value::int(i as i64) }); }
+                let length = with_quick_args(&r, 1, count, |args| {
+                    for i in 1..=count { r.set(i as u32, Value::NIL); }
+                    if count != 0 { assert!(args[0].same(&value)); }
+                    for (i, v) in args.iter().enumerate().skip(1) { assert_eq!(v.as_index(), Some(i as i64 + 1)); }
+                    args.len()
+                });
+                assert_eq!(length, count);
+                assert_eq!(r.word(0), Word::int(42));
+            }
+        });
+    }
+
+    #[test]
+    fn register_math_matches_the_tagged_library_results() {
+        with_regs(Rules(0), |ctx, r| {
+            let check = |id, args: &[Word]| {
+                for (i, &v) in args.iter().enumerate() { r.set(i as u32, Value::plain(v)); }
+                let at = &[0, 1, 2][..args.len()];
+                let expected = ctx.intrinsic(id, at.iter().map(|&i| r.get(i)).collect()).unwrap();
+                let got = ctx.quick_intrinsic(id, r, at, None).unwrap().unwrap();
+                assert_eq!(got.word(), expected.word());
+            };
+            for n in [-0.0, 1.25, f64::INFINITY, f64::from_bits(0x7ff8_0000_0000_0001)] {
+                for id in [I::Sin, I::Cos, I::Round, I::Tanh, I::Sqrt, I::IsInteger] {
+                    check(id, &[Word::num(n)]);
+                }
+                check(I::Min, &[Word::num(0.0), Word::num(n)]);
+                check(I::MultiplyInt32, &[Word::num(n), Word::int32(-7)]);
+            }
+            check(I::Abs, &[Word::int32(-2)]);
+            check(I::Hypot, &[Word::float32(-3.0), Word::int(4), Word::num(12.0)]);
+            check(I::ToFloat32, &[Word::num(-0.0)]);
+            check(I::Max, &[Word::int32(2), Word::int(2), Word::float32(2.0)]);
+            check(I::Min, &[Word::int(9_007_199_254_740_993), Word::int(9_007_199_254_740_992)]);
+        });
+    }
+
+    #[test]
+    fn text_unit_calls_match_library_indices_tags_and_pack() {
+        use crate::aot_abi::{BYTES, CODE_POINTS, FROM_END, ONE_BASED, UTF16, ZERO_BASED};
+        for (policy, mode, index) in [
+            (ZERO_BASED, UTF16, Word::num(-0.0)),
+            (ZERO_BASED, UTF16, Word::num(2.0)),
+            (ONE_BASED, CODE_POINTS, Word::int(1)),
+            (FROM_END, BYTES, Word::int32(-1)),
+        ] {
+            let rules = Rules::new(policy, mode, abi::NumberFormat::Shortest).with(Rules::DOUBLE_NUMBERS);
+            with_regs(rules, |ctx, r| {
+                for s in ["aZ\0", "abcdefghij", "café"] {
+                    r.set(0, ctx.new_text(s).unwrap());
+                    r.set(1, Value::native_method(I::TextUnitAt as u32));
+                    r.set(2, Value::plain(index));
+                    let expected = ctx.intrinsic(I::TextUnitAt, vec![r.get(0), r.get(2)]).unwrap().word();
+                    if mode != BYTES && !s.is_ascii() {
+                        assert!(ctx.quick_intrinsic(I::TextUnitAt, r, &[0, 2], Some((1, 2))).is_none());
+                        continue;
+                    }
+                    let value = ctx.quick_intrinsic(I::TextUnitAt, r, &[0, 2], Some((1, 2))).unwrap().unwrap();
+                    assert_eq!(value.word(), expected);
+                    ctx.set_pack(vec![Value::int(42)]);
+                    ctx.state().spread.set(true);
+                    ctx.state().native.set(I::Cos as u32);
+                    let receiver = r.word(0);
+                    ctx.call_any(r, 1, 2, abi::RECEIVER | 2, 0).unwrap();
+                    assert_eq!(r.word(1), expected);
+                    assert_eq!(r.word(0), receiver);
+                    assert_eq!(r.word(2), index);
+                    assert!(ctx.state().pack.borrow().is_empty());
+                    assert!(!ctx.state().spread.get());
+                    assert_eq!(ctx.state().native.get(), I::TextUnitAt as u32);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn surplus_identity_does_not_authorize_an_ordinary_frame_copy() {
+        unsafe extern "C" fn body(_: *mut Context, _: *mut Word, _: u32) -> u32 { 0 }
+        let base = Entry { body, info: 9, size: 12, params: 1, given: 1, bound: 1, extra: 0, first: 3, passes: true };
+        let bits = 0x1234_5678;
+        assert_eq!(base.site(bits).function, bits);
+        for entry in [Entry { given: 2, ..base }, Entry { given: 2, bound: 2, extra: 1, ..base }] {
+            let site = entry.site(bits);
+            assert_ne!(site.function, bits);
+            assert_eq!(site.function & !abi::Site::IDENTITY_ONLY, bits);
+            assert_eq!((site.info, site.passes), (9, 1));
+        }
+    }
+
+    #[test]
+    fn text_unit_single_result_and_range_follow_module_rules() {
+        use crate::aot_abi::{UTF16, ZERO_BASED};
+        let common = Rules::new(ZERO_BASED, UTF16, abi::NumberFormat::Shortest);
+        let js = common.with(Rules::DOUBLE_NUMBERS).with(Rules::SINGLE_TEXT_UNIT);
+        for rules in [common, js] {
+            with_regs(rules, |ctx, _| {
+                let read = |i| ctx.dispatch(I::TextUnitAt, vec![
+                    ctx.new_text("abc").unwrap(), Value::num(i), Value::int(2),
+                ]).unwrap().word();
+                if rules.has(Rules::SINGLE_TEXT_UNIT) {
+                    assert_eq!(read(1.0), Word::num(98.0));
+                    assert!(!ctx.state().spread.get());
+                    assert!(ctx.state().pack.borrow().is_empty());
+                    let miss = read(3.0);
+                    assert_eq!(miss.tag, abi::NUM);
+                    assert!(f64::from_bits(miss.bits).is_nan());
+                } else {
+                    assert_eq!(read(1.0), Word::int(98));
+                    assert!(ctx.state().spread.get());
+                    let both: Vec<_> = ctx.state().pack.borrow().iter().map(Value::word).collect();
+                    assert_eq!(both, [Word::int(98), Word::int(99)]);
+                    // A single-result intrinsic drains the same range.
+                    let first = ctx.intrinsic(I::TextUnitAt, vec![
+                        ctx.new_text("abc").unwrap(), Value::num(1.0), Value::int(2),
+                    ]).unwrap();
+                    assert_eq!(first.word(), Word::int(98));
+                    assert!(ctx.state().pack.borrow().is_empty());
+                    assert!(!ctx.state().spread.get());
+                    let miss = ctx.intrinsic(I::TextUnitAt,
+                        vec![ctx.new_text("abc").unwrap(), Value::int(3)]).unwrap();
+                    assert!(miss.is_nil());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn text_unit_misses_preserve_state_and_general_dispatch() {
+        use crate::aot_abi::{BYTES, UTF16, ZERO_BASED};
+        let rules = Rules::new(ZERO_BASED, UTF16, abi::NumberFormat::Shortest).with(Rules::COERCES_TO_NUMBER);
+        with_regs(rules, |ctx, r| {
+            let miss = |at: &[u32], site| assert!(ctx.quick_intrinsic(I::TextUnitAt, r, at, site).is_none());
+            let method = Value::native_method(I::TextUnitAt as u32);
+            let site = Some((1, 2));
+            ctx.set_pack(vec![Value::int(42)]);
+            ctx.state().spread.set(true);
+            ctx.state().native.set(I::Cos as u32);
+            r.set(0, ctx.new_text("abc").unwrap());
+            r.set(2, Value::int(1));
+            for other in [Value::plain(Word::native(I::TextUnitAt as u32)), Value::native_method(I::Length as u32)] {
+                r.set(1, other);
+                miss(&[0, 2], site);
+            }
+            r.set(1, method.clone());
+            for other in [None, Some((1, 0)), Some((1, 1)), Some((1, 3))] { miss(&[0, 2], other); }
+            for at in [&[0][..], &[0, 2, 3], &[2, 3], &[0, 3]] { miss(at, site); }
+            for i in [Value::int(3), Value::int(-1), Value::num(1.5), Value::num(f64::NAN), Value::NIL, Value::bool(true)] {
+                r.set(2, i);
+                miss(&[0, 2], site);
+            }
+            r.set(2, Value::int(1));
+            let part = ctx.new_text(&"xy".repeat(80)).unwrap();
+            let lazy = ctx.concat(&[part.clone(), part]).unwrap();
+            assert_eq!(lazy.with_text(|t| t.buffer.is_cons()), Some(true));
+            let symbol = text::to_symbol(ctx, &[ctx.new_text("ab").unwrap()]).unwrap();
+            for v in [Value::int(12), Value::short(BYTES, b"abc").unwrap(), ctx.new_text("éa").unwrap(),
+                symbol, lazy, ctx.new_text("a😀abcdefgh").unwrap()] {
+                r.set(0, v);
+                miss(&[0, 2], site);
+            }
+            assert_eq!(ctx.state().pack.borrow()[0].word(), Word::int(42));
+            assert!(ctx.state().spread.get());
+            assert_eq!(ctx.state().native.get(), I::Cos as u32);
+            ctx.call_any(r, 1, 2, abi::RECEIVER | 2, 0).unwrap();
+            assert_eq!(r.word(1), Word::int(0xd83d));
+            r.set(0, ctx.new_text("abc").unwrap());
+            r.set(1, method);
+            r.set(2, Value::num(1.5));
+            ctx.call_any(r, 1, 2, abi::RECEIVER | 2, 0).unwrap();
+            assert_eq!(r.word(1), Word::int(98));
+        });
+    }
+
+    #[test]
+    fn numeric_misses_leave_coercions_and_iterables_to_the_library() {
+        with_regs(Rules::COERCES_TO_NUMBER.with(Rules::TEXT_TO_NUMBER), |ctx, r| {
+            r.set(1, Value::int(1));
+            ctx.state().spread.set(true);
+            ctx.state().native.set(I::Cos as u32);
+            for v in [Value::NIL, Value::HOLE, Value::NULL, Value::bool(true), Value::short(0, b"0").unwrap()] {
+                r.set(2, v);
+                assert!(ctx.quick_intrinsic(I::Min, r, &[1, 2], None).is_none());
+            }
+            assert!(ctx.quick_intrinsic(I::Sin, r, &[], None).is_none());
+            assert!(ctx.quick_intrinsic(I::Sin, r, &[1, 1], None).is_none());
+            assert!(ctx.quick_intrinsic(I::Pow, r, &[1], None).is_none());
+            assert!(ctx.quick_intrinsic(I::Modf, r, &[1], None).is_none());
+            assert!(ctx.state().spread.get());
+            assert_eq!(ctx.state().native.get(), I::Cos as u32);
+            r.set(1, Value::plain(Word::native(I::Sin as u32)));
+            ctx.call_any(r, 1, 2, 2, 0).unwrap();
+            assert_eq!(r.word(1), Word::num(0.0));
+            r.set(2, ctx.new_list(abi::LIST, vec![Value::int(4), Value::int(1)]).unwrap());
+            assert!(ctx.quick_intrinsic(I::Min, r, &[2], None).is_none());
+            assert_eq!(ctx.intrinsic(I::Min, vec![r.get(2)]).unwrap().word(), Word::int(1));
+        });
+    }
+
+    #[test]
+    fn numeric_calls_preserve_pack_receiver_and_domain_rules() {
+        with_regs(Rules::INTEGRAL_ROUNDING.with(Rules::MATH_DOMAIN_ERRORS), |ctx, r| {
+            ctx.set_pack(vec![Value::int(42)]);
+            r.set(0, Value::num(-1.25));
+            for want in [0, 1] {
+                assert!(ctx.quick_intrinsic(I::Floor, r, &[0], Some((1, want))).is_none());
+            }
+            let floor = ctx.quick_intrinsic(I::Floor, r, &[0], None).unwrap().unwrap();
+            assert_eq!(floor.word(), Word::int(-2));
+            assert_eq!(ctx.state().pack.borrow()[0].word(), Word::int(42));
+            let mut method = Word::native(I::Min as u32);
+            method.bits |= abi::NATIVE_METHOD;
+            r.set(1, Value::plain(method));
+            r.set(2, Value::int(5));
+            ctx.call_any(r, 1, 2, abi::RECEIVER | 2, 0).unwrap();
+            assert_eq!(r.word(1), Word::num(-1.25));
+            assert_eq!(r.word(0), Word::num(-1.25));
+            assert_eq!(r.word(2), Word::int(5));
+            assert!(ctx.state().pack.borrow().is_empty());
+            assert_eq!(ctx.state().native.get(), I::Min as u32);
+
+            ctx.set_pack(vec![Value::int(9)]);
+            r.set(1, Value::plain(Word::native(I::Sqrt as u32)));
+            r.set(2, Value::int(-1));
+            assert_eq!(ctx.call_any(r, 1, 2, 2, 0), Err(EXCEPTION));
+            assert_eq!(ctx.pending.get(), abi::DOMAIN);
+            assert_eq!(ctx.state().pack.borrow()[0].word(), Word::int(9));
+            assert_eq!(r.word(1), Word::native(I::Sqrt as u32));
+        });
     }
 }

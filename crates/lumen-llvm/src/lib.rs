@@ -117,13 +117,17 @@ impl Module {
         }
     }
 
-    /// Lower independent f32 loop recurrences in subsequently defined
-    /// functions as register vectors when supported by the selected target.
+    /// Allow independent f32 loop recurrences and guarded contiguous f64
+    /// operations to use register vectors on supported targets.
     /// Use with an optimizing pipeline to fold lane extracts and shuffles.
     #[cfg(feature = "loop-simd")]
     pub fn enable_loop_simd(&mut self) {
         self.loop_simd = true;
     }
+
+    /// Whether this module opts into loop vectors and its target can execute them.
+    #[cfg(feature = "loop-simd")]
+    pub fn loop_vectors(&self) -> bool { self.loop_simd && self.register_vectors() }
 
     /// Add a function with the specified external symbol. As for the native backends,
     /// the front end chooses pointer width and is responsible for target data layouts.

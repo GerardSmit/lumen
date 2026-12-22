@@ -1,8 +1,19 @@
 //! Named lookup, slot access, and ordered reflection.
 use super::shapes::{Shape, index_key};
 use super::{NO_SLOT, Props};
-use crate::value::{PackedValue, PropRef, Property, canonical_index};
+use crate::value::{PackedValue, PropRef, Property, Value, canonical_index};
 use std::rc::Rc;
+
+/// See [`Props::names`]. Maps of the same [`Props::shape`] have these while one is held.
+#[derive(Clone)]
+pub(crate) struct Names(Rc<Shape>);
+
+impl std::ops::Deref for Names {
+    type Target = [Rc<str>];
+    fn deref(&self) -> &[Rc<str>] {
+        self.0.keys()
+    }
+}
 
 impl Props {
     /// The named-entry slot for `key`: a scan of the shape's key list for small shapes (≤
@@ -68,7 +79,7 @@ impl Props {
     /// Overwrite the value of own data property `key`, keeping its attributes (a packed
     /// element stays packed, where [`get_mut`](Props::get_mut) would unpack). `false` when
     /// there is no such property.
-    pub(crate) fn set_existing_value(&mut self, key: &str, v: crate::value::Value) -> bool {
+    pub(crate) fn set_existing_value(&mut self, key: &str, v: Value) -> bool {
         if self.packed_record() {
             return self.find(key).is_some_and(|i| self.write_data_slot(i, &v));
         }
@@ -133,6 +144,31 @@ impl Props {
             return Some(PropRef::of(p));
         }
         self.record_slots().get(slot).map(PropRef::elem)
+    }
+
+    /// The value of the data property in `slot`.
+    #[inline(always)]
+    pub(crate) fn data_at(&self, slot: usize) -> Option<Value> {
+        if let Some(p) = self.entries.get(slot) {
+            return (!p.accessor()).then(|| p.value());
+        }
+        self.record_at(slot).map(|w| w.unpack())
+    }
+
+    /// [`Props::data_at`] as the word it is kept as.
+    #[inline(always)]
+    pub(crate) fn data_word(&self, slot: usize) -> Option<u64> {
+        if let Some(p) = self.entries.get(slot) {
+            return (!p.accessor()).then(|| p.packed.bits());
+        }
+        self.record_slots().get(slot).map(|w| w.bits())
+    }
+
+    /// Element `n` in packed storage.
+    #[inline(always)]
+    pub(crate) fn packed_at(&self, n: usize) -> Option<Value> {
+        let item = self.elems.packed_item(n)?;
+        (!item.is_hole()).then(|| item.unpack())
     }
 
     /// Mutable [`entry_at`], for the property write inline cache.
@@ -220,6 +256,14 @@ impl Props {
             .chain(strs)
             .chain(syms)
             .collect()
+    }
+
+    /// The names of a map of enumerable properties without elements, when the map shares its shape.
+    pub(crate) fn names(&self) -> Option<Names> {
+        let shape = self.shape_rc.as_ref().filter(|s| !s.owned() && s.len() > 0)?;
+        let named = !self.has_far.get() && self.elems.len() == 0;
+        let shown = |slot| self.entry_at(slot).is_some_and(|p| p.enumerable());
+        (named && (0..shape.len()).all(shown)).then(|| Names(shape.clone()))
     }
 
     /// Every keyed entry — named keys in slot order, then element-region entries ascending.

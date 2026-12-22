@@ -254,9 +254,7 @@ impl Interp {
             ("Map", CollectionKind::Map)
         };
         let object = Object::new(self.extra_protos.get(name).cloned());
-        let pointer = Gc::as_ptr(&object) as usize;
-        self.gc_pin(&object);
-        self.map_data.insert(pointer, CollectionData::new(kind));
+        self.give_entries(&object, CollectionData::new(kind).into());
         Value::Obj(object)
     }
 
@@ -300,7 +298,7 @@ impl Interp {
         let object = Object::new(self.extra_protos.get(kind.name()).cloned());
         let pointer = Gc::as_ptr(&object) as usize;
         self.gc_pin(&object);
-        object.borrow().ic_plain.set(false);
+        object.borrow().unplain();
         self.typed_arrays.insert(
             pointer,
             TaInfo {

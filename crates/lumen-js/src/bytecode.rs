@@ -40,6 +40,8 @@ pub(crate) use memsize::ChunkBytes;
 pub(crate) mod positions;
 mod prepared_call;
 pub(crate) use prepared_call::PreparedCall;
+#[cfg(feature = "compiler")]
+pub(crate) mod walk;
 pub(crate) mod serialize;
 #[cfg(feature = "compiler")]
 pub(crate) mod shared;
@@ -106,10 +108,10 @@ pub const IC_ABSENT: u8 = 0xFC;
 /// `mid_ok` flag of an `IC_ABSENT` state: some level is an Array or a String wrapper (the
 /// site's name is neither `length` nor digit-led, so their entries alone decide it).
 pub const IC_ABSENT_EXOTIC: u8 = 4;
-/// Way count of a property IC site: `Compiler::new_cache` allocates this many consecutive
-/// cells and the probes walk all of them (a 3-4 shape site — one dispatch loop over a class
-/// hierarchy — otherwise thrashes 2 ways and re-derives forever).
-pub const PROP_IC_WAYS: usize = 4;
+/// Way count of a property IC site; the probes walk all of them (objects of a few kinds, each with or
+/// without some of its optional properties, are that many shapes, and a site with more of them than
+/// ways derives them again and again).
+pub const PROP_IC_WAYS: usize = 8;
 /// Flag bit OR'd into `IcState::depth` when the HOLDER is an `Exotic::Array` (including a
 /// depth-0 array receiver — `arr.length`, and `Array.prototype`, itself an Array exotic, as a
 /// method holder). The named prefix of an array's entries is pinned by its shape like any other
@@ -191,6 +193,41 @@ pub struct NameIc {
 /// [`NameIc`] covers.
 pub const STATIC_CHAIN: usize = 4;
 
+/// A name's cache as native code checks it ([`Chunk::name_proof`]): the running environment is
+/// `anchor` (`anchor_ptr` as `Rc::as_ptr` gives it) and each generation word holds its value; then
+/// the name is what `holder` says. The anchor owns the other scopes, so the addresses stay valid
+/// while it matches and `pin` keeps its allocation.
+#[cfg(feature = "jit")]
+pub(crate) struct NameProof {
+    pub anchor: usize,
+    pub anchor_ptr: usize,
+    pub pin: std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope>>,
+    pub gens: Vec<(usize, u32)>,
+    pub holder: NameHolder,
+}
+
+#[cfg(feature = "jit")]
+pub(crate) enum NameHolder {
+    /// Entry `slot` of the global object, while the interpreter's global scope is `env` and that
+    /// object has `shape`.
+    Global { env: usize, shape: u32, slot: u32 },
+    /// A binding, of another module when `import`.
+    Binding { at: *const crate::interpreter::Binding, import: bool },
+}
+
+#[cfg(feature = "jit")]
+impl NameProof {
+    fn new(anchor: &Env, gens: Vec<(usize, u32)>, holder: NameHolder) -> Self {
+        Self {
+            anchor: crate::bytecode::shared::env_bits(anchor),
+            anchor_ptr: Rc::as_ptr(anchor) as usize,
+            pin: Rc::downgrade(anchor),
+            gens,
+            holder,
+        }
+    }
+}
+
 /// The part of a static-global [`NameIc`] that does not fit in it: how many scopes the chain
 /// holds and the generations of all but the anchor (whose generation is `NameIc::gen`).
 #[derive(Clone, Copy)]
@@ -229,14 +266,16 @@ impl IcState {
 
 impl lumen_vm::exec::IcSlot for IcState {
     const EMPTY: IcState = IcState::EMPTY;
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.depth == IC_EMPTY
+    }
 }
 
-/// A chunk's property inline caches, one page of `PROP_IC_WAYS` cells per site (a single-cell
-/// consumer such as `instanceof` takes a whole page too, so a site's ways never straddle pages),
-/// allocated on the first access to the site. Cell addresses stay valid while the chunk lives,
-/// for baked JIT references and `Interp::ic_way` steps within the page.
+/// The property inline caches of a code unit.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub(crate) type PropCaches = lumen_vm::exec::IcPages<IcState, PROP_IC_WAYS>;
+pub(crate) type PropCaches = lumen_vm::exec::IcSites<IcState, PROP_IC_WAYS>;
 
 /// Which update `UpdateLocal` performs, and the value it leaves on the stack: `Pre*` push the
 /// updated value, `Post*` push the original (coerced) value, `*Discard` push nothing (the update
@@ -500,6 +539,7 @@ pub fn run(
 /// a class constructor that Lumen IR wrote runs its body; anything else constructs normally.
 #[cfg(feature = "compiler")]
 pub(crate) fn construct_body(i: &mut Interp, ctor: &Value, inst: Gc, new_target: Value, args: &[Value]) -> Result<Value, Abrupt> {
+    shared::ensure_written(i, ctor)?;
     let callee = match ctor {
         Value::Obj(o) => match &o.borrow().call {
             crate::value::Callable::User(u) => match (u.func.code.get(), &u.body) {
@@ -656,9 +696,16 @@ pub(crate) fn is_inline_ctor(i: &Interp, callee: &Value) -> bool {
         return false;
     }
     let key = Gc::as_ptr(o) as usize;
-    !((!i.class_info.is_empty() && i.class_info.contains_key(&key))
+    !((!i.class_info.is_empty() && i.class_info.get(&key).is_some_and(|c| !bare_base_class(i, c)))
         || (!i.proxies.is_empty() && i.proxies.contains_key(&key))
         || u.env.borrow().under_with())
+}
+
+/// A class whose instance needs nothing before its constructor body runs: a base class whose
+/// body defines the fields itself (as every class that Lumen IR wrote does). Its body runs with
+/// `super(...)` forbidden, which it already is unless a derived constructor is running.
+fn bare_base_class(i: &Interp, c: &crate::interpreter::ClassInfo) -> bool {
+    !c.derived && !i.super_call_ok && c.fields.is_empty() && c.instance_initializers.is_empty() && c.private_members.is_empty()
 }
 
 /// Fill record `f` for a call of `callee` (described by `c`): exactly the ordinary call path's
@@ -912,6 +959,78 @@ impl Chunk {
         self.name_path_hit(i, env, c)
     }
 
+    /// What native code checks for name cache `c` while it still holds.
+    #[cfg(feature = "jit")]
+    pub(crate) fn name_proof(&self, c: u32) -> Option<NameProof> {
+        self.name_static_proof(c).or_else(|| self.name_binding_proof(c)).or_else(|| self.name_paths.get(c as usize)?.borrow().as_ref()?.proof())
+    }
+
+    /// [`Chunk::name_proof`] of a binding of the running environment itself.
+    #[cfg(feature = "jit")]
+    fn name_binding_proof(&self, c: u32) -> Option<NameProof> {
+        let ic = self.name_caches.get(c as usize)?.get();
+        let anchor = self.name_pins.borrow().get(c as usize)?.as_ref()?.upgrade()?;
+        if Rc::as_ptr(&anchor) as usize != ic.env {
+            return None;
+        }
+        let gens = {
+            let s = anchor.try_borrow().ok()?;
+            if s.vars.generation() != ic.gen {
+                return None;
+            }
+            vec![(s.vars.generation_ptr() as usize, ic.gen)]
+        };
+        let at = ic.binding as usize as *const crate::interpreter::Binding;
+        Some(NameProof::new(&anchor, gens, NameHolder::Binding { at, import: false }))
+    }
+
+    /// [`Chunk::name_proof`] of a global-object or static-global cache (see
+    /// [`Chunk::name_ic_modes`]). A global-object cache is a static one whose chain is the global
+    /// scope alone.
+    #[cfg(feature = "jit")]
+    fn name_static_proof(&self, c: u32) -> Option<NameProof> {
+        let ic = self.name_caches.get(c as usize)?.get();
+        let tag = ic.env & 7;
+        let depth = match tag {
+            1 => 0,
+            4 => self.name_chains.get(c as usize)?.get().depth as usize,
+            _ => return None,
+        };
+        if depth > STATIC_CHAIN || tag == 4 && depth == 0 {
+            return None;
+        }
+        let chain = self.name_chains.get(c as usize)?.get();
+        let anchor = self.name_pins.borrow().get(c as usize)?.as_ref()?.upgrade()?;
+        if Rc::as_ptr(&anchor) as usize | tag != ic.env {
+            return None;
+        }
+        let mut gens = Vec::with_capacity(depth + 1);
+        let mut cur = anchor.clone();
+        for hop in 0..=depth {
+            let want = if hop == depth && tag == 4 {
+                ic.act_gen
+            } else if hop == 0 {
+                ic.gen
+            } else {
+                chain.gens[hop - 1]
+            };
+            let parent = {
+                let s = cur.try_borrow().ok()?;
+                if s.vars.generation() != want {
+                    return None;
+                }
+                gens.push((s.vars.generation_ptr() as usize, want));
+                s.parent.clone()
+            };
+            if hop < depth {
+                cur = parent?;
+            }
+        }
+        let env = crate::bytecode::shared::env_bits(&cur);
+        let holder = NameHolder::Global { env, shape: (ic.binding >> 32) as u32, slot: ic.binding as u32 };
+        Some(NameProof::new(&anchor, gens, holder))
+    }
+
     /// The static-global mode of [`NameIc`] (tag 4), as the native code validates it: the anchor
     /// scope (the env, or the pristine activation's parent), each scope of the chain at its
     /// recorded generation, the chain's end being the global scope at its recorded generation,
@@ -1032,7 +1151,11 @@ impl Chunk {
                 return None;
             }
             if let Some(bd) = b.vars.get(&self.names[n as usize]) {
-                if !bd.initialized || bd.import {
+                if bd.import {
+                    drop(b);
+                    return self.name_path_fill(i, env, n, c);
+                }
+                if !bd.initialized {
                     return None;
                 }
                 let v = bd.value.clone();

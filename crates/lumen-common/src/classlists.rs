@@ -7,6 +7,9 @@
 //! free block, so the lists never allocate. Every block of a class comes from the backing
 //! allocator with the CLASS layout ([`class_layout`]), never the caller's exact one, so it can
 //! serve any request of its class and the backing allocator's layout contract still holds.
+//!
+//! Above them are classes for blocks of up to [`MAX_LARGE`] bytes, four to each doubling, for a host
+//! with the memory to round those up ([`large_class_of`]).
 
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -15,17 +18,48 @@ use core::cell::Cell;
 pub const MAX_CLASS: usize = 1024;
 /// Class granularity, also the largest alignment a class serves.
 pub const STEP: usize = 16;
-pub const CLASSES: usize = MAX_CLASS / STEP;
+/// The classes [`class_of`] gives.
+pub const SMALL_CLASSES: usize = MAX_CLASS / STEP;
+/// Largest block a class of [`large_class_of`] holds, in bytes.
+pub const MAX_LARGE: usize = 1 << 20;
+pub const CLASSES: usize = SMALL_CLASSES + 4 * (MAX_LARGE / MAX_CLASS).ilog2() as usize;
 
 /// The class of a request, or None for one the backing allocator serves directly.
-#[inline]
+#[inline(always)]
 pub fn class_of(size: usize, align: usize) -> Option<usize> {
     if align <= STEP && size <= MAX_CLASS && size > 0 { Some(size.div_ceil(STEP) - 1) } else { None }
 }
 
+/// The class of a request that is too large for [`class_of`], up to [`MAX_LARGE`] bytes.
+#[inline]
+pub fn large_class_of(size: usize, align: usize) -> Option<usize> {
+    if align > STEP || size <= MAX_CLASS || size > MAX_LARGE {
+        return None;
+    }
+    let step = (size - 1).ilog2() - 2;
+    let doubling = (step + 2 - MAX_CLASS.ilog2()) as usize;
+    Some(SMALL_CLASSES + 4 * doubling + (((size - 1) >> step) & 3))
+}
+
 /// Bytes of every block of `class`.
 #[inline]
-pub const fn class_bytes(class: usize) -> usize { (class + 1) * STEP }
+pub const fn class_bytes(class: usize) -> usize {
+    if class < SMALL_CLASSES {
+        return (class + 1) * STEP;
+    }
+    let (doubling, part) = ((class - SMALL_CLASSES) / 4, (class - SMALL_CLASSES) % 4);
+    (part + 5) << (doubling + MAX_CLASS.ilog2() as usize - 2)
+}
+
+static BYTES: [u32; CLASSES] = {
+    let mut bytes = [0; CLASSES];
+    let mut class = 0;
+    while class < CLASSES {
+        bytes[class] = class_bytes(class) as u32;
+        class += 1;
+    }
+    bytes
+};
 
 /// The layout every block of `class` has at the backing allocator.
 #[inline]
@@ -74,9 +108,27 @@ impl ClassLists {
             // SAFETY: a kept block's first word links the next one.
             self.heads[class].set(unsafe { *(p as *mut *mut u8) });
             self.counts[class].set(self.counts[class].get() - 1);
-            self.bytes.set(self.bytes.get() - class_bytes(class));
+            self.bytes.set(self.bytes.get() - BYTES[class] as usize);
         }
         p
+    }
+
+    /// All kept blocks of `class`, linked by their first words, and how many: the list is empty then.
+    pub fn take_all(&self, class: usize) -> (*mut u8, usize) {
+        let n = self.counts[class].replace(0);
+        self.bytes.set(self.bytes.get() - n * class_bytes(class));
+        (self.heads[class].replace(core::ptr::null_mut()), n)
+    }
+
+    /// Keep `n` blocks linked from `head` in the empty list of `class`, whatever its cap.
+    ///
+    /// # Safety
+    /// They are what [`ClassLists::take_all`] of `class` gave, and nothing uses them.
+    pub unsafe fn put_all(&self, class: usize, head: *mut u8, n: usize) {
+        debug_assert!(self.heads[class].get().is_null());
+        self.heads[class].set(head);
+        self.counts[class].set(n);
+        self.bytes.set(self.bytes.get() + n * class_bytes(class));
     }
 
     /// Keep the free block `p` of `class`. False when the lists are full: then the caller gives
@@ -86,7 +138,7 @@ impl ClassLists {
     /// `p` came from the backing allocator with [`class_layout`]`(class)` and nothing uses it.
     #[inline(always)]
     pub unsafe fn keep(&self, class: usize, p: *mut u8) -> bool {
-        let bytes = self.bytes.get() + class_bytes(class);
+        let bytes = self.bytes.get() + BYTES[class] as usize;
         if self.counts[class].get() >= self.caps[class] || bytes > self.total { return false; }
         *(p as *mut *mut u8) = self.heads[class].get();
         self.heads[class].set(p);
@@ -162,5 +214,35 @@ mod tests {
         assert_eq!(class_of(16, 32), None);
         assert_eq!(class_of(0, 1), None);
         assert_eq!(class_layout(3).size(), 64);
+    }
+
+    #[test]
+    fn large_classes_hold_what_they_are_for() {
+        assert_eq!(large_class_of(MAX_CLASS, 16), None);
+        assert_eq!(large_class_of(MAX_LARGE + 1, 16), None);
+        assert_eq!(large_class_of(MAX_CLASS + 1, 16), Some(SMALL_CLASSES));
+        assert_eq!(large_class_of(MAX_LARGE, 16), Some(CLASSES - 1));
+        for class in SMALL_CLASSES..CLASSES {
+            let (below, bytes) = (class_bytes(class - 1), class_bytes(class));
+            assert!(below < bytes && bytes <= below + below / 4);
+            assert_eq!(large_class_of(bytes, 16), Some(class));
+            assert_eq!(large_class_of(below + 1, 16), Some(class));
+        }
+    }
+
+    #[test]
+    fn a_list_moves_as_a_whole() {
+        static CAPS: [usize; CLASSES] = caps_within(1024);
+        let (from, to) = (ClassLists::new(&CAPS, 1024), ClassLists::new(&CAPS, 1024));
+        let mut blocks = [[0u64; 2]; 3];
+        let at: alloc::vec::Vec<*mut u8> = blocks.iter_mut().map(|b| b.as_mut_ptr() as *mut u8).collect();
+        unsafe {
+            assert!(at.iter().all(|&p| from.keep(0, p)));
+            let (head, n) = from.take_all(0);
+            assert_eq!((n, from.bytes(), from.count(0)), (3, 0, 0));
+            to.put_all(0, head, n);
+        }
+        assert_eq!((to.count(0), to.bytes()), (3, 48));
+        assert_eq!([to.take(0), to.take(0), to.take(0), to.take(0)], [at[2], at[1], at[0], core::ptr::null_mut()]);
     }
 }

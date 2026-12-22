@@ -124,15 +124,7 @@ pub(super) fn install_number(it: &mut Interp) {
         }))
     });
 
-    let ctor = it.make_native("Number", 1, |i, _this, args| {
-        let n = match args.first() {
-            None => 0.0,
-            // Number(bigint) explicitly converts (only *implicit* ToNumber of a BigInt throws).
-            Some(Value::BigInt(n)) => n.to_f64(),
-            Some(v) => ab(i.to_number(v))?,
-        };
-        maybe_box(i, Value::Num(n))
-    });
+    let ctor = it.make_native("Number", 1, nf_number);
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(np.clone()), false, false, false),
@@ -161,11 +153,7 @@ pub(super) fn install_number(it: &mut Interp) {
             matches!(arg(args, 0), Value::Num(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0),
         ))
     });
-    it.def_method(&ctor, "isInteger", 1, |_i, _this, args| {
-        Ok(Value::Bool(
-            matches!(arg(args, 0), Value::Num(n) if n.is_finite() && n.fract() == 0.0),
-        ))
-    });
+    it.def_method(&ctor, "isInteger", 1, nf_number_is_integer);
     set_builtin(&it.global, "Number", Value::Obj(ctor));
 }
 
@@ -587,4 +575,20 @@ pub(super) fn install_bigint(it: &mut Interp) {
             Property::data(Value::from_string("BigInt".to_string()), false, false, true),
         );
     }
+}
+
+/// `Number(value)`; a number argument is returned as it is (`builtins::math` lists it as such).
+pub(crate) fn nf_number(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let n = match args.first() {
+        None => 0.0,
+        // Number(bigint) explicitly converts (only *implicit* ToNumber of a BigInt throws).
+        Some(Value::BigInt(n)) => n.to_f64(),
+        Some(v) => ab(i.to_number(v))?,
+    };
+    maybe_box(i, Value::Num(n))
+}
+
+/// `Number.isInteger(value)`.
+pub(crate) fn nf_number_is_integer(_i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(matches!(arg(args, 0), Value::Num(n) if n.is_finite() && n.fract() == 0.0)))
 }

@@ -129,6 +129,7 @@ pub fn compile_owned_aligned(
             fcopysign: false,
             checked_i32: true,
             checked_i64: true,
+            least_out_of_range: false,
             js_to_i32: cfg.features & lumen_common::target::aarch64::JSCVT != 0,
         },
     );
@@ -139,7 +140,8 @@ pub fn compile_owned_aligned(
     // The IR is no longer needed: free it before the allocator's tables are built.
     let ctx_first = f.sig.params.first() == Some(&Type::I64);
     let wide = f.values.iter().any(|v| v.ty == Type::V128);
-    drop((graph, f));
+    drop(graph);
+    f.give_back();
     let alloc = crate::regalloc::allocate(&lowered.vcode, &cfg.abi.reg_info());
     let needs_ctx = lowered.has_traps || cfg.traps.is_some_and(|t| t.stack_limit.is_some());
     if needs_ctx {

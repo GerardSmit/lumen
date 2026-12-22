@@ -90,6 +90,10 @@ impl Value {
     pub const fn int(n: i64) -> Self { Self(Word::int(n)) }
     pub const fn bool(b: bool) -> Self { Self(Word::bool(b)) }
     pub const fn plain(word: Word) -> Self { assert!(!abi::counted(word.tag)); Self(word) }
+    fn native_method(id: u32) -> Self {
+        let native = Word::native(id);
+        Self::plain(Word { bits: native.bits | abi::NATIVE_METHOD, ..native })
+    }
     pub fn object(root: Gc<Payload>) -> Self {
         Self(Word { tag: abi::REF, aux: 0, bits: Gc::into_raw(root) as usize as u64 })
     }
@@ -103,11 +107,7 @@ impl Value {
     }
     /// The text of `bytes` in unit mode `mode` held in its word, when it is that short.
     pub(super) fn short(mode: u32, bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > abi::SHORT_BYTES { return None; }
-        let mut all = [0u8; 8];
-        all[..bytes.len()].copy_from_slice(bytes);
-        all[7] = bytes.len() as u8 | (mode as u8) << 4;
-        Some(Self(Word { tag: abi::SHORT, aux: mode & abi::TEXT_MODE, bits: u64::from_le_bytes(all) }))
+        Word::short(mode, bytes).map(Self)
     }
     /// Run `f` on the text of a TEXT word, without counting another owner. A text held in its word
     /// gets a buffer of its own for `f`.
@@ -122,12 +122,7 @@ impl Value {
         Some(f(&text))
     }
     /// Mark a text constant with its index, which every copy of the value keeps.
-    pub(super) fn name_constant(&mut self, index: usize) {
-        if self.0.tag != abi::TEXT && self.0.tag != abi::SHORT { return; }
-        if let Some(n) = u32::try_from(index + 1).ok().filter(|n| *n < 1 << (32 - abi::TEXT_NAME_SHIFT)) {
-            self.0.aux = self.0.aux & ((1 << abi::TEXT_NAME_SHIFT) - 1) | n << abi::TEXT_NAME_SHIFT;
-        }
-    }
+    pub(super) fn name_constant(&mut self, index: usize) { self.0.name_constant(index); }
     pub const fn word(&self) -> Word { self.0 }
     pub const fn tag(&self) -> u32 { self.0.tag }
     pub const fn is_nil(&self) -> bool { self.0.tag == abi::NIL }
@@ -175,9 +170,7 @@ impl Value {
             Kind::Dynamic(Object::Table(t)) => {
                 let out = f(t);
                 t.expose();
-                t.absent.set(0);
-                if t.flags & table::WATCHED != 0 { table::changed(); }
-                if t.scope { table::wrote(); }
+                t.note_write();
                 Some(out)
             }
             _ => None,
@@ -200,9 +193,7 @@ impl Value {
             Kind::Dynamic(Object::Table(t)) => {
                 let out = f(t)?;
                 t.expose_fields();
-                t.absent.set(0);
-                if t.flags & table::WATCHED != 0 { table::changed(); }
-                if t.scope { table::wrote(); }
+                t.note_write();
                 Some(out)
             }
             _ => None,
@@ -215,6 +206,7 @@ impl Value {
             Kind::Dynamic(Object::Table(t)) if takes(t) => {
                 let out = t.items.vec(f);
                 t.expose_items();
+                t.note_write();
                 Some(out)
             }
             _ => None,
@@ -242,9 +234,19 @@ impl Value {
             _ => None,
         }
     }
-    pub fn with_function<T>(&self, f: impl FnOnce(&mut Function) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
+    pub fn with_function<T>(&self, f: impl FnOnce(&Function) -> T) -> Option<T> {
+        match &self.payload()?.borrow().kind {
             Kind::Dynamic(Object::Function(t)) => Some(f(t)),
+            _ => None,
+        }
+    }
+    fn change_function<T>(&self, f: impl FnOnce(&mut Function) -> T) -> Option<T> {
+        match &mut self.payload()?.borrow_mut().kind {
+            Kind::Dynamic(Object::Function(t)) => {
+                let out = f(t);
+                t.expose();
+                Some(out)
+            }
             _ => None,
         }
     }
@@ -286,7 +288,12 @@ const _: () = assert!(
         && crate::string::STRONG_STICKY == abi::STRONG_STICKY
 );
 
-static EMPTY: abi::Direct = abi::Direct { data: 0, readable: 0, writable: 0, count: 0, room: 0, fields: 0, stores: 0, shape: 0, slots: 0, writes: 0, proto: 0, length: 0 };
+static EMPTY: abi::Direct = abi::Direct {
+    data: 0, readable: 0, writable: 0, count: 0, room: 0, fields: 0, stores: 0,
+    #[cfg(target_pointer_width = "64")]
+    own_native: 0,
+    shape: 0, slots: 0, writes: 0, proto: 0, length: 0,
+};
 
 /// The function a method call site found on receivers of one shape and prototype, or on one
 /// class, while no table that lookup went through changed. Compiled code reads it as an
@@ -306,7 +313,8 @@ pub(in crate::managed::dynamic) struct MethodSite {
     pub proto: Value,
     /// For a field read, one more than the slot those receivers hold the field in; else zero.
     pub slot: u32,
-    spare: u32,
+    /// One version of one receiver's own native fields. Holds no owner.
+    own_native: u32,
 }
 
 const _: () = {
@@ -319,6 +327,7 @@ const _: () = {
     assert!(offset_of!(MethodSite, passes) == offset_of!(abi::Method, passes));
     assert!(offset_of!(MethodSite, proto) == offset_of!(abi::Method, owner));
     assert!(offset_of!(MethodSite, slot) == offset_of!(abi::Method, slot));
+    assert!(offset_of!(MethodSite, own_native) == offset_of!(abi::Method, spare));
 };
 
 /// What constructing an instance of `class` found: the prototype of its instances and the function
@@ -385,6 +394,19 @@ pub(in crate::managed::dynamic) struct Entry {
 }
 
 impl Entry {
+    /// Fixed frame copies cannot skip extra arguments or build a vararg
+    /// area. A scalar caller has already checked its own argument layout
+    /// and can still use the retained closure as an identity witness.
+    fn site(self, bits: u64) -> abi::Site {
+        const _: () = assert!(core::mem::align_of::<GcBox<Payload>>() >= 2);
+        let direct = self.extra == 0 && self.bound == self.given;
+        let function = if direct { bits } else { bits | abi::Site::IDENTITY_ONLY };
+        abi::Site {
+            function, info: self.info, passes: u32::from(self.passes), spare: 0,
+            body: self.body as usize as u64, size: self.size as u32,
+        }
+    }
+
     /// The register of argument `i`.
     pub fn source(&self, i: usize) -> u32 {
         if self.passes && i > 0 { self.first + 1 + i as u32 } else { self.first + i as u32 }
@@ -400,6 +422,8 @@ pub(in crate::managed::dynamic) struct CallSite {
     pub entry: Option<Entry>,
     /// How often the site learned a callee. One that keeps changing is left to the general call.
     pub learned: u32,
+    /// Last checked table epoch for a retained native conversion object.
+    pub conversion_epoch: u32,
 }
 
 /// The view of an object without elements.
@@ -420,7 +444,7 @@ pub(super) enum Object {
     Regex(Box<library::regex::Compiled>),
     /// Raw bytes with no edges.
     #[cfg(feature = "aot-buffer")]
-    Bytes(Vec<u8>),
+    Bytes(typed::Buffer),
     /// A window of a buffer read as numbers of one kind, with the buffer and prototype as edges.
     #[cfg(feature = "aot-buffer")]
     Typed(Box<typed::Typed>),
@@ -464,12 +488,9 @@ impl Object {
 pub(super) fn trace<'a, V: Visitor<Payload>>(
     edges: impl Iterator<Item = &'a Value>, from: usize, limit: usize, visitor: &mut V,
 ) -> Option<usize> {
-    let mut edges = edges.skip(from);
-    for _ in 0..limit {
-        let value = edges.next()?;
+    crate::collect::trace_slice(edges, from, limit, |value| {
         if let Some(target) = value.payload() { visitor.strong(target); }
-    }
-    edges.next().map(|_| from + limit)
+    })
 }
 
 pub struct Function {
@@ -497,6 +518,20 @@ impl Function {
     pub fn unbound(&self) -> bool {
         self.target.is_nil() && self.receiver.tag() == abi::HOLE && self.arguments.is_empty() && self.trailing.is_empty()
     }
+    fn direct_index(&self) -> Option<u32> {
+        (self.unbound() && self.defaults.is_empty()).then_some(self.index)
+    }
+
+    /// Leave all table access counts at zero. The low bits distinguish
+    /// a closure from a typed view and from pointers into list storage.
+    fn expose(&mut self) -> u64 {
+        let length = self.direct_index().zip(u16::try_from(self.upvalues.len()).ok())
+            .map_or(0, |(unit, n)| abi::closure_marker(unit, n));
+        let data = if self.upvalues.is_empty() { 0 } else { self.upvalues.as_ptr() as usize as u64 };
+        self.captures = abi::Direct { data, length, ..abi::Direct::default() };
+        core::ptr::from_ref(&self.captures) as usize as u64
+    }
+
     fn edges(&self) -> impl Iterator<Item = &Value> {
         self.upvalues.iter().chain([&self.receiver, &self.target, &self.fields])
             .chain(&self.arguments).chain(&self.trailing).chain(&self.defaults)
@@ -643,7 +678,8 @@ impl Activations {
     pub fn set_site(&self, site: usize, record: abi::Site) {
         // SAFETY: compiled code reads the records only between services, and this runs in one.
         let sites = unsafe { &mut *self.sites.get() };
-        if sites.get(site).is_some_and(|s| (s.function, s.body, s.size, s.info) == (record.function, record.body, record.size, record.info)) { return; }
+        if sites.get(site).is_some_and(|s| (s.function, s.body, s.size, s.info, s.passes, s.spare)
+            == (record.function, record.body, record.size, record.info, record.passes, record.spare)) { return; }
         if sites.len() <= site {
             if sites.try_reserve(site + 1 - sites.len()).is_err() { return; }
             sites.resize(site + 1, abi::Site::EMPTY);
@@ -797,11 +833,21 @@ pub struct NameHint {
     pub(in crate::managed::dynamic) literal: RefCell<Option<(u32, alloc::rc::Rc<table::Shape>)>>,
 }
 
+/// Retain the spelling of a built-in global and its last position, never
+/// the prototype itself. Global values may change without moving an entry.
+struct ExtensionName {
+    kind: u8,
+    units: u32,
+    name: Value,
+    at: usize,
+}
+
 /// Mutable state of this tier. Present after `lumen_v1_module_open`.
 pub struct State {
     pub module: Module,
     /// Names to values. A MAP table.
     pub globals: Value,
+    extensions: RefCell<Vec<ExtensionName>>,
     /// Fixed capacity, so register addresses stay stable during a call.
     pub stack: Box<[core::cell::UnsafeCell<Value>]>,
     pub activations: Activations,
@@ -844,6 +890,9 @@ pub struct State {
     pub(in crate::managed::dynamic) roots: [alloc::rc::Rc<table::Shape>; 2],
     /// The shape of each layout constant, by its index, which the program keeps until it ends.
     pub(in crate::managed::dynamic) layouts: RefCell<Vec<Option<alloc::rc::Rc<table::Shape>>>>,
+    /// Last token issued for a receiver's own native fields. Never wraps.
+    #[cfg(target_pointer_width = "64")]
+    own_native: Cell<u32>,
     /// What each method call site of compiled code found last, by site.
     pub(in crate::managed::dynamic) methods: RefCell<Vec<MethodSite>>,
     /// What each global compiled code read was, by the constant naming it.
@@ -964,7 +1013,7 @@ impl Context {
     }
     pub(super) fn object(&self, object: Object) -> Res<Value> {
         #[cfg(feature = "aot-buffer")]
-        if let Object::Bytes(b) | Object::Frozen(b) = &object { self.pace(b.len()); }
+        match &object { Object::Bytes(b) => self.pace(b.len()), Object::Frozen(b) => self.pace(b.len()), _ => {} }
         let full = self.heap.live_objects() >= i64::from(self.limits.0);
         if full { let _ = self.poll(); }
         let root = self.allocate(0, 0)?;
@@ -973,11 +1022,10 @@ impl Context {
             payload.kind = Kind::Dynamic(object);
             payload.view = match &mut payload.kind {
                 Kind::Dynamic(Object::Table(t)) => t.expose(),
+                #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
+                Kind::Dynamic(Object::Typed(t)) => t.expose(),
                 Kind::Dynamic(Object::Cell(v)) => core::ptr::from_mut(v) as usize as u64 | 1,
-                Kind::Dynamic(Object::Function(f)) => {
-                    f.captures = abi::Direct { data: if f.upvalues.is_empty() { 0 } else { f.upvalues.as_ptr() as usize as u64 }, ..abi::Direct::default() };
-                    core::ptr::from_ref(&f.captures) as usize as u64
-                }
+                Kind::Dynamic(Object::Function(f)) => f.expose(),
                 _ => no_view(),
             };
         }
@@ -1053,7 +1101,8 @@ impl Regs {
     }
     pub fn list(&self, ctx: &Context, first: u32, count: u32) -> Res<Vec<Value>> {
         let mut out = Vec::new();
-        for r in first..first + count { ctx.push(&mut out, self.get(r))?; }
+        library::reserve(ctx, &mut out, count as usize)?;
+        out.extend((first..first + count).map(|r| self.get(r)));
         Ok(out)
     }
 }
@@ -1148,7 +1197,9 @@ fn weight(kind: &Kind) -> usize {
     match kind {
         Kind::Text(t) => t.cost(),
         #[cfg(feature = "aot-buffer")]
-        Kind::Dynamic(Object::Bytes(b) | Object::Frozen(b)) => b.len(),
+        Kind::Dynamic(Object::Bytes(b)) => b.len(),
+        #[cfg(feature = "aot-buffer")]
+        Kind::Dynamic(Object::Frozen(b)) => b.len(),
         _ => 0,
     }
 }

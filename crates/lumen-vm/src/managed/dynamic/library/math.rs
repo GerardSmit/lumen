@@ -194,6 +194,19 @@ fn pow(ctx: &Context, args: &[Value]) -> Res<Value> {
 }
 
 fn hypot(ctx: &Context, args: &[Value]) -> Res<Value> {
+    if ctx.rules().has(Rules::SCALED_HYPOT) {
+        let mut stack = [0.0; 3];
+        let mut extra;
+        let xs = if args.len() <= stack.len() {
+            &mut stack[..args.len()]
+        } else {
+            extra = alloc::vec![0.0; args.len()];
+            extra.as_mut_slice()
+        };
+        for (i, x) in xs.iter_mut().enumerate() { *x = num_arg(ctx, args, i)?; }
+        let result = ecma_math::hypot(xs, libm::sqrt);
+        return real(ctx, xs, result);
+    }
     let mut acc = 0.0;
     let mut finite = true;
     for i in 0..args.len() {
@@ -315,16 +328,21 @@ fn extremum(ctx: &Context, args: &[Value], op: Extremum) -> Res<Value> {
         for v in args { best = op.ieee_f64(best, ctx.to_num(v)?); }
         return Ok(Value::num(best));
     }
+    // The argument slice already owns a stable view. Only the single
+    // iterable form needs to snapshot its elements before comparisons.
+    let elements;
     let items = match args {
-        [only] if only.table_kind().is_some() || only.is_text() => snapshot(ctx, only)?,
-        _ => cloned(ctx, args)?,
+        [only] if only.table_kind().is_some() || only.is_text() => {
+            elements = snapshot(ctx, only)?;
+            elements.as_slice()
+        }
+        _ => args,
     };
-    let mut iter = items.into_iter();
-    let Some(mut best) = iter.next() else { return ctx.raise(abi::DOMAIN) };
-    for v in iter {
-        if better(ctx, op, &best, &v)? { best = v; }
+    let Some((mut best, rest)) = items.split_first() else { return ctx.raise(abi::DOMAIN) };
+    for v in rest {
+        if better(ctx, op, best, v)? { best = v; }
     }
-    Ok(best)
+    Ok(best.clone())
 }
 
 fn clamp(ctx: &Context, args: &[Value]) -> Res<Value> {

@@ -58,9 +58,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::DefineAccessor => {
             let (target, key) = (arg(args, 0), arg(args, 1));
-            for (at, setter) in [(2, false), (3, true)] {
-                if let Some(f) = opt(args, at) { ctx.t_accessor(&target, &key, f.clone(), setter)?; }
-            }
+            ctx.t_accessors(&target, &key, opt(args, 2).cloned(), opt(args, 3).cloned())?;
             Ok(target)
         }
         I::NilToGlobals => {

@@ -23,6 +23,7 @@ impl Debug for Const {
                 magnitude.iter().rev().try_for_each(|b| write!(f, "{b:02x}"))
             }
             Self::Symbol(t) => write!(f, "symbol\"{}\"", t.escape_ascii()),
+            Self::Spelled(text) => write!(f, "spelled {text}"),
             Self::Bytes(b) => write!(f, "bytes\"{}\"", b.escape_ascii()),
             Self::List(v) => f.debug_list().entries(v).finish(),
             Self::Tuple(v) => { f.write_str("tuple")?; f.debug_list().entries(v).finish() }
@@ -61,6 +62,7 @@ impl Display for Function {
             }).collect();
             writeln!(f, "  parameters {}", shown.join(", "))?;
         }
+        for e in &self.expects { writeln!(f, "  expects r{} to hold {:?} at {}", e.reg, e.ty, e.at)?; }
         if let Some(h) = &self.frame_handler { writeln!(f, "  errors continue at {} with r{}", h.at, h.value)?; }
         if let Some(rules) = self.rules { writeln!(f, "  rules {}", describe(rules))?; }
         let mut line = 0;

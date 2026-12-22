@@ -306,6 +306,8 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        #[cfg(feature = "jit")]
+        lumen_vm::bytecode::jit::forget_waiting();
         // SAFETY: the main thread was boxed by `with_options` and is not running.
         unsafe { drop(Box::from_raw(self.main_th)) };
     }

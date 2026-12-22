@@ -69,10 +69,10 @@ pub(super) fn shape(f: &Function, cfg: Cfg) -> Shape {
     g.layout = f.layout.clone();
     g.layout.extend((n..n + s.gates.len()).map(|b| Block(b as u32)));
     for b in g.layout.clone() {
-        let calls: Vec<BlockCall> = s.successors(f, b).into_iter().map(|block| BlockCall { block, args: Vec::new() }).collect();
+        let calls: Vec<BlockCall> = s.successors(f, b).into_iter().map(|block| BlockCall { block, args: ValueList::new() }).collect();
         let end = match calls.split_last() {
-            Some((last, rest)) => InstData::BrTable { index: Value(0), targets: rest.to_vec(), default: last.clone() },
-            None => InstData::Return { args: Vec::new() },
+            Some((last, rest)) => InstData::BrTable { index: Value(0), targets: rest.into(), default: last.clone() },
+            None => InstData::Return { args: ValueList::new() },
         };
         let end = g.make_inst(end);
         g.blocks[b.index()].insts.push(end);

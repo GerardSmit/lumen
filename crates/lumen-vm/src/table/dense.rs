@@ -355,6 +355,12 @@ impl<E: DenseSlot> DenseStorage<E> {
         (slot != NO_SLOT).then_some(DenseRead::Slot(slot))
     }
 
+    /// Element `index` of packed storage, which may be a hole.
+    #[inline(always)]
+    pub fn packed_item(&self, index: usize) -> Option<&E> {
+        self.as_deref()?.packed.item(index)
+    }
+
     #[inline]
     pub fn packed_ref(&self) -> Option<&[E]> {
         self.packed_vec().map(|p| &**p)

@@ -17,6 +17,16 @@ impl Interp {
         ))
     }
 
+    /// [`Interp::make_array`] of `items` that is to hold `room` elements.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+    pub(crate) fn make_array_with_room(&self, items: Vec<Value>, room: usize) -> Value {
+        if !compact_arrays() {
+            return self.make_array(items);
+        }
+        note_compact();
+        Value::Obj(Object::new_array_with_room(Some(self.array_proto.clone()), items, room))
+    }
+
     /// [`Interp::make_array`] from an exact-size run of owned values (an array literal's operand
     /// stack slice): packed elements, the array one heap block when small.
     #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
@@ -72,7 +82,7 @@ impl Interp {
             b.props.mark_array();
             b.props.reserve_dense_exact(len, numeric);
         }
-        obj.borrow_mut().exotic = Exotic::Array;
+        obj.borrow_mut().set_exotic(Exotic::Array, None);
         {
             let mut b = obj.borrow_mut();
             // `length` first: the named prefix of `entries` precedes the elements.

@@ -14,7 +14,7 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName }
 
 /// Prints how long the steps of a compilation take when `LUMEN_OPT_STATS` is set.
 struct Phases(Option<std::time::Instant>);
@@ -39,12 +39,17 @@ impl Host {
             Self::Run => ("lumen_v1_module_run", vec![I64, I32], &[(0, 1)]),
             Self::Call => ("lumen_v1_module_call", vec![I64, I32, I64, I32, I64], &[(0, 1), (2, 1), (4, 1)]),
             Self::ContinueAt => ("lumen_v1_continue_at", vec![I64, I32], &[(0, 1)]),
+            Self::LookupIdentity | Self::LookupName => {
+                let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
+                (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])
+            }
         }
     }
 }
 
 pub(super) struct Build<'p> {
     pub ir: &'p ir::Module,
+    pub uses: super::native::Uses<'p>,
     pub module: &'p mut Module,
     pub pool: image::Pool,
     declared: BTreeSet<u32>,
@@ -54,14 +59,17 @@ pub(super) struct Build<'p> {
     pub sets: Vec<Rules>,
     /// What is known about the registers of every function, see `ir::infer`.
     pub types: Vec<ir::infer::Types>,
-    /// Field sites given a cache so far.
-    pub caches: u32,
-    /// Method call sites given a cache so far.
-    pub methods: u32,
+    /// Plain fields, kept properties and methods share the per-context
+    /// record vector. An optimized caller can refer to a callee's original
+    /// site before its body has been lowered.
+    fields: Sites,
+    /// Equivalent constant field reads can share their guarded layout history.
+    repeated: BTreeMap<(u32, usize), usize>,
     /// Call sites that keep their callee so far, numbered from 1.
-    pub calls: u32,
-    /// The argument counts whose direct call helper is defined, one bit each.
-    pub direct: u128,
+    calls: Sites,
+    /// The program uses a typed view constructor. Ordinary bodies and
+    /// typed spans share this emission hint. Every access still guards it.
+    pub packed: bool,
 }
 
 /// The flags of a function in the image.
@@ -86,7 +94,67 @@ pub(super) fn body_signature() -> Signature {
     Signature::new(vec![Type::I64, Type::I64, Type::I32], vec![Type::I32])
 }
 
+/// Reuse the lookup record for a series of reads of the same ordinary
+/// field on one register. The record never holds an object field value.
+/// Every read still checks the current layout, slot and tag, even after
+/// an intervening call. Keep calls, role-based fields and writes separate.
+fn repeated_fields(m: &ir::Module) -> BTreeMap<(u32, usize), usize> {
+    let mut repeated = BTreeMap::new();
+    for (unit, f) in m.functions.iter().enumerate() {
+        let mut reads: BTreeMap<ir::Reg, BTreeMap<(&[u8], u128), usize>> = BTreeMap::new();
+        for (pc, inst) in f.code.iter().enumerate() {
+            if let ir::Op::GetField { on, name: ir::Const::Text(name), called: false, .. } = &inst.op {
+                let rules = m.rules_at(f, pc);
+                if !rules.has(Rules::FIELD_ROLES) {
+                    let first = *reads.entry(*on).or_default().entry((name, rules.0)).or_insert(pc);
+                    if first != pc { repeated.insert((unit as u32, pc), first); }
+                }
+            }
+            if !reads.is_empty() {
+                inst.op.visit(&mut |r, written| if written { reads.remove(&r); });
+            }
+        }
+    }
+    repeated
+}
+
+/// One-based site numbers. A module only reserves the named-index
+/// buckets on first use. Call sites have their own number space.
+#[derive(Default)]
+struct Sites {
+    ids: BTreeMap<(u32, usize), u32>,
+    names: u32,
+}
+
+impl Sites {
+    fn next(&self) -> Option<u32> {
+        let n = u32::try_from(self.ids.len()).ok()?.checked_add(1)?;
+        if self.names == 0 { Some(n) } else { n.checked_add(abi::INDEX_SLOTS) }
+    }
+
+    fn reserve(&mut self, unit: u32, pc: usize) -> u32 {
+        let next = self.next().unwrap_or(0);
+        *self.ids.entry((unit, pc)).or_insert(next)
+    }
+
+    fn index_base(&mut self) -> u32 {
+        if self.names == 0 {
+            self.names = self.next().filter(|n| n.checked_add(abi::INDEX_SLOTS - 1).is_some()).unwrap_or(0);
+        }
+        self.names
+    }
+}
+
 impl Build<'_> {
+    pub(super) fn field_site(&mut self, unit: u32, pc: usize) -> u32 {
+        let original = self.repeated.get(&(unit, pc)).copied().unwrap_or(pc);
+        self.fields.reserve(unit, original)
+    }
+
+    pub(super) fn call_site(&mut self, unit: u32, pc: usize) -> u32 { self.calls.reserve(unit, pc) }
+
+    pub(super) fn index_base(&mut self) -> u32 { self.fields.index_base() }
+
     /// The index of a set of rules in the image, which services find in the frame of the caller.
     /// None when the program has one set: services then read the module's.
     pub(super) fn rule_index(&self, rules: Rules) -> Result<Option<u32>, String> {
@@ -110,22 +178,32 @@ impl Build<'_> {
     pub(super) fn service(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
         use Type::{I32, I64};
         let sig = Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]);
-        self.import(b, refs, SERVICE + service as u32, service.symbol(), sig, &[(0, 1), (1, 8)])
+        self.import(b, refs, SERVICE + service as u32, service.symbol(), sig, &[(0, 1), (1, 8)], None)
     }
 
     pub(super) fn host(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, host: Host) -> Result<FuncRef, String> {
         let (name, params, pointers) = host.contract();
-        self.import(b, refs, HOST + host as u32, name, Signature::new(params, vec![Type::I32]), pointers)
+        let (ty, pointer) = if matches!(host, Host::LookupIdentity | Host::LookupName) { (Type::I64, Some(8)) } else { (Type::I32, None) };
+        self.import(b, refs, HOST + host as u32, name, Signature::new(params, vec![ty]), pointers, pointer)
     }
 
     fn import(
         &mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, id: u32, name: &str,
-        sig: Signature, pointers: &[(usize, u32)],
+        sig: Signature, pointers: &[(usize, u32)], pointer_result: Option<u32>,
+    ) -> Result<FuncRef, String> {
+        self.reference(b, refs, id, sig, |build, sig| {
+            build.module.import(id, name, sig.clone(), Import { pointers, pointer_result, unwind: Unwind::May })
+        })
+    }
+
+    /// Declare an import or define a private helper once in the module, then
+    /// keep one reference in each calling function. IDs have disjoint ranges.
+    pub(super) fn reference(
+        &mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, id: u32, sig: Signature,
+        define: impl FnOnce(&mut Self, &Signature) -> Result<(), String>,
     ) -> Result<FuncRef, String> {
         if let Some(&f) = refs.get(&id) { return Ok(f); }
-        if self.declared.insert(id) {
-            self.module.import(id, name, sig.clone(), Import { pointers, pointer_result: None, unwind: Unwind::May })?;
-        }
+        if self.declared.insert(id) { define(self, &sig)?; }
         let f = b.func.import_function(sig, id);
         refs.insert(id, f);
         Ok(f)
@@ -159,16 +237,19 @@ impl Compiler {
         }
         let mut phases = Phases::new();
         program.spell();
+        program.unfold();
         program.prepare()?;
         program.declare();
+        super::captures::promote(&mut program);
         program.fit();
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
         let requested = std::mem::take(&mut self.dynamic_exports);
         let mut build = Build {
-            ir: &program, module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
+            ir: &program, uses: super::native::Uses::of(&program),
+            module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types: ir::infer::module(&program),
-            caches: 0, methods: 0, calls: 0, direct: 0,
+            fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
         };
         phases.end("types");
         let mut functions = Vec::new();
@@ -356,4 +437,41 @@ fn wrapper(build: &mut Build<'_>, index: u32, name: &str, arity: usize) -> Resul
     b.ret(&[status]);
     b.finish();
     build.module.define_aligned(name, &f, &[(0, 1), (arity + 1, 1)], 8 * arity.max(1) as u32)
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+    use ir::{Builder, Const, Op};
+
+    #[test]
+    fn field_site_named_indices_are_disjoint_from_earlier_and_later_fields() {
+        let mut sites = Sites::default();
+        assert_eq!(sites.reserve(3, 5), 1);
+        assert_eq!(sites.reserve(9, 2), 2);
+        assert_eq!(sites.index_base(), 3);
+        assert_eq!(sites.reserve(3, 5), 1);
+        assert_eq!(sites.reserve(9, 5), 3 + abi::INDEX_SLOTS);
+        assert_eq!(sites.index_base(), 3);
+        assert_eq!(sites.reserve(8, 1), 4 + abi::INDEX_SLOTS);
+    }
+
+    #[test]
+    fn only_ordinary_reads_of_the_same_name_share_a_history() {
+        let mut b = Builder::new("columns", 2);
+        let dst = b.regs(1);
+        for (on, key, called) in [(0, "x", false), (0, "y", false), (0, "x", true), (1, "x", false), (0, "x", false)] {
+            b.emit(Op::GetField { dst, on, name: Const::text(key), called });
+        }
+        b.copy(0, 1);
+        for _ in 0..3 {
+            b.emit(Op::GetField { dst, on: 0, name: Const::text("x"), called: false });
+        }
+        b.ret([dst]);
+        let mut m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() };
+        assert_eq!(repeated_fields(&m), BTreeMap::from([((0, 4), 0), ((0, 7), 6), ((0, 8), 6)]));
+        m.functions[0].code[7].rules = Some(Rules::FIELD_ROLES);
+        m.functions[0].code[8].rules = Some(Rules::MISSING_THROWS);
+        assert_eq!(repeated_fields(&m), BTreeMap::from([((0, 4), 0)]));
+    }
 }

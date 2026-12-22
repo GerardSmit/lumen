@@ -1270,7 +1270,7 @@ impl Interp {
             );
         }
         ns.borrow_mut().extensible = false;
-        ns.borrow().ic_plain.set(false);
+        ns.borrow().unplain();
         // Pointer-keyed metadata owns a pin until collection evicts both together.
         self.gc_pin(ns);
         self.module_ns.insert(Gc::as_ptr(ns) as usize, live);
@@ -1308,11 +1308,11 @@ impl Interp {
             dst.extensible = false;
         }
         if let Some(live) = self.module_ns.get(&(Gc::as_ptr(base_o) as usize)).cloned() {
-            dns.borrow().ic_plain.set(false);
+            dns.borrow().unplain();
             self.gc_pin(&dns);
             self.module_ns.insert(Gc::as_ptr(&dns) as usize, live);
         }
-        dns.borrow().ic_plain.set(false);
+        dns.borrow().unplain();
         self.deferred_ns
             .insert(Gc::as_ptr(&dns) as usize, DeferredModuleKey {
                 settings: Gc::as_ptr(&self.global) as usize,
@@ -1368,7 +1368,7 @@ impl Interp {
                         if let Some(live) =
                             self.module_ns.get(&(Gc::as_ptr(base_o) as usize)).cloned()
                         {
-                            stub.borrow().ic_plain.set(false);
+                            stub.borrow().unplain();
                             self.gc_pin(&stub);
                             self.module_ns.insert(Gc::as_ptr(&stub) as usize, live);
                         }

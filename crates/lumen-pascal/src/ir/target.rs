@@ -238,10 +238,6 @@ impl Target<Runtime> for Bytecode {
                 out.ext(ex::BRSAME, byte(*lhs)?, byte(*rhs)?, u8::from(*when));
                 branch(out, *to);
             }
-            Op::BranchNil { test, when, empty, to } => {
-                out.ext(ex::BRNIL, byte(*test)?, u8::from(*when) | if *empty { 2 } else { 0 }, 0);
-                branch(out, *to);
-            }
             Op::Library { dst, id, args } => return library(out, byte(*dst)?, id, args),
             _ => return Ok(false),
         }

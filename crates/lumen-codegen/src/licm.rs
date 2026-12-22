@@ -8,8 +8,10 @@
 //! Loops are then processed innermost first, moving to the preheader, in dominance order:
 //! - pure instructions whose operands are all defined outside the loop (or already hoisted);
 //! - loads with an invariant address whose memory nothing in the loop may write: the load is
-//!   readonly, or its alias class is known and no store or call in the loop writes that class
-//!   (see [`MemFlags`], [`CallEffects`]). Loads of unknown class are never hoisted.
+//!   readonly, or its alias class is known, no call in the loop writes that class (see
+//!   [`MemFlags`], [`CallEffects`]) and every store in the loop that may write it addresses the
+//!   same base with a disjoint range (cells of a cell class whole). Loads of unknown class are
+//!   never hoisted.
 //!
 //! The preheader runs whenever the loop is entered, even when the body would not run (the
 //! header's test may exit at once) or would stop at an earlier exit. A hoisted load must then
@@ -18,15 +20,15 @@
 //! every latch — and the load precedes any `trap_if` there.
 //!
 //! Stores, calls and branches stay in the loop: a guard whose condition becomes invariant still
-//! branches there, on a value computed once. Cold blocks are left alone, and an address add (or
+//! branches there, on a value computed once. Rarely run blocks are left alone, and an address add (or
 //! the shift or extension feeding one) whose single use stays in the same block is kept beside
 //! it, where the backends fold it into the addressing mode.
 
-use crate::cfg::{Cfg, Loop};
+use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::ir::*;
 
 /// The only block entering `h` from outside the loop, when it ends in a jump.
-fn existing_preheader(
+pub(crate) fn existing_preheader(
     func: &Function,
     cfg: &Cfg,
     h: Block,
@@ -72,7 +74,7 @@ fn make_preheader(func: &mut Function, cfg: &Cfg, h: Block, in_loop: impl Fn(Blo
     let jump = func.make_inst(InstData::Jump {
         dest: BlockCall {
             block: h,
-            args: params,
+            args: params.into(),
         },
     });
     func.blocks[ph.index()].insts.push(jump);
@@ -139,8 +141,10 @@ fn analyze(func: &Function, cfg: &Cfg, lp: &Loop, s: &mut Scratch) -> Vec<Inst> 
     let mark = &s.mark;
     let in_loop = |b: Block| mark[b.index()] == stamp;
 
-    // What the loop may write, and the block every exit and latch is dominated by.
+    // What the loop's calls may write, its stores, and the block every exit and latch is
+    // dominated by.
     let mut writes = AliasSet::NONE;
+    let mut stores: Vec<(AliasSet, Value, i64, u32, i64)> = Vec::new();
     let mut anchor: Option<Block> = None;
     let mut meet = |b: Block| {
         anchor = Some(match anchor {
@@ -160,7 +164,19 @@ fn analyze(func: &Function, cfg: &Cfg, lp: &Loop, s: &mut Scratch) -> Vec<Inst> 
                     s.defined[r.index()] = stamp;
                 }
             }
-            writes = writes.union(func.writes(i));
+            if let InstData::Store { kind, addr, offset, .. } = *data {
+                let class = func.mem_flags(i).class;
+                let cell = func.cell(class);
+                let (base, at) = crate::opt::memory::address(func, addr, offset, cell);
+                stores.push((AliasSet::of(class), base, at, kind.bytes(), cell));
+            } else if let Some((rest, (class, addr, offset, bytes))) = func.call_writes_at(i) {
+                let cell = func.cell(class);
+                let (base, at) = crate::opt::memory::address(func, addr, offset, cell);
+                stores.push((AliasSet::of(class), base, at, bytes, cell));
+                writes = writes.union(rest);
+            } else {
+                writes = writes.union(func.writes(i));
+            }
             leaves |= may_not_continue(data);
         }
         if leaves || cfg.succs[b.index()].iter().any(|&x| !in_loop(x)) {
@@ -172,9 +188,10 @@ fn analyze(func: &Function, cfg: &Cfg, lp: &Loop, s: &mut Scratch) -> Vec<Inst> 
     }
     let anchor = anchor.unwrap_or(lp.header);
 
+    let cold = rare_in_loop(func, cfg, lp);
     let mut hoist: Vec<Inst> = Vec::new();
     for &b in &lp.blocks {
-        if func.blocks[b.index()].cold {
+        if cold[b.index()] {
             continue;
         }
         let mut first_iteration = cfg.dominates(b, anchor);
@@ -192,14 +209,25 @@ fn analyze(func: &Function, cfg: &Cfg, lp: &Loop, s: &mut Scratch) -> Vec<Inst> 
             if !invariant {
                 continue;
             }
-            let movable = match data {
-                InstData::Load { .. } => {
+            let movable = match *data {
+                InstData::Load { kind, addr, offset } => {
                     let flags = func.mem_flags(i);
                     let unwritten = flags.readonly
-                        || (flags.class.is_known() && !writes.may_touch(flags.class));
+                        || (flags.class.is_known()
+                            && !writes.may_touch(flags.class)
+                            && {
+                                let (base, at) =
+                                    crate::opt::memory::address(func, addr, offset, func.cell(flags.class));
+                                let ty = func.value_type(base);
+                                stores.iter().all(|&(set, b, o, bytes, cell)| {
+                                    !set.may_touch(flags.class)
+                                        || (b == base
+                                            && crate::opt::memory::disjoint(ty, o, bytes, cell, at, kind.bytes()))
+                                })
+                            });
                     unwritten && (flags.notrap || first_iteration)
                 }
-                d => d.is_pure(),
+                ref d => d.is_pure(),
             };
             if movable {
                 hoist.push(i);

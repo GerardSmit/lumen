@@ -97,7 +97,7 @@ pub struct JitFrame<V, H, C, T> {
 // ---- tier thresholds and states --------------------------------------------------------------
 
 /// Backward jumps a code unit takes between looks at its loops (a power of two, minus one).
-pub const TICK_MASK: u32 = (1 << 10) - 1;
+pub const TICK_MASK: u32 = (1 << 9) - 1;
 /// Loop turns and calls of a unit before its first loop compiles. More in the browser, where a
 /// compile is a WebAssembly module round trip through the embedder (about 0.15 ms against tens of
 /// microseconds natively).
@@ -113,12 +113,24 @@ pub const FEW_TRIPS: u32 = 8;
 /// Calls between looks at a whole function (a power of two, minus one). Fewer in the browser,
 /// where code that runs once a frame takes seconds to make a thousand calls: a look can put its
 /// callees in place, which is cheap; when to compile it is up to the counter's value.
-pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else { (1 << 10) - 1 };
-/// Calls per bytecode op a function makes before its first compile: compiling costs tens of
-/// microseconds per op while interpreting one costs tens of nanoseconds, so a large function,
-/// which runs only part of its ops per call, needs proportionally more calls.
-/// Four times as many in the browser (see [`LOOP_HEAT`]).
-pub const FN_CALLS_PER_OP: u32 = if cfg!(target_family = "wasm") { 64 } else { 16 };
+pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else { (1 << 6) - 1 };
+/// Calls per bytecode op a function makes before its first compile in the browser (see [`LOOP_HEAT`]).
+const FN_CALLS_PER_OP: u32 = 64;
+/// The words of the calls a function makes before its first compile elsewhere: what interpreting them
+/// takes is about what a compile costs the program, most of which is done on other threads.
+const FN_WORK: u32 = 100_000;
+/// The least calls before that, so that most of what it does has been seen.
+const FN_CALLS: u32 = 64;
+
+/// Whether `calls` calls of a function of `ops` words are worth its first compile.
+#[inline]
+pub fn calls_enough(calls: u32, ops: usize) -> bool {
+    if cfg!(target_family = "wasm") {
+        return calls >= FN_CALLS_PER_OP.saturating_mul(ops as u32);
+    }
+    calls >= FN_CALLS && calls.saturating_mul(ops as u32) >= FN_WORK
+}
+
 /// Resume exits at one pc before its speculation there is widened.
 pub const DEOPT_LIMIT: u32 = 32;
 /// Eviction rounds after a failed executable allocation (each frees twice the bytes asked).
@@ -179,6 +191,23 @@ impl TierCounters {
                 || eager())
     }
 
+    /// Count a call at which the entry hook has nothing to do; at another, which is not counted,
+    /// false.
+    #[inline(always)]
+    pub fn entry_quiet(&self, eager: bool) -> bool {
+        let (st, c) = (self.fstate.get(), self.calls.get().wrapping_add(1));
+        let quiet = match st {
+            FS_CODE | FS_PENDING => false,
+            FS_DEAD => true,
+            FS_COMPILING if c & POLL_MASK == 0 => false,
+            _ => c & CALL_MASK != 0 && !self.has_code.get() && !eager,
+        };
+        if quiet {
+            self.calls.set(c);
+        }
+        quiet
+    }
+
     /// The inline check at a backward jump: count the tick and report whether the backedge
     /// hook has anything to do (a tick boundary, loop code exists, or `eager`).
     #[inline(always)]
@@ -186,6 +215,29 @@ impl TierCounters {
         let t = self.ticks.get().wrapping_add(1);
         self.ticks.set(t);
         t & TICK_MASK == 0 || self.has_code.get() || eager()
+    }
+
+    /// Count the tick of a backward jump at which the backedge hook has nothing to do; at another,
+    /// which is not counted, false.
+    #[inline(always)]
+    pub fn backedge_quiet(&self, eager: bool) -> bool {
+        let t = self.ticks.get().wrapping_add(1);
+        let quiet = t & TICK_MASK != 0 && !self.has_code.get() && !eager;
+        if quiet {
+            self.ticks.set(t);
+        }
+        quiet
+    }
+
+    /// A native that the unit, of `ops` ops, called made `turns` turns of a loop over a callback:
+    /// native code of the unit has that loop in it, so the turns count as calls, and enough of
+    /// them have the next entry compile it.
+    pub fn looped(&self, turns: u32, ops: usize) {
+        let calls = self.calls.get().saturating_add(turns);
+        self.calls.set(calls);
+        if self.fstate.get() == FS_COLD && calls_enough(calls, ops) {
+            self.fstate.set(FS_PENDING);
+        }
     }
 
     /// Whether `ticks` is on a tick boundary (a look at compiling is due).

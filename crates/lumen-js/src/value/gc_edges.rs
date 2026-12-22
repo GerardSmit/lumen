@@ -39,6 +39,10 @@ unsafe impl GcPayload for Object {
     unsafe fn last_but_one(this: *mut GcBox) {
         super::fn_pair_release(this)
     }
+
+    fn died(this: *const GcBox) {
+        super::note_died(this as usize);
+    }
 }
 
 /// Visit the edges an object holds outside its property map: its prototype and the objects its
@@ -79,6 +83,11 @@ fn visit_object_head<V: Visitor<Object>>(object: &Object, v: &mut V) {
             if let Some(p) = value.obj_ptr() {
                 // SAFETY: a packed object word is a live handle; it is only borrowed.
                 v.strong(&ManuallyDrop::new(unsafe { Gc::from_raw(p) }));
+            }
+        }
+        Callable::Cursor(cursor) => {
+            if let Some(over) = &cursor.over {
+                v.strong(over);
             }
         }
         Callable::Iterator(parts) => {

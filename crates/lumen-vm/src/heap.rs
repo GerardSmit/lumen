@@ -30,6 +30,8 @@ use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
 #[cfg(not(feature = "hosted"))]
 mod single;
 mod slab;
+#[cfg(feature = "jit")]
+mod watch;
 #[cfg(feature = "heap-inline")]
 pub mod inline;
 #[cfg(not(feature = "hosted"))]
@@ -76,7 +78,10 @@ pub const WEAK_MASK: u16 = 0x7fff;
 pub const WEAK_FLAG: u16 = 1 << 15;
 /// The borrow state of a mutably borrowed box; shared borrows count up from 1.
 pub const BORROW_MUT: u16 = 0x8000;
-const BORROW_MAX: u16 = BORROW_MUT - 1;
+/// Set in the borrow state of a box with a [`watch`](GcBox::watch), so that whoever tests for a
+/// free one takes the way that ends it.
+const WATCHED: u16 = 0x4000;
+const BORROW_MAX: u16 = WATCHED - 1;
 
 /// Mark bit of a [`GcScratch`]; the low bits count internal references.
 const GC_MARK: u32 = 1 << 31;
@@ -207,6 +212,12 @@ pub unsafe trait GcPayload: Sized + 'static {
     unsafe fn last_but_one(this: *mut GcBox<Self>) {
         let _ = this;
     }
+
+    /// Called when a box died by its count while weak references to it exist: its slot stays taken
+    /// until they go. JS keeps tables of such objects by address, whose entries can go now.
+    fn died(this: *const GcBox<Self>) {
+        let _ = this;
+    }
 }
 
 /// A payload that is only ever accessed through shared references: every mutation goes through
@@ -262,7 +273,7 @@ impl<T> GcBox<T> {
     #[inline]
     pub fn try_borrow(&self) -> Result<Ref<'_, T>, BorrowError> {
         let b = self.borrow.get();
-        if b >= BORROW_MAX {
+        if b & !WATCHED >= BORROW_MAX {
             return Err(BorrowError);
         }
         self.borrow.set(b + 1);
@@ -278,7 +289,7 @@ impl<T> GcBox<T> {
     }
     #[inline]
     pub fn try_borrow_mut(&self) -> Result<RefMut<'_, T>, BorrowMutError> {
-        if self.borrow.get() != 0 {
+        if self.borrow.get() != 0 && !self.end_watch() {
             return Err(BorrowMutError);
         }
         self.borrow.set(BORROW_MUT);
@@ -291,6 +302,29 @@ impl<T> GcBox<T> {
             Ok(r) => r,
             Err(_) => borrow_mut_panic(),
         }
+    }
+    /// Whether the box was free but for its watch, which is over now.
+    #[cold]
+    fn end_watch(&self) -> bool {
+        #[cfg(feature = "jit")]
+        if self.borrow.get() == WATCHED {
+            watch::end(core::ptr::from_ref(self).cast::<()>() as usize);
+            self.borrow.set(0);
+            return true;
+        }
+        false
+    }
+    /// A word that reads 1 until the box is next borrowed exclusively. `None` for one that is, or
+    /// that changed too often while it was watched.
+    #[cfg(feature = "jit")]
+    pub fn watch(&self) -> Option<std::sync::Arc<core::sync::atomic::AtomicU32>> {
+        let b = self.borrow.get();
+        if b >= BORROW_MUT {
+            return None;
+        }
+        let flag = watch::start(core::ptr::from_ref(self).cast::<()>() as usize, b & WATCHED != 0)?;
+        self.borrow.set(b | WATCHED);
+        Some(flag)
     }
     /// # Safety
     /// The returned reference must not outlive a mutable borrow of the payload.
@@ -580,6 +614,29 @@ impl<T: GcPayload> Clone for Gc<T> {
     }
 }
 
+impl<T: GcPayload> Gc<T> {
+    /// Whether dropping this handle does no more than [`Gc::give_back`].
+    #[inline(always)]
+    pub fn is_loose(&self) -> bool {
+        let b = self.inner();
+        let s = b.strong.get();
+        s.wrapping_sub(2) < STRONG_STICKY - 2 && !(T::LAST_BUT_ONE && s == 2 && b.weak.get() & WEAK_FLAG != 0)
+    }
+
+    /// Give back the count of this [loose](Gc::is_loose) handle, which must be forgotten after.
+    #[inline(always)]
+    pub fn give_back(&self) {
+        let b = self.inner();
+        b.strong.set(b.strong.get() - 1);
+    }
+
+    /// Count the handle once more, for a copy of its bits.
+    #[inline(always)]
+    pub fn share(&self) {
+        strong_bump(self.inner());
+    }
+}
+
 impl<T: GcPayload> Drop for Gc<T> {
     #[inline]
     fn drop(&mut self) {
@@ -689,6 +746,7 @@ unsafe fn drop_box<T: GcPayload>(p: NonNull<GcBox<T>>) {
         slab::free(p.as_ptr());
     } else {
         b.weak.set(w - 1);
+        T::died(p.as_ptr());
     }
 }
 

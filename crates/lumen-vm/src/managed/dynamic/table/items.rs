@@ -1,4 +1,4 @@
-//! The elements of a table: a vector whose length lies at a known place, so compiled code that
+//! Table elements and mutable byte buffers: a vector whose length lies at a known place, so compiled code that
 //! appends within the capacity counts the new element itself (see [`abi::Direct::length`]).
 
 use super::*;
@@ -6,67 +6,73 @@ use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 #[repr(C)]
-pub struct Items {
-    ptr: NonNull<Value>,
+pub struct Items<E = Value> {
+    ptr: NonNull<E>,
     cap: usize,
     /// As wide on every target, so compiled code stores it the same way.
     len: u64,
 }
 
-impl Default for Items {
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::offset_of!(Items<Value>, cap) as i32 == abi::LIST_CAPACITY_OFFSET);
+    assert!(core::mem::offset_of!(Items<Value>, len) as i32 == abi::LIST_LENGTH_OFFSET);
+};
+
+impl<E> Default for Items<E> {
     fn default() -> Self { Self::new() }
 }
 
-impl Drop for Items {
+impl<E> Drop for Items<E> {
     fn drop(&mut self) { drop(self.take()); }
 }
 
-impl Clone for Items {
+impl<E: Clone> Clone for Items<E> {
     fn clone(&self) -> Self { Self::from(self.to_vec()) }
 }
 
-impl From<Vec<Value>> for Items {
-    fn from(v: Vec<Value>) -> Self {
+impl<E> From<Vec<E>> for Items<E> {
+    fn from(v: Vec<E>) -> Self {
         let mut items = Self::new();
         items.put(v);
         items
     }
 }
 
-impl core::ops::Deref for Items {
-    type Target = [Value];
-    fn deref(&self) -> &[Value] {
+impl<E> core::ops::Deref for Items<E> {
+    type Target = [E];
+    fn deref(&self) -> &[E] {
         // SAFETY: the first `len` elements are initialized and owned.
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
     }
 }
 
-impl core::ops::DerefMut for Items {
-    fn deref_mut(&mut self) -> &mut [Value] {
+impl<E> core::ops::DerefMut for Items<E> {
+    fn deref_mut(&mut self) -> &mut [E] {
         // SAFETY: as above, borrowed uniquely.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
     }
 }
 
-impl<'a> IntoIterator for &'a Items {
-    type Item = &'a Value;
-    type IntoIter = core::slice::Iter<'a, Value>;
+impl<'a, E> IntoIterator for &'a Items<E> {
+    type Item = &'a E;
+    type IntoIter = core::slice::Iter<'a, E>;
     fn into_iter(self) -> Self::IntoIter { self.iter() }
 }
 
-impl<'a> IntoIterator for &'a mut Items {
-    type Item = &'a mut Value;
-    type IntoIter = core::slice::IterMut<'a, Value>;
+impl<'a, E> IntoIterator for &'a mut Items<E> {
+    type Item = &'a mut E;
+    type IntoIter = core::slice::IterMut<'a, E>;
     fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
 }
 
 /// Puts the vector back when [`Items::vec`] ends, also by a panic.
-struct Lent<'a> {
-    to: &'a mut Items,
-    v: ManuallyDrop<Vec<Value>>,
+struct Lent<'a, E> {
+    to: &'a mut Items<E>,
+    v: ManuallyDrop<Vec<E>>,
 }
 
-impl Drop for Lent<'_> {
+impl<E> Drop for Lent<'_, E> {
     fn drop(&mut self) {
         // SAFETY: taken once, here.
         let v = unsafe { ManuallyDrop::take(&mut self.v) };
@@ -74,17 +80,17 @@ impl Drop for Lent<'_> {
     }
 }
 
-impl Items {
+impl<E> Items<E> {
     pub const fn new() -> Self { Self { ptr: NonNull::dangling(), cap: 0, len: 0 } }
 
-    fn take(&mut self) -> Vec<Value> {
+    fn take(&mut self) -> Vec<E> {
         // SAFETY: the parts came from a vector of this type, see `put`.
         let v = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len as usize, self.cap) };
         (self.ptr, self.cap, self.len) = (NonNull::dangling(), 0, 0);
         v
     }
 
-    fn put(&mut self, v: Vec<Value>) {
+    fn put(&mut self, v: Vec<E>) {
         let mut v = ManuallyDrop::new(v);
         self.ptr = NonNull::new(v.as_mut_ptr()).unwrap_or(NonNull::dangling());
         self.cap = v.capacity();
@@ -92,19 +98,43 @@ impl Items {
     }
 
     /// Run `f` on the elements as a vector.
-    pub fn vec<T>(&mut self, f: impl FnOnce(&mut Vec<Value>) -> T) -> T {
+    pub fn vec<T>(&mut self, f: impl FnOnce(&mut Vec<E>) -> T) -> T {
         let v = ManuallyDrop::new(self.take());
         let mut lent = Lent { to: self, v };
         f(&mut lent.v)
     }
 
-    pub fn into_vec(mut self) -> Vec<Value> { self.take() }
+    pub fn into_vec(mut self) -> Vec<E> { self.take() }
 
     /// Where the length is, for compiled code.
     pub(super) fn length_address(&mut self) -> u64 { core::ptr::from_mut(&mut self.len) as usize as u64 }
 
-    pub fn capacity(&self) -> usize { self.cap }
+    /// The buffer stays in its GC object. Read both fields afresh after any
+    /// operation that can replace the vector, including a failed edit.
+    #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
+    pub(in super::super) fn addresses(&self) -> (u64, u64) {
+        (core::ptr::from_ref(&self.ptr) as usize as u64, core::ptr::from_ref(&self.len) as usize as u64)
+    }
 
+    pub fn capacity(&self) -> usize { self.cap }
+}
+
+#[cfg(all(test, feature = "aot-buffer", target_pointer_width = "64"))]
+#[test]
+fn packed_view_header_tracks_replacement_and_transfer() {
+    let mut buffer = Items::from(alloc::vec![3u8; 8]);
+    let fields = buffer.addresses();
+    buffer.vec(|v| *v = alloc::vec![5; 4096]);
+    assert_eq!(fields, buffer.addresses());
+    assert_eq!(buffer.len, 4096);
+    assert_eq!(buffer.ptr.as_ptr(), buffer.as_mut_ptr());
+    let moved = buffer.vec(core::mem::take);
+    assert_eq!(fields, buffer.addresses());
+    assert_eq!(buffer.len, 0);
+    assert_eq!(moved[4095], 5);
+}
+
+impl Items {
     pub fn push(&mut self, value: Value) {
         if (self.len as usize) < self.cap {
             // SAFETY: within the capacity, past the initialized elements.

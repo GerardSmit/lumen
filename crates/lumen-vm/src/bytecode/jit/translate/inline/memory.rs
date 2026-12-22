@@ -19,18 +19,60 @@ enum Write {
     Copy { dst: V, offset: i32, src: Option<(V, i32)>, bytes: u8 },
 }
 
-impl<L: Lang> Tr<'_, '_, L> {
+impl<'a, L: Lang> Tr<'a, '_, L> {
+    /// `SetGlobal a, k` through [`Lang::JIT_GLOBAL_SET`], of a value over one that need no release.
+    pub(in super::super) fn global_set(&mut self, pc: usize, insn: &crate::bytecode::Insn) -> Result<(), String> {
+        let emit = L::JIT_GLOBAL_SET.ok_or("no global emitter")?;
+        let slow = self.fb.create_block();
+        let v = self.own_value(insn.a());
+        let to = self.host.and_then(|host| emit(&mut self.fb, host, &mut self.pins, self.p.whole(), pc, self.lang, slow)).filter(|_| matches!(v, Iv::Num(_) | Iv::Reg(_)));
+        let Some((p, o)) = to else {
+            self.fb.jump(slow, &[]);
+            self.fb.switch_to_block(slow);
+            return self.generic(pc, insn);
+        };
+        let join = self.fb.create_block();
+        let old = self.fb.load(MemKind::I32U8, p, o);
+        let ok = self.in_mask(self.spec.trivial, old);
+        self.guard_or(ok, slow);
+        match v {
+            Iv::Num(x) => {
+                let tag = self.i64c(self.spec.num_tag as i64);
+                self.fb.store(MemKind::I64, p, tag, o);
+                self.fb.store(MemKind::F64, p, x, o + PAYLOAD);
+            }
+            _ => {
+                let tag = self.tag(insn.a());
+                let ok = self.in_mask(self.spec.trivial, tag);
+                self.guard_or(ok, slow);
+                let (s, r) = (self.slots(), Self::roff(insn.a()));
+                for half in [0, 8] {
+                    let w = self.fb.load(MemKind::I64, s, r + half);
+                    self.fb.store(MemKind::I64, p, w, o + half);
+                }
+            }
+        }
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// Fixed-size plans, no branches, no managed stores, no hidden frame state.
-    fn memory_target(&self, pc: usize, a: usize, n: usize, c: usize) -> Option<(Rc<Proto<L>>, bool)> {
+    fn memory_target(&self, pc: usize, a: usize, n: usize, c: usize) -> Option<(&'a Frozen<L>, bool)> {
         if self.aot || self.outer.is_some() || !matches!(c, 1 | 2) || n == 0 || n > 8
             || L::FRAME_HOOKS || L::CALL_RECEIVER || L::JIT_FRAME_VISIBLE
             || self.inlined.len() >= MAX_INLINE_SITES
         {
             return None;
         }
-        let Callee::Closure(cl) = self.constant_callee(pc, a)? else { return None };
-        let q = &cl.proto;
-        if q.debug.locked() || q.vararg || q.bind || q.nparams as usize != n
+        let (Callee::Closure(_), Some(q)) = self.constant_callee(pc, a)? else { return None };
+        if q.locked || q.vararg || q.bind || q.nparams as usize != n
             || q.nupvals != 0 || q.max_stack > 32 || q.code.len() > 20
         {
             return None;
@@ -45,7 +87,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             match i.op() {
                 Some(Op::Return) if i.b() == c && at + 1 == q.code.len() => {
                     return match (c, writes, reads, pin) {
-                        (1, 1..=4, _, false) | (2, 0, 1, false) | (2, 0, 0, true) => Some((q.clone(), pin)),
+                        (1, 1..=4, _, false) | (2, 0, 1, false) | (2, 0, 0, true) => Some((q, pin)),
                         _ => None,
                     };
                 }
@@ -125,7 +167,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
-    fn emit_memory_call(&mut self, q: &Proto<L>, a: usize, miss: Block, adopt: Option<u8>) -> Option<V> {
+    fn emit_memory_call(&mut self, q: &Frozen<L>, a: usize, miss: Block, adopt: Option<u8>) -> Option<V> {
         let mut env = vec![None; q.max_stack as usize];
         for i in 0..q.nparams as usize {
             env[i] = Some(Slot::Arg(a + 1 + i));
@@ -246,14 +288,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut pending = None;
         let miss = self.fb.create_block();
         let join = self.fb.create_block();
-        self.inlined.push(Rc::downgrade(&q));
-        let target = self.ptrc(Rc::as_ptr(&q) as i64);
-        let generation = self.i32c(q.tier.generation.get() as i64);
+        self.inlined.push(q);
+        let target = self.ptrc(q.at() as i64);
+        let generation = self.i32c(q.generation as i64);
         let slot = self.i32c(a as i64);
         let check = self.helper(ready::<L> as *const () as usize, &[PTR, Type::I32, PTR, Type::I32], Some(Type::I32));
         let ok = self.fb.call_fn(check, &[self.frame, slot, target, generation])[0];
         self.guard_or(ok, miss);
-        if let Some(adopted) = self.emit_memory_call(&q, a, miss, adopt) {
+        if let Some(adopted) = self.emit_memory_call(q, a, miss, adopt) {
             if crate::bytecode::jit::log_enabled() {
                 let suffix = if adopt.is_some() { " + adopt" } else { "" };
                 crate::bytecode::jit::log(format_args!("{}@{pc}: inline memory {}{suffix}", self.p.name, q.name));
@@ -282,7 +324,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             let (at, i) = self.an.insns[self.cur];
             self.ext_call(at, &i, Some((dst, 1)), None)?;
         }
-        self.fb.jump(join, &[]);
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
         self.fb.switch_to_block(join);
         Ok(true)
     }

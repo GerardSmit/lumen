@@ -1,7 +1,7 @@
 //! The JS emitters the shared JIT calls through `Lang`'s hooks (see `super::lang`): inline
 //! object-layout fast paths ([`layout`]).
 
-pub(super) mod layout;
+pub(crate) mod layout;
 mod mem;
 
 use crate::value::Value;
@@ -18,5 +18,6 @@ const _: () = assert!(
 );
 
 /// `Value` tags (see `Value`'s layout note).
+pub(crate) const TAG_NUM: u8 = 4;
 pub(crate) const TAG_STR: u8 = 6;
 pub(crate) const TAG_OBJ: u8 = 8;

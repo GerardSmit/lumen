@@ -3,6 +3,9 @@ use alloc::vec;
 use super::proto::{GUARD_ERASE, GUARD_MEMBERS, GUARD_READ, GUARD_WRITE};
 use super::*;
 
+#[cfg(feature = "aot-buffer")]
+use super::super::typed::Info as ViewInfo;
+
 const MAX_HOPS: u32 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,6 +24,13 @@ pub(super) struct Want {
     pub call: bool,
     /// Only the default procedure: no override of the field roles and no missing-field hook.
     pub bare: bool,
+    /// Only test the presence of a descriptor. Never read an accessor.
+    pub presence: bool,
+}
+
+impl Want {
+    const FIELD: Self = Self { space: Space::Field, call: false, bare: false, presence: false };
+    const PRESENT: Self = Self { presence: true, ..Self::FIELD };
 }
 
 pub(super) enum Raw {
@@ -38,6 +48,40 @@ fn int_key(rules: Rules, key: &Value) -> Option<i64> {
         if !rules.has(Rules::TRUNCATED_POSITIONS) { return None; }
         key.as_num().filter(|n| n.is_finite() && n.abs() < 9.0e15).map(|n| n as i64)
     })
+}
+
+/// Only lists whose fields are zero-based text keys share positions with index spellings.
+/// Numeric and text entries of a map remain distinct.
+pub(super) fn text_positions(kind: u32, rules: Rules) -> bool {
+    kind == abi::LIST && rules.has(Rules::TEXT_KEYS) && rules.has(Rules::FIELDS_ARE_KEYS)
+        && rules.index() == crate::aot_abi::ZERO_BASED && !rules.has(Rules::TRUNCATED_POSITIONS)
+}
+
+/// An invalid numeric name stays numeric, so it cannot reach a prototype
+/// and a write still performs the element conversion.
+#[cfg(feature = "aot-buffer")]
+enum ViewKey {
+    Number(Option<usize>),
+    Name(Value),
+}
+
+#[cfg(feature = "aot-buffer")]
+impl ViewKey {
+    fn number(n: f64) -> Self {
+        Self::Number(Value::num(n).as_index().and_then(|i| usize::try_from(i).ok()))
+    }
+
+    fn from_bytes(bytes: &[u8], rules: Rules) -> Option<Self> {
+        use super::super::number::{format_number, parse_number_with};
+        if let Some(i) = cursor::index_of(bytes) { return Some(Self::Number(usize::try_from(i).ok())); }
+        // Numeric -0 names element zero. The *string* "-0" is a special
+        // canonical name and never names a valid element.
+        if matches!(bytes, b"-0" | b"NaN" | b"Infinity" | b"-Infinity") { return Some(Self::Number(None)); }
+        if !matches!(bytes.first(), Some(b'0'..=b'9' | b'-')) { return None; }
+        let text = core::str::from_utf8(bytes).ok()?;
+        let n = parse_number_with(text, rules.format())?;
+        (format_number(n, rules.format()) == text).then(|| Self::number(n))
+    }
 }
 
 fn item_at(lay: Layout, rules: Rules, t: &Table, index: i64) -> Option<usize> {
@@ -86,6 +130,16 @@ impl Context {
     /// The key as the table stores it: text for object fields, unified numbers.
     pub(super) fn t_normal(&self, kind: u32, key: &Value) -> Res<Value> {
         let rules = self.rules();
+        if text_positions(kind, rules) {
+            if let Some(n) = key.as_num() {
+                // Both signs of zero denote position zero. Other numbers outside the
+                // array-index domain name ordinary properties, including 2^32 - 1.
+                return match Value::num(n).as_index() {
+                    Some(i) if (0..i64::from(u32::MAX)).contains(&i) => Ok(Value::int(i)),
+                    _ => self.t_text_key(key),
+                };
+            }
+        }
         let as_text = rules.has(Rules::TEXT_KEYS) && fielded(kind);
         match key.tag() {
             abi::REF | abi::TEXT | abi::SHORT => if as_text && !key.is_text() { self.t_text_key(key) } else { Ok(key.clone()) },
@@ -103,6 +157,69 @@ impl Context {
         self.new_text(&text)
     }
 
+    /// Recognize a canonical index only when seeking an element. Hooks and
+    /// prototype lookup still see the original text, and symbols keep their identity.
+    fn t_item_key(&self, on: &Value, kind: u32, rules: Rules, key: &Value) -> Res<Option<i64>> {
+        if !text_positions(kind, rules) || !key.is_text() { return Ok(int_key(rules, key)); }
+        let Some(index) = self.t_position_spelling(key)? else { return Ok(None) };
+        // An explicitly defined property is stored with the named properties.
+        if on.read_table(|t| !t.bare()) == Some(true) && self.t_own_prop(on, key, self.hash(key)?).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(i64::from(index)))
+    }
+
+    pub(super) fn t_position_spelling(&self, key: &Value) -> Res<Option<u32>> {
+        if !key.is_text() { return Ok(None); }
+        let index = if let Some(short) = Short::of(key.word()) {
+            cursor::index_of(short.bytes())
+        } else {
+            let Some(text) = self.text_raw(key) else { return Ok(None) };
+            if text.symbol || text.buffer.len() > 10 { return Ok(None); }
+            if !text.buffer.try_flatten() { return self.exhausted(); }
+            cursor::index_of(text.bytes())
+        };
+        Ok(index)
+    }
+
+    /// Integer keys stay unboxed for ordinary dense positions. A named
+    /// descriptor leaves a hole, and spelling the index finds that entry.
+    pub(super) fn t_position_name(&self, on: &Value, kind: u32, key: &Value) -> Res<Option<Value>> {
+        if key.tag() != abi::INT || !text_positions(kind, self.rules()) { return Ok(None); }
+        let Some(index) = key.as_index().filter(|i| (0..i64::from(u32::MAX)).contains(i)) else { return Ok(None) };
+        let named = on.read_table(|t| !t.map.is_empty()
+            && t.items.get(index as usize).is_some_and(|v| v.tag() == abi::HOLE));
+        if named == Some(true) { self.t_text_key(key).map(Some) } else { Ok(None) }
+    }
+
+    /// An accessor or a hidden list index needs the descriptor table.
+    /// Reserve before publishing either half of the change, then suppress
+    /// all direct element reads and writes by leaving the position a hole.
+    pub(super) fn t_put_descriptor(&self, on: &Value, kind: u32, key: &Value, prop: Prop) -> Res<()> {
+        let spelling = if text_positions(kind, self.rules()) && key.tag() == abi::INT {
+            Some(self.t_text_key(key)?)
+        } else { None };
+        let key = spelling.as_ref().unwrap_or(key);
+        let position = if text_positions(kind, self.rules()) {
+            self.t_position_spelling(key)?.map(|i| i as usize)
+        } else { None };
+        let hash = self.hash(key)?;
+        let Some(me) = on.handle() else { return self.raise(abi::TYPE) };
+        match on.with_table(|t| {
+            if position.is_some_and(|p| !t.reserve_item(p)) { return Old::Full; }
+            let old = t.put(hash, key, prop, |k| self.t_same(me, k, key));
+            if let Some(pos) = position.filter(|_| !matches!(old, Old::Full)) {
+                if pos >= t.items.len() { t.items.resize(pos + 1, Value::HOLE); }
+                else { t.items[pos] = Value::HOLE; }
+            }
+            old
+        }) {
+            None => self.raise(abi::TYPE),
+            Some(Old::Full) => self.exhausted(),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Key equality while the table `me` is borrowed.
     pub(super) fn t_same(&self, me: Handle, stored: &Value, probe: &Value) -> bool {
         if stored.same(probe) { return true; }
@@ -117,11 +234,13 @@ impl Context {
     }
 
     /// [`Self::t_raw`], with the position of a property found by key.
-    fn t_raw_at(&self, on: &Value, kind: u32, key: &Value) -> Res<(Raw, Option<usize>)> {
+    pub(super) fn t_raw_at(&self, on: &Value, kind: u32, key: &Value) -> Res<(Raw, Option<usize>)> {
         let rules = self.rules();
         let lay = layout(kind, rules);
+        let spelling = self.t_position_name(on, kind, key)?;
+        let key = spelling.as_ref().unwrap_or(key);
         if lay != Layout::Hashed {
-            if let Some(i) = int_key(rules, key) {
+            if let Some(i) = self.t_item_key(on, kind, rules, key)? {
                 let found = on.read_table(|t| item_at(lay, rules, t, i).and_then(|p| t.items.get(p).cloned())).flatten();
                 match found {
                     Some(v) if v.tag() == abi::HOLE => return Ok((Raw::Hole, None)),
@@ -195,6 +314,7 @@ impl Context {
         let own = owns(rules, kind, want.space, &norm);
         if own {
             match self.t_raw(on, kind, &norm)? {
+                Raw::Plain(_) | Raw::Getset(..) if want.presence => return Ok(Some(Value::NIL)),
                 Raw::Plain(v) if class_like => return self.t_member(on, kind, v, want).map(Some),
                 Raw::Plain(v) => return Ok(Some(v)),
                 Raw::Getset(get, _) => return self.t_call_getter(on, &get).map(Some),
@@ -204,15 +324,16 @@ impl Context {
         let inherits = is_fielded
             || (fields_are_keys && rules.has(Rules::PROTOTYPE_FIELD) && on.read_table(|t| !t.proto.is_nil()) == Some(true));
         if inherits {
-            if let Some(v) = self.t_inherited(on, kind, &norm, want)? { return Ok(Some(v)); }
+            let name = (text_positions(kind, rules) && norm.as_index().is_some()).then(|| self.t_text_key(&norm)).transpose()?;
+            if let Some(v) = self.t_inherited(on, kind, name.as_ref().unwrap_or(&norm), want)? { return Ok(Some(v)); }
         }
         if class_like {
             if let Some(v) = self.t_from_meta(on, &norm)? { return Ok(Some(v)); }
         }
         if (want.space == Space::Field || fields_are_keys) && norm.is_text() {
-            if let Some(v) = self.t_builtin(on, &norm, want.call)? { return Ok(Some(v)); }
+            if let Some(v) = self.t_builtin(on, &norm, want)? { return Ok(Some(v)); }
         }
-        if !want.bare {
+        if !want.bare && !want.presence {
             if let Some(h) = self.t_missing_hook(on, kind, roles) {
                 return self.t_through(on, &h, &norm, depth).map(Some);
             }
@@ -248,14 +369,14 @@ impl Context {
 
     /// The field by the default procedure of the field roles.
     pub(in crate::managed::dynamic) fn field_bare(&self, on: &Value, name: &Value) -> Res<Option<Value>> {
-        self.t_find(on, name, Want { space: Space::Field, call: false, bare: true }, 0)
+        self.t_find(on, name, Want { bare: true, ..Want::FIELD }, 0)
     }
 
     /// The result of a hook: a function is called with the receiver and key,
     /// a table is indexed.
     fn t_through(&self, on: &Value, hook: &Value, key: &Value, depth: u32) -> Res<Value> {
         if hook.table_kind().is_some() && !self.is_callable(hook) {
-            let want = Want { space: Space::Index, call: false, bare: false };
+            let want = Want { space: Space::Index, ..Want::FIELD };
             return Ok(self.t_find(hook, key, want, depth + 1)?.unwrap_or(Value::NIL));
         }
         self.call_value(hook, vec![on.clone(), key.clone()])
@@ -266,11 +387,116 @@ impl Context {
         self.raise_with(abi::TYPE, abi::MSG_INDEX, vec![self.kind_name(on), shown])
     }
 
+    #[cfg(feature = "aot-buffer")]
+    fn t_view_key(&self, on: &Value, info: &mut ViewInfo, key: &Value) -> Res<ViewKey> {
+        if let Some(n) = key.as_num() { return Ok(ViewKey::number(n)); }
+        let name = self.t_normal(abi::OBJECT, key)?;
+        // Converting an object to its property name may have run user code.
+        if key.table_kind().is_some() {
+            let Some(current) = self.typed_info(on) else { return self.raise(abi::TYPE) };
+            *info = current;
+        }
+        let index = if let Some(short) = Short::of(name.word()) {
+            ViewKey::from_bytes(short.bytes(), self.rules())
+        } else {
+            let Some(text) = self.text_raw(&name) else { return self.exhausted() };
+            if text.symbol { return Ok(ViewKey::Name(name)); }
+            if !text.buffer.try_flatten() { return self.exhausted(); }
+            ViewKey::from_bytes(text.bytes(), self.rules())
+        };
+        Ok(index.unwrap_or(ViewKey::Name(name)))
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    fn t_view_field(&self, on: &Value, name: &Value) -> Res<Option<Prop>> {
+        let Some(fields) = self.typed_fields(on) else { return Ok(None) };
+        Ok(self.t_own_prop(&fields, name, self.hash(name)?))
+    }
+
+    /// The fields table is private storage. A getter sees the view, and
+    /// checking ownership must never invoke user code.
+    #[cfg(feature = "aot-buffer")]
+    pub(super) fn t_view_own(&self, on: &Value, name: &Value, read: bool) -> Res<Option<Value>> {
+        match self.t_view_field(on, name)? {
+            Some(Prop::Plain(v)) => Ok(Some(v)),
+            Some(Prop::Getset(g)) if read && !g.get.is_nil() => self.t_call_getter(on, &g.get).map(Some),
+            Some(Prop::Getset(_)) => Ok(Some(Value::NIL)),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    pub(super) fn t_view_accessor(&self, on: &Value, mut info: ViewInfo, key: &Value,
+                                  get: Option<Value>, set: Option<Value>) -> Res<()> {
+        let ViewKey::Name(name) = self.t_view_key(on, &mut info, key)? else { return self.raise(abi::TYPE) };
+        if get.iter().chain(set.iter()).any(|f| !self.is_callable(f)) { return self.raise(abi::TYPE); }
+        let new = self.t_view_field(on, &name)?.is_none();
+        self.with_typed_fields(on, |fields| {
+            self.t_store_accessors(fields, &name, get, set)?;
+            // DefineAccessor does not carry descriptor flags. Apply the default
+            // only to a new property and preserve an existing property's flags.
+            if new { self.t_hide(fields, &name, true)?; }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    fn t_view_inherited(&self, info: &ViewInfo, name: &Value) -> Res<Option<Prop>> {
+        if info.proto.table_kind().is_none() { return Ok(None); }
+        let hash = self.hash(name)?;
+        self.t_walk(&info.proto, |holder| Ok(self.t_own_prop(holder, name, hash)))
+    }
+
+    /// A raw read asks only about own properties. An ordinary numeric miss
+    /// reads undefined, including when a prototype has a matching name.
+    #[cfg(feature = "aot-buffer")]
+    fn t_view_read(&self, on: &Value, mut info: ViewInfo, key: &Value, want: Option<Want>) -> Res<Option<Value>> {
+        let name = match self.t_view_key(on, &mut info, key)? {
+            ViewKey::Number(index) => return match index.filter(|&i| i < self.typed_count(&info)) {
+                Some(_) if want.is_some_and(|w| w.presence) => Ok(Some(Value::NIL)),
+                Some(i) => self.typed_read(&info, i).map(Some),
+                None => Ok(want.filter(|w| !w.presence).map(|_| Value::NIL)),
+            },
+            ViewKey::Name(name) => name,
+        };
+        if let Some(v) = self.t_view_own(on, &name, want.is_some_and(|w| !w.presence))? { return Ok(Some(v)); }
+        let Some(want) = want else { return Ok(None) };
+        match self.t_view_inherited(&info, &name)? {
+            Some(_) if want.presence => Ok(Some(Value::NIL)),
+            Some(Prop::Plain(v)) => self.t_member(on, abi::OBJECT, v, want).map(Some),
+            Some(Prop::Getset(g)) if g.get.is_nil() => Ok(Some(Value::NIL)),
+            Some(Prop::Getset(g)) => self.t_call_getter(on, &g.get).map(Some),
+            None => self.t_builtin(on, &name, want),
+        }
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    fn t_view_write(&self, on: &Value, mut info: ViewInfo, key: &Value, value: Value) -> Res<()> {
+        let name = match self.t_view_key(on, &mut info, key)? {
+            ViewKey::Number(index) => return self.typed_index_write(on, &info, index, &value),
+            ViewKey::Name(name) => name,
+        };
+        let property = match self.t_view_field(on, &name)? {
+            None => self.t_view_inherited(&info, &name)?,
+            own => own,
+        };
+        let readonly = match property {
+            Some(Prop::Getset(g)) if !g.set.is_nil() => return self.t_call_setter(on, &g.set, value),
+            Some(Prop::Getset(_)) => true,
+            Some(Prop::Plain(_)) => false,
+            None => self.t_method_word(on, &name)?.is_some_and(|word| word & abi::PROPERTY != 0),
+        };
+        if readonly {
+            return if self.rules().has(Rules::IGNORED_WRITES) { Ok(()) } else { self.raise(abi::TYPE) };
+        }
+        self.with_typed_fields(on, |fields| self.raw_set(fields, name, value))
+    }
+
     fn t_find_plain(&self, on: &Value, key: &Value, want: Want) -> Res<Option<Value>> {
         let rules = self.rules();
         if on.tag() <= abi::HOLE {
             if want.space == Space::Field && key.is_text() {
-                if let Some(v) = self.t_builtin(on, key, want.call)? { return Ok(Some(v)); }
+                if let Some(v) = self.t_builtin(on, key, want)? { return Ok(Some(v)); }
             }
             let missing = rules.has(Rules::NIL_IS_EMPTY) || (want.space == Space::Field && rules.has(Rules::FIELD_ROLES));
             return if missing { Ok(None) } else { self.not_indexable(on, key) };
@@ -287,6 +513,7 @@ impl Context {
         }
         #[cfg(feature = "aot-buffer")]
         if let Some(info) = self.typed_info(on) {
+            if info.text_indices(rules) { return self.t_view_read(on, info, key, Some(want)); }
             if want.space == Space::Index {
                 if let Some(i) = int_key(rules, key) {
                     return match at(rules.index(), i, self.typed_count(&info)) {
@@ -329,8 +556,79 @@ impl Context {
         if want.space == Space::Index && rules.has(Rules::FIELD_ROLES) && !matches!(on.tag(), abi::REF | abi::TEXT | abi::SHORT | abi::NATIVE) {
             return self.not_indexable(on, key);
         }
-        if key.is_text() { return self.t_builtin(on, key, want.call); }
+        if key.is_text() { return self.t_builtin(on, key, want); }
         Ok(None)
+    }
+
+    fn t_function_fields(&self, on: &Value) -> Res<Option<Value>> {
+        let Some(fields) = on.with_function(|f| f.fields.clone()) else { return Ok(None) };
+        if !fields.is_nil() { return Ok(Some(fields)); }
+        let created = self.new_table(Table::new(abi::OBJECT))?;
+        let keep = created.clone();
+        on.change_function(|f| f.fields = keep);
+        Ok(Some(created))
+    }
+
+    /// Convert a JavaScript descriptor before touching the destination.
+    /// A missing half of an accessor preserves its old value. An explicit
+    /// undefined removes that half. Never read a previous getter to
+    /// determine presence, and never invoke a setter to define a value.
+    pub(in crate::managed::dynamic) fn t_define_property(&self, on: &Value, key: &Value, descriptor: &Value) -> Res<()> {
+        if on.tag() != abi::REF || descriptor.tag() != abi::REF { return self.raise(abi::TYPE); }
+        let key = self.t_normal(abi::OBJECT, key)?;
+        let read = |name| self.lookup(descriptor, &self.new_text(name)?);
+        let flag = |name| read(name)?.as_ref().map(|v| self.truthy(v)).transpose();
+        let enumerable = flag("enumerable")?;
+        let configurable = flag("configurable")?;
+        let value = read("value")?;
+        let writable = flag("writable")?;
+        let method = |name| {
+            let item = read(name)?;
+            if item.as_ref().is_some_and(|v| v.tag() != abi::NIL && !self.is_callable(v)) {
+                return self.raise(abi::TYPE);
+            }
+            Ok(item)
+        };
+        let (get, set) = (method("get")?, method("set")?);
+        let accessor = get.is_some() || set.is_some();
+        let data = writable.is_some() || value.is_some();
+        if accessor && data { return self.raise(abi::TYPE); }
+        let put = |table: &Value, name: &Value| {
+            let Some((kind, _)) = self.t_shape(table) else { return self.raise(abi::TYPE) };
+            let name = self.t_normal(kind, name)?;
+            let previous = self.t_raw(table, kind, &name)?;
+            let exists = !matches!(previous, Raw::Absent | Raw::Hole);
+            let visible = enumerable.unwrap_or_else(|| {
+                exists && table.read_table(|t| {
+                    !t.hidden.iter().any(|k| self.identical(k, &name))
+                }) == Some(true)
+            });
+            if accessor {
+                self.t_store_accessors(table, &name, get, set)?;
+            } else if !exists || value.is_some() || data && matches!(previous, Raw::Getset(..)) {
+                return self.t_define(table, &name, value.clone().unwrap_or(Value::NIL), visible);
+            }
+            self.t_hide(table, &name, !visible)
+        };
+        #[cfg(feature = "aot-buffer")]
+        if let Some(mut info) = self.typed_info(on).filter(|v| v.text_indices(self.rules())) {
+            return match self.t_view_key(on, &mut info, &key)? {
+                ViewKey::Number(index) => {
+                    if accessor || [configurable, enumerable, writable].contains(&Some(false))
+                        || index.is_none_or(|i| i >= self.typed_count(&info)) {
+                        return self.raise(abi::TYPE);
+                    }
+                    match value {
+                        Some(v) => self.typed_index_write(on, &info, index, &v),
+                        None => Ok(()),
+                    }
+                }
+                ViewKey::Name(name) => self.with_typed_fields(on, |fields| put(fields, &name)),
+            };
+        }
+        let _ = configurable;
+        if let Some(fields) = self.t_function_fields(on)? { return put(&fields, &key); }
+        put(on, &key)
     }
 
     /// The `prototype` of a function that has none yet: a fresh object that names the function.
@@ -338,15 +636,7 @@ impl Context {
         let proto = self.new_table(Table::new(abi::OBJECT))?;
         let name = self.new_text("constructor")?;
         self.set_field(&proto, &name, on.clone())?;
-        let fields = match on.with_function(|f| f.fields.clone()) {
-            Some(f) if f.table_kind().is_some() => f,
-            _ => {
-                let created = self.new_table(Table::new(abi::OBJECT))?;
-                let keep = created.clone();
-                on.with_function(|f| f.fields = keep);
-                created
-            }
-        };
+        let Some(fields) = self.t_function_fields(on)? else { return self.raise(abi::TYPE) };
         self.set_field(&fields, key, proto.clone())?;
         Ok(proto)
     }
@@ -422,14 +712,59 @@ impl Context {
         t.kind == abi::MAP && t.keys.is_nil() && t.proto.is_nil() && t.linear.is_empty() && !self.rules().has(Rules::PROTOTYPE_FIELD)
     }
 
-    /// The plain value a plain map keeps under a text the program names, where the hint of that
-    /// name points, when the general lookup would find just that.
-    pub(super) fn t_named_entry(&self, on: &Value, key: &Value) -> Option<Value> {
+    /// Revalidate a per-name slot on every receiver. On a collision the
+    /// regular hash and equality check can relocate it. Preserve the
+    /// difference between an absent field and an intercepted access.
+    pub(in crate::managed::dynamic) fn t_hint_at<'t>(
+        &self, t: &'t Table, me: Handle, name: &Value, hint: &NameHint,
+    ) -> Result<Option<(&'t Value, usize)>, ()> {
+        let at = hint.field.get() as usize;
+        if let Some(value) = t.plain_value(at, Some(name)) { return Ok(Some((value, at))); }
+        let Some(p) = t.find(hint.hash, |k| self.t_same(me, k, name)) else { return Ok(None) };
+        let value = t.plain_value(p, None).ok_or(())?;
+        hint.field.set(p as u32);
+        Ok(Some((value, p)))
+    }
+
+    /// A positive own lookup by a constant text key can use the same
+    /// checked name hint as a field read. Only a proven plain absence
+    /// can skip the ordinary lookup, including inherited properties.
+    pub(super) fn t_named_entry(&self, on: &Value, key: &Value, base: u32) -> Option<Value> {
+        let (value, layout) = self.t_read_named(on, key, base, |v| v.cloned().unwrap_or_default())?;
+        if let Some((shape, at)) = layout {
+            let bucket = (key.word().aux >> abi::TEXT_NAME_SHIFT) & (abi::INDEX_SLOTS - 1);
+            if let Some(site) = (base - 1).checked_add(bucket) {
+                super::services::keep_layout(self, site as usize, shape, at as u32 + 1, Some(key));
+            }
+        }
+        Some(value)
+    }
+
+    /// Reuse the same positive and negative checks for an owned service
+    /// result or a read-only probe. An intercepted or unproved read never
+    /// calls the projection. A proved absence calls it with None.
+    pub(in crate::managed::dynamic) fn t_read_named<T>(
+        &self, on: &Value, key: &Value, base: u32, read: impl FnOnce(Option<&Value>) -> T,
+    ) -> Option<(T, Option<(u64, usize)>)> {
         if !key.is_text() || key.tag() == abi::TEXT && key.word().aux & abi::TEXT_SYMBOL != 0 { return None; }
         let (_, hint) = self.name_hint(key)?;
+        let me = on.handle()?;
         on.read_table(|t| {
-            if !self.t_plain_map(t) { return None; }
-            t.plain_at(hint.field.get() as usize, key).filter(|v| v.tag() != abi::HOLE)
+            if !self.t_plain_map(t) && !(t.kind == abi::OBJECT && self.rules().has(Rules::FIELDS_ARE_KEYS)
+                && t.flags & BOXED == 0 && t.keys.is_nil() && self.t_unhooked(t, Hook::GetIndex)) { return None; }
+            match self.t_hint_at(t, me, key, hint).ok()? {
+                Some((value, at)) if value.tag() != abi::HOLE => {
+                    // Grown shapes are rooted separately for each kind.
+                    // Exclude class layouts and any module index hook.
+                    let cache = base != 0 && t.kind == abi::OBJECT && t.grown()
+                        && t.direct.shape != 0 && !self.rules().has(Rules::FIELD_ROLES)
+                        && self.state().module.hooks[Hook::GetIndex as usize] == abi::NONE;
+                    let layout = cache.then(|| t.shape_at(at)).flatten().map(|shape| (shape, at));
+                    Some((read(Some(value)), layout))
+                }
+                Some(_) => None,
+                None => self.t_plain_name_miss(t, key, hint).then(|| (read(None), None)),
+            }
         })?
     }
 
@@ -489,14 +824,28 @@ impl Context {
     }
 
     pub fn get(&self, on: &Value, key: &Value) -> Res<Value> {
-        match self.t_find(on, key, Want { space: Space::Index, call: false, bare: false }, 0)? {
+        match self.t_find(on, key, Want { space: Space::Index, ..Want::FIELD }, 0)? {
             Some(v) => Ok(v),
             None => self.t_absent(on, key),
         }
     }
 
+    pub(in crate::managed::dynamic) fn has_attribute(&self, on: &Value, name: &Value) -> Res<bool> {
+        let rules = self.rules();
+        if rules.has(Rules::PROTOTYPE_FIELD) {
+            if let Some(h) = self.hook(on, Hook::Contains) {
+                let found = self.call_value(&h, vec![on.clone(), name.clone()])?;
+                return self.truthy(&found);
+            }
+            if rules.has(Rules::FIELDS_ARE_KEYS) && !rules.has(Rules::FIELD_ROLES) {
+                return Ok(self.t_find(on, name, Want::PRESENT, 0)?.is_some());
+            }
+        }
+        Ok(self.lookup(on, name)?.is_some())
+    }
+
     pub fn lookup(&self, on: &Value, name: &Value) -> Res<Option<Value>> {
-        self.t_find(on, name, Want { space: Space::Field, call: false, bare: false }, 0)
+        self.t_find(on, name, Want::FIELD, 0)
     }
 
     pub(super) fn missing_key<T>(&self, key: &Value) -> Res<T> {
@@ -540,7 +889,7 @@ impl Context {
     /// nothing else has.
     pub(super) fn t_read(&self, on: &Value, name: &Value, called: bool) -> Res<Value> {
         if self.state().module.hooks[Hook::Absent as usize] == abi::NONE { return self.t_field(on, name, called); }
-        if let Some(v) = self.t_find(on, name, Want { space: Space::Field, call: called, bare: false }, 0)? {
+        if let Some(v) = self.t_find(on, name, Want { call: called, ..Want::FIELD }, 0)? {
             if v.tag() != abi::HOLE { return Ok(v); }
         }
         match self.global_by_role(Hook::Absent)? {
@@ -551,7 +900,7 @@ impl Context {
 
     /// The field `name`. With `called` it is only called with `on` as its receiver.
     pub(super) fn t_field(&self, on: &Value, name: &Value, called: bool) -> Res<Value> {
-        match self.t_find(on, name, Want { space: Space::Field, call: called, bare: false }, 0)? {
+        match self.t_find(on, name, Want { call: called, ..Want::FIELD }, 0)? {
             Some(v) => Ok(v),
             None if self.closed_class(on) => self.absent_class_key(name),
             None if self.rules().has(Rules::MISSING_THROWS) => self.missing_field(on, name),
@@ -561,7 +910,7 @@ impl Context {
 
     /// The function a method call on `on` runs. The receiver is passed first.
     pub(super) fn t_method(&self, on: &Value, name: &Value) -> Res<Value> {
-        match self.t_find(on, name, Want { space: Space::Field, call: true, bare: false }, 0)? {
+        match self.t_find(on, name, Want { call: true, ..Want::FIELD }, 0)? {
             Some(v) => Ok(v),
             None if self.closed_class(on) => self.absent_class_key(name),
             None if self.rules().has(Rules::MISSING_THROWS) => self.missing_field(on, name),
@@ -570,10 +919,30 @@ impl Context {
     }
 
     pub fn raw_get(&self, on: &Value, key: &Value) -> Res<Option<Value>> {
-        let Some((kind, _)) = self.t_shape(on) else { return Ok(None) };
+        self.raw_member(on, key, false)
+    }
+
+    /// Accessors have an own descriptor even though a raw value read
+    /// cannot return one. Neither operation may invoke the getter.
+    pub(in crate::managed::dynamic) fn has_own(&self, on: &Value, key: &Value) -> Res<bool> {
+        Ok(self.raw_member(on, key, true)?.is_some())
+    }
+
+    fn raw_member(&self, on: &Value, key: &Value, presence: bool) -> Res<Option<Value>> {
+        let Some((kind, _)) = self.t_shape(on) else {
+            #[cfg(feature = "aot-buffer")]
+            if let Some(info) = self.typed_info(on).filter(|v| v.text_indices(self.rules())) {
+                return self.t_view_read(on, info, key, None);
+            }
+            return Ok(None);
+        };
+        if kind == abi::MAP && key.tag() == abi::REF {
+            if let Some(value) = self.t_object_entry(on, key) { return Ok(Some(value)); }
+        }
         let norm = self.t_normal(kind, key)?;
         Ok(match self.t_raw(on, kind, &norm)? {
             Raw::Plain(v) => Some(v),
+            Raw::Getset(..) if presence => Some(Value::NIL),
             _ => None,
         })
     }
@@ -645,8 +1014,10 @@ impl Context {
         let lay = layout(kind, rules);
         let removes = rules.has(Rules::NIL_REMOVES) && value.is_nil();
         let mut value = value;
+        let spelling = self.t_position_name(on, kind, key)?;
+        let key = spelling.as_ref().unwrap_or(key);
         if lay != Layout::Hashed {
-            if let Some(i) = int_key(rules, key) {
+            if let Some(i) = self.t_item_key(on, kind, rules, key)? {
                 let (policy, sparse) = (rules.index(), rules.has(Rules::SPARSE_LISTS));
                 let placed = on.with_table(|t| match lay {
                     Layout::Positional => match slot_for_write(policy, i, t.items.len()) {
@@ -763,7 +1134,7 @@ impl Context {
 
     /// The field `name` of `on` as the program reads it, or None when it has none.
     pub(in crate::managed::dynamic) fn t_field_opt(&self, on: &Value, name: &Value) -> Res<Option<Value>> {
-        let found = self.t_find(on, name, Want { space: Space::Field, call: false, bare: false }, 0)?;
+        let found = self.t_find(on, name, Want::FIELD, 0)?;
         Ok(found.filter(|v| v.tag() != abi::HOLE))
     }
 
@@ -778,51 +1149,87 @@ impl Context {
         }
     }
 
-    /// A new table of `kind` holding the `count` pairs `pair` gives, on the lasting shape their
+    /// A new table of `kind` holding the `count` pairs starting at `base`, on the lasting shape their
     /// keys reach in order, as storing them one by one would end. None when a key is no name of the
     /// program or repeats, or a value would remove its key.
     pub(in crate::managed::dynamic) fn t_new_shaped(
-        &self, kind: u32, count: usize, pair: impl Fn(usize) -> (Value, Value),
+        &self, kind: u32, count: usize, r: &Regs, base: u32,
     ) -> Res<Option<Value>> {
-        let removes = self.rules().has(Rules::NIL_REMOVES);
-        let mut slots = Vec::new();
-        if slots.try_reserve_exact(count).is_err() { return self.exhausted(); }
-        // A literal starting with the name the last one of this kind started with often repeats its
-        // layout: its keys are then the names of that shape, in order.
-        let first = (count > 0).then(|| self.name_hint(&pair(0).0).map(|(_, hint)| hint)).flatten();
-        let kept = first.and_then(|hint| hint.literal.borrow().as_ref().filter(|(k, s)| *k == kind && s.names.len() == count).map(|(_, s)| s.clone()));
-        if let Some(shape) = kept {
-            for (i, name) in shape.names.iter().enumerate() {
-                let (key, value) = pair(i);
-                if !name.same(&key) || removes && value.is_nil() { break; }
-                slots.push(value);
-            }
-            if slots.len() == count {
-                return self.new_table_with(kind, |t| t.use_fixed(Fixed::filled(shape, slots))).map(Some);
-            }
-            slots.clear();
+        let Some(shape) = self.t_literal_shape(kind, count, r, base) else { return Ok(None) };
+        let values = (0..count).map(|i| r.get(base + 2 * i as u32 + 1));
+        let Some(fixed) = Fixed::filled(shape, values) else { return self.exhausted() };
+        self.new_table_with(kind, |t| t.use_fixed(fixed)).map(Some)
+    }
+
+    /// Resolve the complete layout before reserving slots or cloning register values.
+    /// A miss on a late key must not acquire and then discard every preceding value.
+    fn t_literal_shape(&self, kind: u32, count: usize, r: &Regs, base: u32) -> Option<Rc<Shape>> {
+        if count == 0 { return self.t_root(kind).cloned(); }
+        if count > MAX_GROWN { return None; }
+        let key_at = |i: usize| base + 2 * i as u32;
+        let hint_at = |i| r.peek(key_at(i), |key| self.name_hint(key).map(|(_, hint)| hint));
+        let first = hint_at(0)?;
+        if self.rules().has(Rules::NIL_REMOVES) && (0..count).any(|i| r.peek(key_at(i) + 1, Value::is_nil)) {
+            return None;
         }
-        let Some(mut shape) = self.t_root(kind).cloned() else { return Ok(None) };
+        // name_hint checked the first key against its module constant. Only a layout
+        // starting with that very key is installed here, so compare the remaining names.
+        if let Some((cached_kind, shape)) = first.literal.borrow().as_ref() {
+            if *cached_kind == kind && shape.names.len() == count
+                && (1..count).all(|i| r.peek(key_at(i), |key| shape.names[i].same(key))) {
+                debug_assert!(r.peek(base, |key| shape.names[0].same(key)));
+                return Some(shape.clone());
+            }
+        }
+        let mut shape = self.t_root(kind)?.clone();
         for i in 0..count {
-            let (key, value) = pair(i);
-            let Some((_, hint)) = self.name_hint(&key) else { return Ok(None) };
-            if removes && value.is_nil() { return Ok(None); }
-            // The step an add of this name took last, which literals of one layout repeat.
-            let from = Rc::as_ptr(&shape) as usize as u64;
-            let known = hint.step.borrow().as_ref().filter(|(at, _)| *at == from).map(|(_, next)| next.clone());
-            shape = match known {
-                Some(next) => next,
-                None => {
-                    if shape.names.iter().any(|n| n.same(&key)) { return Ok(None); }
-                    let Some(next) = shape.with(&key, hint.hash) else { return Ok(None) };
-                    *hint.step.borrow_mut() = Some((from, next.clone()));
-                    next
-                }
-            };
-            slots.push(value);
+            let hint = if i == 0 { first } else { hint_at(i)? };
+            shape = r.peek(key_at(i), |key| self.t_next_shape(&shape, key, hint))?;
         }
-        if let Some(hint) = first { *hint.literal.borrow_mut() = Some((kind, shape.clone())); }
-        self.new_table_with(kind, |t| t.use_fixed(Fixed::filled(shape, slots))).map(Some)
+        *first.literal.borrow_mut() = Some((kind, shape.clone()));
+        Some(shape)
+    }
+
+    /// Layout transitions only describe a new own name, independent of
+    /// prototype or assignment policy. Name hints are module constants,
+    /// and a grown shape keeps the address used as the transition key.
+    fn t_next_shape(&self, shape: &Rc<Shape>, name: &Value, hint: &NameHint) -> Option<Rc<Shape>> {
+        let from = Rc::as_ptr(shape) as usize as u64;
+        if let Some((_, next)) = hint.step.borrow().as_ref().filter(|(at, _)| *at == from) {
+            return Some(next.clone());
+        }
+        if shape.names.iter().enumerate().any(|(i, n)| {
+            shape.grown.as_ref().is_none_or(|g| g.0.get(i) == Some(&hint.hash))
+                && (n.same(name) || self.identical(n, name))
+        }) { return None; }
+        let next = shape.with(name, hint.hash)?;
+        *hint.step.borrow_mut() = Some((from, next.clone()));
+        Some(next)
+    }
+
+    /// Enumerable definitions add own data even when a prototype has a
+    /// setter. Replacements, dictionaries and descriptor changes still
+    /// use the full definition path. No speculative field is published.
+    pub(super) fn t_define_step(&self, on: &Value, name: &Value, value: Value) -> Result<(), Value> {
+        let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
+        if !name.is_text() || value.tag() == abi::HOLE
+            || value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return Err(value); }
+        let mut value = Some(value);
+        let slot = on.add_to_table(|t| {
+            if t.kind != abi::OBJECT || t.frozen() || !t.map.is_empty() || !t.hidden.is_empty()
+                || t.flags & (READONLY | SEALED | CLOSED) != 0 || !t.keys.is_nil() || t.weak != 0 { return None; }
+            let f = t.fixed.as_mut()?;
+            if !f.shape.grown.as_ref().is_some_and(|g| g.1 == abi::OBJECT) { return None; }
+            let next = self.t_next_shape(&f.shape, name, hint)?;
+            match f.append(next, value.take()?) {
+                Ok(at) => Some(at),
+                Err(v) => { value = Some(v); None }
+            }
+        });
+        match slot {
+            Some(slot) => { hint.field.set(slot as u32); Ok(()) }
+            None => Err(value.unwrap_or(Value::NIL)),
+        }
     }
 
     /// The lasting shape tables of `kind` reach by getting fields named `names` in this order.
@@ -838,29 +1245,88 @@ impl Context {
     /// `on.name`, for the constant `name`, when its hint points at a plain field of `on`, or of the
     /// tables that answer for the fields `on` lacks, and nothing answers a read before those do.
     pub(super) fn t_read_hinted(&self, on: &Value, name: &Value) -> Option<Value> {
-        self.t_read_site(on, name).map(|(v, _)| v)
+        self.t_read_hops(on, name, false).map(|(v, _, _)| v)
     }
 
-    /// [`Context::t_read_site`], with the number of prototypes the lookup went through.
+    /// A plain get may also return the language abstraction for a missing field.
     pub(super) fn t_read_site(&self, on: &Value, name: &Value) -> Option<(Value, Option<(u64, u32)>)> {
-        self.t_read_hops(on, name).map(|(v, site, _)| (v, site))
+        self.t_read_hops(on, name, true).map(|(v, site, _)| (v, site))
     }
 
     /// The method `on.name` from the cache of site `site`, and whether the receiver is passed,
     /// when the cache holds for `on`.
-    pub(super) fn method_at_site(&self, site: usize, on: &Value) -> Option<(Value, bool)> {
-        let changes = table::changes();
-        if changes == u32::MAX { return None; }
-        let (shape, proto) = on.read_table(|t| site_key(t, on))??;
+    pub(super) fn method_at_site(&self, site: usize, on: &Value, _called: bool) -> Option<(Value, bool)> {
         let sites = self.state().methods.borrow();
         let s = sites.get(site)?;
+        if s.slot != 0 { return None; }
+        #[cfg(target_pointer_width = "64")]
+        if s.own_native != 0 {
+            return (_called && on.read_table(|t| t.direct.own_native) == Some(s.own_native))
+                .then(|| (s.function.clone(), false));
+        }
+        let changes = table::changes();
+        if changes == u32::MAX { return None; }
+        #[cfg(target_pointer_width = "64")]
+        if s.key == abi::VERSIONED_PROTO {
+            let version = on.read_table(|t| t.direct.own_native)?;
+            return (version != 0 && s.shape == u64::from(version) && s.changes == changes)
+                .then(|| (s.function.clone(), true));
+        }
+        let (shape, proto) = on.read_table(|t| site_key(t, on))??;
         (s.shape == shape && s.changes == changes && s.proto.handle() == proto).then(|| (s.function.clone(), s.passes != 0))
+    }
+
+    /// GetCalled reads the function alone. Keep a versioned native or the
+    /// location of an own field. Different instances of a layout may have
+    /// different closures and a replacement need not change its shape.
+    pub(super) fn t_read_called(&self, site: Option<usize>, on: &Value, name: &Value) -> Option<Value> {
+        if matches!(on.tag(), abi::TEXT | abi::SHORT) && on.word().aux & abi::TEXT_SYMBOL == 0 {
+            return self.t_cached_text_method(name);
+        }
+        let (function, own, _hops) = self.t_read_hops(on, name, false)?;
+        if let Some(site) = site.filter(|_| !self.rules().has(Rules::FIELD_ROLES)) {
+            #[cfg(target_pointer_width = "64")]
+            if _hops == 0 && function.tag() == abi::NATIVE {
+                if let Some(own_native) = self.native_version(on, false) {
+                    self.install_method(site, MethodSite { function: function.clone(), own_native, ..MethodSite::default() });
+                    return Some(function);
+                }
+            }
+            if let Some((shape, slot)) = own {
+                self.install_method(site, MethodSite { shape, slot: slot + 1, ..MethodSite::default() });
+            }
+        }
+        Some(function)
+    }
+
+    /// Issue one token per version of a table, shared by all its GetCalled sites. Watching
+    /// closes in-place field stores. Refreshing the view invalidates the token, even if the
+    /// layout and the receiver's address stay unchanged. Exhaustion leaves lookups uncached.
+    #[cfg(target_pointer_width = "64")]
+    fn native_version(&self, on: &Value, absent: bool) -> Option<u32> {
+        let mut payload = on.payload()?.borrow_mut();
+        let Kind::Dynamic(Object::Table(t)) = &mut payload.kind else { return None };
+        // A weak sweep can remove a property, never add one. Only the
+        // absence proof can use this token on a weak table.
+        if !matches!(t.kind, abi::MAP | abi::OBJECT) || t.scope || (!absent && t.weak != 0) || !t.keys.is_nil()
+            || t.opaque || !t.linear.is_empty() || !t.hidden.is_empty() || !t.items.is_empty() {
+            return None;
+        }
+        if t.direct.own_native == 0 {
+            let last = &self.state().own_native;
+            let next = last.get().checked_add(1)?;
+            last.set(next);
+            t.flags |= WATCHED;
+            t.expose();
+            t.direct.own_native = next;
+        }
+        Some(t.direct.own_native)
     }
 
     /// Look `on.name` up for method call site `site`, and cache what it finds when that came
     /// from a prototype through plain fields alone.
     pub(super) fn t_method_for_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
-        let (function, hops, through_hooks) = match self.t_read_hops(on, name) {
+        let (function, hops, through_hooks) = match self.t_read_hops(on, name, false) {
             Some((function, _, hops)) => (function, hops, true),
             None => (self.t_class_method(on, name)?, 1, false),
         };
@@ -892,14 +1358,51 @@ impl Context {
         Some(value)
     }
 
+    /// A map can contain keys of its own and inherit from arbitrary
+    /// prototypes. Certify the absence of this particular key along the
+    /// complete lookup path before using a library method. A getter or a
+    /// present entry always sends the original operation to the service.
+    #[cfg(target_pointer_width = "64")]
+    fn map_library_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
+        let rules = self.rules();
+        if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES)
+            || on.table_kind() != Some(abi::MAP) || self.name_hint(name).is_none() { return None; }
+        if !matches!(self.t_raw(on, abi::MAP, name).ok()?, Raw::Absent) { return None; }
+        let hash = self.hash(name).ok()?;
+        if rules.has(Rules::PROTOTYPE_FIELD) {
+            let shadow = self.t_walk_from(on, |holder| {
+                if self.t_own_prop(holder, name, hash).is_some() { return Ok(Some(())); }
+                watch_table(holder);
+                Ok(None)
+            }).ok()?;
+            if shadow.is_some() { return None; }
+        }
+        let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
+        Intrinsic::from_id(id)?;
+        let version = self.native_version(on, true)?;
+        let changes = table::changes();
+        if changes == u32::MAX { return None; }
+        let method = Value::native_method(id);
+        self.install_method(site, MethodSite {
+            shape: u64::from(version), key: abi::VERSIONED_PROTO, function: method.clone(),
+            changes, passes: 1, ..MethodSite::default()
+        });
+        Some(method)
+    }
+
     /// The library method `name` of a container of the library shape, kept for call site `site`.
     /// Such a container has no field of that name and inherits nothing, in every language.
     pub(super) fn t_library_for_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
         let keys = self.rules().has(Rules::FIELDS_ARE_KEYS);
-        if !name.is_text() || !table::library_shape(on.read_table(|t| t.direct.shape)?, keys) { return None; }
+        if !name.is_text() { return None; }
+        if !table::library_shape(on.read_table(|t| t.direct.shape)?, keys) {
+            #[cfg(target_pointer_width = "64")]
+            return self.map_library_site(site, on, name);
+            #[cfg(not(target_pointer_width = "64"))]
+            return None;
+        }
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
-        let native = Word::native(id);
-        let method = Value::plain(Word { bits: native.bits | abi::NATIVE_METHOD, ..native });
+        let method = Value::native_method(id);
         self.keep_method(site, on, &method, true, |_| true);
         Some(method)
     }
@@ -909,6 +1412,25 @@ impl Context {
         let shape = on.read_table(|t| t.direct.shape)?;
         if !name.is_text() || !table::library_shape(shape, self.rules().has(Rules::FIELDS_ARE_KEYS)) { return None; }
         (self.t_method_word(on, name).ok()?? == Intrinsic::Length as u32 | abi::PROPERTY).then_some(shape)
+    }
+
+    /// Cache only the resolution of the property. Its value is recomputed
+    /// from the live backing store. The prototype lookup uses the same
+    /// named-key rules as t_view_read and never invokes an accessor.
+    #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
+    pub(super) fn t_view_length_site(&self, on: &Value, name: &Value) -> Option<MethodSite> {
+        let mut info = self.typed_info(on)?;
+        if !info.text_indices(self.rules()) || !name.is_text() || self.typed_fields(on).is_some() { return None; }
+        let ViewKey::Name(key) = self.t_view_key(on, &mut info, name).ok()? else { return None };
+        if self.t_method_word(on, &key).ok()?? != (Intrinsic::Length as u32 | abi::PROPERTY)
+            || self.t_view_inherited(&info, &key).ok()?.is_some() { return None; }
+        self.t_walk(&info.proto, |holder| { watch_table(holder); Ok(None::<()>) }).ok()?;
+        let changes = table::changes();
+        if changes == u32::MAX { return None; }
+        Some(MethodSite {
+            shape: abi::PACKED_SHAPE, key: table::proto_key(&info.proto), changes,
+            slot: abi::LENGTH_SLOT, proto: info.proto, ..MethodSite::default()
+        })
     }
 
     /// Keep what a method call on the class `on` itself read, `found`, when that is the plain
@@ -939,6 +1461,10 @@ impl Context {
         let changes = table::changes();
         if changes == u32::MAX { return; }
         let key = if shape == 0 { 0 } else { table::proto_key(&proto) };
+        self.install_method(site, MethodSite { shape, key, function: function.clone(), changes, passes: u32::from(passes), proto, slot, ..MethodSite::default() });
+    }
+
+    pub(super) fn install_method(&self, site: usize, record: MethodSite) {
         let state = self.state();
         let mut sites = state.methods.borrow_mut();
         if sites.len() <= site {
@@ -946,7 +1472,6 @@ impl Context {
             if sites.try_reserve(more).is_err() { return; }
             sites.resize_with(site + 1, MethodSite::default);
         }
-        let record = MethodSite { shape, key, function: function.clone(), changes, passes: u32::from(passes), proto, slot, ..MethodSite::default() };
         let old = core::mem::replace(&mut sites[site], record);
         state.activations.set_methods(&sites);
         drop(sites);
@@ -975,8 +1500,13 @@ impl Context {
     /// Mark the tables that constructing `object` as an instance of `class` read: the class, its
     /// ancestors and those of the object. False when one of them has no chain.
     pub(in crate::managed::dynamic) fn t_watch_construction(&self, class: &Value, object: &Value) -> bool {
-        watch_table(class);
-        self.t_watch_classes(class) && self.t_watch_classes(object)
+        self.t_watch_call(class) && self.t_watch_classes(object)
+    }
+
+    /// A callable can acquire an own call hook or inherit a new one.
+    pub(in crate::managed::dynamic) fn t_watch_call(&self, on: &Value) -> bool {
+        watch_table(on);
+        self.t_watch_classes(on)
     }
 
     /// Mark the tables a lookup through `hops` prototypes from `on` read, so their changes count.
@@ -996,10 +1526,9 @@ impl Context {
 
     /// [`Context::t_read_hinted`], with the shape and slot that every table of that shape holds the
     /// field in, when it is an own field in a slot.
-    fn t_read_hops(&self, on: &Value, name: &Value) -> Option<(Value, Option<(u64, u32)>, usize)> {
+    fn t_read_hops(&self, on: &Value, name: &Value, allow_absent: bool) -> Option<(Value, Option<(u64, u32)>, usize)> {
         let (_, hint) = self.name_hint(name)?;
         let rules = self.rules();
-        let at = hint.field.get() as usize;
         // Hooks live on the prototypes only, and no kind takes a field through its roles.
         let chains = !rules.has(Rules::FIELD_ROLES) && !rules.has(Rules::PROTOTYPE_FIELD);
         let roles = rules.has(Rules::FIELD_ROLES);
@@ -1007,35 +1536,31 @@ impl Context {
         // reads and has no members. That can change with the holder, so no site keeps it.
         let open = roles && on.read_table(|t| t.kind == abi::OBJECT) == Some(true)
             && self.t_guard(on, abi::OBJECT) & (GUARD_READ | GUARD_MEMBERS) == 0;
-        let mut cur = on.clone();
+        // The caller already keeps the receiver alive. Only a prototype
+        // reached after a miss needs another owner for the next iteration.
+        let mut inherited = None;
         for hop in 0..MAX_HOPS {
+            let cur = inherited.as_ref().unwrap_or(on);
             let me = cur.handle()?;
             let own = cur.read_table(|t| {
                 let through = roles && fielded(t.kind);
                 if through && !(open && hop == 0) || !owns(rules, t.kind, Space::Field, name) { return Err(()); }
-                // As for writes, a miss at the hint looks the field up and moves the hint.
-                let found = match t.plain_at(at, name) {
-                    Some(v) => Some((v, at)),
-                    None => match t.find(hint.hash, |k| self.t_same(me, k, name)) {
-                        Some(p) => match t.prop(p) {
-                            Some(Prop::Plain(v)) => { hint.field.set(p as u32); Some((v, p)) }
-                            _ => return Err(()),
-                        },
-                        None => None,
-                    },
-                };
+                let found = self.t_hint_at(t, me, name, hint)?;
                 if let Some((v, at)) = found {
                     let site = t.shape_at(at).filter(|_| hop == 0 && !through).map(|shape| (shape, at as u32));
-                    return if v.tag() == abi::HOLE { Err(()) } else { Ok(Some((v, site, hop as usize))) };
+                    return if v.tag() == abi::HOLE { Err(()) } else { Ok(Some((v.clone(), site, hop as usize))) };
+                }
+                if allow_absent && hop == 0 && self.t_plain_name_miss(t, name, hint) {
+                    return Ok(Some((Value::NIL, None, 0)));
                 }
                 if !chains || fielded(t.kind) { return Err(()); }
                 Ok(None)
             })?.ok()?;
             if own.is_some() { return own; }
-            if self.t_method_word(&cur, name).ok()?.is_some() { return None; }
-            let next = self.hook(&cur, Hook::GetMissing)?;
+            if self.t_method_word(cur, name).ok()?.is_some() { return None; }
+            let next = self.hook(cur, Hook::GetMissing)?;
             if next.table_kind().is_none() || self.is_callable(&next) { return None; }
-            cur = next;
+            inherited = Some(next);
         }
         None
     }
@@ -1129,10 +1654,10 @@ impl Context {
                 _ => return None,
             }
             let f = t.fixed.as_mut()?;
-            f.slots.try_reserve(1).ok()?;
-            f.slots.push(value.take()?);
-            f.shape = after.clone();
-            Some(f.slots.len() - 1)
+            match f.append(after.clone(), value.take()?) {
+                Ok(at) => Some(at),
+                Err(v) => { value = Some(v); None }
+            }
         });
         match slot {
             Some(slot) => { hint.field.set(slot as u32); Ok(()) }
@@ -1309,6 +1834,19 @@ impl Context {
         let n = self.to_int(value)?;
         let Ok(n) = usize::try_from(n) else { return self.raise(abi::BOUNDS) };
         if n > u32::MAX as usize { return self.raise(abi::BOUNDS); }
+        if text_positions(abi::LIST, self.rules())
+            && on.read_table(|t| n < t.items.len() && !t.map.is_empty()) == Some(true) {
+            let keys = on.read_table(|t| {
+                let mut out = Vec::new();
+                for k in t.every_key() { self.push(&mut out, k.clone())?; }
+                Res::Ok(out)
+            }).unwrap()?;
+            for k in keys {
+                if self.t_position_spelling(&k)?.is_some_and(|pos| pos as usize >= n) {
+                    self.t_remove_own(on, &k)?;
+                }
+            }
+        }
         let grown = on.with_table(|t| {
             if n <= t.items.len() { t.items.truncate(n); return true; }
             if t.items.try_reserve(n - t.items.len()).is_err() { return false; }
@@ -1362,6 +1900,7 @@ impl Context {
         }
         #[cfg(feature = "aot-buffer")]
         if let Some(info) = self.typed_info(on) {
+            if info.text_indices(self.rules()) { return self.t_view_write(on, info, &key, value); }
             let Some(i) = int_key(self.rules(), &key) else {
                 let shown = self.display_plain(&key, false).unwrap_or_default();
                 return self.raise_with(abi::TYPE, abi::MSG_STORE, vec![self.kind_name(on), shown]);
@@ -1376,19 +1915,11 @@ impl Context {
         if let Some(done) = self.bytes_assign(on, &key, &value) { return done; }
         #[cfg(feature = "aot-regex")]
         if let Some(done) = self.regex_assign(on, &key, &value) { return done; }
-        let Some(fields) = on.with_function(|f| f.fields.clone()) else { return {
+        let Some(fields) = self.t_function_fields(on)? else { return {
             if on.tag() > abi::HOLE && self.rules().has(Rules::IGNORED_WRITES) { return Ok(()); }
             let shown = self.display_plain(&key, false).unwrap_or_default();
             self.raise_with(abi::TYPE, abi::MSG_STORE, vec![self.kind_name(on), shown])
         } };
-        let fields = if fields.is_nil() {
-            let created = self.new_table(Table::new(abi::OBJECT))?;
-            let keep = created.clone();
-            on.with_function(|f| f.fields = keep);
-            created
-        } else {
-            fields
-        };
         self.set_field(&fields, &key, value)
     }
 
@@ -1407,9 +1938,10 @@ impl Context {
             };
         }
         let norm = self.t_normal(kind, key)?;
+        let norm = self.t_position_name(on, kind, &norm)?.unwrap_or(norm);
         let lay = layout(kind, rules);
         if lay != Layout::Hashed {
-            if let Some(i) = int_key(rules, &norm) {
+            if let Some(i) = self.t_item_key(on, kind, rules, &norm)? {
                 let (policy, sparse) = (rules.index(), rules.has(Rules::SPARSE_LISTS));
                 let taken = on.with_table(|t| t.item_take(lay == Layout::Array, policy, i, sparse)).flatten();
                 match taken {
@@ -1470,6 +2002,18 @@ impl Context {
 
     /// The Delete service: whether the key existed.
     pub(super) fn t_delete(&self, on: &Value, key: &Value) -> Res<bool> {
+        #[cfg(feature = "aot-buffer")]
+        if let Some(mut info) = self.typed_info(on).filter(|v| v.text_indices(self.rules())) {
+            match self.t_view_key(on, &mut info, key)? {
+                ViewKey::Number(index) if index.is_some_and(|i| i < self.typed_count(&info)) =>
+                    return if self.rules().has(Rules::IGNORED_WRITES) { Ok(false) } else { self.raise(abi::TYPE) },
+                ViewKey::Number(_) => {}
+                ViewKey::Name(name) => {
+                    if let Some(fields) = self.typed_fields(on) { self.remove(&fields, &name)?; }
+                }
+            }
+            return Ok(true);
+        }
         if self.rules().has(Rules::PROTOTYPE_FIELD) {
             if let Some(h) = self.hook(on, Hook::DeleteIndex) {
                 let done = self.call_value(&h, vec![on.clone(), key.clone()])?;
@@ -1488,6 +2032,9 @@ impl Context {
         let rules = self.rules();
         #[cfg(feature = "aot-buffer")]
         if let Some(info) = self.typed_info(on) {
+            if info.text_indices(rules) {
+                return Ok(self.t_view_read(on, info, key, Some(Want::PRESENT))?.is_some());
+            }
             for item in self.typed_values(&info)? {
                 if self.equal(&item, key)? { return Ok(true); }
             }
@@ -1562,6 +2109,514 @@ impl Context {
     }
 }
 
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::{with_module, with_names};
+
+    fn property_rules() -> Rules {
+        Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::SPARSE_LISTS)
+            .with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::PROTOTYPE_FIELD)
+    }
+
+    #[test]
+    fn data_descriptor_replaces_both_accessors_and_preserves_enumeration() {
+        with_names(property_rules(), &["amount", "value", "enumerable", "writable"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let descriptor = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = ctx.constant(0);
+            let fail = Value::plain(Word::native(Intrinsic::Throw as u32));
+            ctx.t_accessors(&on, key, Some(fail.clone()), Some(fail)).unwrap();
+            ctx.raw_set(&descriptor, ctx.constant(1).clone(), Value::num(4.0)).unwrap();
+            ctx.t_define_property(&on, key, &descriptor).unwrap();
+            assert_eq!(ctx.get(&on, key).unwrap().as_num(), Some(4.0));
+            assert_eq!(on.read_table(|t| t.first_keys().count()), Some(1));
+            ctx.raw_set(&descriptor, ctx.constant(2).clone(), Value::bool(false)).unwrap();
+            ctx.t_define_property(&on, key, &descriptor).unwrap();
+            assert_eq!(on.read_table(|t| t.first_keys().count()), Some(0));
+            ctx.remove(&descriptor, ctx.constant(1)).unwrap();
+            ctx.raw_set(&descriptor, ctx.constant(3).clone(), Value::bool(true)).unwrap();
+            ctx.t_define_property(&on, key, &descriptor).unwrap();
+            assert_eq!(ctx.get(&on, key).unwrap().as_num(), Some(4.0));
+        });
+    }
+
+    #[test]
+    fn named_indices_recheck_each_layout_and_exclude_boxed_receivers() {
+        with_names(property_rules(), &["ore", "supplyTotal"], |ctx| {
+            let (a, b) = (ctx.constant(0), ctx.constant(1));
+            let x = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let y = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for (record, left, right, value) in [(&x, a, b, 5), (&y, b, a, 17)] {
+                ctx.raw_set(record, left.clone(), Value::int(value)).unwrap();
+                ctx.raw_set(record, right.clone(), Value::int(value + 1)).unwrap();
+            }
+            for _ in 0..3 {
+                for (record, name, expected) in [(&x, a, 5), (&y, a, 18), (&x, b, 6), (&y, b, 17)] {
+                    let via_key = ctx.t_named_entry(record, name, 0).unwrap();
+                    assert_eq!(via_key.as_index(), Some(expected));
+                    assert_eq!(via_key.word(), ctx.get(record, name).unwrap().word());
+                }
+            }
+            ctx.remove(&x, a).unwrap();
+            assert!(ctx.t_named_entry(&x, a, 0).is_none());
+            y.with_table(|t| t.flags |= BOXED).unwrap();
+            assert!(ctx.t_named_entry(&y, a, 0).is_none());
+        });
+        with_names(Rules::default(), &["ore"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let name = ctx.constant(0);
+            ctx.raw_set(&on, name.clone(), Value::int(9)).unwrap();
+            assert!(ctx.t_named_entry(&on, name, 0).is_none());
+        });
+    }
+
+    #[test]
+    fn named_probes_borrow_values_and_distinguish_misses_from_undefined() {
+        with_names(property_rules(), &["entry", "absent"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let (entry, absent) = (ctx.constant(0), ctx.constant(1));
+            let probe = |k: &Value| {
+                // SAFETY: the inputs stay alive. Copy the result before
+                // mutating the object or calling back into the runtime.
+                unsafe { crate::managed::dynamic::lumen_v1_lookup_name(ctx, &on.0, &k.0).as_ref().copied() }
+            };
+            ctx.raw_set(&ctx.state().globals, ctx.new_text("\0builtin9").unwrap(), proto.clone()).unwrap();
+            let value = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&on, entry.clone(), value.clone()).unwrap();
+            let before = value.payload().unwrap().strong();
+            assert_eq!(probe(entry), Some(value.word()));
+            assert_eq!(value.payload().unwrap().strong(), before);
+            assert!(ctx.t_find(&on, absent, Want::FIELD, 0).unwrap().is_none());
+            assert_eq!(probe(absent), Some(Word::NIL));
+            ctx.raw_set(&proto, absent.clone(), Value::int(9)).unwrap();
+            assert_eq!(probe(absent), None);
+            ctx.t_accessor(&on, entry, Value::plain(Word::native(Intrinsic::Throw as u32)), false).unwrap();
+            assert_eq!(probe(entry), None);
+            assert_eq!(probe(&Value::int(3)), None);
+            ctx.t_define(&on, entry, Value::num(4.0), true).unwrap();
+            assert_eq!(probe(entry), Some(Word::num(4.0)));
+        });
+    }
+
+    #[test]
+    fn identity_lookups_borrow_only_the_current_plain_entry() {
+        with_names(property_rules(), &[], |ctx| {
+            let mut table = Table::new(abi::MAP);
+            table.weak = WEAK_KEYS;
+            let map = ctx.new_table(table).unwrap();
+            let key = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let other = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let probe = |on: &Value, k: &Value| {
+                // SAFETY: the inputs stay alive and the result is copied
+                // immediately, before any changes to the runtime or map.
+                unsafe {
+                    crate::managed::dynamic::lumen_v1_lookup_identity(ctx, &on.0, &k.0).as_ref().copied()
+                }
+            };
+            assert_eq!(probe(&map, &key), None);
+            ctx.set(&map, key.clone(), Value::int(31)).unwrap();
+            assert_eq!(probe(&map, &key), Some(Word::int(31)));
+            assert_eq!(probe(&key, &key), None);
+            assert_eq!(probe(&map, &other), None);
+            ctx.set(&map, key.clone(), other.clone()).unwrap();
+            assert_eq!(probe(&map, &key), Some(other.word()));
+            ctx.remove(&map, &key).unwrap();
+            assert_eq!(probe(&map, &key), None);
+        });
+    }
+
+    #[test]
+    fn raw_object_entries_recheck_identity_presence_and_current_owners() {
+        with_names(property_rules(), &[], |ctx| {
+            for weak in [0, WEAK_KEYS, WEAK_VALUES, WEAK_KEYS | WEAK_VALUES] {
+                let mut table = Table::new(abi::MAP);
+                table.weak = weak;
+                let map = ctx.new_table(table).unwrap();
+                let key = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let other = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let record = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.set(&map, key.clone(), record.clone()).unwrap();
+                assert!(ctx.t_object_entry(&map, &other).is_none());
+                let first = ctx.t_object_entry(&map, &key).unwrap();
+                assert!(first.same(&record));
+                ctx.set(&map, key.clone(), Value::int(31)).unwrap();
+                assert_eq!(ctx.raw_get(&map, &key).unwrap().unwrap().word(), Word::int(31));
+                ctx.remove(&map, &key).unwrap();
+                assert!(ctx.t_object_entry(&map, &key).is_none());
+                assert!(ctx.raw_get(&map, &key).unwrap().is_none());
+                ctx.set(&map, other.clone(), Value::int(13)).unwrap();
+                assert!(ctx.t_object_entry(&map, &key).is_none());
+                assert!(first.same(&record));
+                assert_eq!(ctx.t_object_entry(&map, &other).unwrap().word(), Word::int(13));
+            }
+        });
+    }
+
+    #[test]
+    fn raw_object_entries_exclude_custom_hashes_nonmaps_and_structural_keys() {
+        with_names(property_rules().with(Rules::STRUCTURAL_KEYS), &[], |ctx| {
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            let key = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let list = ctx.new_list(abi::LIST, vec![Value::int(12)]).unwrap();
+            ctx.set(&map, list.clone(), Value::int(11)).unwrap();
+            assert!(ctx.t_object_entry(&map, &list).is_none());
+            assert!(ctx.t_object_entry(&list, &key).is_none());
+            ctx.set(&map, key.clone(), Value::int(19)).unwrap();
+            assert!(ctx.t_object_entry(&map, &key).is_some());
+            map.with_table(|t| t.keys = list.clone()).unwrap();
+            assert!(ctx.t_object_entry(&map, &key).is_none());
+        });
+    }
+
+    #[test]
+    fn attribute_presence_does_not_invoke_an_own_or_inherited_getter() {
+        with_names(property_rules(), &[], |ctx| {
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let child = ctx.new_object_with(abi::OBJECT, &proto).unwrap();
+            let key = ctx.new_text("inside").unwrap();
+            assert!(!ctx.has_attribute(&child, &key).unwrap());
+            ctx.t_accessor(&proto, &key, Value::plain(Word::native(Intrinsic::Throw as u32)), false).unwrap();
+            assert!(ctx.raw_get(&proto, &key).unwrap().is_none());
+            assert!(ctx.has_own(&proto, &key).unwrap());
+            assert!(!ctx.has_own(&child, &key).unwrap());
+            assert_eq!(ctx.intrinsic(Intrinsic::HasOwn, vec![proto.clone(), key.clone()]).unwrap().as_bool(), Some(true));
+            for holder in [proto, child] {
+                assert_eq!(ctx.intrinsic(Intrinsic::HasAttribute, vec![holder, key.clone()]).unwrap().as_bool(), Some(true));
+            }
+        });
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    mod view_keys {
+        use super::*;
+        use lumen_common::buffer::ElemKind;
+
+        fn view(ctx: &Context, flags: u32) -> ViewInfo {
+            ViewInfo {
+                buffer: ctx.object(Object::Bytes(vec![10, 11, 12].into())).unwrap(),
+                offset: 1, len: 2, kind: ElemKind::U8, flags,
+                proto: ctx.new_table(Table::new(abi::OBJECT)).unwrap(),
+            }
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        #[test]
+        fn length_sites_require_the_registered_property_and_an_unshadowed_live_view() {
+            use crate::managed::dynamic::image::tests::with_methods;
+            let methods = [
+                (abi::ON_TYPED, 0, Intrinsic::Length as u32 | abi::PROPERTY),
+                (abi::ON_TYPED, 1, Intrinsic::Length as u32),
+            ];
+            with_methods(property_rules(), &["elements", "length"], &methods, |ctx| {
+                let info = view(ctx, abi::TYPED_LENIENT);
+                let a = ctx.typed_make(info.clone()).unwrap();
+                let b = ctx.typed_make(info.clone()).unwrap();
+                let name = ctx.constant(0);
+                assert!(ctx.t_view_length_site(&a, ctx.constant(1)).is_none());
+                let site = ctx.t_view_length_site(&a, name).unwrap();
+                assert_eq!(site.key, table::proto_key(&info.proto));
+                assert_eq!(site.shape, abi::PACKED_SHAPE);
+                assert_eq!(site.slot, abi::LENGTH_SLOT);
+                assert_eq!(ctx.t_field(&a, name, false).unwrap().as_index(), Some(2));
+                // Ordinary assignment cannot shadow a read-only property.
+                assert!(ctx.set_field(&a, name, Value::int(31)).is_err());
+                assert!(ctx.t_view_length_site(&a, name).is_some());
+                // Defining an own setter can. Its absent getter reads NIL.
+                ctx.t_accessor(&a, name, Value::plain(Word::native(Intrinsic::Throw as u32)), true).unwrap();
+                assert!(ctx.t_view_length_site(&a, name).is_none());
+                assert!(ctx.has_own(&a, name).unwrap());
+                assert!(ctx.t_field(&a, name, false).unwrap().is_nil());
+                let inherited = ctx.t_view_length_site(&b, name).unwrap();
+                ctx.t_accessor(&info.proto, name, Value::plain(Word::native(Intrinsic::Throw as u32)), false).unwrap();
+                assert_ne!(inherited.changes, table::changes());
+                assert!(ctx.t_view_length_site(&b, name).is_none());
+            });
+        }
+
+        #[test]
+        fn canonical_numeric_keys_never_reach_the_prototype() {
+            with_names(property_rules().with(Rules::IGNORED_WRITES), &[], |ctx| {
+                let info = view(ctx, abi::TYPED_LENIENT);
+                let a = ctx.typed_make(info.clone()).unwrap();
+                let zero = ctx.new_text("0").unwrap();
+                ctx.set(&a, Value::num(-0.0), Value::int(32)).unwrap();
+                assert_eq!(ctx.get(&a, &zero).unwrap().as_index(), Some(32));
+                assert!(ctx.contains(&a, &zero).unwrap());
+                assert!(!ctx.t_delete(&a, &zero).unwrap());
+                ctx.set_field(&a, &ctx.new_text("1").unwrap(), Value::int(31)).unwrap();
+                assert_eq!(ctx.get(&a, &Value::int(1)).unwrap().as_index(), Some(31));
+                for spelling in ["-0", "2", "-1", "1.5", "1e+21", "1e-7", "NaN", "Infinity", "-Infinity", "4294967295"] {
+                    let key = ctx.new_text(spelling).unwrap();
+                    ctx.raw_set(&info.proto, key.clone(), Value::int(14)).unwrap();
+                    ctx.set(&a, key.clone(), Value::int(8)).unwrap();
+                    assert!(ctx.get(&a, &key).unwrap().is_nil(), "{spelling}");
+                    assert!(ctx.raw_get(&a, &key).unwrap().is_none());
+                    assert!(!ctx.contains(&a, &key).unwrap());
+                    assert_eq!(ctx.intrinsic(Intrinsic::HasAttribute, vec![a.clone(), key.clone()]).unwrap().as_bool(), Some(false));
+                    assert!(ctx.t_delete(&a, &key).unwrap());
+                }
+                assert!(ctx.typed_fields(&a).is_none());
+                assert_eq!(ctx.get(&a, &zero).unwrap().as_index(), Some(32));
+            });
+        }
+
+        #[test]
+        fn named_properties_share_keys_with_fields_but_stay_per_view() {
+            with_names(property_rules(), &[], |ctx| {
+                let info = view(ctx, abi::TYPED_LENIENT);
+                let a = ctx.typed_make(info.clone()).unwrap();
+                let b = ctx.typed_make(info.clone()).unwrap();
+                let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let owners = || child.payload().unwrap().strong();
+                let initial = owners();
+                for spelling in ["02", "1.0", "1e0", "+1", " 1", "1e-07", "1e21", "9007199254740993", "NaN "] {
+                    let key = ctx.new_text(spelling).unwrap();
+                    ctx.raw_set(&info.proto, key.clone(), Value::int(8)).unwrap();
+                    ctx.set(&a, key.clone(), child.clone()).unwrap();
+                    assert!(ctx.field(&a, &key).unwrap().same(&child), "{spelling}");
+                    assert_eq!(ctx.get(&b, &key).unwrap().as_index(), Some(8));
+                    assert_eq!(owners(), initial + 1);
+                    assert!(ctx.t_delete(&a, &key).unwrap());
+                    assert_eq!(owners(), initial);
+                    assert_eq!(ctx.get(&a, &key).unwrap().as_index(), Some(8));
+                }
+                let key = ctx.new_text("false").unwrap();
+                ctx.set(&a, Value::bool(false), Value::int(13)).unwrap();
+                assert_eq!(ctx.raw_get(&a, &key).unwrap().unwrap().as_index(), Some(13));
+                assert!(ctx.raw_get(&b, &key).unwrap().is_none());
+                let symbol = crate::managed::dynamic::text::to_symbol(ctx, &[ctx.new_text("1").unwrap()]).unwrap();
+                ctx.set(&a, symbol.clone(), Value::int(4)).unwrap();
+                assert_eq!(ctx.get(&a, &symbol).unwrap().as_index(), Some(4));
+                assert_eq!(ctx.get(&a, &Value::int(1)).unwrap().as_index(), Some(12));
+            });
+        }
+
+        #[test]
+        fn invalid_stores_still_convert_and_a_partial_fixed_view_is_inert() {
+            with_names(property_rules(), &[], |ctx| {
+                let info = view(ctx, abi::TYPED_LENIENT);
+                let a = ctx.typed_make(info.clone()).unwrap();
+                let symbol = crate::managed::dynamic::text::to_symbol(ctx, &[ctx.new_text("1").unwrap()]).unwrap();
+                for key in [Value::num(f64::NAN), Value::num(0.5), Value::int(-1), ctx.new_text("-0").unwrap()] {
+                    assert_eq!(ctx.set(&a, key, symbol.clone()).err(), Some(EXCEPTION));
+                    assert_eq!(ctx.pending.take(), TYPE);
+                }
+                ctx.edit_bytes(&info.buffer, |b| { b.truncate(2); Some(()) }).unwrap();
+                assert_eq!(ctx.length(&a).unwrap(), 0);
+                assert!(ctx.get(&a, &Value::int(0)).unwrap().is_nil());
+                ctx.set(&a, Value::int(0), Value::int(9)).unwrap();
+                ctx.edit_bytes(&info.buffer, |b| { b.push(5); Some(()) }).unwrap();
+                assert_eq!(ctx.get(&a, &Value::int(0)).unwrap().as_index(), Some(11));
+                ctx.typed_update(&a, |t| t.release());
+                assert_eq!(ctx.set(&a, Value::int(0), symbol).err(), Some(EXCEPTION));
+                assert_eq!(ctx.pending.take(), TYPE);
+            });
+        }
+
+        #[test]
+        fn view_enumeration_distinguishes_own_names_symbols_and_elements() {
+            with_names(property_rules(), &[], |ctx| {
+                let info = view(ctx, abi::TYPED_LENIENT);
+                let a = ctx.typed_make(info.clone()).unwrap();
+                let named = ctx.new_text("02").unwrap();
+                let symbol = crate::managed::dynamic::text::to_symbol(ctx, &[ctx.new_text("1").unwrap()]).unwrap();
+                ctx.set(&a, symbol.clone(), Value::int(9)).unwrap();
+                ctx.set(&a, named.clone(), Value::int(8)).unwrap();
+                ctx.set(&a, Value::bool(false), Value::int(7)).unwrap();
+                let keys = ctx.iterate_own(&a, 1).unwrap();
+                let values = ctx.iterate_own(&a, 0).unwrap();
+                let pairs = ctx.iterate_own(&a, 2).unwrap();
+                for (key, n) in [("0", 11), ("1", 12), ("02", 8), ("false", 7)] {
+                    let expected = ctx.new_text(key).unwrap();
+                    assert!(ctx.identical(&ctx.advance(&keys).unwrap().unwrap(), &expected));
+                    assert_eq!(ctx.advance(&values).unwrap().unwrap().as_index(), Some(n));
+                    let pair = ctx.advance(&pairs).unwrap().unwrap();
+                    assert!(ctx.identical(&ctx.get(&pair, &Value::int(0)).unwrap(), &expected));
+                    assert_eq!(ctx.get(&pair, &Value::int(1)).unwrap().as_index(), Some(n));
+                }
+                for it in [&keys, &values, &pairs] { assert!(ctx.advance(it).unwrap().is_none()); }
+                let symbols = ctx.intrinsic(Intrinsic::SymbolKeys, vec![a.clone()]).unwrap();
+                assert_eq!(ctx.length(&symbols).unwrap(), 1);
+                assert!(ctx.get(&symbols, &Value::int(0)).unwrap().same(&symbol));
+                let copied = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.intrinsic(Intrinsic::ObjectAssign, vec![copied.clone(), a.clone()]).unwrap();
+                assert_eq!(ctx.get(&copied, &named).unwrap().as_index(), Some(8));
+                assert_eq!(ctx.get(&copied, &symbol).unwrap().as_index(), Some(9));
+                assert_eq!(ctx.get(&copied, &ctx.new_text("1").unwrap()).unwrap().as_index(), Some(12));
+                let elements = ctx.iterate(&a, 0).unwrap();
+                for n in [11, 12] { assert_eq!(ctx.advance(&elements).unwrap().unwrap().as_index(), Some(n)); }
+                assert!(ctx.advance(&elements).unwrap().is_none());
+                ctx.edit_bytes(&info.buffer, |b| { b.truncate(2); Some(()) }).unwrap();
+                assert_eq!(ctx.every_key(&a).unwrap().len(), 2);
+            });
+        }
+
+        #[test]
+        fn typed_accessors_use_the_view_as_receiver_and_reject_numeric_keys() {
+            with_names(property_rules(), &[], |ctx| {
+                let a = ctx.typed_make(view(ctx, abi::TYPED_LENIENT)).unwrap();
+                let length = Value::plain(Word::native(Intrinsic::Length as u32));
+                for spelling in ["0", "2", "-0", "NaN"] {
+                    let key = ctx.new_text(spelling).unwrap();
+                    assert_eq!(ctx.t_accessor(&a, &key, length.clone(), false).err(), Some(EXCEPTION));
+                    assert_eq!(ctx.pending.take(), TYPE);
+                }
+                assert!(ctx.typed_fields(&a).is_none());
+                let hidden = ctx.new_text("hidden").unwrap();
+                ctx.intrinsic(Intrinsic::DefineAccessor, vec![a.clone(), hidden.clone(), length.clone()]).unwrap();
+                assert_eq!(ctx.get(&a, &hidden).unwrap().as_index(), Some(2));
+                assert!(ctx.raw_get(&a, &hidden).unwrap().unwrap().is_nil());
+                assert!(ctx.contains(&a, &hidden).unwrap());
+                assert_eq!(ctx.every_key(&a).unwrap().len(), 3);
+                let visible = ctx.new_text("02").unwrap();
+                ctx.set(&a, visible.clone(), Value::int(5)).unwrap();
+                ctx.t_accessor(&a, &visible, Value::plain(Word::native(Intrinsic::Throw as u32)), false).unwrap();
+                let keys = ctx.iterate_own(&a, 1).unwrap();
+                for key in ["0", "1", "02"] {
+                    assert!(ctx.identical(&ctx.advance(&keys).unwrap().unwrap(), &ctx.new_text(key).unwrap()));
+                }
+                assert!(ctx.advance(&keys).unwrap().is_none());
+                assert!(ctx.raw_get(&a, &visible).unwrap().is_some());
+                assert_eq!(ctx.intrinsic(Intrinsic::HasAttribute, vec![a.clone(), visible.clone()]).unwrap().as_bool(), Some(true));
+                ctx.t_accessor(&a, &visible, length, false).unwrap();
+                let values = ctx.iterate_own(&a, 0).unwrap();
+                for n in [11, 12, 2] { assert_eq!(ctx.advance(&values).unwrap().unwrap().as_index(), Some(n)); }
+                assert!(ctx.advance(&values).unwrap().is_none());
+            });
+        }
+
+        #[test]
+        fn strict_and_non_text_views_keep_their_own_bounds_policy() {
+            for (rules, flags) in [(property_rules(), 0), (Rules::default(), abi::TYPED_LENIENT)] {
+                with_names(rules, &[], |ctx| {
+                    let info = view(ctx, flags);
+                    let a = ctx.typed_make(info.clone()).unwrap();
+                    let key = ctx.new_text("02").unwrap();
+                    assert_eq!(ctx.set(&a, key, Value::int(9)).err(), Some(EXCEPTION));
+                    assert_eq!(ctx.pending.take(), TYPE);
+                    ctx.edit_bytes(&info.buffer, |b| { b.truncate(2); Some(()) }).unwrap();
+                    assert_eq!(ctx.length(&a).unwrap(), 1);
+                    if flags == 0 {
+                        assert_eq!(ctx.set(&a, Value::int(1), Value::int(9)).err(), Some(EXCEPTION));
+                        assert_eq!(ctx.pending.take(), abi::BOUNDS);
+                    }
+                });
+            }
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        #[test]
+        fn oversized_fixed_views_do_not_expose_a_truncated_limit() {
+            with_module(|ctx| {
+                let mut info = view(ctx, abi::TYPED_LENIENT);
+                info.len = u32::MAX as usize + 1;
+                let fixed = ctx.typed_make(info.clone()).unwrap();
+                assert_eq!(fixed.payload().unwrap().borrow().view, no_view());
+                info.flags |= abi::TYPED_TRACKING;
+                let tracking = ctx.typed_make(info).unwrap();
+                assert_ne!(tracking.payload().unwrap().borrow().view, no_view());
+            });
+        }
+    }
+
+    #[test]
+    fn list_descriptors_hide_dense_words_and_use_one_property_for_both_spellings() {
+        with_names(property_rules(), &["1", "3", "01"], |ctx| {
+            let list = ctx.new_list(abi::LIST, vec![Value::num(8.), Value::num(9.)]).unwrap();
+            let key = Value::int(1);
+            let fail = Value::plain(Word::native(Intrinsic::Throw as u32));
+            ctx.t_accessors(&list, ctx.constant(0), Some(fail.clone()), Some(fail.clone())).unwrap();
+            assert!(ctx.t_item(&list, &key).is_none());
+            assert!(!ctx.t_set_item(&list, &key, &Value::num(7.)));
+            for k in [&key, ctx.constant(0)] {
+                assert!(ctx.has_attribute(&list, k).unwrap());
+                assert!(matches!(ctx.t_raw(&list, abi::LIST, k).unwrap(), Raw::Getset(..)));
+            }
+            ctx.t_define(&list, &key, Value::num(5.), false).unwrap();
+            assert_eq!(list.read_table(|t| t.first_keys().count()), Some(0));
+            assert_eq!(ctx.get(&list, ctx.constant(0)).unwrap().as_num(), Some(5.));
+            ctx.set(&list, key.clone(), Value::num(6.)).unwrap();
+            assert_eq!(ctx.get(&list, ctx.constant(0)).unwrap().as_num(), Some(6.));
+            ctx.remove(&list, &key).unwrap();
+            assert!(!ctx.has_attribute(&list, ctx.constant(0)).unwrap());
+            ctx.t_accessors(&list, &Value::int(3), Some(fail), None).unwrap();
+            assert_eq!(ctx.length(&list).unwrap(), 4);
+            assert!(ctx.has_attribute(&list, ctx.constant(1)).unwrap());
+            ctx.set(&list, ctx.constant(2).clone(), Value::num(4.)).unwrap();
+            ctx.t_resize_list(&list, &Value::int(1)).unwrap();
+            ctx.t_resize_list(&list, &Value::int(4)).unwrap();
+            assert!(!ctx.has_attribute(&list, &Value::int(3)).unwrap());
+            assert_eq!(ctx.get(&list, ctx.constant(2)).unwrap().as_num(), Some(4.));
+        });
+    }
+
+    #[test]
+    fn list_index_spellings_share_slots_and_holes() {
+        with_names(property_rules(), &[], |ctx| {
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let list = ctx.new_list(abi::LIST, vec![Value::NIL, item.clone()]).unwrap();
+            let one = ctx.new_text("1").unwrap();
+            let three = ctx.new_text("3").unwrap();
+            assert!(ctx.get(&list, &one).unwrap().same(&item));
+            assert!(ctx.raw_get(&list, &one).unwrap().unwrap().same(&item));
+            ctx.set(&list, one.clone(), Value::int(7)).unwrap();
+            assert_eq!(ctx.get(&list, &Value::num(1.0)).unwrap().as_index(), Some(7));
+            ctx.raw_set(&list, three.clone(), Value::int(9)).unwrap();
+            assert_eq!(ctx.length(&list).unwrap(), 4);
+            assert!(ctx.lookup(&list, &ctx.new_text("2").unwrap()).unwrap().is_none());
+            assert_eq!(ctx.remove(&list, &three).unwrap().unwrap().as_index(), Some(9));
+            assert!(ctx.raw_get(&list, &Value::int(3)).unwrap().is_none());
+            assert_eq!(ctx.length(&list).unwrap(), 4);
+
+            let prototype = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.set(&prototype, three.clone(), Value::int(8)).unwrap();
+            ctx.t_set_prototype(&list, prototype).unwrap();
+            assert_eq!(ctx.get(&list, &three).unwrap().as_index(), Some(8));
+            assert_eq!(ctx.get(&list, &Value::int(3)).unwrap().as_index(), Some(8));
+        });
+    }
+
+    #[test]
+    fn list_index_spellings_keep_other_properties_separate() {
+        with_names(property_rules(), &[], |ctx| {
+            let list = ctx.new_list(abi::LIST, vec![Value::int(5), Value::int(6)]).unwrap();
+            for spelling in ["", "01", "-0", "+1", "1.0", "1e0", " 1", "1 ", "4294967295", "4294967296", "00000000001"] {
+                let key = ctx.new_text(spelling).unwrap();
+                ctx.set(&list, key.clone(), Value::int(11)).unwrap();
+                assert_eq!(ctx.get(&list, &key).unwrap().as_index(), Some(11));
+            }
+            assert_eq!(ctx.get(&list, &Value::num(-0.0)).unwrap().as_index(), Some(5));
+            assert_eq!(ctx.get(&list, &Value::num(f64::from(u32::MAX))).unwrap().as_index(), Some(11));
+            ctx.set(&list, Value::num(-1.0), Value::int(15)).unwrap();
+            assert_eq!(ctx.get(&list, &ctx.new_text("-1").unwrap()).unwrap().as_index(), Some(15));
+            let one = ctx.new_text("1").unwrap();
+            let symbol = crate::managed::dynamic::text::to_symbol(ctx, core::slice::from_ref(&one)).unwrap();
+            ctx.set(&list, symbol.clone(), Value::int(16)).unwrap();
+            assert_eq!(ctx.get(&list, &symbol).unwrap().as_index(), Some(16));
+            assert_eq!(ctx.get(&list, &one).unwrap().as_index(), Some(6));
+            assert_eq!(ctx.length(&list).unwrap(), 2);
+            let last = ctx.new_text("4294967294").unwrap();
+            assert_eq!(ctx.t_item_key(&list, abi::LIST, ctx.rules(), &last).unwrap(), Some(4_294_967_294));
+        });
+    }
+
+    #[test]
+    fn list_index_spellings_leave_maps_and_other_index_rules_alone() {
+        let separate = |ctx: &Context, on: Value| {
+            let one = ctx.new_text("1").unwrap();
+            ctx.set(&on, Value::int(1), Value::int(3)).unwrap();
+            ctx.set(&on, one.clone(), Value::int(4)).unwrap();
+            assert_eq!(ctx.get(&on, &Value::int(1)).unwrap().as_index(), Some(3));
+            assert_eq!(ctx.get(&on, &one).unwrap().as_index(), Some(4));
+        };
+        with_names(property_rules(), &[], |ctx| separate(ctx, ctx.new_table(Table::new(abi::MAP)).unwrap()));
+        with_module(|ctx| separate(ctx, ctx.new_list(abi::LIST, vec![Value::NIL, Value::NIL]).unwrap()));
+    }
+}
+
 /// What tells receivers apart in a method site's cache: the shape and the prototype of a table
 /// whose shape names its fields, or zero and the receiver itself for a class.
 fn site_key(t: &Table, on: &Value) -> Option<(u64, Option<Handle>)> {
@@ -1576,5 +2631,144 @@ const FIRST_ROOM: usize = 4;
 fn watch_table(t: &Value) {
     if t.read_table(|t| t.flags & table::WATCHED == 0) == Some(true) {
         t.adjust_table(|t| t.flags |= table::WATCHED);
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod own_native_tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+
+    fn native(id: Intrinsic) -> Value { Value::plain(Word::native(id as u32)) }
+
+    fn called(ctx: &Context, on: &Value, site: u32, name: u32) -> Word {
+        let mut regs = [Value::NIL, on.clone()];
+        // SAFETY: the module owns the constant and both register words are live throughout.
+        let status = unsafe {
+            lumen_d1_get_called(ctx as *const Context as *mut Context, regs.as_mut_ptr().cast::<Word>(), 0, 1, site, name)
+        };
+        assert_eq!(status, crate::aot_abi::OK);
+        regs[0].word()
+    }
+
+    fn token(on: &Value) -> u32 { on.read_table(|t| t.direct.own_native).unwrap() }
+
+    #[test]
+    fn own_native_dictionary_replacement_deletion_and_accessor() {
+        with_names(Rules::FIELDS_ARE_KEYS, &["f"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            let key = ctx.new_text("f").unwrap();
+            ctx.raw_set(&on, key.clone(), native(Intrinsic::Floor)).unwrap();
+            assert_eq!(on.read_table(|t| t.fixed.is_none()), Some(true));
+            let owners = on.payload().unwrap().strong();
+            assert_eq!(called(ctx, &on, 1, 0), Word::native(Intrinsic::Floor as u32));
+            let first = token(&on);
+            assert_ne!(first, 0);
+            assert_eq!(on.payload().unwrap().strong(), owners);
+            assert!(ctx.method_at_site(0, &on, true).is_some());
+            assert!(ctx.method_at_site(0, &on, false).is_none());
+            assert!(on.replace_plain_at(0, &key, Value::NIL).is_err());
+            ctx.raw_set(&on, key.clone(), native(Intrinsic::Ceil)).unwrap();
+            assert_eq!(token(&on), 0);
+            assert!(ctx.method_at_site(0, &on, true).is_none());
+            assert_eq!(called(ctx, &on, 1, 0), Word::native(Intrinsic::Ceil as u32));
+            assert_ne!(token(&on), first);
+            assert!(ctx.t_remove_own(&on, &key).unwrap());
+            assert!(ctx.method_at_site(0, &on, true).is_none());
+            let hash = ctx.hash(&key).unwrap();
+            on.with_table(|t| {
+                let pair = Getset { get: native(Intrinsic::Floor), set: Value::NIL };
+                t.put(hash, &key, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(&key))
+            });
+            assert!(ctx.t_read_called(Some(0), &on, ctx.constant(0)).is_none());
+            assert_eq!(token(&on), 0);
+        });
+    }
+
+    #[test]
+    fn own_native_distinguishes_same_shape_receivers_and_slot_records() {
+        with_names(Rules::FIELDS_ARE_KEYS, &["f", "g"], |ctx| {
+            let object = |id| {
+                let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.raw_set(&on, ctx.constant(0).clone(), native(id)).unwrap();
+                ctx.raw_set(&on, ctx.constant(1).clone(), native(Intrinsic::Round)).unwrap();
+                on
+            };
+            let a = object(Intrinsic::Floor);
+            let b = object(Intrinsic::Ceil);
+            let shape = |on: &Value| on.read_table(|t| t.shape_at(0)).flatten().unwrap();
+            assert_eq!(shape(&a), shape(&b));
+            assert_eq!(called(ctx, &a, 1, 0), Word::native(Intrinsic::Floor as u32));
+            let first = token(&a);
+            assert_ne!(first, 0);
+            assert_eq!(a.read_table(|t| t.direct.writes), Some(0));
+            assert_eq!(called(ctx, &a, 2, 1), Word::native(Intrinsic::Round as u32));
+            assert_eq!(token(&a), first);
+            assert_eq!(called(ctx, &b, 1, 0), Word::native(Intrinsic::Ceil as u32));
+            assert_ne!(token(&b), first);
+            assert!(ctx.method_at_site(0, &a, true).is_none());
+            ctx.keep_record(0, &a, &Value::NIL, false, 1, |_| true);
+            assert_eq!(ctx.state().methods.borrow()[0].slot, 1);
+            assert!(ctx.method_at_site(0, &a, true).is_none());
+            assert_eq!(called(ctx, &a, 1, 0), Word::native(Intrinsic::Floor as u32));
+            assert_eq!(ctx.state().methods.borrow()[0].slot, 0);
+            ctx.raw_set(&a, ctx.constant(0).clone(), Value::int(42)).unwrap();
+            assert!(ctx.method_at_site(1, &a, true).is_none());
+            assert_eq!(called(ctx, &a, 1, 0), Value::int(42).word());
+            assert_eq!(token(&a), 0);
+        });
+    }
+
+    #[test]
+    fn own_native_never_reuses_a_token_after_drop_or_exhaustion() {
+        with_names(Rules::FIELDS_ARE_KEYS, &["m"], |ctx| {
+            let make = || {
+                let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.raw_set(&on, ctx.constant(0).clone(), native(Intrinsic::Abs)).unwrap();
+                on
+            };
+            let mut last = 0;
+            for _ in 0..128 {
+                let on = make();
+                assert!(ctx.method_at_site(0, &on, true).is_none());
+                called(ctx, &on, 1, 0);
+                assert!(token(&on) > last);
+                last = token(&on);
+            }
+            ctx.state().own_native.set(u32::MAX - 1);
+            let on = make();
+            called(ctx, &on, 1, 0);
+            assert_eq!(token(&on), u32::MAX);
+            let other = make();
+            assert_eq!(called(ctx, &other, 1, 0), Word::native(Intrinsic::Abs as u32));
+            assert_eq!(token(&other), 0);
+            assert!(ctx.method_at_site(0, &other, true).is_none());
+            ctx.raw_set(&on, ctx.constant(0).clone(), native(Intrinsic::Round)).unwrap();
+            assert_eq!(called(ctx, &on, 1, 0), Word::native(Intrinsic::Round as u32));
+            assert_eq!(token(&on), 0);
+        });
+    }
+
+    #[test]
+    fn own_native_declines_weak_scope_roles_and_no_site() {
+        for rules in [Rules::FIELDS_ARE_KEYS, Rules::FIELDS_ARE_KEYS.with(Rules::FIELD_ROLES)] {
+            with_names(rules, &["m"], |ctx| {
+                let on = ctx.new_table(Table::new(abi::MAP)).unwrap();
+                ctx.raw_set(&on, ctx.new_text("m").unwrap(), native(Intrinsic::Abs)).unwrap();
+                called(ctx, &on, 0, 0);
+                assert_eq!(token(&on), 0);
+                if rules.has(Rules::FIELD_ROLES) {
+                    called(ctx, &on, 1, 0);
+                    assert_eq!(token(&on), 0);
+                }
+                on.with_table(|t| t.weak = WEAK_VALUES);
+                called(ctx, &on, 1, 0);
+                assert_eq!(token(&on), 0);
+                on.with_table(|t| { t.weak = 0; t.scope = true; });
+                called(ctx, &on, 1, 0);
+                assert_eq!(token(&on), 0);
+                assert!(ctx.state().methods.borrow().is_empty());
+            });
+        }
     }
 }

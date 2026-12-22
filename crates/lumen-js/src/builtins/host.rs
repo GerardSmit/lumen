@@ -26,19 +26,18 @@ fn make_262(it: &mut Interp, realm_global: Option<Value>) -> Value {
     it.def_method(&host, "liveObjects", 0, |_i, _t, _a| {
         Ok(Value::Num(crate::value::live_objects() as f64))
     });
-    // $262.IsHTMLDDA: callable, returns null with no (or one string "") argument.
-    {
-        let ddda = it.make_native("IsHTMLDDA", 0, |_i, _t, a| match a.first() {
-            None => Ok(Value::Null),
-            Some(Value::Str(s)) if s.is_empty() => Ok(Value::Null),
-            _ => Ok(Value::Null),
-        });
-        // An [[IsHTMLDDA]] object is falsy and compares loosely equal to undefined/null; fast
-        // paths that assume neither of an ordinary object gate on the receiver's `ic_plain`
-        // byte, which `mark_html_dda` clears so this object always takes the checked path.
-        it.mark_html_dda(&Value::Obj(ddda.clone()));
-        set_builtin(&host, "IsHTMLDDA", Value::Obj(ddda));
-    }
+    // $262.IsHTMLDDA: callable, returns null. An [[IsHTMLDDA]] object is falsy and loosely equal to
+    // undefined and null, which fast paths assume of no object while there is none: only a program
+    // that reads it gets one.
+    let first = it.make_native("get IsHTMLDDA", 0, |i, this, _a| {
+        let ddda = Value::Obj(i.make_native("IsHTMLDDA", 0, |_i, _t, _a| Ok(Value::Null)));
+        i.mark_html_dda(&ddda);
+        if let Value::Obj(host) = &this {
+            set_builtin(host, "IsHTMLDDA", ddda.clone());
+        }
+        Ok(ddda)
+    });
+    host.borrow_mut().props.insert("IsHTMLDDA", Property::accessor_prop(Some(Value::Obj(first)), None, false, true));
     it.def_method(&host, "createRealm", 0, |i, _t, _a| {
         let g = i.create_realm();
         Ok(make_262(i, Some(g)))
@@ -81,6 +80,7 @@ fn make_262(it: &mut Interp, realm_global: Option<Value>) -> Value {
                 .map(|(k, _)| *k)
                 .collect();
             i.ta_cache_clear();
+            super::typedarray::win_forget_buffer(i, p);
             for vp in views {
                 if let Some(info) = i.typed_arrays.get_mut(&vp) {
                     info.len = 0;

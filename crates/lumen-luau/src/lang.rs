@@ -104,6 +104,10 @@ pub struct Ic(u32);
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic(0);
+
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 #[inline(always)]
@@ -374,10 +378,7 @@ pub(crate) fn compile_body(
 /// A function object running `proto` with `upvals` in environment `env`.
 pub fn new_function(proto: Rc<Proto<Runtime>>, upvals: Vec<Value>, env: Option<Gc<Obj>>) -> Value {
     Value::Function(alloc(ObjKind::Closure(LuauFn {
-        cl: Closure {
-            proto,
-            upvals: upvals.into_boxed_slice(),
-        },
+        cl: Closure::new(proto, upvals.into_boxed_slice()),
         env,
     })))
 }
@@ -1059,6 +1060,7 @@ impl Lang for Runtime {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 2,
         nil_tag: 0,
+        null_tag: None,
         // Nil, booleans, numbers, vectors, light userdata.
         trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 8,
         truth: &[
@@ -1084,11 +1086,16 @@ impl Lang for Runtime {
             offset: 0,
             wide: false,
             sticky: true,
+            quiet: false,
         }),
         // Upvalue cells are `Userdata` handles; `GetCell` / `GetUpvalCell` only ever see cells.
         cell: Some(CellSpec {
             tag: 7,
             offset: cell_offset,
+            packed: None,
+            kind: None,
+            kind_class: lumen_vm::bytecode::jit::HEAP,
+            class: lumen_vm::bytecode::jit::HEAP,
         }),
         call: Some(CallSpec {
             tag: 6,
@@ -1188,7 +1195,7 @@ impl Lang for Runtime {
             ArithOp::Div => a / b,
             ArithOp::IDiv => ops::num_idiv(a, b),
             ArithOp::Mod => ops::num_mod(a, b),
-            ArithOp::Pow => a.powf(b),
+            ArithOp::Pow => lumen_vm::bytecode::lang::power(a, b),
         })
     }
 

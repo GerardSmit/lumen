@@ -262,10 +262,7 @@ fn integer_recursion() {
     for mode in [JitMode::Eager, JitMode::Off] {
         let mut t = toy(mode);
         let cell = t.new_cell(Value::Nil);
-        let f = Value::Func(Rc::new(Closure {
-            proto: p.clone(),
-            upvals: Box::new([cell.clone()]),
-        }));
+        let f = Value::Func(Rc::new(Closure::new(p.clone(), Box::new([cell.clone()]))));
         Toy::cell_set(&cell, f.clone());
         outs.push([0, 1, 2, 10, 20].map(|n| run_fn(&mut t, f.clone(), &[int(n)])));
     }

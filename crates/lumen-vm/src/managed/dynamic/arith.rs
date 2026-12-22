@@ -188,7 +188,11 @@ impl Context {
         let t = text.trim();
         let coerces = self.rules().has(Rules::COERCES_TO_NUMBER);
         if t.is_empty() { return coerces.then_some(Nv::Float(0.0)); }
-        if let Ok(i) = t.parse::<i64>() { return Some(Nv::Int(i)); }
+        // The integer parser loses the sign of "-0" and would let two
+        // text operands select exact integer arithmetic in a Number host.
+        if !self.rules().has(Rules::DOUBLE_NUMBERS) {
+            if let Ok(i) = t.parse::<i64>() { return Some(Nv::Int(i)); }
+        }
         match parse_number_with(t, self.rules().format()) {
             Some(f) => Some(Nv::Float(f)),
             None => coerces.then_some(Nv::Float(f64::NAN)),
@@ -226,7 +230,7 @@ impl Context {
         Ok(match v.tag() {
             abi::NIL | abi::NULL | abi::HOLE => false,
             abi::BOOL => v.word().bits != 0,
-            abi::INT | abi::INT32 => !rules.has(Rules::FALSY_ZERO) || v.word().bits != 0,
+            abi::INT | abi::INT32 | abi::BIG_UINT => !rules.has(Rules::FALSY_ZERO) || v.word().bits != 0,
             abi::NUM | abi::FLOAT32 => {
                 let n = v.as_num().unwrap_or(0.0);
                 let zero = rules.has(Rules::FALSY_ZERO);
@@ -262,7 +266,7 @@ impl Context {
 
     pub(super) fn to_num(&self, v: &Value) -> Res<f64> {
         #[cfg(feature = "aot-bigint")]
-        if let Some(big) = self.big_value(v) { return Ok(big.to_f64()); }
+        if let Some(n) = self.big_float(v) { return Ok(n); }
         match self.operand(v, true) {
             Some(n) => Ok(n.float()),
             None if v.table_kind() == Some(abi::OBJECT) => match self.converted(v, &[Hook::ToFloat, Hook::ToIndex, Hook::ToInteger])? {
@@ -307,14 +311,6 @@ impl Context {
         (inner.tag() != abi::HOLE).then_some(inner)
     }
 
-    /// The result of the language's in-place operation on an object, when it defines one.
-    fn inplace_by_role(&self, op: u32, a: &Value, b: &Value) -> Res<Option<Value>> {
-        let Some(function) = self.global_by_role(Hook::InplaceOp)? else { return Ok(None) };
-        let answer = self.call_value(&function, vec![Value::int(i64::from(op)), a.clone(), b.clone()])?;
-        if answer.is_nil() { return Ok(None); }
-        Ok(self.collect(&answer)?.into_iter().next())
-    }
-
     /// The global function the program names for `hook`.
     pub(super) fn global_by_role(&self, hook: Hook) -> Res<Option<Value>> {
         let Some(&index) = self.state().module.hooks.get(hook as usize) else { return Ok(None) };
@@ -323,10 +319,12 @@ impl Context {
         self.raw_get(&globals, self.constant(index))
     }
 
-    /// The answer of the language's global function for operations no rule covers.
-    fn arith_other(&self, op: u32, a: &Value, b: &Value) -> Res<Option<Value>> {
-        let Some(function) = self.global_by_role(Hook::ArithOther)? else { return Ok(None) };
-        let answer = self.call_value(&function, vec![Value::int(i64::from(op)), a.clone(), b.clone()])?;
+    /// Both global arithmetic hooks take (opcode, left, right) as free
+    /// callbacks. A language may also give an unbound function a receiver
+    /// parameter. Do not shift the left operand into the opcode slot.
+    fn arithmetic_by_role(&self, hook: Hook, op: u32, a: &Value, b: &Value) -> Res<Option<Value>> {
+        let Some(function) = self.global_by_role(hook)? else { return Ok(None) };
+        let answer = self.call_free(&function, vec![Value::int(i64::from(op)), a.clone(), b.clone()])?;
         if answer.is_nil() { return Ok(None); }
         Ok(self.collect(&answer)?.into_iter().next())
     }
@@ -677,7 +675,7 @@ impl Context {
         let (Some(x), Some(y)) = (self.operand(a, true), self.operand(b, true)) else {
             if let Some((x, y)) = self.unboxed_pair(a, b) { return self.arith(op, &x, &y); }
             if let Some((x, y)) = self.valued_pair(a, b)? { return self.arith(op, &x, &y); }
-            if let Some(done) = self.arith_other(op, a, b)? { return Ok(done); }
+            if let Some(done) = self.arithmetic_by_role(Hook::ArithOther, op, a, b)? { return Ok(done); }
             if op != ADD && self.rules().has(Rules::COERCES_TO_NUMBER) {
                 return self.arith(op, &Value::num(self.to_num(a)?), &Value::num(self.to_num(b)?));
             }
@@ -719,6 +717,17 @@ impl Context {
         }
         if rules.has(Rules::COMPONENTWISE_VALUES) && op <= POW && (a.table_kind() == Some(abi::VALUE) || b.table_kind() == Some(abi::VALUE)) {
             return self.componentwise(op, a, b).map(Some);
+        }
+        // A numeric conversion can invoke user code. The frontend's
+        // primitive hook chooses the hint and converts left before right.
+        // In particular, adding an object to a number is not necessarily
+        // concatenation even when the language can format text operands.
+        if rules.has(Rules::OBJECT_PRIMITIVES)
+            && (a.table_kind() == Some(abi::OBJECT) || b.table_kind() == Some(abi::OBJECT)) {
+            if let Some(result) = self.arithmetic_by_role(Hook::ArithOther, op, a, b)? { return Ok(Some(result)); }
+            if op == ADD {
+                if let Some((x, y)) = self.valued_pair(a, b)? { return self.arith(op, &x, &y).map(Some); }
+            }
         }
         let (text_a, text_b) = (a.is_text(), b.is_text());
         match op {
@@ -874,7 +883,7 @@ impl Context {
     fn shift(&self, op: u32, l: i64, n: i64) -> Res<i64> {
         let rules = self.rules();
         let (op, n) = if n < 0 {
-            if rules.has(Rules::MATH_DOMAIN_ERRORS) || rules.has(Rules::CHECKED_INTEGERS) { return self.raise(abi::DOMAIN); }
+            if rules.checks_bit_rhs() { return self.raise(abi::DOMAIN); }
             (if op == abi::ARITH_SHL { abi::ARITH_USHR } else { abi::ARITH_SHL }, n.unsigned_abs())
         } else {
             (op, n as u64)
@@ -893,29 +902,15 @@ impl Context {
 
     fn bitwise(&self, op: u32, x: Nv, y: Nv) -> Res<Value> {
         let rules = self.rules();
-        let narrow = |l: i32, r: i32| -> Res<i32> {
-            let count = i64::from(r);
-            if count < 0 && (rules.has(Rules::MATH_DOMAIN_ERRORS) || rules.has(Rules::CHECKED_INTEGERS)) { return self.raise(abi::DOMAIN); }
-            let n = (r as u32) & 31;
-            Ok(match op {
-                abi::ARITH_AND => l & r,
-                abi::ARITH_OR => l | r,
-                abi::ARITH_XOR => l ^ r,
-                abi::ARITH_SHL => l.wrapping_shl(n),
-                abi::ARITH_SHR => l >> n,
-                _ => ((l as u32) >> n) as i32,
-            })
-        };
-        if rules.has(Rules::UNSIGNED_BITS) {
-            let r = narrow(trunc_i32_wrapping(x.float()), trunc_i32_wrapping(y.float()))?;
-            return Ok(Value::num(f64::from(r as u32)));
+        // The operand tags describe storage. Coercing rules take precedence
+        // over either integer representation, including two intrinsic results.
+        if rules.number_bits() {
+            return rules.bitwise_number(op, x.float(), y.float()).map_or_else(|| self.raise(abi::DOMAIN), |v| Ok(Value::num(v)));
         }
-        if let (Nv::Int32(l), Nv::Int32(r)) = (x, y) { return narrow(l, r).map(int32); }
+        if let (Nv::Int32(l), Nv::Int32(r)) = (x, y) {
+            return rules.bitwise_i32(op, l, r).map_or_else(|| self.raise(abi::DOMAIN), |v| Ok(int32(v)));
+        }
         if x.is_int() && y.is_int() { return self.wide_bitwise(op, x.int(), y.int()); }
-        if rules.has(Rules::COERCES_TO_NUMBER) {
-            let r = narrow(trunc_i32_wrapping(x.float()), trunc_i32_wrapping(y.float()))?;
-            return Ok(Value::num(if op == abi::ARITH_USHR { f64::from(r as u32) } else { f64::from(r) }));
-        }
         match (exact_i64(x.float()), exact_i64(y.float())) {
             (Some(l), Some(r)) => self.wide_bitwise(op, l, r),
             _ => self.raise(TYPE),
@@ -972,7 +967,7 @@ impl Context {
 
     /// `v + by` in the kind of number `v` is, overflowing as addition does. Other values become numbers first.
     pub(super) fn increment(&self, v: &Value, by: i32) -> Res<Value> {
-        let by = i64::from(by);
+        let (by, step) = (i64::from(by), crate::ir::float_step(by));
         #[cfg(feature = "aot-bigint")]
         if let Some(big) = self.big_value(v) {
             return self.big_op(ADD, &big, &lumen_common::bigint::BigInt::from_i64(by));
@@ -980,9 +975,9 @@ impl Context {
         match self.plain_number(v) {
             Some(Nv::Int(i)) => self.int_op(ADD, i, by, false),
             Some(Nv::Int32(i)) => self.int_op(ADD, i64::from(i), by, true),
-            Some(Nv::Float(f)) => Ok(Value::num(f + by as f64)),
-            Some(Nv::Float32(f)) => Ok(Value::plain(Word::float32(f + by as f32))),
-            None => Ok(Value::num(self.to_num(v)? + by as f64)),
+            Some(Nv::Float(f)) => Ok(Value::num(f + step)),
+            Some(Nv::Float32(f)) => Ok(Value::plain(Word::float32(f + step as f32))),
+            None => Ok(Value::num(self.to_num(v)? + step)),
         }
     }
 
@@ -994,10 +989,10 @@ impl Context {
         }
         let rules = self.rules();
         match self.operand(v, true) {
+            Some(n) if rules.has(Rules::COERCES_TO_NUMBER) => Ok(Value::num(rules.invert_number(n.float()))),
             Some(Nv::Int(i)) => Ok(Value::int(!i)),
             Some(Nv::Int32(i)) => Ok(int32(!i)),
-            Some(n) if rules.has(Rules::UNSIGNED_BITS) => Ok(Value::num(f64::from(!(trunc_i32_wrapping(n.float()) as u32)))),
-            Some(n) if rules.has(Rules::COERCES_TO_NUMBER) => Ok(Value::num(f64::from(!trunc_i32_wrapping(n.float())))),
+            Some(n) if rules.has(Rules::UNSIGNED_BITS) => Ok(Value::num(rules.invert_number(n.float()))),
             Some(n) => exact_i64(n.float()).map_or_else(|| self.raise(TYPE), |i| Ok(Value::int(!i))),
             None => self.raise(TYPE),
         }
@@ -1150,7 +1145,7 @@ service! {
         let y = if imm & abi::CONSTANT != 0 { ctx.constant(c).clone() } else { r.get(c) };
         let op = imm & 0xff;
         if imm & abi::IN_PLACE != 0 && x.table_kind() == Some(abi::OBJECT) {
-            if let Some(done) = ctx.inplace_by_role(op, &x, &y)? {
+            if let Some(done) = ctx.arithmetic_by_role(Hook::InplaceOp, op, &x, &y)? {
                 r.set(a, done);
                 return Ok(());
             }
@@ -1227,6 +1222,52 @@ service! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_operands_follow_the_host_number_representation() {
+        use crate::managed::dynamic::image::tests::with_names;
+        let rules = Rules::COERCES_TO_NUMBER.with(Rules::TEXT_TO_NUMBER);
+        with_names(rules.with(Rules::DOUBLE_NUMBERS), &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let arithmetic = |op, x: &str, y: &str| ctx.arith(op, &text(x), &text(y)).unwrap();
+            assert_eq!(arithmetic(MUL, "-0", "1").word(), Word::num(-0.0));
+            assert_eq!(arithmetic(SUB, "9007199254740993", "9007199254740992").word(), Word::num(0.0));
+            assert!(arithmetic(MOD, "1", "0").as_num().unwrap().is_nan());
+        });
+        with_names(rules, &[], |ctx| {
+            assert!(matches!(ctx.text_number(&ctx.new_text("4").unwrap()), Some(Nv::Int(4))));
+        });
+    }
+
+    #[test]
+    fn bitwise_coercion_precedes_integer_tags_and_keeps_domain_checks() {
+        use crate::managed::dynamic::image::tests::with_names;
+        let js = Rules::COERCES_TO_NUMBER;
+        with_names(js, &[], |ctx| {
+            let shift = |x: Value, y: Value| ctx.arith(abi::ARITH_USHR, &x, &y).unwrap().word();
+            assert_eq!(shift(int32(-1), int32(0)), Word::num(4294967295.0));
+            assert_eq!(shift(Value::int(-1), int32(32)), Word::num(4294967295.0));
+            assert_eq!(shift(int32(-1), Value::int(-1)), Word::num(1.0));
+            assert_eq!(shift(Value::int(9_007_199_254_740_993), int32(0)), Word::num(0.0));
+            assert_eq!(ctx.arith(abi::ARITH_OR, &int32(-2), &int32(1)).unwrap().word(), Word::num(-1.0));
+            assert_eq!(ctx.complement(&Value::int(1 << 32)).unwrap().word(), Word::num(-1.0));
+            assert_eq!(ctx.complement(&int32(0)).unwrap().word(), Word::num(-1.0));
+        });
+        with_names(Rules::default(), &[], |ctx| {
+            assert_eq!(ctx.arith(abi::ARITH_USHR, &int32(-1), &int32(0)).unwrap().word(), Word::int32(-1));
+            assert_eq!(ctx.arith(abi::ARITH_SHL, &Value::int(1), &int32(32)).unwrap().word(), Word::int(1 << 32));
+        });
+        with_names(Rules::UNSIGNED_BITS, &[], |ctx| {
+            assert_eq!(ctx.arith(abi::ARITH_OR, &int32(-1), &int32(0)).unwrap().word(), Word::num(4294967295.0));
+            assert_eq!(ctx.complement(&int32(0)).unwrap().word(), Word::int32(-1));
+        });
+        for rules in [js.with(Rules::CHECKED_INTEGERS), Rules::MATH_DOMAIN_ERRORS] {
+            with_names(rules, &[], |ctx| {
+                assert_eq!(ctx.arith(abi::ARITH_XOR, &int32(1), &int32(-1)).unwrap_err(), EXCEPTION);
+                assert_eq!(ctx.pending.replace(0), abi::DOMAIN);
+            });
+        }
+    }
 
     #[test]
     fn integers_and_doubles_order_exactly() {

@@ -26,6 +26,19 @@ fn w(v: i32) -> u64 {
     v as u32 as u64
 }
 
+#[test]
+fn wrapping_i32_handles_the_conversion_boundary_and_large_exponents() {
+    for x in [0.0, -0.0, -1.75, 4_294_967_299.25, -4_294_967_299.25, i64::MIN as f64,
+              -(i64::MIN as f64), 1.0e21, -1.0e21, f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let out = exec(&[F64], &[I32, I32], &[bits(x)], |b, p| {
+            let fast = wrapping_i32(b, p[0]);
+            let expected = b.convert(ConvOp::ToJsInt32, I32, p[0]);
+            b.ret(&[fast, expected]);
+        });
+        assert_eq!(out[0], out[1], "{x}");
+    }
+}
+
 /// Runs `op` on two values of one type and returns the result.
 fn binary(ty: Type, a: u64, b: u64, op: impl FnOnce(&mut FunctionBuilder<'_>, Value, Value) -> Value) -> u64 {
     exec(&[ty, ty], &[ty], &[a, b], |fb, p| {
@@ -288,6 +301,22 @@ fn whole_remainder_of_zero_keeps_the_sign_of_the_dividend() {
     assert_eq!(whole_remainder(-6.0, 3.0).unwrap().to_bits(), (-0.0f64).to_bits());
     assert_eq!(whole_remainder(-0.0, 3.0).unwrap().to_bits(), (-0.0f64).to_bits());
     assert_eq!(whole_remainder(0.0, -3.0).unwrap().to_bits(), 0.0f64.to_bits());
+}
+
+#[test]
+fn whole_remainder_widens_signed_sources_before_dividing() {
+    for (x, y) in [(i32::MIN, -1), (-27, 4), (29, -7), (0, -3), (i32::MAX, 19)] {
+        let got = exec(&[I32, I32], &[F64], &[x as u64, y as u64], |fb, p| {
+            let miss = fb.create_block();
+            let [x, y] = [p[0], p[1]].map(|v| fb.convert(lumen_codegen::ConvOp::FromSint, F64, v));
+            let z = float_rem_whole(fb, x, y, miss);
+            fb.ret(&[z]);
+            fb.switch_to_block(miss);
+            let bad = fb.f64const(f64::NAN);
+            fb.ret(&[bad]);
+        });
+        assert_eq!(got[0], (f64::from(x) % f64::from(y)).to_bits());
+    }
 }
 
 #[test]

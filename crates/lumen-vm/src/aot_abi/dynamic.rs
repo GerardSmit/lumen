@@ -79,8 +79,9 @@ pub struct CallStack {
 /// What a call site of [`Service::CallSite`] learned: compiled code that finds the closure
 /// `function` (the bits of its word) in the callee register pushes an activation of `size`
 /// registers for function `info`, moves its arguments to the first registers and calls `body`.
-/// Only a call whose arguments are exactly the callee's parameters gets one; a zero record
-/// matches no closure. With `passes` 1 the callee's first parameter is the receiver of a call
+/// An odd identity is only evidence for a guarded scalar call. It will
+/// never equal an aligned closure pointer for the ordinary frame copy.
+/// A zero record matches no closure. With `passes` 1 the callee's first parameter is the receiver of a call
 /// that has one ([`RECEIVER`]), in the register before the callee, and its arguments follow.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -90,19 +91,40 @@ pub struct Site {
     pub size: u32,
     pub info: u32,
     pub passes: u32,
+    /// With function zero, a nonzero spare identifies the exact native
+    /// call hook of a retained callable object. In that case body is its
+    /// identity and size is the watched-table change count. Earlier
+    /// consumers always miss because no closure has identity zero.
     pub spare: u32,
 }
 
 impl Site {
+    /// Set only for a retained, unbound closure with a nontrivial argument layout.
+    pub const IDENTITY_ONLY: u64 = 1;
     pub const EMPTY: Self = Self { function: 0, body: 0, size: 0, info: 0, passes: 0, spare: 0 };
 }
+
+/// Reserved prototype key for a library method behind a checked absence.
+/// Ordinary prototype keys are zero, one or an aligned object address.
+/// The shape field then holds a nonzero receiver version. Both this and
+/// the watched prototype counter must still match. Older readers miss.
+#[cfg(target_pointer_width = "64")]
+pub const VERSIONED_PROTO: u64 = u64::MAX;
 
 /// What a method call site of [`Service::Method`] found: a receiver whose [`Direct`] has the shape
 /// `shape` and the prototype `proto`, while the count of changes is still `changes`, finds
 /// `function`, and passes itself to it when `passes` is not zero. `owner` keeps the prototype
 /// alive. A zero record matches no receiver.
-/// A record of a field read of [`Service::GetKept`] has no function: its receivers hold the field
-/// in the slot one less than `slot`, which is zero in every other record.
+/// Plain field sites and [`Service::GetKept`] store a one-based slot and no function.
+/// Only GetKept needs the prototype and changes guards. A plain read may also
+/// record [`LENGTH_SLOT`] for a library shape. Other records have a zero slot.
+/// A plain field with passes > 1 has a second nonzero layout in proto
+/// and a second one-based slot in passes - 1. With MULTI_SLOT in
+/// changes, function and owner are NIL words carrying up to two
+/// additional (shape, one-based slot) pairs in (bits, aux). No receiver
+/// is retained. The first two layouts keep their original ABI.
+/// A named index bucket retains its constant text in function and uses
+/// the first two layouts only. Its site range is disjoint from methods.
 #[repr(C)]
 pub struct Method {
     pub shape: u64,
@@ -112,6 +134,8 @@ pub struct Method {
     pub passes: u32,
     pub owner: Word,
     pub slot: u32,
+    /// For GetCalled only, a nonzero token matches the current receiver's
+    /// own native field. Older runtimes and all other record kinds store 0.
     pub spare: u32,
 }
 
@@ -147,12 +171,29 @@ pub const BITS_OFFSET: u32 = 8;
 /// The scratch register with the source position: a nil word whose other fields are the line,
 /// 0 when none is recorded, and the constant naming the chunk.
 pub const POSITION: u32 = 4;
-/// The scratch register a field service fills for the cache of its site: a word whose `bits` are
-/// the shape the field was found in and whose `aux` is its slot, or a nil word.
+/// Scratch register for field services. A [`Word::field_site`] request asks
+/// the service to update the open context's [`Method`] record. Clear the
+/// scratch word to NIL even for older bodies, which interpret NIL as a
+/// cache miss. Never publish a shape address past its context's lifetime.
 pub const SITE: u32 = 6;
+/// Opt into a private list or tuple value cursor. Before Iterate the compiler
+/// writes this into the first range scratch word's aux only. That word is
+/// otherwise NIL or INT with zero aux. A supporting runtime can return the
+/// owning source in a REF with this aux, and its zero-based position in the
+/// scratch word. A NIL with this aux is permanently exhausted. No pointer to
+/// the elements survives a call. Older runtimes simply create a normal cursor.
+pub const FRAME_ITEMS: u32 = u32::from_le_bytes(*b"ITEM");
+/// Request the same private cursor convention for live typed views as
+/// well as lists. The reply still uses FRAME_ITEMS. Older runtimes use
+/// an ordinary cursor when they do not recognize this request.
+#[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
+pub const FRAME_VIEWS: u32 = u32::from_le_bytes(*b"VIEW");
 /// The slot a field site keeps for a read that found the length of containers of the shape it
 /// keeps, which their [`Direct::count`] gives.
 pub const LENGTH_SLOT: u32 = u32::MAX;
+/// A plain field record with extra shape identities. Method records
+/// refuse to cache a saturated generation and never use this value.
+pub const MULTI_SLOT: u32 = u32::MAX;
 /// Registers every activation has past those of its function, from register `registers`: the
 /// scratch registers above among them.
 pub const SCRATCH: u32 = 7;
@@ -160,9 +201,27 @@ pub const SCRATCH: u32 = 7;
 // What compiled code reads of an object without a service. Every field is little more than
 // a cache: a miss goes to the service.
 /// From the address in a [`REF`] to the 64-bit address of the [`Direct`] of a table, or of
-/// the word in a cell with bit 0 set. A function's [`Direct`] has only `data`: the address of
-/// its captures, or 0. Other objects have an empty [`Direct`].
+/// the word in a cell with bit 0 set. A function's [`Direct`] has the capture address in data or zero.
+/// Its length word may also carry a checked closure identity. Other
+/// objects have an empty Direct.
 pub const VIEW_OFFSET: u32 = 8;
+
+/// Only a closure with this image index and this exact number of
+/// capture words can publish the value. No aligned address can match.
+/// Receiver handling and arity are properties of the static call.
+pub const fn closure_marker(index: u32, captures: u16) -> u64 {
+    ((index as u64) << 32) | ((captures as u64) << 16) | 3
+}
+
+/// A library container with no prototype or hidden fields has an odd
+/// shape, distinct from a layout address. Bit 63 on a bare list or tuple
+/// also certifies that this runtime accepts FRAME_ITEMS without Iterate.
+/// An old runtime never advertises that capability. Use exact shapes,
+/// since a packed view can also have the high bit set.
+pub const fn library_shape(kind: u32, empty: bool, frozen: bool) -> u64 {
+    let cursor = empty && matches!(kind, LIST | TUPLE);
+    1 | (empty as u64) << 1 | (frozen as u64) << 2 | (kind as u64) << 3 | (cursor as u64) << 63
+}
 
 /// The elements of a list, tuple or array part that no prototype or hook can affect.
 #[repr(C, align(8))]
@@ -185,6 +244,10 @@ pub struct Direct {
     pub fields: u16,
     /// How many of them a store may replace without a service: none when the table is closed or frozen.
     pub stores: u16,
+    /// Nonzero while the table's own native fields still match GetCalled
+    /// records carrying this token. Uses the 64-bit layout's existing gap.
+    #[cfg(target_pointer_width = "64")]
+    pub own_native: u32,
     /// The shape of the table's fields: tables with the same shape hold the same names in the same
     /// slots. Zero when its fields have no shape.
     pub shape: u64,
@@ -196,7 +259,53 @@ pub struct Direct {
     /// its prototype, or 1 when it has none. Zero for every other table.
     pub proto: u64,
     /// The address of the length of the elements, a u64, when `room` is not zero.
+    /// The reserved, unaligned value PACKED_VIEW identifies a PackedView instead.
+    /// Two low bits set identify an unbound closure with no defaults.
+    /// These encodings never grant element access or append permission.
+    /// On a plain unfrozen LIST with room == 0, an aligned nonzero
+    /// value exposes the current Items header for replacing present
+    /// words and for native push. Only push may increase list length.
     pub length: u64,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(offset_of!(Direct, own_native) == 28);
+    assert!(offset_of!(Direct, shape) == 32);
+    assert!(size_of::<Direct>() == 72);
+};
+
+/// Offsets from the optional LIST header. A 32-bit runtime always
+/// leaves the address zero. Both fields are u64 on a 64-bit target.
+pub const LIST_CAPACITY_OFFSET: i32 = 8;
+pub const LIST_LENGTH_OFFSET: i32 = 16;
+
+#[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
+pub const PACKED_VIEW: u64 = 1;
+/// An integer-indexed view with no own named fields. Distinct from a
+/// lasting (aligned) shape and all ordinary odd library shapes. A length
+/// hit also needs the prototype and the watched-table change counter.
+#[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
+pub const PACKED_SHAPE: u64 = u64::MAX;
+
+/// A mutable typed view on a 64-bit target. The Direct prefix advertises
+/// no word slots or elements. Its optional shape and prototype support
+/// length lookups. Both addresses point into the backing object's
+/// stable vector header, so an access sees reallocations.
+#[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
+#[repr(C)]
+#[derive(Default)]
+pub struct PackedView {
+    pub direct: Direct,
+    pub pointer: u64,
+    pub bytes: u64,
+    pub offset: u64,
+    /// Maximum element count, capped at the ABI's index limit.
+    pub limit: u32,
+    pub kind: u32,
+    /// TYPED_* conversion and range semantics for stores.
+    pub flags: u32,
 }
 
 /// Absent value: nil, None, undefined. A zeroed register is NIL.
@@ -217,6 +326,10 @@ pub const NATIVE: u32 = 8;
 /// [`TEXT`]'s, never a symbol. Every text that short is held so, which makes two of them equal
 /// exactly when their tags and bits are. Not counted.
 pub const SHORT: u32 = 9;
+/// A nonnegative arbitrary-precision integer that fits in the payload.
+/// Unlike INT this retains the language's BigInt identity and unsigned
+/// magnitude. Larger magnitudes and negative BigInts have a counted handle.
+pub const BIG_UINT: u32 = 10;
 /// The most bytes a [`SHORT`] text holds.
 pub const SHORT_BYTES: usize = 7;
 /// A counted handle. The payload kind identifies table, function, ...
@@ -228,11 +341,15 @@ pub const TEXT: u32 = 17;
 pub const TEXT_MODE: u32 = 3;
 pub const TEXT_SYMBOL: u32 = 4;
 pub const TEXT_NAME_SHIFT: u32 = 4;
+/// A module's one-based GetIndex base reserves this many adjacent
+/// Method records. Constant indices choose a bucket only. A complete
+/// key word and an object shape must still match.
+pub const INDEX_SLOTS: u32 = 128;
 /// Whether a word of this tag owns a count, kept where [`STRONG_OFFSET`] says from its `bits`.
 pub const fn counted(tag: u32) -> bool { tag >= REF }
-/// Whether a word of this tag is a reference or a text: more than an empty value, a bool, a number
-/// or a built-in.
-pub const fn compound(tag: u32) -> bool { tag >= REF || tag == SHORT }
+/// A reference or an inline value with the same language operations as
+/// its heap representation. Only counted tags carry an owning pointer.
+pub const fn compound(tag: u32) -> bool { tag >= REF || tag == SHORT || tag == BIG_UINT }
 /// Where the `u32` count of owners of a counted word's object lives, from its `bits`.
 pub const STRONG_OFFSET: i32 = 0;
 /// A count of owners that no longer changes: the object lives until the program ends.
@@ -242,10 +359,40 @@ impl Word {
     pub const NIL: Self = Self { tag: NIL, aux: 0, bits: 0 };
     pub const fn num(n: f64) -> Self { Self { tag: NUM, aux: 0, bits: n.to_bits() } }
     pub const fn int(n: i64) -> Self { Self { tag: INT, aux: 0, bits: n as u64 } }
+    #[cfg(feature = "aot-bigint")]
+    pub const fn big_uint(n: u64) -> Self { Self { tag: BIG_UINT, aux: 0, bits: n } }
+    /// Promoting languages use an ordinary signed word whenever it fits.
+    #[cfg(feature = "aot-bigint")]
+    pub const fn unsigned_integer(n: u64, distinct: bool) -> Self {
+        if !distinct && n <= i64::MAX as u64 { Self::int(n as i64) } else { Self::big_uint(n) }
+    }
     pub const fn int32(n: i32) -> Self { Self { tag: INT32, aux: 0, bits: n as i64 as u64 } }
     pub const fn float32(n: f32) -> Self { Self { tag: FLOAT32, aux: 0, bits: n.to_bits() as u64 } }
     pub const fn bool(b: bool) -> Self { Self { tag: BOOL, aux: 0, bits: b as u64 } }
     pub const fn native(id: u32) -> Self { Self { tag: NATIVE, aux: 0, bits: id as u64 } }
+    /// Inline text, in the module's byte spelling and text mode.
+    pub(crate) fn short(mode: u32, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > SHORT_BYTES { return None; }
+        let mut all = [0u8; 8];
+        all[..bytes.len()].copy_from_slice(bytes);
+        all[7] = bytes.len() as u8 | (mode as u8) << 4;
+        Some(Self { tag: SHORT, aux: mode & TEXT_MODE, bits: u64::from_le_bytes(all) })
+    }
+
+    /// Encode a one-based name hint when it fits above the text flags.
+    pub(crate) fn name_constant(&mut self, index: usize) {
+        if !matches!(self.tag, TEXT | SHORT) { return; }
+        if let Some(n) = u32::try_from(index).ok().and_then(|i| i.checked_add(1)).filter(|n| *n < 1 << (32 - TEXT_NAME_SHIFT)) {
+            self.aux = self.aux & ((1 << TEXT_NAME_SHIFT) - 1) | n << TEXT_NAME_SHIFT;
+        }
+    }
+
+    /// One-based field site requested through [`SITE`]. The odd signature
+    /// above the range of library shapes cannot be a legacy shape or slot
+    /// response. A zero site never requests a record.
+    pub const fn field_site(site: u32) -> Self {
+        Self { tag: NIL, aux: site, bits: !((site as u64) << 1) }
+    }
     pub const fn is_ref(self) -> bool { self.tag == REF }
 }
 
@@ -383,7 +530,8 @@ rules! {
     /// Maps iterate keys. Otherwise a generic for yields key and value.
     ITERATES_KEYS = 38;
     /// Every value stands for a number: booleans are 0 or 1, NULL is 0, NIL and text that is no
-    /// number are NaN, and an object is the number of its text. Conversions never fail.
+    /// number are NaN, and an object is the number of its text. Bitwise operators
+    /// take the low 32 bits after number conversion, including on integer words.
     COERCES_TO_NUMBER = 39;
     /// Booleans are integers in arithmetic and comparison.
     BOOL_IS_INT = 40;
@@ -513,6 +661,25 @@ rules! {
     BOOL_CONVERTS = 87;
     /// A number stored in a field of a value becomes the kind of number the field holds.
     FIELDS_KEEP_KIND = 88;
+    /// TextUnitAt reads one unit, ignoring further arguments and returning
+    /// NaN for an absent unit. Otherwise it can return a range or NIL.
+    SINGLE_TEXT_UNIT = 89;
+    /// Consult ArithOther for primitive conversion of ordinary object
+    /// operands before choosing numeric operations or text formatting.
+    OBJECT_PRIMITIVES = 91;
+    /// List callbacks see the initial length but read each position
+    /// just before visiting it. A search also visits missing items as
+    /// NIL. Other frontends keep their snapshot semantics.
+    LIVE_CALLBACK_ITEMS = 90;
+    /// BufferNew accepts an optional maximum. Only buffers created with
+    /// that argument can resize. Views omitting their length follow it.
+    RESIZABLE_BUFFERS = 92;
+    /// A non-iterable object passed to a sequence constructor supplies
+    /// length once and ordinary indexed properties as each item is read.
+    ARRAY_LIKE_INPUTS = 93;
+    /// Normalize all coordinates by their largest magnitude, then
+    /// take one square root, instead of folding a binary norm.
+    SCALED_HYPOT = 94;
 }
 
 impl Rules {
@@ -629,6 +796,52 @@ pub const ARITH_XOR: u32 = 9;
 pub const ARITH_SHL: u32 = 10;
 pub const ARITH_SHR: u32 = 11;
 pub const ARITH_USHR: u32 = 12;
+
+impl Rules {
+    /// Whether Iterate over a list or tuple yields its values. Keys and
+    /// pairs are explicit modes. The language controls the default mode.
+    pub(crate) const fn item_values(self, mode: u32) -> bool {
+        mode == 0 || mode >= 3 && !self.has(Self::ITERATES_PAIRS)
+    }
+
+    /// Binary operations on numbers use wrapping 32-bit operands and return a double.
+    pub(crate) const fn number_bits(self) -> bool {
+        self.has(Self::COERCES_TO_NUMBER) || self.has(Self::UNSIGNED_BITS)
+    }
+
+    /// The narrow operators check the converted right operand before dispatch.
+    pub(crate) const fn checks_bit_rhs(self) -> bool {
+        self.has(Self::MATH_DOMAIN_ERRORS) || self.has(Self::CHECKED_INTEGERS)
+    }
+
+    /// The narrow operation shared by constant folding and the managed runtime.
+    /// None leaves a domain error to the original instruction.
+    pub(crate) fn bitwise_i32(self, op: u32, l: i32, r: i32) -> Option<i32> {
+        if r < 0 && self.checks_bit_rhs() { return None; }
+        let count = (r as u32) & 31;
+        Some(match op {
+            ARITH_AND => l & r,
+            ARITH_OR => l | r,
+            ARITH_XOR => l ^ r,
+            ARITH_SHL => l.wrapping_shl(count),
+            ARITH_SHR => l >> count,
+            ARITH_USHR => ((l as u32) >> count) as i32,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn bitwise_number(self, op: u32, x: f64, y: f64) -> Option<f64> {
+        use lumen_common::arithmetic::trunc_i32_wrapping;
+        let result = self.bitwise_i32(op, trunc_i32_wrapping(x), trunc_i32_wrapping(y))?;
+        Some(if op == ARITH_USHR || self.has(Self::UNSIGNED_BITS) { f64::from(result as u32) } else { f64::from(result) })
+    }
+
+    pub(crate) fn invert_number(self, x: f64) -> f64 {
+        let result = !lumen_common::arithmetic::trunc_i32_wrapping(x);
+        if self.has(Self::UNSIGNED_BITS) { f64::from(result as u32) } else { f64::from(result) }
+    }
+}
+
 pub const CONSTANT: u32 = 1 << 8;
 /// [`Service::Arith`] immediate flag: an assignment form. Adding to a list with ADD_LISTS
 /// extends it in place with any iterable and returns the same list.
@@ -786,6 +999,14 @@ macro_rules! services {
 const PURE: u16 = Effects::READ | Effects::WRITE;
 const MAY_THROW: u16 = PURE | Effects::THROW;
 const ANY: u16 = Effects::UNKNOWN.0;
+
+impl Service {
+    /// With a valid context and a verified frame these services always return OK.
+    /// Dropping the old value can still invoke callbacks, so retain all effects.
+    pub const fn always_ok(self) -> bool {
+        matches!(self, Self::Copy | Self::Clear | Self::Load)
+    }
+}
 
 services! {
     /// `R(a) = R(b)`, sharing references.
@@ -985,8 +1206,10 @@ services! {
     /// `R(a) =` an iterator over `R(b)`. `imm` is 0 values, 1 keys, 2 pairs or
     /// 3 the language default. With `c` set, a new range of integers goes to the registers
     /// from `c - 1` as its next value, end and step, and leaves a hole in `R(a)`.
+    /// The same scratch space can opt into [`FRAME_ITEMS`] for a private cursor.
     Iterate = 82, "aot-dynamic", lumen_d1_iterate, ANY;
     /// `R(a) =` next value of the iterator `R(b)`. `R(c) = BOOL(has value)`.
+    /// `imm` is the Iterate scratch operand for [`FRAME_ITEMS`], otherwise ignored.
     Next = 83, "aot-dynamic", lumen_d1_next, ANY;
     /// Generic `for` over generator, state and control at `a`: normalize them.
     ForInPrep = 84, "aot-dynamic", lumen_d1_for_in_prep, ANY;
@@ -1355,6 +1578,12 @@ intrinsics! {
     ClassName = 610;
     /// `(class)`: a list of the class followed by its ancestors in resolution order.
     ClassChain = 611;
+    /// (target, source, excluded keys...): define the own enumerable properties
+    /// that remain on target as data. Unlike assignment, never call a target setter.
+    CopyProperties = 612;
+    /// (target, key, descriptor): define an own data or accessor property
+    /// without going through a setter inherited from the prototype.
+    DefineProperty = 613;
     /// `(object, name)`: the field by the default procedure of FIELD_ROLES (members found on
     /// prototypes apply, `FieldRead` and the missing-field hook do not). Raises MISSING_FIELD.
     FieldGet = 660;
@@ -1434,7 +1663,7 @@ intrinsics! {
     SignalName = 382;
     /// `(object, name, values...)`: emit the signal the object holds under `name`.
     SignalEmitNamed = 383;
-    /// The tag of a word. A reference gives `REF + 1 + ON_*` of its receiver kind.
+    /// The tag of a word. A reference gives `REF + 1 + ON_*` of its receiver kind, and a symbol is no text.
     TagOf = 332;
     /// 64-bit operands read as unsigned. Compare gives -1, 0 or 1.
     UnsignedDivide = 333; UnsignedRemainder = 334; UnsignedCompare = 335; UnsignedToFloat = 336;
@@ -1550,7 +1779,7 @@ intrinsics! {
     /// `(value)`: the global table when the value is NIL or NULL, else the value.
     NilToGlobals = 715;
 
-    /// `(size)`: a buffer of that many zero bytes. Needs `aot-buffer`.
+    /// `(size[, maximum])`: a buffer of that many zero bytes. Needs `aot-buffer`.
     BufferNew = 480;
     /// `(text)`: a buffer holding the bytes of the text.
     BufferFromText = 481;
@@ -1628,6 +1857,10 @@ intrinsics! {
     BufferEncode = 813;
     /// `(text, encoding)`: the inverse of `BufferEncode`; a new buffer.
     BufferDecode = 814;
+    /// `(buffer)`: whether the buffer has an explicit resize limit.
+    BufferResizable = 815;
+    /// `(buffer)`: the limit of a resizable buffer or the fixed byte count.
+    BufferMaxLength = 816;
 
     /// `(bytes, kind)`: a memory reference to a new zeroed buffer of that many bytes, read as
     /// elements of `kind` (an `ELEM_*` code or format character; bytes without it).
@@ -2191,6 +2424,8 @@ pub const TYPED_LENIENT: u32 = 1;
 pub const TYPED_TRACKING: u32 = 2;
 /// Set once a view is released.
 pub const TYPED_RELEASED: u32 = 4;
+/// An out-of-range integer store signals overflow instead of a domain error.
+pub const TYPED_RANGE_OVERFLOW: u32 = 8;
 /// Kind name of a class table in literal text: `<name 'Class'>`. A language that names none keeps the object form.
 pub const NAME_CLASS: u8 = 32;
 
@@ -2214,6 +2449,31 @@ pub const NAME_REASON: u8 = 244;
 pub const NAME_ERRORS: u8 = 245;
 pub const NAME_FULFILLED: u8 = 246;
 pub const NAME_REJECTED: u8 = 247;
+
+/// The TypeName category for words that need neither a payload lookup nor
+/// a hook. The method table may group these categories differently.
+pub(crate) fn simple_type_kind(tag: u32) -> Option<u8> {
+    Some(match tag {
+        NIL | HOLE => ON_NIL,
+        NULL => ON_NULL,
+        BOOL => ON_BOOL,
+        INT | INT32 => ON_INTEGER,
+        NUM | FLOAT32 => ON_NUMBER,
+        NATIVE => ON_FUNCTION,
+        SHORT => ON_TEXT,
+        _ => return None,
+    })
+}
+
+/// Resolve the same language-specific spelling in the runtime and compiler.
+pub(crate) fn declared_type_name<T>(kind: u8, tag: u32, named: impl Fn(u8) -> Option<T>) -> Option<T> {
+    (kind == ON_NIL).then(|| named(NAME_NIL_TYPE)).flatten()
+        .or_else(|| (tag == NATIVE).then(|| named(NAME_NATIVE)).flatten())
+        .or_else(|| named(kind))
+        .or_else(|| (kind == ON_INTEGER).then(|| named(ON_NUMBER)).flatten())
+        .or_else(|| (kind == ON_NULL).then(|| named(ON_NIL)).flatten())
+}
+
 
 /// Hook names are resolved by role. A frontend maps its spelling of a role
 /// (a metamethod, dunder or well-known method) to one of these.
@@ -2291,7 +2551,8 @@ const _: () = assert!(HOOKS <= 64);
 ///
 /// `MAGIC u32, VERSION u32, rules u128`, then counts and records in this order:
 /// * constants: `u32 n`, each `u8 tag` and: nothing (NIL, NULL, HOLE), `u8`
-///   (BOOL), `u64` (INT, NUM), `u32` (INT32, FLOAT32, NATIVE), or
+///   (BOOL), `u64` (INT, NUM or BIG_UINT with the bigint service),
+///   `u32` (INT32, FLOAT32, NATIVE), or
 ///   `u32 length, bytes` (REF: text in the module's unit mode), or one of the
 ///   `CONST_*` records below. A composite refers to constants that come before it.
 /// * functions: `u32 n`, each `u32 name constant, u32 flags, u16 registers,
@@ -2350,6 +2611,13 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_module_code(Context *, u32 function, Body body)`
 /// * `u32 lumen_v1_module_run(Context *, u32 function)`: run module code
 /// * `u32 lumen_v1_module_call(Context *, u32 export, const f64 *, u32 count, f64 *out)`
+/// * `const Word *lumen_v1_lookup_identity(const Context *, const Word *map, const Word *key)`
+///   gives generated scalar code a borrowed plain map hit, or null.
+///   Keep both inputs alive. Do not retain it across any guest effect,
+///   mutation, release or collection.
+/// * `const Word *lumen_v1_lookup_name(const Context *, const Word *on, const Word *key)`
+///   applies the same lifetime contract to a plain named read. A proven
+///   absence yields a NIL word. Null requires ordinary lookup.
 /// * `u32 lumen_v1_module_status(Context *, char *out, u32 capacity)`: format the
 ///   pending exception for a host as `ClassName: message`. It returns the
 ///   bytes written (zero-terminated), or the length needed when `out` is null
@@ -2363,7 +2631,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_run_jobs(Context *, u32 limit, u32 *ran)`
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
-    "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
+    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
 #[cfg(test)]
@@ -2401,7 +2669,7 @@ impl Intrinsic {
             600 => "aot-decimal",
             575..=584 => "aot-bigint",
             714 | 756 => "aot-normalize",
-            473..=505 | 590..=592 | 598 | 651..=659 | 731..=739 | 800..=814 | 820..=827 => "aot-buffer",
+            473..=505 | 590..=592 | 598 | 651..=659 | 731..=739 | 800..=816 | 820..=827 => "aot-buffer",
             _ => return None,
         })
     }

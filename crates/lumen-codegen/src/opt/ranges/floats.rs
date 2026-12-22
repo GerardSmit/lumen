@@ -1,0 +1,397 @@
+//! Integers held in F64 values: an expression over converted integers whose results all stay
+//! within 53 bits rounds nowhere, so what tests, compares or converts it back can use integer
+//! arithmetic. The expression itself stays; what nothing uses any more goes with DCE.
+use super::Facts;
+use crate::ir::*;
+use crate::opt::{const_of, signed_float_condition, Constants};
+
+/// Every integer from its negative up to this one is an F64.
+const EXACT: i64 = 1 << 53;
+/// How deep expressions are looked into.
+const DEPTH: u32 = 8;
+
+/// What an F64 that is an integer can be.
+#[derive(Clone, Copy)]
+struct Whole {
+    lo: i64,
+    hi: i64,
+    /// It may be negative zero.
+    minus: bool,
+}
+
+impl Whole {
+    fn new(lo: i64, hi: i64, minus: bool) -> Option<Whole> {
+        (lo >= -EXACT && hi <= EXACT).then_some(Whole { lo, hi, minus })
+    }
+
+    fn zero(self) -> bool {
+        self.lo <= 0 && self.hi >= 0
+    }
+
+    fn natural(self) -> bool {
+        self.lo >= 0 && !self.minus
+    }
+}
+
+/// What became of an instruction.
+pub(super) enum Change {
+    /// Its result is that value.
+    Same(Value),
+    /// It was replaced in place.
+    Edited,
+}
+
+fn made(f: &Function, v: Value) -> Option<&InstData> {
+    match f.values[f.resolve(v).index()].def {
+        ValueDef::Result(i, 0) => Some(f.inst(i)),
+        _ => None,
+    }
+}
+
+fn literal(f: &Function, v: Value) -> Option<Whole> {
+    let x = f64::from_bits(const_of(f, v).filter(|_| f.value_type(v) == Type::F64)?);
+    (x.fract() == 0.0 && x.abs() <= EXACT as f64).then(|| Whole { lo: x as i64, hi: x as i64, minus: x == 0.0 && x.is_sign_negative() })
+}
+
+/// Record what a test of doubles that came out `truth` says of its operands: that one is its own
+/// integer part, or the integer it converts to, or how far from zero it is at most.
+pub(super) fn assume(facts: &mut Facts, f: &Function, cc: FloatCC, [a, b]: [Value; 2], truth: bool) {
+    let cc = match cc {
+        FloatCC::Ne if !truth => FloatCC::Eq,
+        _ if truth => cc,
+        _ => return,
+    };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    match cc {
+        FloatCC::Eq => {
+            for (x, y) in [(a, b), (b, a)] {
+                match made(f, y) {
+                    Some(&InstData::Unary { op: UnaryOp::Trunc | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Nearest, arg })
+                        if f.resolve(arg) == x =>
+                    {
+                        facts.wholes.push(x);
+                    }
+                    Some(&InstData::Convert { op: ConvOp::FromSint, arg: int, .. }) => match made(f, int) {
+                        Some(&InstData::Convert { op: ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat, to: Type::I64, arg })
+                            if f.resolve(arg) == x =>
+                        {
+                            facts.wholes.push(x);
+                            facts.ints.push((x, f.resolve(int)));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        FloatCC::Ne => {}
+        _ => {
+            let (x, most) = if matches!(cc, FloatCC::Le | FloatCC::Lt) { (a, b) } else { (b, a) };
+            if let (Some(&InstData::Unary { op: UnaryOp::Fabs, arg }), Some(most)) = (made(f, x), literal(f, most)) {
+                facts.small.push((f.resolve(arg), most.hi));
+            }
+        }
+    }
+}
+
+/// The integers `v` can be, when tests found it to be one.
+fn found(facts: &Facts, f: &Function, v: Value) -> Option<Whole> {
+    let v = f.resolve(v);
+    if !facts.wholes.iter().rev().take(64).any(|x| *x == v) {
+        return None;
+    }
+    let most = facts.small.iter().rev().take(64).filter(|(x, _)| *x == v).map(|&(_, most)| most).min().unwrap_or(i64::MAX);
+    let (lo, hi) = facts.int_of(v).map_or((i64::MIN, i64::MAX), |x| facts.bounds(f, x));
+    let (lo, hi) = (lo.max(-most), hi.min(most));
+    Whole::new(lo, hi, lo <= 0 && hi >= 0)
+}
+
+/// The least and greatest integer `v` can be, when it is always one.
+pub(super) fn ends(facts: &Facts, f: &Function, v: Value) -> Option<(i64, i64)> {
+    whole(facts, f, v, DEPTH).map(|x| (x.lo, x.hi))
+}
+
+/// Whether [`Fresh::int`] has the integer of `v`, which is [`whole`], without converting a double.
+fn at_hand(facts: &Facts, f: &Function, v: Value, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    if facts.int_of(f.resolve(v)).is_some() {
+        return true;
+    }
+    if found(facts, f, v).is_some() {
+        return false;
+    }
+    let of = |v: Value| at_hand(facts, f, v, depth - 1);
+    match *made(f, v).expect("a whole value has a definition") {
+        InstData::Unary { arg, .. } => of(arg),
+        InstData::Binary { op: BinaryOp::Fcopysign, args: [a, _] } => of(a),
+        InstData::Binary { args: [a, b], .. } => of(a) && of(b),
+        InstData::Select { if_true, if_false, .. } => of(if_true) && of(if_false),
+        _ => true,
+    }
+}
+
+/// The integers `v` can be, when it is always one.
+fn whole(facts: &Facts, f: &Function, v: Value, depth: u32) -> Option<Whole> {
+    if depth == 0 || f.value_type(v) != Type::F64 {
+        return None;
+    }
+    made_whole(facts, f, v, depth).or_else(|| found(facts, f, v))
+}
+
+/// [`whole`] by the definition of `v`.
+fn made_whole(facts: &Facts, f: &Function, v: Value, depth: u32) -> Option<Whole> {
+    let of = |v: Value| whole(facts, f, v, depth - 1);
+    match *made(f, v)? {
+        InstData::F64const { .. } => literal(f, v),
+        InstData::Convert { op: ConvOp::FromSint, arg, .. } => {
+            let (lo, hi) = facts.bounds(f, arg);
+            Whole::new(lo, hi, false)
+        }
+        InstData::Convert { op: ConvOp::FromUint, arg, .. } => {
+            let r = facts.get(f, arg);
+            (r.hi <= EXACT as u64).then_some(Whole { lo: r.lo as i64, hi: r.hi as i64, minus: false })
+        }
+        InstData::Unary { op, arg } => {
+            let x = of(arg)?;
+            match op {
+                UnaryOp::Trunc | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Nearest => Some(x),
+                UnaryOp::Fneg => Some(Whole { lo: -x.hi, hi: -x.lo, minus: x.zero() }),
+                UnaryOp::Fabs => {
+                    let least = if x.zero() { 0 } else { x.lo.abs().min(x.hi.abs()) };
+                    Some(Whole { lo: least, hi: x.lo.abs().max(x.hi.abs()), minus: false })
+                }
+                _ => None,
+            }
+        }
+        InstData::Binary { op, args: [a, b] } => {
+            let (x, y) = (of(a)?, of(b)?);
+            match op {
+                BinaryOp::Fadd => Whole::new(x.lo + y.lo, x.hi + y.hi, x.minus && y.minus),
+                BinaryOp::Fsub => Whole::new(x.lo - y.hi, x.hi - y.lo, x.minus),
+                BinaryOp::Fmul => {
+                    let ends = [(x.lo, y.lo), (x.lo, y.hi), (x.hi, y.lo), (x.hi, y.hi)].map(|(a, b)| i128::from(a) * i128::from(b));
+                    let lo = i64::try_from(*ends.iter().min()?).ok()?;
+                    let hi = i64::try_from(*ends.iter().max()?).ok()?;
+                    let minus = x.minus || y.minus || (x.zero() && y.lo < 0) || (y.zero() && x.lo < 0);
+                    Whole::new(lo, hi, minus)
+                }
+                BinaryOp::Fmin => Some(Whole { lo: x.lo.min(y.lo), hi: x.hi.min(y.hi), minus: x.minus || y.minus }),
+                BinaryOp::Fmax => Some(Whole { lo: x.lo.max(y.lo), hi: x.hi.max(y.hi), minus: x.minus || y.minus }),
+                BinaryOp::Fcopysign if x.natural() && y.natural() => Some(x),
+                // A remainder has the sign of what was divided already, unless it is zero.
+                BinaryOp::Fcopysign if remainder_of(facts, f, a, b) => Some(Whole { minus: x.zero(), ..x }),
+                _ => None,
+            }
+        }
+        InstData::Select { if_true, if_false, .. } => {
+            let (x, y) = (of(if_true)?, of(if_false)?);
+            Some(Whole { lo: x.lo.min(y.lo), hi: x.hi.max(y.hi), minus: x.minus || y.minus })
+        }
+        _ => None,
+    }
+}
+
+/// Whether `r` is a converted remainder of the integer `n` is.
+fn remainder_of(facts: &Facts, f: &Function, r: Value, n: Value) -> bool {
+    let Some(&InstData::Convert { op: ConvOp::FromSint, arg, .. }) = made(f, r) else { return false };
+    let Some(&InstData::Binary { op: BinaryOp::Srem, args: [of, _] }) = made(f, arg) else { return false };
+    facts.int_of(f.resolve(n)).is_some_and(|x| f.resolve(x) == f.resolve(of))
+}
+
+/// New instructions, to go before the one looked at.
+struct Fresh<'a> {
+    facts: &'a mut Facts,
+    constants: &'a mut Constants,
+    insts: Vec<Inst>,
+}
+
+impl Fresh<'_> {
+    fn push(&mut self, f: &mut Function, data: InstData) -> Value {
+        let i = f.make_inst(data);
+        self.insts.push(i);
+        self.facts.define(f, i);
+        f.results(i)[0]
+    }
+
+    fn literal(&mut self, f: &mut Function, ty: Type, n: i64) -> Value {
+        let bits = if ty == Type::I32 { u64::from(n as u32) } else { n as u64 };
+        let v = self.constants.get(f, ty, bits);
+        self.facts.literal(f, v, bits);
+        v
+    }
+
+    /// `v`, which is [`whole`], as an I64.
+    fn int(&mut self, f: &mut Function, v: Value) -> Value {
+        let v = f.resolve(v);
+        if let Some(x) = self.facts.int_of(v) {
+            return f.resolve(x);
+        }
+        if let Some(n) = literal(f, v) {
+            return self.literal(f, Type::I64, n.lo);
+        }
+        if found(self.facts, f, v).is_some() {
+            let x = self.push(f, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: v });
+            self.facts.ints.push((v, x));
+            return x;
+        }
+        let binary = |op, a, b| InstData::Binary { op, args: [a, b] };
+        let x = match made(f, v).expect("a whole value has a definition").clone() {
+            InstData::Convert { op, arg, .. } => {
+                if f.value_type(arg) == Type::I64 {
+                    f.resolve(arg)
+                } else {
+                    let op = if op == ConvOp::FromSint { ConvOp::Sext } else { ConvOp::Uext };
+                    self.push(f, InstData::Convert { op, to: Type::I64, arg })
+                }
+            }
+            InstData::Unary { op, arg } => {
+                let x = self.int(f, arg);
+                if op == UnaryOp::Fneg || (op == UnaryOp::Fabs && self.facts.bounds(f, x).0 < 0) {
+                    let zero = self.literal(f, Type::I64, 0);
+                    let minus = self.push(f, binary(BinaryOp::Isub, zero, x));
+                    if op == UnaryOp::Fneg {
+                        minus
+                    } else {
+                        let below = self.push(f, InstData::IntCmp { cc: IntCC::Slt, args: [x, zero] });
+                        self.push(f, InstData::Select { cond: below, if_true: minus, if_false: x })
+                    }
+                } else {
+                    x
+                }
+            }
+            InstData::Binary { op, args: [a, b] } => {
+                let x = self.int(f, a);
+                if op == BinaryOp::Fcopysign {
+                    return x;
+                }
+                let y = self.int(f, b);
+                match op {
+                    BinaryOp::Fadd => self.push(f, binary(BinaryOp::Iadd, x, y)),
+                    BinaryOp::Fsub => self.push(f, binary(BinaryOp::Isub, x, y)),
+                    BinaryOp::Fmul => self.push(f, binary(BinaryOp::Imul, x, y)),
+                    _ => {
+                        let cc = if op == BinaryOp::Fmin { IntCC::Slt } else { IntCC::Sgt };
+                        let first = self.push(f, InstData::IntCmp { cc, args: [x, y] });
+                        self.push(f, InstData::Select { cond: first, if_true: x, if_false: y })
+                    }
+                }
+            }
+            InstData::Select { cond, if_true, if_false } => {
+                let (if_true, if_false) = (self.int(f, if_true), self.int(f, if_false));
+                self.push(f, InstData::Select { cond, if_true, if_false })
+            }
+            _ => unreachable!("not whole"),
+        };
+        self.facts.ints.push((v, x));
+        x
+    }
+}
+
+/// Use integers for `inst` where its operands are; with the instructions it then needs before it.
+pub(super) fn rewrite(f: &mut Function, facts: &mut Facts, constants: &mut Constants, inst: Inst) -> Option<(Change, Vec<Inst>)> {
+    match *f.inst(inst) {
+        InstData::Convert { op: ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat, to, arg } => {
+            let x = whole(facts, f, arg, DEPTH)?;
+            if to == Type::I32 && (x.lo < i32::MIN.into() || x.hi > i32::MAX.into()) {
+                return None;
+            }
+            let arg = f.resolve(arg);
+            if to == Type::I64 && facts.int_of(arg).is_none() && found(facts, f, arg).is_some() {
+                facts.ints.push((arg, f.results(inst)[0]));
+                return None;
+            }
+            let mut fresh = Fresh { facts, constants, insts: Vec::new() };
+            let mut v = fresh.int(f, arg);
+            if to == Type::I32 {
+                v = fresh.push(f, InstData::Convert { op: ConvOp::Wrap, to, arg: v });
+            }
+            Some((Change::Same(v), fresh.insts))
+        }
+        InstData::FloatCmp { cc, args: [a, b] } => {
+            let ([a, b], known) = ([f.resolve(a), f.resolve(b)], |v: Value| whole(facts, f, v, DEPTH).is_some());
+            if a == b && known(a) {
+                let holds = matches!(cc, FloatCC::Eq | FloatCC::Le | FloatCC::Ge);
+                f.insts[inst.index()] = InstData::Iconst { ty: Type::I32, imm: holds.into() };
+                return Some((Change::Edited, Vec::new()));
+            }
+            let of = |v: Value| known(v) && at_hand(facts, f, v, DEPTH);
+            // Rounding keeps the order, so any I64 compares with a constant as its F64 does.
+            let any = |v: Value, c: Value| f.i64_source(v).is_some() && literal(f, c).is_some_and(|n| n.lo.abs() < EXACT);
+            if !(of(a) && of(b)) && !any(a, b) && !any(b, a) {
+                // Zeros of either sign compare alike.
+                let plain = [a, b].map(|v| match made(f, v) {
+                    Some(&InstData::Binary { op: BinaryOp::Fcopysign, args: [x, _] }) if known(v) => f.resolve(x),
+                    _ => v,
+                });
+                if plain == [a, b] {
+                    return None;
+                }
+                f.insts[inst.index()] = InstData::FloatCmp { cc, args: plain };
+                return Some((Change::Edited, Vec::new()));
+            }
+            let mut fresh = Fresh { facts, constants, insts: Vec::new() };
+            let args = [a, b].map(|v| match f.i64_source(v) {
+                Some(x) => x,
+                None => fresh.int(f, v),
+            });
+            let insts = fresh.insts;
+            f.insts[inst.index()] = InstData::IntCmp { cc: signed_float_condition(cc), args };
+            Some((Change::Edited, insts))
+        }
+        // The bits of an integer against those of something else.
+        InstData::IntCmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } if !facts.wholes.is_empty() && f.value_type(a) == Type::I64 => {
+            let (word, bits) = match (const_of(f, a), const_of(f, b)) {
+                (None, Some(bits)) => (f.resolve(a), bits),
+                (Some(bits), None) => (f.resolve(b), bits),
+                _ => return None,
+            };
+            let x = facts.wholes.iter().rev().take(64).find_map(|&x| match made(f, x) {
+                Some(&InstData::Convert { op: ConvOp::Bitcast, arg, .. }) if f.resolve(arg) == word => found(facts, f, x),
+                _ => None,
+            })?;
+            let y = f64::from_bits(bits);
+            if y.fract() == 0.0 && y >= x.lo as f64 && y <= x.hi as f64 {
+                return None;
+            }
+            f.insts[inst.index()] = InstData::Iconst { ty: Type::I32, imm: (cc == IntCC::Ne).into() };
+            Some((Change::Edited, Vec::new()))
+        }
+        InstData::Unary { op: UnaryOp::Trunc | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Nearest, arg } => {
+            whole(facts, f, arg, DEPTH)?;
+            Some((Change::Same(arg), Vec::new()))
+        }
+        InstData::Unary { op: UnaryOp::Fabs, arg } => {
+            whole(facts, f, arg, DEPTH)?.natural().then(|| (Change::Same(arg), Vec::new()))
+        }
+        InstData::Binary { op: BinaryOp::Fcopysign, args: [a, b] } => {
+            let both = whole(facts, f, a, DEPTH)?.natural() && whole(facts, f, b, DEPTH)?.natural();
+            both.then(|| (Change::Same(a), Vec::new()))
+        }
+        InstData::Binary { op: BinaryOp::Fsub, args: [a, b] } if f.resolve(a) == f.resolve(b) => {
+            whole(facts, f, a, DEPTH)?;
+            f.insts[inst.index()] = InstData::F64const { bits: 0 };
+            Some((Change::Edited, Vec::new()))
+        }
+        // A division of 32 bits costs less.
+        InstData::Binary { op: op @ (BinaryOp::Srem | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Udiv), args: [a, b] }
+            if f.value_type(a) == Type::I64 =>
+        {
+            let d = const_of(f, b).filter(|d| (2..=i32::MAX as u64).contains(d) && !d.is_power_of_two())?;
+            let (lo, hi) = facts.bounds(f, a);
+            if lo < 0 || hi > i32::MAX.into() {
+                return None;
+            }
+            let op = if matches!(op, BinaryOp::Srem | BinaryOp::Urem) { BinaryOp::Urem } else { BinaryOp::Udiv };
+            let mut fresh = Fresh { facts, constants, insts: Vec::new() };
+            let x = fresh.push(f, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: a });
+            let d = fresh.literal(f, Type::I32, d as i64);
+            let r = fresh.push(f, InstData::Binary { op, args: [x, d] });
+            let insts = fresh.insts;
+            f.insts[inst.index()] = InstData::Convert { op: ConvOp::Uext, to: Type::I64, arg: r };
+            Some((Change::Edited, insts))
+        }
+        _ => None,
+    }
+}

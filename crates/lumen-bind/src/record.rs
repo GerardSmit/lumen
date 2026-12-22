@@ -52,6 +52,25 @@ impl Field {
     pub const fn new(snake: &'static str, camel: &'static str) -> Field {
         Field { snake, camel }
     }
+
+    /// Can each field have its own slot under the host's spelling? On a collision
+    /// or scratch allocation failure the host must use ordinary insertion.
+    pub fn distinct_names(fields: &[Self], spell: impl Fn(Self) -> &'static str) -> bool {
+        // All layouts probed by the floating-point record macros fit on the stack.
+        let mut inline = [""; 8];
+        let mut extra = Vec::new();
+        let names = match inline.get_mut(..fields.len()) {
+            Some(names) => names,
+            None => {
+                if extra.try_reserve_exact(fields.len()).is_err() { return false; }
+                extra.resize(fields.len(), "");
+                extra.as_mut_slice()
+            }
+        };
+        for (name, &field) in names.iter_mut().zip(fields) { *name = spell(field); }
+        names.sort_unstable();
+        !names.windows(2).any(|w| w[0] == w[1])
+    }
 }
 
 /// Hosts that read and build records.
@@ -88,6 +107,18 @@ pub trait RecordHost: Host {
         _values: [f64; N],
     ) -> Option<Self::Value> {
         None
+    }
+    /// A floating-point result for hosts whose record construction can fail.
+    /// Only `Ok(None)` permits the caller to restart with `record_of`. It must
+    /// leave no observable effects. Return `Err` for terminal failures, including
+    /// a failed managed allocation. The default preserves existing hosts' hooks.
+    #[inline]
+    fn try_write_floats_checked<const N: usize>(
+        ctx: &mut Self::Ctx,
+        names: &'static [Field],
+        values: [f64; N],
+    ) -> Result<Option<Self::Value>, Self::Error> {
+        Ok(Self::try_write_floats(ctx, names, values))
     }
     /// Field `i` of `desc` (a `#[record]`) of record `v`; the default reads it by name.
     fn field_at(
@@ -237,6 +268,16 @@ impl<'a, H: RecordHost, T: Pod> FromArg<'a, H> for ViewMut<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_results_check_spelling_beyond_inline_width() {
+        let fields = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(|name| Field::new(name, name));
+        assert!(Field::distinct_names(&fields, |f| f.camel));
+        let mut aliases = fields;
+        aliases[8] = Field::new("other", "a");
+        assert!(Field::distinct_names(&aliases, |f| f.snake));
+        assert!(!Field::distinct_names(&aliases, |f| f.camel));
+    }
 
     #[test]
     fn aligned_bytes_are_borrowed_and_misaligned_ones_copied() {

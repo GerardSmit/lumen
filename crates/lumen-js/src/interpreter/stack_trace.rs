@@ -1074,6 +1074,10 @@ impl Interp {
             if count >= limit {
                 break;
             }
+            #[cfg(feature = "compiler")]
+            if fr.fn_ptr != 0 && crate::bytecode::walk::is_walk(&fr.callee()) {
+                continue;
+            }
             let site = super::frames::site_pos(if k + 1 == n {
                 self.cur_site
             } else {

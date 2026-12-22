@@ -1596,18 +1596,23 @@ impl Interp {
     /// same step in place, without the call or its result object (runs no JS). `None` when
     /// `iter` / `next` are anything else.
     pub(crate) fn coll_iter_step(&mut self, iter: &Value, next: &Value) -> Option<Option<Value>> {
-        let (Value::Obj(it), Value::Obj(nf)) = (iter, next) else {
-            return None;
-        };
-        let coll_next = matches!(
-            nf.borrow().call,
-            Callable::Native(f) if f as usize
-                == crate::builtins::collections::map_set_iter_next as NativeFn as usize
-        );
-        if !coll_next {
+        if !self.is_coll_cursor(iter, next) {
             return None;
         }
-        crate::builtins::collections::map_set_iter_try_step(self, it)
+        crate::builtins::collections::map_set_iter_try_step(self, iter.as_obj()?)
+    }
+
+    /// Whether `iter` is a Map or Set iterator and `next` the built-in method that steps it.
+    pub(crate) fn is_coll_cursor(&self, iter: &Value, next: &Value) -> bool {
+        let (Value::Obj(it), Value::Obj(nf)) = (iter, next) else {
+            return false;
+        };
+        matches!(it.borrow().call, Callable::Cursor(_))
+            && matches!(
+                nf.borrow().call,
+                Callable::Native(f) if f as usize
+                    == crate::builtins::collections::map_set_iter_next as NativeFn as usize
+            )
     }
     /// IteratorClose: call `return()` if present (swallowing its result/most errors).
     pub(crate) fn iterator_close(&mut self, iter: &Value) {
@@ -2387,6 +2392,26 @@ impl Interp {
     /// `[[HasProperty]]`: the trap-aware `in` check. Handles a proxy anywhere on the chain (its `has`
     /// trap, or forwarding to the target's own `[[HasProperty]]`), TypedArray index slots, then the
     /// ordinary own-property + prototype walk.
+    /// Whether `o` or an object it inherits from has the property `key`, when they are all ordinary
+    /// up to that one.
+    pub(crate) fn has_plain(o: &Gc, key: &str) -> Option<bool> {
+        let mut cur: *const crate::value::ObjCell = Gc::as_ptr(o);
+        loop {
+            // SAFETY: `o` keeps every level for the duration.
+            let b = unsafe { (*cur).try_borrow() }.ok()?;
+            if !(matches!(b.exotic, crate::value::Exotic::None | crate::value::Exotic::Array) && b.ic_plain.get()) {
+                return None;
+            }
+            if b.props.contains(key) {
+                return Some(true);
+            }
+            match b.proto.as_ref() {
+                Some(p) => cur = Gc::as_ptr(p),
+                None => return Some(false),
+            }
+        }
+    }
+
     pub(crate) fn js_has_property(&mut self, obj: &Value, key: &str) -> Result<bool, Abrupt> {
         let o = match obj {
             Value::Obj(o) => o,
@@ -2430,27 +2455,8 @@ impl Interp {
         // Ordinary objects and arrays all the way (no proxy, namespace, typed array, wrapper —
         // those clear `ic_plain` or are exotic): [[HasProperty]] is the entries walk alone.
         // Walked by raw pointer: every level is kept alive by `o` for the duration.
-        {
-            let mut cur: *const crate::value::ObjCell = Gc::as_ptr(o);
-            loop {
-                let Ok(b) = (unsafe { (*cur).try_borrow() }) else {
-                    break;
-                };
-                if !(matches!(
-                    b.exotic,
-                    crate::value::Exotic::None | crate::value::Exotic::Array
-                ) && b.ic_plain.get())
-                {
-                    break;
-                }
-                if b.props.contains(key) {
-                    return Ok(true);
-                }
-                match b.proto.as_ref() {
-                    Some(p) => cur = Gc::as_ptr(p),
-                    None => return Ok(false),
-                }
-            }
+        if let Some(has) = Interp::has_plain(o, key) {
+            return Ok(has);
         }
         let o = o.clone();
         // A deferred namespace evaluates on [[HasProperty]] with a string key.
@@ -2674,6 +2680,7 @@ impl Interp {
             Expr::Regex { body, flags } => self.make_regexp(body, flags),
             Expr::Array(elems) => self.eval_array(elems, env),
             Expr::Object(props) => self.eval_object(props, env),
+            Expr::Data(text) => crate::builtins::literal(self, text).map_err(Abrupt::Throw),
             Expr::Func(func) => Ok(self.make_function(func.clone(), env.clone())),
             Expr::Class(class) => self.eval_class(class, env),
             Expr::Yield { delegate, arg } => {
@@ -3279,6 +3286,7 @@ impl Interp {
                     p.set_configurable(false);
                 }
             }
+            o.borrow().props.mark_odd();
         }
     }
 
@@ -5572,13 +5580,15 @@ impl Interp {
                         // Move the native object's internal slots (Map/Set/TypedArray/buffer/etc.)
                         // onto `this`, so a subclass instance carries the built-in's state.
                         let (sp, dp) = (Gc::as_ptr(src) as usize, Gc::as_ptr(dst) as usize);
-                        self.gc_pin(dst);
+                        self.gc_track(dst);
                         if let Some(v) = self.map_data.remove(&sp) {
-                            self.map_data.insert(dp, v);
+                            src.borrow_mut().call = Callable::None;
+                            self.give_entries(dst, v);
                         }
                         self.ta_cache_clear();
                         if let Some(v) = self.typed_arrays.remove(&sp) {
-                            dst.borrow().ic_plain.set(false);
+                            crate::builtins::typedarray::win_forget(src);
+                            dst.borrow().unplain();
                             self.typed_arrays.insert(dp, v);
                         }
                         // The TypedArray's `buffer` slot lives in a parallel side table keyed by the
@@ -5651,7 +5661,7 @@ impl Interp {
         // The key walk below reads the source's property map: a split view becomes an Array.
         self.materialize_val(value);
         match value {
-            Value::Obj(src) if excluded.is_empty() && self.copy_data_props_fast(rest, src) => {}
+            Value::Obj(src) if self.copy_data_props_fast(rest, src, excluded) => {}
             Value::Obj(src) => {
                 let keys = src.borrow().props.ordered_keys();
                 for k in keys {
@@ -5850,7 +5860,6 @@ impl Interp {
     /// insert path with placeholder values; every later instance takes its shape (one refcount
     /// bump) and builds the entry vector straight from the values — no hashing, no shape
     /// transitions. Values arrive in key order, one slot per key.
-    #[cfg(feature = "embed")]
     pub(crate) fn make_plain_object_templated<I>(
         &mut self,
         tmpl: &std::cell::OnceCell<crate::value::Props>,
@@ -5874,7 +5883,6 @@ impl Interp {
         ))
     }
 
-    #[cfg(feature = "embed")]
     pub(crate) fn plain_template<'a>(
         tmpl: &'a std::cell::OnceCell<crate::value::Props>,
         keys: &[std::rc::Rc<str>],
@@ -7356,10 +7364,7 @@ impl Interp {
             Value::Undefined | Value::Empty => crate::lstr::LStr::from("undefined"),
             Value::Null => crate::lstr::LStr::from("null"),
             Value::Bool(b) => crate::lstr::LStr::from(if *b { "true" } else { "false" }),
-            Value::Num(n) => match lumen_common::float::IntegerBuffer::default().exact(*n) {
-                Some(text) => crate::lstr::LStr::from(text),
-                None => crate::lstr::LStr::from(self.num_to_str(*n).as_str()),
-            },
+            Value::Num(n) => self.number_text(*n),
             Value::BigInt(n) => match self.bigint_to_string(n, 10)? {
                 Some(s) => crate::lstr::LStr::from(s.as_str()),
                 None => return Err(self.throw("RangeError", "Invalid string length")),
@@ -7378,6 +7383,31 @@ impl Interp {
                 }
             }
         })
+    }
+
+    /// The text of `n`.
+    pub(crate) fn number_text(&mut self, n: f64) -> crate::lstr::LStr {
+        let bits = n.to_bits();
+        let at = (bits ^ bits >> 13 ^ bits >> 33 ^ bits >> 47) as usize % self.number_texts.len();
+        if let Some((of, text)) = &self.number_texts[at] {
+            if *of == bits {
+                return text.clone();
+            }
+        }
+        let text = match lumen_common::float::IntegerBuffer::default().exact(n) {
+            Some(text) => crate::lstr::LStr::from(text),
+            None => crate::lstr::LStr::from(self.num_to_str(n).as_str()),
+        };
+        self.number_texts[at] = Some((bits, text.clone()));
+        text
+    }
+
+    /// Append the text of `n`.
+    pub(crate) fn push_number(&self, out: &mut String, n: f64) {
+        match lumen_common::float::IntegerBuffer::default().exact(n) {
+            Some(text) => out.push_str(text),
+            None => out.push_str(&self.num_to_str(n)),
+        }
     }
 
     pub(crate) fn to_property_key(&mut self, v: &Value) -> Result<KeyStr, Abrupt> {
@@ -7701,6 +7731,7 @@ pub(crate) fn default_constructor(derived: bool) -> Function {
         is_generator: false,
         is_async: false,
         is_method: false,
+        fields: None,
         is_fn_expr: false,
         source: FnSource::None,
     }

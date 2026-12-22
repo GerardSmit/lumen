@@ -8,6 +8,10 @@ use super::rewrite::{regs_mut, runs, Work};
 use crate::ir::{Op, Reg};
 use std::collections::BTreeMap;
 
+/// Instructions times values from which a function keeps the registers of the IR. Following every
+/// value of a function that big costs more memory and time than better registers save.
+const HUGE: usize = 1 << 30;
+
 /// Values that must share a register form a set, which one of them stands for.
 #[derive(Default)]
 struct Sets {
@@ -114,6 +118,9 @@ impl Split<'_> {
 fn named(names: &[(Reg, usize)], r: Reg) -> Option<usize> { names.iter().find(|n| n.0 == r).map(|n| n.1) }
 
 pub(super) fn split(w: &mut Work) -> Result<(), String> {
+    let mut values = 0usize;
+    for inst in &w.f.code { inst.op.visit(&mut |_, written| values += usize::from(written)); }
+    if w.f.code.len().saturating_mul(values) >= HUGE { return Ok(()); }
     let live = live::analyze(w)?;
     let (n, regs, params) = (w.f.code.len(), w.f.regs, w.f.params);
     let mut joins = vec![false; n + 1];

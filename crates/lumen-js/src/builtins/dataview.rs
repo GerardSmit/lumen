@@ -293,7 +293,7 @@ pub(super) fn install_dataview(it: &mut Interp) {
         // only the initial snapshot.
         let track = !has_len && resizable;
         let p = Gc::as_ptr(&obj) as usize;
-        i.gc_pin(&obj);
+        i.gc_track(&obj);
         i.data_views.insert(p, (bp, offset, len, track));
         // buffer/byteOffset/byteLength are accessor getters on the prototype, not own properties;
         // only the buffer object itself is kept (hidden) for the `buffer` getter.

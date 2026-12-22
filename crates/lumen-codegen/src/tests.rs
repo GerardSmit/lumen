@@ -317,6 +317,24 @@ fn signed_i32_float_roundtrips_fold_without_losing_high_bits() {
             }
         }
     }
+    // Both signs are exact as doubles. A high unsigned bit is preserved
+    // by wrapping and must saturate for a signed saturating conversion.
+    for op in [ConvOp::ToJsInt32, ConvOp::ToSintSat] {
+        let mut f = Function::new("u32_roundtrip", Signature::new(vec![Type::I32], vec![Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let x = b.block_params(entry)[0];
+        let double = b.convert(ConvOp::FromUint, Type::F64, x);
+        let result = b.convert(op, Type::I32, double);
+        b.ret(&[result]);
+        b.finish();
+        assert_eq!(f.i32_roundtrip(double, op), (op == ConvOp::ToJsInt32).then_some(x));
+        opt::optimize(&mut f);
+        for value in [0, 1, i32::MAX as u64, 1 << 31, u32::MAX as u64] {
+            let expected = if op == ConvOp::ToJsInt32 { value } else { value.min(i32::MAX as u64) };
+            assert_eq!(run(&f, &mut env(), &[value]).unwrap(), [expected]);
+        }
+    }
     // I64 -> F64 may round; never erase that round trip.
     let mut f = Function::new(
         "i64_roundtrip",
@@ -400,6 +418,7 @@ fn checked_i32_keeps_both_results_through_optimization_and_legalization() {
                 js_to_i32: true,
                 checked_i32: false,
                 checked_i64: false,
+                least_out_of_range: false,
             },
         );
         verify::verify(&portable).unwrap();
@@ -463,6 +482,7 @@ fn checked_i64_add_sub_match_overflowing_arithmetic_natively_and_legalized() {
                 js_to_i32: true,
                 checked_i32: false,
                 checked_i64: false,
+                least_out_of_range: false,
             },
         );
         verify::verify(&portable).unwrap();
@@ -586,6 +606,7 @@ fn checked_i64_with_a_constant_legalizes_exactly() {
                         js_to_i32: true,
                         checked_i32: false,
                         checked_i64: false,
+                        least_out_of_range: false,
                     },
                 );
                 verify::verify(&portable).unwrap();

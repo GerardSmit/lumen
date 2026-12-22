@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, OBJECT, TYPE};
-use lumen_vm::ir::{Args, Arith, Cleanup, Compare, Const, Ending, Label, Op, Over, Reg, Results};
+use lumen_vm::ir::{Args, Arith, Cleanup, Compare, Const, Ending, Label, Op, Over, Reg, Results, Spread};
 
-use super::function::{literal, name_of, Compiler, Kind, Place, Res, Role, Target};
+use super::function::{name_of, Compiler, Kind, Place, Res, Role, Target};
 use super::scope::{self, id, names_in, Id, Opens, DEFAULT, WITH};
 use crate::ast::*;
 
@@ -32,6 +32,7 @@ impl Compiler<'_> {
                 None => self.effect(e)?,
             },
             Stmt::VarDecl { kind, decls } => self.declarations(*kind, decls)?,
+            Stmt::FuncDecl(f) if self.facts.late(f) => self.set_function(f.name.as_deref().unwrap_or(DEFAULT), f)?,
             Stmt::FuncDecl(f) => self.promote(f)?,
             Stmt::Debugger => {
                 let unused = self.reg();
@@ -184,6 +185,7 @@ impl Compiler<'_> {
         for (pattern, value) in decls {
             match (pattern, value) {
                 (_, None) if kind == DeclKind::Var => {}
+                (Pattern::Ident(name), Some(value)) if kind == DeclKind::Var && self.constant_variable(name, value) => {}
                 (pattern, Some(value)) if kind == DeclKind::Var => self.temporary(|c| match pattern {
                     Pattern::Ident(n) => c.effect_assign(n, value),
                     pattern => {
@@ -193,7 +195,11 @@ impl Compiler<'_> {
                 })?,
                 (Pattern::Ident(name), value) => {
                     let at = self.scopes().last().ok_or("no scope")?.id;
-                    let fixed = value.as_ref().and_then(literal).filter(|_| kind == DeclKind::Const && !self.facts.early(at, name));
+                    let fixed = value.as_ref().and_then(|v| self.known(v, false)).filter(|_| match kind {
+                        DeclKind::Const => !self.facts.early(at, name),
+                        DeclKind::Let => self.facts.constant(at, name),
+                        _ => false,
+                    });
                     let dst = self.reg();
                     match value {
                         Some(value) => self.temporary(|c| c.named(value, Some(name), dst))?,
@@ -202,6 +208,7 @@ impl Compiler<'_> {
                     if let (Some(value), None) = (fixed, self.own(name)) { self.bind(name, Place::Const(value), Kind::Constant, false); }
                     if matches!(kind, DeclKind::Using | DeclKind::AwaitUsing) { self.dispose_later(dst, kind)?; }
                     self.initialize(name, kind, dst)?;
+                    if value.is_some() { self.expect(name); }
                 }
                 (pattern, value) => {
                     let value = value.as_ref().ok_or("a destructuring declaration without a value")?;
@@ -214,6 +221,15 @@ impl Compiler<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A `var` that always has the value `value`, a constant, stands for it; false for another one.
+    fn constant_variable(&mut self, name: &str, value: &Expr) -> bool {
+        let Some(at) = self.scopes().last().map(|s| s.id) else { return false };
+        if at.0 != Opens::Function || self.own(name).is_none() || !self.facts.constant(at, name) { return false; }
+        let Some(value) = self.known(value, false) else { return false };
+        self.bind(name, Place::Const(value), Kind::Variable, false);
+        true
     }
 
     fn effect_assign(&mut self, name: &str, value: &Expr) -> Res {
@@ -277,17 +293,38 @@ impl Compiler<'_> {
             taken.push(key);
         }
         let Some(rest) = &o.rest else { return Ok(()) };
-        let (object, existed) = (self.reg(), self.reg());
+        let (object, unused) = (self.reg(), self.reg());
         self.emit(Op::New { dst: object, kind: OBJECT, items: vec![] });
-        self.emit(Op::library(existed, I::ObjectAssign, [object, src]));
-        for key in taken {
-            let key = self.key_register(key);
-            self.emit(Op::Delete { on: object, key, existed });
-        }
+        // Exclude the selected keys before any remaining getters run.
+        let mut args = vec![object, src];
+        args.extend(taken.into_iter().map(|key| self.key_register(key)));
+        self.emit(Op::library(unused, I::CopyProperties, args));
         self.bind_pattern(rest, object, declares)
     }
 
+    /// Whether a pattern declares names that no other code sees before all have their values: how far
+    /// it got does not show, so its values can be taken at once.
+    fn declares_at_once(&mut self, elems: &[ArrayPatElem], declares: Option<DeclKind>) -> bool {
+        const MOST: usize = 8;
+        let Some(at) = self.scopes().last().map(|s| s.id) else { return false };
+        matches!(declares, Some(DeclKind::Let | DeclKind::Const))
+            && (1..=MOST).contains(&elems.len())
+            && elems.iter().all(|e| match e {
+                ArrayPatElem::Hole => true,
+                ArrayPatElem::Elem { pattern: Pattern::Ident(name), default: None } => !self.facts.shared(at, name),
+                _ => false,
+            })
+    }
+
     fn bind_array(&mut self, elems: &[ArrayPatElem], src: Reg, declares: Option<DeclKind>) -> Res {
+        if self.declares_at_once(elems, declares) {
+            let first = self.b().regs(elems.len());
+            self.emit(Op::Unpack { first, count: elems.len(), src, how: Spread::Pad });
+            for (k, e) in elems.iter().enumerate() {
+                if let ArrayPatElem::Elem { pattern, .. } = e { self.bind_pattern(pattern, first + k, declares)?; }
+            }
+            return Ok(());
+        }
         let (iterator, has) = (self.reg(), self.reg());
         self.emit(Op::Iterate { dst: iterator, src, over: Over::Default });
         self.b().open_cleanup(Cleanup::Iterator(iterator));
@@ -579,7 +616,14 @@ impl Compiler<'_> {
         }
         let (iterator, has) = (self.reg(), self.reg());
         self.temporary(|c| {
-            let src = c.operand(right, &[])?;
+            // What only the loop goes over is where its iterator will be.
+            let src = match c.register_of(right)? {
+                Some((_, r)) => r,
+                None => {
+                    c.expr(right, iterator)?;
+                    iterator
+                }
+            };
             c.emit(if waits { Op::IterateAsync { dst: iterator, src } } else { Op::Iterate { dst: iterator, src, over: Over::Default } });
             Ok(())
         })?;

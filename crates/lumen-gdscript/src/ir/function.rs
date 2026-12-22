@@ -86,7 +86,7 @@ impl Body {
         let to = self.b.here();
         let starts = self.starts.split_off(n);
         for (l, from) in self.locals.split_off(n).into_iter().zip(starts) {
-            self.b.function().locals.push(lumen_vm::ir::Local { name: l.name, reg: l.reg, from, to });
+            self.b.function().locals.push(lumen_vm::ir::Local { name: (&*l.name).into(), reg: l.reg, from, to });
         }
     }
 

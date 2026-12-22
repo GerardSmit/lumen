@@ -102,7 +102,7 @@ impl Inspect<'_> {
             }
             let mut shown = ctx.display(v, false)?;
             #[cfg(feature = "aot-bigint")]
-            if ctx.big_value(v).is_some() { shown.push('n'); }
+            if ctx.is_big(v) { shown.push('n'); }
             if v.tag() == abi::NUM && v.as_num().is_some_and(|n| n == 0.0 && n.is_sign_negative()) { shown = String::from("-0"); }
             return Ok(shown);
         }
@@ -240,7 +240,7 @@ impl Inspect<'_> {
     fn numeric(&self, x: &Value) -> bool {
         if matches!(x.tag(), abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32) { return true; }
         #[cfg(feature = "aot-bigint")]
-        if self.ctx.big_value(x).is_some() { return true; }
+        if self.ctx.is_big(x) { return true; }
         false
     }
 

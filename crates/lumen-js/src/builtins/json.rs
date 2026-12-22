@@ -88,7 +88,9 @@ pub(super) fn install_json(it: &mut Interp) {
             opts: &opts,
             gap: &gap,
             indent: String::new(),
-            stack: Default::default(),
+            stack: Vec::new(),
+            shapes: Default::default(),
+            protos: Vec::new(),
             out: String::new(),
         };
         if ser.property(i, &holder, JsonKey::Str(""), value)? {
@@ -163,8 +165,19 @@ struct JsonSer<'a> {
     opts: &'a JsonOpts,
     gap: &'a str,
     indent: String,
-    stack: crate::fasthash::FastSet<usize>,
+    /// The objects around the value.
+    stack: Vec<usize>,
+    /// By shape: the names of its objects, if those are ordinary.
+    shapes: crate::fasthash::FastMap<u32, Option<Rc<Fields>>>,
+    /// Prototypes without `toJSON` as long as the epoch is this.
+    protos: Vec<(Gc, u32)>,
     out: String,
+}
+
+/// The names of objects without `toJSON`, each also as it is written.
+struct Fields {
+    names: crate::value::Names,
+    keys: Box<[Box<str>]>,
 }
 
 /// A property key as SerializeJSONProperty sees it; an array index is only spelled out as a
@@ -233,6 +246,108 @@ impl JsonSer<'_> {
         }
     }
 
+    /// Whether an object that inherits from `proto` finds no `toJSON` there.
+    fn no_tojson(&mut self, proto: &Gc) -> bool {
+        let epoch = crate::value::proto_epoch();
+        if self.protos.iter().any(|(p, e)| Gc::ptr_eq(p, proto) && *e == epoch) {
+            return epoch != u32::MAX;
+        }
+        let mut at = Some(proto.clone());
+        while let Some(p) = at {
+            let b = p.borrow();
+            if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.props.get("toJSON").is_some() {
+                return false;
+            }
+            b.props.mark_proto();
+            at = b.proto.clone();
+        }
+        self.protos.retain(|(p, _)| !Gc::ptr_eq(p, proto));
+        self.protos.push((proto.clone(), epoch));
+        true
+    }
+
+    /// The names of `o` when it is an ordinary object that is written by them.
+    fn fields(&mut self, o: &Gc) -> Option<(u32, Rc<Fields>)> {
+        if self.opts.func.is_some() || self.opts.keys.is_some() {
+            return None;
+        }
+        let b = o.borrow();
+        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.call.is_fn() {
+            return None;
+        }
+        let names = b.props.names()?;
+        let shape = b.props.shape();
+        let proto = b.proto.clone();
+        drop(b);
+        if proto.is_some_and(|p| !self.no_tojson(&p)) {
+            return None;
+        }
+        let fields = self.shapes.entry(shape).or_insert_with(|| {
+            let hidden = |k: &Rc<str>| {
+                Interp::is_private_key(k) || k.starts_with('\0') || &**k == "toJSON" || crate::value::canonical_index(k).is_some()
+            };
+            if names.iter().any(hidden) {
+                return None;
+            }
+            let written = |k: &Rc<str>| {
+                let mut key = String::with_capacity(k.len() + 4);
+                json::quote_into(&mut key, k, &STRINGIFY);
+                key.push_str(if self.gap.is_empty() { ":" } else { ": " });
+                key.into_boxed_str()
+            };
+            Some(Rc::new(Fields { keys: names.iter().map(written).collect(), names }))
+        });
+        fields.clone().map(|f| (shape, f))
+    }
+
+    /// Write `o`, an object with these fields.
+    fn object(&mut self, i: &mut Interp, o: &Gc, value: &Value, shape: u32, fields: &Fields) -> Result<(), Value> {
+        ab(i.check_native_stack())?;
+        self.enter(i, o)?;
+        let outer_len = self.indent.len();
+        self.indent.push_str(self.gap);
+        self.out.push('{');
+        let mut any = false;
+        for (slot, (name, key)) in fields.names.iter().zip(&fields.keys).enumerate() {
+            let own = {
+                let b = o.borrow();
+                // Something that ran for an earlier one can have changed it.
+                if b.props.shape() == shape { b.props.data_at(slot) } else { None }
+            };
+            let v = match own {
+                Some(v) => v,
+                None => json_get_prop(i, o, value, name)?,
+            };
+            let mark = self.out.len();
+            if any {
+                self.out.push(',');
+            }
+            self.newline();
+            self.out.push_str(key);
+            if self.property(i, value, JsonKey::Str(name), v)? {
+                any = true;
+            } else {
+                self.out.truncate(mark);
+            }
+        }
+        self.indent.truncate(outer_len);
+        if any {
+            self.newline();
+        }
+        self.out.push('}');
+        self.stack.pop();
+        Ok(())
+    }
+
+    fn enter(&mut self, i: &mut Interp, o: &Gc) -> Result<(), Value> {
+        let ptr = Gc::as_ptr(o) as usize;
+        if self.stack.contains(&ptr) {
+            return Err(i.make_error("TypeError", "Converting circular structure to JSON"));
+        }
+        self.stack.push(ptr);
+        Ok(())
+    }
+
     /// SerializeJSONProperty for `value` (already read from `holder[key]`). Writes the text and
     /// returns true, or writes nothing and returns false for `undefined`.
     fn property(
@@ -242,6 +357,12 @@ impl JsonSer<'_> {
         key: JsonKey,
         mut value: Value,
     ) -> Result<bool, Value> {
+        if let Value::Obj(o) = &value {
+            if let Some((shape, fields)) = self.fields(o) {
+                self.object(i, o, &value, shape, &fields)?;
+                return Ok(true);
+            }
+        }
         if matches!(value, Value::Obj(_) | Value::BigInt(_)) {
             let tojson = json_get_tojson(i, &value)?;
             if tojson.is_callable() {
@@ -310,10 +431,7 @@ impl JsonSer<'_> {
                 if o.borrow().call.is_fn() {
                     return Ok(false); // functions are omitted
                 }
-                let ptr = Gc::as_ptr(o) as usize;
-                if !self.stack.insert(ptr) {
-                    return Err(i.make_error("TypeError", "Converting circular structure to JSON"));
-                }
+                self.enter(i, o)?;
                 ab(i.check_native_stack())?;
                 let outer_len = self.indent.len();
                 self.indent.push_str(self.gap);
@@ -408,7 +526,7 @@ impl JsonSer<'_> {
                     }
                     self.out.push('}');
                 }
-                self.stack.remove(&ptr);
+                self.stack.pop();
                 Ok(true)
             }
         }
@@ -561,6 +679,7 @@ const PARSE: json::Options = json::Options {
     strict: true,
     constants: false,
     jsonc: false,
+    literal: false,
     spelling: json::Spelling::Utf16,
 };
 
@@ -688,6 +807,119 @@ impl<'a> json::Sink<'a> for JsSink<'_, 'a> {
     }
     fn end_array(&mut self, arr: Vec<Value>) -> Result<Value, Value> {
         Ok(self.i.make_array(arr))
+    }
+}
+
+/// What a large literal of constants in a program makes (see `Expr::Data`).
+pub(crate) fn literal(i: &mut Interp, text: &str) -> Result<Value, Value> {
+    let js = JsSink::new(i, text);
+    let mut sink = LiteralSink { js, names: Vec::new(), values: Vec::new(), last: Rc::default(), templates: Default::default() };
+    json::Parser::new(text, json::Options::LITERAL).document(&mut sink)
+}
+
+/// The keys of objects, and the shape they share once the first is made.
+#[derive(Default)]
+struct Alike {
+    keys: Box<[Rc<str>]>,
+    props: std::cell::OnceCell<crate::value::Props>,
+}
+
+/// [`JsSink`] for a literal of the program. Its objects are made as those of other literals are,
+/// from a template with room for all their fields, and its short strings are shared.
+struct LiteralSink<'i, 'a> {
+    js: JsSink<'i, 'a>,
+    /// The keys and values of the objects and arrays being read, the innermost ones last.
+    names: Vec<Rc<str>>,
+    values: Vec<Value>,
+    last: Rc<Alike>,
+    templates: crate::fasthash::FastMap<Box<[Rc<str>]>, Rc<Alike>>,
+}
+
+impl LiteralSink<'_, '_> {
+    /// The template of objects with the last keys from `from` on, if they can have one.
+    fn alike(&mut self, from: usize) -> Option<Rc<Alike>> {
+        const MOST: usize = 16;
+        let names = &self.names[from..];
+        if names.len() == self.last.keys.len() && names.iter().zip(&self.last.keys).all(|(a, b)| Rc::ptr_eq(a, b)) {
+            return Some(self.last.clone()).filter(|_| !names.is_empty());
+        }
+        if !self.templates.contains_key(names) {
+            let index = |name: &str| !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit());
+            let plain = |(k, name): (usize, &Rc<str>)| !index(name) && !names[..k].contains(name);
+            if names.is_empty() || names.len() > MOST || !names.iter().enumerate().all(plain) {
+                return None;
+            }
+            let alike = Alike { keys: names.into(), ..Alike::default() };
+            self.templates.insert(names.into(), Rc::new(alike));
+        }
+        self.last = self.templates.get(names)?.clone();
+        Some(self.last.clone())
+    }
+}
+
+impl<'a> json::Sink<'a> for LiteralSink<'_, 'a> {
+    type Value = Value;
+    type Key = Rc<str>;
+    /// Where its keys and its values start.
+    type Object = (usize, usize);
+    type Array = usize;
+    type Error = Value;
+
+    fn error(&mut self, e: json::Error) -> Value {
+        self.js.error(e)
+    }
+    fn enter(&mut self, array: bool) -> Result<(), Value> {
+        self.js.enter(array)
+    }
+    fn null(&mut self) -> Result<Value, Value> {
+        self.js.null()
+    }
+    fn bool(&mut self, b: bool) -> Result<Value, Value> {
+        self.js.bool(b)
+    }
+    fn number(&mut self, n: json::Number<'a>) -> Result<Value, Value> {
+        self.js.number(n)
+    }
+    fn string(&mut self, s: json::Str<'a>) -> Result<Value, Value> {
+        Ok(self.js.i.program_text(&js_text(s)))
+    }
+    fn constant(&mut self, c: json::Constant) -> Result<Value, Value> {
+        self.js.constant(c)
+    }
+    fn object(&mut self) -> Result<Self::Object, Value> {
+        Ok((self.names.len(), self.values.len()))
+    }
+    fn key(&mut self, s: json::Str<'a>) -> Result<Rc<str>, Value> {
+        self.js.key(s)
+    }
+    #[inline]
+    fn member(&mut self, _: &mut Self::Object, key: Rc<str>, v: Value) -> Result<(), Value> {
+        self.names.push(key);
+        self.values.push(v);
+        Ok(())
+    }
+    fn end_object(&mut self, (names, values): Self::Object) -> Result<Value, Value> {
+        if let Some(alike) = self.alike(names) {
+            self.names.truncate(names);
+            return Ok(self.js.i.make_plain_object_templated(&alike.props, &alike.keys, self.values.drain(values..)));
+        }
+        let mut on = self.js.object()?;
+        for (key, v) in self.names.drain(names..).zip(self.values.drain(values..)) {
+            self.js.member(&mut on, key, v)?;
+        }
+        self.js.end_object(on)
+    }
+    fn array(&mut self) -> Result<usize, Value> {
+        Ok(self.values.len())
+    }
+    #[inline]
+    fn element(&mut self, _: &mut usize, v: Value) -> Result<(), Value> {
+        self.values.push(v);
+        Ok(())
+    }
+    fn end_array(&mut self, from: usize) -> Result<Value, Value> {
+        let items = self.values.drain(from..).collect();
+        self.js.end_array(items)
     }
 }
 

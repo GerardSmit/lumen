@@ -1,6 +1,6 @@
 //! Writes a function one operation at a time.
 use super::exits::Exits;
-use super::{Args, Arith, Compare, Const, Function, Inst, Intrinsic, Narrow, Op, Operand, Position, Reg, Results, Rules, Type};
+use super::{Args, Arith, Compare, Const, Expected, Function, Inst, Intrinsic, Narrow, Op, Operand, Position, Reg, Results, Rules, Type};
 
 /// A place in the code, which may not be known yet.
 ///
@@ -139,6 +139,11 @@ impl Builder {
     pub fn enter(&mut self, handler: Label, value: Reg) { self.emit(Op::Enter { handler, value, cleanup: true }); }
     /// From here on, the value in `reg` has this type. `proven` promises it, otherwise it is checked.
     pub fn typed(&mut self, reg: Reg, ty: Type, proven: bool) { self.emit(Op::Typed { reg, ty, proven }); }
+    /// The source says that `reg` holds a `ty` here, which nothing promises (see [`Function::expects`]).
+    pub fn expect(&mut self, reg: Reg, ty: Type) {
+        let at = self.here();
+        self.function.expects.push(Expected { reg, ty, at });
+    }
     /// Continue at `to` when the caller supplied this parameter.
     pub fn branch_given(&mut self, param: Reg, to: Label) { self.emit(Op::BranchGiven { param, to }); }
     pub fn leave(&mut self) { self.emit(Op::Leave); }
@@ -166,6 +171,7 @@ impl Builder {
         }
         if let Some(h) = &mut self.function.frame_handler { h.at = place(h.at)?; }
         for l in &mut self.function.locals { (l.from, l.to) = (place(l.from)?, place(l.to)?); }
+        for e in &mut self.function.expects { e.at = place(e.at)?; }
         Ok(self.function)
     }
 }

@@ -36,7 +36,7 @@ impl ScopeGuard {
 }
 
 enum Holder {
-    /// The final exact-scope guard proves this entry has not moved.
+    /// The guard of the scope that has it proves this entry has not moved.
     Binding(*const Binding),
     Global {
         object: crate::value::WeakGc,
@@ -47,6 +47,9 @@ enum Holder {
 
 pub(super) struct NamePath {
     guards: Vec<ScopeGuard>,
+    /// For a module import, the scopes it leads through, the last one with the binding. The
+    /// importing scope, at its generation, keeps them.
+    sources: Vec<ScopeGuard>,
     holder: Holder,
 }
 
@@ -60,11 +63,37 @@ impl NamePath {
                 return None;
             }
             if index + 1 == self.guards.len() {
-                return Some(pointer);
+                return self.sources_hold().then_some(pointer);
             }
             pointer = Rc::as_ptr(scope.parent.as_ref()?);
         }
         None
+    }
+
+    /// Whether the scopes of an import are as they were, once the guards on the way to it held.
+    fn sources_hold(&self) -> bool {
+        self.sources.iter().all(|guard| {
+            let ScopeGuard::Exact { scope, .. } = guard;
+            let pointer = scope.as_ptr();
+            // SAFETY: the importing scope owns it.
+            unsafe { &*pointer }.try_borrow().is_ok_and(|s| guard.matches(pointer, &s))
+        })
+    }
+
+    /// What native code checks for the binding this path leads to, while it holds.
+    #[cfg(feature = "jit")]
+    pub(super) fn proof(&self) -> Option<super::NameProof> {
+        let Holder::Binding(binding) = self.holder else { return None };
+        let ScopeGuard::Exact { scope, .. } = self.guards.first()?;
+        let anchor = scope.upgrade()?;
+        self.resolve(&anchor)?;
+        let mut gens = Vec::with_capacity(self.guards.len() + self.sources.len());
+        for ScopeGuard::Exact { scope, generation } in self.guards.iter().chain(&self.sources) {
+            let scope = scope.upgrade()?;
+            let at = scope.try_borrow().ok()?.vars.generation_ptr() as usize;
+            gens.push((at, *generation));
+        }
+        Some(super::NameProof::new(&anchor, gens, super::NameHolder::Binding { at: binding, import: !self.sources.is_empty() }))
     }
 
     /// The binding a scope-holder path resolves to, when it is initialized, no import, and (for
@@ -76,7 +105,7 @@ impl NamePath {
             Holder::Global { .. } => return None,
         };
         let bd = unsafe { &*b };
-        (bd.initialized && !bd.import && (!write || bd.mutable)).then_some(b)
+        (bd.initialized && !bd.import && (!write || bd.mutable && self.sources.is_empty())).then_some(b)
     }
 
     /// The global object's entry slot a global-holder path resolves to, while it is a data
@@ -109,7 +138,7 @@ impl NamePath {
                 return None;
             }
             if index + 1 == self.guards.len() {
-                return self.read_holder(interp, pointer);
+                return self.sources_hold().then(|| self.read_holder(interp, pointer))?;
             }
             pointer = Rc::as_ptr(scope.parent.as_ref()?);
         }
@@ -149,13 +178,20 @@ impl NamePath {
             }
             guards.push(ScopeGuard::new(&current, &scope));
             if let Some(binding) = scope.vars.get(name) {
+                if binding.import {
+                    let (from, local) = scope.import_of(name)?;
+                    return Self::imported(guards, from.clone(), local.clone());
+                }
+                if !binding.initialized {
+                    return None;
+                }
                 // Direct bindings already have a native NameIc path. This is the fallback for
                 // deeper resolutions, including depth one when the reader has no activation.
-                if depth == 0 || !binding.initialized || binding.import {
+                if depth == 0 {
                     return None;
                 }
                 let holder = Holder::Binding(binding as *const Binding);
-                return Some((Self { guards, holder }, binding.value.clone()));
+                return Some((Self { guards, sources: Vec::new(), holder }, binding.value.clone()));
             }
             if Rc::ptr_eq(&current, &interp.global_env) {
                 if depth == 0 || interp.global_proxy.is_some() {
@@ -171,11 +207,33 @@ impl NamePath {
                     shape,
                     slot,
                 };
-                return Some((Self { guards, holder }, value));
+                return Some((Self { guards, sources: Vec::new(), holder }, value));
             }
             let parent = scope.parent.clone()?;
             drop(scope);
             current = parent;
+        }
+        None
+    }
+
+    /// The path of an import of `local` in `from`, found behind `guards`.
+    fn imported(guards: Vec<ScopeGuard>, mut from: Env, mut local: String) -> Option<(Self, Value)> {
+        let mut sources = Vec::new();
+        for _ in 0..MAX_DEPTH {
+            let next = {
+                let scope = from.try_borrow().ok()?;
+                let binding = scope.vars.get(&local)?;
+                if scope.with_obj().is_some() || !binding.import && !binding.initialized {
+                    return None;
+                }
+                sources.push(ScopeGuard::new(&from, &scope));
+                if !binding.import {
+                    let holder = Holder::Binding(binding as *const Binding);
+                    return Some((Self { guards, sources, holder }, binding.value.clone()));
+                }
+                scope.import_of(&local)?.clone()
+            };
+            (from, local) = next;
         }
         None
     }

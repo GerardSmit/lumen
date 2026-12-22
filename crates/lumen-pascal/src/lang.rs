@@ -49,6 +49,10 @@ pub struct Ic;
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic;
+
+    fn is_empty(&self) -> bool {
+        true
+    }
 }
 
 const TRIVIAL: u64 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 14;
@@ -158,11 +162,12 @@ impl Lang for Runtime {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 3,
         nil_tag: 0,
+        null_tag: Some(14),
         trivial: TRIVIAL,
         truth: &[Truth::False, Truth::Bool, Truth::Nonzero, Truth::Slow],
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul],
-        rc: Some(RcSpec { tags: 1 << 4 | 0x3FC0, offset: 0, wide: false, sticky: true }),
-        cell: Some(CellSpec { tag: T_CELL, offset: cell_offset }),
+        rc: Some(RcSpec { tags: 1 << 4 | 0x3FC0, offset: 0, wide: false, sticky: true, quiet: false }),
+        cell: Some(CellSpec { tag: T_CELL, offset: cell_offset, packed: None, kind: None, kind_class: lumen_vm::bytecode::jit::HEAP, class: lumen_vm::bytecode::jit::HEAP }),
         call: Some(CallSpec { tag: T_FUNC, kind: Some((kind_offset, 1)), closure: closure_offset }),
         int_tag: Some(2),
         num_ints: false,
@@ -205,7 +210,10 @@ impl Lang for Runtime {
     fn is_nil(v: &Value) -> bool {
         matches!(v, Value::Nil)
     }
-
+    #[inline(always)]
+    fn is_null(v: &Value) -> bool {
+        matches!(v, Value::Null)
+    }
     #[inline(always)]
     fn arith_num(op: ArithOp, a: f64, b: f64) -> Option<f64> {
         match op {
@@ -213,7 +221,7 @@ impl Lang for Runtime {
             ArithOp::Sub => Some(a - b),
             ArithOp::Mul => Some(a * b),
             ArithOp::Div if b != 0.0 => Some(a / b),
-            ArithOp::Pow => Some(a.powf(b)),
+            ArithOp::Pow => Some(lumen_vm::bytecode::lang::power(a, b)),
             _ => None,
         }
     }
@@ -467,7 +475,7 @@ impl Lang for Runtime {
     }
 
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
-        matches!(insn.opcode(), ex::BRNIL | ex::BRSAME).then_some(1)
+        matches!(insn.opcode(), ex::BRSAME).then_some(1)
     }
 
     fn fold_moved(data: &mut PasProto, moved: &Moved) {
@@ -485,7 +493,7 @@ impl Lang for Runtime {
             ex::LDGLOB | ex::LENGTH | ex::FIELD => ExtJit::Leaf { writes: Some((a, 1)), leaf: fast_leaf },
             ex::STGLOB => ExtJit::Leaf { writes: None, leaf: fast_leaf },
             ex::SETFIELD | ex::REFSET | ex::CATCH | ex::THROW | ex::APPEND | ex::RESIZE => ExtJit::Call { writes: None, branch: None },
-            ex::BRNIL | ex::BRSAME => ExtJit::Call { writes: None, branch: Some(i.aux as usize) },
+            ex::BRSAME => ExtJit::Call { writes: None, branch: Some(i.aux as usize) },
             ex::BITS => {
                 let op = match Bits::from_u32(i.aux.min(4)) {
                     Bits::And => Int64Op::And,
@@ -691,12 +699,6 @@ impl Lang for Runtime {
             ex::SAME => {
                 let r = ops::same(th.slot(b), th.slot(c));
                 th.set_slot(a, Value::Bool(r));
-            }
-            ex::BRNIL => {
-                let empty = ops::is_empty(th.slot(a), i.b() & 2 != 0);
-                if empty == (i.b() & 1 != 0) {
-                    return Ok(ExtFlow::Jump(aux));
-                }
             }
             ex::BRSAME => {
                 if ops::same(th.slot(a), th.slot(b)) == (i.c() != 0) {

@@ -12,11 +12,18 @@ use crate::ir::*;
 use lumen_common::fasthash::FastMap;
 
 mod flow;
+mod gather;
 pub(crate) mod induction;
+mod integers;
+pub use induction::narrow_float_counters;
 pub(crate) mod memory;
 mod ranges;
+mod reload;
 mod scalar;
+mod sets;
 mod stats;
+mod sums;
+mod thread;
 #[cfg(test)]
 mod tests;
 mod vector;
@@ -66,6 +73,9 @@ impl OptLevel {
             .unwrap_or(default)
     }
 }
+
+/// Times loops are versioned and their memory promoted, at most.
+const LOOP_ROUNDS: usize = 3;
 
 /// Optimize with the normal JIT policy.
 pub fn optimize(func: &mut Function) {
@@ -124,6 +134,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     }
     let speed = matches!(level, OptLevel::Balanced | OptLevel::Speed);
     let fast = level == OptLevel::Fast;
+    let grow_to = crate::version::growth_limit(crate::version::live_insts(func));
     // CFG and natural loops are valid until a pass changes an edge.
     pass!("reachable", {
         if let Some(graph) = &cfg {
@@ -132,6 +143,9 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             remove_unreachable(func);
         }
     });
+    if !fast && pass!("reducible", crate::reducible::split_entries(func)) {
+        cfg = None;
+    }
     if matches!(level, OptLevel::Speed | OptLevel::Size) {
         pass!("scalar", scalar::promote(func, &mut cfg));
     }
@@ -144,14 +158,35 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     // GVN invalidates cfg only after a terminator changes.
     let mut dirty = cfg.is_none() && pass!("reachable", remove_unreachable(func));
     dirty |= pass!("params", simplify_params(func));
+    if speed && pass!("thread", thread::thread(func, &mut cfg)) {
+        pass!("gvn", gvn_cached(func, &mut cfg));
+        if cfg.is_none() {
+            pass!("reachable", remove_unreachable(func));
+        }
+        pass!("params", simplify_params(func));
+        dirty = true;
+    }
     if !fast {
         dirty |= pass!("narrow", narrow_params(func));
+        pass!("compact", compact(func, &mut cfg, &mut []));
         let loops = pass!(
             "loops",
             !cfg.get_or_insert_with(|| Cfg::new(func))
                 .natural_loops()
                 .is_empty()
         );
+        if speed && loops {
+            let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+            dirty |= pass!("counters", narrow_float_counters(func, graph));
+            if pass!("integers", integers::keep_integers(func, &mut cfg, &[])) {
+                pass!("gvn", gvn_cached(func, &mut cfg));
+                if cfg.is_none() {
+                    pass!("reachable", remove_unreachable(func));
+                }
+                pass!("params", simplify_params(func));
+                dirty = true;
+            }
+        }
         if speed && loops && pass!("unroll", crate::unroll::unroll_cached(func, &mut cfg)) {
             pass!("params", simplify_params(func));
             pass!("gvn", gvn_cached(func, &mut cfg));
@@ -162,26 +197,113 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             dirty = true;
         }
         if loops {
+            // A load of what the iteration stored before takes the stored value, so that the
+            // loop passes see where it comes from.
+            let forwarded = speed && pass!("forward", forward_loads(func, &mut cfg, level));
+            if speed && pass!("reload", reload::reload(func, &mut cfg)) | forwarded {
+                pass!("gvn", gvn_cached(func, &mut cfg));
+                if cfg.is_none() {
+                    pass!("reachable", remove_unreachable(func));
+                }
+                pass!("params", simplify_params(func));
+                dirty = true;
+            }
+            let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+            crate::cfg::warm_only_ways(func, graph);
             dirty |= pass!("licm", crate::licm::licm_cached(func, &mut cfg));
             if speed {
-                dirty |= pass!(
-                    "version",
-                    crate::version::version_loops_cached(func, &mut cfg)
-                );
+                let mut copies = Vec::new();
+                // What memory held is invariant once it is in values, which lets more loops be
+                // versioned; their fast copies then promote what the slow paths kept in memory.
+                for _ in 0..LOOP_ROUNDS {
+                    let versioned = pass!(
+                        "version",
+                        crate::version::version_loops_cached(func, &mut cfg, &mut copies, grow_to)
+                    );
+                    // A fast version no longer joins its cold paths: what they reloaded is now
+                    // invariant there.
+                    if versioned {
+                        // The passes below keep the arguments of reachable branches alone in step.
+                        pass!("reachable", remove_unreachable(func));
+                        pass!("params", simplify_params(func));
+                        pass!("forward", forward_loads(func, &mut cfg, level));
+                        if pass!("reload", reload::reload(func, &mut cfg)) {
+                            pass!("forward", forward_loads(func, &mut cfg, level));
+                        }
+                        pass!("params", simplify_params(func));
+                        pass!("licm", crate::licm::licm_cached(func, &mut cfg));
+                        // Reads that nothing uses any more keep memory out of values.
+                        pass!("dce", dce(func));
+                        pass!("compact", compact(func, &mut cfg, &mut copies));
+                    }
+                    let mut promoted = pass!("promote", crate::promote::promote_loops(func, &mut cfg));
+                    // Not before, as an iteration has fewer tests now. What the copies read by their
+                    // number is invariant in the loop around them, for the next round.
+                    promoted |= pass!("peel", crate::unroll::peel(func, &mut cfg));
+                    let summed = pass!("sums", sums::test_terms(func, &mut cfg));
+                    if !promoted && !versioned && !summed {
+                        break;
+                    }
+                    dirty = true;
+                    // What a word holds decides guards on it, which then frees more to move.
+                    for _ in 0..2 {
+                        pass!("params", simplify_params(func));
+                        pass!("gvn", gvn_cached(func, &mut cfg));
+                        if cfg.is_none() {
+                            pass!("reachable", remove_unreachable(func));
+                        }
+                        if !pass!("settle", crate::settle::settle_guards(func, &mut cfg, &copies)) {
+                            break;
+                        }
+                        pass!("reachable", remove_unreachable(func));
+                        pass!("params", simplify_params(func));
+                        pass!("licm", crate::licm::licm_cached(func, &mut cfg));
+                    }
+                    if !promoted {
+                        break;
+                    }
+                }
+                dirty |= pass!("unpack", unpack_params(func));
+                // What nothing reads any more would still take numbers for floating-point ones.
+                pass!("dce", dce(func));
+                dirty |= pass!("whole", induction::follow_whole_counters(func, &mut cfg, &copies));
+                dirty |= pass!("integers", integers::keep_integers(func, &mut cfg, &copies));
+                dirty |= pass!("starts", integers::bound_starts(func, &mut cfg, &copies));
+                dirty |= pass!("unswitch", crate::unswitch::unswitch(func, &mut cfg, &copies));
             }
         }
     }
     dirty |= pass!("forward", forward_loads(func, &mut cfg, level));
-    if matches!(level, OptLevel::Speed | OptLevel::Size) {
+    dirty |= speed && pass!("unpack", unpack_params(func));
+    // One address that was read twice is one value now, with what was stored there.
+    if speed && pass!("reload", reload::reload(func, &mut cfg)) {
+        dirty = true;
+        pass!("forward", forward_loads(func, &mut cfg, level));
+    }
+    if !fast {
         let graph = cfg.get_or_insert_with(|| Cfg::new(func));
         let (seeds, changed) = pass!(
             "induction",
             induction::analyze(func, graph, level == OptLevel::Speed)
         );
         dirty |= changed;
-        dirty |= pass!("ranges", ranges::simplify(func, graph, &seeds));
+        if pass!("ranges", ranges::simplify(func, graph, &seeds)) {
+            dirty = true;
+            // What replaced floating-point arithmetic was made where it was used.
+            if speed {
+                pass!("licm", crate::licm::licm_cached(func, &mut cfg));
+            }
+        }
     }
     if dirty && !fast {
+        pass!("gvn", gvn_cached(func, &mut cfg));
+        if cfg.is_none() {
+            pass!("reachable", remove_unreachable(func));
+        }
+        pass!("params", simplify_params(func));
+    }
+    // Loops have their copies: what one of them passes on is constant now.
+    if speed && pass!("implied", thread::drop_implied(func, &mut cfg)) | pass!("thread", thread::thread(func, &mut cfg)) {
         pass!("gvn", gvn_cached(func, &mut cfg));
         if cfg.is_none() {
             pass!("reachable", remove_unreachable(func));
@@ -197,9 +319,134 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     if !fast && func.layout.len() > 1 {
         let graph = cfg.get_or_insert_with(|| Cfg::new(func));
         pass!("flow", flow::simplify(func, graph, level));
+        cfg = None;
     }
     pass!("dce", dce(func));
+    if speed && pass!("gather", gather::gather(func, &mut cfg)) {
+        pass!("reachable", remove_unreachable(func));
+    }
+    if speed {
+        pass!("tops", compare_tops(func));
+        pass!("join", join_compares(func));
+    }
+    if !fast {
+        pass!("compact", compact(func, &mut cfg, &mut []));
+    }
     stats.finish()
+}
+
+/// The top bits of a word alone, only compared with constants, are shifted down: they and the constants
+/// are small numbers then.
+fn compare_tops(func: &mut Function) -> bool {
+    func.resolve_aliases();
+    let mut uses = vec![(0u32, 0u32); func.values.len()];
+    let mut masked = Vec::new();
+    for &i in func.layout.iter().flat_map(|b| &func.blocks[b.index()].insts) {
+        func.inst(i).for_each_arg(|a| uses[a.index()].0 += 1);
+        match *func.inst(i) {
+            InstData::Binary { op: BinaryOp::Band, args: [x, m] } if func.value_type(x) == Type::I64 => {
+                let Some(m) = const_of(func, m).filter(|&m| m != 0) else { continue };
+                let k = m.trailing_zeros();
+                if k >= 32 && m == u64::MAX << k {
+                    masked.push((i, x, k));
+                }
+            }
+            InstData::IntCmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
+                if const_of(func, y).is_some_and(|y| y as u32 == 0) {
+                    uses[x.index()].1 += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    masked.retain(|&(i, ..)| {
+        let (all, compared) = uses[func.results(i)[0].index()];
+        all == compared
+    });
+    if masked.is_empty() {
+        return false;
+    }
+    let mut constants = Constants::default();
+    let mut by: Vec<u32> = vec![0; func.values.len()];
+    for &(i, x, k) in &masked {
+        by[func.results(i)[0].index()] = k;
+        let k = constants.get(func, Type::I64, k.into());
+        func.insts[i.index()] = InstData::Binary { op: BinaryOp::Ushr, args: [x, k] };
+    }
+    for b in func.layout.clone() {
+        for at in 0..func.blocks[b.index()].insts.len() {
+            let i = func.blocks[b.index()].insts[at];
+            let InstData::IntCmp { cc, args: [x, y] } = *func.inst(i) else { continue };
+            let Some(&k) = by.get(x.index()).filter(|&&k| k != 0) else { continue };
+            let Some(c) = const_of(func, y) else { continue };
+            // One with lower bits set is no word's top.
+            func.insts[i.index()] = if c.trailing_zeros() < k {
+                const_data(Type::I32, (cc == IntCC::Ne).into())
+            } else {
+                InstData::IntCmp { cc, args: [x, constants.get(func, Type::I64, c >> k)] }
+            };
+        }
+    }
+    constants.insert(func);
+    true
+}
+
+/// `x == a | x == b` and `x != a & x != b`, with `a` and `b` one bit apart and nothing else reading
+/// either, is one comparison of `x` with that bit set. (Late, as what each of the two says of `x` is
+/// lost.)
+fn join_compares(func: &mut Function) -> bool {
+    func.resolve_aliases();
+    let mut uses = vec![0u8; func.values.len()];
+    for &i in func.layout.iter().flat_map(|b| &func.blocks[b.index()].insts) {
+        func.inst(i).for_each_arg(|a| uses[a.index()] = uses[a.index()].saturating_add(1));
+    }
+    let mut constants = Constants::default();
+    let mut changed = false;
+    for b in func.layout.clone() {
+        let mut at = 0;
+        while at < func.blocks[b.index()].insts.len() {
+            let inst = func.blocks[b.index()].insts[at];
+            at += 1;
+            let InstData::Binary { op, args } = *func.inst(inst) else { continue };
+            let equal = match op {
+                BinaryOp::Bor => IntCC::Eq,
+                BinaryOp::Band => IntCC::Ne,
+                _ => continue,
+            };
+            let part = |v: Value| match func.values[v.index()].def {
+                ValueDef::Result(i, 0) if uses[v.index()] == 1 => match *func.inst(i) {
+                    InstData::IntCmp { cc, args: [x, y] } if cc == equal => {
+                        const_of(func, y).map(|c| (x, c)).or_else(|| const_of(func, x).map(|c| (y, c)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let (Some((x, a)), Some((y, c))) = (part(args[0]), part(args[1])) else { continue };
+            if x != y || (a ^ c).count_ones() != 1 {
+                continue;
+            }
+            let ty = func.value_type(x);
+            let (bit, both) = (constants.get(func, ty, a ^ c), constants.get(func, ty, a | c));
+            let set = func.make_inst(InstData::Binary { op: BinaryOp::Bor, args: [x, bit] });
+            func.blocks[b.index()].insts.insert(at - 1, set);
+            at += 1;
+            func.insts[inst.index()] = InstData::IntCmp { cc: equal, args: [func.results(set)[0], both] };
+            changed = true;
+        }
+    }
+    constants.insert(func);
+    if changed {
+        dce(func);
+    }
+    changed
+}
+
+/// [`Function::compact`], with the loop copies made so far.
+fn compact(func: &mut Function, cfg: &mut Option<Cfg>, copies: &mut [crate::version::Fast]) {
+    if func.compact(copies.iter_mut().flat_map(|c| [&mut c.header, &mut c.fail, &mut c.slow])) {
+        *cfg = None;
+    }
 }
 
 /// `brif (b ^ 1), T, E` on a 0/1 value `b` becomes `brif b, E, T`, so backends can branch on
@@ -335,11 +582,12 @@ fn remove_params(func: &mut Function, block: Block, drop: &[bool], edges: &[(Ins
     }
 }
 
-/// Replace parameters whose every incoming argument is one value (or the parameter itself)
-/// by that value. Iterates to a fixpoint, since removing one can make another trivial.
+/// Replace parameters that always hold one other value by that value: those whose every incoming
+/// argument is it, and groups that only pass it to each other (what a loop, and those around it,
+/// carry unchanged).
 pub fn simplify_params(func: &mut Function) -> bool {
     let entry = func.entry();
-    let mut work: Vec<Block> = func
+    let work: Vec<Block> = func
         .layout
         .iter()
         .copied()
@@ -348,47 +596,25 @@ pub fn simplify_params(func: &mut Function) -> bool {
     if work.is_empty() {
         return false;
     }
-    // Removing parameters leaves the edges themselves unchanged.
     let incoming = incoming_all(func);
-    let mut drop: Vec<bool> = Vec::new();
-    let mut changed = true;
+    let mut found = SameParams::new(func, &work, &incoming);
+    let all: Vec<u32> = (0..found.params.len() as u32).collect();
+    found.solve(&all, 0);
     let mut any_change = false;
-    while changed {
-        changed = false;
-        for &b in &work {
-            let edges = incoming.of(b);
-            let n = func.blocks[b.index()].params.len();
-            drop.clear();
-            drop.resize(n, false);
-            let mut any = false;
-            for i in 0..n {
-                let p = func.blocks[b.index()].params[i];
-                let mut same: Option<Value> = None;
-                let mut trivial = true;
-                for &(t, slot) in edges {
-                    let a = func.resolve(func.inst(t).successors()[slot as usize].args[i]);
-                    if a == p || Some(a) == same {
-                        continue;
-                    }
-                    if same.is_some() {
-                        trivial = false;
-                        break;
-                    }
-                    same = Some(a);
-                }
-                if let (true, Some(v)) = (trivial, same) {
-                    func.replace_uses(p, v);
-                    drop[i] = true;
-                    any = true;
-                }
+    let mut drop: Vec<bool> = Vec::new();
+    let mut at = 0;
+    for &b in &work {
+        let n = func.blocks[b.index()].params.len();
+        drop.clear();
+        drop.extend((at..at + n).map(|p| found.is[p] != found.params[p]));
+        if drop.contains(&true) {
+            for p in (at..at + n).filter(|&p| drop[p - at]) {
+                func.replace_uses(found.params[p], found.is[p]);
             }
-            if any {
-                remove_params(func, b, &drop, edges);
-                changed = true;
-                any_change = true;
-            }
+            remove_params(func, b, &drop, incoming.of(b));
+            any_change = true;
         }
-        work.retain(|b| !func.blocks[b.index()].params.is_empty());
+        at += n;
     }
     if any_change {
         func.resolve_aliases();
@@ -396,10 +622,176 @@ pub fn simplify_params(func: &mut Function) -> bool {
     any_change
 }
 
+/// What [`simplify_params`] knows of the parameters, numbered in block order. Groups of parameters
+/// that pass values to each other are looked at after what they are given from outside.
+struct SameParams {
+    params: Vec<Value>,
+    /// The value each parameter always holds: itself while no other is known.
+    is: Vec<Value>,
+    /// By value: 1 + the number of the parameter it is, 0 for others.
+    number: Vec<u32>,
+    /// By parameter: where its arguments start in `args`.
+    from: Vec<u32>,
+    args: Vec<Value>,
+    /// By parameter: the set being looked at that it is in, 0 for none.
+    set: Vec<u32>,
+    sets: u32,
+    /// By parameter, within its set: the order it was reached in, from 1.
+    order: Vec<u32>,
+    low: Vec<u32>,
+}
+
+/// Groups within groups that are looked at, at most.
+const MAX_GROUPS: usize = 16;
+
+impl SameParams {
+    fn new(func: &Function, work: &[Block], incoming: &Incoming) -> SameParams {
+        let params: Vec<Value> = work.iter().flat_map(|b| &func.blocks[b.index()].params).copied().collect();
+        let mut number = vec![0; func.values.len()];
+        for (n, p) in params.iter().enumerate() {
+            number[p.index()] = n as u32 + 1;
+        }
+        let mut from = Vec::with_capacity(params.len() + 1);
+        let mut args = Vec::new();
+        for b in work {
+            for i in 0..func.blocks[b.index()].params.len() {
+                from.push(args.len() as u32);
+                args.extend(incoming.of(*b).iter().map(|&(t, slot)| func.resolve(func.inst(t).successors()[slot as usize].args[i])));
+            }
+        }
+        from.push(args.len() as u32);
+        let n = params.len();
+        SameParams { is: params.clone(), params, number, from, args, set: vec![0; n], sets: 0, order: vec![0; n], low: vec![0; n] }
+    }
+
+    fn args_of(&self, p: u32) -> std::ops::Range<usize> {
+        self.from[p as usize] as usize..self.from[p as usize + 1] as usize
+    }
+
+    /// The number of the parameter `args[a]` is when it is in `set`.
+    fn inside(&self, a: usize, set: u32) -> Option<u32> {
+        let p = self.number[self.args[a].index()].checked_sub(1)?;
+        (self.set[p as usize] == set).then_some(p)
+    }
+
+    /// Strongly connected groups of `members`, those they take values from first (Tarjan).
+    fn solve(&mut self, members: &[u32], deep: usize) {
+        self.sets += 1;
+        let set = self.sets;
+        for &p in members {
+            self.set[p as usize] = set;
+            self.order[p as usize] = 0;
+        }
+        let mut reached = 0;
+        let mut open: Vec<u32> = Vec::new();
+        let mut path: Vec<(u32, usize)> = Vec::new();
+        for &root in members {
+            if self.order[root as usize] != 0 || self.set[root as usize] != set {
+                continue;
+            }
+            path.push((root, self.from[root as usize] as usize));
+            while let Some(&mut (p, ref mut next)) = path.last_mut() {
+                let at = p as usize;
+                if self.order[at] == 0 {
+                    reached += 1;
+                    self.order[at] = reached;
+                    self.low[at] = reached;
+                    open.push(p);
+                }
+                let a = *next;
+                if a < self.from[at + 1] as usize {
+                    *next += 1;
+                    if let Some(q) = self.inside(a, set) {
+                        match self.order[q as usize] {
+                            0 => path.push((q, self.from[q as usize] as usize)),
+                            o => self.low[at] = self.low[at].min(o),
+                        }
+                    }
+                    continue;
+                }
+                path.pop();
+                if let Some(&(parent, _)) = path.last() {
+                    self.low[parent as usize] = self.low[parent as usize].min(self.low[at]);
+                }
+                if self.low[at] == self.order[at] {
+                    let start = open.iter().rposition(|&q| q == p).unwrap_or(0);
+                    let group = open.split_off(start);
+                    self.settle(&group, deep);
+                }
+            }
+        }
+    }
+
+    /// One group; what it is given from outside is known.
+    fn settle(&mut self, group: &[u32], deep: usize) {
+        self.sets += 1;
+        let set = self.sets;
+        for &p in group {
+            self.set[p as usize] = set;
+        }
+        let mut same: Option<Value> = None;
+        let mut one = true;
+        let mut within: Vec<u32> = Vec::new();
+        for &p in group {
+            let mut given = false;
+            for a in self.args_of(p) {
+                if self.inside(a, set).is_some() {
+                    continue;
+                }
+                given = true;
+                let a = self.args[a];
+                let v = match self.number[a.index()].checked_sub(1) {
+                    Some(q) => self.is[q as usize],
+                    None => a,
+                };
+                one &= *same.get_or_insert(v) == v;
+            }
+            if !given {
+                within.push(p);
+            }
+        }
+        for &p in group {
+            self.set[p as usize] = 0;
+        }
+        match same {
+            Some(v) if one => {
+                for &p in group {
+                    self.is[p as usize] = v;
+                }
+            }
+            // Those given values from outside differ; the others may still pass on one of them.
+            Some(_) if !within.is_empty() && deep < MAX_GROUPS => self.solve(&within, deep + 1),
+            _ => {}
+        }
+    }
+}
+
+/// Whether `v` is the sign, exponent and top fraction bits of a converted integer, the sign
+/// cleared or not: the bound on it with the sign cleared.
+fn converted_top_bits(func: &Function, v: Value) -> Option<u64> {
+    // An I64 or U64 is at most 2^64 away from zero.
+    const MOST: u64 = (1023 + 64) << 4 | 15;
+    let made = |v: Value| match func.values[func.resolve(v).index()].def {
+        ValueDef::Result(i, 0) => Some(func.inst(i)),
+        _ => None,
+    };
+    let &InstData::Binary { op: BinaryOp::Band, args: [a, b] } = made(v)? else { return None };
+    let (top, mask) = if const_of(func, b).is_some() { (a, const_of(func, b)?) } else { (b, const_of(func, a)?) };
+    let &InstData::Binary { op: BinaryOp::Ushr, args: [word, by] } = made(top)? else { return None };
+    let &InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg } = made(word)? else { return None };
+    (mask == 0x7fff && const_of(func, by) == Some(48) && func.value_type(arg) == Type::F64 && func.is_int_to_float(arg))
+        .then_some(MOST)
+}
+
 /// Comparisons whose outcome is fixed because an operand comes from an integer conversion:
-/// `x == x` / `x != x` on a non-NaN, and a test for the -0.0 bit pattern.
+/// `x == x` / `x != x` on a non-NaN, a test for the -0.0 bit pattern, and an upper bound on the
+/// exponent no integer reaches.
 fn fold_int_float_compare(func: &Function, data: &InstData) -> Option<u64> {
-    const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000;
+    // No integer converts to minus zero, a fraction, a NaN or more than 2^64.
+    let no_integer = |bits: u64| {
+        let x = f64::from_bits(bits);
+        x.fract() != 0.0 || x.abs() > 18446744073709551616.0 || bits == (-0.0f64).to_bits()
+    };
     match data {
         InstData::FloatCmp {
             cc: cc @ (FloatCC::Eq | FloatCC::Ne),
@@ -408,12 +800,19 @@ fn fold_int_float_compare(func: &Function, data: &InstData) -> Option<u64> {
             Some((*cc == FloatCC::Eq) as u64)
         }
         InstData::IntCmp {
+            cc: cc @ (IntCC::Ule | IntCC::Ult | IntCC::Ugt | IntCC::Uge),
+            args: [a, b],
+        } => {
+            let limit = const_of(func, *b)?;
+            (converted_top_bits(func, *a)? < limit).then_some(matches!(cc, IntCC::Ule | IntCC::Ult) as u64)
+        }
+        InstData::IntCmp {
             cc: cc @ (IntCC::Eq | IntCC::Ne),
             args: [a, b],
         } => {
             let other = match (const_of(func, *a), const_of(func, *b)) {
-                (None, Some(NEG_ZERO_BITS)) => *a,
-                (Some(NEG_ZERO_BITS), None) => *b,
+                (None, Some(k)) if func.value_type(*a) == Type::I64 && no_integer(k) => *a,
+                (Some(k), None) if func.value_type(*b) == Type::I64 && no_integer(k) => *b,
                 _ => return None,
             };
             let ValueDef::Result(inst, 0) = func.values[func.resolve(other).index()].def else {
@@ -436,6 +835,7 @@ fn fold_int_float_compare(func: &Function, data: &InstData) -> Option<u64> {
 
 /// Operand of a float comparison that is exactly an int32: its I32 source or an integral
 /// constant in range.
+#[derive(Clone, Copy)]
 enum ExactI32 {
     Value(Value),
     Imm(i32),
@@ -463,15 +863,18 @@ fn int_compare_of_float_compare(
     if matches!((&a, &b), (ExactI32::Imm(_), ExactI32::Imm(_))) {
         return None;
     }
-    let cc = match cc {
+    Some((signed_float_condition(*cc), a, b))
+}
+
+fn signed_float_condition(cc: FloatCC) -> IntCC {
+    match cc {
         FloatCC::Eq => IntCC::Eq,
         FloatCC::Ne => IntCC::Ne,
         FloatCC::Lt => IntCC::Slt,
         FloatCC::Le => IntCC::Sle,
         FloatCC::Gt => IntCC::Sgt,
         FloatCC::Ge => IntCC::Sge,
-    };
-    Some((cc, a, b))
+    }
 }
 
 /// The value of `e`, inserting an I32 constant before the instruction at `at - 1` of `block`.
@@ -570,6 +973,118 @@ fn narrow_params(func: &mut Function) -> bool {
         }
     }
     any_change
+}
+
+/// Carry an I64 block parameter that is only ever taken for the bits of an F64, and is given
+/// those of one, as that F64.
+fn unpack_params(func: &mut Function) -> bool {
+    let entry = func.entry();
+    let mut fits = vec![false; func.values.len()];
+    let mut any = false;
+    for &b in func.layout.iter().filter(|&&b| b != entry) {
+        for &p in &func.blocks[b.index()].params {
+            fits[p.index()] = func.value_type(p) == Type::I64;
+            any |= fits[p.index()];
+        }
+    }
+    if !any {
+        return false;
+    }
+    func.resolve_aliases();
+    let bits_of = |func: &Function, v: Value| match func.values[v.index()].def {
+        ValueDef::Result(i, 0) => match *func.inst(i) {
+            InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg } if func.value_type(arg) == Type::F64 => Some(arg),
+            _ => None,
+        },
+        _ => None,
+    };
+    let incoming = incoming_all(func);
+    // What reads the bits out again gains nothing where none are put in.
+    for &b in &func.layout {
+        for (k, &p) in func.blocks[b.index()].params.iter().enumerate() {
+            fits[p.index()] &= incoming
+                .of(b)
+                .iter()
+                .any(|&(t, slot)| bits_of(func, func.inst(t).successors()[slot as usize].args[k]).is_some());
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &b in &func.layout {
+            for &i in &func.blocks[b.index()].insts {
+                match func.inst(i) {
+                    InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, .. } => {}
+                    d @ (InstData::Jump { .. } | InstData::Brif { .. }) => {
+                        for c in d.successors() {
+                            for (&a, &p) in c.args.iter().zip(&func.blocks[c.block.index()].params) {
+                                changed |= fits[a.index()] && !fits[p.index()];
+                                fits[a.index()] &= fits[p.index()];
+                            }
+                        }
+                    }
+                    d => d.for_each_arg(|a| changed |= std::mem::take(&mut fits[a.index()])),
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut twins: FastMap<Value, Value> = FastMap::default();
+    let blocks = func.layout.clone();
+    for &b in &blocks {
+        for p in func.blocks[b.index()].params.clone() {
+            if fits[p.index()] {
+                let twin = func.append_block_param(b, Type::F64);
+                twins.insert(p, twin);
+            }
+        }
+    }
+    if twins.is_empty() {
+        return false;
+    }
+    let mut constants = Constants::default();
+    let home: FastMap<Inst, Block> = blocks.iter().filter_map(|&b| Some((func.terminator(b)?, b))).collect();
+    for &b in &blocks {
+        let old = func.blocks[b.index()].params.clone();
+        for k in old.iter().enumerate().filter(|(_, p)| twins.contains_key(p)).map(|(k, _)| k) {
+            for &(t, slot) in incoming.of(b) {
+                let a = func.inst(t).successors()[slot as usize].args[k];
+                let arg = if let Some(&twin) = twins.get(&a) {
+                    twin
+                } else if let Some(x) = bits_of(func, a) {
+                    x
+                } else if let Some(bits) = const_of(func, a) {
+                    constants.get(func, Type::F64, bits)
+                } else {
+                    let cast = func.make_inst(InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, arg: a });
+                    let body = &mut func.blocks[home[&t].index()].insts;
+                    body.insert(body.len() - 1, cast);
+                    func.results(cast)[0]
+                };
+                func.insts[t.index()].successor_mut(slot as usize).args.push(arg);
+            }
+        }
+    }
+    for &b in &blocks {
+        for i in func.blocks[b.index()].insts.clone() {
+            if let InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, arg } = *func.inst(i) {
+                if let Some(&twin) = twins.get(&arg) {
+                    func.replace_uses(func.results(i)[0], twin);
+                    func.blocks[b.index()].insts.retain(|&j| j != i);
+                }
+            }
+        }
+    }
+    for &b in &blocks {
+        let drop: Vec<bool> = func.blocks[b.index()].params.iter().map(|p| twins.contains_key(p)).collect();
+        if drop.iter().any(|&d| d) {
+            remove_params(func, b, &drop, incoming.of(b));
+        }
+    }
+    constants.insert(func);
+    func.resolve_aliases();
+    true
 }
 
 // Both callers collect deletions in block order. A linear merge avoids
@@ -675,7 +1190,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                 }
             }
             [p, rest @ ..]
-                if matches!(level, OptLevel::Speed | OptLevel::Size)
+                if level != OptLevel::Fast
                     && cfg.preds[b.index()]
                         .iter()
                         .all(|q| cfg.rpo_index[q.index()] < cfg.rpo_index[b.index()]) =>
@@ -711,6 +1226,18 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                         removed.push(inst);
                         changed = true;
                     } else {
+                        let wide = known
+                            .iter()
+                            .find(|e| e.addr == addr && e.offset == offset && memory::WIDE.contains(&e.kind))
+                            .map(|e| (e.kind, e.value));
+                        if let Some(v) = wide.and_then(|(held, value)| memory::narrowed(func, inst, kind, held, value)) {
+                            if v != result {
+                                func.replace_uses(result, v);
+                                removed.push(inst);
+                            }
+                            changed = true;
+                            continue;
+                        }
                         if known.len() == KNOWN_CAP {
                             known.remove(0);
                         }
@@ -873,9 +1400,53 @@ fn redundant_mask(f: &Function, op: BinaryOp, value: Value, mask: Value) -> bool
     }
 }
 
+/// The number `data` gives the negation of.
+fn negated(func: &Function, data: &InstData) -> Option<Value> {
+    match *data {
+        InstData::Unary { op: UnaryOp::Fneg, arg } => Some(arg),
+        InstData::Binary { op: BinaryOp::Fsub, args: [zero, x] } => {
+            let minus = if func.value_type(x) == Type::F64 { (-0.0f64).to_bits() } else { u64::from((-0.0f32).to_bits()) };
+            (const_of(func, zero) == Some(minus)).then_some(x)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `v` is 0 or 1 by what makes it.
+pub(crate) fn is_truth(func: &Function, v: Value, depth: usize) -> bool {
+    let ValueDef::Result(i, n) = func.values[func.resolve(v).index()].def else { return false };
+    match *func.inst(i) {
+        InstData::IntCmp { .. } | InstData::FloatCmp { .. } => n == 0,
+        InstData::CheckedBinary { .. } => n == 1,
+        InstData::Iconst { imm, .. } => imm == 0 || imm == 1,
+        InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor, args: [a, b] } => {
+            depth > 0 && is_truth(func, a, depth - 1) && is_truth(func, b, depth - 1)
+        }
+        _ => false,
+    }
+}
+
+/// A test of a 0 or 1: the value tested, and whether the test says the same as it.
+fn tested_truth(func: &Function, data: &InstData) -> Option<(Value, bool)> {
+    let InstData::IntCmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } = *data else { return None };
+    let (x, c) = match (const_of(func, a), const_of(func, b)) {
+        (None, Some(c @ (0 | 1))) => (a, c),
+        (Some(c @ (0 | 1)), None) => (b, c),
+        _ => return None,
+    };
+    is_truth(func, x, 4).then_some((x, (cc == IntCC::Eq) == (c == 1)))
+}
+
 /// An identity that makes `inst` equal to one of its operands.
 fn identity(func: &Function, data: &InstData) -> Option<Value> {
     use BinaryOp::*;
+    if let Some(x) = negated(func, data) {
+        let ValueDef::Result(i, 0) = func.values[func.resolve(x).index()].def else { return None };
+        return negated(func, func.inst(i));
+    }
+    if let Some((x, true)) = tested_truth(func, data) {
+        return (func.value_type(x) == Type::I32).then_some(x);
+    }
     match data {
         InstData::Binary { op, args: [a, b] } => {
             let (ca, cb) = (const_of(func, *a), const_of(func, *b));
@@ -885,6 +1456,13 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
                 Iadd | Bor | Bxor if cb == Some(0) => Some(*a),
                 Iadd | Bor | Bxor if ca == Some(0) => Some(*b),
                 Isub | Ishl | Ushr | Sshr | Rotl | Rotr if cb == Some(0) => Some(*a),
+                Isub => match func.values[func.resolve(*b).index()].def {
+                    ValueDef::Result(i, 0) => match *func.inst(i) {
+                        InstData::Binary { op: Isub, args: [x, y] } if func.resolve(x) == func.resolve(*a) => Some(func.resolve(y)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
                 Imul | Band if cb == Some(0) => Some(*b),
                 Imul | Band if ca == Some(0) => Some(*a),
                 Bor if cb == Some(ones) => Some(*b),
@@ -908,6 +1486,14 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
                 return Some(*if_true);
             }
             const_of(func, *cond).map(|c| if c as u32 != 0 { *if_true } else { *if_false })
+        }
+        // The bits of a value, taken back.
+        InstData::Convert { op: ConvOp::Bitcast, to, arg } => {
+            let ValueDef::Result(i, 0) = func.values[func.resolve(*arg).index()].def else { return None };
+            match *func.inst(i) {
+                InstData::Convert { op: ConvOp::Bitcast, arg, .. } if func.value_type(arg) == *to => Some(arg),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -938,13 +1524,107 @@ impl Constants {
     }
 }
 
+/// An unsigned comparison of a constant with a value whose upper bound decides it.
+fn bounded_cmp(f: &Function, cc: IntCC, a: Value, b: Value) -> Option<u64> {
+    let (cc, x, c) = match (const_of(f, a), const_of(f, b)) {
+        (None, Some(c)) => (cc, a, c),
+        (Some(c), None) => (cc.swap(), b, c),
+        _ => return None,
+    };
+    let hi = float_field_bound(f, x)?;
+    match cc {
+        IntCC::Ule if hi <= c => Some(1),
+        IntCC::Ult if hi < c => Some(1),
+        IntCC::Ugt if hi <= c => Some(0),
+        IntCC::Uge if hi < c => Some(0),
+        _ => None,
+    }
+}
+
+/// The largest value of `(bits(n) >> k) & m` for a double `n` converted from an integer, when
+/// the mask leaves out the sign: the exponent of such a double is at most that of 2^64, so it is
+/// never an infinity or a NaN (a NaN-boxing check of its bits always finds a number).
+fn float_field_bound(f: &Function, v: Value) -> Option<u64> {
+    let field = |v: Value| match f.values[f.resolve(v).index()].def {
+        ValueDef::Result(inst, 0) => Some(f.inst(inst).clone()),
+        _ => None,
+    };
+    let InstData::Binary { op: BinaryOp::Band, args: [x, m] } = field(v)? else { return None };
+    let (x, m) = match (const_of(f, m), const_of(f, x)) {
+        (Some(m), _) => (x, m),
+        (None, Some(k)) => (m, k),
+        _ => return None,
+    };
+    let InstData::Binary { op: BinaryOp::Ushr, args: [y, k] } = field(x)? else { return None };
+    let k = const_of(f, k)?;
+    if !(1..64).contains(&k) || m >= 1u64 << (63 - k) {
+        return None;
+    }
+    let InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg: n } = field(y)? else { return None };
+    if f.value_type(n) != Type::F64 || !f.is_int_to_float(n) {
+        return None;
+    }
+    // Biased exponent of 2^64 (an unsigned conversion may round up to it).
+    const MAX_EXP: u64 = 1023 + 64;
+    Some(m.min((((MAX_EXP + 1) << 52) - 1) >> k))
+}
+
+/// A comparison of a constant with a choice between two: the condition of the choice, and the
+/// result when both compare alike, else how the condition compares with zero.
+fn chosen_compare(f: &Function, data: &InstData) -> Option<(Value, Result<u64, IntCC>)> {
+    let (InstData::IntCmp { args: [a, b], .. } | InstData::FloatCmp { args: [a, b], .. }) = *data else { return None };
+    let (pick, other) = match (const_of(f, a), const_of(f, b)) {
+        (None, Some(_)) => (a, b),
+        (Some(_), None) => (b, a),
+        _ => return None,
+    };
+    let ValueDef::Result(i, 0) = f.values[f.resolve(pick).index()].def else { return None };
+    let InstData::Select { cond, if_true, if_false } = *f.inst(i) else { return None };
+    let (x, y, c) = (const_of(f, if_true)?, const_of(f, if_false)?, const_of(f, other)?);
+    let with = |n: u64| eval::pure_inst(f, data, |v| if v == pick { n } else { c });
+    let (x, y) = (with(x)?, with(y)?);
+    if f.value_type(cond) != Type::I32 {
+        return None;
+    }
+    Some((cond, if x == y { Ok(x) } else { Err(if x != 0 { IntCC::Ne } else { IntCC::Eq }) }))
+}
+
 /// Exact integer strength reductions. Keep signed division/remainder for the
 /// target unless the sign is proved: rounding towards zero differs from shift.
 fn reduce(f: &mut Function, i: Inst, constants: &mut Constants) {
     use BinaryOp::*;
+    if let Some((cond, either)) = chosen_compare(f, f.inst(i)) {
+        f.insts[i.index()] = match either {
+            Ok(r) => const_data(Type::I32, r),
+            Err(cc) => InstData::IntCmp { cc, args: [cond, constants.get(f, Type::I32, 0)] },
+        };
+        return;
+    }
+    if let Some((x, false)) = tested_truth(f, f.inst(i)) {
+        if let ValueDef::Result(of, 0) = f.values[f.resolve(x).index()].def {
+            match *f.inst(of) {
+                InstData::IntCmp { cc, args } => {
+                    f.insts[i.index()] = InstData::IntCmp { cc: cc.inverse(), args };
+                    return;
+                }
+                InstData::FloatCmp { cc: cc @ (FloatCC::Eq | FloatCC::Ne), args } => {
+                    let cc = if cc == FloatCC::Eq { FloatCC::Ne } else { FloatCC::Eq };
+                    f.insts[i.index()] = InstData::FloatCmp { cc, args };
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
     let (op, x, k) = match *f.inst(i) {
         InstData::IntCmp { cc, args: [a, b] } if a == b => {
             f.insts[i.index()] = const_data(Type::I32, eval::icmp(cc, f.value_type(a), 0, 0));
+            return;
+        }
+        InstData::IntCmp { cc, args: [a, b] } => {
+            if let Some(r) = bounded_cmp(f, cc, a, b) {
+                f.insts[i.index()] = const_data(Type::I32, r);
+            }
             return;
         }
         InstData::Binary {
@@ -952,6 +1632,20 @@ fn reduce(f: &mut Function, i: Inst, constants: &mut Constants) {
             args: [a, b],
         } if a == b => {
             f.insts[i.index()] = const_data(f.value_type(a), 0);
+            return;
+        }
+        InstData::Binary { op: Fdiv, args: [a, b] } => {
+            // The reciprocal of a power of two is exact, and so is every product with it that the
+            // quotient is.
+            let ty = f.value_type(a);
+            let (low, bias) = if ty == Type::F64 { (52, 1023) } else { (23, 127) };
+            let Some(k) = const_of(f, b).filter(|k| k & ((1 << low) - 1) == 0) else { return };
+            let sign = 1u64 << (ty.bits() - 1);
+            let e = (k & !sign) >> low;
+            if (1..2 * bias).contains(&e) {
+                let rhs = constants.get(f, ty, k & sign | (2 * bias - e) << low);
+                f.insts[i.index()] = InstData::Binary { op: Fmul, args: [a, rhs] };
+            }
             return;
         }
         InstData::Binary {
@@ -1056,16 +1750,18 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
     // useful assumption, and roll it back with the expression table.
     let mut facts: Vec<Option<bool>> = Vec::new();
     let mut fact_log: Vec<Value> = Vec::new();
+    let mut sets = sets::Sets::default();
     let mut terminators_changed = false;
     enum Step {
         Enter(Block),
-        Leave(usize, usize),
+        Leave(usize, usize, usize),
     }
     let mut stack = vec![Step::Enter(func.entry())];
     let mut removed: Vec<Inst> = Vec::new();
     while let Some(step) = stack.pop() {
         let b = match step {
-            Step::Leave(mark, fact_mark) => {
+            Step::Leave(mark, fact_mark, set_mark) => {
+                sets.undo(set_mark);
                 for k in log.drain(mark..) {
                     table.remove(&k);
                 }
@@ -1078,8 +1774,9 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
         };
         let mark = log.len();
         let fact_mark = fact_log.len();
+        let set_mark = sets.mark();
         if let Some((cond, taken)) = incoming_condition(func, &cfg, b) {
-            assume(func, &mut facts, &mut fact_log, cond, taken);
+            assume(func, &mut facts, &mut fact_log, &mut sets, cond, taken);
         }
         removed.clear();
         let mut at = 0;
@@ -1099,15 +1796,21 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                     v
                 });
             }
-            // Every signed I32 is exactly representable as F64. Recover it without an FP
-            // conversion when JS bit operations or array indexing consume an unboxed local.
+            if let InstData::Brif { .. } | InstData::Jump { .. } = func.inst(inst) {
+                carry_facts(func, inst, &facts, &mut constants);
+            }
+            // Recover an exact integer without an FP conversion when bit
+            // operations or array indexing consume an unboxed local.
             if let InstData::Convert {
-                op: ConvOp::ToJsInt32 | ConvOp::ToSintSat | ConvOp::ToSint,
+                op: op @ (ConvOp::ToJsInt32 | ConvOp::ToSintSat | ConvOp::ToSintAny | ConvOp::ToSint),
                 to,
                 arg,
             } = func.inst(inst)
             {
-                if let Some(integer) = func.exact_i32_source(*arg) {
+                // One that does not fit gives any number.
+                if let (ConvOp::ToSintAny, Type::I32, Some(whole)) = (*op, *to, func.i64_source(*arg)) {
+                    func.insts[inst.index()] = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: whole };
+                } else if let Some(integer) = func.i32_roundtrip(*arg, *op) {
                     if *to == Type::I32 {
                         let result = func.results(inst)[0];
                         func.replace_uses(result, integer);
@@ -1173,7 +1876,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                     targets,
                     default,
                 } => {
-                    if let Some(c) = const_of(func, *index) {
+                    if let Some(c) = const_of(func, *index).or_else(|| sets.single(func, *index)) {
                         let dest = targets.get(c as u32 as usize).unwrap_or(default).clone();
                         func.insts[inst.index()] = InstData::Jump { dest };
                         terminators_changed = true;
@@ -1195,7 +1898,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                             break;
                         }
                         // Executing the next instruction proves the guard passed.
-                        None => assume(func, &mut facts, &mut fact_log, *cond, false),
+                        None => assume(func, &mut facts, &mut fact_log, &mut sets, *cond, false),
                     }
                     continue;
                 }
@@ -1214,6 +1917,17 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                 _ => {}
             }
 
+            if !fact_log.is_empty() {
+                match flag_of_known(func, &facts, func.inst(inst)) {
+                    Some(Ok(v)) => {
+                        func.replace_uses(func.results(inst)[0], v);
+                        removed.push(inst);
+                        continue;
+                    }
+                    Some(Err(bits)) => func.insts[inst.index()] = const_data(Type::I32, bits),
+                    None => {}
+                }
+            }
             if let Some(bits) = fold_int_float_compare(func, func.inst(inst)) {
                 func.insts[inst.index()] = const_data(Type::I32, bits);
             }
@@ -1231,6 +1945,11 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                 if let Some(truth) =
                     ranges::adjacent(func, cond, facts[cond.index()].unwrap(), *cc, *a, *b)
                 {
+                    func.insts[inst.index()] = const_data(Type::I32, truth as u64);
+                }
+            }
+            if let InstData::IntCmp { cc, args } = *func.inst(inst) {
+                if let Some(truth) = sets.decide(func, cc, args) {
                     func.insts[inst.index()] = const_data(Type::I32, truth as u64);
                 }
             }
@@ -1255,15 +1974,16 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
             let ty = func.value_type(result);
 
             // Constant folding (trapping ops fold only when defined).
+            let known = |a: Value| const_of(func, a).or_else(|| sets.single(func, a));
             let mut args_const = true;
-            data.for_each_arg(|a| args_const &= const_of(func, a).is_some());
+            data.for_each_arg(|a| args_const &= known(a).is_some());
             if args_const
                 && !matches!(
                     data,
                     InstData::Iconst { .. } | InstData::F32const { .. } | InstData::F64const { .. }
                 )
             {
-                if let Some(bits) = eval::pure_inst(func, data, |a| const_of(func, a).unwrap()) {
+                if let Some(bits) = eval::pure_inst(func, data, |a| known(a).unwrap()) {
                     func.insts[inst.index()] = const_data(ty, bits);
                 }
             } else if let Some(v) = identity(func, data) {
@@ -1286,7 +2006,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
         }
         remove_in_order(&mut func.blocks[b.index()].insts, &removed);
         if b != func.entry() && (mark != log.len() || fact_mark != fact_log.len()) {
-            stack.push(Step::Leave(mark, fact_mark));
+            stack.push(Step::Leave(mark, fact_mark, set_mark));
         }
         for &c in children[b.index()].iter().rev() {
             stack.push(Step::Enter(c));
@@ -1299,12 +2019,61 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
     }
 }
 
+/// Pass on what is known of a condition where the branch `inst` passes the condition: nothing then has
+/// to have it as a number.
+fn carry_facts(func: &mut Function, inst: Inst, facts: &[Option<bool>], constants: &mut Constants) {
+    let mut data = func.inst(inst).clone();
+    let mut changed = false;
+    let mut pass = |func: &mut Function, to: &mut BlockCall, cond: Option<(Value, bool)>| {
+        for a in &mut to.args {
+            let v = func.resolve(*a);
+            let known = match cond {
+                Some((c, truth)) if c == v => Some(truth),
+                _ => facts.get(v.index()).copied().flatten(),
+            };
+            let Some(truth) = known.filter(|&truth| func.value_type(v) == Type::I32 && (!truth || is_truth(func, v, 4))) else { continue };
+            if const_of(func, v).is_none() {
+                *a = constants.get(func, Type::I32, truth.into());
+                changed = true;
+            }
+        }
+    };
+    match &mut data {
+        InstData::Jump { dest } => pass(func, dest, None),
+        InstData::Brif { cond, then, else_ } => {
+            let cond = func.resolve(*cond);
+            pass(func, then, Some((cond, true)));
+            pass(func, else_, Some((cond, false)));
+        }
+        _ => {}
+    }
+    if changed {
+        func.insts[inst.index()] = data;
+    }
+}
+
 /// Record that `cond` is nonzero (`truth`) or zero for the current dominator scope, and what
 /// that implies for the operands of a defining Band (nonzero) or Bor (zero).
+/// Two conditions in one, when `facts` have how one of them came out: the other one, or a constant.
+fn flag_of_known(func: &Function, facts: &[Option<bool>], data: &InstData) -> Option<Result<Value, u64>> {
+    let &InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [a, b] } = data else { return None };
+    [(a, b), (b, a)].into_iter().find_map(|(x, y)| {
+        let holds = facts.get(func.resolve(x).index()).copied().flatten()?;
+        match (op, holds) {
+            (BinaryOp::Band, false) => Some(Err(0)),
+            (BinaryOp::Bor, false) => Some(Ok(y)),
+            _ if !is_truth(func, x, 4) || !is_truth(func, y, 4) => None,
+            (BinaryOp::Band, _) => Some(Ok(y)),
+            _ => Some(Err(1)),
+        }
+    })
+}
+
 fn assume(
     func: &Function,
     facts: &mut Vec<Option<bool>>,
     log: &mut Vec<Value>,
+    sets: &mut sets::Sets,
     cond: Value,
     truth: bool,
 ) {
@@ -1320,6 +2089,7 @@ fn assume(
         if fact.is_none() {
             *fact = Some(truth);
             log.push(v);
+            sets.assume(func, v, truth);
         }
     };
     record(cond);
@@ -1343,7 +2113,8 @@ fn is_foldable_trapping(data: &InstData) -> bool {
 pub fn dce(func: &mut Function) {
     let removable = |func: &Function, i: Inst| {
         func.inst(i).is_pure()
-            || matches!(func.inst(i), InstData::Load { .. }) && func.mem_flags(i).notrap
+            || matches!(func.inst(i), InstData::Load { .. })
+                && (func.mem_flags(i).notrap || func.mem_flags(i).stable)
     };
     let mut live = vec![false; func.values.len()];
     let mut work = Vec::new();
@@ -1486,8 +2257,105 @@ impl UseLists {
     }
 }
 
+/// Give the ways from other code into cold blocks that pass something only cold code needs a
+/// block of their own, for it to be made in.
+fn split_cold_ways(func: &mut Function, cfg: &Cfg) -> bool {
+    let cold = crate::cfg::slow_paths(func, cfg);
+    if !cold.iter().any(|&c| c) {
+        return false;
+    }
+    let free = in_addresses(func, cfg, &cold);
+    let mut wanted = vec![false; func.values.len()];
+    let mut passed = vec![false; func.values.len()];
+    for &b in cfg.rpo.iter().filter(|b| !cold[b.index()]) {
+        for &i in &func.blocks[b.index()].insts {
+            match func.inst(i) {
+                d @ (InstData::Jump { .. } | InstData::Brif { .. }) => {
+                    if let InstData::Brif { cond, .. } = d {
+                        wanted[cond.index()] = true;
+                    }
+                    for c in d.successors() {
+                        let to = if cold[c.block.index()] { &mut passed } else { &mut wanted };
+                        c.args.iter().for_each(|a| to[a.index()] = true);
+                    }
+                }
+                d => d.for_each_arg(|a| wanted[a.index()] = true),
+            }
+        }
+    }
+    let moves = |func: &Function, v: Value| {
+        passed[v.index()]
+            && (!wanted[v.index()] || free[v.index()])
+            && const_of(func, v).is_none()
+            && matches!(func.values[v.index()].def, ValueDef::Result(i, 0) if func.inst(i).is_pure() && func.results(i).len() == 1)
+    };
+    let mut changed = false;
+    for &b in cfg.rpo.iter().filter(|b| !cold[b.index()]) {
+        let Some(t) = func.terminator(b).filter(|&t| matches!(func.inst(t), InstData::Brif { .. })) else { continue };
+        for slot in 0..2 {
+            let to = func.inst(t).successors()[slot].clone();
+            if !cold[to.block.index()] || !to.args.iter().any(|&a| moves(func, a)) {
+                continue;
+            }
+            let way = func.create_block();
+            func.blocks[way.index()].cold = true;
+            let jump = func.make_inst(InstData::Jump { dest: to });
+            func.blocks[way.index()].insts.push(jump);
+            func.layout.push(way);
+            *func.insts[t.index()].successor_mut(slot) = BlockCall { block: way, args: ValueList::new() };
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The shifts and sums that all code but the cold computes as part of an address, if at all.
+fn in_addresses(func: &Function, cfg: &Cfg, cold: &[bool]) -> Vec<bool> {
+    let mut free = vec![false; func.values.len()];
+    for &b in cfg.rpo.iter().filter(|b| !cold[b.index()]) {
+        for &i in &func.blocks[b.index()].insts {
+            if let InstData::Binary { op, args: [_, y] } = *func.inst(i) {
+                let r = func.results(i)[0];
+                free[r.index()] = func.value_type(r) == Type::I64
+                    && match op {
+                        BinaryOp::Iadd => true,
+                        BinaryOp::Ishl => const_of(func, y).is_some_and(|n| (1..=3).contains(&n)),
+                        _ => false,
+                    };
+            }
+        }
+    }
+    for &b in cfg.rpo.iter().filter(|b| !cold[b.index()]) {
+        for &i in &func.blocks[b.index()].insts {
+            let sum = |v: Value| match func.values[v.index()].def {
+                ValueDef::Result(d, 0) => matches!(func.inst(d), InstData::Binary { op: BinaryOp::Iadd, .. }),
+                _ => false,
+            };
+            match func.inst(i) {
+                InstData::Load { addr, .. } | InstData::Prefetch { addr, .. } => free[addr.index()] &= sum(*addr),
+                InstData::Store { addr, value, .. } => {
+                    free[addr.index()] &= sum(*addr);
+                    free[value.index()] = false;
+                }
+                InstData::Binary { op: BinaryOp::Iadd, args } => args.iter().for_each(|&a| free[a.index()] &= !sum(a)),
+                d @ (InstData::Jump { .. } | InstData::Brif { .. }) => {
+                    for c in d.successors().iter().filter(|c| !cold[c.block.index()]) {
+                        c.args.iter().for_each(|a| free[a.index()] = false);
+                    }
+                }
+                d => d.for_each_arg(|a| free[a.index()] = false),
+            }
+        }
+    }
+    free
+}
+
 fn sink_into_exits(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
-    let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
+    func.resolve_aliases();
+    let mut cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
+    if split_cold_ways(func, &cfg) {
+        cfg = Cfg::new(func);
+    }
     sink_with(func, &cfg);
     *cfg_slot = Some(cfg);
 }
@@ -1520,6 +2388,7 @@ fn sink_with(func: &mut Function, cfg: &Cfg) {
             func.inst(i).for_each_arg(|a| uses.push(a, b));
         }
     }
+    let free = in_addresses(func, cfg, &cold);
     let mut gone = vec![false; func.insts.len()];
     let mut targets: Vec<Block> = Vec::new();
     for &b in cfg.rpo.iter().rev() {
@@ -1535,17 +2404,20 @@ fn sink_with(func: &mut Function, cfg: &Cfg) {
             }
             let r = func.results(i)[0];
             let at = uses.list(r);
-            if at.is_empty() || at.iter().any(|&u| u == b || !cold[u.index()]) {
+            let stays = at.iter().any(|&u| u == b || !cold[u.index()]);
+            if at.is_empty() || (stays && !free[r.index()]) {
                 continue;
             }
             targets.clear();
-            for &u in at {
+            for &u in at.iter().filter(|u| cold[u.index()]) {
                 if !targets.contains(&u) {
                     targets.push(u);
                 }
             }
             let data = data.clone();
-            data.for_each_arg(|a| uses.swap_remove_first(a, b));
+            if !stays {
+                data.for_each_arg(|a| uses.swap_remove_first(a, b));
+            }
             for &u in &targets {
                 let copy = func.make_inst(data.clone());
                 func.copy_inst_meta(i, copy);
@@ -1565,8 +2437,8 @@ fn sink_with(func: &mut Function, cfg: &Cfg) {
                 data.for_each_arg(|a| uses.push(a, u));
                 func.blocks[u.index()].insts.insert(0, copy);
             }
-            gone[i.index()] = true;
-            any_gone = true;
+            gone[i.index()] = !stays;
+            any_gone |= !stays;
         }
         if any_gone {
             func.blocks[b.index()].insts.retain(|i| !gone[i.index()]);

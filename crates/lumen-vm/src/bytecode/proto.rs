@@ -20,17 +20,16 @@ use std::fmt;
 use std::rc::Rc;
 
 use super::insn::{self, decode, Insn, Insns, D_MAX, D_MIN, E_MAX, E_MIN};
-use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
+use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::debug::{Code, DebugInfo, LocalVar, UpvalName};
 use super::Lang;
 #[cfg(feature = "jit")]
 use super::jit::ProtoJit;
 use crate::exec::tier::TierCounters;
-use crate::exec::IcPages;
+use crate::exec::IcSites;
 
-/// Cache ways per IC slot: slot `s` owns cells `s * IC_WAYS .. (s + 1) * IC_WAYS` of
-/// [`Proto::ics`].
-pub const IC_WAYS: usize = 4;
+/// The most states a cache site keeps (see [`IcSites`]).
+pub const IC_WAYS: usize = 8;
 
 /// The most registers a frame can have ([`Proto::max_stack`]).
 pub const MAX_REGS: usize = u16::MAX as usize;
@@ -68,25 +67,10 @@ impl<L: Lang> Proto<L> {
 /// A compiled function: immutable once built (the IC cells and tier counters are interior
 /// state). Built only by [`Builder::finish`], which verifies every operand the dispatch loop
 /// reads unchecked.
+#[repr(C)]
 pub struct Proto<L: Lang> {
-    /// The instruction words. A breakpoint patches an instruction to `debug::BREAK` (the
-    /// original stays in `debug`); [`Proto::insn`] and [`Proto::insns`] decode the originals.
-    pub code: Code,
-    pub consts: Box<[L::Value]>,
-    pub protos: Box<[Rc<Proto<L>>]>,
-    /// `(pc, line)` at each line change, by pc.
-    pub lines: Box<[(u32, u32)]>,
-    pub ics: IcPages<L::Ic, IC_WAYS>,
-    pub ic_count: u32,
+    // What a call by the interpreter reads comes first, in few cache lines.
     pub tier: TierCounters,
-    /// Optional interpreter specialization, independent of native code.
-    pub(super) numeric: std::cell::OnceCell<Option<Rc<super::numeric_leaf::Plan>>>,
-    /// Serialized with the bytecode even when the host only interprets it.
-    pub(super) native_hint: Cell<bool>,
-    guards: RefCell<Box<[u64]>>,
-    /// Native code and its tier bookkeeping (see [`jit`](super::jit)).
-    #[cfg(feature = "jit")]
-    pub jit: ProtoJit,
     pub nparams: u8,
     pub vararg: bool,
     /// Every call runs `Lang::bind_args` first (`Builder::bind`), not only one whose argument
@@ -94,9 +78,31 @@ pub struct Proto<L: Lang> {
     pub bind: bool,
     /// Registers the frame needs, including wide slots and call windows.
     pub max_stack: u16,
+    /// The instruction words. A breakpoint patches an instruction to `debug::BREAK` (the
+    /// original stays in `debug`); [`Proto::insn`] and [`Proto::insns`] decode the originals.
+    pub code: Code,
+    pub consts: Box<[L::Value]>,
+    pub ics: IcSites<L::Ic, IC_WAYS>,
+    pub data: L::ProtoData,
+    /// Native code and its tier bookkeeping (see [`jit`](super::jit)).
+    #[cfg(feature = "jit")]
+    pub jit: ProtoJit,
+    pub protos: Box<[Rc<Proto<L>>]>,
+    /// `(pc, line)` at each line change, by pc.
+    pub lines: Box<[(u32, u32)]>,
+    pub ic_count: u32,
+    /// Optional interpreter specialization, independent of native code.
+    pub(super) numeric: std::cell::OnceCell<Option<Rc<super::numeric_leaf::Plan>>>,
+    /// Serialized with the bytecode even when the host only interprets it.
+    pub(super) native_hint: Cell<bool>,
+    guards: RefCell<Box<[u64]>>,
+    /// How many closures were made of it.
+    pub(in crate::bytecode) closures: Cell<u32>,
+    /// It has no code yet, only what closures of it need. The language writes it before anything
+    /// runs it ([`Proto::fill`]).
+    pub shell: bool,
     pub nupvals: u8,
     pub name: Rc<str>,
-    pub data: L::ProtoData,
     /// Local variable and upvalue names, breakpoints and the debugging twin.
     pub debug: DebugInfo<L>,
     /// The context key this prototype was specialised for (0 for the base code); see
@@ -113,6 +119,18 @@ pub struct Proto<L: Lang> {
 }
 
 impl<L: Lang> Proto<L> {
+    /// Gives a [shell](Proto::shell) the code of `written`. The closures made of it run that.
+    ///
+    /// # Safety
+    /// Nothing holds a reference into `shell`: no frame runs it and nothing on the stack reads it.
+    pub unsafe fn fill(shell: &Rc<Self>, written: Self) {
+        debug_assert!(shell.shell && shell.nupvals == written.nupvals);
+        written.closures.set(shell.closures.get());
+        let at = Rc::as_ptr(shell).cast_mut();
+        // SAFETY: the pointer covers the value, which nothing else looks at (see above).
+        drop(unsafe { std::mem::replace(&mut *at, written) });
+    }
+
     /// The source line of the instruction at `pc` (0 when unknown).
     pub fn line_at(&self, pc: usize) -> u32 {
         let i = self.lines.partition_point(|&(p, _)| p as usize <= pc);
@@ -157,7 +175,13 @@ impl<L: Lang> Proto<L> {
     /// The first IC cell of `slot`.
     #[inline(always)]
     pub fn ic(&self, slot: usize) -> &Cell<L::Ic> {
-        self.ics.at(slot * IC_WAYS)
+        self.ics.at(slot)
+    }
+
+    /// [`Proto::ic`], none while nothing was put in one of the site's cells.
+    #[inline(always)]
+    pub(super) fn known_ic(&self, slot: usize) -> Option<&Cell<L::Ic>> {
+        self.ics.known(slot)
     }
 
     /// A disassembly listing.
@@ -176,7 +200,17 @@ impl<L: Lang> Proto<L> {
 /// prototype's `consts`.
 pub struct Closure<L: Lang> {
     pub proto: Rc<Proto<L>>,
+    /// Native code made for the only closure there is of a prototype takes these for constants.
     pub upvals: Box<[L::Value]>,
+    /// Made by [`Closure::new`], which counts it.
+    _counted: (),
+}
+
+impl<L: Lang> Closure<L> {
+    pub fn new(proto: Rc<Proto<L>>, upvals: Box<[L::Value]>) -> Closure<L> {
+        proto.closures.set(proto.closures.get().saturating_add(1));
+        Closure { proto, upvals, _counted: () }
+    }
 }
 
 /// Why [`Builder::finish`] rejected a prototype.
@@ -217,6 +251,7 @@ pub struct Builder<L: Lang> {
     locals: Vec<LocalVar>,
     upval_names: Vec<UpvalName>,
     fold: Option<(Fold, fold::Copies)>,
+    shell: bool,
 }
 
 impl<L: Lang> Builder<L> {
@@ -237,7 +272,14 @@ impl<L: Lang> Builder<L> {
             locals: Vec::new(),
             upval_names: Vec::new(),
             fold: None,
+            shell: false,
         }
+    }
+
+    /// The prototype is a [shell](Proto::shell).
+    pub fn shell(&mut self) -> &mut Self {
+        self.shell = true;
+        self
     }
 
     /// Run `Lang::bind_args` on every call of this prototype (see [`Proto::bind`]).
@@ -401,6 +443,15 @@ impl<L: Lang> Builder<L> {
         ic
     }
 
+    /// A `SetField` that defines the field (see [`insn::DEFINES`]).
+    pub fn define_field(&mut self, a: u8, b: u8, k: u32) {
+        let ic = self.ics;
+        self.ics += 1;
+        self.abc(Op::SetField, a, b, insn::DEFINES as u8);
+        self.aux(k);
+        self.aux(ic);
+    }
+
     /// `R(a) = closure(P(child))` capturing `caps` (`(CAPTURE_REG | CAPTURE_UPVAL, index)`).
     pub fn closure(&mut self, a: u8, child: u32, caps: &[(u8, u8)]) {
         self.ad(Op::NewClosure, a, child as i16);
@@ -509,10 +560,13 @@ impl<L: Lang> Builder<L> {
             name,
             locals,
             upval_names,
+            shell,
             ..
         } = self;
         let (max_stack, starts) = verify::<L>(&code, consts.len(), &protos, nupvals, ics, vararg, reserve, ext_regs)?;
         let proto = Proto {
+            closures: Cell::new(0),
+            shell,
             debug: DebugInfo::new(locals, upval_names),
             #[cfg(feature = "jit")]
             jit: ProtoJit::new(code.len()),
@@ -524,7 +578,7 @@ impl<L: Lang> Builder<L> {
             consts: consts.into(),
             protos: protos.into(),
             lines: lines.into(),
-            ics: IcPages::new(ics as usize * IC_WAYS),
+            ics: IcSites::new(ics as usize),
             ic_count: ics,
             nparams,
             vararg,
@@ -570,15 +624,22 @@ fn verify<L: Lang>(
     let mut starts = vec![0u64; code.len().div_ceil(64)];
     let mut max: usize = reserve as usize;
     let mut targets: Vec<(usize, usize)> = Vec::new();
+    // How far `Raise` moved register 0, by instruction: a branch stays at one height.
+    let mut raised = 0usize;
+    let mut heights: Vec<(usize, usize)> = Vec::new();
     let mut pc = 0;
     let mut last_term = false;
     while pc < code.len() {
         let err = |msg: String| VerifyError { pc, msg };
         let i = decode::<L>(code, pc).ok_or_else(|| err(format!("bad instruction {:#x}", code[pc])))?;
         starts[pc / 64] |= 1 << (pc % 64);
+        if raised != 0 {
+            heights.push((pc, raised));
+        }
         let next = pc + i.len as usize;
         last_term = false;
-        let mut reg = |r: usize| max = max.max(r + 1);
+        let shift = raised;
+        let mut reg = |r: usize| max = max.max(r + shift + 1);
         let k = |x: usize| {
             if x < nconsts {
                 Ok(())
@@ -595,7 +656,7 @@ fn verify<L: Lang>(
         };
         let Some(op) = i.op() else {
             if let Some(registers) = ext_regs {
-                max = max.max(registers(&i));
+                max = max.max(registers(&i) + shift);
             }
             pc = next;
             continue;
@@ -656,7 +717,7 @@ fn verify<L: Lang>(
                 if op == Op::Method {
                     reg(a + 1);
                 }
-                if c > 1 {
+                if c > 1 && !(op == Op::SetField && c == insn::DEFINES) {
                     return Err(err("bad keyed form".into()));
                 }
                 k(i.k())?;
@@ -725,10 +786,24 @@ fn verify<L: Lang>(
                 }
                 targets.push((pc, i.target(pc).ok_or_else(|| err("branch before 0".into()))?));
             }
+            Op::IterNext => {
+                reg(a);
+                reg(b + 1);
+                reg(c);
+            }
+            Op::JumpIfNil => {
+                reg(a);
+                if i.aux & !(NIL_NULL | CMP_NEGATE) != 0 {
+                    return Err(err("bad nil test aux".into()));
+                }
+                targets.push((pc, i.target(pc).ok_or_else(|| err("branch before 0".into()))?));
+            }
             Op::MoveFrom | Op::MoveTo => {
                 reg(a);
                 reg(i.aux as usize);
             }
+            Op::Raise => raised = raised.checked_add(i.aux as usize).filter(|&r| r < MAX_REGS).ok_or_else(|| err("raised too far".into()))?,
+            Op::Lower => raised = raised.checked_sub(i.aux as usize).ok_or_else(|| err("lowered below the frame".into()))?,
             Op::Call | Op::CallWide | Op::Yield => {
                 reg(a);
                 if op == Op::CallWide {
@@ -743,6 +818,7 @@ fn verify<L: Lang>(
                     reg(a + c - 2);
                 }
             }
+            Op::TailCall | Op::Return if shift != 0 => return Err(err("a frame that leaves while raised".into())),
             Op::TailCall => {
                 reg(a);
                 if c != 0 {
@@ -773,18 +849,25 @@ fn verify<L: Lang>(
         }
         pc = next;
     }
-    if !last_term {
+    if !last_term || raised != 0 {
         return Err(VerifyError {
             pc: code.len(),
-            msg: "code can run past its end".into(),
+            msg: if raised != 0 { "code ends raised".into() } else { "code can run past its end".into() },
         });
     }
     let is_start = |t: usize| starts.get(t / 64).is_some_and(|w| w >> (t % 64) & 1 != 0);
+    let height = |at: usize| heights.binary_search_by_key(&at, |&(pc, _)| pc).map_or(0, |k| heights[k].1);
     for (from, t) in targets {
         if !is_start(t) {
             return Err(VerifyError {
                 pc: from,
                 msg: format!("branch to {t}, not an instruction"),
+            });
+        }
+        if height(from) != height(t) {
+            return Err(VerifyError {
+                pc: from,
+                msg: format!("branch to {t} at another height of the frame"),
             });
         }
     }
@@ -834,6 +917,7 @@ impl<L: Lang> Proto<L> {
             locals: p.locals,
             upval_names: p.upval_names,
             fold: None,
+            shell: false,
         };
         b.finish(p.data)
     }
@@ -859,6 +943,8 @@ impl<L: Lang> Proto<L> {
             None,
         )?;
         Ok(Proto {
+            closures: Cell::new(0),
+            shell: false,
             debug: DebugInfo::default(),
             #[cfg(feature = "jit")]
             jit: ProtoJit::new(code.len()),
@@ -866,7 +952,7 @@ impl<L: Lang> Proto<L> {
             consts: self.consts.clone(),
             protos: self.protos.clone(),
             lines: lines.into(),
-            ics: IcPages::new(self.ic_count as usize * IC_WAYS),
+            ics: IcSites::new(self.ic_count as usize),
             ic_count: self.ic_count,
             native_hint: Cell::new(false),
             guards: RefCell::default(),

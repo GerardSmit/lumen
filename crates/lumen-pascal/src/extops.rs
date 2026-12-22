@@ -85,8 +85,6 @@ pub const TORECORD: u8 = EXT_BASE + 34;
 pub const NEWEXC: u8 = EXT_BASE + 35;
 /// `R(A) = R(B)` and `R(C)` are the same: equal scalars of one kind, or one object.
 pub const SAME: u8 = EXT_BASE + 36;
-/// Continue at `aux` when R(A) is nil (or Null when B is 2) as B bit 0 says. Two words.
-pub const BRNIL: u8 = EXT_BASE + 37;
 /// Continue at `aux` when R(A) and R(B) are the same as C says. Two words.
 pub const BRSAME: u8 = EXT_BASE + 38;
 /// `R(A) = R(B)[R(C) : R(C+1)]` of a string or an array: counted from 0, clamped, nil is the end.
@@ -118,7 +116,7 @@ pub const ISOF: u8 = EXT_BASE + 50;
 pub const fn has_aux(op: u8) -> bool {
     matches!(
         op,
-        LDGLOB | STGLOB | BITS | FIELD | SETFIELD | REFFLD | REFGLOB | ISCLS | ASCLS | SETBIT | BOOLBITS | SETOP | LIBCALL | BRNIL | BRSAME | BITSK
+        LDGLOB | STGLOB | BITS | FIELD | SETFIELD | REFFLD | REFGLOB | ISCLS | ASCLS | SETBIT | BOOLBITS | SETOP | LIBCALL | BRSAME | BITSK
     )
 }
 

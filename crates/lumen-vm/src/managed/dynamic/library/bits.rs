@@ -60,13 +60,20 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::BitByteSwap => Ok(int_out(ctx, i64::from((word(ctx, args, 0)? as u32).swap_bytes()))),
         I::MultiplyInt32 => {
             let r = ecma_math::imul(num_arg(ctx, args, 0)?, num_arg(ctx, args, 1)?);
-            Ok(Value::plain(Word::int32(r as i32)))
+            Ok(if ctx.rules().has(Rules::DOUBLE_NUMBERS) { Value::num(f64::from(r as i32)) }
+                else { Value::plain(Word::int32(r as i32)) })
         }
-        I::ToFloat32 => Ok(Value::plain(Word::float32(num_arg(ctx, args, 0)? as f32))),
+        I::ToFloat32 => {
+            let r = num_arg(ctx, args, 0)? as f32;
+            Ok(if ctx.rules().has(Rules::DOUBLE_NUMBERS) { Value::num(f64::from(r)) }
+                else { Value::plain(Word::float32(r)) })
+        }
         I::BitCountLeadingZeros32 => Ok(int_out(ctx, ecma_math::clz32(num_arg(ctx, args, 0)?) as i64)),
         I::TagOf => {
             let v = arg(args, 0);
-            let tag = if abi::compound(v.tag()) {
+            let tag = if super::super::text::is_symbol(&v) {
+                i64::from(abi::REF) + 1 + i64::from(abi::ON_SYMBOL)
+            } else if abi::compound(v.tag()) {
                 i64::from(abi::REF) + 1 + i64::from(receiver_kind(&v).unwrap_or(abi::ON_OBJECT))
             } else {
                 i64::from(v.tag())

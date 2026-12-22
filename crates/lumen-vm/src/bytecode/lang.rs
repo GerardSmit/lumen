@@ -14,11 +14,11 @@
 use std::cell::Cell;
 
 #[cfg(feature = "jit")]
-use super::jit::{ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
+use super::jit::{ElemClass, ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp};
 #[cfg(feature = "jit")]
 use super::op::Op;
-use super::{Closure, FoldUses, Insn, MathCall, Moved, Operand, Proto, Storage, Thread};
+use super::{Closure, EachOp, FoldUses, Insn, MathCall, Moved, Operand, Proto, Storage, Thread};
 use crate::exec::{IcSlot, Suspend};
 use crate::value::VmValue;
 
@@ -76,6 +76,9 @@ pub enum Callee<'a, L: Lang> {
     Closure(&'a Closure<L>),
     /// A native: [`Lang::call_native`].
     Native,
+    /// A bytecode function whose prototype is a [shell](Proto::shell): after [`Lang::write_callee`]
+    /// it is a [`Callee::Closure`] or a [`Callee::Other`].
+    Shell,
     /// Anything else: [`Lang::call_other`].
     Other,
 }
@@ -155,6 +158,12 @@ impl<L: Lang> Site<'_, L> {
     }
 }
 
+/// `a` to the power `b`. A square is a product, as compiled code computes it.
+#[inline]
+pub fn power(a: f64, b: f64) -> f64 {
+    if b == 2.0 { a * a } else { a.powf(b) }
+}
+
 /// A language running on the shared loop. See the module docs for fast and slow hooks.
 pub trait Lang: Sized + 'static {
     /// The value type. `Default` is the empty value (nil / None / undefined) the loop fills
@@ -162,6 +171,11 @@ pub trait Lang: Sized + 'static {
     type Value: VmValue + Clone + Default;
     /// Per-site inline-cache state.
     type Ic: IcSlot;
+    /// What the emitters of native code read of the language's state, as it was when a compile was
+    /// asked for ([`Lang::jit_view`]): they run on another thread. `()` when they read none. All
+    /// its counted references are its own: what it shares with the language it holds behind them.
+    #[cfg(feature = "jit")]
+    type JitView: Default + 'static;
     /// Language data on each prototype.
     type ProtoData;
 
@@ -217,8 +231,31 @@ pub trait Lang: Sized + 'static {
         let _ = v;
         false
     }
+    /// Whether overwriting `v` takes no more than [`Lang::give_back`].
+    #[inline(always)]
+    fn loose(v: &Self::Value) -> bool {
+        Self::trivial(v)
+    }
+    /// Give back the count of `v`, if it holds one: it is [loose](Lang::loose), and forgotten after.
+    #[inline(always)]
+    fn give_back(v: &Self::Value) {
+        let _ = v;
+    }
+    /// Count `v` once more, for a copy of its bits. False, with nothing changed, for a value that is
+    /// not copied that way.
+    #[inline(always)]
+    fn share(v: &Self::Value) -> bool {
+        Self::trivial(v)
+    }
     /// The value that ends a generic `for`.
     fn is_nil(v: &Self::Value) -> bool;
+    /// A second "no value" that a nil test may include ([`NIL_NULL`](super::NIL_NULL)): the
+    /// language's null where it tells null apart from nil.
+    #[inline(always)]
+    fn is_null(v: &Self::Value) -> bool {
+        let _ = v;
+        false
+    }
 
     /// Float arithmetic; `None` defers to [`Lang::arith_slow`]. The default is Lua's (floor
     /// division and floored modulo).
@@ -238,7 +275,7 @@ pub trait Lang: Sized + 'static {
                     a - (a / b).floor() * b
                 }
             }
-            ArithOp::Pow => a.powf(b),
+            ArithOp::Pow => power(a, b),
         })
     }
     /// Integer arithmetic (only with [`Lang::HAS_INT`]); `None` defers to the slow path.
@@ -273,6 +310,13 @@ pub trait Lang: Sized + 'static {
     /// Unary minus on a non-number.
     fn neg_slow(&mut self, th: &mut Thread<Self>, a: Self::Value) -> Result<Self::Value, Self::Value>;
 
+    /// Whether two values that are not both numbers are equal, where that takes no look at what they
+    /// refer to.
+    #[inline(always)]
+    fn same_quick(a: &Self::Value, b: &Self::Value) -> Option<bool> {
+        let _ = (a, b);
+        None
+    }
     /// A comparison of two non-numbers without calling back (e.g. identity, nil == nil);
     /// `None` defers to the slow path.
     #[inline]
@@ -335,6 +379,20 @@ pub trait Lang: Sized + 'static {
 
     // ---- tables -------------------------------------------------------------------------
 
+    /// The commonest way of [`Lang::get_index_fast`], of a container that is no view, compiled into the
+    /// op of the loop: it calls nothing.
+    #[inline(always)]
+    fn index_quick(&self, obj: &Self::Value, key: &Self::Value) -> Option<Self::Value> {
+        let _ = (obj, key);
+        None
+    }
+    /// The same for a container that is a view, with the kind of its elements (as in
+    /// [`ElemClass::View`](super::jit::ElemClass::View)).
+    #[inline(always)]
+    fn view_quick(&self, obj: &Self::Value, key: &Self::Value) -> Option<(Self::Value, u8)> {
+        let _ = (obj, key);
+        None
+    }
     #[inline]
     fn get_index_fast(&mut self, obj: &Self::Value, key: &Self::Value) -> Option<Self::Value> {
         let _ = (obj, key);
@@ -360,7 +418,14 @@ pub trait Lang: Sized + 'static {
         val: Self::Value,
     ) -> Result<(), Self::Value>;
 
-    /// `obj.name` with the site's IC (its first way; see [`IcPages::way`](crate::exec::IcPages::way)).
+    /// The commonest way of [`Lang::get_field_fast`], of a container that is no view, compiled into the
+    /// op of the loop: it calls nothing.
+    #[inline(always)]
+    fn field_quick(obj: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
+        let _ = (obj, ic);
+        None
+    }
+    /// `obj.name` with the site's IC (its first way; see [`IcSites::ways`](crate::exec::IcSites::ways)).
     #[inline]
     fn get_field_fast(&mut self, obj: &Self::Value, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
         let _ = (obj, name, ic);
@@ -386,6 +451,18 @@ pub trait Lang: Sized + 'static {
         val: Self::Value,
         ic: &Cell<Self::Ic>,
     ) -> Result<(), Self::Value>;
+    /// [`Lang::set_field_slow`] of a store that defines the field (see `insn::DEFINES`), for a
+    /// language in which that differs.
+    fn define_field_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        obj: Self::Value,
+        name: &Self::Value,
+        val: Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<(), Self::Value> {
+        self.set_field_slow(th, obj, name, val, ic)
+    }
     /// The method of an `obj:name(...)` call (Luau `NAMECALL`, Python `LOAD_METHOD`).
     #[inline]
     fn get_method_fast(&mut self, obj: &Self::Value, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
@@ -488,6 +565,12 @@ pub trait Lang: Sized + 'static {
 
     fn new_cell(&mut self, v: Self::Value) -> Self::Value;
     fn cell_get(cell: &Self::Value) -> Self::Value;
+    /// The common way of [`Lang::cell_get`], compiled into the op of the loop: it calls nothing.
+    #[inline(always)]
+    fn cell_quick(cell: &Self::Value) -> Option<Self::Value> {
+        let _ = cell;
+        None
+    }
     fn cell_set(cell: &Self::Value, v: Self::Value);
     fn new_closure(&mut self, c: Closure<Self>) -> Self::Value;
     /// `NewClosure` run by closure `parent` (a language whose functions inherit state from their
@@ -535,6 +618,12 @@ pub trait Lang: Sized + 'static {
         Err(self.vm_error(VmError::NotCallable(&f)))
     }
 
+    /// Write the code of `f`, a [`Callee::Shell`], which something calls. An error is thrown at the call.
+    fn write_callee(&mut self, f: &Self::Value) -> Result<(), Self::Value> {
+        let _ = f;
+        Ok(())
+    }
+
     /// The language keeps state per frame ([`Lang::frame_enter`] / [`Lang::frame_leave`]: a
     /// receiver, an activation environment, the engine's own call bookkeeping).
     const FRAME_HOOKS: bool = false;
@@ -559,6 +648,36 @@ pub trait Lang: Sized + 'static {
     /// in place. On an error the replaced frame comes back and its state must still be there.
     fn frame_tail(&mut self, th: &mut Thread<Self>, at: FrameEntry) -> Result<(), Self::Value> {
         self.frame_enter(th, at)
+    }
+    /// All of [`Lang::frame_enter`] for a frame that is about to be pushed for a call of `c`, held by
+    /// `callee`: its register 0 is at `regs`, with `nargs` arguments from there on. `caller` is the
+    /// function whose instruction makes the call and where that ends; none when native code does. False, with nothing changed, where the call is not of the common
+    /// kind. It runs no code of the language and moves no registers.
+    ///
+    /// # Safety
+    /// The registers of the frame are in the stack.
+    #[inline(always)]
+    unsafe fn frame_enter_quick(
+        &mut self,
+        c: &Closure<Self>,
+        callee: &Self::Value,
+        regs: *mut Self::Value,
+        nargs: usize,
+        caller: Option<(&Proto<Self>, usize)>,
+    ) -> bool {
+        let _ = (c, callee, regs, nargs, caller);
+        false
+    }
+    /// All of [`Lang::frame_leave`] for the innermost frame, whose register 0 is at `regs`, returning the
+    /// value at `ret` (null: none). False, with nothing changed, where the return is not of the common
+    /// kind.
+    ///
+    /// # Safety
+    /// As for [`Lang::frame_enter_quick`].
+    #[inline(always)]
+    unsafe fn frame_leave_quick(&mut self, regs: *mut Self::Value, ret: *mut Self::Value) -> bool {
+        let _ = (regs, ret);
+        false
     }
     /// The innermost frame is about to be popped (only with [`Lang::FRAME_HOOKS`]): it
     /// returns the `n` values at slot `src` (`ret`, which the hook may rewrite in place), or it
@@ -617,6 +736,21 @@ pub trait Lang: Sized + 'static {
     fn iter_next(&mut self, th: &mut Thread<Self>, a: usize, nvars: usize) -> Result<IterStep, Self::Value> {
         let _ = (th, a, nvars);
         Ok(IterStep::Call)
+    }
+
+    /// [`Op::IterNext`] without guest code: the next value of `iterator` (`Some(None)` once it is
+    /// done), or `None` for [`Lang::next_value`]. `position` is the index of the next element when
+    /// `iterator` is a sequence stepped by index.
+    #[inline(always)]
+    fn next_value_fast(&mut self, iterator: &Self::Value, position: &mut Self::Value) -> Option<Option<Self::Value>> {
+        let _ = (iterator, position);
+        None
+    }
+    /// [`Op::IterNext`]: the next value of the iterator that the language put in slots `at` and
+    /// `at + 1` for a loop over values, `None` once it is done.
+    fn next_value(&mut self, th: &mut Thread<Self>, at: usize) -> Result<Option<Self::Value>, Self::Value> {
+        let _ = (th, at);
+        Err(self.vm_error(VmError::BadOp(super::op::Op::IterNext as u8)))
     }
 
     // ---- extension ops ------------------------------------------------------------------
@@ -960,6 +1094,9 @@ pub trait Lang: Sized + 'static {
     /// to `JIT_TABLE` or their helpers.
     #[cfg(feature = "jit")]
     const JIT_ELEM: Option<ElemSpec> = None;
+    /// Loops `IterNext` steps inline with [`Lang::JIT_ELEM`].
+    #[cfg(feature = "jit")]
+    const JIT_SEQUENCE: Option<super::jit::SequenceSpec<Self>> = None;
     /// Code a call or helper runs may read the calling frame's registers (Python's `locals()`,
     /// `sys._getframe().f_locals`): native code writes the unboxed registers such code can see
     /// ([`Lang::jit_visible`]) back before it, not only the operands.
@@ -1010,6 +1147,61 @@ pub trait Lang: Sized + 'static {
     /// must agree with [`Lang::callee`]. `None` uses `CallSpec::closure`.
     #[cfg(feature = "jit")]
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = None;
+    /// The value the `GetGlobal` at `pc` of prototype `p` reads, for a callee native code runs
+    /// in place (see `FrameLeaves::inline`) whose bound words ([`Lang::jit_bind`]) are at
+    /// `words`: its word in the packed layout of [`Lang::JIT_FIELD`], borrowed, or the layout's
+    /// hole when the read needs code. Arguments: the `*mut L`, `words`, `p`, `pc`.
+    #[cfg(feature = "jit")]
+    const JIT_LEAF_GLOBAL: Option<unsafe extern "C" fn(*mut u8, *const u64, *const u8, u32) -> u64> = None;
+    /// Native code for the `GetGlobal` at `pc` of prototype `p`, specialized on what its cache
+    /// holds now: what it reads, borrowed, a word in the packed layout of [`Lang::JIT_FIELD`],
+    /// behind guards that branch to `miss`. Arguments: the builder, `p`, `pc`, the `*mut L`, and
+    /// the bound words of a callee native code runs in place (as for [`Lang::JIT_LEAF_GLOBAL`]),
+    /// `None` in a function's own body. `None`, emitting nothing, when the cache proves nothing.
+    /// It may take the value the language held, with what keeps it added to the pins.
+    #[cfg(feature = "jit")]
+    const JIT_GLOBAL_GET: Option<super::jit::GlobalGetFn<Self>> = None;
+    /// Where the `SetGlobal` at `pc` of prototype `p` stores, by what its cache holds now, behind
+    /// guards that branch to `miss`. `None`, the rest of the block unused, when a store there
+    /// takes more than replacing the value.
+    #[cfg(feature = "jit")]
+    const JIT_GLOBAL_SET: Option<super::jit::GlobalSetFn<Self>> = None;
+    /// The state [`Lang::JitView`] is of, without what single instructions need.
+    #[cfg(feature = "jit")]
+    fn jit_view(&mut self) -> Self::JitView {
+        Self::JitView::default()
+    }
+    /// Add to `view` what the emitters need to know for the instruction `insn` at `pc` of `p`: a
+    /// read or write of a global or of a field, that is read from `object` if that is known. The word
+    /// it reads, if native code will be compiled to know it.
+    #[cfg(feature = "jit")]
+    fn jit_look(&mut self, view: &mut Self::JitView, p: &Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
+        let _ = (view, p, pc, insn, object);
+        None
+    }
+    /// What a `GetField` of constant `k` of a prototype reads from an object known while
+    /// compiling, where the language expects that to stay.
+    #[cfg(feature = "jit")]
+    const JIT_STEADY_FIELD: Option<super::jit::SteadyFieldFn<Self>> = None;
+    /// What the `GetField` at a pc of a prototype reads from every value of the one kind its site
+    /// saw, where one object holds the fields of all of them (as the methods of texts) and the
+    /// language expects that to stay.
+    #[cfg(feature = "jit")]
+    const JIT_KIND_FIELD: Option<super::jit::KindFieldFn<Self>> = None;
+    /// The value the `GetField` at `pc` of prototype `p` reads from the value at `obj` when its
+    /// cache misses, in a callee native code runs in place (see `FrameLeaves::inline`): its word
+    /// in the packed layout of [`Lang::JIT_FIELD`], borrowed, or the layout's hole when the read
+    /// needs code. Arguments: the `*mut L`, `obj`, `p`, `pc` and the cells of the site's cache,
+    /// which it may fill.
+    #[cfg(feature = "jit")]
+    const JIT_LEAF_FIELD: Option<unsafe extern "C" fn(*mut u8, *const u8, *const u8, u32, *const u8) -> u64> = None;
+    /// What native code calls for an element where the emitters of [`Lang::JIT_ELEM`] miss (an
+    /// index past the end, a hole).
+    #[cfg(feature = "jit")]
+    const JIT_LEAF_ELEM: Option<super::jit::ElemLeaf> = None;
+    /// The number the nil value counts as where arithmetic and `<` get it in place of a number,
+    /// if they take it.
+    const NIL_NUM: Option<f64> = None;
     /// The interpreter records, per `GetIndex` / `GetField`, whether the values read were
     /// numbers; native code then keeps the result of a read that only produced numbers
     /// unboxed, behind a guard that exits to the interpreter (needs [`Lang::JIT`]).
@@ -1067,6 +1259,54 @@ pub trait Lang: Sized + 'static {
         None
     }
 
+    /// The language names element walks ([`Lang::each_call`]).
+    const EACH: bool = false;
+    /// The element walk a call of `f` runs, if `f` is one: called with one argument, it calls that
+    /// argument as [`EachOp`] says. The answer depends only on `f`. Called for every call of a
+    /// value that is no closure and no math function, so it must be quick to decline.
+    fn each_call(&self, f: &Self::Value) -> Option<EachOp> {
+        let _ = f;
+        None
+    }
+    /// The words function a call of `f` with a fixed number of arguments runs, if `f` has one. The
+    /// answer depends only on `f`; asked where [`Lang::each_call`] is.
+    #[cfg(feature = "jit")]
+    fn word_call(&self, f: &Self::Value) -> Option<super::jit::WordFn> {
+        let _ = f;
+        None
+    }
+    /// The number of elements an element walk visits ([`Lang::each_call`]): `len(fb, obj, miss)`,
+    /// `obj` the address of the receiver, returns an `F64` below which [`ElemSpec::get`] reads
+    /// every index; misses when the receiver is not such a list.
+    #[cfg(feature = "jit")]
+    const JIT_EACH: Option<for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value> = None;
+
+    /// How native code makes the list of a walk that returns one ([`EachOp::lists`]).
+    #[cfg(feature = "jit")]
+    const JIT_EACH_LIST: Option<super::jit::EachList> = None;
+
+    /// Whether extension `insn` always raises: nothing runs behind it.
+    fn ext_raises(insn: &Insn) -> bool {
+        let _ = insn;
+        false
+    }
+
+    /// Whether `v` is a view onto raw memory ([`ElemClass::View`]) or something else that is no
+    /// ordinary list or object.
+    #[cfg(feature = "jit")]
+    fn jit_is_view(&self, v: &Self::Value) -> bool {
+        let _ = v;
+        false
+    }
+
+    /// Whether a store at `key` of the list `v` adds an element right behind its last one
+    /// ([`ElemSpec::append`]).
+    #[cfg(feature = "jit")]
+    fn jit_elem_grows(&self, v: &Self::Value, key: &Self::Value) -> bool {
+        let _ = (v, key);
+        false
+    }
+
     /// The language names pure math functions ([`Lang::math_call`]).
     const MATH: bool = false;
     /// The pure math function a call of `f` with `args` runs. The answer depends only on `f`, and
@@ -1081,6 +1321,13 @@ pub trait Lang: Sized + 'static {
     /// `FrameLeaves::inline` and [`Lang::jit_entry_reg`]).
     #[cfg(feature = "jit")]
     const CALL_FEEDBACK: bool = false;
+    /// The container an element access (`GetIndex` / `SetIndex`) found in `v`, sampled while
+    /// interpreting so native code emits only the [`ElemSpec`] paths a site needs.
+    #[cfg(feature = "jit")]
+    fn jit_elem_class(&self, v: &Self::Value) -> ElemClass {
+        let _ = v;
+        ElemClass::Ordinary
+    }
     /// What register `r` of `p` holds when a call with `nargs` arguments enters it (for a
     /// callee run in place of its call).
     #[cfg(feature = "jit")]
@@ -1094,12 +1341,27 @@ pub trait Lang: Sized + 'static {
     fn jit_mode(&self) -> JitMode {
         JitMode::from_env()
     }
+    /// The registers `(first, count)` extension instruction `insn` gives new values, all of them
+    /// whenever the next instruction runs; `None` (the default): it can leave one as it was.
+    #[cfg(feature = "jit")]
+    fn jit_ext_sets(insn: &Insn) -> Option<(u8, u8)> {
+        let _ = insn;
+        None
+    }
     /// The registers extension instruction `insn` of `p` reads, as up to two `(first, count)`
     /// ranges; `None` (the default): every register. Native code takes registers outside them
     /// as dead at the instruction.
     #[cfg(feature = "jit")]
     fn jit_ext_reads(p: &Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
         let _ = (p, insn);
+        None
+    }
+    /// The memory of the language's own (the alias classes of its `JitSpec` accesses) that the
+    /// leaf of extension instruction `insn` ([`super::jit::ExtLeaf`]) may write besides the op's
+    /// registers; `None` (the default): any memory.
+    #[cfg(feature = "jit")]
+    fn jit_leaf_writes(insn: &Insn) -> Option<&'static [lumen_codegen::ir::AliasClass]> {
+        let _ = insn;
         None
     }
     /// A call also reads the register below its function (a receiver the language passes there).
@@ -1153,6 +1415,13 @@ pub trait Lang: Sized + 'static {
     fn jit_ext(insn: &Insn) -> ExtJit {
         let _ = insn;
         ExtJit::Deopt
+    }
+    /// The object extension instruction `insn` of `p` makes, when all it does is make a plain
+    /// object of its operands (see [`super::jit::RecordMake`]).
+    #[cfg(feature = "jit")]
+    fn jit_record(p: &Proto<Self>, insn: &Insn) -> Option<super::jit::RecordMake> {
+        let _ = (p, insn);
+        None
     }
     /// Allow a run of non-branching `Call` or `Leaf` extensions to share a
     /// native helper. [`Lang::ext_fast_for`] followed on decline by [`Lang::ext`]

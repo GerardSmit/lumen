@@ -23,6 +23,15 @@ pub(in crate::bytecode::jit) fn math_inline<A, B>(fb: &mut FunctionBuilder<'_>, 
         MathOp::Floor => fb.unary(UnaryOp::Floor, x),
         MathOp::Ceil => fb.unary(UnaryOp::Ceil, x),
         MathOp::Trunc => fb.unary(UnaryOp::Trunc, x),
+        MathOp::Whole => {
+            // Infinities and NaN leave NaN, which equals nothing.
+            let t = fb.unary(UnaryOp::Trunc, x);
+            let d = fb.binary(BinaryOp::Fsub, x, t);
+            let f32 = fb.func.value_type(x) == Type::F32;
+            let (zero, one) = if f32 { (fb.f32const(0.0), fb.f32const(1.0)) } else { (fb.f64const(0.0), fb.f64const(1.0)) };
+            let whole = fb.fcmp(FloatCC::Eq, d, zero);
+            fb.select(whole, one, zero)
+        }
         MathOp::Min => fb.binary(BinaryOp::Fmin, x, y),
         MathOp::Max => fb.binary(BinaryOp::Fmax, x, y),
         MathOp::Select { op, swap } => {
@@ -30,7 +39,11 @@ pub(in crate::bytecode::jit) fn math_inline<A, B>(fb: &mut FunctionBuilder<'_>, 
             let first = fb.fcmp(fcc(op), x, y);
             fb.select(first, x, y)
         }
-        MathOp::Call(_) | MathOp::Call2(_) => return None,
+        MathOp::WrapMul if fb.func.value_type(x) == Type::F64 => {
+            let (x, y) = (emit::to_int32(fb, x), emit::to_int32(fb, y));
+            emit::wrapping_mul(fb, x, y)
+        }
+        MathOp::WrapMul | MathOp::Call(_) | MathOp::Call2(_) => return None,
     })
 }
 
@@ -52,6 +65,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             let arg = match (self.var(r), self.kind(r)) {
                 (None, _) => Arg::Boxed(r),
                 (Some(v), Kind::Num) => Arg::Num(self.fb.use_var(v)),
+                (Some(v), Kind::Bool) if f.bools => {
+                    let b = self.fb.use_var(v);
+                    Arg::Num(self.fb.convert(ConvOp::FromUint, Type::F64, b))
+                }
                 (Some(v), Kind::Int) => {
                     let i = self.int_val(r, v);
                     if self.spec.num_ints || f.ints == IntArgs::Float {
@@ -90,7 +107,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if floats {
             let miss = if own.is_some() { self.fb.create_block() } else { slow };
             let num = self.spec.num_tag;
-            let (x, y) = self.math_args(&args, num, MemKind::F64, miss);
+            let (x, y) = if f.bools { self.math_args_bools(&args, num, miss) } else { self.math_args(&args, num, MemKind::F64, miss) };
             self.math_floats(&f, x, y, a, first, n, slow);
             self.fb.jump(join, &[]);
             if own.is_some() {
@@ -107,10 +124,12 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        self.sync_set(used);
-        let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
-        self.status(st, pc);
-        self.fb.jump(join, &[]);
+        if !self.skip(pc) {
+            self.sync_set(used);
+            let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
+            self.status(st, pc);
+            self.fb.jump(join, &[]);
+        }
         self.fb.switch_to_block(join);
         true
     }
@@ -128,6 +147,35 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.guard_or(ok, miss);
                     let s = self.slots();
                     self.fb.load(kind, s, Self::roff(r) + PAYLOAD)
+                }
+            });
+        }
+        (out[0], out[out.len() - 1])
+    }
+
+    /// [`Self::math_args`] of numbers where a boxed boolean counts as 0 or 1.
+    fn math_args_bools(&mut self, args: &[Arg], num: u8, miss: Block) -> (V, V) {
+        let mut out = Vec::with_capacity(2);
+        for &arg in args {
+            out.push(match arg {
+                Arg::Num(v) | Arg::Int(v) => v,
+                Arg::Boxed(r) => {
+                    let done = self.fb.create_block();
+                    let x = self.fb.append_block_param(done, Type::F64);
+                    let other = self.fb.create_block();
+                    let t = self.tag(r);
+                    let is_num = self.is_tag(t, num);
+                    let s = self.slots();
+                    let n = self.fb.load(MemKind::F64, s, Self::roff(r) + PAYLOAD);
+                    self.fb.brif(is_num, done, &[n], other, &[]);
+                    self.fb.switch_to_block(other);
+                    let is_bool = self.is_tag(t, <L::Value as VmValue>::BOOL_TAG);
+                    self.guard_or(is_bool, miss);
+                    let b = self.fb.load(MemKind::I32U8, s, Self::roff(r) + Self::BOOL);
+                    let f = self.fb.convert(ConvOp::FromUint, Type::F64, b);
+                    self.fb.jump(done, &[f]);
+                    self.fb.switch_to_block(done);
+                    x
                 }
             });
         }
@@ -153,6 +201,13 @@ impl<L: Lang> Tr<'_, '_, L> {
             let d = self.fb.binary(BinaryOp::Fsub, z, z);
             let ok = self.fb.fcmp(FloatCC::Eq, d, d);
             self.guard_or(ok, slow);
+        }
+        if f.boolean {
+            let zero = self.fb.f64const(0.0);
+            let b = self.fb.fcmp(FloatCC::Ne, z, zero);
+            self.math_window(a, first, n);
+            self.raw_bool(a, b);
+            return;
         }
         if f.to_int {
             let (lo, hi) = (self.fb.f64const(INT_MIN), self.fb.f64const(-INT_MIN));

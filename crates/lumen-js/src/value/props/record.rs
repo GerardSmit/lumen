@@ -99,6 +99,17 @@ impl Props {
         self.entries = self.expanded_record().unwrap();
     }
 
+    /// Slot `slot` of [`Props::record_slots`].
+    #[inline(always)]
+    pub(super) fn record_at(&self, slot: usize) -> Option<&PackedValue> {
+        if !cfg!(feature = "embed") {
+            return None;
+        }
+        let word = self.entries.record_words()?.get(slot)?;
+        // SAFETY: as in `record_slots`.
+        (slot < self.named_len()).then(|| unsafe { &*std::ptr::from_ref(word).cast() })
+    }
+
     #[inline]
     pub(super) fn record_slots(&self) -> &[PackedValue] {
         if !cfg!(feature = "embed") {

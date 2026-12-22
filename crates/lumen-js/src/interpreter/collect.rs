@@ -9,7 +9,7 @@
 //! ephemerons, and garbage objects are evicted from every table before they are cleared.
 use super::{Callable, Env, Exotic, Interp, RealmState, Scope};
 use crate::fasthash::{FastMap, FastSet};
-use crate::value::{self, Gc, ObjCell, Object, Value};
+use crate::value::{self, Gc, JsPacked, ObjCell, Object, Value};
 use lumen_vm::collect::{CollectHost, Counter, Marker, Stats};
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
@@ -136,6 +136,9 @@ struct JsCollect<'a> {
     retain_min: Option<usize>,
     /// `LUMEN_GC_RETAIN_REALMS`: report the retainers of collectable realms that stay alive.
     retain_realms: bool,
+    /// The callees compiled call sites remember: bookkeeping, like a pin.
+    #[cfg(feature = "jit")]
+    callees: lumen_vm::bytecode::jit::CallCaches<crate::bytecode::shared::JsLang>,
     // Held until the garbage is released: a garbage object must not be freed before its
     // side-table entries are evicted.
     removed: Vec<(Value, Value)>,
@@ -243,6 +246,12 @@ impl CollectHost<Object> for JsCollect<'_> {
         for o in interp.gc_pins.values() {
             c.edge(o);
         }
+        #[cfg(feature = "jit")]
+        self.callees.each(|f| {
+            if let Value::Obj(o) = f {
+                c.edge(o);
+            }
+        });
         // These are physical handles in settings-owned maps, not external VM
         // roots. A reached global traces its own map; a reached namespace traces
         // its bindings through visit_object_scopes / trace_node.
@@ -462,7 +471,7 @@ impl CollectHost<Object> for JsCollect<'_> {
         }
         for (view, buffer) in interp.ta_buffer.iter() {
             if let Value::Obj(b) = buffer {
-                // SAFETY: a view with a side-table entry is pinned, so it is alive.
+                // SAFETY: the entries of dead objects were taken out before the collection.
                 let view = ManuallyDrop::new(unsafe { Gc::from_raw(*view as *const ObjCell) });
                 if view.gc_marked() {
                     let queued = m.queued();
@@ -525,6 +534,12 @@ impl CollectHost<Object> for JsCollect<'_> {
             }
         }
 
+        #[cfg(feature = "jit")]
+        {
+            let gone = self.callees.unbind(|f| matches!(f, Value::Obj(o) if !o.gc_marked()));
+            self.removed.extend(gone.into_iter().map(|f| (f, Value::Undefined)));
+        }
+
         // Garbage scopes are held like the garbage objects; every scope's scratch is reset for
         // the next collection.
         let dead_scopes = &mut self.dead_scopes;
@@ -552,35 +567,7 @@ impl CollectHost<Object> for JsCollect<'_> {
         let ptr = Gc::as_ptr(o) as usize;
         #[cfg(feature = "embed")]
         crate::embed_convert::sweep_host_identity_owner_pin(interp, ptr);
-        // Most tables are empty in most programs: skip them without hashing.
-        macro_rules! evict {
-            ($($t:ident),*) => {$(
-                if !interp.$t.is_empty() {
-                    interp.$t.remove(&ptr);
-                }
-            )*};
-        }
-        evict!(
-            class_info,
-            map_data,
-            typed_arrays,
-            data_views,
-            regexps,
-            proxies,
-            temporal,
-            array_buffers,
-            ta_buffer,
-            shared_buffers,
-            generators,
-            async_gens,
-            async_gen_busy,
-            async_gen_queue,
-            mapped_arguments,
-            mapped_cells,
-            deferred_ns,
-            module_ns,
-            gc_pins
-        );
+        interp.forget_object(ptr);
         #[cfg(feature = "embed")]
         if let Some(registry) = interp
             .host_state
@@ -648,6 +635,50 @@ impl CollectHost<Object> for JsCollect<'_> {
 }
 
 impl Interp {
+    /// Take out the side-table entries of the object at address `ptr`, which is dead or garbage.
+    pub(crate) fn forget_object(&mut self, ptr: usize) {
+        use crate::builtins::collection_data::CollectionKind as K;
+        // A Map or Set is in no other table.
+        if let Some(data) = self.map_data.remove(&ptr) {
+            if matches!(data.kind(), K::WeakMap | K::WeakSet) {
+                self.weak_collections.remove(&ptr);
+            }
+            self.gc_tracked.remove(&ptr);
+            self.gc_pins.remove(&ptr);
+            return;
+        }
+        // Most tables are empty in most programs: skip them without hashing.
+        macro_rules! evict {
+            ($($t:ident),*) => {$(
+                if !self.$t.is_empty() {
+                    self.$t.remove(&ptr);
+                }
+            )*};
+        }
+        // (The last two keep the address from being reused.)
+        evict!(
+            class_info,
+            typed_arrays,
+            data_views,
+            regexps,
+            proxies,
+            temporal,
+            array_buffers,
+            ta_buffer,
+            shared_buffers,
+            generators,
+            async_gens,
+            async_gen_busy,
+            async_gen_queue,
+            mapped_arguments,
+            mapped_cells,
+            deferred_ns,
+            module_ns,
+            gc_tracked,
+            gc_pins
+        );
+    }
+
     /// The scopes `o` refers to: a user function's closure environment, a mapped `arguments`
     /// object's aliased parameter scope, and a class constructor's field-initializer environment.
     fn visit_object_scopes(&self, o: &Gc, f: &mut impl FnMut(&Env)) {
@@ -770,6 +801,16 @@ impl Interp {
         #[cfg(feature = "embed")]
         crate::embed_convert::retain_host_identities(self);
         self.str_units.clear();
+        // The tables tell what is reachable: they hold nothing of dead objects from here on. (Another
+        // interpreter of the thread may have taken note of the death.)
+        loop {
+            self.release_dead();
+            let dead: Vec<usize> = self.gc_tracked.iter().filter(|(_, w)| w.strong_count() == 0).map(|(&p, _)| p).collect();
+            if dead.is_empty() {
+                break;
+            }
+            dead.into_iter().for_each(|p| self.forget_object(p));
+        }
         #[cfg(feature = "embed")]
         let host_owners = {
             let mut owners = Vec::new();
@@ -790,12 +831,67 @@ impl Interp {
             vm_realms: false,
             retain_min: std::env::var("LUMEN_GC_RETAIN").ok().and_then(|v| v.parse::<usize>().ok()),
             retain_realms: std::env::var_os("LUMEN_GC_RETAIN_REALMS").is_some(),
+            #[cfg(feature = "jit")]
+            callees: lumen_vm::bytecode::jit::CallCaches::idle(),
             removed: Vec::new(),
             dead_scopes: Vec::new(),
             dead_realms: Vec::new(),
             dead_maps: Vec::new(),
         };
         value::with_gc_heap(|heap| lumen_vm::collect::collect(heap, &mut host));
+    }
+
+    /// Let go of the objects that only the call sites of code that is not running and the keys of weak
+    /// collections hold: what they alone keep alive dies by its count, which would otherwise wait for
+    /// a collection. Returns how many such references there are.
+    pub(super) fn release_loose(&mut self) -> usize {
+        let mut looked_at = 0;
+        loop {
+            #[cfg(feature = "jit")]
+            let callees = lumen_vm::bytecode::jit::CallCaches::<crate::bytecode::shared::JsLang>::idle();
+            let mut held: FastMap<*const ObjCell, usize> = FastMap::default();
+            let mut count = 0;
+            let mut hold = |o: *const ObjCell| {
+                *held.entry(o).or_default() += 1;
+                count += 1;
+            };
+            #[cfg(feature = "jit")]
+            callees.each(|f| {
+                if let Value::Obj(o) = f {
+                    hold(Gc::as_ptr(o));
+                }
+            });
+            for data in self.weak_collections.iter().filter_map(|p| self.map_data.get(p)) {
+                data.iter().filter_map(|(k, _)| k.obj_ptr()).for_each(&mut hold);
+            }
+            looked_at = looked_at.max(count);
+            // SAFETY: the references counted keep the objects alive.
+            held.retain(|&o, n| unsafe { (*o).strong() } as usize == *n);
+            if held.is_empty() {
+                return looked_at;
+            }
+            let mut gone: Vec<(Value, Value)> = Vec::new();
+            #[cfg(feature = "jit")]
+            {
+                let dead = callees.unbind(|f| matches!(f, Value::Obj(o) if held.contains_key(&Gc::as_ptr(o))));
+                gone.extend(dead.into_iter().map(|f| (f, Value::Undefined)));
+            }
+            for p in &self.weak_collections {
+                let Some(data) = self.map_data.get_mut(p) else { continue };
+                let first = gone.len();
+                gone.extend(
+                    data.iter()
+                        .filter(|(k, _)| k.obj_ptr().is_some_and(|o| held.contains_key(&o)))
+                        .map(|(k, v)| (k.unpack(), v.unpack())),
+                );
+                for (k, _) in &gone[first..] {
+                    data.remove(k);
+                }
+            }
+            drop(gone);
+            self.release_dead();
+            self.weak_note_collection();
+        }
     }
 
     /// Pointer-keyed side tables keep their peak capacity after a burst of short-lived buffers
@@ -807,6 +903,7 @@ impl Interp {
         shrink(&mut self.ta_buffer);
         shrink(&mut self.data_views);
         shrink(&mut self.gc_pins);
+        shrink(&mut self.gc_tracked);
         shrink(&mut self.class_info);
         shrink(&mut self.map_data);
         shrink(&mut self.proxies);
@@ -853,7 +950,7 @@ impl Interp {
             let keys: Vec<Rc<str>> = b.props.iter().take(5).map(|(k, _)| k).collect();
             let name = b.props.get("name").map(|pr| pr.value());
             let kind = match &b.call {
-                Callable::None => "object",
+                Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) => "object",
                 Callable::User(_) => "function",
                 _ => "native",
             };

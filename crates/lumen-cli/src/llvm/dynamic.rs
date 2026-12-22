@@ -31,9 +31,9 @@ pub(super) fn compile(
             let spec = lumen_aot::build::Spec { entry: Some(entry.to_owned()), no_bytecode: true, ..spec };
             let bundle = lumen_aot::build::bundle_visiting(
                 ".".as_ref(), &spec, false,
-                |path, src, kind, opts, jsx, _| {
+                |path, src, kind, opts, jsx, typed| {
                     modules |= kind == lumen_js::precompiled::SourceKind::Module;
-                    sources.push((path.to_string_lossy().into_owned(), src.to_owned()));
+                    sources.push((path.to_string_lossy().into_owned(), typed.unwrap_or(src).to_owned()));
                     lumen_js::precompiled::CompiledUnit::compile_with_jsx_options(src, kind, opts, jsx)
                 },
                 |_, _, _| {},

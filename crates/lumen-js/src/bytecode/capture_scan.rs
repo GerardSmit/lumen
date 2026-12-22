@@ -802,6 +802,7 @@ impl CaptureScan {
             | Expr::Bool(_)
             | Expr::Null
             | Expr::Undefined
+            | Expr::Data(_)
             | Expr::Regex { .. }
             | Expr::ImportMeta => Some(()),
             // Read from an inner arrow chain, `new.target` is the outer function's even after

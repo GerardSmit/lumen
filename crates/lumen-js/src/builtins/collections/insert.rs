@@ -5,7 +5,6 @@ use crate::builtins::{
     collection_data::{CollectionData, CollectionKind},
 };
 use crate::interpreter::Interp;
-use crate::value::Gc;
 use crate::value::Value;
 
 fn data<'a>(
@@ -14,9 +13,7 @@ fn data<'a>(
     kind: CollectionKind,
 ) -> Option<&'a mut CollectionData> {
     let object = this.as_obj()?;
-    i.map_data
-        .get_mut(&(Gc::as_ptr(object) as usize))
-        .filter(|data| data.kind() == kind)
+    i.entries_of_mut(object).filter(|data| data.kind() == kind)
 }
 
 pub(crate) fn map_set_owned(

@@ -15,7 +15,11 @@ mod strong;
 mod weak;
 pub(crate) use iteration::map_set_iter_next;
 pub(crate) use iteration::map_set_iter_preview;
-pub(crate) use iteration::{map_set_iter_drain, map_set_iter_step, map_set_iter_try_step};
+pub(crate) use iteration::{loop_step, map_set_iter_drain, map_set_iter_step, map_set_iter_try_step, Cursor, LoopAt};
+#[cfg(feature = "jit")]
+pub(crate) use iteration::{cursor_of, loop_over, word_entry};
+#[cfg(feature = "jit")]
+pub(crate) use strong::{map_entries, map_keys, map_values, set_entries, set_values};
 use set_methods::install_set_methods;
 use strong::{install_map_like, install_map_methods};
 use weak::install_weak;
@@ -30,22 +34,219 @@ fn incompatible(i: &Interp) -> Value {
 #[inline]
 pub(crate) fn try_call(i: &mut Interp, f: NativeFn, this: &Value, args: &[Value]) -> Option<Value> {
     let addr = f as usize;
-    let id = if addr == lookup::map_get as NativeFn as usize {
-        lookup::MAP_GET
-    } else if addr == insert::map_set as NativeFn as usize {
+    if let Some(id) = lookup::number(f) {
+        return lookup::read(i, this, args.first().unwrap_or(&Value::Undefined), id);
+    }
+    if addr == insert::map_set as NativeFn as usize {
         insert::map_set_owned(i, this, super::arg(args, 0), super::arg(args, 1))?;
-        return Some(this.clone());
-    } else if addr == lookup::map_has as NativeFn as usize {
-        lookup::MAP_HAS
-    } else if addr == lookup::set_has as NativeFn as usize {
-        lookup::SET_HAS
+        Some(this.clone())
     } else if addr == insert::set_add as NativeFn as usize {
         insert::set_add_owned(i, this, super::arg(args, 0))?;
-        return Some(this.clone());
+        Some(this.clone())
+    } else if addr == super::nf_array_push as NativeFn as usize && args.len() == 1 {
+        super::push_dense(i, this, &args[0])
     } else {
-        return None;
+        #[cfg(feature = "jit")]
+        return super::quick::try_call(i, f, this, args);
+        #[cfg(not(feature = "jit"))]
+        None
+    }
+}
+
+/// The natives of [`try_call`] whose result something else keeps and that release nothing, for
+/// native code: they take and give words.
+#[cfg(feature = "jit")]
+pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
+    use crate::bytecode::shared::emit::layout::{push_word, ELEMENT_WRITES, ENTRY_WRITES};
+    use lumen_vm::bytecode::jit::{WordFn, WordGives::Kept};
+    if f as usize == super::nf_array_push as NativeFn as usize {
+        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept });
+    }
+    if f as usize == insert::map_set as NativeFn as usize {
+        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept });
+    }
+    if f as usize == insert::set_add as NativeFn as usize {
+        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept });
+    }
+    for (getter, call) in [(strong::map_size as NativeFn, word_size::<true> as unsafe extern "C" fn(_, _, _, _) -> _), (strong::set_size, word_size::<false>)] {
+        if f as usize == getter as usize {
+            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number });
+        }
+    }
+    let call = match lookup::number(f)? {
+        lookup::MAP_GET => word_read::<{ lookup::MAP_GET }>,
+        lookup::MAP_HAS => word_read::<{ lookup::MAP_HAS }>,
+        lookup::SET_HAS => word_read::<{ lookup::SET_HAS }>,
+        lookup::WEAK_MAP_GET => word_read::<{ lookup::WEAK_MAP_GET }>,
+        lookup::WEAK_MAP_HAS => word_read::<{ lookup::WEAK_MAP_HAS }>,
+        _ => word_read::<{ lookup::WEAK_SET_HAS }>,
     };
-    lookup::read(i, this, args.first().unwrap_or(&Value::Undefined), id)
+    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept })
+}
+
+/// `ElemSpec::append` of arrays.
+#[cfg(feature = "jit")]
+pub(crate) const APPEND: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit::WordFn {
+    call: word_append,
+    inline: Some(crate::bytecode::shared::emit::layout::append_word),
+    args: 2,
+    least: 2,
+    gives: lumen_vm::bytecode::jit::WordGives::Kept,
+    writes: crate::bytecode::shared::emit::layout::ELEMENT_WRITES,
+    caches: &[],
+};
+
+/// `ElemSpec::get_key` of objects.
+#[cfg(feature = "jit")]
+pub(crate) const GET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit::WordFn {
+    call: word_get_key,
+    inline: Some(crate::bytecode::shared::emit::layout::get_key_word),
+    args: 1,
+    least: 1,
+    gives: lumen_vm::bytecode::jit::WordGives::Kept,
+    writes: &[],
+    caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
+};
+
+/// `ElemSpec::set_key` of objects.
+#[cfg(feature = "jit")]
+pub(crate) const SET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit::WordFn {
+    call: word_set_key,
+    inline: Some(crate::bytecode::shared::emit::layout::set_key_word),
+    args: 2,
+    least: 2,
+    gives: lumen_vm::bytecode::jit::WordGives::Kept,
+    writes: crate::bytecode::shared::emit::layout::PROPERTY_WRITES,
+    caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
+};
+
+/// The value the word `bits` names, whose count stays with the word's owner.
+///
+/// # Safety
+/// `bits` is the word of a live value.
+#[cfg(feature = "jit")]
+pub(super) unsafe fn borrowed(bits: u64) -> std::mem::ManuallyDrop<Value> {
+    std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(bits).into_value())
+}
+
+/// The word of `v`, which something else keeps, or the hole.
+#[cfg(feature = "jit")]
+pub(super) fn kept_word(v: Option<Value>) -> u64 {
+    use lumen_vm::value::PackSpec;
+    v.map_or(<crate::value::JsPack as PackSpec>::HOLE, |v| crate::value::PackedValue::pack(v).bits())
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_push(lang: *mut u8, this: u64, v: u64, _: u64) -> u64 {
+    let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
+    kept_word(super::push_dense(i, &borrowed(this), &borrowed(v)))
+}
+
+/// [`word_push`] of `v` where the index `at` is that of the new element.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_append(lang: *mut u8, this: u64, v: u64, at: u64) -> u64 {
+    let next = match (&*borrowed(this), &*borrowed(at)) {
+        (Value::Obj(o), Value::Num(n)) => o.try_borrow().is_ok_and(|b| matches!(b.props.length_property().map(|p| p.value()), Some(Value::Num(len)) if len == *n)),
+        _ => false,
+    };
+    if next { word_push(lang, this, v, 0) } else { kept_word(None) }
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_get_key(lang: *mut u8, this: u64, key: u64, _: u64) -> u64 {
+    use crate::value::PackedValue;
+    let (this, key) = (borrowed(this), borrowed(key));
+    match (&*this, &*key) {
+        (Value::Obj(o), Value::Str(k)) => {
+            let i = &(*(lang as *mut crate::bytecode::shared::JsLang)).0;
+            match i.find_str(o, k, |p| PackedValue::pack(p.value()).bits()) {
+                Some(found) => found.unwrap_or_else(|| PackedValue::pack(Value::Undefined).bits()),
+                None => kept_word(None),
+            }
+        }
+        (Value::Obj(_), Value::Num(n)) => crate::bytecode::shared::lang::leaf_elem(
+            lang,
+            std::ptr::from_ref(&*this).cast(),
+            *n,
+            lumen_vm::bytecode::jit::ElemLeaf::ANY,
+        ),
+        _ => kept_word(None),
+    }
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_set_key(lang: *mut u8, this: u64, v: u64, key: u64) -> u64 {
+    let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
+    let (this, v, key) = (borrowed(this), borrowed(v), borrowed(key));
+    let handle = |v: &Value| !matches!(v, Value::Undefined | Value::Null | Value::Bool(_) | Value::Num(_));
+    let Value::Obj(o) = &*this else { return kept_word(None) };
+    let held = match &*key {
+        Value::Str(k) => i.find_str(o, k, |p| handle(&p.value())),
+        Value::Num(n) if o.try_borrow().is_ok_and(|b| b.ic_plain.get()) => i.fast_get_elem(o, *n).map(|v| Some(handle(&v))),
+        _ => None,
+    };
+    if held.is_none_or(|held| held == Some(true)) {
+        return kept_word(None);
+    }
+    let stored = match &*key {
+        Value::Str(k) => i.fast_set_str(o, k, (*v).clone()).is_ok(),
+        Value::Num(n) => i.fast_set_elem(o, *n, (*v).clone()).is_ok(),
+        _ => false,
+    };
+    kept_word(stored.then_some(Value::Undefined))
+}
+
+/// The object in the word `this`.
+#[cfg(feature = "jit")]
+#[inline(always)]
+unsafe fn object_in<'a>(this: u64) -> Option<&'a crate::value::Object> {
+    use crate::value::{ObjCell, PACK_OBJ};
+    const TAG: u64 = 0xffff << 48;
+    if this & TAG != PACK_OBJ {
+        return None;
+    }
+    (*((this & !TAG) as usize as *const ObjCell)).try_borrow_unguarded().ok()
+}
+
+/// The entries of the collection of kind `kind` in the word `this`.
+#[cfg(feature = "jit")]
+#[inline(always)]
+unsafe fn entries_in(this: u64, kind: CollectionKind) -> Option<std::ptr::NonNull<CollectionData>> {
+    match &object_in(this)?.call {
+        Callable::Entries(at) if at.as_ref().kind() == kind => Some(*at),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_read<const ID: u8>(_: *mut u8, this: u64, key: u64, _: u64) -> u64 {
+    let (kind, value) = lookup::reads(ID);
+    let Some(entries) = entries_in(this, kind) else { return kept_word(None) };
+    let key = std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(key));
+    let found = entries.as_ref().word_at(&key);
+    match (value, found) {
+        (true, Some(word)) => word,
+        (true, None) => crate::value::PACK_UNDEFINED,
+        (false, found) => kept_word(Some(Value::Bool(found.is_some()))),
+    }
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_size<const MAP: bool>(_: *mut u8, this: u64, _: u64, _: u64) -> u64 {
+    let kind = if MAP { CollectionKind::Map } else { CollectionKind::Set };
+    kept_word(entries_in(this, kind).map(|entries| Value::Num(entries.as_ref().len() as f64)))
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_map_set(_: *mut u8, this: u64, key: u64, value: u64) -> u64 {
+    let done = entries_in(this, CollectionKind::Map).is_some_and(|mut data| data.as_mut().put(&borrowed(key), &borrowed(value)));
+    if done { this } else { kept_word(None) }
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_set_add(_: *mut u8, this: u64, key: u64, _: u64) -> u64 {
+    let done = entries_in(this, CollectionKind::Set).is_some_and(|mut data| data.as_mut().put(&borrowed(key), &Value::Undefined));
+    if done { this } else { kept_word(None) }
 }
 
 pub(super) fn install_collections(it: &mut Interp) {
@@ -87,6 +288,26 @@ fn weakset_ctor(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> 
     collection_ctor(i, a, CollectionKind::WeakSet)
 }
 
+/// What `new f()` makes for the Map or Set constructor `f`, when no code runs for it.
+#[cfg(feature = "jit")]
+pub(crate) fn construct_empty(i: &mut Interp, f: &Gc) -> Option<Value> {
+    let (kind, proto) = {
+        let b = f.try_borrow().ok()?;
+        let Callable::Native(call) = b.call else { return None };
+        let kind = match call as usize {
+            at if at == map_ctor as NativeFn as usize => CollectionKind::Map,
+            at if at == set_ctor as NativeFn as usize => CollectionKind::Set,
+            _ => return None,
+        };
+        let p = b.props.get("prototype").filter(|p| !p.accessor())?;
+        let Value::Obj(proto) = p.value() else { return None };
+        (kind, proto)
+    };
+    let o = crate::value::Object::new(Some(proto));
+    i.give_entries(&o, CollectionData::new(kind).into());
+    Some(Value::Obj(o))
+}
+
 fn collection_ctor(i: &mut Interp, args: &[Value], kind: CollectionKind) -> Result<Value, Value> {
     if !i.constructing {
         return Err(i.make_error("TypeError", "Constructor requires 'new'"));
@@ -94,9 +315,7 @@ fn collection_ctor(i: &mut Interp, args: &[Value], kind: CollectionKind) -> Resu
     let name = kind.name();
     let is_set = matches!(kind, CollectionKind::Set | CollectionKind::WeakSet);
     let obj = new_from_ctor(i, name)?;
-    let ptr = Gc::as_ptr(&obj) as usize;
-    i.gc_pin(&obj);
-    i.map_data.insert(ptr, CollectionData::new(kind));
+    i.give_entries(&obj, CollectionData::new(kind).into());
     let mv = Value::Obj(obj);
     if let Some(src) = args.first() {
         if !matches!(src, Value::Undefined | Value::Null) {
@@ -177,7 +396,7 @@ fn collection_ctor(i: &mut Interp, args: &[Value], kind: CollectionKind) -> Resu
 
 /// Count the live (non-tombstone) entries of a collection.
 fn coll_live_len(i: &Interp, ptr: usize) -> usize {
-    i.map_data.get(&ptr).map(CollectionData::len).unwrap_or(0)
+    i.map_data.get(&ptr).map_or(0, |data| data.len())
 }
 
 /// CoerceKey for Map/Set: `-0` is canonicalized to `+0` so a stored key (and any key handed to a

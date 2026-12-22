@@ -7,18 +7,20 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     match id {
         I::BufferNew => {
             let size = count(ctx, &arg(args, 0))?;
-            if size > ctx.text_budget() { return ctx.exhausted(); }
-            let mut bytes = Vec::new();
-            reserve(ctx, &mut bytes, size)?;
-            bytes.resize(size, 0);
-            ctx.object(Object::Bytes(bytes))
+            let limit = if ctx.rules().has(Rules::RESIZABLE_BUFFERS) {
+                opt(args, 1).map(|v| count(ctx, v)).transpose()?
+            } else { None };
+            if limit.is_some_and(|n| n < size || n > isize::MAX as usize || n as u64 > 9_007_199_254_740_991) {
+                return ctx.raise(abi::BOUNDS);
+            }
+            typed_ops::new_buffer(ctx, size, limit)
         }
         I::BufferFromText => {
             let Some(t) = ctx.text_of(&arg(args, 0)) else { return ctx.raise(TYPE) };
             let mut bytes = Vec::new();
             reserve(ctx, &mut bytes, t.bytes().len())?;
             bytes.extend_from_slice(t.bytes());
-            ctx.object(Object::Bytes(bytes))
+            ctx.object(Object::Bytes(bytes.into()))
         }
         I::BufferLength => with(ctx, &arg(args, 0), |b| b.len()).map(|n| int_out(ctx, n as i64)),
         I::BufferToText => {
@@ -190,7 +192,8 @@ fn span_args(ctx: &Context, args: &[Value], first: usize, last: usize, buffer: &
 
 fn with<T>(ctx: &Context, v: &Value, f: impl FnOnce(&[u8]) -> T) -> Res<T> {
     let found = v.payload().and_then(|p| match &p.try_borrow().ok()?.kind {
-        Kind::Dynamic(Object::Bytes(b) | Object::Frozen(b)) => Some(f(b)),
+        Kind::Dynamic(Object::Bytes(b)) => Some(f(b)),
+        Kind::Dynamic(Object::Frozen(b)) => Some(f(b)),
         _ => None,
     });
     match found {

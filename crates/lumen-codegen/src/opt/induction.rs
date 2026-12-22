@@ -5,6 +5,10 @@ use crate::cfg::{Cfg, Loop};
 use crate::eval;
 use crate::ir::*;
 
+mod counter;
+pub(crate) use counter::follow_whole_counters;
+pub use counter::narrow_float_counters;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Edges {
     pub enter: (Block, usize),

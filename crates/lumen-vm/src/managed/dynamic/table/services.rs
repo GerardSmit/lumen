@@ -13,15 +13,69 @@ fn slice_args(ctx: &Context, r: &Regs, first: u32) -> Res<(Option<i64>, Option<i
     Ok((operand(0)?, operand(1)?, step))
 }
 
-/// The values of the open result window, which a consumer takes.
-/// Tell compiled code in scratch register `site`, unless that is 0, which shape and slot it may
-/// find the field of its site in next time.
-fn fill_site(r: &Regs, site: u32, found: Option<(u64, u32)>) {
-    if site == 0 { return; }
-    let (shape, slot) = found.unwrap_or((0, 0));
-    r.set(site, Value::plain(Word { tag: abi::NIL, aux: slot, bits: shape }));
+fn requested_site(r: &Regs, scratch: u32) -> Option<usize> {
+    if scratch == 0 { return None; }
+    let request = r.word(scratch);
+    if request.aux == 0 || request != Word::field_site(request.aux) { return None; }
+    Some((request.aux - 1) as usize)
 }
 
+/// A site learns the slot only from a plain own lookup. The shape and
+/// record have the same lifetime. Never cache the slots pointer itself.
+fn fill_site(ctx: &Context, r: &Regs, scratch: u32, found: Option<(u64, u32)>) {
+    if scratch == 0 { return; }
+    let site = requested_site(r, scratch);
+    // Older bodies keep the scratch reply in process-wide storage. A
+    // canonical miss prevents a shape address escaping the open context.
+    r.set(scratch, Value::NIL);
+    let Some(site) = site else { return };
+    let (shape, slot) = match found {
+        Some((shape, abi::LENGTH_SLOT)) if shape & 1 != 0 => (shape, abi::LENGTH_SLOT),
+        Some((shape, slot)) if shape != 0 && shape & 1 == 0 && slot < abi::MAX_FIELDS as u32 => (shape, slot + 1),
+        _ => {
+            // Clear any previous hit without allocating a record for a miss.
+            if ctx.state().methods.borrow().get(site).is_none_or(|s| s.slot == 0) { return; }
+            (0, 0)
+        }
+    };
+    keep_layout(ctx, site, shape, slot, None);
+}
+
+pub(super) fn keep_layout(ctx: &Context, site: usize, shape: u64, slot: u32, key: Option<&Value>) {
+    let mut entry = MethodSite { shape, slot, function: key.cloned().unwrap_or_default(), ..MethodSite::default() };
+    // Keep distinct layouts in recency order on a service lookup.
+    // The additional words are always NIL, so their integer fields can
+    // hold shape identities without retaining a property or an owner.
+    if (1..=abi::MAX_FIELDS as u32).contains(&slot) {
+        if let Some(old) = ctx.state().methods.borrow().get(site) {
+            if old.shape != 0 && old.shape & 1 == 0 && (1..=abi::MAX_FIELDS as u32).contains(&old.slot)
+                && old.proto.is_nil() && matches!(old.changes, 0 | abi::MULTI_SLOT)
+                && key.map_or_else(|| old.function.is_nil(), |name| old.function.word() == name.word()) {
+                let more = old.changes == abi::MULTI_SLOT;
+                let pairs = [
+                    (old.shape, old.slot), (old.key, old.passes.saturating_sub(1)),
+                    (old.function.word().bits, old.function.word().aux),
+                    (old.proto.word().bits, old.proto.word().aux),
+                ];
+                let mut keep = pairs.into_iter().take(if more { 4 } else { 2 })
+                    .filter(|&(id, n)| id != shape && id != 0 && id & 1 == 0 && (1..=abi::MAX_FIELDS as u32).contains(&n));
+                if let Some((id, n)) = keep.next() {
+                    (entry.key, entry.passes) = (id, n + 1);
+                }
+                // A named index retains the guarded key, leaving the
+                // two ordinary layout fields available to it.
+                for (word, (bits, aux)) in [&mut entry.function, &mut entry.proto].into_iter()
+                    .zip(keep.take(if key.is_some() { 0 } else { 2 })) {
+                    *word = Value::plain(Word { tag: abi::NIL, aux, bits });
+                    entry.changes = abi::MULTI_SLOT;
+                }
+            }
+        }
+    }
+    ctx.install_method(site, entry);
+}
+
+/// The values of the open result window, which a consumer takes.
 fn take_pack(ctx: &Context, into: &mut Vec<Value>) -> Res<()> {
     let pack = core::mem::take(&mut *ctx.state().pack.borrow_mut());
     for v in pack { ctx.push(into, v)?; }
@@ -74,16 +128,16 @@ impl Context {
     /// birth, so the first store into one only replaces it.
     pub(in crate::managed::dynamic) fn t_born_slots(&self, shape: alloc::rc::Rc<Shape>) -> Res<Fixed> {
         let count = shape.names.len();
-        let mut slots = Vec::new();
-        if slots.try_reserve_exact(count).is_err() { return self.exhausted(); }
-        slots.resize_with(count, || Value::NIL);
-        Ok(Fixed { shape, slots })
+        match Fixed::filled(shape, (0..count).map(|_| Value::NIL)) {
+            Some(fixed) => Ok(fixed),
+            None => self.exhausted(),
+        }
     }
 }
 
 service! {
     fn lumen_d1_get_index(ctx, r, a, b, c, imm) {
-        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key)))) {
+        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key, imm)))) {
             r.set(a, v);
             return Ok(());
         }
@@ -101,11 +155,21 @@ service! {
         let site = c >> 1;
         if let Some((v, found)) = r.peek(b, |on| ctx.t_read_site(on, ctx.constant(imm))) {
             r.set(a, v);
-            fill_site(&r, site, found);
+            fill_site(ctx, &r, site, found);
             return Ok(());
         }
+        #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
+        if let Some(index) = requested_site(&r, site) {
+            if let Some(record) = r.peek(b, |on| ctx.t_view_length_site(on, ctx.constant(imm))) {
+                r.set(site, Value::NIL);
+                ctx.install_method(index, record);
+                let value = ctx.intrinsic(Intrinsic::Length, vec![r.get(b)])?;
+                r.set(a, value);
+                return Ok(());
+            }
+        }
         let length = r.peek(b, |on| ctx.t_library_length(on, ctx.constant(imm)));
-        fill_site(&r, site, length.map(|shape| (shape, abi::LENGTH_SLOT)));
+        fill_site(ctx, &r, site, length.map(|shape| (shape, abi::LENGTH_SLOT)));
         let name = ctx.constant(imm).clone();
         let value = ctx.t_read(&r.get(b), &name, c & 1 == 1)?;
         r.set(a, value);
@@ -125,11 +189,11 @@ service! {
 
     fn lumen_d1_get_called(ctx, r, a, b, c, imm) {
         let site = (c as usize).checked_sub(1);
-        if let Some((method, _)) = site.and_then(|s| r.peek(b, |on| ctx.method_at_site(s, on))) {
+        if let Some((method, _)) = site.and_then(|s| r.peek(b, |on| ctx.method_at_site(s, on, true))) {
             r.set(a, method);
             return Ok(());
         }
-        if let Some((v, _)) = r.peek(b, |on| ctx.t_read_site(on, ctx.constant(imm))) {
+        if let Some(v) = r.peek(b, |on| ctx.t_read_called(site, on, ctx.constant(imm))) {
             r.set(a, v);
             return Ok(());
         }
@@ -149,14 +213,14 @@ service! {
 
     fn lumen_d1_set_field(ctx, r, a, b, c, imm) {
         let value = match r.peek(b, |on| ctx.t_add_step(on, ctx.constant(imm), r.get(a))) {
-            Ok(()) => { fill_site(&r, c, None); return Ok(()); }
+            Ok(()) => { fill_site(ctx, &r, c, None); return Ok(()); }
             Err(value) => value,
         };
         let value = match r.peek(b, |on| ctx.t_write_site(on, ctx.constant(imm), value)) {
-            Ok(found) => { fill_site(&r, c, found); return Ok(()); }
+            Ok(found) => { fill_site(ctx, &r, c, found); return Ok(()); }
             Err(value) => value,
         };
-        fill_site(&r, c, None);
+        fill_site(ctx, &r, c, None);
         let (on, name) = (r.get(b), ctx.constant(imm).clone());
         let value = match ctx.t_add_known(&on, &name, value) {
             Ok(done) => return done,
@@ -166,7 +230,7 @@ service! {
     }
 
     fn lumen_d1_method(ctx, r, a, b, c, imm) {
-        if let Some((method, passes)) = (c != 0).then(|| r.peek(b, |on| ctx.method_at_site(c as usize - 1, on))).flatten() {
+        if let Some((method, passes)) = (c != 0).then(|| r.peek(b, |on| ctx.method_at_site(c as usize - 1, on, false))).flatten() {
             r.set(a + 1, if passes { r.get(b) } else { Value::HOLE });
             r.set(a, method);
             return Ok(());
@@ -301,7 +365,7 @@ service! {
                 ctx.new_table_with(imm, |t| if let Some(fixed) = fixed { t.use_fixed(fixed) })?
             }
             abi::MAP | abi::OBJECT | abi::CLASS => 'made: {
-                if let Some(table) = ctx.t_new_shaped(imm, c as usize, |i| (r.get(b + 2 * i as u32), r.get(b + 2 * i as u32 + 1)))? {
+                if let Some(table) = ctx.t_new_shaped(imm, c as usize, &r, b)? {
                     break 'made table;
                 }
                 let table = ctx.new_table(Table::new(imm))?;
@@ -352,7 +416,7 @@ service! {
 
     fn lumen_d1_get_slot(ctx, r, a, b, c, imm) {
         let name = ctx.constant(imm);
-        if let Some(v) = r.peek(b, |on| on.with_table(|t| t.slot(c as usize, name))).flatten() {
+        if let Some(v) = r.peek(b, |on| on.read_table(|t| t.slot(c as usize, name))).flatten() {
             r.set(a, v);
             return Ok(());
         }
@@ -443,20 +507,11 @@ service! {
     }
 
     fn lumen_d1_iterate(ctx, r, a, b, c, imm) {
-        let iterator = ctx.iterate(&r.get(b), imm)?;
-        r.set(a, iterator);
-        if c != 0 {
-            let range = r.peek(a, |it| ctx.t_take_range(it));
-            if let Some(range) = range {
-                for (i, n) in range.into_iter().enumerate() { r.set(c - 1 + i as u32, Value::int(n)); }
-                r.set(a, Value::HOLE);
-            }
-        }
-        Ok(())
+        ctx.t_iterate_reg(&r, a, b, c, imm)
     }
 
     fn lumen_d1_next(ctx, r, a, b, c, imm) {
-        match ctx.advance(&r.get(b))? {
+        match ctx.t_next_reg(&r, b, imm)? {
             Some(v) => {
                 r.set(a, v);
                 r.set(c, Value::bool(true));
@@ -563,12 +618,206 @@ service! {
     }
 
     fn lumen_d1_close_iterator(ctx, r, a, b, c, imm) {
+        let (result, called) = ctx.t_close_reg(&r, a)?;
         if imm == 1 {
-            let (result, called) = ctx.t_close_result(&r.get(a))?;
             r.set(b, result);
             r.set(c, Value::bool(called));
-            return Ok(());
         }
-        ctx.t_close(&r.get(a))
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod field_site_tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+
+    fn read(ctx: &Context, on: &Value, request: Word) -> (Word, Word) {
+        let mut regs = [Value::NIL, on.clone(), Value::plain(request)];
+        // SAFETY: the module supplies name 1 and all three registers are live.
+        let status = unsafe {
+            lumen_d1_get_field(ctx as *const Context as *mut Context, regs.as_mut_ptr().cast(), 0, 1, 2 << 1, 1)
+        };
+        assert_eq!(status, crate::aot_abi::OK);
+        (regs[0].word(), regs[2].word())
+    }
+
+    #[test]
+    fn field_site_legacy_zero_and_mismatched_requests_return_uncached_results() {
+        with_names(Rules::FIELDS_ARE_KEYS, &["first", "second"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&on, ctx.constant(0).clone(), Value::int(10)).unwrap();
+            ctx.raw_set(&on, ctx.constant(1).clone(), Value::int(20)).unwrap();
+            let shape = on.read_table(|t| t.shape_at(1)).flatten().unwrap();
+            let legacy = Word { tag: abi::NIL, aux: 1, bits: shape };
+            let wrong_id = Word { aux: 3, ..Word::field_site(2) };
+            for request in [Word::NIL, legacy, Word::field_site(0), wrong_id] {
+                assert_eq!(read(ctx, &on, request), (Word::int(20), Word::NIL));
+            }
+            let mut regs = [Value::int(42), on.clone(), Value::plain(legacy)];
+            // SAFETY: the unmarked store names the same field and live scratch
+            // register. The read without scratch must leave its result intact.
+            unsafe {
+                let raw = ctx as *const Context as *mut Context;
+                let base = regs.as_mut_ptr().cast();
+                assert_eq!(lumen_d1_set_field(raw, base, 0, 1, 2, 1), crate::aot_abi::OK);
+                assert_eq!(lumen_d1_get_field(raw, base, 0, 1, 0, 1), crate::aot_abi::OK);
+            }
+            assert_eq!(regs[0].word(), Word::int(42));
+            assert_eq!(regs[2].word(), Word::NIL);
+            assert_eq!(read(ctx, &on, Word::NIL), (Word::int(42), Word::NIL));
+            assert!(ctx.state().methods.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn field_site_new_context_learns_its_own_layout_and_storage() {
+        // Close each context before opening the next. Address reuse must be
+        // harmless even if the second layout is shorter than the first.
+        for first in [true, false] {
+            with_names(Rules::FIELDS_ARE_KEYS, &["first", "second"], |ctx| {
+                let stack = ctx.state().activations.header();
+                // SAFETY: the current thread owns the open, idle context.
+                assert_eq!(unsafe { (*stack).method_count }, 0);
+                let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                if first { ctx.raw_set(&on, ctx.constant(0).clone(), Value::int(10)).unwrap(); }
+                ctx.raw_set(&on, ctx.constant(1).clone(), Value::int(20)).unwrap();
+                let index = usize::from(first);
+                let shape = on.read_table(|t| t.shape_at(index)).flatten().unwrap();
+                let owners = on.payload().unwrap().strong();
+                assert_eq!(read(ctx, &on, Word::field_site(2)), (Word::int(20), Word::NIL));
+                let mut regs = [Value::int(30), on.clone(), Value::plain(Word::field_site(3))];
+                // SAFETY: register 2 is the scratch word and constant 1 names the existing field.
+                let status = unsafe {
+                    lumen_d1_set_field(ctx as *const Context as *mut Context, regs.as_mut_ptr().cast(), 0, 1, 2, 1)
+                };
+                assert_eq!(status, crate::aot_abi::OK);
+                assert_eq!(regs[2].word(), Word::NIL);
+                drop(regs);
+                assert_eq!(read(ctx, &on, Word::field_site(2)), (Word::int(30), Word::NIL));
+                assert_eq!(on.payload().unwrap().strong(), owners);
+                let sites = ctx.state().methods.borrow();
+                assert_eq!(sites[0].slot, 0);
+                for s in &sites[1..3] {
+                    assert_eq!((s.shape, s.slot), (shape, index as u32 + 1));
+                    assert!(s.function.is_nil() && s.proto.is_nil());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn field_site_accessor_replaces_a_fixed_slot_without_changing_shape() {
+        for layout in [true, false] {
+            with_names(Rules::FIELDS_ARE_KEYS, &["field"], |ctx| {
+                let key = ctx.constant(0);
+                let layout_shape = Rc::new(Shape::layout(vec![key.clone()].into_boxed_slice(), true));
+                ctx.state().layouts.borrow_mut().push(Some(layout_shape.clone()));
+                let mut table = Table::new(abi::OBJECT);
+                table.use_fixed(ctx.t_born_slots(layout_shape).unwrap());
+                let on = ctx.new_table(table).unwrap();
+                let shape = on.read_table(|t| t.shape_at(0)).flatten().unwrap();
+                let write = |n| {
+                    let mut regs = [Value::int(n), on.clone(), Value::plain(Word::field_site(1))];
+                    let raw = ctx as *const Context as *mut Context;
+                    // SAFETY: name 0, fixed slot 0 and scratch register 2 are valid.
+                    unsafe {
+                        let base = regs.as_mut_ptr().cast();
+                        if layout { lumen_d1_set_slot(raw, base, 0, 1, 0, 0) }
+                        else { lumen_d1_set_field(raw, base, 0, 1, 2, 0) }
+                    }
+                };
+                assert_eq!(write(1), crate::aot_abi::OK);
+                if !layout { assert_eq!(ctx.state().methods.borrow()[0].slot, 1); }
+                let hash = ctx.hash(key).unwrap();
+                let pair = Getset { get: Value::NIL, set: Value::NIL };
+                on.with_table(|t| t.put(hash, key, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(key)));
+                assert_eq!(on.read_table(|t| t.direct.shape), Some(shape));
+                assert_eq!(write(2), crate::aot_abi::EXCEPTION);
+                assert!(on.read_table(|t| t.slot(0, key)).flatten().is_none());
+                if !layout { assert_eq!(ctx.state().methods.borrow()[0].slot, 0); }
+            });
+        }
+    }
+
+    #[test]
+    fn field_site_keeps_two_layouts_without_retaining_owners() {
+        with_names(Rules::FIELDS_ARE_KEYS, &["first", "second"], |ctx| {
+            let a = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let b = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&a, ctx.constant(1).clone(), Value::int(2)).unwrap();
+            ctx.raw_set(&b, ctx.constant(0).clone(), Value::int(3)).unwrap();
+            ctx.raw_set(&b, ctx.constant(1).clone(), Value::int(4)).unwrap();
+            let (left, right) = (a.read_table(|t| t.shape_at(0)).flatten().unwrap(), b.read_table(|t| t.shape_at(1)).flatten().unwrap());
+            let counts = || (a.payload().unwrap().strong(), b.payload().unwrap().strong());
+            let initial = counts();
+            let which = || {
+                let sites = ctx.state().methods.borrow();
+                let s = &sites[0];
+                assert!(s.function.is_nil() && s.proto.is_nil());
+                (s.shape, s.slot, s.key, s.passes)
+            };
+            let site = Word::field_site(1);
+            assert_eq!(read(ctx, &a, site), (Word::int(2), Word::NIL));
+            assert_eq!(which(), (left, 1, 0, 0));
+            for _ in 0..2 {
+                assert_eq!(read(ctx, &b, site), (Word::int(4), Word::NIL));
+                assert_eq!(which(), (right, 2, left, 2));
+            }
+            assert_eq!(read(ctx, &a, site), (Word::int(2), Word::NIL));
+            assert_eq!(which(), (left, 1, right, 3));
+            assert_eq!(initial, counts());
+            let mut words = [Value::NIL, Value::plain(site)];
+            // SAFETY: the two local words outlive this single use of Regs.
+            let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+            fill_site(ctx, &r, 1, None);
+            assert_eq!(which(), (0, 0, 0, 0));
+        });
+    }
+
+    #[test]
+    fn field_site_reuses_only_distinct_own_slots_and_evicts_the_oldest() {
+        with_names(Rules::FIELDS_ARE_KEYS, &[], |ctx| {
+            let mut words = [Value::NIL, Value::NIL];
+            // SAFETY: the two words stay live for the complete test.
+            let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+            let add = |layout: Option<(u64, u32)>| {
+                r.set(1, Value::plain(Word::field_site(1)));
+                fill_site(ctx, &r, 1, layout);
+                let sites = ctx.state().methods.borrow();
+                let s = &sites[0];
+                assert!(s.function.is_nil() && s.proto.is_nil());
+                assert_eq!(s.changes == abi::MULTI_SLOT, s.function.word().bits != 0);
+                [(s.shape, s.slot), (s.key, s.passes.saturating_sub(1)),
+                 (s.function.word().bits, s.function.word().aux), (s.proto.word().bits, s.proto.word().aux)]
+            };
+            for i in 1..=4 { add(Some((2 * u64::from(i), i))); }
+            assert_eq!(add(Some((8, 4))), [(8, 5), (6, 4), (4, 3), (2, 2)]);
+            assert_eq!(add(Some((4, 2))), [(4, 3), (8, 5), (6, 4), (2, 2)]);
+            assert_eq!(add(Some((12, 0))), [(12, 1), (4, 3), (8, 5), (6, 4)]);
+            assert_eq!(add(None), [(0, 0); 4]);
+            assert_eq!(add(Some((2, 6))), [(2, 7), (0, 0), (0, 0), (0, 0)]);
+        });
+    }
+
+    #[test]
+    fn field_site_length_and_absence_never_become_plain_slots() {
+        with_names(Rules::FIELDS_ARE_KEYS, &[], |ctx| {
+            let mut words = [Value::NIL, Value::NIL];
+            // SAFETY: both words remain live and only this view uses them.
+            let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+            let fill = |result| {
+                r.set(1, Value::plain(Word::field_site(1)));
+                fill_site(ctx, &r, 1, result);
+                assert_eq!(r.word(1), Word::NIL);
+            };
+            for miss in [None, Some((0, 0)), Some((3, 0)), Some((8, abi::LENGTH_SLOT))] { fill(miss); }
+            assert!(ctx.state().methods.borrow().is_empty());
+            fill(Some((3, abi::LENGTH_SLOT)));
+            assert_eq!(ctx.state().methods.borrow()[0].slot, abi::LENGTH_SLOT);
+            fill(None);
+            let sites = ctx.state().methods.borrow();
+            assert_eq!((sites[0].shape, sites[0].slot), (0, 0));
+        });
     }
 }

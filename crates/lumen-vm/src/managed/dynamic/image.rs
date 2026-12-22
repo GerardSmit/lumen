@@ -77,6 +77,8 @@ impl<'a> Image<'a> {
             abi::NIL | abi::NULL | abi::HOLE => Constant::Plain(Word { tag, aux: 0, bits: 0 }),
             abi::BOOL => Constant::Plain(Word { tag, aux: 0, bits: u64::from(r.u8()? != 0) }),
             abi::INT | abi::NUM => Constant::Plain(Word { tag, aux: 0, bits: r.u64()? }),
+            #[cfg(feature = "aot-bigint")]
+            abi::BIG_UINT => Constant::Plain(Word::unsigned_integer(r.u64()?, rules.has(Rules::DISTINCT_BIGINTS))),
             abi::INT32 => Constant::Plain(Word { tag, aux: 0, bits: r.u32()? as i32 as i64 as u64 }),
             abi::FLOAT32 => Constant::Plain(Word { tag, aux: 0, bits: u64::from(r.u32()?) }),
             abi::NATIVE => {
@@ -356,9 +358,11 @@ impl Context {
 
 fn empty_state(module: Module) -> State {
     State {
-        module, globals: Value::NIL, stack: Vec::new().into_boxed_slice(),
+        module, globals: Value::NIL, extensions: RefCell::new(Vec::new()), stack: Vec::new().into_boxed_slice(),
         activations: Activations::new(), pack: RefCell::new(Vec::new()),
         raised: RefCell::new(Value::NIL), frames: RefCell::new(Vec::new()), shown: RefCell::new(alloc::string::String::new()), named: RefCell::new(Value::NIL), target: RefCell::new(Value::NIL), constructing: Cell::new(false), failed: Cell::new(false), failure: RefCell::new(None), random: Cell::new(0), unique: Cell::new(0), spread: Cell::new(false),
+        #[cfg(target_pointer_width = "64")]
+        own_native: Cell::new(0),
         overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], methods: RefCell::new(Vec::new()), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
@@ -551,6 +555,58 @@ pub unsafe extern "C" fn lumen_v1_module_run(raw: *mut Context, function: u32) -
     }
 }
 
+/// # Safety
+/// The pointers must refer to a live context and readable managed words.
+/// The projection must not release an owner, collect or invoke guest code.
+unsafe fn probe_words(
+    raw: *const Context, on: *const Word, key: *const Word,
+    read: impl FnOnce(&Context, &Value, &Value) -> Option<*const Word>,
+) -> *const Word {
+    // Value is transparent over Word. Borrowing does not duplicate its owner.
+    let (Some(ctx), Some(receiver), Some(key)) = (raw.as_ref(), on.cast::<Value>().as_ref(), key.cast::<Value>().as_ref())
+        else { return core::ptr::null() };
+    if ctx.dynamic.get().is_none() { return core::ptr::null(); }
+    read(ctx, receiver, key).unwrap_or(core::ptr::null())
+}
+
+/// Probe an identity-keyed map without allocating, invoking code,
+/// retaining an owner, writing the frame, or triggering collection.
+/// A miss includes any lookup requiring hooks or structural comparison.
+///
+/// # Safety
+/// All three pointers must refer to a live context and its readable
+/// managed words. The result is null or a borrowed word in the map,
+/// valid only while the caller keeps the owners live and performs no
+/// mutation, release, collection, or other potentially reentrant call.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_lookup_identity(
+    raw: *const Context, on: *const Word, key: *const Word,
+) -> *const Word {
+    probe_words(raw, on, key, |ctx, map, key| ctx.t_read_identity(map, key, |v| core::ptr::from_ref(&v.0)))
+}
+
+/// Read a constant-name property without invoking an accessor, hook or
+/// conversion. A proved absence returns a real NIL word. An unknown
+/// result returns null and restarts the original operation.
+///
+/// # Safety
+/// The live input and result lifetime rules of lumen_v1_lookup_identity apply.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_lookup_name(
+    raw: *const Context, on: *const Word, key: *const Word,
+) -> *const Word {
+    static ABSENT: Word = Word::NIL;
+    probe_words(raw, on, key, |ctx, on, key| {
+        let rules = ctx.rules();
+        if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES)
+            || !rules.has(Rules::PROTOTYPE_FIELD) || ctx.state().module.hooks[Hook::GetIndex as usize] != abi::NONE {
+            return None;
+        }
+        ctx.t_read_named(on, key, 0, |v| core::ptr::from_ref(v.map_or(&ABSENT, |v| &v.0)))
+            .map(|(ptr, _)| ptr)
+    })
+}
+
 fn number_result(ctx: &Context, v: &Value) -> Res<f64> {
     match v.tag() {
         abi::NIL | abi::NULL | abi::HOLE => Ok(0.0),
@@ -644,14 +700,14 @@ pub unsafe extern "C" fn lumen_v1_run_jobs(raw: *mut Context, limit: u32, ran: *
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn header(rules: u64) -> Vec<u8> {
+    fn header(rules: u128) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend(abi::MAGIC.to_le_bytes());
         v.extend(abi::IMAGE_VERSION.to_le_bytes());
-        v.extend(u128::from(rules).to_le_bytes());
+        v.extend(rules.to_le_bytes());
         v
     }
 
@@ -659,10 +715,105 @@ mod tests {
         for _ in 0..count { v.extend(0u32.to_le_bytes()); }
     }
 
-    #[test]
-    fn minimal_image_parses_and_truncations_do_not() {
+    fn minimal_image() -> Vec<u8> {
         let mut v = header(0);
         empty_sections(&mut v, 10);
+        v
+    }
+
+    pub(in crate::managed::dynamic) fn with_module(test: impl FnOnce(&Context)) {
+        with_image(&minimal_image(), test);
+    }
+
+    pub(in crate::managed::dynamic) fn with_names(rules: Rules, names: &[&str], test: impl FnOnce(&Context)) {
+        with_methods(rules, names, &[], test)
+    }
+
+    pub(in crate::managed::dynamic) fn with_methods(
+        rules: Rules, names: &[&str], methods: &[(u8, u32, u32)], test: impl FnOnce(&Context),
+    ) {
+        with_hooks(rules, names, methods, &[], test)
+    }
+
+    pub(in crate::managed::dynamic) fn with_hooks(
+        rules: Rules, names: &[&str], methods: &[(u8, u32, u32)], hooks: &[(Hook, u32)], test: impl FnOnce(&Context),
+    ) {
+        let mut image = header(rules.0);
+        image.extend((names.len() as u32).to_le_bytes());
+        for name in names {
+            image.push(abi::REF as u8);
+            image.extend((name.len() as u32).to_le_bytes());
+            image.extend_from_slice(name.as_bytes());
+        }
+        empty_sections(&mut image, 2);
+        image.extend((methods.len() as u32).to_le_bytes());
+        for &(kind, name, word) in methods {
+            image.push(kind);
+            image.extend(name.to_le_bytes());
+            image.extend(word.to_le_bytes());
+        }
+        image.extend((hooks.len() as u32).to_le_bytes());
+        for &(hook, name) in hooks {
+            image.push(hook as u8);
+            image.extend(name.to_le_bytes());
+        }
+        empty_sections(&mut image, 5);
+        with_image(&image, test);
+    }
+
+    /// One two-parameter function and two spare registers for call tests.
+    pub(in crate::managed::dynamic) fn with_callback(
+        rules: Rules, flags: u32, body: Body, test: impl FnOnce(&Context, Value),
+    ) {
+        let mut image = header(rules.0);
+        empty_sections(&mut image, 1);
+        image.extend(1u32.to_le_bytes());
+        image.extend(abi::NONE.to_le_bytes());
+        image.extend(flags.to_le_bytes());
+        for field in [4u16, 2, 2, 0, 0, 0, 0, 0] { image.extend(field.to_le_bytes()); }
+        empty_sections(&mut image, 8);
+        with_image(&image, |ctx| {
+            ctx.state().module.functions[0].body.set(Some(body));
+            test(ctx, ctx.new_closure(0).unwrap());
+        });
+    }
+
+    fn with_image(image: &[u8], test: impl FnOnce(&Context)) {
+        let raw = lumen_v1_context_new(16, 2);
+        assert!(!raw.is_null());
+        // SAFETY: this thread owns the fresh context, the image stays live through open
+        // and the test drops its values and borrows before the context closes.
+        unsafe {
+            assert_eq!(lumen_v1_module_open(raw, image.as_ptr(), image.len() as u32), OK);
+            test(&*raw);
+            assert_eq!(lumen_v1_context_close(raw), OK);
+        }
+    }
+
+    #[test]
+    fn word_integer_images_require_the_integer_service_and_match_the_rules() {
+        for rules in [Rules::PROMOTE_INTEGERS, Rules::DISTINCT_BIGINTS] {
+            let mut image = header(rules.0);
+            image.extend(2_u32.to_le_bytes());
+            for n in [7, u64::MAX] {
+                image.push(abi::BIG_UINT as u8);
+                image.extend(n.to_le_bytes());
+            }
+            empty_sections(&mut image, 9);
+            #[cfg(not(feature = "aot-bigint"))]
+            assert!(Image::parse(&image).is_none());
+            #[cfg(feature = "aot-bigint")]
+            with_image(&image, |ctx| {
+                let tag = if rules.has(Rules::DISTINCT_BIGINTS) { abi::BIG_UINT } else { abi::INT };
+                assert_eq!((ctx.constant(0).tag(), ctx.constant(0).word().bits), (tag, 7));
+                assert_eq!(ctx.constant(1).word(), Word::big_uint(u64::MAX));
+            });
+        }
+    }
+
+    #[test]
+    fn minimal_image_parses_and_truncations_do_not() {
+        let mut v = minimal_image();
         assert!(Image::parse(&v).is_some());
         for cut in 0..v.len() { assert!(Image::parse(&v[..cut]).is_none(), "{cut}"); }
         v.push(0);

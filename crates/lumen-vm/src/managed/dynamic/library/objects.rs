@@ -60,8 +60,11 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
         }
         I::SymbolKeys => {
-            let all: Vec<Value> = subject.with_table(|t| t.every_key().cloned().collect()).unwrap_or_default();
-            sequence(ctx, all.into_iter().filter(super::super::text::is_symbol).collect())
+            #[cfg(feature = "aot-buffer")]
+            let subject = ctx.typed_fields(&subject).unwrap_or(subject);
+            let mut keys = ctx.t_field_keys(&subject, true)?;
+            keys.retain(super::super::text::is_symbol);
+            sequence(ctx, keys)
         }
         I::OwnKeys => sequence(ctx, ctx.every_key(&subject)?.into_iter().filter(|k| !super::super::text::is_symbol(k)).collect()),
         I::AllKeys => all_keys(ctx, &subject, &arg(args, 1)),
@@ -73,9 +76,24 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::Unavailable => ctx.raise(UNSUPPORTED),
         I::ObjectValues => sequence(ctx, drain(ctx, &ctx.iterate_own(&subject, 0)?)?),
         I::ObjectEntries => sequence(ctx, drain(ctx, &ctx.iterate_own(&subject, 2)?)?),
+        I::DefineProperty => {
+            ctx.t_define_property(&subject, &arg(args, 1), &arg(args, 2))?;
+            Ok(subject)
+        }
+        I::CopyProperties => {
+            ctx.t_copy_properties(&subject, &arg(args, 1), Some(args.get(2..).unwrap_or_default()))?;
+            Ok(subject)
+        }
         I::ObjectAssign => {
             for source in args.iter().skip(1).filter(|s| !s.is_empty()) {
-                for (k, v) in pairs(ctx, source)? { ctx.set(&subject, k, v)?; }
+                let named = ctx.rules().has(Rules::TEXT_KEYS) && ctx.rules().has(Rules::FIELDS_ARE_KEYS);
+                #[cfg(feature = "aot-buffer")]
+                let named = named || ctx.typed_info(source).is_some_and(|v| v.text_indices(ctx.rules()));
+                if named {
+                    ctx.t_copy_properties(&subject, source, None)?;
+                } else {
+                    for (k, v) in pairs(ctx, source)? { ctx.set(&subject, k, v)?; }
+                }
             }
             Ok(subject)
         }
@@ -86,7 +104,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             Ok(object)
         }
-        I::HasOwn => Ok(Value::bool(ctx.raw_get(&subject, &arg(args, 1))?.is_some())),
+        I::HasOwn => Ok(Value::bool(ctx.has_own(&subject, &arg(args, 1))?)),
         I::IsList => Ok(Value::bool(subject.table_kind() == Some(abi::LIST))),
         I::ClassIsInstance => {
             if args.is_empty() { return ctx.missing_argument(1, "value"); }
@@ -138,15 +156,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             ctx.set_field(&subject, &arg(args, 1), arg(args, 2))?;
             Ok(Value::bool(true))
         }
-        I::HasAttribute => {
-            if ctx.rules().has(Rules::PROTOTYPE_FIELD) {
-                if let Some(h) = ctx.hook(&subject, abi::Hook::Contains) {
-                    let found = ctx.call_value(&h, vec![subject.clone(), arg(args, 1)])?;
-                    return Ok(Value::bool(ctx.truthy(&found)?));
-                }
-            }
-            Ok(Value::bool(ctx.lookup(&subject, &arg(args, 1))?.is_some()))
-        }
+        I::HasAttribute => Ok(Value::bool(ctx.has_attribute(&subject, &arg(args, 1))?)),
         I::DeleteAttribute => {
             if ctx.remove(&subject, &arg(args, 1))?.is_none() && ctx.rules().has(Rules::MISSING_THROWS) {
                 return ctx.raise(MISSING);

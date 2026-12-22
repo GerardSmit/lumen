@@ -118,8 +118,11 @@ fn every_operation_lowers() {
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
         Op::CloseIterator { iterator: 0, result: Some((1, 2)) }, Op::Yield { values: Args::one(0), results: Results::one(1) }, Op::Await { dst: 0, src: 1 }, Op::Delegate { dst: 0, src: 1 },
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
+        Op::NewCopy { dst: 0, kind: abi::OBJECT, from: 1, room: 2 }, Op::NewCopy { dst: 1, kind: abi::MAP, from: 1, room: 0 }, Op::DefineField { on: 0, name: name(), src: 2 },
         Op::IterateAsync { dst: 0, src: 1 }, Op::NextAsync { dst: 1, iterator: 0, has: 2 }, Op::NextAsync { dst: 0, iterator: 0, has: 2 }, Op::CloseAsync { iterator: 0 },
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
+        Op::Literal { dst: 0, value: Const::Spelled(std::sync::Arc::new("{ a: [1, .5, 'x'], \"b\": !0, }".into())).into(), maps: abi::OBJECT },
+        Op::Literal { dst: 0, value: Const::Map(vec![(name(), Const::List(vec![Const::Int(1)]))]).into(), maps: abi::OBJECT },
     ];
     b.extend(ops);
     let (again, done, pad) = (b.label(), b.label(), b.label());
@@ -634,6 +637,129 @@ fn a_layout_starts_with_the_fields_of_its_base() {
 }
 
 #[test]
+fn length_hooks_can_return_non_numeric_values() {
+    for (ty, hook, expected) in [(Type::Any, false, Type::Int), (Type::Any, true, Type::Any), (Type::Text, true, Type::Int)] {
+        let mut b = typed_params(&[ty]);
+        let dst = b.reg();
+        b.emit(Op::Length { dst, src: 0 });
+        b.ret([dst]);
+        let mut m = module(vec![b.finish().unwrap()]);
+        if hook { m.library.hooks.push((Hook::Len, "__len".into())); }
+        assert_eq!(infer::module(&m)[0].result, expected);
+    }
+}
+
+fn check_concat_length(params: &[Type], concat_hook: bool, joined: Type, length: Type) {
+    let mut b = typed_params(params);
+    let dst = if params.is_empty() { b.reg() } else { 0 };
+    let copy = b.reg();
+    b.emit(Op::Concat { dst, parts: (0..params.len()).collect() });
+    b.emit(Op::Length { dst, src: dst });
+    b.copy(copy, dst);
+    b.constant(dst, Const::Nil);
+    b.ret([copy]);
+    let mut m = module(vec![b.finish().unwrap()]);
+    m.layouts = layout_classes();
+    m.library.hooks.push((Hook::Len, "__len".into()));
+    if concat_hook { m.library.hooks.push((Hook::Concat, "__concat".into())); }
+    let types = infer::module(&m);
+    assert_eq!(types[0].get(1, dst), joined);
+    assert_eq!(types[0].get(2, dst), length);
+    assert_eq!(types[0].leaves_reference(1, dst), length == Type::Any);
+    assert_eq!(types[0].leaves_reference(2, copy), length == Type::Any);
+    assert_eq!(types[0].result, length);
+}
+
+#[test]
+fn concat_hooks_and_single_objects_can_feed_length_hooks() {
+    check_concat_length(&[Type::Text, Type::Any], true, Type::Any, Type::Any);
+    check_concat_length(&[Type::Object(0), Type::Text], true, Type::Any, Type::Any);
+    check_concat_length(&[Type::Text, Type::Any, Type::Int], true, Type::Any, Type::Any);
+    check_concat_length(&[Type::Any], false, Type::Any, Type::Any);
+    check_concat_length(&[Type::Object(0)], true, Type::Any, Type::Any);
+}
+
+#[test]
+fn concat_infers_text_when_no_object_can_supply_the_result() {
+    check_concat_length(&[], true, Type::Text, Type::Int);
+    check_concat_length(&[Type::Text], true, Type::Text, Type::Int);
+    check_concat_length(&[Type::Int], false, Type::Text, Type::Int);
+    check_concat_length(&[Type::Text, Type::Num, Type::Text], true, Type::Text, Type::Int);
+    check_concat_length(&[Type::Any, Type::Any], false, Type::Text, Type::Int);
+}
+
+#[test]
+fn comparison_result_replaces_an_operand_without_a_second_truth_test() {
+    let mut b = Builder::new("compare", 2);
+    b.compare(0, Compare::Lt, 0, 1);
+    b.emit(Op::Truth { dst: 1, src: 0, negate: true });
+    b.ret([1]);
+    let bytes = compile(module(vec![b.finish().unwrap()])).unwrap();
+    assert!(mentions(&bytes, "lumen_d1_compare"));
+    assert!(!mentions(&bytes, "lumen_d1_test"));
+}
+
+#[test]
+fn scalar_constants_store_directly_and_release_a_previous_owner() {
+    let replace = |reuse| {
+        let mut b = Builder::new("replace", 1);
+        let dst = if reuse { 0 } else { b.reg() };
+        b.constant(dst, Const::Num(-0.0));
+        b.ret([dst]);
+        compile(module(vec![b.finish().unwrap()])).unwrap()
+    };
+    let fresh = replace(false);
+    let reused = replace(true);
+    assert!(!mentions(&fresh, "lumen_d1_load"));
+    assert!(!mentions(&reused, "lumen_d1_load"));
+    // Normal frame cleanup can import Clear even for a fresh constant.
+    // Replacing an untyped parameter must keep the release path.
+    assert!(mentions(&reused, "lumen_d1_clear"));
+}
+
+#[test]
+fn strict_equality_produces_a_bool_even_for_unknown_inputs() {
+    let mut b = Builder::new("strict", 2);
+    let out = b.reg();
+    b.compare(out, Compare::Strict, 0, 1);
+    b.ret([out]);
+    assert_eq!(inferred(vec![b.finish().unwrap()])[0].result, Type::Bool);
+}
+
+#[test]
+fn empty_equality_tests_tags_and_order_still_calls_the_service() {
+    for op in [Compare::Strict, Compare::Eq, Compare::Ne, Compare::Lt] {
+        for empty in [Const::Nil, Const::Null] {
+            let mut b = Builder::new("compare", 1);
+            let rhs = b.reg();
+            let done = b.label();
+            b.constant(rhs, empty);
+            b.emit(Op::BranchCompare { op, lhs: 0, rhs, when: true, to: done });
+            b.ret([rhs]);
+            b.bind(done);
+            b.ret([0]);
+            let rules = Rules::default().with(Rules::LOOSE_EQUALITY);
+            let bytes = compile(Module { rules, ..module(vec![b.finish().unwrap()]) }).unwrap();
+            assert_eq!(mentions(&bytes, "lumen_d1_compare"), op == Compare::Lt);
+            assert!(!mentions(&bytes, "lumen_d1_test"));
+        }
+    }
+}
+
+#[test]
+fn numeric_truth_uses_float_rules_without_a_service() {
+    for ty in [Type::Num, Type::Any] {
+        let mut b = typed_params(&[ty]);
+        let dst = b.reg();
+        b.emit(Op::Truth { dst, src: 0, negate: true });
+        b.ret([dst]);
+        let rules = Rules::default().with(Rules::FALSY_ZERO).with(Rules::FALSY_NAN);
+        let bytes = compile(Module { rules, ..module(vec![b.finish().unwrap()]) }).unwrap();
+        assert_eq!(mentions(&bytes, "lumen_d1_test"), ty == Type::Any);
+    }
+}
+
+#[test]
 fn typed_parameters_need_no_tests() {
     let add = |types: &[Type]| {
         let mut b = Builder::new("f", 2);
@@ -885,6 +1011,36 @@ fn a_function_that_gets_out_of_sight_has_unknown_parameters() {
 }
 
 #[test]
+fn computed_global_writes_keep_argument_and_result_types_open() {
+    let mut b = Builder::new("main", 0);
+    let (f, arg, target, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+    b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+    b.set_global("twice", f);
+    b.constant(arg, Const::Int(3));
+    b.get_global(target, "twice");
+    b.call(out, target, [arg]);
+    b.ret([out]);
+    let mut m = module(vec![b.finish().unwrap(), doubler()]);
+    assert_eq!(infer::module(&m)[0].result, Type::Int);
+    for id in [Intrinsic::Globals, Intrinsic::NilToGlobals] {
+        m.library.globals = vec![("environment".into(), Global::Library(vec![
+            ("read".into(), Global::Value(Const::Native(id))),
+        ]))];
+        let types = infer::module(&m);
+        assert_eq!(types[0].result, Type::Any);
+        assert_eq!(types[1].get(0, 0), Type::Any);
+        assert!(!m.library.reflects);
+    }
+    m.library.globals.clear();
+    let mut expose = Builder::new("realm", 0);
+    let at = expose.reg();
+    expose.library(at, Intrinsic::Globals, []);
+    expose.ret([at]);
+    m.functions.push(expose.finish().unwrap());
+    assert_eq!(infer::module(&m)[0].result, Type::Any);
+}
+
+#[test]
 fn a_recursive_function_finds_the_type_of_its_own_result() {
     let mut main = Builder::new("main", 0);
     let (f, arg, callee, out) = (main.reg(), main.reg(), main.reg(), main.reg());
@@ -928,6 +1084,70 @@ fn operations_on_known_numbers_become_constants() {
     let code = &m.functions[0].code;
     assert_eq!(code.iter().map(|i| i.op.clone()).collect::<Vec<_>>(), [Op::Const { dst: 2, value: Const::Int(5) }, Op::Return { values: Args::one(2) }]);
     assert_eq!(code[0].at.line, 7);
+}
+
+#[test]
+fn bitwise_coercion_folds_mixed_words_to_the_inferred_double() {
+    let js = Rules::COERCES_TO_NUMBER;
+    for (rules, op, x, y, expected) in [
+        (js, Arith::UShr, Const::Int32(-1), Const::Int32(0), 4294967295.0),
+        (js, Arith::Xor, Const::Int(9_007_199_254_740_993), Const::Int32(5), 5.0),
+        (js.with(Rules::PROMOTE_INTEGERS), Arith::Shl, Const::Int(1), Const::Int(32), 1.0),
+        (js, Arith::Shr, Const::Int32(-8), Const::Num(2.5), -2.0),
+        (js, Arith::And, Const::Float32(-1.0), Const::Num(f64::INFINITY), 0.0),
+        (js, Arith::Or, Const::Num(f64::NAN), Const::Int32(-1), -1.0),
+        (Rules::UNSIGNED_BITS, Arith::Or, Const::Int32(-1), Const::Int(0), 4294967295.0),
+    ] {
+        let mut b = Builder::new("bits", 0);
+        let xreg = b.reg();
+        b.constant(xreg, x);
+        b.binary(xreg, op, xreg, y);
+        b.ret([xreg]);
+        let mut m = Module { rules, ..module(vec![b.finish().unwrap()]) };
+        assert_eq!(infer::module(&m)[0].result, Type::Num);
+        m.prepare().unwrap();
+        assert_eq!(m.functions[0].code[0].op, Op::Const { dst: xreg, value: Const::Num(expected) });
+        assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::Binary { .. })));
+    }
+    assert_eq!(infer::binary_type(js, Arith::Xor, Type::Int32, Type::Any), Type::Any);
+    assert_eq!(infer::binary_type(Rules::PROMOTE_INTEGERS, Arith::Shl, Type::Int, Type::Int), Type::Any);
+}
+
+#[test]
+fn bitwise_checked_negative_operands_stay_observable_even_when_unused() {
+    for (rules, rhs) in [
+        (Rules::CHECKED_INTEGERS, Const::Int32(-1)),
+        (Rules::MATH_DOMAIN_ERRORS, Const::Int32(-1)),
+        (Rules::COERCES_TO_NUMBER.with(Rules::CHECKED_INTEGERS), Const::Num(4294967295.0)),
+        (Rules::UNSIGNED_BITS.with(Rules::MATH_DOMAIN_ERRORS), Const::Int(-1)),
+    ] {
+        let mut b = Builder::new("checked bits", 0);
+        let r = b.reg();
+        b.constant(r, Const::Int32(0));
+        b.binary(r, Arith::Xor, r, rhs);
+        b.ret(Args::none());
+        let mut m = Module { rules, ..module(vec![b.finish().unwrap()]) };
+        m.prepare().unwrap();
+        assert!(m.functions[0].code.iter().any(|i| matches!(i.op, Op::Binary { op: Arith::Xor, .. })));
+    }
+}
+
+#[test]
+fn bitwise_complement_observes_each_instructions_rules() {
+    let mut b = Builder::new("complement", 0);
+    let r = b.reg();
+    b.constant(r, Const::Int(1 << 32));
+    b.emit(Op::Invert { dst: r, src: r });
+    b.emit(Op::Invert { dst: r, src: r });
+    b.ret([r]);
+    let mut f = b.finish().unwrap();
+    f.code[2].rules = Some(Rules::COERCES_TO_NUMBER);
+    let mut m = module(vec![f]);
+    let types = infer::module(&m);
+    assert_eq!(types[0].get(2, r), Type::Int);
+    assert_eq!(types[0].result, Type::Num);
+    m.prepare().unwrap();
+    assert_eq!(m.functions[0].code[0].op, Op::Const { dst: r, value: Const::Num(0.0) });
 }
 
 #[test]
@@ -1177,4 +1397,164 @@ fn a_native_module_is_named_by_a_register_and_lowers() {
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|args| args.len() == 4));
     compile(module(vec![f])).unwrap();
+}
+
+/// `f` in a program that calls it with unknown arguments: before and after it got bodies for the types it
+/// expects, with the types after.
+fn expecting(f: Function) -> (Function, Function, infer::Types) {
+    let mut main = Builder::new("main", 0);
+    let args = main.regs(f.params);
+    let (callee, out) = (main.reg(), main.reg());
+    for r in args..args + f.params { main.get_global(r, "unknown"); }
+    main.emit(Op::Closure { dst: callee, function: 1, captures: vec![] });
+    main.call(out, callee, Args::run(args, f.params));
+    main.ret([out]);
+    let mut m = module(vec![main.finish().unwrap(), f]);
+    m.prepare().unwrap();
+    let before = m.functions[1].clone();
+    m.declare();
+    m.check().unwrap();
+    let after = (m.functions[1].clone(), infer::module(&m).swap_remove(1));
+    compile(m).unwrap();
+    (before, after.0, after.1)
+}
+
+fn tests_types(f: &Function) -> usize { f.code.iter().filter(|i| matches!(i.op, Op::Library { id: Intrinsic::TagOf, .. })).count() }
+
+/// Compares two texts.
+fn same_text(b: &mut Builder) {
+    let result = b.reg();
+    b.compare(result, Compare::Strict, 0, 1);
+    b.ret([result]);
+}
+
+/// `x * x + x` and the length of `on`, so that numbers alone do not make the function.
+fn some_arithmetic(b: &mut Builder, x: Reg, on: Reg) {
+    let (sum, length) = (b.reg(), b.reg());
+    b.binary(sum, Arith::Mul, x, x);
+    b.binary(sum, Arith::Add, sum, x);
+    b.emit(Op::Length { dst: length, src: on });
+    b.ret([sum, length]);
+}
+
+#[test]
+fn the_tag_of_a_type_tells_the_type() {
+    for ty in [Type::Bool, Type::Int32, Type::Int, Type::Float32, Type::Num, Type::Text] {
+        let mut b = Builder::new("f", 1);
+        let (tag, want, other) = (b.reg(), b.reg(), b.label());
+        b.library(tag, Intrinsic::TagOf, [0]);
+        b.constant(want, Const::Int(i64::from(infer::type_tag(ty).unwrap())));
+        b.emit(Op::BranchCompare { op: Compare::Ne, lhs: tag, rhs: want, when: true, to: other });
+        b.ret([0]);
+        b.bind(other);
+        b.ret([0]);
+        let types = inferred(vec![b.finish().unwrap()]);
+        assert_eq!((types[0].get(3, 0), types[0].get(4, 0)), (ty, Type::Any));
+    }
+    assert_eq!(infer::type_tag(Type::Any), None);
+}
+
+#[test]
+fn an_expected_type_is_tested_once_and_known_in_one_body() {
+    let mut b = Builder::new("f", 2);
+    b.expect(0, Type::Num);
+    some_arithmetic(&mut b, 0, 1);
+    let (before, after, types) = expecting(b.finish().unwrap());
+    assert_eq!((tests_types(&before), tests_types(&after)), (0, 1));
+    assert!(after.expects.is_empty());
+    let products: Vec<Type> = after.code.iter().enumerate()
+        .filter(|(_, i)| matches!(i.op, Op::Binary { op: Arith::Mul, .. })).map(|(at, _)| types.get(at, 0)).collect();
+    assert_eq!(products, [Type::Num, Type::Any]);
+    // The second body is the function as it was.
+    let general = after.code.len() - before.code.len();
+    assert_eq!(after.code[general..].iter().map(|i| &i.op).collect::<Vec<_>>(), before.code.iter().map(|i| &i.op).collect::<Vec<_>>());
+    assert!(after.code.iter().any(|i| i.op.target() == Some(general)));
+}
+
+#[test]
+fn an_expected_text_pays_for_an_equality_of_unknown_values() {
+    let mut b = Builder::new("f", 2);
+    b.expect(0, Type::Text);
+    b.expect(1, Type::Text);
+    same_text(&mut b);
+    let (_, after, types) = expecting(b.finish().unwrap());
+    assert_eq!(tests_types(&after), 1);
+    let compared: Vec<Type> = after.code.iter().enumerate()
+        .filter(|(_, i)| matches!(i.op, Op::Compare { .. })).map(|(at, _)| types.get(at, 0)).collect();
+    assert_eq!(compared, [Type::Text, Type::Any]);
+}
+
+#[test]
+fn expectations_that_save_too_little_or_cannot_be_tested_leave_the_function_alone() {
+    let expected = |build: &dyn Fn(&mut Builder)| {
+        let mut b = Builder::new("f", 2);
+        build(&mut b);
+        b.finish().unwrap()
+    };
+    let cases: [(&str, &dyn Fn(&mut Builder)); 10] = [
+        ("a value nothing tests", &|b| { b.expect(0, Type::Num); b.ret([0]); }),
+        ("one test for another", &|b| { b.expect(0, Type::Bool); b.emit(Op::Truth { dst: 0, src: 0, negate: true }); b.ret([0]); }),
+        ("a type without a tag", &|b| { b.expect(0, Type::Any); some_arithmetic(b, 0, 1); }),
+        ("a known type", &|b| { b.constant(0, Const::Num(1.0)); b.convert(0, 0, crate::aot_abi::dynamic::NUM, Narrow::Check); b.expect(0, Type::Num); some_arithmetic(b, 0, 1); }),
+        ("numbers alone", &|b| {
+            b.expect(0, Type::Num);
+            b.expect(1, Type::Num);
+            b.binary(0, Arith::Mul, 0, 1);
+            b.binary(0, Arith::Add, 0, 1);
+            b.ret([0]);
+        }),
+        ("a generator", &|b| { b.function().traits.generator = true; b.expect(0, Type::Num); some_arithmetic(b, 0, 1); }),
+        ("an asynchronous function", &|b| { b.function().traits.asynchronous = true; b.expect(0, Type::Num); some_arithmetic(b, 0, 1); }),
+        ("a function that makes a cell", &|b| {
+            b.expect(0, Type::Num);
+            let (cell, held) = (b.reg(), b.reg());
+            b.emit(Op::NewCell { dst: cell, src: 1 });
+            b.emit(Op::GetCell { dst: held, cell, unset: true });
+            some_arithmetic(b, 0, held);
+        }),
+        ("a guarded place", &|b| {
+            let (handler, error) = (b.label(), b.reg());
+            b.enter(handler, error);
+            b.expect(0, Type::Num);
+            b.binary(0, Arith::Mul, 0, 0);
+            b.binary(0, Arith::Add, 0, 0);
+            b.emit(Op::Length { dst: 1, src: 1 });
+            b.leave();
+            b.ret([0, 1]);
+            b.bind(handler);
+            b.ret([error]);
+        }),
+        ("a loop", &|b| {
+            let again = b.here();
+            b.expect(0, Type::Bool);
+            b.emit(Op::Length { dst: 1, src: 1 });
+            b.branch(0, true, again);
+            b.ret([1]);
+        }),
+    ];
+    for (why, build) in cases {
+        let (before, after, _) = expecting(expected(build));
+        assert_eq!(tests_types(&after), 0, "{why}");
+        assert_eq!(after.code.iter().map(|i| &i.op).collect::<Vec<_>>(), before.code.iter().map(|i| &i.op).collect::<Vec<_>>(), "{why}");
+        assert!(after.expects.is_empty(), "{why}");
+    }
+}
+
+#[test]
+fn a_large_function_keeps_one_body() {
+    let writing = |count: usize| {
+        let mut b = Builder::new("f", 2);
+        b.expect(0, Type::Text);
+        for _ in 0..count { b.set_global("g", 1); }
+        same_text(&mut b);
+        b.finish().unwrap()
+    };
+    assert_eq!(tests_types(&expecting(writing(10)).1), 1);
+    assert_eq!(tests_types(&expecting(writing(1000)).1), 0);
+}
+
+#[test]
+fn mistakes_in_what_is_expected_are_rejected() {
+    assert!(rejected(|b| b.expect(9, Type::Num)).contains("expects register 9"));
+    assert!(rejected(|b| b.expect(0, Type::Object(3))).contains("an expected type"));
 }

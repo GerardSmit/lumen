@@ -5,6 +5,19 @@ use lumen_vm::table::ShapeKeys;
 use std::rc::Rc;
 
 pub(super) use lumen_vm::table::shapes::{OWNED_THRESHOLD, SHAPE_EMPTY};
+/// Set in a map's shape id ([`Props::shape`](super::Props::shape)) unless the id alone says that
+/// its object is ordinary (`Exotic::None`, `Object::ic_plain`) and that every named entry is a
+/// writable data property of its own. Once set it stays.
+pub(crate) use lumen_vm::table::shapes::SHAPE_FLAG as SHAPE_ODD;
+/// The shape id of a typed array without a named property of its own. No shape in the table has it. It
+/// says nothing of the names a typed array answers itself (see [`answers`]).
+pub(crate) const SHAPE_VIEW: u32 = SHAPE_ODD - 1;
+
+/// Whether a typed array may answer `name` itself, without a property of that name.
+pub(crate) fn answers(name: &str) -> bool {
+    matches!(name, "Infinity" | "NaN" | "length" | "byteLength" | "byteOffset" | "buffer")
+        || name.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || matches!(b, b'-' | 0))
+}
 pub use lumen_vm::table::ShapeTableCensus;
 
 /// `Shape::special` index of the `length` key's slot (read by compiled code).
@@ -158,13 +171,26 @@ pub(super) fn shape_transition(parent: Option<&Rc<Shape>>, key: &str) -> Option<
     with_shapes(|t| t.tree.transition_from(parent, key))
 }
 
+/// The child of the shared shape `parent` by `key`, which it lacks then, when that is known without a
+/// search (see [`lumen_vm::table::ShapeTable::step`]).
+#[inline]
+pub(super) fn shape_step(parent: u32, key: &str) -> Option<Rc<Shape>> {
+    with_shapes(|t| t.tree.step(parent, key).cloned())
+}
+
+/// The shape of the keys of `from` without the one at `slot` (see
+/// [`lumen_vm::table::ShapeTable::without`]). `None`: the object detaches to an owned shape.
+pub(super) fn shape_without(from: &Rc<Shape>, slot: usize) -> Option<Rc<Shape>> {
+    with_shapes(|t| t.tree.without(from, slot))
+}
+
 /// The shared shape with id `id` as its `Rc` handle word and key count, for compiled code that
 /// switches an object to it. The shape is pinned: the code embeds the handle, so the table must
 /// keep it for the heap's lifetime. `None` for an owned or reclaimed id.
 #[cfg(any(feature = "jit", test))]
 pub(crate) fn jit_shared_shape(id: u32) -> Option<(usize, u32)> {
     with_shapes(|t| {
-        let s = t.tree.pin(id)?;
+        let s = t.tree.pin(id & !SHAPE_ODD)?;
         Some((unsafe { *(s as *const Rc<Shape> as *const usize) }, s.len() as u32))
     })
 }
@@ -179,7 +205,7 @@ pub(crate) fn proto_epoch_addr() -> usize {
 /// reclaimed. The fills that record ids only ever record shared ones.
 #[cfg(any(test, feature = "compiler"))]
 pub(super) fn shape_by_id(id: u32) -> Option<Rc<Shape>> {
-    with_shapes(|t| t.tree.by_id(id).cloned())
+    with_shapes(|t| t.tree.by_id(id & !SHAPE_ODD).cloned())
 }
 
 /// A fresh owned shape holding `keys` (the object detaches from the tree).

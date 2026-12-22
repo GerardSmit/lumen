@@ -58,58 +58,30 @@ pub struct Tail {
 }
 
 impl Tail {
-    /// The caller has proved that the shape owns this slot (or that a legal
-    /// transition appends it). `ordinary` tests descriptor bounds or spare space.
-    fn route(
-        self,
-        fb: &mut FunctionBuilder,
-        owner: V,
-        ordinary: V,
-        slot: u32,
-        miss: Block,
-        packed: impl FnOnce(&mut FunctionBuilder, V),
-    ) {
-        split(fb, ordinary, slot as usize, miss, |fb| {
-            let cap = fb.load_with(MemKind::I32, owner, self.capacity, self.header);
-            let marker = fb.iconst(Type::I32, INLINE_FLAG as i32 as i64);
-            let ok = fb.icmp(IntCC::Eq, cap, marker);
-            require(fb, ok, miss);
-            let base = fb.load_with(PTR_MEM, owner, self.pointer, self.header);
-            let addr = offset(fb, base, slot as usize * size_of::<u64>());
-            packed(fb, addr);
-        });
-    }
-
-    /// On a packed hit, send the live word to `got`.
-    pub fn load(
-        self,
-        fb: &mut FunctionBuilder,
-        owner: V,
-        ordinary: V,
-        slot: u32,
-        miss: Block,
-        got: Block,
-    ) {
-        self.route(fb, owner, ordinary, slot, miss, |fb, addr| {
-            let word = fb.load_with(MemKind::I64, addr, 0, self.values);
-            fb.jump(got, &[word]);
-        });
-    }
-
-    /// Only for a store proven to install a reference-free value. General stores
-    /// must keep the descriptor bounds guard and expand through the helper.
-    pub fn plain_ref(
-        self,
-        fb: &mut FunctionBuilder,
-        owner: V,
-        ordinary: V,
-        slot: u32,
-        miss: Block,
-        got: Block,
-    ) {
-        self.route(fb, owner, ordinary, slot, miss, |fb, addr| {
-            fb.jump(got, &[addr])
-        });
+    /// The address of the word at a slot computed at run time, which the owner's shape has, in
+    /// either storage; an ordinary one holds descriptors of `stride` bytes with the word at `at`.
+    pub fn word_at(self, fb: &mut FunctionBuilder, owner: V, ordinary: V, slot: V, (stride, at): (i64, i32), miss: Block) -> V {
+        let (full, small, got) = (fb.create_block(), fb.create_block(), fb.create_block());
+        let addr = fb.append_block_param(got, PTR);
+        fb.brif(ordinary, full, &[], small, &[]);
+        fb.seal_block(full);
+        fb.seal_block(small);
+        fb.switch_to_block(small);
+        let cap = fb.load_with(MemKind::I32, owner, self.capacity, self.header);
+        let marker = fb.iconst(Type::I32, INLINE_FLAG as i32 as i64);
+        let ok = fb.icmp(IntCC::Eq, cap, marker);
+        require(fb, ok, miss);
+        let base = fb.load_with(PTR_MEM, owner, self.pointer, self.header);
+        let word = fb.scaled_addr(base, slot, size_of::<u64>() as i64);
+        fb.jump(got, &[word]);
+        fb.switch_to_block(full);
+        let base = fb.load_with(PTR_MEM, owner, self.pointer, self.header);
+        let entry = fb.scaled_addr(base, slot, stride);
+        let word = offset(fb, entry, at as usize);
+        fb.jump(got, &[word]);
+        fb.seal_block(got);
+        fb.switch_to_block(got);
+        addr
     }
 
     /// On a packed hit, initialize the next word before publishing a new shape.
@@ -130,7 +102,13 @@ impl Tail {
             return None;
         }
         let publish = fb.create_block();
-        self.route(fb, owner, ordinary, slot, miss, |fb, addr| {
+        split(fb, ordinary, slot as usize, miss, |fb| {
+            let cap = fb.load_with(MemKind::I32, owner, self.capacity, self.header);
+            let marker = fb.iconst(Type::I32, INLINE_FLAG as i32 as i64);
+            let record = fb.icmp(IntCC::Eq, cap, marker);
+            require(fb, record, miss);
+            let base = fb.load_with(PTR_MEM, owner, self.pointer, self.header);
+            let addr = offset(fb, base, slot as usize * size_of::<u64>());
             let ok = is_number(fb, word);
             require(fb, ok, miss);
             fb.store_with(MemKind::I64, addr, word, 0, self.values);

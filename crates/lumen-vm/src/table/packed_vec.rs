@@ -108,6 +108,7 @@ unsafe fn drop_elems<E: DenseSlot>(ptr: *mut E, len: usize) {
 
 pub const PACKED_PTR: usize = std::mem::offset_of!(PackedVec<NoSlot>, ptr);
 pub const PACKED_LEN: usize = std::mem::offset_of!(PackedVec<NoSlot>, len);
+pub const PACKED_CAP: usize = std::mem::offset_of!(PackedVec<NoSlot>, cap);
 /// The `plain` and `flat` proofs (one byte each): native code that writes a hole or a handle
 /// into an element clears them.
 pub const PACKED_PLAIN: usize = std::mem::offset_of!(PackedVec<NoSlot>, plain);
@@ -134,6 +135,13 @@ impl<E: DenseSlot> PackedVec<E> {
     #[inline(always)]
     pub fn is_none(&self) -> bool {
         self.ptr.is_null()
+    }
+
+    /// Element `index`: none in the absent state, whose length is 0.
+    #[inline(always)]
+    pub fn item(&self, index: usize) -> Option<&E> {
+        // SAFETY: the first `len` slots are live.
+        (index < self.len as usize).then(|| unsafe { &*self.ptr.add(index) })
     }
 
     /// Packed storage over `cap` in-box slots at `buf` whose first `len` are initialized.

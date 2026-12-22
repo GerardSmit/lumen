@@ -5,6 +5,23 @@
 
 /// The JS engine (`lumen`, host name `"js"`).
 pub struct Js;
+
+impl Js {
+    /// Largest positive integer in the JavaScript Number safe range.
+    pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+    /// Convert a native integer result to a JavaScript Number. An explicit
+    /// BigInt result uses the host's separate BigInt conversion.
+    #[inline]
+    pub fn int_result(n: i128) -> Result<f64, alloc::string::String> {
+        if n.unsigned_abs() <= u128::from(Self::MAX_SAFE_INTEGER) {
+            Ok(n as i64 as f64)
+        } else {
+            Err(alloc::format!("result {n} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"))
+        }
+    }
+}
+
 /// The Python engine (`lumen-py`, host name `"py"`).
 pub struct Py;
 /// The Luau engine (`lumen-luau`, host name `"luau"`).

@@ -1,8 +1,8 @@
 //! The operations that have an instruction of their own in the bytecode.
 use super::emit::{Emit, Out};
 use crate::bytecode::op::RegType;
-use crate::bytecode::{ArithOp, Lang, CAPTURE_REG, CAPTURE_UPVAL};
-use crate::ir::{Args, Capture, Compare, Const, Number, Op, Operand, Reg, Results, Type};
+use crate::bytecode::{ArithOp, Lang, CAPTURE_REG, CAPTURE_UPVAL, NIL_NULL};
+use crate::ir::{float_step, Args, Capture, Compare, Const, Number, Op, Operand, Reg, Results, Type};
 use crate::bytecode::Op as B;
 
 fn byte(r: Reg) -> Result<u8, String> { u8::try_from(r).map_err(|_| format!("register {r} does not fit an operand")) }
@@ -146,8 +146,8 @@ impl<L: Lang> Out<'_, L> {
                 let by = match (self.type_of(*source), self.usual) {
                     (Type::Int, _) => Const::Int(i64::from(*by)),
                     (Type::Int32, _) => Const::Int32(*by),
-                    (Type::Float32, _) => Const::Float32(*by as f32),
-                    (Type::Num, _) | (_, Number::Double) => Const::Num(f64::from(*by)),
+                    (Type::Float32, _) => Const::Float32(float_step(*by) as f32),
+                    (Type::Num, _) | (_, Number::Double) => Const::Num(float_step(*by)),
                     (_, Number::Int) => Const::Int(i64::from(*by)),
                     (_, Number::Int32) => Const::Int32(*by),
                 };
@@ -251,6 +251,13 @@ impl<L: Lang> Out<'_, L> {
                 self.last_term = false;
                 self.b.here(skip).map_err(|e| Emit::Error(e.to_string()))?;
             }
+            Op::BranchNil { test, when, empty, to } if *to <= i => {
+                let flags = if *empty { NIL_NULL as u8 } else { 0 };
+                let skip = self.b.cmp_jump(B::JumpIfNil, byte(*test)?, flags, *when);
+                self.goto(i, *to);
+                self.last_term = false;
+                self.b.here(skip).map_err(|e| Emit::Error(e.to_string()))?;
+            }
             Op::BranchCompare { op, lhs, rhs, when, to } if *to <= i => {
                 let Some((_, code)) = compare(*op) else { return Ok(false) };
                 let skip = self.b.cmp_jump(code, byte(*lhs)?, byte(*rhs)?, *when);
@@ -265,6 +272,10 @@ impl<L: Lang> Out<'_, L> {
             Op::BranchCompare { op, lhs, rhs, when, to } => {
                 let Some((_, code)) = compare(*op) else { return Ok(false) };
                 self.branch_to(code, byte(*lhs)?, Some((byte(*rhs)?, !*when)), *to)?;
+            }
+            Op::BranchNil { test, when, empty, to } => {
+                let flags = if *empty { NIL_NULL as u8 } else { 0 };
+                self.branch_to(B::JumpIfNil, byte(*test)?, Some((flags, !*when)), *to)?;
             }
             Op::Line { .. } => {}
             _ => return Ok(false),

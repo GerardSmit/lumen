@@ -196,24 +196,29 @@ pub fn float_floor_mod(fb: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Valu
 /// as the integer remainder does it (a zero result has the sign of the dividend). Anything
 /// else continues at `miss`.
 pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> Value {
-    let xi = fb.convert(ConvOp::ToSintSat, Type::I64, x);
-    let yi = fb.convert(ConvOp::ToSintSat, Type::I64, y);
-    let xb = fb.convert(ConvOp::FromSint, Type::F64, xi);
-    let yb = fb.convert(ConvOp::FromSint, Type::F64, yi);
-    let zero = fb.iconst(Type::I64, 0);
-    let xexact = fb.fcmp(FloatCC::Eq, xb, x);
-    let yexact = fb.fcmp(FloatCC::Eq, yb, y);
-    let xr = exact_range(fb, xi);
-    let yr = exact_range(fb, yi);
-    let ynz = fb.icmp(IntCC::Ne, yi, zero);
-    let ok = all(fb, &[xexact, yexact, xr, yr, ynz]);
-    fb.guard(ok, miss);
+    // Prove the conversion safe before issuing it. This avoids two
+    // saturating conversions and their NaN and overflow fixups.
+    let limit = fb.f64const(EXACT as f64);
+    let zero = fb.f64const(0.0);
+    let mut tests = vec![fb.fcmp(FloatCC::Ne, y, zero)];
+    let pair = [x, y].map(|v| (v, fb.func.exact_i32_source(v)));
+    for (v, source) in pair {
+        if source.is_some() { continue; }
+        let magnitude = fb.unary(UnaryOp::Fabs, v);
+        tests.push(fb.fcmp(FloatCC::Le, magnitude, limit));
+        let integer = fb.unary(UnaryOp::Trunc, v);
+        tests.push(fb.fcmp(FloatCC::Eq, v, integer));
+    }
+    let safe = all(fb, &tests);
+    fb.guard(safe, miss);
+    let [xi, yi] = pair.map(|(v, source)| match source {
+        Some(i) => fb.convert(ConvOp::Sext, Type::I64, i),
+        None => fb.convert(ConvOp::ToSint, Type::I64, v),
+    });
     let r = fb.binary(BinaryOp::Srem, xi, yi);
     let rf = fb.convert(ConvOp::FromSint, Type::F64, r);
-    let z0 = fb.f64const(0.0);
-    let signed_zero = fb.binary(BinaryOp::Fcopysign, z0, x);
-    let is_zero = fb.icmp(IntCC::Eq, r, zero);
-    fb.select(is_zero, signed_zero, rf)
+    // Srem already takes the dividend's sign except for exact multiples.
+    fb.binary(BinaryOp::Fcopysign, rf, x)
 }
 
 // ---- numbers and integers -----------------------------------------------------------------
@@ -277,6 +282,63 @@ pub fn float_truth(fb: &mut FunctionBuilder<'_>, x: Value, nan_is_false: bool) -
         fb.fcmp(FloatCC::Gt, size, zero)
     } else {
         fb.fcmp(FloatCC::Ne, x, zero)
+    }
+}
+
+/// The value of `ToJsInt32` of `v` that is plain from where `v` comes from.
+fn plain_i32(fb: &mut FunctionBuilder<'_>, v: Value) -> Option<Value> {
+    use lumen_codegen::{eval, InstData, ValueDef};
+    if let Some(bits) = fb.func.i32_roundtrip(v, ConvOp::ToJsInt32) { return Some(bits); }
+    let ValueDef::Result(inst, 0) = fb.func.values[fb.func.resolve(v).index()].def else { return None };
+    let InstData::F64const { bits } = *fb.func.inst(inst) else { return None };
+    let n = eval::convert(ConvOp::ToJsInt32, Type::F64, Type::I32, bits)?;
+    Some(fb.iconst(Type::I32, n as i32 as i64))
+}
+
+/// Truncate a double modulo 2^32 in one instruction, whose usual case every backend makes short.
+pub fn to_int32(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
+    plain_i32(fb, v).unwrap_or_else(|| fb.convert(ConvOp::ToJsInt32, Type::I32, v))
+}
+
+/// The number the low 32 bits of the product of two doubles taken as 32-bit integers are.
+pub fn wrapping_mul(fb: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Value {
+    let z = fb.binary(BinaryOp::Imul, x, y);
+    fb.convert(ConvOp::FromSint, Type::F64, z)
+}
+
+/// [`to_int32`] with the usual case apart. In range a single signed conversion
+/// followed by the low word suffices. Keep the full reduction for large
+/// magnitudes, infinities and NaNs off the hot path.
+pub fn wrapping_i32(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
+    if let Some(known) = plain_i32(fb, v) {
+        return known;
+    }
+    let fits = magnitude_below(fb, v, 9223372036854775808.0);
+    let (fast, slow, join) = (fb.create_block(), fb.create_block(), fb.create_block());
+    let result = fb.append_block_param(join, Type::I32);
+    fb.brif(fits, fast, &[], slow, &[]);
+    fb.switch_to_block(fast);
+    let i = fb.convert(ConvOp::ToSint, Type::I64, v);
+    let low = fb.convert(ConvOp::Wrap, Type::I32, i);
+    fb.jump(join, &[low]);
+    fb.switch_to_block(slow);
+    fb.mark_cold();
+    let wrapped = fb.convert(ConvOp::ToJsInt32, Type::I32, v);
+    fb.jump(join, &[wrapped]);
+    fb.switch_to_block(join);
+    result
+}
+
+/// The corresponding bit operation on unboxed words of either width.
+pub fn bits_op(op: super::Int32Op) -> BinaryOp {
+    use super::Int32Op;
+    match op {
+        Int32Op::And => BinaryOp::Band,
+        Int32Op::Or => BinaryOp::Bor,
+        Int32Op::Xor => BinaryOp::Bxor,
+        Int32Op::Shl => BinaryOp::Ishl,
+        Int32Op::Shr => BinaryOp::Sshr,
+        Int32Op::UShr => BinaryOp::Ushr,
     }
 }
 

@@ -144,6 +144,12 @@ impl VarMap {
     pub(crate) fn generation(&self) -> u32 {
         self.generation.get()
     }
+    /// Where [`generation`](Self::generation) lives, for native code that checks it.
+    #[inline]
+    #[cfg(feature = "jit")]
+    pub(crate) fn generation_ptr(&self) -> *const u32 {
+        self.generation.as_ptr()
+    }
     #[inline]
     fn bump(&self) {
         if self.observed.get() {

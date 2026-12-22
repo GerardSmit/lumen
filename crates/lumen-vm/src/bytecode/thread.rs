@@ -4,7 +4,7 @@
 
 #[cfg(feature = "jit")]
 use super::jit::{self, Outcome};
-use super::run::{dispatch, enter, native_sync, ret_move, Exit};
+use super::run::{dispatch, eager, enter, enter_quick, native_sync, ret_move, write_callee, Exit};
 #[cfg(feature = "jit")]
 use super::run::{finish_native, other, pop_return};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
@@ -116,6 +116,8 @@ pub struct Thread<L: Lang> {
     /// loops, which hold their instruction pointers).
     pub(super) loop_stop: u32,
     pub(super) debug: super::debug::ThreadDebug,
+    /// Frames that [`Op::Raise`](super::Op::Raise) moved up: the depth of each and by how much.
+    pub(super) raised: Vec<(u32, u32)>,
 }
 
 impl<L: Lang> Default for Thread<L> {
@@ -157,6 +159,7 @@ impl<L: Lang> Thread<L> {
             entry_budget: crate::exec::tier::ENTRY_BUDGET,
             loop_stop: 0,
             debug: Default::default(),
+            raised: Vec::new(),
         }
     }
 
@@ -272,6 +275,22 @@ impl<L: Lang> Thread<L> {
         &self.stack[i]
     }
 
+    /// The instruction that the innermost frame is past calls `c`, though it is no call.
+    #[cfg(feature = "jit")]
+    pub fn note_callee(&self, c: &Closure<L>) {
+        if let Some(f) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {
+            f.proto().jit.note_callee::<L>((f.pc as usize).saturating_sub(1), &c.proto);
+        }
+    }
+
+    /// The instruction that the innermost frame is past called the native `f`, though it is no call.
+    #[cfg(feature = "jit")]
+    pub fn note_native(&self, lang: &L, f: &L::Value) {
+        if let Some(frame) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {
+            frame.proto().jit.note_use::<L>((frame.pc as usize).saturating_sub(1), lang, f);
+        }
+    }
+
     /// The arguments of a native call.
     pub fn args(&self, call: &NativeCall) -> &[L::Value] {
         &self.stack[call.first()..call.first() + call.nargs]
@@ -321,7 +340,7 @@ impl<L: Lang> Thread<L> {
     }
 
     /// Slots `lo..hi` whatever the floor: the registers of a frame a frame hook
-    /// ([`Lang::frame_enter`] / [`Lang::frame_leave`]) works on.
+    /// ([`Lang::frame_enter`] / [`Lang::frame_leave`]) or [`Lang::next_value`] works on.
     pub fn window_mut(&mut self, lo: usize, hi: usize) -> &mut [L::Value] {
         self.ensure(hi);
         &mut self.stack[lo..hi]
@@ -426,10 +445,28 @@ impl<L: Lang> Thread<L> {
         unsafe { enter(lang, self, c, 0, args.len(), -1) }.map(|_| ())
     }
 
+    /// Put register 0 of the innermost frame back where its entry placed it, when a throw left it
+    /// raised, and forget raises of frames that are gone.
+    pub(super) fn settle(&mut self) {
+        let depth = self.frames.len() as u32;
+        while let Some(&(at, by)) = self.raised.last() {
+            if at < depth {
+                break;
+            }
+            self.raised.pop();
+            if at == depth {
+                if let Some(f) = self.frames.last_mut() {
+                    f.base -= by;
+                }
+            }
+        }
+    }
+
     /// Drop frames, handlers and values (a coroutine that will not run again).
     pub fn reset(&mut self) {
         self.frames.clear();
         self.handlers.clear();
+        self.raised.clear();
         self.clear(0, self.stack.len());
         self.top = 0;
         self.floor = 0;
@@ -512,6 +549,33 @@ pub fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::V
     let floor = th.floor;
     let r = invoke(lang, th, at, args.len());
     th.floor = floor;
+    r
+}
+
+/// [`call1`] with `receiver` in the slot below the callee, where a language with
+/// [`Lang::CALL_RECEIVER`] keeps it.
+pub fn call1_on<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    receiver: L::Value,
+    f: L::Value,
+    args: impl ExactSizeIterator<Item = L::Value>,
+) -> Result<L::Value, L::Value> {
+    let below = th.call_base();
+    let (at, nargs) = (below + 1, args.len());
+    th.ensure(at + 1 + nargs);
+    th.stack[below] = receiver;
+    th.stack[at] = f;
+    for (slot, a) in th.stack[at + 1..].iter_mut().zip(args) {
+        *slot = a;
+    }
+    th.top = at + 1 + nargs;
+    let floor = th.floor;
+    let r = invoke(lang, th, at, nargs);
+    th.floor = floor;
+    let r = r.map(|r| if r.n == 0 { Default::default() } else { std::mem::take(&mut th.stack[r.start]) });
+    th.clear(below, th.top.max(at + 1).min(th.stack.len()));
+    th.top = below;
     r
 }
 
@@ -602,9 +666,19 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     return fail(th, e);
                 }
                 // SAFETY: slot `func` holds the closure.
-                let nat = match unsafe { enter(lang, th, c, func, nargs, -1) } {
-                    Ok(nat) => nat,
-                    Err(e) => return fail(th, e),
+                let nat = unsafe {
+                    let slot = th.stack.as_mut_ptr().add(func);
+                    let eager = eager(lang);
+                    if enter_quick::<L, false>(lang, th, c, slot, nargs, -1, None, eager) {
+                        false
+                    } else if enter_quick::<L, true>(lang, th, c, slot, nargs, -1, None, eager) {
+                        true
+                    } else {
+                        match enter(lang, th, c, func, nargs, -1) {
+                            Ok(nat) => nat,
+                            Err(e) => return fail(th, e),
+                        }
+                    }
                 };
                 let stop = th.frames.len() - 1;
                 th.nest += 1;
@@ -625,6 +699,11 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     Err(e) => return fail(th, e),
                 }
             }
+            Callee::Shell => {
+                if let Err(e) = write_callee(lang, th, func, nargs) {
+                    return fail(th, e);
+                }
+            }
             Callee::Other => {
                 th.floor = func + 1;
                 th.top = func + 1 + nargs;
@@ -634,6 +713,17 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     Err(e) => return fail(th, e),
                 }
             }
+        }
+    }
+}
+
+impl<L: Lang> Thread<L> {
+    /// The native that the innermost frame called made `turns` turns of a loop over a callback
+    /// (see `TierCounters::looped`).
+    pub fn native_looped(&self, turns: u32) {
+        if let Some(f) = self.frames.last() {
+            let p: &Proto<L> = f.proto();
+            p.tier.looped(turns, p.code.len());
         }
     }
 }
@@ -657,7 +747,6 @@ pub(super) fn call_at<L: Lang>(
                 // SAFETY: slot `func` holds the closure.
                 let nat = unsafe { enter(lang, th, c, func, nargs, want) }.map_err(|e| (e, true))?;
                 let stop = th.frames.len() - 1;
-                let mut pending = None;
                 if nat {
                     // Run the callee's native code here; the dispatch loop only finishes what it
                     // leaves (a resume exit or a throw). It runs as a nested loop: natives it calls
@@ -665,30 +754,9 @@ pub(super) fn call_at<L: Lang>(
                     th.nest += 1;
                     let out = jit::run(lang, th, 0);
                     th.nest -= 1;
-                    match out {
-                        Outcome::Return(src, n) => {
-                            // SAFETY: the callee frame is innermost; its results are in the stack.
-                            let (f, count) = unsafe { pop_return(lang, th, src, n) };
-                            th.top = f.func as usize + count;
-                            return Ok(());
-                        }
-                        Outcome::Returned(func, count) => {
-                            th.top = func + count;
-                            return Ok(());
-                        }
-                        Outcome::Resume => {}
-                        Outcome::Throw(e, at, raised) => pending = Some((e, at, raised)),
-                        Outcome::Suspend(_) => unreachable!("nested native code does not suspend"),
-                    }
+                    return ended(lang, th, stop, out);
                 }
-                th.nest += 1;
-                let r = dispatch(lang, th, stop, pending, false);
-                th.nest -= 1;
-                return match r {
-                    Ok(Exit::Return(_)) => Ok(()),
-                    Ok(Exit::Suspend(_)) => unreachable!("nested loops do not suspend"),
-                    Err(e) => Err((e, false)),
-                };
+                return interpret(lang, th, stop, None);
             }
             Callee::Native => match native_sync(lang, th, func, nargs) {
                 Ok(NativeRet::Return(n)) => {
@@ -699,6 +767,7 @@ pub(super) fn call_at<L: Lang>(
                 Ok(NativeRet::Yield(_)) => return Err((lang.vm_error(VmError::YieldOutside), true)),
                 Err(e) => return Err((e, true)),
             },
+            Callee::Shell => write_callee(lang, th, func, nargs).map_err(|e| (e, true))?,
             Callee::Other => match other(lang, th, func, nargs) {
                 Ok(CallOther::Return(n)) => {
                     // SAFETY: as above.
@@ -710,6 +779,62 @@ pub(super) fn call_at<L: Lang>(
             },
         }
     }
+}
+
+/// Run the frame at `stop` to its end in the interpreter, from where the innermost frame is.
+fn interpret<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    stop: usize,
+    pending: Option<(L::Value, usize, bool)>,
+) -> Result<(), (L::Value, bool)> {
+    th.nest += 1;
+    let r = dispatch(lang, th, stop, pending, false);
+    th.nest -= 1;
+    match r {
+        Ok(Exit::Return(_)) => Ok(()),
+        Ok(Exit::Suspend(_)) => unreachable!("nested loops do not suspend"),
+        Err(e) => Err((e, false)),
+    }
+}
+
+/// The native code of the frame at `stop` ended with `out`: run what is left of it.
+fn ended<L: Lang>(lang: &mut L, th: &mut Thread<L>, stop: usize, out: Outcome<L::Value>) -> Result<(), (L::Value, bool)> {
+    match out {
+        Outcome::Return(src, n) => {
+            // SAFETY: the callee frame is innermost; its results are in the stack.
+            let (f, count) = unsafe { pop_return(lang, th, src, n) };
+            th.top = f.func as usize + count;
+            Ok(())
+        }
+        Outcome::Returned(func, count) => {
+            th.top = func + count;
+            Ok(())
+        }
+        Outcome::Resume => interpret(lang, th, stop, None),
+        Outcome::Throw(e, at, raised) => interpret(lang, th, stop, Some((e, at, raised))),
+        Outcome::Suspend(_) => unreachable!("nested native code does not suspend"),
+    }
+}
+
+/// Run the frame at `stop` to its end, as [`call_at`] does. Native code called it directly, and its
+/// own left with `word`, `jf` its frame.
+#[cfg(feature = "jit")]
+pub(super) fn land<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    jf: &mut jit::Frame<L>,
+    word: u64,
+    stop: usize,
+) -> Result<(), (L::Value, bool)> {
+    let mut again = 0;
+    let mut out = jit::left(lang, th, jf, word, None, &mut again);
+    if again != 0 {
+        th.nest += 1;
+        out = jit::run(lang, th, again);
+        th.nest -= 1;
+    }
+    ended(lang, th, stop, out)
 }
 
 fn native_rets<L: Lang>(th: &mut Thread<L>, func: usize, n: usize) -> Rets {

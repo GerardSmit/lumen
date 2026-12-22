@@ -1,6 +1,8 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
 use super::*;
+#[cfg(feature = "compiler")]
+use crate::bytecode::walk::Walk;
 use lumen_common::buffer::{BufferError, ByteStore, StoreSlot};
 
 pub(super) fn install_shared_array_buffer(it: &mut Interp) {
@@ -205,7 +207,7 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
             return Err(i.make_error("RangeError", "SharedArrayBuffer allocation too large"));
         }
         let bp = Gc::as_ptr(&obj) as usize;
-        i.gc_pin(&obj);
+        i.gc_track(&obj);
         let store = match max {
             Some(max) => ByteStore::metadata_only(len).with_max_len(max as usize),
             None => ByteStore::metadata_only(len),
@@ -335,7 +337,7 @@ pub(crate) fn array_buffer_from_vec(i: &mut Interp, bytes: Vec<u8>) -> Value {
 pub(crate) fn array_buffer_from_store(i: &mut Interp, store: StoreSlot) -> (Value, usize) {
     let obj = Object::new(i.extra_protos.get("ArrayBuffer").cloned());
     let p = Gc::as_ptr(&obj) as usize;
-    i.gc_pin(&obj);
+    i.gc_track(&obj);
     // byteLength/detached derive from the side table; only max/resizable need stored slots, hidden
     // behind NUL-prefixed keys and surfaced through prototype accessor getters.
     let max = (store.max_len() as u64).min(9007199254740991);
@@ -346,6 +348,8 @@ pub(crate) fn array_buffer_from_store(i: &mut Interp, store: StoreSlot) -> (Valu
 }
 
 fn make_array_buffer(i: &mut Interp, byte_len: usize) -> (Value, usize) {
+    // (What the last one held may serve this one.)
+    i.release_dead();
     array_buffer_from_store(i, ByteStore::zeroed(byte_len).into())
 }
 
@@ -634,7 +638,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         }
         let len = n as usize;
         let p = Gc::as_ptr(&obj) as usize;
-        i.gc_pin(&obj);
+        i.gc_track(&obj);
         i.array_buffers
             .insert(p, new_store(len, max.map(|m| m as usize)).into());
         set_internal(
@@ -822,21 +826,14 @@ fn ta_sort_compare(
 /// A stable merge sort that propagates a throwing comparefn.
 fn ta_merge_sort(
     i: &mut Interp,
-    vals: &mut [Value],
+    vals: &mut Vec<Value>,
     cmp: &Value,
     is_bigint: bool,
 ) -> Result<(), Value> {
-    let mut prepared = cmp
-        .is_callable()
-        .then(|| crate::bytecode::PreparedCall::new(i, cmp.clone(), Value::Undefined));
-    let result = lumen_common::sort::try_sort_by(vals, |a, b| match &mut prepared {
-        Some(f) => ab(f.greater(i, a, b)),
-        None => Ok(ta_sort_compare(i, a, b, cmp, is_bigint)? > 0),
-    });
-    if let Some(f) = prepared {
-        f.finish(i);
+    if cmp.is_callable() {
+        return super::array_fast::sort_by_callback(i, vals, cmp);
     }
-    result
+    lumen_common::sort::try_sort_by(vals, |a, b| Ok(ta_sort_compare(i, a, b, cmp, is_bigint)? > 0))
 }
 
 /// ToIntegerOrInfinity then clamp to a relative index in `[0, len]` (negatives count from the end).
@@ -893,6 +890,10 @@ fn ta_native(
             require_cb(i)?;
             let mut f = crate::bytecode::PreparedCall::new(i, cb.clone(), this_arg.clone());
             for k in 0..len {
+                #[cfg(feature = "compiler")]
+                if f.walks(i, Walk::ForEach, this.as_obj(), len - k) {
+                    return f.walk(i, this, k, len, Value::Undefined, Value::Undefined);
+                }
                 let v = i.ta_read(&info, k);
                 f.call3(i, v, Value::Num(k as f64), this)?;
             }
@@ -902,6 +903,10 @@ fn ta_native(
             require_cb(i)?;
             let mut f = crate::bytecode::PreparedCall::new(i, cb.clone(), this_arg.clone());
             for k in 0..len {
+                #[cfg(feature = "compiler")]
+                if f.walks(i, Walk::Every, this.as_obj(), len - k) {
+                    return f.walk(i, this, k, len, Value::Undefined, Value::Undefined);
+                }
                 let v = i.ta_read(&info, k);
                 let r = f.call3(i, v, Value::Num(k as f64), this)?;
                 if !i.to_boolean(&r) {
@@ -914,6 +919,10 @@ fn ta_native(
             require_cb(i)?;
             let mut f = crate::bytecode::PreparedCall::new(i, cb.clone(), this_arg.clone());
             for k in 0..len {
+                #[cfg(feature = "compiler")]
+                if f.walks(i, Walk::Some, this.as_obj(), len - k) {
+                    return f.walk(i, this, k, len, Value::Undefined, Value::Undefined);
+                }
                 let v = i.ta_read(&info, k);
                 let r = f.call3(i, v, Value::Num(k as f64), this)?;
                 if i.to_boolean(&r) {
@@ -933,6 +942,10 @@ fn ta_native(
                 (0..len).collect()
             };
             for k in order {
+                #[cfg(feature = "compiler")]
+                if !reverse && f.walks(i, if want_value { Walk::Find } else { Walk::FindIndex }, this.as_obj(), len - k) {
+                    return f.walk(i, this, k, len, Value::Undefined, Value::Undefined);
+                }
                 let v = i.ta_read(&info, k);
                 let r = f.call3(i, v.clone(), Value::Num(k as f64), this)?;
                 if i.to_boolean(&r) {
@@ -949,15 +962,15 @@ fn ta_native(
             require_cb(i)?;
             let mut f = crate::bytecode::PreparedCall::new(i, cb.clone(), this_arg.clone());
             let new_ta = ta_species_create(i, this, info.kind, &[Value::Num(len as f64)], true)?;
-            let new_info = map_ptr(&new_ta)
-                .and_then(|p| i.typed_arrays.get(&p).copied())
-                .ok_or_else(|| {
-                    i.make_error("TypeError", "map: species did not return a TypedArray")
-                })?;
+            let new_info = ta_info_of(i, &new_ta)?;
             for k in 0..len {
+                #[cfg(feature = "compiler")]
+                if f.walks(i, Walk::Map, this.as_obj(), len - k) {
+                    return f.walk(i, this, k, len, new_ta, Value::Undefined);
+                }
                 let v = i.ta_read(&info, k);
                 let mapped = f.call3(i, v, Value::Num(k as f64), this)?;
-                ab(i.ta_store(&new_info, k, &mapped))?;
+                put(i, &new_ta, &new_info, k, &mapped)?;
             }
             Ok(new_ta)
         })()),
@@ -974,11 +987,7 @@ fn ta_native(
             }
             let new_ta =
                 ta_species_create(i, this, info.kind, &[Value::Num(kept.len() as f64)], true)?;
-            let new_info = map_ptr(&new_ta)
-                .and_then(|p| i.typed_arrays.get(&p).copied())
-                .ok_or_else(|| {
-                    i.make_error("TypeError", "filter: species did not return a TypedArray")
-                })?;
+            let new_info = ta_info_of(i, &new_ta)?;
             for (n, v) in kept.iter().enumerate() {
                 ab(i.ta_store(&new_info, n, v))?;
             }
@@ -1004,6 +1013,10 @@ fn ta_native(
             let mut f = crate::bytecode::PreparedCall::new(i, cb.clone(), Value::Undefined);
             for step in start..len {
                 let k = at(step);
+                #[cfg(feature = "compiler")]
+                if !right && f.walks(i, Walk::Reduce, this.as_obj(), len - k) {
+                    return f.walk(i, this, k, len, acc, Value::Undefined);
+                }
                 let v = i.ta_read(&info, k);
                 acc = f.reduce(i, acc, v, k, this)?;
             }
@@ -1162,23 +1175,10 @@ fn ta_native(
                 .ok_or_else(|| i.make_error("TypeError", "TypedArray is out of bounds"))?;
             let start = start.min(curlen);
             let end = end.min(curlen);
-            if start < end {
-                let es = info.kind.elsize();
-                let mut pattern = [0u8; 8];
-                match &value {
-                    Value::BigInt(n) => info
-                        .kind
-                        .write_int(n.to_i128_wrapping(), &mut pattern[..es]),
-                    Value::Num(n) => info.kind.write(*n, &mut pattern[..es]),
-                    _ => unreachable!(),
-                }
-                let begin = info.offset + start * es;
-                let limit = info.offset + end * es;
-                i.with_buffer_bytes_mut(info.buffer, |buf| {
-                    if let Some(dst) = buf.get_mut(begin..limit) {
-                        lumen_common::scan::fill_pattern(dst, &pattern[..es]);
-                    }
-                });
+            match &value {
+                Value::Num(n) => fill_elements(i, &info, *n, start, end),
+                Value::BigInt(n) => fill_pattern(i, &info, start, end, |kind, out| kind.write_int(n.to_i128_wrapping(), out)),
+                _ => unreachable!(),
             }
             Ok(this.clone())
         })()),
@@ -1457,7 +1457,7 @@ fn it_array_method(i: &Interp, method: &str) -> Value {
 }
 macro_rules! ta_methods {
     ($($name:literal => $fname:ident),* $(,)?) => {
-        $(fn $fname(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
+        $(pub(super) fn $fname(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
             ta_delegate(i, &this, $name, a)
         })*
         const TA_METHODS: &[(&str, NativeFn)] = &[$(($name, $fname)),*];
@@ -1472,6 +1472,45 @@ ta_methods! {
     "slice" => tad_slice, "at" => tad_at, "keys" => tad_keys, "values" => tad_values,
     "entries" => tad_entries, "copyWithin" => tad_copywithin,
     "toReversed" => tad_toreversed, "toSorted" => tad_tosorted, "with" => tad_with,
+}
+
+/// Write `n` to the elements `start..end`, which exist, of a view of numbers.
+pub(super) fn fill_elements(i: &mut Interp, info: &TaInfo, n: f64, start: usize, end: usize) {
+    fill_pattern(i, info, start, end, |kind, out| kind.write(n, out));
+}
+
+fn fill_pattern(i: &mut Interp, info: &TaInfo, start: usize, end: usize, write: impl FnOnce(TaKind, &mut [u8])) {
+    if start >= end {
+        return;
+    }
+    let es = info.kind.elsize();
+    let mut pattern = [0u8; 8];
+    write(info.kind, &mut pattern[..es]);
+    let (begin, limit) = (info.offset + start * es, info.offset + end * es);
+    i.with_buffer_bytes_mut(info.buffer, |buf| {
+        if let Some(dst) = buf.get_mut(begin..limit) {
+            lumen_common::scan::fill_pattern(dst, &pattern[..es]);
+        }
+    });
+}
+
+/// The view `info` of the ArrayBuffer `buffer` as an object.
+///
+/// length / byteLength / byteOffset / buffer / BYTES_PER_ELEMENT are inherited accessors and
+/// constants, not own properties: the first three are computed in get_member, the buffer object is
+/// kept in a side table, and BYTES_PER_ELEMENT lives on the prototype.
+pub(super) fn make_view(i: &mut Interp, proto: Option<Gc>, info: TaInfo, buffer: Value) -> Gc {
+    let obj = Object::new(proto);
+    let p = Gc::as_ptr(&obj) as usize;
+    i.gc_track(&obj);
+    {
+        let b = obj.borrow();
+        b.unplain();
+        b.props.mark_view();
+    }
+    i.typed_arrays.insert(p, info);
+    i.ta_buffer.insert(p, buffer);
+    obj
 }
 
 fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, Value> {
@@ -1675,29 +1714,17 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
         },
         _ => i.extra_protos.get(kind.name()).cloned(),
     };
-    let obj = Object::new(proto);
-    let p = Gc::as_ptr(&obj) as usize;
-    i.gc_pin(&obj);
-    obj.borrow().ic_plain.set(false);
-    i.typed_arrays.insert(
-        p,
-        TaInfo {
-            buffer: buf_ptr,
-            offset,
-            len,
-            kind,
-            track,
-        },
-    );
-    // length / byteLength / byteOffset / buffer / BYTES_PER_ELEMENT are inherited accessors+constants,
-    // not own properties: length/byteLength/byteOffset are computed in get_member, the buffer object
-    // is kept in a side table, and BYTES_PER_ELEMENT lives on the prototype.
     let _ = es;
-    i.ta_buffer.insert(p, buf_val);
+    let info = TaInfo { buffer: buf_ptr, offset, len, kind, track };
+    let obj = make_view(i, proto, info, buf_val);
+    // A view that owns its memory is about to be indexed: compiled loops look it up on entry.
+    if args.first().and_then(map_ptr) != Some(buf_ptr) {
+        win_fill(i, &obj);
+    }
     Ok(Value::Obj(obj))
 }
 
-fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(super) fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let ptr = map_ptr(&this).ok_or_else(|| i.make_error("TypeError", "set on non-TypedArray"))?;
     let info = *i
         .typed_arrays
@@ -1773,7 +1800,7 @@ fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Undefined)
 }
 
-fn ta_subarray(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(super) fn ta_subarray(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let ptr =
         map_ptr(&this).ok_or_else(|| i.make_error("TypeError", "subarray on non-TypedArray"))?;
     let info = *i
@@ -1818,25 +1845,25 @@ fn ta_subarray(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Val
     )
 }
 
-macro_rules! ta_ctor {
-    ($name:ident, $kind:expr) => {
-        fn $name(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
-            ta_construct(i, a, $kind)
+macro_rules! ta_ctors {
+    ($($name:ident => $kind:ident),* $(,)?) => {
+        $(fn $name(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+            ta_construct(i, a, TaKind::$kind)
+        })*
+
+        /// The kind of the views that `f` constructs.
+        #[cfg(feature = "jit")]
+        pub(super) fn constructor_kind(f: NativeFn) -> Option<TaKind> {
+            $(if f as usize == $name as NativeFn as usize { return Some(TaKind::$kind); })*
+            None
         }
     };
 }
-ta_ctor!(ta_ctor_i8, TaKind::I8);
-ta_ctor!(ta_ctor_u8, TaKind::U8);
-ta_ctor!(ta_ctor_u8c, TaKind::U8Clamped);
-ta_ctor!(ta_ctor_i16, TaKind::I16);
-ta_ctor!(ta_ctor_u16, TaKind::U16);
-ta_ctor!(ta_ctor_i32, TaKind::I32);
-ta_ctor!(ta_ctor_u32, TaKind::U32);
-ta_ctor!(ta_ctor_f16, TaKind::F16);
-ta_ctor!(ta_ctor_f32, TaKind::F32);
-ta_ctor!(ta_ctor_f64, TaKind::F64);
-ta_ctor!(ta_ctor_i64, TaKind::I64);
-ta_ctor!(ta_ctor_u64, TaKind::U64);
+ta_ctors! {
+    ta_ctor_i8 => I8, ta_ctor_u8 => U8, ta_ctor_u8c => U8Clamped, ta_ctor_i16 => I16, ta_ctor_u16 => U16,
+    ta_ctor_i32 => I32, ta_ctor_u32 => U32, ta_ctor_f16 => F16, ta_ctor_f32 => F32, ta_ctor_f64 => F64,
+    ta_ctor_i64 => I64, ta_ctor_u64 => U64,
+}
 
 pub(super) fn install_typed_arrays(it: &mut Interp) {
     install_array_buffer(it);
@@ -2284,17 +2311,27 @@ fn ta_from(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> 
     if using_iter.is_callable() {
         // Iterable source: collect all values (reusing the already-fetched @@iterator), then
         // construct the target and fill it.
-        let items = ab(i.iterate_with(&source, using_iter))?;
+        let mut items = ab(i.iterate_with(&source, using_iter))?;
         let len_args = [Value::Num(items.len() as f64)];
         let ta = ab(i.construct(this, &len_args))?;
         let ta = ta_validate_created(i, ta, &len_args, true)?;
-        for (k, v) in items.into_iter().enumerate() {
-            let val = if mapfn.is_callable() {
-                ab(i.call(mapfn.clone(), this_arg.clone(), &[v, Value::Num(k as f64)]))?
-            } else {
-                v
+        let info = ta_info_of(i, &ta)?;
+        let mut f = mapfn.is_callable().then(|| crate::bytecode::PreparedCall::new(i, mapfn, this_arg));
+        for k in 0..items.len() {
+            let val = match &mut f {
+                Some(f) => {
+                    #[cfg(feature = "compiler")]
+                    if f.walks(i, Walk::From, None, items.len() - k) {
+                        let len = items.len();
+                        let list = i.make_array(items);
+                        return f.walk(i, &list, k, len, ta, Value::Undefined);
+                    }
+                    let v = std::mem::take(&mut items[k]);
+                    ab(f.call(i, &mut [v, Value::Num(k as f64)]))?
+                }
+                None => std::mem::take(&mut items[k]),
             };
-            ab(i.set_elem_slow(&ta, &Value::Num(k as f64), val))?;
+            put(i, &ta, &info, k, &val)?;
         }
         return Ok(ta);
     }
@@ -2305,16 +2342,38 @@ fn ta_from(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> 
     let len_args = [Value::Num(len as f64)];
     let ta = ab(i.construct(this, &len_args))?;
     let ta = ta_validate_created(i, ta, &len_args, true)?;
+    let info = ta_info_of(i, &ta)?;
+    let mut f = mapfn.is_callable().then(|| crate::bytecode::PreparedCall::new(i, mapfn, this_arg));
     for k in 0..len {
-        let v = ab(i.get_elem_slow(&src, &Value::Num(k as f64)))?;
-        let val = if mapfn.is_callable() {
-            ab(i.call(mapfn.clone(), this_arg.clone(), &[v, Value::Num(k as f64)]))?
-        } else {
-            v
-        };
-        ab(i.set_elem_slow(&ta, &Value::Num(k as f64), val))?;
+        #[cfg(feature = "compiler")]
+        if f.as_mut().is_some_and(|f| f.walks(i, Walk::From, None, len - k)) {
+            let Some(mut f) = f else { break };
+            return f.walk(i, &src, k, len, ta, Value::Undefined);
+        }
+        let mut val = ab(i.get_elem_slow(&src, &Value::Num(k as f64)))?;
+        if let Some(f) = &mut f {
+            val = ab(f.call(i, &mut [val, Value::Num(k as f64)]))?;
+        }
+        put(i, &ta, &info, k, &val)?;
     }
     Ok(ta)
+}
+
+/// Set element `k` of the view `ta`.
+#[inline]
+fn put(i: &mut Interp, ta: &Value, info: &TaInfo, k: usize, v: &Value) -> Result<(), Value> {
+    if let (Value::Obj(o), Value::Num(n)) = (ta, v) {
+        if win_set(o, k, *n) || win_fill(i, o) && win_set(o, k, *n) {
+            return Ok(());
+        }
+    }
+    ab(i.ta_store(info, k, v))
+}
+
+/// What the view `ta` is of.
+fn ta_info_of(i: &mut Interp, ta: &Value) -> Result<TaInfo, Value> {
+    let info = map_ptr(ta).and_then(|p| i.typed_arrays.get(&p).copied());
+    info.ok_or_else(|| i.make_error("TypeError", "not a TypedArray"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2323,25 +2382,20 @@ fn ta_from(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> 
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
-// Element window: a small direct-mapped table of the TypedArrays read and written by index, so an
-// element access is a table hit and a bounds check instead of two hash lookups. Compiled code
-// reads the same table (`bytecode::shared::emit::layout`), so its layout is `repr(C)` and the
-// table lives at a fixed address per thread.
+// What a TypedArray remembers of its elements: the object of a view read or written by index holds
+// a record of it (`Callable::View`), so an element access is a bounds check instead of two hash
+// lookups. Compiled code reads the same record (`bytecode::shared::emit::layout`).
 //
-// An entry names the view (`obj`), the shared store of its buffer, the byte range the view needs
+// A record names the shared store of the view's buffer, the byte range the view needs
 // (`off..end`), its element count and kind. The store's own length, borrow state and lends are
-// checked on every access, so a resize, detach or lent buffer never needs an invalidation; the
-// table is cleared whenever a `typed_arrays` / `array_buffers` entry changes identity (see
-// `Interp::ta_cache_clear`). Length-tracking views, shared buffers and BigInt / Float16 kinds are
-// never entered.
+// checked on every access, so a resize, detach or lent buffer never needs an invalidation; when a
+// `typed_arrays` / `array_buffers` entry changes identity the records of its views go
+// (`win_forget`, `win_forget_buffer`). Length-tracking views, shared buffers and BigInt / Float16
+// kinds have none.
 // ---------------------------------------------------------------------------------------------
 
-pub(crate) const TA_WIN_SLOTS: usize = 16;
-
-#[repr(C, align(64))]
-pub(crate) struct TaWin {
-    /// The view's object pointer; 0 for an empty entry.
-    pub(crate) obj: usize,
+#[derive(Clone)]
+pub struct TaWin {
     pub(crate) store: *const ByteStore,
     /// Byte offset of element 0 in the store.
     pub(crate) off: usize,
@@ -2353,35 +2407,58 @@ pub(crate) struct TaWin {
     #[allow(dead_code)]
     pub(crate) code: u8,
     kind: crate::value::TaKind,
+    /// Whether `length` is `len` (read by compiled code).
+    #[cfg(feature = "jit")]
+    pub(crate) proof: *const crate::interpreter::ta_meta::LengthProof,
     /// Keeps `store` alive.
-    owner: Option<std::rc::Rc<ByteStore>>,
+    _owner: std::rc::Rc<ByteStore>,
 }
 
 impl TaWin {
-    const EMPTY: TaWin = TaWin {
-        obj: 0,
-        store: std::ptr::null(),
-        off: 0,
-        end: 0,
-        len: 0,
-        code: 0,
-        kind: crate::value::TaKind::U8,
-        owner: None,
-    };
+    /// A record of no elements.
+    #[cfg(feature = "jit")]
+    pub(crate) fn empty() -> TaWin {
+        let owner = std::rc::Rc::new(ByteStore::new(Vec::new()));
+        TaWin {
+            store: std::rc::Rc::as_ptr(&owner),
+            off: 0,
+            end: 0,
+            len: 0,
+            code: 0,
+            kind: crate::value::TaKind::U8,
+            proof: &crate::interpreter::ta_meta::NO_PROOF,
+            _owner: owner,
+        }
+    }
 }
 
-thread_local! {
-    static TA_WIN: std::cell::UnsafeCell<[TaWin; TA_WIN_SLOTS]> =
-        const { std::cell::UnsafeCell::new([const { TaWin::EMPTY }; TA_WIN_SLOTS]) };
-}
-
-/// The entry an object pointer maps to.
+/// `f` of the record of the view `o`, if it has one.
 #[inline(always)]
-pub(crate) fn win_slot(obj: usize) -> usize {
-    ((obj >> 4) ^ (obj >> 8)) & (TA_WIN_SLOTS - 1)
+fn win_with<R>(o: &Gc, f: impl FnOnce(&TaWin) -> Option<R>) -> Option<R> {
+    // SAFETY: `f` only reads and writes elements, which borrows no object.
+    match unsafe { &o.try_borrow_unguarded().ok()?.call } {
+        Callable::View(w) => f(w),
+        _ => None,
+    }
 }
 
-/// The element kinds the window serves, numbered for compiled code; `None` for the others.
+/// Drop the record of `o`: what it views, or where, changed.
+pub(crate) fn win_forget(o: &Gc) {
+    if matches!(o.borrow().call, Callable::View(_)) {
+        o.borrow_mut().call = Callable::None;
+    }
+}
+
+/// Drop the records of the views of the buffer at `buffer`.
+pub(crate) fn win_forget_buffer(i: &Interp, buffer: usize) {
+    for (&view, _) in i.typed_arrays.iter().filter(|(_, info)| info.buffer == buffer) {
+        if let Some(o) = i.side_object(view) {
+            win_forget(&o);
+        }
+    }
+}
+
+/// The element kinds that have records, numbered for compiled code; `None` for the others.
 pub(crate) fn win_code(kind: crate::value::TaKind) -> Option<u8> {
     use crate::value::TaKind as K;
     Some(match kind {
@@ -2398,53 +2475,15 @@ pub(crate) fn win_code(kind: crate::value::TaKind) -> Option<u8> {
     })
 }
 
-/// The address of the first entry, for compiled code.
-#[cfg(feature = "jit")]
-pub(crate) fn win_addr() -> usize {
-    TA_WIN.with(|w| w.get() as usize)
-}
-
-/// Empty the table (the owners of its entries are released).
-pub(crate) fn win_clear() {
-    let _ = TA_WIN.try_with(|w| {
-        // SAFETY: the table is only touched from this thread by the functions of this section,
-        // and none of them runs while another holds a reference into it.
-        let w = unsafe { &mut *w.get() };
-        for e in w.iter_mut() {
-            *e = TaWin::EMPTY;
-        }
-    });
-}
-
-/// Clears the table when the interpreter that owns it is created or dropped, so entries of a
-/// finished interpreter never match an object of the next one on this thread.
-pub(crate) struct WinGuard;
-
-impl Default for WinGuard {
-    fn default() -> WinGuard {
-        win_clear();
-        WinGuard
-    }
-}
-
-impl Drop for WinGuard {
-    fn drop(&mut self) {
-        win_clear();
-    }
-}
-
-/// `o[idx]` for a cached view and an index below its length: the element as a Number. `None`
-/// when `o` is not cached or the store is not quietly readable (take the generic path).
+/// `o[idx]` for a view with a record and an index below its length: the element as a Number. `None`
+/// when `o` has none or the store is not quietly readable (take the generic path).
 #[inline]
 pub(crate) fn win_get(o: &Gc, idx: usize) -> Option<Value> {
-    let p = Gc::as_ptr(o) as usize;
-    TA_WIN.with(|w| {
-        // SAFETY: see `win_clear`.
-        let e = unsafe { &(*w.get())[win_slot(p)] };
-        if e.obj != p || idx >= e.len {
+    win_with(o, |e| {
+        if idx >= e.len {
             return None;
         }
-        // SAFETY: a live entry's `owner` keeps the store alive.
+        // SAFETY: the record keeps the store alive.
         let st = unsafe { &*e.store };
         if st.len() < e.end || !st.quiet_for_read() {
             return None;
@@ -2457,22 +2496,91 @@ pub(crate) fn win_get(o: &Gc, idx: usize) -> Option<Value> {
     })
 }
 
-/// `o[idx] = n` for a cached view and an index below its length, converting `n` as the element
-/// kind does. `false` (nothing written) when `o` is not cached or the store is not quietly
+/// [`win_get`] of element `n` as a number, with the [`win_code`] of the elements, calling nothing.
+#[inline(always)]
+pub(crate) fn win_quick(o: &Gc, n: f64) -> Option<(f64, u8)> {
+    use crate::value::TaKind as K;
+    let i = n as i32;
+    win_with(o, |e| {
+        // SAFETY: the record keeps the store alive.
+        let st = unsafe { &*e.store };
+        if i < 0 || f64::from(i) != n || i as usize >= e.len || st.len() < e.end || !st.quiet_for_read() {
+            return None;
+        }
+        let i = i as usize;
+        // SAFETY: as in `win_get`.
+        let v = unsafe {
+            let p = st.as_ptr_ro().add(e.off);
+            match e.kind {
+                K::U8 | K::U8Clamped => f64::from(*p.add(i)),
+                K::I32 => f64::from(p.cast::<i32>().add(i).read_unaligned()),
+                K::F64 => p.cast::<f64>().add(i).read_unaligned(),
+                K::U16 => f64::from(p.cast::<u16>().add(i).read_unaligned()),
+                _ => return None,
+            }
+        };
+        Some((v, e.code))
+    })
+}
+
+/// The [`win_code`] of the elements of the view `o`, if it has a record.
+#[cfg(feature = "jit")]
+pub(crate) fn win_kind(o: &Gc) -> Option<u8> {
+    win_with(o, |e| Some(e.code))
+}
+
+/// Whether the record of the view `o` is of elements numbered `code`.
+#[cfg(feature = "jit")]
+pub(crate) fn win_is(o: &Gc, code: u32) -> bool {
+    win_with(o, |e| (u32::from(e.code) == code).then_some(())).is_some()
+}
+
+/// `o[n]` of a view with a record for any number: an index it does not have reads `undefined`.
+#[cfg(feature = "jit")]
+pub(crate) fn win_read(o: &Gc, n: f64) -> Option<Value> {
+    let len = win_len(o)?;
+    if n >= 0.0 && n < len as f64 && n.fract() == 0.0 { win_get(o, n as usize) } else { Some(Value::Undefined) }
+}
+
+/// The address `n` is to be stored at for `o[n] = …` of a view with a record of elements numbered `code`,
+/// one nobody reads for an index the view does not have.
+#[cfg(feature = "jit")]
+pub(crate) fn win_at(o: &Gc, n: f64, code: u32) -> Option<*mut u8> {
+    thread_local!(static UNREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    win_with(o, |e| {
+        // SAFETY: the record keeps the store alive.
+        let st = unsafe { &*e.store };
+        if u32::from(e.code) != code || st.len() < e.end || !st.quiet_for_write() {
+            return None;
+        }
+        if !(n >= 0.0 && n < e.len as f64 && n.fract() == 0.0) {
+            return UNREAD.try_with(|c| c.as_ptr().cast()).ok();
+        }
+        // SAFETY: as in `win_set`.
+        Some(unsafe { st.as_ptr_ro().cast_mut().add(e.off + n as usize * e.kind.elsize()) })
+    })
+}
+
+/// The element count of a view with a record whose store still has all of them.
+#[inline]
+pub(crate) fn win_len(o: &Gc) -> Option<usize> {
+    // SAFETY: the record keeps the store alive.
+    win_with(o, |e| (unsafe { &*e.store }.len() >= e.end).then_some(e.len))
+}
+
+/// `o[idx] = n` for a view with a record and an index below its length, converting `n` as the element
+/// kind does. `false` (nothing written) when `o` has none or the store is not quietly
 /// writable.
 #[inline]
 pub(crate) fn win_set(o: &Gc, idx: usize, n: f64) -> bool {
-    let p = Gc::as_ptr(o) as usize;
-    TA_WIN.with(|w| {
-        // SAFETY: see `win_clear`.
-        let e = unsafe { &(*w.get())[win_slot(p)] };
-        if e.obj != p || idx >= e.len {
-            return false;
+    win_with(o, |e| {
+        if idx >= e.len {
+            return None;
         }
         // SAFETY: see `win_get`.
         let st = unsafe { &*e.store };
         if st.len() < e.end || !st.quiet_for_write() {
-            return false;
+            return None;
         }
         let es = e.kind.elsize();
         // SAFETY: as in `win_get`, and `quiet_for_write` means no guard, lend or snapshot aliases
@@ -2481,16 +2589,16 @@ pub(crate) fn win_set(o: &Gc, idx: usize, n: f64) -> bool {
             std::slice::from_raw_parts_mut(st.as_ptr_ro().cast_mut().add(e.off + idx * es), es)
         };
         e.kind.write(n, b);
-        true
+        Some(())
     })
+    .is_some()
 }
 
-/// Enter the view `o` into the window when it qualifies (see the section comment); `true` when
-/// it is there afterwards.
+/// Give the view `o` its record when it qualifies (see the section comment); `true` when it has
+/// one afterwards.
 pub(crate) fn win_fill(i: &mut Interp, o: &Gc) -> bool {
     let p = Gc::as_ptr(o) as usize;
-    // SAFETY: see `win_clear`.
-    if TA_WIN.with(|w| unsafe { (*w.get())[win_slot(p)].obj == p }) {
+    if win_with(o, |_| Some(())).is_some() {
         return true;
     }
     let Some(info) = i.typed_arrays.get(&p).copied() else {
@@ -2516,19 +2624,23 @@ pub(crate) fn win_fill(i: &mut Interp, o: &Gc) -> bool {
     // Compiled code writes through the pointer without telling the store, so it must never be
     // shared as a snapshot afterwards.
     let _ = rc.as_ptr_escaping();
-    let entry = TaWin {
-        obj: p,
+    #[cfg(feature = "jit")]
+    let proof = i.ta_length_proof(&o.borrow());
+    let record = TaWin {
+        #[cfg(feature = "jit")]
+        proof,
         store: std::rc::Rc::as_ptr(&rc),
         off: info.offset,
         end,
         len: info.len,
         code,
         kind: info.kind,
-        owner: Some(rc),
+        _owner: rc,
     };
-    TA_WIN.with(|w| {
-        // SAFETY: see `win_clear`.
-        unsafe { (*w.get())[win_slot(p)] = entry };
-    });
+    let Ok(mut b) = o.try_borrow_mut() else { return false };
+    if !matches!(b.call, Callable::None) {
+        return false;
+    }
+    b.call = Callable::View(Box::new(record));
     true
 }

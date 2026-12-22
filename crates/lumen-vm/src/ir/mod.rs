@@ -15,11 +15,13 @@ pub(crate) mod fit;
 mod flow;
 pub mod infer;
 mod layout;
+mod literal;
 pub mod live;
 mod op;
 mod opt;
 mod print;
 mod prune;
+mod specialize;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;
@@ -27,11 +29,12 @@ mod verify;
 pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
-pub use op::{Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
+pub use opt::fold_binary;
+pub use op::{float_step, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 pub use crate::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A virtual register of a function. There is no upper limit.
 pub type Reg = usize;
@@ -75,10 +78,38 @@ pub enum Const {
     Set(Vec<Const>),
     FrozenSet(Vec<Const>),
     Map(Vec<(Const, Const)>),
+    /// A list or map of constants by its spelling, which `lumen_common::json::Options::LITERAL`
+    /// reads. Only [`Op::Literal`] takes one: large ones are best left as they are until then.
+    Spelled(Arc<String>),
 }
 
 impl Const {
+    /// What a [`Const::Spelled`] spells.
+    pub fn spelled(text: &str) -> Option<Self> { literal::read(text) }
+
+    fn any_intrinsic(&self, found: impl Fn(Intrinsic) -> bool + Copy) -> bool {
+        match self {
+            Self::Native(id) => found(*id),
+            Self::List(items) | Self::Tuple(items) | Self::Set(items) | Self::FrozenSet(items) =>
+                items.iter().any(|c| c.any_intrinsic(found)),
+            Self::Map(entries) => entries.iter().any(|(k, v)| k.any_intrinsic(found) || v.any_intrinsic(found)),
+            _ => false,
+        }
+    }
+
     pub fn text(s: &str) -> Self { Self::Text(s.as_bytes().to_vec()) }
+
+    /// The double used for a numeric bitwise operand. A wide integer must
+    /// round to double before its low bits are taken.
+    pub(crate) fn bit_number(&self) -> Option<f64> {
+        match *self {
+            Self::Num(n) => Some(n),
+            Self::Int(n) => Some(n as f64),
+            Self::Int32(n) => Some(f64::from(n)),
+            Self::Float32(n) => Some(f64::from(n)),
+            _ => None,
+        }
+    }
 }
 
 impl From<&str> for Const {
@@ -159,22 +190,33 @@ pub struct Traits {
     /// Parameters the caller did not supply, and that have no constant default, arrive as HOLE instead of
     /// NIL. A HOLE argument counts as not supplied. [`Op::BranchGiven`] tells them apart.
     pub marks_missing: bool,
+    /// Its code is not in the module, which only makes closures of it.
+    pub elsewhere: bool,
 }
 
 /// A variable as the source names it, for error messages and debuggers.
 #[derive(Clone, Debug)]
 pub struct Local {
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     pub reg: Reg,
     /// The instructions it is visible in.
     pub from: usize,
     pub to: usize,
 }
 
+/// What the source says a register holds at one place, without a promise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expected {
+    pub reg: Reg,
+    pub ty: Type,
+    /// The instruction before which it holds.
+    pub at: usize,
+}
+
 /// A captured variable as the source names it.
 #[derive(Clone, Debug)]
 pub struct Captured {
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     /// It is held in a cell, so it can change.
     pub cell: bool,
 }
@@ -203,6 +245,9 @@ pub struct Function {
     /// The types the parameters and the result are guaranteed to have. Missing ones are `Any`.
     pub param_types: Vec<Type>,
     pub result: Type,
+    /// What the source says registers hold although no caller has to keep to it, such as annotations that
+    /// nothing checks. Only a hint: when registers hold something else, the function does what it does without it.
+    pub expects: Vec<Expected>,
     /// The rules of its operations, when they differ from those of the module.
     pub rules: Option<Rules>,
     pub captures: usize,
@@ -227,6 +272,21 @@ pub enum Global {
     /// A library that can also be called, and constructed when `construct` is set. The intrinsics
     /// receive the arguments only.
     Callable { call: Intrinsic, construct: Option<Intrinsic>, fields: Vec<(String, Global)> },
+}
+
+impl Global {
+    /// Walk declared functions and constructors, including nested libraries.
+    /// A declaration can suggest a fast path but cannot prove a mutable binding.
+    pub(crate) fn any_intrinsic(entries: &[(String, Global)], found: impl Fn(&str, Intrinsic) -> bool + Copy) -> bool {
+        entries.iter().any(|(name, entry)| match entry {
+            Self::Value(c) => c.any_intrinsic(|id| found(name, id)),
+            Self::Library(fields) => Self::any_intrinsic(fields, found),
+            Self::Callable { call, construct, fields } => {
+                found(name, *call) || construct.is_some_and(|id| found(name, id)) || Self::any_intrinsic(fields, found)
+            }
+            _ => false,
+        })
+    }
 }
 
 /// The names a language gives to what the runtime provides. Data, never code.
@@ -277,7 +337,34 @@ pub struct Module {
     pub layouts: Vec<Layout>,
 }
 
+/// Call `run` with every function, on more threads when there is much code.
+fn each<'f, F: std::ops::Deref<Target = Function> + Send + 'f, R: Send>(functions: impl Iterator<Item = F>, run: impl Fn(F) -> R + Sync) -> Vec<R> {
+    lumen_os::parallel::each(functions, MUCH, |f| f.code.len(), run)
+}
+
+/// How many instructions are worth a few threads.
+const MUCH: usize = 5_000;
+
 impl Module {
+    /// Includes nested constants and declarations, even those which
+    /// might later be trimmed. A missing spelling is no proof that an
+    /// intrinsic cannot be reached through a computed key.
+    pub(crate) fn mentions_intrinsic(&self, found: impl Fn(Intrinsic) -> bool + Copy) -> bool {
+        let lib = &self.library;
+        let has = |c: &Const| c.any_intrinsic(found);
+        Global::any_intrinsic(&lib.globals, |_, id| found(id))
+            || lib.methods.iter().chain(&lib.properties).any(|&(_, _, id)| found(id))
+            || self.functions.iter().any(|f| f.defaults.iter().flatten().any(has)
+                || f.code.iter().any(|i| match &i.op {
+                    Op::Library { id, .. } => found(*id),
+                    Op::Literal { value, .. } => has(value),
+                    Op::Const { value, .. } | Op::NewFilled { fill: value, .. }
+                    | Op::Binary { rhs: Operand::Const(value), .. } => has(value),
+                    Op::NewClass { members: Some(m), .. } => m.fields.iter().chain(&m.methods).any(has),
+                    _ => false,
+                }))
+    }
+
     /// The rules of the operations of `f` that carry none of their own.
     pub fn function_rules(&self, f: &Function) -> Rules { f.rules.unwrap_or(self.rules) }
 
@@ -310,9 +397,14 @@ impl Module {
     pub fn prepare(&mut self) -> Result<(), String> {
         self.check()?;
         opt::module(self);
-        for f in &mut self.functions {
-            let reached = prune::reachable(f)?;
-            prune::function(f, &reached);
+        each(self.functions.iter_mut(), |f| prune::reachable(f).map(|reached| prune::function(f, &reached))).into_iter().collect()
+    }
+
+    /// [`Module::prepare`], but simplify each function with what it tells about itself alone.
+    pub fn prepare_apart(&mut self) -> Result<(), String> {
+        self.check()?;
+        for id in 0..self.functions.len() {
+            if !self.functions[id].traits.elsewhere { opt::function(self, id)?; }
         }
         Ok(())
     }
@@ -320,7 +412,7 @@ impl Module {
     /// Drop what cannot run and check the module, leaving the simplifications to
     /// [`encode::Prepared::lazy`], which makes them function by function.
     pub fn check(&mut self) -> Result<(), String> {
-        for f in &mut self.functions {
+        for f in self.functions.iter_mut().filter(|f| !f.traits.elsewhere) {
             let reached = prune::reachable(f)?;
             prune::function(f, &reached);
         }
@@ -355,9 +447,52 @@ impl Module {
         }
     }
 
-    /// Spell out what classes declare, as the native runtime reads it: the names of the fields, and the
-    /// initializer that takes them from a table.
+    /// Make what [`Op::Literal`] holds piece by piece, and spell out other operations that stand for a
+    /// few simpler ones, for a runtime that cannot do them at once.
+    pub fn unfold(&mut self) {
+        for f in &mut self.functions {
+            if !f.code.iter().any(|i| matches!(i.op, Op::Literal { .. } | Op::NewCopy { .. } | Op::DefineField { .. })) { continue; }
+            let free = f.regs;
+            let mut places = Vec::with_capacity(f.code.len() + 1);
+            let mut code = Vec::with_capacity(f.code.len());
+            for Inst { op, at, rules } in std::mem::take(&mut f.code) {
+                places.push(code.len());
+                match op {
+                    Op::Literal { dst, value, maps } => {
+                        let end = literal::pieces(dst, Arc::unwrap_or_clone(value), maps, free, &mut |op| code.push(Inst { op, at, rules }));
+                        f.regs = f.regs.max(end);
+                    }
+                    Op::NewCopy { dst, kind, from, room } => {
+                        let on = if dst == from { free } else { dst };
+                        let copy = if kind == crate::aot_abi::dynamic::OBJECT {
+                            Op::library(free + 1, Intrinsic::CopyProperties, [on, from])
+                        } else {
+                            Op::Extend { to: on, from }
+                        };
+                        let end = (on != dst).then_some(Op::Copy { dst, src: on });
+                        let ops = [Op::NewSized { dst: on, kind, items: 0, keys: room }, copy].into_iter().chain(end);
+                        code.extend(ops.map(|op| Inst { op, at, rules }));
+                        f.regs = f.regs.max(free + 2);
+                    }
+                    Op::DefineField { on, name, src } => {
+                        let ops = [Op::Const { dst: free, value: name }, Op::Define { on, key: free, src, enumerable: true }];
+                        code.extend(ops.map(|op| Inst { op, at, rules }));
+                        f.regs = f.regs.max(free + 1);
+                    }
+                    op => code.push(Inst { op, at, rules }),
+                }
+            }
+            places.push(code.len());
+            f.code = code;
+            fit::moved(f, &places);
+        }
+    }
+
+    /// Settle what the source declares, for the native runtime. Functions get bodies for the types they
+    /// expect. What classes declare is spelled out: the names of the fields, and the initializer that takes
+    /// them from a table.
     pub fn declare(&mut self) {
+        specialize::module(self);
         let initialize = self.library.hooks.iter().find(|(hook, _)| *hook == crate::aot_abi::dynamic::Hook::Initialize).map(|(_, name)| name.clone());
         for f in &mut self.functions {
             if !f.code.iter().any(|i| matches!(i.op, Op::NewClass { members: Some(_), .. })) { continue; }
@@ -392,5 +527,5 @@ impl Module {
 
     /// Put the operands of every operation behind each other, as bytecode and the services of the
     /// native runtime expect them.
-    pub fn fit(&mut self) { self.functions.iter_mut().for_each(fit::function); }
+    pub fn fit(&mut self) { each(self.functions.iter_mut().filter(|f| !f.traits.elsewhere), fit::function); }
 }

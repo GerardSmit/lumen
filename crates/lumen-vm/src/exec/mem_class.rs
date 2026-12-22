@@ -18,6 +18,11 @@ pub struct Field {
     pub class: AliasClass,
     /// Accesses through it never trap.
     pub notrap: bool,
+    /// Accesses through it do not trap where the conditions leading to them hold (see
+    /// `MemFlags::stable`).
+    pub stable: bool,
+    /// Nothing writes through it while the unit runs (see `MemFlags::readonly`).
+    pub readonly: bool,
 }
 
 /// How [`classify`] maps origins to classes.
@@ -131,18 +136,21 @@ pub fn classify_with_writebacks(func: &mut Function, o: &Origins<'_>, private: &
                 continue;
             }
             let m = origin[func.resolve(addr).index()];
-            let (class, valid) = match m {
-                0 | O_OTHER => (AliasClass::HEAP, false),
-                O_HEADER => (o.header, true),
+            let (class, valid, stable, readonly) = match m {
+                // An emitter tests what it reads through an address right before, off that address.
+                0 | O_OTHER => (AliasClass::HEAP, false, !store, false),
+                O_HEADER => (o.header, true, false, false),
                 m if m.is_power_of_two() => {
                     let f = o.fields[m.trailing_zeros() as usize - 1];
-                    (f.class, f.notrap)
+                    (f.class, f.notrap, f.stable, f.readonly)
                 }
                 _ => continue,
             };
             // Keep the emitter's other promises, e.g. a packable snapshot.
             flags.class = class;
             flags.notrap |= valid;
+            flags.stable |= stable;
+            flags.readonly |= readonly && !store;
             if store && valid && class.is_known() && private.contains(&class) {
                 flags = flags.writeback();
             }
@@ -175,7 +183,7 @@ mod tests {
         b.store_with(MemKind::I64, ptr, value, 0, MemFlags::new(AliasClass(6)));
         b.ret(&[]);
         b.finish();
-        let fields = [Field { offset: 0, class: AliasClass::STACK, notrap: true }];
+        let fields = [Field { offset: 0, class: AliasClass::STACK, notrap: true, stable: false, readonly: false }];
         let origins = Origins {
             header: AliasClass::FRAME,
             fields: &fields,

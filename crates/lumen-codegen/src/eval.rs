@@ -262,10 +262,10 @@ pub fn convert(op: ConvOp, from: Type, to: Type, a: u64) -> Option<u64> {
             }
         }
         ToJsInt32 => lumen_common::float::trunc_i32_wrapping(f64::from_bits(a)) as u32 as u64,
-        ToSint | ToUint | ToSintSat | ToUintSat => {
+        ToSint | ToUint | ToSintSat | ToUintSat | ToSintAny => {
             let x = fl(a);
-            let signed = matches!(op, ToSint | ToSintSat);
-            let sat = matches!(op, ToSintSat | ToUintSat);
+            let signed = matches!(op, ToSint | ToSintSat | ToSintAny);
+            let sat = matches!(op, ToSintSat | ToUintSat | ToSintAny);
             let t = x.trunc();
             let in_range = !x.is_nan()
                 && match (to, signed) {

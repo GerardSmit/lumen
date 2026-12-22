@@ -8,16 +8,16 @@
 //! ([`enter_direct`]).
 
 #[cfg(feature = "jit")]
-mod emit;
+pub(crate) mod emit;
 mod ext;
-mod lang;
+pub(crate) mod lang;
 #[cfg(feature = "jit")]
 mod native_call;
 mod translate;
 
 use std::rc::Rc;
 
-use lumen_vm::bytecode::{call_closure, Closure, FrameEntry};
+use lumen_vm::bytecode::{call1_on, call_closure, Closure, FrameEntry};
 
 pub use lang::JsLang;
 pub(crate) use lang::JsThread;
@@ -114,7 +114,7 @@ pub(super) fn call_epoch() -> *const u32 {
 #[derive(Default)]
 pub(crate) struct State {
     /// Idle threads (one per nested run).
-    threads: Vec<JsThread>,
+    threads: Vec<Box<JsThread>>,
     frames: Vec<Frame>,
     /// The innermost frame's environment (an `Env`'s bits, 0 with no frame), which native code
     /// reads names under (see `lang::name_read`).
@@ -124,6 +124,14 @@ pub(crate) struct State {
     abrupt: Option<Abrupt>,
     /// The next direct frame is a `[[Construct]]` (set by `ext::NEW_PREP`).
     construct_next: bool,
+    /// The callbacks the running native called so far (see `Thread::native_looped`).
+    pub(crate) callbacks: u32,
+    #[cfg(feature = "compiler")]
+    pub(crate) walks: super::walk::Walks,
+    /// Where native code leaves the elements of an array that a method will return (see
+    /// `walk::LIST`).
+    #[cfg(feature = "jit")]
+    pub(crate) room: Vec<u64>,
     /// The debugger attached to JS on the shared loop (`debugger;` stops in it).
     pub(crate) debug: lumen_vm::bytecode::debug::DebugSlot<JsLang>,
 }
@@ -200,7 +208,7 @@ unsafe fn put(p: *mut Value, v: Value) {
 }
 
 #[cfg(feature = "jit")]
-fn env_bits(e: &Env) -> usize {
+pub(crate) fn env_bits(e: &Env) -> usize {
     const _: () = assert!(std::mem::size_of::<Env>() == std::mem::size_of::<usize>());
     // SAFETY: an `Env` is one pointer; its bits are copied, not the count.
     unsafe { std::mem::transmute_copy::<Env, usize>(e) }
@@ -254,6 +262,20 @@ pub(crate) fn run_frame(
     }
 }
 
+/// A call from native code of `callee`, a function object that Lumen IR wrote, as the bytecode
+/// makes a direct call: [`enter_direct`] sets up what the call needs. The arguments are taken.
+pub(crate) fn call_direct(i: &mut Interp, callee: &Value, this: &Value, args: &mut [Value]) -> Result<Value, Abrupt> {
+    let mut th = i.vm_shared.threads.pop().unwrap_or_default();
+    let lang = JsLang::of(i);
+    let out = match call1_on(lang, &mut th, this.clone(), callee.clone(), args.iter_mut().map(std::mem::take)) {
+        Ok(v) => Ok(v),
+        Err(Value::Empty) => Err(i.vm_shared.abrupt.take().unwrap_or_else(|| Abrupt::Throw(Value::Undefined))),
+        Err(e) => Err(Abrupt::Throw(e)),
+    };
+    i.vm_shared.threads.push(th);
+    out
+}
+
 /// What a derived constructor that Lumen IR wrote returned: an object, or the hole of a `this` that
 /// was never set.
 fn derived_result(i: &mut Interp, v: Value) -> Result<Value, Abrupt> {
@@ -298,10 +320,35 @@ pub(crate) fn body_of(o: &crate::value::Gc) -> Option<Rc<Closure<JsLang>>> {
     }
 }
 
+/// Whether `o` is a function that runs in a frame of its caller's thread once its code is written.
+#[inline]
+pub(crate) fn is_shell(o: &crate::value::Gc) -> bool {
+    use translate::{FN_DERIVED, FN_KNOWN, FN_SUSPENDS};
+    // SAFETY: a pure read.
+    let Ok(b) = (unsafe { o.try_borrow_unguarded() }) else { return false };
+    let crate::value::Callable::User(u) = &b.call else { return false };
+    u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & (FN_KNOWN | FN_SUSPENDS | FN_DERIVED) == 0)
+}
+
+/// Write the code of the function `callee` if nothing called it before.
+#[inline]
+pub(crate) fn ensure_written(i: &mut Interp, callee: &Value) -> Result<(), Abrupt> {
+    let Value::Obj(o) = callee else { return Ok(()) };
+    let body = match o.try_borrow().as_deref().map(|o| &o.call) {
+        Ok(crate::value::Callable::User(u)) => match &u.body {
+            Some(body) if body.proto.data.unwritten() => body.clone(),
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    crate::ir::write(i, &body.proto)
+}
+
 /// Run the main function of a script or module that Lumen IR wrote, in the environment `env` with
 /// `this` as its receiver.
 #[inline(never)]
 pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Value) -> Result<Value, Abrupt> {
+    debug_assert!(!c.proto.shell);
     let chunk = c.proto.data.chunk();
     let mut slots = vec![Value::Undefined; chunk.n_slots];
     let saved_strict = std::mem::replace(&mut i.strict, c.proto.data.fn_flags.get() & translate::FN_STRICT != 0);
@@ -313,7 +360,7 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
 }
 
 pub(crate) use lang::strict_equals;
-pub(crate) use translate::{ext as extension, Data, IrFunction, Mark, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+pub(crate) use translate::{ext as extension, Data, IrFunction, Literal, Spelled, Mark, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 
 impl State {
     /// The environment of the innermost frame.
@@ -357,7 +404,8 @@ impl<I: Iterator> ExactSizeIterator for ExactLen<I> {}
 /// chunk translated. `None`: the call takes the engine's call path (`Interp::call`).
 #[inline]
 pub(crate) fn direct_closure(o: &crate::value::Gc) -> Option<&Closure<JsLang>> {
-    let b = o.try_borrow().ok()?;
+    // SAFETY: what a call runs changes only while nothing calls it.
+    let b = unsafe { o.try_borrow_unguarded() }.ok()?;
     let crate::value::Callable::User(u) = &b.call else {
         return None;
     };
@@ -371,12 +419,13 @@ pub(crate) fn direct_closure(o: &crate::value::Gc) -> Option<&Closure<JsLang>> {
     Some(unsafe { &*c })
 }
 
+/// On once an [[IsHTMLDDA]] object exists, which is false and equals `null` and `undefined`
+/// loosely, as no other object is.
+#[cfg(feature = "jit")]
+pub(crate) static HTML_DDA: lumen_vm::bytecode::jit::Switch = lumen_vm::bytecode::jit::Switch::new();
+
 /// Some thread has more than one realm (see [`NO_DIRECT`]): the closures cached in function
 /// objects are not trusted.
-/// Whether an [[IsHTMLDDA]] object exists, which equals `null` and `undefined` loosely. Code
-/// compiled after that compares other objects with them through the checked helper.
-pub(crate) static HTML_DDA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 static ANY_NO_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// [`direct_closure`] without the cache; caches a closure that stays valid for the function
@@ -389,7 +438,7 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
     }
     if let Some(body) = &u.body {
         let flags = body.proto.data.fn_flags.get();
-        if flags & (translate::FN_SUSPENDS | translate::FN_DERIVED) != 0 || u.env.try_borrow().map_or(true, |e| e.under_with()) {
+        if flags & translate::FN_KNOWN == 0 || flags & (translate::FN_SUSPENDS | translate::FN_DERIVED) != 0 || u.env.try_borrow().map_or(true, |e| e.under_with()) {
             return None;
         }
         let c = Rc::as_ptr(body);
@@ -431,10 +480,12 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     let (data, caller_site) = {
         let mut fr = th.frames();
         let me = fr.next().expect("the entered frame");
-        let site = fr
-            .next()
-            .and_then(|c| c.proto.data.call_site(c.pc))
-            .map_or(NO_SITE, |p| SITE_PC | p as u32);
+        // A frame with no caller on this thread was called from native code, whose site the
+        // interpreter holds.
+        let site = match fr.next() {
+            Some(c) => c.proto.data.call_site(c.pc).map_or(NO_SITE, |p| SITE_PC | p as u32),
+            None => i.cur_site,
+        };
         (&me.proto.data as *const translate::Data, site)
     };
     // SAFETY: the chunk owns the callee's prototype, alive while its frame is.
@@ -453,23 +504,11 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     };
     let flags = data.fn_flags.get();
     let (strict, arrow) = (flags & FN_STRICT != 0, flags & FN_ARROW != 0);
-    #[cfg(feature = "profiler")]
-    let traced = i.call_trace.is_some();
-    #[cfg(not(feature = "profiler"))]
-    let traced = false;
-    if flags & FN_PLAIN != 0
-        && !i.vm_shared.construct_next
-        && !traced
-        // An arrow has no [[Construct]] and cannot be a class constructor.
-        && (arrow || i.class_info.is_empty() || !i.class_info.contains_key(&fn_ptr))
-    {
-        return enter_plain(i, th, at, data.chunk(), env0, fn_ptr, caller_site, strict, arrow);
-    }
     let env0: Env = (*env0).clone();
     let construct = std::mem::take(&mut i.vm_shared.construct_next);
     if !construct && !i.class_info.is_empty() && i.class_info.contains_key(&fn_ptr) {
-        let name = match &fo.borrow().call {
-            crate::value::Callable::User(u) => u.func.name.clone().unwrap_or_default(),
+        let name = match fo.borrow().props.get("name").map(|p| p.value()) {
+            Some(Value::Str(s)) => s.as_str().to_string(),
             _ => String::new(),
         };
         let msg = format!("Class constructor {name} cannot be invoked without 'new'");
@@ -576,80 +615,6 @@ fn fn_flags_of(u: &crate::value::UserCallable, chunk: &Chunk) -> u8 {
         | if plain { FN_PLAIN } else { 0 }
 }
 
-/// [`enter_direct`] of a call (not a construct) of a function that builds no environment,
-/// `arguments` or rest parameter and resets no slots.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn enter_plain(
-    i: &mut Interp,
-    th: &mut JsThread,
-    at: FrameEntry,
-    chunk: &Chunk,
-    env: std::mem::ManuallyDrop<Env>,
-    fn_ptr: usize,
-    caller_site: u32,
-    strict: bool,
-    arrow: bool,
-) -> Result<(), Abrupt> {
-    i.depth += 1;
-    if lumen_vm::exec::over_depth(i.depth, i.max_depth, &mut i.depth_limit) {
-        i.depth -= 1;
-        return Err(i.throw("RangeError", "Maximum call stack size exceeded"));
-    }
-    if let Err(e) = i.gc_check_amortized() {
-        i.depth -= 1;
-        return Err(e);
-    }
-    let this_in = std::mem::take(&mut th.window_mut(at.func - 1, at.func)[0]);
-    let this_val = if chunk.uses_this() {
-        i.bind_compiled_this_flags(strict, chunk, this_in, false)
-    } else {
-        discard(this_in);
-        Value::Undefined
-    };
-    let saved_ctor = std::mem::replace(&mut i.constructing, false);
-    let saved_nt = if !arrow && !matches!(i.new_target, Value::Undefined) {
-        Some(std::mem::replace(&mut i.new_target, Value::Undefined))
-    } else {
-        None
-    };
-    i.fn_frames.push(crate::interpreter::FnFrame {
-        fn_ptr,
-        coro: i.cur_coro,
-        caller_site,
-        strict,
-        construct: false,
-        extra: None,
-    });
-    i.cur_site = crate::interpreter::frames::NO_SITE;
-    let saved_strict = std::mem::replace(&mut i.strict, strict);
-    let saved_tco = std::mem::replace(&mut i.tco_ok, strict);
-    let saved_field_init = i.in_field_init_code;
-    let saved_agb = i.in_async_gen_body;
-    if !arrow {
-        i.in_field_init_code = false;
-        i.in_async_gen_body = false;
-    }
-    let (base, nargs, np, ns) = (at.base, at.nargs, chunk.n_params, chunk.n_slots);
-    let args = th.window_mut(base, base + nargs.max(ns + 1));
-    for v in &mut args[np.min(nargs)..nargs] {
-        store(v, Value::Undefined);
-    }
-    store(&mut args[ns], this_val);
-    i.vm_shared.push_frame(Frame {
-        chunk: chunk as *const Chunk,
-        env,
-        bits: F_DIRECT
-            | bit(saved_ctor, F_CTOR)
-            | bit(saved_strict, F_STRICT)
-            | bit(saved_tco, F_TCO)
-            | bit(saved_field_init, F_FIELD_INIT)
-            | bit(saved_agb, F_AGB),
-        saved_nt,
-    });
-    Ok(())
-}
-
 /// [`Lang::frame_leave`](lumen_vm::bytecode::Lang::frame_leave) for JS: the exit half of
 /// [`enter_direct`] (`bytecode::leave_frame`'s); a `[[Construct]]` frame returning a
 /// non-object returns its instance, which [`enter_direct`] left below the callee.
@@ -740,6 +705,7 @@ fn leave_state(i: &mut Interp, b: u8, nt: Option<Value>) {
 /// `new.target` the callee), when `callee` is entered directly as a constructor.
 pub(crate) fn direct_instance(i: &mut Interp, callee: &Value) -> Result<Option<crate::value::Gc>, Abrupt> {
     let Value::Obj(o) = callee else { return Ok(None) };
+    ensure_written(i, callee)?;
     if direct_closure(o).is_none() || !super::is_inline_ctor(i, callee) {
         return Ok(None);
     }

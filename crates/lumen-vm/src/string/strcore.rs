@@ -57,7 +57,7 @@ pub(super) struct Header {
     cap: Cell<u32>,
     /// Flat strings and views: the cached hash, 0 when not computed (see
     /// [`StrCore::cached_hash`]).
-    /// Concatenation nodes: [`CONS_LAYER_BITS`] | [`CONS_ASCII`].
+    /// Concatenation nodes: [`CONS_LAYER_BITS`].
     spare: Cell<u32>,
     // `cap` bytes follow.
 }
@@ -89,8 +89,8 @@ pub const ASCII_HINT: u32 = 1 << 31;
 pub const VIEW: u32 = 1 << 30;
 /// Bit 29 of `cap`: the string has been the root of views (it may be in the registry).
 pub const ROOT: u32 = 1 << 29;
-/// Bit 28 of `cap`: the header is a [`ConsHdr`], a lazy concatenation (capacity 0, never the
-/// [`ASCII_HINT`] bit: a JIT reads that bit to decide it may read bytes inline).
+/// Bit 28 of `cap`: the header is a [`ConsHdr`], a lazy concatenation (capacity 0). As with a
+/// [`VIEW`], [`ASCII_HINT`] tells of its content, whose bytes are elsewhere.
 pub const CONS: u32 = 1 << 28;
 /// The capacity bits of `cap`.
 pub const CAP_MASK: u32 = CONS - 1;
@@ -99,10 +99,16 @@ pub const CAP_MASK: u32 = CONS - 1;
 pub const CONS_MIN: usize = 256;
 /// The bits of a concatenation node's `spare` word the encoding layer owns.
 pub const CONS_LAYER_BITS: u32 = 3;
-const CONS_ASCII: u32 = 4;
+/// Offset of the word with a flat string's or a view's hash ([`StrCore::cached_hash`]), and the
+/// least a hash is: a smaller value there is none.
+pub const HASH_OFFSET: usize = core::mem::offset_of!(Header, spare);
+pub const HASH_MIN: u32 = CONS_LAYER_BITS + 1;
 /// Offsets of a view's root pointer and byte offset (a JIT's inline byte read of a view).
 pub const VIEW_ROOT_OFFSET: usize = core::mem::offset_of!(ViewHdr, root);
 pub const VIEW_OFF_OFFSET: usize = core::mem::offset_of!(ViewHdr, off);
+/// Offset of a concatenation's flat buffer, null until something read its bytes.
+#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+pub const CONS_FLAT_OFFSET: usize = core::mem::offset_of!(ConsHdr, flat);
 /// The shortest piece made a view: below it a copy (16-byte header + the bytes) is no bigger
 /// than a view (32-byte header + its registry entry). JS's inline one-byte string compare
 /// relies on views never being that short.
@@ -368,19 +374,14 @@ impl StrCore {
     /// Whether the content is KNOWN all-ASCII (see [`ASCII_HINT`]).
     #[inline]
     pub fn ascii_hint(&self) -> bool {
-        let h = self.hdr();
-        h.cap.get() & ASCII_HINT != 0 || h.cap.get() & CONS != 0 && h.spare.get() & CONS_ASCII != 0
+        self.hdr().cap.get() & ASCII_HINT != 0
     }
 
     /// Record content found to be all-ASCII (mutators clear the hint again as needed).
     #[inline]
     pub fn mark_ascii(&self) {
         let h = self.hdr();
-        if h.cap.get() & CONS != 0 {
-            h.spare.set(h.spare.get() | CONS_ASCII);
-        } else {
-            h.cap.set(h.cap.get() | ASCII_HINT);
-        }
+        h.cap.set(h.cap.get() | ASCII_HINT);
     }
 
     #[inline]
@@ -535,7 +536,7 @@ impl StrCore {
             }
             debug_assert_eq!(at, total);
             out.hdr().len.set(total as u32);
-            out.and_ascii(self.hdr().spare.get() & CONS_ASCII != 0);
+            out.and_ascii(self.ascii_hint());
             let (l, r) = (c.left.take(), c.right.take());
             let flat = out.p;
             core::mem::forget(out);
@@ -574,10 +575,8 @@ impl StrCore {
     }
 
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
-    fn cons_node(a: &StrCore, b: &StrCore, total: u32, mut spare: u32) -> Option<StrCore> {
-        if a.ascii_hint() && b.ascii_hint() {
-            spare |= CONS_ASCII;
-        }
+    fn cons_node(a: &StrCore, b: &StrCore, total: u32, spare: u32) -> Option<StrCore> {
+        let ascii = if a.ascii_hint() && b.ascii_hint() { ASCII_HINT } else { 0 };
         unsafe {
             #[cfg(feature = "hosted")]
             let _mem = mem_category();
@@ -588,7 +587,7 @@ impl StrCore {
                 h: Header {
                     strong: Cell::new(1),
                     len: Cell::new(total),
-                    cap: Cell::new(CONS),
+                    cap: Cell::new(CONS | ascii),
                     spare: Cell::new(spare),
                 },
                 left: Cell::new(Some(a.p)),
@@ -867,7 +866,7 @@ impl StrCore {
         self.hdr()
     }
 
-    /// The seeded 32-bit hash of the content (never 0), cached in the header (see the module
+    /// The seeded 32-bit hash of the content (at least [`HASH_MIN`]), cached in the header (see the module
     /// docs). Equal content hashes equally whatever the representation (flat, view or rope).
     #[inline]
     pub fn cached_hash(&self) -> u32 {
@@ -884,12 +883,7 @@ impl StrCore {
     #[inline]
     pub fn hash_of(bytes: &[u8]) -> u32 {
         let full = lumen_common::fasthash::hash_bytes(bytes);
-        let folded = (full ^ (full >> 32)) as u32;
-        if folded == 0 {
-            1
-        } else {
-            folded
-        }
+        ((full ^ (full >> 32)) as u32).max(HASH_MIN)
     }
 
     #[cold]
@@ -946,6 +940,22 @@ unsafe fn copy_small(dst: *mut u8, src: *const u8, n: usize) {
             core::ptr::copy_nonoverlapping(src.add(n - 4), dst.add(n - 4), 4);
         }
         _ => core::ptr::copy_nonoverlapping(src, dst, n),
+    }
+}
+
+impl StrCore {
+    #[inline(always)]
+    pub(super) fn is_loose(&self) -> bool {
+        self.hdr().strong.get().wrapping_sub(2) < STRONG_STICKY - 2
+    }
+    #[inline(always)]
+    pub(super) fn give_back(&self) {
+        let c = &self.hdr().strong;
+        c.set(c.get() - 1);
+    }
+    #[inline(always)]
+    pub(super) fn share(&self) {
+        bump(&self.hdr().strong);
     }
 }
 
@@ -1012,8 +1022,33 @@ fn bump(c: &Cell<u32>) {
     c.set(s + (s != STRONG_STICKY) as u32);
 }
 
+/// [`StrCore::cached_hash`] of the string whose header is at `a`.
+///
+/// # Safety
+/// `a` is a live string's header.
+pub unsafe extern "C" fn raw_hash(a: *const u8) -> u32 {
+    core::mem::ManuallyDrop::new(StrCore::from_raw(a)).cached_hash()
+}
+
 /// Content equality; a rope compares its flattened bytes. Two known, different cached hashes
 /// settle it without reading the bytes.
+/// Whether the strings whose headers are at `a` and `b` hold the same bytes: 1 or 0 (for native
+/// code).
+///
+/// # Safety
+/// Both are headers of live strings ([`StrCore::into_raw`]); neither reference is taken.
+pub unsafe extern "C" fn raw_eq(a: *const u8, b: *const u8) -> u32 {
+    /// The longest strings whose hashes are left for native code to tell them apart next time.
+    const HASHED: usize = 64;
+    let (x, y) = (core::mem::ManuallyDrop::new(StrCore::from_raw(a)), core::mem::ManuallyDrop::new(StrCore::from_raw(b)));
+    let same = *x == *y;
+    if !same && x.len() == y.len() && x.len() <= HASHED {
+        x.cached_hash();
+        y.cached_hash();
+    }
+    same as u32
+}
+
 impl PartialEq for StrCore {
     fn eq(&self, other: &StrCore) -> bool {
         if StrCore::ptr_eq(self, other) {

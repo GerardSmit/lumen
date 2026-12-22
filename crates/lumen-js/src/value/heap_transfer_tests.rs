@@ -124,10 +124,10 @@ fn remapped_shapes_survive_interpreter_bytecode_and_collection() {
         object.borrow_mut().props.remap_shape(&mut memo);
     }
     assert_eq!(
-        shared.borrow().props.shape,
-        shared_again.borrow().props.shape
+        shared.borrow().props.shape(),
+        shared_again.borrow().props.shape()
     );
-    assert_ne!(shared.borrow().props.shape, owned.borrow().props.shape);
+    assert_ne!(shared.borrow().props.shape(), owned.borrow().props.shape());
     receiver.heap.absorb(&parcel.heap);
     drop(parcel);
     let global = engine.interp.global.clone();

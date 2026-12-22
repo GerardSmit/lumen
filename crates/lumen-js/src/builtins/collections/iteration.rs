@@ -1,9 +1,9 @@
 //! Live Map and Set iteration across mutation.
 
-use crate::builtins::collection_data::CollectionKind;
-use crate::builtins::{arg, coll_ptr, coll_ptr_kind, iter_result, map_ptr, set_internal};
+use crate::builtins::collection_data::{CollectionData, CollectionKind};
+use crate::builtins::{arg, coll_ptr, coll_ptr_kind, iter_result};
 use crate::interpreter::Interp;
-use crate::value::{Gc, Object, Value, set_builtin};
+use crate::value::{Callable, Gc, Object, PackedValue, Value};
 
 /// Build a live iterator over a Map/Set. `kind`: 0 = values, 1 = keys, 2 = [key,value].
 /// Like [`collection_iter`] but brand-checks the exact collection kind ("Set" / "Map").
@@ -48,281 +48,201 @@ pub(super) fn collection_for_each(
     Ok(Value::Undefined)
 }
 
+/// How far a Map or Set iterator is ([`Callable::Cursor`]).
+#[derive(Clone)]
+pub(crate) struct Cursor {
+    /// What it goes over, until it is done.
+    pub(crate) over: Option<Gc>,
+    at: u64,
+    /// 0 = values, 1 = keys, 2 = [key, value].
+    kind: u8,
+}
+
 fn collection_iter(i: &mut Interp, this: &Value, kind: u8) -> Result<Value, Value> {
-    let ptr = coll_ptr(i, this)?;
-    let is_set = i.map_data[&ptr].kind() == CollectionKind::Set;
-    let key = if is_set {
-        "%SetIteratorPrototype%"
-    } else {
-        "%MapIteratorPrototype%"
+    coll_ptr(i, this)?;
+    this.as_obj().map(|over| new_cursor(i, over, kind)).ok_or(Value::Undefined)
+}
+
+fn new_cursor(i: &Interp, over: &Gc, kind: u8) -> Value {
+    let key = match i.entries_of(over).map(|data| data.kind()) {
+        Some(CollectionKind::Set) => "%SetIteratorPrototype%",
+        _ => "%MapIteratorPrototype%",
     };
     let proto = i
         .extra_protos
         .get(key)
         .cloned()
         .or_else(|| i.extra_protos.get("%IteratorPrototype%").cloned());
-    let obj = Object::new(proto);
-    set_builtin(&obj, "__ci_coll", this.clone());
-    set_builtin(&obj, "__ci_index", Value::Num(0.0));
-    set_builtin(&obj, "__ci_kind", Value::Num(kind as f64));
-    Ok(Value::Obj(obj))
+    let obj = Object::new_bare(proto);
+    obj.borrow_mut().call = Callable::Cursor(Box::new(Cursor { over: Some(over.clone()), at: 0, kind }));
+    Value::Obj(obj)
 }
 
-/// `next()` for a Map/Set iterator: reads the live backing entries at the current index (so entries
-/// appended during iteration are observed). The `__ci_coll` slot is the brand.
-pub(crate) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    let obj = match this.as_obj() {
-        Some(o) if o.borrow().props.get("__ci_coll").is_some() => o.clone(),
-        _ => return Err(i.make_error("TypeError", "not a Map/Set Iterator")),
-    };
-    Ok(match map_set_iter_step(i, &obj) {
-        Some(val) => iter_result(i, val, false),
-        None => iter_result(i, Value::Undefined, true),
+/// The iterator of the Map (or Set, if `set`) `this` that a method of theirs makes.
+#[cfg(feature = "jit")]
+pub(crate) fn cursor_of(i: &Interp, this: &Value, set: bool, kind: u8) -> Option<Value> {
+    let over = this.as_obj()?;
+    let is = i.entries_of(over)?.kind();
+    (is == if set { CollectionKind::Set } else { CollectionKind::Map }).then(|| new_cursor(i, over, kind))
+}
+
+/// Where a loop over a Map or Set itself is, without an iterator object: a negative number, which a
+/// position in an array never is.
+#[derive(Clone, Copy)]
+pub(crate) struct LoopAt {
+    at: u64,
+    /// As in [`Cursor`].
+    pub(crate) kind: u8,
+}
+
+impl LoopAt {
+    /// The start of a loop over a pristine collection.
+    pub(crate) fn start(kind: CollectionKind) -> LoopAt {
+        LoopAt { at: 0, kind: if kind == CollectionKind::Set { 0 } else { 2 } }
+    }
+
+    #[inline(always)]
+    pub(crate) fn number(self) -> f64 {
+        -((self.at << 2 | u64::from(self.kind)) as f64) - 1.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn of(position: f64) -> Option<LoopAt> {
+        let n = (position < 0.0).then(|| (-position) as u64 - 1)?;
+        Some(LoopAt { at: n >> 2, kind: (n & 3) as u8 })
+    }
+
+    /// The iterator that goes over the rest of `over`.
+    pub(crate) fn cursor(self, i: &Interp, over: &Gc) -> Value {
+        let cursor = new_cursor(i, over, self.kind);
+        if let Value::Obj(o) = &cursor {
+            if let Callable::Cursor(c) = &mut o.borrow_mut().call {
+                c.at = self.at;
+            }
+        }
+        cursor
+    }
+}
+
+/// The next entry of `over` and where the loop goes on; none behind the last one.
+#[inline(always)]
+pub(crate) fn loop_entry(over: &CollectionData, mut at: LoopAt) -> Option<(&PackedValue, &PackedValue, LoopAt)> {
+    let (k, v) = over.next(&mut at.at)?;
+    Some((k, v, at))
+}
+
+/// The next value of a loop over the Map or Set `over` from `position`, which moves on. `None` when
+/// it is at no such position.
+#[inline]
+pub(crate) fn loop_step(i: &Interp, over: &Gc, position: &mut f64) -> Option<Option<Value>> {
+    let at = LoopAt::of(*position)?;
+    Some(loop_entry(i.entries_of(over)?, at).map(|(k, v, next)| {
+        *position = next.number();
+        match at.kind {
+            1 => k.unpack(),
+            2 => i.make_array_iter([k.unpack(), v.unpack()].into_iter()),
+            _ => v.unpack(),
+        }
+    }))
+}
+
+/// What a loop over the iterator `o` goes over, and from where, when it finds nothing there but what
+/// the language made. `alone`: nothing else looks at the iterator, so the loop needs none.
+#[cfg(feature = "jit")]
+pub(crate) fn loop_over(i: &Interp, o: &Gc, alone: bool) -> Option<(Value, Value)> {
+    let b = o.try_borrow().ok()?;
+    let Callable::Cursor(cursor) = &b.call else { return None };
+    if !crate::builtins::quick::cursor_usual(i, &b) {
+        return None;
+    }
+    Some(match &cursor.over {
+        Some(over) if alone => (Value::Obj(over.clone()), Value::Num(LoopAt { at: cursor.at, kind: cursor.kind }.number())),
+        _ => (Value::Obj(o.clone()), Value::Null),
     })
 }
 
-/// Every remaining value of a Map/Set iterator (`obj` carries the `__ci_coll` brand), leaving
-/// it exhausted — the same end state as calling `next()` until `done`, for a caller that runs
-/// no user code in between.
+/// `SequenceSpec::entry`.
+///
+/// # Safety
+/// `over` is the word of a live value; two words go to `to`.
+#[cfg(feature = "jit")]
+pub(crate) unsafe extern "C" fn word_entry(_: *mut u8, over: u64, position: f64, pair: u32, to: *mut u64) -> f64 {
+    let (Some(at), Some(o)) = (LoopAt::of(position), super::object_in(over)) else { return f64::NAN };
+    let Callable::Entries(data) = &o.call else { return f64::NAN };
+    if (at.kind == 2) != (pair != 0) {
+        return f64::NAN;
+    }
+    let Some((k, v, next)) = loop_entry(data.as_ref(), at) else { return 0.0 };
+    *to = if at.kind == 0 { v.bits() } else { k.bits() };
+    if pair != 0 {
+        *to.add(1) = v.bits();
+    }
+    next.number()
+}
+
+/// `next()` for a Map/Set iterator: reads the live backing entries at the current index (so entries
+/// appended during iteration are observed).
+pub(crate) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+    let step = this.as_obj().and_then(|o| map_set_iter_try_step(i, o));
+    Ok(match step {
+        None => return Err(super::incompatible(i)),
+        Some(Some(v)) => iter_result(i, v, false),
+        Some(None) => iter_result(i, Value::Undefined, true),
+    })
+}
+
+/// Every remaining value of a Map/Set iterator, leaving it done.
 pub(crate) fn map_set_iter_drain(i: &mut Interp, obj: &Gc) -> Vec<Value> {
-    let (coll, done, mut idx, kind) = {
-        let b = obj.borrow();
-        let num = |k: &str| -> f64 {
-            match b.props.get(k).map(|p| p.value()) {
-                Some(Value::Num(n)) => n,
-                _ => 0.0,
-            }
-        };
-        (
-            b.props.get("__ci_coll").map(|p| p.value()),
-            matches!(
-                b.props.get("__ci_done").map(|p| p.value()),
-                Some(Value::Bool(true))
-            ),
-            num("__ci_index") as u64,
-            num("__ci_kind") as u8,
-        )
-    };
-    if done {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut pairs: Vec<(Value, Value)> = Vec::new();
-    if let Some(data) = coll
-        .as_ref()
-        .and_then(map_ptr)
-        .and_then(|p| i.map_data.get(&p))
-    {
-        while let Some((k, v)) = data.next(&mut idx) {
-            match kind {
-                1 => out.push(k.unpack()),
-                2 => pairs.push((k.unpack(), v.unpack())),
-                _ => out.push(v.unpack()),
-            }
-        }
-    }
-    for (k, v) in pairs {
-        out.push(i.make_array(vec![k, v]));
-    }
-    set_internal(obj, "__ci_index", Value::Num(idx as f64));
-    set_internal(obj, "__ci_done", Value::Bool(true));
-    out
+    std::iter::from_fn(|| map_set_iter_step(i, obj)).collect()
 }
 
-/// One `next()` of a Map/Set iterator (`obj` carries the `__ci_coll` brand) without the
-/// iterator-result object: `Some(value)`, or `None` once exhausted. Advances the iterator's
-/// state exactly as `next()` does, so a caller that would immediately unpack the fresh result
-/// object may use this instead.
-pub(crate) fn map_set_iter_step(i: &mut Interp, obj: &Gc) -> Option<Value> {
-    // The common case: a live iterator of the learned layout, stepped by slot.
-    let (shape, cs, is, ks) = ITER_LAYOUT.with(std::cell::Cell::get);
-    let state = {
-        let b = obj.borrow();
-        if b.props.shape() == shape {
-            let get = |s: usize| b.props.entry_at(s).map(|p| p.value());
-            match (get(cs), get(is), get(ks)) {
-                (Some(Value::Obj(c)), Some(Value::Num(idx)), Some(Value::Num(kind))) => {
-                    Some((c, idx as u64, kind as u8))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
-    };
-    let Some((coll, idx, kind)) = state else {
-        let r = map_set_iter_step_slow(i, obj);
-        learn_iter_layout(obj);
-        return r;
-    };
-    step_at(i, obj, coll, idx, kind, is)
+/// One `next()` of a Map/Set iterator without the iterator-result object: `Some(value)`, or `None`
+/// once exhausted. Advances the iterator's state exactly as `next()` does, so a caller that would
+/// immediately unpack the fresh result object may use this instead.
+pub(crate) fn map_set_iter_step(i: &Interp, obj: &Gc) -> Option<Value> {
+    map_set_iter_try_step(i, obj).flatten()
 }
 
-/// [`map_set_iter_step`] for an object that may not be a Map/Set iterator: `None` when it
-/// lacks the brand.
-pub(crate) fn map_set_iter_try_step(i: &mut Interp, obj: &Gc) -> Option<Option<Value>> {
-    let (shape, cs, is, ks) = ITER_LAYOUT.with(std::cell::Cell::get);
-    let state = {
-        let b = obj.borrow();
-        if b.props.shape() == shape {
-            let get = |s: usize| b.props.entry_at(s).map(|p| p.value());
-            match (get(cs), get(is), get(ks)) {
-                (Some(Value::Obj(c)), Some(Value::Num(idx)), Some(Value::Num(kind))) => {
-                    Some((c, idx as u64, kind as u8))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
-    };
-    match state {
-        Some((coll, idx, kind)) => Some(step_at(i, obj, coll, idx, kind, is)),
-        None if obj.borrow().props.get("__ci_coll").is_some() => Some(map_set_iter_step(i, obj)),
-        None => None,
+/// [`map_set_iter_step`] for an object that may not be a Map/Set iterator: `None` when it is not.
+#[inline]
+pub(crate) fn map_set_iter_try_step(i: &Interp, obj: &Gc) -> Option<Option<Value>> {
+    let mut b = obj.try_borrow_mut().ok()?;
+    let Callable::Cursor(cursor) = &mut b.call else { return None };
+    let Cursor { over, at, kind } = &mut **cursor;
+    let Some(coll) = over else { return Some(None) };
+    let step = i.entries_of(coll).and_then(|data| data.next(at)).map(|(k, v)| match kind {
+        1 => k.unpack(),
+        2 => i.make_array_iter([k.unpack(), v.unpack()].into_iter()),
+        _ => v.unpack(),
+    });
+    if step.is_none() {
+        // A once-exhausted iterator stays done, even if the collection later grows.
+        let over = over.take();
+        drop(b);
+        drop(over);
     }
-}
-
-fn step_at(
-    i: &mut Interp,
-    obj: &Gc,
-    coll: Gc,
-    mut idx: u64,
-    kind: u8,
-    is: usize,
-) -> Option<Value> {
-    let entry = i
-        .map_data
-        .get(&(Gc::as_ptr(&coll) as usize))
-        .and_then(|e| e.next(&mut idx))
-        .map(|(k, v)| match kind {
-            1 => (k.unpack(), None),
-            2 => (k.unpack(), Some(v.unpack())),
-            _ => (v.unpack(), None),
-        });
-    let set_idx = |idx: u64| {
-        if let Some(p) = obj.borrow_mut().props.entry_at_mut(is) {
-            p.set_value(Value::Num(idx as f64));
-        }
-    };
-    match entry {
-        Some((a, None)) => {
-            set_idx(idx);
-            Some(a)
-        }
-        Some((k, Some(v))) => {
-            set_idx(idx);
-            Some(i.make_array(vec![k, v]))
-        }
-        None => {
-            set_idx(idx);
-            set_internal(obj, "__ci_done", Value::Bool(true));
-            None
-        }
-    }
-}
-
-thread_local! {
-    /// A live (not exhausted) Map/Set iterator object's layout: its shape and the slots of
-    /// `__ci_coll`, `__ci_index` and `__ci_kind` (a shape pins its key order).
-    static ITER_LAYOUT: std::cell::Cell<(u32, usize, usize, usize)> =
-        const { std::cell::Cell::new((u32::MAX, 0, 0, 0)) };
-}
-
-fn learn_iter_layout(obj: &Gc) {
-    let b = obj.borrow();
-    let p = &b.props;
-    if p.slot_of("__ci_done").is_some() {
-        return;
-    }
-    if let (Some(cs), Some(is), Some(ks)) = (
-        p.slot_of("__ci_coll"),
-        p.slot_of("__ci_index"),
-        p.slot_of("__ci_kind"),
-    ) {
-        ITER_LAYOUT.with(|l| l.set((p.shape(), cs, is, ks)));
-    }
-}
-
-fn map_set_iter_step_slow(i: &mut Interp, obj: &Gc) -> Option<Value> {
-    let (coll, done, mut idx, kind) = {
-        let b = obj.borrow();
-        let num = |k: &str| -> f64 {
-            match b.props.get(k).map(|p| p.value()) {
-                Some(Value::Num(n)) => n,
-                _ => 0.0,
-            }
-        };
-        (
-            b.props.get("__ci_coll").map(|p| p.value()),
-            matches!(
-                b.props.get("__ci_done").map(|p| p.value()),
-                Some(Value::Bool(true))
-            ),
-            num("__ci_index") as u64,
-            num("__ci_kind") as u8,
-        )
-    };
-    // A once-exhausted iterator stays done, even if the collection later grows.
-    if done {
-        return None;
-    }
-    let coll_ptr = coll.as_ref().and_then(map_ptr);
-    // Skip tombstoned (deleted) slots so the iterator observes a live view.
-    let entry = coll_ptr
-        .and_then(|p| i.map_data.get(&p))
-        .and_then(|e| e.next(&mut idx).map(|(k, v)| (k.unpack(), v.unpack())));
-    match entry {
-        Some((k, v)) => {
-            set_internal(obj, "__ci_index", Value::Num(idx as f64));
-            Some(match kind {
-                1 => k,
-                2 => i.make_array(vec![k, v]),
-                _ => v,
-            })
-        }
-        None => {
-            set_internal(obj, "__ci_index", Value::Num(idx as f64));
-            set_internal(obj, "__ci_done", Value::Bool(true));
-            None
-        }
-    }
+    Some(step)
 }
 
 /// V8's `previewEntries` for a Map/Set iterator: its remaining entries without advancing it.
 /// An entries iterator yields flat `[k0, v0, k1, v1, …]` and `true`; otherwise the values and
 /// `false`. `None` when `obj` is not a Map/Set iterator.
 pub(crate) fn map_set_iter_preview(i: &Interp, obj: &Gc) -> Option<(Vec<Value>, bool)> {
-    let (coll, done, mut idx, kind) = {
-        let b = obj.borrow();
-        let num = |k: &str| -> f64 {
-            match b.props.get(k).map(|p| p.value()) {
-                Some(Value::Num(n)) => n,
-                _ => 0.0,
-            }
-        };
-        (
-            b.props.get("__ci_coll").map(|p| p.value())?,
-            matches!(
-                b.props.get("__ci_done").map(|p| p.value()),
-                Some(Value::Bool(true))
-            ),
-            num("__ci_index") as u64,
-            num("__ci_kind") as u8,
-        )
+    let cursor = match &obj.borrow().call {
+        Callable::Cursor(cursor) => (**cursor).clone(),
+        _ => return None,
     };
+    let (mut idx, kind) = (cursor.at, cursor.kind);
     let mut out = Vec::new();
-    if !done {
-        if let Some(data) = map_ptr(&coll).and_then(|p| i.map_data.get(&p)) {
-            while let Some((k, v)) = data.next(&mut idx) {
-                match kind {
-                    1 => out.push(k.unpack()),
-                    2 => {
-                        out.push(k.unpack());
-                        out.push(v.unpack());
-                    }
-                    _ => out.push(v.unpack()),
+    if let Some(data) = cursor.over.as_ref().and_then(|over| i.entries_of(over)) {
+        while let Some((k, v)) = data.next(&mut idx) {
+            match kind {
+                1 => out.push(k.unpack()),
+                2 => {
+                    out.push(k.unpack());
+                    out.push(v.unpack());
                 }
+                _ => out.push(v.unpack()),
             }
         }
     }

@@ -21,7 +21,8 @@ fn color(w: &mut Work, limit: usize, spill: bool) -> Result<(Live, Assignment), 
     loop {
         fold::cover(w);
         let live = live::analyze(w).unwrap();
-        match assign::allocate(w, &live, limit, spill) {
+        let graph = assign::graph(w, &live);
+        match assign::allocate(w, &live, &graph, limit, spill, false) {
             Ok(a) => return Ok((live, a)),
             Err(Failure::Windows(bad)) => fold::rebuild_calls(w, &bad)?,
             Err(Failure::Exhausted(why)) => return Err(why),

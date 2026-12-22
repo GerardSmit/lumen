@@ -2,6 +2,7 @@
 
 use super::iteration::{collection_for_each, collection_iter_kind};
 use super::{canonicalize_map_key, coll_live_len};
+use super::lookup::{MAP_GET, MAP_HAS, METHODS, SET_HAS};
 use crate::builtins::collection_data::CollectionData;
 use crate::builtins::{
     ab, arg, coll_ptr_kind, install_species, same_value_zero, set_to_string_tag,
@@ -10,15 +11,24 @@ use crate::interpreter::Interp;
 use crate::value::Gc;
 use crate::value::{NativeFn, Object, Property, Value, set_builtin};
 
-fn map_size(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+pub(super) fn map_size(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let ptr = coll_ptr_kind(i, &this, Some("Map"))?;
     Ok(Value::Num(coll_live_len(i, ptr) as f64))
 }
 
-fn set_size(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+pub(super) fn set_size(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
     Ok(Value::Num(coll_live_len(i, ptr) as f64))
 }
+
+macro_rules! iterators {
+    ($($name:ident: $kind:literal of $want:literal),*) => {
+        $(pub(crate) fn $name(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+            collection_iter_kind(i, &this, $kind, $want)
+        })*
+    };
+}
+iterators!(set_values: 0 of "Set", set_entries: 2 of "Set", map_values: 0 of "Map", map_keys: 1 of "Map", map_entries: 2 of "Map");
 
 pub(super) fn install_map_methods(it: &mut Interp) {
     let mp = it.extra_protos.get("Map").cloned().unwrap();
@@ -79,12 +89,12 @@ pub(super) fn install_map_like(
         adder,
     );
     if !is_set {
-        it.def_method(&proto, "get", 1, super::lookup::map_get);
+        it.def_method(&proto, "get", 1, METHODS[MAP_GET as usize]);
     }
     let has_fn: NativeFn = if is_set {
-        super::lookup::set_has
+        METHODS[SET_HAS as usize]
     } else {
-        super::lookup::map_has
+        METHODS[MAP_HAS as usize]
     };
     it.def_method(&proto, "has", 1, has_fn);
     // Delete marks the matching entry with a tombstone (keeping its slot) so a concurrent forEach /
@@ -137,30 +147,17 @@ pub(super) fn install_map_like(
         |i, this, a| collection_for_each(i, this, a, Some("Map"))
     };
     it.def_method(&proto, "forEach", 1, for_each_fn);
-    let (values_fn, keys_fn, entries_fn): (NativeFn, NativeFn, NativeFn) = if is_set {
-        (
-            |i, this, _| collection_iter_kind(i, &this, 0, "Set"),
-            |i, this, _| collection_iter_kind(i, &this, 1, "Set"),
-            |i, this, _| collection_iter_kind(i, &this, 2, "Set"),
-        )
-    } else {
-        (
-            |i, this, _| collection_iter_kind(i, &this, 0, "Map"),
-            |i, this, _| collection_iter_kind(i, &this, 1, "Map"),
-            |i, this, _| collection_iter_kind(i, &this, 2, "Map"),
-        )
-    };
+    let (values_fn, entries_fn): (NativeFn, NativeFn) = if is_set { (set_values, set_entries) } else { (map_values, map_entries) };
     it.def_method(&proto, "values", 0, values_fn);
     it.def_method(&proto, "entries", 0, entries_fn);
     if is_set {
         // Set.prototype.keys is the *same* function object as Set.prototype.values.
-        let _ = keys_fn;
         let values_prop = proto.borrow().props.get("values").map(|p| p.clone());
         if let Some(p) = values_prop {
             proto.borrow_mut().props.insert("keys", p);
         }
     } else {
-        it.def_method(&proto, "keys", 0, keys_fn);
+        it.def_method(&proto, "keys", 0, map_keys);
     }
 
     // `size` accessor.
@@ -217,13 +214,11 @@ pub(super) fn install_map_like(
                 }
             }
             let m = Object::new(i.extra_protos.get("Map").cloned());
-            let ptr = Gc::as_ptr(&m) as usize;
             let entries: CollectionData = groups
                 .into_iter()
                 .map(|(k, v)| (k, i.make_array(v)))
                 .collect();
-            i.gc_pin(&m);
-            i.map_data.insert(ptr, entries);
+            i.give_entries(&m, entries.into());
             Ok(Value::Obj(m))
         });
     }

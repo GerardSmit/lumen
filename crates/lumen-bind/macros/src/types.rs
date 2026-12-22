@@ -196,7 +196,7 @@ fn float_record(fields: &[Field]) -> (String, String) {
     let layout = format!("const __FIELDS: &[{B}::Field] = &[{names}];");
     (
         format!("{layout} if let ::core::option::Option::Some(__numbers) = H::try_read_floats::<{n}>(cx, v, __FIELDS, ::core::option::Option::None) {{ return ::core::result::Result::Ok(Self {{ {init} }}); }}"),
-        format!("{layout} if let ::core::option::Option::Some(__record) = H::try_write_floats(ctx, __FIELDS, [{values}]) {{ return ::core::result::Result::Ok(__record); }}"),
+        format!("{layout} if let ::core::option::Option::Some(__record) = H::try_write_floats_checked(ctx, __FIELDS, [{values}])? {{ return ::core::result::Result::Ok(__record); }}"),
     )
 }
 

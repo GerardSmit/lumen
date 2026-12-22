@@ -438,7 +438,7 @@ mod tests {
                 Some(x)
             },
         );
-        assert_eq!(result.unwrap_err().collect::<Vec<_>>(), values);
+        assert!(result.unwrap_err().eq(values));
         assert_eq!(visits.get(), values.len());
         let Ok(words) = literal([1, 2].into_iter(), |x| Some(*x), |x| x) else {
             panic!("numeric literal was rejected")

@@ -23,12 +23,17 @@ pub mod legalize;
 pub mod licm;
 pub mod machinst;
 pub mod opt;
+mod promote;
+mod settle;
 #[cfg(any(test, feature = "random"))]
 pub mod random;
+pub mod reducible;
 pub mod regalloc;
 pub mod target_codegen;
 pub mod unroll;
+mod unswitch;
 pub mod unwind;
+mod values;
 pub mod verify;
 pub mod version;
 pub mod wasm;

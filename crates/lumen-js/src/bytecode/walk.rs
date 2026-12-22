@@ -1,0 +1,211 @@
+//! Loops of the Array methods over a callback, as functions of the bytecode tier.
+//!
+//! A builtin that calls a function for every element enters the bytecode loop anew each time. Its
+//! loop written in JS and compiled once per callback calls the callback as any function calls
+//! another: the feedback of that call has one callee, so native code runs it in place, and a long
+//! loop goes on in native code as soon as there is some.
+//!
+//! The builtin stays in charge of everything else: it checks its arguments, makes the result and
+//! runs the first calls itself. A walk has no line in stack traces ([`is_walk`]).
+use super::*;
+use crate::ast::{Function, Stmt};
+use crate::value::{Callable, Exotic};
+use std::cell::OnceCell;
+
+/// A method's loop from index `k` to `n` of the array `a` with the callback `f`. It gives what the
+/// method gives, `r` for those that build something.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Walk {
+    ForEach,
+    Some,
+    Every,
+    Find,
+    FindIndex,
+    Map,
+    /// The kept elements go to `r` from index `j`.
+    Filter,
+    Reduce,
+    /// What the callback gives goes to `r` by the function `j` ([`Walks::append`]).
+    FlatMap,
+    /// `Map` for the methods that make a list of something else: they pass only the element and its
+    /// index.
+    From,
+    /// A stable merge sort of `a` by the comparator `f`: `r` and `j` are lists of the indices up to
+    /// `n`, and it gives the one that has them in order.
+    Sort,
+}
+
+const COUNT: usize = 11;
+
+/// Runs of eight by insertion, then merges of runs that are not in order as they are.
+const SORT: &str = "function w(f,a,n,k,p,q){\"use strict\";\
+for(let s=0;s<n;s+=8){const e=s+8<n?s+8:n;for(let x=s+1;x<e;x++){const i=p[x],v=a[i];let y=x;\
+while(y>s&&+f(a[p[y-1]],v)>0){p[y]=p[y-1];y--}p[y]=i}}\
+for(let h=8;h<n;h*=2){for(let s=0;s<n;s+=2*h){const m=s+h<n?s+h:n,e=m+h<n?m+h:n;let x=s,y=m,z=s;\
+if(m<e&&+f(a[p[m-1]],a[p[m]])>0){while(x<m&&y<e)q[z++]=+f(a[p[x]],a[p[y]])>0?p[y++]:p[x++]}\
+while(x<m)q[z++]=p[x++];while(y<e)q[z++]=p[y++]}const t=p;p=q;q=t}\
+return p}";
+
+/// A name no function in source text has.
+const NAME: &str = "%walk%";
+
+impl Walk {
+    /// A hole is an element the prototypes do not have either, which reads as `undefined`. There are
+    /// none to skip when `whole`.
+    fn source(self, whole: bool) -> String {
+        let has = if whole { "" } else { "if(v!==undefined||k in a)" };
+        let (has, each, end) = match self {
+            Walk::ForEach => (has, "f(v,k,a)", ""),
+            Walk::Some => (has, "if(f(v,k,a))return true", "return false"),
+            Walk::Every => (has, "if(!f(v,k,a))return false", "return true"),
+            Walk::Find => ("", "if(f(v,k,a))return v", ""),
+            Walk::FindIndex => ("", "if(f(v,k,a))return k", "return -1"),
+            Walk::Map => (has, "r[k]=f(v,k,a)", "return r"),
+            Walk::Filter => (has, "if(f(v,k,a))r[j++]=v", "return r"),
+            Walk::Reduce => (has, "r=f(r,v,k,a)", "return r"),
+            Walk::FlatMap => (has, "j(r,f(v,k,a))", "return r"),
+            Walk::From => ("", "r[k]=f(v,k)", "return r"),
+            Walk::Sort => return SORT.into(),
+        };
+        format!("function w(f,a,n,k,r,j){{\"use strict\";for(;k<n;k++){{const v=a[k];{has}{each}}}{end}}}")
+    }
+}
+
+/// The walks made, by callback, and the functions they are copies of.
+#[derive(Default)]
+pub(crate) struct Walks {
+    of: Vec<Made>,
+    next: usize,
+    sources: [[Option<Rc<Function>>; 2]; COUNT],
+    append: Option<Value>,
+}
+
+impl Walks {
+    /// `flat_append` as a function that code can call.
+    pub(crate) fn append(i: &mut Interp) -> Value {
+        if let Some(f) = &i.vm_shared.walks.append {
+            return f.clone();
+        }
+        let f = Value::Obj(i.make_native("append", 2, crate::builtins::flat_append));
+        i.vm_shared.walks.append.insert(f).clone()
+    }
+}
+
+struct Made {
+    /// The callback's function, which stays the one at its address.
+    callback: Rc<Function>,
+    op: Walk,
+    whole: bool,
+    walk: Value,
+}
+
+/// The walks kept: a callback whose walk made room for another gets a new one.
+const KEPT: usize = 128;
+/// Calls of a callback, made or to come, that are worth a loop of its own.
+const CALLS: u32 = 200;
+
+/// Whether `o`, a function object of a frame, is a walk.
+pub(crate) fn is_walk(o: &Gc) -> bool {
+    o.try_borrow().is_ok_and(|b| matches!(&b.call, Callable::User(u) if u.func.name.as_deref() == Some(NAME)))
+}
+
+/// Whether elements of `o` are found the way the bytecode finds them, with no code to run.
+fn plain(i: &Interp, o: &Gc) -> bool {
+    matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Gc::as_ptr(o) as usize) && i.array_append_unshadowed(o)
+}
+
+/// The walk `op` of `callback` over `o`, if it is one over a list of the program, when `left` more
+/// calls are worth one, or why not.
+pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, left: usize) -> Result<Value, No> {
+    let Value::Obj(c) = callback else { return Err(No::Never) };
+    // Every index of a typed array has an element, which only the engine reads.
+    let whole = o.is_some_and(|o| i.typed_arrays.contains_key(&(Gc::as_ptr(o) as usize)));
+    if i.vm_shared.debug.attached() || i.multi_realm() || !whole && o.is_some_and(|o| !plain(i, o)) {
+        return Err(No::Never);
+    }
+    if shared::ensure_written(i, callback).is_err() {
+        return Err(No::Never);
+    }
+    let Some(closure) = shared::direct_closure(c) else { return Err(No::Never) };
+    if left < CALLS as usize && closure.proto.tier.calls.get() < CALLS {
+        return Err(No::NotYet);
+    }
+    let func = match &c.borrow().call {
+        Callable::User(u) => u.func.clone(),
+        _ => return Err(No::Never),
+    };
+    if let Some(m) = i.vm_shared.walks.of.iter().find(|m| m.op == op && m.whole == whole && Rc::ptr_eq(&m.callback, &func)) {
+        return Ok(m.walk.clone());
+    }
+    let walk = make(i, op, whole).ok_or(No::Never)?;
+    let made = Made { callback: func, op, whole, walk: walk.clone() };
+    let walks = &mut i.vm_shared.walks;
+    if walks.of.len() < KEPT {
+        walks.of.push(made);
+    } else {
+        let at = walks.next % KEPT;
+        walks.next = at + 1;
+        drop(std::mem::replace(&mut walks.of[at], made));
+    }
+    Ok(walk)
+}
+
+/// How native code that runs the callback of `filter` or `map` in place makes the result.
+#[cfg(feature = "jit")]
+pub(crate) const LIST: lumen_vm::bytecode::jit::EachList = lumen_vm::bytecode::jit::EachList { room, list };
+
+/// The most elements of a result made so: the memory stays.
+#[cfg(feature = "jit")]
+const ROOM: f64 = 65536.0;
+
+// SAFETY: native code passes its interpreter and a live value.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn room(lang: *mut u8, receiver: *const u8, n: f64) -> *mut u64 {
+    let i = &mut (*(lang as *mut shared::JsLang)).0;
+    let Value::Obj(o) = &*receiver.cast::<Value>() else { return std::ptr::null_mut() };
+    if n > ROOM || !crate::builtins::makes_arrays(i, o) {
+        return std::ptr::null_mut();
+    }
+    let room = &mut i.vm_shared.room;
+    room.reserve(n as usize);
+    room.as_mut_ptr()
+}
+
+// SAFETY: native code passes its interpreter and how many live words it left in `room`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn list(lang: *mut u8, n: usize) -> u64 {
+    let i = &mut (*(lang as *mut shared::JsLang)).0;
+    let words = std::slice::from_raw_parts(i.vm_shared.room.as_ptr(), n);
+    let of = |&w: &u64| std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(w)).unpack();
+    let Value::Obj(o) = i.make_array_iter(words.iter().map(of)) else { unreachable!("an array is an object") };
+    crate::value::Gc::into_raw(o) as u64
+}
+
+/// Why there is no walk: this one loop is not for it, or not so far.
+pub(super) enum No {
+    Never,
+    NotYet,
+}
+
+fn make(i: &mut Interp, op: Walk, whole: bool) -> Option<Value> {
+    let source = match &i.vm_shared.walks.sources[op as usize][usize::from(whole)] {
+        Some(f) => f.clone(),
+        None => {
+            let body = crate::parser::parse_script(&op.source(whole), false).ok()?;
+            let Some(Stmt::FuncDecl(f)) = body.into_iter().next() else { return None };
+            f.ensure_body().ok()?;
+            i.vm_shared.walks.sources[op as usize][usize::from(whole)] = Some(f.clone());
+            f
+        }
+    };
+    let mut f = (*source).clone();
+    f.name = Some(NAME.into());
+    f.code = OnceCell::new();
+    f.fn_maps = OnceCell::new();
+    let f = Rc::new(f);
+    let code = crate::ir::compile_function(i, &f)?;
+    f.release_body();
+    let _ = f.code.set(Some(code));
+    let env = i.global_env.clone();
+    Some(i.make_function(f, env))
+}

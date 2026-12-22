@@ -1441,7 +1441,7 @@ impl<'a> Pre<'a> {
     fn primary(&mut self) -> Option<K> {
         self.last_paren = false;
         match self.kind() {
-            Tok::Num(_) | Tok::BigInt(_) | Tok::Str(_) => {
+            Tok::Num(_) | Tok::BigInt(_) | Tok::Str(_) | Tok::Data(_) => {
                 self.advance();
                 Some(K::Other)
             }

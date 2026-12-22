@@ -35,7 +35,7 @@ const MAGIC: u32 = 0x4c_53_4e_31; // "LSN1"
 /// The split ahead-of-time form (see [`encode_split`]).
 const MAGIC_SPLIT: u32 = 0x4c53_4e32; // "LSN2"
 /// Bump on any AST or format change. A mismatch makes `decode` fail → caller re-parses.
-pub(crate) const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 7;
 
 /// A call/`new` source position (stack traces): LEB128 of `pos + 1`, 0 = none (`NO_POS`).
 fn enc_pos(w: &mut Writer, pos: u32) {
@@ -1095,6 +1095,7 @@ impl SplitUnit {
             is_generator: flags & 8 != 0,
             is_async: flags & 16 != 0,
             is_method: flags & 32 != 0,
+            fields: None,
             is_fn_expr: flags & 64 != 0,
             source,
             scan: Cell::new(scan),
@@ -1814,6 +1815,10 @@ fn enc_expr(w: &mut Writer, e: &Expr) {
         }
         Expr::ImportMeta => w.u8(33),
         Expr::NewTarget => w.u8(34),
+        Expr::Data(text) => {
+            w.u8(35);
+            w.str(text);
+        }
     }
 }
 
@@ -1942,6 +1947,7 @@ fn dec_expr(r: &mut Reader) -> R<Expr> {
         },
         33 => Expr::ImportMeta,
         34 => Expr::NewTarget,
+        35 => Expr::Data(r.str()?.into()),
         t => return Err(format!("snapshot: bad Expr tag {t}")),
     })
 }
@@ -2482,6 +2488,7 @@ fn dec_function(r: &mut Reader) -> R<Rc<Function>> {
         is_generator: flags & 8 != 0,
         is_async: flags & 16 != 0,
         is_method: flags & 32 != 0,
+        fields: None,
         is_fn_expr: flags & 64 != 0,
         source,
         // Lazy runtime caches — start empty, exactly as the parser leaves them.

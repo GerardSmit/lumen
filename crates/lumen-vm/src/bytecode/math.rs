@@ -21,6 +21,8 @@ pub enum MathOp<U, B> {
     Floor,
     Ceil,
     Trunc,
+    /// 1 when the operand is a finite integer, else 0.
+    Whole,
     /// A pure function.
     Call(U),
     /// NaN if either is, and -0 below +0.
@@ -28,13 +30,15 @@ pub enum MathOp<U, B> {
     Max,
     /// `x` when `x op y` holds, else `y`. With `swap`, `y` when `y op x` holds, else `x`.
     Select { op: CmpOp, swap: bool },
+    /// The low 32 bits of the product of both operands, each cut to 32 bits, as a signed integer.
+    WrapMul,
     /// A pure function of two operands.
     Call2(B),
 }
 
 impl<U, B> MathOp<U, B> {
     pub fn binary(&self) -> bool {
-        matches!(self, MathOp::Min | MathOp::Max | MathOp::Select { .. } | MathOp::Call2(_))
+        matches!(self, MathOp::Min | MathOp::Max | MathOp::Select { .. } | MathOp::WrapMul | MathOp::Call2(_))
     }
 }
 
@@ -54,11 +58,16 @@ impl F64Op {
             MathOp::Floor => x.floor(),
             MathOp::Ceil => x.ceil(),
             MathOp::Trunc => x.trunc(),
+            MathOp::Whole => ((x - x.trunc()) == 0.0) as u8 as f64,
             MathOp::Call(f) => f(x),
             MathOp::Min => Extremum::Min.ieee_f64(x, y),
             MathOp::Max => Extremum::Max.ieee_f64(x, y),
             MathOp::Select { op, swap: false } => if op.num(x, y) { x } else { y },
             MathOp::Select { op, swap: true } => if op.num(y, x) { y } else { x },
+            MathOp::WrapMul => {
+                let low = lumen_common::float::trunc_i32_wrapping;
+                low(x).wrapping_mul(low(y)) as f64
+            }
             MathOp::Call2(f) => f(x, y),
         }
     }
@@ -107,18 +116,30 @@ pub struct MathFn {
     pub to_int: bool,
     /// A result that is not finite takes the ordinary call (which may raise).
     pub finite: bool,
+    /// The result, 0 or 1, is the language's boolean.
+    pub boolean: bool,
+    /// A boolean argument counts as 0 or 1.
+    pub bools: bool,
+    /// More than two arguments are taken from the left, two at a time.
+    pub many: bool,
 }
 
 impl MathFn {
     /// `op` on floats, its result as it is; integers take the ordinary call.
     pub const fn new(op: F64Op) -> MathFn {
-        MathFn { op, ints: IntArgs::Call, to_int: false, finite: false }
+        MathFn { op, ints: IntArgs::Call, to_int: false, finite: false, boolean: false, bools: false, many: false }
     }
     pub const fn ints(self, ints: IntArgs) -> MathFn {
         MathFn { ints, ..self }
     }
     pub const fn to_int(self) -> MathFn {
         MathFn { to_int: true, ..self }
+    }
+    pub const fn bools(self) -> MathFn {
+        MathFn { bools: true, ..self }
+    }
+    pub const fn boolean(self) -> MathFn {
+        MathFn { boolean: true, ..self }
     }
     pub const fn finite(self) -> MathFn {
         MathFn { finite: true, ..self }
@@ -127,21 +148,29 @@ impl MathFn {
     /// The result for `args`, or `None` when only the ordinary call gives it.
     #[inline]
     pub fn eval<L: Lang>(&self, args: &[L::Value]) -> Option<L::Value> {
-        let (a, b) = match args {
-            [a] if !self.op.binary() => (a, a),
-            [a, b] if self.op.binary() => (a, b),
+        let (a, b, rest) = match args {
+            [a] if !self.op.binary() => (a, a, &[][..]),
+            [a, b] if self.op.binary() => (a, b, &[][..]),
+            [a, b, rest @ ..] if self.many => (a, b, rest),
             _ => return None,
         };
         let num = |v: &L::Value| match L::num(v) {
             None if L::HAS_INT && self.ints == IntArgs::Float => L::int(v).map(|i| i as f64),
+            None if self.bools => bool_of::<L>(v).map(|b| b as u8 as f64),
             n => n,
         };
         if let (true, IntArgs::Own(op)) = (L::HAS_INT, self.ints) {
-            if let (Some(x), Some(y)) = (L::int(a), L::int(b)) {
+            if let (Some(x), Some(y), []) = (L::int(a), L::int(b), rest) {
                 return op.eval(x, y).map(L::from_int);
             }
         }
-        let z = self.op.eval(num(a)?, num(b)?);
+        let mut z = self.op.eval(num(a)?, num(b)?);
+        for v in rest {
+            z = self.op.eval(z, num(v)?);
+        }
+        if self.boolean {
+            return Some(L::from_bool(z != 0.0));
+        }
         if self.finite && !z.is_finite() {
             return None;
         }
@@ -150,6 +179,15 @@ impl MathFn {
         }
         (INT_MIN..-INT_MIN).contains(&z).then(|| L::from_int(z as i64))
     }
+}
+
+/// The boolean `v` holds, if it is one.
+fn bool_of<L: Lang>(v: &L::Value) -> Option<bool> {
+    use crate::value::VmValue;
+    let p = v as *const L::Value as *const u8;
+    // SAFETY: every value starts with its tag byte, and a boolean's byte is at `BOOL_OFFSET`
+    // (the layout contract of `VmValue`).
+    unsafe { (*p == <L::Value as VmValue>::BOOL_TAG).then(|| *p.add(<L::Value as VmValue>::BOOL_OFFSET) != 0) }
 }
 
 /// The least integer as a float; its negation is the first float past the greatest.
@@ -162,6 +200,34 @@ pub struct MathCall {
     /// Where the function is: 0 for the called value, else that argument (counted from 1), the
     /// called value being a marker that stands for it.
     pub at: u8,
+}
+
+/// A native that calls its one argument on each element of its receiver, in index order, with
+/// `(element, index, receiver)`, until a result decides or to the end ([`Lang::each_call`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EachOp {
+    /// Stops at the first truthy result and returns true; else false.
+    Any,
+    /// Stops at the first falsy result and returns false; else true.
+    All,
+    /// Stops at the first truthy result and returns that element; else nil.
+    Find,
+    /// Stops at the first truthy result and returns its index; else -1.
+    FindIndex,
+    /// Returns a new list of the elements with a truthy result.
+    Filter,
+    /// Returns a new list of the results.
+    Map,
+    /// Its second argument goes to the first call, before the element, and what a call returns to the
+    /// next one. Returns the last result.
+    Fold,
+}
+
+impl EachOp {
+    /// Whether it returns a new list.
+    pub fn lists(self) -> bool {
+        matches!(self, EachOp::Filter | EachOp::Map)
+    }
 }
 
 /// A language's math functions by the address of their native code.

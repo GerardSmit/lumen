@@ -846,7 +846,7 @@ impl Interp {
         // The policy implements exotic internal methods even though this
         // holder uses ordinary object storage. Compiled property operations
         // must forward through the policy rather than cache holder slots.
-        object.borrow().ic_plain.set(false);
+        object.borrow().unplain();
         let key = Gc::as_ptr(&object) as usize;
         self.ensure_window_proxy_registry();
         self.host_state

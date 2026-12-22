@@ -264,8 +264,8 @@ pub fn has_backend() -> bool {
     HAS_BACKEND || (cfg!(target_arch = "wasm32") && WASM_HOST.get().is_some())
 }
 
-/// The background compile thread (one per process, started on first use), where the pure half
-/// of compiles runs. Only on targets with native backends.
+/// The background compile threads (a few per process, started on first use), where the pure
+/// half of compiles runs. Only on targets with native backends.
 pub mod worker {
     /// A compile job.
     pub type Job = Box<dyn FnOnce() + Send>;
@@ -277,7 +277,12 @@ pub mod worker {
 
     /// Queue `job`; handed back when there is no thread.
     pub fn send(job: Job) -> Result<(), Job> {
-        imp::send(job)
+        imp::send(job, None)
+    }
+
+    /// Queue `job` behind all that [`send`] queues and behind such jobs of less `work`.
+    pub fn send_later(job: Job, work: usize) -> Result<(), Job> {
+        imp::send(job, Some(work))
     }
 
     #[cfg(all(
@@ -290,39 +295,104 @@ pub mod worker {
     ))]
     mod imp {
         use super::Job;
-        use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
+        use std::collections::VecDeque;
+        use std::sync::{Mutex, OnceLock, PoisonError};
+        use std::thread::Thread;
 
-        fn sender() -> Option<&'static Mutex<mpsc::Sender<Job>>> {
-            static TX: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
-            TX.get_or_init(|| {
-                let (tx, rx) = mpsc::channel::<Job>();
-                std::thread::Builder::new()
-                    .name("lumen-jit".into())
-                    .stack_size(16 << 20)
-                    .spawn(move || {
-                        for job in rx {
+        /// How many threads take jobs from the queue, on `cores`: a long compile does not hold up
+        /// the rest, which run interpreted until theirs is done.
+        fn threads(cores: usize) -> usize {
+            (cores / 3).clamp(3, 8).min(cores.saturating_sub(1)).max(1)
+        }
+
+        struct Jobs {
+            first: VecDeque<Job>,
+            /// Those to do when none of `first` is left, the one of the least work first. One thread
+            /// takes none of them, if there are more: a job that comes first finds one that is free.
+            later: Vec<(usize, Job)>,
+            doing_later: usize,
+            most_later: usize,
+            /// The threads without a job. The last one here gets the next: its caches still hold the
+            /// compiler.
+            idle: Vec<Thread>,
+        }
+
+        struct Queue {
+            jobs: Mutex<Jobs>,
+        }
+
+        impl Queue {
+            fn lock(&self) -> std::sync::MutexGuard<'_, Jobs> {
+                self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+
+            /// Do the next job.
+            fn work(&self) {
+                let mut jobs = self.lock();
+                loop {
+                    if let Some(job) = jobs.first.pop_front() {
+                        drop(jobs);
+                        return job();
+                    }
+                    if jobs.doing_later < jobs.most_later {
+                        let least = (0..jobs.later.len()).min_by_key(|&k| jobs.later[k].0);
+                        if let Some((_, job)) = least.map(|k| jobs.later.remove(k)) {
+                            jobs.doing_later += 1;
+                            drop(jobs);
                             job();
+                            self.lock().doing_later -= 1;
+                            return;
                         }
-                    })
-                    .ok()
-                    .map(|_| Mutex::new(tx))
-            })
-            .as_ref()
+                    }
+                    let me = std::thread::current();
+                    jobs.idle.push(me.clone());
+                    drop(jobs);
+                    std::thread::park();
+                    jobs = self.lock();
+                    jobs.idle.retain(|t| t.id() != me.id());
+                }
+            }
+        }
+
+        fn queue() -> Option<&'static Queue> {
+            const NONE: Jobs = Jobs { first: VecDeque::new(), later: Vec::new(), doing_later: 0, most_later: 1, idle: Vec::new() };
+            static QUEUE: Queue = Queue { jobs: Mutex::new(NONE) };
+            static STARTED: OnceLock<bool> = OnceLock::new();
+            STARTED
+                .get_or_init(|| {
+                    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    let n = threads(cores);
+                    QUEUE.lock().most_later = (n - 1).max(1);
+                    let start = |_: &usize| {
+                        let thread = std::thread::Builder::new().name("lumen-jit".into()).stack_size(16 << 20);
+                        // What a job frees was allocated by the thread that asked for it.
+                        thread.spawn(|| loop {
+                            QUEUE.work();
+                            lumen_common::fastalloc::hand_over();
+                        }).is_ok()
+                    };
+                    (0..n).filter(start).count() != 0
+                })
+                .then_some(&QUEUE)
         }
 
         pub(super) fn available() -> bool {
-            sender().is_some()
+            queue().is_some()
         }
 
-        pub(super) fn send(job: Job) -> Result<(), Job> {
-            match sender() {
-                Some(tx) => tx
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .send(job)
-                    .map_err(|e| e.0),
-                None => Err(job),
+        pub(super) fn send(job: Job, later: Option<usize>) -> Result<(), Job> {
+            let Some(queue) = queue() else { return Err(job) };
+            let mut jobs = queue.lock();
+            match later {
+                Some(work) => jobs.later.push((work, job)),
+                None => jobs.first.push_back(job),
             }
+            let idle = jobs.idle.pop();
+            drop(jobs);
+            if let Some(thread) = idle {
+                thread.unpark();
+            }
+            Ok(())
         }
     }
 
@@ -341,7 +411,7 @@ pub mod worker {
             false
         }
 
-        pub(super) fn send(job: Job) -> Result<(), Job> {
+        pub(super) fn send(job: Job, _: Option<usize>) -> Result<(), Job> {
             Err(job)
         }
     }

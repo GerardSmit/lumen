@@ -57,6 +57,7 @@ impl V {
 #[derive(Default)]
 struct MockCtx {
     log: Vec<String>,
+    fail_float_result: bool,
 }
 
 struct Cx<'s> {
@@ -352,7 +353,14 @@ impl RecordHost for Mock {
     fn field(_: &Cx<'_>, v: &V, name: Field, _: Slot) -> Result<Option<V>, String> {
         Ok(Some(v.get(name.snake)).filter(|f| !matches!(f, V::Nil)))
     }
-    fn record(_: &mut MockCtx, names: &[Field], values: &[V]) -> Result<V, String> {
+    fn try_write_floats_checked<const N: usize>(
+        ctx: &mut MockCtx, _: &'static [Field], _: [f64; N],
+    ) -> Result<Option<V>, String> {
+        if ctx.fail_float_result { return Err("record allocation failed".into()); }
+        Ok(None)
+    }
+    fn record(ctx: &mut MockCtx, names: &[Field], values: &[V]) -> Result<V, String> {
+        assert!(!ctx.fail_float_result, "retried a failed record allocation");
         Ok(V::Map(names.iter().zip(values).map(|(n, v)| (n.snake.to_string(), v.clone())).collect()))
     }
 }
@@ -438,6 +446,16 @@ fn float_record_without_host_specialization_keeps_host_spelling() {
     let output = invoke(&mut ctx, &m.get("bounds"), &V::Nil, &[input], &[]).unwrap();
     assert_eq!(output.get("low_value").num(), f64::from(1.1f32));
     assert_eq!(output.get("max").num(), 7.5);
+}
+
+#[test]
+fn float_record_failure_does_not_retry_the_generic_writer() {
+    let mut ctx = MockCtx::default();
+    let m = <Mock as Host>::module_object::<rec::Module>(&mut ctx).unwrap();
+    let input = V::Map(vec![("max".into(), V::Num(7.5)), ("low_value".into(), V::Num(1.1))]);
+    ctx.fail_float_result = true;
+    let err = invoke(&mut ctx, &m.get("bounds"), &V::Nil, &[input], &[]).unwrap_err();
+    assert_eq!(err, "record allocation failed");
 }
 
 #[test]

@@ -24,8 +24,8 @@ type Done<V> = Result<(), V>;
 /// Clone `v`, as a bit copy when it is trivial.
 #[inline(always)]
 pub(super) fn copy_val<L: Lang>(v: &L::Value) -> L::Value {
-    if L::trivial(v) {
-        // SAFETY: a trivial value has no drop glue and clones by copying its bits.
+    if L::share(v) {
+        // SAFETY: the copy of the bits has the count that `share` gave it.
         unsafe { ptr::read(v) }
     } else {
         v.clone()
@@ -42,6 +42,28 @@ pub(super) unsafe fn put<L: Lang>(slot: *mut L::Value, v: L::Value) {
     }
 }
 
+/// [`put`] for what a call left in memory: it was written in two pieces, from which one load of the
+/// whole does not forward.
+#[inline(always)]
+unsafe fn put_returned<L: Lang>(slot: *mut L::Value, v: L::Value) {
+    if !L::trivial(&*slot) {
+        ptr::drop_in_place(slot);
+    }
+    crate::value::copy_words(&v, slot);
+    std::mem::forget(v);
+}
+
+/// Empty `*slot`.
+#[inline(always)]
+unsafe fn empty<L: Lang>(slot: *mut L::Value) {
+    if L::loose(&*slot) {
+        L::give_back(&*slot);
+    } else {
+        ptr::drop_in_place(slot);
+    }
+    ptr::write(slot, Default::default());
+}
+
 /// Release a frame in increasing slot order. Most temporaries are trivial,
 /// so test a group of four tags before entering per-value drop glue.
 #[inline(always)]
@@ -56,10 +78,10 @@ pub(super) fn clear_frame<L: Lang>(mut slots: &mut [L::Value]) {
                 ptr::write(c, Default::default());
                 ptr::write(d, Default::default());
             } else {
-                put::<L>(a, Default::default());
-                put::<L>(b, Default::default());
-                put::<L>(c, Default::default());
-                put::<L>(d, Default::default());
+                empty::<L>(a);
+                empty::<L>(b);
+                empty::<L>(c);
+                empty::<L>(d);
             }
         }
         slots = rest;
@@ -72,7 +94,7 @@ pub(super) fn clear_frame<L: Lang>(mut slots: &mut [L::Value]) {
 pub(super) fn clear_values<L: Lang>(slots: &mut [L::Value]) {
     for slot in slots {
         // SAFETY: every slot in the slice is initialized.
-        unsafe { put::<L>(slot, Default::default()) };
+        unsafe { empty::<L>(slot) };
     }
 }
 
@@ -82,13 +104,12 @@ pub(super) fn clear_values<L: Lang>(slots: &mut [L::Value]) {
 #[inline(always)]
 pub(super) unsafe fn copy_slot<L: Lang>(dst: *mut L::Value, src: *const L::Value) {
     if L::trivial(&*src) {
-        if L::trivial(&*dst) {
-            ptr::copy(src, dst, 1);
-        } else {
-            *dst = ptr::read(src);
+        if !L::trivial(&*dst) {
+            ptr::drop_in_place(dst);
         }
+        crate::value::copy_words(src, dst);
     } else {
-        put::<L>(dst, (*src).clone());
+        put::<L>(dst, copy_val::<L>(&*src));
     }
 }
 
@@ -102,6 +123,17 @@ pub(super) fn slow_entry<L: Lang>(th: &mut Thread<L>, pc: usize) {
     let e = f.extent as usize;
     th.top = e;
     th.floor = e;
+}
+
+/// [`slow_entry`] of an instruction whose fast hook declined.
+#[inline(always)]
+fn op_entry<L: Lang>(th: &mut Thread<L>, pc: usize) {
+    #[cfg(feature = "jit")]
+    if L::CALL_FEEDBACK {
+        // SAFETY: ops run with their frame innermost.
+        unsafe { th.frames.last().unwrap_unchecked() }.proto().jit.note_slow(pc.wrapping_sub(1));
+    }
+    slow_entry(th, pc);
 }
 
 /// Before an extension op or iteration hook: it owns the frame's registers too. The top stays
@@ -150,28 +182,28 @@ pub(super) fn cmp_fast<L: Lang>(op: CmpOp, x: &L::Value, y: &L::Value) -> Option
 #[cold]
 #[inline(never)]
 fn arith_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize, op: ArithOp, x: L::Value, y: L::Value) -> Result<L::Value, L::Value> {
-    slow_entry(th, pc);
+    op_entry(th, pc);
     lang.arith_slow(th, op, x, y)
 }
 
 #[cold]
 #[inline(never)]
 fn cmp_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize, op: CmpOp, x: L::Value, y: L::Value) -> Result<L::Value, L::Value> {
-    slow_entry(th, pc);
+    op_entry(th, pc);
     lang.compare_slow(th, op, x, y)
 }
 
 #[cold]
 #[inline(never)]
 fn cmp_truth_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize, op: CmpOp, x: L::Value, y: L::Value) -> Result<bool, L::Value> {
-    slow_entry(th, pc);
+    op_entry(th, pc);
     lang.compare_truth_slow(th, op, x, y)
 }
 
 #[cold]
 #[inline(never)]
 fn truthy_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize, v: L::Value) -> Result<bool, L::Value> {
-    slow_entry(th, pc);
+    op_entry(th, pc);
     lang.truthy_slow(th, v)
 }
 
@@ -341,7 +373,7 @@ pub(super) unsafe fn neg<L: Lang>(
         return Ok(());
     }
     let x = x.clone();
-    slow_entry(th, at());
+    op_entry(th, at());
     let v = lang.neg_slow(th, x);
     *regs = regs_of(th);
     put::<L>((*regs).add(a), v?);
@@ -434,10 +466,10 @@ unsafe fn store_or<L: Lang>(
     slow: impl FnOnce(&mut Thread<L>) -> Result<L::Value, L::Value>,
 ) -> Done<L::Value> {
     if let Some(v) = fast {
-        put::<L>((*regs).add(a), v);
+        put_returned::<L>((*regs).add(a), v);
         return Ok(());
     }
-    slow_entry(th, at());
+    op_entry(th, at());
     let v = slow(th);
     *regs = regs_of(th);
     put::<L>((*regs).add(a), v?);
@@ -456,7 +488,7 @@ unsafe fn done_or<L: Lang>(
     if fast {
         return Ok(());
     }
-    slow_entry(th, at());
+    op_entry(th, at());
     let r = slow(th);
     *regs = regs_of(th);
     r
@@ -478,6 +510,33 @@ pub(super) unsafe fn len<L: Lang>(
         let x = x.clone();
         lang.len_slow(th, x)
     })
+}
+
+/// `R(a) = ` the next value of the iterator in `R(b)` and `R(b + 1)`, `R(c) = ` whether there was one.
+#[inline(always)]
+pub(super) unsafe fn iter_next<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    regs: &mut *mut L::Value,
+    a: usize,
+    b: usize,
+    c: usize,
+    at: impl FnOnce() -> usize,
+) -> Done<L::Value> {
+    let step = match lang.next_value_fast(&*(*regs).add(b), &mut *(*regs).add(b + 1)) {
+        Some(step) => step,
+        None => {
+            op_entry(th, at());
+            let base = th.frames.last().unwrap_unchecked().base as usize;
+            let step = lang.next_value(th, base + b);
+            *regs = regs_of(th);
+            step?
+        }
+    };
+    let has = step.is_some();
+    put::<L>((*regs).add(a), step.unwrap_or_default());
+    put::<L>((*regs).add(c), L::from_bool(has));
+    Ok(())
 }
 
 /// `R(a) = R(b) .. ... .. R(c)`. The caller then runs `Lang::gc_step`.
@@ -605,13 +664,14 @@ pub(super) unsafe fn set_field<L: Lang>(
     b: usize,
     name: &L::Value,
     ic: &Cell<L::Ic>,
+    defines: bool,
     at: impl FnOnce() -> usize,
 ) -> Done<L::Value> {
     let (o, v) = (&*(*regs).add(b), &*(*regs).add(a));
     let fast = lang.set_field_fast(o, name, v, ic);
     done_or(th, regs, fast, at, |th| {
         let (o, v) = (o.clone(), v.clone());
-        lang.set_field_slow(th, o, name, v, ic)
+        if defines { lang.define_field_slow(th, o, name, v, ic) } else { lang.set_field_slow(th, o, name, v, ic) }
     })
 }
 
@@ -633,7 +693,7 @@ pub(super) unsafe fn method<L: Lang>(
         Some(p) => p,
         None => {
             let o = o.clone();
-            slow_entry(th, at());
+            op_entry(th, at());
             let p = lang.method_pair_slow(th, o, name, ic);
             *regs = regs_of(th);
             p?
@@ -668,10 +728,7 @@ pub(super) unsafe fn new_closure<L: Lang>(
     }
     lang.new_closure_in(
         parent,
-        Closure {
-            proto: child.clone(),
-            upvals: ups.into_boxed_slice(),
-        },
+        Closure::new(child.clone(), ups.into_boxed_slice()),
     )
 }
 

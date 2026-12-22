@@ -185,7 +185,7 @@ fn long_concatenations_stay_lazy_and_flatten_once() {
     let (a, b) = (long('a', 200), long('b', 100));
     let c = Utf8Str::join(&a, &b);
     assert!(c.is_cons() && c.len() == 300 && c.ascii_hint());
-    assert!(c.core().cap_word() & ASCII_HINT == 0, "the optimizing tier must not see the hint");
+    assert!(c.core().cap_word() & (ASCII_HINT | CONS) == ASCII_HINT | CONS);
     assert_eq!(a.strong_count(), 2, "operands stay shared with the node");
     let first = c.as_str().as_ptr();
     assert_eq!(&c[198..202], "aabb");

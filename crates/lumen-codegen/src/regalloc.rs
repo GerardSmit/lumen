@@ -13,9 +13,11 @@
 //! live across calls end up in callee-saved registers or on the stack.
 //!
 //! Selection follows the RyuJIT order in simplified form: the hinted register (move source,
-//! fixed operand) if free, then the allocation order (caller-saved first). When nothing is free,
-//! the cheapest of the conflicting active values and the current value is spilled, where cost is
-//! the sum of `8^loop_depth` over the value's references.
+//! fixed operand) if free, then the allocation order (caller-saved first). When nothing is free, a
+//! value takes the register of values that are together used less often than it is (a use counts
+//! `8^loop_depth`, and next to nothing in cold blocks), or of ones that are used less often for the
+//! time they are live: one register serves many short values of a loop. Values that lose their
+//! register look for another one. What has none in the end goes to the stack.
 
 use crate::machinst::*;
 
@@ -91,6 +93,8 @@ impl<T: Copy + Default> Groups<T> {
 }
 
 const NONE: u32 = u32::MAX;
+/// How often a value that lost its register may look for another one.
+const MAX_LOST: u8 = 4;
 
 pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let nv = code.vreg_class.len();
@@ -216,6 +220,8 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let mut seg_tail = vec![NONE; nv];
     let mut seg_pool: Vec<(u32, u32, u32)> = Vec::with_capacity(nv + nv / 2);
     let mut weight = vec![0f64; nv];
+    // How long each value is live: positions, by how often they run.
+    let mut length = vec![0f64; nv];
     let mut hint: Vec<Option<PReg>> = vec![None; nv];
     // Values that want to share a register: copy source/destination, jump argument/parameter.
     let mut related_pairs: Vec<(u32, VReg)> = Vec::new();
@@ -235,7 +241,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         hi[v.index()] = hi[v.index()].max(p);
     };
     for (bi, b) in code.blocks.iter().enumerate() {
-        let w = 8f64.powi(b.loop_depth.min(6) as i32);
+        let w = if b.cold { 8f64.powi(b.loop_depth.min(3) as i32) / 1024.0 } else { 8f64.powi(b.loop_depth.min(6) as i32) };
         let entry = use_pos(b.start);
         let exit = def_pos(b.end - 1);
         for &p in &b.params {
@@ -290,6 +296,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         for v in touched.drain(..) {
             let vi = v.index();
             let (l, h) = (lo[vi], hi[vi]);
+            length[vi] += (h - l + 1) as f64 * w;
             let tail = seg_tail[vi];
             if tail != NONE && seg_pool[tail as usize].1 + 1 >= l {
                 let last = &mut seg_pool[tail as usize];
@@ -325,6 +332,8 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     seg_offsets.push(seg_items.len() as u32);
     drop((seg_head, seg_tail, seg_pool));
     let segs = |v: usize| &seg_items[seg_offsets[v] as usize..seg_offsets[v + 1] as usize];
+    // Spill weight per position covered: a short value is costly to spill and frees little.
+    let density: Vec<f64> = weight.iter().zip(&length).map(|(w, l)| w / l.max(f64::MIN_POSITIVE)).collect();
 
     // Values by first position (ties by number): a counting sort over the positions.
     let order: Vec<usize> = {
@@ -381,29 +390,54 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
             i < list.len() && list[i].0 <= e
         })
     };
-    // Owners of register `r`'s segments that overlap value `v`.
-    let overlapping = |assigned: &[Vec<(u32, u32, u32)>], r: PReg, v: usize| -> Vec<u32> {
+    // Owners of register `r`'s segments that overlap value `v`, how often they are used together, and
+    // the greatest of their densities; `None` when they are used more than `most` and one is denser
+    // than `dense`.
+    let overlapping = |assigned: &[Vec<(u32, u32, u32)>], r: PReg, v: usize, most: f64, dense: f64, out: &mut Vec<u32>| -> Option<f64> {
         let list = &assigned[r.bit() as usize];
-        let mut out = Vec::new();
+        out.clear();
+        let (mut sum, mut top) = (0.0, 0.0f64);
         for &(s, e) in segs(v) {
             let mut i = list.partition_point(|x| x.1 < s);
             while i < list.len() && list[i].0 <= e {
-                if !out.contains(&list[i].2) {
-                    out.push(list[i].2);
+                let o = list[i].2;
+                if out.last() != Some(&o) && !out.contains(&o) {
+                    out.push(o);
+                    sum += weight[o as usize];
+                    top = top.max(density[o as usize]);
+                    if sum >= most && top >= dense {
+                        return None;
+                    }
                 }
                 i += 1;
             }
         }
-        out
+        Some(sum)
     };
 
-    // ----- allocation: greedy over values in start order; registers hold disjoint segments -----
+    // ----- allocation: greedy over values in start order, then those that lost their register;
+    // registers hold disjoint segments -----
     let mut locs = vec![Loc::None; nv];
     let mut used_callee_saved = RegSet::EMPTY;
     let allowed = [RegSet::of(&info.order[0]), RegSet::of(&info.order[1])];
     // Segments assigned to each physical register, sorted and disjoint: (start, end, vreg).
     let mut assigned: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); 64];
-    for &v in &order {
+    let mut queue: std::collections::VecDeque<u32> = order.iter().map(|&v| v as u32).collect();
+    let mut lost = vec![0u8; nv];
+    let mut spilled: Vec<u32> = Vec::new();
+    let (mut owners, mut fewest) = (Vec::new(), Vec::new());
+    let mut last = false;
+    loop {
+        let Some(v) = queue.pop_front() else {
+            // Registers may have become free since these were looked at.
+            if std::mem::replace(&mut last, true) || spilled.is_empty() {
+                break;
+            }
+            spilled.sort_by(|&a, &b| weight[b as usize].total_cmp(&weight[a as usize]).then(a.cmp(&b)));
+            queue.extend(spilled.drain(..));
+            continue;
+        };
+        let v = v as usize;
         let class = code.class(VReg(v as u32));
         let ci = class_index(class);
         let usable = |r: PReg| r.class == class && allowed[ci].contains(r) && !clobbered(r, v);
@@ -417,26 +451,32 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         let mut choice = related_reg
             .or(hint[v].filter(|&r| free(&assigned, r)))
             .or_else(|| info.order[ci].iter().copied().find(|&r| free(&assigned, r)));
-        if choice.is_none() {
-                // Evict the cheapest set of values occupying one register, if cheaper than `v`.
-            let best = info.order[ci]
-                .iter()
-                .copied()
-                .filter(|&r| usable(r))
-                .map(|r| {
-                    let owners = overlapping(&assigned, r, v);
-                    let cost: f64 = owners.iter().map(|&o| weight[o as usize]).sum();
-                    (r, owners, cost)
-                })
-                .min_by(|x, y| x.2.total_cmp(&y.2));
-            if let Some((r, owners, cost)) = best {
-                if cost < weight[v] {
-                                            assigned[r.bit() as usize].retain(|x| !owners.contains(&x.2));
-                    for o in owners {
-                        locs[o as usize] = Loc::Stack(u32::MAX);
+        if choice.is_none() && !last {
+            // (A value that lost its register twice only takes one from what is used less.)
+            let dense = if lost[v] < 2 { density[v] } else { 0.0 };
+            let mut best: Option<(PReg, f64)> = None;
+            for &r in info.order[ci].iter().filter(|&&r| usable(r)) {
+                let most = best.map_or(f64::MAX, |b| b.1);
+                match overlapping(&assigned, r, v, weight[v], dense, &mut owners) {
+                    Some(sum) if sum < most => {
+                        best = Some((r, sum));
+                        std::mem::swap(&mut owners, &mut fewest);
                     }
-                    choice = Some(r);
+                    _ => {}
                 }
+            }
+            if let Some((r, _)) = best {
+                assigned[r.bit() as usize].retain(|x| !fewest.contains(&x.2));
+                for &o in &fewest {
+                    locs[o as usize] = Loc::None;
+                    lost[o as usize] = lost[o as usize].saturating_add(1);
+                    if lost[o as usize] <= MAX_LOST {
+                        queue.push_back(o);
+                    } else {
+                        spilled.push(o);
+                    }
+                }
+                choice = Some(r);
             }
         }
         match choice {
@@ -451,8 +491,11 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                     list.insert(i, (s, e, v as u32));
                 }
             }
-            None => locs[v] = Loc::Stack(u32::MAX),
+            None => spilled.push(v as u32),
         }
+    }
+    for v in spilled {
+        locs[v as usize] = Loc::Stack(u32::MAX);
     }
 
     // Spill slots: a value takes the slot of a related value (a block parameter and its

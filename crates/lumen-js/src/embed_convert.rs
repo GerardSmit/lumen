@@ -41,6 +41,7 @@ use crate::value::{
     Callable, Exotic, Gc, NativeFn, Object, Property, TaInfo, TaKind, Value, WeakGc,
 };
 pub use lumen_bind::Slot;
+use lumen_bind::hosts::Js;
 use lumen_bind::{
     BigInt, Field, Kind, Class, ClassDesc, ConstItem, Elem, FnDesc, FnItem, FromArg, Host, IntKind, IntoError, IntoRet, Make, Methods,
     Module, ModuleItems, Native, NextRet, Owner, RecordHost, Role, ScalarEntry, SpawnHost, State, StateHost,
@@ -438,6 +439,7 @@ impl<'s> ArgCx<'s> {
         let buf = ctx.array_buffers.remove(&key)?;
         ctx.ta_cache_clear();
         let p = buf.as_ptr();
+        buf.set_aside();
         self.scratch().lent.push((key, buf));
         Some(p)
     }
@@ -470,11 +472,13 @@ impl<'s> ArgCx<'s> {
         let ctx = unsafe { self.interp_mut() };
         let keys: Vec<usize> = s.lent.iter().map(|(k, _)| *k).collect();
         for (key, buf) in s.lent.drain(..) {
+            buf.give_back();
             ctx.array_buffers.insert(key, buf);
         }
         let r = resolve_view(ctx, v);
         for key in keys {
             if let Some(buf) = ctx.array_buffers.remove(&key) {
+                buf.set_aside();
                 s.lent.push((key, buf));
             }
         }
@@ -1066,6 +1070,7 @@ impl ArgCx<'_> {
                 for (key, buf) in s.lent.drain(..) {
                     // Absent = still lent by us. (Present would mean JS created a new buffer at
                     // that address, impossible while the argument keeps the old one alive.)
+                    buf.give_back();
                     ctx.array_buffers.entry(key).or_insert(buf);
                 }
             }
@@ -1527,7 +1532,7 @@ impl ArgCx<'_> {
     }
 
     fn safe_int(&self, n: f64, at: Slot) -> Result<i128, Value> {
-        if n.fract() == 0.0 && n.abs() <= 9007199254740991.0 {
+        if n.fract() == 0.0 && n.abs() <= Js::MAX_SAFE_INTEGER as f64 {
             Ok(n as i128)
         } else {
             Err(self.range_error(at, "must be a safe integer"))
@@ -1639,7 +1644,7 @@ fn bind_slots<'c>(cx: &'c ArgCx<'_>, slots: &mut [Option<&'c Value>]) -> Result<
 
 impl Host for JsHost {
     const NAME: &'static str = "js";
-    type Tag = lumen_bind::hosts::Js;
+    type Tag = Js;
     type Value = Value;
     type Error = Value;
     type Ctx = Interp;
@@ -1757,7 +1762,7 @@ impl Host for JsHost {
             // without `int64`'s out-of-line call and float-to-`i128` conversion.
             if let Value::Num(n) = v {
                 let k = *n as i64;
-                if k as f64 == *n && k.unsigned_abs() <= 9007199254740991 {
+                if k as f64 == *n && k.unsigned_abs() <= Js::MAX_SAFE_INTEGER {
                     let k = k as i128;
                     if k >= kind.min() && k <= kind.max() {
                         return Ok(k);
@@ -1876,15 +1881,8 @@ impl Host for JsHost {
     /// A Number; beyond ±(2^53-1) a RangeError (return `BigInt` / `BigI64` for a BigInt).
     #[inline(always)]
     fn from_int(ctx: &mut Interp, n: i128) -> Result<Value, Value> {
-        if n.abs() <= 9007199254740991 {
-            // SAFETY: as in `from_f64`.
-            Ok(unsafe { crate::value::value_from_words(4, (n as f64).to_bits()) })
-        } else {
-            Err(ctx.make_error(
-                "RangeError",
-                format!("result {n} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"),
-            ))
-        }
+        let number = Js::int_result(n).map_err(|message| ctx.make_error("RangeError", message))?;
+        Ok(Self::from_f64(ctx, number))
     }
 
     fn from_bigint(_: &mut Interp, n: BigInt) -> Result<Value, Value> {
@@ -2211,9 +2209,7 @@ fn record_template(state: &mut crate::host::OpState, names: &[Field]) -> Option<
             return Some(t.clone());
         }
     }
-    let mut sorted: Vec<&str> = names.iter().map(|f| f.camel).collect();
-    sorted.sort_unstable();
-    if sorted.windows(2).any(|w| w[0] == w[1]) {
+    if !Field::distinct_names(names, |f| f.camel) {
         return None;
     }
     let t = Rc::new(RecordTemplate {
@@ -2491,8 +2487,8 @@ fn uint8array_from_vec(i: &mut Interp, bytes: Vec<u8>) -> Value {
     let buf_ptr = Gc::as_ptr(b) as usize;
     let obj = Object::new(i.extra_protos.get("Uint8Array").cloned());
     let p = Gc::as_ptr(&obj) as usize;
-    i.gc_pin(&obj);
-    obj.borrow().ic_plain.set(false);
+    i.gc_track(&obj);
+    obj.borrow().unplain();
     i.typed_arrays.insert(
         p,
         TaInfo {
@@ -5455,7 +5451,7 @@ impl Interp {
             if let Some(entry) = host_objects(self).map.get_mut(&ptr) {
                 entry.identity = true;
             }
-            object.borrow().ic_plain.set(false);
+            object.borrow().unplain();
             self.inline_ic_safe.set(false);
         }
         if !self.host_state.has::<IdentityCache<T, K>>() {
@@ -5638,6 +5634,19 @@ impl crate::Engine {
 mod tests {
     use super::*;
     use crate::embed::Ctx;
+
+    #[test]
+    fn integer_results_reject_unsafe_numbers_including_i128_min() {
+        let mut engine = crate::Engine::new();
+        let limit = (1i128 << 53) - 1;
+        for n in [-limit, 0, limit] {
+            assert!(matches!(JsHost::from_int(engine.ctx(), n), Ok(Value::Num(x)) if x == n as f64));
+        }
+        for n in [-limit - 1, limit + 1, i128::MIN, i128::MAX] {
+            let Err(error) = JsHost::from_int(engine.ctx(), n) else { panic!("accepted {n}") };
+            assert!(matches!(engine.ctx().get_member(&error, "name"), Ok(Value::Str(s)) if s.to_string() == "RangeError"));
+        }
+    }
 
     macro_rules! callback_identity_owner {
         ($class:ident, $name:literal, $traced:expr) => {

@@ -15,7 +15,7 @@ use std::collections::BinaryHeap;
 
 use super::{insn, Builder};
 use crate::bytecode::insn::{decode, Insn};
-use crate::bytecode::op::{flags, ArithOp, CmpOp, Format, Op, RegType, CAPTURE_REG, CMP_NEGATE};
+use crate::bytecode::op::{flags, ArithOp, CmpOp, Format, Op, RegType, CAPTURE_REG, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{step, Lang};
 use crate::value::VmValue;
 
@@ -119,13 +119,18 @@ fn writes<L: Lang>(i: &Insn) -> Span {
     };
     match op.untyped() {
         Op::Nop | Op::Capture | Op::SetUpvalCell | Op::SetCell | Op::SetGlobal | Op::SetIndex | Op::SetField
-        | Op::Jump | Op::JumpBack | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
+        | Op::Jump | Op::JumpBack | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::JumpIfEq | Op::JumpIfNe
         | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe | Op::PopHandler | Op::Return | Op::TailCall => {
             Span::Of(0, 0)
         }
         Op::LoadNil => Span::Of(a, b + 1),
         Op::Method => Span::Of(a, 2),
         Op::MoveTo => Span::Of(i.aux as usize, 1),
+        Op::IterNext => {
+            let all = [a, b + 1, i.c()];
+            let first = a.min(b + 1).min(i.c());
+            Span::Of(first, all.into_iter().max().map_or(1, |last| last - first + 1))
+        }
         Op::Call | Op::CallWide | Op::Yield | Op::Varargs | Op::ForNPrep | Op::ForNLoop | Op::ForGenPrep | Op::ForGenCall
         | Op::ForGenLoop => Span::From(a),
         _ => Span::Of(a, 1),
@@ -140,6 +145,7 @@ fn kills<L: Lang>(i: &Insn, r: usize) -> bool {
             Op::PushHandler | Op::Yield | Op::Varargs | Op::ForNPrep | Op::ForNLoop | Op::ForGenPrep | Op::ForGenCall
             | Op::ForGenLoop,
         ) => false,
+        Some(Op::IterNext) => r == i.a() || r == i.c(),
         // A call consumes its window, which ends where nothing else is live.
         Some(_) => writes::<L>(i).has(r),
     }
@@ -160,7 +166,8 @@ fn reads<L: Lang>(i: &Insn, words: &[u32], r: usize) -> bool {
         | Op::PopHandler => false,
         Op::Move | Op::NewCell | Op::GetCell | Op::GetField | Op::Method | Op::Neg | Op::Not | Op::Len | Op::AddK
         | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK => r == b,
-        Op::SetUpvalCell | Op::SetGlobal | Op::JumpIf | Op::JumpIfNot | Op::MoveTo => r == a,
+        Op::IterNext => r == b || r == b + 1,
+        Op::SetUpvalCell | Op::SetGlobal | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::MoveTo => r == a,
         Op::SetCell | Op::SetField => r == a || r == b,
         Op::SetIndex => r == a || r == b || r == c,
         Op::NewClosure => words[1..].iter().any(|&w| insn::a_of(w) as u8 == CAPTURE_REG && insn::b_of(w) == r),
@@ -347,6 +354,13 @@ impl<L: Lang> Folder<'_, L> {
                     if let Some(t) = known.get(a).and_then(L::truthy) {
                         used.extend(known.def(a));
                         self.decide(n, t == (op == Op::JumpIf));
+                    }
+                }
+                Op::JumpIfNil => {
+                    if let Some(v) = known.get(a) {
+                        let nil = L::is_nil(v) || (i.aux & NIL_NULL != 0 && L::is_null(v));
+                        used.extend(known.def(a));
+                        self.decide(n, nil != (i.aux & CMP_NEGATE != 0));
                     }
                 }
                 Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
@@ -615,7 +629,7 @@ impl<L: Lang> Folder<'_, L> {
                             c = replace(c);
                         }
                     }
-                    Op::JumpIf | Op::JumpIfNot => a = replace(a),
+                    Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil => a = replace(a),
                     Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
                         a = replace(a);
                         // Keep the negation flag and the branch displacement.
@@ -854,7 +868,7 @@ impl<L: Lang> Builder<L> {
                     loaded[a] |= a >= temps && loaded[b];
                     copies && (a >= temps || b >= temps)
                 }
-                Op::JumpIf | Op::JumpIfNot => loaded[a],
+                Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil => loaded[a],
                 Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
                     loaded[a] && loaded[(i.aux & 0xff) as usize]
                 }

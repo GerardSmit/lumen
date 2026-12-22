@@ -8,7 +8,7 @@ pub(super) fn module(m: &Module) -> Result<(), String> {
         if id >= count { return Err(format!("function {id} of {count} is used but missing")); }
     }
     layouts(m)?;
-    for f in &m.functions { function(m, f).map_err(|why| format!("cannot compile {}: {why}", f.name))?; }
+    for f in m.functions.iter().filter(|f| !f.traits.elsewhere) { function(m, f).map_err(|why| format!("cannot compile {}: {why}", f.name))?; }
     Ok(())
 }
 
@@ -42,6 +42,10 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
     }
     if f.param_types.len() > f.params { return Err(format!("{} parameter types for {} parameters", f.param_types.len(), f.params)); }
     f.param_types.iter().chain([&f.result]).try_for_each(|&ty| known(m, ty).map_err(|why| format!("a type of the signature: {why}")))?;
+    for e in &f.expects {
+        known(m, e.ty).map_err(|why| format!("an expected type: {why}"))?;
+        if e.reg >= f.regs || e.at > f.code.len() { return Err(format!("expects register {} of {} at {} of {}", e.reg, f.regs, e.at, f.code.len())); }
+    }
     parameters(f)?;
     if f.frame_handler.is_some_and(|h| h.at >= f.code.len() || h.value >= f.regs) { return Err("its handler is outside the function".into()); }
     if let Some(rule) = f.rules.and_then(|own| m.rules.data_difference(own)) {
@@ -60,7 +64,7 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
         match &i.op {
             Op::GetPath { names, .. } if names.is_empty() || !names.iter().all(|n| matches!(n, Const::Text(_))) =>
                 return wrong(format!("a path that is not made of names: {names:?}")),
-            Op::GetField { name, .. } | Op::GetHostField { name, .. } | Op::SetField { name, .. } | Op::Method { name, .. } | Op::GetParent { name, .. }
+            Op::GetField { name, .. } | Op::GetHostField { name, .. } | Op::SetField { name, .. } | Op::DefineField { name, .. } | Op::Method { name, .. } | Op::GetParent { name, .. }
             | Op::CheckSet { name, .. } | Op::GetGlobal { name, .. } | Op::SetGlobal { name, .. } | Op::NewClass { name, .. } | Op::Line { chunk: name, .. }
                 if !matches!(name, Const::Text(_)) => return wrong(format!("a name that is not text: {name:?}")),
             Op::GetCapture { index, .. } | Op::GetCapturedCell { index, .. } | Op::SetCapturedCell { index, .. } if *index >= f.captures =>
@@ -104,7 +108,7 @@ fn parameters(f: &Function) -> Result<(), String> {
 /// Whether a constant holds a container that a program can change. A default is made once, so it would be shared by all calls.
 fn mutable(value: &Const) -> bool {
     match value {
-        Const::List(_) | Const::Set(_) | Const::Map(_) => true,
+        Const::List(_) | Const::Set(_) | Const::Map(_) | Const::Spelled(_) => true,
         Const::Tuple(items) | Const::FrozenSet(items) => items.iter().any(mutable),
         _ => false,
     }

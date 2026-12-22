@@ -38,12 +38,27 @@ pub(super) fn int_bits(k: u8, x: i64, y: i64) -> Option<i64> {
     })
 }
 
-/// Per-site inline-cache state (unused cells stay empty).
+/// Per-site inline-cache state: words that native code reads by their number.
 #[derive(Clone, Copy, Default)]
-pub struct PyIc(pub u64);
+#[repr(transparent)]
+pub struct PyIc([u64; 4]);
+
+impl PyIc {
+    /// Word `k` of the state in `ic`.
+    #[inline(always)]
+    pub fn word(ic: &Cell<PyIc>, k: usize) -> &Cell<u64> {
+        // SAFETY: a `Cell` lies in memory like what it holds.
+        let words: &Cell<[u64; 4]> = unsafe { &*std::ptr::from_ref(ic).cast() };
+        &words.as_array_of_cells()[k]
+    }
+}
 
 impl IcSlot for PyIc {
-    const EMPTY: Self = PyIc(0);
+    const EMPTY: Self = PyIc([0; 4]);
+
+    fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
 }
 
 type Th = Thread<Interp>;
@@ -118,6 +133,7 @@ impl Lang for Interp {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 6,
         nil_tag: 0,
+        null_tag: None,
         trivial: 0x7f,
         truth: &[
             Truth::False,
@@ -137,6 +153,7 @@ impl Lang for Interp {
             offset: GcBox::<Object>::STRONG_OFFSET as i32,
             wide: false,
             sticky: true,
+            quiet: false,
         }),
         cell: None,
         // Function objects; `JIT_RESOLVE` finds their closures.
@@ -285,6 +302,7 @@ impl Lang for Interp {
                 negate: op == IS_NOT,
                 identity: 1 << 4 | 1 << 5 | 1 << 7,
                 alike: 1 << 1,
+                loose: None,
             },
             DEL_FAST | UNARY_POS | UNARY_INVERT | IN | NOT_IN | GET_ITER | LOAD_DEREF
             | LOAD_ASSERTION_ERROR => one(a),

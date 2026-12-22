@@ -458,6 +458,7 @@ mod softfloat_tests {
                 fcopysign: true,
                 checked_i32: false,
                 checked_i64: false,
+                least_out_of_range: false,
                 js_to_i32: false,
             },
         );
@@ -1106,7 +1107,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
 
     for &b in &order {
         let start = l.vc.insts.len();
-        let bparams: Vec<Value> = f.blocks[b.index()].params.clone();
+        let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
             l.args(&targets);
@@ -2127,9 +2128,9 @@ impl Lower<'_> {
             },
             // FCVTZS/FCVTZU saturate and map NaN to 0: exactly the saturating forms, and a valid
             // choice for the unchecked ones (undefined out of range).
-            ConvOp::ToSint | ConvOp::ToUint | ConvOp::ToSintSat | ConvOp::ToUintSat => {
+            ConvOp::ToSint | ConvOp::ToUint | ConvOp::ToSintSat | ConvOp::ToUintSat | ConvOp::ToSintAny => {
                 MInst::FToInt {
-                    signed: matches!(op, ConvOp::ToSint | ConvOp::ToSintSat),
+                    signed: matches!(op, ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny),
                     dst_size: size_of(to),
                     double: from == Type::F64,
                     dst,

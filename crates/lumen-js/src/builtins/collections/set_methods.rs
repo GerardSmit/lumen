@@ -17,15 +17,13 @@ fn set_values(i: &mut Interp, this: &Value) -> Result<Vec<Value>, Value> {
 fn new_set(i: &mut Interp, values: Vec<Value>) -> Value {
     let obj =
         new_from_ctor(i, "Set").unwrap_or_else(|_| Object::new(i.extra_protos.get("Set").cloned()));
-    let ptr = Gc::as_ptr(&obj) as usize;
     let mut entries = CollectionData::new(CollectionKind::Set);
     for v in values {
         // Set records canonicalize -0 to +0.
         let v = canonicalize_map_key(v);
         entries.insert(v.clone(), v);
     }
-    i.gc_pin(&obj);
-    i.map_data.insert(ptr, entries);
+    i.give_entries(&obj, entries.into());
     Value::Obj(obj)
 }
 /// GetSetRecord: a set-like `other` exposes a numeric `size`, and callable `has` and `keys`.

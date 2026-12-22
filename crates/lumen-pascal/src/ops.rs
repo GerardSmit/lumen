@@ -665,7 +665,7 @@ fn int_arith(op: ArithOp, a: i64, b: i64) -> R<Value> {
             }
             a.wrapping_rem(b)
         }
-        ArithOp::Pow => return Ok(Value::Float((a as f64).powf(b as f64))),
+        ArithOp::Pow => return Ok(Value::Float(lumen_vm::bytecode::lang::power(a as f64, b as f64))),
     }))
 }
 
@@ -692,7 +692,7 @@ fn float_arith(op: ArithOp, a: f64, b: f64) -> R<Value> {
             }
             a % b
         }
-        ArithOp::Pow => a.powf(b),
+        ArithOp::Pow => lumen_vm::bytecode::lang::power(a, b),
     }))
 }
 
@@ -1205,11 +1205,6 @@ pub fn unit_at(v: &Value, index: i64) -> R<Value> {
 /// `x` rounded to the nearest integer, halves away from zero, as a float.
 pub fn round_away(v: &Value) -> R<Value> {
     Ok(Value::Float(to_float(v)?.round()))
-}
-
-/// Whether `v` is nil, or Null when `null` also counts.
-pub fn is_empty(v: &Value, null: bool) -> bool {
-    matches!(v, Value::Nil) || (null && matches!(v, Value::Null))
 }
 
 /// An array of `count` copies of `fill`.

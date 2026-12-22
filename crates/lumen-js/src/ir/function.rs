@@ -1,14 +1,17 @@
 //! Functions, their scopes and their variables.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, TYPE};
-use lumen_vm::ir::{Args, Builder, Capture, Compare, Const, FuncId, Function as Code, Label, Local, Op, Reg, Results};
+use lumen_vm::ir::{fold_binary, Args, Builder, Capture, Compare, Const, FuncId, Function as Code, Label, Local, Op, Reg, Results, Type};
 
+use super::annotations::Annotations;
+use super::expr::arith;
 use super::scope::{self, id, Facts, Id, Opens, ARGUMENTS, DEFAULT, NEW_TARGET, RECEIVER, THIS, WITH};
 use super::{rules, Program};
 use crate::ast::*;
+use crate::fasthash::FastMap;
 use crate::interpreter::{collect_hoist_ops, unwrap_export};
 
 pub(super) type Res<T = ()> = Result<T, String>;
@@ -21,6 +24,8 @@ pub(super) enum Place {
     Cell(Reg),
     /// The same of an enclosing function.
     Captured(usize),
+    /// The value of a variable of an enclosing function that never gets another.
+    Held(usize),
     Global(String),
     Const(Const),
     /// The exports of a module.
@@ -52,12 +57,37 @@ impl Variable {
     pub fn fixed(place: Place) -> Self { Self { key: 0, place, kind: Kind::Constant, checked: false, name: "".into() } }
 }
 
+#[derive(Clone)]
 pub(super) struct Scope {
     pub id: Id,
-    pub names: HashMap<String, Variable>,
+    pub names: FastMap<String, Variable>,
     /// The private names of a class: the variable that holds the key of each, and whether it is a method that cannot be assigned.
-    pub private: HashMap<String, (String, bool)>,
+    pub private: Rc<FastMap<String, (String, bool)>>,
 }
+
+/// A function that is compiled when something calls it, with what it uses of what is around it.
+pub(super) struct Later {
+    function: Rc<Function>,
+    text: Rc<Function>,
+    name: String,
+    home: Option<&'static str>,
+    role: Role,
+    class: Option<Rc<Class>>,
+    module: usize,
+    /// The scopes around it, outermost first, with the variables that it uses. A captured one is in the
+    /// register with the number of its capture.
+    scopes: Vec<Scope>,
+    /// The keys of the variables it captures.
+    captures: Vec<u32>,
+}
+
+impl Later {
+    /// It is the constructor of a derived class.
+    pub fn derived(&self) -> bool { self.role == Role::Constructor { derived: true } }
+}
+
+/// A function captures no more variables than this when it is compiled later.
+const MOST_CAPTURES: usize = 200;
 
 /// A loop, `switch` or labeled statement that jumps can name.
 pub(super) struct Target {
@@ -105,6 +135,8 @@ pub(super) struct Frame {
     /// The `arguments` list of a sloppy function and the parameters its assignments mirror there:
     /// the key of each variable, its position and its cell.
     pub mapped: Option<(Reg, Vec<(u32, usize, Reg)>)>,
+    /// What the source says its variables hold, by name.
+    expected: FastMap<String, Type>,
 }
 
 /// What kind of class member a function is.
@@ -148,6 +180,14 @@ pub(super) struct Compiler<'a> {
     pub derived: BTreeSet<FuncId>,
     /// A debugger is attached: the names of local variables stay alive for it to show.
     pub debug: bool,
+    /// The type annotations of every module that has them.
+    pub annotations: Vec<Option<Annotations>>,
+    /// Leave functions for [`Compiler::resume`] where that cannot fail.
+    pub lazily: bool,
+    /// Those that were left.
+    pub later: BTreeMap<FuncId, Later>,
+    /// What the next function captures before it asks for anything.
+    captured: Vec<(u32, Capture)>,
 }
 
 impl<'a> Compiler<'a> {
@@ -155,9 +195,13 @@ impl<'a> Compiler<'a> {
         Self {
             program, facts, module: 0, functions: BTreeMap::new(), frames: vec![], keys: 0, serial: 0, suspends: false, quoted: false,
             sources: BTreeMap::new(), arguments: BTreeMap::new(), completes: false, derived: BTreeSet::new(),
-            debug: false,
+            debug: false, annotations: vec![], lazily: false, later: BTreeMap::new(), captured: vec![],
         }
     }
+
+    /// Go on numbering after what was compiled before.
+    pub fn number_from(&mut self, (keys, serial): (u32, usize)) { (self.keys, self.serial) = (keys, serial); }
+    pub fn numbers(&self) -> (u32, usize) { (self.keys, self.serial) }
 
     pub fn f(&mut self) -> &mut Frame { self.frames.last_mut().expect("a function is being compiled") }
     pub fn b(&mut self) -> &mut Builder { &mut self.f().b }
@@ -181,7 +225,7 @@ impl<'a> Compiler<'a> {
         Frame {
             b: Builder::new(name, params), scopes: vec![], captures: vec![], targets: vec![], chains: vec![], strict,
             generator: false, asynchronous: false, role: Role::Plain, home: None, completion: None, promoted: vec![],
-            resources: None, root: false, ending: None, mapped: None,
+            resources: None, root: false, ending: None, mapped: None, expected: FastMap::default(),
         }
     }
 
@@ -220,7 +264,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The body of a module, as a function without captures.
-    pub fn module(&mut self, name: &str, body: &Vec<Stmt>, strict: bool, waits: bool) -> Res<FuncId> {
+    pub fn module(&mut self, name: &str, body: &std::borrow::Cow<'_, [Stmt]>, strict: bool, waits: bool) -> Res<FuncId> {
         let at = self.serial();
         let mut frame = self.frame(name, 0, strict);
         frame.root = true;
@@ -247,7 +291,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The closure of `f` in `dst`. Only the last operation writes `dst`.
-    pub fn function(&mut self, f: &Rc<Function>, member: Member, dst: Reg) -> Res<FuncId> {
+    pub fn function(&mut self, f: &Rc<Function>, mut member: Member, dst: Reg) -> Res<FuncId> {
         let own = f.name.as_deref().filter(|_| f.is_fn_expr && !f.is_arrow);
         let name_scope = id(Opens::Name, &**f);
         let mark = self.b().mark();
@@ -263,21 +307,102 @@ impl<'a> Compiler<'a> {
         }
         let at = self.serial();
         let text = match member.class {
-            Some(class) if matches!(member.role, Role::Constructor { .. }) && class.source.is_some() => {
+            Some(class) if matches!(member.role, Role::Constructor { .. }) => {
                 let mut whole = (**f).clone();
-                whole.source = class.source.clone();
+                if class.source.is_some() { whole.source = class.source.clone(); }
+                whole.fields = scope::plain_fields(class);
                 Rc::new(whole)
             }
             _ => f.clone(),
         };
-        self.sources.insert(at, text);
+        let name = member.name.or(f.name.as_deref()).filter(|n| *n != DEFAULT).unwrap_or(if f.name.is_some() { "default" } else { "" });
+        member.home = member.home.or_else(|| self.frames.last().and_then(|f| f.home));
+        if !self.postpone(at, f, &text, name, member, dst)? {
+            self.write_function(at, f, &text, name, member)?;
+            self.close_function(at, dst)?;
+        }
+        if let Some(cell) = itself { self.emit(Op::SetCell { cell, src: dst }); }
+        self.scopes().pop();
+        self.b().release(mark);
+        Ok(at)
+    }
+
+    /// Leave `f` for later. False when it must be compiled now.
+    fn postpone(&mut self, at: FuncId, f: &Rc<Function>, text: &Rc<Function>, name: &str, member: Member, dst: Reg) -> Res<bool> {
+        if !self.lazily { return Ok(false); }
+        let facts = self.facts;
+        let Some(uses) = facts.free(id(Opens::Function, &**f)) else { return Ok(false) };
+        // Its constructor defines the fields of a class without a parent.
+        let base = member.class.filter(|_| member.role == Role::Constructor { derived: false });
+        let fields = match base.map(|class| facts.free(id(Opens::Fields, &**class))) {
+            Some(None) => return Ok(false),
+            Some(Some(fields)) => fields,
+            None => &[],
+        };
+        let frame = self.frame("", 0, true);
+        self.frames.push(frame);
+        let mut used: BTreeMap<(usize, usize), FastMap<String, Variable>> = BTreeMap::new();
+        for name in uses.iter().chain(fields) {
+            let Some((depth, scope, var)) = self.find(name)? else { continue };
+            let place = match self.reach(depth, var.clone())?.place {
+                Place::Captured(n) => Place::Cell(n),
+                Place::Held(n) => Place::Reg(n),
+                place => place,
+            };
+            used.entry((depth, scope)).or_default().insert(name.clone(), Variable { place, ..var });
+        }
+        let captures = self.frames.pop().ok_or("no function to end")?.captures;
+        if captures.len() > MOST_CAPTURES { return Ok(false); }
+        let mut scopes = Vec::new();
+        for (depth, frame) in self.frames.iter().enumerate() {
+            for (n, scope) in frame.scopes.iter().enumerate() {
+                let names = used.remove(&(depth, n)).unwrap_or_default();
+                if names.is_empty() && scope.private.is_empty() { continue; }
+                scopes.push(Scope { id: scope.id, names, private: scope.private.clone() });
+            }
+        }
+        let mut code = Code { name: name.into(), captures: captures.len(), ..Code::default() };
+        code.traits.elsewhere = true;
+        self.functions.insert(at, code);
+        self.later.insert(at, Later {
+            function: f.clone(), text: text.clone(), name: name.into(), home: member.home, role: member.role, class: member.class.cloned(),
+            module: self.module, scopes, captures: captures.iter().map(|&(key, _)| key).collect(),
+        });
+        self.sources.insert(at, text.clone());
+        self.emit(Op::Closure { dst, function: at, captures: captures.into_iter().map(|(_, c)| c).collect() });
+        Ok(true)
+    }
+
+    /// Compile a function that was left. Returns a function whose parameters are the variables it
+    /// captures and that returns the closure of it, and the function itself.
+    pub fn resume(&mut self, later: &Later) -> Res<(FuncId, FuncId)> {
+        self.module = later.module;
+        let (maker, at) = (self.serial(), self.serial());
+        let mut frame = self.frame("", later.captures.len(), true);
+        frame.scopes = later.scopes.clone();
+        self.frames.push(frame);
+        let dst = self.reg();
+        let member = Member { name: Some(&later.name), home: later.home, role: later.role, class: later.class.as_ref() };
+        self.captured = later.captures.iter().enumerate().map(|(n, &key)| (key, Capture::Reg(n))).collect();
+        self.write_function(at, &later.function, &later.text, &later.name, member)?;
+        self.close_function(at, dst)?;
+        self.b().ret(vec![dst]);
+        let frame = self.frames.pop().ok_or("no function to end")?;
+        self.functions.insert(maker, frame.b.finish()?);
+        Ok((maker, at))
+    }
+
+    /// The code of `f`, in a frame that the caller closes.
+    fn write_function(&mut self, at: FuncId, f: &Rc<Function>, text: &Rc<Function>, name: &str, member: Member) -> Res {
+        let annotations = self.annotations.get(self.module).and_then(Option::as_ref);
+        let expected = annotations.map_or_else(FastMap::default, |a| a.variables(f, text));
+        self.sources.insert(at, text.clone());
         if member.role == (Role::Constructor { derived: true }) { self.derived.insert(at); }
         let uses_arguments = !f.is_arrow && f.scan_flags() & SCAN_ARGUMENTS != 0 && !scope::parameter_names(f).iter().any(|n| n == ARGUMENTS);
         let receiver = usize::from(!f.is_arrow);
         let rest = f.params.last().is_some_and(|p| p.rest);
         let plain = f.params.len() - usize::from(rest);
         let optional = f.params[..plain].iter().position(|p| p.default.is_some()).unwrap_or(plain);
-        let name = member.name.or(f.name.as_deref()).filter(|n| *n != DEFAULT).unwrap_or(if f.name.is_some() { "default" } else { "" });
         // `arguments` holds every argument, so the parameters are copies of them.
         let mut frame = self.frame(name, receiver + if uses_arguments { 0 } else { plain }, f.is_strict);
         let code = frame.b.function();
@@ -290,7 +415,9 @@ impl<'a> Compiler<'a> {
         if f.is_strict != self.program.modules[self.module].strict { code.rules = Some(rules(f.is_strict)); }
         if f.is_generator || f.is_async { self.suspends = true; }
         (frame.generator, frame.asynchronous, frame.role) = (f.is_generator, f.is_async, member.role);
-        frame.home = member.home.or_else(|| self.frames.last().and_then(|f| f.home));
+        frame.home = member.home;
+        frame.captures = std::mem::take(&mut self.captured);
+        frame.expected = expected;
         self.frames.push(frame);
         let first = if uses_arguments && plain > 0 { self.b().regs(plain) } else { receiver };
         if uses_arguments {
@@ -330,6 +457,9 @@ impl<'a> Compiler<'a> {
             }
         }
         self.parameters(f, scope, first, rest, mapping)?;
+        for p in &f.params {
+            if let Pattern::Ident(name) = &p.pattern { self.expect(name); }
+        }
         // The defaults and patterns of a generator's parameters run at its call.
         let computed = |p: &crate::ast::Param| !matches!(p.pattern, Pattern::Ident(_)) || p.default.as_deref().is_some_and(|d| literal(d).is_none());
         if f.is_generator && !f.is_async && f.params.iter().any(computed) {
@@ -351,11 +481,7 @@ impl<'a> Compiler<'a> {
         } else if self.b().reaches_end() {
             self.return_(None)?;
         }
-        self.close_function(at, dst)?;
-        if let Some(cell) = itself { self.emit(Op::SetCell { cell, src: dst }); }
-        self.scopes().pop();
-        self.b().release(mark);
-        Ok(at)
+        Ok(())
     }
 
     /// A function that sees nothing but the globals.
@@ -492,7 +618,9 @@ impl<'a> Compiler<'a> {
         }
         self.settled_constants(body);
         self.declare_early(scope, &scope::lexical_names(body))?;
-        for (name, f) in functions { self.set_function(&name, &f)?; }
+        for (name, f) in functions {
+            if !self.facts.late(&f) { self.set_function(&name, &f)?; }
+        }
         self.statements(body)
     }
 
@@ -511,7 +639,7 @@ impl<'a> Compiler<'a> {
         for stmt in body {
             match unwrap_export(stmt) {
                 Stmt::VarDecl { kind: kind @ (DeclKind::Const | DeclKind::Let | DeclKind::Var), decls } => for (p, v) in decls {
-                    let (Pattern::Ident(name), Some(value)) = (p, v.as_ref().map_or(Some(Const::Nil), literal)) else { return };
+                    let (Pattern::Ident(name), Some(value)) = (p, v.as_ref().map_or(Some(Const::Nil), |v| self.known(v, true))) else { return };
                     if *kind == DeclKind::Const { self.bind(name, Place::Const(value), Kind::Constant, false); }
                 },
                 Stmt::FuncDecl(_) | Stmt::Import(_) | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } | Stmt::Empty => {}
@@ -521,10 +649,31 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The value of `e` when names that stand for constants, only those of the innermost scope
+    /// (`own`) or any, and arithmetic on them make up all of it.
+    pub fn known(&self, e: &Expr, own: bool) -> Option<Const> {
+        match e {
+            Expr::Paren(e) => self.known(e, own),
+            Expr::Ident(name) => {
+                let mut scopes = self.frames.iter().rev().flat_map(|f| f.scopes.iter().rev()).take(if own { 1 } else { usize::MAX });
+                let var = scopes.find_map(|s| s.names.get(&name[..]).or_else(|| s.names.get(WITH)))?;
+                match &var.place {
+                    Place::Const(value) if !var.checked => Some(value.clone()),
+                    _ => None,
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let (x, y) = (self.known(left, own)?, self.known(right, own)?);
+                fold_binary(rules(self.program.modules[self.module].strict), arith(op)?, &x, &y)
+            }
+            e => literal(e),
+        }
+    }
+
     // Scopes and variables.
 
     pub fn scopes(&mut self) -> &mut Vec<Scope> { &mut self.f().scopes }
-    pub fn open(&mut self, id: Id) { self.scopes().push(Scope { id, names: HashMap::new(), private: HashMap::new() }); }
+    pub fn open(&mut self, id: Id) { self.scopes().push(Scope { id, names: FastMap::default(), private: Rc::default() }); }
 
     pub fn bind(&mut self, name: &str, place: Place, kind: Kind, checked: bool) {
         self.keys += 1;
@@ -545,7 +694,7 @@ impl<'a> Compiler<'a> {
 
     /// A new variable in the innermost scope that holds `value`. An unshared one may use the register itself.
     pub fn declare_value(&mut self, at: Id, name: &str, value: Reg) -> Res {
-        let place = if !self.facts.shared(at, name) {
+        let place = if !self.facts.celled(at, name) {
             Place::Reg(value)
         } else if self.publishes(at) {
             let key = self.program.key(self.module, name);
@@ -636,13 +785,20 @@ impl<'a> Compiler<'a> {
     /// The variable `name` of the innermost scope.
     pub fn own(&mut self, name: &str) -> Option<Variable> { self.scopes().last()?.names.get(name).cloned() }
 
+    /// The variable `name` of the innermost scope was just set: pass on what the source says it holds.
+    pub fn expect(&mut self, name: &str) {
+        let Some(&ty) = self.f().expected.get(name) else { return };
+        if let Some(Variable { place: Place::Reg(reg), .. }) = self.own(name) { self.b().expect(reg, ty); }
+    }
+
     /// The variable as the innermost function sees it.
     fn reach(&mut self, depth: usize, var: Variable) -> Res<Variable> {
         let top = self.frames.len() - 1;
         if depth == top { return Ok(var); }
-        let mut capture = match var.place {
-            Place::Cell(r) => Capture::Reg(r),
-            Place::Reg(_) | Place::Captured(_) => return Err("a closure uses a variable that is not shared".into()),
+        let (mut capture, place): (_, fn(usize) -> Place) = match var.place {
+            Place::Cell(r) => (Capture::Reg(r), Place::Captured),
+            Place::Reg(r) => (Capture::Reg(r), Place::Held),
+            Place::Captured(_) | Place::Held(_) => return Err("a closure uses a variable that is not shared".into()),
             _ => return Ok(var),
         };
         let mut found = 0;
@@ -653,28 +809,39 @@ impl<'a> Compiler<'a> {
             });
             capture = Capture::Outer(found);
         }
-        Ok(Variable { place: Place::Captured(found), ..var })
+        Ok(Variable { place: place(found), ..var })
+    }
+
+    /// The variable `name` of a scope around here, with the numbers of its function and scope.
+    fn find(&self, name: &str) -> Res<Option<(usize, usize, Variable)>> {
+        for (depth, frame) in self.frames.iter().enumerate().rev() {
+            for (n, scope) in frame.scopes.iter().enumerate().rev() {
+                let Some(var) = scope.names.get(name) else { continue };
+                if depth + 1 < self.frames.len() && matches!(var.place, Place::Reg(_)) && !self.facts.constant(scope.id, name) {
+                    return Err(format!("a closure uses `{name}`, which is not shared"));
+                }
+                return Ok(Some((depth, n, var.clone())));
+            }
+        }
+        Ok(None)
     }
 
     /// The variable `name` means here, and the objects of `with` statements that can hold it
     /// instead, innermost first.
     pub fn resolve(&mut self, name: &str) -> Res<(Vec<Variable>, Option<Variable>)> {
+        let found = self.find(name)?;
         let mut withs = Vec::new();
-        let mut found = None;
-        'search: for depth in (0..self.frames.len()).rev() {
-            for s in (0..self.frames[depth].scopes.len()).rev() {
-                let scope = &self.frames[depth].scopes[s];
-                if let Some(var) = scope.names.get(name) {
-                    found = Some((depth, var.clone()));
-                    break 'search;
+        if self.facts.withs && !name.starts_with('%') && !matches!(name, THIS | NEW_TARGET) {
+            let inside = |depth, n| found.as_ref().is_none_or(|&(d, s, _)| (depth, n) > (d, s));
+            for (depth, frame) in self.frames.iter().enumerate().rev() {
+                for (n, scope) in frame.scopes.iter().enumerate().rev() {
+                    if let Some(var) = scope.names.get(WITH).filter(|_| inside(depth, n)) { withs.push((depth, var.clone())); }
                 }
-                if let Some(var) = scope.names.get(WITH).cloned() { withs.push((depth, var)); }
             }
         }
-        let withs = if name.starts_with('%') || matches!(name, THIS | NEW_TARGET) { vec![] } else { withs };
         let withs = withs.into_iter().map(|(d, v)| self.reach(d, v)).collect::<Res<Vec<_>>>()?;
         let var = match found {
-            Some((d, v)) => Some(self.reach(d, v)?),
+            Some((d, _, v)) => Some(self.reach(d, v)?),
             None => self.program.imported(self.module, name).map(|place| Variable { key: 0, place, kind: Kind::Constant, checked: false, name: name.into() }),
         };
         Ok((withs, var))
@@ -704,6 +871,7 @@ impl<'a> Compiler<'a> {
             }
             Place::Cell(cell) => self.emit(Op::GetCell { dst, cell: *cell, unset: false }),
             Place::Captured(index) => self.emit(Op::GetCapturedCell { dst, index: *index }),
+            Place::Held(index) => self.emit(Op::GetCapture { dst, index: *index }),
             Place::Global(name) => self.emit(Op::GetGlobal { dst, name: name.as_str().into(), optional: false }),
             Place::Const(value) => self.emit(Op::Const { dst, value: value.clone() }),
             Place::Globals => self.emit(Op::library(dst, I::Globals, [])),
@@ -741,6 +909,7 @@ impl<'a> Compiler<'a> {
             }
             Place::Captured(index) => self.emit(Op::SetCapturedCell { index: *index, src }),
             Place::Global(name) => self.emit(Op::SetGlobal { name: name.as_str().into(), src }),
+            Place::Held(_) => return Err(format!("a closure sets `{}`, which has one value", var.name)),
             Place::Const(_) | Place::Namespace(_) | Place::Globals => self.emit(Op::Fail { code: TYPE }),
         }
         Ok(())

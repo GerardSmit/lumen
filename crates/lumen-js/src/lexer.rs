@@ -7,6 +7,7 @@ use crate::token::{
 };
 use std::rc::Rc;
 
+mod data;
 mod jsx;
 
 #[derive(Debug, Clone)]
@@ -66,6 +67,7 @@ impl Prev {
             | Tok::Str(_)
             | Tok::Template(_)
             | Tok::Jsx(_)
+            | Tok::Data(_)
             | Tok::Regex(_)
             | Tok::Skim
             | Tok::Eof => Prev::Operand,
@@ -248,6 +250,12 @@ impl Brackets {
         class_body
     }
 
+    /// Whether a `{` after the token `prev`, where an expression may start, opens an object literal.
+    fn literal_follows(&self, prev: Prev) -> bool {
+        let body = prev == Prev::Punct(Punct::RParen) || prev.block_follows() && !(prev == Prev::Start && self.expr_start);
+        !body && self.pending_class.is_none()
+    }
+
     fn close_brace(&mut self) {
         self.last_close_block = self.braces.pop().unwrap_or(false);
     }
@@ -302,6 +310,7 @@ struct Lexer<'a> {
     hints_paused: bool,
     scan_heads: Vec<bool>,
     scan_fns: Vec<(u32, u32)>,
+    tries: data::Tries,
 }
 
 /// The `function` bodies seen while skimming, sorted by the offset of their `{`: with each, the
@@ -502,6 +511,7 @@ pub(crate) fn tokenize_pieces_with(
         hints_paused: false,
         scan_heads: Vec::new(),
         scan_fns: Vec::new(),
+        tries: data::Tries::new(pieces.iter().map(|p| p.len()).sum()),
     };
     let ran = lx.run(pieces);
     scratch.idents = std::mem::take(&mut lx.idents);
@@ -669,7 +679,7 @@ impl<'a> Lexer<'a> {
             return false;
         }
         match &before.kind {
-            Tok::Ident(_) | Tok::Num(_) | Tok::BigInt(_) | Tok::Str(_) | Tok::Template(_) => true,
+            Tok::Ident(_) | Tok::Num(_) | Tok::BigInt(_) | Tok::Str(_) | Tok::Template(_) | Tok::Data(_) => true,
             Tok::Keyword(k) => matches!(k.as_str(), "this" | "super" | "null" | "true" | "false"),
             Tok::Punct(p) => matches!(p.as_str(), ")" | "]" | "!"),
             _ => false,
@@ -1123,6 +1133,7 @@ impl<'a> Lexer<'a> {
                 self.src = piece;
                 self.bytes = piece.as_bytes();
                 self.pos = 0;
+                self.tries.next_piece();
             }
             // Hashbang comment: `#!...` only at the very start of the source.
             if k == 0 && self.peek() == Some('#') && self.peek2() == Some('!') {
@@ -2089,6 +2100,9 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_punct(&mut self) -> Result<(), LexError> {
+        if self.data() {
+            return Ok(());
+        }
         let Some(p) = scan_punct(&self.bytes[self.pos..]) else {
             return Err(self.err(format!(
                 "unexpected character {:?}",

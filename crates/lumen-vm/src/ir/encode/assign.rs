@@ -4,7 +4,7 @@
 //! at the same time never share a place, except both sides of a `Copy`. A call runs its callee
 //! frame over everything above its window, so what is alive across the call lives below it.
 use super::fold::movable;
-use super::live::Live;
+use super::live::{Bits, Live, Row};
 use super::rewrite::{runs, Work};
 use crate::ir::{Op, Reg};
 use std::collections::BTreeSet;
@@ -40,6 +40,8 @@ pub(super) struct Assignment {
     pub used: usize,
     /// The highest wide register plus one, or zero.
     pub wide: usize,
+    /// Calls run raised above every register instead of in windows (see [`allocate`]).
+    pub raise: bool,
 }
 
 /// The place after the last fixed register of an operation that takes open values.
@@ -82,9 +84,14 @@ fn shares(op: &Op) -> bool {
         | Op::ForInPrep { .. } | Op::ForInNext { .. } | Op::ForInLoop { .. } | Op::Clear { .. } | Op::Enter { .. })
 }
 
-struct Graph {
-    /// The registers that may not share a place with `v` are `adj[start[v]..start[v + 1]]`, maybe
-    /// more than once.
+pub(super) struct Graph {
+    /// Words in a row of the matrix, which a graph of at most [`MATRIX`] registers is: row `v`,
+    /// `bits[v * words..(v + 1) * words]`, holds the registers that may not share a place with
+    /// `v`. Zero without one.
+    words: usize,
+    bits: Vec<u64>,
+    /// Without the matrix, the registers that may not share a place with `v` are
+    /// `adj[start[v]..start[v + 1]]`, maybe more than once.
     start: Vec<u32>,
     adj: Vec<u32>,
     /// The pairs, while the graph is built.
@@ -92,14 +99,73 @@ struct Graph {
     hints: Vec<Vec<u32>>,
 }
 
+/// The most registers whose graph is a bit matrix (8 MiB).
+const MATRIX: usize = 1 << 13;
+
 impl Graph {
-    fn edge(&mut self, a: Reg, b: Reg) {
-        if a != b { self.edges.push((a as u32, b as u32)); }
+    fn new(regs: usize) -> Self {
+        let words = if regs <= MATRIX { regs.div_ceil(64) } else { 0 };
+        Self { words, bits: vec![0; regs * words], start: vec![], adj: vec![], edges: vec![], hints: vec![vec![]; regs] }
     }
 
-    fn neighbors(&self, v: Reg) -> &[u32] { &self.adj[self.start[v] as usize..self.start[v + 1] as usize] }
+    fn edge(&mut self, a: Reg, b: Reg) {
+        if a == b { return; }
+        if self.words != 0 {
+            self.bits[a * self.words + b / 64] |= 1 << (b % 64);
+        } else {
+            self.edges.push((a as u32, b as u32));
+        }
+    }
+
+    /// Edges from `a` to the registers of `set` but those of `but`.
+    fn edges(&mut self, a: Reg, set: &Row, but: [Option<Reg>; 2]) {
+        if self.words == 0 {
+            for v in set.iter() { if !but.contains(&Some(v)) { self.edge(a, v); } }
+            return;
+        }
+        let row = &mut self.bits[a * self.words..(a + 1) * self.words];
+        let had = but.map(|x| x.map(|x| (x, row[x / 64] >> (x % 64) & 1 != 0)));
+        row.iter_mut().zip(set.words()).for_each(|(r, s)| *r |= s);
+        for (x, had) in had.into_iter().flatten() {
+            if !had { row[x / 64] &= !(1 << (x % 64)); }
+        }
+    }
+
+    fn neighbors(&self, v: Reg) -> impl Iterator<Item = usize> + '_ {
+        let (row, list) = if self.words != 0 {
+            (&self.bits[v * self.words..(v + 1) * self.words], &[][..])
+        } else {
+            (&[][..], &self.adj[self.start[v] as usize..self.start[v + 1] as usize])
+        };
+        let bits = row.iter().enumerate().flat_map(|(k, &bits)| {
+            let mut rest = bits;
+            std::iter::from_fn(move || {
+                (rest != 0).then(|| {
+                    let b = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    k * 64 + b
+                })
+            })
+        });
+        bits.chain(list.iter().map(|&u| u as usize))
+    }
 
     fn finish(&mut self, regs: usize) {
+        if self.words != 0 {
+            let w = self.words;
+            for a in 0..regs {
+                for k in 0..w {
+                    let mut rest = self.bits[a * w + k];
+                    while rest != 0 {
+                        let b = k * 64 + rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        self.bits[b * w + a / 64] |= 1 << (a % 64);
+                    }
+                }
+            }
+            for a in 0..regs { self.bits[a * w + a / 64] &= !(1 << (a % 64)); }
+            return;
+        }
         let mut start = vec![0u32; regs + 1];
         for &(a, b) in &self.edges {
             start[a as usize + 1] += 1;
@@ -120,9 +186,10 @@ impl Graph {
     }
 }
 
-fn graph(w: &Work, live: &Live) -> Graph {
+/// What may not share a place, and the copies that would rather do so.
+pub(super) fn graph(w: &Work, live: &Live) -> Graph {
     let regs = w.f.regs;
-    let mut g = Graph { start: vec![], adj: vec![], edges: vec![], hints: vec![vec![]; regs] };
+    let mut g = Graph::new(regs);
     for (at, inst) in w.f.code.iter().enumerate() {
         let copy = match inst.op { Op::Copy { dst, src } => Some((dst, src)), _ => None };
         if let Some((d, s)) = copy {
@@ -138,21 +205,16 @@ fn graph(w: &Work, live: &Live) -> Graph {
             _ => None,
         };
         for &d in &live.defs[at] {
-            for v in live.out[at].iter() {
-                if copy != Some((d, v)) && fed != Some((d, v)) { g.edge(d, v); }
-            }
+            let but = |pair: Option<(Reg, Reg)>| pair.filter(|&(a, _)| a == d).map(|(_, b)| b);
+            g.edges(d, &live.out[at], [but(copy), but(fed)]);
             for &other in &live.defs[at] { g.edge(d, other); }
             if strict { for &u in &live.uses[at] { g.edge(d, u); } }
         }
     }
     let entry: Vec<Reg> = live.into[0].iter().collect();
-    for (n, &a) in entry.iter().enumerate() {
-        for &b in &entry[n + 1..] { g.edge(a, b); }
-    }
+    for &a in &entry { g.edges(a, &live.into[0], [Some(a), None]); }
     let handlers: BTreeSet<(usize, Reg)> = live.caught.iter().flatten().map(|h| (h.at, h.value)).collect();
-    for (at, value) in handlers {
-        for u in live.into[at].iter() { g.edge(value, u); }
-    }
+    for (at, value) in handlers { g.edges(value, &live.into[at], [Some(value), None]); }
     g.finish(regs);
     for list in &mut g.hints {
         list.sort_unstable();
@@ -172,17 +234,18 @@ type Mask = [u64; 4];
 fn blocked(mask: &Mask, reg: usize) -> bool { reg >= 256 || mask[reg / 64] >> (reg % 64) & 1 != 0 }
 
 /// Places every register, using at most `limit` narrow registers. Registers that do not fit move to
-/// wide ones when `spill` allows it.
-pub(super) fn allocate(w: &Work, live: &Live, limit: usize, spill: bool) -> Result<Assignment, Failure> {
+/// wide ones when `spill` allows it. With `raise`, calls give no windows: each runs with register 0
+/// raised above everything the frame keeps, so what survives it may be anywhere.
+pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bool, raise: bool) -> Result<Assignment, Failure> {
     let regs = w.f.regs;
     let params = w.f.params;
-    let g = graph(w, live);
-    let wins = windows(w, live);
+    let wins = if raise { Vec::new() } else { windows(w, live) };
 
     let mut link = vec![false; regs + 1];
     for inst in &w.f.code {
         for (first, len) in runs(&inst.op) { (first..first + len - 1).for_each(|r| link[r] = true); }
     }
+    for &r in &w.pairs { link[r] = true; }
     for (&at, &anchor) in &w.anchors {
         let op = &w.f.code[at].op;
         if op.open().0 { if let Some(last) = fixed_end(op) { if last + 1 == anchor { link[last] = true; } } }
@@ -200,6 +263,8 @@ pub(super) fn allocate(w: &Work, live: &Live, limit: usize, spill: bool) -> Resu
         }
     }
     let mut referenced = vec![false; regs];
+    // Only a register live for the first time can move a start.
+    let mut seen = Bits::new(regs);
     for at in 0..w.f.code.len() {
         for &r in live.defs[at].iter().chain(&live.uses[at]) { referenced[r] = true; }
         let n = &mut nodes;
@@ -208,7 +273,7 @@ pub(super) fn allocate(w: &Work, live: &Live, limit: usize, spill: bool) -> Resu
             node.start = node.start.min(at);
         };
         live.defs[at].iter().for_each(|&r| touch(r));
-        live.into[at].iter().for_each(&mut touch);
+        live.into[at].each_new(&mut seen, &mut touch);
     }
     // A handler receives a value, also when it has no use for it.
     for (at, value) in live.caught.iter().flatten().chain(&w.f.frame_handler).map(|h| (h.at, h.value)) {
@@ -251,6 +316,9 @@ pub(super) fn allocate(w: &Work, live: &Live, limit: usize, spill: bool) -> Resu
     }
     let mut order: Vec<usize> = (0..nodes.len()).filter(|&n| !done[n]).collect();
     order.sort_by_key(|&n| (anchored[n], nodes[n].start, nodes[n].lo));
+    // Raised, nothing but runs and pinned values needs a narrow register: they go first, and the
+    // others take what is left before they move to wide ones.
+    if raise { order.sort_by_key(|&n| nodes[n].len == 1 && !pinned[nodes[n].lo]); }
 
     let mut slots = 0usize;
     for n in order {
@@ -259,8 +327,8 @@ pub(super) fn allocate(w: &Work, live: &Live, limit: usize, spill: bool) -> Resu
         if members.iter().all(|&v| !referenced[v]) && node.len == 1 { continue; }
         let masks: Vec<Mask> = members.iter().map(|&v| {
             let mut m: Mask = [0; 4];
-            for &u in g.neighbors(v) {
-                if let Loc::Reg(c) = loc[u as usize] { m[c as usize / 64] |= 1 << (c % 64); }
+            for u in g.neighbors(v) {
+                if let Loc::Reg(c) = loc[u] { m[c as usize / 64] |= 1 << (c % 64); }
             }
             m
         }).collect();
@@ -316,5 +384,5 @@ pub(super) fn allocate(w: &Work, live: &Live, limit: usize, spill: bool) -> Resu
     if !bad.is_empty() { return Err(Failure::Windows(to_move(bad, near))); }
 
     let used = loc.iter().filter_map(|l| match l { Loc::Reg(c) => Some(*c as usize + 1), _ => None }).max().unwrap_or(0);
-    Ok(Assignment { loc, used, wide: if slots == 0 { 0 } else { 256 + slots } })
+    Ok(Assignment { loc, used, wide: if slots == 0 { 0 } else { 256 + slots }, raise })
 }

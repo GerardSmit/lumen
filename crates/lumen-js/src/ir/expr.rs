@@ -12,6 +12,9 @@ use crate::interpreter::collect_hoist_ops;
 /// How many registers an array literal or an argument list fills at a time.
 const RUN: usize = 64;
 
+/// How many constants a literal of nothing else holds to be made at once.
+const DATA: usize = 32;
+
 /// What an assignment writes, with everything it is found by already evaluated.
 pub(super) enum Target {
     Variable { name: String, var: Option<Variable>, /** The object of a `with` statement that holds it, or nil. */ on: Option<Reg> },
@@ -21,7 +24,7 @@ pub(super) enum Target {
     Parent { this: Reg, home: Reg, name: Result<Const, Reg> },
 }
 
-fn arith(op: &str) -> Option<Arith> {
+pub(super) fn arith(op: &str) -> Option<Arith> {
     Some(match op {
         "+" => Arith::Add, "-" => Arith::Sub, "*" => Arith::Mul, "/" => Arith::Div, "%" => Arith::Mod, "**" => Arith::Pow,
         "&" => Arith::And, "|" => Arith::Or, "^" => Arith::Xor, "<<" => Arith::Shl, ">>" => Arith::Shr, ">>>" => Arith::UShr,
@@ -70,7 +73,7 @@ impl Compiler<'_> {
     pub fn constant(&mut self, dst: Reg, value: impl Into<Const>) { self.emit(Op::Const { dst, value: value.into() }); }
 
     /// The register of a variable that the expression names, when reading it needs nothing else.
-    fn register_of<'e>(&mut self, e: &'e Expr) -> Res<Option<(&'e str, Reg)>> {
+    pub fn register_of<'e>(&mut self, e: &'e Expr) -> Res<Option<(&'e str, Reg)>> {
         let name = match bare(e) { Expr::Ident(n) => n.as_str(), Expr::This => THIS, _ => return Ok(None) };
         let (withs, var) = self.resolve(name)?;
         Ok(match var {
@@ -127,7 +130,7 @@ impl Compiler<'_> {
                 c.b().bind(end);
                 Ok(())
             }
-            Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Undefined | Expr::Null => Ok(()),
+            Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Undefined | Expr::Null | Expr::Data(_) => Ok(()),
             e => {
                 let dst = c.reg();
                 c.expr(e, dst)
@@ -172,6 +175,14 @@ impl Compiler<'_> {
                 self.constant(at, &**body);
                 self.constant(at + 1, &**flags);
                 self.emit(Op::library(dst, I::RegexCompile, [at, at + 1]));
+            }
+            Expr::Array(_) | Expr::Object(_) if constants(e).is_some_and(|n| n >= DATA) => {
+                let value = data(e).ok_or("a literal that is not constant")?;
+                self.emit(Op::Literal { dst, value: value.into(), maps: OBJECT });
+            }
+            Expr::Data(text) => {
+                let value = Const::Spelled(text.clone()).into();
+                self.emit(Op::Literal { dst, value, maps: OBJECT });
             }
             Expr::Array(items) => {
                 let list = self.reg();
@@ -449,17 +460,29 @@ impl Compiler<'_> {
         self.emit(Op::Binary { dst, op: Arith::Sub, lhs: src, rhs: Const::Num(0.0).into(), in_place: false });
     }
 
+    /// `R(dst) = ToNumeric(R(src))`: numbers and BigInts stay what they are, anything else
+    /// converts once.
+    fn numeric(&mut self, dst: Reg, src: Reg) {
+        self.emit(Op::Increment { dst, src, by: 0 });
+    }
+
+    /// The old value of `x++`: ToNumeric when the program can make BigInts, else ToNumber.
+    fn old_value(&mut self, dst: Reg, src: Reg) {
+        if self.program.big || self.facts.big { self.numeric(dst, src) } else { self.number(dst, src) }
+    }
+
     /// `++` and `--`. The result is only needed with `dst`.
     fn update(&mut self, op: &str, prefix: bool, arg: &Expr, dst: Option<Reg>) -> Res {
         let by = if op == "--" { -1 } else { 1 };
         let arg = bare(arg);
-        let big = self.program.big || self.facts.big;
-        if let (Expr::Ident(name), false) = (arg, big) {
+        // `Increment` converts what is no number itself: only the old value that `x++` gives needs it.
+        let old_used = dst.is_some() && !prefix;
+        if let Expr::Ident(name) = arg {
             let (withs, var) = self.resolve(name)?;
             if let Some(Variable { place: Place::Reg(r), kind: Kind::Variable, checked: false, .. }) = var {
                 if withs.is_empty() {
-                    let old = self.reg();
-                    self.number(old, r);
+                    let old = if old_used { self.reg() } else { r };
+                    if old_used { self.old_value(old, r); }
                     self.emit(Op::Increment { dst: r, src: old, by });
                     if let Some(dst) = dst { self.b().copy(dst, if prefix { r } else { old }); }
                     return Ok(());
@@ -469,18 +492,7 @@ impl Compiler<'_> {
         let target = self.target(arg, &[])?;
         let (old, new) = (self.reg(), self.reg());
         self.get(&target, old, false)?;
-        let converted = self.b().label();
-        if big {
-            self.temporary(|c| {
-                let (kind, name) = (c.reg(), c.reg());
-                c.emit(Op::library(kind, I::TypeName, [old]));
-                c.constant(name, "bigint");
-                c.emit(Op::BranchCompare { op: Compare::Strict, lhs: kind, rhs: name, when: true, to: converted });
-                Ok(())
-            })?;
-        }
-        self.number(old, old);
-        self.b().bind(converted);
+        if old_used { self.old_value(old, old); }
         self.emit(Op::Increment { dst: new, src: old, by });
         self.put(&target, new)?;
         if let Some(dst) = dst { self.b().copy(dst, if prefix { new } else { old }); }
@@ -805,10 +817,14 @@ impl Compiler<'_> {
     /// The values of items without spreads.
     pub(super) fn items(&mut self, items: &[ArrayElem]) -> Res<Vec<Reg>> {
         let mut regs = Vec::new();
-        for (i, item) in items.iter().enumerate() {
-            let later: Vec<&Expr> = items[i + 1..].iter().filter_map(|a| match a { ArrayElem::Item(e) => Some(e), _ => None }).collect();
+        let all: Vec<&Expr> = items.iter().filter_map(|a| match a { ArrayElem::Item(e) => Some(e), _ => None }).collect();
+        let mut done = 0;
+        for item in items {
             regs.push(match item {
-                ArrayElem::Item(e) => self.operand(e, &later)?,
+                ArrayElem::Item(e) => {
+                    done += 1;
+                    self.operand(e, &all[done..])?
+                }
                 _ => {
                     let hole = self.reg();
                     self.constant(hole, Const::Hole);
@@ -863,7 +879,24 @@ impl Compiler<'_> {
             self.b().copy(dst, on);
             return Ok(());
         }
-        self.emit(Op::New { dst: on, kind: OBJECT, items: vec![] });
+        let props = match props {
+            [] => {
+                self.emit(Op::New { dst: on, kind: OBJECT, items: vec![] });
+                props
+            }
+            [PropDef::Spread(e), rest @ ..] => {
+                self.temporary(|c| {
+                    let from = c.operand(e, &[])?;
+                    c.emit(Op::NewCopy { dst: on, kind: OBJECT, from, room: rest.len() as u32 });
+                    Ok(())
+                })?;
+                rest
+            }
+            _ => {
+                self.emit(Op::NewSized { dst: on, kind: OBJECT, items: 0, keys: props.len() as u32 });
+                props
+            }
+        };
         let home = scope::object_home(props);
         if let Some(at) = home {
             self.open(at);
@@ -873,18 +906,26 @@ impl Compiler<'_> {
             self.temporary(|c| {
                 match p {
                     PropDef::KeyValue { key, value } => {
+                        let fixed = fixed_name(key);
                         let key = c.property_key(key)?;
                         let name = key.as_deref().ok();
                         let src = if is_anonymous_fn(value) { let r = c.reg(); c.named(value, name, r)?; r } else { c.operand(value, &[])? };
+                        if let Some(name) = fixed {
+                            c.emit(Op::DefineField { on, name: Const::text(name), src });
+                            return Ok(());
+                        }
                         let key = c.key_register(key);
                         c.emit(Op::Define { on, key, src, enumerable: true });
                     }
                     PropDef::Method { key, func } | PropDef::Getter { key, func } | PropDef::Setter { key, func } => {
+                        let fixed = fixed_name(key).filter(|_| matches!(p, PropDef::Method { .. }));
                         let key = c.property_key(key)?;
                         let function = c.reg();
                         let member = Member { name: key.as_deref().ok(), home: Some(HOME), ..Member::default() };
                         c.function(func, member, function)?;
-                        if let PropDef::Method { .. } = p {
+                        if let Some(name) = fixed {
+                            c.emit(Op::DefineField { on, name: Const::text(name), src: function });
+                        } else if let PropDef::Method { .. } = p {
                             let key = c.key_register(key);
                             c.emit(Op::Define { on, key, src: function, enumerable: true });
                         } else {
@@ -895,7 +936,7 @@ impl Compiler<'_> {
                     PropDef::Spread(e) => {
                         let from = c.operand(e, &[])?;
                         let unused = c.reg();
-                        c.emit(Op::library(unused, I::ObjectAssign, [on, from]));
+                        c.emit(Op::library(unused, I::CopyProperties, [on, from]));
                     }
                     PropDef::Proto(e) => {
                         let proto = c.operand(e, &[])?;
@@ -1102,6 +1143,56 @@ impl Compiler<'_> {
 
     /// The prototype of the class whose method is running, or the class itself in a static one.
     pub fn class_home(is_static: bool) -> &'static str { if is_static { CLASS } else { PROTOTYPE } }
+}
+
+/// How many constants a container literal holds, when it holds nothing else.
+fn constants(e: &Expr) -> Option<usize> {
+    match bare(e) {
+        Expr::Array(items) => items.iter().try_fold(0, |n, item| match item {
+            ArrayElem::Item(e) => Some(n + constants(e)?),
+            ArrayElem::Hole => Some(n + 1),
+            ArrayElem::Spread(_) => None,
+        }),
+        Expr::Object(props) => props.iter().try_fold(0, |n, p| match p {
+            PropDef::KeyValue { key: PropKey::Ident(_) | PropKey::Str(_) | PropKey::Num(_), value } => Some(n + constants(value)?),
+            _ => None,
+        }),
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined => Some(1),
+        e => literal(e).map(|_| 1),
+    }
+}
+
+/// The value of a literal of [`constants`].
+fn data(e: &Expr) -> Option<Const> {
+    Some(match bare(e) {
+        Expr::Array(items) => Const::List(items.iter().map(|item| match item {
+            ArrayElem::Item(e) => data(e),
+            ArrayElem::Hole => Some(Const::Hole),
+            ArrayElem::Spread(_) => None,
+        }).collect::<Option<_>>()?),
+        Expr::Object(props) => Const::Map(props.iter().map(|p| {
+            let PropDef::KeyValue { key, value } = p else { return None };
+            let key = match key {
+                PropKey::Ident(name) => Const::text(name),
+                PropKey::Str(name) => Const::text(name),
+                PropKey::Num(n) => Const::from(super::number_text(*n)),
+                PropKey::Computed(_) => return None,
+            };
+            Some((key, data(value)?))
+        }).collect::<Option<_>>()?),
+        e => literal(e)?,
+    })
+}
+
+/// The name of a property which the source spells out, and which means nothing else than that.
+fn fixed_name(key: &PropKey) -> Option<&str> {
+    let name: &str = match key {
+        PropKey::Ident(n) => n,
+        PropKey::Str(s) => s,
+        _ => return None,
+    };
+    let special = name.bytes().next().is_none_or(|c| c.is_ascii_digit() || c == b'#') || name == "__proto__";
+    (!special).then_some(name)
 }
 
 /// The keys of an object literal of plain fields only, each a fixed name that is no array index

@@ -15,21 +15,27 @@ pub(super) struct Held {
 pub(super) struct Facts {
     pub tags: Vec<Option<u8>>,
     pub held: Vec<Option<Held>>,
+    /// A register and its truth (`I32` 0 / 1), whatever its tag.
+    pub truth: Option<(usize, V)>,
 }
 
 impl Facts {
     pub fn new(n: usize) -> Facts {
-        Facts { tags: vec![None; n], held: vec![None; n] }
+        Facts { tags: vec![None; n], held: vec![None; n], truth: None }
     }
 
     pub fn clear(&mut self) {
         self.tags.fill(None);
         self.held.fill(None);
+        self.truth = None;
     }
 
     pub fn forget(&mut self, r: usize) {
         if let (Some(t), Some(h)) = (self.tags.get_mut(r), self.held.get_mut(r)) {
             (*t, *h) = (None, None);
+        }
+        if self.truth.is_some_and(|(t, _)| t == r) {
+            self.truth = None;
         }
     }
 
@@ -47,21 +53,25 @@ impl Facts {
                 self.tags[r] = None;
             }
         }
+        if self.truth != other.truth {
+            self.truth = None;
+        }
     }
 }
 
 /// The registers `insn` may write, as `(first, count)`s; `None` for any.
-fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 2]> {
+pub(in crate::bytecode::jit) fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 3]> {
+    const NONE: (usize, usize) = (0, 0);
     let a = insn.a();
-    let one = |r: usize| [(r, 1), (0, 0)];
+    let one = |r: usize| [(r, 1), NONE, NONE];
     let Some(op) = insn.op() else {
         let range = |w: Option<(u8, u8)>| w.map_or((0, 0), |(f, c)| (f as usize, c as usize));
         return Some(match L::jit_ext(insn) {
             ExtJit::Deopt => return None,
             ExtJit::Call { writes, .. } | ExtJit::Leaf { writes, .. } | ExtJit::LeafBranch { writes, .. }
             | ExtJit::State { writes }
-            | ExtJit::LeafRead { writes, .. } => [range(writes), (0, 0)],
-            ExtJit::Pass { reg, writes, .. } => [range(writes), (reg as usize, 1)],
+            | ExtJit::LeafRead { writes, .. } => [range(writes), NONE, NONE],
+            ExtJit::Pass { reg, writes, .. } => [range(writes), (reg as usize, 1), NONE],
             ExtJit::Clear { reg, .. } | ExtJit::Store { reg, .. } => one(reg as usize),
             ExtJit::Int32 { dst, .. } | ExtJit::Equal { dst, .. } | ExtJit::Int64 { dst, .. } | ExtJit::Move { dst, .. }
             | ExtJit::ToNum { dst, .. } | ExtJit::I32 { dst, .. } => one(dst as usize),
@@ -69,24 +79,31 @@ fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 2]> {
     };
     Some(match op {
         // What a handler writes when it is entered is the language's: `Lang::jit_outside_writes`.
-        Op::Return | Op::PushHandler | Op::PopHandler | Op::Nop | Op::Jump | Op::JumpBack | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
-        | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => [(0, 0); 2],
+        Op::Return | Op::PushHandler | Op::PopHandler | Op::Nop | Op::Jump | Op::JumpBack | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::JumpIfEq
+        | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => [NONE; 3],
         Op::Move | Op::LoadK | Op::LoadKX | Op::LoadInt | Op::LoadBool | Op::Not | Op::Neg | Op::Eq | Op::Ne | Op::Lt
         | Op::Le | Op::Gt | Op::Ge | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK
         | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::AddI32 | Op::SubI32 | Op::MulI32
         | Op::DivI32 | Op::RemI32 | Op::AddI64 | Op::SubI64 | Op::MulI64 | Op::DivI64 | Op::RemI64 | Op::AddF32
         | Op::SubF32 | Op::MulF32 | Op::DivF32 | Op::RemF32 | Op::AddF64 | Op::SubF64 | Op::MulF64 | Op::DivF64
         | Op::RemF64 => one(a),
-        Op::LoadNil => [(a, insn.b() + 1), (0, 0)],
+        // Code their slow paths run (getters, metamethods) gets frames of its own.
+        Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal | Op::GetIndex
+        | Op::GetField | Op::Len | Op::MoveFrom => one(a),
+        Op::Method => [(a, 2), NONE, NONE],
+        Op::SetUpvalCell | Op::SetCell | Op::SetGlobal | Op::SetIndex | Op::SetField => [NONE; 3],
+        Op::MoveTo => one(insn.aux as usize),
+        Op::LoadNil => [(a, insn.b() + 1), NONE, NONE],
+        Op::IterNext => [(a, 1), (insn.b() + 1, 1), (insn.c(), 1)],
         // The window of a call goes to the callee.
-        Op::Call => [(a, usize::MAX / 2), (0, 0)],
+        Op::Call => [(a, usize::MAX / 2), NONE, NONE],
         _ => return None,
     })
 }
 
 /// Registers to which the body only writes trivial values. The inherited
 /// window is checked separately at each native entry in `check_plain_entry`.
-pub(in crate::bytecode) fn plain_regs<L: Lang>(lang: &L, p: &Proto<L>) -> Vec<bool> {
+pub(in crate::bytecode) fn plain_regs<L: Lang>(lang: &L, p: &crate::bytecode::Proto<L>) -> Vec<bool> {
     let n = p.max_stack as usize;
     let counted = || vec![false; n];
     if !L::JIT_FACTS || p.vararg || p.bind {
@@ -155,7 +172,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// The instructions a later one continues at.
-    pub(super) fn back_targets(p: &Proto<L>, an: &Analysis) -> Vec<bool> {
+    pub(super) fn back_targets(p: &Frozen<L>, an: &Analysis) -> Vec<bool> {
         let mut back = vec![!L::JIT_FACTS; an.insns.len()];
         for (pc, i) in &an.insns {
             for t in analyze::flow(p, *pc, i).0 {

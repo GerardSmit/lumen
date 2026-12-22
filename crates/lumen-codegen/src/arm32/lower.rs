@@ -288,7 +288,7 @@ pub fn lower(
 
     for &b in &order {
         let start = l.vc.insts.len();
-        let bparams: Vec<Value> = f.blocks[b.index()].params.clone();
+        let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<V> = bparams.iter().map(|&p| l.raw(p)).collect();
             l.args(&targets)?;
@@ -1983,8 +1983,8 @@ impl Lower<'_> {
                     self.set(r, res);
                 }
             }
-            ConvOp::ToSint | ConvOp::ToUint | ConvOp::ToSintSat | ConvOp::ToUintSat => {
-                let signed = matches!(op, ConvOp::ToSint | ConvOp::ToSintSat);
+            ConvOp::ToSint | ConvOp::ToUint | ConvOp::ToSintSat | ConvOp::ToUintSat | ConvOp::ToSintAny => {
+                let signed = matches!(op, ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny);
                 let src = self.s(arg);
                 if to == Type::I32 {
                     let dst = self.def_s(r);

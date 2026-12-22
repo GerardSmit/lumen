@@ -953,7 +953,7 @@ impl Parser {
 
     fn primary_ty(&mut self) -> Result<(), ParseError> {
         match self.cur().clone() {
-            Tok::Str(_) | Tok::Num(_) | Tok::BigInt(_) | Tok::Template(_) => {
+            Tok::Str(_) | Tok::Num(_) | Tok::BigInt(_) | Tok::Template(_) | Tok::Data(_) => {
                 self.advance();
                 Ok(())
             }

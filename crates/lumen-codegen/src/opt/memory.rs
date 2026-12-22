@@ -1,5 +1,5 @@
 //! Address reasoning shared by load forwarding and loop versioning.
-use super::{const_of, Known};
+use super::{const_data, const_of, through_memory, Known};
 use crate::ir::*;
 
 /// Peel a bounded chain of constant pointer adjustments. An I32 address
@@ -56,7 +56,7 @@ pub(crate) fn cell_address(
     }
 }
 
-pub(super) fn address(f: &Function, addr: Value, offset: i32, cell: i64) -> (Value, i64) {
+pub(crate) fn address(f: &Function, addr: Value, offset: i32, cell: i64) -> (Value, i64) {
     let addr = f.resolve(addr);
     cell_address(addr, offset as i64, base_offset(f, addr), cell)
 }
@@ -75,6 +75,37 @@ pub(crate) fn disjoint(ty: Type, store: i64, bytes: u32, cell: i64, load: i64, w
     (load.wrapping_sub(start) as u64 & mask) >= size as u64
         && (start.wrapping_sub(load) as u64 & mask) >= width as u64
 }
+
+/// The value `load`, a load of `kind`, has where a store or load of `held`, which is wider or
+/// another type of the same size, left `value` at its address: a value there is, or what `load`
+/// becomes.
+pub(super) fn narrowed(f: &mut Function, load: Inst, kind: MemKind, held: MemKind, value: Value) -> Option<Value> {
+    if matches!((kind, held), (MemKind::I64, MemKind::F64) | (MemKind::F64, MemKind::I64)) {
+        let value = f.resolve(value);
+        f.insts[load.index()] = match const_of(f, value) {
+            Some(bits) => const_data(kind.ty(), bits),
+            None => InstData::Convert { op: ConvOp::Bitcast, to: kind.ty(), arg: value },
+        };
+        return Some(f.results(load)[0]);
+    }
+    if !matches!(held, MemKind::I32 | MemKind::I64) || matches!(kind, MemKind::F32 | MemKind::F64 | MemKind::V128) || kind.bytes() >= held.bytes() {
+        return None;
+    }
+    let value = f.resolve(value);
+    if let Some(bits) = const_of(f, value) {
+        f.insts[load.index()] = const_data(kind.ty(), through_memory(kind, bits));
+        return Some(f.results(load)[0]);
+    }
+    let ValueDef::Result(i, 0) = f.values[value.index()].def else { return None };
+    let InstData::Convert { op: ConvOp::Uext, arg, .. } = *f.inst(i) else { return None };
+    let arg = f.resolve(arg);
+    // Whether the value it was widened from is what a load of `kind` makes.
+    let ValueDef::Result(from, 0) = f.values[arg.index()].def else { return None };
+    matches!(*f.inst(from), InstData::Load { kind: k, .. } if k == kind).then_some(arg)
+}
+
+/// The kinds of access [`narrowed`] sees through.
+pub(super) const WIDE: [MemKind; 3] = [MemKind::I64, MemKind::I32, MemKind::F64];
 
 /// Merge an already available load on a small, acyclic join. Only called for
 /// reads before the first possible clobber in this block. Create a parameter

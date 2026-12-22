@@ -19,7 +19,7 @@ fn adder() -> Rc<Proto<Toy>> {
 }
 
 fn call(toy: &mut Toy, p: &Rc<Proto<Toy>>, x: f64) -> Value {
-    let f = Value::Func(Rc::new(Closure { proto: p.clone(), upvals: Box::new([]) }));
+    let f = Value::Func(Rc::new(Closure::new(p.clone(), Box::new([]))));
     run_fn(toy, f, &[num(x)]).unwrap().into_iter().next().unwrap()
 }
 
