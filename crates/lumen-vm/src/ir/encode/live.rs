@@ -8,7 +8,7 @@ use std::ops::{Deref, DerefMut, Index, IndexMut};
 pub(super) struct Row([u64]);
 
 impl Row {
-    fn of(words: &[u64]) -> &Row {
+    pub fn of(words: &[u64]) -> &Row {
         // SAFETY: `Row` is a transparent wrapper of `[u64]`.
         unsafe { &*(words as *const [u64] as *const Row) }
     }

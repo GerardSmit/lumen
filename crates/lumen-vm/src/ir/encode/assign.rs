@@ -137,17 +137,7 @@ impl Graph {
         } else {
             (&[][..], &self.adj[self.start[v] as usize..self.start[v + 1] as usize])
         };
-        let bits = row.iter().enumerate().flat_map(|(k, &bits)| {
-            let mut rest = bits;
-            std::iter::from_fn(move || {
-                (rest != 0).then(|| {
-                    let b = rest.trailing_zeros() as usize;
-                    rest &= rest - 1;
-                    k * 64 + b
-                })
-            })
-        });
-        bits.chain(list.iter().map(|&u| u as usize))
+        Row::of(row).iter().chain(list.iter().map(|&u| u as usize))
     }
 
     fn finish(&mut self, regs: usize) {

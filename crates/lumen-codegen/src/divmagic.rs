@@ -13,49 +13,24 @@
 /// q += (q as u32) >> 31      // round toward zero
 /// ```
 pub fn signed32(d: i32) -> (i32, u32) {
-    debug_assert!(!matches!(d, -1..=1));
-    const TWO31: u32 = 0x8000_0000;
-    let ad = d.unsigned_abs();
-    let t = TWO31 + ((d as u32) >> 31);
-    let anc = t - 1 - t % ad;
-    let mut p = 31u32;
-    let (mut q1, mut r1) = (TWO31 / anc, TWO31 - (TWO31 / anc) * anc);
-    let (mut q2, mut r2) = (TWO31 / ad, TWO31 - (TWO31 / ad) * ad);
-    loop {
-        p += 1;
-        q1 = q1.wrapping_mul(2);
-        r1 = r1.wrapping_mul(2);
-        if r1 >= anc {
-            q1 = q1.wrapping_add(1);
-            r1 = r1.wrapping_sub(anc);
-        }
-        q2 = q2.wrapping_mul(2);
-        r2 = r2.wrapping_mul(2);
-        if r2 >= ad {
-            q2 = q2.wrapping_add(1);
-            r2 = r2.wrapping_sub(ad);
-        }
-        let delta = ad - r2;
-        if !(q1 < delta || (q1 == delta && r1 == 0)) {
-            break;
-        }
-    }
-    let m = q2.wrapping_add(1) as i32;
-    (if d < 0 { m.wrapping_neg() } else { m }, p - 32)
+    let (m, s) = signed(d.into(), 32);
+    (m as i32, s)
 }
 
 /// [`signed32`] for 64-bit division: `mulhs` is the high word of the signed 128-bit product.
-pub fn signed64(d: i64) -> (i64, u32) {
+pub fn signed64(d: i64) -> (i64, u32) { signed(d, 64) }
+
+/// The multiplier, in the low `bits`, and the shift for signed division of that width by `d`.
+fn signed(d: i64, bits: u32) -> (i64, u32) {
     debug_assert!(!matches!(d, -1..=1));
-    const TWO63: u64 = 1 << 63;
+    let top = 1u64 << (bits - 1);
     let ad = d.unsigned_abs();
-    let t = TWO63 + ((d as u64) >> 63);
+    let t = top + ((d as u64) >> 63);
     let anc = t - 1 - t % ad;
-    let mut p = 63u32;
-    let (mut q1, mut r1) = (TWO63 / anc, TWO63 - (TWO63 / anc) * anc);
-    let (mut q2, mut r2) = (TWO63 / ad, TWO63 - (TWO63 / ad) * ad);
+    let mut s = 0u32;
+    let (mut q1, mut r1) = (top / anc, top % anc);
+    let (mut q2, mut r2) = (top / ad, top % ad);
     loop {
-        p += 1;
         q1 = q1.wrapping_mul(2);
         r1 = r1.wrapping_mul(2);
         if r1 >= anc {
@@ -72,9 +47,10 @@ pub fn signed64(d: i64) -> (i64, u32) {
         if !(q1 < delta || (q1 == delta && r1 == 0)) {
             break;
         }
+        s += 1;
     }
     let m = q2.wrapping_add(1) as i64;
-    (if d < 0 { m.wrapping_neg() } else { m }, p - 64)
+    (if d < 0 { m.wrapping_neg() } else { m }, s)
 }
 
 /// The magic multiplier `m`, the `add` indicator and shift `s` for unsigned 32-bit division by
