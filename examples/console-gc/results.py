@@ -18,7 +18,7 @@ def probes(platform):
 
 
 def gc_batch():
-    return {"suite_id": "gc-only", "checks": 0, "scenes": 0, "shard": 1, "shards": 1, "unsupported": {}}
+    return {"suite_id": "gc-only", "checks": 0, "shard": 1, "shards": 1, "unsupported": {}}
 
 
 def expected(cases):
@@ -74,8 +74,8 @@ def prepare(out, platform, cases, negative):
         if (suite["platform"] != platform or not extras or suite["cases"] != extras or
                 batch != {key: suite[key] for key in batch}):
             raise ValueError(f"{platform}: missing cases, stale batch or wrong architecture")
-        if set(suite["objects"]) not in ({"cases.o", "driver.o"}, {"game.o", "driver.o"}):
-            raise ValueError("expected driver.o and a native cases.o or game.o")
+        if set(suite["objects"]) != {"cases.o", "driver.o"}:
+            raise ValueError("expected driver.o and cases.o")
         for filename, digest in suite["objects"].items():
             obj = folder / filename
             if hashlib.sha256(obj.read_bytes()).hexdigest() != digest:
@@ -150,7 +150,7 @@ def load(folder, platform):
     if (not isinstance(batch, dict) or set(batch) != set(gc_batch()) or
             not isinstance(batch["unsupported"], dict) or
             any(not k.isprintable() or type(v) is not int or v < 1 for k, v in batch["unsupported"].items()) or
-            any(type(batch[k]) is not int or batch[k] < 0 for k in ("checks", "scenes", "shard", "shards")) or
+            any(type(batch[k]) is not int or batch[k] < 0 for k in ("checks", "shard", "shards")) or
             not 1 <= batch["shard"] <= batch["shards"] or
             (len(names) == len(prefix) and batch != gc_batch()) or
             (len(names) > len(prefix) and not re.fullmatch("[0-9a-f]{64}", batch["suite_id"]))):

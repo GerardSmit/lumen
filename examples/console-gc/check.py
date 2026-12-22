@@ -46,7 +46,7 @@ class Target:
 @dataclass(frozen=True)
 class Probe:
     path: Path
-    calls: int | None  # None counts the game's own exports instead of lumen_move
+    calls: int
     host_hooks: bool
 
 
@@ -66,31 +66,11 @@ def run(*args):
     subprocess.run(args, check=True, timeout=600)
 
 
-def kernel_object(target, lumen, source, out):
-    base = [lumen, "compile", source, "--backend", "llvm",
-            "--llvm-function", "lumen_move", "--llvm-params", "f64,f64", "--llvm-opt", "size"]
-    args = [*base, "--emit", "obj", "--llvm-console", target.name, "-o", out]
-    signature = "C ABI lumen_move(F64, F64) -> F64"
-    # The PSX object step needs a process-local LLVM option. Preserve the
-    # normal frontend, then use the same emitter as for all other PSX objects.
-    direct = None if target.cpu == "mips1" else subprocess.run(
-        args, capture_output=True, text=True, timeout=60)
-    if direct is not None and direct.returncode == 0:
-        if signature not in direct.stdout:
-            raise RuntimeError(f"expected {signature}, got {direct.stdout}")
-        return
-    # Some desktop LLVM packages omit PowerPC or MIPS. Only use the neutral
-    # IR path for a missing backend. Surface any other compilation failures.
-    if direct is not None:
-        if "No available targets are compatible with triple" not in direct.stderr:
-            raise RuntimeError(direct.stderr)
-        print(f"{target.triple} absent from host LLVM, using llvmlite for object emission")
-    ir = out.with_suffix(".bc")
-    export = subprocess.run([*base, "--llvm-console", "portable", "--emit", "llvm-bc", "-o", ir], stdout=subprocess.PIPE,
-                            check=True, text=True, timeout=60)
-    if signature not in export.stdout:
-        raise RuntimeError(f"expected {signature}, got {export.stdout}")
-    emit_object(target, ir, out)
+def compile_kernels(compiler, folder):
+    """Write the generated test modules and return the movement kernel, lumen_move(double, double)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    run(compiler, folder)
+    return folder / "move.bc"
 
 
 def emit_object(target, ir, out, *, lower=None, optimize=True):
@@ -102,7 +82,7 @@ def emit_object(target, ir, out, *, lower=None, optimize=True):
     module = (llvm.parse_assembly(ir.read_text(encoding="utf-8")) if ir == HERE / "shifts.ll"
               else llvm.parse_bitcode(ir.read_bytes()))
     # Clang selects the exact ABI, including Thumb entry points on Vita.
-    # Lumen's standalone scalar export has a target-neutral module.
+    # Lumen's generated modules are target-neutral.
     triple = module.triple or target.triple
     # Preserve the selected fixture options, including the Wii U CR-bit
     # restriction. Reloading the base catalog here drops those overrides.
@@ -114,7 +94,7 @@ def emit_object(target, ir, out, *, lower=None, optimize=True):
         module.triple = triple
         module.data_layout = str(machine.target_data)
     module.verify()
-    if optimize and ir.stem in ("cases", "game", "move"):
+    if optimize and ir.stem in ("cases", "move"):
         # Optimize for the actual CPU and data layout. Per-function optsize
         # and minsize annotations from the frontend are retained.
         options = llvm.create_pipeline_tuning_options(speed_level=2)
@@ -169,7 +149,7 @@ def link_probe(target, linker, elf, entry, calls, *inputs, host_hooks=True, link
     return Probe(elf, calls, host_hooks)
 
 
-def build(target, dest, lumen, linker, client, source, *, services=()):
+def build(target, dest, kernel, linker, client, *, services=()):
     spec = CATALOG[target.name].get("rust_spec")
     toolchain = "+" + os.environ.get("LUMEN_CONSOLE_RUST", "nightly")
     args = ["cargo", toolchain, "build", "--release", "--locked", "--manifest-path",
@@ -183,20 +163,20 @@ def build(target, dest, lumen, linker, client, source, *, services=()):
         args.extend(["--features", ",".join(services)])
     if target.minimal:
         args.extend(["--features", "minimal"])
-    if lumen:
-        args.extend(["--features", "luau-kernel"])
+    if kernel:
+        args.extend(["--features", "kernel"])
     run(*args)
     base = dest / target.rust
     objects = [base / "release" / "liblumen_console_gc.a"]
-    if lumen:
+    if kernel:
         obj = base / "move.o"
-        kernel_object(target, lumen, source, obj)
+        emit_object(target, kernel, obj)
         objects.insert(0, obj)
 
     def link(name, entry, calls, *inputs, host_hooks=True):
         return link_probe(target, linker, base / f"{name}.elf", entry, calls, *inputs, host_hooks=host_hooks)
 
-    probes = [link("probe", "lumen_gc_probe", 2 + 4 * 256 if lumen else 0, *objects)]
+    probes = [link("probe", "lumen_gc_probe", 2 + 4 * 256 if kernel else 0, *objects)]
     if client:
         scene, arena = base / "scene.o", base / "arena.o"
         client_object(target, scene)
@@ -216,22 +196,6 @@ def build(target, dest, lumen, linker, client, source, *, services=()):
         run("llvm-ar", "rcs", library, scene, arena, *objects[:-1])
         probes.append(link("arena", "lumen_arena_example", 128, library, host_hooks=False))
     return probes
-
-
-def game_probe(name, target, dest, linker, game, lumen):
-    """Run the same freestanding client as a console image, without an SDK."""
-    import results
-
-    base = dest / target.rust
-    out = base / name
-    out.mkdir(exist_ok=True)
-    _, objects = results.prepare(out, name, game, False)
-    if {obj.name for obj in objects} != {"driver.o", "game.o"}:
-        raise ValueError("--game requires a library.py build with --test")
-    if lumen:
-        objects.append(base / "move.o")
-    objects.append(base / "release" / "liblumen_console_gc.a")
-    return link_probe(target, linker, out / "game.elf", "lumen_check_game", None, *objects)
 
 
 def machine(target, entry):
@@ -349,13 +313,7 @@ def check(target, probe, fail_at=0, *, refusal_status=None, measure=False, trace
             pos = symbols[0]["st_value"] & ~1
             cpu.hook_add(u.UC_HOOK_CODE, lambda *_, n=name: events.append(n), begin=pos, end=pos)
         kernels = set()
-        if expected_calls is None:
-            kernels = {s["st_value"] & ~1 for s in elf.get_section_by_name(".symtab").iter_symbols()
-                       if s.name.startswith("lumen_game_") and s["st_info"]["type"] == "STT_FUNC"
-                       and s["st_shndx"] != "SHN_UNDEF"}
-            if not kernels:
-                raise RuntimeError("game client does not reference any native game exports")
-        elif expected_calls:
+        if expected_calls:
             move = elf.get_section_by_name(".symtab").get_symbol_by_name("lumen_move")[0]
             kernels.add(move["st_value"] & ~1)
 
@@ -458,9 +416,7 @@ def check(target, probe, fail_at=0, *, refusal_status=None, measure=False, trace
         live, recorded = (int.from_bytes(cpu.mem_read(at, 4), endian) for at in counters)
         if live or probe.host_hooks and recorded != peak:
             raise RuntimeError(f"allocator counters live={live} peak={recorded}, expected 0/{peak}")
-    if expected_calls is None and not calls:
-        raise RuntimeError("game client returned without calling a native game export")
-    if expected_calls is not None and calls != expected_calls:
+    if calls != expected_calls:
         raise RuntimeError(f"expected {expected_calls} kernel calls, observed {calls}")
     stack = len(bytes(cpu.mem_read(STACK, INITIAL_SP - STACK)).lstrip(b"\xa5"))
     result = {"text": code, "arena": chunk + METADATA, "stack_touched": stack, "kernel_calls": calls}
@@ -495,38 +451,28 @@ def verify(name, target, probes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, default=HERE / "target")
-    parser.add_argument("--lumen", type=Path, help="lumen-cli with LLVM support")
-    parser.add_argument("--kernel", type=Path, help="source or managed DLL exporting the move.luau ABI")
+    parser.add_argument("--compiler", type=Path, help="the console_contract example, which generates the movement kernel")
     console_targets.service_options(parser)
     parser.add_argument("--client", action="store_true", help="also compile and run the C game loop")
-    parser.add_argument("--game", type=Path, help="also run a library.py --test output directory")
     parser.add_argument("--only", choices=TARGETS, nargs="+", default=list(TARGETS))
     options = parser.parse_args()
     linker = shutil.which("ld.lld") or shutil.which("ld.lld.exe")
     if not linker:
         parser.error("put LLVM ld.lld on PATH")
-    if options.client and not (options.lumen and shutil.which("clang") and shutil.which("llvm-ar")):
-        parser.error("--client requires --lumen, clang and llvm-ar on PATH")
-    if options.kernel and not options.lumen:
-        parser.error("--kernel requires --lumen")
-    source = options.kernel.resolve() if options.kernel else HERE / "move.luau"
-    if options.lumen:
-        print(f"Compiling lumen_move from {source}", flush=True)
+    if options.client and not (options.compiler and shutil.which("clang") and shutil.which("llvm-ar")):
+        parser.error("--client requires --compiler, clang and llvm-ar on PATH")
     dest = options.target_dir.resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    lumen = options.lumen.resolve() if options.lumen else None
+    kernel = compile_kernels(options.compiler.resolve(), dest / "generated") if options.compiler else None
     built = {}
     for name in options.only:
         target = TARGETS[name]
         if target.rust not in built:
-            built[target.rust] = build(target, dest, lumen, linker, options.client, source, services=options.services)
+            built[target.rust] = build(target, dest, kernel, linker, options.client, services=options.services)
         verify(name, target, built[target.rust])
         if options.client and name in ("psp", "psx"):
             check_shifts(target, dest / target.rust, linker)
             print(f"{name:4} i64 shifts passed", flush=True)
-        if options.game:
-            probe = game_probe(name, target, dest, linker, options.game, lumen)
-            print(f"{name:4} game {check(target, probe)}", flush=True)
 
 
 if __name__ == "__main__":

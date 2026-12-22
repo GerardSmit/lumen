@@ -2,11 +2,11 @@
 
 Use the **standalone heap with ahead-of-time LLVM code** when the application can use native data structures and a restricted set of compiled functions. Use the hosted Luau implementation to test complete scripts, including weak tables, closures and coroutines. Both paths share the object header, reference counts, packed slots and cycle collector.
 
-The C example calls a function that was exported on its own with a C ABI. The Lumen CLI no longer has that export, so the builds that need it stop at the compile step (see the [probe README](../examples/console-gc/README.md)). Measurements below that include that function are records of earlier builds. Whole programs compile with the [LLVM backend](llvm.md).
+The C example calls a function that the [shared LLVM backend](../crates/lumen-llvm/examples/console_contract.rs) generates with a C ABI. Whole programs of every language compile with the [LLVM backend](llvm.md), and a C game loop can [own a script per actor](../examples/console-gc/GAME.md).
 
 The [native probe](../examples/console-gc/README.md) runs without a bytecode interpreter. Its [C example](../examples/console-gc/scene.c) uses a typed [actor API](../examples/console-gc/console_gc.h) and an optional [fixed arena](../examples/console-gc/arena.c). The [Luau frame workload](../crates/lumen-luau/examples/console_scene.rs) runs on a desktop host on the bytecode interpreter. The [SDK examples](../examples/console-gc/README.md#build-console-applications) package the same native workload for DS and DS Lite, GameCube, Wii, Wii U, GBA, 3DS, Vita, PSP, PlayStation, Nintendo 64 and Mega Drive / Genesis.
 
-The [emulator suite](../examples/console-gc/TESTING.md) runs the same batches of native programs on each machine. It uses the same scene and GC calls for all frontends. A log record, memory read or compact on-screen grid reports per-case outcomes. The native benchmark and the machine-readable program are separate images.
+The [emulator suite](../examples/console-gc/TESTING.md) runs the same batches of native programs on each machine. A log record, memory read or compact on-screen grid reports per-case outcomes. The native benchmark and the machine-readable program are separate images.
 
 ## Choose a profile
 
@@ -110,7 +110,7 @@ cargo run --locked --profile fast -p lumen-luau --example console_scene --featur
 
 Repeat with `gc-embedded` and with the feature flag omitted. The host workload warms up a precompiled image, then measures 1,800 frames of 96 actors and eight short-lived cycles per frame. It checks every result, exactly 14,400 collected cycles and a stable live count. The 512 KiB trial budget starts after initialization and includes a 16 KiB workspace. The sample reports slab bytes, sampled allocation growth, separate timing distributions for probe steps, finishing steps and full frames. It disables automatic scheduling for the measurement. Host times cannot predict console frame times.
 
-The [CPU tests](../examples/console-gc/README.md) exercise ten configurations and an additional experimental [Motorola 68000 build](../examples/console-gc/m68000.py). Each Rust workload makes 1,026 calls to the [LLVM function](llvm.md#cross-compilation), updates 256 entities, frees a 256-object chain and lets a native handle outlive its heap. The C game loop transfers the only outside root between two actors over 64 frames. The version with the target allocator loads and unloads that scene twice.
+The [CPU tests](../examples/console-gc/README.md) exercise ten configurations and an additional experimental [Motorola 68000 build](../examples/console-gc/m68000.py). Each Rust workload makes 1,026 calls to the LLVM function, updates 256 entities, frees a 256-object chain and lets a native handle outlive its heap. The C game loop transfers the only outside root between two actors over 64 frames. The version with the target allocator loads and unloads that scene twice.
 
 | CPU configurations | Rust peak requests | C peak requests | C arena and bookkeeping in zero-initialized storage |
 |---|---:|---:|---:|

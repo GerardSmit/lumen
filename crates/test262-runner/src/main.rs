@@ -19,8 +19,6 @@
 //!
 //! With no PATH it runs `language/expressions` + `language/statements` (a fast, meaningful slice).
 
-#[cfg(feature = "console")]
-mod console;
 mod frontmatter;
 mod report;
 
@@ -143,22 +141,6 @@ fn main() {
     if argv.get(1).map(|s| s == "--worker").unwrap_or(false) {
         run_worker(&argv);
         return;
-    }
-
-    if argv.get(1).map(String::as_str) == Some("--console-cases") {
-        #[cfg(feature = "console")]
-        match console::export(&argv[2..]) {
-            Ok(()) => return,
-            Err(e) => {
-                eprintln!("cannot prepare console cases: {e}");
-                std::process::exit(2);
-            }
-        }
-        #[cfg(not(feature = "console"))]
-        {
-            eprintln!("build test262-runner with --features console for --console-cases");
-            std::process::exit(2);
-        }
     }
 
     std::panic::set_hook(Box::new(|_| {}));

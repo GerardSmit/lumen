@@ -117,7 +117,13 @@ pub fn simd(op: u32, imm: &[u8]) -> Vec<u8> {
 
 /// `v128.const` of the given 32-bit lanes.
 pub fn i32x4(lanes: [u32; 4]) -> Vec<u8> {
-    simd(0x0c, &lanes.iter().flat_map(|l| l.to_le_bytes()).collect::<Vec<_>>())
+    simd(
+        0x0c,
+        &lanes
+            .iter()
+            .flat_map(|l| l.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Concatenated instruction byte strings.

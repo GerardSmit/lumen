@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
 use super::super::exec::{FuncImport, Host, Imports, Store, Val};
-use super::super::parse::{ValType, decode};
+use super::super::parse::{decode, ValType};
 use super::*;
-use crate::wasm::test_util::{self as t, EXN, EXTERN, I32, I64, NoHost};
+use crate::wasm::test_util::{self as t, NoHost, EXN, EXTERN, I32, I64};
 
 const VOID: u8 = 0x40;
 const TRY: u8 = 0x06;
@@ -53,7 +53,12 @@ fn import(name: &str, desc: &[u8]) -> Vec<u8> {
 /// A module of functions `(type, body)` exported as `f0`, `f1`, ... (after the imported ones) and
 /// of defined tags exported as `t0`, `t1`, ...
 fn module(imports: &[Vec<u8>], tags: &[u8], funcs: &[(u8, &[u8])]) -> Vec<u8> {
-    let count = |kind: u8| imports.iter().filter(|i| i[2 + 1 + i[2] as usize] == kind).count();
+    let count = |kind: u8| {
+        imports
+            .iter()
+            .filter(|i| i[2 + 1 + i[2] as usize] == kind)
+            .count()
+    };
     let (imported_funcs, imported_tags) = (count(0), count(4));
     let mut exports = Vec::new();
     for i in 0..funcs.len() {
@@ -92,7 +97,12 @@ impl Instance {
         self.store.export_addr(self.inst, name).expect("export").1
     }
 
-    fn call_on(&mut self, host: &mut dyn Host, name: &str, args: &[Val]) -> Result<Vec<Val>, Abort> {
+    fn call_on(
+        &mut self,
+        host: &mut dyn Host,
+        name: &str,
+        args: &[Val],
+    ) -> Result<Vec<Val>, Abort> {
         let addr = self.addr(name);
         self.store.invoke(addr, args.to_vec(), host, 0)
     }
@@ -102,7 +112,9 @@ impl Instance {
     }
 
     fn i32(&mut self, name: &str, args: &[Val]) -> i32 {
-        self.call(name, args).unwrap_or_else(|e| panic!("{name}: {e}"))[0].i32()
+        self.call(name, args)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))[0]
+            .i32()
     }
 
     fn thrown(&mut self, name: &str, args: &[Val]) -> Rc<Exn> {
@@ -121,7 +133,9 @@ impl Instance {
 
     #[cfg(feature = "jit")]
     fn is_native(&self, name: &str) -> bool {
-        self.store.native[self.inst].as_ref().is_some_and(|n| n.is_native(self.addr(name)))
+        self.store.native[self.inst]
+            .as_ref()
+            .is_some_and(|n| n.is_native(self.addr(name)))
     }
 }
 
@@ -131,11 +145,18 @@ fn invalid(what: &str, bytes: &[u8]) {
 
 #[test]
 fn an_uncaught_exception_leaves_with_its_tag_and_payload() {
-    let m = module(&[], &[T_VOID, T_PAIR], &[(T_VOID, &[CONST, 7, 0x42, 9, THROW, 1])]);
+    let m = module(
+        &[],
+        &[T_VOID, T_PAIR],
+        &[(T_VOID, &[CONST, 7, 0x42, 9, THROW, 1])],
+    );
     let mut i = Instance::new(&m);
     let exn = i.thrown("f0", &[]);
     assert_eq!(exn.tag, i.addr("t1"));
-    assert_eq!((exn.args[0].i32(), exn.args[1].i64(), exn.args.len()), (7, 9, 2));
+    assert_eq!(
+        (exn.args[0].i32(), exn.args[1].i64(), exn.args.len()),
+        (7, 9, 2)
+    );
 }
 
 #[test]
@@ -158,16 +179,28 @@ fn try_table_catches_by_tag_and_passes_the_payload() {
 fn try_table_delivers_multi_value_payloads_and_references() {
     // f0: catch t0 -> [i32 i64]; f1: catch_ref t1 -> [i32 exnref]; f2: catch_all; f3: catch_all_ref
     // and throw_ref.
-    let f0 = [BLOCK, T_RET_PAIR, TRY_TABLE, VOID, 1, 0x00, 0, 0, CONST, 3, 0x42, 4, THROW, 0, END, 0x00, END];
-    let f1 = [BLOCK, T_RET_EXN, TRY_TABLE, VOID, 1, 0x01, 1, 0, CONST, 5, THROW, 1, END, 0x00, END];
+    let f0 = [
+        BLOCK, T_RET_PAIR, TRY_TABLE, VOID, 1, 0x00, 0, 0, CONST, 3, 0x42, 4, THROW, 0, END, 0x00,
+        END,
+    ];
+    let f1 = [
+        BLOCK, T_RET_EXN, TRY_TABLE, VOID, 1, 0x01, 1, 0, CONST, 5, THROW, 1, END, 0x00, END,
+    ];
     let f2 = [
         BLOCK, VOID, TRY_TABLE, VOID, 1, 0x02, 0, CONST, 5, THROW, 1, END, 0x00, END, CONST, 8,
     ];
-    let f3 = [BLOCK, EXN, TRY_TABLE, VOID, 1, 0x03, 0, CONST, 6, THROW, 1, END, 0x00, END, THROW_REF];
+    let f3 = [
+        BLOCK, EXN, TRY_TABLE, VOID, 1, 0x03, 0, CONST, 6, THROW, 1, END, 0x00, END, THROW_REF,
+    ];
     let m = module(
         &[],
         &[T_PAIR, T_I32],
-        &[(T_RET_PAIR, &f0), (T_RET_EXN, &f1), (T_RET, &f2), (T_VOID, &f3)],
+        &[
+            (T_RET_PAIR, &f0),
+            (T_RET_EXN, &f1),
+            (T_RET, &f2),
+            (T_VOID, &f3),
+        ],
     );
     let mut i = Instance::new(&m);
     let pair = i.call("f0", &[]).unwrap();
@@ -183,7 +216,9 @@ fn try_table_delivers_multi_value_payloads_and_references() {
 #[test]
 fn clause_labels_are_counted_outside_the_try_table() {
     // A clause that targets the function's own label returns from it.
-    let f0 = [TRY_TABLE, VOID, 1, 0x00, 0, 0, CONST, 42, THROW, 0, END, 0x00];
+    let f0 = [
+        TRY_TABLE, VOID, 1, 0x00, 0, 0, CONST, 42, THROW, 0, END, 0x00,
+    ];
     // A loop label: the exception restarts the loop, which counts the local down to zero.
     let f1 = [
         0x03, VOID, TRY_TABLE, VOID, 1, 0x02, 0, //
@@ -227,14 +262,22 @@ fn a_try_without_arms_is_a_block() {
 
 #[test]
 fn operands_below_a_try_survive_and_operands_inside_are_dropped() {
-    let legacy = [CONST, 40, TRY, 0x7f, CONST, 1, CONST, 1, CONST, 2, THROW, 0, CATCH, 0, END, ADD];
+    let legacy = [
+        CONST, 40, TRY, 0x7f, CONST, 1, CONST, 1, CONST, 2, THROW, 0, CATCH, 0, END, ADD,
+    ];
     let table = [
-        CONST, 40, BLOCK, 0x7f, CONST, 9, TRY_TABLE, VOID, 1, 0x00, 0, 0, CONST, 1, CONST, 2, THROW, 0, END,
-        0x00, END, ADD,
+        CONST, 40, BLOCK, 0x7f, CONST, 9, TRY_TABLE, VOID, 1, 0x00, 0, 0, CONST, 1, CONST, 2,
+        THROW, 0, END, 0x00, END, ADD,
     ];
     // A block parameter belongs to the try body.
-    let param = [CONST, 40, CONST, 7, TRY, T_MAP, THROW, 0, CATCH, 0, END, ADD];
-    let m = module(&[], &[T_I32], &[(T_RET, &legacy), (T_RET, &table), (T_RET, &param)]);
+    let param = [
+        CONST, 40, CONST, 7, TRY, T_MAP, THROW, 0, CATCH, 0, END, ADD,
+    ];
+    let m = module(
+        &[],
+        &[T_I32],
+        &[(T_RET, &legacy), (T_RET, &table), (T_RET, &param)],
+    );
     let mut i = Instance::new(&m);
     assert_eq!(i.i32("f0", &[]), 42);
     assert_eq!(i.i32("f1", &[]), 42);
@@ -254,9 +297,14 @@ fn rethrow_names_the_catch_by_depth() {
     let (inner, outer) = (body(1), body(2));
     // A rethrow is caught by a try around the one it leaves.
     let caught = [
-        TRY, 0x7f, TRY, VOID, CONST, 6, THROW, 0, CATCH_ALL, RETHROW, 0, END, CONST, 0, CATCH, 0, END,
+        TRY, 0x7f, TRY, VOID, CONST, 6, THROW, 0, CATCH_ALL, RETHROW, 0, END, CONST, 0, CATCH, 0,
+        END,
     ];
-    let m = module(&[], &[T_I32], &[(T_VOID, &inner), (T_VOID, &outer), (T_RET, &caught)]);
+    let m = module(
+        &[],
+        &[T_I32],
+        &[(T_VOID, &inner), (T_VOID, &outer), (T_RET, &caught)],
+    );
     let mut i = Instance::new(&m);
     assert_eq!(i.thrown("f0", &[]).args[0].i32(), 2);
     assert_eq!(i.thrown("f1", &[]).args[0].i32(), 1);
@@ -298,14 +346,22 @@ fn delegate_skips_the_handlers_in_between() {
 #[test]
 fn branches_leave_a_try_and_its_handlers() {
     // The exception after the `br` is outside the try, so nothing catches it.
-    let f0 = [BLOCK, VOID, TRY, VOID, 0x0c, 1, CATCH_ALL, END, END, THROW, 0];
-    let f1 = [BLOCK, VOID, TRY_TABLE, VOID, 1, 0x02, 0, 0x0c, 1, END, END, THROW, 0];
+    let f0 = [
+        BLOCK, VOID, TRY, VOID, 0x0c, 1, CATCH_ALL, END, END, THROW, 0,
+    ];
+    let f1 = [
+        BLOCK, VOID, TRY_TABLE, VOID, 1, 0x02, 0, 0x0c, 1, END, END, THROW, 0,
+    ];
     // A loop that enters its try again after an exception.
     let f2 = [
         0x03, VOID, TRY, VOID, THROW, 0, CATCH_ALL, //
         0x20, 0, CONST, 1, 0x6b, 0x22, 0, 0x0d, 1, END, END, CONST, 4,
     ];
-    let m = module(&[], &[T_VOID], &[(T_VOID, &f0), (T_VOID, &f1), (T_MAP, &f2)]);
+    let m = module(
+        &[],
+        &[T_VOID],
+        &[(T_VOID, &f0), (T_VOID, &f1), (T_MAP, &f2)],
+    );
     let mut i = Instance::new(&m);
     i.thrown("f0", &[]);
     i.thrown("f1", &[]);
@@ -320,7 +376,9 @@ fn traps_are_not_caught() {
     let table = |f: u8| vec![BLOCK, VOID, TRY_TABLE, VOID, 1, 0x02, 0, CALL, f, END, END];
     let (a, b, c, d) = (legacy(0), table(0), legacy(1), table(1));
     let in_place = [TRY, VOID, CONST, 1, CONST, 0, 0x6d, 0x1a, CATCH_ALL, END];
-    let null = [BLOCK, VOID, TRY_TABLE, VOID, 1, 0x02, 0, 0xd0, EXN, THROW_REF, END, END];
+    let null = [
+        BLOCK, VOID, TRY_TABLE, VOID, 1, 0x02, 0, 0xd0, EXN, THROW_REF, END, END,
+    ];
     let noexn = [0xd0, 0x74, THROW_REF];
     let m = module(
         &[],
@@ -364,13 +422,21 @@ fn traps_are_not_caught() {
 fn guards(f: u8) -> [Vec<u8>; 2] {
     [
         vec![TRY, 0x7f, CALL, f, CONST, 0, CATCH_ALL, CONST, 1, END],
-        vec![BLOCK, VOID, TRY_TABLE, VOID, 1, 0x02, 0, CALL, f, END, CONST, 0, 0x0f, END, CONST, 1],
+        vec![
+            BLOCK, VOID, TRY_TABLE, VOID, 1, 0x02, 0, CALL, f, END, CONST, 0, 0x0f, END, CONST, 1,
+        ],
     ]
 }
 
 struct Scripted(Abort);
 impl Host for Scripted {
-    fn call_host(&mut self, _: usize, _: &[Val], _: &[ValType], _: &mut Store) -> Result<Vec<Val>, Abort> {
+    fn call_host(
+        &mut self,
+        _: usize,
+        _: &[Val],
+        _: &[ValType],
+        _: &mut Store,
+    ) -> Result<Vec<Val>, Abort> {
         Err(self.0.clone())
     }
 }
@@ -378,26 +444,44 @@ impl Host for Scripted {
 #[test]
 fn a_host_import_can_throw_but_its_other_failures_pass() {
     let [legacy, table] = guards(0);
-    let m = module(&[import("f", &[0, T_VOID])], &[], &[(T_RET, &legacy), (T_RET, &table)]);
-    let void = crate::wasm::parse::FuncType { params: vec![], results: vec![] };
+    let m = module(
+        &[import("f", &[0, T_VOID])],
+        &[],
+        &[(T_RET, &legacy), (T_RET, &table)],
+    );
+    let void = crate::wasm::parse::FuncType {
+        params: vec![],
+        results: vec![],
+    };
     let mut store = Store::default();
-    let imports = Imports { funcs: vec![FuncImport::Host(0, void)], ..Imports::default() };
+    let imports = Imports {
+        funcs: vec![FuncImport::Host(0, void)],
+        ..Imports::default()
+    };
     let inst = store.instantiate(decode(&m).unwrap(), imports).unwrap();
     let mut i = Instance { store, inst };
     for name in ["f0", "f1"] {
         let mut host = Scripted(Abort::Throw(Exn::new(99, [])));
         assert_eq!(i.call_on(&mut host, name, &[]).unwrap()[0].i32(), 1);
         let mut host = Scripted(Abort::Host(Value::Num(5.0)));
-        assert!(matches!(i.call_on(&mut host, name, &[]), Err(Abort::Host(Value::Num(5.0)))));
+        assert!(matches!(
+            i.call_on(&mut host, name, &[]),
+            Err(Abort::Host(Value::Num(5.0)))
+        ));
         let mut host = Scripted("wasm: trap".into());
-        assert!(matches!(i.call_on(&mut host, name, &[]), Err(Abort::Trap(_))));
+        assert!(matches!(
+            i.call_on(&mut host, name, &[]),
+            Err(Abort::Trap(_))
+        ));
     }
 }
 
 #[test]
 fn tags_are_shared_between_instances_by_identity() {
     let thrower = decode(&module(&[], &[T_I32], &[(T_VOID, &[CONST, 11, THROW, 0])])).unwrap();
-    let catcher = [TRY, 0x7f, CALL, 0, CONST, 0, CATCH, 0, CATCH_ALL, CONST, 0x7f, END];
+    let catcher = [
+        TRY, 0x7f, CALL, 0, CONST, 0, CATCH, 0, CATCH_ALL, CONST, 0x7f, END,
+    ];
     let catcher = decode(&module(
         &[import("f", &[0, T_VOID]), import("t", &[4, 0, T_I32])],
         &[],
@@ -405,7 +489,9 @@ fn tags_are_shared_between_instances_by_identity() {
     ))
     .unwrap();
     let mut store = Store::default();
-    let a = store.instantiate(Rc::clone(&thrower), Imports::default()).unwrap();
+    let a = store
+        .instantiate(Rc::clone(&thrower), Imports::default())
+        .unwrap();
     let b = store.instantiate(thrower, Imports::default()).unwrap();
     let addr = |store: &Store, inst, name| store.export_addr(inst, name).unwrap().1;
     assert_ne!(addr(&store, a, "t0"), addr(&store, b, "t0"));
@@ -417,7 +503,10 @@ fn tags_are_shared_between_instances_by_identity() {
         };
         let inst = store.instantiate(Rc::clone(&catcher), imports).unwrap();
         let f = addr(&store, inst, "f0");
-        assert_eq!(store.invoke(f, vec![], &mut NoHost, 0).unwrap()[0].i32(), want);
+        assert_eq!(
+            store.invoke(f, vec![], &mut NoHost, 0).unwrap()[0].i32(),
+            want
+        );
     }
     // The imported tag must have the declared type.
     let other = store.alloc_tag(&[ValType::I64]);
@@ -426,7 +515,10 @@ fn tags_are_shared_between_instances_by_identity() {
         tag_addrs: vec![other],
         ..Imports::default()
     };
-    assert!(store.instantiate(catcher, imports).unwrap_err().contains("tag"));
+    assert!(store
+        .instantiate(catcher, imports)
+        .unwrap_err()
+        .contains("tag"));
 }
 
 #[test]
@@ -471,7 +563,10 @@ fn other_functions_stay_native_beside_tags_and_reference_signatures() {
     let m = module(
         &[],
         &[T_EXTERN],
-        &[(T_MAP, &[0x20, 0, CONST, 1, ADD]), (T_EXTERN, &[0x20, 0, THROW, 0])],
+        &[
+            (T_MAP, &[0x20, 0, CONST, 1, ADD]),
+            (T_EXTERN, &[0x20, 0, THROW, 0]),
+        ],
     );
     let mut i = Instance::new(&m);
     assert!(i.is_native("f0"));
@@ -491,20 +586,31 @@ fn exceptions_and_traps_cross_an_indirect_call_into_another_instance() {
         (4, vec![1, 0x70, 0, 3]),
         (5, vec![1, 0, 1]),
         (13, vec![1, 0, T_I32]),
-        (7, t::vec(&[t::export("table", 1, 0), t::export("t0", 4, 0)])),
+        (
+            7,
+            t::vec(&[t::export("table", 1, 0), t::export("t0", 4, 0)]),
+        ),
         (9, vec![1, 0, CONST, 0, END, 3, 0, 1, 2]),
-        (10, t::vec(&[t::body(&load), t::body(&throws), t::body(&[0x00])])),
+        (
+            10,
+            t::vec(&[t::body(&load), t::body(&throws), t::body(&[0x00])]),
+        ),
         (11, vec![1, 0, CONST, 0, END, 1, 33]),
     ]);
     let call = [0x20, 0, 0x11, T_RET, 0];
     let guarded = [TRY, 0x7f, 0x20, 0, 0x11, T_RET, 0, CATCH, 0, END];
     let b = module(
-        &[import("table", &[1, 0x70, 0, 3]), import("t", &[4, 0, T_I32])],
+        &[
+            import("table", &[1, 0x70, 0, 3]),
+            import("t", &[4, 0, T_I32]),
+        ],
         &[],
         &[(T_MAP, &call), (T_MAP, &guarded)],
     );
     let mut store = Store::default();
-    let a = store.instantiate(decode(&a).unwrap(), Imports::default()).unwrap();
+    let a = store
+        .instantiate(decode(&a).unwrap(), Imports::default())
+        .unwrap();
     let tag = store.export_addr(a, "t0").unwrap().1;
     let imports = Imports {
         table_addr: Some(store.export_addr(a, "table").unwrap().1),
@@ -528,12 +634,20 @@ fn an_exnref_global_keeps_an_exception_for_later() {
         (3, vec![3, T_VOID, T_VOID, T_RET]),
         (13, vec![1, 0, T_I32]),
         (6, vec![1, EXN, 1, 0xd0, EXN, END]),
-        (7, t::vec(&[t::export("f0", 0, 0), t::export("f1", 0, 1), t::export("f2", 0, 2)])),
+        (
+            7,
+            t::vec(&[
+                t::export("f0", 0, 0),
+                t::export("f1", 0, 1),
+                t::export("f2", 0, 2),
+            ]),
+        ),
         (
             10,
             t::vec(&[
                 t::body(&[
-                    BLOCK, EXN, TRY_TABLE, VOID, 1, 0x03, 0, CONST, 12, THROW, 0, END, 0x00, END, 0x24, 0,
+                    BLOCK, EXN, TRY_TABLE, VOID, 1, 0x03, 0, CONST, 12, THROW, 0, END, 0x00, END,
+                    0x24, 0,
                 ]),
                 t::body(&[0x23, 0, THROW_REF]),
                 t::body(&[0x23, 0, 0xd1]),
@@ -550,44 +664,132 @@ fn an_exnref_global_keeps_an_exception_for_later() {
 
 #[test]
 fn malformed_and_ill_typed_exception_code_is_rejected() {
-    let bad = |what: &str, ty: u8, code: &[u8]| invalid(what, &module(&[], &[T_I32, T_PAIR], &[(ty, code)]));
+    let bad = |what: &str, ty: u8, code: &[u8]| {
+        invalid(what, &module(&[], &[T_I32, T_PAIR], &[(ty, code)]))
+    };
     bad("throw of a missing tag", T_VOID, &[THROW, 2]);
     bad("throw without its payload", T_VOID, &[THROW, 0]);
     bad("throw with the wrong payload", T_VOID, &[0x42, 1, THROW, 0]);
     bad("throw_ref of an i32", T_VOID, &[CONST, 1, THROW_REF]);
-    bad("try_table with an unknown clause kind", T_VOID, &[TRY_TABLE, VOID, 1, 4, 0, END]);
-    bad("clause label out of range", T_VOID, &[TRY_TABLE, VOID, 1, 0x02, 1, END]);
-    bad("clause of a missing tag", T_RET, &[TRY_TABLE, VOID, 1, 0x00, 7, 0, END, CONST, 1]);
-    bad("clause payload does not match its label", T_VOID, &[TRY_TABLE, VOID, 1, 0x00, 0, 0, END]);
-    bad("catch_all to a label with values", T_RET, &[TRY_TABLE, VOID, 1, 0x02, 0, END, CONST, 1]);
-    bad("catch_all_ref to a label without values", T_VOID, &[TRY_TABLE, VOID, 1, 0x03, 0, END]);
+    bad(
+        "try_table with an unknown clause kind",
+        T_VOID,
+        &[TRY_TABLE, VOID, 1, 4, 0, END],
+    );
+    bad(
+        "clause label out of range",
+        T_VOID,
+        &[TRY_TABLE, VOID, 1, 0x02, 1, END],
+    );
+    bad(
+        "clause of a missing tag",
+        T_RET,
+        &[TRY_TABLE, VOID, 1, 0x00, 7, 0, END, CONST, 1],
+    );
+    bad(
+        "clause payload does not match its label",
+        T_VOID,
+        &[TRY_TABLE, VOID, 1, 0x00, 0, 0, END],
+    );
+    bad(
+        "catch_all to a label with values",
+        T_RET,
+        &[TRY_TABLE, VOID, 1, 0x02, 0, END, CONST, 1],
+    );
+    bad(
+        "catch_all_ref to a label without values",
+        T_VOID,
+        &[TRY_TABLE, VOID, 1, 0x03, 0, END],
+    );
     bad("unterminated try_table", T_VOID, &[TRY_TABLE, VOID, 0]);
     bad("catch without try", T_VOID, &[CATCH, 0, END]);
-    bad("catch in a block", T_VOID, &[BLOCK, VOID, CATCH, 0, 0x1a, END]);
-    bad("catch in a try_table", T_VOID, &[TRY_TABLE, VOID, 0, CATCH_ALL, END]);
-    bad("catch after catch_all", T_VOID, &[TRY, VOID, CATCH_ALL, CATCH, 0, 0x1a, END]);
-    bad("two catch_all arms", T_VOID, &[TRY, VOID, CATCH_ALL, CATCH_ALL, END]);
-    bad("catch of a missing tag", T_VOID, &[TRY, VOID, CATCH, 2, END]);
-    bad("catch arm leaves its payload", T_VOID, &[TRY, VOID, CATCH, 0, END]);
-    bad("catch arm without the result", T_RET, &[TRY, 0x7f, CONST, 1, CATCH_ALL, END]);
-    bad("rethrow outside of a catch", T_VOID, &[TRY, VOID, RETHROW, 0, CATCH_ALL, END]);
-    bad("rethrow out of range", T_VOID, &[TRY, VOID, CATCH_ALL, RETHROW, 9, END]);
-    bad("rethrow of the largest depth", T_VOID, &[RETHROW, 0xff, 0xff, 0xff, 0xff, 0x0f]);
+    bad(
+        "catch in a block",
+        T_VOID,
+        &[BLOCK, VOID, CATCH, 0, 0x1a, END],
+    );
+    bad(
+        "catch in a try_table",
+        T_VOID,
+        &[TRY_TABLE, VOID, 0, CATCH_ALL, END],
+    );
+    bad(
+        "catch after catch_all",
+        T_VOID,
+        &[TRY, VOID, CATCH_ALL, CATCH, 0, 0x1a, END],
+    );
+    bad(
+        "two catch_all arms",
+        T_VOID,
+        &[TRY, VOID, CATCH_ALL, CATCH_ALL, END],
+    );
+    bad(
+        "catch of a missing tag",
+        T_VOID,
+        &[TRY, VOID, CATCH, 2, END],
+    );
+    bad(
+        "catch arm leaves its payload",
+        T_VOID,
+        &[TRY, VOID, CATCH, 0, END],
+    );
+    bad(
+        "catch arm without the result",
+        T_RET,
+        &[TRY, 0x7f, CONST, 1, CATCH_ALL, END],
+    );
+    bad(
+        "rethrow outside of a catch",
+        T_VOID,
+        &[TRY, VOID, RETHROW, 0, CATCH_ALL, END],
+    );
+    bad(
+        "rethrow out of range",
+        T_VOID,
+        &[TRY, VOID, CATCH_ALL, RETHROW, 9, END],
+    );
+    bad(
+        "rethrow of the largest depth",
+        T_VOID,
+        &[RETHROW, 0xff, 0xff, 0xff, 0xff, 0x0f],
+    );
     bad("delegate without try", T_VOID, &[BLOCK, VOID, DELEGATE, 0]);
-    bad("delegate after catch", T_VOID, &[TRY, VOID, CATCH_ALL, DELEGATE, 0]);
+    bad(
+        "delegate after catch",
+        T_VOID,
+        &[TRY, VOID, CATCH_ALL, DELEGATE, 0],
+    );
     bad("delegate out of range", T_VOID, &[TRY, VOID, DELEGATE, 1]);
     bad("else in a try", T_VOID, &[TRY, VOID, 0x05, END]);
 
     invalid("a tag type with results", &module(&[], &[T_RET], &[]));
     invalid("a tag of a missing type", &module(&[], &[40], &[]));
-    invalid("an imported tag of a missing type", &module(&[import("t", &[4, 0, 40])], &[], &[]));
-    invalid("an unknown tag attribute", &module(&[import("t", &[4, 1, 0])], &[], &[]));
+    invalid(
+        "an imported tag of a missing type",
+        &module(&[import("t", &[4, 0, 40])], &[], &[]),
+    );
+    invalid(
+        "an unknown tag attribute",
+        &module(&[import("t", &[4, 1, 0])], &[], &[]),
+    );
     let tags = (13, vec![1, 0, 0]);
     let ty = (1, t::vec(&[t::func_type(&[], &[])]));
-    invalid("a missing exported tag", &t::module(&[ty.clone(), (7, t::vec(&[t::export("t", 4, 0)]))]));
-    invalid("a tag section before the memories", &t::module(&[ty.clone(), tags.clone(), (5, vec![0])]));
-    invalid("a tag section after the globals", &t::module(&[ty.clone(), (6, vec![0]), tags.clone()]));
-    invalid("two tag sections", &t::module(&[ty.clone(), tags.clone(), tags.clone()]));
+    invalid(
+        "a missing exported tag",
+        &t::module(&[ty.clone(), (7, t::vec(&[t::export("t", 4, 0)]))]),
+    );
+    invalid(
+        "a tag section before the memories",
+        &t::module(&[ty.clone(), tags.clone(), (5, vec![0])]),
+    );
+    invalid(
+        "a tag section after the globals",
+        &t::module(&[ty.clone(), (6, vec![0]), tags.clone()]),
+    );
+    invalid(
+        "two tag sections",
+        &t::module(&[ty.clone(), tags.clone(), tags.clone()]),
+    );
     assert!(decode(&t::module(&[ty, (5, vec![0]), tags, (6, vec![0])])).is_ok());
 }
 

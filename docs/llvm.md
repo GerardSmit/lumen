@@ -72,7 +72,10 @@ must resolve at link time.
 - `LUMEN_OPT_LEVEL=fast|balanced|speed|size` overrides the [shared SSA optimizer](ir-optimizer.md)
   when optimization is enabled.
 - `--llvm-dynamic-export NAME/ARITY` adds a C wrapper for a program global that takes `ARITY`
-  doubles. The wrapper takes the context, the doubles and a pointer to the result.
+  doubles. The wrapper takes the context, the doubles and a pointer to the result. A parameter
+  with a declared number or bool type gets a converted value, and a number that does not fit is an
+  error. A parameter declared as text or as an object cannot be exported. See
+  [a C game loop](../examples/console-gc/GAME.md) that calls such functions.
 - `--llvm-native NAME` names a [native module](lumen-ir.md) that the linked runtime registers.
   `--llvm-native NAME=FILE` also reads the module's signatures, for languages that resolve names
   or check calls before the program runs.

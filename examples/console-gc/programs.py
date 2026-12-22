@@ -6,13 +6,15 @@ programs/driver.c and the archive, runs it with a timeout and compares stdout an
 with `lumen-cli <program>`. The hosted run is the oracle. A recorded .out file is only checked
 against it and reported. Each result is pass, compile-refused, link-error, crash, timeout or
 mismatch (skipped when no oracle can exist). Corpora are discovered unchanged, the acceptance
-programs live in programs/<language>/.
+programs live in programs/<language>/. The probes (probes.py) also know their output without the
+hosted run, and so do the Test262 scripts that --test262 adds.
 
 With --wasm the programs become WebAssembly modules that run under Node (programs/wasm.mjs)
 instead. The module needs no C compiler: src/wasm.rs is its host.
 
 With --console the same programs become console case batches (hosted output embedded in the
-driver) that boot on the selected targets through the archives in --archive-dir.
+driver) that boot on the selected targets through the archives in --archive-dir. A batch holds
+as many programs as fit in the memory of the smallest selected console.
 """
 import argparse
 import base64
@@ -32,7 +34,8 @@ import threading
 import time
 
 import cases
-from console_targets import runtime_services
+from console_targets import RUNTIME_SERVICES, missing_services, runtime_services
+import probes
 from feature_sources import LANGUAGES
 
 HERE = Path(__file__).resolve().parent
@@ -51,7 +54,12 @@ GROUPS = ("numeric", "control", "calls", "text", "collections", "objects", "exce
 CAPABILITIES = ("general", "restricted", "unsupported", "unverified")
 ENTRY_SYMBOLS = ("lumen_program_open", "lumen_program_main")
 UNSUPPORTED_EXIT = 77
-CONSOLES = tuple(cases.TARGETS)
+# Portable bitcode one console image may hold, in bytes. Native code takes about twice as much.
+# The other machines have too little memory for the runtime of whole programs.
+CONSOLE_CODE = {"ds": 800_000, "gc": 6_000_000, "wii": 6_000_000, "wiiu": 6_000_000, "3ds": 6_000_000,
+                "psp": 5_000_000, "vita": 6_000_000}
+CONSOLES = tuple(CONSOLE_CODE)
+ORIGINS = ("acceptance", "probe", "test262", "corpus")
 CONSOLE_CAPTURE = 4096
 # Live objects and slab chunks a program may use.
 CONSOLE_LIMITS = (16384, 64)
@@ -84,6 +92,8 @@ class Program:
     origin: str
     groups: tuple = ()
     recorded: Path | None = None
+    # What a probe prints, known without a run: the text, or the names and values of its lines.
+    known: str | tuple | None = None
 
 
 @dataclass
@@ -172,6 +182,16 @@ def acceptance(manifest=None, root=None):
     return found
 
 
+def generated(folder, test262=None):
+    """The probe programs, and the listed Test262 scripts when their checkout is given."""
+    found = [Program(language, f"probes/{language}", path, "probe", known=tuple(lines))
+             for language, path, lines in probes.write(folder)]
+    if test262:
+        found.extend(Program("javascript", f"test262/{name}", path, "test262", known=text)
+                     for name, path, text in probes.write_test262(folder / "test262", test262))
+    return found
+
+
 def inventory(root=None):
     """Every program on disk, acceptance programs first."""
     found = acceptance(root=root)
@@ -181,19 +201,20 @@ def inventory(root=None):
     return found
 
 
-def select(programs, languages=(), filters=(), origin="all", limit=0):
+def select(programs, languages=(), filters=(), origins=(), limit=0):
     chosen = []
     taken = Counter()
     for program in programs:
         if languages and program.language not in languages:
             continue
-        if origin != "all" and program.origin != origin:
+        if origins and program.origin not in origins:
             continue
         if filters and not any(f in program.name for f in filters):
             continue
-        if limit and taken[program.language] >= limit:
+        key = program.language, program.origin
+        if limit and taken[key] >= limit:
             continue
-        taken[program.language] += 1
+        taken[key] += 1
         chosen.append(program)
     return chosen
 
@@ -355,6 +376,16 @@ def classify_run(native, hosted):
     return PASS, ""
 
 
+def unexpected(hosted, known):
+    """How the hosted run differs from what the program is known to print. Empty when it does not."""
+    if known is None:
+        return ""
+    text = normalize(hosted.stdout)
+    if hosted.status != 0:
+        return f"exit {hosted.status}: {failure(hosted.stderr)}"
+    return short_diff(known, text) if isinstance(known, str) else probes.difference(text, known)
+
+
 def recorded_state(hosted, recorded):
     if recorded is None:
         return ""
@@ -398,8 +429,8 @@ def summary_lines(results, top=15):
         if len(groups) > top:
             lines.append(f"{'':>5}  ... {len(groups) - top} more operations in the JSON report")
     for r in results:
-        if r.status in FAILURES and r.origin == "acceptance":
-            lines.append(f"ACCEPTANCE {r.status}: {r.name}: {r.detail}")
+        if r.status in FAILURES and r.origin != "corpus":
+            lines.append(f"{r.origin.upper()} {r.status}: {r.name}: {r.detail}")
     return lines
 
 
@@ -525,7 +556,7 @@ def runtime_archive(target, rebuild=False, services=(), *, wasm=False):
 
 
 def driver_object(target, clang, *, defines=()):
-    text = (PROGRAMS / "driver.c").read_bytes() + (PROGRAMS / "dynamic.h").read_bytes()
+    text = b"".join((PROGRAMS / name).read_bytes() for name in ("driver.c", "dynamic.h", "hosted.h"))
     obj = target / "driver" / (digest(text, clang, *defines)[:16] + ".o")
     if not obj.is_file():
         obj.parent.mkdir(parents=True, exist_ok=True)
@@ -549,6 +580,8 @@ class Toolchain:
     target: Path = None
     rebuild: bool = False
     wasm: bool = False
+    budget: int = 0
+    services: tuple = ()
     archives: dict = field(default_factory=dict)
     archive_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -576,8 +609,10 @@ class Toolchain:
         return cmd
 
 
-def compile_command(lumen, entry, output, emit, *, console=False, wasm=False):
+def compile_command(lumen, entry, output, emit, *, console=False, wasm=False, exports=()):
     cmd = [lumen, "compile", entry, "--backend", "llvm", "--llvm-dynamic", "--emit", emit, "-o", output]
+    for export in exports:
+        cmd.extend(["--llvm-dynamic-export", export])
     if wasm:
         cmd.extend(["--target", WASM_TARGET, "--llvm-features", WASM_FEATURES])
     if console:
@@ -614,6 +649,9 @@ def execute(tools, program):
         hosted = hosted_run(tools, program, entry)
         if hosted.timed_out:
             return done(TIMEOUT, "hosted run exceeded its time limit", "hosted")
+        wrong = unexpected(hosted, program.known)
+        if wrong:
+            return done(MISMATCH, wrong, "hosted")
         recorded = recorded_state(hosted, program.recorded)
         obj = folder / ("program.obj" if os.name == "nt" and not tools.wasm else "program.o")
         obj.unlink(missing_ok=True)
@@ -676,17 +714,25 @@ def prepare_console(tools, program):
         hosted = hosted_run(tools, program, entry)
         if hosted.timed_out:
             return skipped(TIMEOUT, "hosted run exceeded its time limit", "hosted")
+        wrong = unexpected(hosted, program.known)
+        if wrong:
+            return skipped(MISMATCH, wrong, "hosted")
         expected = hosted.stdout.replace(b"\r\n", b"\n")
         if len(expected) > CONSOLE_CAPTURE:
             return skipped(SKIPPED, f"output exceeds the {CONSOLE_CAPTURE} byte console capture", "hosted")
         bc = folder / "program.bc"
         bc.unlink(missing_ok=True)
-        verdict = classify_compile(run_process(compile_command(tools.lumen, entry, bc, "llvm-bc", console=True),
-                                               tools.timeouts["compile"]))
+        built = run_process(compile_command(tools.lumen, entry, bc, "llvm-bc", console=True), tools.timeouts["compile"])
+        verdict = classify_compile(built)
         if verdict is None and not bc.is_file():
             verdict = REFUSED, "the compiler wrote no bitcode"
         if verdict:
             return skipped(*verdict, "compile")
+        missing = missing_services(runtime_services(built.stderr), tools.services)
+        if missing:
+            return skipped(SKIPPED, "needs an archive with --" + " --".join(missing), "compile")
+        if bc.stat().st_size > tools.budget:
+            return skipped(SKIPPED, f"{bc.stat().st_size} bytes of bitcode, a console image holds {tools.budget}", "compile")
         return Prepared(program, bc.read_bytes(), expected), hosted.status != 0
     except Skip as skip:
         return skipped(SKIPPED, str(skip), "hosted")
@@ -719,13 +765,14 @@ def render_driver(rows, limits=CONSOLE_LIMITS):
     return template.replace(markers[2], "\n    ".join(entries))
 
 
-def isolate(module, index):
+def isolate(module, index, exports=()):
     """Rename the entry points per program and make every other definition internal, so
     several programs share one console image whatever symbols the compiler chose."""
     from llvmlite import binding as llvm
 
-    names = {symbol: f"lumen_program_{index}_{symbol.rpartition('_')[2]}" for symbol in ENTRY_SYMBOLS}
-    for symbol in ENTRY_SYMBOLS:
+    symbols = [*ENTRY_SYMBOLS, *exports]
+    names = {symbol: f"lumen_program_{index}_{symbol.rpartition('_')[2]}" for symbol in symbols}
+    for symbol in symbols:
         if module.get_function(symbol).is_declaration:
             raise ValueError(f"program {index} does not define {symbol}")
     for item in [*module.functions, *module.global_variables]:
@@ -735,7 +782,7 @@ def isolate(module, index):
             item.name = names[item.name]
         else:
             item.linkage = llvm.Linkage.internal
-    return [names[symbol] for symbol in ENTRY_SYMBOLS]
+    return [names[symbol] for symbol in symbols]
 
 
 def write_batch(folder, items, index, parts, unsupported):
@@ -764,11 +811,23 @@ class Entry:
     fails: bool
 
 
-def assemble(folder, ready, refused):
-    """Console batches of up to 60 programs, the refusals listed once with the first batch."""
+def fit(sizes, budget):
+    """Split a sequence of sizes, in order, into runs of at most BATCH items within the budget."""
+    groups, used = [], 0
+    for index, size in enumerate(sizes):
+        if not groups or len(groups[-1]) == BATCH or used + size > budget:
+            groups.append([])
+            used = 0
+        groups[-1].append(index)
+        used += size
+    return groups
+
+
+def assemble(folder, ready, refused, budget):
+    """Console batches that fit in memory, the refusals listed once with the first batch."""
     cases.clear_batches(folder)
     items = [Entry(p, fails) for p, fails in ready]
-    groups = [items[i:i + BATCH] for i in range(0, len(items), BATCH)]
+    groups = [[items[i] for i in group] for group in fit([len(p.bitcode) for p, _ in ready], budget)]
     unsupported = [{"name": r.name, "reason": r.operation or r.detail} for r in refused]
     batches = []
     for index, group in enumerate(groups, 1):
@@ -790,7 +849,7 @@ def console(args, tools, programs):
                 ready.append(outcome)
     refused = [r for r in results if r.status == REFUSED]
     print(*summary_lines(results), sep="\n")
-    batches = assemble(folder, ready, refused)
+    batches = assemble(folder, ready, refused, tools.budget)
     if args.json:
         args.json.write_text(json.dumps(report_document(results, args.build, "console"), indent=2) + "\n",
                              encoding="utf-8")
@@ -801,7 +860,7 @@ def console(args, tools, programs):
     if args.archive_dir:
         import ci
         ci.run_cases(folder.parent, args.archive_dir, args.only, args.timeout, flags, args.config)
-    return 0
+    return int(any(r.status in FAILURES for r in results))
 
 
 def build_tools(args):
@@ -822,7 +881,8 @@ def build_tools(args):
                 "link": args.compile_timeout}
     return Toolchain(lumen, clang, archive, driver, target / ("work-wasm" if args.wasm else "work"),
                      Hosted(target / "hosted"), file_digest(lumen), timeouts, target=target, rebuild=args.rebuild,
-                     wasm=args.wasm)
+                     wasm=args.wasm, budget=min((CONSOLE_CODE[name] for name in args.only), default=0),
+                     services=tuple(args.services))
 
 
 def main(argv=None):
@@ -831,8 +891,9 @@ def main(argv=None):
     parser.add_argument("--target-dir", type=Path, default=HERE / "target" / "programs")
     parser.add_argument("--language", choices=sorted(LANGUAGES), nargs="+", default=[])
     parser.add_argument("--filter", nargs="+", default=[], help="keep programs whose name contains one of these")
-    parser.add_argument("--origin", choices=("all", "acceptance", "corpus"), default="all")
-    parser.add_argument("--limit", type=int, default=0, help="at most this many programs per language")
+    parser.add_argument("--origin", choices=ORIGINS, nargs="+", default=[], help="default: all")
+    parser.add_argument("--test262", type=Path, help="Test262 checkout, adds the scripts of programs/test262.json")
+    parser.add_argument("--limit", type=int, default=0, help="at most this many programs per language and origin")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument("--timeout", type=int, default=30, help="seconds for a hosted or native run")
     parser.add_argument("--compile-timeout", type=int, default=180)
@@ -841,13 +902,15 @@ def main(argv=None):
     parser.add_argument("--rebuild", action="store_true", help="rebuild the runtime archive")
     parser.add_argument("--list", action="store_true", help="print the selected programs and stop")
     parser.add_argument("--capabilities", type=Path, help="print the capability table of an earlier --json report")
-    parser.add_argument("--require-acceptance", action="store_true", help="fail unless every acceptance program passes")
+    parser.add_argument("--require-acceptance", action="store_true", help="fail unless every acceptance program, probe and Test262 script passes")
     parser.add_argument("--wasm", action="store_true", help="compile to WebAssembly and run under Node")
     consoles = parser.add_argument_group("console targets")
     consoles.add_argument("--only", choices=CONSOLES, nargs="+", default=[],
                           help="emit case batches for these consoles instead of running on the host")
     consoles.add_argument("--out", type=Path, help="case batch folder (required with --only)")
     consoles.add_argument("--archive-dir", type=Path, help="archives built with --dynamic, boots the batches")
+    consoles.add_argument("--services", nargs="+", choices=sorted(set(RUNTIME_SERVICES.values())), default=[],
+                          help="optional services of these archives, a program that needs another one is skipped")
     consoles.add_argument("--config", type=Path)
     args = parser.parse_args(argv)
     if args.capabilities:
@@ -857,7 +920,10 @@ def main(argv=None):
         parser.error("--only requires --out")
     if args.only and args.wasm:
         parser.error("--wasm and --only are separate targets")
-    programs = select(inventory(), args.language, args.filter, args.origin, args.limit)
+    if "test262" in args.origin and not args.test262:
+        parser.error("--origin test262 requires --test262")
+    available = generated(args.target_dir.resolve() / "generated", args.test262) + inventory()
+    programs = select(available, args.language, args.filter, args.origin, args.limit)
     if args.list:
         print(*(f"{p.name}\t{p.path}" for p in programs), sep="\n")
         return 0
@@ -873,7 +939,7 @@ def main(argv=None):
         args.json.write_text(json.dumps(report_document(results, args.build, WASM_TARGET if args.wasm else sys.platform), indent=2) + "\n",
                              encoding="utf-8")
     failed = any(r.status in FAILURES for r in results)
-    refused = args.require_acceptance and any(r.origin == "acceptance" and r.status != PASS for r in results)
+    refused = args.require_acceptance and any(r.origin != "corpus" and r.status != PASS for r in results)
     return int(failed or refused)
 
 

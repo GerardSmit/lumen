@@ -1140,14 +1140,8 @@ impl Target<JsLang> for Bytecode<'_> {
                 put(out, code::UNPACK, (byte(*to)?, byte(*src)?, size(*n)?), 0);
             }
             Op::Await { dst, src } => {
-                let (to, from) = (byte(*dst)?, byte(*src)?);
-                let called = match (out.previous(), out.unplaced()) {
-                    (Some(Op::Call { results: Results::To { first, count: 1 }, .. }), Op::Await { src, .. }) => {
-                        first == src && (to == from || !out.kept(from))
-                    }
-                    _ => false,
-                };
-                put(out, code::AWAIT, (to, from, u8::from(called)), 0);
+                let called = matches!(*out.unplaced(), Op::Await { dst, src } if out.fresh_result(src, dst));
+                put(out, code::AWAIT, (byte(*dst)?, byte(*src)?, u8::from(called)), 0);
             }
             Op::Delegate { dst, src } => {
                 let t = out.temp()?;

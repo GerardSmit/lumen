@@ -52,14 +52,20 @@ def runtime_services(stderr):
     return sorted(found)
 
 
+def missing_services(needed, included):
+    """The services a program needs that an archive with these options leaves out."""
+    included = set(included)
+    if included - {"dynamic-normalize"}:
+        included.add("dynamic-codecs")
+    return sorted(set(needed) - included)
+
+
 def service_options(parser):
     """Additive archive features. Choose only the services under test."""
     for name, description in [
         ("packet", "the parser-free bytecode fixture"),
         ("reload", "safe-point replacement of numeric bytecode"),
         ("device-metrics", "allocator counters for hardware measurements"),
-        ("ecma-math", "closed ECMAScript numeric functions"),
-        ("integer-output", "the integer line comparison fixture"),
         ("managed", "managed arrays and observer"),
         ("storage", "bounded array, text, table and record storage"),
         ("number-map", "ordered tables with binary64 keys"),
@@ -71,6 +77,7 @@ def service_options(parser):
         ("dynamic-compress", "the dynamic codecs with zlib, deflate and gzip"),
         ("dynamic-digest", "the dynamic codecs with message digests and HMAC"),
         ("dynamic-decimal", "the dynamic codecs with decimal arithmetic"),
+        ("dynamic-normalize", "the dynamic tier with Unicode normalization"),
     ]:
         parser.add_argument("--" + name, dest="services", action="append_const", const=name, default=[],
                             help="include " + description)

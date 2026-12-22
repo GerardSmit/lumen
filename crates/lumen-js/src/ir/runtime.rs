@@ -108,8 +108,8 @@ pub(crate) mod code {
     /// `R(a)` is the prototype of `R(b)`, undefined for none.
     pub const GET_PROTOTYPE: u8 = ext::IR + 28;
     /// Suspend until `R(b)` settles; `R(a)` receives its value. C is 1 when `R(b)` is the result of
-    /// the call right before and nothing else reads it, so that an async callee which finished may
-    /// leave its value there instead of a promise for it.
+    /// the call right before, with only copies of it in between, and nothing else reads it: an async
+    /// callee that finished may then leave its value there instead of a promise for it.
     pub const AWAIT: u8 = ext::IR + 29;
     /// One round of `yield*` over the iterator record `R(b)`: forward a result and suspend, or
     /// put the final value in `R(a)`. A resume writes what it sends to `R(a)` and runs it again.

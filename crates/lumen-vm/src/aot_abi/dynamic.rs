@@ -680,6 +680,10 @@ rules! {
     /// Normalize all coordinates by their largest magnitude, then
     /// take one square root, instead of folding a binary norm.
     SCALED_HYPOT = 94;
+    /// When an async function that is not a promise body finishes, the functions
+    /// that await it continue at once, inside its last step. Otherwise they
+    /// continue from the job queue.
+    COMPLETION_RESUMES = 95;
 }
 
 impl Rules {
@@ -944,6 +948,8 @@ pub const MSG_PRIVATE_SET: u32 = 53;
 pub const MSG_UNSET: u32 = 54;
 /// An integer result of a native function that a double may not hold exactly. Operand: the integer.
 pub const MSG_INEXACT_INTEGER: u32 = 55;
+/// An awaited value without the `Await` role. Operands: its kind.
+pub const MSG_NOT_AWAITABLE: u32 = 56;
 /// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
 pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.
@@ -951,6 +957,8 @@ pub const OPEN_PACK: u32 = 1 << 31;
 /// [`Service::Check`] types.
 pub const CHECK_TEXT: u32 = 1;
 pub const CHECK_OBJECT: u32 = 2;
+/// [`Service::SetSlot`] flag beside the slot: convert the value to what the field declares.
+pub const SLOT_CONVERTS: u32 = 1 << 31;
 /// The most fields a layout can have: a [`Direct`] counts them in 16 bits.
 pub const MAX_FIELDS: usize = u16::MAX as usize;
 /// [`Service::Compare`] immediate, after the order of `bytecode::CmpOp`.
@@ -1138,14 +1146,17 @@ services! {
     Capture = 55, "aot-dynamic", lumen_d1_capture, ANY;
 
     /// Instances of the class `R(a)` keep their fields in fixed slots, named by the list `K(imm)`
-    /// in slot order, base class fields first.
+    /// in slot order, base class fields first. A last element that is a list tells what each field
+    /// declares: NIL for any value, the tag of a number or bool, [`TEXT`], or the names of the fields
+    /// of a class. A store converts to a number or bool and raises TYPE for anything else.
     UseLayout = 60, "aot-dynamic", lumen_d1_use_layout, ANY;
-    /// Raise TYPE unless `R(a)` has the type `b`: [`CHECK_TEXT`], or [`CHECK_OBJECT`] for an
+    /// Raise TYPE unless `R(a)` has the type `b`: [`CHECK_TEXT`], or [`CHECK_OBJECT`] for NIL or an
     /// instance of a class whose slots start with the names of the list `K(imm)`.
     Check = 61, "aot-dynamic", lumen_d1_check, ANY;
     /// `R(a) = R(b).K(imm)` where `c` is the slot of that name in the layout of `R(b)`.
     GetSlot = 62, "aot-dynamic", lumen_d1_get_slot, ANY;
-    /// `R(b).K(imm) = R(a)` where `c` is the slot of that name in the layout of `R(b)`.
+    /// `R(b).K(imm) = R(a)` where `c` is the slot of that name in the layout of `R(b)`. With
+    /// [`SLOT_CONVERTS`] in `c` the value may have another type than the field declares.
     SetSlot = 63, "aot-dynamic", lumen_d1_set_slot, ANY;
 
     /// Call `R(a)` with `b - 1` arguments from `a+1` and store `c - 1`
@@ -2514,7 +2525,7 @@ pub(crate) fn declared_type_name<T>(kind: u8, tag: u32, named: impl Fn(u8) -> Op
 
 /// Hook names are resolved by role. A frontend maps its spelling of a role
 /// (a metamethod, dunder or well-known method) to one of these.
-pub const HOOKS: usize = 63;
+pub const HOOKS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hook {
@@ -2582,8 +2593,12 @@ pub enum Hook {
     /// An error sent to an iterator that something delegates to: `role(object, error)`, answered as `Next`
     /// is. Where a language names it, an iterator without it is closed and the delegation fails.
     Throw,
+    /// The iterator an object is awaited through: `role(object)`. The awaiting function suspends with every
+    /// value it yields and continues with its result. Where a language names it, awaiting an object without
+    /// it raises MSG_NOT_AWAITABLE. Otherwise such an object is its own result.
+    Await,
 }
-const _: () = assert!(Hook::Throw as usize + 1 == HOOKS);
+const _: () = assert!(Hook::Await as usize + 1 == HOOKS);
 // A table keeps the hooks it lacks as one bit each.
 const _: () = assert!(HOOKS <= 64);
 

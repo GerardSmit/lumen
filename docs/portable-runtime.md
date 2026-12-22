@@ -107,7 +107,7 @@ working in one mode says little about which services it needs in another.
 | [AOT-BC](aot.md) | Packaged language data, bytecode and any permitted deferred paths | The host can load and execute the package under that profile. Some paths can still need AST data. |
 | [AOT-MC](aot.md#shared-vm-languages) | Native bodies integrated with the VM | The program runs with its host. A build with different helpers runs the bytecode instead. |
 | Standalone LLVM exports (removed) | Target-native functions with a C ABI, including supported records and numeric aggregates | A particular exported function can run without a hosted VM. |
-| [Console examples](../examples/console-gc/TESTING.md) | Standalone functions linked with target support code and a freestanding heap | The tested inputs produced the expected results on the named emulator. |
+| [Console examples](../examples/console-gc/TESTING.md) | Functions and whole programs linked with target support code and a freestanding heap | The tested inputs produced the expected results on the named emulator. |
 
 [The VM core](../crates/lumen-vm/src/lib.rs) already exposes a small
 `no_std` configuration without the default `runtime` feature. The full
@@ -138,9 +138,9 @@ pairs. The other 69 examples were rejected **before** target execution.
 These are deliberately selected examples. They carry different weight
 and cannot be converted into a language coverage percentage. The run did
 not measure real hardware, GitHub-hosted runners or native ARM64 replay.
-The [fixtures](../examples/console-gc/feature_sources.py) and the
-[runner](../examples/console-gc/features.py) remain, but the runner needs the
-removed exporter.
+The exporter that rejected them is gone. The same
+[fixtures](../examples/console-gc/feature_sources.py) are the `probe` programs of the
+[program runner](../examples/console-gc/TESTING.md#standalone-programs), which compiles all of them.
 
 * All eight inputs passed multiply-add, a loop and a logical condition.
   Python and Pascal division required dynamic dispatch for the chosen inputs.

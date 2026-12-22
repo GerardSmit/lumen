@@ -293,6 +293,57 @@ mod tests {
         assert_eq!(position(47, 1, 3), None);
     }
 
+    /// The C declarations of every service and the constants a C caller needs.
+    fn header() -> std::string::String {
+        use std::{fmt::Write, string::String, vec::Vec};
+        let spelled = |ty: &AbiType| match ty {
+            AbiType::Context => "Context *",
+            AbiType::Borrow => "const Handle *",
+            AbiType::BorrowMut | AbiType::Owner => "Handle *",
+            AbiType::OutOwner => "Handle **",
+            AbiType::Callback => "Status (*)(Context *, const Handle *, double, double, double *)",
+            AbiType::ResumeEntry => "Status (*)(Context *, const Handle *, const Handle *, uint32_t, uint32_t, double, double *)",
+            AbiType::Methods => "const Method *",
+            AbiType::Slot => "Handle *const *",
+            AbiType::Bytes => "const uint8_t *",
+            AbiType::OutU32 => "uint32_t *",
+            AbiType::U32 => "uint32_t",
+            AbiType::F64 => "double",
+            AbiType::OutF64 => "double *",
+            AbiType::Status => "Status",
+            AbiType::Void => "void",
+        };
+        let mut out = String::from("/* The managed runtime services. Written by the test of crates/lumen-vm/src/aot_abi.rs with\n   LUMEN_WRITE_SERVICES=1. Context, Handle and Status are declared by the includer. */\nenum {\n");
+        macro_rules! constants {
+            ($($name:ident)+) => { $(let _ = writeln!(out, "    {} = {:#x},", stringify!($name), $name);)+ };
+        }
+        constants! {
+            OK EXCEPTION RESOURCE UNSUPPORTED INVALID LIVE SUSPENDED
+            BOUNDS ALLOCATION TYPE ENCODING MISSING THROWN_NUMBER THROWN_OBJECT SIGNATURE METHOD CALL_DEPTH
+            FRAME_LIMIT JOB_LIMIT UNHANDLED FRAME_STATE
+            GENERATOR COROUTINE TASK PROMISE NEXT THROW CLOSE YIELDED WAITING READY_JOB
+            BYTES UTF16 CODE_POINTS ZERO_BASED FROM_END ONE_BASED
+        }
+        for arity in 0..=2 {
+            let _ = writeln!(out, "    CALL_{arity} = {:#x},", call_signature(arity).unwrap());
+        }
+        let _ = writeln!(out, "}};\n\ntypedef struct {{\n    uint32_t shape, slot, signature;\n    {};\n}} Method;\n",
+            spelled(&AbiType::Callback).replace("(*)", "(*entry)"));
+        for helper in Helper::ALL {
+            let d = helper.descriptor();
+            let args: Vec<_> = d.args.iter().map(spelled).collect();
+            let _ = writeln!(out, "extern {} {}({});", spelled(&d.result), d.name, args.join(", "));
+        }
+        out
+    }
+
+    #[test]
+    fn the_c_header_declares_the_services() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/console-gc/managed/services.h");
+        if std::env::var_os("LUMEN_WRITE_SERVICES").is_some() { std::fs::write(path, header()).unwrap(); }
+        assert_eq!(std::fs::read_to_string(path).unwrap().replace("\r\n", "\n"), header());
+    }
+
     #[test]
     fn descriptors_match_ownership_and_have_unique_symbols_and_ids() {
         for (i, &helper) in Helper::ALL.iter().enumerate() {

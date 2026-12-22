@@ -12,7 +12,7 @@ Start with the [top-level README](../README.md).
   passes. Read it before touching a frontend or the lowering.
 - [Shared IR optimization](ir-optimizer.md) covers optimization levels, pass statistics and memory contracts.
 - [AOT code and data sharing](aot-deduplication.md) covers deduplication, identity guarantees, size measurements and rollout gates.
-- [Comparing JavaScript execution modes](js-benchmark.md) covers interpreter and native image measurements against QuickJS-ng.
+- [Comparing JavaScript execution modes](js-benchmark.md) compares the interpreter and compiled programs with QuickJS-ng.
 - [lumen-vm.md](lumen-vm.md): the shared VM core in full (heap, collector, values, strings,
   tables, exec, bytecode, JIT, performance gate).
 - [Console garbage collection](console-gc.md) covers small heaps, native LLVM roots,
@@ -35,7 +35,7 @@ Start with the [top-level README](../README.md).
 - [cli-features.md](cli-features.md): building `lumen-cli` with fewer languages or host services.
   [The runtime's features](../crates/lumen-runtime/README.md) for embedders.
 - [aot.md](aot.md): ahead-of-time compilation: images, native images and what each language supports.
-- [llvm.md](llvm.md): bitcode, objects, native libraries and cross-compiled C functions.
+- [llvm.md](llvm.md): compiling whole programs to bitcode, objects and WebAssembly.
 
 ## Languages
 

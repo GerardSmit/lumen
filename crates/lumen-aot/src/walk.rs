@@ -491,13 +491,7 @@ pub fn bundle_visiting(
     let mut out = PrecompileBundle::new();
     out.set_compress_source(!spec.uncompressed_source);
     if spec.shared_native {
-        #[cfg(not(feature = "jit"))]
-        return Err("native JavaScript images require the lumen-aot jit feature".into());
-        #[cfg(feature = "jit")]
-        {
-            out.set_shared_native(true);
-            warnings.push("JavaScript images hold no machine code: functions compile when they run".to_owned());
-        }
+        warnings.push("JavaScript images hold no machine code: functions compile when they run".to_owned());
     }
     let mut res = Resolver {
         pkg_cache: HashMap::new(),

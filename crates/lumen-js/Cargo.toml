@@ -73,12 +73,8 @@ name = "lumen"
 required-features = ["compiler"]
 
 [[example]]
-name = "native_image"
-required-features = ["jit"]
-
-[[example]]
 name = "image_compile_time"
-required-features = ["jit"]
+required-features = ["compiler"]
 
 # These targets parse JavaScript source. Keep bytecode format, storage and
 # host-only tests available in the compiler-free library.

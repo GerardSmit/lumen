@@ -631,8 +631,7 @@ pub unsafe extern "C" fn lumen_v1_module_call(
         let mut values = Vec::new();
         if values.try_reserve(given.len()).is_err() { return ctx.exhausted(); }
         values.extend(given.iter().map(|&n| Value::num(n)));
-        let results = ctx.call_values(&function, values)?;
-        number_result(ctx, results.first().unwrap_or(&Value::NIL))
+        number_result(ctx, &ctx.call_free(&function, values)?)
     })();
     match result {
         Ok(_) if state.failed.get() => ctx.fail(EXCEPTION, abi::REPORTED),

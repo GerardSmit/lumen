@@ -43,6 +43,5 @@ pub struct Spec {
     /// Write a conservative module reachability report alongside host-tool output.
     pub trim_modules: bool,
     /// Ask for machine code in the image, which JavaScript units have none of (a warning says so).
-    /// Requires `lumen-aot/jit`.
     pub shared_native: bool,
 }

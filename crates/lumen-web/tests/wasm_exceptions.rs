@@ -247,3 +247,46 @@ fn exceptions_pass_hot_native_code_and_nested_instances() {
         "#,
     );
 }
+
+/// The import runs until the host stops the script. Were that caught by wasm, `f0` would return a
+/// result, which the second script would see.
+#[test]
+fn a_stopped_script_is_not_caught() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for encoding in ["legacy", "table"] {
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+        });
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut engine = lumen_js::Engine::new();
+                lumen_host::install(&mut engine, &[lumen_web::extension()]);
+                engine.set_interrupt(Arc::clone(&flag));
+                let script = format!(
+                    "{PRELUDE}
+                    const f = () => {{ for (;;) {{}} }};
+                    const x = instance({{ imports: [['f', 'func', [], []]],
+                        funcs: [[[], [I32], CATCH_EVERYTHING.{encoding}]] }}, {{ f }});
+                    var result = 'none';
+                    result = x.f0();"
+                );
+                let stopped = engine.eval(&script, false).expect("parse the script");
+                assert!(matches!(stopped, lumen_js::Completion::Throw { .. }));
+                flag.store(false, Ordering::Relaxed);
+                match engine.eval("result", false).expect("parse the script") {
+                    lumen_js::Completion::Value(result) => assert_eq!(result, "none", "{encoding}"),
+                    lumen_js::Completion::Throw { name, message } => panic!("{name}: {message}"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}

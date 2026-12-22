@@ -300,7 +300,9 @@ impl Lower<'_> {
                     self.load_class(c, class);
                     let cur = self.b().reg();
                     let key = self.access_key_of(name);
-                    let (v, _) = self.new_value_late(op, value, cur, class, &key)?;
+                    let (v, t) = self.new_value_late(op, value, cur, class, &key)?;
+                    let ty = self.static_member_ty(c, name);
+                    let v = self.coerced(v, &t, &ty);
                     self.b().set_field(class, Const::text(&key), v);
                     return Ok(());
                 }

@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use lumen_js::embed::Value;
 
-use super::exec::{Ctrl, Val, do_branch, read_uleb};
+use super::exec::{do_branch, read_uleb, Ctrl, Val};
 
 /// Why a call ended without results.
 #[derive(Clone)]
@@ -60,18 +60,29 @@ pub struct Exn {
 
 impl Exn {
     pub fn new(tag: usize, args: impl Into<Rc<[Val]>>) -> Rc<Exn> {
-        Rc::new(Exn { tag, args: args.into(), object: OnceCell::new() })
+        Rc::new(Exn {
+            tag,
+            args: args.into(),
+            object: OnceCell::new(),
+        })
     }
 
     /// The exception of a host object, which it keeps.
     pub fn of_object(tag: usize, args: Rc<[Val]>, object: Value) -> Rc<Exn> {
-        Rc::new(Exn { tag, args, object: OnceCell::from(object) })
+        Rc::new(Exn {
+            tag,
+            args,
+            object: OnceCell::from(object),
+        })
     }
 }
 
 impl fmt::Debug for Exn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Exn").field("tag", &self.tag).field("args", &self.args).finish()
+        f.debug_struct("Exn")
+            .field("tag", &self.tag)
+            .field("args", &self.args)
+            .finish()
     }
 }
 
@@ -108,7 +119,10 @@ pub struct CatchArm {
 
 impl Handlers {
     pub fn legacy() -> Handlers {
-        Handlers::Try { arms: Vec::new(), delegate: None }
+        Handlers::Try {
+            arms: Vec::new(),
+            delegate: None,
+        }
     }
 
     /// Read a `try_table`'s clauses; `ip` is just after its block type.
@@ -117,9 +131,17 @@ impl Handlers {
         for _ in 0..read_uleb(code, ip)? {
             let kind = *code.get(*ip).ok_or("wasm: truncated catch clause")?;
             *ip += 1;
-            let tag = if kind < 2 { Some(read_uleb(code, ip)? as usize) } else { None };
+            let tag = if kind < 2 {
+                Some(read_uleb(code, ip)? as usize)
+            } else {
+                None
+            };
             let depth = read_uleb(code, ip)? as usize;
-            clauses.push(TableClause { tag, by_ref: kind & 1 != 0, depth });
+            clauses.push(TableClause {
+                tag,
+                by_ref: kind & 1 != 0,
+                depth,
+            });
         }
         Ok(Handlers::Table { clauses, body: *ip })
     }
@@ -148,11 +170,15 @@ pub(super) fn unwind(
     while open > 0 {
         let at = open - 1;
         open = at;
-        let Eh::Try(handlers) = ctrl[at].eh else { continue };
+        let Eh::Try(handlers) = ctrl[at].eh else {
+            continue;
+        };
         let height = ctrl[at].stack_height;
         match handlers {
             Handlers::Table { clauses, .. } => {
-                let Some(clause) = clauses.iter().find(|c| catches(c.tag)) else { continue };
+                let Some(clause) = clauses.iter().find(|c| catches(c.tag)) else {
+                    continue;
+                };
                 stack.truncate(height);
                 ctrl.truncate(at);
                 if clause.tag.is_some() {
@@ -165,12 +191,22 @@ pub(super) fn unwind(
                 do_branch(ctrl, stack, &mut ip, clause.depth)?;
                 return Ok(ip);
             }
-            Handlers::Try { delegate: Some(depth), .. } => {
+            Handlers::Try {
+                delegate: Some(depth),
+                ..
+            } => {
                 // The blocks inside the delegate's target do not see the exception.
-                open = at.checked_sub(*depth).ok_or("wasm: delegate depth out of range")?;
+                open = at
+                    .checked_sub(*depth)
+                    .ok_or("wasm: delegate depth out of range")?;
             }
-            Handlers::Try { arms, delegate: None } => {
-                let Some(arm) = arms.iter().find(|a| catches(a.tag)) else { continue };
+            Handlers::Try {
+                arms,
+                delegate: None,
+            } => {
+                let Some(arm) = arms.iter().find(|a| catches(a.tag)) else {
+                    continue;
+                };
                 stack.truncate(height);
                 ctrl.truncate(at + 1);
                 if arm.tag.is_some() {

@@ -285,6 +285,9 @@ pub(crate) struct PromiseCaches {
     /// its body runs at (see [`Interp::take_await_call`]); `(0, 0)` when none.
     #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     await_call: Cell<(usize, u32)>,
+    /// How many awaited calls gave their value back without a promise.
+    #[cfg(test)]
+    pub(crate) fused_calls: Cell<u32>,
 }
 
 impl PromiseCaches {

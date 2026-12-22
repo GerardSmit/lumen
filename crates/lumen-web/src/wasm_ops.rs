@@ -266,7 +266,12 @@ impl Host for CtxHost<'_> {
         // into wasm.
         let ws = self.ctx.host_mut::<WasmStore>().expect("wasm store");
         std::mem::swap(&mut ws.store, store);
-        let r = self.call_js(id, args, results);
+        let callback = ws
+            .host_funcs
+            .get(id)
+            .filter(|f| f.has_js_form)
+            .map(|f| f.callback.clone());
+        let r = self.call_js(callback, args, results);
         let ws = self.ctx.host_mut::<WasmStore>().expect("wasm store");
         std::mem::swap(&mut ws.store, store);
         self.shared.resume();
@@ -283,15 +288,14 @@ impl Host for CtxHost<'_> {
 }
 
 impl CtxHost<'_> {
+    /// `callback` is `None` when the import's signature has no JS form.
     fn call_js(
         &mut self,
-        id: usize,
+        callback: Option<Value>,
         args: &[Val],
         results: &[ValType],
     ) -> Result<Vec<Val>, Value> {
-        let ws = self.ctx.host_mut::<WasmStore>().expect("wasm store");
-        let callback = ws.host_funcs.get(id).map(|f| (f.callback.clone(), f.has_js_form));
-        let Some((callback, true)) = callback else {
+        let Some(callback) = callback else {
             return Err(type_error(NO_JS_FORM).to_value(self.ctx));
         };
         let js_args: Vec<Value> = args.iter().map(|v| val_to_js(self.ctx, v)).collect();
@@ -399,15 +403,30 @@ fn descriptor_object(value: &Value, what: &str) -> OpResult<()> {
     }
 }
 
+/// The value type that the JS API calls `name`.
+fn value_type(name: &str) -> Option<ValType> {
+    Some(match name {
+        "i32" => ValType::I32,
+        "i64" => ValType::I64,
+        "f32" => ValType::F32,
+        "f64" => ValType::F64,
+        "v128" => ValType::V128,
+        "anyfunc" => ValType::FuncRef,
+        "externref" => ValType::ExternRef,
+        "anyref" => ValType::AnyRef,
+        "eqref" => ValType::EqRef,
+        "exnref" => ValType::ExnRef,
+        _ => return None,
+    })
+}
+
 fn val_type(ctx: &mut Ctx, value: &Value) -> OpResult<ValType> {
     if matches!(value, Value::Undefined) {
         return Ok(ValType::I32);
     }
-    match &*ctx.coerce_string(value).map_err(thrown)? {
-        "i32" => Ok(ValType::I32),
-        "i64" => Ok(ValType::I64),
-        "f32" => Ok(ValType::F32),
-        "f64" => Ok(ValType::F64),
+    let name = ctx.coerce_string(value).map_err(thrown)?;
+    match value_type(&name) {
+        Some(ty) if ty != ValType::V128 && !ty.is_ref() => Ok(ty),
         _ => Err(type_error(
             "WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type",
         )),
@@ -473,13 +492,11 @@ fn func_object(ctx: &mut Ctx, func_addr: usize) -> OpResult<Value> {
         if !convertible {
             return Err(type_error(NO_JS_FORM).to_value(ctx));
         }
-        let vals = ty
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, &t)| js_to_val(ctx, args.get(i).unwrap_or(&Value::Undefined), t))
-            .collect::<OpResult<_>>()
-            .map_err(|error| error.to_value(ctx))?;
+        let mut vals = Vec::with_capacity(ty.params.len());
+        for (i, &t) in ty.params.iter().enumerate() {
+            let arg = args.get(i).unwrap_or(&Value::Undefined);
+            vals.push(js_to_val(ctx, arg, t).map_err(|error| error.to_value(ctx))?);
+        }
         let results = run_func(ctx, func_addr, vals)?;
         Ok(match results.as_slice() {
             [] => Value::Undefined,

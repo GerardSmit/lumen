@@ -97,7 +97,7 @@ The original 37 and all 25 candidates passed four pairs of inputs on
 every emulator. The additional 100 results matched hosted Lumen.
 The 44 other examples still produced recognized standalone diagnostics.
 The 62 are individual source examples, not a language conformance score.
-The [numeric reference](../examples/console-gc/numeric_reference.py)
+The numeric reference
 also checks refusal of reassigned, ambiguous and decorated bindings,
 unknown or zero divisors, and undeclared or excessive recursion depth.
 The DS feature batch with the first 60 exports used 55,872 text bytes,
@@ -313,7 +313,7 @@ confirmation, hosted GitHub jobs and ARM64 replay remain outstanding.
 On 17 December 2026 the local emulators passed the six closure probes
 (JS, TS, Lua, Luau, Python and GDScript) and the two numeric exception
 probes (JS and TS). These use the original sources and the same four
-vectors as hosted execution. The [call fixture](../examples/console-gc/calls.py)
+vectors as hosted execution. The call fixture
 also checks nested handlers, a rethrow, an exception crossing two calls,
 cleanup with competing outcomes, a captured parameter that outlives its
 factory and dispatch on a preallocated receiver. The last test uses a
@@ -355,7 +355,7 @@ GitHub jobs were outside this local run.
 
 ## Phase 7. Host-driven suspension
 
-On 17 December 2026 the [suspension fixture](../examples/console-gc/suspension.py)
+On 17 December 2026 the suspension fixture
 matched 18 hosted traces. JavaScript and TypeScript each cover a generator,
 an immediate promise, one and two await points, a pending completion and
 a rejection. Python covers a generator and a lazy coroutine. Lua and Luau
@@ -388,7 +388,7 @@ including the repeated GC controls. The other images passed 752 numeric,
 The audit matched each report to its specific linked image. A direct add
 was still 12 bytes on DS and 8 on GameCube.
 
-The [C fixture](../examples/console-gc/managed/suspension.c) drives the
+The C fixture drives the
 generated functions and supplies the parent of the nested yields. Early
 close and delegation here are ABI checks. They do not prove arbitrary
 suspended source handlers or indirect Lua calls. The new probes are a

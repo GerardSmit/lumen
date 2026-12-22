@@ -121,7 +121,10 @@ pub fn build(store: &mut Store, inst_idx: usize) -> Option<Box<NativeInstance>> 
     let mut is_body = vec![false; nfuncs];
     let mut types = Vec::with_capacity(nfuncs);
     let mut sigs = Vec::with_capacity(nfuncs);
-    let no_values = FuncType { params: vec![], results: vec![] };
+    let no_values = FuncType {
+        params: vec![],
+        results: vec![],
+    };
     let mut rejected = Vec::new();
     for f in 0..nfuncs {
         let ty = translate::func_type(m, f as u32).ok()?.clone();
@@ -147,13 +150,21 @@ pub fn build(store: &mut Store, inst_idx: usize) -> Option<Box<NativeInstance>> 
             None => {
                 // A function that takes or returns references or vectors has no native signature:
                 // its callers are interpreted too, so its stub only fills the slot.
-                let ty = if native_signature(&ty).is_ok() { &ty } else { &no_values };
+                let ty = if native_signature(&ty).is_ok() {
+                    &ty
+                } else {
+                    &no_values
+                };
                 let stub = translate::bridge_stub(ty, Some(inst.func_addrs[f] as u64)).ok()?;
                 x64::compile(&stub, &cfg).ok()?
             }
         };
         compiled.push(code);
-        sigs.push(native_signature(&ty).or_else(|_| native_signature(&no_values)).ok()?);
+        sigs.push(
+            native_signature(&ty)
+                .or_else(|_| native_signature(&no_values))
+                .ok()?,
+        );
         types.push(ty);
     }
     let mut generic = vec![None; m.types.len()];

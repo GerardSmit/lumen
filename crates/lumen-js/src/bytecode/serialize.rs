@@ -85,8 +85,3 @@ pub(crate) fn verify_unit(_funcs: &[Rc<Function>]) -> R<(usize, usize)> {
 pub(crate) fn lazy_registered() -> usize {
     0
 }
-
-#[cfg(feature = "jit")]
-pub(crate) fn native_tail(_ast: &Rc<crate::snapshot::SplitUnit>) -> Option<lumen_common::bytes::Bytes> {
-    None
-}

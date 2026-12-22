@@ -7,7 +7,6 @@ import shutil
 import subprocess
 
 import cases
-from native import undefined
 
 HERE = Path(__file__).resolve().parent
 CHECKS = ["abi/pointers", "abi/status", "abi/packed-double", "math/intrinsics",
@@ -57,9 +56,12 @@ def main():
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--only", choices=cases.TARGETS, nargs="+", default=cases.TARGETS)
     args = parser.parse_args()
+    from native import undefined
+
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     subprocess.run([args.compiler.resolve(), out], check=True, timeout=60)
+    shutil.copyfile(out / "contract.bc", out / "cases.bc")
     # Use the same version of LLVM as the compiler, before llvmlite
     # upgrades the module or the object emitter redirects math libcalls.
     subprocess.run(["clang", "-Wno-override-module", "-O2", out / "cases.bc",
@@ -70,8 +72,7 @@ def main():
     (out / "host.json").write_text(reference, encoding="utf-8")
     shutil.copyfile(HERE / "contract.c", out / "driver.c")
     (out / "unsupported.json").write_text("[]\n", encoding="utf-8")
-    cases.write_manifest(out, CHECKS, ("cases.bc", "driver.c", "unsupported.json"),
-                         checks=len(CHECKS), expected_trap=EXPECTED_TRAP)
+    cases.write_manifest(out, CHECKS, cases.INPUTS, checks=len(CHECKS), expected_trap=EXPECTED_TRAP)
     for platform in args.only:
         cases.emit(out, platform)
         folder = out / platform

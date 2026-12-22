@@ -19,7 +19,6 @@ default = ["std"]
 std = ["lumen-common/hosted"]
 # Compiler-side freestanding C declarations, independent of hosted adapters.
 freestanding = []
-integer-output = ["freestanding"]
 # The macros record each parameter's, result's and constant's static type ([`Ty`]) in the
 # descriptors; without it every type reads as `Ty::Any`.
 types = []

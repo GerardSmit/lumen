@@ -1,34 +1,27 @@
-# Cross-language console tests
+# Test the consoles
 
-Use [ci.py](ci.py) to compile, link, boot and check the same suite on one or
-more consoles. Use [run_tests.py](run_tests.py) to replay existing images.
-Both default to all eleven targets. Missing emulators, crashes, timeouts,
+Eleven consoles run the same native checks. Use [ci.py](ci.py) to link, boot and
+check one set of images. Use [run_tests.py](run_tests.py) to replay existing
+images. Both default to all eleven targets. Missing emulators, crashes, timeouts,
 unreadable results and failed cases cause a nonzero exit.
 
-The Lumen CLI no longer has the standalone export options (`--llvm-exports`,
-`--llvm-function`, `--llvm-params`). The scripts that build language cases,
-game objects and test archives still pass them: `cases.py`, `check.py --lumen`,
-`library.py`, `features.py`, `storage.py`, `suspension.py`, `originals.py`,
-`interop.py`, `numeric_reference.py`, `packet.py`, `source_trap.py` and
-`m68000.py`. They stop at the compile step, and so does a `ci.py` run that
-builds its archives. Replaying existing images with `run_tests.py`, the
-[standalone programs](#standalone-programs), the
-[trap test](#freestanding-abi-and-trap-test) exporter and the inventory checks
-do not use these options.
+| Suite | Script | What it checks | Consoles |
+|---|---|---|---|
+| `consoles` | [ci.py](ci.py) | The collector: object lifetimes, scene reload, 96-actor load | All |
+| `contract` | [contract.py](contract.py) | Generated code calls C, and C calls generated code. Math, memory, status paths and a trap | All |
+| `trap` | [source_trap.py](source_trap.py) | A trap leads back to its source line | All |
+| `interop` | [interop.py](interop.py) | Numbers and bytes from generated code to C and the SDK | All |
+| `services` | [services.py](services.py) | The managed runtime: records, closures, arrays, text, tables, exceptions, fibers | All |
+| `packet` | [packet.py](packet.py) | Native and bytecode dispatch, and replacing a module | DS, GameCube |
+| `programs` | [programs.py](programs.py) | Whole programs of every language against the hosted VM | DS, GameCube |
+| `game` | [game.py](game.py) | A C [game loop](GAME.md) that owns a script per actor | DS, GameCube |
 
-The [default suite](cases/suite.json) exercises all five VM frontends
-through JavaScript, TypeScript, Lua, Luau, Python, GDScript and Pascal.
-Each update runs with native inputs and drives
-the [same two-actor scene](scene.c) for 64 frames. The host transfers its
-counted root, polls the GC between calls, verifies positions and checks
-that the graph dies at unload. A second update in each language modifies
-the numeric fields of a managed object. Other cases cover Python loops, packed values, cycle collection and repeated scene loads.
-
-The guest includes the freestanding Lumen heap, target support code and
-compiled functions. The examples keep managed state in the C and Rust
-host. Arbitrary scripts that allocate their own language objects, call
-built-ins, throw exceptions or import modules still require their
-language runtime. See the [ownership rules](../../docs/console-gc.md#llvm-ownership-contract).
+Whole programs need the dynamic runtime. A program whose code does not fit in the
+memory of the console is reported and left out. A Python program carries a library
+of about 4 MB of bitcode and a GDScript program one of about 1.7 MB. Neither fits on
+the DS. `programs.py`,
+`game.py` and `services.py` also run on your own machine, without an SDK or an
+emulator.
 
 ## Run locally
 
@@ -42,18 +35,27 @@ needs the other [SDKs](README.md#build-console-applications) and the
 ```sh
 python -m pip install pillow==13.0.0 py-desmume==0.0.9 mss==10.1.0
 python -m pip install unicorn==2.1.4 pyelftools==0.33 llvmlite==0.50.0
-python -B examples/console-gc/ci.py --target-dir target/consoles --only ds
+cargo build --locked -p lumen-llvm --example console_contract
+python -B examples/console-gc/ci.py --target-dir target/consoles --only ds \
+  --compiler target/debug/examples/console_contract \
+  --storage --number-map --array-sum --calls --suspension --reload --dynamic-codecs
 python -B examples/console-gc/run_tests.py --target-dir target/consoles --only ds
 ```
 
-Omit `--only` for the whole matrix or pass several names. Use `--gc-only`
-for just the built-in probes without an extra suite.
-Use `--lumen` and `--test262-runner` to reuse host executables. To reuse
-a matching set of `--client` archives and precompiled cases, run
+`--compiler` builds the archives first. The service options select what goes into
+them. Every console needs the first five for the `services` suite. DS and GameCube
+also need `--reload` and `--dynamic-codecs`. Omit `--only` for the whole matrix or
+pass several names.
+
+The other suites write a case batch and boot it with the same archives.
 
 ```sh
-python -B examples/console-gc/ci.py --target-dir target/consoles --from-archives --cases target/consoles/cases-1 --config drivers.json
+python -B examples/console-gc/services.py --only ds --out target/services/exports
+python -B examples/console-gc/ci.py --target-dir target/services --only ds \
+  --archive-dir target/consoles --cases target/services/exports --config drivers.json
 ```
+
+`interop.py` and `source_trap.py` take the same options plus `--compiler`.
 
 ## Install Nintendo tools locally
 
@@ -68,7 +70,8 @@ are listed in the [workflow](../../.github/workflows/consoles.yml).
 ```sh
 python3 -B examples/console-gc/setup_linux.py --out "$HOME/lumen-nintendo"
 source "$HOME/lumen-nintendo/env.sh"
-python3 -B examples/console-gc/ci.py --target-dir target/nintendo --only gc wii wiiu gba 3ds
+python3 -B examples/console-gc/ci.py --target-dir target/nintendo --only gc wii wiiu gba 3ds \
+  --compiler target/debug/examples/console_contract
 ```
 
 Pass `--only gc wii` to both commands to install and boot just the
@@ -159,15 +162,13 @@ to read system RAM when exposed, then try a serialized state and video.
 
 An image contains up to 64 results. Three slots are reserved for the
 lifetime, reload and 96-actor probes. GBA and Mega Drive use a fourth slot
-for a small scene. The remaining 60 slots hold language cases. The build
-driver splits larger suites into batches and runs all batches. A numeric
-case reports the first failing vector using a one-based index capped at
-253. Code 254 is reserved for an injected test failure. A 255 indicates
+for a small scene. The remaining 60 slots hold the cases of the suite. A
+larger suite is split into batches, and all batches run. Code 254 is reserved for an injected test failure. A 255 indicates
 an unexecuted built-in check.
 
 Every manifest binds the image name, ID, platform, SHA-256 digest and
-ordered cases. The suite identity covers the combined LLVM IR, comparison
-driver, names and unsupported inventory. A run rejects mixed suites. Pass
+ordered cases. The suite identity covers the bitcode, the C driver and the
+names. A run rejects mixed suites. Pass
 `--cases DIR` to pin a specific prepared batch. These checks detect stale
 builds and damaged reads. They do not authenticate untrusted code.
 
@@ -178,66 +179,37 @@ writes an ordered index under `tests/index.json` and places the images in
 The runner rejects missing, duplicate and out-of-order batches. A failed
 build invalidates its old manifest.
 
-## Add a language case
+## Add a case
 
-The [suite builder](cases.py) reads a JSON file like
-[cases/suite.json](cases/suite.json). `functions` names a source file, the
-exported function, the input types and the result type. `cases` lists checks
-with inputs and expected results, a `scene` or a `record`. Use `--suite PATH`
-with `ci.py` to replace the default language suite, and repeat the flag to
-combine suites. The builder compiles through `--llvm-exports`, so it cannot
-compile a suite now.
+- A program of a language: add it under [programs/](programs) with an entry in
+  [acceptance.json](programs/acceptance.json). Its output has to match the hosted VM.
+- An operation that every language must have: add it to
+  [feature_sources.py](feature_sources.py). [probes.py](probes.py) turns the
+  table into one program per language and prints every value.
+- A service of the managed runtime: add a check to
+  [managed/services.c](managed/services.c) and its name to `CHECKS` in
+  [services.py](services.py).
+- An operation of the shared IR: add it to
+  [console_contract.rs](../../crates/lumen-llvm/examples/console_contract.rs)
+  and [contract.c](contract.c).
 
-## Borrow a managed record
-
-The [guest](src/record.rs) allocates two linked objects. Each owns an
-array of doubles with `speed` in slot 0 and `x` in slot 1. The source
-updates `body.x` and returns the new value. The guest checks the return
-value, both fields and the lifetimes of both objects over 64 calls.
-Only one caller handle survives each handoff. A final collection has to
-reclaim both objects. Field order deliberately differs from the Pascal
-declaration.
-
-The accepted record inputs are [JS](cases/record.js), [TS](cases/record.ts),
-[Lua](cases/record.lua), [Luau](cases/record.luau), [Python](cases/record.py),
-[GDScript](cases/record.gd) and [Pascal](cases/record.pas).
-
-This is an explicit C binding. The host supplies the doubles in a live array
-for the whole call. A language object with custom getters, overloaded
-operators, descriptors, proxies or metamethods requires its runtime.
-
-See [Test compiled game updates](GAME.md) for the two-actor fixture.
-
-## Test262
+After a change in the C declarations of the runtime, write
+[managed/services.h](managed/services.h) again.
 
 ```sh
-python -B examples/console-gc/ci.py --target-dir target/consoles --config drivers.json --test262 /path/to/test262
+LUMEN_WRITE_SERVICES=1 cargo test -p lumen-vm --no-default-features --lib aot_abi \
+  --features aot-init,aot-traps,aot-array,aot-observe,aot-string,aot-table,aot-number-map,aot-array-sum,aot-call,aot-jobs,aot-delegate,gc-minimal
 ```
 
-Building the operator images needs `cases.py`, so this command stops at the
-compile step. The hosted-only run below works. The rest of this section
-describes the adapter and the results of an earlier run.
+## Subnormal numbers
 
-The [Test262 adapter](../../crates/test262-runner/src/console.rs) reads
-the six upstream directories, including staging. It recognizes complete
-files of numeric assertions. Supported cases include comparisons, signed
-zeros, infinities, subnormals, NaN results and selected unary operators.
-Lumen compiles the operator with two runtime operands. The guest supplies the input vectors from ROM and
-compares every answer with the source expectations. A file with even one
-unsupported statement is skipped as a whole. At
-[revision be13516](https://github.com/tc39/test262/tree/be13516fb6441b950ba8a3df97eb34062c186972)
-the adapter generated 6,814 assertions from 88 files and listed 53,487
-unsupported files in `cases-1/unsupported.json`. The default suite and
-these files produce two images per machine. Each machine checks 6,833
-numeric results and runs 16 scenes in addition to the built-in probes.
-
-The inputs include `Number.MIN_VALUE`. The GameCube, Wii and Wii U guests clear
+Some checks use subnormal numbers. The GameCube, Wii and Wii U guests clear
 [PowerPC FPSCR bit 29](https://bitsavers.computerhistory.org/components/motorola/PowerPC/2001_MPCFPE32B_PowerPC_Programming_Environments_Manual_Rev_2.pdf#page=63).
 The 3DS and Vita guests clear the [VFP flush-to-zero bit](https://support.arm.com/documentation/dui0204/g/neon-and-vfp-programming/vfp---neon-system-registers/fpscr--the-floating-point-status-and-control-register?lang=en).
 All restore the original state after the tests. On N64 the native module
 uses [software arithmetic](README.md#experimental-cpus).
 
-The Wii U [test and game object builder](cases.py) selects `-crbits`
+The Wii U [object builder](cases.py) selects `-crbits`
 to avoid a `crnand` instruction absent from [Cemu's interpreter](https://github.com/cemu-project/Cemu/blob/v2.6/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp#L637-L678).
 The target machine gets the selected test features for both halves of
 the fixture. The object emitter also rejects that opcode in executable
@@ -250,64 +222,40 @@ run in the guest. The SDK benchmark and shared GC archive remain unchanged.
 This costs extra code and execution time. Check other floating-point
 operations separately if they depend on subnormals.
 
-This measures compiled operator behavior. A Test262 conformance run
-also needs the [suite's execution modes, harness and host hooks](https://github.com/tc39/test262/blob/main/INTERPRETING.md).
-To run the full hosted VM separately in the same job, include
-`--hosted-test262` alongside `--test262`. By default this builds a
-`fast` runner with `gc-minimal`. A supplied `--test262-runner` must support
-both modes. The hosted report is in
-`reports/hosted/test262-report/summary.json`. A failure, an empty run or
-a file count that differs from the native adapter's inventory fails CI.
-The emulator totals stay separate. The `hosted_test262` workflow input
-enables this check on Ubuntu.
+## Test262
 
-For a hosted-only run, inspect the totals in `test262-report/summary.json`
-even if the runner exits successfully.
+`programs.py` compiles the scripts in [programs/test262.json](programs/test262.json)
+as whole programs. The file names the revision of the checkout.
+
+```sh
+python -B examples/console-gc/programs.py --origin test262 --test262 /path/to/test262
+```
+
+This shows that these scripts behave the same after compilation. It is no
+conformance run. Test262 also needs the [suite's execution modes, harness and host
+hooks](https://github.com/tc39/test262/blob/main/INTERPRETING.md). The
+[Test262 runner](../../crates/test262-runner/src/main.rs) has those and tests the hosted VM.
+Inspect the totals in `test262-report/summary.json` even if it exits successfully.
 
 ```sh
 TEST262=/path/to/test262 cargo run --locked --profile fast -p test262-runner -- annexB built-ins harness intl402 language staging
 ```
 
-To prepare on one machine and link on another, run the adapter and the
-suite builder as separate steps. Transfer the resulting cases directory
-without rewriting line endings. On the SDK machine, reuse the archives
-with the same ABI and run `ci.py --from-archives --cases DIR`.
-
-```sh
-cargo build --locked -p test262-runner --features console
-TEST262=/path/to/test262 target/debug/test262-runner --console-cases target/operators language/expressions/unsigned-right-shift
-python -B examples/console-gc/cases.py --out target/operators-ds --lumen target/debug/lumen-cli --suite target/operators/suite.json --only ds
-```
-
-Use `--stage prepare` with `cases.py` for just the target-neutral IR
-and C driver. On another host use `--stage emit --only md` or the desired
-target list with the same `--out` directory. When calling `cases.py`
-directly for a larger suite select each one-based `--shard` in turn.
-
 ## Build measurements
 
-After running the CPU probes, language cases, game and feature jobs in
-the [workflow](../../.github/workflows/consoles.yml), collect one report
-per platform. Use a fresh target directory for the second build and
-keep the same SDK, CLI and input suites for both runs.
+After running every suite of a console, collect one report. The root contains a
+folder per suite, as in the [workflow](../../.github/workflows/consoles.yml). Use a
+fresh root for the second build and keep the same SDK and CLI for both runs.
 
 ```sh
-python -B examples/console-gc/baseline.py --root target --only ds \
-  --lumen target/bin/lumen-cli --suites consoles game features
-python -B examples/console-gc/baseline.py --root second --only ds \
-  --lumen target/bin/lumen-cli --suites consoles game features \
-  --compare target/baseline/ds.json
+python -B examples/console-gc/baseline.py --root target --only ds
+python -B examples/console-gc/baseline.py --root second --only ds --compare target/baseline/ds.json
 ```
 
-Omit `--suites` to compare just the feature images and CPU probes.
-With both `calls` and `managed`, the measurements also compare the
-direct add in the multi-export object against the scalar-only control.
-The check uses pre-link instruction bytes and software floating-point
-relocations so final addresses cannot mask a change in generated code.
 The JSON in `baseline/` includes allocated ELF sections, map and image
-hashes, the guest verdict for each case, compiler versions, hosted LLVM
-counters and the separate CPU probes. The comparison fails on changes
-to inventory, probe measurements or section totals. It ignores per-run
+hashes, the guest verdict for each case, compiler versions and the
+separate CPU probes. The comparison fails on changes to probe
+measurements or section totals. It ignores per-run
 identifiers, packaging and emulator time. Inspect the link maps and
 tool versions before accepting a size change. A sentinel measures bytes
 touched by the probe on its stack. Peak allocation requests exclude
@@ -315,8 +263,7 @@ allocator overhead and do not measure the full SDK process.
 
 ## Freestanding ABI and trap test
 
-Use the same host toolchain, LLVM and emulator dependencies as the
-language jobs. After building a platform's archives, run the contract
+After building a platform's archives, run the contract
 test with the SDK environment active.
 
 ```sh
@@ -345,8 +292,7 @@ The last function intentionally traps. The Rust handler records the code
 and calls the adapter's non-returning reporter. A test image that expects
 a trap uses record version 2 with 32 verdict bits and a big-endian trap
 code in bytes 12 through 15. A return, wrong code or inconsistent bitmap
-cannot pass. Normal version 1 reports keep all 64 verdict bits. Add
-`contract` to the baseline suites to preserve the code and section sizes.
+cannot pass. Normal version 1 reports keep all 64 verdict bits.
 
 ### Target settings
 
@@ -365,30 +311,6 @@ requires software floating point and reserves the global pointer across
 interrupts. The Wii U driver selects the common 750 ISA for CPU tests
 and replaces affected floating point operations for Cemu.
 
-## Standalone AOT feature probes
-
-The [feature runner](features.py) tries each source example separately with
-the standalone LLVM exporter. [Script fixtures](feature_sources.py) cover
-seven inputs. The exporter is gone from the CLI, so the runner cannot compile
-the probes now. The [conformance plans](conformance/README.md) list the
-examples that were assigned to each group.
-
-### Language coverage
-
-`suite_inventory.py` checks the pinned test identities, source revisions
-and local fixtures. `conformance.py` checks every language plan against
-its source inventory. Run both before changing a plan. The workflow
-checks external Git trees in a separate cache and tests each platform in
-its own job. The summary job combines the guest results in `coverage.json`
-and lists the bytes occupied by individual entry points. A folded
-function may share storage with another symbol. Do not sum those rows
-to estimate the size of the VM.
-
-The [plan format and commands](conformance/README.md) distinguish
-example results, numeric projections and original reference tests. A
-missing result for any required assignment fails the normal gate. Pending
-tests still block the optional `--release` gate even when CI is green.
-
 ## Standalone programs
 
 [programs.py](programs.py) compiles ordinary programs of each frontend with
@@ -398,33 +320,51 @@ class with `lumen-cli PROGRAM`. It builds the runtime archive for this machine
 itself.
 
 ```sh
-python -B examples/console-gc/programs.py --origin acceptance
+python -B examples/console-gc/programs.py --origin acceptance probe
 ```
 
-Use `--language`, `--filter` and `--limit` to select programs and `--json PATH`
-for a report. `--wasm` runs them as WebAssembly modules under Node. `--only`
-with `--out` writes console case batches instead. Booting them with
-`--archive-dir` needs archives from a console build with `--dynamic`, and that
-build stops at the compile step now.
+| Origin | Programs |
+|---|---|
+| `acceptance` | Programs written for this test, listed in [acceptance.json](programs/acceptance.json) |
+| `probe` | One generated program per language that prints every operation of [feature_sources.py](feature_sources.py) |
+| `test262` | The scripts of [test262.json](programs/test262.json) |
+| `corpus` | The other language samples in this repository |
 
-The [trap probe](source_trap.py) guests publish a trap code, build ID, program
+Use `--language`, `--filter` and `--limit` to select programs and `--json PATH`
+for a report. `--wasm` runs them as WebAssembly modules under Node.
+
+`--only` with `--out` writes console case batches. `--archive-dir` also boots
+them. `--services` names the optional services in those archives, and a program
+that needs another one is reported and left out.
+
+```sh
+python -B examples/console-gc/programs.py --only gc --services dynamic-codecs \
+  --out target/programs/exports --target-dir target/programs/work --archive-dir target/consoles
+```
+
+## Source lines of a trap
+
+The guests of [source_trap.py](source_trap.py) publish a trap code, build ID, program
 counter, return address, anchor address and offset. Keep the unstripped ELF
 with the image and manifest, and pass the hexadecimal values to
 [symbolize.py](symbolize.py).
 
 ```sh
 python -B examples/console-gc/symbolize.py target/trap/tests/ds/lumen.elf \
-  --id "$ID" --anchor depth_probe --base "$BASE" --pc "$PC" --trap-label
+  --id "$ID" --anchor checked_sum --base "$BASE" --pc "$PC" --trap-label
 ```
 
-## Storage, call and suspension fixtures
+## Managed services
 
-[storage.py](storage.py) and [suspension.py](suspension.py) compare one export
-at a time with the hosted VM. The C drivers in `managed/`, such as
-[calls.c](managed/calls.c) and [suspension.c](managed/suspension.c), check owner
-counts, failures and event order. Both scripts need the standalone export, so
-these images cannot be built now. The
-[conformance plans](conformance/README.md) record the assigned examples.
+[services.py](services.py) runs one C program against the managed runtime:
+initialization, records, captured cells, arrays, text, tables, exceptions, fibers,
+jobs and delegates. The program uses only the C interface, so it needs no compiler.
+It checks results, owner counts, failures and event order. Without `--only` it runs on
+your own machine.
+
+```sh
+python -B examples/console-gc/services.py --target-dir target/console-programs
+```
 
 ## Physical test captures
 
@@ -442,10 +382,8 @@ python -B examples/console-gc/hardware.py --pack ds --root target \
 
 The root contains the suite directories, including their linked tests and
 reports. Use the same build ID for every target, typically the source SHA.
-For the early interoperability check add `--phase 3`. Phases 5, 6, 7 and 8
-add storage, calls, suspension, then language features and original tests
-in order. Phase 9 also needs all other suites, including the managed pairs
-on DS and GameCube. A negative control cannot be a hardware test image.
+Every suite of the console has to be present and passed. A negative control
+cannot be a hardware test image.
 
 1. Unpack each workflow artifact as `results/device-PLATFORM/`. Keep its
    files together. Read `plan.json` for the image name, ID, SDK compiler
@@ -462,12 +400,12 @@ on DS and GameCube. A negative control cannot be a hardware test image.
    as `[left, top, right, bottom]`, with the last two edges exclusive.
    For interop, copy the four uppercase lines from the display into
    `lines` in order. Debug logs must contain the same lines.
-4. Check the directory with the matching build and phase. A photo needs
+4. Check the directory with the matching build. A photo needs
    Pillow. The command without `--require` also reports incomplete runs.
 
 ```sh
 python -B examples/console-gc/hardware.py --root results --build "$BUILD_ID" \
-  --out results/physical.json --phase 9 --require
+  --out results/physical.json --require
 ```
 
 | Pair | First value | Second value |
@@ -488,68 +426,52 @@ test stack watermark measures the SDK's own dynamic memory or caller
 stack. See the baseline for static section sizes. Never add live bytes
 inside an arena to its reservation a second time.
 
-`conformance.py --artifacts results --build "$BUILD_ID" --matrix` combines
-these directories with the matching emulator artifacts. Missing device
-data never counts toward a physical gate. The earlier gates need a DS, a
-PowerPC, a MIPS and a Mega Drive. Phase 9 requires all eleven. The checker
-detects stale and damaged captures. Operator attestation and review of
+Missing device data never counts as a pass. `--require` needs a run of all eleven
+consoles. The checker detects stale and damaged captures. Operator attestation and review of
 the source photos still matter. The record format cannot authenticate a
 physical device.
 
 ## Optional packed bytecode
 
-[packet.py](packet.py) compares one native export that calls a C
+[packet.py](packet.py) compares a generated function that calls a C
 implementation with one that dispatches to a verified module in `lumen-vm`
-through the same typed import. The reload variant replaces that module at a
+through the same typed import. With `--reload` it also replaces that module at a
 safe point. The [producer](../../crates/lumen-vm/examples/pack_kernel.rs) runs
-on the host, and the console needs no parser or JIT.
+on the host, and the console needs no parser or JIT. The archives need `--reload`.
 
 ```sh
 cargo build --locked -p lumen-vm --no-default-features \
   --features portable-package-builder --example pack_kernel
+python -B examples/console-gc/packet.py --reload --only ds --out target/packet \
+  --compiler target/debug/examples/console_contract \
+  --producer target/debug/examples/pack_kernel --archive-dir target/consoles
 ```
-
-The script compiles its native export through `--llvm-exports`, so it cannot
-build the image now.
 
 ## CI and diagnostics
 
-The [console workflow](../../.github/workflows/consoles.yml) checks the
-standalone heap profiles, host runner and adapter. On pushes to main,
-matching pull requests and manual runs, GitHub-hosted jobs share one build
-of the CLI and Test262 adapter. Each of the eleven platforms gets an
-independent job for the language batches, mixed-language game and negative
-control, plus the standalone feature probes. A failure leaves the other platforms running. Each job caches its
+The [console workflow](../../.github/workflows/consoles.yml) runs on pushes to
+main, matching pull requests and manual runs. One job builds the CLI and the
+generators, and the other jobs share them. Each of the eleven platforms gets a job of
+its own that runs every suite in the table above, the injected failures and the size
+measurements. A failure leaves the other platforms running. Each job caches its
 SDK and emulator downloads. Vita3K uses Ubuntu 26.04 for its runtime
 libraries and checks the rolling release digest on each run. The other
-builds use Ubuntu 24.04. A separate Ubuntu ARM64 job replays the GBA
-language, game, feature, ABI, trap, interop, storage, call and suspension images with
-native mGBA, using the same manifests.
-The hosted compiler is pinned
-to Rust 1.98.0 for the [Unicode 17 case mapping data](https://github.com/tc39/test262/blob/be13516fb6441b950ba8a3df97eb34062c186972/test/staging/sm/String/string-upper-lower-mapping.js#L12).
-Rust 1.100.1 uses Unicode 18 and disagrees with that staging fixture.
-On Linux, Test262 workers limit each requested engine stack to 16 MiB and
-report that size to the engine's recursion guard. The 512 MiB driver
-stack is separate. Workers retire between tests if reserved address space
-reaches half the 2 GiB limit. This accounts for suspended coroutine stacks that the
-heap allocation counter cannot see.
-The summary job combines the `emulator-*` artifacts. Its table shows
-the outcome of each stage and the passed and reported cases by
-language and console. The Test262 row covers
-the numeric adapter only. Full hosted Test262 counts appear separately
-when available. CPU checks do not count as emulator passes. A dash means
+builds use Ubuntu 24.04. A separate Ubuntu ARM64 job replays the GBA images
+with native mGBA, using the same manifests. The `programs` job runs the
+programs, the game loop and the managed services on the host.
+
+The summary job combines the `emulator-*` artifacts. It fails when a stage of any
+platform is missing or did not pass. Its table shows the outcome of each stage and
+the passed and reported cases per group and console. A dash means
 no result, ERR indicates a missing or failed boot, and partial counts
 cover only the batches that reported results. Failed case names and
-runner errors appear below the table. To render the same summary locally,
-run `python -B examples/console-gc/matrix.py target/consoles target/game`.
+runner errors appear below the table. To render the case table of local folders, run
+`python -B examples/console-gc/matrix.py --folders target/consoles target/services`.
 
 The report directory defaults to `TARGET/reports`. Read `summary.json`
 or import `junit.xml`. The reports include every batch. When there are
-several, each run is named `batch-N/PLATFORM`. The first batch carries
-one skipped group per reason and machine,
-with the file count in the message. These are separate from passed cases.
-Use `--fail-on-skip` when unsupported files should fail the run. Fresh
-per-boot directories keep logs, records and final diagnostic frames.
+several, each run is named `batch-N/PLATFORM`. Every boot has a fresh directory
+with its logs, record and final frame.
 
 Run the host tests with Python, Pillow and llvmlite. The second command
 requires a built DS archive, BlocksDS and py-desmume. It boots a copy

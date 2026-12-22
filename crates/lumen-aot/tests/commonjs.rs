@@ -6,19 +6,6 @@ use lumen_aot::build::{compile, Spec};
 use lumen_js::Completion;
 use lumen_runtime::Runtime;
 
-#[cfg(not(feature = "jit"))]
-#[test]
-fn native_request_without_a_native_compiler_reports_the_feature() {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let spec = Spec {
-        entry: Some("tests/cjs/main.mjs".into()),
-        shared_native: true,
-        ..Default::default()
-    };
-    let error = compile(base, &spec).err().expect("native request must fail");
-    assert!(error.contains("jit feature"), "{error}");
-}
-
 fn result(runtime: &mut Runtime) -> String {
     match runtime.eval("globalThis.result").expect("read result") {
         Completion::Value(value) => value,

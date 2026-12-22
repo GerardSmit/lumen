@@ -6,39 +6,30 @@ from pathlib import Path
 import re
 import shutil
 
-from baseline import SUITES, assigned, digest
+from baseline import digest, read, suites
 from console_targets import CATALOG
-from interop import CHECKS
-import originals
+import contract
+import interop
 import results
-from suite_inventory import read
+import services
+import source_trap
 
-PHASES = {3: ("interop",), 5: ("storage",), 6: ("calls",), 7: ("suspension",),
-          8: ("features", "conformance")}
-FAMILIES = ({"ds"}, {"md"}, {"gc", "wii", "wiiu"}, {"psx", "psp", "n64"})
+# The cases of an image set are complete only with all of these. Whole programs depend on what fits.
+CHECKS = {"consoles": [], "contract": contract.CHECKS, "trap": source_trap.CHECKS,
+          "interop": interop.CHECKS, "services": list(services.CHECKS)}
 METRICS = ("stage", "peak_requested", "stack_touched", "probe", "finish", "frame")
 LINE = re.compile(r"([A-Z]) ([0-9A-Fa-f]{8}) ([A-Z]) ([0-9A-Fa-f]{8})")
-
-
-def suites(platform, phase):
-    if phase == 9:
-        return [s for s in SUITES if s != "managed" or platform in {"ds", "gc"}]
-    return [s for n in PHASES if n <= phase for s in PHASES[n]]
 
 
 def write(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def selected(root, platform, phase):
+def selected(root, platform):
     """Select all batches, preserving the same ordered index as the emulator."""
-    for suite in suites(platform, phase):
+    for suite in suites(platform):
         base = root / suite
         plan = results.image_plan(base, None)
-        if suite == "conformance":
-            originals_plan = list(originals.selection(platform).items())
-            if len(plan) != len(originals_plan):
-                raise ValueError(f"{platform}: incomplete original language plan")
         seen = []
         for n, item in enumerate(plan, 1):
             key = f"batch-{n}/{platform}" if len(plan) > 1 else platform
@@ -49,34 +40,21 @@ def selected(root, platform, phase):
                     or batch["shards"] != len(plan) or batch["shard"] != n
                     or item and (batch != item[0] or names != results.probes(platform) + item[1])):
                 raise ValueError(f"{suite}/{key}: wrong image, case count or batch index")
-            if suite == "interop":
-                if manifest.get("device") is not True or names != results.probes(platform) + CHECKS:
-                    raise ValueError(f"{key}: rebuild interop with --device and --device-metrics")
-            elif manifest.get("device") or len(names) <= len(results.probes(platform)):
-                raise ValueError(f"{suite}/{key}: missing suite or unexpected device fixture")
-            if suite == "conformance":
-                label, spec = originals_plan[n - 1]
-                expected = [name for name, *_ in originals.rows(label, spec)]
-                if names != results.probes(platform) + expected or batch["checks"] != originals.checks(label, spec):
-                    raise ValueError(f"{platform}: incomplete original batch {label}")
+            if manifest.get("device", False) is not (suite == "interop"):
+                raise ValueError(f"{suite}/{key}: build only interop with --device, and its archive with --device-metrics")
             seen.extend(names[len(results.probes(platform)):])
             yield suite, key, manifest, image
-        if suite in ("storage", "calls", "suspension", "features"):
-            require_assignments(suite, seen)
+        if len(seen) != len(set(seen)) or not seen and suite != "consoles":
+            raise ValueError(f"{suite}: missing or repeated cases")
+        if suite in CHECKS and seen != CHECKS[suite]:
+            raise ValueError(f"{suite}: incomplete case list")
 
 
-def require_assignments(suite, seen):
-    """A useful partial emulator result cannot qualify a device image set."""
-    required, controls = assigned(suite)
-    if len(seen) != len(set(seen)) or not (required | controls) <= set(seen):
-        raise ValueError(f"{suite}: incomplete or repeated hardware preflight cases")
-
-
-def identify(root, platform, phase, build):
+def identify(root, platform, build):
     if not build.strip():
         raise ValueError("a nonempty build ID is required")
     images = []
-    for suite, key, manifest, image in selected(root, platform, phase):
+    for suite, key, manifest, image in selected(root, platform):
         folder = image.parent
         compiler = (folder / "sdk-compiler.txt").read_text(encoding="utf-8").strip()
         if not compiler:
@@ -85,11 +63,11 @@ def identify(root, platform, phase, build):
                            sha256=manifest["sha256"], compiler=compiler,
                            manifest=digest(folder / "manifest.json"),
                            elf=digest(folder / "lumen.elf"), map=digest(folder / "lumen.map")))
-    return dict(version=1, build=build, platform=platform, phase=phase, images=images)
+    return dict(version=2, build=build, platform=platform, images=images)
 
 
 def template(plan):
-    return {**{k: plan[k] for k in ("version", "build", "platform", "phase")},
+    return {**{k: plan[k] for k in ("version", "build", "platform")},
             "physical_device": False, "model": "", "loader": "", "sdk": "",
             "captured_at": "", "ticks_per_second": None,
             "runs": {i["suite"] + "/" + i["key"]: {
@@ -97,11 +75,9 @@ def template(plan):
                 **({"lines": []} if i["suite"] == "interop" else {})} for i in plan["images"]}}
 
 
-def pack(root, dest, platform, phase, build):
+def pack(root, dest, platform, build):
     """Copy the binaries that actually booted. Do not copy emulator verdicts."""
-    plan = identify(root, platform, phase, build)
-    if phase >= 8 and not originals.complete(root / "conformance", platform, build):
-        raise ValueError(f"{platform}: missing successful original language preflight")
+    plan = identify(root, platform, build)
     checked = []
     for entry in plan["images"]:
         suite, key = entry["suite"], entry["key"]
@@ -122,7 +98,7 @@ def pack(root, dest, platform, phase, build):
         index = base / "tests/index.json"
         if index.exists() and not (dest / suite / "tests/index.json").exists():
             shutil.copyfile(index, dest / suite / "tests/index.json")
-    if identify(dest, platform, phase, build) != plan:
+    if identify(dest, platform, build) != plan:
         raise ValueError("source artifacts changed while copying images")
     write(dest / "plan.json", plan)
     write(dest / "capture.template.json", template(plan))
@@ -190,9 +166,7 @@ def decode(path, run, manifest):
 
 def inspect(root, platform, build):
     report = read(root / "capture.json")
-    phase = report["phase"]
-    if (type(phase) is not int or phase not in (*PHASES, 9) or type(report["version"]) is not int
-            or report["physical_device"] is not True):
+    if type(report["version"]) is not int or report["physical_device"] is not True:
         raise ValueError("expected an explicit physical device capture")
     for field in ("model", "loader", "sdk"):
         value = report[field]
@@ -203,13 +177,13 @@ def inspect(root, platform, build):
     rate = report["ticks_per_second"]
     if type(rate) is not int or rate < 1:
         raise ValueError("missing timer frequency")
-    plan = identify(root, platform, phase, build)
+    plan = identify(root, platform, build)
     if (plan != read(root / "plan.json") or any(plan[k] != report[k] for k in
-            ("version", "build", "platform", "phase")) or set(report["runs"]) != set(template(plan)["runs"])):
+            ("version", "build", "platform")) or set(report["runs"]) != set(template(plan)["runs"])):
         raise ValueError("stale, incomplete or foreign hardware image set")
-    summary = {k: report[k] for k in ("phase", "model", "loader", "sdk", "captured_at", "ticks_per_second")}
+    summary = {k: report[k] for k in ("model", "loader", "sdk", "captured_at", "ticks_per_second")}
     summary.update(runs={}, passed=0, total=0)
-    for suite, key, manifest, _ in selected(root, platform, phase):
+    for suite, key, manifest, _ in selected(root, platform):
         label = suite + "/" + key
         run = report["runs"][label]
         if run["sha256"] != manifest["sha256"]:
@@ -260,7 +234,7 @@ def compare_runs(base, row):
             raise ValueError(f"{label}: different image in emulator results")
 
 
-def collect(root, build, phase=9):
+def collect(root, build):
     entries = {}
     verified = set()
     for platform in CATALOG:
@@ -276,17 +250,14 @@ def collect(root, build, phase=9):
                 compare_runs(emulator, row)
             if row["passed"] != row["total"]:
                 row["status"] = "Failed"
-            elif row["phase"] < phase:
-                row["status"] = f"Through phase {row['phase']}"
             else:
                 verified.add(platform)
                 row["status"] = "Passed"
         except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError) as e:
             row = dict(status="Invalid", error=str(e))
         entries[platform] = row
-    enough = verified == CATALOG.keys() if phase == 9 else all(family & verified for family in FAMILIES)
     errors = any(row["status"] in {"Failed", "Invalid"} for row in entries.values())
-    return dict(build=build, phase=phase, platforms=entries, complete=enough and not errors, errors=errors)
+    return dict(build=build, platforms=entries, complete=verified == CATALOG.keys() and not errors, errors=errors)
 
 
 def render(report):
@@ -312,18 +283,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--build", required=True)
-    parser.add_argument("--phase", choices=(*PHASES, 9), type=int, default=9)
     parser.add_argument("--pack", choices=CATALOG, help="copy verified images for this platform")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--require", action="store_true", help="fail without physical evidence for the requested phase")
+    parser.add_argument("--require", action="store_true", help="fail without physical evidence for every console")
     args = parser.parse_args()
     if args.pack:
         if args.require:
             parser.error("--require is for reports only")
-        plan = pack(args.root, args.out, args.pack, args.phase, args.build)
+        plan = pack(args.root, args.out, args.pack, args.build)
         print(f"Prepared {len(plan['images'])} images for {args.pack}. No physical result recorded.")
     else:
-        report = collect(args.root, args.build, args.phase)
+        report = collect(args.root, args.build)
         write(args.out, report)
         print(render(report))
         if report["errors"] or args.require and not report["complete"]:

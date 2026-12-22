@@ -19,8 +19,8 @@ dist/assets/index-*.js         0.77 kB │ gzip: 0.53 kB
 ✓ built in ~190ms
 ```
 
-The process builds, writes `dist/`, and exits cleanly. It needs macOS or Linux: Rollup's native addon
-does not load on Windows ([native-addon](../native-addon/README.md)).
+The process builds, writes `dist/`, and exits cleanly on macOS and Linux. On Windows `lumen-cli` loads
+native addons too ([native-addon](../native-addon/README.md)), but this build has not been tried there.
 
 ## What this exercises
 

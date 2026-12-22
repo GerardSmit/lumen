@@ -1,51 +1,109 @@
-# Test compiled game updates
+# Script a game from C
 
-The builder for these fixtures, [library.py](library.py), compiles each function
-as a standalone export (`--llvm-exports`). The Lumen CLI no longer has that
-option, so the builder stops at the compile step. The actor ownership rules
-below still apply to the C API.
+A C game can own one compiled script per actor. [check.c](game/check.c) is such
+a game loop. It loads a script of every language in two contexts, runs 150 frames
+in each and compares every position with the same motion in C. [game.py](game.py) compiles the
+scripts, links them with the loop and runs the result.
 
-These fixtures check native calls, data layout and GC ownership with a
-small test host. The manifests, actor functions and generated headers
-belong to the test harness. They define no public game API. See the
+These files are a test. They define no public game API. See the
 [ownership boundaries](../../docs/portable-runtime.md#ownership).
 
-[drive.js](game/drive.js) moves a player, limits its position and reverses
-its velocity on impact. [damp.py](game/damp.py) changes its velocity. Both
-functions work on the same actor. [check.c](game/check.c) keeps one player
-alive while a temporary actor is collected. TypeScript, Lua, Luau,
-GDScript and Pascal then advance the player in turn. Finally, all
-seven inputs simulate a collision between the player and a second actor.
-The actors exchange velocities and move for the rest of the frame.
+## Run the loop
 
-`library.py` reads a JSON manifest like [game.json](game/game.json). Each
-entry names a source file, a function, the argument types and the result.
-`record_fields` gives the field order that every function shares. The builder
-would write one native object per target and a `game.h` with the C signatures
-and field names.
+The CLI needs the LLVM backend and every frontend. The first run builds the
+runtime archive for this machine.
 
-## Own the actor
+```sh
+python -B examples/console-gc/game.py --lumen target/debug/lumen-cli --target-dir target/console-programs
+```
 
-The following example assumes a live scene, one owned player and the
-manifest above. The caller creates the scene with
-`lumen_scene_open_fields(2, 1, LUMEN_FIELD_COUNT)` and obtains a player
-with `lumen_actor_new(scene, 42)`. Check both for `NULL`. Set the initial
-`limit`, `speed` and `x` to 8, 4 and 2. A call to `update` returns 1
-with `x` equal to 6.
+Use `--language` to select scripts. For a console, write a case batch and boot it
+with archives that hold the dynamic runtime.
+
+```sh
+python -B examples/console-gc/game.py --lumen target/debug/lumen-cli --only gc \
+  --services dynamic-codecs --out target/game/exports --target-dir target/game/work
+python -B examples/console-gc/ci.py --target-dir target/game --only gc \
+  --archive-dir target/consoles --cases target/game/exports
+```
+
+`--services` names the optional services in those archives. They are Cargo
+features of the [runtime library](Cargo.toml). The loop leaves out a script that needs another one. It also
+leaves out a script whose code does not fit in the memory of the console, and
+prints both. DS and GameCube are the consoles with this test.
+
+## Write the script
+
+Each script keeps its state in its own variables. [actor.luau](game/actor.luau),
+[actor.lua](game/actor.lua), [actor.js](game/actor.js), [actor.ts](game/actor.ts),
+[actor.py](game/actor.py), [actor.gd](game/actor.gd) and
+[actor.pas](game/actor.pas) define the same four functions.
+
+| Function | What it does | What the loop checks |
+|---|---|---|
+| `place(position, velocity)` | Set the actor, return how often the top level ran | The top level ran once |
+| `step(dt)` | Move the actor and bounce at the limit | Every position |
+| `say(n)` | Print `frame N` | The text reaches the C output callback |
+| `fail(n)` | Move the actor, then raise an error | C gets an error status and the script still works |
+
+`--llvm-dynamic-export NAME/ARITY` exports a function of the program.
+The C signature takes a context, one `double` per parameter and a pointer for the
+result.
+
+```c
+Status step(Context *ctx, double dt, double *out);
+```
+
+Every script defines the same names. `game.py` renames them in the bitcode, so
+several scripts fit in one image.
+
+A parameter with a declared type gets a value of that type. For example, an `Integer`
+parameter in Pascal receives an integer. The call returns an error status when the
+number does not fit the type. A parameter that holds text or an object cannot be
+exported this way. The compiler reports it.
+
+## Own the script
+
+Give each actor its own context. The program entry runs the top level once and
+keeps the variables in the context. Closing the context frees the script, its
+objects and its variables.
+
+```c
+Context *ctx = lumen_v1_context_new(16384, 64);
+if (!ctx || lumen_program_open(ctx) != LUMEN_OK || lumen_program_main(ctx) != LUMEN_OK)
+    return 0;
+double x;
+if (step(ctx, 0.5, &x) != LUMEN_OK)
+    lumen_v1_take_error(ctx);
+lumen_v1_context_close(ctx);
+```
+
+- Set the output, stack and clock callbacks before the program entry.
+- Take the error after a failed call. The context stays usable.
+- One thread owns a context. Different contexts share no objects.
+
+## Own an actor
+
+The [heap API](console_gc.h) is for a game that keeps its objects in C and uses
+only the collector. The scene owns actors with up to 64 numeric fields each. A
+native update gets the address of the fields and never sees a handle.
 
 ```c
 #include "console_gc.h"
-#include "game.h"
+
+double advance(double *fields, double dt);
 
 int update(lumen_scene *scene, lumen_actor *player) {
-    double *p = lumen_actor_fields(scene, player, LUMEN_FIELD_COUNT);
+    double *p = lumen_actor_fields(scene, player, 3);
     if (!p)
         return 0;
-    lumen_game_damp(p, 0.5);
-    lumen_game_drive(p, 2.0, 1.0);
+    advance(p, 1.0);
     return lumen_scene_step(scene, 1) >= 0;
 }
 ```
+
+The caller creates the scene with `lumen_scene_open_fields(2, 1, 3)` and the
+player with `lumen_actor_new(scene, 42)`. Check both for `NULL`.
 
 - Hold the counted actor handle for the entire call. Use the field pointer
   only for the numeric updates. Acquire a fresh borrow after polling.
@@ -61,44 +119,14 @@ int update(lumen_scene *scene, lumen_actor *player) {
   workload or storage. A zero step result means more work remains. The
   final verification is synchronous. Call `lumen_actor_release` once per
   owner and check `lumen_scene_close` at level unload.
+- Two actors can be linked to each other. Acquire the next actor with
+  `lumen_actor_next` and release it after the update. If an actor links to
+  itself, two borrows refer to the same array.
 - Use the target ABI throughout. The [SDK linker details](README.md#linker-details)
   cover the PSP and N64 bridges and the separate Mega Drive module. Keep
   the C client and double arguments inside those modules. For N64 use
   the software floating-point build. For subnormal-sensitive code on
-  PowerPC and ARM, preserve the [required floating-point mode](TESTING.md#test262).
+  PowerPC and ARM, preserve the [required floating-point mode](TESTING.md#subnormal-numbers).
 
-## Update two actors together
-
-Add this entry to `functions` in the small example and include
-`"collide_js"` in `explicit_params` for its untyped time step.
-
-```json
-{"collide_js": ["drive.js", "lumen_collide", ["F64*", "F64*", "F64"], "F64"]}
-```
-
-Both pointers use the same field order. Acquire an owned reference to the next
-actor before accessing its fields.
-
-```c
-int collide(lumen_scene *scene, lumen_actor *player, double dt) {
-    lumen_actor *other = lumen_actor_next(player);
-    double *a = lumen_actor_fields(scene, player, LUMEN_FIELD_COUNT);
-    double *b = lumen_actor_fields(scene, other, LUMEN_FIELD_COUNT);
-    int ok = a && b;
-    if (ok)
-        lumen_game_collide_js(a, b, dt);
-    lumen_actor_release(other);
-    return ok;
-}
-```
-
-If `player` links to itself, the two arguments refer to the same array.
-The example deliberately permits both updates to affect that array.
-Check `other != player` as well if your game should ignore self-collisions.
-For Pascal, use `var` parameters of the same record type.
-
-## Run the game as a console test
-
-`library.py --test` takes a freestanding C file that defines
-`unsigned lumen_check_game(void)`, as the example [client](game/check.c) does.
-It needs the standalone export, so this test cannot be built now.
+The [record test](src/record.rs) runs such an update over 64 calls. It checks the
+returned value, both fields and the lifetimes of two linked actors.

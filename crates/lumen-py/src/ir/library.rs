@@ -417,6 +417,7 @@ pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
         (Hook::Absent, "__fallback"),
         (Hook::Format, "__format__"),
         (Hook::Abs, "__abs__"),
+        (Hook::Await, "__await__"),
     ]
 }
 
@@ -533,6 +534,7 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
         (abi::MSG_FIELD, "'{0}' object has no attribute '{1}'"),
         (abi::MSG_CLASS_FIELD, "type object '{0}' has no attribute '{1}'"),
         (abi::MSG_UNHASHABLE, "unhashable type: '{0}'"),
+        (abi::MSG_NOT_AWAITABLE, "'{0}' object can't be awaited"),
         (abi::MSG_CONCAT_TEXT, "can only concatenate str (not \"{0}\") to str"),
         (abi::MSG_KEY, "{0}"),
         (abi::MSG_CONCAT, "can only concatenate {0} (not \"{1}\") to {0}"),

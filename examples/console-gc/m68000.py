@@ -1,5 +1,5 @@
 """Experimental M68000 build. Run the three phases separately if the
-cross tools and the desktop Lumen compiler are on different systems.
+cross tools and the Lumen compiler are on different systems.
 """
 
 import argparse
@@ -23,13 +23,13 @@ def run(*args, **kwargs):
     return subprocess.run(args, timeout=600, check=True, **kwargs)
 
 
-def prepare(base, lumen, kernel, *, services=()):
+def prepare(base, compiler, *, services=()):
     # Recompile the freestanding Rust IR and compiler builtins with the same
     # backend. Older LLVM releases can clobber the 68000 condition codes.
     env = os.environ.copy()
     env["CARGO_TARGET_M68K_UNKNOWN_NONE_ELF_RUSTFLAGS"] = "-Ctarget-cpu=M68000 --emit=llvm-bc"
     rust = base / "rust"
-    features = ["minimal", "luau-kernel", "fallible-init", "portable", *services]
+    features = ["minimal", "kernel", "fallible-init", "portable", *services]
     run("cargo", TOOLCHAIN, "build", "--release", "--locked", "--target", RUST,
         "--manifest-path", HERE / "Cargo.toml", "--target-dir", rust,
         "-Zbuild-std=core,alloc,compiler_builtins", "-Zbuild-std-features=compiler-builtins-mem",
@@ -39,11 +39,10 @@ def prepare(base, lumen, kernel, *, services=()):
         if len(files) != 1:
             raise RuntimeError(f"Expected one IR file for {crate}, use a clean --target-dir")
         shutil.copyfile(files[0], base / output)
-    result = run(lumen, "compile", kernel, "--backend", "llvm",
-                 "--llvm-function", "lumen_move", "--llvm-params", "f64,f64", "--llvm-opt", "size",
-                 "--llvm-console", "portable", "--emit", "llvm-bc", "-o", base / "move.bc", text=True, stdout=subprocess.PIPE)
-    if "C ABI lumen_move(F64, F64) -> F64" not in result.stdout:
-        raise RuntimeError(result.stdout)
+    generated = base / "generated"
+    generated.mkdir(exist_ok=True)
+    run(compiler, generated)
+    shutil.copyfile(generated / "move.bc", base / "move.bc")
 
 
 def expand_products(text):
@@ -251,17 +250,15 @@ def verify(base):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, default=HERE / "target")
-    parser.add_argument("--lumen", type=Path)
+    parser.add_argument("--compiler", type=Path, help="the console_contract example, which generates the movement kernel")
     console_targets.service_options(parser)
-    parser.add_argument("--kernel", type=Path, default=HERE / "move.luau",
-                        help="source or managed DLL exporting the move.luau ABI")
     parser.add_argument("--stage", choices=("all", "prepare", "link", "check"), default="all")
     args = parser.parse_args()
     base = args.target_dir.resolve() / RUST
     if args.stage in ("prepare", "all"):
-        if not args.lumen:
-            parser.error("--lumen is required to prepare the LLVM IR")
-        prepare(base, args.lumen.resolve(), args.kernel.resolve(), services=args.services)
+        if not args.compiler:
+            parser.error("--compiler is required to prepare the LLVM IR")
+        prepare(base, args.compiler.resolve(), services=args.services)
     if args.stage in ("link", "all"):
         link(base)
     if args.stage in ("check", "all"):

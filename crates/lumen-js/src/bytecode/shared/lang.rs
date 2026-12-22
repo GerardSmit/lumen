@@ -1505,16 +1505,15 @@ impl Lang for JsLang {
 fn awaits_result(th: &JsThread, call: &NativeCall) -> bool {
     use crate::ir::runtime::code;
     let Some(f) = th.frames().next() else { return false };
-    let mut at = call.func - f.base;
-    let Some(mut next) = f.proto.insn(f.pc) else { return false };
-    if next.op() == Some(lumen_vm::bytecode::Op::Move) && next.b() == at {
-        at = next.a();
-        match f.proto.insn(f.pc + usize::from(next.len)) {
-            Some(i) => next = i,
-            None => return false,
+    let (mut at, mut pc) = (call.func - f.base, f.pc);
+    while let Some(next) = f.proto.insn(pc) {
+        if next.op() != Some(lumen_vm::bytecode::Op::Move) || next.b() != at {
+            return next.opcode() == code::AWAIT && next.b() == at && next.c() == 1;
         }
+        at = next.a();
+        pc += usize::from(next.len);
     }
-    next.opcode() == code::AWAIT && next.b() == at && next.c() == 1
+    false
 }
 
 fn initialize_binding(env: &crate::interpreter::Env, name: &str, v: Value) -> Result<(), Value> {

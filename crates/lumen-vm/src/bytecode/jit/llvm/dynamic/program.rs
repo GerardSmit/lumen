@@ -235,6 +235,11 @@ impl Compiler {
         if !self.standalone() || self.compiled != 0 {
             return Err("a dynamic program needs its own standalone module".into());
         }
+        let requested = std::mem::take(&mut self.dynamic_exports);
+        if let Some((name, _)) = requested.iter().find(|(name, _)| !defines(&program, name)) {
+            return Err(format!("no global function named {name} to export"));
+        }
+        let entries = requested.iter().map(|(name, arity)| program.export_numeric(name, *arity)).collect::<Result<Vec<_>, _>>()?;
         let mut phases = Phases::new();
         program.spell();
         program.unfold();
@@ -244,7 +249,6 @@ impl Compiler {
         program.fit();
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
-        let requested = std::mem::take(&mut self.dynamic_exports);
         let mut build = Build {
             ir: &program, uses: super::native::Uses::of(&program),
             module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
@@ -335,7 +339,7 @@ impl Compiler {
                 img.methods.add(Some(kind), &[name, id]);
             }
         }
-        for (name, _) in &requested {
+        for name in &entries {
             let name = img.pool.text(name);
             img.exports.add(None, &[name]);
         }
@@ -375,6 +379,9 @@ impl Compiler {
         Ok(())
     }
 
+    /// The globals a C wrapper was requested for.
+    pub fn requested_exports(&self) -> impl Iterator<Item = &str> { self.dynamic_exports.iter().map(|(name, _)| name.as_str()) }
+
     /// The optional runtime features (`lumen-vm` Cargo features) the compiled dynamic program needs.
     pub fn runtime_features(&self) -> Vec<&'static str> {
         self.runtime_features.iter().copied().collect()
@@ -392,6 +399,14 @@ impl Compiler {
         self.dynamic_exports.push((name.to_owned(), arity));
         Ok(())
     }
+}
+
+/// Whether the program can have a global of this name.
+fn defines(m: &ir::Module, name: &str) -> bool {
+    m.exports.iter().any(|(n, _)| n == name) || ir::infer::exposes_globals(m)
+        || m.functions.iter().any(|f| f.code.iter().any(|i| {
+            matches!(&i.op, ir::Op::SetGlobal { name: ir::Const::Text(n), .. } if n[..] == *name.as_bytes())
+        }))
 }
 
 /// Return a nonzero status to the host.

@@ -9,9 +9,6 @@ use alloc::vec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Argument {
     Scalar(Scalar),
-    /// A signed 64-bit lane is never routed through a hosted double.
-    #[cfg(feature = "integer-output")]
-    I64,
     /// Read-only, borrowed for the duration of this call. The native host
     /// receives a pointer followed by a byte count and cannot retain either.
     Bytes,
@@ -63,8 +60,6 @@ impl Native {
         }
         let params = self.args.iter().map(|arg| match arg {
             Argument::Scalar(ty) => c_type(*ty),
-            #[cfg(feature = "integer-output")]
-            Argument::I64 => "int64_t",
             Argument::Bytes => "const uint8_t *, uint32_t",
         }).collect::<Vec<_>>().join(", ");
         format!("{} {}({});", c_type(self.result), self.symbol,
@@ -75,15 +70,6 @@ impl Native {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "integer-output")]
-    #[test]
-    fn exact_integer_output() {
-        for (arg, ty) in [(Argument::I64, "int64_t"), (Argument::Scalar(Scalar::I32), "int32_t")] {
-            let import = Native::new("sink", vec![arg], Scalar::Void).unwrap();
-            assert_eq!(import.declaration(), format!("void sink({ty});"));
-        }
-    }
-
     #[test]
     fn c_signatures() {
         let digest = Native::new("checksum", vec![Argument::Bytes], Scalar::U32).unwrap();

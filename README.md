@@ -218,7 +218,7 @@ for the level policies, memory contracts and compile-time benchmark.
 
 `LUMEN_VM_JIT=aot-only` runs installed native code with interpreter fallback and
 disables runtime compilation. See [Comparing JavaScript execution modes](docs/js-benchmark.md)
-for the interpreter and native image comparison against QuickJS-ng.
+for the comparison of the interpreter and compiled programs with QuickJS-ng.
 
 ## Correctness checks
 

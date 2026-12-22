@@ -17,7 +17,8 @@ relative to `crates/lumen-js/src/`.
 | `await` reaction without closures or a derived promise (4.3) | yes: `Reaction` / `Job` with the async function's promise |
 | Cached promise intrinsics and the silent `constructor` check (4.3, stage 0) | yes: `promise_ctor_get_is_silent` |
 | Continuing an `await` in place when no other job is queued | yes: `await_direct` (not part of the design below) |
-| Async callees as inline frames, `Call; Await` fusion, parent chaining (4.1, 4.2) | no |
+| `await f()` without a promise when `f` finishes without suspending (4.1) | yes: `await_call` in `eval/promise_fast.rs`, `interpreter/async_body.rs` |
+| Async callees as inline frames, parent chaining (4.1, 4.2) | no |
 | Dead-slot clearing at suspension (4.4) | no |
 | Resume entries in native code, loops with awaits (4.6) | no: the shared JIT does not compile `Yield` and returns to the interpreter |
 | Async stack traces from parent links (4.5) | no |

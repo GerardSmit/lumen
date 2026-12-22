@@ -34,7 +34,8 @@ def main(argv=None):
     parser.add_argument("--target-dir", type=Path, default=programs.HERE / "target" / "programs")
     args = parser.parse_args(argv)
     tools = programs.build_tools(SimpleNamespace(lumen=args.lumen, target_dir=args.target_dir, wasm=True, only=[],
-                                                 rebuild=False, timeout=60, compile_timeout=300))
+                                                 rebuild=False, timeout=60, compile_timeout=300,
+                                                 services=[]))
     args.out.mkdir(parents=True, exist_ok=True)
     failed = False
     with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) // 4)) as pool:

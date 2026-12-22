@@ -1079,6 +1079,9 @@ impl Context {
                 Some(Err(v)) => value = v,
             }
         }
+        if let Some(to) = on.read_table(|t| t.declared_named(|k| self.t_same(me, k, key)).cloned()).flatten() {
+            value = self.t_to_declared(&to, value)?;
+        }
         let (hash, stored) = self.t_hashing(on, key)?;
         let absent = || on.read_table(|t| t.find(hash, |k| self.t_same(me, k, key)).is_none()) == Some(true);
         if !removes && stored.is_none() && self.name_hint(key).is_some() && absent() {

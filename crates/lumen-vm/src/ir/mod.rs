@@ -32,6 +32,7 @@ pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
 pub use op::{float_step, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
+use crate::aot_abi::dynamic as abi;
 pub use crate::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -183,7 +184,7 @@ pub enum Type {
     Float32,
     Num,
     Text,
-    /// An instance of a class with this layout, or of one that extends it.
+    /// An instance of a class with this layout, or of one that extends it, or nil.
     Object(LayoutId),
 }
 
@@ -409,6 +410,39 @@ impl Module {
         let own = self.functions.iter().flat_map(|f| f.rules.into_iter().chain(f.code.iter().filter_map(|i| i.rules)));
         for rules in own { if !sets.contains(&rules) { sets.push(rules); } }
         sets
+    }
+
+    /// Let a host call the global function `name` with `arity` numbers. Adds and exports a function that
+    /// brings each number to the type the parameter is declared to have, calls the global with a NIL receiver and
+    /// returns its results. Returns the name of that export. A host does not know the declared types,
+    /// which every call in the module keeps to.
+    pub fn export_numeric(&mut self, name: &str, arity: usize) -> Result<String, String> {
+        let target = self.exports.iter().find(|(n, _)| n == name).map(|&(_, id)| &self.functions[id]);
+        let mut b = Builder::new(name, arity);
+        b.function().param_types = vec![Type::Num; arity];
+        for reg in 0..arity {
+            let to = match target.and_then(|f| f.param_types.get(reg + usize::from(f.traits.method))) {
+                None | Some(Type::Any | Type::Num) => continue,
+                Some(Type::Int) => abi::INT,
+                Some(Type::Int32) => abi::INT32,
+                Some(Type::Float32) => abi::FLOAT32,
+                Some(Type::Bool) => abi::BOOL,
+                Some(Type::Text | Type::Object(_)) => {
+                    return Err(format!("parameter {} of {name} does not take a number", reg + 1));
+                }
+            };
+            b.convert(reg, reg, to, Narrow::Check);
+        }
+        let (callee, receiver) = (b.reg(), b.reg());
+        b.get_global(callee, name);
+        b.constant(receiver, Const::Nil);
+        b.emit(Op::Call { callee, receiver: Some(receiver), args: Args::run(0, arity), results: Results::Open });
+        b.ret(Args::open(0, 0));
+        // No language can spell a name with a space.
+        let export = format!("host {name}");
+        self.exports.push((export.clone(), self.functions.len()));
+        self.functions.push(b.finish()?);
+        Ok(export)
     }
 
     /// Take the functions of a frontend that numbers them itself. Closures, `init` and `exports`

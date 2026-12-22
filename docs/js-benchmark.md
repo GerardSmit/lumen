@@ -1,11 +1,9 @@
-# JavaScript interpreter and native images vs QuickJS-ng
+# JavaScript interpreter and compiled programs vs QuickJS-ng
 
 This page describes how to run the comparison and records the results of two measurements. The
-tables are a record of the builds and machine named with them, not of the current code.
-
-The AOT column cannot be reproduced now. JavaScript images hold no machine code any more, so the native
-image example stops with "no native code generated for this script". Use the [LLVM backend](llvm.md) for
-machine code ahead of time. The interpreter and QuickJS-ng parts still apply.
+tables are a record of the builds and machine named with them, not of the current code. They measured
+native images, an older form of ahead-of-time code that Lumen no longer has. The script compares the
+[LLVM backend](llvm.md), so its AOT numbers cannot be compared with those tables.
 
 [compare-aot.py](../scripts/bench-engines/compare-aot.py) runs the 14 JavaScript
 microbenchmarks from Ember's `third_party/lumen/docs/benchmarking.md`. Supply the
@@ -16,35 +14,30 @@ and returned values are used unchanged for the full suite.
 
 Run these commands in PowerShell from the Lumen repository root. Set the first
 two paths to your own checkouts. The reference QuickJS-ng revision is `6ec2310`
-(0.18.0). The example and the JS executable must both be release builds.
+(0.18.0). Use a release build of the CLI. The runner builds the runtime library itself, with
+optimization. It needs `clang` on PATH.
 
 ```powershell
 $bench = "../ember/third_party/lumen/scripts/bench-engines/bench.js"
 $quickjs = "../quickjs"
-cargo build --locked --release -p lumen-js --bin lumen --example native_image
+cargo build --locked --release -p lumen-cli --no-default-features --features js,llvm
 cmake -S $quickjs -B target/ir-qjs-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
 cmake --build target/ir-qjs-build --target qjs_exe
 python -B scripts/bench-engines/compare-aot.py $bench --qjs target/ir-qjs-build/qjs.exe --rounds 2 --output target/compare.json --require-faster
 ```
 
-- **Interpreter** runs `lumen-js`'s `lumen` executable with `LUMEN_NO_JIT=1`
+- **Interpreter** runs `lumen-cli` with `LUMEN_NO_JIT=1`
   and `LUMEN_VM_JIT=off`. This is the usual bytecode interpreter. The separate
   reference AST walker is selected with `LUMEN_TIER=interp`.
-- **AOT** uses the [native image example](../crates/lumen-js/examples/native_image.rs).
-  One process compiles the script. Fresh processes load that same trusted local
-  image with `LUMEN_VM_JIT=aot-only`. Installed code can use VM helpers and
-  fall back to bytecode. Runtime native compilation is disabled. The runner
-  requires successful installation and an observed VM entry to native code.
-  It rejects native code retirement during the run, including repeated
-  speculation failures. Direct native-to-native calls need no VM entry.
+- **AOT** compiles the script to an executable with `compile --backend llvm` and the
+  [program driver](../examples/console-gc/programs/driver.c). The program has no interpreter,
+  parser or JIT, so everything it does runs as machine code.
 - **QuickJS-ng** runs the same script with its release `qjs` executable.
 
-Use `--level speed` to change the [AOT optimization level](ir-optimizer.md)
-from its `size` default. Use `--only nbody` for one workload. The latter prepends
-the suite's `ONLY` selector. The runner clears inherited `LUMEN_*` environment
-overrides for each child and rotates engine order between rounds. It enables
-`LUMEN_OPT_STATS` for the two timed Lumen processes and rejects any runtime
-optimizer invocation. Image generation runs in a separate process.
+Use `--level size` or `--level none` to change the optimization level from its `speed` default. Use
+`--only nbody` for one workload. The latter prepends the suite's `ONLY` selector. The runner clears
+inherited `LUMEN_*` environment overrides for each child and rotates engine order between rounds. It
+rejects any use of the runtime optimizer. Compilation runs in a separate process.
 
 ## Reading the result
 
@@ -52,25 +45,17 @@ Each case runs for at least 1.5 seconds and at least three inner rounds. The
 script reports the best milliseconds per iteration. The runner takes the best
 time for each engine and case across the requested outer rounds. It rejects
 missing, duplicated, non-finite, inconsistent or mismatched results. The JSON
-includes the input hash, every sample, the values, image size, compiler process
-wall time and native entry counts. Compilation and startup are outside the
+includes the input hash, every sample, the values, the sizes of the object and the executable,
+and the wall time of the compiler process. Compilation and startup are outside the
 script's timing loop.
 
 Speedup is QuickJS-ng time divided by Lumen time. The overall score is the
 geometric mean of the per-case ratios. A score above 1 means Lumen is faster
 on this suite overall. `--require-faster` returns a failing exit status if
-either score is at most 1. It also compiles and runs every case in isolation
-after the timed rounds. Each must return its original result, install code
-and enter a native function. The `isolated_native` JSON field contains these
-additional checks. This detects a case running entirely in bytecode even
-when the full suite enters native code elsewhere. A guard may still resume
-briefly in bytecode without retiring the function. Entry counts cannot
-measure the fraction of time spent in native code.
+either score is at most 1.
 
 A win on the geometric mean can include individual losses. Run on a quiet
-machine and repeat to check close results. Set `LUMEN_VM_JIT_LOG=1` when
-running the example's `compile` command directly to diagnose functions
-omitted by bytecode serialization or native lowering.
+machine and repeat to check close results.
 
 ## Focused checks
 
@@ -86,37 +71,10 @@ cargo test --locked -p lumen-vm --test fold --test jit
 cargo test --locked -p lumen-js --test js_image
 ```
 
-To check all four AOT levels, build one test executable and launch it in
-a fresh process per level. This keeps the code under test fixed even when
-another checkout operation changes sources between runs. Start with
-`LUMEN_NO_JIT` unset. On the benchmark machine, the four runs together
-took about four seconds after the build.
-
-```powershell
-$built = cargo test --locked -p lumen-js --test js_image --no-run --message-format=json-render-diagnostics
-if ($LASTEXITCODE) { throw "Image test build failed" }
-$test = $built | ForEach-Object { $_ | ConvertFrom-Json } |
-    Where-Object { $_.target.name -eq "js_image" -and $_.executable }
-if (-not $test.executable) { throw "Missing js_image test" }
-$oldLevel = $env:LUMEN_OPT_LEVEL
-$oldMode = $env:LUMEN_VM_JIT
-try {
-    $env:LUMEN_VM_JIT = "aot-only"
-    foreach ($level in "fast", "balanced", "speed", "size") {
-        $env:LUMEN_OPT_LEVEL = $level
-        & $test.executable
-        if ($LASTEXITCODE) { throw "Failed at $level" }
-    }
-} finally {
-    $env:LUMEN_OPT_LEVEL = $oldLevel
-    $env:LUMEN_VM_JIT = $oldMode
-}
-```
-
 With the release executables already built, a single workload takes
-about five seconds plus startup and image compilation. It is useful for
+about five seconds plus startup and compilation. It is useful for
 diagnosis. The full two-round comparison spends at least 126 seconds
-timing the engines and another 21 seconds checking isolated workloads.
+timing the engines.
 
 ```powershell
 python -B scripts/bench-engines/compare-aot.py $bench --qjs target/ir-qjs-build/qjs.exe --only entities --rounds 1
@@ -129,7 +87,7 @@ other languages.
 cargo test --workspace --locked --profile ci --exclude test262-runner --exclude node-compat-runner --no-fail-fast
 ```
 
-## Release comparison
+## Release comparison with native images
 
 Two rounds on Windows 11, Ryzen 9 5900X, Rust 1.98.0 and QuickJS-ng
 0.18.0 on 16 December 2026. Other builds were active on the machine.
@@ -166,20 +124,19 @@ the best milliseconds per iteration in that run. Lower times are better.
 
 Source SHA-256 is `439c00bee6dc2fad262f48c261f91dad81d903129a97799609ed905ad8d6de41`.
 
-## Native image compilation
+## Image compilation
 
-Use the [Rust timing example](../crates/lumen-js/examples/image_compile_time.rs)
-to separate parsing and bytecode generation from the native image build.
-The source is read once outside the timed section. The example runs two
-warmups and eleven timed builds, checking for a native image after each
-build. It does not execute the program.
+The [Rust timing example](../crates/lumen-js/examples/image_compile_time.rs) measures a
+[precompiled image](aot.md): parsing and encoding the script, then writing the image. The source is read
+once outside the timed section. The example runs two warmups and eleven timed builds. It does not
+execute the program.
 
 ```powershell
 cargo build --locked --release -p lumen-js --example image_compile_time
-$env:LUMEN_OPT_LEVEL = "size"
 target/release/examples/image_compile_time.exe $bench
-Remove-Item Env:LUMEN_OPT_LEVEL
 ```
+
+The tables below are from an earlier version, which also built machine code into the image.
 
 On the machine above we used the same example source and release settings
 for main (`91100715`, default policy) and the four levels. Times below are

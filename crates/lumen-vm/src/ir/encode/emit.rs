@@ -5,7 +5,7 @@ use super::rewrite::{regs_mut, Work};
 use super::{Handled, Placed, Target};
 use crate::bytecode::{self as bc, Lang};
 use crate::ir::infer::Types;
-use crate::ir::{Const, FuncId, Function, Number, Op, Operand, Reg, Rules, Type};
+use crate::ir::{Const, FuncId, Function, Number, Op, Operand, Reg, Results, Rules, Type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 
@@ -124,8 +124,22 @@ impl<L: Lang> Out<'_, L> {
     /// registers are those [`Out::known`] takes.
     pub fn unplaced(&self) -> &Op { &self.w.f.code[self.at].op }
 
-    /// The operation before the one in progress, with the registers of [`Out::unplaced`].
-    pub fn previous(&self) -> Option<&Op> { Some(&self.w.f.code[self.at.checked_sub(1)?].op) }
+    /// Whether register `r` of [`Out::unplaced`] holds the result of a call that comes right before,
+    /// with only copies of that result in between, and nothing reads the result after the operation.
+    /// The operation itself writes `into`.
+    pub fn fresh_result(&self, mut r: Reg, into: Reg) -> bool {
+        for before in self.w.f.code[..self.at].iter().rev() {
+            if r != into && self.live.out[self.at].iter().any(|kept| kept == r) {
+                return false;
+            }
+            match &before.op {
+                Op::Copy { dst, src } if *dst == r => r = *src,
+                Op::Call { results: Results::To { first, count: 1 }, .. } => return *first == r,
+                _ => return false,
+            }
+        }
+        false
+    }
 
     /// Whether the iterator of the operation being written has a register for its position behind it
     /// (see [`Target::steps`]).
