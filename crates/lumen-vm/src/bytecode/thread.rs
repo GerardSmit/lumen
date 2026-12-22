@@ -808,7 +808,7 @@ pub(super) fn call_at<L: Lang>(
 }
 
 /// Run the frame at `stop` to its end in the interpreter, from where the innermost frame is.
-fn interpret<L: Lang>(
+pub(super) fn interpret<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
     stop: usize,

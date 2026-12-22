@@ -2295,6 +2295,45 @@ pub(crate) fn count_call(fb: &mut FunctionBuilder, lang: IrValue, due: Block) {
     fb.store_with(MemKind::I32, lang, next, at, flags);
 }
 
+/// What the function object at `gc` keeps of its code and environment. To `miss` when it is of
+/// another kind, unless that is known.
+#[cfg(feature = "jit")]
+fn user_callable(fb: &mut FunctionBuilder, gc: IrValue, miss: Option<Block>) -> IrValue {
+    let call = crate::value::GC_VALUE_OFFSET + std::mem::offset_of!(Object, call);
+    if let Some(miss) = miss {
+        let kind = fb.load_with(MemKind::I32U8, gc, call as i32, super::mem::obj());
+        let user = cmp_imm(fb, IntCC::Eq, Type::I32, kind, i64::from(crate::value::CALLABLE_USER));
+        guard(fb, user, miss);
+    }
+    // `Callable` is `repr(u8)`: what a variant has comes behind its byte, as in a `repr(C)` struct.
+    let at = call + std::mem::align_of::<Box<crate::value::UserCallable>>();
+    fb.load_with(PTR_MEM, gc, at as i32, super::mem::obj())
+}
+
+/// `FunctionSpec::closure`: what `direct_closure` keeps in the function object at `gc`.
+#[cfg(feature = "jit")]
+pub(crate) fn function_closure(fb: &mut FunctionBuilder, gc: IrValue, miss: Option<Block>) -> Option<IrValue> {
+    let user = user_callable(fb, gc, miss);
+    let direct = std::mem::offset_of!(crate::value::UserCallable, direct);
+    let closure = fb.load_with(PTR_MEM, user, direct as i32, super::mem::obj());
+    if let Some(miss) = miss {
+        let known = cmp_imm(fb, IntCC::Ne, PTR, closure, 0);
+        guard(fb, known, miss);
+    }
+    Some(closure)
+}
+
+/// `FunctionSpec::scope`: the address of the environment of the function object at `gc`, one that has a
+/// closure.
+#[cfg(feature = "jit")]
+pub(crate) fn function_scope(fb: &mut FunctionBuilder, gc: IrValue) -> IrValue {
+    let user = user_callable(fb, gc, None);
+    let env = fb.load_with(PTR_MEM, user, std::mem::offset_of!(crate::value::UserCallable, env) as i32, super::mem::obj());
+    let past = lumen_vm::bytecode::jit::rc_value::<std::cell::RefCell<crate::interpreter::Scope>>();
+    let at = bin_imm(fb, BinaryOp::Iadd, PTR, env, past);
+    if PTR == Type::I64 { at } else { fb.convert(ConvOp::Uext, Type::I64, at) }
+}
+
 /// Branch to `miss` unless the cache of the name the instruction at `pc` of `p` names holds. The
 /// first of `words` is the environment of the function.
 #[cfg(feature = "jit")]

@@ -81,7 +81,7 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
 }
 
 /// Whether the instruction at `pc` of `caller` is an ordinary call, not a `new`.
-fn plain_call(caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> bool {
+pub(super) fn plain_call(caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> bool {
     match caller.data.call_site(pc) {
         Some(p) => !matches!(caller.data.chunk().ops[p], crate::bytecode::Op::New(_)),
         // Reading a field calls its getter.
@@ -89,11 +89,11 @@ fn plain_call(caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> bool {
     }
 }
 
-/// `LateFrames::fits`: an ordinary call of a function whose entry builds nothing.
-pub(super) fn late_fits(callee: &lumen_vm::bytecode::Proto<JsLang>, caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> Option<bool> {
+/// `LateFrames::callee`: a function whose entry builds nothing.
+pub(super) fn late_callee(callee: &lumen_vm::bytecode::Proto<JsLang>) -> Option<bool> {
     let flags = callee.data.fn_flags.get();
     let plain = callee.data.ir.as_ref().is_some_and(|f| f.later.is_none()) && flags & (FN_PLAIN | FN_SUSPENDS | FN_DERIVED | FN_CLASS) == FN_PLAIN;
-    (plain && plain_call(caller, pc)).then(|| callee.data.chunk().uses_this())
+    plain.then(|| callee.data.chunk().uses_this())
 }
 
 /// `LateFrames::enter`: what [`enter`] does of a call but for its registers and the count of calls.

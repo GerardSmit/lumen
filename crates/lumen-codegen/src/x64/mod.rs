@@ -100,6 +100,8 @@ pub struct Compiled {
     pub direct_calls: Vec<Reloc>,
     /// Native AOT symbolic-address loads; `offset` identifies the patch field.
     pub symbol_loads: Vec<Reloc>,
+    /// The bytes of the stack that a call of it takes.
+    pub stack: u32,
 }
 
 impl Compiled {
@@ -242,6 +244,7 @@ pub fn compile_owned_aligned(
         relocs,
         direct_calls: Vec::new(),
         symbol_loads,
+        stack: frame.bytes(),
     })
 }
 

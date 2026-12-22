@@ -37,10 +37,12 @@ pub(super) struct Layout {
     pub h_catch: i32,
     pub h_depth: i32,
     pub t_slen: i32,
+    pub t_sptr: i32,
     pub t_top: i32,
     pub t_limit: i32,
     pub t_jtop: i32,
     pub t_jend: i32,
+    pub t_words_end: i32,
     pub t_attention: i32,
     pub t_raw: i32,
     pub t_entry_budget: i32,
@@ -56,6 +58,7 @@ pub(super) struct Layout {
     pub p_max_stack: i32,
     pub p_dentry: i32,
     pub p_dconsts: i32,
+    pub p_words: i32,
     /// `jit::Frame`.
     pub jf_size: i32,
     pub jf_exception: i32,
@@ -96,7 +99,7 @@ fn box_slice_ptr() -> i32 {
 }
 
 /// From an `Rc<T>`'s word to its value, for `T` aligned as `A`.
-fn rc_value<A>() -> i32 {
+pub(super) fn rc_value<A>() -> i32 {
     #[repr(C)]
     struct Probe<A>([A; 0], u8);
     let rc = Rc::new(Probe::<A>([], 0));
@@ -132,10 +135,12 @@ pub(super) fn layout<L: Lang>() -> Layout {
         h_catch: i(offset_of!(Handler, catch_pc)),
         h_depth: i(offset_of!(Handler, stack_depth)),
         t_slen: i(offset_of!(Thread<L>, stack) + offset_of!(Stack<L::Value>, len)),
+        t_sptr: i(offset_of!(Thread<L>, stack) + offset_of!(Stack<L::Value>, ptr)),
         t_top: i(offset_of!(Thread<L>, top)),
         t_limit: i(offset_of!(Thread<L>, limit)),
         t_jtop: i(th_jit + offset_of!(Slab<L>, top)),
         t_jend: i(th_jit + offset_of!(Slab<L>, end)),
+        t_words_end: i(th_jit + offset_of!(Slab<L>, words_end)),
         t_attention: i(offset_of!(Thread<L>, attention)),
         t_raw: i(offset_of!(Thread<L>, raw)),
         t_entry_budget: i(offset_of!(Thread<L>, entry_budget)),
@@ -149,6 +154,7 @@ pub(super) fn layout<L: Lang>() -> Layout {
         p_max_stack: i(offset_of!(Proto<L>, max_stack)),
         p_dentry: i(p_jit + offset_of!(ProtoJit, dentry)),
         p_dconsts: i(p_jit + offset_of!(ProtoJit, dconsts)),
+        p_words: i(p_jit + offset_of!(ProtoJit, on_words)),
         jf_size: i(size_of::<JFrame<L>>()),
         jf_exception: i(offset_of!(JFrame<L>, exception)),
         jf_slots: i(offset_of!(JFrame<L>, slots)),

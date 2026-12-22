@@ -486,6 +486,9 @@ impl Value {
     }
 }
 
+/// The first byte of a [`Callable::User`].
+pub(crate) const CALLABLE_USER: u8 = 3;
+
 /// How an object can be called. Most objects are not callable (`None`). `repr(u8)`: the first
 /// byte is the variant, which native code reads to tell a cell from other objects.
 #[derive(Clone)]
@@ -496,7 +499,7 @@ pub enum Callable {
     /// A native function carrying captured state (see [`NativeClosure`]).
     NativeData(Rc<NativeCallable>),
     /// An interpreted function: its AST plus the lexical environment it closed over.
-    User(Box<UserCallable>),
+    User(Box<UserCallable>) = CALLABLE_USER,
     /// The result of `Function.prototype.bind`.
     Bound(Box<BoundCallable>),
     /// A ShadowRealm wrapped function: `target` is a callable inside the sub-realm identified by

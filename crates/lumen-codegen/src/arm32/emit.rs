@@ -36,6 +36,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// All of it, with what is pushed.
+    pub fn bytes(&self) -> u32 {
+        4 * self.push_mask.count_ones() + 8 * self.fp_count as u32 + self.size
+    }
+
     pub fn new(alloc: &Allocation, outgoing: u32) -> Result<Frame, String> {
         let mut push_mask: u16 = 1 << 14 | 1 << 11;
         let mut fp_count = 0u8;

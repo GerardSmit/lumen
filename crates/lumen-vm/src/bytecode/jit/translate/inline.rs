@@ -10,11 +10,14 @@ mod memory;
 mod resume;
 mod stretch;
 mod texts;
+mod words;
 
 pub(in crate::bytecode::jit) use stretch::Misses;
 pub(super) use stretch::Stretching;
+pub(super) use words::{signature, OnWords};
 
 use loops::{loops_of, Ends};
+use words::called_on_words;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -126,10 +129,23 @@ struct Body<'a, L: Lang> {
     depth: usize,
     /// The pcs of a stretch of the function's own instructions (see `stretch`).
     own: Option<(usize, usize)>,
+    /// It is all of the function itself, entered on words (see `words`).
+    whole: bool,
     /// The call it runs for, when a frame can be made for it (see `resume`).
     site: Option<Site<'a, L>>,
     /// [`Ways::only`].
     ways: Option<Rc<[bool]>>,
+}
+
+/// What a body is evaluated in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Within {
+    /// Code that makes the call anew when a guard fails.
+    Call,
+    /// A stretch.
+    Stretch,
+    /// One that can be left anywhere in the body, and so can make calls.
+    Points,
 }
 
 /// What [`Tr::run`] evaluates of a callee.
@@ -174,13 +190,14 @@ impl std::fmt::Display for Why {
 }
 
 thread_local! {
-    /// [`leaf_ways`] so far in this compilation, by prototype, call depth and whether in a stretch.
-    static WAYS: std::cell::RefCell<lumen_common::fasthash::FastMap<(usize, usize, bool), Rc<Result<Ways, Why>>>> = Default::default();
+    /// [`leaf_ways`] so far in this compilation, by prototype, call depth and what in.
+    static WAYS: std::cell::RefCell<lumen_common::fasthash::FastMap<(usize, usize, Within), Rc<Result<Ways, Why>>>> = Default::default();
 }
 
 /// Feedback moves on and prototypes go: what [`leaf_ways`] found holds for one compilation.
 pub(super) fn forget_ways() {
     WAYS.with_borrow_mut(|w| w.clear());
+    words::forget();
 }
 
 /// The call of a [`Body`], and the registers of the calling one at it.
@@ -197,7 +214,12 @@ struct Site<'a, L: Lang> {
 impl<L: Lang> Body<'_, L> {
     /// Whether the interpreter can go on in the middle of it.
     fn resumes(&self) -> bool {
-        self.own.is_some() || self.site.as_ref().is_some_and(|s| s.up.resumes())
+        self.own.is_some() || self.whole || self.site.as_ref().is_some_and(|s| s.up.resumes())
+    }
+
+    /// Whether its instructions are the function's own: one that does not evaluate ends evaluation.
+    fn itself(&self) -> bool {
+        self.own.is_some() || self.whole
     }
 }
 
@@ -383,7 +405,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return None;
         }
         let q = self.p.jit.callee_at(pc)?;
-        let ways = leaf_ways(q, 0, false);
+        let ways = leaf_ways(q, 0, Within::Call);
         if crate::bytecode::jit::log_enabled() {
             let how = match &*ways {
                 Ok(Ways { only: None, .. }) => "runs in place".into(),
@@ -403,11 +425,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let recv = (L::CALL_RECEIVER && a > 0).then_some(Iv::Reg(a - 1));
         let args = (0..nargs).map(|k| Iv::Reg(a + 1 + k)).collect();
         let (upvals, words, bails) = (Some(self.upvals_of(closure)), Some(Bound::At(words)), Cell::new(bail));
-        let Ok(ways) = &*leaf_ways(q, 0, false) else {
+        let Ok(ways) = &*leaf_ways(q, 0, Within::Call) else {
             self.fb.jump(bail, &[]);
             return;
         };
-        let body = Body { q, recv, args, upvals, only: None, made: None, words, bail: bails, depth: 0, own: None, site: None, ways: ways.only.clone() };
+        let body = Body { q, recv, args, upvals, only: None, made: None, words, bail: bails, depth: 0, own: None, whole: false, site: None, ways: ways.only.clone() };
         let entry = State::new(q.max_stack as usize);
         let mut budget = MAX_TREE_WORDS.saturating_sub(ways.words);
         if let Some((v, s)) = self.walk(&body, entry, &mut budget) {
@@ -441,7 +463,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return false;
         }
         let Some(q) = self.closure_made(a + 1) else { return false };
-        let refused = leaf_refusal(q, 1, false);
+        let refused = leaf_refusal(q, 1, Within::Call);
         if crate::bytecode::jit::log_enabled() {
             let how = refused.as_ref().map_or("runs in place".into(), |why| why.to_string());
             eprintln!("[vm-jit] {}@{pc}: walk of {} {how}", &*self.p.name, &*q.name);
@@ -738,6 +760,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             bail: Cell::new(bail),
             depth: 1,
             own: None,
+            whole: false,
             site: None,
             ways: None,
         };
@@ -824,7 +847,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// as one (`Tr::looped`), so every way into an instruction is known when evaluation reaches it.
     fn region(&mut self, body: &Body<'_, L>, (first, end): (usize, usize), head: Option<usize>, entry: State, budget: &mut usize) -> Ends {
         let q = body.q;
-        let own = body.own.is_some();
+        let (own, itself) = (body.own.is_some(), body.itself());
         let loops = if own || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
         let holes: Vec<usize> = self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect();
         let mut pending: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
@@ -834,7 +857,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let mut cur = Some(entry);
         let mut at = first;
         loop {
-            if own {
+            if itself {
                 self.stretch.begin(at);
             }
             let mut edges = pending.remove(&at).unwrap_or_default();
@@ -875,10 +898,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             let flow = state.and_then(|mut s| {
                 let i = q.insn(at)?;
-                if own {
+                if itself {
                     s.last = at;
                 }
-                let before = (!own).then(|| (self.fb.mark(), self.stretch.kept(), body.bail.get()));
+                let before = (!itself).then(|| (self.fb.mark(), self.stretch.kept(), body.bail.get()));
                 let flow = self.leaf_step(body, &mut s, at, i, budget);
                 if flow.is_none() {
                     if let Some((mark, kept, bail)) = before {
@@ -887,7 +910,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         self.stretch.back_to(kept);
                         body.bail.set(bail);
                     }
-                    if own {
+                    if itself {
                         self.stretch.fail(at);
                     } else {
                         crate::bytecode::jit::log_with(|| format!("{}: {:?} at {at} does not run in place", q.name, i.op().ok_or(i.opcode())));
@@ -898,7 +921,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 Some((flow?, s, i))
             });
-            if own && self.stretch.stuck() {
+            if itself && self.stretch.stuck() {
                 break;
             }
             let mut to = |t: usize, way: (Block, State)| {
@@ -1029,7 +1052,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// the way given up, when there cannot be one.
     fn ready(&mut self, body: &Body<'_, L>, mut s: State, at: usize) -> Option<State> {
         if s.fresh && self.point(body, &mut s, at).is_none() {
-            if body.own.is_some() {
+            if body.itself() {
                 self.stretch.fail(at);
             }
             if !self.fb.is_filled() {
@@ -1057,7 +1080,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         edges.iter_mut().for_each(|(_, s)| s.renew());
         let Some(apart) = self.merges(body, &mut edges, at) else {
-            if body.own.is_some() {
+            if body.itself() {
                 self.stretch.unjoined(at);
             }
             for (b, _) in edges {
@@ -1260,6 +1283,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let v = match L::jit_entry_reg(body.q.whole(), r, body.args.len()) {
             EntryReg::Arg(k) => *body.args.get(k)?,
             EntryReg::Receiver => body.recv?,
+            // The entry of the function made sure.
+            EntryReg::ReceiverTagged(_) if body.whole => body.recv?,
             EntryReg::ReceiverTagged(tag) => {
                 let v = body.recv?;
                 let ok = self.iv_tag_is(v, tag)?;
@@ -1654,6 +1679,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     Some(GlobalAt::Word(w)) => Iv::Word(w, words),
                     Some(GlobalAt::At(p, o)) => {
                         self.global_at(p);
+                        // Another read of it may be of another value.
+                        let p = self.fb.func.const_bits(p).map_or(p, |at| self.fb.iconst_unique(PTR, at as i64));
                         Iv::Mem(p, o)
                     }
                     None => {
@@ -1705,7 +1732,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         let words = L::JIT_FIELD.map(|f| f.words).filter(|w| w.layout.word_size == 8);
                         let v = match words.and_then(|words| Some((words, words.word?))) {
                             // SAFETY: `k` is a live value.
-                            Some((words, word)) => Iv::Word(self.i64c(unsafe { word(std::ptr::from_ref(k).cast()) } as i64), words),
+                            Some((words, word)) => {
+                                let w = self.i64c(unsafe { word(std::ptr::from_ref(k).cast()) } as i64);
+                                self.on_words.stay.push(w);
+                                Iv::Word(w, words)
+                            }
                             None => Iv::Mem(self.ptrc(copy.as_ptr() as i64), 0),
                         };
                         self.consts_used.push(super::Const { of: q, k: i.du(), at: copy });
@@ -2030,7 +2061,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 (NativeUse::Each(op), &[f, ..]) if args.len() == 1 + usize::from(op == EachOp::Fold) => {
                     let (first, takes) = (args.get(1).copied(), 2 + args.len());
                     let e = match f {
-                        Iv::Fn(f) => self.enter_made(f, body.depth + 1, takes, budget)?,
+                        Iv::Fn(f) => self.enter_made(f, (body.depth + 1, Within::Stretch), takes, budget)?,
                         f => self.enter_known(body, at, f, takes, budget)?,
                     };
                     self.element_walk(body, s, at, op, e, recv?, first, budget)?
@@ -2089,14 +2120,40 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Some(known) => known.function(),
                 None => q.jit.callee_at(at)?,
             };
-            let site = site(s);
-            self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?
+            if !self.calls(body) || !called_on_words(q, at, nargs, r) {
+                let site = site(s);
+                self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?
+            } else {
+                // One in place that keeps failing is called.
+                let before = (!self.stretch.wider()).then(|| (self.fb.mark(), self.stretch.kept(), s.clone(), *budget));
+                let placed = before.and_then(|(mark, kept, state, left)| {
+                    let site = site(s);
+                    let v = self.in_place(body, s, at, r, callee, recv, args.clone(), Some(site), budget);
+                    if v.is_none() {
+                        self.fb.abandon(mark);
+                        self.stretch.back_to(kept);
+                        self.stretch.unstick();
+                        body.bail.set(bail);
+                        (*s, *budget) = (state, left);
+                    }
+                    v
+                });
+                match placed {
+                    Some(v) => v,
+                    None => return self.call_words(body, s, words::Call { at, i, to: r, callee, recv, args }),
+                }
+            }
         };
         for k in a + 1..=a + nargs {
             *s.env.get_mut(k)? = Slot::Unknown;
         }
         Self::set(s, a, if c == 1 { Iv::Nil } else { v })?;
         Some(Flow::Next)
+    }
+
+    /// Whether instructions of `body` can make calls.
+    fn calls(&self, body: &Body<'_, L>) -> bool {
+        self.stretch.on && self.stretch.turning == 0 && !self.aot && body.resumes()
     }
 
     /// The value of the call that the instruction at `at` of `body` makes of `callee`, whose prototype
@@ -2108,10 +2165,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     ) -> Option<Iv> {
         let (q, bail) = (body.q, body.bail.get());
         let (word, mask) = L::JIT_FRAME.and_then(|f| f.inline)?;
-        if body.depth + 1 >= MAX_DEPTH {
+        let (mut b, mut twice) = (body, std::ptr::eq(body.q, r));
+        while let Some(site) = &b.site {
+            b = site.up;
+            twice |= std::ptr::eq(b.q, r);
+        }
+        if twice && r.on_words || body.depth + 1 >= MAX_DEPTH {
             return None;
         }
-        let found = leaf_ways(r, body.depth + 1, self.stretch.on && site.is_some());
+        let within = match site {
+            Some(_) if self.calls(body) => Within::Points,
+            Some(_) if self.stretch.on => Within::Stretch,
+            _ => Within::Call,
+        };
+        let found = leaf_ways(r, body.depth + 1, within);
         let ways = match found.as_ref() {
             Ok(ways) if ways.words <= *budget => ways,
             Ok(ways) => {
@@ -2137,6 +2204,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 bail: Cell::new(bail),
                 depth: body.depth + 1,
                 own: None,
+                whole: false,
                 site,
                 ways: ways.only.clone(),
             };
@@ -2186,6 +2254,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             bail: Cell::new(bail),
             depth: body.depth + 1,
             own: None,
+            whole: false,
             site,
             ways: ways.only.clone(),
         };
@@ -2220,7 +2289,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return self.word_call(body, s, at, f, Some(obj), &[]);
         }
         let r = body.q.jit.callee_at(last)?;
-        leaf_ways(r, body.depth + 1, false).as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
+        leaf_ways(r, body.depth + 1, Within::Call).as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
         let addr = self.value_addr(obj, fs.tags, body.bail.get())?;
         let cells = body.q.ic(i.ic());
         let f = getter(&mut self.fb, cells, addr, body.bail.get())?;
@@ -3313,14 +3382,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
 /// What of `q` [`Tr::run`] may evaluate at call depth `depth`: all that feedback saw run, or at
 /// least its usual ways to a return.
-fn leaf_ways<L: Lang>(q: &Frozen<L>, depth: usize, stretch: bool) -> Rc<Result<Ways, Why>> {
-    let key = (std::ptr::from_ref(q) as usize, depth, stretch);
+fn leaf_ways<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Rc<Result<Ways, Why>> {
+    let key = (std::ptr::from_ref(q) as usize, depth, within);
     if let Some(known) = WAYS.with_borrow(|w| w.get(&key).cloned()) {
         return known;
     }
-    let ways = Rc::new(match leaf_refusal(q, depth, stretch) {
+    let ways = Rc::new(match leaf_refusal(q, depth, within) {
         None => Ok(Ways { words: q.code.len(), only: None }),
-        Some(why) => usual_ways(q, depth, stretch).ok_or(why),
+        Some(why) => usual_ways(q, depth, within).ok_or(why),
     });
     WAYS.with_borrow_mut(|w| w.insert(key, ways.clone()));
     ways
@@ -3328,7 +3397,7 @@ fn leaf_ways<L: Lang>(q: &Frozen<L>, depth: usize, stretch: bool) -> Rc<Result<W
 
 /// The short ways from the entry of `q` to its returns that evaluate, when most of its calls take
 /// them: what a function does that finds its work done before.
-fn usual_ways<L: Lang>(q: &Frozen<L>, depth: usize, stretch: bool) -> Option<Ways> {
+fn usual_ways<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<Ways> {
     if q.vararg || q.bind {
         return None;
     }
@@ -3351,7 +3420,7 @@ fn usual_ways<L: Lang>(q: &Frozen<L>, depth: usize, stretch: bool) -> Option<Way
             Some(t) => vec![t],
             None => analyze::flow(q, at, &i).0.into_iter().collect(),
         };
-        if to.iter().any(|&t| t <= at) || op_refusal(q, at, i, depth, stretch).is_some() {
+        if to.iter().any(|&t| t <= at) || op_refusal(q, at, i, depth, within).is_some() {
             continue;
         }
         let share = 1.0 / to.len().max(1) as f32;
@@ -3389,10 +3458,17 @@ fn usual_ways<L: Lang>(q: &Frozen<L>, depth: usize, stretch: bool) -> Option<Way
 /// Why `q` is not a body [`Tr::inline_leaf`] may evaluate at call depth `depth` (short,
 /// jumping only forward, made of the ops it knows on every way branch feedback has seen taken,
 /// calling only math functions and such bodies; more in a stretch); `None` when it is.
-fn leaf_refusal<L: Lang>(q: &Frozen<L>, depth: usize, stretch: bool) -> Option<Why> {
+fn leaf_refusal<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<Why> {
     if q.vararg || q.bind || q.code.len() > MAX_WORDS {
         return Some(Why::Long(q.code.len()));
     }
+    body_refusal(q, within, |at, i, within| op_refusal(q, at, i, depth, within))
+}
+
+/// Why the body of `q` does not evaluate in `within`, where `refusal` says that of the instruction at
+/// a pc.
+fn body_refusal<L: Lang>(q: &Frozen<L>, within: Within, refusal: impl Fn(usize, crate::bytecode::Insn, Within) -> Option<Why>) -> Option<Why> {
+    let loops = if within == Within::Call { None } else { loops_of(q) };
     let mut live = vec![false; q.code.len() + 1];
     live[0] = true;
     let (mut at, mut returns) = (0, false);
@@ -3406,11 +3482,14 @@ fn leaf_refusal<L: Lang>(q: &Frozen<L>, depth: usize, stretch: bool) -> Option<W
         if i.op() == Some(Op::Return) {
             returns = true;
         } else if i.op() == Some(Op::JumpBack) {
-            if !stretch || loops_of(q).is_none() {
+            if loops.is_none() {
                 return Some(Why::Back(at));
             }
-        } else if let Some(why) = op_refusal(q, at, i, depth, stretch) {
-            return Some(why);
+        } else {
+            let looped = loops.iter().flatten().any(|&(h, end)| (h..end).contains(&at));
+            if let Some(why) = refusal(at, i, if looped { within.min(Within::Stretch) } else { within }) {
+                return Some(why);
+            }
         }
         if let Some(t) = made_past(q, at, &i) {
             if t <= at || t >= live.len() {
@@ -3469,7 +3548,8 @@ fn no_number<L: Lang>(q: &Frozen<L>, at: usize, r: usize, sums: usize) -> bool {
 }
 
 /// Why instruction `i` at `at` of `q` cannot be evaluated on values at call depth `depth`.
-fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth: usize, stretch: bool) -> Option<Why> {
+fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth: usize, within: Within) -> Option<Why> {
+    let stretch = within != Within::Call;
     match i.op() {
         Some(Op::Jump | Op::JumpX) => {}
         // It is no operation on numbers.
@@ -3487,10 +3567,13 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
                 let Some(r) = q.jit.callee_at(at) else {
                     return Some(Why::Callees(at));
                 };
+                if within == Within::Points && called_on_words(q, at, i.b() - 1, r) {
+                    return None;
+                }
                 if depth + 1 >= MAX_DEPTH || std::ptr::eq(r, q) {
                     return Some(Why::Deep(at));
                 }
-                let ways = leaf_ways(r, depth + 1, stretch);
+                let ways = leaf_ways(r, depth + 1, within);
                 if ways.is_err() {
                     return Some(Why::Calls((*r.name).into(), at, ways));
                 }

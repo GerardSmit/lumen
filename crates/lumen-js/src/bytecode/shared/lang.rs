@@ -1124,10 +1124,19 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     const JIT_LATE: Option<lumen_vm::bytecode::jit::LateFrames<Self>> = Some(lumen_vm::bytecode::jit::LateFrames {
-        fits: super::native_call::late_fits,
+        callee: super::native_call::late_callee,
+        site: super::native_call::plain_call,
         count: super::emit::layout::count_call,
         enter: super::native_call::enter_late,
     });
+
+    #[cfg(feature = "jit")]
+    const JIT_FUNCTION: Option<lumen_vm::bytecode::jit::FunctionSpec> = Some(lumen_vm::bytecode::jit::FunctionSpec {
+        closure: super::emit::layout::function_closure,
+        scope: super::emit::layout::function_scope,
+    });
+
+    const YIELD_ANYWHERE: bool = false;
 
     #[inline]
     #[cfg(feature = "jit")]

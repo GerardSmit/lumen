@@ -43,6 +43,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// All of it, with the return address and the caller's frame pointer.
+    pub fn bytes(&self) -> u32 {
+        16 + self.size
+    }
+
     pub fn new(
         alloc: &Allocation,
         outgoing: u32,

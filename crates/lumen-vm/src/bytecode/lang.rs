@@ -1042,6 +1042,9 @@ pub trait Lang: Sized + 'static {
     /// without consuming or producing a bytecode value. Languages that
     /// don't schedule threads pay no per-call dispatch cost.
     const YIELD_AT_POLL: bool = false;
+    /// What a function called by a coroutine runs may suspend it: native code makes no such call on
+    /// the native stack.
+    const YIELD_ANYWHERE: bool = true;
     /// A loop backedge whose tier counter is due (about every thousand turns of a loop the
     /// interpreter runs, every `SAFEPOINT_BUDGET` turns of a native loop) with
     /// [`Lang::SAFEPOINTS`], or any backedge while `attn::POLL` is raised in
@@ -1271,6 +1274,10 @@ pub trait Lang: Sized + 'static {
     /// [`Lang::JIT_FRAME`]); `None`: it is told of each.
     #[cfg(feature = "jit")]
     const JIT_LATE: Option<crate::bytecode::jit::LateFrames<Self>> = None;
+    /// How native code enters a function on words, in place of the registers of a frame (needs
+    /// [`Lang::JIT_LATE`] and an encoding of eight bytes in [`Lang::JIT_FIELD`]); `None`: it never does.
+    #[cfg(feature = "jit")]
+    const JIT_FUNCTION: Option<crate::bytecode::jit::FunctionSpec> = None;
     /// The first word of what [`Lang::jit_bind`] would give for the innermost frame's function.
     #[cfg(feature = "jit")]
     fn jit_scope(&self) -> u64 {

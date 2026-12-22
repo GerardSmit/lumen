@@ -80,7 +80,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// The body of the unmade function `f`, if it runs in place for `nargs` arguments.
-    pub(super) fn enter_made(&mut self, f: usize, depth: usize, nargs: usize, budget: &mut usize) -> Option<Entry<'a, L>> {
+    pub(super) fn enter_made(&mut self, f: usize, (depth, within): (usize, Within), nargs: usize, budget: &mut usize) -> Option<Entry<'a, L>> {
         let made = &self.stretch.fns[f];
         // SAFETY: the unit has the functions evaluated.
         let q: &'a Frozen<L> = unsafe { &*made.f.cast() };
@@ -88,7 +88,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if matches!(L::jit_entry_reg(q.whole(), 0, nargs), EntryReg::Unknown) {
             return None;
         }
-        let found = leaf_ways(q, depth, true);
+        let found = leaf_ways(q, depth, within);
         let ways = found.as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
         *budget -= ways.words;
         self.inlined.push(q);
@@ -103,7 +103,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if depth >= super::MAX_DEPTH || matches!(L::jit_entry_reg(q.whole(), 0, nargs), EntryReg::Unknown) {
             return None;
         }
-        let found = leaf_ways(q, depth, true);
+        let found = leaf_ways(q, depth, Within::Stretch);
         let ways = found.as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
         let words = self.bind_known(known)?;
         *budget -= ways.words;
@@ -115,9 +115,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// The call `site` of the unmade function `f`.
     pub(super) fn made_call(&mut self, s: &mut State, f: usize, recv: Option<Iv>, args: Vec<Iv>, site: Site<'_, L>, budget: &mut usize) -> Option<Iv> {
         let depth = site.up.depth + 1;
-        let e = self.enter_made(f, depth, args.len(), budget)?;
+        let within = if self.calls(site.up) { Within::Points } else { Within::Stretch };
+        let e = self.enter_made(f, (depth, within), args.len(), budget)?;
         let bail = Cell::new(site.up.bail.get());
-        let inner = Body { q: e.q, recv, args, upvals: None, only: e.captured, made: e.made, words: e.words, bail, depth, own: None, site: Some(site), ways: e.only };
+        let inner = Body { q: e.q, recv, args, upvals: None, only: e.captured, made: e.made, words: e.words, bail, depth, own: None, whole: false, site: Some(site), ways: e.only };
         self.descend(&inner, s, budget)
     }
 
@@ -240,8 +241,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// Whether a value read at `at` of `body` or later, there or in the functions it runs for, is
     /// one that only the place it was read from keeps.
     fn borrows(&mut self, body: &Body<'_, L>, s: &State, at: usize) -> bool {
-        let mut todo = Vec::new();
-        let (mut b, mut env, mut pc, mut result) = (body, &s.env, at, None);
+        let Some(all) = self.read_later(body, s, at, None, &[]) else { return true };
+        all.iter().any(|v| match *v {
+            Iv::Word(w, _) => !self.stays(s, w),
+            Iv::Mem(p, _) => p != self.upvals,
+            _ => false,
+        })
+    }
+
+    /// The values read at `at` of `body` or later, there or in the functions it runs for, and `more`,
+    /// but not `result`, the register that the instruction before writes. For one that was not made that
+    /// is what it is of; `None` when one is not known.
+    pub(super) fn read_later(&mut self, body: &Body<'_, L>, s: &State, at: usize, result: Option<usize>, more: &[Iv]) -> Option<Vec<Iv>> {
+        let mut todo = more.to_vec();
+        let (mut b, mut env, mut pc, mut result) = (body, &s.env, at, result);
         loop {
             let mut live = self.live_at(b, pc);
             if let Some(a) = result {
@@ -257,26 +270,23 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             todo.push(site.callee);
             (b, env, pc, result) = (site.up, &site.env, site.pc + site.len, Some(site.a));
         }
-        let mut seen: Vec<Iv> = Vec::new();
+        let (mut seen, mut all): (Vec<Iv>, Vec<Iv>) = (Vec::new(), Vec::new());
         while let Some(v) = todo.pop() {
             if seen.iter().any(|x| x.same(v)) {
                 continue;
             }
             seen.push(v);
-            match s.now(v) {
-                Some(Iv::Reg(_) | Iv::Nil | Iv::Num(_) | Iv::Bool(_) | Iv::List(_)) => {}
-                Some(Iv::Mem(p, _)) if p == self.upvals => {}
-                Some(Iv::Word(w, _)) if self.fb.func.const_bits(w).is_some_and(|w| self.unit.is_captured(w)) => {}
-                Some(Iv::Rec(r)) => todo.extend(&self.stretch.records[r].fields),
-                Some(Iv::Fn(f)) => todo.extend(&self.stretch.fns[f].upvals),
-                Some(Iv::Cell(c)) => match s.cells.get(c) {
-                    Some(&Slot::Val(v)) => todo.push(v),
-                    _ => return true,
+            match s.now(v)? {
+                Iv::Rec(r) => todo.extend(&self.stretch.records[r].fields),
+                Iv::Fn(f) => todo.extend(&self.stretch.fns[f].upvals),
+                Iv::Cell(c) => match s.cells.get(c)? {
+                    Slot::Val(v) => todo.push(*v),
+                    _ => return None,
                 },
-                Some(Iv::Word(..) | Iv::Mem(..)) | None => return true,
+                v => all.push(v),
             }
         }
-        false
+        Some(all)
     }
 
     /// The word of `v` with a reference of its own; the object, if it was not made, is made.
@@ -398,7 +408,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// Whether the word `w` holds a counted handle, and its bits for the handle; to `miss` for a value
     /// whose copy takes more than a count.
-    fn handle_in(&mut self, words: PackFns, w: V, miss: Block) -> Option<(V, V)> {
+    pub(super) fn handle_in(&mut self, words: PackFns, w: V, miss: Block) -> Option<(V, V)> {
         let lay = words.layout;
         let rc = self.spec.rc?.tags;
         if let Some(counted) = self.word_holds_handle(lay, w) {
@@ -598,6 +608,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             bail: Cell::new(bail),
             depth,
             own: None,
+            whole: false,
             // The native's frame is between them.
             site: None,
             ways: e.only,

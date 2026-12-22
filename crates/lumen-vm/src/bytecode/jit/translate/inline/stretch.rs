@@ -10,7 +10,8 @@ use super::made::ROOM_CLASS;
 use super::resume::Point;
 use crate::bytecode::jit::profile::note_new_way;
 use crate::bytecode::jit::{
-    improve, leave_out, leaving, lose, settled, steady_guard, unsteady, wider, RecordField, RecordKind, RecordMake, Sample, SequenceSpec, AGAIN_WORD,
+    improve, leave_out, leave_out_on_words, leaving, lose, settled, steady_guard, unsteady, wider, RecordField, RecordKind, RecordMake, Sample,
+    SequenceSpec, AGAIN_WORD,
 };
 use crate::bytecode::jit::translate::table::seen_elem_path;
 use crate::bytecode::Insn;
@@ -34,7 +35,7 @@ const GENERIC: u64 = 3;
 const LEAF: u64 = 20;
 
 /// How often an instruction is evaluated with failing guards before it no longer is.
-const TRIES: usize = 3;
+pub(super) const TRIES: usize = 3;
 
 /// An object a stretch does not make.
 pub(super) struct Record {
@@ -88,6 +89,10 @@ pub(super) struct Miss {
 /// The guards of all the stretches of one compile, and what else its code tells of itself.
 #[derive(Default)]
 pub(in crate::bytecode::jit) struct Misses {
+    /// The prototype, which its code is the code of.
+    pub(in crate::bytecode::jit) of: Cell<usize>,
+    /// The code is entered on words.
+    pub(in crate::bytecode::jit) on_words: Cell<bool>,
     /// The code was entered at its start, when it was made for that to be known ([`Hints::first`]).
     ///
     /// [`Hints::first`]: crate::bytecode::jit::translate::Hints::first
@@ -276,6 +281,11 @@ impl Stretching {
         self.bails = kept.bails;
     }
 
+    /// What did not evaluate was tried in vain only.
+    pub(super) fn unstick(&mut self) {
+        self.stuck = None;
+    }
+
     /// The instruction at `pc` does not evaluate.
     pub(super) fn fail(&mut self, pc: usize) {
         self.stuck.get_or_insert((pc, false));
@@ -298,15 +308,24 @@ impl Miss {
         (words * WORD_COST) as u64 * GENERIC
     }
 
-    /// The guard failed after effects, in code of `p` at `pc`, whose frame is innermost: when that costs too
+    /// The guard failed after effects, at `pc` of the function whose frame is innermost: when that costs too
     /// much, compile it again with the instruction left out of its stretch.
-    pub(super) fn left<L: Lang>(&self, lang: &mut L, th: &mut crate::bytecode::Thread<L>, p: &Proto<L>, pc: usize) {
+    pub(super) fn left<L: Lang>(&self, lang: &mut L, th: &mut crate::bytecode::Thread<L>, pc: usize) {
+        // SAFETY: the code that runs keeps its prototype.
+        let p = unsafe { &*(self.code.of.get() as *const Proto<L>) };
         if self.polls {
             crate::bytecode::jit::polled(lang, th, p, pc);
             return;
         }
         self.lost.set(self.lost.get() + leaving(p));
-        if !self.code.told.get() && (lose(p, leaving(p), self.times(p)) || unsteady(p)) {
+        let on_words = self.code.on_words.get();
+        if self.code.told.get() || !(lose(p, leaving(p), self.times(p)) || unsteady(p, on_words)) {
+            return;
+        }
+        if on_words {
+            // SAFETY: as above, of its closure.
+            leave_out_on_words(lang, unsafe { &*th.frames.last().unwrap_unchecked().closure }, &self.code);
+        } else {
             leave_out(lang, th, p, &self.code);
         }
     }
@@ -364,14 +383,14 @@ const SHARE: u64 = 16;
 unsafe extern "C" fn unfit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, miss: *const Miss) -> u32 {
     let miss = &*miss;
     miss.count.set(0);
-    let p = &*(*frame).chunk;
+    let p = &*(miss.code.of.get() as *const Proto<L>);
     if miss.code.told.get() {
         return u32::from(settled(p));
     }
     miss.lost.set(miss.lost.get() + Miss::cost(p.code.len()));
-    if lose(p, Miss::cost(p.code.len()), miss.times(p)) || unsteady(p) {
-        let c = &*(*frame).interp;
-        leave_out(&mut *c.lang, &mut *c.th, p, &miss.code);
+    if lose(p, Miss::cost(p.code.len()), miss.times(p)) || unsteady(p, false) {
+        let (lang, th) = helpers::parts(frame);
+        leave_out(lang, th, p, &miss.code);
     }
     0
 }
@@ -451,10 +470,15 @@ unsafe fn another<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: &Ot
     if site.code.told.get() {
         return;
     }
-    let p = &*(*frame).chunk;
+    let p = &*(site.code.of.get() as *const Proto<L>);
     if lose(p, u64::from(site.most) * LEAF, p.jit.widened.get()) && settled(p) && wider(p) {
         site.code.told.set(true);
-        improve(&mut *c.lang, &mut *c.th, p, "another container");
+        if site.code.on_words.get() {
+            crate::bytecode::jit::words::again(&mut *c.lang, frame);
+        } else {
+            let (lang, th) = helpers::parts(frame);
+            improve(lang, th, p, "another container");
+        }
     }
 }
 
@@ -567,6 +591,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             bail: Cell::new(generic),
             depth: 0,
             own: Some((pc, end_pc)),
+            whole: false,
             site: None,
             ways: None,
         };
@@ -613,6 +638,31 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         true
+    }
+
+    /// Evaluate all of the function as `body`, whose ways that return `end` finishes.
+    pub(super) fn evaluate_whole(&mut self, body: &Body<'_, L>, mut end: impl FnMut(&mut Self, Block, State) -> Option<()>) -> Result<(), String> {
+        let lost = (leaving(self.p.whole()) / GENERIC) as usize;
+        self.stretch.most = (self.p.code.len() * WORD_COST / lost.max(1)).max(32) as u32;
+        self.stretch.on = true;
+        let entry = State { fresh: true, ..State::new(self.n()) };
+        for (b, s) in self.run(body, entry, &mut { MAX_CALLEE_WORDS }) {
+            if !self.stretch.stuck() && end(self, b, s).is_none() {
+                self.stretch.fail(self.stretch.step);
+            }
+        }
+        self.stretch.on = false;
+        if let Some((at, unjoined)) = self.stretch.stuck {
+            let op = self.p.insn(at).and_then(|i| i.op());
+            return Err(if unjoined { format!("the ways to {at} do not meet") } else { format!("{op:?} at {at} does not evaluate") });
+        }
+        let none = self.fb.create_block();
+        self.leave_blamed(none, none);
+        if self.fb.is_reached(none) {
+            return Err("a guard has no way on".into());
+        }
+        self.leave_points();
+        Ok(())
     }
 
     /// The instructions each instruction is reached from.
@@ -750,7 +800,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let default_nil = unsafe { *std::ptr::from_ref(&L::Value::default()).cast::<u8>() } == self.spec.nil_tag;
                 !(default_nil && L::JIT_ELEM.is_some() && L::JIT_SEQUENCE.is_some())
             }
-            _ => op_refusal(self.p, pc, i, 0, true).is_some(),
+            _ => op_refusal(self.p, pc, i, 0, Within::Points).is_some(),
         }
     }
 
@@ -797,7 +847,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             another_way: Rc::default(),
             way: None,
             polls: true,
-            code: Rc::new(Misses { told: Cell::new(true), ..Misses::default() }),
+            code: Rc::new(Misses { of: Cell::new(self.p.at() as usize), told: Cell::new(true), ..Misses::default() }),
         });
         let at = Rc::as_ptr(&miss);
         self.pins.push(miss);

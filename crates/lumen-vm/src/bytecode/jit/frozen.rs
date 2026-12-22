@@ -140,6 +140,8 @@ pub(super) struct Frozen<L: Lang> {
     pub entry: usize,
     /// It has native code or is getting it.
     pub native: bool,
+    /// It may have code that is entered on words.
+    pub on_words: bool,
     /// Its loops run in its own code only ([`Lang::jit_apart`]).
     pub apart: bool,
     /// What a compile of it would start from, where that is asked.
@@ -187,6 +189,7 @@ impl<L: Lang> Frozen<L> {
             locked: p.debug.locked(),
             entry: p.jit.dentry.get(),
             native: p.jit.dentry.get() != 0 || p.jit.pending.borrow().is_some(),
+            on_words: super::may_take_words(p),
             apart: false,
             hints: None,
             children: Vec::new(),
@@ -281,6 +284,8 @@ pub(super) struct Seen<L: Lang> {
     pub(super) natives: Vec<NativeSite>,
     pub(super) math: Vec<MathSite>,
     pub(super) callees: Vec<(u32, *const Frozen<L>)>,
+    /// The calls of one function that may have code that is entered on words, by their last word.
+    pub(super) on_words: Vec<u32>,
     pub(super) makers: Vec<(u32, Rc<dyn std::any::Any>)>,
 }
 

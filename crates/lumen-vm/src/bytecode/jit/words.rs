@@ -1,0 +1,327 @@
+//! Functions entered on words ([`Lang::JIT_FUNCTION`]): native code that gets its arguments and gives its
+//! result in registers of the machine, each a word of the language's encoding, and has no register of
+//! its own on the register stack. Of such a call the native frame only says which function it is of and
+//! where it was made. The thread's frame, at slots past those of its caller, is made from that when code
+//! asks for it that is not native ([`helpers::parts`]), and goes when the call returns.
+//!
+//! The function owes its caller the reference of the word it returns. It returns the encoding's hole
+//! when it threw: its native frame has the exception then.
+
+use super::translate::MAX_DEPTH;
+use super::{helpers, hint, Frame, PackFns, Tail};
+use crate::bytecode::lang::Callee;
+use crate::bytecode::run::{builtin, pop_return};
+use crate::bytecode::thread::{self, call_at, Thread};
+use crate::bytecode::{Closure, Lang, Proto};
+
+/// The functions run in place around a call, one in another.
+pub(super) const MOST_PLACES: usize = MAX_DEPTH - 1;
+/// The arguments of a call on words, and the parameters of a function entered so.
+pub(super) const MOST_ARGS: usize = 12;
+pub(super) const MOST_PARAMS: usize = 8;
+
+/// In the word of [`Tail::at`] and [`Tail::late`]: the rest of it is the address of the [`CallSite`].
+pub(super) const ON_WORDS: u64 = 1 << 63;
+
+/// Where the word of the function is that a call is of.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Held {
+    /// [`Tail::func`].
+    Frame,
+    /// [`Tail::places`].
+    Place(usize),
+    /// The code has it for a constant.
+    Known(u64),
+}
+
+/// A call as the code that makes it knows it.
+#[derive(Debug)]
+pub(super) struct Made {
+    pub(super) of: Held,
+    pub(super) pc: u32,
+    /// Where the caller goes on.
+    pub(super) next: u32,
+    /// It is in tail position.
+    pub(super) tail: bool,
+}
+
+/// A call on words.
+#[derive(Debug)]
+pub(super) struct CallSite {
+    /// The calls run in place around it, the outermost first.
+    pub(super) around: Vec<Made>,
+    pub(super) call: Made,
+    /// The words it gives: the function, the receiver and the arguments.
+    pub(super) given: usize,
+    /// Those it gives for [`Tail::places`].
+    pub(super) places: usize,
+    /// The code that makes it has its registers on the stack.
+    pub(super) on_slots: bool,
+}
+
+impl Tail {
+    /// The call that a frame entered on words is of, while the thread does not know of it.
+    fn call(&self) -> Option<*const CallSite> {
+        let word = (self.late as u64) << 32 | self.at as u64;
+        (word & ON_WORDS != 0).then_some((word & !ON_WORDS) as usize as *const CallSite)
+    }
+
+    fn word_of(&self, of: Held) -> u64 {
+        match of {
+            Held::Frame => self.func,
+            Held::Place(k) => self.places[k],
+            Held::Known(w) => w,
+        }
+    }
+}
+
+/// The encoding of the words.
+pub(super) fn words<L: Lang>() -> PackFns {
+    L::JIT_FIELD.expect("a language whose functions are entered on words").words
+}
+
+/// The value that `w` is the word of.
+unsafe fn value<L: Lang>(w: u64) -> L::Value {
+    let mut v = std::mem::MaybeUninit::<L::Value>::uninit();
+    (words::<L>().unpack)(w, v.as_mut_ptr().cast());
+    v.assume_init()
+}
+
+/// The word of `v`, with a reference of its own.
+unsafe fn word<L: Lang>(v: L::Value) -> u64 {
+    (words::<L>().pack)(std::ptr::from_ref(&v).cast())
+}
+
+/// Tell the thread and the language of the call that `f`, a frame entered on words, is of, if they do
+/// not know of it. Those of its caller are innermost.
+pub(super) unsafe fn tell<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: *mut Frame<L>) -> bool {
+    let Some(site) = (*f).tail.call() else { return false };
+    for made in (*site).around.iter().chain([&(*site).call]) {
+        let func = (*f).tail.word_of(made.of);
+        push(lang, th, func, made);
+    }
+    let own = th.frames.last().unwrap_unchecked();
+    (*f).chunk = own.proto();
+    let t = &mut (*f).tail;
+    (t.base, t.site, t.at, t.late) = (own.base as usize, site, 0, 0);
+    true
+}
+
+/// Push the frame of the call `made` of the function of the word `func`, which gives nothing back. Its
+/// registers are empty.
+unsafe fn push<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: u64, made: &Made) {
+    let late = L::JIT_LATE.unwrap_unchecked();
+    let caller = th.frames.last_mut().unwrap_unchecked();
+    caller.pc = made.next;
+    let (from, at, tails) = (caller.proto() as *const Proto<L>, caller.extent as usize + 1, caller.tails + u32::from(made.tail));
+    th.ensure(at + 1);
+    th.stack[at] = value::<L>(func);
+    let Callee::Closure(c) = L::callee(&th.stack[at]) else { unreachable!("a function entered on words") };
+    let c: *const Closure<L> = c;
+    let p: *const Proto<L> = &*(*c).proto;
+    let extent = at + 1 + (*p).max_stack as usize;
+    th.ensure(extent);
+    let handlers = th.handlers.len() as u32;
+    th.frames.push(thread::Frame {
+        closure: c,
+        func: at as u32,
+        base: at as u32 + 1,
+        extent: extent as u32,
+        pc: 0,
+        nvarargs: 0,
+        handlers,
+        want: 0,
+        tails,
+    });
+    (late.enter)(lang, &th.stack[at], &*p, &*from, made.pc as usize);
+}
+
+/// Pop the innermost frame, one of [`push`].
+unsafe fn pop<L: Lang>(lang: &mut L, th: &mut Thread<L>) {
+    let base = th.frames.last().unwrap_unchecked().base as usize;
+    pop_return(lang, th, base, 0);
+}
+
+/// Pop the frames of the calls run in place around the one that `f`, whose own is gone, is of.
+pub(super) unsafe fn leave_around<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: *mut Frame<L>) {
+    for _ in &(*(*f).tail.site).around {
+        pop(lang, th);
+    }
+}
+
+/// The function of `f`, entered on words, returns, and the thread knows of its call.
+pub(super) unsafe extern "C" fn h_leave_words<L: Lang>(f: *mut Frame<L>) {
+    let (lang, th) = helpers::context(f);
+    pop(lang, th);
+    leave_around(lang, th, f);
+}
+
+pub(super) type HLeaveWords<L> = unsafe extern "C" fn(*mut Frame<L>);
+
+/// Make the call `site` as the interpreter does, of the words `given`: the word it returns. `places` are
+/// those of [`Tail::places`]. The frame that makes it is innermost.
+unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given: &[u64], places: &[u64]) -> Result<u64, (L::Value, bool)> {
+    for made in &site.around {
+        let func = match made.of {
+            Held::Known(w) => w,
+            Held::Place(k) => places[k],
+            Held::Frame => unreachable!("the function called itself"),
+        };
+        push(lang, th, func, made);
+    }
+    let caller = th.frames.last_mut().unwrap_unchecked();
+    caller.pc = site.call.next;
+    let (p, first) = (caller.proto() as *const Proto<L>, caller.extent as usize);
+    th.ensure(first + given.len());
+    for (k, &w) in given.iter().enumerate() {
+        // The receiver is below the function.
+        th.stack[first + if k < 2 { 1 - k } else { k }] = value::<L>(w);
+    }
+    let (func, nargs, pc) = (first + 1, given.len() - 2, site.call.pc as usize);
+    let leaf = (L::MATH || L::NATIVE_LEAVES) && matches!(L::callee(&th.stack[func]), Callee::Native | Callee::Other);
+    let r = if leaf && builtin(lang, th, &*p, pc, func, nargs, 1) {
+        Ok(())
+    } else {
+        let mark = hint::mark(th);
+        let r = call_at(lang, th, func, nargs, 1, Some((&*p, pc)));
+        hint::unmark(th, mark);
+        r
+    };
+    let r = r.map(|()| word::<L>(std::mem::take(&mut th.stack[func])));
+    for k in first..first + given.len() {
+        th.stack[k] = L::Value::default();
+    }
+    for _ in &site.around {
+        pop(lang, th);
+    }
+    r
+}
+
+/// What [`h_call_words`] gives where the interpreter has to make the call, no word at all: this time, or
+/// each time as the function is `never` entered on words.
+pub(super) const fn declined(hole: u64, never: bool) -> u64 {
+    hole | if never { 2 } else { 1 }
+}
+
+/// Make the call `site` from the code of `f` as the interpreter does, of the words at `given`, behind
+/// which those for [`Tail::places`] are. The word it returns, or the hole when it throws, the exception
+/// then in `f`.
+pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *const CallSite, given: *const u64) -> u64 {
+    let (lang, th) = helpers::parts(f);
+    let (site, hole) = (&*site, words::<L>().layout.hole);
+    // The code gives the words of its next call in the same place.
+    let mut all = [0; 2 + MOST_ARGS + MOST_PLACES];
+    let count = site.given + site.places;
+    std::ptr::copy_nonoverlapping(given, all.as_mut_ptr(), count);
+    let (given, places) = all[..count].split_at(site.given);
+    let tails = th.frames.last().unwrap_unchecked().tails as usize + site.around.iter().filter(|m| m.tail).count();
+    let full = L::TAIL_NEST != 0 && site.call.tail && tails >= L::TAIL_NEST as usize;
+    if full || !helpers::calls_may_nest(th) {
+        return declined(hole, false);
+    }
+    super::install_finished();
+    let func = value::<L>(given[0]);
+    let never = matches!(L::callee(&func), Callee::Closure(c) if !super::ask_words(lang, c));
+    drop(func);
+    if never {
+        return declined(hole, true);
+    }
+    let top = th.jit.past(f);
+    let r = call(lang, th, site, given, places);
+    th.jit.top = top;
+    if site.on_slots {
+        helpers::refresh(f, th);
+    }
+    r.unwrap_or_else(|(e, raised)| {
+        (*f).exception = e;
+        (*f).tail.raised = raised as u64;
+        hole
+    })
+}
+
+pub(super) type HCallWords<L> = unsafe extern "C" fn(*mut Frame<L>, *const CallSite, *const u64) -> u64;
+
+/// The function that `f` was entered for declines, whose receiver and `count` parameters are at `given`:
+/// make the call as the interpreter does. What it gives is what the function would.
+pub(super) unsafe extern "C" fn h_enter_words<L: Lang>(f: *mut Frame<L>, given: *const u64, count: u32) -> u64 {
+    let (lang, th) = helpers::context(f);
+    if !std::ptr::eq(f, th.jit.first()) {
+        helpers::parts(f.sub(1));
+    }
+    let site = &*(*f).tail.call().expect("entered on words just now");
+    let mut all = [0; 2 + MOST_PARAMS];
+    all[0] = (*f).tail.word_of(site.call.of);
+    std::ptr::copy_nonoverlapping(given, all.as_mut_ptr().add(1), 1 + count as usize);
+    let places = (*f).tail.places;
+    (*f).tail.late = 0;
+    let top = std::mem::replace(&mut th.jit.top, f);
+    let r = call(lang, th, site, &all[..2 + count as usize], &places);
+    th.jit.top = top;
+    r.unwrap_or_else(|(e, raised)| {
+        (*f).exception = e;
+        (*f).tail.raised = raised as u64;
+        words::<L>().layout.hole
+    })
+}
+
+pub(super) type HEnterWords<L> = unsafe extern "C" fn(*mut Frame<L>, *const u64, u32) -> u64;
+
+/// The references of its own that code has around a call on words, at most.
+pub(super) const MOST_OWED: usize = 32;
+
+/// The code of `f`, entered on words, returns as a call it made threw what `from` has, which `f` has
+/// then. The `count` words at `owed` are references that the code had.
+pub(super) unsafe extern "C" fn h_thrown<L: Lang>(f: *mut Frame<L>, from: *mut Frame<L>, owed: *const u64, count: u32) {
+    if !std::ptr::eq(f, from) {
+        (*f).exception = std::mem::take(&mut (*from).exception);
+    }
+    (*f).tail.raised = 0;
+    let mut all = [0; MOST_OWED];
+    std::ptr::copy_nonoverlapping(owed, all.as_mut_ptr(), count as usize);
+    if (*f).tail.call().is_none() {
+        h_leave_words(f);
+    }
+    for &w in &all[..count as usize] {
+        (words::<L>().release)(w);
+    }
+}
+
+pub(super) type HThrown<L> = unsafe extern "C" fn(*mut Frame<L>, *mut Frame<L>, *const u64, u32);
+
+/// Have the code that runs for `f`, entered on words, compiled anew.
+pub(super) unsafe fn again<L: Lang>(lang: &mut L, f: *mut Frame<L>) {
+    let t = &(*f).tail;
+    let site = t.call().unwrap_or(t.site);
+    let func = value::<L>(t.word_of((*site).call.of));
+    if let Callee::Closure(c) = L::callee(&func) {
+        super::send_words(lang, c);
+    }
+}
+
+/// Go on in the interpreter with what a function entered on words has left to do, `f` its native frame
+/// and its thread's frames made from number `own` on, with `pending` thrown first. What it gives is
+/// what the function would.
+pub(super) unsafe fn finish<L: Lang>(
+    lang: &mut L, th: &mut Thread<L>, f: *mut Frame<L>, own: usize, pending: Option<(L::Value, usize, bool)>,
+) -> u64 {
+    let func = th.frames[own].func as usize;
+    th.frames[own].want = 1;
+    if L::BRANCH_FEEDBACK {
+        for f in th.frames.iter().skip(own) {
+            f.proto().left_loops(f.pc as usize);
+        }
+    }
+    let top = th.jit.past(f);
+    let r = thread::interpret(lang, th, own, pending);
+    th.jit.top = top;
+    let w = match r {
+        Ok(()) => word::<L>(std::mem::take(&mut th.stack[func])),
+        Err((e, _)) => {
+            (*f).exception = e;
+            (*f).tail.raised = 0;
+            words::<L>().layout.hole
+        }
+    };
+    leave_around(lang, th, f);
+    w
+}

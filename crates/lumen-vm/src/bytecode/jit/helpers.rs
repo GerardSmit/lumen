@@ -18,7 +18,7 @@ use crate::value::VALUE_LAYOUT;
 
 /// Native-stack headroom below which calls from native code deopt (the interpreter then makes
 /// them in its own loop, without recursing).
-const CALL_HEADROOM: usize = 256 << 10;
+pub(super) const CALL_HEADROOM: usize = 256 << 10;
 
 /// The language and thread of a frame.
 ///
@@ -34,7 +34,7 @@ pub(super) unsafe fn parts<'a, L: Lang>(f: *mut Frame<L>) -> (&'a mut L, &'a mut
 
 /// [`parts`] for what does not go by the frames, of which `f`'s may be missing.
 #[inline(always)]
-unsafe fn context<'a, L: Lang>(f: *mut Frame<L>) -> (&'a mut L, &'a mut Thread<L>) {
+pub(super) unsafe fn context<'a, L: Lang>(f: *mut Frame<L>) -> (&'a mut L, &'a mut Thread<L>) {
     let c = &*(*f).interp;
     (&mut *c.lang, &mut *c.th)
 }
@@ -54,6 +54,13 @@ unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
         at = at.sub(1);
     }
     loop {
+        if super::words::tell(lang, th, at) {
+            if at == f {
+                return;
+            }
+            at = at.add(1);
+            continue;
+        }
         let t = &mut (*at).tail;
         let caller = th.frames.last_mut().unwrap_unchecked();
         caller.pc = t.at;
@@ -102,7 +109,7 @@ fn window<L: Lang>(th: &Thread<L>) -> (usize, usize) {
 }
 
 #[inline(always)]
-unsafe fn refresh<L: Lang>(f: *mut Frame<L>, th: &mut Thread<L>) {
+pub(super) unsafe fn refresh<L: Lang>(f: *mut Frame<L>, th: &mut Thread<L>) {
     let (base, _) = window(th);
     (*f).slots = th.stack.as_mut_ptr().add(base);
 }
@@ -115,10 +122,10 @@ unsafe fn fail<L: Lang>(f: *mut Frame<L>, th: &mut Thread<L>, e: L::Value) -> u3
     STATUS_THROW
 }
 
-fn calls_may_nest<L: Lang>(th: &Thread<L>) -> bool {
+pub(super) fn calls_may_nest<L: Lang>(th: &Thread<L>) -> bool {
     // Wasm has no native stack headroom probe. Beyond a bounded number
     // of nested calls the interpreter can continue without host recursion.
-    !th.yieldable
+    !(L::YIELD_ANYWHERE && th.yieldable)
         && (!cfg!(target_arch = "wasm32") || th.nest < 16)
         && lumen_common::stack::headroom().is_some_and(|r| r > CALL_HEADROOM)
 }

@@ -50,7 +50,7 @@ pub struct Loaded {
 /// The function a generated entry is called through: `extern "C" fn(frame) -> exit word`.
 pub type Entry<F> = unsafe extern "C" fn(*mut F) -> u64;
 
-pub use backend::{code_bytes, config, generate, load, Config, Payload};
+pub use backend::{code_bytes, config, generate, load, stack_bytes, Config, Payload};
 
 /// x86-64, AArch64 and 32-bit ARM Linux: machine code in executable memory. iOS forbids runtime
 /// code generation, so it keeps the interpreter.
@@ -111,6 +111,11 @@ mod backend {
         &p.code
     }
 
+    /// The bytes of the native stack that a call of p takes.
+    pub fn stack_bytes(p: &Payload) -> usize {
+        p.stack as usize
+    }
+
     /// Place `compiled` in executable memory, resolving import `id` with `resolve(id, addrs)`
     /// (`addrs[0]` is the function's own address). When executable memory is exhausted,
     /// `evict(bytes)` may free some (returning whether it did) and the load is retried.
@@ -167,6 +172,10 @@ mod backend {
         &[]
     }
 
+    pub fn stack_bytes(_p: &Payload) -> usize {
+        0
+    }
+
     pub fn load(
         func: Payload,
         cfg: &Config,
@@ -221,6 +230,10 @@ mod backend {
 
     pub fn code_bytes(_p: &Payload) -> &[u8] {
         &[]
+    }
+
+    pub fn stack_bytes(_p: &Payload) -> usize {
+        0
     }
 
     pub fn load(

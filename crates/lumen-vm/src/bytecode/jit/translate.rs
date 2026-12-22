@@ -325,6 +325,7 @@ struct Tr<'a, 'f, L: Lang> {
     own_word: bool,
     /// What evaluates runs of the function's instructions on values (see `inline::stretch`).
     stretch: inline::Stretching,
+    on_words: inline::OnWords,
 }
 
 /// The analysis of `p` under `h`, and the sorted pcs it widens, runs on integers and runs on
@@ -446,12 +447,20 @@ const INNER_BUDGET: i64 = 8 * SAFEPOINT_BUDGET;
 /// The first function of `unit`.
 pub(super) fn build_region<L: Lang>(unit: &Unit<L>, h: &Hints, region: Option<&Region>) -> Result<Built<L>, String> {
     let mut func = Function::reusing(format!("vm:{}", &*unit.root().name), Signature::new(vec![PTR], vec![Type::I64]));
-    let (rest, classes, uses) = fill_region(&mut func, unit, h, region)?;
+    let (rest, classes, uses) = fill_region(&mut func, unit, h, region, false)?;
+    Ok(Built { func, classes, rest, uses })
+}
+
+/// The first function of `unit`, for its code that is entered on words.
+pub(super) fn build_words<L: Lang>(unit: &Unit<L>, h: &Hints) -> Result<Built<L>, String> {
+    let p = unit.root();
+    let mut func = Function::reusing(format!("vm:{} on words", &*p.name), inline::signature(p.nparams as usize));
+    let (rest, classes, uses) = fill_region(&mut func, unit, h, None, true)?;
     Ok(Built { func, classes, rest, uses })
 }
 
 fn fill_region<L: Lang>(
-    func: &mut Function, unit: &Unit<L>, h: &Hints, region: Option<&Region>,
+    func: &mut Function, unit: &Unit<L>, h: &Hints, region: Option<&Region>, on_words: bool,
 ) -> Result<(Rest, Classes, Uses<L>), String> {
     let p = unit.root();
     let spec = L::JIT.ok_or("no JIT spec")?;
@@ -471,7 +480,8 @@ fn fill_region<L: Lang>(
     let mut fb = FunctionBuilder::new(func);
     let entry = fb.create_entry_block();
     fb.forward_blocks();
-    let frame = fb.block_params(entry)[0];
+    let params = fb.block_params(entry).to_vec();
+    let frame = params[0];
     // The JIT frame and its interpreter context are always valid while the code runs.
     let ro = MemFlags::new(AliasClass::FRAME).readonly().notrap();
     let consts = fb.load_with(PTR_MEM, frame, off::CONSTS, ro);
@@ -481,7 +491,7 @@ fn fill_region<L: Lang>(
     let th = fb.load_with(PTR_MEM, interp, lay.ctx_th, ro);
     let lang = fb.load_with(PTR_MEM, interp, lay.ctx_lang, ro);
     let slots = fb.declare_var(PTR);
-    let counted = (!h.aot && region.is_none()).then(|| fb.iconst_unique(Type::I32, 0));
+    let counted = (!h.aot && region.is_none() && !on_words).then(|| fb.iconst_unique(Type::I32, 0));
     let counts = counted.map(|_| fb.func.insts.len() - 1);
     let budget = L::SAFEPOINTS.then(|| {
         let v = fb.declare_var(Type::I64);
@@ -571,14 +581,25 @@ fn fill_region<L: Lang>(
         borrow_end: 0,
         borrow_def: None,
         own_word: false,
+        on_words: inline::OnWords::new(on_words),
     };
-    tr.reload();
+    if on_words {
+        let none = tr.ptrc(0);
+        tr.fb.def_var(tr.slots, none);
+    } else {
+        tr.reload();
+    }
+    let misses = tr.stretch.misses();
+    misses.of.set(p.at() as usize);
+    misses.on_words.set(on_words);
     // A loop that leaves native code on every iteration (a generator's `yield`) would pay an
     // entry and an exit per iteration: it gets no entry and stays interpreted when resumed.
     // So does a loop whose code kept leaving it at a pc that nothing can widen.
     let mut loops: Vec<(u32, u32)> = Vec::new();
     let mut inner = Vec::new();
-    let (osr, entries) = if let Some(region) = region {
+    let (osr, entries) = if on_words {
+        (Vec::new(), vec![Vec::new()])
+    } else if let Some(region) = region {
         // This payload has a single OSR entry. Use the original header index
         // for dataflow facts and guard bounds, but publish it as entry 1.
         let h = region.header;
@@ -621,7 +642,11 @@ fn fill_region<L: Lang>(
             tr.record_indices = lo as usize..hi as usize + 1;
         }
     }
-    tr.body(region)?;
+    if on_words {
+        tr.body_on_words(&params[1..])?;
+    } else {
+        tr.body(region)?;
+    }
     if let Some(e) = tr.failed.take() {
         return Err(e);
     }

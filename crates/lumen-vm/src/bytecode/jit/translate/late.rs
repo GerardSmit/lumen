@@ -70,7 +70,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if q.vararg || q.bind || q.locked {
             return false;
         }
-        let Some(reads_receiver) = (late.fits)(q.whole(), self.p.whole(), pc) else { return false };
+        let Some(reads_receiver) = (late.callee)(q.whole()).filter(|_| (late.site)(self.p.whole(), pc)) else { return false };
         let mut nils = Vec::new();
         let mut receiver = None;
         for r in 0..q.max_stack as usize {

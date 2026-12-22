@@ -82,6 +82,8 @@ struct Resume {
 pub(super) struct Point {
     /// Takes the `Miss` of the guard that failed.
     pub(super) block: Block,
+    /// The way on when the call there threw, which takes the native frame that has the exception.
+    thrown: Option<Block>,
     raw: Vec<(V, MemKind)>,
     resume: Resume,
 }
@@ -153,10 +155,60 @@ impl<L: Lang> Making<'_, L> {
 unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, miss: *const Miss) -> u64 {
     let r = &*r;
     let (lang, th) = helpers::parts(frame);
-    (*miss).left(lang, th, &*(*frame).chunk, r.levels.first().map_or(0, |l| l.pc));
+    (*miss).left(lang, th, r.levels.first().map_or(0, |l| l.pc));
+    let depth = th.frames.len();
+    let on = remade(lang, th, r);
+    rebuilt(th, depth);
+    match on {
+        Ok(pc) => exit(pc, EXIT_RESUME),
+        Err((e, pc)) => {
+            (*frame).exception = e;
+            (*frame).tail.raised = 1;
+            exit(pc, EXIT_THROW)
+        }
+    }
+}
+
+/// [`resume`] at the call of the point `r`, which threw what the native frame `from` has.
+// SAFETY: as for `resume`.
+unsafe extern "C" fn resume_thrown<L: Lang>(frame: *mut Frame<L>, r: *const Resume, from: *mut Frame<L>) -> u64 {
+    let (lang, th) = helpers::parts(frame);
+    let (thrown, raised) = (std::mem::take(&mut (*from).exception), (*from).tail.raised);
+    let depth = th.frames.len();
+    let on = remade(lang, th, &*r);
+    rebuilt(th, depth);
+    let (e, pc, raised) = match on {
+        Ok(pc) => (thrown, pc, raised),
+        Err((e, pc)) => (e, pc, 1),
+    };
+    (*frame).exception = e;
+    (*frame).tail.raised = raised;
+    exit(pc, EXIT_THROW)
+}
+
+/// [`resume`] of a function entered on words, which the interpreter runs to its end: the word it
+/// returns.
+// SAFETY: as for `resume`.
+unsafe extern "C" fn resume_on_words<L: Lang>(frame: *mut Frame<L>, r: *const Resume, miss: *const Miss) -> u64 {
+    let r = &*r;
+    let (lang, th) = helpers::parts(frame);
+    let own = th.frames.len() - 1;
+    (*miss).left(lang, th, r.levels.first().map_or(0, |l| l.pc));
+    let thrown = remade(lang, th, r).err();
+    crate::bytecode::jit::words::finish(lang, th, frame, own, thrown.map(|(e, pc)| (e, pc, true)))
+}
+
+/// The frames past `depth` are what native code left with.
+fn rebuilt<L: Lang>(th: &mut Thread<L>, depth: usize) {
+    th.jit.rebuilt = true;
+    th.jit.above = (th.frames.len() - depth) as u32;
+}
+
+/// Make the frames of the point `r`, the first of them innermost on the thread: the pc the last one goes
+/// on at, or throws at.
+unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Result<usize, (L::Value, usize)> {
     let own = *th.frames.last().unwrap_unchecked();
     let base = own.base as usize;
-    let depth = th.frames.len();
     let raw = |k: usize| r.raw[k].get();
     let leaves = r.leaves.iter().map(|leaf| match *leaf {
         Leaf::Nil => L::Value::default(),
@@ -181,7 +233,7 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
     }
     // What the registers held may be all that keeps a value named above.
     let mut old = Vec::new();
-    let mut word = 0;
+    let mut on = Ok(0);
     for (k, level) in r.levels.iter().enumerate() {
         for f in (0..r.fns.len()).filter(|&f| r.fns[f].level == k) {
             all.value(lang, th, Source::Fn(f));
@@ -197,18 +249,16 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
             let v = all.value(lang, th, v);
             old.push(std::mem::replace(&mut th.stack[base + at], v));
         }
-        word = exit(level.pc, EXIT_RESUME);
-        let Some(call) = &level.call else { break };
+        on = Ok(level.pc);
         th.frames.last_mut().unwrap_unchecked().pc = level.pc as u32;
+        let Some(call) = &level.call else { break };
         let func = base + call.a;
         let Callee::Closure(c) = L::callee(&th.stack[func]) else { unreachable!("the callee run in place") };
         let c: *const Closure<L> = c;
         let caller = th.frames.last().unwrap_unchecked().proto();
         run::note_tail(th, caller, call.pc);
         if let Err(e) = run::enter(lang, th, c, func, call.args.len(), call.want) {
-            (*frame).exception = e;
-            (*frame).tail.raised = 1;
-            word = exit(call.pc, EXIT_THROW);
+            on = Err((e, call.pc));
             break;
         }
     }
@@ -219,9 +269,7 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
     for &(k, words) in &r.owed {
         (words.release)(raw(k));
     }
-    th.jit.rebuilt = true;
-    th.jit.above = (th.frames.len() - depth) as u32;
-    word
+    on
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
@@ -240,11 +288,16 @@ impl<L: Lang> Tr<'_, '_, L> {
                 live.remove(c.a);
             }
             let mut regs = Vec::new();
-            for (r, slot) in env.iter().enumerate().filter(|&(r, _)| live.contains(r)) {
-                let v = match *slot {
+            for r in (0..env.len()).filter(|&r| live.contains(r)) {
+                let v = match env[r] {
                     Slot::Unknown => return None,
                     Slot::Val(v) => v,
                     Slot::Entry if b.own.is_some() => self.own_value(r),
+                    // Its frame is made with nothing in it.
+                    Slot::Entry if b.whole => match self.entry_value(b, &mut env, r)? {
+                        Iv::Nil => continue,
+                        v => v,
+                    },
                     Slot::Entry => continue,
                 };
                 if b.own.is_some() && matches!(v, Iv::Reg(x) if x == r) {
@@ -275,10 +328,23 @@ impl<L: Lang> Tr<'_, '_, L> {
         resume.raw = plan.raw.iter().map(|_| Cell::new(0)).collect();
         let block = self.fb.create_block();
         self.fb.append_block_param(block, PTR);
-        self.stretch.points.push(Point { block, raw: plan.raw, resume });
+        self.stretch.points.push(Point { block, thrown: None, raw: plan.raw, resume });
         s.point = Some(self.stretch.points.len() - 1);
         s.fresh = false;
         Some(())
+    }
+
+    /// Where the call that the point of `s` is at goes when it threw, with the native frame that has the
+    /// exception.
+    pub(super) fn thrown_way(&mut self, s: &State) -> Option<Block> {
+        let point = s.point?;
+        if let Some(b) = self.stretch.points[point].thrown {
+            return Some(b);
+        }
+        let b = self.fb.create_block();
+        self.fb.append_block_param(b, PTR);
+        self.stretch.points[point].thrown = Some(b);
+        Some(b)
     }
 
     fn value_at(&mut self, plan: &mut Plan, s: &State, v: Iv) -> Option<Source> {
@@ -361,23 +427,28 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The code of the points of an evaluated stretch.
     pub(super) fn leave_points(&mut self) {
+        let missed = if self.on_words.entered { resume_on_words::<L> as *const () } else { resume::<L> as *const () };
         for p in std::mem::take(&mut self.stretch.points) {
-            if !self.fb.is_reached(p.block) {
-                continue;
-            }
-            self.fb.switch_to_block(p.block);
-            self.fb.mark_cold();
-            let miss = self.fb.block_params(p.block)[0];
             let resume = Rc::new(p.resume);
-            let raw = self.ptrc(resume.raw.as_ptr() as i64);
-            for (k, (v, kind)) in p.raw.into_iter().enumerate() {
-                self.fb.store(kind, raw, v, 8 * k as i32);
+            for (b, f) in [(Some(p.block), missed), (p.thrown, resume_thrown::<L> as *const ())] {
+                let Some(b) = b.filter(|&b| self.fb.is_reached(b)) else { continue };
+                self.fb.switch_to_block(b);
+                self.fb.mark_cold();
+                let why = self.fb.block_params(b)[0];
+                let raw = self.ptrc(resume.raw.as_ptr() as i64);
+                for (k, &(v, kind)) in p.raw.iter().enumerate() {
+                    self.fb.store(kind, raw, v, 8 * k as i32);
+                }
+                let at = self.ptrc(Rc::as_ptr(&resume) as i64);
+                self.pins.push(resume.clone());
+                let f = self.helper(f as usize, &[PTR, PTR, PTR], Some(Type::I64));
+                let word = self.fb.call_fn(f, &[self.frame, at, why])[0];
+                if self.on_words.entered {
+                    self.fb.ret(&[word]);
+                } else {
+                    self.ret_word(word);
+                }
             }
-            let at = self.ptrc(Rc::as_ptr(&resume) as i64);
-            self.pins.push(resume);
-            let f = self.helper(self::resume::<L> as *const () as usize, &[PTR, PTR, PTR], Some(Type::I64));
-            let word = self.fb.call_fn(f, &[self.frame, at, miss])[0];
-            self.ret_word(word);
         }
     }
 }

@@ -82,6 +82,11 @@ impl Frame {
         }
     }
 
+    /// All of it, with the return address and the caller's frame pointer.
+    pub fn bytes(&self) -> u32 {
+        16 + 8 * self.gprs.len() as u32 + self.size
+    }
+
     fn slot(&self, s: u32) -> RM {
         RM::mem(
             asm::RBP,

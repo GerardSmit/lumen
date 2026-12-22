@@ -58,6 +58,7 @@ pub mod boxes;
 pub mod text;
 mod trace;
 mod translate;
+mod words;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -108,8 +109,13 @@ const _: () = assert!(EXIT_POLL != EXIT_RESUME && EXIT_POLL != EXIT_THROW && EXI
 pub(super) const EXIT_SKIP: u64 = 7;
 const _: () = assert!(EXIT_SKIP != EXIT_RESUME && EXIT_SKIP != EXIT_THROW && EXIT_SKIP != EXIT_RETURN && EXIT_SKIP != EXIT_ENTRY_FAIL);
 
-/// Frames of the per-thread slab native code calls native code on ([`Slab`]).
+/// Frames of the per-thread slab native code calls native code on ([`Slab`]), and the most there get to
+/// be for functions entered on words.
 const SLAB_FRAMES: usize = 128;
+const SLAB_MOST: usize = 4096;
+/// The most of the native stack that a function entered on words takes, with what it calls that checks
+/// nothing.
+const WORDS_STACK: usize = 2 << 10;
 
 /// Something the process has not seen yet: once on, a switch stays on.
 #[derive(Debug, Default)]
@@ -1113,9 +1119,11 @@ pub struct FrameLeaves {
 /// How native code calls a function without telling the language ([`Lang::frame_enter`]), which
 /// hears of the call when code asks that is not native ([`Lang::JIT_LATE`]).
 pub struct LateFrames<L: Lang> {
-    /// `(callee, caller, pc)`: whether the call there may be made so, and then whether the callee
-    /// reads its receiver. Its registers hold at entry what [`Lang::jit_entry_reg`] says.
-    pub fits: fn(&crate::bytecode::Proto<L>, &crate::bytecode::Proto<L>, usize) -> Option<bool>,
+    /// `(callee)`: whether it may be called so, and then whether it reads its receiver. Its registers
+    /// hold at entry what [`Lang::jit_entry_reg`] says.
+    pub callee: fn(&crate::bytecode::Proto<L>) -> Option<bool>,
+    /// `(caller, pc)`: whether the call there may be made so.
+    pub site: fn(&crate::bytecode::Proto<L>, usize) -> bool,
     /// `(fb, lang, due)`: count a call, or branch to `due`, having changed nothing, when it has to do more.
     pub count: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block),
     /// `(lang, function, callee, caller, pc)`: [`Lang::frame_enter`] for a call that was counted and
@@ -1124,6 +1132,21 @@ pub struct LateFrames<L: Lang> {
     /// # Safety
     /// The function is the running one of the innermost frame, whose code is the callee.
     pub enter: unsafe fn(&mut L, &L::Value, &crate::bytecode::Proto<L>, &crate::bytecode::Proto<L>, usize),
+}
+
+/// How far the value is behind the address that an `Rc<A>` is.
+pub fn rc_value<A>() -> i64 {
+    layout::rc_value::<A>().into()
+}
+
+/// How native code gets from a function value to what a call of it takes ([`Lang::JIT_FUNCTION`]).
+#[derive(Clone, Copy)]
+pub struct FunctionSpec {
+    /// `(fb, handle, miss)`: the closure that calls of the function run, for as long as
+    /// [`Lang::jit_call_epoch`] stays; to `miss` when it has none, unless it is known to have one.
+    pub closure: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, Option<lumen_codegen::Block>) -> Option<lumen_codegen::Value>,
+    /// `(fb, handle)`: the first of the words that [`Lang::jit_bind`] gives for it.
+    pub scope: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value) -> lumen_codegen::Value,
 }
 
 /// What a callee's register holds at entry (`Lang::jit_entry_reg`).
@@ -1766,6 +1789,12 @@ pub struct Tail {
     pub late: u32,
     /// Calls in tail position that the frames below wait for (see [`Lang::TAIL_NEST`]).
     pub tails: u32,
+    /// For a frame entered on words ([`words`]): the word of its function, and those of the functions
+    /// run in place around the call.
+    pub func: u64,
+    pub places: [u64; words::MOST_PLACES],
+    /// The call it is of, since the thread knows of it.
+    site: *const words::CallSite,
 }
 
 /// The frame native code runs against.
@@ -1795,6 +1824,9 @@ fn blank_frame<L: Lang>() -> Frame<L> {
             at: 0,
             late: 0,
             tails: 0,
+            func: 0,
+            places: [0; words::MOST_PLACES],
+            site: std::ptr::null(),
         },
     }
 }
@@ -1802,11 +1834,14 @@ fn blank_frame<L: Lang>() -> Frame<L> {
 /// A thread's frames for native code called directly from native code: `top` is the next free
 /// one (a direct call takes it and gives it back when the callee returns), `end` the end of
 /// the buffer; both are null until a native run allocates it. A free frame's `exception` is
-/// the empty value.
+/// the empty value, and its interpreter context the thread's.
 pub(super) struct Slab<L: Lang> {
     pub(super) top: *mut Frame<L>,
     pub(super) end: *mut Frame<L>,
+    /// The end of those for functions entered on words: null where there are to be none.
+    pub(super) words_end: *mut Frame<L>,
     buf: Vec<Frame<L>>,
+    ctx: Box<Ctx<L>>,
     /// Native code left and made the innermost frames itself, or left a call it could have made to
     /// the dispatch loop: the pc it left with is no guard of the code there.
     pub(super) rebuilt: bool,
@@ -1819,7 +1854,9 @@ impl<L: Lang> Default for Slab<L> {
         Slab {
             top: std::ptr::null_mut(),
             end: std::ptr::null_mut(),
+            words_end: std::ptr::null_mut(),
             buf: Vec::new(),
+            ctx: Box::new(Ctx { lang: std::ptr::null_mut(), th: std::ptr::null_mut() }),
             rebuilt: false,
             above: 0,
         }
@@ -1832,19 +1869,68 @@ impl<L: Lang> Slab<L> {
         self.buf.as_ptr()
     }
 
+    /// Have frames for the native code of the thread of `ctx` to go on, `words`: for functions entered
+    /// on words too, as many as the native stack has room for. What it gives is for [`Slab::left`].
     #[inline(always)]
-    fn ensure(&mut self) {
+    fn enter(&mut self, ctx: Ctx<L>, words: bool) -> (Ctx<L>, [*mut Frame<L>; 2]) {
         if self.top.is_null() {
             self.alloc();
         }
+        let last = (std::mem::replace(&mut *self.ctx, ctx), [self.end, self.words_end]);
+        self.words_end = std::ptr::null_mut();
+        if L::JIT_FUNCTION.is_some() {
+            if words {
+                let room = lumen_common::stack::headroom().unwrap_or(0).saturating_sub(helpers::CALL_HEADROOM) / WORDS_STACK;
+                let free = self.free();
+                let free = if free < SLAB_FRAMES / 2 && free < room { self.more() } else { free };
+                self.words_end = self.top.wrapping_add(room.min(free));
+            }
+            // Functions entered on words may have used those that others end at.
+            self.end = self.buf.as_mut_ptr().wrapping_add(SLAB_FRAMES).max(self.top);
+        }
+        last
+    }
+
+    /// The native code entered last left.
+    #[inline(always)]
+    fn left(&mut self, (ctx, ends): (Ctx<L>, [*mut Frame<L>; 2])) {
+        *self.ctx = ctx;
+        [self.end, self.words_end] = ends;
+    }
+
+    /// The frames from `top` on.
+    fn free(&self) -> usize {
+        // SAFETY: `top` is in the buffer.
+        self.buf.len() - unsafe { self.top.cast_const().offset_from(self.buf.as_ptr()) } as usize
     }
 
     #[cold]
     fn alloc(&mut self) {
-        self.buf = (0..SLAB_FRAMES).map(|_| blank_frame::<L>()).collect();
+        self.buf.reserve_exact(if L::JIT_FUNCTION.is_some() { SLAB_MOST } else { SLAB_FRAMES });
         self.top = self.buf.as_mut_ptr();
-        // SAFETY: one past the end of the buffer.
-        self.end = unsafe { self.top.add(self.buf.len()) };
+        self.more();
+        self.end = self.top.wrapping_add(self.buf.len());
+    }
+
+    /// Have more frames, unless there are [`SLAB_MOST`]: how many there are from `top` on.
+    #[cold]
+    #[inline(never)]
+    fn more(&mut self) -> usize {
+        let context: *mut Ctx<L> = &mut *self.ctx;
+        let count = SLAB_FRAMES.min(self.buf.capacity() - self.buf.len());
+        self.buf.extend((0..count).map(|_| Frame { interp: context, ..blank_frame::<L>() }));
+        self.free()
+    }
+
+    /// Have what runs below the code of `f` use the frames past it. What it gives is the `top` to put
+    /// back.
+    fn past(&mut self, f: *mut Frame<L>) -> *mut Frame<L> {
+        let top = self.top;
+        if self.buf.as_ptr_range().contains(&f.cast_const()) {
+            // SAFETY: it is in the buffer.
+            self.top = unsafe { f.add(1) };
+        }
+        top
     }
 }
 
@@ -1872,7 +1958,9 @@ mod off {
     pub(super) const AT: i32 = (TAIL + offset_of!(Tail, at)) as i32;
     pub(super) const LATE: i32 = (TAIL + offset_of!(Tail, late)) as i32;
     pub(super) const TAILS: i32 = (TAIL + offset_of!(Tail, tails)) as i32;
-    const _: () = assert!(EXCEPTION == 0);
+    pub(super) const FUNC: i32 = (TAIL + offset_of!(Tail, func)) as i32;
+    pub(super) const PLACES: i32 = (TAIL + offset_of!(Tail, places)) as i32;
+    const _: () = assert!(EXCEPTION == 0 && AT % 8 == 0 && LATE == AT + 4);
 }
 
 const _: () = assert!(VALUE_LAYOUT.size == 16 && VALUE_LAYOUT.tag_offset == 0);
@@ -1957,6 +2045,34 @@ unsafe fn invoke<L: Lang>(jf: *mut Frame<L>, native: &Native, entry: u32) -> u64
 }
 
 impl Native {
+    fn of(rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>) -> Native {
+        Native {
+            _keep: keep,
+            entry,
+            log_image_entry: Cell::new(false),
+            trace: rest.trace,
+            next_trace: Default::default(),
+            osr: rest.osr,
+            loops: rest.loops,
+            guarded: rest.guarded,
+            read_guards: rest.read_guards,
+            fact_exits: rest.fact_exits,
+            untaken: rest.untaken,
+            only: rest.only,
+            steady: rest.steady,
+            skips_told: Cell::new(false),
+            idle: rest.idle,
+            inner: rest.inner,
+            quick: None,
+            onward: rest.onward,
+            start: None,
+            left: rest.left,
+            misses: rest.misses,
+            entries: rest.entries,
+            _cells: rest.cells,
+        }
+    }
+
     #[inline]
     fn log_first_entry(&self, name: &str, entry: u32) {
         if self.log_image_entry.get() {
@@ -2228,6 +2344,9 @@ pub struct ProtoJit {
     /// directly) and the constants it runs against.
     pub(super) dentry: Cell<usize>,
     pub(super) dconsts: Cell<usize>,
+    /// The entry of the code that takes the arguments on words (0: none), and what there is to that.
+    on_words: Cell<usize>,
+    words_code: RefCell<OnWords>,
     /// What [`Proto::left_loops`] goes through.
     leaving: std::cell::OnceCell<Box<[profile::Leaving]>>,
     compiles: Cell<u32>,
@@ -2328,6 +2447,17 @@ pub(super) struct NativeSite {
     pub(super) by: Option<(u8, u64)>,
     /// What keeps the words those values'.
     pub(super) pin: Rc<dyn std::any::Any>,
+}
+
+/// The code of a function that is entered on words ([`words`]).
+#[derive(Default)]
+struct OnWords {
+    code: Option<Rc<Native>>,
+    pending: Option<Pending>,
+    /// Compiles so far.
+    compiles: u32,
+    /// There is to be none.
+    refused: bool,
 }
 
 const CALLEE_MANY: u32 = 1;
@@ -2600,6 +2730,11 @@ impl ProtoJit {
             natives: self.natives.borrow().iter().filter(|m| known(&m.last)).map(|m| NativeSite { pin: own(&m.pin), ..m.clone() }).collect(),
             math: self.math.borrow().iter().filter(|m| known(&m.last)).map(|m| MathSite { pin: own(&m.pin), ..m.clone() }).collect(),
             callees: Vec::new(),
+            on_words: if L::JIT_FUNCTION.is_some() {
+                self.callees::<L>().iter().filter(|(_, q)| may_take_words(q)).map(|&(last, _)| last).collect()
+            } else {
+                Vec::new()
+            },
             makers: self.makers.borrow().iter().filter(|m| known(&m.0)).map(|(last, by)| (*last, own(by))).collect(),
         }
     }
@@ -3004,15 +3139,16 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
         }
         entry
     };
-    th.jit.ensure();
-    let mut ctx = Ctx {
+    let ctx = Ctx {
         lang: lang as *mut L,
         th: th as *mut Thread<L>,
     };
+    let words = !(L::YIELD_ANYWHERE && th.yieldable);
+    let last = th.jit.enter(ctx, words);
     let mut jf: Frame<L> = blank_frame::<L>();
-    jf.interp = &mut ctx;
+    jf.interp = &mut *th.jit.ctx;
     // SAFETY: the innermost frame selected this body and its guards.
-    let (word, replaced) = caches::entered::<L, _>(ctx.th, || unsafe {
+    let (word, replaced) = caches::entered::<L, _>(th, || unsafe {
         let w = invoke::<L>(&mut jf, &native, entry);
         if L::JIT_TAIL_CALLS && exit_kind(w) == EXIT_RESUME {
             helpers::follow_tails::<L>(&mut jf, w)
@@ -3020,6 +3156,7 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
             (w, false)
         }
     });
+    th.jit.left(last);
     if exit_kind(word) == EXIT_DONE {
         return Outcome::Returned(f.func as usize, f.want as usize);
     }
@@ -3364,6 +3501,7 @@ fn retire<L: Lang>(p: &Proto<L>, why: &str) {
     if let Some(old) = p.jit.native.replace(None) {
         p.jit.old.borrow_mut().push(old);
     }
+    retire_words(p);
     p.jit.entry_fails.set(0);
     p.jit.deopts.borrow_mut().clear();
     p.tier.has_code.set(false);
@@ -3455,7 +3593,7 @@ fn wider<L: Lang>(p: &Proto<L>) -> bool {
 /// compile it again with them recorded.
 fn leave_out<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, misses: &translate::Misses) {
     let words = p.code.len();
-    let as_good = if unsteady(p) { Some("a steady value changed") } else { misses.new_ways(words).then_some("a way never taken before") };
+    let as_good = if unsteady(p, false) { Some("a steady value changed") } else { misses.new_ways(words).then_some("a way never taken before") };
     if let Some(why) = as_good {
         // The instructions are as good as they were.
         if give_up(p) {
@@ -3488,10 +3626,15 @@ fn learn<L: Lang>(p: &Proto<L>) {
     }
 }
 
-/// Whether something the native code of `p` took a value from has changed since.
-fn unsteady<L: Lang>(p: &Proto<L>) -> bool {
+/// Whether something the native code of `p`, or that of it `on_words`, took a value from has changed since.
+fn unsteady<L: Lang>(p: &Proto<L>, on_words: bool) -> bool {
     // SAFETY: the code keeps the flags.
-    p.jit.native.borrow().as_ref().is_some_and(|n| n.steady.iter().any(|&at| unsafe { *(at as *const u32) } != 1))
+    let changed = |n: &Rc<Native>| n.steady.iter().any(|&at| unsafe { *(at as *const u32) } != 1);
+    if on_words {
+        p.jit.words_code.borrow().code.as_ref().is_some_and(changed)
+    } else {
+        p.jit.native.borrow().as_ref().is_some_and(changed)
+    }
 }
 
 /// What it takes to compile a function again, in nanoseconds of the thread that runs it per code
@@ -3842,14 +3985,17 @@ fn refused<L: Lang>(p: &Proto<L>, why: &str) {
     }
 }
 
-/// Have `p`, the first function of `unit`, compiled on another thread.
-fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints: translate::Hints, cfg: native::Config) {
-    let j = &p.jit;
-    let (patient, hot, words) = (j.patient.get(), j.hot.get(), p.code.len());
-    let name = if dump_target().is_some() || log_enabled() { p.name.to_string() } else { String::new() };
+/// The compile of the first function of `unit` to what `build` makes of it, and the job for another
+/// thread that does it, `(patient, hot)` as [`compile_there`] takes them.
+#[allow(clippy::type_complexity)]
+fn under_way<L: Lang>(
+    keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints: translate::Hints, cfg: native::Config,
+    build: fn(&frozen::Unit<L>, &translate::Hints) -> Result<translate::Built<L>, String>, (patient, hot): (bool, bool),
+) -> (Arc<Underway>, native::worker::Job) {
+    let name = if dump_target().is_some() || log_enabled() { keep.name.to_string() } else { String::new() };
     let asked = log_enabled().then(Instant::now);
     let start = move || {
-        let build = std::panic::AssertUnwindSafe(|| translate::build_region(&unit, &hints, None));
+        let build = std::panic::AssertUnwindSafe(|| build(&unit, &hints));
         match std::panic::catch_unwind(build).unwrap_or_else(|_| Err("building the IR panicked".into())) {
             Ok(translate::Built { func, classes, mut rest, uses }) => {
                 let cut = rest.cut.clone().filter(|_| func.insts.len() >= QUICK_INSTS);
@@ -3876,8 +4022,16 @@ fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints:
     };
     let at = Arc::new(Underway { start: Mutex::new(Some(Handed(Box::new(start)))), ..Underway::default() });
     let there = at.clone();
-    let job: native::worker::Job = Box::new(move || compile_there(there, cfg, name, asked, patient, hot));
-    let sent = if patient { native::worker::send_later(job, words) } else { native::worker::send(job) };
+    (at, Box::new(move || compile_there(there, cfg, name, asked, patient, hot)))
+}
+
+/// Have `p`, the first function of `unit`, compiled on another thread.
+fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints: translate::Hints, cfg: native::Config) {
+    let j = &p.jit;
+    let patient = j.patient.get();
+    let build = |unit: &frozen::Unit<L>, hints: &translate::Hints| translate::build_region(unit, hints, None);
+    let (at, job) = under_way(keep, unit, hints, cfg, build, (patient, j.hot.get()));
+    let sent = if patient { native::worker::send_later(job, p.code.len()) } else { native::worker::send(job) };
     if let Err(job) = sent {
         job();
     }
@@ -4210,34 +4364,166 @@ fn install<L: Lang>(
 
 /// Make `code` the native code of `p`.
 fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>) {
-    place(
-        p,
-        Native {
-            _keep: keep,
-            entry,
-            log_image_entry: Cell::new(false),
-            trace: rest.trace,
-            next_trace: Default::default(),
-            osr: rest.osr,
-            loops: rest.loops,
-            guarded: rest.guarded,
-            read_guards: rest.read_guards,
-            fact_exits: rest.fact_exits,
-            untaken: rest.untaken,
-            only: rest.only,
-            steady: rest.steady,
-            skips_told: Cell::new(false),
-            idle: rest.idle,
-            inner: rest.inner,
-            quick: None,
-            onward: rest.onward,
-            start: None,
-            left: rest.left,
-            misses: rest.misses,
-            entries: rest.entries,
-            _cells: rest.cells,
-        },
-    );
+    place(p, Native::of(rest, entry, keep));
+}
+
+/// Compiles of the code of a function that is entered on words, at most.
+const WORDS_MAX: u32 = 12;
+
+/// Whether `p` can have code that is entered on words.
+fn takes_words<L: Lang>(p: &Proto<L>) -> bool {
+    let late = L::JIT_LATE.is_some_and(|late| (late.callee)(p).is_some());
+    late && L::JIT_FUNCTION.is_some() && !p.vararg && !p.bind && !p.debug.locked() && p.nparams as usize <= words::MOST_PARAMS
+}
+
+/// [`takes_words`] when it was not tried in vain.
+fn may_take_words<L: Lang>(p: &Proto<L>) -> bool {
+    takes_words(p) && !p.jit.words_code.borrow().refused
+}
+
+/// Ask for the code of the function of `c` that is entered on words, unless there is some: whether there
+/// may be.
+fn ask_words<L: Lang>(lang: &mut L, c: &super::Closure<L>) -> bool {
+    let j = &c.proto.jit;
+    let ask = {
+        let mut w = j.words_code.borrow_mut();
+        let none = w.code.is_none() && w.pending.is_none() && !w.refused;
+        w.refused |= none && !takes_words(&c.proto);
+        none && !w.refused
+    };
+    if ask {
+        send_words(lang, c);
+    }
+    !j.words_code.borrow().refused
+}
+
+/// Have the code of the function of `c` compiled that is entered on words.
+fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>) {
+    let (p, j) = (&c.proto, &c.proto.jit);
+    {
+        let mut w = j.words_code.borrow_mut();
+        if w.pending.is_some() {
+            return;
+        }
+        if w.compiles >= WORDS_MAX {
+            w.refused = true;
+        }
+        if w.refused {
+            drop(w);
+            retire_words(p);
+            return;
+        }
+        w.compiles += 1;
+    }
+    let mut hints = j.hints(Vec::new(), None, lang.jit_call_epoch() as usize, false, false);
+    hints.first = false;
+    let cfg = native::config(16, None, native::wasm_host());
+    let unit = frozen::Unit::new(lang, p, Some(p.clone()), Some(c).filter(|_| p.closures.get() == 1));
+    let background = lang.jit_mode() == JitMode::Background && native::worker::available();
+    let (at, job) = under_way(p.clone(), unit, hints, cfg, translate::build_words, (true, false));
+    WAITING.with_borrow_mut(|w| w.push((at.clone(), Rc::as_ptr(p).cast(), [poll_words_erased::<L>, forget_words_erased::<L>])));
+    let pending = Pending { at, rest: None, quick: false, patient: true, held: None, generation: p.tier.generation.get() };
+    j.words_code.borrow_mut().pending = Some(pending);
+    let left = if background { native::worker::send_later(job, p.code.len()).err() } else { Some(job) };
+    if let Some(job) = left {
+        job();
+        poll_words(p);
+    }
+}
+
+unsafe fn poll_words_erased<L: Lang>(p: *const ()) {
+    poll_words(&*p.cast::<Proto<L>>());
+}
+
+unsafe fn forget_words_erased<L: Lang>(p: *const ()) {
+    let pending = (*p.cast::<Proto<L>>()).jit.words_code.borrow_mut().pending.take();
+    drop(pending);
+}
+
+/// Install the code of `p` that is entered on words, once it is there.
+fn poll_words<L: Lang>(p: &Proto<L>) {
+    // Dropped after all that looks at `p`.
+    let mut _keep = None;
+    let Some(mut q) = p.jit.words_code.borrow_mut().pending.take() else { return };
+    if q.generation != p.tier.generation.get() {
+        return;
+    }
+    if q.rest.is_none() {
+        let Some(built) = Some(&q.at.built).filter(|b| b.is_done()).and_then(CompileSlot::take) else {
+            p.jit.words_code.borrow_mut().pending = Some(q);
+            return;
+        };
+        let (rest, keep) = (built.take().settle)();
+        _keep = Some(keep);
+        match rest {
+            Ok(rest) => q.rest = Some(rest),
+            Err(e) => {
+                if log_enabled() {
+                    log(format_args!("{} on words: not compiled: {e}", p.name));
+                }
+                p.jit.words_code.borrow_mut().refused = true;
+                retire_words(p);
+                return;
+            }
+        }
+    }
+    if !q.at.best.is_done() {
+        p.jit.words_code.borrow_mut().pending = Some(q);
+        return;
+    }
+    let code = q.at.best.take().unwrap_or_else(|| Err("compile lost its result".into()));
+    let rest = q.rest.clone().expect("built before it is compiled");
+    drop(q);
+    let cfg = native::config(16, None, native::wasm_host());
+    let fits = |payload: native::Payload| {
+        let stack = native::stack_bytes(&payload);
+        if stack > WORDS_STACK { Err(format!("it takes {stack} bytes of the stack")) } else { Ok(payload) }
+    };
+    let load = |payload| native::load(payload, &cfg, &|id, _| rest.externs.get(id as usize).copied(), &mut |_| false);
+    match code.and_then(fits).and_then(load) {
+        Ok(l) => {
+            if log_enabled() {
+                log(format_args!("{} on words: {} bytes at {:p}", p.name, l.len, l.start));
+            }
+            caches::installed(p, &rest.cells);
+            let code = Rc::new(Native::of(rest, l.entry, l.keep));
+            retire_words(p);
+            p.jit.on_words.set(l.entry);
+            p.jit.words_code.borrow_mut().code = Some(code);
+        }
+        Err(e) => {
+            if log_enabled() {
+                log(format_args!("{} on words: compile failed: {e}", p.name));
+            }
+            p.jit.words_code.borrow_mut().refused = true;
+        }
+    }
+}
+
+/// Drop the code of `p` that is entered on words (its running activations go on in it).
+fn retire_words<L: Lang>(p: &Proto<L>) {
+    p.jit.on_words.set(0);
+    let old = p.jit.words_code.borrow_mut().code.take();
+    p.jit.old.borrow_mut().extend(old);
+}
+
+/// [`leave_out`] for the code that is entered on words of the function of `c`.
+fn leave_out_on_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, misses: &translate::Misses) {
+    let p = &c.proto;
+    if p.jit.words_code.borrow().pending.is_some() {
+        return;
+    }
+    let changed = unsteady(p, true);
+    let pcs = misses.learn(p.code.len(), true);
+    if !changed {
+        p.jit.plain_pcs.borrow_mut().extend(&pcs);
+    }
+    if log_enabled() {
+        let ops = pcs.iter().map(|&pc| (pc, p.insn(pc as usize).and_then(|i| i.op()))).collect::<Vec<_>>();
+        log(format_args!("{} on words: {}, guards of {ops:?} fail", p.name, if changed { "a steady value changed" } else { "again" }));
+    }
+    p.jit.lost.set(0);
+    send_words(lang, c);
 }
 
 fn place<L: Lang>(p: &Proto<L>, mut code: Native) {
