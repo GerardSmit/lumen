@@ -319,22 +319,17 @@ pub struct Seg {
     pub th: *const PyThread,
     /// The generator whose body the thread runs (null: a call).
     pub gen: *const Object,
-    attn_prev: *mut u32,
 }
 
 impl Interp {
     /// Starts running shared thread `th` (a call or a generator body `gen`): its segment of the
-    /// frame stack, and its attention word for collections that come due meanwhile.
+    /// frame stack.
     pub(crate) fn push_seg(&mut self, th: *mut PyThread, gen: *const Object) {
-        // SAFETY: the caller keeps the thread alive and in place until `pop_seg`.
-        let prev = crate::heap::set_attention(unsafe { (*th).attention_ptr() });
-        self.sh.segs.push(Seg { th, gen, attn_prev: prev });
+        self.sh.segs.push(Seg { th, gen });
     }
 
     pub(crate) fn pop_seg(&mut self) {
-        if let Some(s) = self.sh.segs.pop() {
-            crate::heap::set_attention(s.attn_prev);
-        }
+        self.sh.segs.pop();
     }
 }
 

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
@@ -32,6 +33,19 @@ fn on_engine_stack(body: fn()) {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
+/// A file the server creates once it listens: a debug build can need seconds to get there.
+fn ready_file(test: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("lumen-http2-{test}-{}.ready", std::process::id()))
+}
+
+fn wait_until_listening(ready: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !ready.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_file(ready);
+}
+
 #[test]
 fn server_handles_multiplexed_node_requests() {
     on_engine_stack(server_handles_multiplexed_node_requests_body);
@@ -44,8 +58,10 @@ fn server_handles_multiplexed_node_requests_body() {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
+    let ready = ready_file("plain");
+    let listening = ready.clone();
     let client = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        wait_until_listening(&listening);
         let source = format!(
             r#"
           const http2 = require("node:http2");
@@ -91,8 +107,8 @@ fn server_handles_multiplexed_node_requests_body() {
         // the event loop drains and the assertions below report the failure instead of hanging.
         const sessions = new Set();
         server.on("session", session => {{ sessions.add(session); session.on("close", () => sessions.delete(session)); }});
-        setTimeout(() => {{ server.close(); for (const session of sessions) session.destroy(); }}, 20000).unref();
-        server.listen({port}, "127.0.0.1");
+        setTimeout(() => {{ server.close(); for (const session of sessions) session.destroy(); }}, 80000).unref();
+        server.listen({port}, "127.0.0.1", () => require("node:fs").writeFileSync({ready:?}, ""));
     "#
     );
     match runtime.eval(&source).expect("source parses") {
@@ -159,8 +175,10 @@ fn secure_server_negotiates_h2_with_node_client_body() {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
+    let ready = ready_file("secure");
+    let listening = ready.clone();
     let client = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        wait_until_listening(&listening);
         let source = format!(
             r#"
           const http2 = require("node:http2");
@@ -187,7 +205,8 @@ fn secure_server_negotiates_h2_with_node_client_body() {
         const server = http2.createSecureServer({{
           cert: fs.readFileSync({certificate:?}), key: fs.readFileSync({key:?})
         }}, (request, response) => {{ response.end("secure:" + request.url); server.close(); }});
-        server.listen({port}, "127.0.0.1");
+        setTimeout(() => server.close(), 80000).unref();
+        server.listen({port}, "127.0.0.1", () => fs.writeFileSync({ready:?}, ""));
     "#
     );
     match runtime.eval(&source).expect("source parses") {

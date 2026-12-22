@@ -139,6 +139,11 @@ mod bindings {
         time_zone_changed(ctx, &key, None);
     }
 
+    #[op(name = "hideProxy")]
+    fn op_hide_proxy(ctx: &mut Ctx, proxy: Value) {
+        lumen_host::structured_clone::hide_proxy(ctx, proxy);
+    }
+
     #[op(name = "keys")]
     fn op_keys(ctx: &mut Ctx) -> Vec<String> {
         backing(ctx)

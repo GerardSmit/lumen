@@ -397,7 +397,7 @@ impl Interp {
                     });
                 });
             }
-            Callable::Resolver(cell, resolve) => {
+            Callable::Resolver(resolve, cell) => {
                 if let Value::Obj(p) = &cell.promise {
                     // The pair shares one counted reference (see `gc_edges::visit_object_head`).
                     out.push(Edge {

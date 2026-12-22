@@ -19,7 +19,7 @@ impl Interp {
     ) -> Result<Value, Abrupt> {
         let this_val = self.bind_compiled_this_flags(func.is_strict, body.proto.data.chunk(), this.clone(), false);
         let body_flags = body.proto.data.fn_flags.get();
-        let coro = crate::ir::suspend::IrCoro::new(self, body, closure.clone(), this_val, args, func.is_strict)?;
+        let coro = crate::ir::suspend::IrCoro::new(self, body, closure.clone(), this_val, args, (&**func).into())?;
         let mut coro = crate::coroutine::Coroutine::Ir(Box::new(coro));
         coro.set_frame(self.resume_frame_for(func, false));
         if body_flags & crate::bytecode::shared::FN_PRIMED != 0 {

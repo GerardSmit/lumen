@@ -62,6 +62,9 @@ use lumen_host::{TaskId, TaskRegistry};
 #[cfg(feature = "node")]
 use lumen_os::channel::Pop;
 
+use lumen_host::sysfs;
+use lumen_os::access::{Access, Caps};
+
 use crate::Runtime;
 #[cfg(feature = "node")]
 use lumen_host::clone_transfer::{self, CloneMessage};
@@ -324,6 +327,8 @@ struct WorkerSpec {
     /// The parent's embedding, when the parent realm runs inside a host process: a worker must
     /// not fall back to the host's own cwd, stdio and process.
     embedding: Option<crate::WorkerEmbedding>,
+    /// What the parent may reach.
+    access: Access,
     #[cfg(feature = "dom")]
     database_backend: Option<lumen_host::indexed_db::SharedBackend>,
     /// Immutable snapshot of the parent's per-runtime HTTP routes and trust roots.
@@ -500,6 +505,7 @@ impl WorkerBackend for ThreadBackend {
             #[cfg(feature = "node")]
             thread_id,
             embedding: ctx.op_state().get::<crate::WorkerEmbedding>().cloned(),
+            access: ctx.access().clone(),
             #[cfg(feature = "dom")]
             database_backend: Some(lumen_html_js::indexed_db::backend(ctx)),
             #[cfg(feature = "fetch")]
@@ -642,6 +648,7 @@ fn get_or_start_shared_worker(
         #[cfg(feature = "node")]
         thread_id,
         embedding: ctx.op_state().get::<crate::WorkerEmbedding>().cloned(),
+        access: ctx.access().clone(),
         #[cfg(feature = "dom")]
         database_backend: Some(lumen_html_js::indexed_db::backend(ctx)),
         #[cfg(feature = "fetch")]
@@ -960,9 +967,9 @@ fn run_worker(
         return;
     }
     let mut rt = if spec.is_node {
-        Runtime::new_worker(spec.embedding.clone())
+        Runtime::new_worker(spec.embedding.clone(), spec.access.clone())
     } else {
-        Runtime::new_browser_worker(spec.embedding.clone())
+        Runtime::new_browser_worker(spec.embedding.clone(), spec.access.clone())
     };
     let _ = wake.set(rt.waker());
     if !spec.is_node {
@@ -1036,6 +1043,10 @@ fn run_worker(
     // own resource-loading policies after the global scope exists.
     #[cfg(feature = "fetch")]
     let remote_entry = if spec.is_remote {
+        if !spec.access.caps().contains(Caps::NET) {
+            parent.send(ToMain::Error(NativeError::denied(Caps::NET).message.to_string()));
+            return;
+        }
         let resource = match lumen_web::load_module_resource_same_origin_with_config(
             &spec.entry,
             &spec.fetch_config,
@@ -1152,6 +1163,8 @@ fn run_worker(
     if let Err(message) = booted {
         if rt.engine().heap_limit_hit() {
             exit.out_of_memory = true;
+        } else if kill.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+            exit.code = 1;
         } else {
             parent.send(ToMain::Error(message));
         }
@@ -1195,7 +1208,7 @@ fn run_worker(
     } else if spec.is_eval {
         let cwd = match &spec.embedding {
             Some(embedding) => Ok(embedding.cwd.clone()),
-            None => std::env::current_dir(),
+            None => sysfs::with_files(spec.access.files(), sysfs::current_dir),
         };
         let base = cwd
             .map(|d| d.join("[worker eval]").to_string_lossy().into_owned())
@@ -1206,7 +1219,7 @@ fn run_worker(
         let source = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
         rt.eval_worker_entry(&crate::import_source_text(source), &url, is_module)
     } else {
-        match std::fs::read_to_string(&spec.entry) {
+        match sysfs::with_files(spec.access.files(), || sysfs::read_to_string(&spec.entry)) {
             Ok(source) => {
                 rt.eval_worker_entry(&crate::import_source_text(source), &spec.entry, is_module)
             }
@@ -1285,7 +1298,9 @@ fn boot_node_worker(rt: &mut Runtime, spec: &mut WorkerSpec) -> Result<(), Strin
         let _ = ctx.member_set(&descriptor, key, value);
     }
     ctx.define_property_value(&global, Value::str("__lumenWorkerHooks"), &descriptor)
-        .map_err(|_| "worker scope bootstrap failed".to_string())
+        .map_err(|_| "worker scope bootstrap failed".to_string())?;
+    crate::delete_disabled_globals(rt.engine());
+    Ok(())
 }
 
 /// A node worker: the entry runs as the realm's main program (a throw is an uncaught exception
@@ -1314,7 +1329,10 @@ fn run_node_worker(
     };
     // Node worker entries follow the same extension/package scope policy as imports.
     let is_module = spec.is_module
-        || (!spec.is_eval && crate::esm::file_is_esm(std::path::Path::new(&spec.entry)));
+        || (!spec.is_eval
+            && sysfs::with_files(spec.access.files(), || {
+                crate::esm::file_is_esm(std::path::Path::new(&spec.entry))
+            }));
     let thrown = if spec.is_eval {
         let run = hook(rt, "runEval");
         let result = rt.engine().call_function(
@@ -1548,6 +1566,7 @@ mod worker_ops {
             init,
             thread_id,
             embedding,
+            access: ctx.access().clone(),
             #[cfg(feature = "dom")]
             database_backend: None,
             #[cfg(feature = "fetch")]

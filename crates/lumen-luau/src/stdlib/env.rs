@@ -8,6 +8,7 @@ use crate::obj::{new_table, table, table_mut, Obj, ObjKind};
 use crate::runtime::{LuauCtx, Runtime};
 use crate::table::Table;
 use crate::value::Value;
+use lumen_os::fs::{S_IFMT, S_IFREG};
 use lumen_vm::heap::Gc;
 
 /// What a `getfenv` / `setfenv` argument names.
@@ -99,7 +100,10 @@ fn resolve(rt: &Runtime, name: &str) -> Option<std::path::PathBuf> {
         p.join("init.lua"),
         p.clone(),
     ];
-    candidates.into_iter().find(|c| c.is_file())
+    let files = rt.access.files();
+    candidates.into_iter().find(|c| {
+        files.stat(&c.to_string_lossy(), true).is_ok_and(|s| s.mode & S_IFMT == S_IFREG)
+    })
 }
 
 #[lumen_bind::module(name = "_G")]
@@ -115,14 +119,13 @@ pub mod env {
                 _ => rt.globals.clone(),
             },
         };
-        // The environment may now change behind the imports resolved from it.
-        table_mut(&env).safeenv = false;
+        rt.unsafe_env(&env);
         Ok(Value::Table(env))
     }
 
     #[op(coerce)]
     pub fn setfenv(rt: &mut LuauCtx, f: Value, t: TableArg) -> LResult<Value> {
-        table_mut(&t.0).safeenv = false;
+        rt.unsafe_env(&t.0);
         match target(rt, Some(f), "setfenv")? {
             Target::Thread => {
                 rt.globals = t.0;
@@ -162,7 +165,8 @@ pub mod env {
             return Err(LuauError::rt(format!("error requiring module '{name}': not found")));
         };
         let key = path.to_string_lossy().into_owned();
-        let loaded = match table(&rt.registry).get_str(b"_LOADED") {
+        let loaded = table(&rt.registry).get_str(b"_LOADED");
+        let loaded = match loaded {
             Value::Table(g) => g,
             _ => {
                 let t = new_table(Table::new());
@@ -174,8 +178,9 @@ pub mod env {
         if !cached.is_nil() {
             return Ok(cached);
         }
-        let src = std::fs::read(&path)
-            .map_err(|e| LuauError::rt(format!("error requiring module '{name}': {e}")))?;
+        let src = rt.access.files().read_file(&key, 0).map_err(|e| {
+            LuauError::rt(format!("error requiring module '{name}': {}", lumen_os::errno::message(e.code())))
+        })?;
         let f = rt.load(&src, &format!("@{key}"))?;
         let r = rt.call(&f, &[])?;
         if r.len() != 1 {

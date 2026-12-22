@@ -23,10 +23,12 @@ pub(super) use super::emit::{fcc, icc};
 mod facts;
 pub(super) use facts::plain_regs;
 mod inline;
+pub(super) use inline::Misses;
 mod math;
 pub(super) use math::math_inline;
 mod memory;
 mod params;
+mod raw;
 mod record;
 mod scalar;
 pub(super) use scalar::{int_binary, narrow64};
@@ -170,6 +172,8 @@ pub(crate) struct Rest {
     pub cut: Option<Cut>,
     /// `Native::left`.
     pub left: Vec<u32>,
+    /// `Native::misses`.
+    pub misses: Rc<Misses>,
     pub entries: Vec<Vec<(u8, Kind)>>,
     /// The call-site caches (`CallCell`s) the code addresses.
     pub cells: Rc<dyn std::any::Any>,
@@ -371,6 +375,14 @@ const INNER_BUDGET: i64 = 8 * SAFEPOINT_BUDGET;
 pub(super) fn build_region<L: Lang>(
     p: &Proto<L>, h: &Hints<'_, L::Value>, region: Option<&Region>,
 ) -> Result<(Function, Rest, Classes), String> {
+    let mut func = Function::reusing(format!("vm:{}", p.name), Signature::new(vec![PTR], vec![Type::I64]));
+    let (rest, classes) = fill_region(&mut func, p, h, region)?;
+    Ok((func, rest, classes))
+}
+
+fn fill_region<L: Lang>(
+    func: &mut Function, p: &Proto<L>, h: &Hints<'_, L::Value>, region: Option<&Region>,
+) -> Result<(Rest, Classes), String> {
     let spec = L::JIT.ok_or("no JIT spec")?;
     if L::HAS_INT && spec.int_tag.is_none() {
         return Err("no integer tag".into());
@@ -381,9 +393,8 @@ pub(super) fn build_region<L: Lang>(
     let h_exit_pcs = h.exit_pcs.clone();
     let inner_pcs = h.inner_pcs.clone();
     let (an, widen, ints, nums) = assumed(p, &spec, h)?;
-    let mut func = Function::reusing(format!("vm:{}", p.name), Signature::new(vec![PTR], vec![Type::I64]));
     func.reserve(p.code.len() * INSTS_PER_WORD);
-    let mut fb = FunctionBuilder::new(&mut func);
+    let mut fb = FunctionBuilder::new(func);
     let entry = fb.create_entry_block();
     fb.forward_blocks();
     let frame = fb.block_params(entry)[0];
@@ -443,7 +454,10 @@ pub(super) fn build_region<L: Lang>(
         read_guards: Vec::new(),
         fact_exits: Vec::new(),
         untaken: Vec::new(),
-        slow_pcs: h.slow_pcs.clone(),
+        slow_pcs: {
+            let slow = p.insns().filter(|(pc, i)| p.jit.often_slow(pc + i.len as usize - 1)).map(|(pc, _)| pc as u32);
+            h.slow_pcs.iter().copied().chain(slow).collect()
+        },
         slow_all: h.slow_all,
         start: None,
         entered: Vec::new(),
@@ -543,6 +557,7 @@ pub(super) fn build_region<L: Lang>(
         pins,
         inline_checks,
         syms,
+        stretch,
         ..
     } = tr;
     if let Some(b) = fb.late_branch() {
@@ -560,7 +575,6 @@ pub(super) fn build_region<L: Lang>(
     let mut left = left.unwrap_or_default();
     left.sort_unstable();
     Ok((
-        func,
         Rest {
             externs,
             syms,
@@ -576,6 +590,7 @@ pub(super) fn build_region<L: Lang>(
             inner,
             cut,
             left,
+            misses: stretch.misses(),
             entries,
             cells: Rc::new(super::caches::Kept { sites: cells, _rest: Box::new((inlined, pins, inline_checks)) }),
         },
@@ -1043,9 +1058,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         } else {
             RegSet::default()
         };
-        for r in 0..self.kv.len() {
-            self.kv[r] = self.an.kind_in(k, r);
-        }
+        self.an.kinds_in(k, &mut self.kv);
     }
     fn widened(&self, pc: usize) -> bool {
         self.widen.binary_search(&(pc as u32)).is_ok()
@@ -1951,7 +1964,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// The address of this function's VM frame, the thread's innermost.
-    fn own_frame(&mut self) -> V {
+    pub(super) fn own_frame(&mut self) -> V {
         let (t_fptr, t_flen, fs) = (self.lay.t_fptr, self.lay.t_flen, self.lay.frame_size);
         let fptr = self.fb.load(PTR_MEM, self.th, t_fptr);
         let flen = self.fb.load(PTR_MEM, self.th, t_flen);
@@ -2592,6 +2605,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         if c == 2 && L::jit_helper(op) && b.checked_sub(1).is_some_and(|n| self.math_call(pc, a, n, &used)) {
             return Ok(());
         }
+        if matches!(c, 1 | 2) && L::jit_helper(op) && b.checked_sub(1).is_some_and(|n| self.raw_call(pc, a, n, c == 2, &used)) {
+            return Ok(());
+        }
         self.sync_set(&used);
         if !L::jit_helper(op) {
             self.exit(pc, EXIT_RESUME);
@@ -2837,6 +2853,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetGlobal if !self.aot && L::JIT_GLOBAL_GET.is_some() => self.global_get(pc, insn)?,
             Op::SetGlobal if !self.aot && L::JIT_GLOBAL_SET.is_some() => self.global_set(pc, insn)?,
             Op::GetGlobal if self.slot_global_inlines() => self.slot_global_get(pc, insn)?,
+            Op::GetGlobal if self.table_global_inlines(insn) => self.table_global_get(pc, insn)?,
             // Only the handler stack changes. Ordinary calls and throws
             // still materialize the catch's live registers at their own pc.
             // The handler stack is pushed in place while it has room.
@@ -3060,6 +3077,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::JumpIfNil => {
                 let target = insn.target(pc).ok_or("jump target")?;
+                // A register that is kept unboxed holds a number or a boolean, whatever its slot says.
+                if self.kind(a) != Kind::Boxed {
+                    self.goto(if insn.aux & CMP_NEGATE != 0 { target } else { next });
+                    return Ok(());
+                }
                 let t = self.tag(a);
                 let mut nil = self.is_tag(t, self.spec.nil_tag);
                 if let (true, Some(null)) = (insn.aux & NIL_NULL != 0, self.spec.null_tag) {
@@ -3358,18 +3380,29 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `Lang::arith_num(aop, x, y)` through the helper; a `None` resumes the interpreter at `pc`.
     fn num_helper(&mut self, pc: usize, aop: ArithOp, x: V, y: V) -> V {
+        let (ok, z) = self.num_call(aop, x, y);
+        self.deopt_unless(ok, pc);
+        z
+    }
+
+    /// Whether [`helpers::h_num`] computes `x <aop> y`, and what it is then.
+    fn num_call(&mut self, aop: ArithOp, x: V, y: V) -> (V, V) {
         let flags = MemFlags::new(AliasClass::FRAME);
         self.fb.store_with(MemKind::F64, self.frame, x, off::SCRATCH, flags);
         self.fb.store_with(MemKind::F64, self.frame, y, off::SCRATCH + 8, flags);
         let f = self.helper(helpers::h_num::<L> as helpers::H1<L> as usize, &[PTR, Type::I32], Some(Type::I32));
         let opv = self.i32c(arith_index(aop) as i64);
         let ok = self.fb.call_fn(f, &[self.frame, opv])[0];
-        self.deopt_unless(ok, pc);
-        self.fb.load_with(MemKind::F64, self.frame, off::SCRATCH, flags)
+        (ok, self.fb.load_with(MemKind::F64, self.frame, off::SCRATCH, flags))
     }
 
     /// `x % y` on floats per [`FloatMod`] (`JitSpec::float_mod`), as F64.
     fn float_mod(&mut self, pc: usize, fm: FloatMod, x: V, y: V) -> V {
+        self.float_mod_or(fm, x, y, |t, ok| t.deopt_unless(ok, pc))
+    }
+
+    /// [`Tr::float_mod`], with what to emit about whether the helper found a result.
+    fn float_mod_or(&mut self, fm: FloatMod, x: V, y: V, check: impl FnOnce(&mut Self, V)) -> V {
         if fm == FloatMod::Floored {
             return emit::float_floor_mod(&mut self.fb, x, y);
         }
@@ -3383,7 +3416,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(join, &[z]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        let z = self.num_helper(pc, ArithOp::Mod, x, y);
+        let (ok, z) = self.num_call(ArithOp::Mod, x, y);
+        check(self, ok);
         self.fb.jump(join, &[z]);
         self.fb.switch_to_block(join);
         res
@@ -3846,9 +3880,20 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.switch_to_block(join);
             }
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
-            ExtJit::Int64 { op, dst, x, y } => self.int64(pc, insn, op, dst as usize, x as usize, y as usize)?,
+            ExtJit::Own { dst, on, store, site, leaf } => self.ext_own(pc, insn, (dst as usize, on as usize), site as usize, store, leaf)?,
+            ExtJit::Known { dst, k, stale } => self.ext_known(pc, insn, dst as usize, k as usize, stale)?,
+            ExtJit::Int64 { op, dst, x, y } => {
+                let (x, y) = (x as usize, y as usize);
+                let y = (self.kind(x) == Kind::Int && self.kind(y) == Kind::Int).then(|| self.int_in(y, pc));
+                self.int64(pc, insn, op, dst as usize, x, y)?
+            }
+            ExtJit::Int64K { op, dst, x, k } => {
+                let y = analyze::int_const::<L>(&self.spec, &self.p.consts[k as usize]).filter(|_| self.kind(x as usize) == Kind::Int);
+                let y = y.map(|y| self.i64c(y));
+                self.int64(pc, insn, op, dst as usize, x as usize, y)?
+            }
             ExtJit::ToNum { dst, src } => self.to_num(pc, insn, dst as usize, src as usize)?,
-            ExtJit::Move { dst, src, deny } => self.ext_move(pc, insn, dst as usize, src as usize, deny)?,
+            ExtJit::Move { dst, src, deny, .. } => self.ext_move(pc, insn, dst as usize, src as usize, deny)?,
             ExtJit::I32 { op, dst, x, y, leaf } => self.i32_op(pc, insn, op, dst as usize, x as usize, y as usize, leaf)?,
         }
         Ok(())
@@ -4045,12 +4090,10 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// An [`ExtJit::Int64`]: inline for two unboxed integers, else the extension op's helper.
-    fn int64(&mut self, pc: usize, insn: &Insn, op: super::Int64Op, dst: usize, x: usize, y: usize) -> Result<(), String> {
+    fn int64(&mut self, pc: usize, insn: &Insn, op: super::Int64Op, dst: usize, x: usize, y: Option<V>) -> Result<(), String> {
         use super::Int64Op;
-        if !(self.kind(x) == Kind::Int && self.kind(y) == Kind::Int) {
-            return self.ext_call_into(pc, insn, dst);
-        }
-        let (xv, yv) = (self.int_in(x, pc), self.int_in(y, pc));
+        let Some(yv) = y else { return self.ext_call_into(pc, insn, dst) };
+        let xv = self.int_in(x, pc);
         let bop = match op {
             Int64Op::And => BinaryOp::Band,
             Int64Op::Or => BinaryOp::Bor,
@@ -4780,6 +4823,74 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
+    /// An [`ExtJit::Known`]: the constant, else the extension op's helper.
+    fn ext_known(&mut self, pc: usize, insn: &Insn, dst: usize, k: usize, stale: usize) -> Result<(), String> {
+        if self.aot || L::is_nil(&self.p.consts[k]) {
+            return self.ext_call_into(pc, insn, dst);
+        }
+        self.boxed(dst)?;
+        let (slow, join) = (self.fb.create_block(), self.fb.create_block());
+        let flag = self.fb.load(MemKind::I32U8, self.lang, stale as i32);
+        let zero = self.i32c(0);
+        let known = self.fb.icmp(IntCC::Eq, flag, zero);
+        self.guard_or(known, slow);
+        let at = self.ptrc(std::ptr::from_ref(&self.p.consts[k]) as i64);
+        self.value_to(dst, at, MemFlags::new(super::HEAP), slow, join);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call_into(pc, insn, dst)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// An [`ExtJit::Own`]: the entry that the cache of the site finds, else the leaf, else the helper.
+    fn ext_own(&mut self, pc: usize, insn: &Insn, (dst, on): (usize, usize), site: usize, store: bool, leaf: super::ExtLeaf) -> Result<(), String> {
+        let writes = Some((dst as u8, 1));
+        let key = L::jit_own_key(self.p, insn).filter(|_| !self.aot);
+        let field = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8);
+        let boxed = self.kind(on) == Kind::Boxed && self.kind(on + 1) == Kind::Boxed
+            && (!store || matches!(self.kind(on + 2), Kind::Num | Kind::Bool | Kind::Boxed));
+        let (Some((tag, word)), Some(fs), true) = (key, field, boxed) else {
+            return self.ext_leaf_branch(pc, insn, writes, leaf, None);
+        };
+        self.before_leaf(insn, writes)?;
+        let (slow, join) = (self.fb.create_block(), self.fb.create_block());
+        let (t, expected) = (self.tag(on + 1), self.i32c(tag as i64));
+        let same = self.fb.icmp(IntCC::Eq, t, expected);
+        self.guard_or(same, slow);
+        let s = self.slots();
+        let (at, expected) = (self.fb.load(PTR_MEM, s, Self::roff(on + 1) + PAYLOAD), self.ptrc(word as i64));
+        let same = self.fb.icmp(IntCC::Eq, at, expected);
+        self.guard_or(same, slow);
+        let cells = self.p.ic(site) as *const std::cell::Cell<L::Ic>;
+        let obj = self.slot_addr(on);
+        if store {
+            let stored = self.fb.create_block();
+            self.cached_store(fs, cells, std::ptr::null(), obj, on + 2, stored)?;
+            self.fb.jump(slow, &[]);
+            self.fb.switch_to_block(stored);
+            self.drop_reg(dst);
+            self.store_tag(dst, self.spec.nil_tag);
+            self.fb.jump(join, &[]);
+        } else {
+            match (fs.get)(&mut self.fb, cells, obj, slow) {
+                Some(w) => self.word_to(dst, w, fs.words, slow, join)?,
+                None => self.fb.jump(slow, &[]),
+            }
+        }
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_leaf_branch(pc, insn, writes, leaf, None)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses
     /// ([`Tr::value_store`], then the register released); else the store's leaf, else the helper.
     fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
@@ -5122,7 +5233,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let cs = self.spec.call.expect("call spec");
         let lay = &self.lay;
-        let (fs, f_closure, f_func, f_base, f_extent, f_pc, f_nvarargs, f_handlers, f_want) = (
+        let (fs, f_closure, f_func, f_base, f_extent, f_pc, f_nvarargs, f_handlers, f_want, f_tails) = (
             lay.frame_size,
             lay.f_closure,
             lay.f_func,
@@ -5132,6 +5243,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             lay.f_nvarargs,
             lay.f_handlers,
             lay.f_want,
+            lay.f_tails,
         );
         let (t_fptr, t_flen, t_fcap, t_hlen, t_slen, t_limit, t_jtop, t_jend) = (
             lay.t_fptr, lay.t_flen, lay.t_fcap, lay.t_hlen, lay.t_slen, lay.t_limit, lay.t_jtop, lay.t_jend,
@@ -5292,6 +5404,21 @@ impl<L: Lang> Tr<'_, '_, L> {
         let off = self.fb.binary(BinaryOp::Imul, flen, fsz);
         let nf = self.fb.binary(BinaryOp::Iadd, fptr, off);
         let caller = self.fb.binary(BinaryOp::Isub, nf, fsz);
+        let tails = (L::TAIL_NEST != 0).then(|| {
+            let tails = self.fb.load(MemKind::I32, caller, f_tails);
+            if !self.in_tail(pc) {
+                return tails;
+            }
+            // Past that the interpreter replaces frames: `h_call` leaves to it.
+            let most = self.i32c(L::TAIL_NEST as i64);
+            let under = self.fb.icmp(IntCC::Ult, tails, most);
+            self.guard_or(under, slow);
+            if let Some(left) = &mut self.left {
+                left.push(pc as u32);
+            }
+            let one = self.i32c(1);
+            self.fb.binary(BinaryOp::Iadd, tails, one)
+        });
         let cbase = self.fb.load(MemKind::I32, caller, f_base);
         let delta = self.i32c(a as i64 + 1);
         let nb = self.fb.binary(BinaryOp::Iadd, cbase, delta);
@@ -5389,6 +5516,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(MemKind::I32, nf, hlen32, f_handlers);
         let want = self.i32c(c as i64 - 1);
         self.fb.store(MemKind::I32, nf, want, f_want);
+        if let Some(tails) = tails {
+            self.fb.store(MemKind::I32, nf, tails, f_tails);
+        }
         self.fb.store(PTR_MEM, th, depth, t_flen);
         let jsz = self.ptrc(jfs as i64);
         let jnext = self.fb.binary(BinaryOp::Iadd, jf, jsz);
@@ -5545,6 +5675,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(join);
     }
 
+    /// Whether the `Call` at `pc` is in tail position.
+    fn in_tail(&self, pc: usize) -> bool {
+        let code = &self.p.code;
+        L::TAIL_NEST != 0 && crate::bytecode::insn::in_tail(code[pc], code[pc + 1])
+    }
+
     /// `Return a, n + 1` when the frame's caller wants exactly `n` values (or none, dropping
     /// them), no handler of the frame is left and nothing lies above it: the results move to
     /// the callee slot and up, the
@@ -5619,7 +5755,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(all, &[]);
             self.fb.switch_to_block(all);
         }
-        let count = self.fb.convert(ConvOp::Uext, PTR, want);
+        let count = self.i32_to_ptr(want);
         self.return_values(pc, a, n, (func, count), exact);
     }
 
@@ -5651,7 +5787,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.mark_cold();
             }
             let f = self.helper(helpers::h_leave::<L> as helpers::HLeave<L> as usize, &[PTR, Type::I32, Type::I32], None);
-            let (ra, rn) = (self.i32c(a as i64), self.fb.convert(ConvOp::Wrap, Type::I32, count));
+            let (ra, rn) = (self.i32c(a as i64), self.ptr_to_i32(count));
             self.fb.call_fn(f, &[self.frame, ra, rn]);
             self.reload();
             self.fb.jump(cont, &[]);

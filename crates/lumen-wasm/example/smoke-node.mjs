@@ -29,6 +29,28 @@ try {
 } finally {
   bare.free();
 }
+// Compiled code compares strings and objects by words it reads from memory, where wasm32 leaves half
+// of a handle's slot unused: each session finds other bytes there.
+if (jit) {
+  api.setVmJit('eager');
+  for (let k = 0; k < 40; k++) {
+    const session = new Session();
+    try {
+      const result = session.eval(`
+        const o = {}, same = (a, b) => a === b, check = (a, b) => same(a, b);
+        let wrong = 0;
+        for (let i = 0; i < 4000; i++) {
+          const pair = { a: typeof o, b: o };
+          if (!check(typeof o, 'object') || !check(pair.a, 'object') || !check(pair.b, o)) wrong++;
+        }
+        wrong`);
+      if (!result.ok || result.value !== '0') throw new Error(`Compiled comparison: ${result.error || result.value}`);
+    } finally {
+      session.free();
+    }
+  }
+  api.setVmJit('on');
+}
 
 // The asset server runs on a thread of its own: the runtime blocks this thread in
 // `Atomics.wait` during a sync fs call, so a server here could never answer it.

@@ -332,7 +332,7 @@ pub mod bindings {
         #[constant(name = "CLOSED")]
         const CLOSED: u16 = 2;
 
-        #[constructor(coerce)]
+        #[constructor(coerce, needs(net))]
         fn constructor(
             ctx: &mut Ctx,
             url: lumen_host::webidl::Usv,

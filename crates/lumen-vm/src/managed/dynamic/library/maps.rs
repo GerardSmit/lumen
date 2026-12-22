@@ -122,7 +122,14 @@ fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::MapFrom => {
             let map = new_empty(ctx, abi::MAP)?;
             if args.is_empty() { return Ok(map); }
-            for (k, v) in pairs(ctx, &m)? { ctx.raw_set(&map, k, v)?; }
+            if m.table_kind() != Some(abi::MAP) && ctx.hook(&m, Hook::Iterate).is_some() {
+                for item in snapshot(ctx, &m)? {
+                    let (k, v) = entry(ctx, &item)?;
+                    ctx.raw_set(&map, k, v)?;
+                }
+            } else {
+                for (k, v) in pairs(ctx, &m)? { ctx.raw_set(&map, k, v)?; }
+            }
             Ok(map)
         }
         _ => ctx.raise(UNSUPPORTED),

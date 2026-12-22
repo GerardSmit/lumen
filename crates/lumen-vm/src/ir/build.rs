@@ -18,6 +18,8 @@ pub struct Binding {
     pub records: u32,
     /// Members and record fields are spelled in camelCase.
     pub camel: bool,
+    /// Integer results are doubles, and one that a double may not hold exactly is an error.
+    pub exact_doubles: bool,
 }
 
 pub struct Builder {
@@ -120,12 +122,13 @@ impl Builder {
     }
     /// [`Self::bound_module`] for the name register `name` holds.
     pub fn bound_module_of(&mut self, dst: Reg, name: Reg, binding: Binding) {
-        let at = self.regs(4);
+        let at = self.regs(5);
         self.copy(at, name);
         self.constant(at + 1, Const::text(binding.host));
         self.constant(at + 2, Const::Int(i64::from(binding.records)));
         self.constant(at + 3, Const::Bool(binding.camel));
-        self.library(dst, Intrinsic::BoundModule, [at, at + 1, at + 2, at + 3]);
+        self.constant(at + 4, Const::Bool(binding.exact_doubles));
+        self.library(dst, Intrinsic::BoundModule, [at, at + 1, at + 2, at + 3, at + 4]);
     }
     pub fn library(&mut self, dst: Reg, id: Intrinsic, args: impl Into<Args>) { self.emit(Op::library(dst, id, args)); }
     pub fn get_global(&mut self, dst: Reg, name: impl Into<Const>) { self.emit(Op::GetGlobal { dst, name: name.into(), optional: false }); }

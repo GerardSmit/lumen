@@ -50,7 +50,7 @@ fn int_key(rules: Rules, key: &Value) -> Option<i64> {
     })
 }
 
-/// Only lists whose fields are zero-based text keys share positions with index spellings.
+/// Only lists (and texts) whose fields are zero-based text keys share positions with index spellings.
 /// Numeric and text entries of a map remain distinct.
 pub(super) fn text_positions(kind: u32, rules: Rules) -> bool {
     kind == abi::LIST && rules.has(Rules::TEXT_KEYS) && rules.has(Rules::FIELDS_ARE_KEYS)
@@ -502,7 +502,7 @@ impl Context {
             return if missing { Ok(None) } else { self.not_indexable(on, key) };
         }
         if on.is_text() && want.space == Space::Index {
-            if let Some(i) = int_key(rules, key) {
+            if let Some(i) = self.t_item_key(on, abi::LIST, rules, key)? {
                 let Some(pos) = at(rules.index(), i, self.text_units(on)) else { return Ok(None) };
                 return self.text_at(on, pos).map(Some);
             }
@@ -560,7 +560,8 @@ impl Context {
         Ok(None)
     }
 
-    fn t_function_fields(&self, on: &Value) -> Res<Option<Value>> {
+    /// The table with the properties of a function.
+    pub(super) fn t_function_fields(&self, on: &Value) -> Res<Option<Value>> {
         let Some(fields) = on.with_function(|f| f.fields.clone()) else { return Ok(None) };
         if !fields.is_nil() { return Ok(Some(fields)); }
         let created = self.new_table(Table::new(abi::OBJECT))?;
@@ -569,7 +570,7 @@ impl Context {
         Ok(Some(created))
     }
 
-    /// Convert a JavaScript descriptor before touching the destination.
+    /// Convert a property descriptor before touching the destination.
     /// A missing half of an accessor preserves its old value. An explicit
     /// undefined removes that half. Never read a previous getter to
     /// determine presence, and never invoke a setter to define a value.
@@ -928,13 +929,36 @@ impl Context {
         Ok(self.raw_member(on, key, true)?.is_some())
     }
 
+    /// What `on` itself has under `key`: whether enumeration sees it, then its value or its getter and setter.
+    pub(in crate::managed::dynamic) fn t_own_entry(&self, on: &Value, key: &Value) -> Res<Option<Vec<Value>>> {
+        let Some((kind, _)) = self.t_shape(on) else {
+            let fields = on.with_function(|f| f.fields.clone()).filter(|f| f.table_kind().is_some());
+            return match fields {
+                Some(fields) => self.t_own_entry(&fields, key),
+                None => Ok(self.raw_member(on, key, false)?.map(|v| vec![Value::bool(true), v])),
+            };
+        };
+        let norm = self.t_normal(kind, key)?;
+        let raw = self.t_raw(on, kind, &norm)?;
+        if matches!(raw, Raw::Absent | Raw::Hole) { return Ok(None); }
+        let norm = self.t_position_name(on, kind, &norm)?.unwrap_or(norm);
+        let (hash, me) = (self.hash(&norm)?, on.handle());
+        let hidden = me.is_some_and(|me| on.read_table(|t| t.hides(hash, |k| self.t_same(me, k, &norm))) == Some(true));
+        Ok(Some(match raw {
+            Raw::Getset(get, set) => vec![Value::bool(!hidden), get, set],
+            Raw::Plain(v) => vec![Value::bool(!hidden), v],
+            _ => return Ok(None),
+        }))
+    }
+
     fn raw_member(&self, on: &Value, key: &Value, presence: bool) -> Res<Option<Value>> {
         let Some((kind, _)) = self.t_shape(on) else {
             #[cfg(feature = "aot-buffer")]
             if let Some(info) = self.typed_info(on).filter(|v| v.text_indices(self.rules())) {
                 return self.t_view_read(on, info, key, None);
             }
-            return Ok(None);
+            let fields = on.with_function(|f| f.fields.clone()).filter(|f| f.table_kind().is_some());
+            return fields.map_or(Ok(None), |fields| self.raw_member(&fields, key, presence));
         };
         if kind == abi::MAP && key.tag() == abi::REF {
             if let Some(value) = self.t_object_entry(on, key) { return Ok(Some(value)); }
@@ -1005,6 +1029,15 @@ impl Context {
         if locked { return self.raise(abi::TYPE); }
         let norm = self.t_normal(kind, &key)?;
         self.t_store(on, kind, &norm, value)
+    }
+
+    /// Replace the plain entry `key` of `on` itself, also when that is frozen. False when it has none.
+    pub(in crate::managed::dynamic) fn t_replace_own(&self, on: &Value, key: &Value, value: Value) -> Res<bool> {
+        let Some((kind, _)) = self.t_shape(on) else { return Ok(false) };
+        let norm = self.t_normal(kind, key)?;
+        if !matches!(self.t_raw(on, kind, &norm)?, Raw::Plain(_)) { return Ok(false); }
+        self.t_store(on, kind, &norm, value)?;
+        Ok(true)
     }
 
     /// Store under a normalized key, ignoring accessors and hooks.
@@ -2268,6 +2301,62 @@ mod index_tests {
             assert!(ctx.t_object_entry(&map, &key).is_some());
             map.with_table(|t| t.keys = list.clone()).unwrap();
             assert!(ctx.t_object_entry(&map, &key).is_none());
+        });
+    }
+
+    #[test]
+    fn own_entries_ignore_prototypes_and_freezing() {
+        with_names(property_rules(), &[], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let child = ctx.new_object_with(abi::OBJECT, &object).unwrap();
+            let key = ctx.new_text("hidden").unwrap();
+            let run = |id, args| ctx.intrinsic(id, args);
+            assert!(run(Intrinsic::GetOwn, vec![object.clone(), key.clone()]).is_err());
+            assert!(run(Intrinsic::SetOwn, vec![object.clone(), key.clone(), Value::int(1)]).is_err());
+            run(Intrinsic::AddOwn, vec![object.clone(), key.clone(), Value::int(1)]).unwrap();
+            assert!(run(Intrinsic::AddOwn, vec![object.clone(), key.clone(), Value::int(2)]).is_err());
+            run(Intrinsic::Freeze, vec![object.clone()]).unwrap();
+            run(Intrinsic::SetOwn, vec![object.clone(), key.clone(), Value::int(3)]).unwrap();
+            assert_eq!(run(Intrinsic::GetOwn, vec![object, key.clone()]).unwrap().as_index(), Some(3));
+            assert!(run(Intrinsic::GetOwn, vec![child.clone(), key.clone()]).is_err());
+            assert!(run(Intrinsic::SetOwn, vec![child, key, Value::int(4)]).is_err());
+        });
+    }
+
+    #[test]
+    fn an_own_entry_is_described_without_running_it() {
+        with_names(property_rules(), &[], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let names: Vec<Value> = ["seen", "unseen", "computed", "absent"].iter().map(|n| ctx.new_text(n).unwrap()).collect();
+            ctx.t_define(&on, &names[0], Value::int(1), true).unwrap();
+            ctx.t_define(&on, &names[1], Value::int(2), false).unwrap();
+            let getter = Value::plain(Word::native(Intrinsic::Throw as u32));
+            ctx.t_accessor(&on, &names[2], getter.clone(), false).unwrap();
+            let shown = |name: &Value| ctx.t_own_entry(&on, name).unwrap();
+            let seen = shown(&ctx.new_text("seen").unwrap()).unwrap();
+            assert_eq!((seen.len(), seen[0].as_bool(), seen[1].as_index()), (2, Some(true), Some(1)));
+            let unseen = shown(&ctx.new_text("unseen").unwrap()).unwrap();
+            assert_eq!((unseen.len(), unseen[0].as_bool(), unseen[1].as_index()), (2, Some(false), Some(2)));
+            let computed = shown(&names[2]).unwrap();
+            assert_eq!((computed.len(), computed[0].as_bool()), (3, Some(true)));
+            assert!(computed[1].same(&getter) && computed[2].is_nil());
+            assert!(shown(&names[3]).is_none());
+        });
+    }
+
+    #[test]
+    fn a_field_is_read_for_another_receiver() {
+        with_names(property_rules(), &[], |ctx| {
+            let parent = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let receiver = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let (plain, own) = (ctx.new_text("plain").unwrap(), ctx.new_text("own").unwrap());
+            ctx.set(&parent, plain.clone(), Value::int(5)).unwrap();
+            ctx.set(&receiver, plain.clone(), Value::int(6)).unwrap();
+            // The getter gives back what it is called on.
+            ctx.t_accessor(&parent, &own, Value::plain(Word::native(Intrinsic::ToObject as u32)), false).unwrap();
+            let read = |key: &Value| ctx.intrinsic(Intrinsic::GetFieldFor, vec![parent.clone(), key.clone(), receiver.clone()]).unwrap();
+            assert_eq!(read(&plain).as_index(), Some(5));
+            assert!(read(&own).same(&receiver));
         });
     }
 

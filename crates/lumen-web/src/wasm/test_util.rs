@@ -1,5 +1,23 @@
 //! A tiny module assembler for the decoder/validator/interpreter tests.
 
+use super::exec::{Host, Store, Val};
+use super::exn::Abort;
+use super::parse::ValType;
+
+/// A host without imports.
+pub struct NoHost;
+impl Host for NoHost {
+    fn call_host(
+        &mut self,
+        _: usize,
+        _: &[Val],
+        _: &[ValType],
+        _: &mut Store,
+    ) -> Result<Vec<Val>, Abort> {
+        Err("no imports".into())
+    }
+}
+
 pub fn uleb(mut v: u64, out: &mut Vec<u8>) {
     loop {
         let b = (v & 0x7f) as u8;
@@ -86,6 +104,8 @@ pub fn func(params: &[u8], results: &[u8], code: &[u8]) -> Vec<u8> {
 pub const I32: u8 = 0x7f;
 pub const I64: u8 = 0x7e;
 pub const V128: u8 = 0x7b;
+pub const EXTERN: u8 = 0x6f;
+pub const EXN: u8 = 0x69;
 
 /// A vector instruction: the 0xFD prefix, the LEB128 sub-opcode, then its immediates.
 pub fn simd(op: u32, imm: &[u8]) -> Vec<u8> {

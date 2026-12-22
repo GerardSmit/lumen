@@ -296,6 +296,130 @@ end.";
     assert!(matches!(result.vars.as_slice(), [(0, Value::Int(42))]));
 }
 
+/// Natives of numbers and booleans only: native code calls them without values.
+#[lumen_bind::module(name = "words")]
+pub mod words {
+    use super::*;
+
+    #[op]
+    pub fn scale(x: f64, n: i32, up: bool) -> NativeResult<i64> {
+        match n {
+            0 => Err(NativeError::value_error("scale by nothing")),
+            _ => Ok(if up { x.ceil() } else { x.floor() } as i64 * i64::from(n)),
+        }
+    }
+
+    #[op]
+    pub fn even(n: i64) -> bool {
+        n % 2 == 0
+    }
+
+    #[op]
+    pub fn half(x: f32) -> f32 {
+        x / 2.0
+    }
+
+    #[op]
+    pub fn note(n: u32) {
+        let _ = n;
+    }
+}
+
+#[test]
+fn native_code_calls_natives_of_words_as_the_interpreter_does() {
+    let (mut rt, lines) = runtime();
+    rt.add_module::<words::Module>().unwrap();
+    let src = "program Words;
+function Attempt(X: Double; N: Integer; Up: Boolean; Times: Integer): string;
+var
+  I: Integer;
+  R: Int64;
+begin
+  R := 0;
+  try
+    for I := 1 to Times do
+      R := Scale(X, N, Up);
+    Result := IntToStr(R);
+  except
+    Result := 'error: ' + ExceptionParam;
+  end;
+end;
+function Count(Times: Integer): Integer;
+var
+  I: Integer;
+  D: Double;
+begin
+  Result := 0;
+  D := 0;
+  for I := 1 to Times do
+  begin
+    Note(I);
+    if Even(I) then
+      Result := Result + 1;
+    D := D + Half(I);
+  end;
+  if D <> 0.25 * Times * (Times + 1) then
+    Result := -1;
+end;
+begin
+  Attempt(2.5, 3, True, 100000);
+  WriteLn(Attempt(2.5, 3, True, 100000));
+  WriteLn(Attempt(-2.5, -3, False, 100000));
+  WriteLn(Attempt(7, 2, False, 100000));
+  WriteLn(Attempt(1, 0, False, 100000));
+  WriteLn(Attempt(1, 0, False, 1));
+  WriteLn(IntToStr(Count(1000)));
+  WriteLn(IntToStr(Count(200000)));
+end.";
+    let program = rt.load("words", src).unwrap();
+    rt.run_main(&program).unwrap();
+    assert_eq!(take(&lines), ["9", "9", "14", "error: scale by nothing", "error: scale by nothing", "500", "100000"]);
+}
+
+#[test]
+fn bit_operations_with_constants_are_the_same_in_native_code() {
+    let (mut rt, lines) = runtime();
+    let src = "program Bits;
+function Mix(X: Int64; Times: Integer): Int64;
+var
+  I: Integer;
+  C: Cardinal;
+  R: Int64;
+begin
+  R := 0;
+  for I := 1 to Times do
+  begin
+    C := X + I;
+    R := (R xor C) + (X and 255) + (X or 65536) + (X shl 3) + (X shr 60);
+  end;
+  Result := R;
+end;
+procedure Both(X: Int64);
+begin
+  if Mix(X, 20000) = Mix(X, 200) then
+    WriteLn('?');
+  WriteLn(IntToStr(Mix(X, 3)));
+end;
+var
+  Before, After: string;
+begin
+  Before := IntToStr(Mix(5, 3)) + ' ' + IntToStr(Mix(-5, 3)) + ' ' + IntToStr(Mix(4294967295, 3));
+  Both(1);
+  Both(-1);
+  After := IntToStr(Mix(5, 3)) + ' ' + IntToStr(Mix(-5, 3)) + ' ' + IntToStr(Mix(4294967295, 3));
+  if Before = After then
+    WriteLn('same')
+  else
+    WriteLn(Before + ' | ' + After);
+end.";
+    let program = rt.load("bits", src).unwrap();
+    rt.run_main(&program).unwrap();
+    let mix = |x: i64| (1..=3).fold(0i64, |r, i| {
+        (r ^ i64::from((x + i) as u32)) + (x & 255) + (x | 65536) + (x << 3) + ((x as u64) >> 60) as i64
+    });
+    assert_eq!(take(&lines), [mix(1).to_string(), mix(-1).to_string(), "same".into()]);
+}
+
 #[test]
 fn an_event_the_script_does_not_have_is_skipped() {
     let (mut rt, _) = runtime();

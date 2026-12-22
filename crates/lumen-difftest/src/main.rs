@@ -357,7 +357,6 @@ fn dispatch() {
             // Debug: run a single seed in a single tier (which=interp|bytecode).
             let s: u64 = args[1].parse().unwrap();
             let tier = match args.get(2).map(String::as_str) {
-                // "jit": native tier being rewritten; see docs/jit.md.
                 Some("bytecode" | "jit") => Tier::Bytecode,
                 _ => Tier::Interp,
             };

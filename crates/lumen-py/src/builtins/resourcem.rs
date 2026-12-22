@@ -60,7 +60,7 @@ pub mod resource {
         structseq_full(&ty, vals)
     }
 
-    #[op]
+    #[op(needs(system))]
     fn getrusage(it: &mut Interp, who: i32) -> R<Value> {
         match rlimit::getrusage(who) {
             Ok(u) => Ok(rusage_value(it, &u)),
@@ -69,7 +69,7 @@ pub mod resource {
         }
     }
 
-    #[op]
+    #[op(needs(system))]
     fn getrlimit(it: &mut Interp, resource: i32) -> R<Value> {
         check_resource(it, resource)?;
         match rlimit::getrlimit(resource) {
@@ -78,7 +78,7 @@ pub mod resource {
         }
     }
 
-    #[op]
+    #[op(needs(system))]
     fn setrlimit(it: &mut Interp, resource: i32, limits: &Value) -> R<()> {
         check_resource(it, resource)?;
         let l = limits_of(it, limits)?;
@@ -90,7 +90,7 @@ pub mod resource {
         }
     }
 
-    #[op]
+    #[op(needs(system))]
     fn prlimit(it: &mut Interp, pid: i32, resource: i32, limits: Option<&Value>) -> R<Value> {
         check_resource(it, resource)?;
         let new = match limits {

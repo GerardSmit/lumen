@@ -5,8 +5,8 @@
 The fuzz targets `json_parse`, `regexp_compile` and `wasm_decode`, and the `asan` job, fail on
 LeakSanitizer false positives. Property slots NaN-box string, symbol and BigInt handles, so
 LeakSanitizer can't see them (see `fuzz/lsan.supp`). The suppressions are in `fuzz/lsan.supp`,
-but the workflow doesn't pass them yet. This session's token can't push changes to
-`.github/workflows/`, so a maintainer has to apply this change:
+but the workflow doesn't pass them yet. A maintainer with write access to `.github/workflows/` has
+to apply this change:
 
 ```diff
 --- a/.github/workflows/fuzz.yml

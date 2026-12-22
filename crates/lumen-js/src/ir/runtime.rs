@@ -13,6 +13,8 @@ use lumen_vm::bytecode::{ExtCtx, ExtFlow, Thread};
 use lumen_vm::exec::Suspend;
 
 use crate::bytecode::shared::{extension as ext, JsLang, FN_DERIVED};
+use crate::ast::ImportPhase;
+use crate::bytecode::generator::{self, Delegated};
 use crate::bytecode::{ext_ops, for_await};
 use crate::interpreter::{ClassInfo, Interp};
 use crate::value::{Callable, Exotic, Gc, Object, Property, Value};
@@ -54,6 +56,20 @@ pub(crate) mod code {
     pub const FAIL: u8 = ext::IR + 13;
     /// `R(a) = native(R(b)..)` with `c` arguments. The aux word is a [`super::Native`].
     pub const NATIVE: u8 = ext::IR + 14;
+    /// `R(a)` is the function [`super::library::HELPERS`] lists at aux, which is made on its first use.
+    pub const GET_HELPER: u8 = ext::IR + 15;
+    /// `R(a)` is the `import.meta` of the module.
+    pub const IMPORT_META: u8 = ext::IR + 21;
+    /// `R(a)[key] = R(c)` as strict code does it, in a function that is not strict. The key is the
+    /// constant at aux, or `R(b)` for [`IN_REGISTER`].
+    pub const SET_STRICT: u8 = ext::IR + 22;
+    pub const IN_REGISTER: u32 = u32::MAX;
+    /// `R(a)` is the value of the entry `R(b + 1)` of the object `R(b)` itself, which has it. The aux
+    /// word names the key and the cache of the site (`IrFunction::own_keys`).
+    pub const GET_OWN: u8 = ext::IR + 37;
+    /// The entry `R(b + 1)` of the object `R(b)` itself, which has it, gets the value `R(b + 2)`.
+    /// `R(a)` becomes undefined. The aux word is that of [`GET_OWN`].
+    pub const SET_OWN: u8 = ext::IR + 38;
     /// Raise the error of a variable in its temporal dead zone when `R(a)` is the hole. Aux: the
     /// constant with its name.
     pub const CHECK_SET: u8 = ext::IR + 16;
@@ -83,7 +99,9 @@ pub(crate) mod code {
     pub const GET_PARENT: u8 = ext::IR + 27;
     /// `R(a)` is the prototype of `R(b)`, undefined for none.
     pub const GET_PROTOTYPE: u8 = ext::IR + 28;
-    /// Suspend until `R(b)` settles; `R(a)` receives its value.
+    /// Suspend until `R(b)` settles; `R(a)` receives its value. C is 1 when `R(b)` is the result of
+    /// the call right before and nothing else reads it, so that an async callee which finished may
+    /// leave its value there instead of a promise for it.
     pub const AWAIT: u8 = ext::IR + 29;
     /// One round of `yield*` over the iterator record `R(b)`: forward a result and suspend, or
     /// put the final value in `R(a)`. A resume writes what it sends to `R(a)` and runs it again.
@@ -103,6 +121,12 @@ pub(crate) mod code {
     /// `R(a)` is a new object of the template aux with the `c` values `R(b + 1)`, `R(b + 3)`, ...,
     /// that follow its keys.
     pub const NEW_RECORD: u8 = ext::IR + 36;
+    /// One round of `yield*` in an async generator over the iterator record `R(b)`: suspend until
+    /// something settles or is sent, or put the final value in `R(a)`. A resume writes what it
+    /// sends to `R(a)` and runs it again.
+    pub const DELEGATE_ASYNC: u8 = ext::IR + 39;
+    /// `R(a)` is the function behind `import()` in the module or script that runs.
+    pub const IMPORT: u8 = ext::IR + 40;
 }
 
 /// The runtime functions the frontend names, numbered for the aux word of [`code::NATIVE`].
@@ -125,13 +149,26 @@ pub(crate) enum Native {
     PromiseResolve,
     BreakIntoDebugger,
     CopyProperties,
+    ShareElement,
+    HasGlobal,
+    GetOwn,
+    SetOwn,
+    AddOwn,
+    HasOwn,
+    ToObject,
+    IsClosing,
+    GetFieldFor,
+    NameFunction,
+    DeclareFunction,
 }
 
 impl Native {
-    const ALL: [Native; 16] = [
+    const ALL: [Native; 27] = [
         Self::TypeName, Self::HasAttribute, Self::ToKey, Self::ObjectAssign, Self::Freeze, Self::ApplyWithReceiver,
         Self::ConstructList, Self::ConstructorCall, Self::RegexCompile, Self::NilToGlobals, Self::ListSlice,
         Self::Globals, Self::AllKeys, Self::PromiseResolve, Self::BreakIntoDebugger, Self::CopyProperties,
+        Self::ShareElement, Self::HasGlobal, Self::GetOwn, Self::SetOwn, Self::AddOwn, Self::HasOwn, Self::ToObject,
+        Self::IsClosing, Self::GetFieldFor, Self::NameFunction, Self::DeclareFunction,
     ];
 
     pub(crate) fn of(id: Intrinsic) -> Option<Native> {
@@ -152,6 +189,17 @@ impl Native {
             Intrinsic::AllKeys => Self::AllKeys,
             Intrinsic::PromiseResolve => Self::PromiseResolve,
             Intrinsic::BreakIntoDebugger => Self::BreakIntoDebugger,
+            Intrinsic::ShareElement => Self::ShareElement,
+            Intrinsic::HasGlobal => Self::HasGlobal,
+            Intrinsic::GetOwn => Self::GetOwn,
+            Intrinsic::SetOwn => Self::SetOwn,
+            Intrinsic::AddOwn => Self::AddOwn,
+            Intrinsic::HasOwn => Self::HasOwn,
+            Intrinsic::ToObject => Self::ToObject,
+            Intrinsic::IsClosing => Self::IsClosing,
+            Intrinsic::GetFieldFor => Self::GetFieldFor,
+            Intrinsic::NameFunction => Self::NameFunction,
+            Intrinsic::DeclareFunction => Self::DeclareFunction,
             _ => return None,
         })
     }
@@ -159,7 +207,7 @@ impl Native {
 
 /// The key of the constructor on the prototype of a class that Lumen IR wrote. Defining it makes
 /// the class callable (see [`register_class`]); `super(...)` finds the parent's there.
-pub(crate) const INIT: &str = "#\u{0}init";
+const INIT: &str = "\u{0}init";
 
 /// Whether the instruction continues at an address that its aux word holds.
 pub(crate) fn jumps(op: u8) -> bool {
@@ -171,40 +219,43 @@ pub(crate) fn raises(op: u8) -> bool {
     matches!(op, code::FAIL | code::THROW)
 }
 
-/// What the leaf of an instruction may write when it only makes a record or starts a loop over an
-/// array, and counts what that holds or what was there: it collects nothing and runs no code.
-#[cfg(feature = "jit")]
-pub(crate) fn leaf_writes(insn: &lumen_vm::bytecode::Insn) -> Option<&'static [lumen_codegen::ir::AliasClass]> {
-    use crate::bytecode::shared::emit::layout::{LOOP_WRITES, RECORD_WRITES};
-    match insn.opcode() {
-        code::NEW_RECORD => Some(RECORD_WRITES),
-        code::ITERATE => Some(LOOP_WRITES),
-        _ => None,
-    }
-}
-
 /// How native code runs an instruction.
 #[cfg(feature = "jit")]
 pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::ExtJit {
     use lumen_vm::bytecode::jit::ExtJit;
     let (a, c) = (insn.a() as u8, insn.c() as u8);
     let writes = match insn.opcode() {
-        code::AWAIT | code::DELEGATE | code::ITERATE_ASYNC | code::ASYNC_STEP | code::ASYNC_RESULT | code::CLOSE_ASYNC
+        code::AWAIT | code::DELEGATE | code::DELEGATE_ASYNC | code::ITERATE_ASYNC | code::ASYNC_STEP | code::ASYNC_RESULT | code::CLOSE_ASYNC
         | code::ASYNC_CHECK => return ExtJit::Deopt,
         code::CLOSE if insn.aux != 0 => return ExtJit::Deopt,
         // The hole (tag 1) raises; anything else passes.
-        code::CHECK_SET => return ExtJit::Move { dst: a, src: a, deny: 1 << 1 },
+        code::CHECK_SET => return ExtJit::Move { dst: a, src: a, deny: 1 << 1, holes: true },
         code::NEW_RECORD => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_record_leaf },
         code::ITERATE if c == 0 => return ExtJit::Leaf { writes: Some((a, 2)), leaf: iterate_leaf },
         code::DEFINE if insn.aux & 1 != 0 => return ExtJit::Leaf { writes: None, leaf: define_leaf },
-        code::NATIVE if insn.aux == Native::CopyProperties as u32 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: copy_leaf },
+        code::NATIVE => match Native::ALL.get(insn.aux as usize) {
+            // Only an object (tag 8) converts.
+            Some(Native::ToKey) => return ExtJit::Move { dst: a, src: insn.b() as u8, deny: 1 << 8, holes: false },
+            // Only `undefined` (tag 0) and `null` (tag 2) stand for the global object.
+            Some(Native::NilToGlobals) => return ExtJit::Move { dst: a, src: insn.b() as u8, deny: 1 << 0 | 1 << 2, holes: false },
+            Some(Native::CopyProperties) => return ExtJit::Leaf { writes: Some((a, 1)), leaf: copy_leaf },
+            Some(Native::AddOwn | Native::HasOwn) => {
+                return ExtJit::Leaf { writes: Some((a, 1)), leaf: own_leaf };
+            }
+            _ => Some((a, 1)),
+        },
+        code::GET_OWN | code::SET_OWN => {
+            let store = insn.opcode() == code::SET_OWN;
+            return ExtJit::Own { dst: a, on: insn.b() as u8, store, site: insn.aux >> 16, leaf: own_site_leaf };
+        }
+        code::GET_PARENT => return ExtJit::Leaf { writes: Some((a, 1)), leaf: parent_leaf },
         code::NEW_LIST => return ExtJit::Leaf { writes: Some((a, 1)), leaf: list_leaf },
         code::APPEND => return ExtJit::Leaf { writes: None, leaf: append_leaf },
         code::EXTEND if c == 0 => return ExtJit::Leaf { writes: None, leaf: extend_leaf },
         code::DELETE => Some((c, 1)),
         code::UNPACK => (c > 0).then_some((a, c)),
         code::DEFINE | code::ACCESSOR | code::EXTEND | code::SET_PROTOTYPE | code::THROW | code::FAIL
-        | code::CLOSE | code::SET_HIDDEN => None,
+        | code::CLOSE | code::SET_HIDDEN | code::SET_STRICT => None,
         _ => Some((a, 1)),
     };
     ExtJit::Call { writes, branch: None }
@@ -215,55 +266,22 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
 pub(crate) fn jit_record(
     p: &lumen_vm::bytecode::Proto<JsLang>,
     insn: &lumen_vm::bytecode::Insn,
-) -> Option<lumen_vm::bytecode::jit::RecordMake> {
+) -> Option<lumen_vm::bytecode::jit::RecordMake<JsLang>> {
+    use crate::bytecode::shared::emit::records;
+    use lumen_vm::bytecode::jit::{RecordField, RecordMake};
     if insn.opcode() != code::NEW_RECORD {
         return None;
     }
-    let keys = &p.data.ir.as_ref()?.templates.get(insn.aux as usize)?.keys;
+    let template = p.data.ir.as_ref()?.templates.get(insn.aux as usize)?;
     let (first, count) = (insn.b() + 1, insn.c());
-    (keys.len() == count && first + 2 * count <= 256).then_some(lumen_vm::bytecode::jit::RecordMake {
-        tag: 8,
-        first: first as u8,
-        step: 2,
-        count: count as u8,
-        field: record_field,
-        make: record_make,
-        busy: record_busy,
+    (template.keys.len() == count && first + 2 * count <= 256).then(|| RecordMake {
+        dst: insn.a() as u8,
+        clears: 0,
+        fields: (0..count).map(|k| RecordField::Reg((first + 2 * k) as u8)).collect(),
+        of: std::rc::Rc::new(records::Literal(template)),
+        by: None,
+        next: None,
     })
-}
-
-/// `RecordMake::field`: the literal's own property of that name.
-#[cfg(feature = "jit")]
-fn record_field(p: *const u8, insn: &lumen_vm::bytecode::Insn, q: *const u8, k: usize) -> Option<usize> {
-    // SAFETY: the shared JIT passes prototypes of this language.
-    let (p, q) = unsafe { (&*p.cast::<lumen_vm::bytecode::Proto<JsLang>>(), &*q.cast::<lumen_vm::bytecode::Proto<JsLang>>()) };
-    let name = crate::bytecode::shared::lang::field_text(q, k)?;
-    p.data.ir.as_ref()?.templates.get(insn.aux as usize)?.keys.iter().position(|key| &**key == name)
-}
-
-/// `RecordMake::busy`.
-///
-/// # Safety
-/// The shared JIT passes the interpreter.
-#[cfg(feature = "jit")]
-unsafe fn record_busy(lang: *mut u8) -> bool {
-    let i = &(*(lang as *mut JsLang)).0;
-    i.terminating || lumen_common::buffer::gc_pressure() || (crate::cpuprof::pending() && i.cpu_prof.is_some())
-}
-
-/// `RecordMake::make`.
-///
-/// # Safety
-/// The shared JIT passes the interpreter, a prototype of this language, its `NEW_RECORD` and as
-/// many values as that names.
-#[cfg(feature = "jit")]
-unsafe fn record_make(lang: *mut u8, p: *const u8, insn: &lumen_vm::bytecode::Insn, values: *const u8, to: *mut u8) {
-    let i = &mut (*(lang as *mut JsLang)).0;
-    let p = &*p.cast::<lumen_vm::bytecode::Proto<JsLang>>();
-    let values = std::slice::from_raw_parts(values.cast::<Value>(), insn.c());
-    if let Some(t) = p.data.ir.as_ref().and_then(|f| f.templates.get(insn.aux as usize)) {
-        *to.cast::<Value>() = i.make_plain_object_templated(&t.props, &t.keys, values.iter().cloned());
-    }
 }
 
 /// The registers an op of this module reads, for the ops native code runs through a leaf.
@@ -285,13 +303,15 @@ pub(crate) fn jit_reads(insn: &lumen_vm::bytecode::Insn) -> Option<[(u8, u8); 2]
         code::EXTEND => [one(a), (b, 1 + c as u8)],
         code::DEFINE | code::ACCESSOR => [one(a), span(b, c as u8)],
         code::NEW_LIST => [from_b(c), NONE],
+        code::GET_OWN => [from_b(2), NONE],
+        code::SET_OWN => [from_b(3), NONE],
         code::APPEND => [one(a), from_b(c)],
         // The debugger looks at the whole frame.
         code::NATIVE if Native::ALL.get(insn.aux as usize).is_some_and(|n| matches!(n, Native::BreakIntoDebugger)) => return None,
         code::NATIVE => [from_b(c), NONE],
         code::THROW | code::CHECK_SET | code::SET_HIDDEN => [one(a), NONE],
         code::CLOSE if insn.aux == 0 => [(a, 2), NONE],
-        code::FAIL | code::GLOBAL_OPTIONAL | code::GET_HIDDEN | code::NEW_TARGET => [NONE, NONE],
+        code::FAIL | code::GLOBAL_OPTIONAL | code::GET_HIDDEN | code::GET_HELPER | code::IMPORT_META | code::IMPORT | code::NEW_TARGET => [NONE, NONE],
         _ => return None,
     })
 }
@@ -302,6 +322,8 @@ pub(crate) fn jit_sets(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8)> {
     use lumen_vm::bytecode::jit::ExtJit;
     match jit(insn) {
         ExtJit::Call { writes, branch: None } | ExtJit::Leaf { writes, .. } => writes,
+        ExtJit::Own { dst, .. } => Some((dst, 1)),
+        ExtJit::Move { dst, src, .. } if dst != src => Some((dst, 1)),
         _ => None,
     }
 }
@@ -315,7 +337,7 @@ unsafe extern "C" fn new_record_leaf(lang: *mut u8, proto: *const u8, pc: u32, r
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
     let w = p.code[pc as usize];
     let (a, b, c) = (a_of(w), b_of(w), c_of(w));
-    if record_busy(lang) {
+    if crate::bytecode::shared::emit::records::record_busy(lang) {
         return 1;
     }
     let Some(t) = p.data.ir.as_ref().and_then(|f| f.templates.get(p.code[pc as usize + 1] as usize)) else { return 1 };
@@ -363,10 +385,47 @@ unsafe extern "C" fn copy_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *
     0
 }
 
+/// [`code::GET_OWN`] and [`code::SET_OWN`] as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn own_site_leaf(_: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (a, b, _) = operands(proto, pc);
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let store = lumen_vm::bytecode::insn::op_of(p.code[pc as usize]) == code::SET_OWN;
+    let regs = regs as *mut Value;
+    let args = std::slice::from_raw_parts(regs.add(b), if store { 3 } else { 2 });
+    let Some(value) = own_at(p, p.code[pc as usize + 1], args) else { return 1 };
+    *regs.add(a) = value;
+    0
+}
+
+/// [`own_entry`] as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn own_leaf(_: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (a, b, c) = operands(proto, pc);
+    let which = (&(*(proto as *const lumen_vm::bytecode::Proto<JsLang>)).code)[pc as usize + 1];
+    let regs = regs as *mut Value;
+    let Some(&which) = Native::ALL.get(which as usize) else { return 1 };
+    let Some(value) = own_entry(which, std::slice::from_raw_parts(regs.add(b), c)) else { return 1 };
+    *regs.add(a) = value;
+    0
+}
+
+/// [`code::GET_PARENT`] of a data property as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn parent_leaf(_: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (a, _, c) = operands(proto, pc);
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let Some(Value::Str(name)) = p.consts.get(p.code[pc as usize + 1] as usize) else { return 1 };
+    let regs = regs as *mut Value;
+    let Some(value) = inherited(&*regs.add(c), name.as_str()) else { return 1 };
+    *regs.add(a) = value;
+    0
+}
+
 /// [`code::NEW_LIST`] as an `ExtLeaf`; declines under memory pressure.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn list_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
-    if record_busy(lang) {
+    if crate::bytecode::shared::emit::records::record_busy(lang) {
         return 1;
     }
     let (a, b, c) = operands(proto, pc);
@@ -459,7 +518,7 @@ fn key_of(l: &mut JsLang, key: &Value) -> Result<Rc<str>, Value> {
 /// The iterator, its `next` method and the state of an iterator record. The state is `true` once
 /// the iterator is done; `yield*` keeps the kind of its last resume there as a number, and `for
 /// await` its own state (see `crate::bytecode::for_await`).
-fn record(v: &Value) -> Option<[Value; 3]> {
+pub(super) fn record(v: &Value) -> Option<[Value; 3]> {
     let Value::Obj(o) = v else { return None };
     let b = o.borrow();
     let parts = match &b.call {
@@ -653,22 +712,27 @@ fn rename(f: &Value, name: &str) {
 }
 
 /// Make the class whose prototype is `proto` callable as the constructor `ctor`, which Lumen IR
-/// wrote, and record it as a class for the interpreter's `new`.
-fn register_class(i: &mut Interp, proto: &Value, ctor: &Value) {
-    let (Value::Obj(p), Value::Obj(f)) = (proto, ctor) else { return };
+/// wrote, and record it as a class for the interpreter's `new`. False when that is no class that
+/// waits for its constructor.
+fn register_class(i: &mut Interp, proto: &Value, ctor: &Value) -> bool {
+    let (Value::Obj(p), Value::Obj(f)) = (proto, ctor) else { return false };
     let class = match p.borrow().props.get("constructor").map(|c| c.value()) {
-        Some(Value::Obj(c)) => c,
-        _ => return,
+        Some(Value::Obj(c)) if c.borrow().is_constructor && matches!(c.borrow().call, Callable::None) => c,
+        _ => return false,
     };
     let user = match &f.borrow().call {
         Callable::User(u) => u.clone(),
-        _ => return,
+        _ => return false,
     };
     let derived = user.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & FN_DERIVED != 0);
     if let Some(body) = &user.body {
         body.proto.data.set_class();
     }
     let field_env = user.env.clone();
+    let plan = match user.func.fields {
+        Some(_) => crate::bytecode::ctor_plan::PlanState::Cold,
+        None => crate::bytecode::ctor_plan::PlanState::Off,
+    };
     class.borrow_mut().call = Callable::User(user);
     i.class_info.insert(
         Gc::as_ptr(&class) as usize,
@@ -678,10 +742,11 @@ fn register_class(i: &mut Interp, proto: &Value, ctor: &Value) {
             derived,
             instance_initializers: Vec::new(),
             private_members: Vec::new(),
-            plan: crate::bytecode::ctor_plan::PlanState::Off,
+            plan,
         },
     );
     i.gc_pin(&class);
+    true
 }
 
 /// [`define`] of an enumerable property that is no function, whose name it would show.
@@ -692,6 +757,166 @@ fn define_fast(i: &Interp, on: &Value, key: &Value, value: &Value) -> bool {
     }
 }
 
+/// The pointer of a text.
+#[inline(always)]
+fn text_word(text: &crate::lstr::LStr) -> usize {
+    const _: () = assert!(std::mem::size_of::<crate::lstr::LStr>() == std::mem::size_of::<usize>());
+    // SAFETY: a text is one pointer; its bits are copied, not the count.
+    unsafe { std::mem::transmute_copy::<crate::lstr::LStr, usize>(text) }
+}
+
+/// `Lang::jit_own_key`.
+#[cfg(feature = "jit")]
+pub(crate) fn own_key(p: &lumen_vm::bytecode::Proto<JsLang>, insn: &lumen_vm::bytecode::Insn) -> Option<(u8, usize)> {
+    let word = p.data.ir.as_ref()?.own_keys.get(insn.aux as usize & 0xffff)?.word();
+    (word != 0).then_some((6, word))
+}
+
+/// [`own_entry`] of the site that `aux` names: a read of `[object, key]`, or a store with the value
+/// after them.
+#[inline]
+fn own_at(p: &lumen_vm::bytecode::Proto<JsLang>, aux: u32, args: &[Value]) -> Option<Value> {
+    let [Value::Obj(on), key @ Value::Str(text), rest @ ..] = args else { return None };
+    let own = p.data.ir.as_ref()?.own_keys.get(aux as usize & 0xffff)?;
+    let (cache, word) = (p.ic((aux >> 16) as usize), text_word(text));
+    if own.word() == word {
+        let hit = match rest {
+            [value] => Interp::ic_own_put(on, value, cache).then_some(Value::Undefined),
+            _ => Interp::ic_own_hit(on, cache),
+        };
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    let done = own_entry(if rest.is_empty() { Native::GetOwn } else { Native::SetOwn }, args)?;
+    if own.take(key, word, cache) {
+        Interp::ic_own_fill(on, text.as_str(), cache);
+    }
+    Some(done)
+}
+
+/// What the operations on an entry of an object itself do when the object has it, or for
+/// [`Native::AddOwn`] when it can get it. No other object and no code of the program has a say.
+fn own_entry(which: Native, args: &[Value]) -> Option<Value> {
+    let [Value::Obj(on), Value::Str(key), rest @ ..] = args else { return None };
+    match (which, rest) {
+        (Native::GetOwn, []) => {
+            let on = on.try_borrow().ok()?;
+            on.props.get(key.as_str()).filter(|p| !p.accessor()).map(|p| p.value())
+        }
+        (Native::HasOwn, []) if Interp::is_private_key(key.as_str()) => {
+            Some(Value::Bool(on.try_borrow().ok()?.props.contains(key.as_str())))
+        }
+        (Native::SetOwn, [value]) => {
+            let old = {
+                let mut on = on.try_borrow_mut().ok()?;
+                let p = on.props.get_mut(key.as_str()).filter(|p| !p.accessor())?;
+                let old = p.value();
+                p.set_value(value.clone());
+                old
+            };
+            drop(old);
+            Some(Value::Undefined)
+        }
+        (Native::AddOwn, [value]) => {
+            let mut on = on.try_borrow_mut().ok()?;
+            if !on.extensible || on.props.contains(key.as_str()) {
+                return None;
+            }
+            on.props.insert(key.as_str(), Property::data(value.clone(), true, false, false));
+            Some(Value::Undefined)
+        }
+        _ => None,
+    }
+}
+
+/// The data property `name` that an object inherits from the prototype of `home`, when finding it
+/// runs no code. None for anything else.
+fn inherited(home: &Value, name: &str) -> Option<Value> {
+    let Value::Obj(home) = home else { return None };
+    let mut at = home.try_borrow().ok()?.proto.clone();
+    while let Some(o) = at {
+        let b = o.try_borrow().ok()?;
+        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None | Exotic::Array | Exotic::Error) {
+            return None;
+        }
+        if let Some(p) = b.props.get(name) {
+            return (!p.accessor()).then(|| p.value()).filter(|v| !matches!(v, Value::Empty));
+        }
+        at = b.proto.clone();
+    }
+    None
+}
+
+/// The function of [`super::library::HELPERS`] at `at`, which every realm makes once and keeps
+/// where no script finds it.
+fn helper(l: &mut JsLang, at: usize) -> Result<Value, Value> {
+    use super::library::{part, HELPERS};
+    let Some(&(name, trigger)) = HELPERS.get(at) else { return Err(error(l, "InternalError", "an unknown helper")) };
+    let hidden = |name: &str| format!("#{name}\u{1}");
+    if let Some(p) = l.0.global.borrow().props.get(&hidden(name)) {
+        return Ok(p.value());
+    }
+    let own: Option<(usize, crate::value::NativeFn)> = match name {
+        "%arguments" => Some((1, |_, _, args| Ok(args.first().cloned().unwrap_or_default()))),
+        "%privateKey" => Some((1, private_key)),
+        "%setParent" => Some((5, set_parent)),
+        _ => None,
+    };
+    let mut made = Vec::new();
+    match own {
+        Some((length, f)) => made.push((name, Value::Obj(l.0.make_native(name, length, f)))),
+        None => {
+            let code = part(trigger).unwrap_or_default();
+            let code = format!(
+                "(function () {{ const g = {{}}; (function (__host) {{\n{code}\n}})({{ globals: function () {{ return g; }} }}); return g; }})()"
+            );
+            let env = l.0.global_env.clone();
+            let r = l.0.perform_eval(&code, &env, false);
+            let all = l.lift(r)?;
+            for (name, _) in HELPERS.iter().filter(|(_, t)| *t == trigger) {
+                let r = l.0.get_member(&all, name);
+                made.push((name, l.lift(r)?));
+            }
+        }
+    }
+    let mut global = l.0.global.borrow_mut();
+    let mut found = Value::Undefined;
+    for (n, f) in made {
+        if n == name {
+            found = f.clone();
+        }
+        global.props.insert(hidden(n), Property::data(f, true, false, true));
+    }
+    Ok(found)
+}
+
+/// The key of the private name spelled in the first argument, which is another one every time.
+fn private_key(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+    i.accessor_seq += 1;
+    let name = match args.first() {
+        Some(Value::Str(s)) => s.as_str(),
+        _ => "",
+    };
+    Ok(Value::from_string(format!("#{name}\u{1}{}", i.accessor_seq)))
+}
+
+/// `super[key] = value`: `(parent, receiver, key, value, strict)`.
+fn set_parent(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [parent, receiver, key, value, strict] = args else { return Ok(Value::Undefined) };
+    let done = if matches!(parent, Value::Undefined | Value::Null) {
+        Err(i.throw("TypeError", "cannot set a property of a null super base"))
+    } else {
+        i.to_property_key(key)
+            .and_then(|key| Ok((i.set_member_recv(parent, &key, value.clone(), receiver.clone())?, key)))
+            .and_then(|(done, key)| match strict {
+                Value::Bool(true) if !done => Err(i.throw("TypeError", format!("cannot assign to read only property '{key}'"))),
+                _ => Ok(()),
+            })
+    };
+    done.map(|()| Value::Undefined).map_err(crate::interpreter::abrupt_value)
+}
+
 /// Give `on` the own property `key`. Object literals and fields define it like an assignment to a
 /// new property would; class members are not enumerable.
 fn define(l: &mut JsLang, on: &Value, key: &Value, value: Value, enumerable: bool) -> Result<(), Value> {
@@ -699,11 +924,8 @@ fn define(l: &mut JsLang, on: &Value, key: &Value, value: Value, enumerable: boo
         return Ok(());
     }
     let key = key_of(l, key)?;
-    if &*key == INIT {
-        register_class(&mut l.0, on, &value);
-    } else if value.is_callable() {
-        let name = shown_name(&l.0, &key);
-        l.0.set_fn_name(&value, &name);
+    if &*key == INIT && register_class(&mut l.0, on, &value) {
+        return Ok(());
     }
     if enumerable || Interp::is_private_key(&key) {
         let r = l.0.define_instance_field(on, &key, value);
@@ -714,7 +936,7 @@ fn define(l: &mut JsLang, on: &Value, key: &Value, value: Value, enumerable: boo
     };
     let property = match &*key {
         "prototype" if o.borrow().is_constructor => Property::data(value, false, false, false),
-        "length" | "name" if !value.is_callable() && on.is_callable() => Property::data(value, false, false, true),
+        "length" | "name" if !value.is_callable() && (on.is_callable() || o.borrow().is_constructor) => Property::data(value, false, false, true),
         _ => Property::data(value, true, false, true),
     };
     o.borrow_mut().props.insert(key, property);
@@ -738,6 +960,9 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
         }
         code::DELETE => {
             let (on, key) = (reg(th, a), reg(th, b));
+            if matches!(on, Value::Undefined | Value::Null) {
+                return Err(error(l, "TypeError", "cannot convert undefined or null to an object"));
+            }
             let key = key_of(l, &key)?;
             let r = l.0.delete_prop_with(on, &key, aux != 0);
             let done = l.lift(r)?;
@@ -851,6 +1076,17 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let Some(&which) = Native::ALL.get(aux as usize) else {
                 return Err(error(l, "InternalError", "an unknown native"));
             };
+            let quick = match which {
+                Native::ToKey => Some(th.slot(base + b)).filter(|v| !matches!(v, Value::Obj(_))).cloned(),
+                Native::AddOwn | Native::HasOwn => {
+                    own_entry(which, th.window_mut(base + b, base + b + c))
+                }
+                _ => None,
+            };
+            if let Some(v) = quick {
+                th.set_slot(base + a, v);
+                return Ok(ExtFlow::Next);
+            }
             let args: Vec<Value> = (0..c).map(|k| reg(th, b + k)).collect();
             if matches!(which, Native::BreakIntoDebugger) {
                 lumen_vm::bytecode::debug::stop(l, th, cx.pc);
@@ -961,12 +1197,47 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let v = reg(th, a);
             l.0.global.borrow_mut().props.insert(key, Property::data(v, true, false, true));
         }
+        code::GET_HELPER => {
+            let f = helper(l, aux as usize)?;
+            th.set_slot(base + a, f);
+        }
+        op @ (code::GET_OWN | code::SET_OWN) => {
+            let count = if op == code::SET_OWN { 3 } else { 2 };
+            let value = match own_at(cx.proto, aux, th.window_mut(base + b, base + b + count)) {
+                Some(v) => v,
+                None => {
+                    let args: Vec<Value> = (0..count).map(|k| reg(th, b + k)).collect();
+                    native(l, if op == code::SET_OWN { Native::SetOwn } else { Native::GetOwn }, &args)?
+                }
+            };
+            th.set_slot(base + a, value);
+        }
+        code::IMPORT_META => {
+            let env = l.0.vm_shared.env();
+            let meta = l.0.import_meta_in(&env);
+            th.set_slot(base + a, meta);
+        }
+        code::SET_STRICT => {
+            let (on, value) = (reg(th, a), reg(th, c));
+            let key = match aux {
+                code::IN_REGISTER => key_of(l, &reg(th, b))?.to_string(),
+                aux => text(cx, aux).to_string(),
+            };
+            let saved = std::mem::replace(&mut l.0.strict, true);
+            let r = l.0.set_member(&on, &key, value);
+            l.0.strict = saved;
+            l.lift(r)?;
+        }
         code::NEW_TARGET => {
             let v = l.0.new_target.clone();
             th.set_slot(base + a, v);
         }
         code::GET_PARENT => {
             let name = text(cx, aux);
+            if let Some(v) = inherited(th.slot(base + c), &name) {
+                th.set_slot(base + a, v);
+                return Ok(ExtFlow::Next);
+            }
             let parent = l.0.prototype_of(&reg(th, c));
             if matches!(parent, Value::Undefined | Value::Null) {
                 return Err(error(l, "TypeError", &format!("cannot read property '{name}' of a null super base")));
@@ -991,7 +1262,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                 _ => (Value::Undefined, 0.0),
             };
             let mut stack = vec![received, Value::Num(mode)];
-            let r = crate::bytecode::generator::delegate_step(&mut l.0, &[iterator, next], 0, &mut stack);
+            let r = generator::delegate_step(&mut l.0, &[iterator, next], 0, &mut stack);
             match l.lift(r)? {
                 Some(result) => {
                     return Ok(ExtFlow::Suspend { s: Suspend::Yield(result), dst: a as u8, want: 1 });
@@ -1006,6 +1277,37 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                     th.set_slot(base + a, value);
                 }
             }
+        }
+        code::DELEGATE_ASYNC => {
+            let rec = reg(th, b);
+            let Some(mut parts) = record(&rec) else { return Err(not_an_iterator(l)) };
+            let r = generator::delegate_step_async(&mut l.0, &mut parts, reg(th, a));
+            let [_, _, state] = parts;
+            set_state(&rec, state);
+            let s = match l.lift(r)? {
+                Delegated::Await(v) => Suspend::Await(v),
+                Delegated::Yield(v) => Suspend::Yield(v),
+                Delegated::Done { value, returning: true } => return Err(super::suspend::returning(th, cx.proto, value)),
+                Delegated::Done { value, .. } => {
+                    th.set_slot(base + a, value);
+                    return Ok(ExtFlow::Next);
+                }
+            };
+            return Ok(ExtFlow::Suspend { s, dst: a as u8, want: 1 });
+        }
+        code::IMPORT => {
+            let env = l.0.vm_shared.env();
+            let f = l.0.new_native_fn("import", 1, Rc::new(move |i: &mut Interp, _, args: &[Value]| {
+                let arg = |k: usize| args.get(k).cloned().unwrap_or_default();
+                let phase = match arg(2) {
+                    Value::Num(n) if n == 1.0 => ImportPhase::Source,
+                    Value::Num(n) if n == 2.0 => ImportPhase::Defer,
+                    _ => ImportPhase::Evaluation,
+                };
+                let options = Some(arg(1)).filter(|v| !matches!(v, Value::Undefined));
+                i.import_call_finish(arg(0), options, phase, &env).map_err(crate::interpreter::abrupt_value)
+            }));
+            th.set_slot(base + a, f);
         }
         code::ITERATE_ASYNC => {
             let mut parts = Vec::with_capacity(3);
@@ -1153,6 +1455,61 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
             let keys = l.0.for_in_keys(&arg(0));
             let keys = l.lift(keys)?;
             l.0.make_array(keys)
+        }
+        Native::ShareElement => {
+            if let (Value::Obj(arguments), Value::Num(at), Value::Obj(cell)) = (arg(0), arg(1), arg(2)) {
+                l.0.share_argument(&arguments, at as usize, cell);
+            }
+            Value::Undefined
+        }
+        Native::HasGlobal => {
+            let name = key_of(l, &arg(0))?;
+            let env = l.0.vm_shared.env();
+            let r = l.0.names_variable(&name, &env);
+            Value::Bool(l.lift(r)?)
+        }
+        // The cases that [`own_entry`] leaves.
+        Native::GetOwn | Native::SetOwn | Native::AddOwn => {
+            let message = match (which, arg(0)) {
+                (Native::AddOwn, Value::Obj(o)) if o.borrow().extensible => "cannot give an object the same private member twice",
+                (Native::AddOwn, _) => "cannot give this value a private member",
+                _ => "cannot access a private member of an object whose class did not declare it",
+            };
+            return Err(error(l, "TypeError", message));
+        }
+        Native::HasOwn => match arg(0) {
+            on @ Value::Obj(_) => {
+                let key = key_of(l, &arg(1))?;
+                Value::Bool(crate::builtins::has_own_property_trapped(&mut l.0, &on, &key)?)
+            }
+            _ => Value::Bool(false),
+        },
+        Native::ToObject => match arg(0) {
+            v @ Value::Obj(_) => v,
+            Value::Undefined | Value::Null => return Err(error(l, "TypeError", "cannot convert undefined or null to an object")),
+            v => crate::builtins::box_primitive_pub(&mut l.0, v),
+        },
+        Native::NameFunction => {
+            let key = key_of(l, &arg(1))?;
+            let name = shown_name(&l.0, &key);
+            l.0.set_fn_name(&arg(0), &name);
+            arg(0)
+        }
+        Native::DeclareFunction => {
+            let name = key_of(l, &arg(0))?;
+            let env = l.0.vm_shared.env();
+            l.0.declare_function(&name, arg(1), &env);
+            Value::Undefined
+        }
+        Native::IsClosing => Value::Bool(super::suspend::returned(&arg(0)).is_some()),
+        Native::GetFieldFor => {
+            let on = arg(0);
+            if matches!(on, Value::Undefined | Value::Null) {
+                return Err(error(l, "TypeError", "cannot read a property of a null super base"));
+            }
+            let key = key_of(l, &arg(1))?;
+            let r = l.0.get_member_recv(&on, &key, arg(2));
+            l.lift(r)?
         }
         Native::PromiseResolve => l.0.promise_resolve_checked(arg(0))?,
         Native::BreakIntoDebugger => Value::Undefined,

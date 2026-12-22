@@ -5,6 +5,8 @@ use std::rc::Rc;
 
 #[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, FloatMod, JitMode, JitSpec, RcSpec, Truth};
+use lumen_common::native::raw::{finish, raw_error, Raw, RawArg, RawEntry, RawRet};
+use lumen_common::native::NativeError;
 use lumen_vm::bytecode::*;
 use lumen_vm::exec::{Coroutine, FramePool, IcSlot, Suspend};
 use lumen_vm::value::VmValue;
@@ -102,6 +104,10 @@ pub struct ToyIc(pub u32);
 
 impl IcSlot for ToyIc {
     const EMPTY: ToyIc = ToyIc(0);
+
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 pub const EXT_ADDI: u8 = EXT_BASE;
@@ -189,6 +195,10 @@ pub struct Toy {
     pub global_misses: u32,
     /// Calls of the math natives that went through the native call protocol.
     pub math_calls: u32,
+    /// Calls of the natives with an entry on words that went through the native call protocol.
+    pub word_calls: u32,
+    /// `Lang::raw_after` calls.
+    pub after_words: u32,
     /// Single-result count calls completed without the native stack protocol.
     pub native_leaves: u32,
     /// `Lang::safepoint` calls.
@@ -263,6 +273,7 @@ impl Lang for Toy {
 
     const HAS_INT: bool = TOY_INT;
     const YIELD_AT_POLL: bool = true;
+    const TAIL_NEST: u32 = 8;
     #[cfg(feature = "jit")]
     const JIT_FACTS: bool = TOY_FACTS;
     // The int variant promotes overflow, so only opt in for the float toy.
@@ -294,6 +305,7 @@ impl Lang for Toy {
             offset: 0,
             wide: true,
             sticky: false,
+            quiet: false,
         }),
         cell: Some(CellSpec {
             tag: 7,
@@ -377,6 +389,7 @@ impl Lang for Toy {
                 dst: insn.a() as u8,
                 src: insn.b() as u8,
                 deny: 1 << 5,
+                holes: true,
             },
             _ => ExtJit::Deopt,
         }
@@ -687,6 +700,17 @@ impl Lang for Toy {
 
     fn call_other(&mut self, th: &mut Thread<Toy>, call: NativeCall) -> Result<CallOther, Value> {
         let callee = th.slot(call.func).clone();
+        if let Value::Address(CALL_FIRST) = callee {
+            // `CALL_FIRST(f, args...)` becomes `f(args...)`.
+            let f = th.slot(call.first()).clone();
+            for i in 1..call.nargs {
+                let v = th.slot(call.first() + i).clone();
+                th.set_slot(call.first() + i - 1, v);
+            }
+            th.set_top(call.first() + call.nargs - 1);
+            th.set_callee(&call, f);
+            return Ok(CallOther::Retry { nargs: call.nargs - 1 });
+        }
         let f = match &callee {
             Value::Table(t) => t.borrow().map.get("call").cloned(),
             _ => None,
@@ -809,6 +833,41 @@ impl Lang for Toy {
             return None;
         };
         Some(MathCall { f, at: 0 })
+    }
+
+    const RAW_ENTRIES: bool = true;
+
+    #[cfg(feature = "jit")]
+    fn native_called(&self, f: &Value, args: &[Value]) -> Option<usize> {
+        match (f, args) {
+            (Value::Native(_), _) => Some(0),
+            (Value::Address(CALL_FIRST), [Value::Native(_), ..]) => Some(1),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_entry(&self, f: &Value) -> Option<RawEntry> {
+        let Value::Native(n) = f else { return None };
+        WORD_NATIVES.iter().find(|(g, _)| *g as usize == *n as usize).map(|(_, entry)| *entry)
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_error(&mut self, _: &mut Thread<Toy>, _: NativeCall, error: NativeError) -> Value {
+        err(error.message)
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_wide(&mut self, _: &mut Thread<Toy>, _: NativeCall, n: i128) -> Result<Value, Value> {
+        wide(n)
+    }
+
+    #[cfg(feature = "jit")]
+    const RAW_FLAG: Option<fn() -> *const u8> = Some(|| DUE.with(|due| due.as_ptr().cast_const()));
+
+    #[cfg(feature = "jit")]
+    fn raw_after(&mut self, _: &mut Thread<Toy>) -> Result<(), Value> {
+        self.after_words()
     }
 
     fn ext(&mut self, th: &mut Thread<Toy>, cx: ExtCtx<'_, Toy>) -> Result<ExtFlow<Value>, Value> {
@@ -958,6 +1017,124 @@ pub fn n_sumdiff(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<Nat
 pub fn n_count(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
     th.push(Value::Num(c.nargs as f64));
     Ok(NativeRet::Return(1))
+}
+
+/// Called with a function and its arguments, calls that function.
+pub const CALL_FIRST: usize = 7;
+
+thread_local! {
+    /// What waits for the next native to return: something to do, or an error (2).
+    static DUE: Cell<u8> = const { Cell::new(0) };
+}
+
+/// Integer `n` that a native returned, one no value of the language is.
+fn wide(n: i128) -> Result<Value, Value> {
+    Err(err(format!("wide {n}")))
+}
+
+impl Toy {
+    fn after_words(&mut self) -> Result<(), Value> {
+        self.after_words += 1;
+        match DUE.take() {
+            2 => Err(err("due")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The word of `v` as an argument `raw`, if it is one.
+fn word_of(v: &Value, raw: Raw) -> Option<u64> {
+    let int = |least: i64, most: i64| {
+        let n = match v {
+            Value::Int(n) => *n,
+            Value::Num(x) if x.fract() == 0.0 => *x as i64,
+            _ => return None,
+        };
+        (least..=most).contains(&n).then_some(n as u64)
+    };
+    match raw {
+        Raw::F64 => as_f64(v).map(f64::to_bits),
+        Raw::I32 => int(i32::MIN.into(), i32::MAX.into()),
+        Raw::U32 => int(0, u32::MAX.into()),
+        Raw::I64 => int(i64::MIN, i64::MAX),
+        Raw::U64 => int(0, i64::MAX),
+        Raw::Bool => matches!(v, Value::Bool(_)).then(|| (*v == Value::Bool(true)) as u64),
+        Raw::Void => None,
+    }
+}
+
+/// The ordinary call of a native that has an entry on words.
+fn on_values(toy: &mut Toy, th: &mut Thread<Toy>, c: NativeCall, entry: RawEntry) -> Result<NativeRet, Value> {
+    toy.word_calls += 1;
+    let mut words = [0; 8];
+    for (k, &raw) in entry.args.iter().enumerate() {
+        let v = th.arg(&c, k).cloned().unwrap_or_default();
+        words[k] = word_of(&v, raw).ok_or_else(|| err(format!("argument {k} is {v:?}")))?;
+    }
+    // SAFETY: the words are of the entry's types.
+    let failed = unsafe { (entry.call)(words.as_mut_ptr()) };
+    if failed != 0 {
+        // SAFETY: the entry failed just now.
+        return Err(err(unsafe { raw_error(words[0]) }.message));
+    }
+    let int = |n: i128| match (TOY_INT, i64::try_from(n)) {
+        (true, Ok(n)) => Ok(Value::Int(n)),
+        (false, _) if n.unsigned_abs() < 1 << 53 => Ok(Value::Num(n as f64)),
+        _ => wide(n),
+    };
+    let v = match entry.ret {
+        Raw::Void => Value::Nil,
+        Raw::F64 => Value::Num(f64::from_bits(words[0])),
+        Raw::Bool => Value::Bool(words[0] != 0),
+        Raw::U64 => int(words[0].into())?,
+        _ => int((words[0] as i64).into())?,
+    };
+    if DUE.get() != 0 {
+        toy.after_words()?;
+    }
+    th.push(v);
+    Ok(NativeRet::Return(1))
+}
+
+/// Natives on words: `$name(args)` and its entry.
+macro_rules! word_natives {
+    ($(fn $name:ident($($arg:ident: $t:ty),*) -> $ret:ty $body:block)*) => {
+        $(pub fn $name(toy: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+            let entry = WORD_NATIVES.iter().find(|(g, _)| *g as usize == $name as NativeFn as usize).unwrap().1;
+            on_values(toy, th, c, entry)
+        })*
+        static WORD_NATIVES: &[(NativeFn, RawEntry)] = &[$(($name as NativeFn, {
+            unsafe extern "C" fn call(words: *mut u64) -> u32 {
+                let mut at = words;
+                $(let $arg = <$t as RawArg>::from_word(*at); at = at.add(1);)*
+                let _ = at;
+                let r: $ret = (|| $body)();
+                finish(words, r.into_word())
+            }
+            RawEntry { args: &[$(<$t as RawArg>::RAW),*], ret: <$ret as RawRet>::RAW, call }
+        })),*];
+    };
+}
+
+word_natives! {
+    fn n_blend(x: f64, n: i32, up: bool) -> Result<i64, NativeError> {
+        match n {
+            0 => Err(NativeError::value_error("blend of nothing")),
+            _ => Ok((if up { x.ceil() } else { x.floor() }) as i64 * i64::from(n)),
+        }
+    }
+    fn n_pack(high: u32, low: u32) -> u64 {
+        u64::from(high) << 32 | u64::from(low)
+    }
+    fn n_half(x: f32) -> f32 {
+        x / 2.0
+    }
+    fn n_whole(n: i64) -> bool {
+        n % 2 == 0
+    }
+    fn n_due(n: u64) -> () {
+        DUE.set(n as u8);
+    }
 }
 
 /// `floor(x)`: an integer is its own.

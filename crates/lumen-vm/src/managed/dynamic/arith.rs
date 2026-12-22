@@ -1242,8 +1242,8 @@ mod tests {
     #[test]
     fn bitwise_coercion_precedes_integer_tags_and_keeps_domain_checks() {
         use crate::managed::dynamic::image::tests::with_names;
-        let js = Rules::COERCES_TO_NUMBER;
-        with_names(js, &[], |ctx| {
+        let coerces = Rules::COERCES_TO_NUMBER;
+        with_names(coerces, &[], |ctx| {
             let shift = |x: Value, y: Value| ctx.arith(abi::ARITH_USHR, &x, &y).unwrap().word();
             assert_eq!(shift(int32(-1), int32(0)), Word::num(4294967295.0));
             assert_eq!(shift(Value::int(-1), int32(32)), Word::num(4294967295.0));
@@ -1261,7 +1261,7 @@ mod tests {
             assert_eq!(ctx.arith(abi::ARITH_OR, &int32(-1), &int32(0)).unwrap().word(), Word::num(4294967295.0));
             assert_eq!(ctx.complement(&int32(0)).unwrap().word(), Word::int32(-1));
         });
-        for rules in [js.with(Rules::CHECKED_INTEGERS), Rules::MATH_DOMAIN_ERRORS] {
+        for rules in [coerces.with(Rules::CHECKED_INTEGERS), Rules::MATH_DOMAIN_ERRORS] {
             with_names(rules, &[], |ctx| {
                 assert_eq!(ctx.arith(abi::ARITH_XOR, &int32(1), &int32(-1)).unwrap_err(), EXCEPTION);
                 assert_eq!(ctx.pending.replace(0), abi::DOMAIN);

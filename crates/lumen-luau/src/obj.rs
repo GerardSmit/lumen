@@ -48,6 +48,8 @@ pub struct NativeFunc {
     /// The name argument errors use (`invalid argument #1 to 'sub'`).
     pub name: &'static str,
     pub upvals: Vec<Value>,
+    /// The entry on plain words of a bound native.
+    pub raw: Option<lumen_bind::RawEntry>,
 }
 
 /// The tag of `newproxy` userdata (Luau's `UTAG_PROXY`): `typeof` ignores their `__type`.
@@ -293,7 +295,12 @@ pub fn new_table(t: Table) -> Value {
 }
 
 pub fn new_native(name: &'static str, f: NativeFn, upvals: Vec<Value>) -> Value {
-    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals })))
+    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals, raw: None })))
+}
+
+/// A native bound with `lumen_bind`.
+pub fn new_bound(name: &'static str, f: NativeFn, desc: &'static lumen_bind::FnDesc) -> Value {
+    Value::Function(alloc(ObjKind::Native(NativeFunc { f, name, upvals: Vec::new(), raw: desc.raw })))
 }
 
 pub fn new_buffer(store: ByteStore) -> Value {

@@ -22,7 +22,7 @@ pub(super) fn install_json(it: &mut Interp) {
             }
         } else if json_is_array(i, &replacer)? {
             let len = match &replacer {
-                Value::Obj(o) if proxy_pair(i, &replacer).is_none() => i.array_length(o),
+                Value::Obj(o) if proxy_pair(i, &replacer).is_none() => i.array_length(o) as u64,
                 Value::Obj(o) => ab(i.to_length(o))?,
                 _ => 0,
             };
@@ -172,7 +172,7 @@ struct JsonSer<'a> {
 #[derive(Clone, Copy)]
 enum JsonKey<'k> {
     Str(&'k str),
-    Index(usize),
+    Index(u64),
 }
 
 impl JsonKey<'_> {
@@ -325,7 +325,7 @@ impl JsonSer<'_> {
                     let len = if is_proxy {
                         ab(i.to_length(o))?
                     } else {
-                        i.array_length(o)
+                        i.array_length(o) as u64
                     };
                     self.out.push('[');
                     for k in 0..len {
@@ -482,7 +482,7 @@ fn internalize_json_property(
             for idx in 0..len {
                 let k = idx.to_string();
                 let child = match record {
-                    Some(JsonRecord::Arr(elems)) => elems.get(idx),
+                    Some(JsonRecord::Arr(elems)) => elems.get(idx as usize),
                     _ => None,
                 };
                 let new_el = internalize_json_property(i, &val, &k, reviver, child)?;

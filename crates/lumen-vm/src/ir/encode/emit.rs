@@ -90,6 +90,9 @@ impl<L: Lang> Out<'_, L> {
     /// `how(word, pc, place)`.
     pub fn refer(&mut self, pc: usize, at: usize, how: fn(u32, usize, usize) -> u32) { self.pending.push(Pending::Word { pc, to: at, how }); }
 
+    /// The rules that the operation being written follows when they are others than those of its function.
+    pub fn own_rules(&self) -> Option<Rules> { self.w.f.code[self.at].rules }
+
     /// The rules that the operation being written follows.
     pub fn rules(&self) -> Rules { self.w.f.code[self.at].rules.unwrap_or(self.rules) }
 
@@ -109,6 +112,9 @@ impl<L: Lang> Out<'_, L> {
     /// The operation in progress with the registers of the function, before they were placed. Its
     /// registers are those [`Out::known`] takes.
     pub fn unplaced(&self) -> &Op { &self.w.f.code[self.at].op }
+
+    /// The operation before the one in progress, with the registers of [`Out::unplaced`].
+    pub fn previous(&self) -> Option<&Op> { Some(&self.w.f.code[self.at.checked_sub(1)?].op) }
 
     /// Whether the iterator of the operation being written has a register for its position behind it
     /// (see [`Target::steps`]).
@@ -516,6 +522,17 @@ fn const_key(c: &Const) -> Option<Vec<u8>> {
         Const::Big { negative, magnitude } => {
             let mut v = key(10, &[u8::from(*negative)]);
             v.extend_from_slice(magnitude);
+            v
+        }
+        Const::Value(value) => {
+            let mut v = key(12, value.prototype.as_bytes());
+            for (name, field) in &value.fields {
+                let field = const_key(field)?;
+                for part in [name.as_bytes(), &field] {
+                    v.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                    v.extend_from_slice(part);
+                }
+            }
             v
         }
         _ => return None,

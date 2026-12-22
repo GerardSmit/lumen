@@ -12,6 +12,10 @@ compiler default to `balanced`. The shared VM native image compiler defaults to
 `size`. The override is read once per process. An unknown value emits a warning
 and leaves each default in effect.
 
+When the VM JIT compiles in the background, a function of at least 400 IR
+instructions may first be published with `fast` and then optimized again with
+`balanced` once the quick code has proved warm.
+
 | Level | Work performed |
 | --- | --- |
 | `fast` | Simplify branches and block parameters, fold constants, eliminate duplicate expressions and guards, reduce integer operations, forward local memory values and remove dead code. |
@@ -158,6 +162,27 @@ have little of this work to remove.
   for speed and size builds. `LUMEN_OPT_LEVEL` overrides just the Lumen
   passes. LLVM retains its own optimization and vectorization policy.
   An unoptimized LLVM build verifies the input and skips the shared passes.
+
+## Passes
+
+`pipeline` in `opt.rs` runs these in order. A level skips what its row above does
+not list, and `LUMEN_OPT_STATS=1` names every pass that ran.
+
+| Pass | Where | What it does |
+| --- | --- | --- |
+| `reducible` | `reducible.rs` | Copies blocks so a cycle with several entries (native code that resumes inside an inner loop) has one header. |
+| `scalar` | `opt/scalar.rs` | Private scratch fields become SSA values. |
+| `invert`, `params`, `narrow`, `gvn` | `opt.rs`, `opt/sets.rs` | Branch inversion, block parameter cleanup, F64 parameters that are integers, value numbering. `sets` records which small integers (dynamic tags) a value may be on a path. |
+| `thread`, `implied` | `opt/thread.rs` | Jump threading: a way that decides a branch gets a copy of the block without it, and a test that a later one implies is removed. |
+| `counters`, `integers`, `whole` | `opt/induction/counter.rs`, `opt/integers.rs` | Numbers that stay integers are carried in I64 (or I32 loop control) instead of F64. |
+| `unroll`, `licm` | `unroll.rs`, `licm.rs` | Full unrolling of small constant loops and invariant motion. |
+| `forward`, `reload` | `opt.rs`, `opt/reload.rs` | Forward stored and loaded values. `reload` versions memory per alias class, so it also works across joins and loops. |
+| `version`, `settle` | `version.rs`, `settle.rs` | A loop gets a fast copy that assumes its invariant guards. Guards that then hold on every iteration move to the dispatcher. |
+| `promote` | `promote.rs` | Words of private memory that a loop writes live in values while it runs, and are stored on every exit. |
+| `unpack` | `opt.rs` | An I64 parameter that only carries the bits of an F64 becomes an F64. |
+| `induction`, `ranges` | `opt/induction.rs`, `opt/ranges.rs`, `opt/ranges/floats.rs` | Recurrences, intervals and known bits over the dominator tree, also for integers held in F64 values. Nothing is assumed about a vector. |
+| `vectorize` | `opt/vector.rs` | Packs adjacent packable stores (`speed`, SIMD targets). |
+| `sink`, `flow`, `dce`, `gather`, `compact` | `opt.rs`, `opt/flow.rs`, `opt/gather.rs` | Sink computations to exits, clean up control flow, remove dead code, merge a run of invariant tests that leave to one place into one. |
 
 ## Shared bytecode optimizations
 

@@ -68,6 +68,8 @@ mod tests {
         let mut b = Builder::new("captured", 0);
         b.function().captures = 1;
         let dst = b.reg();
+        // The register owns a value already, so that a copy into it has to release one.
+        b.get_global(dst, "earlier");
         b.emit(Op::GetCapture { dst, index: 0 });
         if publish { b.emit(Op::SetGlobal { name: Const::text("published"), src: dst }); }
         b.emit(Op::GetCell { dst, cell: dst, unset });

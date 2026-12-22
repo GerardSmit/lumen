@@ -7,10 +7,11 @@ replace `lumen-web/src/js/blob.js`. Install them with
 
 ## Bytes
 
-A blob holds a `Source`: `Memory(Bytes)` or `File(FileSource)`. `Bytes` is an `Rc<Vec<u8>>` plus a
-range, so `slice()`, `new Blob([blob])` with one part, structured clone and object URLs share one
-allocation. `ByteStore::shared_readonly` (lumen-common) exposes the same allocation to JavaScript
-as a read-only `ArrayBuffer`; `fetch` request bodies use it.
+A blob holds a `Source`: `Memory(Bytes)` or `File(FileSource)`. `Bytes` is a window onto shared
+bytes: its own `Vec<u8>`, or a copy-on-write snapshot of an `ArrayBuffer` (so `new Blob` does not
+copy a large view). `slice()`, `new Blob([blob])` with one part and object URLs share one
+allocation. `ByteStore::shared_readonly` (lumen-common) hands it to JavaScript as a read-only
+`Uint8Array` (`__lumenBlobInternals.bytes`). Structured clone and request bodies copy the bytes.
 
 A file-backed source (`fs.openAsBlob`) keeps a JavaScript `read(from, to)` callback and never
 copies the file. A slice of it only narrows the window it passes to that callback. The callback

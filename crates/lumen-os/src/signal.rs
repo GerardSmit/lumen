@@ -113,6 +113,11 @@ pub fn any_pending() -> bool {
     ANY_PENDING.load(Ordering::Relaxed)
 }
 
+/// The byte [`any_pending`] reads, for code that is compiled at run time.
+pub fn pending_flag() -> *const u8 {
+    ANY_PENDING.as_ptr().cast()
+}
+
 /// The caught signals not yet handled, in increasing order; clears them.
 pub fn take_pending() -> Vec<i32> {
     ANY_PENDING.store(false, Ordering::SeqCst);

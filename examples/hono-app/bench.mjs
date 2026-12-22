@@ -1,6 +1,5 @@
 // In-process Hono benchmark: dispatch requests through `app.fetch()` and read each response body.
-// This is the common denominator across runtimes — lumen has no HTTP server, so a socket-based
-// test could not include it. Measures Hono's routing + middleware + Request/Response handling on
+// Measures Hono's routing + middleware + Request/Response handling on
 // each runtime's JS engine (no network).
 //
 // Usage: <runtime> bench.mjs [N]     e.g.  node bench.mjs 50000

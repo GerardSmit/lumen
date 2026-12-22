@@ -48,8 +48,8 @@ wasm32 has no backend: `Poller::new()` returns `SchedError::Unsupported`.
 Windows notes: the completion key of each registration is a fresh counter value, never reused, so late
 packets of a dropped registration are ignored. Timeouts have the usual ~15.6 ms granularity. The `WSAPoll`
 fallback inherits `WSAPoll`'s old-Windows gap (failed non-blocking connects are not reported), so connect
-should stay a blocking offload there. `poll::poll` is also implemented on Windows with `WSAPoll`; `select`
-is still `ENOSYS` there.
+should stay a blocking offload there. `poll::poll` and `poll::select` also work on Windows: sockets wait in
+`WSAPoll`, pipes and other descriptors of `lumen_os::fs` are asked in short intervals.
 
 Concepts:
 
@@ -69,11 +69,14 @@ Concepts:
   `epoll_wait_into`, `eventfd`, `kevent_into`, `EVFILT_USER`, `NOTE_TRIGGER`); the Python-facing
   `epoll_ctl`, `epoll_wait` and `kevent` are thin wrappers over them.
 
+## Who registers
+
+A `lumen-runtime` loop blocks in its own `Poller` (`lumen_host::loop_reactor`). The `lumen-web`
+server, WebSocket and EventSource connections (`lumen-web/src/nbio.rs`) and the `node:net` sockets
+of `lumen-node` register on it. Child process pipes are still read on their own threads.
+
 ## What has run
 
-Compile-checked for macOS (`aarch64-apple-darwin`), wasm32, Linux and Windows (`x86_64`). The reactor
-and driver tests are written for the kqueue and `poll` backends (macOS host) and epoll (Linux host);
-they were compiled but not run when this was added, and the Windows backend (`iocp`, both the `ProcessSocketNotifications` path and the forced `WSAPoll` fallback) and
-its tests are compiled for `x86_64-pc-windows-msvc` but have not been run on Windows. No other Lumen crate registers with the
-reactor yet: sockets, child pipes, the `lumen-runtime` loop and the web server still use their own
-threads and blocking calls.
+The reactor and driver tests pass on Linux (epoll and the `poll` backend) and on Windows (`iocp`, both
+the `ProcessSocketNotifications` path and the forced `WSAPoll` fallback). macOS (`aarch64-apple-darwin`)
+and wasm32 are compile-checked; the kqueue tests need a macOS host.

@@ -45,9 +45,10 @@ pub mod select {
     use crate::bind::{opaque_instance, type_object, Py, This};
     use crate::builtins::posixm::as_file_descriptor;
     use crate::object::*;
+    use crate::platform::{Caps, Files};
     use crate::vm::{dict_del_str, dict_set_str, Interp};
     use lumen_os::event::Kevent;
-    use lumen_os::poll::{PollFd, POLLIN, POLLOUT, POLLPRI};
+    use lumen_os::poll::{PollFd, POLLIN, POLLNVAL, POLLOUT, POLLPRI};
 
     fn fd_list(it: &mut Interp, seq: &Value) -> R<Vec<(Value, i32)>> {
         let items = it.iterate_to_vec(seq)?;
@@ -126,6 +127,9 @@ pub mod select {
             .any(|&fd| fd as usize >= lumen_os::poll::FD_SETSIZE)
         {
             return Err(it.value_error("filedescriptor out of range in select()"));
+        }
+        for &fd in fds.iter().flatten() {
+            it.stream_fd(fd)?;
         }
         let ready = super::wait(it, timeout_ms, |ms| {
             let flags = lumen_os::poll::select([&fds[0], &fds[1], &fds[2]], ms)?;
@@ -245,28 +249,36 @@ pub mod select {
                 Some(v) if v.is_int_like() => Some(it.index_of(v)?),
                 Some(_) => return Err(it.type_error("timeout must be an integer or None")),
             };
-            let timeout_ms = timeout_ms.filter(|&ms| ms >= 0);
+            let mut timeout_ms = timeout_ms.filter(|&ms| ms >= 0);
             let busy = slf
                 .0
                 .with(it, |s| std::mem::replace(&mut s.polling, true))?;
             if busy {
                 return Err(it.runtime_error("concurrent poll() invocation"));
             }
-            let mut fds: Vec<PollFd> = slf.0.with(it, |s| {
-                s.fds.iter().map(|&(fd, ev)| PollFd::new(fd, ev)).collect()
-            })?;
+            let watched = slf.0.with(it, |s| s.fds.clone())?;
+            // poll(2) skips negative descriptors
+            let mut fds: Vec<PollFd> = watched
+                .iter()
+                .map(|&(fd, ev)| PollFd::new(it.pollable(fd).unwrap_or(-1), ev))
+                .collect();
+            if fds.iter().any(|f| f.fd < 0) {
+                timeout_ms = Some(0);
+            }
             let r = super::wait(it, timeout_ms, |ms| {
                 lumen_os::poll::poll(&mut fds, ms).map(|n| (n > 0, ()))
             });
             slf.0.with(it, |s| s.polling = false)?;
             r?;
-            let out = fds
+            let out = watched
                 .iter()
-                .filter(|f| f.revents != 0)
-                .map(|f| {
+                .zip(&fds)
+                .map(|(w, f)| (w.0, if f.fd < 0 { POLLNVAL } else { f.revents }))
+                .filter(|&(_, revents)| revents != 0)
+                .map(|(fd, revents)| {
                     Value::tuple(vec![
-                        Value::Int(f.fd as i64),
-                        Value::Int(f.revents as u16 as i64),
+                        Value::Int(fd as i64),
+                        Value::Int(revents as u16 as i64),
                     ])
                 })
                 .collect();
@@ -330,12 +342,13 @@ pub mod select {
     #[class(name = "epoll", module = "select")]
     pub struct Epoll {
         fd: i32,
+        files: Files,
     }
 
     impl Drop for Epoll {
         fn drop(&mut self) {
             if self.fd >= 0 {
-                let _ = lumen_os::fs::close(self.fd);
+                let _ = self.files.close(self.fd);
             }
         }
     }
@@ -345,12 +358,13 @@ pub mod select {
             if self.fd < 0 {
                 return Err(closed_err(it, "epoll"));
             }
-            Ok(self.fd)
+            it.os_fd(self.fd)
         }
 
         fn ctl(&self, it: &mut Interp, op: i32, fd: &Value, events: u32) -> R<()> {
             let epfd = self.live(it)?;
             let fd = as_file_descriptor(it, fd)?;
+            let fd = it.stream_fd(fd)?;
             lumen_os::event::epoll_ctl(epfd, op, fd, events)
                 .map_err(|e| it.os_error_errno(e.errno(), None, None))
         }
@@ -386,7 +400,7 @@ pub mod select {
             }
             let fd = lumen_os::event::epoll_create()
                 .map_err(|e| it.os_error_errno(e.errno(), None, None))?;
-            Ok(Epoll { fd })
+            Ok(Epoll { fd: it.adopt(fd)?, files: it.files() })
         }
 
         /// Close the epoll control file descriptor.
@@ -395,7 +409,8 @@ pub mod select {
         fn close(&mut self, it: &mut Interp) -> R<()> {
             if self.fd >= 0 {
                 let fd = std::mem::replace(&mut self.fd, -1);
-                lumen_os::fs::close(fd).map_err(|e| it.os_error_errno(e.errno(), None, None))?;
+                let r = self.files.close(fd);
+                r.map_err(|e| it.os_error_errno(e.errno(), None, None))?;
             }
             Ok(())
         }
@@ -413,10 +428,11 @@ pub mod select {
 
         /// Create an epoll object from a given control fd.
         #[classmethod]
-        fn fromfd(cls: This<Value>, it: &mut Interp, fd: i32) -> Value {
+        fn fromfd(cls: This<Value>, it: &mut Interp, fd: i32) -> R<Value> {
             let _ = cls;
+            let fd = it.os_fd(fd)?;
             let ty = type_object::<Epoll>(it);
-            opaque_instance(&ty, Epoll { fd })
+            Ok(opaque_instance(&ty, Epoll { fd, files: it.files() }))
         }
 
         /// Registers a new fd or raises an OSError if the fd is already registered.
@@ -654,6 +670,23 @@ pub mod select {
         }
     }
 
+    /// Refuses to watch what the script may not reach: `ident` is a descriptor, a process or a
+    /// signal depending on the filter.
+    fn check_kevent(it: &mut Interp, k: &Kevent) -> R<()> {
+        const READ: i16 = -1;
+        const WRITE: i16 = -2;
+        const VNODE: i16 = -4;
+        const PROC: i16 = -5;
+        const TIMER: i16 = -7;
+        const USER: i16 = -10;
+        match k.filter {
+            READ | WRITE | VNODE => it.stream_fd(k.ident as i32).map(drop),
+            PROC => it.require(Caps::PROCESS),
+            TIMER | USER => Ok(()),
+            _ => it.require(Caps::SYSTEM),
+        }
+    }
+
     /// Kqueue syscall wrapper.
     ///
     /// For example, to start watching a socket for input:
@@ -670,12 +703,13 @@ pub mod select {
     #[class(name = "kqueue", module = "select")]
     pub struct Kqueue {
         fd: i32,
+        files: Files,
     }
 
     impl Drop for Kqueue {
         fn drop(&mut self) {
             if self.fd >= 0 {
-                let _ = lumen_os::fs::close(self.fd);
+                let _ = self.files.close(self.fd);
             }
         }
     }
@@ -685,7 +719,7 @@ pub mod select {
             if self.fd < 0 {
                 return Err(closed_err(it, "kqueue"));
             }
-            Ok(self.fd)
+            it.os_fd(self.fd)
         }
     }
 
@@ -695,7 +729,7 @@ pub mod select {
         fn new(it: &mut Interp) -> R<Kqueue> {
             let fd =
                 lumen_os::event::kqueue().map_err(|e| it.os_error_errno(e.errno(), None, None))?;
-            Ok(Kqueue { fd })
+            Ok(Kqueue { fd: it.adopt(fd)?, files: it.files() })
         }
 
         /// Close the kqueue control file descriptor.
@@ -704,7 +738,8 @@ pub mod select {
         fn close(&mut self, it: &mut Interp) -> R<()> {
             if self.fd >= 0 {
                 let fd = std::mem::replace(&mut self.fd, -1);
-                lumen_os::fs::close(fd).map_err(|e| it.os_error_errno(e.errno(), None, None))?;
+                let r = self.files.close(fd);
+                r.map_err(|e| it.os_error_errno(e.errno(), None, None))?;
             }
             Ok(())
         }
@@ -722,10 +757,11 @@ pub mod select {
 
         /// Create a kqueue object from a given control fd.
         #[classmethod]
-        fn fromfd(cls: This<Value>, it: &mut Interp, fd: i32) -> Value {
+        fn fromfd(cls: This<Value>, it: &mut Interp, fd: i32) -> R<Value> {
             let _ = cls;
+            let fd = it.os_fd(fd)?;
             let ty = type_object::<Kqueue>(it);
-            opaque_instance(&ty, Kqueue { fd })
+            Ok(opaque_instance(&ty, Kqueue { fd, files: it.files() }))
         }
 
         /// Calls the kernel kevent function.
@@ -785,7 +821,9 @@ pub mod select {
                             "changelist must be an iterable of select.kevent objects",
                         ));
                     };
-                    changes.push(p.borrow(it)?.k);
+                    let k = p.borrow(it)?.k;
+                    check_kevent(it, &k)?;
+                    changes.push(k);
                 }
             }
             if !changes.is_empty() {

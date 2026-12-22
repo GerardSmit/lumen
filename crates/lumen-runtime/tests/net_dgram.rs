@@ -73,6 +73,10 @@ fn eval_ok(rt: &mut Runtime, src: &str) {
 
 #[test]
 fn net_loopback_echo_and_half_close() {
+    on_engine_stack(net_loopback_echo_and_half_close_body);
+}
+
+fn net_loopback_echo_and_half_close_body() {
     let (mut rt, out) = test_runtime();
     eval_ok(
         &mut rt,
@@ -114,6 +118,10 @@ fn net_loopback_echo_and_half_close() {
 
 #[test]
 fn net_binary_integrity_64k() {
+    on_engine_stack(net_binary_integrity_64k_body);
+}
+
+fn net_binary_integrity_64k_body() {
     let (mut rt, out) = test_runtime();
     eval_ok(
         &mut rt,
@@ -145,6 +153,10 @@ fn net_binary_integrity_64k() {
 
 #[test]
 fn net_end_reply_pattern_and_events_order() {
+    on_engine_stack(net_end_reply_pattern_and_events_order_body);
+}
+
+fn net_end_reply_pattern_and_events_order_body() {
     // The classic `sock.on('end', () => sock.end(reply))` pattern (verified against Node).
     let (mut rt, out) = test_runtime();
     eval_ok(
@@ -169,6 +181,10 @@ fn net_end_reply_pattern_and_events_order() {
 
 #[test]
 fn net_allow_half_open_keeps_write_side() {
+    on_engine_stack(net_allow_half_open_keeps_write_side_body);
+}
+
+fn net_allow_half_open_keeps_write_side_body() {
     let (mut rt, out) = test_runtime();
     eval_ok(
         &mut rt,
@@ -193,6 +209,10 @@ fn net_allow_half_open_keeps_write_side() {
 
 #[test]
 fn net_econnrefused_and_eaddrinuse() {
+    on_engine_stack(net_econnrefused_and_eaddrinuse_body);
+}
+
+fn net_econnrefused_and_eaddrinuse_body() {
     let (mut rt, out) = test_runtime();
     // Reserve a port nothing listens on: bind + drop (racy in theory, fine on loopback in practice).
     let dead_port = {
@@ -233,6 +253,10 @@ fn net_econnrefused_and_eaddrinuse() {
 
 #[test]
 fn net_lumen_client_against_std_server() {
+    on_engine_stack(net_lumen_client_against_std_server_body);
+}
+
+fn net_lumen_client_against_std_server_body() {
     use std::io::{Read, Write};
     // A plain std TcpListener plays the foreign server: read to EOF, reply, close.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -263,6 +287,10 @@ fn net_lumen_client_against_std_server() {
 
 #[test]
 fn net_std_client_against_lumen_server() {
+    on_engine_stack(net_std_client_against_lumen_server_body);
+}
+
+fn net_std_client_against_lumen_server_body() {
     use std::io::{Read, Write};
     // Pre-bind a port for the lumen server so the std client knows where to go.
     let port = {
@@ -310,6 +338,10 @@ fn net_std_client_against_lumen_server() {
 
 #[test]
 fn net_unref_does_not_hold_the_loop() {
+    on_engine_stack(net_unref_does_not_hold_the_loop_body);
+}
+
+fn net_unref_does_not_hold_the_loop_body() {
     let (mut rt, out) = test_runtime();
     // eval() only returns when run_to_completion() finishes, so completing at all proves the
     // unref'd server did not keep the loop alive.
@@ -326,6 +358,10 @@ fn net_unref_does_not_hold_the_loop() {
 
 #[test]
 fn net_address_math_still_real() {
+    on_engine_stack(net_address_math_still_real_body);
+}
+
+fn net_address_math_still_real_body() {
     // The pre-existing pure surface must survive the socket rewrite.
     let (mut rt, out) = test_runtime();
     eval_ok(
@@ -409,6 +445,11 @@ fn net_unix_path_accept_and_cleanup_body() {
 #[cfg(unix)]
 #[test]
 fn net_unix_path_client_writes_to_std_peer() {
+    on_engine_stack(net_unix_path_client_writes_to_std_peer_body);
+}
+
+#[cfg(unix)]
+fn net_unix_path_client_writes_to_std_peer_body() {
     let path = std::env::temp_dir().join(format!(
         "lumen-net-peer-{}-{}.sock",
         std::process::id(),

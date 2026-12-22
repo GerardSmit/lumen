@@ -200,7 +200,8 @@ impl Parser {
             self.pos = save;
             return Ok(None);
         }
-        let min: usize = digits.parse().unwrap_or(0);
+        // Only a count that does not fit fails to parse, and no input is as long as that.
+        let min: usize = digits.parse().unwrap_or(usize::MAX);
         let max = if self.peek() == Some(',') {
             self.bump();
             let mut d2 = String::new();
@@ -215,7 +216,7 @@ impl Parser {
             if d2.is_empty() {
                 None
             } else {
-                Some(d2.parse().unwrap_or(min))
+                Some(d2.parse().unwrap_or(usize::MAX))
             }
         } else {
             Some(min)

@@ -3,7 +3,7 @@
 //! A jump or a return can leave loops, handlers, iterators and blocks that must run some code last.
 //! A frontend opens and closes these as it writes them. [`Builder::exit`] and [`Builder::exit_return`]
 //! then write everything a way out has to do before it arrives.
-use super::{Args, Builder, Compare, Const, Label, Op, Reg, Spread};
+use super::{Args, Builder, Compare, Const, Intrinsic, Label, Op, Reg, Spread};
 use crate::aot_abi::dynamic as abi;
 
 /// What has to happen when control leaves a part of the code.
@@ -112,21 +112,31 @@ impl Builder {
         self.enter(abort, error);
         self.exits.entries.push(Entry::Cleanup(Guard { cleanup, abort, error }));
     }
-    /// Ends the guarded part. After an error the cleanup runs and the error is thrown again, unless
-    /// the cleanup fails too: then the first error is the one thrown. This code is out of the ordinary
-    /// flow: control continues after it.
+    /// Ends the guarded part. After an error the cleanup runs and the error is thrown again, also when
+    /// the cleanup fails too. Only a suspended function that is being closed has no error to keep: there
+    /// the one of the cleanup is thrown. This code is out of the ordinary flow: control continues after it.
     pub fn close_cleanup(&mut self) {
         if !self.exits.top_is(|e| matches!(e, Entry::Cleanup(_))) { return self.exits.fail("close_cleanup does not match open_cleanup"); }
         let Some(Entry::Cleanup(guard)) = self.exits.entries.pop() else { return };
         let mark = self.mark();
-        let (end, ignored, failed) = (self.label(), self.label(), self.reg());
+        let (end, ignored, again, failed) = (self.label(), self.label(), self.label(), self.reg());
         self.leave();
         self.jump(end);
         self.bind(guard.abort);
         self.enter(ignored, failed);
         self.run_cleanup(guard.cleanup);
         self.leave();
-        self.bind(ignored);
+        if self.function().traits.generator {
+            self.jump(again);
+            self.bind(ignored);
+            let closing = self.reg();
+            self.library(closing, Intrinsic::IsClosing, [guard.error]);
+            self.branch(closing, false, again);
+            self.emit(Op::Throw { value: failed, keeps_frames: true });
+        } else {
+            self.bind(ignored);
+        }
+        self.bind(again);
         self.emit(Op::Throw { value: guard.error, keeps_frames: true });
         self.bind(end);
         self.release(mark);

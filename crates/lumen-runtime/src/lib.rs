@@ -14,12 +14,12 @@
 //! loop exits when nothing is pending anywhere.
 //!
 //! Blocking happens in the loop's own `lumen_os::reactor::Poller` (a hand-rolled readiness
-//! reactor on raw syscalls: epoll, kqueue, poll; no crate, no mio). Every completion sender wakes
+//! reactor on raw syscalls: epoll, kqueue, poll, I/O completion ports; no crate, no mio). Every completion sender wakes
 //! it through a coalesced waker, so a burst of completions costs the loop one wake-up, and sources
 //! registered through [`Runtime::reactor`] run their wakes on the loop thread inside the same
 //! turn. The poller is created when the loop first blocks or a source is first registered;
-//! nothing is armed while the loop is idle. Where there is no reactor backend (wasm32, Windows
-//! for now) the loop blocks on the completion channel instead.
+//! nothing is armed while the loop is idle. Where there is no reactor backend (wasm32) the loop
+//! blocks on the completion channel instead.
 
 #[cfg(feature = "dom")]
 use std::cell::RefCell;
@@ -34,6 +34,8 @@ use std::time::Duration;
 use lumen_host::time::Instant;
 
 use lumen_host::loop_reactor::LoopReactor;
+use lumen_host::sysfs;
+use lumen_os::access::{Access, Files};
 use lumen_host::{
     install, owner_loop, CallbackQueue, CompletionSender, CompletionTx, Engine, Extension, HostRealmInstaller,
     TaskCompletion, TaskDecoder, TaskId, TaskRegistry, ThreadPool, Value,
@@ -154,6 +156,9 @@ pub struct Embedding {
     /// [`RealmExit::HeapLimit`].
     pub live_object_limit: Option<i64>,
     pub spawner: Option<Arc<dyn Spawner>>,
+    /// What the program, its workers and its child realms may reach. `cwd` and the entry file
+    /// must be in its files.
+    pub access: Access,
 }
 
 /// A writer several realms (a realm and its workers) can share: `console` and `process.stdout`
@@ -286,8 +291,8 @@ pub fn import_source_text(s: String) -> String {
     lumen_common::smuggle::utf16_text_owned(s)
 }
 
-fn read_entry(path: &str) -> Result<String, String> {
-    lumen_host::sysfs::read_to_string(path)
+fn read_entry(files: &Files, path: &str) -> Result<String, String> {
+    sysfs::with_files(files, || sysfs::read_to_string(path))
         .map(import_source_text)
         .map_err(|error| format!("cannot read {path}: {error}"))
 }
@@ -319,6 +324,8 @@ pub struct Runtime {
     root_providers: RootProviders,
     pool: ThreadPool,
     completions: mpsc::Receiver<TaskCompletion>,
+    /// Completions taken from the channel for this turn and not dispatched yet.
+    arrived: VecDeque<TaskCompletion>,
     /// The error-reporting shims (see `Runtime::new`): `(error) -> suppressed` for the global
     /// `onerror` convention and `(promise, reason) -> suppressed` for `onunhandledrejection`.
     #[cfg(feature = "compiler")]
@@ -477,15 +484,23 @@ fn loop_wake(tx: &CompletionTx) -> Arc<dyn Fn() + Send + Sync> {
 impl Runtime {
     /// Console, queueMicrotask and the host providers selected at compile time.
     pub fn new() -> Runtime {
-        Self::new_root(RootProviders::Standard)
+        Self::with_access(Access::full())
     }
 
-    fn new_root(providers: RootProviders) -> Runtime {
+    /// [`Runtime::new`] for a program that may only reach what `access` allows; so do the workers
+    /// it starts. The entry file must be in its files. The program still owns the process
+    /// (`process.exit`, signal handlers); inside a host process use [`Runtime::new_embedded`].
+    pub fn with_access(access: Access) -> Runtime {
+        Self::new_root(RootProviders::Standard, access)
+    }
+
+    fn new_root(providers: RootProviders, access: Access) -> Runtime {
         let runtime = Self::build(
             None,
             #[cfg(feature = "node")]
             None,
             providers,
+            access,
         );
         #[cfg(feature = "node")]
         let runtime = {
@@ -500,41 +515,47 @@ impl Runtime {
     /// Node/process providers are excluded. Window rejection task admission remains
     /// configured by the browser embedder through its existing document sink API.
     pub fn new_browser() -> Runtime {
-        Self::new_root(RootProviders::Browser)
+        Self::new_root(RootProviders::Browser, Access::full())
     }
 
     /// A runtime for a realm inside a host process (see [`Embedding`]). Runs on the calling
     /// thread, which must have a large stack (the CLI uses 256 MiB; the engine recurses natively).
     pub fn new_embedded(embedding: Embedding) -> Runtime {
+        let access = embedding.access.clone();
         Self::build(
             Some(embedding),
             #[cfg(feature = "node")]
             None,
             RootProviders::Standard,
+            access,
         )
     }
 
     /// A child realm's runtime: embedded, and counted in its launcher's realm tree.
     #[cfg(feature = "node")]
     pub(crate) fn new_child(embedding: Embedding, tree: Arc<child_realm::RealmTree>) -> Runtime {
-        Self::build(Some(embedding), Some(tree), RootProviders::Standard)
+        let access = embedding.access.clone();
+        Self::build(Some(embedding), Some(tree), RootProviders::Standard, access)
     }
 
-    /// A worker's runtime: embedded like its parent when the parent is, else process-backed.
+    /// A worker's runtime: embedded like its parent when the parent is, else process-backed. It
+    /// may reach what its parent may.
     #[cfg(all(feature = "web", feature = "compiler"))]
-    pub(crate) fn new_worker(parent: Option<WorkerEmbedding>) -> Runtime {
-        Self::new_worker_with_providers(parent, RootProviders::Standard)
+    pub(crate) fn new_worker(parent: Option<WorkerEmbedding>, access: Access) -> Runtime {
+        Self::new_worker_with_providers(parent, RootProviders::Standard, access)
     }
 
     /// A web worker's provider profile; the worker launcher selects this only
     /// for a genuine web worker, retaining Node workers' existing construction.
     #[cfg(all(feature = "web", feature = "compiler"))]
-    pub(crate) fn new_browser_worker(parent: Option<WorkerEmbedding>) -> Runtime {
-        Self::new_worker_with_providers(parent, RootProviders::Browser)
+    pub(crate) fn new_browser_worker(parent: Option<WorkerEmbedding>, access: Access) -> Runtime {
+        Self::new_worker_with_providers(parent, RootProviders::Browser, access)
     }
 
     #[cfg(all(feature = "web", feature = "compiler"))]
-    fn new_worker_with_providers(parent: Option<WorkerEmbedding>, providers: RootProviders) -> Runtime {
+    fn new_worker_with_providers(
+        parent: Option<WorkerEmbedding>, providers: RootProviders, access: Access,
+    ) -> Runtime {
         let owned_fds = parent
             .as_ref()
             .map(|p| p.owned_fds.clone())
@@ -553,10 +574,12 @@ impl Runtime {
                 interrupt: Arc::clone(p.interrupt.flag()),
                 live_object_limit: None,
                 spawner: p.spawner,
+                access: access.clone(),
             }),
             #[cfg(feature = "node")]
             tree,
             providers,
+            access,
         );
         if let Some(handle) = parent_interrupt {
             runtime.share_interrupt(handle);
@@ -573,6 +596,7 @@ impl Runtime {
         #[cfg(feature = "node")]
         tree: Option<Arc<child_realm::RealmTree>>,
         providers: RootProviders,
+        access: Access,
     ) -> Runtime {
         let boot = lumen_host::startup_timing().then(Instant::now);
         lumen_host::perf::start_clock();
@@ -582,9 +606,11 @@ impl Runtime {
         let pool = ThreadPool::new(tx.clone());
         lumen_js::set_tail_calls(false);
         let mut engine = Engine::new();
-        engine.set_jsx_options_loader(|filename, defaults| {
-            tsconfig::load_jsx_for(std::path::Path::new(filename), defaults)
+        let files = access.files().clone();
+        engine.set_jsx_options_loader(move |filename, defaults| {
+            sysfs::with_files(&files, || tsconfig::load_jsx_for(std::path::Path::new(filename), defaults))
         });
+        engine.ctx().set_access(access.clone());
         lumen_host::perf::mark(lumen_host::perf::Milestone::V8Start);
         // Substrate first: fs's js_init runs during install and its ops need these.
         engine.ctx().op_state().put(pool.handle());
@@ -611,7 +637,6 @@ impl Runtime {
             // `process.cwd()` never carries Windows' verbatim `\\?\` prefix; JS path code does
             // not expect it.
             e.cwd = lumen_host::strip_verbatim(e.cwd);
-            engine.set_interrupt(Arc::clone(&e.interrupt));
             if let Some(limit) = e.live_object_limit {
                 engine.set_live_object_limit(limit);
             }
@@ -628,6 +653,7 @@ impl Runtime {
                     e.spawner.clone(),
                     e.live_object_limit,
                     Arc::clone(&tree),
+                    access,
                 ));
                 child_realms = Some(Arc::clone(&launcher));
                 launcher
@@ -792,6 +818,11 @@ impl Runtime {
         let interrupt_wake = interrupt
             .as_ref()
             .map(|handle| handle.subscribe(loop_wake(&tx)));
+        // Only now: an interrupt must not cut off the extensions' own startup code. One that came
+        // meanwhile stops the first script.
+        if let Some(handle) = &interrupt {
+            engine.set_interrupt(Arc::clone(handle.flag()));
+        }
         #[cfg(feature = "dom")]
         let browser_stylesheet_documents=Rc::new(RefCell::new(Vec::new()));
         #[cfg(all(feature = "dom", feature = "fetch", not(target_arch = "wasm32")))]
@@ -831,6 +862,7 @@ impl Runtime {
             #[cfg(test)]
             loop_turns: Arc::default(),
             completions: rx,
+            arrived: VecDeque::new(),
             #[cfg(feature = "compiler")]
             fire_error,
             #[cfg(feature = "compiler")]
@@ -1076,6 +1108,7 @@ impl Runtime {
             fetch_config,
             prefetched,
         );
+        let loader = esm::within(self.engine.ctx().access().clone(), loader);
         let evaluate = |engine: &mut lumen_js::Engine| engine.eval_module_attrs_pending_with_base(
             source, record_key, module_url, resolution_url, loader,
         );
@@ -1142,15 +1175,28 @@ impl Runtime {
         install_atomics_wait_trace(&mut self.engine, 0);
     }
 
+    /// V8's `--no-harmony-atomics` and `--no-harmony-sharedarraybuffer`: this realm and the
+    /// workers it spawns have no such global.
+    #[cfg(feature = "node")]
+    pub fn disable_shared_memory(&mut self, atomics: bool, shared_array_buffer: bool) {
+        for (off, name) in [(atomics, "Atomics"), (shared_array_buffer, "SharedArrayBuffer")] {
+            if off {
+                DISABLED_GLOBALS.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+            }
+        }
+        delete_disabled_globals(&mut self.engine);
+    }
+
     /// Run a file using the host's entry policy. A plain JS host reads it once
     /// and resolves ambiguous .js and .ts files before executing any statements.
     /// Node also supports package entry points and extensionless require targets.
     pub fn run_file(&mut self, path: &str) -> Result<(), String> {
         let file = std::path::Path::new(path);
+        let files = self.files();
         #[cfg(feature = "node")]
         {
             use lumen_host::sysfs::PathExt as _;
-            if file.fs_is_file() && esm::file_is_esm(file) {
+            if sysfs::with_files(&files, || file.fs_is_file() && esm::file_is_esm(file)) {
                 self.run_module(path)
             } else {
                 self.run_main(path)
@@ -1159,8 +1205,8 @@ impl Runtime {
         #[cfg(not(feature = "node"))]
         {
             let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
-            let source = read_entry(path)?;
-            if is_module_entry(file, Some(&source)) {
+            let source = read_entry(&files, path)?;
+            if sysfs::with_files(&files, || is_module_entry(file, Some(&source))) {
                 return self.run_module_file(path, &source);
             }
             #[cfg(feature = "compiler")]
@@ -1171,6 +1217,10 @@ impl Runtime {
             };
             self.run_main_from(path, Some(&source))
         }
+    }
+
+    fn files(&mut self) -> Files {
+        self.engine.ctx().access().files().clone()
     }
 
     /// Run a file to quiescence. Node hosts use the CommonJS entry environment.
@@ -1218,11 +1268,13 @@ impl Runtime {
                 .get::<lumen_web::FetchConfig>()
                 .cloned()
                 .unwrap_or_default();
-            esm::make_cached_loader_with_fetch_config(builtins, fetch_config)
+            let (loader, cache) = esm::make_cached_loader_with_fetch_config(builtins, fetch_config);
+            (esm::within(self.engine.ctx().access().clone(), loader), cache)
         }
         #[cfg(any(not(feature = "fetch"), target_arch = "wasm32"))]
         {
-            esm::make_cached_loader(builtins)
+            let (loader, cache) = esm::make_cached_loader(builtins);
+            (esm::within(self.engine.ctx().access().clone(), loader), cache)
         }
     }
 
@@ -1247,7 +1299,8 @@ impl Runtime {
                     .map(|text| (format!("host:{specifier}"), text.to_owned()))
                     .or_else(|| loader(specifier, referrer, attributes))
             });
-        match lumen_host::canonicalize(path) {
+        let files = self.files();
+        match sysfs::with_files(&files, || lumen_host::canonicalize(path)) {
             Ok(abs) => self.engine.set_import_base(&abs.to_string_lossy()),
             Err(_) if has_source => self.engine.set_import_base(path),
             Err(_) => {}
@@ -1286,7 +1339,7 @@ impl Runtime {
         let source = if let Some(source) = source {
             source
         } else {
-            file = read_entry(path).map_err(StartError::NotInstalled)?;
+            file = read_entry(&self.files(), path).map_err(StartError::NotInstalled)?;
             &file
         };
         let result = self.engine.eval_value(source)
@@ -1300,11 +1353,13 @@ impl Runtime {
     /// timers, and I/O settle. `Err` is the rendered uncaught error.
     pub fn run_module(&mut self, path: &str) -> Result<(), String> {
         let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
-        self.run_module_file(path, &read_entry(path)?)
+        let source = read_entry(&self.files(), path)?;
+        self.run_module_file(path, &source)
     }
 
     fn run_module_file(&mut self, path: &str, source: &str) -> Result<(), String> {
-        let key = lumen_host::canonicalize(path)
+        let files = self.files();
+        let key = sysfs::with_files(&files, || lumen_host::canonicalize(path))
             .unwrap_or_else(|_| std::path::PathBuf::from(path))
             .to_string_lossy()
             .into_owned();
@@ -1472,7 +1527,11 @@ impl Runtime {
                 {
                     progressed |= self.fire_due_timers();
                 }
-                while let Ok(done) = self.completions.try_recv() {
+                self.arrived.extend(self.completions.try_iter());
+                for _ in 0..self.arrived.len() {
+                    let Some(done) = self.arrived.pop_front() else {
+                        break;
+                    };
                     progressed = true;
                     self.dispatch(done);
                 }
@@ -1789,11 +1848,16 @@ impl Runtime {
         }
     }
 
-    /// Dispatch every completion that is queued now; returns how many.
+    /// Dispatch every completion that is queued now; returns how many. What arrives meanwhile waits
+    /// for the next turn, so a chain of quick I/O cannot run ahead of a `setImmediate`.
     fn drain_completions(&mut self) -> usize {
+        self.arrived.extend(self.completions.try_iter());
         let mut dispatched = 0;
-        while !self.halted() {
-            let Ok(done) = self.completions.try_recv() else {
+        for _ in 0..self.arrived.len() {
+            if self.halted() {
+                break;
+            }
+            let Some(done) = self.arrived.pop_front() else {
                 break;
             };
             dispatched += 1;
@@ -2825,6 +2889,18 @@ fn report_load_stats(what: &str, t0: Instant) {
         "[startup] {what} {:?} (parse/decode {pms:.1} ms, {pn} modules, {pb} bytes; fetch {fms:.1} ms, {fn_} loads)",
         t0.elapsed()
     );
+}
+
+#[cfg(feature = "node")]
+static DISABLED_GLOBALS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "node")]
+pub(crate) fn delete_disabled_globals(engine: &mut Engine) {
+    let ctx = engine.ctx();
+    let global = ctx.global_this();
+    for name in DISABLED_GLOBALS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let _ = ctx.delete_member(&global, name);
+    }
 }
 
 #[cfg(feature = "node")]

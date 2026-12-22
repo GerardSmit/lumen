@@ -11,7 +11,7 @@
 //! `luaL_argerror`'s wording.
 
 use crate::error::{LResult, LuauError};
-use crate::obj::{alloc, new_native, new_table, new_userdata, table, Obj, ObjKind};
+use crate::obj::{alloc, new_bound, new_native, new_table, new_userdata, table, Obj, ObjKind};
 use crate::ops::{to_number, type_name};
 use crate::runtime::Runtime;
 use crate::table::Table;
@@ -332,6 +332,13 @@ fn class_instance<'c, 's, T: Class>(cx: &'c Cx<'s>, v: &'c Value, at: Slot, muta
     }
 }
 
+impl lumen_bind::FilesHost for Luau {
+    type Files = lumen_os::access::Files;
+    fn files(cx: &Cx<'_>) -> Self::Files {
+        <Luau as Host>::with_ctx(cx, |rt| rt.access.files().clone())
+    }
+}
+
 impl Host for Luau {
     const NAME: &'static str = "luau";
     type Tag = lumen_bind::hosts::Luau;
@@ -343,6 +350,10 @@ impl Host for Luau {
 
     fn entry<N: Native<Self>>() -> Self::Entry {
         call::<N>
+    }
+
+    fn granted(rt: &mut Runtime) -> lumen_bind::Caps {
+        rt.access.caps()
     }
 
     fn bind<'c, const N: usize>(cx: &'c Cx<'_>) -> LResult<[Option<&'c Value>; N]> {
@@ -581,6 +592,10 @@ impl Host for Luau {
         mt.set_str("__type", Value::str(T::DESC.name_for(Self::NAME)));
         mt.set_str("__lumen_class", methods.clone());
         let mt = alloc(ObjKind::Table(mt));
+        ctx.share_names(&mt);
+        if let Value::Table(methods) = &methods {
+            ctx.share_names(methods);
+        }
         ctx.class_meta.insert(TypeId::of::<T>(), mt);
         Ok(methods)
     }
@@ -590,7 +605,7 @@ impl Host for Luau {
         let mut t = Table::new();
         for f in items.functions.iter().filter(|f| f.desc.exposed_to(Self::NAME)) {
             let name = f.desc.fixed_name(Self::NAME).unwrap_or(f.desc.name);
-            t.set_str(name, new_native(name, f.entry, Vec::new()));
+            t.set_str(name, new_bound(name, f.entry, f.desc));
         }
         for c in &items.classes {
             if c.desc.exposed_to(Self::NAME) {
@@ -605,6 +620,9 @@ impl Host for Luau {
         let m = new_table(t);
         if let Some(init) = items.init {
             init(ctx, &m)?;
+        }
+        if let Value::Table(m) = &m {
+            ctx.share_names(m);
         }
         Ok(m)
     }
@@ -661,7 +679,7 @@ impl ClassParts {
                 Role::Proto(p) if LUAU_PROTOCOLS.contains(&p) => {
                     protos.insert(p, new_native(name, m.entry, Vec::new()));
                 }
-                _ => methods.set_str(name, new_native(name, m.entry, Vec::new())),
+                _ => methods.set_str(name, new_bound(name, m.entry, m.desc)),
             }
         }
         ClassParts { methods: new_table(methods), getters, setters, protos }

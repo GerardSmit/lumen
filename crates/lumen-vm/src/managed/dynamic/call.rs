@@ -170,6 +170,16 @@ impl Context {
         }
     }
 
+    /// The function `id` of the library with its first arguments given.
+    pub(super) fn bound_native(&self, id: Intrinsic, bound: Vec<Value>) -> Res<Value> {
+        let function = Function {
+            index: 0, upvalues: Vec::new(), receiver: Value::HOLE,
+            target: Value::plain(Word::native(id as u32)), arguments: bound, trailing: Vec::new(),
+            defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
+        };
+        self.object(Object::Function(self.boxed(function)?))
+    }
+
     pub(super) fn read_cell(&self, cell: &Value) -> Res<Value> {
         match cell_get(cell) {
             Some(v) if v.tag() == abi::HOLE => self.raise(abi::MISSING_NAME),
@@ -213,14 +223,26 @@ impl Context {
         result
     }
 
+    /// Native stack the calls in progress took. A WebAssembly engine keeps the frames of compiled
+    /// code on a stack the program cannot measure, so there this is an estimate: the runtime's own
+    /// frames from what they hold in linear memory, those of the bodies from their registers.
+    fn native_stack_used(&self) -> usize {
+        const BODY: usize = 240;
+        const REGISTER: usize = 8;
+        let measured = self.native_stack.get().origin.saturating_sub(NativeStack::here(0).origin);
+        if cfg!(not(target_family = "wasm")) { return measured; }
+        let calls = &self.state().activations;
+        measured * 2 + calls.depth() * BODY + calls.top() * REGISTER
+    }
+
     fn with_native_depth<T>(&self, run: impl FnOnce() -> Res<T>) -> Res<T> {
         /// Native stack one body's frame is taken to need at most, and the direct calls compiled
         /// code may nest before the runtime measures the stack again.
         const BODY_FRAME: usize = 4096;
         const DIRECT_RUN: usize = 64;
         let depth = self.depth.get();
-        let NativeStack { origin, bytes } = self.native_stack.get();
-        let used = origin.saturating_sub(NativeStack::here(0).origin);
+        let bytes = self.native_stack.get().bytes;
+        let used = self.native_stack_used();
         let reserve = if self.state().overflowing.get() { bytes / 32 } else { bytes / 8 };
         if used > bytes - reserve { return self.raise(abi::STACK_LIMIT); }
         let calls = &self.state().activations;
@@ -2247,8 +2269,8 @@ mod numeric_tests {
     fn text_unit_single_result_and_range_follow_module_rules() {
         use crate::aot_abi::{UTF16, ZERO_BASED};
         let common = Rules::new(ZERO_BASED, UTF16, abi::NumberFormat::Shortest);
-        let js = common.with(Rules::DOUBLE_NUMBERS).with(Rules::SINGLE_TEXT_UNIT);
-        for rules in [common, js] {
+        let single = common.with(Rules::DOUBLE_NUMBERS).with(Rules::SINGLE_TEXT_UNIT);
+        for rules in [common, single] {
             with_regs(rules, |ctx, _| {
                 let read = |i| ctx.dispatch(I::TextUnitAt, vec![
                     ctx.new_text("abc").unwrap(), Value::num(i), Value::int(2),

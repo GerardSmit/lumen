@@ -1113,7 +1113,7 @@ fn py_build_value(it: &mut Interp, fmt: &str, args: &[Built]) -> R<Value> {
     })
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod getargsm {
     use super::*;
 

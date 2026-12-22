@@ -67,6 +67,16 @@ fn growth_in_a_loop_raises_memory_error() {
 }
 
 #[test]
+fn subinterpreters_have_the_same_limit() {
+    let (code, out, err) = run_limited(
+        32 * MB,
+        "import _xxsubinterpreters as s\ntry:\n    s.run_string(s.create(), 'l = []\\nfor i in range(2000): l.append(bytearray(100000))')\nexcept s.RunFailedError as e:\n    print('MemoryError' in str(e))\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "True\n");
+}
+
+#[test]
 fn many_small_objects_count_too() {
     let (code, out, err) = run_limited(
         32 * MB,

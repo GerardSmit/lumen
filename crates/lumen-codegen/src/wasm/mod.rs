@@ -10,8 +10,8 @@
 //!   `resolve(id)` by default. A JIT host can bind stable targets as direct function
 //!   imports. `CallIndirect`'s callee value is always a runtime table index.
 //!
-//! No legalization runs: wasm implements every IR operation directly (the unchecked float → int
-//! conversions trap out of range, which the IR leaves undefined). Structured control flow is
+//! Legalization only expands the operations wasm lacks (the unchecked float → int conversions trap
+//! out of range, which the IR leaves undefined). Structured control flow is
 //! rebuilt from the CFG in [`func`]; the binary format is written by hand in [`encode`].
 
 mod encode;

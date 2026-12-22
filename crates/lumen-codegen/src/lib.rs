@@ -4,7 +4,7 @@
 //! allocation → machine code for x86-64, ARM64 or ARM32. The same SSA graph can instead
 //! produce WebAssembly ([`wasm`]). LLVM code generation for the same IR is the crate `lumen-llvm`,
 //! which depends on this one. [`interp`] runs IR directly and is the reference every later stage
-//! is differentially tested against. See docs/jit.md.
+//! is differentially tested against. See docs/lumen-vm.md and docs/ir-optimizer.md.
 
 pub mod aarch64;
 pub mod arm32;
@@ -32,6 +32,7 @@ pub mod regalloc;
 pub mod target_codegen;
 pub mod unroll;
 pub mod unwind;
+mod values;
 pub mod verify;
 pub mod version;
 pub mod wasm;

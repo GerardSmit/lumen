@@ -5,6 +5,9 @@
 //! these handles as references from inside the heap, so that they keep nothing alive, and
 //! unbinds the ways of the callees that die ([`CallCaches`]). The code of a function that is
 //! running is the exception: it may be using what it read through a way.
+//!
+//! The same goes for the natives that feedback and code know by their words ([`pin`]), in all code:
+//! it only compares with the words.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -33,6 +36,27 @@ thread_local! {
     static ENTRIES: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
     /// The [`Kept`] of the installed units, with their prototypes.
     static UNITS: RefCell<Vec<(Weak<dyn Any>, *const ())>> = const { RefCell::new(Vec::new()) };
+    /// The [`Pin`]s of every language.
+    static PINS: RefCell<Vec<Weak<dyn Any>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Values that something compares words with, so that the words stay theirs.
+struct Pin<L: Lang> {
+    values: RefCell<Vec<L::Value>>,
+    /// What keeps the words of those that died from becoming another value's.
+    dead: RefCell<Vec<Box<dyn Any>>>,
+}
+
+/// Keep the words of `values` theirs for as long as the result lives.
+pub(super) fn pin<L: Lang>(values: Vec<L::Value>) -> Rc<dyn Any> {
+    let pin: Rc<dyn Any> = Rc::new(Pin::<L> { values: RefCell::new(values), dead: RefCell::default() });
+    PINS.with_borrow_mut(|pins| {
+        if pins.len() == pins.capacity() {
+            pins.retain(|p| p.strong_count() != 0);
+        }
+        pins.push(Rc::downgrade(&pin));
+    });
+    pin
 }
 
 /// Run `f`, which enters native code on `th`.
@@ -85,9 +109,10 @@ pub(super) fn installed<L: Lang>(p: &Proto<L>, kept: &Rc<dyn Any>) {
     });
 }
 
-/// The call-site caches of the code of `L` on this thread that is not running.
+/// The call-site caches of the code of `L` on this thread that is not running, and its pins.
 pub struct CallCaches<L: Lang> {
     units: Vec<Rc<dyn Any>>,
+    pins: Vec<Rc<dyn Any>>,
     lang: PhantomData<L>,
 }
 
@@ -96,7 +121,8 @@ impl<L: Lang> CallCaches<L> {
         let units = UNITS.with_borrow(|units| {
             units.iter().filter_map(|(u, p)| u.upgrade().filter(|k| k.is::<Kept<L>>() && !running(*p))).collect()
         });
-        CallCaches { units, lang: PhantomData }
+        let pins = PINS.with_borrow(|pins| pins.iter().filter_map(Weak::upgrade).filter(|p| p.is::<Pin<L>>()).collect());
+        CallCaches { units, pins, lang: PhantomData }
     }
 
     /// The first way of every site.
@@ -104,8 +130,15 @@ impl<L: Lang> CallCaches<L> {
         self.units.iter().filter_map(|u| u.downcast_ref::<Kept<L>>()).flat_map(|k| &k.sites).map(|site| site.as_ptr().cast_mut())
     }
 
+    fn pins(&self) -> impl Iterator<Item = &Pin<L>> {
+        self.pins.iter().filter_map(|p| p.downcast_ref())
+    }
+
     /// The callees they hold, one per handle.
     pub fn each(&self, mut f: impl FnMut(&L::Value)) {
+        for pin in self.pins() {
+            pin.values.borrow().iter().for_each(&mut f);
+        }
         for site in self.sites() {
             // SAFETY: a site is an array of its ways, and the code that writes them is not running.
             for way in unsafe { std::slice::from_raw_parts(site, CALL_WAYS) } {
@@ -116,9 +149,16 @@ impl<L: Lang> CallCaches<L> {
         }
     }
 
-    /// Unbind the ways of the callees `dead` tells, and hand out their handles.
-    pub fn unbind(&self, dead: impl Fn(&L::Value) -> bool) -> Vec<L::Value> {
+    /// Unbind the ways of the callees `dead` tells, and hand out their handles. `keep` gives what
+    /// keeps the words of a callee from becoming another value's, but not the callee.
+    pub fn unbind(&self, dead: impl Fn(&L::Value) -> bool, keep: impl Fn(&L::Value) -> Box<dyn Any>) -> Vec<L::Value> {
         let mut out = Vec::new();
+        for pin in self.pins() {
+            for v in pin.values.borrow_mut().iter_mut().filter(|v| dead(v)) {
+                pin.dead.borrow_mut().push(keep(v));
+                out.push(std::mem::take(v));
+            }
+        }
         for site in self.sites() {
             // SAFETY: as in `each`.
             let ways = unsafe { std::slice::from_raw_parts_mut(site, CALL_WAYS) };

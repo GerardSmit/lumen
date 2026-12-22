@@ -28,6 +28,7 @@
 pub mod mmap {
     use crate::bind::{Py, This};
     use crate::object::*;
+    use crate::platform::Caps;
     use crate::vm::{dict_set_str, Interp};
     use lumen_common::buffer::ByteStore;
     use lumen_common::search;
@@ -147,6 +148,9 @@ pub mod mmap {
             #[default(true)]
             trackfd: bool,
         ) -> R<Mmap> {
+            if fileno != -1 {
+                it.require(Caps::DISK)?;
+            }
             let (mut flags, mut prot, mut access) = (flags, prot, access);
             if length < 0 {
                 return Err(it.overflow_err("memory mapped length must be positive"));

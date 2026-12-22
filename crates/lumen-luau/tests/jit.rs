@@ -292,3 +292,115 @@ fn typed_parameters_mismatched_run_interpreted() {
     "#);
     check(&got, &[n(3.0), s("meta"), s("nil1"), s("a2"), Value::Bool(false), Value::Bool(true)]);
 }
+
+/// `src` as a chunk whose environment is as an embedder sets it up, and as a script of the command line
+/// has it.
+fn run_in_both(src: &str) -> [Vec<Value>; 2] {
+    // SAFETY: see `run`.
+    std::env::set_var("LUMEN_VM_JIT", "eager");
+    [false, true].map(|safe| {
+        let mut rt = rt();
+        if safe {
+            rt.sandbox();
+        }
+        let f = rt.load(src.as_bytes(), "=jit").unwrap_or_else(|e| panic!("{}", e.message()));
+        rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()))
+    })
+}
+
+#[test]
+fn a_path_from_the_globals_is_read_as_it_is_now() {
+    let src = r#"
+        engine = { step = function(x) return x + 1 end, deep = { size = 2 } }
+        local function calls(times) local n = 0 for i = 1, times do n = engine.step(n) end return n end
+        local function reads(times) local n = 0 for i = 1, times do n = n + engine.deep.size end return n end
+        local a, b = calls(5000), reads(5000)
+        engine.step = function(x) return x + 10 end
+        engine.deep = { size = 3 }
+        local c, d = calls(5000), reads(5000)
+        engine = nil
+        local ok, e = pcall(calls, 1)
+        return a, b, c, d, ok, e
+    "#;
+    for got in run_in_both(src) {
+        check(&got[..5], &[n(5000.0), n(10000.0), n(50000.0), n(15000.0), Value::Bool(false)]);
+        let Value::Str(e) = &got[5] else { panic!("{:?}", got[5]) };
+        assert_eq!(String::from_utf8_lossy(e), "jit:3: attempt to index nil with 'step'");
+    }
+}
+
+#[test]
+fn names_of_the_host_and_of_chunks_are_the_same_strings() {
+    let mut rt = rt();
+    let mut host = lumen_luau::table::Table::new();
+    host.set_str("step", n(1.0));
+    let host = lumen_luau::obj::new_table(host);
+    rt.share_names(host.as_table().unwrap());
+    rt.set_global("engine", host);
+    let mut run = |src: &str| {
+        let f = rt.load(src.as_bytes(), "=names").unwrap_or_else(|e| panic!("{}", e.message()));
+        rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()))
+    };
+    let first = run("local own = { step = 2 } return (next(engine)), (next(own)), 'step'");
+    let second = run("return 'step'");
+    for name in first.iter().chain(&second) {
+        assert_eq!(name.identity(), first[0].identity());
+    }
+}
+
+#[test]
+fn globals_that_a_metatable_finds_and_new_ones_are_read() {
+    let got = run(r#"
+        local function reads(times) local n = 0 for i = 1, times do n = n + (level or 100) end return n end
+        local a = reads(5000)
+        level = 1
+        local b = reads(5000)
+        for i = 1, 100 do getfenv(1)["g" .. i] = i end
+        local c = reads(5000)
+        setfenv(reads, setmetatable({}, { __index = function(_, k) return k == "level" and 2 or nil end }))
+        local d = reads(5000)
+        getfenv(reads).level = 3
+        local e = reads(5000)
+        getfenv(reads).level = nil
+        return a, b, c, d, e, reads(5000)
+    "#);
+    check(&got, &[n(500000.0), n(5000.0), n(5000.0), n(10000.0), n(15000.0), n(10000.0)]);
+}
+
+#[test]
+fn fields_of_tables_with_a_metatable_are_replaced_and_new_ones_go_to_newindex() {
+    let got = run(r#"
+        local Mover = {}
+        Mover.__index = Mover
+        function Mover:step() self.x = self.x + self.v self.name = self.name == "a" and "b" or "a" end
+        local m = setmetatable({ x = 0, v = 1, name = "a" }, Mover)
+        for i = 1, 5000 do m:step() end
+        local log = {}
+        local w = setmetatable({ on = 1 }, { __newindex = function(t, k, v) log[#log + 1] = k .. tostring(v) if v == 3 then rawset(t, k, v) end end })
+        local function put(t, v) t.on = v end
+        for i = 1, 3000 do put(w, i) end
+        local n = #log
+        put(w, nil) put(w, 2) put(w, 3) put(w, 4)
+        table.freeze(m)
+        local ok, e = pcall(put, table.freeze(setmetatable({ on = 1 }, Mover)), 2)
+        return m.x, m.name, n, table.concat(log, ","), w.on, ok, e
+    "#);
+    check(&got[..6], &[n(5000.0), s("a"), n(0.0), s("on2,on3"), n(4.0), Value::Bool(false)]);
+    let Value::Str(e) = &got[6] else { panic!("{:?}", got[6]) };
+    assert_eq!(String::from_utf8_lossy(e), "jit:9: attempt to modify a readonly table");
+}
+
+#[test]
+fn an_import_follows_the_environment_of_its_function() {
+    let src = r#"
+        local function floors(times) local n = 0 for i = 1, times do n = n + math.floor(1.5) end return n end
+        local a = floors(5000)
+        setfenv(floors, { math = { floor = function() return 7 end } })
+        local b = floors(5000)
+        setfenv(floors, getfenv(1))
+        return a, b, floors(5000)
+    "#;
+    for got in run_in_both(src) {
+        check(&got, &[n(5000.0), n(35000.0), n(5000.0)]);
+    }
+}

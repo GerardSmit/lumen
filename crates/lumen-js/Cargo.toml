@@ -12,7 +12,7 @@ license.workspace = true
 [dependencies]
 lumen-codegen = { path = "../lumen-codegen", default-features = false, optional = true }
 lumen-common = { path = "../lumen-common", default-features = false, features = ["import-maps", "regex", "deflate", "ecma-math", "portable-numbers-text"] }
-lumen-os = { path = "../lumen-os", default-features = false }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["vfs"] }
 # `Instant` that works on wasm32-unknown-unknown (std's panics there); std's own elsewhere.
 web-time = "1"
 # The shared VM core; see docs/lumen-vm.md.
@@ -264,6 +264,10 @@ name = "typescript_fixtures"
 required-features = ["typed"]
 
 # Std-only benchmark harness (see benches/support/harness.rs) — no third-party bench crate.
+[[test]]
+name = "word_natives"
+required-features = ["compiler", "embed"]
+
 [[bench]]
 name = "engine"
 harness = false

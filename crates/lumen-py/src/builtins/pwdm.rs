@@ -1,6 +1,7 @@
 //! `pwd` and `grp` on `lumen_os::ident`: the user and group databases.
 
 use crate::object::*;
+use crate::platform::Caps;
 use crate::vm::Interp;
 
 /// A user or group id argument as `_Py_Uid_Converter` / `_Py_Gid_Converter` take it: an int in
@@ -19,6 +20,12 @@ fn id_arg(it: &mut Interp, v: &Value, kind: &str) -> R<Option<u32>> {
         Some(n) => u32::try_from(n).ok(),
         None => None,
     })
+}
+
+/// Without the capability both databases are empty: callers such as `os.path.expanduser` and
+/// `tarfile` handle an unknown user, but not an error.
+fn visible(it: &Interp) -> bool {
+    it.allows(Caps::SYSTEM)
 }
 
 fn text(s: &str) -> Value {
@@ -73,7 +80,7 @@ pub mod pwd {
             Some(uid) => uid,
             None => return Err(it.new_exc_str("KeyError", "getpwuid(): uid not found")),
         };
-        match lumen_os::ident::getpwuid(uid) {
+        match visible(it).then(|| lumen_os::ident::getpwuid(uid)).flatten() {
             Some(p) => Ok(entry(it, &p)),
             None => Err(it.new_exc_str("KeyError", &format!("getpwuid(): uid not found: {uid}"))),
         }
@@ -87,7 +94,7 @@ pub mod pwd {
         if name.contains('\0') {
             return Err(it.value_error("embedded null byte"));
         }
-        match lumen_os::ident::getpwnam(name) {
+        match visible(it).then(|| lumen_os::ident::getpwnam(name)).flatten() {
             Some(p) => Ok(entry(it, &p)),
             None => {
                 let shown = it.repr_of(&Value::str(name))?;
@@ -101,7 +108,7 @@ pub mod pwd {
     /// See help(pwd) for more on password database entries.
     #[op]
     fn getpwall(it: &mut Interp) -> Value {
-        let all = lumen_os::ident::getpwall();
+        let all = if visible(it) { lumen_os::ident::getpwall() } else { Vec::new() };
         Value::list(all.iter().map(|p| entry(it, p)).collect())
     }
 
@@ -165,7 +172,7 @@ pub mod grp {
             Some(gid) => gid,
             None => return Err(it.new_exc_str("OverflowError", "Python int too large to convert to C unsigned int")),
         };
-        match lumen_os::ident::getgrgid(gid) {
+        match visible(it).then(|| lumen_os::ident::getgrgid(gid)).flatten() {
             Some(g) => Ok(entry(it, &g)),
             None => Err(it.new_exc_str("KeyError", &format!("getgrgid(): gid not found: {gid}"))),
         }
@@ -179,7 +186,7 @@ pub mod grp {
         if name.contains('\0') {
             return Err(it.value_error("embedded null byte"));
         }
-        match lumen_os::ident::getgrnam(name) {
+        match visible(it).then(|| lumen_os::ident::getgrnam(name)).flatten() {
             Some(g) => Ok(entry(it, &g)),
             None => {
                 let shown = it.repr_of(&Value::str(name))?;
@@ -194,7 +201,7 @@ pub mod grp {
     /// to use YP/NIS and may not be accessible via getgrnam or getgrgid.
     #[op]
     fn getgrall(it: &mut Interp) -> Value {
-        let all = lumen_os::ident::getgrall();
+        let all = if visible(it) { lumen_os::ident::getgrall() } else { Vec::new() };
         Value::list(all.iter().map(|g| entry(it, g)).collect())
     }
 

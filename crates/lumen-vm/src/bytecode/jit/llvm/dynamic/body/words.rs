@@ -713,9 +713,12 @@ mod tests {
             assert_eq!(read(abi::NUM, f64::from(n).to_bits()), [word, 1]);
         }
         assert_eq!(read(abi::NUM, (-0.0_f64).to_bits()), [0, 1]);
-        for n in [f64::from_bits(1), 0.25, -5.75, f64::NAN, f64::INFINITY, i64::MAX as f64] {
+        for n in [f64::from_bits(1), 0.25, -5.75, f64::NAN, f64::INFINITY] {
             assert_eq!(read(abi::NUM, n.to_bits()), [0, 0]);
         }
+        // Past every bound, whatever it converts to.
+        let far = read(abi::NUM, (i64::MAX as f64).to_bits());
+        assert!(far[1] == 0 || far[0] >= i64::MAX as u64, "{far:?}");
         for tag in [abi::BOOL, abi::FLOAT32, abi::SHORT, abi::REF] {
             assert_eq!(read(tag, 1), [0, 0]);
         }

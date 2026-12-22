@@ -691,14 +691,6 @@ impl<L: Lang> Thread<L> {
         self.attention &= !bits;
     }
 
-    /// The attention word's address, for raising [`attn::POLL`] from code that cannot reach the
-    /// thread (an allocator crossing a collection threshold inside a native call). Valid while
-    /// the thread neither moves nor drops; write it only while the thread runs on this OS
-    /// thread and no native code is executing (from hooks and helpers).
-    pub fn attention_ptr(&mut self) -> *mut u32 {
-        &mut self.attention
-    }
-
     /// Whether the thread is suspended at a breakpoint or trap ([`Action::Suspend`]).
     pub fn suspended_in_debugger(&self) -> bool {
         self.debug.broken

@@ -47,6 +47,8 @@ use std::rc::Rc;
 pub(crate) enum PlanSrc {
     /// The constructor's argument `k` (`undefined` when absent).
     Arg(u16),
+    /// The argument, or the constant default of its parameter in place of `undefined`.
+    ArgOr(u16, Value),
     /// A primitive constant (a literal field initializer or assigned literal).
     Const(Value),
 }
@@ -111,7 +113,7 @@ impl CtorPlan {
         let args_once = {
             let mut seen = 0u64;
             slots.iter().all(|slot| {
-                let PlanSrc::Arg(k) = slot.src else { return true };
+                let (PlanSrc::Arg(k) | PlanSrc::ArgOr(k, _)) = slot.src else { return true };
                 let bit = 1u64 << (k & 63);
                 let unused = k < 64 && seen & bit == 0;
                 seen |= bit;
@@ -184,6 +186,10 @@ impl CtorPlan {
     fn value_of(src: &PlanSrc, args: &[Value]) -> Value {
         match src {
             PlanSrc::Arg(k) => args.get(*k as usize).cloned().unwrap_or(Value::Undefined),
+            PlanSrc::ArgOr(k, v) => match args.get(*k as usize) {
+                None | Some(Value::Undefined) => v.clone(),
+                Some(given) => given.clone(),
+            },
             PlanSrc::Const(v) => v.clone(),
         }
     }
@@ -199,6 +205,16 @@ impl CtorPlan {
                 args,
             },
         );
+        if self.has_private {
+            self.stamp_private(&obj);
+        }
+        obj
+    }
+
+    /// The instance on `proto` whose properties hold `values`, in the order of the slots.
+    #[cfg(feature = "jit")]
+    fn fill(&self, proto: Gc, values: &[Value]) -> Gc {
+        let obj = Object::new_from_template(Some(proto), &self.template, values.iter().cloned());
         if self.has_private {
             self.stamp_private(&obj);
         }
@@ -278,6 +294,10 @@ impl Iterator for TakeVals<'_> {
                 .get_mut(*k as usize)
                 .map(std::mem::take)
                 .unwrap_or(Value::Undefined),
+            PlanSrc::ArgOr(k, v) if self.once => match self.args.get_mut(*k as usize).map(std::mem::take) {
+                None | Some(Value::Undefined) => v.clone(),
+                Some(given) => given,
+            },
             src => CtorPlan::value_of(src, self.args),
         })
     }
@@ -360,12 +380,12 @@ struct Parts {
 }
 
 /// A `super(…)` argument / assigned value: a parameter or a primitive constant.
-fn value_src(e: &Expr, params: &[&str]) -> Option<PlanSrc> {
+fn value_src(e: &Expr, params: &[(&str, Value)]) -> Option<PlanSrc> {
     match e {
-        Expr::Ident(n) => params
-            .iter()
-            .position(|p| p == n)
-            .map(|k| PlanSrc::Arg(k as u16)),
+        Expr::Ident(n) => params.iter().position(|(p, _)| p == n).map(|k| match &params[k].1 {
+            Value::Undefined => PlanSrc::Arg(k as u16),
+            default => PlanSrc::ArgOr(k as u16, default.clone()),
+        }),
         e => Some(PlanSrc::Const(const_value(e)?)),
     }
 }
@@ -398,23 +418,23 @@ fn build(
         set_keys: Vec::new(),
         guards: Vec::new(),
     };
-    // Parameters: simple, distinct identifiers — or the synthesized default derived
+    // Parameters: simple, distinct identifiers, with constant defaults — or the synthesized default derived
     // constructor's `...%args`, forwarded whole (no iterator protocol, see `DEFAULT_CTOR_ARGS`).
     let forward = matches!(
         func.params.as_slice(),
         [crate::ast::Param { pattern: Pattern::Ident(n), rest: true, .. }]
             if n == crate::eval::DEFAULT_CTOR_ARGS
     );
-    let mut params: Vec<&str> = Vec::new();
+    let mut params: Vec<(&str, Value)> = Vec::new();
     if !forward {
         for p in &func.params {
             let Pattern::Ident(n) = &p.pattern else {
                 return None;
             };
-            if p.rest || p.default.is_some() || params.contains(&n.as_str()) || params.len() >= 64 {
+            if p.rest || params.iter().any(|(q, _)| q == n) || params.len() >= 64 {
                 return None;
             }
-            params.push(n);
+            params.push((n, p.default.as_ref().map_or(Some(Value::Undefined), |e| const_value(e))?));
         }
     }
     if let Some((pp, class, parent_ctor)) = parent {
@@ -457,6 +477,11 @@ fn build(
                     .get(*k as usize)
                     .cloned()
                     .unwrap_or(PlanSrc::Const(Value::Undefined)),
+                (PlanSrc::ArgOr(k, default), Some(m)) => match m.get(*k as usize) {
+                    None | Some(PlanSrc::Const(Value::Undefined)) => PlanSrc::Const(default.clone()),
+                    Some(PlanSrc::Arg(j)) => PlanSrc::ArgOr(*j, default.clone()),
+                    Some(src) => src.clone(),
+                },
                 (src, _) => src.clone(),
             };
             parts.slots.push(PlanSlot {
@@ -586,6 +611,7 @@ fn class_plan(i: &mut Interp, c: &Gc, ptr: usize, func: &Function) -> Option<Cto
         .fields
         .iter()
         .map(|f| (Rc::from(f.key.as_str()), f.init.as_ref()))
+        .chain(func.fields.iter().flat_map(|f| f.iter()).map(|(k, v)| (k.clone(), v.as_ref())))
         .collect();
     let env = ci.field_env.clone();
     let parts = build(
@@ -771,6 +797,110 @@ pub(crate) fn planned(i: &mut Interp, callee: &Value, new_target: &Value) -> Opt
         new_entry_fill(i, c, &plan, &proto, epoch);
     }
     Some((plan, proto))
+}
+
+/// The class a `new` made its instances of, for native code that leaves them out. All the handles are
+/// weak: they keep addresses from being reused, and the code of a method must not keep its class.
+#[cfg(feature = "jit")]
+pub(crate) struct Made {
+    class: WeakGc,
+    plan: Rc<CtorPlan>,
+    /// What an instance inherits from, nearest first.
+    chain: Vec<WeakGc>,
+    /// On until one of the chain changes, or a class the plan spans.
+    flags: Vec<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+}
+
+#[cfg(feature = "jit")]
+impl Made {
+    /// Of class `c`, whose `prototype` property is constant, with a plan.
+    pub(crate) fn of(i: &mut Interp, c: &Gc) -> Option<Made> {
+        let (plan, proto) = planned(i, &Value::Obj(c.clone()), &Value::Obj(c.clone()))?;
+        {
+            let b = c.try_borrow().ok()?;
+            let p = b.props.entry_at(b.props.prototype_slot()? as usize)?;
+            if p.accessor() || p.writable() {
+                return None;
+            }
+        }
+        let (mut chain, mut flags) = (Vec::new(), Vec::new());
+        let mut next = Some(proto);
+        while let Some(o) = next {
+            if chain.len() == 8 || !matches!(o.try_borrow().ok()?.exotic, Exotic::None) {
+                return None;
+            }
+            flags.push(o.watch()?);
+            chain.push(Gc::downgrade(&o));
+            next = o.try_borrow().ok()?.proto.clone();
+        }
+        for (class, _) in &plan.guards {
+            flags.push(class.upgrade()?.watch()?);
+        }
+        Some(Made { class: Gc::downgrade(c), plan, chain, flags })
+    }
+
+    /// The object the `new` at `insn`, which goes on at `next`, makes.
+    pub(crate) fn record(self: Rc<Self>, insn: &lumen_vm::bytecode::Insn, next: usize) -> lumen_vm::bytecode::jit::RecordMake<super::shared::JsLang> {
+        use lumen_vm::bytecode::jit::{RecordBy, RecordField};
+        let (a, argc) = (insn.a() as u8, insn.b() as u16);
+        let field = |s: &PlanSlot| match &s.src {
+            PlanSrc::Arg(k) if *k < argc => RecordField::Reg(a + 1 + *k as u8),
+            PlanSrc::Arg(_) => RecordField::Const(Value::Undefined),
+            PlanSrc::ArgOr(k, v) if *k < argc => RecordField::Or(a + 1 + *k as u8, v.clone()),
+            PlanSrc::ArgOr(_, v) | PlanSrc::Const(v) => RecordField::Const(v.clone()),
+        };
+        lumen_vm::bytecode::jit::RecordMake {
+            dst: a,
+            clears: argc as u8,
+            fields: self.plan.slots.iter().map(field).collect(),
+            by: Some(RecordBy {
+                reg: a,
+                word: (8, self.class.as_ptr() as usize as u64),
+                flags: self.flags.iter().map(|f| f.as_ptr().cast_const()).collect(),
+            }),
+            next: Some(next),
+            of: self,
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+impl lumen_vm::bytecode::jit::RecordKind for Made {
+    fn tag(&self) -> u8 {
+        8
+    }
+
+    fn field(&self, q: *const u8, k: usize) -> Option<usize> {
+        // SAFETY: the shared JIT passes a prototype of this language.
+        let name = super::shared::lang::field_text(unsafe { &*q.cast() }, k)?;
+        self.plan.slots.iter().position(|s| !s.private && &*s.key == name)
+    }
+
+    fn inherited(&self, q: *const u8, k: usize) -> Option<lumen_vm::bytecode::jit::Steady> {
+        // SAFETY: as above.
+        let name = super::shared::lang::field_text(unsafe { &*q.cast() }, k)?;
+        let found = self.chain.iter().find_map(|o| {
+            let o = o.upgrade()?;
+            let slot = o.try_borrow().ok()?.props.slot_of(name)?;
+            Some((o, slot))
+        });
+        let (o, slot) = found?;
+        super::shared::emit::layout::steady_slot(&o, slot)
+    }
+
+    fn writes(&self) -> &'static [lumen_codegen::ir::AliasClass] {
+        super::shared::emit::layout::RECORD_WRITES
+    }
+
+    unsafe fn make(&self, _: *mut u8, values: *const u8, to: *mut u8) {
+        let proto = self.chain[0].upgrade().expect("the class that made it is alive");
+        let values = std::slice::from_raw_parts(values.cast::<Value>(), self.plan.slots.len());
+        *to.cast::<Value>() = Value::Obj(self.plan.fill(proto, values));
+    }
+
+    unsafe fn busy(&self, lang: *mut u8) -> bool {
+        super::shared::emit::records::record_busy(lang)
+    }
 }
 
 /// Constructors the resolved-construct cache holds (a power of two).

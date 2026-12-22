@@ -4,7 +4,7 @@ use crate::ast::BinOp;
 use crate::bytecode::*;
 use crate::dict::PyDict;
 use crate::object::*;
-use crate::platform::{Platform, PlatformRef, StdPlatform};
+use crate::platform::{Access, Platform, PlatformRef, StdPlatform};
 use lumen_common::limits::{HeapBudget, InterruptHandle};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -186,6 +186,8 @@ pub struct Interp {
     pub out: Vec<u8>,
     pub sink: Option<Box<dyn Output>>,
     pub platform: PlatformRef,
+    /// What the embedder's platform allows; interpreters this one starts get the same.
+    pub(crate) access: Access,
     pub path_set: bool,
     pub script_dir: String,
     pub argv: Vec<String>,
@@ -196,6 +198,8 @@ pub struct Interp {
     /// The marker `LOAD_METHOD` pushes in place of a method when it found a plain attribute.
     pub no_self: Obj,
     pub main_globals: Option<Obj>,
+    /// The `str` objects of names.
+    pub(crate) names: SharedNames,
     pub exit_code: Option<i32>,
     pub start_ns: u64,
     pub next_id: usize,
@@ -254,6 +258,7 @@ impl Interp {
     }
 
     pub fn with_platform(platform: Box<dyn Platform>) -> Interp {
+        let access = platform.access_policy();
         let platform: Box<dyn Platform> = Box::new(crate::platform::MemPlatform::new(
             platform,
             crate::frozen::fs(),
@@ -277,6 +282,7 @@ impl Interp {
             out: Vec::new(),
             sink: None,
             platform: Rc::new(RefCell::new(platform)),
+            access,
             path_set: false,
             script_dir: ".".into(),
             argv: Vec::new(),
@@ -285,6 +291,7 @@ impl Interp {
             replaced_classes: Vec::new(),
             no_self: Object::new(Kind::Instance),
             main_globals: None,
+            names: Default::default(),
             exit_code: None,
             start_ns,
             next_id: 1,

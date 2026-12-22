@@ -258,7 +258,7 @@ fn arr_len(ctx: &mut Ctx, v: &Value) -> usize {
     }
 }
 
-#[lumen_bind::module(name = "__ffi")]
+#[lumen_bind::module(name = "__ffi", needs(native))]
 mod bindings {
     use super::*;
     use lumen_js::embed::JsArrayBuffer;

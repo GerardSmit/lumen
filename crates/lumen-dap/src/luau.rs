@@ -45,6 +45,7 @@ impl Adapter for Luau {
             .collect();
         let mut rt = Runtime::new();
         lumen_luau::cli::install_cli_extensions(&mut rt);
+        rt.access = lumen_os::access::Access::full();
         rt.script_dir = std::path::Path::new(program).parent().map(|p| p.to_path_buf());
         rt.output = Box::new(move |b| out.write("stdout", b));
         lumen_luau::cli::set_arg_table(&mut rt, program, &self.args);

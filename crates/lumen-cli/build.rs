@@ -1,7 +1,7 @@
 //! Export the CLI binary's dynamic symbols so that native addons (`.node` files) loaded at
 //! runtime via `dlopen` can resolve their undefined `napi_*` references against the host — the
 //! same mechanism the real `node` binary relies on. Without this the linker keeps the `napi_*`
-//! symbols internal and an addon fails to load.
+//! symbols internal and an addon fails to load. On Windows `lumen-node` exports them itself.
 
 fn main() {
     if !cfg!(feature = "napi") {

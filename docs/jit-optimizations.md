@@ -3,13 +3,14 @@
 > implementation. JavaScript now uses [the shared VM](lumen-vm.md).
 > See [current coverage](ir-optimizer.md#roadmap-coverage) for the shared
 > implementation, remaining gaps, optimization levels and benchmarks.
-> The original checklist is preserved for context.
+> The original checklist is preserved for context. "Today", "lumen" and "current" below mean that
+> removed JIT, not the code in the tree.
 
 # RyuJIT optimizations for lumen's JIT: prioritized todo
 
 This list compares the .NET JIT (dotnet/runtime `src/coreclr/jit`, read at HEAD in 2026-09) with
 lumen's optimizing tier (`crates/lumen-js/src/bytecode/jit/`, `crates/lumen-codegen/`). It
-complements [jit.md](jit.md), which has the roadmap, and `docs/jit-notes/`, which has the RyuJIT
+complements [jit.md](jit.md), which has the design background, and `docs/jit-notes/`, which has the RyuJIT
 notes on LSRA, lowering and tiering. Each .NET idea is translated into its JavaScript-engine
 equivalent. RyuJIT can rely on static types. lumen has to speculate with guards and exit to the
 interpreter when a guard fails.
@@ -23,7 +24,7 @@ interpreter when a guard fails.
   point into `docs/design/coreclr/jit`.
 - An unchecked box means the item is not done. *Partial* says what already exists.
 
-## Where lumen is today (so nothing below re-proposes it)
+## Where the removed JIT stood (so nothing below re-proposes it)
 
 | Area | Status |
 |---|---|
@@ -309,7 +310,7 @@ interpreter when a guard fails.
     special case once helpers carry "may run JS" effect bits.
   - **Deps:** G1 for load equality.
 
-- [ ] **G3. Loop canonicalization: inversion (rotation), preheaders, single exit blocks** —
+- [ ] <a id="g3"></a>**G3. Loop canonicalization: inversion (rotation), preheaders, single exit blocks** —
   *Impact M, Size S*
   - **Ref:** `optInvertLoops` (while → `if (c) do {} while (c)`), `optCanonicalizeLoops`
     (preheaders, exits), and `FlowGraphNaturalLoop` in `flowgraph.cpp`.

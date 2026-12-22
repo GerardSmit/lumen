@@ -6,7 +6,7 @@
 use super::jit::{self, Outcome};
 use super::run::{dispatch, eager, enter, enter_quick, native_sync, ret_move, Exit};
 #[cfg(feature = "jit")]
-use super::run::{finish_native, other, pop_return};
+use super::run::{finish_native, note_tail, other, pop_return};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
 use super::stack::Stack;
 use super::step;
@@ -32,6 +32,8 @@ pub struct Frame<L: Lang> {
     pub(super) handlers: u32,
     /// Results the caller wants (`-1`: all).
     pub(super) want: i32,
+    /// Calls in tail position that the frames below wait for (see [`Lang::TAIL_NEST`]).
+    pub(super) tails: u32,
 }
 
 impl<L: Lang> Clone for Frame<L> {
@@ -79,6 +81,10 @@ pub struct Rets {
     pub n: usize,
 }
 
+/// Words of [`Thread::raw`]: the most arguments native code passes to a native directly.
+#[cfg(feature = "jit")]
+pub(super) const RAW_WORDS: usize = 8;
+
 /// See the module docs. Every slot below `stack.len()` holds a valid value; dead slots hold
 /// `Default` (cleared when a frame returns or unwinds, so refcounted objects die on time).
 pub struct Thread<L: Lang> {
@@ -110,6 +116,9 @@ pub struct Thread<L: Lang> {
     pub(super) native_caller: u32,
     /// Poll requests (`debug::attn` bits), shared with the JIT's backedge poll.
     pub(super) attention: u32,
+    /// Where native code passes words to a native, and gets one back (`Lang::raw_entry`).
+    #[cfg(feature = "jit")]
+    pub(super) raw: [u64; RAW_WORDS],
     /// Function entries left before the next entry safepoint (see `exec::tier::ENTRY_BUDGET`).
     pub(super) entry_budget: i32,
     /// The first frame the innermost running dispatch loop owns (frames below belong to outer
@@ -156,6 +165,8 @@ impl<L: Lang> Thread<L> {
             #[cfg(feature = "jit")]
             native_caller: 0,
             attention: 0,
+            #[cfg(feature = "jit")]
+            raw: [0; RAW_WORDS],
             entry_budget: crate::exec::tier::ENTRY_BUDGET,
             loop_stop: 0,
             debug: Default::default(),
@@ -653,8 +664,10 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                 let nat = unsafe {
                     let slot = th.stack.as_mut_ptr().add(func);
                     let eager = eager(lang);
-                    if enter_quick(lang, th, c, slot, nargs, -1, None, eager) {
+                    if enter_quick::<L, false>(lang, th, c, slot, nargs, -1, None, eager) {
                         false
+                    } else if enter_quick::<L, true>(lang, th, c, slot, nargs, -1, None, eager) {
+                        true
                     } else {
                         match enter(lang, th, c, func, nargs, -1) {
                             Ok(nat) => nat,
@@ -709,6 +722,7 @@ impl<L: Lang> Thread<L> {
 /// makes it (`want` results placed at `func`, `-1`: all, setting the top), but running a
 /// bytecode callee in a nested loop: native code's calls. The error says whether the call
 /// itself raised it (a native, an uncallable value, overflow) rather than a bytecode callee.
+/// `call`: the `Call` it is, its function and pc.
 #[cfg(feature = "jit")]
 pub(super) fn call_at<L: Lang>(
     lang: &mut L,
@@ -716,11 +730,15 @@ pub(super) fn call_at<L: Lang>(
     func: usize,
     mut nargs: usize,
     want: i32,
+    call: Option<(&Proto<L>, usize)>,
 ) -> Result<(), (L::Value, bool)> {
     loop {
         match L::callee(&th.stack[func]) {
             Callee::Closure(c) => {
                 let c = c as *const Closure<L>;
+                if let Some((p, pc)) = call {
+                    note_tail(th, p, pc);
+                }
                 // SAFETY: slot `func` holds the closure.
                 let nat = unsafe { enter(lang, th, c, func, nargs, want) }.map_err(|e| (e, true))?;
                 let stop = th.frames.len() - 1;

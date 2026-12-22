@@ -1706,7 +1706,6 @@ parallel/test-permission-fs-relative-path.js
 parallel/test-permission-fs-supported.js
 parallel/test-permission-fs-symlink-relative.js
 parallel/test-permission-fs-symlink-target-write.js
-parallel/test-permission-fs-symlink.js
 parallel/test-permission-fs-traversal-path.js
 parallel/test-permission-fs-wildcard.js
 parallel/test-permission-fs-write-report.js

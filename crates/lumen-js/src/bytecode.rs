@@ -108,10 +108,9 @@ pub const IC_ABSENT: u8 = 0xFC;
 /// `mid_ok` flag of an `IC_ABSENT` state: some level is an Array or a String wrapper (the
 /// site's name is neither `length` nor digit-led, so their entries alone decide it).
 pub const IC_ABSENT_EXOTIC: u8 = 4;
-/// Way count of a property IC site: `Compiler::new_cache` allocates this many consecutive
-/// cells and the probes walk all of them (objects of a few kinds, each with or without some of its
-/// optional properties, are that many shapes, and a site with more of them than ways derives them
-/// again and again).
+/// Way count of a property IC site; the probes walk all of them (objects of a few kinds, each with or
+/// without some of its optional properties, are that many shapes, and a site with more of them than
+/// ways derives them again and again).
 pub const PROP_IC_WAYS: usize = 8;
 /// Flag bit OR'd into `IcState::depth` when the HOLDER is an `Exotic::Array` (including a
 /// depth-0 array receiver — `arr.length`, and `Array.prototype`, itself an Array exotic, as a
@@ -267,14 +266,16 @@ impl IcState {
 
 impl lumen_vm::exec::IcSlot for IcState {
     const EMPTY: IcState = IcState::EMPTY;
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.depth == IC_EMPTY
+    }
 }
 
-/// A chunk's property inline caches, one page of `PROP_IC_WAYS` cells per site (a single-cell
-/// consumer such as `instanceof` takes a whole page too, so a site's ways never straddle pages),
-/// allocated on the first access to the site. Cell addresses stay valid while the chunk lives,
-/// for baked JIT references and `Interp::ic_way` steps within the page.
+/// The property inline caches of a code unit.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub(crate) type PropCaches = lumen_vm::exec::IcPages<IcState, PROP_IC_WAYS>;
+pub(crate) type PropCaches = lumen_vm::exec::IcSites<IcState, PROP_IC_WAYS>;
 
 /// Which update `UpdateLocal` performs, and the value it leaves on the stack: `Pre*` push the
 /// updated value, `Post*` push the original (coerced) value, `*Discard` push nothing (the update
@@ -465,6 +466,15 @@ impl Chunk {
         let _ = self.shared.set(Some(Box::new(closure)));
     }
 
+    /// Whether the chunk is all it takes to run its function. The code of a function inside another
+    /// one is in the function objects that the outer one makes.
+    pub(crate) fn runs_alone(&self) -> bool {
+        #[cfg(feature = "compiler")]
+        return self.shared.get().is_some_and(Option::is_some);
+        #[cfg(not(feature = "compiler"))]
+        false
+    }
+
     /// The name index of the read or write op at `op` of a [`Chunk::for_ir`] chunk.
     #[cfg(feature = "compiler")]
     pub(crate) fn name_op(&self, op: usize) -> (u32, u32) {
@@ -641,6 +651,9 @@ pub(crate) fn compiled_callee(i: &Interp, callee: &Value) -> Option<InlineCallee
         return None;
     };
     let body = u.body.as_ref()?;
+    if reflect::records(f) {
+        return None;
+    }
     if f.is_generator
         || f.is_async
         || i.depth >= i.depth_limit

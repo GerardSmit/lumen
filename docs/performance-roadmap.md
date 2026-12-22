@@ -1,8 +1,11 @@
-> **Snapshot, not current.** JS against node at commit `d8d4e94`, measured on 25 Sep 2026 (Ryzen 9
-> 5950X, Windows 11, node v24.18.1, release build with the legacy JIT). The ratios and the
-> to-do list were not re-measured after the shared-core work. Use it as a map of where the legacy
-> JS engine was slow, and run `scripts/bench-compare.sh` for current figures. The overall plan is
-> in [roadmap.md](roadmap.md).
+> **Record, not current.** JS against node at commit `d8d4e94`, measured on 25 Sep 2026 (Ryzen 9
+> 5950X, Windows 11, node v24.18.1, release build). The ratios and the to-do list were not
+> re-measured. The JS-only bytecode compiler, stack VM and JIT that the items below describe are
+> deleted: JS now compiles through [Lumen IR](lumen-ir.md) and runs on the shared loop and JIT
+> ([lumen-vm.md](lumen-vm.md)). Their helpers, ops, plans and environment variables
+> (`LUMEN_JIT_RESUME`, `LUMEN_JIT_STATS`, `LUMEN_NO_DIRECT_ACT` and the like) no longer exist, and
+> "Built" and "Left" speak of that code. Run `scripts/bench-compare.sh` for current figures. The
+> overall plan is in [roadmap.md](roadmap.md).
 
 # Performance roadmap: lumen vs node
 
@@ -22,7 +25,7 @@ Ratio means lumen time divided by node time, using the minimum of the timed runs
 | Full Puppeteer test (pptr-aot) | 1668 ms / 39.7 MB | 1660 ms / 81.6 MB |
 | Empty script | 42 ms / 7.7 MB | 70 ms / 18.8 MB |
 | Binary | 11.0 MB (release-small) | 88.3 MB |
-| test262 | 53,577 / 53,577 (normal and eager) | – |
+| test262 | 53,574 / 53,574 (normal and eager) | – |
 | node-compat suite | 1508 / 2919 (51.7%) | – |
 
 **How the micro ratios spread:**
@@ -397,7 +400,7 @@ Effort: **S** means a day or less, **M** a few days, **L** a week or more.
     - Left:
       - The 1e6-objects case is unchanged at 403 ms / 169 MB (node 67 ms / 135 MB).
       - About half of that is the cycle collector. Each pass is a full trial deletion over every live object at 100k, 200k, 400k and 800k live objects, about 120 ns per object.
-      - A generational or incremental scheme, or skipping objects that cannot be part of a cycle, is the next step.
+      - Done since: the collector works in pieces (`collect::steps`, see [lumen-vm.md](lumen-vm.md)), new objects first, so its longest stop in a program with many live objects went from about 150 ms to 2–3 ms. A whole pass still runs when the live objects have doubled, and garbage kept by scopes waits for it.
 16. ✅ **module.js (M).** *(Partly done.)*
     - What: generate the 52 builtin ESM wrappers on demand. Move the CJS resolver into Rust and share it with `esm.rs`, which gains `exports` subpath patterns.
     - Saves: about 0.8 MB of startup memory.
@@ -597,6 +600,8 @@ Effort: **S** means a day or less, **M** a few days, **L** a week or more.
 
 ## Open items
 
+These date from the same measurement. They were not checked against the shared VM.
+
 ### Engine
 - ptc/t2: the `args` and `closure` rows are slower with the JIT on than off (2090 vs 1505, 637 vs 378).
 - BigInt has about 200 ns of interpreter overhead per op; a 2048×2048 multiply takes 1.7 vs 0.39 µs.
@@ -609,7 +614,7 @@ Effort: **S** means a day or less, **M** a few days, **L** a week or more.
 - **Proper tail calls:**
   - Strict self-recursion now loops forever. That is spec-correct, but node throws a RangeError, so `test-console-no-swallow-stack-overflow` times out.
   - Tail calls through `fn.call`, `apply` and bound functions still overflow.
-- **Inline callbacks** diverge from node when:
+- **Inline callbacks** (a lowering of the deleted bytecode compiler) diverged from node when:
   - a Proxy is inserted into the prototype chain mid-loop (trap order);
   - `g.caller` is read from an inlined sloppy arrow;
   - an element getter runs (it sees an extra arrow frame);

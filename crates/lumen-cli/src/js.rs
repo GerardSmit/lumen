@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use lumen_host::Completion;
 use lumen_js::source::string_literal as js_string_literal;
+use lumen_os::access::{Access, AccessOptions};
 use lumen_os::sched::Watchdog;
 #[cfg(feature = "repl")]
 use lumen_repl::Repl;
@@ -24,6 +25,50 @@ pub(super) fn run_embedded(blob: &'static [u8], args: &[String]) -> i32 {
         die(1, &message);
     }
     finish(&mut runtime)
+}
+
+fn restricted(opts: &options::Parsed) -> bool {
+    opts.flag("--permission") || opts.flag("--experimental-permission")
+}
+
+/// A program may always read its entry file, and the `package.json` that says what kind of module
+/// that is.
+fn allow_entry(opts: &mut options::Parsed, entry: &str) {
+    let Ok(given) = std::path::absolute(entry) else { return };
+    let real = lumen_host::canonicalize(&given);
+    for entry in std::iter::once(given).chain(real.ok()) {
+        let package = entry.ancestors().skip(1).map(|dir| dir.join("package.json")).find(|p| p.is_file());
+        for path in std::iter::once(entry.clone()).chain(package) {
+            opts.add("--allow-fs-read", path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// What Node's permission options allow. As in Node, the environment stays readable, and a
+/// relative path allows nothing.
+fn access(opts: &options::Parsed) -> Result<Access, String> {
+    let mut access = AccessOptions::default();
+    if !restricted(opts) {
+        return access.access();
+    }
+    access.take("--permission");
+    access.take("--allow-system");
+    for (flag, allows) in [
+        ("--allow-child-process", "--allow-child-process"),
+        ("--allow-addons", "--allow-addons"),
+        ("--allow-ffi", "--allow-addons"),
+        ("--allow-net", "--allow-net"),
+    ] {
+        if opts.flag(flag) {
+            access.take(allows);
+        }
+    }
+    for list in ["--allow-fs-read", "--allow-fs-write"] {
+        for path in opts.list(list).iter().filter(|p| *p == "*" || std::path::Path::new(p).has_root()) {
+            access.take(&format!("{list}={path}"));
+        }
+    }
+    access.access()
 }
 
 pub(super) fn run(argv0: &str, mut args: Vec<String>) {
@@ -66,7 +111,7 @@ pub(super) fn run(argv0: &str, mut args: Vec<String>) {
             opts.merge_env(from_env);
         }
 
-        let permission = opts.flag("--experimental-permission") || opts.flag("--permission");
+        let permission = restricted(&opts);
         if !permission
             && (!opts.list("--allow-fs-read").is_empty() || !opts.list("--allow-fs-write").is_empty())
         {
@@ -167,7 +212,12 @@ pub(super) fn run(argv0: &str, mut args: Vec<String>) {
         None => opts.rest.clone(),
     };
 
-    let mut runtime = Runtime::new();
+    let mut opts = opts;
+    if let Some(entry) = file.as_deref().filter(|_| restricted(&opts)) {
+        allow_entry(&mut opts, entry);
+    }
+    let access = access(&opts).unwrap_or_else(|e| die(9, &format!("{argv0}: {e}")));
+    let mut runtime = Runtime::with_access(access);
     #[cfg(feature = "node")]
     {
         let script_argv: Vec<String> = match &file {
@@ -188,6 +238,11 @@ pub(super) fn run(argv0: &str, mut args: Vec<String>) {
     if opts.flag("--expose-externalize-string") {
         runtime.expose_externalize_string();
     }
+    #[cfg(feature = "node")]
+    runtime.disable_shared_memory(
+        opts.negated("--harmony-atomics"),
+        opts.negated("--harmony-sharedarraybuffer"),
+    );
     #[cfg(feature = "node")]
     if opts.flag("--trace-atomics-wait") {
         runtime.trace_atomics_wait();

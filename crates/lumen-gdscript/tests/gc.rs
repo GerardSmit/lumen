@@ -14,6 +14,7 @@ fn gdscript_inherited_method_stays_live_through_a_shared_descriptor() {
             f: |_, _| Ok(Value::Nil),
             upvals: vec![Value::Int(7)],
             arity: None,
+            raw: None,
         }));
         let weak = Gc::downgrade(&fun);
         let method = Rc::new(MethodInfo {
@@ -53,6 +54,29 @@ fn gdscript_inherited_method_stays_live_through_a_shared_descriptor() {
         assert!(matches!(n.upvals.as_slice(), [Value::Int(7)]));
         drop(method);
     }
+}
+
+#[test]
+fn gdscript_cycles_go_a_part_at_a_time() {
+    std::thread::spawn(|| {
+        let array = |items| alloc(ObjKind::Array(ArrayObj { items, elem: None, read_only: false }));
+        let kept = array(vec![Value::Int(1)]);
+        for _ in 0..30_000 {
+            let a = array(Vec::new());
+            let b = array(vec![Value::Array(a.clone()), Value::Array(kept.clone())]);
+            if let ObjKind::Array(xs) = &mut a.borrow_mut().kind {
+                xs.items.push(Value::Array(b));
+            };
+        }
+        let live = || lumen_gdscript::obj::GdHeap::with(|s| s.heap.live_objects());
+        assert_eq!(live(), 60_001);
+        let parts = (1..).find(|_| lumen_gdscript::obj::collect_garbage_for(std::time::Duration::from_millis(2))).unwrap();
+        assert!(parts > 1);
+        assert_eq!(live(), 1);
+        assert_eq!(Gc::strong_count(&kept), 1);
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]

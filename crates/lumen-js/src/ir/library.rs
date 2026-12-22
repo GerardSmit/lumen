@@ -93,7 +93,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("encodeURIComponent", I::UriEncode), native("decodeURIComponent", I::UriDecode),
         native("encodeURI", I::Unavailable), native("decodeURI", I::Unavailable),
         library("__host", vec![native("clock", I::ClockWall), native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic), native("parts", I::DateParts), native("globals", I::Globals),
-            native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
+            native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
             native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
             native("rhas", I::HasAttribute), native("rapply", I::ApplyWithReceiver), native("rconstruct", I::ConstructList), native("rdelete", I::DeleteAttribute), native("timer", I::PromiseTimer), native("uriEncode", I::UriEncode), native("uriDecode", I::UriDecode), native("bufNew", I::BufferNew),
             native("bufFromText", I::BufferFromText), native("bufToText", I::BufferToText), native("bufLength", I::BufferLength),
@@ -114,7 +114,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         callable("Object", I::ObjectCreate, Some(I::ObjectCreate), object_ns),
         callable("Array", I::ListConstruct, Some(I::ListConstruct), array_ns),
         callable("Promise", I::PromiseNew, Some(I::PromiseNew), promise_ns),
-        callable("Symbol", I::UniqueKey, None, [native("%symbol", I::ToSymbol)].into_iter().chain(["iterator", "asyncIterator", "hasInstance", "metadata", "toPrimitive", "toStringTag", "match", "matchAll", "replace", "search", "split"]
+        callable("Symbol", I::UniqueKey, None, [native("%symbol", I::ToSymbol)].into_iter().chain(["iterator", "asyncIterator", "dispose", "asyncDispose", "hasInstance", "metadata", "toPrimitive", "toStringTag", "match", "matchAll", "replace", "search", "split"]
             .iter()
             .map(|n| (n.to_string(), Global::Value(super::symbol(n))))
             .collect::<Vec<_>>()).collect()),
@@ -224,7 +224,7 @@ pub(super) fn properties() -> Vec<(u8, &'static str, I)> {
 #[cfg(feature = "aot-dynamic")]
 pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
     vec![
-        (Hook::Iterate, "Symbol.iterator"), (Hook::IterateAsync, "Symbol.asyncIterator"), (Hook::Next, "next"), (Hook::Return, "return"), (Hook::ToText, "toString"),
+        (Hook::Iterate, "Symbol.iterator"), (Hook::IterateAsync, "Symbol.asyncIterator"), (Hook::Next, "next"), (Hook::Return, "return"), (Hook::Throw, "throw"), (Hook::ToText, "toString"),
         (Hook::Weak, "%weak"), (Hook::GetMissing, "%get"), (Hook::SetMissing, "%set"),
         (Hook::ArithOther, "%arith"), (Hook::ToFloat, "valueOf"), (Hook::DeleteIndex, "%delete"), (Hook::Contains, "%has"), (Hook::Call, "%call"), (Hook::Construct, "%construct"), (Hook::Initialize, "\0init"),
     ]
@@ -245,15 +245,15 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
         (abi::MSG_NAME, "{0} is not defined"),
         (abi::MSG_INDEX, "Cannot read properties of {0} (reading '{1}')"),
         (abi::MSG_STORE, "Cannot set properties of {0} (setting '{1}')"),
+        (abi::MSG_INEXACT_INTEGER, "result {0} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"),
     ]
 }
 
 /// The helpers the frontend calls by name, with the trigger of the [`PRELUDE`] part that defines
 /// each.
 pub(super) const HELPERS: &[(&str, &str)] = &[
-    ("__decorate", "@"), ("__transform", "@"), ("__metadata", "@"), ("__runInitializers", "@"), ("__setParent", "@"), ("__defineMetadata", "@"),
-    ("__use", "using"), ("__dispose", "using"), ("__disposeAsync", "using"),
-    ("__privateKey", "#"), ("__arguments", "arguments"),
+    ("%decorate", "@"), ("%transform", "@"), ("%metadata", "@"), ("%runInitializers", "@"), ("%defineMetadata", "@"),
+    ("%setParent", "super"), ("%privateKey", "#|accessor"), ("%arguments", "arguments"),
 ];
 
 /// The [`PRELUDE`] part with this trigger.
@@ -309,9 +309,10 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     it[Symbol.iterator] = function () { return this; };
     return it;
   };
-  __host.globals().__arguments = function (list) {
+  __host.globals()['%arguments'] = function (list) {
     const o = Object.create(proto);
     for (let i = 0; i < list.length; i++) o[i] = list[i];
+    Object.defineProperty(o, 'length', { value: list.length, writable: true, enumerable: false, configurable: true });
     return o;
   };
 })();
@@ -422,6 +423,21 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
+        "SuppressedError|using ",
+        r#"(function () {
+  class SuppressedError extends Error {
+    constructor(error, suppressed, message) {
+      super(message);
+      this.error = error;
+      this.suppressed = suppressed;
+    }
+  }
+  SuppressedError.prototype.name = 'SuppressedError';
+  __host.globals().SuppressedError = SuppressedError;
+})();
+"#,
+    ),
+    (
         "valueOf|Date|toPrimitive",
         r#"__host.globals()['%arith'] = function (op, a, b) {
   const primitive = (v) => v === null || (typeof v !== 'object' && typeof v !== 'function');
@@ -473,7 +489,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array",
+        "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array",
         r#"(function () {
   const g = __host.globals();
   const ext = (kind) => { const k = '\0builtin' + kind; if (g[k] === undefined) g[k] = {}; return g[k]; };
@@ -493,9 +509,34 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   };
   const internal = (key) => typeof key === 'string' && key.charCodeAt(0) === 0;
   ext(1)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return listed(this)[key](...args); }; };
-  ext(0)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return String(this)[key](...args); }; };
+  const alone = ['trim', 'trimStart', 'trimEnd', 'toUpperCase', 'toLowerCase'];
+  ext(0)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return alone.includes(key) ? String(this)[key]() : String(this)[key](...args); }; };
+  const functions = {
+    call: function (self, ...args) { return this.apply(self, args); },
+    apply: function (self, args) { return this.apply(self, args); },
+    bind: function (self, ...args) { return this.bind(self, ...args); },
+  };
+  ext(4)['%get'] = function (key) { return internal(key) || !Object.hasOwn(functions, key) ? undefined : functions[key]; };
   Object.prototype = ext(9);
   for (const [kind, type] of [[0, String], [1, Array], [2, Map], [3, Set], [4, Function], [5, Number], [7, Promise], [9, Object], [10, Boolean]]) ext(kind).constructor = type;
+  for (const [kind, type, empty] of [[0, String, ''], [5, Number, 0], [10, Boolean, false]]) {
+    class Boxed {
+      valueOf() { return this['\0value']; }
+      toString(...args) { return this['\0value'].toString(...args); }
+      toJSON() { return this['\0value']; }
+      ['%get'](key) {
+        if (internal(key)) return undefined;
+        const value = this['\0value'], found = value[key];
+        return typeof found === 'function' ? function (...args) { return value[key](...args); } : found;
+      }
+    }
+    Object.setPrototypeOf(Boxed.prototype, ext(kind));
+    type['%construct'] = function (...args) {
+      const made = Object.create(Boxed.prototype);
+      made['\0value'] = args.length === 0 ? empty : type(args[0]);
+      return made;
+    };
+  }
   Object.assign(Object.prototype, {
     toString() {
       const v = this;
@@ -836,11 +877,21 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
     if (h.getOwnPropertyDescriptor !== undefined) return h.getOwnPropertyDescriptor(o['\0t'], k);
     return Object.getOwnPropertyDescriptor(o['\0t'], k);
   }
-  if (!Object.hasOwn(o, k)) return undefined;
-  const frozen = Object.isFrozen(o), sealed = Object.isSealed(o);
-  return { value: o[k], writable: !frozen, enumerable: true, configurable: !sealed };
+  const entry = __host.entry(o, k), text = typeof o === 'string';
+  if (entry === undefined) {
+    if (typeof o === 'function') return k === 'name' || k === 'length' ? { value: o[k], writable: false, enumerable: false, configurable: true } : undefined;
+    if (k === 'length' && (text || Array.isArray(o))) return { value: o.length, writable: !text && !Object.isFrozen(o), enumerable: false, configurable: false };
+    return text && typeof k !== 'symbol' && o[k] !== undefined && String(o[k]).length === 1 ? { value: o[k], writable: false, enumerable: true, configurable: false } : undefined;
+  }
+  const plain = typeof o === 'function', configurable = plain || !Object.isSealed(o);
+  if (entry.length === 3) return { get: entry[1], set: entry[2], enumerable: entry[0], configurable };
+  return { value: entry[1], writable: plain || !Object.isFrozen(o), enumerable: entry[0], configurable };
 };
-Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of Object.keys(o)) r[k] = Object.getOwnPropertyDescriptor(o, k); return r; };
+Object.getOwnPropertyDescriptors = function (o) {
+  const all = {};
+  for (const k of [...Object.getOwnPropertyNames(o), ...Object.getOwnPropertySymbols(o)]) all[k] = Object.getOwnPropertyDescriptor(o, k);
+  return all;
+};
 "#,
     ),
     (
@@ -1037,43 +1088,19 @@ Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of 
         "Object.is = function (a, b) { return a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b); };\n",
     ),
     (
-        "using",
-        r#"__host.globals().__use = function (list, value, waits) {
-  if (value === null || value === undefined) return value;
-  let method = waits ? value['Symbol.asyncDispose'] : undefined;
-  if (method === undefined) method = value['Symbol.dispose'];
-  if (typeof method !== 'function') throw new TypeError('the value of a using declaration has no dispose method');
-  list.push([value, method]);
-  return value;
-};
-__host.globals().__dispose = function (list, failed, error) {
-  let pending = failed, failure = error;
-  for (let i = list.length - 1; i >= 0; i--) {
-    try { list[i][1].call(list[i][0]); } catch (e) {
-      failure = pending && typeof SuppressedError === 'function' ? new SuppressedError(e, failure, 'An error was suppressed during disposal.') : e;
-      pending = true;
-    }
-  }
-  if (pending) throw failure;
-};
-__host.globals().__disposeAsync = async function (list, failed, error) {
-  let pending = failed, failure = error;
-  for (let i = list.length - 1; i >= 0; i--) {
-    try { await list[i][1].call(list[i][0]); } catch (e) {
-      failure = pending && typeof SuppressedError === 'function' ? new SuppressedError(e, failure, 'An error was suppressed during disposal.') : e;
-      pending = true;
-    }
-  }
-  if (pending) throw failure;
-};
+        "#|accessor",
+        r#"(function () {
+  let count = 0;
+  __host.globals()['%privateKey'] = function (name) { count++; return '#' + name + '\u0001' + count; };
+})();
 "#,
     ),
     (
-        "#",
-        r#"(function () {
-  let count = 0;
-  __host.globals().__privateKey = function (name) { count++; return '#' + name + '\u0001' + count; };
-})();
+        "super",
+        r#"__host.globals()['%setParent'] = function (parent, receiver, key, value, strict) {
+  if (parent === null || parent === undefined) throw new TypeError('Cannot set properties of a null super base');
+  if (!Reflect.set(parent, key, value, receiver) && strict) throw new TypeError("Cannot assign to read only property '" + String(key) + "'");
+};
 "#,
     ),
     (
@@ -1081,15 +1108,15 @@ __host.globals().__disposeAsync = async function (list, failed, error) {
         r#"(function () {
   const g = __host.globals();
   const calls = (f) => typeof f === 'function';
-  g.__decorate = function (decorators, value, kind, key, hidden, isStatic, initializers, metadata) {
+  g['%decorate'] = function (decorators, value, kind, key, hidden, isStatic, initializers, metadata, own) {
     const transforms = [];
     const name = hidden !== undefined ? hidden : typeof key === 'number' ? String(key) : key;
     for (let i = decorators.length - 1; i >= 0; i--) {
       const decorator = decorators[i];
       if (!calls(decorator)) throw new TypeError('decorator is not callable');
       const access = {};
-      if (kind !== 'setter' && kind !== 'class') access.get = function (o) { return o[key]; };
-      if (kind === 'setter' || kind === 'field' || kind === 'accessor') access.set = function (o, v) { o[key] = v; };
+      if (kind !== 'setter' && kind !== 'class') access.get = own === undefined ? function (o) { return o[key]; } : own.get;
+      if (kind === 'setter' || kind === 'field' || kind === 'accessor') access.set = own === undefined ? function (o, v) { o[key] = v; } : own.set;
       const addInitializer = function (f) {
         if (!calls(f)) throw new TypeError('addInitializer expects a callable');
         initializers.push(f);
@@ -1114,22 +1141,17 @@ __host.globals().__disposeAsync = async function (list, failed, error) {
     if (kind === 'accessor') value.init = transforms;
     return value;
   };
-  g.__transform = function (transforms, value, receiver) {
+  g['%transform'] = function (transforms, value, receiver) {
     for (let i = 0; i < transforms.length; i++) value = transforms[i].call(receiver, value);
     return value;
   };
-  g.__defineMetadata = function (target, metadata) {
+  g['%defineMetadata'] = function (target, metadata) {
     Object.defineProperty(target, Symbol.metadata, { value: metadata, writable: false, enumerable: false, configurable: true });
   };
-  g.__setParent = function (home, receiver, key, value, strict) {
-    const parent = Object.getPrototypeOf(home);
-    if (parent === null || parent === undefined) throw new TypeError('Cannot set properties of a null super base');
-    if (!Reflect.set(parent, key, value, receiver) && strict) throw new TypeError("Cannot assign to read only property '" + String(key) + "'");
-  };
-  g.__runInitializers = function (list, receiver) {
+  g['%runInitializers'] = function (list, receiver) {
     for (let i = 0; i < list.length; i++) list[i].call(receiver);
   };
-  g.__metadata = function (parent) {
+  g['%metadata'] = function (parent) {
     const inherited = parent === undefined || parent === null ? undefined : parent[Symbol.metadata];
     return Object.create(inherited === undefined ? null : inherited);
   };

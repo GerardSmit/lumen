@@ -13,6 +13,8 @@ pub const INTERRUPT_POLL: Duration = Duration::from_millis(10);
 pub struct Waiter {
     woken: Mutex<bool>,
     cv: Condvar,
+    /// Called on every wake, for a waiter that no thread blocks on.
+    notice: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Waiter {
@@ -20,10 +22,18 @@ impl Waiter {
         Arc::new(Waiter::default())
     }
 
+    /// A waiter whose wakes also call `notice`, for an event loop that looks at [`Waiter::is_woken`].
+    pub fn noticed(notice: impl Fn() + Send + Sync + 'static) -> Arc<Waiter> {
+        Arc::new(Waiter { notice: Some(Box::new(notice)), ..Waiter::default() })
+    }
+
     /// Wakes the thread blocked in [`Waiter::block`] (or the next one to block).
     pub fn wake(&self) {
         *self.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.cv.notify_all();
+        if let Some(notice) = &self.notice {
+            notice();
+        }
     }
 
     pub fn is_woken(&self) -> bool {
@@ -34,7 +44,7 @@ impl Waiter {
     /// `interrupt` is raised (`false`).
     pub fn block(&self, timeout: Option<Duration>, interrupt: Option<&AtomicBool>) -> bool {
         let mut woken = self.woken.lock().unwrap_or_else(PoisonError::into_inner);
-        let deadline = timeout.map(|dur| Instant::now() + dur);
+        let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
         loop {
             if *woken {
                 return true;
@@ -80,6 +90,17 @@ mod tests {
         assert!(w.block(None, None));
         t.join().unwrap();
         assert!(w.is_woken());
+    }
+
+    #[test]
+    fn a_wake_is_noticed() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let w = Waiter::noticed(move || tx.lock().unwrap().send(()).unwrap());
+        assert!(!w.is_woken());
+        w.wake();
+        rx.recv().unwrap();
+        assert!(w.is_woken() && w.block(Some(Duration::MAX), None));
     }
 
     #[test]

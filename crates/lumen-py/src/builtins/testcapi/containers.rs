@@ -75,7 +75,7 @@ fn z_arg(v: &Value, it: &mut Interp) -> R<Option<Vec<u8>>> {
     Ok(Some(it.bytes_from_object(v)?))
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod containers {
     use super::*;
 

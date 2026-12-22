@@ -233,7 +233,7 @@ pub(super) fn install_agent(it: &mut Interp, host: &Gc) {
             return Err(i.make_error("TypeError", "setTimeout requires a callable"));
         }
         let ms = ab(i.to_number(&arg(a, 1)))?.max(0.0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
+        let deadline = web_time::Instant::now() + std::time::Duration::from_millis(ms as u64);
         i.pending_timers.push((f, deadline));
         Ok(Value::Undefined)
     });

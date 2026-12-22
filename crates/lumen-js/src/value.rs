@@ -165,7 +165,6 @@ pub type NativeFn = fn(&mut Interp, Value, &[Value]) -> Result<Value, Value>;
 pub type NativeClosure = dyn Fn(&mut Interp, Value, &[Value]) -> Result<Value, Value>;
 
 // The store-forwarding-friendly `Value` word helpers (see `lumen_vm::value`).
-#[cfg(feature = "embed")]
 pub(crate) use lumen_vm::value::from_words as value_from_words;
 pub(crate) use lumen_vm::value::push as push_value;
 
@@ -520,8 +519,9 @@ pub enum Callable {
     /// Not callable: a promise's internal slots (see `eval::promise_fast`).
     Promise(Box<crate::eval::promise_fast::PromiseSlot>),
     /// A promise resolving function (`true`: resolve, `false`: reject); the pair shares the
-    /// cell, which holds the promise and the [[AlreadyResolved]] flag.
-    Resolver(Rc<crate::eval::promise_fast::ResolverCell>, bool),
+    /// cell, which holds the promise and the [[AlreadyResolved]] flag. The `bool` fits next to the
+    /// tag, behind the pointer it would take a word of every object.
+    Resolver(bool, Rc<crate::eval::promise_fast::ResolverCell>),
     /// Not callable: a lazy split result's source string and piece offsets (see
     /// [`Exotic::SplitView`]).
     SplitView(Rc<crate::split_view::SplitView>),
@@ -1232,9 +1232,11 @@ unsafe impl Sync for GcState {}
 
 impl GcState {
     pub(crate) fn new() -> Arc<GcState> {
+        // SAFETY: the heap is placed in its `Arc` before it allocates.
+        let heap = unsafe { lumen_vm::heap::Heap::new() };
+        heap.poll_at(crate::interpreter::GC_TRIGGER / 10);
         Arc::new(GcState {
-            // SAFETY: the heap is placed in its `Arc` before it allocates.
-            heap: unsafe { lumen_vm::heap::Heap::new() },
+            heap,
             scopes: RefCell::new(Vec::new()),
             lazy_fns: RefCell::new(Vec::new()),
             lazy_fns_next: Cell::new(LAZY_FNS_PRUNE_MIN),
@@ -1343,7 +1345,10 @@ pub(crate) fn gc_for_each_live(f: impl FnMut(&Gc)) {
 /// Strong handles to every currently-live heap object. Taking a handle only increments counts,
 /// so no object can disappear mid-walk.
 pub fn gc_snapshot() -> Vec<Gc> {
-    with_gc_state(|state| state.heap.snapshot())
+    with_gc_state(|state| {
+        state.heap.settle();
+        state.heap.snapshot()
+    })
 }
 
 /// Whether a collection that freed a lot may drain the allocator's thread cache now: at most

@@ -367,7 +367,9 @@ pub enum Op {
     // Suspension.
     Yield { values: Args, results: Results },
     Await { dst: Reg, src: Reg },
-    /// Yield everything another iterator yields.
+    /// Yield everything another iterator yields, and hand it every value, error and close the function
+    /// is sent meanwhile. `dst` receives the value it ends with. In an asynchronous generator the
+    /// iterator is that of `IterateAsync`, and what it answers is awaited.
     Delegate { dst: Reg, src: Reg },
 
     /// Call a library function.

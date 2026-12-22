@@ -64,7 +64,7 @@ pub fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-const FN_OPTS: &[&str] = &["name", "rename", "only", "skip", "coerce", "async", "hint"];
+const FN_OPTS: &[&str] = &["name", "rename", "only", "skip", "coerce", "async", "hint", "needs"];
 
 fn owner_of(opts: &Opts) -> String {
     match opts.get("__module") {
@@ -280,11 +280,17 @@ fn expand_class(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     let fields = field_accessors(&toks[i + 2..]);
     let trace_fields: String = fields
         .iter()
-        .map(|(cfg, f)| format!("{cfg}(&{B}::__private::Probe(&self.{f})).__lumen_trace(v);\n"))
+        .map(|(cfg, f)| match opts.get("extends") {
+            Some(base) if f.to_string() == "base" => format!("{cfg}<{base} as {B}::Class>::gc_trace(&self.base, v);\n"),
+            _ => format!("{cfg}(&{B}::__private::Probe(&self.{f})).__lumen_trace(v);\n"),
+        })
         .collect();
     let clear_fields: String = fields
         .iter()
-        .map(|(cfg, f)| format!("{cfg}(&mut {B}::__private::ProbeMut(&mut self.{f})).__lumen_clear();\n"))
+        .map(|(cfg, f)| match opts.get("extends") {
+            Some(base) if f.to_string() == "base" => format!("{cfg}<{base} as {B}::Class>::gc_clear(&mut self.base);\n"),
+            _ => format!("{cfg}(&mut {B}::__private::ProbeMut(&mut self.{f})).__lumen_clear();\n"),
+        })
         .collect();
     let inheritance = match opts.get("extends") {
         Some(base) => format!(
@@ -380,12 +386,8 @@ const MEMBER_ATTRS: &[&str] = &[
 ];
 
 fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
-    if !attr.is_empty() {
-        return Err((
-            Span::call_site(),
-            "#[methods] takes no options (put them on #[class])".into(),
-        ));
-    }
+    let shared = parse_opts(attr)?;
+    shared.check(&["needs"])?;
     let toks: Vec<TokenTree> = item.into_iter().collect();
     let (_, mut i) = take_attrs(&toks, 0);
     if !toks.get(i).is_some_and(|t| is_ident(t, "impl")) {
@@ -465,7 +467,7 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             .iter()
             .any(|p| base_name(&p.ts) == "This" && !p.ts.starts_with('&'));
         let instance = sig.receiver.is_some() || has_this;
-        let mut opts = Opts::default();
+        let mut opts = shared.clone();
         let mut role = if instance { Role::Method } else { Role::Static };
         for a in &attrs {
             match a.path.as_str() {
@@ -705,7 +707,10 @@ const PROTOCOLS: &[&str] = &[
 
 fn expand_module(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     let opts = parse_opts(attr)?;
-    opts.check(&["name", "rename"])?;
+    opts.check(&["name", "rename", "needs"])?;
+    // Every op and class member of the module needs what the module needs.
+    let needs = opts.list("needs");
+    let needs = if needs.is_empty() { String::new() } else { format!("needs({}), ", needs.join(", ")) };
     let toks: Vec<TokenTree> = item.into_iter().collect();
     let doc = doc_of(&toks);
     let (_, mut i) = take_attrs(&toks, 0);
@@ -749,8 +754,10 @@ fn expand_module(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             let args = a.args_ts().to_string();
             let sep = if args.trim().is_empty() { "" } else { ", " };
             let new_attr = match kind.as_str() {
-                "op" | "class" => format!("#[{B}::{kind}(__module = {mname:?}{sep}{args})]"),
-                "methods" | "enumeration" | "record" => format!("#[{B}::{kind}({args})]"),
+                "op" => format!("#[{B}::{kind}({needs}__module = {mname:?}{sep}{args})]"),
+                "class" => format!("#[{B}::{kind}(__module = {mname:?}{sep}{args})]"),
+                "methods" => format!("#[{B}::{kind}({needs}{args})]"),
+                "enumeration" | "record" => format!("#[{B}::{kind}({args})]"),
                 _ => String::new(),
             };
             kept.extend(parse_ts(&new_attr, a.span)?);

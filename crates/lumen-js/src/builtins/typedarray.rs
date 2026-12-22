@@ -1000,7 +1000,7 @@ fn ta_native(
             for step in start..len {
                 let k = at(step);
                 let v = i.ta_read(&info, k);
-                acc = f.reduce(i, acc, v, k, this)?;
+                acc = f.reduce(i, acc, v, k as u64, this)?;
             }
             f.finish(i);
             Ok(acc)
@@ -1532,7 +1532,7 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
             );
             let len = match len_arg {
                 Some(l) => {
-                    if offset + l * es > buflen {
+                    if l.checked_mul(es).and_then(|size| size.checked_add(offset)).is_none_or(|end| end > buflen) {
                         return Err(i.make_error("RangeError", "invalid typed array length"));
                     }
                     l
@@ -1767,7 +1767,7 @@ fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let src = Value::Obj(src);
     for k in 0..src_len {
         let item = ab(i.get_member(&src, &k.to_string()))?;
-        ab(i.ta_store(&info, offset + k, &item))?;
+        ab(i.ta_store(&info, offset + k as usize, &item))?;
     }
     Ok(Value::Undefined)
 }
@@ -2436,6 +2436,39 @@ pub(crate) fn win_get(o: &Gc, idx: usize) -> Option<Value> {
     })
 }
 
+/// [`win_get`] of element `n` as a number, with the [`win_code`] of the elements, calling nothing.
+#[inline(always)]
+pub(crate) fn win_quick(o: &Gc, n: f64) -> Option<(f64, u8)> {
+    use crate::value::TaKind as K;
+    let i = n as i32;
+    win_with(o, |e| {
+        // SAFETY: the record keeps the store alive.
+        let st = unsafe { &*e.store };
+        if i < 0 || f64::from(i) != n || i as usize >= e.len || st.len() < e.end || !st.quiet_for_read() {
+            return None;
+        }
+        let i = i as usize;
+        // SAFETY: as in `win_get`.
+        let v = unsafe {
+            let p = st.as_ptr_ro().add(e.off);
+            match e.kind {
+                K::U8 | K::U8Clamped => f64::from(*p.add(i)),
+                K::I32 => f64::from(p.cast::<i32>().add(i).read_unaligned()),
+                K::F64 => p.cast::<f64>().add(i).read_unaligned(),
+                K::U16 => f64::from(p.cast::<u16>().add(i).read_unaligned()),
+                _ => return None,
+            }
+        };
+        Some((v, e.code))
+    })
+}
+
+/// The [`win_code`] of the elements of the view `o`, if it has a record.
+#[cfg(feature = "jit")]
+pub(crate) fn win_kind(o: &Gc) -> Option<u8> {
+    win_with(o, |e| Some(e.code))
+}
+
 /// Whether the record of the view `o` is of elements numbered `code`.
 #[cfg(feature = "jit")]
 pub(crate) fn win_is(o: &Gc, code: u32) -> bool {
@@ -2468,11 +2501,14 @@ pub(crate) fn win_at(o: &Gc, n: f64, code: u32) -> Option<*mut u8> {
     })
 }
 
-/// The element count of a view with a record whose store still has all of them.
+/// The element count of a view with a record whose store still has all of them and is not lent.
 #[inline]
 pub(crate) fn win_len(o: &Gc) -> Option<usize> {
     // SAFETY: the record keeps the store alive.
-    win_with(o, |e| (unsafe { &*e.store }.len() >= e.end).then_some(e.len))
+    win_with(o, |e| {
+        let st = unsafe { &*e.store };
+        (st.len() >= e.end && st.quiet_for_read()).then_some(e.len)
+    })
 }
 
 /// `o[idx] = n` for a view with a record and an index below its length, converting `n` as the element

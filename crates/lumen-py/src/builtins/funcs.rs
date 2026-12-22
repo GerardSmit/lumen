@@ -37,7 +37,7 @@ impl Interp {
         };
         if module.body.len() == 1 {
             if let StmtKind::Expr(_) = &module.body[0].kind {
-                return crate::ir::bytecode(module, filename, crate::ir::Mode::Eval).map_err(|e| match e {
+                return crate::ir::bytecode(module, filename, crate::ir::Mode::Eval, &self.names).map_err(|e| match e {
                     crate::ir::Refusal::Syntax(f) => self.syntax_error(&f.msg, filename, f.line, None, text),
                     crate::ir::Refusal::Other(msg) => self.new_exc_str("SystemError", &msg),
                 });

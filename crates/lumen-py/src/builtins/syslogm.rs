@@ -31,14 +31,14 @@ pub mod syslog {
     }
 
     /// Set logging options of subsequent syslog() calls.
-    #[op]
+    #[op(needs(system))]
     fn openlog(it: &mut Interp, #[kw] ident: Option<&str>, #[kw] logoption: Option<i32>, #[kw] facility: Option<i32>) {
         open(it, ident.map(str::to_string), logoption.unwrap_or(0), facility.unwrap_or(LOG_USER));
     }
 
     /// syslog([priority=LOG_INFO,] message)
     /// Send the string message to the system logger.
-    #[op]
+    #[op(needs(system))]
     fn syslog(it: &mut Interp, #[varargs] args: &[Value]) -> R<()> {
         let bad = |it: &mut Interp| it.type_error("[priority,] message string");
         let (priority, message) = match args {
@@ -60,7 +60,7 @@ pub mod syslog {
     }
 
     /// Reset the syslog module values and call the system library closelog().
-    #[op]
+    #[op(needs(system))]
     fn closelog(it: &mut Interp) {
         if it.native_state::<State>().open {
             it.native_state::<State>().open = false;
@@ -69,7 +69,7 @@ pub mod syslog {
     }
 
     /// Set the priority mask to maskpri and return the previous mask value.
-    #[op]
+    #[op(needs(system))]
     fn setlogmask(maskpri: i32) -> i32 {
         lumen_os::syslog::setlogmask(maskpri)
     }

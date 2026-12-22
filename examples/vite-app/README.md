@@ -19,7 +19,8 @@ dist/assets/index-*.js         0.77 kB │ gzip: 0.53 kB
 ✓ built in ~190ms
 ```
 
-The process builds, writes `dist/`, and exits cleanly.
+The process builds, writes `dist/`, and exits cleanly. It needs macOS or Linux: Rollup's native addon
+does not load on Windows ([native-addon](../native-addon/README.md)).
 
 ## What this exercises
 

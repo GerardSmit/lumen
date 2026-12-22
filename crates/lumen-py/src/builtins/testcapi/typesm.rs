@@ -129,7 +129,7 @@ fn call_args_tuple(it: &mut Interp, args: &Value, what: &str) -> R<Vec<Value>> {
     }
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod typesm {
     #![allow(clippy::new_ret_no_self, non_snake_case)]
     use super::*;

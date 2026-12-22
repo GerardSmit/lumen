@@ -240,7 +240,7 @@ pub fn exact_range(fb: &mut FunctionBuilder<'_>, i: Value) -> Value {
 /// The integer within `lo..=hi` that the double `f` is, else continue at `miss`. Negative zero
 /// is the integer zero.
 pub fn integer_within(fb: &mut FunctionBuilder<'_>, f: Value, lo: i64, hi: i64, miss: Block) -> Value {
-    let i = fb.index_from_f64(f, Type::I64, miss);
+    let i = if hi == i64::MAX { fb.integer_from_f64(f, Type::I64, miss) } else { fb.index_from_f64(f, Type::I64, miss) };
     let ok = within(fb, i, lo, hi);
     fb.guard(ok, miss);
     i
@@ -290,10 +290,10 @@ pub fn float_truth(fb: &mut FunctionBuilder<'_>, x: Value, nan_is_false: bool) -
 /// magnitudes, infinities and NaNs off the hot path.
 pub fn wrapping_i32(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
     use lumen_codegen::{eval, InstData, ValueDef};
-    if let Some(bits) = fb.func.i32_roundtrip(v, ConvOp::ToJsInt32) { return bits; }
+    if let Some(bits) = fb.func.i32_roundtrip(v, ConvOp::ToInt32Modulo) { return bits; }
     if let ValueDef::Result(inst, 0) = fb.func.values[fb.func.resolve(v).index()].def {
         if let InstData::F64const { bits } = *fb.func.inst(inst) {
-            if let Some(n) = eval::convert(ConvOp::ToJsInt32, Type::F64, Type::I32, bits) {
+            if let Some(n) = eval::convert(ConvOp::ToInt32Modulo, Type::F64, Type::I32, bits) {
                 return fb.iconst(Type::I32, n as i32 as i64);
             }
         }
@@ -308,7 +308,7 @@ pub fn wrapping_i32(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
     fb.jump(join, &[low]);
     fb.switch_to_block(slow);
     fb.mark_cold();
-    let wrapped = fb.convert(ConvOp::ToJsInt32, Type::I32, v);
+    let wrapped = fb.convert(ConvOp::ToInt32Modulo, Type::I32, v);
     fb.jump(join, &[wrapped]);
     fb.switch_to_block(join);
     result

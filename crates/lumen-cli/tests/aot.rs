@@ -118,8 +118,8 @@ fn compiles_and_runs_bundled_typescript_without_source_files() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// JavaScript: its AOT-BC image holds the chunks' prototype images and its AOT-MC image the
-/// shared JIT's machine code; both run like the source, with the source gone.
+/// JavaScript: the image of either tier runs like the source, with the source gone. It holds no
+/// machine code, which a compile that asks for some says.
 #[cfg(all(feature = "js", feature = "jit"))]
 #[test]
 fn js_images_run_on_the_shared_loop() {
@@ -143,11 +143,12 @@ fn js_images_run_on_the_shared_loop() {
             .unwrap()
     };
     let want = success(run(&["app.js"]));
-    let mut sizes = Vec::new();
     for tier in ["bc", "mc"] {
         let image = format!("app.{tier}.l{tier}");
-        success(run(&["compile", "app.js", "--script", "--tier", tier, "-o", &image]));
-        sizes.push(std::fs::metadata(dir.join(&image)).unwrap().len());
+        let made = run(&["compile", "app.js", "--script", "--tier", tier, "-o", &image]);
+        let said = String::from_utf8_lossy(&made.stderr).contains("no machine code");
+        assert_eq!(said, tier == "mc");
+        success(made);
         let moved = dir.join("app.js.hidden");
         std::fs::rename(dir.join("app.js"), &moved).unwrap();
         let out = run(&[&image]);
@@ -156,7 +157,6 @@ fn js_images_run_on_the_shared_loop() {
         assert_eq!(success(out), want, "{tier}");
         std::fs::rename(&moved, dir.join("app.js")).unwrap();
     }
-    assert!(sizes[1] > sizes[0], "the machine code is stored in the AOT-MC image: {sizes:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

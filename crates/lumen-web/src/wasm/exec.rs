@@ -1,56 +1,80 @@
 //! A bytecode interpreter for the decoded [`Module`]. Stack machine with structured control flow
 //! (block/loop/if resolved to jump targets by a one-time label scan). Covers the MVP numeric,
 //! comparison, conversion, variable, memory, and call opcodes, plus sign-extension, saturating
-//! truncation, and bulk-memory (0xFC) ops. Traps (OOB, divide-by-zero, unreachable, indirect-call
-//! type mismatch) surface as `Err(String)` → a JS `WebAssembly.RuntimeError`.
+//! truncation, bulk-memory (0xFC) and exception-handling ops. Traps (OOB, divide-by-zero,
+//! unreachable, indirect-call type mismatch) surface as [`Abort::Trap`] → a JS
+//! `WebAssembly.RuntimeError`, thrown exceptions as [`Abort::Throw`].
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lumen_js::embed::SharedBufferHandle;
+use lumen_js::embed::{SharedBufferHandle, Value};
 
+use super::exn::{self, Abort, CatchArm, Eh, Exn, Handlers};
 use super::parse::{FuncType, MAX_MEMORY_PAGES, MAX_TABLE_SIZE, Module, ValType};
 
 pub const PAGE_SIZE: usize = 65536;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub enum Val {
     I32(i32),
     I64(i64),
     F32(f32),
     F64(f64),
-    Ref(Option<u32>), // funcref/externref: a function index or null
+    /// A function's store address, or the null of any reference type.
+    Ref(Option<u32>),
+    /// A non-null host reference (`externref`).
+    Extern(Value),
+    /// A non-null `exnref`.
+    Exn(Rc<Exn>),
     /// A `v128` as its low and high 64 bits (24-byte values keep the scalar stack compact).
     V128([u64; 2]),
 }
 
-impl Val {
-    pub fn i32(self) -> i32 {
+const _: () = assert!(std::mem::size_of::<Val>() == 24);
+
+impl std::fmt::Debug for Val {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Val::I32(v) => write!(f, "I32({v})"),
+            Val::I64(v) => write!(f, "I64({v})"),
+            Val::F32(v) => write!(f, "F32({v})"),
+            Val::F64(v) => write!(f, "F64({v})"),
+            Val::Ref(v) => write!(f, "Ref({v:?})"),
+            Val::Extern(_) => f.write_str("Extern(..)"),
+            Val::Exn(exn) => write!(f, "{exn:?}"),
+            Val::V128(v) => write!(f, "V128({v:?})"),
+        }
+    }
+}
+
+impl Val {
+    pub fn i32(&self) -> i32 {
+        match *self {
             Val::I32(v) => v,
             _ => 0,
         }
     }
-    pub fn i64(self) -> i64 {
-        match self {
+    pub fn i64(&self) -> i64 {
+        match *self {
             Val::I64(v) => v,
             _ => 0,
         }
     }
-    pub fn f32(self) -> f32 {
-        match self {
+    pub fn f32(&self) -> f32 {
+        match *self {
             Val::F32(v) => v,
             _ => 0.0,
         }
     }
-    pub fn f64(self) -> f64 {
-        match self {
+    pub fn f64(&self) -> f64 {
+        match *self {
             Val::F64(v) => v,
             _ => 0.0,
         }
     }
-    pub fn v128(self) -> u128 {
-        match self {
+    pub fn v128(&self) -> u128 {
+        match *self {
             Val::V128([lo, hi]) => lo as u128 | (hi as u128) << 64,
             _ => 0,
         }
@@ -59,15 +83,16 @@ impl Val {
         Val::V128([v as u64, (v >> 64) as u64])
     }
     /// Raw bits as native code stores them: integers and floats zero-extended to 64 bits,
-    /// references as their index (`u64::MAX` for null).
-    pub fn to_bits(self) -> u64 {
-        match self {
+    /// functions as their address, and everything else as null (`u64::MAX`).
+    pub fn to_bits(&self) -> u64 {
+        match *self {
             Val::I32(v) => v as u32 as u64,
             Val::I64(v) => v as u64,
             Val::F32(v) => v.to_bits() as u64,
             Val::F64(v) => v.to_bits(),
             Val::Ref(r) => r.map_or(u64::MAX, |i| i as u64),
             Val::V128([lo, _]) => lo,
+            Val::Extern(_) | Val::Exn(_) => u64::MAX,
         }
     }
     pub fn from_bits(t: ValType, b: u64) -> Val {
@@ -77,18 +102,23 @@ impl Val {
             ValType::F32 => Val::F32(f32::from_bits(b as u32)),
             ValType::F64 => Val::F64(f64::from_bits(b)),
             ValType::V128 => Val::V128([b, 0]),
-            ValType::FuncRef | ValType::ExternRef | ValType::AnyRef | ValType::EqRef => {
-                Val::Ref((b != u64::MAX).then_some(b as u32))
-            }
+            ValType::FuncRef
+            | ValType::ExternRef
+            | ValType::AnyRef
+            | ValType::EqRef
+            | ValType::ExnRef
+            | ValType::NoExnRef => Val::Ref((b != u64::MAX).then_some(b as u32)),
         }
     }
-    pub fn ty(self) -> ValType {
+    pub fn ty(&self) -> ValType {
         match self {
             Val::I32(_) => ValType::I32,
             Val::I64(_) => ValType::I64,
             Val::F32(_) => ValType::F32,
             Val::F64(_) => ValType::F64,
             Val::Ref(_) => ValType::FuncRef,
+            Val::Extern(_) => ValType::ExternRef,
+            Val::Exn(_) => ValType::ExnRef,
             Val::V128(_) => ValType::V128,
         }
     }
@@ -99,7 +129,7 @@ impl Val {
             ValType::F32 => Val::F32(0.0),
             ValType::F64 => Val::F64(0.0),
             ValType::V128 => Val::V128([0, 0]),
-            ValType::FuncRef | ValType::ExternRef | ValType::AnyRef | ValType::EqRef => Val::Ref(None),
+            _ => Val::Ref(None),
         }
     }
 }
@@ -133,10 +163,11 @@ pub struct Compiled {
     pub labels: HashMap<usize, Label>,
 }
 
-#[derive(Clone, Copy)]
 pub struct Label {
     pub else_ip: Option<usize>,
     pub end_ip: usize,
+    /// Of a `try` or `try_table`.
+    pub handlers: Option<Handlers>,
 }
 
 /// A table entity: funcref slots holding store function addresses (so a table can reference
@@ -344,21 +375,22 @@ impl std::ops::DerefMut for LinearMem {
 pub struct GlobalEntity {
     ty: ValType,
     cell: Box<std::cell::UnsafeCell<[u64; 2]>>,
+    /// The value when it is an `externref` or `exnref`, which have no bit form.
+    held: Option<Val>,
     pub mutable: bool,
 }
 
 impl GlobalEntity {
-    pub fn new(val: Val, mutable: bool) -> GlobalEntity {
-        GlobalEntity {
-            ty: val.ty(),
-            cell: Box::new(std::cell::UnsafeCell::new(match val {
-                Val::V128(lanes) => lanes,
-                other => [other.to_bits(), 0],
-            })),
-            mutable,
-        }
+    pub fn new(ty: ValType, val: Val, mutable: bool) -> GlobalEntity {
+        let cell = Box::new(std::cell::UnsafeCell::new([0; 2]));
+        let mut global = GlobalEntity { ty, cell, held: None, mutable };
+        global.set(val);
+        global
     }
     pub fn get(&self) -> Val {
+        if let Some(held) = &self.held {
+            return held.clone();
+        }
         let [lo, hi] = unsafe { *self.cell.get() };
         match self.ty {
             ValType::V128 => Val::V128([lo, hi]),
@@ -368,8 +400,9 @@ impl GlobalEntity {
     pub fn set(&mut self, v: Val) {
         *self.cell.get_mut() = match v {
             Val::V128(lanes) => lanes,
-            other => [other.to_bits(), 0],
+            ref other => [other.to_bits(), 0],
         };
+        self.held = matches!(v, Val::Extern(_) | Val::Exn(_)).then_some(v);
     }
     pub fn ty(&self) -> ValType {
         self.ty
@@ -396,6 +429,7 @@ pub struct Imports {
     pub mem_addr: Option<usize>,
     pub table_addr: Option<usize>,
     pub global_addrs: Vec<usize>,
+    pub tag_addrs: Vec<usize>,
 }
 
 /// One instantiated module: index-spaces mapping its local indices to store addresses. Entities
@@ -406,16 +440,19 @@ pub struct Instance {
     pub table_addrs: Vec<usize>,
     pub mem_addrs: Vec<usize>,
     pub global_addrs: Vec<usize>,
+    pub tag_addrs: Vec<usize>,
 }
 
-/// The shared store: flat address spaces for every instance's functions, tables, memories, and
-/// globals (WebAssembly's Store). Execution and linking go through it.
+/// The shared store: flat address spaces for every instance's functions, tables, memories, globals
+/// and exception tags (WebAssembly's Store). Execution and linking go through it.
 #[derive(Default)]
 pub struct Store {
     pub funcs: Vec<FuncEntity>,
     pub tables: Vec<TableEntity>,
     pub memories: Vec<MemEntity>,
     pub globals: Vec<GlobalEntity>,
+    /// The parameter types of each exception tag. A tag's identity is its address.
+    pub tags: Vec<Rc<[ValType]>>,
     pub instances: Vec<Rc<Instance>>,
     #[cfg(feature = "jit")]
     /// Native code per instance (see [`super::native`]); `None` runs it interpreted.
@@ -424,16 +461,16 @@ pub struct Store {
 
 /// The host bridge: the op layer implements this to call imported JS functions. `results` is the
 /// import's declared result types, so the host can coerce the JS return value(s) to wasm values.
-/// `mems` is the store's memories, so a host that lends their bytes to JS buffers can hand them
-/// over for the duration of the call.
+/// `store` is the running store, which the host may use and replace for the duration of the call (the
+/// import can re-enter wasm), and must put back before it returns.
 pub trait Host {
     fn call_host(
         &mut self,
         id: usize,
         args: &[Val],
         results: &[ValType],
-        mems: &mut [MemEntity],
-    ) -> Result<Vec<Val>, String>;
+        store: &mut Store,
+    ) -> Result<Vec<Val>, Abort>;
 
     /// Release shared-memory synchronization around a grow operation, which acquires the same
     /// backing lock while extending the linear memory.
@@ -445,8 +482,8 @@ pub trait Host {
 
 // ---- label pre-scan ---------------------------------------------------------------------------
 
-/// Pre-compute the matching `else`/`end` position for every block/loop/if in a function body, so
-/// branches are O(1). Requires skipping each instruction's immediates.
+/// Pre-compute the matching `else`/`end` position and the exception handlers of every block in a
+/// function body, so branches are O(1). Requires skipping each instruction's immediates.
 pub fn scan_labels(code: &[u8]) -> Result<HashMap<usize, Label>, String> {
     let mut labels = HashMap::new();
     let mut open: Vec<usize> = Vec::new();
@@ -456,17 +493,35 @@ pub fn scan_labels(code: &[u8]) -> Result<HashMap<usize, Label>, String> {
         let start = ip;
         ip += 1;
         match op {
-            0x02 | 0x03 | 0x04 => {
-                // block / loop / if — blocktype immediate
+            0x02 | 0x03 | 0x04 | 0x06 | 0x1f => {
+                // block / loop / if / try / try_table — blocktype immediate
                 skip_blocktype(code, &mut ip)?;
+                let handlers = match op {
+                    0x06 => Some(Handlers::legacy()),
+                    0x1f => Some(Handlers::read_table(code, &mut ip)?),
+                    _ => None,
+                };
                 open.push(start);
-                labels.insert(
-                    start,
-                    Label {
-                        else_ip: None,
-                        end_ip: 0,
-                    },
-                );
+                labels.insert(start, Label { else_ip: None, end_ip: 0, handlers });
+            }
+            0x07 | 0x19 => {
+                // catch / catch_all — belong to the innermost open `try`
+                let tag = if op == 0x07 { Some(read_uleb(code, &mut ip)? as usize) } else { None };
+                match open.last().and_then(|pos| labels.get_mut(pos)?.handlers.as_mut()) {
+                    Some(Handlers::Try { arms, .. }) => arms.push(CatchArm { tag, ip }),
+                    _ => return Err("wasm: catch without try".into()),
+                }
+            }
+            0x18 => {
+                // delegate — also ends its `try`
+                let depth = read_uleb(code, &mut ip)? as usize;
+                match open.pop().and_then(|pos| labels.get_mut(&pos)) {
+                    Some(Label { end_ip, handlers: Some(Handlers::Try { delegate, .. }), .. }) => {
+                        *end_ip = ip;
+                        *delegate = Some(depth);
+                    }
+                    _ => return Err("wasm: delegate without try".into()),
+                }
             }
             0x05 => {
                 // else — belongs to the innermost open `if`
@@ -501,7 +556,7 @@ fn imm<const N: usize>(code: &[u8], ip: &mut usize) -> Result<[u8; N], String> {
 
 fn skip_blocktype(code: &[u8], ip: &mut usize) -> Result<(), String> {
     let b = *code.get(*ip).ok_or("wasm: truncated blocktype")?;
-    if b == 0x40 || matches!(b, 0x7f | 0x7e | 0x7d | 0x7c | 0x7b | 0x70 | 0x6f | 0x6e | 0x6d) {
+    if b == 0x40 || ValType::from_byte(b).is_some() {
         *ip += 1;
     } else {
         // s33 type index (signed LEB)
@@ -551,9 +606,9 @@ fn read_sleb(code: &[u8], ip: &mut usize) -> Result<i64, String> {
 fn skip_immediates(code: &[u8], op: u8, ip: &mut usize) -> Result<(), String> {
     match op {
         // no immediates
-        0x00 | 0x01 | 0x0f | 0x1a | 0x1b => Ok(()),
-        // single LEB immediate (branch depth, call, local/global idx, ref.func)
-        0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0xd2 => {
+        0x00 | 0x01 | 0x0a | 0x0f | 0x1a | 0x1b => Ok(()),
+        // single LEB immediate (tag, branch depth, call, local/global idx, ref.func)
+        0x08 | 0x09 | 0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0xd2 => {
             read_uleb(code, ip)?;
             Ok(())
         }
@@ -657,12 +712,13 @@ macro_rules! cmpop {
     }};
 }
 
-struct Ctrl {
+pub(super) struct Ctrl<'c> {
     is_loop: bool,
     end_ip: usize,
     start_ip: usize, // for loops: branch target
-    stack_height: usize,
+    pub(super) stack_height: usize,
     arity: usize,
+    pub(super) eh: Eh<'c>,
 }
 
 impl Store {
@@ -673,8 +729,8 @@ impl Store {
         args: Vec<Val>,
         host: &mut dyn Host,
         depth: usize,
-    ) -> Result<Vec<Val>, String> {
-        if depth > 1024 {
+    ) -> Result<Vec<Val>, Abort> {
+        if depth > 1024 || lumen_common::stack::exhausted() {
             return Err("wasm: call stack exhausted".into());
         }
         #[cfg(feature = "jit")]
@@ -695,7 +751,7 @@ impl Store {
             FuncEntity::Host { id, ty } => {
                 let (id, nres) = (*id, ty.results.len());
                 let results = ty.results.clone();
-                let r = host.call_host(id, &args, &results, &mut self.memories)?;
+                let r = host.call_host(id, &args, &results, self)?;
                 if r.len() != nres {
                     return Err("wasm: host function returned wrong arity".into());
                 }
@@ -726,9 +782,23 @@ impl Store {
             start_ip: 0,
             stack_height: 0,
             arity: compiled.ty.results.len(),
+            eh: Eh::None,
         }];
         let labels = &compiled.labels;
         let mut ip = 0;
+
+        // Continue with the results of a call, or at the handler of the exception it threw.
+        macro_rules! finish_call {
+            ($result:expr) => {
+                match $result {
+                    Ok(results) => stack.extend(results),
+                    Err(Abort::Throw(exn)) => {
+                        ip = exn::unwind(exn, &mut ctrl, &mut stack, &inst.tag_addrs)?;
+                    }
+                    Err(abort) => return Err(abort),
+                }
+            };
+        }
 
         loop {
             if ip >= code.len() {
@@ -740,10 +810,13 @@ impl Store {
             match op {
                 0x00 => return Err("wasm: unreachable executed".into()),
                 0x01 => {} // nop
-                0x02 | 0x03 | 0x04 => {
-                    // block / loop / if
+                0x02 | 0x03 | 0x04 | 0x06 | 0x1f => {
+                    // block / loop / if / try / try_table
                     let (params, results) = block_arity(&inst.module, code, &mut ip)?;
-                    let label = *labels.get(&op_start).ok_or("wasm: unscanned block")?;
+                    let label = labels.get(&op_start).ok_or("wasm: unscanned block")?;
+                    if let Some(Handlers::Table { body, .. }) = &label.handlers {
+                        ip = *body;
+                    }
                     if op == 0x04 {
                         let cond = pop(&mut stack)?.i32();
                         if cond == 0 {
@@ -763,10 +836,12 @@ impl Store {
                         start_ip: ip, // body start (loop branch target)
                         stack_height: stack.len().saturating_sub(params),
                         arity: if op == 0x03 { params } else { results },
+                        eh: label.handlers.as_ref().map_or(Eh::None, Eh::Try),
                     });
                 }
-                0x05 => {
-                    // else: reached only by falling out of the `then` arm → jump to end
+                0x05 | 0x07 | 0x19 => {
+                    // else / catch / catch_all: reached only by falling out of the arm before it →
+                    // jump to end
                     if let Some(c) = ctrl.pop() {
                         ip = c.end_ip;
                     }
@@ -777,6 +852,34 @@ impl Store {
                         break; // function end
                     }
                 }
+                0x18 => {
+                    // delegate: the end of a `try` that completed
+                    read_uleb(code, &mut ip)?;
+                    ctrl.pop();
+                }
+                0x08 => {
+                    let t = read_uleb(code, &mut ip)? as usize;
+                    let tag = *inst.tag_addrs.get(t).ok_or("wasm: bad tag index")?;
+                    let arity = self.tags.get(tag).ok_or("wasm: bad tag index")?.len();
+                    let start = stack.len().checked_sub(arity).ok_or("wasm: stack underflow")?;
+                    let exn = Exn::new(tag, stack.split_off(start));
+                    ip = exn::unwind(exn, &mut ctrl, &mut stack, &inst.tag_addrs)?;
+                }
+                0x09 => {
+                    let l = read_uleb(code, &mut ip)? as usize;
+                    let frame = ctrl.len().checked_sub(l + 1).map(|i| &ctrl[i].eh);
+                    let Some(Eh::Caught(exn)) = frame else {
+                        return Err("wasm: rethrow outside of a catch".into());
+                    };
+                    let exn = Rc::clone(exn);
+                    ip = exn::unwind(exn, &mut ctrl, &mut stack, &inst.tag_addrs)?;
+                }
+                0x0a => match pop(&mut stack)? {
+                    Val::Exn(exn) => {
+                        ip = exn::unwind(exn, &mut ctrl, &mut stack, &inst.tag_addrs)?;
+                    }
+                    _ => return Err("wasm: throw_ref of a null exception".into()),
+                },
                 0x0c => {
                     let l = read_uleb(code, &mut ip)? as usize;
                     do_branch(&mut ctrl, &mut stack, &mut ip, l)?;
@@ -817,8 +920,7 @@ impl Store {
                         args.push(stack.pop().ok_or("wasm: stack underflow on call")?);
                     }
                     args.reverse();
-                    let results = self.invoke(addr, args, host, depth + 1)?;
-                    stack.extend(results);
+                    finish_call!(self.invoke(addr, args, host, depth + 1));
                 }
                 0x11 => {
                     let type_idx = read_uleb(code, &mut ip)? as usize;
@@ -854,8 +956,7 @@ impl Store {
                         args.push(stack.pop().ok_or("wasm: stack underflow")?);
                     }
                     args.reverse();
-                    let results = self.invoke(addr, args, host, depth + 1)?;
-                    stack.extend(results);
+                    finish_call!(self.invoke(addr, args, host, depth + 1));
                 }
                 0x1a => {
                     stack.pop();
@@ -872,7 +973,7 @@ impl Store {
                 }
                 0x20 => {
                     let i = read_uleb(code, &mut ip)? as usize;
-                    stack.push(*locals.get(i).ok_or("wasm: bad local index")?);
+                    stack.push(locals.get(i).ok_or("wasm: bad local index")?.clone());
                 }
                 0x21 => {
                     let i = read_uleb(code, &mut ip)? as usize;
@@ -881,7 +982,7 @@ impl Store {
                 }
                 0x22 => {
                     let i = read_uleb(code, &mut ip)? as usize;
-                    let v = *stack.last().ok_or("wasm: stack underflow")?;
+                    let v = stack.last().ok_or("wasm: stack underflow")?.clone();
                     *locals.get_mut(i).ok_or("wasm: bad local index")? = v;
                 }
                 0x23 => {
@@ -925,6 +1026,19 @@ impl Store {
                     self.op_fc(mem_addr, code, &mut ip, &mut stack)?;
                 }
                 0xfd => self.op_simd(mem_addr, code, &mut ip, &mut stack)?,
+                0xd0 => {
+                    ip += 1; // reference type
+                    stack.push(Val::Ref(None));
+                }
+                0xd1 => {
+                    let null = matches!(pop(&mut stack)?, Val::Ref(None));
+                    stack.push(Val::I32(null as i32));
+                }
+                0xd2 => {
+                    let f = read_uleb(code, &mut ip)? as usize;
+                    let addr = *inst.func_addrs.get(f).ok_or("wasm: bad function index")?;
+                    stack.push(Val::Ref(Some(addr as u32)));
+                }
                 _ => numeric(op, &mut stack)?,
             }
         }
@@ -1003,9 +1117,13 @@ impl Store {
         self.tables.push(TableEntity { elems, max });
         Ok(self.tables.len() - 1)
     }
-    pub fn alloc_global(&mut self, val: Val, mutable: bool) -> usize {
-        self.globals.push(GlobalEntity::new(val, mutable));
+    pub fn alloc_global(&mut self, ty: ValType, val: Val, mutable: bool) -> usize {
+        self.globals.push(GlobalEntity::new(ty, val, mutable));
         self.globals.len() - 1
+    }
+    pub fn alloc_tag(&mut self, params: &[ValType]) -> usize {
+        self.tags.push(params.into());
+        self.tags.len() - 1
     }
 
     /// Link `module` against resolved `imports` into a new instance; returns its index in
@@ -1017,9 +1135,11 @@ impl Store {
         let mut table_addrs = Vec::new();
         let mut mem_addrs = Vec::new();
         let mut global_addrs = Vec::new();
+        let mut tag_addrs = Vec::new();
 
         // Imports first (they occupy the low indices of each space).
         let mut host_funcs = imports.funcs.into_iter();
+        let mut imp_tags = imports.tag_addrs.into_iter();
         let mut imp_globals = imports.global_addrs.into_iter();
         for imp in &module.imports {
             match &imp.kind {
@@ -1071,6 +1191,14 @@ impl Store {
                     }
                     global_addrs.push(a);
                 }
+                crate::wasm::ImportKind::Tag(type_index) => {
+                    let a = imp_tags.next().ok_or("wasm: missing tag import")?;
+                    let expected = module.types.get(*type_index as usize).ok_or("wasm: bad type index")?;
+                    if self.tags.get(a).ok_or("wasm: bad tag import")?[..] != expected.params[..] {
+                        return Err("wasm: imported tag does not match the expected type".into());
+                    }
+                    tag_addrs.push(a);
+                }
             }
         }
 
@@ -1103,14 +1231,18 @@ impl Store {
             let a = self.alloc_table(t.limits.min as usize, t.limits.max)?;
             table_addrs.push(a);
         }
+        for &type_idx in &module.tags {
+            let ty = module.types.get(type_idx as usize).ok_or("wasm: bad type index")?;
+            tag_addrs.push(self.alloc_tag(&ty.params));
+        }
         // Defined globals: each init expr sees the globals resolved so far (by value).
         for g in &module.globals {
             let seen: Vec<Val> = global_addrs
                 .iter()
                 .map(|&a| self.globals[a].get())
                 .collect();
-            let v = eval_const_expr(&g.init, &seen)?;
-            let a = self.alloc_global(v, g.ty.mutable);
+            let v = eval_const_expr(&g.init, &seen, &func_addrs)?;
+            let a = self.alloc_global(g.ty.val, v, g.ty.mutable);
             global_addrs.push(a);
         }
 
@@ -1120,6 +1252,7 @@ impl Store {
             table_addrs,
             mem_addrs,
             global_addrs,
+            tag_addrs,
         });
         self.instances.push(Rc::clone(&inst));
         let seen_globals: Vec<Val> = inst
@@ -1130,7 +1263,7 @@ impl Store {
 
         // Active element segments: local function indices → store func addresses.
         for seg in &module.elems {
-            let offset = eval_const_expr(&seg.offset, &seen_globals)?.i32() as u32 as usize;
+            let offset = eval_const_expr(&seg.offset, &seen_globals, &inst.func_addrs)?.i32() as u32 as usize;
             let table_addr = *inst
                 .table_addrs
                 .get(seg.table as usize)
@@ -1152,7 +1285,7 @@ impl Store {
         // Active data segments.
         for seg in &module.data {
             if let Some((_mem, offset_expr)) = &seg.active {
-                let offset = eval_const_expr(offset_expr, &seen_globals)?.i32() as u32 as usize;
+                let offset = eval_const_expr(offset_expr, &seen_globals, &inst.func_addrs)?.i32() as u32 as usize;
                 let mem_addr = *inst
                     .mem_addrs
                     .first()
@@ -1197,6 +1330,7 @@ impl Store {
             crate::wasm::ExportKind::Memory => *inst.mem_addrs.get(e.index as usize)?,
             crate::wasm::ExportKind::Table => *inst.table_addrs.get(e.index as usize)?,
             crate::wasm::ExportKind::Global => *inst.global_addrs.get(e.index as usize)?,
+            crate::wasm::ExportKind::Tag => *inst.tag_addrs.get(e.index as usize)?,
         };
         Some((e.kind, addr))
     }
@@ -1368,8 +1502,8 @@ impl Store {
     }
 }
 
-fn do_branch(
-    ctrl: &mut Vec<Ctrl>,
+pub(super) fn do_branch(
+    ctrl: &mut Vec<Ctrl<'_>>,
     stack: &mut Vec<Val>,
     ip: &mut usize,
     l: usize,
@@ -1409,7 +1543,7 @@ fn block_arity(module: &Module, code: &[u8], ip: &mut usize) -> Result<(usize, u
     if b == 0x40 {
         *ip += 1;
         Ok((0, 0))
-    } else if matches!(b, 0x7f | 0x7e | 0x7d | 0x7c | 0x7b | 0x70 | 0x6f | 0x6e | 0x6d) {
+    } else if ValType::from_byte(b).is_some() {
         *ip += 1;
         Ok((0, 1))
     } else {
@@ -1786,8 +1920,9 @@ fn irem_i64(stack: &mut Vec<Val>, signed: bool) -> Result<(), String> {
 }
 
 /// Evaluate a constant init expression (used for globals, data/elem offsets). Only const opcodes
-/// and `global.get` of an already-initialized global.
-pub fn eval_const_expr(code: &[u8], globals: &[Val]) -> Result<Val, String> {
+/// and `global.get` of an already-initialized global. `funcs` maps function indices to store
+/// addresses.
+pub fn eval_const_expr(code: &[u8], globals: &[Val], funcs: &[usize]) -> Result<Val, String> {
     let mut ip = 0;
     let mut result = Val::I32(0);
     while ip < code.len() {
@@ -1810,16 +1945,19 @@ pub fn eval_const_expr(code: &[u8], globals: &[Val]) -> Result<Val, String> {
             }
             0x23 => {
                 let g = read_uleb(code, &mut ip)? as usize;
-                result = *globals
+                result = globals
                     .get(g)
-                    .ok_or("wasm: const expr global out of range")?;
+                    .ok_or("wasm: const expr global out of range")?
+                    .clone();
             }
             0xd0 => {
                 ip += 1;
                 result = Val::Ref(None);
             }
             0xd2 => {
-                result = Val::Ref(Some(read_uleb(code, &mut ip)? as u32));
+                let f = read_uleb(code, &mut ip)? as usize;
+                let addr = *funcs.get(f).ok_or("wasm: const expr function out of range")?;
+                result = Val::Ref(Some(addr as u32));
             }
             0x0b => break,
             other => return Err(format!("wasm: bad const expr opcode 0x{other:x}")),
@@ -1843,6 +1981,7 @@ mod branch_stack_tests {
             start_ip: 0,
             stack_height: 0,
             arity: 1,
+            eh: Eh::None,
         }];
         assert!(do_branch(&mut control, &mut vec![], &mut 0, 0).is_err());
         let mut control = vec![Ctrl {
@@ -1851,6 +1990,7 @@ mod branch_stack_tests {
             start_ip: 0,
             stack_height: 2,
             arity: 1,
+            eh: Eh::None,
         }];
         assert!(do_branch(&mut control, &mut vec![Val::I32(1)], &mut 0, 0).is_err());
     }

@@ -27,6 +27,8 @@ pub type NodeHook = Box<dyn FnMut(&mut Runtime, &Value, &str, bool) -> Result<Va
 pub const MAX_DEPTH: u32 = 1024;
 
 pub struct Runtime {
+    /// What scripts may reach outside the language. A new runtime allows nothing.
+    pub access: lumen_os::access::Access,
     pub globals: Vec<Value>,
     pub global_map: HashMap<Rc<str>, u32>,
     /// Native and host classes by name (`Object`, `RefCounted`, `Vector2`, ...).
@@ -88,6 +90,7 @@ impl Runtime {
         main.set_max_depth(MAX_DEPTH);
         let main = Box::into_raw(main);
         let mut rt = Runtime {
+            access: Default::default(),
             globals: Vec::new(),
             global_map: HashMap::new(),
             classes: HashMap::new(),
@@ -142,7 +145,7 @@ impl Runtime {
 
     /// A native function value.
     pub fn native(&self, name: &str, f: NativeEntry, upvals: Vec<Value>) -> Value {
-        Value::Func(alloc(ObjKind::Native(NativeFn { f, name: name.into(), upvals, arity: None })))
+        Value::Func(alloc(ObjKind::Native(NativeFn { f, name: name.into(), upvals, arity: None, raw: None })))
     }
 
     /// The values bound to the native being called.

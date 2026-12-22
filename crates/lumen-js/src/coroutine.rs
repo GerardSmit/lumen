@@ -1,7 +1,7 @@
-//! Stackful coroutines for generators (and async functions), built on OS threads.
+//! Coroutines for generators and async functions: bodies on the shared loop, natives written as
+//! steps, and stackful ones for the bodies the tree-walker runs, built on OS threads.
 //!
-//! lumen is a tree-walking interpreter, so suspending a generator mid-body means parking its native
-//! call stack. Each live coroutine runs on an OS thread; control is handed back and forth with a
+//! Suspending the tree-walker mid-body means parking its native call stack. Each live coroutine runs on an OS thread; control is handed back and forth with a
 //! pair of channels in strict ping-pong — exactly one of {driver, coroutine thread} runs at any
 //! instant, the other parked in `recv`. The shared [`Interp`] is therefore never touched
 //! concurrently, which is why shuttling a `*mut Interp` across the thread boundary (see
@@ -90,17 +90,47 @@ pub fn in_async_gen() -> bool {
 }
 
 /// The driver side of one coroutine, stored on the generator object in `Interp.generators`. Either
-/// an OS-thread-backed coroutine (generators, and async bodies the bytecode compiler declined) or a
-/// frame-based one (code that Lumen IR wrote, ahead-of-time native code) —
+/// an OS-thread-backed coroutine (generators, and async bodies the bytecode compiler declined), a
+/// frame-based one (code that Lumen IR wrote, ahead-of-time native code) or the steps of a native —
 /// all implement [`lumen_vm::exec::Resumable`], so `drive_async`/`drive_generator` are agnostic.
 pub enum Coroutine {
     Thread(ThreadCoro),
     /// A body that Lumen IR wrote, on a thread of the shared loop.
     #[cfg(feature = "compiler")]
     Ir(Box<crate::ir::suspend::IrCoro>),
+    /// A body that is a function from every resume to the suspension after it.
+    Steps(StepCoro),
+}
+
+pub struct StepCoro {
+    body: lumen_vm::exec::Coroutine<StepBody>,
+    frame: crate::interpreter::stack_trace::ResumeFrame,
+}
+
+struct StepBody {
+    step: Box<dyn FnMut(&mut Interp, Resume) -> Suspend>,
+    signal: Resume,
+}
+
+impl lumen_vm::exec::Body<Interp, Value> for StepBody {
+    fn deliver(&mut self, signal: Resume) -> lumen_vm::exec::Delivery<Value> {
+        self.signal = signal;
+        lumen_vm::exec::Delivery::Run { pending_throw: None }
+    }
+    fn run(&mut self, i: &mut Interp, _: Option<Value>) -> Suspend {
+        let signal = std::mem::replace(&mut self.signal, Resume::Next(Value::Undefined));
+        (self.step)(i, signal)
+    }
 }
 
 impl Coroutine {
+    pub(crate) fn steps(step: impl FnMut(&mut Interp, Resume) -> Suspend + 'static) -> Coroutine {
+        Coroutine::Steps(StepCoro {
+            body: lumen_vm::exec::Coroutine::new(StepBody { step: Box::new(step), signal: Resume::Next(Value::Undefined) }),
+            frame: Default::default(),
+        })
+    }
+
     /// Run the body to its next suspension. The body runs under its own stack-trace frame
     /// (see [`Coroutine::set_frame`]), since a resume happens outside the call that created it.
     #[inline]
@@ -110,6 +140,7 @@ impl Coroutine {
             Coroutine::Thread(c) => &c.frame,
             #[cfg(feature = "compiler")]
             Coroutine::Ir(c) => &c.frame,
+            Coroutine::Steps(c) => &c.frame,
         };
         // An await job can be drained while a different document is entered.
         // Every module step, including resumed steps, uses its captured settings.
@@ -128,6 +159,7 @@ impl Coroutine {
             Coroutine::Thread(c) => c.resume(i, signal),
             #[cfg(feature = "compiler")]
             Coroutine::Ir(c) => c.resume(i, signal),
+            Coroutine::Steps(c) => c.body.resume(i, signal),
         });
         i.leave_resume_frame(pushed);
         if let Some(saved) = saved_realm { i.restore_realm(&saved); }
@@ -139,6 +171,7 @@ impl Coroutine {
             Coroutine::Thread(c) => c.frame = frame,
             #[cfg(feature = "compiler")]
             Coroutine::Ir(c) => c.frame = frame,
+            Coroutine::Steps(c) => c.frame = frame,
         }
     }
     /// Whether the body has finished (further resumes are no-ops).
@@ -148,6 +181,7 @@ impl Coroutine {
             Coroutine::Thread(c) => c.done(),
             #[cfg(feature = "compiler")]
             Coroutine::Ir(c) => c.done(),
+            Coroutine::Steps(c) => c.body.done(),
         }
     }
     /// Whether the first resume has happened (distinguishes suspendedStart from a suspended yield).
@@ -157,6 +191,7 @@ impl Coroutine {
             Coroutine::Thread(c) => c.started(),
             #[cfg(feature = "compiler")]
             Coroutine::Ir(c) => c.started(),
+            Coroutine::Steps(c) => c.body.started(),
         }
     }
 }
@@ -372,7 +407,7 @@ pub const UNSUPPORTED_MSG: &str = "could not start a generator or async worker t
 
 #[cfg(target_arch = "wasm32")]
 pub const UNSUPPORTED_MSG: &str =
-    "generators and async functions require OS threads, which this WebAssembly build does not have";
+    "a generator or async function in evaluated code needs an OS thread, which this WebAssembly build does not have";
 
 /// One unit of work for a pooled worker: the interpreter pointer, the body to run, and this
 /// coroutine's channel ends. All fields are `Send` (via the `unsafe impl`s above / channel `Send`),

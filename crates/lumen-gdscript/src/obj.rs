@@ -193,6 +193,8 @@ pub struct NativeFn {
     pub upvals: Vec<Value>,
     /// The declared parameters (for `get_argument_count`), when known.
     pub arity: Option<(u32, bool)>,
+    /// The entry on plain words of a bound native.
+    pub raw: Option<lumen_bind::RawEntry>,
 }
 
 /// An instance of a host value type (`lumen-bind` class).
@@ -409,4 +411,10 @@ impl CollectHost<Obj> for GdCollect {}
 /// Run the shared cycle collector over the current thread's heap.
 pub fn collect_garbage() -> Stats {
     GdHeap::with(|s| collect(&s.heap, &mut GdCollect))
+}
+
+/// Collect for about `time`, as a program does with what a frame leaves: a part of the heap, or all of
+/// it. Returns whether nothing is left that is worth it. The first call sees what is made after it.
+pub fn collect_garbage_for(time: core::time::Duration) -> bool {
+    GdHeap::with(|s| s.heap.collect_for(&mut GdCollect, time))
 }

@@ -1,15 +1,20 @@
 //! The `lumen-py` command line: option parsing, the `--timeout` watchdog and Ctrl-C.
+//!
+//! `--permission` runs the script with only what the `--allow-*` options give it (see
+//! [`AccessOptions`]); the script file itself may always be read.
 
 use crate::limits::DEFAULT_INT_MAX_STR_DIGITS;
 use crate::object::Value;
+use crate::platform::{Access, StdPlatform};
 use crate::vm::{dict_get_str, dict_set_str, Interp};
 #[cfg(not(target_arch = "wasm32"))]
 use lumen_common::limits::Deadline;
+use lumen_os::access::AccessOptions;
 use std::io::{IsTerminal, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str =
-    "usage: lumen-py [--timeout=MS] [--max-memory=MB] [-X int_max_str_digits=N] [-i] [<script.py> | -m module | -c command | -] [args]\n";
+    "usage: lumen-py [--timeout=MS] [--max-memory=MB] [--permission [--allow-*]] [-X int_max_str_digits=N] [-i] [<script.py> | -m module | -c command | -] [args]\n";
 
 /// Syntax errors that mean the input stops mid-statement, so the prompt reads another line.
 const INCOMPLETE: &[&str] = &["was never closed", "unterminated triple-quoted", "unexpected EOF"];
@@ -113,6 +118,7 @@ struct Options {
     max_memory_mb: Option<u64>,
     int_max_str_digits: usize,
     script_args: Vec<String>,
+    access: Access,
     /// `-i`: the interactive prompt even when stdin is not a terminal (with no script).
     interactive: bool,
 }
@@ -137,9 +143,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         max_memory_mb: None,
         int_max_str_digits: DEFAULT_INT_MAX_STR_DIGITS,
         script_args: Vec::new(),
+        access: Access::full(),
         interactive: false,
     };
     let mut digits_from_x = false;
+    let mut access = AccessOptions::default();
+    let mut restricted = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -168,6 +177,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             } else if spec == "int_max_str_digits" {
                 return Err(invalid_digits_limit("-X int_max_str_digits"));
             }
+        } else if access.take(a) {
+            restricted |= !a.starts_with("--allow-");
         } else if a == "-i" {
             opts.interactive = true;
         } else if matches!(a, "-I" | "-E" | "-s" | "-B" | "-u" | "-q") {
@@ -180,6 +191,11 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         i += 1;
     }
     opts.script_args = args[i..].to_vec();
+    let script = opts.script_args.first().filter(|a| !a.starts_with('-') && !a.ends_with('*'));
+    if let Some(script) = script.filter(|_| restricted) {
+        access.take(&format!("--allow-fs-read={script}"));
+    }
+    opts.access = access.access().map_err(|e| format!("lumen-py: {e}\n"))?;
     if !digits_from_x {
         if let Ok(v) = std::env::var("PYTHONINTMAXSTRDIGITS") {
             opts.int_max_str_digits = parse_digits_limit(&v, "PYTHONINTMAXSTRDIGITS")?;
@@ -198,20 +214,20 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 /// stack.
 pub fn run_main(args: &[String]) -> i32 {
     TIMED_OUT_AFTER.store(0, Ordering::SeqCst);
-    let mut it = Interp::new();
     let opts = match parse_args(args) {
         Ok(o) => o,
         Err(msg) => {
-            it.write_stderr(&msg);
+            eprint!("{msg}");
             return if msg.starts_with("Fatal") { 1 } else { 2 };
         }
     };
+    let mut it = Interp::with_platform(Box::new(StdPlatform::with_access(&opts.access)));
     let target = match opts.script_args.first().map(String::as_str) {
         Some(flag @ ("-m" | "-c")) => match opts.script_args.get(1) {
             Some(arg) if flag == "-m" => Target::Module(arg),
             Some(arg) => Target::Command(arg),
             None => {
-                it.write_stderr(&format!("Argument expected for the {flag} option\n{USAGE}"));
+                it.write_stderr(&format!("Argument expected for the {flag} option\n{USAGE}{}", AccessOptions::USAGE));
                 return 2;
             }
         },

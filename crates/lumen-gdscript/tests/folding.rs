@@ -65,6 +65,55 @@ fn typed_method_runs_from_a_bytecode_image_without_the_source_loader() {
     assert!(matches!(value, Value::Int(42)));
 }
 
+/// Runs `main` of `src` from an image of it in a runtime that has compiled `first`.
+fn run_image_after(first: &str, src: &str) -> String {
+    use lumen_gdscript::{bind, compile, host, image, lang};
+    let runtime = |sources: Vec<(&'static str, String)>| {
+        let mut rt = Runtime::new();
+        rt.loader = Some(Box::new(move |p| sources.iter().find(|(name, _)| *name == p).map(|(_, s)| s.clone())));
+        bind::enter(&mut rt);
+        host::install(&mut rt);
+        rt
+    };
+    let mut compiler = runtime(vec![("app.gd", src.to_owned())]);
+    compiler.defer_static_init = true;
+    compile::load_script(&mut compiler, "app.gd").unwrap_or_else(|e| panic!("{e}"));
+    let image = image::encode(&compiler, "app.gd").unwrap();
+    let mut rt = runtime(vec![("first.gd", first.to_owned())]);
+    let out = Rc::new(RefCell::new(String::new()));
+    let sink = out.clone();
+    rt.output = Box::new(move |line| {
+        let mut o = sink.borrow_mut();
+        o.push_str(line);
+        o.push('\n');
+    });
+    bind::enter(&mut rt);
+    let mut scripts = vec![compile::load_script(&mut rt, "first.gd").unwrap_or_else(|e| panic!("{e}"))];
+    scripts.insert(0, image::load(&mut rt, &image).unwrap());
+    for script in scripts {
+        let Value::Class(class) = script else { panic!("missing script class") };
+        let object = lang::instantiate(&mut rt, &class, &[]).expect("instantiate");
+        rt.call_method(&object, "main", &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let s = out.borrow().clone();
+    s
+}
+
+#[test]
+fn an_image_knows_the_classes_its_code_names() {
+    let script = |k: &str| format!("\
+const K = [{k}, 2]
+static var count := {k}
+class Inner:
+\tconst DEEP = [{k}]
+
+func main():
+\tcount += 1
+\tprint(K, \" \", count, \" \", Inner.DEEP)
+");
+    assert_eq!(run_image_after(&script("7"), &script("1")), "[1, 2] 2 [1]\n[7, 2] 8 [7]\n");
+}
+
 #[test]
 fn borrowed_string_addition_matches_constant_folding() {
     let (out, _) = run("\
@@ -237,4 +286,31 @@ func main():
         out,
         "2.0 3\n-3.0 3\n7 2\n-1.0 3\n[2.5, 6, 6.25, 2.0, 6.25, 1.0, 6.25, 1.0]\n[2.0, 4, 4, 2, 4.0, 1.0, 4.0, 1.0]\n"
     );
+}
+
+/// A folded vector is one constant, and changing a variable that holds it leaves the constant alone.
+#[test]
+fn constant_vectors_stay_what_they_are() {
+    let (out, code) = run("\
+const ORIGIN = Vector2(1, 2)
+
+func moved(n):
+\tvar v = ORIGIN * 2
+\tv.x += n
+\tvar box = Rect2(1, 2, 3, 4)
+\tbox.position.y = n
+\treturn [v, box, ORIGIN]
+
+func main():
+\tprint(moved(1))
+\tprint(moved(5))
+\tprint(Transform3D.IDENTITY)
+\tprint(Color(0.25, 0.5, 1.0), \" \", Vector3i(1, 2, 3) + Vector3i.ONE)
+");
+    assert_eq!(
+        out,
+        "[(3.0, 4.0), [P: (1.0, 1.0), S: (3.0, 4.0)], (1.0, 2.0)]\n[(7.0, 4.0), [P: (1.0, 5.0), S: (3.0, 4.0)], (1.0, 2.0)]\n\
+         [X: (1.0, 0.0, 0.0), Y: (0.0, 1.0, 0.0), Z: (0.0, 0.0, 1.0), O: (0.0, 0.0, 0.0)]\n(0.25, 0.5, 1.0, 1.0) (2, 3, 4)\n"
+    );
+    assert!(!code.contains("Vector"), "{code}");
 }

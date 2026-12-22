@@ -467,6 +467,18 @@ impl PyDict {
     }
 
     #[inline]
+    /// Replace the `str` keys by the shared objects of their texts.
+    pub(crate) fn share_names(&mut self, names: &mut lumen_vm::table::Names<Obj>) {
+        let Storage::Table(m) = &mut self.storage else { return };
+        for at in 0..m.slots() {
+            if let Some(Value::Obj(k)) = m.key_mut(at) {
+                if k.cls.is_none() && k.as_str_kind().is_some() {
+                    *k = names.of(k);
+                }
+            }
+        }
+    }
+
     pub fn set_val(&mut self, idx: usize, val: Value) {
         let mask = self.watch.0.get();
         if mask != 0 {

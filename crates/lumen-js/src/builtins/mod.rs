@@ -22,6 +22,7 @@ mod date;
 pub(crate) use date::time_clip;
 mod disposable;
 mod errors;
+mod from_async;
 pub(crate) mod function_proto;
 mod globals;
 mod host;
@@ -1527,7 +1528,7 @@ fn enumerable_own_value_list(i: &mut Interp, o: &Value, entries: bool) -> Result
                     .into_iter()
                     .filter(|k| {
                         !Interp::is_sym_key(k)
-                            && k.parse::<usize>().is_err()
+                            && crate::value::canonical_index(k).is_none()
                             && !TA_META_KEYS.contains(&&**k)
                     })
                     .collect()
@@ -1948,8 +1949,8 @@ fn can_be_held_weakly(i: &Interp, v: &Value) -> bool {
 /// surrogate, or > U+10FFFF is a URIError -> None). An escape whose decoded octet is an ASCII
 /// character in `preserve` (decodeURI's reservedSet) keeps its original `%XX` text instead.
 fn uri_decode(s: &str, preserve: &str) -> Option<String> {
-    let keep = |b: u8| b.is_ascii() && preserve.as_bytes().contains(&b);
-    String::from_utf8(lumen_common::codec::percent_decode_except(s.as_bytes(), keep)?).ok()
+    let keep = |b: u8| preserve.as_bytes().contains(&b);
+    lumen_common::codec::percent_decode_text(s, keep, lumen_common::smuggle::Spelling::Utf16)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2153,9 +2154,9 @@ fn create_list_from_array_like(i: &mut Interp, v: &Value) -> Result<Vec<Value>, 
         }
     };
     let len = ab(i.to_length(&o))?;
-    let mut out = Vec::with_capacity(len.min(1024));
+    let mut out = Vec::with_capacity(len.min(1024) as usize);
     for k in 0..len {
-        ab(i.poll_native(k))?;
+        ab(i.poll_native(k as usize))?;
         ab(i.check_grow(&out))?;
         out.push(ab(i.get_member(v, &k.to_string()))?);
     }
@@ -2219,11 +2220,12 @@ fn ctor_realm_proto(i: &mut Interp, nt: &Value, default_proto: &str) -> Result<O
 }
 
 /// AdvanceStringIndex over UNIT offsets: one code unit, or a whole surrogate pair in unicode mode.
-fn advance_string_index(index: usize, s: &str, unicode: bool) -> usize {
-    if !unicode {
+fn advance_string_index(index: u64, s: &str, unicode: bool) -> u64 {
+    // An index past the end can also be past what an address holds.
+    if !unicode || index >= s.len() as u64 {
         return index + 1;
     }
-    let (b, mid) = crate::str_index::locate_scan(s, index);
+    let (b, mid) = crate::str_index::locate_scan(s, index as usize);
     if mid || b >= s.len() {
         return index + 1;
     }
@@ -2284,13 +2286,8 @@ fn regex_find_all(
 }
 
 /// ToLength of a value (clamped to a non-negative integer).
-fn to_length_val(i: &mut Interp, v: &Value) -> Result<usize, Value> {
-    let n = ab(i.to_number(v))?;
-    Ok(if n.is_nan() || n < 0.0 {
-        0usize
-    } else {
-        n.min(9_007_199_254_740_991.0) as usize
-    })
+fn to_length_val(i: &mut Interp, v: &Value) -> Result<u64, Value> {
+    Ok(crate::interpreter::length_of_number(ab(i.to_number(v))?))
 }
 
 /// `RegExp.prototype.exec`: returns the match array (with `index`/`input`) or `null`, advancing
@@ -2331,13 +2328,13 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
     let text = i.re_text(re.unicode, &input);
     let use_last = re.global || re.sticky;
     let last_units = if use_last { read_units } else { 0 };
-    if last_units > text.unit_index(text.len()) {
+    if last_units > text.unit_index(text.len()) as u64 {
         if use_last {
             set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
         }
         return Ok(Value::Null);
     }
-    let last = text.elem_at_unit(last_units);
+    let last = text.elem_at_unit(last_units as usize);
     let found = re
         .exec_text_discard_shared(&text, last)
         .map_err(|e| regexp::backtrack_error(i, e))?;
@@ -2492,7 +2489,7 @@ pub(crate) fn regexp_exec_discard_direct(
             .expect("direct regexp lastIndex")
             .value()
         {
-            Value::Num(n) => n as usize,
+            Value::Num(n) => n as u64,
             _ => unreachable!("direct regexp lastIndex guard"),
         }
     } else {
@@ -2505,13 +2502,13 @@ pub(crate) fn regexp_exec_discard_direct(
         let p = b.props.get_mut("lastIndex").expect("guarded lastIndex");
         p.set_value(Value::Num(n as f64));
     };
-    if last_units > text.unit_index(text.len()) {
+    if last_units > text.unit_index(text.len()) as u64 {
         if use_last {
             set_last(0);
         }
         return Ok(false);
     }
-    let last = text.elem_at_unit(last_units);
+    let last = text.elem_at_unit(last_units as usize);
     let found = re
         .find_text_shared(&text, last)
         .map_err(|e| regexp::backtrack_error(i, e))?;
@@ -2816,10 +2813,9 @@ fn map_ptr(this: &Value) -> Option<usize> {
 
 /// ArraySpeciesCreate(originalArray, length): build the result array for a method like map/filter,
 /// honoring `this.constructor[@@species]`; for an ordinary array (or no species) it's a plain array.
-fn make_sparse_array(i: &mut Interp, len: usize) -> Result<Value, Value> {
-    // ArrayCreate: a length past 2^32-1 is a RangeError. (Compared as u64: usize is 32-bit on
-    // wasm32, where the comparison would be vacuous.)
-    if len as u64 > 4294967295 {
+fn make_sparse_array(i: &mut Interp, len: u64) -> Result<Value, Value> {
+    // ArrayCreate: a length past 2^32-1 is a RangeError.
+    if len > 4294967295 {
         return Err(i.make_error("RangeError", "invalid array length"));
     }
     let arr = i.make_array(Vec::new());
@@ -2837,7 +2833,7 @@ fn make_sparse_array(i: &mut Interp, len: usize) -> Result<Value, Value> {
 fn array_species_create_ex(
     i: &mut Interp,
     original: &Value,
-    len: usize,
+    len: u64,
 ) -> Result<(Value, bool), Value> {
     // IsArray pierces proxies (a proxy over an array is an array).
     if !json_is_array(i, original)? {
@@ -3701,7 +3697,7 @@ fn install_object(it: &mut Interp) {
             let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
             for k in o.borrow().props.keys() {
                 if !Interp::is_sym_key(&k)
-                    && k.parse::<usize>().is_err()
+                    && crate::value::canonical_index(&k).is_none()
                     && !TA_META_KEYS.contains(&&*k)
                 {
                     keys.push(Value::Str(crate::value::key_value(&k)));
@@ -4499,7 +4495,7 @@ fn define_own_property_ordinary(
         return array_set_length(i, o, &d);
     }
     let array_index = if is_array {
-        key.parse::<u32>().ok().filter(|&n| n < 4294967295)
+        crate::value::canonical_index(key)
     } else {
         None
     };
@@ -4710,7 +4706,7 @@ fn array_set_length(i: &mut Interp, o: &Gc, d: &PartialDesc) -> Result<bool, Abr
             .props
             .keys()
             .iter()
-            .filter_map(|k| k.parse::<usize>().ok())
+            .filter_map(|k| crate::value::canonical_index(k).map(|idx| idx as usize))
             .filter(|&idx| idx >= new_len)
             .collect();
         indices.sort_unstable_by(|a, b| b.cmp(a));
@@ -4868,7 +4864,7 @@ pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Resu
     let ov = Value::Obj(o.clone());
     // `push` only writes at the tail, so a huge array-like length is fine (use ToLength, not the
     // engine's materialization cap).
-    let mut len = ab(i.to_length(&o))? as u64;
+    let mut len = ab(i.to_length(&o))?;
     // The resulting length may not exceed 2^53-1.
     if len + args.len() as u64 > 9007199254740991 {
         return Err(i.make_error("TypeError", "push would exceed the maximum array length"));
@@ -5092,7 +5088,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(ap, "toSpliced", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
-        let len = ab(i.to_length(&o))? as u64;
+        let len = ab(i.to_length(&o))?;
         let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len as i64) as u64;
         // No start → skip 0; start but no deleteCount → delete through the end.
         let del = if args.is_empty() {
@@ -5109,7 +5105,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         if new_len > 9007199254740991 {
             return Err(i.make_error("TypeError", "toSpliced result is too long"));
         }
-        if new_len as usize > MAX_ARRAY_OP_LEN {
+        if new_len > MAX_ARRAY_OP_LEN as u64 {
             return Err(i.make_error("RangeError", "array length exceeds engine limit"));
         }
         // The discarded span is never read.
@@ -5426,10 +5422,10 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         if !use_ctor || intrinsic_ctor {
             // The default target: `new Array(len)` / ArrayCreate(len) is unobservable apart from
             // its RangeError, and it stays unreachable until returned.
-            if len as u64 > 4294967295 {
+            if len > 4294967295 {
                 return Err(i.make_error("RangeError", "invalid array length"));
             }
-            let mut out: Vec<Value> = Vec::with_capacity(len.min(1 << 16));
+            let mut out: Vec<Value> = Vec::with_capacity(len.min(1 << 16) as usize);
             let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
             for k in 0..len {
                 let raw = array_fast::get_elem(i, &o, &ov, k)?;
@@ -5445,13 +5441,13 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         let arr = if use_ctor {
             ab(i.construct(this, &[Value::Num(len as f64)]))?
         } else {
-            if len as u64 > 4294967295 {
+            if len > 4294967295 {
                 return Err(i.make_error("RangeError", "invalid array length"));
             }
             i.make_array(Vec::new())
         };
         for k in 0..len {
-            ab(i.poll_native(k))?;
+            ab(i.poll_native(k as usize))?;
             let raw = ab(i.get_member(&ov, &k.to_string()))?;
             let v = if mapfn.is_callable() {
                 ab(i.call(
@@ -5467,7 +5463,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         set_length_throw(i, &arr, len as f64)?;
         Ok(arr)
     });
-    it.def_method(&ctor, "fromAsync", 1, array_from_async);
+    it.def_method(&ctor, "fromAsync", 1, from_async::array_from_async);
     install_species(it, &ctor);
     #[cfg(feature = "compiler")]
     crate::bytecode::inline_callback::record_intrinsics(it, &ctor);
@@ -6214,177 +6210,6 @@ fn regexp_string_iterator_next(i: &mut Interp, this: Value, _a: &[Value]) -> Res
     Ok(i.iter_result_obj(m, false))
 }
 
-/// `Array.fromAsync(source, mapFn?, thisArg?)`: build an array from a sync/async iterable or an
-/// array-like, awaiting each element, and return a promise of the result. lumen drains microtasks
-/// synchronously, so the whole thing runs eagerly and settles the returned promise.
-fn array_from_async(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
-    // Array.fromAsync runs as a genuine async coroutine: it executes synchronously up to the
-    // first await, then parks, so concurrent mutations of the input interleave per spec.
-    let promise = i.new_promise();
-    let source = arg(a, 0);
-    let mapfn = arg(a, 1);
-    let this_arg = arg(a, 2);
-    let body: Box<dyn FnOnce(&mut Interp) -> crate::coroutine::Suspend> = Box::new(
-        move |i: &mut Interp| match from_async_body(i, this, source, mapfn, this_arg) {
-            Ok(v) => crate::coroutine::Suspend::Done(v),
-            Err(e) => crate::coroutine::Suspend::Throw(e),
-        },
-    );
-    let ptr = i as *mut Interp;
-    let coro = match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(body)) {
-        Ok(c) => c,
-        Err(_) => {
-            // No threads (wasm32): reject the returned promise rather than trapping.
-            let e = i.make_error("Error", crate::coroutine::UNSUPPORTED_MSG);
-            i.reject_promise(&promise, e);
-            return Ok(promise);
-        }
-    };
-    i.park_async_coro(&promise, coro);
-    i.drive_async(
-        promise.clone(),
-        crate::coroutine::Resume::Next(Value::Undefined),
-    );
-    Ok(promise)
-}
-
-/// Await inside the fromAsync coroutine: parks until the value settles.
-fn fa_await(i: &mut Interp, v: Value) -> Result<Value, Value> {
-    match crate::coroutine::coroutine_await(i, v) {
-        crate::coroutine::Resume::Next(x) => Ok(x),
-        crate::coroutine::Resume::Throw(e) => Err(e),
-        crate::coroutine::Resume::Return(x) => Ok(x),
-    }
-}
-
-fn from_async_body(
-    i: &mut Interp,
-    this: Value,
-    source: Value,
-    mapfn: Value,
-    this_arg: Value,
-) -> Result<Value, Value> {
-    if !matches!(mapfn, Value::Undefined) && !mapfn.is_callable() {
-        return Err(i.make_error("TypeError", "Array.fromAsync: mapFn is not callable"));
-    }
-    let use_ctor = i.value_is_constructor(&this);
-    // Prefer @@asyncIterator, then a sync iterator; otherwise treat `source` as array-like.
-    // GetMethod: a present-but-non-callable @@asyncIterator/@@iterator is a TypeError.
-    let get_method = |i: &mut Interp, key: &str| -> Result<Value, Value> {
-        let m = match well_known_key(i, key) {
-            Some(k) if !matches!(source, Value::Undefined | Value::Null) => {
-                ab(i.get_member(&source, &k))?
-            }
-            _ => Value::Undefined,
-        };
-        if matches!(m, Value::Undefined | Value::Null) {
-            Ok(Value::Undefined)
-        } else if !m.is_callable() {
-            Err(i.make_error("TypeError", "iterator method is not callable"))
-        } else {
-            Ok(m)
-        }
-    };
-    let async_it = get_method(i, "asyncIterator")?;
-    let sync_it = if async_it.is_callable() {
-        Value::Undefined
-    } else {
-        get_method(i, "iterator")?
-    };
-    // AsyncIteratorClose/IteratorClose with a throw completion: errors are swallowed.
-    let close_iter = |i: &mut Interp, iter: &Value, is_async: bool| {
-        if !is_async {
-            i.iterator_close(iter);
-            return;
-        }
-        if let Ok(ret) = i.get_member(iter, "return") {
-            if ret.is_callable() {
-                if let Ok(r) = i.call(ret, iter.clone(), &[]) {
-                    let _ = fa_await(i, r);
-                }
-            }
-        }
-    };
-    if async_it.is_callable() || sync_it.is_callable() {
-        let is_async = async_it.is_callable();
-        // A constructor receiver builds the result via `new C()`; else a plain array.
-        let arr = if use_ctor {
-            ab(i.construct(this.clone(), &[]))?
-        } else {
-            i.make_array(Vec::new())
-        };
-        let method = if is_async { async_it } else { sync_it };
-        let iter = ab(i.call(method, source.clone(), &[]))?;
-        let next = ab(i.get_member(&iter, "next"))?;
-        let mut k = 0u64;
-        loop {
-            // Step errors (next call / result shape / done read) reject without closing.
-            let res = ab(i.call(next.clone(), iter.clone(), &[]))?;
-            let res = if is_async { fa_await(i, res)? } else { res };
-            if !matches!(res, Value::Obj(_)) {
-                return Err(i.make_error("TypeError", "iterator result is not an object"));
-            }
-            let done = ab(i.get_member(&res, "done"))?;
-            if i.to_boolean(&done) {
-                break;
-            }
-            let raw = ab(i.get_member(&res, "value"))?;
-            // A sync iterator's value is awaited (async-from-sync); an async iterator's value is
-            // used as-is. Mapping results are always awaited. Failures close the iterator.
-            let step = (|i: &mut Interp| -> Result<Value, Value> {
-                let mut v = if is_async { raw } else { fa_await(i, raw)? };
-                if mapfn.is_callable() {
-                    let mapped =
-                        ab(i.call(mapfn.clone(), this_arg.clone(), &[v, Value::Num(k as f64)]))?;
-                    v = fa_await(i, mapped)?;
-                }
-                Ok(v)
-            })(i);
-            let v = match step {
-                Ok(v) => v,
-                Err(e) => {
-                    close_iter(i, &iter, is_async);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = cdp_or_throw(i, &arr, &k.to_string(), v) {
-                close_iter(i, &iter, is_async);
-                return Err(e);
-            }
-            k += 1;
-        }
-        set_length_throw(i, &arr, k as f64)?;
-        Ok(arr)
-    } else {
-        // Not (async/sync) iterable: treat as array-like. ToObject wraps primitives
-        // (a number/boolean/symbol/bigint has no `length`, yielding an empty array);
-        // null/undefined throw a TypeError.
-        let o = to_object_arg(i, source.clone(), "Array.fromAsync")?;
-        let ov = Value::Obj(o.clone());
-        let len = ab(i.to_length(&o))?;
-        let arr = if use_ctor {
-            ab(i.construct(this.clone(), &[Value::Num(len as f64)]))?
-        } else {
-            if len as u64 > 4294967295 {
-                return Err(i.make_error("RangeError", "invalid array length"));
-            }
-            i.make_array(Vec::new())
-        };
-        for k in 0..len {
-            let raw = ab(i.get_member(&ov, &k.to_string()))?;
-            let mut v = fa_await(i, raw)?;
-            if mapfn.is_callable() {
-                let mapped =
-                    ab(i.call(mapfn.clone(), this_arg.clone(), &[v, Value::Num(k as f64)]))?;
-                v = fa_await(i, mapped)?;
-            }
-            cdp_or_throw(i, &arr, &k.to_string(), v)?;
-        }
-        set_length_throw(i, &arr, len as f64)?;
-        Ok(arr)
-    }
-}
-
 /// CreateDataPropertyOrThrow (trap-aware for proxy targets).
 pub(crate) fn cdp_or_throw(
     i: &mut Interp,
@@ -6407,20 +6232,18 @@ pub(crate) fn cdp_or_throw(
                 && b.props.get("length").map(|p| p.writable()).unwrap_or(true)
         };
         if fast {
-            if let Ok(idx) = key.parse::<u64>() {
-                if idx < 4294967295 {
-                    let len = i.array_length(o);
-                    o.borrow_mut()
-                        .props
-                        .insert(key, Property::data(v, true, true, true));
-                    if idx as usize >= len {
-                        o.borrow_mut().props.insert(
-                            "length",
-                            Property::data(Value::Num((idx + 1) as f64), true, false, false),
-                        );
-                    }
-                    return Ok(());
+            if let Some(idx) = crate::value::canonical_index(key) {
+                let len = i.array_length(o);
+                o.borrow_mut()
+                    .props
+                    .insert(key, Property::data(v, true, true, true));
+                if idx as usize >= len {
+                    o.borrow_mut().props.insert(
+                        "length",
+                        Property::data(Value::Num((idx + 1) as f64), true, false, false),
+                    );
                 }
+                return Ok(());
             }
         }
     }
@@ -9166,11 +8989,11 @@ fn install_string(it: &mut Interp) {
         let len = ab(i.to_length(&raw_obj))?;
         let mut out = String::new();
         for k in 0..len {
-            ab(i.poll_native(k))?;
+            ab(i.poll_native(k as usize))?;
             let seg = ab(i.get_member(&raw, &k.to_string()))?;
             out.push_str(&ab(i.to_string(&seg))?);
             if k + 1 < len {
-                if let Some(sub) = args.get(k + 1) {
+                if let Some(sub) = args.get(k as usize + 1) {
                     out.push_str(&ab(i.to_string(sub))?);
                 }
             }
@@ -9268,7 +9091,7 @@ pub(crate) fn object_keys_array(i: &mut Interp, target: Value) -> Result<Value, 
         let n = i.ta_len(&info).unwrap_or(0);
         let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
         for k in ordered_enum_keys(&o) {
-            if k.parse::<usize>().is_err() && !TA_META_KEYS.contains(&&*k) {
+            if crate::value::canonical_index(&k).is_none() && !TA_META_KEYS.contains(&&*k) {
                 keys.push(Value::Str(crate::value::key_value(&k)));
             }
         }

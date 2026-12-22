@@ -56,6 +56,21 @@
       "calls"
     ]
   },
+  "javascript/delegation.js": {
+    "row": "Delegate with yield* to custom, array and generator iterators, sync and async, with sent values, errors, early returns and disposal. Variants: iterators without return or throw.",
+    "groups": [
+      "iteration",
+      "suspension",
+      "exceptions"
+    ]
+  },
+  "javascript/descriptors.js": {
+    "row": "Describe methods, accessors, elements and frozen members, and copy accessors from one object to another without running them. Variants: other kinds of members.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  },
   "javascript/destructuring.js": {
     "row": "Destructure nested objects and arrays with defaults, rest, computed keys and parameter patterns. Variants: other shapes, missing fields.",
     "groups": [
@@ -80,6 +95,14 @@
       "suspension"
     ]
   },
+  "javascript/function_values.js": {
+    "row": "Borrow, bind and apply the methods of functions as values, and run private members, computed keys and super reads in hot code. Variants: other borrowed methods.",
+    "groups": [
+      "calls",
+      "objects",
+      "control"
+    ]
+  },
   "javascript/generators.js": {
     "row": "Drive generators with early exit, yield delegation, sent values, finally cleanup and a generator-based iterator. Variants: other limits, infinite source.",
     "groups": [
@@ -94,6 +117,14 @@
       "objects",
       "collections",
       "iteration"
+    ]
+  },
+  "javascript/iteration_ends.js": {
+    "row": "Stop, exhaust and fail iterators in patterns, loops and constructors, and count how often each is closed. Variants: other places that consume an iterator.",
+    "groups": [
+      "iteration",
+      "control",
+      "collections"
     ]
   },
   "javascript/iterators_helpers.js": {
@@ -130,7 +161,11 @@
   },
   "javascript/big_integer_words.js": {
     "row": "Promote exact integers across word boundaries, observe full and truncated products, replace conversions and restart a stateful numeric call.",
-    "groups": ["numeric", "calls", "control"]
+    "groups": [
+      "numeric",
+      "calls",
+      "control"
+    ]
   },
   "javascript/numbers_bigint.js": {
     "row": "Format numbers, convert and parse text, shift and divide integers, use BigInt, JSON with replacers and revivers, and stable sorts and array copies.",
@@ -158,11 +193,28 @@
   },
   "javascript/packed_ranges.js": {
     "row": "Fill strided views, fold in order, change a length lookup and read aliased writes during iteration.",
-    "groups": ["numeric", "iteration", "collections"]
+    "groups": [
+      "numeric",
+      "iteration",
+      "collections"
+    ]
+  },
+  "javascript/runaway_recursion.js": {
+    "row": "Recurse without end through direct calls, callbacks, comparators, accessors and conversions, catch each stack overflow and go on. Variants: other values alive across the call.",
+    "groups": [
+      "calls",
+      "control",
+      "exceptions"
+    ]
   },
   "javascript/stream_reductions.js": {
     "row": "Compose generators and ordered reductions with captures, short circuits, changed methods, observable callbacks and escaped iterators.",
-    "groups": ["iteration", "calls", "suspension", "collections"]
+    "groups": [
+      "iteration",
+      "calls",
+      "suspension",
+      "collections"
+    ]
   },
   "javascript/promises_timers.js": {
     "row": "Order immediates, intervals, microtasks and async continuations, and settle all, race, allSettled and any.",
@@ -260,7 +312,11 @@
   },
   "python/integer_promotion.py": {
     "row": "Cross the signed and unsigned word boundaries, use computed large integer keys, and recover small signed results.",
-    "groups": ["numeric", "collections", "control"]
+    "groups": [
+      "numeric",
+      "collections",
+      "control"
+    ]
   },
   "python/packed_numeric_views.py": {
     "row": "Update tracked arrays through integer indices, mix exact aliases with disjoint ranges, grow a buffer and check failed accesses.",

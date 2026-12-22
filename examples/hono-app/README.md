@@ -35,6 +35,7 @@ curl -X POST localhost:3000/echo -H 'content-type: application/json' -d '{"hi":"
   adapted to `Lumen.serve` and `Lumen.version` (see [cold start](#cold-start)).
 - `serve.js` — drives `app.fetch` in-process (no listening socket); handy for testing routing.
 - `bench.mjs` — in-process throughput bench (`app.fetch` in a loop; runtime-agnostic).
+- `repro-async-body-corruption.mjs` — regression check for async body reads behind a middleware.
 - `cold-start-server.js` + `cold-start.py` — cold-start benchmark (below).
 
 ## `Lumen.serve`
@@ -49,10 +50,13 @@ server.shutdown();     // stop accepting; resolves `server.finished`
 server.port;           // the bound port (useful with port: 0)
 ```
 
+The default port is 8000 and the default hostname `0.0.0.0`. Other options are `onListen`,
+`onError` and `signal`.
+
 This isn't a WinterTC API — the Minimum Common API standardizes fetch/Request/Response/URL but
 not a server — so it follows the cross-runtime `serve(handler)` convention. **v1 limitations**
-(see `crates/lumen-web/src/server.rs`): one connection accepted at a time, `Connection: close`
-(no keep-alive), buffered request/response bodies (no streaming), http only (no TLS), no HTTP/2.
+(see `crates/lumen-web/src/server.rs`): `Connection: close` (no keep-alive), buffered
+request/response bodies (no streaming), http only (no TLS), no HTTP/2.
 
 ## Cold start
 

@@ -7,7 +7,7 @@
 //! generic code of the same instructions for that instead.
 use super::*;
 use super::resume::Point;
-use crate::bytecode::jit::{improve, leave_out, leaving, lose, settled, wider, RecordMake};
+use crate::bytecode::jit::{improve, leave_out, leaving, lose, settled, steady_guard, wider, RecordField, RecordKind, RecordMake, AGAIN_WORD};
 use crate::bytecode::jit::translate::table::seen_elem_path;
 use crate::bytecode::Insn;
 use lumen_codegen::ir::ValueDef;
@@ -38,19 +38,11 @@ const TRIES: usize = 3;
 
 /// An object a stretch does not make.
 pub(super) struct Record {
-    pub(super) make: RecordMake,
-    /// The prototype and the instruction that make it.
-    pub(super) q: *const u8,
-    pub(super) insn: Insn,
-    pub(super) fields: Vec<Iv>,
+    pub(super) of: Rc<dyn RecordKind>,
+    /// What its fields hold is that of these of `State::cells`.
+    pub(super) fields: Vec<usize>,
     /// The instruction of the stretch it is made under.
     pc: usize,
-}
-
-impl Record {
-    pub(super) fn tag(&self) -> u8 {
-        self.make.tag
-    }
 }
 
 /// A function a stretch does not make.
@@ -73,14 +65,15 @@ pub(super) struct Miss {
     /// Failures after which their cost is looked at.
     most: u32,
     pc: u32,
-    /// Whether it was before.
-    often: Cell<bool>,
+    /// The nanoseconds failures before those cost.
+    lost: Cell<u64>,
+    another_way: Rc<Cell<bool>>,
     code: Rc<Misses>,
 }
 
 /// The guards of all the stretches of one compile.
 #[derive(Default)]
-struct Misses {
+pub(in crate::bytecode::jit) struct Misses {
     sites: RefCell<Vec<Weak<Miss>>>,
     /// The code was asked to be compiled again.
     told: Cell<bool>,
@@ -91,13 +84,12 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     /// An instruction of the function is evaluated.
     pub(in crate::bytecode::jit::translate) on: bool,
     pub(super) records: Vec<Record>,
-    /// The instruction evaluated assumes nothing that feedback only suggests.
-    pub(super) wide: bool,
-    /// Nor does it the kinds of the objects it saw.
-    pub(super) wider: bool,
-    /// Values read before it may be nil where numbers are usual.
-    pub(super) loose: bool,
-    /// The instruction each cell that was not made is made under.
+    wide: bool,
+    wider: bool,
+    loose: bool,
+    /// Whether another try with one more of these set evaluates the instruction in another way.
+    another_way: Rc<Cell<bool>>,
+    /// The instruction each cell that was not made, and each field of such an object, is made under.
     pub(super) cells: Vec<usize>,
     pub(super) fns: Vec<MadeFn>,
     pub(super) points: Vec<Point>,
@@ -116,6 +108,8 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     /// The last stretch: the generic code of its instructions starts none.
     first: usize,
     end: usize,
+    /// Instructions between that are not evaluated.
+    pub(super) holes: Vec<usize>,
     /// Whether an instruction stops a stretch, once known.
     stops: Vec<Option<bool>>,
     preds: Option<Rc<Vec<Vec<u32>>>>,
@@ -138,6 +132,7 @@ impl Stretching {
             wide: false,
             wider: false,
             loose: false,
+            another_way: Rc::default(),
             cells: Vec::new(),
             fns: Vec::new(),
             points: Vec::new(),
@@ -150,6 +145,7 @@ impl Stretching {
             tries: 0,
             first: 0,
             end: 0,
+            holes: Vec::new(),
             stops: Vec::new(),
             preds: None,
             step: 0,
@@ -162,7 +158,11 @@ impl Stretching {
 
     /// Whether instruction `k` was evaluated, its own code left to failed guards.
     pub(in crate::bytecode::jit::translate) fn behind(&self, k: usize) -> bool {
-        (self.first..self.end).contains(&k)
+        (self.first..self.end).contains(&k) && !self.holes.contains(&k)
+    }
+
+    pub(in crate::bytecode::jit::translate) fn misses(&self) -> Rc<Misses> {
+        self.misses.clone()
     }
 
     pub(super) fn stuck(&self) -> bool {
@@ -180,8 +180,36 @@ impl Stretching {
         self.wide = self.failed(pc) != 0;
         self.wider = self.failed(pc) > 1;
         self.loose |= self.wide;
+        self.another_way = Rc::default();
         self.bails.clear();
         self.miss = None;
+    }
+
+    fn choice(&self, made: bool) -> bool {
+        if !made {
+            self.another_way.set(true);
+        }
+        made
+    }
+
+    /// Whether the instruction evaluated assumes nothing that feedback only suggests.
+    pub(super) fn wide(&self) -> bool {
+        self.choice(self.wide)
+    }
+
+    /// Whether it does not assume the kinds of the objects it saw either.
+    pub(super) fn wider(&self) -> bool {
+        self.choice(self.wider)
+    }
+
+    /// Whether values read before it may be nil where numbers are usual.
+    pub(super) fn loose(&self) -> bool {
+        self.choice(self.loose)
+    }
+
+    /// They may from here on.
+    pub(super) fn loosen(&mut self) {
+        self.loose = true;
     }
 
     /// The instruction at `pc` does not evaluate.
@@ -196,23 +224,44 @@ impl Stretching {
 }
 
 impl Miss {
+    /// What all the failures cost, in code of a function of `words` words.
+    fn loss(&self, words: usize) -> u64 {
+        self.lost.get() + self.count.get() as u64 * Self::cost(words) / self.most.max(1) as u64
+    }
+
+    /// What `Miss::most` failures cost that go on in generic code.
+    fn cost(words: usize) -> u64 {
+        (words * WORD_COST) as u64 * GENERIC
+    }
+
     /// The guard failed after effects, in code of `p`, whose frame is innermost: when that costs too
     /// much, compile it again with the instruction left out of its stretch.
     pub(super) fn left<L: Lang>(&self, lang: &mut L, th: &mut crate::bytecode::Thread<L>, p: &Proto<L>) {
-        self.often.set(true);
+        self.lost.set(self.lost.get() + leaving(p));
         if !self.code.told.get() && lose(p, leaving(p)) {
-            self.code.told.set(leave_out(lang, th, p, &self.code.failing()));
+            leave_out(lang, th, p, &self.code);
         }
     }
 }
 
 impl Misses {
-    /// The instructions whose guards fail.
-    fn failing(&self) -> Vec<u32> {
-        let sites = self.sites.borrow();
-        sites.iter().filter_map(Weak::upgrade).filter(|m| m.often.get() || m.count.get() > m.most / 8).map(|m| m.pc).collect()
+    /// The instructions whose guards fail too much for the code of a function of `words` words, each
+    /// as often as it takes to do something about it; the first time only, as the next compile makes
+    /// do without them. `asked`: at least the one that fails most.
+    pub(in crate::bytecode::jit) fn learn(&self, words: usize, asked: bool) -> Vec<u32> {
+        if self.told.replace(true) {
+            return Vec::new();
+        }
+        let sites: Vec<_> = self.sites.borrow().iter().filter_map(Weak::upgrade).map(|m| (m.loss(words), m)).collect();
+        let most = sites.iter().map(|s| s.0).max().filter(|_| asked).unwrap_or(u64::MAX);
+        let least = (words as u64 * AGAIN_WORD / SHARE).min(most).max(1);
+        let failing = sites.iter().filter(|s| s.0 >= least).map(|(_, m)| m);
+        failing.flat_map(|m| std::iter::repeat_n(m.pc, if m.another_way.get() { 1 } else { TRIES })).collect()
     }
 }
+
+/// The part of what a compile takes that the failures of one guard cost at least to count for it.
+const SHARE: u64 = 16;
 
 /// The guards of `miss` failed `Miss::most` times more: when that costs too much, compile the function
 /// again with the instruction left out of its stretch. Nonzero once other code is there to go on in.
@@ -224,10 +273,10 @@ unsafe extern "C" fn unfit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, 
     if miss.code.told.get() {
         return u32::from(settled(p));
     }
-    miss.often.set(true);
-    if lose(p, (p.code.len() * WORD_COST) as u64 * GENERIC) {
+    miss.lost.set(miss.lost.get() + Miss::cost(p.code.len()));
+    if lose(p, Miss::cost(p.code.len())) {
         let c = &*(*frame).interp;
-        miss.code.told.set(leave_out(&mut *c.lang, &mut *c.th, p, &miss.code.failing()));
+        leave_out(&mut *c.lang, &mut *c.th, p, &miss.code);
     }
     0
 }
@@ -495,11 +544,19 @@ impl<L: Lang> Tr<'_, '_, L> {
         reached[0] = true;
         let (mut far, mut end, mut gain) = (first, first, 0i32);
         let mut written = analyze::RegSet::default();
+        self.stretch.holes.clear();
         while end < count && end - first < MAX_LEN && end <= far {
             let k = end;
             let (pc, i) = self.an.insns[k];
-            let entered = self.an.headers.iter().any(|h| h.pc == pc) || preds[k].iter().any(|&p| !(first..k).contains(&(p as usize)));
-            if k != first && self.an.leader[k] && entered {
+            let makes = i.op().is_none().then(|| L::jit_record(self.p, pc, &i)).flatten();
+            // An instruction that no other follows only ends its way: those past it go on.
+            if k != first && far > k && reached[k - first] && analyze::flow(self.p, pc, &i).0.iter().all(|&t| t <= pc) && self.stops(k) {
+                self.stretch.holes.push(k);
+                end += 1;
+                continue;
+            }
+            let entered = || self.an.headers.iter().any(|h| h.pc == pc) || preds[k].iter().any(|&p| !(first..k).contains(&(p as usize)));
+            if k != first && self.an.leader[k] && entered() {
                 break;
             }
             if !reached[k - first] {
@@ -514,7 +571,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Some(Op::NewCell) => 4,
                 Some(Op::IterNext) => 3,
                 Some(Op::GetField | Op::GetIndex | Op::GetUpvalCell | Op::GetCell | Op::GetGlobal | Op::Eq | Op::Ne) => 1,
-                None if L::jit_record(self.p, &i).is_some() => 6,
+                None if makes.is_some() => 6,
                 None if L::ext_raises(&i) => {
                     written = written.union(&self.an.defs[k]);
                     end += 1;
@@ -526,8 +583,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             written = written.union(&self.an.defs[k]);
             end += 1;
             let wide = self.stretch.failed(pc) != 0;
-            let rare = self.p.rare_way(pc, i).filter(|_| !wide);
-            for t in analyze::flow(self.p, pc, &i).0.into_iter().filter(|&t| rare != Some(t)) {
+            let rare = self.p.rare_way(pc, i).filter(|&t| !wide && self.step_end(k) != Some(t));
+            let past = makes.and_then(|m| m.next);
+            for t in analyze::flow(self.p, pc, &i).0.into_iter().filter(|&t| rare != Some(t) && past.is_none_or(|p| p == t)) {
                 let Some(&at) = self.an.at.get(t).filter(|&&at| at != u32::MAX) else { continue };
                 let at = at as usize;
                 if at > k && at - first <= MAX_LEN {
@@ -605,7 +663,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                     count: Cell::new(0),
                     most: self.stretch.most,
                     pc: self.stretch.step as u32,
-                    often: Cell::new(false),
+                    lost: Cell::new(0),
+                    another_way: self.stretch.another_way.clone(),
                     code: self.stretch.misses.clone(),
                 });
                 self.stretch.misses.sites.borrow_mut().push(Rc::downgrade(&miss));
@@ -994,7 +1053,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let top = self.fb.load(MemKind::I64, at, 0);
         let handle = self.in_mask(handles, tag);
         let zero = self.i64c(0);
-        let payload = self.fb.select(handle, bits, zero);
+        let own = match HANDLE_AS_I64 {
+            MemKind::I64 => bits,
+            narrow => self.fb.load(narrow, base, o + PAYLOAD),
+        };
+        let payload = self.fb.select(handle, own, zero);
         let b = self.fb.load(MemKind::I64U8, base, o + Self::BOOL);
         let is_bool = self.is_tag(tag, bool_tag);
         let payload = self.fb.select(is_bool, b, payload);
@@ -1038,7 +1101,25 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn tested(&self, at: usize, i: &Insn) -> bool {
         let k = self.an.at[at] as usize + 1;
         let next = self.an.insns.get(k).filter(|_| !self.an.leader[k] && self.an.reachable[k]);
-        next.is_some_and(|(_, j)| j.op() == Some(Op::JumpIfNot) && j.a() == i.c())
+        next.is_some_and(|(at, j)| j.a() == i.c() && Self::step_ways(j, *at).is_some())
+    }
+
+    /// Where the test `j` at `at` of whether a step found a value goes on with one, and without.
+    pub(super) fn step_ways(j: &Insn, at: usize) -> Option<(usize, usize)> {
+        let (next, target) = (at + j.len as usize, j.target(at).filter(|&t| t > at)?);
+        match j.op()? {
+            Op::JumpIfNot => Some((next, target)),
+            Op::JumpIf => Some((target, next)),
+            _ => None,
+        }
+    }
+
+    /// Where instruction `k` goes on without a value when it tests whether a step found one. A loop
+    /// that did not end yet will.
+    fn step_end(&self, k: usize) -> Option<usize> {
+        let (at, i) = self.an.insns[k.checked_sub(1)?];
+        let (pc, j) = &self.an.insns[k];
+        (i.op() == Some(Op::IterNext) && self.tested(at, &i)).then(|| Self::step_ways(j, *pc))?.map(|w| w.1)
     }
 
     /// `s` after the step `i` (`IterNext`) through the sequence at `on` to its element at `index`.
@@ -1063,25 +1144,98 @@ impl<L: Lang> Tr<'_, '_, L> {
         s
     }
 
-    /// The object `make` says the instruction `i` of `body` makes, unmade.
-    pub(super) fn make_record(&mut self, body: &Body<'_, L>, s: &mut State, i: &Insn, make: RecordMake) -> Option<Iv> {
+    /// Evaluate the instruction of `body` that makes the object `make` says, unmade.
+    pub(super) fn make_record(&mut self, body: &Body<'_, L>, s: &mut State, make: RecordMake<L>) -> Option<Flow> {
         if !self.stretch.on {
             return None;
         }
-        let mut fields = Vec::with_capacity(make.count as usize);
-        for k in 0..make.count as usize {
-            fields.push(self.read(body, s, make.first as usize + k * make.step as usize)?);
+        let bail = body.bail.get();
+        if let Some(by) = &make.by {
+            let f = self.read(body, s, by.reg as usize)?;
+            let same = self.iv_is(f, by.word.0, by.word.1)?;
+            self.guard_or(same, bail);
+            for &flag in &by.flags {
+                let at = self.ptrc(flag as i64);
+                steady_guard(&mut self.fb, at, bail);
+            }
+            self.pins.push(Rc::new(make.of.clone()));
         }
-        let q = body.q as *const Proto<L> as *const u8;
-        self.stretch.records.push(Record { make, q, insn: *i, fields, pc: self.stretch.step });
-        Some(Iv::Rec(self.stretch.records.len() - 1))
+        let mut fields = Vec::with_capacity(make.fields.len());
+        for field in &make.fields {
+            let v = match field {
+                RecordField::Reg(r) => self.read(body, s, *r as usize)?,
+                RecordField::Const(k) => self.constant(k),
+                RecordField::Or(r, k) => match self.read(body, s, *r as usize)? {
+                    Iv::Nil => self.constant(k),
+                    v @ (Iv::Reg(_) | Iv::Word(..) | Iv::Mem(..)) => {
+                        let nil = self.iv_tag_is(v, self.spec.nil_tag)?;
+                        let zero = self.i32c(0);
+                        let given = self.fb.icmp(IntCC::Eq, nil, zero);
+                        self.guard_or(given, bail);
+                        v
+                    }
+                    v => v,
+                },
+            };
+            let Iv::Cell(k) = self.make_cell(s, v)? else { return None };
+            fields.push(k);
+        }
+        self.stretch.records.push(Record { of: make.of, fields, pc: self.stretch.step });
+        let dst = make.dst as usize;
+        for r in dst + 1..=dst + make.clears as usize {
+            Self::set(s, r, Iv::Nil)?;
+        }
+        Self::set(s, dst, Iv::Rec(self.stretch.records.len() - 1))?;
+        Some(make.next.map_or(Flow::Next, Flow::Goto))
     }
 
-    /// The field of the unmade object `r` that constant `k` of `q` names.
-    pub(super) fn record_field(&self, r: usize, q: &Proto<L>, k: usize) -> Option<Iv> {
+    /// What the fields of the unmade object `r` hold in state `s`; none for one that depends on the
+    /// way.
+    pub(super) fn record_fields(&self, s: &State, r: usize) -> Option<Vec<Iv>> {
+        let held = |&k: &usize| match s.cells.get(k) {
+            Some(&Slot::Val(v)) => s.now(v),
+            _ => None,
+        };
+        self.stretch.records[r].fields.iter().map(held).collect()
+    }
+
+    /// What reading the field of the unmade object `r` that constant `k` of `q` names gives.
+    pub(super) fn record_field(&mut self, s: &State, r: usize, q: &Proto<L>, k: usize) -> Option<Iv> {
+        let (rec, name) = (&self.stretch.records[r], std::ptr::from_ref(q).cast());
+        if let Some(at) = rec.of.field(name, k) {
+            return match s.cells.get(rec.fields[at])? {
+                &Slot::Val(v) => s.now(v),
+                _ => None,
+            };
+        }
+        let steady = rec.of.inherited(name, k)?;
+        Some(self.steady_value(steady, Self::words()?))
+    }
+
+    /// Store `v` in the field of the unmade object `r` that constant `k` of `q` names.
+    pub(super) fn set_record_field(&mut self, s: &mut State, r: usize, q: &Proto<L>, k: usize, v: Iv) -> Option<()> {
         let rec = &self.stretch.records[r];
-        let at = (rec.make.field)(rec.q, &rec.insn, q as *const Proto<L> as *const u8, k)?;
-        rec.fields.get(at).copied()
+        let to = rec.fields[rec.of.field(std::ptr::from_ref(q).cast(), k)?];
+        // An object in itself could not be made from the inside out.
+        if self.holds_record(s, v, r) {
+            return None;
+        }
+        *s.cells.get_mut(to)? = Slot::Val(v);
+        Some(())
+    }
+
+    /// Whether making `v` may make the object `r`.
+    fn holds_record(&self, s: &State, v: Iv, r: usize) -> bool {
+        let of_cell = |&k: &usize| match s.cells.get(k) {
+            Some(&Slot::Val(v)) => self.holds_record(s, v, r),
+            _ => true,
+        };
+        match s.now(v) {
+            Some(Iv::Rec(x)) => x == r || self.stretch.records[x].fields.iter().any(of_cell),
+            // What these hold may change, also to one that holds them.
+            Some(Iv::Cell(_) | Iv::Fn(_)) | None => true,
+            Some(_) => false,
+        }
     }
 }
 

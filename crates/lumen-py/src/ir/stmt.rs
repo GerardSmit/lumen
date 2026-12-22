@@ -402,7 +402,7 @@ impl<'c, 'a> Fx<'c, 'a> {
     /// The native module `name` the embedder supplies, in a new register; raises
     /// `ModuleNotFoundError` with `why` when it supplies none.
     fn native_module(&mut self, name: &str, why: &str) -> R<Reg> {
-        const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "py", records: abi::MAP, camel: false };
+        const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "py", records: abi::MAP, camel: false, exact_doubles: false };
         let m = self.b.reg();
         self.b.bound_module(m, name, BINDING);
         let found = self.b.label();

@@ -474,3 +474,105 @@ fn script_and_module_entries_without_node() {
         assert_eq!(ok(&run(&[path(&entry)])), "42\n");
     }
 }
+
+/// `--permission` and what it takes away, with the same options in every language.
+mod permission {
+    use super::*;
+
+    #[cfg(feature = "luau")]
+    #[test]
+    fn luau() {
+        let module = script("perm_mod.luau", "return 'module'\n");
+        let f = script("perm.luau", "print(pcall(require, 'perm_mod'))\n");
+        assert_eq!(ok(&run(&[path(&f)])), "true\tmodule\n");
+        let denied = run(&["--permission", path(&f)]);
+        assert!(ok(&denied).starts_with("false\t"), "{}", denied.out);
+        let read = format!("--allow-fs-read={}", path(&module));
+        assert_eq!(ok(&run(&["--permission", &read, path(&f)])), "true\tmodule\n");
+        let r = run(&["--allow-net", path(&f)]);
+        assert_eq!(r.code, Some(2));
+        assert!(r.err.contains("--permission is required for --allow-net"), "{}", r.err);
+    }
+
+    #[cfg(feature = "pascal")]
+    #[test]
+    fn pascal() {
+        let f = script(
+            "perm.pas",
+            "var l: TStringList;\nbegin\n  l := TStringList.Create;\n  try l.LoadFromFile('perm_data.txt'); WriteLn(l[0]); except WriteLn('denied'); end;\nend.\n",
+        );
+        let data = script("perm_data.txt", "data\n");
+        let dir = data.parent().unwrap().to_path_buf();
+        let run_in = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_lumen-cli")).args(args).current_dir(&dir).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+        };
+        assert_eq!(run_in(&[path(&f)]), "data\n");
+        assert_eq!(run_in(&["--permission", path(&f)]), "denied\n");
+        let read = format!("--allow-fs-read={}", dir.display());
+        assert_eq!(run_in(&["--permission", &read, path(&f)]), "data\n");
+
+        // The compiler reads the files a script names for it under the same rules.
+        let include = script("perm_inc.inc", "WriteLn('included');\n");
+        let f = script("perm_inc.pas", &format!("begin\n  {{$I {}}}\nend.\n", path(&include)));
+        assert_eq!(ok(&run(&[path(&f)])), "included\n");
+        assert_eq!(run(&["--permission", path(&f)]).code, Some(1));
+        let read = format!("--allow-fs-read={}", path(&include));
+        assert_eq!(ok(&run(&["--permission", &read, path(&f)])), "included\n");
+    }
+
+    #[cfg(feature = "gdscript")]
+    #[test]
+    fn gdscript() {
+        let other = script("perm_other.gd", "static func name():\n\treturn 'other'\n");
+        let f = script("perm.gd", "func main():\n\tprint(load('res://perm_other.gd').name())\n");
+        assert_eq!(ok(&run(&[path(&f)])), "other\n");
+        let denied = run(&["--permission", path(&f)]);
+        assert!(!denied.out.contains("other"), "{}", denied.out);
+        let read = format!("--allow-fs-read={}", path(&other));
+        assert_eq!(ok(&run(&["--permission", &read, path(&f)])), "other\n");
+    }
+
+    #[cfg(feature = "node")]
+    #[test]
+    fn javascript() {
+        let data = script("perm_js.txt", "data");
+        let f = script(
+            "perm.js",
+            &format!(
+                "const tried = (f) => {{ try {{ return String(f()); }} catch (e) {{ return e.code; }} }};
+                 console.log(tried(() => require('fs').readFileSync({:?}, 'utf8')),
+                   tried(() => require('child_process').execSync('echo hi').toString().trim()),
+                   tried(() => new (require('node:sqlite').DatabaseSync)(':memory:').constructor.name));",
+                path(&data)
+            ),
+        );
+        assert_eq!(ok(&run(&[path(&f)])), "data hi DatabaseSync\n");
+        let denied = "ERR_ACCESS_DENIED";
+        assert_eq!(ok(&run(&["--permission", path(&f)])), format!("{denied} {denied} {denied}\n"));
+        let read = format!("--allow-fs-read={}", path(&data));
+        assert_eq!(
+            ok(&run(&["--permission", &read, "--allow-child-process", path(&f)])),
+            format!("data hi {denied}\n")
+        );
+    }
+
+    #[cfg(feature = "py")]
+    #[test]
+    fn python() {
+        let data = script("perm_py.txt", "data");
+        let f = script(
+            "perm.py",
+            &format!(
+                "import os\n\
+                 def tried(f):\n    try: return f()\n    except PermissionError: return 'denied'\n    except OSError: return 'missing'\n\
+                 print(tried(lambda: open({:?}).read()), tried(lambda: os.system('exit 0')), len(os.environ) > 0)\n",
+                path(&data)
+            ),
+        );
+        assert_eq!(ok(&run(&[path(&f)])), "data 0 True\n");
+        assert_eq!(ok(&run(&["--permission", path(&f)])), "denied denied False\n");
+        let read = format!("--allow-fs-read={}", path(&data));
+        assert_eq!(ok(&run(&["--permission", &read, "--allow-system", path(&f)])), "data denied True\n");
+    }
+}

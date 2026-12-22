@@ -14,8 +14,8 @@ use lumen_common::strftime::{strftime, ZoneFields};
 const OPTIONS: &[u8] = b"aAbBcdHIjmMpSUwWxXyYzZ%";
 
 fn now() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    lumen_os::time::SystemTime::now()
+        .duration_since(lumen_os::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs() as f64)
 }
 
@@ -52,8 +52,8 @@ pub mod os {
 
     #[op(coerce)]
     pub fn clock() -> f64 {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+        static START: std::sync::OnceLock<lumen_os::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(lumen_os::time::Instant::now).elapsed().as_secs_f64()
     }
 
     #[op(coerce)]

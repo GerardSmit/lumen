@@ -38,12 +38,27 @@ pub(super) fn int_bits(k: u8, x: i64, y: i64) -> Option<i64> {
     })
 }
 
-/// Per-site inline-cache state (unused cells stay empty).
+/// Per-site inline-cache state: words that native code reads by their number.
 #[derive(Clone, Copy, Default)]
-pub struct PyIc(pub u64);
+#[repr(transparent)]
+pub struct PyIc([u64; 4]);
+
+impl PyIc {
+    /// Word `k` of the state in `ic`.
+    #[inline(always)]
+    pub fn word(ic: &Cell<PyIc>, k: usize) -> &Cell<u64> {
+        // SAFETY: a `Cell` lies in memory like what it holds.
+        let words: &Cell<[u64; 4]> = unsafe { &*std::ptr::from_ref(ic).cast() };
+        &words.as_array_of_cells()[k]
+    }
+}
 
 impl IcSlot for PyIc {
-    const EMPTY: Self = PyIc(0);
+    const EMPTY: Self = PyIc([0; 4]);
+
+    fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
 }
 
 type Th = Thread<Interp>;
@@ -252,22 +267,45 @@ impl Lang for Interp {
 
     #[inline]
     fn math_call(&self, f: &Value, args: &[Value]) -> Option<MathCall> {
-        let Value::Obj(o) = f else { return None };
-        let (native, at) = match &o.kind {
-            Kind::Native(nd) => (nd, 0),
-            // `CALL_METHOD` of a plain attribute (`math.sqrt(x)`): the function is argument 0.
-            _ if Obj::ptr_eq(o, &self.no_self) => match args.first()? {
-                Value::Obj(m) => match &m.kind {
-                    Kind::Native(nd) => (nd, 1),
-                    _ => return None,
-                },
-                _ => return None,
-            },
-            _ => return None,
-        };
+        let at = self.native_at(f, args)?;
+        let native = native_data(if at == 0 { f } else { args.first()? })?;
         let f = super::math::math_fn(native.f as usize)?;
         // Tools see the call.
-        (!self.mon.active).then_some(MathCall { f: *f, at })
+        (!self.mon.active).then_some(MathCall { f: *f, at: at as _ })
+    }
+
+    const RAW_ENTRIES: bool = true;
+    const UNIT_TAG: u8 = 1;
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn native_called(&self, f: &Value, args: &[Value]) -> Option<usize> {
+        self.native_at(f, args)
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_entry(&self, f: &Value) -> Option<lumen_bind::RawEntry> {
+        let d = native_data(f)?.desc?;
+        // Keyword-only parameters take no positional argument. Tools see the call.
+        d.raw.filter(|raw| raw.args.len() == d.max_pos as usize && !self.mon.active)
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_error(&mut self, _: &mut Th, _: NativeCall, error: lumen_bind::NativeError) -> Value {
+        err(crate::bind::native_error(self, error))
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_wide(&mut self, _: &mut Th, _: NativeCall, n: i128) -> Result<Value, Value> {
+        <crate::bind::PyHost as lumen_bind::Host>::from_int(self, n).map_err(err)
+    }
+
+    #[cfg(feature = "jit")]
+    const RAW_FLAG: Option<fn() -> *const u8> = Some(lumen_os::signal::pending_flag);
+
+    #[cfg(feature = "jit")]
+    fn raw_after(&mut self, _: &mut Th) -> Result<(), Value> {
+        self.after_native_call().map_err(err)
     }
 
     #[cfg(feature = "jit")]
@@ -555,15 +593,7 @@ impl Lang for Interp {
     #[inline]
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<PyIc>) -> Option<Value> {
         let (Value::Obj(o), Value::Obj(n)) = (obj, name) else { return None };
-        let kind = attr_ic::kind(ic);
-        if kind != attr_ic::DICT || !attr_ic::type_matches(self, o, ic) {
-            return None;
-        }
-        let d = o.dict.borrow();
-        let Kind::Dict(dd) = &d.as_ref()?.kind else { return None };
-        let dd = dd.try_borrow().ok()?;
-        let i = attr_ic::dict_pos(&dd, n, ic)?;
-        dd.value(i)
+        attr_ic::in_dict(self, o, n, ic)
     }
 
     fn get_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, ic: &Cell<PyIc>) -> Result<Value, Value> {
@@ -581,7 +611,7 @@ impl Lang for Interp {
     fn method_pair_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<PyIc>) -> Option<(Value, Value)> {
         let (Value::Obj(o), Value::Obj(n)) = (obj, name) else { return None };
         if attr_ic::kind(ic) != attr_ic::METHOD || !attr_ic::type_matches(self, o, ic) {
-            return None;
+            return attr_ic::in_dict(self, o, n, ic).map(|v| (Value::Obj(self.no_self.clone()), v));
         }
         if let Some(d) = o.dict.borrow().as_ref() {
             if dict_get_name(d, n).is_some() {
@@ -595,7 +625,9 @@ impl Lang for Interp {
         let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
         let r = self.get_method(&obj, n).map_err(err);
         if let Ok((Value::Obj(m), _)) = &r {
-            if !Obj::ptr_eq(m, &self.no_self) {
+            if Obj::ptr_eq(m, &self.no_self) {
+                attr_ic::fill_dict(self, &obj, n, ic, attr_ic::DICT);
+            } else {
                 attr_ic::fill_method(self, &obj, m, ic);
             }
         }
@@ -960,7 +992,27 @@ impl Lang for Interp {
     }
 }
 
+fn native_data(f: &Value) -> Option<&NativeData> {
+    let Value::Obj(o) = f else { return None };
+    match &o.kind {
+        Kind::Native(nd) => Some(nd),
+        _ => None,
+    }
+}
+
 impl Interp {
+    /// Where in the call window of `f` with `args` the native is that it calls. `CALL_METHOD` of a
+    /// plain attribute (`math.sqrt(x)`) has it as argument 0.
+    #[inline]
+    fn native_at(&self, f: &Value, args: &[Value]) -> Option<usize> {
+        let Value::Obj(o) = f else { return None };
+        match &o.kind {
+            Kind::Native(_) => Some(0),
+            _ if Obj::ptr_eq(o, &self.no_self) => native_data(args.first()?).map(|_| 1),
+            _ => None,
+        }
+    }
+
     /// Clear the stack registers the instruction in progress consumes for good
     /// ([`PyProto::dead`]), so what they held is dropped where CPython drops it.
     fn clear_dead(&mut self, th: &mut Th) {

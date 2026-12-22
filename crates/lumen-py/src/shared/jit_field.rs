@@ -1,4 +1,4 @@
-//! `Lang::JIT_RECORD_FIELD`: attribute reads and stores of plain instances emitted as IR from the
+//! `Lang::JIT_RECORD_FIELD`: attribute reads and stores of plain instances and modules emitted as IR from the
 //! site's attribute cache (`attr_ic`). The guards repeat what the cache's fast hook checks: the
 //! receiver's type and its version tag (with the type-cache epoch), the instance dict not
 //! mutably borrowed, and the dict entry at the cached position live and keyed by the site's
@@ -172,7 +172,7 @@ pub(super) fn entry(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name
         return None;
     }
     // The cache keys the type by its payload address; `cls` holds the handle (box) word.
-    let ty = ic.get().0 as i64 - OBJ as i64;
+    let ty = PyIc::word(ic, 0).get() as i64 - OBJ as i64;
     let epoch = crate::watch::current_epoch();
     let version = ((epoch as u64) << 32 | attr_ic::tag(ic)) as i64;
     let pos = attr_ic::hint(ic) as i64;
@@ -182,12 +182,19 @@ pub(super) fn entry(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name
     eq_const(fb, t, OBJ_TAG, miss);
     let h = fb.load(MemKind::I64, obj, 8);
     let cls = fb.load(MemKind::I64, h, OBJ + CLS);
-    eq_const(fb, cls, ty, miss);
-    let v = fb.load(MemKind::I64, cls, OBJ + lay.kind_type as i32 + VERSION);
-    eq_const(fb, v, version, miss);
-    let ea = fb.iconst(Type::I64, &crate::watch::JIT_EPOCH as *const _ as i64);
-    let e = fb.load(MemKind::I64U32, ea, 0);
-    eq_const(fb, e, epoch as i64, miss);
+    if attr_ic::tag(ic) == 0 {
+        // The built-in type that has sites is that of modules.
+        eq_const(fb, cls, 0, miss);
+        let kind = fb.load(MemKind::I64U8, h, OBJ + std::mem::offset_of!(Object, kind) as i32);
+        eq_const(fb, kind, MODULE_KIND as i64, miss);
+    } else {
+        eq_const(fb, cls, ty, miss);
+        let v = fb.load(MemKind::I64, cls, OBJ + lay.kind_type as i32 + VERSION);
+        eq_const(fb, v, version, miss);
+        let ea = fb.iconst(Type::I64, &crate::watch::JIT_EPOCH as *const _ as i64);
+        let e = fb.load(MemKind::I64U32, ea, 0);
+        eq_const(fb, e, epoch as i64, miss);
+    }
 
     let flag = fb.load(MemKind::I64, h, OBJ + DICT + lay.od_flag as i32);
     let zero = fb.iconst(Type::I64, 0);

@@ -11,8 +11,9 @@ pub fn run(engine: &mut Engine, source: &str) -> String {
     }
 }
 
-pub fn check(source: &str, expected: &str) {
-    for (mode, threshold) in [
+/// An engine of every tier, and what to call it when a test fails.
+pub fn engines() -> impl Iterator<Item = (String, Engine)> {
+    [
         (Mode::Interp, 0),
         (Mode::Bytecode, 0),
         (Mode::Bytecode, 3),
@@ -20,8 +21,13 @@ pub fn check(source: &str, expected: &str) {
         (Mode::Hot, 0),
         #[cfg(feature = "jit")]
         (Mode::Eager, 0),
-    ] {
-        let got = run(&mut mode.engine(threshold), source);
-        assert_eq!(got, expected, "{mode:?} threshold {threshold}");
+    ]
+    .into_iter()
+    .map(|(mode, threshold)| (format!("{mode:?} threshold {threshold}"), mode.engine(threshold)))
+}
+
+pub fn check(source: &str, expected: &str) {
+    for (name, mut engine) in engines() {
+        assert_eq!(run(&mut engine, source), expected, "{name}");
     }
 }

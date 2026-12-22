@@ -1,16 +1,14 @@
 # Ahead-of-time compilation
 
-Use the [LLVM backend](llvm.md) for LLVM bitcode, relocatable objects or standalone
-numeric functions with a C ABI. It shares the VM translator with native images and
-has its own output formats and loading commands.
+Use the [LLVM backend](llvm.md) to compile a whole program to LLVM bitcode or a
+relocatable object. It lowers [Lumen IR](lumen-ir.md) and has its own output formats.
 
-Lumen implements AOT-BC (AST headers, deferred bytecode and optional source) for every
-language and AOT-MC (machine code from the shared JIT's ahead-of-time path) for the
-shared-VM languages and JavaScript, plus standalone packaging and link mode. AOT-BC retains
-its AST fallback for refused bytecode functions. The former JavaScript native tier
-(format-7 images with AST-free function/class/module metadata, native glue, initialized-heap
-snapshots and the compilerless `aot` profile) is deleted; JavaScript AOT-MC is the bytecode
-bundle with the shared JIT's machine code (see [Shared-VM languages](#shared-vm-languages)).
+Lumen implements AOT-BC images for JavaScript, Luau, GDScript and Python, AOT-MC
+(machine code from the shared JIT's ahead-of-time path) for Luau and GDScript, plus
+standalone packaging and link mode. Pascal Script has no images. A JavaScript image holds the program's
+syntax trees: its functions compile through Lumen IR when they run, in either tier (see
+[Shared-VM languages](#shared-vm-languages)). For machine code of JavaScript ahead of time,
+use the LLVM backend.
 
 ## Host tools
 
@@ -20,8 +18,9 @@ lumen-cli target-device COM3 device.target
 lumen-cli inventory COM3 installed.inventory
 lumen-cli compile app.mts --tier bc --target host.target -o app.lbc
 lumen-cli run app.lbc
+lumen-cli compile app.luau --tier mc -o app.lmc
 lumen-cli sign-native app.lmc --key seed.bin --output app.sig --public-key app.pub
-lumen-cli pack-install app.lmc --name app --entry app.mts --output app.lumup --signature app.sig
+lumen-cli pack-install app.lmc --name app --source app.luau --output app.lumup --signature app.sig
 lumen-cli upload COM3 app.lumup --target-out device.target
 ```
 
@@ -35,7 +34,10 @@ The walker has a closed-world mode (used by `pack-install --entry`): it requires
 imports and requires to resolve into the bundle, rejects excluded dependencies,
 and requires an explicit module list when computed dynamic imports are present.
 The same checks cover classic scripts and ES module entries.
-`compile --tier mc` writes the bytecode bundle with the shared JIT's machine code.
+`compile --tier mc` writes the same bundle for JavaScript, and says that it holds no machine
+code. `sign-native`, `pack-install` and `upload` need a format-7 native image, which the
+CLI makes only for Luau and GDScript. `pack-install --entry` walks a JavaScript module
+graph; name the sources of other languages with `--source`.
 `compile` also reads the first declared project configuration from
 `package.json` (`lumen`), `pyproject.toml` (`tool.lumen`), `lumen.json`, or
 `lumen.toml`; `--config` selects a file and command-line entry/tier/output
@@ -70,15 +72,15 @@ lumen-cli compile app.gd --tier mc --exe  # standalone executable
 | Luau | yes | yes |
 | GDScript | yes | yes |
 | Python | yes (code objects) | no |
-| JavaScript | chunk bundle with prototype images | the bundle with machine code per unit (below) |
+| JavaScript | bundle of syntax trees (below) | no (the same bundle, with a warning) |
 
 **Bytecode images.** `lumen_vm::bytecode::image` serializes a prototype tree: code words,
 line table, inline-cache slot count, frame shape, debug names, constants and the
 language's per-prototype data (both through the language's `ImageCodec`), and the native
 hints (`request_native`, parameter guards). Decoding rebuilds each prototype through
 `Proto::from_parts`, which runs the bytecode verifier; extension ops are the language's
-and are not verified, so images must come from a trusted producer (or be signed:
-`--signing-key` works for every language). `lumen_common::aot::vm_image` frames the tree
+and are not verified, so images must come from a trusted producer. `--signing-key` signs
+native images only (`--tier mc`, Luau and GDScript). `lumen_common::aot::vm_image` frames the tree
 in the format-6 section container with its own codec version (manifest: language,
 fingerprint, Lumen version, entry name; then the prototypes and an optional language
 section). The fingerprint covers the core op table, the value layout and the codec
@@ -89,26 +91,16 @@ version, and images from another Lumen version are refused.
   `luau_load` does.
 - GDScript images hold the class graph of every script the compile loaded (classes,
   methods, constants, static variables, signals, inner classes, lambdas, typed arrays and
-  dictionaries, packed arrays and host value constants such as `Vector2`); static
-  initializers run at load in compile order.
+  dictionaries, packed arrays and host value constants such as `Vector2`), and the class
+  globals their code names; static initializers run at load in compile order. The GDScript
+  image codec has format version 3.
 - Python's shared loop translates code objects into prototypes when they first run, so a
   Python image keeps the module's code object tree (instructions, line table, names, frame
   shape) instead; constants other than code objects use the `marshal` encoding.
-- JavaScript keeps its bundle container (format 6: units, AST, kept text, the chunk
-  store), because the shared loop runs the compiler's chunks: extension instructions name
-  JS ops by pc and a chunk's function templates are the unit's AST nodes. Each chunk entry
-  of a unit's bytecode section ends with its shared-loop prototype: the image fingerprint
-  and the `lumen_vm::bytecode::image` encoding of the translated prototype, with JS's
-  `ImageCodec` (`shared::image`: the primitive constants, including BigInts and the
-  translator's `Empty`, and the translation tables of `translate::Data`). Loading attaches
-  the decoded prototype to the chunk instead of translating it; an absent or foreign image
-  (another build) falls back to translating. `compile --tier mc` writes the same bundle
-  with machine code
-  stored after each unit's bytecode section (`PrecompileBundle::set_shared_native`): the
-  functions the unit's chunks translate to, compiled by `jit::aot` into a format-7 native
-  container (language JavaScript) that follows the section's own length. Loading a unit
-  with such an image decodes all its chunks and installs the code before anything runs.
-  Output keeps the `.lmc` extension; it is a bytecode bundle, which `run` loads like `.lbc`.
+- JavaScript keeps its bundle container (format 6: units, AST, kept text). A function
+  compiles through Lumen IR when it runs, so a unit's bytecode section is empty and a section
+  that an older blob carries is ignored. `compile --tier mc` writes the same bundle with the
+  `.lmc` extension, which `run` loads like `.lbc`.
 
 **Native images.** The shared JIT translates each prototype ahead of time
 (`translate::Hints::aot`, `lumen_vm::bytecode::jit::aot`). The prototype, inline-cache
@@ -118,12 +110,9 @@ addresses, field shapes or call feedback observed in the process building the im
 
 A language can provide `Lang::AOT_SLOT_FIELD` to look up a field using the loaded
 prototype's live cache. The normal helper fills a cold cache. When a nearby call
-uses the result register, the VM passes a `SlotAccess::ReadCallee` hint. JavaScript
-checks own data properties and, at those call sites, one prototype hop. It checks
-the receiver and holder shapes, entry bounds and descriptor before reading the
-current value. Stores stay on the receiver and require a writable field and
-exclusive storage. Misses take the usual language path. Nested functions under an
-interpreted JavaScript parent keep their installed code across lazy body decodes.
+uses the result register, the VM passes a `SlotAccess::ReadCallee` hint. Only
+JavaScript provides this hook, and JavaScript images hold no machine code, so no
+image uses it now.
 
 Two independent decodes must produce matching IR, symbols and image metadata.
 The compiler compares the structures directly, including signatures, call
@@ -143,20 +132,21 @@ Set `LUMEN_VM_JIT=aot-only` to use installed native code and bytecode fallback
 without compiling at run time. `LUMEN_VM_JIT=off` disables native entry entirely.
 `LUMEN_VM_JIT_LOG=1` reports skipped prototypes, installation failures, installation
 counts and the first VM entry into each installed body. A direct native-to-native
-call need not pass through that entry hook. The [JS benchmark](js-benchmark.md)
-loads images in a separate process and checks for actual native execution.
+call need not pass through that entry hook.
 
 Helpers are addressed relative to an anchor function. The loader compares a hash
 of the first bytes of each helper with the producer's hash. Use the same build to
 compile and load an image. If the hashes differ the bytecode runs instead.
-`--exe` embeds the image into the same binary.
+`--exe` embeds the image into the same binary. When no function compiles to native code,
+`compile` warns and writes a bytecode image.
 
 **WebAssembly.** The wasm backend compiles a function into a module over the engine's own
 memory and function table, with helper calls as `call_indirect` through table slots the
 running engine assigned. An AOT wasm module would need those helpers as named imports
 (and `symbol_addr` as imported globals, which the backend rejects today), plus an embedder
 that instantiates such modules against the engine's exports. That is a backend change in
-`lumen-codegen::wasm`, not a front-end one; it is not implemented.
+`lumen-codegen::wasm`, not a front-end one; it is not implemented. A whole program compiles to one
+self-contained module through the [LLVM backend](llvm.md#webassembly).
 
 **Remaining.** Python native images (its prototypes come from code objects at run time;
 the native path needs the translation done at compile time). Native images that survive a
@@ -169,24 +159,24 @@ bundle is empty.
 
 `Precompiled::from_static` remains a constant constructor for embedded blobs.
 `Precompiled::from_bytes(Arc<[u8]>)` wraps owned bytes; `Engine::load_precompiled_owned`
-and `Runtime::run_precompiled_owned` are conveniences. Deferred AST, bytecode,
-line tables and kept text retain shared byte ranges. Dropping the caller's blob
+and `Runtime::run_precompiled_owned` are conveniences. Deferred AST, line tables and
+kept text retain shared byte ranges. Dropping the caller's blob
 does not invalidate functions. `Precompiled` is `Clone`, and `as_bytes` borrows for
 the lifetime of that handle; it is no longer `Copy` or universally static.
 Static store caches keep their existing behavior. Owned stores avoid those
 process-wide address-keyed caches, preventing stale entries after allocation reuse.
 
 `lumen-common` owns the section-table codec, target wire encoding, byte-range
-ownership, LZH and bounded decompression. The JS container preserves format 6 and
-checks bytecode fingerprints. It rejects overlapping payloads, header/table aliases,
+ownership and bounded decompression (raw deflate for the JS stores). The JS container
+preserves format 6 and checks bytecode fingerprints. It rejects overlapping payloads, header/table aliases,
 overflowing offsets, unsupported flags, duplicate manifests, duplicate line
 sections and malformed manifest/line varints. Language-specific manifests and
-AST/bytecode codecs remain in the engine. A separate format-7 native envelope now
-tags JavaScript or Python and requires code, data and GOT sections while rejecting
+AST/bytecode codecs remain in the engine. A separate format-7 native envelope tags
+the language and requires code, data and GOT sections while rejecting
 AST/bytecode sections. The parser now validates the shared function table and
 function GOT indices before a blob can be signed. The shared GOT codec validates ordered, complete slots and
 resolves them before writing any pointer. The engine's `TargetSpec` reports `native_fp = 0`: shared-JIT images carry their own
-fingerprint (`lumen_vm::bytecode::jit::aot`), which the bundle loader checks.
+fingerprint (`lumen_vm::bytecode::jit::aot`), which the image loader checks.
 
 `lumen-codegen::target_codegen::compile` selects the existing x86-64 or
 AArch64 backend and ABI from `TargetSpec`, so an x86-64 host can generate
@@ -228,10 +218,10 @@ installer and loader call this same check. Bitnest rejects an install whose
 mapping exceeds its available AOT reservation before replacing a storage slot.
 Embedders must install a page mapping backend with cache maintenance.
 `lumen-os::native::install_host_backend` now provides copied-code mappings on
-Windows and non-macOS Unix hosts, using the existing OS page primitives and
+Windows and Unix hosts, using the existing OS page primitives and
 sealing only code pages. The loader and host target share the OS-reported page
-size, including `GetSystemInfo` on Windows; macOS
-still needs a GOT-compatible `MAP_JIT` mapping backend.
+size, including `GetSystemInfo` on Windows. macOS maps the image with `MAP_JIT`
+and remaps the GOT pages as ordinary read-write memory.
 Bitnest now registers a copied-code backend backed by an independent 8 MiB AOT
 reservation and seals only the code prefix. Its JIT reservation is omitted
 in the NoJit profile. XIP mapping remains unavailable there. The loaded image
@@ -279,8 +269,9 @@ an app. An otherwise compatible blob is stale if its code/GOT mapping exceeds
 the device's current AOT reservation or violates page placement.
 
 `Engine::target_spec()` and `lumen::target::host()` report the linked engine.
-`native_fp = 0` means the engine has no format-7 loader of its own. AArch64 features come from host detection
-or the embedder's fixed system intersection; other targets currently report zero.
+`native_fp = 0` means the engine has no format-7 loader of its own. AArch64 and x86-64 features come from
+host detection or the embedder's fixed system intersection; other targets and compilerless engines
+report zero.
 The target wire format uses `LUMTGT02` and 88 little-endian bytes, with
 validated enum tags, architecture, ABI, pointer width, page size, built-in
 module hash, profiles and execute-in-place ranges. Bytecode-only
@@ -288,21 +279,22 @@ module hash, profiles and execute-in-place ranges. Bytecode-only
 
 ## Verification and measurements
 
+The results in this section are records of past runs. They were taken while JavaScript
+images still held bytecode and compressed their stores with LZH. The images now hold no
+bytecode and use raw deflate.
+
 Host tests cover ownership release, deferred bodies, bytecode, kept function text,
 stack-trace lines, target/container rejection and a source-free CLI round trip.
-`Precompiled::validate()` decodes all AST bodies and bytecode without running JS.
-It reports corrupt chunks; lazy loading retains the AST compilation fallback.
-Decoded chunks validate operand ranges, parameters, captures, function/name/cache
-references, branches, stack merges, handler flow and the declared maximum stack.
-Generator resumes and async iterator closing have their own stack effects. The chunk fingerprint changed with the added
-stack-bound field; the outer format-6 container remains unchanged.
+`Precompiled::validate()` decodes all AST bodies without running JS. A bytecode section
+is ignored, because JavaScript functions compile through Lumen IR when they run.
 
 `fuzz/fuzz_targets/precompiled.rs` parses container/target bytes, strictly validates
 owned payloads and registers modules without executing JS. A deterministic test
-mutates every byte of a generated blob with three replacement values. The Windows
-runner `tools/verify/lumen-aot-fuzz.ps1` builds valid corpus/target seeds and runs
-nightly cargo-fuzz with AddressSanitizer, bounded input size, time and memory. It
-also generates a valid format-7 envelope with a GOT relocation for the native parser.
+mutates every byte of a generated blob with three replacement values. A Windows
+runner outside this repository (`lumen-aot-fuzz.ps1`) built valid corpus/target seeds
+and ran nightly cargo-fuzz with AddressSanitizer, bounded input size, time and memory.
+`fuzz/examples/native_seed.rs` generates a valid format-7 envelope with a GOT
+relocation for the native parser.
 On 2026-10-02, the runner completed 2,012 inputs in 121 seconds on Windows/MSVC
 without a crash. After adding the native seed, a second run completed 537 inputs
 in 31 seconds without a crash. These short runs do not replace a sustained campaign.
@@ -334,8 +326,8 @@ the run; this strongly motivates `-Osize` but is not an AOT-MC size forecast.
 The larger test262/real-app corpus and native
 function/code-cache measurements are still required.
 
-`tools/verify/lumen-aot.ps1 -Measure` now writes `host-functions.csv` alongside
-the summary. Each row pairs a precompiled function index and exact encoded
+A measurement run of `lumen-aot.ps1 -Measure` (a script outside this repository) wrote
+`host-functions.csv` alongside the summary. Each row pairs a precompiled function index and exact encoded
 bytecode length with an exercised JIT compilation. In the HTTP parser fixture,
 function index 39 has 4,123 bytecode bytes; two whole-function versions and one
 loop version total 795,888 native bytes (81% of the fixture's observed JIT code).
@@ -344,9 +336,9 @@ one AOT-MC function, and unexercised functions have no JIT row.
 The verifier checks that every recorded JIT row has a function index and
 bytecode size and that their native bytes sum to the summary total.
 
-The `lumen` example `aot_measure` loads generated AOT-BC blobs and emits CSV for source,
-function/chunk/refusal counts, raw and compressed blob sizes, bytecode-store LZH
-size and host decode throughput. It does not supply native code sizes, parser/VM image
+The `lumen-js` example `aot_measure` loads generated AOT-BC blobs and emits CSV for source,
+function/chunk/refusal counts, raw and compressed blob sizes, bytecode-store deflate
+size and host decode throughput. Its chunk, refusal and bytecode-store values are now zero. It does not supply native code sizes, parser/VM image
 deltas, device timings, RSS or a compression go/no-go decision.
 
 As a full-profile image baseline, `llvm-size` reported 8,223,272 bytes of text,
@@ -361,7 +353,8 @@ runtime split.
 
 `compile` accepts `--profile full|nojit`, repeated `--module FILE`,
 `--source-root DIR` and `--compression false|auto|lzh`. AOT-BC compression
-controls the source store; it does not compress native code. `sourceRoot`
+controls the source store; it does not compress native code. `lzh` is accepted as a
+synonym of `auto`; the store uses raw deflate. `sourceRoot`
 (`source_root` in TOML) selects the module-key root. CLI values override project
 defaults. Malformed higher-priority project files are reported during discovery.
 `trim: false` and empty assets/locales lists are valid inactive settings; active
@@ -372,7 +365,7 @@ required native modules, warnings and output size. The import walker retains
 declared roots and their transitive imports; observable members are retained
 conservatively.
 
-The Bitnest `tools/verify/lumen-aot.ps1` runner accepts an explicit `-Corpus`,
+Bitnest's `lumen-aot.ps1` runner accepts an explicit `-Corpus`,
 `-OutputDirectory`, and `-DeviceImages` list. `-Measure` records corpus/image
 SHA-256 hashes and sizes, compares compressed and raw AOT-BC blobs, and requires
 two identical compilations to produce identical bytes. `-Fuzz -FuzzSeconds N`
@@ -393,8 +386,8 @@ and classic dyld fixups; chained-fixup stubs require relinking first. Signed PE
 stubs must be supplied unsigned, then signed after embedding. Stub architecture
 must match the target. The default stub is Full; a NoJit stub must be built explicitly.
 
-AOT-BC compilation accepts `--signing-key env:NAME|file:PATH` and project
-`signing.key`. Files contain the raw 32-byte Ed25519 seed; environment values
+AOT-MC compilation of Luau and GDScript accepts `--signing-key env:NAME|file:PATH` and
+project `signing.key`. Files contain the raw 32-byte Ed25519 seed; environment values
 contain 64 hexadecimal digits. Compilation writes `OUTPUT.sig` for the
 blob. For standalone output this signs the embedded payload, not the OS executable;
 platform executable signing remains a separate step. Output aliases of key files
@@ -462,16 +455,10 @@ On Unix `--linker` selects a compiler driver, such as `clang`; raw LLD cannot
 supply CRT/SDK paths through this interface. Select it with
 `--link-arg=-fuse-ld=PATH`. Windows `rust-lld` receives `-flavor link`.
 
-Build a host link-runtime catalog with
-`tools/build-lumen-runtimes.ps1 -OutputDirectory PATH -Profiles nojit,full`.
-`-Features parallel,intl` adds optional groups; `-Locales en,nl` selects primary
-language data. The script builds each staticlib with isolated Cargo output,
-runs a matching-feature descriptor probe, and publishes `runtime-catalog.json`
-only after all variants succeed. It produces host link variants; cross-target
-descriptor probes require execution on the corresponding target host. Stub
-variants must be supplied separately. This workflow has not yet been executed.
+This repository has no script that builds such a catalog. Build each runtime with
+its own descriptor and list only variants that exist.
 
-`tools/verify/lumen-aot.ps1 -Measure` now produces `native-variants.csv`
+The external `lumen-aot.ps1 -Measure` script also writes `native-variants.csv`
 (untrimmed host native blob sizes and repeated-build SHA256 comparison),
 `native-compression.csv` (whole-container and individual-section LZH frame
 sizes, median/min/max decode latency and MiB/s), and

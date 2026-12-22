@@ -44,10 +44,11 @@ pub type FuncId = usize;
 /// `count` registers from `first`.
 pub fn run(first: Reg, count: usize) -> Vec<Reg> { (first..first + count).collect() }
 
-/// Whether `LUMEN_IR_LOG` asks for the program and its bytecode on stderr.
+/// Whether `LUMEN_IR_LOG` asks for the program and its bytecode on stderr. With `declined` it only
+/// asks why a program is not one.
 pub fn logging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LUMEN_IR_LOG").is_some())
+    *ON.get_or_init(|| std::env::var_os("LUMEN_IR_LOG").is_some_and(|v| v != "declined"))
 }
 
 /// A constant. Equal constants are stored once.
@@ -77,6 +78,34 @@ pub enum Const {
     Set(Vec<Const>),
     FrozenSet(Vec<Const>),
     Map(Vec<(Const, Const)>),
+    /// An instance of a value type, which only [`Op::Const`] loads.
+    Value(Box<Instance>),
+}
+
+/// An instance of a value type that the compiler computed. Bytecode keeps it as a constant, and
+/// [`Module::spell`] writes the operations that make it where values are tables.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Instance {
+    /// The global that holds the prototype.
+    pub prototype: String,
+    pub fields: Vec<(String, Const)>,
+}
+
+impl Instance {
+    /// Make the instance in `dst` with the registers from `next` on. Returns the register after the last one.
+    fn spell(&self, dst: Reg, next: Reg, out: &mut Vec<Op>) -> Reg {
+        out.push(Op::GetGlobal { dst: next, name: Const::text(&self.prototype), optional: false });
+        out.push(Op::NewObject { dst, kind: crate::aot_abi::dynamic::VALUE, proto: next });
+        let mut end = next + 1;
+        for (name, value) in &self.fields {
+            match value {
+                Const::Value(inner) => end = end.max(inner.spell(next, next + 1, out)),
+                value => out.push(Op::Const { dst: next, value: value.clone() }),
+            }
+            out.push(Op::SetField { on: dst, name: Const::text(name), src: next });
+        }
+        end
+    }
 }
 
 impl Const {
@@ -86,6 +115,7 @@ impl Const {
             Self::List(items) | Self::Tuple(items) | Self::Set(items) | Self::FrozenSet(items) =>
                 items.iter().any(|c| c.any_intrinsic(found)),
             Self::Map(entries) => entries.iter().any(|(k, v)| k.any_intrinsic(found) || v.any_intrinsic(found)),
+            Self::Value(v) => v.fields.iter().any(|(_, c)| c.any_intrinsic(found)),
             _ => false,
         }
     }
@@ -399,10 +429,12 @@ impl Module {
         Ok(())
     }
 
-    /// Replace lookups that only a language with a cache or a host for them can do in one step.
+    /// Replace lookups that only a language with a cache or a host for them can do in one step, and
+    /// constants that only a language with a representation of its own for them can keep.
     pub fn spell(&mut self) {
         for f in &mut self.functions {
-            if !f.code.iter().any(|i| matches!(i.op, Op::GetPath { .. } | Op::GetHostField { .. })) { continue; }
+            if !f.code.iter().any(|i| matches!(i.op, Op::GetPath { .. } | Op::GetHostField { .. } | Op::Const { value: Const::Value(_), .. })) { continue; }
+            let first = f.regs;
             let mut places = Vec::with_capacity(f.code.len() + 1);
             let mut code = Vec::with_capacity(f.code.len());
             for Inst { op, at, rules } in std::mem::take(&mut f.code) {
@@ -415,6 +447,11 @@ impl Module {
                         code.extend(global.into_iter().chain(fields).map(|op| Inst { op, at, rules }));
                     }
                     Op::GetHostField { dst, on, name, .. } => code.push(Inst { op: Op::GetField { dst, on, name, called: false }, at, rules }),
+                    Op::Const { dst, value: Const::Value(value) } => {
+                        let mut ops = vec![];
+                        f.regs = f.regs.max(value.spell(dst, first, &mut ops));
+                        code.extend(ops.into_iter().map(|op| Inst { op, at, rules }));
+                    }
                     op => code.push(Inst { op, at, rules }),
                 }
             }

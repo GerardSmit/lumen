@@ -14,15 +14,24 @@ use crate::bytecode::{Insn, Lang, Op, Proto};
 /// A conditional jump with this sample jumped or fell through.
 #[inline(always)]
 pub(in crate::bytecode) fn note_branch(cell: &Cell<Sample>, taken: bool) {
+    if taken {
+        note_way::<4>(cell);
+    } else {
+        note_way::<0>(cell);
+    }
+}
+
+/// A conditional jump with this sample went the way whose count is at bit `AT`.
+#[inline(always)]
+pub(in crate::bytecode) fn note_way<const AT: u32>(cell: &Cell<Sample>) {
     let old = cell.get();
-    let shift = (taken as u32) << 2;
-    if old >> shift & 15 != 15 {
-        cell.set(old + (1 << shift));
-    } else if old >> (4 - shift) & 15 >= 2 {
+    if old & 15 << AT != 15 << AT {
+        cell.set(old + (1 << AT));
+    } else if old & 14 << (4 - AT) != 0 {
         // Both ways taken and this one saturated: halve both, so the counts keep the
         // ratio of the two ways (how many iterations a loop runs per exit). Neither
         // reaches zero, so no edge turns rare.
-        cell.set((old >> 1 & 0x77) + (1 << shift));
+        cell.set((old >> 1 & 0x77) + (1 << AT));
     }
 }
 
@@ -313,7 +322,9 @@ mod tests {
             for _ in 0..300 {
                 jit.note_branch(1, !taken);
             }
-            assert_eq!(jit.feedback(1), 255);
+            // The saturated way halves the other one, which stays above zero.
+            assert_eq!(jit.branch_counts(0, cmp), if taken { (15, 1) } else { (1, 15) });
+            assert_eq!(jit.rare_edge(0, cmp), None);
         }
     }
 

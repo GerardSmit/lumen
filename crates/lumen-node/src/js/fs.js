@@ -3784,6 +3784,7 @@ function realpathSync(p, options) {
   if (isWindows) {
     const ctx = { path: base };
     binding.lstat(pathModule.toNamespacedPath(base), false, undefined, ctx);
+    if (ctx.code === 'EACCES') return realpathSync.native(original, options);
     handleErrorFromBinding(ctx);
     knownHard.add(base);
   }
@@ -3826,6 +3827,8 @@ function realpathSync(p, options) {
       const baseLong = pathModule.toNamespacedPath(base);
       const ctx = { path: base };
       const stats = binding.lstat(baseLong, true, undefined, ctx);
+      // The directories above a path a restricted program may read are not its own to look at.
+      if (ctx.code === 'EACCES') return realpathSync.native(original, options);
       handleErrorFromBinding(ctx);
 
       if (!isFileType(stats, S_IFLNK)) {
@@ -3867,6 +3870,7 @@ function realpathSync(p, options) {
     if (isWindows && !knownHard.has(base)) {
       const ctx = { path: base };
       binding.lstat(pathModule.toNamespacedPath(base), false, undefined, ctx);
+      if (ctx.code === 'EACCES') return realpathSync.native(original, options);
       handleErrorFromBinding(ctx);
       knownHard.add(base);
     }
@@ -3913,6 +3917,7 @@ function realpath(p, options, callback) {
   validatePath(p);
   p = pathModule.resolve(p);
 
+  const original = p;
   const seenLinks = new SafeMap();
   const knownHard = new SafeSet();
 
@@ -3931,7 +3936,7 @@ function realpath(p, options, callback) {
   // On windows, check that the root exists. On unix there is no need.
   if (isWindows && !knownHard.has(base)) {
     fs.lstat(base, (err, stats) => {
-      if (err) return callback(err);
+      if (err) return failed(err);
       knownHard.add(base);
       LOOP();
     });
@@ -3973,8 +3978,13 @@ function realpath(p, options, callback) {
     return fs.lstat(base, { bigint: true }, gotStat);
   }
 
+  function failed(err) {
+    if (err.code === 'EACCES') return realpath.native(original, options, callback);
+    callback(err);
+  }
+
   function gotStat(err, stats) {
-    if (err) return callback(err);
+    if (err) return failed(err);
 
     // If not a symlink, skip to the next path part
     if (!stats.isSymbolicLink()) {
@@ -4019,7 +4029,7 @@ function realpath(p, options, callback) {
     // On windows, check that the root exists. On unix there is no need.
     if (isWindows && !knownHard.has(base)) {
       fs.lstat(base, (err) => {
-        if (err) return callback(err);
+        if (err) return failed(err);
         knownHard.add(base);
         LOOP();
       });

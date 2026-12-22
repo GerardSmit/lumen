@@ -891,8 +891,7 @@ fn compile_image(project: Project) -> Result<(), String> {
             spec.entry = Some(entry);
         }
         let base = std::env::current_dir().map_err(|e| e.to_string())?;
-        // AOT-MC is the bytecode bundle with the shared JIT's machine code stored after each unit's
-        // bytecode (`PrecompileBundle::set_shared_native`).
+        // The bundle is the same for both tiers: functions compile when they run.
         if tier == "mc" {
             if signing_key.is_some() || mode == "link" {
                 return Err("AOT-MC does not take --signing-key or --mode link".into());

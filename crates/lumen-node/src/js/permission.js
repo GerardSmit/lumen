@@ -1,7 +1,8 @@
 // ---- permission model (--experimental-permission) --------------------------------------------
 // The CLI parses the flags into process[Symbol.for("lumen.options")]; this file turns them into
 // the allow-lists behind `process.permission.has`, and guards the entry points Node's permission
-// model guards: the fs path APIs, child processes, workers and process.binding.
+// model guards: the fs path APIs, child processes, workers and process.binding. It gives Node's
+// errors; what a program cannot get around is the `Access` of its runtime (docs/security.md).
 {
   const optionsOf = () => (typeof process === "object" && process !== null && process[Symbol.for("lumen.options")]) || {};
   let model;
@@ -53,6 +54,7 @@
       inspector: !!options["--allow-inspector"],
       addons: !!options["--allow-addons"],
       wasi: !!options["--allow-wasi"],
+      net: !!options["--allow-net"],
     };
     return model;
   };
@@ -132,17 +134,21 @@
         return m.addons;
       case "wasi":
         return m.wasi;
+      case "net":
+        return m.net;
       default:
         return false;
     }
   };
 
-  const O_WRONLY = 1, O_RDWR = 2, O_CREAT = 0x200, O_TRUNC = 0x400, O_APPEND = 0x8;
   const openAccess = (flags) => {
     if (typeof flags === "number") {
+      const { O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND, O_NONBLOCK = 0, O_NOFOLLOW = 0, O_DIRECTORY = 0,
+        O_NOATIME = 0, O_DIRECT = 0, UV_FS_O_FILEMAP = 0 } = __builtins.get("fs").constants;
       const mode = flags & 3;
+      const reads = O_NONBLOCK | O_NOFOLLOW | O_DIRECTORY | O_NOATIME | O_DIRECT | UV_FS_O_FILEMAP;
       const writes = mode === O_WRONLY || mode === O_RDWR || (flags & (O_CREAT | O_TRUNC | O_APPEND)) !== 0
-        || (flags & ~(3 | 0x4 | 0x100 | 0x20000 | 0x2000000 | 0x1000000)) !== 0;
+        || (flags & ~(3 | reads)) !== 0;
       return { read: mode !== O_WRONLY, write: writes };
     }
     const f = typeof flags === "string" ? flags : "r";

@@ -3,7 +3,7 @@
 //! [`Engine::load_precompiled`](crate::Engine::load_precompiled).
 //!
 //! ## What is in a blob
-//! Parser output plus bytecode. Each unit (a script, one ES module, or one CommonJS module of a
+//! Parser output. Each unit (a script, one ES module, or one CommonJS module of a
 //! bundle) is its AST in the *split* form of [`snapshot::encode_split`]: what a load decodes at
 //! once — every function's header (name, parameters, flags, body facts) and the unit's
 //! top-level statements — and, apart from it, every function *body*. No function body is a
@@ -15,9 +15,8 @@
 //!
 //! ### Deferred bodies
 //! A function body is decoded the first time something needs it — the tree-walker running the
-//! function, a bytecode compile at run time, a `static` block — straight from the blob (see
-//! [`AotBody`]); a function that runs on its precompiled bytecode never decodes its body at
-//! all. The collector may release a decoded body that went cold, like a lazily parsed one: it
+//! function, its compile through Lumen IR, a `static` block — straight from the blob (see
+//! [`AotBody`]). The collector may release a decoded body that went cold, like a lazily parsed one: it
 //! decodes again on the next use.
 //!
 //! ### Kept function text
@@ -31,14 +30,8 @@
 //! the modules that need it.
 //!
 //! ### Bytecode
-//! Next to its AST, a unit normally carries bytecode: every function of the unit run through
-//! the bytecode compiler at build time, each resulting chunk serialized (see
-//! `bytecode::serialize` for the chunk format) and keyed by the function's *function index* —
-//! the order the AST codec enters functions, which its decoder reproduces. Loading registers
-//! each chunk with its function, and a function with a chunk tiers up on its *first* call (no
-//! tree-walked warm-up that would need its body): the chunk is decoded then — no bytecode
-//! compile at run time. A function the compiler refused is recorded too (it stays on the
-//! tree-walker without a retry). `LUMEN_AOT_EAGER=1` decodes every chunk at load instead.
+//! A unit has a section for bytecode next to its AST. A load ignores it: every function compiles
+//! through Lumen IR when it runs.
 //!
 //! ### Stores
 //! Function bodies, bytecode and kept text are each concatenated over the whole blob into a
@@ -525,9 +518,8 @@ impl PrecompileBundle {
         self.compress = on;
     }
 
-    /// Whether [`PrecompileBundle::finish`] stores machine code (the shared JIT's ahead-of-time
-    /// path) after every unit's bytecode. Loaders with `jit` can use the bytecode if
-    /// the host does not match. Other loaders require a portable bytecode image.
+    /// Ask for machine code in the blob. There is none: functions compile through Lumen IR when
+    /// they run.
     #[cfg(feature = "jit")]
     pub fn set_shared_native(&mut self, on: bool) {
         self.shared_native = on;

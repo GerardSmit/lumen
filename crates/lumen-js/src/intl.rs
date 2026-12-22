@@ -405,12 +405,8 @@ pub(crate) fn get_options_object(i: &mut Interp, options: &Value) -> Result<Valu
 }
 
 /// ToLength on an already-evaluated value.
-pub(crate) fn to_length(i: &mut Interp, v: &Value) -> Result<usize, Value> {
-    let n = ab(i.to_number(v))?;
-    if n.is_nan() || n <= 0.0 {
-        return Ok(0);
-    }
-    Ok(n.min(9007199254740991.0) as usize)
+pub(crate) fn to_length(i: &mut Interp, v: &Value) -> Result<u64, Value> {
+    Ok(crate::interpreter::length_of_number(ab(i.to_number(v))?))
 }
 
 /// Install a getter-only accessor on `proto`.

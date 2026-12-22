@@ -12562,6 +12562,91 @@ fn same_with_and_without_jit(src: &str) -> String {
 }
 
 #[test]
+fn objects_native_code_does_not_make_behave_like_ordinary_ones() {
+    let src = r##"const out = [];
+        const N = 3000;
+        function each(name, f) { let r = []; try { for (let i = 0; i < N; i++) { const v = f(i); if (i % 749 === 0 || i > N - 3) r.push(typeof v === 'object' ? JSON.stringify(v) : String(v)); } } catch (e) { r.push('threw ' + (e.name || e) + ':' + e.message); } out.push(name + ': ' + r.join(' ')); }
+        class V { constructor(x = 0, y = 0) { this.x = x; this.y = y; } add(o) { return new V(this.x + o.x, this.y + o.y); } len2() { return this.x * this.x + this.y * this.y; } set(x, y) { this.x = x; this.y = y; return this; } }
+        class W extends V { z = 7; constructor(a, b, c) { super(a, b); this.c = c; } sum() { return this.x + this.y + this.z + this.c; } }
+        class D extends V { tag = 'd'; }
+        each('guard fails later', i => { const p = new V(i, 1); const q = i > 2500 ? 's' : 2; p.x += 1; return p.x * 2 + (q === 2 ? p.y * q : p.y + q); });
+        each('string field', i => { const p = new V(i % 1000 === 999 ? 'a' : i, 1); return p.x + p.y; });
+        each('escape at the end', i => { const p = new V(i, 2); p.y = p.x + 1; return p; });
+        each('explicit undefined, null', i => { const p = new V(i % 2 ? undefined : null, undefined); return p.x + '|' + p.y; });
+        each('too many and few', i => { const p = new V(1, 2, 3), q = new V(i), r = new V(); return p.x + q.y + r.x + q.x; });
+        each('alias', i => { const p = new V(i, 1); const q = p; q.x = 5; q.set(p.x + 1, i); return p.x * 100000 + p.y; });
+        each('self', i => { const p = new V(i, 1); p.x = p; return p.x === p && p.x.y; });
+        each('cross', i => { const p = new V(i, 1), q = new V(p, 2); p.y = q; return p.y.x.x + q.y; });
+        each('nested', i => { const p = new V(new V(i, 1), 2); p.x.x += 3; const b = p.x; b.y = 9; return p.x.x + p.x.y + p.y; });
+        each('swap', i => { let p = new V(i, 1), q = new V(-i, 2); if (i & 1) { const t = p; p = q; q = t; } return p.x * 10 + q.y; });
+        each('branch types', i => { const p = new V(i, 1); if (i % 3 === 0) p.x = 'q'; else if (i % 3 === 1) p.x = null; return p.x + '' + p.y; });
+        each('new field', i => { const p = new V(i, 1); p.w = 3; return p; });
+        each('derived', i => { const p = new W(i, undefined, 3); p.z++; return p.sum(); });
+        each('derived escapes', i => new W(i, undefined, 3));
+        each('default derived', i => { const p = new D(i); return p.add(p).x + p.tag + p.len2() + (p instanceof V); });
+        each('constructor and keys', i => { const p = new V(i, 1); return p.constructor === V && Object.keys(p).join() + ('x' in p) + p.hasOwnProperty('z'); });
+        each('missing', i => { const p = new V(i, 1); return p.nope === undefined && String(p.toString === Object.prototype.toString); });
+        each('thrown', i => { const p = new V(i, 1); try { if (i % 2) throw p; p.x++; return p.x; } catch (e) { return e === p && e.x; } });
+        each('closure', i => { const p = new V(i, 1); const f = () => p.x++; f(); f(); return p.x; });
+        each('loop', i => { const p = new V(0, 1); for (let k = 0; k < 5; k++) { p.x += k; if (k === 3) p.y = i; } return p.x + p.y; });
+        each('kept', (() => { const kept = []; return i => { const p = new V(i, 1); kept[i % 7] = p; p.x++; return kept[(i + 7) % 7].x + kept.length; }; })());
+        each('compare', i => { const p = new V(i, 1), q = new V(i, 1); return (p === q) + '' + (p == p) + (p !== q); });
+        each('typeof', i => { const p = new V(i, 1); return typeof p + (p ? 1 : 0) + (p ?? 'x').y; });
+        each('getter later', i => { if (i === 1500) Object.defineProperty(V.prototype, 'late', { get() { return this.x + 1; }, configurable: true }); const p = new V(i, 1); return p.late; });
+        each('method replaced', i => { if (i === 1500) V.prototype.len2 = function () { return -this.x; }; const p = new V(i, 1); return p.len2(); });
+        each('parent method', i => { if (i === 1500) W.prototype.len2 = function () { return 'w' + this.x; }; const p = new W(i, 1, 1); return p.len2(); });
+        each('parent replaced', i => { if (i === 2000) Object.setPrototypeOf(W, class { constructor(a) { this.other = a; this.x = 1; this.y = 2; } }); const p = new W(i, 1, 1); return p.sum() + '' + p.other; });
+        const log = [];
+        each('setter on prototype', i => { if (i === 1500) Object.defineProperty(V.prototype, 'x', { set(v) { log.push(v); }, get() { return 'g'; }, configurable: true }); const p = new V(i, 1); return p.x + '' + p.y; });
+        out.push('log ' + log.length + ' ' + log[0]);
+        delete V.prototype.x;
+        each('setter gone', i => { const p = new V(i, 1); return p.x + p.y; });
+        each('class per call', i => { class L { constructor(a) { this.a = a; } get() { return this.a; } } const p = new L(i); return p.get() + new L(1).a; });
+        let K = V; each('class changes', i => { if (i === 1500) K = W; const p = new K(i, 1, 2); return p.x + (p.c || 0); });
+        function Old(a) { this.a = a; } Old.prototype.f = function () { return this.a; };
+        each('function', i => { if (i === 1500) Old.prototype = { f() { return 'n'; } }; const p = new Old(i); return p.f(); });
+        out.join('\n');"##;
+    let plain = same_with_and_without_jit(src);
+    assert_eq!(run(src), plain);
+    let expected = [
+        r##"guard fails later: 4 1502 3000 4498 59941s 59981s 60001s"##,
+        r##"string field: 1 750 1499 2248 2997 2999 a1"##,
+        r##"escape at the end: {"x":0,"y":1} {"x":749,"y":750} {"x":1498,"y":1499} {"x":2247,"y":2248} {"x":2996,"y":2997} {"x":2998,"y":2999} {"x":2999,"y":3000}"##,
+        r##"explicit undefined, null: null|0 0|0 null|0 0|0 null|0 null|0 0|0"##,
+        r##"too many and few: 1 750 1499 2248 2997 2999 3000"##,
+        r##"alias: 600000 600749 601498 602247 602996 602998 602999"##,
+        r##"self: 1 1 1 1 1 1 1"##,
+        r##"cross: 2 751 1500 2249 2998 3000 3001"##,
+        r##"nested: 14 763 1512 2261 3010 3012 3013"##,
+        r##"swap: 2 -7489 14982 -22469 29962 29982 -29989"##,
+        r##"branch types: q1 7491 null1 q1 29961 null1 29991"##,
+        r##"new field: {"x":0,"y":1,"w":3} {"x":749,"y":1,"w":3} {"x":1498,"y":1,"w":3} {"x":2247,"y":1,"w":3} {"x":2996,"y":1,"w":3} {"x":2998,"y":1,"w":3} {"x":2999,"y":1,"w":3}"##,
+        r##"derived: 11 760 1509 2258 3007 3009 3010"##,
+        r##"derived escapes: {"x":0,"y":0,"z":7,"c":3} {"x":749,"y":0,"z":7,"c":3} {"x":1498,"y":0,"z":7,"c":3} {"x":2247,"y":0,"z":7,"c":3} {"x":2996,"y":0,"z":7,"c":3} {"x":2998,"y":0,"z":7,"c":3} {"x":2999,"y":0,"z":7,"c":3}"##,
+        r##"default derived: 0d0true 1498d561001true 2996d2244004true 4494d5049009true 5992d8976016true 5996d8988004true 5998d8994001true"##,
+        r##"constructor and keys: x,ytruefalse x,ytruefalse x,ytruefalse x,ytruefalse x,ytruefalse x,ytruefalse x,ytruefalse"##,
+        r##"missing: true true true true true true true"##,
+        r##"thrown: 1 749 1499 2247 2997 2999 2999"##,
+        r##"closure: 2 751 1500 2249 2998 3000 3001"##,
+        r##"loop: 10 759 1508 2257 3006 3008 3009"##,
+        r##"kept: 2 757 1506 2255 3004 3006 3007"##,
+        r##"compare: falsetruetrue falsetruetrue falsetruetrue falsetruetrue falsetruetrue falsetruetrue falsetruetrue"##,
+        r##"typeof: object11 object11 object11 object11 object11 object11 object11"##,
+        r##"getter later: undefined undefined undefined 2248 2997 2999 3000"##,
+        r##"method replaced: 1 561002 2244005 -2247 -2996 -2998 -2999"##,
+        r##"parent method: 0 -749 -1498 w2247 w2996 w2998 w2999"##,
+        r##"parent replaced: 9undefined 758undefined 1507undefined 112247 112996 112998 112999"##,
+        r##"setter on prototype: 01 7491 14981 g1 g1 g1 g1"##,
+        r##"log 1500 1500"##,
+        r##"setter gone: 1 750 1499 2248 2997 2999 3000"##,
+        r##"class per call: 1 750 1499 2248 2997 2999 3000"##,
+        r##"class changes: 0 749 1498 3 3 3 3"##,
+        r##"function: 0 749 1498 n n n n"##,
+    ];
+    assert_eq!(plain.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn typed_array_element_stores_convert_like_the_interpreter() {
     let src = r#"(function () {
         function put(a, i, v) { a[i] = v; }
@@ -13216,4 +13301,94 @@ fn compiled_number_appends_leave_their_operands_readable() {
         return out.join();
     })()"#;
     same_when_hot(src);
+}
+
+/// Cycles through everything that an object refers to outside its own fields, made faster than whole
+/// collections come, while a part that lives on is changed and checked all the time.
+const COLLECTED_IN_PARTS: &str = r##"
+    const SIZE = 997;
+    const keep = [];
+    const weak = new WeakMap(), members = new WeakSet(), wm2 = new WeakMap();
+    class Node { #secret; constructor(id) { this.id = id; this.#secret = { of: this, id }; } get secret() { return this.#secret.id; } }
+    const makers = [
+        id => { const n = { id }; n.self = n; return [n, o => o.self.id]; },
+        id => { const n = new Map(); n.set('id', { n, id }); n.set({ n }, n); return [n, o => o.get('id').id]; },
+        id => { const n = new Set(); n.add({ n, id }); return [n, o => o.values().next().value.id]; },
+        id => { const n = { id: { v: id } }; n.f = () => n.id.v; return [n, o => o.f()]; },
+        id => { const t = { id: { v: id } }; const n = new Proxy(t, { get(t, k) { return k === 'id' ? t.id : t[k]; }, held: t }); t.n = n; return [n, o => o.id.v]; },
+        id => { const n = new Float64Array([id, 1]); n.buffer.owner = n; return [n, o => o[0] + (o.buffer.owner === o ? 0 : 1)]; },
+        id => { const n = new Node(id); n.me = n; return [n, o => o.secret]; },
+        id => { const n = { id }; weak.set(n, { n, id }); wm2.set(weak.get(n), [n, id]); members.add(n); return [n, o => members.has(o) ? wm2.get(weak.get(o))[1] : -1]; },
+        id => { const n = (function (a) { arguments[0] = { v: a, args: arguments }; return arguments; })(id); return [n, o => o[0].args[0].v]; },
+        id => { const n = { id }; n.p = Promise.resolve({ n, id }); n.q = n.p.then(() => n); return [n, o => o.p.constructor === Promise ? o.id : -1]; },
+        id => { const n = Object.defineProperty({}, 'id', { get() { return n.box.id; }, configurable: true }); n.box = { n, id }; return [n, o => o.id]; },
+        id => { const n = [id]; n.push(n, new Date(id), /x/g); n[3].n = n; return [n, o => o[3].n[0]]; },
+    ];
+    let seed = 7, bad = [], id = 0;
+    const rnd = n => (seed = (seed * 16807) % 2147483647) % n;
+    globalThis.turn = function (count) {
+        for (let i = 0; i < count; i++) {
+            const kind = rnd(makers.length), at = rnd(SIZE);
+            const [value, read] = makers[kind](++id);
+            // What it replaces may be referred to by others that live on.
+            const next = keep[rnd(SIZE)];
+            keep[at] = { value, read, id, kind, next: next && rnd(3) ? next : null };
+            if (next && rnd(8) === 0) next.next = keep[at];
+            const seen = keep[rnd(SIZE)];
+            for (let s = seen, n = 0; s && n < 4; s = s.next, n++) {
+                const got = s.read(s.value);
+                if (got !== s.id) bad.push(s.kind + ': ' + got + ' for ' + s.id);
+            }
+        }
+        return bad.slice(0, 5).join();
+    };
+    globalThis.forget = function () { for (const k of keep) if (k) k.next = null; keep.length = 0; };
+"##;
+
+#[test]
+fn collections_in_parts_lose_nothing_and_find_cycles_of_every_kind() {
+    for jit in [false, true] {
+        let mut engine = Engine::new();
+        engine.set_jit_mode(if jit { crate::JitMode::Eager } else { crate::JitMode::Disabled });
+        eval_in(&mut engine, COLLECTED_IN_PARTS);
+        engine.collect_garbage();
+        let base = crate::value::live_objects();
+        let mut most = 0;
+        for turn in 0..60 {
+            assert_eq!(eval_in(&mut engine, "turn(1500)"), "", "turn {turn}");
+            if turn % 3 == 0 {
+                engine.collect_garbage_for(std::time::Duration::from_micros(300));
+            }
+            most = most.max(crate::value::live_objects() - base);
+        }
+        // About half a million objects in cycles were made; those of the last few thousand turns live.
+        assert!(most < 300_000, "{most} objects at once");
+        eval_in(&mut engine, "forget()");
+        engine.collect_garbage();
+        let left = crate::value::live_objects() - base;
+        assert!(left < 3_000, "{left} objects left");
+    }
+}
+
+#[test]
+fn weak_references_die_with_what_a_part_of_the_heap_gave_up() {
+    let mut engine = Engine::new();
+    let src = r#"
+        const gone = [], refs = [], held = [];
+        const registry = new FinalizationRegistry(n => gone.push(n));
+        for (let i = 0; i < 400; i++) {
+            const a = { i }; a.a = a;
+            refs.push(new WeakRef(a)); registry.register(a, i);
+            if (i % 4 === 0) held.push(a);
+        }
+        globalThis.churn = () => { for (let i = 0; i < 20000; i++) { const c = { i }; c.c = c; } };
+        globalThis.state = () => [refs.filter(r => r.deref()).length, held.every((a, k) => refs[k * 4].deref() === a), gone.length].join();
+    "#;
+    eval_in(&mut engine, src);
+    for _ in 0..50 {
+        eval_in(&mut engine, "churn()");
+        while !engine.collect_garbage_for(std::time::Duration::from_millis(5)) {}
+        engine.run_microtasks();
+    }
+    assert_eq!(eval_in(&mut engine, "state()"), "100,true,300");
 }

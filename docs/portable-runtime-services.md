@@ -12,6 +12,11 @@ These are implementation decisions. [The log](portable-runtime-progress.md)
 records what has run. The [plan](portable-runtime.md#implementation-plan)
 defines the phase criteria. Hardware runs are still required.
 
+The runtime services here are still in `lumen-vm`. The compiler adapters that
+first used them, with their `llvm-*` features and accepted source shapes, have
+been removed. Compiled programs now go through [Lumen IR](lumen-ir.md) and the
+dynamic runtime. See the [LLVM backend](llvm.md).
+
 ## Phase 5. Storage
 
 * Factor the length, indexing, string allocation and ordered table machinery
@@ -48,19 +53,7 @@ defines the phase criteria. Hardware runs are still required.
 | `aot-record` | Counted heap and inline tail | Sixteen fields. One descriptor word carries a local type ID, field count and reference bitmap. |
 | `aot-array` | Counted heap and inline tail | Sixty-four doubles per vector. Dynamic indices use checked access. |
 
-These are explicit limits of the first ABI. Native literal accesses to
-dense lists require proof that the index is in range. Python rejects
-floating indices. A Lua table hint alone cannot prove a list. A record
-allocated by the initial adapters stays local to the function.
-
-The CLI flag `llvm-managed` forwards the compiler capability only to
-selected frontends. It requires no target heap in the generated image
-unless the program imports a managed service. A forward-only managed
-function reserves one pointer slot per allocation site, up to 16, and
-a shared eight-byte result scratch slot. Each owner is initialized to null
-and cleared before release. A failed operation skips the public result
-write. Source-level backedges require a separate lifetime proof.
-
+These are explicit limits of the first ABI. 
 A host chooses both a live-object limit and a slab budget. Auxiliary
 buffers use the host allocator, so the slab budget alone cannot bound the
 whole process. Each active text or table object owns at most one buffer.
@@ -91,30 +84,10 @@ direct scalar symbols before and after the managed build.
 
 ### Calling convention and proof limits
 
-The host compiler adds `llvm-control` to the selected frontends through
-weak feature forwarding. The target independently selects `aot-call` for
-callbacks and receiver tables or `aot-exception` for thrown values. Calls
-need `aot-record` for their counted environment. Throwing numbers uses the
-context alone. A thrown object adds one count until a catch transfers that
-count or the host discards the exception.
-
-A local body takes context, environment, two double lanes and a result
-address. A checked signature identifies how many lanes are live. The
-root keeps its declared user arguments. A direct factory returns one
-owned handle in place of the number. The common emitter visits callees
-first, refuses cycles and caps the graph at 64 bodies and 32 generated
-frames. Callbacks also check dynamic depth on the context. A signature
-mismatch or exhausted budget leaves the caller's slot untouched.
-
-The initial adapters accept captured parameters and a single enclosing
-scope. JS and TS use shared mutable cells. The Lua and GDScript adapters
-require a proven parameter snapshot. Python uses the existing code
-object and cell layout. Numeric JS throws and calls enter the original
-bytecode handler targets. Helper failures that have no matching language
-payload return to the host. A native table test uses an existing receiver
-to check slot identity, shape and signature independently of construction.
-These limits exclude arbitrary dynamic lookup and general exception
-objects at compiled catch sites.
+The target selects `aot-call` for callbacks and receiver tables or
+`aot-exception` for thrown values. Calls need `aot-record` for their counted
+environment. Throwing numbers uses the context alone. A thrown object adds one
+count until a catch transfers that count or the host discards the exception.
 
 ## Phase 7. Suspension
 
@@ -135,24 +108,22 @@ cleanup on close, collection at every pause, exhaustion and recovery.
 
 ### Frame ABI and host contract
 
-Enable `llvm-suspension` on the driver and `aot-resume` on the target.
-Add `aot-jobs` on the target for promises and a bounded FIFO. The
-`llvm-delegation` driver feature adds nested suspension to `llvm-suspension`.
+Enable `aot-resume` on the target.
+Add `aot-jobs` for promises and a bounded FIFO.
 Link `aot-delegate` for programs that import `lumen_v1_delegate`. The two
 target extensions are independent. None enables a JIT, frontend or OS. The host supplies
 the context, a frame limit within its live-object limit, and
 any queue capacity before invoking a factory. A limit of zero deliberately
 refuses the corresponding resource. A normal small record and a frame use different
-slab classes. The compiler asks `lumen_v1_frame_bank` to reserve a record
+slab classes. A caller asks `lumen_v1_frame_bank` to reserve a record
 in the frame class. This trades padding in small records for one shared
 chunk even with multiple live calls. Ordinary records keep their compact
 slots. The context tracks completed frames until their last owner goes away.
 
-The export description adds `managed: true` and a `resume` value. The
-factory takes a context, double arguments and an empty handle output. It
+The factory takes a context, double arguments and an empty handle output. It
 creates one record and a counted frame. The private step receives that
 record, the frame, a local program counter, an operation, a double input
-and a borrowed output. It never keeps the output pointer. Generated code
+and a borrowed output. It never keeps the output pointer. A step
 saves only live scalar registers at each pause, with up to 16 slots and
 32 pauses. The collector walks the record, a delegated child and any
 rejection object. A lower quota cannot strand existing frames.
@@ -174,24 +145,6 @@ continuation. `lumen_v1_poll_jobs` returns the number invoked and reports
 Install `lumen_v1_set_unhandled` for unobserved rejection diagnostics.
 No callbacks run from a collector destructor. Close the context only after
 the queue is empty and all external counts have been returned.
-
-The initial adapters accept straight-line scalar segments. They reject
-unproved branch targets, general handlers across pauses, unsupported live types,
-and escapes of a host token.
-
-For delegation, JS and TS accept `yield* child(x)`, Python accepts
-`yield from child(x)` and Lua and Luau accept a direct call to a local
-function that can yield. This needs an immutable binding, one double
-argument, a known fresh child and an acyclic graph. The exported depth
-includes the deepest delegated call. Suspended callers keep their own live
-registers. Only the outer frame can be resumed by its owner.
-
-A separate generator case handles `try` around a single yield of an
-argument, followed by an unconditional scalar return in `finally` (or
-a scalar throw in JS). Once suspended, send, close and throw all continue
-through that final statement. Closing before first entry skips it. The
-compiler rejects a second pause, a conditional cleanup and delegated
-cleanup. Unknown iterator hooks and indirect Lua calls remain unsupported.
 
 ## Phase 8. Coverage
 
@@ -224,104 +177,14 @@ runner executes it with its harness. The summary distinguishes these
 two columns. ELF symbol sizes count an entry's own body. Use the paired
 linked images to account for callbacks, storage and shared helpers.
 
-### Length
+### Closed math
 
-A length operation requires known text and an exact language binding.
-Python checks the
-closed declaration set before accepting the built-in, and GDScript
-checks its static scope. The text service applies the unit convention
-chosen by the adapter. The hosted oracle and guest use the same inputs.
-
-### Closed classes, bound calls and handled failures
-
-A JS or TS class with one numeric field uses a fixed record. The
-adapter verifies its constructor before it allocates the record. The numeric field update follows the ordinary add and store.
-String append needs a different proof. A method that never observes
-its receiver can use a stateless binding. In Python the class must
-have a plain undecorated method. In Lua the table must be a fresh
-local with a single method and the same key at definition and call.
-Its lexical upvalue still uses the shared closure environment.
-
-A second form covers handlers which test a number, construct an
-error and discard the caught value. Each frontend proves the exact
-handler and its language's binding rules before using this form.
-Python carries an opaque object. Lua and Pascal carry a literal
-message. The throw still transfers an owner to the context. The
-catch claims and releases it. A failed allocation bypasses the
-language catch and preserves the caller's output. The shared register
-analysis follows the exceptional successor before a successful call
-would define its result. Values used only by the catch stay live.
-
-These proofs do not cover arbitrary instance layout, mutable method
-tables, exception inspection or general stack unwinding. The compiler
-rejects unproved operations. The negative programs and accepted
-programs share a source fixture wherever a single edit distinguishes
-them.
-
-### Closed scripts
-
-The optional `llvm-script` compiler feature enables `aot-script` in
-the bundle reader and JS frontend. It accepts a whole declaration-free
-script of direct calls to typed native imports. Parameters are closed
-numeric expressions. The parser sees the complete source in the
-requested mode and the usual TS erasure runs for a `.ts` file.
-An immutable namespace member can be resolved to a dotted import.
-The language compiler emits ordinary bytecode for the argument
-expressions and calls. A unary plus requires a proven double. A normal
-script entry returns zero. The host can observe each import invocation.
-
-This is deliberately small. A spread, indirect call, binding mutation,
-unknown namespace or unsupported trailing statement rejects the entire
-script. Test262-specific logic belongs to the test harness. The tests
-link the numeric SameValue comparator already used by the projection
-driver and execute both modes. The hosted oracle uses the upstream
-assertion implementation. Only a complete, matching original-script
-artifact can count towards a reference assignment.
-
-### Typed output and method identity
-
-The `llvm-output` compiler feature enables exact signed integer sinks
-only in the selected frontends. Each `output` binding is an explicit
-non-reentrant, non-throwing call by value. The closed graph represents
-the target as a typed reference until the call checks the input register.
-Other imports in the same manifest do not select this mode. GDScript
-checks the class from the original parse and the implicit nil return.
-A dead receiver or command-line argument vector has no C parameter or
-initial register. An attempt to read it fails compilation.
-
-Only the test archive enables `integer-output` to format a signed
-integer into at most 20 bytes and one line ending with the existing
-`lumen-common` buffer. The runtime does not acquire a console service.
-
-### Closed math and literal arguments
-
-The optional `llvm-builtins` feature forwards `aot-builtins` only to
-selected compilers. The compiler reads names and arities from the
-macro that declares the target math functions. Simple unary operations
-and binary32 rounding use LLVM operations. Library calls use the
-`lumen_math_` ABI. The target selects `aot-math` and, for JavaScript
-Number rules, `aot-ecma-math`. The latter reuses the hosted conversions,
-signed zero, tie rounding, integer multiplication and exponent rules in
-`lumen-common`. Both profiles can link without an allocator. IEEE
-minimum and maximum reduce already evaluated operands in order using
-`lumen_vm::numeric::Extremum`. No-argument reductions use the same
-identity as hosted JavaScript.
-
-Each frontend checks binding identity, arity and semantics. For
-example, closed Python calls accept selected functions imported from
-the built-in math module. A reassignment, a relative import, or a call
-that needs Python domain exceptions falls outside that path. Script
-calls can also resolve immutable JS math and number constants. An
-unproven coercion or a mutation of the built-in environment rejects
-the script.
-
-An explicit trailing `bytes?` in a numeric script import permits one
-literal argument. The compiler deduplicates its encoded bytes and
-passes a read-only pointer and a 32-bit byte count. The callee must
-consume the borrow synchronously. An omitted literal is empty, an
-embedded zero is data and a computed message is rejected. Test262's
-comparison and any reporting remain in the test fixture.
-
+The math functions use the `lumen_math_` ABI. The target selects `aot-math`
+and, for JavaScript Number rules, `aot-number-math`. The latter reuses the
+hosted conversions, signed zero, tie rounding, integer multiplication and
+exponent rules in `lumen-common`. Both profiles can link without an allocator.
+IEEE minimum and maximum reduce already evaluated operands in order using
+`lumen_vm::numeric::Extremum`.
 
 ## Phase 10. Packed numeric modules
 
@@ -423,19 +286,9 @@ this interface. Failed publication cannot undo external side effects.
 
 ## Numeric collection keys
 
-`llvm-number-map` enables `llvm-managed` and the optional `aot-map-lowering`
-proof in the VM compiler and selected JavaScript frontend.
-The target selects `aot-number-map` independently. The same ordered table
+The target selects `aot-number-map`. The same ordered table
 backs interned keys and binary64 keys with separate handle kinds. The
 hosted JS collections and the freestanding helpers share numeric key
 normalization. Reservation and replacement use the table's existing
 bounded, linear lookup. A replacement succeeds even at capacity.
 A failed lookup leaves the output intact and reports `MISSING`.
-
-For a new local `Map` or `Set`, a closed JavaScript or TypeScript function
-can call `set`, `add`, `has`, and `get` on the matching receiver and read
-`size`. A numeric `get` requires a prior write to the same object and
-key in straight-line code. An unknown key would require an `undefined`
-result. An unproved call, an iterable constructor or a shadowed binding
-is rejected. The compiler counts insertion sites as an upper bound and
-rejects loops and more than eight sites. Multiple aliases share one owner.

@@ -100,7 +100,7 @@ impl StdPrinter {
     }
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod filem {
     use super::*;
 

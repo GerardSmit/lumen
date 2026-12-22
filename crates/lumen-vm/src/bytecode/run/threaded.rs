@@ -13,11 +13,13 @@
 
 use std::cell::Cell;
 
-use super::super::insn::{a_of, b_of, c_of, d_of, e_of, op_of};
+use super::super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
 #[cfg(feature = "jit")]
-use super::super::jit::profile::{note_access, note_branch, note_kind, note_plain, note_view};
+use super::super::jit::Outcome;
+#[cfg(feature = "jit")]
+use super::super::jit::profile::{note_access, note_elem, note_kind, note_plain, note_view, note_way};
 use super::super::lang::Callee;
-use super::super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, NIL_NULL};
+use super::super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::super::thread::Thread;
 use super::super::{step, Closure, Lang, Proto};
 
@@ -42,8 +44,9 @@ pub(super) struct State<L: Lang> {
     cl: *const Closure<L>,
     proto: *const Proto<L>,
     upvals: *const L::Value,
-    /// The samples taken for native code, by the last word of an instruction; null for none.
-    samples: *const Cell<super::super::jit::Sample>,
+    /// Where the samples taken for native code would start, by the last word of an instruction, if the
+    /// code started at address 0, plus one; 0 for none.
+    samples: usize,
     eager: bool,
     feedback: bool,
     stack: usize,
@@ -54,6 +57,9 @@ pub(super) struct State<L: Lang> {
     regs: *mut L::Value,
     consts: *const L::Value,
     entered: bool,
+    /// How native code ended that a call ran, when it did not return to the caller.
+    #[cfg(feature = "jit")]
+    out: Option<Outcome<L::Value>>,
     /// The call to run next is known to be none that [`builtin`](super::builtin) does.
     tried: bool,
 }
@@ -67,7 +73,7 @@ impl<L: Lang> State<L> {
             cl: null(),
             proto: null(),
             upvals: null(),
-            samples: null(),
+            samples: 0,
             eager,
             feedback,
             stack: 0,
@@ -75,6 +81,8 @@ impl<L: Lang> State<L> {
             regs: null_mut(),
             consts: null(),
             entered: false,
+            #[cfg(feature = "jit")]
+            out: None,
             tried: false,
         }
     }
@@ -90,7 +98,8 @@ impl<L: Lang> State<L> {
         self.upvals = cl.upvals.as_ptr();
         #[cfg(feature = "jit")]
         if self.feedback {
-            self.samples = cl.proto.jit.samples();
+            const { assert!(size_of::<super::super::jit::Sample>() * 2 == size_of::<u32>()) };
+            self.samples = cl.proto.jit.samples().expose_provenance().wrapping_sub(cl.proto.code.as_ptr().addr() / 2) + 1;
         }
     }
 
@@ -98,6 +107,13 @@ impl<L: Lang> State<L> {
     #[inline(always)]
     pub fn entered(&mut self) -> Option<(*const Closure<L>, *mut L::Value, *const L::Value)> {
         std::mem::take(&mut self.entered).then_some((self.cl, self.regs, self.consts))
+    }
+
+    /// How the native code ended that the call run last entered, unless it returned.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn outcome(&mut self) -> Option<Outcome<L::Value>> {
+        self.out.take()
     }
 
     /// Whether the call that the dispatch loop is to run was tried as a built-in.
@@ -110,7 +126,8 @@ impl<L: Lang> State<L> {
     #[cfg(feature = "jit")]
     #[inline(always)]
     unsafe fn sample(&self, next: Ip) -> Option<&Cell<super::super::jit::Sample>> {
-        (!self.samples.is_null()).then(|| &*self.samples.offset(next.offset_from((*self.proto).code.as_ptr()) - 1))
+        let at = self.samples.wrapping_add(next.addr() / 2).wrapping_sub(1 + size_of::<super::super::jit::Sample>());
+        (self.samples != 0).then(|| &*std::ptr::with_exposed_provenance(at))
     }
 }
 
@@ -211,6 +228,24 @@ unsafe fn go<L: Lang>(cl: *const Closure<L>, ip: Ip, regs: *mut L::Value, st: *m
     next(ip, regs, consts, st)
 }
 
+/// Go on in the innermost frame, whose call returned.
+#[inline(always)]
+unsafe fn go_back<L: Lang>(st: *mut State<L>) -> Ip {
+    let th = &mut *(*st).th;
+    let g = th.frames.last().unwrap_unchecked();
+    let (cl, to) = (g.closure, th.stack.as_mut_ptr().add(g.base as usize));
+    let p = &(*cl).proto;
+    let back = p.code.as_ptr().add(g.pc as usize);
+    #[cfg(feature = "jit")]
+    if L::KIND_FEEDBACK && (*st).feedback {
+        let call = *back.sub(1);
+        if op_of(call) == Op::Call as u8 && c_of(call) == 2 {
+            p.jit.note_kind::<L>(g.pc as usize - 1, &*to.add(a_of(call)));
+        }
+    }
+    go(cl, back, to, st)
+}
+
 /// `*dst = *src` where that calls nothing: false, with nothing changed, elsewhere.
 #[inline(always)]
 unsafe fn quick_copy<L: Lang>(dst: *mut L::Value, src: *const L::Value) -> bool {
@@ -266,15 +301,17 @@ const fn cmp_op(op: u8) -> CmpOp {
 /// Take a branch or not, from the instruction before `ip`.
 #[inline(always)]
 unsafe fn branch<L: Lang>(taken: bool, by: isize, ip: Ip, regs: *mut L::Value, consts: *const L::Value, st: *mut State<L>) -> Ip {
-    #[cfg(feature = "jit")]
-    if L::BRANCH_FEEDBACK {
-        if let Some(s) = (*st).sample(ip) {
-            note_branch(s, taken);
-        }
-    }
     if taken {
+        #[cfg(feature = "jit")]
+        if let Some(s) = (*st).sample(ip).filter(|_| L::BRANCH_FEEDBACK) {
+            note_way::<4>(s);
+        }
         next::<L>(ip.offset(by), regs, consts, st)
     } else {
+        #[cfg(feature = "jit")]
+        if let Some(s) = (*st).sample(ip).filter(|_| L::BRANCH_FEEDBACK) {
+            note_way::<0>(s);
+        }
         next::<L>(ip, regs, consts, st)
     }
 }
@@ -332,19 +369,30 @@ ops! {
         step::copy_slot::<L>(regs.add(a_of(w)), (*st).upvals.add(b_of(w)));
         next(ip.add(1), regs, consts, st)
     }
-    get_upval_cell(ip, regs, consts, st, w) {
+    /// The content of the cell in an upvalue (`UP`) or a register.
+    get_cell<const UP: bool>(ip, regs, consts, st, w) {
         let dst = regs.add(a_of(w));
         if L::loose(&*dst) {
-            if let Some(v) = L::cell_quick(&*(*st).upvals.add(b_of(w))) {
+            let cell = if UP { (*st).upvals.add(b_of(w)) } else { regs.add(b_of(w)).cast_const() };
+            if let Some(v) = L::cell_quick(&*cell) {
                 quick_put::<L>(dst, v);
                 return next(ip.add(1), regs, consts, st);
             }
         }
-        get_upval_cell_rest(ip, regs, consts, st)
+        get_cell_rest::<L, UP>(ip, regs, consts, st)
     }
     #[cold]
-    get_upval_cell_rest(ip, regs, consts, st, w) {
-        step::put::<L>(regs.add(a_of(w)), L::cell_get(&*(*st).upvals.add(b_of(w))));
+    get_cell_rest<const UP: bool>(ip, regs, consts, st, w) {
+        let cell = if UP { (*st).upvals.add(b_of(w)) } else { regs.add(b_of(w)).cast_const() };
+        step::put::<L>(regs.add(a_of(w)), L::cell_get(&*cell));
+        next(ip.add(1), regs, consts, st)
+    }
+    set_upval_cell(ip, regs, consts, st, w) {
+        L::cell_set(&*(*st).upvals.add(b_of(w)), step::copy_val::<L>(&*regs.add(a_of(w))));
+        next(ip.add(1), regs, consts, st)
+    }
+    set_cell(ip, regs, consts, st, w) {
+        L::cell_set(&*regs.add(a_of(w)), step::copy_val::<L>(&*regs.add(b_of(w))));
         next(ip.add(1), regs, consts, st)
     }
 
@@ -419,6 +467,12 @@ ops! {
             dst.write(L::from_bool(cmp_op(OP).num(p, q)));
             return next(ip.add(1), regs, consts, st);
         }
+        if OP < 2 && L::trivial(&*dst) {
+            if let Some(same) = L::same_quick(&*regs.add(b_of(w)), &*regs.add(c_of(w))) {
+                dst.write(L::from_bool(same != (OP == 1)));
+                return next(ip.add(1), regs, consts, st);
+            }
+        }
         compare_rest::<L, OP>(ip, regs, consts, st)
     }
     #[cold]
@@ -447,6 +501,11 @@ ops! {
         if let (Some(p), Some(q)) = (L::num(&*regs.add(a_of(w))), L::num(&*regs.add((aux & 0xff) as usize))) {
             let t = cmp_op(OP).num(p, q);
             return branch(t != (aux & CMP_NEGATE != 0), d_of(w), ip.add(2), regs, consts, st);
+        }
+        if OP < 2 {
+            if let Some(same) = L::same_quick(&*regs.add(a_of(w)), &*regs.add((aux & 0xff) as usize)) {
+                return branch((same != (OP == 1)) != (aux & CMP_NEGATE != 0), d_of(w), ip.add(2), regs, consts, st);
+            }
         }
         jump_cmp_rest::<L, OP>(ip, regs, consts, st)
     }
@@ -481,8 +540,26 @@ ops! {
                 return next(ip.add(1), regs, consts, st);
             }
         }
+        get_view(ip, regs, consts, st)
+    }
+    #[inline(never)]
+    get_view(ip, regs, consts, st, w) {
+        let dst = regs.add(a_of(w));
+        if L::trivial(&*dst) {
+            if let Some((v, kind)) = (*(*st).lang).view_quick(&*regs.add(b_of(w)), &*regs.add(c_of(w))) {
+                #[cfg(feature = "jit")]
+                if let Some(s) = (*st).sample(ip.add(1)).filter(|_| L::JIT_ELEM.is_some()) {
+                    note_elem(s, super::super::jit::ElemClass::View(kind));
+                }
+                note(st, ip.add(1), &v);
+                let _ = kind;
+                dst.write(v);
+                return next(ip.add(1), regs, consts, st);
+            }
+        }
         get_index_rest(ip, regs, consts, st)
     }
+    #[inline(never)]
     get_index_rest(ip, regs, consts, st, w) {
         let (list, key) = (&*regs.add(b_of(w)), &*regs.add(c_of(w)));
         let lang = &mut *(*st).lang;
@@ -500,7 +577,7 @@ ops! {
         let (_, ic, to) = key_ic(ip, w);
         let dst = regs.add(a_of(w));
         if L::loose(&*dst) {
-            if let Some(v) = L::field_quick(&*regs.add(b_of(w)), (*(*st).proto).ic(ic)) {
+            if let Some(v) = (*(*st).proto).known_ic(ic).and_then(|ic| L::field_quick(&*regs.add(b_of(w)), ic)) {
                 note(st, to, &v);
                 quick_put::<L>(dst, v);
                 return next(to, regs, consts, st);
@@ -508,6 +585,7 @@ ops! {
         }
         get_field_rest(ip, regs, consts, st)
     }
+    #[inline(never)]
     get_field_rest(ip, regs, consts, st, w) {
         let (key, ic, to) = key_ic(ip, w);
         let of = &*regs.add(b_of(w));
@@ -582,14 +660,37 @@ ops! {
                 caller.note_call(pc - 1, (nargs != 0).then(|| &*slot.add(1)));
             }
         }
-        if !super::enter_quick(&mut *s.lang, &mut *s.th, c, slot, nargs, c_of(w) as i32 - 1, Some((caller, pc)), s.eager) {
-            return ip;
+        let want = c_of(w) as i32 - 1;
+        if !super::enter_quick::<L, false>(&mut *s.lang, &mut *s.th, c, slot, nargs, want, Some((caller, pc)), s.eager) {
+            return call_code(ip, regs, consts, st);
         }
         let p = &(*c).proto;
         go(c, p.code.as_ptr(), slot.add(1), st)
     }
+    /// A call of a function that has native code.
+    #[inline(never)]
+    call_code(ip, regs, _consts, st, w) {
+        #[cfg(feature = "jit")]
+        {
+            let (s, slot, want) = (&mut *st, regs.add(a_of(w)), c_of(w) as i32 - 1);
+            let Callee::Closure(c) = L::callee(&*slot) else { return ip };
+            let (c, caller) = (c as *const Closure<L>, &*s.proto);
+            let at = Some((caller, ip.add(1).offset_from(caller.code.as_ptr()) as usize));
+            if super::enter_quick::<L, true>(&mut *s.lang, &mut *s.th, c, slot, b_of(w) - 1, want, at, s.eager) {
+                return match super::super::jit::run(&mut *s.lang, &mut *s.th, 0) {
+                    Outcome::Returned(..) if (&(*s.th).frames).len() != s.stop => go_back(st),
+                    out => {
+                        s.out = Some(out);
+                        ip
+                    }
+                };
+            }
+        }
+        let _ = (regs, st, w);
+        ip
+    }
     call_native(ip, regs, consts, st, w) {
-        if L::MATH || L::NATIVE_LEAVES || L::EACH {
+        if L::MATH || L::NATIVE_LEAVES || L::EACH || L::RAW_ENTRIES {
             let (s, slot) = (&mut *st, regs.add(a_of(w)));
             let (th, p) = (&mut *s.th, &*s.proto);
             let last = ip.offset_from(p.code.as_ptr()) as usize;
@@ -624,18 +725,27 @@ ops! {
         let hi = (f.extent as usize).max(th.top.min(th.stack.len()));
         let from = src.offset_from(th.stack.as_ptr()) as usize;
         th.top = f.func as usize + super::ret_move(th, from, n, f.func as usize, f.want, hi);
-        let g = th.frames.last().unwrap_unchecked();
-        let (cl, to) = (g.closure, th.stack.as_mut_ptr().add(g.base as usize));
-        let p = &(*cl).proto;
-        let back = p.code.as_ptr().add(g.pc as usize);
-        #[cfg(feature = "jit")]
-        if L::KIND_FEEDBACK && s.feedback {
-            let call = *back.sub(1);
-            if op_of(call) == Op::Call as u8 && c_of(call) == 2 {
-                p.jit.note_kind::<L>(g.pc as usize - 1, &*to.add(a_of(call)));
-            }
+        go_back(st)
+    }
+
+    /// An extension op that needs no frame.
+    ext(ip, regs, consts, st, w) {
+        if !L::EXT_FAST && !L::EXT_LEAF {
+            return ip;
         }
-        go(cl, back, to, st)
+        let s = &mut *st;
+        let (lang, p, len) = (&mut *s.lang, &*s.proto, L::ext_len(op_of(w), w).max(1));
+        let insn = Insn {
+            word: w,
+            aux: if len > 1 { *ip.add(1) } else { 0 },
+            aux2: if len > 2 { *ip.add(2) } else { 0 },
+            len: len as u8,
+        };
+        let fast = L::EXT_FAST && (lang.ext_fast_for(&insn, regs, consts) || lang.ext_fast_state(s.th as usize, &insn, regs));
+        if !fast && !(L::EXT_LEAF && lang.ext_leaf(p, ip.offset_from(p.code.as_ptr()) as usize, &insn, regs)) {
+            return ip;
+        }
+        next(ip.add(len), regs, consts, st)
     }
 
     push_handler(ip, regs, consts, st, w) {
@@ -665,7 +775,10 @@ impl<L: Lang> Table<L> {
         t[Op::LoadBool as usize] = load_bool::<L>;
         t[Op::LoadNil as usize] = load_nil::<L>;
         t[Op::GetUpval as usize] = get_upval::<L>;
-        t[Op::GetUpvalCell as usize] = get_upval_cell::<L>;
+        t[Op::GetUpvalCell as usize] = get_cell::<L, true>;
+        t[Op::GetCell as usize] = get_cell::<L, false>;
+        t[Op::SetUpvalCell as usize] = set_upval_cell::<L>;
+        t[Op::SetCell as usize] = set_cell::<L>;
         t[Op::Add as usize] = arith::<L, 0, false>;
         t[Op::Sub as usize] = arith::<L, 1, false>;
         t[Op::Mul as usize] = arith::<L, 2, false>;
@@ -710,6 +823,11 @@ impl<L: Lang> Table<L> {
         t[Op::Return as usize] = ret::<L>;
         t[Op::PushHandler as usize] = push_handler::<L>;
         t[Op::PopHandler as usize] = pop_handler::<L>;
+        let mut op = EXT_BASE as usize;
+        while op < 256 {
+            t[op] = ext::<L>;
+            op += 1;
+        }
         t
     };
 }

@@ -592,7 +592,7 @@ fn conversions_match_the_interpreter() {
         (ToUintSat, Type::F64, Type::I32, &floats),
         (ToSintSat, Type::F64, Type::I64, &floats),
         (ToUintSat, Type::F64, Type::I64, &floats),
-        (ToJsInt32, Type::F64, Type::I32, &floats),
+        (ToInt32Modulo, Type::F64, Type::I32, &floats),
         (Bitcast, Type::I64, Type::F64, &wide),
         (Bitcast, Type::F64, Type::I64, &floats),
         (Bitcast, Type::I32, Type::F32, &ints),
@@ -1154,7 +1154,7 @@ mod calls {
 #[test]
 fn js_int32_handles_every_double() {
     let f = build(&[Type::F64], &[Type::I32], |b, a| {
-        vec![b.convert(ConvOp::ToJsInt32, Type::I32, a[0])]
+        vec![b.convert(ConvOp::ToInt32Modulo, Type::I32, a[0])]
     });
     let mut vals = f64s();
     vals.extend(
@@ -1178,7 +1178,7 @@ fn js_int32_handles_every_double() {
     check(&f, &cases);
     // With the result live across other float work (the slow path must keep d0-d5 intact).
     let f = build(&[Type::F64, Type::F64, Type::F64], &[Type::F64], |b, a| {
-        let i = b.convert(ConvOp::ToJsInt32, Type::I32, a[0]);
+        let i = b.convert(ConvOp::ToInt32Modulo, Type::I32, a[0]);
         let x = b.convert(ConvOp::FromSint, Type::F64, i);
         let y = b.binary(BinaryOp::Fmul, a[1], a[2]);
         let z = b.binary(BinaryOp::Fadd, x, y);
@@ -1222,14 +1222,14 @@ fn armv6_code_avoids_armv7_instructions() {
         let s = b.binary(BinaryOp::Iadd, k, c);
         let sig = Signature::new(vec![Type::I32], vec![Type::I32]);
         let callee = b.func.import_function(sig, 9);
-        b.call_fn(callee, &[s])
+        b.call_fn(callee, &[s]).to_vec()
     });
     let atomic = build(&[Type::I64, Type::I32, Type::I32], &[Type::I32], |b, p| {
         let sig = crate::atomics::signature(crate::atomics::COMPARE_EXCHANGE32).unwrap();
         let intrinsic = b
             .func
             .import_function(sig, crate::atomics::COMPARE_EXCHANGE32);
-        b.call_fn(intrinsic, &p[..3])
+        b.call_fn(intrinsic, &p[..3]).to_vec()
     });
     let v7_only = |w: u32| {
         w & 0x0fb0_0000 == 0x0300_0000 // movw, movt
@@ -1325,7 +1325,7 @@ fn atomics_are_inline_and_sequentially_consistent() {
             let sig = crate::atomics::signature(id).unwrap();
             let count = sig.params.len();
             let intrinsic = b.func.import_function(sig, id);
-            b.call_fn(intrinsic, &p[..count])
+            b.call_fn(intrinsic, &p[..count]).to_vec()
         });
         let compiled = compile(&f, &host()).unwrap();
         assert!(

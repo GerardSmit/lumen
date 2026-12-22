@@ -7,7 +7,9 @@ use lumen_host::time::Instant;
 use std::io::{Read, Write};
 
 use lumen_js::embed::{JsFunction, OpError};
-use lumen_bind::NativeError;
+use lumen_bind::{Caps, NativeError};
+use lumen_host::sysfs;
+use lumen_os::FsError;
 use lumen_host::{
     CompletionSender, Ctx, Engine, Extension, OpState, RealmProcess, TaskId, TaskRegistry, Value,
 };
@@ -46,7 +48,10 @@ pub(crate) fn install_data_props(
     // Windows entries and get the same filter.
     let (args, vars): (Vec<String>, Vec<(String, String)>) = match embedded {
         Some((argv, env)) => (argv.to_vec(), public_environment(env.iter().cloned())),
-        None => (startup_args().to_vec(), public_environment(std::env::vars())),
+        None if ctx.access().caps().contains(Caps::SYSTEM) => {
+            (startup_args().to_vec(), public_environment(std::env::vars()))
+        }
+        None => (startup_args().to_vec(), Vec::new()),
     };
     let argv0_str = args.first().cloned().unwrap_or_else(|| "lumen".to_string());
     let argv: Vec<Value> = args.into_iter().map(Value::from_string).collect();
@@ -86,7 +91,7 @@ pub(crate) fn install_data_props(
     let _ = ctx.set_member(
         &process,
         "pid",
-        Value::Num(lumen_host::sysfs::process_id() as f64),
+        Value::Num(sysfs::process_id() as f64),
     );
     // Node's architecture names, not Rust's (native addons resolve their platform binary by these).
     let arch = match arch_name {
@@ -347,6 +352,12 @@ fn uv_errno(code: &str) -> i32 {
     lumen_os::uv::errno(code).unwrap_or(-4094)
 }
 
+fn chdir_error(dir: &str, e: FsError) -> NativeError {
+    NativeError::runtime(format!("{}: chdir '{dir}': {}", e.code(), e.message()))
+        .with_code(e.code())
+        .with_prop("errno", uv_errno(e.code()))
+}
+
 /// Node's `kill` failure: `Error: kill ESRCH` with `code`, `errno` and `syscall`.
 fn kill_error(code: &str, errno: i32) -> NativeError {
     NativeError::runtime(format!("kill {code}"))
@@ -372,8 +383,13 @@ fn kill_child_realm(ctx: &mut Ctx, pid: i32, signal: i32) -> Option<Result<(), N
     })
 }
 
-/// Node's error for a failed identity change: `Error: EPERM, Operation not permitted` with
-/// `code`, `errno` and `syscall`.
+fn require(ctx: &Ctx, needs: Caps) -> Result<(), NativeError> {
+    if ctx.access().caps().contains(needs) {
+        Ok(())
+    } else {
+        Err(NativeError::denied(needs))
+    }
+}
 
 #[lumen_bind::module(name = "process")]
 mod process_ns {
@@ -381,13 +397,7 @@ mod process_ns {
 
     #[op(name = "cwd")]
     fn op_cwd(ctx: &mut Ctx) -> Result<String, NativeError> {
-        if let Some(realm) = ctx.op_state().get::<RealmProcess>() {
-            return Ok(realm.cwd.to_string_lossy().into_owned());
-        }
-        match std::env::current_dir() {
-            Ok(p) => Ok(p.to_string_lossy().into_owned()),
-            Err(e) => Err(NativeError::runtime(format!("cwd unavailable: {e}"))),
-        }
+        lumen_host::cwd(ctx).map_err(|e| NativeError::runtime(format!("cwd unavailable: {e}")))
     }
 
     #[op(name = "exit", coerce)]
@@ -528,27 +538,22 @@ mod proc_internal {
     /// no FFI. Throws with the OS error on failure (matching `process.chdir`).
     #[op(name = "chdir", coerce)]
     fn op_chdir(ctx: &mut Ctx, dir: String) -> Result<(), NativeError> {
+        let files = ctx.access().files().clone();
         if let Some(realm) = ctx.host_mut::<RealmProcess>() {
             let target = realm.resolve(&dir);
-            return match lumen_host::canonicalize(&target) {
-                Ok(path) if lumen_host::sysfs::is_dir(&path) => {
+            let found = sysfs::with_files(&files, || {
+                lumen_host::canonicalize(&target).map(|path| sysfs::is_dir(&path).then_some(path))
+            });
+            return match found {
+                Ok(Some(path)) => {
                     realm.cwd = path;
                     Ok(())
                 }
-                Ok(_) => Err(NativeError::runtime(format!("ENOTDIR: chdir '{dir}'"))),
-                Err(e) => Err(NativeError::runtime(format!("ENOENT: chdir '{dir}': {e}"))),
+                Ok(None) => Err(chdir_error(&dir, FsError("ENOTDIR"))),
+                Err(e) => Err(chdir_error(&dir, e.into())),
             };
         }
-        match std::env::set_current_dir(&dir) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let err = NativeError::runtime(format!("chdir '{dir}': {e}"));
-                Err(match e.raw_os_error() {
-                    Some(errno) => err.with_prop("errno", -errno),
-                    None => err,
-                })
-            }
-        }
+        files.chdir(&dir).map_err(|e| chdir_error(&dir, e))
     }
 
     /// `process.abort()` — terminate immediately (SIGABRT, core dump where enabled). `std::process::abort`
@@ -570,8 +575,11 @@ mod proc_internal {
             return result;
         }
         // The realm's own pid is the host's, and 0 / negative pids reach the host's process group.
-        if pid <= 0 || pid as u32 == lumen_host::sysfs::process_id() {
+        if pid <= 0 || pid as u32 == sysfs::process_id() {
             refuse_in_realm(ctx, "process.kill of the host process")?;
+        }
+        if pid <= 0 || pid as u32 != sysfs::process_id() {
+            require(ctx, Caps::PROCESS)?;
         }
         os_kill(ctx, pid, sig)
     }
@@ -605,29 +613,33 @@ mod proc_internal {
     /// mask through `umask(2)`. Returns the previous mask. Unix-only; returns 0 off unix.
     #[op(name = "umask", coerce)]
     fn op_umask(ctx: &mut Ctx, mask: Option<f64>) -> Result<f64, NativeError> {
+        if mask.is_some() {
+            require(ctx, Caps::SYSTEM)?;
+        }
         os::umask(ctx, mask)
     }
 
     // Process-identity getters. POSIX-only; off unix they return `undefined` and the process.js wiring
     // leaves `process.getuid` &c. undefined, matching Node (which does not define them on Windows).
+    // So does a runtime without `Caps::SYSTEM`.
     #[op(name = "getuid")]
-    fn op_getuid() -> Option<f64> {
-        os::getuid()
+    fn op_getuid(ctx: &mut Ctx) -> Option<f64> {
+        require(ctx, Caps::SYSTEM).ok().and_then(|()| os::getuid())
     }
 
     #[op(name = "geteuid")]
-    fn op_geteuid() -> Option<f64> {
-        os::geteuid()
+    fn op_geteuid(ctx: &mut Ctx) -> Option<f64> {
+        require(ctx, Caps::SYSTEM).ok().and_then(|()| os::geteuid())
     }
 
     #[op(name = "getgid")]
-    fn op_getgid() -> Option<f64> {
-        os::getgid()
+    fn op_getgid(ctx: &mut Ctx) -> Option<f64> {
+        require(ctx, Caps::SYSTEM).ok().and_then(|()| os::getgid())
     }
 
     #[op(name = "getegid")]
-    fn op_getegid() -> Option<f64> {
-        os::getegid()
+    fn op_getegid(ctx: &mut Ctx) -> Option<f64> {
+        require(ctx, Caps::SYSTEM).ok().and_then(|()| os::getegid())
     }
 
     #[op(name = "getppid")]
@@ -635,7 +647,7 @@ mod proc_internal {
         os::getppid()
     }
 
-    #[op(name = "execve", coerce)]
+    #[op(name = "execve", coerce, needs(process))]
     fn op_execve(
         ctx: &mut Ctx,
         path: String,
@@ -645,52 +657,52 @@ mod proc_internal {
         os::execve(ctx, &path, &argv, &env)
     }
 
-    #[op(name = "setuid", coerce)]
+    #[op(name = "setuid", coerce, needs(system))]
     fn op_setuid(ctx: &mut Ctx, id: f64) -> Result<(), NativeError> {
         os::setuid(ctx, id as u32)
     }
 
-    #[op(name = "seteuid", coerce)]
+    #[op(name = "seteuid", coerce, needs(system))]
     fn op_seteuid(ctx: &mut Ctx, id: f64) -> Result<(), NativeError> {
         os::seteuid(ctx, id as u32)
     }
 
-    #[op(name = "setgid", coerce)]
+    #[op(name = "setgid", coerce, needs(system))]
     fn op_setgid(ctx: &mut Ctx, id: f64) -> Result<(), NativeError> {
         os::setgid(ctx, id as u32)
     }
 
-    #[op(name = "setegid", coerce)]
+    #[op(name = "setegid", coerce, needs(system))]
     fn op_setegid(ctx: &mut Ctx, id: f64) -> Result<(), NativeError> {
         os::setegid(ctx, id as u32)
     }
 
-    #[op(name = "getgroups")]
+    #[op(name = "getgroups", needs(system))]
     fn op_getgroups(ctx: &mut Ctx) -> Result<Vec<f64>, NativeError> {
         os::getgroups(ctx)
     }
 
-    #[op(name = "setgroups", coerce)]
+    #[op(name = "setgroups", coerce, needs(system))]
     fn op_setgroups(ctx: &mut Ctx, groups: String) -> Result<(), NativeError> {
         os::setgroups(ctx, &groups)
     }
 
-    #[op(name = "initgroups", coerce)]
+    #[op(name = "initgroups", coerce, needs(system))]
     fn op_initgroups(ctx: &mut Ctx, user: String, group: f64) -> Result<(), NativeError> {
         os::initgroups(ctx, &user, group as u32)
     }
 
-    #[op(name = "uidOf", coerce)]
+    #[op(name = "uidOf", coerce, needs(system))]
     fn op_uid_of(name: String) -> Option<f64> {
         os::uid_of(&name)
     }
 
-    #[op(name = "gidOf", coerce)]
+    #[op(name = "gidOf", coerce, needs(system))]
     fn op_gid_of(name: String) -> Option<f64> {
         os::gid_of(&name)
     }
 
-    #[op(name = "userNameOf", coerce)]
+    #[op(name = "userNameOf", coerce, needs(system))]
     fn op_user_name_of(uid: f64) -> Option<String> {
         os::user_name_of(uid as u32)
     }
@@ -768,77 +780,12 @@ mod proc_internal {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn os_kill(_ctx: &mut Ctx, pid: i32, sig: i32) -> Result<(), NativeError> {
     match lumen_os::proc::kill(pid, sig) {
         Ok(()) => Ok(()),
         Err(e) => Err(kill_error(e.code(), uv_errno(e.code()))),
     }
-}
-
-/// `process.kill` on Windows, as libuv's `uv_kill`: signal 0 checks the process is alive;
-/// SIGTERM, SIGKILL, SIGINT and SIGQUIT terminate it (exit code 1); other signals are ENOSYS.
-#[cfg(windows)]
-fn os_kill(ctx: &mut Ctx, pid: i32, sig: i32) -> Result<(), NativeError> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-        fn TerminateProcess(process: isize, code: u32) -> i32;
-        fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
-    }
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const STILL_ACTIVE: u32 = 259;
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_INVALID_PARAMETER: i32 = 87;
-
-    if !matches!(sig, 0 | 2 | 3 | 9 | 15) {
-        return Err(kill_error("ENOSYS", uv_errno("ENOSYS")));
-    }
-    if pid < 0 {
-        return Err(kill_error("EINVAL", uv_errno("EINVAL")));
-    }
-    let os_error = |_ctx: &mut Ctx, e: i32| match e {
-        ERROR_INVALID_PARAMETER => kill_error("ESRCH", uv_errno("ESRCH")),
-        ERROR_ACCESS_DENIED => kill_error("EPERM", uv_errno("EPERM")),
-        _ => kill_error("UNKNOWN", uv_errno("UNKNOWN")),
-    };
-    // pid 0 means this process, as in libuv.
-    let pid = if pid == 0 {
-        lumen_host::sysfs::process_id()
-    } else {
-        pid as u32
-    };
-    let access = PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION | SYNCHRONIZE;
-    // SAFETY: plain Win32 calls; the handle is closed on every path below.
-    let handle = unsafe { OpenProcess(access, 0, pid) };
-    if handle == 0 {
-        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        return Err(os_error(ctx, e));
-    }
-    let mut status = 0u32;
-    // SAFETY: `handle` is open; `status` is a valid out pointer.
-    let alive = unsafe { GetExitCodeProcess(handle, &mut status) } != 0 && status == STILL_ACTIVE;
-    let result = if sig == 0 {
-        if alive {
-            Ok(())
-        } else {
-            Err(kill_error("ESRCH", uv_errno("ESRCH")))
-        }
-    } else if !alive {
-        Err(kill_error("ESRCH", uv_errno("ESRCH")))
-    // SAFETY: `handle` is open with PROCESS_TERMINATE.
-    } else if unsafe { TerminateProcess(handle, 1) } != 0 {
-        Ok(())
-    } else {
-        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        Err(os_error(ctx, e))
-    };
-    // SAFETY: `handle` came from OpenProcess and is not used afterwards.
-    unsafe { CloseHandle(handle) };
-    result
 }
 
 #[cfg(not(any(unix, windows)))]

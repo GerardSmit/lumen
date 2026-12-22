@@ -5,9 +5,8 @@ running **unmodified** on the lumen runtime.
 
 Unlike the Hono example (which is web-standard `Request`/`Response`), Express is built on Node's
 `http.createServer` and the `req`/`res` stream objects, and pulls in a deep dependency tree. lumen
-runs it through its `node:http` compatibility layer, which bridges to the `Lumen.serve` HTTP
-server — so `app.listen(3000)` binds a real socket and `curl localhost:3000` works like any Node
-server.
+runs it on its `node:http`, which is Node's own HTTP library over lumen's `node:net` sockets, so
+`app.listen(3000)` binds a real socket and `curl localhost:3000` works like any Node server.
 
 ## What it exercises
 
@@ -46,11 +45,3 @@ curl -i -X OPTIONS localhost:3000/ -H 'Origin: http://example.com' \
 
 - `app.js` — the Express app (routes, middleware).
 - `server.js` — `app.listen(port)`.
-
-## Known limits
-
-The `node:` layer targets the common server path, not 100% of Node. Notably: no `zlib`, so a
-gzip/deflate-encoded request or response body is unsupported (identity encoding works); the
-`node:http` **client** (`http.request`) isn't implemented (use the global `fetch`); and there's no
-TLS, so `https` can't terminate. See the checklists at the top of each `crates/lumen-node/src/js/`
-module for specifics.

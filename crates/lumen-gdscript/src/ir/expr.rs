@@ -54,7 +54,7 @@ impl Lower<'_> {
     pub fn expr_to(&mut self, e: &Expr, dst: Reg) -> Result<Ty, String> {
         self.at(e.line, e.col);
         if matches!(e.kind, ExprKind::Unary(..) | ExprKind::Binary(..) | ExprKind::Ternary { .. } | ExprKind::Call { .. } | ExprKind::Attr { .. } | ExprKind::Ident(_)) {
-            if let Some((c, t)) = self.fold(e, 0).as_ref().and_then(super::fold::scalar) {
+            if let Some((c, t)) = self.constant(e) {
                 self.b().constant(dst, c);
                 return Ok(t);
             }

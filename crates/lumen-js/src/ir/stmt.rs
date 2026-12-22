@@ -6,6 +6,7 @@ use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, OBJECT, TYPE};
 use lumen_vm::ir::{Args, Arith, Cleanup, Compare, Const, Ending, Label, Op, Over, Reg, Results};
 
 use super::function::{name_of, Compiler, Kind, Place, Res, Role, Target};
+use super::expr::Target as Assigned;
 use super::scope::{self, id, names_in, Id, Opens, DEFAULT, WITH};
 use crate::ast::*;
 
@@ -42,7 +43,12 @@ impl Compiler<'_> {
             Stmt::Empty | Stmt::Import(_) | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } => {}
             Stmt::Return(Some(e)) if self.tail_calls() => self.temporary(|c| c.tail(e))?,
             Stmt::Return(e) => self.temporary(|c| {
-                let value = e.as_ref().map(|e| c.operand(e, &[])).transpose()?;
+                let mut value = e.as_ref().map(|e| c.operand(e, &[])).transpose()?;
+                if let (Some(src), true, true) = (value, c.f().generator, c.f().asynchronous) {
+                    let dst = c.reg();
+                    c.emit(Op::Await { dst, src });
+                    value = Some(dst);
+                }
                 c.return_(value)
             })?,
             Stmt::Throw(e) => self.temporary(|c| {
@@ -107,6 +113,7 @@ impl Compiler<'_> {
             Stmt::With { obj, body } => self.temporary(|c| {
                 let holder = c.reg();
                 c.expr(obj, holder)?;
+                c.emit(Op::library(holder, I::ToObject, [holder]));
                 let at = id(Opens::With, obj);
                 c.open(at);
                 c.declare_value(at, WITH, holder)?;
@@ -253,17 +260,26 @@ impl Compiler<'_> {
                 if self.own(name).is_none() { self.declare_unset(name, kind)?; }
                 self.initialize(name, kind, src)
             }
-            (Pattern::Ident(name), None) => self.temporary(|c| {
-                let target = c.variable(name)?;
-                c.put(&target, src)
-            }),
-            (Pattern::Member(e), _) => self.temporary(|c| {
-                let target = c.target(e, &[])?;
+            (Pattern::Member(e), _) if matches!(**e, Expr::Array(_) | Expr::Object(_)) => {
+                let pattern = crate::parser::destructuring_target(e).ok_or("an invalid destructuring target")?;
+                self.bind_pattern(&pattern, src, declares)
+            }
+            (Pattern::Ident(_), None) | (Pattern::Member(_), _) => self.temporary(|c| {
+                let target = c.assigned_target(pattern, None)?.ok_or("a pattern without a target")?;
                 c.put(&target, src)
             }),
             (Pattern::Object(o), _) => self.temporary(|c| c.bind_object(o, src, declares)),
             (Pattern::Array(elems), _) => self.temporary(|c| c.bind_array(elems, src, declares)),
         }
+    }
+
+    /// What an assignment to `pattern` writes, which is found before the value is.
+    fn assigned_target(&mut self, pattern: &Pattern, declares: Option<DeclKind>) -> Res<Option<Assigned>> {
+        Ok(match (pattern, declares) {
+            (Pattern::Member(e), None) => Some(self.written(e, &[])?),
+            (Pattern::Ident(name), None) => Some(self.assigned(name)?),
+            _ => None,
+        })
     }
 
     fn bind_object(&mut self, o: &ObjectPat, src: Reg, declares: Option<DeclKind>) -> Res {
@@ -275,10 +291,7 @@ impl Compiler<'_> {
         for p in &o.props {
             let key = self.property_key(&p.key)?;
             self.temporary(|c| {
-                let target = match (&p.value, declares) {
-                    (Pattern::Member(e), None) => Some(c.target(e, &[])?),
-                    _ => None,
-                };
+                let target = c.assigned_target(&p.value, declares)?;
                 let value = c.reg();
                 c.emit(match &key {
                     Ok(name) => Op::GetField { dst: value, on: src, name: name.into(), called: false },
@@ -317,10 +330,7 @@ impl Compiler<'_> {
                     ArrayPatElem::Elem { pattern, default } => (pattern, default.as_ref(), false),
                     ArrayPatElem::Rest(pattern) => (pattern, None, true),
                 };
-                let target = match (pattern, declares) {
-                    (Pattern::Member(e), None) => Some(c.target(e, &[])?),
-                    _ => None,
-                };
+                let target = c.assigned_target(pattern, declares)?;
                 let value = c.reg();
                 if rest {
                     c.emit(Op::New { dst: value, kind: LIST, items: vec![] });
@@ -404,10 +414,10 @@ impl Compiler<'_> {
 
     /// Whether a call a `return` gives the value of replaces this function's frame: in strict code
     /// that is not a constructor, a generator or asynchronous, with nothing open that the return
-    /// would have to pass.
+    /// would have to pass, unless the host has no tail calls.
     fn tail_calls(&mut self) -> bool {
         let f = self.f();
-        let plain = f.strict && !f.generator && !f.asynchronous && !f.root && f.ending.is_none() && f.role == Role::Plain;
+        let plain = crate::tail_calls_enabled() && f.strict && !f.generator && !f.asynchronous && !f.root && f.ending.is_none() && f.role == Role::Plain;
         plain && self.b().returns_plainly()
     }
 
@@ -416,13 +426,18 @@ impl Compiler<'_> {
         match e {
             Expr::Paren(e) => self.tail(e),
             Expr::Call { callee, args, optional, pos }
-                if !args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) && !special_callee(callee) =>
+                if !args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) && !self.special_callee(callee)? =>
             {
                 let later: Vec<&Expr> = args.iter().filter_map(|a| match a { ArrayElem::Item(e) => Some(e), _ => None }).collect();
                 let (callee, receiver) = self.callee(callee, &later)?;
                 if *optional { self.link(callee)?; }
                 let args = self.items(args)?;
                 self.position(*pos);
+                self.emit(Op::TailCall { callee, receiver: Some(receiver), args: args.into() });
+                Ok(())
+            }
+            Expr::TaggedTemplate { tag, quasis, subs, .. } => {
+                let (callee, receiver, args) = self.tagged_call(tag, quasis, subs)?;
                 self.emit(Op::TailCall { callee, receiver: Some(receiver), args: args.into() });
                 Ok(())
             }
@@ -545,17 +560,47 @@ impl Compiler<'_> {
             self.open(at);
             self.declare_early(at, &names)?;
         }
+        let disposes = match init {
+            Some(ForInit::VarDecl { kind: DeclKind::Using, .. }) => Some(false),
+            Some(ForInit::VarDecl { kind: DeclKind::AwaitUsing, .. }) => Some(true),
+            _ => None,
+        };
+        self.disposing_kinds(disposes, |c| c.rounds(labels, init, &names, test, update, body))?;
+        if at.is_some() { self.scopes().pop(); }
+        Ok(())
+    }
+
+    /// The loop of [`Self::counted`], in the scope of the variables that it declares.
+    #[allow(clippy::too_many_arguments)]
+    fn rounds(
+        &mut self, labels: Vec<String>, init: Option<&ForInit>, names: &[(String, DeclKind)], test: Option<&Expr>, update: Option<&Expr>, body: &Stmt,
+    ) -> Res {
         match init {
             Some(ForInit::VarDecl { kind, decls }) => self.declarations(*kind, decls)?,
             Some(ForInit::Expr(e)) => self.effect(e)?,
             None => {}
         }
+        // Closures made in one round keep the variables of that round, and those made before the first
+        // round keep variables that no round has.
+        let made = |e: &Expr| crate::ast::any(e, &mut |e| matches!(e, Expr::Func(_) | Expr::Class(_)));
+        if let Some(ForInit::VarDecl { decls, .. }) = init {
+            let plain = |(p, v): &(Pattern, Option<Expr>)| matches!(p, Pattern::Ident(_)) && !v.as_ref().is_some_and(made);
+            if !decls.iter().all(plain) { self.next_round(names)?; }
+        }
         let (head, next, end) = (self.b().here(), self.b().label(), self.b().label());
         if let Some(test) = test { self.jump_if(test, false, end)?; }
         self.targets(labels, end, Some(next), true, |c| c.branch(body))?;
         self.b().bind(next);
-        // Closures made in one round keep the variables of that round.
-        for (name, _) in &names {
+        self.next_round(names)?;
+        if let Some(update) = update { self.effect(update)?; }
+        self.b().jump(head);
+        self.b().bind(end);
+        Ok(())
+    }
+
+    /// Give the variables of a loop to a new round.
+    fn next_round(&mut self, names: &[(String, DeclKind)]) -> Res {
+        for (name, _) in names {
             if let Some(Place::Cell(cell)) = self.own(name).map(|v| v.place) {
                 self.temporary(|c| {
                     let value = c.reg();
@@ -565,10 +610,6 @@ impl Compiler<'_> {
                 })?;
             }
         }
-        if let Some(update) = update { self.effect(update)?; }
-        self.b().jump(head);
-        self.b().bind(end);
-        if at.is_some() { self.scopes().pop(); }
         Ok(())
     }
 
@@ -684,7 +725,7 @@ impl Compiler<'_> {
 
     // Resources.
 
-    fn disposing(&mut self, body: &[Stmt], run: impl FnOnce(&mut Self) -> Res) -> Res {
+    pub(super) fn disposing(&mut self, body: &[Stmt], run: impl FnOnce(&mut Self) -> Res) -> Res {
         let kinds: Vec<_> = scope::lexical_names(body).into_iter().map(|(_, k)| k).collect();
         let waits = kinds.contains(&DeclKind::AwaitUsing);
         self.disposing_kinds((waits || kinds.contains(&DeclKind::Using)).then_some(waits), run)
@@ -697,24 +738,168 @@ impl Compiler<'_> {
         self.emit(Op::New { dst: list, kind: LIST, items: vec![] });
         let outer = self.f().resources.replace(list);
         self.finally(run, |c, kind, value| {
-            let (failed, result, one) = (c.reg(), c.reg(), c.reg());
+            let (failed, error, one, end) = (c.reg(), c.reg(), c.reg(), c.b().label());
+            c.b().copy(error, value);
             c.constant(one, Const::Num(Ending::FAILED));
             c.emit(Op::Compare { dst: failed, op: Compare::Strict, lhs: kind, rhs: one });
-            c.helper(if waits { "__disposeAsync" } else { "__dispose" }, &[list, failed, value], result);
-            if waits { c.emit(Op::Await { dst: result, src: result }); }
-            Ok(())
+            c.b().branch(failed, false, end);
+            // The end of a generator that is closed is no error that another one could suppress.
+            c.emit(Op::library(failed, I::IsClosing, [value]));
+            c.emit(Op::Truth { dst: failed, src: failed, negate: true });
+            c.b().bind(end);
+            c.dispose(list, failed, error, waits)
         })?;
         self.f().resources = outer;
         Ok(())
     }
 
+    /// Add `value` to the resources of the block: three elements of the list, the value, the method
+    /// that disposes it (nil for none) and how.
     fn dispose_later(&mut self, value: Reg, kind: DeclKind) -> Res {
         let list = self.f().resources.ok_or("a resource outside a block")?;
+        let waits = kind == DeclKind::AwaitUsing;
         self.temporary(|c| {
-            let (waits, unused) = (c.reg(), c.reg());
-            c.constant(waits, Const::Bool(kind == DeclKind::AwaitUsing));
-            c.helper("__use", &[list, value, waits], unused);
+            let at = c.b().regs(3);
+            let (method, how) = (at + 1, at + 2);
+            let (missing, found, bad, end) = (c.b().label(), c.b().label(), c.b().label(), c.b().label());
+            c.b().copy(at, value);
+            c.emit(Op::BranchNil { test: value, when: true, empty: true, to: missing });
+            c.check_object(value)?;
+            for (symbol, disposal) in [("asyncDispose", Disposal::Awaited), ("dispose", if waits { Disposal::Settled } else { Disposal::Plain })] {
+                if !waits && symbol == "asyncDispose" { continue; }
+                c.constant(how, disposal.number());
+                c.constant(method, super::symbol(symbol));
+                c.emit(Op::GetIndex { dst: method, on: value, key: method });
+                c.emit(Op::BranchNil { test: method, when: false, empty: true, to: found });
+            }
+            c.b().jump(bad);
+            c.b().bind(found);
+            let (name, other, callable) = (c.reg(), c.reg(), c.b().label());
+            c.emit(Op::library(name, I::TypeName, [method]));
+            c.constant(other, "function");
+            c.emit(Op::BranchCompare { op: Compare::Strict, lhs: name, rhs: other, when: true, to: callable });
+            c.b().bind(bad);
+            c.throw_new("TypeError", "the value of a using declaration has no dispose method")?;
+            c.b().bind(missing);
+            // Nothing to dispose; the end of the block still waits once.
+            if waits {
+                c.constant(method, Const::Nil);
+                c.constant(how, Disposal::Awaited.number());
+            } else {
+                c.b().jump(end);
+            }
+            c.b().bind(callable);
+            c.emit(Op::Append { to: list, items: Args::run(at, 3) });
+            c.b().bind(end);
             Ok(())
+        })
+    }
+
+    /// Dispose the resources in `list`, the last one first, and throw what went wrong: `error` when the
+    /// block `failed`, in the end with every later error around it.
+    fn dispose(&mut self, list: Reg, failed: Reg, error: Reg, waits: bool) -> Res {
+        let (at, zero, key, value, method, how) = (self.reg(), self.reg(), self.reg(), self.reg(), self.reg(), self.reg());
+        let (pending, awaited, kind) = (self.reg(), self.reg(), self.reg());
+        let (nil, caught) = (self.reg(), self.reg());
+        self.constant(zero, Const::Num(0.0));
+        self.constant(nil, Const::Nil);
+        self.constant(pending, Const::Bool(false));
+        self.constant(awaited, Const::Bool(false));
+        self.emit(Op::Length { dst: at, src: list });
+        let (head, end, catch) = (self.b().here(), self.b().label(), self.b().label());
+        self.emit(Op::BranchCompare { op: Compare::Lt, lhs: zero, rhs: at, when: false, to: end });
+        for part in [how, method, value] {
+            self.b().binary(at, Arith::Sub, at, Const::Num(1.0));
+            self.b().copy(key, at);
+            self.emit(Op::GetIndex { dst: part, on: list, key });
+        }
+        let is = |c: &mut Self, disposal: Disposal, when: bool, to: Label| {
+            c.constant(kind, disposal.number());
+            c.emit(Op::BranchCompare { op: Compare::Strict, lhs: how, rhs: kind, when, to });
+        };
+        if waits {
+            // A resource that was missing is waited for once, unless another one was.
+            let (ready, present) = (self.b().label(), self.b().label());
+            is(self, Disposal::Plain, false, ready);
+            self.wait_pending(pending, awaited, nil)?;
+            self.b().bind(ready);
+            self.b().branch_nil(method, false, present);
+            self.constant(pending, Const::Bool(true));
+            self.b().jump(head);
+            self.b().bind(present);
+        }
+        self.b().open_try(catch, caught);
+        let result = self.reg();
+        self.emit(Op::Call { callee: method, receiver: Some(value), args: Args::none(), results: Results::one(result) });
+        if waits {
+            let (plain, settled) = (self.b().label(), self.b().label());
+            is(self, Disposal::Plain, true, plain);
+            is(self, Disposal::Awaited, true, settled);
+            self.constant(result, Const::Nil);
+            self.b().bind(settled);
+            self.emit(Op::Await { dst: result, src: result });
+            self.constant(awaited, Const::Bool(true));
+            self.b().bind(plain);
+        }
+        self.b().close_try();
+        self.b().jump(head);
+        self.b().bind(catch);
+        if waits {
+            // The promise that stands for a method that does not wait is rejected before it is awaited.
+            let other = self.b().label();
+            is(self, Disposal::Settled, false, other);
+            self.emit(Op::Await { dst: nil, src: nil });
+            self.constant(nil, Const::Nil);
+            self.constant(awaited, Const::Bool(true));
+            self.b().bind(other);
+        }
+        let first = self.b().label();
+        self.b().branch(failed, false, first);
+        self.temporary(|c| {
+            let at = c.b().regs(4);
+            c.emit(Op::GetGlobal { dst: at, name: "SuppressedError".into(), optional: true });
+            c.b().branch_nil(at, true, first);
+            c.b().copy(at + 1, caught);
+            c.b().copy(at + 2, error);
+            c.constant(at + 3, "An error was suppressed during disposal.");
+            c.emit(Op::Construct { dst: caught, class: at, args: vec![at + 1, at + 2, at + 3] });
+            Ok(())
+        })?;
+        self.b().bind(first);
+        self.b().copy(error, caught);
+        self.constant(failed, Const::Bool(true));
+        self.b().jump(head);
+        self.b().bind(end);
+        if waits { self.wait_pending(pending, awaited, nil)?; }
+        let done = self.b().label();
+        self.b().branch(failed, false, done);
+        self.emit(Op::Throw { value: error, keeps_frames: true });
+        self.b().bind(done);
+        Ok(())
+    }
+
+    /// Wait once when that is `pending` and nothing was `awaited`.
+    fn wait_pending(&mut self, pending: Reg, awaited: Reg, nil: Reg) -> Res {
+        let skip = self.b().label();
+        self.b().branch(pending, false, skip);
+        self.b().branch(awaited, true, skip);
+        self.temporary(|c| {
+            let unused = c.reg();
+            c.emit(Op::Await { dst: unused, src: nil });
+            Ok(())
+        })?;
+        self.constant(pending, Const::Bool(false));
+        self.b().bind(skip);
+        Ok(())
+    }
+
+    /// Whether a call treats the callee apart from others: `super`, or the global `eval` or `Function`.
+    fn special_callee(&mut self, callee: &Expr) -> Res<bool> {
+        Ok(match callee {
+            Expr::Paren(e) => self.special_callee(e)?,
+            Expr::Super => true,
+            Expr::Ident(n) => matches!(n.as_str(), "eval" | "Function") && self.resolve(n)?.1.is_none(),
+            _ => false,
         })
     }
 
@@ -730,12 +915,28 @@ impl Compiler<'_> {
     }
 }
 
-/// A callee a call treats apart from others: `super`, or what may be the global `eval` or `Function`.
-fn special_callee(callee: &Expr) -> bool {
-    match callee {
-        Expr::Paren(e) => special_callee(e),
-        Expr::Super => true,
-        Expr::Ident(n) => n == "eval" || n == "Function",
-        _ => false,
+/// How the resource of a `using` declaration is disposed.
+#[derive(Clone, Copy)]
+enum Disposal {
+    /// Its method is called.
+    Plain,
+    /// What its method returns is awaited.
+    Awaited,
+    /// The same as if its method returned a promise for nothing, or one that is rejected.
+    Settled,
+}
+
+impl Disposal {
+    fn number(self) -> Const { Const::Num(f64::from(self as u8)) }
+}
+
+#[cfg(all(test, feature = "aot-dynamic"))]
+#[test]
+fn a_loop_head_can_be_any_target() {
+    for head in ["x", "o.a", "o[x]", "[x]", "[x, o.a = 1, ...y]", "{ x, a: o.a, ...y }", "[[x], { a: [y] }]"] {
+        for kind in ["of", "in"] {
+            let source = format!("var x, y, o = {{}};\nfor ({head} {kind} [[1]]) console.log(x);\nfunction f() {{ for ({head} {kind} [[1]]) return () => x; }}\nf();\n");
+            if let Err(why) = super::build(&[("input.js".into(), source.clone())], false, &|_| false) { panic!("{why}\n{source}"); }
+        }
     }
 }

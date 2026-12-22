@@ -457,7 +457,7 @@ pub mod time {
     /// clock_settime(clk_id, time)
     ///
     /// Set the time of the specified clock clk_id.
-    #[op(hint(py(text_signature = "")))]
+    #[op(hint(py(text_signature = "")), needs(system))]
     fn clock_settime(it: &mut Interp, clk_id: &Value, time: &Value) -> R<()> {
         let s = seconds_arg(it, time)?;
         set_clock(it, clk_id, (s * 1e9) as i128)
@@ -466,7 +466,7 @@ pub mod time {
     /// clock_settime_ns(clk_id, time)
     ///
     /// Set the time of the specified clock clk_id with nanoseconds.
-    #[op(hint(py(text_signature = "")))]
+    #[op(hint(py(text_signature = "")), needs(system))]
     fn clock_settime_ns(it: &mut Interp, clk_id: &Value, time: &Value) -> R<()> {
         let ns = it.index_of(time)?;
         set_clock(it, clk_id, ns as i128)

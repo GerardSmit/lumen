@@ -73,8 +73,9 @@ fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 3]> {
             | ExtJit::LeafRead { writes, .. } => [range(writes), NONE, NONE],
             ExtJit::Pass { reg, writes, .. } => [range(writes), (reg as usize, 1), NONE],
             ExtJit::Clear { reg, .. } | ExtJit::Store { reg, .. } => one(reg as usize),
-            ExtJit::Int32 { dst, .. } | ExtJit::Equal { dst, .. } | ExtJit::Int64 { dst, .. } | ExtJit::Move { dst, .. }
-            | ExtJit::ToNum { dst, .. } | ExtJit::I32 { dst, .. } => one(dst as usize),
+            ExtJit::Int32 { dst, .. } | ExtJit::Equal { dst, .. } | ExtJit::Int64 { dst, .. }
+            | ExtJit::Int64K { dst, .. } | ExtJit::Move { dst, .. }
+            | ExtJit::ToNum { dst, .. } | ExtJit::I32 { dst, .. } | ExtJit::Own { dst, .. } | ExtJit::Known { dst, .. } => one(dst as usize),
         });
     };
     Some(match op {
@@ -95,8 +96,8 @@ fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 3]> {
         Op::MoveTo => one(insn.aux as usize),
         Op::LoadNil => [(a, insn.b() + 1), NONE, NONE],
         Op::IterNext => [(a, 1), (insn.b() + 1, 1), (insn.c(), 1)],
-        // The window of a call goes to the callee.
-        Op::Call => [(a, usize::MAX / 2), NONE, NONE],
+        // The window of a call goes to the callee, and with it the receiver.
+        Op::Call => [(a, usize::MAX / 2), if L::CALL_RECEIVER && a > 0 { (a - 1, 1) } else { NONE }, NONE],
         _ => return None,
     })
 }
@@ -128,8 +129,13 @@ pub(in crate::bytecode) fn plain_regs<L: Lang>(lang: &L, p: &Proto<L>) -> Vec<bo
                 moves.push((i.a(), i.b()));
                 continue;
             }
-            // What the callee leaves behind its results is nil.
-            Some(Op::Call) if i.c() != 0 => w[0].1 = i.c() - 1,
+            // What the callee leaves behind its results, and of a receiver it takes, is nil.
+            Some(Op::Call) => {
+                w[1] = (0, 0);
+                if i.c() != 0 {
+                    w[0].1 = i.c() - 1;
+                }
+            }
             _ if lang.jit_plain(&i) => continue,
             _ => {}
         }

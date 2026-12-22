@@ -34,12 +34,12 @@ fn recv(rx: &mpsc::Receiver<Event>, what: &str) -> Event {
     }
 }
 
-/// Run `script` on a runtime from `build`, interrupt it from this thread after `after`, and time
-/// how long it takes to return and to drop.
+/// Run `script` on a runtime from `build`, interrupt it from this thread once `wait` returns, and
+/// time how long it takes to return and to drop.
 fn drive(
     build: impl FnOnce() -> Runtime + Send + 'static,
     script: String,
-    after: Duration,
+    wait: impl FnOnce(),
 ) -> Outcome {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
@@ -58,7 +58,7 @@ fn drive(
     let Event::Handle(handle) = recv(&rx, "startup") else {
         unreachable!()
     };
-    std::thread::sleep(after);
+    wait();
     assert!(
         matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "the scenario returned on its own before the interrupt"
@@ -82,7 +82,11 @@ fn check(name: &str, script: &str) {
 }
 
 fn check_after(name: &str, script: &str, after: Duration) {
-    let outcome = drive(Runtime::new, script.to_string(), after);
+    check_when(name, script, || std::thread::sleep(after));
+}
+
+fn check_when(name: &str, script: &str, wait: impl FnOnce()) {
+    let outcome = drive(Runtime::new, script.to_string(), wait);
     assert!(
         outcome.stop < STOP_WITHIN,
         "{name}: took {:?} to stop",
@@ -217,6 +221,15 @@ impl Heartbeat {
         std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0)
     }
 
+    /// Until the worker runs: a realm of an unoptimized build takes a while to start.
+    fn wait(&self) {
+        let deadline = Instant::now() + HARD_DEADLINE;
+        while self.size() == 0 {
+            assert!(Instant::now() < deadline, "the worker never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn path_literal(&self) -> String {
         format!("{:?}", self.0.to_string_lossy())
     }
@@ -248,7 +261,6 @@ fn heartbeat_worker(beat: &Heartbeat, body: &str) -> String {
 }
 
 fn assert_worker_stopped(beat: &Heartbeat) {
-    assert!(beat.size() > 0, "the worker never ran");
     std::thread::sleep(Duration::from_millis(300));
     let settled = beat.size();
     std::thread::sleep(Duration::from_millis(500));
@@ -258,10 +270,10 @@ fn assert_worker_stopped(beat: &Heartbeat) {
 #[test]
 fn a_busy_worker_is_interrupted() {
     let beat = Heartbeat::new("busy");
-    check_after(
+    check_when(
         "busy worker",
         &heartbeat_worker(&beat, "for (;;) beat();"),
-        Duration::from_millis(600),
+        || beat.wait(),
     );
     assert_worker_stopped(&beat);
 }
@@ -269,10 +281,10 @@ fn a_busy_worker_is_interrupted() {
 #[test]
 fn a_worker_waiting_on_a_timer_is_interrupted() {
     let beat = Heartbeat::new("timer");
-    check_after(
+    check_when(
         "idle worker",
         &heartbeat_worker(&beat, "beat(); setInterval(beat, 20);"),
-        Duration::from_millis(600),
+        || beat.wait(),
     );
     assert_worker_stopped(&beat);
 }
@@ -305,7 +317,7 @@ fn nested_workers_are_interrupted() {
            {{ eval: true }},
          );"
     );
-    check_after("nested workers", &script, Duration::from_millis(800));
+    check_when("nested workers", &script, || beat.wait());
     assert_worker_stopped(&beat);
 }
 
@@ -332,16 +344,48 @@ fn a_blocked_stdin_read_is_interrupted() {
             interrupt: Arc::new(AtomicBool::new(false)),
             live_object_limit: None,
             spawner: None,
+            access: lumen_os::access::Access::full(),
         })
     };
     let outcome = drive(
         build,
         "process.stdin.on('data', () => {});".to_string(),
-        Duration::from_millis(300),
+        || std::thread::sleep(Duration::from_millis(300)),
     );
     drop(keep_open);
     assert!(outcome.stop < STOP_WITHIN, "{:?}", outcome.stop);
     assert!(outcome.drop < DROP_WITHIN, "{:?}", outcome.drop);
+}
+
+#[test]
+fn an_interrupt_before_startup_stops_the_first_script() {
+    let build = || {
+        Runtime::new_embedded(Embedding {
+            argv: vec!["host".into()],
+            env: Vec::new(),
+            cwd: std::env::current_dir().unwrap(),
+            stdin: Box::new(std::io::empty()),
+            stdout: SharedWriter::new(std::io::sink()),
+            stderr: SharedWriter::new(std::io::sink()),
+            interrupt: Arc::new(AtomicBool::new(true)),
+            live_object_limit: None,
+            spawner: None,
+            access: lumen_os::access::Access::full(),
+        })
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            let mut runtime = build();
+            let _ = runtime.eval("for (;;) {}");
+            tx.send(runtime.is_interrupted()).unwrap();
+        })
+        .unwrap();
+    let interrupted = rx
+        .recv_timeout(HARD_DEADLINE)
+        .expect("the script never stopped");
+    assert!(interrupted);
 }
 
 #[test]

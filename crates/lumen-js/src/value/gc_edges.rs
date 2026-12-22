@@ -70,7 +70,7 @@ fn visit_object_head<V: Visitor<Object>>(object: &Object, v: &mut V) {
         // it, so the count never exceeds the promise's real reference count. Either function
         // keeps the promise reachable, though: a live reject function must not leave it
         // unmarked because its resolve function died in a cycle.
-        Callable::Resolver(cell, resolve) => {
+        Callable::Resolver(resolve, cell) => {
             if let Value::Obj(object) = &cell.promise {
                 if *resolve {
                     v.strong(object);

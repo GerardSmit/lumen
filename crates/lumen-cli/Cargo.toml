@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 lumen-common = { path = "../lumen-common", default-features = false, features = ["hosted"] }
-lumen-os = { path = "../lumen-os", default-features = false }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["vfs"] }
 lumen-vm = { path = "../lumen-vm", default-features = false, optional = true }
 lumen-js = { path = "../lumen-js", default-features = false, features = ["compiler", "embed"], optional = true }
 lumen-py = { path = "../lumen-py", default-features = false, optional = true }

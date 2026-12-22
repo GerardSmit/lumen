@@ -3,6 +3,7 @@
 
 pub(crate) mod layout;
 mod mem;
+pub(crate) mod records;
 
 use crate::value::Value;
 

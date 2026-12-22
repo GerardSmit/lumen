@@ -30,8 +30,9 @@ pub enum Cursor {
     /// Calls `function(state, control)` until its first result is NIL.
     Driven { function: Value, state: Value, control: Value },
     /// Calls the Next hook of `object`. `done` and `value` name the fields of
-    /// its records when the language has them.
-    Hooked { object: Value, done: Value, value: Value },
+    /// its records when the language has them. What the hook of a `deferred` one
+    /// answers is awaited before it is read.
+    Hooked { object: Value, done: Value, value: Value, deferred: bool },
     /// Calls `function` with one value of each source.
     Mapped { function: Value, sources: Vec<Value> },
     /// Keeps the values `function` accepts. NIL tests the value itself.
@@ -62,7 +63,7 @@ impl Cursor {
             #[cfg(feature = "aot-buffer")]
             Self::TypedValues { source, .. } => ([Some(source), None, None], &[]),
             Self::Driven { function, state, control } => ([Some(function), Some(state), Some(control)], &[]),
-            Self::Hooked { object, done, value } => ([Some(object), Some(done), Some(value)], &[]),
+            Self::Hooked { object, done, value, .. } => ([Some(object), Some(done), Some(value)], &[]),
             Self::Mapped { function, sources } => ([Some(function), None, None], sources.as_slice()),
             Self::Filtered { function, source } => ([Some(function), Some(source), None], &[]),
             Self::Zipped { sources } => ([None, None, None], sources.as_slice()),
@@ -192,10 +193,10 @@ impl Context {
         if let Some((kind, _)) = self.t_shape(v) {
             if let Some(h) = self.hook(v, Hook::Iterate) {
                 let made = self.call_value(&h, vec![v.clone()])?;
-                if made.same(v) { return self.t_new_hooked(v); }
+                if made.same(v) { return self.t_new_hooked(v, false); }
                 return self.t_iterate(&made, 3, depth + 1, Frame::Shared);
             }
-            if self.hook(v, Hook::Next).is_some() { return self.t_new_hooked(v); }
+            if self.hook(v, Hook::Next).is_some() { return self.t_new_hooked(v, false); }
             if kind == abi::OBJECT && rules.has(Rules::FIELD_ROLES) && self.hook(v, Hook::GetIndex).is_some() {
                 if let Some(made) = self.t_sequence_iterator(v)? { return self.t_iterate(&made, 3, depth + 1, Frame::Shared); }
             }
@@ -531,20 +532,23 @@ impl Context {
 
     /// What the `Next` role of a hooked iterator answers, before it is read as a record. None for other iterators.
     pub(in crate::managed::dynamic) fn t_hook_step(&self, it: &Value) -> Res<Option<Value>> {
-        let Some(object) = on_cursor(it, |c| match c { Cursor::Hooked { object, .. } => Some(object.clone()), _ => None }).flatten() else {
-            return Ok(None);
-        };
+        let Some((object, true)) = self.t_hooked(it) else { return Ok(None) };
         let Some(next) = self.hook(&object, Hook::Next) else { return self.raise(abi::NOT_ITERABLE) };
         self.call_value(&next, vec![object]).map(Some)
     }
 
-    pub(in crate::managed::dynamic) fn t_new_hooked(&self, object: &Value) -> Res<Value> {
+    /// The object whose hooks drive an iterator, and whether its answers are awaited.
+    pub(in crate::managed::dynamic) fn t_hooked(&self, it: &Value) -> Option<(Value, bool)> {
+        on_cursor(it, |c| match c { Cursor::Hooked { object, deferred, .. } => Some((object.clone(), *deferred)), _ => None }).flatten()
+    }
+
+    pub(in crate::managed::dynamic) fn t_new_hooked(&self, object: &Value, deferred: bool) -> Res<Value> {
         let (done, value) = if self.rules().has(Rules::ITERATOR_RECORDS) {
             (self.t_spelling(abi::NAME_DONE, "done")?, self.t_spelling(abi::NAME_VALUE, "value")?)
         } else {
             (Value::NIL, Value::NIL)
         };
-        self.t_new_cursor(Cursor::Hooked { object: object.clone(), done, value })
+        self.t_new_cursor(Cursor::Hooked { object: object.clone(), done, value, deferred })
     }
 
     fn t_spelling(&self, role: u8, default: &str) -> Res<Value> {
@@ -628,7 +632,12 @@ impl Context {
         let Some(mut cur) = on_cursor(it, |c| c.clone()) else {
             return self.t_non_cursor(it).map(|v| v.map(Yield::One));
         };
-        let out = self.t_step_cursor(&mut cur)?;
+        let step = self.t_step_cursor(&mut cur);
+        if let (Cursor::Hooked { object, .. }, Err(_) | Ok(None)) = (&cur, &step) {
+            // An iterator that ended or failed is not closed.
+            if self.hook(object, Hook::Return).is_some() { drop(on_cursor(it, |c| core::mem::replace(c, Cursor::Done))); }
+        }
+        let out = step?;
         if !matches!(cur, Cursor::Mapped { .. } | Cursor::Filtered { .. } | Cursor::Zipped { .. } | Cursor::Hooked { .. }) {
             let old = on_cursor(it, |c| core::mem::replace(c, cur));
             drop(old);
@@ -739,7 +748,7 @@ impl Context {
                 *control = first;
                 Ok(Some(Yield::Many(results)))
             }
-            Cursor::Hooked { object, done, value } => {
+            Cursor::Hooked { object, done, value, .. } => {
                 let Some(next) = self.hook(object, Hook::Next) else { return self.raise(abi::NOT_ITERABLE) };
                 let result = match self.call_value(&next, vec![object.clone()]) {
                     Ok(v) => v,
@@ -858,7 +867,7 @@ impl Context {
         #[cfg(feature = "aot-fiber")]
         if fiber_receiver(it).is_some() { return self.advance_fiber(it); }
         if self.t_shape(it).is_some() && self.hook(it, Hook::Next).is_some() {
-            let hooked = self.t_new_hooked(it)?;
+            let hooked = self.t_new_hooked(it, false)?;
             return self.advance(&hooked);
         }
         self.raise(abi::NOT_ITERABLE)

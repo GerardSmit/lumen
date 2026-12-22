@@ -231,7 +231,9 @@ impl Facts {
 
     fn grow(&mut self, f: &Function) {
         for v in &f.values[self.values.len()..] {
-            self.values.push(Range::new(0, eval::norm(v.ty, u64::MAX)));
+            // Nothing is known of a vector.
+            let top = if v.ty == Type::V128 { u64::MAX } else { eval::norm(v.ty, u64::MAX) };
+            self.values.push(Range::new(0, top));
             self.signed.push(signed_ends(v.ty));
         }
     }

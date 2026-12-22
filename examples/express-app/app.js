@@ -1,5 +1,5 @@
 // A real-world Express app on the lumen runtime — CommonJS, running unmodified on lumen's
-// node:http (which bridges to Lumen.serve). Exercises real middleware: morgan (request logging),
+// node:http. Exercises real middleware: morgan (request logging),
 // cors (CORS headers), and Express's own JSON body parser and router.
 const express = require('express');
 const morgan = require('morgan');

@@ -8,17 +8,21 @@
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, OBJECT, TYPE};
-use lumen_vm::ir::{Args, Const, Op, Reg, Results};
+use lumen_vm::ir::{Args, Compare, Const, Label, Op, Reg, Results};
 
 use super::function::{Compiler, Member, Res, Role};
 use super::scope::{
-    self, id, is_decorated, is_instance_field, key_name, needs_brand, private_name, private_names, private_var, transforms_name,
-    Id, Opens, CLASS, CLASS_INITIALIZERS, FIELDS, INITIALIZERS, METADATA, NEW_TARGET, PARENT, PROTOTYPE, RECEIVER, THIS,
+    self, accessor_name, brand_var, id, is_decorated, is_instance_field, key_name, needs_brand, private_name, private_names, private_var,
+    setter_var, transforms_name, Id, Opens, Private, BRAND, CLASS, CLASS_INITIALIZERS, FIELDS, INITIALIZERS, METADATA, NEW_TARGET, PARENT,
+    PASSED, PROTOTYPE, RECEIVER, STATIC_BRAND, THIS,
 };
 use crate::ast::*;
 
 /// The field of a prototype that holds the constructor. Enumeration skips a key that starts with NUL.
 const CONSTRUCTOR: &str = "\0init";
+/// The entry of a class itself that holds its constructor, for the constructors of the classes that
+/// extend it.
+const OWN_CONSTRUCTOR: &str = "#\0init";
 
 /// The name a member is shown with, when the key is written.
 fn static_name(key: &PropKey) -> Option<String> {
@@ -35,7 +39,7 @@ fn default_constructor(derived: bool) -> Rc<Function> {
     let mut f = if derived {
         let call = Expr::Call {
             callee: Box::new(Expr::Super),
-            args: vec![ArrayElem::Spread(Expr::Ident("args".into()))],
+            args: vec![ArrayElem::Spread(Expr::Ident(PASSED.into()))],
             optional: false,
             pos: NO_POS,
         };
@@ -44,7 +48,7 @@ fn default_constructor(derived: bool) -> Rc<Function> {
         Function::synthetic(None, vec![], true, false)
     };
     if derived {
-        f.params = vec![Param { pattern: Pattern::Ident("args".into()), default: None, rest: true }];
+        f.params = vec![Param { pattern: Pattern::Ident(PASSED.into()), default: None, rest: true }];
     }
     Rc::new(f)
 }
@@ -68,22 +72,28 @@ impl Compiler<'_> {
             if let PropKey::Computed(_) = m.key { self.declare_nil(at, &key_name(i))?; }
             if !m.decorators.is_empty() { self.declare_nil(at, &transforms_name(i))?; }
         }
-        for (name, method) in private_names(class) {
-            let var = private_var(&name);
-            self.private_insert(&name, var.clone(), method)?;
-            let key = self.reg();
-            self.temporary(|c| {
-                let text = c.reg();
-                c.constant(text, name.trim_start_matches('#'));
-                c.helper("__privateKey", &[text], key);
-                Ok(())
-            })?;
-            self.declare_value(at, &var, key)?;
+        for (name, kind, is_static) in private_names(class) {
+            self.scopes().last_mut().ok_or("no scope")?.private.insert(name.clone(), kind);
+            let value = self.reg();
+            if kind == Private::Field {
+                self.temporary(|c| {
+                    let text = c.reg();
+                    c.constant(text, name.trim_start_matches('#'));
+                    c.helper("%privateKey", &[text], value);
+                    Ok(())
+                })?;
+            } else {
+                self.constant(value, Const::Nil);
+                let brand = self.private_key(if is_static { STATIC_BRAND } else { BRAND })?;
+                self.declare_value(at, &brand_var(&name), brand)?;
+            }
+            self.declare_value(at, &private_var(&name), value)?;
+            if let Private::Accessor { .. } = kind { self.declare_nil(at, &setter_var(&name))?; }
         }
 
         let parent = self.reg();
         match &class.superclass {
-            Some(s) => self.temporary(|c| c.expr(s, parent))?,
+            Some(s) => self.strictly(|c| c.temporary(|c| c.expr(s, parent)))?,
             None => self.constant(parent, Const::Nil),
         }
         // The parent must be a constructor before its prototype is read.
@@ -94,7 +104,20 @@ impl Compiler<'_> {
         let base = self.reg();
         match class.superclass.as_deref() {
             Some(Expr::Null) => self.constant(base, Const::Null),
-            Some(_) => self.b().get_field(base, parent, "prototype"),
+            Some(_) => {
+                let done = self.b().label();
+                self.temporary(|c| {
+                    let null = c.reg();
+                    c.constant(null, Const::Null);
+                    c.b().copy(base, null);
+                    c.emit(Op::BranchCompare { op: Compare::Strict, lhs: parent, rhs: null, when: true, to: done });
+                    c.b().get_field(base, parent, "prototype");
+                    c.emit(Op::BranchCompare { op: Compare::Strict, lhs: base, rhs: null, when: true, to: done });
+                    c.when_object(base, done)?;
+                    c.throw_new("TypeError", "Class extends value does not have a valid prototype property")
+                })?;
+                self.b().bind(done);
+            }
             None => self.constant(base, Const::Nil),
         }
         let proto = self.reg();
@@ -129,7 +152,7 @@ impl Compiler<'_> {
                 self.set_internal(n, list)?;
             }
             let metadata = self.reg();
-            self.helper("__metadata", &[parent], metadata);
+            self.helper("%metadata", &[parent], metadata);
             self.set_internal(METADATA, metadata)?;
         }
 
@@ -138,6 +161,9 @@ impl Compiler<'_> {
         self.temporary(|c| {
             let key = c.reg();
             c.define(proto, CONSTRUCTOR, key, ctor_reg);
+            let unused = c.reg();
+            c.constant(key, OWN_CONSTRUCTOR);
+            c.emit(Op::library(unused, I::AddOwn, [class_reg, key, ctor_reg]));
             Ok(())
         })?;
 
@@ -148,6 +174,7 @@ impl Compiler<'_> {
         }
 
         self.members(class, proto, class_reg)?;
+        self.stamp(class, true, class_reg)?;
 
         let result = self.reg();
         self.copy_value(result, class_reg);
@@ -159,13 +186,13 @@ impl Compiler<'_> {
         if let Some(name) = class.name.as_deref() {
             self.initialize(name, DeclKind::Const, result)?;
         }
-        self.statics(class, class_reg)?;
+        self.strictly(|c| c.statics(class, class_reg))?;
         if is_decorated(class) {
             let metadata = self.internal(METADATA)?;
             self.temporary(|c| {
                 let (value, unused) = (c.reg(), c.reg());
                 c.load(&metadata, value)?;
-                c.helper("__defineMetadata", &[result, value], unused);
+                c.helper("%defineMetadata", &[result, value], unused);
                 Ok(())
             })?;
             self.run_initializers(CLASS_INITIALIZERS, result)?;
@@ -180,14 +207,14 @@ impl Compiler<'_> {
         for (i, m) in class.members.iter().enumerate() {
             if matches!(m.kind, MemberKind::Constructor | MemberKind::StaticBlock) { continue; }
             if let PropKey::Computed(_) = m.key {
-                let key = self.property_key(&m.key)?;
+                let key = self.strictly(|c| c.property_key(&m.key))?;
                 let key = self.key_register(key);
                 self.set_internal(&key_name(i), key)?;
                 if m.is_static {
                     self.temporary(|c| {
                         let (name, same, ok) = (c.reg(), c.reg(), c.b().label());
                         c.constant(name, "prototype");
-                        c.emit(Op::Compare { dst: same, op: lumen_vm::ir::Compare::Strict, lhs: key, rhs: name });
+                        c.emit(Op::Compare { dst: same, op: Compare::Strict, lhs: key, rhs: name });
                         c.b().branch(same, false, ok);
                         c.throw_new("TypeError", "Classes may not have a static property named 'prototype'")?;
                         c.b().bind(ok);
@@ -196,7 +223,12 @@ impl Compiler<'_> {
                 }
             }
             let target = if m.is_static { class_reg } else { proto };
-            let shown = static_name(&m.key);
+            // What a class keeps is no property, which would name its function.
+            let shown = static_name(&m.key).map(|n| match m.kind {
+                MemberKind::Get if private_name(m).is_some() => format!("get {n}"),
+                MemberKind::Set if private_name(m).is_some() => format!("set {n}"),
+                _ => n,
+            });
             let home = Some(Self::class_home(m.is_static));
             match m.kind {
                 MemberKind::Method | MemberKind::Get | MemberKind::Set => {
@@ -204,9 +236,14 @@ impl Compiler<'_> {
                     let function = self.reg();
                     self.function(func, Member { name: shown.as_deref(), home, role: Role::Plain, class: None }, function)?;
                     let key = self.member_key(i, m)?;
+                    if let (PropKey::Computed(_), MemberKind::Method) = (&m.key, m.kind) { self.name_function(function, key); }
                     if !m.decorators.is_empty() {
                         let kind = match m.kind { MemberKind::Get => "getter", MemberKind::Set => "setter", _ => "method" };
                         self.decorate(&m.decorators, function, kind, (key, private_name(m)), m.is_static, function)?;
+                    }
+                    if let Some(name) = private_name(m) {
+                        self.set_internal(&if m.kind == MemberKind::Set { setter_var(name) } else { private_var(name) }, function)?;
+                        continue;
                     }
                     self.emit(match m.kind {
                         MemberKind::Method => Op::Define { on: target, key, src: function, enumerable: false },
@@ -215,19 +252,17 @@ impl Compiler<'_> {
                     });
                 }
                 MemberKind::Accessor => {
-                    let backing = format!("%accessor{i}");
+                    let backing = accessor_name(i);
                     let (getter, setter) = (self.reg(), self.reg());
                     let name = shown.as_deref().unwrap_or("");
-                    self.synthetic(name, 0, getter, |c| {
-                        let (key, _) = c.private_key(&backing)?;
+                    self.synthetic(&format!("get {name}"), 0, getter, |c| {
                         let value = c.reg();
-                        c.emit(Op::GetIndex { dst: value, on: 0, key });
+                        c.get_private(0, &backing, value)?;
                         c.b().ret(Args::one(value));
                         Ok(())
                     })?;
-                    self.synthetic(name, 1, setter, |c| {
-                        let (key, _) = c.private_key(&backing)?;
-                        c.emit(Op::SetIndex { on: 0, key, src: 1 });
+                    self.synthetic(&format!("set {name}"), 1, setter, |c| {
+                        c.put_private(0, &backing, 1)?;
                         c.b().ret(Args::none());
                         Ok(())
                     })?;
@@ -242,6 +277,11 @@ impl Compiler<'_> {
                         self.b().get_field(setter, pair, "set");
                         self.b().get_field(transforms, pair, "init");
                         self.set_internal(&transforms_name(i), transforms)?;
+                    }
+                    if let Some(name) = private_name(m) {
+                        self.set_internal(&private_var(name), getter)?;
+                        self.set_internal(&setter_var(name), setter)?;
+                        continue;
                     }
                     self.emit(Op::Accessor { on: target, key, function: getter, setter: false, enumerable: false });
                     self.emit(Op::Accessor { on: target, key, function: setter, setter: true, enumerable: false });
@@ -261,6 +301,18 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Give `on`, the class or an instance, the brand that its private methods and accessors ask for.
+    fn stamp(&mut self, class: &Rc<Class>, is_static: bool, on: Reg) -> Res {
+        if !class.members.iter().any(|m| needs_brand(m) && m.is_static == is_static) { return Ok(()); }
+        self.temporary(|c| {
+            let key = c.private_key(if is_static { STATIC_BRAND } else { BRAND })?;
+            let (value, unused) = (c.reg(), c.reg());
+            c.constant(value, Const::Bool(true));
+            c.emit(Op::library(unused, I::AddOwn, [on, key, value]));
+            Ok(())
+        })
+    }
+
     /// The static fields and static blocks, in order. They run with `this` as the class.
     fn statics(&mut self, class: &Rc<Class>, class_reg: Reg) -> Res {
         for (i, m) in class.members.iter().enumerate() {
@@ -275,13 +327,11 @@ impl Compiler<'_> {
             self.emit(Op::Const { dst: nil, value: Const::Nil });
             self.declare_value(at, NEW_TARGET, nil)?;
             let home = self.f().home.replace(CLASS);
-            let strict = std::mem::replace(&mut self.f().strict, true);
             match block {
                 Some(f) => self.body(&f.body(), true, &[])?,
                 None => self.field_value(i, m, class_reg, class_reg)?,
             }
             self.f().home = home;
-            self.f().strict = strict;
             self.scopes().pop();
         }
         Ok(())
@@ -289,22 +339,25 @@ impl Compiler<'_> {
 
     /// Define the field or the backing field of an accessor on `on`. `this` is the receiver of the initializer.
     fn field_value(&mut self, i: usize, m: &ClassMember, on: Reg, this: Reg) -> Res {
-        let key = if m.kind == MemberKind::Accessor {
-            self.private_key(&format!("%accessor{i}"))?.0
-        } else {
-            self.member_key(i, m)?
-        };
+        let key = if m.kind == MemberKind::Accessor { self.private_key(&accessor_name(i))? } else { self.member_key(i, m)? };
         let name = static_name(&m.key);
         let value = self.reg();
         match &m.value {
             Some(v) => self.temporary(|c| c.named(v, name.as_deref(), value))?,
             None => self.constant(value, Const::Nil),
         }
+        if let (PropKey::Computed(_), Some(v)) = (&m.key, &m.value) {
+            if crate::eval::is_anonymous_fn(v) { self.name_function(value, key); }
+        }
         if !m.decorators.is_empty() {
             self.apply_transform(i, value, this)?;
         }
-        let private = matches!(&m.key, PropKey::Ident(n) if n.starts_with('#')) || m.kind == MemberKind::Accessor;
-        self.emit(Op::Define { on, key, src: value, enumerable: !private });
+        if private_name(m).is_some() || m.kind == MemberKind::Accessor {
+            let unused = self.reg();
+            self.emit(Op::library(unused, I::AddOwn, [on, key, value]));
+        } else {
+            self.emit(Op::Define { on, key, src: value, enumerable: true });
+        }
         Ok(())
     }
 
@@ -313,7 +366,7 @@ impl Compiler<'_> {
         let transforms = self.internal(&transforms_name(i))?;
         let t = self.reg();
         self.load(&transforms, t)?;
-        self.helper("__transform", &[t, value, this], value);
+        self.helper("%transform", &[t, value, this], value);
         Ok(())
     }
 
@@ -322,7 +375,7 @@ impl Compiler<'_> {
         let var = self.internal(list)?;
         let (l, unused) = (self.reg(), self.reg());
         self.load(&var, l)?;
-        self.helper("__runInitializers", &[l, this], unused);
+        self.helper("%runInitializers", &[l, this], unused);
         Ok(())
     }
 
@@ -334,15 +387,7 @@ impl Compiler<'_> {
         let nil = self.reg();
         self.emit(Op::Const { dst: nil, value: Const::Nil });
         self.declare_value(at, NEW_TARGET, nil)?;
-        if class.members.iter().any(needs_brand) {
-            self.temporary(|c| {
-                let (key, _) = c.private_key("%brand")?;
-                let value = c.reg();
-                c.constant(value, Const::Bool(true));
-                c.emit(Op::Define { on: this, key, src: value, enumerable: false });
-                Ok(())
-            })?;
-        }
+        self.stamp(class, false, this)?;
         for (i, m) in class.members.iter().enumerate() {
             if !is_instance_field(m) { continue; }
             self.field_value(i, m, this, this)?;
@@ -352,7 +397,8 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// The key of a member: the value of a computed key, a private name, or the written name.
+    /// The key of a member: the value of a computed key, that of a private field, or the written name.
+    /// Another private member has none.
     fn member_key(&mut self, i: usize, m: &ClassMember) -> Res<Reg> {
         Ok(match &m.key {
             PropKey::Computed(_) => {
@@ -361,7 +407,14 @@ impl Compiler<'_> {
                 self.load(&var, r)?;
                 r
             }
-            PropKey::Ident(n) if n.starts_with('#') => self.private_key(n)?.0,
+            PropKey::Ident(n) if n.starts_with('#') => match self.private(n)? {
+                Private::Field => self.private_key(n)?,
+                _ => {
+                    let none = self.reg();
+                    self.constant(none, Const::Nil);
+                    none
+                }
+            },
             other => {
                 let key = self.property_key(other)?;
                 self.key_register(key)
@@ -369,14 +422,103 @@ impl Compiler<'_> {
         })
     }
 
-    /// The key of the private name `name` in a new register, and whether the name is a method.
-    pub(super) fn private_key(&mut self, name: &str) -> Res<(Reg, bool)> {
-        let (var, method) = self.private(name)?;
+    /// The key that every object with the private name `name` has, in a new register.
+    pub(super) fn private_key(&mut self, name: &str) -> Res<Reg> {
+        let var = match self.private(name)? { Private::Field => private_var(name), _ => brand_var(name) };
         let var = self.internal(&var)?;
         let key = self.reg();
         self.load(&var, key)?;
-        Ok((key, method))
+        Ok(key)
     }
+
+    /// Fail unless `on` has the private method or accessor `name`.
+    fn check_brand(&mut self, on: Reg, name: &str) -> Res {
+        self.temporary(|c| {
+            let (key, unused) = (c.private_key(name)?, c.reg());
+            c.emit(Op::library(unused, I::GetOwn, [on, key]));
+            Ok(())
+        })
+    }
+
+    /// Read the private member `name` of `on`.
+    pub(super) fn get_private(&mut self, on: Reg, name: &str, dst: Reg) -> Res {
+        let kind = self.private(name)?;
+        if kind == Private::Field {
+            return self.temporary(|c| {
+                let key = c.private_key(name)?;
+                c.emit(Op::library(dst, I::GetOwn, [on, key]));
+                Ok(())
+            });
+        }
+        self.check_brand(on, name)?;
+        if let Private::Accessor { get: false, .. } = kind {
+            return self.throw_new("TypeError", &format!("'{name}' was defined without a getter"));
+        }
+        let var = self.internal(&private_var(name))?;
+        if kind == Private::Method { return self.load(&var, dst); }
+        self.temporary(|c| {
+            let callee = c.reg();
+            c.load(&var, callee)?;
+            c.emit(Op::Call { callee, receiver: Some(on), args: Args::none(), results: Results::one(dst) });
+            Ok(())
+        })
+    }
+
+    /// Write the private member `name` of `on`.
+    pub(super) fn put_private(&mut self, on: Reg, name: &str, src: Reg) -> Res {
+        match self.private(name)? {
+            Private::Field => self.temporary(|c| {
+                let (key, unused) = (c.private_key(name)?, c.reg());
+                c.emit(Op::library(unused, I::SetOwn, [on, key, src]));
+                Ok(())
+            }),
+            Private::Method => self.throw_new("TypeError", &format!("Private method '{name}' is not writable")),
+            Private::Accessor { set: false, .. } => {
+                self.check_brand(on, name)?;
+                self.throw_new("TypeError", &format!("'{name}' was defined without a setter"))
+            }
+            Private::Accessor { .. } => {
+                self.check_brand(on, name)?;
+                let var = self.internal(&setter_var(name))?;
+                self.temporary(|c| {
+                    let callee = c.reg();
+                    c.load(&var, callee)?;
+                    c.emit(Op::Call { callee, receiver: Some(on), args: Args::one(src), results: Results::NONE });
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    /// Continue at `to` when `value` is an object.
+    pub(super) fn when_object(&mut self, value: Reg, to: Label) -> Res {
+        let no = self.b().label();
+        self.temporary(|c| {
+            let (name, other) = (c.reg(), c.reg());
+            c.emit(Op::BranchNil { test: value, when: true, empty: true, to: no });
+            c.emit(Op::library(name, I::TypeName, [value]));
+            // An object can say it is undefined.
+            for kind in ["object", "function", "undefined"] {
+                c.constant(other, kind);
+                c.emit(Op::BranchCompare { op: Compare::Strict, lhs: name, rhs: other, when: true, to });
+            }
+            Ok(())
+        })?;
+        self.b().bind(no);
+        Ok(())
+    }
+
+    /// Fail unless `value` is an object.
+    pub(super) fn check_object(&mut self, value: Reg) -> Res {
+        let ok = self.b().label();
+        self.when_object(value, ok)?;
+        self.b().fail(TYPE);
+        self.b().bind(ok);
+        Ok(())
+    }
+
+    /// Name the function a definition made, which has no name yet, after the key it is defined with.
+    pub(super) fn name_function(&mut self, function: Reg, key: Reg) { self.emit(Op::library(function, I::NameFunction, [function, key])); }
 
     /// The decorators of an element, applied to `value` in `dst`. `named` is the key of the element, and the
     /// way a private name is written.
@@ -396,8 +538,33 @@ impl Compiler<'_> {
             let var = self.internal(name)?;
             self.load(&var, dst)?;
         }
-        self.helper("__decorate", &[list, value, kind_r, key, hidden_r, static_r, init, metadata], dst);
+        let access = self.reg();
+        self.constant(access, Const::Nil);
+        if let Some(name) = hidden { self.access(name, access)?; }
+        self.helper("%decorate", &[list, value, kind_r, key, hidden_r, static_r, init, metadata, access], dst);
         Ok(())
+    }
+
+    /// An object with the functions that read and write the private member `name` of what they are given.
+    fn access(&mut self, name: &str, dst: Reg) -> Res {
+        self.temporary(|c| {
+            let function = c.reg();
+            c.emit(Op::New { dst, kind: OBJECT, items: vec![] });
+            c.synthetic("get", 1, function, |c| {
+                let value = c.reg();
+                c.get_private(1, name, value)?;
+                c.b().ret(Args::one(value));
+                Ok(())
+            })?;
+            c.b().set_field(dst, "get", function);
+            c.synthetic("set", 2, function, |c| {
+                c.put_private(1, name, 2)?;
+                c.b().ret(Args::none());
+                Ok(())
+            })?;
+            c.b().set_field(dst, "set", function);
+            Ok(())
+        })
     }
 
     /// The decorator expressions in a new list in `dst`.
@@ -421,16 +588,22 @@ impl Compiler<'_> {
         self.load(&var, class)?;
         self.emit(Op::GetPrototype { dst: parent_reg, src: class });
         self.temporary(|c| {
-            let (base, end) = (c.reg(), c.b().label());
+            let (key, has, end) = (c.reg(), c.reg(), c.b().label());
             c.constant(init, Const::Nil);
-            c.b().branch_nil(parent_reg, true, end);
-            c.b().get_field(base, parent_reg, "prototype");
-            c.b().branch_nil(base, true, end);
-            c.b().get_field(init, base, CONSTRUCTOR);
+            c.constant(key, OWN_CONSTRUCTOR);
+            c.emit(Op::library(has, I::HasOwn, [parent_reg, key]));
+            c.b().branch(has, false, end);
+            c.emit(Op::library(init, I::GetOwn, [parent_reg, key]));
             c.b().bind(end);
             Ok(())
         })?;
-        self.list(args, list)?;
+        match args {
+            [ArrayElem::Spread(Expr::Ident(n))] if n == PASSED => {
+                let var = self.internal(PASSED)?;
+                self.load(&var, list)?;
+            }
+            args => self.list(args, list)?,
+        }
         let receiver = self.internal(RECEIVER)?;
         self.load(&receiver, obj)?;
         let constructed = self.internal(NEW_TARGET)?;
@@ -444,12 +617,6 @@ impl Compiler<'_> {
         self.b().jump(bound);
         self.b().bind(native);
         self.emit(Op::library(obj, I::ConstructList, [parent_reg, list, target]));
-        self.temporary(|c| {
-            let own = c.reg();
-            c.b().get_field(own, target, "prototype");
-            c.emit(Op::SetPrototype { on: obj, proto: own });
-            Ok(())
-        })?;
         self.b().bind(bound);
 
         let this = self.internal(THIS)?;
@@ -457,7 +624,7 @@ impl Compiler<'_> {
         self.load_unset(&this, current)?;
         let (hole, same, ok) = (self.reg(), self.reg(), self.b().label());
         self.constant(hole, Const::Hole);
-        self.emit(Op::Compare { dst: same, op: lumen_vm::ir::Compare::Same, lhs: current, rhs: hole });
+        self.emit(Op::Compare { dst: same, op: Compare::Same, lhs: current, rhs: hole });
         self.b().branch(same, true, ok);
         self.throw_new("ReferenceError", "super() may only be called once")?;
         self.b().bind(ok);
@@ -474,21 +641,10 @@ impl Compiler<'_> {
     /// The end of a derived constructor, where every return meets: `result` is what it returns. An
     /// object replaces the receiver, undefined keeps it, and anything else is an error. The receiver must be set by now.
     pub fn complete_derived(&mut self, result: Reg) -> Res {
-        let (use_this, bad, ok) = (self.b().label(), self.b().label(), self.b().label());
+        let (use_this, ok) = (self.b().label(), self.b().label());
         self.b().branch_nil(result, true, use_this);
-        self.emit(Op::BranchNil { test: result, when: true, empty: true, to: bad });
-        self.temporary(|c| {
-            let (name, other, same) = (c.reg(), c.reg(), c.reg());
-            c.emit(Op::library(name, I::TypeName, [result]));
-            for kind in ["object", "function"] {
-                c.constant(other, kind);
-                c.emit(Op::Compare { dst: same, op: lumen_vm::ir::Compare::Strict, lhs: name, rhs: other });
-                c.b().branch(same, true, ok);
-            }
-            Ok(())
-        })?;
-        self.b().bind(bad);
-        self.b().fail(TYPE);
+        self.check_object(result)?;
+        self.b().jump(ok);
         self.b().bind(use_this);
         let this = self.internal(THIS)?;
         self.load_unset(&this, result)?;
@@ -532,10 +688,4 @@ impl Compiler<'_> {
     }
 
     fn copy_value(&mut self, dst: Reg, src: Reg) { self.b().copy(dst, src); }
-
-    fn private_insert(&mut self, name: &str, var: String, method: bool) -> Res {
-        let scope = self.scopes().last_mut().ok_or("no scope")?;
-        scope.private.entry(name.to_string()).or_insert((var, method));
-        Ok(())
-    }
 }

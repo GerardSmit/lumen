@@ -112,7 +112,7 @@ pub(super) struct Ir<'r> {
 #[cfg(feature = "aot-dynamic")]
 pub fn compile_dynamic(compiler: &mut Compiler, source: &str, path: &str) -> Result<(), String> {
     let file = Path::new(path);
-    let mut rt = crate::cli::file_runtime(file);
+    let mut rt = crate::cli::file_runtime(file, lumen_os::access::Access::full());
     for (module, text) in compiler.native_signatures() {
         let host = <crate::bind::Pas as lumen_bind::Host>::NAME;
         let declared = lumen_bind::signature::Module::parse_named(module, text, host).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -403,7 +403,7 @@ impl<'r> Ir<'r> {
     /// global its calls read. A module the runtime lacks raises.
     #[cfg(feature = "aot-dynamic")]
     fn bound_modules(&mut self) {
-        const BINDING: Binding = Binding { host: <crate::bind::Pas as lumen_bind::Host>::NAME, records: abi::VALUE, camel: false };
+        const BINDING: Binding = Binding { host: <crate::bind::Pas as lumen_bind::Host>::NAME, records: abi::VALUE, camel: false, exact_doubles: false };
         let mut modules: Vec<String> = Vec::new();
         for (module, _) in &self.bound {
             if !modules.contains(module) {

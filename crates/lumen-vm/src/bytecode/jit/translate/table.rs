@@ -445,6 +445,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let idx = self.array_index(c, arr.base, slow);
         self.borrow_ok(&ts, h, true, slow);
         self.zeros_ok(h, ts.write_ok, slow);
+        self.zeros_ok(h, ts.fresh_ok, slow);
         let addr = self.element(&arr, h, idx, slow);
 
         let kind = self.kind(a);
@@ -545,10 +546,19 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// The field spec and the site's cache cell address when `GetField` / `SetField` `insn`
     /// can run inline.
     fn field_site(&self, insn: &Insn) -> Option<(TableSpec, FieldSpec)> {
+        if self.kind(insn.b()) != Kind::Boxed {
+            return None;
+        }
+        self.keyed_site(insn)
+    }
+
+    /// The description of a table that instruction `insn` reads or writes through its cache, when its
+    /// key is a constant with a counted handle.
+    fn keyed_site(&self, insn: &Insn) -> Option<(TableSpec, FieldSpec)> {
         let ts = L::JIT_TABLE?;
         let fs = ts.field?;
         let rc = self.spec.rc?;
-        if std::mem::size_of::<L::Ic>() != 4 || self.kind(insn.b()) != Kind::Boxed {
+        if std::mem::size_of::<L::Ic>() != 4 {
             return None;
         }
         let k = &self.p.consts[insn.k()];
@@ -604,12 +614,38 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `GetField a, b, k` through the site's cache.
     pub(super) fn get_field_inline(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let (ts, fs) = self.field_site(insn).ok_or("no field spec")?;
-        let rc = self.spec.rc.ok_or("no rc spec")?;
-        let (a, b) = (insn.a(), insn.b());
-        self.boxed(a)?;
+        self.boxed(insn.a())?;
         let slow = self.fb.create_block();
+        let h = self.table_handle(&ts, insn.b(), slow);
+        self.entry_get(pc, insn, (ts, fs), h, slow)
+    }
+
+    pub(super) fn table_global_inlines(&self, insn: &Insn) -> bool {
+        L::JIT_GLOBAL_TABLE.is_some() && self.outer.is_none() && self.keyed_site(insn).is_some()
+    }
+
+    /// `GetGlobal a, k` from the table of the running closure ([`Lang::JIT_GLOBAL_TABLE`]) through the
+    /// site's cache.
+    pub(super) fn table_global_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let (ts, fs) = self.keyed_site(insn).ok_or("no field spec")?;
+        let at = L::JIT_GLOBAL_TABLE.ok_or("no global table")?;
+        self.boxed(insn.a())?;
+        let slow = self.fb.create_block();
+        let frame = self.own_frame();
+        let closure = self.fb.load(PTR_MEM, frame, self.lay.f_closure);
+        let h = self.fb.load(PTR_MEM, closure, at());
+        let null = self.ptrc(0);
+        let some = self.fb.icmp(IntCC::Ne, h, null);
+        self.guard_or(some, slow);
+        self.entry_get(pc, insn, (ts, fs), h, slow)
+    }
+
+    /// `R(a)` = the value that table `h` has for the constant key of `insn`; from `slow` the
+    /// instruction runs in full.
+    fn entry_get(&mut self, pc: usize, insn: &Insn, (ts, fs): (TableSpec, FieldSpec), h: V, slow: Block) -> Result<(), String> {
+        let rc = self.spec.rc.ok_or("no rc spec")?;
+        let a = insn.a();
         let join = self.fb.create_block();
-        let h = self.table_handle(&ts, b, slow);
         self.borrow_ok(&ts, h, false, slow);
         let ent = self.field_entry(&fs, insn, h, slow);
         let vt = self.fb.load(MemKind::I32U8, ent, fs.val);
@@ -665,6 +701,18 @@ impl<L: Lang> Tr<'_, '_, L> {
         let ent = self.field_entry(&fs, insn, h, slow);
         let o0 = self.fb.load(MemKind::I64, ent, fs.val);
         let o1 = self.fb.load(MemKind::I64, ent, fs.val + 8);
+        let m = self.i64c(0xff);
+        let ot = self.fb.binary(BinaryOp::Band, o0, m);
+        let ot = self.fb.convert(ConvOp::Wrap, Type::I32, ot);
+        if !ts.fresh_ok.is_empty() {
+            let (fresh, store) = (self.fb.create_block(), self.fb.create_block());
+            let empty = self.is_tag(ot, self.spec.nil_tag);
+            self.fb.brif(empty, fresh, &[], store, &[]);
+            self.fb.switch_to_block(fresh);
+            self.zeros_ok(h, ts.fresh_ok, slow);
+            self.fb.jump(store, &[]);
+            self.fb.switch_to_block(store);
+        }
         match (self.var(a), self.kind(a)) {
             (Some(var), Kind::Num) => {
                 let v = self.fb.use_var(var);
@@ -711,9 +759,6 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         // Release the old value: nothing for a trivial tag, a decrement unless it was the last
         // (or a sticky) reference, else drop it in Rust.
-        let m = self.i64c(0xff);
-        let ot = self.fb.binary(BinaryOp::Band, o0, m);
-        let ot = self.fb.convert(ConvOp::Wrap, Type::I32, ot);
         let not_triv = self.fb.create_block();
         let call = self.fb.create_block();
         let triv = self.in_mask(self.spec.trivial, ot);
@@ -1032,29 +1077,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
         let join = self.fb.create_block();
         let obj = self.slot_addr(b);
-        let kind = self.kind(a);
-        if matches!(kind, Kind::Num | Kind::Boxed) {
-            let miss = self.fb.create_block();
-            let n = self.num_or(a, miss);
-            match (set.plain_ref)(&mut self.fb, cells, obj, miss) {
-                Some(at) => {
-                    let w = self.num_word_of(fs.words.layout, n);
-                    (set.plain_put)(&mut self.fb, at, w);
-                    self.fb.jump(join, &[]);
-                }
-                None => self.fb.jump(miss, &[]),
-            }
-            self.fb.switch_to_block(miss);
-        }
-        if let Some(spec) = L::JIT_SLOT_FIELD.filter(|s| s.set.is_some()) {
-            let miss = self.fb.create_block();
-            let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
-            match spec.set.and_then(|f| f(&mut self.fb, cells, name, obj, miss)) {
-                Some(at) => self.slot_store(spec, at, a, miss, join)?,
-                None => self.fb.jump(miss, &[]),
-            }
-            self.fb.switch_to_block(miss);
-        }
+        let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
+        self.cached_store(fs, cells, name, obj, a, join)?;
         let miss = self.fb.create_block();
         let w = self.word_borrowed(fs.words, a, miss);
         if (set.create)(&mut self.fb, cells, obj, w, miss) {
@@ -1070,6 +1094,35 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(join, &[]);
         }
         self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// Write `R(a)` over the field of `obj` that `cells` find, then go to `join`. Goes on here when they
+    /// find none.
+    pub(super) fn cached_store(
+        &mut self, fs: crate::bytecode::jit::IcFieldSpec<L::Ic>, cells: *const std::cell::Cell<L::Ic>, name: *const u8, obj: V, a: usize, join: Block,
+    ) -> Result<(), String> {
+        if let Some(set) = fs.set.filter(|_| matches!(self.kind(a), Kind::Num | Kind::Boxed)) {
+            let miss = self.fb.create_block();
+            let n = self.num_or(a, miss);
+            match (set.plain_ref)(&mut self.fb, cells, obj, miss) {
+                Some(at) => {
+                    let w = self.num_word_of(fs.words.layout, n);
+                    (set.plain_put)(&mut self.fb, at, w);
+                    self.fb.jump(join, &[]);
+                }
+                None => self.fb.jump(miss, &[]),
+            }
+            self.fb.switch_to_block(miss);
+        }
+        if let Some(spec) = L::JIT_SLOT_FIELD.filter(|s| s.set.is_some()) {
+            let miss = self.fb.create_block();
+            match spec.set.and_then(|f| f(&mut self.fb, cells, name, obj, miss)) {
+                Some(at) => self.slot_store(spec, at, a, miss, join)?,
+                None => self.fb.jump(miss, &[]),
+            }
+            self.fb.switch_to_block(miss);
+        }
         Ok(())
     }
 

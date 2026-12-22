@@ -36,8 +36,14 @@ pub const MAX_STACK_SLOTS: usize = (1024 / 16) * 1024 * 1024;
 
 /// The runtime state (`lua_State` plus its global state). Natives take it as `&mut LuauCtx`.
 pub struct Runtime {
+    /// What scripts may reach outside the language. A new runtime allows nothing.
+    pub access: lumen_os::access::Access,
     /// The global table of the running thread (`getfenv(0)`), and of chunks loaded from now on.
     pub globals: Gc<Obj>,
+    /// The environment of a function may have changed since its imports were resolved.
+    pub(crate) envs_moved: bool,
+    /// The strings that name things in chunks and in what the host gave them.
+    pub(crate) names: std::cell::RefCell<lumen_vm::table::Names<lumen_vm::string::ByteStr>>,
     pub registry: Gc<Obj>,
     /// Metatables of the types without their own (`string` has one), by `Value` tag.
     pub type_meta: [Option<Gc<Obj>>; 13],
@@ -163,7 +169,10 @@ impl Runtime {
         main.set_max_depth(MAX_CALLS);
         let main = Box::into_raw(main);
         let mut rt = Runtime {
+            access: Default::default(),
             globals: empty_table(),
+            envs_moved: false,
+            names: Default::default(),
             registry: empty_table(),
             type_meta: Default::default(),
             call_hook: Some(crate::lang::call_hook),
@@ -227,6 +236,11 @@ impl Runtime {
     pub fn new() -> Runtime {
         let mut rt = Runtime::bare();
         crate::stdlib::open_all(&mut rt);
+        rt.share_names(&rt.globals);
+        let libraries = table(&rt.globals).entries();
+        for library in libraries.iter().filter_map(|(_, v)| v.as_table()) {
+            rt.share_names(library);
+        }
         rt
     }
 
@@ -235,12 +249,29 @@ impl Runtime {
         self.state.insert(TypeId::of::<T>(), Box::new(value));
     }
 
+    /// The global a script sees under `name`, also after [`Runtime::sandbox`].
     pub fn get_global(&self, name: &str) -> Value {
-        table(&self.globals).get_str(name.as_bytes())
+        let globals = table(&self.globals);
+        let shared = || match globals.meta.as_ref().map(|mt| table(mt).get_str(b"__index")) {
+            Some(Value::Table(shared)) => table(&shared).get_str(name.as_bytes()),
+            _ => Value::Nil,
+        };
+        match globals.get_str(name.as_bytes()) {
+            Value::Nil => shared(),
+            own => own,
+        }
     }
 
     pub fn set_global(&mut self, name: &str, v: Value) {
-        table_mut(&self.globals).set_str(name, v);
+        let name = self.names.get_mut().get(name.as_bytes());
+        let _ = table_mut(&self.globals).set(Value::Str(name), v);
+    }
+
+    /// Give the string keys of `t`, a table that the host made, the objects that chunks use for the
+    /// same names: scripts then read its fields as fast as those of their own tables. Bound modules
+    /// and classes have them.
+    pub fn share_names(&self, t: &Gc<Obj>) {
+        table_mut(t).share_names(&mut self.names.borrow_mut());
     }
 
     /// `f(args...)`, results in `out` (cleared first): natives directly, Luau closures through

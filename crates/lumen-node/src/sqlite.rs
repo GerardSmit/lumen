@@ -392,7 +392,8 @@ fn stmt_ptr(ctx: &mut Ctx, id: u32) -> Result<*mut c_void, NativeError> {
 
 pub(crate) use bindings::Module;
 
-#[lumen_bind::module(name = "__sqlite")]
+// A statement can reach any path (`ATTACH`, `VACUUM INTO`), also in a database in memory.
+#[lumen_bind::module(name = "__sqlite", needs(disk))]
 pub(crate) mod bindings {
     use super::*;
 
@@ -1065,7 +1066,7 @@ pub(crate) mod bindings {
         Ok(Value::from_string(v))
     }
 
-    #[op(coerce, name = "setCustomSQLite")]
+    #[op(coerce, name = "setCustomSQLite", needs(native))]
     pub fn set_custom_sqlite(ctx: &mut Ctx, path: String) -> Result<Value, OpError> {
         if !std::path::Path::new(&path).is_file() {
             return Err(NativeError::runtime(format!(
@@ -1089,7 +1090,7 @@ pub(crate) mod bindings {
     /// function, which lets any SQL text load native code.
     const SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION: c_int = 1005;
 
-    #[op(name = "enableLoadExtension")]
+    #[op(name = "enableLoadExtension", needs(native))]
     pub fn enable_load_extension(ctx: &mut Ctx, id: u32, allow: Value) -> Result<Value, OpError> {
         let db = db_ptr(ctx, id)?;
         let enabled = match allow {
@@ -1125,7 +1126,7 @@ pub(crate) mod bindings {
         Ok(Value::Undefined)
     }
 
-    #[op(coerce, name = "loadExtension")]
+    #[op(coerce, name = "loadExtension", needs(native))]
     pub fn load_extension(ctx: &mut Ctx, id: u32, path: String) -> Result<Value, OpError> {
         let db = db_ptr(ctx, id)?;
         let path = std::ffi::CString::new(path)

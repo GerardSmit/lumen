@@ -301,6 +301,9 @@ pub fn install_module<M: Module<PyHost>>(it: &mut Interp, m: &Obj) -> R<()> {
     if let Some(init) = items.init {
         init(it, &Value::Obj(m.clone()))?;
     }
+    if let Kind::Dict(d) = &d.kind {
+        d.borrow_mut().share_names(&mut it.names.borrow_mut());
+    }
     Ok(())
 }
 

@@ -701,6 +701,19 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     {
         return STATUS_OK;
     }
+    if L::TAIL_NEST != 0 && crate::bytecode::insn::in_tail(w, p.code[pc as usize + 1]) {
+        // The interpreter replaces frames, once no native code runs in them any more.
+        let full = th.frames.last().unwrap_unchecked().tails >= L::TAIL_NEST;
+        let leaves = match L::callee(&th.stack[func]) {
+            Callee::Closure(_) => full,
+            Callee::Native => false,
+            // One that stands for a closure may get to it only on the call.
+            Callee::Other => full || th.frames.len() == 1 && lang.tail_leaves(&th.stack[func]),
+        };
+        if leaves {
+            return STATUS_DEOPT;
+        }
+    }
     if !calls_may_nest(th) {
         let native_here = th.yieldable
             && th.nest == 1
@@ -733,7 +746,7 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     }
     th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
     let mark = super::hint::mark(th);
-    let r = call_at(lang, th, func, nargs, want);
+    let r = call_at(lang, th, func, nargs, want, Some((p, pc as usize)));
     super::hint::unmark(th, mark);
     match r {
         Ok(()) => {
@@ -745,6 +758,48 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
             (*f).tail.raised = raised as u64;
             s
         }
+    }
+}
+
+/// The raw entry called by the `Call` at `pc` returned while [`Lang::RAW_FLAG`]'s byte was set.
+pub(super) unsafe extern "C" fn h_raw_after<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
+    let (lang, th) = parts(f);
+    let word = th.raw[0];
+    th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
+    match lang.raw_after(th) {
+        Ok(()) => {
+            th.raw[0] = word;
+            refresh(f, th);
+            STATUS_OK
+        }
+        Err(e) => fail(f, th, e),
+    }
+}
+
+/// What the raw entry called by the `Call` at `pc` left that native code makes no value of: an error
+/// when it `failed`, or a wide integer, which becomes the result.
+pub(super) unsafe extern "C" fn h_raw_end<L: Lang>(f: *mut Frame<L>, pc: u32, failed: u32) -> u32 {
+    use crate::bytecode::NativeCall;
+    use lumen_common::native::raw::{raw_error, Raw};
+    let (lang, th) = parts(f);
+    let p = proto(f);
+    let w = p.code[pc as usize];
+    let call = NativeCall { func: window(th).0 + a_of(w), nargs: b_of(w) - 1 };
+    let word = th.raw[0];
+    th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
+    if failed != 0 {
+        // SAFETY: the entry failed just now.
+        let e = lang.raw_error(th, call, raw_error(word));
+        return fail(f, th, e);
+    }
+    let unsigned = p.jit.native_at(pc as usize).is_some_and(|s| matches!(s.what, super::NativeUse::Raw(e) if e.ret == Raw::U64));
+    match lang.raw_wide(th, call, if unsigned { word as i128 } else { word as i64 as i128 }) {
+        Ok(v) => {
+            th.clear(call.func, call.func + call.nargs + 1);
+            th.stack[call.func] = v;
+            STATUS_OK
+        }
+        Err(e) => fail(f, th, e),
     }
 }
 
@@ -763,7 +818,7 @@ pub(super) unsafe extern "C" fn h_forgen<L: Lang>(f: *mut Frame<L>, pc: u32) -> 
                 refresh(f, th);
                 return STATUS_DEOPT;
             }
-            if let Err((e, raised)) = call_at(lang, th, base + a + 3, 2, nv as i32) {
+            if let Err((e, raised)) = call_at(lang, th, base + a + 3, 2, nv as i32, None) {
                 let s = fail(f, th, e);
                 (*f).tail.raised = raised as u64;
                 return s;

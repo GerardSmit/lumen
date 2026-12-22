@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(class_of(1, 8), Some(0));
         assert_eq!(class_of(16, 16), Some(0));
         assert_eq!(class_of(17, 4), Some(1));
-        assert_eq!(class_of(MAX_CLASS, 16), Some(CLASSES - 1));
+        assert_eq!(class_of(MAX_CLASS, 16), Some(SMALL_CLASSES - 1));
         assert_eq!(class_of(MAX_CLASS + 1, 16), None);
         assert_eq!(class_of(16, 32), None);
         assert_eq!(class_of(0, 1), None);

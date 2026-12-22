@@ -3,8 +3,9 @@
 //! `_xxinterpchannelsmodule.c`; the item queue is `lumen_os::channel::Queue`, the queue the JS
 //! message ports use.
 
-use super::subinterpm::current_interp_id;
+use super::subinterpm::{current_interp_id, group_of};
 use super::xid::Shared;
+use crate::vm::Interp;
 use lumen_os::channel::{Pop, Queue};
 use std::sync::{Mutex, MutexGuard};
 
@@ -169,6 +170,7 @@ impl Chan {
 
 struct Ref {
     id: i64,
+    group: i64,
     /// `None` once closed; the ref stays until no ID object uses it.
     chan: Option<Chan>,
     objcount: i64,
@@ -176,13 +178,22 @@ struct Ref {
 
 struct Channels {
     refs: Vec<Ref>,
+    /// The group of the interpreter that holds the lock: it finds no other channels.
+    group: i64,
     next_id: i64,
 }
 
-static CHANNELS: Mutex<Channels> = Mutex::new(Channels { refs: Vec::new(), next_id: 0 });
+static CHANNELS: Mutex<Channels> = Mutex::new(Channels { refs: Vec::new(), group: 0, next_id: 0 });
 
 fn channels() -> MutexGuard<'static, Channels> {
     CHANNELS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn channels_of(it: &mut Interp) -> MutexGuard<'static, Channels> {
+    let group = group_of(it);
+    let mut all = channels();
+    all.group = group;
+    all
 }
 
 pub(crate) fn drop_interpreter(interp: i64) {
@@ -196,7 +207,7 @@ pub(crate) fn drop_interpreter(interp: i64) {
 
 impl Channels {
     fn index(&self, id: i64) -> Option<usize> {
-        self.refs.iter().position(|r| r.id == id)
+        self.refs.iter().position(|r| r.id == id && r.group == self.group)
     }
 
     fn open_chan(&mut self, id: i64) -> Result<&mut Chan, ChanErr> {
@@ -214,7 +225,7 @@ impl Channels {
             return Err(ChanErr::NoNextId);
         }
         self.next_id += 1;
-        self.refs.push(Ref { id, chan: Some(Chan::new()), objcount: 0 });
+        self.refs.push(Ref { id, group: self.group, chan: Some(Chan::new()), objcount: 0 });
         Ok(id)
     }
 
@@ -296,7 +307,7 @@ impl Channels {
     }
 
     fn drop_id_object(&mut self, id: i64) {
-        let Some(at) = self.index(id) else { return };
+        let Some(at) = self.refs.iter().position(|r| r.id == id) else { return };
         self.refs[at].objcount -= 1;
         if self.refs[at].objcount == 0 {
             self.refs.remove(at);
@@ -305,7 +316,7 @@ impl Channels {
 
     /// The channel IDs, most recently created first.
     fn list(&self) -> Vec<i64> {
-        self.refs.iter().rev().map(|r| r.id).collect()
+        self.refs.iter().rev().filter(|r| r.group == self.group).map(|r| r.id).collect()
     }
 }
 
@@ -348,13 +359,13 @@ pub mod _xxinterpchannels {
 
     /// A channel ID object; `force` allows an ID whose channel does not exist.
     fn new_id(it: &mut Interp, cid: i64, end: i32, force: bool, resolve: bool) -> R<Py<ChannelID>> {
-        let added = channels().add_id_object(cid);
-        match added {
-            Ok(()) => {}
-            Err(ChanErr::NotFound) if force => {}
+        let added = channels_of(it).add_id_object(cid);
+        let counted = match added {
+            Ok(()) => true,
+            Err(ChanErr::NotFound) if force => false,
             Err(e) => return Err(chan_error(it, e, cid)),
-        }
-        Ok(Py::new(it, ChannelID { id: cid, end, resolve }))
+        };
+        Ok(Py::new(it, ChannelID { id: cid, end, resolve, counted }))
     }
 
     /// Rebuilds a channel ID that was shared from another interpreter.
@@ -394,11 +405,14 @@ pub mod _xxinterpchannels {
         pub(crate) id: i64,
         pub(crate) end: i32,
         pub(crate) resolve: bool,
+        pub(crate) counted: bool,
     }
 
     impl Drop for ChannelID {
         fn drop(&mut self) {
-            channels().drop_id_object(self.id);
+            if self.counted {
+                channels().drop_id_object(self.id);
+            }
         }
     }
 
@@ -492,7 +506,7 @@ pub mod _xxinterpchannels {
     /// Create a new cross-interpreter channel and return a unique generated ID.
     #[op]
     fn create(it: &mut Interp) -> R<Value> {
-        let made = channels().create();
+        let made = channels_of(it).create();
         let cid = match made {
             Ok(c) => c,
             Err(e) => return Err(chan_error(it, e, -1)),
@@ -500,7 +514,7 @@ pub mod _xxinterpchannels {
         match new_id(it, cid, BOTH, false, false) {
             Ok(id) => Ok(id.into_value()),
             Err(e) => {
-                let _ = channels().destroy(cid);
+                let _ = channels_of(it).destroy(cid);
                 Err(e)
             }
         }
@@ -513,7 +527,7 @@ pub mod _xxinterpchannels {
     #[op]
     fn destroy(it: &mut Interp, #[kw] cid: &Value) -> R<()> {
         let cid = channel_id(it, cid)?;
-        let r = channels().destroy(cid);
+        let r = channels_of(it).destroy(cid);
         r.map_err(|e| chan_error(it, e, cid))
     }
 
@@ -522,7 +536,7 @@ pub mod _xxinterpchannels {
     /// Return the list of all IDs for active channels.
     #[op]
     fn list_all(it: &mut Interp) -> R<Value> {
-        let ids = channels().list();
+        let ids = channels_of(it).list();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             out.push(new_id(it, id, BOTH, false, false)?.into_value());
@@ -540,8 +554,8 @@ pub mod _xxinterpchannels {
     fn list_interpreters(it: &mut Interp, #[kw] cid: &Value, #[kwonly] send: bool) -> R<Value> {
         let cid = channel_id(it, cid)?;
         let mut found = Vec::new();
-        for id in interpreter_ids() {
-            let r = channels().is_associated(cid, id, send);
+        for id in interpreter_ids(it) {
+            let r = channels_of(it).is_associated(cid, id, send);
             match r {
                 Ok(true) => found.push(id),
                 Ok(false) => {}
@@ -561,10 +575,10 @@ pub mod _xxinterpchannels {
     #[op]
     fn send(it: &mut Interp, #[kw] cid: &Value, #[kw] obj: &Value) -> R<()> {
         let cid = channel_id(it, cid)?;
-        let checked = channels().check_sendable(cid);
+        let checked = channels_of(it).check_sendable(cid);
         checked.map_err(|e| chan_error(it, e, cid))?;
         let data = xid::share(it, obj)?;
-        let sent = channels().send(cid, current_interp_id(), data);
+        let sent = channels_of(it).send(cid, current_interp_id(), data);
         sent.map_err(|e| chan_error(it, e, cid))
     }
 
@@ -577,7 +591,7 @@ pub mod _xxinterpchannels {
     #[op]
     fn recv(it: &mut Interp, #[kw] cid: &Value, #[kw] dflt: Option<&Value>) -> R<Value> {
         let cid = channel_id(it, cid)?;
-        let got = channels().recv(cid, current_interp_id());
+        let got = channels_of(it).recv(cid, current_interp_id());
         match got.map_err(|e| chan_error(it, e, cid))? {
             Some(data) => xid::unshare(it, &data),
             None => match dflt {
@@ -621,7 +635,7 @@ pub mod _xxinterpchannels {
         #[kwonly] #[default(false)] force: bool,
     ) -> R<()> {
         let cid = channel_id(it, cid)?;
-        let r = channels().close(cid, i32::from(send) - i32::from(recv), force);
+        let r = channels_of(it).close(cid, i32::from(send) - i32::from(recv), force);
         r.map_err(|e| chan_error(it, e, cid))
     }
 
@@ -641,7 +655,7 @@ pub mod _xxinterpchannels {
         let _ = force;
         let cid = channel_id(it, cid)?;
         let (send, recv) = if !send && !recv { (true, true) } else { (send, recv) };
-        let r = channels().release(cid, current_interp_id(), i32::from(send) - i32::from(recv));
+        let r = channels_of(it).release(cid, current_interp_id(), i32::from(send) - i32::from(recv));
         r.map_err(|e| chan_error(it, e, cid))
     }
 

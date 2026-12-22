@@ -6,6 +6,11 @@ and a run of the workflow on GitHub are separate checks. No physical
 console results have been collected. The [service designs](portable-runtime-services.md)
 use the measured array costs.
 
+This is a record of that work. The standalone export of single functions and the compiler adapters it
+describes have since been removed, so most commands below no longer run. Compiled programs now go
+through [Lumen IR](lumen-ir.md) and the [LLVM backend](llvm.md). "Current scope" is the scope at the
+end of the log.
+
 ## Current scope
 
 | Area | Local evidence | Open work |
@@ -192,7 +197,7 @@ result. It must fail exactly the named guest assertion. This change also
 adds an opt-in portable bytecode decoder, a small arithmetic interpreter
 and the coroutine contracts under separate Cargo features on the VM.
 
-The [array experiment](../examples/console-gc/TESTING.md#managed-array-experiment)
+The array experiment
 uses the VM heap directly. Compiler-side lowering and target-side services
 can be selected independently. The probes keep the storage and ownership
 ABI private and compare the managed method to a matched scalar link.

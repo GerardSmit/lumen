@@ -11,7 +11,7 @@ option reference and holds the checklist for porting a hand-written native to a 
 
 Every Rust, JS, Python and Luau example below is quoted from
 [`crates/lumen-bind/tests/guide.rs`](../crates/lumen-bind/tests/guide.rs), which compiles and runs
-it against all three hosts:
+it against these three hosts:
 
 ```sh
 cargo test -p lumen-bind --test guide
@@ -19,7 +19,10 @@ cargo test -p lumen-bind --test guide
 
 `crates/lumen-bind/tests/docs_sync.rs` fails when a code block here no longer matches the file it
 is quoted from. Where a host behaves differently from the others, the text says so; the
-[differences](#where-the-hosts-differ) are collected at the end.
+[differences](#where-the-hosts-differ) are collected at the end. GDScript and Pascal Script have hosts
+too: the statically typed host has [a section](#static-types-enumerations-and-records) of its own, and
+[languages/pascal.md](languages/pascal.md#embedding) and
+[languages/gdscript.md](languages/gdscript.md) describe what scripts see.
 
 ## The model
 
@@ -30,12 +33,18 @@ is quoted from. Where a host behaves differently from the others, the text says 
 FnDesc  ClassDesc  ModuleDesc                  neutral descriptors: names, parameters, flags, hints
 Native<H>  Methods<H>  Module<H>               thunks generic over `H: Host`
             |
-            +-- JsHost   lumen::embed          crates/lumen-js/src/embed_convert.rs      NAME = "js"
-            +-- PyHost   lumen_py::bind        crates/lumen-py/src/bind/              NAME = "py"
-            +-- Luau     lumen_luau::bind      crates/lumen-luau/src/bind.rs          NAME = "luau"
+            +-- JsHost   lumen_js::embed       crates/lumen-js/src/embed_convert.rs      NAME = "js"
+            +-- PyHost   lumen_py::bind        crates/lumen-py/src/bind/                 NAME = "py"
+            +-- Luau     lumen_luau::bind      crates/lumen-luau/src/bind.rs             NAME = "luau"
+            +-- Gd       lumen_gdscript::bind  crates/lumen-gdscript/src/bind.rs         NAME = "gdscript"
+            +-- Pascal   lumen_pascal::bind    crates/lumen-pascal/src/bind.rs           NAME = "pascal"
+            +-- compiled programs              crates/lumen-vm/src/managed/dynamic/bind.rs   NAME = "compiled"
 ```
 
 - The macros emit a descriptor and a generic thunk for each declaration. They know no language.
+- Programs compiled ahead of time call the same modules: the embedder registers one with
+  `lumen_vm::managed::dynamic::bind::register`, and names, `only` and `skip` follow the language the
+  program was written in ([lumen-ir.md](lumen-ir.md#fields-and-methods-in-native-code), *Native modules*).
 - A host implements the `Host` trait once (`crates/lumen-bind/src/host.rs`). The trait holds the
   conversion primitives (`to_f64`, `to_str`, `from_list`, ...), the calling convention (`bind`
   maps the arguments to the declared parameters and raises the host's arity errors) and class and
@@ -158,7 +167,7 @@ A single op can be installed without a module: `#[op] fn clamp` generates `clamp
 ## Operations
 
 `#[op]` on a free function declares a native. The options are `name = ".."`, `rename(..)`,
-`only(..)`, `skip(..)`, `coerce`, `async` and `hint(..)`; the rest of this section is about the
+`only(..)`, `skip(..)`, `coerce`, `async`, [`needs(..)`](#needs) and `hint(..)`; the rest of this section is about the
 signature.
 
 ### Parameters
@@ -351,14 +360,36 @@ The messages are the host's own. JS names the function and the parameter
 
 Some parameters are not script arguments:
 
-- `&mut Ctx` is the engine context (`Host::Ctx`): `lumen::embed::Ctx` in JS,
+- `&mut Ctx` is the engine context (`Host::Ctx`): `lumen_js::embed::Ctx` in JS,
   `lumen_py::Interp` in Python, `lumen_luau::LuauCtx` in Luau. Taking it ties the declaration
   to that host and lets the native run script code.
 - `This<T>` is the receiver as a host value, for a receiver that is not borrowed as `&self` or `&mut self`.
 - `&State<T>` and `&mut State<T>` are typed per-engine state the embedder installed (every host
   implements `StateHost`; see [State](#state)).
+- `Files` is the file system of the runtime, by value, so an `async` native can take it along. Use it
+  in place of `std::fs` (see [Needs](#needs)).
 - `Callback<'_>` is a script function the native calls while it runs (see
   [Callbacks](#callbacks)); it is a script argument, not injected.
+
+### Needs
+
+`needs(process, native, net, disk, system)` names what a native reaches outside the language. A
+runtime whose access lacks one refuses the call before it converts an argument, with
+`NativeError::denied`. It goes on `#[op]`, `#[method]`, `#[constructor]` and the like, or on a whole
+`#[methods]` block or `#[module]`. [security.md](security.md) lists the capabilities.
+
+<!-- from: crates/lumen-bind/tests/mock_host.rs -->
+```rust
+#[op(needs(net))]
+pub fn start_remote() -> f64 {
+    2.0
+}
+
+#[op]
+pub fn listing(files: Files, name: String) -> String {
+    format!("{}/{name}", files.0)
+}
+```
 
 ### Results and errors
 
@@ -523,6 +554,19 @@ assert(missing.kind == "os" and missing.code == "ENOENT")
 local _, from_luau = pcall(function() errors.fail("value") end)
 assert(tostring(from_luau) == "bad value")
 ```
+
+### Natives of numbers and booleans
+
+A native whose parameters are only `f64`, `f32`, `i32`, `u32`, `i64`, `u64` and `bool` and whose
+result is one of them, nothing, or a `NativeResult` of these also gets an entry on plain 64-bit words
+(`FnDesc::raw`, `lumen_common::native::raw`). In a hot loop native code calls that entry itself: about
+10 ns instead of 100 to 300, in every language. There is nothing to declare. An injected parameter
+(`ctx`, a receiver, `State`) or any other type keeps the ordinary call, so what a program calls many
+times per frame is best written with numbers: `set_position(id: u32, x: f64, y: f64)` rather than a
+struct or a name.
+
+A result type of your own that every host converts as it does a number can implement
+`lumen_bind::RawRet` to be one of them.
 
 ## Types
 
@@ -1887,6 +1931,8 @@ fn call<N: Native<Mock>>(
 8. Add a registration helper (`install_module` in Luau, `module_object` in Python) and run the
    shared declarations against the new host the way `crates/lumen-bind/tests/guide.rs` does for
    the three existing ones.
+9. Where the language runs on the shared VM, keep `FnDesc::raw` with the function value and implement
+   `Lang::raw_entry` and the hooks next to it, so that native code calls natives of numbers itself.
 
 ## Where the hosts differ
 
@@ -1967,6 +2013,6 @@ fn run_luau(rt: &mut Runtime, script: &str) {
 ```
 
 `crates/lumen-bind/external-ext` is an extension written the way a third-party crate would be: its
-own `[workspace]`, depending on `lumen` (feature `embed`) and `lumen-bind` by path. It proves the
+own `[workspace]`, depending on `lumen-js` (feature `embed`) and `lumen-bind` by path. It proves the
 macros only use public paths and has a benchmark of the macro wrapper against a hand-written
 native function.

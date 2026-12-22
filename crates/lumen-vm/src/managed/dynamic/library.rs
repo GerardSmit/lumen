@@ -120,6 +120,13 @@ impl Context {
             let v = r.peek(on, |v| (v.is_text() || v.as_num().is_some()).then(|| v.clone()))?;
             return Some(text_of(self, &[v], false));
         }
+        if site.is_none() {
+            match (id, rest) {
+                (I::GetOwn, &[key]) => return Some(objects::get_own(self, &r.get(on), &r.get(key))),
+                (I::SetOwn, &[key, value]) => return Some(objects::set_own(self, &r.get(on), &r.get(key), r.get(value))),
+                _ => {}
+            }
+        }
         let kind = match id {
             I::TextUnitAt => {
                 let (dest, 2) = site? else { return None };
@@ -269,7 +276,7 @@ impl Context {
             160..=223 => lists::call(self, id, &args),
             224..=255 => maps::call(self, id, &args),
             256..=287 => iteration::call(self, id, &args),
-            288..=319 | 612..=613 => objects::call(self, id, &args),
+            288..=319 | 612..=625 => objects::call(self, id, &args),
             320..=351 => bits::call(self, id, &args),
             #[cfg(feature = "aot-fiber")]
             352..=399 | 783..=784 | 795 => self.fiber_intrinsic(id, args),

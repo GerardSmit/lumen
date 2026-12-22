@@ -1,17 +1,24 @@
 > **Scope:** JavaScript only. The front half exists: the TypeScript / JSDoc analysis and soundness
 > checker (`crates/lumen-js/src/typescript/`, feature `typed`, `lumen-cli typed`), which the source
 > comments cite by section. The tier that generates faster code from the type facts is a design
-> and is not implemented. The "Status" line below says "nothing implemented"; read it as
-> referring to that code-generation half. References to the old cycle GC refer to the collector
-> now in `lumen_vm::collect`.
+> and is not implemented.
+>
+> **The design is older than the current engine.** Where it speaks of the bytecode VM, `Chunk`
+> fields, the template or whole-function JIT, `ChunkJit`, `build_fn`, `inline.rs`, `call.rs`,
+> `MathGuard` or `LUMEN_JIT_EAGER`, it means the JS-only engine that is deleted. JS now compiles
+> through [Lumen IR](lumen-ir.md) and runs on the shared loop and JIT ([lumen-vm.md](lumen-vm.md)),
+> so stages 1 and 3 need to be replanned there. What uses annotations today: the ahead-of-time
+> compiler reads them as untrusted types of variables (`crates/lumen-js/src/ir/annotations.rs`), and
+> `lumen_vm::ir::specialize` tests a value's tag before it relies on one. `SEC_TYPES`,
+> `SEC_NATIVE`, `attach_types`, `LUMEN_TYPED_REPORT`, `LUMEN_TYPED_STRESS` and the `--typed=` modes do
+> not exist.
 
 # Typed tier: using TypeScript and JSDoc types to make code faster
 
-Status: design, nothing implemented. Companion to [jit.md](jit.md) and
-[jit-optimizations.md](jit-optimizations.md). Read the "Where lumen is today" table in the
-latter first. This document assumes the tiers described there: tree-walker, bytecode VM,
-template/whole-function JIT with `Kind::{Num, Bool, Boxed}`, and the AOT blob of
-`crates/lumen-js/src/precompiled.rs`.
+Status: design; the code-generation half is not implemented. Companion to [jit.md](jit.md) and
+[jit-optimizations.md](jit-optimizations.md). This document assumes the tiers of the engine it was
+written against: tree-walker, bytecode VM, template / whole-function JIT with
+`Kind::{Num, Bool, Boxed}`, and the AOT blob of `crates/lumen-js/src/precompiled.rs`.
 
 The plan has three stages. Each stage is useful without the next one.
 
@@ -30,7 +37,7 @@ throws, like Static Hermes, is possible later but is not part of this plan.
 
 ---
 
-## 1. Where lumen is today (grounding)
+## 1. Where lumen stood when this was written (grounding)
 
 - **TypeScript is erased before the engine sees it.** `.ts`/`.mts`/`.cts` files go through
   `crates/lumen-node/src/js/typescript_strip.js` (called from `module.js`, lines 602 and 605;
@@ -738,7 +745,7 @@ shippable on its own.
 
 ## 10. Expected speedups (honest)
 
-Baselines: lumen's JIT today (about 10x behind V8 on V8-v7), and lumen's interpreter (iOS).
+Baselines: lumen's JIT when this was written (about 10x behind V8 on V8-v7), and lumen's interpreter (iOS).
 
 | Code category | Stage 1 (hints) | Stage 3 vs lumen JIT | Stage 3 AOT vs interpreter (iOS) |
 |---|---|---|---|

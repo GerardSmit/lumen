@@ -38,7 +38,7 @@ pub use class::{
 };
 pub use convert::{buffer_error, index, native_error};
 pub use lumen_bind::{ErrorKind, NativeError, NativeResult, This};
-pub use path::{bytes_path, convert_path, fspath, wrap_path, FsPath, PathArg, PathOrFd};
+pub use path::{bytes_path, convert_path, fspath, system_path, wrap_path, FsPath, PathArg, PathOrFd};
 
 use crate::object::Kind;
 use args::takes_receiver;
@@ -301,6 +301,13 @@ fn needs_kwonly(d: &FnDesc, n: usize) -> bool {
     n > d.max_pos as usize && d.named().skip(d.max_pos as usize).any(|p| !p.optional())
 }
 
+impl lumen_bind::FilesHost for PyHost {
+    type Files = lumen_os::access::Files;
+    fn files(cx: &PyCx<'_>) -> Self::Files {
+        lumen_os::access::Files::new(cx.it().platform.borrow().filesystem())
+    }
+}
+
 impl Host for PyHost {
     const NAME: &'static str = "py";
     type Tag = lumen_bind::hosts::Py;
@@ -312,6 +319,10 @@ impl Host for PyHost {
 
     fn entry<N: Native<Self>>() -> Self::Entry {
         py_entry::<N>
+    }
+
+    fn granted(it: &mut Interp) -> lumen_bind::Caps {
+        it.platform.borrow().caps()
     }
 
     #[inline(always)]

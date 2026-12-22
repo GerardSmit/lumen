@@ -1285,6 +1285,15 @@ pub trait RealmLauncher: Send + Sync {
     fn signal_pid(&self, pid: u32, signal: i32) -> bool;
 }
 
+/// `process.cwd()`: the realm's directory when embedded, else that of the runtime's files.
+pub fn cwd(ctx: &mut Ctx) -> std::io::Result<String> {
+    let dir = match ctx.op_state().get::<RealmProcess>() {
+        Some(realm) => realm.cwd.clone(),
+        None => sysfs::with_files(ctx.access().files(), sysfs::current_dir)?,
+    };
+    Ok(dir.to_string_lossy().into_owned())
+}
+
 impl RealmProcess {
     /// Resolve `path` against the realm's working directory (absolute paths pass through).
     pub fn resolve(&self, path: &str) -> std::path::PathBuf {
@@ -1371,12 +1380,18 @@ pub fn write_std_fd(ctx: &mut Ctx, fd: u32, bytes: &[u8]) -> std::io::Result<()>
 /// `__filename`, `require.cache` keys and paths handed to Node APIs that reject them.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+    if let Some(real) = sysfs::scoped_realpath(path.as_ref()) {
+        return real;
+    }
     std::fs::canonicalize(path).map(strip_verbatim)
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::path::PathBuf> {
     use lumen_os::vfs::FileSystem;
+    if let Some(real) = sysfs::scoped_realpath(path.as_ref()) {
+        return real;
+    }
     lumen_os::vfs::mem()
         .realpath(&path.as_ref().to_string_lossy())
         .map(std::path::PathBuf::from)

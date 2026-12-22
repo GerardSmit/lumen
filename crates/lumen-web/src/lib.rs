@@ -83,7 +83,7 @@ mod http_policy {
         cfg!(target_arch = "wasm32")
     }
 
-    #[lumen_bind::op(name = "requestSync")]
+    #[lumen_bind::op(name = "requestSync", needs(net))]
     pub fn request_sync(
         ctx: &mut Ctx,
         method: String,
@@ -1430,7 +1430,7 @@ mod http_ops {
     /// `(method, url, headerPairs, bodyOrUndefined, resolve, reject, redirectMode?)`: one HTTP
     /// request on the threadpool, settled through the TaskRegistry like every async op. Returns
     /// the request's cancellation control.
-    #[op(coerce)]
+    #[op(coerce, needs(net))]
     #[allow(clippy::too_many_arguments)]
     fn request(
         ctx: &mut Ctx,

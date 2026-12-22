@@ -1,14 +1,16 @@
 # Python (`crates/lumen-py`)
 
-A from-scratch Python implementation in Rust. The target is CPython 3.14 semantics (moving from
-3.12; Home Assistant and Hermes need 3.14). The interpreter and every module that is C in
+A from-scratch Python implementation in Rust. The target is CPython 3.14 semantics; what is missing
+from 3.14 is listed under [Known gaps](#known-gaps). The interpreter and every module that is C in
 CPython are written in Rust; the pure-Python standard library is CPython's own, vendored
 unmodified.
 
 ## Front end
 
 `lexer.rs` (tokens including INDENT/DEDENT), `parser.rs` and `parser/` (to `ast::Module`, which
-mirrors CPython's `ast` node for node), `symtable.rs` (scopes) and `compile.rs` (to `bytecode.rs`).
+mirrors CPython's `ast` node for node), `symtable.rs` (scopes) and `ir/` (to
+[Lumen IR](../lumen-ir.md), from which the shared bytecode of each code object is written the first time
+it runs). `LUMEN_IR_LOG=1` prints both.
 3.14 language features in place: t-strings (PEP 750; `string.templatelib`'s `Template` and
 `Interpolation` are native, `builtins/templatelib.rs`), lazy annotations (PEP 649/749:
 `__annotate__` functions, `__annotate_func__` / `__annotations_cache__` on classes,
@@ -20,13 +22,14 @@ type with the receiver instead of building a bound method.
 
 ## Runtime
 
-A stack VM with heap-allocated frames (`vm.rs`, `call.rs`, `iter.rs`), so generators and coroutines
-suspend by keeping their frame. Objects are reference counted, which gives CPython-like
-deterministic finalization (`__del__`, weakref callbacks). Threads are OS threads under a global
+Code runs on the shared register loop and JIT (`shared/`: the `Lang` implementation, extension
+operations, attribute caches and generators). A generator or coroutine keeps its parked thread of
+frames. Objects are reference counted, which gives CPython-like deterministic finalization (`__del__`,
+weakref callbacks). Threads are OS threads under a global
 interpreter lock (`threads.rs`). Supporting areas: `import.rs` and `frozen.rs` (import system and
 the embedded stdlib), `trace.rs` and `watch.rs` (PEP 669 monitoring, tracing), `limits.rs`
 (`--max-memory`, interrupts, int/str digit limit), `platform.rs` (the `Platform` trait; `StdPlatform`
-for the OS, `MemPlatform` / `MemFs` for in-memory use).
+for the OS with the [`Access`](../security.md) it is given, `MemPlatform` / `MemFs` for in-memory use).
 
 The interpreter is also a library: `lumen_py::vm::Interp`, `run_main`. `tests/dual_lang.rs` binds
 one `lumen_bind` module into both this interpreter and the JS engine. Embedding is covered in
@@ -79,9 +82,10 @@ index.
   code and last stderr line) must match output recorded from CPython. `cargo test -p lumen-py
   --test corpus`; `LUMEN_PY_CORPUS_FILTER=substr` runs a subset; `scripts/py-corpus.sh regen|run`
   regenerates or prints per-directory counts. Known failures are listed with reasons in
-  `tests/py/expected-failures.txt`: currently 6: five need modules Windows lacks (`_socket`,
-  `os.WNOHANG`, `os.O_NONBLOCK`) and one (`tracing/opcode_stack_effect.py`) was written for
-  3.12 opcodes.
+  `tests/py/expected-failures.txt`: currently 22. All but one fail only on Windows: they need a
+  module that is missing there (`_socket`, `_ssl`, `mmap`, `fcntl`, `pwd`, `resource`), `os.fork`
+  and other POSIX calls, or a C `long` of 8 bytes. The other one
+  (`tracing/opcode_stack_effect.py`) was written for 3.12 opcodes.
 - **CPython's own `Lib/test`**: `scripts/cpython-fetch.sh` checks out CPython 3.14.x into
   `./cpython`; `crates/cpython-test-runner` runs each `test_*.py` in its own process under
   `unittest -v`, compares to `baseline.txt` (`--check`) and rewrites it with `--bless`. The
@@ -92,21 +96,28 @@ index.
 
 ## Performance
 
-No benchmark against CPython is recorded in the repository yet. The only performance gate on
-record is the one for moving Python onto the shared loop: corpus timings must be on par or better
-than the current VM. The heap and collector move was a replacement of Python's own `Rc` heap with
-`lumen_vm::heap`; its merge message does not give timings.
+No benchmark against CPython is recorded in the repository yet.
 
 ## Known gaps
 
-- Python 3.14 language work (PEP 667 `locals()` / `FrameLocalsProxy` on frame snapshots, PEP 696
-  type parameter defaults) and 3.14 natives
-  (`_zstd`, `_interpreters` queues, `_hmac`, Unicode 16.0 UCD, `_ast` for 3.14).
+- Python 3.14 language work: `frame.f_locals` of a function is a `dict` and no write-through proxy (PEP
+  667), and type parameters have no defaults (PEP 696; `class A[T=int]` is a syntax error).
+- 3.14 natives: `_zstd` (so `compression.zstd`), `_interpreters` and its queues, `_hmac`, `_ast` for
+  3.14. `unicodedata` has Unicode 15.0 data.
 - Modules without support: `_tkinter`, `_ctypes`, `_curses`, `_dbm`/`_gdbm`, `_sqlite3`, and
   platform modules that do not apply (`winreg`, `_winapi`, ...), as the CPython runner reports.
 - `dir_fd` is emulated through the directory path (racy); real `*at` calls are needed.
+- Output of a subinterpreter goes to the standard output of the process, also when the embedder
+  captures the output of the interpreter that started it.
+- Linux: `import ssl` and `import zoneinfo` fail (`_ssl.HAS_PSK` and the build data of `sysconfig` are
+  missing).
+- Windows: `subprocess` and `os` process calls work, but `pass_fds` and `preexec_fn` do not. There is no
+  `_socket` and no `_ssl`, so no `socket`, `asyncio`, `ssl` or `multiprocessing`.
 
 ## CLI
+
+[security.md](../security.md) says how to restrict what a script reaches, with `--permission` or when
+embedding.
 
 ```sh
 cargo build --release -p lumen-cli

@@ -18,6 +18,7 @@ fn run_source(name: &str, src: &str, units: &'static [(&'static str, &'static st
             units.iter().find(|(n, _)| n.eq_ignore_ascii_case(file)).map(|(_, src)| src.to_string())
         })),
         defines: vec!["HOST".to_string()],
+        access: Default::default(),
     });
     let program = rt.load(name, src).map_err(|e| format!("{name}{e}"))?;
     rt.run_main(&program).map_err(|e| rt.error_text(&e))?;
@@ -51,6 +52,7 @@ scripts!(
     ints,
     floats,
     strings,
+    lists,
     enums_sets,
     records,
     arrays,
@@ -75,7 +77,7 @@ fn every_script_file_is_tested() {
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".pas").map(str::to_string))
         .collect();
     found.sort();
-    assert_eq!(found.len(), 16, "{found:?}");
+    assert_eq!(found.len(), 17, "{found:?}");
 }
 
 const UTIL: &str = "unit Util;

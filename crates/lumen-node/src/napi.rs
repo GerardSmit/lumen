@@ -8,10 +8,12 @@
 //! [`Env`] and an empty exports object, and returns whatever the addon populated.
 //!
 //! The addon, in turn, calls back into the `napi_*` C functions defined below. Those symbols are
-//! exported from the host executable (lumen-cli is linked with `-export_dynamic` / `-rdynamic`),
-//! so the dynamic linker resolves the addon's undefined `napi_*` references against them — the
-//! same mechanism the real `node` binary uses. [`keep_napi_exports`] takes each symbol's address
-//! so the linker cannot drop them from the static archive.
+//! exported from the host executable, so the dynamic linker resolves the addon's undefined
+//! `napi_*` references against them — the same mechanism the real `node` binary uses. On macOS and
+//! Linux the executable must be linked with `-export_dynamic` / `--export-dynamic`, as lumen-cli
+//! is. On Windows `napi_exports!` exports them from any executable that links this crate; an addon
+//! imports them from `node.exe`, and its delay-load hook (node-gyp adds one) answers with the running
+//! executable.
 //!
 //! # The handle model
 //!
@@ -58,6 +60,8 @@ pub type napi_callback = Option<unsafe extern "C" fn(napi_env, napi_callback_inf
 // napi_status values (subset of the C enum).
 const NAPI_OK: napi_status = 0;
 const NAPI_INVALID_ARG: napi_status = 1;
+const NAPI_OBJECT_EXPECTED: napi_status = 2;
+const NAPI_STRING_EXPECTED: napi_status = 3;
 const NAPI_NUMBER_EXPECTED: napi_status = 6;
 const NAPI_BOOLEAN_EXPECTED: napi_status = 7;
 const NAPI_PENDING_EXCEPTION: napi_status = 10;
@@ -88,15 +92,36 @@ pub struct Env {
     handles: Vec<Box<Value>>,
     /// An exception raised by the addon (`napi_throw*`), surfaced to JS once the call returns.
     pending: Option<Value>,
+    /// The index of the addon in [`NapiState::envs`].
+    addon: usize,
+    /// What the addon stored with `napi_set_instance_data`.
+    instance_data: *mut c_void,
+    /// The last failure, for `napi_get_last_error_info`.
+    failure: napi_status,
+    error_info: napi_extended_error_info,
 }
 
 impl Env {
-    fn new(interp: *mut Ctx) -> Env {
+    fn new(interp: *mut Ctx, addon: usize) -> Env {
         Env {
             interp,
             handles: Vec::new(),
             pending: None,
+            addon,
+            instance_data: std::ptr::null_mut(),
+            failure: NAPI_OK,
+            error_info: napi_extended_error_info {
+                error_message: std::ptr::null(),
+                engine_reserved: std::ptr::null_mut(),
+                engine_error_code: 0,
+                error_code: NAPI_OK,
+            },
         }
+    }
+
+    fn fail(&mut self, status: napi_status) -> napi_status {
+        self.failure = status;
+        status
     }
 
     /// Box a value into the arena and return a stable `napi_value` handle to it.
@@ -114,24 +139,24 @@ impl Env {
     }
 }
 
-/// A realm owns one stable napi_env; individual native calls delimit their handle arenas.
-/// Native callbacks within this realm receive the same environment identity on its owning loop.
+/// Each addon of a realm owns one stable napi_env; individual native calls delimit their handle
+/// arenas. The callbacks of an addon receive the same environment identity on its owning loop.
 struct EnvCall {
     env: napi_env,
     base: usize,
     outer_pending: Option<Value>,
 }
 impl EnvCall {
-    fn new(ctx: &mut Ctx) -> Self {
+    fn new(ctx: &mut Ctx, addon: usize) -> Self {
         if ctx.host_mut::<NapiState>().is_none() {
             ctx.op_state().put(NapiState::default());
         }
         let pointer = ctx as *mut Ctx;
-        let state = ctx.host_mut::<NapiState>().unwrap();
-        let env = state
-            .env
-            .get_or_insert_with(|| Box::new(Env::new(pointer)))
-            .as_mut() as *mut Env;
+        let envs = &mut ctx.host_mut::<NapiState>().unwrap().envs;
+        while envs.len() <= addon {
+            envs.push(Box::new(Env::new(pointer, envs.len())));
+        }
+        let env = envs[addon].as_mut() as *mut Env;
         unsafe {
             (*env).interp = pointer;
             Self {
@@ -154,6 +179,8 @@ impl Drop for EnvCall {
 /// A native call's arguments, behind an [`napi_callback_info`].
 pub struct CbInfo {
     this: Value,
+    /// `new.target`, for a class that is being constructed.
+    new_target: Option<Value>,
     args: Vec<Value>,
     data: *mut c_void,
 }
@@ -187,12 +214,18 @@ use lumen_common::float::trunc_i32_wrapping as to_int32;
 
 /// Wrap an addon C callback (`cb` + its `data`) as a lumen function value. When JS calls it, a
 /// scoped [`Env`] entry and fresh [`CbInfo`] are built and the C callback is invoked.
-fn make_callback_fn(interp: &mut Ctx, name: &str, cb: napi_callback, data: *mut c_void) -> Value {
+fn make_callback_fn(
+    interp: &mut Ctx,
+    addon: usize,
+    name: &str,
+    cb: napi_callback,
+    data: *mut c_void,
+) -> Value {
     // The raw C pointers are Copy and move into a 'static closure. They are not `Send`, but a
     // NativeClosure runs only on the engine's own `!Send` loop thread, so that is fine.
     let closure = move |ip: &mut Ctx, this: Value, args: &[Value]| -> Result<Value, Value> {
         let args = args.to_vec();
-        ip.on_driver(move |ip| invoke_napi_callback(ip, cb, data, this, &args))
+        ip.on_driver(move |ip| invoke_napi_callback(ip, addon, cb, data, this, None, &args))
     };
     interp.new_native_fn(name, 0, Rc::new(closure) as Rc<NativeClosure>)
 }
@@ -201,9 +234,11 @@ fn make_callback_fn(interp: &mut Ctx, name: &str, cb: napi_callback, data: *mut 
 /// the engine's `Result<Value, Value>`.
 fn invoke_napi_callback(
     ip: &mut Ctx,
+    addon: usize,
     cb: napi_callback,
     data: *mut c_void,
     this: Value,
+    new_target: Option<Value>,
     args: &[Value],
 ) -> Result<Value, Value> {
     let cb = match cb {
@@ -211,9 +246,10 @@ fn invoke_napi_callback(
         None => return Ok(Value::Undefined),
     };
     let _loop_guard = tsfn::LoopGuard::enter();
-    let call = EnvCall::new(ip);
+    let call = EnvCall::new(ip, addon);
     let mut info = CbInfo {
         this,
+        new_target,
         args: args.to_vec(),
         data,
     };
@@ -248,7 +284,9 @@ impl Drop for AddonRegistry {
 /// registered async work. Lives in `OpState`, reached from an [`Env`] via the engine pointer.
 #[derive(Default)]
 struct NapiState {
-    env: Option<Box<Env>>,
+    /// The environment of each loaded addon. Boxed: addons keep the pointer.
+    #[allow(clippy::vec_box)]
+    envs: Vec<Box<Env>>,
     tsfns: std::collections::HashMap<usize, Rc<tsfn::Main>>,
     shutting_down: bool,
     refs: Vec<Option<RefEntry>>,
@@ -344,7 +382,7 @@ mod bindings {
 
     /// `__node.loadNativeAddon(path)` - dlopen a `.node` addon, run its N-API registration, and
     /// return the exports object.
-    #[op(coerce, name = "loadNativeAddon")]
+    #[op(coerce, name = "loadNativeAddon", needs(native))]
     fn load_native_addon(ctx: &mut Ctx, path: String) -> Result<Value, OpError> {
         ctx.on_driver(move |ctx| load_addon_on_driver(ctx, &path).map_err(|e| e.to_value(ctx)))
             .map_err(OpError::from)
@@ -356,6 +394,17 @@ fn load_addon_on_driver(ctx: &mut Ctx, path: &str) -> Result<Value, OpError> {
 
     let lib = DynLib::open(path)
         .map_err(|e| NativeError::runtime(format!("cannot load native addon '{path}': {e}")))?;
+    #[cfg(windows)]
+    {
+        let missing = lib.missing_host_imports("node.exe");
+        if !missing.is_empty() {
+            return Err(NativeError::runtime(format!(
+                "cannot load native addon '{path}': undefined symbol: {}",
+                missing.join(", ")
+            ))
+            .into());
+        }
+    }
     let sym = lib.symbol("napi_register_module_v1").ok_or_else(|| {
         NativeError::runtime(format!(
             "'{path}' is not an N-API addon (no napi_register_module_v1)"
@@ -368,7 +417,8 @@ fn load_addon_on_driver(ctx: &mut Ctx, path: &str) -> Result<Value, OpError> {
     // Build the exports object and the call env, then hand control to the addon.
     let exports = Value::Obj(ctx.new_object());
     let _loop_guard = tsfn::LoopGuard::enter();
-    let call = EnvCall::new(ctx);
+    let addon = ctx.host_mut::<NapiState>().map_or(0, |state| state.envs.len());
+    let call = EnvCall::new(ctx, addon);
     let exports_handle = unsafe { (*call.env).handle(exports.clone()) };
     let ret = unsafe { register(call.env, exports_handle) };
     let pending = unsafe { (*call.env).pending.take() };
@@ -528,7 +578,7 @@ pub unsafe extern "C" fn napi_create_function(
 ) -> napi_status {
     let env = &mut *env;
     let name = read_utf8(utf8name, length);
-    let f = make_callback_fn(env.interp(), &name, cb, data);
+    let f = make_callback_fn(env.interp(), env.addon, &name, cb, data);
     *result = env.handle(f);
     NAPI_OK
 }
@@ -573,7 +623,7 @@ pub unsafe extern "C" fn napi_get_value_double(
             *result = n;
             NAPI_OK
         }
-        None => NAPI_NUMBER_EXPECTED,
+        None => (*env).fail(NAPI_NUMBER_EXPECTED),
     }
 }
 
@@ -589,7 +639,7 @@ pub unsafe extern "C" fn napi_get_value_int32(
             *result = to_int32(n);
             NAPI_OK
         }
-        None => NAPI_NUMBER_EXPECTED,
+        None => (*env).fail(NAPI_NUMBER_EXPECTED),
     }
 }
 
@@ -605,7 +655,7 @@ pub unsafe extern "C" fn napi_get_value_uint32(
             *result = to_int32(n) as u32;
             NAPI_OK
         }
-        None => NAPI_NUMBER_EXPECTED,
+        None => (*env).fail(NAPI_NUMBER_EXPECTED),
     }
 }
 
@@ -621,8 +671,35 @@ pub unsafe extern "C" fn napi_get_value_bool(
             *result = b;
             NAPI_OK
         }
-        _ => NAPI_BOOLEAN_EXPECTED,
+        _ => (*env).fail(NAPI_BOOLEAN_EXPECTED),
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_value_string_utf16(
+    env: napi_env,
+    value: napi_value,
+    buf: *mut u16,
+    bufsize: usize,
+    result: *mut usize,
+) -> napi_status {
+    let env = &mut *env;
+    let Value::Str(text) = value_of(value) else { return env.fail(NAPI_STRING_EXPECTED) };
+    let units = lumen_common::smuggle::utf16_units(&text);
+    let copied = if buf.is_null() {
+        units.len()
+    } else if bufsize == 0 {
+        0
+    } else {
+        let n = units.len().min(bufsize - 1);
+        std::ptr::copy_nonoverlapping(units.as_ptr(), buf, n);
+        *buf.add(n) = 0;
+        n
+    };
+    if !result.is_null() {
+        *result = copied;
+    }
+    NAPI_OK
 }
 
 #[no_mangle]
@@ -715,17 +792,17 @@ unsafe fn define_descriptor(
     if d.getter.is_some() || d.setter.is_some() {
         let getter = d
             .getter
-            .map(|_| make_callback_fn(env.interp(), &name, d.getter, d.data))
+            .map(|_| make_callback_fn(env.interp(), env.addon, &name, d.getter, d.data))
             .unwrap_or(Value::Undefined);
         let setter = d
             .setter
-            .map(|_| make_callback_fn(env.interp(), &name, d.setter, d.data))
+            .map(|_| make_callback_fn(env.interp(), env.addon, &name, d.setter, d.data))
             .unwrap_or(Value::Undefined);
         env.interp().member_set(&descriptor, "get", getter)?;
         env.interp().member_set(&descriptor, "set", setter)?;
     } else {
         let value = if d.method.is_some() {
-            make_callback_fn(env.interp(), &name, d.method, d.data)
+            make_callback_fn(env.interp(), env.addon, &name, d.method, d.data)
         } else {
             value_of(d.value)
         };
@@ -964,6 +1041,30 @@ pub unsafe extern "C" fn napi_has_named_property(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn napi_has_property(
+    env: napi_env,
+    object: napi_value,
+    key: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    let env = &mut *env;
+    let object = value_of(object);
+    if !matches!(object, Value::Obj(_)) {
+        return env.fail(NAPI_OBJECT_EXPECTED);
+    }
+    match env.interp().reflect_has(&object, &value_of(key)) {
+        Ok(found) => {
+            *result = found;
+            NAPI_OK
+        }
+        Err(e) => {
+            env.pending = Some(e);
+            NAPI_PENDING_EXCEPTION
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn napi_set_property(
     env: napi_env,
     object: napi_value,
@@ -1092,6 +1193,19 @@ pub unsafe extern "C" fn napi_get_cb_info(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn napi_get_new_target(
+    env: napi_env,
+    cbinfo: napi_callback_info,
+    result: *mut napi_value,
+) -> napi_status {
+    *result = match &(*cbinfo).new_target {
+        Some(target) => (*env).handle(target.clone()),
+        None => std::ptr::null_mut(),
+    };
+    NAPI_OK
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn napi_call_function(
     env: napi_env,
     recv: napi_value,
@@ -1166,10 +1280,10 @@ pub unsafe extern "C" fn napi_throw_range_error(
     throw_named(env, "RangeError", msg)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn napi_create_error(
+unsafe fn create_named(
     env: napi_env,
-    _code: napi_value,
+    kind: &str,
+    code: napi_value,
     msg: napi_value,
     result: *mut napi_value,
 ) -> napi_status {
@@ -1179,9 +1293,95 @@ pub unsafe extern "C" fn napi_create_error(
         .coerce_string(&value_of(msg))
         .map(|s| s.to_string())
         .unwrap_or_default();
-    let err = env.interp().make_error("Error", message);
+    let err = env.interp().make_error(kind, message);
+    if !code.is_null() {
+        if let Err(e) = env.interp().member_set(&err, "code", value_of(code)) {
+            env.pending = Some(e);
+            return NAPI_PENDING_EXCEPTION;
+        }
+    }
     *result = env.handle(err);
     NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_error(
+    env: napi_env,
+    code: napi_value,
+    msg: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    create_named(env, "Error", code, msg, result)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_type_error(
+    env: napi_env,
+    code: napi_value,
+    msg: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    create_named(env, "TypeError", code, msg, result)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_range_error(
+    env: napi_env,
+    code: napi_value,
+    msg: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    create_named(env, "RangeError", code, msg, result)
+}
+
+/// The names of the `napi_status` values, as Node words them.
+const STATUS_TEXT: [&std::ffi::CStr; 23] = [
+    c"", c"Invalid argument", c"An object was expected", c"A string was expected",
+    c"A string or symbol was expected", c"A function was expected", c"A number was expected",
+    c"A boolean was expected", c"An array was expected", c"Unknown failure",
+    c"An exception is pending", c"The async work item was cancelled",
+    c"napi_escape_handle already called on scope", c"Invalid handle scope usage",
+    c"Invalid callback scope usage", c"Thread-safe function queue is full",
+    c"Thread-safe function handle is closing", c"A bigint was expected", c"A date was expected",
+    c"An arraybuffer was expected", c"A detachable arraybuffer was expected",
+    c"Main thread would deadlock", c"External buffers are not allowed",
+];
+
+/// Node's record of the last failed call (C ABI layout).
+#[repr(C)]
+pub struct napi_extended_error_info {
+    error_message: *const c_char,
+    engine_reserved: *mut c_void,
+    engine_error_code: u32,
+    error_code: napi_status,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_last_error_info(
+    env: napi_env,
+    result: *mut *const napi_extended_error_info,
+) -> napi_status {
+    let env = &mut *env;
+    let status = if env.pending.is_some() { NAPI_PENDING_EXCEPTION } else { env.failure };
+    env.error_info.error_code = status;
+    env.error_info.error_message = match STATUS_TEXT.get(status as usize) {
+        Some(text) if status != NAPI_OK => text.as_ptr(),
+        _ => std::ptr::null(),
+    };
+    env.failure = NAPI_OK;
+    *result = &env.error_info;
+    NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_fatal_error(
+    location: *const c_char,
+    location_len: usize,
+    message: *const c_char,
+    message_len: usize,
+) -> ! {
+    eprintln!("FATAL ERROR: {} {}", read_utf8(location, location_len), read_utf8(message, message_len));
+    std::process::abort();
 }
 
 #[no_mangle]
@@ -1229,7 +1429,55 @@ pub unsafe extern "C" fn napi_close_handle_scope(
     NAPI_OK
 }
 
+/// Handles live as long as the native call, so a scope has nothing to hand out or take back.
+#[no_mangle]
+pub unsafe extern "C" fn napi_open_escapable_handle_scope(
+    env: napi_env,
+    result: *mut napi_handle_scope,
+) -> napi_status {
+    napi_open_handle_scope(env, result)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_close_escapable_handle_scope(
+    env: napi_env,
+    scope: napi_handle_scope,
+) -> napi_status {
+    napi_close_handle_scope(env, scope)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_escape_handle(
+    _env: napi_env,
+    _scope: napi_handle_scope,
+    escapee: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    *result = escapee;
+    NAPI_OK
+}
+
 // -- misc --
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_set_instance_data(
+    env: napi_env,
+    data: *mut c_void,
+    _finalize_cb: *mut c_void,
+    _finalize_hint: *mut c_void,
+) -> napi_status {
+    (*env).instance_data = data;
+    NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_instance_data(
+    env: napi_env,
+    data: *mut *mut c_void,
+) -> napi_status {
+    *data = (*env).instance_data;
+    NAPI_OK
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_version(env: napi_env, result: *mut u32) -> napi_status {
@@ -1240,6 +1488,37 @@ pub unsafe extern "C" fn napi_get_version(env: napi_env, result: *mut u32) -> na
 }
 
 // -- value predicates --
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_is_array(
+    env: napi_env,
+    value: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    let env = &mut *env;
+    match env.interp().is_array_value(&value_of(value)) {
+        Ok(is) => {
+            *result = is;
+            NAPI_OK
+        }
+        Err(e) => {
+            env.pending = Some(e);
+            NAPI_PENDING_EXCEPTION
+        }
+    }
+}
+
+/// As in Node, every view on an ArrayBuffer counts as a buffer.
+#[no_mangle]
+pub unsafe extern "C" fn napi_is_buffer(
+    env: napi_env,
+    value: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    let env = &mut *env;
+    *result = env.interp().typed_array_raw(&value_of(value)).is_some();
+    NAPI_OK
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn napi_strict_equals(
@@ -1402,6 +1681,25 @@ pub unsafe extern "C" fn napi_wrap(
     NAPI_OK
 }
 
+/// Keeps no finalizer, as [`napi_wrap`] does not.
+#[no_mangle]
+pub unsafe extern "C" fn napi_add_finalizer(
+    env: napi_env,
+    js_object: napi_value,
+    _finalize_data: *mut c_void,
+    _finalize_cb: *mut c_void,
+    _finalize_hint: *mut c_void,
+    result: *mut napi_ref,
+) -> napi_status {
+    if !matches!(value_of(js_object), Value::Obj(_)) {
+        return (*env).fail(NAPI_OBJECT_EXPECTED);
+    }
+    if result.is_null() {
+        return NAPI_OK;
+    }
+    napi_create_reference(env, js_object, 0, result)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn napi_unwrap(
     env: napi_env,
@@ -1459,6 +1757,7 @@ pub unsafe extern "C" fn napi_define_class(
 ) -> napi_status {
     let env = &mut *env;
     let name = read_utf8(utf8name, length);
+    let addon = env.addon;
     let interp = env.interp();
 
     // The prototype instances inherit from, captured by the constructor trampoline so `new`
@@ -1472,7 +1771,8 @@ pub unsafe extern "C" fn napi_define_class(
             Value::Undefined => ip.new_object_with_proto(&proto_for_ctor),
             other => other,
         };
-        invoke_napi_callback(ip, constructor, data, instance.clone(), args)?;
+        let new_target = ip.member_get(&instance, "constructor")?;
+        invoke_napi_callback(ip, addon, constructor, data, instance.clone(), Some(new_target), args)?;
         Ok(instance)
     };
     let ctor = interp.new_native_fn(&name, 0, Rc::new(closure) as Rc<NativeClosure>);
@@ -1769,7 +2069,7 @@ pub unsafe extern "C" fn napi_queue_async_work(
     };
     // Run the two halves inline. `execute` must not touch JS (it normally runs off-thread);
     // `complete` runs on the loop thread with JS access, which is where we already are.
-    let call = EnvCall::new(env.interp());
+    let call = EnvCall::new(env.interp(), env.addon);
     if let Some(execute) = w.execute {
         execute(call.env, w.data);
     }
@@ -1811,10 +2111,8 @@ pub use tsfn::{
 
 /// Stop native producers before destroying the realm's JS state or unloading addon libraries.
 pub fn shutdown(ctx: &mut Ctx) {
-    let _scope = ctx
-        .host_mut::<NapiState>()
-        .is_some()
-        .then(|| EnvCall::new(ctx));
+    let addons = ctx.host_mut::<NapiState>().map_or(0, |state| state.envs.len());
+    let _scopes: Vec<_> = (0..addons).map(|addon| EnvCall::new(ctx, addon)).collect();
     let hooks = ctx
         .host_mut::<AddonRegistry>()
         .map(|registry| std::mem::take(&mut registry.cleanup_hooks))
@@ -1827,88 +2125,56 @@ pub fn shutdown(ctx: &mut Ctx) {
     }
 }
 
-/// Take the address of every exported `napi_*` symbol so the linker cannot drop them from the
-/// static archive (they are only ever referenced by an addon at runtime, via the dynamic linker,
-/// which the Rust link step can't see). Called once from [`op_load_addon`].
-pub fn keep_napi_exports() {
-    let anchors: [*const (); 75] = [
-        napi_get_undefined as *const (),
-        napi_get_null as *const (),
-        napi_get_global as *const (),
-        napi_get_boolean as *const (),
-        napi_create_double as *const (),
-        napi_create_int32 as *const (),
-        napi_create_uint32 as *const (),
-        napi_create_int64 as *const (),
-        napi_create_string_utf8 as *const (),
-        napi_create_object as *const (),
-        napi_create_array as *const (),
-        napi_create_array_with_length as *const (),
-        napi_create_function as *const (),
-        napi_typeof as *const (),
-        napi_get_value_double as *const (),
-        napi_get_value_int32 as *const (),
-        napi_get_value_uint32 as *const (),
-        napi_get_value_bool as *const (),
-        napi_get_value_string_utf8 as *const (),
-        napi_coerce_to_string as *const (),
-        napi_set_named_property as *const (),
-        napi_get_named_property as *const (),
-        napi_has_named_property as *const (),
-        napi_set_property as *const (),
-        napi_get_property as *const (),
-        napi_set_element as *const (),
-        napi_get_element as *const (),
-        napi_get_cb_info as *const (),
-        napi_call_function as *const (),
-        napi_throw as *const (),
-        napi_throw_error as *const (),
-        napi_throw_type_error as *const (),
-        napi_throw_range_error as *const (),
-        napi_create_error as *const (),
-        napi_is_exception_pending as *const (),
-        napi_get_and_clear_last_exception as *const (),
-        napi_open_handle_scope as *const (),
-        napi_close_handle_scope as *const (),
-        napi_get_version as *const (),
-        napi_strict_equals as *const (),
-        napi_is_error as *const (),
-        napi_get_prototype as *const (),
-        napi_create_reference as *const (),
-        napi_delete_reference as *const (),
-        napi_get_reference_value as *const (),
-        napi_reference_ref as *const (),
-        napi_reference_unref as *const (),
-        napi_wrap as *const (),
-        napi_unwrap as *const (),
-        napi_remove_wrap as *const (),
-        napi_define_properties as *const (),
-        napi_get_value_bigint_words as *const (),
-        napi_get_array_length as *const (),
-        napi_has_own_property as *const (),
-        napi_add_env_cleanup_hook as *const (),
-        napi_remove_env_cleanup_hook as *const (),
-        napi_define_class as *const (),
-        napi_new_instance as *const (),
-        napi_create_promise as *const (),
-        napi_resolve_deferred as *const (),
-        napi_reject_deferred as *const (),
-        napi_create_buffer_copy as *const (),
-        napi_create_external_buffer as *const (),
-        napi_get_typedarray_info as *const (),
-        napi_create_async_work as *const (),
-        napi_queue_async_work as *const (),
-        napi_delete_async_work as *const (),
-        napi_cancel_async_work as *const (),
-        napi_create_threadsafe_function as *const (),
-        napi_unref_threadsafe_function as *const (),
-        napi_call_threadsafe_function as *const (),
-        napi_acquire_threadsafe_function as *const (),
-        napi_release_threadsafe_function as *const (),
-        napi_get_threadsafe_function_context as *const (),
-        napi_ref_threadsafe_function as *const (),
-    ];
-    std::hint::black_box(anchors);
+/// Every symbol an addon may link against. The Rust link step sees no use of them, so
+/// [`keep_napi_exports`] takes their addresses to keep them in the executable. On Windows an
+/// executable exports only what the linker is told to, which the `.drectve` section does.
+macro_rules! napi_exports {
+    ($($name:ident),+ $(,)?) => {
+        /// Called once from `loadNativeAddon`.
+        pub fn keep_napi_exports() {
+            std::hint::black_box([$($name as *const ()),+]);
+        }
+
+        #[cfg(windows)]
+        const DIRECTIVES: &str = concat!($(" -export:", stringify!($name)),+, " ");
+
+        #[cfg(windows)]
+        #[used]
+        #[link_section = ".drectve"]
+        static EXPORTS: [u8; DIRECTIVES.len()] = {
+            let mut bytes = [0; DIRECTIVES.len()];
+            bytes.copy_from_slice(DIRECTIVES.as_bytes());
+            bytes
+        };
+    };
+}
+
+napi_exports! {
+    napi_get_undefined, napi_get_null, napi_get_global, napi_get_boolean, napi_create_double,
+    napi_create_int32, napi_create_uint32, napi_create_int64, napi_create_string_utf8,
+    napi_create_object, napi_create_array, napi_create_array_with_length, napi_create_function,
+    napi_typeof, napi_get_value_double, napi_get_value_int32, napi_get_value_uint32,
+    napi_get_value_bool, napi_get_value_string_utf8, napi_coerce_to_string, napi_set_named_property,
+    napi_get_named_property, napi_has_named_property, napi_set_property, napi_get_property,
+    napi_set_element, napi_get_element, napi_get_cb_info, napi_call_function, napi_throw,
+    napi_throw_error, napi_throw_type_error, napi_throw_range_error, napi_create_error,
+    napi_is_exception_pending, napi_get_and_clear_last_exception, napi_open_handle_scope,
+    napi_close_handle_scope, napi_get_version, napi_strict_equals, napi_is_error,
+    napi_get_prototype, napi_create_reference, napi_delete_reference, napi_get_reference_value,
+    napi_reference_ref, napi_reference_unref, napi_wrap, napi_unwrap, napi_remove_wrap,
+    napi_define_properties, napi_get_value_bigint_words, napi_get_array_length,
+    napi_has_own_property, napi_add_env_cleanup_hook, napi_remove_env_cleanup_hook,
+    napi_define_class, napi_new_instance, napi_create_promise, napi_resolve_deferred,
+    napi_reject_deferred, napi_create_buffer_copy, napi_create_external_buffer,
+    napi_get_typedarray_info, napi_create_async_work, napi_queue_async_work, napi_delete_async_work,
+    napi_cancel_async_work, napi_create_threadsafe_function, napi_unref_threadsafe_function,
+    napi_call_threadsafe_function, napi_acquire_threadsafe_function,
+    napi_release_threadsafe_function, napi_get_threadsafe_function_context,
+    napi_ref_threadsafe_function, napi_create_type_error, napi_create_range_error,
+    napi_get_last_error_info, napi_fatal_error, napi_open_escapable_handle_scope,
+    napi_close_escapable_handle_scope, napi_escape_handle, napi_set_instance_data,
+    napi_get_instance_data, napi_get_new_target, napi_has_property, napi_is_array, napi_is_buffer,
+    napi_add_finalizer, napi_get_value_string_utf16,
 }
 
 #[cfg(all(test, feature = "compiler"))]
@@ -1993,6 +2259,7 @@ mod tests {
         let mut engine = lumen_host::Engine::new();
         let function = make_callback_fn(
             engine.ctx(),
+            0,
             "nativeAffinity",
             Some(affinity_callback),
             &mut log as *mut _ as *mut c_void,
@@ -2025,7 +2292,7 @@ mod tests {
             .expect("parse symbol")
             .ok()
             .expect("symbol");
-        let mut env = Env::new(engine.ctx() as *mut Ctx);
+        let mut env = Env::new(engine.ctx() as *mut Ctx, 0);
         let object = Value::Obj(unsafe { env.interp() }.new_object());
         let global = unsafe { env.interp() }.global_this();
         unsafe { env.interp() }
@@ -2100,7 +2367,7 @@ mod tests {
             .expect("parse")
             .ok()
             .expect("bigint");
-        let mut env = Env::new(engine.ctx() as *mut Ctx);
+        let mut env = Env::new(engine.ctx() as *mut Ctx, 0);
         let value = env.handle(number);
         let mut count = 0;
         assert_eq!(
@@ -2193,7 +2460,7 @@ mod tests {
             &mut engine,
             "Array.isArray=()=>false; Object.hasOwn=()=>false;",
         );
-        let mut env = Env::new(engine.ctx() as *mut Ctx);
+        let mut env = Env::new(engine.ctx() as *mut Ctx, 0);
         let array = env.handle(array);
         let object = env.handle(object);
         let mut length = 0;
@@ -2232,7 +2499,7 @@ mod tests {
         let mut engine = lumen_host::Engine::new();
         let mut log = Vec::<usize>::new();
         let data = &mut log as *mut _ as *mut c_void;
-        let mut env = Env::new(engine.ctx() as *mut Ctx);
+        let mut env = Env::new(engine.ctx() as *mut Ctx, 0);
         assert_eq!(
             unsafe { napi_add_env_cleanup_hook(&mut env, Some(cleanup_record), data) },
             NAPI_OK

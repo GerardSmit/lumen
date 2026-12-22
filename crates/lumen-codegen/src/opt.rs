@@ -1536,7 +1536,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
             // Recover an exact integer without an FP conversion when bit
             // operations or array indexing consume an unboxed local.
             if let InstData::Convert {
-                op: op @ (ConvOp::ToJsInt32 | ConvOp::ToSintSat | ConvOp::ToSintAny | ConvOp::ToSint),
+                op: op @ (ConvOp::ToInt32Modulo | ConvOp::ToSintSat | ConvOp::ToSintAny | ConvOp::ToSint),
                 to,
                 arg,
             } = func.inst(inst)
@@ -1973,7 +1973,7 @@ fn split_cold_ways(func: &mut Function, cfg: &Cfg) -> bool {
             let jump = func.make_inst(InstData::Jump { dest: to });
             func.blocks[way.index()].insts.push(jump);
             func.layout.push(way);
-            *func.insts[t.index()].successor_mut(slot) = BlockCall { block: way, args: vec![] };
+            *func.insts[t.index()].successor_mut(slot) = BlockCall { block: way, args: ValueList::new() };
             changed = true;
         }
     }

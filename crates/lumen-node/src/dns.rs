@@ -13,7 +13,7 @@ use lumen_bind::Data;
 
 pub(crate) use bindings::Module;
 
-#[lumen_bind::module(name = "__dns")]
+#[lumen_bind::module(name = "__dns", needs(net))]
 mod bindings {
     use super::*;
 

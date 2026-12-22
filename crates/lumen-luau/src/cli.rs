@@ -18,6 +18,7 @@ use crate::error::LResult;
 use crate::obj::table_mut;
 use crate::{LuauError, Runtime, Value};
 use lumen_common::limits::InterruptHandle;
+use lumen_os::access::{Access, AccessOptions};
 use lumen_os::sched::Watchdog;
 use std::io::{BufRead, IsTerminal, Read, Write};
 
@@ -37,12 +38,15 @@ pub struct Command {
     pub disasm: bool,
     pub timeout_ms: Option<u64>,
     pub args: Vec<String>,
+    /// What the script may reach.
+    pub access: Access,
 }
 
 /// Parse the arguments after the executable name.
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut disasm = false;
     let mut timeout_ms = None;
+    let mut access = AccessOptions::default();
     let mut i = 0;
     let source = loop {
         match args.get(i).map(String::as_str) {
@@ -50,6 +54,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             Some(a) if a.starts_with("--timeout=") => {
                 timeout_ms = Watchdog::parse_option(a).transpose().map_err(|e| format!("{e}\n{USAGE}"))?;
             }
+            Some(a) if access.take(a) => {}
             Some("--repl") => break Source::Repl,
             Some("-e" | "--eval") => {
                 let code = args.get(i + 1).ok_or_else(|| format!("{} requires an argument", args[i]))?;
@@ -74,7 +79,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     if disasm && !matches!(source, Source::File(_)) {
         return Err(format!("--disasm needs a script\n{USAGE}"));
     }
-    Ok(Command { source, disasm, timeout_ms: Watchdog::limit_ms(timeout_ms), args: rest })
+    Ok(Command { source, disasm, timeout_ms: Watchdog::limit_ms(timeout_ms), args: rest, access: access.access()? })
 }
 
 fn default_source() -> Source {
@@ -100,6 +105,7 @@ pub fn run(args: &[String]) -> i32 {
 
 pub fn run_command(cmd: Command) -> i32 {
     let mut rt = Runtime::new();
+    rt.access = cmd.access.clone();
     install_cli_extensions(&mut rt);
     // Upstream's CLI runs every script in a sandboxed thread (`luaL_sandbox`, `luaL_sandboxthread`).
     rt.sandbox();
@@ -151,6 +157,7 @@ pub fn run_command(cmd: Command) -> i32 {
 /// arguments.
 pub fn run_image(image: &[u8], args: &[String]) -> i32 {
     let mut rt = Runtime::new();
+    rt.access = Access::full();
     install_cli_extensions(&mut rt);
     let arg0 = args.first().cloned().unwrap_or_default();
     let rest = args.get(1..).unwrap_or_default();

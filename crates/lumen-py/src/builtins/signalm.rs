@@ -130,6 +130,7 @@ fn run_handler(it: &mut Interp, sig: i32) -> R<()> {
 pub mod _signal {
     use crate::bind::KwArgs;
     use crate::object::*;
+    use crate::platform::Caps;
     use crate::vm::{dict_get_str, dict_set_str, Interp};
     use lumen_os::signal::{self as os, Disposition, NSIG};
 
@@ -195,13 +196,13 @@ pub mod _signal {
     }
 
     /// Arrange for SIGALRM to arrive after the given number of seconds.
-    #[op]
+    #[op(needs(process))]
     fn alarm(seconds: i64) -> i64 {
         os::alarm(seconds.clamp(0, u32::MAX as i64) as u32) as i64
     }
 
     /// Wait until a signal arrives.
-    #[op]
+    #[op(needs(process))]
     fn pause(it: &mut Interp) -> R<()> {
         it.flush_out();
         while !os::any_pending() {
@@ -212,7 +213,7 @@ pub mod _signal {
     }
 
     /// Send a signal to the executing process.
-    #[op]
+    #[op(needs(process))]
     fn raise_signal(it: &mut Interp, signalnum: i64) -> R<()> {
         let sig = check_signum(it, signalnum)?;
         os::raise(sig).map_err(|e| os_error(it, e))?;
@@ -232,6 +233,11 @@ pub mod _signal {
     /// the first is the signal number, the second is the interrupted stack frame.
     #[op]
     fn signal(it: &mut Interp, signalnum: i64, handler: &Value) -> R<Value> {
+        // `asyncio.run` replaces the handler of Ctrl-C: that only changes which one runs.
+        let caught = i32::try_from(signalnum).is_ok_and(|n| os::disposition(n) == Ok(Disposition::Catch));
+        if !(caught && it.handles_signals && it.is_callable(handler)) {
+            it.require(Caps::SYSTEM)?;
+        }
         main_thread_only(it, "signal")?;
         let sig = check_signum(it, signalnum)?;
         let disposition = if it.is_callable(handler) {
@@ -297,7 +303,7 @@ pub mod _signal {
     ///
     /// If flag is False, system calls will be restarted when interrupted by
     /// signal sig, else system calls will be interrupted.
-    #[op]
+    #[op(needs(system))]
     fn siginterrupt(it: &mut Interp, signalnum: i64, flag: i64) -> R<()> {
         let sig = check_signum(it, signalnum)?;
         os::set_restart(sig, flag == 0).map_err(|e| os_error(it, e))
@@ -310,7 +316,7 @@ pub mod _signal {
     /// The previous fd or -1 is returned.
     ///
     /// The fd must be non-blocking.
-    #[op(hint(py(text_signature = "")))]
+    #[op(hint(py(text_signature = "")), needs(system))]
     fn set_wakeup_fd(it: &mut Interp, fd: i64, #[varkw] kw: KwArgs) -> R<i64> {
         for (k, _) in kw.iter() {
             if k != "warn_on_full_buffer" {
@@ -320,8 +326,9 @@ pub mod _signal {
             }
         }
         main_thread_only(it, "set_wakeup_fd")?;
-        let fd = fd as i32;
+        let mut fd = fd as i32;
         if fd != -1 {
+            fd = it.os_fd(fd)?;
             if lumen_os::fdctl::get_inheritable(fd).is_err() {
                 return Err(it.os_error_errno(9, None, None));
             }
@@ -338,7 +345,7 @@ pub mod _signal {
     /// The itimer can be cleared by setting seconds to zero.
     ///
     /// Returns old values as a tuple: (delay, interval).
-    #[op]
+    #[op(needs(process))]
     fn setitimer(
         it: &mut Interp,
         which: i64,
@@ -372,7 +379,7 @@ pub mod _signal {
     }
 
     /// Fetch and/or change the signal mask of the calling thread.
-    #[op]
+    #[op(needs(system))]
     fn pthread_sigmask(it: &mut Interp, how: i64, mask: &Value) -> R<Value> {
         let sigs = signal_set(it, mask)?;
         let old = os::sigmask(how as i32, &sigs).map_err(|e| os_error(it, e))?;
@@ -383,7 +390,7 @@ pub mod _signal {
     }
 
     /// Send a signal to a thread.
-    #[op]
+    #[op(needs(process))]
     fn pthread_kill(it: &mut Interp, thread_id: i64, signalnum: i64) -> R<()> {
         let sig = signalnum as i32;
         os::pthread_kill(thread_id as u64, sig).map_err(|e| os_error(it, e))?;
@@ -408,7 +415,7 @@ pub mod _signal {
     /// Suspend execution of the calling thread until the delivery of one of the
     /// signals specified in the signal set sigset.  The function accepts the signal
     /// and returns the signal number.
-    #[op]
+    #[op(needs(process))]
     fn sigwait(it: &mut Interp, sigset: &Value) -> R<i64> {
         let sigs = signal_set(it, sigset)?;
         it.flush_out();

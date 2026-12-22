@@ -140,6 +140,10 @@ pub struct Ic {
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic { key: 0, val: 0, kind: 0, tag: 0 };
+
+    fn is_empty(&self) -> bool {
+        self.kind == 0
+    }
 }
 
 const IC_FIELD: u8 = 1;
@@ -951,7 +955,7 @@ impl Lang for Runtime {
             ArithOp::Sub => Some(a - b),
             ArithOp::Mul => Some(a * b),
             ArithOp::Div => Some(a / b),
-            ArithOp::Pow => Some(lumen_vm::bytecode::lang::power(a, b)),
+            ArithOp::Pow => Some(lumen_vm::bytecode::power(a, b)),
             _ => None,
         }
     }
@@ -1425,6 +1429,28 @@ impl Lang for Runtime {
             }
             _ => Err(self.vm_error(VmError::NotCallable(&f))),
         }
+    }
+
+    const RAW_ENTRIES: bool = true;
+
+    #[cfg(feature = "jit")]
+    fn raw_entry(&self, f: &Value) -> Option<lumen_bind::RawEntry> {
+        let Value::Func(g) = f else { return None };
+        // SAFETY: as in `callee`.
+        let ObjKind::Native(n) = (unsafe { &payload(g).kind }) else { return None };
+        n.raw
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_error(&mut self, th: &mut VmThread, _: NativeCall, error: lumen_bind::NativeError) -> Value {
+        self.set_th(th);
+        <crate::bind::Gd as lumen_bind::Host>::error(self, error)
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_wide(&mut self, th: &mut VmThread, _: NativeCall, n: i128) -> R<Value> {
+        self.set_th(th);
+        <crate::bind::Gd as lumen_bind::Host>::from_int(self, n)
     }
 
     const BIND_ARGS: bool = true;
@@ -2088,7 +2114,7 @@ impl Lang for Runtime {
     }
 
     #[inline]
-    fn catchable(exc: &Value) -> bool {
+    fn catchable(&self, exc: &Value) -> bool {
         !crate::runtime::is_interrupt(exc)
     }
 

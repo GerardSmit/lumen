@@ -9,6 +9,8 @@ mod api;
 mod packet;
 #[cfg(feature = "native-vecmath")]
 mod vecmath;
+#[cfg(all(feature = "wasm-host", target_family = "wasm"))]
+mod wasm;
 
 /// Offer the native modules of this build to the programs that run after this.
 #[cfg(feature = "native-vecmath")]
@@ -90,10 +92,10 @@ mod platform {
         use lumen_common::classlists::{caps_within, ClassLists, CLASSES};
 
         /// Freed blocks kept for reuse, in all. Small enough for the consoles with the least memory;
-        /// a desktop keeps enough for the strings and objects of a large batch.
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        /// a desktop or a browser keeps enough for the strings and objects of a large batch.
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_family = "wasm")))]
         const KEPT: usize = 128 * 1024;
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos", target_family = "wasm"))]
         const KEPT: usize = 16 * 1024 * 1024;
         static CAPS: [usize; CLASSES] = caps_within(KEPT);
 

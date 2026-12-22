@@ -12,6 +12,7 @@
 //! `LUMEN_WASM_JIT=0` disables the tier; `LUMEN_WASM_JIT_LOG=1` reports what compiled.
 
 use super::exec::{FuncEntity, Host, Store, Val};
+use super::exn::Abort;
 use super::parse::FuncType;
 use super::translate::{self, *};
 use lumen_codegen::guard;
@@ -36,7 +37,7 @@ pub struct VmCtx {
     host: *mut (),
     inst: usize,
     mem_addr: Option<usize>,
-    error: Option<String>,
+    error: Option<Abort>,
     depth: u32,
     /// The store call depth of the innermost native entry, so calls back into the store through
     /// [`h_call_slow`] keep counting toward the store's limit.
@@ -77,6 +78,14 @@ pub struct NativeInstance {
     tramps: HashMap<Signature, ExecMemory>,
 }
 
+#[cfg(test)]
+impl NativeInstance {
+    /// Whether the store function at `addr` has a native body here.
+    pub fn is_native(&self, addr: usize) -> bool {
+        self.by_addr.get(&addr).is_some_and(|&f| self.is_body[f])
+    }
+}
+
 pub fn enabled() -> bool {
     cfg!(target_arch = "x86_64") && std::env::var("LUMEN_WASM_JIT").map_or(true, |v| v != "0")
 }
@@ -112,6 +121,7 @@ pub fn build(store: &mut Store, inst_idx: usize) -> Option<Box<NativeInstance>> 
     let mut is_body = vec![false; nfuncs];
     let mut types = Vec::with_capacity(nfuncs);
     let mut sigs = Vec::with_capacity(nfuncs);
+    let no_values = FuncType { params: vec![], results: vec![] };
     let mut rejected = Vec::new();
     for f in 0..nfuncs {
         let ty = translate::func_type(m, f as u32).ok()?.clone();
@@ -135,12 +145,15 @@ pub fn build(store: &mut Store, inst_idx: usize) -> Option<Box<NativeInstance>> 
                 c
             }
             None => {
-                let stub = translate::bridge_stub(&ty, Some(inst.func_addrs[f] as u64)).ok()?;
+                // A function that takes or returns references or vectors has no native signature:
+                // its callers are interpreted too, so its stub only fills the slot.
+                let ty = if native_signature(&ty).is_ok() { &ty } else { &no_values };
+                let stub = translate::bridge_stub(ty, Some(inst.func_addrs[f] as u64)).ok()?;
                 x64::compile(&stub, &cfg).ok()?
             }
         };
         compiled.push(code);
-        sigs.push(native_signature(&ty).ok()?);
+        sigs.push(native_signature(&ty).or_else(|_| native_signature(&no_values)).ok()?);
         types.push(ty);
     }
     let mut generic = vec![None; m.types.len()];
@@ -251,7 +264,7 @@ pub fn invoke(
     args: &[Val],
     host: &mut dyn Host,
     depth: usize,
-) -> Option<Result<Vec<Val>, String>> {
+) -> Option<Result<Vec<Val>, Abort>> {
     let ni: *mut NativeInstance = &mut **store.native.get_mut(inst_idx)?.as_mut()?;
     let store: *mut Store = store;
     // SAFETY: the NativeInstance is boxed and outlives the call; the store is only reached
@@ -406,8 +419,10 @@ extern "C" fn h_resolve(vm: *mut VmCtx, type_idx: i32, table: i32, elem: i32) ->
         if actual.params != expected.params || actual.results != expected.results {
             return trap::SIGNATURE_MISMATCH as i64;
         }
-        if let Some(ti) = target_inst {
-            if let Some(Some(nt)) = store.native.get(ti) {
+        // Another instance's code needs its own `VmCtx` set up, which entering it through the store
+        // does.
+        if target_inst == Some(vm.inst) {
+            if let Some(Some(nt)) = store.native.get(vm.inst) {
                 if let Some(&local) = nt.by_addr.get(&fa) {
                     if let Some(slot) = nt.slots.get(local) {
                         return slot as *const FuncSlot as i64;

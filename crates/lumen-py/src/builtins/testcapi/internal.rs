@@ -76,7 +76,7 @@ fn error_start(it: &mut Interp, e: &Obj) -> i64 {
     }
 }
 
-#[lumen_bind::module(name = "_testinternalcapi")]
+#[lumen_bind::module(name = "_testinternalcapi", needs(native))]
 pub mod _testinternalcapi {
     use super::*;
 
@@ -169,7 +169,7 @@ pub mod _testinternalcapi {
     #[op]
     fn interpreter_exists(it: &mut Interp, id: &Value) -> R<bool> {
         let n = interpreter_number(it, id)?;
-        Ok(subinterpm::interpreter_ids().contains(&n))
+        Ok(subinterpm::interpreter_ids(it).contains(&n))
     }
 
     /// create_interpreter() -> id
@@ -210,7 +210,7 @@ pub mod _testinternalcapi {
     #[op]
     fn pending_identify(it: &mut Interp, interpid: &Value) -> R<i64> {
         let n = interpreter_number(it, interpid)?;
-        if !subinterpm::interpreter_ids().contains(&n) {
+        if !subinterpm::interpreter_ids(it).contains(&n) {
             return Err(it.value_error("interpreter not found"));
         }
         Ok(n)

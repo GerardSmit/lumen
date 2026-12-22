@@ -10,6 +10,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +26,20 @@ struct Entry {
     /// Serializes a Windows positional read/write with its restore of the file pointer.
     #[cfg_attr(not(windows), allow(dead_code))]
     lock: Mutex<()>,
+    /// Reads and writes of a pipe fail when they would wait (`O_NONBLOCK`).
+    #[cfg(windows)]
+    nonblocking: AtomicBool,
+}
+
+impl Entry {
+    fn new(file: File) -> Arc<Entry> {
+        Arc::new(Entry {
+            file,
+            lock: Mutex::new(()),
+            #[cfg(windows)]
+            nonblocking: AtomicBool::new(false),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -50,10 +66,7 @@ fn lock_table() -> std::sync::MutexGuard<'static, Table> {
 }
 
 fn insert(file: File) -> i32 {
-    let entry = Arc::new(Entry {
-        file,
-        lock: Mutex::new(()),
-    });
+    let entry = Entry::new(file);
     let mut t = lock_table();
     #[cfg(unix)]
     let fd = {
@@ -104,10 +117,7 @@ fn get(fd: i32) -> R<Arc<Entry>> {
         use std::os::unix::io::FromRawFd;
         // SAFETY: dup returned a fresh owned descriptor; only this File closes it.
         let file = unsafe { File::from_raw_fd(duplicate) };
-        Ok(Arc::new(Entry {
-            file,
-            lock: Mutex::new(()),
-        }))
+        Ok(Entry::new(file))
     }
     #[cfg(not(unix))]
     Err(FsError("EBADF"))
@@ -263,6 +273,10 @@ fn eof_ok(r: std::io::Result<usize>) -> R<usize> {
 
 fn read_entry_raw(e: &Entry, buf: &mut [u8], pos: Option<u64>) -> R<usize> {
     let Some(pos) = pos else {
+        #[cfg(windows)]
+        if e.nonblocking.load(Relaxed) {
+            crate::pipe::check_read(&e.file)?;
+        }
         return eof_ok((&e.file).read(buf));
     };
     #[cfg(unix)]
@@ -292,6 +306,8 @@ fn read_entry_raw(e: &Entry, buf: &mut [u8], pos: Option<u64>) -> R<usize> {
 
 fn write_entry_raw(e: &Entry, data: &[u8], pos: Option<u64>) -> R<usize> {
     let Some(pos) = pos else {
+        #[cfg(windows)]
+        let data = if e.nonblocking.load(Relaxed) { &data[..crate::pipe::check_write(&e.file, data.len())?] } else { data };
         return Ok((&e.file).write(data)?);
     };
     #[cfg(unix)]
@@ -335,7 +351,9 @@ pub fn read(fd: i32, buf: &mut [u8], pos: Option<u64>) -> R<usize> {
 
 /// Write `data` at `pos` (`None`: the current file position, or the end when opened for append).
 pub fn write(fd: i32, data: &[u8], pos: Option<u64>) -> R<usize> {
-    write_entry_raw(&*get(fd)?, data, pos).map_err(access_to_ebadf)
+    // Windows says that a pipe ended in the same way to both sides.
+    let ended = |e: FsError| if e.0 == "EOF" { FsError("EPIPE") } else { e };
+    write_entry_raw(&*get(fd)?, data, pos).map_err(|e| ended(access_to_ebadf(e)))
 }
 
 // ---- stat ---------------------------------------------------------------------------------------
@@ -426,8 +444,7 @@ pub const S_IFMT: u32 = 0o170000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFLNK: u32 = 0o120000;
-#[cfg(windows)]
-const S_IFCHR: u32 = 0o020000;
+pub const S_IFCHR: u32 = 0o020000;
 #[cfg(windows)]
 const S_IFIFO: u32 = 0o010000;
 
@@ -705,9 +722,17 @@ fn with_std_file<T>(fd: i32, op: impl FnOnce(&File) -> R<T>) -> R<T> {
     }
 }
 
+/// What `fstat` says of a standard stream with no file of the OS behind it: a character device.
+pub fn std_stream_stat(fd: i32) -> Stat {
+    Stat { dev: 1, mode: S_IFCHR | 0o600, nlink: 1, ino: fd as u64, blksize: 4096, ..Stat::default() }
+}
+
 /// `fstat`; descriptors 0-2 not opened through [`open`] answer for the process's standard streams.
 pub fn fstat(fd: i32) -> R<Stat> {
     if is_std(fd) && !is_open(fd) {
+        if cfg!(not(any(unix, windows))) {
+            return Ok(std_stream_stat(fd));
+        }
         return with_std_file(fd, fstat_file);
     }
     fstat_file(&get(fd)?.file)
@@ -1275,12 +1300,56 @@ pub fn isatty(fd: i32) -> bool {
 
 /// `dup(2)`: a new descriptor for the same open file.
 pub fn dup(fd: i32) -> R<i32> {
-    let file = if is_std(fd) && !is_open(fd) {
-        with_std_file(fd, |f| Ok(f.try_clone()?))?
+    Ok(insert(file_of(fd)?))
+}
+
+/// The open file behind `fd`, also a standard stream's, as a file of its own.
+fn file_of(fd: i32) -> R<File> {
+    if is_std(fd) && !is_open(fd) {
+        with_std_file(fd, |f| Ok(f.try_clone()?))
     } else {
-        get(fd)?.file.try_clone()?
-    };
-    Ok(insert(file))
+        Ok(get(fd)?.file.try_clone()?)
+    }
+}
+
+/// What the descriptor calls of Windows are made of: the numbers are the table's own there.
+#[cfg(windows)]
+pub(crate) mod table_only {
+    use super::*;
+
+    /// [`file_of`] for another module.
+    #[cfg(feature = "spawn")]
+    pub(crate) fn file(fd: i32) -> R<File> {
+        file_of(fd)
+    }
+
+    /// Makes `fd` name the file of `from`, closing what it named. The standard streams can be
+    /// replaced this way for the calls of this module and for new processes.
+    pub(crate) fn replace(from: i32, fd: i32) -> R<()> {
+        if fd < 0 {
+            return Err(FsError("EBADF"));
+        }
+        let entry = Entry::new(file_of(from)?);
+        let mut t = lock_table();
+        t.free.remove(&fd);
+        if fd >= t.next {
+            let skipped = t.next..fd;
+            t.free.extend(skipped);
+            t.next = fd + 1;
+        }
+        t.map.insert(fd, entry);
+        Ok(())
+    }
+
+    /// Runs `op` on the file of `fd`, and on whether it is not blocking unless it is a standard
+    /// stream's own.
+    pub(crate) fn with<T>(fd: i32, op: impl FnOnce(&File, Option<&AtomicBool>) -> R<T>) -> R<T> {
+        if is_std(fd) && !is_open(fd) {
+            return with_std_file(fd, |f| op(f, None));
+        }
+        let entry = get(fd)?;
+        op(&entry.file, Some(&entry.nonblocking))
+    }
 }
 
 /// `pipe(2)`: the read and the write end.
@@ -1301,7 +1370,12 @@ pub fn pipe() -> R<(i32, i32)> {
         let (r, w) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
         Ok((insert(r), insert(w)))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let (r, w) = crate::pipe::create()?;
+        Ok((insert(r), insert(w)))
+    }
+    #[cfg(not(any(unix, windows)))]
     Err(FsError("ENOSYS"))
 }
 

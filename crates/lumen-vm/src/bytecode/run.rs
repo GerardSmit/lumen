@@ -11,7 +11,7 @@ use std::ptr;
 
 mod threaded;
 
-use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
+use super::insn::{a_of, b_of, c_of, d_of, e_of, in_tail, op_of, Insn};
 #[cfg(feature = "jit")]
 use super::jit::{self, JitMode, Outcome};
 use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
@@ -49,12 +49,13 @@ pub(super) unsafe fn enter<L: Lang>(
 
 /// [`enter`] for the common kind of call: of the closure in `*slot` with fixed parameters, in a stack
 /// that has room for its frame, with nothing due on the way. `caller` is the function that calls and
-/// where its call ends (none for native code). False, with nothing changed, for another one.
+/// where its call ends (none for native code). False, with nothing changed, for another one. `CODE`: the
+/// function has native code, which is to run in the frame; one without is not entered then.
 ///
 /// # Safety
 /// As for [`enter`].
 #[inline(always)]
-pub(super) unsafe fn enter_quick<L: Lang>(
+pub(super) unsafe fn enter_quick<L: Lang, const CODE: bool>(
     lang: &mut L,
     th: &mut Thread<L>,
     c: *const Closure<L>,
@@ -71,10 +72,17 @@ pub(super) unsafe fn enter_quick<L: Lang>(
     {
         return false;
     }
+    let mut tails = tails(lang, th);
+    if L::TAIL_NEST != 0 && caller.is_some_and(|(p, pc)| in_tail(p.code[pc - 1], p.code[pc])) {
+        if tails >= L::TAIL_NEST {
+            return false;
+        }
+        tails += 1;
+    }
     let to = slot.add(1);
     let base = to.offset_from(th.stack.as_ptr()) as usize;
     let extent = base + p.max_stack as usize;
-    if extent > th.stack.len() || !p.tier.entry_quiet(eager) {
+    if extent > th.stack.len() || !(if CODE { starts_code(lang, p) } else { p.tier.entry_quiet(eager) }) {
         return false;
     }
     for i in nargs..np {
@@ -98,8 +106,41 @@ pub(super) unsafe fn enter_quick<L: Lang>(
         nvarargs: 0,
         handlers: th.handlers.len() as u32,
         want,
+        tails,
     });
     true
+}
+
+/// [`Frame::tails`] of a frame about to be pushed, whose call the innermost frame counted if it is one
+/// in tail position.
+#[inline(always)]
+fn tails<L: Lang>(lang: &L, th: &Thread<L>) -> u32 {
+    if L::TAIL_NEST == 0 {
+        return 0;
+    }
+    th.frames.last().map_or_else(|| lang.tail_start(), |f| f.tails)
+}
+
+/// Count the call of a closure that the innermost frame, one of `p`, makes at `pc`, if it is in tail
+/// position: all that is left of the frame is to return.
+#[cfg(feature = "jit")]
+#[inline(always)]
+pub(super) fn note_tail<L: Lang>(th: &mut Thread<L>, p: &Proto<L>, pc: usize) {
+    if L::TAIL_NEST != 0 && in_tail(p.code[pc], p.code[pc + 1]) {
+        th.frames.last_mut().expect("the frame that calls").tails += 1;
+    }
+}
+
+/// Whether an entry of `p` runs its native code.
+#[inline(always)]
+fn starts_code<L: Lang>(lang: &L, p: &Proto<L>) -> bool {
+    #[cfg(feature = "jit")]
+    return L::JIT.is_some() && p.tier.fstate.get() == crate::exec::tier::FS_CODE && !p.debug.trapped() && lang.jit_mode() != JitMode::Off;
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = (lang, p);
+        false
+    }
 }
 
 /// [`enter`], for a tail call (`tail`: see [`Lang::frame_tail`]).
@@ -146,6 +187,7 @@ unsafe fn enter_as<L: Lang>(
     if !p.vararg && nargs < np {
         th.clear(base + nargs, base + np);
     }
+    let tails = tails(lang, th);
     th.frames.push(Frame {
         closure: c,
         func: func as u32,
@@ -155,6 +197,7 @@ unsafe fn enter_as<L: Lang>(
         nvarargs: nvar as u32,
         handlers: th.handlers.len() as u32,
         want,
+        tails,
     });
     if L::FRAME_HOOKS {
         frame_enter(lang, th, func, base, nargs, tail)?;
@@ -187,7 +230,7 @@ pub(super) unsafe fn enter_tail<L: Lang>(
     // base, independent of fixed/variadic argument count.
     let base = th.frames.last().unwrap_unchecked().base as usize;
     let owner = (hold != 0).then(|| th.stack[base + hold - 1].clone());
-    let f = th.frames.pop().unwrap_unchecked();
+    let mut f = th.frames.pop().unwrap_unchecked();
     th.handlers.truncate(f.handlers as usize);
     let result = f.func as usize;
     let dst = result + usize::from(owner.is_some());
@@ -220,18 +263,50 @@ pub(super) unsafe fn enter_tail<L: Lang>(
         }
         Err(e) => {
             th.stack[result] = previous;
+            // Its registers are empty now, and none of them holds an owner.
+            f.base = f.func + 1;
             th.frames.push(f);
             Err(e)
         }
     }
 }
 
-/// Whether a `TailCall` runs as a call instead, wanting every result for the `Return` after it: the
-/// language keeps the frame ([`Lang::tail_call_ok`]), or a frame at the bottom of the stack has no
-/// slot below it for the receiver.
-#[inline(always)]
-pub(super) fn keeps_frame<L: Lang>(lang: &mut L, th: &Thread<L>) -> bool {
-    (L::CALL_RECEIVER && th.frames.last().is_some_and(|f| f.func == 0)) || (L::FRAME_HOOKS && !lang.tail_call_ok(th))
+/// The call in tail position of the closure `c` that the innermost frame makes (its pc saved past
+/// the call), when [`Lang::TAIL_NEST`] of them wait already: [`enter_tail`] after the frames of this
+/// run, those from `stop` on, that only wait for the innermost one went. `None`, for a call like any
+/// other, when that one has to stay: the language keeps it, or it is at the bottom of the stack, with
+/// no slot for a receiver.
+///
+/// # Safety
+/// As for [`enter_tail`]; the frames from `stop` on run no native code.
+#[cold]
+#[inline(never)]
+unsafe fn replace<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    stop: usize,
+    c: *const Closure<L>,
+    func: usize,
+    nargs: usize,
+) -> Result<Option<bool>, L::Value> {
+    let bottom = |f: &Frame<L>| L::CALL_RECEIVER && f.func == 0;
+    if th.frames.last().is_none_or(bottom) || !lang.tail_call_ok(th) {
+        return Ok(None);
+    }
+    while th.frames.len() > stop + 1 {
+        let n = th.frames.len();
+        let (below, top) = (th.frames[n - 2], th.frames[n - 1]);
+        let (code, at) = (&below.proto().code, below.pc as usize);
+        let waits = at != 0 && in_tail(code[at - 1], code[at]);
+        if !waits || bottom(&below) || below.handlers != top.handlers || (L::FRAME_HOOKS && !lang.frame_drop()) {
+            break;
+        }
+        // The slot results go to also holds the function its frame runs.
+        th.stack.swap(below.func as usize, top.func as usize);
+        th.frames.pop();
+        *th.frames.last_mut().unwrap_unchecked() = Frame { func: below.func, want: below.want, tails: below.tails, ..top };
+    }
+    enter_tail(lang, th, c, func, nargs, 0).map(Some)
 }
 
 /// [`Lang::frame_enter`] (or for a tail call [`Lang::frame_tail`]) for the frame just pushed; on
@@ -475,6 +550,10 @@ pub(super) fn native_sync<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize
 #[cold]
 #[inline(never)]
 pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<CallOther, L::Value> {
+    #[cfg(feature = "jit")]
+    if let Some(f) = th.frames.last().filter(|_| L::CALL_FEEDBACK) {
+        f.proto().jit.note_slow((f.pc as usize).wrapping_sub(1));
+    }
     th.floor = func + 1;
     th.top = func + 1 + nargs;
     lang.call_other(th, NativeCall { func, nargs })
@@ -505,10 +584,14 @@ pub(super) unsafe fn builtin<L: Lang>(
     let _ = (p, last);
     let math = if L::MATH { lang.math_call(&*w, args) } else { None };
     #[cfg(feature = "jit")]
-    if L::EACH && math.is_none() && jit_feedback(lang) && !p.jit.calls::<L>(last, &*w) {
-        let each = lang.each_call(&*w).map(jit::NativeUse::Each);
-        if let Some(what) = each.or_else(|| lang.word_call(&*w).map(jit::NativeUse::Word)) {
-            p.jit.note_native::<L>(last, what, &*w);
+    if (L::EACH || L::RAW_ENTRIES) && math.is_none() && jit_feedback(lang) {
+        if let Some(at) = lang.native_called(&*w, args) {
+            let f = &*w.add(at);
+            if !p.jit.calls::<L>(last, f) {
+                use jit::NativeUse::{Each, Raw, Word};
+                let what = lang.each_call(f).map(Each).or_else(|| lang.word_call(f).map(Word));
+                p.jit.note_native::<L>(last, what.or_else(|| lang.raw_entry(f).map(Raw)), f, (at != 0).then(|| &*w));
+            }
         }
     }
     let v = if let Some(m) = math {
@@ -706,7 +789,7 @@ fn throw<L: Lang>(
     }
     let f = *th.frames.last().expect("frame");
     passes(lang, &mut exc, &f, pc, raised);
-    if !L::catchable(&exc) {
+    if !lang.catchable(&exc) {
         while th.frames.len() > stop {
             if L::UNWIND_HOOK {
                 lang.frame_unwind(th, &exc);
@@ -746,6 +829,8 @@ pub(super) fn dispatch<L: Lang>(
     jit_entry: bool,
 ) -> Result<Exit<L::Value>, L::Value> {
     let outer = std::mem::replace(&mut th.loop_stop, stop as u32);
+    // SAFETY: the thread stays in place while it runs.
+    let _running = unsafe { crate::exec::attention::Running::new(&mut th.attention) };
     let r = dispatch_loop(lang, th, stop, pending, jit_entry);
     th.loop_stop = outer;
     r
@@ -897,8 +982,15 @@ fn dispatch_loop<L: Lang>(
             // Run the innermost frame's native code from entry `$k` (its pc saved).
             #[cfg(feature = "jit")]
             macro_rules! native {
-                ($k:expr) => {{
-                    match jit::run(lang, th, $k) {
+                ($k:expr) => {
+                    outcome!(jit::run(lang, th, $k))
+                };
+            }
+            // Go on after a run of native code.
+            #[cfg(feature = "jit")]
+            macro_rules! outcome {
+                ($out:expr) => {{
+                    match $out {
                         Outcome::Resume => {
                             yield_at_poll!();
                             load!();
@@ -975,6 +1067,11 @@ fn dispatch_loop<L: Lang>(
                     ip = threaded::run(ip, regs, consts, &mut st, lang, th);
                     if let Some(frame) = st.entered() {
                         (cl, regs, consts) = frame;
+                    }
+                    #[cfg(feature = "jit")]
+                    if let Some(out) = st.outcome() {
+                        outcome!(out);
+                        continue;
                     }
                 }
                 let mut w = *ip;
@@ -1120,7 +1217,19 @@ fn dispatch_loop<L: Lang>(
                                     {
                                         break;
                                     }
-                                    let _native = tri!(enter(lang, th, c, func, nargs, want));
+                                    let mut entered = None;
+                                    if L::TAIL_NEST != 0 && in_tail(w, *ip) {
+                                        if frame!().tails >= L::TAIL_NEST {
+                                            entered = tri!(replace(lang, th, stop, c, func, nargs));
+                                        }
+                                        if entered.is_none() {
+                                            th.frames.last_mut().unwrap_unchecked().tails += 1;
+                                        }
+                                    }
+                                    let _native = match entered {
+                                        Some(native) => native,
+                                        None => tri!(enter(lang, th, c, func, nargs, want)),
+                                    };
                                     yield_at_poll!();
                                     load!();
                                     #[cfg(feature = "jit")]
@@ -1130,7 +1239,7 @@ fn dispatch_loop<L: Lang>(
                                     break;
                                 }
                                 Callee::Native | Callee::Other
-                                    if (L::MATH || L::NATIVE_LEAVES || L::EACH)
+                                    if (L::MATH || L::NATIVE_LEAVES || L::EACH || L::RAW_ENTRIES)
                                         && !st.tried()
                                         && builtin(lang, th, &*proto!(), pc!() - 1, func, nargs, want) =>
                                 {
@@ -1461,13 +1570,13 @@ fn dispatch_loop<L: Lang>(
                         } else {
                             th.top.saturating_sub(func + 1)
                         };
-                        call!(func, nargs, c_of(w) as i32 - 1);
-                    }
-                    Op::TailCall if keeps_frame(lang, th) => {
-                        let b = b_of(w);
-                        let func = base!() + a_of(w);
-                        let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
-                        call!(func, nargs, -1);
+                        if L::TAIL_NEST != 0 && in_tail(w, *ip) && th.frames.len() == 1 && lang.tail_leaves(&th.stack[func]) {
+                            save!(pc!());
+                            lang.tail_leave(th, func, nargs);
+                            ret!(func, 0);
+                        } else {
+                            call!(func, nargs, c_of(w) as i32 - 1);
+                        }
                     }
                     Op::TailCall => {
                         let (a, b) = (a_of(w), b_of(w));

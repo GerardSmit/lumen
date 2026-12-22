@@ -14,11 +14,8 @@ impl Js {
     /// BigInt result uses the host's separate BigInt conversion.
     #[inline]
     pub fn int_result(n: i128) -> Result<f64, alloc::string::String> {
-        if n.unsigned_abs() <= u128::from(Self::MAX_SAFE_INTEGER) {
-            Ok(n as i64 as f64)
-        } else {
-            Err(alloc::format!("result {n} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"))
-        }
+        crate::exact_double(n)
+            .ok_or_else(|| alloc::format!("result {n} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"))
     }
 }
 

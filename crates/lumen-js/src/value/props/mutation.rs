@@ -124,31 +124,31 @@ impl Props {
     /// reclaimed and the insert took the ordinary transition instead (the caller's recorded id is
     /// stale; see [`Props::shape`] for the one the map landed on).
     #[cfg(feature = "compiler")]
-    pub(crate) fn append_new(&mut self, key: Rc<str>, prop: Property, new_shape: u32) -> bool {
+    pub(crate) fn append_new(&mut self, key: &str, prop: Property, new_shape: u32) -> bool {
         self.note_structural();
         self.note_entry(&prop);
         if self.packed_record() {
-            if self.append_number(&key, &prop) {
+            if self.append_number(key, &prop) {
                 if let Some(child) = shape_by_id(new_shape) {
                     self.set_shape(child);
                     return true;
                 }
-                self.transition_key(&key);
+                self.transition_key(key);
                 return false;
             }
             self.expand_record();
         }
         let Some(child) = shape_by_id(new_shape) else {
             let slot = self.open_named_slot(prop);
-            self.transition_key(&key);
-            self.note_inserted(slot, &key);
+            self.transition_key(key);
+            self.note_inserted(slot, key);
             return false;
         };
-        debug_assert_eq!(child.last_key().map(|k| &**k), Some(&*key));
+        debug_assert_eq!(child.last_key().map(|k| &**k), Some(key));
         debug_assert_eq!(child.len(), self.named_len() + 1);
         let slot = self.open_named_slot(prop);
         self.set_shape(child);
-        self.note_inserted(slot, &key);
+        self.note_inserted(slot, key);
         true
     }
 

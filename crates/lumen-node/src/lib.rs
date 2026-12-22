@@ -12,16 +12,16 @@
 //! - [x] `package.json` `main`; exact/single-star exports, ordered
 //!   `require`/`node`/`default` conditions and array targets — [ ] full export validation
 //! - [x] `node:sqlite` core synchronous database/statements over native SQLite, with native
-//!   transaction/location/column metadata and connection flags — [ ] authorizers, user
-//!   functions, sessions, backup, extensions, custom limits, automatic statement finalization
+//!   transaction/location/column metadata, connection flags and scalar functions — [ ] authorizers,
+//!   aggregate functions, sessions, backup, custom limits, automatic statement finalization
 //! - [x] `node:path` (posix + win32), `node:os`, `node:fs` (sync + callback + `.promises`)
 //! - [x] `Buffer` (from/alloc/concat, utf8·hex·base64·latin1·ascii, slice/write/compare, the
 //!   common read/write-int accessors) — [ ] every codec + accessor variant
 //! - [x] `global`, `__dirname`/`__filename` (per module)
 //! - [x] native addons: `require('./x.node')` dlopens the library and runs its N-API
 //!   registration (see `napi.rs` for the implemented `napi_*` surface and `dylib.rs` for the
-//!   dependency-free loader) — [ ] the full ~150-function N-API, references, threadsafe funcs
-//! - [ ] ESM `import` of `node:` specifiers (this is the CommonJS surface); `require('esm')`
+//!   dependency-free loader) — [ ] the full ~150-function N-API, finalizers, async work off the loop
+//! - [x] ESM `import` of `node:` specifiers, through the runtime's module loader
 //!
 //! `compiler` enables the JS facade and CommonJS loader. `precompile` embeds the
 //! facade as bytecode, otherwise the host parses the assembled source at startup.
@@ -118,6 +118,8 @@ pub fn extension() -> Extension {
             state.put(net::DgramRegistry::default());
             state.put(tls::TlsRegistry::default());
             state.put(zlib::ZlibHandles::default());
+            // Node's AbortSignal is a script class: a proxy of a signal works as the signal.
+            state.put(lumen_js::embed::ProxiedReceivers::of::<lumen_host::events::bindings::AbortSignal>());
         }),
         js_init,
         js_init_snapshot,
@@ -147,8 +149,10 @@ include!(concat!(env!("OUT_DIR"), "/esm_exports.rs"));
 #[lumen_bind::module(name = "__node")]
 mod node_bindings {
     use super::*;
-    use lumen_js::embed::OpError;
     use lumen_bind::{NativeError, NativeResult};
+    use lumen_host::sysfs;
+    use lumen_js::embed::OpError;
+    use lumen_os::access::Files;
 
     /// `() -> string | undefined` — the embedded realm's working directory, or `undefined` when the
     /// runtime owns its process (the OS cwd is then the right base and paths stay as written).
@@ -191,21 +195,21 @@ mod node_bindings {
     }
 
     #[op(coerce, name = "isFile")]
-    pub fn is_file(path: &str) -> bool {
+    pub fn is_file(files: Files, path: &str) -> bool {
         use lumen_host::sysfs::PathExt;
-        Path::new(path).fs_is_file()
+        sysfs::with_files(&files, || Path::new(path).fs_is_file())
     }
 
     #[op(coerce, name = "isDir")]
-    pub fn is_dir(path: &str) -> bool {
-        lumen_host::sysfs::is_dir(path)
+    pub fn is_dir(files: Files, path: &str) -> bool {
+        sysfs::with_files(&files, || sysfs::is_dir(path))
     }
 
     /// Read a module/JSON source as text; a miss is an error the resolver turns into
     /// MODULE_NOT_FOUND context.
     #[op(coerce, name = "readText")]
-    pub fn read_text(path: &str) -> NativeResult<String> {
-        match lumen_host::sysfs::read_to_string(path) {
+    pub fn read_text(files: Files, path: &str) -> NativeResult<String> {
+        match sysfs::with_files(&files, || sysfs::read_to_string(path)) {
             Ok(s) => Ok(crate::codec::canonical(s)),
             Err(e) => Err(NativeError::runtime(format!("cannot read '{path}': {e}"))),
         }
@@ -214,8 +218,8 @@ mod node_bindings {
     /// Read a file as raw bytes (a Uint8Array), for `fs.readFileSync` without an encoding — the text
     /// path corrupts binary. Errors carry the errno `code` Node users switch on.
     #[op(coerce, name = "readBytes")]
-    pub fn read_bytes(path: &str) -> NativeResult<Vec<u8>> {
-        lumen_host::sysfs::read(path).map_err(|e| {
+    pub fn read_bytes(files: Files, path: &str) -> NativeResult<Vec<u8>> {
+        sysfs::with_files(&files, || sysfs::read(path)).map_err(|e| {
             let code = match e.kind() {
                 std::io::ErrorKind::NotFound => "ENOENT",
                 std::io::ErrorKind::PermissionDenied => "EACCES",
@@ -245,8 +249,8 @@ mod node_bindings {
     /// Canonicalize (resolve symlinks) for the module cache key; falls back to the input when the
     /// path doesn't exist yet (matching how the JS resolver probes candidates).
     #[op(coerce)]
-    pub fn realpath(path: &str) -> String {
-        match lumen_host::canonicalize(path) {
+    pub fn realpath(files: Files, path: &str) -> String {
+        match sysfs::with_files(&files, || lumen_host::canonicalize(path)) {
             Ok(c) => c.to_string_lossy().into_owned(),
             Err(_) => path.to_string(),
         }
@@ -254,7 +258,7 @@ mod node_bindings {
 
     #[op(name = "isProxy")]
     pub fn is_proxy(ctx: &mut Ctx, value: Value) -> bool {
-        ctx.is_proxy_value(&value)
+        ctx.is_proxy_value(&value) && !lumen_host::structured_clone::is_hidden_proxy(ctx, &value)
     }
 
     /// `(fn, filename)` — name a CommonJS module wrapper's source for stack traces (see
@@ -328,11 +332,11 @@ mod node_bindings {
     /// `(path?)` — a V8 heap snapshot of this realm's heap: written to `path`, or returned as a
     /// `Uint8Array` of its JSON.
     #[op(name = "heapSnapshot")]
-    pub fn heap_snapshot(ctx: &mut Ctx, path: Option<Value>) -> NativeResult<Option<Vec<u8>>> {
+    pub fn heap_snapshot(ctx: &mut Ctx, files: Files, path: Option<Value>) -> NativeResult<Option<Vec<u8>>> {
         match path {
             Some(Value::Str(path)) => {
                 let path = path.to_string();
-                let written = std::fs::File::create(&path).and_then(|f| {
+                let written = files.create(&path).map_err(std::io::Error::from).and_then(|f| {
                     let mut out = std::io::BufWriter::with_capacity(64 * 1024, f);
                     ctx.write_heap_snapshot(&mut out)
                 });
@@ -353,7 +357,7 @@ mod node_bindings {
     /// memory ceiling (Node's `v8.setHeapSnapshotNearHeapLimit`); `0` stops. The realm then runs on
     /// with a slightly higher ceiling, and the last crossing is the limit for good.
     #[op(name = "setNearHeapLimit")]
-    pub fn set_near_heap_limit(ctx: &mut Ctx, times: Value, thread_id: Value, dir: Option<Value>) {
+    pub fn set_near_heap_limit(ctx: &mut Ctx, files: Files, times: Value, thread_id: Value, dir: Option<Value>) {
         let times = times.as_num_opt().unwrap_or(0.0).max(0.0) as u32;
         let thread_id = thread_id.as_num_opt().unwrap_or(0.0) as u32;
         let dir = match dir {
@@ -376,7 +380,8 @@ mod node_bindings {
                 let path = dir
                     .as_ref()
                     .map_or_else(|| std::path::PathBuf::from(&name), |d| d.join(&name));
-                let _ = std::fs::File::create(&path).and_then(|f| {
+                let file = files.create(&path.to_string_lossy()).map_err(std::io::Error::from);
+                let _ = file.and_then(|f| {
                     let mut out = std::io::BufWriter::with_capacity(64 * 1024, f);
                     interp.write_heap_snapshot(&mut out)
                 });
@@ -563,6 +568,7 @@ fn local_stamp() -> String {
 #[lumen_bind::module(name = "__os")]
 mod os_bindings {
     use super::*;
+    use lumen_bind::Caps;
 
     /// One object of OS facts the JS `os` shim reads (snapshotted like Node's are). `hostname`
     /// is separate because it can do I/O.
@@ -589,12 +595,16 @@ mod os_bindings {
             "windows" => "Windows_NT",
             other => other,
         };
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()
-            .filter(|home| !home.is_empty())
-            .or_else(|| lumen_os::ident::current_user().dir)
-            .unwrap_or_default();
+        let home = if ctx.access().caps().contains(Caps::SYSTEM) {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .filter(|home| !home.is_empty())
+                .or_else(|| lumen_os::ident::current_user().dir)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let tmpdir = lumen_os::sysinfo::tmpdir();
         let cpus = lumen_os::sysinfo::cpu_count();
         let [_, _, release, version, _] = lumen_os::proc::uname().unwrap_or_default();
@@ -630,7 +640,7 @@ mod os_bindings {
 
     /// Best-effort hostname without a syscall or crate: env, then the file Linux writes it to,
     /// then a safe default.
-    #[op]
+    #[op(needs(system))]
     pub fn hostname() -> String {
         std::env::var("HOSTNAME")
             .ok()
@@ -646,7 +656,7 @@ mod os_bindings {
 
     /// Live facts for `os.uptime/loadavg/freemem/userInfo`: `{ uptime, load1/5/15, freemem, uid, gid,
     /// username, shell, homedir }`, read fresh on each call.
-    #[op]
+    #[op(needs(system))]
     pub fn sysinfo(ctx: &mut Ctx) -> Value {
         let obj = Value::Obj(ctx.new_object());
         let _ = ctx.set_member(&obj, "uptime", Value::Num(lumen_os::sysinfo::uptime()));
@@ -691,7 +701,7 @@ mod os_bindings {
     }
 
     /// The numeric priority, or `{ errno, code }` on failure.
-    #[op(coerce, name = "getPriority")]
+    #[op(coerce, name = "getPriority", needs(system))]
     pub fn get_priority(ctx: &mut Ctx, pid: f64) -> Value {
         match lumen_os::sysinfo::get_priority(pid as i32) {
             Ok(p) => Value::Num(p as f64),
@@ -700,7 +710,7 @@ mod os_bindings {
     }
 
     /// `undefined` on success, or `{ errno, code }` on failure.
-    #[op(coerce, name = "setPriority")]
+    #[op(coerce, name = "setPriority", needs(system))]
     pub fn set_priority(ctx: &mut Ctx, pid: f64, priority: f64) -> Value {
         match lumen_os::sysinfo::set_priority(pid as i32, priority as i32) {
             Ok(()) => Value::Undefined,

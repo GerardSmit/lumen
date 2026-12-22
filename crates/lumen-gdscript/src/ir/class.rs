@@ -132,7 +132,7 @@ impl Lower<'_> {
     /// Define the global of every native module the functions name: the module the runtime
     /// registered, with records as dictionaries. A module the runtime lacks fails.
     fn define_modules(&mut self) {
-        const BINDING: Binding = Binding { host: HOST, records: abi::MAP, camel: false };
+        const BINDING: Binding = Binding { host: HOST, records: abi::MAP, camel: false, exact_doubles: false };
         for name in self.used_modules.clone() {
             let mark = self.b().mark();
             let (module, message) = (self.b().reg(), self.b().reg());

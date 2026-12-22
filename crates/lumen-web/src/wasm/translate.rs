@@ -14,7 +14,8 @@
 //! a front end emits calls with the callee's `VmCtx` first.
 //!
 //! Functions using features without a native path (reference types, table operations,
-//! `memory.init`/`data.drop`) are rejected with `Err` and stay on the interpreter.
+//! `memory.init`/`data.drop`, exception instructions) are rejected with `Err` and stay on the
+//! interpreter.
 
 use super::parse::{FuncBody, FuncType, ImportKind, Module, ValType};
 use lumen_codegen::*;
@@ -113,6 +114,8 @@ pub fn bridge_stub(ty: &FuncType, callee: Option<u64>) -> Result<Function, Strin
     Ok(f)
 }
 
+const EXCEPTION_OP: &str = "wasm jit: exception instructions are interpreted only";
+
 fn ir_type(t: ValType) -> Result<Type, String> {
     Ok(match t {
         ValType::I32 => Type::I32,
@@ -120,7 +123,12 @@ fn ir_type(t: ValType) -> Result<Type, String> {
         ValType::F32 => Type::F32,
         ValType::F64 => Type::F64,
         ValType::V128 => return Err("wasm jit: v128 is interpreted only".into()),
-        ValType::FuncRef | ValType::ExternRef | ValType::AnyRef | ValType::EqRef => {
+        ValType::FuncRef
+        | ValType::ExternRef
+        | ValType::AnyRef
+        | ValType::EqRef
+        | ValType::ExnRef
+        | ValType::NoExnRef => {
             return Err("wasm jit: reference types are not supported".into());
         }
     })
@@ -221,7 +229,7 @@ impl Cursor<'_> {
             self.pos += 1;
             return Ok((vec![], vec![]));
         }
-        if let Some(t) = valtype(b) {
+        if let Some(t) = ValType::from_byte(b) {
             self.pos += 1;
             return Ok((vec![], vec![ir_type(t)?]));
         }
@@ -237,21 +245,6 @@ impl Cursor<'_> {
         let _align = self.uleb()?;
         self.u32()
     }
-}
-
-fn valtype(b: u8) -> Option<ValType> {
-    Some(match b {
-        0x7f => ValType::I32,
-        0x7e => ValType::I64,
-        0x7d => ValType::F32,
-        0x7c => ValType::F64,
-        0x7b => ValType::V128,
-        0x70 => ValType::FuncRef,
-        0x6f => ValType::ExternRef,
-        0x6e => ValType::AnyRef,
-        0x6d => ValType::EqRef,
-        _ => return None,
-    })
 }
 
 // ---- translation ------------------------------------------------------------------------------
@@ -559,7 +552,7 @@ impl Translator<'_, '_> {
         a.extend_from_slice(args);
         let rs = self.b.call_fn(fr, &a);
         self.reload_mem();
-        rs
+        rs.to_vec()
     }
 
     fn call(&mut self, f: u32) -> Result<(), String> {
@@ -803,7 +796,7 @@ impl Translator<'_, '_> {
                     let n = cur.u32()?;
                     for _ in 0..n {
                         let t = cur.byte()?;
-                        ir_type(valtype(t).ok_or("wasm jit: bad select type")?)?;
+                        ir_type(ValType::from_byte(t).ok_or("wasm jit: bad select type")?)?;
                     }
                 }
                 let c = self.pop()?;
@@ -935,6 +928,7 @@ impl Translator<'_, '_> {
             0xc1 | 0xc3 => self.unary(UnaryOp::Sext16)?,
             0xc4 => self.unary(UnaryOp::Sext32)?,
             0xfc => self.op_fc(cur)?,
+            0x06..=0x0a | 0x18 | 0x19 | 0x1f => return Err(EXCEPTION_OP.into()),
             other => return Err(format!("wasm jit: unsupported opcode {other:#04x}")),
         }
         Ok(())
@@ -1047,6 +1041,7 @@ impl Translator<'_, '_> {
                 }
             }
             0xfd => return Err("wasm jit: v128 is interpreted only".into()),
+            0x06..=0x0a | 0x18 | 0x19 | 0x1f => return Err(EXCEPTION_OP.into()),
             _ => {}
         }
         Ok(())

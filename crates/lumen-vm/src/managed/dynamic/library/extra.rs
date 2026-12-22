@@ -1,6 +1,7 @@
 //! URI component coding over the shared percent coder of `lumen_common::codec`.
 use super::*;
-use lumen_common::codec::{percent_decode_except, percent_encode};
+use lumen_common::codec::{percent_decode_text, percent_encode};
+use lumen_common::smuggle::Spelling;
 
 #[inline(never)]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
@@ -86,8 +87,7 @@ fn encode(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn decode(ctx: &Context, args: &[Value]) -> Res<Value> {
     let text = argument(ctx, args, 0)?;
     let reserved = argument(ctx, args, 1)?;
-    let bytes = percent_decode_except(text.as_bytes(), |b| b < 0x80 && reserved.as_bytes().contains(&b));
-    match bytes.and_then(|b| String::from_utf8(b).ok()) {
+    match percent_decode_text(&text, |b| b < 0x80 && reserved.as_bytes().contains(&b), Spelling::Plain) {
         Some(s) => ctx.new_text(&s),
         None => ctx.raise(abi::MALFORMED),
     }

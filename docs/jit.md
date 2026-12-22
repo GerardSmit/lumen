@@ -1,46 +1,14 @@
-> **Scope:** JavaScript only (`crates/lumen-js`). This describes the JS engine's own optimizing JIT
-> (formerly `bytecode/jit/`, on `lumen-codegen`), which is deleted: JS runs on the shared JIT of
-> `lumen-vm` ([lumen-vm.md](lumen-vm.md), [roadmap.md](roadmap.md)). File references below are to
-> that code in git history. The status below is a roadmap written for the deleted JIT; read it as
-> design background.
-> Where this page says "template JIT", that tier no longer exists: it was replaced by the
-> optimizing tier described here.
+> **Record, not a description of the code.** This was the design roadmap for the optimizing tier of the
+> JavaScript engine's own JIT. That JIT is deleted: JavaScript compiles through [Lumen
+> IR](lumen-ir.md) and runs on the shared loop and JIT of `lumen-vm`, described in
+> [lumen-vm.md](lumen-vm.md) (and [ir-optimizer.md](ir-optimizer.md) for the codegen passes). Only
+> the design background is kept here; "we", "baseline tier" and "template JIT" refer to that plan.
 
-# Optimizing tier roadmap
+# Optimizing tier design background
 
-## Status
-
-Milestone 1 is partly in: the loop tier in `crates/lumen-js/src/bytecode/jit/` (contract in its
-`mod.rs`). A hot loop of a bytecode chunk (1024 backedges; `LUMEN_JIT_EAGER` compiles at the
-first one) is translated to `lumen-codegen` IR, optimized, and entered by OSR at its header.
-Locals holding numbers or booleans at entry live unboxed in SSA behind entry guards; anything
-else stays in the frame and goes through helpers, with a single-op interpreter fallback
-(`Helper::Generic`) for ops without a native path. Failed speculation, region exits and throws
-return an exit word, and the interpreter resumes at that pc with the materialized stack.
-
-Backends: x86-64 and AArch64 machine code (AAPCS64 and Apple ABIs; not on iOS, which forbids
-runtime code generation), and on wasm32 a WebAssembly module over the engine's own memory and
-function table, instantiated by the embedder. `lumen-wasm` uses `lumen_vm::wasm_host::install()`
-with the synchronous `WebAssembly.Module`, which browsers may limit on the main thread — run
-lumen in a Worker.
-
-Verification: test262 passes unchanged with `LUMEN_JIT_EAGER=1`; a differential suite compares
-JIT, wasm32 and Node output. Env flags: `LUMEN_NO_JIT`, `LUMEN_TIER_LOG`, `LUMEN_JIT_DUMP=<dir>`.
-
-Not yet: whole-function compilation, inlining, invalidation dependencies, loops with handlers
-or iterator ops, and ahead-of-time native sections (see `crates/lumen-js/src/precompiled.rs`).
-
-The current JIT is a per-op template compiler over the stack bytecode. It never deoptimizes: a
-function compiles whole or not at all, and every op carries its generic fallback in line. Speed
-has come from pattern-matched "regions" (numeric chains, loop plans, name paths, inline
-frames), each a special case with its own guards and exits. The ARM64 backend has almost all of
-them; x86-64 mostly calls helpers. After the V8-v7 gap stopped closing (about 10x behind Node,
-40x on DeltaBlue and EarleyBoyer), that design has run out of room: each new region gains 1-5%,
-and none of the facts one region proves survive to the next op.
-
-The replacement is a general optimizing tier: an SSA IR built from bytecode plus type
-feedback, speculative guards that bail out to the interpreter frame, a small set of classic
-optimizations, and one backend shared by ARM64 and x86-64 from a common lowering.
+The plan was a general optimizing tier: an SSA IR built from bytecode plus type feedback, speculative
+guards that bail out to the interpreter frame, a small set of classic optimizations, and one backend
+shared by ARM64 and x86-64 from a common lowering.
 
 ## What we take from RyuJIT (.NET)
 
@@ -65,8 +33,8 @@ optimizations, and one backend shared by ARM64 and x86-64 from a common lowering
 .NET needs no deoptimization because its types are static: a failed guarded devirtualization
 falls back to a real virtual call whose result type is still known, so code after the merge
 stays typed. In JS the fallback of `o.x` can return anything, every later op would need its
-own guard, and the facts would die at every merge. That is exactly the lumen JIT's current
-problem. So:
+own guard, and the facts would die at every merge. That was the problem of the
+JIT this plan replaced. So:
 
 - **Speculative guards** (`CheckShape`, `CheckInt32`, `CheckNumber`, `CheckBounds`,
   `CheckNotHole`, overflow checks) branch to a shared **deopt exit**, not an in-line fallback.
@@ -107,5 +75,5 @@ the new tier, and a V8-v7 / Djot comparison against the previous milestone.
 ## No benchmark-specific code
 
 Optimizations are keyed on guards over shapes, types and feedback, never on property names,
-function names or the exact structure of a known program. The Richards scheduler
-specialization that previously lived in `jit.rs` was removed for this reason.
+function names or the exact structure of a known program. A Richards scheduler
+specialization in the old JIT was removed for this reason.

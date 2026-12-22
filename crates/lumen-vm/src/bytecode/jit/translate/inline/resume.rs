@@ -4,8 +4,8 @@
 //! [`resume`] makes the frames, objects, cells and functions that were never made.
 use super::stretch::{MadeFn, Miss};
 use super::*;
-use crate::bytecode::jit::{Frame, RecordMake};
-use crate::bytecode::{run, step, Closure, Insn, Thread};
+use crate::bytecode::jit::{Frame, RecordKind};
+use crate::bytecode::{run, step, Closure, Thread};
 use crate::exec::tier::{exit, EXIT_RESUME, EXIT_THROW};
 
 /// A value a point needs: one that exists, or one still to be made.
@@ -30,9 +30,7 @@ enum Leaf {
 }
 
 struct Rec {
-    make: RecordMake,
-    q: *const u8,
-    insn: Insn,
+    of: Rc<dyn RecordKind>,
     fields: Vec<Source>,
 }
 
@@ -124,9 +122,8 @@ impl<L: Lang> Making<'_, L> {
                     let r = &self.of.recs[k];
                     let fields: Vec<L::Value> = r.fields.iter().map(|&f| self.value(lang, th, f)).collect();
                     let mut made = L::Value::default();
-                    // SAFETY: the record names a live prototype of the language and its instruction,
-                    // whose operands these are.
-                    unsafe { (r.make.make)((lang as *mut L).cast(), r.q, &r.insn, fields.as_ptr().cast(), (&raw mut made).cast()) };
+                    // SAFETY: these are what the fields hold.
+                    unsafe { r.of.make((lang as *mut L).cast(), fields.as_ptr().cast(), (&raw mut made).cast()) };
                     self.recs[k] = Some(made);
                 }
                 self.recs[k].clone().unwrap_or_default()
@@ -204,6 +201,8 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
         let func = base + call.a;
         let Callee::Closure(c) = L::callee(&th.stack[func]) else { unreachable!("the callee run in place") };
         let c: *const Closure<L> = c;
+        let caller = th.frames.last().unwrap_unchecked().proto();
+        run::note_tail(th, caller, call.pc);
         if let Err(e) = run::enter(lang, th, c, func, call.args.len(), call.want) {
             (*frame).exception = e;
             (*frame).tail.raised = 1;
@@ -287,11 +286,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                 if let Some(k) = plan.recs.iter().position(|&x| x == r) {
                     return Some(Source::Rec(k));
                 }
-                let rec = &self.stretch.records[r];
-                let (make, q, insn, fields) = (rec.make, rec.q, rec.insn, rec.fields.clone());
+                let (of, fields) = (self.stretch.records[r].of.clone(), self.record_fields(s, r)?);
                 let fields = fields.into_iter().map(|v| self.value_at(plan, s, v)).collect::<Option<_>>()?;
                 plan.recs.push(r);
-                plan.resume.recs.push(Rec { make, q, insn, fields });
+                plan.resume.recs.push(Rec { of, fields });
                 return Some(Source::Rec(plan.recs.len() - 1));
             }
             Iv::Cell(c) => {

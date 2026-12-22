@@ -2947,7 +2947,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn library_calls_use_declared_id_and_deduplicate_reads() {
-        // The name is deliberately unrelated to JavaScript's spelling.
+        // The name is deliberately unrelated to that of the function it stands for.
         let mut b = ir::Builder::new("combine", 2);
         let object = b.reg();
         let f = b.regs(3);
@@ -4383,7 +4383,7 @@ mod tests {
         let f = lower(&mut a, &key, Kind::Num, &flow, None).unwrap().0;
         lumen_codegen::verify::verify(&f).unwrap();
         let wraps = f.insts.iter().filter(|i| matches!(i,
-            lumen_codegen::InstData::Convert { op: ConvOp::ToJsInt32, .. })).count();
+            lumen_codegen::InstData::Convert { op: ConvOp::ToInt32Modulo, .. })).count();
         assert_eq!(wraps, 1);
         for (x, expected) in [(0.0f64, 0.0f64), (-1.75, -1.0), (4294967299.25, 3.0),
                 (f64::INFINITY, 0.0), (f64::NAN, 0.0)] {
@@ -4426,15 +4426,15 @@ mod tests {
 
     #[test]
     fn bitwise_twins_keep_width_signedness_and_reject_unrepresentable_results() {
-        let js = Rules::COERCES_TO_NUMBER;
+        let coerces = Rules::COERCES_TO_NUMBER;
         let checked = Rules::CHECKED_INTEGERS;
         let bits = f64::to_bits;
         for (rules, kind, op, x, y, expected) in [
-            (js, Kind::Num, ir::Arith::And, bits(-1.5), bits(4294967299.75), [0, bits(3.0)]),
-            (js, Kind::Num, ir::Arith::Xor, bits(f64::NAN), bits(4.0), [0, bits(4.0)]),
-            (js, Kind::Num, ir::Arith::Or, bits(f64::INFINITY), bits(-1.0), [0, bits(-1.0)]),
-            (js, Kind::Num, ir::Arith::UShr, bits(-1.0), bits(32.0), [0, bits(4294967295.0)]),
-            (js, Kind::Num, ir::Arith::Shl, bits(1.0), bits(-1.0), [0, bits(-2147483648.0)]),
+            (coerces, Kind::Num, ir::Arith::And, bits(-1.5), bits(4294967299.75), [0, bits(3.0)]),
+            (coerces, Kind::Num, ir::Arith::Xor, bits(f64::NAN), bits(4.0), [0, bits(4.0)]),
+            (coerces, Kind::Num, ir::Arith::Or, bits(f64::INFINITY), bits(-1.0), [0, bits(-1.0)]),
+            (coerces, Kind::Num, ir::Arith::UShr, bits(-1.0), bits(32.0), [0, bits(4294967295.0)]),
+            (coerces, Kind::Num, ir::Arith::Shl, bits(1.0), bits(-1.0), [0, bits(-2147483648.0)]),
             (Rules::UNSIGNED_BITS, Kind::Num, ir::Arith::Shr, bits(-8.0), bits(2.0), [0, bits(4294967294.0)]),
             (checked, Kind::Int, ir::Arith::Or, 4, u64::MAX, [0, u64::MAX]),
             (checked, Kind::Int, ir::Arith::Shr, u64::MAX, 63, [0, u64::MAX]),
@@ -4459,25 +4459,25 @@ mod tests {
             assert_eq!(result, expected, "{kind:?} {op:?}");
         }
         assert_eq!(arith_kind(Rules::default(), ir::Arith::And, Kind::Num, Kind::Num), None);
-        assert_eq!(arith_kind(js, ir::Arith::Xor, Kind::Bool, Kind::Bool), None);
-        assert_eq!(arith_kind(js, ir::Arith::Or, Kind::Int, Kind::Int32), Some(Kind::Num));
+        assert_eq!(arith_kind(coerces, ir::Arith::Xor, Kind::Bool, Kind::Bool), None);
+        assert_eq!(arith_kind(coerces, ir::Arith::Or, Kind::Int, Kind::Int32), Some(Kind::Num));
         assert_eq!(arith_kind(Rules::default(), ir::Arith::Or, Kind::Int, Kind::Int32), None);
     }
 
     #[test]
     fn bitwise_twins_use_each_operand_width_before_writing_an_aliased_double() {
-        let js = Rules::COERCES_TO_NUMBER;
+        let coerces = Rules::COERCES_TO_NUMBER;
         let bits = f64::to_bits;
         let negative = u64::from(u32::MAX);
         for (rules, op, left, right, x, y, expected) in [
-            (js, ir::Arith::UShr, Kind::Int32, Kind::Int32, negative, 0, [0, bits(4294967295.0)]),
-            (js, ir::Arith::Or, Kind::Int32, Kind::Int, negative, 0, [0, bits(-1.0)]),
-            (js, ir::Arith::Xor, Kind::Int, Kind::Int32, 9_007_199_254_740_993, 3, [0, bits(3.0)]),
-            (js, ir::Arith::Shl, Kind::Int, Kind::Int, 1, 32, [0, bits(1.0)]),
-            (js, ir::Arith::UShr, Kind::Int32, Kind::Num, negative, bits(0.0), [0, bits(4294967295.0)]),
-            (js, ir::Arith::Shr, Kind::Num, Kind::Int32, bits(-8.1), 2, [0, bits(-2.0)]),
+            (coerces, ir::Arith::UShr, Kind::Int32, Kind::Int32, negative, 0, [0, bits(4294967295.0)]),
+            (coerces, ir::Arith::Or, Kind::Int32, Kind::Int, negative, 0, [0, bits(-1.0)]),
+            (coerces, ir::Arith::Xor, Kind::Int, Kind::Int32, 9_007_199_254_740_993, 3, [0, bits(3.0)]),
+            (coerces, ir::Arith::Shl, Kind::Int, Kind::Int, 1, 32, [0, bits(1.0)]),
+            (coerces, ir::Arith::UShr, Kind::Int32, Kind::Num, negative, bits(0.0), [0, bits(4294967295.0)]),
+            (coerces, ir::Arith::Shr, Kind::Num, Kind::Int32, bits(-8.1), 2, [0, bits(-2.0)]),
             (Rules::UNSIGNED_BITS, ir::Arith::Or, Kind::Int32, Kind::Int, negative, 0, [0, bits(4294967295.0)]),
-            (js.with(Rules::MATH_DOMAIN_ERRORS), ir::Arith::Or, Kind::Int32, Kind::Num, 1, bits(4294967295.0), [1, 0]),
+            (coerces.with(Rules::MATH_DOMAIN_ERRORS), ir::Arith::Or, Kind::Int32, Kind::Num, 1, bits(4294967295.0), [1, 0]),
         ] {
             let mut b = ir::Builder::new("mixed bits", 2);
             b.binary(0, op, 0, 1usize);

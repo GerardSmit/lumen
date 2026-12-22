@@ -1,5 +1,5 @@
-//! Every Rust, JS, Python and Luau code block of `docs/bind.md` and `docs/embedding.md` names the
-//! file it comes from in a `<!-- from: path -->` comment on the line before the fence, and each of
+//! Every Rust, JS, Python and Luau code block of `docs/bind.md`, `docs/embedding.md` and
+//! `docs/security.md` names the file it comes from in a `<!-- from: path -->` comment on the line before the fence, and each of
 //! its lines must appear in that file, in order. This keeps the guides tied to code that compiles.
 
 use std::path::{Path, PathBuf};
@@ -69,8 +69,13 @@ fn embedding_guide_matches_its_tests() {
 }
 
 #[test]
+fn security_guide_matches_its_tests() {
+    check("docs/security.md");
+}
+
+#[test]
 fn every_code_block_names_its_source() {
-    for doc in ["docs/bind.md", "docs/embedding.md"] {
+    for doc in ["docs/bind.md", "docs/embedding.md", "docs/security.md"] {
         let text = std::fs::read_to_string(repo_root().join(doc)).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         for (n, line) in lines.iter().enumerate() {

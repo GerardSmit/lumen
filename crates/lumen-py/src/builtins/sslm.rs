@@ -36,11 +36,12 @@ pub mod _ssl {
     use crate::bind::{opaque_instance, Py, This};
     use crate::builtins::socketm::_socket::{fd_and_timeout, nosignal, now, wait_ready};
     use crate::object::*;
+    use crate::platform::Files;
     use crate::vm::{dict_set_str, Interp};
     use lumen_common::x509::{self, AltName, NameTuples};
-    use lumen_os::net;
+    use lumen_os::fs::flags::{O_APPEND, O_CREAT, O_WRONLY};
+    use lumen_os::{net, FsError};
     use lumen_tls::engine::{self, Event, Io};
-    use std::os::unix::ffi::OsStrExt;
 
     const SSL_ERROR_WANT_CONNECT: i32 = 7;
     const SSL_ERROR_EOF: i32 = 8;
@@ -317,7 +318,26 @@ pub mod _ssl {
 
     fn read_file(it: &mut Interp, path: &Value) -> R<Vec<u8>> {
         let raw = path_bytes(it, path)?;
-        std::fs::read(std::ffi::OsStr::from_bytes(&raw)).map_err(|e| it.os_error_errno(e.raw_os_error().unwrap_or(5), Some(path), None))
+        let data = it.files().read_file(&crate::bind::path::bytes_path(&raw), 0);
+        data.map_err(|e| it.os_error_errno(e.errno(), Some(path), None))
+    }
+
+    fn append_file(files: &Files, path: &str, data: &[u8]) -> Result<(), FsError> {
+        files.write_file(path, data, O_WRONLY | O_CREAT | O_APPEND, 0o666)
+    }
+
+    /// The certificates of a `capath` directory: files named by the hash of their subject.
+    fn hashed_certificates(files: &Files, dir: &str) -> Result<Vec<Vec<u8>>, FsError> {
+        let mut found = Vec::new();
+        for (name, _) in files.readdir(dir)? {
+            let hashed = name.split_once('.').is_some_and(|(hash, n)| {
+                hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && n.bytes().all(|b| b.is_ascii_digit())
+            });
+            if hashed {
+                found.push(files.read_file(&format!("{dir}/{name}"), 0)?);
+            }
+        }
+        Ok(found)
     }
 
     /// The bytes of a `str` (UTF-8), `bytes` or `bytearray`.
@@ -647,11 +667,23 @@ pub mod _ssl {
             let file = cafile.map(|v| path_text(it, v)).transpose()?;
             let dir = capath.map(|v| path_text(it, v)).transpose()?;
             if let Some(path) = &file {
-                if let Err(e) = std::fs::metadata(path) {
-                    return Err(it.os_error_errno(e.raw_os_error().unwrap_or(2), None, None));
+                if let Err(e) = it.files().stat(path, true) {
+                    return Err(it.os_error_errno(e.errno(), None, None));
                 }
             }
-            if file.is_some() || dir.is_some() {
+            if !it.sees_host_files() {
+                // OpenSSL opens paths itself, so it gets the contents.
+                if let Some(path) = &file {
+                    let pem = it.files().read_file(path, 0).map_err(|e| it.os_error_errno(e.errno(), None, None))?;
+                    self.engine.add_ca_data(&pem, false).map_err(|e| engine_error(it, &e))?;
+                }
+                if let Some(path) = &dir {
+                    let all = hashed_certificates(&it.files(), path).map_err(|e| it.os_error_errno(e.errno(), None, None))?;
+                    for pem in all {
+                        self.engine.add_ca_data(&pem, false).map_err(|e| engine_error(it, &e))?;
+                    }
+                }
+            } else if file.is_some() || dir.is_some() {
                 self.engine.load_verify_locations(file.as_deref(), dir.as_deref()).map_err(|e| engine_error(it, &e))?;
             }
             if let Some(data) = cadata {
@@ -875,8 +907,8 @@ pub mod _ssl {
                 return Ok(());
             }
             let path = path_text(it, value)?;
-            if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                return Err(it.os_error_errno(e.raw_os_error().unwrap_or(5), Some(value), None));
+            if let Err(e) = append_file(&it.files(), &path, b"") {
+                return Err(it.os_error_errno(e.errno(), Some(value), None));
             }
             self.keylog = Some(path);
             Ok(())
@@ -1250,6 +1282,7 @@ pub mod _ssl {
             if timeout != Some(0.0) && !wait_ready(it, fd, true, deadline)? {
                 return Err(timeout_error(it, msg));
             }
+            it.os_fd(fd)?;
             match net::send(fd, &data[sent..], nosignal()) {
                 Ok(n) => sent += n,
                 Err(e) if e.errno() == EINTR => crate::builtins::signalm::check(it)?,
@@ -1287,6 +1320,7 @@ pub mod _ssl {
             // be invisible to a `select` on the socket although the connection can read them.
             let wanted = slf.with(it, |s| s.session.wanted_input())?.min(READ_CHUNK);
             let mut buf = vec![0u8; wanted];
+            it.os_fd(fd)?;
             match net::recv(fd, &mut buf, 0) {
                 Ok(0) => {
                     slf.with(it, |s| s.session.feed_eof())?;
@@ -1324,11 +1358,7 @@ pub mod _ssl {
             if let Event::Keylog(line) = event {
                 let path = turn.ctx.borrow(it)?.keylog.clone();
                 if let Some(path) = path {
-                    use std::io::Write;
-                    let opened = std::fs::OpenOptions::new().create(true).append(true).open(&path);
-                    if let Ok(mut file) = opened {
-                        let _ = file.write_all(&line);
-                    }
+                    let _ = append_file(&it.files(), &path, &line);
                 }
             }
         }

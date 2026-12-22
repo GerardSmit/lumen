@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use super::super::parse::{FuncType, ValType, decode};
 use super::*;
-use crate::wasm::test_util::{self as t, I32};
+use crate::wasm::test_util::{self as t, I32, NoHost};
 
 #[cfg(not(feature = "jit"))]
 #[test]
@@ -36,24 +36,11 @@ fn four_gib_does_not_wrap_to_an_empty_memory() {
     assert!(memory.bytes.is_empty());
 }
 
-struct NoHost;
-impl Host for NoHost {
-    fn call_host(
-        &mut self,
-        _: usize,
-        _: &[Val],
-        _: &[ValType],
-        _: &mut [MemEntity],
-    ) -> Result<Vec<Val>, String> {
-        Err("no imports".into())
-    }
-}
-
 fn run(bytes: &[u8], name: &str, args: Vec<Val>) -> Result<Vec<Val>, String> {
     let mut store = Store::default();
     let inst = store.instantiate(decode(bytes)?, Imports::default())?;
     let (_, addr) = store.export_addr(inst, name).ok_or("no export")?;
-    store.invoke(addr, args, &mut NoHost, 0)
+    store.invoke(addr, args, &mut NoHost, 0).map_err(|abort| abort.to_string())
 }
 
 #[test]

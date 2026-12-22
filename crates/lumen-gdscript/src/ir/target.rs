@@ -27,6 +27,8 @@ const IN: u32 = 17;
 pub(super) struct Bytecode {
     /// The path errors show.
     pub path: Rc<str>,
+    /// The constants the runtime made itself: instances of its value types.
+    pub instances: Vec<(Const, Value)>,
     /// The runtime's own function or class behind each service that is an ordinary call.
     pub services: Vec<(Intrinsic, Value)>,
     /// The class object of each layout.
@@ -137,6 +139,7 @@ impl Target<Runtime> for Bytecode {
             Const::Text(t) => Value::string(text(t)),
             Const::Symbol(t) => Value::name(&text(t)),
             Const::Native(id) => self.services.iter().find(|(s, _)| s == id).map(|(_, v)| v.clone()).ok_or_else(|| format!("the interpreter has no function for {id:?}"))?,
+            Const::Value(_) => self.instances.iter().find(|(c, _)| c == value).map(|(_, v)| v.clone()).ok_or_else(|| format!("the interpreter did not make {value:?}"))?,
             other => return Err(format!("GDScript has no constant {other:?}")),
         })
     }

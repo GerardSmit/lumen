@@ -1,13 +1,19 @@
 # Embedding Lumen in a Rust application
 
-Lumen is a set of engines you can link into a Rust program: JavaScript (`lumen`), Python
-(`lumen-py`) and Luau (`lumen-luau`), plus an event loop and the Node-compatible host
-(`lumen-runtime`). This guide shows how to create an engine, run code, call into it, pass values,
-register natives, read errors and bound a script, for each language.
+Lumen is a set of engines you can link into a Rust program: JavaScript (`lumen-js`), Python
+(`lumen-py`), Luau (`lumen-luau`), GDScript (`lumen-gdscript`) and Pascal Script (`lumen-pascal`),
+plus an event loop and the Node-compatible host (`lumen-runtime`). This guide shows how to create an
+engine, run code, call into it, pass values, register natives, read errors and bound a script. It
+covers JavaScript, Python and Luau in full and [GDScript](#gdscript) briefly;
+[languages/pascal.md](languages/pascal.md#embedding) is the guide for Pascal Script.
+
+What scripts may reach outside the language (files, network, processes, native code) is a setting of
+the engine that you should decide first: [security.md](security.md).
 
 To declare natives that all languages share, see [bind.md](bind.md). For what each language
-implements, see [languages/js.md](languages/js.md), [languages/python.md](languages/python.md) and
-[languages/luau.md](languages/luau.md).
+implements, see [languages/js.md](languages/js.md), [languages/python.md](languages/python.md),
+[languages/luau.md](languages/luau.md), [languages/gdscript.md](languages/gdscript.md) and
+[languages/pascal.md](languages/pascal.md).
 
 Every Rust block below is quoted from a test that compiles and runs:
 
@@ -18,6 +24,7 @@ Every Rust block below is quoted from a test that compiles and runs:
 | JS event loop | [`crates/lumen-runtime/tests/embed_guide.rs`](../crates/lumen-runtime/tests/embed_guide.rs) | `cargo test -p lumen-runtime --test embed_guide` |
 | Python | [`crates/lumen-py/tests/embed_guide.rs`](../crates/lumen-py/tests/embed_guide.rs) | `cargo test -p lumen-py --test embed_guide` |
 | Luau | [`crates/lumen-luau/tests/embed_guide.rs`](../crates/lumen-luau/tests/embed_guide.rs) | `cargo test -p lumen-luau --test embed_guide` |
+| GDScript | [`crates/lumen-gdscript/tests/interrupt.rs`](../crates/lumen-gdscript/tests/interrupt.rs) | `cargo test -p lumen-gdscript --test interrupt` |
 
 `crates/lumen-bind/tests/docs_sync.rs` fails when a block no longer matches its file. The blocks
 drop the `#[test]` attribute; the test files wrap some bodies in `on_big_stack`, a helper that runs
@@ -27,11 +34,12 @@ the closure on a thread with a large stack (see [Stack size](#stack-size)).
 
 | Crate | Depend on it as | Notes |
 |---|---|---|
-| `lumen` | `lumen = { version = "..", default-features = false, features = ["embed", "compiler"] }` | The JS engine and its embedder surface, `lumen::embed`. `compiler` is required to evaluate source: without it `eval` fails with "dynamic code is unavailable in native execution". `embed` does not imply it on purpose: library crates that only declare natives (`lumen-node`, `lumen-runtime`, `lumen-host`) enable `embed` alone and leave the choice of `compiler` to the final program, which may run AOT-compiled code only. The default features add the JIT, `Intl` and typed-array fast paths; leave them off for a small build. |
+| `lumen-js` | `lumen-js = { path = "..", default-features = false, features = ["embed", "compiler"] }` | The JS engine and its embedder surface, `lumen_js::embed`. `compiler` is required to evaluate source: without it `eval` fails with "dynamic code is unavailable in native execution". `embed` does not imply it on purpose: library crates that only declare natives (`lumen-node`, `lumen-runtime`, `lumen-host`) enable `embed` alone and leave the choice of `compiler` to the final program, which may run AOT-compiled code only. The default features add the JIT, `Intl` and typed-array fast paths; leave them off for a small build. |
 | `lumen-bind` | `lumen-bind = ".."` | The declaration macros and neutral types ([bind.md](bind.md)). |
 | `lumen-runtime` | path or git dependency | Event loop, timers, `console`, Node-compatible modules, `Embedding` for running a program inside a host. `publish = false`. |
 | `lumen-py` | path or git dependency | The Python interpreter. `publish = false`. |
 | `lumen-luau` | path or git dependency | The Luau runtime. `publish = false`. |
+| `lumen-gdscript`, `lumen-pascal` | path or git dependency | The GDScript and Pascal Script runtimes. |
 
 `lumen-py`, `lumen-luau` and `lumen-runtime` are workspace crates that are not published to
 crates.io; depend on them by path or git. Because natives are declared once with `lumen-bind`, a
@@ -238,7 +246,7 @@ fn build_and_read_objects() {
 }
 ```
 
-`lumen::embed::abrupt_value(ctx, abrupt)` turns the interpreter's internal `Abrupt` (what a native
+`lumen_js::embed::abrupt_value(ctx, abrupt)` turns the interpreter's internal `Abrupt` (what a native
 gets back when it calls script code) into a `Value`:
 
 <!-- from: crates/lumen-js/tests/embed_guide.rs -->
@@ -412,6 +420,32 @@ fn heap_budget() {
 }
 ```
 
+### Garbage collection between frames
+
+An object goes as soon as nothing refers to it. Cycles need the collector, which works in pieces of
+about a millisecond while the script runs, so that a game or an animation keeps its frame rate. A
+program that knows when it has time to spare can give it that time:
+`engine.collect_garbage_for(budget)` collects for at most about `budget` and returns whether nothing
+worth doing is left. The more it gets there, the less the script's own time pays for.
+
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
+```rust
+fn collect_garbage_in_spare_time() {
+    on_big_stack(|| {
+        let mut engine = Engine::new();
+        engine.eval("function frame() { for (let i = 0; i < 1000; i++) { const a = {}; a.self = a; } }", false).unwrap();
+        for _ in 0..10 {
+            engine.eval("frame()", false).unwrap();
+            engine.collect_garbage_for(std::time::Duration::from_millis(2));
+        }
+        while !engine.collect_garbage_for(std::time::Duration::from_millis(2)) {}
+    });
+}
+```
+
+`lumen_gdscript::obj::collect_garbage_for` and `lumen_pascal::obj::collect_garbage_for` do the same for
+the objects of their thread.
+
 ## The event loop: `lumen-runtime`
 
 The bare engine runs a script and its microtasks. Timers, `console`, `process`, `fetch` and the
@@ -541,7 +575,7 @@ fn drive_the_loop_yourself() {
 directory, standard streams and an interrupt flag, in which `process.exit` ends the realm and not the
 host process. `run_embedded_source(path, src)` runs a CommonJS program held in memory
 (`run_embedded_main(path)` reads it from disk) and returns how it ended: `RealmExit::Exited(code)`,
-`Terminated` or `HeapLimit`.
+`Terminated` or `HeapLimit`. `access` says what the program may reach ([security.md](security.md)).
 
 <!-- from: crates/lumen-runtime/tests/embed_guide.rs -->
 ```rust
@@ -571,6 +605,7 @@ fn embedding(stdout: Arc<Mutex<Vec<u8>>>) -> Embedding {
         interrupt: Arc::new(AtomicBool::new(false)),
         live_object_limit: None,
         spawner: None,
+        access: Access::full(),
     }
 }
 ```
@@ -1296,7 +1331,50 @@ fn limits() {
 ```
 
 `require` returns a registered native module by name, and otherwise loads a file relative to
-`rt.script_dir`.
+`rt.script_dir` from the files of `rt.access`. An embedded runtime has none until you give it some
+([security.md](security.md)).
+
+## GDScript
+
+`lumen_gdscript::Runtime` runs scripts without the Godot engine. `rt.loader` maps a script path to its
+source, and `load`, `preload` and `extends` in scripts use it too. A script is a class: load it, make an
+instance and call its methods.
+
+<!-- from: crates/lumen-gdscript/tests/interrupt.rs -->
+```rust
+fn instance(rt: &mut Runtime) -> Value {
+    rt.loader = Some(Box::new(|p| (p == "interrupt.gd").then(|| SCRIPT.to_string())));
+    lumen_gdscript::bind::enter(rt);
+    let class = lumen_gdscript::compile::load_script(rt, "interrupt.gd").unwrap_or_else(|e| panic!("{e}"));
+    let Value::Class(g) = &class else { panic!("not a class") };
+    lumen_gdscript::lang::instantiate(rt, g, &[]).expect("instantiate")
+}
+```
+
+`rt.output` and `rt.err_output` receive what the script prints and its errors, a line at a time.
+Another thread can stop a call through the interrupt handle:
+
+<!-- from: crates/lumen-gdscript/tests/interrupt.rs -->
+```rust
+let mut rt = Runtime::new();
+rt.output = Box::new(|_| {});
+rt.err_output = Box::new(|_| {});
+let obj = instance(&mut rt);
+let handle = InterruptHandle::new();
+rt.set_interrupt(handle.clone());
+tx.send(handle).unwrap();
+let args: Vec<Value> = arg.map(Value::Int).into_iter().collect();
+match rt.call_method(&obj, method, &args) {
+    Err(e) if is_interrupt(&e) => Some(e.as_text().unwrap_or_default().to_string()),
+    _ => None,
+}
+```
+
+A run-time error ends the innermost script function, prints as Godot prints it and gives null to the
+caller, as in Godot. `lumen_gdscript::bind::install_module::<M>(&mut rt)` makes a `lumen-bind` module
+visible to scripts under its name. There is no heap limit. `lumen_gdscript::obj::collect_garbage_for`
+spends the rest of a frame on garbage
+([JavaScript: garbage collection between frames](#garbage-collection-between-frames)).
 
 ## JavaScript and Python in one process
 
@@ -1309,6 +1387,8 @@ and the Rust side is where values move between them (as strings, numbers and byt
 
 ## What an embedder must not assume
 
+- Python and `lumen_runtime::Runtime::new()` start with full access to the disk, processes and the
+  network; [security.md](security.md) says how to take it away.
 - Engines are `!Send`; threads share only plain data and handles.
 - `heap_limit` in JS and Python depends on `ClassAlloc` being the global allocator.
 - A JS `Value` has no `Debug`; match on `Result`s instead of `unwrap`.

@@ -950,9 +950,3 @@ pub(crate) fn function_free_identifiers(func: &Function) -> Option<std::collecti
     CaptureScan::free_identifiers(func)
 }
 
-
-/// The names a function body references that no enclosing declaration of its own binds.
-#[cfg(feature = "parallel")]
-pub(crate) fn function_free_identifiers(func: &Function) -> Option<std::collections::HashSet<String>> {
-    CaptureScan::free_identifiers(func)
-}

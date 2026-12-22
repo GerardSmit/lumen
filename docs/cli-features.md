@@ -27,6 +27,7 @@ host extensions.
 * `aot` enables Lumen bytecode images for supported frontends. Add `jit`
   for machine code images where supported. `link` includes the JS executable
   linker. `signing` adds native image signing. Use `llvm` for LLVM output.
+  JavaScript images hold no machine code; its functions compile when they run.
   These drivers share the project parser via the `compile` feature.
   Image signing selects Ed25519 independently of Node's asymmetric crypto
   providers. The image formats have their own supported language lists.
@@ -39,6 +40,13 @@ host extensions.
 * The freestanding services are in the [same VM crate](portable-runtime.md#one-runtime-crate).
   A standalone compiler selects the ABI descriptions it needs. Target code
   selects only the services required by its linked program.
+
+* `llvm-loop-simd` packs independent loop recurrences and typed array operations on SIMD targets.
+  `gc-embedded` and `gc-minimal` select smaller heap layouts. `mem-stats` counts allocations and
+  `system-allocator` uses the system's allocator, for memory sanitizers.
+* `napi`, `bun`, `sqlite`, `http2`, `cluster`, `dgram` and `wasi` are extensions of `node`. Without `cluster`,
+  `net` servers cannot listen. Leaving `napi`, `bun` and `sqlite` out removes native addons, FFI and
+  SQLite from the binary; [security.md](security.md) has the limits you can set while running.
 
 ## Shared library selections
 
@@ -82,8 +90,8 @@ normal and build dependency graphs, including features on shared crates.
 It checks that selected frontends receive native compiler features,
 checks the freestanding ABI separately from destination runtime services,
 and rejects symbols from disabled frontends and backends. The isolated CI matrix
-runs a program in each single-language build, plus `js,jit`, `luau,llvm`
-and `luau,aot`. It also exercises the host without extensions,
+runs a program in each single-language build, plus `js,jit`,
+`js,typed,llvm-loop-simd`, `luau,llvm` and `luau,aot`. It also exercises the host without extensions,
 with the compiler alone, with timers and with Node. Separate checks cover
 image-only and text-only DOM profiles and signing without a system provider.
 

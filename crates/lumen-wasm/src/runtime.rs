@@ -179,6 +179,7 @@ impl RuntimeSession {
             interrupt: Arc::new(AtomicBool::new(false)),
             live_object_limit: None,
             spawner: None,
+            access: lumen_os::access::Access::full(),
         });
         let sender = rt.completion_sender();
         RuntimeSession {

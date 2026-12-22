@@ -172,7 +172,7 @@ class CoverageTest(unittest.TestCase):
                       unwind=False, callback=False, may_poll=False)
         exports = [dict(e, params=[], result="F64", requires=[native["symbol"]])
                    for e in originals.entries(key, spec)]
-        exports[-1]["requires"].append("lumen_math_js_round")
+        exports[-1]["requires"].append("lumen_math_round_half_up")
         abi = dict(imports=list(exports[-1]["requires"]), native=[native], exports=exports,
                    calling_convention="C")
         originals.validate_abi(key, spec, abi)

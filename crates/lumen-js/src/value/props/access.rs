@@ -141,7 +141,7 @@ impl Props {
         if let Some(p) = self.entries.get(slot) {
             return (!p.accessor()).then(|| p.value());
         }
-        self.record_slots().get(slot).map(|w| w.unpack())
+        self.record_at(slot).map(|w| w.unpack())
     }
 
     /// [`Props::data_at`] as the word it is kept as.

@@ -219,8 +219,8 @@ fn resolve_shared(
             dom_error(ctx, "SyntaxError", "invalid escape in shared worker URL")
         })?;
         let entry = lumen_common::url::file_url_local_path(&entry, cfg!(windows));
-        let canonical =
-            crate::canonicalize(&entry).unwrap_or_else(|_| std::path::PathBuf::from(&entry));
+        let canonical = crate::sysfs::with_files(ctx.access().files(), || crate::canonicalize(&entry))
+            .unwrap_or_else(|_| std::path::PathBuf::from(&entry));
         let mut url = lumen_common::url::file_url_of_local_path(&canonical.to_string_lossy());
         if let Some(query) = parsed.query.as_deref() {
             url.push('?');

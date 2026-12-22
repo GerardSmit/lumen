@@ -61,14 +61,16 @@ pub struct View {
     records: u32,
     /// Members and record fields are spelled in camelCase.
     camel: bool,
+    /// Integer results are doubles, and one that a double may not hold exactly is an error.
+    exact_doubles: bool,
 }
 
 impl View {
-    fn new(host: &[u8], records: u32, camel: bool) -> Option<Self> {
+    fn new(host: &[u8], records: u32, camel: bool, exact_doubles: bool) -> Option<Self> {
         let mut name = [0; 15];
         name.get_mut(..host.len())?.copy_from_slice(host);
         core::str::from_utf8(host).ok()?;
-        Some(Self { host: name, length: host.len() as u8, records, camel })
+        Some(Self { host: name, length: host.len() as u8, records, camel, exact_doubles })
     }
 
     /// The `lumen_bind` host name whose `only`, `skip` and `rename` lists apply.
@@ -200,7 +202,8 @@ pub(super) fn module(ctx: &Context, args: &[Value]) -> Res<Value> {
         _ => return ctx.raise(abi::TYPE),
     };
     let camel = library::arg(args, 3).as_bool() == Some(true);
-    let Some(view) = View::new(host.bytes(), records, camel) else { return Ok(Value::NIL) };
+    let exact_doubles = library::arg(args, 4).as_bool() == Some(true);
+    let Some(view) = View::new(host.bytes(), records, camel, exact_doubles) else { return Ok(Value::NIL) };
     let Some(module) = registered(name.bytes(), view.host()) else { return Ok(Value::NIL) };
     let bound = &ctx.state().bound;
     let made = bound.modules.borrow().iter().find(|(m, v, _)| core::ptr::eq(*m, module) && *v == view).map(|(.., o)| o.clone());
@@ -371,6 +374,9 @@ impl Host for Compiled {
 
     fn entry<N: Native<Self>>() -> Self::Entry { N::call }
 
+    /// A compiled program is the process: what it may do is up to whoever starts it.
+    fn granted(_: &mut Session) -> lumen_bind::Caps { lumen_bind::Caps::ALL }
+
     fn bind<'c, const N: usize>(cx: &'c Cx<'_>) -> Result<[Option<&'c Value>; N], u32> {
         let positional = usize::from(cx.desc.max_pos);
         // The registered descriptor certifies a required positional prefix.
@@ -499,12 +505,10 @@ impl Host for Compiled {
     fn from_bool(_: &mut Session, b: bool) -> Value { Value::bool(b) }
     fn from_f64(_: &mut Session, x: f64) -> Value { Value::num(x) }
     fn from_int(s: &mut Session, n: i128) -> Result<Value, u32> {
-        // Several hosts use doubles. The binding's JS view selects the
-        // safe-integer contract, including in a mixed-language program.
-        if s.view.host() == "js" {
-            return match lumen_bind::hosts::Js::int_result(n) {
-                Ok(x) => Ok(Value::num(x)),
-                Err(message) => s.context().detail(abi::DOMAIN, &message),
+        if s.view.exact_doubles {
+            return match lumen_bind::exact_double(n) {
+                Some(x) => Ok(Value::num(x)),
+                None => s.context().raise_with(abi::DOMAIN, abi::MSG_INEXACT_INTEGER, alloc::vec![alloc::format!("{n}")]),
             };
         }
         match i64::try_from(n) {
@@ -680,9 +684,9 @@ mod tests {
     use image::tests::{with_module, with_names};
 
     #[test]
-    fn js_integer_results_are_safe_numbers_or_range_errors() {
+    fn integer_results_are_exact_doubles_or_errors() {
         let rules = Rules::DOUBLE_NUMBERS.with(Rules::DISTINCT_BIGINTS);
-        let view = View::new(b"js", abi::OBJECT, true).unwrap();
+        let view = View::new(b"some", abi::OBJECT, true, true).unwrap();
         let limit = (1i128 << 53) - 1;
         with_names(rules, &[], |ctx| {
             let mut session = Session::new(ctx, view);
@@ -705,7 +709,7 @@ mod tests {
     fn explicit_bigint_results_keep_their_type_or_fail_when_unavailable() {
         let rules = Rules::DOUBLE_NUMBERS.with(Rules::DISTINCT_BIGINTS);
         with_names(rules, &[], |ctx| {
-            let mut session = Session::new(ctx, View::new(b"js", abi::OBJECT, true).unwrap());
+            let mut session = Session::new(ctx, View::new(b"some", abi::OBJECT, true, true).unwrap());
             #[cfg(feature = "aot-bigint")]
             for n in [0, 7, -7, 1i128 << 53, i128::MIN, i128::MAX] {
                 let value = Compiled::from_bigint(&mut session, BigInt::from_i128(n)).unwrap();
@@ -727,13 +731,13 @@ mod tests {
         const REQUIRED: FnDesc = FnDesc {
             name: "pair", explicit: None, renames: &[], only: &[], skip: &[], hints: &[], owner: Owner::None,
             role: Role::Function, doc: None, params: &[X, Y], max_pos: 2, min_pos: 2,
-            flags: 0, rust_signature: "", scalar: None, ret: || Ty::Any,
+            flags: 0, needs: lumen_bind::Caps::NONE, rust_signature: "", scalar: None, raw: None, ret: || Ty::Any,
         };
         static OPTIONAL: FnDesc = FnDesc { min_pos: 1, params: &[X, Param { default: Some("0"), ..Y }], ..REQUIRED };
         with_names(Rules(0), &["y"], |ctx| {
             let args = [Value::int(9), Value::NIL];
             let mut cx = Cx {
-                context: ctx, view: View::new(b"js", abi::OBJECT, true).unwrap(), bits: abi::BOUND_NATIVE,
+                context: ctx, view: View::new(b"some", abi::OBJECT, true, true).unwrap(), bits: abi::BOUND_NATIVE,
                 args: &args, this: &NOTHING, named: &[], desc: &REQUIRED, keep: RefCell::new(Vec::new()),
             };
             let full = Compiled::bind::<2>(&cx).unwrap();
@@ -759,7 +763,7 @@ mod tests {
                 let key = ctx.new_text(&format!("other{i}")).unwrap();
                 if ctx.t_shape_of(abi::OBJECT, &[first.clone(), key]).is_none() { break; }
             }
-            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false).unwrap());
+            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false, false).unwrap());
             let record = Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().unwrap();
             assert!(ctx.state().bound.shapes.borrow().is_empty());
             for (field, expected) in FIELDS.iter().zip([1., 2.]) {
@@ -782,7 +786,7 @@ mod tests {
             }
             assert_eq!(record.with_table(|t| t.dictionary()), Some(true));
             let read = |camel: bool| {
-                let view = View::new(b"test", abi::OBJECT, camel).unwrap();
+                let view = View::new(b"test", abi::OBJECT, camel, false).unwrap();
                 let plans = &ctx.state().bound.plans[usize::from(camel)];
                 record.read_table(|t| ctx.dictionary_floats::<2>(&record, t, view, &FIELDS, plans)).flatten()
             };
@@ -844,7 +848,7 @@ mod tests {
         static FIELDS: [Field; 2] = [Field::new("x", "x"), Field::new("y", "y")];
         for kind in [abi::OBJECT, abi::VALUE] {
             with_module(|ctx| {
-                let mut session = Session::new(ctx, View::new(b"test", kind, false).unwrap());
+                let mut session = Session::new(ctx, View::new(b"test", kind, false, false).unwrap());
                 // Keep every remaining heap object rooted across the allocation poll.
                 let mut roots = Vec::new();
                 for _ in ctx.heap.live_objects()..i64::from(ctx.limits.0) {
@@ -862,7 +866,7 @@ mod tests {
     fn record_results_decline_before_allocating_fields() {
         static FIELDS: [Field; 1] = [Field::new("a_long_uninterned_key", "aLongUninternedKey")];
         with_module(|ctx| {
-            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false).unwrap());
+            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false, false).unwrap());
             let before = (ctx.heap.live_objects(), ctx.pace.get());
             // The old hook has no error channel. Unsupported layouts and
             // mismatched widths must also leave the fallback free to run.
@@ -880,7 +884,7 @@ mod tests {
         static AXES: [Field; 3] = [Field::new("x", "x"), Field::new("y", "y"), Field::new("z_axis", "zAxis")];
         with_module(|ctx| {
             for camel in [true, false] {
-                let view = View::new(b"test", abi::OBJECT, camel).unwrap();
+                let view = View::new(b"test", abi::OBJECT, camel, false).unwrap();
                 let mut session = Session::new(ctx, view);
                 for short in [camel, !camel, camel] {
                     let value = if short {
@@ -902,7 +906,7 @@ mod tests {
     fn record_results_decline_colliding_spellings() {
         static FIELDS: [Field; 2] = [Field::new("a_b", "aB"), Field::new("aB", "aB")];
         with_module(|ctx| {
-            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false).unwrap());
+            let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false, false).unwrap());
             assert!(Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().is_some());
             session.view.camel = true;
             assert!(Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().is_none());

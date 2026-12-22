@@ -5,6 +5,9 @@ use crate::errno::FsError;
 
 pub type R<T> = Result<T, FsError>;
 
+#[cfg(windows)]
+pub(crate) mod win;
+
 pub fn getcwd() -> R<String> {
     Ok(std::env::current_dir()?.to_string_lossy().into_owned())
 }
@@ -216,7 +219,7 @@ pub fn unsetenv(key: &str) -> R<()> {
     Ok(())
 }
 
-/// `kill(2)`.
+/// `kill(2)`; on Windows only the signals that end a process, and 0.
 pub fn kill(pid: i32, sig: i32) -> R<()> {
     #[cfg(unix)]
     {
@@ -226,7 +229,9 @@ pub fn kill(pid: i32, sig: i32) -> R<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return win::kill(pid, sig);
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, sig);
         Err(FsError("ENOSYS"))
@@ -297,7 +302,7 @@ fn check(rc: libc::c_int) -> R<libc::c_int> {
 }
 
 /// `waitpid(2)`: `(pid, status)`; `pid` is 0 when `WNOHANG` found no exited child. Retries on
-/// `EINTR`.
+/// `EINTR`. Windows knows the children of [`crate::spawn::fork_exec`].
 pub fn waitpid(pid: i32, options: i32) -> R<(i32, i32)> {
     #[cfg(unix)]
     loop {
@@ -313,7 +318,9 @@ pub fn waitpid(pid: i32, options: i32) -> R<(i32, i32)> {
         }
         return Ok((r, status));
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return win::waitpid(pid, options);
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, options);
         Err(FsError("ENOSYS"))
@@ -407,7 +414,7 @@ pub const CLD_CONSTANTS: [(&str, i64); 6] = [
     ("CLD_CONTINUED", 6),
 ];
 
-/// `system(3)`: the raw wait status of `/bin/sh -c command`.
+/// `system(3)`: the raw wait status of `/bin/sh -c command`, or of `cmd.exe /c command` on Windows.
 pub fn system(command: &str) -> R<i32> {
     #[cfg(unix)]
     {
@@ -415,7 +422,9 @@ pub fn system(command: &str) -> R<i32> {
         // SAFETY: `c` is a valid NUL-terminated string.
         Ok(unsafe { libc::system(c.as_ptr()) })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return win::system(command);
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = command;
         Err(FsError("ENOSYS"))

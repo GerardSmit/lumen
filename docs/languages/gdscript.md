@@ -43,9 +43,13 @@ script as Godot's GDScript test runner does and prints the runner's output forma
   constants, signals, inner classes). `Object`, `RefCounted`, `Resource` and `Node` are small
   native classes (signals, metadata, `free`, `queue_free`, notifications); nothing else of the
   engine class library exists.
+- `image.rs`: images of compiled scripts (`lumen-cli compile script.gd`). An image also stores the class
+  objects that the code names, so constants and static variables work in it. See [aot.md](../aot.md).
 - Errors abort the innermost function (it returns null) and print Godot's
   `SCRIPT ERROR at path:line on func(): message` lines; `push_error`/`push_warning` print as
   the engine does.
+- `runtime.rs`: `Runtime::access` is what natives may reach ([security.md](../security.md)); scripts
+  load through `Runtime::loader`, which the command line limits with `--permission`.
 - `lang.rs`: the shared loop's hooks (int/float arithmetic and comparisons, element and field
   access with inline caches, method and global lookups), the `JitSpec`, and the extension
   instructions (`EXT`) for GDScript-only operations. Debugger local tables are emitted per
@@ -80,12 +84,18 @@ need the engine class library (nodes and the scene tree, `FileAccess`, `JSON`, `
 - Several analyzer warnings (confusable identifiers and local usage, unassigned variables,
   `MISSING_AWAIT`, `INT_AS_ENUM_WITHOUT_MATCH`, ...) and some analyzer errors (abstract
   method checks, signature compatibility with native parents, `@export` type checks).
+- A debugger adapter in `lumen-cli dap`.
 - `Callable.create`, `Vector2.from_angle`, `print_debug`, `type_convert`, `Expression`, `RegEx`.
 
 ## Performance
 
-Interpreted, GDScript runs at roughly half to a third of Luau's speed on the same loop:
-typed parameters are checked by a `COERCE` instruction per call, every function installs an
-error handler, and calls to methods on `self` go through a cached method lookup. The JIT
-compiles GDScript functions but int loops currently deopt at their first arithmetic
-instruction (the entry speculation expects floats) and run in the interpreter.
+GDScript runs at roughly half to a third of Luau's speed on the same loop: typed parameters are checked
+by a `COERCE` instruction per call, every function installs an error handler, and calls to methods on
+`self` go through a cached method lookup. The JIT compiles its functions and loops, with a small gain so
+far. Time of the whole process (start-up is about 0.1 s) with the `fast` profile on Windows x86-64,
+best of three:
+
+| Program | GDScript, interpreter | GDScript, JIT | Luau, interpreter | Luau, JIT |
+|---|---|---|---|---|
+| 20M turns of `s += i % 7` | 1.03 s | 0.89 s | 0.36 s | 0.22 s |
+| `fib(30)`, typed parameter | 0.51 s | 0.42 s | 0.27 s | 0.23 s |

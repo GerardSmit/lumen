@@ -1591,7 +1591,8 @@ class Http2Session {
       return this._streamError(streamId, ERR_PROTOCOL);
     }
     this._deliverHeaders(stream, cat, flags, list);
-    if (endStream && !stream.closed) this._endOfRemote(stream);
+    // onSessionHeaders has ended the readable side; only DATA frames report the end through onread.
+    if (endStream && !stream.closed) stream._remoteEnd();
     return undefined;
   }
 

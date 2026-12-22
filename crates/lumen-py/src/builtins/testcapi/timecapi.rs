@@ -95,7 +95,7 @@ fn timestamp_args(ts: &Value, tz: Option<&Value>) -> Vec<Value> {
     }
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod timecapi {
     use super::*;
 

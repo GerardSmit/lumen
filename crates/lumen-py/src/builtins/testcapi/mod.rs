@@ -80,7 +80,7 @@ fn int_const(d: &Obj, name: &str, v: i128) {
     dict_set_str(d, name, Value::big(BigInt::from_i128(v)));
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod _testcapi {
     use super::*;
 

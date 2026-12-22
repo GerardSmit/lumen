@@ -21,6 +21,7 @@ use crate::env::{pascal_name, HostProc, Member, Property, Symbol};
 use crate::obj::{alloc, HostObj, NativeEntry, NativeFn, Obj, ObjKind, SetBits};
 use crate::ops;
 use crate::runtime::Runtime;
+use crate::system::lists::fns::Object;
 use crate::types::{Type, TypeRef};
 use crate::value::Value;
 
@@ -168,13 +169,15 @@ fn host_instance<T: Class>(cx: &Cx<'_>, v: &Value, at: Slot, mutable: bool) -> R
     if mutable {
         let mut r: RefMut<'_, Obj> = g.try_borrow_mut().map_err(|_| in_use())?;
         let ObjKind::Host(h) = &mut r.kind else { return Err(cx.type_error(at, name)) };
-        let p: *mut T = lumen_bind::class_view_mut::<T>(&mut *h.data).ok_or_else(|| cx.type_error(at, name))?;
+        let p: *mut T = lumen_bind::class_view_mut::<T>(h.data.any_mut()).ok_or_else(|| cx.type_error(at, name))?;
         cx.guard(r);
         Ok(p)
     } else {
         let r: Ref<'_, Obj> = g.try_borrow().map_err(|_| in_use())?;
         let ObjKind::Host(h) = &r.kind else { return Err(cx.type_error(at, name)) };
-        let p = lumen_bind::class_view::<T>(&*h.data).ok_or_else(|| cx.type_error(at, name))? as *const T as *mut T;
+        // Every class extends `TObject`, also one whose Rust type does not say so.
+        let root = || lumen_bind::class_view::<T>(&Object);
+        let p = lumen_bind::class_view::<T>(h.data.any()).or_else(root).ok_or_else(|| cx.type_error(at, name))? as *const T as *mut T;
         cx.guard(r);
         Ok(p)
     }
@@ -202,6 +205,13 @@ fn plain_int(v: &Value) -> Option<i64> {
     }
 }
 
+impl lumen_bind::FilesHost for Pas {
+    type Files = lumen_os::access::Files;
+    fn files(cx: &Cx<'_>) -> Self::Files {
+        <Pas as Host>::with_ctx(cx, |rt| rt.access.files().clone())
+    }
+}
+
 impl Host for Pas {
     const NAME: &'static str = "pascal";
     type Tag = lumen_bind::hosts::Pascal;
@@ -213,6 +223,10 @@ impl Host for Pas {
 
     fn entry<N: Native<Self>>() -> NativeEntry {
         call::<N>
+    }
+
+    fn granted(rt: &mut Runtime) -> lumen_bind::Caps {
+        rt.access.caps()
     }
 
     fn bind<'c, const N: usize>(cx: &'c Cx<'_>) -> Result<[Option<&'c Value>; N], Value> {
@@ -537,8 +551,10 @@ static BOUND: FnDesc = FnDesc {
     max_pos: 0,
     min_pos: 0,
     flags: 0,
+    needs: lumen_bind::Caps::NONE,
     rust_signature: "",
     scalar: None,
+    raw: None,
     ret: any_type,
 };
 
@@ -669,5 +685,5 @@ pub fn with_host<T: Class, R>(v: &Value, f: impl FnOnce(&T) -> R) -> Option<R> {
     let Value::Host(g) = v else { return None };
     let r = g.try_borrow().ok()?;
     let ObjKind::Host(h) = &r.kind else { return None };
-    lumen_bind::class_view::<T>(&*h.data).map(f)
+    lumen_bind::class_view::<T>(h.data.any()).map(f)
 }

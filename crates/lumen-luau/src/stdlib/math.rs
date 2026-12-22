@@ -366,8 +366,8 @@ pub mod math {
 /// Install `math`, seeded like Luau (address, time and clock mixed).
 pub fn open(rt: &mut Runtime) -> LResult<()> {
     crate::bind::install_module::<math::Module>(rt, Some("math"))?;
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let t = lumen_os::time::SystemTime::now()
+        .duration_since(lumen_os::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     let addr = rt as *const Runtime as u64;
     seed(rt, t ^ addr);

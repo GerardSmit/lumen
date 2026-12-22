@@ -68,7 +68,9 @@ def audit(selection, binary):
                     "aot-traps", "aot-array", "aot-record", "aot-string", "aot-table",
                     "aot-call", "aot-exception", "aot-resume", "aot-delegate", "aot-jobs", "aot-observe"):
         require("lumen-vm", feature, False)
-    require("lumen-vm", "aot-abi", "llvm" in flags)
+    # Every frontend ends at Lumen IR, which describes its layouts with the ABI.
+    for feature in ("ir", "aot-abi"):
+        require("lumen-vm", feature, True)
     for component in ("vm", *LANGUAGES):
         package = "lumen-" + component
         if package not in packages:
@@ -106,7 +108,7 @@ def audit(selection, binary):
         require("lumen-os", service, "py" in flags)
     require("lumen-os", "fault", False)
     require("lumen-os", "native-heap", False)
-    require("lumen-os", "vfs", bool(flags & {"js", "py"}))
+    require("lumen-os", "vfs", True)
     require("lumen-os", "native", "jit" in flags)
     require("lumen-os", "jitmem", native)
     require("lumen-aot", "bundle", "js" in flags and "compile" in flags)

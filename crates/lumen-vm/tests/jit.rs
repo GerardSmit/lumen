@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use lumen_vm::bytecode::jit::JitMode;
@@ -1713,4 +1714,52 @@ fn checked_read_of_an_integer_counter_compiles() {
     assert_eq!(both(&f, &[num(0.0)]), Ok(vec![num(0.0)]));
     assert_eq!(both(&f, &[num(5000.0)]), Ok(vec![num(5000.0)]));
     assert!(proto_of(&f).jit.has_code());
+}
+
+#[test]
+fn marked_calls_nest_a_bounded_number_of_frames() {
+    thread_local! {
+        static DEEPEST: Cell<usize> = const { Cell::new(0) };
+    }
+    fn note_depth(_: &mut Toy, th: &mut Thread<Toy>, _: NativeCall) -> Result<NativeRet, Value> {
+        DEEPEST.set(DEEPEST.get().max(th.depth()));
+        Ok(NativeRet::Return(0))
+    }
+    // count(n, acc): note_depth(); if n == 0 then return acc end; return count(n - 1, acc + 1)
+    let count = |marked: u8| {
+        let mut b = Builder::<Toy>::new("count", 2, false);
+        b.upvals(1);
+        let (one, note) = (b.konst(num(1.0)), b.konst(native(note_depth)));
+        b.load_k(2, note);
+        b.abc(Op::Call, 2, 1, 1);
+        b.load_int(2, 0).unwrap();
+        let rec = b.cmp_jump(Op::JumpIfEq, 0, 2, true);
+        b.abc(Op::Return, 1, 2, 0);
+        b.here(rec).unwrap();
+        b.abc(Op::GetUpvalCell, 2, 0, 0);
+        b.abc(Op::SubK, 3, 0, one as u8);
+        b.abc(Op::AddK, 4, 1, one as u8);
+        b.abc(Op::Call, 2, 3, 2);
+        b.abc(Op::Return, 2, 2, marked);
+        build(b)
+    };
+    for mode in [JitMode::Off, JitMode::On, JitMode::Eager] {
+        let mut toy = toy(mode);
+        let run = |toy: &mut Toy, marked: u8, n: f64| {
+            let cell = toy.new_cell(Value::Nil);
+            let f = Value::Func(Rc::new(Closure { proto: count(marked), upvals: Box::new([cell.clone()]) }));
+            Toy::cell_set(&cell, f.clone());
+            DEEPEST.set(0);
+            let mut th = Thread::<Toy>::new();
+            let r = call(toy, &mut th, f, &[num(n), num(0.0)]).unwrap();
+            assert_eq!(th.rets(r), [num(n)], "{mode:?}");
+            th.pop_rets(r);
+            assert_eq!((th.depth(), th.top()), (0, 0), "{mode:?}");
+            DEEPEST.get()
+        };
+        assert_eq!(run(&mut toy, 0, 100.0), 101, "{mode:?}");
+        assert_eq!(run(&mut toy, 1, 5.0), 6, "{mode:?}");
+        // The first frame and those of the eight calls that may wait.
+        assert_eq!(run(&mut toy, 1, 5000.0), 9, "{mode:?}");
+    }
 }

@@ -2796,13 +2796,16 @@ mod tests {
     }
 
     /// Captured loop-head bindings run block-env ops on the generic path; none of them may keep
-    /// a count on the frame's environment (and through it the realm) after the call.
+    /// a count on the frame's environment (and through it the realm) after the call. Nor may a call
+    /// site keep the native it called.
     #[test]
     fn block_env_ops_do_not_pin_a_retired_realm() {
         let scripts = [
             "(function(){ for (let i = 0; i < 0; i++) { () => i; } })()",
             "(function(){ for (let i = 0; i < 3; i++) { () => i; } })()",
             "(function(){ for (const x of [1, 2]) { () => x; } })()",
+            "(function(){ const a = []; for (let i = 0; i < 2; i++) a.push(Math.max(i, 1)); })()",
+            "(function(){ const a = []; for (let i = 0; i < 20000; i++) a.push(Math.max(i, 1)); })()",
             "'use strict'; (function(){ const fs = []; for (let i = 0; i < 2; i++) fs.push(() => i); return fs; })()",
         ];
         for src in scripts {

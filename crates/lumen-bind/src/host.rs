@@ -5,9 +5,17 @@
 use crate::convert::{FromArg, IntoRet, NextRet};
 use crate::desc::{ClassDesc, FnDesc, ModuleDesc, Slot};
 use crate::types::{EnumDesc, Ty, TyOf};
+use lumen_common::access::Caps;
 use lumen_common::bigint::BigInt;
 use lumen_common::native::NativeError;
 use alloc::{string::String, vec::Vec};
+
+/// `n` as a double, for hosts whose numbers are doubles: `None` where another integer could have
+/// the same double.
+#[inline]
+pub fn exact_double(n: i128) -> Option<f64> {
+    (n.unsigned_abs() < 1 << 53).then_some(n as i64 as f64)
+}
 
 /// The kind of a Rust integer parameter, for [`Host::to_int`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +73,10 @@ pub trait Host: Sized + 'static {
 
     /// The engine entry point that runs `N`.
     fn entry<N: Native<Self>>() -> Self::Entry;
+
+    /// What the runtime allows its scripts. A native declared with `needs(..)` only runs when all
+    /// of it is in this set.
+    fn granted(ctx: &mut Self::Ctx) -> Caps;
 
     // ---- the call ------------------------------------------------------------------------------
 
@@ -314,6 +326,13 @@ pub trait StateHost: Host {
         cx: &Self::Cx<'_>,
         f: impl FnOnce(&mut State<T>) -> R,
     ) -> Result<R, Self::Error>;
+}
+
+/// Hosts whose runtimes carry a file system: a native takes it as a `Files` parameter by value,
+/// also in an `async` native.
+pub trait FilesHost: Host {
+    type Files: 'static;
+    fn files(cx: &Self::Cx<'_>) -> Self::Files;
 }
 
 /// Hosts that can run a native off the script thread (`#[op(async)]`): the result settles a

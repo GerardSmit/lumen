@@ -15,7 +15,7 @@ mod scope;
 mod stmt;
 pub(crate) mod suspend;
 
-pub(crate) use bytecode::{compile_function, run_module, run_script};
+pub(crate) use bytecode::{compile_function, run_module, run_script, suspend_module};
 
 use std::collections::HashMap;
 
@@ -88,6 +88,10 @@ pub(super) struct ModuleInfo {
     /// Its top-level variables exist before it runs: undefined, or in their temporal dead zone.
     pub declared: bool,
 }
+
+/// The global that holds the function behind `import()`, called with the name of the module, the
+/// options and the number of the phase, where modules are found while the program runs.
+pub(super) const IMPORT: &str = "%import";
 
 /// The modules of a program, in the order they initialize.
 pub(super) struct Program {
@@ -195,7 +199,7 @@ fn native_global(spec: &str, name: Option<&str>) -> String {
 
 /// How JS names and builds what native modules declare.
 #[cfg(feature = "aot-dynamic")]
-const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "js", records: abi::OBJECT, camel: true };
+const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "js", records: abi::OBJECT, camel: true, exact_doubles: true };
 
 /// A function that puts every native module the program imports, and each member it imports by
 /// name, into its global. A module the embedder lacks throws.
@@ -355,46 +359,6 @@ fn lower(source: &Source) -> Result<Lowered, String> {
         if !out.top.contains(local) { out.top.push(local.clone()); }
     }
     Ok(out)
-}
-
-#[cfg(feature = "aot-dynamic")]
-/// Whether an expression waits, outside of any function.
-fn awaits(e: &Expr) -> bool { scope::any(e, &mut |x| matches!(x, Expr::Await(_))) }
-
-#[cfg(feature = "aot-dynamic")]
-/// Whether a statement list waits for a value outside of any function.
-fn awaits_at_top(body: &[Stmt]) -> bool { body.iter().any(stmt_awaits) }
-
-#[cfg(feature = "aot-dynamic")]
-fn stmt_awaits(s: &Stmt) -> bool {
-    let opt = |e: &Option<Expr>| e.as_ref().is_some_and(awaits);
-    match s {
-        Stmt::Expr(e) | Stmt::Throw(e) => awaits(e),
-        Stmt::VarDecl { decls, .. } => decls.iter().any(|(_, v)| opt(v)),
-        Stmt::Return(e) => opt(e),
-        Stmt::If { test, cons, alt } => awaits(test) || stmt_awaits(cons) || alt.as_deref().is_some_and(stmt_awaits),
-        Stmt::Block(b) => awaits_at_top(b),
-        Stmt::While { test, body } | Stmt::DoWhile { body, test } => awaits(test) || stmt_awaits(body),
-        Stmt::For { init, test, update, body } => {
-            let init_waits = match init.as_deref() {
-                Some(crate::ast::ForInit::VarDecl { decls, .. }) => decls.iter().any(|(_, v)| opt(v)),
-                Some(crate::ast::ForInit::Expr(e)) => awaits(e),
-                None => false,
-            };
-            init_waits || test.as_deref().is_some_and(awaits) || update.as_deref().is_some_and(awaits) || stmt_awaits(body)
-        }
-        Stmt::ForInOf { right, is_await, body, .. } => *is_await || awaits(right) || stmt_awaits(body),
-        Stmt::Try { block, handler, finalizer } => {
-            awaits_at_top(block) || handler.as_deref().is_some_and(|(_, b)| awaits_at_top(b)) || finalizer.as_deref().is_some_and(awaits_at_top)
-        }
-        Stmt::Switch { disc, cases } => {
-            awaits(disc) || cases.iter().any(|c| c.test.as_ref().is_some_and(awaits) || awaits_at_top(&c.body))
-        }
-        Stmt::Labeled { body, .. } => stmt_awaits(body),
-        Stmt::With { obj, body } => awaits(obj) || stmt_awaits(body),
-        Stmt::ExportDecl(inner) | Stmt::ExportDefault(inner) => stmt_awaits(inner),
-        _ => false,
-    }
 }
 
 #[cfg(feature = "aot-dynamic")]
@@ -572,7 +536,7 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
     }
     let mut c = Compiler::new(&program, &facts);
     c.annotations = order.iter().map(|&n| parsed[n].annotations.take()).collect();
-    let waits: Vec<bool> = lowered.iter().map(|l| strict_module && awaits_at_top(&l.body)).collect();
+    let waits: Vec<bool> = lowered.iter().map(|l| strict_module && crate::ast::waits(&l.body)).collect();
     let mut ids = Vec::new();
     for (o, module) in lowered.iter().enumerate() {
         c.module = o;
@@ -618,6 +582,5 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
     Ok(module)
 }
 
-#[cfg(feature = "aot-dynamic")]
 /// A well-known symbol, such as `Symbol.iterator`.
 fn symbol(name: &str) -> lumen_vm::ir::Const { lumen_vm::ir::Const::Symbol(format!("Symbol.{name}").into_bytes()) }

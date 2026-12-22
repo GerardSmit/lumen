@@ -66,6 +66,11 @@ pub mod child {
             Err(unsupported_error())
         }
 
+        #[op(name = "closeRead")]
+        pub fn close_read(_a0: Value, _a1: Value) -> Result<(), OpError> {
+            Err(unsupported_error())
+        }
+
         #[op(name = "closeStdin")]
         pub fn close_stdin(_a0: Value) -> Result<(), OpError> {
             Err(unsupported_error())
@@ -178,6 +183,11 @@ pub mod net {
 
         #[op]
         pub fn close(_a0: Value) -> Result<(), OpError> {
+            Err(unsupported_error())
+        }
+
+        #[op]
+        pub fn reset(_a0: Value) -> Result<(), OpError> {
             Err(unsupported_error())
         }
 

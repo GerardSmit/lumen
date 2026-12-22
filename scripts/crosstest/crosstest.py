@@ -808,7 +808,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest='cmd', required=True)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument('--lang', default='all', help='js|py|luau|gd|cs|all or a comma list')
+    common.add_argument('--lang', default='all', help='js|py|luau|gd|all or a comma list')
     common.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2))
     common.add_argument('--timeout', type=float, default=30.0, help='seconds per run')
     common.add_argument('--lumen', help='lumen-cli binary (else $CROSSTEST_LUMEN, else target/{fast,release,debug})')

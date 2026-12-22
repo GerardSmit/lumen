@@ -983,6 +983,13 @@ impl Interp {
         }
     }
 
+    /// The resume frame for a coroutine that goes on in the top-level activation that runs now.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn resume_frame_here(&self, settings: usize) -> ResumeFrame {
+        let source = self.fn_frames.last().and_then(|f| f.extra.as_ref()).and_then(|x| x.script.clone());
+        ResumeFrame::Script(Box::new(ModuleResumeFrame { source, settings }))
+    }
+
     /// The resume frame for a module body with top-level `await`.
     pub(crate) fn resume_frame_script(src: Option<Src>, settings: usize) -> ResumeFrame {
         ResumeFrame::Script(Box::new(ModuleResumeFrame { source:src.map(|src|Rc::new(ScriptFrame {src,eval:false,chunk:RefCell::default()})),settings }))

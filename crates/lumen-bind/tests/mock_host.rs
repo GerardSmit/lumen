@@ -58,6 +58,7 @@ impl V {
 struct MockCtx {
     log: Vec<String>,
     fail_float_result: bool,
+    granted: Caps,
 }
 
 struct Cx<'s> {
@@ -128,6 +129,10 @@ impl Host for Mock {
 
     fn entry<N: Native<Self>>() -> Entry {
         call::<N>
+    }
+
+    fn granted(ctx: &mut MockCtx) -> Caps {
+        ctx.granted
     }
 
     fn bind<'c, const N: usize>(cx: &'c Cx<'_>) -> Result<[Option<&'c V>; N], String> {
@@ -583,6 +588,74 @@ mod geo {
         #[allow(dead_code)]
         fn hidden(&self) {}
     }
+}
+
+#[lumen_bind::module(name = "guarded", needs(process))]
+pub mod guarded {
+    use super::*;
+
+    #[op]
+    pub fn start(_name: &str) -> f64 {
+        1.0
+    }
+
+    #[op(needs(net))]
+    pub fn start_remote() -> f64 {
+        2.0
+    }
+
+    #[op]
+    pub fn listing(files: Files, name: String) -> String {
+        format!("{}/{name}", files.0)
+    }
+
+    #[class]
+    pub struct Child;
+
+    #[methods]
+    impl Child {
+        #[constructor]
+        pub fn new() -> Self {
+            Child
+        }
+        #[method(needs(system))]
+        pub fn nice(&self) -> f64 {
+            3.0
+        }
+    }
+}
+
+pub struct Files(&'static str);
+
+impl FilesHost for Mock {
+    type Files = Files;
+    fn files(_: &Cx<'_>) -> Files {
+        Files("/root")
+    }
+}
+
+#[test]
+fn needs_are_checked_before_the_arguments() {
+    let mut ctx = MockCtx::default();
+    let m = <Mock as Host>::module_object::<guarded::Module>(&mut ctx).unwrap();
+    let cls = m.get("Child");
+    let call = |ctx: &mut MockCtx, f: &V, this: &V, args: &[V]| invoke(ctx, f, this, args, &[]);
+    let e = call(&mut ctx, &m.get("start"), &V::Nil, &[]).unwrap_err();
+    assert!(e.contains("process") && !e.contains("argument"), "{e}");
+    assert!(call(&mut ctx, &cls.get("new"), &V::Nil, &[]).is_err());
+
+    ctx.granted = Caps::PROCESS;
+    assert_eq!(call(&mut ctx, &m.get("start"), &V::Nil, &[V::Str("x".into())]).unwrap().num(), 1.0);
+    let e = call(&mut ctx, &m.get("start_remote"), &V::Nil, &[]).unwrap_err();
+    assert!(e.contains("net"), "{e}");
+    let listed = call(&mut ctx, &m.get("listing"), &V::Nil, &[V::Str("a".into())]).unwrap();
+    assert_eq!(listed.s(), "/root/a");
+    let child = call(&mut ctx, &cls.get("new"), &V::Nil, &[]).unwrap();
+    assert!(call(&mut ctx, &cls.get("nice"), &child, &[]).is_err());
+
+    ctx.granted = Caps::ALL;
+    assert_eq!(call(&mut ctx, &m.get("start_remote"), &V::Nil, &[]).unwrap().num(), 2.0);
+    assert_eq!(call(&mut ctx, &cls.get("nice"), &child, &[]).unwrap().num(), 3.0);
 }
 
 #[test]

@@ -1,9 +1,8 @@
 # Native URLPattern
 
 `URLPattern` is a native class (`lumen_host::url_pattern`, installed as a lazy global by
-`lumen-web`). `urlpattern.js`, a 200-line approximation that only understood `:name`, `*`,
-`(regex)` and `{...}` in a single pass, is gone; the class now follows the URLPattern standard
-(tokenizer, constructor-string parser, pattern parser, per-component canonicalization, matcher).
+`lumen-web`). It follows the URLPattern standard (tokenizer, constructor-string parser, pattern
+parser, per-component canonicalization, matcher).
 
 ## Reuse decision
 
@@ -22,7 +21,7 @@ the "one implementation" rule:
   `percent-encoding`, `form_urlencoded`, ICU data) that would disagree with the native `URL`
   class on edge cases, against "language-neutral algorithms live once" in `lumen-common`.
 - `serde` derives, `icu_properties` and a `HashMap` for group results (spec order is lost) come
-  with it. None of `url`, `idna`, `regex` or `icu_properties` was in `Cargo.lock`.
+  with it.
 
 Lumen already has both halves: `lumen_common::regex::js` is the ECMAScript engine behind `RegExp`
 (language-neutral, with `u`/`i` flags), and `lumen_common::url` is the WHATWG parser behind `URL`.
@@ -60,25 +59,22 @@ Every invalid pattern, base URL or argument combination throws `TypeError` (`Fai
 'URLPattern': ...`). A match that exceeds the regular-expression backtracking limit reports no
 match instead of throwing.
 
-## Behaviour changes from the JS version
+## Matching and canonicalization
 
-- `*` and `:name` no longer treat the whole pattern as one regex: pathname segments stop at `/`,
-  hostname segments at `.`, modifiers (`?`, `+`, `*`), `{...}` groups with prefixes/suffixes,
-  `\` escapes and regexp groups follow the spec.
+- Pathname segments stop at `/`, hostname segments at `.`; modifiers (`?`, `+`, `*`), `{...}`
+  groups with prefixes/suffixes, `\` escapes and regexp groups follow the spec.
 - Patterns are canonicalized (`protocol` loses its `:`, hostnames are lowercased and IDNA-encoded,
   a default port is dropped, pathnames are percent-encoded and dot segments resolved), and the
-  component getters return the pattern string the spec generates instead of the raw input.
+  component getters return the pattern string the spec generates, not the raw input.
 - A string input with a base URL inherits protocol, hostname and port from the base as the spec
-  says (the JS version copied protocol and hostname only).
-- Invalid patterns throw `TypeError`; the JS version produced a broken `RegExp` or an unrelated
-  `SyntaxError`.
+  says.
 - `exec` result `groups` for unnamed groups are keyed `"0"`, `"1"`, ... and unmatched groups are
-  `undefined` rather than `""`.
+  `undefined`.
 
 ## Known limits
 
 - The crate's literal matcher compares with `str::to_lowercase` for `ignoreCase`, not the regexp
   engine's case folding, so the few characters whose lowercase and case-fold differ can compare
   differently on that fast path.
-- The Bitnest kernel does not install `URLPattern` (it never bundled `urlpattern.js`); it can add
+- The Bitnest kernel does not install `URLPattern`; it can add
   `lumen_host::url_pattern::bindings::Module` to its lazy globals when a program needs it.

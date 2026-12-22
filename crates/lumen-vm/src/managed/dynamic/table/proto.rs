@@ -647,7 +647,6 @@ impl Context {
     /// is searched through its own resolution order and gets no bound functions; a class that is an
     /// instance of `home` is searched through its metaclass.
     pub(in crate::managed::dynamic) fn t_super(&self, receiver: &Value, home: &Value, name: &Value) -> Res<Value> {
-        let hash = self.hash(name)?;
         let roles = self.rules().has(Rules::FIELD_ROLES);
         let receiver_kind = receiver.table_kind().unwrap_or(abi::OBJECT);
         let mut chain = Vec::new();
@@ -684,7 +683,25 @@ impl Context {
                 own
             }
         };
-        for class in &rest {
+        self.t_search(&rest, receiver, name, type_form, owner)
+    }
+
+    /// The field `name` of `on` as `super` reads it: what a getter or method found there works on is
+    /// `receiver`.
+    pub(in crate::managed::dynamic) fn t_field_for(&self, on: &Value, name: &Value, receiver: &Value) -> Res<Value> {
+        if on.table_kind().is_none() { return self.detail(abi::TYPE, "the parent of the object has no properties"); }
+        let owner = match self.rules().has(Rules::FIELD_ROLES) {
+            true => self.t_holder(receiver, receiver.table_kind().unwrap_or(abi::OBJECT)),
+            false => Value::NIL,
+        };
+        self.t_search(&self.t_chain(on)?, receiver, name, false, owner)
+    }
+
+    /// The first of `classes` with a member `name` gives its value for `receiver`.
+    fn t_search(&self, classes: &[Value], receiver: &Value, name: &Value, type_form: bool, owner: Value) -> Res<Value> {
+        let hash = self.hash(name)?;
+        let roles = self.rules().has(Rules::FIELD_ROLES);
+        for class in classes {
             match self.t_own_prop(class, name, hash) {
                 Some(Prop::Plain(v)) => {
                     if roles && v.table_kind() == Some(abi::OBJECT) {
@@ -741,7 +758,12 @@ impl Context {
                 Err(v) => v,
             }
         } else { value };
-        let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
+        let Some((kind, locked)) = self.t_shape(on) else {
+            return match self.t_function_fields(on)? {
+                Some(fields) => self.t_define(&fields, key, value, enumerable),
+                None => self.raise(abi::TYPE),
+            };
+        };
         if locked { return self.raise(abi::TYPE); }
         let norm = self.t_normal(kind, key)?;
         if !enumerable && super::access::text_positions(kind, self.rules())

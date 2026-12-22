@@ -58,11 +58,20 @@ fn encode(functions: Vec<Function>) -> Result<Vec<Rc<Proto<Toy>>>, String> {
     encode::module(&mut m, &ToyTarget)
 }
 
-fn run(protos: &[Rc<Proto<Toy>>], args: &[Value]) -> Vec<Value> {
+fn toy() -> Toy {
     let mut toy = Toy::default();
     toy.set_global("error", Value::Native(n_error));
     toy.set_global("sumdiff", Value::Native(n_sumdiff));
-    run_fn(&mut toy, func(protos[0].clone()), args).unwrap_or_else(|e| panic!("threw {e:?}"))
+    toy
+}
+
+fn run(protos: &[Rc<Proto<Toy>>], args: &[Value]) -> Vec<Value> {
+    run_on(&mut toy(), protos, args)
+}
+
+/// Code that ran on one `Toy` knows the places of its globals: it runs on no other.
+fn run_on(toy: &mut Toy, protos: &[Rc<Proto<Toy>>], args: &[Value]) -> Vec<Value> {
+    run_fn(toy, func(protos[0].clone()), args).unwrap_or_else(|e| panic!("threw {e:?}"))
 }
 
 fn one(f: Function, args: &[Value]) -> Value {
@@ -338,7 +347,8 @@ fn bodies(f: Function, count: usize, tested: usize) -> [Vec<Rc<Proto<Toy>>>; 2] 
 /// Checks the result of `f` for every list of arguments in both programs of [`bodies`].
 fn expecting(f: Function, tested: usize, calls: &[(&[Value], Value)]) {
     for protos in bodies(f, calls[0].0.len(), tested) {
-        for (args, want) in calls { assert_eq!(run(&protos, args), [want.clone()], "{args:?}"); }
+        let mut toy = toy();
+        for (args, want) in calls { assert_eq!(run_on(&mut toy, &protos, args), [want.clone()], "{args:?}"); }
     }
 }
 
@@ -432,10 +442,11 @@ fn a_type_expected_in_the_middle_does_not_run_the_code_before_it_again() {
     b.emit(Op::Concat { dst: out, parts: vec![out, runs] });
     b.ret([out]);
     for protos in bodies(b.finish().unwrap(), 3, 1) {
+        let mut toy = toy();
         for (x, want) in [(num(2.0), "6!1"), (text("x"), "xxx!1")] {
             let counter = Value::table();
             if let Value::Table(t) = &counter { t.borrow_mut().map.insert("runs".into(), num(0.0)); }
-            assert_eq!(run(&protos, &[x, text("!"), counter]), [text(want)]);
+            assert_eq!(run_on(&mut toy, &protos, &[x, text("!"), counter]), [text(want)]);
         }
     }
 }

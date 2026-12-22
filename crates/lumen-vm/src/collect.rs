@@ -34,6 +34,8 @@ use crate::heap::{Gc, GcBox, GcPayload, Heap, Visitor};
 pub mod compact;
 #[cfg(feature = "hosted")]
 pub mod generations;
+#[cfg(feature = "hosted")]
+pub(crate) mod steps;
 #[cfg(not(feature = "hosted"))]
 use alloc::collections::BTreeMap as FastMap;
 use alloc::vec::Vec;
@@ -87,6 +89,9 @@ pub(crate) enum Scratch {
     Clean,
     Dirty,
     Probing(compact::Probe),
+    /// The boxes hold what a round of [`steps`] found so far.
+    #[cfg(feature = "hosted")]
+    Stepping,
 }
 
 fn reset_boxes<T: GcPayload>(heap: &Heap<T>) {
@@ -97,6 +102,11 @@ pub(crate) fn reset_probe<T: GcPayload>(heap: &Heap<T>) {
     match heap.scratch.get() {
         Scratch::Clean => {}
         Scratch::Probing(_) => {
+            reset_boxes(heap);
+            heap.scratch.set(Scratch::Clean);
+        }
+        #[cfg(feature = "hosted")]
+        Scratch::Stepping => {
             reset_boxes(heap);
             heap.scratch.set(Scratch::Clean);
         }
@@ -114,6 +124,8 @@ fn begin<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) {
             host.reset_scratch();
         }
         Scratch::Probing(_) => reset_boxes(heap),
+        #[cfg(feature = "hosted")]
+        Scratch::Stepping => reset_boxes(heap),
     }
 }
 
@@ -220,20 +232,100 @@ impl<T: GcPayload> CollectHost<T> for NoHost {}
 /// a set collection, only to targets in the set).
 pub struct Counter<T> {
     scoped: bool,
+    /// Join the targets with this candidate instead of counting.
+    #[cfg(feature = "hosted")]
+    join: Option<(Join, usize)>,
     _p: PhantomData<T>,
+}
+
+/// Candidates that refer to each other, directly or through others: disjoint sets of indices, each
+/// also a ring.
+#[cfg(feature = "hosted")]
+#[derive(Default)]
+struct Join {
+    parent: Vec<u32>,
+    next: Vec<u32>,
+}
+
+#[cfg(feature = "hosted")]
+impl Join {
+    const fn new() -> Join {
+        Join { parent: Vec::new(), next: Vec::new() }
+    }
+
+    /// Every one of `n` candidates by itself.
+    fn start(&mut self, n: usize) {
+        self.parent = (0..n as u32).collect();
+        self.next = self.parent.clone();
+    }
+
+    fn clear(&mut self) {
+        *self = Join::new();
+    }
+
+    fn root(&mut self, i: usize) -> usize {
+        let mut i = i as u32;
+        while self.parent[i as usize] != i {
+            let up = self.parent[self.parent[i as usize] as usize];
+            self.parent[i as usize] = up;
+            i = up;
+        }
+        i as usize
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.root(a), self.root(b));
+        if a != b {
+            self.parent[b] = a as u32;
+            self.next.swap(a, b);
+        }
+    }
+
+    /// Visit the group of `i`.
+    fn each(&self, i: usize, mut f: impl FnMut(usize)) {
+        let mut k = i;
+        loop {
+            f(k);
+            k = self.next[k] as usize;
+            if k == i {
+                return;
+            }
+        }
+    }
 }
 
 impl<T: GcPayload> Counter<T> {
     fn new(scoped: bool) -> Counter<T> {
         Counter {
             scoped,
+            #[cfg(feature = "hosted")]
+            join: None,
             _p: PhantomData,
         }
+    }
+
+    /// Join what candidate `k` refers to with it, in `groups`. The boxes hold their own number.
+    #[cfg(feature = "hosted")]
+    fn joining(groups: Join, k: usize) -> Counter<T> {
+        Counter { scoped: false, join: Some((groups, k)), _p: PhantomData }
+    }
+
+    #[cfg(feature = "hosted")]
+    fn joined(self) -> Join {
+        self.join.map(|j| j.0).unwrap_or_default()
     }
 
     /// Count one internal reference to `target`.
     #[inline(always)]
     pub fn edge(&mut self, target: &GcBox<T>) {
+        #[cfg(feature = "hosted")]
+        if let Some((groups, k)) = &mut self.join {
+            // A payload moved to another box took its number along: any number will do then.
+            if let Some(other) = (target.gc_refs() as usize).checked_sub(1).filter(|&n| n < groups.next.len()) {
+                groups.join(*k, other);
+            }
+            return;
+        }
         if !self.scoped || target.gc_in_set() {
             target.gc_add_ref();
         }
@@ -254,7 +346,13 @@ impl<T: GcPayload> Visitor<T> for Counter<T> {
         self.edge(target);
     }
     #[inline(always)]
-    fn reach(&mut self, _target: &GcBox<T>) {}
+    fn reach(&mut self, target: &GcBox<T>) {
+        #[cfg(feature = "hosted")]
+        if self.join.is_some() {
+            self.edge(target);
+        }
+        let _ = target;
+    }
 }
 
 /// A scoped trial cannot reclaim a guard outside its candidate set.
@@ -282,12 +380,15 @@ pub struct Marker<T: GcPayload> {
     parents: Option<FastMap<usize, usize>>,
     /// A set collection: boxes outside the set count as reachable and are never traced.
     scoped: bool,
+    /// The marks are those of an estimate (see [`Marker::is_estimate`]).
+    estimate: bool,
 }
 
 impl<T: GcPayload> Marker<T> {
     fn new(record_parents: bool, scoped: bool) -> Marker<T> {
         Marker {
             scoped,
+            estimate: false,
             objects: Vec::new(),
             // Parent diagnostics rely on the whole newly queued range.
             queue_limit: if record_parents {
@@ -304,6 +405,45 @@ impl<T: GcPayload> Marker<T> {
             marked: 0,
             parents: record_parents.then(FastMap::default),
         }
+    }
+
+    /// The marker of one slice of an estimate.
+    #[cfg(feature = "hosted")]
+    fn estimate() -> Marker<T> {
+        Marker { estimate: true, queue_limit: usize::MAX, ..Marker::new(false, false) }
+    }
+
+    /// Whether the marks only tell what to look at more closely. A box with weak edges of the
+    /// language's own is then reported with [`Marker::note_weak_holder`], and nothing else is done
+    /// about them.
+    pub fn is_estimate(&self) -> bool {
+        self.estimate
+    }
+
+    /// Trace the marked `node` from `from` on.
+    #[cfg(feature = "hosted")]
+    fn resume(&mut self, node: &Gc<T>, from: usize) {
+        if from == 0 {
+            self.objects.push(Gc::as_ptr(node));
+        } else {
+            self.wide.push((Gc::as_ptr(node), from, false));
+        }
+    }
+
+    /// What is left to trace, and from where.
+    #[cfg(feature = "hosted")]
+    fn pause(&mut self) -> impl Iterator<Item = (*const GcBox<T>, usize)> + '_ {
+        self.objects.drain(..).map(|p| (p, 0)).chain(self.wide.drain(..).map(|(p, from, _)| (p, from)))
+    }
+
+    #[cfg(feature = "hosted")]
+    fn take_weak_holders(&mut self) -> Vec<*const GcBox<T>> {
+        core::mem::take(&mut self.weak_holders)
+    }
+
+    /// The box being traced has weak edges that its payload does not report.
+    pub fn note_weak_holder(&mut self) {
+        self.note_holder();
     }
 
     /// Mark `target` reachable (queued for tracing if it was not).
@@ -479,7 +619,13 @@ fn trace_step<T: GcPayload, H: CollectHost<T>>(
 }
 
 fn drain<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>) {
-    loop {
+    drain_some(host, m, usize::MAX);
+}
+
+/// Trace queued boxes, `most` at most. Returns how many.
+fn drain_some<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>, most: usize) -> usize {
+    let mut n = 0;
+    while n < most {
         if let Some(p) = m.objects.pop() {
             trace_step(host, m, p, 0, false);
         } else if let Some((p, from, noted)) = m.wide.pop() {
@@ -487,7 +633,9 @@ fn drain<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>) {
         } else {
             break;
         }
+        n += 1;
     }
+    n
 }
 
 /// A full queue leaves a bit on the target. Trace it exactly once, including
@@ -547,6 +695,8 @@ fn mark_all<T: GcPayload, H: CollectHost<T>>(
 
 /// Collect the cycles of `heap`. See the module docs for the phases.
 pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) -> Stats {
+    #[cfg(feature = "hosted")]
+    heap.settle();
     begin(heap, host);
 
     // Count references between heap nodes.
@@ -585,6 +735,7 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
         }
         if !keep_marks {
             node.gc_reset();
+            node.gc_set_old();
         }
     });
     let mut stats = Stats {
@@ -601,10 +752,17 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
         if H::FINALIZES && !garbage.is_empty() && host.finalize(&garbage) {
             stats.resurrected = recheck(&mut garbage, false).len();
         }
-        heap.for_each_live(|b| unsafe { (*b).gc_reset() });
+        heap.for_each_live(|b| unsafe {
+            (*b).gc_reset();
+            (*b).gc_set_old();
+        });
     }
+    #[cfg(feature = "hosted")]
+    heap.slab.take_young(|_| ());
     sweep(heap, host, garbage, &mut stats);
     heap.trim_after_collection();
+    #[cfg(feature = "hosted")]
+    heap.looked_at_all();
     host.after_sweep(&stats);
     stats
 }
@@ -647,6 +805,19 @@ pub fn collect_set<T: GcPayload, H: CollectHost<T>>(
     host: &mut H,
 ) -> Stats {
     begin(heap, host);
+    let (mut stats, garbage) = examine(heap, set, host);
+    sweep(heap, host, garbage, &mut stats);
+    host.after_sweep(&stats);
+    stats
+}
+
+/// Tell the garbage among the boxes of `set`, which keeps the others. Only the scratch of these boxes
+/// is used, and it is reset at the end.
+fn examine<T: GcPayload, H: CollectHost<T>>(
+    heap: &Heap<T>,
+    set: &mut Vec<Gc<T>>,
+    host: &mut H,
+) -> (Stats, Vec<Gc<T>>) {
     for node in set.iter() {
         node.gc_enter_set();
     }
@@ -693,9 +864,25 @@ pub fn collect_set<T: GcPayload, H: CollectHost<T>>(
     for node in set.iter().chain(garbage.iter()) {
         node.gc_reset();
     }
-    sweep(heap, host, garbage, &mut stats);
-    host.after_sweep(&stats);
-    stats
+    (stats, garbage)
+}
+
+/// The end of a collection whose garbage is emptied later: to the language it is gone now, and it
+/// joins `waiting`. Nothing but the garbage itself refers to it any more.
+#[cfg(feature = "hosted")]
+fn condemn<T: GcPayload, H: CollectHost<T>>(host: &mut H, mut garbage: Vec<Gc<T>>, stats: &mut Stats, waiting: &mut Vec<Gc<T>>) {
+    let before = garbage.len();
+    host.retain(&mut garbage);
+    stats.retained = before - garbage.len();
+    stats.garbage = garbage.len();
+    host.evict_all(&garbage);
+    for node in &garbage {
+        host.evict(node);
+        node.gc_condemn();
+    }
+    host.after_clear();
+    waiting.append(&mut garbage);
+    host.after_drop();
 }
 
 /// Preserve the order of both groups. Move the smaller group into a new

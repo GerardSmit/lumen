@@ -265,7 +265,7 @@ pub(super) fn install_dataview(it: &mut Interp) {
                 )
         );
         if let Some(l) = len_arg {
-            if offset + l > buflen {
+            if l > buflen - offset {
                 return Err(i.make_error("RangeError", "DataView byteLength is out of bounds"));
             }
         }
@@ -281,7 +281,7 @@ pub(super) fn install_dataview(it: &mut Interp) {
         }
         let len = match len_arg {
             Some(l) => {
-                if offset + l > buflen {
+                if l > buflen - offset {
                     return Err(i.make_error("RangeError", "DataView byteLength is out of bounds"));
                 }
                 l

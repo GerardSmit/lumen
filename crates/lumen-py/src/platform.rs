@@ -4,7 +4,8 @@
 //! through the platform's [`FileSystem`] (`lumen_os::vfs`), the same backends Node's `fs` runs on.
 
 use lumen_common::civil::Tm;
-pub use lumen_os::vfs::{FileSystem, MemFs, OsFs, Overlay, Unsupported};
+pub use lumen_os::access::{Access, Caps, Files};
+pub use lumen_os::vfs::{FileSystem, Handles, MemFs, OsFs, Overlay, Restricted, Unsupported};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -132,6 +133,17 @@ pub trait Platform {
         false
     }
 
+    /// What scripts may reach besides [`Platform::filesystem`]: nothing, unless the platform
+    /// says otherwise.
+    fn caps(&self) -> Caps {
+        Caps::NONE
+    }
+
+    /// What an interpreter this one starts may reach: the same.
+    fn access_policy(&self) -> Access {
+        Access::none().with_files(self.filesystem()).allow(self.caps())
+    }
+
     /// The file system every path and descriptor operation below goes through.
     fn filesystem(&self) -> Arc<dyn FileSystem> {
         static NONE: OnceLock<Arc<dyn FileSystem>> = OnceLock::new();
@@ -198,7 +210,7 @@ pub trait Platform {
     // streams unless the file system has them open.
 
     fn fd_open(&mut self, path: &str, flags: i32, mode: u32) -> PResult<Fd> {
-        Ok(self.filesystem().open(path, flags, mode)?)
+        Ok(self.filesystem().open(crate::bind::system_path(path), flags, mode)?)
     }
     fn fd_close(&mut self, fd: Fd) -> PResult<()> {
         let fs = self.filesystem();
@@ -229,7 +241,11 @@ pub trait Platform {
         Ok(self.filesystem().lseek(fd, offset, whence)?)
     }
     fn fd_stat(&mut self, fd: Fd) -> PResult<OsStat> {
-        Ok(self.filesystem().fstat(fd)?)
+        let fs = self.filesystem();
+        if lumen_os::fs::is_std(fd) && !fs.is_open(fd) && fs.os_fd(fd).is_none() {
+            return Ok(lumen_os::fs::std_stream_stat(fd));
+        }
+        Ok(fs.fstat(fd)?)
     }
     fn fd_truncate(&mut self, fd: Fd, len: u64) -> PResult<()> {
         Ok(self.filesystem().ftruncate(fd, len)?)
@@ -451,10 +467,14 @@ fn no_sys() -> IoError {
     IoError::from_code("ENOSYS")
 }
 
+/// The user id a script sees when it may not see the real one.
+const NOBODY: u32 = 65534;
+
 /// The host process: its standard streams, filesystem, clocks and environment.
 pub struct StdPlatform {
-    start: std::time::Instant,
+    start: lumen_os::time::Instant,
     fs: Arc<dyn FileSystem>,
+    access: Access,
 }
 
 impl Default for StdPlatform {
@@ -464,16 +484,71 @@ impl Default for StdPlatform {
 }
 
 impl StdPlatform {
+    /// The host with everything this process may do.
     pub fn new() -> StdPlatform {
+        StdPlatform::with_access(&Access::full())
+    }
+
+    /// The host for scripts that may only reach what `access` allows.
+    ///
+    /// Pipes and sockets keep the numbers the operating system gives them, so a file system that
+    /// numbers its own descriptors must start above those ([`MemFs::with_fd_base`]).
+    pub fn with_access(access: &Access) -> StdPlatform {
+        if access.files().is_host() {
+            return StdPlatform::inherit(access.clone());
+        }
+        let fs = Overlay::new(Arc::new(Handles::default()), access.files().shared(), false);
+        StdPlatform::inherit(Access::none().with_files(Arc::new(fs)).allow(access.caps()))
+    }
+
+    /// The host for an interpreter that shares the files and descriptors of the one `access`
+    /// comes from ([`Platform::access_policy`]).
+    pub(crate) fn inherit(access: Access) -> StdPlatform {
         StdPlatform {
-            start: std::time::Instant::now(),
-            fs: Arc::new(OsFs),
+            start: lumen_os::time::Instant::now(),
+            fs: access.files().shared(),
+            access,
+        }
+    }
+
+    fn sees_system(&self) -> bool {
+        self.caps().contains(Caps::SYSTEM)
+    }
+
+    /// The operating system's descriptor for `fd`, which scripts must own; `None` when it is of
+    /// a file system that has none.
+    fn os_fd(&self, fd: Fd) -> PResult<Option<Fd>> {
+        match self.fs.os_fd(fd) {
+            None if !self.fs.is_open(fd) => Err(IoError::from_code("EBADF")),
+            found => Ok(found),
+        }
+    }
+
+    /// The descriptor for a question about a terminal, which scripts may also ask about the
+    /// standard streams.
+    fn terminal_fd(&self, fd: Fd) -> Option<Fd> {
+        if lumen_os::fs::is_std(fd) {
+            Some(fd)
+        } else {
+            self.fs.os_fd(fd)
         }
     }
 }
 
 impl Platform for StdPlatform {
+    fn caps(&self) -> Caps {
+        self.access.caps()
+    }
+
+    fn access_policy(&self) -> Access {
+        self.access.clone()
+    }
+
     fn executable(&self) -> String {
+        // Scripts that may start processes start `sys.executable`.
+        if !self.sees_system() && !self.caps().contains(Caps::PROCESS) {
+            return "lumen-py".to_string();
+        }
         std::env::current_exe().map_or_else(
             |_| "lumen-py".to_string(),
             |p| p.to_string_lossy().into_owned(),
@@ -512,8 +587,8 @@ impl Platform for StdPlatform {
     }
 
     fn wall_time_ns(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        lumen_os::time::SystemTime::now()
+            .duration_since(lumen_os::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64
     }
@@ -531,7 +606,7 @@ impl Platform for StdPlatform {
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
+        self.sees_system().then(|| std::env::var(name).ok())?
     }
 
     fn platform_name(&self) -> String {
@@ -544,19 +619,29 @@ impl Platform for StdPlatform {
     }
 
     fn fd_isatty(&mut self, fd: Fd) -> bool {
-        lumen_os::fs::isatty(fd)
+        self.terminal_fd(fd).is_some_and(lumen_os::fs::isatty)
     }
 
     fn fd_pipe(&mut self) -> PResult<(Fd, Fd)> {
-        Ok(lumen_os::fs::pipe()?)
+        let (r, w) = lumen_os::fs::pipe()?;
+        self.fs.adopt(r);
+        self.fs.adopt(w);
+        Ok((r, w))
     }
 
     fn terminal_size(&mut self, fd: Fd) -> PResult<(u32, u32)> {
-        Ok(lumen_os::proc::terminal_size(fd)?)
+        match self.terminal_fd(fd) {
+            Some(fd) => Ok(lumen_os::proc::terminal_size(fd)?),
+            None => Err(IoError::from_code("ENOTTY")),
+        }
     }
 
     fn environ(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        lumen_os::proc::environ()
+        if self.sees_system() {
+            lumen_os::proc::environ()
+        } else {
+            Vec::new()
+        }
     }
 
     fn setenv(&mut self, key: &str, value: &str) -> PResult<()> {
@@ -576,6 +661,9 @@ impl Platform for StdPlatform {
     }
 
     fn user_ids(&self) -> [u32; 4] {
+        if !self.sees_system() {
+            return [NOBODY; 4];
+        }
         [
             lumen_os::proc::getuid(),
             lumen_os::proc::geteuid(),
@@ -589,6 +677,16 @@ impl Platform for StdPlatform {
     }
 
     fn uname(&self) -> [String; 5] {
+        if !self.sees_system() {
+            let kernel = match std::env::consts::OS {
+                "linux" | "android" => "Linux",
+                "macos" | "ios" => "Darwin",
+                "windows" => "Windows",
+                other => other,
+            };
+            let [sysname, machine] = [kernel, std::env::consts::ARCH].map(str::to_string);
+            return [sysname, String::new(), String::new(), String::new(), machine];
+        }
         lumen_os::proc::uname().unwrap_or_else(|_| {
             [
                 "lumen".to_string(),
@@ -633,23 +731,37 @@ impl Platform for StdPlatform {
     }
 
     fn fd_dup2(&mut self, fd: Fd, fd2: Fd, inheritable: bool) -> PResult<Fd> {
-        Ok(lumen_os::fdctl::dup2(fd, fd2, inheritable)?)
+        let new = lumen_os::fdctl::dup2(fd, fd2, inheritable)?;
+        self.fs.adopt(new);
+        Ok(new)
     }
 
     fn fd_get_inheritable(&mut self, fd: Fd) -> PResult<bool> {
-        Ok(lumen_os::fdctl::get_inheritable(fd)?)
+        match self.os_fd(fd)? {
+            Some(fd) => Ok(lumen_os::fdctl::get_inheritable(fd)?),
+            None => Ok(false),
+        }
     }
 
     fn fd_set_inheritable(&mut self, fd: Fd, inheritable: bool) -> PResult<()> {
-        Ok(lumen_os::fdctl::set_inheritable(fd, inheritable)?)
+        match self.os_fd(fd)? {
+            Some(fd) => Ok(lumen_os::fdctl::set_inheritable(fd, inheritable)?),
+            None => Ok(()),
+        }
     }
 
     fn fd_get_blocking(&mut self, fd: Fd) -> PResult<bool> {
-        Ok(lumen_os::fdctl::get_blocking(fd)?)
+        match self.os_fd(fd)? {
+            Some(fd) => Ok(lumen_os::fdctl::get_blocking(fd)?),
+            None => Ok(true),
+        }
     }
 
     fn fd_set_blocking(&mut self, fd: Fd, blocking: bool) -> PResult<()> {
-        Ok(lumen_os::fdctl::set_blocking(fd, blocking)?)
+        match self.os_fd(fd)? {
+            Some(fd) => Ok(lumen_os::fdctl::set_blocking(fd, blocking)?),
+            None => Ok(()),
+        }
     }
 
     fn kill(&mut self, pid: i32, sig: i32) -> PResult<()> {
@@ -729,6 +841,10 @@ impl MemPlatform {
 }
 
 impl Platform for MemPlatform {
+    fn caps(&self) -> Caps {
+        self.inner.caps()
+    }
+
     fn filesystem(&self) -> Arc<dyn FileSystem> {
         self.fs.clone()
     }

@@ -43,16 +43,22 @@ pub(crate) enum Mark {
 }
 
 /// The JS side of a prototype that Lumen IR wrote.
+#[repr(C)]
 pub struct Data {
+    // What a call reads comes first.
     /// The chunk this describes; it owns the prototype, so it outlives it.
     pub(crate) chunk: *const Chunk,
-    /// Arithmetic ops with JS update semantics, by the pc after them.
-    marks: Box<[(u32, Mark)]>,
     /// The JS pc of the `Call` at each pc (`u32::MAX`: not a call).
     calls: Box<[u32]>,
     /// The function's strictness and arrow-ness, learned at its first direct entry ([`FN_KNOWN`] |
     /// [`FN_STRICT`] | [`FN_ARROW`] | [`FN_PLAIN`]; 0: not yet).
     pub(crate) fn_flags: std::cell::Cell<u8>,
+    pub(super) this: bool,
+    /// The parameters and slots of the chunk, and whether it reads `this`.
+    pub(super) params: u32,
+    pub(super) slots: u32,
+    /// Arithmetic ops with JS update semantics, by the pc after them.
+    marks: Box<[(u32, Mark)]>,
     /// What the prototype belongs to. No chunk owns it.
     pub(crate) ir: Option<IrFunction>,
 }
@@ -66,6 +72,47 @@ pub(crate) struct IrFunction {
     pub(crate) cleanup: Box<[u32]>,
     /// The object literals with fixed keys, by the aux word of their instruction.
     pub(crate) templates: Box<[Template]>,
+    /// The keys of the instructions that work on an entry of an object itself, by the lower half of
+    /// their aux word. The upper half is their cache site.
+    pub(crate) own_keys: Box<[OwnKey]>,
+}
+
+/// The key that the entries in the cache of one site are for.
+#[derive(Default)]
+pub(crate) struct OwnKey {
+    /// The key as its pointer, 0 for none.
+    word: std::cell::Cell<usize>,
+    /// Every key the site had. They stay alive: native code tells them by their pointers.
+    held: std::cell::RefCell<Vec<crate::value::Value>>,
+}
+
+impl OwnKey {
+    /// How often a site changes its key before it does without a cache. A class that runs again has
+    /// other private names in the same code.
+    const CHANGES: usize = 4;
+
+    #[inline(always)]
+    pub(crate) fn word(&self) -> usize {
+        self.word.get()
+    }
+
+    /// Whether the site can cache the entries of `key`, whose pointer is `word`.
+    pub(crate) fn take(&self, key: &crate::value::Value, word: usize, cache: &std::cell::Cell<crate::bytecode::IcState>) -> bool {
+        if self.word.get() == word {
+            return true;
+        }
+        let mut held = self.held.borrow_mut();
+        let room = held.len() < Self::CHANGES;
+        if self.word.get() != 0 || room {
+            // SAFETY: `cache` is the first way of the site.
+            unsafe { crate::bytecode::PropCaches::clear(cache) };
+        }
+        self.word.set(if room { word } else { 0 });
+        if room {
+            held.push(key.clone());
+        }
+        room
+    }
 }
 
 /// The keys of an object literal, and the shape its objects share once the first is made.
@@ -83,6 +130,9 @@ impl Data {
             marks: marks.into_boxed_slice(),
             calls: calls.into_boxed_slice(),
             fn_flags: std::cell::Cell::new(FN_KNOWN | flags),
+            params: ir.chunk.n_params as u32,
+            slots: ir.chunk.n_slots as u32,
+            this: ir.chunk.uses_this(),
             ir: Some(ir),
         }
     }

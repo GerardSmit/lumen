@@ -1,7 +1,6 @@
 # JavaScript and TypeScript (`crates/lumen-js`)
 
-A from-scratch ECMAScript engine, plus a runtime on top (event loop, Node and Web APIs). The
-crate is planned to be renamed `crates/lumen-js`; see [../roadmap.md](../roadmap.md).
+A from-scratch ECMAScript engine, plus a runtime on top (event loop, Node and Web APIs).
 
 ## Front end
 
@@ -30,11 +29,11 @@ Execution tiers:
 - **Bytecode VM** (default): functions compile whole or not at all, with no deoptimization of the
   bytecode tier.
 - **JIT** (feature `jit`, on `lumen-codegen`): hot functions and loops compile to native code
-  (x86-64, AArch64, ARM Linux, and a WebAssembly module on wasm32). See [../jit.md](../jit.md) and
-  [../jit-optimizations.md](../jit-optimizations.md).
+  (x86-64, AArch64, ARM Linux, and a WebAssembly module on wasm32). See
+  [../lumen-vm.md](../lumen-vm.md).
 
 Selection: `--tier=interp|bytecode` or `LUMEN_TIER=interp`. JIT switches: `LUMEN_NO_JIT`,
-`LUMEN_JIT_EAGER`, `LUMEN_TIER_LOG`, `LUMEN_JIT_DUMP=<dir>`.
+`LUMEN_VM_JIT=off|eager`, `LUMEN_TIER_LOG`, `LUMEN_VM_JIT_DUMP=<dir>`.
 
 Other pieces: ahead-of-time compilation ([../aot.md](../aot.md), `lumen-aot`), the `embed` API
 (native-function registration, host state, event-loop hooks, `JsHost` for `lumen-bind`), and the
@@ -66,15 +65,13 @@ Lumen IR writes each function as a `Proto<JsLang>` (`ir/bytecode.rs`, `ir/runtim
 adapter is `bytecode/shared.rs`, `shared/translate.rs`, `shared/lang.rs`, `shared/ext.rs`. JS-specific
 operations are extension ops (bitwise operators with inline 32-bit integer JIT support, loose
 equality, `NEW_PREP`, and the IR runtime ops). A function either has an IR body or runs on the
-tree-walker; `LUMEN_IR_LOG=1` prints why IR declined one and `LUMEN_TIER_LOG=1` reports bails.
+tree-walker; `LUMEN_IR_LOG=declined` prints why IR declined one (`=1` also prints the IR) and `LUMEN_TIER_LOG=1` reports bails.
 The register layout and the full design are in [../lumen-vm.md](../lumen-vm.md).
 
-The JS-specific JIT and its native AOT tier (container format 7) are deleted; ahead-of-time
-machine code for JS is the shared JIT's, carried in the bytecode bundle (see
-[../aot.md](../aot.md)). Correctness: test262 passes identically to the deleted path
-(47530/47533 on `built-ins` and `language`). Remaining work (generators, async functions and
-derived constructors on the shared coroutine support, and the shared-JIT performance rows) is
-listed in [../lumen-vm.md](../lumen-vm.md#remaining-work).
+An image (`lumen-cli compile app.js`, either tier) holds syntax trees and no machine code: functions
+compile when they run. Machine code ahead of time comes from the LLVM backend. See
+[../aot.md](../aot.md) and [../llvm.md](../llvm.md). Remaining work on the shared JIT is listed in
+[../lumen-vm.md](../lumen-vm.md#remaining-work).
 
 ## Standard library and runtime modules
 
@@ -84,14 +81,32 @@ timers, the WinterTC Minimum Common API (`lumen-web`: fetch with verified HTTPS 
 os, Buffer, worker_threads, sqlite, N-API addons, ...), ESM and CommonJS loaders, and a
 browser build. Details and deferred items are in the [README](../../README.md#the-javascript-runtime)
 and the checklists at the top of `crates/lumen-web/src/lib.rs` and `crates/lumen-node/src/lib.rs`.
+What a program may reach (files, network, processes, native code) is the runtime's `Access`:
+[security.md](../security.md).
+
+## Memory
+
+- Objects live on the shared heap. The cycle collector runs when enough was allocated, and when the
+  event loop is about to wait after a lot of allocation.
+- Cold function bodies are released and parsed again from their source when they are called next. The
+  same holds for module initialization code once it has run. Closures, exports and source positions stay.
+- When a worker or another realm ends, everything it owned is collected
+  (`lumen_js::collect_disposed_realms`). The collector counts what call sites remember, so a site in
+  another realm does not keep an ended one alive.
+- Generators and `async` functions suspend on the bytecode loop. Those that only the tree-walker can
+  run use an OS thread each; at most eight idle ones stay warm, for one second.
+- `LUMEN_MEM_STATS=1` prints a memory breakdown at normal exit: process, allocator and a walk of the
+  realm by category. Add `LUMEN_MEM_GC=1` to report at each collection too. Exact allocator counters
+  need the Cargo feature `mem-stats`, and the walk costs time, so both are off by default.
+- `--max-old-space-size=MB` limits the heap; a script that exceeds it gets a `RangeError`.
 
 ## Conformance
 
-- test262: 53,577/53,577 (including annexB, intl402, staging), on the bytecode tier and with
+- test262: 53,574/53,574 (including annexB, intl402, staging), on the bytecode tier and with
   `LUMEN_TIER=interp`. One test is skipped (`annexB/.../block-decl-func-skip-arguments.js`, which
   contradicts two SpiderMonkey staging tests and V8).
 - Run: `scripts/test262-clone.sh` once, then `scripts/run-test262.sh` (harness:
-  `crates/test262-runner`); `LUMEN_JIT_EAGER=1` runs the suite with eager JIT compilation.
+  `crates/test262-runner`); `LUMEN_VM_JIT=eager` runs the suite with eager JIT compilation.
 - Tier agreement: `cargo run --release -p lumen-difftest -- --count 2000`.
 - Node compatibility: `scripts/run-node-compat.sh` (`crates/node-compat-runner`).
   [../performance-roadmap.md](../performance-roadmap.md) carries a dated count; the figure
@@ -109,21 +124,27 @@ for current numbers.
 
 ## Known gaps
 
-- The shared loop does not run generators, async functions or derived constructors (they run on
-  the JS stack VM), and calls that are not run in place cost more than they did under the deleted
-  JS JIT (see [../lumen-vm.md](../lumen-vm.md#remaining-work)).
+- Calls that are not run in place cost more than they did under the deleted JS JIT (see
+  [../lumen-vm.md](../lumen-vm.md#remaining-work)).
+- Bodies with a direct `eval` in them, and arrows and methods of scripts that contain one, stay on the
+  tree-walker. In the browser the asynchronous ones and the generators among them throw (see
+  [../browser-runtime.md](../browser-runtime.md#today)).
 - The typed tier does not yet generate code from type facts.
-- Per-area deferred items (N-API surface, `fs.glob` options, package `imports` patterns,
-  `process.getActiveResourcesInfo`) are listed in the README's runtime section.
+- Per-area deferred items (N-API surface, `fs.glob` options, package `imports` patterns) are listed in
+  the README's runtime section.
+- `--disallow-code-generation-from-strings` is accepted and has no effect.
+- WebAssembly exceptions: `WebAssembly.Tag` and `WebAssembly.Exception` do not exist.
 
 ## CLI
+
+[security.md](../security.md) says how to restrict what a program reaches, with `--permission` or when
+embedding.
 
 - `lumen-cli` (crate `lumen-cli`): the CLI for every Lumen language; JS is the default for the
   REPL, `-e` and stdin, and any `.js .mjs .cjs .ts .mts .cts .jsx .tsx` script (or `--lang js`,
   or a `node` shebang). REPL, `file.js [args]`, `-e 'code'`, `-p`, stdin (`-`), the `typed`
   analysis subcommand and the packaging entry points of `lumen-aot` (JS-only). See the README's
-  "One CLI for every language". The binary becomes `lumen` once `crates/lumen-js` is renamed to
-  `crates/lumen-js` and the test262 host below gets its own name.
-- `lumen` (crate `lumen`, `src/bin/lumen.rs`): the minimal shell used as the test262 host;
+  "One CLI for every language". Many of Node's options work; `lumen-cli --help` lists the common ones.
+- `lumen` (crate `lumen-js`, `src/bin/lumen.rs`): the minimal shell used as the test262 host;
   `lumen [--module] [--tier=interp|bytecode|jit] [--tier-threshold=N] [file.js ...]`,
   `-h` for all flags and environment variables.

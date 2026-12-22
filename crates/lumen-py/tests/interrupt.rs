@@ -244,6 +244,12 @@ fn polling_adds_no_output_or_state() {
 }
 
 #[test]
+fn subinterpreters_are_interrupted_too() {
+    assert_stops("import _xxsubinterpreters as s\ns.run_string(s.create(), 'while True: pass')\n");
+    assert_stops("import _xxsubinterpreters as s\ns.run_string(s.create(), 'import time; time.sleep(60)')\n");
+}
+
+#[test]
 fn sleep_is_interruptible() {
     let mut it = Interp::new();
     let h = it.interrupt_handle();

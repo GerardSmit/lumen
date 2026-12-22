@@ -26,10 +26,9 @@ use super::Lang;
 #[cfg(feature = "jit")]
 use super::jit::ProtoJit;
 use crate::exec::tier::TierCounters;
-use crate::exec::IcPages;
+use crate::exec::IcSites;
 
-/// Cache ways per IC slot: slot `s` owns cells `s * IC_WAYS .. (s + 1) * IC_WAYS` of
-/// [`Proto::ics`].
+/// The most states a cache site keeps (see [`IcSites`]).
 pub const IC_WAYS: usize = 8;
 
 /// The most registers a frame can have ([`Proto::max_stack`]).
@@ -68,25 +67,10 @@ impl<L: Lang> Proto<L> {
 /// A compiled function: immutable once built (the IC cells and tier counters are interior
 /// state). Built only by [`Builder::finish`], which verifies every operand the dispatch loop
 /// reads unchecked.
+#[repr(C)]
 pub struct Proto<L: Lang> {
-    /// The instruction words. A breakpoint patches an instruction to `debug::BREAK` (the
-    /// original stays in `debug`); [`Proto::insn`] and [`Proto::insns`] decode the originals.
-    pub code: Code,
-    pub consts: Box<[L::Value]>,
-    pub protos: Box<[Rc<Proto<L>>]>,
-    /// `(pc, line)` at each line change, by pc.
-    pub lines: Box<[(u32, u32)]>,
-    pub ics: IcPages<L::Ic, IC_WAYS>,
-    pub ic_count: u32,
+    // What a call by the interpreter reads comes first, in few cache lines.
     pub tier: TierCounters,
-    /// Optional interpreter specialization, independent of native code.
-    pub(super) numeric: std::cell::OnceCell<Option<Rc<super::numeric_leaf::Plan>>>,
-    /// Serialized with the bytecode even when the host only interprets it.
-    pub(super) native_hint: Cell<bool>,
-    guards: RefCell<Box<[u64]>>,
-    /// Native code and its tier bookkeeping (see [`jit`](super::jit)).
-    #[cfg(feature = "jit")]
-    pub jit: ProtoJit,
     pub nparams: u8,
     pub vararg: bool,
     /// Every call runs `Lang::bind_args` first (`Builder::bind`), not only one whose argument
@@ -94,9 +78,26 @@ pub struct Proto<L: Lang> {
     pub bind: bool,
     /// Registers the frame needs, including wide slots and call windows.
     pub max_stack: u16,
+    /// The instruction words. A breakpoint patches an instruction to `debug::BREAK` (the
+    /// original stays in `debug`); [`Proto::insn`] and [`Proto::insns`] decode the originals.
+    pub code: Code,
+    pub consts: Box<[L::Value]>,
+    pub ics: IcSites<L::Ic, IC_WAYS>,
+    pub data: L::ProtoData,
+    /// Native code and its tier bookkeeping (see [`jit`](super::jit)).
+    #[cfg(feature = "jit")]
+    pub jit: ProtoJit,
+    pub protos: Box<[Rc<Proto<L>>]>,
+    /// `(pc, line)` at each line change, by pc.
+    pub lines: Box<[(u32, u32)]>,
+    pub ic_count: u32,
+    /// Optional interpreter specialization, independent of native code.
+    pub(super) numeric: std::cell::OnceCell<Option<Rc<super::numeric_leaf::Plan>>>,
+    /// Serialized with the bytecode even when the host only interprets it.
+    pub(super) native_hint: Cell<bool>,
+    guards: RefCell<Box<[u64]>>,
     pub nupvals: u8,
     pub name: Rc<str>,
-    pub data: L::ProtoData,
     /// Local variable and upvalue names, breakpoints and the debugging twin.
     pub debug: DebugInfo<L>,
     /// The context key this prototype was specialised for (0 for the base code); see
@@ -157,7 +158,13 @@ impl<L: Lang> Proto<L> {
     /// The first IC cell of `slot`.
     #[inline(always)]
     pub fn ic(&self, slot: usize) -> &Cell<L::Ic> {
-        self.ics.at(slot * IC_WAYS)
+        self.ics.at(slot)
+    }
+
+    /// [`Proto::ic`], none while nothing was put in one of the site's cells.
+    #[inline(always)]
+    pub(super) fn known_ic(&self, slot: usize) -> Option<&Cell<L::Ic>> {
+        self.ics.known(slot)
     }
 
     /// A disassembly listing.
@@ -401,6 +408,12 @@ impl<L: Lang> Builder<L> {
         ic
     }
 
+    /// A fresh IC slot for an extension op, which keeps the number in its operands.
+    pub fn site(&mut self) -> u32 {
+        self.ics += 1;
+        self.ics - 1
+    }
+
     /// `R(a) = closure(P(child))` capturing `caps` (`(CAPTURE_REG | CAPTURE_UPVAL, index)`).
     pub fn closure(&mut self, a: u8, child: u32, caps: &[(u8, u8)]) {
         self.ad(Op::NewClosure, a, child as i16);
@@ -524,7 +537,7 @@ impl<L: Lang> Builder<L> {
             consts: consts.into(),
             protos: protos.into(),
             lines: lines.into(),
-            ics: IcPages::new(ics as usize * IC_WAYS),
+            ics: IcSites::new(ics as usize),
             ic_count: ics,
             nparams,
             vararg,
@@ -895,7 +908,7 @@ impl<L: Lang> Proto<L> {
             consts: self.consts.clone(),
             protos: self.protos.clone(),
             lines: lines.into(),
-            ics: IcPages::new(self.ic_count as usize * IC_WAYS),
+            ics: IcSites::new(self.ic_count as usize),
             ic_count: self.ic_count,
             native_hint: Cell::new(false),
             guards: RefCell::default(),

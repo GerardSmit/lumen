@@ -337,10 +337,10 @@ fn mask_ranges_and_unsigned_strength_reduction() {
 
 #[test]
 fn index_conversion_rejects_nonintegral_and_overflowing_inputs() {
-    for ty in [I32, I64] {
+    for (ty, bounded) in [(I32, true), (I64, true), (I32, false), (I64, false)] {
         let f = build(&[F64], &[ty], |b, a| {
             let miss = b.create_block();
-            let i = b.index_from_f64(a[0], ty, miss);
+            let i = if bounded { b.index_from_f64(a[0], ty, miss) } else { b.integer_from_f64(a[0], ty, miss) };
             b.ret(&[i]);
             b.switch_to_block(miss);
             b.trap(4);
@@ -361,8 +361,13 @@ fn index_conversion_rejects_nonintegral_and_overflowing_inputs() {
         .map(|n| vec![n.to_bits()])
         .into();
         all(&f, &inputs);
-        for &idx in &[0, 1, 2, 7, 9] {
+        for &idx in &[0, 1, 2, 7] {
             assert_eq!(run(&f, &inputs[idx]).0, Err(4));
+        }
+        // An index of 2^63 can become the greatest integer, which no bound allows.
+        match run(&f, &inputs[9]).0 {
+            Ok(i) => assert!(bounded && ty == I64 && i == [i64::MAX as u64], "{i:?}"),
+            Err(trap) => assert_eq!(trap, 4),
         }
         assert_eq!(run(&f, &inputs[8]).0.is_ok(), ty == I64);
     }

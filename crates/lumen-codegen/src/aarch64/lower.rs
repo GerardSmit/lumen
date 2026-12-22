@@ -238,6 +238,7 @@ mod softfloat_tests {
                             selected
                         };
                         b.ret(&[result]);
+                        drop(b);
                         let lowered = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap();
                         assert!(lowered.vcode.insts.iter().any(|i| matches!(i,
                             MInst::CSel { op: found, size, .. }
@@ -263,6 +264,7 @@ mod softfloat_tests {
                 let cond = b.binary(op, first, second);
                 let result = b.select(cond, args[0], args[1]);
                 b.ret(&[result]);
+                drop(b);
                 let lowered = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap();
                 assert_eq!(
                     lowered
@@ -299,6 +301,7 @@ mod softfloat_tests {
                         let r = b.iconst(ty, right as i64);
                         let result = b.binary(op, shifted, r);
                         b.ret(&[result]);
+                        drop(b);
                         let lowered = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap();
                         let field = lowered.vcode.insts.iter().find_map(|i| match i {
                             MInst::Bitfield {
@@ -361,6 +364,7 @@ mod softfloat_tests {
                     b.ret(&[value]);
                     b.switch_to_block(no);
                     b.ret(&[zero]);
+                    drop(b);
                     let lowered = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap();
                     assert_eq!(
                         lowered
@@ -402,6 +406,7 @@ mod softfloat_tests {
                         sum
                     };
                     b.ret(&[result]);
+                    drop(b);
                     let lowered = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap();
                     assert_eq!(
                         lowered
@@ -433,8 +438,9 @@ mod softfloat_tests {
         let mut b = crate::FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let x = b.block_params(entry)[0];
-        let result = b.convert(ConvOp::ToJsInt32, Type::I32, x);
+        let result = b.convert(ConvOp::ToInt32Modulo, Type::I32, x);
         b.ret(&[result]);
+        drop(b);
         crate::verify::verify(&f).unwrap();
         let baseline = super::super::compile(&f, &super::super::Config::host(None)).unwrap();
         let mut config = super::super::Config::host(None);
@@ -504,6 +510,7 @@ mod softfloat_tests {
                 let address = b.binary(BinaryOp::Iadd, base, index);
                 let result = b.load(kind, address, 0);
                 b.ret(&[result]);
+                drop(b);
                 let lowered = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap();
                 assert_eq!(
                     lowered.vcode.insts.iter().any(|inst| matches!(
@@ -551,6 +558,7 @@ mod softfloat_tests {
                 let address = b.binary(BinaryOp::Iadd, base, index);
                 let result = b.load(MemKind::I64, address, 0);
                 b.ret(&[result]);
+                drop(b);
                 let lowered = lower(&f, &Cfg::new(&f), &aapcs64()).unwrap();
                 assert!(lowered.vcode.insts.iter().any(|inst| matches!(inst,
                     MInst::Load { addr: Amode::Sxtw(_, _, found), .. } if *found == scaled)));
@@ -1106,7 +1114,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
 
     for &b in &order {
         let start = l.vc.insts.len();
-        let bparams: Vec<Value> = f.blocks[b.index()].params.clone();
+        let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
             l.args(&targets);
@@ -2106,7 +2114,7 @@ impl Lower<'_> {
         }
         let src = self.use_val(arg);
         self.push(match op {
-            ConvOp::ToJsInt32 => MInst::FToJsInt32 { dst, src },
+            ConvOp::ToInt32Modulo => MInst::FToInt32Modulo { dst, src },
             ConvOp::Wrap => MInst::Mov {
                 size: Size::S32,
                 dst,

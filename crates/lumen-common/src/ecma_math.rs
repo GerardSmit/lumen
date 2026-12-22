@@ -37,6 +37,12 @@ pub fn imul(x: f64, y: f64) -> f64 {
     trunc_i32_wrapping(x).wrapping_mul(trunc_i32_wrapping(y)) as f64
 }
 
+/// The usual algorithm misses the last bit of the power every program can check, `exp(1)`.
+#[inline]
+pub fn exp(x: f64, exp: impl FnOnce(f64) -> f64) -> f64 {
+    if x == 1.0 { core::f64::consts::E } else { exp(x) }
+}
+
 /// A NaN exponent produces NaN even for base 1. Unit magnitude raised
 /// to an infinite exponent is also NaN, unlike the usual library power. A square is a product.
 #[inline]

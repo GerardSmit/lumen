@@ -7,15 +7,20 @@
 //!   [`host`]; bundled files for an embedder).
 //! - [`Overlay`]: a (read-only) tree layered over another, e.g. an embedded standard library
 //!   over the OS.
+//! - [`Restricted`]: only the paths it is given, of another file system.
+//! - [`Handles`]: descriptors without a path (pipes, sockets) that natives gave to a script.
 //!
 //! Errors are libuv codes ([`FsError`]). Every method has a default that fails with `ENOSYS`,
 //! so a partial backend implements only what it supports.
 
 mod mem;
+mod restricted;
 
 pub use mem::{mem, Backend, MemFs, RemoteEntry, RemoteStat};
+pub use restricted::Restricted;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::errno::FsError;
 use crate::fs::flags::{O_CREAT, O_EXCL, O_TRUNC, O_WRONLY};
@@ -39,6 +44,16 @@ pub trait FileSystem: Send + Sync {
     /// Whether `fd` was handed out by this backend and is still open.
     fn is_open(&self, _fd: i32) -> bool {
         false
+    }
+    /// Takes over `fd`, which a native opened through the operating system (a pipe, a socket),
+    /// so a script can use it by its number. False when this backend cannot hold it.
+    fn adopt(&self, _fd: i32) -> bool {
+        false
+    }
+    /// The operating system's descriptor for `fd`, for calls this interface does not have:
+    /// `None` unless `fd` is open here and the operating system knows it.
+    fn os_fd(&self, _fd: i32) -> Option<i32> {
+        None
     }
     /// Reads into `buf` at `pos`, or at (and advancing) the descriptor's offset when `None`.
     fn read(&self, _fd: i32, _buf: &mut [u8], _pos: Option<u64>) -> R<usize> {
@@ -190,6 +205,13 @@ impl FileSystem for OsFs {
     fn is_open(&self, fd: i32) -> bool {
         os::is_open(fd)
     }
+    fn adopt(&self, _fd: i32) -> bool {
+        true
+    }
+    /// Every number: the process's own descriptors are all this backend's.
+    fn os_fd(&self, fd: i32) -> Option<i32> {
+        Some(fd)
+    }
     fn read(&self, fd: i32, buf: &mut [u8], pos: Option<u64>) -> R<usize> {
         os::read(fd, buf, pos)
     }
@@ -285,6 +307,79 @@ impl FileSystem for OsFs {
     }
     fn chdir(&self, path: &str) -> R<()> {
         crate::proc::chdir(path)
+    }
+}
+
+/// The descriptors a runtime's natives opened outside its file system and gave to scripts with
+/// [`FileSystem::adopt`]. It has no paths: put it over the file system with [`Overlay`].
+#[derive(Default)]
+pub struct Handles(Mutex<HashSet<i32>>);
+
+impl Handles {
+    fn lock(&self) -> MutexGuard<'_, HashSet<i32>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn own(&self, fd: i32) -> R<()> {
+        if self.is_open(fd) {
+            Ok(())
+        } else {
+            Err(FsError("EBADF"))
+        }
+    }
+}
+
+impl FileSystem for Handles {
+    fn close(&self, fd: i32) -> R<()> {
+        // Held until the descriptor is gone, so an `adopt` of the same number waits.
+        let mut open = self.lock();
+        if !open.remove(&fd) {
+            return Err(FsError("EBADF"));
+        }
+        os::close(fd)
+    }
+    fn is_open(&self, fd: i32) -> bool {
+        self.lock().contains(&fd)
+    }
+    fn adopt(&self, fd: i32) -> bool {
+        self.lock().insert(fd);
+        true
+    }
+    fn os_fd(&self, fd: i32) -> Option<i32> {
+        self.is_open(fd).then_some(fd)
+    }
+    fn read(&self, fd: i32, buf: &mut [u8], pos: Option<u64>) -> R<usize> {
+        self.own(fd)?;
+        os::read(fd, buf, pos)
+    }
+    fn write(&self, fd: i32, data: &[u8], pos: Option<u64>) -> R<usize> {
+        self.own(fd)?;
+        os::write(fd, data, pos)
+    }
+    fn lseek(&self, fd: i32, offset: i64, whence: i32) -> R<u64> {
+        self.own(fd)?;
+        os::lseek(fd, offset, whence)
+    }
+    fn dup(&self, fd: i32) -> R<i32> {
+        let mut open = self.lock();
+        if !open.contains(&fd) {
+            return Err(FsError("EBADF"));
+        }
+        let new = os::dup(fd)?;
+        open.insert(new);
+        Ok(new)
+    }
+    fn fstat(&self, fd: i32) -> R<Stat> {
+        self.own(fd)?;
+        os::fstat(fd)
+    }
+    fn ftruncate(&self, fd: i32, len: u64) -> R<()> {
+        self.own(fd)?;
+        os::ftruncate(fd, len)
+    }
+    fn fsync(&self, fd: i32, data_only: bool) -> R<()> {
+        self.own(fd)?;
+        os::fsync(fd, data_only)
     }
 }
 
@@ -434,6 +529,12 @@ impl FileSystem for Overlay {
     }
     fn is_open(&self, fd: i32) -> bool {
         self.upper.is_open(fd) || self.lower.is_open(fd)
+    }
+    fn adopt(&self, fd: i32) -> bool {
+        self.upper.adopt(fd) || self.lower.adopt(fd)
+    }
+    fn os_fd(&self, fd: i32) -> Option<i32> {
+        self.by_fd(fd).os_fd(fd)
     }
     fn read(&self, fd: i32, buf: &mut [u8], pos: Option<u64>) -> R<usize> {
         self.by_fd(fd).read(fd, buf, pos)
@@ -618,6 +719,35 @@ mod tests {
         fs.copy_file("/frozen/lib/a.py", "/copy.py", 0).unwrap();
         assert_eq!(lower.read_file("/copy.py", 0).unwrap(), b"A = 1\n");
         assert_eq!(fs.unlink("/frozen/lib/a.py"), Err(EACCES));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handles_are_only_the_adopted_ones() {
+        let files = MemFs::with_fd_base(1 << 20);
+        let fs = Overlay::new(Arc::new(Handles::default()), Arc::new(files), false);
+        let (r, w) = os::pipe().unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(fs.os_fd(r), None);
+        assert_eq!(fs.write(w, b"x", None), Err(FsError("EBADF")));
+        assert_eq!(fs.close(w), Err(FsError("EBADF")));
+        assert!(fs.adopt(r) && fs.adopt(w));
+        assert_eq!(fs.os_fd(r), Some(r));
+        let copy = fs.dup(w).unwrap();
+        assert_eq!(fs.write(copy, b"hi", None), Ok(2));
+        assert_eq!(fs.read(r, &mut buf, None), Ok(2));
+        for fd in [r, w, copy] {
+            fs.close(fd).unwrap();
+            assert!(!fs.is_open(fd));
+        }
+        // A number the process uses again is not the script's.
+        let (r, w) = os::pipe().unwrap();
+        assert!(!fs.is_open(r) && fs.read(r, &mut buf, None) == Err(FsError("EBADF")));
+        os::close(r).unwrap();
+        os::close(w).unwrap();
+        // A file of the file system has no descriptor of the operating system.
+        let fd = fs.open("/f", O_WRONLY | O_CREAT, 0o644).unwrap();
+        assert!(fs.is_open(fd) && fs.os_fd(fd).is_none());
     }
 
     #[test]

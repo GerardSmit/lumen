@@ -1,5 +1,8 @@
 # RyuJIT: mid-level optimizations, SIMD, tiering and Satori barrier notes
 
+> Research notes on another engine (RyuJIT, Satori). "Recommended lumen pipeline" is what was
+> proposed; the passes that exist are listed in [../ir-optimizer.md](../ir-optimizer.md#passes).
+
 Paths are relative to Satori: J = `src/coreclr/jit`, VM = `src/coreclr/vm`,
 GC = `src/coreclr/gc/satori`.
 

@@ -529,19 +529,19 @@ fn ta_entry(
     let len = fb.load_with(PTR_MEM, entry, g.len, super::mem::taw());
     fb.guard_in_bounds(i, len, miss);
     let store = ta_store(fb, g, entry, miss);
-    let lends = fb.load_with(MemKind::I32, store, g.s_lends, super::mem::tst());
-    let free = cmp_imm(fb, IntCC::Eq, Type::I32, lends, 0);
-    guard(fb, free, miss);
     (entry, i, store)
 }
 
-/// The store of the record `entry`, once it is long enough for the view.
+/// The store of the record `entry`, once it is long enough for the view and not lent.
 fn ta_store(fb: &mut FunctionBuilder, g: &TaGeo, entry: IrValue, miss: Block) -> IrValue {
     let store = fb.load_with(PTR_MEM, entry, g.store, super::mem::taw());
     let end = fb.load_with(PTR_MEM, entry, g.end, super::mem::taw());
     let slen = fb.load_with(PTR_MEM, store, g.s_len, super::mem::tst());
     let long = fb.icmp(IntCC::Uge, slen, end);
     guard(fb, long, miss);
+    let lends = fb.load_with(MemKind::I32, store, g.s_lends, super::mem::tst());
+    let free = cmp_imm(fb, IntCC::Eq, Type::I32, lends, 0);
+    guard(fb, free, miss);
     store
 }
 
@@ -733,7 +733,7 @@ fn ta_put(fb: &mut FunctionBuilder, kind: TaElem, at: IrValue, n: IrValue) {
                 TaElem::I16 | TaElem::U16 => MemKind::I32U16,
                 _ => MemKind::I32,
             };
-            let x = fb.convert(ConvOp::ToJsInt32, Type::I32, n);
+            let x = fb.convert(ConvOp::ToInt32Modulo, Type::I32, n);
             fb.store_with(k, at, x, 0, flags);
         }
     }
@@ -941,7 +941,7 @@ impl PropIc {
 }
 
 /// The [`PropIc`] of a site's cache cells.
-pub(crate) fn prop_ic_cells(cells: &[std::cell::Cell<crate::bytecode::IcState>]) -> Option<PropIc> {
+pub(crate) fn prop_ic_cells<'a>(cells: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>) -> Option<PropIc> {
     let mut ic = PropIc::default();
     for c in cells {
         ic.add(&c.get());
@@ -1874,12 +1874,25 @@ pub(crate) fn global_set(
 /// of an object whose shape does not tell its slots (reading those takes many tests).
 #[cfg(feature = "jit")]
 fn steady(o: &crate::value::Gc, slot: impl FnOnce(&crate::value::Props) -> Option<usize>) -> Option<lumen_vm::bytecode::jit::Steady> {
-    let value = {
+    let slot = {
         let b = o.try_borrow().ok()?;
-        if telling(b.props.shape()) || !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
+        if telling(b.props.shape()) {
             return None;
         }
-        let p = b.props.entry_at(slot(&b.props)?)?;
+        slot(&b.props)?
+    };
+    steady_slot(o, slot)
+}
+
+/// [`steady`] of any such object.
+#[cfg(feature = "jit")]
+pub(crate) fn steady_slot(o: &crate::value::Gc, slot: usize) -> Option<lumen_vm::bytecode::jit::Steady> {
+    let value = {
+        let b = o.try_borrow().ok()?;
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
+            return None;
+        }
+        let p = b.props.entry_at(slot)?;
         if p.accessor() || p.enumerable() {
             return None;
         }

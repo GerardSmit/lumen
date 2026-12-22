@@ -275,7 +275,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
 
     for &b in &order {
         let start = l.vc.insts.len();
-        let bparams: Vec<Value> = f.blocks[b.index()].params.clone();
+        let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
             l.args(&targets);
@@ -1544,7 +1544,7 @@ impl Lower<'_> {
             ConvOp::Uext
             | ConvOp::FromUint
             | ConvOp::ToUint
-            | ConvOp::ToJsInt32
+            | ConvOp::ToInt32Modulo
             | ConvOp::ToSintSat
             | ConvOp::ToUintSat => return Err(format!("x64: {op:?} reached lowering")),
         }

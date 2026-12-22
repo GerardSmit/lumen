@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use lumen_common::limits::InterruptHandle;
+use lumen_os::access::{Access, AccessOptions, Files};
 use lumen_os::sched::Watchdog;
 
 use crate::compile::{self, ErrorKind};
@@ -30,7 +31,14 @@ pub const USAGE: &str = "usage: lumen-gdscript ([--timeout=MS] script.gd | --god
 /// Run the command line `args` (after the executable name) and return the exit status. The
 /// caller provides a large stack (`lumen_os::thread::run_on_main_stack`).
 pub fn run(args: &[String]) -> i32 {
-    let mut args = args;
+    let (access, args) = match AccessOptions::split(args) {
+        Ok(split) => split,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return 2;
+        }
+    };
+    let mut args = args.as_slice();
     let mut timeout_ms = None;
     while let Some(ms) = args.first().and_then(|a| Watchdog::parse_option(a)) {
         match ms {
@@ -49,7 +57,7 @@ pub fn run(args: &[String]) -> i32 {
             let _ = std::io::stdout().flush();
             0
         }
-        [path] if !path.starts_with('-') => run_file(Path::new(path), Watchdog::limit_ms(timeout_ms)),
+        [path] if !path.starts_with('-') => run_file(Path::new(path), Watchdog::limit_ms(timeout_ms), access),
         _ => {
             eprintln!("{USAGE}");
             2
@@ -97,18 +105,19 @@ fn declared_class_name(src: &str) -> Option<String> {
     None
 }
 
-/// Point the runtime's loader at `root` (as `res://`) and register its global classes.
-pub fn setup_project(rt: &mut Runtime, root: &Path) {
+/// Point the runtime's loader at `root` (as `res://`) in `files` and register its global classes.
+pub fn setup_project(rt: &mut Runtime, root_dir: &Path, files: &Files) {
     crate::host::install(rt);
-    let root = root.to_path_buf();
-    for rel in scripts_below(&root) {
-        if let Ok(src) = std::fs::read_to_string(root.join(&rel)) {
+    let (root, files) = (root_dir.to_path_buf(), files.clone());
+    let read = move |rel: &str| String::from_utf8(files.read_file(&root.join(rel).to_string_lossy(), 0).ok()?).ok();
+    for rel in scripts_below(root_dir) {
+        if let Some(src) = read(&rel) {
             if let Some(n) = declared_class_name(&src) {
                 rt.global_scripts.entry(n.into()).or_insert_with(|| rel.clone().into());
             }
         }
     }
-    rt.loader = Some(Box::new(move |p| std::fs::read_to_string(root.join(p)).ok()));
+    rt.loader = Some(Box::new(read));
 }
 
 /// Shared output: `print` and errors go to one buffer, in order.
@@ -132,7 +141,7 @@ fn capture(rt: &mut Runtime) -> Rc<RefCell<String>> {
 /// return what it would write to the `.out` file.
 pub fn godot_test(root: &Path, rel: &str) -> String {
     let mut rt = Runtime::new();
-    setup_project(&mut rt, root);
+    setup_project(&mut rt, root, &Files::host());
     let buf = capture(&mut rt);
     let rel = rel.replace('\\', "/");
     let src = match std::fs::read_to_string(root.join(&rel)) {
@@ -220,10 +229,11 @@ pub fn run_deferred(rt: &mut Runtime) {
 
 /// Run a script file (or an image): instantiate it and call `main()` (or `test()`). With
 /// `timeout_ms`, the run stops once that has passed and exits with [`Watchdog::EXIT_STATUS`].
-pub fn run_file(path: &Path, timeout_ms: Option<u64>) -> i32 {
+pub fn run_file(path: &Path, timeout_ms: Option<u64>, access: Access) -> i32 {
     let mut rt = Runtime::new();
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    setup_project(&mut rt, &dir);
+    setup_project(&mut rt, &dir, access.files());
+    rt.access = access;
     crate::bind::enter(&mut rt);
     let watchdog = timeout_ms.map(|ms| {
         let handle = InterruptHandle::new();
@@ -257,7 +267,8 @@ fn load_and_run(rt: &mut Runtime, path: &Path) -> i32 {
 /// script; `dir` is where scripts the image does not contain load from.
 pub fn run_image(image: &[u8], dir: &Path) -> i32 {
     let mut rt = Runtime::new();
-    setup_project(&mut rt, dir);
+    rt.access = Access::full();
+    setup_project(&mut rt, dir, &Files::host());
     crate::bind::enter(&mut rt);
     run_loaded_image(&mut rt, image)
 }

@@ -159,7 +159,7 @@ fn prologue(unit: &mut Unit) -> R<FuncId> {
 #[cfg(feature = "aot-dynamic")]
 /// `require(name)`: the native module `name` the embedder registers, as a table of its functions.
 fn require_body() -> R<Function> {
-    const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "luau", records: abi::MAP, camel: false };
+    const BINDING: lumen_vm::ir::Binding = lumen_vm::ir::Binding { host: "luau", records: abi::MAP, camel: false, exact_doubles: false };
     let mut b = Builder::new("require", 1);
     let module = b.reg();
     b.bound_module_of(module, 0, BINDING);

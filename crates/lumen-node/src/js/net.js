@@ -358,6 +358,7 @@ function errnoOf(error) {
     const errno = __uvCodes().get(code);
     if (errno !== undefined) return errno;
     if (code === "ENOTFOUND") return __uvCodes().get("EAI_NONAME");
+    if (code === "ERR_ACCESS_DENIED") return __uvCodes().get("EACCES");
   }
   return uvBinding.UV_UNKNOWN;
 }
@@ -604,7 +605,11 @@ class StreamHandle {
     if (this._id !== null) {
       // A socket whose descriptor went to another process (child_process handle passing) lives
       // on there: closing this copy must not shut the connection down.
-      const closeNative = (id) => (this._sent ? __net.release(id) : __net.close(id));
+      const closeNative = (id) => {
+        if (this._sent) __net.release(id);
+        else if (this._resetting) __net.reset(id);
+        else __net.close(id);
+      };
       if (this._writeQueue.length !== 0 && !this._resetting) {
         // libuv writes what it can synchronously (uv_try_write) before a close, so a response
         // written just before destroy() still reaches the peer: let queued writes finish first.
@@ -669,20 +674,24 @@ class StreamHandle {
   }
 
   _connectWith(req, start) {
-    start(
-      (...desc) => {
-        if (this._closed) {
-          __net.close(desc[0]);
-          return;
-        }
-        this._adopt(desc);
-        req.oncomplete(0, this, req, true, true);
-      },
-      (error) => {
-        if (this._closed) return;
-        req.oncomplete(errnoOf(error), this, req, false, false);
-      },
-    );
+    try {
+      start(
+        (...desc) => {
+          if (this._closed) {
+            __net.close(desc[0]);
+            return;
+          }
+          this._adopt(desc);
+          req.oncomplete(0, this, req, true, true);
+        },
+        (error) => {
+          if (this._closed) return;
+          req.oncomplete(errnoOf(error), this, req, false, false);
+        },
+      );
+    } catch (error) {
+      return errnoOf(error);
+    }
     return 0;
   }
 
@@ -1284,7 +1293,7 @@ class QueryReqWrap {}
 
 // libuv's EAI_* code (a native op's `code`) as the negative number `dnsException` expects.
 function gaiErrno(error) {
-  const code = error && error.code;
+  const code = error && error.code === "ERR_ACCESS_DENIED" ? "EACCES" : error && error.code;
   const errno = typeof code === "string" ? __uvCodes().get(code) : undefined;
   return errno === undefined ? __uvCodes().get("EAI_FAIL") : errno;
 }

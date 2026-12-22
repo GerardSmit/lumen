@@ -21,11 +21,12 @@ use lumen_vm::ir::encode::{self, Out, Placed, Target};
 use lumen_vm::ir::{Arith, Compare, Const, FuncId, Function, Inst, Library, Module, Op, Position, Reg, Results, Rules, Spread};
 
 use super::function::Compiler;
-use super::runtime::{code, Native, INIT};
+use super::runtime::{code, Native};
 use super::scope::lexical_names;
-use super::{rules, scan, Lowered, ModuleInfo, Program};
+use super::suspend::{IrCoro, Kind};
+use super::{rules, scan, Lowered, ModuleInfo, Program, IMPORT};
 use crate::ast::{self, Expr, Stmt, NO_POS};
-use crate::bytecode::shared::{extension as ext, Data, IrFunction, JsLang, Mark, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+use crate::bytecode::shared::{extension as ext, Data, IrFunction, JsLang, Mark, OwnKey, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 use crate::bytecode::{Chunk, IrFrame, IrRef};
 use crate::interpreter::{collect_hoist_ops, hoisted_names, Abrupt, Interp};
 use crate::value::Value;
@@ -70,7 +71,7 @@ fn top_names(body: &[Stmt], strict: bool) -> Vec<String> {
 /// The chunk of `alone` starts without a closure, so its caller can give it one.
 pub(crate) fn compile(
     i: &Interp, body: &[Stmt], strict: bool, module: bool, alone: Option<&Rc<ast::Function>>,
-) -> Result<(Rc<Proto<JsLang>>, Vec<&'static str>), String> {
+) -> Result<Rc<Proto<JsLang>>, String> {
     let strict = module || strict || directive(body);
     if !module && body.iter().any(|s| matches!(s, Stmt::Import(_) | Stmt::ExportDecl(_) | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } | Stmt::ExportDefault(_))) {
         return Err("a module".into());
@@ -109,7 +110,7 @@ pub(crate) fn compile(
     let mut c = Compiler::new(&program, &facts);
     c.completes = true;
     c.debug = i.vm_shared.debug.attached();
-    let main = c.module("<script>", &lowered[0].body, strict, false)?;
+    let main = c.module("<script>", &lowered[0].body, strict, module && ast::waits(body))?;
     let functions = std::mem::take(&mut c.functions);
     let sources = std::mem::take(&mut c.sources);
     let arguments = std::mem::take(&mut c.arguments);
@@ -131,13 +132,7 @@ pub(crate) fn compile(
         layouts.insert(f.origin, layout);
     }
     let mut symbols = BTreeMap::new();
-    let mut helpers = Vec::new();
     for inst in module.functions.iter().flat_map(|f| &f.code) {
-        if let Op::GetGlobal { name: Const::Text(name), .. } = &inst.op {
-            if let Some(&(helper, _)) = super::library::HELPERS.iter().find(|(h, _)| h.as_bytes() == name.as_slice()) {
-                if !helpers.contains(&helper) { helpers.push(helper); }
-            }
-        }
         if let Op::Const { value: Const::Symbol(name), .. } = &inst.op {
             let key = std::str::from_utf8(name).ok().and_then(|n| n.strip_prefix("Symbol."));
             let symbol = key.and_then(|k| crate::builtins::well_known_key(i, k)).and_then(|k| i.sym_from_key(&k));
@@ -147,37 +142,13 @@ pub(crate) fn compile(
     let open = alone.and_then(|f| sources.iter().find(|(_, s)| Rc::ptr_eq(s, f)).map(|(&id, _)| id));
     let target = Bytecode { id: next_id(), sources, layouts, refs: RefCell::default(), symbols, open };
     let protos: Vec<Rc<Proto<JsLang>>> = encode::module(&mut module, &target)?;
-    let main = protos.get(module.init[0]).cloned().ok_or("a script without a main function")?;
-    Ok((main, helpers))
-}
-
-/// Defines the helpers the script calls that the global object does not have yet, from the parts of
-/// the library that define them.
-fn install(i: &mut Interp, helpers: &[&'static str]) -> Result<(), Value> {
-    let global = i.global_this_value();
-    let mut parts: Vec<&str> = Vec::new();
-    for name in helpers {
-        if !matches!(i.get_member(&global, name).map_err(crate::interpreter::abrupt_value)?, Value::Undefined) { continue; }
-        let Some(&(_, trigger)) = super::library::HELPERS.iter().find(|(h, _)| h == name) else { continue };
-        if !parts.contains(&trigger) { parts.push(trigger); }
-    }
-    let env = i.global_env.clone();
-    for trigger in parts {
-        let Some(code) = super::library::part(trigger) else { continue };
-        let code = format!("(function (__host) {{\n{code}\n}})({{ globals: function () {{ return globalThis; }} }});");
-        i.perform_eval(&code, &env, false).map_err(crate::interpreter::abrupt_value)?;
-    }
-    Ok(())
+    protos.get(module.init[0]).cloned().ok_or_else(|| "a script without a main function".into())
 }
 
 /// Run a classic script through Lumen IR. None when the target cannot write it: the caller keeps the
 /// old compiler for it. `LUMEN_IR_LOG` says why.
 pub(crate) fn run_script(i: &mut Interp, body: &[Stmt]) -> Option<Result<Value, Value>> {
     let proto = prepare(i, body, false)?;
-    let proto = match proto {
-        Ok(proto) => proto,
-        Err(e) => return Some(Err(e)),
-    };
     let closure = adopt(i, proto);
     let env = i.global_env.clone();
     let this = i.global_this_value();
@@ -191,10 +162,7 @@ pub(crate) fn run_script(i: &mut Interp, body: &[Stmt]) -> Option<Result<Value, 
 /// Run the body of a linked module through Lumen IR in its environment, as [`run_script`] runs a
 /// script.
 pub(crate) fn run_module(i: &mut Interp, body: &[Stmt], env: &crate::interpreter::Env) -> Option<Result<(), Value>> {
-    let proto = match prepare(i, body, true)? {
-        Ok(proto) => proto,
-        Err(e) => return Some(Err(e)),
-    };
+    let proto = prepare(i, body, true)?;
     let closure = adopt(i, proto);
     Some(match crate::bytecode::shared::run_main(i, &closure, env, Value::Undefined) {
         Ok(_) => Ok(()),
@@ -203,18 +171,25 @@ pub(crate) fn run_module(i: &mut Interp, body: &[Stmt], env: &crate::interpreter
     })
 }
 
+/// The body of a linked module with a top-level `await`, parked before its first instruction, as
+/// [`run_module`] runs one that awaits nothing.
+pub(crate) fn suspend_module(i: &mut Interp, body: &[Stmt], env: &crate::interpreter::Env) -> Option<Result<IrCoro, Abrupt>> {
+    let proto = prepare(i, body, true)?;
+    let closure = Rc::new(adopt(i, proto));
+    Some(IrCoro::new(i, closure, env.clone(), Value::Undefined, &[], Kind { strict: true, async_generator: false }))
+}
+
 /// The chunk of a function the tree-walker made, from source text run as code or in a program the
 /// bytecode route declined, written through Lumen IR. Its free names resolve through the
 /// environment it runs in. None for a function only the tree-walker runs: an arrow or a method,
 /// whose `this` and home object come from around it, or a body the target cannot write.
 pub(crate) fn compile_function(i: &Interp, func: &Rc<ast::Function>) -> Option<Rc<Chunk>> {
     // Lumen IR keeps no activations that the legacy `f.arguments` and `f.caller` could read.
-    let reflected = !func.is_strict && crate::bytecode::reflect::enabled();
-    if func.is_arrow || func.is_method || reflected || func.ensure_body().is_err() {
+    if func.is_arrow || func.is_method || crate::bytecode::reflect::records(func) || func.ensure_body().is_err() {
         return None;
     }
     let body = [Stmt::Expr(Expr::Func(func.clone()))];
-    let (main, helpers) = match compile(i, &body, func.is_strict, false, Some(func)) {
+    let main = match compile(i, &body, func.is_strict, false, Some(func)) {
         Ok(done) => done,
         Err(why) => {
             if std::env::var_os("LUMEN_IR_LOG").is_some() {
@@ -224,7 +199,7 @@ pub(crate) fn compile_function(i: &Interp, func: &Rc<ast::Function>) -> Option<R
         }
     };
     let proto = main.protos.first()?.clone();
-    if !helpers.is_empty() || proto.nupvals != 0 {
+    if proto.nupvals != 0 {
         return None;
     }
     let chunk = proto.data.ir.as_ref()?.chunk.clone();
@@ -242,11 +217,10 @@ fn adopt(i: &mut Interp, proto: Rc<Proto<JsLang>>) -> Closure<JsLang> {
     closure
 }
 
-/// The main function of a body with the helpers it calls installed. None when the target cannot
-/// write it.
-fn prepare(i: &mut Interp, body: &[Stmt], module: bool) -> Option<Result<Rc<Proto<JsLang>>, Value>> {
+/// The main function of a body. None when the target cannot write it.
+fn prepare(i: &Interp, body: &[Stmt], module: bool) -> Option<Rc<Proto<JsLang>>> {
     match compile(i, body, i.strict, module, None) {
-        Ok((proto, helpers)) => Some(install(i, &helpers).map(|()| proto)),
+        Ok(proto) => Some(proto),
         Err(why) => {
             if std::env::var_os("LUMEN_IR_LOG").is_some() {
                 let what = if module { "module" } else { "script" };
@@ -415,6 +389,7 @@ struct Refs {
     /// By instruction: arithmetic with update semantics, by the word after it.
     marks: BTreeMap<usize, (usize, Mark)>,
     templates: Vec<Template>,
+    own_keys: u32,
 }
 
 impl Refs {
@@ -500,21 +475,9 @@ fn offset(at: Position) -> u32 {
 }
 
 impl Bytecode {
-    /// The property key a text of the frontend spells: its constructor and private names become keys
-    /// of the interpreter that no script can write.
-    fn key(&self, text: &str) -> String {
-        if text == "\0init" {
-            return INIT.to_string();
-        }
-        match text.strip_prefix('\0').and_then(|t| t.split_once('\u{1}')) {
-            Some((name, serial)) => format!("#{}\u{1}{}.{serial}", name.trim_start_matches('#'), self.id),
-            None => text.to_string(),
-        }
-    }
-
     fn text(&self, c: &Const) -> Option<String> {
         match c {
-            Const::Text(t) => Some(self.key(&String::from_utf8_lossy(t))),
+            Const::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
             _ => None,
         }
     }
@@ -573,6 +536,16 @@ impl Bytecode {
         templates.len() as u32 - 1
     }
 
+    /// The aux word of an instruction that works on an entry of an object itself.
+    fn own_site(&self, function: &Function, out: &mut Out<'_, JsLang>) -> Option<u32> {
+        let mut all = self.refs.borrow_mut();
+        let keys = &mut all.entry(function.origin).or_default().own_keys;
+        let key = u16::try_from(*keys).ok()?;
+        let site = u16::try_from(out.site()).ok()?;
+        *keys += 1;
+        Some(u32::from(site) << 16 | u32::from(key))
+    }
+
     fn mark(&self, function: &Function, at: usize, after: usize, mark: Mark) {
         self.refs.borrow_mut().entry(function.origin).or_default().marks.insert(at, (after, mark));
     }
@@ -621,10 +594,9 @@ impl Target<JsLang> for Bytecode {
         !matches!(op, Compare::Eq | Compare::Ne | Compare::Same | Compare::Strict)
     }
 
-    fn takes(&self, f: &Function, op: &Op) -> bool {
+    fn takes(&self, _: &Function, op: &Op) -> bool {
         match op {
             Op::GetField { .. } | Op::SetField { .. } | Op::GetGlobal { .. } | Op::SetGlobal { .. } | Op::Increment { .. } | Op::Yield { .. } => true,
-            Op::Return { .. } => f.traits.generator && f.traits.asynchronous,
             _ => false,
         }
     }
@@ -633,6 +605,7 @@ impl Target<JsLang> for Bytecode {
         let f = &module.functions[function];
         let mut refs = self.refs.borrow_mut().remove(&f.origin).unwrap_or_default();
         let templates = std::mem::take(&mut refs.templates).into_boxed_slice();
+        let own_keys = (0..refs.own_keys).map(|_| OwnKey::default()).collect();
         let layout = self.layouts.get(&f.origin).copied().unwrap_or_default();
         let place = |at: usize, words: usize| placed.main.get(at).map(|&pc| pc + words);
         let mut calls = vec![u32::MAX; placed.end + 1];
@@ -694,16 +667,22 @@ impl Target<JsLang> for Bytecode {
         if f.traits.primed {
             flags |= FN_PRIMED;
         }
-        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice(), templates }, flags, calls, marks)
+        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice(), templates, own_keys }, flags, calls, marks)
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, JsLang>) -> Result<bool, String> {
         let at = out.origin();
-        let suspends_async = function.traits.asynchronous;
         match op {
             Op::GetField { dst, on, name, .. } => {
                 let k = self.field(function, name, out)?;
                 out.keyed(B::GetField, byte(*dst)?, byte(*on)?, k);
+            }
+            Op::SetField { on, name, src } if out.own_rules().is_some_and(|r| !r.has(Rules::IGNORED_WRITES)) => {
+                let k = out.constant(name)?;
+                put(out, code::SET_STRICT, (byte(*on)?, 0, byte(*src)?), k);
+            }
+            Op::SetIndex { on, key, src } if out.own_rules().is_some_and(|r| !r.has(Rules::IGNORED_WRITES)) => {
+                put(out, code::SET_STRICT, (byte(*on)?, byte(*key)?, byte(*src)?), code::IN_REGISTER);
             }
             Op::SetField { on, name, src } => {
                 let k = self.field(function, name, out)?;
@@ -711,7 +690,13 @@ impl Target<JsLang> for Bytecode {
             }
             Op::GetGlobal { dst, name, optional } => {
                 let text = self.text(name).ok_or("a global without a name")?;
-                if text.starts_with('%') {
+                if let Some(at) = super::library::HELPERS.iter().position(|(helper, _)| *helper == text) {
+                    put(out, code::GET_HELPER, (byte(*dst)?, 0, 0), at as u32);
+                } else if text == IMPORT {
+                    put(out, code::IMPORT, (byte(*dst)?, 0, 0), 0);
+                } else if text.starts_with("%importmeta") {
+                    put(out, code::IMPORT_META, (byte(*dst)?, 0, 0), 0);
+                } else if text.starts_with('%') {
                     let k = out.constant(&Const::from(self.hidden(&text)))?;
                     put(out, code::GET_HIDDEN, (byte(*dst)?, 0, 0), k);
                 } else if *optional {
@@ -806,6 +791,15 @@ impl Target<JsLang> for Bytecode {
             Op::Fail { code: why } => put(out, code::FAIL, (0, 0, 0), *why),
             Op::Library { dst, id, args } => {
                 let native = Native::of(*id).ok_or("a runtime function the interpreter does not have")?;
+                let cached = match native {
+                    Native::GetOwn => Some(code::GET_OWN),
+                    Native::SetOwn => Some(code::SET_OWN),
+                    _ => None,
+                };
+                if let Some((op, aux)) = cached.and_then(|op| Some((op, self.own_site(function, out)?))) {
+                    put(out, op, (byte(*dst)?, first(args)?, 0), aux);
+                    return Ok(true);
+                }
                 put(out, code::NATIVE, (byte(*dst)?, first(args)?, size(args.len())?), native as u32);
                 if matches!(native, Native::ApplyWithReceiver) {
                     self.site(function, at, false, 0);
@@ -858,10 +852,10 @@ impl Target<JsLang> for Bytecode {
                     return Err("the arguments of a call are not behind its callee".into());
                 }
                 let (a, b) = (byte(*callee)?, if args.open { 0 } else { count(args.regs.len())? });
-                out.abc(B::TailCall, a, b, 0);
+                out.abc(B::Call, a, b, 2);
                 self.site(function, at, false, 0);
-                // Where the frame stays after all, the call returns here.
-                out.abc(B::Return, a, 0, 0);
+                // Marked, as the call may replace the frame.
+                out.abc(B::Return, a, 2, 1);
             }
             Op::Construct { dst, class, args } => {
                 if !behind(*class, args) {
@@ -898,12 +892,24 @@ impl Target<JsLang> for Bytecode {
             Op::Unpack { first: to, count: n, src, how: Spread::Pad } => {
                 put(out, code::UNPACK, (byte(*to)?, byte(*src)?, size(*n)?), 0);
             }
-            Op::Await { dst, src } => put(out, code::AWAIT, (byte(*dst)?, byte(*src)?, 0), 0),
+            Op::Await { dst, src } => {
+                let (to, from) = (byte(*dst)?, byte(*src)?);
+                let called = match (out.previous(), out.unplaced()) {
+                    (Some(Op::Call { results: Results::To { first, count: 1 }, .. }), Op::Await { src, .. }) => {
+                        first == src && (to == from || !out.kept(from))
+                    }
+                    _ => false,
+                };
+                put(out, code::AWAIT, (to, from, u8::from(called)), 0);
+            }
             Op::Delegate { dst, src } => {
-                if suspends_async {
-                    return Err("yield* in an asynchronous generator".into());
-                }
                 let t = out.temp()?;
+                if function.traits.asynchronous {
+                    put(out, code::ITERATE_ASYNC, (t, byte(*src)?, 0), 0);
+                    out.abc(B::LoadNil, byte(*dst)?, 0, 0);
+                    put(out, code::DELEGATE_ASYNC, (byte(*dst)?, t, 0), 0);
+                    return Ok(true);
+                }
                 put(out, code::ITERATE, (t, byte(*src)?, 1), 0);
                 put(out, code::DELEGATE, (byte(*dst)?, t, 0), 0);
             }
@@ -929,7 +935,6 @@ impl Target<JsLang> for Bytecode {
                 let Results::To { first: back, count: n } = results else { return Err("a yield with open results".into()) };
                 let t = out.temp()?;
                 match values.regs.first() {
-                    Some(&v) if suspends_async => put(out, code::AWAIT, (t, byte(v)?, 0), 0),
                     Some(&v) => {
                         out.abc(B::Move, t, byte(v)?, 0);
                     }
@@ -940,21 +945,6 @@ impl Target<JsLang> for Bytecode {
                 out.abc(B::Yield, t, 2, count(*n)?);
                 if *n > 0 {
                     out.abc(B::Move, byte(*back)?, t, 0);
-                }
-            }
-            Op::Return { values } => {
-                if values.open || values.regs.len() > 1 {
-                    return Err("a return of several values".into());
-                }
-                match values.regs.first() {
-                    Some(&v) => {
-                        let t = out.temp()?;
-                        put(out, code::AWAIT, (t, byte(v)?, 0), 0);
-                        out.abc(B::Return, t, 2, 0);
-                    }
-                    None => {
-                        out.abc(B::Return, 0, 1, 0);
-                    }
                 }
             }
             Op::Reached => {}

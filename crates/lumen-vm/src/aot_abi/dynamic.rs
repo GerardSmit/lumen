@@ -942,6 +942,8 @@ pub const MSG_PRIVATE_GET: u32 = 52;
 pub const MSG_PRIVATE_SET: u32 = 53;
 /// A variable that was read before anything set it. Operand: its name.
 pub const MSG_UNSET: u32 = 54;
+/// An integer result of a native function that a double may not hold exactly. Operand: the integer.
+pub const MSG_INEXACT_INTEGER: u32 = 55;
 /// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
 pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.
@@ -1584,6 +1586,39 @@ intrinsics! {
     /// (target, key, descriptor): define an own data or accessor property
     /// without going through a setter inherited from the prototype.
     DefineProperty = 613;
+    /// `(object, key, cell)`: the element `key` of `object` and the captured variable in `cell` are one
+    /// from here on, until the element is removed or defined again.
+    ShareElement = 614;
+    /// `(cell, receiver, value)`: what storing into such an element runs.
+    ShareStore = 615;
+    /// `(name)`: whether there is a global variable of that name.
+    HasGlobal = 616;
+    /// `(object, key)`: the plain entry of the object itself. Raises TYPE when it has none.
+    GetOwn = 617;
+    /// `(object, key, value)`: replaces the plain entry of the object itself, also when it is frozen.
+    /// Raises TYPE when it has none.
+    SetOwn = 618;
+    /// `(object, key, value)`: gives the object an entry of its own that enumeration skips. Raises TYPE
+    /// when it has one already or takes no more fields.
+    AddOwn = 619;
+    /// `(value)`: the object that a value stands for where only an object will do. Raises TYPE for
+    /// nil and null.
+    ToObject = 620;
+    /// `(error)`: whether what a handler received is no error but the end of a suspended function that
+    /// is being closed.
+    IsClosing = 621;
+    /// `(object, key, receiver)`: the field of `object`, whose getter works on `receiver`. What
+    /// [`crate::ir::Op::GetParent`] does for a parent that was looked up before.
+    GetFieldFor = 622;
+    /// `(function, key)`: the function, which gets the name that `key` spells unless it has one.
+    NameFunction = 623;
+    /// `(name, function)`: give the global `name` the function a declaration made. A function the host
+    /// gave out for it before the program ran becomes the same as this one.
+    DeclareFunction = 624;
+    /// `(object, key)`: what the object itself has under `key`, without running a getter: a list of
+    /// whether enumeration sees it and its value, or of that, its getter and its setter. NIL when it
+    /// has nothing there.
+    OwnEntry = 625;
     /// `(object, name)`: the field by the default procedure of FIELD_ROLES (members found on
     /// prototypes apply, `FieldRead` and the missing-field hook do not). Raises MISSING_FIELD.
     FieldGet = 660;
@@ -2310,12 +2345,14 @@ intrinsics! {
     TextFindFolded = 896;
     /// `(text, sep, limit)`: as `TextSplit`, where the limit counts splits rather than pieces.
     TextSplitMax = 897;
-    /// `(name, host, record kind, camel)`: the object of the native module `name` the embedder
+    /// `(name, host, record kind, camel, exact doubles)`: the object of the native module `name` the embedder
     /// registered (`lumen_bind` `#[module]`, feature `aot-bind`), or NIL when there is none.
     /// `host` is the `lumen_bind` host name its `only`, `skip` and `rename` lists use. Records
     /// come back as tables of `record kind`, and are read from those, OBJECT and VALUE tables.
     /// VALUE records keep their fields as elements, in declaration order.
-    /// `camel` is true where members and record fields are spelled in camelCase.
+    /// `camel` is true where members and record fields are spelled in camelCase. With `exact doubles`
+    /// integer results are doubles, and one that a double may not hold exactly raises DOMAIN
+    /// ([`MSG_INEXACT_INTEGER`]).
     BoundModule = 904;
 }
 
@@ -2477,7 +2514,7 @@ pub(crate) fn declared_type_name<T>(kind: u8, tag: u32, named: impl Fn(u8) -> Op
 
 /// Hook names are resolved by role. A frontend maps its spelling of a role
 /// (a metamethod, dunder or well-known method) to one of these.
-pub const HOOKS: usize = 62;
+pub const HOOKS: usize = 63;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hook {
@@ -2542,8 +2579,11 @@ pub enum Hook {
     IterateAsync,
     /// The name of a global function that answers the read of a field which nothing else has: `(object, name)`.
     Absent,
+    /// An error sent to an iterator that something delegates to: `role(object, error)`, answered as `Next`
+    /// is. Where a language names it, an iterator without it is closed and the delegation fails.
+    Throw,
 }
-const _: () = assert!(Hook::Absent as usize + 1 == HOOKS);
+const _: () = assert!(Hook::Throw as usize + 1 == HOOKS);
 // A table keeps the hooks it lacks as one bit each.
 const _: () = assert!(HOOKS <= 64);
 

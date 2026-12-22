@@ -261,7 +261,7 @@ pub fn convert(op: ConvOp, from: Type, to: Type, a: u64) -> Option<u64> {
                 _ => unreachable!(),
             }
         }
-        ToJsInt32 => lumen_common::float::trunc_i32_wrapping(f64::from_bits(a)) as u32 as u64,
+        ToInt32Modulo => lumen_common::float::trunc_i32_wrapping(f64::from_bits(a)) as u32 as u64,
         ToSint | ToUint | ToSintSat | ToUintSat | ToSintAny => {
             let x = fl(a);
             let signed = matches!(op, ToSint | ToSintSat | ToSintAny);

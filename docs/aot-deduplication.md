@@ -1,6 +1,9 @@
 # Sharing code and data in Lumen AOT builds
 
-Design proposal · 17 December 2026 · [Portable runtime](portable-runtime.md) · [Test instructions](../examples/console-gc/dedup/README.md)
+Design proposal · 17 December 2026 · [Portable runtime](portable-runtime.md)
+
+This is a proposal. No sharing pass exists. The probe results below are records of runs made on
+17 December 2026. Their scripts and fixtures are no longer in the repository.
 
 ## Decision and scope
 
@@ -13,13 +16,12 @@ image before enabling any policy by default.
 
 Lumen owns compilation, managed identity, runtime helpers and link requirements.
 Ember supplies its own entry points, native imports, asset packaging and
-budgets. Console code in Lumen remains test-only. Hosted assembly loading has
-one independent memory fix below. JIT code caches, bytecode compression,
+budgets. Console code in Lumen remains test-only. JIT code caches, bytecode compression,
 cross-process sharing and game asset deduplication are outside this change.
 
 ## What the current probes establish
 
-The [runner](../examples/console-gc/dedup.py) exercised ARM946E-S code under
+The runner exercised ARM946E-S code under
 CPU emulation. LLVM 19 produced bitcode, llvmlite LLVM 22 emitted objects
 and LLD 18 linked them. All four requested Lumen levels gave these results.
 The runner selects LLVM speed for Fast, Balanced and Speed and LLVM size for
@@ -43,7 +45,7 @@ do not establish general metadata trimming.
 
 ### MergeFunctions experiment · 17 December 2026
 
-The [DS experiment](../examples/console-gc/mergefunc.py) found no `mergefunc`
+The DS experiment found no `mergefunc`
 in the LLVM 18 and 19 default O3 or Oz pipeline listings. Explicitly adding
 the pass after combining exports gave no public savings while Lumen's
 per-function section names were present. LLVM's [function comparator](https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-19.1.1/llvm/lib/Transforms/Utils/FunctionComparator.cpp)
@@ -75,8 +77,8 @@ It does not establish safety for arbitrary modules or a default policy.
 
 ### 0. Make the evidence reproducible
 
-Extend the existing runner before using it as a gate. Keep both report files
-and add a schema version. Record the source revision and dirty fingerprint,
+Write a runner before using it as a gate. Give its report files
+a schema version. Record the source revision and dirty fingerprint,
 compiler and fixture digests, target triple, CPU, ABI, feature set, linker,
 actual pass pipeline and options. Distinguish unsupported, untested, wrong
 result, tool error, verified sharing and verified distinctness. A rejection
@@ -117,16 +119,18 @@ harness. Preserve the existing fixtures as historical comparisons.
    already meets the goals, skip the custom body pass. Proceed to the program
    builder only with a documented missed opportunity, such as a recurring
    private body lost before linking or target-neutral work repeated per export.
-   If there are no profitable candidates, stop after reporting and the loader
-   fix. Graph work can still proceed for independently measured trimming wins.
+   If there are no profitable candidates, stop after reporting. Graph work can
+   still proceed for independently measured trimming wins.
 
 ### 2. Establish the program graph and roots
 
-The [CLI program driver](../crates/lumen-cli/src/llvm/program.rs) identifies
-sources by canonical path, compiles each export, links the LLVM units and
-defines start in language order. Preserve this order. A copy at another
-path may have distinct observable state. Model source instance, logical
-function, implementation body and final entry symbol as separate IDs.
+The [CLI LLVM driver](../crates/lumen-cli/src/llvm.rs) compiles one entry. The
+frontend translates the program into one [Lumen IR](lumen-ir.md) module and the
+[shared lowering](../crates/lumen-vm/src/bytecode/jit/llvm/dynamic/program.rs)
+writes one LLVM module. Preserve the program's initialization order. A copy of a
+source at another path may have distinct observable state. Model source
+instance, logical function, implementation body and final entry symbol as
+separate IDs.
 
 Use one compilation-scoped registry. Let each frontend provide module and
 instantiation identity, typed edges and root reasons. Reuse an existing
@@ -147,22 +151,11 @@ requirements and feature manifest from live code. Retain linker section GC.
 
 ### 3. Share eligible bodies once across frontends
 
-Only if phase 0a calls for a custom pass, at the
-[VM to LLVM boundary](../crates/lumen-vm/src/bytecode/jit/llvm.rs),
-retain eligible optimized [IR functions](../crates/lumen-codegen/src/ir.rs)
-until program-wide comparison. Collect module-local IDs and fixups before
-calling define_local. The current per-unit LLVM link step cannot recover
-discarded Lumen IR. Keep a streaming fallback for ineligible units and
-single-export compilation.
-
-Start at the kernel graph.
-It currently defines locals immediately. Have them feed one program builder
-that allocates local IDs across units, remaps calls and emits one LLVM module
-for an eligible group before invoking the optimizer. The current CLI calls
-`Compiler::finish` per unit and the linker rejects symbol conflicts. Merely
-renaming two private functions to the same spelling will not share them.
-Audit the existing hosted `hash_body` traversal for reuse. Its raw IDs are
-local to a compilation and a cache hit cannot prove body equivalence.
+Only if phase 0a calls for a custom pass, compare the functions of the
+program's [Lumen IR](lumen-ir.md) module before the
+[VM to LLVM lowering](../crates/lumen-vm/src/bytecode/jit/llvm.rs) defines their
+[IR functions](../crates/lumen-codegen/src/ir.rs). Keep a fallback for
+ineligible functions. A matching hash cannot prove body equivalence.
 
 Initially exclude recursive groups, indirect calls,
 address escapes, mutable globals, managed references, trapping instructions,
@@ -267,7 +260,7 @@ Keep host compiler cost separate from target cost.
 
 | Batch | Evidence required before promotion |
 |---|---|
-| Loader and reporting | Duplicate buffers released, context isolation intact, malformed input rejected, stable reports, report-only output unchanged. |
+| Reporting | Stable reports, report-only output unchanged. |
 | Graph and private folding | Same results with sharing off and on. One proven private body, distinct controls, preserved entry identities and no missing live imports. Test duplicate paths, diamonds, cycles, forced hash collisions and input order permutations that preserve initialization. |
 | Language coverage | JS and TS closures with independent captures, live module bindings and distinct function objects. Pascal, GDScript, Python, Lua and Luau numeric pairs through the same shared pass. Track unsupported features explicitly. |
 | Data and generics | Live and dead metadata controls, independent mutation, GC during calls, distinct generic statics and correct reflection results. A rejection never counts as sharing. |
@@ -315,7 +308,7 @@ unique controls. Require zero semantic regressions and reproducible evidence
 of net savings before changing defaults. If a target grows or regresses,
 disable the responsible transformation there and retain the evidence.
 
-Land harness and loader changes independently, then any justified graph,
+Land harness changes independently, then any justified graph,
 body sharing and pooling work. Keep generic research independent of rollout.
 Give each shared interface
 one owner. No phase requires a second runtime, a per-language optimizer or

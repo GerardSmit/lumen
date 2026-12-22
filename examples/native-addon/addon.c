@@ -26,6 +26,23 @@ extern napi_status napi_throw_error(napi_env, const char *, const char *);
 
 #define NAPI_AUTO_LENGTH ((size_t)-1)
 
+#ifdef _WIN32
+// Windows addons import from `node.exe`. This hook, which node-gyp adds to every addon, answers the
+// first use of that import with the executable that runs, whatever its name is.
+#include <windows.h>
+#include <delayimp.h>
+
+static FARPROC WINAPI load_host(unsigned event, PDelayLoadInfo info) {
+  if (event == dliNotePreLoadLibrary && _stricmp(info->szDll, "node.exe") == 0)
+    return (FARPROC)GetModuleHandleW(NULL);
+  return NULL;
+}
+const PfnDliHook __pfnDliNotifyHook2 = load_host;
+
+__declspec(dllexport)
+#endif
+napi_value napi_register_module_v1(napi_env env, napi_value exports);
+
 static napi_value hello(napi_env env, napi_callback_info info) {
   napi_value s;
   napi_create_string_utf8(env, "world from native code", NAPI_AUTO_LENGTH, &s);

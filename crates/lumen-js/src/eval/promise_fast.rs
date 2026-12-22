@@ -414,8 +414,8 @@ impl Interp {
         let res = Object::new_inline_copy(Some(self.function_proto.clone()), props);
         let rej = Object::new_inline_copy(Some(self.function_proto.clone()), props);
         drop(c);
-        res.borrow_mut().call = Callable::Resolver(cell.clone(), true);
-        rej.borrow_mut().call = Callable::Resolver(cell, false);
+        res.borrow_mut().call = Callable::Resolver(true, cell.clone());
+        rej.borrow_mut().call = Callable::Resolver(false, cell);
         (Value::Obj(res), Value::Obj(rej))
     }
 
@@ -697,6 +697,22 @@ impl Interp {
     fn proto_ctor_is_intrinsic(&self, intr: &PromiseIntr) -> bool {
         matches!(intr.proto.borrow().props.get("constructor"),
             Some(c) if !c.accessor() && matches!(c.value(), Value::Obj(f) if Gc::ptr_eq(&f, &intr.ctor)))
+    }
+
+    /// The call of `callee` that starts now is awaited right away and nothing else sees its promise.
+    #[inline]
+    #[cfg(feature = "compiler")]
+    pub(crate) fn note_await_call(&self, callee: &Value) {
+        if let Value::Obj(o) = callee {
+            self.lang.promise.await_call.set((Gc::as_ptr(o) as usize, self.depth + 1));
+        }
+    }
+
+    /// Drop a request that the call did not take, as for a callee that is no async function.
+    #[inline]
+    #[cfg(feature = "compiler")]
+    pub(crate) fn clear_await_call(&self) {
+        self.lang.promise.await_call.set((0, 0));
     }
 
     /// Consume the fusion request if it targets this very call of `fn_obj`.

@@ -80,11 +80,37 @@ enum Reaction {
     Then { on_value: Value, on_reason: Value, derived: Value },
     Finally { callback: Value, derived: Value },
     Resume(Value),
+    /// Close an async generator with a value that settled.
+    Close(Value),
     Adopt(Value),
     Slot { target: Value, index: usize },
     After { derived: Value, outcome: Settled },
-    /// Settle `derived` with the `(value, done)` tuple of an iterator step.
-    Step(Value),
+    /// Settle `derived` with the `(value, done)` tuple of an iterator step. The value of the last step is read
+    /// for a delegation only.
+    Step { derived: Value, delegated: bool },
+}
+
+/// What a fiber that delegates asked for since it last forwarded a request.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Round {
+    #[default]
+    Idle,
+    /// The answer of the iterator as a `(value, done)` tuple. `closes`: it answered a close.
+    Answer { closes: bool },
+    /// The value of an answer that is already read.
+    Read { last: bool, closes: bool },
+    /// The end of an iterator that takes no errors.
+    Refused,
+    /// The value to finish with, of an iterator that needs no closing.
+    Unclosed,
+}
+
+/// How an iterator answered a request that was forwarded to it.
+enum Forwarded {
+    /// The delegating fiber parks as well.
+    Parks(Resumption),
+    /// The delegation ends with these values. With `closes` the delegating fiber finishes too.
+    Ends { values: Vec<Value>, closes: bool },
 }
 
 impl Reaction {
@@ -92,7 +118,7 @@ impl Reaction {
         match self {
             Self::Then { on_value, on_reason, derived } => [Some(on_value), Some(on_reason), Some(derived)],
             Self::Finally { callback, derived } => [Some(callback), Some(derived), None],
-            Self::Resume(v) | Self::Adopt(v) | Self::Step(v) => [Some(v), None, None],
+            Self::Resume(v) | Self::Close(v) | Self::Adopt(v) | Self::Step { derived: v, .. } => [Some(v), None, None],
             Self::Slot { target, .. } => [Some(target), None, None],
             Self::After { derived, outcome } => [Some(derived), Some(outcome.value()), None],
         }
@@ -133,6 +159,7 @@ pub struct Fiber {
     co: Coroutine<Parked>,
     /// A fiber or iterator this one forwards resumptions to.
     delegate: Value,
+    round: Round,
     close_value: Value,
     settled: Option<Settled>,
     reactions: Vec<Reaction>,
@@ -152,7 +179,7 @@ impl Fiber {
     fn new(kind: u32, lazy: bool, function: Value, args: Vec<Value>) -> Self {
         Self {
             busy: false, kind, lazy, handled: false, function, args, named: Value::NIL, co: Coroutine::new(Parked::default()),
-            delegate: Value::NIL, close_value: Value::NIL, settled: None, reactions: Vec::new(),
+            delegate: Value::NIL, round: Round::Idle, close_value: Value::NIL, settled: None, reactions: Vec::new(),
             items: Vec::new(), remaining: 0, combine: 0,
         }
     }
@@ -547,16 +574,115 @@ impl Context {
         let _ = with_fiber(fiber, |f| f.co.park(parked));
     }
 
-    fn forward(&self, delegate: &Value, op: u32, values: Vec<Value>) -> Res<Resumption> {
-        if fiber_kind(delegate).is_some() { return self.resume_fiber(delegate, op, values); }
-        match op {
-            NEXT => match self.advance(delegate)? {
-                Some(v) => Ok(Resumption::Yielded(self.single(v)?)),
-                None => Ok(Resumption::Finished(self.single(Value::NIL)?)),
-            },
-            THROW => self.raise_value(first(values)),
-            _ => Ok(Resumption::Finished(Vec::new())),
+    fn forward(&self, delegate: &Value, op: u32, values: Vec<Value>) -> Res<Forwarded> {
+        let closes = op == CLOSE;
+        if fiber_kind(delegate).is_some() {
+            return Ok(match self.resume_fiber(delegate, op, values)? {
+                Resumption::Finished(values) => Forwarded::Ends { values, closes },
+                parks => Forwarded::Parks(parks),
+            });
         }
+        if op == NEXT && !(self.rules().has(Rules::ITERATOR_RECORDS) && self.t_hooked(delegate).is_some()) {
+            return Ok(match self.advance(delegate)? {
+                Some(v) => Forwarded::Parks(Resumption::Yielded(self.single(v)?)),
+                None => Forwarded::Ends { values: self.single(Value::NIL)?, closes },
+            });
+        }
+        let value = first(values);
+        match self.ask(delegate, op, &value)? {
+            Some(answer) => {
+                let (value, done) = self.read_step(&answer, true)?;
+                let values = self.single(value)?;
+                Ok(if done { Forwarded::Ends { values, closes } } else { Forwarded::Parks(Resumption::Yielded(values)) })
+            }
+            None if closes => Ok(Forwarded::Ends { values: self.single(value)?, closes }),
+            None if !self.takes_errors() => self.raise_value(value),
+            None => {
+                self.t_close(delegate)?;
+                self.refuse()
+            }
+        }
+    }
+
+    /// Whether the language has a way to send an error to an iterator.
+    fn takes_errors(&self) -> bool { self.state().module.hooks[Hook::Throw as usize] != abi::NONE }
+
+    fn refuse<T>(&self) -> Res<T> { self.detail(TYPE, "the delegated iterator has no 'throw' method") }
+
+    /// Forward a request to the object behind an iterator. None when it has no method for it.
+    fn ask(&self, it: &Value, op: u32, value: &Value) -> Res<Option<Value>> {
+        let Some((object, _)) = self.t_hooked(it) else { return Ok(None) };
+        let role = match op { NEXT => Hook::Next, THROW => Hook::Throw, _ => Hook::Return };
+        match self.hook(&object, role) {
+            Some(method) => self.call_value(&method, vec![object, value.clone()]).map(Some),
+            None if op == NEXT => self.raise(abi::NOT_ITERABLE),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::forward`] from an async generator to anything but another one: what the iterator answers, or
+    /// else the value in it, is awaited before the generator takes the next request.
+    fn forward_awaiting(&self, fiber: &Value, it: &Value, op: u32, values: Vec<Value>) -> Res<Forwarded> {
+        let round = with_fiber(fiber, |f| mem::take(&mut f.round)).unwrap_or_default();
+        let value = first(values);
+        let wait = |round: Round, on: Value| {
+            let _ = with_fiber(fiber, |f| f.round = round);
+            Ok(Forwarded::Parks(Resumption::Waiting(on)))
+        };
+        let answered = |value: Value, last: bool, closes: bool| {
+            let values = self.single(value)?;
+            Ok(if last { Forwarded::Ends { values, closes } } else { Forwarded::Parks(Resumption::Yielded(values)) })
+        };
+        match round {
+            Round::Idle => {}
+            _ if op == THROW => {
+                if round == (Round::Read { last: false, closes: false }) {
+                    if let Err(status) = self.t_close(it) {
+                        if status != EXCEPTION { return Err(status); }
+                        drop(self.take_thrown());
+                    }
+                }
+                return self.raise_value(value);
+            }
+            Round::Answer { closes } => {
+                let step = value.with_table(|t| (t.items.first().cloned().unwrap_or(Value::NIL), t.items.get(1).and_then(Value::as_bool)));
+                let (value, done) = step.unwrap_or((Value::NIL, None));
+                return answered(value, done != Some(false), closes);
+            }
+            Round::Read { last, closes } => return answered(value, last, closes),
+            Round::Refused => return self.refuse(),
+            Round::Unclosed => return answered(value, true, true),
+        }
+        let closes = op == CLOSE;
+        if !matches!(self.t_hooked(it), Some((_, true))) {
+            return match self.forward(it, op, self.single(value)?)? {
+                Forwarded::Parks(Resumption::Yielded(v)) => wait(Round::Read { last: false, closes }, self.value_promise(&first(v))?),
+                Forwarded::Ends { values, closes } => wait(Round::Read { last: true, closes }, self.value_promise(&first(values))?),
+                parks => Ok(parks),
+            };
+        }
+        match self.ask(it, op, &value)? {
+            Some(answer) => wait(Round::Answer { closes }, self.step_promise(&answer, true)?),
+            None if closes => wait(Round::Unclosed, value),
+            None => match self.ask(it, CLOSE, &Value::NIL)? {
+                Some(answer) => wait(Round::Refused, answer),
+                None => self.refuse(),
+            },
+        }
+    }
+
+    /// A promise for a value of an iterator that is not deferred.
+    fn value_promise(&self, value: &Value) -> Res<Value> {
+        let source = self.promise_resolve(value)?;
+        self.then(&source, Value::NIL, Value::NIL)
+    }
+
+    /// A promise for the `(value, done)` tuple in what a deferred iterator answered.
+    fn step_promise(&self, answer: &Value, delegated: bool) -> Res<Value> {
+        let source = self.promise_resolve(answer)?;
+        let derived = self.new_promise()?;
+        self.subscribe(&source, Reaction::Step { derived: derived.clone(), delegated })?;
+        Ok(derived)
     }
 
     /// A fiber that already finished answers like an exhausted iterator.
@@ -639,14 +765,26 @@ impl Context {
         loop {
             if let Some((fop, fvalues)) = fwd.take() {
                 let delegate = with_fiber(fiber, |f| f.delegate.clone()).unwrap_or(Value::NIL);
-                match self.forward(&delegate, fop, fvalues) {
-                    Ok(r @ (Resumption::Yielded(_) | Resumption::Waiting(_))) => {
+                let forwarded = if kind == ASYNC_GEN && fiber_kind(&delegate) != Some(ASYNC_GEN) {
+                    self.forward_awaiting(fiber, &delegate, fop, fvalues)
+                } else {
+                    self.forward(&delegate, fop, fvalues)
+                };
+                match forwarded {
+                    Ok(Forwarded::Parks(r)) => {
                         self.park_back(fiber, parked);
                         return Ok(r);
                     }
-                    Ok(Resumption::Finished(v)) => {
+                    Ok(Forwarded::Ends { values, closes }) => {
                         drop(with_fiber(fiber, |f| mem::replace(&mut f.delegate, Value::NIL)));
-                        input = if fop == CLOSE { self.input_of(CLOSE, Vec::new()) } else { Input::Values(v) };
+                        input = if closes {
+                            if self.rules().has(Rules::ITERATOR_RECORDS) {
+                                drop(with_fiber(fiber, |f| mem::replace(&mut f.close_value, first(values))));
+                            }
+                            self.input_of(CLOSE, Vec::new())
+                        } else {
+                            Input::Values(values)
+                        };
                     }
                     Err(EXCEPTION) => {
                         drop(with_fiber(fiber, |f| mem::replace(&mut f.delegate, Value::NIL)));
@@ -697,7 +835,7 @@ impl Context {
         if matches!(kind, TASK | PROMISE) && !lazy {
             self.drive_async(&fiber, NEXT, Vec::new())?;
         }
-        if kind == GENERATOR && flags & abi::PRIMED_BODY != 0 {
+        if matches!(kind, GENERATOR | ASYNC_GEN) && flags & abi::PRIMED_BODY != 0 {
             self.resume_fiber(&fiber, NEXT, Vec::new())?;
         }
         Ok(fiber)
@@ -708,15 +846,6 @@ impl Context {
     }
 
     fn new_promise(&self) -> Res<Value> { self.passive(PROMISE) }
-
-    fn bound_native(&self, id: Intrinsic, bound: Vec<Value>) -> Res<Value> {
-        let function = Function {
-            index: 0, upvalues: Vec::new(), receiver: Value::HOLE,
-            target: Value::plain(Word::native(id as u32)), arguments: bound, trailing: Vec::new(),
-            defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
-        };
-        self.object(Object::Function(self.boxed(function)?))
-    }
 
     /// Resume a task or promise body and apply its outcome.
     fn drive_async(&self, fiber: &Value, op: u32, values: Vec<Value>) -> Res<()> {
@@ -941,8 +1070,12 @@ impl Context {
                 Settled::Fulfilled(v) => self.drive_async(&waiter, NEXT, self.single(v)?),
                 Settled::Rejected(r) => self.drive_async(&waiter, THROW, self.single(r)?),
             },
+            Reaction::Close(gen) => match outcome {
+                Settled::Fulfilled(v) => self.drive_async(&gen, CLOSE, self.single(v)?),
+                Settled::Rejected(r) => self.drive_async(&gen, THROW, self.single(r)?),
+            },
             Reaction::Slot { target, index } => self.combine_step(&target, index, outcome),
-            Reaction::Step(derived) => self.settle_step(&derived, outcome),
+            Reaction::Step { derived, delegated } => self.settle_step(&derived, outcome, delegated),
         }
     }
 
@@ -1185,6 +1318,10 @@ impl Context {
             }).flatten();
             let Some((op, value)) = head else { return Ok(()) };
             let op = op.as_index().unwrap_or(0) as u32 & !STEP;
+            if op == CLOSE && self.rules().has(Rules::ITERATOR_RECORDS) {
+                let settling = self.promise_resolve(&value)?;
+                return self.subscribe(&settling, Reaction::Close(gen.clone()));
+            }
             self.agen_step(gen, op, self.single(value)?)?;
         }
     }
@@ -1280,20 +1417,21 @@ impl Context {
         }
     }
 
-    /// The value and end flag in what the `Next` role of an iterator answered.
-    fn read_step(&self, answer: &Value) -> Res<(Value, bool)> {
+    /// The value and end flag in what the `Next` role of an iterator answered. The end has a value with `last`.
+    fn read_step(&self, answer: &Value, last: bool) -> Res<(Value, bool)> {
         if !self.rules().has(Rules::ITERATOR_RECORDS) { return Ok((answer.clone(), false)); }
         let done = self.role_name(abi::NAME_DONE, "done")?;
         let value = self.role_name(abi::NAME_VALUE, "value")?;
         let finished = self.field(answer, &done)?;
-        if self.truthy(&finished)? { return Ok((Value::NIL, true)); }
-        Ok((self.field(answer, &value)?, false))
+        let done = self.truthy(&finished)?;
+        if done && !last { return Ok((Value::NIL, true)); }
+        Ok((self.field(answer, &value)?, done))
     }
 
     /// Settle `derived` with the step an iterator answered, or with the failure that was not its end.
-    fn settle_step(&self, derived: &Value, outcome: Settled) -> Res<()> {
+    fn settle_step(&self, derived: &Value, outcome: Settled, delegated: bool) -> Res<()> {
         let read = match outcome {
-            Settled::Fulfilled(answer) => self.read_step(&answer),
+            Settled::Fulfilled(answer) => self.read_step(&answer, delegated),
             Settled::Rejected(reason) => match self.is_stop(&reason) {
                 Ok(true) => Ok((Value::NIL, true)),
                 Ok(false) => return self.settle(derived, Settled::Rejected(reason)),
@@ -1317,7 +1455,7 @@ impl Context {
         let Some(make) = self.hook(v, Hook::IterateAsync) else { return self.iterate(v, 3) };
         let made = self.call_value(&make, vec![v.clone()])?;
         if fiber_kind(&made) == Some(ASYNC_GEN) { return Ok(made); }
-        if made.table_kind().is_some() && self.hook(&made, Hook::Next).is_some() { return self.t_new_hooked(&made); }
+        if made.table_kind().is_some() && self.hook(&made, Hook::Next).is_some() { return self.t_new_hooked(&made, true); }
         self.iterate(&made, 3)
     }
 
@@ -1328,13 +1466,10 @@ impl Context {
             return Ok((self.agen_request(it, NEXT | STEP, Value::NIL)?, AWAITED_STEP));
         }
         if let Some(answer) = self.t_hook_step(it)? {
-            let source = self.promise_resolve(&answer)?;
-            let derived = self.new_promise()?;
-            self.subscribe(&source, Reaction::Step(derived.clone()))?;
-            return Ok((derived, AWAITED_STEP));
+            return Ok((self.step_promise(&answer, false)?, AWAITED_STEP));
         }
         Ok(match self.advance(it)? {
-            Some(v) => (v, AWAITED_VALUE),
+            Some(v) => (self.value_promise(&v)?, AWAITED_VALUE),
             None => (Value::NIL, 0),
         })
     }
@@ -1723,12 +1858,12 @@ service! {
                 }
             };
         }
-        ctx.current_yieldable(&[GENERATOR, COROUTINE, TASK, ASYNC_GEN])?;
+        let kind = ctx.current_yieldable(&[GENERATOR, COROUTINE, TASK, ASYNC_GEN])?;
         let target = r.get(b);
         let inner = if matches!(fiber_kind(&target), Some(GENERATOR | COROUTINE | TASK | ASYNC_GEN)) {
             target
         } else {
-            let iterator = ctx.iterate(&target, 3)?;
+            let iterator = if kind == ASYNC_GEN { ctx.async_iterator(&target)? } else { ctx.iterate(&target, 3)? };
             r.set(b, iterator.clone());
             iterator
         };

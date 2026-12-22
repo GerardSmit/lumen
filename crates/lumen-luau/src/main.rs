@@ -41,6 +41,7 @@ fn conformance(args: &[String]) -> i32 {
     };
     let file = std::path::Path::new(&path);
     let mut rt = Runtime::new();
+    rt.access = lumen_os::access::Access::full();
     rt.script_dir = file.parent().map(|p| p.to_path_buf());
     let name = file.file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
     if !host::setup(&mut rt, &name) {

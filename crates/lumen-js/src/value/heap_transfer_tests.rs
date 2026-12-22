@@ -111,9 +111,13 @@ fn remapped_shapes_survive_interpreter_bytecode_and_collection() {
         let shared_again = Object::new(None);
         set_data(&shared_again, "value", Value::Num(7.0));
         let owned = Object::new(None);
-        set_data(&owned, "removed", Value::Null);
+        for i in 0..=lumen_vm::table::shapes::OWNED_THRESHOLD {
+            set_data(&owned, &format!("removed{i}"), Value::Null);
+        }
         set_data(&owned, "value", Value::Num(13.0));
-        owned.borrow_mut().props.remove("removed");
+        for i in 0..=lumen_vm::table::shapes::OWNED_THRESHOLD {
+            owned.borrow_mut().props.remove(&format!("removed{i}"));
+        }
         assert!(owned.borrow().props.census().owned_shape_keys > 0);
         let cycle = Object::new(None);
         set_data(&cycle, "self", Value::Obj(cycle.clone()));

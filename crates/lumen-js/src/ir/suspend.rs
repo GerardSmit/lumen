@@ -20,6 +20,19 @@ pub struct IrCoro {
     pub(crate) frame: ResumeFrame,
 }
 
+/// What the driver of a suspended body has to know about its source.
+#[derive(Clone, Copy)]
+pub(crate) struct Kind {
+    pub strict: bool,
+    pub async_generator: bool,
+}
+
+impl From<&crate::ast::Function> for Kind {
+    fn from(f: &crate::ast::Function) -> Kind {
+        Kind { strict: f.is_strict, async_generator: f.is_async && f.is_generator }
+    }
+}
+
 /// The parked frame of an [`IrCoro`].
 struct IrBody {
     th: JsThread,
@@ -27,6 +40,12 @@ struct IrBody {
     closure: Rc<Closure<JsLang>>,
     env: Env,
     strict: bool,
+    /// An async generator: the value a `return()` sends it at a `yield` is awaited first.
+    unwraps: bool,
+    /// The body is parked at a `yield`, not at an `await`.
+    yielded: bool,
+    /// The value of a `return()` is awaited.
+    returning: bool,
 }
 
 /// The completion of a thrown value: a `Value::Empty` stands for the one the shared loop kept.
@@ -45,7 +64,7 @@ impl IrCoro {
         env: Env,
         this: Value,
         args: &[Value],
-        strict: bool,
+        kind: Kind,
     ) -> Result<IrCoro, Abrupt> {
         let chunk = closure.proto.data.chunk();
         let mut slots = Vec::with_capacity(chunk.n_slots + 1);
@@ -59,7 +78,15 @@ impl IrCoro {
             return Err(thrown(i, v));
         }
         Ok(IrCoro {
-            body: lumen_vm::exec::Coroutine::new(IrBody { th, closure, env, strict }),
+            body: lumen_vm::exec::Coroutine::new(IrBody {
+                th,
+                closure,
+                env,
+                strict: kind.strict,
+                unwraps: kind.async_generator,
+                yielded: false,
+                returning: false,
+            }),
             frame: ResumeFrame::default(),
         })
     }
@@ -89,9 +116,30 @@ impl IrBody {
 
 impl Body<Interp, Value> for IrBody {
     fn deliver(&mut self, signal: Resume) -> Delivery<Value> {
+        let signal = match signal {
+            Resume::Return(v) if self.unwraps && self.yielded => {
+                (self.yielded, self.returning) = (false, true);
+                return Delivery::Finish(Suspend::Await(v));
+            }
+            Resume::Next(v) if std::mem::take(&mut self.returning) => Resume::Return(v),
+            signal => signal,
+        };
+        self.returning = false;
         let Some((start, insn)) = self.parked() else {
             return Delivery::Finish(Suspend::Done(Value::Undefined));
         };
+        if insn.opcode() == code::DELEGATE_ASYNC {
+            if let Some(record) = self.th.frame_reg_mut(0, insn.b()) {
+                let state = super::runtime::record(record).map(|[_, _, state]| state).unwrap_or_default();
+                let (state, sent) = crate::bytecode::generator::resumed(&state, signal);
+                super::runtime::set_state(record, state);
+                if let Some(r) = self.th.frame_reg_mut(0, insn.a()) {
+                    *r = sent;
+                }
+            }
+            self.th.set_parked_pc(start);
+            return Delivery::Run { pending_throw: None };
+        }
         if insn.opcode() == code::DELEGATE {
             // `yield*` runs its round again with what was sent and how.
             let (mode, sent) = match signal {
@@ -128,6 +176,7 @@ impl Body<Interp, Value> for IrBody {
         i.strict = saved_strict;
         i.tco_ok = saved_tco;
         i.new_target = saved_target;
+        self.yielded = matches!(s, Suspend::Yield(_));
         match s {
             Suspend::Throw(v) => match thrown(i, v) {
                 Abrupt::Throw(e) => match returned(&e) {
@@ -165,7 +214,7 @@ pub(crate) fn returning(th: &mut JsThread, proto: &Proto<JsLang>, value: Value) 
 }
 
 /// The value that [`returning`] carries, when `v` is its marker.
-fn returned(v: &Value) -> Option<Value> {
+pub(crate) fn returned(v: &Value) -> Option<Value> {
     let Value::Obj(o) = v else { return None };
     let b = o.borrow();
     match &b.call {

@@ -1,0 +1,310 @@
+use super::*;
+use crate::collect::{collect, NoHost};
+use crate::heap::{GcBox, GcScratch, Visitor, WeakGc};
+use alloc::rc::Rc;
+use core::cell::RefCell;
+
+/// A node that knows whether it was emptied, and counts how often nodes are looked at.
+struct Node {
+    scratch: GcScratch,
+    id: usize,
+    edges: Vec<Gc<Node>>,
+    /// Entries of a weak table: the value lives while the key does.
+    entries: Vec<(Gc<Node>, Gc<Node>)>,
+    seen: Rc<Cell<usize>>,
+    emptied: Rc<RefCell<Vec<bool>>>,
+}
+
+unsafe impl GcPayload for Node {
+    type HandleAlign = ();
+    const SCRATCH_OFFSET: usize = core::mem::offset_of!(Node, scratch);
+
+    fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
+        if from == 0 {
+            self.seen.set(self.seen.get() + 1);
+            for (key, value) in &self.entries {
+                v.weak(key);
+                v.guarded(value, key);
+            }
+        }
+        crate::collect::trace_slice(self.edges.iter(), from, limit, |e| v.strong(e))
+    }
+
+    fn clear(&mut self) {
+        self.emptied.borrow_mut()[self.id] = true;
+        self.edges.clear();
+        self.entries.clear();
+    }
+
+    fn sweep_weak(&mut self, mut is_garbage: impl FnMut(&GcBox<Self>) -> bool) {
+        self.entries.retain(|(key, _)| !is_garbage(key));
+    }
+}
+
+struct World {
+    heap: Box<Heap<Node>>,
+    seen: Rc<Cell<usize>>,
+    emptied: Rc<RefCell<Vec<bool>>>,
+}
+
+impl World {
+    fn new() -> World {
+        let w = World::unpolled();
+        w.heap.poll_at(0);
+        w
+    }
+
+    fn unpolled() -> World {
+        World { heap: Box::new(unsafe { Heap::new() }), seen: Rc::default(), emptied: Rc::default() }
+    }
+
+    fn node(&self) -> Gc<Node> {
+        let id = self.emptied.borrow().len();
+        self.emptied.borrow_mut().push(false);
+        self.heap.alloc_box(Node {
+            scratch: GcScratch::new(),
+            id,
+            edges: Vec::new(),
+            entries: Vec::new(),
+            seen: self.seen.clone(),
+            emptied: self.emptied.clone(),
+        })
+    }
+
+    fn ring(&self, n: usize) -> Vec<Gc<Node>> {
+        let ring: Vec<_> = (0..n).map(|_| self.node()).collect();
+        for i in 0..n {
+            link(&ring[i], &ring[(i + 1) % n]);
+        }
+        ring
+    }
+
+    fn keep_up(&self) {
+        if self.heap.step_due() {
+            self.heap.keep_up(&mut NoHost);
+        }
+    }
+
+    fn all(&self) {
+        while !self.heap.collect_until(&mut NoHost, Instant::now() + core::time::Duration::from_millis(5)).0 {}
+    }
+}
+
+fn link(a: &Gc<Node>, b: &Gc<Node>) {
+    a.borrow_mut().edges.push(b.clone());
+}
+
+fn random(state: &mut u64) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 20) as usize
+}
+
+/// Everything `roots` reach, by a walk that uses none of the collector.
+fn reachable(roots: &[Gc<Node>]) -> Vec<Gc<Node>> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut todo: Vec<_> = roots.to_vec();
+    while let Some(n) = todo.pop() {
+        if found.insert(n.borrow().id) {
+            todo.extend(n.borrow().edges.iter().cloned());
+            out.push(n);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_heap_that_nobody_polls_is_collected_when_it_is_asked_to() {
+    let w = World::unpolled();
+    let kept = w.ring(500);
+    drop(w.ring(20_000));
+    let time = core::time::Duration::from_millis(5);
+    let all = || while !w.heap.collect_for(&mut NoHost, time) {};
+    all();
+    assert_eq!(w.heap.live_objects(), 500);
+    for _ in 0..50 {
+        drop(w.ring(2_000));
+        assert!(!w.heap.step_due());
+    }
+    all();
+    assert!(w.heap.live_objects() < 500 + GRAIN, "{} left", w.heap.live_objects());
+    assert!(!w.emptied.borrow()[..kept.len()].contains(&true));
+}
+
+#[test]
+fn a_look_at_young_boxes_leaves_the_old_ones_alone() {
+    let w = World::new();
+    let old = w.ring(20_000);
+    collect(&w.heap, &mut NoHost);
+    for _ in 0..10 {
+        drop(w.ring(300));
+        w.keep_up();
+    }
+    w.seen.set(0);
+    for _ in 0..40 {
+        drop(w.ring(300));
+        w.keep_up();
+    }
+    // Twice each for the count and the marks, and nothing for the 20,000.
+    assert!(w.seen.get() < 40 * 300 * 2 + YOUNG as usize, "looked at {}", w.seen.get());
+    assert!(w.heap.live_objects() < 20_000 + 3 * YOUNG);
+    drop(old);
+}
+
+#[test]
+fn garbage_that_became_old_goes_in_a_round() {
+    let w = World::new();
+    let keep = w.ring(30_000);
+    // Rings that live long enough to become old.
+    let mut recent = std::collections::VecDeque::new();
+    let mut most = 0;
+    for _ in 0..12_000 {
+        recent.push_back(w.ring(20));
+        if recent.len() > 400 {
+            recent.pop_front();
+        }
+        w.keep_up();
+        most = most.max(w.heap.live_objects());
+    }
+    // 38,000 are in use at any time, of the 270,000. All that is made becomes old garbage here.
+    assert!(most < 130_000, "{most} live");
+    assert!(reachable(&keep).iter().all(|n| !w.emptied.borrow()[n.borrow().id]));
+    drop((keep, recent));
+}
+
+#[test]
+fn a_program_that_changes_the_graph_between_the_slices_loses_nothing() {
+    for seed in 1..=6u64 {
+        let w = World::new();
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut roots: Vec<Gc<Node>> = (0..200).map(|_| w.node()).collect();
+        for turn in 0..60_000 {
+            let (i, j) = (random(&mut state) % roots.len(), random(&mut state) % roots.len());
+            match random(&mut state) % 12 {
+                0..=4 => {
+                    // A new cycle that hangs off a root, or off nothing.
+                    let (a, b) = (w.node(), w.node());
+                    link(&a, &b);
+                    link(&b, &a);
+                    if random(&mut state) % 3 == 0 {
+                        link(&roots[i], &a);
+                    } else if random(&mut state) % 2 == 0 {
+                        link(&b, &roots[i]);
+                    }
+                }
+                5 | 6 => link(&roots[i], &roots[j]),
+                7 => {
+                    // Move something deep below one root to another, so that an estimate misses it.
+                    let deep = roots[i].borrow().edges.last().and_then(|n| n.borrow().edges.first().cloned());
+                    if let Some(deep) = deep {
+                        link(&roots[j], &deep);
+                        roots[i].borrow_mut().edges.pop();
+                    }
+                }
+                8 => {
+                    roots[i].borrow_mut().edges.clear();
+                }
+                9 => roots[i] = w.node(),
+                _ => {
+                    let next = roots[i].borrow().edges.last().cloned();
+                    if let Some(next) = next {
+                        roots[j] = next;
+                    }
+                }
+            }
+            w.keep_up();
+            match turn % 9_000 {
+                4_000 => drop(w.heap.collect_until(&mut NoHost, Instant::now() + core::time::Duration::from_micros(200))),
+                6_500 => w.heap.settle(),
+                8_000 => drop(collect(&w.heap, &mut NoHost)),
+                8_500 => w.heap.trim(1),
+                _ => {}
+            }
+            if turn % 2_000 == 0 {
+                let emptied = w.emptied.borrow();
+                assert!(reachable(&roots).iter().all(|n| !emptied[n.borrow().id]), "seed {seed} turn {turn}");
+            }
+        }
+        let live = reachable(&roots).len();
+        assert!(reachable(&roots).iter().all(|n| !w.emptied.borrow()[n.borrow().id]));
+        collect(&w.heap, &mut NoHost);
+        assert_eq!(w.heap.live_objects() as usize, live, "seed {seed}");
+        drop(roots);
+        collect(&w.heap, &mut NoHost);
+        assert_eq!(w.heap.live_objects(), 0);
+    }
+}
+
+#[test]
+fn what_is_condemned_is_dead_to_weak_handles_before_it_is_emptied() {
+    let w = World::new();
+    let ring = w.ring(YOUNG as usize + 100);
+    let weak: Vec<WeakGc<Node>> = ring.iter().map(Gc::downgrade).collect();
+    drop(ring);
+    w.keep_up();
+    assert!(w.heap.condemned() > 0);
+    assert!(weak.iter().all(|w| w.upgrade().is_none() && w.strong_count() == 0));
+    w.all();
+    assert_eq!((w.heap.condemned(), w.heap.live_objects()), (0, 0));
+}
+
+#[test]
+fn time_to_spare_finds_old_garbage_too() {
+    let w = World::new();
+    let old: Vec<_> = (0..30).map(|_| w.ring(500)).collect();
+    w.all();
+    assert_eq!(w.heap.live_objects(), 15_000);
+    drop(old);
+    // Nothing new was made: what is old now waits until enough became old to make a round worthwhile.
+    drop(w.ring(5_000));
+    let kept = w.ring(3_000);
+    w.all();
+    assert_eq!(w.heap.live_objects(), 3_000);
+    drop(kept);
+}
+
+#[test]
+fn weak_entries_go_with_their_keys() {
+    let w = World::new();
+    let table = w.node();
+    let held = w.ring(3);
+    for i in 0..3_000 {
+        let (key, value) = (w.node(), w.node());
+        // The value refers to its key, as private data does.
+        link(&value, &key);
+        table.borrow_mut().entries.push((key.clone(), value));
+        if i == 7 {
+            link(&held[0], &key);
+        }
+    }
+    w.all();
+    drop(w.ring(4_000));
+    let more = w.ring(3_000);
+    w.all();
+    assert_eq!(table.borrow().entries.len(), 1);
+    assert_eq!(w.heap.live_objects(), 1 + 3 + 2 + 3_000);
+    drop(more);
+}
+
+#[test]
+fn a_heap_that_is_taken_over_brings_no_half_done_round() {
+    let (w, other) = (World::new(), World::new());
+    let mut kept = Vec::new();
+    for w in [&w, &other] {
+        for _ in 0..300 {
+            kept.push(w.ring(50));
+            w.keep_up();
+        }
+        kept.truncate(kept.len() - 100);
+        w.keep_up();
+    }
+    w.heap.absorb(&other.heap);
+    for _ in 0..200 {
+        drop(w.ring(100));
+        w.keep_up();
+    }
+    collect(&w.heap, &mut NoHost);
+    assert_eq!(w.heap.live_objects() as usize, 50 * kept.len());
+}

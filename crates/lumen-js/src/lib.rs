@@ -556,6 +556,13 @@ impl Engine {
         self.interp.collect_garbage_for_host()
     }
 
+    /// Collect in `budget` what can be collected in pieces, and return whether nothing worth doing is
+    /// left. For the time a program has to spare, such as that before the next frame: the pieces that
+    /// running code does itself are then few.
+    pub fn collect_garbage_for(&mut self, budget: std::time::Duration) -> bool {
+        self.interp.collect_garbage_for(budget)
+    }
+
     pub fn new() -> Engine {
         let _ = target::cpu_features();
         interpreter::sym_for_reset();
@@ -1019,6 +1026,7 @@ impl Engine {
     pub fn set_live_object_limit(&mut self, limit: i64) {
         self.interp.live_limit = limit.clamp(interpreter::MIN_LIVE_LIMIT, interpreter::MAX_LIVE);
         self.interp.gc_next = self.interp.gc_next.min(self.interp.live_limit);
+        self.interp.gc_whole = self.interp.gc_whole.min(self.interp.live_limit);
     }
 
     /// Cap the bytes the process holds through [`fastalloc::ClassAlloc`] (0 removes the cap).
@@ -1189,7 +1197,7 @@ pub mod embed {
     pub use crate::embed_convert::{
         class_name, js_name, ArgCx, AsyncHost, BigI64, BigU64, Completer, Deferred, JsArrayBuffer,
         JsFunction, JsHost, JsObject, Nullable, OpError, OpInfo, OpResult, Promise, SendError, Settle, Slot,
-        LazyGroupInit, NativeIdentityOwner, NativeOperationHooks, WeakValue,
+        LazyGroupInit, NativeIdentityOwner, NativeOperationHooks, ProxiedReceivers, WeakValue,
     };
     /// A sync non-escaping callback argument (`#[op]` parameter type).
     pub use crate::sync_callbacks::{SyncFn, BUILTINS as SYNC_CALLBACK_BUILTINS};

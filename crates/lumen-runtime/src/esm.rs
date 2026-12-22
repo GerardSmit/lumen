@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use lumen_host::sysfs::PathExt as _;
+use lumen_os::access::{Access, Caps};
 use lumen_js::source::string_literal as js_string_literal;
 
 /// The named exports of each builtin (`"node:fs"` -> `"appendFile appendFileSync …"`, from the
@@ -627,6 +628,21 @@ fn make_cached_loader_with_resource_loader(
         })
     };
     (loader, handle)
+}
+
+/// `loader` for a program that may only reach what `access` allows: its modules come from the
+/// files of `access`, and from the network only with [`Caps::NET`].
+pub(crate) fn within(
+    access: Access,
+    loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)>,
+) -> impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> {
+    move |specifier, referrer, attr_type| {
+        let remote = is_http_url(specifier) || is_http_url(referrer);
+        if remote && !access.caps().contains(Caps::NET) {
+            return None;
+        }
+        lumen_host::sysfs::with_files(access.files(), || loader(specifier, referrer, attr_type))
+    }
 }
 
 /// Memoized resolution for one loader. The engine asks the loader for every import clause of

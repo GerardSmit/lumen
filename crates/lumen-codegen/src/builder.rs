@@ -9,6 +9,7 @@
 //! in place and removed by [`crate::opt::simplify_params`].
 
 use crate::ir::*;
+use std::cell::Cell;
 
 /// A front-end mutable variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,8 +60,8 @@ struct BlockState {
     writes: Vars,
     /// What `defs` has an entry for.
     noted: Vars,
-    /// Parameters created while unsealed, completed by `seal_block`.
-    incomplete: Vec<(Variable, Value)>,
+    /// How many of [`Work::incomplete`] are its own.
+    incomplete: u32,
 }
 
 impl BlockState {
@@ -79,7 +80,7 @@ impl BlockState {
             between: 0,
             writes: 0,
             noted: 0,
-            incomplete: Vec::new(),
+            incomplete: 0,
         }
     }
 }
@@ -108,9 +109,9 @@ struct KnownCell {
     words: [Value; 2],
 }
 
-pub struct FunctionBuilder<'a> {
-    pub func: &'a mut Function,
-    cur: Option<Block>,
+/// What a builder keeps about the function, in memory that the next one on this thread takes over.
+#[derive(Default)]
+struct Work {
     var_types: Vec<Type>,
     blocks: Vec<BlockState>,
     /// Constants defined so far, each once at the top of the entry block (which dominates every
@@ -120,46 +121,78 @@ pub struct FunctionBuilder<'a> {
     edges: Vec<Edge>,
     /// The value of a variable at the end of a block (as far as built), by both.
     defs: lumen_common::fasthash::FastMap<u64, Value>,
+    /// Parameters created for variables of blocks that are not sealed, completed by `seal_block`.
+    incomplete: Vec<(Block, Variable)>,
+    /// The values that meet in the blocks being read, reused between calls.
+    met: Vec<Value>,
+    /// Parameters whose arguments are still to be added, all for one variable: the parameters of a
+    /// block get theirs in the order they were made.
+    open: Vec<(Block, Variable)>,
+    /// In the order of their addresses.
+    cells: Vec<KnownCell>,
+}
+
+/// The most blocks whose memory is kept.
+const MAX_KEPT: usize = 1 << 14;
+
+thread_local! {
+    static WORK: Cell<Option<Box<Work>>> = const { Cell::new(None) };
+}
+
+impl Work {
+    fn clear(&mut self) {
+        self.var_types.clear();
+        self.blocks.clear();
+        self.consts.clear();
+        self.edges.clear();
+        self.defs.clear();
+        self.incomplete.clear();
+        self.met.clear();
+        self.open.clear();
+        self.cells.clear();
+    }
+}
+
+pub struct FunctionBuilder<'a> {
+    pub func: &'a mut Function,
+    cur: Option<Block>,
+    work: Box<Work>,
     /// See [`FunctionBuilder::forward_blocks`].
     forward: bool,
     /// How many of the edges are of blocks that [`FunctionBuilder::abandon`] goes back to.
     marked: usize,
     /// A block that got a predecessor after it was sealed.
     late: Option<Block>,
-    /// The values that meet in the blocks being read, reused between calls.
-    met: Vec<Value>,
-    /// Parameters whose arguments are still to be added, all for one variable: the parameters of a
-    /// block get theirs in the order they were made.
-    open: Vec<(Block, Variable)>,
     nested: u32,
     /// How many of the entry block's first instructions are pooled constants.
     n_consts: usize,
-    /// In the order of their addresses.
-    cells: Vec<KnownCell>,
     source: SourcePosition,
+}
+
+impl Drop for FunctionBuilder<'_> {
+    fn drop(&mut self) {
+        let mut work = std::mem::take(&mut self.work);
+        if work.blocks.capacity() <= MAX_KEPT {
+            work.clear();
+            // The thread may be ending.
+            let _ = WORK.try_with(|w| w.set(Some(work)));
+        }
+    }
 }
 
 impl<'a> FunctionBuilder<'a> {
     pub fn new(func: &'a mut Function) -> FunctionBuilder<'a> {
-        let room = func.blocks.capacity();
-        let mut blocks = Vec::with_capacity(room);
-        blocks.resize_with(func.blocks.len(), BlockState::new);
+        let mut work = WORK.with(Cell::take).unwrap_or_default();
+        work.blocks.resize_with(func.blocks.len(), BlockState::new);
         FunctionBuilder {
             func,
             cur: None,
-            var_types: Vec::new(),
-            blocks,
-            consts: Default::default(),
-            edges: Vec::with_capacity(room),
-            defs: Default::default(),
+            work,
             forward: false,
             marked: 0,
             late: None,
-            met: Vec::new(),
-            open: Vec::new(),
             nested: 0,
             n_consts: 0,
-            cells: Vec::new(),
             source: SourcePosition::default(),
         }
     }
@@ -175,7 +208,7 @@ impl<'a> FunctionBuilder<'a> {
     /// `block` gets branches after it is switched to: it is the head of a loop, or something branches
     /// to it once the function is built.
     pub fn head_block(&mut self, block: Block) {
-        self.blocks[block.index()].head = true;
+        self.work.blocks[block.index()].head = true;
     }
 
     /// A block that was branched to when it could no longer be: the function is not valid.
@@ -185,16 +218,16 @@ impl<'a> FunctionBuilder<'a> {
 
     /// The function as it is now, for [`FunctionBuilder::abandon`].
     pub fn mark(&mut self) -> Mark {
-        self.marked = self.edges.len();
+        self.marked = self.work.edges.len();
         let block = self.cur.expect("no current block");
         let insts = self.func.blocks[block.index()].insts.len();
-        Mark { block, insts, layout: self.func.layout.len(), edges: self.edges.len() }
+        Mark { block, insts, layout: self.func.layout.len(), edges: self.work.edges.len() }
     }
 
     /// Go back to `mark`: what was emitted since is not part of the function.
     pub fn abandon(&mut self, mark: Mark) {
-        for e in self.edges.drain(mark.edges..).rev() {
-            let to = &mut self.blocks[e.to.index()];
+        for e in self.work.edges.drain(mark.edges..).rev() {
+            let to = &mut self.work.blocks[e.to.index()];
             to.last_edge = e.before;
             to.n_preds -= 1;
         }
@@ -205,7 +238,7 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn create_block(&mut self) -> Block {
         let b = self.func.create_block();
-        self.blocks.push(BlockState::new());
+        self.work.blocks.push(BlockState::new());
         b
     }
 
@@ -223,7 +256,7 @@ impl<'a> FunctionBuilder<'a> {
     /// Declare a parameter on `block`. All explicit parameters must be declared before any
     /// branch to the block is emitted.
     pub fn append_block_param(&mut self, block: Block, ty: Type) -> Value {
-        let st = &mut self.blocks[block.index()];
+        let st = &mut self.work.blocks[block.index()];
         debug_assert!(
             st.n_preds == 0,
             "explicit parameter added after a branch"
@@ -243,7 +276,7 @@ impl<'a> FunctionBuilder<'a> {
 
     /// Continue emitting into `block` (appended to the layout on first use).
     pub fn switch_to_block(&mut self, block: Block) {
-        let st = &mut self.blocks[block.index()];
+        let st = &mut self.work.blocks[block.index()];
         if !st.laid_out {
             st.laid_out = true;
             st.dead = self.forward && st.n_preds == 0 && !st.head;
@@ -260,25 +293,25 @@ impl<'a> FunctionBuilder<'a> {
     /// `block` is switched to with its predecessors known, or all but those of a loop's head.
     fn reach(&mut self, block: Block) {
         let mut over: Option<Block> = None;
-        let mut at = self.blocks[block.index()].last_edge;
+        let mut at = self.work.blocks[block.index()].last_edge;
         while at != NONE {
-            let e = &self.edges[at as usize];
+            let e = &self.work.edges[at as usize];
             over = Some(over.map_or(e.from, |o| self.common(o, e.from)));
             at = e.before;
         }
         let mut between = 0;
-        let head = self.blocks[block.index()].head;
+        let head = self.work.blocks[block.index()].head;
         if head {
             between = Vars::MAX;
         } else if let Some(over) = over {
-            let mut at = self.blocks[block.index()].last_edge;
+            let mut at = self.work.blocks[block.index()].last_edge;
             while at != NONE {
-                let e = &self.edges[at as usize];
+                let e = &self.work.edges[at as usize];
                 (between, at) = (between | self.written(e.from, over), e.before);
             }
         }
-        let depth = over.map_or(0, |o| self.blocks[o.index()].depth + 1);
-        let st = &mut self.blocks[block.index()];
+        let depth = over.map_or(0, |o| self.work.blocks[o.index()].depth + 1);
+        let st = &mut self.work.blocks[block.index()];
         st.over = over.map_or(NONE, |b| b.0);
         (st.depth, st.between) = (depth, between);
         (st.forward, st.sealed) = (!head, !head);
@@ -287,7 +320,7 @@ impl<'a> FunctionBuilder<'a> {
     /// The last block that every way to `a` and every way to `b` goes through.
     fn common(&self, mut a: Block, mut b: Block) -> Block {
         while a != b {
-            let (x, y) = (&self.blocks[a.index()], &self.blocks[b.index()]);
+            let (x, y) = (&self.work.blocks[a.index()], &self.work.blocks[b.index()]);
             if x.over == NONE && y.over == NONE {
                 return self.func.entry();
             }
@@ -301,7 +334,7 @@ impl<'a> FunctionBuilder<'a> {
     fn written(&self, mut at: Block, over: Block) -> Vars {
         let mut vars = 0;
         while at != over {
-            let st = &self.blocks[at.index()];
+            let st = &self.work.blocks[at.index()];
             vars |= st.writes | st.between;
             if st.over == NONE {
                 return Vars::MAX;
@@ -346,24 +379,32 @@ impl<'a> FunctionBuilder<'a> {
 
     /// Whether a branch goes to `block` so far.
     pub fn is_reached(&self, block: Block) -> bool {
-        self.blocks[block.index()].n_preds != 0
+        self.work.blocks[block.index()].n_preds != 0
     }
 
     /// Declare that every predecessor of `block` has been emitted.
     pub fn seal_block(&mut self, block: Block) {
-        if self.blocks[block.index()].sealed {
+        if self.work.blocks[block.index()].sealed {
             return;
         }
-        let incomplete = std::mem::take(&mut self.blocks[block.index()].incomplete);
-        for (var, _) in incomplete {
-            self.open.push((block, var));
-            self.close();
+        if self.work.blocks[block.index()].incomplete != 0 {
+            let mut vars = Vec::new();
+            self.work.incomplete.retain(|&(b, var)| {
+                if b == block {
+                    vars.push(var);
+                }
+                b != block
+            });
+            for var in vars {
+                self.work.open.push((block, var));
+                self.close();
+            }
         }
-        self.blocks[block.index()].sealed = true;
+        self.work.blocks[block.index()].sealed = true;
     }
 
     pub fn seal_all_blocks(&mut self) {
-        for i in 0..self.blocks.len() {
+        for i in 0..self.work.blocks.len() {
             self.seal_block(Block(i as u32));
         }
     }
@@ -371,12 +412,12 @@ impl<'a> FunctionBuilder<'a> {
     // ----- variables -------------------------------------------------------------------------
 
     pub fn declare_var(&mut self, ty: Type) -> Variable {
-        self.var_types.push(ty);
-        Variable(self.var_types.len() as u32 - 1)
+        self.work.var_types.push(ty);
+        Variable(self.work.var_types.len() as u32 - 1)
     }
 
     pub fn var_type(&self, var: Variable) -> Type {
-        self.var_types[var.0 as usize]
+        self.work.var_types[var.0 as usize]
     }
 
     pub fn def_var(&mut self, var: Variable, val: Value) {
@@ -387,7 +428,7 @@ impl<'a> FunctionBuilder<'a> {
             "{var:?} type"
         );
         self.store_cell(val, block);
-        self.blocks[block.index()].writes |= bit(var);
+        self.work.blocks[block.index()].writes |= bit(var);
         self.note(block, var, val);
     }
 
@@ -400,15 +441,15 @@ impl<'a> FunctionBuilder<'a> {
 
     /// `var` is `val` at the end of `block`.
     fn note(&mut self, block: Block, var: Variable, val: Value) {
-        self.blocks[block.index()].noted |= bit(var);
-        self.defs.insert(u64::from(block.0) << 32 | u64::from(var.0), val);
+        self.work.blocks[block.index()].noted |= bit(var);
+        self.work.defs.insert(u64::from(block.0) << 32 | u64::from(var.0), val);
     }
 
     fn noted(&self, block: Block, var: Variable) -> Option<Value> {
-        if self.blocks[block.index()].noted & bit(var) == 0 {
+        if self.work.blocks[block.index()].noted & bit(var) == 0 {
             return None;
         }
-        self.defs.get(&(u64::from(block.0) << 32 | u64::from(var.0))).copied()
+        self.work.defs.get(&(u64::from(block.0) << 32 | u64::from(var.0))).copied()
     }
 
     /// A parameter of `block` for `var`, whose arguments the caller sees to.
@@ -430,10 +471,11 @@ impl<'a> FunctionBuilder<'a> {
                 break v;
             }
             passed += 1;
-            let st = &self.blocks[at.index()];
+            let st = &self.work.blocks[at.index()];
             if !st.sealed {
                 let p = self.param(at, var);
-                self.blocks[at.index()].incomplete.push((var, p));
+                self.work.blocks[at.index()].incomplete += 1;
+                self.work.incomplete.push((at, var));
                 break p;
             }
             if st.n_preds == 0 {
@@ -443,10 +485,10 @@ impl<'a> FunctionBuilder<'a> {
             if st.forward && st.between & bit(var) == 0 {
                 at = Block(st.over);
             } else if st.n_preds == 1 {
-                at = self.edges[st.last_edge as usize].from;
+                at = self.work.edges[st.last_edge as usize].from;
             } else if !st.forward || self.nested == MAX_NESTED {
                 let p = self.param(at, var);
-                self.open.push((at, var));
+                self.work.open.push((at, var));
                 break p;
             } else {
                 break self.meet(at, var);
@@ -462,29 +504,29 @@ impl<'a> FunctionBuilder<'a> {
     /// it: a parameter only where they differ.
     fn meet(&mut self, block: Block, var: Variable) -> Value {
         self.nested += 1;
-        let base = self.met.len();
-        let mut at = self.blocks[block.index()].last_edge;
+        let base = self.work.met.len();
+        let mut at = self.work.blocks[block.index()].last_edge;
         while at != NONE {
-            let Edge { from, before, .. } = self.edges[at as usize];
+            let Edge { from, before, .. } = self.work.edges[at as usize];
             let v = self.read(from, var);
-            self.met.push(v);
+            self.work.met.push(v);
             at = before;
         }
         self.nested -= 1;
-        let first = self.met[base];
-        if self.met[base..].iter().all(|&v| v == first) {
-            self.met.truncate(base);
+        let first = self.work.met[base];
+        if self.work.met[base..].iter().all(|&v| v == first) {
+            self.work.met.truncate(base);
             self.note(block, var, first);
             return first;
         }
         let p = self.param(block, var);
-        let mut at = self.blocks[block.index()].last_edge;
-        for k in base..self.met.len() {
-            let Edge { term, before, .. } = self.edges[at as usize];
-            self.add_arg(term, block, self.met[k]);
+        let mut at = self.work.blocks[block.index()].last_edge;
+        for k in base..self.work.met.len() {
+            let Edge { term, before, .. } = self.work.edges[at as usize];
+            self.add_arg(term, block, self.work.met[k]);
             at = before;
         }
-        self.met.truncate(base);
+        self.work.met.truncate(base);
         p
     }
 
@@ -502,10 +544,10 @@ impl<'a> FunctionBuilder<'a> {
     /// Append the arguments of the parameters in `open` to the branches of their blocks'
     /// predecessors.
     fn close(&mut self) {
-        while let Some((block, var)) = self.open.pop() {
-            let mut at = self.blocks[block.index()].last_edge;
+        while let Some((block, var)) = self.work.open.pop() {
+            let mut at = self.work.blocks[block.index()].last_edge;
             while at != NONE {
-                let Edge { from, term, before, .. } = self.edges[at as usize];
+                let Edge { from, term, before, .. } = self.work.edges[at as usize];
                 let arg = self.read(from, var);
                 self.add_arg(term, block, arg);
                 at = before;
@@ -535,20 +577,20 @@ impl<'a> FunctionBuilder<'a> {
             "emitting into a filled block {block}"
         );
         let term = data.is_terminator();
-        if !self.cells.is_empty() {
+        if !self.work.cells.is_empty() {
             data.for_each_arg(|v| self.store_cell(v, block));
         }
         let inst = self.func.make_inst(data);
         self.func.set_position(inst, self.source);
         self.func.blocks[block.index()].insts.push(inst);
-        if term && !self.blocks[block.index()].dead {
+        if term && !self.work.blocks[block.index()].dead {
             let succs = self.func.insts[inst.index()].successors();
             for (k, c) in succs.iter().enumerate() {
                 let s = c.block;
                 if succs.iter().take(k).any(|p| p.block == s) {
                     continue;
                 }
-                if connect(&mut self.blocks[s.index()], &mut self.edges, (block, inst), s) {
+                if connect(&mut self.work.blocks[s.index()], &mut self.work.edges, (block, inst), s) {
                     self.late = Some(s);
                 }
             }
@@ -563,19 +605,19 @@ impl<'a> FunctionBuilder<'a> {
 
     /// Branch arguments for `block`'s explicit parameters; SSA parameters are appended later.
     fn call(&self, block: Block, args: &[Value]) -> BlockCall {
-        let st = &self.blocks[block.index()];
+        let st = &self.work.blocks[block.index()];
         debug_assert_eq!(args.len(), st.explicit_params as usize, "argument count for {block}");
         // SSA parameters already created on an unsealed block are completed on sealing, which
         // also covers this new edge; on a sealed block no new edges may appear.
         BlockCall {
             block,
-            args: args.to_vec(),
+            args: args.into(),
         }
     }
 
     /// The pooled constant `data` (of type `ty`, bits `bits`): defined once in the entry block.
     fn konst(&mut self, ty: Type, bits: u64, data: InstData) -> Value {
-        if let Some(&v) = self.consts.get(&(ty, bits)) {
+        if let Some(&v) = self.work.consts.get(&(ty, bits)) {
             return v;
         }
         let Some(&entry) = self.func.layout.first() else {
@@ -588,7 +630,7 @@ impl<'a> FunctionBuilder<'a> {
             .insert(self.n_consts, inst);
         self.n_consts += 1;
         let v = self.func.results(inst)[0];
-        self.consts.insert((ty, bits), v);
+        self.work.consts.insert((ty, bits), v);
         v
     }
     pub fn iconst(&mut self, ty: Type, imm: i64) -> Value {
@@ -724,6 +766,19 @@ impl<'a> FunctionBuilder<'a> {
         self.index_from_f64_general(index, ty, miss)
     }
 
+    /// The integer that `number` is, branching to `miss` where it is none or does not fit. Unlike
+    /// [`Self::index_from_f64`] this needs no bounds check behind it.
+    pub fn integer_from_f64(&mut self, number: Value, ty: Type, miss: Block) -> Value {
+        let i = self.index_from_f64(number, ty, miss);
+        if ty == Type::I64 && self.func.exact_i32_source(number).is_none() {
+            // The greatest integer is no F64, so it can only stand for 2^63.
+            let greatest = self.iconst(ty, i64::MAX);
+            let fits = self.icmp(IntCC::Ne, i, greatest);
+            self.guard(fits, miss);
+        }
+        i
+    }
+
     fn index_from_f64_general(&mut self, index: Value, ty: Type, miss: Block) -> Value {
         // Exact when converting back gives the same number. (An index of 2^63 becomes the
         // greatest integer on some machines: out of bounds all the same.)
@@ -833,22 +888,22 @@ impl<'a> FunctionBuilder<'a> {
         let ty = self.func.value_type(base);
         let by = self.iconst(ty, offset as i64);
         let addr = self.binary(BinaryOp::Iadd, base, by);
-        self.cells.push(KnownCell { addr, words });
+        self.work.cells.push(KnownCell { addr, words });
         addr
     }
 
     fn cell_of(&self, addr: Value) -> Option<usize> {
         // Most values are younger than the last cell.
-        if self.cells.last().is_none_or(|c| c.addr.0 < addr.0) {
+        if self.work.cells.last().is_none_or(|c| c.addr.0 < addr.0) {
             return None;
         }
-        self.cells.binary_search_by_key(&addr.0, |c| c.addr.0).ok()
+        self.work.cells.binary_search_by_key(&addr.0, |c| c.addr.0).ok()
     }
 
     /// Write the cell at `addr`, when it is one, at the end of `block`.
     fn store_cell(&mut self, addr: Value, block: Block) {
         let Some(i) = self.cell_of(addr) else { return };
-        for (k, value) in self.cells[i].words.into_iter().enumerate() {
+        for (k, value) in self.work.cells[i].words.into_iter().enumerate() {
             let store = self.func.make_inst(InstData::Store { kind: MemKind::I64, addr, value, offset: 8 * k as i32 });
             self.func.set_position(store, self.source);
             self.func.blocks[block.index()].insts.push(store);
@@ -856,7 +911,7 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn cell_load(&mut self, kind: MemKind, addr: Value, offset: i32) -> Option<Value> {
-        let words = self.cells[self.cell_of(addr)?].words;
+        let words = self.work.cells[self.cell_of(addr)?].words;
         match (kind, offset) {
             (MemKind::I64, 0) => Some(words[0]),
             (MemKind::I64, 8) => Some(words[1]),
@@ -904,13 +959,13 @@ impl<'a> FunctionBuilder<'a> {
         func: FuncRef,
         args: &[Value],
         effects: CallEffects,
-    ) -> Vec<Value> {
+    ) -> ValueList {
         let inst = self.push(InstData::Call {
             func,
-            args: args.to_vec(),
+            args: args.into(),
         });
         self.func.set_call_effects(inst, effects);
-        self.func.results(inst).to_vec()
+        self.func.results(inst).into()
     }
     pub fn call_indirect_with(
         &mut self,
@@ -918,29 +973,29 @@ impl<'a> FunctionBuilder<'a> {
         callee: Value,
         args: &[Value],
         effects: CallEffects,
-    ) -> Vec<Value> {
+    ) -> ValueList {
         let inst = self.push(InstData::CallIndirect {
             sig,
             callee,
-            args: args.to_vec(),
+            args: args.into(),
         });
         self.func.set_call_effects(inst, effects);
-        self.func.results(inst).to_vec()
+        self.func.results(inst).into()
     }
-    pub fn call_fn(&mut self, func: FuncRef, args: &[Value]) -> Vec<Value> {
+    pub fn call_fn(&mut self, func: FuncRef, args: &[Value]) -> ValueList {
         let inst = self.push(InstData::Call {
             func,
-            args: args.to_vec(),
+            args: args.into(),
         });
-        self.func.results(inst).to_vec()
+        self.func.results(inst).into()
     }
-    pub fn call_indirect(&mut self, sig: SigRef, callee: Value, args: &[Value]) -> Vec<Value> {
+    pub fn call_indirect(&mut self, sig: SigRef, callee: Value, args: &[Value]) -> ValueList {
         let inst = self.push(InstData::CallIndirect {
             sig,
             callee,
-            args: args.to_vec(),
+            args: args.into(),
         });
-        self.func.results(inst).to_vec()
+        self.func.results(inst).into()
     }
     pub fn trap(&mut self, code: u32) {
         self.push(InstData::Trap { code });
@@ -959,14 +1014,14 @@ impl<'a> FunctionBuilder<'a> {
     /// `dest` instead. Whether it does; the block of that branch is the current one then.
     fn pass(&mut self, dest: &BlockCall) -> bool {
         let Some(block) = self.cur else { return false };
-        let (st, data) = (&self.blocks[block.index()], &self.func.blocks[block.index()]);
+        let (st, data) = (&self.work.blocks[block.index()], &self.func.blocks[block.index()]);
         let empty = data.insts.is_empty() && data.params.is_empty() && !data.cold && !data.few_trips && st.writes == 0;
         let one = st.n_preds == 1 && !st.head && !st.dead && st.last_edge as usize >= self.marked;
-        let cells = !self.cells.is_empty() && dest.args.iter().any(|&v| self.cell_of(v).is_some());
+        let cells = !self.work.cells.is_empty() && dest.args.iter().any(|&v| self.cell_of(v).is_some());
         if !empty || !one || cells || dest.block == block || self.func.layout.last() != Some(&block) {
             return false;
         }
-        let Edge { from, term, .. } = self.edges[st.last_edge as usize];
+        let Edge { from, term, .. } = self.work.edges[st.last_edge as usize];
         let mut known = false;
         self.func.insts[term.index()].for_each_successor_mut(|c| {
             known |= c.block == dest.block;
@@ -974,7 +1029,7 @@ impl<'a> FunctionBuilder<'a> {
                 *c = dest.clone();
             }
         });
-        if !known && connect(&mut self.blocks[dest.block.index()], &mut self.edges, (from, term), dest.block) {
+        if !known && connect(&mut self.work.blocks[dest.block.index()], &mut self.work.edges, (from, term), dest.block) {
             self.late = Some(dest.block);
         }
         self.func.layout.pop();
@@ -1012,7 +1067,7 @@ impl<'a> FunctionBuilder<'a> {
     }
     pub fn ret(&mut self, args: &[Value]) {
         self.push(InstData::Return {
-            args: args.to_vec(),
+            args: args.into(),
         });
     }
 
@@ -1020,7 +1075,7 @@ impl<'a> FunctionBuilder<'a> {
     pub fn finish(mut self) {
         self.seal_all_blocks();
         for &b in &self.func.layout {
-            assert!(
+            debug_assert!(
                 self.func.terminator(b).is_some(),
                 "{} ends without a terminator",
                 b

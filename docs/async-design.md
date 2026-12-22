@@ -1,14 +1,26 @@
 > **Scope:** JavaScript only. A design for running `async` functions without promise plumbing,
-> drawn from .NET runtime-async. Parts of it are implemented: the JIT sources cite sections 4.6 and
-> 4.6.2 for the await handling. The "no code yet" status below predates that; sections not cited
-> in the code should be treated as proposals. Superseded in direction by the shared coroutine
-> support in `lumen-vm` once JS moves to the shared loop ([roadmap.md](roadmap.md)).
+> drawn from .NET runtime-async.
 
 # Async functions without promise plumbing — lessons from .NET runtime-async
 
-Status: design proposal (no code yet). Sources: dotnet/runtime at `5b82fc4` (2026-09-23), lumen
-working tree on `perf/gc-handle` (2026-09-24). Paths prefixed `rt:` are relative to the
-dotnet/runtime root; bare paths are relative to `crates/lumen-js/src/`.
+Status: design document, implemented in part. The design in section 4 and the plan in section 7
+are proposals except where the table says otherwise. Section 2 is an analysis of the code as it
+was when the design was written (branch `perf/gc-handle`, 2026-09-24): its file names, line
+numbers and measurements do not describe the current code. Sources: dotnet/runtime at `5b82fc4`
+(2026-09-23). Paths prefixed `rt:` are relative to the dotnet/runtime root; bare paths are
+relative to `crates/lumen-js/src/`.
+
+| Part of the design | In the code |
+| --- | --- |
+| Async bodies on the shared loop instead of OS threads | yes: Lumen IR bodies (`ir/suspend.rs`, `interpreter/async_body.rs`); the tree-walker's bodies still use thread coroutines |
+| Coroutine stored with its result promise, no side-table lookup (4.2) | yes: in the promise slot (`eval/promise_fast.rs`), not in a slab |
+| `await` reaction without closures or a derived promise (4.3) | yes: `Reaction` / `Job` with the async function's promise |
+| Cached promise intrinsics and the silent `constructor` check (4.3, stage 0) | yes: `promise_ctor_get_is_silent` |
+| Continuing an `await` in place when no other job is queued | yes: `await_direct` (not part of the design below) |
+| Async callees as inline frames, `Call; Await` fusion, parent chaining (4.1, 4.2) | no |
+| Dead-slot clearing at suspension (4.4) | no |
+| Resume entries in native code, loops with awaits (4.6) | no: the shared JIT does not compile `Yield` and returns to the interpreter |
+| Async stack traces from parent links (4.5) | no |
 
 ## 1. What .NET runtime-async is
 
@@ -170,7 +182,7 @@ The lesson: the big micro-wins come from (a) not allocating anything on synchron
 (b) one continuation per *suspended frame* and one Task per *chain*, and (c) resuming a whole
 chain in one dispatcher loop. Real applications see ~10%.
 
-## 2. lumen today
+## 2. lumen when the design was written
 
 ### 2.1 Execution
 

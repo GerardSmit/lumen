@@ -77,6 +77,10 @@ required-features = ["compiler", "fetch", "timers"]
 # Skip inapplicable integration targets entirely in reduced host builds.
 
 [[test]]
+name = "access"
+required-features = ["node"]
+
+[[test]]
 name = "async_context_io"
 required-features = ["node"]
 

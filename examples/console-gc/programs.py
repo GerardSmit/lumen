@@ -8,6 +8,9 @@ against it and reported. Each result is pass, compile-refused, link-error, crash
 mismatch (skipped when no oracle can exist). Corpora are discovered unchanged, the acceptance
 programs live in programs/<language>/.
 
+With --wasm the programs become WebAssembly modules that run under Node (programs/wasm.mjs)
+instead. The module needs no C compiler: src/wasm.rs is its host.
+
 With --console the same programs become console case batches (hosted output embedded in the
 driver) that boot on the selected targets through the archives in --archive-dir.
 """
@@ -53,6 +56,11 @@ CONSOLE_CAPTURE = 4096
 # Live objects and slab chunks a program may use.
 CONSOLE_LIMITS = (16384, 64)
 BATCH = 60
+WASM_TARGET = "wasm32-unknown-unknown"
+# What every current browser has; the engine's own browser build needs simd128 too.
+WASM_FEATURES = "+simd128,+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext"
+# Linear memory for the stack of compiled code and the runtime.
+WASM_STACK = 1 << 20
 
 # Where unchanged programs live: (root, suffix, recursive).
 CORPORA = {
@@ -490,22 +498,23 @@ def default_lumen():
     return None
 
 
-def runtime_archive(target, rebuild=False, services=()):
-    """Build the hosted runtime archive once per set of optional services. Reused while its sources are unchanged."""
-    extra = sorted(set(services) - {"dynamic-codecs"})
+def runtime_archive(target, rebuild=False, services=(), *, wasm=False):
+    """Build the runtime archive once per set of optional services. Reused while its sources are unchanged."""
+    extra = sorted(set(services) - {"dynamic-codecs"}) + (["wasm-host"] if wasm else [])
     out = target / ("runtime-" + "+".join(extra) if extra else "runtime")
     stamp_file = out / "stamp"
     roots = [HERE / "Cargo.toml", HERE / "Cargo.lock", HERE / "src", CRATES / "lumen-vm/Cargo.toml",
              CRATES / "lumen-vm/src", CRATES / "lumen-common/Cargo.toml", CRATES / "lumen-common/src"]
     stamp = source_stamp([r for r in roots if r.exists()], REPO)
-    release = out / "release"
+    release = out / WASM_TARGET / "release" if wasm else out / "release"
     found = sorted([*release.glob("liblumen_console_gc.a"), *release.glob("lumen_console_gc.lib")]) if release.is_dir() else []
     if found and not rebuild and stamp_file.is_file() and stamp_file.read_text(encoding="utf-8") == stamp:
         return found[0]
     env = dict(os.environ, CARGO_PROFILE_RELEASE_LTO="false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
                CARGO_PROFILE_RELEASE_OPT_LEVEL="2")
     done = run_process(["cargo", "build", "--release", "--manifest-path", HERE / "Cargo.toml", "--target-dir", out,
-                        "--features", ",".join(["trace", "dynamic-codecs", *extra])], 3600, env=env)
+                        "--features", ",".join(["trace", "dynamic-codecs", *extra]),
+                        *(["--target", WASM_TARGET] if wasm else [])], 3600, env=env)
     if done.status != 0:
         raise RuntimeError("cannot build the runtime archive:\n" + done.stderr[-2000:])
     found = sorted([*release.glob("liblumen_console_gc.a"), *release.glob("lumen_console_gc.lib")])
@@ -539,6 +548,7 @@ class Toolchain:
     timeouts: dict
     target: Path = None
     rebuild: bool = False
+    wasm: bool = False
     archives: dict = field(default_factory=dict)
     archive_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -549,10 +559,13 @@ class Toolchain:
             return self.archive
         with self.archive_lock:
             if key not in self.archives:
-                self.archives[key] = runtime_archive(self.target, self.rebuild, key)
+                self.archives[key] = runtime_archive(self.target, self.rebuild, key, wasm=self.wasm)
             return self.archives[key]
 
     def link_command(self, obj, exe, archive=None):
+        if self.wasm:
+            return ["wasm-ld", "--no-entry", "--export=lumen_run", "--gc-sections", "--stack-first", "-z",
+                    f"stack-size={WASM_STACK}", obj, archive or self.archive, "-o", exe]
         cmd = [self.clang, self.driver, obj, archive or self.archive, "-o", exe]
         if shutil.which("lld-link") or shutil.which("ld.lld"):
             cmd.insert(1, "-fuse-ld=lld")
@@ -563,8 +576,10 @@ class Toolchain:
         return cmd
 
 
-def compile_command(lumen, entry, output, emit, *, console=False):
+def compile_command(lumen, entry, output, emit, *, console=False, wasm=False):
     cmd = [lumen, "compile", entry, "--backend", "llvm", "--llvm-dynamic", "--emit", emit, "-o", output]
+    if wasm:
+        cmd.extend(["--target", WASM_TARGET, "--llvm-features", WASM_FEATURES])
     if console:
         cmd.extend(["--llvm-console", "portable", "--llvm-opt", "size"])
     return cmd
@@ -600,9 +615,9 @@ def execute(tools, program):
         if hosted.timed_out:
             return done(TIMEOUT, "hosted run exceeded its time limit", "hosted")
         recorded = recorded_state(hosted, program.recorded)
-        obj = folder / ("program.obj" if os.name == "nt" else "program.o")
+        obj = folder / ("program.obj" if os.name == "nt" and not tools.wasm else "program.o")
         obj.unlink(missing_ok=True)
-        built = run_process(compile_command(tools.lumen, entry, obj, "obj"), tools.timeouts["compile"])
+        built = run_process(compile_command(tools.lumen, entry, obj, "obj", wasm=tools.wasm), tools.timeouts["compile"])
         verdict = classify_compile(built)
         if verdict is None and not obj.is_file():
             verdict = REFUSED, "the compiler wrote no object"
@@ -610,13 +625,14 @@ def execute(tools, program):
             if verdict[0] == REFUSED and hosted.status != 0 and verdict[1].rsplit(": line ", 1)[-1] in hosted.stderr:
                 return done(SKIPPED, "the hosted run rejects it too: " + verdict[1], "hosted")
             return done(*verdict, "compile", recorded)
-        exe = folder / ("program.exe" if os.name == "nt" else "program")
+        exe = folder / ("program.wasm" if tools.wasm else "program.exe" if os.name == "nt" else "program")
         exe.unlink(missing_ok=True)
         linked = run_process(tools.link_command(obj, exe, tools.archive_for(runtime_services(built.stderr))),
                               tools.timeouts["link"])
         if linked.status != 0 or not exe.is_file():
             return done(LINK_ERROR, clip(first_line(linked.stderr, ("undefined", "error")), 300), "link", recorded)
-        native = run_process([exe], tools.timeouts["run"], cwd=program.path.parent)
+        command = ["node", PROGRAMS / "wasm.mjs", exe] if tools.wasm else [exe]
+        native = run_process(command, tools.timeouts["run"], cwd=program.path.parent)
         return done(*classify_run(native, hosted), "run", recorded)
     except Skip as skip:
         return done(SKIPPED, str(skip), "hosted")
@@ -796,15 +812,17 @@ def build_tools(args):
     target = args.target_dir.resolve()
     target.mkdir(parents=True, exist_ok=True)
     clang = shutil.which("clang")
-    if not clang:
-        raise ValueError("clang is required")
+    for tool in ("wasm-ld", "node") if args.wasm else ("clang",):
+        if not shutil.which(tool):
+            raise ValueError(f"{tool} is required")
     hosted_only = not args.only
-    archive = runtime_archive(target, args.rebuild) if hosted_only else None
-    driver = driver_object(target, clang) if hosted_only else None
+    archive = runtime_archive(target, args.rebuild, wasm=args.wasm) if hosted_only else None
+    driver = driver_object(target, clang) if hosted_only and not args.wasm else None
     timeouts = {"hosted": args.timeout, "run": args.timeout, "compile": args.compile_timeout,
                 "link": args.compile_timeout}
-    return Toolchain(lumen, clang, archive, driver, target / "work", Hosted(target / "hosted"),
-                     file_digest(lumen), timeouts, target=target, rebuild=args.rebuild)
+    return Toolchain(lumen, clang, archive, driver, target / ("work-wasm" if args.wasm else "work"),
+                     Hosted(target / "hosted"), file_digest(lumen), timeouts, target=target, rebuild=args.rebuild,
+                     wasm=args.wasm)
 
 
 def main(argv=None):
@@ -824,6 +842,7 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="print the selected programs and stop")
     parser.add_argument("--capabilities", type=Path, help="print the capability table of an earlier --json report")
     parser.add_argument("--require-acceptance", action="store_true", help="fail unless every acceptance program passes")
+    parser.add_argument("--wasm", action="store_true", help="compile to WebAssembly and run under Node")
     consoles = parser.add_argument_group("console targets")
     consoles.add_argument("--only", choices=CONSOLES, nargs="+", default=[],
                           help="emit case batches for these consoles instead of running on the host")
@@ -836,6 +855,8 @@ def main(argv=None):
         return 0
     if args.only and not args.out:
         parser.error("--only requires --out")
+    if args.only and args.wasm:
+        parser.error("--wasm and --only are separate targets")
     programs = select(inventory(), args.language, args.filter, args.origin, args.limit)
     if args.list:
         print(*(f"{p.name}\t{p.path}" for p in programs), sep="\n")
@@ -849,7 +870,7 @@ def main(argv=None):
     print(*summary_lines(results), sep="\n")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(report_document(results, args.build, sys.platform), indent=2) + "\n",
+        args.json.write_text(json.dumps(report_document(results, args.build, WASM_TARGET if args.wasm else sys.platform), indent=2) + "\n",
                              encoding="utf-8")
     failed = any(r.status in FAILURES for r in results)
     refused = args.require_acceptance and any(r.origin == "acceptance" and r.status != PASS for r in results)

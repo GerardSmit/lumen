@@ -5,6 +5,17 @@ more consoles. Use [run_tests.py](run_tests.py) to replay existing images.
 Both default to all eleven targets. Missing emulators, crashes, timeouts,
 unreadable results and failed cases cause a nonzero exit.
 
+The Lumen CLI no longer has the standalone export options (`--llvm-exports`,
+`--llvm-function`, `--llvm-params`). The scripts that build language cases,
+game objects and test archives still pass them: `cases.py`, `check.py --lumen`,
+`library.py`, `features.py`, `storage.py`, `suspension.py`, `originals.py`,
+`interop.py`, `numeric_reference.py`, `packet.py`, `source_trap.py` and
+`m68000.py`. They stop at the compile step, and so does a `ci.py` run that
+builds its archives. Replaying existing images with `run_tests.py`, the
+[standalone programs](#standalone-programs), the
+[trap test](#freestanding-abi-and-trap-test) exporter and the inventory checks
+do not use these options.
+
 The [default suite](cases/suite.json) exercises all five VM frontends
 through JavaScript, TypeScript, Lua, Luau, Python, GDScript and Pascal.
 Each update runs with native inputs and drives
@@ -169,39 +180,13 @@ build invalidates its old manifest.
 
 ## Add a language case
 
-The [suite builder](cases.py) reads source paths relative to its JSON
-file, invokes the shared LLVM exporter and checks the actual C signatures.
-Each function entry gives a source file, exported name, input types and
-result type. Separate symbols allow multiple languages to export the
-same source name. Each check lists the function key, inputs and expected
-result. A scene requires an `(F64, F64) -> F64` update that adds speed and
-wraps once at 256. For example, alongside [advance.py](cases/advance.py)
-save this as `my-suite.json`.
-
-```json
-{
-  "functions": {"update": ["advance.py", "lumen_move", ["F64", "F64"], "F64"]},
-  "explicit_params": ["update"],
-  "cases": [
-    {"name": "motion/wrap", "checks": [["update", [255.5, 2], 1.5]]},
-    {"name": "motion/scene", "scene": "update"}
-  ]
-}
-```
-
-Use `--suite examples/console-gc/cases/my-suite.json` with `ci.py` to
-replace the default language suite. Repeat the flag to combine suites.
-Supported numeric types are `F64`, `F32`, `I32` and `I64`. A hexadecimal
-string such as `"0x8000000000000000"` specifies an exact bit pattern.
-Floating-point checks distinguish the signs of zero and accept two NaNs.
-An optional fourth check field `"strict"` accepts both zero signs and
-rejects NaNs. Both modes compare the actual guest results.
-
-Only functions listed in `explicit_params` pass the declared arguments
-via `--llvm-params`. Dynamic inputs can be specialized to doubles when
-the frontend opts in. The compiler rejects conflicting scalar guards,
-ambiguous operations, hidden receiver reads and paths that need runtime
-helpers. The normal interpreter and VM JIT keep their original semantics.
+The [suite builder](cases.py) reads a JSON file like
+[cases/suite.json](cases/suite.json). `functions` names a source file, the
+exported function, the input types and the result type. `cases` lists checks
+with inputs and expected results, a `scene` or a `record`. Use `--suite PATH`
+with `ci.py` to replace the default language suite, and repeat the flag to
+combine suites. The builder compiles through `--llvm-exports`, so it cannot
+compile a suite now.
 
 ## Borrow a managed record
 
@@ -213,39 +198,25 @@ Only one caller handle survives each handoff. A final collection has to
 reclaim both objects. Field order deliberately differs from the Pascal
 declaration.
 
-For a record case use `["record.py", "lumen_integrate", ["F64*"], "F64"]`
-in `functions`, then `{"name":"motion/fields","record":"update"}` in
-`cases` with `update` as the function key. The builder supplies
-`--llvm-record speed,x`. The two-double pointer always comes from the
-guest. Numeric vectors cannot provide pointers.
+The accepted record inputs are [JS](cases/record.js), [TS](cases/record.ts),
+[Lua](cases/record.lua), [Luau](cases/record.luau), [Python](cases/record.py),
+[GDScript](cases/record.gd) and [Pascal](cases/record.pas).
 
-| Frontend | Accepted input in this example |
-|---|---|
-| [JS](cases/record.js), [TS](cases/record.ts) | Plain data fields with direct parameter bindings |
-| [Lua](cases/record.lua), [Luau](cases/record.luau) | Plain table with numeric fields |
-| [Python](cases/record.py) | Direct attribute reads and writes |
-| [GDScript](cases/record.gd) | A static function on a plain record |
-| [Pascal](cases/record.pas) | A top-level function with a `var` record parameter and `Double` fields |
-
-This is an explicit C binding. Supply the listed doubles in a live array
+This is an explicit C binding. The host supplies the doubles in a live array
 for the whole call. A language object with custom getters, overloaded
 operators, descriptors, proxies or metamethods requires its runtime.
-See the [export contract](../../docs/llvm.md#standalone-functions-and-cross-compilation).
 
-To use your own field names and additional scalar parameters, follow
-[Compile a game update](GAME.md). The [integration test](game/check.c)
-runs all eight compiled inputs on one player, checks the result after
-collecting a temporary actor and reuses the slot for a second actor.
-It tests two linked actors and two arguments that alias the same actor
-on every frontend. Use `--archive-dir target/consoles` to
-reuse the native archives while writing another set of test images and
-reports under a separate `--target-dir`.
+See [Test compiled game updates](GAME.md) for the two-actor fixture.
 
 ## Test262
 
 ```sh
 python -B examples/console-gc/ci.py --target-dir target/consoles --config drivers.json --test262 /path/to/test262
 ```
+
+Building the operator images needs `cases.py`, so this command stops at the
+compile step. The hosted-only run below works. The rest of this section
+describes the adapter and the results of an earlier run.
 
 The [Test262 adapter](../../crates/test262-runner/src/console.rs) reads
 the six upstream directories, including staging. It recognizes complete
@@ -356,8 +327,7 @@ python -B examples/console-gc/ci.py --target-dir target/contract --only ds \
   --archive-dir target/consoles --cases target/contract/exports
 ```
 
-The generated module uses the same shared IR and LLVM backend as game
-exports. It sends a pointer through C and back, reads the address of a
+The generated module uses the shared IR and the `lumen-llvm` backend. It sends a pointer through C and back, reads the address of a
 named C object, calls a helper with a context, handle, index and output
 pointer, and checks both status paths. The four-byte aligned field test
 uses an eight-byte base plus a four-byte offset. On DS, the job also checks
@@ -383,11 +353,9 @@ cannot pass. Normal version 1 reports keep all 64 verdict bits. Add
 [targets.json](targets.json) holds every platform's LLVM settings, slab
 size, C flags, bridge, image and emulator. The four custom Rust target
 files supply additional rustc constraints and are checked against the
-catalog before a build. Use `--backend llvm --llvm-function NAME
---llvm-console ds` for direct emission or `--llvm-console portable --emit
-llvm-bc` for the neutral handoff. This option requires caller-provided
-record and kernel buffers to start at a four-byte aligned address. Plain
-hosted and generic pointer parameters retain their original contracts.
+catalog before a build. `--llvm-console ds` selects the settings of one
+console for an LLVM build, and `--llvm-console portable --emit llvm-bc`
+writes the target-neutral handoff.
 
 The scripts link bitcode, set the target layout and run target optimization
 before emitting objects. Text listings are for inspection. Mega Drive
@@ -399,76 +367,11 @@ and replaces affected floating point operations for Cemu.
 
 ## Standalone AOT feature probes
 
-The [feature runner](features.py) tries each source example separately
-with the standalone LLVM exporter. [Script fixtures](feature_sources.py)
-cover seven inputs. Use the same CLI and console archives as the
-language tests. For example, after a DS run use
-
-```sh
-python -B examples/console-gc/features.py --lumen target/bin/lumen-cli \
-  --archive-dir target/consoles --target-dir target/features --only ds
-```
-
-The workflow has seven language preparation jobs and eleven SDK and
-emulator jobs, each matrix with fail-fast disabled. Each language job
-builds its scalar and managed bitcode and runs its hosted references,
-suspension traces and rejection tests once. It also prepares any
-[assigned original programs](conformance/README.md). The emulator jobs
-verify the build ID, source, ABI, oracle and bitcode before linking
-the shared inputs. Native objects and guest results belong to the
-platform run. Each platform gets its own SDK and emulator cache.
-
-Missing or invalid inputs produce errors for the affected language.
-The other programs can still boot. Incomplete managed groups omit the
-cross-language controls, return an error and cannot qualify for device
-validation. `exports/errors.json` reports missing artifacts and failed
-controls. `exports/features.json` reports the individual programs.
-Larger groups use multiple images with room for four GC controls each.
-
-To prepare Python scalar and storage inputs without an SDK, then
-consume the artifacts from all seven language jobs on one machine, use
-
-```sh
-python -B examples/console-gc/features.py --language python --build "$GITHUB_SHA" \
-  --lumen target/bin/lumen-cli --target-dir target/languages/features/python
-python -B examples/console-gc/storage.py --language python --build "$GITHUB_SHA" \
-  --lumen target/bin/lumen-cli --sources target/languages/features/python/sources \
-  --out target/languages/storage/python
-python -B examples/console-gc/features.py --prepared target/languages/features --build "$GITHUB_SHA" \
-  --archive-dir target/consoles --target-dir target/features --only ds
-python -B examples/console-gc/storage.py --prepared target/languages --build "$GITHUB_SHA" \
-  --archive-dir target/consoles --out target/storage/exports --only ds
-```
-
-The same two steps apply to `storage.py --calls` and `suspension.py`,
-using folders `calls` and `suspension`. The combined local `--lumen`
-commands below also support compiling and linking on one machine.
-
-The numeric, language semantics and runtime integration tables show
-the outcome of each concrete example. Numeric, storage and call exports
-each run four pairs of inputs on the guest. Suspension tests check event
-order. The table also includes the
-existing managed scene and record checks from the regular language
-suite. The host owns the objects in those two checks. A successful record
-update says nothing about whether a script can allocate its own object.
-
-| Mark | Meaning |
-|---|---|
-| OK | The guest reported a passing case. |
-| M | The scalar compiler refused this case and the guest passed its managed export. |
-| FAIL | The guest returned a wrong result. |
-| U | The compiler rejected this standalone example before any guest ran it. |
-| ERR | An unexpected compiler error or regression occurred. |
-| — | No example was supplied or there was no guest verdict. Check the stage outcomes. |
-
-Read `features/features.json` in the platform artifact for the compiler
-diagnostic and `features/reports/summary.json` for guest outcomes.
-Recognized limitations are reported without blocking other probes.
-Compiler crashes, unexpected diagnostics and rejected baseline exports
-fail the job. Promote newly supported probes in the corresponding
-[language plan](conformance/README.md). Hosted execution can use runtime
-services and fall back to bytecode. These tables only describe the
-[standalone ABI](../../docs/llvm.md).
+The [feature runner](features.py) tries each source example separately with
+the standalone LLVM exporter. [Script fixtures](feature_sources.py) cover
+seven inputs. The exporter is gone from the CLI, so the runner cannot compile
+the probes now. The [conformance plans](conformance/README.md) list the
+examples that were assigned to each group.
 
 ### Language coverage
 
@@ -488,292 +391,40 @@ tests still block the optional `--release` gate even when CI is green.
 
 ## Standalone programs
 
-Use `compile --backend llvm --llvm-exports MODULE.json` for several C
-exports in one invocation. Relative sources resolve from the input file.
-For example, save this file next to [counter.js](interop/counter.js).
-
-```json
-{
-  "version": 1,
-  "start": "counter_start",
-  "imports": [
-    {"binding": "nativeSum", "symbol": "host_sum", "params": ["f64", "f64"], "result": "f64", "nounwind": true},
-    {"binding": "nativeBytes", "symbol": "host_bytes", "params": ["bytes"], "result": "u32", "nounwind": true}
-  ],
-  "exports": [
-    {"source": "counter.js", "entry": "add", "symbol": "counter_add", "params": ["f64"], "closed": true},
-    {"source": "counter.js", "entry": "read", "symbol": "counter_read", "params": ["f64"], "closed": true}
-  ]
-}
-```
+[programs.py](programs.py) compiles ordinary programs of each frontend with
+`compile --backend llvm`, links them with [programs/driver.c](programs/driver.c)
+and the dynamic runtime, runs them and compares standard output and the exit
+class with `lumen-cli PROGRAM`. It builds the runtime archive for this machine
+itself.
 
 ```sh
-lumen-cli compile --backend llvm --llvm-exports module.json --llvm-console portable \
-  --emit llvm-bc --llvm-opt size -o module.bc
+python -B examples/console-gc/programs.py --origin acceptance
 ```
 
-The `module.bc.json` report lists entry signatures, live imports, the
-LLVM producer and the frame bound for closed numeric calls. Set `depth`
-on a recursive export. Call the reported start function exactly as
-`uint32_t counter_start(void)` and check for zero before using exports.
-The [fixture](interop.py) compares state, failure and retry with hosted
-programs. It links several independent programs into one test executable.
-The JS graph checks dependency order, live imports, cycles and failures.
+Use `--language`, `--filter` and `--limit` to select programs and `--json PATH`
+for a report. `--wasm` runs them as WebAssembly modules under Node. `--only`
+with `--out` writes console case batches instead. Booting them with
+`--archive-dir` needs archives from a console build with `--dynamic`, and that
+build stops at the compile step now.
 
-The caller supplies each `bytes` argument as a borrowed `const uint8_t *`
-and a `uint32_t` length. The probe includes an empty range and an embedded
-zero followed by a multibyte character. It calls the SDK's string length
-function only on a local, terminated copy. The failure control
-returns a wrong length on the final call. Only `sdk/borrowed-bytes`
-should then fail. Neither callback nor import owns the borrowed data.
-Do not poll the collector from an interrupt or retain the pointer.
-
-```sh
-python -B examples/console-gc/numeric_reference.py --lumen target/bin/lumen-cli --out target/reference
-python -B examples/console-gc/interop.py --lumen target/bin/lumen-cli --out target/interop/exports --only ds
-python -B examples/console-gc/ci.py --target-dir target/interop --archive-dir target/consoles \
-  --cases target/interop/exports --only ds
-python -B examples/console-gc/negative_control.py --target-dir target/consoles \
-  --interop target/interop/exports --only ds
-```
-
-The [source probe](source_trap.py) generates `depth_probe` with a depth
-limit of eight and forces a trap. The guest publishes the trap code (T),
-build ID (I), program counter (P), return address (R), runtime anchor
-address (B) and relative offset (D). Its compact machine-readable report
-includes a signed 24-bit displacement, a 32-bit trap code and a per-link
-32-bit test ID. Keep the unstripped ELF with the image and manifest.
-The ID identifies the matching link. The manifest also checks the
-image SHA-256 digest. Substitute the guest's hexadecimal addresses and
-ID in the following command.
+The [trap probe](source_trap.py) guests publish a trap code, build ID, program
+counter, return address, anchor address and offset. Keep the unstripped ELF
+with the image and manifest, and pass the hexadecimal values to
+[symbolize.py](symbolize.py).
 
 ```sh
 python -B examples/console-gc/symbolize.py target/trap/tests/ds/lumen.elf \
   --id "$ID" --anchor depth_probe --base "$BASE" --pc "$PC" --trap-label
 ```
 
-Each emitted test object has a `.link.json` report with actual ELF
-imports, function sizes and static references to software double helpers.
-The counts describe relocation sites. They do not measure execution time.
+## Storage, call and suspension fixtures
 
-## Bounded storage fixtures
-
-Build the selected frontends with `llvm-number-map`, which includes
-`llvm-managed`. Run the suite with `--storage --number-map`
-to include the array, record, text, table and observation services in the
-test archive. The numeric keys can be omitted from archives used for
-other suites. This also works on the separate 68000 build.
-Run `features.py` first. Its source files are the inputs for both the
-hosted and native comparisons.
-
-```sh
-python -B examples/console-gc/numeric_reference.py --lumen target/bin/lumen-cli \
-  --out target/reference
-python -B examples/console-gc/storage.py --lumen target/bin/lumen-cli \
-  --sources target/features/sources --out target/storage/exports --only ds
-python -B examples/console-gc/ci.py --target-dir target/storage --archive-dir target/consoles \
-  --cases target/storage/exports --only ds
-```
-
-The [storage runner](storage.py) compiles each selected export separately
-so a failed frontend leaves the other diagnostics available. It checks the
-exact helper imports before linking the accepted functions. The hosted
-comparison and guest driver check the same four input pairs against the
-same expected values. The workflow retains `storage/exports/features.json`,
-per-entry bitcode and declarations, the native link map and the guest
-verdict. A missing result remains untested. The managed stage fails when
-a required export regresses.
-
-The JavaScript and TypeScript collection cases test replacement,
-membership, count and numeric retrieval. The set probes add repeated
-zero signs and NaNs. A direct C control checks missing reads, out-of-space
-writes, equality across NaN payloads, and handle type errors. Rejection
-witnesses cover unknown keys in JavaScript, wrong methods, custom
-constructors and unproved key types.
-
-The Unicode cases distinguish byte length (Lua and Luau), code points
-(Python and GDScript) and UTF-16 code units (JavaScript, TypeScript and
-Pascal). Inputs cover an empty string, a supplementary character and an
-accented character. The compiler must reject a shadowed Python `len` and
-a numeric argument passed to it.
-
-The direct C tests exercise seven additional behaviors, including a detached
-cycle, replacement at table capacity, invalid UTF-8 and bounds failures.
-Every test opens and closes its own context so a one-slab arena can be
-reused across different size classes. The fixtures do not require a game
-runtime. Their private ABI is subject to change.
-
-## Original script exports
-
-The optional `llvm-script` profile accepts `script` set to `"default"`
-or `"strict"` on a closed, zero-parameter JS or TS entry in an
-`--llvm-exports` file. A native binding can be an identifier or a
-namespace member. For example, `assert.sameValue` takes two doubles.
-The entry returns zero after every statement has completed. See the
-[original script runner](conformance/README.md#run-the-assigned-original-scripts)
-for the source pins, controls and evidence requirements.
-
-### Closed numeric built-ins
-
-Add `llvm-builtins` to the host CLI alongside the selected language
-features. Pass `--ecma-math` when building the console test archives
-for the full feature and original-script jobs. A numeric-only host that
-does not use the ECMAScript helpers can keep that archive option off.
-
-The compiler first resolves a language binding. A call to a user
-function named `ceil` does not qualify as a call to a built-in. The
-F64 profile covers selected direct Math operations in JS and TS,
-immutable Lua and Luau imports, GDScript utilities, Pascal native
-descriptors and absolute Python imports from the built-in `math`
-module. An alias such as `from math import atan2 as angle` works.
-A shadowed import or a Python function that may require an exception
-edge, such as a general `sqrt`, fails closed.
-
-Use `llvm-script` for script entries. An import can accept one or more
-exact doubles followed by `"bytes?"`, with result `"u32"` and
-`"nounwind": true`. The last argument must be a string literal or
-absent. The host receives a borrowed byte pointer and a 32-bit count.
-The omitted argument supplies an empty range. No callback, collection
-or pointer retention is allowed during the borrow. For example, the
-assertion adapter receives its optional diagnostic this way.
-
-```json
-{
-  "binding": "assert.sameValue",
-  "symbol": "reference_same_value",
-  "params": ["f64", "f64", "bytes?"],
-  "result": "u32",
-  "nounwind": true
-}
-```
-
-The guest controls distinguish signed zeros, compare NaNs, detect a
-failure in the second assertion and check the exact message bytes,
-including an embedded zero and a multibyte character. The scripts use
-the same read-only constants as the hosted Math and Number objects.
-
-### Signed integer output
-
-`llvm-output` accepts a named `output` import on a closed GDScript
-procedure with no arguments. Declare exactly one `i64` for
-GDScript `print`, result `void`,
-and `nounwind` true. Selecting an import affects just that export.
-The host supplies the output policy. For example, an unshadowed
-GDScript print on a stateless class uses this program file.
-
-```json
-{
-  "version": 1,
-  "imports": [{"binding":"line","symbol":"emit_line","params":["i64"],"result":"void","nounwind":true}],
-  "exports": [{"source":"counter.gd","entry":"test","symbol":"count","closed":true,"output":"line"}]
-}
-```
-
-`llvm-fnptr` separately enables exact static managed function pointers
-over signed 32-bit integer lanes. A signature cast cannot change arity
-or width. Neither flag requires target-side heap support. The test
-fixture adds `--integer-output` to the archive builder for decimal text.
-
-### Closed script output and exit status
-
-Select `py,llvm-stream` in the CLI for a closed Python module. It
-compiles `main` to a no-argument C function returning `int32_t`. The
-module resolves the names under `stream` to imports. Only `out` is
-mandatory. `err` receives a terminal diagnostic and `integer` receives
-signed values for decimal display without a trailing newline. The
-frontend emits separators and line endings. The host may neither retain
-the borrowed UTF-8 bytes nor call back into Lumen during the borrow.
-The byte count includes any embedded zero.
-
-```json
-{
-  "version": 1,
-  "imports": [
-    {"binding":"text","symbol":"write_bytes","params":["bytes"],"result":"void","nounwind":true},
-    {"binding":"error","symbol":"write_error","params":["bytes"],"result":"void","nounwind":true},
-    {"binding":"decimal","symbol":"write_int","params":["i64"],"result":"void","nounwind":true}
-  ],
-  "exports": [{"source":"script.py","entry":"main","symbol":"start","closed":true,
-               "stream":{"out":"text","err":"error","integer":"decimal"}}]
-}
-```
-
-The Python frontend uses its constant folder for fixed operands.
-It can specialize indexing into an unmodified literal sequence, length,
-ASCII decimal conversion and simple parameterless procedures. It
-preserves argument evaluation before output, unconditional `finally`,
-`ValueError`, `IndexError` and `sys.exit`. Mutable or shadowed bindings,
-dynamic calls and unproved imports require other support. Constant
-folding does not exercise a dynamic list, a target decimal parser or
-a general exception unwinder. The diagnostic contract excludes the hosted
-traceback. The fixture checks the diagnostic text and exit status as
-well as the full output.
-
-Use `pascal,llvm-stream` for a Pascal program. It implies the
-`llvm-integers` capability for that frontend. The entry uses `main`
-and the same streams. Simple closed procedures can write integer and
-text fragments through `WriteLn` and `IntToStr`. The frontend emits
-the typed bytecode once. The scalar compiler uses its exact conversions,
-including the 32-bit mask on narrower shifts, when compiling the
-program body and each inlined call. Units, escaping procedure values,
-runtime branches and arbitrary library calls are outside this subset.
-
-For an ordinary Pascal integer function, `pascal,llvm-integers` enables
-wrapping negation, complement and masked shifts, and truncating
-division and remainder by a known nonzero constant. The minimum
-integer divided by minus one wraps without evaluating a potentially
-undefined LLVM division. Dynamic divisors still require an exception
-path. None of these flags puts a parser or a heap on the target.
-
-## Managed calls and exceptions
-
-Build the selected frontends with `llvm-control` and include `--calls` when
-building the test archive with `ci.py`, `check.py` or `m68000.py`. Combine
-it with `--storage` for a single archive that runs both suites. After
-`features.py` has prepared the original sources, run a separate image.
-
-```sh
-python -B examples/console-gc/storage.py --calls --lumen target/bin/lumen-cli \
-  --sources target/features/sources --out target/calls/exports \
-  --archive-dir target/consoles --only ds
-```
-
-[The call controls](managed/calls.js) use the hosted VM as the order and
-value reference. [The guest driver](managed/calls.c) also checks owner
-counts, untouched outputs on failure, collection after the factory returns,
-bad signatures, refused allocations, object rethrows and dispatch through
-an existing receiver. A direct scalar export in the same bitcode must have
-no helper call. The [runner](calls.py) requires a precise import set for
-each language probe. The report credits a closure or handler only when
-the corresponding call image returned a guest verdict. A missing image,
-a compiler error and a wrong result stay distinguishable.
-
-Use the subtraction variants to detect argument permutation. Five handlers that
-discard an error check negative zero, NaN and allocation refusal in
-addition to the hosted vectors. The driver fills the one-object
-budget before throwing. The resource status must escape the catch,
-keep the output untouched and leave the existing owner live.
-
-## Host-driven suspension
-
-Use `llvm-delegation` for the CLI and `--suspension` for the archive.
-They can be combined with `llvm-control` and `--calls`.
-
-```sh
-python -B examples/console-gc/suspension.py --lumen target/bin/lumen-cli \
-  --sources target/features/sources --out target/suspension/exports \
-  --archive-dir target/consoles --only ds
-```
-
-[The runner](suspension.py) compares host traces for async functions,
-generators, coroutines and signals. It keeps sources, diagnostics and the
-ABI of every generated factory under `exports/witnesses`. [The C fixture](managed/suspension.c)
-forces collection while suspended. It checks three nested source functions,
-failures at all four child allocations, early close, cleanup on throw,
-rejection reporting, FIFO ordering, reentry and resource refusal.
-The C caller is a test host. It chooses the checkpoint explicitly. See
-[the frame contract](../../docs/portable-runtime-services.md#frame-abi-and-host-contract)
-for the supported subset and the empty-queue shutdown rule.
+[storage.py](storage.py) and [suspension.py](suspension.py) compare one export
+at a time with the hosted VM. The C drivers in `managed/`, such as
+[calls.c](managed/calls.c) and [suspension.c](managed/suspension.c), check owner
+counts, failures and event order. Both scripts need the standalone export, so
+these images cannot be built now. The
+[conformance plans](conformance/README.md) record the assigned examples.
 
 ## Physical test captures
 
@@ -847,49 +498,19 @@ physical device.
 
 ## Optional packed bytecode
 
-Build the producer on the host. Include `--packet` when creating the DS
-or GameCube test archive. Boot both the direct and mixed images with the
-same SDK setup as the other fixtures.
+[packet.py](packet.py) compares one native export that calls a C
+implementation with one that dispatches to a verified module in `lumen-vm`
+through the same typed import. The reload variant replaces that module at a
+safe point. The [producer](../../crates/lumen-vm/examples/pack_kernel.rs) runs
+on the host, and the console needs no parser or JIT.
 
 ```sh
 cargo build --locked -p lumen-vm --no-default-features \
   --features portable-package-builder --example pack_kernel
-python -B examples/console-gc/check.py --only ds --client --packet \
-  --lumen target/debug/lumen-cli --target-dir target/consoles
-python -B examples/console-gc/packet.py --only ds --out target/packet \
-  --archive-dir target/consoles --lumen target/debug/lumen-cli \
-  --producer target/debug/examples/pack_kernel
 ```
 
-The same native JavaScript export calls the same typed import. The
-first C implementation computes the result directly. The second
-dispatches to a verified module in `lumen-vm` and returns to AOT code.
-The producer uses the shared VM instruction encoders. This fixture
-does not require a parser or JIT on the console. It checks refusal of
-a missing service, a truncated package, a one-byte staging shortfall
-and a foreign module key. Inspect `measurement.json` for full sizes
-and mixed-minus-direct deltas. The direct link must discard the loader
-and the portable interpreter.
-
-### Replacing a module at a safe point
-
-Add `,portable-generator` to the producer feature list above, replace
-`--packet` with `--reload` on `check.py` and pass `--reload` to
-`packet.py` as well. Choose a separate output directory. This is the
-DS and GameCube configuration used in CI. It adds an image with eight
-compatible versions and one deliberate frame mismatch. The same native
-entry crosses the same import for all three images.
-
-The third image checks a truncated input, incompatible code, refusal
-during a native borrow, overlap limits, new calls, a retained closure,
-a suspended generator and accumulated host state. The test compares
-`Slot::usage` against the allocator's own counter before and after the
-swap. It runs four sessions. Each must release all allocations before
-the test arena can reuse its storage. The separate `reload_delta`
-in `measurement.json` includes nine embedded files, the additional
-test code and any change in link alignment. The packet and reload
-comparisons use the same test archive, including allocation counters.
-
+The script compiles its native export through `--llvm-exports`, so it cannot
+build the image now.
 
 ## CI and diagnostics
 

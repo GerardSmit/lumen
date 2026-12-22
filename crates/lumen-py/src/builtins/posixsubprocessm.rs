@@ -1,7 +1,7 @@
 //! `_posixsubprocess` on `lumen_os::spawn`: argument conversion only; the child side is shared.
 
 /// A POSIX helper for the subprocess module.
-#[lumen_bind::module(name = "_posixsubprocess")]
+#[lumen_bind::module(name = "_posixsubprocess", needs(process))]
 pub mod _posixsubprocess {
     use crate::bind::path::fs_bytes;
     use crate::object::*;

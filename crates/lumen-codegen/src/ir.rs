@@ -15,6 +15,7 @@
 //! - float-to-int conversions come in saturating and unchecked forms; the unchecked form is
 //!   undefined out of range and front ends guard it.
 
+pub use crate::values::ValueList;
 use std::fmt;
 
 /// A value's type. Pointers are `I64` on native targets and `I32` or `I64` on wasm32 (see
@@ -47,6 +48,7 @@ impl Type {
 macro_rules! entity {
     ($name:ident, $prefix:literal) => {
         #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(transparent)]
         pub struct $name(pub u32);
         impl $name {
             #[inline]
@@ -249,8 +251,8 @@ pub enum ConvOp {
     /// integer, or 0: converted back, not the operand again (but for the power of two just past
     /// the greatest). Tests cheaply whether a float is an integer.
     ToSintAny,
-    /// JavaScript ToInt32: truncate and reduce modulo 2^32; NaN/infinity -> 0.
-    ToJsInt32,
+    /// Truncate and reduce modulo 2^32 (what ECMAScript calls ToInt32); NaN/infinity -> 0.
+    ToInt32Modulo,
     /// F32 → F64.
     Promote,
     /// F64 → F32.
@@ -609,7 +611,7 @@ impl CallEffects {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockCall {
     pub block: Block,
-    pub args: Vec<Value>,
+    pub args: ValueList,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -705,14 +707,14 @@ pub enum InstData {
     /// Call a known function.
     Call {
         func: FuncRef,
-        args: Vec<Value>,
+        args: ValueList,
     },
     /// Call the function at address `callee` (I64, or an I32 table index on wasm32) with
     /// signature `sig`.
     CallIndirect {
         sig: SigRef,
         callee: Value,
-        args: Vec<Value>,
+        args: ValueList,
     },
     /// Leave through the function's trap exit with `code`.
     Trap {
@@ -735,13 +737,17 @@ pub enum InstData {
     /// Branch to `targets[index]`, or `default` when `index` (I32, unsigned) is out of range.
     BrTable {
         index: Value,
-        targets: Vec<BlockCall>,
+        targets: Box<[BlockCall]>,
         default: BlockCall,
     },
     Return {
-        args: Vec<Value>,
+        args: ValueList,
     },
 }
+
+/// Every pass walks over all of them.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<InstData>() == 40);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CheckedOp {
@@ -916,7 +922,7 @@ impl InstData {
                 default,
             } => {
                 f(*index);
-                for t in targets {
+                for t in targets.iter() {
                     t.args.iter().for_each(|&a| f(a));
                 }
                 default.args.iter().for_each(|&a| f(a));
@@ -988,7 +994,7 @@ impl InstData {
                 default,
             } => {
                 *index = f(*index);
-                for t in targets {
+                for t in targets.iter_mut() {
                     call(t, &mut f);
                 }
                 call(default, &mut f);
@@ -1162,7 +1168,7 @@ pub struct ValueData {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BlockData {
-    pub params: Vec<Value>,
+    pub params: ValueList,
     pub insts: Vec<Inst>,
     /// Rarely executed (a slow path or exit): values only such blocks read are computed there.
     pub cold: bool,
@@ -1207,6 +1213,21 @@ static SPARE: std::sync::Mutex<Vec<Function>> = std::sync::Mutex::new(Vec::new()
 const MAX_SPARE: usize = 8;
 const MAX_SPARE_INSTS: usize = 1 << 16;
 
+/// What is known of one instruction besides its data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Note {
+    /// A load or a store.
+    Mem(MemFlags),
+    /// A call with effects of its own, by their number.
+    Call(u32),
+}
+
+const _: () = assert!(size_of::<Note>() == 8);
+
+impl Note {
+    const NONE: Note = Note::Mem(MemFlags::DEFAULT);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Function {
     pub name: String,
@@ -1227,12 +1248,13 @@ pub struct Function {
     /// Some operand may still name an alias: set by [`Function::replace_uses`], cleared by
     /// [`Function::resolve_aliases`].
     pending_aliases: bool,
-    /// Flags of each load and store, by instruction (shorter than `insts`: the rest default).
-    mem_flags: Vec<MemFlags>,
+    /// What is known of each load, store and call, by instruction (shorter than `insts`: the rest
+    /// nothing).
+    notes: Vec<Note>,
     /// Effects of calls to each imported function, by [`FuncRef`] (the rest clobber all).
     func_effects: Vec<CallEffects>,
-    /// Per-call-site effects, by instruction; they override `func_effects`.
-    site_effects: Vec<Option<CallEffects>>,
+    /// The effects [`Note::Call`] refers to; they override `func_effects`.
+    site_effects: Vec<CallEffects>,
     /// Classes whose memory is an array of cells of a size (see [`Function::set_cell`]).
     cells: Vec<(AliasClass, u8)>,
     spare_blocks: SpareBlocks,
@@ -1275,7 +1297,7 @@ impl Function {
         self.sigs.clear();
         self.funcs.clear();
         self.pending_aliases = false;
-        self.mem_flags.clear();
+        self.notes.clear();
         self.func_effects.clear();
         self.site_effects.clear();
         self.cells.clear();
@@ -1298,7 +1320,7 @@ impl Function {
         f.sigs.clone_from(&self.sigs);
         f.funcs.clone_from(&self.funcs);
         f.pending_aliases = self.pending_aliases;
-        f.mem_flags.clone_from(&self.mem_flags);
+        f.notes.clone_from(&self.notes);
         f.func_effects.clone_from(&self.func_effects);
         f.site_effects.clone_from(&self.site_effects);
         f.cells.clone_from(&self.cells);
@@ -1356,7 +1378,8 @@ impl Function {
                 });
                 *p = Value(to.values.len() as u32 - 1);
             }
-            for i in &mut new.insts {
+            let mut insts = std::mem::take(&mut new.insts);
+            for i in &mut insts {
                 let from = *i;
                 let inst = Inst(to.insts.len() as u32);
                 to.insts.push(std::mem::replace(&mut self.insts[from.index()], InstData::Vzero));
@@ -1367,13 +1390,10 @@ impl Function {
                     to.result_pool.push(Value(to.values.len() as u32));
                     to.values.push(ValueData { ty: self.values[v.index()].ty, def: ValueDef::Result(inst, k as u32) });
                 }
-                if let Some(&flags) = self.mem_flags.get(from.index()).filter(|f| **f != MemFlags::DEFAULT) {
-                    to.mem_flags.resize(inst.index(), MemFlags::DEFAULT);
-                    to.mem_flags.push(flags);
-                }
-                if let Some(&Some(effects)) = self.site_effects.get(from.index()) {
-                    to.site_effects.resize(inst.index(), None);
-                    to.site_effects.push(Some(effects));
+                match self.notes.get(from.index()) {
+                    Some(&Note::Mem(flags)) => to.set_mem_flags(inst, flags),
+                    Some(&Note::Call(k)) => to.set_call_effects(inst, self.site_effects[k as usize]),
+                    None => {}
                 }
                 if let Some(&position) = self.positions.get(from.index()).filter(|p| p.line != 0) {
                     to.positions.resize(inst.index(), SourcePosition::default());
@@ -1381,6 +1401,7 @@ impl Function {
                 }
                 *i = inst;
             }
+            to.blocks[n].insts = insts;
         }
         for data in &mut to.insts {
             data.map_args(|v| {
@@ -1403,7 +1424,7 @@ impl Function {
         self.inst_results.reserve(insts);
         self.result_pool.reserve(insts);
         self.values.reserve(insts);
-        self.mem_flags.reserve(insts);
+        self.notes.reserve(insts);
         self.blocks.reserve(insts / 4);
         self.layout.reserve(insts / 4);
     }
@@ -1494,17 +1515,30 @@ impl Function {
 
     /// Effects of the call `inst` alone (overriding its function's).
     pub fn set_call_effects(&mut self, inst: Inst, effects: CallEffects) {
-        let i = inst.index();
-        if self.site_effects.len() <= i {
-            self.site_effects.resize(i + 1, None);
+        let last = self.site_effects.len();
+        // Calls next to each other are often alike.
+        if last == 0 || self.site_effects[last - 1] != effects {
+            self.site_effects.push(effects);
         }
-        self.site_effects[i] = Some(effects);
+        self.note(inst, Note::Call(self.site_effects.len() as u32 - 1));
+    }
+
+    #[inline(always)]
+    fn note(&mut self, inst: Inst, note: Note) {
+        let i = inst.index();
+        if self.notes.len() <= i {
+            if note == Note::NONE {
+                return;
+            }
+            self.notes.resize(i + 1, Note::NONE);
+        }
+        self.notes[i] = note;
     }
 
     /// The effects of `inst` when it is a call.
     pub fn call_effects(&self, inst: Inst) -> CallEffects {
-        if let Some(Some(e)) = self.site_effects.get(inst.index()) {
-            return *e;
+        if let Some(&Note::Call(k)) = self.notes.get(inst.index()) {
+            return self.site_effects[k as usize];
         }
         match self.inst(inst) {
             InstData::Call { func, .. } => self.func_effects(*func),
@@ -1530,21 +1564,14 @@ impl Function {
             "alias class {} out of range",
             flags.class.0
         );
-        let i = inst.index();
-        if self.mem_flags.len() <= i {
-            if flags == MemFlags::DEFAULT {
-                return;
-            }
-            self.mem_flags.resize(i + 1, MemFlags::DEFAULT);
-        }
-        self.mem_flags[i] = flags;
+        self.note(inst, Note::Mem(flags));
     }
 
     pub fn mem_flags(&self, inst: Inst) -> MemFlags {
-        self.mem_flags
-            .get(inst.index())
-            .copied()
-            .unwrap_or_default()
+        match self.notes.get(inst.index()) {
+            Some(&Note::Mem(flags)) => flags,
+            _ => MemFlags::DEFAULT,
+        }
     }
 
     /// Set the flags of the load defining `v`; false when `v` is not a load's result.
@@ -1561,11 +1588,7 @@ impl Function {
     /// Carry `from`'s memory flags and call effects over to its copy `to`.
     pub fn copy_inst_meta(&mut self, from: Inst, to: Inst) {
         self.set_position(to, self.position(from));
-        let flags = self.mem_flags(from);
-        self.set_mem_flags(to, flags);
-        if let Some(Some(e)) = self.site_effects.get(from.index()).copied() {
-            self.set_call_effects(to, e);
-        }
+        self.note(to, self.notes.get(from.index()).copied().unwrap_or(Note::NONE));
     }
 
     /// For a call writing memory of one class only at known bytes ([`CallEffects::at`]): the
@@ -1639,6 +1662,7 @@ impl Function {
     }
 
     /// Create an instruction (not yet placed in a block) and its result values.
+    #[inline]
     pub fn make_inst(&mut self, data: InstData) -> Inst {
         let (fixed, sig) = self.result_types(&data);
         let inst = Inst(self.insts.len() as u32);
@@ -1685,7 +1709,7 @@ impl Function {
     /// Recover the original bits through an exact I32 to F64 conversion.
     /// Unsigned input above i32::MAX only round-trips via modulo 2^32.
     pub fn i32_roundtrip(&self, v: Value, op: ConvOp) -> Option<Value> {
-        if !matches!(op, ConvOp::ToJsInt32 | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny) {
+        if !matches!(op, ConvOp::ToInt32Modulo | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny) {
             return None;
         }
         let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else {
@@ -1697,7 +1721,7 @@ impl Function {
                 to: Type::F64,
                 arg,
             } if self.value_type(arg) == Type::I32
-                && (from == ConvOp::FromSint || from == ConvOp::FromUint && op == ConvOp::ToJsInt32) =>
+                && (from == ConvOp::FromSint || from == ConvOp::FromUint && op == ConvOp::ToInt32Modulo) =>
             {
                 Some(self.resolve(arg))
             }

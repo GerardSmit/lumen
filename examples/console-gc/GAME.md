@@ -1,5 +1,10 @@
 # Test compiled game updates
 
+The builder for these fixtures, [library.py](library.py), compiles each function
+as a standalone export (`--llvm-exports`). The Lumen CLI no longer has that
+option, so the builder stops at the compile step. The actor ownership rules
+below still apply to the C API.
+
 These fixtures check native calls, data layout and GC ownership with a
 small test host. The manifests, actor functions and generated headers
 belong to the test harness. They define no public game API. See the
@@ -13,68 +18,11 @@ GDScript and Pascal then advance the player in turn. Finally, all
 seven inputs simulate a collision between the player and a second actor.
 The actors exchange velocities and move for the rest of the frame.
 
-The fixture specifies the field order in [game.json](game/game.json).
-Lumen compiles the functions to a single native object for each selected
-target. The generated `game.h` declares their C signatures and names
-the fields. The probe links the target object to the test bindings.
-All compilation happens on the development machine.
-
-## Build the example
-
-Use the [build prerequisites](README.md#build-and-run-the-cpu-checks).
-Run from the repository root. Add `.exe` to the Lumen CLI path on Windows.
-
-```sh
-python -B examples/console-gc/library.py --lumen target/debug/lumen-cli \
-  --out target/game/exports --only ds gc wii
-```
-
-The result is a shared `target/game/exports/game.h` and, for example,
-`target/game/exports/gc/game.o`. The client includes the generated header
-and [console_gc.h](console_gc.h). It links against `game.o` and the test
-archive `liblumen_scene.a` built with `check.py --client`. A standalone
-math check can instead pass an ordinary C array of the declared length.
-
-## Define a test case
-
-Start with a JSON file in the same folder as the source files. A smaller
-version of the example uses just two functions.
-
-```json
-{
-  "record_fields": ["limit", "speed", "x"],
-  "explicit_params": ["drive", "damp"],
-  "functions": {
-    "drive": ["drive.js", "drive", ["F64*", "F64", "F64"], "F64"],
-    "damp": ["damp.py", "damp", ["F64*", "F64"], "F64"]
-  }
-}
-```
-
-Pass its path to `library.py --manifest PATH`. Each entry gives the source
-path relative to the manifest, the source function, the argument list and
-the result. The key becomes the suffix of `lumen_game_` in C. The builder
-checks the C signature reported by Lumen and the type in the emitted LLVM
-module before combining functions.
-
-| Manifest item | Meaning |
-|---|---|
-| `F64`, `F32`, `I32`, `I64` | C `double`, `float`, `int` and `long long` on the supported targets |
-| `F64*` | Zero or more leading inputs. Each borrows an array of writable doubles, one per named field |
-| `record_fields` | Between 1 and 64 distinct ASCII identifiers in array order. Omit for scalar functions |
-| `explicit_params` | Names of exports whose numeric arguments should be bound with `--llvm-params`. Use `F64` for untyped numeric inputs in JS, Python and Lua or Luau |
-
-An export can use a subset of the fields. Every export in one manifest
-shares the same order. Changing the order requires rebuilding the C
-client and all dependent game objects together. The runtime checks the
-field count and owner. It cannot infer names or detect reordered fields.
-Keep the generated header, objects and `library.json` together.
-
-The exporter accepts standalone operations and direct, plain numeric
-fields. A plain record has no accessors, custom dispatch, proxies,
-metamethods or hidden references. Operations that require a language
-runtime still need a hosted VM. See the [frontend examples](TESTING.md#borrow-a-managed-record).
-Do not pass a pointer to a VM object as a `double *`.
+`library.py` reads a JSON manifest like [game.json](game/game.json). Each
+entry names a source file, a function, the argument types and the result.
+`record_fields` gives the field order that every function shares. The builder
+would write one native object per target and a `game.h` with the C signatures
+and field names.
 
 ## Own the actor
 
@@ -128,9 +76,8 @@ Add this entry to `functions` in the small example and include
 {"collide_js": ["drive.js", "lumen_collide", ["F64*", "F64*", "F64"], "F64"]}
 ```
 
-The builder supplies `--llvm-record limit,speed,x --llvm-record-count 2`
-and `--llvm-params f64`. Both pointers use the same field order. Acquire
-an owned reference to the next actor before accessing its fields.
+Both pointers use the same field order. Acquire an owned reference to the next
+actor before accessing its fields.
 
 ```c
 int collide(lumen_scene *scene, lumen_actor *player, double dt) {
@@ -152,29 +99,6 @@ For Pascal, use `var` parameters of the same record type.
 
 ## Run the game as a console test
 
-Add `--test` with a freestanding C file defining
-`unsigned lumen_check_game(void)`. Return zero on success or 1–253 for a
-specific failure. The harness compiles it as a separate `driver.o` and
-adds `game/integration` to the built-in lifetime checks. The example
-[client](game/check.c) checks all sixteen exports of the default manifest.
-Codes 10–17 identify two-actor failures in handler order. Codes 20–27
-identify failures when both parameters refer to the same actor.
-
-```sh
-python -B examples/console-gc/library.py --lumen target/debug/lumen-cli \
-  --out target/game/exports --test examples/console-gc/game/check.c --only ds gc wii
-python -B examples/console-gc/ci.py --target-dir target/game --only ds gc wii \
-  --archive-dir target/consoles --cases target/game/exports
-```
-
-Use `--archive-dir` for a prior `ci.py` or `check.py --client` build.
-Omit it and pass `--lumen target/debug/lumen-cli` to build fresh archives.
-Use `--config drivers.json` for [local emulator paths](TESTING.md).
-Read `target/game/reports/summary.json` or `junit.xml`. A normal
-`library.py` build without `--test` leaves the test client out.
-
-For a split build, run `library.py --stage prepare` with the compiler,
-manifest and optional test client. Copy the output directory without
-changing line endings. On the SDK machine, run `library.py --stage emit`
-with the same `--out` directory and the required `--only` targets. The
-script checks the input digests before emitting objects.
+`library.py --test` takes a freestanding C file that defines
+`unsigned lumen_check_game(void)`, as the example [client](game/check.c) does.
+It needs the standalone export, so this test cannot be built now.

@@ -31,13 +31,13 @@ math!(single, "aot-math", f32, floorf(x), ceilf(x), roundevenf(x), roundf(x), tr
       tanf(x), asinf(x), acosf(x), atanf(x), atan2f(x, y), expf(x), logf(x),
       log2f(x), log10f(x), copysignf(x, y), fminf(x, y), fmaxf(x, y));
 
-#[cfg(feature = "aot-ecma-math")]
+#[cfg(feature = "aot-number-math")]
 use lumen_common::ecma_math;
 
-math!(ecmascript, "aot-ecma-math", f64,
-      js_round(x) => ecma_math::round(x, libm::floor),
-      js_sign(x) => ecma_math::sign(x),
-      js_clz32(x) => ecma_math::clz32(x),
-      js_imul(x, y) => ecma_math::imul(x, y),
-      js_hypot(x, y) => ecma_math::hypot(&[x, y], libm::sqrt),
-      js_pow(x, y) => ecma_math::pow(x, y, libm::pow));
+math!(number, "aot-number-math", f64,
+      round_half_up(x) => ecma_math::round(x, libm::floor),
+      sign(x) => ecma_math::sign(x),
+      clz32(x) => ecma_math::clz32(x),
+      imul(x, y) => ecma_math::imul(x, y),
+      hypot_scaled(x, y) => ecma_math::hypot(&[x, y], libm::sqrt),
+      pow_indefinite(x, y) => ecma_math::pow(x, y, libm::pow));

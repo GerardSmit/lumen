@@ -2,8 +2,8 @@
 
 `WebAssembly` (`Module`, `Instance`, `Memory`, `Table`, `Global`, `CompileError`, `LinkError`,
 `RuntimeError`, `validate`, `compile`, `instantiate`) is one `lumen_bind` module,
-`wasm_ops::api` in `lumen-web`. `js/wasm.js` and the raw `__wasm` op namespace are gone; the
-decoder, validator and interpreter (`lumen-web/src/wasm/`) are unchanged.
+`wasm_ops::api` in `lumen-web`, over the decoder, validator and interpreter in
+`lumen-web/src/wasm/`. No JavaScript glue is involved.
 
 ## Publication
 
@@ -30,24 +30,20 @@ that replaced the global first keeps its value. The Bitnest kernel does not ship
   `error_value`.
 - **Promises.** `compile` / `instantiate` take `Value` arguments and return `Promise::ready`, so
   every argument error is a rejection.
-- **Streaming.** `compileStreaming` / `instantiateStreaming` did not exist in `wasm.js` (only
-  `lumen-runtime`'s `process.js` deletes them under `--no-experimental-fetch`); they are still
-  absent.
+- **Streaming.** `compileStreaming` and `instantiateStreaming` are not implemented.
+- **Exceptions.** `WebAssembly.Tag` and `WebAssembly.Exception` do not exist.
 
-## Behavior changes
+## Behavior
 
 - Wrong argument kinds throw `TypeError` (`validate("x")`, `new Module(5)`, `new Instance({})`,
-  a missing or non-object descriptor, an unknown `Global` type, a non-wasm value in `Table.set`);
-  `validate` no longer swallows them.
-- Imports follow the JS API: missing import object or module namespace is a `TypeError`; a wrong
+  a missing or non-object descriptor, an unknown `Global` type, a non-wasm value in `Table.set`).
+- Imports follow the JS API: a missing import object or module namespace is a `TypeError`; a wrong
   import kind, a non-callable function, or a mutable global that is not a `WebAssembly.Global` is a
-  `LinkError`; a number or BigInt satisfies an immutable global of the declared type (it was typed
-  from the value before).
-- `exports` is frozen with a null prototype and an accessor on `Instance.prototype` (it was an
-  own, writable data property), and exported mutable globals are mutable (they were always
-  immutable).
+  `LinkError`; a number or BigInt satisfies an immutable global of the declared type.
+- `exports` is an accessor on `Instance.prototype` that returns a frozen null-prototype object.
+  Exported mutable globals are mutable.
 - Errors are real classes with the spec shape: own `message`, prototype `name`, instances of
-  `Error`; before, `name` was an own enumerable property.
+  `Error`.
 - `Table` accepts only `element: "anyfunc"` / `"funcref"` when given.
 - Methods and accessors of the interfaces are enumerable (Web IDL), and calling a constructor
   without `new` throws.

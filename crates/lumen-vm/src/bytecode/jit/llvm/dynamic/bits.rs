@@ -56,8 +56,8 @@ fn reduction_signature() -> lumen_codegen::Signature {
 fn cold_reductions(f: &lumen_codegen::Function) -> Vec<(lumen_codegen::Inst, Value)> {
     use lumen_codegen::InstData;
     f.blocks.iter().filter(|block| block.cold).flat_map(|block| &block.insts).filter_map(|&i| {
-        let InstData::Convert { op: ConvOp::ToJsInt32, arg, .. } = *f.inst(i) else { return None };
-        f.i32_roundtrip(arg, ConvOp::ToJsInt32).is_none().then_some((i, arg))
+        let InstData::Convert { op: ConvOp::ToInt32Modulo, arg, .. } = *f.inst(i) else { return None };
+        f.i32_roundtrip(arg, ConvOp::ToInt32Modulo).is_none().then_some((i, arg))
     }).collect()
 }
 
@@ -65,7 +65,7 @@ fn reduce_with(f: &mut lumen_codegen::Function, func: lumen_codegen::FuncRef, us
     f.set_func_effects(func, lumen_codegen::CallEffects::READNONE);
     for (i, arg) in uses {
         // The helper has the same single operand, result and source line.
-        f.insts[i.index()] = lumen_codegen::InstData::Call { func, args: vec![arg] };
+        f.insts[i.index()] = lumen_codegen::InstData::Call { func, args: [arg].as_slice().into() };
     }
 }
 
@@ -79,7 +79,7 @@ pub(super) fn share_reductions(
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let value = b.block_params(entry)[0];
-        let result = b.convert(ConvOp::ToJsInt32, Type::I32, value);
+        let result = b.convert(ConvOp::ToInt32Modulo, Type::I32, value);
         b.ret(&[result]);
         b.finish();
         build.module.define_local(REDUCE, &f, &[], &[], 0, true)
@@ -99,7 +99,7 @@ mod tests {
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let x = b.block_params(entry)[0];
-        let hot = b.convert(ConvOp::ToJsInt32, Type::I32, x);
+        let hot = b.convert(ConvOp::ToInt32Modulo, Type::I32, x);
         let a = emit::wrapping_i32(&mut b, x);
         let y = b.convert(ConvOp::FromUint, Type::F64, a);
         let exact = emit::wrapping_i32(&mut b, y);
@@ -115,7 +115,7 @@ mod tests {
         reduce_with(&mut f, func, uses);
         lumen_codegen::verify::verify(&f).unwrap();
         assert_eq!(f.insts.iter().filter(|i| matches!(i, InstData::Call { .. })).count(), 2);
-        assert_eq!(f.insts.iter().filter(|i| matches!(i, InstData::Convert { op: ConvOp::ToJsInt32, .. })).count(), 1);
+        assert_eq!(f.insts.iter().filter(|i| matches!(i, InstData::Convert { op: ConvOp::ToInt32Modulo, .. })).count(), 1);
         assert!(cold_reductions(&f).is_empty());
     }
 }

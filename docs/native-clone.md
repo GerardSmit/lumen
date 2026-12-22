@@ -52,6 +52,11 @@ Objects are classified with `Ctx::clone_brand` (internal slots), never by `Symbo
 - Functions, symbols, `Symbol` objects, proxies, `Promise`, `WeakMap`, `WeakSet`, `WeakRef` and
   instances of native classes (`Event`, `URL`, `Headers`, ...) are `DataCloneError`s; strings keep
   lone surrogates.
+- A proxy that stands for a plain object can be registered with `hide_proxy` (`is_hidden_proxy`
+  asks). It then clones as an ordinary object. `lumen-runtime` does this for `process.env`.
+- An embedder can make its own native objects cloneable or transferable by registering a codec:
+  `clone_transfer::register_native_codec` (transfer), `register_native_value_codec` and
+  `register_native_graph_value_codec` (copy). The HTML host does so for canvas and geometry types.
 - `Blob` and `File` travel as bytes plus type, name and `lastModified`; file-backed blobs are not
   cloneable (`ERR_INVALID_STATE`).
 - Host objects: an object with `[Symbol.for("lumen.transferable.clone")]()` returning
@@ -82,14 +87,3 @@ transferred port indexes first, so a port the value does not reference still rea
 `MessageEvent.ports`. Readers reject unknown tags, truncation and bad indexes with
 `DataCloneError`. The layouts of arrays, plain objects and errors differ from the JavaScript
 serializer's; both ends are this module, so nothing else reads them.
-
-## Behaviour changes from the JavaScript glue
-
-- Native-class instances and proxies now fail instead of becoming `{}`.
-- `Date` and `RegExp` have identity (a shared `Date` clones to one `Date`).
-- Arrays keep holes and named properties; objects with a `__proto__` key stay own data.
-- Errors keep `cause`; `DOMException` keeps its message.
-- Lone surrogates survive the wire (they became U+FFFD through `TextEncoder`).
-- Float16Array travels; `Blob`/`File` copy their bytes instead of sharing them when cloned
-  locally.
-- `structuredClone` option errors carry Node's "Received ..." suffix.

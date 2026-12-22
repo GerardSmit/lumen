@@ -372,7 +372,7 @@ fn fill(ctx: &Context, args: &[Value]) -> Res<Value> {
     let size = info.size();
     let indexed = info.text_indices(ctx.rules());
     let initial = if indexed { ctx.typed_iterator_len(&info)? } else { ctx.typed_count(&info) };
-    // JavaScript converts the value before the two positions. They
+    // The value converts before the two positions. They
     // are relative to the original length, although any of the three
     // conversions can resize the buffer before the store.
     let encode = || ctx.element_in(info.kind, info.flags, &arg(args, 1), ORDER);

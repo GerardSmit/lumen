@@ -29,6 +29,7 @@ use lumen_vm::heap::Gc;
 #[cfg(feature = "jit")]
 use lumen_vm::heap::GcBox;
 use lumen_vm::string::ByteStr;
+use lumen_vm::table::Names;
 
 use crate::compile::{CompileTarget, FuncInfo};
 use crate::error::{ErrKind, LResult, LuauError};
@@ -104,6 +105,10 @@ pub struct Ic(u32);
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic(0);
+
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 #[inline(always)]
@@ -185,32 +190,33 @@ pub fn chunk_id(name: &str) -> String {
 }
 
 thread_local! {
-    /// The string constants of the chunk being loaded, by content: one object per distinct
-    /// string, so field inline caches (which compare key identity) hit across its functions.
-    static CHUNK_STRS: std::cell::RefCell<Option<std::collections::HashMap<Vec<u8>, ByteStr>>> =
-        const { std::cell::RefCell::new(None) };
+    /// The names of the runtime that a chunk is being loaded for: its string constants are among them,
+    /// so field inline caches (which compare key identity) hit in every function of every chunk.
+    static CHUNK_STRS: std::cell::RefCell<Option<Names<ByteStr>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Interns the string constants of every compile while alive (see `CHUNK_STRS`).
-struct InternScope;
+/// Makes the string constants of every compile while alive the names of a runtime (see `CHUNK_STRS`).
+struct InternScope<'a>(&'a std::cell::RefCell<Names<ByteStr>>);
 
-impl InternScope {
-    fn new() -> InternScope {
-        CHUNK_STRS.with(|m| *m.borrow_mut() = Some(Default::default()));
-        InternScope
+impl InternScope<'_> {
+    fn new(names: &std::cell::RefCell<Names<ByteStr>>) -> InternScope<'_> {
+        CHUNK_STRS.with(|m| *m.borrow_mut() = Some(names.take()));
+        InternScope(names)
     }
 }
 
-impl Drop for InternScope {
+impl Drop for InternScope<'_> {
     fn drop(&mut self) {
-        CHUNK_STRS.with(|m| *m.borrow_mut() = None);
+        if let Some(names) = CHUNK_STRS.with(|m| m.borrow_mut().take()) {
+            self.0.replace(names);
+        }
     }
 }
 
 impl CompileTarget for Runtime {
     fn str_const(s: &[u8]) -> Value {
         CHUNK_STRS.with(|m| match &mut *m.borrow_mut() {
-            Some(map) => Value::Str(map.entry(s.to_vec()).or_insert_with(|| ByteStr::from_bytes(s)).clone()),
+            Some(names) => Value::Str(names.get(s)),
             None => Value::str(s),
         })
     }
@@ -310,6 +316,29 @@ impl LibProtos {
         let co_resume = finishing_proto("resume", true, native_entry::<co::resume_start::Op>("resume"));
         let co_close = finishing_proto("close", false, native_entry::<co::close_start::Op>("close"));
         LibProtos { pcall, xpcall, tramp, co_resume, co_close }
+    }
+}
+
+#[cfg(feature = "jit")]
+fn native_func(f: &Value) -> Option<&crate::obj::NativeFunc> {
+    let Value::Function(g) = f else { return None };
+    // SAFETY: a native function object is never changed; `f` keeps it alive.
+    match unsafe { &payload(g).kind } {
+        ObjKind::Native(n) => Some(n),
+        _ => None,
+    }
+}
+
+impl Runtime {
+    /// The value thrown for error `e` of native `name`, noting where it was raised.
+    fn native_failed(&mut self, name: &str, e: crate::LuauError) -> Value {
+        if e.kind != ErrKind::Passing {
+            self.trace.clear();
+            self.trace.push(format!("[C] function {name}"));
+            self.trace_native = true;
+        }
+        self.err_kind = e.kind;
+        e.value
     }
 }
 
@@ -469,7 +498,9 @@ impl Runtime {
 
     /// Compile `src` as a function in the current global environment.
     pub fn load(&mut self, src: &[u8], chunk: &str) -> LResult<Value> {
-        let p = self.compile_proto(src, chunk)?;
+        let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        let live_globals = !table(&self.globals).safeenv;
+        let p = self.compile_parsed(&body, chunk, &crate::compile::Options { live_globals, ..self.compile_opts.clone() })?;
         Ok(self.load_proto(
             p,
             #[cfg(feature = "jit")]
@@ -480,12 +511,12 @@ impl Runtime {
     /// Compile `src` to its main prototype without loading it.
     pub fn compile_proto(&mut self, src: &[u8], chunk: &str) -> LResult<Rc<Proto<Runtime>>> {
         let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
-        self.compile_parsed(&body, chunk)
+        self.compile_parsed(&body, chunk, &self.compile_opts)
     }
 
-    fn compile_parsed(&self, body: &crate::ast::FuncBody, chunk: &str) -> LResult<Rc<Proto<Runtime>>> {
-        let interned = InternScope::new();
-        let p = compile_body(body, chunk, &self.compile_opts).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+    fn compile_parsed(&self, body: &crate::ast::FuncBody, chunk: &str, options: &crate::compile::Options) -> LResult<Rc<Proto<Runtime>>> {
+        let interned = InternScope::new(&self.names);
+        let p = compile_body(body, chunk, options).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
         drop(interned);
         Ok(p)
     }
@@ -507,7 +538,7 @@ impl Runtime {
         };
         #[cfg(not(feature = "jit"))]
         let bc = bytes;
-        let interned = InternScope::new();
+        let interned = InternScope::new(&self.names);
         let (p, chunk) = crate::image::decode(bc).map_err(LuauError::rt)?;
         drop(interned);
         let function = self.load_proto(
@@ -524,7 +555,7 @@ impl Runtime {
     pub fn compile_native_image(&mut self, src: &[u8], chunk: &str) -> LResult<(Option<Vec<u8>>, Vec<(String, String)>)> {
         use lumen_vm::bytecode::jit::aot;
         let bc = self.compile_image(src, chunk)?;
-        let interned = InternScope::new();
+        let interned = InternScope::new(&self.names);
         let a = crate::image::decode(&bc).map_err(LuauError::rt)?.0;
         let b = crate::image::decode(&bc).map_err(LuauError::rt)?.0;
         drop(interned);
@@ -545,6 +576,12 @@ impl Runtime {
         for child in p.protos.iter() {
             self.prepare_prototype(child);
         }
+    }
+
+    /// `env` may now change behind the imports resolved from it.
+    pub(crate) fn unsafe_env(&mut self, env: &Gc<Obj>) {
+        table_mut(env).safeenv = false;
+        self.envs_moved = true;
     }
 
     /// A compiled or decoded main prototype as a function in the current global environment.
@@ -1116,16 +1153,16 @@ impl Lang for Runtime {
     });
 
     #[cfg(feature = "jit")]
+    const JIT_GLOBAL_TABLE: Option<fn() -> i32> = Some(|| std::mem::offset_of!(LuauFn, env) as i32);
+    #[cfg(feature = "jit")]
     const JIT_TABLE: Option<TableSpec> = Some(TableSpec {
         tag: 5,
         borrow: Some(borrow_offset),
-        write_ok: &[
-            NO_META,
-            Zero {
-                offset: readonly_offset,
-                width: Width::U8,
-            },
-        ],
+        write_ok: &[Zero {
+            offset: readonly_offset,
+            width: Width::U8,
+        }],
+        fresh_ok: &[NO_META],
         miss_ok: &[NO_META],
         array: Some(ArraySpec {
             vec: arr_offset,
@@ -1153,7 +1190,10 @@ impl Lang for Runtime {
     fn jit_ext(insn: &bc::Insn) -> ExtJit {
         let a = insn.a() as u8;
         let writes = match insn.opcode() {
-            extops::NEW_TABLE | extops::TO_STRING | extops::GET_IMPORT | extops::NEW_CLASS | extops::GET_UDATA_FIELD => Some((a, 1)),
+            extops::GET_IMPORT => {
+                return ExtJit::Known { dst: a, k: insn.aux, stale: std::mem::offset_of!(Runtime, envs_moved) };
+            }
+            extops::NEW_TABLE | extops::TO_STRING | extops::NEW_CLASS | extops::GET_UDATA_FIELD => Some((a, 1)),
             extops::GET_PRIVATE => Some((a, 2)),
             extops::SET_LIST | extops::CLASS_METHOD | extops::SET_PRIVATE | extops::DEFINE => None,
             _ => return ExtJit::Deopt,
@@ -1194,7 +1234,7 @@ impl Lang for Runtime {
             ArithOp::Div => a / b,
             ArithOp::IDiv => ops::num_idiv(a, b),
             ArithOp::Mod => ops::num_mod(a, b),
-            ArithOp::Pow => lumen_vm::bytecode::lang::power(a, b),
+            ArithOp::Pow => lumen_vm::bytecode::power(a, b),
         })
     }
 
@@ -1391,10 +1431,14 @@ impl Lang for Runtime {
     fn set_field_fast(&mut self, obj: &Value, name: &Value, val: &Value, ic: &Cell<Ic>) -> bool {
         if let (Value::Table(g), Value::Str(k)) = (obj, name) {
             let mut t = table_mut(g);
-            if t.readonly || t.meta.is_some() {
+            if t.readonly {
                 return false;
             }
-            return t.set_str_hint(k, val.clone(), hint(ic)).is_ok();
+            return match t.meta {
+                // `__newindex` is for keys the table does not have.
+                Some(_) => t.replace_str_hint(k, val, hint(ic)),
+                None => t.set_str_hint(k, val.clone(), hint(ic)).is_ok(),
+            };
         }
         false
     }
@@ -1615,18 +1659,32 @@ impl Lang for Runtime {
                     Ok(NativeRet::Return(n))
                 }
             }
-            Err(e) => {
-                if e.kind != ErrKind::Passing {
-                    self.trace.clear();
-                    self.trace.push(format!("[C] function {name}"));
-                    self.trace_native = true;
-                }
-                self.err_kind = e.kind;
-                Err(e.value)
-            }
+            Err(e) => Err(self.native_failed(name, e)),
         };
         self.bufs.push(out);
         res
+    }
+
+    const RAW_ENTRIES: bool = true;
+
+    #[cfg(feature = "jit")]
+    fn raw_entry(&self, f: &Value) -> Option<lumen_bind::RawEntry> {
+        native_func(f)?.raw
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_error(&mut self, th: &mut VmThread, call: NativeCall, error: lumen_bind::NativeError) -> Value {
+        self.th = th;
+        let name = native_func(th.slot(call.func)).map_or("", |n| n.name);
+        let e = crate::bind::native_error(self, error);
+        self.native_failed(name, e)
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_wide(&mut self, th: &mut VmThread, call: NativeCall, n: i128) -> Result<Value, Value> {
+        self.th = th;
+        let name = native_func(th.slot(call.func)).map_or("", |n| n.name);
+        <crate::bind::Luau as lumen_bind::Host>::from_int(self, n).map_err(|e| self.native_failed(name, e))
     }
 
     fn call_other(&mut self, th: &mut VmThread, call: NativeCall) -> Result<CallOther, Value> {
@@ -1796,8 +1854,13 @@ impl Lang for Runtime {
                     self.th = th;
                     let mut v = Value::Table(env);
                     for n in &cx.proto.consts[k + 1..=k + i.c()] {
-                        let x = ops::index(self, &v, n);
-                        v = self.lr(x)?;
+                        v = match self.get_index_fast(&v, n) {
+                            Some(x) => x,
+                            None => {
+                                let x = ops::index(self, &v, n);
+                                self.lr(x)?
+                            }
+                        };
                     }
                     th.set_slot(r(i.a()), v);
                 }

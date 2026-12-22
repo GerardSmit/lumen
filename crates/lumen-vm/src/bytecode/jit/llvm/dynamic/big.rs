@@ -4,7 +4,7 @@
 use crate::aot_abi::dynamic::{self as abi, Intrinsic};
 use crate::bytecode::CmpOp;
 use crate::ir::{Arith, Const};
-use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Type, Value};
+use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, Type, Value};
 
 pub(super) fn literal(value: &Const) -> Option<u64> {
     let Const::Big { negative: false, magnitude } = value else { return None };
@@ -29,7 +29,7 @@ pub(super) fn compare(b: &mut FunctionBuilder<'_>, op: CmpOp, x: Value, y: Value
 pub(super) fn supported(op: Arith) -> bool { !matches!(op, Arith::Pow | Arith::UShr) }
 
 pub(super) fn from_number(b: &mut FunctionBuilder<'_>, x: Value, miss: Block) -> Value {
-    let bits = b.index_from_f64(x, Type::I64, miss);
+    let bits = b.integer_from_f64(x, Type::I64, miss);
     let limit = b.iconst(Type::I64, i64::MIN);
     b.guard_in_bounds(bits, limit, miss);
     bits
@@ -143,6 +143,26 @@ pub(super) fn binary(
 mod tests {
     use super::*;
     use lumen_codegen::{interp::{run, BufferEnv}, verify::verify, Function, Signature};
+
+    #[test]
+    fn numbers_past_the_signed_range_are_left_to_the_runtime() {
+        let mut f = Function::new("make", Signature::new(vec![Type::F64], vec![Type::I64, Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let x = b.block_params(entry)[0];
+        let miss = b.create_block();
+        let value = from_number(&mut b, x, miss);
+        let yes = b.iconst(Type::I32, 1);
+        b.ret(&[value, yes]);
+        b.switch_to_block(miss);
+        let (zero, no) = (b.iconst(Type::I64, 0), b.iconst(Type::I32, 0));
+        b.ret(&[zero, no]);
+        b.finish();
+        let make = |x: f64| run(&f, &mut BufferEnv { mem: vec![] }, &[x.to_bits()]).unwrap();
+        let below = (1u64 << 63) - 1024;
+        for n in [0, 1, 1 << 53, below] { assert_eq!(make(n as f64), [n, 1]); }
+        for x in [(1u64 << 63) as f64, -1.0, 0.5, f64::NAN] { assert_eq!(make(x), [0, 0]); }
+    }
 
     #[test]
     fn exact_arithmetic_bails_before_wrapping_and_width_masks_the_low_limb() {

@@ -7,8 +7,9 @@ random streams, output order and arithmetic semantics when adding cases. Use
 storage, and `bigint` where the C# arithmetic requires wider precision. Apply
 explicit width truncation where C# wraps.
 
-The directory contains TypeScript source for all 497 cases in Twine commit
-`d0bc149`. The runner reads the C baseline and expected output from the same
+A file is named after its Twine case. The ports numbered up to 497 are the 497
+cases of Twine commit `d0bc149`; the files with higher numbers port cases added
+to Twine after it. The runner reads the C baseline and expected output from the same
 Twine case directory. Point it at an extract of that commit to reproduce the
 original inventory while the Twine worktree is changing.
 

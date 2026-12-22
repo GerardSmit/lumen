@@ -205,7 +205,8 @@ ops! {
     /// If `C != 0`, keep `R(C-1)` alive below the replacement frame. This
     /// owns storage borrowed by the arguments without changing their ABI.
     TailCall = Abc, None, CALL, TERM, SLOW;
-    /// `return R(A..A+B-1)` (`B == 0`: up to the top).
+    /// `return R(A..A+B-1)` (`B == 0`: up to the top). `C != 0` marks it: the `Call` right before it
+    /// may replace the frame, which has nothing left to do ([`Lang::TAIL_NEST`](super::Lang::TAIL_NEST)).
     Return = Abc, None, TERM;
     /// `R(A..A+B-1) = ...` (`B == 0`: all, setting the top).
     Varargs = Abc, None;

@@ -522,6 +522,7 @@ pub(crate) fn parse_cjs_function_jsx(
         is_generator: false,
         is_async: false,
         is_method: false,
+        fields: None,
         is_fn_expr: true,
         source,
     })
@@ -4431,6 +4432,7 @@ impl Parser {
             is_generator,
             is_async,
             is_method: false,
+            fields: None,
             is_fn_expr: is_expr,
             source: self.src_slice(start, self.prev_end()),
         };
@@ -4722,6 +4724,7 @@ impl Parser {
                 is_generator: false,
                 is_async: false,
                 is_method: false,
+                fields: None,
                 is_fn_expr: false,
                 source: FnSource::None,
             };
@@ -4928,6 +4931,7 @@ impl Parser {
             is_generator,
             is_async,
             is_method: true,
+            fields: None,
             is_fn_expr: false,
             source: self.src_slice(start, self.prev_end()),
         })
@@ -5455,6 +5459,7 @@ impl Parser {
                 is_generator: false,
                 is_async,
                 is_method: false,
+                fields: None,
                 is_fn_expr: false,
                 source: self.src_slice(start, self.prev_end()),
             }
@@ -5504,6 +5509,7 @@ impl Parser {
                 is_generator: false,
                 is_async,
                 is_method: false,
+                fields: None,
                 is_fn_expr: false,
                 source: self.src_slice(start, self.prev_end()),
             }

@@ -11,6 +11,7 @@ pub mod _socket {
 
     use crate::bind::{opaque_instance, type_object, KwArgs, Py, This};
     use crate::object::*;
+    use crate::platform::{Caps, Files};
     use crate::vm::{dict_set_str, Interp};
     use lumen_os::net::{self as net, SockAddr};
     use lumen_os::poll::{PollFd, POLLIN, POLLOUT};
@@ -164,6 +165,10 @@ pub mod _socket {
                 if path.len() >= net::UNIX_PATH_MAX {
                     return Err(plain_os_error(it, "AF_UNIX path too long"));
                 }
+                // An address that starts with a NUL (or is empty) names no file.
+                if path.first().is_some_and(|&b| b != 0) {
+                    it.require(Caps::DISK)?;
+                }
                 Ok(SockAddr::Unix(path))
             }
             AF_INET | AF_INET6 => {
@@ -306,7 +311,7 @@ pub mod _socket {
             && fd >= 0
             && lumen_os::fdctl::set_blocking(fd, false).is_ok();
         let out = sock_call_inner(it, fd, writing, timeout, op);
-        if flip {
+        if flip && it.files().os_fd(fd).is_some() {
             let _ = lumen_os::fdctl::set_blocking(fd, true);
         }
         out
@@ -331,6 +336,8 @@ pub mod _socket {
                 return Err(timeout_error(it));
             }
             let err = loop {
+                // Another thread or a signal handler may have closed it during the wait.
+                it.os_fd(fd)?;
                 match it.unlocked(&mut op) {
                     Ok(v) => return Ok(v),
                     Err(e) if e.errno() == EINTR => crate::builtins::signalm::check(it)?,
@@ -364,24 +371,30 @@ pub mod _socket {
         ty: i32,
         proto: i32,
         timeout: Option<f64>,
+        files: Files,
     }
 
     impl Drop for Sock {
         fn drop(&mut self) {
             if self.fd >= 0 {
-                let _ = net::close(self.fd);
+                let _ = self.files.close(self.fd);
             }
         }
     }
 
+    /// The descriptor (-1 once it is closed, also when that was not through the socket), family
+    /// and timeout.
     fn fields(it: &mut Interp, s: &Py<Sock>) -> R<(i32, i32, Option<f64>)> {
-        s.with(it, |s| (s.fd, s.family, s.timeout))
+        s.with(it, |s| {
+            let fd = s.files.os_fd(s.fd).unwrap_or(-1);
+            (fd, s.family, s.timeout)
+        })
     }
 
     /// The descriptor and timeout of `v` when it is a `socket.socket` (or a subclass instance).
     pub(crate) fn fd_and_timeout(it: &mut Interp, v: &Value) -> Option<(i32, Option<f64>)> {
         let sock = Py::<Sock>::from_value(it, v)?;
-        sock.with(it, |s| (s.fd, s.timeout)).ok()
+        fields(it, &sock).ok().map(|(fd, _, timeout)| (fd, timeout))
     }
 
     fn set_blocking_fd(fd: i32, timeout: Option<f64>) -> lumen_os::net::R<()> {
@@ -406,6 +419,7 @@ pub mod _socket {
             ty,
             proto,
             timeout,
+            files: it.files(),
         };
         if timeout.is_some() {
             set_blocking_fd(fd, timeout).map_err(|e| os_err(it, e))?;
@@ -421,7 +435,7 @@ pub mod _socket {
     #[methods]
     impl Sock {
         #[constructor]
-        fn new(cls: This<Value>, #[varargs] args: &[Value], #[varkw] kw: KwArgs) -> Value {
+        fn new(cls: This<Value>, it: &mut Interp, #[varargs] args: &[Value], #[varkw] kw: KwArgs) -> Value {
             let _ = (args, kw);
             let Value::Obj(cls) = &cls.0 else {
                 unreachable!()
@@ -434,6 +448,7 @@ pub mod _socket {
                     ty: SOCK_STREAM,
                     proto: 0,
                     timeout: None,
+                    files: it.files(),
                 },
             )
         }
@@ -463,7 +478,7 @@ pub mod _socket {
                 if fd < 0 {
                     return Err(it.value_error("negative file descriptor"));
                 }
-                let fd = fd as i32;
+                let fd = it.os_fd(fd as i32)?;
                 let (f, t, p) = match net::socket_info(fd) {
                     Ok(info) => info,
                     Err(e) => return Err(os_err(it, e)),
@@ -475,11 +490,12 @@ pub mod _socket {
                     if proto == -1 { p } else { proto },
                 )
             } else {
+                it.require(Caps::NET)?;
                 let family = if family == -1 { AF_INET } else { family };
                 let ty = if r#type == -1 { SOCK_STREAM } else { r#type };
                 let proto = if proto == -1 { 0 } else { proto };
                 let fd = net::socket(family, ty, proto).map_err(|e| os_err(it, e))?;
-                (fd, family, ty, proto)
+                (it.adopt(fd)?, family, ty, proto)
             };
             let sock = make_sock(it, fd, family, ty, proto)?;
             slf.0.with(it, |s| *s = sock)
@@ -523,10 +539,11 @@ pub mod _socket {
         /// Wait for an incoming connection.  Return a new socket file descriptor
         /// representing the connection, and the address of the client.
         /// For IP sockets, the address info is a pair (hostaddr, port).
-        #[method(name = "_accept")]
+        #[method(name = "_accept", needs(net))]
         fn accept(slf: This<Py<Self>>, it: &mut Interp) -> R<Value> {
             let (fd, _, timeout) = fields(it, &slf.0)?;
             let (nfd, addr) = sock_call(it, fd, false, timeout, || net::accept(fd))?;
+            let nfd = it.adopt(nfd)?;
             let addr = sockaddr_value(it, &addr);
             Ok(Value::tuple(vec![Value::Int(nfd as i64), addr]))
         }
@@ -536,6 +553,7 @@ pub mod _socket {
         /// Bind the socket to a local address.  For IP sockets, the address is a
         /// pair (host, port); the host must refer to the local host. For raw packet
         /// sockets the address is a tuple (ifname, proto [,pkttype [,hatype [,addr]]])
+        #[method(needs(net))]
         fn bind(slf: This<Py<Self>>, it: &mut Interp, address: &Value) -> R<()> {
             let (fd, family, _) = fields(it, &slf.0)?;
             let addr = sockaddr_arg(it, family, address, "bind")?;
@@ -548,7 +566,7 @@ pub mod _socket {
         fn close(slf: This<Py<Self>>, it: &mut Interp) -> R<()> {
             let fd = slf.0.with(it, |s| std::mem::replace(&mut s.fd, -1))?;
             if fd >= 0 {
-                if let Err(e) = net::close(fd) {
+                if let Err(e) = it.files().close(fd) {
                     if e.0 != "ECONNRESET" {
                         return Err(os_err(it, e));
                     }
@@ -570,6 +588,7 @@ pub mod _socket {
         ///
         /// Connect the socket to a remote address.  For IP sockets, the address
         /// is a pair (host, port).
+        #[method(needs(net))]
         fn connect(slf: This<Py<Self>>, it: &mut Interp, address: &Value) -> R<()> {
             match connect_impl(it, &slf.0, address, "connect")? {
                 0 => Ok(()),
@@ -581,6 +600,7 @@ pub mod _socket {
         ///
         /// This is like connect(address), but returns an error code (the errno value)
         /// instead of raising an exception when an error occurs.
+        #[method(needs(net))]
         fn connect_ex(slf: This<Py<Self>>, it: &mut Interp, address: &Value) -> R<i32> {
             connect_impl(it, &slf.0, address, "connect_ex")
         }
@@ -619,6 +639,7 @@ pub mod _socket {
         /// Get a socket option.  See the Unix manual for level and option.
         /// If a nonzero buffersize argument is given, the return value is a
         /// string of that length; otherwise it is an integer.
+        #[method(needs(net))]
         fn getsockopt(
             slf: This<Py<Self>>,
             it: &mut Interp,
@@ -627,6 +648,7 @@ pub mod _socket {
             buflen: Option<i64>,
         ) -> R<Value> {
             let (fd, _, _) = fields(it, &slf.0)?;
+            check_option(it, level, option)?;
             match buflen {
                 None => net::getsockopt_int(fd, level, option)
                     .map(|v| Value::Int(v as i64))
@@ -647,6 +669,7 @@ pub mod _socket {
         /// Set a socket option.  See the Unix manual for level and option.
         /// The value argument can either be an integer, a string buffer, or
         /// None, optlen.
+        #[method(needs(net))]
         fn setsockopt(
             slf: This<Py<Self>>,
             it: &mut Interp,
@@ -656,6 +679,7 @@ pub mod _socket {
             optlen: Option<u32>,
         ) -> R<()> {
             let (fd, _, _) = fields(it, &slf.0)?;
+            check_option(it, level, option)?;
             let r = match (value, optlen) {
                 (Value::None, Some(len)) => net::setsockopt_null(fd, level, option, len),
                 (v, None) if v.is_int_like() => {
@@ -690,7 +714,7 @@ pub mod _socket {
             let t = parse_timeout(it, timeout)?;
             let fd = slf.0.with(it, |s| {
                 s.timeout = t;
-                s.fd
+                s.files.os_fd(s.fd).unwrap_or(-1)
             })?;
             set_blocking_fd(fd, t).map_err(|e| os_err(it, e))
         }
@@ -705,7 +729,7 @@ pub mod _socket {
             let t = if block { None } else { Some(0.0) };
             let fd = slf.0.with(it, |s| {
                 s.timeout = t;
-                s.fd
+                s.files.os_fd(s.fd).unwrap_or(-1)
             })?;
             set_blocking_fd(fd, t).map_err(|e| os_err(it, e))
         }
@@ -724,6 +748,7 @@ pub mod _socket {
         /// at least 0 (if it is lower, it is set to 0); it specifies the number of
         /// unaccepted connections that the system will allow before refusing new
         /// connections. If not specified, a default reasonable value is chosen.
+        #[method(needs(net))]
         fn listen(slf: This<Py<Self>>, it: &mut Interp, backlog: Option<i32>) -> R<()> {
             let (fd, _, _) = fields(it, &slf.0)?;
             let backlog = backlog.unwrap_or(128.min(net::SOMAXCONN)).max(0);
@@ -889,6 +914,7 @@ pub mod _socket {
         ///
         /// Like send(data, flags) but allows specifying the destination address.
         /// For IP sockets, the address is a pair (hostaddr, port).
+        #[method(needs(net))]
         fn sendto(
             slf: This<Py<Self>>,
             it: &mut Interp,
@@ -915,6 +941,18 @@ pub mod _socket {
             let (fd, _, _) = fields(it, &slf.0)?;
             net::shutdown(fd, how).map_err(|e| os_err(it, e))
         }
+    }
+
+    /// Packet filters: their value holds the address of the program, and reading one back writes
+    /// more than the buffer's length says.
+    fn check_option(it: &mut Interp, level: i32, option: i32) -> R<()> {
+        const SO_ATTACH_FILTER: i32 = 26;
+        const SO_ATTACH_REUSEPORT_CBPF: i32 = 51;
+        let linux = cfg!(any(target_os = "linux", target_os = "android"));
+        if linux && level == 1 && [SO_ATTACH_FILTER, SO_ATTACH_REUSEPORT_CBPF].contains(&option) {
+            it.require(Caps::NATIVE)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn nosignal() -> i32 {
@@ -945,13 +983,14 @@ pub mod _socket {
         if !wait_ready(it, fd, true, deadline)? {
             return Err(timeout_error(it));
         }
+        it.os_fd(fd)?;
         Ok(net::take_error(fd).unwrap_or_else(|e| e.errno()))
     }
 
     /// gethostname() -> string
     ///
     /// Return the current host name.
-    #[op]
+    #[op(needs(system))]
     fn gethostname(it: &mut Interp) -> R<String> {
         net::gethostname().map_err(|e| os_err(it, e))
     }
@@ -959,7 +998,7 @@ pub mod _socket {
     /// gethostbyname(host) -> address
     ///
     /// Return the IP address (a string of the form '255.255.255.255') for a host.
-    #[op]
+    #[op(needs(net))]
     fn gethostbyname(it: &mut Interp, hostname: &Value) -> R<String> {
         let name = host_text(it, hostname)?;
         let ip = resolve_ip(it, &name, AF_INET)?;
@@ -970,7 +1009,7 @@ pub mod _socket {
     ///
     /// Return the true host name, a list of aliases, and a list of IP addresses,
     /// for a host.  The host argument is a string giving a host name or IP number.
-    #[op]
+    #[op(needs(net))]
     fn gethostbyname_ex(it: &mut Interp, hostname: &Value) -> R<Value> {
         let name = host_text(it, hostname)?;
         let list = net::getaddrinfo(
@@ -1006,7 +1045,7 @@ pub mod _socket {
     ///
     /// Return the true host name, a list of aliases, and a list of IP addresses,
     /// for a host.  The host argument is a string giving a host name or IP number.
-    #[op]
+    #[op(needs(net))]
     fn gethostbyaddr(it: &mut Interp, ip_address: &Value) -> R<Value> {
         let name = host_text(it, ip_address)?;
         let ip = resolve_ip(it, &name, 0)?;
@@ -1052,7 +1091,7 @@ pub mod _socket {
     /// Return a port number from a service name and protocol name.
     /// The optional protocol name, if given, should be 'tcp' or 'udp',
     /// otherwise any protocol will match.
-    #[op]
+    #[op(needs(net))]
     fn getservbyname(it: &mut Interp, servicename: &str, protocolname: Option<&Value>) -> R<i64> {
         let proto = proto_text(it, protocolname)?;
         match net::getservbyname(servicename, proto.as_deref()) {
@@ -1066,7 +1105,7 @@ pub mod _socket {
     /// Return the service name from a port number and protocol name.
     /// The optional protocol name, if given, should be 'tcp' or 'udp',
     /// otherwise any protocol will match.
-    #[op]
+    #[op(needs(net))]
     fn getservbyport(it: &mut Interp, port: i64, protocolname: Option<&Value>) -> R<String> {
         if !(0..=0xffff).contains(&port) {
             return Err(it.overflow_err("getservbyport: port must be 0-65535."));
@@ -1081,7 +1120,7 @@ pub mod _socket {
     /// getprotobyname(name) -> integer
     ///
     /// Return the protocol number for the named protocol.  (Rarely used.)
-    #[op]
+    #[op(needs(net))]
     fn getprotobyname(it: &mut Interp, protocolname: &str) -> R<i64> {
         match net::getprotobyname(protocolname) {
             Some(p) => Ok(p as i64),
@@ -1095,7 +1134,7 @@ pub mod _socket {
     /// sockets; on some platforms os.close() won't work for socket file descriptors.
     #[op]
     fn close(it: &mut Interp, fd: i32) -> R<()> {
-        match net::close(fd) {
+        match it.files().close(fd) {
             Err(e) if e.0 != "ECONNRESET" => Err(os_err(it, e)),
             _ => Ok(()),
         }
@@ -1107,7 +1146,9 @@ pub mod _socket {
     /// sockets; on some platforms os.dup() won't work for socket file descriptors.
     #[op]
     fn dup(it: &mut Interp, fd: i32) -> R<i32> {
-        net::dup(fd).map_err(|e| os_err(it, e))
+        let fd = it.os_fd(fd)?;
+        let new = net::dup(fd).map_err(|e| os_err(it, e))?;
+        it.adopt(new)
     }
 
     /// socketpair([family[, type [, proto]]]) -> (socket object, socket object)
@@ -1125,7 +1166,12 @@ pub mod _socket {
     ) -> R<Value> {
         let family = family.unwrap_or(AF_UNIX);
         let ty = r#type.unwrap_or(SOCK_STREAM);
+        if family != AF_UNIX {
+            it.require(Caps::NET)?;
+        }
         let (a, b) = net::socketpair(family, ty, proto).map_err(|e| os_err(it, e))?;
+        let (a, b) = (it.adopt(a), it.adopt(b));
+        let (a, b) = (a?, b?);
         let sa = new_socket(it, a, family, ty, proto)?;
         let sb = new_socket(it, b, family, ty, proto)?;
         Ok(Value::tuple(vec![sa, sb]))
@@ -1248,7 +1294,7 @@ pub mod _socket {
     ///     -> list of (family, type, proto, canonname, sockaddr)
     ///
     /// Resolve host and port into addrinfo struct.
-    #[op]
+    #[op(needs(net))]
     fn getaddrinfo(
         it: &mut Interp,
         #[kw] host: &Value,
@@ -1307,7 +1353,7 @@ pub mod _socket {
     /// getnameinfo(sockaddr, flags) --> (host, port)
     ///
     /// Get host and port for a sockaddr.
-    #[op]
+    #[op(needs(net))]
     fn getnameinfo(it: &mut Interp, sockaddr: &Value, flags: i32) -> R<Value> {
         let Some(items) = tuple_items(sockaddr) else {
             return Err(it.type_error("getnameinfo() argument 1 must be a tuple"));

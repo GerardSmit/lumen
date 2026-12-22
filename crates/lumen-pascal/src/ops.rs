@@ -665,7 +665,7 @@ fn int_arith(op: ArithOp, a: i64, b: i64) -> R<Value> {
             }
             a.wrapping_rem(b)
         }
-        ArithOp::Pow => return Ok(Value::Float(lumen_vm::bytecode::lang::power(a as f64, b as f64))),
+        ArithOp::Pow => return Ok(Value::Float(lumen_vm::bytecode::power(a as f64, b as f64))),
     }))
 }
 
@@ -692,7 +692,7 @@ fn float_arith(op: ArithOp, a: f64, b: f64) -> R<Value> {
             }
             a % b
         }
-        ArithOp::Pow => lumen_vm::bytecode::lang::power(a, b),
+        ArithOp::Pow => lumen_vm::bytecode::power(a, b),
     }))
 }
 

@@ -3,6 +3,7 @@
 
 use crate::types::{Mode, TyOf};
 use alloc::string::String;
+use lumen_common::access::Caps;
 
 /// How a script-visible parameter may be passed. Hosts without keywords (JS) pass every named
 /// parameter positionally, in declaration order.
@@ -226,10 +227,14 @@ pub struct FnDesc {
     pub max_pos: u16,
     pub min_pos: u16,
     pub flags: u32,
+    /// `needs(..)`: what the runtime must allow for a call to run.
+    pub needs: Caps,
     /// Generated Rust argument/return types, role and binding flags.
     pub rust_signature: &'static str,
     /// The unboxed entry (emitted when every parameter and the result is a scalar).
     pub scalar: Option<ScalarEntry>,
+    /// The entry on plain words (where every parameter and the result has one).
+    pub raw: Option<lumen_common::native::raw::RawEntry>,
     /// The static type of the result.
     pub ret: TyOf,
 }

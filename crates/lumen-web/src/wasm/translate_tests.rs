@@ -3,8 +3,9 @@
 
 use std::rc::Rc;
 
-use super::exec::{Host, Imports, MemEntity, PAGE_SIZE, Store, Val};
+use super::exec::{Imports, PAGE_SIZE, Store, Val};
 use super::parse::{self, ValType};
+use super::test_util::NoHost;
 use super::translate::{self, *};
 use lumen_codegen::interp::{self, Env};
 use lumen_codegen::{ExtFunc, Function, Signature, opt};
@@ -187,26 +188,13 @@ use ValType::{F32, F64, I32, I64};
 
 // ---- running both ways ------------------------------------------------------------------------
 
-struct NoHost;
-impl Host for NoHost {
-    fn call_host(
-        &mut self,
-        _: usize,
-        _: &[Val],
-        _: &[ValType],
-        _: &mut [MemEntity],
-    ) -> Result<Vec<Val>, String> {
-        Err("no host".into())
-    }
-}
-
-fn val_bits(v: Val) -> u64 {
-    match v {
+fn val_bits(v: &Val) -> u64 {
+    match *v {
         Val::I32(x) => x as u32 as u64,
         Val::I64(x) => x as u64,
         Val::F32(x) => x.to_bits() as u64,
         Val::F64(x) => x.to_bits(),
-        Val::Ref(_) | Val::V128(_) => panic!("ref"),
+        _ => panic!("ref"),
     }
 }
 
@@ -493,7 +481,7 @@ fn differential(bytes: &[u8], cases: &[(u32, Vec<Val>)]) {
             for (i, &ga) in instance.global_addrs.iter().enumerate() {
                 let cell = CELLS + 8 * i as u64;
                 env.wr(GLOBAL_TABLE + 8 * i as u64, cell);
-                env.wr(cell, val_bits(store.globals[ga].get()));
+                env.wr(cell, val_bits(&store.globals[ga].get()));
             }
 
             #[cfg(target_arch = "x86_64")]
@@ -504,7 +492,7 @@ fn differential(bytes: &[u8], cases: &[(u32, Vec<Val>)]) {
                 .collect();
             let want = store.invoke(addr, args.clone(), &mut NoHost, 0);
             let mut ir_args = vec![0u64];
-            ir_args.extend(args.iter().map(|&v| val_bits(v)));
+            ir_args.extend(args.iter().map(val_bits));
             #[cfg(target_arch = "x86_64")]
             if let Some(l) = &loaded {
                 let sig = &funcs[*f as usize].sig;
@@ -518,7 +506,7 @@ fn differential(bytes: &[u8], cases: &[(u32, Vec<Val>)]) {
                 match (&want, &got) {
                     (Ok(w), Ok(g)) => {
                         let same = w.len() == g.len()
-                            && w.iter().zip(g).all(|(&a, &b)| {
+                            && w.iter().zip(g).all(|(a, &b)| {
                                 let (a, b) = (val_bits(a), b);
                                 a == b || (is_nan_bits(a) && is_nan_bits(b))
                             });
@@ -534,14 +522,14 @@ fn differential(bytes: &[u8], cases: &[(u32, Vec<Val>)]) {
                                 _ => ncells[i],
                             };
                             assert_eq!(
-                                val_bits(store.globals[ga].get()),
+                                val_bits(&store.globals[ga].get()),
                                 t,
                                 "global {i} differs after {ctx}"
                             );
                         }
                     }
                     (Err(w), Err(code)) => {
-                        assert_eq!(w, trap::message(*code), "trap kinds differ for {ctx}")
+                        assert_eq!(w.to_string(), trap::message(*code), "trap kinds differ for {ctx}")
                     }
                     (w, g) => panic!("outcomes differ: interpreter {w:?}, native {g:?} for {ctx}"),
                 }
@@ -557,7 +545,7 @@ fn differential(bytes: &[u8], cases: &[(u32, Vec<Val>)]) {
                         .map(|(&b, &t)| bits_val(t, b))
                         .collect();
                     let same = w.len() == g.len()
-                        && w.iter().zip(&g).all(|(&a, &b)| {
+                        && w.iter().zip(&g).all(|(a, b)| {
                             let (a, b) = (val_bits(a), val_bits(b));
                             a == b || (is_nan_bits(a) && is_nan_bits(b))
                         });
@@ -567,7 +555,7 @@ fn differential(bytes: &[u8], cases: &[(u32, Vec<Val>)]) {
                     );
                 }
                 (Err(w), Err(code)) => {
-                    assert_eq!(w, trap::message(code), "trap kinds differ for {ctx}");
+                    assert_eq!(w.to_string(), trap::message(code), "trap kinds differ for {ctx}");
                     continue;
                 }
                 (w, g) => panic!("outcomes differ: interpreter {w:?}, IR {g:?} for {ctx}"),
@@ -581,7 +569,7 @@ fn differential(bytes: &[u8], cases: &[(u32, Vec<Val>)]) {
                     _ => cell,
                 };
                 assert_eq!(
-                    val_bits(store.globals[ga].get()),
+                    val_bits(&store.globals[ga].get()),
                     t,
                     "global {i} differs after {ctx}"
                 );

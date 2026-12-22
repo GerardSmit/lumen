@@ -1,5 +1,5 @@
 //! WebAssembly binary-format decoder (the MVP + a few post-MVP proposals: multi-value results,
-//! sign-extension, non-trapping conversions, bulk memory, fixed-width SIMD). Produces a [`Module`] the interpreter in
+//! sign-extension, non-trapping conversions, bulk memory, fixed-width SIMD, exception handling). Produces a [`Module`] the interpreter in
 //! `exec.rs` runs. Decoding ends with full validation (`validate.rs`), so every module the
 //! interpreter and the native tier see is well-typed.
 
@@ -16,6 +16,39 @@ pub enum ValType {
     ExternRef,
     AnyRef,
     EqRef,
+    ExnRef,
+    /// The type of `ref.null noexn`, a subtype of `ExnRef`.
+    NoExnRef,
+}
+
+impl ValType {
+    /// The type a one-byte value type encodes.
+    pub fn from_byte(b: u8) -> Option<ValType> {
+        Some(match b {
+            0x7f => ValType::I32,
+            0x7e => ValType::I64,
+            0x7d => ValType::F32,
+            0x7c => ValType::F64,
+            0x7b => ValType::V128,
+            0x70 => ValType::FuncRef,
+            0x6f => ValType::ExternRef,
+            0x6e => ValType::AnyRef,
+            0x6d => ValType::EqRef,
+            0x69 => ValType::ExnRef,
+            0x74 => ValType::NoExnRef,
+            _ => return None,
+        })
+    }
+
+    pub fn is_ref(self) -> bool {
+        use ValType::*;
+        matches!(self, FuncRef | ExternRef | AnyRef | EqRef | ExnRef | NoExnRef)
+    }
+
+    /// Whether a value of this type may be used where `want` is expected.
+    pub fn matches(self, want: ValType) -> bool {
+        self == want || (self == ValType::NoExnRef && want == ValType::ExnRef)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +63,7 @@ pub enum ImportKind {
     Table(TableType),
     Memory(Limits),
     Global(GlobalType),
+    Tag(u32), // type index
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +104,7 @@ pub enum ExportKind {
     Table,
     Memory,
     Global,
+    Tag,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +141,8 @@ pub struct Module {
     pub func_types: Vec<u32>,
     pub tables: Vec<TableType>,
     pub memories: Vec<Limits>,
+    /// Type index of each defined exception tag.
+    pub tags: Vec<u32>,
     pub globals: Vec<Global>,
     pub exports: Vec<Export>,
     pub start: Option<u32>,
@@ -224,18 +261,7 @@ impl<'a> Reader<'a> {
 }
 
 fn val_type(b: u8) -> Result<ValType, String> {
-    match b {
-        0x7f => Ok(ValType::I32),
-        0x7e => Ok(ValType::I64),
-        0x7d => Ok(ValType::F32),
-        0x7c => Ok(ValType::F64),
-        0x7b => Ok(ValType::V128),
-        0x70 => Ok(ValType::FuncRef),
-        0x6f => Ok(ValType::ExternRef),
-        0x6e => Ok(ValType::AnyRef),
-        0x6d => Ok(ValType::EqRef),
-        other => Err(format!("wasm: unknown value type 0x{other:x}")),
-    }
+    ValType::from_byte(b).ok_or_else(|| format!("wasm: unknown value type 0x{b:x}"))
 }
 
 /// The most pages a 32-bit memory can have (4 GiB).
@@ -311,6 +337,15 @@ fn global_type(r: &mut Reader) -> Result<GlobalType, String> {
     Ok(GlobalType { val, mutable })
 }
 
+/// A tag's attribute (only 0, an exception, is defined) and type index.
+fn tag_type(r: &mut Reader) -> Result<u32, String> {
+    let attribute = r.byte()?;
+    if attribute != 0 {
+        return Err(format!("wasm: unknown tag attribute {attribute}"));
+    }
+    r.u32()
+}
+
 /// Read a constant/offset init expression (raw bytes) up to and including the terminating `end`.
 fn read_const_expr(r: &mut Reader) -> Result<Vec<u8>, String> {
     let start = r.pos;
@@ -376,14 +411,16 @@ pub fn decode(data: &[u8]) -> Result<Rc<Module>, String> {
         // A section decoder cannot consume bytes belonging to the next section.
         let payload = r.bytes(size).map_err(|_| "wasm: section overruns input")?;
         let mut r = Reader::new(payload);
-        // IDs are not ranks: bulk-memory DataCount precedes Code and Data.
+        // IDs are not ranks: Tag follows Memory, and bulk-memory DataCount precedes Code and Data.
         // Custom sections can repeat anywhere; unsupported section kinds still fail.
         if id != 0 {
             let rank = match id {
-                1..=9 => id,
-                12 => 10,
-                10 => 11,
-                11 => 12,
+                1..=5 => id,
+                13 => 6,
+                6..=9 => id + 1,
+                12 => 11,
+                10 => 12,
+                11 => 13,
                 other => return Err(format!("wasm: unknown section id {other}")),
             };
             if rank <= last_section {
@@ -416,6 +453,11 @@ pub fn decode(data: &[u8]) -> Result<Rc<Module>, String> {
             10 => decode_code(&mut r, &mut m)?,
             11 => decode_data(&mut r, &mut m)?,
             12 => data_count = Some(r.u32()?),
+            13 => {
+                for _ in 0..r.u32()? {
+                    m.tags.push(tag_type(&mut r)?);
+                }
+            }
             other => return Err(format!("wasm: unknown section id {other}")),
         }
         if r.pos != payload.len() {
@@ -479,6 +521,7 @@ fn decode_imports(r: &mut Reader, m: &mut Module) -> Result<(), String> {
                 m.imported_global_count += 1;
                 ImportKind::Global(global_type(r)?)
             }
+            0x04 => ImportKind::Tag(tag_type(r)?),
             other => return Err(format!("wasm: unknown import kind {other}")),
         };
         m.imports.push(Import { module, name, kind });
@@ -514,6 +557,7 @@ fn decode_exports(r: &mut Reader, m: &mut Module) -> Result<(), String> {
             0x01 => ExportKind::Table,
             0x02 => ExportKind::Memory,
             0x03 => ExportKind::Global,
+            0x04 => ExportKind::Tag,
             other => return Err(format!("wasm: unknown export kind {other}")),
         };
         let index = r.u32()?;

@@ -187,7 +187,7 @@ fn exec_code_module(it: &mut Interp, name: &Value, code: &Value, pathname: Optio
     }
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod evalm {
     use super::*;
 

@@ -3,7 +3,7 @@
 //! the module body defines the classes with the shared class services and runs the main class's
 //! entry methods.
 
-mod bytecode;
+pub(crate) mod bytecode;
 mod call;
 mod class;
 mod expr;
@@ -265,7 +265,7 @@ pub fn literal(l: &Lit) -> Option<lumen_vm::ir::Const> {
 pub fn compile_dynamic(compiler: &mut Compiler, source: &str, path: &str) -> Result<(), String> {
     let mut rt = Runtime::new();
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
-    crate::cli::setup_project(&mut rt, &dir);
+    crate::cli::setup_project(&mut rt, &dir, &lumen_os::access::Files::host());
     crate::bind::enter(&mut rt);
     for (name, text) in compiler.native_signatures() {
         let module = signature::Module::parse_named(name, text, HOST).map_err(|e| format!("{path}: {e}"))?;

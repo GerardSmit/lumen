@@ -64,6 +64,8 @@ enum Kind {
 
 enum Use {
     Ctx,
+    /// The runtime's file system.
+    Files(String),
     State {
         inner: String,
         mutable: bool,
@@ -100,6 +102,11 @@ fn scalar_kind(ts: &str) -> Option<&'static str> {
     }
 }
 
+/// The parameter types with a word of their own (`lumen_bind::raw::RawArg`).
+fn has_word(ts: &str) -> bool {
+    matches!(ts, "f64" | "f32" | "i32" | "u32" | "i64" | "u64" | "bool")
+}
+
 /// Converted after the plain arguments: byte slices and class borrows (so nothing that may run
 /// script code follows a borrow).
 fn is_late(ts: &str) -> bool {
@@ -126,6 +133,31 @@ const PRIMITIVES: &[&str] = &[
     "f64", "f32", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "isize", "usize", "i128",
     "u128", "bool", "char", "&str",
 ];
+
+/// The names `needs(..)` takes, with the constants of `Caps` they stand for.
+const CAPS: &[(&str, &str)] = &[
+    ("process", "PROCESS"),
+    ("native", "NATIVE"),
+    ("net", "NET"),
+    ("disk", "DISK"),
+    ("system", "SYSTEM"),
+];
+
+/// The `Caps` expression of the `needs(..)` lists (`None`: there are none).
+fn needs_expr(opts: &Opts) -> Res<Option<String>> {
+    let mut out: Option<String> = None;
+    for (_, names, span) in opts.lists.iter().filter(|(k, _, _)| k == "needs") {
+        for name in names {
+            let Some((_, cap)) = CAPS.iter().find(|(n, _)| n == name) else {
+                let known: Vec<&str> = CAPS.iter().map(|(n, _)| *n).collect();
+                return Err((*span, format!("unknown capability `{name}` (expected one of: {})", known.join(", "))));
+            };
+            let cap = format!("{B}::Caps::{cap}");
+            out = Some(out.map_or(cap.clone(), |all| format!("{all}.with({cap})")));
+        }
+    }
+    Ok(out)
+}
 
 /// `&mut Var<T>` or `&mut Out<T>`.
 fn is_var(ts: &str) -> bool {
@@ -191,6 +223,7 @@ pub fn gen(s: &Spec) -> Res<String> {
     let self_ty = s.self_ty;
     let coerce = s.opts.has("coerce");
     let is_async = s.opts.has("async");
+    let needs = needs_expr(s.opts)?;
 
     // Classify the parameters.
     let mut uses = Vec::new();
@@ -222,6 +255,10 @@ pub fn gen(s: &Spec) -> Res<String> {
                 inner: render(&inner, self_ty, Lt::Infer),
                 mutable,
             });
+            continue;
+        }
+        if base_name(&p.ts) == "Files" && !p.ts.starts_with('&') {
+            uses.push(Use::Files(render(&p.ty, self_ty, Lt::Infer)));
             continue;
         }
         if base_name(&p.ts) == "This" && !p.ts.starts_with('&') {
@@ -299,7 +336,7 @@ pub fn gen(s: &Spec) -> Res<String> {
             .iter()
             .filter_map(|q| {
                 let names: Vec<&str> = q.attrs.iter().map(|a| a.path.as_str()).collect();
-                if is_ctx(&q.ts).is_some() || matches!(base_name(&q.ts), "State" | "This") {
+                if is_ctx(&q.ts).is_some() || matches!(base_name(&q.ts), "State" | "This" | "Files") {
                     None
                 } else if names.contains(&"varargs") {
                     Some(Kind::VarArgs)
@@ -527,16 +564,43 @@ pub fn gen(s: &Spec) -> Res<String> {
         }
     };
 
-    // The unboxed entry.
+    // The unboxed entries.
     let mut items = String::new();
-    let scalar_ok = s.role == Role::Function
+    let contextless = s.role == Role::Function
         && !s.opts.hints.iter().any(|(host, key, _)| host == "js" && key == "ce_reactions")
         && !is_async
         && !coerce
+        // The unboxed entries have no runtime to ask.
+        && needs.is_none()
         && receiver.is_none()
         && uses
             .iter()
-            .all(|u| matches!(u, Use::Arg { default: None, .. }))
+            .all(|u| matches!(u, Use::Arg { default: None, .. }));
+    let raw = if contextless && !ret_static.contains("impl ") && named.iter().all(|(k, _)| has_word(&sig.params[*k].ts)) {
+        let raw = format!("{B}::raw");
+        let args: Vec<&str> = named.iter().map(|(k, _)| sig.params[*k].ts.as_str()).collect();
+        let words = args.iter().enumerate().map(|(n, t)| format!("<{t} as {raw}::RawArg>::from_word(*__w.add({n}))"));
+        items.push_str(&format!(
+            "unsafe extern \"C\" fn {name}_raw(__w: *mut u64) -> u32 {{ use {raw}::NoRaw as _; \
+             let __r = {}({}); \
+             match {raw}::Probe::<{ret_static}>::RET {{ \
+             ::core::option::Option::Some((_, __into)) => {raw}::finish(__w, __into(__r)), \
+             ::core::option::Option::None => ::core::unreachable!() }} }}\n",
+            s.call_path,
+            words.collect::<Vec<_>>().join(", "),
+            name = s.scalar,
+        ));
+        format!(
+            "{{ use {raw}::NoRaw as _; match {raw}::Probe::<{ret_static}>::RET {{ \
+             ::core::option::Option::Some((__ret, _)) => ::core::option::Option::Some({raw}::RawEntry {{ args: &[{}], ret: __ret, call: {}_raw }}), \
+             ::core::option::Option::None => ::core::option::Option::None }} }}",
+            args.iter().map(|t| format!("<{t} as {raw}::RawArg>::RAW")).collect::<Vec<_>>().join(", "),
+            s.scalar,
+        )
+    } else {
+        "::core::option::Option::None".into()
+    };
+    let scalar_ok = contextless
         && named
             .iter()
             .all(|(k, _)| scalar_kind(&sig.params[*k].ts).is_some())
@@ -594,7 +658,7 @@ pub fn gen(s: &Spec) -> Res<String> {
     );
     items.push_str(&format!(
         "pub static {}: {B}::FnDesc = {B}::FnDesc {{ name: {:?}, {}, owner: {}, role: {}, doc: {}, params: &[{}], \
-         max_pos: {max_pos}, min_pos: {min_pos}, flags: {flags}, rust_signature: {rust_signature:?}, scalar: {scalar}, \
+         max_pos: {max_pos}, min_pos: {min_pos}, flags: {flags}, needs: {}, rust_signature: {rust_signature:?}, scalar: {scalar}, raw: {raw}, \
          ret: {B}::__ty!({ret_static}) }};\n",
         s.desc,
         sig.name.strip_prefix("r#").unwrap_or(&sig.name),
@@ -603,6 +667,7 @@ pub fn gen(s: &Spec) -> Res<String> {
         s.role.expr(),
         opt_str(sig.doc.as_deref()),
         params_src.join(", "),
+        needs.clone().unwrap_or_else(|| format!("{B}::Caps::NONE")),
     ));
 
     // Bounds and the body.
@@ -621,6 +686,11 @@ pub fn gen(s: &Spec) -> Res<String> {
         let ty_a = render(&p.ty, self_ty, Lt::Named("'a"));
         match &uses[k] {
             Use::Ctx => call_args.push("__ctx".to_string()),
+            Use::Files(ty) => {
+                bounds.push(format!("H: {B}::FilesHost<Files = {ty}>"));
+                conv_early.push_str(&format!("let __a{k}: {ty} = <H as {B}::FilesHost>::files(__cx);\n"));
+                call_args.push(format!("__a{k}"));
+            }
             Use::State { mutable, .. } => call_args.push(if *mutable {
                 "__st".into()
             } else {
@@ -752,6 +822,9 @@ pub fn gen(s: &Spec) -> Res<String> {
         body.insert_str(0, &format!(
             "if <{ty} as {B}::Class>::DESC.hint(\"js\", \"webidl\").is_some() {{ H::validate_receiver::<{ty}>(__cx, H::this(__cx))?; }}\n"
         ));
+    }
+    if let Some(needs) = &needs {
+        body.insert_str(0, &format!("{P}::require::<H>(__cx, {needs})?;\n"));
     }
     body.push_str(&conv_early);
     body.push_str(&conv_late);

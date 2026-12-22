@@ -1,8 +1,15 @@
 # JavaScript interpreter and native images vs QuickJS-ng
 
+This page describes how to run the comparison and records the results of two measurements. The
+tables are a record of the builds and machine named with them, not of the current code.
+
+The AOT column cannot be reproduced now. JavaScript images hold no machine code any more, so the native
+image example stops with "no native code generated for this script". Use the [LLVM backend](llvm.md) for
+machine code ahead of time. The interpreter and QuickJS-ng parts still apply.
+
 [compare-aot.py](../scripts/bench-engines/compare-aot.py) runs the 14 JavaScript
 microbenchmarks from Ember's `third_party/lumen/docs/benchmarking.md`. Supply the
-same `scripts/bench-engines/bench.js` from that checkout. Its own timing loop
+same `scripts/bench-engines/bench.js` from that checkout (the file is not in the Lumen repository). Its own timing loop
 and returned values are used unchanged for the full suite.
 
 ## Reproduce the comparison

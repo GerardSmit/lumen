@@ -712,7 +712,7 @@ impl Interp {
             key.clone(),
             ModuleRec {
                 body: body.clone(),
-                has_tla: body_has_tla(&body),
+                has_tla: crate::ast::waits(&body),
                 retired_eager_named: None,
                 retired_eager_order: None,
                 src: module_src,
@@ -1757,11 +1757,37 @@ impl Interp {
                 rec.src.clone(),
             )
         };
-        if body_has_tla(&body) {
+        if crate::ast::waits(&body) {
             let resume_src = src.clone();
             self.module_recs.get_mut(key).unwrap().evaluating = true;
             let module_key = key.clone();
             let module_settings = Gc::as_ptr(&self.global) as usize;
+            #[cfg(feature = "compiler")]
+            let compiled = (self.tier != crate::bytecode::Tier::Interp)
+                .then(|| self.with_script_frame(src.clone(), false, |i| {
+                    let coro = crate::ir::suspend_module(i, &body, &env)?.ok()?;
+                    Some((coro, i.resume_frame_here(module_settings)))
+                }))
+                .flatten();
+            #[cfg(feature = "compiler")]
+            if let Some((mut coro, frame)) = compiled {
+                let top = top.unwrap_or_else(|| self.new_promise());
+                let mut coro = crate::coroutine::Coroutine::steps(move |i, signal| {
+                    let saved_meta = i.import_meta.replace(meta.clone());
+                    let suspend = coro.resume(i, signal);
+                    i.import_meta = saved_meta;
+                    match &suspend {
+                        crate::coroutine::Suspend::Done(_) => i.finish_dynamic_module(&module_key, None),
+                        crate::coroutine::Suspend::Throw(e) => i.finish_dynamic_module(&module_key, Some(e.clone())),
+                        _ => {}
+                    }
+                    suspend
+                });
+                coro.set_frame(frame);
+                self.park_async_coro(&top, coro);
+                self.drive_async(top, crate::coroutine::Resume::Next(Value::Undefined));
+                return;
+            }
             let closure: Box<dyn FnOnce(&mut Interp) -> crate::coroutine::Suspend> =
                 Box::new(move |i| {
                     let saved_meta = i.import_meta.take();
@@ -2306,131 +2332,6 @@ pub(crate) fn typed_module_source(text: String, attr_type: Option<&str>) -> Stri
         }
         _ => text,
     }
-}
-
-/// Whether a module body contains top-level `await` (a for-await head, an `await using`, or an
-/// Await expression outside any function/class body) — the async-module test for `import defer`.
-pub(crate) fn body_has_tla(body: &[Stmt]) -> bool {
-    fn stmt(s: &Stmt) -> bool {
-        match s {
-            Stmt::Expr(e) | Stmt::Throw(e) => expr(e),
-            Stmt::Return(v) => v.as_ref().map(expr).unwrap_or(false),
-            Stmt::VarDecl { kind, decls } => {
-                matches!(kind, crate::ast::DeclKind::AwaitUsing)
-                    || decls
-                        .iter()
-                        .any(|(_, init)| init.as_ref().map(expr).unwrap_or(false))
-            }
-            Stmt::If { test, cons, alt } => {
-                expr(test) || stmt(cons) || alt.as_ref().map(|a| stmt(a)).unwrap_or(false)
-            }
-            Stmt::Block(b) => b.iter().any(stmt),
-            Stmt::While { test, body } | Stmt::DoWhile { body, test } => expr(test) || stmt(body),
-            Stmt::For {
-                init,
-                test,
-                update,
-                body,
-            } => {
-                init.as_ref()
-                    .map(|i| match i.as_ref() {
-                        crate::ast::ForInit::VarDecl { decls, .. } => decls
-                            .iter()
-                            .any(|(_, e)| e.as_ref().map(expr).unwrap_or(false)),
-                        crate::ast::ForInit::Expr(e) => expr(e),
-                    })
-                    .unwrap_or(false)
-                    || test.as_deref().map(expr).unwrap_or(false)
-                    || update.as_deref().map(expr).unwrap_or(false)
-                    || stmt(body)
-            }
-            Stmt::ForInOf {
-                right,
-                body,
-                is_await,
-                ..
-            } => *is_await || expr(right) || stmt(body),
-            Stmt::Try {
-                block,
-                handler,
-                finalizer,
-                ..
-            } => {
-                block.iter().any(stmt)
-                    || handler
-                        .as_ref()
-                        .map(|h| &h.1)
-                        .map(|h| h.iter().any(stmt))
-                        .unwrap_or(false)
-                    || finalizer
-                        .as_ref()
-                        .map(|f| f.iter().any(stmt))
-                        .unwrap_or(false)
-            }
-            Stmt::Switch { disc, cases } => {
-                expr(disc)
-                    || cases.iter().any(|c| {
-                        c.test.as_ref().map(expr).unwrap_or(false) || c.body.iter().any(stmt)
-                    })
-            }
-            Stmt::Labeled { body, .. } => stmt(body),
-            Stmt::With { obj, body } => expr(obj) || stmt(body),
-            Stmt::ExportDefault(inner) | Stmt::ExportDecl(inner) => stmt(inner),
-            _ => false,
-        }
-    }
-    fn expr(e: &Expr) -> bool {
-        match e {
-            Expr::Await(_) => true,
-            Expr::ToStr(x) | Expr::OptionalChain(x) => expr(x),
-            Expr::Unary { arg, .. } | Expr::Update { arg, .. } => expr(arg),
-            Expr::Binary { left, right, .. }
-            | Expr::Logical { left, right, .. }
-            | Expr::Assign {
-                target: left,
-                value: right,
-                ..
-            } => expr(left) || expr(right),
-            Expr::Cond { test, cons, alt } => expr(test) || expr(cons) || expr(alt),
-            Expr::Call { callee, args, .. } => {
-                expr(callee)
-                    || args.iter().any(|a| match a {
-                        crate::ast::ArrayElem::Item(e) | crate::ast::ArrayElem::Spread(e) => {
-                            expr(e)
-                        }
-                        _ => false,
-                    })
-            }
-            Expr::New { callee, args, .. } => {
-                expr(callee)
-                    || args.iter().any(|a| match a {
-                        crate::ast::ArrayElem::Item(e) | crate::ast::ArrayElem::Spread(e) => {
-                            expr(e)
-                        }
-                        _ => false,
-                    })
-            }
-            Expr::Member { obj, .. } => expr(obj),
-            Expr::Index { obj, index, .. } => expr(obj) || expr(index),
-            Expr::Seq(v) => v.iter().any(expr),
-            Expr::Array(elems) => elems.iter().any(|a| match a {
-                crate::ast::ArrayElem::Item(e) | crate::ast::ArrayElem::Spread(e) => expr(e),
-                _ => false,
-            }),
-            Expr::Object(props) => props.iter().any(|p| match p {
-                crate::ast::PropDef::KeyValue { value, .. } => expr(value),
-                crate::ast::PropDef::Spread(e) => expr(e),
-                _ => false,
-            }),
-            Expr::Yield { arg, .. } => arg.as_ref().map(|a| expr(a)).unwrap_or(false),
-            Expr::TaggedTemplate { tag, .. } => expr(tag),
-            Expr::ImportCall { spec, options, .. } => {
-                expr(spec) || options.as_ref().map(|o| expr(o)).unwrap_or(false)
-            }
-            _ => false,
-        }
-    }
-    body.iter().any(stmt)
 }
 
 /// A module's parsed export/import tables.

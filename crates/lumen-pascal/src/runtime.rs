@@ -36,11 +36,13 @@ pub struct Options {
     pub include_loader: Option<Loader>,
     /// The symbols `{$IFDEF}` finds defined.
     pub defines: Vec<String>,
+    /// What scripts may reach outside the language: nothing, unless this says otherwise.
+    pub access: lumen_os::access::Access,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { output: Box::new(|s| println!("{s}")), unit_loader: None, include_loader: None, defines: Vec::new() }
+        Options { output: Box::new(|s| println!("{s}")), unit_loader: None, include_loader: None, defines: Vec::new(), access: Default::default() }
     }
 }
 
@@ -51,6 +53,8 @@ pub struct Runtime {
     pub unit_loader: Option<Loader>,
     pub include_loader: Option<Loader>,
     pub defines: Vec<String>,
+    /// See [`Options::access`].
+    pub access: lumen_os::access::Access,
     /// Host classes by Rust type: the index in `env.classes`.
     pub host_classes: HashMap<TypeId, u32>,
     /// The exception the running handler received.
@@ -148,6 +152,7 @@ impl Runtime {
             output: o.output,
             unit_loader: o.unit_loader,
             include_loader: o.include_loader,
+            access: o.access,
             defines: o.defines,
             host_classes: HashMap::new(),
             current_exc: None,

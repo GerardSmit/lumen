@@ -1,5 +1,8 @@
 # RyuJIT lowering / codegen / emitter lessons (from Satori's src/coreclr/jit)
 
+> Research notes on another engine (RyuJIT). Advice here is not a description of what
+> `lumen-codegen` does.
+
 Ranked by speed impact for a simple SSA + LSRA backend. Paths are relative to `src/coreclr/jit`.
 
 ## Tier 1

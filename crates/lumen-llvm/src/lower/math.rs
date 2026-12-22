@@ -147,7 +147,7 @@ impl Lower<'_> {
                     &mut [a],
                 );
             }
-            ToJsInt32 => {
+            ToInt32Modulo => {
                 if let Some(integer) = self.f.i32_roundtrip(arg, op) {
                     return self.v(integer);
                 }

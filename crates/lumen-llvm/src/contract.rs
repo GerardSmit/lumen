@@ -36,6 +36,7 @@ pub(super) struct Contract {
     pub functions: BTreeMap<u32, Helper>,
     pub data: BTreeMap<u32, (CString, u32)>,
     pub callbacks: BTreeMap<u32, CString>,
+    pub indirect: Vec<(Signature, Abi)>,
     pub elf: bool,
 }
 
@@ -142,6 +143,21 @@ impl Module {
         }
         let name = CString::new(format!("lumen_local_{local}")).unwrap();
         self.contract.callbacks.insert(symbol, name);
+        Ok(())
+    }
+
+    /// Calls through an address with this signature reach functions that take native pointers at
+    /// `pointers`. Register it before any caller: a target with other than 64-bit pointers passes
+    /// an I64 differently, and WebAssembly checks the signature of every indirect call.
+    pub fn indirect(&mut self, sig: &Signature, pointers: &[usize]) -> Result<(), String> {
+        if let Some(i) = pointers.iter().find(|&&i| sig.params.get(i) != Some(&Type::I64)) {
+            return Err(format!("expected an I64 address at parameter {i}"));
+        }
+        if self.contract.indirect.iter().any(|(known, _)| known == sig) {
+            return Err("duplicate indirect call signature".into());
+        }
+        let abi = Abi { pointers: pointers.to_vec(), ..Abi::default() };
+        self.contract.indirect.push((sig.clone(), abi));
         Ok(())
     }
 

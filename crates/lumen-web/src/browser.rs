@@ -23,7 +23,7 @@ pub(crate) mod http_ops {
 
         /// `(method, url, headerPairs, bodyOrUndefined, resolve, reject, _redirectMode, options?)`
         /// -> the request's cancellation control.
-        #[op(coerce)]
+        #[op(coerce, needs(net))]
         #[allow(clippy::too_many_arguments)]
         fn request(
             ctx: &mut Ctx,

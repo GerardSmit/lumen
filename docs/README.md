@@ -1,12 +1,15 @@
 # Lumen documentation
 
-Lumen is one engine hosting JavaScript / TypeScript, Python, Luau and Pascal Script on shared infrastructure.
+Lumen is one engine hosting JavaScript / TypeScript, Python, Luau, GDScript and Pascal Script on shared
+infrastructure.
 Start with the [top-level README](../README.md).
 
 ## Overview
 
 - [architecture.md](architecture.md): crate map, what is shared and what is per language, how a
   value, string, table and call flow through the core, how a language is added.
+- [lumen-ir.md](lumen-ir.md): the program format every language is translated to, its rules, operations and
+  passes. Read it before touching a frontend or the lowering.
 - [Shared IR optimization](ir-optimizer.md) covers optimization levels, pass statistics and memory contracts.
 - [AOT code and data sharing](aot-deduplication.md) covers deduplication, identity guarantees, size measurements and rollout gates.
 - [Comparing JavaScript execution modes](js-benchmark.md) covers interpreter and native image measurements against QuickJS-ng.
@@ -23,25 +26,33 @@ Start with the [top-level README](../README.md).
 
 - [bind.md](bind.md): declaring natives once with `lumen-bind` and what each host derives from a
   declaration (names, arity, errors, classes, operators), plus adding a host.
-- [embedding.md](embedding.md): running JS, Python and Luau from a Rust application: creating an
+- [embedding.md](embedding.md): running every language from a Rust application: creating an
   engine, evaluating code, calling functions, passing values, natives, errors, event loop, limits.
-- [debugging.md](debugging.md): debugging Luau (and JS `debugger;`) from VS Code or any DAP
-  client with `lumen-cli dap`; what each language supports.
+- [security.md](security.md): restricting what scripts reach (files, processes, native code,
+  SQLite, network, environment), per runtime and on the command line.
+- [debugging.md](debugging.md): debugging Luau and Python from VS Code or any DAP client with
+  `lumen-cli dap`; what each language supports.
+- [cli-features.md](cli-features.md): building `lumen-cli` with fewer languages or host services.
+  [The runtime's features](../crates/lumen-runtime/README.md) for embedders.
+- [aot.md](aot.md): ahead-of-time compilation: images, native images and what each language supports.
+- [llvm.md](llvm.md): bitcode, objects, native libraries and cross-compiled C functions.
 
 ## Languages
 
-- [languages/js.md](languages/js.md): JavaScript / TypeScript, legacy and shared loop.
+- [languages/js.md](languages/js.md): JavaScript / TypeScript.
 - [languages/python.md](languages/python.md): Python, CPython 3.14 semantics.
 - [languages/luau.md](languages/luau.md): Luau, conformance and performance.
+- [languages/gdscript.md](languages/gdscript.md): GDScript without the Godot engine.
 - [languages/pascal.md](languages/pascal.md): Pascal Script (RemObjects dialect) for event-driven
   host scripting, and how to embed it.
+- [languages/rust-feasibility.md](languages/rust-feasibility.md): a study of Rust as a sixth language.
 
 ## JavaScript engine internals
 
 The JIT documents below describe the deleted JS-specific JIT (JS now runs on the shared loop and
 JIT, [lumen-vm.md](lumen-vm.md)); read them as design background.
 
-- [jit.md](jit.md): optimizing tier roadmap.
+- [jit.md](jit.md): design background of the optimizing tier.
 - [jit-optimizations.md](jit-optimizations.md): RyuJIT-derived optimization list.
 - [jit-notes/](jit-notes/): notes on RyuJIT's LSRA, lowering and emission, optimization passes
   and tiering, written for `lumen-codegen`.
@@ -49,8 +60,6 @@ JIT, [lumen-vm.md](lumen-vm.md)); read them as design background.
   implemented).
 - [async-design.md](async-design.md): async functions without promise plumbing.
 - [sync-callbacks.md](sync-callbacks.md): sync non-escaping callbacks.
-- [aot.md](aot.md): ahead-of-time compilation and native images.
-- [LLVM](llvm.md) covers bitcode, native libraries and cross-target C functions.
 - [performance-roadmap.md](performance-roadmap.md): JS against node (a dated snapshot).
 
 ## Runtime and host APIs

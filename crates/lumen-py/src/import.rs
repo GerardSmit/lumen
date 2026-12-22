@@ -218,7 +218,7 @@ impl Interp {
     ) -> R<Rc<crate::bytecode::Code>> {
         self.emit_syntax_warnings(&crate::compile::tree_warnings(module), filename, src)?;
         let mode = if interactive { crate::ir::Mode::Single } else { crate::ir::Mode::Exec };
-        crate::ir::bytecode(module.clone(), filename, mode).map_err(|e| match e {
+        crate::ir::bytecode(module.clone(), filename, mode, &self.names).map_err(|e| match e {
             crate::ir::Refusal::Syntax(f) => self.syntax_error(&f.msg, filename, f.line, None, src),
             crate::ir::Refusal::Other(msg) => self.new_exc_str("SystemError", &msg),
         })

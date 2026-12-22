@@ -41,8 +41,16 @@ pub const CHUNK_BYTES: usize = match PROFILE {
     Profile::Embedded => 32 << 10,
     Profile::Minimal => 8 << 10,
 };
-/// Slots start at a cache-line boundary after the header.
-pub const SLOTS_OFF: usize = 64;
+/// A chunk's header.
+const HEADER: usize = 64;
+/// A bit for each 16 bytes of a chunk, after its header: boxes made since the last
+/// [`ObjHeap::take_young`] start in them.
+const YOUNG_BYTES: usize = if cfg!(feature = "hosted") { CHUNK_BYTES / 128 } else { 0 };
+/// Bytes of a chunk that a cache line of those bits covers.
+#[cfg(feature = "hosted")]
+const YOUNG_LINE: usize = 64 * 128;
+/// Slots start at a cache-line boundary after the header and what follows it.
+pub const SLOTS_OFF: usize = HEADER + YOUNG_BYTES;
 /// The most slot classes a payload may declare.
 pub const MAX_CLASSES: usize = 8;
 /// How long empty chunks must stay unused before [`ObjHeap::trim_if_emptied`] returns them.
@@ -74,6 +82,9 @@ struct ChunkHdr<T> {
     /// until `relist_released` clears the bit. Granule 0 holds this header and is
     /// never released.
     released: u64,
+    /// The cache lines of the bits for young boxes that have any set.
+    #[cfg(feature = "hosted")]
+    young: u32,
     #[cfg(not(feature = "hosted"))]
     drops: Rc<Drops<T>>,
 }
@@ -86,7 +97,9 @@ const fn check_classes<T: GcPayload>() {
     assert!(T::SLOT_ALIGN.is_power_of_two());
     assert!(T::SLOT_ALIGN >= core::mem::align_of::<GcBox<T>>());
     assert!(SLOTS_OFF.is_multiple_of(T::SLOT_ALIGN));
-    assert!(core::mem::size_of::<ChunkHdr<T>>() <= SLOTS_OFF);
+    assert!(core::mem::size_of::<ChunkHdr<T>>() <= HEADER);
+    #[cfg(feature = "hosted")]
+    assert!(CHUNK_BYTES.div_ceil(YOUNG_LINE) <= 32);
     // The free list's link must sit past the header (see `FREE_LINK_OFF`).
     assert!(
         GcBox::<T>::VALUE_OFFSET + core::mem::size_of::<usize>()
@@ -427,6 +440,8 @@ pub(crate) struct ObjHeap<T> {
     classes: [ClassHeap<T>; MAX_CLASSES],
     /// Frees that left a chunk empty since the last trim (see [`ObjHeap::trim_if_emptied`]).
     emptied: Cell<u32>,
+    #[cfg(feature = "hosted")]
+    trims: Cell<u32>,
     /// When a pending purge of empty chunks is due.
     #[cfg(feature = "hosted")]
     purge_at: Cell<Option<web_time::Instant>>,
@@ -443,6 +458,18 @@ pub(crate) struct Cursor {
     chunk: usize,
     slot: usize,
     left: usize,
+}
+
+#[cfg(feature = "hosted")]
+impl Cursor {
+    /// No walk.
+    pub(crate) const NONE: Cursor = Cursor { class: usize::MAX, chunk: 0, slot: 0, left: 0 };
+    /// A walk that also visits the chunks added meanwhile: for one that is faster than the heap grows.
+    pub(crate) const ALL: Cursor = Cursor { class: 0, chunk: 0, slot: 0, left: usize::MAX };
+
+    pub(crate) fn is_none(&self) -> bool {
+        self.class == usize::MAX
+    }
 }
 
 impl<T: GcPayload> ObjHeap<T> {
@@ -494,6 +521,8 @@ impl<T: GcPayload> ObjHeap<T> {
             // backends miscompile the indexed loop for repeated copies.
             classes: const { [const { ClassHeap::new() }; MAX_CLASSES] },
             emptied: Cell::new(0),
+            #[cfg(feature = "hosted")]
+            trims: Cell::new(0),
             #[cfg(feature = "hosted")]
             purge_at: Cell::new(None),
             #[cfg(not(feature = "hosted"))]
@@ -586,9 +615,12 @@ impl<T: GcPayload> ObjHeap<T> {
                             slots: ((CHUNK_BYTES - SLOTS_OFF) / slot_size) as u32,
                             committed: committed as u32,
                             released: 0,
+                            #[cfg(feature = "hosted")]
+                            young: 0,
                             #[cfg(not(feature = "hosted"))]
                             drops: self.drops.clone(),
-                        })
+                        });
+                        raw.as_ptr().add(HEADER).write_bytes(0, YOUNG_BYTES);
                     };
                     chunks.push(c);
                     h.next_bump.set(chunks.len());
@@ -719,6 +751,55 @@ impl<T> ObjHeap<T> {
         }
     }
 
+    /// Visit the live boxes among those of [`note_young`] since the last visit.
+    #[cfg(feature = "hosted")]
+    pub(crate) fn take_young(&self, mut f: impl FnMut(*mut GcBox<T>)) {
+        const WORDS: usize = 8;
+        for h in &self.classes {
+            for &c in h.chunks().iter() {
+                // SAFETY: a chunk of this heap, whose bits follow its header.
+                let mut lines = unsafe { core::mem::take(&mut (*c.as_ptr()).young) };
+                if lines == 0 {
+                    continue;
+                }
+                let (size, bump, released) = {
+                    let hdr = unsafe { c.as_ref() };
+                    (hdr.slot_size as usize, hdr.bump as usize, hdr.released)
+                };
+                let gs = if released != 0 { granule() } else { 0 };
+                while lines != 0 {
+                    let line = lines.trailing_zeros() as usize;
+                    lines &= lines - 1;
+                    for w in 0..WORDS {
+                        let word = line * WORDS + w;
+                        let bytes = unsafe { c.as_ptr().cast::<u8>().add(HEADER).cast::<u64>().add(word).replace(0) };
+                        let mut bits = u64::from_le(bytes);
+                        while bits != 0 {
+                            // The slots that start in these 16 bytes.
+                            let from = (word * 64 + bits.trailing_zeros() as usize) * 16 - SLOTS_OFF;
+                            bits &= bits - 1;
+                            for i in from.div_ceil(size)..(from + 16).div_ceil(size).min(bump) {
+                                if gs != 0 && slot_granule_mask(i, size, gs) & released != 0 {
+                                    continue;
+                                }
+                                let b = slot(c, i);
+                                if !is_free(b) && unsafe { (*b).strong.get() } > 0 {
+                                    f(b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// How often chunks were given back or put in another order.
+    #[cfg(feature = "hosted")]
+    pub(crate) fn trims(&self) -> u32 {
+        self.trims.get()
+    }
+
     /// Return empty chunks to the system, keeping `keep` spares per class so a
     /// steady allocate/free cycle does not map and unmap chunks each time, and rebuild each
     /// class's free list: the kept empty chunks start over as untouched bump space, and the
@@ -759,7 +840,10 @@ impl<T> ObjHeap<T> {
         let mut returned = 0;
         self.emptied.set(0);
         #[cfg(feature = "hosted")]
-        self.purge_at.set(None);
+        {
+            self.purge_at.set(None);
+            self.trims.set(self.trims.get().wrapping_add(1));
+        }
         #[cfg(not(feature = "hosted"))]
         let _ = release;
         for h in &self.classes {
@@ -1021,6 +1105,20 @@ fn keep_leaked_chunk(c: usize) {
     if let Ok(mut leaked) = LEAKED.lock() {
         leaked.push(c);
     }
+}
+
+/// The box was made since the last [`ObjHeap::take_young`].
+///
+/// # Safety
+/// `p` must be a slot handed out by [`ObjHeap::try_alloc`] whose chunk is still mapped.
+#[cfg(feature = "hosted")]
+#[inline(always)]
+pub(super) unsafe fn note_young<T>(p: *mut GcBox<T>) {
+    let chunk = chunk_of(p);
+    let at = p.addr() & (CHUNK_BYTES - 1);
+    (*chunk).young |= 1 << (at / YOUNG_LINE);
+    let byte = chunk.cast::<u8>().add(HEADER + at / 128);
+    *byte |= 1 << (at / 16 % 8);
 }
 
 /// Count a box's object as dead (its value is about to be dropped).

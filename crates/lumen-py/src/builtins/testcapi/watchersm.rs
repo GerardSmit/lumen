@@ -132,7 +132,7 @@ fn allocate_all(it: &mut Interp, domain: Domain) -> R<()> {
     }
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod watchersm {
     use super::*;
 

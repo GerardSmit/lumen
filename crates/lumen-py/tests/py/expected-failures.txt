@@ -7,10 +7,9 @@ osmods/multiprocessing_sync.py  # Windows: no _socket module
 osmods/posix_misc.py  # Windows: no os.statvfs
 osmods/pwd_grp.py  # Windows: no pwd and grp databases
 osmods/resource_basic.py  # Windows: no resource limits
-realworld/hermes_plugin.py  # Windows: os.O_NONBLOCK missing (shutil.rmtree)
 realworld/home_automation.py  # Windows: no _socket module
-realworld/llm_client.py  # Windows: os.WNOHANG missing (subprocess)
-realworld/project_audit.py  # Windows: os.WNOHANG missing (subprocess)
+realworld/llm_client.py  # Windows: no _socket module
+realworld/project_audit.py  # Windows: echo is a command of cmd.exe, no program
 ssl/constants_errors.py  # Windows: no _ssl module
 ssl/memory_bio.py  # Windows: no _ssl module
 ssl/objects_context.py  # Windows: no _ssl module

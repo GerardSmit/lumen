@@ -297,7 +297,7 @@ pub enum MInst {
         dst: VReg,
         src: VReg,
     },
-    FToJsInt32 {
+    FToInt32Modulo {
         dst: VReg,
         src: VReg,
     },
@@ -419,7 +419,7 @@ impl MachInst for MInst {
             | FCvt { dst, src: a, .. }
             | IntToF { dst, src: a, .. }
             | FToInt { dst, src: a, .. }
-            | FToJsInt32 { dst, src: a }
+            | FToInt32Modulo { dst, src: a }
             | Bitfield { dst, src: a, .. }
             | GprToFpr { dst, src: a, .. }
             | VSplat { dst, src: a, .. }

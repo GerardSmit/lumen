@@ -34,7 +34,7 @@ pub(super) const METADATA: &str = "%metadata";
 
 /// What opens a scope. A node and its first child can have one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Opens { Module, Function, Name, Block, Loop, Catch, Class, Fields, Static, Home, With }
+pub(super) enum Opens { Module, Function, Body, Name, Block, Loop, Catch, Class, Fields, Static, Home, With }
 
 pub(super) type Node = *const ();
 pub(super) type Id = (Opens, Node);
@@ -120,6 +120,18 @@ fn in_arguments(e: &Expr) -> bool {
     }
 }
 
+/// The variables of the body of a function that are others than the parameters, or `arguments`, of the
+/// same name: a closure among the parameters keeps those.
+pub(super) fn shadowed(f: &Function) -> Vec<String> {
+    let closes = &mut |e: &Expr| matches!(e, Expr::Func(_) | Expr::Class(_));
+    if !f.params.iter().any(|p| any_in_pattern(&p.pattern, closes) || p.default.as_deref().is_some_and(|e| any(e, closes))) { return vec![]; }
+    let mut names = parameter_names(f);
+    if !f.is_arrow && f.scan_flags() & SCAN_ARGUMENTS != 0 { names.push(ARGUMENTS.into()); }
+    let hoisted = hoisted_names(&collect_hoist_ops(&f.body(), f.is_strict, &names));
+    names.retain(|n| hoisted.contains(n));
+    names
+}
+
 /// The names a statement list declares for its block, functions aside.
 pub(super) fn lexical_names<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> Vec<(String, DeclKind)> {
     let mut out = Vec::new();
@@ -167,31 +179,94 @@ pub(super) fn is_instance_field(m: &ClassMember) -> bool {
     !m.is_static && matches!(m.kind, MemberKind::Field | MemberKind::Accessor)
 }
 
-/// The variable that holds the key of the private name `name` for as long as a class evaluation lasts.
+/// The fields of the instances of `class` and their initializers, if each is an ordinary property
+/// with a written name and nothing else happens to an instance before the constructor's body.
+pub(super) fn plain_fields(class: &Class) -> Option<Rc<[(Rc<str>, Option<Expr>)]>> {
+    if is_decorated(class) || class.members.iter().any(needs_brand) { return None; }
+    class.members.iter().filter(|m| is_instance_field(m)).map(|m| {
+        let key: Rc<str> = match &m.key {
+            PropKey::Ident(n) if !n.starts_with('#') => n.as_str().into(),
+            PropKey::Str(s) => s.clone(),
+            PropKey::Num(n) => super::number_text(*n).into(),
+            _ => return None,
+        };
+        (m.kind == MemberKind::Field).then(|| (key, m.value.clone()))
+    }).collect()
+}
+
+/// What a private name stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Private {
+    /// An entry of each object that has it. The variable of the name holds its key.
+    Field,
+    /// A function in the variable of the name.
+    Method,
+    /// A getter in the variable of the name and a setter in [`setter_var`], as far as there are any.
+    Accessor { get: bool, set: bool },
+}
+
+/// The variable that says what the private name `name` stands for while a class evaluation lasts.
 pub(super) fn private_var(name: &str) -> String { format!("%private{name}") }
+pub(super) fn setter_var(name: &str) -> String { format!("%set{name}") }
+/// The variable with the key that every object with the private method or accessor `name` has.
+pub(super) fn brand_var(name: &str) -> String { format!("%brand{name}") }
+/// The names of these keys: what stamps the instances of a class, and what stamps the class.
+pub(super) const BRAND: &str = "%instance";
+pub(super) const STATIC_BRAND: &str = "%static";
+/// The parameter that hands the arguments of a constructor on as they are.
+pub(super) const PASSED: &str = crate::eval::DEFAULT_CTOR_ARGS;
 
 /// The private name a member declares.
 pub(super) fn private_name(m: &ClassMember) -> Option<&str> {
     match &m.key { PropKey::Ident(n) if n.starts_with('#') => Some(n), _ => None }
 }
 
-/// A private method or accessor of instances: each instance is stamped with the brand of the class.
+/// Whether objects need the brand of the class for this private member, because the class keeps it.
 pub(super) fn needs_brand(m: &ClassMember) -> bool {
-    !m.is_static && matches!(m.kind, MemberKind::Method | MemberKind::Get | MemberKind::Set) && private_name(m).is_some()
+    matches!(m.kind, MemberKind::Method | MemberKind::Get | MemberKind::Set | MemberKind::Accessor) && private_name(m).is_some()
 }
 
-/// The names that get a key of their own each time a class is evaluated, and whether the name is a
-/// method: the brand, the private names, and the backing fields of accessors.
-pub(super) fn private_names(class: &Class) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
-    if class.members.iter().any(needs_brand) { out.push(("%brand".into(), false)); }
+/// The private names of a class and whether they are static: the brands, then the names its members
+/// declare and the backing fields of its accessors.
+pub(super) fn private_names(class: &Class) -> Vec<(String, Private, bool)> {
+    let mut out: Vec<(String, Private, bool)> = Vec::new();
+    for (name, is_static) in [(BRAND, false), (STATIC_BRAND, true)] {
+        if class.members.iter().any(|m| needs_brand(m) && m.is_static == is_static) { out.push((name.into(), Private::Field, is_static)); }
+    }
     for (i, m) in class.members.iter().enumerate() {
-        if let Some(n) = private_name(m) {
-            if !out.iter().any(|(o, _)| o == n) { out.push((n.to_string(), m.kind == MemberKind::Method)); }
+        if m.kind == MemberKind::Accessor { out.push((accessor_name(i), Private::Field, m.is_static)); }
+        let Some(name) = private_name(m) else { continue };
+        let (get, set) = match m.kind {
+            MemberKind::Method => {
+                out.push((name.into(), Private::Method, m.is_static));
+                continue;
+            }
+            MemberKind::Get => (true, false),
+            MemberKind::Set => (false, true),
+            MemberKind::Accessor => (true, true),
+            _ => {
+                out.push((name.into(), Private::Field, m.is_static));
+                continue;
+            }
+        };
+        match out.iter_mut().find(|(n, ..)| n == name) {
+            Some((_, Private::Accessor { get: g, set: s }, _)) => (*g, *s) = (*g || get, *s || set),
+            _ => out.push((name.into(), Private::Accessor { get, set }, m.is_static)),
         }
-        if m.kind == MemberKind::Accessor { out.push((format!("%accessor{i}"), false)); }
     }
     out
+}
+
+/// The private name of the field behind the accessor at `member`.
+pub(super) fn accessor_name(member: usize) -> String { format!("%accessor{member}") }
+
+/// The variables that a private name of this kind has.
+pub(super) fn private_vars(name: &str, kind: Private) -> Vec<String> {
+    match kind {
+        Private::Field => vec![private_var(name)],
+        Private::Method => vec![private_var(name), brand_var(name)],
+        Private::Accessor { .. } => vec![private_var(name), setter_var(name), brand_var(name)],
+    }
 }
 
 pub(super) fn is_decorated(class: &Class) -> bool {
@@ -215,41 +290,6 @@ pub(super) fn constant_text(e: &Expr) -> Option<String> {
         Expr::Paren(e) | Expr::ToStr(e) => constant_text(e),
         Expr::Binary { op: "+", left, right } => Some(constant_text(left)? + &constant_text(right)?),
         _ => None,
-    }
-}
-
-/// Call `f` with `e` and everything in it that runs with it, until `f` returns true.
-pub(super) fn any(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
-    fn items(list: &[ArrayElem], f: &mut dyn FnMut(&Expr) -> bool) -> bool {
-        list.iter().any(|i| match i { ArrayElem::Item(e) | ArrayElem::Spread(e) => any(e, f), ArrayElem::Hole => false })
-    }
-    fn key(k: &PropKey, f: &mut dyn FnMut(&Expr) -> bool) -> bool { matches!(k, PropKey::Computed(e) if any(e, f)) }
-    if f(e) { return true; }
-    match e {
-        Expr::Paren(a) | Expr::ToStr(a) | Expr::Await(a) | Expr::OptionalChain(a) | Expr::Unary { arg: a, .. }
-        | Expr::Update { arg: a, .. } | Expr::Member { obj: a, .. } | Expr::PrivateIn { obj: a, .. } => any(a, f),
-        Expr::Array(list) => items(list, f),
-        Expr::Object(props) => props.iter().any(|p| match p {
-            PropDef::KeyValue { key: k, value } | PropDef::Cover { key: k, value } => key(k, f) || any(value, f),
-            PropDef::Method { key: k, .. } | PropDef::Getter { key: k, .. } | PropDef::Setter { key: k, .. } => key(k, f),
-            PropDef::Spread(e) | PropDef::Proto(e) => any(e, f),
-        }),
-        Expr::Class(c) => {
-            c.superclass.as_deref().is_some_and(|e| any(e, f)) || c.decorators.iter().any(|e| any(e, f))
-                || c.members.iter().any(|m| {
-                    key(&m.key, f) || m.decorators.iter().any(|e| any(e, f)) || m.value.as_ref().is_some_and(|e| any(e, f))
-                })
-        }
-        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| any(e, f)),
-        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => any(left, f) || any(right, f),
-        Expr::Assign { target, value, .. } => any(target, f) || any(value, f),
-        Expr::Cond { test, cons, alt } => any(test, f) || any(cons, f) || any(alt, f),
-        Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => any(callee, f) || items(args, f),
-        Expr::Index { obj, index, .. } => any(obj, f) || any(index, f),
-        Expr::Seq(list) => list.iter().any(|e| any(e, f)),
-        Expr::TaggedTemplate { tag, subs, .. } => any(tag, f) || subs.iter().any(|e| any(e, f)),
-        Expr::ImportCall { spec, options, .. } => any(spec, f) || options.as_deref().is_some_and(|e| any(e, f)),
-        _ => false,
     }
 }
 
@@ -336,6 +376,11 @@ impl Scan {
             if scope.function != here { self.facts.shared.insert(found); }
             return;
         }
+    }
+
+    /// Something uses the private name `name`.
+    fn private(&mut self, name: &str) {
+        for var in private_vars(name, Private::Accessor { get: true, set: true }) { self.refer(&var); }
     }
 
     /// `name` of the innermost scope has its first value.
@@ -488,7 +533,9 @@ impl Scan {
             if f.scan_flags() & SCAN_ARGUMENTS != 0 { names.push((ARGUMENTS.to_string(), true)); }
         }
         let params = parameter_names(f);
-        names.extend(params.iter().map(|n| (n.clone(), true)));
+        // A default value or pattern can read a parameter that has no value yet.
+        let plain = f.params.iter().all(|p| p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
+        names.extend(params.iter().map(|n| (n.clone(), plain)));
         self.open(id(Opens::Function, &**f), names);
         if !f.is_arrow {
             if !derived { self.settle(THIS); }
@@ -498,9 +545,17 @@ impl Scan {
         for p in &f.params {
             if let Some(d) = &p.default { self.expr(d); }
             self.pattern(&p.pattern, false);
-            names_in(&p.pattern).iter().for_each(|n| self.settle(n));
+            names_in(&p.pattern).iter().for_each(|n| self.set(n));
         }
-        self.body(&f.body(), f.is_strict, &params);
+        let own_names = shadowed(f);
+        if own_names.is_empty() {
+            self.body(&f.body(), f.is_strict, &params);
+        } else {
+            self.open(id(Opens::Body, &**f), own_names.iter().map(|n| (n.clone(), true)));
+            own_names.iter().for_each(|n| self.settle(n));
+            self.body(&f.body(), f.is_strict, &own_names);
+            self.close();
+        }
         self.close();
         self.exit();
         if own.is_some() { self.close(); }
@@ -662,9 +717,12 @@ impl Scan {
                 }
                 if let Some(rest) = &o.rest { self.pattern(rest, assigns); }
             }
-            Pattern::Member(e) => {
-                if in_arguments(e) { self.expose(); }
-                self.expr(e)
+            Pattern::Member(e) => match crate::parser::destructuring_target(e) {
+                Some(p) if matches!(**e, Expr::Array(_) | Expr::Object(_)) => self.pattern(&p, assigns),
+                _ => {
+                    if in_arguments(e) { self.expose(); }
+                    self.expr(e)
+                }
             }
         }
     }
@@ -804,11 +862,11 @@ impl Scan {
             }
             Expr::Paren(a) | Expr::ToStr(a) | Expr::Await(a) | Expr::OptionalChain(a) | Expr::Unary { arg: a, .. } => self.expr(a),
             Expr::Member { obj, prop, .. } => {
-                if prop.starts_with('#') { self.refer(&private_var(prop)); }
+                if prop.starts_with('#') { self.private(prop); }
                 if is_arguments(obj) { self.refer(ARGUMENTS) } else { self.expr(obj) }
             }
             Expr::PrivateIn { name, obj } => {
-                self.refer(&private_var(name));
+                self.private(name);
                 self.expr(obj);
             }
             Expr::Array(list) => self.args(list),
@@ -896,6 +954,7 @@ impl Scan {
     }
 
     fn class(&mut self, c: &Rc<Class>) {
+        self.strict.push(true);
         let fixed = [PROTOTYPE, CLASS, PARENT, FIELDS, INITIALIZERS, CLASS_INITIALIZERS, METADATA];
         let mut names: Vec<_> = fixed.iter().map(|n| (n.to_string(), true)).collect();
         names.extend(c.name.clone().map(|n| (n, false)));
@@ -904,7 +963,7 @@ impl Scan {
             if !m.decorators.is_empty() { names.push((transforms_name(i), true)); }
         }
         let private = private_names(c);
-        names.extend(private.iter().map(|(n, _)| (private_var(n), true)));
+        names.extend(private.iter().flat_map(|(n, kind, _)| private_vars(n, *kind)).map(|n| (n, true)));
         self.open(id(Opens::Class, &**c), names);
         c.decorators.iter().for_each(|d| self.expr(d));
         if let Some(s) = &c.superclass { self.expr(s); }
@@ -915,7 +974,9 @@ impl Scan {
         }
         // The initializers of an instance run inside a function of their own.
         self.enter(true);
-        private.iter().for_each(|(n, _)| self.refer(&private_var(n)));
+        private.iter().filter(|(_, kind, _)| *kind == Private::Field).for_each(|(n, ..)| self.refer(&private_var(n)));
+        // So do the functions that let a decorator use a private member.
+        c.members.iter().filter(|m| !m.decorators.is_empty()).filter_map(private_name).for_each(|n| self.private(n));
         for (i, _) in c.members.iter().enumerate().filter(|(_, m)| is_instance_field(m)) {
             self.refer(&key_name(i));
             self.refer(&transforms_name(i));
@@ -933,12 +994,11 @@ impl Scan {
             let value = m.value.as_ref().filter(|_| m.is_static);
             if block.is_none() && value.is_none() { continue; }
             self.open(id(Opens::Static, m), [(THIS.to_string(), true), (NEW_TARGET.to_string(), true)]);
-            self.strict.push(true);
             if let Some(v) = value { self.expr(v); }
             if let Some(f) = block { self.body(&f.body(), true, &[]); }
-            self.strict.pop();
             self.close();
         }
         self.close();
+        self.strict.pop();
     }
 }

@@ -2,8 +2,9 @@
 
 mod dates;
 mod format;
-mod lists;
+pub(crate) mod lists;
 mod numbers;
+mod streams;
 mod strings;
 mod variants;
 
@@ -334,6 +335,7 @@ pub fn install(rt: &mut Runtime) {
         rt.add_module::<dates::fns::Module>(),
         rt.add_module::<variants::fns::Module>(),
         rt.add_module::<lists::fns::Module>(),
+        rt.add_module::<streams::fns::Module>(),
     ];
     for r in done {
         r.expect("the standard modules install");

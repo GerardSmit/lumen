@@ -69,7 +69,7 @@ fn fatal(it: &mut Interp, text: &str) -> ! {
     std::process::abort()
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod memm {
     use super::*;
 

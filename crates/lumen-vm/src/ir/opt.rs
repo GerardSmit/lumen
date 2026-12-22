@@ -16,7 +16,7 @@
 //! What is known about constants and copies ends where control can arrive from elsewhere.
 use super::infer::{self, Types};
 use super::live::{bit, liveness, pads, MAX_WORDS};
-use super::{successors, Arith, Compare, Const, Flow, FuncId, Function, Module, Op, Operand, Reg, Results, Type};
+use super::{successors, Arith, Compare, Const, Flow, FuncId, Function, Intrinsic, Module, Op, Operand, Reg, Results, Type};
 use crate::aot_abi::dynamic::{self as abi, Rules};
 use crate::bytecode::ArithOp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -165,6 +165,10 @@ fn fold(op: &Op, rules: Rules, consts: &BTreeMap<Reg, Const>, ty: &dyn Fn(Reg) -
             Some(k) => Op::Const { dst: *dst, value: convert(k, *to)? },
             None if ty(*src) != Type::Any && ty(*src) == infer::convert_type(*to) => Op::Copy { dst: *dst, src: *src },
             None => return None,
+        },
+        Op::Library { dst, id: Intrinsic::ToKey, args } => match args[..] {
+            [src] if infer::is_key(ty(src)) => if src == *dst { Op::Nop } else { Op::Copy { dst: *dst, src } },
+            _ => return None,
         },
         Op::Branch { test, when, to } => jump_if(truth(rules, c(test)?)? == *when, *to),
         Op::BranchNil { test, when, empty, to } => {

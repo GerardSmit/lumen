@@ -7,6 +7,7 @@
 
 extern crate self as lumen_py;
 
+mod access;
 pub mod ast;
 pub mod bind;
 pub mod builtins;

@@ -94,13 +94,13 @@ fn plain(i: &Interp, o: &Gc) -> bool {
 
 /// The walk `op` of `callback` over `o`, if it is one over an array of the program, when `left` more
 /// calls are worth one, or why not.
-pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, left: usize) -> Result<Value, No> {
+pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, left: u64) -> Result<Value, No> {
     let Value::Obj(c) = callback else { return Err(No::Never) };
     if i.vm_shared.debug.attached() || i.multi_realm() || o.is_some_and(|o| !plain(i, o)) {
         return Err(No::Never);
     }
     let Some(closure) = shared::direct_closure(c) else { return Err(No::Never) };
-    if left < CALLS as usize && closure.proto.tier.calls.get() < CALLS {
+    if left < u64::from(CALLS) && closure.proto.tier.calls.get() < CALLS {
         return Err(No::NotYet);
     }
     let func = match &c.borrow().call {

@@ -84,6 +84,8 @@ struct ChildProc {
     /// Task ids of this child's in-flight reads/waits, so `unref()` can retroactively mark the
     /// ones registered before it was called (esbuild issues a read + wait, *then* unrefs).
     pending_tasks: Vec<TaskId>,
+    /// The read in flight on each stdio slot.
+    reads: HashMap<u32, TaskId>,
     /// A child realm's in-process stdio pipes, so the launching realm's end can wake the child
     /// out of a blocked read or write without taking the locks reads and writes hold.
     pipes: Vec<mem_pipe::Handle>,
@@ -505,6 +507,7 @@ fn spawn_windows_extra(ctx: &mut Ctx, cmd: &str, args: &SpawnArgs) -> Result<Val
         child: Arc::new(Mutex::new(ProcHandle::Raw(spawned.child))),
         unref: false,
         pending_tasks: Vec::new(),
+        reads: HashMap::new(),
         pipes: Vec::new(),
     };
     let info = register_child(ctx, proc, pid);
@@ -1237,6 +1240,7 @@ fn spawn_child_realm(ctx: &mut Ctx, cmd: &str, args: &SpawnArgs) -> Result<Optio
         child: Arc::new(Mutex::new(ProcHandle::Realm(realm))),
         unref: false,
         pending_tasks: Vec::new(),
+        reads: HashMap::new(),
         pipes,
     };
     let info = register_child(ctx, proc, pid);
@@ -1454,7 +1458,7 @@ mod tests {
 
 pub(crate) use bindings::Module;
 
-#[lumen_bind::module(name = "__child")]
+#[lumen_bind::module(name = "__child", needs(process))]
 mod bindings {
     use super::*;
 
@@ -1520,6 +1524,7 @@ mod bindings {
             child: Arc::new(Mutex::new(ProcHandle::Std(child))),
             unref: false,
             pending_tasks: Vec::new(),
+            reads: HashMap::new(),
             pipes: Vec::new(),
         };
         let info = register_child(ctx, proc, pid);
@@ -1563,6 +1568,9 @@ mod bindings {
             reg.set_unref(id);
         }
         track_child_task(ctx, child_id, id);
+        if let Some(p) = ctx.host_mut::<ChildRegistry>().and_then(|r| r.procs.get_mut(&child_id)) {
+            p.reads.insert(which, id);
+        }
         completions(ctx).run_blocking(id, move || {
             let mut guard = handle.lock().expect("stream lock");
             let result: Result<Vec<u8>, String> = match guard.as_mut() {
@@ -1582,6 +1590,32 @@ mod bindings {
             Box::new(result)
         });
         Ok(())
+    }
+
+    /// `(childId, which)` — close the parent's end of a stdio slot it reads. A read in flight is
+    /// given up: another process that inherited the write end can keep it open for long.
+    #[op(coerce, name = "closeRead")]
+    fn op_close_read(ctx: &mut Ctx, child_id: f64, which: f64) {
+        let which = which as u32;
+        let Some(p) = ctx
+            .host_mut::<ChildRegistry>()
+            .and_then(|r| r.procs.get_mut(&(child_id as u32)))
+        else {
+            return;
+        };
+        let slot = match which {
+            1 => Some(&mut p.stdout),
+            2 => Some(&mut p.stderr),
+            _ => p.extra.get_mut(&which).map(|pipe| &mut pipe.reader),
+        };
+        if let Some(slot) = slot {
+            // The blocked read holds the last reference to the stream and drops it on return.
+            *slot = Arc::new(Mutex::new(None));
+        }
+        let read = p.reads.remove(&which);
+        if let (Some(id), Some(tasks)) = (read, ctx.host_mut::<TaskRegistry>()) {
+            tasks.take(id);
+        }
     }
 
     /// `(childId, bytes, resolve, reject)` — write to the child's stdin.

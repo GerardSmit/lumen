@@ -101,7 +101,7 @@ pub mod readline {
     fn read_init_file(it: &mut Interp, filename: Option<&Value>) -> R<()> {
         if let Some(v) = filename.filter(|v| !matches!(v, Value::None)) {
             let path = file_arg(it, Some(v))?;
-            lumen_os::fs::read_file(&path, 0).map_err(|e| os_err(it, e))?;
+            it.files().read_file(&path, 0).map_err(|e| os_err(it, e))?;
         }
         Ok(())
     }
@@ -128,7 +128,7 @@ pub mod readline {
     #[op]
     fn read_history_file(it: &mut Interp, filename: Option<&Value>) -> R<()> {
         let path = file_arg(it, filename)?;
-        let data = lumen_os::fs::read_file(&path, 0).map_err(|e| os_err(it, e))?;
+        let data = it.files().read_file(&path, 0).map_err(|e| os_err(it, e))?;
         let text = String::from_utf8_lossy(&data).into_owned();
         it.native_state::<State>().history.load(&text);
         Ok(())
@@ -143,7 +143,7 @@ pub mod readline {
         let state = it.native_state::<State>();
         let text = state.history.serialize(None);
         let text = truncate_file_text(&text, state.history.max_length());
-        lumen_os::fs::write_file(&path, text.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC, 0o666).map_err(|e| os_err(it, e))
+        it.files().write_file(&path, text.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC, 0o666).map_err(|e| os_err(it, e))
     }
 
     /// Append the last nelements items of the history list to file.
@@ -155,11 +155,11 @@ pub mod readline {
         let state = it.native_state::<State>();
         let text = state.history.serialize(Some(nelements.max(0) as usize));
         let max = state.history.max_length();
-        lumen_os::fs::write_file(&path, text.as_bytes(), O_WRONLY | O_CREAT | O_APPEND, 0o666).map_err(|e| os_err(it, e))?;
+        it.files().write_file(&path, text.as_bytes(), O_WRONLY | O_CREAT | O_APPEND, 0o666).map_err(|e| os_err(it, e))?;
         if max >= 0 {
-            let data = lumen_os::fs::read_file(&path, 0).map_err(|e| os_err(it, e))?;
+            let data = it.files().read_file(&path, 0).map_err(|e| os_err(it, e))?;
             let kept = truncate_file_text(&String::from_utf8_lossy(&data), max);
-            lumen_os::fs::write_file(&path, kept.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC, 0o666).map_err(|e| os_err(it, e))?;
+            it.files().write_file(&path, kept.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC, 0o666).map_err(|e| os_err(it, e))?;
         }
         Ok(())
     }

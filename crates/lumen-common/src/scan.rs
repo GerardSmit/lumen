@@ -547,12 +547,19 @@ pub fn fill_pattern(bytes: &mut [u8], pattern: &[u8]) {
         bytes.fill(pattern[0]);
         return;
     }
-    bytes[..pattern.len()].copy_from_slice(pattern);
+    /// What is copied over and over: a part that stays in the first cache, so that only the target is
+    /// read from or written to memory.
+    const BLOCK: usize = 4096;
+    let (block, rest) = bytes.split_at_mut(bytes.len().min(BLOCK / pattern.len() * pattern.len()));
+    block[..pattern.len()].copy_from_slice(pattern);
     let mut filled = pattern.len();
-    while filled < bytes.len() {
-        let count = filled.min(bytes.len() - filled);
-        bytes.copy_within(..count, filled);
+    while filled < block.len() {
+        let count = filled.min(block.len() - filled);
+        block.copy_within(..count, filled);
         filled += count;
+    }
+    for part in rest.chunks_mut(block.len()) {
+        part.copy_from_slice(&block[..part.len()]);
     }
 }
 

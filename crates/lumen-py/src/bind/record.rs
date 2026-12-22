@@ -80,6 +80,7 @@ impl Records {
 struct Names([Option<(&'static str, Obj)>; 32]);
 
 fn key(it: &mut Interp, name: &'static str) -> Obj {
+    let shared = it.names.clone();
     let names = it.native_state::<Names>();
     let ptr = name.as_ptr() as usize;
     let entry = &mut names.0[(ptr ^ (ptr >> 6)) % 32];
@@ -88,9 +89,7 @@ fn key(it: &mut Interp, name: &'static str) -> Obj {
             return key.clone();
         }
     }
-    let Value::Obj(key) = Value::str(name) else {
-        unreachable!()
-    };
+    let key = shared.borrow_mut().get(name.as_bytes());
     *entry = Some((name, key.clone()));
     key
 }

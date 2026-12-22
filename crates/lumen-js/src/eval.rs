@@ -509,9 +509,10 @@ impl Interp {
             }
             match s {
                 Stmt::VarDecl {
-                    kind: DeclKind::Let | DeclKind::Const | DeclKind::Using | DeclKind::AwaitUsing,
+                    kind: kind @ (DeclKind::Let | DeclKind::Const | DeclKind::Using | DeclKind::AwaitUsing),
                     decls,
                 } => {
+                    let mutable = *kind == DeclKind::Let;
                     for (pat, _) in decls {
                         let mut names = Vec::new();
                         pattern_idents(pat, &mut names);
@@ -523,8 +524,8 @@ impl Interp {
                                 name,
                                 Binding {
                                     value: Value::Undefined,
-                                    mutable: true,
-                                    strict_immutable: false,
+                                    mutable,
+                                    strict_immutable: !mutable,
                                     initialized: false,
                                     import: false,
                                     deletable: false,
@@ -1131,16 +1132,17 @@ impl Interp {
             if !matches!(method, Value::Undefined | Value::Null) && !method.is_callable() {
                 return Err(self.throw("TypeError", "@@asyncIterator is not callable"));
             }
-            let (iter, from_sync) = if method.is_callable() {
+            let (iter, next, from_sync) = if method.is_callable() {
                 let it = self.call(method, rhs.clone(), &[])?;
                 if !matches!(it, Value::Obj(_)) {
                     return Err(self.throw("TypeError", "@@asyncIterator did not return an object"));
                 }
-                (it, false)
+                let next = self.get_member(&it, "next")?;
+                (it, next, false)
             } else {
-                (self.get_iterator(&rhs)?.0, true)
+                let (it, next) = self.get_iterator(&rhs)?;
+                (it, next, true)
             };
-            let next = self.get_member(&iter, "next")?;
             let iter_close = iter.clone();
             // A failure in the iteration step itself marks the iterator done — only abrupt
             // completions from the loop body (or an early break/return) close it afterwards.
@@ -1396,11 +1398,11 @@ impl Interp {
 
     /// AsyncGeneratorYield for `yield*` delegation: await `value`, suspend producing it, and return
     /// the driver's resume signal to continue the delegation loop.
-    fn async_gen_yield_resume(&mut self, value: Value) -> Result<crate::coroutine::Resume, Abrupt> {
+    fn async_gen_yield_resume(&mut self, value: Value) -> crate::coroutine::Resume {
         use crate::coroutine::Resume;
         // The delegated value passes through unawaited: `yield*` never unwraps a promise
         // produced by the inner iterator.
-        Ok(match crate::coroutine::coroutine_yield(self, value) {
+        match crate::coroutine::coroutine_yield(self, value) {
             // AsyncGeneratorUnwrapYieldResumption: await a return() value before the delegation
             // loop sees it; a rejection turns into a throw resumption.
             Resume::Return(v) => match crate::coroutine::coroutine_await(self, v) {
@@ -1408,108 +1410,25 @@ impl Interp {
                 Resume::Throw(e) => Resume::Throw(e),
             },
             other => other,
-        })
+        }
     }
 
     /// `yield* iterable` inside an *async* generator (14.4.14, async path): drive the inner async
     /// iterator (or a sync one wrapped async-from-sync), awaiting each step result and value, and
     /// re-yielding through AsyncGeneratorYield.
     fn yield_delegate_async(&mut self, value: &Value) -> Completion {
-        use crate::coroutine::Resume;
-        // GetIterator(value, async): prefer @@asyncIterator; else a sync iterator whose values are
-        // awaited (CreateAsyncFromSyncIterator).
-        let akey = crate::builtins::async_iterator_key(self);
-        let amethod = match &akey {
-            Some(k) => self.get_member(value, k)?,
-            None => Value::Undefined,
-        };
-        // GetMethod: a non-callable, non-nullish @@asyncIterator is a TypeError (no sync fallback).
-        if !matches!(amethod, Value::Undefined | Value::Null) && !amethod.is_callable() {
-            return Err(self.throw("TypeError", "@@asyncIterator is not callable"));
-        }
-        let (iterator, next, from_sync) = if amethod.is_callable() {
-            let it = self.call(amethod, value.clone(), &[])?;
-            if !matches!(it, Value::Obj(_)) {
-                return Err(self.throw("TypeError", "@@asyncIterator did not return an object"));
-            }
-            let n = self.get_member(&it, "next")?;
-            (it, n, false)
-        } else {
-            let (it, n) = self.get_iterator(value)?;
-            (it, n, true)
-        };
-        // Read a settled iterator result: await the call result; validate it is an object; for a
-        // sync source also await the `value` field. Returns (done, value).
-        macro_rules! settle {
-            ($result:expr) => {{
-                let r = self.coro_await($result)?;
-                if !matches!(r, Value::Obj(_)) {
-                    return Err(self.throw("TypeError", "iterator result is not an object"));
-                }
-                let done = self.get_member(&r, "done")?;
-                let done = self.to_boolean(&done);
-                let mut v = self.get_member(&r, "value")?;
-                if from_sync {
-                    // AsyncFromSyncIteratorContinuation with closeOnRejection: an abrupt unwrap of
-                    // a live (not-done) step closes the sync iterator before rethrowing.
-                    v = match self.coro_await(v) {
-                        Ok(x) => x,
-                        Err(e) => {
-                            if !done {
-                                self.iterator_close(&iterator);
-                            }
-                            return Err(e);
-                        }
-                    };
-                }
-                (done, v)
-            }};
-        }
-        let mut received = Resume::Next(Value::Undefined);
+        use crate::bytecode::generator::{delegate_step_async, resumed, Delegated};
+        let mut record = Vec::with_capacity(3);
+        crate::bytecode::for_await::get_async_iter(self, &mut record, value.clone())?;
+        let mut sent = Value::Undefined;
         loop {
-            match received {
-                Resume::Next(v) => {
-                    let result = self.call(next.clone(), iterator.clone(), &[v])?;
-                    let (done, inner) = settle!(result);
-                    if done {
-                        return Ok(inner);
-                    }
-                    received = self.async_gen_yield_resume(inner)?;
-                }
-                Resume::Throw(e) => {
-                    let throw = self.get_member(&iterator, "throw")?;
-                    if !throw.is_callable() {
-                        // No `throw` method: close the iterator (awaiting the close) then TypeError.
-                        let ret = self.get_member(&iterator, "return")?;
-                        if ret.is_callable() {
-                            if let Ok(r) = self.call(ret, iterator.clone(), &[]) {
-                                let _ = self.coro_await(r);
-                            }
-                        }
-                        return Err(
-                            self.throw("TypeError", "the delegated iterator has no 'throw' method")
-                        );
-                    }
-                    let result = self.call(throw, iterator.clone(), &[e])?;
-                    let (done, inner) = settle!(result);
-                    if done {
-                        return Ok(inner);
-                    }
-                    received = self.async_gen_yield_resume(inner)?;
-                }
-                Resume::Return(v) => {
-                    let ret = self.get_member(&iterator, "return")?;
-                    if !ret.is_callable() {
-                        return Err(Abrupt::Return(self.coro_await(v)?));
-                    }
-                    let result = self.call(ret, iterator.clone(), &[v])?;
-                    let (done, inner) = settle!(result);
-                    if done {
-                        return Err(Abrupt::Return(inner));
-                    }
-                    received = self.async_gen_yield_resume(inner)?;
-                }
-            }
+            let signal = match delegate_step_async(self, &mut record, sent)? {
+                Delegated::Await(v) => crate::coroutine::coroutine_await(self, v),
+                Delegated::Yield(v) => self.async_gen_yield_resume(v),
+                Delegated::Done { value, returning: true } => return Err(Abrupt::Return(value)),
+                Delegated::Done { value, .. } => return Ok(value),
+            };
+            (record[2], sent) = resumed(&record[2], signal);
         }
     }
 
@@ -2365,6 +2284,46 @@ impl Interp {
         self.set_member(&g, name, value)
     }
 
+    /// The `import.meta` of the module whose code runs in `env`.
+    pub(crate) fn import_meta_in(&self, env: &Env) -> Value {
+        self.peek_binding("%importmeta%", env).or_else(|| self.import_meta.clone()).unwrap_or(Value::Undefined)
+    }
+
+    /// Set the variable `name` of the module environment `env` to the function that its declaration
+    /// made. Linking gave importers a function for it already, which becomes this one.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn declare_function(&mut self, name: &str, function: Value, env: &Env) {
+        use crate::value::Callable;
+        let linked = env.borrow().vars.get(name).map(|b| b.value.clone());
+        if let (Some(Value::Obj(linked)), Value::Obj(made)) = (&linked, &function) {
+            let call = match &made.borrow().call {
+                Callable::User(u) => Some(u.clone()),
+                _ => None,
+            };
+            let replaces = matches!(linked.borrow().call, Callable::User(_));
+            if let Some(call) = call.filter(|_| replaces) {
+                linked.borrow_mut().call = Callable::User(call);
+                return;
+            }
+        }
+        if let Some(b) = env.borrow_mut().vars.get_mut(name) {
+            b.value = function;
+        }
+    }
+
+    /// Whether `name` means a variable in `env` or a property of the global object.
+    pub(crate) fn names_variable(&mut self, name: &str, env: &Env) -> Result<bool, Abrupt> {
+        let mut cur = Some(env.clone());
+        while let Some(scope) = cur {
+            if scope.borrow().vars.contains_key(name) {
+                return Ok(true);
+            }
+            cur = scope.borrow().parent.clone();
+        }
+        let global = Value::Obj(self.name_global().clone());
+        self.js_has_property(&global, name)
+    }
+
     /// CreateListFromArrayLike: read `obj.length` then elements `0..length` into a Vec (used by the
     /// Proxy `ownKeys` trap, which returns an array-like, not an iterable).
     pub(crate) fn create_list_from_arraylike(&mut self, obj: &Value) -> Result<Vec<Value>, Abrupt> {
@@ -2501,8 +2460,8 @@ impl Interp {
             if key == "length" {
                 return Ok(true);
             }
-            if let Ok(idx) = key.parse::<usize>() {
-                if idx < self.str_len(&s) {
+            if let Some(idx) = crate::value::canonical_index(key) {
+                if (idx as usize) < self.str_len(&s) {
                     return Ok(true);
                 }
             }
@@ -2758,10 +2717,7 @@ impl Interp {
             }
             Expr::Paren(inner) => self.eval(inner, env),
             Expr::Assign { op, target, value } => self.eval_assign(op, target, value, env),
-            Expr::ImportMeta => Ok(self
-                .peek_binding("%importmeta%", env)
-                .or_else(|| self.import_meta.clone())
-                .unwrap_or(Value::Undefined)),
+            Expr::ImportMeta => Ok(self.import_meta_in(env)),
             Expr::NewTarget => Ok(self
                 .peek_binding("%newtarget%", env)
                 .unwrap_or(Value::Undefined)),
@@ -3925,32 +3881,28 @@ impl Interp {
         );
     }
 
-    /// Drain the microtask queue (called after the main script). Bounded to avoid an unbounded loop.
-    /// Drive microtasks plus any pending `Atomics.waitAsync` operations to completion: resolve each
-    /// async wait as its waiter thread reports, running the scheduled reactions in between.
+    /// Drive microtasks plus any pending `Atomics.waitAsync` operations and host timers to completion.
     pub(crate) fn run_agent_event_loop(&mut self) {
         self.drain_microtasks();
-        // Nothing pending: return before reading the clock (`Instant::now` panics on
-        // wasm32-unknown-unknown).
         if self.pending_async_waits.is_empty() && self.pending_timers.is_empty() {
             return;
         }
-        let park = self.agent_park();
-        let mut idle_since = std::time::Instant::now();
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        let (park, mut idle_since) = (self.agent_park(), web_time::Instant::now());
         while !self.pending_async_waits.is_empty() || !self.pending_timers.is_empty() {
+            let now = web_time::Instant::now();
             let mut resolved_any = false;
             let mut i = 0;
             while i < self.pending_async_waits.len() {
-                if let Ok(res) = self.pending_async_waits[i].1.try_recv() {
-                    let (promise, _) = self.pending_async_waits.remove(i);
-                    self.resolve_promise(&promise, Value::str(res));
-                    resolved_any = true;
-                } else {
+                let Some(outcome) = self.pending_async_waits[i].outcome(now) else {
                     i += 1;
-                }
+                    continue;
+                };
+                let promise = self.pending_async_waits.remove(i).promise.clone();
+                self.resolve_promise(&promise, Value::str(outcome));
+                resolved_any = true;
             }
             // Fire due host timers ($262.agent.setTimeout), earliest first.
-            let now = std::time::Instant::now();
             let mut due: Vec<Value> = Vec::new();
             self.pending_timers.retain(|(f, deadline)| {
                 if *deadline <= now {
@@ -3966,18 +3918,26 @@ impl Interp {
             }
             if resolved_any {
                 self.drain_microtasks();
-                idle_since = std::time::Instant::now();
-            } else {
+                #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+                {
+                    idle_since = web_time::Instant::now();
+                }
+                continue;
+            }
+            // Where a thread cannot wait, the next turn that the embedder runs looks again.
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            return;
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            {
                 // A safety bound so a never-completing wait can't hang the process.
                 let limit = idle_since + std::time::Duration::from_secs(30);
                 let now = std::time::Instant::now();
                 if now >= limit {
                     break;
                 }
-                let wake = self
-                    .pending_timers
-                    .iter()
-                    .map(|(_, deadline)| *deadline)
+                let deadlines = self.pending_timers.iter().map(|(_, deadline)| *deadline);
+                let wake = deadlines
+                    .chain(self.pending_async_waits.iter().filter_map(|wait| wait.deadline))
                     .fold(limit, std::time::Instant::min);
                 match &park {
                     Some(park) => {
@@ -5958,10 +5918,7 @@ impl Interp {
         if key == "length" {
             return true;
         }
-        match key.parse::<usize>() {
-            Ok(i) => (key.len() == 1 || !key.starts_with('0')) && i < crate::jstr::unit_len(s),
-            Err(_) => false,
-        }
+        crate::value::canonical_index(key).is_some_and(|i| (i as usize) < crate::jstr::unit_len(s))
     }
 
     fn eval_delete(&mut self, arg: &Expr, env: &Env) -> Result<Value, Abrupt> {
@@ -7701,6 +7658,7 @@ pub(crate) fn default_constructor(derived: bool) -> Function {
         is_generator: false,
         is_async: false,
         is_method: false,
+        fields: None,
         is_fn_expr: false,
         source: FnSource::None,
     }

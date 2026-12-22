@@ -29,6 +29,7 @@ impl Debug for Const {
             Self::Set(v) => { f.write_str("set")?; f.debug_list().entries(v).finish() }
             Self::FrozenSet(v) => { f.write_str("frozenset")?; f.debug_list().entries(v).finish() }
             Self::Map(v) => f.debug_map().entries(v.iter().map(|(k, v)| (k, v))).finish(),
+            Self::Value(v) => { f.write_str(&v.prototype)?; f.debug_map().entries(v.fields.iter().map(|(k, v)| (k, v))).finish() }
         }
     }
 }

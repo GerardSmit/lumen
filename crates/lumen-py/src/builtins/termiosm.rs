@@ -9,7 +9,7 @@
 /// All functions in this module take a file descriptor fd as their first
 /// argument. This can be an integer file descriptor, such as returned by
 /// sys.stdin.fileno(), or a file object, such as sys.stdin itself.
-#[lumen_bind::module(name = "termios")]
+#[lumen_bind::module(name = "termios", needs(system))]
 pub mod termios {
     use crate::builtins::posixm::as_file_descriptor;
     use crate::object::*;
@@ -29,6 +29,11 @@ pub mod termios {
             None => it.exc_type("Exception"),
         };
         it.new_exc(&cls, vec![Value::Int(errno as i64), Value::string(lumen_os::errno::strerror(errno))])
+    }
+
+    fn tty_fd(it: &mut Interp, fd: &Value) -> R<i32> {
+        let fd = as_file_descriptor(it, fd)?;
+        it.stream_fd(fd)
     }
 
     fn bytes_of(v: &Value) -> Option<&[u8]> {
@@ -58,7 +63,7 @@ pub mod termios {
     /// symbolic constants defined in this module.
     #[op]
     fn tcgetattr(it: &mut Interp, fd: &Value) -> R<Value> {
-        let fd = as_file_descriptor(it, fd)?;
+        let fd = tty_fd(it, fd)?;
         let t = lumen_os::tty::tcgetattr(fd).map_err(|e| tty_error(it, e))?;
         let (vmin, vtime, icanon) = lumen_os::tty::noncanonical_slots();
         let noncanonical = t.lflag & icanon == 0;
@@ -88,7 +93,7 @@ pub mod termios {
     /// queued output and discarding all queued input.
     #[op]
     fn tcsetattr(it: &mut Interp, fd: &Value, when: i32, attributes: &Value) -> R<()> {
-        let fd = as_file_descriptor(it, fd)?;
+        let fd = tty_fd(it, fd)?;
         let Some(attrs) = items(attributes).filter(|a| a.len() == 7) else {
             return Err(it.type_error("tcsetattr, arg 3: must be 7 element list"));
         };
@@ -118,14 +123,14 @@ pub mod termios {
     /// has a system dependent meaning.
     #[op]
     fn tcsendbreak(it: &mut Interp, fd: &Value, duration: i32) -> R<()> {
-        let fd = as_file_descriptor(it, fd)?;
+        let fd = tty_fd(it, fd)?;
         lumen_os::tty::tcsendbreak(fd, duration).map_err(|e| tty_error(it, e))
     }
 
     /// Wait until all output written to file descriptor fd has been transmitted.
     #[op]
     fn tcdrain(it: &mut Interp, fd: &Value) -> R<()> {
-        let fd = as_file_descriptor(it, fd)?;
+        let fd = tty_fd(it, fd)?;
         lumen_os::tty::tcdrain(fd).map_err(|e| tty_error(it, e))
     }
 
@@ -135,7 +140,7 @@ pub mod termios {
     /// both queues.
     #[op]
     fn tcflush(it: &mut Interp, fd: &Value, queue: i32) -> R<()> {
-        let fd = as_file_descriptor(it, fd)?;
+        let fd = tty_fd(it, fd)?;
         lumen_os::tty::tcflush(fd, queue).map_err(|e| tty_error(it, e))
     }
 
@@ -145,7 +150,7 @@ pub mod termios {
     /// or termios.TCION to restart input.
     #[op]
     fn tcflow(it: &mut Interp, fd: &Value, action: i32) -> R<()> {
-        let fd = as_file_descriptor(it, fd)?;
+        let fd = tty_fd(it, fd)?;
         lumen_os::tty::tcflow(fd, action).map_err(|e| tty_error(it, e))
     }
 
@@ -153,7 +158,7 @@ pub mod termios {
     /// Returns a tuple (ws_row, ws_col).
     #[op]
     fn tcgetwinsize(it: &mut Interp, fd: &Value) -> R<Value> {
-        let fd = as_file_descriptor(it, fd)?;
+        let fd = tty_fd(it, fd)?;
         let (rows, cols) = lumen_os::tty::get_winsize(fd).map_err(|e| tty_error(it, e))?;
         Ok(Value::tuple(vec![Value::Int(rows as i64), Value::Int(cols as i64)]))
     }
@@ -163,7 +168,7 @@ pub mod termios {
     /// is a two-item tuple (ws_row, ws_col) like the one returned by tcgetwinsize().
     #[op]
     fn tcsetwinsize(it: &mut Interp, fd: &Value, winsize: &Value) -> R<()> {
-        let fd = as_file_descriptor(it, fd)?;
+        let fd = tty_fd(it, fd)?;
         let two = match winsize.tuple_items() {
             Some(t) => Some(t.to_vec()),
             None => items(winsize),

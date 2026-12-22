@@ -207,14 +207,56 @@ pub enum AtomicsWaitPhase {
 
 /// Check the expected memory value and register while holding the waiter-list lock.
 /// A concurrent notification cannot slip between the check and registration.
-pub fn futex_register_if(id: u64, index: usize, matches: impl FnOnce() -> bool) -> Option<Waiter> {
-    let waiter: Waiter = lumen_common::wait::Waiter::new();
+pub fn futex_register_if(waiter: &Waiter, id: u64, index: usize, matches: impl FnOnce() -> bool) -> bool {
     let mut table = wait_table().lock().unwrap();
-    if !matches() {
-        return None;
+    let registered = matches();
+    if registered {
+        table.entry((id, index)).or_default().push(waiter.clone());
     }
-    table.entry((id, index)).or_default().push(waiter.clone());
-    Some(waiter)
+    registered
+}
+
+/// Take `waiter` out of the wait list. False when a notification already did.
+fn futex_leave(waiter: &Waiter, place: (u64, usize)) -> bool {
+    let mut table = wait_table().lock().unwrap();
+    let Some(queue) = table.get_mut(&place) else { return false };
+    let before = queue.len();
+    queue.retain(|w| !Arc::ptr_eq(w, waiter));
+    let left = queue.len() != before;
+    if queue.is_empty() {
+        table.remove(&place);
+    }
+    left
+}
+
+/// An `Atomics.waitAsync` whose promise is not settled yet.
+pub(crate) struct AsyncWait {
+    pub(crate) promise: Value,
+    waiter: Waiter,
+    place: (u64, usize),
+    pub(crate) deadline: Option<web_time::Instant>,
+}
+
+impl AsyncWait {
+    pub(crate) fn new(promise: Value, waiter: Waiter, place: (u64, usize), timeout: Option<std::time::Duration>) -> AsyncWait {
+        AsyncWait { promise, waiter, place, deadline: timeout.and_then(|t| web_time::Instant::now().checked_add(t)) }
+    }
+
+    /// How the wait ended, if it did.
+    pub(crate) fn outcome(&self, now: web_time::Instant) -> Option<&'static str> {
+        if self.waiter.is_woken() {
+            return Some("ok");
+        }
+        self.deadline.filter(|d| *d <= now)?;
+        // A notification that was faster has counted this waiter as woken.
+        Some(if futex_leave(&self.waiter, self.place) { "timed-out" } else { "ok" })
+    }
+}
+
+impl Drop for AsyncWait {
+    fn drop(&mut self) {
+        futex_leave(&self.waiter, self.place);
+    }
 }
 
 /// Block on an already-registered waiter. With `interrupt` the wait gives up (returning `false`)
@@ -226,18 +268,8 @@ pub fn futex_block(
     timeout: Option<std::time::Duration>,
     interrupt: Option<&std::sync::atomic::AtomicBool>,
 ) -> bool {
-    let result = waiter.block(timeout, interrupt);
-    // On timeout, remove ourselves from the table (a notify may have already pulled us out).
-    if !result {
-        let mut table = wait_table().lock().unwrap();
-        if let Some(v) = table.get_mut(&(id, index)) {
-            v.retain(|w| !Arc::ptr_eq(w, waiter));
-            if v.is_empty() {
-                table.remove(&(id, index));
-            }
-        }
-    }
-    result
+    // A notification that came right after the timeout has counted this waiter as woken.
+    waiter.block(timeout, interrupt) || !futex_leave(waiter, (id, index))
 }
 /// Wake up to `max` (`<0` ⇒ all) waiters on `(id, index)`, returning how many were woken.
 pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
@@ -1011,17 +1043,15 @@ pub struct Interp {
     /// SharedArrayBuffer pointers → their global shared-memory id (`array_buffers` keeps only
     /// length/flag metadata; synchronized bytes live in the registry).
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,
-    /// Whether this agent may block in `Atomics.wait` (false for the main agent, true for the
-    /// worker agents spawned by `$262.agent.start`).
+    /// Whether this agent may block in `Atomics.wait`.
     pub(crate) can_block: bool,
     /// Observer of synchronous `Atomics.wait` calls (Node's `--trace-atomics-wait`).
     pub(crate) atomics_wait_hook: Option<Box<dyn Fn(&AtomicsWaitEvent)>>,
-    /// Pending `Atomics.waitAsync` operations: each carries the result promise and a channel that a
-    /// waiter thread sends "ok"/"timed-out" on. The event loop resolves them as they complete.
-    pub(crate) pending_async_waits: Vec<(Value, std::sync::mpsc::Receiver<&'static str>)>,
+    /// Pending `Atomics.waitAsync` operations. The event loop resolves them as they end.
+    pub(crate) pending_async_waits: Vec<AsyncWait>,
     /// Host timers from `$262.agent.setTimeout`: (callback, deadline).
-    pub(crate) pending_timers: Vec<(Value, std::time::Instant)>,
-    /// Parks the agent event loop between completions; waiter threads unpark it.
+    pub(crate) pending_timers: Vec<(Value, web_time::Instant)>,
+    /// Parks the agent event loop between completions; notifications unpark it.
     pub(crate) agent_park: Option<std::sync::Arc<dyn lumen_os::sched::Park>>,
     /// Agent-harness wiring (present only in spawned agents / a main with agents).
     pub(crate) agent: Option<Box<AgentChannels>>,
@@ -1119,6 +1149,8 @@ pub struct Interp {
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
+    /// What the natives scripts call may reach.
+    pub(crate) access: lumen_os::access::Access,
     /// Spare argument vectors for the tree-walker's calls (see `eval_call`).
     pub(crate) arg_bufs: Vec<Vec<Value>>,
     /// Own-data-property cache of record field reads by bound natives (`RecordHost::field`).
@@ -1131,11 +1163,12 @@ pub struct Interp {
     /// [`Interp::deferred_microtasks`].
     #[cfg_attr(not(feature = "embed"), allow(dead_code))]
     pub(crate) deferred_microtask_queue: Option<Rc<RefCell<Vec<Value>>>>,
-    /// Live generator coroutines, keyed by the generator object's pointer. Each owns an OS thread
-    /// that runs the body and parks at every `yield` (see [`crate::coroutine`]).
+    /// Live generator coroutines, keyed by the generator object's pointer (see [`crate::coroutine`]).
     pub(crate) generators: crate::fasthash::FastMap<usize, crate::coroutine::Coroutine>,
     /// Live-object count above which the next allocation safe point runs the cycle collector.
     pub(crate) gc_next: i64,
+    /// The same, while the heap is collected in parts (see `Interp::whole_at`).
+    pub(crate) gc_whole: i64,
     /// Call counter for [`Interp::gc_check_amortized`]: calls poll every 256 calls.
     pub(crate) gc_tick: u32,
     /// Per-site identifier resolutions (see [`name_cache`]).
@@ -1429,6 +1462,12 @@ pub const MAX_BUFFER_BYTES: usize = 1 << 28; // 256 MiB
                                              // string growth still dies as a RangeError rather than an OOM.
 pub const MAX_STR_LEN: usize = 1 << 26; // ~67M
 const _: () = assert!(MAX_STR_LEN < MAX_ARRAY_OP_LEN, "split relies on it");
+
+/// ToLength of a number. The result can be past what an address holds on 32-bit targets.
+pub(crate) fn length_of_number(n: f64) -> u64 {
+    // The cast takes NaN and everything below zero to zero.
+    (n as u64).min(9_007_199_254_740_991)
+}
 
 /// A realm's intrinsics: the global object, its environment, and the per-realm prototypes/constructors
 /// installed by `builtins::install`. Well-known symbols and the engine side tables are shared, not here.
@@ -2027,7 +2066,8 @@ impl Interp {
             ta_meta: Default::default(),
             array_buffers: Default::default(),
             shared_buffers: Default::default(),
-            can_block: true,
+            // Without shared memory nothing could wake the only agent there is.
+            can_block: !cfg!(all(target_arch = "wasm32", not(target_feature = "atomics"))),
             atomics_wait_hook: None,
             pending_async_waits: Vec::new(),
             pending_timers: Vec::new(),
@@ -2061,6 +2101,7 @@ impl Interp {
             microtasks: std::collections::VecDeque::new(),
             async_context: Value::Undefined,
             host_state: Default::default(),
+            access: lumen_os::access::Access::full(),
             arg_bufs: Vec::new(),
             #[cfg(feature = "embed")]
             record_fields: Default::default(),
@@ -2069,6 +2110,7 @@ impl Interp {
             deferred_microtask_queue: None,
             generators: Default::default(),
             gc_next: GC_TRIGGER,
+            gc_whole: 2 * collect::WHOLE,
             gc_tick: 0,
             name_sites: Default::default(),
             stop: lumen_common::limits::StopFlags::new(),
@@ -3217,6 +3259,17 @@ impl Interp {
         &mut self.host_state
     }
 
+    /// What scripts may reach through natives. A new engine allows everything: it has no
+    /// natives that reach anything until the embedder or `lumen-runtime` adds them.
+    pub fn access(&self) -> &lumen_os::access::Access {
+        &self.access
+    }
+
+    /// Set [`Interp::access`], before scripts run.
+    pub fn set_access(&mut self, access: lumen_os::access::Access) {
+        self.access = access;
+    }
+
     /// Shorthand for `op_state().get_mut::<T>()`.
     pub fn host_mut<T: std::any::Any>(&mut self) -> Option<&mut T> {
         self.host_state.get_mut()
@@ -4272,17 +4325,17 @@ impl Interp {
 
 #[cfg(feature = "compiler")]
 impl Interp {
-    /// The word of the own data property that one of the `ways` of a site's cache finds in the
+    /// The word of the own data property that one of the ways of a site's `cache` finds in the
     /// ordinary object `o`, which keeps the value.
     #[inline]
-    pub(crate) fn ic_own_word(o: &Gc, ways: &[std::cell::Cell<crate::bytecode::IcState>]) -> Option<u64> {
+    pub(crate) fn ic_own_word(o: &Gc, cache: &std::cell::Cell<crate::bytecode::IcState>) -> Option<u64> {
         // SAFETY: only guards and a word are read while the borrow lasts.
         let b = unsafe { o.try_borrow_unguarded() }.ok()?;
         if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
             return None;
         }
         let shape = b.props.shape();
-        let way = ways.iter().map(std::cell::Cell::get).find(|w| w.recv_shape == shape && w.depth == 0)?;
+        let way = Self::ic_ways(cache).map(std::cell::Cell::get).find(|w| w.recv_shape == shape && w.depth == 0)?;
         b.props.data_word(way.slot as usize)
     }
 
@@ -4371,6 +4424,49 @@ impl Interp {
             return false;
         }
         b.props.write_data_slot(st.slot as usize, v)
+    }
+
+    /// The state of a site whose states are all for own data entries of one name, for the object `b`.
+    #[inline(always)]
+    fn ic_own_state(b: &Object, cache: &std::cell::Cell<crate::bytecode::IcState>) -> Option<crate::bytecode::IcState> {
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
+            return None;
+        }
+        let shape = b.props.shape();
+        Self::ic_ways(cache).map(|way| way.get()).find(|st| st.depth == 0 && st.recv_shape == shape)
+    }
+
+    /// The own data entry of `o` that such a site finds.
+    #[inline(always)]
+    pub(crate) fn ic_own_hit(o: &Gc, cache: &std::cell::Cell<crate::bytecode::IcState>) -> Option<Value> {
+        // SAFETY: only copies a data value.
+        let b = unsafe { o.try_borrow_unguarded() }.ok()?;
+        b.props.data_at(Self::ic_own_state(b, cache)?.slot as usize)
+    }
+
+    /// [`Interp::ic_own_hit`] to write `v` over the value; false when the site finds no entry.
+    #[inline(always)]
+    pub(crate) fn ic_own_put(o: &Gc, v: &Value, cache: &std::cell::Cell<crate::bytecode::IcState>) -> bool {
+        let Ok(mut b) = o.try_borrow_mut() else { return false };
+        match Self::ic_own_state(&b, cache) {
+            Some(st) => b.props.write_data_slot(st.slot as usize, v),
+            None => false,
+        }
+    }
+
+    /// Make such a site find the entry `name` of objects like `o`.
+    pub(crate) fn ic_own_fill(o: &Gc, name: &str, cache: &std::cell::Cell<crate::bytecode::IcState>) {
+        let Ok(b) = o.try_borrow() else { return };
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() || Self::ic_own_state(&b, cache).is_some() {
+            return;
+        }
+        let Some(slot) = b.props.slot_of(name) else { return };
+        let shape = b.props.shape();
+        let st = crate::bytecode::IcState {
+            depth: 0, slot: slot as u32, recv_shape: shape, holder_shape: shape, mid_ok: 0, mid_shape: 0, mid2_shape: 0,
+        };
+        // SAFETY: as `ic_ways`.
+        unsafe { crate::bytecode::PropCaches::insert(cache, st) }
     }
 
     /// `o[n]` read for an own element in the packed storage of a plain array or object.
@@ -4491,7 +4587,7 @@ impl Interp {
     pub(crate) fn try_ic_get(
         &self,
         o: &Gc,
-        name: &Rc<str>,
+        name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         let head = Gc::as_ptr(o);
@@ -4500,8 +4596,8 @@ impl Interp {
         // stub cache (unbounded polymorphism), then re-derive into way 1 with the older ways
         // demoted.
         let shape = unsafe { (*head).borrow().props.shape() };
-        for k in 0..crate::bytecode::PROP_IC_WAYS {
-            let way = self.ic_way(cache, k).get();
+        for way in Self::ic_ways(cache) {
+            let way = way.get();
             if way.recv_shape != shape {
                 continue;
             }
@@ -4530,8 +4626,8 @@ impl Interp {
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         let head = Gc::as_ptr(o);
-        for k in 0..crate::bytecode::PROP_IC_WAYS {
-            let st = self.ic_way(cache, k).get();
+        for way in Self::ic_ways(cache) {
+            let st = way.get();
             if st.depth < 0x80 && st.depth & crate::bytecode::IC_GETTER != 0 {
                 if let Some(g) = self.ic_shape_probe(head, name, st, true, false) {
                     return Some(g);
@@ -4541,16 +4637,13 @@ impl Interp {
         None
     }
 
-    /// Cache way `k` of a property site (sites allocate `PROP_IC_WAYS` consecutive cells — see
-    /// `Compiler::new_cache`, which keeps this pointer step in bounds).
-    #[inline]
-    pub(crate) fn ic_way<'a>(
-        &self,
-        cache: &'a std::cell::Cell<crate::bytecode::IcState>,
-        k: usize,
-    ) -> &'a std::cell::Cell<crate::bytecode::IcState> {
-        // SAFETY: `cache` is a site's first way (see `Compiler::new_cache`) and `k` a way index.
-        unsafe { crate::bytecode::PropCaches::way(cache, k) }
+    /// The ways of a property site, whose first one is `cache`.
+    #[inline(always)]
+    fn ic_ways(
+        cache: &std::cell::Cell<crate::bytecode::IcState>,
+    ) -> impl Iterator<Item = &std::cell::Cell<crate::bytecode::IcState>> + Clone {
+        // SAFETY: the interpreter and native code hand out first ways.
+        unsafe { crate::bytecode::PropCaches::ways(cache) }
     }
 
     /// Install `st` as way 1 of the site, demoting the existing ways one step (LRU-ish: a site
@@ -4561,7 +4654,7 @@ impl Interp {
         cache: &std::cell::Cell<crate::bytecode::IcState>,
         st: crate::bytecode::IcState,
     ) {
-        // SAFETY: as `ic_way`.
+        // SAFETY: as `ic_ways`.
         unsafe { crate::bytecode::PropCaches::insert(cache, st) }
     }
 
@@ -4702,7 +4795,7 @@ impl Interp {
     fn ic_get_rederive(
         &self,
         o: &Gc,
-        name: &Rc<str>,
+        name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_MAX_DEPTH};
@@ -4729,7 +4822,7 @@ impl Interp {
         // outside their entries: for any other name, a level of theirs proves absence by shape
         // like an ordinary object.
         let named =
-            name.as_ref() != "length" && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+            name != "length" && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
         let mut absent_exotic = false;
         unsafe {
             for depth in 0..=IC_MAX_DEPTH {
@@ -4868,13 +4961,13 @@ impl Interp {
     fn try_ic_setter(
         &self,
         o: &Gc,
-        name: &Rc<str>,
+        name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_GETTER};
         let head = Gc::as_ptr(o);
-        for k in 0..crate::bytecode::PROP_IC_WAYS {
-            let st = self.ic_way(cache, k).get();
+        for way in Self::ic_ways(cache) {
+            let st = way.get();
             if st.depth < 0x80 && st.depth & IC_GETTER != 0 {
                 if let Some(s) = self.ic_shape_probe(head, name, st, true, true) {
                     return Some(s);
@@ -4922,7 +5015,7 @@ impl Interp {
     pub(crate) fn try_ic_set(
         &mut self,
         o: &Gc,
-        name: &Rc<str>,
+        name: &str,
         v: &Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> bool {
@@ -4945,8 +5038,8 @@ impl Interp {
         // is a likely cache miss.
         let shape = b.props.shape();
         let mut creation = false;
-        for k in 0..crate::bytecode::PROP_IC_WAYS {
-            let st = self.ic_way(cache, k).get();
+        for way in Self::ic_ways(cache) {
+            let st = way.get();
             if st.recv_shape != shape {
                 continue;
             }
@@ -4961,8 +5054,8 @@ impl Interp {
         if creation && b.extensible {
             let epoch = crate::value::proto_epoch();
             let proto_ptr = b.proto.as_ref().map_or(0, |p| Gc::as_ptr(p) as usize);
-            for way in 0..crate::bytecode::PROP_IC_WAYS {
-                let st = self.ic_way(cache, way).get();
+            for way in Self::ic_ways(cache) {
+                let st = way.get();
                 if st.depth == crate::bytecode::IC_CREATE
                     && st.recv_shape == shape
                     && st.mid_shape == epoch
@@ -4971,13 +5064,13 @@ impl Interp {
                     let cached_proto = (((st.mid2_shape as u64) << 32) | st.slot as u64) as usize;
                     if cached_proto == proto_ptr {
                         let hit = b.props.append_new(
-                            name.clone(),
+                            name,
                             Property::plain(v.clone()),
                             st.holder_shape,
                         );
                         // The recorded child shape was reclaimed: record the one it re-minted.
                         if !hit && b.props.shape_is_shared() {
-                            self.ic_way(cache, way).set(crate::bytecode::IcState {
+                            way.set(crate::bytecode::IcState {
                                 holder_shape: b.props.shape(),
                                 ..st
                             });
@@ -5031,7 +5124,7 @@ impl Interp {
         &mut self,
         _o: &Gc,
         mut b: crate::value::RefMut<'_>,
-        name: &Rc<str>,
+        name: &str,
         v: &Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> bool {
@@ -5087,7 +5180,7 @@ impl Interp {
                 walk = next;
             }
         }
-        b.props.insert(name.clone(), Property::plain(v.clone()));
+        b.props.insert(name, Property::plain(v.clone()));
         // A hit appends and switches to the recorded child shape by id: only a shared
         // (transition-tree) shape can be recorded — an owned shape's id is this object's alone
         // and changes on every structural mutation.
@@ -5311,9 +5404,9 @@ impl Interp {
                     let s = s.clone();
                     return Ok(Value::Num(self.str_len(&s) as f64));
                 }
-                if let Ok(i) = key.parse::<usize>() {
+                if let Some(i) = crate::value::canonical_index(key) {
                     let s = s.clone();
-                    return Ok(match self.unit_at(&s, i) {
+                    return Ok(match self.unit_at(&s, i as usize) {
                         Some(u) => Value::Str(self.unit_lstr(u)),
                         None => Value::Undefined,
                     });
@@ -5358,8 +5451,8 @@ impl Interp {
                     if key == "length" {
                         return Ok(Value::Num(self.str_len(&s) as f64));
                     }
-                    if let Ok(i) = key.parse::<usize>() {
-                        if let Some(u) = self.unit_at(&s, i) {
+                    if let Some(i) = crate::value::canonical_index(key) {
+                        if let Some(u) = self.unit_at(&s, i as usize) {
                             return Ok(Value::Str(self.unit_lstr(u)));
                         }
                     }
@@ -5718,11 +5811,30 @@ impl Interp {
         false
     }
 
+    /// Make `arguments[at]` of compiled code and the variable in `cell` one.
+    pub(crate) fn share_argument(&mut self, arguments: &Gc, at: usize, cell: Gc) {
+        let ptr = Gc::as_ptr(arguments) as usize;
+        if !self.mapped_arguments.contains_key(&ptr) {
+            self.gc_pin(arguments);
+            self.mapped_arguments.insert(ptr, (self.global_env.clone(), Vec::new()));
+        }
+        let Some((_, names)) = self.mapped_arguments.get_mut(&ptr) else { return };
+        if names.len() <= at {
+            names.resize(at + 1, None);
+        }
+        names[at] = Some(String::new());
+        let cells = self.mapped_cells.entry(ptr).or_default();
+        if cells.len() <= at {
+            cells.resize(at + 1, None);
+        }
+        cells[at] = Some(cell);
+    }
+
     /// Unmap an `arguments` index (delete / defineProperty severs the parameter alias).
     pub(crate) fn unmap_argument(&mut self, ptr: usize, key: &str) {
         if let Some((_, names)) = self.mapped_arguments.get_mut(&ptr) {
-            if let Ok(idx) = key.parse::<usize>() {
-                if let Some(slot) = names.get_mut(idx) {
+            if let Some(idx) = crate::value::canonical_index(key) {
+                if let Some(slot) = names.get_mut(idx as usize) {
                     *slot = None;
                 }
             }
@@ -6245,7 +6357,7 @@ impl Interp {
             return Ok(false);
         }
         // Appending past a non-writable `length` is rejected.
-        if let Some(idx) = key.parse::<u64>().ok().filter(|&i| i < 4294967295) {
+        if let Some(idx) = crate::value::canonical_index(key).map(u64::from) {
             let len = self.array_length(obj);
             let len_writable = obj
                 .borrow()
@@ -6271,7 +6383,7 @@ impl Interp {
         }
         // Only a canonical array index (< 2^32 - 1) updates `length`; larger numeric keys are
         // ordinary properties.
-        if let Some(i) = key.parse::<u64>().ok().filter(|&i| i < 4294967295) {
+        if let Some(i) = crate::value::canonical_index(key) {
             let i = i as usize;
             let len = self.array_length(obj);
             if i >= len {
@@ -6394,22 +6506,17 @@ impl Interp {
 
     pub(crate) fn checked_array_len(&mut self, obj: &Gc) -> Result<usize, Abrupt> {
         let len = self.to_length(obj)?;
-        if len > MAX_ARRAY_OP_LEN {
+        if len > MAX_ARRAY_OP_LEN as u64 {
             return Err(self.throw("RangeError", "array length exceeds engine limit"));
         }
-        Ok(len)
+        Ok(len as usize)
     }
 
     /// ToLength of an array-like's `length` property (coercing string/object lengths), clamped to
     /// the 2^53-1 spec maximum.
-    pub(crate) fn to_length(&mut self, obj: &Gc) -> Result<usize, Abrupt> {
+    pub(crate) fn to_length(&mut self, obj: &Gc) -> Result<u64, Abrupt> {
         let v = self.get_member(&Value::Obj(obj.clone()), "length")?;
-        let n = self.to_number(&v)?;
-        Ok(if n.is_nan() || n <= 0.0 {
-            0
-        } else {
-            n.trunc().min(9007199254740991.0) as usize
-        })
+        Ok(length_of_number(self.to_number(&v)?))
     }
 
     // ----- garbage collection -----------------------------------------------------------------
@@ -6619,9 +6726,13 @@ impl Interp {
         if crate::value::cold_body_flush_due() {
             crate::value::flush_cold_lazy_bodies();
         }
-        let before = crate::value::live_objects();
         let pressure = lumen_common::buffer::gc_pressure();
-        if before <= self.gc_next && !pressure {
+        if !pressure && crate::value::with_gc_heap(|heap| heap.step_due()) {
+            self.collect_part();
+        }
+        let before = crate::value::live_objects();
+        let whole_at = self.whole_at();
+        if before <= whole_at && !pressure {
             return Ok(());
         }
         self.gc_collect();
@@ -6630,8 +6741,7 @@ impl Interp {
 
         if std::env::var_os("LUMEN_GC_LOG").is_some() {
             eprintln!(
-                "[gc] live={live} before={before} next={} buffer_pressure={pressure} buffer_bytes={}",
-                self.gc_next,
+                "[gc] live={live} before={before} next={whole_at} buffer_pressure={pressure} buffer_bytes={}",
                 lumen_common::buffer::tracked_bytes()
             );
         }
@@ -6650,6 +6760,7 @@ impl Interp {
             // first allocation) is still over the ceiling and throws again, so no handler could
             // ever run. The retention a handler drops is reclaimed by the next collection.
             self.gc_next = live + GC_TRIGGER;
+            self.gc_whole = self.gc_next;
             return Err(self.throw("RangeError", "allocation limit exceeded"));
         }
         // Re-arm: collect again after another GC_TRIGGER objects, or once live has grown by
@@ -6665,6 +6776,7 @@ impl Interp {
             live / 4
         };
         self.gc_next = (live + growth.max(GC_TRIGGER)).min(self.live_limit);
+        self.gc_whole = (live + live.max(collect::WHOLE)).min(self.live_limit);
         Ok(())
     }
 
@@ -6857,6 +6969,7 @@ impl Interp {
 
     /// Pin `o` for the lifetime of its side-table entries (see `gc_pins`).
     pub(crate) fn gc_pin(&mut self, o: &Gc) {
+        o.gc_note_side();
         self.gc_pins.insert(Gc::as_ptr(o) as usize, o.clone());
     }
 
@@ -6864,6 +6977,7 @@ impl Interp {
     /// refers to, and an object that nothing uses by its address alone.
     pub(crate) fn gc_track(&mut self, o: &Gc) {
         self.release_dead();
+        o.gc_note_side();
         self.gc_tracked.insert(Gc::as_ptr(o) as usize, Gc::downgrade(o));
     }
 
@@ -7038,6 +7152,31 @@ impl Interp {
         r
     }
 
+    /// The frame record of a call of `f` from the current call site.
+    #[inline(always)]
+    fn native_ctx(&self, f: crate::value::NativeFn, receiver: &Value, held: *const Value) -> frames::NativeCtx {
+        frames::NativeCtx {
+            prev: self.native_top,
+            site: self.cur_site,
+            frames: self.fn_frames.len(),
+            construct: false,
+            hidden: std::cell::Cell::new(false),
+            id: f as usize,
+            recv_kind: frames::recv_kind(receiver),
+            this: held,
+        }
+    }
+
+    /// `run` in a frame of `callee`, a native called on plain words, as in an ordinary call.
+    #[cfg(feature = "embed")]
+    pub(crate) fn as_native<T>(&mut self, callee: &Value, receiver: &Value, run: impl FnOnce(&mut Interp) -> T) -> T {
+        let Some(f) = self.leaf_native(callee) else { return run(self) };
+        let held = frames::hold_receiver(receiver);
+        let ctx = self.native_ctx(f, receiver, frames::held_ptr(&held));
+        let mut scope = NativeFrameScope::enter(self, &ctx, ctx.site);
+        run(scope.interp())
+    }
+
     /// [`call`](Interp::call) of a native `f` that [`leaf_native`](Interp::leaf_native)
     /// accepted: the same depth / GC-poll / `constructing` / `new.target` bookkeeping as the
     /// generic path (`call` → `call_inner` → `call_dispatch` → `dispatch_native`), without the
@@ -7066,16 +7205,7 @@ impl Interp {
         // The builtin-caller tag and frame record (see `dispatch_native`).
         let site = self.cur_site;
         let held = frames::hold_receiver(&this);
-        let ctx = frames::NativeCtx {
-            prev: self.native_top,
-            site,
-            frames: self.fn_frames.len(),
-            construct: false,
-            hidden: std::cell::Cell::new(false),
-            id: f as usize,
-            recv_kind: frames::recv_kind(&this),
-            this: frames::held_ptr(&held),
-        };
+        let ctx = self.native_ctx(f, &this, frames::held_ptr(&held));
         let mut scope = NativeFrameScope::enter(self, &ctx, site);
         let mut r = f(scope.interp(), this, args).map_err(Abrupt::Throw);
         drop(scope);
@@ -7359,7 +7489,7 @@ impl Interp {
                 all.extend_from_slice(args);
                 self.call(Value::Obj(bound.target), bound.this, &all)
             }
-            Callable::Resolver(cell, fulfil) => {
+            Callable::Resolver(fulfil, cell) => {
                 self.call_promise_resolver(&cell, fulfil, args);
                 Ok(Value::Undefined)
             }
@@ -7902,6 +8032,9 @@ impl Interp {
         if func.is_async {
             return self.call_ir_async(func, body, &closure, &this, args, fn_obj);
         }
+        if crate::bytecode::reflect::records(func) {
+            crate::bytecode::reflect::stash_arguments(self, args);
+        }
         let chunk = body.proto.data.chunk();
         let this_val = self.bind_compiled_this_flags(func.is_strict, chunk, this, is_construct);
         let saved_new_target = if is_construct {
@@ -7913,7 +8046,10 @@ impl Interp {
             None
         };
         let saved_strict = std::mem::replace(&mut self.strict, func.is_strict);
-        let saved_tco = std::mem::replace(&mut self.tco_ok, false);
+        let saved_tco = std::mem::replace(
+            &mut self.tco_ok,
+            func.is_strict && !is_construct && crate::tail_calls_enabled(),
+        );
         let saved_field_init = self.in_field_init_code;
         let saved_agb = self.in_async_gen_body;
         if !func.is_arrow {
@@ -8052,10 +8188,23 @@ impl Interp {
         // A function with a compiled chunk does not need its AST: skipping the parse keeps a
         // released body released (the paths that do read it call `ensure_body` themselves).
         let has_chunk = !matches!(self.tier, crate::bytecode::Tier::Interp)
-            && matches!(func.code.get(), Some(Some(_)));
+            && matches!(func.code.get(), Some(Some(c)) if c.runs_alone());
         if !has_chunk && !func.body_is_aot_deferred() {
             if let Err(e) = func.ensure_body() {
                 return Err(self.throw("SyntaxError", e.message));
+            }
+        }
+        #[cfg(feature = "compiler")]
+        if (func.is_generator || func.is_async)
+            && !matches!(self.tier, crate::bytecode::Tier::Interp)
+            && !closure.borrow().under_with()
+        {
+            let chunk = func.code.get_or_init(|| crate::ir::compile_function(self, func));
+            let body = chunk.as_ref().and_then(|c| crate::bytecode::shared::closure(c)).map(|c| {
+                Rc::new(lumen_vm::bytecode::Closure { proto: c.proto.clone(), upvals: Box::new([]) })
+            });
+            if let Some(body) = body {
+                return self.call_ir(func, body, closure, this, args, is_construct, fn_obj);
             }
         }
         // Eligible synchronous bodies use compiled slots, with a real activation only when
@@ -8105,7 +8254,7 @@ impl Interp {
             if let Some(Some(chunk)) = func
                 .code
                 .get()
-                .filter(|c| matches!(c, Some(c) if c.is_derived() == derived_construct))
+                .filter(|c| matches!(c, Some(c) if c.is_derived() == derived_construct && c.runs_alone()))
             {
                 let chunk = chunk.clone();
                 let this_val = self.bind_compiled_this(func, &chunk, this, is_construct);

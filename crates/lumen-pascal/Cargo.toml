@@ -22,5 +22,5 @@ gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 [dependencies]
 lumen-bind = { path = "../lumen-bind", features = ["types", "signature"] }
 lumen-common = { path = "../lumen-common", default-features = false, features = ["mt19937"] }
-lumen-os = { path = "../lumen-os", default-features = false }
+lumen-os = { path = "../lumen-os", default-features = false, features = ["vfs"] }
 lumen-vm = { path = "../lumen-vm", default-features = false, features = ["hosted", "ir"] }

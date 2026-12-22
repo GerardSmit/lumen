@@ -23,11 +23,34 @@ pub struct JsLang(pub(crate) Interp);
 
 pub(crate) type JsThread = Thread<JsLang>;
 
+/// A call: its place in the function's code, and that code.
+type CallSite = Option<(usize, *const crate::bytecode::Chunk)>;
+
 impl JsLang {
     #[inline(always)]
     pub(crate) fn of(i: &mut Interp) -> &mut JsLang {
         // SAFETY: `repr(transparent)` over `Interp`.
         unsafe { &mut *(i as *mut Interp as *mut JsLang) }
+    }
+
+    /// The call the innermost frame of `th` is at, noted as the current one for error stacks.
+    #[inline(always)]
+    fn call_site(&mut self, th: &JsThread) -> CallSite {
+        let site = th.frames().next().and_then(|f| Some((f.proto.data.call_site(f.pc.checked_sub(1)?)?, f.proto.data.chunk)));
+        if let Some((jpc, _)) = site {
+            self.0.cur_site = crate::interpreter::frames::SITE_PC | jpc as u32;
+        }
+        site
+    }
+
+    /// The exception for the call at `site` of `callee` that ended with `e`.
+    fn call_failed(&mut self, site: CallSite, callee: &Value, e: Abrupt) -> Value {
+        let e = match site {
+            // SAFETY: the chunk owns the running prototype.
+            Some((jpc, chunk)) => crate::bytecode::call_error(&mut self.0, unsafe { &*chunk }, jpc, callee, e),
+            None => e,
+        };
+        self.abrupt(e)
     }
 
     /// The thrown value of `a`; a non-throw completion is parked in the state and travels as
@@ -49,32 +72,39 @@ impl JsLang {
 
     /// The chunk name of a field key constant (see `translate::T::name_key`).
     pub(crate) fn field_name(&self, key: &Value) -> std::rc::Rc<str> {
-        self.field_name_ref(key).into_owned()
+        match key {
+            Value::Num(n) => {
+                let f = self.0.vm_shared.frames.last().expect("a JS frame runs");
+                // SAFETY: as in `field_text`.
+                unsafe { &*f.chunk }.names[*n as usize].clone()
+            }
+            _ => self.field_text(key).into(),
+        }
     }
 
     /// [`Lang::get_field_fast`] past the first way of the cache.
     #[inline(never)]
     fn other_field(&self, o: &crate::value::Gc, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
-        let name = self.field_name_ref(name);
-        if &**name == "length" {
+        let name = self.field_text(name);
+        if name == "length" {
             return self.0.plain_length(o);
         }
         if ic.get().depth == crate::bytecode::IC_EMPTY {
             return None;
         }
-        self.0.try_ic_get(o, &name, ic)
+        self.0.try_ic_get(o, name, ic)
     }
 
     /// A field key is a name index of the frame's chunk, or the text itself in code that Lumen IR wrote.
     #[inline(always)]
-    fn field_name_ref<'a>(&self, key: &Value) -> std::borrow::Cow<'a, std::rc::Rc<str>> {
+    fn field_text<'a>(&self, key: &'a Value) -> &'a str {
         match key {
             Value::Num(n) => {
                 let f = self.0.vm_shared.frames.last().expect("a JS frame runs");
                 // SAFETY: the frame's chunk is alive while the frame runs, and its names never change.
-                std::borrow::Cow::Borrowed(unsafe { &(&*f.chunk).names[*n as usize] })
+                unsafe { &(&*f.chunk).names[*n as usize] }
             }
-            Value::Str(s) => std::borrow::Cow::Owned(std::rc::Rc::from(s.as_str())),
+            Value::Str(s) => s.as_str(),
             _ => unreachable!("field keys are name indices or text"),
         }
     }
@@ -116,6 +146,39 @@ pub(crate) fn strict_equals(a: &Value, b: &Value) -> bool {
         (Value::Obj(x), Value::Obj(y)) => crate::value::Gc::ptr_eq(x, y),
         _ => false,
     }
+}
+
+/// The tag of the last kind of value that holds no handle. Above it the even tags are those of the
+/// handles with a [`count`] and the odd ones those of the others.
+const LAST_PLAIN: u8 = 4;
+
+/// The tag of `v`, by which a test of a group of kinds is one comparison instead of a jump by kind.
+#[inline(always)]
+fn tag(v: &Value) -> u8 {
+    let p = std::ptr::from_ref(v);
+    // SAFETY: a value starts with its tag, a word of its own on 64-bit hosts (see [`Value`]).
+    unsafe { if cfg!(target_pointer_width = "64") { *p.cast::<u64>() as u8 } else { *p.cast::<u8>() } }
+}
+
+/// The strong count of an object or a string.
+///
+/// # Safety
+/// `v` is one of them.
+#[inline(always)]
+unsafe fn count(v: &Value) -> &Cell<u32> {
+    const { assert!(crate::value::ObjCell::STRONG_OFFSET == 0 && lumen_vm::string::STRONG_OFFSET == 0) };
+    &**std::ptr::from_ref(v).cast::<u8>().add(lumen_vm::value::VALUE_PAYLOAD_OFFSET).cast::<*const Cell<u32>>()
+}
+
+/// [`Lang::truthy`] of what is no boolean, nullish value or object.
+#[inline(always)]
+fn other_truthy(v: &Value) -> Option<bool> {
+    Some(match v {
+        Value::Num(n) => *n != 0.0 && !n.is_nan(),
+        Value::Str(s) => !s.is_empty(),
+        Value::Sym(_) => true,
+        _ => return None,
+    })
 }
 
 impl Lang for JsLang {
@@ -247,12 +310,27 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
-    fn jit_leaf_writes(insn: &Insn) -> Option<&'static [lumen_codegen::ir::AliasClass]> {
-        (ext::IR..ext::IR_END).contains(&insn.opcode()).then(|| crate::ir::runtime::leaf_writes(insn)).flatten()
+    fn jit_own_key(p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<(u8, usize)> {
+        crate::ir::runtime::own_key(p, insn)
     }
 
     #[cfg(feature = "jit")]
-    fn jit_record(p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<lumen_vm::bytecode::jit::RecordMake> {
+    fn jit_leaf_writes(insn: &Insn) -> Option<&'static [lumen_codegen::ir::AliasClass]> {
+        use super::emit::layout::{LOOP_WRITES, RECORD_WRITES};
+        use crate::ir::runtime::code;
+        match insn.opcode() {
+            code::NEW_RECORD => Some(RECORD_WRITES),
+            code::ITERATE => Some(LOOP_WRITES),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_record(p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn) -> Option<lumen_vm::bytecode::jit::RecordMake<Self>> {
+        if insn.opcode() == ext::NEW_PREP {
+            let made = p.jit.maker_at(pc + insn.len as usize - 1)?.downcast::<crate::bytecode::ctor_plan::Made>().ok()?;
+            return Some(made.record(insn, insn.aux2 as usize));
+        }
         ((ext::IR..ext::IR_END).contains(&insn.opcode())).then(|| crate::ir::runtime::jit_record(p, insn)).flatten()
     }
 
@@ -316,28 +394,33 @@ impl Lang for JsLang {
     }
     #[inline(always)]
     fn loose(v: &Value) -> bool {
-        match v {
-            Value::Obj(o) => o.is_loose(),
-            Value::Str(s) => s.is_loose(),
-            Value::Sym(_) | Value::BigInt(_) => false,
-            _ => true,
+        let t = tag(v);
+        t <= LAST_PLAIN || t & 1 == 0 && {
+            // SAFETY: an even tag above the plain ones is a counted handle's.
+            let n = unsafe { count(v) }.get();
+            // Any count but the last two and the sticky one is, whatever the handle is to.
+            n.wrapping_sub(3) < lumen_vm::heap::STRONG_STICKY - 3
+                || n == 2 && !matches!(v, Value::Obj(o) if !o.is_loose())
         }
     }
     #[inline(always)]
     fn give_back(v: &Value) {
-        match v {
-            Value::Obj(o) => o.give_back(),
-            Value::Str(s) => s.give_back(),
-            _ => {}
+        if tag(v) > LAST_PLAIN {
+            // SAFETY: a loose value above the plain ones is a counted handle.
+            let c = unsafe { count(v) };
+            c.set(c.get() - 1);
         }
     }
     #[inline(always)]
     fn share(v: &Value) -> bool {
-        match v {
-            Value::Obj(o) => o.share(),
-            Value::Str(s) => s.share(),
-            Value::Sym(_) | Value::BigInt(_) => return false,
-            _ => {}
+        let t = tag(v);
+        if t > LAST_PLAIN {
+            if t & 1 != 0 {
+                return false;
+            }
+            // SAFETY: as in `loose`.
+            let c = unsafe { count(v) };
+            c.set(c.get() + (c.get() != lumen_vm::heap::STRONG_STICKY) as u32);
         }
         true
     }
@@ -407,6 +490,26 @@ impl Lang for JsLang {
         self.lift(r)
     }
 
+    #[inline(always)]
+    fn same_quick(a: &Value, b: &Value) -> Option<bool> {
+        let t = tag(a);
+        if t != tag(b) {
+            return Some(false);
+        }
+        if t < 3 {
+            return Some(true);
+        }
+        if t & 1 != 0 {
+            return if let (Value::Bool(x), Value::Bool(y)) = (a, b) { Some(x == y) } else { None };
+        }
+        if t == LAST_PLAIN {
+            return None;
+        }
+        // SAFETY: as in `loose`.
+        let same = unsafe { std::ptr::eq(count(a), count(b)) };
+        if same || matches!(a, Value::Obj(_)) { Some(same) } else { None }
+    }
+
     #[inline]
     fn compare_fast(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
         match op {
@@ -428,19 +531,18 @@ impl Lang for JsLang {
 
     #[inline(always)]
     fn truthy(v: &Value) -> Option<bool> {
-        Some(match v {
-            Value::Undefined | Value::Empty | Value::Null => false,
-            Value::Bool(b) => *b,
-            Value::Num(n) => *n != 0.0 && !n.is_nan(),
-            Value::Str(s) => !s.is_empty(),
-            Value::Sym(_) => true,
+        if let Value::Bool(b) = v {
+            return Some(*b);
+        }
+        if tag(v) < 3 {
+            return Some(false);
+        }
+        if let Value::Obj(o) = v {
             // The [[IsHTMLDDA]] objects are never `ic_plain`.
-            Value::Obj(o) => match o.try_borrow() {
-                Ok(b) if b.ic_plain.get() => true,
-                _ => return None,
-            },
-            Value::BigInt(_) => return None,
-        })
+            // SAFETY: only reads a flag.
+            return unsafe { o.try_borrow_unguarded() }.is_ok_and(|b| b.ic_plain.get()).then_some(true);
+        }
+        other_truthy(v)
     }
 
     fn truthy_slow(&mut self, _: &mut JsThread, v: Value) -> Result<bool, Value> {
@@ -482,6 +584,13 @@ impl Lang for JsLang {
     fn index_quick(&self, obj: &Value, key: &Value) -> Option<Value> {
         let (Value::Obj(o), Value::Num(n)) = (obj, key) else { return None };
         self.0.packed_hit(o, *n)
+    }
+
+    #[inline(always)]
+    fn view_quick(&self, obj: &Value, key: &Value) -> Option<(Value, u8)> {
+        let (Value::Obj(o), Value::Num(n)) = (obj, key) else { return None };
+        let (v, code) = crate::builtins::typedarray::win_quick(o, *n)?;
+        Some((Value::Num(v), code))
     }
 
     #[inline]
@@ -532,7 +641,7 @@ impl Lang for JsLang {
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
         match obj {
             Value::Obj(o) => Interp::ic_data_hit(obj, ic).or_else(|| self.other_field(o, name, ic)),
-            Value::Str(_) => self.0.ic_string_proto_hit(&**self.field_name_ref(name), ic),
+            Value::Str(_) => self.0.ic_string_proto_hit(self.field_text(name), ic),
             _ => None,
         }
     }
@@ -548,8 +657,8 @@ impl Lang for JsLang {
         match obj {
             Value::Obj(o) => {
                 Interp::ic_set_hit(o, val, ic) || {
-                    let name = self.field_name_ref(name);
-                    self.0.try_ic_set(o, &name, val, ic)
+                    let name = self.field_text(name);
+                    self.0.try_ic_set(o, name, val, ic)
                 }
             }
             _ => false,
@@ -691,10 +800,7 @@ impl Lang for JsLang {
     fn call_other(&mut self, th: &mut JsThread, call: NativeCall) -> Result<CallOther, Value> {
         let callee = th.slot(call.func);
         let this = th.slot(call.func - 1).clone();
-        let site = th.frames().next().and_then(|f| Some((f.proto.data.call_site(f.pc.checked_sub(1)?)?, f.proto.data.chunk)));
-        if let Some((jpc, _)) = site {
-            self.0.cur_site = crate::interpreter::frames::SITE_PC | jpc as u32;
-        }
+        let site = self.call_site(th);
         let leaf = self.0.leaf_native(callee);
         // `f.call(receiver, ...args)` of a function with a frame runs `f` in a frame of this
         // thread, as a direct call would, instead of nesting a run of the VM under the native.
@@ -720,7 +826,15 @@ impl Lang for JsLang {
         let result = if let Some(f) = leaf {
             self.0.call_native_fast(f, this, th.args(&call))
         } else {
-            self.0.call(callee.clone(), this, th.args(&call))
+            let awaited = site.is_some() && !self.0.vm_shared.debug.attached() && awaits_result(th, &call);
+            if awaited {
+                self.0.note_await_call(callee);
+            }
+            let result = self.0.call(callee.clone(), this, th.args(&call));
+            if awaited {
+                self.0.clear_await_call();
+            }
+            result
         };
         let turns = std::mem::replace(&mut self.0.vm_shared.callbacks, outer);
         if turns != 0 {
@@ -731,14 +845,7 @@ impl Lang for JsLang {
                 th.push(v);
                 Ok(CallOther::Return(1))
             }
-            Err(e) => {
-                let e = match site {
-                    // SAFETY: the chunk owns the running prototype.
-                    Some((jpc, chunk)) => crate::bytecode::call_error(&mut self.0, unsafe { &*chunk }, jpc, callee, e),
-                    None => e,
-                };
-                Err(self.abrupt(e))
-            }
+            Err(e) => Err(self.call_failed(site, callee, e)),
         }
     }
 
@@ -814,9 +921,28 @@ impl Lang for JsLang {
         super::leave_direct(&mut self.0, th, ret);
     }
 
+    const TAIL_NEST: u32 = super::TAIL_NEST;
+
+    #[inline]
+    fn tail_start(&self) -> u32 {
+        super::tail_start(&self.0)
+    }
+
     #[inline]
     fn tail_call_ok(&mut self, _: &JsThread) -> bool {
         super::tail_call_ok(&self.0)
+    }
+
+    fn tail_leaves(&self, callee: &Value) -> bool {
+        super::tail_leaves(&self.0, callee)
+    }
+
+    fn tail_leave(&mut self, th: &mut JsThread, func: usize, nargs: usize) {
+        super::tail_leave(&mut self.0, th, func, nargs);
+    }
+
+    fn frame_drop(&mut self) -> bool {
+        super::drop_below(&mut self.0)
     }
 
     fn frame_tail(&mut self, th: &mut JsThread, at: FrameEntry) -> Result<(), Value> {
@@ -890,6 +1016,37 @@ impl Lang for JsLang {
         let b = o.try_borrow().ok()?;
         let crate::value::Callable::Native(f) = &b.call else { return None };
         crate::builtins::collections::word_fn(*f)
+    }
+
+    #[cfg(all(feature = "jit", feature = "embed"))]
+    const RAW_ENTRIES: bool = true;
+
+    #[cfg(all(feature = "jit", feature = "embed"))]
+    fn raw_entry(&self, f: &Value) -> Option<lumen_bind::RawEntry> {
+        self.0.leaf_native(f).and_then(|_| self.0.raw_op_of(f))
+    }
+
+    #[cfg(all(feature = "jit", feature = "embed"))]
+    fn raw_error(&mut self, th: &mut JsThread, call: NativeCall, error: lumen_bind::NativeError) -> Value {
+        let callee = th.slot(call.func);
+        let site = self.call_site(th);
+        let e = self.0.as_native(callee, th.slot(call.func - 1), |it| <crate::embed::JsHost as lumen_bind::Host>::error(it, error));
+        self.call_failed(site, callee, Abrupt::Throw(e))
+    }
+
+    #[cfg(all(feature = "jit", feature = "embed"))]
+    fn raw_wide(&mut self, th: &mut JsThread, call: NativeCall, n: i128) -> Result<Value, Value> {
+        let callee = th.slot(call.func);
+        let site = self.call_site(th);
+        self.0
+            .as_native(callee, th.slot(call.func - 1), |it| <crate::embed::JsHost as lumen_bind::Host>::from_int(it, n))
+            .map_err(|e| self.call_failed(site, callee, Abrupt::Throw(e)))
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn native_called(&self, _: &Value, _: &[Value]) -> Option<usize> {
+        Some(0)
     }
 
     #[cfg(feature = "jit")]
@@ -1046,6 +1203,9 @@ impl Lang for JsLang {
         if o.borrow().ic_plain.get() {
             return ElemClass::Ordinary;
         }
+        if let Some(code) = crate::builtins::typedarray::win_kind(o) {
+            return ElemClass::View(code);
+        }
         match self.0.typed_arrays.get(&(crate::value::Gc::as_ptr(o) as usize)) {
             Some(info) => crate::builtins::typedarray::win_code(info.kind).map_or(ElemClass::Other, ElemClass::View),
             None => ElemClass::Ordinary,
@@ -1057,7 +1217,11 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
         tags: 1 << 8,
-        full: |cells| site_cells(cells).iter().all(|c| c.get().depth != crate::bytecode::IC_EMPTY),
+        full: |cells| unsafe { crate::bytecode::PropCaches::full(&*cells) },
+        calls: |cells| {
+            let getter = |d: u8| d < 0x80 && d & crate::bytecode::IC_GETTER != 0;
+            site_ways(cells).any(|c| getter(c.get().depth))
+        },
         num: Some(lumen_vm::bytecode::jit::FieldNum {
             key: length_key,
             get: super::emit::layout::length,
@@ -1100,7 +1264,7 @@ impl Lang for JsLang {
     const EXT_LEAF: bool = true;
 
     #[inline(always)]
-    unsafe fn ext_leaf(&mut self, _: &lumen_vm::bytecode::Proto<Self>, _: usize, insn: &Insn, regs: *mut Value) -> bool {
+    unsafe fn ext_leaf(&mut self, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, regs: *mut Value) -> bool {
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         let op = insn.opcode();
         match op {
@@ -1124,7 +1288,18 @@ impl Lang for JsLang {
                 put_reg(regs.add(a), v);
                 true
             }
-            _ => false,
+            #[cfg(feature = "jit")]
+            op if (ext::IR..ext::IR_END).contains(&op) => match crate::ir::runtime::jit(insn) {
+                ExtJit::Leaf { leaf, .. } => {
+                    let (lang, p) = (std::ptr::from_mut(self), std::ptr::from_ref(p));
+                    leaf(lang.cast(), p.cast(), pc as u32, regs.cast()) == 0
+                }
+                _ => false,
+            },
+            _ => {
+                let _ = (p, pc);
+                false
+            }
         }
     }
 
@@ -1139,8 +1314,9 @@ impl Lang for JsLang {
     }
 
     #[inline]
-    fn catchable(exc: &Value) -> bool {
-        !matches!(exc, Value::Empty)
+    fn catchable(&self, exc: &Value) -> bool {
+        // A `catch` around the body of a loop must not keep a stopped realm running.
+        !matches!(exc, Value::Empty) && !self.0.terminating
     }
 
     #[inline(always)]
@@ -1162,6 +1338,22 @@ impl Lang for JsLang {
 
 /// The store of a binding that is still in its dead zone initializes it. A declaration does that; code
 /// that assigns a variable before its declaration ran reads it first, which fails.
+/// Whether the running function awaits the result of `call` next and nothing else reads it.
+fn awaits_result(th: &JsThread, call: &NativeCall) -> bool {
+    use crate::ir::runtime::code;
+    let Some(f) = th.frames().next() else { return false };
+    let mut at = call.func - f.base;
+    let Some(mut next) = f.proto.insn(f.pc) else { return false };
+    if next.op() == Some(lumen_vm::bytecode::Op::Move) && next.b() == at {
+        at = next.a();
+        match f.proto.insn(f.pc + usize::from(next.len)) {
+            Some(i) => next = i,
+            None => return false,
+        }
+    }
+    next.opcode() == code::AWAIT && next.b() == at && next.c() == 1
+}
+
 fn initialize_binding(env: &crate::interpreter::Env, name: &str, v: Value) -> Result<(), Value> {
     let mut cur = Some(env.clone());
     while let Some(scope) = cur {
@@ -1212,15 +1404,15 @@ fn field_get(
     obj: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value> {
-    let ic = super::emit::layout::prop_ic_cells(site_cells(cells))?;
+    let ic = super::emit::layout::prop_ic_cells(site_ways(cells))?;
     Some(super::emit::layout::prop_word(fb, obj, &ic, miss))
 }
 
-/// The site's cache cells (`FieldSet`'s `cells`).
+/// The ways of a site by its first one (`FieldSet`'s `cells`).
 #[cfg(feature = "jit")]
-fn site_cells<'a>(cells: *const Cell<crate::bytecode::IcState>) -> &'a [Cell<crate::bytecode::IcState>] {
-    // SAFETY: the shared JIT passes a site's first cell; a site owns `IC_WAYS` consecutive cells.
-    unsafe { std::slice::from_raw_parts(cells, lumen_vm::bytecode::IC_WAYS) }
+fn site_ways<'a>(cells: *const Cell<crate::bytecode::IcState>) -> impl Iterator<Item = &'a Cell<crate::bytecode::IcState>> {
+    // SAFETY: the shared JIT passes a site's first way.
+    unsafe { crate::bytecode::PropCaches::ways(&*cells) }
 }
 
 /// `FieldSet::plain_ref`: the own writable property the site's ways resolve, its value droppable.
@@ -1231,7 +1423,7 @@ fn field_plain_ref(
     obj: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value> {
-    let ic = super::emit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own())?;
+    let ic = super::emit::layout::prop_ic_cells(site_ways(cells)).filter(|ic| ic.has_own())?;
     Some(super::emit::layout::prop_plain_ref(fb, obj, &ic, miss))
 }
 
@@ -1244,7 +1436,7 @@ fn field_slot(
     obj: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value> {
-    let ic = super::emit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own())?;
+    let ic = super::emit::layout::prop_ic_cells(site_ways(cells)).filter(|ic| ic.has_own())?;
     Some(super::emit::layout::prop_word_ref(fb, obj, &ic, miss))
 }
 /// `FieldSet::create`: the engine's property creation over the site's creation ways.
@@ -1256,7 +1448,7 @@ fn field_create(
     word: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> bool {
-    let ways = super::emit::layout::create_ways(site_cells(cells).iter());
+    let ways = super::emit::layout::create_ways(site_ways(cells));
     if ways.is_empty() {
         return false;
     }
@@ -1361,8 +1553,8 @@ unsafe extern "C" fn leaf_field(lang: *mut u8, obj: *const u8, proto: *const u8,
     let kept = |v: Value| crate::value::PackedValue::pack(v).bits();
     // The object or its prototype keeps the value, so its word stays valid once the copy is released.
     let Value::Obj(o) = &*(obj as *const Value) else { return hole };
-    let ways = site_cells(cells.cast());
-    if let Some(word) = Interp::ic_own_word(o, ways) {
+    let cache = &*cells.cast();
+    if let Some(word) = Interp::ic_own_word(o, cache) {
         return word;
     }
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
@@ -1372,11 +1564,7 @@ unsafe extern "C" fn leaf_field(lang: *mut u8, obj: *const u8, proto: *const u8,
     if name.as_bytes().first().is_none_or(|b| b.is_ascii_digit()) {
         return hole;
     }
-    let full = match p.consts.get(insn.k()) {
-        Some(Value::Num(n)) => p.data.chunk().names.get(*n as usize),
-        _ => None,
-    };
-    if let Some(v) = full.and_then(|name| (*(lang as *const JsLang)).0.try_ic_get(o, name, &ways[0])) {
+    if let Some(v) = (*(lang as *const JsLang)).0.try_ic_get(o, name, cache) {
         return kept(v);
     }
     leaf_data(o, |props| Ok(props.get(name)))

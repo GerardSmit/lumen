@@ -15,6 +15,9 @@ use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
+mod part;
+pub(crate) use part::WHOLE;
+
 type ScopePtr = *const RefCell<Scope>;
 
 const SCOPE_MARK: u16 = 1 << 15;
@@ -146,6 +149,15 @@ struct JsCollect<'a> {
     dead_realms: Vec<RealmState>,
     /// Module maps of dead realms, dropped with the host (after the whole collection).
     dead_maps: Vec<Box<dyn std::any::Any>>,
+}
+
+/// Take the callees that `dead` tells out of the call sites that remember them.
+#[cfg(feature = "jit")]
+fn unbind(callees: &lumen_vm::bytecode::jit::CallCaches<crate::bytecode::shared::JsLang>, dead: impl Fn(&Gc) -> bool) -> Vec<Value> {
+    callees.unbind(|f| matches!(f, Value::Obj(o) if dead(o)), |f| match f {
+        Value::Obj(o) => Box::new(Gc::downgrade(o)),
+        _ => unreachable!("only objects die"),
+    })
 }
 
 impl JsCollect<'_> {
@@ -536,7 +548,7 @@ impl CollectHost<Object> for JsCollect<'_> {
 
         #[cfg(feature = "jit")]
         {
-            let gone = self.callees.unbind(|f| matches!(f, Value::Obj(o) if !o.gc_marked()));
+            let gone = unbind(&self.callees, |o| !o.gc_marked());
             self.removed.extend(gone.into_iter().map(|f| (f, Value::Undefined)));
         }
 
@@ -556,25 +568,11 @@ impl CollectHost<Object> for JsCollect<'_> {
     }
 
     fn evict_all(&mut self, garbage: &[Gc]) {
-        #[cfg(feature = "embed")]
-        crate::embed_convert::sweep_host_class_cache(self.interp, garbage);
-        self.interp.lang.sweep_intrinsics(garbage);
-        self.interp.ta_cache_clear();
+        self.interp.sweep_caches(garbage);
     }
 
     fn evict(&mut self, o: &Gc) {
-        let interp = &mut *self.interp;
-        let ptr = Gc::as_ptr(o) as usize;
-        #[cfg(feature = "embed")]
-        crate::embed_convert::sweep_host_identity_owner_pin(interp, ptr);
-        interp.forget_object(ptr);
-        #[cfg(feature = "embed")]
-        if let Some(registry) = interp
-            .host_state
-            .get_mut::<crate::embed_realms::WindowProxyRegistry>()
-        {
-            registry.sweep(ptr);
-        }
+        self.interp.evict_garbage(o);
     }
 
     fn after_clear(&mut self) {
@@ -636,6 +634,26 @@ impl CollectHost<Object> for JsCollect<'_> {
 
 impl Interp {
     /// Take out the side-table entries of the object at address `ptr`, which is dead or garbage.
+    /// Drop the cached intrinsics and classes that are garbage.
+    fn sweep_caches(&mut self, garbage: &[Gc]) {
+        #[cfg(feature = "embed")]
+        crate::embed_convert::sweep_host_class_cache(self, garbage);
+        self.lang.sweep_intrinsics(garbage);
+        self.ta_cache_clear();
+    }
+
+    /// Take an object that is garbage out of every table.
+    fn evict_garbage(&mut self, o: &Gc) {
+        let ptr = Gc::as_ptr(o) as usize;
+        #[cfg(feature = "embed")]
+        crate::embed_convert::sweep_host_identity_owner_pin(self, ptr);
+        self.forget_object(ptr);
+        #[cfg(feature = "embed")]
+        if let Some(registry) = self.host_state.get_mut::<crate::embed_realms::WindowProxyRegistry>() {
+            registry.sweep(ptr);
+        }
+    }
+
     pub(crate) fn forget_object(&mut self, ptr: usize) {
         // Most tables are empty in most programs: skip them without hashing.
         macro_rules! evict {

@@ -1,6 +1,6 @@
 //! Expressions.
 
-use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, MISSING, OBJECT, TYPE};
+use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, MISSING, OBJECT};
 use lumen_vm::ir::{run, Args, Arith, Compare, Const, Op, Operand, Reg, Results};
 
 use super::function::{literal, Compiler, Kind, Member, Place, Res, Variable};
@@ -14,10 +14,19 @@ const RUN: usize = 64;
 
 /// What an assignment writes, with everything it is found by already evaluated.
 pub(super) enum Target {
-    Variable { name: String, var: Option<Variable>, /** The object of a `with` statement that holds it, or nil. */ on: Option<Reg> },
+    Variable {
+        name: String,
+        var: Option<Variable>,
+        /// The object of a `with` statement that holds it, or nil.
+        on: Option<Reg>,
+        /// Whether there was a global of that name, when strict code asked before it assigns one.
+        exists: Option<Reg>,
+    },
     Field { on: Reg, name: Const },
     Element { on: Reg, key: Reg },
-    Private { on: Reg, key: Reg, method: bool, sure: bool },
+    Private { on: Reg, name: String },
+    /// `super.name`, or `super[key]`, whose parent object is known before what is written to it.
+    Written { this: Reg, parent: Reg, name: Result<Const, Reg> },
     Parent { this: Reg, home: Reg, name: Result<Const, Reg> },
 }
 
@@ -46,6 +55,20 @@ fn template<'a>(e: &'a Expr, parts: &mut Vec<&'a Expr>) -> bool {
         Expr::Binary { op: "+", left, right } => template(left, parts) && template(right, parts),
         Expr::Str(_) => { parts.push(e); true }
         Expr::ToStr(e) => { parts.push(e); true }
+        _ => false,
+    }
+}
+
+/// Whether the value of the expression is no object, so that using it as a key twice shows nothing.
+fn primitive(e: &Expr) -> bool {
+    match e {
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::BigInt(_) | Expr::ToStr(_)
+        | Expr::Unary { .. } | Expr::Update { .. } | Expr::Binary { .. } => true,
+        Expr::Paren(e) => primitive(e),
+        Expr::Assign { op, value, .. } => op.strip_suffix('=').is_some_and(|o| arith(o).is_some()) || *op == "=" && primitive(value),
+        Expr::Logical { left, right, .. } => primitive(left) && primitive(right),
+        Expr::Cond { cons, alt, .. } => primitive(cons) && primitive(alt),
+        Expr::Seq(list) => list.last().is_some_and(primitive),
         _ => false,
     }
 }
@@ -185,6 +208,7 @@ impl Compiler<'_> {
                 // Delegation replaces the value by its iterator.
                 let src = self.reg();
                 match arg { Some(e) => self.expr(e, src)?, None => self.constant(src, Const::Nil) }
+                if !*delegate && self.f().asynchronous { self.emit(Op::Await { dst: src, src }); }
                 self.emit(if *delegate {
                     Op::Delegate { dst, src }
                 } else {
@@ -241,11 +265,26 @@ impl Compiler<'_> {
                 self.b().bind(end);
             }
             Expr::PrivateIn { name, obj } => {
-                let (item, _) = self.private_key(name)?;
                 let on = self.operand(obj, &[])?;
-                self.emit(Op::Contains { dst, item, on });
+                let key = self.private_key(name)?;
+                let (has, end) = (self.reg(), self.b().label());
+                self.emit(Op::library(has, I::HasOwn, [on, key]));
+                self.b().branch(has, true, end);
+                self.check_object(on)?;
+                self.b().bind(end);
+                self.b().copy(dst, has);
             }
             Expr::TaggedTemplate { tag, quasis, subs, .. } => self.tagged(tag, quasis, subs, dst)?,
+            Expr::ImportCall { spec, options, phase } if self.program.modules[self.module].declared => {
+                let (callee, receiver) = (self.reg(), self.reg());
+                let args = self.b().regs(3);
+                self.expr(spec, args)?;
+                match options { Some(e) => self.expr(e, args + 1)?, None => self.constant(args + 1, Const::Nil) }
+                self.constant(args + 2, Const::Num(f64::from(*phase as u8)));
+                self.constant(receiver, Const::Nil);
+                self.emit(Op::GetGlobal { dst: callee, name: super::IMPORT.into(), optional: true });
+                self.emit(Op::Call { callee, receiver: Some(receiver), args: vec![args, args + 1, args + 2].into(), results: Results::one(dst) });
+            }
             Expr::ImportCall { spec, .. } => {
                 let text = scope::constant_text(spec).ok_or("`import()` of a name that is computed at run time")?;
                 let module = self.program.find(self.module, &text).ok_or_else(|| format!("cannot find the module {text}"))?;
@@ -256,12 +295,17 @@ impl Compiler<'_> {
             Expr::ImportMeta => {
                 let (object, value) = (self.reg(), self.reg());
                 let path = self.program.modules[self.module].path.clone();
+                let (name, made) = (format!("%importmeta{}", self.module), self.b().label());
+                self.emit(Op::GetGlobal { dst, name: name.as_str().into(), optional: true });
+                self.b().branch_nil(dst, false, made);
                 self.emit(Op::New { dst: object, kind: OBJECT, items: vec![] });
                 for (name, text) in [("url", format!("file:///{}", path.trim_start_matches('/'))), ("filename", path.clone())] {
                     self.constant(value, text);
                     self.b().set_field(object, name, value);
                 }
+                self.b().set_global(name.as_str(), object);
                 self.b().copy(dst, object);
+                self.b().bind(made);
             }
         }
         Ok(())
@@ -332,14 +376,24 @@ impl Compiler<'_> {
             Expr::Ident(name) => {
                 let Target::Variable { on, var, .. } = self.variable(name)? else { return Ok(()) };
                 let global = var.is_none() && !matches!(name.as_str(), "undefined" | "NaN" | "Infinity");
-                self.constant(result, Const::Bool(global));
+                let (holder, held, end) = (self.reg(), self.b().label(), self.b().label());
                 if let Some(on) = on {
-                    let (end, key) = (self.b().label(), self.reg());
-                    self.b().branch_nil(on, true, end);
-                    self.constant(key, name.clone());
-                    self.emit(Op::Delete { on, key, existed: result });
-                    self.b().bind(end);
+                    self.b().copy(holder, on);
+                    self.b().branch_nil(on, false, held);
                 }
+                self.constant(result, Const::Bool(global));
+                if global {
+                    self.emit(Op::library(holder, I::Globals, []));
+                } else {
+                    self.b().jump(end);
+                }
+                if on.is_some() || global {
+                    self.b().bind(held);
+                    let key = self.reg();
+                    self.constant(key, name.clone());
+                    self.emit(Op::Delete { on: holder, key, existed: result });
+                }
+                self.b().bind(end);
             }
             e => self.effect(e)?,
         }
@@ -479,7 +533,8 @@ impl Compiler<'_> {
                 }
             }
         }
-        let target = self.target(arg, &[])?;
+        let target = self.written(arg, &[])?;
+        let target = self.settle_key(target, arg)?;
         let (old, new) = (self.reg(), self.reg());
         self.get(&target, old, false)?;
         if old_used { self.old_value(old, old); }
@@ -501,10 +556,26 @@ impl Compiler<'_> {
             for with in &withs {
                 self.load(with, holder)?;
                 self.temporary(|c| {
-                    let (key, has) = (c.reg(), c.reg());
+                    let (key, has, next) = (c.reg(), c.reg(), c.b().label());
                     c.constant(key, name);
                     c.emit(Op::library(has, I::HasAttribute, [holder, key]));
-                    c.b().branch(has, true, end);
+                    c.b().branch(has, false, next);
+                    // The object can keep the name from being found in it.
+                    let (hidden, kind, other) = (c.reg(), c.reg(), c.reg());
+                    c.constant(hidden, super::symbol("unscopables"));
+                    c.emit(Op::GetIndex { dst: hidden, on: holder, key: hidden });
+                    c.emit(Op::BranchNil { test: hidden, when: true, empty: true, to: end });
+                    let looks = c.b().label();
+                    c.emit(Op::library(kind, I::TypeName, [hidden]));
+                    for name in ["object", "function"] {
+                        c.constant(other, name);
+                        c.emit(Op::BranchCompare { op: Compare::Strict, lhs: kind, rhs: other, when: true, to: looks });
+                    }
+                    c.b().jump(end);
+                    c.b().bind(looks);
+                    c.b().get_field(has, hidden, name);
+                    c.b().branch(has, false, end);
+                    c.b().bind(next);
                     Ok(())
                 })?;
             }
@@ -512,8 +583,55 @@ impl Compiler<'_> {
             self.b().bind(end);
             on = Some(holder);
         }
-        Ok(Target::Variable { name: name.into(), var, on })
+        Ok(Target::Variable { name: name.into(), var, on, exists: None })
     }
+
+    /// The variable an assignment is about to compute a value for. Strict code cannot assign a global
+    /// that is not there by then, even when computing the value makes it.
+    pub fn assigned(&mut self, name: &str) -> Res<Target> {
+        let mut target = self.variable(name)?;
+        let strict = self.f().strict;
+        if let Target::Variable { var: None, exists, .. } = &mut target {
+            if strict {
+                let has = self.reg();
+                self.constant(has, name);
+                self.emit(Op::library(has, I::HasGlobal, [has]));
+                *exists = Some(has);
+            }
+        }
+        Ok(target)
+    }
+
+    /// [`Self::target`] of an assignment.
+    pub fn written(&mut self, e: &Expr, later: &[&Expr]) -> Res<Target> {
+        Ok(match self.target(e, later)? {
+            Target::Parent { this, home, name } => {
+                let parent = self.reg();
+                self.emit(Op::GetPrototype { dst: parent, src: home });
+                Target::Written { this, parent, name }
+            }
+            target => target,
+        })
+    }
+
+    /// The key of the element `e`, which is read and then written, is converted once: before the read,
+    /// unless that fails for want of an object.
+    fn settle_key(&mut self, mut target: Target, e: &Expr) -> Res<Target> {
+        let Expr::Index { index, .. } = bare(e) else { return Ok(target) };
+        if primitive(index) { return Ok(target); }
+        if let Target::Element { on, key } | Target::Written { parent: on, name: Err(key), .. } = &mut target {
+            let (skip, settled) = (self.b().label(), self.reg());
+            self.b().copy(settled, *key);
+            self.emit(Op::BranchNil { test: *on, when: true, empty: true, to: skip });
+            self.emit(Op::library(settled, I::ToKey, [settled]));
+            self.b().bind(skip);
+            *key = settled;
+        }
+        Ok(target)
+    }
+
+    /// The global error for a name that means nothing.
+    fn unknown(&mut self, name: &str) -> Res { self.throw_new("ReferenceError", &format!("{name} is not defined")) }
 
     /// Evaluate what `e` is found by, which `later` must not change.
     pub fn target(&mut self, e: &Expr, later: &[&Expr]) -> Res<Target> {
@@ -531,10 +649,7 @@ impl Compiler<'_> {
             }
             Expr::Member { obj, prop, optional } => {
                 let on = self.object_of(obj, *optional, later)?;
-                if prop.starts_with('#') {
-                    let (key, method) = self.private_key(prop)?;
-                    return Ok(Target::Private { on, key, method, sure: matches!(bare(obj), Expr::This) });
-                }
+                if prop.starts_with('#') { return Ok(Target::Private { on, name: prop.clone() }); }
                 Target::Field { on, name: prop.as_str().into() }
             }
             Expr::Index { obj, index, optional } => {
@@ -577,14 +692,22 @@ impl Compiler<'_> {
     /// Read what `target` names. An unknown name is nil when it is only `inspected`.
     pub fn get(&mut self, target: &Target, dst: Reg, inspected: bool) -> Res {
         match target {
-            Target::Variable { name, var, on } => {
+            Target::Variable { name, var, on, .. } => {
                 let end = self.b().label();
                 let dst_ = if on.is_some() { self.reg() } else { dst };
                 if let Some(on) = *on {
-                    let other = self.b().label();
+                    let (other, gone) = (self.b().label(), self.b().label());
                     self.b().branch_nil(on, true, other);
+                    self.still_has(on, name, gone)?;
                     self.b().get_field(dst_, on, name.as_str());
                     self.b().jump(end);
+                    self.b().bind(gone);
+                    if self.f().strict {
+                        self.unknown(name)?;
+                    } else {
+                        self.constant(dst_, Const::Nil);
+                        self.b().jump(end);
+                    }
                     self.b().bind(other);
                 }
                 match (var, name.as_str()) {
@@ -599,57 +722,64 @@ impl Compiler<'_> {
             }
             Target::Field { on, name } => self.emit(Op::GetField { dst, on: *on, name: name.clone(), called: false }),
             Target::Element { on, key } => self.emit(Op::GetIndex { dst, on: *on, key: *key }),
-            Target::Private { on, key, sure, .. } => {
-                let (on, key, value, end) = (*on, *key, self.reg(), self.b().label());
-                self.emit(Op::GetIndex { dst: value, on, key });
-                if !sure {
-                    // A missing value can mean that the object is not of this class.
-                    self.b().branch_nil(value, false, end);
-                    self.owns(on, key);
-                    self.b().bind(end);
-                }
-                self.b().copy(dst, value);
-            }
+            Target::Private { on, name } => self.get_private(*on, name, dst)?,
             Target::Parent { this, home, name: Ok(name) } => {
                 self.emit(Op::GetParent { dst, receiver: *this, after: *home, name: name.clone() });
             }
-            Target::Parent { home, name: Err(key), .. } => {
+            Target::Parent { this, home, name: Err(key) } => {
                 let parent = self.reg();
                 self.emit(Op::GetPrototype { dst: parent, src: *home });
-                self.emit(Op::GetIndex { dst, on: parent, key: *key });
+                self.emit(Op::library(dst, I::GetFieldFor, [parent, *key, *this]));
+            }
+            Target::Written { this, parent, name } => {
+                let key = self.key_register(match name {
+                    Ok(Const::Text(name)) => Ok(String::from_utf8_lossy(name).into_owned()),
+                    Ok(_) => return Err("a property without a name".into()),
+                    Err(key) => Err(*key),
+                });
+                self.emit(Op::library(dst, I::GetFieldFor, [*parent, key, *this]));
             }
         }
         Ok(())
     }
 
-    /// Fail unless the object has the private name `key`.
-    fn owns(&mut self, on: Reg, item: Reg) {
-        let b = self.b();
-        let mark = b.mark();
-        let (test, end) = (b.reg(), b.label());
-        b.emit(Op::Contains { dst: test, item, on });
-        b.branch(test, true, end);
-        b.fail(TYPE);
-        b.bind(end);
-        b.release(mark);
+    /// Continue at `gone` when the object of a `with` statement lost the name that was found in it.
+    fn still_has(&mut self, on: Reg, name: &str, gone: usize) -> Res {
+        self.temporary(|c| {
+            let (key, has) = (c.reg(), c.reg());
+            c.constant(key, name);
+            c.emit(Op::library(has, I::HasAttribute, [on, key]));
+            c.b().branch(has, false, gone);
+            Ok(())
+        })
     }
 
     pub fn put(&mut self, target: &Target, src: Reg) -> Res {
         match target {
-            Target::Variable { name, var, on } => {
+            Target::Variable { name, var, on, exists } => {
                 let end = self.b().label();
                 if let Some(on) = *on {
-                    let other = self.b().label();
+                    let (other, gone) = (self.b().label(), self.b().label());
                     self.b().branch_nil(on, true, other);
+                    let strict = self.f().strict;
+                    self.still_has(on, name, gone)?;
+                    if !strict { self.b().bind(gone); }
                     self.b().set_field(on, name.as_str(), src);
                     self.b().jump(end);
+                    if strict {
+                        self.b().bind(gone);
+                        self.unknown(name)?;
+                    }
                     self.b().bind(other);
                 }
                 match var {
                     Some(var) => self.assign(var, src)?,
                     None => {
-                        if self.f().strict {
-                            self.temporary(|c| { let old = c.reg(); c.b().get_global(old, name.as_str()); Ok(()) })?;
+                        if let Some(exists) = *exists {
+                            let known = self.b().label();
+                            self.b().branch(exists, true, known);
+                            self.unknown(name)?;
+                            self.b().bind(known);
                         }
                         self.b().set_global(name.as_str(), src);
                     }
@@ -658,13 +788,10 @@ impl Compiler<'_> {
             }
             Target::Field { on, name } => self.emit(Op::SetField { on: *on, name: name.clone(), src }),
             Target::Element { on, key } => self.emit(Op::SetIndex { on: *on, key: *key, src }),
-            Target::Private { method: true, .. } => self.emit(Op::Fail { code: TYPE }),
-            Target::Private { on, key, sure, .. } => {
-                if !sure { self.owns(*on, *key); }
-                self.emit(Op::SetIndex { on: *on, key: *key, src });
-            }
-            Target::Parent { this, home, name } => {
-                let (this, home, strict) = (*this, *home, self.f().strict);
+            Target::Private { on, name } => self.put_private(*on, name, src)?,
+            Target::Parent { .. } => return Err("an assignment to a parent that nothing looked up".into()),
+            Target::Written { this, parent, name } => {
+                let (this, parent, strict) = (*this, *parent, self.f().strict);
                 self.temporary(|c| {
                     let (key, flag, unused) = (c.reg(), c.reg(), c.reg());
                     match name {
@@ -672,7 +799,7 @@ impl Compiler<'_> {
                         Err(k) => c.b().copy(key, *k),
                     }
                     c.constant(flag, Const::Bool(strict));
-                    c.helper("__setParent", &[home, this, key, src, flag], unused);
+                    c.helper("%setParent", &[parent, this, key, src, flag], unused);
                     Ok(())
                 })?;
             }
@@ -718,7 +845,12 @@ impl Compiler<'_> {
             if let Some(dst) = dst { self.b().copy(dst, r); }
             return Ok(());
         }
-        let at = self.target(target, &[value])?;
+        let compound = op != "=";
+        let at = match name {
+            Some(n) if !compound => self.assigned(n)?,
+            _ => self.written(target, &[value])?,
+        };
+        let at = if compound { self.settle_key(at, target)? } else { at };
         if logical {
             let (end, old) = (self.b().label(), self.reg());
             self.get(&at, old, false)?;
@@ -877,8 +1009,11 @@ impl Compiler<'_> {
                     PropDef::KeyValue { key, value } => {
                         let key = c.property_key(key)?;
                         let name = key.as_deref().ok();
-                        let src = if is_anonymous_fn(value) { let r = c.reg(); c.named(value, name, r)?; r } else { c.operand(value, &[])? };
+                        let anonymous = is_anonymous_fn(value);
+                        let src = if anonymous { let r = c.reg(); c.named(value, name, r)?; r } else { c.operand(value, &[])? };
+                        let computed = key.is_err();
                         let key = c.key_register(key);
+                        if anonymous && computed { c.name_function(src, key); }
                         c.emit(Op::Define { on, key, src, enumerable: true });
                     }
                     PropDef::Method { key, func } | PropDef::Getter { key, func } | PropDef::Setter { key, func } => {
@@ -887,7 +1022,9 @@ impl Compiler<'_> {
                         let member = Member { name: key.as_deref().ok(), home: Some(HOME), ..Member::default() };
                         c.function(func, member, function)?;
                         if let PropDef::Method { .. } = p {
+                            let computed = key.is_err();
                             let key = c.key_register(key);
+                            if computed { c.name_function(function, key); }
                             c.emit(Op::Define { on, key, src: function, enumerable: true });
                         } else {
                             let key = c.key_register(key);
@@ -913,8 +1050,15 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// The list of texts a tagged template passes is made once.
     fn tagged(&mut self, tag: &Expr, quasis: &[(Option<String>, String)], subs: &[Expr], dst: Reg) -> Res {
+        let (callee, receiver, args) = self.tagged_call(tag, quasis, subs)?;
+        self.emit(Op::Call { callee, receiver: Some(receiver), args: args.into(), results: Results::one(dst) });
+        Ok(())
+    }
+
+    /// The function a tagged template calls, its receiver and its arguments. The list of texts among
+    /// them is made once.
+    pub(super) fn tagged_call(&mut self, tag: &Expr, quasis: &[(Option<String>, String)], subs: &[Expr]) -> Res<(Reg, Reg, Vec<Reg>)> {
         let (callee, receiver) = self.callee(tag, &subs.iter().collect::<Vec<_>>())?;
         let (texts, made) = (self.reg(), self.b().label());
         let name = format!("%template{}", self.serial());
@@ -929,7 +1073,9 @@ impl Compiler<'_> {
             c.emit(Op::New { dst: texts, kind: LIST, items: run(first, quasis.len()) });
             for (i, (_, text)) in quasis.iter().enumerate() { c.constant(first + i, text.as_str()); }
             c.emit(Op::New { dst: raw, kind: LIST, items: run(first, quasis.len()) });
-            c.b().set_field(texts, "raw", raw);
+            let key = c.reg();
+            c.constant(key, "raw");
+            c.emit(Op::Define { on: texts, key, src: raw, enumerable: false });
             for list in [raw, texts] { c.emit(Op::library(first, I::Freeze, [list])); }
             c.b().set_global(name.as_str(), texts);
             Ok(())
@@ -937,8 +1083,7 @@ impl Compiler<'_> {
         self.b().bind(made);
         let mut args = vec![texts];
         for (i, e) in subs.iter().enumerate() { args.push(self.operand(e, &subs[i + 1..].iter().collect::<Vec<_>>())?); }
-        self.emit(Op::Call { callee, receiver: Some(receiver), args: args.into(), results: Results::one(dst) });
-        Ok(())
+        Ok((callee, receiver, args))
     }
 
     // Calls.
@@ -955,13 +1100,7 @@ impl Compiler<'_> {
                         return Ok((callee, *on));
                     }
                     Target::Element { on, .. } | Target::Private { on, .. } => *on,
-                    Target::Parent { this, home, name: Ok(name) } => {
-                        let (this, parent) = (*this, self.reg());
-                        self.emit(Op::GetPrototype { dst: parent, src: *home });
-                        self.emit(Op::GetField { dst: callee, on: parent, name: name.clone(), called: false });
-                        return Ok((callee, this));
-                    }
-                    Target::Parent { this, .. } => *this,
+                    Target::Parent { this, .. } | Target::Written { this, .. } => *this,
                     Target::Variable { .. } => return Err("a property without an object".into()),
                 };
                 self.get(&target, callee, false)?;

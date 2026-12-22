@@ -1,6 +1,7 @@
 //! `fork` + `exec` with CPython `_posixsubprocess` semantics: descriptor plumbing, session and
 //! credential changes in the child, and exec failures reported to the parent through an error
-//! pipe as `"<ExceptionName>:<hex errno>:<message>"`.
+//! pipe as `"<ExceptionName>:<hex errno>:<message>"`. Windows starts the program in one step, with
+//! the same descriptors and reports; what only a forked child can do is refused there.
 
 use crate::errno::FsError;
 
@@ -299,7 +300,194 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::fs::table_only;
+    use crate::proc::win;
+    use std::io::ErrorKind;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_BAD_EXE_FORMAT: i32 = 193;
+    const ERROR_EXE_MACHINE_TYPE_MISMATCH: i32 = 216;
+
+    /// Why no program runs, and the message of `_posixsubprocess` for it.
+    type Failure = (FsError, &'static str);
+
+    /// Starts the program of `cfg` and returns its pid for [`crate::proc::waitpid`]. A program that
+    /// cannot start is reported as on Unix, by a child that ends with 255. `ENOSYS` for `preexec`,
+    /// for a change of user or group and for descriptors past the standard streams.
+    pub fn fork_exec(cfg: &ForkExec, preexec: Option<&mut dyn FnMut() -> bool>) -> R<i32> {
+        let kept = cfg.fds_to_keep.iter().any(|&fd| fd != cfg.errpipe_write && !crate::fs::is_std(fd));
+        if preexec.is_some() || kept || cfg.uid.is_some() || cfg.gid.is_some() || cfg.extra_groups.is_some() {
+            return Err(FsError("ENOSYS"));
+        }
+        let texts = |list: Option<&Vec<Vec<u8>>>| -> R<Vec<String>> { list.into_iter().flatten().map(|b| text(b)).collect() };
+        let args = texts(cfg.args.as_ref())?;
+        let programs = texts(Some(&cfg.executables))?;
+        let env = texts(cfg.env.as_ref())?;
+        let cwd = cfg.cwd.as_deref().map(text).transpose()?;
+        match start(cfg, &args, &programs, &env, cwd.as_deref().map(Path::new)) {
+            Ok(child) => Ok(win::adopt(child)),
+            Err((e, message)) => {
+                let report = format!("OSError:{:X}:{message}", e.errno());
+                crate::fs::write(cfg.errpipe_write, report.as_bytes(), None)?;
+                Ok(win::adopt_failed(255))
+            }
+        }
+    }
+
+    fn text(bytes: &[u8]) -> R<String> {
+        match std::str::from_utf8(bytes) {
+            Ok(s) if !s.contains('\0') => Ok(s.to_owned()),
+            _ => Err(FsError("EINVAL")),
+        }
+    }
+
+    fn start(cfg: &ForkExec, args: &[String], programs: &[String], env: &[String], cwd: Option<&Path>) -> Result<Child, Failure> {
+        if let Some(cwd) = cwd {
+            match std::fs::metadata(cwd) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err((FsError("ENOTDIR"), "noexec:chdir")),
+                Err(e) => return Err((e.into(), "noexec:chdir")),
+            }
+        }
+        let mut command = match (programs, args) {
+            ([shell], [_, flag, line, ..]) if shell == "/bin/sh" && flag == "-c" => win::shell(line),
+            _ => {
+                let mut command = Command::new(program(programs, cwd));
+                command.args(args.get(1..).unwrap_or_default());
+                command
+            }
+        };
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        if cfg.env.is_some() {
+            command.env_clear();
+            // The names of the variables that keep the folder of each drive start with `=`.
+            command.envs(env.iter().filter_map(|e| e.get(1..)?.find('=').map(|at| (&e[..=at], &e[at + 2..]))));
+        }
+        if cfg.call_setsid || cfg.pgid >= 0 {
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+        let stream = |fd: i32, standard: i32| -> Result<Stdio, Failure> {
+            let from = if fd >= 0 { fd } else { standard };
+            if fd < 0 && !crate::fs::is_open(standard) {
+                return Ok(Stdio::inherit());
+            }
+            table_only::file(from).map(Stdio::from).map_err(|e| (e, "noexec"))
+        };
+        command.stdin(stream(cfg.p2cread, 0)?).stdout(stream(cfg.c2pwrite, 1)?).stderr(stream(cfg.errwrite, 2)?);
+        command.spawn().map_err(|e| {
+            let error = match e.raw_os_error() {
+                Some(ERROR_ACCESS_DENIED) => FsError("EACCES"),
+                Some(ERROR_BAD_EXE_FORMAT | ERROR_EXE_MACHINE_TYPE_MISMATCH) => FsError("ENOEXEC"),
+                _ if e.kind() == ErrorKind::NotFound => FsError("ENOENT"),
+                _ => e.into(),
+            };
+            (error, "")
+        })
+    }
+
+    /// The program among the candidates of a search along `PATH`, which the caller split at colons
+    /// and joined with slashes: its name or, when that is a path of Windows, the path. Windows
+    /// searches for a name itself. The candidates are made of broken paths, so none is tried.
+    fn program(candidates: &[String], cwd: Option<&Path>) -> PathBuf {
+        let name = match candidates {
+            [only] => only.as_str(),
+            [first, ..] => first.rsplit('/').next().unwrap_or(first),
+            [] => "",
+        };
+        let path = Path::new(name);
+        match cwd {
+            Some(cwd) if name.contains(['/', '\\']) && path.is_relative() => cwd.join(path),
+            _ => path.to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::proc::{wait, waitpid};
+
+        fn bytes(list: &[&str]) -> Vec<Vec<u8>> {
+            list.iter().map(|s| s.as_bytes().to_vec()).collect()
+        }
+
+        /// Runs `change`d defaults; the wait status, what the program wrote and the error report.
+        fn run(programs: &[&str], args: &[&str], change: impl FnOnce(&mut ForkExec)) -> (i32, String, String) {
+            let ((out, c2pwrite), (err, errpipe_write)) = (crate::fs::pipe().unwrap(), crate::fs::pipe().unwrap());
+            let mut cfg = ForkExec {
+                args: Some(bytes(args)),
+                executables: bytes(programs),
+                p2cread: -1,
+                p2cwrite: -1,
+                c2pread: out,
+                c2pwrite,
+                errread: -1,
+                errwrite: c2pwrite,
+                errpipe_read: err,
+                errpipe_write,
+                fds_to_keep: vec![errpipe_write],
+                pgid: -1,
+                umask: -1,
+                ..ForkExec::default()
+            };
+            change(&mut cfg);
+            let pid = fork_exec(&cfg, None).unwrap();
+            let [printed, report] = [(out, c2pwrite), (err, errpipe_write)].map(|(r, w)| {
+                crate::fs::close(w).unwrap();
+                let (mut all, mut buf) = (Vec::new(), [0; 256]);
+                while let n @ 1.. = crate::fs::read(r, &mut buf, None).unwrap() {
+                    all.extend_from_slice(&buf[..n]);
+                }
+                crate::fs::close(r).unwrap();
+                String::from_utf8_lossy(&all).trim_end().to_owned()
+            });
+            (waitpid(pid, 0).unwrap().1, printed, report)
+        }
+
+        #[test]
+        fn programs_get_their_arguments_environment_and_folder() {
+            let line = "echo %GREETING% & cd & exit 4";
+            let root = std::fs::canonicalize(std::env::var("SystemRoot").unwrap()).unwrap();
+            let root = crate::fs::strip_verbatim(&root.to_string_lossy());
+            let (status, out, report) = run(&["/bin/sh"], &["/bin/sh", "-c", line], |c| {
+                c.env = Some(bytes(&["GREETING=hi", &format!("SystemRoot={root}")]));
+                c.cwd = Some(root.clone().into_bytes());
+            });
+            assert_eq!((wait::exit_status(status), report.as_str()), (4, ""));
+            assert_eq!(out.lines().map(str::trim).collect::<Vec<_>>(), ["hi", &root]);
+        }
+
+        #[test]
+        fn a_search_uses_the_real_path() {
+            let split = ["C/cmd", "\\Windows\\system32;C/cmd"];
+            assert_eq!(program(&split.map(String::from), None), Path::new("cmd"));
+            assert_eq!(program(&["C/D:\\x.exe".into(), "b/D:\\x.exe".into()], None), Path::new("D:\\x.exe"));
+            assert_eq!(program(&["./tool".into()], Some(Path::new("D:\\work"))), Path::new("D:\\work\\./tool"));
+            let (status, out, _) = run(&split, &["cmd", "/c", "echo found"], |_| {});
+            assert_eq!((status, out.as_str()), (0, "found"));
+        }
+
+        #[test]
+        fn failures_are_reported_and_end_with_255() {
+            let (status, _, report) = run(&["C:\\no\\such.exe"], &["x"], |_| {});
+            assert_eq!((wait::exit_status(status), report.as_str()), (255, "OSError:2:"));
+            let (_, _, report) = run(&["cmd"], &["cmd"], |c| c.cwd = Some(b"C:\\no\\folder".to_vec()));
+            assert_eq!(report, "OSError:2:noexec:chdir");
+            let refused = ForkExec { uid: Some(1), errpipe_write: 3, ..ForkExec::default() };
+            assert_eq!(fork_exec(&refused, None), Err(FsError("ENOSYS")));
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::*;
 

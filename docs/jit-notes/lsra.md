@@ -1,5 +1,8 @@
 # RyuJIT LSRA lessons (from Satori's src/coreclr/jit)
 
+> Research notes on another engine (RyuJIT). Advice here is not a description of what
+> `lumen-codegen/src/regalloc.rs` does.
+
 Source study for `lumen-codegen`'s register allocator. Paths are relative to `src/coreclr/jit`.
 RyuJIT allocates non-SSA locals (one interval with many defs). Under SSA with block parameters,
 several of its mechanisms become simpler or unnecessary.

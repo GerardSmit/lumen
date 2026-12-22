@@ -1,5 +1,8 @@
 # Machine-code audit of the shared JIT (x64 and wasm)
 
+> A record of one audit: the code samples, measurements and the "Left" list are those of that time.
+> The dump commands below still work. The generated code has changed since.
+
 What `lumen-codegen` emits for the shared bytecode JIT (`lumen-vm/src/bytecode/jit*`), read as
 optimized IR and as final code, per workload; what was wrong; what was fixed; what is left.
 
@@ -125,7 +128,7 @@ writing every live unboxed register back to its slot: call-bound (translator; no
   work removes much of the helper traffic.)
 - `am3`: 4800 instructions; every write of an unboxed value into a slot that may still own a
   heap value runs the inline drop (tag-mask test, refcount decrement, slow-path call), and
-  `ToJsInt32` of a double is a two-compare saturating conversion.
+  `ToInt32Modulo` of a double is a two-compare saturating conversion.
 - Richards: property access and calls dominate.
 
 ### wasm output (all workloads)

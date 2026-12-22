@@ -47,6 +47,17 @@ pub const fn e_of(w: u32) -> isize {
     (w as i32 >> 8) as isize
 }
 
+/// Whether `call` is a `Call` that is the last thing its function does: the word after the
+/// instruction, `next`, is a [marked](Op::Return) `Return` of just what the call gives.
+#[inline(always)]
+pub const fn in_tail(call: u32, next: u32) -> bool {
+    (op_of(call) == Op::Call as u8 || op_of(call) == Op::CallWide as u8)
+        && op_of(next) == Op::Return as u8
+        && c_of(next) != 0
+        && a_of(next) == a_of(call)
+        && b_of(next) == c_of(call)
+}
+
 /// Range of `D`.
 pub const D_MIN: i32 = i16::MIN as i32;
 pub const D_MAX: i32 = i16::MAX as i32;

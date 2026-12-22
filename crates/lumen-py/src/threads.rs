@@ -395,9 +395,12 @@ impl Interp {
     /// other threads run, signals and the interrupt being serviced between slices. A no-op while
     /// no other thread exists, so single-threaded programs keep their plain blocking calls.
     pub fn wait_fd(&mut self, fd: i32, events: i16) -> R<()> {
-        if (self.threads.gil.is_none() && !self.catching_signals) || nonblocking(fd) {
+        if self.threads.gil.is_none() && !self.catching_signals {
             return Ok(());
         }
+        let Some(fd) = self.pollable(fd).filter(|&fd| !nonblocking(fd)) else {
+            return Ok(());
+        };
         loop {
             if self.poll_fd_slice(fd, events) {
                 return Ok(());

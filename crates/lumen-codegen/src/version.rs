@@ -61,7 +61,7 @@
 //! its folded conditions only when the branch goes its way. What a region's loads depend on besides
 //! are the conditions folded in it so far, and in those around it: they run under those.
 //!
-//! Values of the original loop reaching code both copies now reach (the exits, and the blocks
+//! ValueList of the original loop reaching code both copies now reach (the exits, and the blocks
 //! the cut edges enter) get block parameters merging the two definitions.
 
 use crate::cfg::{rare_in_loop, Cfg, Loop};
@@ -96,7 +96,7 @@ struct Plan {
     /// The fast copy's blocks (reachable once the folds apply, not cut), in loop order.
     order: Vec<Block>,
     fast: Vec<bool>,
-    /// Values computed once in the dispatcher.
+    /// ValueList computed once in the dispatcher.
     inv: Vec<bool>,
     /// Instructions copied to the dispatcher.
     hoist: Vec<bool>,
@@ -187,7 +187,7 @@ impl WayOut {
             }
         }
         let mut before: Vec<Inst> = Vec::new();
-        // (Values, and instructions behind their operands.)
+        // (ValueList, and instructions behind their operands.)
         let mut work: Vec<Result<Value, Inst>> = Vec::new();
         for &i in blocks.iter().flat_map(|b| &func.blocks[b.index()].insts) {
             func.inst(i).for_each_arg(|a| work.push(Ok(func.resolve(a))));
@@ -1589,7 +1589,7 @@ fn early_calls(func: &mut Function, b: Block, slot: usize, to: Block, from: impl
         func.blocks[x.index()].insts.push(ni);
         here.extend(func.results(i).to_vec().into_iter().zip(func.results(ni).to_vec()));
     }
-    let j = func.make_inst(InstData::Jump { dest: BlockCall { block: to, args: vec![] } });
+    let j = func.make_inst(InstData::Jump { dest: BlockCall { block: to, args: ValueList::new() } });
     func.blocks[x.index()].insts.push(j);
     Some(x)
 }
@@ -1767,11 +1767,11 @@ fn apply(
             }
             let br = func.make_inst(InstData::Brif {
                 cond: reached,
-                then: BlockCall { block: cur, args: vec![] },
+                then: BlockCall { block: cur, args: ValueList::new() },
                 else_: BlockCall { block: merge, args: zeros },
             });
             func.blocks[before.index()].insts.push(br);
-            let j = func.make_inst(InstData::Jump { dest: BlockCall { block: merge, args: out } });
+            let j = func.make_inst(InstData::Jump { dest: BlockCall { block: merge, args: out.into() } });
             func.blocks[cur.index()].insts.push(j);
             cur = merge;
         }
@@ -1819,7 +1819,7 @@ fn apply(
             if let (Some(kept), true) = (plan.fold[b.index()], plan.way_out.is_some()) {
                 let from = |func: &Function, v: Value| {
                     let x = get(&pmap, &plan.rep, v);
-                    let before = |d: Block| d != h && cfg.is_reachable(d) && cfg.dominates(d, h);
+                    let before = |d: Block| d != h && d.index() < first_new && cfg.is_reachable(d) && cfg.dominates(d, h);
                     (x != v || def_block(func, &inst_block, v).is_some_and(before)).then_some(x)
                 };
                 if let Some(x) = early_calls(func, b, 1 - kept, fail, from) {
@@ -1832,11 +1832,11 @@ fn apply(
                 cond: c,
                 then: BlockCall {
                     block: then,
-                    args: vec![],
+                    args: ValueList::new(),
                 },
                 else_: BlockCall {
                     block: else_,
-                    args: vec![],
+                    args: ValueList::new(),
                 },
             });
             func.blocks[cur.index()].insts.push(br);
@@ -1858,7 +1858,7 @@ fn apply(
         let stay = put(func, cur, InstData::Iconst { ty: Type::I32, imm: if nest { 1 } else { STAY } });
         vmap.extend(counts.map(|c| (c, stay)));
     }
-    let enter = func.make_inst(InstData::Jump { dest: BlockCall { block: fh, args: pp.clone() } });
+    let enter = func.make_inst(InstData::Jump { dest: BlockCall { block: fh, args: pp[..].into() } });
     func.blocks[cur.index()].insts.push(enter);
     if let Some(way) = &plan.way_out {
         past.extend(way.copy(func, fail, hp.iter().copied().zip(pp.iter().copied()).collect()));
@@ -1883,8 +1883,8 @@ fn apply(
         let args: Vec<Value> = types.into_iter().map(|ty| func.append_block_param(g, ty)).collect();
         let br = func.make_inst(InstData::Brif {
             cond: oks[&plan.gate[b.index()].expect("a region has a last condition")],
-            then: BlockCall { block: twin[&b], args: args.clone() },
-            else_: BlockCall { block: b, args },
+            then: BlockCall { block: twin[&b], args: args[..].into() },
+            else_: BlockCall { block: b, args: args.into() },
         });
         func.blocks[g.index()].insts.push(br);
     }
@@ -2046,7 +2046,7 @@ fn apply(
 }
 
 /// Give every value defined in the copied `region` a definition wherever both copies now reach
-/// a use of it: block parameters where the original value and its copy (`vmap`) meet. Values
+/// a use of it: block parameters where the original value and its copy (`vmap`) meet. ValueList
 /// from `n_old` on are the copies'.
 pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &FastMap<Value, Value>, n_old: usize) {
     let n = func.blocks.len();

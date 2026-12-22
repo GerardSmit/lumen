@@ -46,7 +46,14 @@ from that release, commit `d87dca35`).
   formatting, metamethod and arithmetic slow paths. `Runtime::sandbox()` is `luaL_sandbox`
   (read-only libraries, per-script writable globals); the CLI does it for conformance runs.
 - Safe environment handling: `getfenv` / `setfenv` replace a closure's environment through a
-  borrow, and the JIT keeps global access sound with a `safeenv` flag as upstream does.
+  borrow, and the JIT keeps global access sound with a `safeenv` flag as upstream does. In a safe
+  environment (`Runtime::sandbox()`) a path from the globals (`math.floor`, `engine.step`) is looked
+  up once, when its chunk is loaded (`GET_IMPORT`), and native code has the value
+  (`ExtJit::Known`); elsewhere `Runtime::load` compiles it to a global and field reads with caches
+  (`compile::Options::live_globals`).
+- Field and global caches compare key strings by identity. A runtime has one string per name
+  (`lumen_vm::table::Names`) for the constants of all its chunks, its libraries and bound modules and
+  classes. A host that fills a table itself passes it to `Runtime::share_names`.
 
 ### Classes
 
@@ -137,22 +144,19 @@ cargo test -p lumen-luau                         # also the JIT and unit tests
 lumen-luau --conformance crates/lumen-luau/tests/conformance/math.luau
 ```
 
-Status: **56 of 58 scripts pass** (the status file has 56 `pass` and 2 `fail` entries). The
+Status: **57 of 58 scripts pass** (the status file has 57 `pass` and 1 `fail` entries). The
 result is the same in debug and `fast` builds and with the JIT normal, eager and background.
 With `LUMEN_VM_JIT=off` the runner skips `native`, `native_atomic_calls` and `native_types`
 (it prints `SKIP`), as upstream's runner does without codegen
-(`if (!codegen || !luau_codegen_supported()) return;`), and 53 of 55 pass. Those three run with
+(`if (!codegen || !luau_codegen_supported()) return;`), and 54 of 55 pass. Those three run with
 code generation on: every function of the script compiled at load (as `CodeGen::compile` of the
 module), `is_native()` from `Thread::native_caller`, and for `native_atomic_calls` the
 `vec2` members `NoGcNum` ... `GcGated` answered by the host's `userdata_access` hook in native
 code only (`GcGatedDenied` declines and the interpreter's read raises). The other scripts run
 without code generation (upstream's default), so their `is_native_if_supported()` is true.
-Not passing:
+`debugger` runs upstream's debug API (`lua_breakpoint`, single step, `lua_getlocal`,
+`lua_getargument`, `lua_break`) from `debugger.rs` on the shared loop's debugger. Not passing:
 
-- `debugger` (fail): needs dispatch-loop debugging support: line breakpoints (patch an
-  instruction and re-execute the original), a per-instruction single-step hook,
-  `lua_getlocal` / `lua_getargument` over live frames, and `lua_break` suspending a running
-  thread. Each is a change to the `lumen-vm` loop that must cost nothing when disabled.
 - `types` (fail): the RTTI global is built from the type checker's builtin definitions; Lumen has
   no type checker.
 
@@ -182,7 +186,6 @@ implement (the shared JIT is Lumen's native tier).
 ## Known gaps
 
 - No type checker (`types` conformance script, type-directed features, `--!strict` diagnostics).
-- Debugger hooks (breakpoints, single-step, local inspection, `lua_break`); see the roadmap.
 - Upstream's native codegen is not implemented; `@native` and `--!native` compile through the
   shared JIT instead. A frame that left native code (a callee's deopt, a call that cannot nest
   on a coroutine) continues in the interpreter until its next loop header or call; upstream
@@ -190,6 +193,9 @@ implement (the shared JIT is Lumen's native tier).
 - 64-bit hosts only (`vector` is stored inline in `Value`).
 
 ## CLI
+
+[security.md](../security.md) says how to restrict what a script reaches, with `--permission` or when
+embedding.
 
 ```sh
 cargo build --release -p lumen-cli
@@ -210,4 +216,4 @@ global `arg` (`arg[0]` is the script). `os.exit([code])` is a CLI extension (Lua
 REPL runs `return <input>` when that compiles and prints the results, else the input as a chunk,
 and keeps reading on `>>` while the input ends mid-statement. The CLI runs on a thread with
 `lumen_common::stack::MAIN_THREAD_STACK_SIZE` (`lumen_os::thread::run_on_main_stack`), because
-deep recursion nests native frames. `LUMEN_VM_JIT=0|off|eager|background` controls the shared JIT.
+deep recursion nests native frames. `LUMEN_VM_JIT=0|off|eager|sync` controls the shared JIT.

@@ -459,6 +459,7 @@ impl Realm {
                     interrupt: Arc::new(AtomicBool::new(false)),
                     live_object_limit,
                     spawner,
+                    access: lumen_os::access::Access::full(),
                 });
                 terminator_tx.send(runtime.terminator().unwrap()).unwrap();
                 if in_memory {
@@ -1150,12 +1151,16 @@ fn a_realm_tree_has_a_limit_on_live_children() {
          }
          setTimeout(() => {
            console.log('refused', refused);
-           for (const child of live) child.kill('SIGKILL');
-           setTimeout(() => {
-             const again = spawn(process.execPath, [__dirname + '/quick.cjs']);
-             again.on('error', (e) => console.log('again failed', e.code));
-             again.on('exit', (code) => console.log('again', code));
-           }, 300);
+           let running = 8;
+           for (const child of live) {
+             child.on('exit', () => {
+               if (--running) return;
+               const again = spawn(process.execPath, [__dirname + '/quick.cjs']);
+               again.on('error', (e) => console.log('again failed', e.code));
+               again.on('exit', (code) => console.log('again', code));
+             });
+             child.kill('SIGKILL');
+           }
          }, 300);",
     );
     assert_eq!(ran.exit, RealmExit::Exited(0), "{}", ran.stderr);

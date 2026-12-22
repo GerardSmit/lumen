@@ -37,6 +37,7 @@ pub mod posix {
     use crate::bind::{convert_path, fspath, wrap_path, PathArg, PathOrFd, Py, This};
     use crate::object::*;
     use crate::platform::{DirentKind, IoError, OsStat, ProcGroup, Timespec};
+    use crate::platform::Caps;
     use crate::pyint::BigInt;
     use crate::vm::{dict_del_str, dict_set_str, Interp};
 
@@ -176,7 +177,9 @@ pub mod posix {
         path: &crate::bind::FsPath<FD>,
     ) -> R<String> {
         match dir_fd {
+            Some(_) if path.path.starts_with('/') => Ok(path.path.clone()),
             Some(fd) => {
+                let fd = it.os_fd(fd)?;
                 lumen_os::posix::at_path(fd, &path.path).map_err(|e| fs_path_err(it, e, path))
             }
             None => Ok(path.path.clone()),
@@ -260,6 +263,7 @@ pub mod posix {
     ) -> R<bool> {
         let rp = at_path(it, dir_fd, &path)?;
         if effective_ids || !follow_symlinks {
+            it.require(Caps::DISK)?;
             return Ok(lumen_os::posix::access_ex(
                 &rp,
                 mode as u32,
@@ -294,6 +298,11 @@ pub mod posix {
         r.map(|s| wrap_path(true, s)).map_err(|e| os_err(it, e))
     }
 
+    fn fd_dir(it: &mut Interp, fd: i32) -> R<String> {
+        let fd = it.os_fd(fd)?;
+        lumen_os::posix::fd_path(fd).map_err(|e| fs_err(it, e))
+    }
+
     fn list_dir(
         it: &mut Interp,
         fname: &str,
@@ -301,7 +310,7 @@ pub mod posix {
     ) -> R<(PathOrFd, Vec<(String, DirentKind)>)> {
         let p: PathOrFd = convert_path(it, fname, "path", path, true, true)?;
         let dir = match p.fd {
-            Some(fd) => lumen_os::posix::fd_path(fd).map_err(|e| fs_err(it, e))?,
+            Some(fd) => fd_dir(it, fd)?,
             None => p.path.clone(),
         };
         let r = it.platform.borrow_mut().listdir(&dir);
@@ -325,7 +334,7 @@ pub mod posix {
     fn scandir(it: &mut Interp, #[kw] path: Option<&Value>) -> R<Py<ScandirIterator>> {
         let (p, entries) = list_dir(it, "scandir", path.unwrap_or(&Value::None))?;
         let dir = match p.fd {
-            Some(fd) => lumen_os::posix::fd_path(fd).map_err(|e| fs_err(it, e))?,
+            Some(fd) => fd_dir(it, fd)?,
             None if matches!(p.obj, Value::None) => ".".to_string(),
             None => p.path.clone(),
         };
@@ -660,6 +669,7 @@ pub mod posix {
         let r = if follow_symlinks {
             it.platform.borrow_mut().link(&rsrc, &rdst)
         } else {
+            it.require(Caps::DISK)?;
             lumen_os::posix::link_ex(&rsrc, &rdst, false).map_err(IoError::from)
         };
         r.map_err(|e| it.os_error_errno(e.errno, Some(&src.obj), Some(&dst.obj)))
@@ -708,7 +718,7 @@ pub mod posix {
     ) -> R<()> {
         let rp = at_path(it, dir_fd, &path)?;
         if !follow_symlinks {
-            if cfg!(target_vendor = "apple") && path.fd.is_none() {
+            if cfg!(target_vendor = "apple") && path.fd.is_none() && it.allows(Caps::DISK) {
                 return lumen_os::posix::lchmod(&rp, mode as u32)
                     .map_err(|e| fs_path_err(it, e, &path));
             }
@@ -726,6 +736,14 @@ pub mod posix {
     fn fchmod(it: &mut Interp, #[kw] fd: i32, #[kw] mode: i32) -> R<()> {
         let r = it.platform.borrow_mut().fd_chmod(fd, mode as u32);
         r.map_err(|e| os_err(it, e))
+    }
+
+    fn chown_fd(it: &Interp, fd: i32, uid: u32, gid: u32) -> Result<(), lumen_os::FsError> {
+        if it.allows(Caps::DISK) {
+            lumen_os::posix::fchown(fd, uid, gid)
+        } else {
+            it.files().fchown(fd, uid, gid)
+        }
     }
 
     /// Change the owner and group id of path to the numeric uid and gid.
@@ -748,7 +766,7 @@ pub mod posix {
             if !follow_symlinks {
                 return Err(it.value_error("chown: cannot use fd and follow_symlinks together"));
             }
-            return lumen_os::posix::fchown(fd, uid, gid).map_err(|e| fs_path_err(it, e, &path));
+            return chown_fd(it, fd, uid, gid).map_err(|e| fs_path_err(it, e, &path));
         }
         let rp = at_path(it, dir_fd, &path)?;
         let r = it
@@ -914,7 +932,7 @@ pub mod posix {
     }
 
     /// Duplicate file descriptor.
-    #[op]
+    #[op(needs(disk))]
     fn dup2(
         it: &mut Interp,
         #[kw] fd: i32,
@@ -1065,7 +1083,7 @@ pub mod posix {
     // ---- process -------------------------------------------------------------------------------
 
     /// Set the current numeric umask and return the previous umask.
-    #[op]
+    #[op(needs(system))]
     fn umask(it: &mut Interp, mask: i32) -> i64 {
         it.platform.borrow_mut().umask(mask as u32) as i64
     }
@@ -1138,14 +1156,14 @@ pub mod posix {
     }
 
     /// Return the actual login name.
-    #[op]
+    #[op(needs(system))]
     fn getlogin(it: &mut Interp) -> R<String> {
         let r = it.platform.borrow_mut().getlogin();
         r.map_err(|e| os_err(it, e))
     }
 
     /// Return list of supplemental group IDs for the process.
-    #[op]
+    #[op(needs(system))]
     fn getgroups(it: &mut Interp) -> R<Value> {
         let r = it.platform.borrow_mut().getgroups();
         let g = r.map_err(|e| os_err(it, e))?;
@@ -1160,37 +1178,37 @@ pub mod posix {
     }
 
     /// Return the current process group id.
-    #[op]
+    #[op(needs(system))]
     fn getpgrp(it: &mut Interp) -> R<i32> {
         group(it, ProcGroup::GetPgrp)
     }
 
     /// Call the system call getpgid(), and return the result.
-    #[op]
+    #[op(needs(system))]
     fn getpgid(it: &mut Interp, #[kw] pid: i32) -> R<i32> {
         group(it, ProcGroup::GetPgid(pid))
     }
 
     /// Call the system call getsid(pid) and return the result.
-    #[op]
+    #[op(needs(system))]
     fn getsid(it: &mut Interp, pid: i32) -> R<i32> {
         group(it, ProcGroup::GetSid(pid))
     }
 
     /// Call the system call setsid().
-    #[op]
+    #[op(needs(system))]
     fn setsid(it: &mut Interp) -> R<()> {
         group(it, ProcGroup::SetSid).map(|_| ())
     }
 
     /// Call the system call setpgid(pid, pgrp).
-    #[op]
+    #[op(needs(system))]
     fn setpgid(it: &mut Interp, pid: i32, pgrp: i32) -> R<()> {
         group(it, ProcGroup::SetPgid(pid, pgrp)).map(|_| ())
     }
 
     /// Kill a process with a signal.
-    #[op]
+    #[op(needs(process))]
     fn kill(it: &mut Interp, pid: i32, signal: i32) -> R<()> {
         let r = it.platform.borrow_mut().kill(pid, signal);
         r.map_err(|e| os_err(it, e))?;
@@ -1198,7 +1216,7 @@ pub mod posix {
     }
 
     /// Kill a process group with a signal.
-    #[op]
+    #[op(needs(process))]
     fn killpg(it: &mut Interp, pgid: i32, signal: i32) -> R<()> {
         let r = it.platform.borrow_mut().kill(-pgid, signal);
         r.map_err(|e| os_err(it, e))
@@ -1218,7 +1236,7 @@ pub mod posix {
     }
 
     /// Return an integer-valued system configuration variable.
-    #[op]
+    #[op(needs(system))]
     fn sysconf(it: &mut Interp, name: &Value) -> R<i64> {
         let n = if let Some(s) = name.as_str() {
             match lumen_os::consts::sysconf_names().find(|(k, _)| *k == s) {
@@ -1243,7 +1261,7 @@ pub mod posix {
     }
 
     /// Change or add an environment variable.
-    #[op]
+    #[op(needs(system))]
     fn putenv(it: &mut Interp, name: &Value, value: &Value) -> R<()> {
         let name = env_name(it, name)?;
         let value = fs_text(it, value)?;
@@ -1252,7 +1270,7 @@ pub mod posix {
     }
 
     /// Delete an environment variable.
-    #[op]
+    #[op(needs(system))]
     fn unsetenv(it: &mut Interp, name: &Value) -> R<()> {
         let name = env_name(it, name)?;
         let r = it.platform.borrow_mut().unsetenv(&name);
@@ -1260,14 +1278,14 @@ pub mod posix {
     }
 
     /// Wait for completion of a given child process.
-    #[op]
+    #[op(needs(process))]
     fn waitpid(it: &mut Interp, pid: i32, options: i32) -> R<(i32, i32)> {
         let r = it.waitpid_blocking(pid, options)?;
         r.map_err(|e| os_err(it, e))
     }
 
     /// Wait for completion of a child process.
-    #[op]
+    #[op(needs(process))]
     fn wait(it: &mut Interp) -> R<(i32, i32)> {
         let r = it.waitpid_blocking(-1, 0)?;
         r.map_err(|e| os_err(it, e))
@@ -1353,7 +1371,7 @@ pub mod posix {
     /// Fork a child process.
     ///
     /// Return 0 to child process and PID of child to parent process.
-    #[op]
+    #[op(needs(process))]
     fn fork(it: &mut Interp) -> R<i32> {
         forked(it, lumen_os::proc::fork, |&pid| pid)
     }
@@ -1409,9 +1427,10 @@ pub mod posix {
     ///
     /// Return a tuple of (master_fd, slave_fd) containing open file descriptors
     /// for both the master and slave ends.
-    #[op]
+    #[op(needs(system))]
     fn openpty(it: &mut Interp) -> R<(i32, i32)> {
-        lumen_os::tty::openpty().map_err(|e| fs_err(it, e))
+        let (master, slave) = lumen_os::tty::openpty().map_err(|e| fs_err(it, e))?;
+        Ok((it.adopt(master)?, it.adopt(slave)?))
     }
 
     /// Fork a new process with a new pseudo-terminal as controlling tty.
@@ -1420,7 +1439,7 @@ pub mod posix {
     /// Like fork(), return pid of 0 to the child process,
     /// and pid of child to the parent process.
     /// To both, return fd of newly opened pseudo-terminal.
-    #[op]
+    #[op(needs(process))]
     fn forkpty(it: &mut Interp) -> R<(i32, i32)> {
         forked(it, lumen_os::tty::forkpty, |&(pid, _)| pid)
     }
@@ -1430,9 +1449,9 @@ pub mod posix {
     /// Make the calling process a session leader; make the tty the
     /// controlling tty, the stdin, the stdout, and the stderr of the
     /// calling process; close fd.
-    #[op]
+    #[op(needs(system))]
     fn login_tty(it: &mut Interp, fd: &Value) -> R<()> {
-        let fd = super::as_file_descriptor(it, fd)?;
+        let fd = own_fd(it, fd)?;
         lumen_os::tty::login_tty(fd).map_err(|e| fs_err(it, e))
     }
 
@@ -1453,7 +1472,7 @@ pub mod posix {
     ///
     /// Returns a tuple of information about the child process:
     ///   (pid, status, rusage)
-    #[op]
+    #[op(needs(process))]
     fn wait3(it: &mut Interp, options: i32) -> R<(i32, i32, Value)> {
         it.flush_out();
         let (pid, status, usage) = lumen_os::proc::wait4(-1, options).map_err(|e| fs_err(it, e))?;
@@ -1465,7 +1484,7 @@ pub mod posix {
     ///
     /// Returns a tuple of information about the child process:
     ///   (pid, status, rusage)
-    #[op]
+    #[op(needs(process))]
     fn wait4(it: &mut Interp, pid: i32, options: i32) -> R<(i32, i32, Value)> {
         it.flush_out();
         let (pid, status, usage) =
@@ -1486,7 +1505,7 @@ pub mod posix {
     ///
     /// Returns either waitid_result or None if WNOHANG is specified and there are
     /// no children in a waitable state.
-    #[op]
+    #[op(needs(process))]
     fn waitid(it: &mut Interp, idtype: i32, id: &Value, options: i32) -> R<Value> {
         let id = match it.index_of(id)? {
             n if n >= 0 && n <= u32::MAX as i64 => n as u32,
@@ -1574,19 +1593,19 @@ pub mod posix {
     }
 
     /// Exit to the system with specified status, without normal exit processing.
-    #[op]
+    #[op(needs(process))]
     fn _exit(it: &mut Interp, #[kw] status: i32) {
         it.platform.borrow_mut().exit_process(status)
     }
 
     /// Abort the interpreter immediately.
-    #[op]
+    #[op(needs(process))]
     fn abort(it: &mut Interp) {
         it.platform.borrow_mut().abort_process()
     }
 
     /// Execute the command in a subshell.
-    #[op]
+    #[op(needs(process))]
     fn system(it: &mut Interp, #[kw] command: &Value) -> R<i32> {
         let cmd = fs_text(it, command)?;
         let r = it.platform.borrow_mut().system(&cmd);
@@ -1603,6 +1622,11 @@ pub mod posix {
 
     fn fdv(it: &mut Interp, v: &Value) -> R<i32> {
         super::as_file_descriptor(it, v)
+    }
+
+    fn own_fd(it: &mut Interp, v: &Value) -> R<i32> {
+        let fd = fdv(it, v)?;
+        it.os_fd(fd)
     }
 
     fn fs_path_err<const FD: bool>(
@@ -1714,7 +1738,7 @@ pub mod posix {
     ///     Path of executable file.
     ///   argv
     ///     Tuple or list of strings.
-    #[op]
+    #[op(needs(process))]
     fn execv(it: &mut Interp, path: PathArg, argv: &Value) -> R<Value> {
         let args = argv_list(
             it,
@@ -1739,7 +1763,7 @@ pub mod posix {
     ///     Tuple or list of strings.
     ///   env
     ///     Dictionary of strings mapping to strings.
-    #[op]
+    #[op(needs(process))]
     fn execve(
         it: &mut Interp,
         #[kw] path: PathOrFd,
@@ -1957,7 +1981,7 @@ pub mod posix {
     ///     The sigmask to use with the POSIX_SPAWN_SETSIGDEF flag.
     ///   scheduler
     ///     A tuple with the scheduler policy (optional) and parameters.
-    #[op]
+    #[op(needs(process))]
     fn posix_spawn(
         it: &mut Interp,
         path: PathArg,
@@ -2014,7 +2038,7 @@ pub mod posix {
     ///     The sigmask to use with the POSIX_SPAWN_SETSIGDEF flag.
     ///   scheduler
     ///     A tuple with the scheduler policy (optional) and parameters.
-    #[op]
+    #[op(needs(process))]
     fn posix_spawnp(
         it: &mut Interp,
         path: PathArg,
@@ -2057,7 +2081,11 @@ pub mod posix {
     #[op]
     fn fchdir(it: &mut Interp, #[kw] fd: &Value) -> R<()> {
         let fd = fdv(it, fd)?;
-        lumen_os::posix::fchdir(fd).map_err(|e| fs_err(it, e))
+        if it.sees_host_files() {
+            return lumen_os::posix::fchdir(fd).map_err(|e| fs_err(it, e));
+        }
+        let dir = fd_dir(it, fd)?;
+        it.files().chdir(&dir).map_err(|e| fs_err(it, e))
     }
 
     /// Change the owner and group id of the file specified by file descriptor.
@@ -2067,11 +2095,11 @@ pub mod posix {
     fn fchown(it: &mut Interp, #[kw] fd: &Value, #[kw] uid: &Value, #[kw] gid: &Value) -> R<()> {
         let fd = fdv(it, fd)?;
         let (uid, gid) = (id_arg(it, uid, "uid")?, id_arg(it, gid, "gid")?);
-        lumen_os::posix::fchown(fd, uid, gid).map_err(|e| fs_err(it, e))
+        chown_fd(it, fd, uid, gid).map_err(|e| fs_err(it, e))
     }
 
     /// Change root directory to path.
-    #[op]
+    #[op(needs(system))]
     fn chroot(it: &mut Interp, #[kw] path: PathArg) -> R<()> {
         lumen_os::posix::chroot(&path.path).map_err(|e| fs_path_err(it, e, &path))
     }
@@ -2092,6 +2120,7 @@ pub mod posix {
         #[default(true)]
         follow_symlinks: bool,
     ) -> R<()> {
+        it.optional_file_call()?;
         lumen_os::posix::chflags(&path.path, flags as u32, follow_symlinks)
             .map_err(|e| fs_path_err(it, e, &path))
     }
@@ -2102,6 +2131,7 @@ pub mod posix {
     /// Equivalent to chflags(path, flags, follow_symlinks=False).
     #[op]
     fn lchflags(it: &mut Interp, #[kw] path: PathArg, #[kw] flags: u64) -> R<()> {
+        it.optional_file_call()?;
         lumen_os::posix::chflags(&path.path, flags as u32, false)
             .map_err(|e| fs_path_err(it, e, &path))
     }
@@ -2110,7 +2140,7 @@ pub mod posix {
     ///
     /// If path is a symlink, this affects the link itself rather than the target.
     /// Equivalent to chmod(path, mode, follow_symlinks=False)."
-    #[op]
+    #[op(needs(disk))]
     fn lchmod(it: &mut Interp, #[kw] path: PathArg, #[kw] mode: i32) -> R<()> {
         lumen_os::posix::lchmod(&path.path, mode as u32).map_err(|e| fs_path_err(it, e, &path))
     }
@@ -2121,7 +2151,7 @@ pub mod posix {
     ///   and path should be relative; path will then be relative to that directory.
     /// dir_fd may not be implemented on your platform.
     ///   If it is unavailable, using it will raise a NotImplementedError.
-    #[op]
+    #[op(needs(disk))]
     fn mkfifo(
         it: &mut Interp,
         #[kw] path: PathArg,
@@ -2147,7 +2177,7 @@ pub mod posix {
     ///   and path should be relative; path will then be relative to that directory.
     /// dir_fd may not be implemented on your platform.
     ///   If it is unavailable, using it will raise a NotImplementedError.
-    #[op]
+    #[op(needs(disk))]
     fn mknod(
         it: &mut Interp,
         #[kw] path: PathArg,
@@ -2182,7 +2212,7 @@ pub mod posix {
     }
 
     /// Force write of everything to disk.
-    #[op]
+    #[op(needs(disk))]
     fn sync(it: &mut Interp) -> R<()> {
         lumen_os::posix::sync().map_err(|e| fs_err(it, e))
     }
@@ -2195,7 +2225,7 @@ pub mod posix {
     ///     One of F_LOCK, F_TLOCK, F_ULOCK or F_TEST.
     ///   length
     ///     The number of bytes to lock, starting at the current position.
-    #[op]
+    #[op(needs(disk))]
     fn lockf(it: &mut Interp, fd: i32, command: i32, length: i64) -> R<()> {
         lumen_os::posix::lockf(fd, command, length).map_err(|e| fs_err(it, e))
     }
@@ -2278,7 +2308,7 @@ pub mod posix {
     ///
     /// readv returns the total number of bytes read,
     /// which may be less than the total capacity of all the buffers.
-    #[op]
+    #[op(needs(disk))]
     fn readv(it: &mut Interp, fd: i32, buffers: &Value) -> R<usize> {
         let targets = writable_lens(it, "readv", buffers)?;
         let mut tmp: Vec<Vec<u8>> = targets.iter().map(|(_, n)| vec![0; *n]).collect();
@@ -2303,7 +2333,7 @@ pub mod posix {
     /// - RWF_NOWAIT
     ///
     /// Using non-zero flags requires Linux 4.6 or newer.
-    #[op]
+    #[op(needs(disk))]
     fn preadv(
         it: &mut Interp,
         fd: i32,
@@ -2325,7 +2355,7 @@ pub mod posix {
     ///
     /// Returns the total number of bytes written.
     /// buffers must be a sequence of bytes-like objects.
-    #[op]
+    #[op(needs(disk))]
     fn writev(it: &mut Interp, fd: i32, buffers: &Value) -> R<usize> {
         let data = gather(it, "writev", buffers)?;
         let refs: Vec<&[u8]> = data.iter().map(|b| b.as_slice()).collect();
@@ -2342,7 +2372,7 @@ pub mod posix {
     /// - RWF_APPEND
     ///
     /// Using non-zero flags requires Linux 4.7 or newer.
-    #[op]
+    #[op(needs(disk))]
     fn pwritev(
         it: &mut Interp,
         fd: i32,
@@ -2358,6 +2388,41 @@ pub mod posix {
         lumen_os::posix::pwritev(fd, &refs, offset, flags).map_err(|e| fs_err(it, e))
     }
 
+    /// `copy_file_range` and `sendfile` through the platform's file system. Copies at most 1 MiB:
+    /// both may do less than asked.
+    fn copy_through(
+        it: &mut Interp,
+        (src, from): (i32, Option<i64>),
+        (dst, to): (i32, Option<i64>),
+        count: usize,
+    ) -> R<usize> {
+        if from.is_some_and(|n| n < 0) || to.is_some_and(|n| n < 0) {
+            return Err(it.os_error_errno(einval(), None, None));
+        }
+        let files = it.files();
+        let mut buf = vec![0u8; count.min(1 << 20)];
+        let n = files
+            .read(src, &mut buf, from.map(|n| n as u64))
+            .map_err(|e| fs_err(it, e))?;
+        let mut done = 0;
+        let mut failed = None;
+        while done < n && failed.is_none() {
+            it.wait_fd(dst, lumen_os::poll::POLLOUT)?;
+            match files.write(dst, &buf[done..n], to.map(|n| n as u64 + done as u64)) {
+                Ok(0) => break,
+                Ok(written) => done += written,
+                Err(e) => failed = Some(e),
+            }
+        }
+        if from.is_none() && done < n {
+            let _ = files.lseek(src, done as i64 - n as i64, 1);
+        }
+        match failed {
+            Some(e) if done == 0 => Err(fs_err(it, e)),
+            _ => Ok(done),
+        }
+    }
+
     /// Copy count bytes from file descriptor in_fd to file descriptor out_fd.
     #[op]
     fn sendfile(
@@ -2370,6 +2435,15 @@ pub mod posix {
         #[kw] trailers: Option<&Value>,
         #[kw] flags: Option<i32>,
     ) -> R<Value> {
+        if !it.allows(Caps::DISK) {
+            if headers.or(trailers).is_some_and(|v| !v.is_none()) {
+                it.require(Caps::DISK)?;
+            }
+            let from = opt_off(it, Some(offset))?;
+            let all = cfg!(target_vendor = "apple") && count == 0;
+            let count = if all { usize::MAX } else { count.max(0) as usize };
+            return copy_through(it, (in_fd, from), (out_fd, None), count).map(|n| Value::Int(n as i64));
+        }
         if cfg!(target_vendor = "apple") {
             let off = it.index_of(offset)?;
             let mut parts = Vec::new();
@@ -2416,6 +2490,7 @@ pub mod posix {
     /// Copy a file with the macOS `fcopyfile` call.
     #[op]
     fn _fcopyfile(it: &mut Interp, in_fd: i32, out_fd: i32, flags: i32) -> R<()> {
+        it.optional_file_call()?;
         lumen_os::posix::fcopyfile(in_fd, out_fd, flags as u32).map_err(|e| fs_err(it, e))
     }
 
@@ -2469,7 +2544,7 @@ pub mod posix {
     #[op]
     fn _path_normpath(it: &mut Interp, #[kw] path: &Value) -> R<Value> {
         let (p, bytes) = nonstrict_path(it, "_path_normpath", "path", path)?;
-        Ok(wrap_path(bytes, lumen_common::pypath::normpath(&p)))
+        Ok(wrap_path(bytes, lumen_common::pypath::normpath(crate::bind::system_path(&p))))
     }
 
     /// Split a pathname into drive, root and tail.
@@ -2489,49 +2564,49 @@ pub mod posix {
     // ---- credentials and priorities ------------------------------------------------------------
 
     /// Set the current process's user id.
-    #[op]
+    #[op(needs(system))]
     fn setuid(it: &mut Interp, uid: &Value) -> R<()> {
         let uid = id_arg(it, uid, "uid")?;
         lumen_os::posix::setuid(uid).map_err(|e| fs_err(it, e))
     }
 
     /// Set the current process's effective user id.
-    #[op]
+    #[op(needs(system))]
     fn seteuid(it: &mut Interp, euid: &Value) -> R<()> {
         let id = id_arg(it, euid, "uid")?;
         lumen_os::posix::seteuid(id).map_err(|e| fs_err(it, e))
     }
 
     /// Set the current process's group id.
-    #[op]
+    #[op(needs(system))]
     fn setgid(it: &mut Interp, gid: &Value) -> R<()> {
         let id = id_arg(it, gid, "gid")?;
         lumen_os::posix::setgid(id).map_err(|e| fs_err(it, e))
     }
 
     /// Set the current process's effective group id.
-    #[op]
+    #[op(needs(system))]
     fn setegid(it: &mut Interp, egid: &Value) -> R<()> {
         let id = id_arg(it, egid, "gid")?;
         lumen_os::posix::setegid(id).map_err(|e| fs_err(it, e))
     }
 
     /// Set the current process's real and effective user ids.
-    #[op]
+    #[op(needs(system))]
     fn setreuid(it: &mut Interp, ruid: &Value, euid: &Value) -> R<()> {
         let (r, e) = (id_arg(it, ruid, "uid")?, id_arg(it, euid, "uid")?);
         lumen_os::posix::setreuid(r, e).map_err(|e| fs_err(it, e))
     }
 
     /// Set the current process's real and effective group ids.
-    #[op]
+    #[op(needs(system))]
     fn setregid(it: &mut Interp, rgid: &Value, egid: &Value) -> R<()> {
         let (r, e) = (id_arg(it, rgid, "gid")?, id_arg(it, egid, "gid")?);
         lumen_os::posix::setregid(r, e).map_err(|e| fs_err(it, e))
     }
 
     /// Set the current process's real, effective, and saved user ids.
-    #[op]
+    #[op(needs(system))]
     fn setresuid(it: &mut Interp, ruid: &Value, euid: &Value, suid: &Value) -> R<()> {
         let (r, e, s) = (
             id_arg(it, ruid, "uid")?,
@@ -2542,7 +2617,7 @@ pub mod posix {
     }
 
     /// Set the current process's real, effective, and saved group ids.
-    #[op]
+    #[op(needs(system))]
     fn setresgid(it: &mut Interp, rgid: &Value, egid: &Value, sgid: &Value) -> R<()> {
         let (r, e, s) = (
             id_arg(it, rgid, "gid")?,
@@ -2553,7 +2628,7 @@ pub mod posix {
     }
 
     /// Return a tuple of the current process's real, effective, and saved user ids.
-    #[op]
+    #[op(needs(system))]
     fn getresuid(it: &mut Interp) -> R<Value> {
         let ids = lumen_os::posix::getresuid().map_err(|e| fs_err(it, e))?;
         Ok(Value::tuple(
@@ -2562,7 +2637,7 @@ pub mod posix {
     }
 
     /// Return a tuple of the current process's real, effective, and saved group ids.
-    #[op]
+    #[op(needs(system))]
     fn getresgid(it: &mut Interp) -> R<Value> {
         let ids = lumen_os::posix::getresgid().map_err(|e| fs_err(it, e))?;
         Ok(Value::tuple(
@@ -2571,7 +2646,7 @@ pub mod posix {
     }
 
     /// Set the groups of the current process to list.
-    #[op]
+    #[op(needs(system))]
     fn setgroups(it: &mut Interp, groups: &Value) -> R<()> {
         if !is_sequence(groups) {
             return Err(it.type_error("setgroups argument must be a sequence"));
@@ -2596,7 +2671,7 @@ pub mod posix {
     /// Call the system initgroups() to initialize the group access list with all of
     /// the groups of which the specified username is a member, plus the specified
     /// group id.
-    #[op]
+    #[op(needs(system))]
     fn initgroups(it: &mut Interp, username: &str, gid: &Value) -> R<()> {
         let gid = id_arg(it, gid, "gid")?;
         lumen_os::ident::initgroups(username, gid).map_err(|e| fs_err(it, e))
@@ -2608,7 +2683,7 @@ pub mod posix {
     ///     username to lookup
     ///   group
     ///     base group id of the user
-    #[op]
+    #[op(needs(system))]
     fn getgrouplist(it: &mut Interp, user: &str, group: &Value) -> R<Value> {
         let group = id_arg(it, group, "gid")?;
         let groups = lumen_os::posix::getgrouplist(user, group).map_err(|e| fs_err(it, e))?;
@@ -2618,19 +2693,19 @@ pub mod posix {
     }
 
     /// Make the current process a session leader.
-    #[op]
+    #[op(needs(system))]
     fn setpgrp(it: &mut Interp) -> R<()> {
         lumen_os::posix::setpgrp().map_err(|e| fs_err(it, e))
     }
 
     /// Return program scheduling priority.
-    #[op]
+    #[op(needs(system))]
     fn getpriority(it: &mut Interp, #[kw] which: i32, #[kw] who: i64) -> R<i32> {
         lumen_os::posix::getpriority(which, who as u32).map_err(|e| fs_err(it, e))
     }
 
     /// Set program scheduling priority.
-    #[op]
+    #[op(needs(system))]
     fn setpriority(
         it: &mut Interp,
         #[kw] which: i32,
@@ -2641,7 +2716,7 @@ pub mod posix {
     }
 
     /// Add increment to the priority of process and return the new priority.
-    #[op]
+    #[op(needs(system))]
     fn nice(it: &mut Interp, increment: i32) -> R<i32> {
         lumen_os::posix::nice(increment).map_err(|e| fs_err(it, e))
     }
@@ -2651,7 +2726,7 @@ pub mod posix {
     /// Return the number of processes in the system run queue averaged over
     /// the last 1, 5, and 15 minutes as a tuple of three floats.
     /// Raises OSError if the load average was unobtainable.
-    #[op]
+    #[op(needs(system))]
     fn getloadavg(it: &mut Interp) -> R<Value> {
         match lumen_os::posix::getloadavg() {
             Some(a) => Ok(Value::tuple(a.iter().map(|&f| Value::Float(f)).collect())),
@@ -2676,7 +2751,7 @@ pub mod posix {
     /// If there is no limit, return -1.
     /// On some platforms, path may also be specified as an open file descriptor.
     ///   If this functionality is unavailable, using it raises an exception.
-    #[op]
+    #[op(needs(disk))]
     fn pathconf(it: &mut Interp, #[kw] path: PathOrFd, #[kw] name: &Value) -> R<i64> {
         let n = conf_name(it, name, lumen_os::posix::pathconf_names())?;
         match path.fd {
@@ -2688,7 +2763,7 @@ pub mod posix {
     /// Return the configuration limit name for the file descriptor fd.
     ///
     /// If there is no limit, return -1.
-    #[op]
+    #[op(needs(disk))]
     fn fpathconf(it: &mut Interp, fd: &Value, name: &Value) -> R<i64> {
         let fd = fdv(it, fd)?;
         let n = conf_name(it, name, lumen_os::posix::pathconf_names())?;
@@ -2733,7 +2808,7 @@ pub mod posix {
     ///     open-file-descriptor int.
     ///
     /// statvfs() is an alias for os.statvfs().
-    #[op]
+    #[op(needs(disk))]
     fn statvfs(it: &mut Interp, #[kw] path: PathOrFd) -> R<Value> {
         let r = match path.fd {
             Some(fd) => lumen_os::posix::fstatvfs(fd),
@@ -2748,7 +2823,7 @@ pub mod posix {
     /// Perform an fstatvfs system call on the given fd.
     ///
     /// Equivalent to statvfs(fd).
-    #[op]
+    #[op(needs(disk))]
     fn fstatvfs(it: &mut Interp, fd: &Value) -> R<Value> {
         let fd = fdv(it, fd)?;
         let s = lumen_os::posix::fstatvfs(fd).map_err(|e| fs_err(it, e))?;
@@ -2758,19 +2833,21 @@ pub mod posix {
     // ---- terminals -----------------------------------------------------------------------------
 
     /// Return the process group associated with the terminal specified by fd.
-    #[op]
+    #[op(needs(system))]
     fn tcgetpgrp(it: &mut Interp, fd: i32) -> R<i32> {
+        let fd = it.stream_fd(fd)?;
         lumen_os::posix::tcgetpgrp(fd).map_err(|e| fs_err(it, e))
     }
 
     /// Set the process group associated with the terminal specified by fd.
-    #[op]
+    #[op(needs(system))]
     fn tcsetpgrp(it: &mut Interp, fd: i32, pgid: i32) -> R<()> {
+        let fd = it.stream_fd(fd)?;
         lumen_os::posix::tcsetpgrp(fd, pgid).map_err(|e| fs_err(it, e))
     }
 
     /// Return the name of the controlling terminal for this process.
-    #[op]
+    #[op(needs(system))]
     fn ctermid(it: &mut Interp) -> R<String> {
         lumen_os::posix::ctermid().map_err(|e| fs_err(it, e))
     }
@@ -2779,8 +2856,9 @@ pub mod posix {
     ///
     ///   fd
     ///     Integer file descriptor handle.
-    #[op]
+    #[op(needs(system))]
     fn ttyname(it: &mut Interp, fd: i32) -> R<String> {
+        let fd = it.stream_fd(fd)?;
         lumen_os::posix::ttyname(fd).map_err(|e| fs_err(it, e))
     }
 
@@ -2790,9 +2868,9 @@ pub mod posix {
     ///     File descriptor of a master pseudo-terminal device.
     ///
     /// Performs a grantpt() C function call.
-    #[op]
+    #[op(needs(system))]
     fn grantpt(it: &mut Interp, fd: &Value) -> R<()> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         lumen_os::posix::grantpt(fd).map_err(|e| fs_err(it, e))
     }
 
@@ -2802,9 +2880,9 @@ pub mod posix {
     ///     File descriptor of a master pseudo-terminal device.
     ///
     /// Performs an unlockpt() C function call.
-    #[op]
+    #[op(needs(system))]
     fn unlockpt(it: &mut Interp, fd: &Value) -> R<()> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         lumen_os::posix::unlockpt(fd).map_err(|e| fs_err(it, e))
     }
 
@@ -2816,9 +2894,10 @@ pub mod posix {
     /// Performs a posix_openpt() C function call. The oflag argument is used to
     /// set file status flags and file access modes as specified in the manual page
     /// of the C function.
-    #[op]
+    #[op(needs(system))]
     fn posix_openpt(it: &mut Interp, oflag: i32) -> R<i32> {
-        lumen_os::posix::posix_openpt(oflag).map_err(|e| fs_err(it, e))
+        let fd = lumen_os::posix::posix_openpt(oflag).map_err(|e| fs_err(it, e))?;
+        it.adopt(fd)
     }
 
     /// Return the name of the slave pseudo-terminal device.
@@ -2828,9 +2907,9 @@ pub mod posix {
     ///
     /// If the ptsname_r() C function is available, it is called;
     /// otherwise, performs a ptsname() C function call.
-    #[op]
+    #[op(needs(system))]
     fn ptsname(it: &mut Interp, fd: &Value) -> R<String> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         lumen_os::posix::ptsname(fd).map_err(|e| fs_err(it, e))
     }
 
@@ -2843,13 +2922,13 @@ pub mod posix {
     }
 
     /// Get the maximum scheduling priority for policy.
-    #[op]
+    #[op(needs(system))]
     fn sched_get_priority_max(it: &mut Interp, #[kw] policy: i32) -> R<i32> {
         lumen_os::posix::sched_get_priority_max(policy).map_err(|e| fs_err(it, e))
     }
 
     /// Get the minimum scheduling priority for policy.
-    #[op]
+    #[op(needs(system))]
     fn sched_get_priority_min(it: &mut Interp, #[kw] policy: i32) -> R<i32> {
         lumen_os::posix::sched_get_priority_min(policy).map_err(|e| fs_err(it, e))
     }
@@ -2882,7 +2961,7 @@ pub mod posix {
     /// Get the scheduling policy for the process identified by pid.
     ///
     /// Passing 0 for pid returns the scheduling policy for the calling process.
-    #[op]
+    #[op(needs(system))]
     fn sched_getscheduler(it: &mut Interp, pid: i32) -> R<i32> {
         lumen_os::posix::sched_getscheduler(pid).map_err(|e| fs_err(it, e))
     }
@@ -2891,7 +2970,7 @@ pub mod posix {
     ///
     /// If pid is 0, the calling process is changed.
     /// param is an instance of sched_param.
-    #[op]
+    #[op(needs(system))]
     fn sched_setscheduler(it: &mut Interp, pid: i32, policy: i32, param: &Value) -> R<()> {
         let prio = sched_priority(it, param)?;
         lumen_os::posix::sched_setscheduler(pid, policy, prio).map_err(|e| fs_err(it, e))
@@ -2901,7 +2980,7 @@ pub mod posix {
     ///
     /// If pid is 0, returns parameters for the calling process.
     /// Return value is an instance of sched_param.
-    #[op]
+    #[op(needs(system))]
     fn sched_getparam(it: &mut Interp, pid: i32) -> R<Value> {
         let prio = lumen_os::posix::sched_getparam(pid).map_err(|e| fs_err(it, e))?;
         Ok(sched_param_value(it, prio))
@@ -2911,7 +2990,7 @@ pub mod posix {
     ///
     /// If pid is 0, sets parameters for the calling process.
     /// param should be an instance of sched_param.
-    #[op]
+    #[op(needs(system))]
     fn sched_setparam(it: &mut Interp, pid: i32, param: &Value) -> R<()> {
         let prio = sched_priority(it, param)?;
         lumen_os::posix::sched_setparam(pid, prio).map_err(|e| fs_err(it, e))
@@ -2920,7 +2999,7 @@ pub mod posix {
     /// Return the round-robin quantum for the process identified by pid, in seconds.
     ///
     /// Value returned is a float.
-    #[op]
+    #[op(needs(system))]
     fn sched_rr_get_interval(it: &mut Interp, pid: i32) -> R<f64> {
         lumen_os::posix::sched_rr_get_interval(pid).map_err(|e| fs_err(it, e))
     }
@@ -2930,6 +3009,9 @@ pub mod posix {
     /// The affinity is returned as a set of CPU identifiers.
     #[op]
     fn sched_getaffinity(it: &mut Interp, pid: i32) -> R<Value> {
+        if pid != 0 {
+            it.require(Caps::SYSTEM)?;
+        }
         let cpus = lumen_os::posix::sched_getaffinity(pid).map_err(|e| fs_err(it, e))?;
         let set = Value::Obj(it.types.set.clone());
         let list = Value::list(cpus.into_iter().map(|c| Value::Int(c as i64)).collect());
@@ -2939,7 +3021,7 @@ pub mod posix {
     /// Set the CPU affinity of the process identified by pid to mask.
     ///
     /// mask should be an iterable of integers identifying CPUs.
-    #[op]
+    #[op(needs(system))]
     fn sched_setaffinity(it: &mut Interp, pid: i32, mask: &Value) -> R<()> {
         let mut cpus = Vec::new();
         for c in it.iterate_to_vec(mask)? {
@@ -2965,7 +3047,12 @@ pub mod posix {
     #[op]
     fn fdatasync(it: &mut Interp, #[kw] fd: &Value) -> R<()> {
         let fd = fdv(it, fd)?;
-        lumen_os::posix::fdatasync(fd).map_err(|e| fs_err(it, e))
+        let r = if it.allows(Caps::DISK) {
+            lumen_os::posix::fdatasync(fd)
+        } else {
+            it.files().fsync(fd, true)
+        };
+        r.map_err(|e| fs_err(it, e))
     }
 
     /// Create a pipe with flags set atomically.
@@ -2977,7 +3064,8 @@ pub mod posix {
     /// O_NONBLOCK, O_CLOEXEC.
     #[op]
     fn pipe2(it: &mut Interp, flags: i32) -> R<(i32, i32)> {
-        lumen_os::posix::pipe2(flags).map_err(|e| fs_err(it, e))
+        let (r, w) = lumen_os::posix::pipe2(flags).map_err(|e| fs_err(it, e))?;
+        Ok((it.adopt(r)?, it.adopt(w)?))
     }
 
     /// Ensure a file has allocated at least a particular number of bytes on disk.
@@ -2985,7 +3073,7 @@ pub mod posix {
     /// Ensure that the file specified by fd encompasses a range of bytes
     /// starting at offset bytes from the beginning and continuing for length
     /// bytes.
-    #[op]
+    #[op(needs(disk))]
     fn posix_fallocate(it: &mut Interp, fd: i32, offset: i64, length: i64) -> R<()> {
         lumen_os::posix::posix_fallocate(fd, offset, length).map_err(|e| fs_err(it, e))
     }
@@ -2999,7 +3087,7 @@ pub mod posix {
     /// advice is one of POSIX_FADV_NORMAL, POSIX_FADV_SEQUENTIAL,
     /// POSIX_FADV_RANDOM, POSIX_FADV_NOREUSE, POSIX_FADV_WILLNEED, or
     /// POSIX_FADV_DONTNEED.
-    #[op]
+    #[op(needs(disk))]
     fn posix_fadvise(it: &mut Interp, fd: i32, offset: i64, length: i64, advice: i32) -> R<()> {
         lumen_os::posix::posix_fadvise(fd, offset, length, advice).map_err(|e| fs_err(it, e))
     }
@@ -3025,8 +3113,9 @@ pub mod posix {
         flags: u32,
     ) -> R<i32> {
         let n = crate::bind::path::fs_bytes(it, name)?;
-        lumen_os::posix::memfd_create(&String::from_utf8_lossy(&n), flags)
-            .map_err(|e| fs_err(it, e))
+        let fd = lumen_os::posix::memfd_create(&String::from_utf8_lossy(&n), flags)
+            .map_err(|e| fs_err(it, e))?;
+        it.adopt(fd)
     }
 
     /// Creates and returns an event notification file descriptor.
@@ -3036,13 +3125,14 @@ pub mod posix {
         initval: u32,
         #[default(lumen_os::posix::EFD_CLOEXEC)] flags: i32,
     ) -> R<i32> {
-        lumen_os::posix::eventfd(initval, flags).map_err(|e| fs_err(it, e))
+        let fd = lumen_os::posix::eventfd(initval, flags).map_err(|e| fs_err(it, e))?;
+        it.adopt(fd)
     }
 
     /// Read eventfd value
     #[op]
     fn eventfd_read(it: &mut Interp, fd: &Value) -> R<Value> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         it.wait_fd(fd, lumen_os::poll::POLLIN)?;
         lumen_os::posix::eventfd_read(fd)
             .map(uint)
@@ -3052,7 +3142,7 @@ pub mod posix {
     /// Write eventfd value.
     #[op]
     fn eventfd_write(it: &mut Interp, fd: &Value, value: u64) -> R<()> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         lumen_os::posix::eventfd_write(fd, value).map_err(|e| fs_err(it, e))
     }
 
@@ -3060,7 +3150,7 @@ pub mod posix {
     ///
     /// The descriptor can be used to perform process management without races
     /// and signals.
-    #[op]
+    #[op(needs(process))]
     fn pidfd_open(
         it: &mut Interp,
         #[kw] pid: i32,
@@ -3068,14 +3158,15 @@ pub mod posix {
         #[default(0)]
         flags: u32,
     ) -> R<i32> {
-        lumen_os::posix::pidfd_open(pid, flags).map_err(|e| fs_err(it, e))
+        let fd = lumen_os::posix::pidfd_open(pid, flags).map_err(|e| fs_err(it, e))?;
+        it.adopt(fd)
     }
 
     /// Disassociate parts of a process (or thread) execution context.
     ///
     ///   flags
     ///     Namespaces to be unshared.
-    #[op]
+    #[op(needs(system))]
     fn unshare(it: &mut Interp, #[kw] flags: i32) -> R<()> {
         lumen_os::posix::unshare(flags).map_err(|e| fs_err(it, e))
     }
@@ -3086,7 +3177,7 @@ pub mod posix {
     ///     A file descriptor to a namespace.
     ///   nstype
     ///     Type of namespace.
-    #[op]
+    #[op(needs(system))]
     fn setns(
         it: &mut Interp,
         #[kw] fd: &Value,
@@ -3094,7 +3185,7 @@ pub mod posix {
         #[default(0)]
         nstype: i32,
     ) -> R<()> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         lumen_os::posix::setns(fd, nstype).map_err(|e| fs_err(it, e))
     }
 
@@ -3126,6 +3217,9 @@ pub mod posix {
             return Err(it.value_error("negative value for 'count' not allowed"));
         }
         let (os, od) = (opt_off(it, offset_src)?, opt_off(it, offset_dst)?);
+        if !it.allows(Caps::DISK) {
+            return copy_through(it, (src, os), (dst, od), count as usize);
+        }
         lumen_os::posix::copy_file_range(src, dst, count as usize, os, od)
             .map_err(|e| fs_err(it, e))
     }
@@ -3146,7 +3240,7 @@ pub mod posix {
     ///     Flags to modify the semantics of the call.
     ///
     /// If both descriptors are not pipes, OSError is raised.
-    #[op]
+    #[op(needs(disk))]
     fn splice(
         it: &mut Interp,
         #[kw] src: i32,
@@ -3179,8 +3273,9 @@ pub mod posix {
         #[default(0)]
         flags: i32,
     ) -> R<i32> {
-        lumen_os::posix::timerfd_create(clockid, flags | lumen_os::posix::TFD_CLOEXEC)
-            .map_err(|e| fs_err(it, e))
+        let fd = lumen_os::posix::timerfd_create(clockid, flags | lumen_os::posix::TFD_CLOEXEC)
+            .map_err(|e| fs_err(it, e))?;
+        it.adopt(fd)
     }
 
     fn ns_of_seconds(it: &mut Interp, secs: f64, what: &str) -> R<i64> {
@@ -3228,7 +3323,7 @@ pub mod posix {
         #[default(0.0)]
         interval: f64,
     ) -> R<Value> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         let (i, v) = (
             ns_of_seconds(it, initial, "initial")?,
             ns_of_seconds(it, interval, "interval")?,
@@ -3261,7 +3356,7 @@ pub mod posix {
         #[default(0)]
         interval: i64,
     ) -> R<Value> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         let old = lumen_os::posix::timerfd_settime(fd, flags, initial, interval)
             .map_err(|e| fs_err(it, e))?;
         Ok(timer_pair_ns(old))
@@ -3273,7 +3368,7 @@ pub mod posix {
     ///     A timer file descriptor.
     #[op]
     fn timerfd_gettime(it: &mut Interp, fd: &Value) -> R<Value> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         lumen_os::posix::timerfd_gettime(fd)
             .map(timer_pair_secs)
             .map_err(|e| fs_err(it, e))
@@ -3285,7 +3380,7 @@ pub mod posix {
     ///     A timer file descriptor.
     #[op]
     fn timerfd_gettime_ns(it: &mut Interp, fd: &Value) -> R<Value> {
-        let fd = fdv(it, fd)?;
+        let fd = own_fd(it, fd)?;
         lumen_os::posix::timerfd_gettime(fd)
             .map(timer_pair_ns)
             .map_err(|e| fs_err(it, e))
@@ -3298,7 +3393,7 @@ pub mod posix {
     /// If follow_symlinks is False, and the last element of the path is
     /// a symbolic link, getxattr will examine the symbolic link itself
     /// instead of the file the link points to.
-    #[op]
+    #[op(needs(disk))]
     fn getxattr(
         it: &mut Interp,
         #[kw] path: PathArg,
@@ -3317,7 +3412,7 @@ pub mod posix {
     /// If follow_symlinks is False, and the last element of the path is a symbolic
     ///   link, setxattr will modify the symbolic link itself instead of the file
     ///   the link points to.
-    #[op]
+    #[op(needs(disk))]
     fn setxattr(
         it: &mut Interp,
         #[kw] path: PathArg,
@@ -3341,7 +3436,7 @@ pub mod posix {
     /// If follow_symlinks is False, and the last element of the path is a symbolic
     ///   link, removexattr will modify the symbolic link itself instead of the file
     ///   the link points to.
-    #[op]
+    #[op(needs(disk))]
     fn removexattr(
         it: &mut Interp,
         #[kw] path: PathArg,
@@ -3377,6 +3472,7 @@ pub mod posix {
             false,
             true,
         )?;
+        it.optional_file_call()?;
         let names = lumen_os::posix::listxattr(&p.path, follow_symlinks)
             .map_err(|e| fs_path_err(it, e, &p))?;
         Ok(Value::list(names.into_iter().map(|n| p.wrap(n)).collect()))
@@ -3445,6 +3541,10 @@ pub mod posix {
             dict_set_str(&d, name, Value::Int(v));
         }
         let mut have: Vec<&str> = HAVE_FUNCTIONS.to_vec();
+        if cfg!(windows) {
+            // Windows has no calls relative to an open directory.
+            have = vec!["HAVE_FTRUNCATE", "HAVE_LSTAT"];
+        }
         if cfg!(target_vendor = "apple") {
             have.extend(["HAVE_LCHFLAGS", "HAVE_LCHMOD"]);
         }

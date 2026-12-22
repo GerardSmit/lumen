@@ -88,12 +88,23 @@ impl Parsed {
         matches!(self.options.get(name), Some(Value::Bool(true)))
     }
 
+    /// Whether `name` was turned off with its `--no-` form.
+    #[cfg(feature = "node")]
+    pub fn negated(&self, name: &str) -> bool {
+        matches!(self.options.get(name), Some(Value::Bool(false)))
+    }
+
     pub fn string(&self, name: &str) -> Option<&str> {
         match self.options.get(name) {
             Some(Value::Str(s)) => Some(s),
             Some(Value::List(l)) => l.last().map(String::as_str),
             _ => None,
         }
+    }
+
+    /// Adds to a list option as if it was given once more.
+    pub fn add(&mut self, name: &str, value: String) {
+        set(self, name, Value::Str(value));
     }
 
     pub fn list(&self, name: &str) -> &[String] {

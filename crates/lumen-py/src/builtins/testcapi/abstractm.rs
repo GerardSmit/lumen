@@ -70,7 +70,7 @@ fn index_error_text(it: &mut Interp, v: &Value) -> Obj {
     it.type_error(&format!("'{t}' object cannot be interpreted as an integer"))
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod abstractm {
     use super::*;
 

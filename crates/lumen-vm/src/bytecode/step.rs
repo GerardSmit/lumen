@@ -125,6 +125,17 @@ pub(super) fn slow_entry<L: Lang>(th: &mut Thread<L>, pc: usize) {
     th.floor = e;
 }
 
+/// [`slow_entry`] of an instruction whose fast hook declined.
+#[inline(always)]
+fn op_entry<L: Lang>(th: &mut Thread<L>, pc: usize) {
+    #[cfg(feature = "jit")]
+    if L::CALL_FEEDBACK {
+        // SAFETY: ops run with their frame innermost.
+        unsafe { th.frames.last().unwrap_unchecked() }.proto().jit.note_slow(pc.wrapping_sub(1));
+    }
+    slow_entry(th, pc);
+}
+
 /// Before an extension op or iteration hook: it owns the frame's registers too. The top stays
 /// where a multi-result op left it (an extension op may consume `B == 0` / `C == 0` windows);
 /// one below the frame is stale and moves to its extent.
@@ -171,28 +182,28 @@ pub(super) fn cmp_fast<L: Lang>(op: CmpOp, x: &L::Value, y: &L::Value) -> Option
 #[cold]
 #[inline(never)]
 fn arith_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize, op: ArithOp, x: L::Value, y: L::Value) -> Result<L::Value, L::Value> {
-    slow_entry(th, pc);
+    op_entry(th, pc);
     lang.arith_slow(th, op, x, y)
 }
 
 #[cold]
 #[inline(never)]
 fn cmp_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize, op: CmpOp, x: L::Value, y: L::Value) -> Result<L::Value, L::Value> {
-    slow_entry(th, pc);
+    op_entry(th, pc);
     lang.compare_slow(th, op, x, y)
 }
 
 #[cold]
 #[inline(never)]
 fn cmp_truth_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize, op: CmpOp, x: L::Value, y: L::Value) -> Result<bool, L::Value> {
-    slow_entry(th, pc);
+    op_entry(th, pc);
     lang.compare_truth_slow(th, op, x, y)
 }
 
 #[cold]
 #[inline(never)]
 fn truthy_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize, v: L::Value) -> Result<bool, L::Value> {
-    slow_entry(th, pc);
+    op_entry(th, pc);
     lang.truthy_slow(th, v)
 }
 
@@ -362,7 +373,7 @@ pub(super) unsafe fn neg<L: Lang>(
         return Ok(());
     }
     let x = x.clone();
-    slow_entry(th, at());
+    op_entry(th, at());
     let v = lang.neg_slow(th, x);
     *regs = regs_of(th);
     put::<L>((*regs).add(a), v?);
@@ -458,7 +469,7 @@ unsafe fn store_or<L: Lang>(
         put_returned::<L>((*regs).add(a), v);
         return Ok(());
     }
-    slow_entry(th, at());
+    op_entry(th, at());
     let v = slow(th);
     *regs = regs_of(th);
     put::<L>((*regs).add(a), v?);
@@ -477,7 +488,7 @@ unsafe fn done_or<L: Lang>(
     if fast {
         return Ok(());
     }
-    slow_entry(th, at());
+    op_entry(th, at());
     let r = slow(th);
     *regs = regs_of(th);
     r
@@ -515,7 +526,7 @@ pub(super) unsafe fn iter_next<L: Lang>(
     let step = match lang.next_value_fast(&*(*regs).add(b), &mut *(*regs).add(b + 1)) {
         Some(step) => step,
         None => {
-            slow_entry(th, at());
+            op_entry(th, at());
             let base = th.frames.last().unwrap_unchecked().base as usize;
             let step = lang.next_value(th, base + b);
             *regs = regs_of(th);
@@ -681,7 +692,7 @@ pub(super) unsafe fn method<L: Lang>(
         Some(p) => p,
         None => {
             let o = o.clone();
-            slow_entry(th, at());
+            op_entry(th, at());
             let p = lang.method_pair_slow(th, o, name, ic);
             *regs = regs_of(th);
             p?

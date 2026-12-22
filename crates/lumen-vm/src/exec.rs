@@ -4,6 +4,8 @@
 //! the dispatch loop and the meaning of cached IC states stay with each language. See
 //! `docs/lumen-vm.md` (`exec`).
 
+#[cfg(feature = "hosted")]
+pub mod attention;
 mod coro;
 #[cfg(feature = "hosted")]
 mod frame;
@@ -26,7 +28,7 @@ pub use frame::{unwind, FrameOps, FramePool, Handler, HandlerStack, Pool, Single
 #[cfg(feature = "hosted")]
 pub use guard::{depth_ceiling, over_depth};
 #[cfg(feature = "hosted")]
-pub use ic::{IcPages, IcSlot};
+pub use ic::{IcSites, IcSlot};
 #[cfg(feature = "hosted")]
 pub use virtual_cache::{FieldCache, VirtualCache};
 #[cfg(feature = "hosted")]

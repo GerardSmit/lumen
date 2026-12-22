@@ -162,7 +162,8 @@ cannot restore a detached buffer.
 
 Workers can retain module globals between jobs. Reuse sessions only within the
 same application and permission context. Require a fresh session for isolation
-between tenants. A pool is not a security sandbox. Limit outstanding bytes as
+between tenants. A pool is not a security sandbox. Today's workers already get the
+[`Access` policy](security.md) of their parent. Limit outstanding bytes as
 well as job count, and reject oversize messages before allocating a second copy.
 Expose capability information such as worker availability, effective pool size,
 shared-buffer support and suspension backend. An explicit parallel request on

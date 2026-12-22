@@ -20,7 +20,8 @@ It compiles the file, runs the main block, then calls `Procedure` with the remai
 name is matched without case). A UTF-8 byte order mark is skipped; a file that is not valid UTF-8 is
 read as Windows-1252. Compile errors print `file(line:col): message`; an uncaught exception prints
 `[procedure] (line:col): text`. Exit status: 0, 1 (error), 2 (usage), 124 (`--timeout`). The
-output of `WriteLn` goes to standard output. Ahead-of-time compilation is not supported.
+output of `WriteLn` goes to standard output. `lumen-cli compile script.pas --backend llvm` compiles
+ahead of time (see [llvm.md](../llvm.md)).
 
 ## The language
 
@@ -253,8 +254,16 @@ Always available, without a `uses` clause. The compiler expands `Length`, `SetLe
   `DateTimeToStr`, `StrToDate`, `StrToTime`, `StrToDateTime`, `DayOfWeek`, `YearOf` to `SecondOf`,
   `DateOf`, `TimeOf`, `IncMonth`, `IncDay` to `IncMilliSecond`, `DaysBetween` to `SecondsBetween`,
   `IsLeapYear`, `DateTimeToUnix`, `UnixToDateTime`.
-- Classes: `TObject`, which every class extends, and the lists `TStrings` and `TStringList` (`Add`, `Insert`, `Delete`, `Sort`, `IndexOf`,
-  `Count`, `Strings`, `Text`, `CommaText`, `DelimitedText`, `Names`, `Values`, ...).
+- Classes: `TObject`, which every class extends, and the lists `TStrings` and `TStringList` (`Add`, `AddStrings`, `Insert`,
+  `Delete`, `Move`, `Sort`, `Find`, `IndexOf`, `Assign`, `Count`, `Strings`, `Text`, `CommaText`, `DelimitedText`, `Names`,
+  `Values`, `LoadFromFile`, `SaveToFile`, `LoadFromStream`, `SaveToStream`, ...). Each string can have an object:
+  `AddObject`, `InsertObject`, `IndexOfObject`, `Objects`. The object moves, sorts and goes away with its string.
+- Streams: `TStream` (`Read`, `Write`, `ReadBuffer`, `WriteBuffer`, `Seek`, `CopyFrom`, `Position`, `Size`),
+  `TMemoryStream`, `TStringStream` and `TFileStream`, with the `fm...` and `soFrom...` constants. In `Read` and `Write` a
+  `String` has one character for each byte; `TStringStream` and the lists read and write text as UTF-8. The `fmShare...`
+  modes have no effect.
+- Everything here that opens a file uses `Options::access`; see [security.md](../security.md). Programs compiled ahead of
+  time have the string lists without the file, stream and object members. The compiler names each member that is missing.
 - Variants: `VarIsNull`, `VarIsEmpty`, `VarType`, `VarToStr`, `VarToStrDef`, `VarArrayGet`, `VarArraySet`, `Null`,
   `Unassigned`.
 - Other: `Sleep`.

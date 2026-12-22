@@ -10,10 +10,17 @@
 
 ## Today
 
-`lumen-wasm` wraps the bare engine for wasm32 embedders. Nothing above the engine builds for wasm:
-the event loop, timers and I/O completions use OS threads and `mpsc`; generators and async
-bodies off the bytecode VM run on OS-thread coroutines (`crates/lumen-js/src/coroutine.rs`), which
-fail to start on wasm32.
+`lumen-wasm` wraps the engine for wasm32 embedders and, with `--features runtime`, the runtime: it runs
+in a Worker on a single-threaded loop that the page drives.
+
+Generators, async functions and modules with a top-level `await` suspend on the shared bytecode loop
+and need no threads. The few that the tree-walker runs use OS-thread coroutines
+(`crates/lumen-js/src/coroutine.rs`) and throw where they would start: bodies with a direct `eval` in
+them, and asynchronous arrows and methods of scripts that contain one.
+
+test262 on the bare engine in Node, without the tests that need modules or `$262`: 50,808 of 50,840 pass, with the
+JIT off, on and eager alike. Of the other 32, 24 are such bodies, 7 need `Atomics.wait` to block the only
+agent there is and 1 is out of date.
 
 ## Shape
 
@@ -25,7 +32,7 @@ page ──postMessage──▶ Worker: lumen-wasm (engine + lumen-runtime)
                   Atomics.wait / notify
 ```
 
-1. **Event loop.** `lumen-runtime` gets a single-threaded loop mode: no thread pool, completions
+1. **Event loop.** `lumen-runtime` has a single-threaded loop mode: no thread pool, completions
    arrive from the embedder (browser Promises resolved in JS push completions into the loop),
    and the embedder drives turns (`Runtime::run_until_idle`, a "next timer due" query that the
    Worker turns into `setTimeout`). The threaded loop stays the native default.
@@ -44,10 +51,12 @@ page ──postMessage──▶ Worker: lumen-wasm (engine + lumen-runtime)
      wasm SQLite is added later).
    Gating is by `cfg(target_arch = "wasm32")` at the op-registration boundary; the JS builtins
    stay shared and see a missing binding.
-3. **Coroutines.** Generators and async bodies must not need OS threads on wasm32: the bytecode
-   VM already suspends async bodies itself; the remaining thread-based paths (tree-walker
-   generators, generators the VM cannot compile) need a wasm path — compile-or-fail to the VM
-   on wasm32, with the tree-walker tier unavailable there.
+3. **Coroutines.** Generators and async bodies must not need OS threads on wasm32. The bytecode
+   VM suspends the bodies Lumen IR writes, and natives that await are written as steps
+   (`Coroutine::steps`). What is left are the bodies the tree-walker runs: they throw where they
+   would start.
+   `Atomics.wait` throws a TypeError in a build without shared memory, where no other agent could
+   wake the only one there is.
 4. **Suspending a sync host call.** A native op marked *suspending* posts its request to a
    helper Worker and blocks on `Atomics.wait` over a `SharedArrayBuffer` until the helper has
    awaited the browser Promise and written the result. The guest observes an ordinary sync
@@ -108,7 +117,7 @@ the failure count and the last error. Failed compilations leave the interpreter 
 
 ```
 CARGO_TARGET_DIR=... LUMEN_WASM_FEATURES=gdscript crates/lumen-wasm/build.sh node
-node crates/lumen-wasm/example/bench-node.mjs [--log] [--traces]
+node crates/lumen-wasm/example/bench-node.mjs [--log] [--traces] [--aot=DIR]
 ```
 
 `bench-node.mjs` runs fib, a numeric loop and an array loop with the JIT off and on, per engine
@@ -118,19 +127,27 @@ with hot loop regions. `scripts/wasm-exec-check.js` runs emitted modules differe
 against the IR interpreter (see its header); `LUMEN_VM_JIT_DUMP=<dir>` on native writes each
 function's `.wasm` too.
 
-Node 24, `fast` profile, simd128 (ms, JIT off → on; results identical; 14 modules, none failed),
-measured while the JS-specific loop and JIT still existed:
+Node 24 on x86-64, `fast` profile, simd128. Milliseconds of a run after the first, median of three
+processes; every column prints the same result. `--aot=DIR` adds the last column, the same programs
+compiled [ahead of time](llvm.md#webassembly):
 
-| engine | fib(27) | numeric loop | array loop |
-|---|---|---|---|
-| JS, deleted JS-specific loop | 119 → 46 (2.6x) | 1884 → 1195 (1.6x) | 1173 → 234 (5.0x) |
-| JS, shared loop | 196 → 67 (2.9x) | 4908 → 4848 (1.0x) | 2051 → 3543 (0.6x) |
-| GDScript | 104 → 34 (3.1x) | 395 → 496 (0.8x) | 278 → 297 (0.9x) |
+| engine | benchmark | JIT off | JIT on | `traces` | AOT |
+|---|---|---|---|---|---|
+| JS | fib(27) | 79 | 38 (2.1x) | 93 (0.8x) | 3.6 (22x) |
+| JS | numeric loop | 813 | 169 (4.8x) | 166 (4.9x) | 166 (4.9x) |
+| JS | array loop | 546 | 59 (9.3x) | 49 (11x) | 70 (7.8x) |
+| GDScript | fib(27) | 40 | 34 (1.2x) | 42 (1.0x) | 25 (1.6x) |
+| GDScript | numeric loop | 315 | 60 (5.3x) | 61 (5.2x) | 60 (5.3x) |
+| GDScript | array loop | 171 | 174 (1.0x) | 156 (1.1x) | 45 (3.8x) |
+| Luau | fib(27) | 18 | 19 (1.0x) | 38 (0.5x) | 4.1 (4.5x) |
+| Luau | numeric loop | 320 | 120 (2.7x) | 117 (2.7x) | 117 (2.7x) |
+| Luau | array loop | 280 | 42 (6.6x) | 49 (5.7x) | 31 (9.0x) |
+| Python | fib(27) | 50 | 41 (1.2x) | 48 (1.0x) | 8.6 (5.8x) |
+| Python | numeric loop | 1372 | 384 (3.6x) | 366 (3.7x) | 141 (9.7x) |
+| Python | array loop | 616 | 284 (2.2x) | 515 (1.2x) | 184 (3.4x) |
 
-The build without simd128 gives the same picture. The shared loop's losses on the loop and array
-benchmarks are not wasm-specific: the native CLI showed them too
-(2063 → 2910 and 1176 → 1644 ms); GDScript's array loop retires and recompiles its function on
-deopts. A JIT module is small (2–3 KB) and costs about 0.15 ms to compile and instantiate.
+GDScript and Python compile fib and the array loop twice: the first version expects integers, fails
+its guard and is replaced.
 
 ### What is left for wasm JIT performance
 
@@ -141,13 +158,11 @@ deopts. A JIT module is small (2–3 KB) and costs about 0.15 ms to compile and 
   with the interpreter continuing meanwhile (an async install like the native background
   worker), would cut both the per-module overhead and main-thread stalls. On a page's main thread
   Chrome refuses synchronous compiles of modules over 4 KB: run the engine in a Worker.
-- **Cross-module calls.** Every helper call and every direct call between compiled functions is
-  a `call_indirect` through the shared table with a signature check; V8 cannot inline across
-  modules. Importing hot helpers as direct imports (`call`) instead of table slots, and putting
-  mutually calling functions in one module, would let V8 inline and drop the checks.
-- **Tiering on the web.** The thresholds are the native ones. With compile cost far higher than
-  on native (a module round-trip through JS), wasm32 likely wants higher call/backedge thresholds
-  and fewer recompiles (`MAX_COMPILES`).
+- **Cross-module calls.** A module imports the runtime's helpers directly, but every call between
+  compiled functions is a `call_indirect` through the shared table with a signature check, and V8
+  cannot inline across modules. Putting mutually calling functions in one module would let it.
+- **Tiering on the web.** wasm32 has its own call and loop thresholds (`exec/tier.rs`). A wrong first
+  guess still costs a whole module, so fewer recompiles (`MAX_COMPILES`) or better first types would help.
 - **What V8 does with our code.** Our backend emits structured control flow from the IR with
   locals per variable; V8's optimizer redoes register allocation, but memory accesses keep
   bounds checks (on 64-bit hosts V8 uses guard pages, on others explicit checks) and the 64-bit
@@ -160,10 +175,10 @@ deopts. A JIT module is small (2–3 KB) and costs about 0.15 ms to compile and 
   with and without simd128: builds (not just checks: `arithmetic_overflow` and similar lints only
   fire during codegen) the browser build with every feature that builds on wasm32. Run it after
   changes to `lumen-vm`, `lumen-codegen` or a language crate.
-- `cargo check --target wasm32-unknown-unknown -p lumen-runtime` in CI.
-- A headless-browser smoke test (wasm-pack test or a small page) running a script that uses
-  Buffer, crypto hashing/ciphers, zlib round trips, timers, fetch, and a sync fs read through
-  the suspension bridge.
+- Smoke test: `crates/lumen-wasm/example/smoke-node.mjs` under Node, or the page
+  `crates/lumen-wasm/example/index.html` in a browser. Both run `smoke-script.js` (Buffer, crypto,
+  zlib round trips, timers, fetch, a sync fs read through the suspension bridge) and compare the
+  outcome with `expected.json`. CI does not run the wasm build.
 - The native Node compatibility suite (`scripts/run-node-compat.sh`) stays green.
 
 ## Open questions

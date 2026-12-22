@@ -729,6 +729,30 @@ fn next_tick_and_set_immediate_run_before_timers() {
     assert_eq!(out.lines(), ["tick 42", "immediate", "timer"]);
 }
 
+#[cfg(feature = "node")]
+#[test]
+fn an_immediate_runs_before_the_io_started_after_it() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { stat } = require("fs/promises");
+        let early = 0;
+        (async () => {
+            for (let i = 0; i < 200; i++) {
+                await stat(".");
+                let ran = false;
+                setImmediate(() => { ran = true; });
+                await stat(".");
+                if (!ran) early++;
+            }
+            console.log("early", early);
+        })();
+        "#,
+    );
+    assert_eq!(out.lines(), ["early 0"]);
+}
+
 #[test]
 fn timer_args_pass_through_and_nested_timers_work() {
     let (mut rt, out, _err) = test_runtime();
@@ -1278,7 +1302,7 @@ fn start_idle_worker(parent: Option<WorkerEmbedding>, stop: Arc<AtomicBool>) -> 
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
-            let mut rt = Runtime::new_worker(parent);
+            let mut rt = Runtime::new_worker(parent, Access::full());
             let live = rt.engine().ctx().live_object_count();
             rt.idle_gc = (Instant::now(), live);
             rt.engine()
@@ -1422,6 +1446,7 @@ fn a_parent_interrupt_wakes_an_idle_worker() {
         interrupt: Arc::new(AtomicBool::new(false)),
         live_object_limit: None,
         spawner: None,
+        access: Access::full(),
     });
     let embedding = parent
         .engine()

@@ -106,8 +106,8 @@ pub(super) fn drop_implied(f: &mut Function, cfg: &mut Option<Cfg>) -> bool {
         let br = f.make_inst(InstData::Brif { cond, then, else_ });
         f.blocks[which.index()].insts.push(br);
         f.layout.push(which);
-        *f.insts[last.index()].successor_mut(slot) = BlockCall { block: which, args: vec![] };
-        f.insts[t.index()] = InstData::Jump { dest: BlockCall { block: next, args: vec![] } };
+        *f.insts[last.index()].successor_mut(slot) = BlockCall { block: which, args: ValueList::new() };
+        f.insts[t.index()] = InstData::Jump { dest: BlockCall { block: next, args: ValueList::new() } };
         changed = true;
     }
     if !changed {

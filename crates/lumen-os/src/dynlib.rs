@@ -101,6 +101,7 @@ mod imp {
         fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
         fn FreeLibrary(h_module: *mut c_void) -> i32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
         fn GetLastError() -> u32;
     }
 
@@ -151,6 +152,48 @@ mod imp {
                 return None;
             }
             Some(sym)
+        }
+
+        /// The functions this library takes from `module` on first use that the running executable
+        /// does not export. Windows only looks for a delayed import when it is called, and a
+        /// function it cannot find ends the process.
+        pub fn missing_host_imports(&self, module: &str) -> Vec<String> {
+            const DELAY_IMPORT: usize = 13;
+            const DESCRIPTOR_WORDS: usize = 8;
+            let base = self.handle as *const u8;
+            let host = unsafe { GetModuleHandleW(std::ptr::null()) };
+            let mut missing = Vec::new();
+            // SAFETY: the loader mapped and checked these headers; every offset below is relative
+            // to the image base.
+            unsafe {
+                let word = |at: usize| base.add(at).cast::<u32>().read_unaligned() as usize;
+                let text = |at: usize| std::ffi::CStr::from_ptr(base.add(at).cast()).to_string_lossy();
+                let optional = word(0x3c) + 24;
+                let directories = optional + if cfg!(target_pointer_width = "64") { 112 } else { 96 };
+                let (mut at, size) = (word(directories + DELAY_IMPORT * 8), word(directories + DELAY_IMPORT * 8 + 4));
+                if at == 0 || size == 0 {
+                    return missing;
+                }
+                while word(at + 4) != 0 {
+                    let by_offset = word(at) & 1 != 0;
+                    if by_offset && text(word(at + 4)).eq_ignore_ascii_case(module) {
+                        let mut names = base.add(word(at + 16)).cast::<isize>();
+                        while names.read_unaligned() != 0 {
+                            let entry = names.read_unaligned();
+                            // A negative entry is an ordinal; the others lead to a hint and a name.
+                            if entry > 0 {
+                                let name = std::ffi::CStr::from_ptr(base.add(entry as usize + 2).cast());
+                                if GetProcAddress(host, name.as_ptr()).is_null() {
+                                    missing.push(name.to_string_lossy().into_owned());
+                                }
+                            }
+                            names = names.add(1);
+                        }
+                    }
+                    at += DESCRIPTOR_WORDS * 4;
+                }
+            }
+            missing
         }
     }
 

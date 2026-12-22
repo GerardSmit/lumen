@@ -14,6 +14,8 @@ Choose an interface for the code you want to run.
 | Goal | Command | Runtime requirements |
 | --- | --- | --- |
 | Compile a whole program to native code | `lumen-cli compile game.ts --backend llvm --emit obj` | Link the object with the target runtime services |
+| [Run a program as WebAssembly](#webassembly) | `python examples/console-gc/wasm.py game.ts --out build` | Node or a browser |
+| [Use the LLVM backend from Rust](#embedding) | `lumen_llvm::Module` | The LLVM C library |
 
 The JIT does not use LLVM: it compiles bytecode with Lumen's own code generator.
 
@@ -43,6 +45,9 @@ lumen-cli compile game.ts --backend llvm --emit llvm-ir -o game.ll
 lumen-cli compile game.ts --backend llvm --emit obj --llvm-opt size -o game.o
 ```
 
+JavaScript, TypeScript, Python, Luau, GDScript and Pascal Script sources are accepted. `.lbc` and
+`.lmc` images are not.
+
 The module holds the program image, one native body for every function and two host entry points,
 `lumen_program_open` and `lumen_program_main`. The compiler reports the runtime features the
 program calls into. Types are known at run time only, so the program links the dynamic runtime
@@ -52,7 +57,7 @@ faster code when they hold, and a value of another type behaves as it does witho
 
 Whole programs can call the target's `lumen_math_*` C exports directly for guarded numeric
 operations such as sine, cosine and rounding. The target feature `aot-dynamic` includes
-`aot-ecma-math` and its `aot-math` dependency. The compiler feature `aot-dynamic-lowering`
+`aot-number-math` and its `aot-math` dependency. The compiler feature `aot-dynamic-lowering`
 only needs their signatures. Rebuild an older runtime archive if it lacks an imported
 symbol. A runtime type check can select ordinary dispatch, but all surviving imports
 must resolve at link time.
@@ -68,6 +73,9 @@ must resolve at link time.
   when optimization is enabled.
 - `--llvm-dynamic-export NAME/ARITY` adds a C wrapper for a program global that takes `ARITY`
   doubles. The wrapper takes the context, the doubles and a pointer to the result.
+- `--llvm-native NAME` names a [native module](lumen-ir.md) that the linked runtime registers.
+  `--llvm-native NAME=FILE` also reads the module's signatures, for languages that resolve names
+  or check calls before the program runs.
 - `-o PATH` overrides the destination. By default the entry extension becomes `.bc`, `.ll`,
   `.obj` on Windows, or `.o` for other targets.
 
@@ -94,6 +102,32 @@ code, the linker script, compiler support routines and packaging.
 
 If the local LLVM library lacks a target such as PowerPC or MIPS, emit bitcode without `--target`
 and use a compatible LLVM toolchain to generate the object.
+
+## WebAssembly
+
+```sh
+python examples/console-gc/wasm.py game.ts tool.py --out build
+node examples/console-gc/programs/wasm.mjs build/game.wasm
+```
+
+`wasm.py` compiles each entry for `wasm32-unknown-unknown`, builds the dynamic runtime with the
+`wasm-host` feature of `examples/console-gc` and links both with `wasm-ld`. The result is one
+module that holds the program and its runtime. It needs no code generation at run time, so it also
+runs where a page's policy forbids that. A small program is 4 MB (JavaScript) to 6 MB (Python) before
+compression.
+
+The module imports `lumen.write(channel, bytes, length)` and `lumen.clock(source)` and exports
+`memory` and `lumen_run`, which returns 0 when the program finished, 1 after an uncaught error and
+77 when the runtime refused an operation. `load(source, write)` from `programs/wasm.mjs` supplies
+the imports in a browser or in Node.
+
+The module uses SIMD, bulk memory, sign extension and saturating conversions. A WebAssembly engine
+keeps the frames of a module on its own stack, which the program cannot measure. The runtime
+estimates its use from the live calls and their registers and raises a stack overflow the program
+can catch at about 2000 plain calls, fewer when a function keeps many values.
+
+`python examples/console-gc/programs.py --wasm --origin acceptance` compares the acceptance programs
+with the hosted engine.
 
 ## Embedding
 

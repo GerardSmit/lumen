@@ -414,7 +414,7 @@ fn integer_and_float_edge_cases() {
     let mut b = FunctionBuilder::new(&mut f);
     let entry = b.create_entry_block();
     let x = b.block_params(entry)[0];
-    let r = b.convert(ConvOp::ToJsInt32, Type::I32, x);
+    let r = b.convert(ConvOp::ToInt32Modulo, Type::I32, x);
     b.ret(&[r]);
     b.finish();
     m.define("js", &f).unwrap();
@@ -547,6 +547,37 @@ fn atomics_and_indirect_c_calls() {
         );
         assert_eq!(n.load(Ordering::SeqCst), after);
     }
+}
+
+#[test]
+fn indirect_calls_pass_native_pointers() {
+    let Some(mut m) = module() else { return };
+    let sig = Signature::new(vec![Type::I64, Type::I32], vec![Type::I32]);
+    assert!(m.indirect(&sig, &[1]).is_err());
+    m.indirect(&sig, &[0]).unwrap();
+    assert!(m.indirect(&sig, &[0]).is_err());
+    let mut f = Function::new("through", Signature::new(vec![Type::I64; 2], vec![Type::I32]));
+    let callee = f.import_signature(sig);
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let params = b.block_params(entry).to_vec();
+    let two = b.iconst(Type::I32, 2);
+    let r = b.call_indirect(callee, params[0], &[params[1], two])[0];
+    b.ret(&[r]);
+    b.finish();
+    m.define("through", &f).unwrap();
+    let ir = m.ir().unwrap();
+    let call = ir.lines().find(|line| line.contains("call i32")).unwrap();
+    assert!(call.contains("(ptr ") && call.contains("i32 2)") && !call.contains("i64"), "{call}");
+    let jit = roundtrip(m);
+    extern "C" fn scaled(at: *const u32, by: u32) -> u32 {
+        // SAFETY: the caller passes one live value.
+        unsafe { *at * by }
+    }
+    // SAFETY: matching C signatures.
+    let through: extern "C" fn(u64, u64) -> u32 = unsafe { std::mem::transmute(jit.address("through").unwrap()) };
+    let value = 21u32;
+    assert_eq!(through(scaled as *const () as usize as u64, &raw const value as u64), 42);
 }
 
 #[test]

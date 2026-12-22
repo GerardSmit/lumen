@@ -3,14 +3,12 @@
 use super::stretch::MadeFn;
 use super::*;
 use crate::bytecode::insn::{a_of, b_of};
-use crate::bytecode::jit::{RecordMake, SlotLayout, WordFn};
+use crate::bytecode::jit::{RecordKind, SlotLayout, WordFn};
 use crate::bytecode::{Insn, CAPTURE_REG};
 
 /// An object a stretch makes for a place that keeps it.
 struct Making {
-    make: RecordMake,
-    q: *const u8,
-    insn: Insn,
+    of: Rc<dyn RecordKind>,
     words: PackFns,
     /// Where native code leaves the words of the fields.
     fields: Box<[Cell<u64>]>,
@@ -29,7 +27,7 @@ unsafe extern "C" fn make<L: Lang>(lang: *mut u8, m: *const Making) -> u64 {
             (m.words.release)(w.get());
         }
     };
-    if !m.inner && (m.make.busy)(lang) {
+    if !m.inner && m.of.busy(lang) {
         take();
         return 0;
     }
@@ -38,7 +36,7 @@ unsafe extern "C" fn make<L: Lang>(lang: *mut u8, m: *const Making) -> u64 {
         (m.words.unpack)(w.get(), to.as_mut_ptr().cast());
     }
     let mut made = L::Value::default();
-    (m.make.make)(lang, m.q, &m.insn, fields.as_ptr().cast(), (&raw mut made).cast());
+    m.of.make(lang, fields.as_ptr().cast(), (&raw mut made).cast());
     for v in &mut fields[..m.fields.len()] {
         v.assume_init_drop();
     }
@@ -230,7 +228,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             match s.now(v) {
                 Some(Iv::Reg(_) | Iv::Nil | Iv::Num(_) | Iv::Bool(_)) => {}
                 Some(Iv::Mem(p, _)) if p == self.upvals => {}
-                Some(Iv::Rec(r)) => todo.extend(&self.stretch.records[r].fields),
+                Some(Iv::Rec(r)) => match self.record_fields(s, r) {
+                    Some(fields) => todo.extend(fields),
+                    None => return true,
+                },
                 Some(Iv::Fn(f)) => todo.extend(&self.stretch.fns[f].upvals),
                 Some(Iv::Cell(c)) => match s.cells.get(c) {
                     Some(&Slot::Val(v)) => todo.push(v),
@@ -270,7 +271,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// The words of the fields of the unmade record `r` and of the unmade records in it, into
     /// `lent`: every guard of making it.
     fn lend(&mut self, s: &State, r: usize, words: PackFns, bail: Block, lent: &mut Vec<(Iv, V)>) -> Option<()> {
-        let fields = self.stretch.records[r].fields.clone();
+        let fields = self.record_fields(s, r)?;
         if fields.len() > MAX_FIELDS {
             return None;
         }
@@ -290,8 +291,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// The word of the object of the unmade record `r`, its reference with it; the tag alone when
     /// the ordinary instruction has to run, which the maker of an `inner` one tells.
     fn record_word(&mut self, s: &mut State, r: usize, words: PackFns, lent: &[(Iv, V)], inner: bool) -> Option<V> {
-        let rec = &self.stretch.records[r];
-        let (make, q, insn, fields) = (rec.make, rec.q, rec.insn, rec.fields.clone());
+        let (of, fields) = (self.stretch.records[r].of.clone(), self.record_fields(s, r)?);
         let (mut given, mut moved) = (Vec::with_capacity(fields.len()), 0);
         for (k, v) in fields.into_iter().enumerate() {
             given.push(match s.now(v)? {
@@ -309,8 +309,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                 },
             });
         }
-        let &tag = words.layout.by_tag.get(make.tag as usize)?;
-        let m = Rc::new(Making { make, q, insn, words, fields: given.iter().map(|_| Cell::new(0)).collect(), moved, inner });
+        let &tag = words.layout.by_tag.get(of.tag() as usize)?;
+        let writes = of.writes().iter().fold(AliasSet::NONE, |set, &class| set.with(class));
+        let m = Rc::new(Making { of, words, fields: given.iter().map(|_| Cell::new(0)).collect(), moved, inner });
         let to = self.ptrc(m.fields.as_ptr() as i64);
         for (k, &w) in given.iter().enumerate() {
             self.fb.store(MemKind::I64, to, w, 8 * k as i32);
@@ -318,7 +319,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let at = self.ptrc(Rc::as_ptr(&m) as i64);
         self.pins.push(m);
         let h = self.helper(self::make::<L> as *const () as usize, &[PTR, PTR], Some(Type::I64));
-        let writes = L::jit_leaf_writes(&insn)?.iter().fold(AliasSet::NONE, |set, &class| set.with(class));
         let handle = self.fb.call_fn_with(h, &[self.lang, at], CallEffects::writes(writes))[0];
         let tag = self.i64c(tag as i64);
         let w = self.fb.binary(BinaryOp::Bor, handle, tag);
@@ -356,7 +356,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.mark_cold();
             (got, out)
         });
-        if let Some((got, out)) = got.filter(|_| changes && self.stretch.on && !self.stretch.wide && self.leaves_here()) {
+        if let Some((got, out)) = got.filter(|_| changes && self.stretch.on && self.leaves_here() && !self.stretch.wide()) {
             // What the usual case does not cover moves memory that the loop reads.
             self.fb.jump(bail, &[]);
             self.fb.switch_to_block(got);

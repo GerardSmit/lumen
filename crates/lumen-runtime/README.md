@@ -15,7 +15,7 @@ JavaScript bundles require `compiler`.
 | Runtime feature | What it adds | Prerequisites selected automatically |
 |---|---|---|
 | `compiler` | Script and ES module execution, application bundles and error reporting glue | JS compiler |
-| `jit`, `llvm` | Native compilation and LLVM APIs respectively | `jit` selects `compiler`, `llvm` selects `jit` |
+| `jit` | Native compilation | `compiler` |
 | `typed`, `parallel` | Type checking and the parallel worker driver respectively | `compiler` |
 | `intl` | Internationalization and locale data | JS internationalization support |
 | `timers` | Hosted timers and browser timer callbacks | Hosted timer provider |
@@ -39,7 +39,7 @@ The default `lumen-html-js` feature set includes `testdriver`.
 
 With `compiler` and source glue, the host evaluates the same scripts during
 installation or on first access to lazy globals. Enabling `precompile` changes
-that loading path independently of JIT, LLVM and the chosen extensions. The
+that loading path independently of JIT and the chosen extensions. The
 `crypto-*` flags select providers for Node's RSA, DSA, finite-field DH
 and prime operations. With defaults disabled, select `crypto-rustcrypto`
 for a portable provider or enable `crypto-cng`, `crypto-apple` or
@@ -47,7 +47,15 @@ for a portable provider or enable `crypto-cng`, `crypto-apple` or
 operations report `ERR_CRYPTO_UNSUPPORTED_OPERATION`. Hashes, ciphers
 and the rest of the host remain usable.
 
-`Runtime::new()` installs the standard profile. Use `run_file` to select the
+`Runtime::new()` installs the standard profile with full access to the machine. To restrict
+which files, network, processes and native code a program may use, create it with
+`Runtime::with_access`, or set `access` on the `Embedding` of `Runtime::new_embedded`.
+Workers get the access of their parent. See the [security guide](../../docs/security.md).
+
+One drain of the event loop dispatches only the I/O completions that were queued when it started.
+A `setImmediate` callback therefore runs before I/O that began after it.
+
+Use `run_file` to select the
 entry form by extension and package type. With the compiler and no Node
 provider it also detects module syntax in ambiguous `.js` and `.ts` sources.
 The CLI, module loader and bundler use the same syntax check. Use `run_main`

@@ -2,7 +2,8 @@
 
 `XMLHttpRequest`, `XMLHttpRequestEventTarget`, `XMLHttpRequestUpload`, `ProgressEvent`,
 `WebSocket`, `EventSource`, `Headers`, `Request`, `Response` and `fetch` are native `lumen_bind`
-classes. They replace `lumen-web`'s `xhr.js`, `websocket.js`, `eventsource.js` and `fetch.js`.
+classes. They replaced JavaScript glue in `lumen-web`. Which hosts a script may reach is part of
+the runtime's `Access` policy ([security.md](security.md)).
 
 ## Ownership
 
@@ -106,16 +107,17 @@ transport. `EventSource` keeps the pin while waiting to reconnect, reconnects wi
 split across chunks. `WebSocket` follows the HTML Standard's state machine, including
 `close()` while connecting (no `open`, then `error` and `close` with 1006).
 
-## Behavior changes
+Once connected, both run on the loop's readiness reactor (`lumen-web/src/nbio.rs`): an idle
+connection has no thread and no timer.
+
+## XHR and WebSocket behavior
 
 - `XMLHttpRequestEventTarget` and `XMLHttpRequestUpload` have illegal constructors.
 - XHR events are trusted; the upload `loadstart` fires inside `send()`.
-- A `ReadableStream` request body is no longer special-cased (it is stringified like any other
-  object).
-- An invalid header name throws `SyntaxError` (was `TypeError`); an unparsable URL throws a
-  `SyntaxError` `DOMException`.
+- XHR does not stream a `ReadableStream` request body (it is stringified like any other object).
+- An invalid header name throws `SyntaxError`; an unparsable URL throws a `SyntaxError`
+  `DOMException`.
 - An opaque or status-0 response is a network error (`error`, not `load`).
-- `fetch.js` no longer has the XHR-only upload and forced-preflight hooks.
 
 ## fetch
 
@@ -145,15 +147,15 @@ lengths, `Headers` iterator).
   body stream and signal; in-flight state is released at every terminal path and holds the
   controller weakly.
 
-### fetch behavior changes
+### fetch behavior
 
 - Methods are normalised only for `DELETE GET HEAD OPTIONS POST PUT`; `patch` stays lowercase.
 - Forbidden request headers are dropped at `Headers`/`Request` construction in a browsing
   context, not at send time. The `response` guard drops `set-cookie` in a browsing context only.
 - `Headers.getSetCookie()` exists; `new Headers(null)` and non-object inits throw `TypeError`.
 - `request.signal` is not the object passed as `init.signal`.
-- Added attributes: `cache`, `referrer`, `referrerPolicy`, `integrity`, `keepalive`,
-  `destination`, `duplex` and the navigation flags.
+- `Request` has `cache`, `referrer`, `referrerPolicy`, `integrity`, `keepalive`, `destination`,
+  `duplex` and the navigation flags.
 - `new Request(request)` transfers the body (the input becomes used) instead of piping it.
 - Constructed responses have type `default`; status outside 200..599 throws `RangeError`;
   `Response.error`, `redirect` and `json` exist; `GET`/`HEAD` with a body is a `TypeError`.
@@ -164,11 +166,15 @@ lengths, `Headers` iterator).
 ## Lumen.serve
 
 `Lumen.serve`, `Lumen.upgradeWebSocket` and `Lumen.version` are one `lumen_bind` module named
-`Lumen` (`lumen-web/src/server.rs`; `js/server.js` and the raw `__http_server` and `__ws`
-namespaces are gone). The extension installs it eagerly on the realm's `Lumen` object (created
-when absent, so the parallel glue still finds it); `serve` and `upgradeWebSocket` are enumerable
+`Lumen` (`lumen-web/src/server.rs`). The extension installs it eagerly on the realm's `Lumen`
+object (created when absent); `serve` and `upgradeWebSocket` are enumerable
 operations and `version` is a read-only, enumerable, configurable data property. On `wasm32` the
 same module exists and the operations throw `unsupported`.
+
+The listener and the accepted connections are registrations on the loop's readiness reactor, so
+no thread blocks in `accept` or `read`. Every answer is `Connection: close`, and request and
+response bodies are buffered whole. A request that sends nothing for 30 s, and a response the
+peer does not read for 30 s, are dropped. There is no TLS and no HTTP/2.
 
 - **Requests.** The accept decoder builds the `Request` natively (`net::server_request`: method
   checks of the `Request` constructor, URL without credentials, the wire's headers under no guard,
@@ -193,7 +199,7 @@ same module exists and the operations throw `unsupported`.
   `AbortSignal` or realm teardown). Requests and responses are ordinary native identity owners and
   are collectable once the answer has been written; no per-request state outlives the write.
 
-### Server behavior changes
+### Server behavior
 
 - Constructed `Response` headers follow the `response` guard only in a browsing context; outside
   one (Node, Bun, `Lumen.serve` handlers) they are unguarded, so a `Set-Cookie` header on a
@@ -204,17 +210,15 @@ same module exists and the operations throw `unsupported`.
   browsing context throws for any body.
 - Answers to `HEAD` keep the headers (and `Content-Length`, when computed) of the `GET` answer and
   write no body. `1xx`, `204` and `304` answers write no `Content-Length` and no body.
-- Upgraded server sockets poll their reads (100 ms timeout, like the client end) so that
-  `send`/`close` from the loop thread never wait on a blocked read.
 - The handler receives a request whose header list is the wire's (invalid pairs are skipped
   instead of failing the request); a request that is rejected by the `Request` rules (a forbidden
-  method such as `TRACE`, a URL with credentials) goes through `onError`, as before.
+  method such as `TRACE`, a URL with credentials) goes through `onError`.
 - `await`ing a handler result uses the engine's promise machinery, so a patched
-  `Promise.prototype.then` no longer sees it.
+  `Promise.prototype.then` does not see it.
 - A request object used after its connection was answered or upgraded throws a `TypeError`
-  (`upgrade: unknown or already-answered connection`); it used to report an already-upgraded
-  connection as such.
-- `Lumen.serve` throws `RangeError` for a `port` outside 0..65535.
+  (`upgrade: unknown or already-answered connection`).
+- `Lumen.serve` throws `RangeError` for a `port` outside 0..65535. The default port is 8000 and
+  the default hostname `0.0.0.0`.
 
 ## Response bodies and the HTTP cache (desktop)
 
@@ -241,7 +245,7 @@ same module exists and the operations throw `unsupported`.
 - Bodies are stored as the transport delivers them (transfer-decoded); `Content-Encoding` is not
   removed by the cache.
 
-## Still JavaScript
+## JavaScript glue
 
-None in `lumen-web`: it has no JS glue left ([native-events.md](native-events.md)), and the service-worker and
-shared-worker classes are native ([native-workers.md](native-workers.md)).
+`lumen-web` has no JavaScript glue: the classes above and the service-worker and shared-worker
+classes are native ([native-events.md](native-events.md), [native-workers.md](native-workers.md)).

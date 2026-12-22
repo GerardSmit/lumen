@@ -1,10 +1,12 @@
 //! WebAssembly: a from-scratch, std-only engine — binary decoder (`parse`), a bytecode interpreter
 //! (`exec`), and the JS `WebAssembly.*` API bound natively in `wasm_ops.rs`.
 //! Supports the MVP instruction set plus common post-MVP ops (multi-value, sign-extension,
-//! saturating conversions, bulk memory) and fixed-width SIMD (`v128`, interpreted only). Not
-//! supported: relaxed SIMD, threads/atomics, exceptions, GC.
+//! saturating conversions, bulk memory), fixed-width SIMD (`v128`, interpreted only) and exception
+//! handling in its final and legacy encodings ([`exn`], interpreted only). Not supported: relaxed
+//! SIMD, threads/atomics, GC.
 
 pub mod exec;
+pub mod exn;
 #[cfg(feature = "jit")]
 pub mod native;
 pub mod parse;
@@ -37,6 +39,7 @@ pub fn import_descriptors(m: &Module) -> Vec<(String, String, &'static str)> {
                 ImportKind::Table(_) => "table",
                 ImportKind::Memory(_) => "memory",
                 ImportKind::Global(_) => "global",
+                ImportKind::Tag(_) => "tag",
             };
             (i.module.clone(), i.name.clone(), kind)
         })
@@ -49,6 +52,7 @@ fn kind_str(kind: ExportKind) -> &'static str {
         ExportKind::Table => "table",
         ExportKind::Memory => "memory",
         ExportKind::Global => "global",
+        ExportKind::Tag => "tag",
     }
 }
 
@@ -56,21 +60,9 @@ fn kind_str(kind: ExportKind) -> &'static str {
 mod tests {
     use std::rc::Rc;
 
-    use super::exec::{Host, Imports, MemEntity, Store, Val};
+    use super::exec::{Imports, Store, Val};
+    use super::test_util::NoHost;
     use super::*;
-
-    struct NoHost;
-    impl Host for NoHost {
-        fn call_host(
-            &mut self,
-            _id: usize,
-            _a: &[Val],
-            _r: &[parse::ValType],
-            _m: &mut [MemEntity],
-        ) -> Result<Vec<Val>, String> {
-            Err("no imports".into())
-        }
-    }
 
     fn instance_of(bytes: &[u8]) -> (Store, usize) {
         let module = decode(bytes).expect("decode");

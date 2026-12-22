@@ -205,7 +205,7 @@ fn compare(it: &mut Interp, a: &Value, b: &Value) -> R<Option<bool>> {
     Ok(Some(true))
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod hamtm {
     use super::*;
 

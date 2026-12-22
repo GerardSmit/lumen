@@ -67,6 +67,27 @@ impl Bridge {
     }
 }
 
+/// Proxies a script must not be able to tell from a plain object.
+#[derive(Default)]
+struct PlainProxies(Vec<Value>);
+
+/// Make `proxy` stand for the plain object it reads as (`process.env`): it can be cloned, which
+/// other proxies cannot.
+pub fn hide_proxy(ctx: &mut Ctx, proxy: Value) {
+    let state = ctx.op_state();
+    if state.get::<PlainProxies>().is_none() {
+        state.put(PlainProxies::default());
+    }
+    if let Some(known) = state.get_mut::<PlainProxies>() {
+        known.0.push(proxy);
+    }
+}
+
+/// Whether [`hide_proxy`] was called for `value`.
+pub fn is_hidden_proxy(ctx: &mut Ctx, value: &Value) -> bool {
+    ctx.op_state().get::<PlainProxies>().is_some_and(|known| known.0.iter().any(|proxy| same_object(proxy, value)))
+}
+
 /// The items of an array, read by index.
 pub(crate) fn array_items(ctx: &mut Ctx, array: &Value) -> OpResult<Vec<Value>> {
     let length = match ctx.member_get(array, "length").map_err(OpError::thrown)? {

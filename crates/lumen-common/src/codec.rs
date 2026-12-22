@@ -857,6 +857,34 @@ pub fn percent_decode_except(src: &[u8], keep: impl Fn(u8) -> bool) -> Option<Ve
     Some(out)
 }
 
+/// The text that `src` spells: a run of `%XX` escapes is the UTF-8 form of characters, which go into
+/// the result as `spelling` says. An escape of a byte in `keep`, all of them ASCII, stays as it is
+/// written. `None` for a malformed escape and for bytes that are no UTF-8.
+pub fn percent_decode_text(src: &str, keep: impl Fn(u8) -> bool, spelling: crate::smuggle::Spelling) -> Option<String> {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut escaped = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let run = bytes[at..].iter().position(|&b| b == b'%').map_or(bytes.len(), |n| at + n);
+        out.push_str(&src[at..run]);
+        at = run;
+        while bytes.get(at) == Some(&b'%') {
+            let b = percent_escape_at(bytes, at)?;
+            if keep(b) { break; }
+            escaped.push(b);
+            at += 3;
+        }
+        out.push_str(&spelling.text(core::str::from_utf8(&escaped).ok()?));
+        escaped.clear();
+        if bytes.get(at) == Some(&b'%') {
+            out.push_str(&src[at..at + 3]);
+            at += 3;
+        }
+    }
+    Some(out)
+}
+
 /// Appends `%XX` (upper-case hex) for `b`.
 #[inline]
 pub fn push_percent_escape(out: &mut String, b: u8) {
@@ -881,6 +909,20 @@ pub fn percent_encode(src: &[u8], escape: impl Fn(u8) -> bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_text_takes_the_spelling_of_its_strings() {
+        use crate::smuggle::Spelling;
+        let decode = |s: &str, spelling| percent_decode_text(s, |b| b == b';', spelling);
+        assert_eq!(decode("a%41%C3%A9b%3B%42", Spelling::Utf16).as_deref(), Some("aA\u{e9}b%3BB"));
+        assert_eq!(decode("%F4%8F%BF%BF", Spelling::Plain).as_deref(), Some("\u{10ffff}"));
+        assert_eq!(decode("%F4%8F%BF%BF", Spelling::Utf16).as_deref(), Some("\u{10fbff}\u{10ffff}"));
+        // A character that is written out has its spelling already.
+        assert_eq!(decode("\u{10f800}", Spelling::Utf16).as_deref(), Some("\u{10f800}"));
+        for bad in ["%", "%4", "%zz", "%C3", "%C3%3B", "%A9", "%ED%A0%80", "%C3x"] {
+            assert_eq!(decode(bad, Spelling::Utf16), None, "{bad}");
+        }
+    }
 
     #[test]
     fn hex_round_trip() {

@@ -251,6 +251,7 @@ impl Compiler {
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
         };
         phases.end("types");
+        build.module.indirect(&body_signature(), &[0, 1])?;
         let mut functions = Vec::new();
         let (sites, plans) = twin::define(&mut build)?;
         phases.end("twins");

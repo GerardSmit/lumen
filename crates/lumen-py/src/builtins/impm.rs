@@ -137,7 +137,7 @@ pub mod _imp {
     }
 
     /// Create an extension module.
-    #[op(hint(py(text_signature = "($module, spec, file=<unrepresentable>, /)")))]
+    #[op(hint(py(text_signature = "($module, spec, file=<unrepresentable>, /)")), needs(native))]
     fn create_dynamic(it: &mut Interp, spec: &Value, file: Option<&Value>) -> R<Value> {
         let _ = file;
         let name = it.get_attr_str(spec, "name")?;
@@ -151,7 +151,7 @@ pub mod _imp {
     }
 
     /// Initialize an extension module.
-    #[op(hint(py(text_signature = "($module, mod, /)")))]
+    #[op(hint(py(text_signature = "($module, mod, /)")), needs(native))]
     fn exec_dynamic(module: &Value) -> i64 {
         let _ = module;
         0

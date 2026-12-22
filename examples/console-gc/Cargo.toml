@@ -17,7 +17,7 @@ reload = ["packet", "allocation-metrics", "lumen-vm/portable-generator", "lumen-
 # Reload and hardware tests share the allocator counters.
 allocation-metrics = []
 device-metrics = ["allocation-metrics"]
-ecma-math = ["lumen-vm/aot-ecma-math"]
+ecma-math = ["lumen-vm/aot-number-math"]
 integer-output = ["dep:lumen-common", "lumen-common/integer-text"]
 managed = ["lumen-vm/aot-array", "lumen-vm/aot-observe"]
 # Integration fixture only. Each VM service remains independently selectable.
@@ -42,6 +42,8 @@ dynamic-decimal = ["dynamic-codecs", "lumen-vm/aot-decimal"]
 dynamic-normalize = ["dynamic", "lumen-vm/aot-normalize"]
 # Name the origin of every runtime error on the error channel.
 trace = ["dynamic", "lumen-vm/aot-trace"]
+# Run a program in a browser or Node: memory, output and clock of a wasm32 module (src/wasm.rs).
+wasm-host = ["dynamic", "dep:dlmalloc"]
 # The example native module `vecmath` (vectors as records); the driver registers it with
 # `lumen_console_register_modules` when built with LUMEN_NATIVE_MODULES.
 native-vecmath = ["dynamic", "lumen-vm/aot-bind", "dep:lumen-bind", "dep:libm"]
@@ -57,6 +59,7 @@ luau-kernel = []
 lumen-common = { path = "../../crates/lumen-common", default-features = false, optional = true }
 lumen-bind = { path = "../../crates/lumen-bind", default-features = false, optional = true }
 libm = { version = "=0.2.16", default-features = false, optional = true }
+dlmalloc = { version = "0.2.14", default-features = false, optional = true }
 lumen-vm = { path = "../../crates/lumen-vm", default-features = false, features = ["gc-embedded", "heap-inline"] }
 
 [dev-dependencies]

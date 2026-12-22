@@ -217,13 +217,14 @@ pub(super) fn install_atomics(it: &mut Interp) {
             }
         };
         report(i, crate::interpreter::AtomicsWaitPhase::Started);
-        let waiter = crate::interpreter::futex_register_if(id, byte_index, || {
+        let waiter = lumen_common::wait::Waiter::new();
+        let registered = crate::interpreter::futex_register_if(&waiter, id, byte_index, || {
             wrap_bits(info.kind, read_i128(i, &info, idx)) == wrap_bits(info.kind, expected)
         });
-        let Some(waiter) = waiter else {
+        if !registered {
             report(i, crate::interpreter::AtomicsWaitPhase::NotEqual);
             return Ok(Value::str("not-equal"));
-        };
+        }
         let interrupt = i.stop.interrupt_flag().cloned();
         let woken =
             crate::interpreter::futex_block(&waiter, id, byte_index, timeout, interrupt.as_deref());
@@ -302,30 +303,25 @@ pub(super) fn install_atomics(it: &mut Interp) {
             set_data(&result, "value", Value::str("timed-out"));
             return Ok(Value::Obj(result));
         }
-        // Otherwise wait asynchronously: a waiter thread reports the outcome, which the event loop
-        // uses to resolve the returned promise.
+        // Otherwise the waiter joins the wait list now (a notify later in this same job must see it)
+        // and the event loop resolves the promise when it is woken or its time is over.
         let byte_index = info.offset + idx * info.kind.elsize();
-        // The waiter joins the wait list synchronously (a notify later in this same job must see
-        // it); only the blocking happens on the helper thread.
-        let waiter = crate::interpreter::futex_register_if(id, byte_index, || {
-            wrap_bits(info.kind, read_i128(i, &info, idx)) == wrap_bits(info.kind, expected)
-        });
-        let Some(waiter) = waiter else {
-            set_data(&result, "async", Value::Bool(false));
-            set_data(&result, "value", Value::str("not-equal"));
-            return Ok(Value::Obj(result));
-        };
-        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
         let park = i.agent_park();
-        std::thread::spawn(move || {
-            let woken = crate::interpreter::futex_block(&waiter, id, byte_index, timeout, None);
-            let _ = tx.send(if woken { "ok" } else { "timed-out" });
-            if let Some(park) = park {
+        let waiter = lumen_common::wait::Waiter::noticed(move || {
+            if let Some(park) = &park {
                 park.unpark();
             }
         });
+        let registered = crate::interpreter::futex_register_if(&waiter, id, byte_index, || {
+            wrap_bits(info.kind, read_i128(i, &info, idx)) == wrap_bits(info.kind, expected)
+        });
+        if !registered {
+            set_data(&result, "async", Value::Bool(false));
+            set_data(&result, "value", Value::str("not-equal"));
+            return Ok(Value::Obj(result));
+        }
         let promise = i.new_promise();
-        i.pending_async_waits.push((promise.clone(), rx));
+        i.pending_async_waits.push(crate::interpreter::AsyncWait::new(promise.clone(), waiter, (id, byte_index), timeout));
         set_data(&result, "async", Value::Bool(true));
         set_data(&result, "value", promise);
         Ok(Value::Obj(result))

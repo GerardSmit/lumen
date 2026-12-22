@@ -5,7 +5,9 @@
 use super::interpchanm;
 use super::xid::{self, Shared};
 use crate::object::*;
+use crate::platform::{Access, Caps, StdPlatform};
 use crate::vm::{dict_set_str, Interp};
+use lumen_common::limits::InterruptHandle;
 use lumen_os::channel::{Pop, Queue};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -15,7 +17,7 @@ use std::thread::{JoinHandle, ThreadId};
 const STACK_SIZE: usize = 1 << 27;
 
 enum Job {
-    Run { code: String, shared: Vec<(String, Shared)>, reply: Arc<Queue<Reply>> },
+    Run { code: String, shared: Vec<(String, Shared)>, interrupt: InterruptHandle, reply: Arc<Queue<Reply>> },
     Quit,
 }
 
@@ -26,6 +28,7 @@ enum Reply {
 
 struct Entry {
     id: i64,
+    group: i64,
     inbox: Arc<Queue<Job>>,
     running: Arc<AtomicBool>,
     /// Live ID objects; the interpreter is destroyed when the last one goes.
@@ -102,22 +105,36 @@ pub(crate) fn current_interp_id() -> i64 {
     CURRENT.with(Cell::get)
 }
 
-/// The IDs of every interpreter, oldest first (the main interpreter, 0, first).
-pub(crate) fn interpreter_ids() -> Vec<i64> {
+#[derive(Default)]
+struct Group(Option<i64>);
+
+/// The interpreters and channels `it` can name are those of its group. Interpreters with full
+/// access are all in group 0; one with less is only with those it creates, or it could run code
+/// where more is allowed.
+pub(crate) fn group_of(it: &mut Interp) -> i64 {
+    if let Some(group) = it.native_state::<Group>().0 {
+        return group;
+    }
+    let full = it.access.caps() == Caps::ALL && it.sees_host_files();
+    let group = if full { 0 } else { NEXT_ID.fetch_add(1, Ordering::SeqCst) };
+    it.native_state::<Group>().0 = Some(group);
+    group
+}
+
+/// The IDs of every interpreter in the group, oldest first (the main interpreter, 0, first).
+pub(crate) fn interpreter_ids(it: &mut Interp) -> Vec<i64> {
+    let group = group_of(it);
     let mut ids = vec![0];
-    ids.extend(interpreters().iter().map(|e| e.id));
+    ids.extend(interpreters().iter().filter(|e| e.group == group).map(|e| e.id));
     ids
 }
 
-fn exists(id: i64) -> bool {
-    id == 0 || interpreters().iter().any(|e| e.id == id)
-}
-
-fn incref(id: i64) -> bool {
+fn incref(it: &mut Interp, id: i64) -> bool {
     if id == 0 {
         return true;
     }
-    match interpreters().iter_mut().find(|e| e.id == id) {
+    let group = group_of(it);
+    match interpreters().iter_mut().find(|e| e.id == id && e.group == group) {
         Some(e) => {
             e.refs += 1;
             true
@@ -177,9 +194,11 @@ fn run_job(it: &mut Interp, globals: &Obj, code: &str, shared: &[(String, Shared
     }
 }
 
-fn interpreter_main(id: i64, inbox: Arc<Queue<Job>>, running: Arc<AtomicBool>, path: Vec<String>, ready: Arc<Queue<Reply>>) {
+fn interpreter_main(id: i64, inbox: Arc<Queue<Job>>, running: Arc<AtomicBool>, access: Access, heap_limit: usize, group: i64, path: Vec<String>, ready: Arc<Queue<Reply>>) {
     CURRENT.with(|c| c.set(id));
-    let mut it = Interp::new();
+    let mut it = Interp::with_platform(Box::new(StdPlatform::inherit(access)));
+    it.set_heap_limit(heap_limit);
+    it.native_state::<Group>().0 = Some(group);
     it.set_path(&path);
     it.set_argv(&[String::new()]);
     let main = it.new_module("__main__");
@@ -191,7 +210,8 @@ fn interpreter_main(id: i64, inbox: Arc<Queue<Job>>, running: Arc<AtomicBool>, p
     loop {
         let next = it.unlocked(|| inbox.pop_wait(None));
         match next {
-            Pop::Message(Job::Run { code, shared, reply }) => {
+            Pop::Message(Job::Run { code, shared, interrupt, reply }) => {
+                it.interrupt = interrupt;
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&mut it, &globals, &code, &shared)));
                 let outcome = outcome.unwrap_or(Reply::Failed { name: None, msg: Some("interpreter crashed".to_string()) });
                 running.store(false, Ordering::SeqCst);
@@ -221,7 +241,7 @@ fn current_sys_path(it: &mut Interp) -> Vec<String> {
 
 /// An ID object for interpreter `id`, which keeps the interpreter alive.
 pub(crate) fn new_interp_id(it: &mut Interp, id: i64) -> R<Value> {
-    if !incref(id) {
+    if !incref(it, id) {
         return Err(it.runtime_error(&format!("unrecognized interpreter ID {id}")));
     }
     Ok(crate::bind::Py::new(it, _xxsubinterpreters::InterpreterID { id, counted: true }).into_value())
@@ -259,7 +279,7 @@ pub mod _xxsubinterpreters {
 
     fn lookup(it: &mut Interp, v: &Value) -> R<i64> {
         let id = interp_id(it, v)?;
-        if !exists(id) {
+        if !interpreter_ids(it).contains(&id) {
             return Err(it.runtime_error(&format!("unrecognized interpreter ID {id}")));
         }
         Ok(id)
@@ -304,7 +324,7 @@ pub mod _xxsubinterpreters {
         #[constructor]
         fn new(it: &mut Interp, #[kw] id: &Value, #[kwonly] #[default(false)] force: bool) -> R<InterpreterID> {
             let id = interp_id(it, id)?;
-            if !force && !incref(id) {
+            if !force && !incref(it, id) {
                 return Err(it.runtime_error(&format!("unrecognized interpreter ID {id}")));
             }
             Ok(InterpreterID { id, counted: !force })
@@ -362,9 +382,12 @@ pub mod _xxsubinterpreters {
         let running = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(Queue::new());
         let path = current_sys_path(it);
+        let access = it.access.clone();
+        let heap_limit = it.heap.limit();
+        let group = group_of(it);
         let spawned = std::thread::Builder::new().stack_size(STACK_SIZE).spawn({
             let (inbox, running, ready) = (inbox.clone(), running.clone(), ready.clone());
-            move || interpreter_main(id, inbox, running, path, ready)
+            move || interpreter_main(id, inbox, running, access, heap_limit, group, path, ready)
         });
         let handle = match spawned {
             Ok(h) => h,
@@ -372,7 +395,7 @@ pub mod _xxsubinterpreters {
         };
         let _ = ready.pop_wait(None);
         let thread_id = handle.thread().id();
-        interpreters().push(Entry { id, inbox, running, refs: 0, thread: Some(handle), thread_id });
+        interpreters().push(Entry { id, group, inbox, running, refs: 0, thread: Some(handle), thread_id });
         new_interp_id(it, id)
     }
 
@@ -406,7 +429,7 @@ pub mod _xxsubinterpreters {
     #[op]
     fn list_all(it: &mut Interp) -> R<Value> {
         let mut out = Vec::new();
-        for id in interpreter_ids() {
+        for id in interpreter_ids(it) {
             out.push(new_interp_id(it, id)?);
         }
         Ok(Value::list(out))
@@ -469,7 +492,7 @@ pub mod _xxsubinterpreters {
         };
         let Some(inbox) = target else { return Err(it.runtime_error("interpreter already running")) };
         let reply = Arc::new(Queue::new());
-        let job = Job::Run { code: script.to_string(), shared: data, reply: reply.clone() };
+        let job = Job::Run { code: script.to_string(), shared: data, interrupt: it.interrupt_handle(), reply: reply.clone() };
         if inbox.push(job).is_err() {
             return Err(it.runtime_error("interpreter already running"));
         }

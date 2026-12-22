@@ -10,6 +10,7 @@ pub mod fcntl {
     use crate::builtins::memview::with_writable;
     use crate::builtins::posixm::as_file_descriptor;
     use crate::object::*;
+    use crate::platform::Caps;
     use crate::vm::{dict_set_str, Interp};
     use lumen_os::fdctl::{self, RecordLock};
     use lumen_os::FsError;
@@ -23,6 +24,9 @@ pub mod fcntl {
     const EINTR: i32 = 4;
 
     /// Runs `f` until it stops failing with `EINTR`, servicing signal handlers in between.
+    /// `pathlib` and `shutil` try it first when they copy a file.
+    const FICLONE: u32 = 0x4004_9409;
+
     fn retry<T>(it: &mut Interp, mut f: impl FnMut() -> Result<T, FsError>) -> R<T> {
         loop {
             match f() {
@@ -69,7 +73,7 @@ pub mod fcntl {
     /// of the arg string is not allowed to exceed 1024 bytes.  If the arg given
     /// is an integer or if none is specified, the result value is an integer
     /// corresponding to the return value of the fcntl call in the C code.
-    #[op]
+    #[op(needs(disk))]
     fn fcntl(it: &mut Interp, fd: &Value, code: i32, arg: Option<&Value>) -> R<Value> {
         let fd = as_file_descriptor(it, fd)?;
         let mut int_arg = 0;
@@ -126,6 +130,10 @@ pub mod fcntl {
     fn ioctl(it: &mut Interp, fd: &Value, request: &Value, arg: Option<&Value>, #[default(true)] mutate_flag: bool) -> R<Value> {
         let fd = as_file_descriptor(it, fd)?;
         let code = it.index_of(request)? as u32;
+        if code == FICLONE {
+            it.optional_file_call()?;
+        }
+        it.require(Caps::DISK)?;
         let mut int_arg = 0;
         if let Some(v) = arg {
             if mutate_flag {
@@ -183,7 +191,7 @@ pub mod fcntl {
     ///
     /// See the Unix manual page for flock(2) for details (On some systems, this
     /// function is emulated using fcntl()).
-    #[op]
+    #[op(needs(disk))]
     fn flock(it: &mut Interp, fd: &Value, code: i32) -> R<()> {
         let fd = as_file_descriptor(it, fd)?;
         retry(it, || fdctl::flock(fd, code))
@@ -211,7 +219,7 @@ pub mod fcntl {
     ///     0 - relative to the start of the file (SEEK_SET)
     ///     1 - relative to the current buffer position (SEEK_CUR)
     ///     2 - relative to the end of the file (SEEK_END)
-    #[op]
+    #[op(needs(disk))]
     fn lockf(it: &mut Interp, fd: &Value, code: i32, len: Option<&Value>, start: Option<&Value>, #[default(0)] whence: i32) -> R<()> {
         let fd = as_file_descriptor(it, fd)?;
         let kind = lock_kind(code, "lockf", it)?;

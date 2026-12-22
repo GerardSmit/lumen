@@ -604,6 +604,9 @@ pub struct Function {
     /// A concise method / getter / setter: has no own `prototype` and is not a constructor (the
     /// class `constructor` member is re-flagged false once identified).
     pub is_method: bool,
+    /// For the constructor of a class that Lumen IR wrote: the fields its instances start with, in
+    /// order, when every one of them is an ordinary property with a written name.
+    pub fields: Option<Rc<[(Rc<str>, Option<Expr>)]>>,
     /// A function *expression* (`(function f(){})`): its own name binds immutably inside the
     /// function. A declaration's name binds (mutably) in the enclosing scope instead.
     pub is_fn_expr: bool,
@@ -629,6 +632,102 @@ pub struct Function {
     /// closure. Legacy accessor placeholders are filled from the actual closure's realm;
     /// other prototype-less closures share the template's entry block outright.
     pub fn_maps: std::cell::OnceCell<Box<crate::value::FnMaps>>,
+}
+
+/// Call `f` with `e` and everything in it that runs with it, until `f` returns true.
+pub(crate) fn any(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    fn items(list: &[ArrayElem], f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+        list.iter().any(|i| match i { ArrayElem::Item(e) | ArrayElem::Spread(e) => any(e, f), ArrayElem::Hole => false })
+    }
+    if f(e) { return true; }
+    match e {
+        Expr::Paren(a) | Expr::ToStr(a) | Expr::Await(a) | Expr::OptionalChain(a) | Expr::Unary { arg: a, .. }
+        | Expr::Update { arg: a, .. } | Expr::Member { obj: a, .. } | Expr::PrivateIn { obj: a, .. } => any(a, f),
+        Expr::Array(list) => items(list, f),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            PropDef::KeyValue { key: k, value } | PropDef::Cover { key: k, value } => any_in_key(k, f) || any(value, f),
+            PropDef::Method { key: k, .. } | PropDef::Getter { key: k, .. } | PropDef::Setter { key: k, .. } => any_in_key(k, f),
+            PropDef::Spread(e) | PropDef::Proto(e) => any(e, f),
+        }),
+        Expr::Class(c) => {
+            c.superclass.as_deref().is_some_and(|e| any(e, f)) || c.decorators.iter().any(|e| any(e, f))
+                || c.members.iter().any(|m| {
+                    any_in_key(&m.key, f) || m.decorators.iter().any(|e| any(e, f)) || m.value.as_ref().is_some_and(|e| any(e, f))
+                })
+        }
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| any(e, f)),
+        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => any(left, f) || any(right, f),
+        Expr::Assign { target, value, .. } => any(target, f) || any(value, f),
+        Expr::Cond { test, cons, alt } => any(test, f) || any(cons, f) || any(alt, f),
+        Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => any(callee, f) || items(args, f),
+        Expr::Index { obj, index, .. } => any(obj, f) || any(index, f),
+        Expr::Seq(list) => list.iter().any(|e| any(e, f)),
+        Expr::TaggedTemplate { tag, subs, .. } => any(tag, f) || subs.iter().any(|e| any(e, f)),
+        Expr::ImportCall { spec, options, .. } => any(spec, f) || options.as_deref().is_some_and(|e| any(e, f)),
+        _ => false,
+    }
+}
+
+fn any_in_key(k: &PropKey, f: &mut dyn FnMut(&Expr) -> bool) -> bool { matches!(k, PropKey::Computed(e) if any(e, f)) }
+
+/// [`any`] for the computed keys, default values and targets of a pattern.
+pub(crate) fn any_in_pattern(p: &Pattern, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    match p {
+        Pattern::Ident(_) => false,
+        Pattern::Member(e) => any(e, f),
+        Pattern::Array(items) => items.iter().any(|i| match i {
+            ArrayPatElem::Hole => false,
+            ArrayPatElem::Elem { pattern, default } => any_in_pattern(pattern, f) || default.as_ref().is_some_and(|e| any(e, f)),
+            ArrayPatElem::Rest(p) => any_in_pattern(p, f),
+        }),
+        Pattern::Object(o) => {
+            o.props.iter().any(|p| any_in_key(&p.key, f) || any_in_pattern(&p.value, f) || p.default.as_ref().is_some_and(|e| any(e, f)))
+                || o.rest.as_deref().is_some_and(|p| any_in_pattern(p, f))
+        }
+    }
+}
+
+/// Whether running a statement list waits for a promise, other than in the functions it makes.
+pub(crate) fn waits(body: &[Stmt]) -> bool {
+    fn expr(e: &Expr) -> bool { any(e, &mut |e| matches!(e, Expr::Await(_))) }
+    fn pattern(p: &Pattern) -> bool { any_in_pattern(p, &mut |e| matches!(e, Expr::Await(_))) }
+    fn declares(kind: DeclKind, decls: &[(Pattern, Option<Expr>)]) -> bool {
+        kind == DeclKind::AwaitUsing || decls.iter().any(|(p, v)| pattern(p) || v.as_ref().is_some_and(expr))
+    }
+    fn class(c: &std::rc::Rc<Class>) -> bool { expr(&Expr::Class(c.clone())) }
+    body.iter().any(|s| {
+        let one = |s: &Stmt| waits(std::slice::from_ref(s));
+        match s {
+            Stmt::Expr(e) | Stmt::Throw(e) => expr(e),
+            Stmt::Return(e) => e.as_ref().is_some_and(expr),
+            Stmt::VarDecl { kind, decls } => declares(*kind, decls),
+            Stmt::ClassDecl(c) => class(c),
+            Stmt::If { test, cons, alt } => expr(test) || one(cons) || alt.as_deref().is_some_and(one),
+            Stmt::Block(b) => waits(b),
+            Stmt::While { test, body } | Stmt::DoWhile { body, test } => expr(test) || one(body),
+            Stmt::For { init, test, update, body } => {
+                let init = match init.as_deref() {
+                    Some(ForInit::VarDecl { kind, decls }) => declares(*kind, decls),
+                    Some(ForInit::Expr(e)) => expr(e),
+                    None => false,
+                };
+                init || test.as_deref().is_some_and(expr) || update.as_deref().is_some_and(expr) || one(body)
+            }
+            Stmt::ForInOf { decl, left, right, is_await, body, .. } => {
+                *is_await || *decl == Some(DeclKind::AwaitUsing) || pattern(left) || expr(right) || one(body)
+            }
+            Stmt::Try { block, handler, finalizer } => {
+                waits(block)
+                    || handler.as_deref().is_some_and(|(p, b)| p.as_ref().is_some_and(pattern) || waits(b))
+                    || finalizer.as_deref().is_some_and(waits)
+            }
+            Stmt::Switch { disc, cases } => expr(disc) || cases.iter().any(|c| c.test.as_ref().is_some_and(expr) || waits(&c.body)),
+            Stmt::Labeled { body, .. } => one(body),
+            Stmt::With { obj, body } => expr(obj) || one(body),
+            Stmt::ExportDecl(inner) | Stmt::ExportDefault(inner) => one(inner),
+            _ => false,
+        }
+    })
 }
 
 /// One pre-scanned hoisting action for a statement list, replayed against a scope at function
@@ -686,6 +785,7 @@ impl Function {
             is_generator: false,
             is_async: false,
             is_method,
+            fields: None,
             is_fn_expr: false,
             source: FnSource::None,
             scan: Cell::new(0),

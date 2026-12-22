@@ -411,6 +411,7 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
                 inner: Vec::new(),
                 quick: None,
                 left: Vec::new(),
+                misses: Default::default(),
                 entries: u.entries,
                 _cells: Rc::new(super::caches::Kept { sites: cells, _rest: Box::new(()) }),
             },

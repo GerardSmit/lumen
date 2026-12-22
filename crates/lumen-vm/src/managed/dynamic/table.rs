@@ -794,6 +794,11 @@ impl Table {
         true
     }
 
+    /// Whether enumeration skips the entry that `same` accepts.
+    pub(super) fn hides(&self, hash: u64, same: impl FnMut(&Value) -> bool) -> bool {
+        !self.hidden.is_empty() && self.map.find(hash, same).and_then(|at| self.map.get(at)).is_some_and(|e| self.is_hidden(&e.key))
+    }
+
     fn is_hidden(&self, key: &Value) -> bool { !self.hidden.is_empty() && self.hidden.iter().any(|k| k.same(key)) }
 
     /// An insertion takes the place of the entry removed last.

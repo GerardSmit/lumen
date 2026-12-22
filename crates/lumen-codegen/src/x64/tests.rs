@@ -609,54 +609,56 @@ fn random_program(seed: u64) -> Function {
     let mix = f.import_function(mix_sig(), 1);
     let many = f.import_function(many_sig(), 2);
     let mix_sig = f.import_signature(mix_sig());
-    let mut b = FunctionBuilder::new(&mut f);
-    let entry = b.create_entry_block();
-    let ps = b.block_params(entry).to_vec();
-    let mut g = Gen {
-        b,
-        r: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
-        vars: Vec::new(),
-        mem: ps[1],
-        fptr: ps[2],
-        mix,
-        many,
-        mix_sig,
-        stmts: 0,
-    };
-    for (k, &t) in TYPES.iter().enumerate() {
-        for j in 0..5 {
-            let v = g.b.declare_var(t);
-            let init = if j == 0 { ps[3 + k] } else { g.konst(t) };
-            g.b.def_var(v, init);
-            g.vars.push((v, t));
-        }
-    }
-    g.body(3);
-    g.body(2);
-    // Fold every variable into the result.
-    let mut acc = g.b.iconst(Type::I64, 0);
-    for (v, t) in g.vars.clone() {
-        let x = g.b.use_var(v);
-        let x = match t {
-            Type::I32 => g.b.convert(ConvOp::Uext, Type::I64, x),
-            Type::I64 => x,
-            Type::F32 => {
-                let c = g.canon(x, t);
-                let i = g.b.convert(ConvOp::Bitcast, Type::I32, c);
-                g.b.convert(ConvOp::Uext, Type::I64, i)
-            }
-            Type::F64 => {
-                let c = g.canon(x, t);
-                g.b.convert(ConvOp::Bitcast, Type::I64, c)
-            }
-            Type::V128 => unreachable!(),
+    {
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let ps = b.block_params(entry).to_vec();
+        let mut g = Gen {
+            b,
+            r: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            vars: Vec::new(),
+            mem: ps[1],
+            fptr: ps[2],
+            mix,
+            many,
+            mix_sig,
+            stmts: 0,
         };
-        let r = g.b.iconst(Type::I64, 7);
-        let acc2 = g.b.binary(BinaryOp::Rotl, acc, r);
-        acc = g.b.binary(BinaryOp::Bxor, acc2, x);
+        for (k, &t) in TYPES.iter().enumerate() {
+            for j in 0..5 {
+                let v = g.b.declare_var(t);
+                let init = if j == 0 { ps[3 + k] } else { g.konst(t) };
+                g.b.def_var(v, init);
+                g.vars.push((v, t));
+            }
+        }
+        g.body(3);
+        g.body(2);
+        // Fold every variable into the result.
+        let mut acc = g.b.iconst(Type::I64, 0);
+        for (v, t) in g.vars.clone() {
+            let x = g.b.use_var(v);
+            let x = match t {
+                Type::I32 => g.b.convert(ConvOp::Uext, Type::I64, x),
+                Type::I64 => x,
+                Type::F32 => {
+                    let c = g.canon(x, t);
+                    let i = g.b.convert(ConvOp::Bitcast, Type::I32, c);
+                    g.b.convert(ConvOp::Uext, Type::I64, i)
+                }
+                Type::F64 => {
+                    let c = g.canon(x, t);
+                    g.b.convert(ConvOp::Bitcast, Type::I64, c)
+                }
+                Type::V128 => unreachable!(),
+            };
+            let r = g.b.iconst(Type::I64, 7);
+            let acc2 = g.b.binary(BinaryOp::Rotl, acc, r);
+            acc = g.b.binary(BinaryOp::Bxor, acc2, x);
+        }
+        g.b.ret(&[acc]);
+        g.b.finish();
     }
-    g.b.ret(&[acc]);
-    g.b.finish();
     f
 }
 

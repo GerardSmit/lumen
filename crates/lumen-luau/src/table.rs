@@ -473,6 +473,19 @@ impl Table {
         self.set(Value::Str(name.clone()), v)
     }
 
+    /// As [`Table::set_str_hint`], when the table has a value for `name`; false when not.
+    #[inline]
+    pub fn replace_str_hint(&mut self, name: &ByteStr, v: &Value, hint: &Cell<u32>) -> bool {
+        match self.str_pos(name, hint) {
+            Some(p) if !self.nodes[p].val.is_nil() => {
+                self.tm_absent.set(0);
+                self.nodes[p].val = v.clone();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The metamethod `tm` of this table used as a metatable (`nil` when absent), with the
     /// absence of the cached events remembered until the table is next written.
     pub fn get_tm(&self, tm: Tm) -> Value {
@@ -532,6 +545,15 @@ impl Table {
     /// `t[i] = v` for a 1-based integer (`luaH_setnum`).
     pub fn set_int(&mut self, i: i64, v: Value) {
         let _ = self.set(Value::Num(i as f64), v);
+    }
+
+    /// Replace the string keys by the shared objects of their texts.
+    pub(crate) fn share_names(&mut self, names: &mut lumen_vm::table::Names<ByteStr>) {
+        for node in &mut self.nodes {
+            if let Value::Str(k) = &mut node.key {
+                *k = names.of(k);
+            }
+        }
     }
 
     pub fn set_str(&mut self, k: &str, v: Value) {

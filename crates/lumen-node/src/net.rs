@@ -31,7 +31,7 @@
 //! (needs `IP_MULTICAST_IF`) and IPv6 multicast TTL (no std setter). `backlog` and dgram
 //! `reuseAddr` are accepted but inert (std binds without exposing either).
 
-use lumen_bind::NativeError;
+use lumen_bind::{Caps, NativeError};
 use lumen_host::OpError;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -1654,8 +1654,12 @@ fn set_source_membership(
 
 /// `setsockopt` on a Winsock socket with a plain-data option value.
 #[cfg(windows)]
-fn win_setsockopt<T>(socket: &UdpSocket, level: i32, name: i32, value: &T) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawSocket;
+fn win_setsockopt<T>(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    level: i32,
+    name: i32,
+    value: &T,
+) -> std::io::Result<()> {
     #[link(name = "ws2_32")]
     extern "system" {
         fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, length: i32) -> i32;
@@ -2027,6 +2031,53 @@ fn set_keep_alive(_stream: &TcpStream, _on: bool, _idle_secs: i32) -> bool {
     false
 }
 
+/// Makes the close of `stream` drop the connection (RST) instead of ending it (FIN): a linger time
+/// of zero.
+fn abort_on_close(stream: &TcpStream) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let linger = [1i32.to_ne_bytes(), 0i32.to_ne_bytes()].concat();
+        lumen_os::net::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, &linger).map_err(os_error)
+    }
+    #[cfg(windows)]
+    {
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_LINGER: i32 = 0x80;
+        win_setsockopt(stream, SOL_SOCKET, SO_LINGER, &[1u16, 0])
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = stream;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Drops the socket `sid` and cancels what is in flight on it. With `reset` the peer sees the
+/// connection break off.
+fn close_socket(ctx: &mut Ctx, sid: u64, reset: bool) {
+    let pending = match ctx.host_mut::<NetRegistry>() {
+        Some(reg) => reg.sockets.remove(&sid).and_then(|e| {
+            let aborts = reset && e.stream.tcp().is_some_and(|tcp| abort_on_close(tcp).is_ok());
+            // A shutdown would end the connection first. Windows needs it to wake a blocked read.
+            if !aborts || cfg!(windows) {
+                let _ = e.stream.shutdown(Shutdown::Both);
+            }
+            if let Some(io) = &e.io {
+                io.close(closed_write_error);
+            }
+            e.pending
+        }),
+        None => None,
+    };
+    // Closing cancels the in-flight read, as uv_close does: on Windows a recv blocked on a
+    // shut-down socket only returns once the peer closes too, and it must not hold the loop
+    // open (or run its callback) meanwhile.
+    if let (Some(id), Some(tasks)) = (pending, ctx.host_mut::<TaskRegistry>()) {
+        tasks.take(id);
+    }
+}
+
 // ---- ops ----------------------------------------------------------------------------------------
 
 pub(crate) use tcp_bindings::Module;
@@ -2158,12 +2209,33 @@ fn pipe_accept(
     Ok(())
 }
 
+/// Whether `fd` is the message channel that whoever started this program gave it.
+fn is_parent_channel(ctx: &mut Ctx, fd: f64) -> bool {
+    match ctx.op_state().get::<lumen_host::RealmProcess>() {
+        Some(realm) => realm.owned_fds.iter().any(|owned| f64::from(*owned) == fd),
+        None => std::env::var("NODE_CHANNEL_FD").is_ok_and(|given| given.parse() == Ok(fd)),
+    }
+}
+
+/// Descriptors by number need `needs`, or `Caps::PROCESS`: programs talk to the children they start
+/// over descriptors, and could do anything through a child anyway.
+fn may_use_descriptors(ctx: &mut Ctx, needs: Caps) -> Result<(), OpError> {
+    let caps = ctx.access().caps();
+    if caps.contains(Caps::PROCESS) || caps.contains(needs) {
+        return Ok(());
+    }
+    Err(NativeError::denied(needs).into())
+}
+
 #[lumen_bind::module(name = "__net")]
 mod tcp_bindings {
     use super::*;
 
     #[op(coerce, name = "adoptFd")]
     fn op_adopt_fd(ctx: &mut Ctx, fd: f64) -> Result<Value, OpError> {
+        if !is_parent_channel(ctx, fd) {
+            may_use_descriptors(ctx, Caps::NET.with(Caps::DISK))?;
+        }
         fdpass::adopt_fd(ctx, fd)
     }
 
@@ -2210,19 +2282,22 @@ mod tcp_bindings {
     }
 
     #[op(coerce, name = "dupFd")]
-    fn op_dup_fd(fd: Option<f64>) -> f64 {
-        fdpass::dup_fd(fd)
+    fn op_dup_fd(ctx: &mut Ctx, fd: Option<f64>) -> Result<f64, OpError> {
+        may_use_descriptors(ctx, Caps::DISK)?;
+        Ok(fdpass::dup_fd(fd))
     }
 
     #[op(coerce, name = "closeFd")]
-    fn op_close_fd(fd: Option<f64>) {
+    fn op_close_fd(ctx: &mut Ctx, fd: Option<f64>) -> Result<(), OpError> {
+        may_use_descriptors(ctx, Caps::DISK)?;
         fdpass::close_fd(fd);
+        Ok(())
     }
 
     /// `(host, port, localHost, localPort, resolve, reject)` — resolve the host, connect (from the
     /// given local address/port when set), and settle with the socket descriptor (see
     /// [`register_stream`]) or reject with an errno-tagged error.
-    #[op(coerce, name = "connect")]
+    #[op(coerce, name = "connect", needs(net))]
     fn op_connect(
         ctx: &mut Ctx,
         host: String,
@@ -2301,7 +2376,7 @@ mod tcp_bindings {
     /// `(path, resolve, reject)` — connect to a Unix-domain socket path (a named pipe on Windows).
     /// The connect of a local path ends at once, but may block while the listener's backlog is
     /// full, so it stays on a dedicated thread.
-    #[op(coerce, name = "connectPath")]
+    #[op(coerce, name = "connectPath", needs(net, disk))]
     fn op_connect_path(
         ctx: &mut Ctx,
         path: String,
@@ -2462,23 +2537,13 @@ mod tcp_bindings {
     /// `(socketId)` — full close: shut both halves (waking a blocked read) and drop the handle.
     #[op(coerce, name = "close")]
     fn op_close(ctx: &mut Ctx, sid: f64) {
-        let sid = uid(sid);
-        let pending = match ctx.host_mut::<NetRegistry>() {
-            Some(reg) => reg.sockets.remove(&sid).and_then(|e| {
-                let _ = e.stream.shutdown(Shutdown::Both);
-                if let Some(io) = &e.io {
-                    io.close(closed_write_error);
-                }
-                e.pending
-            }),
-            None => None,
-        };
-        // Closing cancels the in-flight read, as uv_close does: on Windows a recv blocked on a
-        // shut-down socket only returns once the peer closes too, and it must not hold the loop
-        // open (or run its callback) meanwhile.
-        if let (Some(id), Some(tasks)) = (pending, ctx.host_mut::<TaskRegistry>()) {
-            tasks.take(id);
-        }
+        close_socket(ctx, uid(sid), false);
+    }
+
+    /// `(socketId)` — `socket.resetAndDestroy()`: close with a TCP reset.
+    #[op(coerce, name = "reset")]
+    fn op_reset(ctx: &mut Ctx, sid: f64) {
+        close_socket(ctx, uid(sid), true);
     }
 
     /// `(socketId, on)` — `socket.setNoDelay`. Returns whether it took effect.
@@ -2547,7 +2612,7 @@ mod tcp_bindings {
 
     /// `(host, port, backlog, flags)` — bind a listener (synchronous, like `std`); returns
     /// `{ serverId, address, port, family }` or throws an errno-tagged error (`EADDRINUSE`, …).
-    #[op(coerce, name = "listen")]
+    #[op(coerce, name = "listen", needs(net))]
     fn op_listen(
         ctx: &mut Ctx,
         host: String,
@@ -2609,7 +2674,7 @@ mod tcp_bindings {
         Ok(o)
     }
 
-    #[op(coerce, name = "listenPath")]
+    #[op(coerce, name = "listenPath", needs(net, disk))]
     fn op_listen_path(ctx: &mut Ctx, path: String) -> Result<Value, OpError> {
         #[cfg(unix)]
         {
@@ -2769,7 +2834,7 @@ mod tcp_bindings {
     }
 }
 
-#[lumen_bind::module(name = "__udp")]
+#[lumen_bind::module(name = "__udp", needs(net))]
 mod udp_bindings {
     use super::*;
 

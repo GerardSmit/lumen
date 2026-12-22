@@ -26,7 +26,8 @@ python3 -B scripts/crosstest/crosstest.py gen --lang py --seed 7      # print a 
 `--lang` takes `js`, `py`, `luau`, `gd`, `all` or a comma list. Other options: `--jobs`
 (default: half the CPUs), `--timeout` (seconds per run, default 30), `--configs default,eager`,
 `--no-minimize`, `--no-archive` (keep minimized findings in the work dir), `--per-bucket` and
-`--max-tests` (minimizer effort), `--no-report`.
+`--max-tests` (minimizer effort), `--no-report`. `fuzz` also takes `--chunk` (programs per batch)
+and `--disable class` (leave classes out of the generator); `repro` takes `--diff-lines`.
 
 - `fuzz` generates programs, runs them, groups divergences by signature, minimizes the smallest
   program of each signature and archives it. Program `i` of a run uses seed `seed * 100000 + i`;
@@ -77,7 +78,9 @@ bigints agree), floor and truncating division/modulo through helpers, ASCII stri
 (Luau indexing is shifted), booleans printed as 0/1, comparators and filter predicates that are pure
 (languages call them in different orders), and throws only where a handler is guaranteed.
 Recursion depths per language stay under each reference's stack limit (`DEPTHS`, `CB_DEPTHS`).
-Half of the programs run in checksum mode (as Fuzzlyn does): instead of printing every value, they\nfold outputs and assignments into a running checksum printed after each section, so a divergence is\ncaught near where it happens. Generators/coroutines are emitted for JS, Python and Luau; exceptions for all but GDScript;
+Half of the programs run in checksum mode (as Fuzzlyn does): instead of printing every value, they
+fold outputs and assignments into a running checksum printed after each section, so a divergence is
+caught near where it happens. Generators/coroutines are emitted for JS, Python and Luau; exceptions for all but GDScript;
 closures that see a variable mutated after capture for all but GDScript (its lambdas capture by
 value).
 

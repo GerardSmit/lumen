@@ -1,4 +1,13 @@
+use lumen_js::bytecode::Tier;
 use lumen_js::{Completion, Engine};
+
+/// An engine that runs a generator or async body on a native stack of its own.
+fn native_stacks() -> Engine {
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Interp);
+    engine
+}
+
 #[test]
 fn coroutine_created_views_belong_to_the_driver_registry() {
     let mut engine = Engine::new();
@@ -13,7 +22,7 @@ fn coroutine_created_views_belong_to_the_driver_registry() {
 
 #[test]
 fn parked_coroutine_views_stay_put_until_native_stack_finishes() {
-    let mut engine = Engine::new();
+    let mut engine = native_stacks();
     match engine.eval(r#"
  function* parked(){let root='abcdefgh'.repeat(1024);const view=root.slice(100,200);root=null;globalThis.kept=view;yield view.match(/defghabc/)[0];return view.replace(/def/g,'DEF').slice(10,40);}
  globalThis.generator=parked();generator.next().value;
@@ -75,7 +84,7 @@ fn pooled_coroutines_unregister_views_dropped_on_driver() {
 
 #[test]
 fn awaited_async_native_stack_blocks_compaction_until_resolution() {
-    let mut engine = Engine::new();
+    let mut engine = native_stacks();
     match engine.eval(r#"
  let resolve;globalThis.pending=new Promise(r=>resolve=r);globalThis.resume=resolve;
  async function parked(){with({}){let root='abcdefgh'.repeat(1024);const view=root.slice(100,200);root=null;globalThis.kept=view;await pending;globalThis.result=view.replace(/def/g,'DEF').slice(10,40);}}

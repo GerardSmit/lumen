@@ -8,9 +8,8 @@
 // process.stdout/stderr are streams over that channel, piped to the parent's process streams
 // unless the stdout/stderr options ask for them as worker.stdout/stderr.
 //
-// Honest throws (semantics lumen cannot honor): SHARE_ENV (realms snapshot the env; there is no
-// shared store), unsupported transfer types/resizable buffers, moving a port into another vm
-// context, postMessageToThread.
+// Honest throws (semantics lumen cannot honor): unsupported transfer types/resizable buffers, moving
+// a port into another vm context, postMessageToThread.
 {
   const EventEmitter = __builtins.get("events");
   const pathMod = __builtins.get("path");
@@ -98,6 +97,10 @@
       if (typeof callback === "function") this.once("close", callback);
       if (state.destroyed || state.closing || state.detached) return;
       state.closingLocal = true;
+      if (state.delivering) {
+        // What had arrived before the listener closed the port is still delivered.
+        for (let bytes = ops().poll(state.id); bytes; bytes = ops().poll(state.id)) state.left.push(bytes);
+      }
       ops().close(state.id);
     }
     ref() {
@@ -203,14 +206,19 @@
       if (state.closingLocal || ops().peek(state.id) < 0) closeFromWake(port, state);
       return;
     }
-    const bytes = ops().poll(state.id);
+    const bytes = state.left.length > 0 ? state.left.shift() : ops().poll(state.id);
     if (bytes === false) {
       closeFromWake(port, state);
       return;
     }
     if (bytes === undefined) return;
     ops().wake(state.id);
-    deliver(port, bytes);
+    state.delivering = true;
+    try {
+      deliver(port, bytes);
+    } finally {
+      state.delivering = false;
+    }
   }
   // The side that called close() sees its 'close' first; the peer's follows a turn later.
   function closeFromWake(port, state) {
@@ -286,6 +294,7 @@
     const port = Reflect.construct(NodeEventTarget, [], MessagePort);
     portState.set(port, {
       id, refed: false, started: false, closing: false, closingLocal: false, destroyed: false, detached: false,
+      delivering: false, left: [],
     });
     ops().listen(id, () => onPortWake(port));
     if (hooks && __asyncTracking) __initAsyncResource(port, "MESSAGEPORT");
@@ -502,7 +511,9 @@
     const value = deser(serialized.bytes);
     if (serialized.kind !== "error") return value;
     const Ctor = globalThis[value.constructor] ?? Error;
-    const error = Object.create(Ctor.prototype);
+    const error = Reflect.construct(Error, [], Ctor);
+    // The stack is the one the worker sent, if any.
+    Object.defineProperty(error, "stack", { value: undefined, enumerable: false, writable: true, configurable: true });
     for (const key of Object.keys(value.properties)) {
       const { value: v, enumerable } = value.properties[key];
       const restored = v !== null && typeof v === "object" && kSerializedCause in v ? deserializeError(v[kSerializedCause]) : v;
@@ -585,6 +596,8 @@
   let cwdCounter = null;
   function sharedCwdCounter() {
     if (cwdCounter !== null) return cwdCounter;
+    // --no-harmony-sharedarraybuffer and --no-harmony-atomics take these away.
+    if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined") return undefined;
     cwdCounter = new Int32Array(new SharedArrayBuffer(4));
     if (wt.isMainThread) {
       const chdir = process.chdir;

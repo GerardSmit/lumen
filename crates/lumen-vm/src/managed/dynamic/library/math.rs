@@ -73,7 +73,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::Asin => unary(ctx, args, libm::asin),
         I::Acos => unary(ctx, args, libm::acos),
         I::Atan => unary(ctx, args, libm::atan),
-        I::Exp => unary(ctx, args, libm::exp),
+        I::Exp => unary(ctx, args, |x| ecma_math::exp(x, libm::exp)),
         I::Cbrt => unary(ctx, args, libm::cbrt),
         I::Sinh => unary(ctx, args, libm::sinh),
         I::Cosh => unary(ctx, args, libm::cosh),

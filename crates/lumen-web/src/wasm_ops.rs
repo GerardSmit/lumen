@@ -1,8 +1,9 @@
-//! The native `WebAssembly` namespace: `Module`, `Instance`, `Memory`, `Table`, `Global`, the three
-//! error classes and `validate` / `compile` / `instantiate` (`docs/native-wasm.md`). All wasm
-//! entities live in one shared [`Store`] in OpState; `Memory`, `Table` and `Global` wrappers carry
-//! integer *store addresses*, so entities can be imported and shared across instances
-//! (cross-module linking). Imported JS functions are called back through [`CtxHost`].
+//! The native `WebAssembly` namespace: `Module`, `Instance`, `Memory`, `Table`, `Global`, `Tag`,
+//! `Exception`, the three error classes and `validate` / `compile` / `instantiate`
+//! (`docs/native-wasm.md`). All wasm entities live in one shared [`Store`] in OpState; `Memory`,
+//! `Table`, `Global` and `Tag` wrappers carry integer *store addresses*, so entities can be imported
+//! and shared across instances (cross-module linking). Imported JS functions are called back through
+//! [`CtxHost`].
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -15,19 +16,29 @@ use lumen_host::{Ctx, OpError, Value};
 use crate::define_data;
 use crate::wasm;
 use crate::wasm::exec::{FuncImport, Host, Imports, MemEntity, Store, Val};
+use crate::wasm::exn::Abort;
 use crate::wasm::parse::{Module as Parsed, ValType};
+
+mod exceptions;
+use exceptions::{abort_to_js, js_to_abort, tag_object};
 
 pub(crate) struct WasmStore {
     store: Store,
     /// Imported JS callbacks, indexed by the host id stored in `FuncEntity::Host`.
-    host_funcs: Vec<Value>,
+    host_funcs: Vec<HostFunc>,
     /// Memories JS has seen a `buffer` for: each buffer views the memory's bytes in place.
     bufs: Vec<MemBuf>,
-    /// While wasm runs (and the store is moved out), the memories an import may grow.
-    active_mems: *mut [MemEntity],
     /// The live JS wrapper of each store entity, so one entity has one object identity.
     objects: HashMap<(Kind, usize), WeakValue>,
     sweep_at: usize,
+    /// The address of the `WebAssembly.JSTag` tag (see [`exceptions::js_tag`]).
+    js_tag: Option<usize>,
+}
+
+struct HostFunc {
+    callback: Value,
+    /// Whether the import's whole signature can be converted to and from JS.
+    has_js_form: bool,
 }
 
 impl Default for WasmStore {
@@ -36,9 +47,9 @@ impl Default for WasmStore {
             store: Store::default(),
             host_funcs: Vec::new(),
             bufs: Vec::new(),
-            active_mems: std::ptr::slice_from_raw_parts_mut(std::ptr::null_mut(), 0),
             objects: HashMap::new(),
             sweep_at: 256,
+            js_tag: None,
         }
     }
 }
@@ -49,6 +60,7 @@ enum Kind {
     Memory,
     Table,
     Global,
+    Tag,
 }
 
 #[derive(Clone)]
@@ -103,8 +115,6 @@ fn refresh(ctx: &mut Ctx, mems: &[MemEntity]) {
     }
 }
 
-/// Run `f` on the store (moved out of OpState, so imports can re-enter JS), then refresh the
-/// memory buffers.
 struct SharedMemLock {
     // Drop the guard before its handle so the Arc-backed mutex outlives the guard.
     guard: Option<MutexGuard<'static, Vec<u8>>>,
@@ -168,6 +178,8 @@ impl SharedAccess {
     }
 }
 
+/// Run `f` on the store (moved out of OpState, so imports can re-enter JS), then refresh the
+/// memory buffers.
 fn with_store<R>(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx, &mut Store, &mut SharedAccess) -> R) -> R {
     let mut store = std::mem::take(&mut ctx.host_mut::<WasmStore>().expect("wasm store").store);
     let mut shared = SharedAccess::new(&store);
@@ -180,25 +192,33 @@ fn with_store<R>(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx, &mut Store, &mut Shared
 
 // ---- value conversion -------------------------------------------------------------------------
 
-fn val_to_js(v: Val) -> Value {
+/// Types without a JS form ([`has_js_form`]) never get here.
+fn val_to_js(ctx: &mut Ctx, v: &Val) -> Value {
     match v {
-        Val::I32(x) => Value::Num(x as f64),
-        Val::I64(x) => Value::bigint_from_i64(x),
-        Val::F32(x) => Value::Num(x as f64),
-        Val::F64(x) => Value::Num(x),
-        Val::Ref(_) | Val::V128(_) => Value::Null,
+        Val::I32(x) => Value::Num(*x as f64),
+        Val::I64(x) => Value::bigint_from_i64(*x),
+        Val::F32(x) => Value::Num(*x as f64),
+        Val::F64(x) => Value::Num(*x),
+        Val::Ref(Some(func)) => func_object(ctx, *func as usize).unwrap_or(Value::Null),
+        Val::Extern(value) => value.clone(),
+        Val::Ref(None) | Val::V128(_) | Val::Exn(_) => Value::Null,
     }
 }
 
-/// Whether a signature mentions `v128`, which has no JS representation.
-fn uses_v128(ty: &wasm::parse::FuncType) -> bool {
-    ty.params.iter().chain(&ty.results).any(|&t| t == ValType::V128)
+/// Whether values of type `ty` can be converted to and from JS.
+fn has_js_form(ty: ValType) -> bool {
+    !matches!(ty, ValType::V128 | ValType::ExnRef | ValType::NoExnRef)
 }
 
-const V128_JS: &str = "WebAssembly: v128 values cannot be converted to or from JavaScript";
+fn signature_has_js_form(ty: &wasm::parse::FuncType) -> bool {
+    ty.params.iter().chain(&ty.results).all(|&t| has_js_form(t))
+}
 
-fn js_to_val(ctx: &mut Ctx, v: &Value, ty: ValType) -> Val {
-    match ty {
+const NO_JS_FORM: &str =
+    "WebAssembly: v128 and exnref values cannot be converted to or from JavaScript";
+
+fn js_to_val(ctx: &mut Ctx, v: &Value, ty: ValType) -> OpResult<Val> {
+    Ok(match ty {
         ValType::I32 => Val::I32(lumen_common::float::trunc_i32_wrapping(
             ctx.coerce_number(v).unwrap_or(0.0),
         )),
@@ -208,18 +228,28 @@ fn js_to_val(ctx: &mut Ctx, v: &Value, ty: ValType) -> Val {
         ),
         ValType::F32 => Val::F32(ctx.coerce_number(v).unwrap_or(0.0) as f32),
         ValType::F64 => Val::F64(ctx.coerce_number(v).unwrap_or(0.0)),
-        ValType::V128 => Val::V128([0, 0]),
-        ValType::FuncRef | ValType::ExternRef | ValType::AnyRef | ValType::EqRef => Val::Ref(None),
-    }
+        ValType::V128 | ValType::ExnRef | ValType::NoExnRef => return Err(type_error(NO_JS_FORM)),
+        ValType::FuncRef => match v {
+            Value::Null => Val::Ref(None),
+            function => {
+                let addr = func_addr_of(ctx, function).ok_or_else(|| {
+                    type_error("WebAssembly: a function-typed object is expected for a funcref")
+                })?;
+                Val::Ref(Some(addr as u32))
+            }
+        },
+        ValType::ExternRef | ValType::AnyRef | ValType::EqRef => match v {
+            Value::Null => Val::Ref(None),
+            value => Val::Extern(value.clone()),
+        },
+    })
 }
 
 // ---- host bridge ------------------------------------------------------------------------------
 
 struct CtxHost<'a> {
     ctx: &'a mut Ctx,
-    host_funcs: &'a [Value],
     shared: &'a mut SharedAccess,
-    error: Option<Value>,
 }
 
 impl Host for CtxHost<'_> {
@@ -228,19 +258,19 @@ impl Host for CtxHost<'_> {
         id: usize,
         args: &[Val],
         results: &[ValType],
-        mems: &mut [MemEntity],
-    ) -> Result<Vec<Val>, String> {
+        store: &mut Store,
+    ) -> Result<Vec<Val>, Abort> {
         self.shared.suspend();
-        refresh(self.ctx, mems);
+        refresh(self.ctx, &store.memories);
+        // The callback finds the store in its usual place, so it can use every entity and call back
+        // into wasm.
         let ws = self.ctx.host_mut::<WasmStore>().expect("wasm store");
-        let prev = std::mem::replace(&mut ws.active_mems, mems);
+        std::mem::swap(&mut ws.store, store);
         let r = self.call_js(id, args, results);
-        self.ctx
-            .host_mut::<WasmStore>()
-            .expect("wasm store")
-            .active_mems = prev;
+        let ws = self.ctx.host_mut::<WasmStore>().expect("wasm store");
+        std::mem::swap(&mut ws.store, store);
         self.shared.resume();
-        r
+        r.map_err(|error| js_to_abort(self.ctx, error))
     }
 
     fn before_memory_grow(&mut self) {
@@ -258,27 +288,20 @@ impl CtxHost<'_> {
         id: usize,
         args: &[Val],
         results: &[ValType],
-    ) -> Result<Vec<Val>, String> {
-        let callback = self
-            .host_funcs
-            .get(id)
-            .cloned()
-            .ok_or("wasm: bad import id")?;
-        if args.iter().any(|v| matches!(v, Val::V128(_))) || results.contains(&ValType::V128) {
-            self.error = Some(type_error(V128_JS).to_value(self.ctx));
-            return Err("wasm: v128 crossed into an imported function".into());
-        }
-        let js_args: Vec<Value> = args.iter().map(|v| val_to_js(*v)).collect();
-        let ret = match self.ctx.invoke(callback, Value::Undefined, &js_args) {
-            Ok(v) => v,
-            Err(e) => {
-                self.error = Some(e);
-                return Err("wasm: imported function threw".into());
-            }
+    ) -> Result<Vec<Val>, Value> {
+        let ws = self.ctx.host_mut::<WasmStore>().expect("wasm store");
+        let callback = ws.host_funcs.get(id).map(|f| (f.callback.clone(), f.has_js_form));
+        let Some((callback, true)) = callback else {
+            return Err(type_error(NO_JS_FORM).to_value(self.ctx));
+        };
+        let js_args: Vec<Value> = args.iter().map(|v| val_to_js(self.ctx, v)).collect();
+        let ret = self.ctx.invoke(callback, Value::Undefined, &js_args)?;
+        let convert = |ctx: &mut Ctx, value: &Value, ty| {
+            js_to_val(ctx, value, ty).map_err(|error| error.to_value(ctx))
         };
         match results.len() {
             0 => Ok(vec![]),
-            1 => Ok(vec![js_to_val(self.ctx, &ret, results[0])]),
+            1 => Ok(vec![convert(self.ctx, &ret, results[0])?]),
             _ => {
                 let mut out = Vec::with_capacity(results.len());
                 for (i, &ty) in results.iter().enumerate() {
@@ -286,7 +309,7 @@ impl CtxHost<'_> {
                         .ctx
                         .get_member(&ret, &i.to_string())
                         .unwrap_or(Value::Undefined);
-                    out.push(js_to_val(self.ctx, &el, ty));
+                    out.push(convert(self.ctx, &el, ty)?);
                 }
                 Ok(out)
             }
@@ -294,25 +317,14 @@ impl CtxHost<'_> {
     }
 }
 
-/// Run store function `func_addr`, moving the store (and host callbacks) out of OpState so the
-/// interpreter can borrow them mutably while `CtxHost` re-enters JS for imports; then move back.
+/// Run store function `func_addr`, moving the store out of OpState so the interpreter can borrow it
+/// mutably while `CtxHost` re-enters JS for imports; then move back.
 fn run_func(ctx: &mut Ctx, func_addr: usize, args: Vec<Val>) -> Result<Vec<Val>, Value> {
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
-    let host_funcs = std::mem::take(&mut ws.host_funcs);
-    let (result, host_err) = with_store(ctx, |ctx, store, shared| {
-        let mut host = CtxHost {
-            ctx,
-            host_funcs: &host_funcs,
-            shared,
-            error: None,
-        };
-        let r = store.invoke(func_addr, args, &mut host, 0);
-        (r, host.error)
-    });
-    ctx.host_mut::<WasmStore>().expect("wasm store").host_funcs = host_funcs;
-    result.map_err(|msg| host_err.unwrap_or_else(|| error_value(ctx, api::RuntimeError, &msg)))
+    with_store(ctx, |ctx, store, shared| {
+        store.invoke(func_addr, args, &mut CtxHost { ctx, shared }, 0)
+    })
+    .map_err(|abort| abort_to_js(ctx, abort))
 }
-
 
 // ---- JS API support ---------------------------------------------------------------------------
 
@@ -442,7 +454,8 @@ fn addr_of<T: lumen_bind::Class>(ctx: &Ctx, value: &Value, read: fn(&T) -> usize
 
 /// The store function `func_addr` as a native JS function: arguments convert straight from the
 /// call, a single result comes back as a value (none: `undefined`, several: an array), and traps
-/// throw `WebAssembly.RuntimeError`. One function object per address while it is alive.
+/// throw `WebAssembly.RuntimeError`, uncaught exceptions their JS value. One function object per
+/// address while it is alive.
 fn func_object(ctx: &mut Ctx, func_addr: usize) -> OpResult<Value> {
     if let Some(existing) = weak_lookup(ctx, Kind::Func, func_addr) {
         return Ok(existing);
@@ -455,23 +468,24 @@ fn func_object(ctx: &mut Ctx, func_addr: usize) -> OpResult<Value> {
         }
     };
     let arity = ty.params.len();
-    let vector = uses_v128(&ty);
+    let convertible = signature_has_js_form(&ty);
     let f = move |ctx: &mut Ctx, _this: Value, args: &[Value]| -> Result<Value, Value> {
-        if vector {
-            return Err(type_error(V128_JS).to_value(ctx));
+        if !convertible {
+            return Err(type_error(NO_JS_FORM).to_value(ctx));
         }
         let vals = ty
             .params
             .iter()
             .enumerate()
             .map(|(i, &t)| js_to_val(ctx, args.get(i).unwrap_or(&Value::Undefined), t))
-            .collect();
+            .collect::<OpResult<_>>()
+            .map_err(|error| error.to_value(ctx))?;
         let results = run_func(ctx, func_addr, vals)?;
-        Ok(match results.len() {
-            0 => Value::Undefined,
-            1 => val_to_js(results[0]),
-            _ => {
-                let js = results.into_iter().map(val_to_js).collect();
+        Ok(match results.as_slice() {
+            [] => Value::Undefined,
+            [result] => val_to_js(ctx, result),
+            results => {
+                let js = results.iter().map(|v| val_to_js(ctx, v)).collect();
                 ctx.make_array(js)
             }
         })
@@ -714,26 +728,18 @@ fn new_global(ctx: &mut Ctx, descriptor: &Value, value: &Value) -> OpResult<usiz
         Value::Undefined => Value::Num(0.0),
         value => value.clone(),
     };
-    let val = js_to_val(ctx, &initial, ty);
+    let val = js_to_val(ctx, &initial, ty)?;
     let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
-    Ok(ws.store.alloc_global(val, mutable))
+    Ok(ws.store.alloc_global(ty, val, mutable))
 }
 
-/// A callback can request the *first* view of an imported memory, or grow it,
-/// while the store is out of OpState. Both operations use the same live slice.
-/// The operation may update the buffer cache and must not invoke guest code.
+/// Run `op` on the store's memories, moved out of OpState so `op` can also use the context. It may
+/// update the buffer cache and must not invoke guest code.
 fn with_memories<T>(
     ctx: &mut Ctx,
-    addr: usize,
     op: impl FnOnce(&mut Ctx, &mut [MemEntity]) -> OpResult<T>,
 ) -> OpResult<T> {
     let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
-    let active = ws.active_mems;
-    if !active.is_null() && addr >= ws.store.memories.len() {
-        // SAFETY: CtxHost::call_host sets active_mems only during the JS
-        // callback. The suspended interpreter borrows no memory until it returns.
-        return op(ctx, unsafe { &mut *active });
-    }
     let mut store = std::mem::take(&mut ws.store);
     let result = op(ctx, &mut store.memories);
     ctx.host_mut::<WasmStore>().expect("wasm store").store = store;
@@ -745,7 +751,7 @@ fn memory_buffer(ctx: &mut Ctx, addr: usize) -> OpResult<Value> {
     if let Some(b) = ws.bufs.iter().find(|b| b.addr == addr) {
         return Ok(b.buf.clone());
     }
-    with_memories(ctx, addr, |ctx, mems| match mems.get(addr) {
+    with_memories(ctx, |ctx, mems| match mems.get(addr) {
         Some(m) => {
             let (buf, shared) = if let Some(handle) = m
                 .bytes
@@ -769,16 +775,14 @@ fn memory_buffer(ctx: &mut Ctx, addr: usize) -> OpResult<Value> {
     })
 }
 
-/// The previous page count, or `-1` when the memory cannot grow by `delta` pages. Works from
-/// inside an import too (the memories are reached through `active_mems` while the store is moved
-/// out).
+/// The previous page count, or `-1` when the memory cannot grow by `delta` pages.
 fn memory_grow(ctx: &mut Ctx, addr: usize, delta: f64) -> OpResult<f64> {
     let delta = if (0.0..=MAX_PAGES).contains(&delta) {
         delta as i32
     } else {
         -1
     };
-    with_memories(ctx, addr, |ctx, mems| {
+    with_memories(ctx, |ctx, mems| {
         let Some(m) = mems.get_mut(addr) else {
             return Err(OpError::error("wasm: bad memory address"));
         };
@@ -827,28 +831,22 @@ fn table_size(ctx: &mut Ctx, addr: usize) -> f64 {
 }
 
 fn global_get(ctx: &mut Ctx, addr: usize) -> OpResult<Value> {
-    let v = ctx
+    let (ty, v) = ctx
         .host_mut::<WasmStore>()
         .and_then(|ws| ws.store.globals.get(addr))
-        .map(|g| g.get())
+        .map(|g| (g.ty(), g.get()))
         .ok_or_else(|| OpError::error("wasm: bad global address"))?;
-    if matches!(v, Val::V128(_)) {
-        return Err(type_error(V128_JS));
+    if !has_js_form(ty) {
+        return Err(type_error(NO_JS_FORM));
     }
-    Ok(val_to_js(v))
+    Ok(val_to_js(ctx, &v))
 }
 
 fn global_set(ctx: &mut Ctx, addr: usize, raw: &Value) -> OpResult<()> {
     let ty = {
         let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
         match ws.store.globals.get(addr) {
-            Some(g) => match g.ty() {
-                ValType::I64 => ValType::I64,
-                ValType::F32 => ValType::F32,
-                ValType::F64 => ValType::F64,
-                ValType::V128 => return Err(type_error(V128_JS)),
-                _ => ValType::I32,
-            },
+            Some(g) => g.ty(),
             None => return Err(OpError::error("wasm: bad global address")),
         }
     };
@@ -859,7 +857,7 @@ fn global_set(ctx: &mut Ctx, addr: usize, raw: &Value) -> OpResult<()> {
     {
         return Err(type_error("Can't set the value of an immutable global."));
     }
-    let val = js_to_val(ctx, raw, ty);
+    let val = js_to_val(ctx, raw, ty)?;
     if let Some(g) = ctx
         .host_mut::<WasmStore>()
         .and_then(|ws| ws.store.globals.get_mut(addr))
@@ -896,6 +894,7 @@ enum Resolved {
     Mem(usize),
     Table(usize),
     Global(usize),
+    Tag(usize),
 }
 
 fn resolve_imports(
@@ -977,9 +976,15 @@ fn resolve_imports(
                             "global import must be a number, valid Wasm reference, or WebAssembly.Global object",
                         ));
                     }
-                    let val = js_to_val(ctx, &value, global_type.val);
+                    let val = js_to_val(ctx, &value, global_type.val)?;
                     let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
-                    Resolved::Global(ws.store.alloc_global(val, false))
+                    Resolved::Global(ws.store.alloc_global(global_type.val, val, false))
+                }
+            }
+            wasm::ImportKind::Tag(_) => {
+                match addr_of::<api::TagObject>(ctx, &value, |t| t.addr) {
+                    Some(addr) => Resolved::Tag(addr),
+                    None => return Err(fail(ctx, "tag import requires a WebAssembly.Tag")),
                 }
             }
         });
@@ -998,13 +1003,17 @@ fn link(ctx: &mut Ctx, module: Rc<Parsed>, imports: Option<Value>) -> OpResult<V
             match entry {
                 Resolved::Func(f, ty) => {
                     let id = ws.host_funcs.len();
-                    ws.host_funcs.push(f);
+                    ws.host_funcs.push(HostFunc {
+                        callback: f,
+                        has_js_form: signature_has_js_form(&ty),
+                    });
                     linked.funcs.push(FuncImport::Host(id, ty));
                 }
                 Resolved::Exported(addr) => linked.funcs.push(FuncImport::Store(addr)),
                 Resolved::Mem(addr) => linked.mem_addr = Some(addr),
                 Resolved::Table(addr) => linked.table_addr = Some(addr),
                 Resolved::Global(addr) => linked.global_addrs.push(addr),
+                Resolved::Tag(addr) => linked.tag_addrs.push(addr),
             }
         }
         linked
@@ -1045,6 +1054,7 @@ fn link(ctx: &mut Ctx, module: Rc<Parsed>, imports: Option<Value>) -> OpResult<V
             wasm::ExportKind::Memory => memory_object(ctx, addr),
             wasm::ExportKind::Table => table_object(ctx, addr),
             wasm::ExportKind::Global => global_object(ctx, addr),
+            wasm::ExportKind::Tag => tag_object(ctx, addr),
         };
         define_data(ctx, &exports, &name, value, true, true, true).map_err(thrown)?;
     }
@@ -1114,6 +1124,20 @@ pub(crate) mod api {
     #[class(name = "Global", hint(js(webidl, invalid_this)))]
     pub struct GlobalObject {
         pub(super) addr: usize,
+    }
+
+    #[class(name = "Tag", hint(js(webidl, invalid_this)))]
+    pub struct TagObject {
+        pub(super) addr: usize,
+    }
+
+    #[class(name = "Exception", hint(js(webidl, invalid_this)))]
+    pub struct ExceptionObject {
+        /// The store address of its tag.
+        pub(super) tag: usize,
+        pub(super) args: Rc<[Val]>,
+        /// The stack trace, when the constructor was asked for one.
+        pub(super) stack: Option<Value>,
     }
 
     #[class(name = "CompileError", hint(js(error)))]
@@ -1286,6 +1310,45 @@ pub(crate) mod api {
     }
 
     #[methods]
+    impl TagObject {
+        #[constructor]
+        fn constructor(ctx: &mut Ctx, descriptor: Value) -> OpResult<Tracked<TagObject>> {
+            let addr = exceptions::new_tag(ctx, &descriptor)?;
+            Ok(Tracked {
+                value: TagObject { addr },
+                kind: Kind::Tag,
+                addr,
+            })
+        }
+    }
+
+    #[methods]
+    impl ExceptionObject {
+        #[constructor]
+        fn constructor(
+            ctx: &mut Ctx,
+            tag: &TagObject,
+            #[default(Value::Undefined)] payload: Value,
+            #[default(Value::Undefined)] options: Value,
+        ) -> OpResult<exceptions::NewException> {
+            exceptions::new_exception(ctx, tag.addr, &payload, &options)
+        }
+
+        fn is(&self, tag: &TagObject) -> bool {
+            self.tag == tag.addr
+        }
+
+        fn get_arg(&self, ctx: &mut Ctx, tag: &TagObject, index: Value) -> OpResult<Value> {
+            exceptions::exception_arg(ctx, self, tag.addr, &index)
+        }
+
+        #[getter]
+        fn stack(&self) -> Value {
+            self.stack.clone().unwrap_or(Value::Undefined)
+        }
+    }
+
+    #[methods]
     impl CompileError {
         #[constructor]
         fn constructor(
@@ -1320,7 +1383,11 @@ pub(crate) mod api {
 
     /// The error classes' prototypes carry `name` and an empty `message`, as native errors do.
     #[init]
-    fn init(ctx: &mut Ctx, _namespace: &Value) -> OpResult<()> {
+    fn init(ctx: &mut Ctx, namespace: &Value) -> OpResult<()> {
+        let js_tag = exceptions::js_tag(ctx);
+        let js_tag = tag_object(ctx, js_tag);
+        define_data(ctx, namespace, "JSTag", js_tag, false, false, true).map_err(thrown)?;
+        exceptions::qualify_string_tags(ctx)?;
         for (constructor, name) in [
             (ctx.class_constructor::<CompileError>(), "CompileError"),
             (ctx.class_constructor::<LinkError>(), "LinkError"),

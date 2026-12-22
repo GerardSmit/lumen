@@ -11,7 +11,7 @@
 pub(crate) mod emit;
 mod ext;
 pub(crate) mod lang;
-#[cfg(feature = "jit")]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
 mod native_call;
 mod translate;
 
@@ -331,7 +331,7 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
 }
 
 pub(crate) use lang::strict_equals;
-pub(crate) use translate::{ext as extension, Data, IrFunction, Mark, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+pub(crate) use translate::{ext as extension, Data, IrFunction, Mark, OwnKey, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 
 impl State {
     /// The environment of the innermost frame.
@@ -375,7 +375,8 @@ impl<I: Iterator> ExactSizeIterator for ExactLen<I> {}
 /// chunk translated. `None`: the call takes the engine's call path (`Interp::call`).
 #[inline]
 pub(crate) fn direct_closure(o: &crate::value::Gc) -> Option<&Closure<JsLang>> {
-    let b = o.try_borrow().ok()?;
+    // SAFETY: what a call runs changes only while nothing calls it.
+    let b = unsafe { o.try_borrow_unguarded() }.ok()?;
     let crate::value::Callable::User(u) = &b.call else {
         return None;
     };
@@ -425,7 +426,8 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
     };
     // Derived constructors must enter through [[Construct]] and complete
     // in run_frame, never through an ordinary call or an inline allocation.
-    if chunk.is_derived() {
+    // A suspending body needs its own thread.
+    if chunk.is_derived() || u.func.is_generator || u.func.is_async {
         return None;
     }
     let c = chunk.shared.get()?.as_deref()? as *const Closure<JsLang>;
@@ -444,7 +446,7 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
 /// is empty) was set up by its caller.
 pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) -> Result<(), Abrupt> {
     use crate::interpreter::frames::{NO_SITE, SITE_PC};
-    use translate::{FN_ARROW, FN_PLAIN, FN_STRICT};
+    use translate::{FN_ARROW, FN_STRICT};
     let fo = match th.slot(at.func) {
         Value::Obj(o) => o as *const crate::value::Gc,
         _ => return Ok(()),
@@ -466,7 +468,7 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     // SAFETY: the chunk owns the callee's prototype, alive while its frame is.
     let data = unsafe { &*data };
     // A bitwise copy of the callee's environment, owning no count: the function object keeps it.
-    let env0 = {
+    let (env0, reflected) = {
         let b = fo.borrow();
         let crate::value::Callable::User(u) = &b.call else {
             unreachable!("a direct callee is a compiled function")
@@ -475,7 +477,7 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
             data.fn_flags.set(fn_flags_of(u, data.chunk()));
         }
         // SAFETY: see above; never dropped.
-        std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&u.env) })
+        (std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&u.env) }), super::reflect::records(&u.func))
     };
     let flags = data.fn_flags.get();
     let (strict, arrow) = (flags & FN_STRICT != 0, flags & FN_ARROW != 0);
@@ -544,6 +546,9 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     let (base, nargs, np, ns) = (at.base, at.nargs, chunk.n_params, chunk.n_slots);
     let args = th.window_mut(base, base + nargs.max(ns + 1));
     let env = env0;
+    if reflected {
+        super::reflect::stash_arguments(i, &args[..nargs]);
+    }
     // The parameters of code that Lumen IR wrote are no bindings that the object could alias.
     let args_obj = chunk.arguments_slot.map(|_| i.make_compiled_arguments_unaliased(&args[..nargs]));
     let rest = chunk.rest_slot.is_some();
@@ -618,24 +623,62 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
     leave_state(i, bits, nt);
 }
 
+/// [`Lang::TAIL_NEST`](lumen_vm::bytecode::Lang::TAIL_NEST) for JS: small enough for that many
+/// native frames to fit the 2 MB stack of a Rust test thread.
+pub(crate) const TAIL_NEST: u32 = 96;
+
+/// [`Lang::tail_start`](lumen_vm::bytecode::Lang::tail_start) for JS: each callback from native code
+/// runs on a thread of its own, so what may wait there is a share of the depth that is left.
+#[inline]
+pub(crate) fn tail_start(i: &Interp) -> u32 {
+    TAIL_NEST.saturating_sub(i.max_depth.saturating_sub(i.depth) / 64)
+}
+
 /// [`Lang::tail_call_ok`](lumen_vm::bytecode::Lang::tail_call_ok) for JS: a `[[Construct]]`
 /// frame keeps its instance to return, so a tail call does not replace it.
 #[inline]
 pub(crate) fn tail_call_ok(i: &Interp) -> bool {
-    i.vm_shared.frames.last().is_none_or(|f| f.bits & F_CONSTRUCT == 0)
+    crate::tail_calls_enabled() && i.vm_shared.frames.last().is_none_or(|f| f.bits & F_CONSTRUCT == 0)
+}
+
+/// [`Lang::tail_leaves`](lumen_vm::bytecode::Lang::tail_leaves) for JS: whether `callee` is a
+/// function that would otherwise nest another run. Only `Interp::call`, which runs root frames,
+/// looks for a call that is left to it; a callback's frame ([`call_direct`]) is a direct one.
+pub(crate) fn tail_leaves(i: &Interp, callee: &Value) -> bool {
+    let Value::Obj(o) = callee else { return false };
+    i.tco_ok
+        && !in_direct_frame(i)
+        && crate::tail_calls_enabled()
+        && matches!(o.borrow().call, crate::value::Callable::User(_))
+        && direct_closure(o).is_none()
+}
+
+/// [`Lang::tail_leave`](lumen_vm::bytecode::Lang::tail_leave) for JS: `Interp::call` makes the call once
+/// this frame is gone.
+pub(crate) fn tail_leave(i: &mut Interp, th: &mut JsThread, func: usize, nargs: usize) {
+    let args = (func + 1..func + 1 + nargs).map(|k| th.slot(k).clone()).collect();
+    i.pending_tail = Some(Box::new((th.slot(func).clone(), th.slot(func - 1).clone(), args)));
 }
 
 /// [`Lang::frame_tail`](lumen_vm::bytecode::Lang::frame_tail) for JS: [`enter_direct`], then the
-/// new frame takes over what the replaced direct frame saved of its caller, and that frame's
-/// records go. A replaced root frame stays: its caller set it up and takes it down.
+/// replaced frame is dropped ([`drop_below`]).
 pub(crate) fn tail_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) -> Result<(), Abrupt> {
-    let before = i.vm_shared.frames.len();
     enter_direct(i, th, at)?;
+    drop_below(i);
+    Ok(())
+}
+
+/// The innermost frame takes over what the direct frame below it saved of its caller, and that
+/// frame's records go. A root frame keeps them: its caller set it up and takes it down. False,
+/// with nothing changed, for the frame of a `[[Construct]]`, which returns its instance.
+pub(crate) fn drop_below(i: &mut Interp) -> bool {
     let frames = &mut i.vm_shared.frames;
-    if frames.len() != before + 1 || before == 0 || frames[before - 1].bits & F_DIRECT == 0 {
-        return Ok(());
+    let Some(below) = frames.len().checked_sub(2) else { return true };
+    let bits = frames[below].bits;
+    if bits & F_DIRECT == 0 || bits & F_CONSTRUCT != 0 {
+        return bits & F_CONSTRUCT == 0;
     }
-    let mut old = frames.remove(before - 1);
+    let mut old = frames.remove(below);
     const SAVED: u8 = F_CTOR | F_STRICT | F_TCO | F_FIELD_INIT | F_AGB;
     let new = frames.last_mut().expect("the entered frame");
     new.bits = (new.bits & !SAVED) | (old.bits & SAVED);
@@ -651,7 +694,7 @@ pub(crate) fn tail_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) -> 
         i.fn_frames[n - 2].caller_site = gone.caller_site;
     }
     i.depth -= 1;
-    Ok(())
+    true
 }
 
 #[inline]

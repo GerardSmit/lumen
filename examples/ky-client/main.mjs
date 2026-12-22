@@ -1,4 +1,4 @@
-// ky is a tiny HTTP client built on fetch. lumen ships fetch (http only), so ky runs unmodified.
+// ky is a tiny HTTP client built on fetch. lumen ships fetch, so ky runs unmodified.
 // To keep the demo self-contained we spin up a local node:http server and call it with ky.
 import { createServer } from 'node:http';
 import ky from 'ky';

@@ -98,9 +98,9 @@ impl<T: Copy, const SETS: usize, const WAYS: usize> FieldCache<T, SETS, WAYS> {
         })
     }
 
-    pub fn insert_field(&mut self, shape: u32, name: &Rc<str>, target: T) {
+    pub fn insert_field(&mut self, shape: u32, name: &str, target: T) {
         if let Some(selector) = Self::field_selector(shape, name) {
-            self.insert(selector, (shape, name.clone()), target);
+            self.insert(selector, (shape, name.into()), target);
         }
     }
 }
@@ -122,8 +122,8 @@ mod tests {
         assert_eq!(cache.get_field(3, &same_text), Some(17));
         assert_eq!(cache.get_field(3, "xy"), None);
         assert_eq!(cache.get_field(4, "x"), None);
-        cache.insert_field(3, &"xy".into(), 18);
-        cache.insert_field(4, &"x".into(), 19);
+        cache.insert_field(3, "xy", 18);
+        cache.insert_field(4, "x", 19);
         assert!(old.upgrade().is_none());
         assert_eq!(cache.get_field(3, "x"), None);
         assert_eq!(cache.get_field(3, "xy"), Some(18));

@@ -390,7 +390,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, words: &[Word]) {
         let t = func.terminator(from).expect("a predecessor ends in a branch");
         func.insts[t.index()].for_each_successor_mut(|c| {
             if c.block == to {
-                c.args.extend_from_slice(args);
+                c.args.extend(args.iter().copied());
             }
         });
     };
@@ -504,7 +504,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, words: &[Word]) {
     for (b, slot) in leaving {
         let t = func.terminator(b).expect("a loop block ends in a branch");
         let e = func.create_block();
-        let to = std::mem::replace(func.insts[t.index()].successor_mut(slot), BlockCall { block: e, args: vec![] });
+        let to = std::mem::replace(func.insts[t.index()].successor_mut(slot), BlockCall { block: e, args: ValueList::new() });
         func.blocks[e.index()].cold = func.blocks[to.block.index()].cold;
         for (k, w) in words.iter().enumerate() {
             let i = func.make_inst(InstData::Store {

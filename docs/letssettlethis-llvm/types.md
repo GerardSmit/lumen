@@ -1,5 +1,7 @@
 # Type propagation in Let's Settle This
 
+This is a record of one review of type propagation. Its counts and IR excerpts belong to the builds named beside them, not to the current code.
+
 The Studio entry is an ES2020 JavaScript bundle. Its original TypeScript annotations are gone before Lumen reads it. Two inputs to specialization remain available today. The shared IR proves facts from executed operations, and compiled code can check the types of dynamic values before using them. Both approaches also work for the headless simulation.
 
 The clearest case in this review is a counter initialized to a numeric constant and advanced with `++` or `--`. The shared optimizer already proves its type. This change carries that proof into LLVM's numeric loop and function lowering. A coordinate read such as `p.x` needs a different proof, since a plain object can change between reads.
@@ -274,7 +276,7 @@ One separate v2 language-compatibility check is `Math.imul(-1, 1) >>> Math.imul(
 ### Reuse existing conversions and machine operations
 
 1. [`trunc_i32_wrapping`](../../crates/lumen-common/src/float/truncate.rs) is the numerical reference. It truncates toward zero and keeps the low 32 bits. Both signs of zero, NaN and infinities become zero. Large finite values may retain low bits even beyond 2^63. Use the same conversion for constants. The final multiplier 2,221,713,035 exceeds signed 32-bit maximum. Saturating it changes the terrain.
-2. The live [`emit::wrapping_i32`](../../crates/lumen-vm/src/bytecode/jit/emit.rs) and `emit::bits_op` factor out the [JIT integer path](../../crates/lumen-vm/src/bytecode/jit/translate.rs). The v2 snapshot already has `ConvOp::ToJsInt32` and its [LLVM lowering](../../crates/lumen-llvm/src/lower/math.rs). The live helper first recovers exact [signed or unsigned I32 round trips](../../crates/lumen-codegen/src/ir.rs). It uses signed I64 conversion only below magnitude 2^63 and the full operation otherwise. An unchecked out-of-range LLVM `fptosi` can produce poison.
+2. The live [`emit::wrapping_i32`](../../crates/lumen-vm/src/bytecode/jit/emit.rs) and `emit::bits_op` factor out the [JIT integer path](../../crates/lumen-vm/src/bytecode/jit/translate.rs). The v2 snapshot already has `ConvOp::ToInt32Modulo` and its [LLVM lowering](../../crates/lumen-llvm/src/lower/math.rs). The live helper first recovers exact [signed or unsigned I32 round trips](../../crates/lumen-codegen/src/ir.rs). It uses signed I64 conversion only below magnitude 2^63 and the full operation otherwise. An unchecked out-of-range LLVM `fptosi` can produce poison.
 3. Use an existing `INT32` word directly. For a wide integer on a coercing path, the runtime converts to double first. Beyond the exact range this can change low bits. Preserve that conversion or fall back. Keep the low word in SSA where no observer needs the original tagged value.
 4. Reuse `Bxor`, `Bor`, `Band`, `Ishl`, `Sshr` and `Ushr`. LLVM lowering masks the shift count by the machine width minus one, so an I32 operation masks by 31. `>>> 0` must still produce an unsigned double on the JS coercing path, and `| 0` must produce a signed one. Neither is a general identity operation. Converting the integer zero back yields positive zero.
 

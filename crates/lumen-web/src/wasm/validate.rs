@@ -20,6 +20,8 @@ struct Env<'m> {
     funcs: Vec<&'m FuncType>,
     tables: Vec<TableType>,
     globals: Vec<GlobalType>,
+    /// The parameter types of each exception tag.
+    tags: Vec<&'m [ValType]>,
     mems: usize,
     data_count: Option<u32>,
 }
@@ -28,6 +30,7 @@ pub fn module(m: &Module, data_count: Option<u32>) -> R<()> {
     let mut funcs = Vec::new();
     let mut tables = Vec::new();
     let mut globals = Vec::new();
+    let mut tags = Vec::new();
     let mut mems = 0;
     for imp in &m.imports {
         match &imp.kind {
@@ -35,10 +38,14 @@ pub fn module(m: &Module, data_count: Option<u32>) -> R<()> {
             ImportKind::Table(t) => tables.push(*t),
             ImportKind::Memory(_) => mems += 1,
             ImportKind::Global(g) => globals.push(*g),
+            ImportKind::Tag(t) => tags.push(tag_params(m, *t)?),
         }
     }
     for &t in &m.func_types {
         funcs.push(ty(m, t)?);
+    }
+    for &t in &m.tags {
+        tags.push(tag_params(m, t)?);
     }
     tables.extend(m.tables.iter().copied());
     mems += m.memories.len();
@@ -50,6 +57,7 @@ pub fn module(m: &Module, data_count: Option<u32>) -> R<()> {
         funcs,
         tables,
         globals,
+        tags,
         mems,
         data_count,
     };
@@ -69,6 +77,7 @@ pub fn module(m: &Module, data_count: Option<u32>) -> R<()> {
             ExportKind::Table => env.tables.len(),
             ExportKind::Memory => env.mems,
             ExportKind::Global => env.globals.len(),
+            ExportKind::Tag => env.tags.len(),
         };
         if e.index as usize >= len {
             return Err(format!("wasm: export {:?} index out of range", e.name));
@@ -126,36 +135,19 @@ fn ty(m: &Module, t: u32) -> R<&FuncType> {
         .ok_or_else(|| "wasm: type index out of range".into())
 }
 
-fn is_ref(t: ValType) -> bool {
-    matches!(
-        t,
-        ValType::FuncRef | ValType::ExternRef | ValType::AnyRef | ValType::EqRef
-    )
+/// The parameter types of a tag of type `t`, which has no results.
+fn tag_params(m: &Module, t: u32) -> R<&[ValType]> {
+    let t = ty(m, t)?;
+    if !t.results.is_empty() {
+        return Err("wasm: a tag type must have no results".into());
+    }
+    Ok(&t.params)
 }
 
 fn ref_type(b: u8) -> R<ValType> {
-    match b {
-        0x70 => Ok(ValType::FuncRef),
-        0x6f => Ok(ValType::ExternRef),
-        0x6e => Ok(ValType::AnyRef),
-        0x6d => Ok(ValType::EqRef),
-        _ => Err(format!("wasm: bad reference type 0x{b:x}")),
-    }
-}
-
-fn val_type(b: u8) -> Option<ValType> {
-    Some(match b {
-        0x7f => ValType::I32,
-        0x7e => ValType::I64,
-        0x7d => ValType::F32,
-        0x7c => ValType::F64,
-        0x7b => ValType::V128,
-        0x70 => ValType::FuncRef,
-        0x6f => ValType::ExternRef,
-        0x6e => ValType::AnyRef,
-        0x6d => ValType::EqRef,
-        _ => return None,
-    })
+    ValType::from_byte(b)
+        .filter(|t| t.is_ref())
+        .ok_or_else(|| format!("wasm: bad reference type 0x{b:x}"))
 }
 
 impl Env<'_> {
@@ -279,7 +271,7 @@ impl<'e, 'm> Func<'e, 'm> {
     fn pop(&mut self, want: ValType) -> R<Option<ValType>> {
         let got = self.pop_any()?;
         match got {
-            Some(t) if t != want => mismatch(),
+            Some(t) if !t.matches(want) => mismatch(),
             _ => Ok(got),
         }
     }
@@ -348,7 +340,7 @@ impl<'e, 'm> Func<'e, 'm> {
             r.pos += 1;
             return Ok((vec![], vec![]));
         }
-        if let Some(t) = val_type(b) {
+        if let Some(t) = ValType::from_byte(b) {
             r.pos += 1;
             return Ok((vec![], vec![t]));
         }
@@ -379,6 +371,41 @@ impl<'e, 'm> Func<'e, 'm> {
             .get(i as usize)
             .ok_or("wasm: table index out of range")?
             .elem)
+    }
+    fn tag(&self, i: u32) -> R<&'m [ValType]> {
+        self.env
+            .tags
+            .get(i as usize)
+            .copied()
+            .ok_or_else(|| "wasm: tag index out of range".into())
+    }
+    /// One `try_table` clause: what it catches must match the label it branches to. The label is
+    /// resolved outside the `try_table`.
+    fn table_clause(&self, r: &mut Reader) -> R<()> {
+        let kind = r.byte()?;
+        let mut caught = match kind {
+            0x00 | 0x01 => self.tag(r.u32()?)?.to_vec(),
+            0x02 | 0x03 => vec![],
+            _ => return Err(format!("wasm: unknown catch kind {kind}")),
+        };
+        if kind & 1 != 0 {
+            caught.push(ValType::ExnRef);
+        }
+        let label = self.label(r.u32()?)?;
+        if caught.len() != label.len() || caught.iter().zip(&label).any(|(c, &l)| !c.matches(l)) {
+            return Err("wasm: a catch clause does not match its label's type".into());
+        }
+        Ok(())
+    }
+    /// Start a legacy `catch` / `catch_all` arm after the `try` body or an earlier `catch`.
+    fn catch_arm(&mut self, op: u8, caught: &[ValType]) -> R<()> {
+        let f = self.pop_ctrl()?;
+        if !matches!(f.op, 0x06 | 0x07) {
+            return Err("wasm: catch without try".into());
+        }
+        self.push_ctrl(op, vec![], f.results);
+        self.push_all(caught);
+        Ok(())
     }
     fn memory(&self) -> R<()> {
         if self.env.mems == 0 {
@@ -443,7 +470,7 @@ impl<'e, 'm> Func<'e, 'm> {
         match op {
             0x00 => self.unreachable()?,
             0x01 => {}
-            0x02 | 0x03 => {
+            0x02 | 0x03 | 0x06 => {
                 let (p, res) = self.block_type(r)?;
                 self.pop_all(&p)?;
                 self.push_ctrl(op, p, res);
@@ -460,6 +487,44 @@ impl<'e, 'm> Func<'e, 'm> {
                     return Err("wasm: else without if".into());
                 }
                 self.push_ctrl(0x05, f.params, f.results);
+            }
+            0x07 => {
+                let caught = self.tag(r.u32()?)?;
+                self.catch_arm(op, caught)?;
+            }
+            0x08 => {
+                let params = self.tag(r.u32()?)?;
+                self.pop_all(params)?;
+                self.unreachable()?;
+            }
+            0x09 => {
+                let depth = r.u32()? as usize;
+                let target = self.ctrls.len().checked_sub(depth.saturating_add(1));
+                if !target.is_some_and(|i| matches!(self.ctrls[i].op, 0x07 | 0x19)) {
+                    return Err("wasm: rethrow outside of a catch".into());
+                }
+                self.unreachable()?;
+            }
+            0x0a => {
+                self.pop(ExnRef)?;
+                self.unreachable()?;
+            }
+            0x18 => {
+                let f = self.pop_ctrl()?;
+                if f.op != 0x06 {
+                    return Err("wasm: delegate without try".into());
+                }
+                self.label(r.u32()?)?;
+                self.push_all(&f.results);
+            }
+            0x19 => self.catch_arm(op, &[])?,
+            0x1f => {
+                let (p, res) = self.block_type(r)?;
+                self.pop_all(&p)?;
+                for _ in 0..r.u32()? {
+                    self.table_clause(r)?;
+                }
+                self.push_ctrl(op, p, res);
             }
             0x0b => {
                 let f = self.pop_ctrl()?;
@@ -531,7 +596,7 @@ impl<'e, 'm> Func<'e, 'm> {
                 self.pop(I32)?;
                 let a = self.pop_any()?;
                 let b = self.pop_any()?;
-                if a.is_some_and(is_ref) || b.is_some_and(is_ref) {
+                if a.is_some_and(ValType::is_ref) || b.is_some_and(ValType::is_ref) {
                     return Err("wasm: untyped select of reference values".into());
                 }
                 if a.is_some() && b.is_some() && a != b {
@@ -543,7 +608,7 @@ impl<'e, 'm> Func<'e, 'm> {
                 if r.u32()? != 1 {
                     return Err("wasm: typed select must have exactly one type".into());
                 }
-                let t = val_type(r.byte()?).ok_or("wasm: bad select type")?;
+                let t = ValType::from_byte(r.byte()?).ok_or("wasm: bad select type")?;
                 self.pop(I32)?;
                 self.pop(t)?;
                 self.pop(t)?;
@@ -675,7 +740,7 @@ impl<'e, 'm> Func<'e, 'm> {
                 self.push(t);
             }
             0xd1 => {
-                if self.pop_any()?.is_some_and(|t| !is_ref(t)) {
+                if self.pop_any()?.is_some_and(|t| !t.is_ref()) {
                     return mismatch();
                 }
                 self.push(I32);

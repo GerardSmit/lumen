@@ -334,7 +334,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                 }
             }
             InstData::Convert {
-                op: ConvOp::ToJsInt32,
+                op: ConvOp::ToInt32Modulo,
                 arg,
                 ..
             } if !legal.js_to_i32 && func.value_type(arg) == Type::F64 => {
@@ -342,7 +342,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                 work.push(created);
             }
             InstData::Convert {
-                op: ConvOp::ToJsInt32,
+                op: ConvOp::ToInt32Modulo,
                 arg,
                 ..
             } if !legal.js_to_i32 => {
@@ -461,7 +461,7 @@ fn needs_rewrite(func: &Function, data: &InstData, legal: Legal) -> bool {
             ..
         } => !legal.to_int_sat,
         InstData::Convert {
-            op: ConvOp::ToJsInt32,
+            op: ConvOp::ToInt32Modulo,
             ..
         } => !legal.js_to_i32,
         _ => false,
@@ -521,7 +521,7 @@ fn jump(func: &mut Function, from: Block, to: Block, args: Vec<Value>) {
         func,
         from,
         InstData::Jump {
-            dest: BlockCall { block: to, args },
+            dest: BlockCall { block: to, args: args.into() },
         },
     );
 }
@@ -534,11 +534,11 @@ fn brif(func: &mut Function, from: Block, cond: Value, then: Block, else_: Block
             cond,
             then: BlockCall {
                 block: then,
-                args: vec![],
+                args: ValueList::new(),
             },
             else_: BlockCall {
                 block: else_,
-                args: vec![],
+                args: ValueList::new(),
             },
         },
     );
@@ -883,7 +883,7 @@ fn split_edges(func: &mut Function, wanted: impl Fn(&Successors<'_>, usize) -> b
             func.blocks[s.index()].insts.push(j);
             *func.insts[term.index()].successor_mut(slot) = BlockCall {
                 block: s,
-                args: vec![],
+                args: ValueList::new(),
             };
         }
     }

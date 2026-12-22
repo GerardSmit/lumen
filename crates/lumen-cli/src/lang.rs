@@ -2,6 +2,8 @@
 //! line, else the first enabled language. The command line handed on has `--lang` removed and, for Python and
 //! Luau, the language-neutral spellings (`-e`, `run`, `repl`) mapped to that language's own.
 
+use lumen_os::access::AccessOptions;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
     Js,
@@ -378,6 +380,7 @@ pub fn help_text(lang: Option<Lang>) -> String {
     }
     let _ = writeln!(s, "\nlanguages compiled in: {}", languages.join(", "));
     let Some(lang) = lang else { return s };
+    let _ = write!(s, "\nWhat the script may reach (everything, without --permission)\n{}", AccessOptions::USAGE);
     s.push_str("\nShared VM environment\n");
     if cfg!(feature = "jit") {
         s.push_str(

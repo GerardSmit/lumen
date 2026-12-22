@@ -141,13 +141,7 @@ fn normalize(path: &str) -> String {
 }
 
 fn cwd(ctx: &mut Ctx) -> Result<String, NativeError> {
-    if let Some(realm) = ctx.op_state().get::<lumen_host::RealmProcess>() {
-        return Ok(realm.cwd.to_string_lossy().into_owned());
-    }
-    match std::env::current_dir() {
-        Ok(p) => Ok(p.to_string_lossy().into_owned()),
-        Err(e) => Err(NativeError::runtime(format!("cwd unavailable: {e}"))),
-    }
+    lumen_host::cwd(ctx).map_err(|e| NativeError::runtime(format!("cwd unavailable: {e}")))
 }
 
 fn resolve(ctx: &mut Ctx, args: &[String]) -> Result<String, NativeError> {

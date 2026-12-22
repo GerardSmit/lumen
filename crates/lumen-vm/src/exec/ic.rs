@@ -1,111 +1,124 @@
-//! Inline-cache pages: a code unit's per-site cache cells, `WAYS` consecutive cells (ways) per
-//! site, allocated a page (one site's ways) at a time on the first access to the site. Most
-//! sites of a loaded program never run, so the table keeps one pointer per site until then.
-//! Pages never move or free while the table lives: a cell's address stays valid for references
-//! baked into JIT code and for stepping between the ways of a site ([`IcPages::way`]).
+//! Inline-cache cells: every cache site of a code unit has up to `WAYS` states (ways). The first of
+//! each site lie next to each other, allocated when the first site of the unit runs: most sites only
+//! ever have one, and a unit that runs once goes over all of them. The other ways are allocated
+//! when a second state is put in. Cells never move or free while the table lives: an address stays
+//! valid for references baked into JIT code and for getting from a site's first way to the others
+//! ([`IcSites::ways`]).
 //!
 //! The cached state `S` and what a hit means belong to the language.
 
 use std::cell::{Cell, OnceCell};
 
-/// A cached per-site state with an empty value (what an unallocated page reads as).
+/// A cached per-site state with an empty value.
 pub trait IcSlot: Copy {
     const EMPTY: Self;
+
+    /// Whether this is [`IcSlot::EMPTY`].
+    fn is_empty(&self) -> bool;
 }
 
-type Page<S, const WAYS: usize> = Box<[Cell<S>; WAYS]>;
+#[repr(C, align(32))]
+struct Site<S, const WAYS: usize> {
+    first: Cell<S>,
+    /// The ways by number; the one at 0 is not used.
+    more: OnceCell<Box<[Cell<S>; WAYS]>>,
+}
 
 /// The cache cells of one code unit (see the module docs).
-pub struct IcPages<S: IcSlot, const WAYS: usize> {
-    pages: Box<[OnceCell<Page<S, WAYS>>]>,
+pub struct IcSites<S: IcSlot, const WAYS: usize> {
+    len: u32,
+    sites: OnceCell<Box<[Site<S, WAYS>]>>,
 }
 
-impl<S: IcSlot, const WAYS: usize> IcPages<S, WAYS> {
-    /// Room for `cells` cells (rounded up to whole pages), none allocated.
-    pub fn new(cells: usize) -> Self {
-        IcPages {
-            pages: (0..cells.div_ceil(WAYS)).map(|_| OnceCell::new()).collect(),
-        }
-    }
-
-    /// The cell count, a multiple of `WAYS`.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.pages.len() * WAYS
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+impl<S: IcSlot, const WAYS: usize> IcSites<S, WAYS> {
+    /// Room for `len` sites, not allocated.
+    pub fn new(len: usize) -> Self {
+        IcSites { len: len as u32, sites: OnceCell::new() }
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc_page(page: &OnceCell<Page<S, WAYS>>) -> &Page<S, WAYS> {
-        page.get_or_init(|| Box::new([const { Cell::new(S::EMPTY) }; WAYS]))
+    fn allocate(&self) -> &[Site<S, WAYS>] {
+        let site = || Site { first: Cell::new(S::EMPTY), more: OnceCell::new() };
+        self.sites.get_or_init(|| (0..self.len).map(|_| site()).collect())
     }
 
-    /// Cell `i`, allocating its page on first use. Panics when out of range.
+    /// The first way of `site`. Panics when out of range.
     #[inline(always)]
-    pub fn at(&self, i: usize) -> &Cell<S> {
-        let page = &self.pages[i / WAYS];
-        let cells = match page.get() {
-            Some(cells) => cells,
-            None => Self::alloc_page(page),
+    pub fn at(&self, site: usize) -> &Cell<S> {
+        let sites = match self.sites.get() {
+            Some(sites) => sites,
+            None => self.allocate(),
         };
-        &cells[i % WAYS]
+        &sites[site].first
     }
 
-    /// Cell `i`, allocating its page on first use; `None` when out of range.
-    #[inline]
-    pub fn get(&self, i: usize) -> Option<&Cell<S>> {
-        (i < self.len()).then(|| self.at(i))
+    /// [`IcSites::at`], `None` while no site of the unit ran.
+    #[inline(always)]
+    pub fn known(&self, site: usize) -> Option<&Cell<S>> {
+        Some(&self.sites.get()?.get(site)?.first)
     }
 
-    /// Cell `i` only if its page exists (an unallocated page holds only empty states).
-    pub fn get_allocated(&self, i: usize) -> Option<&Cell<S>> {
-        Some(&self.pages.get(i / WAYS)?.get()?[i % WAYS])
-    }
-
-    /// Cell `i`'s state without allocating; `None` when out of range, `EMPTY` when unallocated.
-    pub fn peek(&self, i: usize) -> Option<S> {
-        let page = self.pages.get(i / WAYS)?;
-        Some(page.get().map_or(S::EMPTY, |cells| cells[i % WAYS].get()))
-    }
-
-    /// Every allocated page's cells (diagnostics).
-    pub fn allocated_pages(&self) -> impl Iterator<Item = &[Cell<S>]> {
-        self.pages.iter().filter_map(|p| p.get().map(|c| &c[..]))
-    }
-
-    /// Heap bytes: the page table plus the allocated pages.
+    /// Heap bytes of the cells.
     pub fn heap_bytes(&self) -> usize {
-        self.pages.len() * size_of::<OnceCell<Page<S, WAYS>>>()
-            + self.allocated_pages().count() * WAYS * size_of::<S>()
+        self.sites.get().map_or(0, |sites| {
+            let more = sites.iter().filter(|s| s.more.get().is_some()).count();
+            size_of_val(&**sites) + more * size_of::<[Cell<S>; WAYS]>()
+        })
     }
 
-    /// Way `k` of the site whose first way is `first`.
+    #[inline(always)]
+    unsafe fn site(first: &Cell<S>) -> &Site<S, WAYS> {
+        &*std::ptr::from_ref(first).cast()
+    }
+
+    /// The ways of the site whose first way is `first`, in order. The ones that are not there are
+    /// left out: they are empty.
     ///
     /// # Safety
-    /// `first` is the first cell of a page of some `IcPages<S, WAYS>` (a cell at an index that
-    /// is a multiple of `WAYS`), and `k < WAYS`.
-    #[inline]
-    pub unsafe fn way(first: &Cell<S>, k: usize) -> &Cell<S> {
-        debug_assert!(k < WAYS);
-        &*(first as *const Cell<S>).add(k)
+    /// `first` comes from [`IcSites::at`] or [`IcSites::known`] of an `IcSites<S, WAYS>`.
+    #[inline(always)]
+    pub unsafe fn ways(first: &Cell<S>) -> impl Iterator<Item = &Cell<S>> + Clone {
+        let more = Self::site(first).more.get().map_or(&[][..], |w| &w[1..]);
+        std::iter::once(first).chain(more)
+    }
+
+    /// Whether every way of the site holds a state.
+    ///
+    /// # Safety
+    /// As [`IcSites::ways`].
+    pub unsafe fn full(first: &Cell<S>) -> bool {
+        Self::ways(first).filter(|w| !w.get().is_empty()).count() == WAYS
     }
 
     /// Install `st` as the first way of the site, demoting the other ways one step (a site
     /// cycling through up to `WAYS` states keeps them all resident).
     ///
     /// # Safety
-    /// As [`IcPages::way`].
+    /// As [`IcSites::ways`].
     #[inline]
     pub unsafe fn insert(first: &Cell<S>, st: S) {
-        for k in (1..WAYS).rev() {
-            Self::way(first, k).set(Self::way(first, k - 1).get());
+        let old = first.replace(st);
+        if !old.is_empty() && WAYS > 1 {
+            Self::demote(first, old);
         }
-        first.set(st);
+    }
+
+    /// Forget the states of the site.
+    ///
+    /// # Safety
+    /// As [`IcSites::ways`].
+    pub unsafe fn clear(first: &Cell<S>) {
+        Self::ways(first).for_each(|w| w.set(S::EMPTY));
+    }
+
+    #[inline(never)]
+    unsafe fn demote(first: &Cell<S>, old: S) {
+        let more = Self::site(first).more.get_or_init(|| Box::new([const { Cell::new(S::EMPTY) }; WAYS]));
+        for k in (2..WAYS).rev() {
+            more[k].set(more[k - 1].get());
+        }
+        more[1].set(old);
     }
 }
 
@@ -118,46 +131,50 @@ mod tests {
 
     impl IcSlot for Shape {
         const EMPTY: Shape = Shape(u32::MAX);
+
+        fn is_empty(&self) -> bool {
+            *self == Self::EMPTY
+        }
     }
 
-    type Toy = IcPages<Shape, 4>;
+    type Toy = IcSites<Shape, 4>;
 
-    /// The way of `site` holding `shape`, probing every way.
+    /// The way of `site` holding `shape`.
     fn probe(t: &Toy, site: usize, shape: u32) -> Option<usize> {
-        let first = t.at(site * 4);
-        (0..4).find(|&k| unsafe { Toy::way(first, k) }.get() == Shape(shape))
+        unsafe { Toy::ways(t.at(site)) }.position(|w| w.get() == Shape(shape))
     }
 
     #[test]
-    fn pages_allocate_lazily_and_stay_put() {
-        let t = Toy::new(9);
-        assert_eq!(t.len(), 12);
-        assert_eq!(t.allocated_pages().count(), 0);
-        assert_eq!(t.peek(5), Some(Shape::EMPTY));
-        assert!(t.get_allocated(5).is_none());
-        let c = t.at(5) as *const Cell<Shape>;
-        assert_eq!(t.allocated_pages().count(), 1);
-        let _ = t.at(8);
-        assert!(std::ptr::eq(c, t.at(5)));
-        assert!(t.get(12).is_none() && t.peek(12).is_none());
-        assert!(t.heap_bytes() >= 2 * 4 * size_of::<Shape>());
+    fn sites_allocate_lazily_and_stay_put() {
+        let t = Toy::new(3);
+        assert_eq!(t.heap_bytes(), 0);
+        assert!(t.known(1).is_none());
+        let c = t.at(1) as *const Cell<Shape>;
+        assert_eq!(t.heap_bytes(), 3 * 32);
+        for s in 1..=4 {
+            unsafe { Toy::insert(t.at(1), Shape(s)) };
+        }
+        assert!(std::ptr::eq(c, t.known(1).unwrap()));
+        assert!(t.known(3).is_none());
+        assert_eq!(t.heap_bytes(), 3 * 32 + 4 * size_of::<Shape>());
     }
 
     #[test]
     fn ways_probe_and_demote() {
-        let t = Toy::new(8);
-        let first = t.at(4);
+        let t = Toy::new(2);
+        let first = t.at(1);
         for s in 1..=4 {
+            assert!(unsafe { !Toy::full(first) });
             unsafe { Toy::insert(first, Shape(s)) };
         }
+        assert!(unsafe { Toy::full(first) });
         assert_eq!(probe(&t, 1, 4), Some(0));
         assert_eq!(probe(&t, 1, 1), Some(3));
         // A fifth state evicts the oldest way.
         unsafe { Toy::insert(first, Shape(5)) };
         assert_eq!(probe(&t, 1, 1), None);
         assert_eq!(probe(&t, 1, 2), Some(3));
-        // The other site's page was never touched.
-        assert_eq!(t.peek(0), Some(Shape::EMPTY));
-        assert_eq!(t.allocated_pages().count(), 1);
+        // The other site has nothing.
+        assert_eq!(unsafe { Toy::ways(t.at(0)) }.map(Cell::get).collect::<Vec<_>>(), [Shape::EMPTY]);
     }
 }

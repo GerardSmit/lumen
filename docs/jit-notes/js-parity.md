@@ -1,5 +1,8 @@
 # JS shared loop against the legacy loop
 
+> A record: measurements against the JS-only interpreter and JIT, which are deleted, and the changes
+> made then. The shared call path has changed since.
+
 Where the shared loop spent more time than the JS-specific interpreter and JIT (both deleted
 since), and what was done about it.
 

@@ -229,7 +229,7 @@ fn adjust_args(len: usize, start: i64, end: i64) -> (usize, usize) {
     (start.min(len) as usize, end as usize)
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod unicodem {
     use super::*;
 

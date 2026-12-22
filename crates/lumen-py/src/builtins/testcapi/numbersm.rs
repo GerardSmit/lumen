@@ -94,7 +94,7 @@ fn with_errno(z: Complex, errno: i64) -> Value {
     Value::tuple(vec![complex_value(z.re, z.im), Value::Int(errno)])
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod numbersm {
     use super::*;
 

@@ -812,7 +812,7 @@ fn re_sym_replace_impl(
                         .is_some_and(|(start, end)| start == end);
                     if empty {
                         let li = match obj.borrow().props.get("lastIndex").map(|p| p.value()) {
-                            Some(Value::Num(n)) => n as usize,
+                            Some(Value::Num(n)) => n as u64,
                             _ => unreachable!("discard matcher guarded lastIndex"),
                         };
                         let next = advance_string_index(li, &s, unicode);
@@ -1538,13 +1538,13 @@ fn re_split_loop(
         ab(i.set_member(splitter, "lastIndex", Value::Num(q as f64)))?;
         let z = regexp_exec_abstract(i, splitter, s.clone())?;
         if matches!(z, Value::Null) {
-            q = advance_string_index(q, &s, unicode);
+            q = advance_string_index(q as u64, &s, unicode) as usize;
             continue;
         }
         let li_v = ab(i.get_member(splitter, "lastIndex"))?;
-        let e = to_length_val(i, &li_v)?.min(size);
+        let e = to_length_val(i, &li_v)?.min(size as u64) as usize;
         if e == p {
-            q = advance_string_index(q, &s, unicode);
+            q = advance_string_index(q as u64, &s, unicode) as usize;
             continue;
         }
         out.push(Value::from_string(crate::jstr::from_units(&sunits[p..q])));

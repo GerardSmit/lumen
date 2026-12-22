@@ -45,7 +45,7 @@ pending counter in `OpState`.
 - `owner_loop::pump(engine, budget)` runs up to `budget` completions with a microtask checkpoint
   after each and returns thrown values. `has_ready` is one atomic load. A callback that posts
   during the pump does not re-notify, so the host checks `has_ready` after `pump`
-  (`next_timer_delay_ms` returns `Some(0)` while work is ready).
+  (the kernel's `next_timer_delay_ms` returns `Some(0)` while work is ready).
 - `owner_loop::settle` is shared with `Runtime::dispatch` in `lumen-runtime`.
 - `CompletionSender::run_blocking` spawns OS threads and is not used by anything the kernel
   installs; do not call it from an op a kernel realm can reach.
@@ -58,6 +58,12 @@ registered process-wide by URL, origin, type and name; a client is a connection 
 open, and the worker lives until every page end closes or is collected. A page `Worker` with a
 `message`, `messageerror` or `error` listener is pinned until it exits or is terminated; one
 without listeners is collectable (collecting never terminates the thread).
+
+A worker realm gets the `Access` of its parent. A worker whose script comes over the network
+also needs network access there. See [security.md](security.md).
+
+Terminating a worker that is still starting is not an error: no `error` is reported, and a Node
+worker exits with code 1.
 
 Node `worker_threads` shares the thread and realm machinery (`__lumenWorkerOps.spawn`) but not the
 scope: the realm gets the `worker_threads` bootstrap, and `exit` carries a real exit code. Both
@@ -75,12 +81,13 @@ raised), port close, and shared-worker control events. An embedded parent's work
 waker to the parent's `InterruptHandle` (`WorkerEmbedding.interrupt`), whose `subscribe` fans the
 wake out to every subscriber and unsubscribes on drop. An embedder must stop a realm through its
 `Terminator` or `InterruptHandle`; storing into the bare `Embedding.interrupt` flag raises it but
-wakes no blocked loop, worker or otherwise.
+wakes no blocked loop, worker or otherwise. A script `catch` does not see the termination, so it
+cannot keep a stopped realm running.
 
 ## Bitnest kernel
 
-`crates/kernel/runtime-services` implements the backends over registries that keep identity and
-policy only; messages are native ports (one address space, so `PortTransfer` and `CloneMessage`
+The kernel lives outside this repository. Its `runtime-services` crate implements the backends
+over registries that keep identity and policy only; messages are native ports (one address space, so `PortTransfer` and `CloneMessage`
 move between realms with no copy of the transport).
 
 - Every realm installs the owner loop (waker first), `ports`, `clone_transfer` and `messaging`
@@ -104,10 +111,9 @@ move between realms with no copy of the transport).
 
 - Module service-worker scripts are rejected by the kernel manager; `importScripts` is unsupported
   in kernel service and shared workers.
-- Not run: the `lumen-host`, `lumen-runtime` and `bitnest-runtime-services` tests written for the
-  native workers (only compiled), and no QEMU run of the kernel workers.
 - `node:worker_threads` keeps its own `MessagePort` / `MessageChannel` / `BroadcastChannel`
   classes in `lumen-node/src/js/worker_threads.js` (Node's `EventEmitter`-style surface:
   `ref`/`unref`, `receiveMessageOnPort`, `markAsUntransferable`, ...). They are a different class
   surface from the web ones, so they are not duplicates, but they sit over the same native
-  endpoints.
+  endpoints. A port closed inside its own `message` handler still delivers what had already
+  arrived. An error from a worker arrives in the parent as a real `Error` of its class.

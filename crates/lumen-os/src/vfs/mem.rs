@@ -3,17 +3,19 @@
 //! instance), and the store an embedder serves bundled files from (Python's embedded standard
 //! library, an [`super::Overlay`] over the OS).
 //!
-//! Paths are `/`-separated and absolute (relative ones resolve against the instance's working
-//! directory). Directories, files and symlinks live in one inode table behind a lock; file
-//! descriptors (numbered from the instance's base, 3 by default) keep a position, so `read` /
-//! `write` without an offset behave like the system calls. File contents may borrow `'static`
-//! data (copied on the first write). A [`Backend`] can be [`MemFs::mount`]ed on a prefix: paths
-//! below it are discovered lazily through the backend (an OPFS directory, a remote origin, a
-//! bundle index) and their contents fetched on first read — the hook the browser embedding
-//! serves through its suspending synchronous host call. Writes below a mount stay in memory.
+//! Paths are `/`-separated (on Windows `\` is taken too) and absolute (relative ones resolve
+//! against the instance's working directory). Directories, files and symlinks live in one inode
+//! table behind a lock; file descriptors (numbered from the instance's base, 3 by default) keep a
+//! position, so `read` / `write` without an offset behave like the system calls. File contents may
+//! borrow `'static` data (copied on the first write). A [`Backend`] can be [`MemFs::mount`]ed on a
+//! prefix: paths below it are discovered lazily through the backend (an OPFS directory, a remote
+//! origin, a bundle index) and their contents fetched on first read — the hook the browser
+//! embedding serves through its suspending synchronous host call. Writes below a mount stay in
+//! memory.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::is_separator;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::FileSystem;
@@ -167,8 +169,9 @@ struct Fs {
     tmp_counter: u64,
 }
 
+/// Programs build paths with the separators of the platform, so on Windows `\` splits them too.
 fn components(path: &str) -> impl DoubleEndedIterator<Item = &str> {
-    path.split('/').filter(|c| !c.is_empty())
+    path.split(is_separator).filter(|c| !c.is_empty())
 }
 
 fn join(comps: &[String]) -> String {
@@ -182,7 +185,7 @@ fn join(comps: &[String]) -> String {
 /// `path` made absolute against `cwd`, keeping `.` and `..` for the walk to apply (a `..` after
 /// a symlink must climb out of the link's target, not out of the link's own directory).
 fn absolutize(cwd: &str, path: &str) -> String {
-    if path.starts_with('/') {
+    if path.starts_with(is_separator) {
         path.to_string()
     } else {
         format!("{cwd}/{path}")
@@ -193,7 +196,7 @@ fn absolutize(cwd: &str, path: &str) -> String {
 fn normalize(cwd: &str, path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let joined;
-    let full = if path.starts_with('/') {
+    let full = if path.starts_with(is_separator) {
         path
     } else {
         joined = format!("{cwd}/{path}");
@@ -319,7 +322,7 @@ impl Fs {
                         return Err(ELOOP);
                     }
                     let target = target.clone();
-                    if target.starts_with('/') {
+                    if target.starts_with(is_separator) {
                         inos.truncate(1);
                         cur.clear();
                     }
@@ -791,14 +794,7 @@ impl FileSystem for MemFs {
         let fs = self.fs();
         match fs.fds.get(&fd) {
             Some(o) => Ok(fs.stat_node(o.ino)),
-            None if (0..=2).contains(&fd) => Ok(Stat {
-                dev: 1,
-                mode: 0o020000 | 0o600,
-                nlink: 1,
-                ino: fd as u64,
-                blksize: 4096,
-                ..Stat::default()
-            }),
+            None if crate::fs::is_std(fd) => Ok(crate::fs::std_stream_stat(fd)),
             None => Err(EBADF),
         }
     }
@@ -1162,6 +1158,17 @@ impl FileSystem for MemFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separators_are_those_of_the_platform() {
+        let fs = MemFs::new();
+        fs.mkdir("/app/sub", 0o755, true).unwrap();
+        fs.write_file("/app/sub/f", b"x", O_WRONLY | O_CREAT, 0o666)
+            .unwrap();
+        for path in [r"/app\sub\f", r"\app\sub\f", r"\app/sub\..\sub/f"] {
+            assert_eq!(fs.read_file(path, 0).is_ok(), cfg!(windows), "{path}");
+        }
+    }
 
     #[test]
     fn files_directories_and_links_round_trip() {

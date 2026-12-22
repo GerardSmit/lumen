@@ -1,6 +1,6 @@
 # Let's Settle This · native bindings and vector-like objects
 
-This is the binding review's working record. See [the combined decision and performance results](README.md) for what survived validation, and [the integration log](validation.md) for how it was measured. For the host side, start with [three kinds of values](#three-distinct-kinds-of-values) and [the independent native regression](#focused-regression-checks). For the game, start with [ordinary coordinate objects](#v2-simulation-and-scene--measured-coordinates-and-their-consumers).
+This is the binding review's working record. It describes the builds made during the review, not the current code. See [the combined decision and performance results](README.md) for what survived validation, and [the integration log](validation.md) for how it was measured. For the host side, start with [three kinds of values](#three-distinct-kinds-of-values) and [the independent native regression](#focused-regression-checks). For the game, start with [ordinary coordinate objects](#v2-simulation-and-scene--measured-coordinates-and-their-consumers).
 
 ## Native records measured with two runtime archives
 

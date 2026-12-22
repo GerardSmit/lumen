@@ -79,16 +79,17 @@ pub fn parse_delimited(text: &str, delim: char, quote: char, strict: bool) -> Ve
     out
 }
 
-pub fn delimited(items: &[String], delim: char, quote: char, strict: bool) -> String {
+pub fn delimited(items: &[impl AsRef<str>], delim: char, quote: char, strict: bool) -> String {
     let needs_quote = |s: &str| s.is_empty() || s.chars().any(|c| c == delim || c == quote || if strict { c == '\0' } else { c <= ' ' });
     items
         .iter()
         .map(|s| {
+            let s = s.as_ref();
             if needs_quote(s) {
                 let doubled = s.replace(quote, &format!("{quote}{quote}"));
                 format!("{quote}{doubled}{quote}")
             } else {
-                s.clone()
+                s.to_string()
             }
         })
         .collect::<Vec<_>>()

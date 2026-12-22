@@ -16,7 +16,7 @@ use lumen_vm::bytecode::image::{self, ImageCodec};
 use crate::bytecode::{Code, CodeInfo};
 use crate::ir::natives;
 use crate::jump::IrBlocks;
-use crate::object::{Kind, Obj, Value};
+use crate::object::{is_name, Kind, Obj, Value};
 use crate::shared::{CodeSlot, PyProto};
 use crate::vm::Interp;
 
@@ -73,26 +73,20 @@ struct Codec<'a> {
     /// The code objects by number; while decoding, a slot is empty until its object is built.
     codes: Vec<Option<Rc<Code>>>,
     numbers: HashMap<*const Code, u32>,
-    names: HashMap<String, Obj>,
     depth: usize,
 }
 
 impl<'a> Codec<'a> {
     fn new(it: &'a mut Interp) -> Self {
-        Codec { it, codes: Vec::new(), numbers: HashMap::new(), names: HashMap::new(), depth: 0 }
+        Codec { it, codes: Vec::new(), numbers: HashMap::new(), depth: 0 }
     }
 
     fn msg(&mut self, e: Obj) -> String {
         self.it.exc_message(&e)
     }
 
-    fn name(&mut self, s: &str) -> Result<Obj, String> {
-        if let Some(o) = self.names.get(s) {
-            return Ok(o.clone());
-        }
-        let Value::Obj(o) = Value::str(s) else { return Err("a name that is not a str".into()) };
-        self.names.insert(s.to_owned(), o.clone());
-        Ok(o)
+    fn name(&mut self, s: &str) -> Obj {
+        self.it.names.borrow_mut().get(s.as_bytes())
     }
 
     fn encode_code(&mut self, w: &mut Writer, c: &Rc<Code>) -> Result<(), String> {
@@ -225,7 +219,7 @@ impl<'a> Codec<'a> {
         let names = (0..r.count()?)
             .map(|_| {
                 let s = r.str()?;
-                self.name(s)
+                Ok(self.name(s))
             })
             .collect::<Result<Vec<_>, String>>()?;
         let varnames = read_strs(r)?;
@@ -287,7 +281,10 @@ impl<'a> Codec<'a> {
                 if n != bytes.len() {
                     return Err("trailing bytes after a marshalled constant".into());
                 }
-                v
+                match v.as_str().filter(|s| is_name(s.as_bytes())) {
+                    Some(s) => Value::Obj(self.name(s)),
+                    None => v,
+                }
             }
             _ => return Err("unknown constant kind".into()),
         })

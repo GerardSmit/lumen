@@ -13,8 +13,6 @@ use std::cell::Cell;
 use lumen_codegen::{Block, FunctionBuilder, IntCC, MemKind, Type, Value as V};
 #[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{SlotLayout, SlotSpec};
-use lumen_vm::bytecode::IC_WAYS;
-use lumen_vm::exec::IcPages;
 use lumen_vm::heap::GcBox;
 
 #[cfg(feature = "jit")]
@@ -23,12 +21,6 @@ use super::lang::PyIc;
 #[cfg(feature = "jit")]
 use crate::dict::DICT_LAYOUT;
 use crate::object::*;
-
-#[inline(always)]
-fn way(ic: &Cell<PyIc>, k: usize) -> &Cell<PyIc> {
-    // SAFETY: the loop passes a site's first way; k < IC_WAYS.
-    unsafe { IcPages::<PyIc, IC_WAYS>::way(ic, k) }
-}
 
 fn box_of(o: &Obj) -> u64 {
     o.gc_box() as *const GcBox<Object> as u64
@@ -44,22 +36,22 @@ fn tag_of(d: &Obj) -> Option<u64> {
 /// The value the site cached for globals dict `g`, while neither dict changed.
 #[inline(always)]
 pub fn hit(g: &Obj, builtins: &Obj, ic: &Cell<PyIc>) -> Option<Value> {
-    if ic.get().0 != box_of(g) {
+    if PyIc::word(ic, 0).get() != box_of(g) {
         return None;
     }
-    let tags = way(ic, 1).get().0;
+    let tags = PyIc::word(ic, 1).get();
     let gt = tag_of(g)?;
     if gt == 0 || gt != tags & 0xffff_ffff {
         return None;
     }
-    if way(ic, 2).get().0 != 0 {
+    if PyIc::word(ic, 2).get() != 0 {
         let bt = tag_of(builtins)?;
         if bt == 0 || bt != tags >> 32 {
             return None;
         }
     }
     // SAFETY: both tags are unchanged, so the entry still holds the value at the address.
-    Some(unsafe { (*(way(ic, 3).get().0 as *const Value)).clone() })
+    Some(unsafe { (*(PyIc::word(ic, 3).get() as *const Value)).clone() })
 }
 
 /// Look `n` up in `g`, then in `builtins`, and fill the site.
@@ -69,10 +61,10 @@ pub fn fill(g: &Obj, builtins: &Obj, n: &Obj, ic: &Cell<PyIc>) -> Option<Value> 
     #[cfg(feature = "jit")]
     jit_field::note_dict(g);
     let set = |tags: u64, b: u64, at: &Value| {
-        ic.set(PyIc(box_of(g)));
-        way(ic, 1).set(PyIc(tags));
-        way(ic, 2).set(PyIc(b));
-        way(ic, 3).set(PyIc(at as *const Value as u64));
+        PyIc::word(ic, 0).set(box_of(g));
+        PyIc::word(ic, 1).set(tags);
+        PyIc::word(ic, 2).set(b);
+        PyIc::word(ic, 3).set(at as *const Value as u64);
     };
     if let Some(i) = gd.find_str(s.hash(), &s.s) {
         let e = gd.get(i)?;
@@ -113,12 +105,12 @@ fn dict_guard(fb: &mut FunctionBuilder<'_>, d: u64, tag: u64, dl: jit_field::Dic
 fn get(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, _name: *const u8, upvals: V, miss: Block) -> Option<V> {
     // SAFETY: the JIT passes the site's first cell.
     let ic = unsafe { &*cells };
-    let g = ic.get().0;
+    let g = PyIc::word(ic, 0).get();
     let dl = jit_field::dict_layout()?;
     if g == 0 {
         return None;
     }
-    let (tags, b, at) = (way(ic, 1).get().0, way(ic, 2).get().0, way(ic, 3).get().0);
+    let (tags, b, at) = (PyIc::word(ic, 1).get(), PyIc::word(ic, 2).get(), PyIc::word(ic, 3).get());
     let t = fb.load(MemKind::I64U8, upvals, 0);
     eq_const(fb, t, OBJ_TAG, miss);
     let h = fb.load(MemKind::I64, upvals, 8);
@@ -145,7 +137,7 @@ fn record_training_preserves_a_cached_global_address() {
     table.insert_new(hash_str("y"), Value::str("y"), Value::Float(2.));
     let g = Object::new(Kind::Dict(RefCell::new(table)));
     let Kind::Dict(data) = &g.kind else { unreachable!() };
-    let pages = IcPages::<PyIc, IC_WAYS>::new(IC_WAYS);
+    let pages = lumen_vm::exec::IcSites::<PyIc, 1>::new(1);
     let ic = pages.at(0);
     assert!(matches!(fill(&g, &g, &name, ic), Some(Value::Int(3))));
     let hints = Hints::default();
@@ -158,7 +150,7 @@ fn record_training_preserves_a_cached_global_address() {
         assert!(d.row().is_none());
         assert_eq!(d.version_tag(), tag);
         let current = &d.get(0).unwrap().val as *const Value as u64;
-        assert_eq!(way(ic, 3).get().0, current);
+        assert_eq!(PyIc::word(ic, 3).get(), current);
     }
     assert!(matches!(hit(&g, &g, ic), Some(Value::Int(3))));
     {

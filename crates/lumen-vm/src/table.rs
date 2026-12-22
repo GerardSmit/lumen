@@ -6,6 +6,7 @@
 //!   Python's dict and Luau's table hash part.
 //! - [`Shapes`](shapes::ShapeTable) / [`Shape`]: hidden-class transition tree, generic over the
 //!   key type through [`ShapeKeys`]. JS property maps.
+//! - [`Names`]: one string object per name, so that caches may compare names by identity.
 //! - [`EntryVec`]: a 16-byte thin vector with inline / shared / owned storage modes.
 //! - [`PackedVec`] and the dense element sidecar ([`DenseStorage`], [`DenseBuffers`],
 //!   [`Classic`]): packed slots with holes, or a slot map plus a raw-f64 numeric mirror, generic
@@ -17,6 +18,8 @@
 pub mod dense;
 #[cfg(feature = "hosted")]
 pub mod entry_vec;
+#[cfg(feature = "hosted")]
+pub mod names;
 pub mod ordered_map;
 #[cfg(feature = "hosted")]
 pub mod packed_vec;
@@ -31,6 +34,8 @@ pub use dense::{
 };
 #[cfg(feature = "hosted")]
 pub use entry_vec::EntryVec;
+#[cfg(feature = "hosted")]
+pub use names::{Name, Names};
 pub use ordered_map::{Entry, KeyEq, Lookup, OrderedMap, Vacant};
 #[cfg(feature = "hosted")]
 pub use packed_vec::{DenseSlot, PackedVec};

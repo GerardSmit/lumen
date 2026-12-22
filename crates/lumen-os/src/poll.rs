@@ -127,9 +127,26 @@ mod imp {
     pub const FD_SETSIZE: usize = 64;
 
     pub fn constants() -> &'static [(&'static str, i32)] {
+        #[cfg(windows)]
+        return &[
+            ("POLLIN", POLLIN as i32),
+            ("POLLPRI", POLLPRI as i32),
+            ("POLLOUT", POLLOUT as i32),
+            ("POLLERR", POLLERR as i32),
+            ("POLLHUP", POLLHUP as i32),
+            ("POLLNVAL", POLLNVAL as i32),
+            ("PIPE_BUF", crate::pipe::ATOMIC as i32),
+        ];
+        #[cfg(not(windows))]
         &[]
     }
 
+    #[cfg(windows)]
+    pub fn select(lists: [&[i32]; 3], timeout_ms: i32) -> Result<[Vec<bool>; 3], FsError> {
+        super::win::select(lists, timeout_ms)
+    }
+
+    #[cfg(not(windows))]
     pub fn select(_lists: [&[i32]; 3], _timeout_ms: i32) -> Result<[Vec<bool>; 3], FsError> {
         Err(FsError("ENOSYS"))
     }
@@ -149,6 +166,7 @@ mod imp {
 pub(crate) mod win {
     use super::*;
     use std::sync::Once;
+    use std::time::{Duration, Instant};
 
     /// `WSAPOLLFD`: unlike [`PollFd`] the descriptor is a full `SOCKET`.
     #[derive(Clone, Copy, Debug, Default)]
@@ -166,6 +184,7 @@ pub(crate) mod win {
     extern "system" {
         fn WSAPoll(fds: *mut WsaPollFd, count: u32, timeout: i32) -> i32;
         fn WSAStartup(version: u16, data: *mut WsaData) -> i32;
+        fn getsockopt(socket: usize, level: i32, name: i32, value: *mut i32, size: *mut i32) -> i32;
     }
 
     /// Winsock must be started before `WSAPoll`; `WSAStartup` is reference counted, so this
@@ -190,30 +209,80 @@ pub(crate) mod win {
         Ok(n as usize)
     }
 
+    /// Whether `fd` is one of the table of [`crate::fs`] and no socket, which are handles: numbers
+    /// divisible by four that Winsock knows.
+    fn is_file(fd: i32) -> bool {
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_TYPE: i32 = 0x1008;
+        if crate::fs::is_std(fd) {
+            return true;
+        }
+        if !crate::fs::is_open(fd) {
+            return false;
+        }
+        ensure_winsock();
+        let (mut kind, mut size) = (0i32, 4i32);
+        // SAFETY: the out pointers are valid for the sizes given; other numbers are refused.
+        fd % 4 != 0 || unsafe { getsockopt(fd as usize, SOL_SOCKET, SO_TYPE, &mut kind, &mut size) } != 0
+    }
+
+    /// Sockets wait in Winsock. Nothing waits for a pipe, so those are asked in short intervals.
     pub(super) fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, FsError> {
-        if fds.is_empty() {
-            // WSAPoll rejects an empty set; poll(2) just sleeps.
-            if timeout_ms < 0 {
-                loop {
-                    std::thread::park();
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
-            return Ok(0);
-        }
-        let mut wsa: Vec<WsaPollFd> = fds
+        const LONGEST: Duration = Duration::from_millis(10);
+        let deadline = u64::try_from(timeout_ms).ok().map(|ms| Instant::now() + Duration::from_millis(ms));
+        let watched = || (0..fds.len()).filter(|&i| fds[i].fd >= 0);
+        let (files, sockets): (Vec<usize>, Vec<usize>) = watched().partition(|&i| is_file(fds[i].fd));
+        let mut wsa: Vec<WsaPollFd> = sockets
             .iter()
-            .map(|f| WsaPollFd {
-                socket: if f.fd < 0 { usize::MAX } else { f.fd as usize },
-                events: f.events,
-                revents: 0,
-            })
+            .map(|&i| WsaPollFd { socket: fds[i].fd as usize, events: fds[i].events, revents: 0 })
             .collect();
-        let n = wsa_poll(&mut wsa, timeout_ms)?;
-        for (f, w) in fds.iter_mut().zip(&wsa) {
-            f.revents = w.revents;
+        fds.iter_mut().for_each(|f| f.revents = 0);
+        let mut pause = Duration::from_millis(1);
+        loop {
+            for &i in &files {
+                let PollFd { fd, events, .. } = fds[i];
+                fds[i].revents = crate::fs::table_only::with(fd, |file, _| Ok(crate::pipe::ready(file, events))).unwrap_or(POLLNVAL);
+            }
+            let found = files.iter().filter(|&&i| fds[i].revents != 0).count();
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let wait = match left {
+                _ if found > 0 => Some(Duration::ZERO),
+                left if files.is_empty() => left,
+                left => Some(left.unwrap_or(pause).min(pause)),
+            };
+            let mut ready = found;
+            if wsa.is_empty() {
+                match wait {
+                    Some(wait) => std::thread::sleep(wait),
+                    None => loop {
+                        std::thread::park();
+                    },
+                }
+            } else {
+                ready += wsa_poll(&mut wsa, wait.map_or(-1, |w| w.as_micros().div_ceil(1000) as i32))?;
+            }
+            if ready > 0 || deadline.is_some_and(|d| Instant::now() >= d) {
+                for (&i, w) in sockets.iter().zip(&wsa) {
+                    fds[i].revents = w.revents;
+                }
+                return Ok(ready);
+            }
+            pause = (pause * 2).min(LONGEST);
         }
-        Ok(n)
+    }
+
+    pub(super) fn select(lists: [&[i32]; 3], timeout_ms: i32) -> Result<[Vec<bool>; 3], FsError> {
+        let events = [POLLIN, POLLOUT, POLLPRI];
+        let mut fds: Vec<PollFd> = lists.iter().zip(events).flat_map(|(list, e)| list.iter().map(move |&fd| PollFd::new(fd, e))).collect();
+        poll(&mut fds, timeout_ms)?;
+        if fds.iter().any(|f| f.revents & POLLNVAL != 0) {
+            return Err(FsError("EBADF"));
+        }
+        let mut found = fds.iter();
+        Ok(std::array::from_fn(|n| {
+            let ended = if n == 2 { 0 } else { POLLERR | POLLHUP };
+            found.by_ref().take(lists[n].len()).map(|f| f.revents & (events[n] | ended) != 0).collect()
+        }))
     }
 }
 
@@ -240,62 +309,28 @@ pub fn stdin_ready(timeout_ms: u32) -> bool {
 
 #[cfg(windows)]
 mod stdin_win {
-    use std::ffi::c_void;
-
-    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
-    const FILE_TYPE_CHAR: u32 = 2;
-    const FILE_TYPE_PIPE: u32 = 3;
-    const WAIT_TIMEOUT: u32 = 0x102;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(which: u32) -> *mut c_void;
-        fn GetFileType(h: *mut c_void) -> u32;
-        fn PeekNamedPipe(
-            h: *mut c_void,
-            buf: *mut c_void,
-            size: u32,
-            read: *mut u32,
-            avail: *mut u32,
-            left: *mut u32,
-        ) -> i32;
-        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
-    }
+    use crate::pipe::{kind, signaled, waiting, Kind};
+    use std::os::windows::io::AsRawHandle;
+    use std::time::{Duration, Instant};
 
     pub(super) fn ready(timeout_ms: u32) -> bool {
-        // SAFETY: the standard input handle is owned by the process; null/invalid handles are
-        // rejected by each call, which then reports "ready" so the read surfaces the error.
-        unsafe {
-            let h = GetStdHandle(STD_INPUT_HANDLE);
-            if h.is_null() || h as isize == -1 {
-                return true;
-            }
-            match GetFileType(h) {
-                FILE_TYPE_PIPE => {
-                    // Anonymous pipes are not waitable: poll the byte count in short steps.
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
-                    loop {
-                        let mut avail = 0u32;
-                        let ok = PeekNamedPipe(
-                            h,
-                            std::ptr::null_mut(),
-                            0,
-                            std::ptr::null_mut(),
-                            &mut avail,
-                            std::ptr::null_mut(),
-                        );
-                        if ok == 0 || avail > 0 {
-                            return true;
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            return false;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(2));
+        let h = std::io::stdin().as_raw_handle();
+        if h.is_null() || h as isize == -1 {
+            return true;
+        }
+        match kind(h) {
+            Kind::Pipe => {
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+                while waiting(h) == Some(0) {
+                    if Instant::now() >= deadline {
+                        return false;
                     }
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                FILE_TYPE_CHAR => WaitForSingleObject(h, timeout_ms) != WAIT_TIMEOUT,
-                _ => true,
+                true
             }
+            Kind::Device => signaled(h, timeout_ms),
+            Kind::Other => true,
         }
     }
 }

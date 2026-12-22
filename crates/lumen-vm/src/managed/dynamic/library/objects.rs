@@ -70,7 +70,13 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::AllKeys => all_keys(ctx, &subject, &arg(args, 1)),
         I::ConstructList => {
             let items = snapshot(ctx, &arg(args, 1))?;
-            ctx.construct_value(&subject, items)
+            let made = ctx.construct_value(&subject, items)?;
+            // What was made for another class than the one that made it.
+            if let Some(target) = args.get(2).filter(|t| !t.is_empty() && !t.same(&subject)) {
+                let proto = ctx.field(target, &ctx.new_text("prototype")?)?;
+                if !proto.is_empty() { ctx.t_set_prototype(&made, proto)?; }
+            }
+            Ok(made)
         }
         I::Globals => Ok(ctx.state().globals.clone()),
         I::Unavailable => ctx.raise(UNSUPPORTED),
@@ -79,6 +85,63 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::DefineProperty => {
             ctx.t_define_property(&subject, &arg(args, 1), &arg(args, 2))?;
             Ok(subject)
+        }
+        I::ShareElement => {
+            let cell = arg(args, 2);
+            let get = ctx.bound_native(I::CellGet, alloc::vec![cell.clone()])?;
+            let set = ctx.bound_native(I::ShareStore, alloc::vec![cell])?;
+            ctx.t_accessors(&subject, &arg(args, 1), Some(get), Some(set))?;
+            Ok(subject)
+        }
+        I::ShareStore => {
+            ctx.write_cell(&subject, arg(args, 2))?;
+            Ok(Value::NIL)
+        }
+        I::HasGlobal => {
+            let globals = ctx.state().globals.clone();
+            Ok(Value::bool(match ctx.raw_get(&globals, &subject)? {
+                Some(v) => v.tag() != abi::HOLE,
+                None => ctx.has_own(&globals, &subject)?,
+            }))
+        }
+        I::GetOwn => get_own(ctx, &subject, &arg(args, 1)),
+        I::SetOwn => set_own(ctx, &subject, &arg(args, 1), arg(args, 2)),
+        I::AddOwn => {
+            let key = arg(args, 1);
+            if ctx.has_own(&subject, &key)? { return ctx.detail(abi::TYPE, "the object has this member already"); }
+            ctx.t_define(&subject, &key, arg(args, 2), false)?;
+            Ok(Value::NIL)
+        }
+        I::ToObject => if subject.is_empty() { ctx.detail(abi::TYPE, "no object stands for a missing value") } else { Ok(subject) },
+        I::IsClosing => Ok(Value::bool(subject.tag() == abi::HOLE)),
+        I::OwnEntry => match ctx.t_own_entry(&subject, &arg(args, 1))? {
+            Some(items) => sequence(ctx, items),
+            None => Ok(Value::NIL),
+        },
+        I::NameFunction => {
+            let label = ctx.new_text("name")?;
+            let name = super::function_name(ctx, &subject)?;
+            let unnamed = name.is_nil() || ctx.text_of(&name).is_some_and(|t| t.bytes().is_empty());
+            if unnamed && !ctx.has_own(&subject, &label)? {
+                let key = arg(args, 1);
+                let shown = match super::super::text::is_symbol(&key) {
+                    true => match ctx.intrinsic(Intrinsic::SymbolDescription, vec![key])? {
+                        text if text.is_nil() => text,
+                        text => ctx.new_text(&alloc::format!("[{}]", ctx.display(&text, false)?))?,
+                    },
+                    false => key,
+                };
+                if !shown.is_nil() { ctx.t_define(&subject, &label, shown, false)?; }
+            }
+            Ok(subject)
+        }
+        I::DeclareFunction => {
+            ctx.raw_set(&ctx.state().globals.clone(), subject, arg(args, 1))?;
+            Ok(Value::NIL)
+        }
+        I::GetFieldFor => {
+            let key = ctx.intrinsic(Intrinsic::ToKey, vec![arg(args, 1)])?;
+            ctx.t_field_for(&subject, &key, &arg(args, 2))
         }
         I::CopyProperties => {
             ctx.t_copy_properties(&subject, &arg(args, 1), Some(args.get(2..).unwrap_or_default()))?;
@@ -191,6 +254,18 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         _ => ctx.raise(UNSUPPORTED),
     }
+}
+
+pub(super) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
+    match ctx.raw_get(on, key)? {
+        Some(v) => Ok(unhole(v)),
+        None => ctx.detail(abi::TYPE, "the object does not have this member"),
+    }
+}
+
+pub(super) fn set_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> Res<Value> {
+    if !ctx.t_replace_own(on, key, value)? { return ctx.detail(abi::TYPE, "the object does not have this member"); }
+    Ok(Value::NIL)
 }
 
 fn all_keys(ctx: &Context, subject: &Value, marker: &Value) -> Res<Value> {

@@ -16,6 +16,7 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 | Format, builder, checks, printing | `crates/lumen-vm/src/ir/` |
 | Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
+| Frontends | `crates/lumen-{js,py,luau,gdscript,pascal}/src/ir/` |
 | IR to LLVM IR | `crates/lumen-vm/src/bytecode/jit/llvm/dynamic/` |
 | Runtime that compiled programs call | `crates/lumen-vm/src/managed/dynamic/`, contract in `src/aot_abi/dynamic.rs` |
 
@@ -88,15 +89,15 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `Convert` `Increment` `Length` `Concat` `Format` |
-| Access | `GetIndex` `SetIndex` `GetField` `SetField` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
-| Containers and objects | `New` `NewObject` `NewClass` `NewFilled` `NewRepeated` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
+| Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
+| Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
 | Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` `NewTarget` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
 | Suspension | `Yield` `Await` `Delegate` |
-| Control | `Jump` `Branch` `BranchNil` `BranchCompare` |
-| Other | `Library` (call an intrinsic) `Line` `Nop` |
+| Control | `Jump` `Branch` `BranchNil` `BranchGiven` `BranchCompare` |
+| Other | `Library` (call an intrinsic) `Typed` `Line` `Reached` `Nop` |
 
 What an operation does where languages differ is decided by the rules it follows (section 2), not by
 the operation. Only operations that read a rule are affected: arithmetic, truth, access, calls (arity,
@@ -116,6 +117,18 @@ asynchronous generator is its own iterator, `Hook::IterateAsync` names the itera
 (without it the ordinary iterator is used and each value is awaited), and `NextAsync` and
 `CloseAsync` await what the iterator answers.
 
+`GetPath` reads a global and then a field of each other name, which a language may look up ahead as a
+whole. `GetHostField` reads a field of a value that the source declares to be of a host's type. Both are
+for the interpreter: `Module::spell` writes them as ordinary reads for native output. `GetPrivate` and `SetPrivate`
+reach a member that only code of its class can name. `NewSized` makes an empty list or map with room for
+the items that are expected. `Reached` marks code whose execution a host counts (coverage).
+
+`Delegate` hands every value, error and close that the function is sent to the iterator behind it: to
+a generator as it is, and to other objects through `Hook::Next`, `Hook::Throw` and `Hook::Return`. A
+language that names `Hook::Throw` closes an iterator without it and fails; in the others the error is
+raised where the function stands. In an asynchronous generator it iterates as `IterateAsync` does.
+`Yield` and `Return` await nothing: a language whose asynchronous generators do writes an `Await`.
+
 `Method { dst, on, name }` leaves the function in `dst` and the receiver in `dst + 1`, and the call
 passes that receiver first. Under `FIELD_ROLES`, where a field can hold any function, the receiver is
 a hole for a function that takes none, and the call drops it: a library method gets its receiver, a
@@ -132,41 +145,36 @@ runs: a language with finalizers that run when the last reference goes (Python's
 expression statement) writes it where that moment is part of the meaning. The register holds NIL after
 it, and no copy of the value shares its register.
 
+`Const::Value` is an instance of a value type that the frontend computed, such as `Vector2(3, 4) * 2`: the
+global that holds its prototype, and its fields. Only `Op::Const` loads it. A `Target` keeps it as a constant
+of the interpreter, so the language must copy it before a change (`CopyValue`). Where values are tables,
+`Module::spell` writes the operations that make it.
+
 Error handling is a stack: `Enter { handler, value }` until the matching `Leave`. `ir/flow.rs` computes
 which handlers are active at every place, and reports code that can be reached with different ones.
 
 ## 4. Writing IR
 
-Every bytecode language implements `ir::import::Source`. The shared importer translates the core
-instructions. The language only writes the operations of its own instructions:
+A frontend walks its syntax tree and writes each function with an `ir::Builder`. `Module::link` puts the
+functions in a `Module` and connects the ones that name each other. From there both outputs take it:
 
 ```rust
-impl Source<Runtime> for MyLanguage {
-    fn rules(&self) -> Rules { RULES }
-    fn constant(&self, value: &Value) -> Option<Const> { .. }
-    fn library(&self) -> Library { .. }
+let mut b = Builder::new("add", 2);                  // parameters are registers 0 and 1
+let sum = b.reg();
+b.emit(Op::Binary { dst: sum, op: Arith::Add, lhs: 0, rhs: Operand::Reg(1), in_place: false });
+b.exit_return([sum]);
+functions.insert(id, b.finish()?);
 
-    fn instruction(&self, p: &Proto<Runtime>, pc: usize, i: &Insn, out: &mut Unit<'_, Runtime>) -> Result<bool, String> {
-        if !i.is_ext() { return Ok(false); }            // the shared translation is right
-        let (a, b) = (i.a(), i.b());
-        match i.opcode() {
-            ext::COALESCE => {                          // R(a) = R(a) if it has a value, else R(b)
-                let done = out.label();
-                out.branch_nil(a, false, done);
-                out.copy(a, b);
-                out.bind(done);
-            }
-            other => return Err(format!("no operation for {other}")),
-        }
-        Ok(true)
-    }
-}
+let mut module = Module { rules: rules(), library: library(), init: vec![main], ..Module::default() };
+module.link(functions)?;
 
-compiler.add_program(import::module(&MyLanguage, &roots, &entries)?)
+module.prepare()?;                                   // bytecode, for the interpreter and the JIT
+let protos = encode::module(&mut module, &target)?;
+
+compiler.add_program(module)?;                       // or LLVM IR
 ```
 
-A frontend can also write `Function`s with `ir::Builder`, puts them in a `Module`
-with `Module::link` and calls the same `add_program`.
+The Luau frontend (`crates/lumen-luau/src/ir/`) is the smallest complete one.
 
 ### Loops, `try`, `finally` and `return`
 
@@ -228,9 +236,9 @@ b.bind(end);
 - `returns_plainly()` tells whether a return here passes nothing: no handler, iterator to close or
   guarded part is open (the code of a `finally` block and loop targets are fine). Only then may a
   frontend write `TailCall`, which ends the function as its callee's frame takes its place. A
-  `receiver` sits right below the callee, as for `Call`. Where the runtime keeps the frame after all
-  (`Lang::tail_call_ok`, a `[[Construct]]` frame in JS), the call runs as `Call` wanting every result
-  and the encoder's `Return` after it passes them on.
+  `receiver` sits right below the callee, as for `Call`. JS encodes it as a `Call` and a marked
+  `Return` (see `Lang::TAIL_NEST` in [lumen-vm.md](lumen-vm.md)): it runs, and native code compiles
+  it, as any other call, and frames go only once many of them wait.
 - `Builder::kept()` gives a register that nothing else in the function uses, also after releases, for
   a value a runtime looks up by register (Python's previous exception while a handler runs).
 
@@ -467,8 +475,8 @@ serve all of them:
   (`managed::dynamic::bind::register`, feature `aot-bind`) and the compiler is told its name
   (`Compiler::add_native`, `--llvm-native NAME`). A frontend loads it with `Builder::bound_module` or
   `bound_module_of`, which call `Intrinsic::BoundModule` with a `Binding`: the `lumen_bind` host name
-  whose `only`, `skip` and `rename` apply, the table kind records are made as, and whether names are
-  camel case. The result is an object of the module's functions and constants, or NIL when the runtime
+  whose `only`, `skip` and `rename` apply, the table kind records are made as, whether names are camel
+  case, and whether integer results must be exact doubles. The result is an object of the module's functions and constants, or NIL when the runtime
   has no such module. The runtime converts arguments by the program's rules (`CHECKED_ARITY`,
   `DOUBLE_NUMBERS`, `COERCES_TO_NUMBER`, ...). A record argument of numeric fields is read through the
   slots of its lasting shape by a shared `RecordCache` plan, and a record result is made on the shape
@@ -580,9 +588,14 @@ puts a constant operand into one.
 | Handlers | `Enter` and `Leave` are `PushHandler` and `PopHandler`. `Placed::handlers` tells the language which handlers also run when a suspended function is closed |
 | Debug data | Lines, and the names of local variables with their registers (wide ones too). The bytecode keeps no columns |
 
+`Out::rules` gives the rules an operation follows and `Out::own_rules` those that differ from its
+function's, so a language that mixes rules in one program (JS: strict and sloppy code) writes another
+instruction for such an operation. `releases` says that a value goes as soon as nothing holds it, and
+`steps` that an iterator takes two registers.
+
 Operations with no core instruction, which every language has to write through `Target::operation`:
 `Invert`, `Convert`, `Increment`, `Format`, `Delete`, `Contains`, `GetSlice`, `SetSlice`, `GetParent`, `Define`,
-`Accessor`, `New`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
+`Accessor`, `GetPath`, `GetHostField`, `GetPrivate`, `SetPrivate`, `New`, `NewSized`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
 `CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`,
 `NewTarget`, `Iterate`, `Next`, `Unpack`, `CloseIterator`, `IterateAsync`, `NextAsync`, `CloseAsync`, `Throw`,
 `Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, an unproven `Typed`, and these forms of
@@ -602,11 +615,9 @@ Only source text that first exists while the program runs: `eval(input)`, `new F
 
 | Work | Why |
 |---|---|
-| Rules of functions and operations in bytecode output | LLVM output follows them. `ir/encode.rs` produces bytecode, which has one set of rules, so a module with several sets cannot go there yet |
 | Types in the numeric twin and the typed body | They share the number rules of `infer` but still find what registers hold by their own guarded analysis (`Act`, `Kind`, speculation on unknown arguments). `infer::Types` does not carry what must be checked at run time |
 | More frontends say what they expect | Only the annotations of TypeScript arrive as `expects`. Annotations of Python and types of Luau that nothing checks can use the same field |
 | Expected types in the numeric twin | `twin.rs` takes a test of a tag for an operation it cannot do, so `ir/specialize.rs` leaves functions that may only handle numbers alone. Where the kind of a register is known, the twin could follow the branch |
 | Layouts for non-tables and enumeration flags | `UseLayout` takes a table class. A property made non-enumerable stays visible when its name is in a layout |
-| Frontends use the signature | The bytecode importers still write defaults and named parameters out themselves; they should fill `defaults`, `names`, `only_*` and `marks_missing` instead |
-| Switch frontends to `ir::encode` | Luau, Pascal, GDScript and Python write their bytecode only through it; their old compilers are deleted, and Python writes each function when it first runs. JS runs scripts, modules and `new Function` through it; a script whose function runs `eval` of text made at run time still goes to the tree-walker |
-| Native code only from Lumen IR | Done: the routes that read a language's bytecode and lowered it to LLVM are deleted |
+| Frontends use the signature | Some frontends still write defaults and named parameters out themselves; they should fill `defaults`, `names`, `only_*` and `marks_missing` instead |
+| The rest of JS | Every other language writes its bytecode only from Lumen IR. A JS script whose function runs `eval` of text made at run time, and arrows and methods made by such a script, still run on the tree-walker |

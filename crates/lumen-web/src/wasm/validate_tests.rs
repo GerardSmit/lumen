@@ -1,6 +1,6 @@
-use super::super::exec::{Host, Imports, MemEntity, Store, Val};
-use super::super::parse::{ValType, decode, validate};
-use crate::wasm::test_util::{self as t, I32, I64};
+use super::super::exec::{Imports, Store, Val};
+use super::super::parse::{decode, validate};
+use crate::wasm::test_util::{self as t, I32, I64, NoHost};
 
 fn ok(bytes: &[u8]) {
     if let Err(e) = decode(bytes) {
@@ -138,19 +138,6 @@ fn module_level_references_are_checked() {
 
 // ---- no input panics ---------------------------------------------------------------------------
 
-struct NoHost;
-impl Host for NoHost {
-    fn call_host(
-        &mut self,
-        _: usize,
-        _: &[Val],
-        _: &[ValType],
-        _: &mut [MemEntity],
-    ) -> Result<Vec<Val>, String> {
-        Err("no imports".into())
-    }
-}
-
 /// xorshift64*: deterministic, no dependencies.
 struct Rng(u64);
 impl Rng {
@@ -203,8 +190,25 @@ fn seeds() -> Vec<Vec<u8>> {
         (11, vec![1, 0, 0x41, 4, 0x0b, 4, 1, 2, 3, 4]),
     ]);
     with_everything.extend(t::module(&[(0, vec![1, b'x', 9, 9])])[8..].iter());
+    let with_tags = |code: &[u8]| {
+        t::module(&[
+            (1, t::vec(&[t::func_type(&[I32], &[I32]), t::func_type(&[I32], &[])])),
+            (3, vec![1, 0]),
+            (13, vec![2, 0, 1, 0, 1]),
+            (7, t::vec(&[t::export("f0", 0, 0), t::export("t0", 4, 1)])),
+            (10, t::vec(&[t::body(code)])),
+        ])
+    };
     vec![
         with_everything,
+        with_tags(&[
+            0x06, 0x7f, 0x06, 0x7f, 0x41, 1, 0x08, 0, 0x18, 0, // try, try, throw, delegate
+            0x07, 1, 0x1a, 0x09, 0, 0x07, 0, 0x41, 2, 0x6a, 0x19, 0x09, 0, 0x0b, // catch, rethrow
+        ]),
+        with_tags(&[
+            0x02, 0x7f, 0x02, 0x69, 0x1f, 0x40, 2, 0x00, 1, 1, 0x03, 0, // try_table
+            0x20, 0, 0x08, 0, 0x0b, 0x00, 0x0b, 0x0a, 0x0b, // throw, throw_ref
+        ]),
         t::func(&[I32, I32], &[I32], &[0x20, 0, 0x20, 1, 0x6d]), // i32.div_s
         t::funcs(
             &[
@@ -320,6 +324,7 @@ fn mutated_modules_never_panic() {
         }
         let r = std::panic::catch_unwind(|| {
             let Ok(m) = decode(&bytes) else { return false };
+            #[cfg(feature = "jit")]
             for f in 0..m.func_types.len() as u32 {
                 let _ = super::super::translate::translate(&m, m.imported_func_count + f);
             }

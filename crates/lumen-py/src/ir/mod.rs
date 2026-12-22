@@ -27,7 +27,7 @@ use lumen_vm::ir::{Const, Function, FuncId, Library as IrLibrary, Module as Prog
 use crate::ast::{self, FunctionDef, Stmt, StmtKind};
 #[cfg(feature = "aot-dynamic")]
 use crate::import::dynamic::{self, Library};
-use crate::object::{Kind, Value};
+use crate::object::{Kind, SharedNames, Value};
 use crate::symtable::{self, SymTable};
 use crate::vm::Interp;
 use function::Fx;
@@ -477,12 +477,12 @@ pub(crate) enum Mode {
     Single,
 }
 
-pub(crate) fn bytecode(tree: ast::Module, file: &str, mode: Mode) -> Result<Rc<crate::bytecode::Code>, Refusal> {
+pub(crate) fn bytecode(tree: ast::Module, file: &str, mode: Mode, names: &SharedNames) -> Result<Rc<crate::bytecode::Code>, Refusal> {
     let source = Source::new(tree, None, file).map_err(Refusal::Syntax)?;
-    write_bytecode(&source, file, mode).map_err(Refusal::Other)
+    write_bytecode(&source, file, mode, names).map_err(Refusal::Other)
 }
 
-fn write_bytecode(source: &Source, file: &str, mode: Mode) -> Result<Rc<crate::bytecode::Code>, String> {
+fn write_bytecode(source: &Source, file: &str, mode: Mode, names: &SharedNames) -> Result<Rc<crate::bytecode::Code>, String> {
     let mut cx = Cx { interp: true, displays: mode == Mode::Single, flags: Flags { formats: true, ..Flags::default() }, ..Cx::default() };
     let main = cx.reserve();
     let body = match (mode, &source.tree.body[..]) {
@@ -506,7 +506,7 @@ fn write_bytecode(source: &Source, file: &str, mode: Mode) -> Result<Rc<crate::b
     };
     program.link(functions)?;
     program.check()?;
-    let target = target::Bytecode::new(infos);
+    let target = target::Bytecode::new(infos, names.clone());
     target::Unit::start(target, lumen_vm::ir::encode::Prepared::lazy(program))
 }
 

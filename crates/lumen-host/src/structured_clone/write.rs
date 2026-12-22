@@ -217,7 +217,10 @@ impl<'a> Writer<'a> {
             self.sink.raw(&bytes);
             return Ok(());
         }
-        let brand = ctx.clone_brand(value);
+        let mut brand = ctx.clone_brand(value);
+        if matches!(brand, CloneBrand::Uncloneable("Proxy")) && super::is_hidden_proxy(ctx, value) {
+            brand = CloneBrand::Ordinary;
+        }
         if let CloneBrand::Uncloneable(kind) = brand {
             return Err(clone_error(if kind == "Function" {
                 format!("{} could not be cloned.", ctx.function_source_text(value))

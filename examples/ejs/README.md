@@ -15,7 +15,7 @@ reported the benchmark below taking **55.8 minutes** on lumen.
 
 ```sh
 ./fetch.sh        # downloads the benchmark bundle (solver + embedded player + challenges)
-./bench.sh        # times it on lumen (and node/bun/qjs when installed)
+./bench.sh        # times it on lumen (and node/bun/qjs when installed); --all adds --tier=interp
 ```
 
 The bundle is the exact reproducer from issue #12 — the ejs core solver with a player and
@@ -23,7 +23,11 @@ two `n`-challenges baked in; it prints the solved challenge results as JSON. To 
 fresh bundle from upstream instead, see yt-dlp/ejs's own build docs (`rollup` via
 `pnpm`/`deno`/`bun`; release assets ship the prebuilt `yt.solver.core.js`).
 
+`bench.sh` builds the `lumen` binary of `lumen-js` and runs it with `--tier=bytecode`.
+
 ## Numbers (Apple M-series, 2026-07)
+
+A record of that machine and build. `--tier=jit` is today an alias of `--tier=bytecode`.
 
 | runtime | time | notes |
 |---|---:|---|

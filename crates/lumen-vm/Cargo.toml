@@ -21,7 +21,7 @@ default = ["runtime"]
 # Keep the original desktop bundle. A frontend can instead select hosted
 # without the native compiler, executable image loader or LLVM driver.
 runtime = ["hosted", "jit", "llvm"]
-hosted = ["heap", "portable-bytecode", "portable-coro", "portable-string", "portable-table", "lumen-common/hosted", "dep:lumen-os", "dep:web-time"]
+hosted = ["heap", "portable-bytecode", "portable-coro", "portable-string", "portable-table", "lumen-common/hosted", "lumen-common/native", "dep:lumen-os", "dep:web-time"]
 jit = ["hosted", "dep:lumen-codegen", "lumen-os/native"]
 llvm = ["jit", "dep:lumen-llvm", "lumen-common/sha2"]
 llvm-loop-simd = ["llvm", "lumen-llvm/loop-simd"]
@@ -74,7 +74,7 @@ aot-observe = ["aot-managed"]
 # types are only known at run time. Suspension is a separate choice.
 # Generated numeric calls use the same libm and ECMAScript operations via
 # their target C exports. The compiler only needs their ABI.
-aot-dynamic = ["aot-record", "aot-call", "aot-string", "aot-table", "portable-bytecode", "aot-ecma-math", "lumen-common/portable-numbers", "lumen-common/portable-numbers-text", "lumen-common/portable-search", "lumen-common/portable-patterns", "lumen-common/portable-sort", "lumen-common/portable-library", "lumen-common/portable-special", "lumen-common/portable-civil", "lumen-common/mt19937", "lumen-common/braces"]
+aot-dynamic = ["aot-record", "aot-call", "aot-string", "aot-table", "portable-bytecode", "aot-number-math", "lumen-common/portable-numbers", "lumen-common/portable-numbers-text", "lumen-common/portable-search", "lumen-common/portable-patterns", "lumen-common/portable-sort", "lumen-common/portable-library", "lumen-common/portable-special", "lumen-common/portable-civil", "lumen-common/mt19937", "lumen-common/braces"]
 # Report every runtime error with its origin on the error channel.
 aot-trace = ["aot-dynamic"]
 # Integer overflow can promote to arbitrary precision, as the module's rules ask.
@@ -103,7 +103,7 @@ ir = ["hosted", "aot-abi"]
 aot-init = []
 aot-traps = []
 aot-math = ["dep:libm"]
-aot-ecma-math = ["aot-math", "dep:lumen-common", "lumen-common/ecma-math"]
+aot-number-math = ["aot-math", "dep:lumen-common", "lumen-common/ecma-math"]
 # Browser embeds can opt into the shared WebAssembly JIT host.
 wasm-host = ["jit", "dep:wasm-bindgen", "dep:js-sys"]
 # Exact slab-chunk counters in `lumen_common::fastalloc` (the engine's memory report).

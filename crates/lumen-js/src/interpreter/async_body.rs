@@ -27,7 +27,7 @@ impl Interp {
         let fused = self.take_await_call(fn_obj) && self.promise_hooks.is_none();
         let early = self.promise_hooks.is_some().then(|| self.new_promise());
         use crate::coroutine::Suspend;
-        let (coro, suspend) = match crate::ir::suspend::IrCoro::new(self, body, closure.clone(), this_val, args, func.is_strict) {
+        let (coro, suspend) = match crate::ir::suspend::IrCoro::new(self, body, closure.clone(), this_val, args, (&**func).into()) {
             Ok(coro) => {
                 let mut coro = crate::coroutine::Coroutine::Ir(Box::new(coro));
                 let suspend = coro.resume(self, crate::coroutine::Resume::Next(Value::Undefined));

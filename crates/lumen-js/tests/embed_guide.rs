@@ -230,6 +230,19 @@ fn bound_the_call_depth() {
 }
 
 #[test]
+fn collect_garbage_in_spare_time() {
+    on_big_stack(|| {
+        let mut engine = Engine::new();
+        engine.eval("function frame() { for (let i = 0; i < 1000; i++) { const a = {}; a.self = a; } }", false).unwrap();
+        for _ in 0..10 {
+            engine.eval("frame()", false).unwrap();
+            engine.collect_garbage_for(std::time::Duration::from_millis(2));
+        }
+        while !engine.collect_garbage_for(std::time::Duration::from_millis(2)) {}
+    });
+}
+
+#[test]
 fn abrupt_completions_convert_to_values() {
     on_big_stack(|| {
         let mut engine = Engine::new();

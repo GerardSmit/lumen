@@ -1,7 +1,8 @@
 # Architecture
 
 Lumen is one engine hosting several languages: JavaScript / TypeScript (`crates/lumen-js`), Python
-(`crates/lumen-py`) and Luau (`crates/lumen-luau`). This page explains the crate map, what is
+(`crates/lumen-py`), Luau (`crates/lumen-luau`), GDScript (`crates/lumen-gdscript`) and Pascal
+Script (`crates/lumen-pascal`). This page explains the crate map, what is
 shared and what is per language, how a value, a string, a table and a call move through the
 shared core, and how a new language is added. The shared core itself is specified in
 [lumen-vm.md](lumen-vm.md); this page does not repeat it.
@@ -28,7 +29,7 @@ shared core, and how a new language is added. The shared core itself is specifie
 
 | Layer | Crates | Contains |
 |---|---|---|
-| Languages | `lumen` (JS/TS), `lumen-py`, `lumen-luau` | Lexer, parser, compiler, value enum, language semantics, standard library, CLI |
+| Languages | `lumen-js` (JS/TS), `lumen-py`, `lumen-luau`, `lumen-gdscript`, `lumen-pascal` | Lexer, parser, compiler, value enum, language semantics, standard library, CLI |
 | Shared VM core | `lumen-vm` | Heap and cycle collector, value layout contract and NaN-box packing, string core, ordered map / dense array / shapes, frames, handlers, coroutines, tiering, inline-cache pages, register bytecode, dispatch loop, JIT front end |
 | Code generation | `lumen-codegen` | Typed low-level IR (codegen IR), its passes, and Lumen's own x86-64 / AArch64 / ARM / wasm machine code emitters. `lumen-vm::exec::native` turns its output into runnable code |
 | LLVM code generation | `lumen-llvm` | Turns codegen IR into LLVM IR, and that into native code |
@@ -41,7 +42,7 @@ shared core, and how a new language is added. The shared core itself is specifie
 
 Dependencies run downward: languages depend on the shared core, `lumen-bind`, `lumen-common` and
 `lumen-os`; `lumen-vm` may depend on `lumen-common`, never the reverse; nothing in the shared
-layers depends on a language. (`lumen-py` has `lumen` as a dev-dependency only, for
+layers depends on a language. (`lumen-py` has `lumen-js` as a dev-dependency only, for
 `tests/dual_lang.rs`.)
 
 ## What is shared and what is per language
@@ -52,7 +53,7 @@ layers depends on a language. (`lumen-py` has `lumen` as a dev-dependency only, 
 | Collection | Cycle collector driver, generational schedule, finalizer / resurrection protocol | `CollectHost`: side tables, extra roots, finalizer meaning (`__del__`, WeakRef callbacks) |
 | Values | 16-byte layout contract, `PackSpec` / `Packed` NaN boxing | The `Value` enum and tag table (JS `Undefined` / `Sym`, Python `NotImplemented`, Luau `Vector`) |
 | Strings | `StrCore`: refcounted byte buffer, in-place append, ropes, views, cached hash | Encoding layer: JS UTF-8 plus UTF-16 index, Python code-point index, Luau raw bytes |
-| Containers | `OrderedMap`, `DenseArray`, `Shapes` | Which one an object uses, and what a key lookup means |
+| Containers | `OrderedMap`, `DenseStorage`, `ShapeTable` | Which one an object uses, and what a key lookup means |
 | Execution | Frames, handlers and unwind, coroutines, tier counters, IC pages, the dispatch loop | The compiler to bytecode, extension ops, slow paths (coercions, metamethods, dunder protocol) |
 | Native code | JIT front end for core ops, `exec::native` backends | `JitSpec` / `TableSpec` describing the value and table layout; lowering of extension ops |
 | Natives | `lumen-bind` descriptors, argument conversion, errors | One `Host` impl per language |
@@ -60,15 +61,15 @@ layers depends on a language. (`lumen-py` has `lumen` as a dev-dependency only, 
 
 Why: the performance-critical pieces (refcount protocol, collector, string append, array
 storage, frame handling, tiering, inline caches) are the same problem in every language. Fixing
-or speeding one of them in a shared crate benefits all three, and a language-specific copy
+or speeding one of them in a shared crate benefits every language, and a language-specific copy
 would drift. The pieces that define a language (what `+` means, what a property lookup does,
 how errors are worded) cannot be shared, so the base exposes them as hooks.
 
-Current state of the migration: Luau is built on the shared core throughout. Python runs on the
-shared heap and collector. JS uses the shared heap, collector, strings and containers, and
-its compiled code is written through Lumen IR and runs on the shared loop and JIT; functions IR
-does not write stay on the tree-walker (see [languages/js.md](languages/js.md) and
-[roadmap.md](roadmap.md)).
+Every language runs its compiled code on the shared loop and JIT and writes that code through
+[Lumen IR](lumen-ir.md). Luau, GDScript and Pascal are built on the shared core throughout.
+Python runs on the shared heap, collector, loop and JIT. JS uses the shared
+heap, collector, strings and containers; functions that IR does not write stay on the
+tree-walker (see [languages/js.md](languages/js.md) and [roadmap.md](roadmap.md)).
 
 ## How things flow through the shared core
 
@@ -166,9 +167,9 @@ Everything language-neutral that was needed along the way went into `lumen-vm`: 
 `TableSpec`, `ExtJit::Int32`, direct JIT calls, and the safepoint hooks were added generically,
 not in `lumen-luau`.
 
-For Python the analogous steps already done are the heap and collector (`PyCollect` host on
-`lumen_vm::collect`, generations in `collect::generations`) and `OrderedMap` for dicts; moving
-its bytecode and JIT onto the shared ones is on the [roadmap](roadmap.md).
+Python took the same steps one at a time: first the heap and collector (`PyCollect` host on
+`lumen_vm::collect`, generations in `collect::generations`) and `OrderedMap` for dicts, then
+Lumen IR, the shared loop and the JIT.
 
 ## Where to go next
 
@@ -176,5 +177,6 @@ its bytecode and JIT onto the shared ones is on the [roadmap](roadmap.md).
   [embedding.md](embedding.md): running the engines from Rust.
 - [lumen-vm.md](lumen-vm.md): every shared module and its contract.
 - [languages/js.md](languages/js.md), [languages/python.md](languages/python.md),
-  [languages/luau.md](languages/luau.md).
+  [languages/luau.md](languages/luau.md), [languages/gdscript.md](languages/gdscript.md),
+  [languages/pascal.md](languages/pascal.md).
 - [roadmap.md](roadmap.md).

@@ -283,9 +283,9 @@ fn vectors_preserve_high_lanes_through_optimization_and_backends() {
 
 #[test]
 fn signed_i32_float_roundtrips_fold_without_losing_high_bits() {
-    for op in [ConvOp::ToJsInt32, ConvOp::ToSintSat] {
+    for op in [ConvOp::ToInt32Modulo, ConvOp::ToSintSat] {
         for to in [Type::I32, Type::I64] {
-            if op == ConvOp::ToJsInt32 && to == Type::I64 {
+            if op == ConvOp::ToInt32Modulo && to == Type::I64 {
                 continue;
             }
             let mut f = Function::new("i32_roundtrip", Signature::new(vec![Type::I32], vec![to]));
@@ -305,7 +305,7 @@ fn signed_i32_float_roundtrips_fold_without_losing_high_bits() {
                 .any(|i| matches!(
                     f.inst(*i),
                     InstData::Convert {
-                        op: ConvOp::FromSint | ConvOp::ToJsInt32 | ConvOp::ToSintSat,
+                        op: ConvOp::FromSint | ConvOp::ToInt32Modulo | ConvOp::ToSintSat,
                         ..
                     }
                 )));
@@ -319,7 +319,7 @@ fn signed_i32_float_roundtrips_fold_without_losing_high_bits() {
     }
     // Both signs are exact as doubles. A high unsigned bit is preserved
     // by wrapping and must saturate for a signed saturating conversion.
-    for op in [ConvOp::ToJsInt32, ConvOp::ToSintSat] {
+    for op in [ConvOp::ToInt32Modulo, ConvOp::ToSintSat] {
         let mut f = Function::new("u32_roundtrip", Signature::new(vec![Type::I32], vec![Type::I32]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
@@ -328,10 +328,10 @@ fn signed_i32_float_roundtrips_fold_without_losing_high_bits() {
         let result = b.convert(op, Type::I32, double);
         b.ret(&[result]);
         b.finish();
-        assert_eq!(f.i32_roundtrip(double, op), (op == ConvOp::ToJsInt32).then_some(x));
+        assert_eq!(f.i32_roundtrip(double, op), (op == ConvOp::ToInt32Modulo).then_some(x));
         opt::optimize(&mut f);
         for value in [0, 1, i32::MAX as u64, 1 << 31, u32::MAX as u64] {
-            let expected = if op == ConvOp::ToJsInt32 { value } else { value.min(i32::MAX as u64) };
+            let expected = if op == ConvOp::ToInt32Modulo { value } else { value.min(i32::MAX as u64) };
             assert_eq!(run(&f, &mut env(), &[value]).unwrap(), [expected]);
         }
     }
@@ -1061,7 +1061,9 @@ fn values_only_exits_read_are_computed_in_the_exits() {
     let iv = b.use_var(i);
     let wide = b.convert(ConvOp::FromSint, Type::F64, iv);
     let seven = b.iconst(Type::I32, 7);
-    let hit = b.icmp(IntCC::Eq, iv, seven);
+    // Several values of `iv` leave here, so the exit has something to compute.
+    let low = b.binary(BinaryOp::Band, iv, seven);
+    let hit = b.icmp(IntCC::Eq, low, seven);
     b.brif(hit, found, &[], cont, &[]);
     b.seal_block(found);
     b.seal_block(cont);
@@ -2019,7 +2021,11 @@ fn licm_keeps_loads_whose_memory_the_loop_writes() {
             |b, p, i, h| {
                 match writer {
                     Writer::SameClass => b.store_with(MemKind::I64, p, i, 8, flags),
-                    Writer::UnknownStore => b.store(MemKind::I64, p, i, 32),
+                    // Nothing says where `p + i` is.
+                    Writer::UnknownStore => {
+                        let at = b.binary(BinaryOp::Iadd, p, i);
+                        b.store(MemKind::I64, at, i, 32)
+                    }
                     Writer::ClobberingCall => {
                         b.call_fn(callee, &[]);
                     }
@@ -2823,21 +2829,25 @@ fn guard_word(b: &mut FunctionBuilder, x: Value, want: i64, join: Block) {
     b.switch_to_block(hot);
 }
 
-/// `for i in 0..n { g = [p+8]; [p+8] = 7; if g == 7 { x = [p+16]; guard x == 3; acc += 9x + i }
-/// else { acc += 5 } }`: the load of 16 sits behind a branch the dispatcher cannot compute.
-fn load_behind_a_variant_branch(flags: MemFlags) -> Function {
+/// `for i in 0..n { g = [q+8]; [q+8] = 7; if g != 99 { x = [p+16]; guard x == 3; acc += 9x + i }
+/// else { acc += 5 } }`: the load of 16 sits behind a branch the dispatcher cannot compute. `q` is
+/// `p`, or in other memory when `apart`.
+fn load_behind_a_variant_branch(flags: MemFlags, apart: bool) -> Function {
     let mut f = Function::new("version_stable", licm_sig());
-    let heap = MemFlags::new(AliasClass::HEAP).notrap();
+    let class = if apart { AliasClass::OTHER } else { AliasClass::HEAP };
+    let tested = MemFlags::new(class).notrap();
     licm_loop(
         &mut f,
         |_, _| vec![],
         |b, p, i, _| {
             let (inner, join) = (b.create_block(), b.create_block());
             let v = b.append_block_param(join, Type::I64);
-            let g = b.load_with(MemKind::I64, p, 8, heap);
+            let q = if apart { b.iconst(Type::I64, 32) } else { p };
+            let g = b.load_with(MemKind::I64, q, 8, tested);
             let seven = b.iconst(Type::I64, 7);
-            b.store_with(MemKind::I64, p, seven, 8, heap);
-            let ok = b.icmp(IntCC::Eq, g, seven);
+            b.store_with(MemKind::I64, q, seven, 8, tested);
+            let other = b.iconst(Type::I64, 99);
+            let ok = b.icmp(IntCC::Ne, g, other);
             let five = b.iconst(Type::I64, 5);
             b.brif(ok, inner, &[], join, &[five]);
             b.seal_block(inner);
@@ -2859,8 +2869,12 @@ fn load_behind_a_variant_branch(flags: MemFlags) -> Function {
 #[test]
 fn version_hoists_a_stable_load_past_a_branch_the_dispatcher_cannot_compute() {
     let heap = MemFlags::new(AliasClass::HEAP);
-    assert!(loads_in_nine_iterations(&load_behind_a_variant_branch(heap.stable()), licm_env, 16) <= 2);
-    assert_eq!(loads_in_nine_iterations(&load_behind_a_variant_branch(heap), licm_env, 16), 9);
+    let loads = |flags, apart| loads_in_nine_iterations(&load_behind_a_variant_branch(flags, apart), licm_env, 16);
+    let hoisted = loads(heap.stable(), true);
+    assert!(hoisted <= 2, "{hoisted}");
+    assert_eq!(loads(heap, true), 9);
+    // The test may be what makes the memory next to it valid.
+    assert_eq!(loads(heap.stable(), false), 9);
 }
 
 /// `for i in 0..n { k = [p+16]; if k == 3 { q = [p+8]; guard q == 7; acc += 9q + i } else

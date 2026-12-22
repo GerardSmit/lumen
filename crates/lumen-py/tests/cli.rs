@@ -235,3 +235,88 @@ fn dash_c_command_is_dedented() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok 2\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// The vendored `subprocess` runs unchanged on Windows, on the POSIX calls of `lumen-os`.
+#[cfg(windows)]
+#[test]
+fn programs_start_on_windows() {
+    let src = r#"
+import os, signal, subprocess, sys
+
+def attempt(*args, **kwargs):
+    try:
+        return subprocess.run(*args, **kwargs).returncode
+    except OSError as e:
+        return type(e).__name__, e.filename
+
+def shell(line, **kwargs):
+    r = subprocess.run(line, shell=True, capture_output=True, text=True, **kwargs)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+print(shell('echo out & echo err 1>&2 & exit 3'))
+print(shell('cd', cwd='C:\\')[1], shell('echo %GREETING%', env={**os.environ, 'GREETING': 'hi'})[1])
+print(subprocess.run([sys.executable, '-c', 'import sys; print(sys.argv[1:])', 'a b', 'c"d', ''], capture_output=True, text=True).stdout.strip())
+
+data = bytes(range(256)) * 1200
+echo = 'import sys; d = sys.stdin.buffer.read(); sys.stdout.buffer.write(d); sys.stderr.write(str(len(d)))'
+r = subprocess.run([sys.executable, '-c', echo], input=data, capture_output=True)
+print(r.stdout == data, r.stderr)
+
+print(attempt(['no-such-program']), attempt(['C:\\no\\such.exe']), attempt('exit', shell=True, cwd='C:\\no'))
+print(attempt(['cmd'], preexec_fn=print)[0])
+
+sleeper = ['ping', '-n', '60', '127.0.0.1']
+p = subprocess.Popen(sleeper, stdout=subprocess.DEVNULL)
+print(p.poll())
+p.terminate()
+print(p.wait() == -signal.SIGTERM)
+try:
+    subprocess.run(sleeper, stdout=subprocess.DEVNULL, timeout=0.2)
+except subprocess.TimeoutExpired:
+    print('timeout')
+
+print(os.waitstatus_to_exitcode(os.system('exit 5')), os.popen('echo popen').read().strip())
+a = subprocess.Popen('echo b& echo a', shell=True, stdout=subprocess.PIPE)
+b = subprocess.Popen(['C:\\Windows\\System32\\sort.exe'], stdin=a.stdout, stdout=subprocess.PIPE)
+a.stdout.close()
+print(b.communicate()[0].split(), a.wait())
+"#;
+    let r = run(&[], "programs", src);
+    let expected = r#"(3, 'out', 'err')
+C:\ hi
+['a b', 'c"d', '']
+True b'307200'
+('FileNotFoundError', 'no-such-program') ('FileNotFoundError', 'C:\\no\\such.exe') ('FileNotFoundError', 'C:\\no')
+OSError
+None
+True
+timeout
+5 popen
+[b'a', b'b'] 0
+"#;
+    assert_eq!(r.out.replace("\r\n", "\n"), expected, "{}", r.err);
+}
+
+#[cfg(windows)]
+#[test]
+fn temporary_folders_work_on_windows() {
+    let src = r#"
+import os, pathlib, shutil, tempfile
+
+folder = tempfile.mkdtemp()
+file = pathlib.Path(folder) / 'sub' / 'a.txt'
+file.parent.mkdir()
+file.write_text('text')
+print(file.exists(), file.resolve().samefile(file), os.path.abspath(folder) == folder)
+shutil.rmtree(folder)
+print(os.path.exists(folder))
+with tempfile.TemporaryDirectory() as folder:
+    print(os.listdir(folder))
+print(os.path.exists(folder))
+with open(os.devnull, 'w') as f:
+    f.write('gone')
+print(os.path.exists(os.devnull))
+"#;
+    let r = run(&[], "folders", src);
+    assert_eq!(r.out.replace("\r\n", "\n"), "True True True\nFalse\n[]\nFalse\nTrue\n", "{}", r.err);
+}

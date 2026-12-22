@@ -148,6 +148,20 @@ pub(crate) fn stash_tree(i: &mut Interp, args: &[Value], scope: &Env) {
     );
 }
 
+/// Whether an activation of the compiled function `func` records its arguments.
+#[inline]
+pub(crate) fn records(func: &Function) -> bool {
+    !func.is_strict && enabled() && is_legacy(func)
+}
+
+/// Record the arguments of the innermost (just pushed) frame, whose function is compiled.
+#[cold]
+#[inline(never)]
+#[cfg(feature = "compiler")]
+pub(crate) fn stash_arguments(i: &mut Interp, args: &[Value]) {
+    put(i, ReflectStash { args: Rc::from(args), scope: None });
+}
+
 fn put(i: &mut Interp, stash: ReflectStash) {
     if let Some(fr) = i.fn_frames.last_mut() {
         fr.extra.get_or_insert_with(Default::default).reflect = Some(stash);

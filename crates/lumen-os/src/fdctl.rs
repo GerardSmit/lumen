@@ -3,6 +3,8 @@
 //! [`crate::fs::open`] and for ones opened elsewhere alike.
 
 use crate::errno::FsError;
+#[cfg(windows)]
+use std::sync::atomic::Ordering::Relaxed;
 
 pub type R<T> = Result<T, FsError>;
 
@@ -46,7 +48,15 @@ pub fn dup2(fd: i32, fd2: i32, inheritable: bool) -> R<i32> {
         }
         Ok(r)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if fd != fd2 {
+            crate::fs::table_only::replace(fd, fd2)?;
+            set_inheritable(fd2, inheritable)?;
+        }
+        Ok(fd2)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (fd, fd2, inheritable);
         Err(FsError("ENOSYS"))
@@ -60,7 +70,9 @@ pub fn get_inheritable(fd: i32) -> R<bool> {
         let flags = check(unsafe { libc::fcntl(fd, libc::F_GETFD) })?;
         Ok(flags & libc::FD_CLOEXEC == 0)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return crate::fs::table_only::with(fd, |file, _| crate::pipe::inheritable(file));
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = fd;
         Err(FsError("ENOSYS"))
@@ -82,7 +94,9 @@ pub fn set_inheritable(fd: i32, inheritable: bool) -> R<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return crate::fs::table_only::with(fd, |file, _| crate::pipe::set_inheritable(file, inheritable));
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (fd, inheritable);
         Err(FsError("ENOSYS"))
@@ -96,7 +110,9 @@ pub fn get_blocking(fd: i32) -> R<bool> {
         let flags = check(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
         Ok(flags & libc::O_NONBLOCK == 0)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return crate::fs::table_only::with(fd, |_, flag| Ok(!flag.is_some_and(|f| f.load(Relaxed))));
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = fd;
         Err(FsError("ENOSYS"))
@@ -118,7 +134,16 @@ pub fn set_blocking(fd: i32, blocking: bool) -> R<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return crate::fs::table_only::with(fd, |_, flag| match flag {
+        Some(flag) => {
+            flag.store(!blocking, Relaxed);
+            Ok(())
+        }
+        None if blocking => Ok(()),
+        None => Err(FsError("ENOSYS")),
+    });
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (fd, blocking);
         Err(FsError("ENOSYS"))
@@ -324,7 +349,7 @@ pub fn fcntl_constants() -> Vec<(&'static str, i64)> {
     v
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
 

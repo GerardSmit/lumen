@@ -446,6 +446,13 @@ pub unsafe fn drop_word<T>(bits: u64) {
     drop(read_word::<T>(bits));
 }
 
+/// Whether `bits` has one of the [`valid_tags`] and so is no number.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn is_tagged(bits: u64) -> bool {
+    bits << 1 >= (CANON_NAN + (1 << TAG_SHIFT)) << 1
+}
+
 /// Whether `tags` is a valid tag set: NaN patterns with an empty payload above [`CANON_NAN`],
 /// pairwise distinct.
 pub const fn valid_tags(tags: &[u64]) -> bool {
@@ -587,6 +594,9 @@ macro_rules! pack_spec {
 
             #[inline(always)]
             unsafe fn value_words(bits: u64) -> (u64, u64) {
+                if !$crate::value::is_tagged(bits) {
+                    return ($num_tag, bits);
+                }
                 match bits & !$crate::value::PAYLOAD_MASK {
                     $( $imm_pack => ($imm_tag, 0), )*
                     $bool_pack => ($bool_tag | (bits & 1) << 8, 0),
@@ -597,6 +607,9 @@ macro_rules! pack_spec {
 
             #[inline(always)]
             unsafe fn clone_value_words(bits: u64) -> (u64, u64) {
+                if !$crate::value::is_tagged(bits) {
+                    return ($num_tag, bits);
+                }
                 match bits & !$crate::value::PAYLOAD_MASK {
                     $( $imm_pack => ($imm_tag, 0), )*
                     $bool_pack => ($bool_tag | (bits & 1) << 8, 0),

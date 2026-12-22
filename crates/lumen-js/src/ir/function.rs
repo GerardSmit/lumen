@@ -8,7 +8,7 @@ use lumen_vm::ir::{fold_binary, Args, Builder, Capture, Compare, Const, FuncId, 
 
 use super::annotations::Annotations;
 use super::expr::arith;
-use super::scope::{self, id, Facts, Id, Opens, ARGUMENTS, DEFAULT, NEW_TARGET, RECEIVER, THIS, WITH};
+use super::scope::{self, id, Facts, Id, Opens, Private, ARGUMENTS, DEFAULT, NEW_TARGET, RECEIVER, THIS, WITH};
 use super::{rules, Program};
 use crate::ast::*;
 use crate::interpreter::{collect_hoist_ops, unwrap_export};
@@ -59,8 +59,8 @@ impl Variable {
 pub(super) struct Scope {
     pub id: Id,
     pub names: HashMap<String, Variable>,
-    /// The private names of a class: the variable that holds the key of each, and whether it is a method that cannot be assigned.
-    pub private: HashMap<String, (String, bool)>,
+    /// The private names of a class.
+    pub private: HashMap<String, Private>,
 }
 
 /// A loop, `switch` or labeled statement that jumps can name.
@@ -79,7 +79,7 @@ enum Mapping {
     None,
     /// The parameters are mirrored into the list on every assignment of this function.
     List(Reg),
-    /// The elements of the object are accessors of the parameters.
+    /// The elements of the object are the parameters.
     Object { object: Reg, list: Reg },
 }
 
@@ -227,6 +227,17 @@ impl<'a> Compiler<'a> {
         self.close_function(at, dst)
     }
 
+    /// Compile a part of a class, which is strict code whatever is around the class.
+    pub(super) fn strictly<T>(&mut self, part: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        if self.f().strict { return part(self); }
+        self.f().strict = true;
+        self.b().rules(Some(rules(true)));
+        let made = part(self);
+        self.f().strict = false;
+        self.b().rules(None);
+        made
+    }
+
     /// The body of a module, as a function without captures.
     pub fn module(&mut self, name: &str, body: &Vec<Stmt>, strict: bool, waits: bool) -> Res<FuncId> {
         let at = self.serial();
@@ -271,9 +282,10 @@ impl<'a> Compiler<'a> {
         }
         let at = self.serial();
         let text = match member.class {
-            Some(class) if matches!(member.role, Role::Constructor { .. }) && class.source.is_some() => {
+            Some(class) if matches!(member.role, Role::Constructor { .. }) => {
                 let mut whole = (**f).clone();
-                whole.source = class.source.clone();
+                if class.source.is_some() { whole.source = class.source.clone(); }
+                whole.fields = scope::plain_fields(class);
                 Rc::new(whole)
             }
             _ => f.clone(),
@@ -324,14 +336,7 @@ impl<'a> Compiler<'a> {
             // changes it; else it is an object of its own whose length is a property.
             if facts.exposed(scope) || assigned(true) {
                 let object = self.reg();
-                self.helper("__arguments", &[list], object);
-                self.temporary(|c| {
-                    let (key, length) = (c.reg(), c.reg());
-                    c.constant(key, "length");
-                    c.emit(Op::Length { dst: length, src: list });
-                    c.emit(Op::Define { on: object, key, src: length, enumerable: false });
-                    Ok(())
-                })?;
+                self.helper("%arguments", &[list], object);
                 self.declare_value(scope, ARGUMENTS, object)?;
                 if mapped { mapping = Mapping::Object { object, list }; }
             } else {
@@ -346,7 +351,7 @@ impl<'a> Compiler<'a> {
         }
         // The defaults and patterns of a generator's parameters run at its call.
         let computed = |p: &crate::ast::Param| !matches!(p.pattern, Pattern::Ident(_)) || p.default.as_deref().is_some_and(|d| literal(d).is_none());
-        if f.is_generator && !f.is_async && f.params.iter().any(computed) {
+        if f.is_generator && f.params.iter().any(computed) {
             self.b().function().traits.primed = true;
             self.emit(Op::Yield { values: Args::none(), results: Results::NONE });
         }
@@ -356,7 +361,22 @@ impl<'a> Compiler<'a> {
             self.b().open_targets(&[end]);
             self.f().ending = Some((end, result));
         }
-        self.body(&f.body(), f.is_strict, &scope::parameter_names(f))?;
+        let own_names = scope::shadowed(f);
+        if own_names.is_empty() {
+            self.body(&f.body(), f.is_strict, &scope::parameter_names(f))?;
+        } else {
+            // A variable of the body starts with the value of the parameter.
+            let values = own_names.iter().map(|n| {
+                let value = self.reg();
+                let var = self.own(n).ok_or("a parameter without its variable")?;
+                self.load(&var, value).map(|()| value)
+            }).collect::<Res<Vec<_>>>()?;
+            let at = id(Opens::Body, &**f);
+            self.open(at);
+            for (n, value) in own_names.iter().zip(values) { self.declare_value(at, n, value)?; }
+            self.body(&f.body(), f.is_strict, &own_names)?;
+            self.scopes().pop();
+        }
         if let Some((end, result)) = self.f().ending.take() {
             if self.b().reaches_end() { self.constant(result, Const::Nil); }
             self.b().close_targets();
@@ -411,7 +431,8 @@ impl<'a> Compiler<'a> {
         }
         if derived || uses & SCAN_NEW_TARGET != 0 {
             let target = self.reg();
-            self.emit(Op::NewTarget { dst: target });
+            // Nothing constructs a generator or an asynchronous function.
+            if self.f().generator || self.f().asynchronous { self.constant(target, Const::Nil); } else { self.emit(Op::NewTarget { dst: target }); }
             self.declare_value(scope, NEW_TARGET, target)?;
         }
         Ok(())
@@ -437,10 +458,11 @@ impl<'a> Compiler<'a> {
                     self.bind(n, Place::Cell(cell), Kind::Variable, false);
                     cells.push((n, i, self.own(n).ok_or("a parameter without its variable")?));
                 }
-                Pattern::Ident(n) if p.default.is_none() => self.declare_value(scope, n, first + i)?,
-                pattern => for n in scope::names_in(pattern) { self.declare_nil(scope, &n)?; },
+                Pattern::Ident(n) if p.default.is_none() && !self.facts.early(scope, n) => self.declare_value(scope, n, first + i)?,
+                pattern => self.declare_parameters(scope, pattern)?,
             }
         }
+        if let Some(p) = f.params.last().filter(|_| rest) { self.declare_parameters(scope, &p.pattern)?; }
         // Of a repeated name only the last parameter is mapped.
         let last: Vec<(usize, Variable)> = cells.iter().enumerate()
             .filter(|(k, (n, ..))| !cells[k + 1..].iter().any(|(m, ..)| m == n))
@@ -456,11 +478,13 @@ impl<'a> Compiler<'a> {
                 self.f().mapped = Some((list, params));
             }
             Mapping::Object { object, list } => {
-                for (i, var) in last { self.map_argument(object, list, i, var)?; }
+                for (i, var) in last {
+                    if let Place::Cell(cell) = var.place { self.map_argument(object, list, i, cell)?; }
+                }
             }
         }
         for (i, p) in f.params[..plain].iter().enumerate() {
-            if matches!((&p.pattern, &p.default), (Pattern::Ident(_), None)) { continue; }
+            if matches!((&p.pattern, &p.default), (Pattern::Ident(n), None) if !self.facts.early(scope, n)) { continue; }
             let value = first + i;
             if let Some(d) = &p.default { self.default(value, d, name_of(&p.pattern))?; }
             self.bind_pattern(&p.pattern, value, Some(DeclKind::Let))?;
@@ -477,8 +501,20 @@ impl<'a> Compiler<'a> {
                     Ok(())
                 })?;
             }
-            for n in scope::names_in(&p.pattern) { self.declare_nil(scope, &n)?; }
             self.bind_pattern(&p.pattern, list, Some(DeclKind::Let))?;
+        }
+        // The body runs with every parameter set.
+        for n in scope::parameter_names(f) {
+            if let Some(var) = self.scopes().last_mut().and_then(|s| s.names.get_mut(&n)) { var.checked = false; }
+        }
+        Ok(())
+    }
+
+    /// The names of a parameter that gets its value after others were computed.
+    fn declare_parameters(&mut self, scope: Id, pattern: &Pattern) -> Res {
+        for n in scope::names_in(pattern) {
+            self.declare_early(scope, &[(n.clone(), DeclKind::Let)])?;
+            if self.own(&n).is_none() { self.declare_nil(scope, &n)?; }
         }
         Ok(())
     }
@@ -509,7 +545,7 @@ impl<'a> Compiler<'a> {
         for (name, f) in functions {
             if !self.facts.late(&f) { self.set_function(&name, &f)?; }
         }
-        self.statements(body)
+        self.disposing(body, |c| c.statements(body))
     }
 
     pub fn set_function(&mut self, name: &str, f: &Rc<Function>) -> Res {
@@ -518,7 +554,16 @@ impl<'a> Compiler<'a> {
             let shown = if name == DEFAULT { "default" } else { name };
             c.function(f, Member { name: Some(shown), ..Member::default() }, dst)?;
             let var = c.own(name).ok_or("an undeclared function")?;
-            c.store(&var, dst)
+            let module = &c.program.modules[c.module];
+            match &var.place {
+                Place::Global(global) if module.declared && !module.script => {
+                    let (key, unused) = (c.reg(), c.reg());
+                    c.constant(key, global.as_str());
+                    c.emit(Op::library(unused, I::DeclareFunction, [key, dst]));
+                    Ok(())
+                }
+                _ => c.store(&var, dst),
+            }
         })
     }
 
@@ -732,9 +777,9 @@ impl<'a> Compiler<'a> {
         self.resolve(name)?.1.ok_or_else(|| format!("`{}` outside of where it has a meaning", name.trim_start_matches('%')))
     }
 
-    /// The variable that holds the key of a private name, and whether it is a method.
-    pub fn private(&self, name: &str) -> Res<(String, bool)> {
-        self.frames.iter().rev().flat_map(|f| f.scopes.iter().rev()).find_map(|s| s.private.get(name).cloned())
+    /// What a private name stands for.
+    pub fn private(&self, name: &str) -> Res<Private> {
+        self.frames.iter().rev().flat_map(|f| f.scopes.iter().rev()).find_map(|s| s.private.get(name).copied())
             .ok_or_else(|| format!("{name} is not declared in an enclosing class"))
     }
 
@@ -813,33 +858,16 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// Make element `at` of the `arguments` object read and write the parameter `var`, while the
-    /// call passed it.
-    fn map_argument(&mut self, object: Reg, list: Reg, at: usize, var: Variable) -> Res {
-        let depth = self.frames.len() - 1;
-        let name = var.name.clone();
+    /// Make element `at` of the `arguments` object and the parameter in `cell` one, when the call
+    /// passed it.
+    fn map_argument(&mut self, object: Reg, list: Reg, at: usize, cell: Reg) -> Res {
         self.temporary(|c| {
-            let (index, inside, length, function, skip) = (c.reg(), c.reg(), c.reg(), c.reg(), c.b().label());
+            let (index, inside, length, unused, skip) = (c.reg(), c.reg(), c.reg(), c.reg(), c.b().label());
             c.emit(Op::Length { dst: length, src: list });
             c.emit(Op::Const { dst: index, value: Const::Num(at as f64) });
             c.emit(Op::Compare { dst: inside, op: Compare::Lt, lhs: index, rhs: length });
             c.b().branch(inside, false, skip);
-            for setter in [false, true] {
-                let var = var.clone();
-                c.synthetic(&name, usize::from(setter), function, |s| {
-                    let shared = s.reach(depth, var)?;
-                    if setter {
-                        s.store(&shared, 1)?;
-                        s.b().ret(Args::none());
-                    } else {
-                        let value = s.reg();
-                        s.load(&shared, value)?;
-                        s.b().ret(Args::one(value));
-                    }
-                    Ok(())
-                })?;
-                c.emit(Op::Accessor { on: object, key: index, function, setter, enumerable: true });
-            }
+            c.emit(Op::library(unused, I::ShareElement, [object, index, cell]));
             c.b().bind(skip);
             Ok(())
         })

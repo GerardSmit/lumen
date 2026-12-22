@@ -9,6 +9,8 @@
 
 use lumen_js::embed::{SendError, Value};
 use lumen_common::search;
+use lumen_os::access::Files;
+use lumen_os::fs::flags::{O_APPEND, O_CREAT, O_EXCL, O_RDWR, O_TRUNC, O_WRONLY};
 
 use crate::codec;
 
@@ -351,78 +353,42 @@ pub(crate) mod bindings {
 
     // ---- fs -----------------------------------------------------------------------------------------
 
-    /// The (code, description) Node prints for an I/O error.
-    fn io_code(e: &std::io::Error) -> (&'static str, &'static str) {
-        let code = lumen_os::errno::uv_code(e);
-        (code, lumen_os::uv::message(code).unwrap_or("unknown error"))
-    }
-
     /// JS rebuilds the error with `syscall` and `path` (fsError) from `code` + message.
-    fn io_err(e: std::io::Error) -> SendError {
-        let (code, desc) = io_code(&e);
-        SendError::new("Error", desc).with_code(code)
+    fn io_err(e: lumen_os::FsError) -> SendError {
+        let code = e.code();
+        SendError::new("Error", lumen_os::uv::message(code).unwrap_or("unknown error")).with_code(code)
     }
 
     /// `fs.readFile(path)` / `fsPromises.readFile(path)`: read on a worker thread.
     #[op(async, name = "readFile")]
-    fn read_file(path: String) -> Result<Vec<u8>, SendError> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(&path).map_err(io_err)?;
-        if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-            return Err(
-                SendError::new("Error", "illegal operation on a directory").with_code("EISDIR")
-            );
-        }
-        let mut out = Vec::with_capacity(f.metadata().map(|m| m.len() as usize + 1).unwrap_or(0));
-        f.read_to_end(&mut out).map_err(io_err)?;
-        Ok(out)
+    fn read_file(files: Files, path: String) -> Result<Vec<u8>, SendError> {
+        files.read_file(&path, 0).map_err(io_err)
     }
 
     /// `fs.writeFile` / `fs.appendFile` and their promise forms: `mode` is flagToMode's
     /// `r+`/`w`/`w+`/`a`/`a+` with an optional trailing `x` (exclusive create).
     #[op(async, name = "writeFile")]
     fn write_file(
+        files: Files,
         path: String,
         data: Vec<u8>,
         mode: String,
         perm: Option<u32>,
     ) -> Result<(), SendError> {
-        use std::io::Write;
         let (base, exclusive) = match mode.strip_suffix('x') {
-            Some(b) => (b.to_string(), true),
-            None => (mode.clone(), false),
+            Some(base) => (base, O_EXCL),
+            None => (mode.as_str(), 0),
         };
-        let mut o = std::fs::OpenOptions::new();
-        match base.as_str() {
-            "a" | "a+" => {
-                o.append(true).create(true);
-                if base == "a+" {
-                    o.read(true);
-                }
-            }
-            "r+" => {
-                o.read(true).write(true);
-            }
-            "w+" => {
-                o.read(true).write(true).create(true).truncate(true);
-            }
-            _ => {
-                o.write(true).create(true).truncate(true);
-            }
-        }
-        if exclusive {
-            o.create_new(true);
-        }
-        #[cfg(unix)]
-        if let Some(p) = perm {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(p);
-        }
-        #[cfg(not(unix))]
-        let _ = perm;
-        let mut f = o.open(&path).map_err(io_err)?;
-        f.write_all(&data).map_err(io_err)?;
-        Ok(())
+        let flags = match base {
+            "a" => O_WRONLY | O_CREAT | O_APPEND,
+            "a+" => O_RDWR | O_CREAT | O_APPEND,
+            "r+" => O_RDWR,
+            "w+" => O_RDWR | O_CREAT | O_TRUNC,
+            _ => O_WRONLY | O_CREAT | O_TRUNC,
+        };
+        files
+            .write_file(&path, &data, flags | exclusive, perm.unwrap_or(0o666))
+            .map_err(io_err)
     }
 
     // ---- registration -------------------------------------------------------------------------------

@@ -316,7 +316,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
         for &i in &f.blocks[b.index()].insts {
             let data = f.inst(i);
             match *data {
-                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToJsInt32, arg, .. } if whole(arg) => {
+                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToInt32Modulo, arg, .. } if whole(arg) => {
                     gain[arg.index()] += w.max(1);
                     continue;
                 }
@@ -491,7 +491,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                     swap.push((f.results(i)[0], s));
                     continue;
                 }
-                InstData::Convert { op: ConvOp::ToJsInt32, arg, .. } if is(arg) => {
+                InstData::Convert { op: ConvOp::ToInt32Modulo, arg, .. } if is(arg) => {
                     let arg = int(f, &mut constants, &mut put, arg).expect("an integer");
                     f.insts[i.index()] = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg };
                 }
@@ -530,7 +530,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                 }
                 _ if data.is_terminator() => {
                     let mut new = data;
-                    let mut slots: Vec<(Block, Vec<Value>)> = new.successors().iter().map(|c| (c.block, c.args.clone())).collect();
+                    let mut slots: Vec<(Block, ValueList)> = new.successors().iter().map(|c| (c.block, c.args.clone())).collect();
                     for (to, args) in &mut slots {
                         for &k in &added[to.index()] {
                             let a = args[k];
@@ -609,7 +609,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
         }
         let next = f.create_block();
         let args = past.iter().map(|&a| f.resolve(a)).collect();
-        let br = f.make_inst(InstData::Brif { cond: every, then: BlockCall { block: next, args: vec![] }, else_: BlockCall { block: *fail, args } });
+        let br = f.make_inst(InstData::Brif { cond: every, then: BlockCall { block: next, args: ValueList::new() }, else_: BlockCall { block: *fail, args } });
         f.blocks[from.index()].insts.push(br);
         f.blocks[next.index()].insts.push(enter);
         let at = f.layout.iter().position(|b| b == from).map_or(f.layout.len(), |k| k + 1);

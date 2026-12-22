@@ -49,6 +49,10 @@ pub struct Ic;
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic;
+
+    fn is_empty(&self) -> bool {
+        true
+    }
 }
 
 const TRIVIAL: u64 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 14;
@@ -217,7 +221,7 @@ impl Lang for Runtime {
             ArithOp::Sub => Some(a - b),
             ArithOp::Mul => Some(a * b),
             ArithOp::Div if b != 0.0 => Some(a / b),
-            ArithOp::Pow => Some(lumen_vm::bytecode::lang::power(a, b)),
+            ArithOp::Pow => Some(lumen_vm::bytecode::power(a, b)),
             _ => None,
         }
     }
@@ -423,6 +427,28 @@ impl Lang for Runtime {
         Ok(NativeRet::Return(1))
     }
 
+    const RAW_ENTRIES: bool = true;
+
+    #[cfg(feature = "jit")]
+    fn raw_entry(&self, f: &Value) -> Option<lumen_bind::RawEntry> {
+        let Value::Func(g) = f else { return None };
+        // SAFETY: as in `callee`.
+        let ObjKind::Native(n) = (unsafe { &payload(g).kind }) else { return None };
+        n.desc.raw
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_error(&mut self, th: &mut VmThread, _: NativeCall, error: lumen_bind::NativeError) -> Value {
+        self.set_th(th);
+        <crate::bind::Pas as lumen_bind::Host>::error(self, error)
+    }
+
+    #[cfg(feature = "jit")]
+    fn raw_wide(&mut self, th: &mut VmThread, _: NativeCall, n: i128) -> R<Value> {
+        self.set_th(th);
+        <crate::bind::Pas as lumen_bind::Host>::from_int(self, n)
+    }
+
     // ---- extension ops ----------------------------------------------------------------------------
 
     fn ext_len(op: u8, _word: u32) -> usize {
@@ -490,15 +516,16 @@ impl Lang for Runtime {
             ex::STGLOB => ExtJit::Leaf { writes: None, leaf: fast_leaf },
             ex::SETFIELD | ex::REFSET | ex::CATCH | ex::THROW | ex::APPEND | ex::RESIZE => ExtJit::Call { writes: None, branch: None },
             ex::BRSAME => ExtJit::Call { writes: None, branch: Some(i.aux as usize) },
-            ex::BITS => {
-                let op = match Bits::from_u32(i.aux.min(4)) {
+            ex::BITS | ex::BITSK => {
+                let constant = i.opcode() == ex::BITSK;
+                let op = match Bits::from_u32(if constant { i.c() as u32 } else { i.aux }.min(4)) {
                     Bits::And => Int64Op::And,
                     Bits::Or => Int64Op::Or,
                     Bits::Xor => Int64Op::Xor,
                     Bits::Shl => Int64Op::Shl,
                     Bits::Shr => return ExtJit::Call { writes: Some((a, 1)), branch: None },
                 };
-                ExtJit::Int64 { op, dst: a, x: b, y: c }
+                if constant { ExtJit::Int64K { op, dst: a, x: b, k: i.aux } } else { ExtJit::Int64 { op, dst: a, x: b, y: c } }
             }
             ex::CONV => {
                 let width = match Conv::from_u8(c) {
@@ -799,7 +826,7 @@ impl Lang for Runtime {
     }
 
     #[inline]
-    fn catchable(exc: &Value) -> bool {
+    fn catchable(&self, exc: &Value) -> bool {
         !ops::exc(exc).is_some_and(|e| e.fatal)
     }
 

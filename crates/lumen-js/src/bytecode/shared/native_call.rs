@@ -35,7 +35,10 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     let crate::value::Callable::User(u) = &b.call else { return [0; 4] };
     let Some(Some(chunk)) = u.func.code.get() else { return [0; 4] };
     // Native code enters the closure that `JIT_RESOLVE` gave it for this function.
-    if u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & (FN_SUSPENDS | FN_DERIVED) != 0) {
+    if u.func.is_generator
+        || u.func.is_async
+        || u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & (FN_SUSPENDS | FN_DERIVED) != 0)
+    {
         return [0; 4];
     }
     // A native-to-native first call can precede enter_direct. Establish
@@ -44,7 +47,8 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
         caller.data.fn_flags.set(fn_flags_of(u, chunk));
     }
     let site = caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32);
-    let simple = chunk.arguments_slot.is_none()
+    let simple = !crate::bytecode::reflect::records(&u.func)
+        && chunk.arguments_slot.is_none()
         && chunk.rest_slot.is_none()
         && chunk.n_params < (1 << SITE_COUNT_BITS)
         && chunk.n_slots < (1 << SITE_COUNT_BITS);
@@ -201,20 +205,22 @@ pub(super) unsafe fn enter_quick(
     if u.body.is_none() && !construct && i.class_info.contains_key(&fn_ptr) {
         return false;
     }
-    let chunk = data.chunk();
+    if crate::bytecode::reflect::records(&u.func) {
+        return false;
+    }
     let call = Entry {
         env: Rc::as_ptr(&u.env),
-        chunk,
+        chunk: data.chunk,
         fn_ptr,
         site: match caller {
             Some((code, pc)) => code.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32),
             None => i.cur_site,
         },
-        np: chunk.n_params,
-        ns: chunk.n_slots,
+        np: data.params as usize,
+        ns: data.slots as usize,
         strict: flags & FN_STRICT != 0,
         arrow: flags & FN_ARROW != 0,
-        this: chunk.uses_this(),
+        this: data.this,
         construct,
     };
     enter(i, call, regs, nargs)

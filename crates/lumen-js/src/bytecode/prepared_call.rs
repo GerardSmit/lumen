@@ -58,12 +58,12 @@ impl PreparedCall {
     /// Whether the `left` calls to come of the loop `op` over `o` are for [`PreparedCall::walk`].
     #[cfg(feature = "compiler")]
     #[inline]
-    pub(crate) fn walks(&mut self, i: &mut Interp, op: super::walk::Walk, o: Option<&Gc>, left: usize) -> bool {
+    pub(crate) fn walks(&mut self, i: &mut Interp, op: super::walk::Walk, o: Option<&Gc>, left: u64) -> bool {
         self.walks && left > 1 && matches!(self.kind, Kind::Direct) && self.find_walk(i, op, o, left)
     }
 
     #[cfg(feature = "compiler")]
-    fn find_walk(&mut self, i: &mut Interp, op: super::walk::Walk, o: Option<&Gc>, left: usize) -> bool {
+    fn find_walk(&mut self, i: &mut Interp, op: super::walk::Walk, o: Option<&Gc>, left: u64) -> bool {
         match super::walk::of(i, op, &self.callee, o, left) {
             Ok(w) => {
                 self.walk = Some(w);
@@ -79,10 +79,10 @@ impl PreparedCall {
     /// Run the rest of the loop [`PreparedCall::walks`] found: the elements `from..len` of `obj`,
     /// with what the method built so far and what else the loop takes.
     #[cfg(feature = "compiler")]
-    pub(crate) fn walk(&mut self, i: &mut Interp, obj: &Value, from: usize, len: usize, built: Value, more: Value) -> Result<Value, Value> {
+    pub(crate) fn walk(&mut self, i: &mut Interp, obj: &Value, from: u64, len: u64, built: Value, more: Value) -> Result<Value, Value> {
         let walk = self.walk.take().unwrap_or_default();
         i.vm_shared.callbacks = i.vm_shared.callbacks.wrapping_add(1);
-        let n = |k: usize| Value::Num(k as f64);
+        let n = |k: u64| Value::Num(k as f64);
         let mut args = [self.callee.clone(), obj.clone(), n(len), n(from), built, more];
         if i.depth < i.depth_limit {
             shared::call_direct(i, &walk, &Value::Undefined, &mut args).map_err(thrown)
@@ -144,7 +144,7 @@ impl PreparedCall {
         i: &mut Interp,
         acc: Value,
         v: Value,
-        index: usize,
+        index: u64,
         obj: &Value,
     ) -> Result<Value, Value> {
         self.call(i, &mut [acc, v, Value::Num(index as f64), obj.clone()]).map_err(thrown)

@@ -2,9 +2,8 @@
 
 One native implementation of `Event`, `EventTarget`, `CustomEvent`, `ErrorEvent`,
 `AbortSignal`, `AbortController` and `DOMException` serves every Lumen runtime: the plain and
-Node runtime, the browser runtime, HTML windows, workers and the Bitnest kernel. It replaces the
-JS units `lumen-web/src/js/events.js`, `custom-event.js` and `error-events.js`, and the HTML
-window no longer swaps the realm's classes for a second `DomEventTarget` / `DomEvent`.
+Node runtime, the browser runtime, HTML windows, workers and the Bitnest kernel. It replaced
+separate JavaScript versions of these classes.
 
 ## Ownership
 
@@ -111,7 +110,9 @@ property when the options bag has one. The 25 legacy codes (`INDEX_SIZE_ERR` ...
   prototype accessor, which Node's `test-abortcontroller.js` also reads.
 - Brand failures throw Node's `ERR_INVALID_THIS` (`hint(js(invalid_this))`). Missing arguments
   throw `ERR_MISSING_ARGS`, wrong argument types `ERR_INVALID_ARG_TYPE`, using Node's wording.
-  These are `TypeError`s, so Web IDL checks hold as well.
+  These are `TypeError`s, so Web IDL checks hold as well. A `Proxy` of an instance fails the brand
+  check. Node's `AbortSignal` is a script class, for which a proxy does work, so `lumen-node` puts
+  `ProxiedReceivers::of::<AbortSignal>()` in the realm's state.
 - `AbortSignal` has no constructor (`ERR_ILLEGAL_CONSTRUCTOR`); `AbortController` inherits
   `Object.prototype`; prototype chains match Web IDL (`AbortSignal.prototype` inherits
   `EventTarget.prototype`; `CustomEvent.prototype` and `ErrorEvent.prototype` inherit
@@ -134,56 +135,32 @@ property when the options bag has one. The 25 legacy codes (`INDEX_SIZE_ERR` ...
   collects.
 - A dispatched `Event` becomes an identity owner tracing its target, current target, related
   target and path.
-- HTML targets keep their current retention (see `retention` above).
+- HTML targets are rooted while they have listeners (see HTML hooks).
 
 ## Performance
 
-Dispatch reads a native listener vector. The JS glue built a closure and a copied array per
-dispatch, an options object per `addEventListener`, and kept per-event state in a symbol-keyed
-object. The native core:
+Dispatch reads a native listener vector. The core:
 
-- snapshots only the listeners that match the type and phase, into a `SmallVec`-sized `Vec`
-  reused per invocation, and skips targets whose list is empty without allocating;
-- shares one `Rc<Cell<bool>>` removal flag per listener between the list and the snapshot;
+- snapshots only the listeners that match the type and phase, and skips targets whose list is
+  empty without allocating;
+- shares one cell per listener (removal flag and callback) between the list and the snapshot;
 - creates `emit`'s `CustomEvent` only when a DOM-style listener runs;
 - reads options with intrinsic gets, without building an options object;
 - keeps event state in one `Rc<EventState>` with `Cell` fields.
 
-## Migration
+## Users
 
-- `events.js`, `custom-event.js` and `error-events.js` are deleted; `lumen-web`'s `build.rs` drops
-  their units and its extension publishes `lumen_host::events` as lazy globals.
-- `xhr.js` is gone: `XMLHttpRequest` is native ([native-network.md](native-network.md));
-  `encoding.js` and `serialize.js` are native too: `structuredClone` copies a transferable
-  `AbortSignal` with `events::clone_transferable` ([native-clone.md](native-clone.md)). `MessageEvent`,
-  `MessagePort` and the other channel classes are native subclasses
-  ([native-messaging.md](native-messaging.md)).
-- `lumen-node`: `internal/event_target` maps to the native internals; `events.js` reads listeners
-  through `__eventTargetInternals.listeners`; `worker_threads.js` builds `MessagePort` on the
-  native `NodeEventTarget` with `kNewListener` / `kRemoveListener` hooks and `emit`;
-  `perf_hooks.js` no longer calls `initEventTarget` (any object becomes a target by having the
-  native data).
-- `lumen-runtime` worker scopes are native (`lumen_host::workers`); `worker_scope.js` and its
-  `kTrustEvent` reads are gone.
-- The Bitnest kernel installs `lumen_host::events::bindings` with `define_lazy_globals` before
-  its byte-type glue, instead of concatenating `events.js` and `error-events.js`.
-- `fetch.js` is gone: `Headers`, `Request`, `Response` and `fetch` are native ([native-network.md](native-network.md)).
-  `fetch` registers an owned abort step on the signal it was given (`add_owned_step`, a weak
+- `lumen-web` publishes `lumen_host::events` (classes and `__eventTargetInternals`) as lazy
+  globals. It has no JavaScript glue.
+- `lumen-node`: `internal/event_target` maps to the native internals, `events.js` reads listeners
+  through `__eventTargetInternals.listeners`, and `worker_threads.js` builds `MessagePort` on the
+  native `NodeEventTarget` with `kNewListener` / `kRemoveListener` hooks and `emit`.
+- The Bitnest kernel installs `lumen_host::events::bindings` with `define_lazy_globals`.
+- `structuredClone` copies a transferable `AbortSignal` with `events::clone_transferable`
+  ([native-clone.md](native-clone.md)).
+- `fetch` registers an owned abort step on the signal it was given (`add_owned_step`, a weak
   `AbortStep::Owned`, pruned on each registration), and `Request.signal` is a signal that
-  `follow_signal`s the one passed in.
-- `wasm.js` is gone: the `WebAssembly` namespace is native ([native-wasm.md](native-wasm.md)).
-- `server.js` is gone: `Lumen.serve`, `Lumen.upgradeWebSocket` and `Lumen.version` are native
-  ([native-network.md](native-network.md)), with the raw `__http_server` and `__ws` namespaces
-  removed; `lumen-web`'s `build.rs` drops the unit.
-- `urlpattern.js` is gone: `URLPattern` is native ([native-urlpattern.md](native-urlpattern.md)),
-  published lazily by `lumen-web`; `build.rs` has no lazy glue units left.
-- `preamble.js` and `navigator.js` are gone: `lumen-web` has no JS glue (`build.rs`, the lazy unit
-  machinery `__lazyWeb` and the glue IIFE are deleted, so no realm decodes or runs a web glue
-  blob at boot). `Navigator` and the `navigator` global are native (`lumen_host::navigator`,
-  published lazily): `userAgent` is a prototype getter, no longer an own data property. The DOM
-  realm's `Navigator` (`DomNavigator`, `lumen-html-js`) `extends` it. The extension drops the raw
-  `__http` namespace after registering the transport and no longer creates `__url`.
-- Worker and SharedWorker page classes and the worker global scopes are native
-  (`lumen_host::workers`, [native-workers.md](native-workers.md)), as are the service-worker classes;
-  `messaging.js` and `platform.js` moved to [native-messaging.md](native-messaging.md). `lumen-web` has no
-  `src/js` directory left.
+  `follow_signal`s the one passed in ([native-network.md](native-network.md)).
+- `MessageEvent`, `MessagePort` and the other channel classes are native subclasses
+  ([native-messaging.md](native-messaging.md)), as are the worker and service-worker classes
+  ([native-workers.md](native-workers.md)).

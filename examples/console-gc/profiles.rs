@@ -39,17 +39,17 @@ pub extern "C" fn numeric_fixture(input: u32) -> u32 {
     if lumen_vm::math::sqrt(n as f64) != 4.0 {
         return 3;
     }
-    #[cfg(profile_ecma_math)]
+    #[cfg(profile_number_math)]
     {
         use lumen_vm::math::*;
-        if js_imul(n as f64, -2.0) != -32.0 || js_clz32(n as f64) != 27.0
-            || js_round(-(n as f64) / 32.0).to_bits() != (-0.0f64).to_bits()
-            || js_sign(-0.0).to_bits() != (-0.0f64).to_bits()
+        if imul(n as f64, -2.0) != -32.0 || clz32(n as f64) != 27.0
+            || round_half_up(-(n as f64) / 32.0).to_bits() != (-0.0f64).to_bits()
+            || sign(-0.0).to_bits() != (-0.0f64).to_bits()
             || minimum(0.0, -0.0).to_bits() != (-0.0f64).to_bits()
             || maximum(-0.0, 0.0).to_bits() != 0
             || !minimum(n as f64, f64::NAN).is_nan()
             || !maximum(f64::NAN, n as f64).is_nan()
-            || !js_pow(1.0, f64::NAN).is_nan() {
+            || !pow_indefinite(1.0, f64::NAN).is_nan() {
             return 9;
         }
     }

@@ -97,7 +97,7 @@ fn extension_modules(it: &mut Interp) -> R<Vec<String>> {
     Ok(out)
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod excm {
     use super::*;
 

@@ -59,6 +59,7 @@ pub(super) struct Main {
     final_data: usize,
     finished: std::cell::Cell<bool>,
     handle: usize,
+    addon: usize,
 }
 fn handles() -> &'static Mutex<HashMap<usize, Arc<Shared>>> {
     static TABLE: OnceLock<Mutex<HashMap<usize, Arc<Shared>>>> = OnceLock::new();
@@ -136,7 +137,7 @@ fn finish(ctx: Option<&mut Ctx>, main: &Main) {
         // A producer that outlives realm teardown still owns its native context. Do not
         // free it under that thread: its finalizer remains unreclaimed rather than unsafe.
         if let Some(finalize) = main.finalize.filter(|_| threads == 0) {
-            let call = EnvCall::new(ctx);
+            let call = EnvCall::new(ctx, main.addon);
             unsafe {
                 finalize(
                     call.env,
@@ -179,7 +180,7 @@ fn pump(ctx: &mut Ctx, main: Rc<Main>) {
                 };
             }
         } else {
-            let scope = EnvCall::new(ctx);
+            let scope = EnvCall::new(ctx, main.addon);
             let callback = main.callback.borrow().clone();
             let value = unsafe { (*scope.env).handle(callback) };
             if let Some(call) = main.call_js {
@@ -216,7 +217,7 @@ fn pump(ctx: &mut Ctx, main: Rc<Main>) {
     if done {
         finish(Some(ctx), &main);
         unsafe {
-            let env = Env::new(ctx);
+            let env = Env::new(ctx, 0);
             env.napi_state().tsfns.remove(&main.handle);
         }
     } else {
@@ -303,6 +304,7 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
         final_data: final_data as usize,
         finished: std::cell::Cell::new(false),
         handle,
+        addon: env.addon,
     });
     handles()
         .lock()
@@ -453,7 +455,7 @@ pub unsafe extern "C" fn napi_ref_threadsafe_function(
 }
 pub(super) fn shutdown(ctx: &mut Ctx) {
     let mains = unsafe {
-        let env = Env::new(ctx);
+        let env = Env::new(ctx, 0);
         env.napi_state().shutting_down = true;
         std::mem::take(&mut env.napi_state().tsfns)
     };
@@ -497,7 +499,7 @@ mod tests {
         log: &mut Vec<usize>,
         capacity: usize,
     ) -> napi_threadsafe_function {
-        let mut env = Env::new(engine.ctx());
+        let mut env = Env::new(engine.ctx(), 0);
         let mut handle = std::ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -558,7 +560,7 @@ mod tests {
             );
         });
         producer.join().unwrap();
-        let mut env = Env::new(engine.ctx());
+        let mut env = Env::new(engine.ctx(), 0);
         assert_eq!(
             unsafe { napi_unref_threadsafe_function(&mut env, handle) },
             NAPI_OK

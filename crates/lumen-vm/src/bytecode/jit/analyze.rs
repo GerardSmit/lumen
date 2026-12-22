@@ -67,8 +67,9 @@ impl RegSet {
     }
     /// Insert `lo..hi`.
     fn range(&mut self, lo: usize, hi: usize) {
-        for r in lo..hi.min(256) {
-            self.insert(r);
+        let below = |r: usize| if r >= 64 { u64::MAX } else { (1 << r) - 1 };
+        for (k, word) in self.0.iter_mut().enumerate() {
+            *word |= below(hi.saturating_sub(64 * k)) & !below(lo.saturating_sub(64 * k));
         }
     }
     pub(crate) fn contains(&self, r: usize) -> bool {
@@ -474,6 +475,17 @@ impl Analysis {
     pub(crate) fn kind_in(&self, k: usize, r: usize) -> Kind {
         kind_in_sets(&self.kin[k], r)
     }
+    /// [`Analysis::kind_in`] of every register.
+    pub(super) fn kinds_in(&self, k: usize, kinds: &mut [Kind]) {
+        kinds.fill(Kind::Boxed);
+        for (set, kind) in self.kin[k].iter().zip(KINDS).rev() {
+            for r in set.iter() {
+                if let Some(at) = kinds.get_mut(r) {
+                    *at = kind;
+                }
+            }
+        }
+    }
     /// The kind instruction `k` writes register `r` as.
     pub(crate) fn kind_def(&self, k: usize, r: usize) -> Kind {
         kind_in_sets(&self.kdef[k], r)
@@ -642,9 +654,12 @@ pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Succs, boo
             | ExtJit::State { .. }
             | ExtJit::LeafRead { .. }
             | ExtJit::Int64 { .. }
+            | ExtJit::Int64K { .. }
             | ExtJit::ToNum { .. }
             | ExtJit::Move { .. }
             | ExtJit::Store { .. }
+            | ExtJit::Own { .. }
+            | ExtJit::Known { .. }
             | ExtJit::I32 { .. } => (Succs::one(next), false),
         };
     };
@@ -699,7 +714,7 @@ pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegS
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
-            ExtJit::ToNum { dst, src } | ExtJit::Move { dst, src, .. } => {
+            ExtJit::ToNum { dst, src } | ExtJit::Move { dst, src, .. } | ExtJit::Int64K { dst, x: src, .. } => {
                 u.insert(src as usize);
                 k.insert(dst as usize);
                 return (u, k);
@@ -1014,7 +1029,7 @@ fn writes<L: Lang>(
                 }
             }
             ExtJit::Store { reg, .. } if (reg as usize) < n => out.push((reg as usize, Kind::Boxed)),
-            ExtJit::I32 { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Boxed)),
+            ExtJit::I32 { dst, .. } | ExtJit::Own { dst, .. } | ExtJit::Known { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Boxed)),
             ExtJit::Int32 { dst, x, y, .. } if (dst as usize) < n => {
                 let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
                 let k = if matches!(kx, Kind::Num | Kind::Int) || matches!(ky, Kind::Num | Kind::Int) {
@@ -1037,6 +1052,14 @@ fn writes<L: Lang>(
                 };
                 out.push((dst as usize, k));
             }
+            ExtJit::Int64K { dst, x, k, .. } if (dst as usize) < n => {
+                let k = match kinds[x as usize] {
+                    Kind::Undef => return,
+                    Kind::Int if int_const::<L>(spec, &p.consts[k as usize]).is_some() => Kind::Int,
+                    _ => Kind::Boxed,
+                };
+                out.push((dst as usize, k));
+            }
             ExtJit::ToNum { dst, src } if (dst as usize) < n => {
                 if kinds[src as usize] == Kind::Undef {
                     return;
@@ -1044,7 +1067,7 @@ fn writes<L: Lang>(
                 out.push((dst as usize, Kind::Num));
             }
             ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
-            ExtJit::Move { dst, src, deny } if (dst as usize) < n => {
+            ExtJit::Move { dst, src, deny, .. } if (dst as usize) < n => {
                 let ks = kinds[src as usize];
                 if ks == Kind::Undef {
                     return;
@@ -1170,7 +1193,6 @@ fn writes<L: Lang>(
                 boxed_range(out, a, a + m - 1);
             }
         }
-        Op::PushHandler => out.push((a, Kind::Boxed)),
         Op::ForNLoop => {
             if spec.int_tag.is_none() {
                 out.push((a + 2, Kind::Num));
@@ -1575,9 +1597,10 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             }
         }
     }
-    // The web of each live register before each instruction.
+    // The web of each live register before each instruction, first those the instruction reads or
+    // may leave as they are.
     let mut win: Vec<(u8, u32)> = Vec::with_capacity(count * 8);
-    let mut win_at = vec![(0u32, 0u32); count];
+    let mut win_at = vec![(0u32, 0u32, 0u32); count];
     for lk in 0..count {
         if st_at[lk] == NONE {
             continue;
@@ -1586,12 +1609,16 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         let mut k = lk;
         loop {
             let first = win.len() as u32;
-            for r in live_in[k].iter().filter(|&r| r < n) {
-                if cur[r] != NONE {
-                    win.push((r as u8, webs.find(cur[r])));
+            let used = uk[k].0.union(&defs[k]);
+            let mut list = |regs: RegSet| {
+                for r in regs.iter().filter(|&r| r < n) {
+                    if cur[r] != NONE {
+                        win.push((r as u8, webs.find(cur[r])));
+                    }
                 }
-            }
-            win_at[k] = (first, win.len() as u32);
+                win.len() as u32
+            };
+            win_at[k] = (first, list(live_in[k].intersect(&used)), list(live_in[k].minus(&used)));
             for r in defs[k].iter() {
                 cur[r] = def_id(k, r);
             }
@@ -1602,7 +1629,8 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         }
     }
 
-    let win = |k: usize| &win[win_at[k].0 as usize..win_at[k].1 as usize];
+    let read = |k: usize| &win[win_at[k].0 as usize..win_at[k].1 as usize];
+    let win = |k: usize| &win[win_at[k].0 as usize..win_at[k].2 as usize];
 
     // Kinds: a fixpoint over every write, from the entry assumptions.
     let mix = spec.num_ints;
@@ -1664,11 +1692,18 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             if !reachable[k] {
                 continue;
             }
-            for &(r, id) in win(k) {
+            for &(r, id) in read(k) {
                 kv[r as usize] = kw[id as usize];
             }
             w.clear();
             writes(p, *pc, i, spec, &kv, &assume, &live_out[k], &mut w);
+            #[cfg(debug_assertions)]
+            {
+                let (mut all, mut same) = (kv.clone(), Vec::new());
+                win(k).iter().for_each(|&(r, id)| all[r as usize] = kw[id as usize]);
+                writes(p, *pc, i, spec, &all, &assume, &live_out[k], &mut same);
+                assert_eq!(w, same, "{pc}: reads more than its registers");
+            }
             for &(r, kind) in &w {
                 if r < n && defs[k].contains(r) {
                     let id = droot(k, rank(&defs[k], r) as usize);
@@ -1679,7 +1714,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                     }
                 }
             }
-            for &(r, _) in win(k) {
+            for &(r, _) in read(k) {
                 kv[r as usize] = Kind::Undef;
             }
         }
@@ -1713,7 +1748,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                 if !reachable[k] {
                     continue;
                 }
-                for &(r, id) in win(k) {
+                for &(r, id) in read(k) {
                     kv[r as usize] = kw[id as usize];
                     rv[r as usize] = rw[id as usize];
                 }
@@ -1789,7 +1824,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                         }
                     }
                 }
-                for &(r, _) in win(k) {
+                for &(r, _) in read(k) {
                     kv[r as usize] = Kind::Undef;
                     rv[r as usize] = None;
                 }
@@ -1986,10 +2021,10 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     })
 }
 
-/// The registers `p`'s checked [`ExtJit::Move`]s read, with the tags each denies.
+/// The registers `p`'s [`ExtJit::Move`]s read that check for holes, with the tags each denies.
 pub(crate) fn checked_regs<L: Lang>(p: &Proto<L>) -> impl Iterator<Item = (u8, u64)> + '_ {
     p.insns().filter(|(_, i)| i.op().is_none()).filter_map(|(_, i)| match L::jit_ext(&i) {
-        ExtJit::Move { src, deny, .. } if deny != 0 => Some((src, deny)),
+        ExtJit::Move { src, deny, holes: true, .. } if deny != 0 => Some((src, deny)),
         _ => None,
     })
 }
@@ -2005,7 +2040,7 @@ pub(crate) fn denied<L: Lang>(v: &L::Value, deny: u64) -> bool {
 /// checked reads, such as a read of a `let` that may still be in its temporal dead zone) whose
 /// source cannot hold a denied tag.
 ///
-/// A register is tracked when some `Move` with a nonzero `deny` reads it. The state is the set of
+/// A register is tracked when some `Move` with `holes` and a nonzero `deny` reads it. The state is the set of
 /// registers that may hold a denied tag (a hole): the tracked registers live at an entry (the
 /// interpreter's frame is unknown at pc 0; a loop entry checks them, see [`Analysis::entry_holes`]),
 /// a register after a `LoadK` of a constant with a denied tag, a tracked register after an
@@ -2081,6 +2116,7 @@ fn checked_moves_proven<L: Lang>(
                 ExtJit::Move { .. }
                 | ExtJit::Int32 { .. }
                 | ExtJit::Int64 { .. }
+                | ExtJit::Int64K { .. }
                 | ExtJit::ToNum { .. }
                 | ExtJit::Equal { .. }
                 | ExtJit::Clear { .. } => {}
@@ -2132,7 +2168,7 @@ fn checked_moves_proven<L: Lang>(
         if !reachable[k] || insns[k].1.op().is_some() {
             continue;
         }
-        if let (ExtJit::Move { src, deny: d, .. }, Some(m)) = (L::jit_ext(&insns[k].1), state[k]) {
+        if let (ExtJit::Move { src, deny: d, holes: true, .. }, Some(m)) = (L::jit_ext(&insns[k].1), state[k]) {
             proven[k] = d != 0 && !m.contains(src as usize);
         }
     }

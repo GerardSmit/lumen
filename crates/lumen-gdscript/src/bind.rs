@@ -231,6 +231,13 @@ fn host_instance<T: Class>(cx: &Cx<'_>, v: &Value, at: Slot, mutable: bool) -> R
     }
 }
 
+impl lumen_bind::FilesHost for Gd {
+    type Files = lumen_os::access::Files;
+    fn files(cx: &Cx<'_>) -> Self::Files {
+        <Gd as Host>::with_ctx(cx, |rt| rt.access.files().clone())
+    }
+}
+
 impl Host for Gd {
     const NAME: &'static str = "gdscript";
     type Tag = lumen_bind::hosts::Other;
@@ -242,6 +249,10 @@ impl Host for Gd {
 
     fn entry<N: Native<Self>>() -> NativeEntry {
         call::<N>
+    }
+
+    fn granted(rt: &mut Runtime) -> lumen_bind::Caps {
+        rt.access.caps()
     }
 
     fn bind<'c, const N: usize>(cx: &'c Cx<'_>) -> R<[Option<&'c Value>; N]> {
@@ -419,7 +430,7 @@ impl Host for Gd {
         let mut hc = HostClass { name, type_id, ..HostClass::default() };
         for m in members.iter().filter(|m| m.desc.exposed_to(Gd::NAME)) {
             let mname = m.desc.fixed_name(Gd::NAME).unwrap_or(m.desc.name);
-            let f = Value::Func(alloc(ObjKind::Native(NativeFn { f: m.entry, name: mname.into(), upvals: Vec::new(), arity: None })));
+            let f = native_value(m, mname);
             match m.desc.role {
                 Role::Constructor => hc.ctor = Some(f),
                 Role::Getter => {
@@ -474,8 +485,7 @@ impl Host for Gd {
         let Value::Dict(dg) = &d else { unreachable!() };
         for f in items.functions.iter().filter(|f| f.desc.exposed_to(Self::NAME)) {
             let name = f.desc.fixed_name(Self::NAME).unwrap_or(f.desc.name);
-            let fv = Value::Func(alloc(ObjKind::Native(NativeFn { f: f.entry, name: name.into(), upvals: Vec::new(), arity: None })));
-            ops::dict_set(dg, Value::str(name), fv);
+            ops::dict_set(dg, Value::str(name), native_value(f, name));
         }
         for c in &items.classes {
             if c.desc.exposed_to(Self::NAME) {
@@ -527,13 +537,18 @@ pub fn host_fields(v: &Value, names: &[&str]) -> Option<Vec<Value>> {
         .collect()
 }
 
+/// The function object of `item`, which scripts call `name`.
+fn native_value(item: &lumen_bind::FnItem<Gd>, name: &str) -> Value {
+    let native = NativeFn { f: item.entry, name: name.into(), upvals: Vec::new(), arity: None, raw: item.desc.raw };
+    Value::Func(alloc(ObjKind::Native(native)))
+}
+
 /// Install every function of module `M` as a global (utility functions).
 pub fn install_globals<M: Module<Gd>>(rt: &mut Runtime) {
     let items = ModuleItems::<Gd>::of::<M>();
     for f in items.functions.iter().filter(|f| f.desc.exposed_to(Gd::NAME)) {
         let name = f.desc.fixed_name(Gd::NAME).unwrap_or(f.desc.name);
-        let fv = Value::Func(alloc(ObjKind::Native(NativeFn { f: f.entry, name: name.into(), upvals: Vec::new(), arity: None })));
-        rt.set_global(name, fv);
+        rt.set_global(name, native_value(f, name));
     }
     for c in &items.classes {
         if c.desc.exposed_to(Gd::NAME) {
@@ -558,8 +573,7 @@ pub fn method_table<M: Module<Gd>>() -> HashMap<Rc<str>, Value> {
     let mut out = HashMap::new();
     for f in items.functions.iter().filter(|f| f.desc.exposed_to(Gd::NAME)) {
         let name = f.desc.fixed_name(Gd::NAME).unwrap_or(f.desc.name);
-        let fv = Value::Func(alloc(ObjKind::Native(NativeFn { f: f.entry, name: name.into(), upvals: Vec::new(), arity: None })));
-        out.insert(Rc::from(name), fv);
+        out.insert(Rc::from(name), native_value(f, name));
     }
     out
 }

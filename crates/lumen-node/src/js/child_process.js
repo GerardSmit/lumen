@@ -236,7 +236,13 @@ function nativeEnv(envPairs) {
 
 function makeReadable(childId, which) {
   const { Readable } = __builtins.get("stream");
-  const stream = new Readable({ read() {} });
+  const stream = new Readable({
+    read() {},
+    destroy(error, cb) {
+      __child.closeRead(childId, which);
+      cb(error);
+    },
+  });
   (async () => {
     for (;;) {
       const chunk = await new Promise((resolve, reject) => __child.read(childId, which, resolve, reject));
@@ -278,6 +284,10 @@ function makeExtraPipe(childId, fd) {
     final(cb) {
       __child.closeFd(childId, fd);
       cb();
+    },
+    destroy(error, cb) {
+      readable.destroy();
+      cb(error);
     },
   });
   readable.on("data", (chunk) => pipe.push(chunk));

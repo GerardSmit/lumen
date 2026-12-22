@@ -1,10 +1,11 @@
 //! Constant expressions: values the compiler computes with the same operations the program runs,
 //! so that constant conditions drop their dead side and pure calls of constants leave no work.
 
-use lumen_vm::ir::Const;
+use lumen_vm::ir::{Const, Instance};
 
 use super::expr::Name;
 use super::plan::Ty;
+use super::value::{value_type_of_id, VALUE_TYPES};
 use super::Lower;
 use crate::ast::{BinOp, Expr, ExprKind, Lit, UnOp};
 use crate::ops;
@@ -25,6 +26,24 @@ pub fn scalar(v: &Value) -> Option<(Const, Ty)> {
 }
 
 impl Lower<'_> {
+    /// The constant `e` is, with its type.
+    pub fn constant(&mut self, e: &Expr) -> Option<(Const, Ty)> {
+        let v = self.fold(e, 0)?;
+        self.constant_of(&v)
+    }
+
+    fn constant_of(&mut self, v: &Value) -> Option<(Const, Ty)> {
+        let Value::Host(_) = v else { return scalar(v) };
+        let id = v.type_id();
+        let ty = &VALUE_TYPES[value_type_of_id(id)?];
+        let mut fields = Vec::with_capacity(ty.fields.len());
+        for name in ty.fields {
+            let field = crate::lang::get_member(self.rt, v, name).ok()?;
+            fields.push(((*name).to_owned(), self.constant_of(&field)?.0));
+        }
+        Some((Const::Value(Box::new(Instance { prototype: format!("@v.{}", ty.name), fields })), Ty::Builtin(id)))
+    }
+
     /// The value of `e` when it is a constant expression.
     pub fn fold(&mut self, e: &Expr, depth: u32) -> Option<Value> {
         if depth > DEPTH {

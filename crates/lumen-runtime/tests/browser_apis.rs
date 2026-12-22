@@ -129,7 +129,10 @@ fn payload_server(delay: Duration, mime: &str, body: Vec<u8>) -> (String, thread
         let mut received = Vec::new();
         let mut byte = [0; 1];
         while !received.ends_with(b"\r\n\r\n") {
-            assert_eq!(stream.read(&mut byte).unwrap(), 1);
+            // A client whose request timed out may be gone before all of it was sent.
+            if !matches!(stream.read(&mut byte), Ok(1)) {
+                return String::from_utf8(received).unwrap();
+            }
             received.push(byte[0]);
         }
         let request_headers = String::from_utf8(received.clone()).unwrap();

@@ -1,5 +1,8 @@
 # JIT code size
 
+> A record of one change to the size of the JIT's code. "Now" in the table means after that change.
+> The sizes were not measured again.
+
 The shared lumen-vm JIT (`crates/lumen-vm/src/bytecode/jit/translate*.rs`) emitted about 400 bytes
 of machine code per bytecode word (RegExp `runBlock3`: 780 words, 334 KB; a 468-word RayTrace
 function: 256 KB). Compile time and instruction-cache footprint both follow the byte count.

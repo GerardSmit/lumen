@@ -14,7 +14,7 @@ use lumen_vm::ir::{Arith, Const, FuncId, Function, Module, Op, Operand, Reg, Res
 use super::natives;
 use super::UnitInfo;
 use crate::bytecode::Code;
-use crate::object::{Value, WeakObj};
+use crate::object::{is_name, SharedNames, Value, WeakObj};
 use crate::pyint::BigInt;
 use crate::shared::ext::*;
 use crate::shared::ext::bound_operands;
@@ -26,6 +26,7 @@ use crate::vm::Interp;
 pub(super) struct Bytecode {
     infos: BTreeMap<FuncId, UnitInfo>,
     codes: RefCell<BTreeMap<FuncId, Weak<Code>>>,
+    names: SharedNames,
 }
 
 /// A module whose functions are written as bytecode when they first run. Its code objects hold it.
@@ -132,8 +133,8 @@ fn bitwise(op: Arith) -> Option<u8> {
 }
 
 impl Bytecode {
-    pub(super) fn new(infos: BTreeMap<FuncId, UnitInfo>) -> Self {
-        Self { infos, codes: RefCell::new(BTreeMap::new()) }
+    pub(super) fn new(infos: BTreeMap<FuncId, UnitInfo>, names: SharedNames) -> Self {
+        Self { infos, codes: RefCell::new(BTreeMap::new()), names }
     }
 
     /// Whether the function is the body of a module, whose names live in the namespace it runs in.
@@ -214,6 +215,7 @@ impl Target<Interp> for Bytecode {
             Const::Bool(b) => Value::Bool(*b),
             Const::Int(n) => Value::Int(*n),
             Const::Num(n) => Value::Float(*n),
+            Const::Text(t) if is_name(t) => Value::Obj(self.names.borrow_mut().get(t)),
             Const::Text(t) => Value::str(std::str::from_utf8(t).map_err(|e| e.to_string())?),
             Const::Bytes(b) => Value::bytes(b.clone()),
             Const::Big { negative, magnitude } => big(*negative, magnitude),

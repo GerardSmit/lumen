@@ -81,6 +81,79 @@ pub mod demo {
     }
 }
 
+/// Natives of numbers and booleans only: native code calls them without values.
+#[lumen_bind::module(name = "words")]
+pub mod words {
+    use super::*;
+
+    #[op]
+    pub fn scale(x: f64, n: i32, up: bool) -> NativeResult<i64> {
+        match n {
+            0 => Err(NativeError::value_error("scale by nothing")),
+            _ => Ok(if up { x.ceil() } else { x.floor() } as i64 * i64::from(n)),
+        }
+    }
+
+    #[op]
+    pub fn pack(high: u32, low: u32) -> u64 {
+        u64::from(high) << 32 | u64::from(low)
+    }
+
+    #[op]
+    pub fn half(x: f32) -> f32 {
+        x / 2.0
+    }
+
+    #[op]
+    pub fn note(n: u32) {
+        let _ = n;
+    }
+}
+
+#[test]
+fn native_code_calls_them_as_the_interpreter_does() {
+    let rt = &mut setup();
+    install_module::<words::Module>(rt, Some("words")).unwrap();
+    let src = r#"
+        local function text(ok, v) return if ok then tostring(v) else "error " .. tostring(v) end
+        local function scale(times, x, n, up) local r for i = 1, times do r = words.scale(x, n, up) end return r end
+        local function pack(times, a, b) local r for i = 1, times do r = words.pack(a, b) end return r end
+        local function half(times, x) local r for i = 1, times do r = words.half(x) end return r end
+        local function note(times, x) local r for i = 1, times do r = words.note(x) words.note(x) end return r end
+        scale(100000, 2.5, 3, true) pack(100000, 1, 2) half(100000, 3) note(100000, 1)
+        local out = {}
+        local function same(f, ...)
+            local often, once = text(pcall(f, 100000, ...)), text(pcall(f, 1, ...))
+            if often ~= once then error(often .. " is not " .. once) end
+            table.insert(out, often)
+        end
+        same(scale, 2.5, 3, true)
+        same(scale, -2.5, -3, false)
+        same(scale, 1, 0, false)
+        same(scale, "2.5", 3, true)
+        same(scale, 1, 2^31, true)
+        same(scale, 1, 1.5, true)
+        same(scale, 1, 1)
+        same(scale, nil, 1, true)
+        same(pack, 2^20, 7)
+        same(pack, 2^21, 7)
+        same(pack, -1, 7)
+        same(half, 0.1)
+        same(half, {})
+        same(note, 5)
+        return table.concat(out, "|")
+    "#;
+    let f = rt.load(src.as_bytes(), "=words").unwrap_or_else(|e| panic!("{}", e.message()));
+    let got = rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()));
+    let Value::Str(got) = &got[0] else { panic!("no text") };
+    let got = String::from_utf8_lossy(got.as_bytes()).into_owned();
+    let got: Vec<&str> = got.split('|').collect();
+    assert_eq!(got[..3], ["9", "9", "error scale by nothing"]);
+    assert_eq!(got[8], "4503599627370503");
+    assert!(got[9].starts_with("error "), "{}", got[9]);
+    assert_eq!(got[13], "nil");
+}
+
 fn setup() -> lumen_luau::Runtime {
     let mut rt = rt();
     install_module::<demo::Module>(&mut rt, Some("demo")).unwrap();

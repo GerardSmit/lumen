@@ -2,7 +2,7 @@
 //! (`Modules/_multiprocessing/semaphore.c`, `Modules/_multiprocessing/posixshmem.c`).
 
 // The semaphore primitive behind `multiprocessing` locks, semaphores and conditions.
-#[lumen_bind::module(name = "_multiprocessing")]
+#[lumen_bind::module(name = "_multiprocessing", needs(process))]
 pub mod multiprocessing {
     use crate::bind::{type_object, Py, This};
     use crate::object::*;
@@ -277,7 +277,7 @@ pub mod multiprocessing {
 }
 
 /// POSIX shared memory objects.
-#[lumen_bind::module(name = "_posixshmem")]
+#[lumen_bind::module(name = "_posixshmem", needs(disk))]
 pub mod posixshmem {
     use crate::object::*;
     use crate::vm::Interp;
@@ -290,7 +290,8 @@ pub mod posixshmem {
             let t = it.type_name_of(path);
             return Err(it.type_error(&format!("shm_open() argument 'path' must be str, not {t}")));
         };
-        ipc::shm_open(&name, flags, mode as u32).map_err(|e| it.os_error_errno(e.errno(), Some(path), None))
+        let fd = ipc::shm_open(&name, flags, mode as u32).map_err(|e| it.os_error_errno(e.errno(), Some(path), None))?;
+        it.adopt(fd)
     }
 
     /// Remove a shared memory object (similar to unlink()).

@@ -201,6 +201,7 @@ impl<'a> Func<'a> {
 
     /// The names on the way to `e`, when the runtime may look it up ahead.
     fn path(&self, e: &Expr) -> Option<Vec<Const>> {
+        if self.unit.options.live_globals { return None; }
         let path = import_path(&self.unit.shapes, e)?;
         let special = |name: &&str| path[0][..] == *name.as_bytes();
         if super::GLOBALS.iter().any(|n| special(&n)) || self.unit.absent.iter().any(|n| special(&n)) { return None; }

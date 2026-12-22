@@ -9,9 +9,10 @@
 //! 124 when `--timeout` (or `LUMEN_TIMEOUT_MS`) stopped the run.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use lumen_common::limits::InterruptHandle;
+use lumen_os::access::{Access, AccessOptions, Files};
 use lumen_os::sched::Watchdog;
 
 use crate::runtime::{Options, Program, Runtime};
@@ -23,7 +24,14 @@ pub const USAGE: &str = "usage: lumen-pascal [--timeout=MS] [--check] script.pas
 /// Run the command line `args` (after the executable name) and return the exit status. The
 /// caller provides a large stack (`lumen_os::thread::run_on_main_stack`).
 pub fn run(args: &[String]) -> i32 {
-    let mut args = args;
+    let (access, args) = match AccessOptions::split(args) {
+        Ok(split) => split,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return 2;
+        }
+    };
+    let mut args = args.as_slice();
     let mut timeout_ms = None;
     let mut check = false;
     while let Some(a) = args.first() {
@@ -44,7 +52,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     match args {
         [path, rest @ ..] if !path.starts_with('-') => {
-            run_file(Path::new(path), check, rest, Watchdog::limit_ms(timeout_ms))
+            run_file(Path::new(path), check, rest, Watchdog::limit_ms(timeout_ms), access)
         }
         _ => {
             eprintln!("{USAGE}");
@@ -75,25 +83,22 @@ pub fn decode_source(bytes: &[u8]) -> String {
     }
 }
 
-fn find_unit(dir: &Path, name: &str) -> Option<PathBuf> {
-    find_file(dir, &format!("{name}.pas"))
-}
-
-/// The file `name` relative to `dir`; its last part is matched without case.
-fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+/// The source file `name` relative to `dir`; its last part is matched without case.
+fn read_source(files: &Files, dir: &Path, name: &str) -> Option<String> {
+    let read = |path: &Path| files.read_file(&path.to_string_lossy(), 0).ok().map(|b| decode_source(&b));
     let direct = dir.join(name.replace('\\', "/"));
-    if direct.is_file() {
-        return Some(direct);
+    if let Some(text) = read(&direct) {
+        return Some(text);
     }
     let want = direct.file_name()?.to_string_lossy().into_owned();
-    std::fs::read_dir(direct.parent()?)
-        .ok()?
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&want))
-        .map(|e| e.path())
+    let parent = direct.parent()?;
+    let listed = if parent.as_os_str().is_empty() { ".".into() } else { parent.to_string_lossy() };
+    let entries = files.readdir(&listed).ok()?;
+    let (found, _) = entries.into_iter().find(|(entry, _)| entry.eq_ignore_ascii_case(&want))?;
+    read(&parent.join(found))
 }
 
-fn run_file(path: &Path, check: bool, rest: &[String], timeout_ms: Option<u64>) -> i32 {
+fn run_file(path: &Path, check: bool, rest: &[String], timeout_ms: Option<u64>, access: Access) -> i32 {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -102,7 +107,7 @@ fn run_file(path: &Path, check: bool, rest: &[String], timeout_ms: Option<u64>) 
         }
     };
     let src = decode_source(&bytes);
-    let mut rt = file_runtime(path);
+    let mut rt = file_runtime(path, access);
     let watchdog = timeout_ms.map(|ms| {
         let handle = InterruptHandle::new();
         rt.set_interrupt(handle.clone());
@@ -113,23 +118,18 @@ fn run_file(path: &Path, check: bool, rest: &[String], timeout_ms: Option<u64>) 
     watchdog.as_ref().and_then(|w| w.report("lumen-pascal")).unwrap_or(code)
 }
 
-pub(crate) fn file_runtime(path: &Path) -> Runtime {
+pub(crate) fn file_runtime(path: &Path, access: Access) -> Runtime {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let include_dir = dir.clone();
+    let (include_dir, files, include_files) = (dir.clone(), access.files().clone(), access.files().clone());
     Runtime::with_options(Options {
         output: Box::new(|line| {
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{line}");
         }),
-        unit_loader: Some(Box::new(move |name| {
-            let p = find_unit(&dir, name)?;
-            std::fs::read(p).ok().map(|b| decode_source(&b))
-        })),
-        include_loader: Some(Box::new(move |name| {
-            let p = find_file(&include_dir, name)?;
-            std::fs::read(p).ok().map(|b| decode_source(&b))
-        })),
+        unit_loader: Some(Box::new(move |name| read_source(&files, &dir, &format!("{name}.pas")))),
+        include_loader: Some(Box::new(move |name| read_source(&include_files, &include_dir, name))),
         defines: Vec::new(),
+        access,
     })
 }
 

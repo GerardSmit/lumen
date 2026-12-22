@@ -158,7 +158,7 @@ mod bindings {
     /// `Lumen.serve(handler[, options])`, `Lumen.serve(options, handler)` or
     /// `Lumen.serve({ fetch, ...options })`: an HTTP server whose handler is
     /// `(request, info) => Response | Promise<Response>`.
-    #[op(hint(js(webidl)))]
+    #[op(hint(js(webidl)), needs(net))]
     fn serve(ctx: &mut Ctx, a: Value, #[default(Value::Undefined)] b: Value) -> OpResult<Value> {
         super::serve(ctx, a, b)
     }

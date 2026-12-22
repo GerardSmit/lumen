@@ -2,6 +2,12 @@
 
 **Design proposal · Updated 17 December 2026**
 
+This is a record of the design. Parts of it have been overtaken. The standalone export of single
+functions, described below as the existing compiler, has been removed, and so has the CIL frontend.
+Every ahead-of-time frontend now goes through [Lumen IR](lumen-ir.md), and the
+[LLVM backend](llvm.md) compiles whole programs against the dynamic runtime. The measurements
+belong to the builds of their date.
+
 ## Recommendation
 
 **Use one runtime crate.** Select `lumen-vm` services with
@@ -91,7 +97,7 @@ Check whether a hardware build can drop that workaround.
 Adding another console later needs an LLVM backend for its CPU, a freestanding
 Rust target, an SDK and an automated emulator.
 
-## What exists today
+## What existed when this was written
 
 The term *AOT* covers several different products in Lumen. A function
 working in one mode says little about which services it needs in another.
@@ -100,11 +106,9 @@ working in one mode says little about which services it needs in another.
 |---|---|---|
 | [AOT-BC](aot.md) | Packaged language data, bytecode and any permitted deferred paths | The host can load and execute the package under that profile. Some paths can still need AST data. |
 | [AOT-MC](aot.md#shared-vm-languages) | Native bodies integrated with the VM | The program runs with its host. A build with different helpers runs the bytecode instead. |
-| [Standalone LLVM exports](llvm.md#cross-compilation) | Target-native functions with a C ABI, including supported records and numeric aggregates | A particular exported function can run without a hosted VM. |
+| Standalone LLVM exports (removed) | Target-native functions with a C ABI, including supported records and numeric aggregates | A particular exported function can run without a hosted VM. |
 | [Console examples](../examples/console-gc/TESTING.md) | Standalone functions linked with target support code and a freestanding heap | The tested inputs produced the expected results on the named emulator. |
 
-The distinction is visible in the source. [Standalone lowering](../crates/lumen-vm/src/bytecode/jit/llvm.rs)
-checks whether an export can be represented with the requested inputs.
 [The VM core](../crates/lumen-vm/src/lib.rs) already exposes a small
 `no_std` configuration without the default `runtime` feature. The full
 bytecode interpreter is not available in that configuration today.
@@ -134,8 +138,9 @@ pairs. The other 69 examples were rejected **before** target execution.
 These are deliberately selected examples. They carry different weight
 and cannot be converted into a language coverage percentage. The run did
 not measure real hardware, GitHub-hosted runners or native ARM64 replay.
-See the [fixtures](../examples/console-gc/feature_sources.py) and
-[runner](../examples/console-gc/features.py) to reproduce or extend it.
+The [fixtures](../examples/console-gc/feature_sources.py) and the
+[runner](../examples/console-gc/features.py) remain, but the runner needs the
+removed exporter.
 
 * All eight inputs passed multiply-add, a loop and a logical condition.
   Python and Pascal division required dynamic dispatch for the chosen inputs.
@@ -392,8 +397,7 @@ exports. A test host can invoke them repeatedly to check state changes.
 * Place module variables in static storage owned by the module. Use
   constant initializers where possible. A variable that holds a reference is
   a counted root and must be released at shutdown.
-* Compile many exports in one invocation. The current [library builder](../examples/console-gc/library.py)
-  starts the CLI once per function and merges the results.
+* Compile many exports in one invocation.
 * Limit stack use. Report the worst case for the closed call graph, and require
   a declared depth for recursion. Interrupt handlers and SDK callbacks may run
   on the same stack.

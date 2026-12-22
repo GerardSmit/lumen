@@ -208,6 +208,9 @@ pub(super) fn convert_type(to: u32) -> Type {
     }
 }
 
+/// Whether every value of the type is a property key as it is, see [`Intrinsic::ToKey`].
+pub(super) fn is_key(ty: Type) -> bool { matches!(ty, Type::Int | Type::Int32 | Type::Num | Type::Float32 | Type::Text) }
+
 /// The type a tag number stands for, see [`Intrinsic::TagOf`].
 fn tag_type(c: &Const) -> Option<Type> {
     let n = match c {
@@ -1043,6 +1046,7 @@ impl Fun<'_> {
             }
             Op::Library { dst, id, args } => match id {
                 Intrinsic::Length => out.push((*dst, Slot::Is(count))),
+                Intrinsic::ToKey if args.len() == 1 && is_key(st.ty(args[0])) => out.push((*dst, Slot::Is(st.ty(args[0])))),
                 Intrinsic::TagOf if args.len() == 1 => {
                     out.push((*dst, Slot::Is(count)));
                     if args[0] != *dst { tests.push((*dst, Test::Tag(args[0]))); }

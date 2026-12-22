@@ -32,7 +32,7 @@ fn wrapping_i32_handles_the_conversion_boundary_and_large_exponents() {
               -(i64::MIN as f64), 1.0e21, -1.0e21, f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let out = exec(&[F64], &[I32, I32], &[bits(x)], |b, p| {
             let fast = wrapping_i32(b, p[0]);
-            let expected = b.convert(ConvOp::ToJsInt32, I32, p[0]);
+            let expected = b.convert(ConvOp::ToInt32Modulo, I32, p[0]);
             b.ret(&[fast, expected]);
         });
         assert_eq!(out[0], out[1], "{x}");

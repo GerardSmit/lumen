@@ -2,6 +2,7 @@
 //! (`crates/lumen-bind/tests/docs_sync.rs` checks it).
 
 use lumen_js::embed::SendError;
+use lumen_os::access::Access;
 use lumen_runtime::{Completion, ConsoleOut, Embedding, RealmExit, Runtime, SharedWriter};
 use std::cell::RefCell;
 use std::io::Write;
@@ -153,6 +154,7 @@ fn embedding(stdout: Arc<Mutex<Vec<u8>>>) -> Embedding {
         interrupt: Arc::new(AtomicBool::new(false)),
         live_object_limit: None,
         spawner: None,
+        access: Access::full(),
     }
 }
 

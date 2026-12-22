@@ -53,6 +53,27 @@ pub fn bytes_path(b: &[u8]) -> String {
     }
 }
 
+/// What `path` names for the operating system. Scripts see POSIX path rules everywhere, so on
+/// Windows `os.path.abspath("C:\\x")` puts the working directory in front: the last part that
+/// starts at a drive is the path, as when Windows joins the two. `os.devnull` is `NUL` there.
+pub fn system_path(path: &str) -> &str {
+    if !cfg!(windows) {
+        return path;
+    }
+    if path == "/dev/null" {
+        return "NUL";
+    }
+    let b = path.as_bytes();
+    let drive = |i: usize| {
+        b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&b':') && matches!(b.get(i + 2), None | Some(b'/' | b'\\'))
+    };
+    match (1..b.len()).rev().find(|&i| matches!(b[i - 1], b'/' | b'\\') && drive(i)) {
+        // `\\?\C:\x` is one path.
+        Some(i) if !path.starts_with(r"\\") => &path[i..],
+        _ => path,
+    }
+}
+
 /// `os.fspath(v)`: `str` or `bytes` unchanged, else `type(v).__fspath__(v)`.
 pub fn fspath(it: &mut Interp, v: &Value) -> R<Value> {
     if v.as_str().is_some() || matches!(v, Value::Obj(o) if matches!(o.kind, Kind::Bytes(_))) {
@@ -178,11 +199,33 @@ pub fn convert_path<const FD: bool>(
         )));
     }
     Ok(FsPath {
-        path,
+        path: system_path(&path).to_string(),
         fd: None,
         bytes,
         obj: v.clone(),
     })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::system_path;
+
+    #[test]
+    fn the_last_drive_is_the_path() {
+        for (given, meant) in [
+            (r"D:\work/C:\Temp\x", r"C:\Temp\x"),
+            (r"D:\work\C:/Temp", "C:/Temp"),
+            (r"/D:\work", r"D:\work"),
+            (r"D:\work/C:", "C:"),
+            (r"D:\work", r"D:\work"),
+            ("dir/f:stream", "dir/f:stream"),
+            (r"\\?\C:\x", r"\\?\C:\x"),
+            ("", ""),
+            ("/dev/null", "NUL"),
+        ] {
+            assert_eq!(system_path(given), meant);
+        }
+    }
 }
 
 impl<'a, const FD: bool> FromArg<'a, PyHost> for FsPath<FD> {

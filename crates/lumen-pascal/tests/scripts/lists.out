@@ -1,0 +1,28 @@
+0
+q=object m=x,y z 
+1 2 -1
+m=x,y q=object z 
+z q=object m=x,y 
+z=new q=object renamed=x,y 
+p=p q=object renamed=x,y z=new 
+q=object renamed=x,y z=new 
+p=p q=object renamed=x,y z=new p=p q=object renamed=x,y z=new 
+p 
+Exception: List index out of bounds (1)
+5/5
+4 4 255
+3 4 0
+Exception: Stream read error
+Exception: Stream write error: the buffer has a character that is no byte (above #255)
+Exception: Invalid stream position
+2/2
+0
+één,"tw o" 20
+naïve € 10 0
+naïve
+10 10
+10
+naïve €!
+memory
+no file
+Exception: The stream is freed

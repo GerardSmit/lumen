@@ -51,7 +51,7 @@ pure_fn! {
     log, nf_math_log, f64::ln;
     log2, nf_math_log2, f64::log2;
     log10, nf_math_log10, f64::log10;
-    exp, nf_math_exp, f64::exp;
+    exp, nf_math_exp, |x| ecma_math::exp(x, f64::exp);
     sin, nf_math_sin, f64::sin;
     cos, nf_math_cos, f64::cos;
     tan, nf_math_tan, f64::tan;

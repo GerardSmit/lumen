@@ -20,6 +20,7 @@ use lumen_vm::heap::Gc;
 
 use crate::class::{class_ref, ClassObj, FieldInfo, MethodInfo, StaticVar};
 use crate::compile::GdProto;
+use crate::ir::bytecode::{serial, skip_serials, CLASS_GLOBAL};
 use crate::obj::{alloc, ArrayObj, GdFn, Obj, ObjKind, PackedData, PackedObj};
 use crate::runtime::Runtime;
 use crate::types::TypeSpec;
@@ -44,7 +45,7 @@ const V_PATH: u8 = 7;
 const V_OBJ: u8 = 8;
 const V_HOST: u8 = 9;
 
-const CODEC_VERSION: u64 = 0x4744_5343_0002;
+const CODEC_VERSION: u64 = 0x4744_5343_0003;
 
 fn ptr(g: &Gc<Obj>) -> usize {
     &**g as *const _ as *const u8 as usize
@@ -693,6 +694,23 @@ pub fn encode(rt: &Runtime, entry: &str) -> Result<Vec<u8>, String> {
         w.str(n);
         w.str(p);
     }
+    let mut classes: Vec<(&str, &Gc<Obj>)> = rt
+        .global_map
+        .iter()
+        .filter(|(name, _)| name.starts_with(CLASS_GLOBAL))
+        .filter_map(|(name, &i)| match &rt.globals[i as usize] {
+            Value::Class(g) => Some((&**name, g)),
+            _ => None,
+        })
+        .collect();
+    classes.sort_by_key(|(name, _)| *name);
+    w.uv(serial());
+    w.usize(classes.len());
+    for (name, g) in classes {
+        w.str(name);
+        let i = enc.id(g);
+        w.uv(i as u64);
+    }
     let mut bodies = Vec::new();
     let mut done = 0;
     while done < enc.objs.len() {
@@ -772,6 +790,8 @@ fn decode(rt: &mut Runtime, bytes: &[u8]) -> Result<(Vec<(Rc<str>, Value)>, Vec<
         let p: Rc<str> = r.str()?.into();
         rt.global_scripts.insert(n, p);
     }
+    skip_serials(r.uv()?);
+    let classes = (0..r.count()?).map(|_| Ok((r.str()?, r.usize()?))).collect::<Result<Vec<_>, String>>()?;
     let n = r.count()?;
     let mut shells = Vec::with_capacity(n);
     for _ in 0..n {
@@ -808,6 +828,10 @@ fn decode(rt: &mut Runtime, bytes: &[u8]) -> Result<(Vec<(Rc<str>, Value)>, Vec<
     if !r.is_empty() {
         return Err("trailing bytes after the class graph".into());
     }
+    for (name, i) in classes {
+        let class = dec.objs.get(i).cloned().ok_or("class out of range")?;
+        dec.rt.set_global(name, Value::Class(class));
+    }
     let roots = roots
         .into_iter()
         .map(|(path, i)| Ok((path, Value::Class(dec.objs.get(i).cloned().ok_or("root out of range")?))))
@@ -817,7 +841,7 @@ fn decode(rt: &mut Runtime, bytes: &[u8]) -> Result<(Vec<(Rc<str>, Value)>, Vec<
 
 #[cfg(feature = "jit")]
 fn decode_protos(rt: &mut Runtime, path: &Path, bc: &[u8]) -> Result<Vec<Rc<lumen_vm::bytecode::Proto<Runtime>>>, String> {
-    crate::cli::setup_project(rt, path.parent().unwrap_or(Path::new("")));
+    crate::cli::setup_project(rt, path.parent().unwrap_or(Path::new("")), &lumen_os::access::Files::host());
     crate::bind::enter(rt);
     let (_, protos) = decode(rt, bc)?;
     Ok(protos.iter().flat_map(lumen_vm::bytecode::jit::aot::tree).collect())
@@ -845,7 +869,7 @@ pub fn compile_file(path: &Path) -> Result<Vec<u8>, String> {
 fn compile_with_class(path: &Path) -> Result<(Vec<u8>, Rc<crate::ast::Class>), String> {
     let mut rt = Runtime::new();
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    crate::cli::setup_project(&mut rt, &dir);
+    crate::cli::setup_project(&mut rt, &dir, &lumen_os::access::Files::host());
     crate::bind::enter(&mut rt);
     rt.defer_static_init = true;
     let rel = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

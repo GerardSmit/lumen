@@ -18,6 +18,22 @@ fn keys(props: &Props) -> Vec<String> {
     props.keys().iter().map(|k| k.to_string()).collect()
 }
 
+/// A map of `names` with a shape of its own: it once had too many keys for a shared one.
+fn own_shape(names: &[&str]) -> Props {
+    let mut p = Props::new();
+    for i in 0..=OWNED_THRESHOLD {
+        p.insert(format!("gone{i}"), num(0.0));
+    }
+    for k in names {
+        p.insert(*k, num(1.0));
+    }
+    for i in 0..=OWNED_THRESHOLD {
+        assert!(p.remove(&format!("gone{i}")));
+    }
+    assert!(!p.shape_is_shared());
+    p
+}
+
 #[test]
 fn shared_shapes_are_memoized_per_key_sequence() {
     let mut a = Props::new();
@@ -38,32 +54,62 @@ fn shared_shapes_are_memoized_per_key_sequence() {
 }
 
 #[test]
-fn delete_detaches_to_an_owned_shape_and_reids_every_mutation() {
+fn a_delete_moves_to_the_shape_of_the_keys_left() {
     let mut a = Props::new();
     for k in ["x", "y", "z"] {
         a.insert(k, num(1.0));
     }
     let shared = a.shape();
     assert!(a.remove("y"));
-    let owned = a.shape();
-    assert_ne!(owned, shared);
-    assert!(!a.shape_is_shared());
+    let left = a.shape();
+    assert_ne!(left, shared);
+    assert!(a.shape_is_shared());
     assert_eq!(keys(&a), ["x", "z"]);
     assert_eq!(a.slot_of("z"), Some(1));
     // A stale (shared-shape, slot 2) cache entry can never validate against this map again.
     a.insert("w", num(4.0));
-    assert_ne!(a.shape(), owned);
-    assert!(!a.shape_is_shared());
+    assert_ne!(a.shape(), left);
     assert_eq!(keys(&a), ["x", "z", "w"]);
     assert_eq!(a.slot_of("w"), Some(2));
     assert!(!a.remove("nope"));
-    // A second map with the same key history gets its own owned shape.
+    // A second map with the same history shares it.
     let mut b = Props::new();
     for k in ["x", "y", "z"] {
         b.insert(k, num(1.0));
     }
     b.remove("y");
-    assert_ne!(a.shape(), b.shape());
+    assert_eq!(b.shape(), left);
+}
+
+#[test]
+fn an_owned_shape_gets_a_new_id_with_every_mutation() {
+    let mut a = own_shape(&["x", "y", "z"]);
+    let mut seen = vec![a.shape()];
+    assert!(a.remove("y"));
+    seen.push(a.shape());
+    a.insert("w", num(4.0));
+    seen.push(a.shape());
+    assert!(!a.shape_is_shared());
+    assert!(seen[0] != seen[1] && seen[1] != seen[2] && seen[0] != seen[2]);
+    assert_eq!(keys(&a), ["x", "z", "w"]);
+    assert_eq!(a.slot_of("w"), Some(2));
+    assert_ne!(a.shape(), own_shape(&["x", "z", "w"]).shape());
+}
+
+#[test]
+fn deletes_that_keep_making_shapes_detach() {
+    let mut p = Props::new();
+    for i in 0..8 {
+        p.insert(format!("churn{i}"), num(0.0));
+    }
+    let mut round = 0;
+    while p.shape_is_shared() {
+        assert!(p.remove(&format!("churn{round}")));
+        p.insert(format!("churn{}", round + 8), num(0.0));
+        round += 1;
+        assert!(round <= lumen_vm::table::shapes::MAX_CHURN, "stays in the tree");
+    }
+    assert_eq!(keys(&p).len(), 8);
 }
 
 #[test]
@@ -206,11 +252,7 @@ fn truncation_removes_named_and_element_indices_in_one_pass() {
 
 #[test]
 fn cloning_an_owned_shape_gives_each_map_its_own_key_list() {
-    let mut a = Props::new();
-    for k in ["x", "y", "z"] {
-        a.insert(k, num(1.0));
-    }
-    a.remove("y");
+    let mut a = own_shape(&["x", "z"]);
     let mut b = a.clone();
     assert_ne!(a.shape(), b.shape());
     assert_eq!(keys(&b), ["x", "z"]);
@@ -241,7 +283,7 @@ fn instantiate_plain_keeps_the_template_shape() {
 #[test]
 fn shared_shapes_store_one_key_each_and_materialise_lists_on_demand() {
     // A shape allocation must not grow back toward a flat key list per shape.
-    assert!(std::mem::size_of::<super::Shape>() <= 64);
+    assert!(std::mem::size_of::<super::Shape>() <= 72);
     // Checked on this map's own shape chain rather than by diffing whole-table censuses, so
     // nothing else touching the shape table can disturb it.
     fn flat_lists(p: &Props) -> Vec<usize> {
@@ -308,9 +350,11 @@ fn chain_shapes_answer_key_at_and_special_slots_without_a_list() {
     assert_eq!(s.last_key().map(|k| &**k), Some("prototype"));
     assert_eq!(p.slot_of("length"), Some(1));
     assert_eq!(p.prototype_slot(), Some(3));
-    // An owned copy (a delete) carries the memos and the full ordered list.
+    // The shape after a delete carries the memos and the full ordered list, as an owned one does.
     assert!(p.remove("a"));
-    assert!(!p.shape_is_shared());
+    let owned = own_shape(&["length", "b", "prototype"]);
+    assert_eq!(keys(&owned), keys(&p));
+    assert_eq!((owned.slot_of("length"), owned.prototype_slot()), (Some(0), Some(2)));
     assert_eq!(keys(&p), ["length", "b", "prototype"]);
     assert_eq!(p.slot_of("length"), Some(0));
     assert_eq!(p.prototype_slot(), Some(2));

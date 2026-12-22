@@ -10,7 +10,7 @@ use lumen_vm::aot_abi::dynamic::Intrinsic;
 use lumen_vm::bytecode::Closure;
 use lumen_vm::heap::Gc;
 use lumen_vm::ir::encode;
-use lumen_vm::ir::{FuncId, Library, Module, Op};
+use lumen_vm::ir::{Const, FuncId, Instance, Library, Module, Op};
 
 use super::class::Acc;
 use super::function::Body;
@@ -68,6 +68,34 @@ fn services(rt: &Runtime) -> Vec<(Intrinsic, Value)> {
     .collect()
 }
 
+/// The instances of value types the module loads as constants.
+fn instances(rt: &mut Runtime, module: &Module) -> Result<Vec<(Const, Value)>, String> {
+    let mut all: Vec<(Const, Value)> = Vec::new();
+    for inst in module.functions.iter().flat_map(|f| &f.code) {
+        let Op::Const { value: c @ Const::Value(made), .. } = &inst.op else { continue };
+        if !all.iter().any(|(known, _)| known == c) {
+            all.push((c.clone(), instance(rt, made)?));
+        }
+    }
+    Ok(all)
+}
+
+fn instance(rt: &mut Runtime, made: &Instance) -> Result<Value, String> {
+    let name = made.prototype.trim_start_matches("@v.");
+    let class = rt.class(name).ok_or_else(|| format!("unknown value type {name}"))?;
+    let value = rt.call_fn_quiet(&Value::Class(class), &[]).ok_or_else(|| format!("cannot make a {name}"))?;
+    for (field, c) in &made.fields {
+        let part = match c {
+            Const::Int(n) => Value::Int(*n),
+            Const::Num(n) => Value::Float(*n),
+            Const::Value(inner) => instance(rt, inner)?,
+            other => return Err(format!("a {name} holds no {other:?}")),
+        };
+        crate::lang::set_member(rt, &value, field, part).map_err(|_| format!("a {name} has no {field}"))?;
+    }
+    Ok(value)
+}
+
 /// The class object of class `c` of the plan, for a class that is not in the script itself.
 fn dependency(rt: &mut Runtime, plan: &Plan, c: usize) -> Result<Gc<Obj>, String> {
     let mut chain = vec![c];
@@ -106,6 +134,20 @@ fn function_value(proto: Rc<lumen_vm::bytecode::Proto<Runtime>>) -> Value {
     Value::Func(alloc(if coroutine { ObjKind::CoClosure(GdFn { cl }) } else { ObjKind::Closure(GdFn { cl }) }))
 }
 
+/// What the names of the globals start with that code finds the script classes in. The number of the
+/// compilation and the path of the script follow, so that no two scripts share one.
+pub const CLASS_GLOBAL: &str = "@class.";
+
+/// The number of the last compilation.
+pub fn serial() -> u64 {
+    SERIAL.get()
+}
+
+/// Number the next compilation behind `serial`, which code from elsewhere was numbered up to.
+pub fn skip_serials(serial: u64) {
+    SERIAL.set(SERIAL.get().max(serial));
+}
+
 /// Compile the functions of `script`.
 pub fn compile(rt: &mut Runtime, script: Script<'_>) -> Result<Compiled, String> {
     let plan = Plan::collect(rt, script.ast, script.path)?;
@@ -117,11 +159,8 @@ pub fn compile(rt: &mut Runtime, script: Script<'_>) -> Result<Compiled, String>
     for c in local..plan.classes.len() {
         objects.push(dependency(rt, &plan, c)?);
     }
-    let serial = SERIAL.with(|s| {
-        s.set(s.get() + 1);
-        s.get()
-    });
-    let prefix = format!("@c{serial:x}.");
+    skip_serials(serial() + 1);
+    let prefix = format!("{CLASS_GLOBAL}{:x}.{}.", serial(), script.path);
     for (c, class) in objects.iter().enumerate() {
         rt.set_global(&format!("{prefix}{c}"), Value::Class(class.clone()));
     }
@@ -201,6 +240,7 @@ pub fn compile(rt: &mut Runtime, script: Script<'_>) -> Result<Compiled, String>
     let target = Bytecode {
         natives: natives.iter().map(|n| rt.class(n)).collect(),
         path: crate::compile::normalize_path(script.path).into(),
+        instances: instances(rt, &module)?,
         services: services(rt),
         layouts: by_layout.into_iter().map(|c| c.ok_or("a layout of no class")).collect::<Result<_, _>>()?,
         infos,

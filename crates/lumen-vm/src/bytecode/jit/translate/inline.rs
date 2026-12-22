@@ -9,6 +9,7 @@ mod memory;
 mod resume;
 mod stretch;
 
+pub(in crate::bytecode::jit) use stretch::Misses;
 pub(super) use stretch::Stretching;
 
 use std::cell::Cell;
@@ -23,7 +24,7 @@ use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::{analyze, emit, helpers, off, EntryReg, ExtJit, FloatMod, GlobalAt, Int32Op, NativeUse, PackFns, ViewKinds};
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{ArithOp, Callee, EachOp, Lang, Proto};
-use crate::exec::native::{PTR, PTR_MEM};
+use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM};
 use crate::value::{PackLayoutInfo, VmValue};
 
 /// Code words of the longest body run in place.
@@ -306,6 +307,10 @@ impl Key {
     fn of<L: Lang>(q: &Proto<L>, k: usize) -> Key {
         Key { q: q as *const Proto<L> as usize, k }
     }
+
+    /// The key whose payload word is `word`, which only operations on the entries of an object itself
+    /// know.
+    fn own(word: usize) -> Key { Key { q: 0, k: word } }
 
     /// Whether both may name one field.
     fn may_alias(self, other: Key) -> bool {
@@ -590,6 +595,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let q = body.q;
         let own = body.own.is_some();
         let (first, end) = body.own.unwrap_or((0, usize::MAX));
+        let holes: Vec<usize> = self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect();
         let mut pending: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
         let mut leaves: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
         let mut rets: Vec<(Block, State)> = Vec::new();
@@ -636,7 +642,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 break;
             }
             let mut to = |t: usize, way: (Block, State)| {
-                let ways = if (first..end).contains(&t) { &mut pending } else { &mut leaves };
+                let ways = if (first..end).contains(&t) && !holes.contains(&t) { &mut pending } else { &mut leaves };
                 ways.entry(t).or_default().push(way);
             };
             let mut on = None;
@@ -649,7 +655,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 Some((Flow::Branch(cond, negate, target), s, i)) => {
                     let next = at + i.len as usize;
-                    let rare = q.rare_way(at, i).filter(|_| !self.stretch.wide);
+                    let rare = q.rare_way(at, i).filter(|_| !self.stretch.wide());
                     let out = |t: usize| rare == Some(t) || body.only.as_ref().is_some_and(|only| !only[t]);
                     let (yes, no) = (self.fb.create_block(), self.fb.create_block());
                     self.fb.brif(cond, yes, &[], no, &[]);
@@ -676,20 +682,23 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Some((Flow::Step { on: seq, index, more }, s, i)) => {
                     let next = at + i.len as usize;
                     // The planner made sure of the test of the flag.
-                    let test = q.insn(next).and_then(|j| Some((next + j.len as usize, j.target(next)?)));
+                    let j = q.insn(next);
+                    let test = j.and_then(|j| Self::step_ways(&j, next));
                     let (step, done) = (self.fb.create_block(), self.fb.create_block());
                     self.fb.brif(more, step, &[], done, &[]);
-                    // A way never taken that turns out to be is the fault of the test.
-                    let rare = q.insn(next).and_then(|j| q.jit.rare_edge(next, j)).filter(|_| self.stretch.failed(next) == 0);
-                    let (stays, ends) = test.map_or((true, true), |(stay, out)| (rare != Some(stay), rare != Some(out)));
-                    if !stays || !ends {
+                    // A value that never came, and does, is the fault of the test.
+                    let mut stays = true;
+                    if test.is_some_and(|(stay, _)| j.and_then(|j| q.jit.rare_edge(next, j)) == Some(stay)) {
                         self.stretch.begin(next);
-                        let bail = self.bail(body, &s);
-                        self.fb.switch_to_block(if ends { step } else { done });
-                        self.fb.jump(bail, &[]);
+                        if !self.stretch.wide() {
+                            stays = false;
+                            let bail = self.bail(body, &s);
+                            self.fb.switch_to_block(step);
+                            self.fb.jump(bail, &[]);
+                        }
                         self.stretch.begin(at);
                     }
-                    if let Some((_, out)) = test.filter(|_| ends) {
+                    if let Some((_, out)) = test {
                         to(out, (done, self.sequence_end(s.clone(), &i)));
                     }
                     let stepped = stays.then(|| {
@@ -698,7 +707,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                     });
                     match (test, stepped) {
                         (_, None) => {}
-                        (Some((stay, _)), Some(Some(s))) => on = Some((stay, s)),
+                        (Some((stay, out)), Some(Some(s))) if stay < out => on = Some((stay, s)),
+                        (Some((stay, _)), Some(Some(s))) => {
+                            let b = self.fb.create_block();
+                            self.fb.jump(b, &[]);
+                            to(stay, (b, s));
+                        }
                         _ => {
                             self.stretch.fail(at);
                             break;
@@ -708,7 +722,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Some((Flow::Never, ..)) | None => {}
             }
             match on {
-                Some((next, s)) if next < end => {
+                Some((next, s)) if next < end && !holes.contains(&next) => {
                     cur = Some(s);
                     at = next;
                     continue;
@@ -906,10 +920,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.jump(bail, &[]);
                 return Some(Flow::Never);
             }
-            if let Some(make) = L::jit_record(q, &i) {
-                let v = self.make_record(body, s, &i, make)?;
-                Self::set(s, ia, v)?;
-                return Some(Flow::Next);
+            if let Some(make) = L::jit_record(q, at, &i) {
+                return self.make_record(body, s, make);
             }
             if let (Some(seq), Some(host)) = (L::JIT_SEQUENCE.filter(|_| body.own.is_some()), self.host) {
                 // SAFETY: the language outlives the building of a unit for it.
@@ -969,6 +981,32 @@ impl<L: Lang> Tr<'_, '_, L> {
                     }
                     Self::set(s, read.reg as usize, Iv::Word(w, read.words))?;
                 }
+                ExtJit::Own { dst, on, store, site, .. } => {
+                    let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
+                    let own = L::jit_own_key(q, &i)?;
+                    let on = on as usize;
+                    let (obj, name) = (self.read(body, s, on)?, self.read(body, s, on + 1)?);
+                    self.value_is(name, own, bail)?;
+                    let (key, cells) = (Key::own(own.1), q.ic(site as usize));
+                    let result = if store {
+                        let v = match self.read(body, s, on + 2)? {
+                            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => return None,
+                            v @ (Iv::Nil | Iv::Bool(_)) => v,
+                            v => Iv::Num(self.value_num(v, bail)?),
+                        };
+                        self.put_plain(s, obj, key, cells, v, bail)?;
+                        Iv::Nil
+                    } else if let Some(known) = s.reads.iter().find(|r| r.key == key && r.obj.same(obj)) {
+                        known.value
+                    } else {
+                        self.unwritten(s, obj, key, bail)?;
+                        let addr = self.value_addr(obj, fs.tags, bail)?;
+                        let v = Iv::Word((fs.get)(&mut self.fb, cells, addr, bail)?, fs.words);
+                        s.reads.push(Field { obj, key, value: v });
+                        v
+                    };
+                    Self::set(s, dst as usize, result)?;
+                }
                 ExtJit::Equal { dst, x, y, negate, identity, alike, loose } => {
                     let x = self.read(body, s, x as usize)?;
                     let y = self.read(body, s, y as usize)?;
@@ -984,7 +1022,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     };
                     Self::set(s, dst as usize, Iv::Bool(v))?;
                 }
-                ExtJit::Move { dst, src, deny } => {
+                ExtJit::Move { dst, src, deny, .. } => {
                     let v = self.read(body, s, src as usize)?;
                     self.deny_tags(v, deny, bail)?;
                     Self::set(s, dst as usize, v)?;
@@ -1112,7 +1150,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 let index = self.value_num(index, bail)?;
                 let path = self.seen_path(q, at, &i);
-                let grown = !self.aot && !self.stretch.wide && !v.unmade() && q.jit.elem_grew(at + i.len as usize - 1);
+                let grown = !self.aot && !v.unmade() && q.jit.elem_grew(at + i.len as usize - 1) && !self.stretch.wide();
                 if let Some(f) = es.append.filter(|_| grown && body.resumes()) {
                     self.word_call(body, s, at, f, Some(obj), &[v, Iv::Num(index)])?;
                     return Some(Flow::Next);
@@ -1120,7 +1158,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 // A number, unless storing one failed here.
                 let any = match v {
                     Iv::Num(_) => false,
-                    Iv::Word(..) | Iv::Reg(_) | Iv::Mem(..) => self.stretch.wide && !matches!(path, ElemPath::View(_)),
+                    Iv::Word(..) | Iv::Reg(_) | Iv::Mem(..) => !matches!(path, ElemPath::View(_)) && self.stretch.wide(),
                     _ => true,
                 };
                 if any {
@@ -1214,29 +1252,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Self::set(s, ia, Iv::Bool(v))?;
             }
             Op::LoadK => {
-                let k = q.consts.get(i.du())?;
-                let v = match L::num(k) {
-                    Some(n) => Iv::Num(self.fb.f64const(n)),
-                    None => {
-                        // The constant itself, pinned with the code: its word stays valid.
-                        let pin = Rc::new(k.clone());
-                        let p = Rc::as_ptr(&pin);
-                        let v = match L::JIT_FIELD.map(|f| f.words).filter(|w| w.layout.word_size == 8) {
-                            Some(words) => {
-                                // SAFETY: `pin` is a live value; the clone `pack` takes is released.
-                                let w = unsafe {
-                                    let w = (words.pack)(p as *const u8);
-                                    (words.release)(w);
-                                    w
-                                };
-                                Iv::Word(self.i64c(w as i64), words)
-                            }
-                            None => Iv::Mem(self.ptrc(p as i64), 0),
-                        };
-                        self.pins.push(pin);
-                        v
-                    }
-                };
+                let v = self.constant(q.consts.get(i.du())?);
                 Self::set(s, ia, v)?;
             }
             // Only where every number has one tag: elsewhere the constant is an integer.
@@ -1256,10 +1272,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let y = self.read(body, s, ic)?;
                     self.value_num(y, bail)?
                 };
-                let v = match fm {
-                    FloatMod::Floored => emit::float_floor_mod(&mut self.fb, x, y),
-                    _ => emit::float_rem_whole(&mut self.fb, x, y, bail),
-                };
+                let v = self.float_mod_or(fm, x, y, |t, ok| t.guard_or(ok, bail));
                 Self::set(s, ia, Iv::Num(v))?;
             }
             op @ (Op::Eq | Op::Ne) => {
@@ -1279,7 +1292,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let obj = self.read(body, s, ib)?;
                 if let Iv::Rec(rec) = obj {
-                    let v = self.record_field(rec, q, i.k())?;
+                    let v = self.record_field(s, rec, q, i.k())?;
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
@@ -1292,15 +1305,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let v = match known {
                     Some(v) => v,
                     None => {
-                        for w in &s.writes {
-                            let Write::Field { obj: written, key: at, .. } = *w else { continue };
-                            if !at.may_alias(key) {
-                                continue;
-                            }
-                            let (x, y) = (self.value_handle(written)?, self.value_handle(obj)?);
-                            let other = self.fb.icmp(IntCC::Ne, x, y);
-                            self.guard_or(other, bail);
-                        }
+                        self.unwritten(s, obj, key, bail)?;
                         let qp = q as *const Proto<L> as *const u8;
                         let num = fs.num.filter(|n| (n.key)(qp, i.k()));
                         let addr = self.value_addr(obj, if num.is_some() { u64::MAX } else { fs.tags }, bail)?;
@@ -1308,7 +1313,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                             Some(n) => {
                                 // A second way that never runs would keep the loop around it from
                                 // being versioned.
-                                let views = !self.aot && (self.stretch.wide || q.jit.saw_view(at + i.len as usize - 1));
+                                let views = !self.aot && (q.jit.saw_view(at + i.len as usize - 1) || self.stretch.wide());
                                 Iv::Num((n.get_fn(views))(&mut self.fb, addr, bail))
                             }
                             None => {
@@ -1350,8 +1355,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                     Self::set(s, ia, Iv::Word(w, es.words))?;
                     return Some(Flow::Next);
                 };
-                let other = self.stretch.wide || q.jit.elem_other(at + i.len as usize - 1);
-                self.stretch.loose |= other;
+                let other = q.jit.elem_other(at + i.len as usize - 1) || self.stretch.wide();
+                if other {
+                    self.stretch.loosen();
+                }
                 // The elements of a view are numbers, what it has instead of one need not be.
                 let number = matches!(path, ElemPath::View(_)) && !other;
                 let lay = es.words.layout;
@@ -1426,11 +1433,15 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::SetField => {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let (v, obj) = (self.read(body, s, ia)?, self.read(body, s, ib)?);
+                if let Iv::Rec(rec) = obj {
+                    self.set_record_field(s, rec, q, i.k(), v)?;
+                    return Some(Flow::Next);
+                }
                 // A value over one that need no release, unless storing one failed here.
                 let any = match v {
                     Iv::Num(_) => false,
                     Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => true,
-                    _ => self.stretch.wide,
+                    _ => self.stretch.wide(),
                 };
                 if any {
                     self.put_field(body, s, at, i, obj, v)?;
@@ -1440,14 +1451,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     Iv::Nil | Iv::Bool(_) => v,
                     v => Iv::Num(self.value_num(v, bail)?),
                 };
-                let word = self.plain_word(fs.words.layout, v)?;
-                let addr = self.value_addr(obj, fs.tags, bail)?;
-                let cells = q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
-                let at = (fs.set?.plain_ref)(&mut self.fb, cells, addr, bail)?;
-                let key = Key::of(q, i.k());
-                s.reads.retain(|r| !r.key.may_alias(key));
-                s.reads.push(Field { obj, key, value: v });
-                s.writes.push(Write::Field { obj, key, at, word });
+                self.put_plain(s, obj, Key::of(q, i.k()), q.ic(i.ic()), v, bail)?;
             }
             Op::Return => {
                 return Some(Flow::Ret(match ib {
@@ -1461,15 +1465,42 @@ impl<L: Lang> Tr<'_, '_, L> {
         Some(Flow::Next)
     }
 
+    /// The constant `k` of a prototype.
+    fn constant(&mut self, k: &L::Value) -> Iv {
+        if let Some(n) = L::num(k) {
+            return Iv::Num(self.fb.f64const(n));
+        }
+        // The constant itself, pinned with the code: its word stays valid.
+        let pin = Rc::new(k.clone());
+        let p = Rc::as_ptr(&pin);
+        let v = match L::JIT_FIELD.map(|f| f.words).filter(|w| w.layout.word_size == 8) {
+            Some(words) => {
+                // SAFETY: `pin` is a live value; the clone `pack` takes is released.
+                let w = unsafe {
+                    let w = (words.pack)(p as *const u8);
+                    (words.release)(w);
+                    w
+                };
+                Iv::Word(self.i64c(w as i64), words)
+            }
+            None => Iv::Mem(self.ptrc(p as i64), 0),
+        };
+        self.pins.push(pin);
+        v
+    }
+
     /// What field `k` of `q` of the object `obj` holds, when both are known while compiling.
     fn steady_field(&mut self, q: &Proto<L>, k: usize, obj: Iv, bail: Block) -> Option<Iv> {
         let Iv::Word(w, words) = obj else { return None };
         self.host?;
         let steady = L::JIT_STEADY_FIELD?(self.fb.func.const_bits(w)?, q, k)?;
         steady.guard(&mut self.fb, bail);
+        Some(self.steady_value(steady, words))
+    }
+
+    fn steady_value(&mut self, steady: crate::bytecode::jit::Steady, words: PackFns) -> Iv {
         self.pins.push(steady.pin);
-        let v = self.i64c(steady.word as i64);
-        Some(Iv::Word(v, words))
+        Iv::Word(self.i64c(steady.word as i64), words)
     }
 
     /// The call at `at` of `body` for one result or none: a math function or another native the site
@@ -1657,7 +1688,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Whether the access of the view `v` that missed leaves from here, by `bail`: only its caches
     /// are brought up to date then.
     fn view_filled(&mut self, leaf: crate::bytecode::jit::ElemLeaf, v: Iv, bail: Block) -> bool {
-        if !self.stretch.on || self.stretch.wide || !self.leaves_here() {
+        if !self.stretch.on || !self.leaves_here() || self.stretch.wide() {
             return false;
         }
         let Some(word) = self.value_handle(v) else { return false };
@@ -1686,14 +1717,14 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Whether the element access `i` at `at` of `q` is to take the key `key` for what it is: the
     /// site had keys that are no numbers, or one failed here.
     fn any_key(&self, q: &Proto<L>, at: usize, i: &crate::bytecode::Insn, key: Iv) -> bool {
-        !self.aot && !matches!(key, Iv::Num(_)) && (self.stretch.wide || q.jit.elem_named(at + i.len as usize - 1))
+        !self.aot && !matches!(key, Iv::Num(_)) && (q.jit.elem_named(at + i.len as usize - 1) || self.stretch.wide())
     }
 
     /// The path of an element access of `q` by what it saw, unless the instruction evaluated is
     /// to assume nothing.
     fn seen_path(&self, q: &Proto<L>, at: usize, i: &crate::bytecode::Insn) -> ElemPath {
         match self.elem_path_in(q, at, i) {
-            _ if self.stretch.wider => ElemPath::Both,
+            _ if self.stretch.wider() => ElemPath::Both,
             path => path,
         }
     }
@@ -1788,7 +1819,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// The tag of an object that was not made.
     fn unmade_tag(&self, v: Iv) -> Option<u8> {
         match v {
-            Iv::Rec(r) => Some(self.stretch.records[r].tag()),
+            Iv::Rec(r) => Some(self.stretch.records[r].of.tag()),
             Iv::Cell(_) => self.spec.cell.map(|c| c.tag),
             Iv::Fn(_) => self.spec.call.as_ref().map(|c| c.tag),
             _ => None,
@@ -2033,7 +2064,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The number `v` is or counts as for an operator on numbers ([`Lang::NIL_NUM`]).
     fn operand(&mut self, v: Iv, bail: Block) -> Option<V> {
-        let Some(nil) = L::NIL_NUM.filter(|_| self.stretch.loose || matches!(v, Iv::Nil)) else { return self.value_num(v, bail) };
+        let Some(nil) = L::NIL_NUM.filter(|_| matches!(v, Iv::Nil) || !matches!(v, Iv::Num(_)) && self.stretch.loose()) else { return self.value_num(v, bail) };
         let (number, none, x) = match v {
             Iv::Nil => return Some(self.fb.f64const(nil)),
             Iv::Word(w, words) => {
@@ -2248,6 +2279,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn sized_equal(&mut self, wx: V, wy: V, lay: PackLayoutInfo, sz: crate::bytecode::jit::SizedEq, done: Block, bail: Block) {
         let pm = self.i64c(lay.payload_mask as i64);
         let (px, py) = (self.fb.binary(BinaryOp::Band, wx, pm), self.fb.binary(BinaryOp::Band, wy, pm));
+        let (px, py) = (self.i64_to_ptr(px), self.i64_to_ptr(py));
         let (lx, ly) = (self.fb.load(MemKind::I32, px, sz.len), self.fb.load(MemKind::I32, py, sz.len));
         let differ = self.fb.icmp(IntCC::Ne, lx, ly);
         let zero = self.i32c(0);
@@ -2319,15 +2351,62 @@ impl<L: Lang> Tr<'_, '_, L> {
         match v {
             Iv::Reg(r) => {
                 let s = self.slots();
-                Some(self.fb.load(MemKind::I64, s, Self::roff(r) + PAYLOAD))
+                Some(self.fb.load(HANDLE_AS_I64, s, Self::roff(r) + PAYLOAD))
             }
-            Iv::Mem(p, o) => Some(self.fb.load(MemKind::I64, p, o + PAYLOAD)),
+            Iv::Mem(p, o) => Some(self.fb.load(HANDLE_AS_I64, p, o + PAYLOAD)),
             Iv::Word(w, words) => {
                 let m = self.i64c(words.layout.payload_mask as i64);
                 Some(self.fb.binary(BinaryOp::Band, w, m))
             }
             _ => None,
         }
+    }
+
+    /// Guard that `v` is the counted value with this tag and payload.
+    fn value_is(&mut self, v: Iv, (tag, payload): (u8, usize), bail: Block) -> Option<()> {
+        let same = match v {
+            Iv::Word(w, words) => {
+                let expected = self.i64c((*words.layout.by_tag.get(tag as usize)? | payload as u64) as i64);
+                self.fb.icmp(IntCC::Eq, w, expected)
+            }
+            Iv::Reg(_) | Iv::Mem(..) => {
+                let addr = self.value_addr(v, u64::MAX, bail)?;
+                let (t, expected) = (self.fb.load(MemKind::I32U8, addr, 0), self.i32c(tag as i64));
+                let kind = self.fb.icmp(IntCC::Eq, t, expected);
+                self.guard_or(kind, bail);
+                let (at, expected) = (self.fb.load(HANDLE_AS_I64, addr, PAYLOAD), self.i64c(payload as i64));
+                self.fb.icmp(IntCC::Eq, at, expected)
+            }
+            _ => return None,
+        };
+        self.guard_or(same, bail);
+        Some(())
+    }
+
+    /// Guard that no store to come is to the field `key` of `obj`.
+    fn unwritten(&mut self, s: &State, obj: Iv, key: Key, bail: Block) -> Option<()> {
+        for w in &s.writes {
+            let Write::Field { obj: written, key: at, .. } = *w else { continue };
+            if !at.may_alias(key) {
+                continue;
+            }
+            let (x, y) = (self.value_handle(written)?, self.value_handle(obj)?);
+            let other = self.fb.icmp(IntCC::Ne, x, y);
+            self.guard_or(other, bail);
+        }
+        Some(())
+    }
+
+    /// Note that the field `key` of `obj`, which `cells` find, gets the number, boolean or nil `v`.
+    fn put_plain(&mut self, s: &mut State, obj: Iv, key: Key, cells: &std::cell::Cell<L::Ic>, v: Iv, bail: Block) -> Option<()> {
+        let fs = L::JIT_FIELD?;
+        let word = self.plain_word(fs.words.layout, v)?;
+        let addr = self.value_addr(obj, fs.tags, bail)?;
+        let at = (fs.set?.plain_ref)(&mut self.fb, cells, addr, bail)?;
+        s.reads.retain(|r| !r.key.may_alias(key));
+        s.reads.push(Field { obj, key, value: v });
+        s.writes.push(Write::Field { obj, key, at, word });
+        Some(())
     }
 
     /// The word of a number, a boolean or nil.
@@ -2440,11 +2519,14 @@ fn usual_ways<L: Lang>(q: &Proto<L>, depth: usize, stretch: bool) -> Option<Ways
             seen.push((at, i.len as usize, Vec::new()));
             continue;
         }
-        let to = analyze::flow(q, at, &i).0;
-        if to.into_iter().any(|t| t <= at) || op_refusal(q, at, i, depth, stretch).is_some() {
+        let to: Vec<usize> = match made_past(q, at, &i) {
+            Some(t) => vec![t],
+            None => analyze::flow(q, at, &i).0.into_iter().collect(),
+        };
+        if to.iter().any(|&t| t <= at) || op_refusal(q, at, i, depth, stretch).is_some() {
             continue;
         }
-        let share = 1.0 / to.into_iter().count().max(1) as f32;
+        let share = 1.0 / to.len().max(1) as f32;
         let jumped = q.jit.jumped(at, i);
         let next = at + i.len as usize;
         let to: Vec<(usize, f32)> = to
@@ -2498,6 +2580,14 @@ fn leaf_refusal<L: Lang>(q: &Proto<L>, depth: usize, stretch: bool) -> Option<Wh
         } else if let Some(why) = op_refusal(q, at, i, depth, stretch) {
             return Some(why);
         }
+        if let Some(t) = made_past(q, at, &i) {
+            if t <= at || t >= live.len() {
+                return Some(Why::Back(at));
+            }
+            live[t] = true;
+            at = next;
+            continue;
+        }
         let jumps = matches!(
             i.op(),
             Some(
@@ -2521,6 +2611,11 @@ fn leaf_refusal<L: Lang>(q: &Proto<L>, depth: usize, stretch: bool) -> Option<Wh
 }
 
 
+/// Where the instruction `i` at `at` of `q` goes on with an object it made, when that is not behind it.
+fn made_past<L: Lang>(q: &Proto<L>, at: usize, i: &crate::bytecode::Insn) -> Option<usize> {
+    i.op().is_none().then(|| L::jit_record(q, at, i))??.next
+}
+
 /// Why instruction `i` at `at` of `q` cannot be evaluated on values at call depth `depth`.
 fn op_refusal<L: Lang>(q: &Proto<L>, at: usize, i: crate::bytecode::Insn, depth: usize, stretch: bool) -> Option<Why> {
     match i.op() {
@@ -2530,7 +2625,7 @@ fn op_refusal<L: Lang>(q: &Proto<L>, at: usize, i: crate::bytecode::Insn, depth:
                 return Some(Why::Arity(at));
             }
             // Evaluation tells whether a native, or a function the stretch does not make, will do.
-            let native = stretch && q.jit.native_at(at).is_some();
+            let native = stretch && q.jit.native_at(at).is_some_and(|s| !matches!(s.what, NativeUse::Raw(_)));
             if !native && q.jit.math_at(at).is_none() {
                 let Some(r) = q.jit.callee_at::<L>(at) else {
                     return Some(Why::Callees(at));
@@ -2545,6 +2640,7 @@ fn op_refusal<L: Lang>(q: &Proto<L>, at: usize, i: crate::bytecode::Insn, depth:
             }
         }
         Some(Op::GetGlobal) if L::JIT_LEAF_GLOBAL.is_some() => {}
+        Some(Op::GetField) if L::JIT_FIELD.is_some_and(|f| (f.calls)(q.ic(i.ic()))) => return Some(Why::Op(Op::GetField, at)),
         Some(Op::SetUpvalCell | Op::SetCell) if L::JIT.is_some_and(|j| j.cell.is_some_and(|c| c.packed.is_some())) => {}
         Some(Op::NewCell | Op::NewClosure | Op::SetIndex) if stretch => {}
         Some(Op::PowK) if analyze::squares(q, &i) => {}
@@ -2556,7 +2652,8 @@ fn op_refusal<L: Lang>(q: &Proto<L>, at: usize, i: crate::bytecode::Insn, depth:
             | Op::Ne | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe,
         ) => {}
         Some(op) => return Some(Why::Op(op, at)),
-        None if stretch && (L::jit_record(q, &i).is_some() || L::ext_raises(&i)) => {}
+        None if matches!(L::jit_ext(&i), ExtJit::Own { .. }) && L::jit_own_key(q, &i).is_some() => {}
+        None if stretch && (L::jit_record(q, at, &i).is_some() || L::ext_raises(&i)) => {}
         None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.start)(&i).is_some() || (s.close)(&i).is_some()) => {}
         None if matches!(
             L::jit_ext(&i),

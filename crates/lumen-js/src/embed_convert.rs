@@ -210,6 +210,16 @@ pub struct NativeOperationHooks {
     pub abort: fn(&mut Interp),
 }
 
+/// Native classes whose instances are also reached through a script's `Proxy` of them. A brand check
+/// refuses such a proxy unless the embedder puts this in the realm's state.
+pub struct ProxiedReceivers(TypeId);
+
+impl ProxiedReceivers {
+    pub fn of<T: Class>() -> Self {
+        Self(TypeId::of::<RefCell<T>>())
+    }
+}
+
 /// The per-call context of a bound fn ([`JsHost`]'s `Cx`). It owns whatever a borrowed
 /// argument needs to stay valid until the op returns.
 pub struct ArgCx<'s> {
@@ -1655,6 +1665,10 @@ impl Host for JsHost {
         js_entry::<N>
     }
 
+    fn granted(ctx: &mut Interp) -> lumen_bind::Caps {
+        ctx.access.caps()
+    }
+
     fn begin_operation(cx: &ArgCx<'_>) -> Result<(), Value> {
         cx.with_ctx(|ctx| {
             let hooks = ctx.op_state().get::<NativeOperationHooks>().copied();
@@ -2222,6 +2236,13 @@ fn record_template(state: &mut crate::host::OpState, names: &[Field]) -> Option<
     }
     state.get_mut::<RecordTemplates>()?.0.insert(key, t.clone());
     Some(t)
+}
+
+impl lumen_bind::FilesHost for JsHost {
+    type Files = lumen_os::access::Files;
+    fn files(cx: &ArgCx<'_>) -> Self::Files {
+        cx.with_ctx(|ctx| ctx.access.files().clone())
+    }
 }
 
 impl StateHost for JsHost {
@@ -3186,6 +3207,14 @@ impl Hash for RealmKey {
 struct HostObjects {
     map: FastMap<usize, HostEntry>,
     sweep_at: usize,
+    /// Some instance was an identity wrapper or a native identity owner.
+    identities: bool,
+}
+
+/// Whether some native object has identities to trace or to retain, for which a collection has to look
+/// at all native objects.
+pub(crate) fn has_native_identities(i: &Interp) -> bool {
+    i.host_state.get::<HostObjects>().is_some_and(|objects| objects.identities)
 }
 
 /// Trace identities that remain observable through a reachable native owner.
@@ -3272,6 +3301,16 @@ impl<T: NativeIdentityOwner> OwnerOf<T> {
 }
 
 impl HostEntry {
+    /// Whether `proxy`, a Proxy of this instance, counts as the instance.
+    fn reached_through(&self, i: &Interp, proxy: &Gc) -> bool {
+        self.indexed_wrapper()
+            .and_then(WeakGc::upgrade)
+            .is_some_and(|registered| Gc::ptr_eq(&registered, proxy))
+            || i.host_state
+                .get::<ProxiedReceivers>()
+                .is_some_and(|class| class.0 == (*self.data).type_id())
+    }
+
     fn rare_mut(&mut self) -> &mut HostRare {
         self.rare.get_or_insert_with(Default::default)
     }
@@ -3333,11 +3372,7 @@ fn host_entry_key(i: &Interp, v: &Value) -> Option<usize> {
         let target = target.as_obj()?;
         let target_key = Gc::as_ptr(target) as usize;
         let entry = objects.map.get(&target_key)?;
-        let trusted_wrapper = entry
-            .indexed_wrapper()
-            .and_then(WeakGc::upgrade)
-            .is_some_and(|registered| Gc::ptr_eq(&registered, object));
-        return trusted_wrapper.then_some(target_key);
+        return entry.reached_through(i, object).then_some(target_key);
     }
 
     // A native Window receiver may be a WindowProxy only during the exact same-origin internal
@@ -3370,11 +3405,7 @@ fn host_entry_key_checked(i: &mut Interp, v: &Value) -> Result<Option<usize>, Va
         else {
             return Ok(None);
         };
-        let trusted_wrapper = entry
-            .indexed_wrapper()
-            .and_then(WeakGc::upgrade)
-            .is_some_and(|registered| Gc::ptr_eq(&registered, object));
-        return Ok(trusted_wrapper.then_some(target_key));
+        return Ok(entry.reached_through(i, object).then_some(target_key));
     }
 
     #[cfg(feature = "embed")]
@@ -3583,7 +3614,7 @@ struct IndexedClasses(FastMap<(RealmKey, TypeId), (Value, Option<NativeFn>)>);
 /// Array.prototype.indexOf. An undefined result declines the optimization. Author Proxies
 /// never acquire this capability, even when they wrap a native collection.
 pub(crate) fn indexed_index_of(
-    i: &mut Interp, receiver: &Value, target: &Value, from: usize, len: usize,
+    i: &mut Interp, receiver: &Value, target: &Value, from: u64, len: u64,
 ) -> Result<Option<Value>, Value> {
     let Some(object) = receiver.as_obj() else { return Ok(None); };
     if !i.proxies.contains_key(&(Gc::as_ptr(object) as usize)) { return Ok(None); }
@@ -5229,6 +5260,11 @@ impl Interp {
         self.op_info_of(callee)?.desc.scalar
     }
 
+    /// The entry on plain words of `callee`, if it is an op that has one.
+    pub(crate) fn raw_op_of(&self, callee: &Value) -> Option<lumen_bind::RawEntry> {
+        self.op_info_of(callee)?.desc.raw
+    }
+
     /// The constructor of class `T` in this interpreter (created on first use).
     pub fn class_constructor<T: Methods<JsHost>>(&mut self) -> Value {
         class_entry::<T>(self).0
@@ -5402,7 +5438,9 @@ impl Interp {
         self.with_instance::<T, _>(value, |_| ())?;
         let key = host_entry_key(self, value)
             .expect("validated native identity owner has an entry");
-        let entry = host_objects(self)
+        let objects = host_objects(self);
+        objects.identities = true;
+        let entry = objects
             .map
             .get_mut(&key)
             .expect("validated native identity owner entry exists");
@@ -5448,8 +5486,10 @@ impl Interp {
                 .and_then(|(target, _)| target.as_obj())
                 .unwrap_or(object);
             let ptr = Gc::as_ptr(target) as usize;
-            if let Some(entry) = host_objects(self).map.get_mut(&ptr) {
+            let objects = host_objects(self);
+            if let Some(entry) = objects.map.get_mut(&ptr) {
                 entry.identity = true;
+                objects.identities = true;
             }
             object.borrow().unplain();
             self.inline_ic_safe.set(false);
@@ -6326,7 +6366,7 @@ mod tests {
         let alias = match reject {
             Value::Obj(object) => {
                 let object = object.borrow();
-                let crate::value::Callable::Resolver(cell, _) = &object.call else { panic!("native resolver") };
+                let crate::value::Callable::Resolver(_, cell) = &object.call else { panic!("native resolver") };
                 cell.promise.clone()
             }
             _ => panic!("resolver object"),

@@ -1,3 +1,8 @@
+--allow-addons b 1
+--allow-child-process b 1
+--allow-fs-read v 1
+--allow-fs-write v 1
+--allow-net b 1
 --check b 0
 --env-file v 0
 --env-file-if-exists v 0
@@ -9,6 +14,7 @@
 --input-type v 1
 --interactive b 0
 --max-old-space-size v 1 v8
+--permission b 1
 --print b 0
 --timeout v 0
 --version b 0

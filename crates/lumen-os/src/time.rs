@@ -6,6 +6,9 @@
 use crate::errno::FsError;
 use lumen_common::civil::Tm;
 
+/// The clocks of `std::time`, which work in a browser too (std's own panic on wasm32).
+pub use web_time::{Instant, SystemTime, UNIX_EPOCH};
+
 pub type R<T> = Result<T, FsError>;
 
 /// The local broken-down time of `sec` seconds since the epoch.

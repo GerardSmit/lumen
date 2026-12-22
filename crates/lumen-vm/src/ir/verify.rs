@@ -1,5 +1,5 @@
 //! Rejects modules that lowering could misunderstand, with the place of the mistake.
-use super::{successors, Capture, Const, Flow, Function, Module, Op, Spread, Type};
+use super::{successors, Capture, Const, Flow, Function, Module, Op, Operand, Spread, Type};
 use std::collections::BTreeSet;
 
 pub(super) fn module(m: &Module) -> Result<(), String> {
@@ -67,6 +67,8 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
             Op::GetField { name, .. } | Op::GetHostField { name, .. } | Op::SetField { name, .. } | Op::Method { name, .. } | Op::GetParent { name, .. }
             | Op::CheckSet { name, .. } | Op::GetGlobal { name, .. } | Op::SetGlobal { name, .. } | Op::NewClass { name, .. } | Op::Line { chunk: name, .. }
                 if !matches!(name, Const::Text(_)) => return wrong(format!("a name that is not text: {name:?}")),
+            Op::Const { value, .. } if holds_instance(value) => return wrong(format!("an instance inside another constant: {value:?}")),
+            Op::Binary { rhs: Operand::Const(c @ Const::Value(_)), .. } => return wrong(format!("an instance as an operand: {c:?}")),
             Op::GetCapture { index, .. } | Op::GetCapturedCell { index, .. } | Op::SetCapturedCell { index, .. } if *index >= f.captures =>
                 return wrong(format!("capture {index} of {}", f.captures)),
             Op::Closure { function, captures, .. } => {
@@ -110,6 +112,18 @@ fn mutable(value: &Const) -> bool {
     match value {
         Const::List(_) | Const::Set(_) | Const::Map(_) => true,
         Const::Tuple(items) | Const::FrozenSet(items) => items.iter().any(mutable),
+        Const::Value(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a constant other than an instance of a value type holds one.
+fn holds_instance(value: &Const) -> bool {
+    let is = |c: &Const| matches!(c, Const::Value(_)) || holds_instance(c);
+    match value {
+        Const::List(items) | Const::Tuple(items) | Const::Set(items) | Const::FrozenSet(items) => items.iter().any(is),
+        Const::Map(entries) => entries.iter().any(|(k, v)| is(k) || is(v)),
+        Const::Value(v) => v.fields.iter().any(|(_, c)| holds_instance(c)),
         _ => false,
     }
 }

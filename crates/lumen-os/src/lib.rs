@@ -3,6 +3,8 @@
 //! thread-safe message queue behind JS message ports and Python interpreter channels, plus
 //! executable memory mappings shared by language runtimes and code generators.
 
+#[cfg(feature = "vfs")]
+pub mod access;
 #[cfg(target_os = "android")]
 mod bionic;
 #[cfg(feature = "channel")]
@@ -37,6 +39,8 @@ pub mod native;
 pub mod native_heap;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(windows)]
+mod pipe;
 pub mod poll;
 pub mod posix;
 pub mod proc;

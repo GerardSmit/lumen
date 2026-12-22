@@ -682,7 +682,7 @@ mod tests {
             b.finish();
             lumen_codegen::verify::verify(&f).unwrap();
             let conversions = f.insts.iter().filter(|i| matches!(i,
-                InstData::Convert { op: ConvOp::ToSintSat | ConvOp::ToSint | ConvOp::ToJsInt32, .. })).count();
+                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSintSat | ConvOp::ToSint | ConvOp::ToInt32Modulo, .. })).count();
             assert_eq!(conversions, 1);
             let mut env = BufferEnv { mem: vec![0x55; 8] };
             let initial = env.mem.clone();

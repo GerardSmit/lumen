@@ -665,13 +665,10 @@ impl Lower<'_> {
                 callee,
                 ref args,
             } => {
-                self.call_results(
-                    self.ptr(self.v(callee)),
-                    &self.f.sigs[sig.index()],
-                    args,
-                    out,
-                    &Abi::default(),
-                );
+                let sig = &self.f.sigs[sig.index()];
+                let known = self.contract.indirect.iter().find(|(s, _)| s == sig);
+                let abi = known.map_or_else(Abi::default, |(_, abi)| abi.clone());
+                self.call_results(self.ptr(self.v(callee)), sig, args, out, &abi);
                 return Ok(());
             }
             Trap { code } => return self.trap(code),
@@ -722,7 +719,7 @@ impl Lower<'_> {
                 return Ok(());
             }
             Return { ref args } => {
-                match args.as_slice() {
+                match &args[..] {
                     [] => (api.LLVMBuildRetVoid)(b),
                     [v] => (api.LLVMBuildRet)(b, self.v(*v)),
                     _ => {

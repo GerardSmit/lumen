@@ -88,7 +88,10 @@ pub mod sys {
             let t = it.type_name_of(string);
             return Err(it.type_error(&format!("intern() argument must be str, not {t}")));
         }
-        Ok(string.clone())
+        match string {
+            Value::Obj(s) if s.cls.is_none() => Ok(Value::Obj(it.names.borrow_mut().of(s))),
+            _ => Err(it.type_error(&format!("can't intern {}", it.type_name_of(string)))),
+        }
     }
 
     /// Return the maximum string digits limit for non-binary int<->str conversions.
@@ -251,6 +254,27 @@ pub mod sys {
     #[op(hint(py(text_signature = "")))]
     fn settrace(it: &mut Interp, function: &Value) {
         it.set_trace_func(function.clone());
+    }
+
+    /// Private function for clearing certain descriptors from a type's dictionary.
+    ///
+    /// See gh-135228 for context.
+    #[op]
+    fn _clear_type_descriptors(it: &mut Interp, r#type: &Value) -> R<()> {
+        let Some(cls) = r#type.as_obj().filter(|o| matches!(o.kind, Kind::Type(_))).cloned() else {
+            let t = it.type_name_of(r#type);
+            return Err(it.type_error(&format!("_clear_type_descriptors() argument must be type, not {t}")));
+        };
+        if !it.is_heap(&cls) {
+            return Err(it.type_error("argument is immutable"));
+        }
+        let d = it.instance_dict(&cls);
+        for name in ["__dict__", "__weakref__"] {
+            dict_del_str(&d, name);
+        }
+        it.bump_type_epoch();
+        it.type_modified(&cls);
+        Ok(())
     }
 
     /// _settraceallthreads(function)

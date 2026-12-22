@@ -32,7 +32,8 @@ mod bindings {
     /// `(name, callback)` - call `callback(signum)` on the event loop whenever the process
     /// receives signal `name`, without keeping the loop alive. Returns a watch key for
     /// `signalUnwatch` (`undefined` where signals cannot be watched), or throws a uv-style error
-    /// for a signal that cannot be caught.
+    /// for a signal that cannot be caught. A guest may not take the signals of its host, so
+    /// without `Caps::SYSTEM` it watches nothing.
     #[op(name = "signalWatch")]
     fn signal_watch(
         ctx: &mut Ctx,
@@ -47,6 +48,10 @@ mod bindings {
         };
         if !callback.is_callable() {
             return Err(NativeError::type_error("signalWatch expects a callback"));
+        }
+        let guest = ctx.op_state().get::<lumen_host::RealmProcess>().is_some();
+        if guest && !ctx.access().caps().contains(lumen_bind::Caps::SYSTEM) {
+            return Ok(None);
         }
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         {

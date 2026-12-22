@@ -636,6 +636,7 @@ pub struct RangeData {
 /// accessing the dictionary payload.
 pub(crate) const STR_KIND: u8 = 1;
 pub(crate) const DICT_KIND: u8 = 7;
+pub(crate) const MODULE_KIND: u8 = 16;
 
 // A repr(u8) payload variant has the layout of its C tag/payload pair.
 #[cfg(feature = "jit")]
@@ -663,7 +664,7 @@ pub enum Kind {
     Function(Box<Function>),
     Method(Value, Value),
     Native(NativeData),
-    Module,
+    Module = MODULE_KIND,
     Cell(RefCell<Option<Value>>),
     Code(Rc<Code>),
     Generator(Box<GenData>),
@@ -952,5 +953,29 @@ pub fn kind_tracked(k: &Kind) -> bool {
         | Kind::Frame => false,
         Kind::Tuple(items) => items.iter().any(|v| matches!(v, Value::Obj(_))),
         _ => true,
+    }
+}
+
+/// The `str` objects of names, one per text, of an interpreter.
+pub(crate) type SharedNames = std::rc::Rc<RefCell<lumen_vm::table::Names<Obj>>>;
+
+/// Whether a `str` constant is shared as a name (`all_name_chars` in `codeobject.c`).
+pub(crate) fn is_name(text: &[u8]) -> bool {
+    text.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+impl lumen_vm::table::Name for Obj {
+    fn new(text: &[u8]) -> Obj {
+        let text = std::str::from_utf8(text).expect("the text of a name");
+        let Value::Obj(name) = Value::str(text) else { unreachable!("a str is an object") };
+        name
+    }
+
+    fn text(&self) -> &[u8] {
+        self.as_str_kind().expect("a name is a str").as_bytes()
+    }
+
+    fn kept(&self) -> bool {
+        Obj::strong_count(self) > 1
     }
 }

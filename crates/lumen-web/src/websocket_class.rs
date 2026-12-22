@@ -222,7 +222,7 @@ pub mod bindings {
         #[constant(name = "CLOSED")]
         const CLOSED: u16 = 3;
 
-        #[constructor(coerce)]
+        #[constructor(coerce, needs(net))]
         fn constructor(
             ctx: &mut Ctx,
             url: &str,

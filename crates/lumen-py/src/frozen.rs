@@ -122,7 +122,9 @@ struct DirBackend {
 impl DirBackend {
     fn host_path(&self, path: &str) -> Option<String> {
         let rel = relative(path)?;
-        (!rel.split('/').any(|part| part == "..")).then(|| {
+        // On Windows `\\` also separates and `C:` starts a path of its own.
+        let leaves = |part: &str| part == ".." || (cfg!(windows) && part.contains(':'));
+        (!rel.split(std::path::is_separator).any(leaves)).then(|| {
             if rel.is_empty() {
                 self.root.clone()
             } else {
@@ -181,11 +183,10 @@ pub fn set_external_dir(dir: impl Into<String>) {
 
 #[cfg(feature = "py-stdlib-external")]
 fn backend() -> Arc<dyn Backend> {
-    let root = EXTERNAL_DIR
-        .get()
-        .cloned()
-        .or_else(|| std::env::var("LUMEN_PY_STDLIB").ok())
-        .unwrap_or_else(|| generated::EXTERNAL_DIR.to_string());
+    // Read once: a script may change the environment before it starts another interpreter.
+    let root = EXTERNAL_DIR.get_or_init(|| {
+        std::env::var("LUMEN_PY_STDLIB").unwrap_or_else(|_| generated::EXTERNAL_DIR.to_string())
+    });
     Arc::new(DirBackend {
         root: root.trim_end_matches('/').to_string(),
     })

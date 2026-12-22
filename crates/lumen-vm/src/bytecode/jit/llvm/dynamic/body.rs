@@ -283,7 +283,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     dispatch(&mut l.b, at, first, &l.resumes);
     l.finish_literals()?;
     super::bits::share_reductions(l.build, &mut l.b, &mut l.refs)?;
-    l.b.finish();
+    l.finish();
     Ok((f, registers))
 }
 
@@ -339,6 +339,9 @@ pub(super) fn unnamed_range(f: &ir::Function, first: u32, end: u32) -> bool {
 }
 
 impl Lower<'_, '_, '_> {
+    /// End the body and the borrow of its function.
+    fn finish(self) { self.b.finish(); }
+
     fn int(&mut self, n: u32) -> Value { self.b.iconst(Type::I32, i64::from(n as i32)) }
 
     /// The type of a register before the current instruction, as the analysis proved it.
@@ -501,7 +504,10 @@ impl Lower<'_, '_, '_> {
             let exception = self.int(aot_abi::EXCEPTION);
             self.b.jump(fail, &[exception]);
         }
-        for (state, block) in std::mem::take(&mut self.pads) {
+        // An exception that a handler lets pass goes to the handler around it, which can need a pad too.
+        let mut written = BTreeSet::new();
+        while let Some((&state, &block)) = self.pads.iter().find(|(state, _)| !written.contains(*state)) {
+            written.insert(state);
             let mut outer = self.flow.handlers(state).to_vec();
             let Some(handler) = outer.pop() else { continue };
             let outer = self.flow.id(outer);
@@ -514,7 +520,9 @@ impl Lower<'_, '_, '_> {
             let status = self.raw(Service::Catch, handler.value as u32, u32::from(!handler.cleanup), 0, 0)?;
             let ok = self.is_status(status, aot_abi::OK);
             let pad = self.entry((outer, handler.at))?;
-            self.b.brif(ok, pad, &[], exit, &[status]);
+            self.state = outer;
+            let passed = self.failure();
+            self.b.brif(ok, pad, &[], passed, &[status]);
         }
         Ok(())
     }
@@ -921,6 +929,7 @@ impl Lower<'_, '_, '_> {
                 self.build.pool.add(value);
                 (abi::BIG_UINT, big::literal(value).unwrap() as i64)
             }
+            Const::Value(_) => return Err("an instance that was not spelled out".into()),
             Const::Big { .. } | Const::Bytes(_) | Const::List(_) | Const::Tuple(_)
             | Const::Set(_) | Const::FrozenSet(_) | Const::Map(_) => {
                 let k = self.build.pool.add(value);
@@ -952,6 +961,20 @@ impl Lower<'_, '_, '_> {
             self.store(dst, abi::INT, MemKind::I64, n)?;
         }
         self.or(slow, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::TagOf as u32))
+    }
+
+    /// [`Intrinsic::ToKey`]. A number is its own key.
+    fn key(&mut self, dst: u32, at: u32) -> Result<(), String> {
+        let slow = |l: &mut Self| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::ToKey as u32);
+        if self.cold() || self.tag_of(at).is_some() { return slow(self); }
+        let miss = self.b.create_block();
+        let tag = self.tag(at);
+        let (first, span) = (self.int(abi::INT), self.int(abi::FLOAT32 - abi::INT));
+        let offset = self.b.binary(Bin::Isub, tag, first);
+        let numeric = self.b.icmp(IntCC::Ule, offset, span);
+        self.check(numeric, miss);
+        self.copy(dst, at)?;
+        self.or(miss, slow)
     }
 
     /// A named primitive type is already a module constant. For an
@@ -3061,6 +3084,7 @@ impl Lower<'_, '_, '_> {
                 match id {
                     Intrinsic::TypeName if count == 1 => self.type_name(dst, at)?,
                     Intrinsic::TagOf if count == 1 => self.tag_number(dst, at)?,
+                    Intrinsic::ToKey if count == 1 => self.key(dst, at)?,
                     Intrinsic::Length if count == 1 && self.in_loop() =>
                         self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
                     _ => self.call(Service::Intrinsic, dst, at, count, *id as u32)?,
@@ -3207,9 +3231,11 @@ mod tests {
             let mut b = ir::Builder::new("pick", 2);
             let reg = b.regs(2);
             b.emit(Op::GetIndex { dst: reg, on: 0, key: 1 });
-            b.emit(Op::BranchNil { test: tested, when, empty: true, to: 4 });
+            let empty = b.label();
+            b.emit(Op::BranchNil { test: tested, when, empty: true, to: empty });
             b.get_field(reg + 1, reg, "kind");
             b.ret([if use_after { reg } else { reg + 1 }]);
+            b.bind(empty);
             b.ret([reg]);
             let f = b.finish().unwrap();
             let ends = ir::live::Ends::of(&f);

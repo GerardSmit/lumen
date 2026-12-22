@@ -302,6 +302,13 @@ pub trait Lang: Sized + 'static {
     /// Unary minus on a non-number.
     fn neg_slow(&mut self, th: &mut Thread<Self>, a: Self::Value) -> Result<Self::Value, Self::Value>;
 
+    /// Whether two values that are not both numbers are equal, where that takes no look at what they
+    /// refer to.
+    #[inline(always)]
+    fn same_quick(a: &Self::Value, b: &Self::Value) -> Option<bool> {
+        let _ = (a, b);
+        None
+    }
     /// A comparison of two non-numbers without calling back (e.g. identity, nil == nil);
     /// `None` defers to the slow path.
     #[inline]
@@ -371,6 +378,13 @@ pub trait Lang: Sized + 'static {
         let _ = (obj, key);
         None
     }
+    /// The same for a container that is a view, with the kind of its elements (as in
+    /// [`ElemClass::View`](super::jit::ElemClass::View)).
+    #[inline(always)]
+    fn view_quick(&self, obj: &Self::Value, key: &Self::Value) -> Option<(Self::Value, u8)> {
+        let _ = (obj, key);
+        None
+    }
     #[inline]
     fn get_index_fast(&mut self, obj: &Self::Value, key: &Self::Value) -> Option<Self::Value> {
         let _ = (obj, key);
@@ -403,7 +417,7 @@ pub trait Lang: Sized + 'static {
         let _ = (obj, ic);
         None
     }
-    /// `obj.name` with the site's IC (its first way; see [`IcPages::way`](crate::exec::IcPages::way)).
+    /// `obj.name` with the site's IC (its first way; see [`IcSites::ways`](crate::exec::IcSites::ways)).
     #[inline]
     fn get_field_fast(&mut self, obj: &Self::Value, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
         let _ = (obj, name, ic);
@@ -595,19 +609,45 @@ pub trait Lang: Sized + 'static {
         let _ = (th, at);
         Ok(())
     }
-    /// Whether a `TailCall` may replace the innermost frame now (only with [`Lang::FRAME_HOOKS`]).
-    /// When it may not, it calls as `Call` does, wanting every result, and the `Return` after it
-    /// passes them on.
+    /// How many calls in tail position ([marked](super::op::Op::Return)) may wait for each other. Up to
+    /// there such a call is one like any other, for native code too; the next one replaces its frame
+    /// and those that only wait for it, so that a chain of them takes a bounded stack. 0: the marks
+    /// mean nothing.
+    const TAIL_NEST: u32 = 0;
+    /// How many of [`Lang::TAIL_NEST`] the first frame of a thread starts with: more than none
+    /// leaves less room to a thread that may not get deep.
+    fn tail_start(&self) -> u32 {
+        0
+    }
+    /// Whether a call in tail position may replace the innermost frame now (only with
+    /// [`Lang::TAIL_NEST`]).
     fn tail_call_ok(&mut self, th: &Thread<Self>) -> bool {
         let _ = th;
         true
     }
-    /// [`Lang::frame_enter`] of a frame a `TailCall` pushed in place of the innermost one (only
-    /// with [`Lang::FRAME_HOOKS`]). The replaced frame is already off the thread and gets no
+    /// Whether a call of `callee`, which is no closure ([`Lang::callee`]), in tail position of the
+    /// bottom frame of a thread is left to whoever runs the thread (only with [`Lang::TAIL_NEST`]).
+    fn tail_leaves(&self, callee: &Self::Value) -> bool {
+        let _ = callee;
+        false
+    }
+    /// Leave it, as [`Lang::tail_leaves`] says: `func` is the slot of the callee, `nargs` arguments
+    /// follow it. The frame returns nothing.
+    fn tail_leave(&mut self, th: &mut Thread<Self>, func: usize, nargs: usize) {
+        let _ = (th, func, nargs);
+    }
+    /// [`Lang::frame_enter`] of a frame that a call in tail position pushed in place of the innermost
+    /// one (only with [`Lang::FRAME_HOOKS`]). The replaced frame is already off the thread and gets no
     /// [`Lang::frame_leave`]: the language drops its state for it here, once the new frame's is
     /// in place. On an error the replaced frame comes back and its state must still be there.
     fn frame_tail(&mut self, th: &mut Thread<Self>, at: FrameEntry) -> Result<(), Self::Value> {
         self.frame_enter(th, at)
+    }
+    /// The frame below the innermost one only waits for it to return and is dropped without
+    /// [`Lang::frame_leave`] (only with [`Lang::FRAME_HOOKS`]): the language lets the innermost frame
+    /// return in its place. False, with nothing changed, when that frame has to stay.
+    fn frame_drop(&mut self) -> bool {
+        true
     }
     /// All of [`Lang::frame_enter`] for a frame that is about to be pushed for a call of `c`, held by
     /// `callee`: its register 0 is at `regs`, with `nargs` arguments from there on. `caller` is the
@@ -815,7 +855,7 @@ pub trait Lang: Sized + 'static {
     }
     /// Whether handlers may catch `exc` (an engine termination may not).
     #[inline]
-    fn catchable(exc: &Self::Value) -> bool {
+    fn catchable(&self, exc: &Self::Value) -> bool {
         let _ = exc;
         true
     }
@@ -1050,6 +1090,10 @@ pub trait Lang: Sized + 'static {
     /// through its helper.
     #[cfg(feature = "jit")]
     const JIT_TABLE: Option<TableSpec> = None;
+    /// The globals of a function are such a table (with a `field`): where its handle is from the
+    /// running closure. It may be null when the operation finds the globals another way.
+    #[cfg(feature = "jit")]
+    const JIT_GLOBAL_TABLE: Option<fn() -> i32> = None;
     /// Element access the language emits as IR (see [`ElemSpec`]); `None` leaves element ops
     /// to `JIT_TABLE` or their helpers.
     #[cfg(feature = "jit")]
@@ -1217,6 +1261,51 @@ pub trait Lang: Sized + 'static {
         let _ = f;
         None
     }
+    /// The language names natives with an entry on plain words ([`Lang::raw_entry`]).
+    const RAW_ENTRIES: bool = false;
+    /// Which value of the call window of `f` with `args` is the native it calls: 0 for `f`, 1 for the
+    /// first argument, where `f` only says so. None where it calls no native.
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn native_called(&self, f: &Self::Value, args: &[Self::Value]) -> Option<usize> {
+        let _ = args;
+        matches!(Self::callee(f), super::Callee::Native).then_some(0)
+    }
+    /// The entry on plain words that native `f` has, if any. The answer depends only on `f`; asked
+    /// where [`Lang::each_call`] is. Native code calls it with arguments that are values of its
+    /// types as they are (an integer counts as the float it is, and, where floats are all the language
+    /// has, a float as the integer it is), and makes the ordinary call with any others.
+    #[cfg(feature = "jit")]
+    fn raw_entry(&self, f: &Self::Value) -> Option<lumen_common::native::raw::RawEntry> {
+        let _ = f;
+        None
+    }
+    /// The exception for the `error` that the native of `call`, called on words, failed with. Its
+    /// arguments are gone.
+    #[cfg(feature = "jit")]
+    fn raw_error(&mut self, th: &mut Thread<Self>, call: NativeCall, error: lumen_common::native::NativeError) -> Self::Value {
+        let _ = (th, call, error);
+        unreachable!("no native has a raw entry")
+    }
+    /// The value of integer `n` that the native of `call` returned as a word, one past the signed 64-bit
+    /// integers, or, where floats are all the language has, past those that floats hold exactly.
+    #[cfg(feature = "jit")]
+    fn raw_wide(&mut self, th: &mut Thread<Self>, call: NativeCall, n: i128) -> Result<Self::Value, Self::Value> {
+        let _ = (th, call, n);
+        unreachable!("no native has a raw entry")
+    }
+    /// The tag of the value a native returns that returns nothing.
+    const UNIT_TAG: u8 = 0;
+    /// A byte that is set while [`Lang::raw_after`] has something to do.
+    #[cfg(feature = "jit")]
+    const RAW_FLAG: Option<fn() -> *const u8> = None;
+    /// What the language does when a native returns, asked after a call on words when the byte of
+    /// [`Lang::RAW_FLAG`] is set.
+    #[cfg(feature = "jit")]
+    fn raw_after(&mut self, th: &mut Thread<Self>) -> Result<(), Self::Value> {
+        let _ = th;
+        Ok(())
+    }
     /// The number of elements an element walk visits ([`Lang::each_call`]): `len(fb, obj, miss)`,
     /// `obj` the address of the receiver, returns an `F64` below which [`ElemSpec::get`] reads
     /// every index; misses when the receiver is not such a list.
@@ -1302,7 +1391,8 @@ pub trait Lang: Sized + 'static {
         let _ = insn;
         None
     }
-    /// A call also reads the register below its function (a receiver the language passes there).
+    /// A call also reads the register below its function (a receiver the language passes there), and
+    /// may leave nil in it.
     const CALL_RECEIVER: bool = false;
     /// Describe a memory operation only when tag and header checks suffice
     /// to guarantee valid access, trivial scalar tags and no write barrier.
@@ -1347,6 +1437,13 @@ pub trait Lang: Sized + 'static {
     fn jit_scalar(_insn: &Insn) -> Option<super::jit::ScalarOp> {
         None
     }
+    /// The key that every state in the field cache of `insn`, an [`ExtJit::Own`], is for: its tag and
+    /// its payload word. The key lives as long as `p`.
+    #[cfg(feature = "jit")]
+    fn jit_own_key(p: &Proto<Self>, insn: &Insn) -> Option<(u8, usize)> {
+        let _ = (p, insn);
+        None
+    }
     /// How native code runs extension instruction `insn`; the default exits to the
     /// interpreter at its pc.
     #[cfg(feature = "jit")]
@@ -1354,11 +1451,11 @@ pub trait Lang: Sized + 'static {
         let _ = insn;
         ExtJit::Deopt
     }
-    /// The object extension instruction `insn` of `p` makes, when all it does is make a plain
-    /// object of its operands (see [`super::jit::RecordMake`]).
+    /// The object extension instruction `insn` at `pc` of `p` makes, when all it does is make one of
+    /// values it has, or did so far (see [`super::jit::RecordMake`]).
     #[cfg(feature = "jit")]
-    fn jit_record(p: &Proto<Self>, insn: &Insn) -> Option<super::jit::RecordMake> {
-        let _ = (p, insn);
+    fn jit_record(p: &Proto<Self>, pc: usize, insn: &Insn) -> Option<super::jit::RecordMake<Self>> {
+        let _ = (p, pc, insn);
         None
     }
     /// Allow a run of non-branching `Call` or `Leaf` extensions to share a

@@ -952,7 +952,7 @@ impl<'a> Emitter<'a> {
                 let (d, s) = (self.r(*dst), self.r(*src));
                 self.a.fcvt(*to_double, d, s);
             }
-            MInst::FToJsInt32 { dst, src } => {
+            MInst::FToInt32Modulo { dst, src } => {
                 let (dst, src) = (self.r(*dst), self.r(*src));
                 self.a.word(0x1e7e0000 | (src as u32) << 5 | dst as u32);
             }

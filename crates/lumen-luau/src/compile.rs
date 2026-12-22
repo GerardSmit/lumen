@@ -157,6 +157,9 @@ pub struct Options {
     /// (`lua_CompileOptions::userdataTypes`): a field read of such a parameter asks the host
     /// first in native code ([`crate::extops::GET_UDATA_FIELD`]).
     pub userdata_types: Vec<Rc<str>>,
+    /// Look `a.b` up in the globals each time instead of once for the whole chunk
+    /// ([`crate::extops::GET_IMPORT`]): the chunk runs where the globals may change.
+    pub live_globals: bool,
 }
 
 

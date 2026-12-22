@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::rc::Rc;
 
-use lumen_bind::FnDesc;
+use lumen_bind::{Class, FnDesc, Trace, Visit};
 use lumen_vm::bytecode::Closure as VmClosure;
 use lumen_vm::collect::{collect, CollectHost, Stats};
 use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Visitor};
@@ -33,7 +33,50 @@ pub struct PasFn {
 pub struct HostObj {
     /// Index in `Env::classes`.
     pub class: u32,
-    pub data: Box<dyn Any>,
+    pub data: Box<dyn HostData>,
+}
+
+/// The Rust value of an instance, with the objects it refers to.
+pub trait HostData {
+    fn any(&self) -> &dyn Any;
+    fn any_mut(&mut self) -> &mut dyn Any;
+    fn trace(&self, v: &mut dyn Visit);
+    fn clear(&mut self);
+}
+
+impl<T: Class> HostData for T {
+    fn any(&self) -> &dyn Any {
+        self
+    }
+    fn any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn trace(&self, v: &mut dyn Visit) {
+        self.gc_trace(v);
+    }
+    fn clear(&mut self) {
+        self.gc_clear();
+    }
+}
+
+/// Passes the objects a host class reports to the collector.
+struct Edges<'a, V>(&'a mut V);
+
+impl<V: Visitor<Obj>> Visit for Edges<'_, V> {
+    fn edge(&mut self, target: &dyn Any) {
+        if let Some(x) = target.downcast_ref::<Value>() {
+            val(x, self.0);
+        }
+    }
+}
+
+impl Trace for Value {
+    fn trace(&self, v: &mut dyn Visit) {
+        v.edge(self);
+    }
+    fn clear(&mut self) {
+        *self = Value::Nil;
+    }
 }
 
 /// What a `var` argument that is no simple variable refers to.
@@ -127,6 +170,7 @@ unsafe impl GcPayload for Obj {
             }
             ObjKind::Cell(x) => val(x, v),
             ObjKind::Ref(RefObj::Elem(x, _) | RefObj::Field(x, _)) => val(x, v),
+            ObjKind::Host(h) if from == 0 => h.data.trace(&mut Edges(v)),
             ObjKind::Ref(RefObj::Global(_) | RefObj::Globals) | ObjKind::Set(_) | ObjKind::Native(_) | ObjKind::Host(_) | ObjKind::Exc(_) => {}
         }
         None
@@ -138,14 +182,15 @@ unsafe impl GcPayload for Obj {
             ObjKind::Closure(f) => drop(std::mem::take(&mut f.cl.upvals)),
             ObjKind::Cell(x) => *x = Value::Nil,
             ObjKind::Ref(r) => *r = RefObj::Global(u32::MAX),
-            ObjKind::Set(_) | ObjKind::Native(_) | ObjKind::Host(_) | ObjKind::Exc(_) => {}
+            ObjKind::Host(h) => h.data.clear(),
+            ObjKind::Set(_) | ObjKind::Native(_) | ObjKind::Exc(_) => {}
         }
     }
 
     fn sweep_weak(&mut self, _is_garbage: impl FnMut(&GcBox<Self>) -> bool) {}
 }
 
-// SAFETY: arrays, records, closure upvalues and references own one count
+// SAFETY: arrays, records, closure upvalues, references and host classes own one count
 // per stored object. Shared prototypes and native state keep external roots.
 unsafe impl lumen_vm::collect::compact::Counted for Obj {
     fn trace_bound(&self) -> usize {
@@ -202,4 +247,10 @@ impl CollectHost<Obj> for PasCollect {}
 /// Run the shared cycle collector over the current thread's heap.
 pub fn collect_garbage() -> Stats {
     PasHeap::with(|s| collect(&s.heap, &mut PasCollect))
+}
+
+/// Collect for about `time`, as a program does with what a frame leaves: a part of the heap, or all of
+/// it. Returns whether nothing is left that is worth it. The first call sees what is made after it.
+pub fn collect_garbage_for(time: core::time::Duration) -> bool {
+    PasHeap::with(|s| s.heap.collect_for(&mut PasCollect, time))
 }

@@ -21,7 +21,7 @@ struct Unary {
     id: Intrinsic,
     symbol: &'static str,
     excluded: Rules,
-    #[cfg(all(test, feature = "aot-ecma-math"))]
+    #[cfg(all(test, feature = "aot-number-math"))]
     target: extern "C" fn(f64) -> f64,
 }
 
@@ -31,7 +31,7 @@ macro_rules! wrappers {
             id: Intrinsic::$id,
             symbol: concat!("lumen_math_", stringify!($name)),
             excluded: $skip,
-            #[cfg(all(test, feature = "aot-ecma-math"))]
+            #[cfg(all(test, feature = "aot-number-math"))]
             target: crate::math::$name,
         },)+)+];
     };
@@ -43,8 +43,8 @@ wrappers! {
         Sinh: sinh, Cosh: cosh, Tanh: tanh, Asinh: asinh, Acosh: acosh, Atanh: atanh,
         Exp: exp, Expm1: expm1, Cbrt: cbrt, Log: log, Log2: log2, Log10: log10, Log1p: log1p,
     },
-    Rules::INTEGRAL_ROUNDING => { Round: js_round, RoundAway: round, RoundEven: roundeven },
-    Rules(0) => { Sign: js_sign },
+    Rules::INTEGRAL_ROUNDING => { Round: round_half_up, RoundAway: round, RoundEven: roundeven },
+    Rules(0) => { Sign: sign },
 }
 
 pub(super) fn unary(id: Intrinsic, rules: Rules) -> bool {
@@ -74,11 +74,11 @@ const PAIRS: [Intrinsic; 4] = [Intrinsic::Pow, Intrinsic::Atan2, Intrinsic::Hypo
 /// The power operator only shares a wrapper with the library when both
 /// apply the same rule for an infinite exponent and base of magnitude one.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Pair { Pow, JsPow, Atan2, Hypot, Fmod, JsHypot }
+pub(super) enum Pair { Pow, IndefinitePow, Atan2, Hypot, Fmod, ScaledHypot }
 
 impl Pair {
     pub(super) fn power(rules: Rules) -> Self {
-        if rules.has(Rules::INDEFINITE_POWER) { Self::JsPow } else { Self::Pow }
+        if rules.has(Rules::INDEFINITE_POWER) { Self::IndefinitePow } else { Self::Pow }
     }
 
     pub(super) fn intrinsic(id: Intrinsic, rules: Rules) -> Option<Self> {
@@ -86,7 +86,7 @@ impl Pair {
         Some(match id {
             Intrinsic::Pow => Self::power(rules),
             Intrinsic::Atan2 => Self::Atan2,
-            Intrinsic::Hypot if rules.has(Rules::SCALED_HYPOT) => Self::JsHypot,
+            Intrinsic::Hypot if rules.has(Rules::SCALED_HYPOT) => Self::ScaledHypot,
             Intrinsic::Hypot => Self::Hypot,
             Intrinsic::Fmod => Self::Fmod,
             _ => return None,
@@ -98,10 +98,10 @@ impl Pair {
     pub(super) fn import(self, build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs) -> Result<FuncRef, String> {
         let symbol = match self {
             Self::Pow => "lumen_math_pow",
-            Self::JsPow => "lumen_math_js_pow",
+            Self::IndefinitePow => "lumen_math_pow_indefinite",
             Self::Atan2 => "lumen_math_atan2",
             Self::Hypot => "lumen_math_hypot",
-            Self::JsHypot => "lumen_math_js_hypot",
+            Self::ScaledHypot => "lumen_math_hypot_scaled",
             Self::Fmod => "lumen_math_fmod",
         };
         import_math(build, b, refs, self.key(), symbol, Signature::new(vec![Type::F64; 2], vec![Type::F64]))
@@ -722,10 +722,10 @@ mod tests {
 
     // Compiler-only builds still exercise the guards. With the target math
     // feature the IR interpreter can also call the very same C wrappers.
-    #[cfg(feature = "aot-ecma-math")]
+    #[cfg(feature = "aot-number-math")]
     struct Target<'a>(&'a mut BufferEnv);
 
-    #[cfg(feature = "aot-ecma-math")]
+    #[cfg(feature = "aot-number-math")]
     impl Env for Target<'_> {
         fn load(&mut self, addr: u64, bytes: u32) -> u64 { self.0.load(addr, bytes) }
         fn store(&mut self, addr: u64, bytes: u32, value: u64) { self.0.store(addr, bytes, value); }
@@ -736,8 +736,8 @@ mod tests {
                 assert_eq!(sig, &Signature::new(vec![Type::F64; 2], vec![Type::F64]));
                 let target: extern "C" fn(f64, f64) -> f64 = match func.id {
                     n if n == Pair::Pow.key() => crate::math::pow,
-                    n if n == Pair::JsPow.key() => crate::math::js_pow,
-                    n if n == Pair::JsHypot.key() => crate::math::js_hypot,
+                    n if n == Pair::IndefinitePow.key() => crate::math::pow_indefinite,
+                    n if n == Pair::ScaledHypot.key() => crate::math::hypot_scaled,
                     n if n == Pair::Hypot.key() => crate::math::hypot,
                     n if n == Pair::Atan2.key() => crate::math::atan2,
                     n if n == Pair::Fmod.key() => crate::math::fmod,
@@ -815,9 +815,9 @@ mod tests {
             env.store(at + 8, 8, w.bits);
         }
         let before = env.mem.clone();
-        #[cfg(feature = "aot-ecma-math")]
+        #[cfg(feature = "aot-number-math")]
         let status = run(f, &mut Target(&mut env), &[0, u64::from(c)]).unwrap();
-        #[cfg(not(feature = "aot-ecma-math"))]
+        #[cfg(not(feature = "aot-number-math"))]
         let status = run(f, &mut env, &[0, u64::from(c)]).unwrap();
         if status[0] == 99 {
             assert_eq!(before, env.mem);
@@ -877,12 +877,12 @@ mod tests {
 
     #[test]
     fn text_unit_agrees_across_read_compatible_rule_sets() {
-        let js = Rules(u128::from(aot_abi::UTF16) << 4).with(Rules::DOUBLE_NUMBERS);
+        let units = Rules(u128::from(aot_abi::UTF16) << 4).with(Rules::DOUBLE_NUMBERS);
         assert!(text_unit_rules(&[]).is_none());
-        assert_eq!(text_unit_rules(&[js, js.with(Rules::IGNORED_WRITES)]), Some(js));
-        assert!(text_unit_rules(&[js, Rules(0).with(Rules::DOUBLE_NUMBERS)]).is_none());
-        assert!(text_unit_rules(&[js, Rules(js.0 | u128::from(aot_abi::ONE_BASED))]).is_none());
-        assert!(text_unit_rules(&[js, Rules(u128::from(aot_abi::UTF16) << 4)]).is_none());
+        assert_eq!(text_unit_rules(&[units, units.with(Rules::IGNORED_WRITES)]), Some(units));
+        assert!(text_unit_rules(&[units, Rules(0).with(Rules::DOUBLE_NUMBERS)]).is_none());
+        assert!(text_unit_rules(&[units, Rules(units.0 | u128::from(aot_abi::ONE_BASED))]).is_none());
+        assert!(text_unit_rules(&[units, Rules(u128::from(aot_abi::UTF16) << 4)]).is_none());
     }
 
     #[test]
@@ -1082,9 +1082,9 @@ mod tests {
         assert_eq!(call(&mixed, id, 2, &[Word::num(f64::INFINITY)]), None);
     }
 
-    #[cfg(feature = "aot-ecma-math")]
+    #[cfg(feature = "aot-number-math")]
     #[test]
-    fn direct_unary_calls_preserve_libm_and_ecma_result_bits() {
+    fn direct_unary_calls_preserve_the_result_bits_of_the_shared_functions() {
         let ids = [I::Sin, I::Cos, I::Sqrt, I::Tanh, I::Round, I::RoundEven, I::RoundAway, I::Sign];
         let f = emitted(1, &ids, &[]);
         let below_half = f64::from_bits(0.5_f64.to_bits() - 1);
@@ -1103,8 +1103,8 @@ mod tests {
 
     #[test]
     fn binary_math_checks_both_inputs_and_all_rule_sets() {
-        let js = Rules::INDEFINITE_POWER;
-        let f = emitted(2, &PAIRS, &[js]);
+        let indefinite = Rules::INDEFINITE_POWER;
+        let f = emitted(2, &PAIRS, &[indefinite]);
         let id = I::Pow as u64;
         let pair = [Word::num(4.0), Word::num(2.0)];
         for bad in [id | abi::NATIVE_METHOD, id | (1 << 60), I::Abs as u64] {
@@ -1113,7 +1113,7 @@ mod tests {
         assert_eq!(call(&f, id, 2, &[Word::int(4), pair[1]]), None);
         assert_eq!(call(&f, id, 2, &[pair[0], Word::int(2)]), None);
         assert_eq!(call(&f, id, 1, &pair), None);
-        let mixed = emitted(2, &[I::Pow], &[js, Rules::default()]);
+        let mixed = emitted(2, &[I::Pow], &[indefinite, Rules::default()]);
         assert_eq!(call(&mixed, id, 2, &pair), None);
         for id in PAIRS {
             let f = emitted(2, &[id], &[Rules::MATH_DOMAIN_ERRORS]);
@@ -1121,11 +1121,11 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "aot-ecma-math")]
+    #[cfg(feature = "aot-number-math")]
     #[test]
     fn binary_math_retains_argument_order_negative_zero_and_power_rules() {
-        let js = Rules::INDEFINITE_POWER.with(Rules::SCALED_HYPOT);
-        let f = emitted(2, &PAIRS, &[js]);
+        let rules = Rules::INDEFINITE_POWER.with(Rules::SCALED_HYPOT);
+        let f = emitted(2, &PAIRS, &[rules]);
         for (id, x, y, expected) in [
             (I::Pow, 2.0, -3.0, 0.125_f64),
             (I::Pow, -0.0, 3.0, -0.0),

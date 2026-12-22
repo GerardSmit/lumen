@@ -1,5 +1,7 @@
 # Improving Lumen LLVM with Let's Settle This
 
+This is a record of an optimization review of one game, from starting revision `16c2687e`. The timings and counts belong to the builds named beside them.
+
 ## Result
 
 The [latest six-round comparison](validation.md#six-rotating-rounds-through-v57) measured **562.5 ms versus Node’s 114 ms** for the village and **2,235 ms versus 664 ms** for the scene. Lumen still takes **4.93× and 3.37×** as long, respectively. All 56 recorded outputs including warmups matched. First draw remains the largest scene cost. A recording engine handles the drawing calls, so these numbers cannot establish rendered FPS.

@@ -9,6 +9,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+pub mod raw;
+
 /// What went wrong, in terms both languages can express.
 ///
 /// | kind            | Python              | JS           |
@@ -145,6 +147,16 @@ impl NativeError {
 
     pub fn os(errno: i32, message: impl Into<Cow<'static, str>>) -> NativeError {
         NativeError::new(ErrorKind::Os(errno), message)
+    }
+
+    /// A native whose runtime lacks the capabilities it needs.
+    pub fn denied(needs: crate::access::Caps) -> NativeError {
+        const EACCES: i32 = 13;
+        let names: Vec<&str> = needs.names().collect();
+        let names = names.join(", ");
+        NativeError::os(EACCES, format!("this runtime does not allow access to: {names}"))
+            .with_code("ERR_ACCESS_DENIED")
+            .with_prop("permission", names)
     }
 
     pub fn with_code(mut self, code: impl Into<Cow<'static, str>>) -> NativeError {

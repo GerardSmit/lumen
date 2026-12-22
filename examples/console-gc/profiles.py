@@ -9,7 +9,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-SUITES = [(), ("init",), ("traps",), ("math",), ("ecma-math",), ("init", "traps"), ("init", "traps", "math"),
+SUITES = [(), ("init",), ("traps",), ("math",), ("number-math",), ("init", "traps"), ("init", "traps", "math"),
           ("bytecode",), ("interpreter",), ("coro",)]
 PORTABLE = {"bytecode", "interpreter", "coro"}
 
@@ -30,9 +30,9 @@ def dependencies(dest, flags, env):
     (dest / "dependencies.txt").write_text(tree, encoding="utf-8")
     names = {line.split()[0] for line in tree.splitlines() if "|" in line}
     selected = set(tree.splitlines()[0].split("|")[-1].split(","))
-    allowed = {"lumen-vm"} | ({"libm"} if set(flags) & {"aot-math", "aot-ecma-math"} else set())
+    allowed = {"lumen-vm"} | ({"libm"} if set(flags) & {"aot-math", "aot-number-math"} else set())
     expected_common = set()
-    if "aot-ecma-math" in flags:
+    if "aot-number-math" in flags:
         expected_common.update(("portable-numbers", "ecma-math"))
     package = {"portable-package", "portable-package-builder", "portable-generator", "portable-reload"}
     if set(flags) & package:
@@ -49,7 +49,7 @@ def dependencies(dest, flags, env):
     if names != allowed or not set(flags) <= selected:
         raise ValueError(f"{flags} unexpected dependency tree {tree}")
     allowed_features = set(flags)
-    if "aot-ecma-math" in flags:
+    if "aot-number-math" in flags:
         allowed_features.add("aot-math")
     if set(flags) & package:
         allowed_features.add("portable-package")
@@ -105,7 +105,7 @@ def build(dest, features):
     # The first link has no libc, startup object, allocator or OS. Keep
     # every C ABI entry requested by this fixture through section GC.
     required = {"init": "lumen_v1_initialize", "traps": "lumen_trap", "math": "lumen_math_sqrt",
-                "ecma-math": "lumen_math_js_imul"}
+                "number-math": "lumen_math_imul"}
     roots = ["-Wl,-u," + required[name] for name in features if name in required]
     run("cc", "-nostdlib", "-static", "-no-pie", "-Wl,--gc-sections,-e,numeric_fixture",
         f"-Wl,-Map={dest / 'fixture.map'}", *roots, lib, "-o", elf)

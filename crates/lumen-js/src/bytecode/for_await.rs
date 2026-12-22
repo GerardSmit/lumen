@@ -46,9 +46,7 @@ pub(crate) fn get_async_iter(
         let next = i.get_member(&it, "next")?;
         (it, next, ASYNC)
     } else {
-        let (it, _) = i.get_iterator(&rhs)?;
-        // Same read as the tree-walker (which re-reads `next` off the sync iterator).
-        let next = i.get_member(&it, "next")?;
+        let (it, next) = i.get_iterator(&rhs)?;
         (it, next, SYNC_STEP)
     };
     stack.push_value(iter);
@@ -91,7 +89,7 @@ pub(crate) fn next(
 /// settles via its own reaction job (one tick; the loop's `Await` adds another). With
 /// `close_on_rejection` (a `next` step that is not done), a rejection closes the sync iterator
 /// inside that reaction job, and an abrupt PromiseResolve closes it at once.
-fn continuation(
+pub(crate) fn continuation(
     i: &mut Interp,
     raw: Value,
     close_on_rejection: Option<&Value>,

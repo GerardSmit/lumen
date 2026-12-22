@@ -247,7 +247,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Clear the call window, as the return from a call does. The slots from `first` on hold
     /// numbers, which need no release.
-    fn math_window(&mut self, a: usize, first: usize, n: usize) {
+    pub(super) fn math_window(&mut self, a: usize, first: usize, n: usize) {
         let nil = self.spec.nil_tag;
         for r in a..=a + n {
             if r < first {

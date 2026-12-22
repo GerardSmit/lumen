@@ -92,7 +92,15 @@ const GC_DEFERRED: u32 = match PROFILE {
     Profile::Standard => 0,
     Profile::Embedded | Profile::Minimal => 1 << 29,
 };
-pub(crate) const MAX_GC_INDEX: usize = (!(GC_MARK | GC_IN_SET | GC_DEFERRED)) as usize;
+/// Survived the collection that looked at it when it was new ([`Heap::keep_up`]).
+const GC_OLD: u32 = 1 << 28;
+/// The language keeps something about the box outside its payload ([`GcBox::gc_note_side`]).
+const GC_SIDE: u32 = 1 << 27;
+/// Proven garbage that waits to be emptied: gone for every weak handle.
+const GC_CONDEMNED: u32 = 1 << 26;
+/// What stays in the scratch word between collections.
+const GC_KEPT: u32 = GC_OLD | GC_SIDE | GC_CONDEMNED;
+pub(crate) const MAX_GC_INDEX: usize = (GC_CONDEMNED - 1) as usize;
 
 /// The collector's per-object scratch word. A collection can span several safe points.
 /// The low bits hold an internal-reference count or a link into a compact work list.
@@ -387,8 +395,12 @@ impl<T: GcPayload> GcBox<T> {
         if self.borrow.get() == BORROW_MUT {
             borrow_panic();
         }
-        // SAFETY: the payload has no exclusive borrow and the payload
-        // implementation guarantees a scratch cell at this offset.
+        self.scratch_cell()
+    }
+    /// The scratch word whatever the borrow state: nothing but the collector's own code uses it.
+    #[inline(always)]
+    fn scratch_cell(&self) -> &Cell<u32> {
+        // SAFETY: the payload implementation guarantees a scratch cell at this offset.
         unsafe {
             &*self
                 .value
@@ -436,7 +448,8 @@ impl<T: GcPayload> GcBox<T> {
     }
     #[inline]
     pub(crate) fn gc_enter_set(&self) {
-        self.gc_scratch().set(GC_IN_SET);
+        let c = self.gc_scratch();
+        c.set(c.get() & GC_KEPT | GC_IN_SET);
     }
     #[inline]
     pub(crate) fn gc_add_ref(&self) {
@@ -453,12 +466,60 @@ impl<T: GcPayload> GcBox<T> {
     pub(crate) fn gc_set_index(&self, index: usize, marked: bool) {
         debug_assert!(index <= MAX_GC_INDEX);
         let mark_bit = if marked { GC_MARK } else { 0 };
-        self.gc_scratch().set(GC_IN_SET | mark_bit | index as u32);
+        let c = self.gc_scratch();
+        c.set(c.get() & GC_KEPT | GC_IN_SET | mark_bit | index as u32);
     }
     #[inline]
     pub(crate) fn gc_reset(&self) {
-        self.gc_scratch().set(0);
+        let c = self.gc_scratch();
+        c.set(c.get() & GC_KEPT);
     }
+    /// Tell the collector that the language's tables have edges or entries of this box, so that it
+    /// asks for them ([`GcBox::gc_side`]). There is no way back: the tables are asked, not trusted.
+    #[inline]
+    pub fn gc_note_side(&self) {
+        let c = self.scratch_cell();
+        c.set(c.get() | GC_SIDE);
+    }
+    #[inline]
+    pub fn gc_side(&self) -> bool {
+        self.gc_scratch().get() & GC_SIDE != 0
+    }
+    #[inline]
+    pub(crate) fn gc_set_old(&self) {
+        let c = self.gc_scratch();
+        c.set(c.get() | GC_OLD);
+    }
+}
+
+#[cfg(feature = "hosted")]
+impl<T: GcPayload> GcBox<T> {
+    #[inline]
+    pub(crate) fn gc_old(&self) -> bool {
+        self.gc_scratch().get() & GC_OLD != 0
+    }
+    #[inline]
+    pub(crate) fn gc_condemn(&self) {
+        let c = self.gc_scratch();
+        c.set(c.get() | GC_CONDEMNED);
+    }
+    #[inline]
+    pub(crate) fn gc_condemned(&self) -> bool {
+        self.gc_scratch().get() & GC_CONDEMNED != 0
+    }
+    /// Remember a number of the box's own in place of its count, outside any collection.
+    #[inline]
+    pub(crate) fn gc_note_index(&self, index: usize) {
+        debug_assert!(index <= MAX_GC_INDEX);
+        let c = self.gc_scratch();
+        c.set(c.get() & GC_KEPT | index as u32);
+    }
+}
+
+/// Whether `b` is as good as dead to a weak handle: it died, or it is garbage that is not emptied yet.
+#[inline]
+fn weakly_dead<T: GcPayload>(b: &GcBox<T>) -> bool {
+    b.strong.get() == 0 || b.scratch_cell().get() & GC_CONDEMNED != 0
 }
 
 #[cold]
@@ -788,7 +849,7 @@ impl<T: GcPayload> WeakGc<T> {
     #[inline]
     pub fn upgrade(&self) -> Option<Gc<T>> {
         let b = self.inner()?;
-        if b.strong.get() == 0 {
+        if weakly_dead(b) {
             return None;
         }
         strong_bump(b);
@@ -804,7 +865,7 @@ impl<T: GcPayload> WeakGc<T> {
     }
     #[inline]
     pub fn strong_count(&self) -> usize {
-        self.inner().map_or(0, |b| b.strong.get() as usize)
+        self.inner().map_or(0, |b| if weakly_dead(b) { 0 } else { b.strong.get() as usize })
     }
 }
 
@@ -979,6 +1040,10 @@ pub enum SlabError {
 pub struct Heap<T: GcPayload> {
     pub(crate) slab: slab::ObjHeap<T>,
     pub(crate) scratch: Cell<crate::collect::Scratch>,
+    #[cfg(feature = "hosted")]
+    pub(crate) steps: RefCell<crate::collect::steps::Steps<T>>,
+    #[cfg(feature = "hosted")]
+    pub(crate) due: crate::collect::steps::Due,
     counters: Shared<RealmCounters>,
     /// The last [`Heap::trim_after_collection`] that kept a single spare chunk.
     #[cfg(feature = "hosted")]
@@ -1016,6 +1081,10 @@ impl<T: GcPayload> Heap<T> {
         Heap {
             slab,
             scratch: Cell::new(crate::collect::Scratch::Clean),
+            #[cfg(feature = "hosted")]
+            steps: RefCell::new(crate::collect::steps::Steps::new()),
+            #[cfg(feature = "hosted")]
+            due: Cell::new(i64::MAX),
             counters,
             #[cfg(feature = "hosted")]
             last_full_trim: Cell::new(None),
@@ -1038,7 +1107,16 @@ impl<T: GcPayload> Heap<T> {
     /// not storage owned by payloads such as strings and table buffers.
     #[inline(always)]
     pub fn try_alloc(&self, class: usize, max_bytes: usize) -> Result<*mut GcBox<T>, SlabError> {
-        self.slab.try_alloc(&self.counters, class, max_bytes)
+        let p = self.slab.try_alloc(&self.counters, class, max_bytes);
+        #[cfg(feature = "hosted")]
+        if let (Ok(p), true) = (&p, self.due.get() != i64::MAX) {
+            // SAFETY: the slot was handed out just now.
+            unsafe { slab::note_young(*p) };
+            if self.step_due() {
+                crate::exec::attention::request_safepoint();
+            }
+        }
+        p
     }
 
     /// A new object in a bare box (slot class 0).
@@ -1185,6 +1263,14 @@ impl<T: GcPayload> Heap<T> {
     pub fn absorb(&self, other: &Heap<T>) {
         // A probe follows positions in one heap. Transferring chunks invalidates
         // both walks, so no partial counts can be reused after a handoff.
+        #[cfg(feature = "hosted")]
+        {
+            self.settle();
+            other.settle();
+            // Taking over a large heap is no reason to look at all of it at once.
+            other.slab.take_young(|_| ());
+            other.for_each_live(|b| unsafe { (*b).gc_set_old() });
+        }
         crate::collect::reset_probe(self);
         crate::collect::reset_probe(other);
         let live = self.counters.live();

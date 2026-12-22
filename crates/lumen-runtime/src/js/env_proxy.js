@@ -44,6 +44,7 @@
     },
     preventExtensions: () => false,
   });
+  env.hideProxy(process.env);
   // Worker bootstrap resets only a copied environment; SHARE_ENV binds the backing natively.
   Object.defineProperty(globalThis,"__lumenResetWorkerEnvironment",{value:snapshot=>env.reset(Object.entries(snapshot)),configurable:true});
 })();

@@ -2,7 +2,9 @@
 
 Use the **standalone heap with ahead-of-time LLVM code** when the application can use native data structures and a restricted set of compiled functions. Use the hosted Luau implementation to test complete scripts, including weak tables, closures and coroutines. Both paths share the object header, reference counts, packed slots and cycle collector.
 
-The [native probe](../examples/console-gc/README.md) runs without a bytecode interpreter. Its [C example](../examples/console-gc/scene.c) uses a typed [actor API](../examples/console-gc/console_gc.h) and an optional [fixed arena](../examples/console-gc/arena.c). The [Luau frame workload](../crates/lumen-luau/examples/console_scene.rs) runs on a desktop host and supports LLVM with interpreter fallback. The [SDK examples](../examples/console-gc/README.md#build-console-applications) package the same native workload for DS and DS Lite, GameCube, Wii, Wii U, GBA, 3DS, Vita, PSP, PlayStation, Nintendo 64 and Mega Drive / Genesis.
+The C example calls a function that was exported on its own with a C ABI. The Lumen CLI no longer has that export, so the builds that need it stop at the compile step (see the [probe README](../examples/console-gc/README.md)). Measurements below that include that function are records of earlier builds. Whole programs compile with the [LLVM backend](llvm.md).
+
+The [native probe](../examples/console-gc/README.md) runs without a bytecode interpreter. Its [C example](../examples/console-gc/scene.c) uses a typed [actor API](../examples/console-gc/console_gc.h) and an optional [fixed arena](../examples/console-gc/arena.c). The [Luau frame workload](../crates/lumen-luau/examples/console_scene.rs) runs on a desktop host on the bytecode interpreter. The [SDK examples](../examples/console-gc/README.md#build-console-applications) package the same native workload for DS and DS Lite, GameCube, Wii, Wii U, GBA, 3DS, Vita, PSP, PlayStation, Nintendo 64 and Mega Drive / Genesis.
 
 The [emulator suite](../examples/console-gc/TESTING.md) runs the same batches of native programs on each machine. It uses the same scene and GC calls for all frontends. A log record, memory read or compact on-screen grid reports per-case outcomes. The native benchmark and the machine-readable program are separate images.
 
@@ -60,7 +62,7 @@ At completion, a single safe point scans the slab, takes one handle per remainin
 
 ### Hosted language runtimes
 
-The CLI and all six language crates forward `gc-embedded` and `gc-minimal` to `lumen-vm`. Cargo picks one geometry for the entire executable. These flags change slab size and retention. A hosted language still needs its runtime and standard library.
+The CLI and the five language crates forward `gc-embedded` and `gc-minimal` to `lumen-vm`. Cargo picks one geometry for the entire executable. These flags change slab size and retention. A hosted language still needs its runtime and standard library.
 
 Luau, GDScript and Pascal implement [`ThreadHeap`](../crates/lumen-vm/src/collect/compact.rs). A game loop can own a workspace for the current thread's heap. Pass the language's payload type, for example [GDScript](../crates/lumen-gdscript/tests/gc.rs) or [Pascal](../crates/lumen-pascal/tests/gc.rs).
 

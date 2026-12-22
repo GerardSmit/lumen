@@ -105,7 +105,7 @@ fn config_flag(slots: &[Slot], i: usize) -> i64 {
     }
 }
 
-#[lumen_bind::module(name = "_testcapi")]
+#[lumen_bind::module(name = "_testcapi", needs(native))]
 pub mod threadsm {
     use super::*;
 

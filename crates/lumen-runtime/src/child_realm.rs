@@ -25,6 +25,8 @@ use lumen_host::{
     REALM_PID_BASE,
 };
 
+use lumen_os::access::Access;
+
 use crate::{Embedding, RealmExit, Runtime, SharedWriter, Terminator};
 
 /// The same stack the standalone binary gives its main thread: the engine recurses natively.
@@ -127,11 +129,37 @@ impl ChildRealm for Child {
 
 type Children = Arc<Mutex<HashMap<u32, (Arc<Child>, JoinHandle<()>)>>>;
 
+/// Reports how a child realm ended when its thread is done, also when that panicked: without it
+/// the parent would wait forever.
+struct Ending {
+    child: Arc<Child>,
+    tree: Arc<RealmTree>,
+    registry: Children,
+    exit: ChildRealmExit,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        *self
+            .child
+            .exit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(self.exit);
+        self.tree.live.fetch_sub(1, Ordering::SeqCst);
+        // Reaped now rather than at the next launch; the thread has nothing left to do.
+        self.registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.child.pid);
+    }
+}
+
 /// The launcher of one realm: remembers its children so the realm's end can stop them.
 pub(crate) struct ChildRealms {
     spawner: Option<Arc<dyn Spawner>>,
     live_object_limit: Option<i64>,
     tree: Arc<RealmTree>,
+    access: Access,
     children: Children,
 }
 
@@ -140,11 +168,13 @@ impl ChildRealms {
         spawner: Option<Arc<dyn Spawner>>,
         live_object_limit: Option<i64>,
         tree: Arc<RealmTree>,
+        access: Access,
     ) -> Self {
         ChildRealms {
             spawner,
             live_object_limit,
             tree,
+            access,
             children: Arc::default(),
         }
     }
@@ -227,6 +257,7 @@ impl RealmLauncher for ChildRealms {
             interrupt,
             live_object_limit: self.live_object_limit,
             spawner: self.spawner.clone(),
+            access: self.access.clone(),
         };
         let state = Arc::clone(&child);
         let tree = Arc::clone(&self.tree);
@@ -235,8 +266,16 @@ impl RealmLauncher for ChildRealms {
             .name("lumen-child-realm".into())
             .stack_size(CHILD_REALM_STACK_BYTES)
             .spawn(move || {
+                let aborted =
+                    ChildRealmExit::Signalled(lumen_os::signal::number("SIGABRT").unwrap_or(6));
+                let mut ending = Ending {
+                    child: Arc::clone(&state),
+                    tree: Arc::clone(&tree),
+                    registry,
+                    exit: aborted,
+                };
                 lumen_js::set_thread_stack_size(CHILD_REALM_STACK_BYTES);
-                let mut runtime = Runtime::new_child(embedding, Arc::clone(&tree));
+                let mut runtime = Runtime::new_child(embedding, tree);
                 if let Some(realm) = runtime.engine().ctx().host_mut::<RealmProcess>() {
                     realm.owned_fds = owned_fds.clone();
                 }
@@ -278,24 +317,15 @@ impl RealmLauncher for ChildRealms {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
-                let exit = match (exit, signal) {
+                ending.exit = match (exit, signal) {
                     (RealmExit::Exited(code), None) => ChildRealmExit::Exited(code),
                     // Crossing the heap ceiling is an abort, as an out-of-memory process is.
-                    (RealmExit::HeapLimit, _) => {
-                        ChildRealmExit::Signalled(lumen_os::signal::number("SIGABRT").unwrap_or(6))
-                    }
+                    (RealmExit::HeapLimit, _) => aborted,
                     (RealmExit::Exited(_) | RealmExit::Terminated, Some(signal)) => {
                         ChildRealmExit::Signalled(signal)
                     }
                     (RealmExit::Terminated, None) => ChildRealmExit::Signalled(SIGTERM),
                 };
-                *state.exit.lock().unwrap_or_else(PoisonError::into_inner) = Some(exit);
-                tree.live.fetch_sub(1, Ordering::SeqCst);
-                // Reaped now rather than at the next launch; the thread has nothing left to do.
-                registry
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&state.pid);
             });
         let thread = match thread {
             Ok(thread) => thread,

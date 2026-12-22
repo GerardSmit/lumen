@@ -86,6 +86,38 @@ fn mistakes_name_their_place() {
     assert!(rejected(|b| b.emit(Op::Append { to: 0, items: Args::open(0, 0) })).contains("open values"));
     assert!(rejected(|b| b.emit(Op::Closure { dst: 0, function: 5, captures: vec![] })).contains("missing function"));
     assert!(rejected(|b| b.emit(Op::GetField { dst: 0, on: 0, name: Const::Int(1), called: false })).contains("not text"));
+    assert!(rejected(|b| b.constant(0, Const::Tuple(vec![instance(vec![])]))).contains("inside another constant"));
+    assert!(rejected(|b| b.emit(Op::Binary { dst: 0, op: Arith::Add, lhs: 0, rhs: instance(vec![]).into(), in_place: false })).contains("an instance as an operand"));
+}
+
+fn instance(fields: Vec<(&str, Const)>) -> Const {
+    let fields = fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect();
+    Const::Value(Box::new(Instance { prototype: "proto".into(), fields }))
+}
+
+#[test]
+fn instances_are_made_where_values_are_tables() {
+    use crate::aot_abi::dynamic::VALUE;
+    let mut b = Builder::new("f", 1);
+    b.at(3, 0);
+    b.constant(0, instance(vec![("x", Const::Num(1.5)), ("inner", instance(vec![("y", Const::Int(2))])), ("z", Const::Int(3))]));
+    b.ret([0]);
+    let mut m = lowers(b.finish().unwrap());
+    assert_eq!(count(&m, |op| matches!(op, Op::Const { value: Const::Value(_), .. })), 1);
+
+    m.spell();
+    let f = &m.functions[0];
+    let global = |dst| Op::GetGlobal { dst, name: Const::text("proto"), optional: false };
+    let set = |on, name: &str, src| Op::SetField { on, name: Const::text(name), src };
+    let made: Vec<Op> = f.code[..f.code.len() - 1].iter().map(|i| i.op.clone()).collect();
+    assert_eq!(made, [
+        global(1), Op::NewObject { dst: 0, kind: VALUE, proto: 1 },
+        Op::Const { dst: 1, value: Const::Num(1.5) }, set(0, "x", 1),
+        global(2), Op::NewObject { dst: 1, kind: VALUE, proto: 2 }, Op::Const { dst: 2, value: Const::Int(2) }, set(1, "y", 2), set(0, "inner", 1),
+        Op::Const { dst: 1, value: Const::Int(3) }, set(0, "z", 1),
+    ]);
+    assert_eq!(f.regs, 3);
+    assert!(f.code.iter().all(|i| i.at.line == 3));
 }
 
 const PRIVATE: Private = Private { class: 0, index: 1, shared: false };
@@ -1085,14 +1117,14 @@ fn operations_on_known_numbers_become_constants() {
 
 #[test]
 fn bitwise_coercion_folds_mixed_words_to_the_inferred_double() {
-    let js = Rules::COERCES_TO_NUMBER;
+    let coerces = Rules::COERCES_TO_NUMBER;
     for (rules, op, x, y, expected) in [
-        (js, Arith::UShr, Const::Int32(-1), Const::Int32(0), 4294967295.0),
-        (js, Arith::Xor, Const::Int(9_007_199_254_740_993), Const::Int32(5), 5.0),
-        (js.with(Rules::PROMOTE_INTEGERS), Arith::Shl, Const::Int(1), Const::Int(32), 1.0),
-        (js, Arith::Shr, Const::Int32(-8), Const::Num(2.5), -2.0),
-        (js, Arith::And, Const::Float32(-1.0), Const::Num(f64::INFINITY), 0.0),
-        (js, Arith::Or, Const::Num(f64::NAN), Const::Int32(-1), -1.0),
+        (coerces, Arith::UShr, Const::Int32(-1), Const::Int32(0), 4294967295.0),
+        (coerces, Arith::Xor, Const::Int(9_007_199_254_740_993), Const::Int32(5), 5.0),
+        (coerces.with(Rules::PROMOTE_INTEGERS), Arith::Shl, Const::Int(1), Const::Int(32), 1.0),
+        (coerces, Arith::Shr, Const::Int32(-8), Const::Num(2.5), -2.0),
+        (coerces, Arith::And, Const::Float32(-1.0), Const::Num(f64::INFINITY), 0.0),
+        (coerces, Arith::Or, Const::Num(f64::NAN), Const::Int32(-1), -1.0),
         (Rules::UNSIGNED_BITS, Arith::Or, Const::Int32(-1), Const::Int(0), 4294967295.0),
     ] {
         let mut b = Builder::new("bits", 0);
@@ -1106,7 +1138,7 @@ fn bitwise_coercion_folds_mixed_words_to_the_inferred_double() {
         assert_eq!(m.functions[0].code[0].op, Op::Const { dst: xreg, value: Const::Num(expected) });
         assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::Binary { .. })));
     }
-    assert_eq!(infer::binary_type(js, Arith::Xor, Type::Int32, Type::Any), Type::Any);
+    assert_eq!(infer::binary_type(coerces, Arith::Xor, Type::Int32, Type::Any), Type::Any);
     assert_eq!(infer::binary_type(Rules::PROMOTE_INTEGERS, Arith::Shl, Type::Int, Type::Int), Type::Any);
 }
 
@@ -1379,8 +1411,40 @@ fn a_closure_holding_a_value_leaves_the_numeric_twin_of_its_neighbour() {
 }
 
 #[test]
+fn services_on_objects_and_names_lower() {
+    use Intrinsic as I;
+    let services: [(I, usize); 11] = [
+        (I::ShareElement, 3), (I::ShareStore, 3), (I::HasGlobal, 1), (I::GetOwn, 2), (I::SetOwn, 3), (I::AddOwn, 3), (I::ToObject, 1),
+        (I::GetFieldFor, 3), (I::NameFunction, 2), (I::DeclareFunction, 2), (I::OwnEntry, 2),
+    ];
+    let mut b = Builder::new("f", 3);
+    let out = b.regs(services.len());
+    for (n, &(id, count)) in services.iter().enumerate() { b.emit(Op::library(out + n, id, Args::run(0, count))); }
+    b.emit(Op::library(0, I::IsClosing, [0]));
+    b.ret([out + 3]);
+    let m = lowers(b.finish().unwrap());
+    assert_eq!(count(&m, |op| matches!(op, Op::Library { .. })), services.len() + 1);
+}
+
+#[test]
+fn only_values_that_can_be_objects_are_converted_to_keys() {
+    let conversions = |from: &dyn Fn(&mut Builder, Reg)| {
+        let mut b = Builder::new("f", 1);
+        let (value, key) = (b.reg(), b.reg());
+        from(&mut b, value);
+        b.emit(Op::library(key, Intrinsic::ToKey, [value]));
+        b.set_global("key", key);
+        b.ret([key]);
+        count(&lowers(b.finish().unwrap()), |op| matches!(op, Op::Library { id: Intrinsic::ToKey, .. }))
+    };
+    assert_eq!(conversions(&|b, to| b.emit(Op::text(to, "name"))), 0);
+    assert_eq!(conversions(&|b, to| b.emit(Op::Copy { dst: to, src: 0 })), 1);
+    assert_eq!(conversions(&|b, to| b.get_global(to, "anything")), 1);
+}
+
+#[test]
 fn a_native_module_is_named_by_a_register_and_lowers() {
-    let binding = Binding { host: "some", records: crate::aot_abi::dynamic::OBJECT, camel: true };
+    let binding = Binding { host: "some", records: crate::aot_abi::dynamic::OBJECT, camel: true, exact_doubles: true };
     let mut b = Builder::new("f", 1);
     let (named, by_register) = (b.reg(), b.reg());
     b.bound_module(named, "vecmath", binding);
@@ -1392,7 +1456,7 @@ fn a_native_module_is_named_by_a_register_and_lowers() {
         _ => None,
     }).collect();
     assert_eq!(calls.len(), 2);
-    assert!(calls.iter().all(|args| args.len() == 4));
+    assert!(calls.iter().all(|args| args.len() == 5));
     compile(module(vec![f])).unwrap();
 }
 

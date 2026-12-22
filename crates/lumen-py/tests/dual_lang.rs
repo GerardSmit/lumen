@@ -95,6 +95,110 @@ pub mod demo {
     }
 }
 
+/// Functions of numbers and booleans only: native code calls them without values.
+#[lumen_bind::module(name = "words")]
+pub mod words {
+    use lumen_bind::{NativeError, NativeResult};
+
+    #[op]
+    pub fn scale(x: f64, n: i32, up: bool) -> NativeResult<i64> {
+        match n {
+            0 => Err(NativeError::value_error("scale by nothing")),
+            _ => Ok(if up { x.ceil() } else { x.floor() } as i64 * i64::from(n)),
+        }
+    }
+
+    #[op]
+    pub fn pack(high: u32, low: u32) -> u64 {
+        u64::from(high) << 32 | u64::from(low)
+    }
+
+    #[op]
+    pub fn half(x: f32) -> f32 {
+        x / 2.0
+    }
+
+    #[op]
+    pub fn note(n: u32) {
+        let _ = n;
+    }
+
+    #[op]
+    pub fn both(x: f64, #[kwonly] y: f64) -> f64 {
+        x + y
+    }
+}
+
+#[test]
+fn python_native_code_calls_them_as_the_interpreter_does() {
+    let mut it = Interp::new();
+    assert!(lumen_py::bind::module_object::<words::Module>(&mut it).is_ok());
+    let src = r#"
+import words, sys
+
+def text(f, *args):
+    try:
+        return repr(f(*args))
+    except Exception as e:
+        tb = e.__traceback__
+        while tb.tb_next:
+            tb = tb.tb_next
+        return f"{type(e).__name__}: {e} {tb.tb_frame.f_code.co_name in ('scale', 'pack', 'half', 'note', 'both')}"
+
+def scale(x, n, up, times=100000):
+    for i in range(times):
+        r = words.scale(x, n, up)
+    return r
+def pack(a, b, times=100000):
+    f = words.pack
+    for i in range(times):
+        r = f(a, b)
+    return r
+def half(x, times=100000):
+    for i in range(times):
+        r = words.half(x)
+    return r
+def note(x, times=100000):
+    for i in range(times):
+        words.note(x)
+        r = words.note(x)
+    return r
+def both(x, y, times=100000):
+    for i in range(times):
+        r = words.both(x, y)
+    return r
+
+scale(2.5, 3, True); pack(1, 2); half(3); note(1)
+out = []
+for f, *args in [
+    (scale, 2.5, 3, True), (scale, -2.5, -3, False), (scale, 1, 0, True), (scale, "x", 3, True),
+    (scale, 1, 2**31, True), (scale, 1, 1.5, True), (scale, True, True, 1), (scale, None, 1, True),
+    (pack, 2**20, 7), (pack, 2**31, 7), (pack, 2**32 - 1, 2**32 - 1), (pack, -1, 7),
+    (half, 0.1), (half, float('nan')), (note, 5), (note, 2**40), (both, 1.0, 2.0),
+]:
+    hot, cold = text(f, *args), text(f, *args, 1)
+    assert hot == cold, (hot, cold)
+    out.append(hot)
+assert out[0] == "9" and out[2] == "ValueError: scale by nothing True", out
+assert out[9] == str(2**63 + 7) and out[10] == str(2**64 - 1), out
+assert out[14] == "None" and out[16].startswith("TypeError"), out
+
+# Code and the host have the same objects for names.
+name = "scale"
+assert any(k is name for k in vars(words))
+made = "".join(["sca", "le"])
+assert made is not name and sys.intern(made) is name
+
+# A tool sees every call.
+seen = []
+sys.setprofile(lambda frame, event, arg: seen.append(event) if arg is words.scale else None)
+scale(2.5, 3, True, 1000)
+sys.setprofile(None)
+assert seen.count("c_call") == 1000 and seen.count("c_return") == 1000, len(seen)
+"#;
+    assert_eq!(it.run_source(src, "<words>"), 0);
+}
+
 fn js_true(e: &mut Engine, src: &str) {
     let v = e.eval_value(src).unwrap().ok().unwrap();
     assert!(matches!(v, Value::Bool(true)), "{src}");

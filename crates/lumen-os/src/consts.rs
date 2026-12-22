@@ -64,6 +64,9 @@ mod unix {
         ("O_EXCL", crate::fs::flags::O_EXCL as i64),
         ("O_TRUNC", crate::fs::flags::O_TRUNC as i64),
     ];
+    #[cfg(windows)]
+    pub(super) static MISC: &[(&str, i64)] = &[("WNOHANG", crate::proc::win::WNOHANG as i64)];
+    #[cfg(not(windows))]
     pub(super) static MISC: &[(&str, i64)] = &[];
 }
 

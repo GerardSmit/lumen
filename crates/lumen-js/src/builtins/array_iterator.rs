@@ -165,7 +165,7 @@ fn step<const FAST: bool>(i: &mut Interp, this: &Value) -> Result<Option<Value>,
         return Ok(Some(Value::Num(idx as f64)));
     }
     let elem = match &target {
-        Value::Obj(o) => super::array_fast::get_elem(i, o, &target, idx)?,
+        Value::Obj(o) => super::array_fast::get_elem(i, o, &target, idx as u64)?,
         _ => ab(i.get_member(&target, &idx.to_string()))?,
     };
     Ok(Some(match kind {
@@ -187,11 +187,7 @@ fn target_len(i: &mut Interp, target: &Value) -> Result<usize, Value> {
                 Value::Obj(_) => {
                     let lv = ab(i.get_member(target, "length"))?;
                     let n = ab(i.to_number(&lv))?;
-                    if n.is_nan() || n <= 0.0 {
-                        0
-                    } else {
-                        n.min(9007199254740991.0) as usize
-                    }
+                    usize::try_from(crate::interpreter::length_of_number(n)).unwrap_or(usize::MAX)
                 }
                 Value::Str(s) => i.str_len(s),
                 _ => 0,

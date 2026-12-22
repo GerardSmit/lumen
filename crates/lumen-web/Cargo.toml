@@ -49,6 +49,10 @@ name = "lazy_provider"
 required-features = ["compiler"]
 
 [[test]]
+name = "wasm_exceptions"
+required-features = ["compiler", "wasm"]
+
+[[test]]
 name = "wasm_shared_memory"
 required-features = ["compiler", "wasm"]
 

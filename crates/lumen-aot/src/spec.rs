@@ -42,6 +42,7 @@ pub struct Spec {
     pub uncompressed_source: bool,
     /// Write a conservative module reachability report alongside host-tool output.
     pub trim_modules: bool,
-    /// Store machine code after each unit's bytecode. Requires `lumen-aot/jit`.
+    /// Ask for machine code in the image, which JavaScript units have none of (a warning says so).
+    /// Requires `lumen-aot/jit`.
     pub shared_native: bool,
 }

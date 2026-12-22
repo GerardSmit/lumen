@@ -88,4 +88,4 @@ await new Promise((r) => setTimeout(r, 1));
 line("setTimeout + Promise", "microtask + macrotask ✓");
 line("self === globalThis", self === globalThis);
 
-console.log("\nAll WinterTC Minimum Common API interfaces exercised.");
+console.log("\nWinterTC Minimum Common API tour finished.");

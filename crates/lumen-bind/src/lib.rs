@@ -64,7 +64,9 @@
 //! Options: `name = ".."` (verbatim for every host), `rename(js = "..", py = "..")`,
 //! `only(js, ..)` / `skip(py, ..)` (rare; on an op or member they remove it from the other hosts'
 //! expansion, so its bounds never apply there, through [`Host::Tag`] and [`hosts`]; an unknown
-//! host name is a compile error), `coerce` (the host's lenient conversions), `async` (owned
+//! host name is a compile error), `needs(process, ..)` (the [`Caps`] the runtime must allow: a
+//! call fails before its arguments convert when it does not; on a `#[module]` it holds for every
+//! op and class member in it, on `#[methods]` for every member), `coerce` (the host's lenient conversions), `async` (owned
 //! arguments; [`SpawnHost`] decides: a promise in JS, an awaitable in Python, a plain result in
 //! Luau),
 //! `hint(py(key = "..", flag))`: opaque per-host data the macro passes through unread ([`Hints`]).
@@ -150,7 +152,8 @@
 //! `#[varargs] rest: Vec<T>` / `&[Value]` takes the remaining positional arguments,
 //! `#[varkw] kw: Vec<(String, T)>` the extra keywords. Injected (not script arguments):
 //! `&mut Ctx` (the engine context; ties the fn to the host whose `Host::Ctx` it is),
-//! `This<T>` (the receiver), `&State<T>` / `&mut State<T>` ([`StateHost`]). A [`Callback`]
+//! `This<T>` (the receiver), `&State<T>` / `&mut State<T>` ([`StateHost`]), `Files` (the
+//! runtime's file system, [`FilesHost`]; the only injected one an `async` fn may take). A [`Callback`]
 //! parameter is a script function of any host ([`CallHost`]), called synchronously with
 //! neutral [`Data`] arguments.
 //!
@@ -258,15 +261,17 @@ pub use desc::{
     Param, ParamKind, Role, Scalar, ScalarEntry, Slot, CLASS_GENERIC, PROTOCOLS,
 };
 pub use host::{
-    Class, ClassItem, ConstItem, FnItem, Host, Inheritance, IntKind, Make, Methods, Module,
-    ModuleItems, Native, SpawnHost, State, StateHost, This,
+    Class, ClassItem, ConstItem, FilesHost, FnItem, Host, Inheritance, IntKind, Make, Methods, Module,
+    ModuleItems, Native, SpawnHost, State, StateHost, This, exact_double,
 };
 pub use lumen_bind_macros::{class, enumeration, methods, module, op, record};
 pub use record::{Field, Kind, Pod, RecordHost, View, ViewMut, cast_slice, cast_slice_mut};
 pub use types::{
     Enum, EnumDesc, EnumSet, Mode, Out, Record, RecordDesc, RecordField, Ty, TyOf, Typed, Var,
 };
+pub use lumen_common::access::Caps;
 pub use lumen_common::bigint::BigInt;
+pub use lumen_common::native::raw::{self, Raw, RawEntry, RawRet};
 pub use lumen_common::native::{Data, ErrorKind, NativeError, NativeResult};
 pub use trace::{Trace, Visit};
 pub use callback::{CallHost, Callback};
@@ -338,6 +343,17 @@ pub mod __private {
 
     pub fn any_ty() -> Ty {
         Ty::Any
+    }
+
+    /// Fails unless the runtime allows everything a native needs.
+    pub fn require<H: Host>(cx: &H::Cx<'_>, needs: Caps) -> Result<(), H::Error> {
+        H::with_ctx(cx, |ctx| {
+            if H::granted(ctx).contains(needs) {
+                Ok(())
+            } else {
+                Err(H::error(ctx, NativeError::denied(needs)))
+            }
+        })
     }
 
     /// An enumeration argument: the host's integer, checked against the values.

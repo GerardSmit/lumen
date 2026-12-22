@@ -27,14 +27,14 @@ fn plain_elems(b: &Object) -> bool {
 /// Own plain data element `k` of an ordinary object, read by index (no key string, no chain
 /// walk). `None` = not provably such an element: the caller runs the generic step.
 #[inline]
-pub(super) fn own_elem(o: &Gc, k: usize) -> Option<Value> {
+pub(super) fn own_elem(o: &Gc, k: u64) -> Option<Value> {
     let n = u32::try_from(k).ok()?;
     let b = o.borrow();
     if !plain_elems(&b) {
         // A split view's elements are own plain data elements sliced out of its source.
         if b.exotic == Exotic::SplitView {
             if let Callable::SplitView(v) = &b.call {
-                return v.get(k);
+                return v.get(n as usize);
             }
         }
         return None;
@@ -48,10 +48,11 @@ pub(super) fn own_elem(o: &Gc, k: usize) -> Option<Value> {
 /// generic per-index steps), `None` to fall back. Reading them runs no user code.
 fn dense_find(
     o: &Gc,
-    from: usize,
-    len: usize,
+    from: u64,
+    len: u64,
     mut hit: impl FnMut(&Value) -> bool,
-) -> Option<Option<usize>> {
+) -> Option<Option<u64>> {
+    let (from, len) = (usize::try_from(from).ok()?, usize::try_from(len).ok()?);
     let b = o.borrow();
     if !plain_elems(&b) {
         return None;
@@ -66,7 +67,7 @@ fn dense_find(
         }
         let v = p.unpack();
         if hit(&v) {
-            return Some(Some(from + k));
+            return Some(Some((from + k) as u64));
         }
     }
     Some(None)
@@ -78,12 +79,12 @@ pub(super) fn has_get(
     i: &mut Interp,
     o: &Gc,
     ov: &Value,
-    k: usize,
+    k: u64,
 ) -> Result<Option<Value>, Value> {
     if let Some(v) = own_elem(o, k) {
         return Ok(Some(v));
     }
-    ab(i.poll_native(k))?;
+    ab(i.poll_native(k as usize))?;
     let key = k.to_string();
     if !ab(i.js_has_property(ov, &key))? {
         return Ok(None);
@@ -93,11 +94,11 @@ pub(super) fn has_get(
 
 /// Get(O, k).
 #[inline]
-pub(super) fn get_elem(i: &mut Interp, o: &Gc, ov: &Value, k: usize) -> Result<Value, Value> {
+pub(super) fn get_elem(i: &mut Interp, o: &Gc, ov: &Value, k: u64) -> Result<Value, Value> {
     if let Some(v) = own_elem(o, k) {
         return Ok(v);
     }
-    ab(i.poll_native(k))?;
+    ab(i.poll_native(k as usize))?;
     ab(i.get_member(ov, &k.to_string()))
 }
 
@@ -109,7 +110,7 @@ pub(super) fn set_elem(
     i: &mut Interp,
     o: &Gc,
     ov: &Value,
-    k: usize,
+    k: u64,
     v: Value,
 ) -> Result<(), Value> {
     let v = match u32::try_from(k) {
@@ -136,14 +137,14 @@ pub(super) fn set_elem(
         }
         Err(_) => v,
     };
-    ab(i.poll_native(k))?;
+    ab(i.poll_native(k as usize))?;
     set_throw(i, ov, &k.to_string(), v)
 }
 
 /// DeletePropertyOrThrow(O, k). The fast route pops a configurable tail element of an ordinary
 /// Array (which is exactly what [[Delete]] does to it; `length` is untouched).
 #[inline]
-pub(super) fn delete_elem(i: &mut Interp, o: &Gc, ov: &Value, k: usize) -> Result<(), Value> {
+pub(super) fn delete_elem(i: &mut Interp, o: &Gc, ov: &Value, k: u64) -> Result<(), Value> {
     if let Ok(n) = u32::try_from(k) {
         let popped = {
             let mut b = o.borrow_mut();
@@ -157,14 +158,14 @@ pub(super) fn delete_elem(i: &mut Interp, o: &Gc, ov: &Value, k: usize) -> Resul
             return Ok(());
         }
     }
-    ab(i.poll_native(k))?;
+    ab(i.poll_native(k as usize))?;
     delete_or_throw(i, ov, &k.to_string())
 }
 
 /// LengthOfArrayLike(O) (ToLength of `length`). An ordinary Array's own `length` is always a
 /// valid uint32 data property, so no coercion can be observed.
 #[inline]
-pub(super) fn len_of(i: &mut Interp, o: &Gc) -> Result<usize, Value> {
+pub(super) fn len_of(i: &mut Interp, o: &Gc) -> Result<u64, Value> {
     {
         let b = o.borrow();
         // (A split view's `length` is the same kind of own data property.)
@@ -173,7 +174,7 @@ pub(super) fn len_of(i: &mut Interp, o: &Gc) -> Result<usize, Value> {
             if let Some(p) = b.props.length_property() {
                 if !p.accessor() {
                     if let Value::Num(n) = p.value() {
-                        return Ok(n as usize);
+                        return Ok(n as u64);
                     }
                 }
             }
@@ -186,10 +187,10 @@ pub(super) fn len_of(i: &mut Interp, o: &Gc) -> Result<usize, Value> {
 #[inline]
 pub(super) fn checked_len_of(i: &mut Interp, o: &Gc) -> Result<usize, Value> {
     let len = len_of(i, o)?;
-    if len > MAX_ARRAY_OP_LEN {
+    if len > MAX_ARRAY_OP_LEN as u64 {
         return Err(i.make_error("RangeError", "array length exceeds engine limit"));
     }
-    Ok(len)
+    Ok(len as usize)
 }
 
 /// Set(O, "length", n, true). The fast route covers an ordinary Array with a writable `length`
@@ -261,7 +262,7 @@ fn species_is_default_array(i: &Interp, ctor: &Gc) -> bool {
 pub(super) fn species(
     i: &mut Interp,
     original: &Value,
-    len: usize,
+    len: u64,
 ) -> Result<Option<Value>, Value> {
     // Fast proof that the default route would be taken without running any user code: an
     // ordinary Array with no own `constructor`, whose prototype is the realm's Array.prototype
@@ -290,7 +291,7 @@ pub(super) fn species(
             };
             if let Some(c) = c {
                 if species_is_default_array(i, &c) {
-                    if len as u64 > 4294967295 {
+                    if len > 4294967295 {
                         return Err(i.make_error("RangeError", "invalid array length"));
                     }
                     return Ok(None);
@@ -308,14 +309,14 @@ pub(super) struct Out {
     /// The materialized result (species-constructed, or after a hole forced the sparse form).
     slow: Option<Value>,
     /// The length ArraySpeciesCreate gave the result.
-    init_len: usize,
+    init_len: u64,
 }
 
 impl Out {
     /// For a [`species`] outcome.
-    pub(super) fn new(custom: Option<Value>, init_len: usize) -> Out {
+    pub(super) fn new(custom: Option<Value>, init_len: u64) -> Out {
         Out {
-            fast: Vec::with_capacity(init_len.min(4096)),
+            fast: Vec::with_capacity(init_len.min(4096) as usize),
             slow: custom,
             init_len,
         }
@@ -323,8 +324,8 @@ impl Out {
 
     /// CreateDataPropertyOrThrow(A, k, v).
     #[inline]
-    pub(super) fn put(&mut self, i: &mut Interp, k: usize, v: Value) -> Result<(), Value> {
-        if self.slow.is_none() && k == self.fast.len() {
+    pub(super) fn put(&mut self, i: &mut Interp, k: u64, v: Value) -> Result<(), Value> {
+        if self.slow.is_none() && k == self.fast.len() as u64 {
             ab(i.check_grow(&self.fast))?;
             crate::value::push_value(&mut self.fast, v);
             return Ok(());
@@ -346,8 +347,8 @@ impl Out {
     /// still the unobservable fast vector and `k` its frontier. Returns how many elements were
     /// copied; the caller continues per index from there.
     #[inline]
-    pub(super) fn put_run(&mut self, k: usize, o: &Gc, from: usize, end: usize) -> usize {
-        if self.slow.is_some() || k != self.fast.len() {
+    pub(super) fn put_run(&mut self, k: u64, o: &Gc, from: u64, end: u64) -> u64 {
+        if self.slow.is_some() || k != self.fast.len() as u64 {
             return 0;
         }
         let (Ok(from), Ok(end)) = (u32::try_from(from), u32::try_from(end)) else {
@@ -357,14 +358,14 @@ impl Out {
         if !plain_elems(&b) {
             return 0;
         }
-        b.props.copy_dense_run(from, end, &mut self.fast) as usize
+        b.props.copy_dense_run(from, end, &mut self.fast) as u64
     }
 
     /// The finished array; `explicit_len` is a trailing Set(A, "length", n, true).
     pub(super) fn finish(
         self,
         i: &mut Interp,
-        explicit_len: Option<usize>,
+        explicit_len: Option<u64>,
     ) -> Result<Value, Value> {
         match self.slow {
             Some(r) => {
@@ -374,8 +375,8 @@ impl Out {
                 Ok(r)
             }
             None => {
-                let n = explicit_len.unwrap_or(self.init_len.max(self.fast.len()));
-                let count = self.fast.len();
+                let count = self.fast.len() as u64;
+                let n = explicit_len.unwrap_or(self.init_len.max(count));
                 let arr = i.make_array(self.fast);
                 if n != count {
                     set_length_throw(i, &arr, n as f64)?;
@@ -457,7 +458,7 @@ pub(super) fn array_filter(i: &mut Interp, this: Value, args: &[Value]) -> Resul
         }
     }
     let mut out = Out::new(custom, 0);
-    let mut to = 0usize;
+    let mut to = 0u64;
     let mut f = PreparedCall::new(i, cb, cb_this);
     let mut k = 0;
     while k < len {
@@ -486,7 +487,7 @@ fn filter_view(
     i: &mut Interp,
     o: &Gc,
     snap: std::rc::Rc<crate::split_view::SplitView>,
-    len: usize,
+    len: u64,
     cb: Value,
     cb_this: Value,
 ) -> Result<Value, Value> {
@@ -497,7 +498,7 @@ fn filter_view(
     for k in 0..len {
         let lazy = eager.is_none() && crate::split_view::is_same_view(o, &snap);
         let v = if lazy {
-            Value::Str(snap.piece(k))
+            Value::Str(snap.piece(k as usize))
         } else {
             match has_get(i, o, &ov, k)? {
                 Some(v) => v,
@@ -557,8 +558,8 @@ pub(super) fn array_reduce(
     }
     let ov = Value::Obj(o.clone());
     // Visit order as indices; `step` walks it in the method's direction.
-    let at = |s: usize| if right { len - 1 - s } else { s };
-    let mut s = 0usize;
+    let at = |s: u64| if right { len - 1 - s } else { s };
+    let mut s = 0u64;
     let mut acc = if args.len() >= 2 {
         arg(args, 1)
     } else {
@@ -687,7 +688,7 @@ pub(super) fn array_index_of(i: &mut Interp, this: Value, args: &[Value]) -> Res
     }
     let target = arg(args, 0);
     let from = match arg(args, 1) {
-        Value::Undefined => 0usize,
+        Value::Undefined => 0u64,
         v => {
             let n = ab(i.to_number(&v))?;
             if n == f64::INFINITY {
@@ -695,9 +696,9 @@ pub(super) fn array_index_of(i: &mut Interp, this: Value, args: &[Value]) -> Res
             }
             let n = if n.is_nan() { 0.0 } else { n.trunc() };
             if n >= 0.0 {
-                n.min(len as f64) as usize
+                n.min(len as f64) as u64
             } else {
-                (len as f64 + n).max(0.0) as usize
+                (len as f64 + n).max(0.0) as u64
             }
         }
     };
@@ -763,7 +764,7 @@ pub(super) fn array_last_index_of(
     };
     let ov = Value::Obj(o.clone());
     while k >= 0 {
-        if let Some(v) = has_get(i, &o, &ov, k as usize)? {
+        if let Some(v) = has_get(i, &o, &ov, k as u64)? {
             if i.strict_equals(&v, &target) {
                 return Ok(Value::Num(k as f64));
             }
@@ -797,14 +798,14 @@ pub(super) fn array_includes(i: &mut Interp, this: Value, args: &[Value]) -> Res
             }
         }
     };
-    if let Some(r) = dense_find(&o, k as usize, len as usize, |v| {
+    if let Some(r) = dense_find(&o, k as u64, len as u64, |v| {
         same_value_zero(v, &target)
     }) {
         return Ok(Value::Bool(r.is_some()));
     }
     let ov = Value::Obj(o.clone());
     while k < len {
-        let v = get_elem(i, &o, &ov, k as usize)?;
+        let v = get_elem(i, &o, &ov, k as u64)?;
         if same_value_zero(&v, &target) {
             return Ok(Value::Bool(true));
         }
@@ -872,7 +873,7 @@ fn array_join_inner(i: &mut Interp, o: Gc, args: &[Value]) -> Result<Value, Valu
         if k > 0 {
             out.push_str(&sep);
         }
-        let v = get_elem(i, &o, &ov, k)?;
+        let v = get_elem(i, &o, &ov, k as u64)?;
         push_join_part(i, &mut out, &v)?;
         if out.len() > MAX_STR_LEN {
             return Err(i.make_error("RangeError", "Invalid string length"));
@@ -888,7 +889,7 @@ fn array_join_inner(i: &mut Interp, o: Gc, args: &[Value]) -> Result<Value, Valu
 
 /// Short slices go through the generic `Out` path (its small-array allocation is already one
 /// block); longer ones clone the packed run directly.
-const INLINE_SLICE_MAX: usize = 16;
+const INLINE_SLICE_MAX: u64 = 16;
 
 pub(super) fn array_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
@@ -900,10 +901,10 @@ pub(super) fn array_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result
         Value::Undefined => len,
         v => norm_index(ab(i.to_number(&v))?, len),
     };
-    let count = (end - start).max(0) as usize;
+    let count = (end - start).max(0) as u64;
     let custom = species(i, &this, count)?;
     // A split view's slice is a view of the same source (the offsets of the sliced run).
-    if custom.is_none() && count > 0 && count >= crate::split_view::min_pieces() {
+    if custom.is_none() && count > 0 && count >= crate::split_view::min_pieces() as u64 {
         if let Some(v) = crate::split_view::view_of(&o) {
             return Ok(crate::split_view::make_view(
                 &i.array_proto,
@@ -933,16 +934,16 @@ pub(super) fn array_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result
     let mut out = Out::new(custom, count);
     let ov = Value::Obj(o.clone());
     let mut k = start;
-    let mut to = 0usize;
+    let mut to = 0u64;
     while k < end {
-        let run = out.put_run(to, &o, k as usize, end as usize);
+        let run = out.put_run(to, &o, k as u64, end as u64);
         if run != 0 {
             k += run as i64;
             to += run;
             continue;
         }
         // Preserve holes: only copy indices the source actually has (HasProperty).
-        if let Some(v) = has_get(i, &o, &ov, k as usize)? {
+        if let Some(v) = has_get(i, &o, &ov, k as u64)? {
             out.put(i, to, v)?;
         }
         k += 1;
@@ -974,19 +975,19 @@ pub(super) fn array_concat(i: &mut Interp, this: Value, args: &[Value]) -> Resul
         };
         if spreadable {
             let Value::Obj(eo) = v else { unreachable!() };
-            let len = len_of(i, eo)? as u64;
+            let len = len_of(i, eo)?;
             if n + len > 9007199254740991 {
                 return Err(i.make_error("TypeError", "concat result is too long"));
             }
             let mut k = 0;
             while k < len {
-                let run = out.put_run((n + k) as usize, eo, k as usize, len as usize);
+                let run = out.put_run(n + k, eo, k, len);
                 if run != 0 {
-                    k += run as u64;
+                    k += run;
                     continue;
                 }
-                if let Some(elem) = has_get(i, eo, v, k as usize)? {
-                    out.put(i, (n + k) as usize, elem)?;
+                if let Some(elem) = has_get(i, eo, v, k)? {
+                    out.put(i, n + k, elem)?;
                 }
                 k += 1;
             }
@@ -995,11 +996,11 @@ pub(super) fn array_concat(i: &mut Interp, this: Value, args: &[Value]) -> Resul
             if n >= 9007199254740991 {
                 return Err(i.make_error("TypeError", "concat result is too long"));
             }
-            out.put(i, n as usize, v.clone())?;
+            out.put(i, n, v.clone())?;
             n += 1;
         }
     }
-    out.finish(i, Some(n as usize))
+    out.finish(i, Some(n))
 }
 
 pub(super) fn array_splice_impl(
@@ -1029,7 +1030,7 @@ pub(super) fn array_splice_impl(
         return Err(i.make_error("TypeError", "splice result is too long"));
     }
     // The removed array (ArraySpeciesCreate) preserves holes via HasProperty.
-    let custom = species(i, &this, delete_count.max(0) as usize)?;
+    let custom = species(i, &this, delete_count.max(0) as u64)?;
     // Dense fast path: a packed array of plain elements splices its buffer directly (when it
     // grows, the new indices must not reach a prototype setter).
     let item_count = items.len() as i64;
@@ -1051,30 +1052,30 @@ pub(super) fn array_splice_impl(
             }
         }
     }
-    let mut removed = Out::new(custom, delete_count.max(0) as usize);
+    let mut removed = Out::new(custom, delete_count.max(0) as u64);
     for k in 0..delete_count {
-        if let Some(v) = has_get(i, &o, &ov, (start + k) as usize)? {
-            removed.put(i, k as usize, v)?;
+        if let Some(v) = has_get(i, &o, &ov, (start + k) as u64)? {
+            removed.put(i, k as u64, v)?;
         }
     }
-    let removed = removed.finish(i, Some(delete_count as usize))?;
+    let removed = removed.finish(i, Some(delete_count as u64))?;
     // Shift the trailing elements (preserving holes) to open or close the gap.
     if item_count < delete_count {
         for k in start..(len - delete_count) {
-            let from = (k + delete_count) as usize;
-            let to = (k + item_count) as usize;
+            let from = (k + delete_count) as u64;
+            let to = (k + item_count) as u64;
             match has_get(i, &o, &ov, from)? {
                 Some(v) => set_elem(i, &o, &ov, to, v)?,
                 None => delete_elem(i, &o, &ov, to)?,
             }
         }
         for k in ((len - delete_count + item_count)..len).rev() {
-            delete_elem(i, &o, &ov, k as usize)?;
+            delete_elem(i, &o, &ov, k as u64)?;
         }
     } else if item_count > delete_count {
         for k in ((start + 1)..=(len - delete_count)).rev() {
-            let from = (k + delete_count - 1) as usize;
-            let to = (k + item_count - 1) as usize;
+            let from = (k + delete_count - 1) as u64;
+            let to = (k + item_count - 1) as u64;
             match has_get(i, &o, &ov, from)? {
                 Some(v) => set_elem(i, &o, &ov, to, v)?,
                 None => delete_elem(i, &o, &ov, to)?,
@@ -1082,7 +1083,7 @@ pub(super) fn array_splice_impl(
         }
     }
     for (off, v) in items.iter().enumerate() {
-        set_elem(i, &o, &ov, (start + off as i64) as usize, v.clone())?;
+        set_elem(i, &o, &ov, (start + off as i64) as u64, v.clone())?;
     }
     set_len(i, &o, &ov, (len - delete_count + item_count) as f64)?;
     Ok(removed)
@@ -1123,7 +1124,7 @@ pub(super) fn array_shift(i: &mut Interp, this: Value, _args: &[Value]) -> Resul
         }
     }
     let ov = Value::Obj(o.clone());
-    let len = checked_len_of(i, &o)?;
+    let len = checked_len_of(i, &o)? as u64;
     if len == 0 {
         set_len(i, &o, &ov, 0.0)?;
         return Ok(Value::Undefined);
@@ -1161,21 +1162,21 @@ pub(super) fn array_unshift(i: &mut Interp, this: Value, args: &[Value]) -> Resu
         }
     }
     let ov = Value::Obj(o.clone());
-    let len = len_of(i, &o)? as u64;
+    let len = len_of(i, &o)?;
     let n = args.len() as u64;
     if n > 0 {
         if len + n > 9007199254740991 {
             return Err(i.make_error("TypeError", "unshift result is too long"));
         }
         for k in (0..len).rev() {
-            let (from, to) = (k as usize, (k + n) as usize);
+            let (from, to) = (k, k + n);
             match has_get(i, &o, &ov, from)? {
                 Some(v) => set_elem(i, &o, &ov, to, v)?,
                 None => delete_elem(i, &o, &ov, to)?,
             }
         }
         for (idx, a) in args.iter().enumerate() {
-            set_elem(i, &o, &ov, idx, a.clone())?;
+            set_elem(i, &o, &ov, idx as u64, a.clone())?;
         }
     }
     set_len(i, &o, &ov, (len + n) as f64)?;
@@ -1226,7 +1227,7 @@ pub(super) fn array_fill(i: &mut Interp, this: Value, args: &[Value]) -> Result<
     // per index); a generic array-like iterates lazily — its accessors typically throw or
     // the per-op caps stop runaway growth.
     if matches!(o.borrow().exotic, Exotic::Array)
-        && (end - start).max(0) as usize > MAX_ARRAY_OP_LEN
+        && (end - start).max(0) > MAX_ARRAY_OP_LEN as i64
     {
         return Err(i.make_error("RangeError", "array length exceeds engine limit"));
     }
@@ -1236,7 +1237,7 @@ pub(super) fn array_fill(i: &mut Interp, this: Value, args: &[Value]) -> Result<
         _ => start,
     };
     for k in filled..end {
-        set_elem(i, &o, &ov, k as usize, v.clone())?;
+        set_elem(i, &o, &ov, k as u64, v.clone())?;
     }
     Ok(ov)
 }
@@ -1251,7 +1252,7 @@ pub(super) fn array_at(i: &mut Interp, this: Value, args: &[Value]) -> Result<Va
         return Ok(Value::Undefined);
     }
     let ov = Value::Obj(o.clone());
-    get_elem(i, &o, &ov, idx as usize)
+    get_elem(i, &o, &ov, idx as u64)
 }
 
 pub(super) fn array_sort(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -1269,7 +1270,7 @@ pub(super) fn array_sort(i: &mut Interp, this: Value, args: &[Value]) -> Result<
     // SortIndexedProperties: read only the present indices (holes are skipped, not read).
     let mut items = Vec::with_capacity(len);
     for k in 0..len {
-        if let Some(v) = has_get(i, &o, &ov, k)? {
+        if let Some(v) = has_get(i, &o, &ov, k as u64)? {
             items.push(v);
         }
     }
@@ -1277,7 +1278,7 @@ pub(super) fn array_sort(i: &mut Interp, this: Value, args: &[Value]) -> Result<
     sort_values(i, &mut items, &cmp)?;
     // Set(O, k, v, true): a failed write (non-writable element) always throws.
     for (k, v) in items.into_iter().enumerate() {
-        set_elem(i, &o, &ov, k, v)?;
+        set_elem(i, &o, &ov, k as u64, v)?;
     }
     // Vacated trailing indices (originally holes, or beyond the present count) are deleted
     // in ascending order through [[Delete]] (a proxy's deleteProperty trap observes each).
@@ -1349,12 +1350,12 @@ pub(super) fn sort_values(
 pub(super) fn sort_by_callback(i: &mut Interp, items: &mut Vec<Value>, cmp: &Value) -> Result<(), Value> {
     let mut f = PreparedCall::new(i, cmp.clone(), Value::Undefined);
     #[cfg(feature = "compiler")]
-    if items.len() >= 6 && f.walks(i, Walk::Sort, None, items.len()) {
+    if items.len() >= 6 && f.walks(i, Walk::Sort, None, items.len() as u64) {
         let n = items.len();
         let order: Vec<Value> = (0..n).map(|k| Value::Num(k as f64)).collect();
         let (from, to) = (i.make_array(order.clone()), i.make_array(order));
         let list = i.make_array(items.clone());
-        let sorted = f.walk(i, &list, 0, n, from, to)?;
+        let sorted = f.walk(i, &list, 0, n as u64, from, to)?;
         let mut order = Vec::with_capacity(n);
         if let Value::Obj(o) = &sorted {
             o.borrow().props.copy_dense_run(0, n as u32, &mut order);
@@ -1378,11 +1379,11 @@ pub(super) fn flatten_into_out(
     i: &mut Interp,
     target: &mut Out,
     source: &Value,
-    source_len: usize,
-    start: usize,
+    source_len: u64,
+    start: u64,
     depth: i64,
     mut mapper: Option<&mut PreparedCall>,
-) -> Result<usize, Value> {
+) -> Result<u64, Value> {
     ab(i.check_native_stack())?;
     let mut target_index = start;
     let so = match source {
@@ -1407,8 +1408,7 @@ pub(super) fn flatten_into_out(
             target_index =
                 flatten_into_out(i, target, &element, el_len, target_index, depth - 1, None)?;
         } else {
-            // Compared as u64: usize is 32-bit on wasm32, where 2^53 - 1 overflows the type.
-            if target_index as u64 >= 9_007_199_254_740_991 {
+            if target_index >= 9_007_199_254_740_991 {
                 return Err(i.make_error("TypeError", "flattened array length exceeds 2^53 - 1"));
             }
             target.put(i, target_index, element)?;
