@@ -169,6 +169,27 @@ func main():
 }
 
 #[test]
+fn a_static_variable_keeps_the_type_it_declares() {
+    let src = r#"
+static var count: int = 1
+static var free = 2
+class Box:
+    static var share: float = 3
+func main():
+    print(count / 2, " ", free)
+    count = 5.5
+    print(count / 2)
+    Box.share = 5
+    print(Box.share / 2)
+    var held = Box
+    held.share = 7
+    print(Box.share / 2)
+    return
+"#;
+    assert_eq!(run_main(src), "0 2\n2\n2.5\n3.5\n");
+}
+
+#[test]
 fn typed_arithmetic_keeps_integer_and_float_rules() {
     let src = "\
 func compute(x: int, y: int, f: float, g: float):

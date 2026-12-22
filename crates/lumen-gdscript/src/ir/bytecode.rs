@@ -169,6 +169,7 @@ pub fn compile(rt: &mut Runtime, script: Script<'_>) -> Result<Compiled, String>
     lower.class_prefix = prefix;
     lower.counted = true;
     lower.packed_values = true;
+    lower.converts_statics = true;
     lower.recovers = true;
     lower.named_callables = true;
     lower.make_layouts();

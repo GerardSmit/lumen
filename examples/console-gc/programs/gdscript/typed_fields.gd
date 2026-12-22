@@ -1,3 +1,5 @@
+static var shared: int = 1
+static var plain = 2
 class Box:
 	static var count: int = 1
 	var n: int = 1
@@ -49,3 +51,8 @@ func test():
 	Box.count = 2.9
 	Box.count += 1.5
 	print(Box.count / 2)
+	shared = any(5.5)
+	print(shared / 2, " ", plain)
+	var held = any(Box)
+	held.count = 7.9
+	print(any(Box.count) + 1)

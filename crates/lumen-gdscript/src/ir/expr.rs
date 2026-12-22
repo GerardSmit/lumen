@@ -614,9 +614,7 @@ impl Lower<'_> {
                 self.load_class(c, class);
                 let key = self.access_key(&name);
                 self.b().get_field(dst, class, Const::text(&key));
-                // A store through a variable that holds the class does not convert.
-                let ir = self.ir_type(&t);
-                self.b().typed(dst, ir, false);
+                self.static_read(dst, &t);
                 Ok(t)
             }
             Name::Class(c) => {
@@ -665,6 +663,15 @@ impl Lower<'_> {
         let ir = self.ir_type(t);
         if !matches!(ir, lumen_vm::ir::Type::Any) {
             self.b().typed(reg, ir, true);
+        }
+    }
+
+    /// A static member holds its declared type where every store converts. Elsewhere the read converts.
+    fn static_read(&mut self, reg: Reg, t: &Ty) {
+        if self.converts_statics {
+            self.guarantee_read(reg, t);
+        } else if !matches!(self.ir_type(t), lumen_vm::ir::Type::Any) {
+            self.guarantee(reg, t);
         }
     }
 
@@ -721,7 +728,9 @@ impl Lower<'_> {
             self.load_class(c, class);
             let key = self.access_key(name);
             self.b().get_field(dst, class, Const::text(&key));
-            return Ok(self.static_member_ty(c, name));
+            let t = self.static_member_ty(c, name);
+            self.static_read(dst, &t);
+            return Ok(t);
         }
         let (ro, to) = self.expr(obj)?;
         self.b().get_field(dst, ro, Const::text(name));

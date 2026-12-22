@@ -85,6 +85,9 @@ pub struct Lower<'r> {
     pub counted: bool,
     /// Packed arrays are values of their own, made by their constructors, and not lists.
     pub packed_values: bool,
+    /// Every store to a static member converts to the type it declares, also one through a variable
+    /// that holds the class.
+    pub converts_statics: bool,
     /// A function that fails returns null to its caller, as the end of its body does.
     pub recovers: bool,
     /// The native modules the functions name, by the name of their global.
@@ -166,6 +169,7 @@ impl<'r> Lower<'r> {
             class_prefix: "@c".into(),
             counted: false,
             packed_values: false,
+            converts_statics: false,
             recovers: false,
             named_callables: false,
             used_modules: Vec::new(),
