@@ -1,0 +1,153 @@
+{
+  "version": "v34",
+  "guest": "v33",
+  "tests": {
+    "passed": 314,
+    "ignored": 0,
+    "filtered": 160
+  },
+  "native_test": {
+    "passed": 1,
+    "ignored": 0,
+    "filtered": 6
+  },
+  "binding_ms": {
+    "object": "3f1a4cf72d10e2ab9e2fad886f7fd0820f42f5be5c2277d6af8de7a55b1e339e",
+    "input": "3c5fd6b8678d1301ba5239f00ffd93211509bdddf93ccdc155eb230d1909c4c6",
+    "signature": "ab33402a14585c5611a70fac74defff81ad9060059756a648fba3149e6eaa553",
+    "archives": {
+      "v33": "9b94663bb97d6f11ec5b3079f4d159124647fe1e6d9b10c24c6c4fb3fe471cec",
+      "v34": "362622a9a8f0a67143d529271ffcbd0396c5f9642b76e4f9c92977a9231dad5b"
+    },
+    "samples": {
+      "v33": [
+        {
+          "ordered": 10,
+          "reordered": 11,
+          "inherited": 42,
+          "accessor": 55,
+          "produced": 27
+        },
+        {
+          "ordered": 11,
+          "reordered": 11,
+          "inherited": 41,
+          "accessor": 55,
+          "produced": 28
+        },
+        {
+          "ordered": 11,
+          "reordered": 10,
+          "inherited": 43,
+          "accessor": 55,
+          "produced": 28
+        },
+        {
+          "ordered": 11,
+          "reordered": 11,
+          "inherited": 43,
+          "accessor": 55,
+          "produced": 26
+        },
+        {
+          "ordered": 11,
+          "reordered": 11,
+          "inherited": 43,
+          "accessor": 55,
+          "produced": 27
+        },
+        {
+          "ordered": 12,
+          "reordered": 11,
+          "inherited": 43,
+          "accessor": 55,
+          "produced": 28
+        }
+      ],
+      "v34": [
+        {
+          "ordered": 10,
+          "reordered": 9,
+          "inherited": 40,
+          "accessor": 52,
+          "produced": 23
+        },
+        {
+          "ordered": 9,
+          "reordered": 11,
+          "inherited": 40,
+          "accessor": 50,
+          "produced": 23
+        },
+        {
+          "ordered": 9,
+          "reordered": 10,
+          "inherited": 40,
+          "accessor": 51,
+          "produced": 24
+        },
+        {
+          "ordered": 10,
+          "reordered": 10,
+          "inherited": 39,
+          "accessor": 51,
+          "produced": 24
+        },
+        {
+          "ordered": 14,
+          "reordered": 10,
+          "inherited": 41,
+          "accessor": 52,
+          "produced": 24
+        },
+        {
+          "ordered": 10,
+          "reordered": 9,
+          "inherited": 42,
+          "accessor": 52,
+          "produced": 24
+        }
+      ]
+    },
+    "medians": {
+      "v33": {
+        "ordered": 11.0,
+        "reordered": 11.0,
+        "inherited": 43.0,
+        "accessor": 55.0,
+        "produced": 27.5
+      },
+      "v34": {
+        "ordered": 10.0,
+        "reordered": 10.0,
+        "inherited": 40.0,
+        "accessor": 51.5,
+        "produced": 24.0
+      }
+    }
+  },
+  "village": {
+    "input_sha256": "7c7dceff6c1d7c959a3e7f1632fe2f8352a6552e913b839d0e30f7776b23503d",
+    "object_sha256": "4b4cbbf2b5180e984ec51c3c7b036696107e983edc58e199423aaf39cfe7bd10",
+    "executable_sha256": "6643d8e517b40c83e6e33efd81093d96ce39407cee367436da3ef250a133063a",
+    "state_sha256": "3726d5ef813b3ab63f2b76bd392e090602d3ffc3c284fd98fb2cec07abb14af5",
+    "single_run_ms": {
+      "generated": 350,
+      "construction": 116,
+      "production": 287
+    }
+  },
+  "scene": {
+    "input_sha256": "cedf646d9307beae5505feebb0d0d136438ee7fb357af8e49b5e0aa3527a60b7",
+    "object_sha256": "951b9e285654dd64861c08c7875033de001e174050786aee0bdf18ef0d649eeb",
+    "executable_sha256": "d72ca6d85b002bb3d08eba4bb879765d139bc54cd04fa6101c0ae9b93a241f46",
+    "state_sha256": "a6d7d5b64821e8d6ba3bebae88c564a45573664d4a06526fcc0cf0db5749eca8",
+    "single_run_ms": {
+      "generated": 344,
+      "construction": 117,
+      "production": 296,
+      "firstDraw": 2236,
+      "frames60": 165
+    }
+  }
+}

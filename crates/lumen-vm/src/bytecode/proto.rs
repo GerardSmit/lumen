@@ -20,7 +20,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use super::insn::{self, decode, Insn, Insns, D_MAX, D_MIN, E_MAX, E_MIN};
-use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
+use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::debug::{Code, DebugInfo, LocalVar, UpvalName};
 use super::Lang;
 #[cfg(feature = "jit")]
@@ -30,7 +30,7 @@ use crate::exec::IcPages;
 
 /// Cache ways per IC slot: slot `s` owns cells `s * IC_WAYS .. (s + 1) * IC_WAYS` of
 /// [`Proto::ics`].
-pub const IC_WAYS: usize = 4;
+pub const IC_WAYS: usize = 8;
 
 /// The most registers a frame can have ([`Proto::max_stack`]).
 pub const MAX_REGS: usize = u16::MAX as usize;
@@ -570,15 +570,22 @@ fn verify<L: Lang>(
     let mut starts = vec![0u64; code.len().div_ceil(64)];
     let mut max: usize = reserve as usize;
     let mut targets: Vec<(usize, usize)> = Vec::new();
+    // How far `Raise` moved register 0, by instruction: a branch stays at one height.
+    let mut raised = 0usize;
+    let mut heights: Vec<(usize, usize)> = Vec::new();
     let mut pc = 0;
     let mut last_term = false;
     while pc < code.len() {
         let err = |msg: String| VerifyError { pc, msg };
         let i = decode::<L>(code, pc).ok_or_else(|| err(format!("bad instruction {:#x}", code[pc])))?;
         starts[pc / 64] |= 1 << (pc % 64);
+        if raised != 0 {
+            heights.push((pc, raised));
+        }
         let next = pc + i.len as usize;
         last_term = false;
-        let mut reg = |r: usize| max = max.max(r + 1);
+        let shift = raised;
+        let mut reg = |r: usize| max = max.max(r + shift + 1);
         let k = |x: usize| {
             if x < nconsts {
                 Ok(())
@@ -595,7 +602,7 @@ fn verify<L: Lang>(
         };
         let Some(op) = i.op() else {
             if let Some(registers) = ext_regs {
-                max = max.max(registers(&i));
+                max = max.max(registers(&i) + shift);
             }
             pc = next;
             continue;
@@ -725,10 +732,24 @@ fn verify<L: Lang>(
                 }
                 targets.push((pc, i.target(pc).ok_or_else(|| err("branch before 0".into()))?));
             }
+            Op::IterNext => {
+                reg(a);
+                reg(b + 1);
+                reg(c);
+            }
+            Op::JumpIfNil => {
+                reg(a);
+                if i.aux & !(NIL_NULL | CMP_NEGATE) != 0 {
+                    return Err(err("bad nil test aux".into()));
+                }
+                targets.push((pc, i.target(pc).ok_or_else(|| err("branch before 0".into()))?));
+            }
             Op::MoveFrom | Op::MoveTo => {
                 reg(a);
                 reg(i.aux as usize);
             }
+            Op::Raise => raised = raised.checked_add(i.aux as usize).filter(|&r| r < MAX_REGS).ok_or_else(|| err("raised too far".into()))?,
+            Op::Lower => raised = raised.checked_sub(i.aux as usize).ok_or_else(|| err("lowered below the frame".into()))?,
             Op::Call | Op::CallWide | Op::Yield => {
                 reg(a);
                 if op == Op::CallWide {
@@ -743,6 +764,7 @@ fn verify<L: Lang>(
                     reg(a + c - 2);
                 }
             }
+            Op::TailCall | Op::Return if shift != 0 => return Err(err("a frame that leaves while raised".into())),
             Op::TailCall => {
                 reg(a);
                 if c != 0 {
@@ -773,18 +795,25 @@ fn verify<L: Lang>(
         }
         pc = next;
     }
-    if !last_term {
+    if !last_term || raised != 0 {
         return Err(VerifyError {
             pc: code.len(),
-            msg: "code can run past its end".into(),
+            msg: if raised != 0 { "code ends raised".into() } else { "code can run past its end".into() },
         });
     }
     let is_start = |t: usize| starts.get(t / 64).is_some_and(|w| w >> (t % 64) & 1 != 0);
+    let height = |at: usize| heights.binary_search_by_key(&at, |&(pc, _)| pc).map_or(0, |k| heights[k].1);
     for (from, t) in targets {
         if !is_start(t) {
             return Err(VerifyError {
                 pc: from,
                 msg: format!("branch to {t}, not an instruction"),
+            });
+        }
+        if height(from) != height(t) {
+            return Err(VerifyError {
+                pc: from,
+                msg: format!("branch to {t} at another height of the frame"),
             });
         }
     }

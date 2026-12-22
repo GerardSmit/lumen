@@ -25,7 +25,7 @@ pub use strcore::{
     views_can_compact, ViewRegistry,
 };
 pub use strcore::{
-    StrCore, ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS,
+    raw_eq, StrCore, ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS,
     CONS_LAYER_BITS, CONS_MIN, DATA_OFFSET, LEN_OFFSET, ROOT, STRONG_OFFSET, STRONG_STICKY, VIEW,
     VIEW_MIN, VIEW_OFF_OFFSET, VIEW_ROOT_OFFSET,
 };

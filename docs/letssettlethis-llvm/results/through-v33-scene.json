@@ -1,0 +1,241 @@
+{
+  "started": "2026-12-20T07:08:35.533Z",
+  "finished": "2026-12-20T07:09:37.323Z",
+  "node": "v24.12.0",
+  "cpu": "AMD Ryzen 9 5900X 12-Core Processor            ",
+  "logicalCpus": 24,
+  "reference": "a6d7d5b64821e8d6ba3bebae88c564a45573664d4a06526fcc0cf0db5749eca8",
+  "stateBytes": 2913470,
+  "checks": 21,
+  "labels": [
+    "node",
+    "v31",
+    "v33"
+  ],
+  "hashes": {
+    "node": "cedf646d9307beae5505feebb0d0d136438ee7fb357af8e49b5e0aa3527a60b7",
+    "v31": "97d5aae88997d2049b62d5ec27503939253da90fd08df5e9e62096556803162c",
+    "v33": "16743e42a9af58a61c40517a761a09fee2aa9cd987a35544fec4f54397a8fc65"
+  },
+  "runs": 6,
+  "medians": {
+    "node": {
+      "generated": 65.5,
+      "construction": 18,
+      "production": 27.5,
+      "firstDraw": 486,
+      "frames60": 25,
+      "phaseMs": 621.5,
+      "wallMs": 819,
+      "cpuBusyPct": 20.950000000000003
+    },
+    "v31": {
+      "generated": 364,
+      "construction": 113,
+      "production": 273.5,
+      "firstDraw": 2434.5,
+      "frames60": 213,
+      "phaseMs": 3400,
+      "wallMs": 4127,
+      "cpuBusyPct": 18.25
+    },
+    "v33": {
+      "generated": 348,
+      "construction": 114.5,
+      "production": 285,
+      "firstDraw": 2216,
+      "frames60": 167,
+      "phaseMs": 3127,
+      "wallMs": 3800.5,
+      "cpuBusyPct": 17.85
+    }
+  },
+  "samples": {
+    "node": [
+      {
+        "generated": 63,
+        "construction": 18,
+        "production": 27,
+        "firstDraw": 487,
+        "frames60": 25,
+        "phaseMs": 620,
+        "wallMs": 820,
+        "cpuBusyPct": 18.6
+      },
+      {
+        "generated": 68,
+        "construction": 25,
+        "production": 35,
+        "firstDraw": 499,
+        "frames60": 26,
+        "phaseMs": 653,
+        "wallMs": 857,
+        "cpuBusyPct": 31
+      },
+      {
+        "generated": 65,
+        "construction": 18,
+        "production": 28,
+        "firstDraw": 505,
+        "frames60": 25,
+        "phaseMs": 641,
+        "wallMs": 837,
+        "cpuBusyPct": 20.3
+      },
+      {
+        "generated": 67,
+        "construction": 17,
+        "production": 27,
+        "firstDraw": 479,
+        "frames60": 25,
+        "phaseMs": 615,
+        "wallMs": 816,
+        "cpuBusyPct": 21.6
+      },
+      {
+        "generated": 66,
+        "construction": 18,
+        "production": 28,
+        "firstDraw": 485,
+        "frames60": 26,
+        "phaseMs": 623,
+        "wallMs": 818,
+        "cpuBusyPct": 24
+      },
+      {
+        "generated": 61,
+        "construction": 16,
+        "production": 27,
+        "firstDraw": 472,
+        "frames60": 23,
+        "phaseMs": 599,
+        "wallMs": 794,
+        "cpuBusyPct": 13.6
+      }
+    ],
+    "v31": [
+      {
+        "generated": 366,
+        "construction": 113,
+        "production": 271,
+        "firstDraw": 2448,
+        "frames60": 213,
+        "phaseMs": 3411,
+        "wallMs": 4137,
+        "cpuBusyPct": 21.3
+      },
+      {
+        "generated": 377,
+        "construction": 117,
+        "production": 277,
+        "firstDraw": 2447,
+        "frames60": 211,
+        "phaseMs": 3429,
+        "wallMs": 4157,
+        "cpuBusyPct": 19.4
+      },
+      {
+        "generated": 358,
+        "construction": 113,
+        "production": 273,
+        "firstDraw": 2422,
+        "frames60": 223,
+        "phaseMs": 3389,
+        "wallMs": 4117,
+        "cpuBusyPct": 18.9
+      },
+      {
+        "generated": 367,
+        "construction": 109,
+        "production": 274,
+        "firstDraw": 2416,
+        "frames60": 213,
+        "phaseMs": 3379,
+        "wallMs": 4106,
+        "cpuBusyPct": 16.8
+      },
+      {
+        "generated": 362,
+        "construction": 113,
+        "production": 283,
+        "firstDraw": 2453,
+        "frames60": 219,
+        "phaseMs": 3430,
+        "wallMs": 4166,
+        "cpuBusyPct": 17.6
+      },
+      {
+        "generated": 350,
+        "construction": 108,
+        "production": 267,
+        "firstDraw": 2362,
+        "frames60": 203,
+        "phaseMs": 3290,
+        "wallMs": 3983,
+        "cpuBusyPct": 7.9
+      }
+    ],
+    "v33": [
+      {
+        "generated": 348,
+        "construction": 116,
+        "production": 281,
+        "firstDraw": 2215,
+        "frames60": 168,
+        "phaseMs": 3128,
+        "wallMs": 3803,
+        "cpuBusyPct": 17.7
+      },
+      {
+        "generated": 348,
+        "construction": 117,
+        "production": 289,
+        "firstDraw": 2210,
+        "frames60": 168,
+        "phaseMs": 3132,
+        "wallMs": 3813,
+        "cpuBusyPct": 18.8
+      },
+      {
+        "generated": 372,
+        "construction": 120,
+        "production": 292,
+        "firstDraw": 2249,
+        "frames60": 171,
+        "phaseMs": 3204,
+        "wallMs": 3890,
+        "cpuBusyPct": 19.8
+      },
+      {
+        "generated": 344,
+        "construction": 113,
+        "production": 284,
+        "firstDraw": 2219,
+        "frames60": 166,
+        "phaseMs": 3126,
+        "wallMs": 3798,
+        "cpuBusyPct": 18
+      },
+      {
+        "generated": 342,
+        "construction": 113,
+        "production": 286,
+        "firstDraw": 2217,
+        "frames60": 166,
+        "phaseMs": 3124,
+        "wallMs": 3793,
+        "cpuBusyPct": 14.7
+      },
+      {
+        "generated": 355,
+        "construction": 111,
+        "production": 273,
+        "firstDraw": 2159,
+        "frames60": 157,
+        "phaseMs": 3055,
+        "wallMs": 3731,
+        "cpuBusyPct": 9.2
+      }
+    ]
+  }
+}

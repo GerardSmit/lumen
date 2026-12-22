@@ -286,6 +286,7 @@ lookups are the point: a handheld with a slow processor and a few megabytes pays
 | `Function.param_types` | What every caller passes. The parameters have these types at entry, with nothing checked. Missing entries are `Any`, and the list may not be longer than `params` |
 | `Function.result` | What the function returns first |
 | `b.typed(reg, ty, proven)` | From here on `reg` has type `ty`. With `proven` the language guarantees it and the operation costs nothing. Without it the operation checks and raises `TYPE`: the tag for a number or bool, the payload for `Text`, and the class for `Object` |
+| `b.expect(reg, ty)`, `Function.expects` | The source says that `reg` holds a `ty` here, and nothing promises it: an annotation the language never checks. Only a hint. A value of another type is no error and changes nothing the program does |
 
 `ir::infer::module` carries these types through the function (see its header). Lowering reads them from
 there and does not analyze again. An operation whose operands have a known type leaves out the tests it
@@ -293,6 +294,14 @@ otherwise makes: arithmetic and comparisons on two `Num`, `Int` or `Int32` regis
 between known types, branches, the choice of an index. Integers still go to the service when they
 overflow, which applies the rules of the module. Where a result is stored over a register that may hold a
 reference, that reference is released first.
+
+**Expected types.** Never write an annotation that a caller can break as `param_types` or as a `proven` type:
+those are taken without a test, and an unproven `Typed` raises. `Function.expects` holds what the source only
+claims, for parameters and for any other register, each at the instruction before which it holds. Native
+output tests it once and knows it from there on (see `ir/specialize.rs` below); bytecode output does not read
+it. Only types that a tag tells can be tested, so not `Object`. A frontend writes down every expectation it
+has and does not weigh them. It leaves out what the source itself allows to be something else, such as an
+optional parameter without a default.
 
 **Layouts.** `Module.layouts` lists the classes whose fields are known. A `Layout` has a name, an optional base
 and fields with their types. `verify.rs` requires that a base comes before what extends it (so there is no
@@ -524,6 +533,22 @@ elsewhere (a branch target or a handler), and writes of registers that a debugge
 | Typed forms | `Binary` of `Add` or `Sub` with a small whole constant on an `Int`, `Int32` or `Num` of the same kind is `Op::Increment`. `Truth` of a `Bool` and `Convert` to its own type are `Copy` |
 | Dead operations | An operation without effects whose results are never read goes. Only constants, copies, closures and cells, and arithmetic, comparison and conversion on operands whose types make them unable to fail |
 
+`ir/specialize.rs` uses what functions expect. `Module::declare` runs it for native output. The code of a
+function becomes two copies on the same registers: the first one compares `TagOf` of the register with the tag
+of the expected type, which is all `infer` needs to know the type from there on, and the second one is the code
+as it was. A failed test continues at the same instruction of the second copy, so nothing runs twice, no value
+changes and nothing is raised. There are two bodies at most, however many types are expected, and a function
+that gains nothing keeps its code:
+
+- A test is made only when it saves at least two tests of the operations behind it. Operations in a loop count
+  four times, except those on numbers, which a loop keeps in machine registers anyway. A comparison of two
+  unknown values for equality is worth a call of the runtime once one of them is a text.
+- Expectations in a loop, inside a guarded region and where open values wait for the next operation are not
+  tested.
+- Functions of more than 400 instructions, module bodies, generators and asynchronous functions, and functions
+  that create closures, cells or classes keep one body.
+- A function that may only handle numbers is left to its numeric twin, which tests its arguments itself.
+
 `twin.rs` and the typed body use the number rules of `infer` (`const_type`, `arith_type`, `comparable`,
 `converts`, `counter_type`) and its `mentions`. They still run their own guarded analysis for what must be
 checked at run time.
@@ -579,6 +604,8 @@ Only source text that first exists while the program runs: `eval(input)`, `new F
 |---|---|
 | Rules of functions and operations in bytecode output | LLVM output follows them. `ir/encode.rs` produces bytecode, which has one set of rules, so a module with several sets cannot go there yet |
 | Types in the numeric twin and the typed body | They share the number rules of `infer` but still find what registers hold by their own guarded analysis (`Act`, `Kind`, speculation on unknown arguments). `infer::Types` does not carry what must be checked at run time |
+| More frontends say what they expect | Only the annotations of TypeScript arrive as `expects`. Annotations of Python and types of Luau that nothing checks can use the same field |
+| Expected types in the numeric twin | `twin.rs` takes a test of a tag for an operation it cannot do, so `ir/specialize.rs` leaves functions that may only handle numbers alone. Where the kind of a register is known, the twin could follow the branch |
 | Layouts for non-tables and enumeration flags | `UseLayout` takes a table class. A property made non-enumerable stays visible when its name is in a layout |
 | Frontends use the signature | The bytecode importers still write defaults and named parameters out themselves; they should fill `defaults`, `names`, `only_*` and `marks_missing` instead |
 | Switch frontends to `ir::encode` | Luau, Pascal, GDScript and Python write their bytecode only through it; their old compilers are deleted, and Python writes each function when it first runs. JS runs scripts, modules and `new Function` through it; a script whose function runs `eval` of text made at run time still goes to the tree-walker |

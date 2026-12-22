@@ -17,6 +17,7 @@
 //! | [`ICS`]   | the chunks' inline cache cells and the prototype epoch                      |
 //! | [`SCOPE`] | environments: `Env` words, scopes' borrow flags, generations, parent links  |
 //! |           | and bindings                                                                |
+//! | [`CELL`]  | the value words of variables' cells                                         |
 //!
 //! Reference counts of boxes are [`RC`]. Unmarked object accesses stay `HEAP`, which overlaps
 //! every part.
@@ -38,29 +39,53 @@ pub(super) const STR: AliasClass = AliasClass(19);
 pub(super) const ICS: AliasClass = AliasClass(20);
 /// Environments.
 pub(super) const SCOPE: AliasClass = AliasClass(21);
-/// Entries of the typed-array element window (`builtins::typedarray`).
+/// Which objects have records of typed-array elements, and those (`builtins::typedarray`).
 pub(super) const TAW: AliasClass = AliasClass(22);
 /// Header fields of a typed array's byte store.
 pub(super) const TST: AliasClass = AliasClass(23);
+/// The value words of variables' cells.
+pub(super) const CELL: AliasClass = AliasClass(25);
 /// The bytes of typed arrays; outside `HEAP`, nothing else lives there.
-pub(super) const TAB: AliasClass = AliasClass(24);
+pub(super) const TAB: AliasClass = AliasClass(28);
+
+/// The proof that packed elements hold no handles. Compiled code only ends it.
+pub(super) const PROOF: AliasClass = AliasClass(30);
+/// What making an object of values writes besides the memory it takes: their counts.
+pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC];
+/// What adding an element to an array writes.
+pub(crate) const ELEMENT_WRITES: &[AliasClass] = &[OBJ, VAL, DENSE, RC];
+/// What adding a property to an object writes, a prototype maybe.
+pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, DENSE, RC, ICS];
+/// The memo of the slots of keys.
+pub(crate) const KEY_MEMO: &[AliasClass] = &[ICS];
+/// What the start of a loop writes: the counts of its sequence and of what it replaces, which may
+/// go.
+pub(crate) const LOOP_WRITES: &[AliasClass] = &[OBJ, VAL, DENSE, RC];
 
 const _: () = {
     assert!(
-        *AliasClass::HEAP_PARTS.start() <= OBJ.0 && SCOPE.0 <= *AliasClass::HEAP_PARTS.end()
+        *AliasClass::HEAP_PARTS.start() <= OBJ.0
+            && CELL.0 <= *AliasClass::HEAP_PARTS.end()
+            && TAB.0 > *AliasClass::HEAP_PARTS.end()
     );
 };
 
+/// The emitters find an object's memory through its header, whose shape, counts and flags they
+/// test first, off the same address.
 pub(super) fn obj() -> MemFlags {
-    MemFlags::new(OBJ)
+    MemFlags::new(OBJ).stable()
 }
 
 pub(super) fn val() -> MemFlags {
-    MemFlags::new(VAL)
+    MemFlags::new(VAL).stable()
+}
+
+pub(super) fn proof() -> MemFlags {
+    MemFlags::new(PROOF)
 }
 
 pub(super) fn dense() -> MemFlags {
-    MemFlags::new(DENSE)
+    MemFlags::new(DENSE).stable()
 }
 
 pub(super) fn str() -> MemFlags {
@@ -68,7 +93,17 @@ pub(super) fn str() -> MemFlags {
 }
 
 pub(super) fn ics() -> MemFlags {
-    MemFlags::new(ICS)
+    MemFlags::new(ICS).stable()
+}
+
+/// What the engine keeps as the running function's environment and realm: a call puts them back.
+pub(super) fn own_scope() -> MemFlags {
+    MemFlags::new(SCOPE).readonly().notrap()
+}
+
+/// The parts of environments a name's lookup went by.
+pub(super) fn scope() -> MemFlags {
+    MemFlags::new(SCOPE).stable()
 }
 
 pub(super) fn rc() -> MemFlags {
@@ -76,11 +111,12 @@ pub(super) fn rc() -> MemFlags {
 }
 
 pub(super) fn taw() -> MemFlags {
-    MemFlags::new(TAW)
+    MemFlags::new(TAW).stable()
 }
 
+/// The store a record points to, which the record keeps alive.
 pub(super) fn tst() -> MemFlags {
-    MemFlags::new(TST)
+    MemFlags::new(TST).stable()
 }
 
 pub(super) fn tab() -> MemFlags {

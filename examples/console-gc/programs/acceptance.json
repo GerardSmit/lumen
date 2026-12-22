@@ -128,6 +128,10 @@
       "objects"
     ]
   },
+  "javascript/big_integer_words.js": {
+    "row": "Promote exact integers across word boundaries, observe full and truncated products, replace conversions and restart a stateful numeric call.",
+    "groups": ["numeric", "calls", "control"]
+  },
   "javascript/numbers_bigint.js": {
     "row": "Format numbers, convert and parse text, shift and divide integers, use BigInt, JSON with replacers and revivers, and stable sorts and array copies.",
     "groups": [
@@ -135,6 +139,30 @@
       "text",
       "collections"
     ]
+  },
+  "javascript/numeric_slot_reuse.js": {
+    "row": "Reuse loop slots for text and numbers, test shifts and increments, update sparse lists and carry a numeric recurrence across backedges.",
+    "groups": [
+      "numeric",
+      "text",
+      "control"
+    ]
+  },
+  "javascript/packed_numeric_views.js": {
+    "row": "Read and write views of several widths, alias shifted ranges, resize and transfer storage, and handle an odd loop length.",
+    "groups": [
+      "numeric",
+      "collections",
+      "control"
+    ]
+  },
+  "javascript/packed_ranges.js": {
+    "row": "Fill strided views, fold in order, change a length lookup and read aliased writes during iteration.",
+    "groups": ["numeric", "iteration", "collections"]
+  },
+  "javascript/stream_reductions.js": {
+    "row": "Compose generators and ordered reductions with captures, short circuits, changed methods, observable callbacks and escaped iterators.",
+    "groups": ["iteration", "calls", "suspension", "collections"]
   },
   "javascript/promises_timers.js": {
     "row": "Order immediates, intervals, microtasks and async continuations, and settle all, race, allSettled and any.",
@@ -228,6 +256,18 @@
       "collections",
       "calls",
       "numeric"
+    ]
+  },
+  "python/integer_promotion.py": {
+    "row": "Cross the signed and unsigned word boundaries, use computed large integer keys, and recover small signed results.",
+    "groups": ["numeric", "collections", "control"]
+  },
+  "python/packed_numeric_views.py": {
+    "row": "Update tracked arrays through integer indices, mix exact aliases with disjoint ranges, grow a buffer and check failed accesses.",
+    "groups": [
+      "numeric",
+      "collections",
+      "exceptions"
     ]
   },
   "python/split_mutate_catch.py": {

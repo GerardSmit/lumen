@@ -18,6 +18,9 @@ pub enum Mode {
 pub enum Cursor {
     /// The elements of a list, tuple or value, by position.
     Items { source: Value, next: usize, mode: Mode },
+    /// A live typed view. Only the owner and position survive a callback.
+    #[cfg(feature = "aot-buffer")]
+    TypedValues { source: Value, next: usize },
     /// The array part, then the hashed entries, of a table.
     Entries { source: Value, array: usize, cursor: u64, mode: Mode, size: usize },
     /// The units of a text.
@@ -56,6 +59,8 @@ impl Cursor {
         let (fixed, rest): ([Option<&Value>; 3], &[Value]) = match self {
             Self::Items { source, .. } | Self::Entries { source, .. } | Self::Units { source, .. }
             | Self::Enumerated { source, .. } => ([Some(source), None, None], &[]),
+            #[cfg(feature = "aot-buffer")]
+            Self::TypedValues { source, .. } => ([Some(source), None, None], &[]),
             Self::Driven { function, state, control } => ([Some(function), Some(state), Some(control)], &[]),
             Self::Hooked { object, done, value } => ([Some(object), Some(done), Some(value)], &[]),
             Self::Mapped { function, sources } => ([Some(function), None, None], sources.as_slice()),
@@ -74,6 +79,42 @@ pub(super) enum Yield {
     One(Value),
     Pair(Value, Value),
     Many(Vec<Value>),
+}
+
+/// A private cursor owns its source in the iterator register. Closing or
+/// exhausting it releases that owner even if the register is never reused.
+const ITEMS_DONE: Value = Value::plain(Word { tag: abi::NIL, aux: abi::FRAME_ITEMS, bits: 0 });
+
+fn frame_items(word: Word) -> bool {
+    matches!(word.tag, abi::REF | abi::NIL) && word.aux == abi::FRAME_ITEMS
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    Shared,
+    Items,
+    #[cfg(feature = "aot-buffer")]
+    Views,
+}
+
+fn owner(v: &Value) -> Value {
+    let mut pinned = v.clone();
+    pinned.0.aux = abi::FRAME_ITEMS;
+    pinned
+}
+
+/// The same positioning and hole rules for boxed and register cursors.
+fn item_from(source: &Value, from: usize, mode: Mode) -> Option<(usize, Value)> {
+    source.read_table(|t| {
+        let skip = mode != Mode::Values || t.kind != abi::LIST;
+        let mut i = from;
+        loop {
+            let v = t.items.get(i)?;
+            if v.tag() != abi::HOLE { return Some((i, v.clone())); }
+            if !skip { return Some((i, Value::NIL)); }
+            i += 1;
+        }
+    })?
 }
 
 fn on_cursor<T>(v: &Value, f: impl FnOnce(&mut Cursor) -> T) -> Option<T> {
@@ -103,7 +144,7 @@ impl Context {
             _ => {
                 let rules = self.rules();
                 match kind {
-                    abi::LIST | abi::TUPLE | abi::VALUE if rules.has(Rules::ITERATES_PAIRS) => Mode::Pairs,
+                    abi::LIST | abi::TUPLE | abi::VALUE if !rules.item_values(mode) => Mode::Pairs,
                     abi::LIST | abi::TUPLE | abi::VALUE | abi::SET => Mode::Values,
                     _ if rules.has(Rules::ITERATES_KEYS) => Mode::Keys,
                     _ => Mode::Pairs,
@@ -114,10 +155,35 @@ impl Context {
 
     /// An iterator over a value. `mode` is 0 values, 1 keys, 2 pairs, 3 the language default.
     pub fn iterate(&self, v: &Value, mode: u32) -> Res<Value> {
-        self.t_iterate(v, mode, 0)
+        self.t_iterate(v, mode, 0, Frame::Shared)
     }
 
-    fn t_iterate(&self, v: &Value, mode: u32, depth: u32) -> Res<Value> {
+    /// The compiler reserves three scratch words when only Next and
+    /// result-free CloseIterator can observe this iterator. Older callers
+    /// request just the range optimization, with zero aux in all three.
+    pub(super) fn t_iterate_reg(&self, r: &Regs, dst: u32, src: u32, scratch: u32, mode: u32) -> Res<()> {
+        let frame = match scratch.checked_sub(1).map(|at| r.word(at)) {
+            Some(Word { tag: abi::NIL | abi::INT, aux: abi::FRAME_ITEMS, .. }) => Frame::Items,
+            #[cfg(feature = "aot-buffer")]
+            Some(Word { tag: abi::NIL | abi::INT, aux: abi::FRAME_VIEWS, .. }) => Frame::Views,
+            _ => Frame::Shared,
+        };
+        let iterator = self.t_iterate(&r.get(src), mode, 0, frame)?;
+        r.set(dst, iterator);
+        if scratch != 0 {
+            if frame != Frame::Shared {
+                r.set(scratch - 1, Value::int(0));
+                if frame_items(r.word(dst)) { return Ok(()); }
+            }
+            if let Some(range) = r.peek(dst, |it| self.t_take_range(it)) {
+                for (i, n) in range.into_iter().enumerate() { r.set(scratch - 1 + i as u32, Value::int(n)); }
+                r.set(dst, Value::HOLE);
+            }
+        }
+        Ok(())
+    }
+
+    fn t_iterate(&self, v: &Value, mode: u32, depth: u32, frame: Frame) -> Res<Value> {
         if depth > 16 { return self.raise(abi::STACK_LIMIT); }
         if on_cursor(v, |_| ()).is_some() { return Ok(v.clone()); }
         #[cfg(feature = "aot-fiber")]
@@ -127,17 +193,29 @@ impl Context {
             if let Some(h) = self.hook(v, Hook::Iterate) {
                 let made = self.call_value(&h, vec![v.clone()])?;
                 if made.same(v) { return self.t_new_hooked(v); }
-                return self.t_iterate(&made, 3, depth + 1);
+                return self.t_iterate(&made, 3, depth + 1, Frame::Shared);
             }
             if self.hook(v, Hook::Next).is_some() { return self.t_new_hooked(v); }
             if kind == abi::OBJECT && rules.has(Rules::FIELD_ROLES) && self.hook(v, Hook::GetIndex).is_some() {
-                if let Some(made) = self.t_sequence_iterator(v)? { return self.t_iterate(&made, 3, depth + 1); }
+                if let Some(made) = self.t_sequence_iterator(v)? { return self.t_iterate(&made, 3, depth + 1, Frame::Shared); }
             }
-            if let Some(inner) = self.unboxed(v) { return self.t_iterate(&inner, mode, depth + 1); }
+            if let Some(inner) = self.unboxed(v) { return self.t_iterate(&inner, mode, depth + 1, Frame::Shared); }
+            // Only a new, ordinary Items cursor. An existing cursor or one
+            // supplied by a hook can have aliases and keeps its identity.
+            if frame != Frame::Shared && matches!(kind, abi::LIST | abi::TUPLE) && self.t_mode(kind, mode) == Mode::Values {
+                return Ok(owner(v));
+            }
             return self.t_iterate_table(v, kind, mode);
         }
         #[cfg(feature = "aot-buffer")]
-        if let Some(items) = self.typed_items(v) { return self.iterate(&items?, mode); }
+        if let Some(info) = self.typed_info(v) {
+            if info.lenient() && rules.has(Rules::ITERATOR_RECORDS) && self.t_mode(abi::LIST, mode) == Mode::Values {
+                self.typed_iterator_len(&info)?;
+                if frame == Frame::Views { return Ok(owner(v)); }
+                return self.t_new_cursor(Cursor::TypedValues { source: v.clone(), next: 0 });
+            }
+            return self.t_iterate(&self.typed_list(&info)?, mode, depth + 1, frame);
+        }
         #[cfg(feature = "aot-buffer")]
         if let Some(items) = self.frozen_items(v) { return self.iterate(&items?, mode); }
         if v.is_text() {
@@ -162,10 +240,28 @@ impl Context {
 
     /// An iterator over the own elements of a value. An object's own way to iterate plays no part.
     pub(in crate::managed::dynamic) fn iterate_own(&self, v: &Value, mode: u32) -> Res<Value> {
+        #[cfg(feature = "aot-buffer")]
+        if let Some(info) = self.typed_info(v).filter(|i| i.text_indices(self.rules())) {
+            let items = self.t_view_properties(v, &info, self.t_mode(abi::LIST, mode), false)?;
+            return self.t_new_cursor(Cursor::Buffer { items, next: 0 });
+        }
         match self.t_shape(v) {
             Some((kind @ (abi::OBJECT | abi::CLASS), _)) if self.unboxed(v).is_none() => self.t_iterate_table(v, kind, mode),
             _ => self.iterate(v, mode),
         }
+    }
+
+    /// Small integral doubles and both signs of zero share integer hash
+    /// keys. Reconstruct the public Number only in hosts that requested
+    /// that representation. A wide integer must still look itself up.
+    fn collection_key(&self, key: Value) -> Value {
+        let rules = self.rules();
+        if key.tag() == abi::INT && rules.has(Rules::NUMERIC_KEYS_UNIFY) && rules.has(Rules::DOUBLE_NUMBERS) {
+            let n = key.word().bits as i64;
+            let number = crate::managed::dynamic::library::int_out(self, n);
+            if number.as_index() == Some(n) { return number; }
+        }
+        key
     }
 
     /// The entry after `key` in the order a cursor of pairs visits a map, found without walking
@@ -201,16 +297,174 @@ impl Context {
             None => None,
             Some(None) => return self.detail(abi::DOMAIN, "invalid key to 'next'"),
             Some(Some(None)) => Some(None),
-            Some(Some(Some((k, Prop::Plain(v))))) => Some(Some((k, v))),
+            Some(Some(Some((k, Prop::Plain(v))))) => Some(Some((self.collection_key(k), v))),
             Some(Some(Some((_, Prop::Getset(_))))) => None,
         })
+    }
+
+    /// Snapshot names only. Release the table borrow before sorting keys or invoking a getter.
+    pub(in crate::managed::dynamic) fn t_field_keys(&self, v: &Value, all: bool) -> Res<Vec<Value>> {
+        let keys = v.read_table(|t| {
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(t.entries()).ok()?;
+            if all { keys.extend(t.every_key().cloned()); } else { keys.extend(t.first_keys().cloned()); }
+            Some(keys)
+        });
+        match keys {
+            Some(Some(keys)) => Ok(keys),
+            Some(None) => self.exhausted(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Indexed properties precede the view's own string names. Element
+    /// iteration is independent of these fields, even when they have getters.
+    #[cfg(feature = "aot-buffer")]
+    fn t_view_properties(&self, v: &Value, info: &super::super::typed::Info, mode: Mode, all: bool) -> Res<Vec<Value>> {
+        let mut out = Vec::new();
+        let count = self.typed_count(info);
+        reserve_keys(self, &mut out, count)?;
+        for i in 0..count {
+            out.push(match mode {
+                Mode::Keys => self.t_key(i, 0)?,
+                Mode::Values => self.typed_read(info, i)?,
+                Mode::Pairs => self.t_tuple(&[self.t_key(i, 0)?, self.typed_read(info, i)?])?,
+            });
+        }
+        if let Some(fields) = self.typed_fields(v) {
+            let names = self.t_field_keys(&fields, all)?;
+            let keys = self.t_ordered_keys(&names)?.unwrap_or(names);
+            reserve_keys(self, &mut out, keys.len())?;
+            for key in keys {
+                if mode == Mode::Keys {
+                    out.push(key);
+                    continue;
+                }
+                // A previous getter may have deleted a later property. Never
+                // substitute a value from the prototype for a missing own key.
+                if fields.read_table(|t| t.is_hidden(&key)) == Some(true) { continue; }
+                if let Some(value) = self.t_view_own(v, &key, true)? {
+                    out.push(if mode == Mode::Pairs { self.t_tuple(&[key, value])? } else { value });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reuse a complete, ordinary source layout on an empty spread target.
+    /// The fields are data, their insertion order is already the language's
+    /// order, and neither getters nor target setters run. Clone each value
+    /// into new storage. Only the immutable shape is shared.
+    fn t_spread_slots(&self, target: &Value, source: &Value) -> bool {
+        if source.same(target) || self.rules().has(Rules::NIL_REMOVES) { return false; }
+        let fixed = source.read_table(|t| {
+            if t.kind != abi::OBJECT || !t.map.is_empty() || !t.hidden.is_empty() || t.weak != 0
+                || !t.keys.is_nil() || !t.items.is_empty() { return None; }
+            let f = t.fixed.as_ref()?;
+            if !f.shape.grows() || f.slots.is_empty() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
+            for key in &f.shape.names {
+                let text = self.text_of(key)?;
+                if text.bytes().first() == Some(&0) || index_of(text.bytes()).is_some()
+                    || super::super::text::is_symbol(key) { return None; }
+            }
+            Fixed::filled(f.shape.clone(), f.slots.iter().cloned())
+        }).flatten();
+        let Some(fixed) = fixed else { return false };
+        target.add_to_table(|t| {
+            if t.kind != abi::OBJECT || !t.bare() || t.frozen() || !t.items.is_empty()
+                || t.flags & (READONLY | CLOSED | SEALED) != 0 || !t.hidden.is_empty()
+                || !t.keys.is_nil() || t.weak != 0
+                || t.fixed.as_ref().is_some_and(|f| !f.shape.grows() || !f.shape.names.is_empty()) { return None; }
+            t.use_fixed(fixed);
+            Some(())
+        }).is_some()
+    }
+
+    /// Snapshot own keys first. Recheck each descriptor and read its value
+    /// immediately before writing it. Both getters and assignment setters
+    /// can mutate later properties. With exclusions, define data properties
+    /// instead, even when the target inherits a setter.
+    pub(in crate::managed::dynamic) fn t_copy_properties(
+        &self, target: &Value, source: &Value, exclusions: Option<&[Value]>,
+    ) -> Res<()> {
+        if source.is_empty() { return Ok(()); }
+        if matches!(exclusions, Some([])) && self.t_spread_slots(target, source) { return Ok(()); }
+        let mut excluded = Vec::new();
+        if let Some(keys) = exclusions {
+            reserve_keys(self, &mut excluded, keys.len())?;
+            for key in keys { excluded.push(self.t_normal(abi::OBJECT, key)?); }
+        }
+        let skip = |key: &Value| excluded.iter().any(|k| self.identical(k, key));
+        let write = |key, value| match exclusions {
+            Some(_) => self.t_define(target, &key, value, true),
+            None => self.set(target, key, value),
+        };
+        if source.is_text() && !super::super::text::is_symbol(source) {
+            for i in 0..self.text_units(source) {
+                let key = self.t_key(i, 0)?;
+                if !skip(&key) { write(key, self.text_at(source, i)?)?; }
+            }
+            return Ok(());
+        }
+        let kind = source.table_kind();
+        let fields = match kind {
+            Some(abi::OBJECT | abi::CLASS | abi::LIST) => Some(source.clone()),
+            _ => None,
+        };
+        #[cfg(feature = "aot-buffer")]
+        let view = self.typed_info(source).filter(|i| i.text_indices(self.rules()));
+        #[cfg(feature = "aot-buffer")]
+        let fields = if view.is_some() { self.typed_fields(source) } else { fields };
+        let names = match &fields {
+            Some(table) => self.t_field_keys(table, true)?,
+            None => Vec::new(),
+        };
+        let ordered = self.t_ordered_keys(&names)?;
+        #[cfg(feature = "aot-buffer")]
+        if let Some(info) = view {
+            for i in 0..self.typed_count(&info) {
+                let key = self.t_key(i, 0)?;
+                if skip(&key) { continue; }
+                let Some(current) = self.typed_info(source) else { return self.raise(abi::TYPE) };
+                if i < self.typed_count(&current) { write(key, self.typed_read(&current, i)?)?; }
+            }
+        }
+        if kind == Some(abi::LIST) {
+            let positions = source.read_table(|t| {
+                let mut out = Vec::new();
+                out.try_reserve_exact(t.items.len()).ok()?;
+                out.extend(t.items.iter().enumerate().filter_map(|(i, v)| (v.tag() != abi::HOLE).then_some(i)));
+                Some(out)
+            });
+            let Some(Some(positions)) = positions else { return self.exhausted() };
+            for i in positions {
+                let key = self.t_key(i, 0)?;
+                if skip(&key) { continue; }
+                let v = source.read_table(|t| t.items.get(i).filter(|v| v.tag() != abi::HOLE).cloned()).flatten();
+                if let Some(v) = v { write(key, v)?; }
+            }
+        }
+        let Some(fields) = fields else { return Ok(()) };
+        let strings = ordered.as_deref().unwrap_or(&names);
+        let symbols = names.iter().filter(|k| super::super::text::is_symbol(k));
+        for key in strings.iter().chain(symbols) {
+            if skip(key) || fields.read_table(|t| t.is_hidden(key)) == Some(true) { continue; }
+            let value = match self.t_own_prop(&fields, key, self.hash(key)?) {
+                Some(Prop::Plain(v)) => v,
+                Some(Prop::Getset(g)) if g.get.is_nil() => Value::NIL,
+                Some(Prop::Getset(g)) => self.t_call_getter(source, &g.get)?,
+                None => continue,
+            };
+            write(key.clone(), value)?;
+        }
+        Ok(())
     }
 
     fn t_iterate_table(&self, v: &Value, kind: u32, mode: u32) -> Res<Value> {
         let rules = self.rules();
         let mode = self.t_mode(kind, mode);
         if (kind == abi::OBJECT || kind == abi::CLASS) && rules.has(Rules::TEXT_KEYS) {
-            let shown: Vec<Value> = v.with_table(|t| t.first_keys().cloned().collect()).unwrap_or_default();
+            let shown = self.t_field_keys(v, false)?;
             if let Some(keys) = self.t_ordered_keys(&shown)? {
                 return self.t_new_cursor(Cursor::Ordered { source: v.clone(), keys, next: 0, mode });
             }
@@ -219,7 +473,7 @@ impl Context {
             abi::LIST | abi::TUPLE => Cursor::Items { source: v.clone(), next: 0, mode },
             _ => {
                 let watched = rules.has(Rules::MUTATION_CHECK) && matches!(kind, abi::MAP | abi::SET);
-                let size = if watched { v.with_table(|t| t.items.len() + t.entries()).unwrap_or(usize::MAX) } else { usize::MAX };
+                let size = if watched { v.read_table(|t| t.items.len() + t.entries()).unwrap_or(usize::MAX) } else { usize::MAX };
                 Cursor::Entries { source: v.clone(), array: 0, cursor: 0, mode, size }
             }
         })
@@ -227,8 +481,12 @@ impl Context {
 
     /// The own keys of a value, also those that enumeration skips, in the order of the language.
     pub(in crate::managed::dynamic) fn every_key(&self, v: &Value) -> Res<Vec<Value>> {
+        #[cfg(feature = "aot-buffer")]
+        if let Some(info) = self.typed_info(v).filter(|i| i.text_indices(self.rules())) {
+            return self.t_view_properties(v, &info, Mode::Keys, true);
+        }
         if !matches!(self.t_shape(v), Some((abi::OBJECT | abi::CLASS, _))) { return super::super::library::drain(self, &self.iterate(v, 1)?); }
-        let all: Vec<Value> = v.with_table(|t| t.every_key().cloned().collect()).unwrap_or_default();
+        let all = self.t_field_keys(v, true)?;
         Ok(self.t_ordered_keys(&all)?.unwrap_or(all))
     }
 
@@ -329,7 +587,6 @@ impl Context {
         if self.rules().has(Rules::TEXT_KEYS) { self.t_normal(abi::OBJECT, &key) } else { Ok(key) }
     }
 
-    /// Advance an iterator by one step.
     /// The next value, end and step of an integer range that only `it` refers to.
     pub(super) fn t_take_range(&self, it: &Value) -> Option<[i64; 3]> {
         if it.payload()?.strong() != 1 { return None; }
@@ -340,9 +597,11 @@ impl Context {
         })?
     }
 
-    pub(super) fn t_step(&self, it: &Value) -> Res<Option<Yield>> {
-        // The common cursors advance in place.
-        let quick = on_cursor(it, |c| match c {
+    /// Advance a plain value without calling user code, allocating, or
+    /// dropping the source. Safe while the iterator register is borrowed.
+    /// Exhaustion and hooks are handled after the borrow ends.
+    fn t_quick(it: &Value) -> Option<Value> {
+        on_cursor(it, |c| match c {
             Cursor::Range { next, stop, step, float } => {
                 let v = *next;
                 if !((*step > 0 && v < *stop) || (*step < 0 && v > *stop)) { return None; }
@@ -350,14 +609,25 @@ impl Context {
                 Some(if *float { Value::num(v as f64) } else { Value::int(v) })
             }
             Cursor::Items { source, next, mode: Mode::Values } => {
-                let v = source.with_table(|t| t.items.get(*next).filter(|v| v.tag() != abi::HOLE).cloned())??;
-                *next += 1;
+                let (i, v) = item_from(source, *next, Mode::Values)?;
+                *next = i + 1;
                 Some(v)
             }
+            Cursor::Buffer { items, next } => {
+                let v = items.get(*next)?;
+                *next += 1;
+                Some(if v.tag() == abi::HOLE { Value::NIL } else { v.clone() })
+            }
             _ => None,
-        });
-        if let Some(Some(v)) = quick { return Ok(Some(Yield::One(v))); }
-        let Some(mut cur) = on_cursor(it, |c| c.clone()) else { return self.raise(abi::NOT_ITERABLE) };
+        })?
+    }
+
+    /// The caller tried t_quick first. An owned iterator keeps its source
+    /// alive across callbacks and while replacing an exhausted cursor.
+    fn t_step_other(&self, it: &Value) -> Res<Option<Yield>> {
+        let Some(mut cur) = on_cursor(it, |c| c.clone()) else {
+            return self.t_non_cursor(it).map(|v| v.map(Yield::One));
+        };
         let out = self.t_step_cursor(&mut cur)?;
         if !matches!(cur, Cursor::Mapped { .. } | Cursor::Filtered { .. } | Cursor::Zipped { .. } | Cursor::Hooked { .. }) {
             let old = on_cursor(it, |c| core::mem::replace(c, cur));
@@ -372,17 +642,7 @@ impl Context {
         match cur {
             Cursor::Items { source, next, mode } => {
                 let (from, mode) = (*next, *mode);
-                let found = source.with_table(|t| {
-                    let skip = mode != Mode::Values || t.kind != abi::LIST;
-                    let mut i = from;
-                    loop {
-                        match t.items.get(i) {
-                            None => return None,
-                            Some(v) if v.tag() == abi::HOLE && skip => i += 1,
-                            Some(v) => return Some((i, if v.tag() == abi::HOLE { Value::NIL } else { v.clone() })),
-                        }
-                    }
-                }).flatten();
+                let found = item_from(source, from, mode);
                 let Some((i, value)) = found else {
                     *cur = Cursor::Done;
                     return Ok(None);
@@ -394,13 +654,25 @@ impl Context {
                     Mode::Pairs => Yield::Pair(self.t_key(i, base)?, value),
                 }))
             }
+            #[cfg(feature = "aot-buffer")]
+            Cursor::TypedValues { source, next } => {
+                // typed_read can allocate a BigInt. The caller owns this
+                // cursor copy and has released the iterator payload borrow.
+                let Some(info) = self.typed_info(source) else { return self.raise(TYPE) };
+                let Some(value) = self.t_view_step(&info, *next)? else {
+                    *cur = Cursor::Done;
+                    return Ok(None);
+                };
+                *next += 1;
+                Ok(Some(Yield::One(value)))
+            }
             Cursor::Entries { source, array, cursor, mode, size } => {
-                if *size != usize::MAX && source.with_table(|t| t.items.len() + t.entries()) != Some(*size) {
+                if *size != usize::MAX && source.read_table(|t| t.items.len() + t.entries()) != Some(*size) {
                     let variant = if source.table_kind() == Some(abi::SET) { abi::MSG_CHANGED_UNIQUE } else { abi::MSG_CHANGED_KEYED };
                     return self.raise_with(abi::CHANGED, variant, Vec::new());
                 }
                 let (from, mut position, mode) = (*array, *cursor, *mode);
-                let found = source.with_table(|t| {
+                let found = source.read_table(|t| {
                     let mut i = from;
                     while let Some(v) = t.items.get(i) {
                         if v.tag() != abi::HOLE {
@@ -414,7 +686,9 @@ impl Context {
                     *cur = Cursor::Done;
                     return Ok(None);
                 };
-                let set = source.table_kind() == Some(abi::SET);
+                let kind = source.table_kind();
+                let set = kind == Some(abi::SET);
+                let key = if set || kind == Some(abi::MAP) && mode != Mode::Values { self.collection_key(key) } else { key };
                 let source = source.clone();
                 *array = array_next;
                 *cursor = cursor_next;
@@ -450,14 +724,10 @@ impl Context {
                     Mode::Pairs => Yield::Pair(Value::int(i as i64 + base), unit),
                 }))
             }
-            Cursor::Range { next, stop, step, float } => {
-                let v = *next;
-                if !((*step > 0 && v < *stop) || (*step < 0 && v > *stop)) {
-                    *cur = Cursor::Done;
-                    return Ok(None);
-                }
-                *next = v.saturating_add(*step);
-                Ok(Some(Yield::One(if *float { Value::num(v as f64) } else { Value::int(v) })))
+            // Both advance in place until the first exhausted step.
+            Cursor::Range { .. } | Cursor::Buffer { .. } => {
+                *cur = Cursor::Done;
+                Ok(None)
             }
             Cursor::Driven { function, state, control } => {
                 let results = self.call_values(function, vec![state.clone(), control.clone()])?;
@@ -519,14 +789,6 @@ impl Context {
                 *next = index.saturating_add(1);
                 Ok(Some(Yield::Pair(Value::int(index), item)))
             }
-            Cursor::Buffer { items, next } => {
-                let Some(item) = items.get(*next).cloned() else {
-                    *cur = Cursor::Done;
-                    return Ok(None);
-                };
-                *next += 1;
-                Ok(Some(Yield::One(if item.tag() == abi::HOLE { Value::NIL } else { item })))
-            }
             Cursor::Ordered { source, keys, next, mode } => loop {
                 let Some(key) = keys.get(*next).cloned() else {
                     *cur = Cursor::Done;
@@ -547,14 +809,52 @@ impl Context {
 
     /// The next value of an iterator: a generator, a cursor or an object with a Next hook.
     pub fn advance(&self, it: &Value) -> Res<Option<Value>> {
-        if on_cursor(it, |_| ()).is_some() {
-            return match self.t_step(it)? {
-                None => Ok(None),
-                Some(Yield::One(v)) => Ok(Some(v)),
-                Some(Yield::Pair(k, v)) => self.t_tuple(&[k, v]).map(Some),
-                Some(Yield::Many(values)) => self.t_tuple(&values).map(Some),
-            };
+        self.t_value(self.t_step_any(it)?)
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    fn t_view_step(&self, info: &super::super::typed::Info, from: usize) -> Res<Option<Value>> {
+        if from >= self.typed_iterator_len(info)? { return Ok(None); }
+        self.typed_read(info, from).map(Some)
+    }
+
+    pub(super) fn t_next_reg(&self, r: &Regs, b: u32, scratch: u32) -> Res<Option<Value>> {
+        if scratch != 0 && frame_items(r.word(b)) {
+            let at = scratch - 1;
+            let from = r.word(at).bits as usize;
+            #[cfg(feature = "aot-buffer")]
+            if let Some(info) = r.peek(b, |v| self.typed_info(v)) {
+                let Some(value) = self.t_view_step(&info, from)? else {
+                    r.set(b, ITEMS_DONE);
+                    return Ok(None);
+                };
+                r.set(at, Value::int((from + 1) as i64));
+                return Ok(Some(value));
+            }
+            // Holes, an unavailable direct view and the first exhausted
+            // step all continue at the saved position. Do not iterate again.
+            if let Some((i, value)) = r.peek(b, |v| item_from(v, from, Mode::Values)) {
+                r.set(at, Value::int((i + 1) as i64));
+                return Ok(Some(value));
+            }
+            r.set(b, ITEMS_DONE);
+            return Ok(None);
         }
+        if let Some(v) = r.peek(b, Self::t_quick) { return Ok(Some(v)); }
+        let it = r.get(b);
+        self.t_value(self.t_step_other(&it)?)
+    }
+
+    fn t_value(&self, step: Option<Yield>) -> Res<Option<Value>> {
+        match step {
+            None => Ok(None),
+            Some(Yield::One(v)) => Ok(Some(v)),
+            Some(Yield::Pair(k, v)) => self.t_tuple(&[k, v]).map(Some),
+            Some(Yield::Many(values)) => self.t_tuple(&values).map(Some),
+        }
+    }
+
+    fn t_non_cursor(&self, it: &Value) -> Res<Option<Value>> {
         #[cfg(feature = "aot-fiber")]
         if fiber_receiver(it).is_some() { return self.advance_fiber(it); }
         if self.t_shape(it).is_some() && self.hook(it, Hook::Next).is_some() {
@@ -567,7 +867,7 @@ impl Context {
     /// Every value of an iterable.
     pub fn collect(&self, v: &Value) -> Res<Vec<Value>> {
         if !self.rules().has(Rules::ITERATES_PAIRS) && self.hook(v, Hook::Iterate).is_none() {
-            let direct = v.with_table(|t| {
+            let direct = v.read_table(|t| {
                 if !matches!(t.kind, abi::LIST | abi::TUPLE) { return None; }
                 let mut out = Vec::new();
                 if out.try_reserve_exact(t.items.len()).is_err() { return Some(Err(())); }
@@ -586,8 +886,18 @@ impl Context {
         Ok(out)
     }
 
+    /// Closing a private Items cursor has no user callback. Drop its source
+    /// now, just as replacing a boxed cursor by Done would do.
+    pub(super) fn t_close_reg(&self, r: &Regs, a: u32) -> Res<(Value, bool)> {
+        if frame_items(r.word(a)) {
+            r.set(a, ITEMS_DONE);
+            return Ok((Value::NIL, false));
+        }
+        self.t_close_result(&r.get(a))
+    }
+
     /// Abandon an unfinished iterator.
-    pub(super) fn t_close(&self, it: &Value) -> Res<()> { self.t_close_result(it).map(drop) }
+    pub(in crate::managed::dynamic) fn t_close(&self, it: &Value) -> Res<()> { self.t_close_result(it).map(drop) }
 
     /// Abandon an iterator and return what its closing function returned, and whether it had one.
     pub(super) fn t_close_result(&self, it: &Value) -> Res<(Value, bool)> {
@@ -615,8 +925,8 @@ impl Context {
 
     /// A step of a cursor, or of another iterator as a single value.
     pub(super) fn t_step_any(&self, it: &Value) -> Res<Option<Yield>> {
-        if on_cursor(it, |_| ()).is_some() { return self.t_step(it); }
-        Ok(self.advance(it)?.map(Yield::One))
+        if let Some(v) = Self::t_quick(it) { return Ok(Some(Yield::One(v))); }
+        self.t_step_other(it)
     }
 
     pub(super) fn t_is_iterator(&self, v: &Value) -> bool {
@@ -627,7 +937,7 @@ impl Context {
 }
 
 /// The value of a canonical array index spelled by `bytes`.
-fn index_of(bytes: &[u8]) -> Option<u32> {
+pub(super) fn index_of(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() || bytes.len() > 10 || !bytes.iter().all(u8::is_ascii_digit) { return None; }
     if bytes.len() > 1 && bytes[0] == b'0' { return None; }
     let n: u64 = bytes.iter().fold(0, |n, d| n * 10 + u64::from(d - b'0'));
@@ -637,4 +947,310 @@ fn index_of(bytes: &[u8]) -> Option<u32> {
 fn reserve_keys(ctx: &Context, out: &mut Vec<Value>, n: usize) -> Res<()> {
     if out.try_reserve_exact(n).is_err() { return ctx.exhausted(); }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::{with_module, with_names};
+
+    fn frame(test: impl FnOnce(&Regs)) {
+        let mut words: [Value; 5] = core::array::from_fn(|_| Value::NIL);
+        // SAFETY: two operands followed by three private scratch registers.
+        // The array outlives every access through the register view.
+        let regs = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+        test(&regs);
+    }
+
+    fn request_items(r: &Regs) {
+        let old = r.word(2);
+        assert!(matches!(old.tag, abi::NIL | abi::INT));
+        r.set(2, Value::plain(Word { aux: abi::FRAME_ITEMS, ..old }));
+    }
+
+    #[test]
+    fn unified_hash_keys_round_trip_as_numbers_only_for_double_hosts() {
+        let normalized = Rules::NUMERIC_KEYS_UNIFY;
+        for rules in [normalized, normalized.with(Rules::DOUBLE_NUMBERS)] {
+            with_names(rules, &[], |ctx| {
+                let key = if rules.has(Rules::DOUBLE_NUMBERS) { Value::num(0.0) } else { Value::int(0) };
+                let wide = 9_007_199_254_740_993_i64;
+                assert_eq!(ctx.collection_key(Value::int(wide)).as_index(), Some(wide));
+                for kind in [abi::MAP, abi::SET] {
+                    let source = ctx.new_table(Table::new(kind)).unwrap();
+                    ctx.set(&source, Value::num(-0.0), Value::int(3)).unwrap();
+                    let it = ctx.iterate(&source, 1).unwrap();
+                    assert_eq!(ctx.advance(&it).unwrap().unwrap().word(), key.word());
+                    if kind == abi::MAP {
+                        let (seen, _) = ctx.t_next_pair(&source, &Value::NIL).unwrap().unwrap().unwrap();
+                        assert_eq!(seen.word(), key.word());
+                        assert!(ctx.t_next_pair(&source, &seen).unwrap().unwrap().is_none());
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn frame_items_require_opt_in_and_resolved_value_mode() {
+        let rules = Rules(u128::from(ONE_BASED)).with(Rules::ITERATES_PAIRS);
+        with_names(rules, &[], |ctx| frame(|r| {
+            let input = ctx.new_list(abi::LIST, vec![Value::int(8)]).unwrap();
+            r.set(0, input);
+            // Old compilers use either no scratch, fresh NILs or a prior
+            // integer range. All three must keep a normal boxed iterator.
+            for scratch in [0, 3, 3] {
+                ctx.t_iterate_reg(r, 1, 0, scratch, 0).unwrap();
+                assert!(!frame_items(r.word(1)));
+                assert_eq!(ctx.t_next_reg(r, 1, 0).unwrap().unwrap().as_index(), Some(8));
+                if scratch != 0 { r.set(2, Value::int(11)); }
+            }
+            for mode in [1, 2, 3] {
+                request_items(r);
+                ctx.t_iterate_reg(r, 1, 0, 3, mode).unwrap();
+                assert!(!frame_items(r.word(1)));
+                let step = ctx.t_step_any(&r.get(1)).unwrap().unwrap();
+                match step {
+                    Yield::One(key) if mode == 1 => assert_eq!(key.as_index(), Some(1)),
+                    Yield::Pair(key, value) if mode != 1 => {
+                        assert_eq!(key.as_index(), Some(1));
+                        assert_eq!(value.as_index(), Some(8));
+                    }
+                    _ => panic!("lost iteration mode"),
+                }
+            }
+            request_items(r);
+            ctx.t_iterate_reg(r, 1, 0, 3, 0).unwrap();
+            assert!(frame_items(r.word(1)));
+            assert_eq!(r.word(2).bits, 0);
+            assert_eq!(ctx.t_next_reg(r, 1, 3).unwrap().unwrap().as_index(), Some(8));
+        }));
+    }
+
+    #[test]
+    fn frame_items_keep_the_source_until_exhaustion_and_observe_mutation() {
+        with_module(|ctx| frame(|r| {
+            let list = ctx.new_list(abi::LIST, vec![Value::int(2), Value::HOLE]).unwrap();
+            let child = ctx.new_list(abi::LIST, vec![]).unwrap();
+            let owners = || list.payload().unwrap().strong();
+            let initial = owners();
+            r.set(0, list.clone());
+            request_items(r);
+            // The input can be the destination. The marked word now owns it.
+            ctx.t_iterate_reg(r, 0, 0, 3, 3).unwrap();
+            assert!(frame_items(r.word(0)));
+            assert_eq!(owners(), initial + 1);
+            // Mimic the increment performed by LLVM for a present element.
+            r.set(2, Value::int(1));
+            assert!(ctx.t_next_reg(r, 0, 3).unwrap().unwrap().is_nil());
+            list.with_table(|t| {
+                t.items.try_reserve(64).unwrap();
+                t.items.push(child.clone());
+                t.items.push(Value::int(4));
+                // Invalidating the view cannot change the active cursor.
+                t.proto = child.clone();
+            }).unwrap();
+            assert_eq!(list.read_table(|t| t.direct.readable), Some(0));
+            let value = ctx.t_next_reg(r, 0, 3).unwrap().unwrap();
+            assert!(value.same(&child));
+            list.with_table(|t| { drop(t.items.pop()); t.items.truncate(1); }).unwrap();
+            assert!(ctx.t_next_reg(r, 0, 3).unwrap().is_none());
+            assert_eq!(owners(), initial);
+            assert!(value.same(&child));
+            list.with_table(|t| t.items.resize(6, Value::int(5))).unwrap();
+            assert!(ctx.t_next_reg(r, 0, 3).unwrap().is_none());
+        }));
+    }
+
+    #[test]
+    fn frame_tuple_skips_holes_and_close_drops_the_owner() {
+        with_module(|ctx| frame(|r| {
+            let tuple = ctx.new_list(abi::TUPLE, vec![Value::HOLE, Value::int(6), Value::int(7)]).unwrap();
+            r.set(0, tuple.clone());
+            let initial = tuple.payload().unwrap().strong();
+            request_items(r);
+            ctx.t_iterate_reg(r, 1, 0, 3, 0).unwrap();
+            assert!(frame_items(r.word(1)));
+            assert_eq!(ctx.t_next_reg(r, 1, 3).unwrap().unwrap().as_index(), Some(6));
+            assert_eq!(r.word(2).bits, 2);
+            assert!(!ctx.t_close_reg(r, 1).unwrap().1);
+            assert_eq!(tuple.payload().unwrap().strong(), initial);
+            assert!(ctx.t_next_reg(r, 1, 3).unwrap().is_none());
+            assert!(!ctx.t_close_reg(r, 1).unwrap().1);
+        }));
+    }
+
+    #[test]
+    fn frame_request_leaves_an_existing_cursor_shared() {
+        with_module(|ctx| frame(|r| {
+            let list = ctx.new_list(abi::LIST, vec![Value::int(3), Value::int(7)]).unwrap();
+            let it = ctx.iterate(&list, 0).unwrap();
+            r.set(0, it.clone());
+            request_items(r);
+            ctx.t_iterate_reg(r, 1, 0, 3, 0).unwrap();
+            assert!(!frame_items(r.word(1)));
+            assert_eq!(ctx.t_next_reg(r, 1, 3).unwrap().unwrap().as_index(), Some(3));
+            assert_eq!(ctx.advance(&it).unwrap().unwrap().as_index(), Some(7));
+        }));
+    }
+
+    #[test]
+    fn cursor_reads_keep_cached_absence_and_observe_subsequent_writes() {
+        with_module(|ctx| {
+            let list = ctx.new_list(abi::LIST, vec![Value::int(2), Value::HOLE, Value::int(6)]).unwrap();
+            let it = ctx.t_new_cursor(Cursor::Items { source: list.clone(), next: 0, mode: Mode::Values }).unwrap();
+            list.read_table(|t| t.absent.set(0x24)).unwrap();
+            let mut cells = [it];
+            // SAFETY: cells owns a complete register for the scope of the test.
+            let regs = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            assert_eq!(ctx.t_next_reg(&regs, 0, 0).unwrap().unwrap().as_index(), Some(2));
+            assert!(ctx.t_next_reg(&regs, 0, 0).unwrap().unwrap().is_nil());
+            assert_eq!(list.read_table(|t| t.absent.get()), Some(0x24));
+            list.with_table(|t| t.items[2] = Value::int(9)).unwrap();
+            assert_eq!(ctx.advance(&cells[0]).unwrap().unwrap().as_index(), Some(9));
+            assert!(ctx.t_next_reg(&regs, 0, 0).unwrap().is_none());
+            assert!(ctx.advance(&cells[0]).unwrap().is_none());
+        });
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    mod typed_values {
+        use super::*;
+        use crate::managed::dynamic::typed::Info;
+        use lumen_common::buffer::ElemKind;
+
+        fn view(ctx: &Context, buffer: &Value, flags: u32) -> Value {
+            ctx.typed_make(Info {
+                buffer: buffer.clone(), offset: 1, len: 2, kind: ElemKind::U8, flags, proto: Value::NIL,
+            }).unwrap()
+        }
+
+        #[test]
+        fn frame_view_resumes_at_the_live_position_and_drops_the_owner() {
+            with_names(Rules::ITERATOR_RECORDS.with(Rules::DOUBLE_NUMBERS), &[], |ctx| frame(|r| {
+                let buffer = ctx.object(Object::Bytes(vec![9, 2, 3].into())).unwrap();
+                let source = view(ctx, &buffer, abi::TYPED_LENIENT);
+                let owners = || source.payload().unwrap().strong();
+                let initial = owners();
+                r.set(0, source.clone());
+                r.set(2, Value::plain(Word { aux: abi::FRAME_VIEWS, ..r.word(2) }));
+                ctx.t_iterate_reg(r, 0, 0, 3, 3).unwrap();
+                assert!(frame_items(r.word(0)));
+                assert_eq!(owners(), initial + 1);
+                // The first step was emitted inline. A later miss must use
+                // the same backing store and resume at the next element.
+                r.set(2, Value::int(1));
+                assert!(ctx.buffer_write(&buffer, 2, &[33]).unwrap());
+                assert_eq!(ctx.t_next_reg(r, 0, 3).unwrap().unwrap().as_num(), Some(33.0));
+                assert!(ctx.t_next_reg(r, 0, 3).unwrap().is_none());
+                assert_eq!(owners(), initial);
+                assert!(ctx.t_next_reg(r, 0, 3).unwrap().is_none());
+            }));
+        }
+
+        #[test]
+        fn shared_position_sees_alias_writes_and_releases_the_view() {
+            with_names(Rules::ITERATOR_RECORDS.with(Rules::DOUBLE_NUMBERS), &[], |ctx| frame(|r| {
+                let buffer = ctx.object(Object::Bytes(vec![9, 2, 3].into())).unwrap();
+                let source = view(ctx, &buffer, abi::TYPED_LENIENT);
+                let owners = || source.payload().unwrap().strong();
+                let initial = owners();
+                r.set(0, source.clone());
+                request_items(r);
+                ctx.t_iterate_reg(r, 1, 0, 3, 3).unwrap();
+                r.set(0, Value::NIL);
+                assert!(!frame_items(r.word(1)));
+                let it = r.get(1);
+                assert_eq!(owners(), initial + 1);
+                let first = ctx.t_next_reg(r, 1, 3).unwrap().unwrap();
+                assert_eq!(first.tag(), abi::NUM);
+                assert_eq!(first.as_num(), Some(2.0));
+                assert!(ctx.buffer_write(&buffer, 2, &[17]).unwrap());
+                assert_eq!(ctx.advance(&it).unwrap().unwrap().as_num(), Some(17.0));
+                assert!(ctx.t_next_reg(r, 1, 3).unwrap().is_none());
+                assert_eq!(owners(), initial);
+                let early = ctx.iterate(&source, 0).unwrap();
+                ctx.t_close(&early).unwrap();
+                assert_eq!(owners(), initial);
+                assert!(ctx.advance(&early).unwrap().is_none());
+            }));
+        }
+
+        #[test]
+        fn tracking_reads_the_new_extent_and_stays_done_after_regrowth() {
+            with_names(Rules::ITERATOR_RECORDS, &[], |ctx| {
+                let buffer = ctx.object(Object::Bytes(vec![0, 3].into())).unwrap();
+                let source = view(ctx, &buffer, abi::TYPED_LENIENT | abi::TYPED_TRACKING);
+                let it = ctx.iterate(&source, 0).unwrap();
+                assert_eq!(ctx.advance(&it).unwrap().unwrap().as_index(), Some(3));
+                ctx.edit_bytes(&buffer, |b| { b.extend_from_slice(&[4, 5]); Some(()) }).unwrap();
+                assert_eq!(ctx.advance(&it).unwrap().unwrap().as_index(), Some(4));
+                ctx.edit_bytes(&buffer, |b| { b.truncate(1); Some(()) }).unwrap();
+                assert!(ctx.advance(&it).unwrap().is_none());
+                ctx.edit_bytes(&buffer, |b| { b.resize(5, 6); Some(()) }).unwrap();
+                assert!(ctx.advance(&it).unwrap().is_none());
+            });
+        }
+
+        #[test]
+        fn fixed_bounds_are_checked_on_creation_and_before_advancing() {
+            with_names(Rules::ITERATOR_RECORDS, &[], |ctx| {
+                let buffer = ctx.object(Object::Bytes(vec![0, 2, 3].into())).unwrap();
+                let source = view(ctx, &buffer, abi::TYPED_LENIENT);
+                let it = ctx.iterate(&source, 3).unwrap();
+                ctx.edit_bytes(&buffer, |b| { b.truncate(2); Some(()) }).unwrap();
+                assert_eq!(ctx.iterate(&source, 0).err(), Some(EXCEPTION));
+                assert_eq!(ctx.pending.take(), TYPE);
+                assert_eq!(ctx.advance(&it).err(), Some(EXCEPTION));
+                assert_eq!(ctx.pending.take(), TYPE);
+                ctx.edit_bytes(&buffer, |b| { b.push(4); Some(()) }).unwrap();
+                assert_eq!(ctx.advance(&it).unwrap().unwrap().as_index(), Some(2));
+                ctx.typed_update(&source, |t| t.release());
+                assert_eq!(ctx.advance(&it).err(), Some(EXCEPTION));
+                assert_eq!(ctx.pending.take(), TYPE);
+            });
+        }
+
+        #[test]
+        fn snapshots_remain_available_for_other_policies_and_pairs() {
+            for (rules, flags, mode) in [
+                (Rules::default(), abi::TYPED_LENIENT, 0),
+                (Rules::ITERATOR_RECORDS, 0, 3),
+                (Rules::ITERATOR_RECORDS, abi::TYPED_LENIENT, 2),
+            ] {
+                with_names(rules, &[], |ctx| {
+                    let buffer = ctx.object(Object::Bytes(vec![0, 2, 3].into())).unwrap();
+                    let source = view(ctx, &buffer, flags);
+                    let it = ctx.iterate(&source, mode).unwrap();
+                    assert!(ctx.buffer_write(&buffer, 1, &[9]).unwrap());
+                    match ctx.t_step_any(&it).unwrap().unwrap() {
+                        Yield::One(v) if mode != 2 => assert_eq!(v.as_index(), Some(2)),
+                        Yield::Pair(_, v) if mode == 2 => assert_eq!(v.as_index(), Some(2)),
+                        _ => panic!("unexpected typed iteration mode"),
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_values_ranges_and_pairs_keep_their_iteration_modes() {
+        with_module(|ctx| {
+            let item = ctx.new_list(abi::LIST, vec![Value::int(1)]).unwrap();
+            let buffer = ctx.t_new_cursor(Cursor::reversed(vec![item.clone(), Value::HOLE, item.clone()])).unwrap();
+            assert!(ctx.advance(&buffer).unwrap().unwrap().same(&item));
+            assert!(ctx.advance(&buffer).unwrap().unwrap().is_nil());
+            assert!(ctx.advance(&buffer).unwrap().unwrap().same(&item));
+            assert!(ctx.advance(&buffer).unwrap().is_none());
+            let range = ctx.t_new_cursor(Cursor::range(5, 0, -2)).unwrap();
+            for expected in [5, 3, 1] {
+                assert_eq!(ctx.advance(&range).unwrap().unwrap().as_index(), Some(expected));
+            }
+            assert!(ctx.advance(&range).unwrap().is_none());
+            let it = ctx.t_new_cursor(Cursor::Items { source: item, next: 0, mode: Mode::Pairs }).unwrap();
+            let Some(Yield::Pair(_, v)) = ctx.t_step_any(&it).unwrap() else { panic!("expected a pair") };
+            assert_eq!(v.as_index(), Some(1));
+            assert!(ctx.advance(&it).unwrap().is_none());
+        });
+    }
 }

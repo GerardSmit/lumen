@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, TYPE};
-use lumen_vm::ir::{Args, Builder, Capture, Compare, Const, FuncId, Function as Code, Label, Local, Op, Reg, Results};
+use lumen_vm::ir::{fold_binary, Args, Builder, Capture, Compare, Const, FuncId, Function as Code, Label, Local, Op, Reg, Results, Type};
 
+use super::annotations::Annotations;
+use super::expr::arith;
 use super::scope::{self, id, Facts, Id, Opens, ARGUMENTS, DEFAULT, NEW_TARGET, RECEIVER, THIS, WITH};
 use super::{rules, Program};
 use crate::ast::*;
@@ -21,6 +23,8 @@ pub(super) enum Place {
     Cell(Reg),
     /// The same of an enclosing function.
     Captured(usize),
+    /// The value of a variable of an enclosing function that never gets another.
+    Held(usize),
     Global(String),
     Const(Const),
     /// The exports of a module.
@@ -105,6 +109,8 @@ pub(super) struct Frame {
     /// The `arguments` list of a sloppy function and the parameters its assignments mirror there:
     /// the key of each variable, its position and its cell.
     pub mapped: Option<(Reg, Vec<(u32, usize, Reg)>)>,
+    /// What the source says its variables hold, by name.
+    expected: HashMap<String, Type>,
 }
 
 /// What kind of class member a function is.
@@ -148,6 +154,8 @@ pub(super) struct Compiler<'a> {
     pub derived: BTreeSet<FuncId>,
     /// A debugger is attached: the names of local variables stay alive for it to show.
     pub debug: bool,
+    /// The type annotations of every module that has them.
+    pub annotations: Vec<Option<Annotations>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -155,7 +163,7 @@ impl<'a> Compiler<'a> {
         Self {
             program, facts, module: 0, functions: BTreeMap::new(), frames: vec![], keys: 0, serial: 0, suspends: false, quoted: false,
             sources: BTreeMap::new(), arguments: BTreeMap::new(), completes: false, derived: BTreeSet::new(),
-            debug: false,
+            debug: false, annotations: vec![],
         }
     }
 
@@ -181,7 +189,7 @@ impl<'a> Compiler<'a> {
         Frame {
             b: Builder::new(name, params), scopes: vec![], captures: vec![], targets: vec![], chains: vec![], strict,
             generator: false, asynchronous: false, role: Role::Plain, home: None, completion: None, promoted: vec![],
-            resources: None, root: false, ending: None, mapped: None,
+            resources: None, root: false, ending: None, mapped: None, expected: HashMap::new(),
         }
     }
 
@@ -270,6 +278,8 @@ impl<'a> Compiler<'a> {
             }
             _ => f.clone(),
         };
+        let annotations = self.annotations.get(self.module).and_then(Option::as_ref);
+        let expected = annotations.map_or_else(HashMap::new, |a| a.variables(f, &text));
         self.sources.insert(at, text);
         if member.role == (Role::Constructor { derived: true }) { self.derived.insert(at); }
         let uses_arguments = !f.is_arrow && f.scan_flags() & SCAN_ARGUMENTS != 0 && !scope::parameter_names(f).iter().any(|n| n == ARGUMENTS);
@@ -291,6 +301,7 @@ impl<'a> Compiler<'a> {
         if f.is_generator || f.is_async { self.suspends = true; }
         (frame.generator, frame.asynchronous, frame.role) = (f.is_generator, f.is_async, member.role);
         frame.home = member.home.or_else(|| self.frames.last().and_then(|f| f.home));
+        frame.expected = expected;
         self.frames.push(frame);
         let first = if uses_arguments && plain > 0 { self.b().regs(plain) } else { receiver };
         if uses_arguments {
@@ -330,6 +341,9 @@ impl<'a> Compiler<'a> {
             }
         }
         self.parameters(f, scope, first, rest, mapping)?;
+        for p in &f.params {
+            if let Pattern::Ident(name) = &p.pattern { self.expect(name); }
+        }
         // The defaults and patterns of a generator's parameters run at its call.
         let computed = |p: &crate::ast::Param| !matches!(p.pattern, Pattern::Ident(_)) || p.default.as_deref().is_some_and(|d| literal(d).is_none());
         if f.is_generator && !f.is_async && f.params.iter().any(computed) {
@@ -492,7 +506,9 @@ impl<'a> Compiler<'a> {
         }
         self.settled_constants(body);
         self.declare_early(scope, &scope::lexical_names(body))?;
-        for (name, f) in functions { self.set_function(&name, &f)?; }
+        for (name, f) in functions {
+            if !self.facts.late(&f) { self.set_function(&name, &f)?; }
+        }
         self.statements(body)
     }
 
@@ -511,13 +527,34 @@ impl<'a> Compiler<'a> {
         for stmt in body {
             match unwrap_export(stmt) {
                 Stmt::VarDecl { kind: kind @ (DeclKind::Const | DeclKind::Let | DeclKind::Var), decls } => for (p, v) in decls {
-                    let (Pattern::Ident(name), Some(value)) = (p, v.as_ref().map_or(Some(Const::Nil), literal)) else { return };
+                    let (Pattern::Ident(name), Some(value)) = (p, v.as_ref().map_or(Some(Const::Nil), |v| self.known(v, true))) else { return };
                     if *kind == DeclKind::Const { self.bind(name, Place::Const(value), Kind::Constant, false); }
                 },
                 Stmt::FuncDecl(_) | Stmt::Import(_) | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } | Stmt::Empty => {}
                 Stmt::Expr(Expr::Str(_)) => {}
                 _ => return,
             }
+        }
+    }
+
+    /// The value of `e` when names that stand for constants, only those of the innermost scope
+    /// (`own`) or any, and arithmetic on them make up all of it.
+    pub fn known(&self, e: &Expr, own: bool) -> Option<Const> {
+        match e {
+            Expr::Paren(e) => self.known(e, own),
+            Expr::Ident(name) => {
+                let mut scopes = self.frames.iter().rev().flat_map(|f| f.scopes.iter().rev()).take(if own { 1 } else { usize::MAX });
+                let var = scopes.find_map(|s| s.names.get(&name[..]).or_else(|| s.names.get(WITH)))?;
+                match &var.place {
+                    Place::Const(value) if !var.checked => Some(value.clone()),
+                    _ => None,
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let (x, y) = (self.known(left, own)?, self.known(right, own)?);
+                fold_binary(rules(self.program.modules[self.module].strict), arith(op)?, &x, &y)
+            }
+            e => literal(e),
         }
     }
 
@@ -545,7 +582,7 @@ impl<'a> Compiler<'a> {
 
     /// A new variable in the innermost scope that holds `value`. An unshared one may use the register itself.
     pub fn declare_value(&mut self, at: Id, name: &str, value: Reg) -> Res {
-        let place = if !self.facts.shared(at, name) {
+        let place = if !self.facts.celled(at, name) {
             Place::Reg(value)
         } else if self.publishes(at) {
             let key = self.program.key(self.module, name);
@@ -636,13 +673,20 @@ impl<'a> Compiler<'a> {
     /// The variable `name` of the innermost scope.
     pub fn own(&mut self, name: &str) -> Option<Variable> { self.scopes().last()?.names.get(name).cloned() }
 
+    /// The variable `name` of the innermost scope was just set: pass on what the source says it holds.
+    pub fn expect(&mut self, name: &str) {
+        let Some(&ty) = self.f().expected.get(name) else { return };
+        if let Some(Variable { place: Place::Reg(reg), .. }) = self.own(name) { self.b().expect(reg, ty); }
+    }
+
     /// The variable as the innermost function sees it.
     fn reach(&mut self, depth: usize, var: Variable) -> Res<Variable> {
         let top = self.frames.len() - 1;
         if depth == top { return Ok(var); }
-        let mut capture = match var.place {
-            Place::Cell(r) => Capture::Reg(r),
-            Place::Reg(_) | Place::Captured(_) => return Err("a closure uses a variable that is not shared".into()),
+        let (mut capture, place): (_, fn(usize) -> Place) = match var.place {
+            Place::Cell(r) => (Capture::Reg(r), Place::Captured),
+            Place::Reg(r) => (Capture::Reg(r), Place::Held),
+            Place::Captured(_) | Place::Held(_) => return Err("a closure uses a variable that is not shared".into()),
             _ => return Ok(var),
         };
         let mut found = 0;
@@ -653,7 +697,7 @@ impl<'a> Compiler<'a> {
             });
             capture = Capture::Outer(found);
         }
-        Ok(Variable { place: Place::Captured(found), ..var })
+        Ok(Variable { place: place(found), ..var })
     }
 
     /// The variable `name` means here, and the objects of `with` statements that can hold it
@@ -665,6 +709,9 @@ impl<'a> Compiler<'a> {
             for s in (0..self.frames[depth].scopes.len()).rev() {
                 let scope = &self.frames[depth].scopes[s];
                 if let Some(var) = scope.names.get(name) {
+                    if depth + 1 < self.frames.len() && matches!(var.place, Place::Reg(_)) && !self.facts.constant(scope.id, name) {
+                        return Err(format!("a closure uses `{name}`, which is not shared"));
+                    }
                     found = Some((depth, var.clone()));
                     break 'search;
                 }
@@ -704,6 +751,7 @@ impl<'a> Compiler<'a> {
             }
             Place::Cell(cell) => self.emit(Op::GetCell { dst, cell: *cell, unset: false }),
             Place::Captured(index) => self.emit(Op::GetCapturedCell { dst, index: *index }),
+            Place::Held(index) => self.emit(Op::GetCapture { dst, index: *index }),
             Place::Global(name) => self.emit(Op::GetGlobal { dst, name: name.as_str().into(), optional: false }),
             Place::Const(value) => self.emit(Op::Const { dst, value: value.clone() }),
             Place::Globals => self.emit(Op::library(dst, I::Globals, [])),
@@ -741,6 +789,7 @@ impl<'a> Compiler<'a> {
             }
             Place::Captured(index) => self.emit(Op::SetCapturedCell { index: *index, src }),
             Place::Global(name) => self.emit(Op::SetGlobal { name: name.as_str().into(), src }),
+            Place::Held(_) => return Err(format!("a closure sets `{}`, which has one value", var.name)),
             Place::Const(_) | Place::Namespace(_) | Place::Globals => self.emit(Op::Fail { code: TYPE }),
         }
         Ok(())

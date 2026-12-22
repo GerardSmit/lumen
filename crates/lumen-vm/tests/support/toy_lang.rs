@@ -122,6 +122,8 @@ pub const EXT_FIELD_SHIFT: u8 = EXT_BASE + 12;
 pub const EXT_FIELD_ADDR: u8 = EXT_BASE + 10;
 pub const EXT_OWNER_XFER: u8 = EXT_BASE + 11;
 pub const EXT_OWNER_ADOPT: u8 = EXT_BASE + 13;
+/// `R(A) =` the tag number of `R(B)`, as `Intrinsic::TagOf` gives it.
+pub const EXT_TAG: u8 = EXT_BASE + 14;
 
 /// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
 /// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
@@ -270,6 +272,7 @@ impl Lang for Toy {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 2,
         nil_tag: 0,
+        null_tag: None,
         trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 5 | 1 << 9 | 1 << 10,
         truth: &[
             Truth::False,
@@ -295,6 +298,10 @@ impl Lang for Toy {
         cell: Some(CellSpec {
             tag: 7,
             offset: cell_offset,
+            packed: None,
+            kind: None,
+            kind_class: lumen_vm::bytecode::jit::HEAP,
+            class: lumen_vm::bytecode::jit::HEAP,
         }),
         call: Some(CallSpec {
             tag: 4,
@@ -880,6 +887,17 @@ impl Lang for Toy {
             EXT_TRAP => lumen_vm::bytecode::debug::trap_op(self, th, &cx),
             EXT_TOP => {
                 th.set_slot(cx.base + i.a(), Value::Num(th.top() as f64));
+                Ok(ExtFlow::Next)
+            }
+            EXT_TAG => {
+                let tag = match th.slot(cx.base + i.b()) {
+                    Value::Nil => 0.0,
+                    Value::Bool(_) => 3.0,
+                    Value::Num(_) => 5.0,
+                    Value::Str(_) => 17.0,
+                    _ => 26.0,
+                };
+                th.set_slot(cx.base + i.a(), Value::Num(tag));
                 Ok(ExtFlow::Next)
             }
             op => Err(self.vm_error(VmError::BadOp(op))),

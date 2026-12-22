@@ -245,6 +245,10 @@ pub enum ConvOp {
     ToSintSat,
     /// Float → unsigned int, truncating and saturating (NaN → 0).
     ToUintSat,
+    /// Float → signed int, truncating; out of range or for NaN the least or the greatest
+    /// integer, or 0: converted back, not the operand again (but for the power of two just past
+    /// the greatest). Tests cheaply whether a float is an integer.
+    ToSintAny,
     /// JavaScript ToInt32: truncate and reduce modulo 2^32; NaN/infinity -> 0.
     ToJsInt32,
     /// F32 → F64.
@@ -323,7 +327,7 @@ impl AliasClass {
     pub const OTHER: AliasClass = AliasClass(4);
     pub const LAST: u8 = 31;
     /// The numbers of the parts of [`AliasClass::HEAP`].
-    pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=23;
+    pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=27;
 
     pub fn is_known(self) -> bool {
         self.0 != 0
@@ -342,7 +346,7 @@ impl AliasClass {
 
 /// A set of [`AliasClass`]es (bit `n` is class `n`); a set holding [`AliasClass::UNKNOWN`]
 /// is [`AliasSet::ALL`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AliasSet(pub u32);
 
 impl AliasSet {
@@ -524,6 +528,22 @@ impl fmt::Display for MemFlags {
 pub struct CallEffects {
     pub reads: AliasSet,
     pub writes: AliasSet,
+    /// Of the memory of one class in `writes`, the only bytes the call writes: those off one
+    /// of its arguments.
+    pub at: Option<ArgWrite>,
+    /// All it does is to bring memory up to date for its arguments: a call of it that the function
+    /// would not come to, or not yet, does no harm.
+    pub early: bool,
+}
+
+/// `bytes` bytes from `offset` off the call's argument `arg`, all the memory of `class` that
+/// the call writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ArgWrite {
+    pub arg: u8,
+    pub class: AliasClass,
+    pub offset: i32,
+    pub bytes: u32,
 }
 
 impl Default for CallEffects {
@@ -536,23 +556,51 @@ impl CallEffects {
     pub const CLOBBERS_ALL: CallEffects = CallEffects {
         reads: AliasSet::ALL,
         writes: AliasSet::ALL,
+        at: None,
+        early: false,
     };
     /// Touches no memory the function can see.
     pub const READNONE: CallEffects = CallEffects {
         reads: AliasSet::NONE,
         writes: AliasSet::NONE,
+        at: None,
+        early: false,
     };
     /// Reads anything, writes nothing.
     pub const READONLY: CallEffects = CallEffects {
         reads: AliasSet::ALL,
         writes: AliasSet::NONE,
+        at: None,
+        early: false,
     };
+
+    /// The same for a call that may be [`CallEffects::early`].
+    pub fn early(self) -> CallEffects {
+        CallEffects { early: true, ..self }
+    }
+
+    /// Reads only `reads`, writes nothing.
+    pub fn reads(reads: AliasSet) -> CallEffects {
+        CallEffects { reads, writes: AliasSet::NONE, at: None, early: false }
+    }
 
     /// Reads anything, writes only `writes`.
     pub fn writes(writes: AliasSet) -> CallEffects {
         CallEffects {
             reads: AliasSet::ALL,
             writes,
+            at: None,
+        early: false,
+        }
+    }
+
+    /// Reads anything, writes `writes` and, of `at.class`, only the bytes `at` names.
+    pub fn writes_at(writes: AliasSet, at: ArgWrite) -> CallEffects {
+        CallEffects {
+            reads: AliasSet::ALL,
+            writes: writes.with(at.class),
+            at: Some(at),
+            early: false,
         }
     }
 }
@@ -1118,6 +1166,12 @@ pub struct BlockData {
     pub insts: Vec<Inst>,
     /// Rarely executed (a slow path or exit): values only such blocks read are computed there.
     pub cold: bool,
+    /// Heads a loop that runs few iterations each time it is entered (a profile's estimate):
+    /// a versioned copy's dispatcher would cost more than the copy saves.
+    pub few_trips: bool,
+    /// Heads a loop that may be left at the start of any iteration, for good: this block, which the
+    /// loop itself goes to as well, returns from the function with what goes on from there.
+    pub leaves: Option<Block>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1127,6 +1181,31 @@ pub struct SourcePosition {
     /// One-based column number. Zero is unknown.
     pub column: u16,
 }
+
+/// Blocks of an earlier function, whose memory the next blocks take over.
+#[derive(Debug, Default)]
+struct SpareBlocks(Vec<BlockData>);
+
+impl Clone for SpareBlocks {
+    fn clone(&self) -> SpareBlocks {
+        SpareBlocks::default()
+    }
+}
+
+impl PartialEq for SpareBlocks {
+    fn eq(&self, _: &SpareBlocks) -> bool {
+        true
+    }
+}
+
+impl Eq for SpareBlocks {}
+
+/// Finished functions, for their memory: a compile fills megabytes, which are pages to fault in
+/// when they are new, and blocks another thread than the one that made them gives back.
+static SPARE: std::sync::Mutex<Vec<Function>> = std::sync::Mutex::new(Vec::new());
+/// How many functions are kept, and up to how many instructions.
+const MAX_SPARE: usize = 8;
+const MAX_SPARE_INSTS: usize = 1 << 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Function {
@@ -1156,9 +1235,168 @@ pub struct Function {
     site_effects: Vec<Option<CallEffects>>,
     /// Classes whose memory is an array of cells of a size (see [`Function::set_cell`]).
     cells: Vec<(AliasClass, u8)>,
+    spare_blocks: SpareBlocks,
 }
 
 impl Function {
+    /// [`Function::new`] in the memory of a function that was given back.
+    pub fn reusing(name: impl Into<String>, sig: Signature) -> Function {
+        let spare = SPARE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
+        Function { name: name.into(), sig, ..spare.unwrap_or_default() }
+    }
+
+    /// Give the function's memory back, for [`Function::reusing`].
+    pub fn give_back(mut self) {
+        if self.insts.capacity() > MAX_SPARE_INSTS {
+            return;
+        }
+        self.clear();
+        let mut spare = SPARE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if spare.len() < MAX_SPARE {
+            spare.push(self);
+        }
+    }
+
+    fn clear(&mut self) {
+        let mut blocks = std::mem::take(&mut self.blocks);
+        for b in &mut blocks {
+            (b.cold, b.few_trips, b.leaves) = (false, false, None);
+            b.params.clear();
+            b.insts.clear();
+        }
+        self.spare_blocks.0.append(&mut blocks);
+        self.blocks = blocks;
+        self.insts.clear();
+        self.positions.clear();
+        self.inst_results.clear();
+        self.result_pool.clear();
+        self.values.clear();
+        self.layout.clear();
+        self.sigs.clear();
+        self.funcs.clear();
+        self.pending_aliases = false;
+        self.mem_flags.clear();
+        self.func_effects.clear();
+        self.site_effects.clear();
+        self.cells.clear();
+    }
+
+    /// A copy in the memory of a function that was given back.
+    pub fn duplicate(&self) -> Function {
+        let mut f = Function::reusing(self.name.clone(), self.sig.clone());
+        for b in &self.blocks {
+            let mut to = f.spare_blocks.0.pop().unwrap_or_default();
+            to.clone_from(b);
+            f.blocks.push(to);
+        }
+        f.insts.clone_from(&self.insts);
+        f.positions.clone_from(&self.positions);
+        f.inst_results.clone_from(&self.inst_results);
+        f.result_pool.clone_from(&self.result_pool);
+        f.values.clone_from(&self.values);
+        f.layout.clone_from(&self.layout);
+        f.sigs.clone_from(&self.sigs);
+        f.funcs.clone_from(&self.funcs);
+        f.pending_aliases = self.pending_aliases;
+        f.mem_flags.clone_from(&self.mem_flags);
+        f.func_effects.clone_from(&self.func_effects);
+        f.site_effects.clone_from(&self.site_effects);
+        f.cells.clone_from(&self.cells);
+        f
+    }
+
+    /// Drop the instructions, values and blocks nothing in the layout holds, and number the rest
+    /// in layout order: what passes keep per number is small again, and they read memory in the
+    /// order it is in. Does nothing, and returns false, while most of them are in use.
+    ///
+    /// Blocks have other numbers afterwards. `keep` are blocks the caller refers to: they are
+    /// renumbered too, and exist even when nothing reaches them.
+    pub(crate) fn compact<'a>(&mut self, keep: impl IntoIterator<Item = &'a mut Block>) -> bool {
+        let live: usize = self.layout.iter().map(|b| self.blocks[b.index()].insts.len()).sum();
+        if self.insts.len() < live + live / 3 + 64 {
+            return false;
+        }
+        let reached = crate::cfg::reachable(self);
+        self.layout.retain(|b| reached[b.index()]);
+        self.resolve_aliases();
+        const NONE: u32 = u32::MAX;
+        let mut to = Function::reusing(std::mem::take(&mut self.name), std::mem::take(&mut self.sig));
+        to.reserve(live + live / 2);
+        let mut block_of = vec![NONE; self.blocks.len()];
+        for (n, b) in self.layout.iter().enumerate() {
+            block_of[b.index()] = n as u32;
+            to.layout.push(Block(n as u32));
+        }
+        let mut blocks = self.layout.len() as u32;
+        for b in keep {
+            let n = &mut block_of[b.index()];
+            if *n == NONE {
+                *n = blocks;
+                blocks += 1;
+            }
+            *b = Block(*n);
+        }
+        while to.blocks.len() < blocks as usize {
+            to.create_block();
+        }
+        let mut value_of = vec![NONE; self.values.len()];
+        let layout = std::mem::take(&mut self.layout);
+        for (n, &b) in layout.iter().enumerate() {
+            let old = &mut self.blocks[b.index()];
+            let new = &mut to.blocks[n];
+            (new.cold, new.few_trips) = (old.cold, old.few_trips);
+            new.leaves = old.leaves.map(|l| block_of[l.index()]).filter(|&l| l != NONE).map(Block);
+            std::mem::swap(&mut new.params, &mut old.params);
+            std::mem::swap(&mut new.insts, &mut old.insts);
+            for (k, p) in new.params.iter_mut().enumerate() {
+                value_of[p.index()] = to.values.len() as u32;
+                to.values.push(ValueData {
+                    ty: self.values[p.index()].ty,
+                    def: ValueDef::Param(Block(n as u32), k as u32),
+                });
+                *p = Value(to.values.len() as u32 - 1);
+            }
+            for i in &mut new.insts {
+                let from = *i;
+                let inst = Inst(to.insts.len() as u32);
+                to.insts.push(std::mem::replace(&mut self.insts[from.index()], InstData::Vzero));
+                to.inst_results.push(to.result_pool.len() as u32);
+                let end = self.inst_results.get(from.index() + 1).map_or(self.result_pool.len(), |&e| e as usize);
+                for (k, v) in self.result_pool[self.inst_results[from.index()] as usize..end].iter().enumerate() {
+                    value_of[v.index()] = to.values.len() as u32;
+                    to.result_pool.push(Value(to.values.len() as u32));
+                    to.values.push(ValueData { ty: self.values[v.index()].ty, def: ValueDef::Result(inst, k as u32) });
+                }
+                if let Some(&flags) = self.mem_flags.get(from.index()).filter(|f| **f != MemFlags::DEFAULT) {
+                    to.mem_flags.resize(inst.index(), MemFlags::DEFAULT);
+                    to.mem_flags.push(flags);
+                }
+                if let Some(&Some(effects)) = self.site_effects.get(from.index()) {
+                    to.site_effects.resize(inst.index(), None);
+                    to.site_effects.push(Some(effects));
+                }
+                if let Some(&position) = self.positions.get(from.index()).filter(|p| p.line != 0) {
+                    to.positions.resize(inst.index(), SourcePosition::default());
+                    to.positions.push(position);
+                }
+                *i = inst;
+            }
+        }
+        for data in &mut to.insts {
+            data.map_args(|v| {
+                debug_assert_ne!(value_of[v.index()], NONE, "a value that no block defines");
+                Value(value_of[v.index()])
+            });
+            data.for_each_successor_mut(|c| c.block = Block(block_of[c.block.index()]));
+        }
+        to.sigs.append(&mut self.sigs);
+        to.funcs.append(&mut self.funcs);
+        to.func_effects.append(&mut self.func_effects);
+        to.cells.append(&mut self.cells);
+        std::mem::replace(self, to).give_back();
+        true
+    }
+
     /// Make room for this many more instructions.
     pub fn reserve(&mut self, insts: usize) {
         self.insts.reserve(insts);
@@ -1330,6 +1568,19 @@ impl Function {
         }
     }
 
+    /// For a call writing memory of one class only at known bytes ([`CallEffects::at`]): the
+    /// rest of what it writes, and those bytes as a store would write them (class, address,
+    /// offset, size).
+    pub fn call_writes_at(&self, inst: Inst) -> Option<(AliasSet, (AliasClass, Value, i32, u32))> {
+        let (InstData::Call { args, .. } | InstData::CallIndirect { args, .. }) = self.inst(inst) else {
+            return None;
+        };
+        let e = self.call_effects(inst);
+        let at = e.at?;
+        let base = self.resolve(*args.get(at.arg as usize)?);
+        Some((e.writes.without(at.class), (at.class, base, at.offset, at.bytes)))
+    }
+
     /// The memory `inst` may write.
     pub fn writes(&self, inst: Inst) -> AliasSet {
         match self.inst(inst) {
@@ -1340,7 +1591,7 @@ impl Function {
     }
 
     pub fn create_block(&mut self) -> Block {
-        self.blocks.push(BlockData::default());
+        self.blocks.push(self.spare_blocks.0.pop().unwrap_or_default());
         Block(self.blocks.len() as u32 - 1)
     }
 
@@ -1412,15 +1663,44 @@ impl Function {
 
     /// The I32 `x` when `v` is `FromSint(x)` to F64.
     pub fn exact_i32_source(&self, v: Value) -> Option<Value> {
+        self.i32_roundtrip(v, ConvOp::ToSint)
+    }
+
+    /// The bits of `v` when it is a constant.
+    pub fn const_bits(&self, v: Value) -> Option<u64> {
+        crate::opt::const_of(self, v)
+    }
+
+    /// The I64 that `v` (an F64) was converted from with `FromSint`, if it was.
+    pub fn i64_source(&self, v: Value) -> Option<Value> {
+        let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else {
+            return None;
+        };
+        match *self.inst(inst) {
+            InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } if self.value_type(arg) == Type::I64 => Some(self.resolve(arg)),
+            _ => None,
+        }
+    }
+
+    /// Recover the original bits through an exact I32 to F64 conversion.
+    /// Unsigned input above i32::MAX only round-trips via modulo 2^32.
+    pub fn i32_roundtrip(&self, v: Value, op: ConvOp) -> Option<Value> {
+        if !matches!(op, ConvOp::ToJsInt32 | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny) {
+            return None;
+        }
         let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else {
             return None;
         };
         match *self.inst(inst) {
             InstData::Convert {
-                op: ConvOp::FromSint,
+                op: from,
                 to: Type::F64,
                 arg,
-            } if self.value_type(arg) == Type::I32 => Some(self.resolve(arg)),
+            } if self.value_type(arg) == Type::I32
+                && (from == ConvOp::FromSint || from == ConvOp::FromUint && op == ConvOp::ToJsInt32) =>
+            {
+                Some(self.resolve(arg))
+            }
             _ => None,
         }
     }
@@ -1552,6 +1832,12 @@ impl fmt::Display for Function {
                 let flags = self.mem_flags(inst);
                 if flags != MemFlags::DEFAULT {
                     write!(f, " [{flags}]")?;
+                }
+                if matches!(self.insts[inst.index()], InstData::Call { .. } | InstData::CallIndirect { .. }) {
+                    let e = self.call_effects(inst);
+                    if e != CallEffects::CLOBBERS_ALL {
+                        write!(f, " [reads {:x} writes {:x}]", e.reads.0, e.writes.0)?;
+                    }
                 }
                 writeln!(f)?;
             }

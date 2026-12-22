@@ -1,37 +1,60 @@
 //! Borrowed collection reads behind the native Map/Set lookup methods.
 use crate::builtins::collection_data::CollectionKind;
 use crate::interpreter::Interp;
-use crate::value::Gc;
-use crate::value::Value;
+use crate::value::{Gc, NativeFn, Value};
 
-pub(crate) const MAP_GET: u8 = 13;
-pub(crate) const MAP_HAS: u8 = 14;
-pub(crate) const SET_HAS: u8 = 15;
+pub(crate) const MAP_GET: u8 = 0;
+pub(crate) const MAP_HAS: u8 = 1;
+pub(crate) const SET_HAS: u8 = 2;
+pub(crate) const WEAK_MAP_GET: u8 = 3;
+pub(crate) const WEAK_MAP_HAS: u8 = 4;
+pub(crate) const WEAK_SET_HAS: u8 = 5;
 
+/// The natives, by number.
+pub(crate) static METHODS: [NativeFn; 6] = [
+    method::<MAP_GET>,
+    method::<MAP_HAS>,
+    method::<SET_HAS>,
+    method::<WEAK_MAP_GET>,
+    method::<WEAK_MAP_HAS>,
+    method::<WEAK_SET_HAS>,
+];
+
+/// Which of [`METHODS`] `f` is.
+#[inline]
+pub(crate) fn number(f: NativeFn) -> Option<u8> {
+    METHODS.iter().position(|&m| m as usize == f as usize).map(|n| n as u8)
+}
+
+/// The collection a method reads, and whether it gives the value of the entry or whether there is one.
+const fn reads(id: u8) -> (CollectionKind, bool) {
+    match id {
+        MAP_GET => (CollectionKind::Map, true),
+        MAP_HAS => (CollectionKind::Map, false),
+        SET_HAS => (CollectionKind::Set, false),
+        WEAK_MAP_GET => (CollectionKind::WeakMap, true),
+        WEAK_MAP_HAS => (CollectionKind::WeakMap, false),
+        _ => (CollectionKind::WeakSet, false),
+    }
+}
+
+#[inline]
 pub(super) fn read(i: &Interp, this: &Value, key: &Value, id: u8) -> Option<Value> {
     let object = this.as_obj()?;
     let entries = i.map_data.get(&(Gc::as_ptr(object) as usize))?;
-    let kind = if id == SET_HAS { CollectionKind::Set } else { CollectionKind::Map };
+    let (kind, value) = reads(id);
     if entries.kind() != kind {
         return None;
     }
-    Some(if id == MAP_GET {
+    Some(if value {
         entries.lookup(key).unwrap_or(Value::Undefined)
     } else {
         Value::Bool(entries.contains(key))
     })
 }
 
-pub(super) fn map_get(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    read(i, &this, args.first().unwrap_or(&Value::Undefined), MAP_GET).ok_or_else(|| super::incompatible(i))
-}
-
-pub(super) fn map_has(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    read(i, &this, args.first().unwrap_or(&Value::Undefined), MAP_HAS).ok_or_else(|| super::incompatible(i))
-}
-
-pub(super) fn set_has(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    read(i, &this, args.first().unwrap_or(&Value::Undefined), SET_HAS).ok_or_else(|| super::incompatible(i))
+fn method<const ID: u8>(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    read(i, &this, args.first().unwrap_or(&Value::Undefined), ID).ok_or_else(|| super::incompatible(i))
 }
 
 #[cfg(all(test, feature = "compiler"))]

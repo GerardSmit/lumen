@@ -24,8 +24,8 @@ type Done<V> = Result<(), V>;
 /// Clone `v`, as a bit copy when it is trivial.
 #[inline(always)]
 pub(super) fn copy_val<L: Lang>(v: &L::Value) -> L::Value {
-    if L::trivial(v) {
-        // SAFETY: a trivial value has no drop glue and clones by copying its bits.
+    if L::share(v) {
+        // SAFETY: the copy of the bits has the count that `share` gave it.
         unsafe { ptr::read(v) }
     } else {
         v.clone()
@@ -42,6 +42,28 @@ pub(super) unsafe fn put<L: Lang>(slot: *mut L::Value, v: L::Value) {
     }
 }
 
+/// [`put`] for what a call left in memory: it was written in two pieces, from which one load of the
+/// whole does not forward.
+#[inline(always)]
+unsafe fn put_returned<L: Lang>(slot: *mut L::Value, v: L::Value) {
+    if !L::trivial(&*slot) {
+        ptr::drop_in_place(slot);
+    }
+    crate::value::copy_words(&v, slot);
+    std::mem::forget(v);
+}
+
+/// Empty `*slot`.
+#[inline(always)]
+unsafe fn empty<L: Lang>(slot: *mut L::Value) {
+    if L::loose(&*slot) {
+        L::give_back(&*slot);
+    } else {
+        ptr::drop_in_place(slot);
+    }
+    ptr::write(slot, Default::default());
+}
+
 /// Release a frame in increasing slot order. Most temporaries are trivial,
 /// so test a group of four tags before entering per-value drop glue.
 #[inline(always)]
@@ -56,10 +78,10 @@ pub(super) fn clear_frame<L: Lang>(mut slots: &mut [L::Value]) {
                 ptr::write(c, Default::default());
                 ptr::write(d, Default::default());
             } else {
-                put::<L>(a, Default::default());
-                put::<L>(b, Default::default());
-                put::<L>(c, Default::default());
-                put::<L>(d, Default::default());
+                empty::<L>(a);
+                empty::<L>(b);
+                empty::<L>(c);
+                empty::<L>(d);
             }
         }
         slots = rest;
@@ -72,7 +94,7 @@ pub(super) fn clear_frame<L: Lang>(mut slots: &mut [L::Value]) {
 pub(super) fn clear_values<L: Lang>(slots: &mut [L::Value]) {
     for slot in slots {
         // SAFETY: every slot in the slice is initialized.
-        unsafe { put::<L>(slot, Default::default()) };
+        unsafe { empty::<L>(slot) };
     }
 }
 
@@ -82,13 +104,12 @@ pub(super) fn clear_values<L: Lang>(slots: &mut [L::Value]) {
 #[inline(always)]
 pub(super) unsafe fn copy_slot<L: Lang>(dst: *mut L::Value, src: *const L::Value) {
     if L::trivial(&*src) {
-        if L::trivial(&*dst) {
-            ptr::copy(src, dst, 1);
-        } else {
-            *dst = ptr::read(src);
+        if !L::trivial(&*dst) {
+            ptr::drop_in_place(dst);
         }
+        crate::value::copy_words(src, dst);
     } else {
-        put::<L>(dst, (*src).clone());
+        put::<L>(dst, copy_val::<L>(&*src));
     }
 }
 
@@ -434,7 +455,7 @@ unsafe fn store_or<L: Lang>(
     slow: impl FnOnce(&mut Thread<L>) -> Result<L::Value, L::Value>,
 ) -> Done<L::Value> {
     if let Some(v) = fast {
-        put::<L>((*regs).add(a), v);
+        put_returned::<L>((*regs).add(a), v);
         return Ok(());
     }
     slow_entry(th, at());
@@ -478,6 +499,33 @@ pub(super) unsafe fn len<L: Lang>(
         let x = x.clone();
         lang.len_slow(th, x)
     })
+}
+
+/// `R(a) = ` the next value of the iterator in `R(b)` and `R(b + 1)`, `R(c) = ` whether there was one.
+#[inline(always)]
+pub(super) unsafe fn iter_next<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    regs: &mut *mut L::Value,
+    a: usize,
+    b: usize,
+    c: usize,
+    at: impl FnOnce() -> usize,
+) -> Done<L::Value> {
+    let step = match lang.next_value_fast(&*(*regs).add(b), &mut *(*regs).add(b + 1)) {
+        Some(step) => step,
+        None => {
+            slow_entry(th, at());
+            let base = th.frames.last().unwrap_unchecked().base as usize;
+            let step = lang.next_value(th, base + b);
+            *regs = regs_of(th);
+            step?
+        }
+    };
+    let has = step.is_some();
+    put::<L>((*regs).add(a), step.unwrap_or_default());
+    put::<L>((*regs).add(c), L::from_bool(has));
+    Ok(())
 }
 
 /// `R(a) = R(b) .. ... .. R(c)`. The caller then runs `Lang::gc_step`.

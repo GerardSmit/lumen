@@ -1,0 +1,2451 @@
+{
+  "version": "v48",
+  "compiler_sha256": "ff80f77682157da4652fb1be085c612d6c026c3200cba2021b1104e1a9f88061",
+  "runtime_sha256": "28f7293706c9dac71df154c9e86b02c92fc81a1afd4073ae5abd629d78ec8352",
+  "tests": {
+    "passed": 336,
+    "ignored": 0,
+    "filtered": 160
+  },
+  "probes": {
+    "probe": "matched",
+    "stress": "matched",
+    "stress3": "matched",
+    "numeric": "matched",
+    "bitmix": "matched",
+    "guards": "matched",
+    "records": "matched",
+    "projection": "matched",
+    "returnrecord": "matched",
+    "bindingaudit": "matched",
+    "number-results": "matched",
+    "loopaudit": "matched",
+    "viewkeys": "matched",
+    "viewfields": "matched",
+    "presence": "matched",
+    "forward": "matched",
+    "extrema": "matched",
+    "cursors": "matched",
+    "keynumbers": "matched",
+    "textunits": "matched",
+    "methodmaps": "matched",
+    "gather": "matched",
+    "calls": "matched",
+    "callbackkeys": "matched",
+    "life": "matched",
+    "borrowed": "matched",
+    "pack": "matched",
+    "captured": "matched",
+    "method-hints": "matched",
+    "coercion-order": "matched",
+    "primitive-hints": "matched",
+    "nested": "matched",
+    "copyargs": "matched",
+    "live-items": "matched",
+    "nested-fields": "matched",
+    "object-keys": "matched",
+    "escaping-records": "matched",
+    "callback-views": "matched",
+    "record-loops": "matched",
+    "direct-captures": "matched",
+    "resizable": "matched",
+    "array-like": "matched",
+    "remainders": "matched",
+    "binary-math": "matched",
+    "typed-length": "matched",
+    "mutable-records": "matched",
+    "compose-records": "matched",
+    "identity-views": "matched",
+    "scaled-hypot": "matched",
+    "function-hints": "matched",
+    "dense-scans": "matched",
+    "callback-guards": "matched",
+    "number-hooks": "matched",
+    "machine-inputs": "matched",
+    "named-indices": "matched",
+    "four-layouts": "matched",
+    "empty-tags": "matched",
+    "spread": "matched",
+    "definitions": "matched",
+    "descriptors": "matched"
+  },
+  "vector": {
+    "registration": {
+      "passed": 1,
+      "ignored": 0,
+      "filtered": 6
+    },
+    "output": [
+      512,
+      640,
+      768,
+      1,
+      true
+    ],
+    "module_only_ir_sha256": "4d2b2e589d4dea0ce47bd197661ca8dbf8a0cfa074af72a7dfc48a4e1f50107c",
+    "signature_ir_sha256": "4d2b2e589d4dea0ce47bd197661ca8dbf8a0cfa074af72a7dfc48a4e1f50107c"
+  },
+  "village": {
+    "source_sha256": "7c7dceff6c1d7c959a3e7f1632fe2f8352a6552e913b839d0e30f7776b23503d",
+    "speed_object": {
+      "object": 6360137,
+      "hash": "fe77fa31c3f90af64339b1aa29357b638fb6f4e03e157c0ef3efeeaaa1be55ab",
+      ".text": 5673899,
+      ".rdata": 67588,
+      ".pdata": 7416,
+      ".xdata": 12056
+    },
+    "executable_sha256": "7646607f8e0c67812c7c28a6fe26f0b3cc75988a6a2a45ecee7c82ac0011e318",
+    "unoptimized_ir_sha256": "93342676b3de09f243c790f0ae06923d6abc9867b2cdf893c5b40bb5624e7d79",
+    "matched": [
+      "ordinary",
+      "counters",
+      "samples",
+      "twins"
+    ],
+    "state_bytes": 2913302,
+    "state_sha256": "3726d5ef813b3ab63f2b76bd392e090602d3ffc3c284fd98fb2cec07abb14af5",
+    "single_run_ms": {
+      "generated": 261,
+      "construction": 107,
+      "production": 360
+    },
+    "service_calls": 4916168,
+    "services_by_phase": {
+      "outside": {
+        "capture": 362366,
+        "call_site": 295947,
+        "clear": 207592,
+        "new_cell": 154252,
+        "closure": 129278,
+        "runs": 126539,
+        "arith": 109936,
+        "set_cell": 109903,
+        "get_field": 91371,
+        "get_index": 89237,
+        "call_native": 87838,
+        "new": 28725,
+        "set_index": 26184,
+        "compare": 4717,
+        "get_called": 3332,
+        "intrinsic": 1447,
+        "close_iterator": 1207,
+        "next": 1095,
+        "define": 1031,
+        "construct": 653,
+        "construct_enter": 653,
+        "extend": 429,
+        "load": 414,
+        "set_field": 337,
+        "iterate": 209,
+        "get_global": 82,
+        "get_cell": 68,
+        "set_upvalue_cell": 31,
+        "instance_of": 25,
+        "rest_list": 22,
+        "format": 15,
+        "append": 13,
+        "resumed": 13,
+        "yield": 13,
+        "accessor": 11,
+        "concat": 11,
+        "new_class": 10,
+        "new_object": 10,
+        "return": 9,
+        "neg": 6,
+        "delete": 5,
+        "call": 4
+      },
+      "generated": {
+        "capture": 356131,
+        "clear": 254175,
+        "call_native": 240357,
+        "new_cell": 150478,
+        "closure": 126792,
+        "runs": 126433,
+        "set_cell": 108890,
+        "arith": 93595,
+        "new": 78809,
+        "get_index": 48494,
+        "get_field": 43075,
+        "set_index": 25588,
+        "call_site": 2020,
+        "close_iterator": 617,
+        "get_called": 346,
+        "compare": 129,
+        "define": 109,
+        "intrinsic": 65,
+        "next": 47,
+        "construct": 40,
+        "construct_enter": 40,
+        "set_field": 36,
+        "get_global": 12,
+        "iterate": 8,
+        "increment": 5,
+        "instance_of": 5,
+        "extend": 3
+      },
+      "construction": {
+        "get_field": 202167,
+        "get_index": 123389,
+        "call_site": 80628,
+        "call_native": 22782,
+        "clear": 14212,
+        "capture": 9938,
+        "new_cell": 8879,
+        "get_called": 8178,
+        "arith": 7004,
+        "closure": 4257,
+        "new": 3252,
+        "compare": 2488,
+        "next": 2456,
+        "intrinsic": 1983,
+        "construct": 1809,
+        "construct_enter": 1809,
+        "set_cell": 1801,
+        "define": 1800,
+        "extend": 1201,
+        "iterate": 602,
+        "runs": 600,
+        "set_field": 440,
+        "close_iterator": 287,
+        "set_index": 246,
+        "set_upvalue_cell": 14,
+        "instance_of": 9,
+        "delete": 7,
+        "increment": 1
+      },
+      "production": {
+        "call_site": 349695,
+        "get_field": 237426,
+        "get_index": 231475,
+        "call_native": 18425,
+        "capture": 14447,
+        "clear": 13789,
+        "new_cell": 10296,
+        "arith": 8507,
+        "compare": 6183,
+        "closure": 5943,
+        "intrinsic": 5724,
+        "new": 3685,
+        "get_called": 3613,
+        "set_field": 2676,
+        "next": 2255,
+        "define": 1820,
+        "extend": 1205,
+        "set_cell": 1091,
+        "construct": 911,
+        "construct_enter": 911,
+        "set_index": 844,
+        "close_iterator": 798,
+        "iterate": 610,
+        "set_upvalue_cell": 90,
+        "delete": 79,
+        "instance_of": 72,
+        "test": 15,
+        "increment": 5
+      }
+    },
+    "literal_objects": {
+      "all": 111380,
+      "nonempty_with_slots": 109253,
+      "two_fields": 25957,
+      "two_numeric_fields": 2564,
+      "xy": 1834,
+      "numeric_xy": 1834,
+      "numeric_xy_with_slots": 1834
+    },
+    "top_methods": {
+      "method ListPush": 178169,
+      "method MapGet": 125684,
+      "method ListEvery": 30915,
+      "method MapHas": 11627,
+      "method SetAdd": 6639,
+      "method ListFind": 6114,
+      "method ListSome": 3527,
+      "method ListIndexOf": 1388,
+      "method ListSplice": 1216,
+      "method MapDelete": 986,
+      "method ListFilter": 821,
+      "method MapSet": 607
+    },
+    "cpu_sections": {
+      "compiled_helpers": 41,
+      "compiled_functions": 116,
+      "runtime_and_driver": 289,
+      "outside_main_image": 7,
+      "compiled_twins": 28
+    },
+    "cpu_by_phase": {
+      "outside": {
+        "samples": 210,
+        "top": [
+          {
+            "name": "lumen_local_135266541 distances",
+            "count": 10
+          },
+          {
+            "name": "lumen_local_135266578 grid",
+            "count": 9
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::trace::<lumen_vm::collect::Counter<lumen_vm::managed::Payload>>::{closure#4} (.llvm.12378010531074629731)",
+            "count": 8
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::trace::<lumen_vm::collect::compact::Edges>",
+            "count": 8
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::trace::<lumen_vm::collect::Counter<lumen_vm::managed::Payload>>",
+            "count": 7
+          }
+        ]
+      },
+      "generated": {
+        "samples": 100,
+        "top": [
+          {
+            "name": "lumen_local_135266480 visit",
+            "count": 14
+          },
+          {
+            "name": "lumen_local_135266497 populate",
+            "count": 9
+          },
+          {
+            "name": "lumen_local_137363521 direct_call_received_moved(1)",
+            "count": 8
+          },
+          {
+            "name": "lumen_local_138412096 twin #64 walkable",
+            "count": 8
+          },
+          {
+            "name": "lumen_local_139460609 copy_slot",
+            "count": 7
+          }
+        ]
+      },
+      "construction": {
+        "samples": 49,
+        "top": [
+          {
+            "name": "<lumen_vm::managed::Context>::t_raw_at",
+            "count": 4
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::plain_at",
+            "count": 2
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::Value>::read_table::<core::option::Option<lumen_vm::managed::dynamic::Value>, <lumen_vm::managed::dynamic::library::lists::CallbackItems>::item::{closure#0}>",
+            "count": 2
+          },
+          {
+            "name": "<lumen_vm::managed::Context>::t_hint_at",
+            "count": 2
+          },
+          {
+            "name": "lumen_local_135266531 population",
+            "count": 2
+          }
+        ]
+      },
+      "production": {
+        "samples": 122,
+        "top": [
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::trace::<lumen_vm::collect::compact::Edges>",
+            "count": 8
+          },
+          {
+            "name": "memcpy",
+            "count": 7
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::trace::<lumen_vm::collect::Counter<lumen_vm::managed::Payload>>::{closure#4} (.llvm.12378010531074629731)",
+            "count": 6
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::trace::<lumen_vm::collect::Counter<lumen_vm::managed::Payload>>",
+            "count": 5
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::trace::<lumen_vm::collect::compact::Edges>::{closure#4} (.llvm.12378010531074629731)",
+            "count": 5
+          }
+        ]
+      }
+    },
+    "diagnostic_calls": {
+      "body": 1831421,
+      "success": 5666067,
+      "bail": 31086
+    },
+    "most_frequent_units": [
+      {
+        "unit": 167,
+        "name": "walkable",
+        "body": 7,
+        "success": 1001063,
+        "bail": 4
+      },
+      {
+        "unit": 164,
+        "name": "tileIndex",
+        "body": 323,
+        "success": 799110,
+        "bail": 0
+      },
+      {
+        "unit": 537,
+        "name": "tile",
+        "body": 5,
+        "success": 748026,
+        "bail": 0
+      },
+      {
+        "unit": 165,
+        "name": "inside",
+        "body": 5,
+        "success": 745207,
+        "bail": 0
+      },
+      {
+        "unit": 168,
+        "name": "canWalk",
+        "body": 1,
+        "success": 743599,
+        "bail": 0
+      },
+      {
+        "unit": 535,
+        "name": "grass",
+        "body": 1,
+        "success": 743599,
+        "bail": 0
+      },
+      {
+        "unit": 176,
+        "name": "visit",
+        "body": 675657,
+        "success": 0,
+        "bail": 0
+      },
+      {
+        "unit": 139,
+        "name": "",
+        "body": 10228,
+        "success": 530464,
+        "bail": 0
+      },
+      {
+        "unit": 185,
+        "name": "",
+        "body": 13,
+        "success": 268317,
+        "bail": 4
+      },
+      {
+        "unit": 186,
+        "name": "",
+        "body": 180002,
+        "success": 16610,
+        "bail": 30564
+      },
+      {
+        "unit": 138,
+        "name": "bridge",
+        "body": 135200,
+        "success": 0,
+        "bail": 0
+      },
+      {
+        "unit": 188,
+        "name": "random",
+        "body": 133652,
+        "success": 0,
+        "bail": 0
+      }
+    ],
+    "bailouts": [
+      {
+        "unit": 186,
+        "name": "",
+        "body": 180002,
+        "success": 16610,
+        "bail": 30564
+      },
+      {
+        "unit": 302,
+        "name": "isPrepaid",
+        "body": 1914,
+        "success": 160,
+        "bail": 364
+      },
+      {
+        "unit": 353,
+        "name": "travelTime",
+        "body": 5022,
+        "success": 0,
+        "bail": 87
+      },
+      {
+        "unit": 172,
+        "name": "protectedCell",
+        "body": 76,
+        "success": 0,
+        "bail": 31
+      },
+      {
+        "unit": 236,
+        "name": "pathDistance",
+        "body": 3182,
+        "success": 0,
+        "bail": 11
+      },
+      {
+        "unit": 380,
+        "name": "",
+        "body": 10,
+        "success": 0,
+        "bail": 10
+      },
+      {
+        "unit": 167,
+        "name": "walkable",
+        "body": 7,
+        "success": 1001063,
+        "bail": 4
+      },
+      {
+        "unit": 185,
+        "name": "",
+        "body": 13,
+        "success": 268317,
+        "bail": 4
+      },
+      {
+        "unit": 177,
+        "name": "",
+        "body": 5,
+        "success": 0,
+        "bail": 4
+      },
+      {
+        "unit": 374,
+        "name": "",
+        "body": 27,
+        "success": 0,
+        "bail": 3
+      }
+    ],
+    "sample_runs": [
+      {
+        "last_us": 1063216,
+        "samples_by_phase": {
+          "generated": 100,
+          "outside": 210,
+          "construction": 49,
+          "production": 122
+        }
+      }
+    ],
+    "guest_attribution": {
+      "outside": {
+        "samples": 210,
+        "direct": 58,
+        "inferred": 74,
+        "unassigned": 78,
+        "ranked": {
+          "lumen_local_135266578 grid": 20,
+          "lumen_local_135266480 visit": 18,
+          "lumen_local_135266393 C": 17,
+          "lumen_local_135266541 distances": 12,
+          "lumen_local_135266479 reachable": 12,
+          "lumen_local_135266488 forestEdge": 12,
+          "lumen_local_138412434 twin #402 walkable": 7,
+          "lumen_local_135266473 relief": 6,
+          "lumen_local_135266549 shortestPath": 5,
+          "lumen_local_135266789 supply": 4,
+          "lumen_local_135266442 bridge": 3,
+          "lumen_local_138412096 twin #64 walkable": 3,
+          "lumen_local_135266354 stringify": 3,
+          "lumen_local_135266490 ": 2,
+          "lumen_local_135266497 populate": 2,
+          "lumen_local_135266875 suggestObjective": 1,
+          "lumen_local_135266608 fundSite": 1,
+          "lumen_local_135266463 radius": 1
+        }
+      },
+      "generated": {
+        "samples": 100,
+        "direct": 59,
+        "inferred": 39,
+        "unassigned": 2,
+        "ranked": {
+          "lumen_local_135266480 visit": 27,
+          "lumen_local_135266497 populate": 18,
+          "lumen_local_135266479 reachable": 10,
+          "lumen_local_138412096 twin #64 walkable": 8,
+          "lumen_local_135266578 grid": 7,
+          "lumen_local_135266486 ": 5,
+          "lumen_local_135266488 forestEdge": 4,
+          "lumen_local_135266541 distances": 4,
+          "lumen_local_138412434 twin #402 walkable": 3,
+          "lumen_local_135266743 addRivalYard": 2,
+          "lumen_local_135266570 territory": 2,
+          "lumen_local_135266575 isVisible": 2,
+          "lumen_local_135266574 contains": 2,
+          "lumen_local_135266492 random": 1,
+          "lumen_local_135266490 ": 1,
+          "lumen_local_135266566 forEachInRadius": 1,
+          "lumen_local_135266659 constructionSites": 1
+        }
+      },
+      "construction": {
+        "samples": 49,
+        "direct": 9,
+        "inferred": 40,
+        "unassigned": 0,
+        "ranked": {
+          "lumen_local_135266789 supply": 11,
+          "lumen_local_135266655 waitingFor": 5,
+          "lumen_local_135266785 dispatch": 4,
+          "lumen_local_135266531 population": 4,
+          "lumen_local_135266656": 4,
+          "lumen_local_135266788 priority": 3,
+          "lumen_local_135266791 tick": 3,
+          "lumen_local_135266558 move": 2,
+          "lumen_local_135266578 grid": 2,
+          "lumen_local_135266665 levelGround": 1,
+          "lumen_local_135266458 outputsFor": 1,
+          "lumen_local_135266731 attacking": 1,
+          "lumen_local_135266607 fundingCost": 1,
+          "lumen_local_135266541 distances": 1,
+          "lumen_local_135266661 working": 1,
+          "lumen_local_135266860 update": 1,
+          "lumen_local_135266592 walk": 1,
+          "lumen_local_135266656 ": 1
+        }
+      },
+      "production": {
+        "samples": 122,
+        "direct": 18,
+        "inferred": 93,
+        "unassigned": 11,
+        "ranked": {
+          "lumen_local_135266656": 28,
+          "lumen_local_135266578 grid": 15,
+          "lumen_local_135266655 waitingFor": 9,
+          "lumen_local_135266541 distances": 9,
+          "lumen_local_135266549 shortestPath": 8,
+          "lumen_local_135266531 population": 7,
+          "lumen_local_135266393 C": 6,
+          "lumen_local_138412434 twin #402 walkable": 5,
+          "lumen_local_135266627 productionLoad": 4,
+          "lumen_local_135266453 needsWorker": 3,
+          "lumen_local_135266789 supply": 2,
+          "lumen_local_135266657 travelTime": 2,
+          "lumen_local_138412170 twin #138 canWalk": 2,
+          "lumen_local_135266534 crewTargets": 2,
+          "lumen_local_135266458 outputsFor": 1,
+          "lumen_local_135266662 workPhase": 1,
+          "lumen_local_135266785 dispatch": 1,
+          "lumen_local_135266558 move": 1
+        }
+      }
+    },
+    "field_site_layouts": [
+      {
+        "site": 561,
+        "name": "length",
+        "without_slot": 82734,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 82734
+      },
+      {
+        "site": 2595,
+        "name": "length",
+        "without_slot": 37322,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 37322
+      },
+      {
+        "site": 2599,
+        "name": "job",
+        "without_slot": 22616,
+        "overflow_hits": 0,
+        "slot_hits": [
+          6380,
+          1273
+        ],
+        "calls": 30269
+      },
+      {
+        "site": 1396,
+        "name": "stock",
+        "without_slot": 28334,
+        "overflow_hits": 0,
+        "slot_hits": [
+          188,
+          715,
+          1,
+          80,
+          1
+        ],
+        "calls": 29319
+      },
+      {
+        "site": 1260,
+        "name": "stock",
+        "without_slot": 28520,
+        "overflow_hits": 0,
+        "slot_hits": [
+          361,
+          80,
+          1
+        ],
+        "calls": 28962
+      },
+      {
+        "site": 2597,
+        "name": "kind",
+        "without_slot": 3186,
+        "overflow_hits": 0,
+        "slot_hits": [
+          4900,
+          5418,
+          4900,
+          4900,
+          2254,
+          457,
+          1
+        ],
+        "calls": 26016
+      },
+      {
+        "site": 2600,
+        "name": "owner",
+        "without_slot": 3186,
+        "overflow_hits": 0,
+        "slot_hits": [
+          4900,
+          5418,
+          4900,
+          4900,
+          2254,
+          457,
+          1
+        ],
+        "calls": 26016
+      },
+      {
+        "site": 794,
+        "name": "SQRT2",
+        "without_slot": 12343,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 12343
+      },
+      {
+        "site": 2587,
+        "name": "priorities",
+        "without_slot": 11389,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 11389
+      },
+      {
+        "site": 2601,
+        "name": "built",
+        "without_slot": 3186,
+        "overflow_hits": 0,
+        "slot_hits": [
+          2646,
+          3164,
+          1,
+          457,
+          1
+        ],
+        "calls": 9455
+      },
+      {
+        "site": 2602,
+        "name": "paused",
+        "without_slot": 3186,
+        "overflow_hits": 0,
+        "slot_hits": [
+          2646,
+          3164,
+          457,
+          1
+        ],
+        "calls": 9454
+      },
+      {
+        "site": 711,
+        "name": "mages",
+        "without_slot": 8410,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 8410
+      }
+    ],
+    "indexed_constant_hints": {
+      "stockyard": 16960,
+      "lumber": 16813,
+      "log": 15442,
+      "water": 14995,
+      "grain": 14966,
+      "flour": 14660,
+      "stone": 13692,
+      "bread": 12531,
+      "sheep": 12455,
+      "iron": 12445,
+      "coal": 12444,
+      "goldOre": 12442
+    },
+    "index_service_reads": {
+      "index_hints": 430412,
+      "index_shaped": 352617,
+      "index_nil": 151375,
+      "index_numbers": 198390
+    },
+    "index_by_key": {
+      "stockyard": {
+        "index_hints": 16960,
+        "index_shaped": 6,
+        "index_nil": 6,
+        "index_numbers": 0
+      },
+      "lumber": {
+        "index_hints": 16813,
+        "index_shaped": 1906,
+        "index_nil": 1495,
+        "index_numbers": 0
+      },
+      "log": {
+        "index_hints": 15442,
+        "index_shaped": 15442,
+        "index_nil": 6151,
+        "index_numbers": 9291
+      },
+      "water": {
+        "index_hints": 14995,
+        "index_shaped": 14995,
+        "index_nil": 6087,
+        "index_numbers": 8908
+      },
+      "grain": {
+        "index_hints": 14966,
+        "index_shaped": 14966,
+        "index_nil": 6136,
+        "index_numbers": 8830
+      },
+      "flour": {
+        "index_hints": 14660,
+        "index_shaped": 14660,
+        "index_nil": 6069,
+        "index_numbers": 8591
+      },
+      "stone": {
+        "index_hints": 13692,
+        "index_shaped": 13692,
+        "index_nil": 6773,
+        "index_numbers": 6919
+      },
+      "bread": {
+        "index_hints": 12531,
+        "index_shaped": 12531,
+        "index_nil": 6188,
+        "index_numbers": 6343
+      },
+      "sheep": {
+        "index_hints": 12455,
+        "index_shaped": 12455,
+        "index_nil": 6214,
+        "index_numbers": 6241
+      },
+      "iron": {
+        "index_hints": 12445,
+        "index_shaped": 12445,
+        "index_nil": 6204,
+        "index_numbers": 6241
+      },
+      "coal": {
+        "index_hints": 12444,
+        "index_shaped": 12444,
+        "index_nil": 6203,
+        "index_numbers": 6241
+      },
+      "goldOre": {
+        "index_hints": 12442,
+        "index_shaped": 12442,
+        "index_nil": 6201,
+        "index_numbers": 6241
+      },
+      "ironOre": {
+        "index_hints": 12441,
+        "index_shaped": 12441,
+        "index_nil": 6200,
+        "index_numbers": 6241
+      },
+      "fish": {
+        "index_hints": 12440,
+        "index_shaped": 12440,
+        "index_nil": 6199,
+        "index_numbers": 6241
+      },
+      "meat": {
+        "index_hints": 12439,
+        "index_shaped": 12439,
+        "index_nil": 6198,
+        "index_numbers": 6241
+      },
+      "wine": {
+        "index_hints": 12424,
+        "index_shaped": 12424,
+        "index_nil": 6184,
+        "index_numbers": 6240
+      }
+    },
+    "fields_before_lookup": {
+      "length": {
+        "field": 139691,
+        "field_shaped": 0,
+        "field_cached": 0,
+        "field_nil": 0
+      },
+      "kind": {
+        "field": 66239,
+        "field_shaped": 36425,
+        "field_cached": 36424,
+        "field_nil": 0
+      },
+      "stock": {
+        "field": 59314,
+        "field_shaped": 1814,
+        "field_cached": 1814,
+        "field_nil": 0
+      },
+      "owner": {
+        "field": 45653,
+        "field_shaped": 37111,
+        "field_cached": 37099,
+        "field_nil": 12
+      },
+      "job": {
+        "field": 37790,
+        "field_shaped": 37790,
+        "field_cached": 10016,
+        "field_nil": 27774
+      },
+      "built": {
+        "field": 33907,
+        "field_shaped": 17046,
+        "field_cached": 17046,
+        "field_nil": 0
+      },
+      "soldiers": {
+        "field": 16821,
+        "field_shaped": 13157,
+        "field_cached": 1411,
+        "field_nil": 15410
+      },
+      "SQRT2": {
+        "field": 15847,
+        "field_shaped": 0,
+        "field_cached": 0,
+        "field_nil": 0
+      },
+      "paused": {
+        "field": 15445,
+        "field_shaped": 9262,
+        "field_cached": 9262,
+        "field_nil": 0
+      },
+      "trip": {
+        "field": 15155,
+        "field_shaped": 5800,
+        "field_cached": 655,
+        "field_nil": 6294
+      },
+      "priorities": {
+        "field": 12769,
+        "field_shaped": 12769,
+        "field_cached": 0,
+        "field_nil": 12769
+      },
+      "id": {
+        "field": 12283,
+        "field_shaped": 2477,
+        "field_cached": 2477,
+        "field_nil": 0
+      },
+      "recruit": {
+        "field": 10503,
+        "field_shaped": 8415,
+        "field_cached": 0,
+        "field_nil": 10503
+      },
+      "mages": {
+        "field": 8410,
+        "field_shaped": 6578,
+        "field_cached": 0,
+        "field_nil": 8410
+      },
+      "housing": {
+        "field": 8145,
+        "field_shaped": 8145,
+        "field_cached": 1,
+        "field_nil": 8144
+      },
+      "yard": {
+        "field": 7559,
+        "field_shaped": 3910,
+        "field_cached": 160,
+        "field_nil": 5755
+      }
+    },
+    "updates": {
+      "scope": "village",
+      "count": 700,
+      "bytes": 1019482493,
+      "sha256": "08c30e70c7ccc1384a4a2a601b8b299f04c6485c7075f5dda6ef0c2c6f5a8f96",
+      "changed": []
+    },
+    "diagnostic_source_sha256": "d192cdecbb5d07c6e3d0c5e19ca11c917095789df4c555fcdbab190bca99bc0c",
+    "diagnostic_object_sha256": "5e7397f11c5fef6db91e44850a7c34d3ac178eaeafb28a725fe9311998e769c8",
+    "checkpoints": [
+      {
+        "name": "world",
+        "bytes": 1454919,
+        "sha256": "82f73a8f3f8385f8b75c76b0b00c9340f5bd2c65b622610ba7591b1ee49775e3"
+      },
+      {
+        "name": "placement",
+        "bytes": 1455356,
+        "sha256": "d04d2bda7cf7a3b3510c128cc0d0a8342baec050e90fdf1f71081de9acb1266b"
+      },
+      {
+        "name": "construction50",
+        "bytes": 1455526,
+        "sha256": "0e17cf49ef0808136af70138e2983e48eeb7a6c03eae1a0249d63ba6197b50d2"
+      },
+      {
+        "name": "construction350",
+        "bytes": 1455543,
+        "sha256": "2ecfe1777a55016ed71a28bf898c0ed185cdf68d3cae0e3ec595dce3a5c86ab9"
+      },
+      {
+        "name": "production50",
+        "bytes": 1456663,
+        "sha256": "77a5307902843aebd661aa3701a7648df49ab9d625518331578be21f5e15a6be"
+      },
+      {
+        "name": "production350",
+        "bytes": 1457756,
+        "sha256": "14f6e5663a0c8a1a594fc9c1d07d849540203b3a7015d8036d2180b38f792192"
+      },
+      {
+        "name": "finalGraph",
+        "bytes": 56,
+        "sha256": "603fcd0653a260c6df46de724a7a8c4533dadf1a416c13c9660665a0fecd4344"
+      }
+    ],
+    "unoptimized_block_profile": {
+      "object_sha256": "fe77fa31c3f90af64339b1aa29357b638fb6f4e03e157c0ef3efeeaaa1be55ab",
+      "matched_samples": 185,
+      "total_samples": 481,
+      "above": {
+        "1000": {
+          "functions": 76,
+          "samples": 75
+        },
+        "1500": {
+          "functions": 56,
+          "samples": 64
+        },
+        "3000": {
+          "functions": 22,
+          "samples": 34
+        },
+        "5000": {
+          "functions": 11,
+          "samples": 29
+        },
+        "10000": {
+          "functions": 0,
+          "samples": 0
+        },
+        "15000": {
+          "functions": 0,
+          "samples": 0
+        }
+      },
+      "functions": [
+        {
+          "symbol": "lumen_local_135266480",
+          "name": "visit",
+          "samples": 21,
+          "blocks": 233
+        },
+        {
+          "symbol": "lumen_local_135266541",
+          "name": "distances",
+          "samples": 18,
+          "blocks": 1679
+        },
+        {
+          "symbol": "lumen_local_135266578",
+          "name": "grid",
+          "samples": 17,
+          "blocks": 5791
+        },
+        {
+          "symbol": "lumen_local_139460609",
+          "name": "copy_slot",
+          "samples": 15,
+          "blocks": 7
+        },
+        {
+          "symbol": "lumen_local_138412434",
+          "name": "twin #402 walkable",
+          "samples": 15,
+          "blocks": 60
+        },
+        {
+          "symbol": "lumen_local_135266497",
+          "name": "populate",
+          "samples": 11,
+          "blocks": 6243
+        },
+        {
+          "symbol": "lumen_local_137363521",
+          "name": "direct_call_received_moved(1)",
+          "samples": 11,
+          "blocks": 81
+        },
+        {
+          "symbol": "lumen_local_138412096",
+          "name": "twin #64 walkable",
+          "samples": 11,
+          "blocks": 60
+        },
+        {
+          "symbol": "lumen_local_135266479",
+          "name": "reachable",
+          "samples": 10,
+          "blocks": 1373
+        },
+        {
+          "symbol": "lumen_local_135266486",
+          "name": "",
+          "samples": 5,
+          "blocks": 103
+        },
+        {
+          "symbol": "lumen_local_135266473",
+          "name": "relief",
+          "samples": 5,
+          "blocks": 1548
+        },
+        {
+          "symbol": "lumen_local_139460613",
+          "name": "",
+          "samples": 3,
+          "blocks": 11
+        }
+      ]
+    }
+  },
+  "scene": {
+    "source_sha256": "cedf646d9307beae5505feebb0d0d136438ee7fb357af8e49b5e0aa3527a60b7",
+    "speed_object": {
+      "object": 18819768,
+      "hash": "8ef09d51759487821acdd102c9debcdf478cc46a86bf7a606a0a2859e8ecf088",
+      ".text": 14286075,
+      ".rdata": 2864372,
+      ".pdata": 11280,
+      ".xdata": 20052
+    },
+    "executable_sha256": "141f07b2c4a29fb5639ae3e9fb857e6e42adbb0ef98113fb56cd3c0c88924a84",
+    "unoptimized_ir_sha256": "39c0cd3945179f00982c0a00d9e218c21aaff3b78556dd4d43ba557ad21c3d00",
+    "matched": [
+      "ordinary",
+      "counters",
+      "samples",
+      "twins"
+    ],
+    "state_bytes": 2913470,
+    "state_sha256": "a6d7d5b64821e8d6ba3bebae88c564a45573664d4a06526fcc0cf0db5749eca8",
+    "single_run_ms": {
+      "generated": 238,
+      "construction": 107,
+      "production": 242,
+      "firstDraw": 1612,
+      "frames60": 158
+    },
+    "service_calls": 14149246,
+    "services_by_phase": {
+      "outside": {
+        "capture": 567859,
+        "call_native": 565354,
+        "call_site": 297221,
+        "clear": 280581,
+        "closure": 197569,
+        "runs": 194139,
+        "new_cell": 156023,
+        "arith": 113198,
+        "get_field": 111380,
+        "set_cell": 110268,
+        "load": 108181,
+        "new": 104248,
+        "get_index": 96678,
+        "set_index": 26326,
+        "get_called": 8606,
+        "next": 8298,
+        "define": 7215,
+        "compare": 5807,
+        "close_iterator": 2344,
+        "intrinsic": 2158,
+        "construct": 850,
+        "construct_enter": 850,
+        "set_field": 566,
+        "append": 541,
+        "extend": 476,
+        "iterate": 421,
+        "get_cell": 153,
+        "get_global": 103,
+        "set_upvalue_cell": 73,
+        "test": 40,
+        "instance_of": 27,
+        "rest_list": 23,
+        "format": 15,
+        "resumed": 13,
+        "yield": 13,
+        "new_class": 12,
+        "new_object": 12,
+        "accessor": 11,
+        "concat": 11,
+        "return": 9,
+        "neg": 6,
+        "delete": 5,
+        "call": 4
+      },
+      "generated": {
+        "capture": 356131,
+        "clear": 254175,
+        "call_native": 237800,
+        "new_cell": 150478,
+        "closure": 126792,
+        "runs": 126433,
+        "set_cell": 108890,
+        "arith": 93595,
+        "new": 78809,
+        "get_index": 48494,
+        "get_field": 43075,
+        "set_index": 25588,
+        "call_site": 2019,
+        "close_iterator": 617,
+        "get_called": 336,
+        "compare": 129,
+        "define": 109,
+        "intrinsic": 65,
+        "next": 47,
+        "construct": 40,
+        "construct_enter": 40,
+        "set_field": 36,
+        "iterate": 8,
+        "get_global": 7,
+        "increment": 5,
+        "instance_of": 5,
+        "extend": 3
+      },
+      "construction": {
+        "get_field": 202167,
+        "get_index": 123389,
+        "call_site": 80628,
+        "call_native": 22782,
+        "clear": 14212,
+        "capture": 9938,
+        "new_cell": 8879,
+        "get_called": 8178,
+        "arith": 7004,
+        "closure": 4257,
+        "new": 3252,
+        "compare": 2488,
+        "next": 2456,
+        "intrinsic": 1983,
+        "construct": 1809,
+        "construct_enter": 1809,
+        "set_cell": 1801,
+        "define": 1800,
+        "extend": 1201,
+        "iterate": 602,
+        "runs": 600,
+        "set_field": 440,
+        "close_iterator": 287,
+        "set_index": 246,
+        "set_upvalue_cell": 14,
+        "instance_of": 9,
+        "delete": 7,
+        "increment": 1
+      },
+      "production": {
+        "call_site": 349695,
+        "get_field": 237426,
+        "get_index": 231475,
+        "call_native": 18425,
+        "capture": 14447,
+        "clear": 13789,
+        "new_cell": 10296,
+        "arith": 8507,
+        "compare": 6183,
+        "closure": 5943,
+        "intrinsic": 5724,
+        "new": 3685,
+        "get_called": 3613,
+        "set_field": 2676,
+        "next": 2255,
+        "define": 1820,
+        "extend": 1205,
+        "set_cell": 1091,
+        "construct": 911,
+        "construct_enter": 911,
+        "set_index": 844,
+        "close_iterator": 798,
+        "iterate": 610,
+        "set_upvalue_cell": 90,
+        "delete": 79,
+        "instance_of": 72,
+        "test": 15,
+        "increment": 5
+      },
+      "firstDraw": {
+        "new": 1781585,
+        "clear": 1590233,
+        "call_native": 825868,
+        "lumen_v1_lookup_identity": 797628,
+        "get_called": 688183,
+        "define": 447003,
+        "get_index": 289298,
+        "arith": 180294,
+        "format": 117278,
+        "intrinsic": 95204,
+        "new_cell": 68539,
+        "set_index": 67612,
+        "get_field": 62977,
+        "call_site": 58227,
+        "concat": 33508,
+        "compare": 28226,
+        "capture": 4759,
+        "construct": 4363,
+        "construct_enter": 4363,
+        "next": 3664,
+        "set_field": 2718,
+        "close_iterator": 2168,
+        "closure": 2114,
+        "extend": 355,
+        "set_cell": 320,
+        "resumed": 304,
+        "yield": 304,
+        "iterate": 80,
+        "set_upvalue_cell": 45,
+        "rest_list": 31,
+        "append": 14,
+        "runs": 12,
+        "test": 4,
+        "accessor": 3,
+        "get_global": 3,
+        "neg": 3,
+        "get_cell": 2,
+        "return": 1
+      },
+      "frames60": {
+        "call_native": 623619,
+        "get_field": 109797,
+        "next": 50432,
+        "get_index": 31636,
+        "clear": 25048,
+        "get_called": 25047,
+        "arith": 16908,
+        "capture": 11729,
+        "new": 8337,
+        "call_site": 7870,
+        "new_cell": 7739,
+        "define": 5512,
+        "close_iterator": 5469,
+        "compare": 5439,
+        "closure": 2887,
+        "intrinsic": 2689,
+        "iterate": 1273,
+        "set_field": 1068,
+        "set_cell": 850,
+        "construct": 765,
+        "construct_enter": 765,
+        "extend": 286,
+        "test": 199,
+        "set_upvalue_cell": 194,
+        "set_index": 152,
+        "get_global": 1
+      }
+    },
+    "literal_objects": {
+      "all": 1805944,
+      "nonempty_with_slots": 1707638,
+      "two_fields": 1578124,
+      "two_numeric_fields": 1554703,
+      "xy": 1553603,
+      "numeric_xy": 1553603,
+      "numeric_xy_with_slots": 1553603
+    },
+    "top_methods": {
+      "method TextUnitAt": 1599111,
+      "method ListPush": 311938,
+      "method MapGet": 244678,
+      "method TextRepeat": 42223,
+      "method ListEvery": 30961,
+      "method MapHas": 19259,
+      "method SetAdd": 12517,
+      "method ListFind": 7288,
+      "method MapSet": 4762,
+      "method TypedFill": 2943,
+      "method ListSome": 2545,
+      "method MapValues": 2473
+    },
+    "cpu_sections": {
+      "runtime_and_driver": 705,
+      "compiled_functions": 444,
+      "outside_main_image": 30,
+      "compiled_helpers": 118,
+      "compiled_twins": 87
+    },
+    "cpu_by_phase": {
+      "outside": {
+        "samples": 291,
+        "top": [
+          {
+            "name": "outside_main_image",
+            "count": 20
+          },
+          {
+            "name": "lumen_local_138412716 twin #684 walkable",
+            "count": 8
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::Value as core::ops::drop::Drop>::drop",
+            "count": 8
+          },
+          {
+            "name": "<lumen_vm::managed::Context>::object",
+            "count": 7
+          },
+          {
+            "name": "lumen_local_135266542 distances",
+            "count": 7
+          }
+        ]
+      },
+      "generated": {
+        "samples": 100,
+        "top": [
+          {
+            "name": "lumen_local_135266481 visit",
+            "count": 15
+          },
+          {
+            "name": "lumen_local_135266498 populate",
+            "count": 8
+          },
+          {
+            "name": "lumen_local_135266487 ",
+            "count": 6
+          },
+          {
+            "name": "lumen_local_138412098 twin #66 walkable",
+            "count": 5
+          },
+          {
+            "name": "<lumen_vm::managed::Context>::t_new_shaped",
+            "count": 4
+          }
+        ]
+      },
+      "construction": {
+        "samples": 50,
+        "top": [
+          {
+            "name": "lumen_local_135266580 grid",
+            "count": 3
+          },
+          {
+            "name": "<lumen_vm::managed::Context>::t_read_hops (.llvm.15876797227261287560)",
+            "count": 2
+          },
+          {
+            "name": "lumen_vm::managed::text::buffer_of (.llvm.9900468299793581183)",
+            "count": 2
+          },
+          {
+            "name": "lumen_d1_get_field",
+            "count": 2
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::Value>::read_table::<core::result::Result<core::option::Option<(lumen_vm::managed::dynamic::Value, core::option::Option<(u64, u32)>, usize)>, ()>, <lumen_vm::managed::Context>::t_read_hops::{closure#1}>",
+            "count": 2
+          }
+        ]
+      },
+      "production": {
+        "samples": 113,
+        "top": [
+          {
+            "name": "lumen_local_135266580 grid",
+            "count": 8
+          },
+          {
+            "name": "lumen_local_135266542 distances",
+            "count": 7
+          },
+          {
+            "name": "<lumen_vm::managed::Context>::hook",
+            "count": 5
+          },
+          {
+            "name": "lumen_vm::managed::dynamic::library::typed_ops::call",
+            "count": 5
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::table::Table>::trace::<lumen_vm::collect::compact::Edges>::{closure#4} (.llvm.12378010531074629731)",
+            "count": 4
+          }
+        ]
+      },
+      "firstDraw": {
+        "samples": 747,
+        "top": [
+          {
+            "name": "lumen_local_135266903 grow",
+            "count": 60
+          },
+          {
+            "name": "lumen_local_135266871 ",
+            "count": 36
+          },
+          {
+            "name": "lumen_local_135266942 paint",
+            "count": 33
+          },
+          {
+            "name": "lumen_local_135266932 terrainLight",
+            "count": 32
+          },
+          {
+            "name": "lumen_local_135266870 fog",
+            "count": 27
+          }
+        ]
+      },
+      "frames60": {
+        "samples": 83,
+        "top": [
+          {
+            "name": "lumen_local_135266921 coverage",
+            "count": 9
+          },
+          {
+            "name": "<lumen_vm::managed::Context>::quick_intrinsic",
+            "count": 4
+          },
+          {
+            "name": "lumen_local_137363521 direct_call_received_moved(1)",
+            "count": 4
+          },
+          {
+            "name": "lumen_local_135266922 shadow",
+            "count": 3
+          },
+          {
+            "name": "<lumen_vm::managed::dynamic::Value>::read_table::<core::option::Option<core::option::Option<lumen_vm::managed::dynamic::Value>>, <lumen_vm::managed::Context>::t_raw_at::{closure#2}>",
+            "count": 3
+          }
+        ]
+      }
+    },
+    "diagnostic_calls": {
+      "body": 3037652,
+      "success": 67337733,
+      "bail": 31770
+    },
+    "most_frequent_units": [
+      {
+        "unit": 559,
+        "name": "hash",
+        "body": 29,
+        "success": 14083693,
+        "bail": 0
+      },
+      {
+        "unit": 197,
+        "name": "at",
+        "body": 12,
+        "success": 10385477,
+        "bail": 0
+      },
+      {
+        "unit": 882,
+        "name": "mix",
+        "body": 3,
+        "success": 10179171,
+        "bail": 0
+      },
+      {
+        "unit": 883,
+        "name": "smooth",
+        "body": 2,
+        "success": 6786114,
+        "bail": 0
+      },
+      {
+        "unit": 560,
+        "name": "noise",
+        "body": 16,
+        "success": 3393042,
+        "bail": 0
+      },
+      {
+        "unit": 198,
+        "name": "height",
+        "body": 6,
+        "success": 3129191,
+        "bail": 0
+      },
+      {
+        "unit": 888,
+        "name": "limit",
+        "body": 8,
+        "success": 2947584,
+        "bail": 0
+      },
+      {
+        "unit": 136,
+        "name": "riverX",
+        "body": 10,
+        "success": 1757189,
+        "bail": 0
+      },
+      {
+        "unit": 899,
+        "name": "mix3",
+        "body": 4,
+        "success": 1422869,
+        "bail": 0
+      },
+      {
+        "unit": 168,
+        "name": "walkable",
+        "body": 7,
+        "success": 1001063,
+        "bail": 4
+      },
+      {
+        "unit": 133,
+        "name": "rotate",
+        "body": 2,
+        "success": 997040,
+        "bail": 0
+      },
+      {
+        "unit": 135,
+        "name": "unproject",
+        "body": 8,
+        "success": 937158,
+        "bail": 0
+      }
+    ],
+    "bailouts": [
+      {
+        "unit": 187,
+        "name": "",
+        "body": 180002,
+        "success": 16610,
+        "bail": 30564
+      },
+      {
+        "unit": 601,
+        "name": "density",
+        "body": 13118,
+        "success": 784,
+        "bail": 409
+      },
+      {
+        "unit": 304,
+        "name": "isPrepaid",
+        "body": 2978,
+        "success": 160,
+        "bail": 380
+      },
+      {
+        "unit": 359,
+        "name": "travelTime",
+        "body": 6208,
+        "success": 0,
+        "bail": 105
+      },
+      {
+        "unit": 196,
+        "name": "heights",
+        "body": 16422,
+        "success": 797628,
+        "bail": 80
+      },
+      {
+        "unit": 200,
+        "name": "unprojectGround",
+        "body": 83,
+        "success": 797628,
+        "bail": 80
+      },
+      {
+        "unit": 649,
+        "name": "paved",
+        "body": 2638,
+        "success": 0,
+        "bail": 46
+      },
+      {
+        "unit": 253,
+        "name": "pathLevel",
+        "body": 1162,
+        "success": 0,
+        "bail": 33
+      },
+      {
+        "unit": 173,
+        "name": "protectedCell",
+        "body": 76,
+        "success": 0,
+        "bail": 31
+      },
+      {
+        "unit": 237,
+        "name": "pathDistance",
+        "body": 3907,
+        "success": 0,
+        "bail": 11
+      }
+    ],
+    "sample_runs": [
+      {
+        "last_us": 3013747,
+        "samples_by_phase": {
+          "outside": 291,
+          "generated": 100,
+          "construction": 50,
+          "production": 113,
+          "firstDraw": 747,
+          "frames60": 83
+        }
+      }
+    ],
+    "guest_attribution": {
+      "outside": {
+        "samples": 291,
+        "direct": 69,
+        "inferred": 152,
+        "unassigned": 70,
+        "ranked": {
+          "lumen_local_135266437 rotate": 21,
+          "lumen_local_135266489 forestEdge": 20,
+          "lumen_local_135266921 coverage": 19,
+          "lumen_local_135266436": 15,
+          "lumen_local_135266480 reachable": 12,
+          "lumen_local_135266443 bridge": 10,
+          "lumen_local_135266542 distances": 9,
+          "lumen_local_138412716 twin #684 walkable": 8,
+          "lumen_local_135266481 visit": 8,
+          "lumen_local_135266498 populate": 7,
+          "lumen_local_135266550 shortestPath": 6,
+          "lumen_local_135266580 grid": 6,
+          "lumen_local_138412436 twin #404 onWater": 5,
+          "lumen_local_135266393 C": 5,
+          "lumen_local_135266474 relief": 5,
+          "lumen_local_135266795 supply": 5,
+          "lumen_local_135267189": 4,
+          "lumen_local_135266492 generateWorld": 4
+        }
+      },
+      "generated": {
+        "samples": 100,
+        "direct": 54,
+        "inferred": 45,
+        "unassigned": 1,
+        "ranked": {
+          "lumen_local_135266481 visit": 27,
+          "lumen_local_135266498 populate": 15,
+          "lumen_local_135266572 territory": 7,
+          "lumen_local_135266487 ": 6,
+          "lumen_local_135266580 grid": 6,
+          "lumen_local_138412098 twin #66 walkable": 5,
+          "lumen_local_135266489 forestEdge": 5,
+          "lumen_local_135266577 isVisible": 5,
+          "lumen_local_135266493 random": 4,
+          "lumen_local_135266542 distances": 4,
+          "lumen_local_135266499 roll": 3,
+          "lumen_local_135266576 contains": 3,
+          "lumen_local_135266749 addRivalYard": 3,
+          "lumen_local_135266480 reachable": 2,
+          "lumen_local_135266487": 1,
+          "lumen_local_138412171 twin #139 canWalk": 1,
+          "lumen_local_138412716 twin #684 walkable": 1,
+          "lumen_local_135266575": 1
+        }
+      },
+      "construction": {
+        "samples": 50,
+        "direct": 10,
+        "inferred": 40,
+        "unassigned": 0,
+        "ranked": {
+          "lumen_local_135266795 supply": 16,
+          "lumen_local_135266580 grid": 9,
+          "lumen_local_135266662": 3,
+          "lumen_local_135266791 dispatch": 3,
+          "lumen_local_135266667 working": 3,
+          "lumen_local_135267144 update": 2,
+          "lumen_local_135266794 priority": 2,
+          "lumen_local_138412716 twin #684 walkable": 2,
+          "lumen_local_135266742 retaliate": 1,
+          "lumen_local_135266737 attacking": 1,
+          "lumen_local_135266797 tick": 1,
+          "lumen_local_135266550 shortestPath": 1,
+          "lumen_local_135266661 waitingFor": 1,
+          "lumen_local_135266672 produce": 1,
+          "lumen_local_135266560 move": 1,
+          "lumen_local_135266796": 1,
+          "lumen_local_135266530 isSpecialist": 1,
+          "lumen_local_135266393 C": 1
+        }
+      },
+      "production": {
+        "samples": 113,
+        "direct": 27,
+        "inferred": 85,
+        "unassigned": 1,
+        "ranked": {
+          "lumen_local_135266580 grid": 29,
+          "lumen_local_135267127 index": 16,
+          "lumen_local_135266550 shortestPath": 9,
+          "lumen_local_135266662": 7,
+          "lumen_local_135266661 waitingFor": 7,
+          "lumen_local_135266542 distances": 7,
+          "lumen_local_135266795 supply": 3,
+          "lumen_local_135266393 C": 3,
+          "lumen_local_135266532 population": 3,
+          "lumen_local_138412716 twin #684 walkable": 3,
+          "lumen_local_135266670 exhausted": 2,
+          "lumen_local_135266454 needsWorker": 2,
+          "lumen_local_135266629 productionLoad": 2,
+          "lumen_local_135266560 move": 2,
+          "lumen_local_135266797 tick": 2,
+          "lumen_local_135266603 nearest": 1,
+          "lumen_local_135266459 outputsFor": 1,
+          "lumen_local_135266794 priority": 1
+        }
+      },
+      "firstDraw": {
+        "samples": 747,
+        "direct": 344,
+        "inferred": 373,
+        "unassigned": 30,
+        "ranked": {
+          "lumen_local_135266903 grow": 81,
+          "lumen_local_135266932 terrainLight": 53,
+          "lumen_local_138412449 twin #417 stream": 43,
+          "lumen_local_135267082 highlandLayers": 42,
+          "lumen_local_138412398 twin #366 unprojectGround": 38,
+          "lumen_local_135266944 landscape": 37,
+          "lumen_local_135266870 fog": 37,
+          "lumen_local_135266871 ": 36,
+          "lumen_local_138412123 twin #91 height": 35,
+          "lumen_local_135266942 paint": 33,
+          "lumen_local_135266393 C": 32,
+          "lumen_local_135266908 turf": 19,
+          "lumen_local_135266879 originalRiver": 16,
+          "lumen_local_135266922 shadow": 15,
+          "lumen_local_138412426 twin #394 noise": 13,
+          "lumen_local_138412421 twin #389 hash": 13,
+          "lumen_local_135267040 rockArt": 13,
+          "lumen_local_135266921 coverage": 12
+        }
+      },
+      "frames60": {
+        "samples": 83,
+        "direct": 27,
+        "inferred": 54,
+        "unassigned": 2,
+        "ranked": {
+          "lumen_local_135266921 coverage": 19,
+          "lumen_local_135266922 shadow": 10,
+          "lumen_local_135266923 paintShadows": 6,
+          "lumen_local_135267095 release2": 6,
+          "lumen_local_135267024 person": 5,
+          "lumen_local_135267062 revealWork": 3,
+          "lumen_local_135267038 update": 3,
+          "lumen_local_135266829 artisanPose": 2,
+          "lumen_local_135266999 wind2": 2,
+          "lumen_local_135266917 expand": 2,
+          "lumen_local_135266986 bend": 2,
+          "lumen_local_135266816 station": 2,
+          "lumen_local_135266662": 2,
+          "lumen_local_135266992": 1,
+          "lumen_local_135267202 flush": 1,
+          "lumen_local_135267195 mark": 1,
+          "lumen_local_135267098 animate": 1,
+          "lumen_local_135266924 coalesce": 1
+        }
+      }
+    },
+    "identity_lookups": {
+      "hit": 797628
+    },
+    "field_site_layouts": [
+      {
+        "site": 635,
+        "name": "length",
+        "without_slot": 82734,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 82734
+      },
+      {
+        "site": 2711,
+        "name": "length",
+        "without_slot": 37322,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 37322
+      },
+      {
+        "site": 1512,
+        "name": "stock",
+        "without_slot": 30101,
+        "overflow_hits": 0,
+        "slot_hits": [
+          188,
+          755,
+          1,
+          80,
+          1
+        ],
+        "calls": 31126
+      },
+      {
+        "site": 1343,
+        "name": "stock",
+        "without_slot": 30132,
+        "overflow_hits": 0,
+        "slot_hits": [
+          381,
+          80,
+          1
+        ],
+        "calls": 30594
+      },
+      {
+        "site": 2715,
+        "name": "job",
+        "without_slot": 22616,
+        "overflow_hits": 0,
+        "slot_hits": [
+          6380,
+          1273
+        ],
+        "calls": 30269
+      },
+      {
+        "site": 2713,
+        "name": "kind",
+        "without_slot": 3186,
+        "overflow_hits": 0,
+        "slot_hits": [
+          4900,
+          5418,
+          4900,
+          4900,
+          2254,
+          457,
+          1
+        ],
+        "calls": 26016
+      },
+      {
+        "site": 2716,
+        "name": "owner",
+        "without_slot": 3186,
+        "overflow_hits": 0,
+        "slot_hits": [
+          4900,
+          5418,
+          4900,
+          4900,
+          2254,
+          457,
+          1
+        ],
+        "calls": 26016
+      },
+      {
+        "site": 3563,
+        "name": "length",
+        "without_slot": 25589,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 25589
+      },
+      {
+        "site": 6459,
+        "name": "id",
+        "without_slot": 24912,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 24912
+      },
+      {
+        "site": 4132,
+        "name": "length",
+        "without_slot": 13616,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 13616
+      },
+      {
+        "site": 870,
+        "name": "SQRT2",
+        "without_slot": 12489,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 12489
+      },
+      {
+        "site": 2703,
+        "name": "priorities",
+        "without_slot": 11389,
+        "overflow_hits": 0,
+        "slot_hits": [],
+        "calls": 11389
+      }
+    ],
+    "indexed_constant_hints": {
+      "lumber": 18474,
+      "stockyard": 17409,
+      "log": 16567,
+      "grain": 15869,
+      "water": 15775,
+      "flour": 15483,
+      "stone": 14625,
+      "bread": 12878,
+      "sheep": 12786,
+      "iron": 12776,
+      "coal": 12775,
+      "goldOre": 12773
+    },
+    "index_service_reads": {
+      "index_hints": 464519,
+      "index_shaped": 374368,
+      "index_nil": 156756,
+      "index_numbers": 214940
+    },
+    "index_by_key": {
+      "lumber": {
+        "index_hints": 18474,
+        "index_shaped": 2262,
+        "index_nil": 1689,
+        "index_numbers": 128
+      },
+      "stockyard": {
+        "index_hints": 17409,
+        "index_shaped": 8,
+        "index_nil": 8,
+        "index_numbers": 5
+      },
+      "log": {
+        "index_hints": 16567,
+        "index_shaped": 16559,
+        "index_nil": 6527,
+        "index_numbers": 10032
+      },
+      "grain": {
+        "index_hints": 15869,
+        "index_shaped": 15863,
+        "index_nil": 6418,
+        "index_numbers": 9445
+      },
+      "water": {
+        "index_hints": 15775,
+        "index_shaped": 15754,
+        "index_nil": 6204,
+        "index_numbers": 9550
+      },
+      "flour": {
+        "index_hints": 15483,
+        "index_shaped": 15415,
+        "index_nil": 6186,
+        "index_numbers": 9229
+      },
+      "stone": {
+        "index_hints": 14625,
+        "index_shaped": 14621,
+        "index_nil": 7149,
+        "index_numbers": 7472
+      },
+      "bread": {
+        "index_hints": 12878,
+        "index_shaped": 12878,
+        "index_nil": 6305,
+        "index_numbers": 6573
+      },
+      "sheep": {
+        "index_hints": 12786,
+        "index_shaped": 12786,
+        "index_nil": 6331,
+        "index_numbers": 6455
+      },
+      "iron": {
+        "index_hints": 12776,
+        "index_shaped": 12776,
+        "index_nil": 6321,
+        "index_numbers": 6455
+      },
+      "coal": {
+        "index_hints": 12775,
+        "index_shaped": 12775,
+        "index_nil": 6320,
+        "index_numbers": 6455
+      },
+      "goldOre": {
+        "index_hints": 12773,
+        "index_shaped": 12773,
+        "index_nil": 6318,
+        "index_numbers": 6455
+      },
+      "ironOre": {
+        "index_hints": 12772,
+        "index_shaped": 12772,
+        "index_nil": 6317,
+        "index_numbers": 6455
+      },
+      "fish": {
+        "index_hints": 12771,
+        "index_shaped": 12771,
+        "index_nil": 6316,
+        "index_numbers": 6455
+      },
+      "meat": {
+        "index_hints": 12770,
+        "index_shaped": 12770,
+        "index_nil": 6315,
+        "index_numbers": 6455
+      },
+      "wine": {
+        "index_hints": 12755,
+        "index_shaped": 12755,
+        "index_nil": 6301,
+        "index_numbers": 6454
+      }
+    },
+    "fields_before_lookup": {
+      "length": {
+        "field": 184586,
+        "field_shaped": 2,
+        "field_cached": 2,
+        "field_nil": 0
+      },
+      "kind": {
+        "field": 78115,
+        "field_shaped": 39301,
+        "field_cached": 39300,
+        "field_nil": 0
+      },
+      "stock": {
+        "field": 62835,
+        "field_shaped": 1908,
+        "field_cached": 1908,
+        "field_nil": 0
+      },
+      "owner": {
+        "field": 46871,
+        "field_shaped": 37600,
+        "field_cached": 37588,
+        "field_nil": 12
+      },
+      "id": {
+        "field": 42041,
+        "field_shaped": 28846,
+        "field_cached": 3030,
+        "field_nil": 25816
+      },
+      "job": {
+        "field": 38597,
+        "field_shaped": 38597,
+        "field_cached": 10407,
+        "field_nil": 28190
+      },
+      "built": {
+        "field": 38170,
+        "field_shaped": 18459,
+        "field_cached": 18459,
+        "field_nil": 0
+      },
+      "trip": {
+        "field": 18913,
+        "field_shaped": 6308,
+        "field_cached": 655,
+        "field_nil": 7452
+      },
+      "soldiers": {
+        "field": 18000,
+        "field_shaped": 13943,
+        "field_cached": 1411,
+        "field_nil": 16589
+      },
+      "frame": {
+        "field": 17004,
+        "field_shaped": 17004,
+        "field_cached": 14,
+        "field_nil": 16990
+      },
+      "paused": {
+        "field": 16800,
+        "field_shaped": 9717,
+        "field_cached": 9717,
+        "field_nil": 0
+      },
+      "x": {
+        "field": 16529,
+        "field_shaped": 6797,
+        "field_cached": 6797,
+        "field_nil": 0
+      },
+      "SQRT2": {
+        "field": 16034,
+        "field_shaped": 0,
+        "field_cached": 0,
+        "field_nil": 0
+      },
+      "y": {
+        "field": 15852,
+        "field_shaped": 6758,
+        "field_cached": 6757,
+        "field_nil": 0
+      },
+      "priorities": {
+        "field": 12769,
+        "field_shaped": 12769,
+        "field_cached": 0,
+        "field_nil": 12769
+      },
+      "camera": {
+        "field": 12003,
+        "field_shaped": 12003,
+        "field_cached": 6,
+        "field_nil": 0
+      }
+    },
+    "updates": {
+      "scope": "scene",
+      "count": 770,
+      "bytes": 1121533224,
+      "sha256": "3835078333a73031e9689e4773fd453f9456d9294b80bfa16bff64838fa1c464",
+      "changed": []
+    },
+    "diagnostic_source_sha256": "7d93d7623d982cd85af17475e150a466202ea01864945ec360e58e25435dcf68",
+    "diagnostic_object_sha256": "bb79f7395836246b1286bc46582bb172de095db4a41277deaf03684b5a363f67",
+    "draws": {
+      "commands": 59700,
+      "counts": {
+        "worldEffect": 1,
+        "texture": 460,
+        "camera": 71,
+        "spawn": 19024,
+        "move": 19790,
+        "layers": 19390,
+        "sun": 1,
+        "visible": 265,
+        "frame": 541,
+        "effect.visible": 71,
+        "uniforms": 71,
+        "destroy": 15
+      },
+      "bytes": 13986288,
+      "sha256": "424edb8eba24ad864f1fd168d6541f9cff66b1ee1bf6cfacd79c2e90013cb3c2"
+    },
+    "checkpoints": [
+      {
+        "name": "world",
+        "bytes": 1454919,
+        "sha256": "82f73a8f3f8385f8b75c76b0b00c9340f5bd2c65b622610ba7591b1ee49775e3"
+      },
+      {
+        "name": "placement",
+        "bytes": 1455356,
+        "sha256": "d04d2bda7cf7a3b3510c128cc0d0a8342baec050e90fdf1f71081de9acb1266b"
+      },
+      {
+        "name": "construction50",
+        "bytes": 1455526,
+        "sha256": "0e17cf49ef0808136af70138e2983e48eeb7a6c03eae1a0249d63ba6197b50d2"
+      },
+      {
+        "name": "construction350",
+        "bytes": 1455543,
+        "sha256": "2ecfe1777a55016ed71a28bf898c0ed185cdf68d3cae0e3ec595dce3a5c86ab9"
+      },
+      {
+        "name": "production50",
+        "bytes": 1456663,
+        "sha256": "77a5307902843aebd661aa3701a7648df49ab9d625518331578be21f5e15a6be"
+      },
+      {
+        "name": "production350",
+        "bytes": 1457756,
+        "sha256": "14f6e5663a0c8a1a594fc9c1d07d849540203b3a7015d8036d2180b38f792192"
+      },
+      {
+        "name": "firstDraw",
+        "bytes": 1457791,
+        "sha256": "3c42cbf91da6eb61e30564c4def7b57ed987ebe8efbd068808b3c9cfd89c58cf"
+      },
+      {
+        "name": "frame10",
+        "bytes": 1457925,
+        "sha256": "bea3df71e4d32bc8a5b026221f2f2345af4b3ddf6584748b1303901b61b62aa4"
+      },
+      {
+        "name": "frame70",
+        "bytes": 1457926,
+        "sha256": "0beeb8a219fbcbd38fc2c48c324c6cdd945ea5be39293d013a8f3022c85a8649"
+      },
+      {
+        "name": "lookupTables",
+        "bytes": 295300,
+        "sha256": "0892a6aedb66756e1c7acdffbb54d4f2b29db92254fc928fd0835a5cc49db7c6"
+      },
+      {
+        "name": "finalGraph",
+        "bytes": 56,
+        "sha256": "8afa6d972eab8b66730c7f398a40e00d7147b66ea044ff28ab61f013595faf6f"
+      }
+    ],
+    "unoptimized_block_profile": {
+      "object_sha256": "8ef09d51759487821acdd102c9debcdf478cc46a86bf7a606a0a2859e8ecf088",
+      "matched_samples": 649,
+      "total_samples": 1384,
+      "above": {
+        "1000": {
+          "functions": 169,
+          "samples": 361
+        },
+        "1500": {
+          "functions": 137,
+          "samples": 317
+        },
+        "3000": {
+          "functions": 66,
+          "samples": 173
+        },
+        "5000": {
+          "functions": 25,
+          "samples": 151
+        },
+        "10000": {
+          "functions": 2,
+          "samples": 1
+        },
+        "15000": {
+          "functions": 1,
+          "samples": 1
+        }
+      },
+      "functions": [
+        {
+          "symbol": "lumen_local_135266903",
+          "name": "grow",
+          "samples": 60,
+          "blocks": 6339
+        },
+        {
+          "symbol": "lumen_local_135266871",
+          "name": "",
+          "samples": 36,
+          "blocks": 1453
+        },
+        {
+          "symbol": "lumen_local_135266942",
+          "name": "paint",
+          "samples": 33,
+          "blocks": 1900
+        },
+        {
+          "symbol": "lumen_local_139460609",
+          "name": "copy_slot",
+          "samples": 32,
+          "blocks": 7
+        },
+        {
+          "symbol": "lumen_local_135266932",
+          "name": "terrainLight",
+          "samples": 32,
+          "blocks": 7144
+        },
+        {
+          "symbol": "lumen_local_135266870",
+          "name": "fog",
+          "samples": 27,
+          "blocks": 2063
+        },
+        {
+          "symbol": "lumen_local_135266481",
+          "name": "visit",
+          "samples": 21,
+          "blocks": 233
+        },
+        {
+          "symbol": "lumen_local_137363521",
+          "name": "direct_call_received_moved(1)",
+          "samples": 21,
+          "blocks": 84
+        },
+        {
+          "symbol": "lumen_local_139460613",
+          "name": "",
+          "samples": 20,
+          "blocks": 11
+        },
+        {
+          "symbol": "lumen_local_135266921",
+          "name": "coverage",
+          "samples": 19,
+          "blocks": 2871
+        },
+        {
+          "symbol": "lumen_local_137363522",
+          "name": "direct_call_received_moved(2)",
+          "samples": 18,
+          "blocks": 62
+        },
+        {
+          "symbol": "lumen_local_135266580",
+          "name": "grid",
+          "samples": 17,
+          "blocks": 5791
+        }
+      ]
+    }
+  }
+}

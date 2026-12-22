@@ -9,6 +9,7 @@ struct Link {
     scratch: GcScratch,
     // A boolean marks a counted weak edge.
     edges: Vec<(bool, Gc<Link>)>,
+    entries: Vec<(Gc<Link>, Gc<Link>)>,
     traces: Cell<usize>,
 }
 
@@ -19,30 +20,38 @@ unsafe impl GcPayload for Link {
 
     fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
         self.traces.set(self.traces.get() + 1);
-        let end = self.edges.len().min(from.saturating_add(limit));
-        for (weak, target) in &self.edges[from.min(end)..end] {
+        let bound = self.trace_bound();
+        let end = bound.min(from.saturating_add(limit));
+        let split = self.edges.len();
+        for (weak, target) in &self.edges[from.min(end).min(split)..end.min(split)] {
             if *weak {
                 v.weak(target);
             } else {
                 v.strong(target);
             }
         }
-        (end < self.edges.len()).then_some(end)
+        for (key, value) in &self.entries[from.min(end).saturating_sub(split)..end.saturating_sub(split)] {
+            v.weak(key);
+            v.guarded(value, key);
+        }
+        (end < bound).then_some(end)
     }
 
     fn clear(&mut self) {
         self.edges.clear();
+        self.entries.clear();
     }
 
     fn sweep_weak(&mut self, mut dead: impl FnMut(&GcBox<Self>) -> bool) {
         self.edges.retain(|(weak, target)| !weak || !dead(target));
+        self.entries.retain(|(key, _)| !dead(key));
     }
 }
 
 // SAFETY: every edge above owns a Gc. No external graph or host state.
 unsafe impl Counted for Link {
     fn trace_bound(&self) -> usize {
-        self.edges.len()
+        self.edges.len() + self.entries.len()
     }
 }
 
@@ -62,6 +71,52 @@ fn assert_clean(h: &Heap<Link>) {
         assert!(!g.gc_marked() && !g.gc_in_set());
         assert_eq!(g.gc_refs(), 0);
     });
+}
+
+#[test]
+fn guarded_values_reach_a_fixpoint_without_rooting_their_own_keys() {
+    for mode in 0..3 {
+        let h = heap();
+        let holder = h.alloc_box(Link::default());
+        let root = cycle(&h);
+        let key = cycle(&h);
+        let bridge = cycle(&h);
+        let value = cycle(&h);
+        bridge.borrow_mut().edges.push((false, key.clone()));
+        value.borrow_mut().edges.push((false, root.clone()));
+        // The second entry reaches the first key through a strong edge.
+        holder.borrow_mut().entries.extend([(key, value), (root.clone(), bridge)]);
+        let mut gc = Workspace::fixed(5 * std::mem::size_of::<Gc<Link>>()).unwrap();
+        let mut pass = || match mode {
+            0 => collect(&h, &mut NoHost),
+            1 => gc.collect(&h).unwrap(),
+            _ => loop {
+                if let Some(stats) = gc.step(&h, 1).unwrap() { break stats; }
+            },
+        };
+        let live = pass();
+        assert_eq!((live.marked, live.garbage), (5, 0));
+        assert_eq!(holder.borrow().entries.len(), 2);
+        drop(root);
+        let dead = pass();
+        assert_eq!((dead.marked, dead.garbage), (1, 4));
+        assert!(holder.borrow().entries.is_empty());
+        assert_clean(&h);
+    }
+}
+
+#[test]
+fn a_dead_guard_is_swept_even_when_its_value_has_an_external_owner() {
+    let h = heap();
+    let holder = h.alloc_box(Link::default());
+    let value = cycle(&h);
+    holder.borrow_mut().entries.push((cycle(&h), value.clone()));
+    let mut gc = Workspace::default();
+    assert_eq!(gc.collect(&h).unwrap().garbage, 1);
+    assert!(holder.borrow().entries.is_empty());
+    drop(value);
+    assert_eq!(gc.collect(&h).unwrap().garbage, 1);
+    assert_clean(&h);
 }
 
 #[test]

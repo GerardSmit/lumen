@@ -12,7 +12,7 @@ fn layout(i: &Insn) -> Option<(usize, usize)> {
         LoadNil => (1, i.b() + 1),
         ForNPrep | ForNLoop => (1, 3),
         LoadBool | LoadInt | LoadK | LoadKX | GetUpval | GetUpvalCell | SetUpvalCell
-        | JumpIf | JumpIfNot => (1, 1),
+        | JumpIf | JumpIfNot | JumpIfNil => (1, 1),
         Move | NewCell | GetCell | SetCell | Neg | Not | Len
         | AddK | SubK | MulK | DivK | IDivK | ModK | PowK => (2, 1),
         Add | Sub | Mul | Div | IDiv | Mod | Pow | Eq | Ne | Lt | Le | Gt | Ge => (3, 1),

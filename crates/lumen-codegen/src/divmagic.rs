@@ -44,6 +44,39 @@ pub fn signed32(d: i32) -> (i32, u32) {
     (if d < 0 { m.wrapping_neg() } else { m }, p - 32)
 }
 
+/// [`signed32`] for 64-bit division: `mulhs` is the high word of the signed 128-bit product.
+pub fn signed64(d: i64) -> (i64, u32) {
+    debug_assert!(!matches!(d, -1..=1));
+    const TWO63: u64 = 1 << 63;
+    let ad = d.unsigned_abs();
+    let t = TWO63 + ((d as u64) >> 63);
+    let anc = t - 1 - t % ad;
+    let mut p = 63u32;
+    let (mut q1, mut r1) = (TWO63 / anc, TWO63 - (TWO63 / anc) * anc);
+    let (mut q2, mut r2) = (TWO63 / ad, TWO63 - (TWO63 / ad) * ad);
+    loop {
+        p += 1;
+        q1 = q1.wrapping_mul(2);
+        r1 = r1.wrapping_mul(2);
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1);
+            r1 = r1.wrapping_sub(anc);
+        }
+        q2 = q2.wrapping_mul(2);
+        r2 = r2.wrapping_mul(2);
+        if r2 >= ad {
+            q2 = q2.wrapping_add(1);
+            r2 = r2.wrapping_sub(ad);
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let m = q2.wrapping_add(1) as i64;
+    (if d < 0 { m.wrapping_neg() } else { m }, p - 64)
+}
+
 /// The magic multiplier `m`, the `add` indicator and shift `s` for unsigned 32-bit division by
 /// `d` (`d >= 2`, not a power of two). The quotient of `n / d` is:
 ///
@@ -112,6 +145,30 @@ mod tests {
             ((n - q) / 2 + q) >> (s - 1)
         } else {
             q >> s
+        }
+    }
+
+    fn sdiv64(n: i64, d: i64) -> i64 {
+        let (m, s) = signed64(d);
+        let mut q = ((n as i128 * m as i128) >> 64) as i64;
+        if d > 0 && m < 0 {
+            q = q.wrapping_add(n);
+        }
+        if d < 0 && m > 0 {
+            q = q.wrapping_sub(n);
+        }
+        q >>= s;
+        q.wrapping_add(((q as u64) >> 63) as i64)
+    }
+
+    #[test]
+    fn signed64_magic_matches_division() {
+        let mut ns: Vec<i64> = samples().into_iter().flat_map(|x| [x as i64, x as i32 as i64, (x as i64) << 31, -((x as i64) << 29)]).collect();
+        ns.extend([i64::MAX, i64::MIN, i64::MIN + 1, -1, 0, 1]);
+        for d in [2i64, 3, 5, 6, 7, 10, 12, 100, 160, 162, 1000, 641, 1 << 20, (1 << 33) + 1, i64::MAX, -2, -3, -7, -160, i64::MIN + 1] {
+            for &n in &ns {
+                assert_eq!(sdiv64(n, d), n.wrapping_div(d), "{n} / {d}");
+            }
         }
     }
 

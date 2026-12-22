@@ -1983,8 +1983,8 @@ impl Lower<'_> {
                     self.set(r, res);
                 }
             }
-            ConvOp::ToSint | ConvOp::ToUint | ConvOp::ToSintSat | ConvOp::ToUintSat => {
-                let signed = matches!(op, ConvOp::ToSint | ConvOp::ToSintSat);
+            ConvOp::ToSint | ConvOp::ToUint | ConvOp::ToSintSat | ConvOp::ToUintSat | ConvOp::ToSintAny => {
+                let signed = matches!(op, ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny);
                 let src = self.s(arg);
                 if to == Type::I32 {
                     let dst = self.def_s(r);

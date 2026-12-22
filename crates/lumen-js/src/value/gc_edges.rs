@@ -39,6 +39,10 @@ unsafe impl GcPayload for Object {
     unsafe fn last_but_one(this: *mut GcBox) {
         super::fn_pair_release(this)
     }
+
+    fn died(this: *const GcBox) {
+        super::note_died(this as usize);
+    }
 }
 
 /// Visit the edges an object holds outside its property map: its prototype and the objects its

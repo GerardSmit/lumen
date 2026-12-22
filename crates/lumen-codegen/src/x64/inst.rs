@@ -318,6 +318,14 @@ pub enum MInst {
         src: VReg,
         amt: VReg,
     },
+    /// The high word of `a * b` (signed or unsigned): `a` in RAX, the result in RDX.
+    MulHi {
+        signed: bool,
+        size: Size,
+        a: VReg,
+        b: VReg,
+        dst: VReg,
+    },
     /// Division: dividend in RAX, quotient (RAX) or remainder (RDX) out.
     Div {
         signed: bool,
@@ -589,6 +597,14 @@ impl MachInst for MInst {
                 out.push(Operand::use_reg(*amt));
                 out.push(Operand::def_reg(*dst));
             }
+            MulHi { a, b, dst, .. } => {
+                out.push(Operand::use_fixed(*a, super::regs::RAX));
+                out.push(Operand {
+                    late: true,
+                    ..Operand::use_any(*b)
+                });
+                out.push(Operand::def_fixed(*dst, super::regs::RDX));
+            }
             Div {
                 rem,
                 dividend,
@@ -704,7 +720,7 @@ impl MachInst for MInst {
     fn clobbers(&self) -> RegSet {
         match self {
             MInst::Call(c) => c.clobbers,
-            MInst::Div { .. } => RegSet::of(&[super::regs::RAX, super::regs::RDX]),
+            MInst::Div { .. } | MInst::MulHi { .. } => RegSet::of(&[super::regs::RAX, super::regs::RDX]),
             _ => RegSet::EMPTY,
         }
     }

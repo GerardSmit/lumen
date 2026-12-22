@@ -46,6 +46,9 @@ pub trait Target<L: Lang> {
     /// Whether a value goes as soon as nothing holds it, so that what its going runs (a finalizer)
     /// runs then. A copy to a variable that reads a register for the last time then clears it.
     fn releases(&self) -> bool { false }
+    /// Whether an iterator takes two registers: a sequence stepped by index and the index of its next
+    /// element, or any other iterator and nothing (see [`bc::Op::IterNext`]).
+    fn steps(&self) -> bool { false }
     /// The data of a function that the language keeps with its bytecode, such as the places of its
     /// handlers or of operations with a meaning of their own.
     fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> L::ProtoData;
@@ -206,6 +209,7 @@ fn function<L: Lang>(
     fold::open_flows(&mut w).map_err(&fail)?;
     fold::cover(&mut w);
     webs::split(&mut w).map_err(&fail)?;
+    if target.steps() { fold::iterators(&mut w); }
     fold::place_open(&mut w).map_err(&fail)?;
     let (live, assignment, scratch) = place(&mut w).map_err(&fail)?;
     let targets = jump_targets(&w);
@@ -216,7 +220,7 @@ fn function<L: Lang>(
         b.upvals(nupvals).bind(target.binds(f));
         let out = Out {
             b, target, w: &w, live: &live, loc: &assignment.loc, types, protos, function: f, places: vec![None; n + 1],
-            pending: vec![], rules: m.function_rules(f), far, scratch, held: 0, changed: vec![], consts: BTreeMap::new(), children: BTreeMap::new(), open: None,
+            pending: vec![], rules: m.function_rules(f), far, raise: assignment.raise.then(|| assignment.wide.max(256) as u32), scratch, held: 0, changed: vec![], consts: BTreeMap::new(), children: BTreeMap::new(), open: None,
             open_out: None, at: 0, last_term: false, targets: targets.clone(), handled: vec![], mains: vec![0; n], usual: m.usual,
         };
         match out.run(f.params) {
@@ -272,28 +276,56 @@ const TEMPS: usize = 4;
 /// does not fit. The registers from the last number on are for moves in and out of wide ones and for
 /// temporary values.
 fn place(w: &mut Work) -> Result<(Live, Assignment, usize), String> {
-    let (mut spill, mut limit, mut rebuilt) = (false, 256 - TEMPS, 0);
+    let (mut spill, mut raise, mut limit, mut rebuilt) = (false, false, 256 - TEMPS, 0);
+    // Only rebuilt calls change the code; the other retries keep its liveness and graph.
+    let mut known: Option<(Live, assign::Graph)> = None;
     loop {
         fold::cover(w);
-        let mut live = live::analyze(w)?;
-        live.show(&w.f.locals);
-        match assign::allocate(w, &live, limit, spill) {
+        let (live, graph) = match &known {
+            Some((live, graph)) => (live, graph),
+            None => {
+                let mut live = live::analyze(w)?;
+                live.show(&w.f.locals);
+                let graph = assign::graph(w, &live);
+                let (live, graph) = known.insert((live, graph));
+                (&*live, &*graph)
+            }
+        };
+        match assign::allocate(w, live, graph, limit, spill, raise) {
             Ok(assignment) => {
                 let free = if spill { limit } else { assignment.used };
-                return Ok((live, assignment, free));
+                return Ok((known.unwrap().0, assignment, free));
             }
             Err(Failure::Windows(bad)) => {
                 rebuilt += 1;
                 if rebuilt > w.f.code.len() + 8 { return Err("calls cannot be given windows".into()); }
                 fold::rebuild_calls(w, &bad)?;
+                known = None;
             }
             Err(Failure::Exhausted(why)) => {
-                if spill { return Err(why); }
-                spill = true;
-                limit = 256 - scratch_need(w, &live);
+                if !spill {
+                    spill = true;
+                    limit = 256 - scratch_need(w, live);
+                } else if !raise && raisable(w) {
+                    raise = true;
+                } else {
+                    return Err(why);
+                }
             }
         }
     }
+}
+
+/// Whether every operation that runs a frame above its registers can run raised: calls and
+/// constructions without open values, in a function that neither suspends nor catches for its
+/// whole frame.
+fn raisable(w: &Work) -> bool {
+    let f = &w.f;
+    f.frame_handler.is_none() && !f.traits.generator && !f.traits.asynchronous && w.anchors.is_empty() && w.outs.is_empty()
+        && f.code.iter().all(|i| match &i.op {
+            Op::TailCall { .. } | Op::ForInNext { .. } | Op::Yield { .. } => false,
+            op => op.open() == (false, false),
+        })
 }
 
 /// How many registers the widest instruction needs for the wide registers it uses.

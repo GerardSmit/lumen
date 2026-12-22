@@ -105,11 +105,14 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   teardown nested deeper is queued and runs as the outermost drop returns.
 
 ### `collect`
-- For counted strong and weak edges, `collect::compact::Workspace<T>` offers
+- For counted strong, weak and guarded edges, `collect::compact::Workspace<T>` offers
   `collect` and `step` with optional fixed candidate storage. A step spreads the
   reachability estimate across polls and verifies the current candidate graph
-  atomically before sweeping. Luau uses this path. Hosts with special roots,
-  guarded edges or finalizers keep the general collector below.
+  atomically before sweeping. During verification it revisits reachable holders
+  of guarded values until no more keys become live. The pending list uses the
+  holders' existing scratch words. Luau and the managed standalone runtime use
+  this path. Hosts with special roots, uncounted edges or finalizers use the
+  general collector below.
 - `fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) -> Stats`: the whole
   heap. `fn collect_set(heap, set: &mut Vec<Gc<T>>, host) -> Stats`: the same phases over an
   explicit candidate set (scratch bit `in set`; references from outside the set count as
@@ -327,7 +330,8 @@ resumes normal dispatch at that instruction. Run
     running `Lang::ext` (`Call { writes, branch }`) or exits to the interpreter (`Deopt`, the
     default); `Lang::jit_helper(op)` may keep a core op's slow path out of native code;
     `Lang::jit_mode()` picks `JitMode::{Off, On, Eager, Background}` (default:
-    `LUMEN_VM_JIT=0|off|eager|background`). `LUMEN_VM_JIT_DUMP=1` prints each optimized IR
+    `LUMEN_VM_JIT=0|off|eager|sync`; unset, hot code compiles on the background thread,
+    `Background`, and synchronously where there is no such thread). `LUMEN_VM_JIT_DUMP=1` prints each optimized IR
     function; `LUMEN_VM_JIT_DUMP=<dir>` writes its IR, host machine code and wasm module for
     `cargo run -p lumen-codegen --example jitdis` (see `docs/jit-notes/asm-audit.md`).
   - *Translation* (`jit/analyze.rs`, `jit/translate.rs`): one IR function per `Proto`, entered

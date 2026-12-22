@@ -47,7 +47,7 @@ impl Props {
     ) -> Props {
         Props {
             entries: EntryVec::inline_raw(named, 1, cap),
-            shape: shape.id,
+            shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),
             shape_rc: Some(shape),
             elems,
             proto_flag: Cell::new(false),
@@ -66,7 +66,7 @@ impl Props {
     fn array_map(shape: Rc<Shape>, sidecar: Option<Box<DenseBuffers>>) -> Props {
         Props {
             entries: EntryVec::new(),
-            shape: shape.id,
+            shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),
             shape_rc: Some(shape),
             elems: DenseStorage::from_box(sidecar),
             proto_flag: Cell::new(false),
@@ -161,7 +161,7 @@ mod tests {
             assert!(matches!(length.value(), Value::Num(n) if n == len as f64));
             assert_eq!(props.entries.len(), 1);
             assert!(props.elems.as_deref().is_none_or(|d| d.classic.is_none()));
-            assert_eq!(*shape.get_or_insert(props.shape), props.shape);
+            assert_eq!(*shape.get_or_insert(props.shape()), props.shape());
             for index in 0..len {
                 assert!(
                     matches!(props.get_index(index as u32).unwrap().value(), Value::Num(n) if n == index as f64)

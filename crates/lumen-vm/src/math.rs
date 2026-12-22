@@ -39,4 +39,5 @@ math!(ecmascript, "aot-ecma-math", f64,
       js_sign(x) => ecma_math::sign(x),
       js_clz32(x) => ecma_math::clz32(x),
       js_imul(x, y) => ecma_math::imul(x, y),
+      js_hypot(x, y) => ecma_math::hypot(&[x, y], libm::sqrt),
       js_pow(x, y) => ecma_math::pow(x, y, libm::pow));

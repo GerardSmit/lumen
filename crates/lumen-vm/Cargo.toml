@@ -72,7 +72,9 @@ aot-number-map = ["aot-table"]
 aot-observe = ["aot-managed"]
 # Tagged registers, tables, calls and library functions for programs whose
 # types are only known at run time. Suspension is a separate choice.
-aot-dynamic = ["aot-record", "aot-call", "aot-string", "aot-table", "portable-bytecode", "dep:libm", "dep:lumen-common", "lumen-common/portable-numbers", "lumen-common/portable-numbers-text", "lumen-common/portable-search", "lumen-common/portable-patterns", "lumen-common/portable-sort", "lumen-common/portable-library", "lumen-common/portable-special", "lumen-common/ecma-math", "lumen-common/portable-civil", "lumen-common/mt19937", "lumen-common/braces"]
+# Generated numeric calls use the same libm and ECMAScript operations via
+# their target C exports. The compiler only needs their ABI.
+aot-dynamic = ["aot-record", "aot-call", "aot-string", "aot-table", "portable-bytecode", "aot-ecma-math", "lumen-common/portable-numbers", "lumen-common/portable-numbers-text", "lumen-common/portable-search", "lumen-common/portable-patterns", "lumen-common/portable-sort", "lumen-common/portable-library", "lumen-common/portable-special", "lumen-common/portable-civil", "lumen-common/mt19937", "lumen-common/braces"]
 # Report every runtime error with its origin on the error channel.
 aot-trace = ["aot-dynamic"]
 # Integer overflow can promote to arbitrary precision, as the module's rules ask.

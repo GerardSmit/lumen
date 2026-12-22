@@ -39,6 +39,13 @@ pub fn parse_script(src: &str, strict: bool) -> Result<Vec<Stmt>, ParseError> {
     parse_script_inner(src, strict, false, false, &[], lazy_bodies(), false)
 }
 
+/// [`parse_script`] for TypeScript, with the text and the positions [`parse_module_ts`] leaves.
+#[cfg(feature = "aot-dynamic")]
+pub(crate) fn parse_script_ts(src: &str) -> Result<Vec<Stmt>, ParseError> {
+    parse_script_impl(src, false, false, false, &[], lazy_bodies(), false, true, false, None)
+        .map(|(body, ..)| body)
+}
+
 /// Classic-script hosts need the parser's actual directive-prologue result,
 /// including later directives and escaped string literals.
 pub(crate) fn parse_classic_script(src: &str) -> Result<(Vec<Stmt>, bool), ParseError> {

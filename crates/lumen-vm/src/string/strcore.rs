@@ -949,6 +949,22 @@ unsafe fn copy_small(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
+impl StrCore {
+    #[inline(always)]
+    pub(super) fn is_loose(&self) -> bool {
+        self.hdr().strong.get().wrapping_sub(2) < STRONG_STICKY - 2
+    }
+    #[inline(always)]
+    pub(super) fn give_back(&self) {
+        let c = &self.hdr().strong;
+        c.set(c.get() - 1);
+    }
+    #[inline(always)]
+    pub(super) fn share(&self) {
+        bump(&self.hdr().strong);
+    }
+}
+
 impl Clone for StrCore {
     #[inline]
     fn clone(&self) -> StrCore {
@@ -1014,6 +1030,16 @@ fn bump(c: &Cell<u32>) {
 
 /// Content equality; a rope compares its flattened bytes. Two known, different cached hashes
 /// settle it without reading the bytes.
+/// Whether the strings whose headers are at `a` and `b` hold the same bytes: 1 or 0 (for native
+/// code).
+///
+/// # Safety
+/// Both are headers of live strings ([`StrCore::into_raw`]); neither reference is taken.
+pub unsafe extern "C" fn raw_eq(a: *const u8, b: *const u8) -> u32 {
+    let (x, y) = (core::mem::ManuallyDrop::new(StrCore::from_raw(a)), core::mem::ManuallyDrop::new(StrCore::from_raw(b)));
+    (*x == *y) as u32
+}
+
 impl PartialEq for StrCore {
     fn eq(&self, other: &StrCore) -> bool {
         if StrCore::ptr_eq(self, other) {

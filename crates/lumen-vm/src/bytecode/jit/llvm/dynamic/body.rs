@@ -1,7 +1,7 @@
 //! Lower one function over register words. Values live in memory between
 //! instructions, so every join and backedge is trivially consistent. Tags
 //! already proven in the current block skip their check.
-use super::direct;
+use super::{big, direct};
 use super::program::{body_signature, Build, Host, Refs};
 use super::twin::{self, Kind, Sites};
 use crate::aot_abi::{self, dynamic::{self as abi, Intrinsic, Rules, Service}};
@@ -15,10 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Bit of a continuation id: an exception is pending at that point.
 const RAISED: u32 = 1 << 31;
-/// The addresses of the caches of field sites, two words each.
-const CACHE: u32 = 1 << 28;
-/// The state module of those caches.
-const CACHES: u32 = 0xd2;
 
 /// The first of consecutive registers, or zero when there are none.
 fn first(regs: &[Reg]) -> u32 { regs.first().map_or(0, |&r| r as u32) }
@@ -29,6 +25,15 @@ fn counted(first: u32, args: &Args) -> (u32, u32) {
     if args.open { (0, first + count) } else { (count + 1, 0) }
 }
 
+mod bitwise;
+pub(super) mod borrowed;
+mod cells;
+pub(super) mod limb;
+mod literals;
+mod owners;
+mod streams;
+pub(super) mod words;
+pub(super) use words::index as word_index;
 pub(super) mod typed;
 
 /// Branches that share one returning block. A function with thousands of calls would give
@@ -38,6 +43,11 @@ const EXIT_USES: u32 = 64;
 /// alone: such code runs about once, as the body of a module does, and its inline cases would
 /// only make the object larger and its compilation slower.
 const LARGE: usize = 1500;
+
+/// The owner of a set of captures. A closure literal feeding one
+/// pure scan can read the original register or outer capture directly.
+#[derive(Clone, Copy)]
+enum Environment<'a> { Unused, Data(Value), Literal(&'a [Capture]) }
 
 struct Lower<'a, 'f, 'p> {
     build: &'a mut Build<'p>,
@@ -50,9 +60,19 @@ struct Lower<'a, 'f, 'p> {
     ctx: Value,
     base: Value,
     rules: Rules,
+    /// A uniform function installs its rules once, before resume dispatch.
+    uniform_rules: bool,
     scratch: u32,
+    /// Reused key/value temporaries for an escaping scalar result.
+    record_base: Option<u32>,
     iterators: BTreeMap<usize, u32>,
-    /// The three registers with the rest of the range an iterator register stands for.
+    streams: BTreeMap<usize, twin::Stream>,
+    scans: BTreeMap<usize, streams::Projection>,
+    numeric: BTreeMap<usize, twin::NumericCall>,
+    /// There is evidence that this function computes with BigInts.
+    limbs: bool,
+    /// Three private words per confined iterator. A range uses all three.
+    /// A list or tuple holds only the next zero-based position here.
     ranges: BTreeMap<u32, u32>,
     /// First and last instruction of each loop.
     loops: Vec<(usize, usize)>,
@@ -85,13 +105,17 @@ struct Lower<'a, 'f, 'p> {
     returned: Option<Block>,
     /// The registers that hold no reference, and those to release on the way into a loop.
     clean: ir::live::Clean,
+    owners: owners::Owners,
     /// Where control enters such a loop from outside it, by the node it enters at, with an
     /// instruction outside the loop that goes there.
     preheaders: BTreeMap<Node, (Block, usize)>,
-    /// Releasing the registers of a loop on its way in.
-    releasing: bool,
     /// See [`LARGE`].
     large: bool,
+    /// Outer module initialization executes once. Its loops and the
+    /// numeric callees it invokes still merit a specialized body.
+    initializer: bool,
+    /// Ordered pool indices used by constant runs in this function.
+    literals: Vec<u8>,
 }
 
 /// What the analysis of a function lets its lowering do.
@@ -100,17 +124,37 @@ pub(super) struct Plan {
     pub typed: Option<typed::Typed>,
     /// Where an iterator is made that only `Next` reads, with its register.
     pub iterators: BTreeMap<usize, u32>,
+    pub streams: BTreeMap<usize, twin::Stream>,
+    pub numeric: BTreeMap<usize, twin::NumericCall>,
     pub ends: ir::live::Ends,
     pub clean: ir::live::Clean,
+}
+
+/// Place optional pairs after range cursors and before any reserved
+/// suffix. A function close to the image register limit can still use
+/// the original call without growing the frame.
+fn record_area(before: usize, words: usize, after: usize) -> (usize, Option<u32>) {
+    let ordinary = before + after;
+    if words == 0 || ordinary.saturating_add(words) > u16::MAX as usize {
+        (ordinary, None)
+    } else {
+        (ordinary + words, Some(before as u32))
+    }
 }
 
 /// Returns the function and how many registers its activation needs.
 pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32) -> Result<(Function, usize), String> {
     let p = &build.ir.functions[unit as usize];
-    let Plan { flow, typed, iterators, ends, clean } = plan;
+    let Plan { flow, typed, iterators, ends, clean, streams, numeric } = plan;
     let distinct: BTreeSet<u32> = iterators.values().copied().collect();
     let ranges: BTreeMap<u32, u32> = distinct.into_iter().zip((p.regs as u32..).step_by(3)).collect();
-    let registers = p.regs + 3 * ranges.len();
+    // At most one producer/consumer pair can be active. A compiler-private
+    // numeric slot carries the result across the ordinary generator creation.
+    let pending = streams.values().any(|s| matches!(s.op, twin::Operation::Produce { .. }));
+    let private = p.regs + 3 * ranges.len();
+    let words = sites.range((unit, 0)..=(unit, usize::MAX))
+        .map(|(_, site)| 2 * site.materialize.len()).max().unwrap_or(0);
+    let (registers, record_base) = record_area(private, words, usize::from(pending));
     let mut f = Function::new(&*p.name, body_signature());
     let mut b = FunctionBuilder::new(&mut f);
     let entry = b.create_entry_block();
@@ -118,12 +162,30 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let first = flow.entry();
     let order: Vec<(Node, usize)> = flow.nodes.clone();
     let mut leaders = BTreeSet::from([first]);
+    let scans = streams::projections(p, build.ir, &streams, &ends);
+    let mut alternate = Vec::new();
     let mut loops = Vec::new();
     for (n, &((state, pc), out)) in order.iter().enumerate() {
         let op = &p.code[pc].op;
         let following = order.get(n + 1).map(|&(node, _)| node);
         loops.extend(op.target().filter(|&to| to <= pc).map(|to| (to, pc)));
         leaders.extend(op.target().map(|to| flow.node(out, to)));
+        if let Some((field, _)) = following_field(p, pc, &ends) {
+            leaders.insert(flow.node(out, field + 1));
+            alternate.push(field + 1);
+        }
+        if let Some(next) = sites.get(&(unit, pc)).and_then(twin::Site::continuation) {
+            leaders.insert(flow.node(out, next));
+            alternate.push(next);
+        }
+        if let Some(plan) = numeric.get(&pc) {
+            leaders.insert(flow.node(out, plan.pack.next));
+            alternate.push(plan.pack.next);
+        }
+        if let Some(plan) = scans.get(&pc) {
+            leaders.insert(flow.node(out, plan.call + 1));
+            alternate.push(plan.call + 1);
+        }
         let apart = matches!(op, Op::ForInLoop { .. });
         if !op.ends() && (apart || Some(flow.node(out, pc + 1)) != following) { leaders.insert(flow.node(out, pc + 1)); }
         if let Op::Enter { handler, .. } = op { leaders.insert(flow.node(state, *handler)); }
@@ -135,15 +197,23 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     if let Some(t) = &typed { leaders.extend(t.fallbacks()); }
     let blocks = leaders.into_iter().map(|node| (node, b.create_block())).collect();
     let rules = build.ir.function_rules(p);
+    let uniform_rules = p.code.iter().all(|i| i.rules.is_none_or(|r| r == rules));
     let mut l = Lower {
-        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, iterators, ranges, loops,
+        initializer: p.params == 0 && p.captures == 0 && build.ir.init.contains(&(unit as usize)),
+        owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, alternate.into_iter()),
+        limbs: p.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Big { .. }, .. }
+            | Op::Binary { rhs: Operand::Const(Const::Big { .. }), .. })),
+        uniform_rules, streams, scans, numeric,
+        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, loops,
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, flow, state: 0, out: 0, resumes: vec![],
-        ends, returned: None, clean, preheaders: BTreeMap::new(), releasing: false, large: p.code.len() > LARGE,
+        ends, returned: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![],
     };
     // Where control falls from the previous instruction.
     let mut falls = None;
-    for ((state, pc), out) in order {
+    let mut nodes = order.as_slice();
+    while let Some((&((state, pc), out), rest)) = nodes.split_first() {
+        nodes = rest;
         if let Some(&block) = l.blocks.get(&(state, pc)) {
             if let Some((from, to)) = falls.take() {
                 let to = l.reach(from, to)?;
@@ -159,6 +229,19 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         l.rules = l.build.ir.rules_at(p, pc);
         let place = p.code[pc].at;
         l.b.set_source(place.line, place.column);
+        if matches!(p.code[pc].op, Op::GetCapture { .. }) && l.captured_cell_pair(rest)? {
+            nodes = &rest[1..];
+            falls = Some((out, pc + 2));
+            continue;
+        }
+        if l.large && matches!(p.code[pc].op, Op::Const { .. }) {
+            if let Some(count) = l.constant_run(rest)? {
+                nodes = &rest[count - 1..];
+                l.pc = pc + count - 1;
+                falls = Some((out, pc + count));
+                continue;
+            }
+        }
         if l.op().map_err(|why| format!("line {}, at {pc}: {why}", place.line))? { falls = Some((out, pc + 1)); }
     }
     if let Some((from, to)) = falls {
@@ -171,7 +254,8 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         (l.state, l.out) = (frame, frame);
         l.b.switch_to_block(block);
         l.known.clear();
-        l.load(h.value as u32, &Const::Nil)?;
+        // This synthetic edge has no instruction whose register facts apply.
+        l.call(Service::Clear, h.value as u32, 0, 0, 0)?;
         let to = l.entry((frame, h.at))?;
         l.b.jump(to, &[]);
     }
@@ -180,7 +264,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         l.known.clear();
         l.rules = l.build.ir.rules_at(p, at);
         let regs: Vec<u32> = l.clean.entering(from, at).map_or(vec![], |regs| regs.iter().map(|&r| r as u32).collect());
-        l.release_entering((state, at), &regs)?;
+        l.release_entering(&regs)?;
         let to = l.entry((state, at))?;
         l.b.jump(to, &[]);
     }
@@ -193,21 +277,65 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     }
     // Dispatch last, once every continuation is known.
     l.b.switch_to_block(entry);
-    for (n, (resume, raised)) in std::mem::take(&mut l.resumes).into_iter().enumerate() {
-        let id = n as u32 + 1;
-        for (id, to) in [(id, Some(resume)), (id | RAISED, raised)] {
-            let Some(to) = to else { continue };
-            let id = l.int(id);
-            let hit = l.b.icmp(IntCC::Eq, at, id);
-            let miss = l.b.create_block();
-            l.b.brif(hit, to, &[], miss, &[]);
-            l.b.switch_to_block(miss);
-        }
-    }
+    // Both the runtime and direct call helpers restore the caller's rule set.
+    if uniform_rules { l.write_rules(rules)?; }
     let first = quick.unwrap_or(l.blocks[&first]);
-    l.b.jump(first, &[]);
+    dispatch(&mut l.b, at, first, &l.resumes);
+    l.finish_literals()?;
+    super::bits::share_reductions(l.build, &mut l.b, &mut l.refs)?;
     l.b.finish();
     Ok((f, registers))
+}
+
+/// Resume ids start at one. Rotate the raised bit into the low bit to
+/// interleave each normal entry and its handler. Zero (an ordinary call)
+/// and unrecognized ids take the default edge without scanning the sites.
+fn dispatch(b: &mut FunctionBuilder<'_>, at: Value, first: Block, resumes: &[(Block, Option<Block>)]) {
+    match resumes {
+        [] => b.jump(first, &[]),
+        [(resume, handler)] => {
+            let one = b.iconst(Type::I32, 1);
+            let normal = b.icmp(IntCC::Eq, at, one);
+            if let Some(handler) = handler {
+                let other = b.create_block();
+                b.brif(normal, *resume, &[], other, &[]);
+                b.switch_to_block(other);
+                let raised = b.iconst(Type::I32, i64::from((RAISED | 1) as i32));
+                let caught = b.icmp(IntCC::Eq, at, raised);
+                b.brif(caught, *handler, &[], first, &[]);
+            } else {
+                b.brif(normal, *resume, &[], first, &[]);
+            }
+        }
+        _ => {
+            let one = b.iconst(Type::I32, 1);
+            let two = b.iconst(Type::I32, 2);
+            let pair = b.binary(Bin::Rotl, at, one);
+            let index = b.binary(Bin::Isub, pair, two);
+            let targets: Vec<_> = resumes.iter().flat_map(|&(resume, handler)| {
+                [(resume, vec![]), (handler.unwrap_or(first), vec![])]
+            }).collect();
+            b.br_table(index, &targets, (first, &[]));
+        }
+    }
+}
+
+/// Copy a non-owning word without discarding its auxiliary field. In
+/// particular a short text can carry a name hint, including on an indexed
+/// read followed by a record construction. Loading the two halves as-is
+/// keeps the tag and hint in their native order on either endianness.
+fn copy_word(b: &mut FunctionBuilder<'_>, src: Value, from: i32, dst: Value, to: i32) {
+    let head = b.load(MemKind::I64, src, from + abi::TAG_OFFSET as i32);
+    let bits = b.load(MemKind::I64, src, from + abi::BITS_OFFSET as i32);
+    b.store(MemKind::I64, dst, head, to + abi::TAG_OFFSET as i32);
+    b.store(MemKind::I64, dst, bits, to + abi::BITS_OFFSET as i32);
+}
+
+/// Loop-entry liveness excludes locals visible at that instruction. Keep
+/// the original NIL for a slot whose debugger-only scope could begin later.
+pub(super) fn unnamed_range(f: &ir::Function, first: u32, end: u32) -> bool {
+    let regs = first as usize..end as usize;
+    !f.locals.iter().any(|local| regs.contains(&local.reg))
 }
 
 impl Lower<'_, '_, '_> {
@@ -217,14 +345,14 @@ impl Lower<'_, '_, '_> {
     fn proven(&self, r: u32) -> ir::Type {
         self.build.types.get(self.unit as usize).map_or(ir::Type::Any, |t| t.get(self.pc, r as usize))
     }
-    /// Whether a register holds no reference here (see [`ir::live::Clean`]). While a loop's
-    /// registers are released on the way in, only what holds in the whole function counts.
-    fn never_held(&self, r: u32) -> bool {
-        if self.releasing { self.clean.plain(r as usize) } else { self.clean.at(self.pc, r as usize) }
-    }
+    /// Whether a register holds no reference here (see `ir::live::Clean`).
+    fn never_held(&self, r: u32) -> bool { self.clean.at(self.pc, r as usize) }
     /// The tag a register has here, when the block or the analysis tells it.
     fn tag_of(&self, r: u32) -> Option<u32> {
-        self.known.get(&r).copied().or_else(|| match self.proven(r) {
+        self.known.get(&r).copied().or_else(|| Self::type_tag(self.proven(r)))
+    }
+    fn type_tag(ty: ir::Type) -> Option<u32> {
+        match ty {
             ir::Type::Any => None,
             ir::Type::Bool => Some(abi::BOOL),
             ir::Type::Int32 => Some(abi::INT32),
@@ -233,7 +361,7 @@ impl Lower<'_, '_, '_> {
             ir::Type::Num => Some(abi::NUM),
             ir::Type::Text => None,
             ir::Type::Object(_) => Some(abi::REF),
-        })
+        }
     }
     fn tag(&mut self, r: u32) -> Value {
         match self.tag_of(r) {
@@ -241,66 +369,37 @@ impl Lower<'_, '_, '_> {
             None => self.b.load(MemKind::I32, self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32),
         }
     }
+    fn known_plain(&self, r: u32) -> bool {
+        self.never_held(r) || self.owners.vacant(self.pc, r) || self.tag_of(r).is_some_and(|t| t < abi::REF)
+    }
     /// The test that a register holds no reference, or None when that is known.
     fn tested_plain(&mut self, r: u32) -> Option<Value> {
-        if self.never_held(r) || self.tag_of(r).is_some_and(|t| t < abi::REF) { None } else { Some(self.plain(r)) }
+        if self.known_plain(r) { None } else { Some(self.plain(r)) }
     }
     /// Store a number or bool of a known tag over a register. A reference there is released first.
-    fn store(&mut self, r: u32, tag: u32, kind: MemKind, bits: Value, plain: Option<Value>) -> Result<(), String> {
-        let put = move |l: &mut Self| { let t = l.int(tag); l.put(r, t, kind, bits); };
-        match plain {
-            None => put(self),
-            Some(_) => self.overwrite(r, put, |l| { l.call(Service::Clear, r, 0, 0, 0)?; put(l); Ok(()) })?,
-        }
+    fn store(&mut self, r: u32, tag: u32, kind: MemKind, bits: Value) -> Result<(), String> {
+        self.replace(r)?;
+        let t = self.int(tag);
+        self.put(r, t, kind, bits);
         self.known.insert(r, tag);
         Ok(())
     }
-    /// `fast` where register `r` can be overwritten without a service, else `slow`. A reference
-    /// whose object has other owners is released inline, as `Value`'s drop does: only the last
-    /// owner and a sticky count need the service.
-    fn overwrite(
-        &mut self, r: u32, fast: impl FnOnce(&mut Self), slow: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
-        if self.never_held(r) || self.tag_of(r).is_some_and(|t| t < abi::REF) {
-            fast(self);
-            self.known.remove(&r);
-            return Ok(());
-        }
-        if self.cold() {
-            slow(self)?;
-            self.known.clear();
-            return Ok(());
-        }
-        // What the register holds now: the analysis tells what it holds once written.
-        let tag = match self.known.get(&r) {
-            Some(&t) => self.int(t),
-            None => self.b.load(MemKind::I32, self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32),
-        };
-        let reference = self.int(abi::REF);
-        let plain = self.b.icmp(IntCC::Ult, tag, reference);
-        let (yes, check, shared) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        let (no, done) = (self.b.create_block(), self.b.create_block());
-        self.b.brif(plain, yes, &[], check, &[]);
-        self.b.switch_to_block(check);
-        let handle = self.bits(MemKind::I64, r);
-        let count = self.b.load(MemKind::I32, handle, abi::STRONG_OFFSET);
-        let fine = direct::shared(&mut self.b, count);
-        self.b.brif(fine, shared, &[], no, &[]);
-        self.b.switch_to_block(shared);
-        let one = self.b.iconst(Type::I32, 1);
-        let less = self.b.binary(Bin::Isub, count, one);
-        self.b.store(MemKind::I32, handle, less, abi::STRONG_OFFSET);
-        self.b.jump(yes, &[]);
-        self.b.switch_to_block(yes);
-        fast(self);
-        self.b.jump(done, &[]);
-        self.b.switch_to_block(no);
-        slow(self)?;
+    /// The caller has checked every guard that can still use the old value.
+    /// Only a counted word can require a write to the physical frame.
+    fn vacate(&mut self, r: u32) -> Result<(), String> {
+        let (last, done) = (self.b.create_block(), self.b.create_block());
+        let delta = self.b.iconst(Type::I64, i64::from(r * abi::WORD_BYTES));
+        let slot = self.b.binary(Bin::Iadd, self.base, delta);
+        direct::vacate(&mut self.b, slot, done, last);
+        self.b.switch_to_block(last);
+        self.b.mark_cold();
+        self.call(Service::Clear, r, 0, 0, 0)?;
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
         self.known.clear();
         Ok(())
     }
+
     fn has_tag(&mut self, r: u32, tag: u32) -> Value {
         let (a, b) = (self.tag(r), self.int(tag));
         self.b.icmp(IntCC::Eq, a, b)
@@ -310,6 +409,7 @@ impl Lower<'_, '_, '_> {
     }
     /// The register holds no reference, so it can be overwritten directly.
     fn plain(&mut self, r: u32) -> Value {
+        if self.known_plain(r) { return self.int(1); }
         let (a, b) = (self.tag(r), self.int(abi::REF));
         self.b.icmp(IntCC::Ult, a, b)
     }
@@ -323,8 +423,11 @@ impl Lower<'_, '_, '_> {
     /// whole head (see [`Self::head`]) gets them from that store.
     fn put_tag(&mut self, address: Value, offset: i32, tag: Value) {
         let none = self.int(0);
+        self.put_header(address, offset, tag, none);
+    }
+    fn put_header(&mut self, address: Value, offset: i32, tag: Value, aux: Value) {
         self.b.store(MemKind::I32, address, tag, offset + abi::TAG_OFFSET as i32);
-        self.b.store(MemKind::I32, address, none, offset + abi::AUX_OFFSET as i32);
+        self.b.store(MemKind::I32, address, aux, offset + abi::AUX_OFFSET as i32);
     }
     /// The tag and `aux` of a register as one I64, to move a whole word.
     fn head(&mut self, r: u32) -> Value {
@@ -334,6 +437,20 @@ impl Lower<'_, '_, '_> {
         let at = r * abi::WORD_BYTES;
         self.b.store(MemKind::I64, self.base, head, (at + abi::TAG_OFFSET) as i32);
         self.b.store(MemKind::I64, self.base, bits, (at + abi::BITS_OFFSET) as i32);
+    }
+    /// The caller proved there is no owner to release. Only materialize
+    /// nil when a successor, handler or debugger can observe the slot.
+    fn clear_plain(&mut self, regs: impl Iterator<Item = u32>) {
+        let mut zero = None;
+        for r in regs {
+            if self.ends.ends(self.pc, r as usize) {
+                self.known.remove(&r);
+                continue;
+            }
+            let nil = *zero.get_or_insert_with(|| self.b.iconst(Type::I64, 0));
+            self.put_word(r, nil, nil);
+            self.known.insert(r, abi::NIL);
+        }
     }
     fn all(&mut self, tests: &[Value]) -> Value {
         emit::all(&mut self.b, tests)
@@ -404,7 +521,12 @@ impl Lower<'_, '_, '_> {
 
     /// Tell the runtime which rules the next service runs under, in a program that has several sets.
     fn record_rules(&mut self) -> Result<(), String> {
-        let Some(index) = self.build.rule_index(self.rules)? else { return Ok(()) };
+        if self.uniform_rules { return Ok(()); }
+        self.write_rules(self.rules)
+    }
+
+    fn write_rules(&mut self, rules: Rules) -> Result<(), String> {
+        let Some(index) = self.build.rule_index(rules)? else { return Ok(()) };
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let index = self.b.iconst(Type::I64, i64::from(index));
         self.b.store(MemKind::I64, stack, index, std::mem::offset_of!(abi::CallStack, rules) as i32);
@@ -432,6 +554,7 @@ impl Lower<'_, '_, '_> {
     fn call(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<(), String> {
         let status = self.raw(service, a, b, c, imm)?;
         self.known.clear();
+        if service.always_ok() { return Ok(()); }
         self.after(service, status)
     }
     /// Continue after `service` returned `status`: on OK here, else at the handler or the exit,
@@ -471,36 +594,200 @@ impl Lower<'_, '_, '_> {
 
     /// A call, through the numeric twin of the callee when the operands allow it. With `hands`
     /// a direct call moves the closure to the callee's frame and the arguments to its registers.
-    fn call_function(&mut self, a: u32, b: u32, c: u32, imm: u32, hands: bool) -> Result<(), String> {
-        let Some(site) = self.sites.get(&(self.unit, self.pc)).filter(|_| !self.cold()) else { return self.plain_call(a, b, c, imm, hands) };
-        let [quick, deliver, failed, slow, done] = std::array::from_fn(|_| self.b.create_block());
+    fn ordinary_call_function(&mut self, a: u32, b: u32, c: u32, imm: u32, hands: bool) -> Result<(), String> {
+        if imm != 0 || b == 0 || !matches!(c & (abi::RECEIVER - 1), 1 | 2) { return self.call(Service::Call, a, b, c, imm); }
+        let call = self.build.call_site(self.unit, self.pc);
+        if call == 0 { return self.call(Service::Call, a, b, c, imm); }
+        let site = self.sites.get(&(self.unit, self.pc)).filter(|s| {
+            (!self.large || self.in_loop()) && (s.unpack.is_none() || self.overlay.is_none())
+                && (s.materialize.is_empty() || self.record_base.is_some())
+        });
+        let Some(site) = site else { return self.plain_call(a, b, c, call, hands) };
+        let [slow, done] = std::array::from_fn(|_| self.b.create_block());
+        self.scalar_call(site, a, b, (slow, done), &[])?;
+        self.b.switch_to_block(slow);
+        self.known.clear();
+        self.plain_call(a, b, c, call, hands)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    fn environment_word(
+        &mut self, root: Environment<'_>, children: &[Value], parent: Option<u32>,
+        index: u32, by_value: bool, slow: Block,
+    ) -> Result<Value, String> {
+        let data = match (parent, root) {
+            (Some(p), _) => *children.get(p as usize).ok_or("missing enclosing closure guard")?,
+            (None, Environment::Unused) => return Err("unverified closure projection".into()),
+            (None, Environment::Data(data)) => data,
+            (None, Environment::Literal(captures)) => {
+                let at = match captures.get(index as usize).ok_or("bad capture in a projected callback")? {
+                    Capture::Reg(r) => borrowed::word(&mut self.b, self.base, *r as u32),
+                    Capture::Outer(i) => self.capture(*i as u32, slow),
+                };
+                return Ok(if by_value { at } else { self.cell_word(at, slow) });
+            }
+        };
+        let at = borrowed::word(&mut self.b, data, index);
+        Ok(if by_value { at } else { self.cell_word(at, slow) })
+    }
+
+    /// Follow checked parents first. A failed identity, representation
+    /// or call-site check restarts before any result is published.
+    fn checked_children(
+        &mut self, root: Environment<'_>, guards: &[twin::ChildGuard], slow: Block,
+    ) -> Result<Vec<Value>, String> {
+        let mut children = Vec::new();
+        for child in guards {
+            let word = match child.source {
+                twin::Source::Capture { parent, index, by_value } => {
+                    self.environment_word(root, &children, parent, index, by_value, slow)?
+                }
+                twin::Source::Global(name) => self.global_cell(name, slow),
+            };
+            let tag = self.b.load(MemKind::I32, word, abi::TAG_OFFSET as i32);
+            let reference = self.int(abi::REF);
+            let object = self.b.icmp(IntCC::Eq, tag, reference);
+            self.check(object, slow);
+            let bits = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+            let data = self.check_callee(bits, child.unit, slow)?;
+            if matches!(child.source, twin::Source::Capture { .. }) { children.push(data); }
+        }
+        Ok(children)
+    }
+
+    fn checked_capture(
+        &mut self, root: Environment<'_>, children: &[Value], input: twin::Input, slow: Block,
+    ) -> Result<Value, String> {
+        let twin::Input::Capture { child, index, by_value, kind } = input else {
+            return Err("a non-capture in a closure projection".into());
+        };
+        let word = self.environment_word(root, children, child, index, by_value, slow)?;
+        if kind.borrowed() {
+            borrowed::present(&mut self.b, word, slow);
+            Ok(word)
+        } else {
+            Ok(self.numeric_word(word, slow))
+        }
+    }
+
+    /// The pure call succeeds before any frame write, or the ordinary
+    /// code retries from the exact instruction whose operands were read.
+    fn scalar_call(
+        &mut self, site: &twin::Site, a: u32, b: u32, (slow, done): (Block, Block),
+        promoted: &[(u32, Kind, Value)],
+    ) -> Result<(), String> {
+        let [quick, deliver, failed] = std::array::from_fn(|_| self.b.create_block());
         let counter = self.b.symbol_addr(site.failures);
         let count = self.b.load(MemKind::I32, counter, 0);
-        let attempts = self.int(twin::ATTEMPTS);
-        let mut tests = vec![self.b.icmp(IntCC::Ult, count, attempts), self.has_tag(a, abi::REF)];
-        for (r, kind) in &site.args { tests.push(self.has_tag(*r, kind.tag().ok_or("an argument without a tag")?)); }
+        twin::attempt(&mut self.b, counter, count, slow);
+        // The typed predecessor has already established the exact
+        // representation of these arguments. Its word may be stale.
+        let machine = |r: u32, k: Kind| promoted.iter().find_map(|&(reg, kind, v)|
+            (r == reg && k == kind && k.tag().is_some()).then_some(v));
+        let function = if let Some((index, by_value)) = site.pack.as_ref().and_then(|p| p.capture) {
+            let at = self.capture(index, slow);
+            let word = if by_value { at } else { self.cell_word(at, slow) };
+            Some(word)
+        } else { None };
+        let reference = if let Some(word) = function {
+            let actual = borrowed::tag(&mut self.b, word);
+            let object = self.int(abi::REF);
+            self.b.icmp(IntCC::Eq, actual, object)
+        } else { self.has_tag(a, abi::REF) };
+        let mut tests = vec![reference];
+        // Under field roles a missing first argument shifts the remaining
+        // arguments. Even unused parameters must not alter their positions.
+        if self.rules.has(Rules::FIELD_ROLES) && b > 1 {
+            let hole = self.has_tag(a + 1, abi::HOLE);
+            tests.push(self.b.unary(UnaryOp::Eqz, hole));
+        }
+        if site.passes && !site.pack.as_ref().is_some_and(|p| p.nil_receiver) {
+            let receiver = match &site.pack {
+                Some(p) => p.receiver,
+                None => a.checked_sub(1),
+            }.ok_or("missing receiver")?;
+            let hole = self.has_tag(receiver, abi::HOLE);
+            tests.push(self.b.unary(UnaryOp::Eqz, hole));
+        }
+        for &(r, kind) in &site.args {
+            if machine(r, kind).is_some() { continue; }
+            if kind.borrowed() {
+                let hole = self.has_tag(r, abi::HOLE);
+                tests.push(self.b.unary(UnaryOp::Eqz, hole));
+                continue;
+            }
+            let tag = if matches!(kind, Kind::Record(_) | Kind::Packed) { abi::REF } else { kind.tag().ok_or("an argument without a tag")? };
+            tests.push(self.has_tag(r, tag));
+        }
         let guard = self.all(&tests);
         self.b.brif(guard, quick, &[], slow, &[]);
         self.b.switch_to_block(quick);
-        if let Some(unit) = site.verify {
-            let status = self.raw(Service::Runs, a, 0, 0, unit)?;
-            let (same, next) = (self.is_status(status, aot_abi::OK), self.b.create_block());
-            self.b.brif(same, next, &[], slow, &[]);
-            self.b.switch_to_block(next);
-        }
+        let (root, children) = if let Some(unit) = site.verify {
+            let bits = match function {
+                Some(word) => self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32),
+                None => self.bits(MemKind::I64, a),
+            };
+            let data = self.check_callee(bits, unit, slow)?;
+            let root = Environment::Data(data);
+            (root, self.checked_children(root, &site.children, slow)?)
+        } else { (Environment::Unused, Vec::new()) };
+        #[cfg(target_pointer_width = "64")]
+        for guard in &site.library { self.check_library(guard, slow); }
         let mut args = vec![self.int(twin::DEPTH)];
+        if site.args.iter().any(|a| a.1.borrowed()) || site.inputs.iter().any(|i| i.kind().borrowed()) {
+            args.push(self.ctx);
+        }
         for &(r, kind) in &site.args {
+            if let Some(value) = machine(r, kind) {
+                args.push(value);
+                continue;
+            }
             args.push(match kind {
                 Kind::Num => self.bits(MemKind::F64, r),
-                Kind::Int => self.bits(MemKind::I64, r),
+                Kind::Packed => self.packed_parameter(r, slow),
+                Kind::Borrowed | Kind::NumericFields => borrowed::word(&mut self.b, self.base, r),
+                Kind::Int | Kind::Big => self.bits(MemKind::I64, r),
                 Kind::Int32 | Kind::Bool => { let v = self.bits(MemKind::I64, r); self.b.convert(ConvOp::Wrap, Type::I32, v) }
                 _ => continue,
             });
         }
+        for &input in &site.inputs {
+            // These are borrowed words. Before the scalar-only call nothing
+            // can run a getter, release an owner or invalidate a prior read.
+            let at = match input {
+                twin::Input::Field { on, site } => self.cached_slot(on, site, false, slow),
+                twin::Input::Length { on, site } => {
+                    let n = self.view_length(on, site, slow);
+                    args.push(self.b.convert(ConvOp::FromUint, Type::F64, n));
+                    continue;
+                }
+                twin::Input::Capture { .. } => {
+                    args.push(self.checked_capture(root, &children, input, slow)?);
+                    continue;
+                }
+            };
+            args.push(self.numeric_word(at, slow));
+        }
+        if let Some((target, kind)) = site.staged {
+            let cell = match target {
+                twin::Location::Global(name) => self.writable_global(name, slow),
+                twin::Location::Capture(index) => self.environment_word(root, &children, None, index, false, slow)?,
+            };
+            let tag = self.b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
+            let want = self.int(kind.tag().ok_or("a staged cell without a numeric tag")?);
+            let fits = self.b.icmp(IntCC::Eq, tag, want);
+            self.check(fits, slow);
+            args.push(cell);
+        }
         let f = match self.refs.get(&site.id) {
             Some(&f) => f,
             None => {
-                let f = self.b.func.import_function(twin::signature(site.args.iter().map(|a| a.1), site.result), site.id);
+                let params = site.args.iter().map(|a| a.1).chain(site.inputs.iter().map(twin::Input::kind));
+                let sig = twin::outer_signature(params, site.result, site.staged.is_some());
+                let f = self.b.func.import_function(sig, site.id);
                 self.refs.insert(site.id, f);
                 f
             }
@@ -510,40 +797,62 @@ impl Lower<'_, '_, '_> {
         self.restore_rules(saved);
         self.b.brif(out[0], failed, &[], deliver, &[]);
         self.b.switch_to_block(deliver);
-        if site.want == 2 {
-            if !self.never_held(a) { self.call(Service::Clear, a, 0, 0, 0)?; }
-            let tag = site.result.tag().ok_or("a result without a tag")?;
-            let tag = self.int(tag);
-            match site.result {
-                Kind::Num => self.put(a, tag, MemKind::F64, out[1]),
-                Kind::Int => self.put(a, tag, MemKind::I64, out[1]),
-                Kind::Int32 | Kind::Bool => { let v = self.b.convert(ConvOp::Sext, Type::I64, out[1]); self.put(a, tag, MemKind::I64, v); }
-                _ => {}
+        if let Some(unpack) = &site.unpack {
+            // The caller can compute between field reads. Guard every
+            // captured operand before publishing a single result, so a
+            // getter, an unset variable or a coercion takes the old path.
+            let mut columns = out[1..].to_vec();
+            self.calculate(&unpack.derived, &mut columns, &[], failed)?;
+            // The final guard can select an own callable or an existing
+            // method. Retain the actual word before releasing any input.
+            if let Some(read) = unpack.called {
+                let site = self.build.field_site(self.unit, read.pc);
+                self.checked_called(read.dst, read.on, site, failed)?;
             }
+            // All guards and the pure call succeeded. Replace each physical
+            // destination once, releasing its incoming owner. No alias to the
+            // record is live at the continuation, even on a handler edge.
+            for (&dst, &column) in &unpack.writes {
+                if let Some(i) = column {
+                    self.store(dst, abi::NUM, MemKind::F64, columns[i])?;
+                } else {
+                    let nil = self.b.iconst(Type::I64, 0);
+                    self.store(dst, abi::NIL, MemKind::I64, nil)?;
+                }
+            }
+        } else if !site.materialize.is_empty() {
+            // All guards succeeded. Put the names and values in fresh
+            // private slots and let the usual allocation perform the only
+            // guest-visible operation. An allocation failure propagates
+            // through this call's handler without repeating the call.
+            let first = self.record_base.ok_or("missing record temporaries")?;
+            if out.len() != 1 + site.materialize.len() { return Err("wrong number of record components".into()); }
+            for (i, &key) in site.materialize.iter().enumerate() {
+                let r = first + 2 * i as u32;
+                let src = borrowed::constant_at(&mut self.b, self.ctx, key);
+                copy_word(&mut self.b, src, 0, self.base, (r * abi::WORD_BYTES) as i32);
+                let tag = self.int(abi::NUM);
+                self.put(r + 1, tag, MemKind::F64, out[1 + i]);
+            }
+            self.call(Service::New, a, first, site.materialize.len() as u32, abi::OBJECT)?;
+        } else if site.want == 2 {
+            let dst = site.pack.as_ref().map_or(a, |p| p.result);
+            self.scalar_result(dst, site.result, &out[1..])?;
         }
-        self.b.jump(done, &[]);
+        if let Some(p) = &site.pack { self.retire_inputs(&p.dead)?; }
+        let resume = if let Some(next) = site.continuation() { self.at(next)? } else { done };
+        self.b.jump(resume, &[]);
         self.b.switch_to_block(failed);
         self.b.mark_cold();
-        let one = self.int(1);
-        let more = self.b.binary(Bin::Iadd, count, one);
-        self.b.store(MemKind::I32, counter, more, 0);
+        twin::failed(&mut self.b, counter, count);
         self.b.jump(slow, &[]);
-        self.b.switch_to_block(slow);
-        self.known.clear();
-        self.plain_call(a, b, c, imm, hands)?;
-        self.b.jump(done, &[]);
-        self.b.switch_to_block(done);
-        self.known.clear();
         Ok(())
     }
 
     /// A call through the service, by a call site that keeps its callee when the arguments are
     /// fixed and one result is wanted or none.
-    fn plain_call(&mut self, a: u32, b: u32, c: u32, imm: u32, hands: bool) -> Result<(), String> {
-        if imm != 0 || b == 0 || !matches!(c & (abi::RECEIVER - 1), 1 | 2) { return self.call(Service::Call, a, b, c, imm); }
-        self.build.calls += 1;
-        let site = self.build.calls;
-        if b - 1 > direct::ARGS { return self.call(Service::CallSite, a, b, c, site); }
+    fn plain_call(&mut self, a: u32, b: u32, c: u32, site: u32, hands: bool) -> Result<(), String> {
+        if b - 1 > direct::ARGS || self.cold() { return self.call(Service::CallSite, a, b, c, site); }
         // The helper enters the closure the site learned, see `direct`.
         self.record_rules()?;
         let f = direct::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands, c & abi::RECEIVER != 0)?;
@@ -556,7 +865,7 @@ impl Lower<'_, '_, '_> {
     /// `R(a)` constructed with the `b - 1` arguments from `a + 1`, through the helper that enters
     /// the initializer itself when there are few enough of them.
     fn construct(&mut self, a: u32, b: u32) -> Result<(), String> {
-        if b - 1 > direct::ARGS { return self.call(Service::Construct, a, b, 0, 0); }
+        if b - 1 > direct::ARGS || self.cold() { return self.call(Service::Construct, a, b, 0, 0); }
         self.record_rules()?;
         let f = direct::construction(self.build, &mut self.b, &mut self.refs, b - 1)?;
         let args = [self.ctx, self.base, self.int(a), self.int(self.scratch + abi::SITE), self.int(0)];
@@ -567,13 +876,14 @@ impl Lower<'_, '_, '_> {
 
     /// Emit `fast` when `guard` holds and the service otherwise.
     fn fast(
-        &mut self, guard: Value, fast: impl FnOnce(&mut Self), slow: impl FnOnce(&mut Self) -> Result<(), String>,
+        &mut self, guard: impl FnOnce(&mut Self) -> Value, fast: impl FnOnce(&mut Self), slow: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         if self.cold() {
             slow(self)?;
             self.known.clear();
             return Ok(());
         }
+        let guard = guard(self);
         let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.brif(guard, yes, &[], no, &[]);
         self.b.switch_to_block(yes);
@@ -588,7 +898,6 @@ impl Lower<'_, '_, '_> {
     }
 
     fn load(&mut self, dst: u32, value: &Const) -> Result<(), String> {
-        let k = self.build.pool.add(value);
         let (tag, bits) = match *value {
             Const::Nil => (abi::NIL, 0),
             Const::Null => (abi::NULL, 0),
@@ -602,62 +911,122 @@ impl Lower<'_, '_, '_> {
                 self.build.pool.natives.insert(id as u32);
                 (abi::NATIVE, i64::from(id as u32))
             }
-            Const::Text(_) | Const::Symbol(_) => return self.load_counted(dst, k),
+            Const::Text(_) | Const::Symbol(_) => {
+                let k = self.build.pool.add(value);
+                return self.load_text(dst, k, super::image::inline_text(&self.build.sets, value, k));
+            }
+            Const::Big { .. } if self.rules.has(Rules::DISTINCT_BIGINTS) && big::literal(value).is_some() => {
+                // Keep the feature requirement in the module image for the
+                // arbitrary-precision fallback, even if all reads fold.
+                self.build.pool.add(value);
+                (abi::BIG_UINT, big::literal(value).unwrap() as i64)
+            }
             Const::Big { .. } | Const::Bytes(_) | Const::List(_) | Const::Tuple(_)
-            | Const::Set(_) | Const::FrozenSet(_) | Const::Map(_) => return self.call(Service::Load, dst, 0, 0, k),
+            | Const::Set(_) | Const::FrozenSet(_) | Const::Map(_) => {
+                let k = self.build.pool.add(value);
+                return self.call(Service::Load, dst, 0, 0, k);
+            }
         };
-        if self.cold() && !self.never_held(dst) && !self.tag_of(dst).is_some_and(|t| t < abi::REF) {
-            self.call(Service::Load, dst, 0, 0, k)?;
-            self.known.insert(dst, tag);
-            return Ok(());
-        }
-        let guard = self.plain(dst);
-        self.fast(guard, |l| {
-            let (tag, bits) = (l.int(tag), l.b.iconst(Type::I64, bits));
-            l.put(dst, tag, MemKind::I64, bits);
-        }, |l| l.call(Service::Load, dst, 0, 0, k))?;
-        self.known.insert(dst, tag);
-        Ok(())
+        let bits = self.b.iconst(Type::I64, bits);
+        self.store(dst, tag, MemKind::I64, bits)
     }
 
-    /// Copy the module's constant `k`, an immutable counted value, into `dst`.
-    fn load_counted(&mut self, dst: u32, k: u32) -> Result<(), String> {
-        self.overwrite(dst, |l| {
-            let stack = l.b.load(MemKind::I64, l.ctx, 0);
-            let constants = l.b.load(MemKind::I64, stack, std::mem::offset_of!(abi::CallStack, constants) as i32);
-            let at = (k * abi::WORD_BYTES) as i32;
-            let tag = l.b.load(MemKind::I32, constants, at + abi::TAG_OFFSET as i32);
-            let head = l.b.load(MemKind::I64, constants, at + abi::TAG_OFFSET as i32);
-            let bits = l.b.load(MemKind::I64, constants, at + abi::BITS_OFFSET as i32);
-            l.retain(tag, bits);
-            l.put_word(dst, head, bits);
-        }, |l| l.call(Service::Load, dst, 0, 0, k))
+    /// [`Intrinsic::TagOf`]. The word tells the number of a value without a kind of its own and of
+    /// a text.
+    fn tag_number(&mut self, dst: u32, at: u32) -> Result<(), String> {
+        let slow = self.b.create_block();
+        let tag = self.tag(at);
+        let aux = self.b.load(MemKind::I32, self.base, (at * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+        let (text, _) = words::primitive_text(&mut self.b, tag, aux);
+        let short = self.int(abi::SHORT);
+        let scalar = self.b.icmp(IntCC::Ult, tag, short);
+        let told = self.b.binary(Bin::Bor, scalar, text);
+        self.check(told, slow);
+        let number = self.int(abi::REF + 1 + u32::from(abi::ON_TEXT));
+        let n = self.b.select(scalar, tag, number);
+        if self.rules.has(Rules::DOUBLE_NUMBERS) {
+            let n = self.b.convert(ConvOp::FromSint, Type::F64, n);
+            self.store(dst, abi::NUM, MemKind::F64, n)?;
+        } else {
+            let n = self.b.convert(ConvOp::Uext, Type::I64, n);
+            self.store(dst, abi::INT, MemKind::I64, n)?;
+        }
+        self.or(slow, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::TagOf as u32))
+    }
+
+    /// A named primitive type is already a module constant. For an
+    /// unknown numeric width one range check suffices if all four tags
+    /// share a spelling. Symbols, classes and hooks need the service.
+    fn type_name(&mut self, dst: u32, at: u32) -> Result<(), String> {
+        let slow = |l: &mut Self| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::TypeName as u32);
+        let names = &self.build.ir.library.kinds;
+        let name = |tag| abi::declared_type_name(abi::simple_type_kind(tag)?, tag, |kind| {
+            names.iter().find(|(k, _)| *k == kind).map(|(_, text)| text.as_str())
+        });
+        if let Some(tag) = self.tag_of(at) {
+            let Some(name) = name(tag) else { return slow(self) };
+            return self.load(dst, &Const::text(name));
+        }
+        let Some(number) = name(abi::NUM) else { return slow(self) };
+        if self.cold() || name(abi::INT) != Some(number) { return slow(self); }
+        let text = Const::text(number);
+        let miss = self.b.create_block();
+        let tag = self.tag(at);
+        let (first, span) = (self.int(abi::INT), self.int(abi::FLOAT32 - abi::INT));
+        let offset = self.b.binary(Bin::Isub, tag, first);
+        let numeric = self.b.icmp(IntCC::Ule, offset, span);
+        self.check(numeric, miss);
+        self.load(dst, &text)?;
+        self.or(miss, slow)
+    }
+
+    /// Inline words need no constant-table load or reference counting.
+    /// Always keep the image entry and the complete header, including aux.
+    fn load_text(&mut self, dst: u32, k: u32, short: Option<abi::Word>) -> Result<(), String> {
+        if let Some(word) = short {
+            self.replace(dst)?;
+            let (tag, aux) = (self.int(word.tag), self.int(word.aux));
+            let bits = self.b.iconst(Type::I64, word.bits as i64);
+            self.put_header(self.base, (dst * abi::WORD_BYTES) as i32, tag, aux);
+            self.b.store(MemKind::I64, self.base, bits, (dst * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
+            self.known.insert(dst, word.tag);
+        } else {
+            let at = borrowed::constant_at(&mut self.b, self.ctx, k);
+            self.read_slot(dst, at, None, None)?;
+            self.known.remove(&dst);
+        }
+        Ok(())
     }
 
     fn copy(&mut self, dst: u32, src: u32) -> Result<(), String> {
         if dst == src { return Ok(()); }
-        self.overwrite(dst, |l| {
-            let (tag, head, bits) = (l.tag(src), l.head(src), l.bits(MemKind::I64, src));
-            l.retain(tag, bits);
-            l.put_word(dst, head, bits);
-        }, |l| l.call(Service::Copy, dst, src, 0, 0))
+        let known = self.tag_of(src);
+        if self.known_plain(src) {
+            self.replace(dst)?;
+            copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, self.base, (dst * abi::WORD_BYTES) as i32);
+        } else {
+            let delta = self.b.iconst(Type::I64, i64::from(src * abi::WORD_BYTES));
+            let at = self.b.binary(Bin::Iadd, self.base, delta);
+            self.read_slot(dst, at, None, None)?;
+            self.known.remove(&dst);
+        }
+        if let Some(tag) = known { self.known.insert(dst, tag); }
+        Ok(())
     }
 
-    /// Move the value of `src`, which nothing reads again, into `dst`, and leave `src` NIL.
+    /// A dead plain source can stay untouched until overwrite or frame cleanup.
+    /// Keep the usual NIL for return sources observable by a debugger or handler.
+    /// A moved owner must disappear before any other release can see it.
     fn hand(&mut self, dst: u32, src: u32) -> Result<(), String> {
         if dst == src { return Ok(()); }
-        let take = |l: &mut Self| {
-            let (head, bits) = (l.head(src), l.bits(MemKind::I64, src));
-            l.put_word(dst, head, bits);
-            let zero = l.b.iconst(Type::I64, 0);
-            l.put_word(src, zero, zero);
-        };
-        self.overwrite(dst, take, |l| {
-            l.call(Service::Clear, dst, 0, 0, 0)?;
-            take(l);
-            Ok(())
-        })?;
+        if self.known_plain(src) && self.ends.ends(self.pc, src as usize) { return self.copy(dst, src); }
+        let known = self.tag_of(src);
+        self.replace(dst)?;
+        copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, self.base, (dst * abi::WORD_BYTES) as i32);
+        let zero = self.b.iconst(Type::I64, 0);
+        self.put_word(src, zero, zero);
         self.known.insert(src, abi::NIL);
+        if let Some(tag) = known { self.known.insert(dst, tag); }
         Ok(())
     }
 
@@ -666,6 +1035,15 @@ impl Lower<'_, '_, '_> {
     fn retain(&mut self, tag: Value, bits: Value) { direct::retain(&mut self.b, tag, bits) }
 
     fn arith(&mut self, op: Arith, a: u32, x: u32, rhs: &Operand, in_place: bool) -> Result<(), String> {
+        if !self.cold() && !in_place {
+            if let Some(slow) = self.limb(op, a, x, rhs) {
+                return self.or(slow, |l| l.ordinary_arith(op, a, x, rhs, in_place));
+            }
+        }
+        self.ordinary_arith(op, a, x, rhs, in_place)
+    }
+
+    fn ordinary_arith(&mut self, op: Arith, a: u32, x: u32, rhs: &Operand, in_place: bool) -> Result<(), String> {
         let (k, y) = match rhs { Operand::Const(k) => (Some(k), 0), Operand::Reg(r) => (None, *r as u32) };
         let (c, imm) = match k {
             Some(k) => (self.build.pool.add(k), op as u32 | abi::CONSTANT),
@@ -675,9 +1053,9 @@ impl Lower<'_, '_, '_> {
         let slow = move |l: &mut Self| l.call(Service::Arith, a, x, c, imm);
         if self.arith_known(op, a, x, rhs, slow)? { return Ok(()); }
         if self.cold() { return slow(self); }
+        let Some(number) = op.number() else { return self.bitwise(op, a, x, rhs, slow) };
         // A program on 32-bit integers rarely gets here with a double.
         if self.build.ir.usual == Number::Int32 { return slow(self); }
-        let Some(number) = op.number() else { return slow(self) };
         let floats = self.float_arith_known(number) && matches!(k, None | Some(Const::Num(_)));
         let ints = self.int_arith_known(number) && matches!(k, None | Some(Const::Int(_)));
         let mixes = self.float_arith_known(number) && matches!(k, None | Some(Const::Num(_) | Const::Int(_)));
@@ -685,9 +1063,16 @@ impl Lower<'_, '_, '_> {
         // Two numbers of one kind run inline, and an integer with a double as two doubles, as the
         // runtime takes them; anything else runs in the service.
         let (no, done) = (self.b.create_block(), self.b.create_block());
-        let plain = self.plain(a);
+        let ready = self.b.create_block();
+        let tag = self.b.append_block_param(ready, Type::I32);
+        let payload = self.b.append_block_param(ready, Type::I64);
+        let deliver = |l: &mut Self, code: u32, kind: MemKind, v: Value| {
+            let bits = if matches!(kind, MemKind::F64) { l.b.convert(ConvOp::Bitcast, Type::I64, v) } else { v };
+            let code = l.int(code);
+            l.b.jump(ready, &[code, bits]);
+        };
         if floats {
-            let mut tests = vec![self.has_tag(x, abi::NUM), plain];
+            let mut tests = vec![self.has_tag(x, abi::NUM)];
             if k.is_none() { tests.push(self.has_tag(y, abi::NUM)); }
             let guard = self.all(&tests);
             let (yes, next) = (self.b.create_block(), if ints || mixes { self.b.create_block() } else { no });
@@ -695,10 +1080,9 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(yes);
             let lhs = self.bits(MemKind::F64, x);
             let rhs = match k { Some(Const::Num(n)) => self.b.f64const(*n), _ => self.bits(MemKind::F64, y) };
-            let (tag, v) = (self.int(abi::NUM), self.float_arith(number, lhs, rhs));
-            self.put(a, tag, MemKind::F64, v);
-            self.b.jump(done, &[]);
-            self.b.switch_to_block(next);
+            let v = self.float_arith(number, lhs, rhs, Some(no))?;
+            deliver(self, abi::NUM, MemKind::F64, v);
+            if next != no { self.b.switch_to_block(next); }
         }
         if mixes {
             let (x_int, x_num) = (self.has_tag(x, abi::INT), self.has_tag(x, abi::NUM));
@@ -711,9 +1095,8 @@ impl Lower<'_, '_, '_> {
                     self.b.binary(Bin::Bor, first, second)
                 }
             };
-            let guard = self.all(&[test, plain]);
             let (yes, next) = (self.b.create_block(), if ints { self.b.create_block() } else { no });
-            self.b.brif(guard, yes, &[], next, &[]);
+            self.b.brif(test, yes, &[], next, &[]);
             self.b.switch_to_block(yes);
             let lhs = self.double_of(x, x_int);
             let rhs = match k {
@@ -724,13 +1107,12 @@ impl Lower<'_, '_, '_> {
                     self.double_of(y, y_int)
                 }
             };
-            let (tag, v) = (self.int(abi::NUM), self.float_arith(number, lhs, rhs));
-            self.put(a, tag, MemKind::F64, v);
-            self.b.jump(done, &[]);
-            self.b.switch_to_block(next);
+            let v = self.float_arith(number, lhs, rhs, Some(no))?;
+            deliver(self, abi::NUM, MemKind::F64, v);
+            if next != no { self.b.switch_to_block(next); }
         }
         if ints {
-            let mut tests = vec![self.has_tag(x, abi::INT), plain];
+            let mut tests = vec![self.has_tag(x, abi::INT)];
             if k.is_none() { tests.push(self.has_tag(y, abi::INT)); }
             let guard = self.all(&tests);
             let yes = self.b.create_block();
@@ -739,10 +1121,15 @@ impl Lower<'_, '_, '_> {
             let lhs = self.bits(MemKind::I64, x);
             let rhs = match k { Some(Const::Int(n)) => self.b.iconst(Type::I64, *n), _ => self.bits(MemKind::I64, y) };
             let (tag, kind, v) = self.int_arith(number, lhs, rhs, no);
-            let tag = self.int(tag);
-            self.put(a, tag, kind, v);
-            self.b.jump(done, &[]);
+            deliver(self, tag, kind, v);
         }
+        // Every operand check, overflow edge and conversion is complete.
+        // Commit once, after the last possible bailout. An aliased input
+        // was tested as numeric already, so cannot be an old owner.
+        self.b.switch_to_block(ready);
+        if a != x && (k.is_some() || a != y) { self.replace(a)?; }
+        self.put(a, tag, MemKind::I64, payload);
+        self.b.jump(done, &[]);
         self.b.switch_to_block(no);
         slow(self)?;
         self.b.jump(done, &[]);
@@ -759,22 +1146,30 @@ impl Lower<'_, '_, '_> {
         self.b.select(int, converted, double)
     }
 
-    /// Whether [`Self::float_arith`] computes `op` on two doubles as the runtime does. A division
-    /// that raises for a zero divisor needs the service, and so does a remainder of a rule other
-    /// than the floored one over doubles alone.
+    /// Truncating remainder is exact for two guarded whole operands.
+    /// Floored remainder with mixed numeric representations and throwing
+    /// division still require the service.
     fn float_arith_known(&self, op: ArithOp) -> bool {
-        if matches!(op, ArithOp::Div | ArithOp::IDiv | ArithOp::Mod) && self.rules.has(Rules::ZERO_DIVISION_THROWS) { return false; }
-        emit::float_op(op).is_some() || op == ArithOp::IDiv
-            || op == ArithOp::Mod && self.rules.has(Rules::FLOOR_MOD) && self.rules.has(Rules::DOUBLE_NUMBERS)
+        if matches!(op, ArithOp::Div | ArithOp::IDiv | ArithOp::Mod | ArithOp::Pow) && self.rules.has(Rules::ZERO_DIVISION_THROWS) { return false; }
+        emit::float_op(op).is_some() || matches!(op, ArithOp::IDiv | ArithOp::Pow)
+            || op == ArithOp::Mod && (!self.rules.has(Rules::FLOOR_MOD) || self.rules.has(Rules::DOUBLE_NUMBERS))
     }
 
     /// `op` on two doubles as the runtime's float arithmetic computes it. Only for an operator
     /// [`Self::float_arith_known`] accepts.
-    fn float_arith(&mut self, op: ArithOp, x: Value, y: Value) -> Value {
-        if let Some(float) = emit::float_op(op) { return self.b.binary(float, x, y); }
-        if op == ArithOp::Mod { return emit::float_floor_mod(&mut self.b, x, y); }
+    fn float_arith(&mut self, op: ArithOp, x: Value, y: Value, miss: Option<Block>) -> Result<Value, String> {
+        if let Some(float) = emit::float_op(op) { return Ok(self.b.binary(float, x, y)); }
+        if op == ArithOp::Pow {
+            let pair = super::native::Pair::power(self.rules);
+            let f = pair.import(self.build, &mut self.b, &mut self.refs)?;
+            return Ok(pair.call(&mut self.b, f, x, y));
+        }
+        if op == ArithOp::Mod {
+            if self.rules.has(Rules::FLOOR_MOD) { return Ok(emit::float_floor_mod(&mut self.b, x, y)); }
+            return Ok(emit::float_rem_whole(&mut self.b, x, y, miss.ok_or("remainder without a fallback")?));
+        }
         let q = self.b.binary(Bin::Fdiv, x, y);
-        self.b.unary(if self.rules.has(Rules::FLOOR_MOD) { UnaryOp::Floor } else { UnaryOp::Trunc }, q)
+        Ok(self.b.unary(if self.rules.has(Rules::FLOOR_MOD) { UnaryOp::Floor } else { UnaryOp::Trunc }, q))
     }
 
     /// Whether [`Self::int_arith`] computes `op` on two integers.
@@ -833,13 +1228,14 @@ impl Lower<'_, '_, '_> {
             Operand::Const(Const::Int32(n)) => l.b.iconst(Type::I64, i64::from(*n)),
             Operand::Const(_) => l.b.iconst(Type::I64, 0),
         };
-        let plain = self.tested_plain(a);
         match tag {
             abi::NUM => {
                 if !self.float_arith_known(number) { return Ok(false); }
                 let (left, right) = (self.bits(MemKind::F64, x), operand(self, MemKind::F64));
-                let v = self.float_arith(number, left, right);
-                self.store(a, abi::NUM, MemKind::F64, v, plain)?;
+                let miss = (number == ArithOp::Mod && !self.rules.has(Rules::FLOOR_MOD)).then(|| self.b.create_block());
+                let v = self.float_arith(number, left, right, miss)?;
+                self.store(a, abi::NUM, MemKind::F64, v)?;
+                if let Some(no) = miss { self.or(no, slow)?; }
             }
             abi::INT | abi::INT32 => {
                 // An overflow recomputes in the service, which applies the rules.
@@ -855,10 +1251,10 @@ impl Lower<'_, '_, '_> {
                     let store = self.b.create_block();
                     self.b.brif(fits, store, &[], no, &[]);
                     self.b.switch_to_block(store);
-                    self.store(a, tag, MemKind::I64, v, plain)?;
+                    self.store(a, tag, MemKind::I64, v)?;
                 } else {
                     let (tag, kind, v) = self.int_arith(number, left, right, no);
-                    self.store(a, tag, kind, v, plain)?;
+                    self.store(a, tag, kind, v)?;
                 }
                 self.b.jump(done, &[]);
                 self.b.switch_to_block(no);
@@ -872,102 +1268,148 @@ impl Lower<'_, '_, '_> {
         Ok(true)
     }
 
-    /// The I32 truth value of a comparison of two registers of one known type.
+    /// Compare inline when the known tags determine the operation.
     fn compare_known(&mut self, op: Compare, x: u32, y: u32) -> Option<Value> {
         let number = op.number()?;
+        // An empty operand short-circuits equality before any conversions or hooks.
+        if matches!(op, Compare::Eq | Compare::Ne | Compare::Strict) {
+            for (known, other) in [(x, y), (y, x)] {
+                if let Some(empty) = self.tag_of(known).filter(|&t| t <= abi::HOLE) {
+                    let loose = op != Compare::Strict && self.rules.has(Rules::LOOSE_EQUALITY);
+                    let tag = self.tag(other);
+                    let limit = self.int(if loose { abi::HOLE } else { empty });
+                    let cc = match (loose, op == Compare::Ne) {
+                        (true, false) => IntCC::Ule,
+                        (true, true) => IntCC::Ugt,
+                        (false, false) => IntCC::Eq,
+                        (false, true) => IntCC::Ne,
+                    };
+                    return Some(self.b.icmp(cc, tag, limit));
+                }
+            }
+        }
         let (tx, ty) = (self.tag_of(x)?, self.tag_of(y)?);
         let kind = match tx {
             abi::NUM => MemKind::F64,
             abi::INT | abi::INT32 => MemKind::I64,
-            abi::BOOL if matches!(op, Compare::Eq | Compare::Ne | Compare::Strict) => MemKind::I64,
+            abi::BOOL | abi::SHORT if matches!(op, Compare::Eq | Compare::Ne | Compare::Strict) => MemKind::I64,
             _ => return None,
         };
-        if tx != ty { return None; }
+        // The ABI sign-extends both integer representations to I64.
+        if tx != ty && !matches!((tx, ty), (abi::INT | abi::INT32, abi::INT | abi::INT32)) { return None; }
         let (a, b) = (self.bits(kind, x), self.bits(kind, y));
         Some(emit::compare(&mut self.b, number, a, b))
     }
 
+    /// Send scalar pairs to a shared result block. Leave the builder on
+    /// the fallback path, without generating tests for impossible operand tags.
+    fn compare_scalars(&mut self, op: Compare, x: u32, y: u32) -> Option<Block> {
+        let number = op.number()?;
+        let tags = (self.tag_of(x), self.tag_of(y));
+        let equal = matches!(op, Compare::Eq | Compare::Ne | Compare::Strict);
+        if self.limbs && matches!(tags, (Some(abi::BIG_UINT), None | Some(abi::BIG_UINT)) | (None, Some(abi::BIG_UINT))) {
+            let out = self.status_block();
+            self.compare_limbs(number, x, y, out);
+            return Some(out);
+        }
+        let text = |r| self.tag_of(r) == Some(abi::SHORT) || self.proven(r) == ir::Type::Text;
+        if text(x) || text(y) {
+            if !equal { return None; }
+            let (left, right) = (self.tag(x), self.tag(y));
+            let (a, b) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
+            let (out, next) = (self.status_block(), self.b.create_block());
+            let mut v = words::text_equal(&mut self.b, (left, a), (right, b), next);
+            if op == Compare::Ne { v = emit::not(&mut self.b, v); }
+            self.b.jump(out, &[v]);
+            self.b.switch_to_block(next);
+            return Some(out);
+        }
+        // A proven double anchors the comparison. The other word can be
+        // a double or an exactly representable integer, in either order.
+        let mixed = match tags {
+            (Some(abi::NUM), None | Some(abi::INT | abi::INT32)) => Some((x, y)),
+            (None | Some(abi::INT | abi::INT32), Some(abi::NUM)) => Some((y, x)),
+            _ => None,
+        };
+        if let Some((known, other)) = mixed {
+            let (out, next) = (self.status_block(), self.b.create_block());
+            let (tag, bits) = (self.tag(other), self.bits(MemKind::I64, other));
+            let v = typed::widen_number(&mut self.b, tag, bits, true, next);
+            let fixed = self.bits(MemKind::F64, known);
+            let (a, b) = if known == x { (fixed, v) } else { (v, fixed) };
+            let flag = emit::compare(&mut self.b, number, a, b);
+            self.b.jump(out, &[flag]);
+            self.b.switch_to_block(next);
+            return Some(out);
+        }
+        match tags {
+            (None, None | Some(abi::INT | abi::INT32)) | (Some(abi::INT | abi::INT32), None) => {
+                let left = (self.tag(x), self.bits(MemKind::I64, x));
+                let right = (self.tag(y), self.bits(MemKind::I64, y));
+                let (out, next) = (self.status_block(), self.b.create_block());
+                if self.limbs && tags == (None, None) { self.compare_limbs(number, x, y, out); }
+                words::compare_numbers(&mut self.b, number, left, right, out, next);
+                self.b.switch_to_block(next);
+                if equal {
+                    let loose = op != Compare::Strict && self.rules.has(Rules::LOOSE_EQUALITY);
+                    words::empty_equality(&mut self.b, left.0, right.0, loose, op == Compare::Ne, out);
+                }
+                Some(out)
+            }
+            (Some(abi::BOOL), None) | (None, Some(abi::BOOL)) if equal => {
+                let other = if tags.0.is_some() { y } else { x };
+                let (out, next) = (self.status_block(), self.b.create_block());
+                let boolean = self.has_tag(other, abi::BOOL);
+                self.check(boolean, next);
+                let (a, b) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
+                let v = emit::compare(&mut self.b, number, a, b);
+                self.b.jump(out, &[v]);
+                self.b.switch_to_block(next);
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     /// An I32 truth value of a comparison.
     fn compare(&mut self, op: Compare, x: u32, y: u32) -> Result<Value, String> {
-        let s = self.scratch;
-        let Some(number) = op.number() else {
-            self.call(Service::Compare, s, x, y, op as u32)?;
-            return Ok(self.flag(s));
-        };
         if let Some(v) = self.compare_known(op, x, y) { return Ok(v); }
-        let out = self.status_block();
-        let (nums, mixed) = (self.b.create_block(), self.b.create_block());
-        let (ints, slow) = (self.b.create_block(), self.b.create_block());
-        let both = |l: &mut Self, tag| {
-            let tests = [l.has_tag(x, tag), l.has_tag(y, tag)];
-            l.all(&tests)
-        };
-        let guard = both(self, abi::NUM);
-        self.b.brif(guard, nums, &[], mixed, &[]);
-        self.b.switch_to_block(nums);
-        let (a, b) = (self.bits(MemKind::F64, x), self.bits(MemKind::F64, y));
-        let v = emit::compare(&mut self.b, number, a, b);
-        self.b.jump(out, &[v]);
-        self.b.switch_to_block(mixed);
-        let guard = both(self, abi::INT);
-        self.b.brif(guard, ints, &[], slow, &[]);
-        self.b.switch_to_block(ints);
-        let (a, b) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
-        let v = emit::compare(&mut self.b, number, a, b);
-        self.b.jump(out, &[v]);
-        self.b.switch_to_block(slow);
-        // A hook may return any value. Branches test its truth.
+        let out = self.compare_scalars(op, x, y);
+        // Compare converts hook results to bool before returning.
+        let s = self.scratch;
         self.call(Service::Compare, s, x, y, op as u32)?;
-        let v = self.truth(s)?;
+        let v = self.flag(s);
+        let Some(out) = out else { return Ok(v) };
         self.b.jump(out, &[v]);
         self.b.switch_to_block(out);
-        self.known.clear();
         Ok(self.b.block_params(out)[0])
     }
 
-    /// A comparison whose value goes to `dst`: two integers or two doubles compare inline, and
-    /// the service decides the rest, whose hooks may give any value.
+    /// Write the inline result once, or let the comparison service write it directly.
     fn compare_into(&mut self, dst: u32, op: Compare, x: u32, y: u32) -> Result<(), String> {
         if let Some(v) = self.compare_known(op, x, y) { return self.store_flag(dst, v); }
-        let Some(number) = op.number().filter(|_| !self.cold()) else { return self.call(Service::Compare, dst, x, y, op as u32) };
-        let (nums, mixed, ints) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        let (slow, done) = (self.b.create_block(), self.b.create_block());
-        let both = |l: &mut Self, tag| {
-            let tests = [l.has_tag(x, tag), l.has_tag(y, tag)];
-            l.all(&tests)
-        };
-        // Each path starts from what holds before the comparison.
-        let entry = self.known.clone();
-        let guard = both(self, abi::NUM);
-        self.b.brif(guard, nums, &[], mixed, &[]);
-        for (block, tag, kind) in [(nums, abi::NUM, MemKind::F64), (ints, abi::INT, MemKind::I64)] {
-            if tag == abi::INT {
-                self.b.switch_to_block(mixed);
-                self.known = entry.clone();
-                let guard = both(self, abi::INT);
-                self.b.brif(guard, ints, &[], slow, &[]);
-            }
-            self.b.switch_to_block(block);
-            self.known = entry.clone();
-            let (a, b) = (self.bits(kind, x), self.bits(kind, y));
-            let v = emit::compare(&mut self.b, number, a, b);
+        let fast = if self.cold() { None } else { self.compare_scalars(op, x, y) };
+        let entry = core::mem::take(&mut self.known);
+        self.call(Service::Compare, dst, x, y, op as u32)?;
+        if let Some(fast) = fast {
+            let done = self.b.create_block();
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(fast);
+            self.known = entry;
+            let v = self.b.block_params(fast)[0];
             self.store_flag(dst, v)?;
             self.b.jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.known.clear();
         }
-        self.b.switch_to_block(slow);
-        self.known = entry;
-        self.call(Service::Compare, dst, x, y, op as u32)?;
-        self.b.jump(done, &[]);
-        self.b.switch_to_block(done);
-        self.known.clear();
+        self.known.insert(dst, abi::BOOL);
         Ok(())
     }
 
     /// Store the I32 truth value of a test as a bool.
     fn store_flag(&mut self, dst: u32, flag: Value) -> Result<(), String> {
         let bits = self.b.convert(ConvOp::Uext, Type::I64, flag);
-        let plain = self.tested_plain(dst);
-        self.store(dst, abi::BOOL, MemKind::I64, bits, plain)
+        self.store(dst, abi::BOOL, MemKind::I64, bits)
     }
 
     /// Convert a register of a known type without a service. False when the service decides.
@@ -980,13 +1422,11 @@ impl Lower<'_, '_, '_> {
             (abi::INT | abi::INT32, abi::NUM) => {
                 let bits = self.bits(MemKind::I64, src);
                 let v = self.b.convert(ConvOp::FromSint, Type::F64, bits);
-                let plain = self.tested_plain(dst);
-                self.store(dst, abi::NUM, MemKind::F64, v, plain)?;
+                self.store(dst, abi::NUM, MemKind::F64, v)?;
             }
             (abi::INT32, abi::INT) => {
                 let bits = self.bits(MemKind::I64, src);
-                let plain = self.tested_plain(dst);
-                self.store(dst, abi::INT, MemKind::I64, bits, plain)?;
+                self.store(dst, abi::INT, MemKind::I64, bits)?;
             }
             _ => return Ok(false),
         }
@@ -1046,110 +1486,128 @@ impl Lower<'_, '_, '_> {
         self.b.binary(Bin::Iadd, data, offset)
     }
 
-    /// Copy the word at `at` into `dst` when it is a bool or number, of tag `declared` when given,
-    /// and `dst` holds no reference. Otherwise control goes to `slow`.
-    fn load_scalar(&mut self, dst: u32, at: Value, declared: Option<u32>, slow: Block) {
-        let there = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
-        let fits = match declared {
-            Some(tag) => {
-                let tag = self.int(tag);
-                self.b.icmp(IntCC::Eq, there, tag)
-            }
-            None => self.scalar(there),
-        };
-        self.check(fits, slow);
-        if let Some(plain) = self.tested_plain(dst) { self.check(plain, slow); }
-        let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
-        self.put(dst, there, MemKind::I64, bits);
-    }
-
-    /// Store a bool or number in `src` over the word at `at` when that holds no reference.
-    /// Otherwise control goes to `slow`.
+    /// Replace an uncounted value, including NIL in a fresh layout. A hole
+    /// can denote a deleted field or an accessor behind an unchanged shape.
     fn store_scalar(&mut self, at: Value, src: u32, slow: Block) {
         let old = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
-        let plain = {
-            let reference = self.int(abi::REF);
-            self.b.icmp(IntCC::Ult, old, reference)
-        };
-        self.check(plain, slow);
+        let (reference, hole) = (self.int(abi::REF), self.int(abi::HOLE));
+        let plain = self.b.icmp(IntCC::Ult, old, reference);
+        let present = self.b.icmp(IntCC::Ne, old, hole);
+        let writable = self.all(&[plain, present]);
+        self.check(writable, slow);
+        self.store_plain_word(src, at, slow);
+    }
+
+    /// The caller has already checked that overwriting the destination is safe.
+    fn store_plain_word(&mut self, src: u32, at: Value, slow: Block) {
         let tag = self.tag(src);
         let scalar = self.scalar(tag);
         self.check(scalar, slow);
-        let bits = self.bits(MemKind::I64, src);
-        self.put_tag(at, 0, tag);
-        self.b.store(MemKind::I64, at, bits, abi::BITS_OFFSET as i32);
+        copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, at, 0);
     }
 
-    /// Two words of module storage for the cache of a field site: the shape a table had the field
-    /// in last, and its slot there.
-    fn site_cache(&mut self) -> Result<[Value; 2], String> {
-        let n = self.build.caches;
-        self.build.caches += 1;
-        let ids = [CACHE + 2 * n, CACHE + 2 * n + 1];
-        for (i, &id) in ids.iter().enumerate() { self.build.module.numeric_binding(CACHES, 2 * n + i as u32, id, 0.0)?; }
-        Ok(ids.map(|id| self.b.symbol_addr(id)))
-    }
-
-    /// The address of the word of the slot the cache of a site names, when the table in `on`
-    /// has the shape it names. Otherwise control goes to `slow`.
-    fn cached_slot(&mut self, on: u32, cache: [Value; 2], writes: bool, slow: Block) -> Value {
+    /// The current receiver and one-based slot recorded by this field operation in
+    /// the open context. A shape address is unique only while that context lives.
+    fn field_cache(&mut self, on: u32, site: u32, slow: Block) -> (Value, Value) {
         let view = self.view(on, slow);
         self.even(view, true, slow);
-        let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-        let cached = self.b.load(MemKind::I64, cache[0], 0);
-        let zero = self.b.iconst(Type::I64, 0);
-        let (same, some) = (self.b.icmp(IntCC::Eq, shape, cached), self.b.icmp(IntCC::Ne, shape, zero));
-        let hit = self.all(&[same, some]);
-        self.check(hit, slow);
-        let field = if writes { std::mem::offset_of!(abi::Direct, writes) } else { std::mem::offset_of!(abi::Direct, slots) };
-        let slots = self.b.load(MemKind::I64, view, field as i32);
-        let open = self.b.icmp(IntCC::Ne, slots, zero);
-        self.check(open, slow);
-        let slot = self.b.load(MemKind::I64, cache[1], 0);
-        let stride = self.b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
-        let offset = self.b.binary(Bin::Imul, slot, stride);
-        self.b.binary(Bin::Iadd, slots, offset)
+        let slot = borrowed::field_cache(&mut self.b, self.ctx, view, site, slow);
+        (view, slot)
     }
 
-    /// Keep what the service of a field site told in the scratch register `SITE` in the cache.
-    fn fill_cache(&mut self, cache: [Value; 2]) {
-        let at = ((self.scratch + abi::SITE) * abi::WORD_BYTES) as i32;
-        let shape = self.b.load(MemKind::I64, self.base, at + abi::BITS_OFFSET as i32);
-        let slot = self.b.load(MemKind::I64U32, self.base, at + abi::AUX_OFFSET as i32);
-        self.b.store(MemKind::I64, cache[0], shape, 0);
-        self.b.store(MemKind::I64, cache[1], slot, 0);
+    /// The same lasting shape has the same slot bounds. Reload its current
+    /// storage, since replacing a field need not change the shape.
+    pub(super) fn cached_slot(&mut self, on: u32, site: u32, writes: bool, slow: Block) -> Value {
+        let (view, slot) = self.field_cache(on, site, slow);
+        borrowed::slot(&mut self.b, view, slot, writes, slow)
     }
 
-    /// `on.name` through the cache of the site: a bool or number in the slot the cache names is
-    /// copied, and the service finds anything else and fills the cache.
-    fn get_cached(&mut self, dst: u32, on: u32, called: bool, name: u32) -> Result<(), String> {
-        if self.cold() { return self.call(Service::GetField, dst, on, u32::from(called), name); }
-        let cache = self.site_cache()?;
-        let slow = self.b.create_block();
-        let at = self.cached_slot(on, cache, false, slow);
-        self.load_scalar(dst, at, None, slow);
-        let site = (self.scratch + abi::SITE) << 1;
-        let ask = move |l: &mut Self| {
-            l.call(Service::GetField, dst, on, u32::from(called) | site, name)?;
-            l.fill_cache(cache);
-            Ok(())
+    /// The scratch register is always NIL. Older services simply overwrite
+    /// the request with their legacy reply and leave the context cache cold.
+    fn request_field(&mut self, site: u32) -> u32 {
+        let scratch = self.scratch + abi::SITE;
+        let at = (scratch * abi::WORD_BYTES) as i32;
+        let word = abi::Word::field_site(site);
+        let (id, bits) = (self.int(word.aux), self.b.iconst(Type::I64, word.bits as i64));
+        self.b.store(MemKind::I32, self.base, id, at + abi::AUX_OFFSET as i32);
+        self.b.store(MemKind::I64, self.base, bits, at + abi::BITS_OFFSET as i32);
+        scratch
+    }
+
+    /// Reuse a checked word directly as the receiver of the next field
+    /// read. A miss materializes the first result and leaves the second
+    /// read to its original site. Do not retain a borrowed address over
+    /// a write or an owner release.
+    fn nested_read(&mut self, temp: u32, at: Value) -> Result<(), String> {
+        if self.rules.has(Rules::FIELD_ROLES) { return Ok(()); }
+        let Some((pc, dst)) = following_field(self.f, self.pc, &self.ends) else { return Ok(()) };
+        for i in self.pc..=pc {
+            if self.build.ir.rules_at(self.f, i) != self.rules || self.clean.entering(i, i + 1).is_some() {
+                return Ok(());
+            }
+        }
+        let site = self.build.field_site(self.unit, pc);
+        let miss = self.b.create_block();
+        let view = borrowed::view(&mut self.b, at, miss);
+        let pos = borrowed::field_cache(&mut self.b, self.ctx, view, site, miss);
+        let word = borrowed::slot(&mut self.b, view, pos, false, miss);
+        self.read_slot(dst, word, None, Some(miss))?;
+        if dst != temp && !self.known_plain(temp) { self.release_entering(&[temp])?; }
+        let next = match &mut self.overlay {
+            Some(o) => o.edge_after(&mut self.b, (self.out, pc + 1), Some(dst)),
+            None => self.at(pc + 1)?,
         };
-        if self.in_loop() { self.or(slow, |l| l.cached_length(dst, on, cache, ask)) } else { self.or(slow, ask) }
+        self.b.jump(next, &[]);
+        self.b.switch_to_block(miss);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// `on.name` through the cache of the site: a present value in the slot the cache names is
+    /// copied, and the service finds anything else and fills the cache.
+    fn get_cached(&mut self, dst: u32, on: u32, field: &Const, name: u32) -> Result<(), String> {
+        if self.cold() { return self.call(Service::GetField, dst, on, 0, name); }
+        let site = self.build.field_site(self.unit, self.pc);
+        let slow = self.b.create_block();
+        let at = self.cached_slot(on, site, false, slow);
+        self.nested_read(dst, at)?;
+        self.read_slot(dst, at, None, Some(slow))?;
+        let ask = move |l: &mut Self| {
+            let scratch = l.request_field(site);
+            l.call(Service::GetField, dst, on, scratch << 1, name)
+        };
+        // Only a property registered as Length can fill LENGTH_SLOT. Ordinary
+        // fields such as point coordinates need no second cache lookup.
+        // A small helper may be the body of its caller's loop. Cache
+        // the resolution on any hot path, including a straight-line one.
+        let length = matches!(field, Const::Text(key) if
+            self.build.ir.library.properties.iter().any(|(_, spelling, id)|
+                *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()));
+        if length { self.or(slow, |l| l.cached_length(dst, on, site, ask)) } else { self.or(slow, ask) }
+    }
+
+    /// A property guard also verifies the prototype lookup and current
+    /// span, even when the previous receiver had the same element kind.
+    fn view_length(&mut self, on: u32, site: u32, slow: Block) -> Value {
+        use std::mem::offset_of;
+        let view = self.packed_parameter(on, slow);
+        let record = self.method_record(view, site, offset_of!(abi::Method, slot), false, slow);
+        let slot = self.b.load(MemKind::I32, record, offset_of!(abi::Method, slot) as i32);
+        let length = self.int(abi::LENGTH_SLOT);
+        let hit = self.b.icmp(IntCC::Eq, slot, length);
+        self.check(hit, slow);
+        self.scan_span(view, slow).1
     }
 
     /// The length of the container in `on` into `dst`, when the cache of the site found the length
     /// of containers of its shape ([`abi::LENGTH_SLOT`]); `ask` otherwise.
-    fn cached_length(&mut self, dst: u32, on: u32, cache: [Value; 2], ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+    fn cached_length(&mut self, dst: u32, on: u32, site: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         let slow = self.b.create_block();
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
-        let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-        let (cached, slot) = (self.b.load(MemKind::I64, cache[0], 0), self.b.load(MemKind::I64, cache[1], 0));
+        let (view, slot) = self.field_cache(on, site, slow);
         let length = self.b.iconst(Type::I64, i64::from(abi::LENGTH_SLOT));
-        let tests = [self.b.icmp(IntCC::Eq, shape, cached), self.b.icmp(IntCC::Eq, slot, length)];
-        let hit = self.all(&tests);
+        let hit = self.b.icmp(IntCC::Eq, slot, length);
         self.check(hit, slow);
-        self.count_into(dst, view, slow);
+        self.count_into(dst, view, Some(site), slow)?;
         self.or(slow, ask)
     }
 
@@ -1164,9 +1622,13 @@ impl Lower<'_, '_, '_> {
         let service = if receives { Service::Method } else { Service::GetCalled };
         if self.cold() { return self.call(service, dst, on, site, name); }
         let slow = self.b.create_block();
+        if !receives {
+            self.checked_called(dst, on, site, slow)?;
+            return self.or(slow, |l| l.call(service, dst, on, site, name));
+        }
         let view = self.view(on, slow);
         self.even(view, true, slow);
-        let record = self.method_record(view, site, offset_of!(abi::Method, passes), slow);
+        let record = self.method_record(view, site, offset_of!(abi::Method, passes), false, slow);
         let field = |f: usize| f as i32;
         // Own the function before the receiver's store can release anything.
         let at = field(offset_of!(abi::Method, function));
@@ -1174,52 +1636,80 @@ impl Lower<'_, '_, '_> {
         let head = self.b.load(MemKind::I64, record, at + abi::TAG_OFFSET as i32);
         let bits = self.b.load(MemKind::I64, record, at + abi::BITS_OFFSET as i32);
         self.retain(tag, bits);
-        if receives { self.copy(dst + 1, on)?; }
-        self.overwrite(dst, |l| l.put_word(dst, head, bits), |l| {
-            l.call(Service::Clear, dst, 0, 0, 0)?;
-            l.put_word(dst, head, bits);
-            Ok(())
-        })?;
+        self.copy(dst + 1, on)?;
+        self.replace(dst)?;
+        self.put_word(dst, head, bits);
         self.or(slow, |l| l.call(service, dst, on, site, name))
     }
 
-    /// The [`abi::Method`] record of site `site` when it holds for the table whose view is `view`:
-    /// the view has the shape and prototype the record names, no table the lookup read changed
-    /// since, and the I32 at `kind` in the record is not zero. Otherwise control goes to `slow`.
-    fn method_record(&mut self, view: Value, site: u32, kind: usize, slow: Block) -> Value {
-        use std::mem::{offset_of, size_of};
-        let stack = self.b.load(MemKind::I64, self.ctx, 0);
-        let count = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, method_count) as i32);
-        let index = self.b.iconst(Type::I64, i64::from(site - 1));
-        let kept = self.b.icmp(IntCC::Ult, index, count);
-        self.check(kept, slow);
-        let first = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, methods) as i32);
-        let offset = self.b.iconst(Type::I64, i64::from(site - 1) * size_of::<abi::Method>() as i64);
-        let record = self.b.binary(Bin::Iadd, first, offset);
-        let field = |f: usize| f as i32;
-        let (shape, proto) = (
-            self.b.load(MemKind::I64, view, field(offset_of!(abi::Direct, shape))),
-            self.b.load(MemKind::I64, view, field(offset_of!(abi::Direct, proto))),
-        );
-        let (kept_shape, kept_proto) = (
-            self.b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape))),
-            self.b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto))),
-        );
-        let counter = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, changes) as i32);
-        let now = self.b.load(MemKind::I32, counter, 0);
-        let then = self.b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
-        let marked = self.b.load(MemKind::I32, record, field(kind));
-        let (zero, none) = (self.b.iconst(Type::I64, 0), self.int(0));
-        let tests = [
-            self.b.icmp(IntCC::Eq, shape, kept_shape),
-            self.b.icmp(IntCC::Eq, proto, kept_proto),
-            self.b.icmp(IntCC::Ne, proto, zero),
-            self.b.icmp(IntCC::Eq, now, then),
-            self.b.icmp(IntCC::Ne, marked, none),
-        ];
-        let hit = self.all(&tests);
-        self.check(hit, slow);
-        record
+    fn checked_called(&mut self, dst: u32, on: u32, site: u32, slow: Block) -> Result<(), String> {
+        let view = self.view(on, slow);
+        self.even(view, true, slow);
+        let at = borrowed::called_word(&mut self.b, self.ctx, view, site, slow);
+        self.read_slot(dst, at, None, Some(slow))
+    }
+
+    /// Current stack and the zero-based record of a cache in it. The
+    /// runtime may grow the cache during any intervening ordinary call.
+    fn cache_entry<T>(&mut self, index: u32, count: usize, first: usize, slow: Block) -> (Value, Value) {
+        borrowed::cache_entry::<T>(&mut self.b, self.ctx, index, count, first, slow)
+    }
+
+    /// The call plan already checked the parameter layout and receiver
+    /// rules for this unit. Take the captures of the actual unbound
+    /// closure even when many instances share one image function.
+    fn check_callee(&mut self, bits: Value, unit: u32, slow: Block) -> Result<Value, String> {
+        let n = self.build.ir.functions[unit as usize].captures;
+        let n = u16::try_from(n).map_err(|_| "too many closure captures")?;
+        Ok(borrowed::closure(&mut self.b, bits, unit, n, slow))
+    }
+
+    fn method_entry(&mut self, site: u32, slow: Block) -> (Value, Value) {
+        borrowed::method_entry(&mut self.b, self.ctx, site, slow)
+    }
+
+    /// The program's declaration nominates the operation. Only a current
+    /// global, the exact unchanged receiver and the full native word prove it.
+    /// No guest operation or collection can intervene before or inside the twin.
+    #[cfg(target_pointer_width = "64")]
+    fn check_library(&mut self, guard: &twin::LibraryGuard, slow: Block) {
+        use std::mem::offset_of;
+        let cell = self.global_cell(guard.name, slow);
+        let tag = self.b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
+        let reference = self.int(abi::REF);
+        let is_object = self.b.icmp(IntCC::Eq, tag, reference);
+        self.check(is_object, slow);
+        let object = self.b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
+        for &(site, id) in &guard.hooks {
+            let (stack, record) = self.cache_entry::<abi::Site>(
+                site.wrapping_sub(1), offset_of!(abi::CallStack, site_count), offset_of!(abi::CallStack, sites), slow,
+            );
+            let actual = super::native::conversion_hook(&mut self.b, stack, record, object, slow);
+            let expected = self.int(id);
+            let same = self.b.icmp(IntCC::Eq, actual, expected);
+            self.check(same, slow);
+        }
+        let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+        self.even(view, true, slow);
+        for &(site, id) in &guard.fields {
+            let (_, record) = self.method_entry(site, slow);
+            let expected = self.b.load(MemKind::I32, record, offset_of!(abi::Method, spare) as i32);
+            let zero = self.int(0);
+            let tagged = self.b.icmp(IntCC::Ne, expected, zero);
+            self.check(tagged, slow);
+            let actual = self.b.load(MemKind::I32, view, offset_of!(abi::Direct, own_native) as i32);
+            let at = offset_of!(abi::Method, function) as i32;
+            let tag = self.b.load(MemKind::I32, record, at + abi::TAG_OFFSET as i32);
+            let bits = self.b.load(MemKind::I64, record, at + abi::BITS_OFFSET as i32);
+            let same = self.b.icmp(IntCC::Eq, actual, expected);
+            let function = super::native::exact_native(&mut self.b, tag, bits, u64::from(id));
+            let hit = self.b.binary(Bin::Band, same, function);
+            self.check(hit, slow);
+        }
+    }
+
+    fn method_record(&mut self, view: Value, site: u32, kind: usize, called: bool, slow: Block) -> Value {
+        borrowed::method_record(&mut self.b, self.ctx, view, site, kind, called, slow)
     }
 
     /// `on.name` where fields go through roles, through the [`abi::Method`] record of site `site`:
@@ -1232,40 +1722,18 @@ impl Lower<'_, '_, '_> {
         let slow = self.b.create_block();
         let view = self.view(on, slow);
         self.even(view, true, slow);
-        let record = self.method_record(view, site, offset_of!(abi::Method, slot), slow);
+        let record = self.method_record(view, site, offset_of!(abi::Method, slot), false, slow);
         let slot = self.b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
-        let slots = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, slots) as i32);
-        let (one, stride) = (self.b.iconst(Type::I64, 1), self.b.iconst(Type::I64, i64::from(abi::WORD_BYTES)));
-        let index = self.b.binary(Bin::Isub, slot, one);
-        let offset = self.b.binary(Bin::Imul, index, stride);
-        let at = self.b.binary(Bin::Iadd, slots, offset);
-        let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
-        let hole = self.int(abi::HOLE);
-        let held = self.b.icmp(IntCC::Ne, tag, hole);
-        self.check(held, slow);
-        let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
-        let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
-        self.retain(tag, bits);
-        self.overwrite(dst, |l| l.put_word(dst, head, bits), |l| {
-            l.call(Service::Clear, dst, 0, 0, 0)?;
-            l.put_word(dst, head, bits);
-            Ok(())
-        })?;
+        let at = borrowed::slot(&mut self.b, view, slot, false, slow);
+        self.read_slot(dst, at, None, Some(slow))?;
         self.or(slow, |l| l.call(Service::GetKept, dst, on, site, name))
     }
 
     /// The [`abi::Global`] record of the global the constant `name` names, when the globals did not
     /// change since the service kept it. Otherwise control goes to `slow`.
     fn global_record(&mut self, name: u32, slow: Block) -> Value {
-        use std::mem::{offset_of, size_of};
-        let stack = self.b.load(MemKind::I64, self.ctx, 0);
-        let count = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, global_count) as i32);
-        let index = self.b.iconst(Type::I64, i64::from(name));
-        let kept = self.b.icmp(IntCC::Ult, index, count);
-        self.check(kept, slow);
-        let first = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, globals) as i32);
-        let offset = self.b.iconst(Type::I64, i64::from(name) * size_of::<abi::Global>() as i64);
-        let record = self.b.binary(Bin::Iadd, first, offset);
+        use std::mem::offset_of;
+        let (stack, record) = self.cache_entry::<abi::Global>(name, offset_of!(abi::CallStack, global_count), offset_of!(abi::CallStack, globals), slow);
         let counter = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, writes) as i32);
         let now = self.b.load(MemKind::I32, counter, 0);
         let then = self.b.load(MemKind::I32, record, offset_of!(abi::Global, writes) as i32);
@@ -1276,23 +1744,16 @@ impl Lower<'_, '_, '_> {
 
     /// The global the constant `name` names into `dst`, from the cell its [`abi::Global`] record
     /// names while the globals did not change since the service kept it.
+    fn global_cell(&mut self, name: u32, slow: Block) -> Value {
+        let record = self.global_record(name, slow);
+        self.b.load(MemKind::I64, record, std::mem::offset_of!(abi::Global, cell) as i32)
+    }
+
     fn get_global(&mut self, dst: u32, optional: u32, name: u32) -> Result<(), String> {
         if self.cold() { return self.call(Service::GetGlobal, dst, 0, optional, name); }
         let slow = self.b.create_block();
-        let record = self.global_record(name, slow);
-        let cell = self.b.load(MemKind::I64, record, std::mem::offset_of!(abi::Global, cell) as i32);
-        let tag = self.b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
-        let hole = self.int(abi::HOLE);
-        let held = self.b.icmp(IntCC::Ne, tag, hole);
-        self.check(held, slow);
-        let head = self.b.load(MemKind::I64, cell, abi::TAG_OFFSET as i32);
-        let bits = self.b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
-        self.retain(tag, bits);
-        self.overwrite(dst, |l| l.put_word(dst, head, bits), |l| {
-            l.call(Service::Clear, dst, 0, 0, 0)?;
-            l.put_word(dst, head, bits);
-            Ok(())
-        })?;
+        let cell = self.global_cell(name, slow);
+        self.read_slot(dst, cell, None, Some(slow))?;
         self.or(slow, |l| l.call(Service::GetGlobal, dst, 0, optional, name))
     }
 
@@ -1313,13 +1774,22 @@ impl Lower<'_, '_, '_> {
         let is_object = self.b.icmp(IntCC::Eq, tag, reference);
         self.check(is_object, slow);
         let function = self.b.load(MemKind::I64, frame, held + abi::BITS_OFFSET as i32);
+        self.capture_at(function, index, slow)
+    }
+
+    /// The caller has proved the exact image function and its capture count.
+    fn capture_at(&mut self, function: Value, index: u32, slow: Block) -> Value {
+        use std::mem::offset_of;
         let view = self.b.load(MemKind::I64, function, abi::VIEW_OFFSET as i32);
         let data = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
         let zero = self.b.iconst(Type::I64, 0);
         let some = self.b.icmp(IntCC::Ne, data, zero);
         self.check(some, slow);
-        let offset = self.b.iconst(Type::I64, i64::from(index * abi::WORD_BYTES));
-        self.b.binary(Bin::Iadd, data, offset)
+        borrowed::word(&mut self.b, data, index)
+    }
+
+    fn numeric_word(&mut self, at: Value, slow: Block) -> Value {
+        borrowed::number(&mut self.b, at, slow)
     }
 
     /// The address of the word in the cell whose reference is at `at`. Otherwise control goes to `slow`.
@@ -1348,20 +1818,7 @@ impl Lower<'_, '_, '_> {
         let slow = self.b.create_block();
         let mut at = self.capture(index, slow);
         if cell { at = self.cell_word(at, slow); }
-        let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
-        if cell {
-            let hole = self.int(abi::HOLE);
-            let held = self.b.icmp(IntCC::Ne, tag, hole);
-            self.check(held, slow);
-        }
-        let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
-        let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
-        self.retain(tag, bits);
-        self.overwrite(dst, |l| l.put_word(dst, head, bits), |l| {
-            l.call(Service::Clear, dst, 0, 0, 0)?;
-            l.put_word(dst, head, bits);
-            Ok(())
-        })?;
+        self.read_slot(dst, at, None, cell.then_some(slow))?;
         self.or(slow, |l| l.call(service, dst, index, 0, 0))
     }
 
@@ -1379,16 +1836,20 @@ impl Lower<'_, '_, '_> {
     /// `name = src` for the global the constant `name` names: a bool or number replaces one in the
     /// cell its [`abi::Global`] record names, where the record allows that; the service does
     /// anything else.
-    fn set_global(&mut self, src: u32, name: u32) -> Result<(), String> {
+    fn writable_global(&mut self, name: u32, slow: Block) -> Value {
         use std::mem::offset_of;
-        if self.cold() { return self.call(Service::SetGlobal, src, 0, 0, name); }
-        let slow = self.b.create_block();
         let record = self.global_record(name, slow);
         let replaces = self.b.load(MemKind::I32, record, offset_of!(abi::Global, replaces) as i32);
         let none = self.int(0);
         let open = self.b.icmp(IntCC::Ne, replaces, none);
         self.check(open, slow);
-        let cell = self.b.load(MemKind::I64, record, offset_of!(abi::Global, cell) as i32);
+        self.b.load(MemKind::I64, record, offset_of!(abi::Global, cell) as i32)
+    }
+
+    fn set_global(&mut self, src: u32, name: u32) -> Result<(), String> {
+        if self.cold() { return self.call(Service::SetGlobal, src, 0, 0, name); }
+        let slow = self.b.create_block();
+        let cell = self.writable_global(name, slow);
         self.store_scalar(cell, src, slow);
         self.or(slow, |l| l.call(Service::SetGlobal, src, 0, 0, name))
     }
@@ -1398,15 +1859,13 @@ impl Lower<'_, '_, '_> {
     /// fills the cache.
     fn set_cached(&mut self, src: u32, on: u32, name: u32) -> Result<(), String> {
         if self.cold() { return self.call(Service::SetField, src, on, 0, name); }
-        let cache = self.site_cache()?;
+        let site = self.build.field_site(self.unit, self.pc);
         let slow = self.b.create_block();
-        let at = self.cached_slot(on, cache, true, slow);
+        let at = self.cached_slot(on, site, true, slow);
         self.store_scalar(at, src, slow);
-        let site = self.scratch + abi::SITE;
         self.or(slow, |l| {
-            l.call(Service::SetField, src, on, site, name)?;
-            l.fill_cache(cache);
-            Ok(())
+            let scratch = l.request_field(site);
+            l.call(Service::SetField, src, on, scratch, name)
         })
     }
 
@@ -1424,7 +1883,7 @@ impl Lower<'_, '_, '_> {
             ir::Type::Num => Some(abi::NUM),
             ir::Type::Any | ir::Type::Text | ir::Type::Object(_) => None,
         };
-        self.load_scalar(dst, at, declared, slow);
+        self.read_slot(dst, at, declared, Some(slow))?;
         self.or(slow, |l| l.call(Service::GetSlot, dst, on, slot as u32, name))
     }
 
@@ -1439,20 +1898,6 @@ impl Lower<'_, '_, '_> {
         self.or(slow, |l| l.call(Service::SetSlot, src, on, slot as u32, name))
     }
 
-    /// Decide the truth of what is not a bool from its tag alone, where the language does.
-    fn truth_of_tag(&mut self, r: u32, out: Block) {
-        let (tag, value) = (self.tag(r), self.int(abi::BOOL));
-        let empty = self.b.icmp(IntCC::Ult, tag, value);
-        let (zero, next) = (self.int(0), self.b.create_block());
-        self.b.brif(empty, out, &[zero], next, &[]);
-        self.b.switch_to_block(next);
-        if self.rules.has(Rules::FALSY_ZERO) { return; }
-        let (one, next) = (self.int(1), self.b.create_block());
-        let plain = self.plain(r);
-        self.b.brif(plain, out, &[one], next, &[]);
-        self.b.switch_to_block(next);
-    }
-
     /// The bool a service just stored, as I32.
     fn flag(&mut self, r: u32) -> Value {
         let bits = self.bits(MemKind::I64, r);
@@ -1463,8 +1908,24 @@ impl Lower<'_, '_, '_> {
     fn truth_known(&mut self, r: u32) -> Option<Value> {
         let zero_is_false = self.rules.has(Rules::FALSY_ZERO);
         match self.tag_of(r)? {
+            abi::NIL | abi::NULL | abi::HOLE => Some(self.int(0)),
             abi::BOOL => Some(self.flag(r)),
-            abi::INT | abi::INT32 if zero_is_false => {
+            abi::NUM | abi::FLOAT32 if zero_is_false => {
+                let bits = self.bits(MemKind::I64, r);
+                let x = if self.tag_of(r) == Some(abi::FLOAT32) {
+                    let lo = self.b.convert(ConvOp::Wrap, Type::I32, bits);
+                    self.b.convert(ConvOp::Bitcast, Type::F32, lo)
+                } else {
+                    self.b.convert(ConvOp::Bitcast, Type::F64, bits)
+                };
+                Some(emit::float_truth(&mut self.b, x, self.rules.has(Rules::FALSY_NAN)))
+            }
+            abi::SHORT if self.rules.has(Rules::FALSY_EMPTY_TEXT) => {
+                let bits = self.bits(MemKind::I64, r);
+                Some(words::short_truth(&mut self.b, bits))
+            }
+            abi::SHORT | abi::NATIVE => Some(self.int(1)),
+            abi::INT | abi::INT32 | abi::BIG_UINT if zero_is_false => {
                 let bits = self.bits(MemKind::I64, r);
                 Some(emit::int_truth(&mut self.b, bits))
             }
@@ -1476,14 +1937,11 @@ impl Lower<'_, '_, '_> {
     fn truth(&mut self, r: u32) -> Result<Value, String> {
         if let Some(v) = self.truth_known(r) { return Ok(v); }
         let out = self.status_block();
-        let (quick, slow) = (self.b.create_block(), self.b.create_block());
-        let guard = self.has_tag(r, abi::BOOL);
-        self.b.brif(guard, quick, &[], slow, &[]);
-        self.b.switch_to_block(quick);
-        let v = self.flag(r);
-        self.b.jump(out, &[v]);
+        let slow = self.b.create_block();
+        let tag = self.tag(r);
+        let word = borrowed::word(&mut self.b, self.base, r);
+        borrowed::truth(&mut self.b, word, tag, &self.build.ir.library, self.rules, out, slow);
         self.b.switch_to_block(slow);
-        if self.in_loop() { self.truth_of_tag(r, out); }
         let s = self.scratch + 2;
         self.call(Service::Test, s, r, 0, 0)?;
         let v = self.flag(s);
@@ -1499,7 +1957,7 @@ impl Lower<'_, '_, '_> {
     fn at(&mut self, pc: usize) -> Result<Block, String> { self.reach(self.out, pc) }
     fn in_loop(&self) -> bool { self.loops.iter().any(|&(from, to)| (from..=to).contains(&self.pc)) }
     /// Whether the current instruction lowers to its service alone, see [`LARGE`].
-    fn cold(&self) -> bool { self.large && !self.in_loop() }
+    fn cold(&self) -> bool { (self.large || self.initializer) && !self.in_loop() }
 
     fn access(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<(), String> {
         if self.direct(service, a, b, c, imm)? { Ok(()) } else { self.call(service, a, b, c, imm) }
@@ -1509,7 +1967,30 @@ impl Lower<'_, '_, '_> {
     /// instruction is cold. False when there is none.
     fn direct(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<bool, String> {
         if let (Service::Iterate, Some(&at)) = (service, self.ranges.get(&a).filter(|_| self.iterators.get(&self.pc) == Some(&a))) {
-            self.call(service, a, b, at + 1, imm)?;
+            let values = self.rules.item_values(imm);
+            let ask = |l: &mut Self| {
+                // The first scratch word is NIL or an unboxed integer. Touch
+                // only its unused aux, preserving any live position if Iterate
+                // raises. An older runtime ignores the request.
+                let marker = l.int(if l.build.packed { abi::FRAME_VIEWS } else { abi::FRAME_ITEMS });
+                l.b.store(MemKind::I32, l.base, marker, (at * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+                l.call(service, a, b, at + 1, imm)
+            };
+            if !values || self.cold() { ask(self)?; }
+            else {
+                // With no own names or prototypes a list has no Iterate
+                // or Next hook. The iterator stays private to this frame.
+                let slow = self.b.create_block();
+                let view = self.view(b, slow);
+                self.even(view, true, slow);
+                let bare = bare_items(&mut self.b, view);
+                self.check(bare, slow);
+                self.copy(a, b)?;
+                self.mark_items(a);
+                let (int, zero) = (self.int(abi::INT), self.b.iconst(Type::I64, 0));
+                self.put(at, int, MemKind::I64, zero);
+                self.or(slow, ask)?;
+            }
             return Ok(true);
         }
         if let (Service::Next, Some(&at)) = (service, self.ranges.get(&b)) {
@@ -1519,18 +2000,50 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return Ok(false); }
         match service {
             Service::Len => self.length(a, b, |l| l.call(service, a, b, c, imm))?,
-            // Only an element that exists and holds a number or bool is read or replaced here, so
-            // the prototype chain is never involved.
-            Service::GetIndex => {
+            // A readable, present element needs no prototype lookup.
+            // An own index hook can still take priority over that element.
+            Service::GetIndex | Service::SetIndex => {
+                if borrowed::own_index_hook(&self.build.ir.library, self.rules, service == Service::SetIndex) {
+                    return Ok(false);
+                }
                 let slow = self.b.create_block();
-                let at = self.element(b, c, false, slow);
-                self.copy_plain(a, at, false, slow);
-                self.or(slow, |l| l.call(service, a, b, c, imm))?;
-            }
-            Service::SetIndex => {
-                let slow = self.b.create_block();
-                self.store_element(a, b, c, slow);
-                self.or(slow, |l| l.call(service, a, b, c, imm))?;
+                let view = self.view(b, slow);
+                self.even(view, true, slow);
+                let writes = service == Service::SetIndex;
+                let named = !writes && imm == 0 && self.rules.has(Rules::FIELDS_ARE_KEYS)
+                    && !self.rules.has(Rules::FIELD_ROLES)
+                    && !self.build.ir.library.hooks.iter().any(|(role, _)| *role == abi::Hook::GetIndex)
+                    && !matches!(self.tag_of(c), Some(abi::NUM | abi::INT | abi::INT32));
+                let base = if named { self.build.index_base() } else { 0 };
+                let keyed = (base != 0).then(|| self.b.create_block());
+                let index = self.index_of(c, keyed.unwrap_or(slow));
+                let at = self.element_position(index, self.rules.index(), slow);
+                let ordinary = |l: &mut Self| {
+                    if writes {
+                        l.store_element(a, view, at, slow);
+                        Ok(())
+                    } else {
+                        let address = l.word_element(view, at, false, slow);
+                        l.nested_read(a, address)?;
+                        l.read_slot(a, address, None, Some(slow))
+                    }
+                };
+                if self.build.packed {
+                    self.packed_or(a, view, at, writes, slow, ordinary)?;
+                } else {
+                    ordinary(self)?;
+                }
+                // A failed numeric conversion may instead be an ordinary
+                // named property. The key must still match in full.
+                if let Some(keyed) = keyed {
+                    self.or(keyed, |l| {
+                        let key = borrowed::word(&mut l.b, l.base, c);
+                        let address = borrowed::named_index(&mut l.b, l.ctx, view, key, base, slow);
+                        l.read_slot(a, address, None, Some(slow))
+                    })?;
+                }
+                let request = if base == 0 { imm } else { base };
+                self.or(slow, |l| l.call(service, a, b, c, request))?;
             }
             Service::GetCell | Service::SetCell => {
                 let slow = self.b.create_block();
@@ -1538,7 +2051,9 @@ impl Lower<'_, '_, '_> {
                 let (cell, value) = if writes { (a, b) } else { (b, a) };
                 let view = self.view(cell, slow);
                 let at = self.cell_at(view, slow);
-                self.copy_plain(value, at, writes, slow);
+                if writes { self.replace_scalar(value, at, slow); }
+                // An unset-tolerant read copies HOLE for the caller's own CheckSet.
+                else { self.read_slot(value, at, None, (c == 0).then_some(slow))?; }
                 self.or(slow, |l| l.call(service, a, b, c, imm))?;
             }
             _ => return Ok(false),
@@ -1575,70 +2090,52 @@ impl Lower<'_, '_, '_> {
     }
 
     fn even(&mut self, view: Value, even: bool, slow: Block) {
-        let one = self.b.iconst(Type::I64, 1);
-        let low = self.b.binary(Bin::Band, view, one);
-        let zero = self.b.iconst(Type::I64, 0);
-        let test = self.b.icmp(if even { IntCC::Eq } else { IntCC::Ne }, low, zero);
-        self.check(test, slow);
-    }
-
-    /// The address of an element, for a number of the language as the index.
-    fn element(&mut self, on: u32, key: u32, writes: bool, slow: Block) -> Value {
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
-        let index = self.index_of(key, slow);
-        self.element_in(view, index, writes, slow)
-    }
-
-    /// The whole number in `key`, an integer or a float without fraction. Otherwise control goes
-    /// to `slow`.
-    fn index_of(&mut self, key: u32, slow: Block) -> Value {
-        let float = match self.tag_of(key) {
-            Some(tag) => tag == abi::NUM,
-            None => self.build.ir.usual == Number::Double,
-        };
-        if float {
-            let fits = self.has_tag(key, abi::NUM);
-            self.check(fits, slow);
-            let n = self.bits(MemKind::F64, key);
-            self.b.index_from_f64(n, Type::I64, slow)
-        } else {
-            let (tag, int, two) = (self.tag(key), self.int(abi::INT), self.int(2));
-            let kind = self.b.binary(Bin::Isub, tag, int);
-            let fits = self.b.icmp(IntCC::Ult, kind, two);
-            self.check(fits, slow);
-            self.bits(MemKind::I64, key)
-        }
+        borrowed::even(&mut self.b, view, even, slow);
     }
 
     /// The address of the element at `index` in the table whose view is `view`.
     fn element_in(&mut self, view: Value, index: Value, writes: bool, slow: Block) -> Value {
-        let base = self.b.iconst(Type::I64, i64::from(self.rules.index() == aot_abi::ONE_BASED));
-        let at = self.b.binary(Bin::Isub, index, base);
-        let field = if writes { std::mem::offset_of!(abi::Direct, writable) } else { std::mem::offset_of!(abi::Direct, readable) };
-        let count = self.b.load(MemKind::I64U32, view, field as i32);
-        let data = std::mem::offset_of!(abi::Direct, data) as i32;
-        let stride = i64::from(abi::WORD_BYTES);
-        emit::element_address(&mut self.b, at, count, stride, slow, |b| b.load(MemKind::I64, view, data))
+        let at = self.element_position(index, self.rules.index(), slow);
+        self.word_element(view, at, writes, slow)
     }
 
-    /// Store `value` at the index in `key` of the table in `on`: over an element that holds a bool
-    /// or number when the value is one too, or as one more element where the elements of a table
-    /// with room for it end (see [`abi::Direct::room`]).
-    fn store_element(&mut self, value: u32, on: u32, key: u32, slow: Block) {
-        let view = self.view(on, slow);
-        self.even(view, true, slow);
-        let index = self.index_of(key, slow);
-        let base = self.b.iconst(Type::I64, i64::from(self.rules.index() == aot_abi::ONE_BASED));
-        let at = self.b.binary(Bin::Isub, index, base);
+    /// Word arrays and typed views share the same index policy. FROM_END
+    /// takes a signed 32-bit subscript. A negative position also needs the
+    /// current length, so leave it to the service.
+    fn element_position(&mut self, index: Value, policy: u32, slow: Block) -> Value {
+        if policy == aot_abi::FROM_END {
+            let cap = self.b.iconst(Type::I64, 1 << 31);
+            self.b.guard_in_bounds(index, cap, slow);
+        }
+        let base = self.b.iconst(Type::I64, i64::from(policy == aot_abi::ONE_BASED));
+        self.b.binary(Bin::Isub, index, base)
+    }
+
+    fn word_element(&mut self, view: Value, at: Value, writes: bool, slow: Block) -> Value {
+        borrowed::element(&mut self.b, view, at, writes, slow)
+    }
+
+    /// Replace a writable scalar in the table or append in its spare capacity.
+    fn store_element(&mut self, value: u32, view: Value, at: Value, slow: Block) {
         let field = |f: usize| f as i32;
         let writable = self.b.load(MemKind::I64U32, view, field(std::mem::offset_of!(abi::Direct, writable)));
         let inside = self.b.icmp(IntCC::Ult, at, writable);
         let (replace, append, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.brif(inside, replace, &[], append, &[]);
         self.b.switch_to_block(replace);
-        let address = self.element_at(view, at);
-        self.copy_plain(value, address, true, slow);
+        let address = words::element_at(&mut self.b, view, at);
+        if self.rules.has(Rules::SPARSE_LISTS) && self.rules.index() == aot_abi::ZERO_BASED
+            && !self.rules.has(Rules::NIL_REMOVES) && !self.rules.has(Rules::FIELD_ROLES)
+        {
+            let other = self.b.create_block();
+            self.replace_scalar(value, address, other);
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(other);
+            let src = borrowed::word(&mut self.b, self.base, value);
+            words::replace_list_word(&mut self.b, view, address, src, slow);
+        } else {
+            self.replace_scalar(value, address, slow);
+        }
         self.b.jump(done, &[]);
         self.b.switch_to_block(append);
         let readable = self.b.load(MemKind::I64U32, view, field(std::mem::offset_of!(abi::Direct, readable)));
@@ -1651,59 +2148,31 @@ impl Lower<'_, '_, '_> {
         let nil = self.int(abi::NIL);
         let some = self.b.icmp(IntCC::Ne, tag, nil);
         self.check(some, slow);
-        let (head, bits) = (self.head(value), self.bits(MemKind::I64, value));
-        self.retain(tag, bits);
-        let address = self.element_at(view, at);
-        self.b.store(MemKind::I64, address, head, abi::TAG_OFFSET as i32);
-        self.b.store(MemKind::I64, address, bits, abi::BITS_OFFSET as i32);
-        let one = self.b.iconst(Type::I64, 1);
-        let next = self.b.binary(Bin::Iadd, at, one);
+        let src = borrowed::word(&mut self.b, self.base, value);
         let length = self.b.load(MemKind::I64, view, field(std::mem::offset_of!(abi::Direct, length)));
-        self.b.store(MemKind::I64, length, next, 0);
-        let next = self.b.convert(ConvOp::Wrap, Type::I32, next);
-        self.b.store(MemKind::I32, view, next, field(std::mem::offset_of!(abi::Direct, readable)));
-        self.b.store(MemKind::I32, view, next, field(std::mem::offset_of!(abi::Direct, writable)));
-        let one = self.int(1);
-        let count = self.b.binary(Bin::Iadd, next, one);
-        self.b.store(MemKind::I32, view, count, field(std::mem::offset_of!(abi::Direct, count)));
+        words::append_word(&mut self.b, view, at, length, src, tag);
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
     }
 
-    /// The address of the element at the position `at`, which is in bounds.
-    fn element_at(&mut self, view: Value, at: Value) -> Value {
-        let data = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, data) as i32);
-        let stride = self.b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
-        let offset = self.b.binary(Bin::Imul, at, stride);
-        self.b.binary(Bin::Iadd, data, offset)
-    }
-
-    /// Whether this is the tag of a bool or number.
+    /// A replaceable nonempty scalar.
     fn scalar(&mut self, tag: Value) -> Value {
         let (first, count) = (self.int(abi::BOOL), self.int(abi::REF - abi::BOOL));
         let from = self.b.binary(Bin::Isub, tag, first);
         self.b.icmp(IntCC::Ult, from, count)
     }
 
-    /// Copy a bool or number between a register and the word at an address, over a value that
-    /// is not a reference.
-    fn copy_plain(&mut self, r: u32, address: Value, writes: bool, slow: Block) {
+    /// Replace a present scalar in a cell or sequence with another scalar.
+    fn replace_scalar(&mut self, r: u32, address: Value, slow: Block) {
+        self.check_element_write(address, slow);
+        self.store_plain_word(r, address, slow);
+    }
+
+    fn check_element_write(&mut self, address: Value, slow: Block) {
+        // Elements require an existing scalar, excluding holes and nil.
         let there = self.b.load(MemKind::I32, address, abi::TAG_OFFSET as i32);
         let scalar = self.scalar(there);
         self.check(scalar, slow);
-        if writes {
-            let tag = self.tag(r);
-            let scalar = self.scalar(tag);
-            self.check(scalar, slow);
-            let bits = self.bits(MemKind::I64, r);
-            self.put_tag(address, 0, tag);
-            self.b.store(MemKind::I64, address, bits, abi::BITS_OFFSET as i32);
-        } else {
-            let plain = self.plain(r);
-            self.check(plain, slow);
-            let bits = self.b.load(MemKind::I64, address, abi::BITS_OFFSET as i32);
-            self.put(r, there, MemKind::I64, bits);
-        }
     }
 
     /// `ForInNext` from `a`. When the step is [`Intrinsic::IndexStep`] and the next element is
@@ -1740,8 +2209,7 @@ impl Lower<'_, '_, '_> {
         self.put(a + 2, tag, kind, key);
         self.put(a + 3, tag, kind, key);
         if count > 1 {
-            let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
-            self.put(a + 4, there, MemKind::I64, bits);
+            copy_word(&mut self.b, at, 0, self.base, ((a + 4) * abi::WORD_BYTES) as i32);
         }
         self.or(slow, ask)
     }
@@ -1750,27 +2218,46 @@ impl Lower<'_, '_, '_> {
         let slow = self.b.create_block();
         let view = self.view(on, slow);
         self.even(view, true, slow);
-        self.count_into(a, view, slow);
+        self.count_into(a, view, None, slow)?;
         self.or(slow, ask)
     }
 
     /// The count of the elements the view `view` describes into `a`, as a number of the language.
     /// Control goes to `slow` when the view does not count them.
-    fn count_into(&mut self, a: u32, view: Value, slow: Block) {
+    fn count_into(&mut self, a: u32, view: Value, site: Option<u32>, slow: Block) -> Result<(), String> {
+        let joined = self.build.packed.then(|| {
+            let ordinary = self.b.create_block();
+            let joined = self.b.create_block();
+            self.b.append_block_param(joined, Type::I64);
+            self.check_packed(view, ordinary);
+            // A property lookup can be shadowed on this prototype. The
+            // shape and LENGTH_SLOT alone only prove the field spelling.
+            if let Some(site) = site {
+                self.method_record(view, site, std::mem::offset_of!(abi::Method, slot), false, slow);
+            }
+            let (_, count, _) = self.scan_span(view, slow);
+            self.b.jump(joined, &[count]);
+            self.b.switch_to_block(ordinary);
+            joined
+        });
         let count = self.b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, count) as i32);
         let zero = self.b.iconst(Type::I64, 0);
         let known = self.b.icmp(IntCC::Ne, count, zero);
         self.check(known, slow);
-        let plain = self.plain(a);
-        self.check(plain, slow);
         let one = self.b.iconst(Type::I64, 1);
-        let n = self.b.binary(Bin::Isub, count, one);
+        let mut n = self.b.binary(Bin::Isub, count, one);
+        if let Some(joined) = joined {
+            self.b.jump(joined, &[n]);
+            self.b.switch_to_block(joined);
+            n = self.b.block_params(joined)[0];
+        }
+        // The count is independent of the view now. Even if the
+        // destination owns the receiver, release only after the load.
         if self.rules.has(Rules::DOUBLE_NUMBERS) {
-            let (tag, n) = (self.int(abi::NUM), self.b.convert(ConvOp::FromSint, Type::F64, n));
-            self.put(a, tag, MemKind::F64, n);
+            let n = self.b.convert(ConvOp::FromSint, Type::F64, n);
+            self.store(a, abi::NUM, MemKind::F64, n)
         } else {
-            let tag = self.int(abi::INT);
-            self.put(a, tag, MemKind::I64, n);
+            self.store(a, abi::INT, MemKind::I64, n)
         }
     }
 
@@ -1781,9 +2268,8 @@ impl Lower<'_, '_, '_> {
         self.b.brif(guard, inline, &[], slow, &[]);
         self.b.switch_to_block(inline);
         for r in [a, c] {
-            if self.never_held(r) { continue; }
-            let plain = self.plain(r);
-            self.fast(plain, |_| {}, |l| l.call(Service::Clear, r, 0, 0, 0))?;
+            if self.known_plain(r) { continue; }
+            self.vacate(r)?;
         }
         let [n, end, step] = [0, 1, 2].map(|i| self.bits(MemKind::I64, at + i));
         let zero = self.b.iconst(Type::I64, 0);
@@ -1797,7 +2283,54 @@ impl Lower<'_, '_, '_> {
         let next = self.b.binary(Bin::Iadd, n, step);
         let next = self.b.select(more, next, n);
         self.b.store(MemKind::I64, self.base, next, (at * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
-        self.or(slow, |l| l.call(Service::Next, a, b, c, 0))
+        self.or(slow, |l| l.next_of_items(a, b, c, at))
+    }
+
+    fn mark_items(&mut self, r: u32) {
+        let marker = self.int(abi::FRAME_ITEMS);
+        self.b.store(MemKind::I32, self.base, marker, (r * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+    }
+
+    /// Match the exhausted private Next, including its cursor marker.
+    /// No borrowed view may be used after the owner is released.
+    fn finish_items(&mut self, dst: u32, it: u32, has: u32) -> Result<(), String> {
+        let zero = self.b.iconst(Type::I64, 0);
+        self.store(it, abi::NIL, MemKind::I64, zero)?;
+        self.mark_items(it);
+        self.store(dst, abi::NIL, MemKind::I64, zero)?;
+        self.store(has, abi::BOOL, MemKind::I64, zero)
+    }
+
+    /// The iterator owns a list or tuple directly when Iterate resolved an
+    /// ordinary value cursor. Reload the view, bounds and data each time.
+    /// A hole, changed view or exhaustion continues at the same position.
+    fn next_of_items(&mut self, dst: u32, it: u32, has: u32, at: u32) -> Result<(), String> {
+        let ask = |l: &mut Self| l.call(Service::Next, dst, it, has, at + 1);
+        if self.cold() || dst == has || dst == it || has == it { return ask(self); }
+        let slow = self.b.create_block();
+        let view = item_view(&mut self.b, self.base, it, slow);
+        // A cursor counts physical positions even in a one-based language.
+        let index = self.bits(MemKind::I64, at);
+        let past = self.b.create_block();
+        let words = |l: &mut Self| {
+            let slot = l.word_element(view, index, false, past);
+            l.read_slot(dst, slot, None, Some(slow))
+        };
+        if self.build.packed { self.packed_or(dst, view, index, false, slow, words)?; }
+        else { words(self)?; }
+        let yes = self.int(1);
+        self.store_flag(has, yes)?;
+        let one = self.b.iconst(Type::I64, 1);
+        let next = self.b.binary(Bin::Iadd, index, one);
+        self.b.store(MemKind::I64, self.base, next, (at * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
+        self.or(past, |l| {
+            // A disabled, empty or saturated view is ambiguous. Only a
+            // confirmed end can close the cursor without visiting Next.
+            let ended = exhausted_items(&mut l.b, view, index);
+            l.check(ended, slow);
+            l.finish_items(dst, it, has)
+        })?;
+        self.or(slow, ask)
     }
 
     /// Record the source position, as the service does.
@@ -1835,19 +2368,7 @@ impl Lower<'_, '_, '_> {
     fn return_values(&mut self, a: u32, count: u32, open: u32) -> Result<bool, String> {
         if count == 2 && open == 0 {
             // One value moves to register 0, where the caller takes it.
-            if a != 0 {
-                self.overwrite(0, |l| {
-                    let (head, bits) = (l.head(a), l.bits(MemKind::I64, a));
-                    l.put_word(0, head, bits);
-                }, |l| {
-                    l.call(Service::Clear, 0, 0, 0, 0)?;
-                    let (head, bits) = (l.head(a), l.bits(MemKind::I64, a));
-                    l.put_word(0, head, bits);
-                    Ok(())
-                })?;
-                let nil = self.int(abi::NIL);
-                self.put_tag(self.base, (a * abi::WORD_BYTES) as i32, nil);
-            }
+            self.hand(0, a)?;
             let exit = self.returned_exit();
             self.b.jump(exit, &[]);
             return Ok(false);
@@ -1864,16 +2385,20 @@ impl Lower<'_, '_, '_> {
         Ok(false)
     }
 
-    /// Release the registers a loop releases on the way in, entering it at `to`.
-    fn release_entering(&mut self, to: Node, regs: &[u32]) -> Result<(), String> {
-        let saved = (self.state, self.out, self.pc);
-        (self.state, self.out, self.pc) = (to.0, to.0, to.1);
-        self.releasing = true;
-        for &r in regs {
-            self.overwrite(r, |l| { let zero = l.b.iconst(Type::I64, 0); l.put_word(r, zero, zero); }, |l| l.call(Service::Clear, r, 0, 0, 0))?;
+    /// Release adjacent dead temporaries together on the way into a loop.
+    fn release_entering(&mut self, mut regs: &[u32]) -> Result<(), String> {
+        // Use the physical tags. Facts at the loop header only hold
+        // after this cleanup, including on edges from the general body.
+        while let Some((&first, rest)) = regs.split_first() {
+            regs = rest;
+            let mut end = first + 1;
+            while regs.first() == Some(&end) { end += 1; regs = &regs[1..]; }
+            if unnamed_range(self.f, first, end) {
+                self.discard_words(first, end)?;
+            } else {
+                self.clear_words(first, end)?;
+            }
         }
-        self.releasing = false;
-        (self.state, self.out, self.pc) = saved;
         self.known.clear();
         Ok(())
     }
@@ -1885,59 +2410,29 @@ impl Lower<'_, '_, '_> {
         block
     }
 
-    /// The exit at `block` of every return of one value: the registers past register 0 are
-    /// released and left NIL, as `aot_abi::RETURNED` promises. Most hold no reference by then, so
-    /// a frame of few registers looks at all their tags at once and then clears them with plain
-    /// stores; the others release one register after the other.
+    fn any_counted(&mut self, regs: impl Iterator<Item = u32>) -> Value {
+        words::any_counted(&mut self.b, self.base, regs)
+    }
+
+    /// A one-value return leaves every other word NIL. Keep the
+    /// small all-scalar case inline, and share the general loop across
+    /// all bodies, including bodies too large for an unrolled tag test.
     fn clear_frame(&mut self, block: Block) -> Result<(), String> {
-        const UNROLLED: u32 = 64;
         self.b.switch_to_block(block);
         self.known.clear();
         let size = self.scratch + abi::SCRATCH;
-        let each = self.b.create_block();
-        if size <= UNROLLED {
-            // Counted tags, and only those, have a bit from that of REF up.
-            let mut tags = self.int(0);
-            for r in 1..size {
-                let tag = self.b.load(MemKind::I32, self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32);
-                tags = self.b.binary(Bin::Bor, tags, tag);
-            }
-            let reference = self.int(abi::REF);
-            let counted = self.b.icmp(IntCC::Uge, tags, reference);
-            let plain = self.b.create_block();
+        if size <= 12 {
+            let counted = self.any_counted(1..size);
+            let (each, plain) = (self.b.create_block(), self.b.create_block());
             self.b.brif(counted, each, &[], plain, &[]);
             self.b.switch_to_block(plain);
-            let zero = self.b.iconst(Type::I64, 0);
-            for r in 1..size { self.put_word(r, zero, zero); }
+            let bytes = u8::try_from((size - 1) * abi::WORD_BYTES).expect("a small frame");
+            self.b.copy_words(self.base, abi::WORD_BYTES as i32, None, bytes);
             let returned = self.int(aot_abi::RETURNED);
             self.b.ret(&[returned]);
-        } else {
-            self.b.jump(each, &[]);
+            self.b.switch_to_block(each);
         }
-        self.b.switch_to_block(each);
-        let clear = self.build.service(&mut self.b, &mut self.refs, Service::Clear)?;
-        let (head, body, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-        self.b.append_block_param(head, Type::I64);
-        let first = self.b.iconst(Type::I64, 1);
-        self.b.jump(head, &[first]);
-        self.b.switch_to_block(head);
-        let i = self.b.block_params(head)[0];
-        let end = self.b.iconst(Type::I64, i64::from(size));
-        let left = self.b.icmp(IntCC::Ult, i, end);
-        self.b.brif(left, body, &[], done, &[]);
-        self.b.switch_to_block(body);
-        let word = self.b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
-        let skip = self.b.binary(Bin::Imul, i, word);
-        let cell = self.b.binary(Bin::Iadd, self.base, skip);
-        let index = self.b.convert(ConvOp::Wrap, Type::I32, i);
-        direct::release(&mut self.b, clear, self.ctx, self.base, index, cell);
-        let zero = self.b.iconst(Type::I64, 0);
-        self.b.store(MemKind::I64, cell, zero, abi::TAG_OFFSET as i32);
-        self.b.store(MemKind::I64, cell, zero, abi::BITS_OFFSET as i32);
-        let one = self.b.iconst(Type::I64, 1);
-        let next = self.b.binary(Bin::Iadd, i, one);
-        self.b.jump(head, &[next]);
-        self.b.switch_to_block(done);
+        self.clear_words(1, size)?;
         let returned = self.int(aot_abi::RETURNED);
         self.b.ret(&[returned]);
         Ok(())
@@ -2055,6 +2550,186 @@ impl Lower<'_, '_, '_> {
         self.spellings.extend(spelled);
     }
 
+    fn scalar_result(&mut self, dst: u32, result: Kind, values: &[Value]) -> Result<(), String> {
+        let tag = result.tag().ok_or("a result without a tag")?;
+        let (kind, bits) = match result {
+            Kind::Num => (MemKind::F64, values[0]),
+            Kind::Int | Kind::Big => (MemKind::I64, values[0]),
+            Kind::Int32 | Kind::Bool => (MemKind::I64, self.b.convert(ConvOp::Sext, Type::I64, values[0])),
+            Kind::Nil => (MemKind::I64, self.b.iconst(Type::I64, 0)),
+            _ => return Err("unsupported numeric result".into()),
+        };
+        self.store(dst, tag, kind, bits)
+    }
+
+    fn retire_inputs(&mut self, dead: &[u32]) -> Result<(), String> {
+        for &r in dead {
+            if !self.known_plain(r) { self.discard_words(r, r + 1)?; }
+        }
+        Ok(())
+    }
+
+    /// Compute guarded numeric values against the incoming frame. No
+    /// projected register can be read from its stale physical slot.
+    fn calculate(
+        &mut self, steps: &[twin::Derived], columns: &mut Vec<Value>,
+        promoted: &[(u32, Kind, Value)], slow: Block,
+    ) -> Result<(), String> {
+        for &step in steps {
+            let value = match step {
+                twin::Derived::Register(r) => match promoted.iter().find(|&&(reg, _, _)| reg == r) {
+                    Some(&(_, Kind::Num, v)) => v,
+                    Some(_) => return Err("unavailable numeric input".into()),
+                    None => {
+                        let at = borrowed::word(&mut self.b, self.base, r);
+                        self.numeric_word(at, slow)
+                    }
+                },
+                twin::Derived::Capture { index, by_value } => {
+                    let at = self.capture(index, slow);
+                    let word = if by_value { at } else { self.cell_word(at, slow) };
+                    self.numeric_word(word, slow)
+                }
+                twin::Derived::Constant(x) => self.b.f64const(x),
+                twin::Derived::Binary(op, a, b) => self.b.binary(op, columns[a], columns[b]),
+            };
+            columns.push(value);
+        }
+        Ok(())
+    }
+
+    /// Check the current library and a pure expression, or inspect the
+    /// actual callable after ordinary argument evaluation. No register
+    /// is written until the final guard succeeds.
+    fn numeric_call(&mut self, plan: &twin::NumericCall, promoted: &[(u32, Kind, Value)]) -> Result<(), String> {
+        let p = &plan.pack;
+        if let Some(e) = &plan.expression {
+            for step in &e.derived {
+                if let twin::Derived::Register(r) = step {
+                    if promoted.iter().any(|&(reg, k, _)| reg == *r && k != Kind::Num) { return Ok(()); }
+                }
+            }
+        } else {
+            let accepts = |k| k == Kind::Num || plan.dispatch == twin::Dispatch::Conversion && k == Kind::Bool;
+            if plan.dispatch == twin::Dispatch::TextUnit && promoted.iter().any(|p1| Some(p1.0) == p.receiver) {
+                return Ok(());
+            }
+            if promoted.iter().any(|&(r, k, _)| r == p.function || (!accepts(k) && plan.args.contains(&r))) {
+                return Ok(());
+            }
+        }
+        let call = if plan.dispatch == twin::Dispatch::Conversion {
+            let at = self.build.call_site(self.unit, p.call);
+            if at == 0 { return Ok(()); }
+            Some(at - 1)
+        } else { None };
+        let slow = self.b.create_block();
+        let output = if let Some(e) = &plan.expression {
+            #[cfg(not(target_pointer_width = "64"))]
+            { let _ = e; return Err("unsupported namespace check".into()); }
+            #[cfg(target_pointer_width = "64")]
+            {
+                let Op::GetGlobal { name, .. } = &self.f.code[p.start].op else {
+                    return Err("missing namespace read".into());
+                };
+                let name = self.build.pool.add(name);
+                let site = self.build.field_site(self.unit, p.start + 1);
+                self.check_library(&twin::LibraryGuard { name, fields: vec![(site, plan.id)], hooks: Vec::new() }, slow);
+                let mut columns = Vec::with_capacity(e.derived.len());
+                self.calculate(&e.derived, &mut columns, promoted, slow)?;
+                let args: Vec<_> = e.arguments.iter().map(|&index| (columns[index], Kind::Num)).collect();
+                plan.compute(&mut self.b, self.build, &mut self.refs, self.rules, &args, slow)?
+            }
+        } else {
+            let word = borrowed::word(&mut self.b, self.base, p.function);
+            let tag = borrowed::tag(&mut self.b, word);
+            let id = self.bits(MemKind::I64, p.function);
+            if let Some(index) = call {
+                use std::mem::offset_of;
+                let reference = self.int(abi::REF);
+                let object = self.b.icmp(IntCC::Eq, tag, reference);
+                self.check(object, slow);
+                let (stack, record) = self.cache_entry::<abi::Site>(index,
+                    offset_of!(abi::CallStack, site_count), offset_of!(abi::CallStack, sites), slow);
+                let actual = super::native::conversion_hook(&mut self.b, stack, record, id, slow);
+                let wanted = self.int(plan.id);
+                let same = self.b.icmp(IntCC::Eq, actual, wanted);
+                self.check(same, slow);
+                let r = plan.args[0];
+                let (tag, bits) = match promoted.iter().find(|&&(reg, _, _)| reg == r) {
+                    Some(&(_, Kind::Bool, v)) => (self.int(abi::BOOL), self.b.convert(ConvOp::Uext, Type::I64, v)),
+                    Some(&(_, Kind::Num, v)) => (self.int(abi::NUM), self.b.convert(ConvOp::Bitcast, Type::I64, v)),
+                    Some(_) => unreachable!(),
+                    None => (self.tag(r), self.bits(MemKind::I64, r)),
+                };
+                let raw = super::native::number_bits(&mut self.b, actual, tag, bits, slow);
+                self.b.convert(ConvOp::Bitcast, Type::F64, raw)
+            } else if plan.dispatch == twin::Dispatch::TextUnit {
+                let expected = abi::NATIVE_METHOD | u64::from(plan.id);
+                let current = super::native::exact_native(&mut self.b, tag, id, expected);
+                self.check(current, slow);
+                let key = plan.args[0];
+                let pos = match promoted.iter().find(|p| p.0 == key) {
+                    Some(&(_, _, value)) => self.b.index_from_f64(value, Type::I64, slow),
+                    None => self.index_of(key, slow),
+                };
+                let receiver = borrowed::word(&mut self.b, self.base, p.receiver.ok_or("missing text receiver")?);
+                let unit = super::native::checked_unit(&mut self.b, receiver, pos, self.rules, slow);
+                if plan.result == Kind::Num { self.b.convert(ConvOp::FromUint, Type::F64, unit) } else { unit }
+            } else {
+                let current = super::native::exact_native(&mut self.b, tag, id, u64::from(plan.id));
+                self.check(current, slow);
+                let mut args = Vec::with_capacity(plan.args.len());
+                for &r in &plan.args {
+                    let value = match promoted.iter().find(|&&(reg, _, _)| reg == r) {
+                        Some(&(_, _, value)) => value,
+                        None => {
+                            let word = borrowed::word(&mut self.b, self.base, r);
+                            self.numeric_word(word, slow)
+                        }
+                    };
+                    args.push((value, Kind::Num));
+                }
+                plan.compute(&mut self.b, self.build, &mut self.refs, self.rules, &args, slow)?
+            }
+        };
+        self.scalar_result(p.result, plan.result, &[output])?;
+        self.retire_inputs(&p.dead)?;
+        let resume = self.at(p.next)?;
+        self.b.jump(resume, &[]);
+        self.b.switch_to_block(slow);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// On success a projected call resumes past all skipped writes.
+    /// On failure the original frame and current instruction are intact.
+    fn projected_call(&mut self, site: &twin::Site, promoted: &[(u32, Kind, Value)]) -> Result<(), String> {
+        let (function, count) = if let Some(p) = &site.pack {
+            (p.function, 0)
+        } else if let Op::Call { callee, args, .. } = &self.f.code[self.pc].op {
+            if site.unpack.is_none() { return Err("a projected call needs a continuation".into()); }
+            (*callee as u32, args.regs.len() as u32 + 1)
+        } else {
+            return Err("a projection without a call".into());
+        };
+        let slow = self.b.create_block();
+        if !promoted.is_empty() {
+            let receiver = match &site.pack { Some(p) => p.receiver, None => function.checked_sub(1) };
+            let words: Vec<_> = promoted.iter().copied().filter(|&(r, k, _)| {
+                r == function || (site.passes && receiver == Some(r))
+                    || (self.rules.has(Rules::FIELD_ROLES) && count > 1 && r == function + 1)
+                    || site.unpack.as_ref().and_then(|u| u.called).is_some_and(|read| read.on == r)
+                    || typed::needs_word(r, k, &site.args, &site.inputs)
+            }).collect();
+            self.write_back(&words)?;
+        }
+        self.scalar_call(site, function, count, (slow, slow), promoted)?;
+        self.b.switch_to_block(slow);
+        self.known.clear();
+        Ok(())
+    }
+
     /// Lower the instruction at `pc`. Whether control continues with the next one.
     fn op(&mut self) -> Result<bool, String> {
         let f = self.f;
@@ -2067,24 +2742,39 @@ impl Lower<'_, '_, '_> {
         self.spell(op);
         let r = |r: &usize| *r as u32;
         let s = self.scratch;
+        // A projected call starts at the first skipped input instruction.
+        // Fall through here with the original frame on every failed guard.
+        if self.overlay.is_none() && !self.cold() {
+            if let Some(plan) = self.numeric.get(&self.pc).cloned() {
+                self.numeric_call(&plan, &[])?;
+            }
+            if let Some(site) = self.sites.get(&(self.unit, self.pc)) {
+                if site.pack.is_some() { self.projected_call(site, &[])?; }
+            }
+        }
         match op {
             Op::GetPath { .. } | Op::GetHostField { .. } => return Err("a lookup that was not spelled out".into()),
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => {}
+            Op::Release { src } | Op::Clear { first: src, count: 1 } | Op::Const { dst: src, value: Const::Nil } => {
+                let at = r(src);
+                if self.ends.ends(self.pc, *src) {
+                    if !self.known_plain(at) { self.discard_words(at, at + 1)?; }
+                    self.known.remove(&at);
+                } else {
+                    self.load(at, &Const::Nil)?;
+                }
+            }
             Op::Const { dst, value } => self.load(r(dst), value)?,
             Op::Copy { dst, src } if self.ends.ends(self.pc, *src) => self.hand(r(dst), r(src))?,
             Op::Copy { dst, src } => self.copy(r(dst), r(src))?,
             Op::Clear { count: 0, .. } => {}
-            Op::Clear { first, count } if (r(first)..r(first) + r(count)).all(|x| self.never_held(x)) => {
-                let (nil, zero) = (self.int(abi::NIL), self.b.iconst(Type::I64, 0));
-                for x in r(first)..r(first) + r(count) {
-                    let at = x * abi::WORD_BYTES;
-                    self.put_tag(self.base, at as i32, nil);
-                    self.b.store(MemKind::I64, self.base, zero, (at + abi::BITS_OFFSET) as i32);
-                    self.known.insert(x, abi::NIL);
-                }
+            Op::Clear { first, count } if (r(first)..r(first) + r(count)).all(|x| self.known_plain(x)) => {
+                self.clear_plain(r(first)..r(first) + r(count));
             }
-            Op::Clear { first, count } => self.call(Service::Clear, r(first), r(count) - 1, 0, 0)?,
-            Op::Release { src } => self.call(Service::Clear, r(src), 0, 0, 0)?,
+            Op::Clear { first, count } => {
+                self.clear_words(r(first), r(first) + r(count))?;
+                self.known.clear();
+            }
 
             Op::NewCell { dst, src } => self.call(Service::NewCell, r(dst), r(src), 0, 0)?,
             Op::GetCell { dst, cell, unset } => self.access(Service::GetCell, r(dst), r(cell), u32::from(*unset), 0)?,
@@ -2093,6 +2783,9 @@ impl Lower<'_, '_, '_> {
             Op::GetCapturedCell { dst, index } => self.get_capture(r(dst), r(index), true)?,
             Op::SetCapturedCell { index, src } => self.set_captured_cell(r(src), r(index))?,
             Op::Closure { dst, function, captures } => {
+                if self.overlay.is_none() && !self.cold() {
+                    if let Some(plan) = self.scans.get(&self.pc).cloned() { self.projected_scan(&plan)?; }
+                }
                 // A capture may name the destination, so build it aside.
                 let aside = captures.contains(&Capture::Reg(*dst));
                 let at = if aside { s + 1 } else { r(dst) };
@@ -2101,10 +2794,7 @@ impl Lower<'_, '_, '_> {
                     let (from, outer) = match capture { Capture::Reg(from) => (from, 0), Capture::Outer(from) => (from, 1) };
                     self.call(Service::Capture, at, n as u32, r(from), outer)?;
                 }
-                if aside {
-                    self.call(Service::Copy, r(dst), at, 0, 0)?;
-                    self.call(Service::Clear, at, 0, 0, 0)?;
-                }
+                if aside { self.hand(r(dst), at)?; }
             }
 
             Op::GetGlobal { dst, name, optional } => {
@@ -2116,22 +2806,25 @@ impl Lower<'_, '_, '_> {
             Op::Binary { dst, op, lhs, rhs, in_place } => self.arith(*op, r(dst), r(lhs), rhs, *in_place)?,
             Op::Negate { dst, src } => {
                 let (a, b) = (r(dst), r(src));
-                let tests = [self.has_tag(b, abi::NUM), self.plain(a)];
-                let guard = self.all(&tests);
-                self.fast(guard, |l| {
+                self.fast(|l| {
+                    let tests = [l.has_tag(b, abi::NUM), l.plain(a)];
+                    l.all(&tests)
+                }, |l| {
                     let v = l.bits(MemKind::F64, b);
                     let (tag, v) = (l.int(abi::NUM), l.b.unary(UnaryOp::Fneg, v));
                     l.put(a, tag, MemKind::F64, v);
                 }, |l| l.call(Service::Neg, a, b, 0, 0))?;
             }
             Op::Invert { dst, src } => self.call(Service::Invert, r(dst), r(src), 0, 0)?,
-            Op::Truth { dst, src, negate } => match self.truth_known(r(src)) {
-                Some(v) => {
+            Op::Truth { dst, src, negate } => {
+                if self.cold() && self.tag_of(r(src)).is_none() {
+                    self.call(Service::Test, r(dst), r(src), 0, u32::from(*negate))?;
+                } else {
+                    let v = self.truth(r(src))?;
                     let v = if *negate { emit::not(&mut self.b, v) } else { v };
                     self.store_flag(r(dst), v)?;
                 }
-                None => self.call(Service::Test, r(dst), r(src), 0, u32::from(*negate))?,
-            },
+            }
             Op::Compare { dst, op, lhs, rhs } => self.compare_into(r(dst), *op, r(lhs), r(rhs))?,
             Op::Convert { dst, src, to, narrow } => if !self.convert_known(r(dst), r(src), *to)? {
                 self.call(Service::Convert, r(dst), r(src), *narrow as u32, *to)?;
@@ -2145,20 +2838,35 @@ impl Lower<'_, '_, '_> {
             Op::SetIndex { on, key, src } => self.access(Service::SetIndex, r(src), r(on), r(key), 0)?,
             Op::GetField { dst, on, name, called } => {
                 let slot = self.slot_of(r(on), name).filter(|_| !*called);
+                let field = name;
                 let name = self.build.pool.add(name);
                 match slot {
                     Some((slot, ty)) => self.get_slot(r(dst), r(on), slot, ty, name)?,
                     None if *called => {
-                        self.build.methods += 1;
-                        let site = self.build.methods;
-                        self.method_cached(r(dst), r(on), site, name, false)?;
+                        let site = self.build.field_site(self.unit, self.pc);
+                        let (dst, on) = (r(dst), r(on));
+                        if let Some(id) = super::native::declared_method(self.build.ir, abi::ON_TEXT, field)
+                            .filter(|_| !self.cold() && !self.rules.has(Rules::FIELD_ROLES))
+                        {
+                            // A registered primitive method precedes extensions.
+                            // The call still tests its exact current identity.
+                            let other = self.b.create_block();
+                            let tag = self.tag(on);
+                            let aux = self.b.load(MemKind::I32, self.base, (on * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+                            let (text, _) = words::primitive_text(&mut self.b, tag, aux);
+                            self.check(text, other);
+                            let bits = self.b.iconst(Type::I64, (id as u64 | abi::NATIVE_METHOD) as i64);
+                            self.store(dst, abi::NATIVE, MemKind::I64, bits)?;
+                            self.or(other, |l| l.method_cached(dst, on, site, name, false))?;
+                        } else {
+                            self.method_cached(dst, on, site, name, false)?;
+                        }
                     }
                     None if self.rules.has(Rules::FIELD_ROLES) => {
-                        self.build.methods += 1;
-                        let site = self.build.methods;
+                        let site = self.build.field_site(self.unit, self.pc);
                         self.field_kept(r(dst), r(on), site, name)?;
                     }
-                    None => self.get_cached(r(dst), r(on), *called, name)?,
+                    None => self.get_cached(r(dst), r(on), field, name)?,
                 }
             }
             Op::SetField { on, name, src } => {
@@ -2171,8 +2879,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::Method { dst, on, name } => {
                 let name = self.build.pool.add(name);
-                self.build.methods += 1;
-                let site = self.build.methods;
+                let site = self.build.field_site(self.unit, self.pc);
                 self.method_cached(r(dst), r(on), site, name, true)?;
             }
             Op::Delete { on, key, existed } => self.call(Service::Delete, r(on), r(key), r(existed), 0)?,
@@ -2200,6 +2907,7 @@ impl Lower<'_, '_, '_> {
             Op::New { dst, kind, items } => {
                 let pairs = matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS);
                 self.call(Service::New, r(dst), first(items), items.len() as u32 / if pairs { 2 } else { 1 }, *kind)?;
+                self.known.insert(r(dst), abi::REF);
             }
             Op::NewSized { dst, kind, items, keys } => {
                 let room = if matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS) { *keys } else { *items };
@@ -2351,6 +3059,8 @@ impl Lower<'_, '_, '_> {
                 self.build.pool.natives.insert(*id as u32);
                 let (dst, at, count) = (r(dst), first(args), args.len() as u32);
                 match id {
+                    Intrinsic::TypeName if count == 1 => self.type_name(dst, at)?,
+                    Intrinsic::TagOf if count == 1 => self.tag_number(dst, at)?,
                     Intrinsic::Length if count == 1 && self.in_loop() =>
                         self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
                     _ => self.call(Service::Intrinsic, dst, at, count, *id as u32)?,
@@ -2368,8 +3078,7 @@ impl Lower<'_, '_, '_> {
             Op::Branch { test, when, to } => { let v = self.truth(r(test))?; self.branch(v, *when, *to)?; }
             Op::BranchNil { test, when, empty, to } => {
                 let tag = self.tag(r(test));
-                let limit = self.int(if *empty { abi::NULL } else { abi::NIL });
-                let v = self.b.icmp(IntCC::Ule, tag, limit);
+                let v = borrowed::nil(&mut self.b, tag, *empty);
                 self.branch(v, *when, *to)?;
             }
             Op::BranchCompare { op, lhs, rhs, when, to } => { let v = self.compare(*op, r(lhs), r(rhs))?; self.branch(v, *when, *to)?; }
@@ -2418,7 +3127,291 @@ impl Lower<'_, '_, '_> {
     }
 }
 
+/// The library shape includes the runtime's opt-in to a frame cursor.
+/// A frozen container can still be read. An own property or prototype
+/// changes its shape and must send Iterate through the runtime.
+fn bare_items(b: &mut FunctionBuilder<'_>, view: Value) -> Value {
+    let shape = b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
+    let mut matched = Vec::new();
+    for kind in [abi::LIST, abi::TUPLE] {
+        for frozen in [false, true] {
+            let code = b.iconst(Type::I64, abi::library_shape(kind, true, frozen) as i64);
+            matched.push(b.icmp(IntCC::Eq, shape, code));
+        }
+    }
+    matched.into_iter().reduce(|a, c| b.binary(Bin::Bor, a, c)).unwrap()
+}
+
+fn exhausted_items(b: &mut FunctionBuilder<'_>, view: Value, index: Value) -> Value {
+    let count = b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, count) as i32);
+    let two = b.iconst(Type::I64, 2);
+    let offset = b.binary(Bin::Isub, count, two);
+    let limit = b.iconst(Type::I64, i64::from(u32::MAX - 2));
+    let precise = b.icmp(IntCC::Ult, offset, limit);
+    let end = b.icmp(IntCC::Ugt, index, offset);
+    b.binary(Bin::Band, precise, end)
+}
+
+/// The successful receiver guard proves the word is a reference. A
+/// branch to the empty arm of an optional read cannot fire on this
+/// path. On a miss the original read and branch still decide.
+fn following_field(f: &ir::Function, pc: usize, ends: &ir::live::Ends) -> Option<(usize, u32)> {
+    let dst = match f.code[pc].op {
+        Op::GetField { dst, called: false, .. } | Op::GetIndex { dst, .. } => dst,
+        _ => return None,
+    };
+    let optional = matches!(f.code.get(pc + 1)?.op, Op::BranchNil { test, when: true, .. } if test == dst);
+    let at = pc + usize::from(optional);
+    second_field(f, at, dst as u32, ends).map(|r| (at + 1, r))
+}
+
+/// The first field of a plain read pair may remain unowned when only
+/// the second read can observe it. A named temporary stays materialized.
+fn second_field(f: &ir::Function, pc: usize, temp: u32, ends: &ir::live::Ends) -> Option<u32> {
+    let next = pc + 1;
+    let Op::GetField { dst, on, called: false, name: Const::Text(_) } = f.code.get(next)?.op else { return None };
+    if on != temp as usize || next + 1 >= f.code.len() { return None; }
+    if dst != on && (on < f.params || !ends.ends(next, on) || !unnamed_range(f, temp, temp + 1)) { return None; }
+    Some(dst as u32)
+}
+
+/// A live private cursor is a marked REF. Test the actual word even when
+/// the source type was known, since CloseIterator can replace it by NIL.
+fn item_view(b: &mut FunctionBuilder<'_>, base: Value, it: u32, slow: Block) -> Value {
+    let offset = it * abi::WORD_BYTES;
+    let tag = b.load(MemKind::I32, base, (offset + abi::TAG_OFFSET) as i32);
+    let aux = b.load(MemKind::I32, base, (offset + abi::AUX_OFFSET) as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let marker = b.iconst(Type::I32, i64::from(abi::FRAME_ITEMS));
+    let live = b.icmp(IntCC::Eq, tag, reference);
+    let marked = b.icmp(IntCC::Eq, aux, marker);
+    let valid = b.binary(Bin::Band, live, marked);
+    b.guard(valid, slow);
+    let object = b.load(MemKind::I64, base, (offset + abi::BITS_OFFSET) as i32);
+    b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
+}
+
 /// The first register of results and their number plus one, or zero for all.
 fn wanted(results: &Results) -> (u32, u32) {
     match results { Results::To { first, count } => (*first as u32, *count as u32 + 1), Results::Open => (0, 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_codegen::{interp::{run, BufferEnv}, Signature};
+
+    #[test]
+    fn borrowed_indexed_fields_skip_only_an_empty_arm_on_the_same_receiver() {
+        for (tested, when, use_after) in [(2, true, false), (1, true, false), (2, false, false), (2, true, true)] {
+            let mut b = ir::Builder::new("pick", 2);
+            let reg = b.regs(2);
+            b.emit(Op::GetIndex { dst: reg, on: 0, key: 1 });
+            b.emit(Op::BranchNil { test: tested, when, empty: true, to: 4 });
+            b.get_field(reg + 1, reg, "kind");
+            b.ret([if use_after { reg } else { reg + 1 }]);
+            b.ret([reg]);
+            let f = b.finish().unwrap();
+            let ends = ir::live::Ends::of(&f);
+            let expected = (tested == reg && when && !use_after).then_some((2, reg as u32 + 1));
+            assert_eq!(following_field(&f, 0, &ends), expected);
+        }
+    }
+
+    #[test]
+    fn nested_read_only_borrows_a_private_intermediate() {
+        for (used, named, called, overwrite) in [
+            (false, false, false, false), (true, false, false, false), (false, true, false, false),
+            (false, false, true, false), (false, false, false, true),
+        ] {
+            let mut b = ir::Builder::new("chain", 1);
+            let reg = b.regs(2);
+            let dst = if overwrite { reg } else { reg + 1 };
+            b.emit(Op::GetField { dst: reg, on: 0, name: Const::text("point"), called: false });
+            b.emit(Op::GetField { dst, on: reg, name: Const::text("x"), called });
+            b.ret([if used { reg } else { dst }]);
+            let mut f = b.finish().unwrap();
+            if named { f.locals.push(ir::Local { name: "scope".into(), reg, from: 1, to: f.code.len() }); }
+            let ends = ir::live::Ends::of(&f);
+            let expected = (!used && !named && !called).then_some(dst as u32);
+            assert_eq!(second_field(&f, 0, reg as u32, &ends), expected);
+        }
+    }
+
+    #[test]
+    fn record_temporaries_leave_the_suffix_private_and_respect_the_image_limit() {
+        let n = usize::from(u16::MAX);
+        assert_eq!(record_area(19, 0, 1), (20, None));
+        assert_eq!(record_area(19, 6, 1), (26, Some(19)));
+        assert_eq!(record_area(n - 5, 4, 1), (n, Some((n - 5) as u32)));
+        assert_eq!(record_area(n - 4, 4, 1), (n - 3, None));
+        assert_eq!(record_area(n, 2, 0), (n, None));
+    }
+
+    #[test]
+    fn word_cleanup_keeps_future_debugger_locals_even_when_free_on_entry() {
+        let mut b = ir::Builder::new("scope", 1);
+        let (left, named, right) = (b.reg(), b.reg(), b.reg());
+        b.emit(Op::Nop);
+        b.emit(Op::Nop);
+        b.ret([0]);
+        let mut f = b.finish().unwrap();
+        f.locals.push(ir::Local { name: "later".into(), reg: named, from: 1, to: f.code.len() });
+        let ends = ir::live::Ends::of(&f);
+        assert!(ends.free_at(0, named));
+        assert!(!ends.free_at(1, named));
+        assert!(!ends.ends(0, named));
+        assert!(ends.ends(0, left));
+        assert!(!unnamed_range(&f, left as u32, right as u32 + 1));
+        assert!(unnamed_range(&f, left as u32, named as u32));
+        assert!(unnamed_range(&f, right as u32, right as u32 + 1));
+    }
+
+    #[test]
+    fn bare_item_guards_require_a_supported_shape_and_an_exact_count() {
+        use lumen_codegen::interp::Env;
+        use std::mem::offset_of;
+        let mut f = Function::new("cursor_tests", Signature::new(vec![Type::I64, Type::I64], vec![Type::I32, Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (view, index) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let bare = bare_items(&mut b, view);
+        let exhausted = exhausted_items(&mut b, view, index);
+        b.ret(&[bare, exhausted]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Direct>()] };
+        let mut check = |shape, count, index| {
+            env.store(offset_of!(abi::Direct, shape) as u64, 8, shape);
+            env.store(offset_of!(abi::Direct, count) as u64, 4, count);
+            run(&f, &mut env, &[0, index]).unwrap()
+        };
+        for kind in [abi::LIST, abi::TUPLE] {
+            for frozen in [false, true] {
+                let plain = abi::library_shape(kind, true, frozen);
+                assert_eq!(check(plain, 5, 3), [1, 0]);
+                assert_eq!(check(plain, 5, 4), [1, 1]);
+                assert_eq!(check(plain, 2, 7), [1, 1]);
+                assert_eq!(check(plain & !(1 << 63), 5, 3), [0, 0]);
+                assert_eq!(check(abi::library_shape(kind, false, frozen), 5, 3), [0, 0]);
+                for ambiguous in [0, 1, u64::from(u32::MAX)] {
+                    assert_eq!(check(plain, ambiguous, u64::MAX), [1, 0]);
+                }
+            }
+        }
+        for other in [0, 16, u64::MAX, abi::library_shape(abi::MAP, true, false)] {
+            assert_eq!(check(other, 0, 0), [0, 0]);
+        }
+    }
+
+    #[test]
+    fn only_a_marked_live_iterator_loads_the_item_view() {
+        use lumen_codegen::interp::Env;
+        let mut f = Function::new("item_view", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let base = b.block_params(entry)[0];
+        let slow = b.create_block();
+        let view = item_view(&mut b, base, 1, slow);
+        b.ret(&[view]);
+        b.switch_to_block(slow);
+        let miss = b.iconst(Type::I64, 0);
+        b.ret(&[miss]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; 128] };
+        let offset = u64::from(abi::WORD_BYTES);
+        for (tag, aux) in [(abi::NIL, abi::FRAME_ITEMS), (abi::REF, 0), (abi::HOLE, 0), (abi::TEXT, abi::FRAME_ITEMS)] {
+            env.store(offset, 4, u64::from(tag));
+            env.store(offset + 4, 4, u64::from(aux));
+            env.store(offset + 8, 8, 1024);
+            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [0]);
+        }
+        env.store(offset, 4, u64::from(abi::REF));
+        env.store(offset + 4, 4, u64::from(abi::FRAME_ITEMS));
+        env.store(offset + 8, 8, 64);
+        for ptr in [80, 96] {
+            env.store(64 + u64::from(abi::VIEW_OFFSET), 8, ptr);
+            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [ptr]);
+        }
+    }
+
+    #[test]
+    fn declared_type_names_distinguish_integer_and_number_spellings() {
+        let find = |tag, entries: &[(u8, u32)]| {
+            abi::declared_type_name(abi::simple_type_kind(tag)?, tag, |kind| {
+                entries.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n)
+            })
+        };
+        let names = [(abi::ON_NUMBER, 4), (abi::ON_INTEGER, 5), (abi::ON_FUNCTION, 6), (abi::NAME_NATIVE, 7)];
+        for tag in [abi::INT, abi::NUM, abi::INT32, abi::FLOAT32] {
+            assert_eq!(find(tag, &names[..1]), Some(4));
+            assert_eq!(find(tag, &names), Some(if matches!(tag, abi::INT | abi::INT32) { 5 } else { 4 }));
+        }
+        assert_eq!(find(abi::NATIVE, &names), Some(7));
+        for tag in [abi::BIG_UINT, abi::REF, abi::TEXT] { assert_eq!(find(tag, &names), None); }
+    }
+
+    #[test]
+    fn scalar_copies_preserve_aux_and_payload_in_both_directions() {
+        let mut f = Function::new("words", Signature::new(vec![Type::I64, Type::I64], vec![]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (base, at) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let stride = abi::WORD_BYTES as i32;
+        copy_word(&mut b, at, 0, base, stride);
+        copy_word(&mut b, base, stride, base, 2 * stride);
+        b.ret(&[]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let width = stride as usize;
+        for (tag, aux, bits) in [
+            (abi::SHORT, (17u32 << abi::TEXT_NAME_SHIFT) | 2, 0x2100_0000_0000_0078u64),
+            (abi::NUM, 0, (-0.0_f64).to_bits()),
+            (abi::NUM, 0, 0x7ff8_0000_0000_1234),
+        ] {
+            let mut env = BufferEnv { mem: vec![0; 4 * width] };
+            let word = [tag.to_le_bytes().as_slice(), &aux.to_le_bytes(), &bits.to_le_bytes()].concat();
+            env.mem[3 * width..].copy_from_slice(&word);
+            run(&f, &mut env, &[0, 3 * u64::from(abi::WORD_BYTES)]).unwrap();
+            assert_eq!(env.mem[..width], vec![0; width]);
+            for i in 1..4 { assert_eq!(env.mem[i * width..(i + 1) * width], word); }
+        }
+    }
+
+    #[test]
+    fn dispatch_selects_normal_raised_and_unknown_continuations() {
+        for count in [0, 1, 2, 80] {
+            let mut f = Function::new("resume", Signature::new(vec![Type::I32], vec![Type::I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let at = b.block_params(entry)[0];
+            let first = b.create_block();
+            let resumes: Vec<_> = (0..count).map(|i| {
+                (b.create_block(), (i % 2 == 0).then(|| b.create_block()))
+            }).collect();
+            dispatch(&mut b, at, first, &resumes);
+            let mut results = vec![(first, 0)];
+            for (i, (resume, raised)) in resumes.into_iter().enumerate() {
+                let id = i as u32 + 1;
+                results.push((resume, id));
+                if let Some(handler) = raised { results.push((handler, id | RAISED)); }
+            }
+            for (block, id) in results {
+                b.switch_to_block(block);
+                let value = b.iconst(Type::I32, i64::from(id as i32));
+                b.ret(&[value]);
+            }
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            for id in (0..=count + 1).chain([i32::MAX as u32]) {
+                for bit in [0, RAISED] {
+                    let input = id | bit;
+                    let want = if id <= count && (bit == 0 || id % 2 == 1) { input } else { 0 };
+                    let actual = run(&f, &mut BufferEnv { mem: vec![] }, &[u64::from(input)]).unwrap();
+                    assert_eq!(actual, [u64::from(want)], "count {count}, id {input}");
+                }
+            }
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! The JS emitters the shared JIT calls through `Lang`'s hooks (see `super::lang`): inline
 //! object-layout fast paths ([`layout`]).
 
-pub(super) mod layout;
+pub(crate) mod layout;
 mod mem;
 
 use crate::value::Value;

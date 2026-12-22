@@ -2,6 +2,7 @@
 
 use super::iteration::{collection_for_each, collection_iter_kind};
 use super::{canonicalize_map_key, coll_live_len};
+use super::lookup::{MAP_GET, MAP_HAS, METHODS, SET_HAS};
 use crate::builtins::collection_data::CollectionData;
 use crate::builtins::{
     ab, arg, coll_ptr_kind, install_species, same_value_zero, set_to_string_tag,
@@ -79,12 +80,12 @@ pub(super) fn install_map_like(
         adder,
     );
     if !is_set {
-        it.def_method(&proto, "get", 1, super::lookup::map_get);
+        it.def_method(&proto, "get", 1, METHODS[MAP_GET as usize]);
     }
     let has_fn: NativeFn = if is_set {
-        super::lookup::set_has
+        METHODS[SET_HAS as usize]
     } else {
-        super::lookup::map_has
+        METHODS[MAP_HAS as usize]
     };
     it.def_method(&proto, "has", 1, has_fn);
     // Delete marks the matching entry with a tombstone (keeping its slot) so a concurrent forEach /
@@ -222,7 +223,7 @@ pub(super) fn install_map_like(
                 .into_iter()
                 .map(|(k, v)| (k, i.make_array(v)))
                 .collect();
-            i.gc_pin(&m);
+            i.gc_track(&m);
             i.map_data.insert(ptr, entries);
             Ok(Value::Obj(m))
         });

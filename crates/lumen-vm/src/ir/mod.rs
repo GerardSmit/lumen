@@ -20,6 +20,7 @@ mod op;
 mod opt;
 mod print;
 mod prune;
+mod specialize;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;
@@ -27,6 +28,7 @@ mod verify;
 pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
+pub use opt::fold_binary;
 pub use op::{Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 pub use crate::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules};
@@ -78,7 +80,29 @@ pub enum Const {
 }
 
 impl Const {
+    fn any_intrinsic(&self, found: impl Fn(Intrinsic) -> bool + Copy) -> bool {
+        match self {
+            Self::Native(id) => found(*id),
+            Self::List(items) | Self::Tuple(items) | Self::Set(items) | Self::FrozenSet(items) =>
+                items.iter().any(|c| c.any_intrinsic(found)),
+            Self::Map(entries) => entries.iter().any(|(k, v)| k.any_intrinsic(found) || v.any_intrinsic(found)),
+            _ => false,
+        }
+    }
+
     pub fn text(s: &str) -> Self { Self::Text(s.as_bytes().to_vec()) }
+
+    /// The double used for a numeric bitwise operand. A wide integer must
+    /// round to double before its low bits are taken.
+    pub(crate) fn bit_number(&self) -> Option<f64> {
+        match *self {
+            Self::Num(n) => Some(n),
+            Self::Int(n) => Some(n as f64),
+            Self::Int32(n) => Some(f64::from(n)),
+            Self::Float32(n) => Some(f64::from(n)),
+            _ => None,
+        }
+    }
 }
 
 impl From<&str> for Const {
@@ -171,6 +195,15 @@ pub struct Local {
     pub to: usize,
 }
 
+/// What the source says a register holds at one place, without a promise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expected {
+    pub reg: Reg,
+    pub ty: Type,
+    /// The instruction before which it holds.
+    pub at: usize,
+}
+
 /// A captured variable as the source names it.
 #[derive(Clone, Debug)]
 pub struct Captured {
@@ -203,6 +236,9 @@ pub struct Function {
     /// The types the parameters and the result are guaranteed to have. Missing ones are `Any`.
     pub param_types: Vec<Type>,
     pub result: Type,
+    /// What the source says registers hold although no caller has to keep to it, such as annotations that
+    /// nothing checks. Only a hint: when registers hold something else, the function does what it does without it.
+    pub expects: Vec<Expected>,
     /// The rules of its operations, when they differ from those of the module.
     pub rules: Option<Rules>,
     pub captures: usize,
@@ -227,6 +263,21 @@ pub enum Global {
     /// A library that can also be called, and constructed when `construct` is set. The intrinsics
     /// receive the arguments only.
     Callable { call: Intrinsic, construct: Option<Intrinsic>, fields: Vec<(String, Global)> },
+}
+
+impl Global {
+    /// Walk declared functions and constructors, including nested libraries.
+    /// A declaration can suggest a fast path but cannot prove a mutable binding.
+    pub(crate) fn any_intrinsic(entries: &[(String, Global)], found: impl Fn(&str, Intrinsic) -> bool + Copy) -> bool {
+        entries.iter().any(|(name, entry)| match entry {
+            Self::Value(c) => c.any_intrinsic(|id| found(name, id)),
+            Self::Library(fields) => Self::any_intrinsic(fields, found),
+            Self::Callable { call, construct, fields } => {
+                found(name, *call) || construct.is_some_and(|id| found(name, id)) || Self::any_intrinsic(fields, found)
+            }
+            _ => false,
+        })
+    }
 }
 
 /// The names a language gives to what the runtime provides. Data, never code.
@@ -278,6 +329,24 @@ pub struct Module {
 }
 
 impl Module {
+    /// Includes nested constants and declarations, even those which
+    /// might later be trimmed. A missing spelling is no proof that an
+    /// intrinsic cannot be reached through a computed key.
+    pub(crate) fn mentions_intrinsic(&self, found: impl Fn(Intrinsic) -> bool + Copy) -> bool {
+        let lib = &self.library;
+        let has = |c: &Const| c.any_intrinsic(found);
+        Global::any_intrinsic(&lib.globals, |_, id| found(id))
+            || lib.methods.iter().chain(&lib.properties).any(|&(_, _, id)| found(id))
+            || self.functions.iter().any(|f| f.defaults.iter().flatten().any(has)
+                || f.code.iter().any(|i| match &i.op {
+                    Op::Library { id, .. } => found(*id),
+                    Op::Const { value, .. } | Op::NewFilled { fill: value, .. }
+                    | Op::Binary { rhs: Operand::Const(value), .. } => has(value),
+                    Op::NewClass { members: Some(m), .. } => m.fields.iter().chain(&m.methods).any(has),
+                    _ => false,
+                }))
+    }
+
     /// The rules of the operations of `f` that carry none of their own.
     pub fn function_rules(&self, f: &Function) -> Rules { f.rules.unwrap_or(self.rules) }
 
@@ -355,9 +424,11 @@ impl Module {
         }
     }
 
-    /// Spell out what classes declare, as the native runtime reads it: the names of the fields, and the
-    /// initializer that takes them from a table.
+    /// Settle what the source declares, for the native runtime. Functions get bodies for the types they
+    /// expect. What classes declare is spelled out: the names of the fields, and the initializer that takes
+    /// them from a table.
     pub fn declare(&mut self) {
+        specialize::module(self);
         let initialize = self.library.hooks.iter().find(|(hook, _)| *hook == crate::aot_abi::dynamic::Hook::Initialize).map(|(_, name)| name.clone());
         for f in &mut self.functions {
             if !f.code.iter().any(|i| matches!(i.op, Op::NewClass { members: Some(_), .. })) { continue; }

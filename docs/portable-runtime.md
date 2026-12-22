@@ -627,6 +627,94 @@ on. Only attach LLVM attributes such as `readonly` or `nounwind` when the
 whole helper contract justifies them. Test optimized and unoptimized builds
 against the same ownership and exception traces.
 
+The managed LLVM backend tracks the value in a machine register separately
+from ownership of the corresponding frame slot. A dead value can still own
+a reference. A scalar overwrite skips cleanup only with a proof for every
+incoming edge or a successful tag guard. Re-entry from general code checks
+the affected slots, including dead temporaries. Clearing a non-owning slot
+requires a nil store only if the program, a handler or a debugger can read it.
+The compiler follows ownership through copies and last-use moves. A join
+keeps any owner that can arrive there. Handlers and alternate entries
+assume every slot may be occupied. Adjacent dead slots and the tail of
+a returning frame share one routine that releases in register order.
+
+The same backend specializes increments, arithmetic and bitwise operations
+according to the operand tags and the instruction's language rules. Checked
+overflow, integer promotion and unsupported shift counts resume at the
+original instruction. Dense table access can keep the index and value in
+machine registers when the element is present and the tags match. An append,
+a hole or replacing a reference still goes through the general code.
+For truncating remainder, whole doubles of either sign through magnitude
+`2^53` can use integer arithmetic after a nonzero divisor check. An exact
+multiple retains the dividend's signed zero. Floor remainder follows the
+language's separate rounding rule.
+The shared optimizer can keep a floating-point loop counter in an integer
+register if the start, step and bound are exact signed 32-bit integers.
+Every path back to the loop header must pass a bound that also keeps the
+last increment in range. A negative zero start stays in floating point.
+Exits recover the original double value, including on an early return.
+
+With `aot-bigint`, a nonnegative arbitrary integer up to `u64::MAX` fits
+in a register word. Languages with a distinct integer type keep its tag
+even at zero. Languages that promote on overflow use an ordinary signed
+integer again whenever the result fits. A compact constant has its own
+image tag so runtimes without support reject it at load time. Wide and
+negative values keep the arbitrary-precision implementation. Only a
+verified unsigned width conversion can discard the high bits of an
+intermediate result, and every copy of that result must die there.
+
+The numeric call path can hold a single writable global in a register
+through a leaf function. It verifies the current function, the cell
+and any native bindings, then commits the cell on a successful return.
+A guard failure runs the ordinary function with the original state.
+
+On 64-bit targets, the `aot-buffer` runtime can expose a mutable typed view
+to compiled code. Indexed operations check the view kind, integer index and
+current backing allocation. The fast path reads 8-, 16- and 32-bit integers
+and 32- and 64-bit floats. It writes doubles and handles wrapping stores on
+lenient views. Checked narrowing, negative indices relative to the end,
+clamped bytes, released views and read-only views retain the runtime path.
+An older runtime that exposes no such view also takes that path.
+
+Typed backing storage is external to the GC slab. Its per-allocation
+element limit equals the context slab budget in bytes. Byte buffers
+use a width of one. A typed allocation checks the product of the count
+and element width against the allocator and the 32-bit byte index range,
+then reserves fallibly. A view's cached length lookup guards its own
+fields and prototype, and reads the current extent on every hit.
+
+For private value iterators the frame can own the view and position.
+Each step observes writes through aliases. Numeric predicates and
+reductions may borrow the span for the whole traversal when the callbacks
+can only read checked numeric inputs. This includes a single-use,
+unprimed generator followed immediately by an ordered reduction.
+These scans run in separate numeric functions so a large caller does
+not prevent LLVM from optimizing the callback loop. Predicate scans
+stop at the first deciding element. A rejected element leaves the
+accumulator unchanged, including the sign of zero.
+Generators still require `aot-fiber`. The original generator is available
+when the consumer changes. Escaping iterators and callbacks with effects
+use the ordinary runtime. These checks use the same shared IR and
+language rules as numeric calls, without adding a frontend dependency.
+
+Straight-line loops with a unit step and invariant bounds can check the
+entire range of double-precision accesses before the first store. The
+compiler's optional `llvm-loop-simd` feature, which enables `llvm`, lets
+supported targets process two doubles together when each written range is
+identical to or disjoint from every other accessed range. Short element
+expressions can update eight doubles per backedge. Shifted overlap,
+loop-carried reductions and dependent reads preserve scalar order.
+Strided fills check the range and stride before writing. A conditional
+update may evaluate both arms only after proving both free of effects.
+On a miss it retries the iteration before its first write. This adds no
+SIMD dependency to the target runtime. The standalone programs
+`numeric_slot_reuse.js`, `big_integer_words.js`, `integer_promotion.py`,
+`packed_numeric_views.js`, `packed_ranges.js`, `stream_reductions.js`
+and `packed_numeric_views.py` exercise these paths
+in the console acceptance suite. Python array stores use the view's range
+error flag to raise `OverflowError` on an out-of-range integer. Other strict
+views keep their existing error type.
+
 ### Example of a complete call
 
 For a fixed numeric array, compile a function that creates two elements,

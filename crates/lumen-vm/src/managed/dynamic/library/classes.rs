@@ -77,7 +77,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if !fields.is_nil() { return Ok(fields); }
             let created = ctx.new_table(Table::new(abi::OBJECT))?;
             let keep = created.clone();
-            subject.with_function(|f| f.fields = keep);
+            subject.change_function(|f| f.fields = keep);
             Ok(created)
         }
         I::FunctionParts => {

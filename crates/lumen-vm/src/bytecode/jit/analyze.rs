@@ -60,6 +60,11 @@ impl RegSet {
             self.0[r / 64] |= 1 << (r % 64);
         }
     }
+    pub(crate) fn remove(&mut self, r: usize) {
+        if r < 256 {
+            self.0[r / 64] &= !(1 << (r % 64));
+        }
+    }
     /// Insert `lo..hi`.
     fn range(&mut self, lo: usize, hi: usize) {
         for r in lo..hi.min(256) {
@@ -89,7 +94,16 @@ impl RegSet {
         ])
     }
     pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..256).filter(|&r| self.contains(r))
+        self.0.iter().enumerate().flat_map(|(k, &word)| {
+            let mut left = word;
+            std::iter::from_fn(move || {
+                let r = 64 * k + left.trailing_zeros() as usize;
+                (left != 0).then(|| {
+                    left &= left - 1;
+                    r
+                })
+            })
+        })
     }
 }
 
@@ -153,6 +167,11 @@ fn int_wanted<L: Lang>(insns: &[(usize, Insn)]) -> RegSet {
             return want;
         }
     }
+}
+
+/// Whether the `PowK` `insn` squares its operand.
+pub(crate) fn squares<L: Lang>(p: &Proto<L>, insn: &Insn) -> bool {
+    p.consts.get(insn.c()).and_then(L::num) == Some(2.0)
 }
 
 /// Whether arithmetic op `insn` at `pc` takes the inline numeric path (operand guards, a number
@@ -236,7 +255,19 @@ fn read_mixed<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
 /// Whether the interpreter saw the read `insn` at `pc` produce numbers and nothing else: such a
 /// read is speculated on whatever consumes it (a value kept in a variable across a loop, say).
 fn read_numbers<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
-    L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) == super::FB_NUM
+    L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) & (super::FB_NUM | super::FB_OTHER) == super::FB_NUM
+}
+
+/// Whether the call `insn` at `pc` returned numbers and nothing else so far, or called one math
+/// function whose result is a number: native code keeps the result unboxed.
+fn call_numbers<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
+    let math = || {
+        p.jit.math_at(pc + insn.len as usize - 1).is_some_and(|m| {
+            let f = m.call.f;
+            !f.boolean && !f.to_int && !(L::HAS_INT && matches!(f.ints, crate::bytecode::math::IntArgs::Own(_)))
+        })
+    };
+    read_numbers(p, pc, insn) || L::MATH && math()
 }
 
 /// The integer `v` holds, if the JIT keeps integers unboxed.
@@ -267,6 +298,8 @@ pub(crate) struct LoopHeader {
     pub pc: usize,
     pub back: usize,
     pub exits: bool,
+    /// Feedback says that it never ran.
+    pub idle: bool,
 }
 
 pub(crate) struct Analysis {
@@ -274,6 +307,9 @@ pub(crate) struct Analysis {
     pub insns: Vec<(usize, Insn)>,
     /// Instruction index by pc (`u32::MAX` inside an instruction).
     pub at: Vec<u32>,
+    /// The handlers the frame has on the handler stack before each instruction. Empty without
+    /// handlers, or when that depends on the path.
+    pub handlers: Vec<u32>,
     /// Reachable in native code from an entry.
     pub reachable: Vec<bool>,
     /// Starts a basic block.
@@ -295,6 +331,9 @@ pub(crate) struct Analysis {
     pub dirty: Vec<RegSet>,
     /// Per entry (pc 0, then `headers`): registers released and set to nil before jumping in.
     pub entry_drop: Vec<RegSet>,
+    /// Per entry: dead registers whose counted values are released before jumping in (at pc 0
+    /// those written in a loop, at a loop entry all), so that their slots start out trivial.
+    pub entry_release: Vec<RegSet>,
     /// The unboxed kinds each register takes anywhere (`[Num, Int, Bool]`).
     pub var_kinds: [RegSet; 3],
     /// One kind per register for the whole function (a prototype with handlers: a throw may
@@ -306,8 +345,9 @@ pub(crate) struct Analysis {
     /// Per entry (pc 0, then `headers`), the bounds of each integer register live there
     /// (`JitSpec::num_ints`): what its entry guard lets in.
     pub entry_ints: Vec<Vec<(u8, (i64, i64))>>,
-    /// Per instruction, the integer registers it reads that hold one known value.
-    pub int_consts: Vec<Vec<(u8, i64)>>,
+    /// The integer registers an instruction reads that hold one known value, as
+    /// `(instruction, register, value)` in that order (see [`Analysis::int_const`]).
+    pub int_consts: Vec<(u32, u8, i64)>,
     /// Per instruction: an [`ExtJit::Move`] whose source no path reaches holding a denied tag
     /// (see [`checked_moves_proven`]), so it needs no check.
     pub move_init: Vec<bool>,
@@ -315,6 +355,27 @@ pub(crate) struct Analysis {
     /// reads, as `(register, denied tags)`; a loop entry fails when one holds a denied tag,
     /// which lets [`checked_moves_proven`] take them as initialized.
     pub entry_holes: Vec<Vec<(u8, u64)>>,
+}
+
+/// Whether `insn` writes a value without drop glue to `r`, one of the registers it defines,
+/// given the slots that may hold such values before it (`dirty`) and its unboxed operands
+/// (`kin`).
+fn trivial_write<L: Lang>(p: &Proto<L>, insn: &Insn, r: usize, dirty: &RegSet, kin: &[RegSet; 3]) -> bool {
+    let numeric = |x: usize| kin[0].contains(x) || kin[1].contains(x);
+    match insn.op() {
+        Some(Op::LoadNil | Op::LoadInt | Op::LoadBool) => true,
+        // The flag is a boolean and the position a number or that, whatever the iterator.
+        Some(Op::IterNext) => r == insn.c() || r == insn.b() + 1,
+        // Numbers compare natively.
+        Some(Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge) => numeric(insn.b()) && numeric(insn.c()),
+        Some(Op::LoadK) => p.consts.get(insn.du()).is_some_and(L::trivial),
+        Some(Op::LoadKX) => p.consts.get(insn.aux as usize).is_some_and(L::trivial),
+        Some(Op::Move) => {
+            let b = insn.b();
+            !dirty.contains(b) || kin.iter().any(|s| s.contains(b))
+        }
+        _ => false,
+    }
 }
 
 /// The result stays an integer a number holds exactly, whatever the operands.
@@ -400,6 +461,12 @@ fn kind_in_sets(s: &[RegSet; 3], r: usize) -> Kind {
 }
 
 impl Analysis {
+    /// The value integer register `r` is known to hold before instruction `k`, which reads it.
+    pub fn int_const(&self, k: usize, r: usize) -> Option<i64> {
+        let at = self.int_consts.binary_search_by_key(&(k as u32, r as u8), |c| (c.0, c.1)).ok()?;
+        Some(self.int_consts[at].2)
+    }
+
     pub(crate) fn index(&self, pc: usize) -> usize {
         self.at[pc] as usize
     }
@@ -463,6 +530,50 @@ impl Webs {
 
 const NONE: u32 = u32::MAX;
 
+/// The catch (an instruction index) of the innermost handler active before each instruction, or
+/// [`NONE`], and how many the frame has then; `None` when two paths reach an instruction with
+/// different handler stacks.
+fn handler_regions(insns: &[(usize, Insn)], flows: &[(Succs, bool)], at: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let count = insns.len();
+    let mut stack_in: Vec<Option<Vec<u32>>> = vec![None; count];
+    let mut work = Vec::new();
+    let put = |stack_in: &mut Vec<Option<Vec<u32>>>, work: &mut Vec<usize>, k: usize, s: &[u32]| match &stack_in[k] {
+        Some(old) => old.as_slice() == s,
+        None => {
+            stack_in[k] = Some(s.to_vec());
+            work.push(k);
+            true
+        }
+    };
+    if count > 0 {
+        put(&mut stack_in, &mut work, 0, &[]);
+    }
+    while let Some(k) = work.pop() {
+        let s = stack_in[k].clone().expect("handler stack");
+        let (pc, i) = &insns[k];
+        let mut out = s.clone();
+        match i.op() {
+            Some(Op::PushHandler) => {
+                let c = *at.get(i.target(*pc)?)? as usize;
+                if c >= count || !put(&mut stack_in, &mut work, c, &s) {
+                    return None;
+                }
+                out.push(c as u32);
+            }
+            Some(Op::PopHandler) => {
+                out.pop();
+            }
+            _ => {}
+        }
+        for &t in &flows[k].0 {
+            if !put(&mut stack_in, &mut work, at[t] as usize, &out) {
+                return None;
+            }
+        }
+    }
+    Some(stack_in.iter().map(|s| s.as_ref().map_or((NONE, 0), |s| (s.last().copied().unwrap_or(NONE), s.len() as u32))).unzip())
+}
+
 /// Rank of `r` among the members of `s` (its index in iteration order).
 fn rank(s: &RegSet, r: usize) -> u32 {
     let w = r / 64;
@@ -473,19 +584,56 @@ fn rank(s: &RegSet, r: usize) -> u32 {
     n + (s.0[w] & ((1u64 << (r % 64)) - 1)).count_ones()
 }
 
+/// The instructions an instruction continues at.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Succs {
+    pcs: [usize; 2],
+    n: usize,
+}
+
+impl Succs {
+    fn one(pc: usize) -> Succs {
+        Succs { pcs: [pc, 0], n: 1 }
+    }
+    fn two(a: usize, b: usize) -> Succs {
+        Succs { pcs: [a, b], n: 2 }
+    }
+}
+
+impl std::ops::Deref for Succs {
+    type Target = [usize];
+    fn deref(&self) -> &[usize] {
+        &self.pcs[..self.n]
+    }
+}
+
+impl IntoIterator for Succs {
+    type Item = usize;
+    type IntoIter = std::iter::Take<std::array::IntoIter<usize, 2>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.pcs.into_iter().take(self.n)
+    }
+}
+
+impl<'a> IntoIterator for &'a Succs {
+    type Item = &'a usize;
+    type IntoIter = std::slice::Iter<'a, usize>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Successors of the instruction at `pc` as the interpreter runs it (handlers aside), and
 /// whether native code exits at it instead.
-pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
+pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Succs, bool) {
     let next = pc + insn.len as usize;
     let Some(op) = insn.op() else {
         return match L::jit_ext(insn) {
-            ExtJit::Deopt => (vec![next], true),
+            ExtJit::Deopt => (Succs::one(next), true),
             ExtJit::Call { branch, .. } => {
-                let mut s = vec![next];
-                s.extend(branch);
-                (s, false)
+                (branch.map_or(Succs::one(next), |b| Succs::two(next, b)), false)
             }
-            ExtJit::LeafBranch { branch, .. } => (vec![next, branch], false),
+            ExtJit::LeafBranch { branch, .. } => (Succs::two(next, branch), false),
             ExtJit::Int32 { .. }
             | ExtJit::Equal { .. }
             | ExtJit::Pass { .. }
@@ -497,17 +645,17 @@ pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>
             | ExtJit::ToNum { .. }
             | ExtJit::Move { .. }
             | ExtJit::Store { .. }
-            | ExtJit::I32 { .. } => (vec![next], false),
+            | ExtJit::I32 { .. } => (Succs::one(next), false),
         };
     };
     let target = insn.target(pc);
     let succ = match op {
-        Op::NewClosure => vec![next + p.protos[insn.du()].nupvals as usize],
-        Op::Jump | Op::JumpBack | Op::JumpX | Op::LoadBool | Op::ForGenPrep => vec![target.unwrap_or(next)],
-        Op::TailCall | Op::Return => vec![],
-        Op::PushHandler => vec![next],
-        _ if op.has(flags::JUMP) => vec![next, target.unwrap_or(next)],
-        _ => vec![next],
+        Op::NewClosure => Succs::one(next + p.protos[insn.du()].nupvals as usize),
+        Op::Jump | Op::JumpBack | Op::JumpX | Op::LoadBool | Op::ForGenPrep => Succs::one(target.unwrap_or(next)),
+        Op::TailCall | Op::Return => Succs::default(),
+        Op::PushHandler => Succs::one(next),
+        _ if op.has(flags::JUMP) => Succs::two(next, target.unwrap_or(next)),
+        _ => Succs::one(next),
     };
     let exits = matches!(op, Op::TailCall | Op::Return | Op::Varargs | Op::Yield);
     (succ, exits)
@@ -573,7 +721,11 @@ pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegS
                 k.insert(reg as usize);
                 return (u, k);
             }
-            _ => {}
+            _ => {
+                if let Some((first, count)) = L::jit_ext_sets(insn) {
+                    k.range(first as usize, (first as usize + count as usize).min(n));
+                }
+            }
         }
         return match L::jit_ext_reads(p, insn) {
             Some(ranges) => {
@@ -600,6 +752,13 @@ pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegS
         Op::NewCell | Op::GetCell | Op::GetField | Op::Neg | Op::Not | Op::Len => {
             u.insert(b);
             k.insert(a);
+        }
+        Op::IterNext => {
+            u.insert(b);
+            u.insert(b + 1);
+            k.insert(a);
+            k.insert(b + 1);
+            k.insert(c);
         }
         Op::SetCell => {
             u.insert(a);
@@ -648,7 +807,7 @@ pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegS
             u.range(b, c + 1);
             k.insert(a);
         }
-        Op::JumpIf | Op::JumpIfNot => u.insert(a),
+        Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil => u.insert(a),
         Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
             u.insert(a);
             u.insert((insn.aux & 0xff) as usize);
@@ -697,6 +856,8 @@ pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegS
             u.insert(a);
             k.insert(insn.aux as usize);
         }
+        // Native code refuses the function (see `translate`).
+        Op::Raise | Op::Lower => {}
         _ => unreachable!("typed arithmetic maps to a core operation"),
     }
     (u, k)
@@ -710,16 +871,27 @@ fn insn_pc_after(insn: &Insn) -> usize {
 
 /// The pc of the instruction consuming the value a `GetIndex` / `GetField` at `pc` leaves in
 /// `R(A)` as a number: the first later instruction of its straight-line run that reads it
-/// (following moves), when that is arithmetic, a numeric comparison or an int32 extension op. Such a read is speculated to
+/// (following moves), when that is arithmetic, a numeric comparison, an equality test against a
+/// number constant loaded in the same run, or an int32 extension op. Such a read is speculated to
 /// yield a number (an unboxed `Num` web); native code exits after the read when it does not.
 pub(crate) fn num_reader<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, n: usize) -> Option<usize> {
     let mut r = insn.a();
     let mut q = pc + insn.len as usize;
+    // Registers holding a number constant loaded since the read.
+    let mut nums = RegSet::default();
     for _ in 0..8 {
         let i = p.insn(q)?;
         let reads = uses(p, &i, n).contains(r);
         match i.op() {
             Some(Op::Move) if reads => r = i.a(),
+            Some(Op::Eq | Op::Ne) if reads => {
+                let other = if i.b() == r { i.c() } else { i.b() };
+                return nums.contains(other).then_some(q);
+            }
+            Some(Op::JumpIfEq | Op::JumpIfNe) if reads => {
+                let other = if i.a() == r { (i.aux & 0xff) as usize } else { i.a() };
+                return nums.contains(other).then_some(q);
+            }
             Some(op) if reads => {
                 return matches!(
                     op,
@@ -732,6 +904,16 @@ pub(crate) fn num_reader<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, n: usize
             Some(op) => {
                 if i.a() == r || op.info().flags & (flags::JUMP | flags::TERM | flags::CALL) != 0 {
                     return None;
+                }
+                let constant = match op {
+                    Op::LoadInt => true,
+                    Op::LoadK => p.consts.get(i.k()).is_some_and(|v| L::num(v).is_some()),
+                    _ => false,
+                };
+                if constant {
+                    nums.insert(i.a());
+                } else {
+                    nums = nums.minus(&RegSet::from_one(i.a()));
                 }
             }
             None => {
@@ -749,6 +931,26 @@ pub(crate) fn num_reader<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, n: usize
 /// Registers an instruction itself reads, whether or not the code it may run reads the frame.
 pub(crate) fn op_uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
     op_use_kill(p, insn, n).0
+}
+
+/// The registers of `p` read later, before the instruction at each pc.
+pub(super) fn live_before<L: Lang>(p: &Proto<L>) -> Vec<RegSet> {
+    let n = p.max_stack as usize;
+    let insns: Vec<(usize, Insn)> = p.insns().collect();
+    let mut live = vec![RegSet::default(); p.code.len() + 1];
+    loop {
+        let mut changed = false;
+        for (pc, i) in insns.iter().rev() {
+            let (used, killed) = use_kill(p, i, n);
+            let out = flow(p, *pc, i).0.into_iter().fold(RegSet::default(), |out, t| live.get(t).map_or(out, |l| out.union(l)));
+            let before = used.union(&out.minus(&killed));
+            changed |= before != live[*pc];
+            live[*pc] = before;
+        }
+        if !changed {
+            return live;
+        }
+    }
 }
 
 /// Registers an instruction reads (of an [`Analysis`]).
@@ -952,7 +1154,11 @@ fn writes<L: Lang>(
             if c == 0 {
                 boxed_range(out, a, n);
             } else {
-                boxed_range(out, a, a + c - 1);
+                if op == Op::Call && c == 2 && speculate && !widened && call_numbers(p, pc, insn) {
+                    out.push((a, Kind::Num));
+                } else {
+                    boxed_range(out, a, a + c - 1);
+                }
                 clobber(out, a + c - 1);
             }
         }
@@ -978,6 +1184,11 @@ fn writes<L: Lang>(
             clobber(out, a + 3 + c.max(1));
         }
         Op::ForGenLoop => out.push((a + 2, Kind::Boxed)),
+        Op::IterNext => {
+            out.push((a, Kind::Boxed));
+            out.push((insn.b() + 1, Kind::Boxed));
+            out.push((insn.c(), Kind::Boxed));
+        }
         _ => {}
     }
 }
@@ -993,7 +1204,7 @@ fn predict_boxed_arithmetic<L: Lang>(
     p: &Proto<L>,
     spec: &JitSpec,
     insns: &[(usize, Insn)],
-    flows: &[(Vec<usize>, bool)],
+    flows: &[(Succs, bool)],
     at: &[u32],
     use_kills: &[(RegSet, RegSet)],
     pending: &mut [RegSet],
@@ -1085,7 +1296,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         at[*pc] = k as u32;
     }
     let count = insns.len();
-    let flows: Vec<(Vec<usize>, bool)> = insns.iter().map(|(pc, i)| flow(p, *pc, i)).collect();
+    let flows: Vec<(Succs, bool)> = insns.iter().map(|(pc, i)| flow(p, *pc, i)).collect();
     for (succ, _) in &flows {
         for &s in succ {
             if s >= p.code.len() || at[s] == u32::MAX {
@@ -1121,7 +1332,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             catches[catch] = true;
         } else if i.op().is_some_and(|op| op.has(flags::BACK)) {
             if let Some(head) = target {
-                headers.push(LoopHeader { pc: head, back: *pc, exits: false });
+                headers.push(LoopHeader { pc: head, back: *pc, exits: false, idle: false });
             }
         }
         // A jump to the next instruction still ends its block.
@@ -1138,6 +1349,9 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     if let Some(first) = incoming.first_mut() {
         *first = Incoming::Normal;
     }
+    let found = if catches.is_empty() { None } else { handler_regions(&insns, &flows, &at) };
+    let (regions, handlers) = found.unzip();
+    let handlers = handlers.unwrap_or_default();
     // Keep the last backedge to each header. A straight-line exit at
     // every iteration makes OSR pointless. A branch that could bypass
     // that exit means the loop remains eligible.
@@ -1160,6 +1374,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         leader[k] = true;
         if profile {
             incoming[k] = Incoming::Normal;
+            h.idle = p.jit.idle(&insns[k..=at[h.back] as usize]);
         }
     }
 
@@ -1197,8 +1412,15 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             out = out.union(&live_in[at[s] as usize]);
         }
         let i = &insns[k].1;
-        if !catches.is_empty() && i.op().is_none_or(|op| op.has(flags::SLOW) || op.has(flags::CALL)) {
-            out = out.union(catch_live);
+        match &regions {
+            // Inside a handler's region any instruction may end in a throw: a native exit there
+            // can resume an interpreter that throws.
+            Some(h) if h[k] != NONE => out = out.union(&live_in[h[k] as usize]),
+            Some(_) => {}
+            None if !catches.is_empty() && i.op().is_none_or(|op| op.has(flags::SLOW) || op.has(flags::CALL)) => {
+                out = out.union(catch_live)
+            }
+            None => {}
         }
         out
     };
@@ -1258,7 +1480,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     let def_id = |k: usize, r: usize| def_base[k] + rank(&defs[k], r);
     let entry_id = |e: usize, r: usize| entry_base[e] + rank(&live_in[entry_ks[e]], r);
     let mut webs = Webs((0..next_id).collect());
-    let global = !catches.is_empty();
+    let global = !catches.is_empty() && regions.is_none();
     if global {
         let mut first = vec![NONE; n];
         let mut tie = |webs: &mut Webs, r: usize, id: u32| {
@@ -1283,11 +1505,17 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     }
 
     // The value of each live register at each block start; values meeting there are unioned.
-    let mut st_in: Vec<Option<Vec<u32>>> = vec![None; count];
+    // They are at `st_at[k]` of `st`, `n` of them.
+    let mut st: Vec<u32> = Vec::new();
+    let mut st_at = vec![NONE; count];
     let mut work: Vec<usize> = Vec::new();
-    let merge = |st_in: &mut Vec<Option<Vec<u32>>>, webs: &mut Webs, work: &mut Vec<usize>, ks: usize, cur: &[u32]| {
-        let fresh = st_in[ks].is_none();
-        let slot = st_in[ks].get_or_insert_with(|| vec![NONE; n]);
+    let merge = |st: &mut Vec<u32>, st_at: &mut [u32], webs: &mut Webs, work: &mut Vec<usize>, ks: usize, cur: &[u32]| {
+        let fresh = st_at[ks] == NONE;
+        if fresh {
+            st_at[ks] = st.len() as u32;
+            st.resize(st.len() + n, NONE);
+        }
+        let slot = &mut st[st_at[ks] as usize..][..n];
         let mut changed = fresh;
         for r in live_in[ks].iter().filter(|&r| r < n) {
             let c = cur[r];
@@ -1305,15 +1533,16 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             work.push(ks);
         }
     };
+    let mut cur = vec![NONE; n];
     for (e, &ek) in entry_ks.iter().enumerate() {
         if ek >= count {
             continue;
         }
-        let mut cur = vec![NONE; n];
+        cur.fill(NONE);
         for r in live_in[ek].iter().filter(|&r| r < n) {
             cur[r] = entry_id(e, r);
         }
-        merge(&mut st_in, &mut webs, &mut work, ek, &cur);
+        merge(&mut st, &mut st_at, &mut webs, &mut work, ek, &cur);
     }
     // The instruction after `k` within its block, if any; else `k`'s native successors.
     let step = |k: usize| -> Result<usize, &[usize]> {
@@ -1329,7 +1558,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         }
     };
     while let Some(lk) = work.pop() {
-        let mut cur = st_in[lk].clone().expect("block state");
+        cur.copy_from_slice(&st[st_at[lk] as usize..][..n]);
         let mut k = lk;
         loop {
             for r in defs[k].iter() {
@@ -1339,7 +1568,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                 Ok(nk) => k = nk,
                 Err(succ) => {
                     for &s in succ {
-                        merge(&mut st_in, &mut webs, &mut work, at[s] as usize, &cur);
+                        merge(&mut st, &mut st_at, &mut webs, &mut work, at[s] as usize, &cur);
                     }
                     break;
                 }
@@ -1347,17 +1576,22 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         }
     }
     // The web of each live register before each instruction.
-    let mut win: Vec<Vec<(u8, u32)>> = vec![Vec::new(); count];
+    let mut win: Vec<(u8, u32)> = Vec::with_capacity(count * 8);
+    let mut win_at = vec![(0u32, 0u32); count];
     for lk in 0..count {
-        let Some(st) = &st_in[lk] else { continue };
-        let mut cur = st.clone();
+        if st_at[lk] == NONE {
+            continue;
+        }
+        cur.copy_from_slice(&st[st_at[lk] as usize..][..n]);
         let mut k = lk;
         loop {
+            let first = win.len() as u32;
             for r in live_in[k].iter().filter(|&r| r < n) {
                 if cur[r] != NONE {
-                    win[k].push((r as u8, webs.find(cur[r])));
+                    win.push((r as u8, webs.find(cur[r])));
                 }
             }
+            win_at[k] = (first, win.len() as u32);
             for r in defs[k].iter() {
                 cur[r] = def_id(k, r);
             }
@@ -1368,6 +1602,8 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         }
     }
 
+    let win = |k: usize| &win[win_at[k].0 as usize..win_at[k].1 as usize];
+
     // Kinds: a fixpoint over every write, from the entry assumptions.
     let mix = spec.num_ints;
     let as_ints = if mix { int_wanted::<L>(&insns).minus(&assume.num_regs) } else { RegSet::default() };
@@ -1377,8 +1613,11 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             continue;
         }
         let assumed = e > 0 && assume.header == Some(insns[ek].0);
+        // The values are the parameters only when the compile started at the entry: at a loop
+        // header a parameter's register may hold anything by then.
+        let params = e == 0 && assume.header.is_none();
         for r in live_in[ek].iter().filter(|&r| r < n) {
-            let k = if assumed || (e == 0 && r < p.nparams as usize) {
+            let k = if assumed || (params && r < p.nparams as usize) {
                 assume.regs.get(r).map_or(Kind::Boxed, |v| {
                     if as_ints.contains(r) && holds::<L>(spec, v, Kind::Int) {
                         Kind::Int
@@ -1402,15 +1641,22 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             kw[id] = Kind::Boxed;
         }
     }
+    // A parameter the code tests for nil may be missing in a call: it enters boxed.
+    let mut nil_params = RegSet::default();
+    for (_, i) in insns.iter().filter(|(_, i)| i.op() == Some(Op::JumpIfNil) && i.a() < p.nparams as usize) {
+        nil_params.insert(i.a());
+    }
     for (e, &ek) in entry_ks.iter().enumerate() {
         if ek < count {
-            for r in live_in[ek].iter().filter(|&r| r < n && widen.contains(r)) {
+            let wide = |r: usize| widen.contains(r) || (e == 0 && nil_params.contains(r));
+            for r in live_in[ek].iter().filter(|&r| r < n && wide(r)) {
                 let id = webs.find(entry_id(e, r)) as usize;
                 kw[id] = Kind::Boxed;
             }
         }
     }
-    let droot: Vec<Vec<u32>> = (0..count).map(|k| defs[k].iter().map(|r| webs.find(def_id(k, r))).collect()).collect();
+    let droot: Vec<u32> = (0..def_base[count]).map(|id| webs.find(id)).collect();
+    let droot = |k: usize, j: usize| droot[def_base[k] as usize + j] as usize;
     let mut kv = vec![Kind::Undef; n];
     loop {
         let mut changed = false;
@@ -1418,14 +1664,14 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             if !reachable[k] {
                 continue;
             }
-            for &(r, id) in &win[k] {
+            for &(r, id) in win(k) {
                 kv[r as usize] = kw[id as usize];
             }
             w.clear();
             writes(p, *pc, i, spec, &kv, &assume, &live_out[k], &mut w);
             for &(r, kind) in &w {
                 if r < n && defs[k].contains(r) {
-                    let id = droot[k][rank(&defs[k], r) as usize] as usize;
+                    let id = droot(k, rank(&defs[k], r) as usize);
                     let j = kw[id].join(kind, mix);
                     if j != kw[id] {
                         kw[id] = j;
@@ -1433,7 +1679,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                     }
                 }
             }
-            for &(r, _) in &win[k] {
+            for &(r, _) in win(k) {
                 kv[r as usize] = Kind::Undef;
             }
         }
@@ -1449,7 +1695,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     // Bounds of the integer webs: arithmetic that provably stays an integer needs no check.
     let mut int_safe = vec![0u8; count];
     let mut entry_ints = Vec::new();
-    let mut int_consts: Vec<Vec<(u8, i64)>> = vec![Vec::new(); count];
+    let mut int_consts: Vec<(u32, u8, i64)> = Vec::new();
     if mix {
         let mut rw: Vec<Option<Range>> = vec![None; next_id as usize];
         let mut grown = vec![0u8; next_id as usize];
@@ -1467,7 +1713,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                 if !reachable[k] {
                     continue;
                 }
-                for &(r, id) in &win[k] {
+                for &(r, id) in win(k) {
                     kv[r as usize] = kw[id as usize];
                     rv[r as usize] = rw[id as usize];
                 }
@@ -1524,7 +1770,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                     }
                 }
                 for (at, r) in defs[k].iter().enumerate() {
-                    let id = droot[k][at] as usize;
+                    let id = droot(k, at);
                     // An integer written any other way (a register an op leaves as it was).
                     let bounds = match def {
                         Some((d, b)) if d == r => b,
@@ -1543,7 +1789,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                         }
                     }
                 }
-                for &(r, _) in &win[k] {
+                for &(r, _) in win(k) {
                     kv[r as usize] = Kind::Undef;
                     rv[r as usize] = None;
                 }
@@ -1557,10 +1803,10 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                 continue;
             }
             let uses = op_uses(p, i, n);
-            for &(r, id) in &win[k] {
+            for &(r, id) in win(k) {
                 if let (Kind::Int, Some((lo, hi))) = (kw[id as usize], rw[id as usize]) {
                     if lo == hi && uses.contains(r as usize) {
-                        int_consts[k].push((r, lo));
+                        int_consts.push((k as u32, r, lo));
                     }
                 }
             }
@@ -1584,7 +1830,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         let mut reg_kind = vec![Kind::Boxed; n];
         for k in 0..count {
             for (j, r) in defs[k].iter().enumerate() {
-                reg_kind[r] = kw[droot[k][j] as usize];
+                reg_kind[r] = kw[droot(k, j)];
             }
         }
         for (e, &ek) in entry_ks.iter().enumerate() {
@@ -1605,7 +1851,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         }
     } else {
         for k in 0..count {
-            for &(r, id) in &win[k] {
+            for &(r, id) in win(k) {
                 if let Some(i) = kind_index(kw[id as usize]) {
                     kin[k][i].insert(r as usize);
                 }
@@ -1615,7 +1861,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     let mut var_kinds = [RegSet::default(); 3];
     for k in 0..count {
         for (j, r) in defs[k].iter().enumerate() {
-            if let Some(i) = kind_index(kw[droot[k][j] as usize]) {
+            if let Some(i) = kind_index(kw[droot(k, j)]) {
                 kdef[k][i].insert(r);
             }
         }
@@ -1631,6 +1877,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     // The spans are sorted by start. Visit their union once, including
     // the backedge instruction, even when loops overlap or nest.
     let mut loop_unboxed = RegSet::default();
+    let mut loop_defs = RegSet::default();
     let mut covered = 0;
     for h in &headers {
         let start = covered.max(at[h.pc] as usize);
@@ -1639,21 +1886,33 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             for def in &kdef[start..end] {
                 loop_unboxed = loop_unboxed.union(&def[0]).union(&def[1]).union(&def[2]);
             }
+            for d in &defs[start..end] {
+                loop_defs = loop_defs.union(d);
+            }
             covered = end;
         }
     }
+    let params = RegSet::all(p.nparams as usize);
     let mut entry_drop = Vec::with_capacity(entry_ks.len());
+    let mut entry_release = Vec::with_capacity(entry_ks.len());
     let mut dirty = vec![RegSet::default(); count];
     let mut seen = vec![false; count];
     let mut work: Vec<usize> = Vec::new();
     for (e, &ek) in entry_ks.iter().enumerate() {
         if ek >= count {
             entry_drop.push(RegSet::default());
+            entry_release.push(RegSet::default());
             continue;
         }
         let live = live_in[ek];
         let want = if e == 0 { loop_unboxed } else { unboxed_any };
         let drop = want.minus(&live);
+        // Without exact liveness a handler may still read a register that looks dead.
+        let release = if global {
+            RegSet::default()
+        } else {
+            (if e == 0 { loop_defs } else { RegSet::all(n) }).minus(&live).minus(&drop).minus(&params)
+        };
         let guarded = kin[ek][0].union(&kin[ek][1]).union(&kin[ek][2]);
         let guarded = RegSet([
             guarded.0[0] & live.0[0],
@@ -1661,9 +1920,10 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             guarded.0[2] & live.0[2],
             guarded.0[3] & live.0[3],
         ]);
-        let d = RegSet::all(n).minus(&drop).minus(&guarded);
+        let d = RegSet::all(n).minus(&drop).minus(&release).minus(&guarded);
         dirty[ek] = dirty[ek].union(&d);
         entry_drop.push(drop);
+        entry_release.push(release);
         if !seen[ek] {
             seen[ek] = true;
         }
@@ -1671,10 +1931,16 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     }
     while let Some(k) = work.pop() {
         let mut out = dirty[k];
+        let i = &insns[k].1;
+        // A call leaves the window above its results as it was (a body run in place) or nil.
+        let kept = match i.op() {
+            Some(Op::Call) if i.c() != 0 => i.a() + i.c() - 1,
+            _ => usize::MAX,
+        };
         for r in defs[k].iter() {
-            if kdef[k].iter().any(|s| s.contains(r)) {
-                out = out.minus(&RegSet::from_one(r));
-            } else {
+            if kdef[k].iter().any(|s| s.contains(r)) || trivial_write(p, i, r, &dirty[k], &kin[k]) {
+                out.remove(r);
+            } else if r < kept {
                 out.insert(r);
             }
         }
@@ -1696,6 +1962,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     let (move_init, entry_holes) = checked_moves_proven::<L>(p, &insns, &flows, &at, &reachable, &entry_ks, &defs, &live_in, &kin, &assume.hole_regs, n);
 
     Ok(Analysis {
+        handlers,
         move_init,
         entry_holes,
         insns,
@@ -1710,6 +1977,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         kdef,
         dirty,
         entry_drop,
+        entry_release,
         var_kinds,
         global,
         int_safe,
@@ -1741,15 +2009,15 @@ pub(crate) fn denied<L: Lang>(v: &L::Value, deny: u64) -> bool {
 /// registers that may hold a denied tag (a hole): the tracked registers live at an entry (the
 /// interpreter's frame is unknown at pc 0; a loop entry checks them, see [`Analysis::entry_holes`]),
 /// a register after a `LoadK` of a constant with a denied tag, a tracked register after an
-/// extension op that writes it, and any register a plain move copies from one of those. Any other
-/// write clears it, so a store that always runs before a read proves the read. The contract with
-/// the language: only constants and extension ops produce a denied tag, and an extension op writes
-/// one only into the registers its checked moves read.
+/// extension op that writes it or a read of a cell, and any register a plain move copies from one
+/// of those. Any other write clears it, so a store that always runs before a read proves the read.
+/// The contract with the language: only constants, cells and extension ops produce a denied tag,
+/// and the last two write one only into the registers its checked moves read.
 #[allow(clippy::too_many_arguments)]
 fn checked_moves_proven<L: Lang>(
     p: &Proto<L>,
     insns: &[(usize, Insn)],
-    flows: &[(Vec<usize>, bool)],
+    flows: &[(Succs, bool)],
     at: &[u32],
     reachable: &[bool],
     entry_ks: &[usize],
@@ -1807,6 +2075,7 @@ fn checked_moves_proven<L: Lang>(
                     out.insert(i.a());
                 }
             }
+            Some(Op::GetCell | Op::GetUpvalCell) if tracked.contains(i.a()) => out.insert(i.a()),
             Some(_) => {}
             None => match L::jit_ext(i) {
                 ExtJit::Move { .. }

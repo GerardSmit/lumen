@@ -7,6 +7,13 @@
 //! Build:   rustc -O tools/wprof.rs -o target/wprof.exe
 //! Run:     target/wprof.exe [-n TOP] [--callers] [--idle] -- target/fast/lumen-cli.exe bench.js
 //!
+//! With --rva, --qpc appends the raw Windows performance counter for alignment with host events.
+//! Use --rva FILE to write elapsed microseconds and main-image hexadecimal RVAs as TSV
+//! instead of a symbolized report. Other modules are marked with a dash. This mode keeps
+//! stdout exclusive to the child, so its program output can be checked independently.
+//! With --rva and --callers the last column lists candidate main-image RVAs found on the
+//! stack, nearest first. The consumer must check return sites against its program text.
+//!
 //! For line numbers, build the profiled binary with line tables, e.g.
 //! `CARGO_PROFILE_FAST_DEBUG=line-tables-only cargo build --profile fast -p lumen-cli`.
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
@@ -86,6 +93,7 @@ extern "system" {
     fn Module32FirstW(snap: HANDLE, me: *mut MODULEENTRY32W) -> i32;
     fn Module32NextW(snap: HANDLE, me: *mut MODULEENTRY32W) -> i32;
     fn OpenThread(access: u32, inherit: i32, tid: u32) -> HANDLE;
+    fn QueryPerformanceCounter(value: *mut i64) -> i32;
     fn SuspendThread(h: HANDLE) -> u32;
     fn ResumeThread(h: HANDLE) -> u32;
     fn GetThreadContext(h: HANDLE, ctx: *mut CONTEXT) -> i32;
@@ -213,6 +221,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let sep = args.iter().position(|a| a == "--").expect("usage: wprof [-n TOP] [--callers] -- program args...");
     let mut top = 40usize;
+    let rva = args[1..sep].iter().position(|a| a == "--rva").map(|i| {
+        args[1..sep].get(i + 1).expect("--rva FILE")
+    });
+    let qpc = args[1..sep].iter().any(|a| a == "--qpc");
+    let mut timeline = Vec::new();
+    let mut candidates = Vec::new();
     let callers = args[1..sep].iter().any(|a| a == "--callers");
     if let Some(i) = args[1..sep].iter().position(|a| a == "-n") {
         top = args[i + 2].parse().expect("-n N");
@@ -257,20 +271,28 @@ fn main() {
                 (ctx.0.as_mut_ptr().add(CTX_FLAGS) as *mut u32).write(CONTEXT_CONTROL);
                 if GetThreadContext(h, &mut ctx) != 0 {
                     let rip = (ctx.0.as_ptr().add(CTX_RIP) as *const u64).read();
-                    *samples.entry(rip).or_default() += 1;
                     total += 1;
+                    let mut tick = 0;
+                    if rva.is_some() && qpc { QueryPerformanceCounter(&mut tick); }
+                    let elapsed = rva.map(|_| start.elapsed().as_micros());
                     if callers {
-                        // Heuristic caller: the first stack word that points into an executable
-                        // module just after a call (good enough for leaf attribution).
+                        // A main-image address is only a candidate, not an
+                        // unwound frame. Discard all other stack contents.
                         let rsp = (ctx.0.as_ptr().add(CTX_RSP) as *const u64).read();
                         let mut got = 0usize;
                         ReadProcessMemory(proc_h, rsp as *const c_void, stack.as_mut_ptr() as *mut c_void, stack.len() * 8, &mut got);
-                        if let Some(&ret) = stack[..got / 8]
-                            .iter()
-                            .find(|&&w| mods.first().is_some_and(|m| w > m.base && w < m.base + m.size))
-                        {
+                        let mut found = stack[..got / 8].iter().copied()
+                            .filter(|&w| mods.first().is_some_and(|m| w > m.base && w < m.base + m.size));
+                        if rva.is_some() {
+                            candidates.extend(found.take(64));
+                        } else if let Some(ret) = found.next() {
                             *edges.entry((rip, ret)).or_default() += 1;
                         }
+                    }
+                    if let Some(elapsed) = elapsed {
+                        timeline.push((elapsed, rip, tick, candidates.len()));
+                    } else {
+                        *samples.entry(rip).or_default() += 1;
                     }
                 }
                 ResumeThread(h);
@@ -280,6 +302,33 @@ fn main() {
     }
     let wall = start.elapsed();
     eprintln!("wprof: {total} samples over {:.2?} ({} threads)", wall, open.len());
+
+    if let Some(path) = rva {
+        use std::io::Write;
+        let main = mods.first().expect("could not locate the child executable");
+        let file = std::fs::File::create(path).expect("open RVA output");
+        let mut writer = std::io::BufWriter::new(file);
+        let mut first = 0;
+        for (elapsed, ip, tick, end) in timeline {
+            if ip >= main.base && ip - main.base < main.size {
+                write!(writer, "{elapsed}\t{:x}", ip - main.base).unwrap();
+            } else {
+                write!(writer, "{elapsed}\t-").unwrap();
+            }
+            if qpc { write!(writer, "\t{tick}").unwrap(); }
+            if callers {
+                write!(writer, "\tr:").unwrap();
+                for (i, &address) in candidates[first..end].iter().enumerate() {
+                    if i != 0 { write!(writer, ",").unwrap(); }
+                    write!(writer, "{:x}", address - main.base).unwrap();
+                }
+                first = end;
+            }
+            writeln!(writer).unwrap();
+        }
+        writer.flush().unwrap();
+        return;
+    }
 
     // Symbolize with a private dbghelp session (the process is gone; load modules by path).
     let sess = 0x5150_0000usize as HANDLE;

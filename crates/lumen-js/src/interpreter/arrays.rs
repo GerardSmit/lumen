@@ -72,7 +72,7 @@ impl Interp {
             b.props.mark_array();
             b.props.reserve_dense_exact(len, numeric);
         }
-        obj.borrow_mut().exotic = Exotic::Array;
+        obj.borrow_mut().set_exotic(Exotic::Array, None);
         {
             let mut b = obj.borrow_mut();
             // `length` first: the named prefix of `entries` precedes the elements.

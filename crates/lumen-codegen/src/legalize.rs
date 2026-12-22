@@ -182,7 +182,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
             InstData::Binary {
                 op: BinaryOp::Srem,
                 args: [a, b],
-            } if !legal.srem_min_neg1 => {
+            } if !legal.srem_min_neg1 && !other_than_minus_one(func, b) => {
                 // x % -1 == x % 1 == 0, and a divisor of 1 cannot fault.
                 let ty = func.value_type(b);
                 let m1 = insert(func, block, pos, InstData::Iconst { ty, imm: -1 });
@@ -337,6 +337,14 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                 op: ConvOp::ToJsInt32,
                 arg,
                 ..
+            } if !legal.js_to_i32 && func.value_type(arg) == Type::F64 => {
+                let created = expand_js_to_i32(func, block, pos, inst, arg);
+                work.push(created);
+            }
+            InstData::Convert {
+                op: ConvOp::ToJsInt32,
+                arg,
+                ..
             } if !legal.js_to_i32 => {
                 let x = insert(
                     func,
@@ -412,6 +420,17 @@ pub fn legalize(func: &mut Function, legal: Legal) {
     func.resolve_aliases();
 }
 
+/// Whether `v` is an integer constant other than -1: a remainder by it cannot fault.
+fn other_than_minus_one(func: &Function, v: Value) -> bool {
+    match func.values[func.resolve(v).index()].def {
+        ValueDef::Result(i, 0) => match *func.inst(i) {
+            InstData::Iconst { ty, imm } => crate::eval::iconst(ty, imm) != crate::eval::iconst(ty, -1),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether `legalize` rewrites an instruction of this shape (its match arms' patterns).
 fn needs_rewrite(func: &Function, data: &InstData, legal: Legal) -> bool {
     match data {
@@ -423,8 +442,9 @@ fn needs_rewrite(func: &Function, data: &InstData, legal: Legal) -> bool {
             op: UnaryOp::Eqz, ..
         } => true,
         InstData::Binary {
-            op: BinaryOp::Srem, ..
-        } => !legal.srem_min_neg1,
+            op: BinaryOp::Srem,
+            args: [_, b],
+        } => !legal.srem_min_neg1 && !other_than_minus_one(func, *b),
         InstData::Binary {
             op: BinaryOp::Fcopysign,
             ..
@@ -698,6 +718,36 @@ fn expand_to_u64(func: &mut Function, block: Block, pos: usize, inst: Inst, x: V
     )
     .unwrap();
     jump(func, big, join, vec![r2]);
+}
+
+/// `ToInt32` of a double: below 2^63 in magnitude the truncation to 64 bits is exact and its low
+/// half is the result; NaN, the infinities and larger magnitudes take the reduction modulo 2^32
+/// in a cold block. Returns the saturating conversion there, which may need legalizing itself.
+fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x: Value) -> Inst {
+    let (join, _) = split_at(func, block, pos, inst, Type::I32);
+    let fast = new_block_after(func, block);
+    let slow = new_block_after(func, fast);
+    func.blocks[slow.index()].cold = true;
+    let size = append(func, block, InstData::Unary { op: UnaryOp::Fabs, arg: x }).unwrap();
+    let limit = append(func, block, fconst(Type::F64, 9223372036854775808.0)).unwrap();
+    let small = append(func, block, InstData::FloatCmp { cc: FloatCC::Lt, args: [size, limit] }).unwrap();
+    brif(func, block, small, fast, slow);
+
+    let wide = append(func, fast, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap();
+    let low = append(func, fast, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: wide }).unwrap();
+    jump(func, fast, join, vec![low]);
+
+    let t = append(func, slow, InstData::Unary { op: UnaryOp::Trunc, arg: x }).unwrap();
+    let scale = append(func, slow, fconst(Type::F64, 4294967296.0)).unwrap();
+    let q = append(func, slow, InstData::Binary { op: BinaryOp::Fdiv, args: [t, scale] }).unwrap();
+    let q = append(func, slow, InstData::Unary { op: UnaryOp::Floor, arg: q }).unwrap();
+    let m = append(func, slow, InstData::Binary { op: BinaryOp::Fmul, args: [q, scale] }).unwrap();
+    let reduced = append(func, slow, InstData::Binary { op: BinaryOp::Fsub, args: [t, m] }).unwrap();
+    let conv = func.make_inst(InstData::Convert { op: ConvOp::ToUintSat, to: Type::I32, arg: reduced });
+    func.blocks[slow.index()].insts.push(conv);
+    let r = func.results(conv)[0];
+    jump(func, slow, join, vec![r]);
+    conv
 }
 
 /// Saturating truncation: NaN → 0, below range → MIN, above → MAX, else the unchecked form.

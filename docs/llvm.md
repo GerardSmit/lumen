@@ -5,6 +5,10 @@ the shared lowering turns that into LLVM IR through the LLVM C API. Lumen verifi
 writes it directly. Textual IR is available for inspection. Both representations describe the same
 [LLVM IR](https://llvm.org/docs/LangRef.html#introduction).
 
+The [Let's Settle This compiler review](letssettlethis-llvm/README.md) follows a JavaScript game
+from its bundled entry to LLVM and a native object. It includes an IR inspector, runtime call
+counters and full-state checks for the two headless workloads.
+
 Choose an interface for the code you want to run.
 
 | Goal | Command | Runtime requirements |
@@ -42,7 +46,16 @@ lumen-cli compile game.ts --backend llvm --emit obj --llvm-opt size -o game.o
 The module holds the program image, one native body for every function and two host entry points,
 `lumen_program_open` and `lumen_program_main`. The compiler reports the runtime features the
 program calls into. Types are known at run time only, so the program links the dynamic runtime
-(`lumen-vm` `aot-dynamic` and the features listed).
+(`lumen-vm` `aot-dynamic` and the features listed). Nothing checks the annotations of a TypeScript program,
+so they are [expected types](lumen-ir.md#known-types-and-class-layouts): a function tests them once and runs
+faster code when they hold, and a value of another type behaves as it does without annotations.
+
+Whole programs can call the target's `lumen_math_*` C exports directly for guarded numeric
+operations such as sine, cosine and rounding. The target feature `aot-dynamic` includes
+`aot-ecma-math` and its `aot-math` dependency. The compiler feature `aot-dynamic-lowering`
+only needs their signatures. Rebuild an older runtime archive if it lacks an imported
+symbol. A runtime type check can select ordinary dispatch, but all surviving imports
+must resolve at link time.
 
 - `--emit llvm-bc` is the default. `--emit bitcode` is an alias.
 - `--emit llvm-ir` prints the module to a `.ll` file. Use `--llvm-opt none` to inspect the lowering

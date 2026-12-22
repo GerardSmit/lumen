@@ -270,7 +270,7 @@ impl Context {
             bytes.push(b);
         }
         let done = on.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {
-            Kind::Dynamic(Object::Bytes(b)) => {
+            Kind::Dynamic(Object::Bytes(b)) => b.vec(|b| {
                 let (from, to) = slice_bounds(b.len() as i64, start, stop, step);
                 if step == 1 {
                     let to = to.max(from);
@@ -285,7 +285,7 @@ impl Context {
                     at += step;
                 }
                 Some(Ok(()))
-            }
+            }),
             _ => None,
         });
         match done {

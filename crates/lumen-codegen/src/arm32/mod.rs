@@ -190,7 +190,8 @@ pub fn compile_owned_aligned(
     split_critical_edges(&mut f);
     let graph = Cfg::with_loops(&f);
     let lowered = lower::lower(&f, &graph, &cfg.abi, cfg.v7, cfg.v7 && cfg.idiv)?;
-    drop((graph, f));
+    drop(graph);
+    f.give_back();
     let alloc = crate::regalloc::allocate(&lowered.vcode, &cfg.abi.reg_info());
     let frame = emit::Frame::new(&alloc, lowered.outgoing)?;
     let (code, relocs) = emit::Emitter::new(&lowered.vcode, &alloc, &frame, cfg.v7).emit()?;

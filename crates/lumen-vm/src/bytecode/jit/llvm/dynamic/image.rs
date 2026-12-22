@@ -3,6 +3,17 @@ use crate::ir::{Const, Global};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// ASCII has the same spelling in each supported text mode. The image
+/// loader builds constants with the module's rules, before any function
+/// can override them. Keep the same hint used by field and index lookups.
+pub(super) fn inline_text(sets: &[abi::Rules], value: &Const, index: u32) -> Option<abi::Word> {
+    let Const::Text(bytes) = value else { return None };
+    if bytes.len() > abi::SHORT_BYTES || !bytes.is_ascii() { return None; }
+    let mut word = abi::Word::short(sets.first().copied().unwrap_or_default().units(), bytes)?;
+    word.name_constant(index as usize);
+    Some(word)
+}
+
 #[derive(Default)]
 pub(super) struct Pool {
     index: BTreeMap<Vec<u8>, u32>,
@@ -53,11 +64,15 @@ impl Pool {
             }
             Const::List(_) | Const::Tuple(_) | Const::Set(_) | Const::FrozenSet(_) | Const::Map(_) => {}
             Const::Big { negative, magnitude } => {
-                let mut end = magnitude.len();
-                while end > 0 && magnitude[end - 1] == 0 { end -= 1; }
-                put(abi::CONST_BIG, &[u8::from(*negative && end > 0)]);
-                put_bytes(&mut record, &(end as u32).to_le_bytes());
-                put_bytes(&mut record, &magnitude[..end]);
+                if let Some(word) = super::big::literal(value) {
+                    put(abi::BIG_UINT, &word.to_le_bytes());
+                } else {
+                    let mut end = magnitude.len();
+                    while end > 0 && magnitude[end - 1] == 0 { end -= 1; }
+                    put(abi::CONST_BIG, &[u8::from(*negative && end > 0)]);
+                    put_bytes(&mut record, &(end as u32).to_le_bytes());
+                    put_bytes(&mut record, &magnitude[..end]);
+                }
             }
             Const::Bytes(b) => {
                 put(abi::CONST_BYTES, &(b.len() as u32).to_le_bytes());
@@ -183,5 +198,29 @@ impl Image {
         out.extend_from_slice(&(others.len() as u32).to_le_bytes());
         for set in others { out.extend_from_slice(&set.0.to_le_bytes()); }
         out
+    }
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+    use crate::aot_abi::{BYTES, UTF16, CODE_POINTS};
+    use abi::{NumberFormat, Rules};
+
+    #[test]
+    fn inline_names_keep_image_mode_length_payload_and_hint() {
+        for mode in [BYTES, UTF16, CODE_POINTS] {
+            let sets = [Rules::new(0, mode, NumberFormat::Shortest), Rules::default()];
+            for s in ["", "a", "a\0b", "1234567"] {
+                let w = inline_text(&sets, &Const::text(s), 37).unwrap();
+                assert_eq!((w.tag, w.aux >> abi::TEXT_NAME_SHIFT, w.aux & abi::TEXT_MODE), (abi::SHORT, 38, mode));
+                assert_eq!(&w.bits.to_le_bytes()[..s.len()], s.as_bytes());
+                assert_eq!(w.bits >> 56, u64::from(mode) << 4 | s.len() as u64);
+            }
+            assert!(inline_text(&sets, &Const::text("12345678"), 0).is_none());
+            assert!(inline_text(&sets, &Const::text("é"), 0).is_none());
+            assert!(inline_text(&sets, &Const::Symbol(b"key".to_vec()), 0).is_none());
+            assert_eq!(inline_text(&sets, &Const::text("test"), u32::MAX).unwrap().aux, mode);
+        }
     }
 }

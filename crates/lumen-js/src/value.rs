@@ -71,6 +71,34 @@ pub(crate) fn mark_fn_proto_pair(f: &Gc, p: &Gc) {
     p.set_flag();
 }
 
+thread_local! {
+    /// Addresses of objects that died while weak references to them existed, for
+    /// [`take_died`]; whether there are any.
+    static DIED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ANY_DIED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cold]
+fn note_died(at: usize) {
+    if DIED.try_with(|d| d.borrow_mut().push(at)).is_ok() {
+        ANY_DIED.set(true);
+    }
+}
+
+/// Whether [`take_died`] has something.
+#[inline(always)]
+pub(crate) fn any_died() -> bool {
+    ANY_DIED.get()
+}
+
+/// An object that died since, by the address it had: that is taken until the weak references to the
+/// object are gone.
+pub(crate) fn take_died() -> Option<usize> {
+    let p = DIED.with_borrow_mut(Vec::pop);
+    ANY_DIED.set(p.is_some());
+    p
+}
+
 /// The boxed object a data property's value refers to, without touching its count.
 fn prop_obj_box(p: Option<PropRef<'_>>) -> Option<*mut GcBox> {
     let p = p?;
@@ -145,13 +173,14 @@ pub(crate) use lumen_vm::value::push as push_value;
 /// layout: tag byte at offset 0, payload at offset 8. Tags 0..=4 are the trivially-copyable
 /// variants (no refcount).
 ///
-/// 64-bit hosts use `repr(u8)`, which puts a `Bool` at byte 1. 32-bit hosts use `repr(C, u8)`,
-/// whose payload union is aligned like `f64` (8), so 4-byte handles also sit at byte 8 (and a
+/// The payload union is aligned like `f64` (8), so 4-byte handles also sit at byte 8 (and a
 /// `Bool` with them) instead of at their own alignment, byte 4. JIT code then addresses every
-/// payload at `VALUE_PAYLOAD` on both widths. Bytes 12..16 of a handle are padding: read a
-/// handle pointer-wide.
+/// payload at `VALUE_PAYLOAD` on both widths. On 32-bit hosts bytes 12..16 of a handle are
+/// padding: read a handle pointer-wide. On 64-bit hosts the tag fills its word (little-endian, so
+/// its byte is still the first): a value then moves as two whole words, where a tag byte with
+/// fifteen bytes behind it moves in pieces that later loads cannot forward from.
 #[derive(Default)]
-#[cfg_attr(target_pointer_width = "64", repr(u8))]
+#[cfg_attr(target_pointer_width = "64", repr(C, u64))]
 #[cfg_attr(not(target_pointer_width = "64"), repr(C, u8))]
 pub enum Value {
     #[default]
@@ -191,10 +220,11 @@ impl Clone for Value {
     }
 }
 
-// SAFETY: see `Value`: 16 bytes, tag byte at 0, payloads at 8 (a `Bool` at
-// `VALUE_BOOL_OFFSET`), every handle one counted pointer, `Undefined` = 0.
+// SAFETY: see `Value`: 16 bytes, tag byte at 0, payloads at 8 (a `Bool`
+// too), every handle one counted pointer, `Undefined` = 0.
 unsafe impl lumen_vm::value::VmValue for Value {
     const BOOL_TAG: u8 = 3;
+    const BOOL_OFFSET: usize = lumen_vm::value::VALUE_PAYLOAD_OFFSET;
 }
 lumen_vm::assert_value_layout!(Value, num: Value::Num(-1.5), bool: Value::Bool(true));
 
@@ -457,8 +487,10 @@ impl Value {
     }
 }
 
-/// How an object can be called. Most objects are not callable (`None`).
+/// How an object can be called. Most objects are not callable (`None`). `repr(u8)`: the first
+/// byte is the variant, which native code reads to tell a cell from other objects.
 #[derive(Clone)]
+#[repr(u8)]
 pub enum Callable {
     None,
     Native(NativeFn),
@@ -500,6 +532,8 @@ pub enum Callable {
     /// the state of an asynchronous one (see `bytecode::iter_fast` and `bytecode::for_await`).
     #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     Iterator(Box<[Value; 3]>),
+    /// Not callable: where the elements of a TypedArray are, once one was read or written.
+    View(Box<crate::builtins::typedarray::TaWin>),
 }
 
 /// Cold payloads boxed out of [`Callable`], so every non-callable ordinary object does not pay
@@ -553,6 +587,7 @@ impl Callable {
                 | Callable::SplitView(_)
                 | Callable::Cell(_)
                 | Callable::Iterator(_)
+                | Callable::View(_)
         )
     }
 
@@ -677,9 +712,16 @@ impl Object {
         true
     }
 
+    /// Inline caches take the checked path for this object from now on (see `ic_plain`).
+    pub(crate) fn unplain(&self) {
+        self.ic_plain.set(false);
+        self.props.mark_odd();
+    }
+
     /// Give this object an exotic kind together with its internal-slot value.
     pub(crate) fn set_exotic(&mut self, exotic: Exotic, payload: Option<Value>) {
         self.exotic = exotic;
+        self.props.mark_odd();
         if let Some(v) = payload {
             self.props
                 .insert(EXOTIC_SLOT, Property::data(v, false, false, false));
@@ -1120,6 +1162,9 @@ impl Object {
 
     #[inline(always)]
     fn alloc_in(proto: Option<Gc>, props: Props, exotic: Exotic, class: heap::SlotClass) -> Gc {
+        if exotic != Exotic::None {
+            props.mark_odd();
+        }
         with_gc_state(|state| {
             gc_alloc(
                 state,
@@ -1970,7 +2015,7 @@ pub(crate) fn shape_count() -> usize {
     shape_table_census().shapes
 }
 #[cfg(feature = "jit")]
-pub(crate) use props::{MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, jit_props_layout, jit_shared_shape, proto_epoch_addr};
+pub(crate) use props::{JIT_SHAPE_ODD, MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, jit_props_layout, jit_shared_shape, proto_epoch_addr};
 pub(crate) use props::{intern_key, key_value};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).

@@ -21,7 +21,7 @@ pub(super) enum Target {
     Parent { this: Reg, home: Reg, name: Result<Const, Reg> },
 }
 
-fn arith(op: &str) -> Option<Arith> {
+pub(super) fn arith(op: &str) -> Option<Arith> {
     Some(match op {
         "+" => Arith::Add, "-" => Arith::Sub, "*" => Arith::Mul, "/" => Arith::Div, "%" => Arith::Mod, "**" => Arith::Pow,
         "&" => Arith::And, "|" => Arith::Or, "^" => Arith::Xor, "<<" => Arith::Shl, ">>" => Arith::Shr, ">>>" => Arith::UShr,
@@ -449,17 +449,30 @@ impl Compiler<'_> {
         self.emit(Op::Binary { dst, op: Arith::Sub, lhs: src, rhs: Const::Num(0.0).into(), in_place: false });
     }
 
+    /// `R(dst) = ToNumeric(R(src))`: numbers and BigInts stay what they are, anything else
+    /// converts once. Negating twice is exact for both.
+    fn numeric(&mut self, dst: Reg, src: Reg) {
+        self.emit(Op::Negate { dst, src });
+        self.emit(Op::Negate { dst, src: dst });
+    }
+
+    /// The old value of `x++`: ToNumeric when the program can make BigInts, else ToNumber.
+    fn old_value(&mut self, dst: Reg, src: Reg) {
+        if self.program.big || self.facts.big { self.numeric(dst, src) } else { self.number(dst, src) }
+    }
+
     /// `++` and `--`. The result is only needed with `dst`.
     fn update(&mut self, op: &str, prefix: bool, arg: &Expr, dst: Option<Reg>) -> Res {
         let by = if op == "--" { -1 } else { 1 };
         let arg = bare(arg);
-        let big = self.program.big || self.facts.big;
-        if let (Expr::Ident(name), false) = (arg, big) {
+        // `Increment` converts what is no number itself: only the old value that `x++` gives needs it.
+        let old_used = dst.is_some() && !prefix;
+        if let Expr::Ident(name) = arg {
             let (withs, var) = self.resolve(name)?;
             if let Some(Variable { place: Place::Reg(r), kind: Kind::Variable, checked: false, .. }) = var {
                 if withs.is_empty() {
-                    let old = self.reg();
-                    self.number(old, r);
+                    let old = if old_used { self.reg() } else { r };
+                    if old_used { self.old_value(old, r); }
                     self.emit(Op::Increment { dst: r, src: old, by });
                     if let Some(dst) = dst { self.b().copy(dst, if prefix { r } else { old }); }
                     return Ok(());
@@ -469,18 +482,7 @@ impl Compiler<'_> {
         let target = self.target(arg, &[])?;
         let (old, new) = (self.reg(), self.reg());
         self.get(&target, old, false)?;
-        let converted = self.b().label();
-        if big {
-            self.temporary(|c| {
-                let (kind, name) = (c.reg(), c.reg());
-                c.emit(Op::library(kind, I::TypeName, [old]));
-                c.constant(name, "bigint");
-                c.emit(Op::BranchCompare { op: Compare::Strict, lhs: kind, rhs: name, when: true, to: converted });
-                Ok(())
-            })?;
-        }
-        self.number(old, old);
-        self.b().bind(converted);
+        if old_used { self.old_value(old, old); }
         self.emit(Op::Increment { dst: new, src: old, by });
         self.put(&target, new)?;
         if let Some(dst) = dst { self.b().copy(dst, if prefix { new } else { old }); }
@@ -895,7 +897,7 @@ impl Compiler<'_> {
                     PropDef::Spread(e) => {
                         let from = c.operand(e, &[])?;
                         let unused = c.reg();
-                        c.emit(Op::library(unused, I::ObjectAssign, [on, from]));
+                        c.emit(Op::library(unused, I::CopyProperties, [on, from]));
                     }
                     PropDef::Proto(e) => {
                         let proto = c.operand(e, &[])?;

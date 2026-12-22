@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: [js, "js,jit", "luau,llvm", py, luau, "luau,aot", gdscript, pascal]
+        features: [js, "js,jit", "js,typed,llvm-loop-simd", "luau,llvm", py, luau, "luau,aot", gdscript, pascal]
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -68,7 +68,7 @@ jobs:
         with:
           key: cli-${{ matrix.features }}
       - name: Require LLVM for the compiler tests
-        if: matrix.features == 'luau,llvm'
+        if: contains(matrix.features, 'llvm')
         run: |
           sudo apt-get update
           sudo apt-get install -y libllvm18
@@ -91,6 +91,12 @@ jobs:
         run: |
           python3 -B scripts/cli_features.py --features luau,llvm-loop-simd
           cargo test --locked -p lumen-llvm --no-default-features --features loop-simd --lib -- tests::loop_vectors
+      - name: Check managed numeric lowering without destination services
+        if: matrix.features == 'js,typed,llvm-loop-simd'
+        run: |
+          cargo test --locked -p lumen-vm -p lumen-js -p lumen-codegen --no-default-features --features lumen-vm/llvm-loop-simd,lumen-js/aot-dynamic,lumen-js/typed --lib -- llvm::dynamic:: whole_remainder float_counters_ typed_array_prelude i32_float_roundtrips wrapping_i32_handles
+          cargo test --locked -p lumen-vm --no-default-features --features aot-buffer --lib -- packed_view_header typed_allocation_checks typed_values:: word_integer_images
+          cargo test --locked -p lumen-vm --no-default-features --features aot-bigint --lib -- dynamic::big:: word_integer_images
       - name: Check host extension isolation
         if: matrix.features == 'js'
         run: |

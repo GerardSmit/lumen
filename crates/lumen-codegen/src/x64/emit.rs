@@ -806,6 +806,14 @@ impl<'a> Emitter<'a> {
                 let (d, s, n) = (self.r(*dst), self.r(*src), self.r(*amt));
                 self.a.vex38(pp, size.w(), 0xf7, d, n, RM::Reg(s));
             }
+            MInst::MulHi { signed, size, a, b, dst } => {
+                let src = self.loc(*a);
+                self.move_loc(src, Loc::Reg(super::regs::RAX), RegClass::Int);
+                let rm = self.rm(*b);
+                self.a.op(0, size.w(), &[0xf7], if *signed { 5 } else { 4 }, rm, false, 0);
+                let d = self.loc(*dst);
+                self.move_loc(Loc::Reg(super::regs::RDX), d, RegClass::Int);
+            }
             MInst::Div {
                 signed,
                 size,

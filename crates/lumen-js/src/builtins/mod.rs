@@ -2751,7 +2751,7 @@ fn is_constructor_value(v: &Value) -> bool {
     matches!(v, Value::Obj(o) if {
         let b = o.borrow();
         match &b.call {
-            Callable::None | Callable::SplitView(_) => false,
+            Callable::None | Callable::SplitView(_) | Callable::View(_) => false,
             // A user function's constructability is determined by its shape: arrows, methods,
             // generators and async functions are never constructors (a generator still has a
             // `prototype` property, so the fallback below would misclassify it).
@@ -4776,7 +4776,7 @@ fn same_value(a: &Value, b: &Value) -> bool {
 fn install_array(it: &mut Interp) {
     let ap = it.array_proto.clone();
     ap.borrow().props.mark_array();
-    ap.borrow_mut().exotic = Exotic::Array;
+    ap.borrow_mut().set_exotic(Exotic::Array, None);
     ap.borrow_mut().props.insert(
         "length",
         Property::data(Value::Num(0.0), true, false, false),
@@ -4880,6 +4880,38 @@ pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Resu
     // Generic objects don't auto-track length the way arrays do, so set it explicitly.
     set_throw(i, &ov, "length", Value::Num(len as f64))?;
     Ok(Value::Num(len as f64))
+}
+
+/// `push` of one value onto a plain array whose tail is its dense frontier (the dense path of
+/// [`nf_array_push`]): the new length, or `None`, nothing changed, when that path does not apply.
+#[cfg(feature = "compiler")]
+pub(crate) fn push_dense(i: &mut Interp, this: &Value, v: &Value) -> Option<Value> {
+    let Value::Obj(o) = this else { return None };
+    i.materialize(o);
+    if !matches!(o.borrow().exotic, Exotic::Array)
+        || !o.borrow().extensible
+        || !i.ordinary_get_ptr(Gc::as_ptr(o) as usize)
+        || !i.array_append_unshadowed(o)
+    {
+        return None;
+    }
+    let mut b = o.try_borrow_mut().ok()?;
+    let len = match b.props.length_property() {
+        Some(p) if !p.accessor() && p.writable() => match p.value() {
+            Value::Num(n) if n.trunc() == n && (0.0..u32::MAX as f64).contains(&n) => n as u32,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !b.props.append_element(len, Property::plain(v.clone())) {
+        return None;
+    }
+    let len = len + 1;
+    if !matches!(b.props.length_property().map(|p| p.value()), Some(Value::Num(n)) if n == len as f64) {
+        let s = b.props.slot_of("length")?;
+        b.props.entry_at_mut(s)?.set_value(Value::Num(len as f64));
+    }
+    Some(Value::Num(len as f64))
 }
 
 pub(crate) fn nf_array_pop(i: &mut Interp, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -4987,24 +5019,16 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         })
     });
     it.def_method(ap, "at", 1, array_fast::array_at);
-    it.def_method(ap, "find", 1, |i, this, args| {
-        array_find(i, this, args, true, false)
-    });
-    it.def_method(ap, "findIndex", 1, |i, this, args| {
-        array_find(i, this, args, false, false)
-    });
+    it.def_method(ap, "find", 1, array_find_value);
+    it.def_method(ap, "findIndex", 1, array_find_index);
     it.def_method(ap, "findLast", 1, |i, this, args| {
         array_find(i, this, args, true, true)
     });
     it.def_method(ap, "findLastIndex", 1, |i, this, args| {
         array_find(i, this, args, false, true)
     });
-    it.def_method(ap, "some", 1, |i, this, args| {
-        array_some_every(i, this, args, false)
-    });
-    it.def_method(ap, "every", 1, |i, this, args| {
-        array_some_every(i, this, args, true)
-    });
+    it.def_method(ap, "some", 1, array_some);
+    it.def_method(ap, "every", 1, array_every);
     it.def_method(ap, "fill", 1, array_fast::array_fill);
     it.def_method(ap, "lastIndexOf", 1, array_fast::array_last_index_of);
     it.def_method(ap, "flat", 0, array_fast::array_flat);
@@ -5496,6 +5520,35 @@ fn array_some_every(
     every: bool,
 ) -> Result<Value, Value> {
     array_fast::array_some_every_impl(i, this, args, every)
+}
+
+fn array_some(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    array_some_every(i, this, args, false)
+}
+
+fn array_every(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    array_some_every(i, this, args, true)
+}
+
+fn array_find_value(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    array_find(i, this, args, true, false)
+}
+
+fn array_find_index(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    array_find(i, this, args, false, false)
+}
+
+/// The element walk native `f` (by its address) runs: `Array.prototype`'s `some`, `every`,
+/// `find` and `findIndex`.
+pub(crate) fn each_fn(f: usize) -> Option<lumen_vm::bytecode::EachOp> {
+    use lumen_vm::bytecode::EachOp;
+    let walks: [(NativeFn, EachOp); 4] = [
+        (array_some, EachOp::Any),
+        (array_every, EachOp::All),
+        (array_find_value, EachOp::Find),
+        (array_find_index, EachOp::FindIndex),
+    ];
+    walks.iter().find(|(g, _)| *g as usize == f).map(|&(_, op)| op)
 }
 
 fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {

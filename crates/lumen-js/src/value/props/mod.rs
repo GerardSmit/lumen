@@ -2,7 +2,7 @@
 //! vector, shapes, packed and classic element storage) are `lumen_vm::table`'s; this module
 //! holds the JS semantics on top (attributes, accessors, array `length`, canonical-index keys).
 use crate::value::{PackedValue, Property, Value};
-use shapes::SHAPE_EMPTY;
+use shapes::{SHAPE_EMPTY, SHAPE_ODD};
 use std::rc::Rc;
 mod access;
 mod array_builder;
@@ -17,7 +17,7 @@ pub(in crate::value) use shapes::{Shape, ShapeTable, array_length_shape};
 pub(crate) use shapes::{bump_proto_epoch, fn_key, proto_epoch, shape_table_census};
 pub(crate) use shapes::{intern_key, key_value};
 #[cfg(feature = "jit")]
-pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
+pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr, SHAPE_ODD as JIT_SHAPE_ODD};
 /// Sizes for a heap census (`LUMEN_HEAP_CENSUS`): entries used / reserved, how many of them are
 /// named (shape-keyed), whether a dense sidecar exists, and whether the shape is owned by this
 /// object alone (its key list is then per-object memory).
@@ -77,11 +77,11 @@ pub struct Props {
     /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way.
     pub(in crate::value) proto_flag: std::cell::Cell<bool>,
     /// The shape's id, duplicated from `shape_rc` for the inline caches (a 32-bit compare).
-    /// `SHAPE_EMPTY` while `shape_rc` is `None`. Bumped to a child on new-key
+    /// `SHAPE_EMPTY` while `shape_rc` is `None`, with [`SHAPE_ODD`] where that applies. Bumped to a child on new-key
     /// insert, to a fresh owned id on a structural removal or an owned-shape mutation. Only
     /// consulted for non-exotic objects and named keys — array shapes encode the named-key
     /// sequence only, so a shape match never says anything about elements.
-    pub(in crate::value) shape: u32,
+    pub(in crate::value) shape: std::cell::Cell<u32>,
     /// The shape holding this map's ordered named keys (`None` = the empty shape). See
     /// [`shapes::Shape`] for shared vs owned.
     pub(in crate::value) shape_rc: Option<Rc<Shape>>,
@@ -156,9 +156,15 @@ pub(crate) struct PropsLayout {
     /// must be masked off.
     pub elems: usize,
     pub elems_tag: usize,
-    /// The packed elements' first-element pointer (null = not packed) and `u32` length.
+    /// The `bool` bytes `elem_mode` and `has_far`.
+    pub elem_mode: usize,
+    pub has_far: usize,
+    /// The packed elements' first-element pointer (null = not packed), `u32` length and
+    /// capacity, and the `bool` byte `flat`.
     pub packed_ptr: usize,
     pub packed_len: usize,
+    pub packed_cap: usize,
+    pub packed_flat: usize,
     /// `Option<Box<Classic>>`: one word, null = no classic storage.
     pub dense_classic: usize,
     /// `Vec<u32>` slot map and `Vec<f64>` mirror (their inner layout is probed by the caller).
@@ -232,6 +238,10 @@ pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
         elems_tag: lumen_vm::table::DENSE_BOXED,
         packed_ptr: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_PTR,
         packed_len: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_LEN,
+        packed_cap: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_CAP,
+        packed_flat: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_FLAT,
+        elem_mode: offset_of!(Props, elem_mode),
+        has_far: offset_of!(Props, has_far),
         dense_classic: offset_of!(DenseBuffers, classic),
         classic_elems: offset_of!(Classic, elems),
         classic_mirror: offset_of!(Classic, mirror),
@@ -254,7 +264,7 @@ impl std::fmt::Debug for Props {
         f.debug_struct("Props")
             .field("entries", &self.entries.len())
             .field("named", &self.named_len())
-            .field("shape", &self.shape)
+            .field("shape", &self.shape())
             .finish()
     }
 }
@@ -274,7 +284,7 @@ impl Clone for Props {
         Props {
             entries: self.expanded_record().unwrap_or_else(|| self.entries.clone()),
             proto_flag: std::cell::Cell::new(false),
-            shape: shape_rc.as_ref().map_or(SHAPE_EMPTY, |s| s.id),
+            shape: self.id_for(&shape_rc),
             shape_rc,
             elems: self.elems.clone(),
             has_far: std::cell::Cell::new(self.has_far.get()),
@@ -320,7 +330,7 @@ impl Props {
     pub(crate) fn with_capacity(capacity: usize) -> Props {
         Props {
             entries: EntryVec::with_capacity(capacity),
-            shape: SHAPE_EMPTY,
+            shape: std::cell::Cell::new(SHAPE_EMPTY),
             shape_rc: None,
             elems: DenseStorage::default(),
             proto_flag: std::cell::Cell::new(false),
@@ -348,7 +358,7 @@ impl Props {
         Props {
             entries,
             proto_flag: std::cell::Cell::new(false),
-            shape: shape_rc.as_ref().map_or(SHAPE_EMPTY, |s| s.id),
+            shape: self.id_for(&shape_rc),
             shape_rc,
             elems: self.elems.clone(),
             has_far: std::cell::Cell::new(self.has_far.get()),
@@ -372,7 +382,7 @@ impl Props {
         Props {
             entries: EntryVec::new(),
             proto_flag: std::cell::Cell::new(false),
-            shape: shape_rc.as_ref().map_or(SHAPE_EMPTY, |s| s.id),
+            shape: self.id_for(&shape_rc),
             shape_rc,
             elems: DenseStorage::default(),
             has_far: std::cell::Cell::new(self.has_far.get()),
@@ -408,7 +418,7 @@ impl Props {
         Props {
             entries: EntryVec::inline_raw(buf, len, cap),
             proto_flag: std::cell::Cell::new(false),
-            shape: self.shape,
+            shape: self.shape.clone(),
             shape_rc: self.shape_rc.clone(),
             elems: DenseStorage::default(),
             has_far: std::cell::Cell::new(self.has_far.get()),
@@ -488,7 +498,26 @@ impl Props {
     /// This map's shape id — the inline cache's structural validation token (see the `shape` field).
     #[inline]
     pub(crate) fn shape(&self) -> u32 {
-        self.shape
+        self.shape.get()
+    }
+
+    /// The object is exotic, or an entry is no writable data property (see [`SHAPE_ODD`]).
+    #[inline]
+    pub(crate) fn mark_odd(&self) {
+        self.shape.set(self.shape.get() | SHAPE_ODD);
+    }
+
+    #[inline]
+    fn note_entry(&self, prop: &Property) {
+        if prop.accessor() || !prop.writable() {
+            self.mark_odd();
+        }
+    }
+
+    /// The shape id of a copy of this map, whose shape is `shape`.
+    #[inline]
+    fn id_for(&self, shape: &Option<Rc<Shape>>) -> std::cell::Cell<u32> {
+        std::cell::Cell::new(shape.as_ref().map_or(SHAPE_EMPTY, |s| s.id) | self.shape.get() & SHAPE_ODD)
     }
 
     /// Whether this map's shape is a shared (transition-tree) shape: only such shapes may be

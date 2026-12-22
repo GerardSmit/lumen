@@ -889,6 +889,7 @@ impl Lang for Runtime {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 3,
         nil_tag: 0,
+        null_tag: None,
         trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3,
         truth: &[Truth::False, Truth::Bool, Truth::Nonzero, Truth::Slow],
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
@@ -897,8 +898,9 @@ impl Lang for Runtime {
             offset: 0,
             wide: false,
             sticky: true,
+            quiet: false,
         }),
-        cell: Some(CellSpec { tag: T_CELL, offset: cell_offset }),
+        cell: Some(CellSpec { tag: T_CELL, offset: cell_offset, packed: None, kind: None, kind_class: lumen_vm::bytecode::jit::HEAP, class: lumen_vm::bytecode::jit::HEAP }),
         call: Some(CallSpec { tag: T_FUNC, kind: Some((kind_offset, 1)), closure: closure_offset }),
         int_tag: Some(2),
         num_ints: false,
@@ -949,7 +951,7 @@ impl Lang for Runtime {
             ArithOp::Sub => Some(a - b),
             ArithOp::Mul => Some(a * b),
             ArithOp::Div => Some(a / b),
-            ArithOp::Pow => Some(a.powf(b)),
+            ArithOp::Pow => Some(lumen_vm::bytecode::lang::power(a, b)),
             _ => None,
         }
     }

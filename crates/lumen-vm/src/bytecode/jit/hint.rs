@@ -24,7 +24,7 @@ pub fn compile_now<L: Lang>(lang: &mut L, p: &Proto<L>) -> bool {
     match p.tier.fstate.get() {
         FS_CODE => return true,
         FS_DEAD => return false,
-        FS_COMPILING => super::poll(p),
+        FS_COMPILING => _ = super::poll(p),
         _ => {}
     }
     if p.tier.fstate.get() != FS_COMPILING {

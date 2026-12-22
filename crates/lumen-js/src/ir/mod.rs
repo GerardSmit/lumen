@@ -3,6 +3,8 @@
 //!
 //! Every construct of the syntax tree is written once, as Lumen IR operations.
 
+#[cfg_attr(not(feature = "aot-dynamic"), allow(dead_code))]
+mod annotations;
 mod bytecode;
 mod class;
 mod expr;
@@ -34,6 +36,8 @@ use lumen_vm::ir::{NumberFormat, Rules};
 use crate::ast::{DeclKind, Expr, ImportSpec, Pattern};
 use crate::ast::Stmt;
 #[cfg(feature = "aot-dynamic")]
+use self::annotations::Annotations;
+#[cfg(feature = "aot-dynamic")]
 use self::function::Compiler;
 use self::function::Place;
 use self::scope::{Facts, Scan};
@@ -44,11 +48,17 @@ pub(super) fn rules(strict: bool) -> Rules {
     let rules = if strict { rules } else { rules.with(Rules::IGNORED_WRITES) };
     rules
         .with(Rules::FALSY_ZERO).with(Rules::FALSY_NAN).with(Rules::FALSY_EMPTY_TEXT)
-        .with(Rules::SPARSE_LISTS).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS)
+        .with(Rules::SPARSE_LISTS).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS).with(Rules::NUMERIC_KEYS_UNIFY)
         .with(Rules::ADD_TEXT).with(Rules::ADD_FORMATS).with(Rules::TRUE_DIVISION)
         .with(Rules::TEXT_TO_NUMBER).with(Rules::LOOSE_EQUALITY).with(Rules::COERCES_TO_NUMBER)
+        .with(Rules::OBJECT_PRIMITIVES)
+        // ECMAScript Number includes integer view reads, lengths and Math
+        // results. Subsequent arithmetic must retain signed zero and NaN.
+        .with(Rules::DOUBLE_NUMBERS)
+        .with(Rules::SINGLE_TEXT_UNIT).with(Rules::LIVE_CALLBACK_ITEMS)
+        .with(Rules::RESIZABLE_BUFFERS).with(Rules::ARRAY_LIKE_INPUTS)
         .with(Rules::DISTINCT_NULL).with(Rules::ORDERS_BY_TEXT).with(Rules::INSPECTS_VALUES).with(Rules::PARSES_PREFIXES)
-        .with(Rules::INDEFINITE_POWER).with(Rules::EMPTY_NAMES)
+        .with(Rules::INDEFINITE_POWER).with(Rules::SCALED_HYPOT).with(Rules::EMPTY_NAMES)
         .with(Rules::PROTOTYPE_FIELD).with(Rules::UNBOUND_NAMES_THROW).with(Rules::RANGES_FROM_END).with(Rules::CONSTRUCTOR_RESULT)
         .with(Rules::CLASS_NEEDS_NEW).with(Rules::DISTINCT_BIGINTS).with(Rules::NAMES_CALLEES).with(Rules::ITERATOR_RECORDS)
 }
@@ -135,14 +145,24 @@ struct Source {
     lines: Vec<u32>,
     len: u32,
     bigint: bool,
+    annotations: Option<Annotations>,
+    /// The text with its type annotations blank, when it can have them.
+    plain: Option<std::rc::Rc<str>>,
 }
 
 #[cfg(feature = "aot-dynamic")]
 fn parse(path: &str, src: &str, module: bool) -> Result<Source, String> {
-    let parsed = crate::parser::with_eager_bodies(|| {
-        if module { crate::parser::parse_module(src) } else { crate::parser::parse_script(src, false) }
+    let annotated = crate::typescript::is_ts_path(path);
+    let parsed = crate::parser::with_eager_bodies(|| match (module, annotated) {
+        (true, true) => crate::parser::parse_module_ts(src),
+        (true, false) => crate::parser::parse_module(src),
+        (false, true) => crate::parser::parse_script_ts(src),
+        (false, false) => crate::parser::parse_script(src, false),
     });
     let body = parsed.map_err(|e| format!("{path}: SyntaxError: {} (line {})", e.message, e.line))?;
+    let left = if annotated { crate::interpreter::stack_trace::take_parsed_source() } else { None };
+    let plain = left.map(|(text, _)| text.flat().clone());
+    let src = plain.as_deref().unwrap_or(src);
     let mut imports = Vec::new();
     for stmt in &body {
         match stmt {
@@ -160,7 +180,9 @@ fn parse(path: &str, src: &str, module: bool) -> Result<Source, String> {
     }
     let lines = std::iter::once(0).chain(src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1)).collect();
     let bigint = src.contains("BigInt");
-    Ok(Source { path: path.replace('\\', "/"), body, imports, lines, len: src.len() as u32, bigint })
+    let len = src.len() as u32;
+    let annotations = plain.as_ref().and_then(Annotations::of);
+    Ok(Source { path: path.replace('\\', "/"), body, imports, lines, len, bigint, annotations, plain })
 }
 
 /// The global holding the native module `spec`, or its member `name`.
@@ -398,7 +420,7 @@ fn module_library() -> Library {
     }
 }
 
-/// Scan every module, and again when `eval` adds variables that the first scan could not see. Returns the
+/// Scan every module, and again when the first scan found what it had to know from the start. Returns the
 /// facts and the errors, with the index of their module and their position.
 fn scan(lowered: &[Lowered], strict: bool) -> (Facts, Vec<(usize, u32, String)>) {
     let run = |mut scan: Scan| {
@@ -411,13 +433,10 @@ fn scan(lowered: &[Lowered], strict: bool) -> (Facts, Vec<(usize, u32, String)>)
         (scan, errors)
     };
     let (first, errors) = run(Scan::default());
-    if first.facts.evaluated.is_empty() {
+    if !first.incomplete() {
         return (first.facts, errors);
     }
-    let mut again = Scan::default();
-    again.facts.texts = first.facts.texts;
-    again.facts.evaluated = first.facts.evaluated;
-    let (second, errors) = run(again);
+    let (second, errors) = run(Scan::again(first.facts));
     (second.facts, errors)
 }
 
@@ -427,25 +446,31 @@ fn scan(lowered: &[Lowered], strict: bool) -> (Facts, Vec<(usize, u32, String)>)
 pub(crate) fn compile(
     compiler: &mut Backend, sources: &[(String, String)], strict_module: bool,
 ) -> Result<(), String> {
+    let module = build(sources, strict_module, &|spec| compiler.native(spec))?;
+    compiler.add_program(module)
+}
+
+/// The program of [`compile`]. `native` tells which modules the embedder provides.
+#[cfg(feature = "aot-dynamic")]
+fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str) -> bool) -> Result<Module, String> {
+    let mut files = Vec::new();
+    for (path, text) in sources {
+        files.push(parse(path, text, strict_module)?);
+    }
+    let texts: Vec<&str> = sources.iter().zip(&files).map(|((_, text), file)| file.plain.as_deref().unwrap_or(text)).collect();
+    let prelude = library::prelude(&texts);
     let mut parsed = Vec::new();
-    let prelude: String = library::PRELUDE
-        .iter()
-        .filter(|(trigger, _)| trigger.split('|').any(|t| sources.iter().any(|(_, text)| text.contains(t))))
-        .map(|(_, code)| *code)
-        .collect();
     if !prelude.is_empty() {
         parsed.push(parse("<prelude>", &prelude, strict_module)?);
     }
-    for (path, text) in sources {
-        parsed.push(parse(path, text, strict_module)?);
-    }
+    parsed.append(&mut files);
     let all_paths: Vec<String> = parsed.iter().map(|s| s.path.clone()).collect();
     let mut deps = vec![Vec::new(); parsed.len()];
     for (n, s) in parsed.iter().enumerate() {
         for (spec, _) in &s.imports {
             match resolve_spec(&all_paths, &s.path, spec) {
                 Some(target) => deps[n].push(target),
-                None if compiler.native(spec) => {}
+                None if native(spec) => {}
                 None => return Err(format!("{}: cannot resolve import {spec}", s.path)),
             }
         }
@@ -546,6 +571,7 @@ pub(crate) fn compile(
         return Err(format!("{}:{line}: {msg}", paths[*o]));
     }
     let mut c = Compiler::new(&program, &facts);
+    c.annotations = order.iter().map(|&n| parsed[n].annotations.take()).collect();
     let waits: Vec<bool> = lowered.iter().map(|l| strict_module && awaits_at_top(&l.body)).collect();
     let mut ids = Vec::new();
     for (o, module) in lowered.iter().enumerate() {
@@ -589,7 +615,7 @@ pub(crate) fn compile(
         layouts: Vec::new(),
     };
     module.link(functions)?;
-    compiler.add_program(module)
+    Ok(module)
 }
 
 #[cfg(feature = "aot-dynamic")]

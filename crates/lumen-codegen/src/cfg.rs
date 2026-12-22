@@ -1,6 +1,6 @@
 //! Control-flow analyses: reverse postorder, dominators and natural-loop depth.
 
-use crate::ir::{Block, Function};
+use crate::ir::{Block, Function, Inst};
 
 /// Per-block lists in one allocation, indexed by block number.
 pub struct Adj {
@@ -522,6 +522,101 @@ pub fn rarely_run(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
     cold
 }
 
+/// A rare path that is the only way through is not rare: where every way on from a block that is
+/// not rare is marked cold, the cheapest one is unmarked, up to where the ways end (a latch, for the
+/// ways around a loop, and a return).
+pub(crate) fn warm_only_ways(f: &mut Function, cfg: &Cfg) {
+    if !f.layout.iter().any(|b| f.blocks[b.index()].cold) {
+        return;
+    }
+    let mut ways = Ways {
+        inside: vec![false; f.blocks.len()],
+        cost: vec![u64::MAX; f.blocks.len()],
+        warm: vec![false; f.blocks.len()],
+    };
+    for lp in cfg.natural_loops() {
+        ways.unmark(f, cfg, &lp.blocks, &lp.latches);
+    }
+    ways.unmark(f, cfg, &cfg.rpo, &[]);
+}
+
+/// Per block, the state of [`warm_only_ways`].
+struct Ways {
+    inside: Vec<bool>,
+    /// What the cold blocks on the cheapest way to an end cost, the block included.
+    cost: Vec<u64>,
+    warm: Vec<bool>,
+}
+
+impl Ways {
+    /// `blocks` in reverse postorder, the first one the start; they end at `ends`, or without any at
+    /// the blocks nothing follows.
+    fn unmark(&mut self, f: &mut Function, cfg: &Cfg, blocks: &[Block], ends: &[Block]) {
+        use crate::ir::InstData;
+        blocks.iter().for_each(|b| self.inside[b.index()] = true);
+        for &b in blocks.iter().rev() {
+            let data = &f.blocks[b.index()];
+            let own = if data.cold {
+                let call = |i: &Inst| matches!(f.inst(*i), InstData::Call { .. } | InstData::CallIndirect { .. });
+                1 + (data.insts.len() + 64 * data.insts.iter().filter(|i| call(i)).count()) as u64
+            } else {
+                0
+            };
+            let end = if ends.is_empty() {
+                f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Return { .. }))
+            } else {
+                ends.contains(&b)
+            };
+            let on = self.onward(f, cfg, b).map(|s| self.cost[s.index()]).min();
+            let rest = if end { 0 } else { on.unwrap_or(u64::MAX) };
+            self.cost[b.index()] = rest.saturating_add(own);
+        }
+        self.warm[blocks[0].index()] = true;
+        for &b in blocks {
+            if !self.warm[b.index()] {
+                continue;
+            }
+            let on: Vec<Block> = self.onward(f, cfg, b).collect();
+            let mut any = false;
+            for &s in &on {
+                if !self.leads_to_cold(f, cfg, s) {
+                    self.warm[s.index()] = true;
+                    any = true;
+                }
+            }
+            let best = on.into_iter().min_by_key(|s| self.cost[s.index()]).filter(|s| self.cost[s.index()] != u64::MAX);
+            if let Some(s) = best.filter(|_| !any && !ends.contains(&b)) {
+                f.blocks[s.index()].cold = false;
+                self.warm[s.index()] = true;
+            }
+        }
+        for b in blocks {
+            self.inside[b.index()] = false;
+            self.warm[b.index()] = false;
+            self.cost[b.index()] = u64::MAX;
+        }
+    }
+
+    /// The blocks after `b` that are no way back.
+    fn onward<'a>(&'a self, f: &'a Function, cfg: &'a Cfg, b: Block) -> impl Iterator<Item = Block> + 'a {
+        f.successors(b).filter(move |s| self.inside[s.index()] && cfg.rpo_index[s.index()] > cfg.rpo_index[b.index()])
+    }
+
+    /// Whether `b` is cold, or goes to a cold block whatever happens (the miss edge of a guard).
+    fn leads_to_cold(&self, f: &Function, cfg: &Cfg, mut b: Block) -> bool {
+        loop {
+            if f.blocks[b.index()].cold {
+                return true;
+            }
+            let mut on = self.onward(f, cfg, b);
+            match (on.next(), on.next()) {
+                (Some(s), None) if f.terminator(b).is_some_and(|t| f.inst(t).successors().len() == 1) => b = s,
+                _ => return false,
+            }
+        }
+    }
+}
+
 /// Explicit cold paths, including all dominated blocks. Every immediate
 /// dominator precedes its children in reverse postorder, even in a loop.
 fn marked_paths(f: &Function, cfg: &Cfg) -> Vec<bool> {
@@ -541,6 +636,37 @@ pub fn marked_cold(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
         cold[b.index()] = marked[b.index()] || f.blocks[b.index()].cold;
     }
     cold
+}
+
+/// The blocks of `lp` an iteration rarely runs: marked cold, only reached through such a block, or
+/// only leading to such blocks (a guard's miss edge through a jump).
+pub(crate) fn rare_in_loop(f: &Function, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
+    let mut inside = vec![false; f.blocks.len()];
+    for &b in &lp.blocks {
+        inside[b.index()] = true;
+    }
+    let mut rare = vec![false; f.blocks.len()];
+    for &b in &lp.blocks {
+        let up = cfg.idom[b.index()].filter(|&d| d != b && inside[d.index()]);
+        rare[b.index()] = f.blocks[b.index()].cold || up.is_some_and(|d| rare[d.index()]);
+    }
+    loop {
+        let mut more = false;
+        for &b in &lp.blocks {
+            if rare[b.index()] || b == lp.header {
+                continue;
+            }
+            let t = f.terminator(b).expect("a loop block ends in a branch");
+            let succ = f.inst(t).successors();
+            if !succ.is_empty() && succ.iter().all(|c| inside[c.block.index()] && rare[c.block.index()]) {
+                rare[b.index()] = true;
+                more = true;
+            }
+        }
+        if !more {
+            return rare;
+        }
+    }
 }
 
 /// Lower priority than the loop body, or explicitly marked cold. When

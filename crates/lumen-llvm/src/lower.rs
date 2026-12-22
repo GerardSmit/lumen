@@ -32,7 +32,7 @@ pub(super) fn define(
     f.resolve_aliases();
     lumen_codegen::verify::verify(&f)?;
     #[cfg(feature = "loop-simd")]
-    let loop_simd = module.loop_simd && module.register_vectors();
+    let loop_simd = module.loop_vectors();
     #[cfg(not(feature = "loop-simd"))]
     let loop_simd = false;
     // Eliminate pass-through parameters once, before choosing phi types.
@@ -44,6 +44,9 @@ pub(super) fn define(
     // different arguments start at the very same switch or branch.
     lumen_codegen::legalize::split_parallel_edges(&mut f);
     let cfg = lumen_codegen::cfg::Cfg::new(&f);
+    // Keep an exact integral trip counter in the integer register file.
+    // This changes parameter types, never the control-flow graph.
+    lumen_codegen::opt::narrow_float_counters(&mut f, &cfg);
     // The verifier checks operands. The instruction array can also be edited
     // in place, so validate its result slots before calling the C builders.
     for &block in &cfg.rpo {

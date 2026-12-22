@@ -6,8 +6,8 @@
 //! paths meet it keeps what all of them agree on; handlers receive what held anywhere inside the
 //! region they guard.
 //!
-//! Calls of known functions carry types across functions: a global that is stored once with a
-//! function and a closure called through the register it was made in. A function that is only
+//! Calls carry types across functions through a closure's original register and through
+//! a singly assigned global when the global object does not escape. A function that is only
 //! called like that gets the join of its arguments as parameter types; any other use of its value
 //! makes its parameters unknown. Calls that cannot return yet are treated as not returning, which
 //! lets a recursive function find the type of its own result.
@@ -164,10 +164,26 @@ pub fn binary_type(rules: Rules, op: Arith, x: Type, y: Type) -> Type {
             None => Type::Any,
         };
     }
-    match op {
-        Arith::And | Arith::Or | Arith::Xor if x == y && integer(x) && !rules.has(Rules::UNSIGNED_BITS) => x,
-        _ => Type::Any,
+    match bitwise_type(rules, x, y) {
+        Some(Type::Int) if op == Arith::Shl && rules.has(Rules::PROMOTE_INTEGERS) => Type::Any,
+        Some(t) => t,
+        None => Type::Any,
     }
+}
+
+/// The result on success, before any possible promotion of a wide left shift.
+/// Coercing rules select 32-bit operands independently of their storage tags.
+pub(crate) fn bitwise_type(rules: Rules, x: Type, y: Type) -> Option<Type> {
+    let numeric = |t| matches!(t, Type::Int | Type::Int32 | Type::Num | Type::Float32);
+    if rules.number_bits() { return (numeric(x) && numeric(y)).then_some(Type::Num); }
+    (x == y && matches!(x, Type::Int | Type::Int32)).then_some(x)
+}
+
+/// Without number coercion, complement preserves an integer's representation
+/// even under the unsigned rule for binary operations.
+pub(crate) fn invert_type(rules: Rules, input: Type) -> Option<Type> {
+    if !rules.has(Rules::COERCES_TO_NUMBER) && matches!(input, Type::Int | Type::Int32) { return Some(input); }
+    bitwise_type(rules, input, input)
 }
 
 /// What negating or incrementing a value of this type gives.
@@ -208,6 +224,19 @@ fn tag_type(c: &Const) -> Option<Type> {
         abi::FLOAT32 => Type::Float32,
         t if t == abi::REF + 1 + u32::from(abi::ON_TEXT) => Type::Text,
         _ => return None,
+    })
+}
+
+/// The tag number of the values of this type, when one number tells them: what [`tag_type`] reads.
+pub(super) fn type_tag(ty: Type) -> Option<u32> {
+    Some(match ty {
+        Type::Bool => abi::BOOL,
+        Type::Int => abi::INT,
+        Type::Num => abi::NUM,
+        Type::Int32 => abi::INT32,
+        Type::Float32 => abi::FLOAT32,
+        Type::Text => abi::REF + 1 + u32::from(abi::ON_TEXT),
+        Type::Any | Type::Object(_) => return None,
     })
 }
 
@@ -429,6 +458,13 @@ struct Cx<'a> {
     hostile: BTreeSet<Vec<u8>>,
 }
 
+/// The guest can replace a global with a computed key when the globals
+/// object is reachable, even if the spelling never occurs as a literal.
+/// This affects proofs, independently of library trimming at link time.
+fn exposes_globals(m: &Module) -> bool {
+    m.library.reflects || m.mentions_intrinsic(|id| matches!(id, Intrinsic::Globals | Intrinsic::NilToGlobals))
+}
+
 impl<'a> Cx<'a> {
     fn new(m: &'a Module, isolated: bool) -> Self {
         let n = m.functions.len();
@@ -449,7 +485,7 @@ impl<'a> Cx<'a> {
                 globals.insert(key, bound);
             }
         }
-        Self { m, isolated, reflects: m.library.reflects, summaries, globals, hostile }
+        Self { m, isolated, reflects: !isolated && exposes_globals(m), summaries, globals, hostile }
     }
 
     fn global(&self, name: &Const) -> Option<FuncId> {
@@ -616,7 +652,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
     // are no registers.
     let mut held = vec![false; f.regs];
     let params = cx.param_types(id);
-    for r in 0..f.params.min(f.regs) {
+    for r in 0..super::live::inputs(f) {
         if !params.get(r).is_some_and(|&t| unreferenced(t)) { held[r] = true; }
     }
     for h in pads.iter().flatten().chain(f.frame_handler.iter()) {
@@ -943,6 +979,7 @@ impl Fun<'_> {
             _ => {}
         }
         let count = if rules.has(Rules::DOUBLE_NUMBERS) { Type::Num } else { Type::Int };
+        let has_hook = |role| self.cx.m.library.hooks.iter().any(|(h, _)| *h == role);
         let mut out = std::mem::take(&mut self.out);
         let mut tests = std::mem::take(&mut self.tests);
         out.clear();
@@ -958,12 +995,11 @@ impl Fun<'_> {
             }
             Op::Negate { dst, src } | Op::Increment { dst, src, .. } => out.push((*dst, Slot::Is(unary_type(rules, st.ty(*src))))),
             Op::Invert { dst, src } => {
-                let t = st.ty(*src);
-                if matches!(t, Type::Int | Type::Int32) && !rules.has(Rules::UNSIGNED_BITS) { out.push((*dst, Slot::Is(t))); }
+                if let Some(t) = invert_type(rules, st.ty(*src)) { out.push((*dst, Slot::Is(t))); }
             }
             Op::Truth { dst, .. } | Op::Contains { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::Compare { dst, op: c, lhs, rhs } => {
-                if *c == Compare::Same || scalar(st.ty(*lhs)) && scalar(st.ty(*rhs)) { out.push((*dst, Slot::Is(Type::Bool))); }
+                if matches!(c, Compare::Same | Compare::Strict) || scalar(st.ty(*lhs)) && scalar(st.ty(*rhs)) { out.push((*dst, Slot::Is(Type::Bool))); }
                 if let Some((x, ty, same)) = tag_test(st, *c, *lhs, *rhs) {
                     if x != *dst { tests.push((*dst, Test::Is { reg: x, ty, same })); }
                 }
@@ -975,8 +1011,22 @@ impl Fun<'_> {
                 }
             }
             Op::Convert { dst, to, .. } => out.push((*dst, Slot::Is(convert_type(*to)))),
-            Op::Length { dst, .. } | Op::ArgCount { dst } => out.push((*dst, Slot::Is(count))),
-            Op::Concat { dst, .. } | Op::Format { dst, .. } => out.push((*dst, Slot::Is(Type::Text))),
+            // A length hook can return an arbitrary value. Text length bypasses hooks.
+            Op::Length { dst, src } => {
+                if st.ty(*src) == Type::Text || !has_hook(abi::Hook::Len) {
+                    out.push((*dst, Slot::Is(count)));
+                }
+            }
+            Op::ArgCount { dst } => out.push((*dst, Slot::Is(count))),
+            Op::Concat { dst, parts } => {
+                // concat_all passes a single object through unchanged. For longer
+                // inputs, a hook on either operand can return an arbitrary value.
+                let joins = parts.len() != 1 && !has_hook(abi::Hook::Concat);
+                if joins || parts.iter().all(|&r| scalar(st.ty(r))) {
+                    out.push((*dst, Slot::Is(Type::Text)));
+                }
+            }
+            Op::Format { dst, .. } => out.push((*dst, Slot::Is(Type::Text))),
             Op::Delete { existed, .. } => out.push((*existed, Slot::Is(Type::Bool))),
             Op::Next { has, .. } | Op::NextAsync { has, .. } => out.push((*has, Slot::Is(Type::Bool))),
             Op::CloseIterator { result: Some((_, called)), .. } => out.push((*called, Slot::Is(Type::Bool))),

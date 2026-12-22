@@ -1,4 +1,4 @@
-//! Cycle collection for hosts with counted strong and weak edges only.
+//! Cycle collection for hosts with counted strong, weak and guarded edges.
 //!
 //! A full collection needs one handle per candidate and no separate mark stack.
 //! A stepped collection first estimates the reachable subgraph across safe
@@ -23,12 +23,12 @@ use alloc::vec::Vec;
 #[cfg(test)]
 mod tests;
 
-/// Opt-in for simple hosts. Hosts with finalizers, ephemerons, shared uncounted
+/// Opt-in for simple hosts. Hosts with finalizers, shared uncounted
 /// edges or side tables use [`super::collect`] instead.
 ///
 /// # Safety
 /// All edges keeping an object alive must own a strong count. Trace each
-/// internal count exactly once as strong or weak, within a single heap. Other
+/// internal count exactly once as strong, weak or guarded, within a single heap. Other
 /// counted handles are external roots. A partial trace must tolerate a stale
 /// starting position after mutation. No host hooks may be required to keep
 /// objects alive, clear cycles or evict their addresses. Callbacks must not
@@ -320,6 +320,7 @@ struct Edges {
     head: usize,
     verifying: bool,
     weak: bool,
+    pending: bool,
     discovered: usize,
 }
 
@@ -344,8 +345,13 @@ impl<T: Counted> Visitor<T> for Edges {
         self.weak = true;
     }
 
-    fn guarded(&mut self, _: &GcBox<T>, _: &GcBox<T>) {
-        unreachable!("guarded edges require the general collector")
+    fn guarded(&mut self, target: &GcBox<T>, guard: &GcBox<T>) {
+        self.weak = true;
+        if super::live_in_trial(guard, self.verifying) {
+            self.strong(target);
+        } else if self.verifying && !super::live_in_trial(target, true) {
+            self.pending = true;
+        }
     }
 
     fn reach(&mut self, _: &GcBox<T>) {
@@ -375,13 +381,36 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
         }
     }
     let mut marked = 0;
-    while edges.head != 0 {
-        let node = &nodes[edges.head - 1];
-        edges.head = node.gc_refs() as usize;
-        edges.weak = false;
-        T::trace(&node.borrow(), 0, usize::MAX, &mut edges);
-        node.gc_set_index(edges.weak as usize, true);
-        marked += 1;
+    let mut pending = 0;
+    loop {
+        while edges.head != 0 {
+            let index = edges.head;
+            let node = &nodes[index - 1];
+            edges.head = node.gc_refs() as usize;
+            edges.weak = false;
+            edges.pending = false;
+            T::trace(&node.borrow(), 0, usize::MAX, &mut edges);
+            if edges.pending {
+                // Thread unresolved holders through their own scratch. The tail
+                // points to itself so every link also acts as a weak-sweep flag.
+                node.gc_set_index(if pending == 0 { index } else { pending }, true);
+                pending = index;
+            } else {
+                node.gc_set_index(edges.weak as usize, true);
+            }
+            marked += 1;
+        }
+        // A newly marked key may unlock a value, which can itself reach keys.
+        // Only revisit holders, never allocate a queue of individual entries.
+        let mut index = pending;
+        while index != 0 {
+            let node = &nodes[index - 1];
+            T::trace(&node.borrow(), 0, usize::MAX, &mut edges);
+            let next = node.gc_refs() as usize;
+            if next == index { break; }
+            index = next;
+        }
+        if edges.head == 0 { break; }
     }
     for node in nodes {
         if node.gc_marked() && node.gc_refs() != 0 {

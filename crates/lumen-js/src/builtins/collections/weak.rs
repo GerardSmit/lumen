@@ -1,7 +1,8 @@
 //! Weak collection brand checks and prototype methods.
-//! Weakness is not modeled yet: entries remain strongly stored. Brand and key checks here
-//! enforce the distinct WeakMap/WeakSet APIs without changing that storage limitation.
+//! The table owns its entries like that of a Map; the cycle collector treats them as ephemerons and
+//! removes those whose key only weak collections still hold.
 
+use super::lookup::{METHODS, WEAK_MAP_GET, WEAK_MAP_HAS, WEAK_SET_HAS};
 use crate::builtins::collection_data::CollectionKind;
 use crate::builtins::{ab, arg, can_be_held_weakly, map_ptr, set_to_string_tag};
 use crate::interpreter::Interp;
@@ -12,17 +13,6 @@ fn weak_brand_ptr(i: &Interp, this: &Value, want: CollectionKind) -> Result<usiz
     map_ptr(this)
         .filter(|ptr| i.map_data.get(ptr).is_some_and(|data| data.kind() == want))
         .ok_or_else(|| i.make_error("TypeError", "method called on incompatible receiver"))
-}
-
-fn weak_has<const SET: bool>(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let kind = if SET {
-        CollectionKind::WeakSet
-    } else {
-        CollectionKind::WeakMap
-    };
-    let ptr = weak_brand_ptr(i, &this, kind)?;
-    let key = args.first().unwrap_or(&Value::Undefined);
-    Ok(Value::Bool(i.map_data[&ptr].contains(key)))
 }
 
 fn weak_delete<const SET: bool>(
@@ -73,14 +63,7 @@ pub(super) fn install_weak(it: &mut Interp, name: &'static str, is_set: bool, ct
         adder,
     );
     if !is_set {
-        it.def_method(&proto, "get", 1, |i, this, a| {
-            let ptr = weak_brand_ptr(i, &this, CollectionKind::WeakMap)?;
-            let key = arg(a, 0);
-            Ok(i.map_data
-                .get(&ptr)
-                .and_then(|e| e.lookup(&key))
-                .unwrap_or(Value::Undefined))
-        });
+        it.def_method(&proto, "get", 1, METHODS[WEAK_MAP_GET as usize]);
         // Upsert proposal: getOrInsert(key, value) / getOrInsertComputed(key, callbackfn).
         it.def_method(&proto, "getOrInsert", 2, |i, this, a| {
             let ptr = weak_brand_ptr(i, &this, CollectionKind::WeakMap)?;
@@ -120,11 +103,7 @@ pub(super) fn install_weak(it: &mut Interp, name: &'static str, is_set: bool, ct
             Ok(value)
         });
     }
-    let has: NativeFn = if is_set {
-        weak_has::<true>
-    } else {
-        weak_has::<false>
-    };
+    let has = METHODS[if is_set { WEAK_SET_HAS } else { WEAK_MAP_HAS } as usize];
     let delete: NativeFn = if is_set {
         weak_delete::<true>
     } else {

@@ -66,8 +66,8 @@ pub use proto::{FrameField, FrameLayout, FrameSlot};
 #[cfg(feature = "hosted")]
 pub use numeric_leaf::{CallBudget, NumericLeaf};
 #[cfg(feature = "hosted")]
-pub use math::{F32Op, F64Op, IntArgs, IntMath, MathCall, MathFn, MathOp, MathTable};
-pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
+pub use math::{EachOp, F32Op, F64Op, IntArgs, IntMath, MathCall, MathFn, MathOp, MathTable};
+pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE, NIL_NULL};
 #[cfg(feature = "hosted")]
 pub use proto::{kind_key, Fold, FoldUses, Moved, LeafOp, Operand, Storage, Builder, Closure, Label, Parts, Proto, VerifyError, IC_WAYS, MAX_REGS};
 #[cfg(feature = "jit")]
@@ -75,4 +75,4 @@ pub use proto::Inlined;
 #[cfg(feature = "hosted")]
 pub use run::Exit;
 #[cfg(feature = "hosted")]
-pub use thread::{call, call1, call_closure, call_closure_with, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};
+pub use thread::{call, call1, call1_on, call_closure, call_closure_with, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};

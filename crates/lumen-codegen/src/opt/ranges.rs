@@ -6,6 +6,8 @@ use crate::cfg::Cfg;
 use crate::eval;
 use crate::ir::*;
 
+mod floats;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Range {
     lo: u64,
@@ -176,10 +178,32 @@ pub(super) fn adjacent(
     }
 }
 
+/// The least and the greatest value of `ty` as a signed integer.
+fn signed_ends(ty: Type) -> (i64, i64) {
+    if ty == Type::I32 { (i32::MIN.into(), i32::MAX.into()) } else { (i64::MIN, i64::MAX) }
+}
+
 struct Facts {
     values: Vec<Range>,
-    undo: Vec<(Value, Range)>,
+    /// The same in signed order, where a range across zero stays one.
+    signed: Vec<(i64, i64)>,
+    undo: Vec<(Value, Range, (i64, i64))>,
     comparisons: Vec<(Value, IntCC, Value)>,
+    /// F64 values that are integers, with the I64 of the same value.
+    ints: Vec<(Value, Value)>,
+    /// F64 values a test found to be integers, or infinite.
+    wholes: Vec<Value>,
+    /// F64 values a test found to be at most this far from zero.
+    small: Vec<(Value, i64)>,
+}
+
+/// What [`Facts`] held on entering a block.
+struct Mark {
+    undo: usize,
+    comparisons: usize,
+    ints: usize,
+    wholes: usize,
+    small: usize,
 }
 
 impl Facts {
@@ -187,12 +211,99 @@ impl Facts {
         self.values[f.resolve(v).index()]
     }
 
+    /// What `v` can be as a signed integer of its type.
+    fn bounds(&self, f: &Function, v: Value) -> (i64, i64) {
+        let v = f.resolve(v);
+        let (known, r) = (self.signed[v.index()], self.values[v.index()]);
+        let small = f.value_type(v) == Type::I32;
+        let top = if small { i32::MAX as u64 } else { i64::MAX as u64 };
+        if r.hi > top && r.lo <= top {
+            return known;
+        }
+        let of = |n: u64| if small { n as u32 as i32 as i64 } else { n as i64 };
+        let (lo, hi) = (known.0.max(of(r.lo)), known.1.min(of(r.hi)));
+        if lo <= hi { (lo, hi) } else { known }
+    }
+
+    fn int_of(&self, v: Value) -> Option<Value> {
+        self.ints.iter().rev().take(64).find(|(of, _)| *of == v).map(|&(_, x)| x)
+    }
+
+    fn grow(&mut self, f: &Function) {
+        for v in &f.values[self.values.len()..] {
+            self.values.push(Range::new(0, eval::norm(v.ty, u64::MAX)));
+            self.signed.push(signed_ends(v.ty));
+        }
+    }
+
+    /// Record what the result of `inst` can be.
+    fn define(&mut self, f: &Function, inst: Inst) {
+        self.grow(f);
+        let &[out] = f.results(inst) else { return };
+        let ty = f.value_type(out);
+        if !ty.is_int() {
+            return;
+        }
+        let ends = self.signed_result(f, inst, ty).unwrap_or_else(|| signed_ends(ty));
+        let mut r = self.result(f, inst, ty).unwrap_or_else(|| Range::new(0, eval::norm(ty, u64::MAX)));
+        if ends.0 >= 0 {
+            r = r.narrow(ends.0 as u64, ends.1 as u64);
+        }
+        self.values[out.index()] = r;
+        self.signed[out.index()] = ends;
+    }
+
+    fn literal(&mut self, f: &Function, v: Value, bits: u64) {
+        self.grow(f);
+        self.values[v.index()] = Range::exact(bits);
+        self.signed[v.index()] = signed_ends(f.value_type(v));
+    }
+
     fn constrain(&mut self, v: Value, lo: u64, hi: u64) {
         let old = self.values[v.index()];
         let new = old.narrow(lo, hi);
         if new != old {
-            self.undo.push((v, old));
+            self.undo.push((v, old, self.signed[v.index()]));
             self.values[v.index()] = new;
+        }
+    }
+
+    fn constrain_signed(&mut self, v: Value, lo: i64, hi: i64) {
+        let old = self.signed[v.index()];
+        let new = (old.0.max(lo), old.1.min(hi));
+        if new.0 > new.1 || new == old {
+            return;
+        }
+        let r = self.values[v.index()];
+        self.undo.push((v, r, old));
+        self.signed[v.index()] = new;
+        if new.0 >= 0 {
+            self.values[v.index()] = r.narrow(new.0 as u64, new.1 as u64);
+        }
+    }
+
+    /// `x cc y` holds, both of one type.
+    fn order(&mut self, f: &Function, x: Value, cc: IntCC, y: Value) {
+        use IntCC::*;
+        let ((x_lo, x_hi), (y_lo, y_hi)) = (self.bounds(f, x), self.bounds(f, y));
+        for (v, cc, lo, hi) in [(x, cc, y_lo, y_hi), (y, cc.swap(), x_lo, x_hi)] {
+            let (lo, hi) = match cc {
+                Eq => (lo, hi),
+                Slt => (i64::MIN, hi.saturating_sub(1)),
+                Sle => (i64::MIN, hi),
+                Sgt => (lo.saturating_add(1), i64::MAX),
+                Sge => (lo, i64::MAX),
+                _ => continue,
+            };
+            self.constrain_signed(v, lo, hi);
+        }
+        // `z - k` below a constant, unsigned: `z` is in an interval from `k`.
+        let (Ult | Ule, Some(most)) = (cc, super::const_of(f, y)) else { return };
+        let Ok(most) = i64::try_from(most.saturating_sub(u64::from(cc == Ult))) else { return };
+        if let Some((z, from)) = offset(f, x) {
+            if let Some(to) = from.checked_add(most) {
+                self.constrain_signed(z, from, to);
+            }
         }
     }
 
@@ -207,12 +318,22 @@ impl Facts {
         let ValueDef::Result(i, 0) = f.values[cond.index()].def else {
             return;
         };
-        let InstData::IntCmp {
-            mut cc,
-            args: [a, b],
-        } = *f.inst(i)
-        else {
-            return;
+        let (mut cc, a, b) = match *f.inst(i) {
+            InstData::IntCmp { cc, args: [a, b] } => (cc, a, b),
+            InstData::FloatCmp { cc, args } => {
+                floats::assume(self, f, cc, args, truth);
+                return;
+            }
+            // Of two truth values both hold, or neither does.
+            InstData::Binary { op, args: [a, b] } => {
+                let both = truth && op == BinaryOp::Band && self.get(f, a).hi <= 1 && self.get(f, b).hi <= 1;
+                if both || (!truth && op == BinaryOp::Bor) {
+                    self.assume(f, a, truth);
+                    self.assume(f, b, truth);
+                }
+                return;
+            }
+            _ => return,
         };
         if !truth {
             cc = cc.inverse();
@@ -221,6 +342,7 @@ impl Facts {
         let mask = eval::norm(f.value_type(a), u64::MAX);
         let sign = sign_bit(cc, mask);
         self.comparisons.push((a, cc, b));
+        self.order(f, a, cc, b);
         for (x, op, y) in [(a, cc, b), (b, cc.swap(), a)] {
             let xr = self.values[x.index()];
             let yr = self.values[y.index()];
@@ -245,6 +367,16 @@ impl Facts {
     fn compare(&self, f: &Function, cc: IntCC, a: Value, b: Value) -> Option<bool> {
         use IntCC::*;
         let (a, b) = (f.resolve(a), f.resolve(b));
+        let ((x_lo, x_hi), (y_lo, y_hi)) = (self.bounds(f, a), self.bounds(f, b));
+        let (below, above) = (x_hi < y_lo, x_lo > y_hi);
+        match cc {
+            Eq | Ne if below || above => return Some(cc == Ne),
+            Slt if below || x_lo >= y_hi => return Some(below),
+            Sgt if above || x_hi <= y_lo => return Some(above),
+            Sle if x_hi <= y_lo || above => return Some(!above),
+            Sge if x_lo >= y_hi || below => return Some(!below),
+            _ => {}
+        }
         let mask = eval::norm(f.value_type(a), u64::MAX);
         let sign = sign_bit(cc, mask);
         let (x, y) = (self.values[a.index()], self.values[b.index()]);
@@ -290,6 +422,50 @@ impl Facts {
             }
         };
         Some(answer)
+    }
+
+    /// [`Facts::result`] in signed order.
+    fn signed_result(&self, f: &Function, inst: Inst, ty: Type) -> Option<(i64, i64)> {
+        use BinaryOp::*;
+        let of = |v| self.bounds(f, v);
+        let (least, most) = signed_ends(ty);
+        let r = match *f.inst(inst) {
+            InstData::Load { kind, .. } if kind.is_signed() && kind.bytes() < 8 => {
+                let top = 1i64 << (kind.bytes() * 8 - 1);
+                (-top, top - 1)
+            }
+            InstData::Convert { op: ConvOp::Sext, arg, .. } => of(arg),
+            InstData::Convert { op: ConvOp::Uext, arg, .. } => {
+                let r = self.get(f, arg);
+                (r.lo as i64, r.hi as i64)
+            }
+            InstData::Convert { op: ConvOp::Wrap, arg, .. } => of(arg),
+            InstData::Convert { op: ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat, arg, .. } => floats::ends(self, f, arg)?,
+            InstData::Select { if_true, if_false, .. } => {
+                let (a, b) = (of(if_true), of(if_false));
+                (a.0.min(b.0), a.1.max(b.1))
+            }
+            InstData::Binary { op, args: [a, b] } => {
+                let (x, y) = (of(a), of(b));
+                match op {
+                    Iadd => (x.0.checked_add(y.0)?, x.1.checked_add(y.1)?),
+                    Isub => (x.0.checked_sub(y.1)?, x.1.checked_sub(y.0)?),
+                    Imul => {
+                        let ends = [x.0.checked_mul(y.0)?, x.0.checked_mul(y.1)?, x.1.checked_mul(y.0)?, x.1.checked_mul(y.1)?];
+                        (*ends.iter().min()?, *ends.iter().max()?)
+                    }
+                    Srem if y.0 > 0 => (if x.0 >= 0 { 0 } else { 1 - y.1 }, if x.1 <= 0 { 0 } else { x.1.min(y.1 - 1) }),
+                    Sdiv if y.0 > 0 && y.0 == y.1 => (x.0 / y.0, x.1 / y.0),
+                    Sshr if y.0 == y.1 => {
+                        let by = y.0 as u32 & (ty.bits() - 1);
+                        (x.0 >> by, x.1 >> by)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        (r.0 >= least && r.1 <= most).then_some(r)
     }
 
     fn result(&self, f: &Function, inst: Inst, ty: Type) -> Option<Range> {
@@ -378,6 +554,7 @@ impl Facts {
                     Iadd if x.hi <= mask - y.hi => Range::new(x.lo + y.lo, x.hi + y.hi),
                     Isub if x.lo >= y.hi => Range::new(x.lo - y.hi, x.hi - y.lo),
                     Imul if x.hi.checked_mul(y.hi)? <= mask => Range::new(x.lo * y.lo, x.hi * y.hi),
+                    Srem if y.lo > 0 && x.hi.max(y.hi) <= mask >> 1 => Range::new(0, x.hi.min(y.hi - 1)),
                     Urem if y.lo > 0 => Range::new(0, x.hi.min(y.hi - 1)),
                     Udiv if y.lo > 0 => Range::new(x.lo / y.hi, x.hi / y.lo),
                     _ => return None,
@@ -389,27 +566,135 @@ impl Facts {
     }
 }
 
+/// The least or the greatest value the parameter `iv` of a loop header has: what it starts with,
+/// when every way round adds a constant that never wraps on the way.
+fn one_way(f: &Function, cfg: &Cfg, facts: &Facts, h: Block, k: usize) -> Option<(i64, i64)> {
+    let iv = f.blocks[h.index()].params[k];
+    let ends = signed_ends(f.value_type(iv));
+    let mut start: Option<(i64, i64)> = None;
+    let mut up: Option<bool> = None;
+    for &p in &cfg.preds[h.index()] {
+        for call in f.inst(f.terminator(p)?).successors().iter().filter(|c| c.block == h) {
+            let arg = f.resolve(call.args[k]);
+            if arg == iv {
+                continue;
+            }
+            if !cfg.dominates(h, p) {
+                let (lo, hi) = facts.bounds(f, arg);
+                start = Some(start.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+                continue;
+            }
+            let ValueDef::Result(i, 0) = f.values[arg.index()].def else { return None };
+            let (by, x) = match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, c] } => (super::const_of(f, c)?, x),
+                InstData::Binary { op: BinaryOp::Isub, args: [x, c] } => (super::const_of(f, c)?.wrapping_neg(), x),
+                _ => return None,
+            };
+            let by = if f.value_type(iv) == Type::I32 { i64::from(by as u32 as i32) } else { by as i64 };
+            if f.resolve(x) != iv || by == 0 || up.is_some_and(|up| up != (by > 0)) {
+                return None;
+            }
+            up = Some(by > 0);
+            if !tested(f, cfg, h, p, iv, arg, by, ends) {
+                return None;
+            }
+        }
+    }
+    let (lo, hi) = start?;
+    Some(if up? { (lo, ends.1) } else { (ends.0, hi) })
+}
+
+/// Whether a test between the header `h` and the latch `p` shows that `next = iv + by` does not
+/// wrap.
+#[allow(clippy::too_many_arguments)]
+fn tested(f: &Function, cfg: &Cfg, h: Block, p: Block, iv: Value, next: Value, by: i64, ends: (i64, i64)) -> bool {
+    let mut b = p;
+    for _ in 0..64 {
+        if b == h {
+            break;
+        }
+        if let Some((x, (lo, hi))) = incoming_condition(f, cfg, b).and_then(|(cond, taken)| limits(f, cond, taken, [iv, next], ends)) {
+            // What wrapped is within one step of the other end.
+            let safe = match (x == iv, by > 0) {
+                (true, true) => hi <= ends.1 - by,
+                (true, false) => lo >= ends.0 - by,
+                (false, true) => lo >= ends.0 + by,
+                (false, false) => hi <= ends.1 + by,
+            };
+            if safe {
+                return true;
+            }
+        }
+        let Some(up) = cfg.idom[b.index()] else { break };
+        b = up;
+    }
+    false
+}
+
+/// The one of `of` that `cond` (`taken` or not) tests, with what it can be then.
+fn limits(f: &Function, cond: Value, taken: bool, of: [Value; 2], ends: (i64, i64)) -> Option<(Value, (i64, i64))> {
+    use IntCC::*;
+    let ValueDef::Result(i, 0) = f.values[f.resolve(cond).index()].def else { return None };
+    let (cc, a, b) = match *f.inst(i) {
+        InstData::IntCmp { cc, args: [a, b] } => (cc, f.resolve(a), f.resolve(b)),
+        // A converted integer is never unordered.
+        InstData::FloatCmp { cc, args: [a, b] } => {
+            let cc = super::signed_float_condition(cc);
+            match (f.i64_source(a), f.i64_source(b)) {
+                (Some(a), None) => (cc, a, f.resolve(b)),
+                (None, Some(b)) => (cc.swap(), b, f.resolve(a)),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let cc = if taken { cc } else { cc.inverse() };
+    let literal = |v: Value| {
+        let bits = super::const_of(f, v)?;
+        match f.value_type(v) {
+            Type::I32 => Some(i64::from(bits as u32 as i32)),
+            Type::I64 => Some(bits as i64),
+            Type::F64 => Some(f64::from_bits(bits)).filter(|x| x.fract() == 0.0 && x.abs() < (1i64 << 53) as f64).map(|x| x as i64),
+            _ => None,
+        }
+    };
+    for (x, cc, y) in [(a, cc, b), (b, cc.swap(), a)] {
+        if of.contains(&x) {
+            let known = literal(y);
+            if known.is_none() && !f.value_type(y).is_int() {
+                return None;
+            }
+            let (lo, hi) = (known.unwrap_or(ends.0), known.unwrap_or(ends.1));
+            return match cc {
+                Eq => Some((x, (lo, hi))),
+                Slt => Some((x, (ends.0, hi.checked_sub(1)?))),
+                Sle => Some((x, (ends.0, hi))),
+                Sgt => Some((x, (lo.checked_add(1)?, ends.1))),
+                Sge => Some((x, (lo, ends.1))),
+                _ => None,
+            };
+        }
+        if let (Ult | Ule, Some(most)) = (cc, literal(y).filter(|&n| n > 0)) {
+            let (z, from) = offset(f, x)?;
+            return of.contains(&z).then_some((z, (from, from.checked_add(most - i64::from(cc == Ult))?)));
+        }
+    }
+    None
+}
+
+/// `(z, k)` when the I64 `x` is `z - k`.
+fn offset(f: &Function, x: Value) -> Option<(Value, i64)> {
+    let ValueDef::Result(i, 0) = f.values[x.index()].def else { return None };
+    let InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [z, k] } = *f.inst(i) else { return None };
+    let k = super::const_of(f, k).filter(|_| f.value_type(z) == Type::I64)? as i64;
+    Some((f.resolve(z), if op == BinaryOp::Isub { k } else { k.checked_neg()? }))
+}
+
 /// Fold only at the definition or at the specific guarded use. Never change
 /// a dominating expression using an assumption from one of its successors.
 pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)]) -> bool {
-    let mut facts = Facts {
-        values: f
-            .values
-            .iter()
-            .map(|v| {
-                Range::new(
-                    0,
-                    if v.ty == Type::I32 {
-                        u32::MAX as u64
-                    } else {
-                        u64::MAX
-                    },
-                )
-            })
-            .collect(),
-        undo: Vec::new(),
-        comparisons: Vec::new(),
-    };
+    let mut facts = Facts { values: Vec::new(), signed: Vec::new(), undo: Vec::new(), comparisons: Vec::new(), ints: Vec::new(), wholes: Vec::new(), small: Vec::new() };
+    facts.grow(f);
     for &(iv, lo, hi) in seeds {
         facts.values[iv.index()] = Range::new(lo, hi);
     }
@@ -419,27 +704,61 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
     let mut removed = Vec::new();
     enum Visit {
         Enter(Block),
-        Leave(usize, usize),
+        Leave(Mark),
     }
     let mut stack = vec![Visit::Enter(f.entry())];
     while let Some(visit) = stack.pop() {
         let b = match visit {
-            Visit::Leave(mark, cmp) => {
-                for (v, old) in facts.undo.drain(mark..).rev() {
+            Visit::Leave(mark) => {
+                for (v, old, signed) in facts.undo.drain(mark.undo..).rev() {
                     facts.values[v.index()] = old;
+                    facts.signed[v.index()] = signed;
                 }
-                facts.comparisons.truncate(cmp);
+                facts.comparisons.truncate(mark.comparisons);
+                facts.ints.truncate(mark.ints);
+                facts.wholes.truncate(mark.wholes);
+                facts.small.truncate(mark.small);
                 continue;
             }
             Visit::Enter(b) => b,
         };
-        stack.push(Visit::Leave(facts.undo.len(), facts.comparisons.len()));
+        stack.push(Visit::Leave(Mark {
+            undo: facts.undo.len(),
+            comparisons: facts.comparisons.len(),
+            ints: facts.ints.len(),
+            wholes: facts.wholes.len(),
+            small: facts.small.len(),
+        }));
         if let Some((cond, taken)) = incoming_condition(f, cfg, b) {
             facts.assume(f, cond, taken);
         }
+        if cfg.preds[b.index()].iter().any(|&p| cfg.dominates(b, p)) {
+            for k in 0..f.blocks[b.index()].params.len() {
+                let iv = f.blocks[b.index()].params[k];
+                if !f.value_type(iv).is_int() {
+                    continue;
+                }
+                if let Some((lo, hi)) = one_way(f, cfg, &facts, b, k) {
+                    facts.constrain_signed(iv, lo, hi);
+                }
+            }
+        }
         removed.clear();
-        for k in 0..f.blocks[b.index()].insts.len() {
+        let mut k = 0;
+        while k < f.blocks[b.index()].insts.len() {
             let inst = f.blocks[b.index()].insts[k];
+            k += 1;
+            if let Some((change, fresh)) = floats::rewrite(f, &mut facts, &mut constants, inst) {
+                let n = fresh.len();
+                f.blocks[b.index()].insts.splice(k - 1..k - 1, fresh);
+                k += n;
+                changed = true;
+                if let floats::Change::Same(v) = change {
+                    f.replace_uses(f.results(inst)[0], f.resolve(v));
+                    removed.push(inst);
+                    continue;
+                }
+            }
             match *f.inst(inst) {
                 InstData::Brif { cond, .. } | InstData::TrapIf { cond, .. } => {
                     let test = f.resolve(cond);
@@ -460,10 +779,7 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
                     if let Some(truth) = truth {
                         if super::const_of(f, test).is_none() {
                             let lit = constants.get(f, Type::I32, truth as u64);
-                            facts
-                                .values
-                                .resize(f.values.len(), Range::new(0, u32::MAX as u64));
-                            facts.values[lit.index()] = Range::exact(truth as u64);
+                            facts.literal(f, lit, truth as u64);
                             match &mut f.insts[inst.index()] {
                                 InstData::Brif { cond, .. } | InstData::TrapIf { cond, .. } => {
                                     *cond = lit
@@ -488,10 +804,8 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
             if !ty.is_int() {
                 continue;
             }
-            let Some(r) = facts.result(f, inst, ty) else {
-                continue;
-            };
-            facts.values[out.index()] = r;
+            facts.define(f, inst);
+            let r = facts.values[out.index()];
             if let Some(value) = r.value() {
                 if f.inst(inst).is_pure() && !matches!(f.inst(inst), InstData::Iconst { .. }) {
                     f.insts[inst.index()] = const_data(ty, value);

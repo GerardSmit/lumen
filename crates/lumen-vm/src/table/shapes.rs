@@ -40,6 +40,9 @@ pub trait ShapeKeys: Sized + 'static {
 /// objects share it, so adding the same first key to two of them lands on the same child shape.
 pub const SHAPE_EMPTY: u32 = 0;
 
+/// A bit no shape id has, for what an object adds to the copy of the id it keeps.
+pub const SHAPE_FLAG: u32 = 1 << 30;
+
 /// Key count up to which a shape answers lookups by a linear scan of its key list; past it a hash
 /// index.
 pub const INDEX_THRESHOLD: usize = 8;
@@ -47,7 +50,7 @@ pub const INDEX_THRESHOLD: usize = 8;
 /// Named-key count past which an object leaves the shared transition tree for an *owned* shape
 /// (see [`Shape`]). Bounds the depth of a shared chain (and so the cost of walking one) and stops
 /// dictionary-style objects (`o[k] = v` in a loop) from minting one shared shape per insert.
-pub const OWNED_THRESHOLD: usize = 32;
+pub const OWNED_THRESHOLD: usize = 128;
 
 /// Chain-walk lookups a shared shape past [`INDEX_THRESHOLD`] keys answers before it builds its
 /// key list and hash index.
@@ -75,8 +78,8 @@ fn shapes_mem() -> Guard {
 ///   intermediates an object passes through during construction and never asks for its key
 ///   order.
 /// - **Owned** shapes belong to exactly one object (strong count 1, never in the table): an
-///   object that shrank structurally (delete) or grew past [`OWNED_THRESHOLD`] keys detaches to
-///   one. Its key list mutates in place, and every structural mutation gives it a fresh `id` so
+///   object that grew past [`OWNED_THRESHOLD`] keys, or whose removals keep leading to key lists
+///   nothing had before ([`MAX_CHURN`]), detaches to one. Its key list mutates in place, and every structural mutation gives it a fresh `id` so
 ///   a stale inline cache (shape id, slot) can never match a different key list.
 pub struct Shape<P: ShapeKeys> {
     pub id: u32,
@@ -86,6 +89,8 @@ pub struct Shape<P: ShapeKeys> {
     /// without a scan or hash. JS reads `special[0]` (`length`) from compiled code.
     pub special: [u32; 2],
     keys: Keys<P>,
+    /// Shapes made for the removals on the way here (see [`ShapeTable::without`]).
+    churn: Cell<u32>,
     /// Built lazily on a lookup once `len > INDEX_THRESHOLD`; an owned shape keeps it current on
     /// append and drops it on any other structural change.
     index: IndexCell,
@@ -282,6 +287,7 @@ impl<P: ShapeKeys> Shape<P> {
                 key: P::placeholder(),
                 flat: OnceCell::new(),
             },
+            churn: Cell::new(0),
             index: IndexCell::new(),
         }
     }
@@ -301,6 +307,7 @@ impl<P: ShapeKeys> Shape<P> {
                 key,
                 flat: OnceCell::new(),
             },
+            churn: Cell::new(parent.churn.get()),
             index: IndexCell::new(),
         }
     }
@@ -312,6 +319,7 @@ impl<P: ShapeKeys> Shape<P> {
             len: keys.len() as u32,
             special: [NO_SLOT; 2],
             keys: Keys::Owned(keys),
+            churn: Cell::new(0),
             index: IndexCell::new(),
         };
         shape.remember_special_slots();
@@ -658,19 +666,25 @@ impl<P: ShapeKeys> KeyTable<P> {
 /// otherwise mint a shared shape per distinct key.
 pub const MAX_TRANSITIONS: u32 = 1536;
 
+/// Shapes that removals from one object may make, one after another, before it detaches. Objects of
+/// one kind that lose some of their properties soon meet the key lists of each other; one that is
+/// used as a dictionary has a new list each time.
+pub const MAX_CHURN: u32 = 1024;
+
 /// Floor for [`ShapeTable::sweep_at`].
 const SWEEP_MIN: usize = 4096;
 
 /// The last shared id: owned ids count down from `u32::MAX`.
-const MAX_SHARED_ID: u32 = 0x7fff_ffff;
+const MAX_SHARED_ID: u32 = SHAPE_FLAG - 1;
+/// The first id of an owned shape; they count down to the shared ones' half.
+const FIRST_OWNED_ID: u32 = !SHAPE_FLAG - 1;
 
 /// The shape transition tree plus the id → shape index and the key intern table. A shape id
 /// encodes an *ordered sequence of keys* — two maps share an id exactly when they added the same
 /// keys in the same order. `transitions[(parent, key)] = child` is memoized, so
 /// structurally-identical objects converge on one shape — which is what makes a shared per-site
-/// cache's shape compare meaningful. A structural *removal* can't be a tree transition (it
-/// doesn't extend the key sequence), so it detaches the object to an owned shape whose id no
-/// cache holds.
+/// cache's shape compare meaningful. A structural *removal* leads to the shape of the keys that are
+/// left, as if the key had never been added ([`ShapeTable::without`]).
 ///
 /// Shapes no object, child shape or compiled code references are reclaimed by an amortized
 /// [`ShapeTable::sweep`]. Ids are never reused, so an inline cache still holding a reclaimed
@@ -686,6 +700,8 @@ pub struct ShapeTable<P: ShapeKeys> {
     next_id: u32,
     /// Live transitions out of each shape that has any (see [`MAX_TRANSITIONS`]).
     children: FastMap<u32, u32>,
+    /// The shape that removing the key at a slot of a shape led to.
+    removals: FastMap<(u32, u32), u32>,
     /// Shapes whose `Rc` handle compiled code embeds (see [`ShapeTable::pin`]): never swept.
     pinned: FastSet<u32>,
     /// `by_id` size past which the next new shape triggers a sweep.
@@ -731,9 +747,10 @@ impl<P: ShapeKeys> ShapeTable<P> {
             by_id,
             next_id: SHAPE_EMPTY + 1,
             children: Default::default(),
+            removals: Default::default(),
             pinned: Default::default(),
             sweep_at: SWEEP_MIN,
-            next_owned: u32::MAX - 1,
+            next_owned: FIRST_OWNED_ID,
         }
     }
 
@@ -746,8 +763,8 @@ impl<P: ShapeKeys> ShapeTable<P> {
     pub fn fresh_owned_id(&mut self) -> u32 {
         let id = self.next_owned;
         // Wrap back below the sentinel instead of colliding with the tree range for as long as
-        // possible (4e9 detaches — the same ABA odds the previous fresh-id scheme accepted).
-        self.next_owned = if id <= 1 { u32::MAX - 1 } else { id - 1 };
+        // possible (1e9 detaches — the same ABA odds the previous fresh-id scheme accepted).
+        self.next_owned = if id <= 1 << 31 { FIRST_OWNED_ID } else { id - 1 };
         id
     }
 
@@ -806,6 +823,38 @@ impl<P: ShapeKeys> ShapeTable<P> {
         }
     }
 
+    /// The shape of the keys of the shared shape `from` without the one at `slot`: the later keys move
+    /// down by one. `None`: the caller detaches to an owned shape (see [`MAX_CHURN`]).
+    pub fn without(&mut self, from: &Rc<Shape<P>>, slot: usize) -> Option<Rc<Shape<P>>> {
+        let removal = (from.id, slot as u32);
+        if let Some(to) = self.removals.get(&removal).and_then(|to| self.by_id.get(to)) {
+            return Some(to.clone());
+        }
+        if from.churn.get() >= MAX_CHURN {
+            return None;
+        }
+        let mut later = Vec::with_capacity(from.len() - slot - 1);
+        let mut at = from;
+        while at.len() > slot {
+            let Keys::Chain { parent: Some(parent), key, .. } = &at.keys else { return None };
+            if at.len() > slot + 1 {
+                later.push(key.clone());
+            }
+            at = parent;
+        }
+        let mut to = at.clone();
+        let first = self.next_id;
+        for key in later.iter().rev() {
+            to = self.transition(&to, key.borrow(), true)?;
+        }
+        let made = self.next_id - first;
+        if made != 0 {
+            to.churn.set(from.churn.get() + made);
+        }
+        self.removals.insert(removal, to.id);
+        Some(to)
+    }
+
     /// Whether `key` already has a transition out of shape `parent` (so `parent` lacks it).
     pub fn has_transition(&self, parent: u32, key: &P::Ref) -> bool {
         self.transitions
@@ -848,6 +897,8 @@ impl<P: ShapeKeys> ShapeTable<P> {
                 }
             }
         }
+        let by_id = &self.by_id;
+        self.removals.retain(|(from, _), to| by_id.contains_key(from) && by_id.contains_key(to));
         self.sweep_at = (self.by_id.len() * 2).max(SWEEP_MIN);
         self.keys.sweep();
     }

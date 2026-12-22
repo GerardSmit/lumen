@@ -25,7 +25,7 @@ use super::runtime::{code, Native, INIT};
 use super::scope::lexical_names;
 use super::{rules, scan, Lowered, ModuleInfo, Program};
 use crate::ast::{self, Expr, Stmt, NO_POS};
-use crate::bytecode::shared::{extension as ext, Data, IrFunction, JsLang, Mark, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+use crate::bytecode::shared::{extension as ext, Data, IrFunction, JsLang, Mark, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 use crate::bytecode::{Chunk, IrFrame, IrRef};
 use crate::interpreter::{collect_hoist_ops, hoisted_names, Abrupt, Interp};
 use crate::value::Value;
@@ -414,6 +414,7 @@ struct Refs {
     of: BTreeMap<usize, (u32, usize)>,
     /// By instruction: arithmetic with update semantics, by the word after it.
     marks: BTreeMap<usize, (usize, Mark)>,
+    templates: Vec<Template>,
 }
 
 impl Refs {
@@ -547,12 +548,41 @@ impl Bytecode {
         self.refs.borrow_mut().entry(function.origin).or_default().refer(at, IrRef::Site { construct, pos }, offset_words)
     }
 
+    /// The keys of the object literal in progress, when each is a fixed name that is no array index
+    /// and not `__proto__`, at most once each.
+    fn record_keys(out: &Out<'_, JsLang>) -> Option<Vec<Rc<str>>> {
+        let Op::New { items, .. } = out.unplaced() else { return None };
+        let mut keys: Vec<Rc<str>> = Vec::with_capacity(items.len() / 2);
+        for pair in items.chunks(2) {
+            let Some(Const::Text(text)) = out.known(pair[0]) else { return None };
+            let key = std::str::from_utf8(text).ok()?;
+            let index = !key.is_empty() && key.bytes().all(|c| c.is_ascii_digit());
+            if index || key == "__proto__" || key.starts_with('\0') || keys.iter().any(|k| &**k == key) {
+                return None;
+            }
+            keys.push(Rc::from(key));
+        }
+        Some(keys)
+    }
+
+    /// The aux word of an object literal with these keys.
+    fn template(&self, function: &Function, keys: Vec<Rc<str>>) -> u32 {
+        let mut all = self.refs.borrow_mut();
+        let templates = &mut all.entry(function.origin).or_default().templates;
+        templates.push(Template { keys: keys.into_boxed_slice(), props: OnceCell::new() });
+        templates.len() as u32 - 1
+    }
+
     fn mark(&self, function: &Function, at: usize, after: usize, mark: Mark) {
         self.refs.borrow_mut().entry(function.origin).or_default().marks.insert(at, (after, mark));
     }
 }
 
 impl Target<JsLang> for Bytecode {
+    fn steps(&self) -> bool {
+        true
+    }
+
     fn constant(&self, value: &Const) -> Result<Value, String> {
         Ok(match value {
             Const::Nil => Value::Undefined,
@@ -601,7 +631,8 @@ impl Target<JsLang> for Bytecode {
 
     fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> Data {
         let f = &module.functions[function];
-        let refs = self.refs.borrow_mut().remove(&f.origin).unwrap_or_default();
+        let mut refs = self.refs.borrow_mut().remove(&f.origin).unwrap_or_default();
+        let templates = std::mem::take(&mut refs.templates).into_boxed_slice();
         let layout = self.layouts.get(&f.origin).copied().unwrap_or_default();
         let place = |at: usize, words: usize| placed.main.get(at).map(|&pc| pc + words);
         let mut calls = vec![u32::MAX; placed.end + 1];
@@ -663,7 +694,7 @@ impl Target<JsLang> for Bytecode {
         if f.traits.primed {
             flags |= FN_PRIMED;
         }
-        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice() }, flags, calls, marks)
+        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice(), templates }, flags, calls, marks)
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, JsLang>) -> Result<bool, String> {
@@ -740,9 +771,17 @@ impl Target<JsLang> for Bytecode {
             Op::New { dst, kind: abi::LIST, items } => put(out, code::NEW_LIST, (byte(*dst)?, first(items)?, size(items.len())?), 0),
             Op::New { dst, kind: abi::OBJECT, items } if items.is_empty() => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), 0),
             Op::New { dst, kind: abi::OBJECT, items } if items.len() % 2 == 0 && !items.contains(dst) => {
-                put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), 0);
-                for pair in items.chunks(2) {
-                    put(out, code::DEFINE, (byte(*dst)?, byte(pair[0])?, byte(pair[1])?), 1);
+                match (Self::record_keys(out), first(items)) {
+                    (Some(keys), Ok(base)) => {
+                        let t = self.template(function, keys);
+                        put(out, code::NEW_RECORD, (byte(*dst)?, base, size(items.len() / 2)?), t);
+                    }
+                    _ => {
+                        put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), 0);
+                        for pair in items.chunks(2) {
+                            put(out, code::DEFINE, (byte(*dst)?, byte(pair[0])?, byte(pair[1])?), 1);
+                        }
+                    }
                 }
             }
             Op::NewSized { dst, kind: abi::LIST, .. } => put(out, code::NEW_LIST, (byte(*dst)?, 0, 0), 0),
@@ -755,7 +794,7 @@ impl Target<JsLang> for Bytecode {
             Op::Append { to, items } if !items.open => {
                 put(out, code::APPEND, (byte(*to)?, first(&items.regs)?, size(items.regs.len())?), 0);
             }
-            Op::Extend { to, from } => put(out, code::EXTEND, (byte(*to)?, byte(*from)?, 0), 0),
+            Op::Extend { to, from } => put(out, code::EXTEND, (byte(*to)?, byte(*from)?, u8::from(out.paired())), 0),
             Op::SetPrototype { on, proto } => put(out, code::SET_PROTOTYPE, (byte(*on)?, byte(*proto)?, 0), 0),
             Op::GetPrototype { dst, src } => put(out, code::GET_PROTOTYPE, (byte(*dst)?, byte(*src)?, 0), 0),
             Op::GetParent { dst, receiver, after, name } => {
@@ -771,11 +810,6 @@ impl Target<JsLang> for Bytecode {
                 if matches!(native, Native::ApplyWithReceiver) {
                     self.site(function, at, false, 0);
                 }
-            }
-            Op::BranchNil { test, when, empty, to } => {
-                let pc = out.pc();
-                put(out, code::BRANCH_NIL, (byte(*test)?, u8::from(*when) | u8::from(*empty) << 1, 0), 0);
-                out.refer(pc + 1, *to, |_, _, place| place as u32);
             }
             Op::CheckSet { src, name } => {
                 let k = out.constant(name)?;
@@ -847,11 +881,12 @@ impl Target<JsLang> for Bytecode {
                     out.abc(B::Move, byte(*dst)?, a, 0);
                 }
             }
+            Op::Iterate { .. } | Op::Next { .. } | Op::CloseIterator { .. } if !out.paired() => {
+                return Err("an iterator without a register for its position".into());
+            }
             Op::Iterate { dst, src, .. } => put(out, code::ITERATE, (byte(*dst)?, byte(*src)?, 0), 0),
             Op::Next { dst, iterator, has } => {
-                let record = byte(*iterator)?;
-                put(out, code::NEXT, (byte(*dst)?, record, 0), 0);
-                put(out, code::HAS, (byte(*has)?, record, 0), 0);
+                out.abc(B::IterNext, byte(*dst)?, byte(*iterator)?, byte(*has)?);
             }
             Op::CloseIterator { iterator, result } => {
                 let (value, called) = match result {
@@ -869,7 +904,7 @@ impl Target<JsLang> for Bytecode {
                     return Err("yield* in an asynchronous generator".into());
                 }
                 let t = out.temp()?;
-                put(out, code::ITERATE, (t, byte(*src)?, 0), 0);
+                put(out, code::ITERATE, (t, byte(*src)?, 1), 0);
                 put(out, code::DELEGATE, (byte(*dst)?, t, 0), 0);
             }
             Op::IterateAsync { dst, src } => put(out, code::ITERATE_ASYNC, (byte(*dst)?, byte(*src)?, 0), 0),

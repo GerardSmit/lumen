@@ -24,7 +24,7 @@ fn new_set(i: &mut Interp, values: Vec<Value>) -> Value {
         let v = canonicalize_map_key(v);
         entries.insert(v.clone(), v);
     }
-    i.gc_pin(&obj);
+    i.gc_track(&obj);
     i.map_data.insert(ptr, entries);
     Value::Obj(obj)
 }

@@ -1031,8 +1031,6 @@ pub struct Interp {
     /// byte-slice arguments). Cleared whenever an existing entry changes or a sweep may free a key.
     #[cfg(feature = "embed")]
     ta_cache: [std::cell::Cell<(usize, TaInfo)>; 2],
-    /// Clears the element window (`builtins::typedarray::win_get`) with this interpreter.
-    _ta_win: crate::builtins::typedarray::WinGuard,
     /// Object pointers of async generator instances (the AsyncGenerator brand).
     pub(crate) async_gens: std::collections::HashSet<usize>,
     /// The global environment's [[VarNames]]: names declared by `var`/function in global code, for
@@ -1045,6 +1043,10 @@ pub struct Interp {
     /// stale side-table entry — so such objects die only in `gc_collect`'s sweep, which evicts
     /// their table entries first. The collector discounts pins when finding roots.
     pub(crate) gc_pins: crate::fasthash::FastMap<usize, Gc>,
+    /// The objects with entries in such tables that die by their count like any other
+    /// ([`Interp::gc_track`]). The weak handle keeps the address from being reused until
+    /// [`Interp::release_dead`] took the entries out.
+    pub(crate) gc_tracked: crate::fasthash::FastMap<usize, crate::value::WeakGc>,
     /// The backing ArrayBuffer *object* for each TypedArray (so the `buffer` getter can return it
     /// without storing it as an observable own property). Keyed by the TypedArray's pointer.
     pub(crate) ta_buffer: crate::fasthash::FastMap<usize, Value>,
@@ -2034,10 +2036,10 @@ impl Interp {
             typed_arrays: Default::default(),
             #[cfg(feature = "embed")]
             ta_cache: Default::default(),
-            _ta_win: Default::default(),
             async_gens: std::collections::HashSet::new(),
             global_var_names: std::collections::HashSet::new(),
             gc_pins: Default::default(),
+            gc_tracked: Default::default(),
             ta_buffer: Default::default(),
             shadow_realms: Default::default(),
             data_views: Default::default(),
@@ -3441,8 +3443,10 @@ impl Interp {
     /// holder keeps its bytes for that holder; JS sees the buffer detached either way.
     pub fn array_buffer_detach(&mut self, v: &Value) {
         if let Some(o) = v.as_obj() {
-            if let Some(store) = self.array_buffers.remove(&(Gc::as_ptr(o) as usize)) {
+            let p = Gc::as_ptr(o) as usize;
+            if let Some(store) = self.array_buffers.remove(&p) {
                 let _ = store.detach();
+                crate::builtins::typedarray::win_forget_buffer(self, p);
             }
         }
     }
@@ -3630,7 +3634,7 @@ impl Interp {
         if lazy {
             // Every inline cache and fast path misses a non-plain object, so the missing
             // `prototype` is only ever observed through a path that materializes it first.
-            obj.borrow().ic_plain.set(false);
+            obj.borrow().unplain();
         } else if has_prototype {
             let proto_parent = match (is_generator, is_async) {
                 (true, false) => self.extra_protos.get("%GeneratorPrototype%").cloned(),
@@ -3887,46 +3891,42 @@ impl Interp {
     /// Own hits are memoized by (shape id, key string identity) in a small direct-mapped
     /// table (`str_key_ic`) that holds the key alive, so its address can't be reused.
     pub(crate) fn fast_get_str(&self, o: &Gc, lkey: &crate::lstr::LStr) -> Option<Value> {
-        let key = lkey.as_str();
-        if key
-            .as_bytes()
-            .first()
-            .is_none_or(|b| b.is_ascii_digit() || *b == 0)
-        {
+        self.find_str(o, lkey, |p| p.value()).map(|found| found.unwrap_or(Value::Undefined))
+    }
+
+    /// What `read` makes of the data property [`Interp::fast_get_str`] finds, `Some(None)` where no
+    /// object of the chain has the key.
+    #[inline]
+    pub(crate) fn find_str<R>(
+        &self,
+        o: &Gc,
+        lkey: &crate::lstr::LStr,
+        read: impl FnOnce(crate::value::PropRef<'_>) -> R,
+    ) -> Option<Option<R>> {
+        if lkey.as_str().as_bytes().first().is_none_or(|b| b.is_ascii_digit() || *b == 0) {
             return None; // maybe an index (or an internal symbol key)
         }
-        {
-            let b = o.try_borrow().ok()?;
+        let mut cur = Gc::as_ptr(o);
+        loop {
+            // SAFETY: `cur` is `o` or a prototype held by the object before it, and nothing here
+            // changes one.
+            let b = unsafe { &*cur }.try_borrow().ok()?;
             if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) {
                 return None;
             }
-            let slot = self.str_key_slot(&b.props, lkey);
-            if let Some(slot) = slot {
+            if let Some(slot) = self.str_key_slot(&b.props, lkey) {
                 let p = b.props.entry_at(slot)?;
-                return (!p.accessor()).then(|| p.value());
+                return (!p.accessor()).then(|| Some(read(p)));
             }
-        }
-        let mut cur = o.clone();
-        loop {
-            let next = {
-                let b = cur.try_borrow().ok()?;
-                if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) {
-                    return None;
-                }
-                if let Some(slot) = b.props.slot_of(key) {
-                    let p = b.props.entry_at(slot)?;
-                    return (!p.accessor()).then(|| p.value());
-                }
-                match &b.proto {
-                    Some(p) => p.clone(),
-                    None => return Some(Value::Undefined),
-                }
-            };
-            cur = next;
+            match &b.proto {
+                Some(p) => cur = Gc::as_ptr(p),
+                None => return Some(None),
+            }
         }
     }
 
     /// The slot of own non-index `lkey` in `props`, through the `str_key_ic` memo.
+    #[inline]
     fn str_key_slot(&self, props: &Props, lkey: &crate::lstr::LStr) -> Option<usize> {
         let shape = props.shape();
         let mix = ((shape as u64).wrapping_mul(STR_KEY_MIX) >> 48) as usize;
@@ -3934,20 +3934,16 @@ impl Interp {
         // SAFETY: the ways are a separate allocation owned by the memo, accessed on this
         // thread only; `slot_of` never reaches the memo and no reference into it escapes.
         let way = unsafe { &mut *self.str_key_ic.ways.add(h) };
-        if way.shape == shape && way.key == lkey.as_ptr() {
-            return Some(way.slot as usize);
-        }
-        let s = props.slot_of(lkey.as_str());
-        if let Some(s) = s {
-            // A non-index key's slot is a named one, pinned by the shape.
+        if way.shape != shape || way.key != lkey.as_ptr() {
+            // A non-index key's slot is a named one, and the shape pins which names there are.
             *way = StrKeyMemo {
                 key: lkey.as_ptr(),
                 shape,
-                slot: s as u32,
+                slot: props.slot_of(lkey.as_str()).map_or(StrKeyMemo::ABSENT, |s| s as u32),
                 keep: Some(lkey.clone()),
             };
         }
-        s
+        (way.slot != StrKeyMemo::ABSENT).then_some(way.slot as usize)
     }
 
     /// `o[key] = v` for a String `key` that is not an array index, when `o` is plain and either
@@ -4192,6 +4188,28 @@ impl Interp {
         self.set_plain_index(o, idx, v)
     }
 
+    /// Set the elements `from..to` of an ordinary Array to `v` as far as that takes no lookup per
+    /// element and leaves its length; returns the first index left as it is.
+    pub(crate) fn fill_plain(&mut self, o: &Gc, from: u32, to: u32, v: &Value) -> u32 {
+        let mut b = o.borrow_mut();
+        if !matches!(b.exotic, Exotic::Array)
+            || !b.ic_plain.get()
+            || !b.extensible
+            || !matches!(b.proto.as_ref(), Some(p) if Gc::ptr_eq(p, &self.array_proto))
+            || !self.array_prototypes_unshadowed()
+        {
+            return from;
+        }
+        let len = match b.props.length_property().map(|p| p.value()) {
+            Some(Value::Num(len)) => len,
+            _ => return from,
+        };
+        if f64::from(to) > len {
+            return from;
+        }
+        b.props.fill_packed(from, to, v)
+    }
+
     fn set_plain_index(&mut self, o: &Gc, n: u32, mut v: Value) -> Result<(), Value> {
         if (!self.module_ns.is_empty() || !self.deferred_ns.is_empty()) && {
             let ptr = Gc::as_ptr(o) as usize;
@@ -4254,6 +4272,20 @@ impl Interp {
 
 #[cfg(feature = "compiler")]
 impl Interp {
+    /// The word of the own data property that one of the `ways` of a site's cache finds in the
+    /// ordinary object `o`, which keeps the value.
+    #[inline]
+    pub(crate) fn ic_own_word(o: &Gc, ways: &[std::cell::Cell<crate::bytecode::IcState>]) -> Option<u64> {
+        // SAFETY: only guards and a word are read while the borrow lasts.
+        let b = unsafe { o.try_borrow_unguarded() }.ok()?;
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
+            return None;
+        }
+        let shape = b.props.shape();
+        let way = ways.iter().map(std::cell::Cell::get).find(|w| w.recv_shape == shape && w.depth == 0)?;
+        b.props.data_word(way.slot as usize)
+    }
+
     /// The most common reads, inlined into the bytecode loop ahead of [`Interp::get_prop_ic`]:
     /// a data property of a plain object found by the site's first way, either its own
     /// (depth 0) or on its prototype (depth 1: methods). Exactly the conditions under which
@@ -4286,8 +4318,7 @@ impl Interp {
             return None;
         }
         if st.depth == 0 {
-            let p = b.props.entry_at(st.slot as usize)?;
-            return (!p.accessor()).then(|| p.value());
+            return b.props.data_at(st.slot as usize);
         }
         // SAFETY: the receiver keeps its prototype alive through the
         // same read-only probe. Accessors decline before any callback.
@@ -4298,8 +4329,7 @@ impl Interp {
         {
             return None;
         }
-        let p = hb.props.entry_at(st.slot as usize)?;
-        (!p.accessor()).then(|| p.value())
+        hb.props.data_at(st.slot as usize)
     }
 
     /// [`Interp::ic_data_hit`] for a primitive string receiver: a data property of
@@ -4341,6 +4371,24 @@ impl Interp {
             return false;
         }
         b.props.write_data_slot(st.slot as usize, v)
+    }
+
+    /// `o[n]` read for an own element in the packed storage of a plain array or object.
+    #[inline(always)]
+    pub(crate) fn packed_hit(&self, o: &Gc, n: f64) -> Option<Value> {
+        if !self.module_ns.is_empty() || !self.deferred_ns.is_empty() {
+            return None;
+        }
+        let idx = n as i32;
+        if idx < 0 || f64::from(idx) != n {
+            return None;
+        }
+        // SAFETY: only copies a data element.
+        let b = unsafe { o.try_borrow_unguarded() }.ok()?;
+        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::Array | Exotic::None) {
+            return None;
+        }
+        b.props.packed_at(idx as usize)
     }
 
     /// `o[n]` read for an own dense element of a plain array or object under one borrow, ahead
@@ -4440,7 +4488,7 @@ impl Interp {
     /// nothing mutates the chain here, so the pointers stay valid — this removes a refcount
     /// bump+drop per hop on every property access.
     #[inline(always)]
-    fn try_ic_get(
+    pub(crate) fn try_ic_get(
         &self,
         o: &Gc,
         name: &Rc<str>,
@@ -4451,12 +4499,16 @@ impl Interp {
         // through one access site — miss fewer ways constantly): probe all, then the global
         // stub cache (unbounded polymorphism), then re-derive into way 1 with the older ways
         // demoted.
+        let shape = unsafe { (*head).borrow().props.shape() };
         for k in 0..crate::bytecode::PROP_IC_WAYS {
-            if let Some(v) = self.ic_shape_probe(head, name, self.ic_way(cache, k).get(), false, false) {
+            let way = self.ic_way(cache, k).get();
+            if way.recv_shape != shape {
+                continue;
+            }
+            if let Some(v) = self.ic_shape_probe(head, name, way, false, false) {
                 return Some(v);
             }
         }
-        let shape = unsafe { (*head).borrow().props.shape() };
         let cached = self.stub_cache.borrow().get_field(shape, name);
         if let Some(st) = cached {
             if let Some(v) = self.ic_shape_probe(head, name, st, false, false) {
@@ -5374,6 +5426,10 @@ impl Interp {
                             && self.ta_meta_intrinsic(&o.borrow(), k)
                     });
                     if let Some(k) = meta {
+                        if k == 0 {
+                            // The next read finds it there (see `plain_length`).
+                            crate::builtins::typedarray::win_fill(self, &o);
+                        }
                         let cur = self.ta_len(&info);
                         return Ok(match k {
                             0 => Value::Num(cur.unwrap_or(0) as f64),
@@ -5579,7 +5635,7 @@ impl Interp {
     /// equal to `null` and `undefined` (HTML's `document.all`).
     pub fn mark_html_dda(&mut self, value: &Value) {
         if let Value::Obj(object) = value {
-            object.borrow().ic_plain.set(false);
+            object.borrow().unplain();
             #[cfg(feature = "compiler")]
             crate::bytecode::shared::HTML_DDA.store(true, std::sync::atomic::Ordering::Relaxed);
             self.html_dda.retain(|d| d.strong_count() > 0);
@@ -6249,7 +6305,6 @@ impl Interp {
         for slot in &self.ta_cache {
             slot.set(Default::default());
         }
-        crate::builtins::typedarray::win_clear();
     }
 
     /// Read the current element count, or `None` for a detached or out-of-bounds view.
@@ -6553,6 +6608,7 @@ impl Interp {
         }
         self.poll_interrupt()?;
         self.check_heap(0)?;
+        self.release_dead();
         // Scope churn is tracked separately: call-heavy code can retire millions of scopes while
         // allocating few objects, and each dead weak registry entry pins its allocation.
         if scope_registry_len() > self.scope_gc_next {
@@ -6802,6 +6858,40 @@ impl Interp {
     /// Pin `o` for the lifetime of its side-table entries (see `gc_pins`).
     pub(crate) fn gc_pin(&mut self, o: &Gc) {
         self.gc_pins.insert(Gc::as_ptr(o) as usize, o.clone());
+    }
+
+    /// Tie the side-table entries of `o` to it: they go when it dies. For a table that holds what `o`
+    /// refers to, and an object that nothing uses by its address alone.
+    pub(crate) fn gc_track(&mut self, o: &Gc) {
+        self.release_dead();
+        self.gc_tracked.insert(Gc::as_ptr(o) as usize, Gc::downgrade(o));
+    }
+
+    /// The object with side-table entries at address `p`.
+    pub(crate) fn side_object(&self, p: usize) -> Option<Gc> {
+        self.gc_tracked.get(&p).and_then(crate::value::WeakGc::upgrade).or_else(|| self.gc_pins.get(&p).cloned())
+    }
+
+    /// Take out the side-table entries of the tracked objects that died.
+    #[inline(always)]
+    pub(crate) fn release_dead(&mut self) {
+        if crate::value::any_died() {
+            self.release_died();
+        }
+    }
+
+    #[cold]
+    fn release_died(&mut self) {
+        let mut views = false;
+        while let Some(p) = crate::value::take_died() {
+            if self.gc_tracked.get(&p).is_some_and(|w| w.strong_count() == 0) {
+                views |= self.typed_arrays.contains_key(&p);
+                self.forget_object(p);
+            }
+        }
+        if views {
+            self.ta_cache_clear();
+        }
     }
 
     /// A regex-ready view of `s`, cached by string identity: repeated exec/replace/split over the
@@ -7241,7 +7331,8 @@ impl Interp {
             | Callable::Promise(_)
             | Callable::SplitView(_)
             | Callable::Cell(_)
-            | Callable::Iterator(_) => {
+            | Callable::Iterator(_)
+            | Callable::View(_) => {
                 Err(self.throw("TypeError", "value is not a function"))
             }
             Callable::Native(_) | Callable::NativeData(_) => self
@@ -9070,6 +9161,7 @@ impl Interp {
             | Callable::SplitView(_)
             | Callable::Cell(_)
             | Callable::Iterator(_)
+            | Callable::View(_)
             | Callable::Resolver(..)
             | Callable::WrappedShadow(_)
             | Callable::WrappedCross(_)
@@ -9767,17 +9859,17 @@ impl Default for Interp {
 }
 
 /// [`Interp::str_key_ic`]'s way count (a power of two) and shape multiplier: way
-/// `((shape * STR_KEY_MIX) >> 48 ^ key >> 4) % STR_KEY_IC_LEN`, which the optimizing tier
+/// `((shape * STR_KEY_MIX) >> 48 ^ key >> 4) % STR_KEY_IC_LEN`, which native code
 /// computes inline too.
 #[cfg(feature = "compiler")]
-pub(crate) const STR_KEY_IC_LEN: usize = 512;
+pub(crate) const STR_KEY_IC_LEN: usize = 2048;
 #[cfg(feature = "compiler")]
 pub(crate) const STR_KEY_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 #[cfg(feature = "compiler")]
 const _: () = assert!(STR_KEY_IC_LEN.is_power_of_two());
 
 /// One way of [`StrKeyIc`]: own non-index `key` sits at entry `slot` of every object of
-/// `shape`. `keep` holds the key alive, so its address (the identity compared) is never reused
+/// `shape`, or none of them has it ([`StrKeyMemo::ABSENT`]). `keep` holds the key alive, so its address (the identity compared) is never reused
 /// while memoized; an empty way has a null `key`.
 #[cfg(feature = "compiler")]
 #[repr(C)]
@@ -9788,8 +9880,13 @@ pub(crate) struct StrKeyMemo {
     keep: Option<crate::lstr::LStr>,
 }
 
+#[cfg(feature = "compiler")]
+impl StrKeyMemo {
+    pub(crate) const ABSENT: u32 = u32::MAX;
+}
+
 /// [`Interp::fast_get_str`]'s direct-mapped memo of own-property slots by (shape id, key
-/// string identity). The ways never move, so the optimizing tier probes them in place.
+/// string identity). The ways never move, so native code probes them in place.
 #[cfg(feature = "compiler")]
 pub(crate) struct StrKeyIc {
     pub(crate) ways: *mut StrKeyMemo,

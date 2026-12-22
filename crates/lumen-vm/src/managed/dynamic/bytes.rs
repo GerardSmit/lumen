@@ -12,7 +12,8 @@ impl Context {
         let payload = v.payload()?;
         let guard = payload.try_borrow().ok()?;
         match &guard.kind {
-            Kind::Dynamic(Object::Frozen(b) | Object::Bytes(b)) => Some(f(b)),
+            Kind::Dynamic(Object::Frozen(b)) => Some(f(b)),
+            Kind::Dynamic(Object::Bytes(b)) => Some(f(b)),
             _ => None,
         }
     }
@@ -31,7 +32,7 @@ impl Context {
 
     /// New bytes of the same kind (changeable or not) as `like`.
     pub(super) fn new_like(&self, like: &Value, bytes: Vec<u8>) -> Res<Value> {
-        if self.bytes_mutable(like) == Some(true) { self.object(Object::Bytes(bytes)) } else { self.new_frozen(bytes) }
+        if self.bytes_mutable(like) == Some(true) { self.object(Object::Bytes(bytes.into())) } else { self.new_frozen(bytes) }
     }
 
     /// `on[key] = value` for changeable bytes. None when `on` is not such bytes.

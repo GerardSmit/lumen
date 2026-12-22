@@ -305,6 +305,16 @@ impl ByteStore {
         self.flags.get() & READONLY != 0
     }
 
+    /// The owner took the store away from its other users (until [`give_back`](Self::give_back)):
+    /// it is not quiet meanwhile.
+    pub fn set_aside(&self) {
+        self.lends.set(self.lends.get() + 1);
+    }
+
+    pub fn give_back(&self) {
+        self.lends.set(self.lends.get() - 1);
+    }
+
     /// Whether the bytes can be read in place through [`as_ptr_ro`](Self::as_ptr_ro): no
     /// exclusive guard and no lend is live, so reading cannot alias or move them.
     #[inline(always)]

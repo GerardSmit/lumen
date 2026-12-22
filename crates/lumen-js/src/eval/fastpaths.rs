@@ -613,12 +613,10 @@ impl Interp {
         Some(out)
     }
 
-    /// CopyDataProperties(target, source, []) into a still-empty ordinary `target` from an
-    /// ordinary `source` whose own properties are all plain enumerable data properties under
-    /// named keys: the copy is exactly `source`'s shape with its values (the same keys, order and
-    /// `{writable, enumerable, configurable}` attributes CreateDataProperty gives). Returns
-    /// `false` (nothing touched) when the gates don't hold.
-    pub(crate) fn copy_data_props_fast(&self, target: &Gc, source: &Gc) -> bool {
+    /// CopyDataProperties(target, source, excluded) between ordinary objects, when all properties of
+    /// `source` are plain data properties under names. `false`: some may be left to copy, by the
+    /// general way from the start.
+    pub(crate) fn copy_data_props_fast<K: AsRef<str>>(&self, target: &Gc, source: &Gc, excluded: &[K]) -> bool {
         if Gc::ptr_eq(target, source) {
             return false;
         }
@@ -631,37 +629,30 @@ impl Interp {
         let Ok(mut tb) = target.try_borrow_mut() else {
             return false;
         };
-        if !tb.ic_plain.get()
-            || !tb.extensible
-            || !matches!(tb.exotic, Exotic::None)
-            || tb.props.shape() != 0
-            || tb.props.values().next().is_some()
-            || !tb.props.can_instantiate_inline()
-        {
+        if !tb.ic_plain.get() || !tb.extensible || !matches!(tb.exotic, Exotic::None) {
             return false;
         }
-        if !sb.props.can_instantiate_inline() || has_elements(&sb.props) {
-            return false;
-        }
-        let mut n = 0usize;
-        for (k, p) in sb.props.iter_named() {
-            if p.accessor()
-                || !p.enumerable()
-                || !p.writable()
-                || !p.configurable()
-                || Interp::is_private_key(k)
-                || crate::value::canonical_index(k).is_some()
-            {
+        if tb.props.is_blank() {
+            let Some(copy) = sb.props.plain_copy(excluded) else {
                 return false;
-            }
-            n += 1;
+            };
+            tb.props = copy;
+            return true;
         }
-        let values: Vec<Value> = sb.props.iter_named().map(|(_, p)| p.value()).collect();
-        if values.len() != n {
+        excluded.is_empty() && sb.props.all_plain() && sb.props.iter_named().all(|(k, p)| tb.props.define_plain(k, &p.value()))
+    }
+
+    /// CreateDataProperty(`on`, `key`, `value`) for an ordinary object, whose property of that name is
+    /// a plain one if there is any. `false`: nothing is done.
+    pub(crate) fn define_plain(&self, on: &Gc, key: &str, value: &Value) -> bool {
+        // (Private names and hooks start with `#`.)
+        if key.starts_with('#') || Gc::ptr_eq(on, &self.global) {
             return false;
         }
-        tb.props = sb.props.instantiate_plain(values.into_iter());
-        true
+        let Ok(mut b) = on.try_borrow_mut() else {
+            return false;
+        };
+        b.ic_plain.get() && b.extensible && matches!(b.exotic, Exotic::None) && b.props.define_plain(key, value)
     }
 
     /// `Object.assign(target, source)` for an empty `target` as [`copy_data_props_fast`] does it,
@@ -674,6 +665,9 @@ impl Interp {
             let (Ok(tb), Ok(sb)) = (target.try_borrow(), source.try_borrow()) else {
                 return false;
             };
+            if !tb.props.is_blank() {
+                return false;
+            }
             let mut cur = tb.proto.clone();
             let mut depth = 0;
             while let Some(p) = cur {
@@ -697,7 +691,7 @@ impl Interp {
                 cur = pb.proto.clone();
             }
         }
-        self.copy_data_props_fast(target, source)
+        self.copy_data_props_fast::<&str>(target, source, &[])
     }
 
     /// A fresh RegExp object for the compiled `re`: its only own property is `lastIndex` (0,

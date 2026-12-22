@@ -6,6 +6,8 @@ use super::Interp;
 use crate::eval::fastpaths::SlotCache;
 use crate::value::{Exotic, Gc, Object, Value};
 use std::cell::{Cell, RefCell};
+#[cfg(feature = "jit")]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The meta keys, in the index order the guard takes.
 pub(crate) const TA_META_KEYS: [&str; 4] = ["length", "byteLength", "byteOffset", "buffer"];
@@ -31,7 +33,38 @@ pub(crate) struct TaMetaCaches {
     own: [SlotCache; 4],
     /// Per key, per prototype level: where (or whether) the key lives under that level's shape.
     slots: [[SlotCache; DEPTH]; 4],
+    /// All that were given out: compiled code and the element window name them by address.
+    #[cfg(feature = "jit")]
+    proofs: RefCell<Vec<KeptProof>>,
 }
+
+/// What shows compiled code that `length` of a TypedArray without own properties is its element
+/// count: that it has the prototype `proto`, and that both flags read 1.
+#[cfg(feature = "jit")]
+#[repr(C)]
+pub(crate) struct LengthProof {
+    pub(crate) proto: usize,
+    /// Of `proto`, which has no `length`, and of its prototype, which has the intrinsic accessor
+    /// (see `Gc::watch`).
+    pub(crate) same: [*const AtomicU32; 2],
+}
+
+// SAFETY: only addresses, which are read where the objects live.
+#[cfg(feature = "jit")]
+unsafe impl Sync for LengthProof {}
+
+#[cfg(feature = "jit")]
+struct KeptProof {
+    proof: Box<LengthProof>,
+    flags: [std::sync::Arc<AtomicU32>; 2],
+    _protos: [Gc; 2],
+}
+
+/// The proof no TypedArray has.
+#[cfg(feature = "jit")]
+pub(crate) static NO_PROOF: LengthProof = LengthProof { proto: 1, same: [&ENDED, &ENDED] };
+#[cfg(feature = "jit")]
+static ENDED: AtomicU32 = AtomicU32::new(0);
 
 impl Interp {
     /// The index of `key` in [`TA_META_KEYS`].
@@ -73,6 +106,54 @@ impl Interp {
             cur = b.proto.as_ref();
         }
         false
+    }
+
+    /// [`LengthProof`] of the TypedArray `ta`, [`NO_PROOF`] if there is none.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ta_length_proof(&self, ta: &Object) -> *const LengthProof {
+        self.find_length_proof(ta).unwrap_or(&NO_PROOF)
+    }
+
+    #[cfg(feature = "jit")]
+    fn find_length_proof(&self, ta: &Object) -> Option<*const LengthProof> {
+        let first = ta.proto.as_ref()?;
+        let mut proofs = self.ta_meta.proofs.borrow_mut();
+        let holds = |p: &&KeptProof| p.proof.proto == Gc::as_ptr(first) as usize && p.flags.iter().all(|f| f.load(Ordering::Relaxed) == 1);
+        if let Some(p) = proofs.iter().rev().find(holds) {
+            return Some(&*p.proof);
+        }
+        let second = {
+            let b = first.try_borrow().ok()?;
+            if b.props.slot_of(TA_META_KEYS[0]).is_some() {
+                return None;
+            }
+            b.proto.clone()?
+        };
+        if second.try_borrow().ok()?.props.slot_of(TA_META_KEYS[0]).is_none() || !self.ta_meta_intrinsic(ta, 0) {
+            return None;
+        }
+        let flags = [first.watch()?, second.watch()?];
+        let proof = Box::new(LengthProof {
+            proto: Gc::as_ptr(first) as usize,
+            same: [flags[0].as_ptr(), flags[1].as_ptr()].map(|p| p as *const AtomicU32),
+        });
+        let at: *const LengthProof = &*proof;
+        proofs.push(KeptProof { proof, flags, _protos: [first.clone(), second] });
+        Some(at)
+    }
+
+    /// `length` of the Array or TypedArray `o` where nothing on the way of the read can run code.
+    pub(crate) fn plain_length(&self, o: &Gc) -> Option<Value> {
+        // SAFETY: pure reads; nothing below can borrow mutably.
+        let b = unsafe { o.try_borrow_unguarded() }.ok()?;
+        match b.exotic {
+            Exotic::Array if b.ic_plain.get() => b.props.length_property().filter(|p| !p.accessor()).map(|p| p.value()),
+            Exotic::None if !b.ic_plain.get() => {
+                let n = crate::builtins::typedarray::win_len(o)?;
+                self.ta_meta_intrinsic(b, 0).then_some(Value::Num(n as f64))
+            }
+            _ => None,
+        }
     }
 
     /// Whether `g` is the current realm's intrinsic getter for meta key `k`.

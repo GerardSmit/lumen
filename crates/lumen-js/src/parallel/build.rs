@@ -248,7 +248,7 @@ impl Builder {
                     return Ok(Value::Obj(copied));
                 }
                 if self.structured
-                    && (!matches!(object.borrow().call, crate::value::Callable::None)
+                    && (!matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_))
                         || interp.class_info.contains_key(&pointer))
                 {
                     return Err(interp.make_error("DataCloneError", "unsupported object"));
@@ -256,7 +256,7 @@ impl Builder {
                 if interp.proxies.contains_key(&pointer)
                     || (!matches!(
                         object.borrow().call,
-                        crate::value::Callable::None | crate::value::Callable::User(_)
+                        crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::User(_)
                     ) && !(self.class_objects.contains(&pointer)
                             && matches!(
                                 object.borrow().call,
@@ -392,7 +392,7 @@ impl Builder {
                 }
                 if self.class_objects.contains(&pointer)
                     && (interp.class_info.contains_key(&pointer)
-                        || matches!(object.borrow().call, crate::value::Callable::None))
+                        || matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_)))
                 {
                     self.copy_class_prototype(interp, object, &copied, depth + 1)?;
                 }
@@ -411,7 +411,7 @@ impl Builder {
             return Ok(Intrinsic::Function);
         }
         if self.class_objects.contains(&pointer)
-            && matches!(object.borrow().call, crate::value::Callable::None)
+            && matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_))
         {
             return Ok(Intrinsic::Object);
         }
@@ -729,10 +729,10 @@ impl Builder {
             info.buffer = Gc::as_ptr(buffer.as_obj().unwrap()) as usize;
             self.parcel.side.typed.insert(target_pointer, info);
             self.parcel.side.ta_buffer.insert(target_pointer, buffer);
-            target.borrow().ic_plain.set(false);
+            target.borrow().unplain();
         }
         if let Some((buffer, offset, length, track)) = interp.data_views.get(&pointer).copied() {
-            let buffer = Value::Obj(interp.gc_pins[&buffer].clone());
+            let buffer = Value::Obj(interp.side_object(buffer).expect("a view holds its buffer"));
             let buffer = self.copy(interp, &buffer, depth + 1)?;
             self.parcel.side.views.insert(
                 target_pointer,

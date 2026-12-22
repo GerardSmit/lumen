@@ -205,7 +205,7 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
             return Err(i.make_error("RangeError", "SharedArrayBuffer allocation too large"));
         }
         let bp = Gc::as_ptr(&obj) as usize;
-        i.gc_pin(&obj);
+        i.gc_track(&obj);
         let store = match max {
             Some(max) => ByteStore::metadata_only(len).with_max_len(max as usize),
             None => ByteStore::metadata_only(len),
@@ -335,7 +335,7 @@ pub(crate) fn array_buffer_from_vec(i: &mut Interp, bytes: Vec<u8>) -> Value {
 pub(crate) fn array_buffer_from_store(i: &mut Interp, store: StoreSlot) -> (Value, usize) {
     let obj = Object::new(i.extra_protos.get("ArrayBuffer").cloned());
     let p = Gc::as_ptr(&obj) as usize;
-    i.gc_pin(&obj);
+    i.gc_track(&obj);
     // byteLength/detached derive from the side table; only max/resizable need stored slots, hidden
     // behind NUL-prefixed keys and surfaced through prototype accessor getters.
     let max = (store.max_len() as u64).min(9007199254740991);
@@ -346,6 +346,8 @@ pub(crate) fn array_buffer_from_store(i: &mut Interp, store: StoreSlot) -> (Valu
 }
 
 fn make_array_buffer(i: &mut Interp, byte_len: usize) -> (Value, usize) {
+    // (What the last one held may serve this one.)
+    i.release_dead();
     array_buffer_from_store(i, ByteStore::zeroed(byte_len).into())
 }
 
@@ -634,7 +636,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         }
         let len = n as usize;
         let p = Gc::as_ptr(&obj) as usize;
-        i.gc_pin(&obj);
+        i.gc_track(&obj);
         i.array_buffers
             .insert(p, new_store(len, max.map(|m| m as usize)).into());
         set_internal(
@@ -822,21 +824,14 @@ fn ta_sort_compare(
 /// A stable merge sort that propagates a throwing comparefn.
 fn ta_merge_sort(
     i: &mut Interp,
-    vals: &mut [Value],
+    vals: &mut Vec<Value>,
     cmp: &Value,
     is_bigint: bool,
 ) -> Result<(), Value> {
-    let mut prepared = cmp
-        .is_callable()
-        .then(|| crate::bytecode::PreparedCall::new(i, cmp.clone(), Value::Undefined));
-    let result = lumen_common::sort::try_sort_by(vals, |a, b| match &mut prepared {
-        Some(f) => ab(f.greater(i, a, b)),
-        None => Ok(ta_sort_compare(i, a, b, cmp, is_bigint)? > 0),
-    });
-    if let Some(f) = prepared {
-        f.finish(i);
+    if cmp.is_callable() {
+        return super::array_fast::sort_by_callback(i, vals, cmp);
     }
-    result
+    lumen_common::sort::try_sort_by(vals, |a, b| Ok(ta_sort_compare(i, a, b, cmp, is_bigint)? > 0))
 }
 
 /// ToIntegerOrInfinity then clamp to a relative index in `[0, len]` (negatives count from the end).
@@ -1677,8 +1672,8 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
     };
     let obj = Object::new(proto);
     let p = Gc::as_ptr(&obj) as usize;
-    i.gc_pin(&obj);
-    obj.borrow().ic_plain.set(false);
+    i.gc_track(&obj);
+    obj.borrow().unplain();
     i.typed_arrays.insert(
         p,
         TaInfo {
@@ -1694,6 +1689,10 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
     // is kept in a side table, and BYTES_PER_ELEMENT lives on the prototype.
     let _ = es;
     i.ta_buffer.insert(p, buf_val);
+    // A view that owns its memory is about to be indexed: compiled loops look it up on entry.
+    if args.first().and_then(map_ptr) != Some(buf_ptr) {
+        win_fill(i, &obj);
+    }
     Ok(Value::Obj(obj))
 }
 
@@ -2323,25 +2322,20 @@ fn ta_from(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> 
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
-// Element window: a small direct-mapped table of the TypedArrays read and written by index, so an
-// element access is a table hit and a bounds check instead of two hash lookups. Compiled code
-// reads the same table (`bytecode::shared::emit::layout`), so its layout is `repr(C)` and the
-// table lives at a fixed address per thread.
+// What a TypedArray remembers of its elements: the object of a view read or written by index holds
+// a record of it (`Callable::View`), so an element access is a bounds check instead of two hash
+// lookups. Compiled code reads the same record (`bytecode::shared::emit::layout`).
 //
-// An entry names the view (`obj`), the shared store of its buffer, the byte range the view needs
+// A record names the shared store of the view's buffer, the byte range the view needs
 // (`off..end`), its element count and kind. The store's own length, borrow state and lends are
-// checked on every access, so a resize, detach or lent buffer never needs an invalidation; the
-// table is cleared whenever a `typed_arrays` / `array_buffers` entry changes identity (see
-// `Interp::ta_cache_clear`). Length-tracking views, shared buffers and BigInt / Float16 kinds are
-// never entered.
+// checked on every access, so a resize, detach or lent buffer never needs an invalidation; when a
+// `typed_arrays` / `array_buffers` entry changes identity the records of its views go
+// (`win_forget`, `win_forget_buffer`). Length-tracking views, shared buffers and BigInt / Float16
+// kinds have none.
 // ---------------------------------------------------------------------------------------------
 
-pub(crate) const TA_WIN_SLOTS: usize = 16;
-
-#[repr(C, align(64))]
-pub(crate) struct TaWin {
-    /// The view's object pointer; 0 for an empty entry.
-    pub(crate) obj: usize,
+#[derive(Clone)]
+pub struct TaWin {
     pub(crate) store: *const ByteStore,
     /// Byte offset of element 0 in the store.
     pub(crate) off: usize,
@@ -2353,35 +2347,58 @@ pub(crate) struct TaWin {
     #[allow(dead_code)]
     pub(crate) code: u8,
     kind: crate::value::TaKind,
+    /// Whether `length` is `len` (read by compiled code).
+    #[cfg(feature = "jit")]
+    pub(crate) proof: *const crate::interpreter::ta_meta::LengthProof,
     /// Keeps `store` alive.
-    owner: Option<std::rc::Rc<ByteStore>>,
+    _owner: std::rc::Rc<ByteStore>,
 }
 
 impl TaWin {
-    const EMPTY: TaWin = TaWin {
-        obj: 0,
-        store: std::ptr::null(),
-        off: 0,
-        end: 0,
-        len: 0,
-        code: 0,
-        kind: crate::value::TaKind::U8,
-        owner: None,
-    };
+    /// A record of no elements.
+    #[cfg(feature = "jit")]
+    pub(crate) fn empty() -> TaWin {
+        let owner = std::rc::Rc::new(ByteStore::new(Vec::new()));
+        TaWin {
+            store: std::rc::Rc::as_ptr(&owner),
+            off: 0,
+            end: 0,
+            len: 0,
+            code: 0,
+            kind: crate::value::TaKind::U8,
+            proof: &crate::interpreter::ta_meta::NO_PROOF,
+            _owner: owner,
+        }
+    }
 }
 
-thread_local! {
-    static TA_WIN: std::cell::UnsafeCell<[TaWin; TA_WIN_SLOTS]> =
-        const { std::cell::UnsafeCell::new([const { TaWin::EMPTY }; TA_WIN_SLOTS]) };
-}
-
-/// The entry an object pointer maps to.
+/// `f` of the record of the view `o`, if it has one.
 #[inline(always)]
-pub(crate) fn win_slot(obj: usize) -> usize {
-    ((obj >> 4) ^ (obj >> 8)) & (TA_WIN_SLOTS - 1)
+fn win_with<R>(o: &Gc, f: impl FnOnce(&TaWin) -> Option<R>) -> Option<R> {
+    // SAFETY: `f` only reads and writes elements, which borrows no object.
+    match unsafe { &o.try_borrow_unguarded().ok()?.call } {
+        Callable::View(w) => f(w),
+        _ => None,
+    }
 }
 
-/// The element kinds the window serves, numbered for compiled code; `None` for the others.
+/// Drop the record of `o`: what it views, or where, changed.
+pub(crate) fn win_forget(o: &Gc) {
+    if matches!(o.borrow().call, Callable::View(_)) {
+        o.borrow_mut().call = Callable::None;
+    }
+}
+
+/// Drop the records of the views of the buffer at `buffer`.
+pub(crate) fn win_forget_buffer(i: &Interp, buffer: usize) {
+    for (&view, _) in i.typed_arrays.iter().filter(|(_, info)| info.buffer == buffer) {
+        if let Some(o) = i.side_object(view) {
+            win_forget(&o);
+        }
+    }
+}
+
+/// The element kinds that have records, numbered for compiled code; `None` for the others.
 pub(crate) fn win_code(kind: crate::value::TaKind) -> Option<u8> {
     use crate::value::TaKind as K;
     Some(match kind {
@@ -2398,53 +2415,15 @@ pub(crate) fn win_code(kind: crate::value::TaKind) -> Option<u8> {
     })
 }
 
-/// The address of the first entry, for compiled code.
-#[cfg(feature = "jit")]
-pub(crate) fn win_addr() -> usize {
-    TA_WIN.with(|w| w.get() as usize)
-}
-
-/// Empty the table (the owners of its entries are released).
-pub(crate) fn win_clear() {
-    let _ = TA_WIN.try_with(|w| {
-        // SAFETY: the table is only touched from this thread by the functions of this section,
-        // and none of them runs while another holds a reference into it.
-        let w = unsafe { &mut *w.get() };
-        for e in w.iter_mut() {
-            *e = TaWin::EMPTY;
-        }
-    });
-}
-
-/// Clears the table when the interpreter that owns it is created or dropped, so entries of a
-/// finished interpreter never match an object of the next one on this thread.
-pub(crate) struct WinGuard;
-
-impl Default for WinGuard {
-    fn default() -> WinGuard {
-        win_clear();
-        WinGuard
-    }
-}
-
-impl Drop for WinGuard {
-    fn drop(&mut self) {
-        win_clear();
-    }
-}
-
-/// `o[idx]` for a cached view and an index below its length: the element as a Number. `None`
-/// when `o` is not cached or the store is not quietly readable (take the generic path).
+/// `o[idx]` for a view with a record and an index below its length: the element as a Number. `None`
+/// when `o` has none or the store is not quietly readable (take the generic path).
 #[inline]
 pub(crate) fn win_get(o: &Gc, idx: usize) -> Option<Value> {
-    let p = Gc::as_ptr(o) as usize;
-    TA_WIN.with(|w| {
-        // SAFETY: see `win_clear`.
-        let e = unsafe { &(*w.get())[win_slot(p)] };
-        if e.obj != p || idx >= e.len {
+    win_with(o, |e| {
+        if idx >= e.len {
             return None;
         }
-        // SAFETY: a live entry's `owner` keeps the store alive.
+        // SAFETY: the record keeps the store alive.
         let st = unsafe { &*e.store };
         if st.len() < e.end || !st.quiet_for_read() {
             return None;
@@ -2457,22 +2436,58 @@ pub(crate) fn win_get(o: &Gc, idx: usize) -> Option<Value> {
     })
 }
 
-/// `o[idx] = n` for a cached view and an index below its length, converting `n` as the element
-/// kind does. `false` (nothing written) when `o` is not cached or the store is not quietly
+/// Whether the record of the view `o` is of elements numbered `code`.
+#[cfg(feature = "jit")]
+pub(crate) fn win_is(o: &Gc, code: u32) -> bool {
+    win_with(o, |e| (u32::from(e.code) == code).then_some(())).is_some()
+}
+
+/// `o[n]` of a view with a record for any number: an index it does not have reads `undefined`.
+#[cfg(feature = "jit")]
+pub(crate) fn win_read(o: &Gc, n: f64) -> Option<Value> {
+    let len = win_len(o)?;
+    if n >= 0.0 && n < len as f64 && n.fract() == 0.0 { win_get(o, n as usize) } else { Some(Value::Undefined) }
+}
+
+/// The address `n` is to be stored at for `o[n] = …` of a view with a record of elements numbered `code`,
+/// one nobody reads for an index the view does not have.
+#[cfg(feature = "jit")]
+pub(crate) fn win_at(o: &Gc, n: f64, code: u32) -> Option<*mut u8> {
+    thread_local!(static UNREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    win_with(o, |e| {
+        // SAFETY: the record keeps the store alive.
+        let st = unsafe { &*e.store };
+        if u32::from(e.code) != code || st.len() < e.end || !st.quiet_for_write() {
+            return None;
+        }
+        if !(n >= 0.0 && n < e.len as f64 && n.fract() == 0.0) {
+            return UNREAD.try_with(|c| c.as_ptr().cast()).ok();
+        }
+        // SAFETY: as in `win_set`.
+        Some(unsafe { st.as_ptr_ro().cast_mut().add(e.off + n as usize * e.kind.elsize()) })
+    })
+}
+
+/// The element count of a view with a record whose store still has all of them.
+#[inline]
+pub(crate) fn win_len(o: &Gc) -> Option<usize> {
+    // SAFETY: the record keeps the store alive.
+    win_with(o, |e| (unsafe { &*e.store }.len() >= e.end).then_some(e.len))
+}
+
+/// `o[idx] = n` for a view with a record and an index below its length, converting `n` as the element
+/// kind does. `false` (nothing written) when `o` has none or the store is not quietly
 /// writable.
 #[inline]
 pub(crate) fn win_set(o: &Gc, idx: usize, n: f64) -> bool {
-    let p = Gc::as_ptr(o) as usize;
-    TA_WIN.with(|w| {
-        // SAFETY: see `win_clear`.
-        let e = unsafe { &(*w.get())[win_slot(p)] };
-        if e.obj != p || idx >= e.len {
-            return false;
+    win_with(o, |e| {
+        if idx >= e.len {
+            return None;
         }
         // SAFETY: see `win_get`.
         let st = unsafe { &*e.store };
         if st.len() < e.end || !st.quiet_for_write() {
-            return false;
+            return None;
         }
         let es = e.kind.elsize();
         // SAFETY: as in `win_get`, and `quiet_for_write` means no guard, lend or snapshot aliases
@@ -2481,16 +2496,16 @@ pub(crate) fn win_set(o: &Gc, idx: usize, n: f64) -> bool {
             std::slice::from_raw_parts_mut(st.as_ptr_ro().cast_mut().add(e.off + idx * es), es)
         };
         e.kind.write(n, b);
-        true
+        Some(())
     })
+    .is_some()
 }
 
-/// Enter the view `o` into the window when it qualifies (see the section comment); `true` when
-/// it is there afterwards.
+/// Give the view `o` its record when it qualifies (see the section comment); `true` when it has
+/// one afterwards.
 pub(crate) fn win_fill(i: &mut Interp, o: &Gc) -> bool {
     let p = Gc::as_ptr(o) as usize;
-    // SAFETY: see `win_clear`.
-    if TA_WIN.with(|w| unsafe { (*w.get())[win_slot(p)].obj == p }) {
+    if win_with(o, |_| Some(())).is_some() {
         return true;
     }
     let Some(info) = i.typed_arrays.get(&p).copied() else {
@@ -2516,19 +2531,23 @@ pub(crate) fn win_fill(i: &mut Interp, o: &Gc) -> bool {
     // Compiled code writes through the pointer without telling the store, so it must never be
     // shared as a snapshot afterwards.
     let _ = rc.as_ptr_escaping();
-    let entry = TaWin {
-        obj: p,
+    #[cfg(feature = "jit")]
+    let proof = i.ta_length_proof(&o.borrow());
+    let record = TaWin {
+        #[cfg(feature = "jit")]
+        proof,
         store: std::rc::Rc::as_ptr(&rc),
         off: info.offset,
         end,
         len: info.len,
         code,
         kind: info.kind,
-        owner: Some(rc),
+        _owner: rc,
     };
-    TA_WIN.with(|w| {
-        // SAFETY: see `win_clear`.
-        unsafe { (*w.get())[win_slot(p)] = entry };
-    });
+    let Ok(mut b) = o.try_borrow_mut() else { return false };
+    if !matches!(b.call, Callable::None) {
+        return false;
+    }
+    b.call = Callable::View(Box::new(record));
     true
 }

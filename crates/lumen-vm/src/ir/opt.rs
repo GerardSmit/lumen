@@ -88,7 +88,7 @@ impl Known {
 }
 
 fn known_const(c: &Const) -> bool {
-    matches!(c, Const::Nil | Const::Null | Const::Bool(_) | Const::Int(_) | Const::Int32(_) | Const::Num(_) | Const::Text(_))
+    matches!(c, Const::Nil | Const::Null | Const::Bool(_) | Const::Int(_) | Const::Int32(_) | Const::Num(_) | Const::Float32(_) | Const::Text(_))
 }
 
 fn numeric(c: &Const) -> bool { matches!(c, Const::Int(_) | Const::Int32(_) | Const::Num(_)) }
@@ -143,14 +143,18 @@ fn fold(op: &Op, rules: Rules, consts: &BTreeMap<Reg, Const>, ty: &dyn Fn(Reg) -
                 _ => return None,
             },
         },
-        Op::Invert { dst, src } if !rules.has(Rules::UNSIGNED_BITS) => Op::Const {
-            dst: *dst,
-            value: match c(src)? {
-                Const::Int(n) => Const::Int(!*n),
-                Const::Int32(n) => Const::Int32(!*n),
-                _ => return None,
-            },
-        },
+        Op::Invert { dst, src } => {
+            let input = c(src)?;
+            let value = match infer::invert_type(rules, infer::const_type(input)?)? {
+                Type::Num => Const::Num(rules.invert_number(input.bit_number()?)),
+                _ => match input {
+                    Const::Int(n) => Const::Int(!*n),
+                    Const::Int32(n) => Const::Int32(!*n),
+                    _ => return None,
+                },
+            };
+            Op::Const { dst: *dst, value }
+        }
         Op::Truth { dst, src, negate } => match c(src) {
             Some(k) => Op::Const { dst: *dst, value: Const::Bool(truth(rules, k)? != *negate) },
             None if !*negate && ty(*src) == Type::Bool => Op::Copy { dst: *dst, src: *src },
@@ -194,31 +198,36 @@ fn increment(dst: Reg, op: Arith, lhs: Reg, rhs: &Operand, lhs_type: Type) -> Op
     Some(Op::Increment { dst, src: lhs, by })
 }
 
-fn fold_binary(rules: Rules, op: Arith, x: &Const, y: &Const) -> Option<Const> {
+/// The result of `op` on two constants, when it is one whatever runs around it.
+pub fn fold_binary(rules: Rules, op: Arith, x: &Const, y: &Const) -> Option<Const> {
     const EXACT: u64 = 1 << 53;
     let float = |c: &Const| match c {
         Const::Num(n) => Some(*n),
         Const::Int(n) if n.unsigned_abs() <= EXACT => Some(*n as f64),
         _ => None,
     };
-    let bits = !rules.has(Rules::UNSIGNED_BITS);
+    if op.number().is_none() {
+        if rules.number_bits() {
+            return rules.bitwise_number(op as u32, x.bit_number()?, y.bit_number()?).map(Const::Num);
+        }
+        if let (Const::Int32(a), Const::Int32(b)) = (x, y) {
+            return rules.bitwise_i32(op as u32, *a, *b).map(Const::Int32);
+        }
+    }
     match (x, y) {
         (Const::Int(a), Const::Int(b)) => Some(Const::Int(match op {
             Arith::Add => a.checked_add(*b)?,
             Arith::Sub => a.checked_sub(*b)?,
             Arith::Mul => a.checked_mul(*b)?,
-            Arith::And if bits => a & b,
-            Arith::Or if bits => a | b,
-            Arith::Xor if bits => a ^ b,
+            Arith::And => a & b,
+            Arith::Or => a | b,
+            Arith::Xor => a ^ b,
             _ => return None,
         })),
         (Const::Int32(a), Const::Int32(b)) => Some(Const::Int32(match op {
             Arith::Add => a.checked_add(*b)?,
             Arith::Sub => a.checked_sub(*b)?,
             Arith::Mul => a.checked_mul(*b)?,
-            Arith::And if bits => a & b,
-            Arith::Or if bits => a | b,
-            Arith::Xor if bits => a ^ b,
             _ => return None,
         })),
         (Const::Num(_) | Const::Int(_), Const::Num(_) | Const::Int(_)) => {
@@ -321,7 +330,11 @@ fn group(t: Type) -> u8 {
 
 fn pure_binary(rules: Rules, op: Arith, x: Type, y: Type) -> bool {
     let Some(n) = op.number() else {
-        return matches!(op, Arith::And | Arith::Or | Arith::Xor) && x == y && matches!(x, Type::Int | Type::Int32);
+        return match infer::bitwise_type(rules, x, y) {
+            Some(Type::Int) => matches!(op, Arith::And | Arith::Or | Arith::Xor),
+            Some(Type::Int32 | Type::Num) => !rules.checks_bit_rhs(),
+            _ => false,
+        };
     };
     match infer::arith_type(rules, n, x, y) {
         Some(Type::Num) => matches!(n, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
@@ -349,7 +362,7 @@ fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
             Type::Int | Type::Int32 => wraps(rules),
             _ => false,
         },
-        Op::Invert { src, .. } => matches!(ty(src), Type::Int | Type::Int32),
+        Op::Invert { src, .. } => infer::invert_type(rules, ty(src)).is_some(),
         Op::Compare { op: c, lhs, rhs, .. } => {
             let (x, y) = (ty(lhs), ty(rhs));
             *c == Compare::Same || plain(x) && plain(y) && (matches!(c, Compare::Eq | Compare::Ne | Compare::Strict) || group(x) == group(y))

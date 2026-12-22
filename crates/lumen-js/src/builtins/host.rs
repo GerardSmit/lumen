@@ -81,6 +81,7 @@ fn make_262(it: &mut Interp, realm_global: Option<Value>) -> Value {
                 .map(|(k, _)| *k)
                 .collect();
             i.ta_cache_clear();
+            super::typedarray::win_forget_buffer(i, p);
             for vp in views {
                 if let Some(info) = i.typed_arrays.get_mut(&vp) {
                     info.len = 0;

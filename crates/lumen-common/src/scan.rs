@@ -543,7 +543,7 @@ pub fn fill_pattern(bytes: &mut [u8], pattern: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    if pattern.len() == 1 {
+    if pattern[1..].iter().all(|&b| b == pattern[0]) {
         bytes.fill(pattern[0]);
         return;
     }
@@ -1096,6 +1096,19 @@ mod tests {
             assert!(!is_ascii_whitespace_only(text));
         }
     }
+    #[test]
+    fn fill_pattern_handles_repeated_bytes_and_partial_last_doublings() {
+        for pattern in [&[0xff][..], &[0xff; 4], &[1, 2], &[0, 0, 0, 128], &[3, 4, 3, 4, 5, 6, 5, 6]] {
+            let mut data = [42; 256];
+            for n in 0..31 {
+                let part = &mut data[1..1 + n * pattern.len()];
+                fill_pattern(part, pattern);
+                assert!(part.iter().enumerate().all(|(i, b)| *b == pattern[i % pattern.len()]));
+            }
+            assert_eq!((data[0], data[255]), (42, 42));
+        }
+    }
+
     #[test]
     fn scans_match_scalar_at_every_length_alignment_and_stop() {
         for offset in 0..16 {

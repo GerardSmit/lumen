@@ -325,6 +325,10 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     seg_offsets.push(seg_items.len() as u32);
     drop((seg_head, seg_tail, seg_pool));
     let segs = |v: usize| &seg_items[seg_offsets[v] as usize..seg_offsets[v + 1] as usize];
+    // Spill weight per position covered: a short value is costly to spill and frees little.
+    let density: Vec<f64> = (0..nv)
+        .map(|v| weight[v] / segs(v).iter().map(|&(s, e)| (e - s + 1) as f64).sum::<f64>().max(1.0))
+        .collect();
 
     // Values by first position (ties by number): a counting sort over the positions.
     let order: Vec<usize> = {
@@ -418,19 +422,20 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
             .or(hint[v].filter(|&r| free(&assigned, r)))
             .or_else(|| info.order[ci].iter().copied().find(|&r| free(&assigned, r)));
         if choice.is_none() {
-                // Evict the cheapest set of values occupying one register, if cheaper than `v`.
+            // Evict the values occupying one register when all are spilled more cheaply per
+            // position than `v` (LLVM's greedy rule): long, rarely used values go first.
             let best = info.order[ci]
                 .iter()
                 .copied()
                 .filter(|&r| usable(r))
                 .map(|r| {
                     let owners = overlapping(&assigned, r, v);
-                    let cost: f64 = owners.iter().map(|&o| weight[o as usize]).sum();
+                    let cost = owners.iter().map(|&o| density[o as usize]).fold(0.0, f64::max);
                     (r, owners, cost)
                 })
                 .min_by(|x, y| x.2.total_cmp(&y.2));
             if let Some((r, owners, cost)) = best {
-                if cost < weight[v] {
+                if cost < density[v] {
                                             assigned[r.bit() as usize].retain(|x| !owners.contains(&x.2));
                     for o in owners {
                         locs[o as usize] = Loc::Stack(u32::MAX);

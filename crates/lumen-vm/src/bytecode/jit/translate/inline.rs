@@ -4,24 +4,36 @@
 //! without a frame. Its stores wait until the body's last guard, so any guard that fails
 //! (another callee, a cache miss, a non-number operand) branches to the real call, which starts
 //! over.
+mod made;
 mod memory;
+mod resume;
+mod stretch;
 
+pub(super) use stretch::Stretching;
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemKind, Type, Value as V};
+use lumen_codegen::{AliasClass, AliasSet, BinaryOp, Block, CallEffects, ConvOp, FloatCC, IntCC, MemFlags, MemKind, Type, Value as V};
 
-use super::{fcc, Fallback, Src, Tr, PAYLOAD};
+use super::table::ElemPath;
+use super::{fcc, Fallback, Src, Tr, PAYLOAD, VS};
 use crate::bytecode::jit::analyze::Kind;
-use crate::bytecode::jit::{emit, off, EntryReg, ExtJit, PackFns};
-use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE};
-use crate::bytecode::{ArithOp, Callee, Lang, Proto};
-use crate::exec::native::PTR;
+use crate::bytecode::jit::{analyze, emit, helpers, off, EntryReg, ExtJit, FloatMod, GlobalAt, Int32Op, NativeUse, PackFns, ViewKinds};
+use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
+use crate::bytecode::{ArithOp, Callee, EachOp, Lang, Proto};
+use crate::exec::native::{PTR, PTR_MEM};
 use crate::value::{PackLayoutInfo, VmValue};
 
 /// Code words of the longest body run in place.
 const MAX_WORDS: usize = 96;
-/// Forward conditional jumps of one body.
-const MAX_BRANCHES: usize = 3;
+/// Code words of all the bodies one call runs in place.
+const MAX_TREE_WORDS: usize = 192;
+/// How often a body evaluated in part has to get to a return that way.
+const USUAL: f32 = 0.7;
+/// Calls deep, counting the one run in place.
+const MAX_DEPTH: usize = 5;
 
 /// What a callee register holds while its body is evaluated.
 #[derive(Clone, Copy)]
@@ -33,6 +45,14 @@ enum Iv {
     Bool(V),
     /// A borrowed word read from an object.
     Word(V, PackFns),
+    /// The value at an address and offset: a captured variable's cell.
+    Mem(V, i32),
+    /// An object that was not made: `Stretching::records` has its fields.
+    Rec(usize),
+    /// A cell that was not made: `State::cells` has what it holds.
+    Cell(usize),
+    /// A function that was not made: `Stretching::fns` has what it captures.
+    Fn(usize),
 }
 
 impl Iv {
@@ -40,296 +60,1949 @@ impl Iv {
     fn same(self, other: Iv) -> bool {
         match (self, other) {
             (Iv::Reg(x), Iv::Reg(y)) => x == y,
-            (Iv::Word(x, _), Iv::Word(y, _)) => x == y,
+            (Iv::Word(x, _), Iv::Word(y, _)) | (Iv::Num(x), Iv::Num(y)) | (Iv::Bool(x), Iv::Bool(y)) => x == y,
+            (Iv::Mem(x, i), Iv::Mem(y, j)) => x == y && i == j,
+            (Iv::Rec(x), Iv::Rec(y)) | (Iv::Cell(x), Iv::Cell(y)) | (Iv::Fn(x), Iv::Fn(y)) => x == y,
+            (Iv::Nil, Iv::Nil) => true,
             _ => false,
         }
     }
+
+    /// Whether it is an object that was not made.
+    fn unmade(self) -> bool {
+        matches!(self, Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_))
+    }
+}
+
+/// A callee register on one way through a body.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// What the call gave it (`Lang::jit_entry_reg`), not read yet.
+    Entry,
+    Val(Iv),
+    /// Different on the ways that meet here: a read gives up.
+    Unknown,
+}
+
+/// An element walk [`Tr::each_call`] runs.
+struct Walk {
+    op: EachOp,
+    /// Tag and payload word of the walk's native.
+    word: (u8, u64),
+    len: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, V, Block) -> V,
+    es: crate::bytecode::jit::ElemSpec,
+    /// `FrameLeaves::inline`.
+    bind: (usize, u64),
+    fn_tag: u8,
 }
 
 /// A call whose callee runs in place.
 struct Body<'a, L: Lang> {
-    pc: usize,
     q: &'a Proto<L>,
-    /// The call's window in the caller.
+    /// The values in the register below the function and in the argument registers.
+    recv: Option<Iv>,
+    args: Vec<Iv>,
+    /// The address of what the callee captured; none for the function's own instructions and for a
+    /// function that was not made, `made` of `Stretching::fns`.
+    upvals: Option<V>,
+    made: Option<usize>,
+    /// The address of the callee's bound words (`Lang::jit_bind`).
+    words: Option<V>,
+    /// Where a failed guard goes.
+    bail: Cell<Block>,
+    depth: usize,
+    /// The pcs of a stretch of the function's own instructions (see `stretch`).
+    own: Option<(usize, usize)>,
+    /// The call it runs for, when a frame can be made for it (see `resume`).
+    site: Option<Site<'a, L>>,
+    /// [`Ways::only`].
+    only: Option<Rc<[bool]>>,
+}
+
+/// What [`Tr::run`] evaluates of a callee.
+struct Ways {
+    /// The code words of it.
+    words: usize,
+    /// By pc, the instructions of the usual ways from the entry to a return, when it is no more
+    /// than those: the others are left to the call.
+    only: Option<Rc<[bool]>>,
+}
+
+/// Why a function, or an instruction of one, is not evaluated on values.
+enum Why {
+    Long(usize),
+    Back(usize),
+    Endless,
+    Arity(usize),
+    Callees(usize),
+    Deep(usize),
+    Calls(Rc<str>, usize, Rc<Result<Ways, Why>>),
+    Op(Op, usize),
+    Ext(u8, usize),
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::Long(words) => write!(f, "is not a short fixed-arity body ({words} words)"),
+            Why::Back(at) => write!(f, "jumps back at {at}"),
+            Why::Endless => write!(f, "does not return"),
+            Why::Arity(at) => write!(f, "has a call of no fixed arity at {at}"),
+            Why::Callees(at) => write!(f, "has a call of no one callee at {at}"),
+            Why::Deep(at) => write!(f, "has a call too deep at {at}"),
+            Why::Calls(name, at, why) => {
+                write!(f, "calls {name} at {at}, which ")?;
+                why.as_ref().as_ref().err().map_or(Ok(()), |why| why.fmt(f))
+            }
+            Why::Op(op, at) => write!(f, "has {op:?} at {at}"),
+            Why::Ext(op, at) => write!(f, "has extension op {op} at {at}"),
+        }
+    }
+}
+
+thread_local! {
+    /// [`leaf_ways`] so far in this compilation, by prototype, call depth and whether in a stretch.
+    static WAYS: std::cell::RefCell<lumen_common::fasthash::FastMap<(usize, usize, bool), Rc<Result<Ways, Why>>>> = Default::default();
+}
+
+/// Feedback moves on and prototypes go: what [`leaf_ways`] found holds for one compilation.
+pub(super) fn forget_ways() {
+    WAYS.with_borrow_mut(|w| w.clear());
+}
+
+/// The call of a [`Body`], and the registers of the calling one at it.
+struct Site<'a, L: Lang> {
+    up: &'a Body<'a, L>,
+    env: Vec<Slot>,
+    pc: usize,
+    len: usize,
     a: usize,
-    nargs: usize,
-    bail: Block,
-    join: Block,
+    want: i32,
+    callee: Iv,
+}
+
+impl<L: Lang> Body<'_, L> {
+    /// Whether the interpreter can go on in the middle of it.
+    fn resumes(&self) -> bool {
+        self.own.is_some() || self.site.as_ref().is_some_and(|s| s.up.resumes())
+    }
 }
 
 /// What is known on one way through a [`Body`].
 #[derive(Clone)]
-struct Path {
-    env: Vec<Option<Iv>>,
+struct State {
+    env: Vec<Slot>,
     /// The fields it read or wrote, with what they hold.
     reads: Vec<Field>,
     /// The stores to do once no guard is left, in order.
     writes: Vec<Write>,
+    /// The exception handlers it entered and did not leave (register and catch pc), and how many
+    /// entered before it left.
+    handlers: Vec<(usize, usize)>,
+    popped: u32,
+    /// What the cells hold that were not made, by the number `Iv::Cell` gives them.
+    cells: Vec<Slot>,
+    /// Where a failed guard goes on, of `Stretching::points`; none: at the start.
+    point: Option<usize>,
+    /// It had effects since: the next instruction starts with a point. No store is pending.
+    fresh: bool,
+    /// The objects made after all, with the values that are them now; none: not known here.
+    made: Vec<(Iv, Option<Iv>)>,
+    /// The instruction of the function itself evaluated last on this way.
+    last: usize,
+}
+
+impl State {
+    fn new(registers: usize) -> State {
+        State {
+            env: vec![Slot::Entry; registers],
+            reads: Vec::new(),
+            writes: Vec::new(),
+            handlers: Vec::new(),
+            popped: 0,
+            cells: Vec::new(),
+            point: None,
+            fresh: false,
+            made: Vec::new(),
+            last: 0,
+        }
+    }
+
+    /// `v`, or what it is since it was made.
+    fn now(&self, v: Iv) -> Option<Iv> {
+        match self.made.iter().find(|(of, _)| of.same(v)) {
+            Some(&(_, now)) => now,
+            None => Some(v),
+        }
+    }
+
+    /// Have every register and cell hold what its value is now.
+    fn renew(&mut self) {
+        if self.made.is_empty() {
+            return;
+        }
+        for k in 0..self.env.len() + self.cells.len() {
+            let Slot::Val(v) = self.at(k) else { continue };
+            let slot = self.now(v).map_or(Slot::Unknown, Slot::Val);
+            match k.checked_sub(self.env.len()) {
+                None => self.env[k] = slot,
+                Some(c) => self.cells[c] = slot,
+            }
+        }
+    }
+
+    /// Register `r`, or past the registers what an unmade cell holds.
+    fn at(&self, r: usize) -> Slot {
+        match self.env.get(r) {
+            Some(&slot) => slot,
+            None => self.cells.get(r - self.env.len()).copied().unwrap_or(Slot::Unknown),
+        }
+    }
+
+    fn wrote_elem(&self) -> bool {
+        self.writes.iter().any(|w| matches!(w, Write::Elem { .. }))
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Field {
     obj: Iv,
-    key: usize,
+    key: Key,
     value: Iv,
 }
 
 #[derive(Clone, Copy)]
-struct Write {
-    obj: Iv,
-    key: usize,
-    at: V,
-    word: V,
+enum Write {
+    /// The field `key` of `obj`, held at `at` (`FieldSet::plain_ref`).
+    Field { obj: Iv, key: Key, at: V, word: V },
+    /// The word of the cell in `cell`, whose handle is `ptr`.
+    Cell { cell: Iv, ptr: V, word: V },
+    /// The element of kind `kind` of a view, at `at` (`ElemViewRef`).
+    Elem { at: V, n: V, kind: u8 },
+}
+
+impl Write {
+    fn same(self, other: Write) -> bool {
+        match (self, other) {
+            (Write::Field { obj: x, key: k, at: a, word: v }, Write::Field { obj: y, key: l, at: b, word: w }) => {
+                x.same(y) && k == l && a == b && v == w
+            }
+            (Write::Cell { ptr: p, word: v, .. }, Write::Cell { ptr: q, word: w, .. }) => p == q && v == w,
+            (Write::Elem { at: a, n: v, kind: k }, Write::Elem { at: b, n: w, kind: l }) => a == b && v == w && k == l,
+            _ => false,
+        }
+    }
+}
+
+/// A field's key: the constant `k` of the prototype at `q`. Keys of two prototypes may name
+/// the same field, so only keys of one prototype tell fields apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    q: usize,
+    k: usize,
+}
+
+impl Key {
+    fn of<L: Lang>(q: &Proto<L>, k: usize) -> Key {
+        Key { q: q as *const Proto<L> as usize, k }
+    }
+
+    /// Whether both may name one field.
+    fn may_alias(self, other: Key) -> bool {
+        self.q != other.q || self.k == other.k
+    }
+}
+
+/// Where evaluation goes after an instruction.
+enum Flow {
+    Next,
+    Goto(usize),
+    /// To `target` when `cond` (negated with `negate`) holds, else on.
+    Branch(V, bool, usize),
+    Ret(Iv),
+    /// A step through the sequence whose value is at `on`, to its element at `index` if `more`.
+    Step { on: V, index: V, more: V },
+    /// Never past the instruction.
+    Never,
+}
+
+/// How the values of a register on the ways into a block meet.
+#[derive(Clone, Copy)]
+enum Join {
+    Keep(Slot),
+    Num,
+    Bool,
+    Word(PackFns),
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
     /// The prototype to run in place of the call at `pc`, if its body qualifies.
     pub(super) fn inline_target(&self, pc: usize, c: usize) -> Option<Rc<Proto<L>>> {
-        if self.aot || !L::CALL_FEEDBACK || c != 2 || L::JIT_FRAME.and_then(|f| f.inline).is_none() {
+        if self.aot || !L::CALL_FEEDBACK || !(1..=2).contains(&c) || L::JIT_FRAME.and_then(|f| f.inline).is_none() {
             return None;
         }
         let q = self.p.jit.callee_at::<L>(pc)?;
-        let refused = leaf_refusal(&q);
+        let ways = leaf_ways(&q, 0, false);
         if crate::bytecode::jit::log_enabled() {
-            eprintln!("[vm-jit] {}@{pc}: callee {} {}", self.p.name, q.name, refused.as_deref().unwrap_or("runs in place"));
+            let how = match &*ways {
+                Ok(Ways { only: None, .. }) => "runs in place".into(),
+                Ok(_) => "runs in place in part".into(),
+                Err(why) => why.to_string(),
+            };
+            eprintln!("[vm-jit] {}@{pc}: callee {} {how}", self.p.name, q.name);
         }
-        refused.is_none().then_some(q)
+        ways.is_ok().then_some(q)
     }
 
     /// Evaluate `q` for the call in `R(a)` with `nargs` arguments and store its result in
-    /// `R(a)`, then jump to `join`; every guard branches to `bail`, and so does the block
-    /// built so far when the body turns out not to qualify.
-    pub(super) fn inline_leaf(&mut self, pc: usize, q: &Proto<L>, a: usize, nargs: usize, bail: Block, join: Block) {
-        let body = Body { pc, q, a, nargs, bail, join };
-        let path = Path { env: vec![None; q.max_stack as usize], reads: Vec::new(), writes: Vec::new() };
-        self.inline_path(&body, path, 0, &mut { MAX_BRANCHES });
-    }
-
-    /// One path of the body from `at` to its `Return` (a forward conditional jump evaluates
-    /// both of its paths separately, so no values merge).
-    fn inline_path(&mut self, body: &Body<'_, L>, path: Path, at: usize, branches: &mut usize) {
-        if self.inline_body(body, path, at, branches).is_none() && !self.fb.is_filled() {
-            self.fb.jump(body.bail, &[]);
+    /// `R(a)` (nil when `c` drops it), then jump to `join`; every guard branches to `bail`, and so does every way through
+    /// the body that turns out not to qualify. `words` addresses the callee's bound words.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inline_leaf(&mut self, pc: usize, q: &Proto<L>, a: usize, nargs: usize, c: usize, closure: V, words: V, bail: Block, join: Block) {
+        let recv = (L::CALL_RECEIVER && a > 0).then_some(Iv::Reg(a - 1));
+        let args = (0..nargs).map(|k| Iv::Reg(a + 1 + k)).collect();
+        let (upvals, words, bails) = (Some(self.upvals_of(closure)), Some(words), Cell::new(bail));
+        let Ok(ways) = &*leaf_ways(q, 0, false) else {
+            self.fb.jump(bail, &[]);
+            return;
+        };
+        let body = Body { q, recv, args, upvals, made: None, words, bail: bails, depth: 0, own: None, site: None, only: ways.only.clone() };
+        let entry = State::new(q.max_stack as usize);
+        let mut budget = MAX_TREE_WORDS.saturating_sub(ways.words);
+        if let Some((v, s)) = self.walk(&body, entry, &mut budget) {
+            let v = if c == 1 { Iv::Nil } else { v };
+            if self.inline_result(pc, v, a, &s.writes, bail, join).is_none() && !self.fb.is_filled() {
+                self.fb.jump(bail, &[]);
+            }
         }
     }
 
-    fn inline_body(&mut self, body: &Body<'_, L>, mut path: Path, mut at: usize, branches: &mut usize) -> Option<()> {
-        let &Body { pc, q, a, nargs, bail, join } = body;
+    /// The call at `pc` of `R(a)` with the one argument `R(a + 1)`, when the site called one
+    /// element walk ([`Lang::each_call`]) and the argument is a closure this function made of a
+    /// body that runs in place: the walk over the receiver's elements with that body evaluated
+    /// for each. A failed guard makes the call anew; the body stores nothing, so a walk stopped
+    /// partway changed nothing.
+    pub(super) fn each_call(&mut self, pc: usize, a: usize, n: usize) -> bool {
+        if self.aot || !L::EACH || !L::CALL_RECEIVER || n != 1 || a == 0 || self.outer.is_some() {
+            return false;
+        }
+        let (Some(site), Some(len), Some(es), Some((word, mask)), Some(cs)) = (
+            self.p.jit.native_at(pc),
+            L::JIT_EACH,
+            L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8),
+            L::JIT_FRAME.and_then(|f| f.inline),
+            self.spec.call,
+        ) else {
+            return false;
+        };
+        let NativeUse::Each(op) = site.what else { return false };
+        let Some(q) = self.closure_made(a + 1) else { return false };
+        let refused = leaf_refusal(&q, 1, false);
+        if crate::bytecode::jit::log_enabled() {
+            let how = refused.as_ref().map_or("runs in place".into(), |why| why.to_string());
+            eprintln!("[vm-jit] {}@{pc}: walk of {} {how}", self.p.name, q.name);
+        }
+        if refused.is_some() || [a - 1, a, a + 1].iter().any(|&r| self.var(r).is_some()) {
+            return false;
+        }
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let walk = Walk { op, word: site.word, len, es, bind: (word, mask), fn_tag: cs.tag };
+        self.pins.push(site.pin);
+        if self.each_walk(pc, a, &q, walk, slow, join).is_none() && !self.fb.is_filled() {
+            self.fb.jump(slow, &[]);
+        }
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        if !self.skip(pc) {
+            let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
+            self.status(st, pc);
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        true
+    }
+
+    /// The prototype of the closure in `R(r)` before the current instruction, when the straight
+    /// line of code leading here made it (moves followed).
+    fn closure_made(&self, mut r: usize) -> Option<Rc<Proto<L>>> {
+        let targets: Vec<usize> = self.an.insns.iter().filter_map(|&(pc, i)| i.target(pc)).collect();
+        let mut k = self.cur;
         loop {
-            let i = q.insn(at)?;
-            let (ia, ib, ic) = (i.a(), i.b(), i.c());
-            let Some(op) = i.op() else {
-                match L::jit_ext(&i) {
-                    ExtJit::LeafBranch { idle: Some((x, y)), .. } => {
-                        let x = self.entry_value(q, &mut path.env, x as usize, a, nargs, bail)?;
-                        if !matches!(x, Iv::Num(_)) {
-                            let v = self.entry_value(q, &mut path.env, y as usize, a, nargs, bail)?;
-                            let n = self.value_num(v, bail)?;
-                            path.env[y as usize] = Some(Iv::Num(n));
-                        }
-                    }
-                    // What it reads may be a field with a store to come.
-                    ExtJit::LeafRead { writes, read, .. } if path.writes.is_empty() => {
-                        let qp = q as *const Proto<L> as *const u8;
-                        let w = (read.get)(&mut self.fb, self.lang, qp, at, bail)?;
-                        if let Some((first, count)) = writes {
-                            for r in first as usize..first as usize + count as usize {
-                                *path.env.get_mut(r)? = Some(Iv::Nil);
-                            }
-                        }
-                        *path.env.get_mut(read.reg as usize)? = Some(Iv::Word(w, read.words));
-                    }
-                    ExtJit::Equal { dst, x, y, negate, identity, .. } => {
-                        let x = self.entry_value(q, &mut path.env, x as usize, a, nargs, bail)?;
-                        let y = self.entry_value(q, &mut path.env, y as usize, a, nargs, bail)?;
-                        let e = self.value_equal(x, y, identity, bail)?;
-                        let v = if negate {
-                            let one = self.i32c(1);
-                            self.fb.binary(BinaryOp::Bxor, e, one)
-                        } else {
-                            e
-                        };
-                        *path.env.get_mut(dst as usize)? = Some(Iv::Bool(v));
-                    }
-                    _ => return None,
-                }
-                at += i.len as usize;
+            if k == 0 || targets.contains(&self.an.insns[k].0) {
+                return None;
+            }
+            k -= 1;
+            let (pc, i) = self.an.insns[k];
+            if i.op().is_none_or(|op| op.has(crate::bytecode::op::flags::BACK)) || i.target(pc).is_some() {
+                return None;
+            }
+            if !self.an.defs[k].contains(r) {
                 continue;
-            };
-            match op {
-                Op::Nop => {}
-                Op::Jump | Op::JumpX => {
-                    at = i.target(at).filter(|&t| t > at)?;
-                    continue;
+            }
+            let i = self.an.insns[k].1;
+            match i.op()? {
+                Op::Move => r = i.b(),
+                Op::NewClosure => return self.p.protos.get(i.du()).cloned(),
+                _ => return None,
+            }
+        }
+    }
+
+    fn each_walk(&mut self, pc: usize, a: usize, q: &Rc<Proto<L>>, w: Walk, bail: Block, join: Block) -> Option<()> {
+        let (callee, recv, f) = (Iv::Reg(a), Iv::Reg(a - 1), Iv::Reg(a + 1));
+        let same = self.iv_is(callee, w.word.0, w.word.1)?;
+        self.guard_or(same, bail);
+        let is_fn = self.iv_tag_is(f, w.fn_tag)?;
+        self.guard_or(is_fn, bail);
+        let key = self.value_handle(f)?;
+        let caller = self.ptrc(self.p as *const Proto<L> as i64);
+        let pcv = self.i32c(pc as i64);
+        let (cl, cell) = self.bound_way(key, bail, (self.p, pc), |t, sitep| {
+            let vp = t.value_addr(f, u64::MAX, bail).unwrap_or_else(|| t.ptrc(0));
+            let h = t.helper(
+                helpers::h_bind_at::<L> as helpers::HBindAt<L> as usize,
+                &[PTR, PTR, PTR, PTR, Type::I32],
+                Some(PTR),
+            );
+            t.fb.call_fn(h, &[t.frame, sitep, vp, caller, pcv])[0]
+        });
+        let z = self.ptrc(0);
+        let bound = self.fb.icmp(IntCC::Ne, cell, z);
+        self.guard_or(bound, bail);
+        let (cl_proto, rc_value) = (self.lay.cl_proto, self.lay.rc_value);
+        let rcw = self.fb.load_with(PTR_MEM, cl, cl_proto, super::CLOSURE_PROTO);
+        let ro = self.ptrc(rc_value as i64);
+        let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
+        let want = self.ptrc(Rc::as_ptr(q) as i64);
+        let same = self.fb.icmp(IntCC::Eq, p, want);
+        self.guard_or(same, bail);
+        let bits = self.fb.load_with(MemKind::I64, cell, self.lay.c_words + 8 * w.bind.0 as i32, super::SITE_WORDS);
+        let m = self.i64c(w.bind.1 as i64);
+        let bits = self.fb.binary(BinaryOp::Band, bits, m);
+        let z64 = self.i64c(0);
+        let allowed = self.fb.icmp(IntCC::Ne, bits, z64);
+        self.guard_or(allowed, bail);
+        let wo = self.ptrc(self.lay.c_words as i64);
+        let words = self.fb.binary(BinaryOp::Iadd, cell, wo);
+        self.inlined.push(Rc::downgrade(q));
+
+        let obj = self.value_addr(recv, w.es.tags, bail)?;
+        let count = (w.len)(&mut self.fb, obj, bail);
+        let head = self.fb.create_block();
+        self.fb.head_block(head);
+        let k = self.fb.append_block_param(head, Type::F64);
+        let zero = self.fb.f64const(0.0);
+        self.fb.jump(head, &[zero]);
+        self.fb.switch_to_block(head);
+        let more = self.fb.fcmp(FloatCC::Lt, k, count);
+        let each = self.fb.create_block();
+        let end = self.fb.create_block();
+        self.fb.brif(more, each, &[], end, &[]);
+        self.fb.switch_to_block(each);
+        let body = Body {
+            q,
+            recv: Some(Iv::Nil),
+            args: Vec::new(),
+            upvals: Some(self.upvals_of(cl)),
+            made: None,
+            words: Some(words),
+            bail: Cell::new(bail),
+            depth: 1,
+            own: None,
+            site: None,
+            only: None,
+        };
+        let ran = self.each_step(pc, a, q, &w, obj, k, (head, join), body);
+        if ran.is_none() && !self.fb.is_filled() {
+            self.fb.jump(bail, &[]);
+        }
+        self.fb.switch_to_block(end);
+        let miss = match w.op {
+            EachOp::Any => Iv::Bool(self.i32c(0)),
+            EachOp::All => Iv::Bool(self.i32c(1)),
+            EachOp::Find => Iv::Nil,
+            EachOp::FindIndex => Iv::Num(self.fb.f64const(-1.0)),
+        };
+        if self.inline_result(pc, miss, a, &[], bail, join).is_none() && !self.fb.is_filled() {
+            self.fb.jump(bail, &[]);
+        }
+        Some(())
+    }
+
+    /// One element of [`Tr::each_walk`]: index `k` of the list at `obj`, on to `head` with the
+    /// next index or to `join` with the walk's result.
+    #[allow(clippy::too_many_arguments)]
+    fn each_step(&mut self, pc: usize, a: usize, q: &Proto<L>, w: &Walk, obj: V, k: V, (head, join): (Block, Block), mut body: Body<'_, L>) -> Option<()> {
+        let bail = body.bail.get();
+        let get = w.es.get_fn(self.aot);
+        let elem = Iv::Word(get(&mut self.fb, obj, k, bail), w.es.words);
+        body.args = vec![elem, Iv::Num(k), Iv::Reg(a - 1)];
+        let entry = State::new(q.max_stack as usize);
+        let mut budget = MAX_TREE_WORDS.saturating_sub(q.code.len());
+        let (v, after) = self.walk(&body, entry, &mut budget)?;
+        if !after.writes.is_empty() {
+            return None;
+        }
+        let t = self.iv_truth(v, bail)?;
+        let found = self.fb.create_block();
+        let next = self.fb.create_block();
+        if w.op == EachOp::All {
+            self.fb.brif(t, next, &[], found, &[]);
+        } else {
+            self.fb.brif(t, found, &[], next, &[]);
+        }
+        self.fb.switch_to_block(next);
+        let one = self.fb.f64const(1.0);
+        let k1 = self.fb.binary(BinaryOp::Fadd, k, one);
+        self.fb.jump(head, &[k1]);
+        self.fb.switch_to_block(found);
+        let hit = match w.op {
+            EachOp::Any => Iv::Bool(self.i32c(1)),
+            EachOp::All => Iv::Bool(self.i32c(0)),
+            EachOp::Find => elem,
+            EachOp::FindIndex => Iv::Num(k),
+        };
+        self.inline_result(pc, hit, a, &[], bail, join)
+    }
+
+    /// Evaluate `body` from `entry` to its returns: the value it returns and the state after,
+    /// with the builder in the block where they meet; `None` when every way bails.
+    fn walk(&mut self, body: &Body<'_, L>, entry: State, budget: &mut usize) -> Option<(Iv, State)> {
+        let rets = self.run(body, entry, budget);
+        if rets.is_empty() {
+            return None;
+        }
+        let s = self.merge(body, rets, 0)?;
+        match s.env[0] {
+            Slot::Val(v) => Some((v, State { env: Vec::new(), ..s })),
+            _ => {
+                self.fb.jump(body.bail.get(), &[]);
+                None
+            }
+        }
+    }
+
+    /// Evaluate `body` from `entry`: the ways that return, each with the value in register 0 of
+    /// its state. Jumps only go forward, so every way into an instruction is known when evaluation
+    /// reaches it. The ways out of a stretch go on in the function's code (`Tr::leave`).
+    fn run(&mut self, body: &Body<'_, L>, entry: State, budget: &mut usize) -> Vec<(Block, State)> {
+        let q = body.q;
+        let own = body.own.is_some();
+        let (first, end) = body.own.unwrap_or((0, usize::MAX));
+        let mut pending: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
+        let mut leaves: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
+        let mut rets: Vec<(Block, State)> = Vec::new();
+        let mut cur = Some(entry);
+        let mut at = first;
+        loop {
+            if own {
+                self.stretch.begin(at);
+            }
+            let mut edges = pending.remove(&at).unwrap_or_default();
+            let state = match cur.take().and_then(|s| self.ready(body, s, at)) {
+                Some(s) if edges.is_empty() => Some(s),
+                fall => {
+                    if let Some(s) = fall {
+                        let b = self.fb.create_block();
+                        self.fb.jump(b, &[]);
+                        edges.insert(0, (b, s));
+                    }
+                    if edges.is_empty() { None } else { self.merge(body, edges, at) }
                 }
-                Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt
-                | Op::JumpIfGe
-                    if *branches > 0 =>
-                {
-                    *branches -= 1;
-                    let target = i.target(at).filter(|&t| t > at)?;
-                    let (cond, negate) = if matches!(op, Op::JumpIf | Op::JumpIfNot) {
-                        match self.entry_value(q, &mut path.env, ia, a, nargs, bail)? {
-                            Iv::Bool(v) => (v, op == Op::JumpIfNot),
-                            _ => return None,
-                        }
-                    } else {
-                        let x = self.entry_value(q, &mut path.env, ia, a, nargs, bail)?;
-                        let x = self.value_num(x, bail)?;
-                        let y = self.entry_value(q, &mut path.env, (i.aux & 0xff) as usize, a, nargs, bail)?;
-                        let y = self.value_num(y, bail)?;
-                        (self.fb.fcmp(fcc(CmpOp::of(op)?), x, y), i.aux & CMP_NEGATE != 0)
-                    };
+            };
+            let state = state.and_then(|s| self.ready(body, s, at));
+            if let Some(s) = &state {
+                let b = self.bail(body, s);
+                body.bail.set(b);
+            }
+            let flow = state.and_then(|mut s| {
+                let i = q.insn(at)?;
+                if own {
+                    s.last = at;
+                }
+                let flow = self.leaf_step(body, &mut s, at, i, budget);
+                if flow.is_none() {
+                    if own {
+                        self.stretch.fail(at);
+                    }
+                    if !self.fb.is_filled() {
+                        self.fb.jump(body.bail.get(), &[]);
+                    }
+                }
+                Some((flow?, s, i))
+            });
+            if own && self.stretch.stuck() {
+                break;
+            }
+            let mut to = |t: usize, way: (Block, State)| {
+                let ways = if (first..end).contains(&t) { &mut pending } else { &mut leaves };
+                ways.entry(t).or_default().push(way);
+            };
+            let mut on = None;
+            match flow {
+                Some((Flow::Next, s, i)) => on = Some((at + i.len as usize, s)),
+                Some((Flow::Goto(t), s, _)) => {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    to(t, (b, s));
+                }
+                Some((Flow::Branch(cond, negate, target), s, i)) => {
+                    let next = at + i.len as usize;
+                    let rare = q.rare_way(at, i).filter(|_| !self.stretch.wide);
+                    let out = |t: usize| rare == Some(t) || body.only.as_ref().is_some_and(|only| !only[t]);
                     let (yes, no) = (self.fb.create_block(), self.fb.create_block());
                     self.fb.brif(cond, yes, &[], no, &[]);
                     let (taken, fall) = if negate { (no, yes) } else { (yes, no) };
                     self.fb.switch_to_block(taken);
-                    self.inline_path(body, path.clone(), target, branches);
-                    self.fb.switch_to_block(fall);
-                }
-                Op::Not => match self.entry_value(q, &mut path.env, ib, a, nargs, bail)? {
-                    Iv::Bool(v) => {
-                        let one = self.i32c(1);
-                        let n = self.fb.binary(BinaryOp::Bxor, v, one);
-                        *path.env.get_mut(ia)? = Some(Iv::Bool(n));
-                    }
-                    _ => return None,
-                },
-                Op::Move => {
-                    let v = self.entry_value(q, &mut path.env, ib, a, nargs, bail)?;
-                    *path.env.get_mut(ia)? = Some(v);
-                }
-                Op::LoadNil => {
-                    for r in ia..=ia + ib {
-                        *path.env.get_mut(r)? = Some(Iv::Nil);
-                    }
-                }
-                Op::LoadBool if ic == 0 => {
-                    let v = self.i32c((ib != 0) as i64);
-                    *path.env.get_mut(ia)? = Some(Iv::Bool(v));
-                }
-                Op::LoadK => {
-                    let k = L::num(q.consts.get(i.du())?)?;
-                    let v = self.fb.f64const(k);
-                    *path.env.get_mut(ia)? = Some(Iv::Num(v));
-                }
-                Op::GetField => {
-                    let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
-                    let obj = self.entry_value(q, &mut path.env, ib, a, nargs, bail)?;
-                    let known = path.reads.iter().find(|r| r.key == i.k() && r.obj.same(obj)).map(|r| r.value);
-                    let v = match known {
-                        Some(v) => v,
-                        None => {
-                            for w in path.writes.iter().filter(|w| w.key == i.k()) {
-                                let (x, y) = (self.value_handle(w.obj)?, self.value_handle(obj)?);
-                                let other = self.fb.icmp(IntCC::Ne, x, y);
-                                self.guard_or(other, bail);
-                            }
-                            let addr = self.value_addr(obj, bail)?;
-                            let qp = q as *const Proto<L> as *const u8;
-                            let v = match fs.num.filter(|n| (n.key)(qp, i.k())) {
-                                Some(n) => Iv::Num((n.get)(&mut self.fb, addr, bail)),
-                                None => {
-                                    let cells = q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
-                                    Iv::Word((fs.get)(&mut self.fb, cells, addr, bail)?, fs.words)
-                                }
-                            };
-                            path.reads.push(Field { obj, key: i.k(), value: v });
-                            v
-                        }
-                    };
-                    *path.env.get_mut(ia)? = Some(v);
-                }
-                Op::GetIndex => {
-                    let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
-                    let obj = self.entry_value(q, &mut path.env, ib, a, nargs, bail)?;
-                    let idx = self.entry_value(q, &mut path.env, ic, a, nargs, bail)?;
-                    let idx = self.value_num(idx, bail)?;
-                    let obj = self.value_addr(obj, bail)?;
-                    let get = es.get_fn(self.aot);
-                    let w = get(&mut self.fb, obj, idx, bail);
-                    *path.env.get_mut(ia)? = Some(Iv::Word(w, es.words));
-                }
-                op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK) => {
-                    let x = self.entry_value(q, &mut path.env, ib, a, nargs, bail)?;
-                    let x = self.value_num(x, bail)?;
-                    let y = if matches!(op, Op::AddK | Op::SubK | Op::MulK | Op::DivK) {
-                        let k = L::num(q.consts.get(ic)?)?;
-                        self.fb.f64const(k)
+                    if out(target) {
+                        self.fb.jump(body.bail.get(), &[]);
                     } else {
-                        let y = self.entry_value(q, &mut path.env, ic, a, nargs, bail)?;
-                        self.value_num(y, bail)?
+                        to(target, (taken, s.clone()));
+                    }
+                    self.fb.switch_to_block(fall);
+                    if out(next) {
+                        self.fb.jump(body.bail.get(), &[]);
+                    } else {
+                        on = Some((next, s));
+                    }
+                }
+                Some((Flow::Ret(v), mut s, _)) => {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    s.env = vec![Slot::Val(v)];
+                    rets.push((b, s));
+                }
+                Some((Flow::Step { on: seq, index, more }, s, i)) => {
+                    let next = at + i.len as usize;
+                    // The planner made sure of the test of the flag.
+                    let test = q.insn(next).and_then(|j| Some((next + j.len as usize, j.target(next)?)));
+                    let (step, done) = (self.fb.create_block(), self.fb.create_block());
+                    self.fb.brif(more, step, &[], done, &[]);
+                    // A way never taken that turns out to be is the fault of the test.
+                    let rare = q.insn(next).and_then(|j| q.jit.rare_edge(next, j)).filter(|_| self.stretch.failed(next) == 0);
+                    let (stays, ends) = test.map_or((true, true), |(stay, out)| (rare != Some(stay), rare != Some(out)));
+                    if !stays || !ends {
+                        self.stretch.begin(next);
+                        let bail = self.bail(body, &s);
+                        self.fb.switch_to_block(if ends { step } else { done });
+                        self.fb.jump(bail, &[]);
+                        self.stretch.begin(at);
+                    }
+                    if let Some((_, out)) = test.filter(|_| ends) {
+                        to(out, (done, self.sequence_end(s.clone(), &i)));
+                    }
+                    let stepped = stays.then(|| {
+                        self.fb.switch_to_block(step);
+                        self.sequence_next(body, s, &i, seq, index)
+                    });
+                    match (test, stepped) {
+                        (_, None) => {}
+                        (Some((stay, _)), Some(Some(s))) => on = Some((stay, s)),
+                        _ => {
+                            self.stretch.fail(at);
+                            break;
+                        }
+                    }
+                }
+                Some((Flow::Never, ..)) | None => {}
+            }
+            match on {
+                Some((next, s)) if next < end => {
+                    cur = Some(s);
+                    at = next;
+                    continue;
+                }
+                Some((next, s)) => {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    leaves.entry(next).or_default().push((b, s));
+                }
+                None => {}
+            }
+            match pending.keys().next() {
+                Some(&t) => at = t,
+                None => break,
+            }
+        }
+        if own {
+            if !self.fb.is_filled() {
+                self.fb.jump(body.bail.get(), &[]);
+            }
+            for (t, ways) in leaves {
+                self.leave(body, t, ways);
+            }
+            for (b, _) in pending.into_values().flatten() {
+                self.fb.switch_to_block(b);
+                self.fb.jump(body.bail.get(), &[]);
+            }
+        }
+        rets
+    }
+
+    /// `s` before the instruction at `at` of `body`, with a point there if it had effects; `None`,
+    /// the way given up, when there cannot be one.
+    fn ready(&mut self, body: &Body<'_, L>, mut s: State, at: usize) -> Option<State> {
+        if s.fresh && self.point(body, &mut s, at).is_none() {
+            if body.own.is_some() {
+                self.stretch.fail(at);
+            }
+            if !self.fb.is_filled() {
+                self.fb.jump(body.bail.get(), &[]);
+            }
+            return None;
+        }
+        Some(s)
+    }
+
+    /// Where a guard of the instruction evaluated goes that fails in state `s`.
+    fn bail(&mut self, body: &Body<'_, L>, s: &State) -> Block {
+        if self.stretch.on { self.blame(s.point) } else { body.bail.get() }
+    }
+
+    /// Join the ways `edges` (blocks not yet ended, with their states) into one block, the
+    /// builder left in it; `None`, every way bailing, when `at`, in a stretch, needs a register
+    /// they left with values of no one form. Where they had different effects, the pending stores
+    /// are done.
+    fn merge(&mut self, body: &Body<'_, L>, mut edges: Vec<(Block, State)>, at: usize) -> Option<State> {
+        if edges.len() == 1 {
+            let (b, s) = edges.pop()?;
+            self.fb.switch_to_block(b);
+            return Some(s);
+        }
+        edges.iter_mut().for_each(|(_, s)| s.renew());
+        let Some(apart) = self.merges(body, &mut edges, at) else {
+            if body.own.is_some() {
+                self.stretch.unjoined(at);
+            }
+            for (b, _) in edges {
+                self.fb.switch_to_block(b);
+                self.fb.jump(body.bail.get(), &[]);
+            }
+            return None;
+        };
+        let one = &edges[0].1;
+        let (handlers, popped) = (one.handlers.clone(), one.popped);
+        let writes = if apart { Vec::new() } else { one.writes.clone() };
+        let point = one.point.filter(|_| !apart);
+        let mut made: Vec<(Iv, Option<Iv>)> = Vec::new();
+        for &(of, now) in edges.iter().flat_map(|(_, s)| &s.made) {
+            if !made.iter().any(|(x, _)| x.same(of)) {
+                let one = |s: &State| matches!((s.now(of), now), (Some(x), Some(y)) if x.same(y));
+                made.push((of, now.filter(|_| edges.iter().all(|(_, s)| one(s)))));
+            }
+        }
+        let n = one.env.len();
+        let cells = edges.iter().map(|(_, s)| s.cells.len()).max().unwrap_or(0);
+        // The registers of a stretch nothing reads again are gone by now.
+        let words = Self::words().filter(|_| self.stretch.on || n == 1);
+        for r in 0..n {
+            let entry = |s: &State| matches!(s.env[r], Slot::Entry);
+            if edges.iter().any(|(_, s)| entry(s)) && !edges.iter().all(|(_, s)| entry(s)) {
+                for (b, s) in edges.iter_mut().filter(|(_, s)| matches!(s.env[r], Slot::Entry)) {
+                    self.fb.switch_to_block(*b);
+                    let bail = self.bail(body, s);
+                    body.bail.set(bail);
+                    if self.entry_value(body, &mut s.env, r).is_none() {
+                        s.env[r] = Slot::Unknown;
+                    }
+                    *b = self.fb.current_block()?;
+                }
+            }
+        }
+        let merged = self.fb.create_block();
+        let mut env = Vec::with_capacity(n + cells);
+        let mut params = Vec::new();
+        for r in 0..n + cells {
+            let slot = match join_of(edges.iter().map(|(_, s)| s.at(r)).collect(), words) {
+                Join::Keep(s) => {
+                    env.push(s);
+                    continue;
+                }
+                Join::Num => Iv::Num(self.fb.append_block_param(merged, Type::F64)),
+                Join::Bool => Iv::Bool(self.fb.append_block_param(merged, Type::I32)),
+                Join::Word(words) => Iv::Word(self.fb.append_block_param(merged, Type::I64), words),
+            };
+            params.push((r, slot));
+            env.push(Slot::Val(slot));
+        }
+        let reads = edges[0]
+            .1
+            .reads
+            .iter()
+            .filter(|f| {
+                edges[1..].iter().all(|(_, s)| s.reads.iter().any(|g| g.key == f.key && g.obj.same(f.obj) && g.value.same(f.value)))
+            })
+            .copied()
+            .collect();
+        for (b, s) in &edges {
+            self.fb.switch_to_block(*b);
+            let bail = self.bail(body, s);
+            let mut args = Vec::with_capacity(params.len());
+            for &(r, joined) in &params {
+                let Slot::Val(v) = s.at(r) else { return None };
+                args.push(match (joined, v) {
+                    (Iv::Word(_, words), v) => self.word_of(v, words, bail)?,
+                    (_, Iv::Num(x) | Iv::Bool(x)) => x,
+                    _ => return None,
+                });
+            }
+            if apart {
+                self.commit(&s.writes)?;
+            }
+            self.fb.jump(merged, &args);
+        }
+        self.fb.switch_to_block(merged);
+        let cells = env.split_off(n);
+        let last = edges.iter().map(|(_, s)| s.last).max()?;
+        Some(State { env, reads, writes, handlers, popped, cells, point, fresh: apart, made, last })
+    }
+
+    /// Callee register `r`, from the body or from the call.
+    fn read(&mut self, body: &Body<'_, L>, s: &mut State, r: usize) -> Option<Iv> {
+        let v = match *s.env.get(r)? {
+            Slot::Val(v) => v,
+            Slot::Unknown => return None,
+            Slot::Entry => self.entry_value(body, &mut s.env, r)?,
+        };
+        s.now(v)
+    }
+
+    /// What the call gave callee register `r` (`Lang::jit_entry_reg`).
+    fn entry_value(&mut self, body: &Body<'_, L>, env: &mut [Slot], r: usize) -> Option<Iv> {
+        if body.own.is_some() {
+            let v = self.own_value(r);
+            *env.get_mut(r)? = Slot::Val(v);
+            return Some(v);
+        }
+        let v = match L::jit_entry_reg(body.q, r, body.args.len()) {
+            EntryReg::Arg(k) => *body.args.get(k)?,
+            EntryReg::Receiver => body.recv?,
+            EntryReg::ReceiverTagged(tag) => {
+                let v = body.recv?;
+                let ok = self.iv_tag_is(v, tag)?;
+                self.guard_or(ok, body.bail.get());
+                v
+            }
+            EntryReg::Nil => Iv::Nil,
+            EntryReg::Unknown => return None,
+        };
+        *env.get_mut(r)? = Slot::Val(v);
+        Some(v)
+    }
+
+    fn set(s: &mut State, r: usize, v: Iv) -> Option<()> {
+        *s.env.get_mut(r)? = Slot::Val(v);
+        Some(())
+    }
+
+    /// Evaluate the instruction `i` at `at` of `body`; `None` when it does not qualify (the
+    /// way bails).
+    fn leaf_step(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: crate::bytecode::Insn, budget: &mut usize) -> Option<Flow> {
+        let (q, mut bail) = (body.q, body.bail.get());
+        let (ia, ib, ic) = (i.a(), i.b(), i.c());
+        let Some(op) = i.op() else {
+            if L::ext_raises(&i) {
+                self.fb.jump(bail, &[]);
+                return Some(Flow::Never);
+            }
+            if let Some(make) = L::jit_record(q, &i) {
+                let v = self.make_record(body, s, &i, make)?;
+                Self::set(s, ia, v)?;
+                return Some(Flow::Next);
+            }
+            if let (Some(seq), Some(host)) = (L::JIT_SEQUENCE.filter(|_| body.own.is_some()), self.host) {
+                // SAFETY: the language outlives the building of a unit for it.
+                let host = unsafe { &*host };
+                if let Some((dst, src)) = (seq.start)(&i) {
+                    let v = self.read(body, s, src as usize)?;
+                    let on = self.value_addr(v, L::JIT_ELEM?.tags, bail)?;
+                    (seq.steps)(&mut self.fb, host, &mut self.pins, on, bail)?;
+                    let first = self.fb.f64const(0.0);
+                    Self::set(s, dst as usize, v)?;
+                    Self::set(s, dst as usize + 1, Iv::Num(first))?;
+                    return Some(Flow::Next);
+                }
+                if let Some(r) = (seq.close)(&i) {
+                    let position = self.read(body, s, r as usize + 1)?;
+                    // One that is done holds a boolean there.
+                    if !matches!(position, Iv::Num(_) | Iv::Bool(_)) {
+                        self.value_num(position, bail)?;
+                    }
+                    (seq.closes)(&mut self.fb, host, &mut self.pins, bail)?;
+                    let done = self.i32c(1);
+                    Self::set(s, r as usize + 1, Iv::Bool(done))?;
+                    return Some(Flow::Next);
+                }
+            }
+            match L::jit_ext(&i) {
+                ExtJit::Int32 { op, dst, x, y } => {
+                    let x = self.read(body, s, x as usize)?;
+                    let x = self.operand(x, bail)?;
+                    let y = self.read(body, s, y as usize)?;
+                    let y = self.operand(y, bail)?;
+                    let (x, y) = (emit::wrapping_i32(&mut self.fb, x), emit::wrapping_i32(&mut self.fb, y));
+                    let z = self.fb.binary(emit::bits_op(op), x, y);
+                    let conv = if op == Int32Op::UShr { ConvOp::FromUint } else { ConvOp::FromSint };
+                    let z = self.fb.convert(conv, Type::F64, z);
+                    Self::set(s, dst as usize, Iv::Num(z))?;
+                }
+                ExtJit::LeafBranch { idle: Some((x, y)), .. } => {
+                    let x = self.read(body, s, x as usize)?;
+                    if !matches!(x, Iv::Num(_)) {
+                        let v = self.read(body, s, y as usize)?;
+                        let n = self.value_num(v, bail)?;
+                        Self::set(s, y as usize, Iv::Num(n))?;
+                    }
+                }
+                ExtJit::LeafRead { writes, read, .. } => {
+                    // What it reads may be a field with a store to come.
+                    if !s.writes.is_empty() {
+                        bail = self.flush(body, s, at)?;
+                    }
+                    let qp = q as *const Proto<L> as *const u8;
+                    let w = (read.get)(&mut self.fb, self.lang, qp, at, bail)?;
+                    if let Some((first, count)) = writes {
+                        for r in first as usize..first as usize + count as usize {
+                            Self::set(s, r, Iv::Nil)?;
+                        }
+                    }
+                    Self::set(s, read.reg as usize, Iv::Word(w, read.words))?;
+                }
+                ExtJit::Equal { dst, x, y, negate, identity, alike, loose } => {
+                    let x = self.read(body, s, x as usize)?;
+                    let y = self.read(body, s, y as usize)?;
+                    if loose.is_some() && x.unmade() != y.unmade() {
+                        return None;
+                    }
+                    let e = self.value_equal(x, y, identity, alike == 0 && loose.is_none(), bail)?;
+                    let v = if negate {
+                        let one = self.i32c(1);
+                        self.fb.binary(BinaryOp::Bxor, e, one)
+                    } else {
+                        e
                     };
-                    let bop = emit::float_op(ArithOp::of(op)?)?;
-                    let v = self.fb.binary(bop, x, y);
-                    *path.env.get_mut(ia)? = Some(Iv::Num(v));
+                    Self::set(s, dst as usize, Iv::Bool(v))?;
                 }
-                Op::Neg => {
-                    let x = self.entry_value(q, &mut path.env, ib, a, nargs, bail)?;
-                    let x = self.value_num(x, bail)?;
-                    // `-0.0 - x` is the negation of every number, zeros and NaN included.
-                    let zero = self.fb.f64const(-0.0);
-                    let v = self.fb.binary(BinaryOp::Fsub, zero, x);
-                    *path.env.get_mut(ia)? = Some(Iv::Num(v));
-                }
-                op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge) => {
-                    let x = self.entry_value(q, &mut path.env, ib, a, nargs, bail)?;
-                    let x = self.value_num(x, bail)?;
-                    let y = self.entry_value(q, &mut path.env, ic, a, nargs, bail)?;
-                    let y = self.value_num(y, bail)?;
-                    let v = self.fb.fcmp(fcc(CmpOp::of(op)?), x, y);
-                    *path.env.get_mut(ia)? = Some(Iv::Bool(v));
-                }
-                Op::SetField => {
-                    let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
-                    let v = match self.entry_value(q, &mut path.env, ia, a, nargs, bail)? {
-                        v @ (Iv::Nil | Iv::Bool(_)) => v,
-                        v => Iv::Num(self.value_num(v, bail)?),
-                    };
-                    let word = self.plain_word(fs.words.layout, v)?;
-                    let obj = self.entry_value(q, &mut path.env, ib, a, nargs, bail)?;
-                    let addr = self.value_addr(obj, bail)?;
-                    let cells = q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
-                    let at = (fs.set?.plain_ref)(&mut self.fb, cells, addr, bail)?;
-                    path.reads.retain(|r| r.key != i.k());
-                    path.reads.push(Field { obj, key: i.k(), value: v });
-                    path.writes.push(Write { obj, key: i.k(), at, word });
-                }
-                Op::Return => {
-                    let v = match ib {
-                        1 => Iv::Nil,
-                        2 => self.entry_value(q, &mut path.env, ia, a, nargs, bail)?,
-                        _ => return None,
-                    };
-                    return self.inline_result(pc, v, a, &path.writes, bail, join);
+                ExtJit::Move { dst, src, deny } => {
+                    let v = self.read(body, s, src as usize)?;
+                    self.deny_tags(v, deny, bail)?;
+                    Self::set(s, dst as usize, v)?;
                 }
                 _ => return None,
             }
-            at += i.len as usize;
+            return Some(Flow::Next);
+        };
+        match op {
+            Op::Nop | Op::Capture => {}
+            Op::Jump | Op::JumpX => return Some(Flow::Goto(i.target(at).filter(|&t| t > at)?)),
+            Op::JumpIf | Op::JumpIfNot => {
+                let target = i.target(at).filter(|&t| t > at)?;
+                let v = self.read(body, s, ia)?;
+                let cond = self.iv_truth(v, bail)?;
+                return Some(Flow::Branch(cond, op == Op::JumpIfNot, target));
+            }
+            Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
+                let target = i.target(at).filter(|&t| t > at)?;
+                let x = self.read(body, s, ia)?;
+                let y = self.read(body, s, (i.aux & 0xff) as usize)?;
+                let negate = i.aux & CMP_NEGATE != 0;
+                if let (Op::JumpIfEq | Op::JumpIfNe, Some(eq)) = (op, L::JIT_EQ) {
+                    let e = self.value_equal(x, y, eq.identity, true, bail)?;
+                    return Some(Flow::Branch(e, negate != (op == Op::JumpIfNe), target));
+                }
+                let (x, y) = (self.operand(x, bail)?, self.operand(y, bail)?);
+                let cond = self.fb.fcmp(fcc(CmpOp::of(op)?), x, y);
+                return Some(Flow::Branch(cond, negate, target));
+            }
+            Op::JumpIfNil => {
+                let target = i.target(at).filter(|&t| t > at)?;
+                let negate = i.aux & CMP_NEGATE != 0;
+                let tag = match self.read(body, s, ia)? {
+                    Iv::Nil => None,
+                    Iv::Num(_) | Iv::Bool(_) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => Some(None),
+                    Iv::Reg(r) => Some(Some(self.tag(r))),
+                    Iv::Mem(p, o) => Some(Some(self.fb.load(MemKind::I32U8, p, o))),
+                    Iv::Word(w, words) => {
+                        let nilw = self.nil_word(Iv::Nil, words)?;
+                        let mut nil = self.fb.icmp(IntCC::Eq, w, nilw);
+                        if let (true, Some(null)) = (i.aux & NIL_NULL != 0, self.spec.null_tag) {
+                            let &nb = words.layout.by_tag.get(null as usize).filter(|_| null != words.layout.num_tag)?;
+                            let c = self.i64c(nb as i64);
+                            let is_null = self.fb.icmp(IntCC::Eq, w, c);
+                            nil = self.fb.binary(BinaryOp::Bor, nil, is_null);
+                        }
+                        return Some(Flow::Branch(nil, negate, target));
+                    }
+                };
+                let Some(Some(t)) = tag else {
+                    return Some(if tag.is_none() != negate { Flow::Goto(target) } else { Flow::Next });
+                };
+                let mut nil = self.is_tag(t, self.spec.nil_tag);
+                if let (true, Some(null)) = (i.aux & NIL_NULL != 0, self.spec.null_tag) {
+                    let is_null = self.is_tag(t, null);
+                    nil = self.fb.select(nil, nil, is_null);
+                }
+                return Some(Flow::Branch(nil, negate, target));
+            }
+            Op::GetUpval => {
+                let v = self.upvalue(body, s, ib)?;
+                Self::set(s, ia, v)?;
+            }
+            Op::GetUpvalCell => {
+                let c = self.upvalue(body, s, ib)?;
+                let v = self.cell_value(c, s, bail)?;
+                Self::set(s, ia, v)?;
+            }
+            Op::GetCell => {
+                let c = self.read(body, s, ib)?;
+                let v = self.cell_value(c, s, bail)?;
+                Self::set(s, ia, v)?;
+            }
+            Op::NewCell => {
+                let v = self.read(body, s, ib)?;
+                let c = self.make_cell(s, v)?;
+                Self::set(s, ia, c)?;
+            }
+            Op::NewClosure => {
+                let (f, next) = self.make_fn(body, s, at, &i)?;
+                Self::set(s, ia, f)?;
+                return Some(Flow::Goto(next));
+            }
+            Op::SetUpvalCell | Op::SetCell => {
+                let (c, v) = if op == Op::SetCell {
+                    (self.read(body, s, ia)?, self.read(body, s, ib)?)
+                } else {
+                    (self.upvalue(body, s, ib)?, self.read(body, s, ia)?)
+                };
+                if let Iv::Cell(k) = c {
+                    *s.cells.get_mut(k)? = Slot::Val(v);
+                    return Some(Flow::Next);
+                }
+                let w = self.cell_store(c, v, bail)?;
+                s.writes.push(w);
+            }
+            Op::PushHandler if body.own.is_some() => s.handlers.push((ia, i.target(at)?)),
+            Op::PopHandler if body.own.is_some() => {
+                if s.handlers.pop().is_none() {
+                    s.popped += 1;
+                }
+            }
+            Op::IterNext if body.own.is_some() => {
+                let (seq, position) = (self.read(body, s, ib)?, self.read(body, s, ib + 1)?);
+                let index = self.value_num(position, bail)?;
+                let on = self.value_addr(seq, L::JIT_ELEM?.tags, bail)?;
+                let n = (L::JIT_SEQUENCE?.len)(&mut self.fb, on, bail);
+                let more = self.fb.fcmp(FloatCC::Lt, index, n);
+                if self.tested(at, &i) {
+                    return Some(Flow::Step { on, index, more });
+                }
+                // Nothing asks whether there was one: a missing one is as rare as a hole.
+                self.guard_or(more, bail);
+                *s = self.sequence_next(body, s.clone(), &i, on, index)?;
+            }
+            Op::SetIndex if self.stretch.on => {
+                let v = self.read(body, s, ia)?;
+                let index = self.read(body, s, ic)?;
+                let obj = self.read(body, s, ib)?;
+                let es = L::JIT_ELEM?;
+                if let Some(f) = es.set_key.filter(|_| body.resumes() && !v.unmade() && self.any_key(q, at, &i, index)) {
+                    self.word_call(body, s, at, f, Some(obj), &[v, index])?;
+                    return Some(Flow::Next);
+                }
+                let index = self.value_num(index, bail)?;
+                let path = self.seen_path(q, at, &i);
+                let grown = !self.aot && !self.stretch.wide && !v.unmade() && q.jit.elem_grew(at + i.len as usize - 1);
+                if let Some(f) = es.append.filter(|_| grown && body.resumes()) {
+                    self.word_call(body, s, at, f, Some(obj), &[v, Iv::Num(index)])?;
+                    return Some(Flow::Next);
+                }
+                // A number, unless storing one failed here.
+                let any = match v {
+                    Iv::Num(_) => false,
+                    Iv::Word(..) | Iv::Reg(_) | Iv::Mem(..) => self.stretch.wide && !matches!(path, ElemPath::View(_)),
+                    _ => true,
+                };
+                if any {
+                    self.place(body, s, at, obj, index, v)?;
+                    return Some(Flow::Next);
+                }
+                let n = self.value_num(v, bail)?;
+                let one = if let ElemPath::View(kinds) = path { kinds.only() } else { None };
+                if let (Some(kind), Some(r)) = (one, es.view_ref) {
+                    let whole = obj;
+                    let obj = self.value_addr(obj, es.tags, bail)?;
+                    let to = match L::JIT_LEAF_ELEM.filter(|_| !self.aot) {
+                        Some(leaf) => {
+                            let miss = self.fb.create_block();
+                            let to = (r.at)(&mut self.fb, obj, index, kind, miss);
+                            self.or_leaf(PTR, to, miss, |t| {
+                                if t.view_filled(leaf, whole, bail) {
+                                    return None;
+                                }
+                                let site = t.elem_misses(q, at, &i, path);
+                                let f = stretch::other_elem_at::<L> as *const () as usize;
+                                let f = t.helper(f, &[PTR, PTR, PTR, Type::F64, Type::I32], Some(PTR));
+                                let k = t.i32c(kind.into());
+                                let r = t.fb.call_fn_with(f, &[t.frame, site, obj, index, k], leaf.effects())[0];
+                                let null = t.ptrc(0);
+                                let found = t.fb.icmp(IntCC::Ne, r, null);
+                                t.guard_or(found, bail);
+                                Some(r)
+                            })?
+                        }
+                        None => (r.at)(&mut self.fb, obj, index, kind, bail),
+                    };
+                    s.writes.push(Write::Elem { at: to, n, kind });
+                    return Some(Flow::Next);
+                }
+                if !body.resumes() {
+                    return None;
+                }
+                if !s.writes.is_empty() {
+                    bail = self.flush(body, s, at)?;
+                }
+                let obj = self.value_addr(obj, es.tags, bail)?;
+                match (path, es.set_num_view, es.set_num) {
+                    (ElemPath::View(kinds), Some(view), _) => view(&mut self.fb, obj, index, n, kinds, bail),
+                    (ElemPath::Ordinary, _, Some(set)) => set(&mut self.fb, obj, index, n, bail),
+                    _ => es.set_num_fn(false)?(&mut self.fb, obj, index, n, bail),
+                }
+                s.fresh = true;
+            }
+            Op::GetGlobal => {
+                let words = L::JIT_FIELD?.words;
+                let inline = L::JIT_GLOBAL_GET.filter(|_| !self.aot);
+                // SAFETY: the language outlives the building of a unit for it.
+                let host = self.host.map(|l| unsafe { &*l });
+                let w = match inline.and_then(|g| g(&mut self.fb, host, &mut self.pins, q, at, self.lang, body.words, bail)) {
+                    Some(GlobalAt::Word(w)) => Iv::Word(w, words),
+                    Some(GlobalAt::At(p, o)) => Iv::Mem(p, o),
+                    None => {
+                        let (f, bound) = (L::JIT_LEAF_GLOBAL?, body.words?);
+                        let h = self.helper(f as usize, &[PTR, PTR, PTR, Type::I32], Some(Type::I64));
+                        let qp = self.ptrc(q as *const Proto<L> as i64);
+                        let pcv = self.i32c(at as i64);
+                        let w = self.fb.call_fn_with(h, &[self.lang, bound, qp, pcv], CallEffects::reads(AliasSet::of(AliasClass::HEAP)))[0];
+                        let hole = self.i64c(words.layout.hole as i64);
+                        let ok = self.fb.icmp(IntCC::Ne, w, hole);
+                        self.guard_or(ok, bail);
+                        Iv::Word(w, words)
+                    }
+                };
+                Self::set(s, ia, w)?;
+            }
+            Op::Call => return self.leaf_call(body, s, at, i, budget),
+            Op::Not => {
+                let v = self.read(body, s, ib)?;
+                let t = self.iv_truth(v, bail)?;
+                let one = self.i32c(1);
+                let n = self.fb.binary(BinaryOp::Bxor, t, one);
+                Self::set(s, ia, Iv::Bool(n))?;
+            }
+            Op::Move => {
+                let v = self.read(body, s, ib)?;
+                Self::set(s, ia, v)?;
+            }
+            Op::LoadNil => {
+                for r in ia..=ia + ib {
+                    Self::set(s, r, Iv::Nil)?;
+                }
+            }
+            Op::LoadBool if ic == 0 => {
+                let v = self.i32c((ib != 0) as i64);
+                Self::set(s, ia, Iv::Bool(v))?;
+            }
+            Op::LoadK => {
+                let k = q.consts.get(i.du())?;
+                let v = match L::num(k) {
+                    Some(n) => Iv::Num(self.fb.f64const(n)),
+                    None => {
+                        // The constant itself, pinned with the code: its word stays valid.
+                        let pin = Rc::new(k.clone());
+                        let p = Rc::as_ptr(&pin);
+                        let v = match L::JIT_FIELD.map(|f| f.words).filter(|w| w.layout.word_size == 8) {
+                            Some(words) => {
+                                // SAFETY: `pin` is a live value; the clone `pack` takes is released.
+                                let w = unsafe {
+                                    let w = (words.pack)(p as *const u8);
+                                    (words.release)(w);
+                                    w
+                                };
+                                Iv::Word(self.i64c(w as i64), words)
+                            }
+                            None => Iv::Mem(self.ptrc(p as i64), 0),
+                        };
+                        self.pins.push(pin);
+                        v
+                    }
+                };
+                Self::set(s, ia, v)?;
+            }
+            // Only where every number has one tag: elsewhere the constant is an integer.
+            Op::LoadInt if self.spec.int_tag.is_none() => {
+                let k = L::num(&L::from_int(i.d() as i64))?;
+                let v = self.fb.f64const(k);
+                Self::set(s, ia, Iv::Num(v))?;
+            }
+            op @ (Op::Mod | Op::ModK) => {
+                let fm = self.spec.float_mod?;
+                let x = self.read(body, s, ib)?;
+                let x = self.value_num(x, bail)?;
+                let y = if op == Op::ModK {
+                    let k = L::num(q.consts.get(ic)?)?;
+                    self.fb.f64const(k)
+                } else {
+                    let y = self.read(body, s, ic)?;
+                    self.value_num(y, bail)?
+                };
+                let v = match fm {
+                    FloatMod::Floored => emit::float_floor_mod(&mut self.fb, x, y),
+                    _ => emit::float_rem_whole(&mut self.fb, x, y, bail),
+                };
+                Self::set(s, ia, Iv::Num(v))?;
+            }
+            op @ (Op::Eq | Op::Ne) => {
+                let eq = L::JIT_EQ?;
+                let x = self.read(body, s, ib)?;
+                let y = self.read(body, s, ic)?;
+                let e = self.value_equal(x, y, eq.identity, true, bail)?;
+                let v = if op == Op::Ne {
+                    let one = self.i32c(1);
+                    self.fb.binary(BinaryOp::Bxor, e, one)
+                } else {
+                    e
+                };
+                Self::set(s, ia, Iv::Bool(v))?;
+            }
+            Op::GetField => {
+                let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
+                let obj = self.read(body, s, ib)?;
+                if let Iv::Rec(rec) = obj {
+                    let v = self.record_field(rec, q, i.k())?;
+                    Self::set(s, ia, v)?;
+                    return Some(Flow::Next);
+                }
+                if let Some(v) = self.steady_field(q, i.k(), obj, bail) {
+                    Self::set(s, ia, v)?;
+                    return Some(Flow::Next);
+                }
+                let key = Key::of(q, i.k());
+                let known = s.reads.iter().find(|r| r.key == key && r.obj.same(obj)).map(|r| r.value);
+                let v = match known {
+                    Some(v) => v,
+                    None => {
+                        for w in &s.writes {
+                            let Write::Field { obj: written, key: at, .. } = *w else { continue };
+                            if !at.may_alias(key) {
+                                continue;
+                            }
+                            let (x, y) = (self.value_handle(written)?, self.value_handle(obj)?);
+                            let other = self.fb.icmp(IntCC::Ne, x, y);
+                            self.guard_or(other, bail);
+                        }
+                        let qp = q as *const Proto<L> as *const u8;
+                        let num = fs.num.filter(|n| (n.key)(qp, i.k()));
+                        let addr = self.value_addr(obj, if num.is_some() { u64::MAX } else { fs.tags }, bail)?;
+                        let v = match num {
+                            Some(n) => {
+                                // A second way that never runs would keep the loop around it from
+                                // being versioned.
+                                let views = !self.aot && (self.stretch.wide || q.jit.saw_view(at + i.len as usize - 1));
+                                Iv::Num((n.get_fn(views))(&mut self.fb, addr, bail))
+                            }
+                            None => {
+                                let cells = q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
+                                Iv::Word(self.leaf_field(fs.get, cells, addr, qp, at, bail)?, fs.words)
+                            }
+                        };
+                        s.reads.push(Field { obj, key, value: v });
+                        v
+                    }
+                };
+                Self::set(s, ia, v)?;
+            }
+            Op::GetIndex => {
+                let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
+                let obj = self.read(body, s, ib)?;
+                let idx = self.read(body, s, ic)?;
+                if let Some(f) = es.get_key.filter(|_| self.any_key(q, at, &i, idx)) {
+                    let v = self.word_call(body, s, at, f, Some(obj), &[idx])?;
+                    Self::set(s, ia, v)?;
+                    return Some(Flow::Next);
+                }
+                let idx = self.value_num(idx, bail)?;
+                let leaf = L::JIT_LEAF_ELEM.filter(|_| !self.aot);
+                let path = self.seen_path(q, at, &i);
+                if path != ElemPath::Ordinary && s.wrote_elem() {
+                    // It may read what was written.
+                    bail = self.flush(body, s, at)?;
+                }
+                let whole = obj;
+                let obj = self.value_addr(obj, es.tags, bail)?;
+                let miss = if leaf.is_some() { self.fb.create_block() } else { bail };
+                let w = match (path, es.get_view) {
+                    (ElemPath::View(kinds), Some(view)) => view(&mut self.fb, obj, idx, kinds, miss),
+                    (ElemPath::Ordinary, _) => (es.get)(&mut self.fb, obj, idx, miss),
+                    _ => es.get_fn(self.aot)(&mut self.fb, obj, idx, miss),
+                };
+                let Some(leaf) = leaf else {
+                    Self::set(s, ia, Iv::Word(w, es.words))?;
+                    return Some(Flow::Next);
+                };
+                let other = self.stretch.wide || q.jit.elem_other(at + i.len as usize - 1);
+                self.stretch.loose |= other;
+                // The elements of a view are numbers, what it has instead of one need not be.
+                let number = matches!(path, ElemPath::View(_)) && !other;
+                let lay = es.words.layout;
+                let read = |t: &mut Self| {
+                    if matches!(path, ElemPath::View(_)) && t.view_filled(leaf, whole, bail) {
+                        return None;
+                    }
+                    let site = t.elem_misses(q, at, &i, path);
+                    let r = if path == ElemPath::Ordinary {
+                        let f = t.helper(stretch::other_plain::<L> as *const () as usize, &[PTR, PTR, PTR, Type::F64], Some(Type::I64));
+                        t.fb.call_fn_with(f, &[t.frame, site, obj, idx], CallEffects::READONLY)[0]
+                    } else {
+                        let f = stretch::other_elem::<L> as *const () as usize;
+                        let f = t.helper(f, &[PTR, PTR, PTR, Type::F64, Type::I32], Some(Type::I64));
+                        let one = if let ElemPath::View(kinds) = path { kinds.only() } else { None };
+                        let kind = t.i32c(one.map_or(crate::bytecode::jit::ElemLeaf::ANY as i32 as i64, i64::from));
+                        t.fb.call_fn_with(f, &[t.frame, site, obj, idx, kind], leaf.effects())[0]
+                    };
+                    let ok = if number {
+                        t.word_is_num(lay, r)
+                    } else {
+                        let hole = t.i64c(lay.hole as i64);
+                        t.fb.icmp(IntCC::Ne, r, hole)
+                    };
+                    t.guard_or(ok, bail);
+                    Some(if number { t.fb.convert(ConvOp::Bitcast, Type::F64, r) } else { r })
+                };
+                let v = if number {
+                    let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+                    Iv::Num(self.or_leaf(Type::F64, x, miss, read)?)
+                } else {
+                    Iv::Word(self.or_leaf(Type::I64, w, miss, read)?, es.words)
+                };
+                Self::set(s, ia, v)?;
+            }
+            op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK) => {
+                let x = self.read(body, s, ib)?;
+                let x = self.operand(x, bail)?;
+                let y = if matches!(op, Op::AddK | Op::SubK | Op::MulK | Op::DivK) {
+                    let k = L::num(q.consts.get(ic)?)?;
+                    self.fb.f64const(k)
+                } else {
+                    let y = self.read(body, s, ic)?;
+                    self.operand(y, bail)?
+                };
+                let bop = emit::float_op(ArithOp::of(op)?)?;
+                let v = self.fb.binary(bop, x, y);
+                Self::set(s, ia, Iv::Num(v))?;
+            }
+            Op::PowK if analyze::squares(q, &i) => {
+                let x = self.read(body, s, ib)?;
+                let x = self.value_num(x, bail)?;
+                let v = self.fb.binary(BinaryOp::Fmul, x, x);
+                Self::set(s, ia, Iv::Num(v))?;
+            }
+            Op::Neg => {
+                let x = self.read(body, s, ib)?;
+                let x = self.value_num(x, bail)?;
+                // `-0.0 - x` is the negation of every number, zeros and NaN included.
+                let zero = self.fb.f64const(-0.0);
+                let v = self.fb.binary(BinaryOp::Fsub, zero, x);
+                Self::set(s, ia, Iv::Num(v))?;
+            }
+            op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge) => {
+                let x = self.read(body, s, ib)?;
+                let x = self.operand(x, bail)?;
+                let y = self.read(body, s, ic)?;
+                let y = self.operand(y, bail)?;
+                let v = self.fb.fcmp(fcc(CmpOp::of(op)?), x, y);
+                Self::set(s, ia, Iv::Bool(v))?;
+            }
+            Op::SetField => {
+                let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
+                let (v, obj) = (self.read(body, s, ia)?, self.read(body, s, ib)?);
+                // A value over one that need no release, unless storing one failed here.
+                let any = match v {
+                    Iv::Num(_) => false,
+                    Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => true,
+                    _ => self.stretch.wide,
+                };
+                if any {
+                    self.put_field(body, s, at, i, obj, v)?;
+                    return Some(Flow::Next);
+                }
+                let v = match v {
+                    Iv::Nil | Iv::Bool(_) => v,
+                    v => Iv::Num(self.value_num(v, bail)?),
+                };
+                let word = self.plain_word(fs.words.layout, v)?;
+                let addr = self.value_addr(obj, fs.tags, bail)?;
+                let cells = q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
+                let at = (fs.set?.plain_ref)(&mut self.fb, cells, addr, bail)?;
+                let key = Key::of(q, i.k());
+                s.reads.retain(|r| !r.key.may_alias(key));
+                s.reads.push(Field { obj, key, value: v });
+                s.writes.push(Write::Field { obj, key, at, word });
+            }
+            Op::Return => {
+                return Some(Flow::Ret(match ib {
+                    1 => Iv::Nil,
+                    2 => self.read(body, s, ia)?,
+                    _ => return None,
+                }));
+            }
+            _ => return None,
+        }
+        Some(Flow::Next)
+    }
+
+    /// What field `k` of `q` of the object `obj` holds, when both are known while compiling.
+    fn steady_field(&mut self, q: &Proto<L>, k: usize, obj: Iv, bail: Block) -> Option<Iv> {
+        let Iv::Word(w, words) = obj else { return None };
+        self.host?;
+        let steady = L::JIT_STEADY_FIELD?(self.fb.func.const_bits(w)?, q, k)?;
+        steady.guard(&mut self.fb, bail);
+        self.pins.push(steady.pin);
+        let v = self.i64c(steady.word as i64);
+        Some(Iv::Word(v, words))
+    }
+
+    /// The call at `at` of `body` for one result or none: a math function or another native the site
+    /// called, or a callee that runs in place in its turn.
+    fn leaf_call(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: crate::bytecode::Insn, budget: &mut usize) -> Option<Flow> {
+        let (q, bail) = (body.q, body.bail.get());
+        let (a, b, c) = (i.a(), i.b(), i.c());
+        if b == 0 || !(1..=2).contains(&c) {
+            return None;
+        }
+        let nargs = b - 1;
+        let callee = self.read(body, s, a)?;
+        let mut args = Vec::with_capacity(nargs);
+        for k in 0..nargs {
+            args.push(self.read(body, s, a + 1 + k)?);
+        }
+        let recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
+        let site = |s: &State| Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: c as i32 - 1, callee };
+        let v = if let Iv::Fn(f) = callee {
+            let site = site(s);
+            self.made_call(s, f, recv, args, site, budget)?
+        } else if let Some(site) = q.jit.native_at(at) {
+            let same = self.iv_is(callee, site.word.0, site.word.1)?;
+            self.guard_or(same, bail);
+            self.pins.push(site.pin);
+            match (site.what, &args[..]) {
+                (NativeUse::Word(f), _) => self.word_call(body, s, at, f, recv, &args)?,
+                (NativeUse::Each(op), &[Iv::Fn(f)]) => self.made_walk(body, s, at, op, f, recv?, budget)?,
+                _ => return None,
+            }
+        } else if let Some(site) = q.jit.math_at(at) {
+            let f = site.call.f;
+            let arity = if f.many { nargs >= 2 } else { nargs == 1 + f.op.binary() as usize };
+            if site.call.at != 0 || !arity || (f.to_int && self.spec.int_tag.is_some()) {
+                return None;
+            }
+            let (tag, word) = site.words[0];
+            let same = self.iv_is(callee, tag, word)?;
+            self.guard_or(same, bail);
+            self.pins.push(site.pin);
+            let mut xs = Vec::with_capacity(2);
+            for &v in &args {
+                xs.push(match v {
+                    v if f.bools => self.num_or_bool(v, bail)?,
+                    v => self.value_num(v, bail)?,
+                });
+            }
+            let (x, y) = (xs[0], xs[(xs.len() - 1).min(1)]);
+            let z = match f.op {
+                crate::bytecode::math::MathOp::Call(g) => {
+                    let g = self.helper(g as usize, &[Type::F64], Some(Type::F64));
+                    self.fb.call_fn_with(g, &[x], CallEffects::READNONE)[0]
+                }
+                crate::bytecode::math::MathOp::Call2(g) => {
+                    let g = self.helper(g as usize, &[Type::F64, Type::F64], Some(Type::F64));
+                    self.fb.call_fn_with(g, &[x, y], CallEffects::READNONE)[0]
+                }
+                _ => {
+                    let mut z = super::math::math_inline(&mut self.fb, &f.op, x, y)?;
+                    for &y in xs.iter().skip(2) {
+                        z = super::math::math_inline(&mut self.fb, &f.op, z, y)?;
+                    }
+                    z
+                }
+            };
+            if f.finite {
+                let d = self.fb.binary(BinaryOp::Fsub, z, z);
+                let ok = self.fb.fcmp(FloatCC::Eq, d, d);
+                self.guard_or(ok, bail);
+            }
+            if f.boolean {
+                let zero = self.fb.f64const(0.0);
+                Iv::Bool(self.fb.fcmp(FloatCC::Ne, z, zero))
+            } else {
+                Iv::Num(z)
+            }
+        } else {
+            let r = q.jit.callee_at::<L>(at)?;
+            let (word, mask) = L::JIT_FRAME.and_then(|f| f.inline)?;
+            if body.depth + 1 >= MAX_DEPTH {
+                return None;
+            }
+            let found = leaf_ways(&r, body.depth + 1, self.stretch.on);
+            let ways = found.as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
+            *budget -= ways.words;
+            let cs = self.spec.call?;
+            let is_fn = self.iv_tag_is(callee, cs.tag)?;
+            self.guard_or(is_fn, bail);
+            let key = self.value_handle(callee)?;
+            let qp = self.ptrc(q as *const Proto<L> as i64);
+            let pcv = self.i32c(at as i64);
+            let (cl, cell) = self.bound_way(key, bail, (q, at), |t, sitep| {
+                let vp = t.value_addr(callee, u64::MAX, bail).unwrap_or_else(|| t.ptrc(0));
+                let f = t.helper(
+                    helpers::h_bind_at::<L> as helpers::HBindAt<L> as usize,
+                    &[PTR, PTR, PTR, PTR, Type::I32],
+                    Some(PTR),
+                );
+                t.fb.call_fn(f, &[t.frame, sitep, vp, qp, pcv])[0]
+            });
+            let z = self.ptrc(0);
+            let bound = self.fb.icmp(IntCC::Ne, cell, z);
+            self.guard_or(bound, bail);
+            let (cl_proto, rc_value) = (self.lay.cl_proto, self.lay.rc_value);
+            let rcw = self.fb.load_with(PTR_MEM, cl, cl_proto, super::CLOSURE_PROTO);
+            let ro = self.ptrc(rc_value as i64);
+            let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
+            let want = self.ptrc(Rc::as_ptr(&r) as i64);
+            let same = self.fb.icmp(IntCC::Eq, p, want);
+            self.guard_or(same, bail);
+            let w = self.fb.load_with(MemKind::I64, cell, self.lay.c_words + 8 * word as i32, super::SITE_WORDS);
+            let m = self.i64c(mask as i64);
+            let bits = self.fb.binary(BinaryOp::Band, w, m);
+            let z64 = self.i64c(0);
+            let allowed = self.fb.icmp(IntCC::Ne, bits, z64);
+            self.guard_or(allowed, bail);
+            let wo = self.ptrc(self.lay.c_words as i64);
+            let words = self.fb.binary(BinaryOp::Iadd, cell, wo);
+            self.inlined.push(Rc::downgrade(&r));
+            // The records it makes name the prototype.
+            self.kept.push(r.clone());
+            let inner = Body {
+                q: &r,
+                recv,
+                args,
+                upvals: Some(self.upvals_of(cl)),
+                made: None,
+                words: Some(words),
+                bail: Cell::new(bail),
+                depth: body.depth + 1,
+                own: None,
+                site: Some(site(s)),
+                only: ways.only.clone(),
+            };
+            self.descend(&inner, s, budget)?
+        };
+        for k in a + 1..=a + nargs {
+            *s.env.get_mut(k)? = Slot::Unknown;
+        }
+        Self::set(s, a, if c == 1 { Iv::Nil } else { v })?;
+        Some(Flow::Next)
+    }
+
+    /// The word of the field the `GetField` at `at` of `q` reads from the value at `addr`: through
+    /// the site's cache, else through `Lang::JIT_LEAF_FIELD`, else to `bail`.
+    #[allow(clippy::too_many_arguments)]
+    fn leaf_field(
+        &mut self,
+        get: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, *const std::cell::Cell<L::Ic>, V, Block) -> Option<V>,
+        cells: *const std::cell::Cell<L::Ic>,
+        addr: V,
+        qp: *const u8,
+        at: usize,
+        bail: Block,
+    ) -> Option<V> {
+        if L::JIT_LEAF_FIELD.is_none() {
+            return get(&mut self.fb, cells, addr, bail);
+        }
+        let got = self.fb.create_block();
+        let w = self.fb.append_block_param(got, Type::I64);
+        let miss = self.fb.create_block();
+        if let Some(cached) = get(&mut self.fb, cells, addr, miss) {
+            self.fb.jump(got, &[cached]);
+        } else if !self.fb.is_filled() {
+            self.fb.jump(miss, &[]);
+        }
+        self.fb.switch_to_block(miss);
+        let fs = L::JIT_FIELD?;
+        let full = (fs.full)(cells);
+        if !full {
+            self.fb.mark_cold();
+        }
+        let site = self.field_misses(qp, at, cells.cast(), full);
+        // It may write the site's cache, which only the building of code reads.
+        let f = self.helper(stretch::other_field::<L> as *const () as usize, &[PTR, PTR, PTR], Some(Type::I64));
+        let r = self.fb.call_fn_with(f, &[self.frame, site, addr], CallEffects::READONLY)[0];
+        let hole = self.i64c(fs.words.layout.hole as i64);
+        let found = self.fb.icmp(IntCC::Ne, r, hole);
+        self.guard_or(found, bail);
+        self.fb.jump(got, &[r]);
+        self.fb.switch_to_block(got);
+        Some(w)
+    }
+
+    /// Whether the access of the view `v` that missed leaves from here, by `bail`: only its caches
+    /// are brought up to date then.
+    fn view_filled(&mut self, leaf: crate::bytecode::jit::ElemLeaf, v: Iv, bail: Block) -> bool {
+        if !self.stretch.on || self.stretch.wide || !self.leaves_here() {
+            return false;
+        }
+        let Some(word) = self.value_handle(v) else { return false };
+        let f = self.helper(leaf.fill as *const () as usize, &[PTR, Type::I64], None);
+        self.fb.call_fn_with(f, &[self.lang, word], leaf.effects().early());
+        self.fb.jump(bail, &[]);
+        true
+    }
+
+    /// `v` (of type `ty`), or from `miss` what `leaf` finds instead off the usual way, unless it
+    /// leaves.
+    fn or_leaf(&mut self, ty: Type, v: V, miss: Block, leaf: impl FnOnce(&mut Self) -> Option<V>) -> Option<V> {
+        let got = self.fb.create_block();
+        let out = self.fb.append_block_param(got, ty);
+        self.fb.jump(got, &[v]);
+        self.fb.switch_to_block(miss);
+        self.fb.mark_cold();
+        let v = leaf(self);
+        if !self.fb.is_filled() {
+            self.fb.jump(got, &[v?]);
+        }
+        self.fb.switch_to_block(got);
+        Some(out)
+    }
+
+    /// Whether the element access `i` at `at` of `q` is to take the key `key` for what it is: the
+    /// site had keys that are no numbers, or one failed here.
+    fn any_key(&self, q: &Proto<L>, at: usize, i: &crate::bytecode::Insn, key: Iv) -> bool {
+        !self.aot && !matches!(key, Iv::Num(_)) && (self.stretch.wide || q.jit.elem_named(at + i.len as usize - 1))
+    }
+
+    /// The path of an element access of `q` by what it saw, unless the instruction evaluated is
+    /// to assume nothing.
+    fn seen_path(&self, q: &Proto<L>, at: usize, i: &crate::bytecode::Insn) -> ElemPath {
+        match self.elem_path_in(q, at, i) {
+            _ if self.stretch.wider => ElemPath::Both,
+            path => path,
         }
     }
 
-    /// The value of callee register `r`, from the body or from the call (`Lang::jit_entry_reg`).
-    #[allow(clippy::too_many_arguments)]
-    fn entry_value(&mut self, q: &Proto<L>, env: &mut [Option<Iv>], r: usize, a: usize, nargs: usize, bail: Block) -> Option<Iv> {
-        if let Some(v) = *env.get(r)? {
-            return Some(v);
+    /// The number `v` is, or 1 or 0 for the boolean it is.
+    fn num_or_bool(&mut self, v: Iv, bail: Block) -> Option<V> {
+        match v {
+            Iv::Num(x) => return Some(x),
+            Iv::Bool(b) => return Some(self.fb.convert(ConvOp::FromUint, Type::F64, b)),
+            _ => {}
         }
-        let v = match L::jit_entry_reg(q, r, nargs) {
-            EntryReg::Arg(k) if k < nargs => Iv::Reg(a + 1 + k),
-            EntryReg::Receiver if L::CALL_RECEIVER && a > 0 => Iv::Reg(a - 1),
-            EntryReg::ReceiverTagged(tag) if L::CALL_RECEIVER && a > 0 => {
-                let t = self.tag(a - 1);
-                let ok = self.is_tag(t, tag);
-                self.guard_or(ok, bail);
-                Iv::Reg(a - 1)
-            }
-            EntryReg::Nil => Iv::Nil,
-            _ => return None,
-        };
-        env[r] = Some(v);
-        Some(v)
+        let words = Self::words()?;
+        let w = self.word_of(v, words, bail)?;
+        let number = self.word_is_num(words.layout, w);
+        let truth = self.iv_tag_is(Iv::Word(w, words), <L::Value as VmValue>::BOOL_TAG)?;
+        let ok = self.fb.binary(BinaryOp::Bor, number, truth);
+        self.guard_or(ok, bail);
+        let b = self.fb.convert(ConvOp::Wrap, Type::I32, w);
+        let one = self.i32c(1);
+        let b = self.fb.binary(BinaryOp::Band, b, one);
+        let b = self.fb.convert(ConvOp::FromUint, Type::F64, b);
+        let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+        Some(self.fb.select(number, x, b))
     }
+
+    /// Captured variable `k` of `body`.
+    fn upvalue(&mut self, body: &Body<'_, L>, s: &State, k: usize) -> Option<Iv> {
+        if let Some(f) = body.made {
+            return s.now(*self.stretch.fns[f].upvals.get(k)?);
+        }
+        let up = body.upvals.unwrap_or(self.upvals);
+        Some(Iv::Mem(up, k as i32 * VS))
+    }
+
+    /// The address of what the closure at `closure` captured.
+    fn upvals_of(&mut self, closure: V) -> V {
+        self.fb.load_with(PTR_MEM, closure, self.lay.cl_upvals, MemFlags::new(super::CLOSURE_CLASS).readonly().stable())
+    }
+
+    /// The handle of the cell in `c` ([`JitSpec::cell`](crate::bytecode::jit::JitSpec)).
+    fn cell_handle(&mut self, c: Iv, bail: Block) -> Option<V> {
+        let cell = self.spec.cell?;
+        let ok = self.iv_tag_is(c, cell.tag)?;
+        self.guard_or(ok, bail);
+        let ptr = self.value_handle(c)?;
+        if let Some(kind) = cell.kind {
+            let (at, byte) = kind();
+            let k = self.fb.load_with(MemKind::I32U8, ptr, at, MemFlags::new(cell.kind_class).stable());
+            let ok = self.is_tag(k, byte);
+            self.guard_or(ok, bail);
+        }
+        Some(ptr)
+    }
+
+    /// The value the cell in `c` holds in state `s`.
+    fn cell_value(&mut self, c: Iv, s: &State, bail: Block) -> Option<Iv> {
+        if let Iv::Cell(k) = c {
+            return match *s.cells.get(k)? {
+                Slot::Val(v) => s.now(v),
+                _ => None,
+            };
+        }
+        let cell = self.spec.cell?;
+        let writes = &s.writes;
+        let written = writes.iter().rev().find_map(|w| match *w {
+            Write::Cell { cell, word, .. } if cell.same(c) => Some(word),
+            _ => None,
+        });
+        if let Some(word) = written {
+            return Some(Iv::Word(word, cell.packed?));
+        }
+        let ptr = self.cell_handle(c, bail)?;
+        let Some(words) = cell.packed else {
+            for w in writes {
+                if let Write::Cell { ptr: other, .. } = *w {
+                    let apart = self.fb.icmp(IntCC::Ne, ptr, other);
+                    self.guard_or(apart, bail);
+                }
+            }
+            return Some(Iv::Mem(ptr, (cell.offset)()));
+        };
+        let mut held = self.fb.load_with(MemKind::I64, ptr, (cell.offset)(), MemFlags::new(cell.class).stable());
+        for w in writes {
+            if let Write::Cell { ptr: other, word, .. } = *w {
+                let same = self.fb.icmp(IntCC::Eq, ptr, other);
+                held = self.fb.select(same, word, held);
+            }
+        }
+        Some(Iv::Word(held, words))
+    }
+
+    /// The tag of an object that was not made.
+    fn unmade_tag(&self, v: Iv) -> Option<u8> {
+        match v {
+            Iv::Rec(r) => Some(self.stretch.records[r].tag()),
+            Iv::Cell(_) => self.spec.cell.map(|c| c.tag),
+            Iv::Fn(_) => self.spec.call.as_ref().map(|c| c.tag),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` has tag `tag`, as an `I32` truth value.
+    fn iv_tag_is(&mut self, v: Iv, tag: u8) -> Option<V> {
+        Some(match v {
+            Iv::Reg(r) => {
+                let t = self.tag(r);
+                self.is_tag(t, tag)
+            }
+            Iv::Mem(p, o) => {
+                let t = self.fb.load(MemKind::I32U8, p, o);
+                self.is_tag(t, tag)
+            }
+            Iv::Word(w, words) => {
+                let lay = words.layout;
+                if tag == lay.num_tag {
+                    return Some(self.word_is_num(lay, w));
+                }
+                let bw = *lay.by_tag.get(tag as usize)?;
+                if lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 || bw == lay.hole {
+                    return None;
+                }
+                let npm = self.i64c(!lay.payload_mask as i64);
+                let hi = self.fb.binary(BinaryOp::Band, w, npm);
+                let c = self.i64c(bw as i64);
+                self.fb.icmp(IntCC::Eq, hi, c)
+            }
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => {
+                let own = self.unmade_tag(v)?;
+                self.i32c((tag == own) as i64)
+            }
+            Iv::Num(_) => self.i32c((tag == self.spec.num_tag) as i64),
+            Iv::Bool(_) => self.i32c((tag == <L::Value as VmValue>::BOOL_TAG) as i64),
+            Iv::Nil => self.i32c((tag == self.spec.nil_tag) as i64),
+        })
+    }
+
+    /// Whether `v` is the value of tag `tag` and payload word `word`.
+    fn iv_is(&mut self, v: Iv, tag: u8, word: u64) -> Option<V> {
+        let t = self.iv_tag_is(v, tag)?;
+        let h = self.value_handle(v)?;
+        let w = self.i64c(word as i64);
+        let e = self.fb.icmp(IntCC::Eq, h, w);
+        Some(self.fb.binary(BinaryOp::Band, t, e))
+    }
+
+    /// Bail unless `v`'s tag is outside `deny`.
+    fn deny_tags(&mut self, v: Iv, deny: u64, bail: Block) -> Option<()> {
+        let t = match v {
+            Iv::Reg(r) => self.tag(r),
+            Iv::Mem(p, o) => self.fb.load(MemKind::I32U8, p, o),
+            Iv::Word(w, words) => {
+                let lay = words.layout;
+                for t in 0..64u8 {
+                    if deny >> t & 1 == 0 {
+                        continue;
+                    }
+                    if lay.by_tag.get(t as usize) != Some(&lay.hole) {
+                        return None;
+                    }
+                    let hole = self.i64c(lay.hole as i64);
+                    let ok = self.fb.icmp(IntCC::Ne, w, hole);
+                    self.guard_or(ok, bail);
+                }
+                return Some(());
+            }
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => return (deny >> self.unmade_tag(v)? & 1 == 0).then_some(()),
+            Iv::Num(_) => return (deny >> self.spec.num_tag & 1 == 0).then_some(()),
+            Iv::Bool(_) => return (deny >> <L::Value as VmValue>::BOOL_TAG & 1 == 0).then_some(()),
+            Iv::Nil => return (deny >> self.spec.nil_tag & 1 == 0).then_some(()),
+        };
+        let bad = self.in_mask(deny, t);
+        let one = self.i32c(1);
+        let ok = self.fb.binary(BinaryOp::Bxor, bad, one);
+        self.guard_or(ok, bail);
+        Some(())
+    }
+
+    /// The truthiness of `v` as an `I32` 0 / 1 when its tag decides it (`JitSpec::truth`);
+    /// another value bails.
+    fn iv_truth(&mut self, v: Iv, bail: Block) -> Option<V> {
+        use crate::bytecode::jit::Truth;
+        let spec = self.spec;
+        let bool_tag = <L::Value as VmValue>::BOOL_TAG;
+        let (mut tmask, mut fmask) = (0u64, 0u64);
+        for (t, rule) in spec.truth.iter().enumerate().take(64) {
+            match rule {
+                Truth::True => tmask |= 1 << t,
+                Truth::False => fmask |= 1 << t,
+                _ => {}
+            }
+        }
+        let fixed = |t: u8| match spec.truth_of(t) {
+            Truth::True => Some(1),
+            Truth::False => Some(0),
+            _ => None,
+        };
+        match v {
+            Iv::Bool(b) if spec.truth_of(bool_tag) == Truth::Bool => return Some(b),
+            Iv::Num(x) => return self.num_truth(x),
+            Iv::Nil => return Some(self.i32c(fixed(spec.nil_tag)?)),
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => return Some(self.i32c(fixed(self.unmade_tag(v)?)?)),
+            Iv::Bool(_) => return None,
+            _ => {}
+        }
+        let join = self.fb.create_block();
+        let res = self.fb.append_block_param(join, Type::I32);
+        match v {
+            Iv::Word(w, words) => {
+                let lay = words.layout;
+                let numb = self.fb.create_block();
+                let other = self.fb.create_block();
+                let isn = self.word_is_num(lay, w);
+                self.fb.brif(isn, numb, &[], other, &[]);
+                self.fb.switch_to_block(numb);
+                let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+                let t = self.num_truth(x)?;
+                self.fb.jump(join, &[t]);
+                self.fb.switch_to_block(other);
+                let npm = self.i64c(!lay.payload_mask as i64);
+                let hi = self.fb.binary(BinaryOp::Band, w, npm);
+                for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
+                    let t = t as u8;
+                    if t == lay.num_tag || bw == lay.hole || lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 {
+                        continue;
+                    }
+                    let val = if t == bool_tag && spec.truth_of(t) == Truth::Bool {
+                        let one = self.i64c(1);
+                        let b = self.fb.binary(BinaryOp::Band, w, one);
+                        self.fb.convert(ConvOp::Wrap, Type::I32, b)
+                    } else {
+                        match fixed(t) {
+                            Some(k) => self.i32c(k),
+                            None => continue,
+                        }
+                    };
+                    let c = self.i64c(bw as i64);
+                    let is = self.fb.icmp(IntCC::Eq, hi, c);
+                    let next = self.fb.create_block();
+                    self.fb.brif(is, join, &[val], next, &[]);
+                    self.fb.switch_to_block(next);
+                }
+                for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
+                    let (off, flag) = match spec.truth_of(t as u8) {
+                        Truth::Flag(off) => (off, true),
+                        Truth::Len(off) => (off, false),
+                        _ => continue,
+                    };
+                    if bw == lay.hole || lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 {
+                        continue;
+                    }
+                    let c = self.i64c(bw as i64);
+                    let is = self.fb.icmp(IntCC::Eq, hi, c);
+                    let hit = self.fb.create_block();
+                    let next = self.fb.create_block();
+                    self.fb.brif(is, hit, &[], next, &[]);
+                    self.fb.switch_to_block(hit);
+                    let pm = self.i64c(lay.payload_mask as i64);
+                    let pay = self.fb.binary(BinaryOp::Band, w, pm);
+                    let ptr = if PTR == Type::I64 { pay } else { self.fb.convert(ConvOp::Wrap, PTR, pay) };
+                    self.handle_truth_at(ptr, off, flag, join, next);
+                    self.fb.switch_to_block(next);
+                }
+            }
+            Iv::Reg(_) | Iv::Mem(..) => {
+                let (base, o) = match v {
+                    Iv::Reg(r) => (self.slots(), Self::roff(r)),
+                    Iv::Mem(p, o) => (p, o),
+                    _ => return None,
+                };
+                let t = self.fb.load(MemKind::I32U8, base, o);
+                if spec.truth_of(bool_tag) == Truth::Bool {
+                    let is_b = self.is_tag(t, bool_tag);
+                    let bb = self.fb.create_block();
+                    let next = self.fb.create_block();
+                    self.fb.brif(is_b, bb, &[], next, &[]);
+                    self.fb.switch_to_block(bb);
+                    let byte = self.fb.load(MemKind::I32U8, base, o + Self::BOOL);
+                    self.fb.jump(join, &[byte]);
+                    self.fb.switch_to_block(next);
+                }
+                for (mask, val) in [(tmask, 1), (fmask, 0)] {
+                    if mask != 0 {
+                        let hit = self.in_mask(mask, t);
+                        let next = self.fb.create_block();
+                        let k = self.i32c(val);
+                        self.fb.brif(hit, join, &[k], next, &[]);
+                        self.fb.switch_to_block(next);
+                    }
+                }
+                self.handle_truth(t, base, o, join);
+                if matches!(spec.truth_of(spec.num_tag), Truth::Nonzero | Truth::NonzeroNotNan) {
+                    let is_n = self.is_tag(t, spec.num_tag);
+                    let nb = self.fb.create_block();
+                    let next = self.fb.create_block();
+                    self.fb.brif(is_n, nb, &[], next, &[]);
+                    self.fb.switch_to_block(nb);
+                    let x = self.fb.load(MemKind::F64, base, o + PAYLOAD);
+                    let k = self.num_truth(x)?;
+                    self.fb.jump(join, &[k]);
+                    self.fb.switch_to_block(next);
+                }
+            }
+            _ => return None,
+        }
+        self.fb.jump(bail, &[]);
+        self.fb.switch_to_block(join);
+        Some(res)
+    }
+
 
     fn value_num(&mut self, v: Iv, bail: Block) -> Option<V> {
         match v {
@@ -348,22 +2021,151 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.guard_or(ok, bail);
                 Some(self.fb.convert(ConvOp::Bitcast, Type::F64, w))
             }
-            Iv::Nil | Iv::Bool(_) => None,
+            Iv::Mem(p, o) => {
+                let t = self.fb.load(MemKind::I32U8, p, o);
+                let ok = self.is_tag(t, self.spec.num_tag);
+                self.guard_or(ok, bail);
+                Some(self.fb.load(MemKind::F64, p, o + PAYLOAD))
+            }
+            Iv::Nil | Iv::Bool(_) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => None,
         }
     }
 
-    /// Whether `x` equals `y` under an `ExtJit::Equal` (an `I32` truth value): two numbers, or
-    /// two words that are the same bits or differ within one tag of `identity`; any other pair
-    /// goes to `bail`.
-    fn value_equal(&mut self, x: Iv, y: Iv, identity: u64, bail: Block) -> Option<V> {
-        let (Iv::Word(wx, words), Iv::Word(wy, _)) = (x, y) else {
-            if !matches!(x, Iv::Num(_)) && !matches!(y, Iv::Num(_)) {
-                return None;
+    /// The number `v` is or counts as for an operator on numbers ([`Lang::NIL_NUM`]).
+    fn operand(&mut self, v: Iv, bail: Block) -> Option<V> {
+        let Some(nil) = L::NIL_NUM.filter(|_| self.stretch.loose || matches!(v, Iv::Nil)) else { return self.value_num(v, bail) };
+        let (number, none, x) = match v {
+            Iv::Nil => return Some(self.fb.f64const(nil)),
+            Iv::Word(w, words) => {
+                let empty = self.nil_word(Iv::Nil, words)?;
+                let none = self.fb.icmp(IntCC::Eq, w, empty);
+                (self.word_is_num(words.layout, w), none, self.fb.convert(ConvOp::Bitcast, Type::F64, w))
             }
+            Iv::Mem(p, o) => {
+                let t = self.fb.load(MemKind::I32U8, p, o);
+                (self.is_tag(t, self.spec.num_tag), self.is_tag(t, self.spec.nil_tag), self.fb.load(MemKind::F64, p, o + PAYLOAD))
+            }
+            Iv::Reg(r) if self.var(r).is_none() => {
+                let t = self.tag(r);
+                (self.is_tag(t, self.spec.num_tag), self.is_tag(t, self.spec.nil_tag), self.payload_f64(r))
+            }
+            _ => return self.value_num(v, bail),
+        };
+        let ok = self.fb.binary(BinaryOp::Bor, number, none);
+        self.guard_or(ok, bail);
+        let nil = self.fb.f64const(nil);
+        Some(self.fb.select(none, nil, x))
+    }
+
+    /// Whether `v` equals the number `n`, which no other value does.
+    fn equals_num(&mut self, v: Iv, n: V) -> Option<V> {
+        let (number, x) = match v {
+            Iv::Nil | Iv::Bool(_) => return Some(self.i32c(0)),
+            Iv::Word(w, words) => {
+                let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+                let lay = words.layout;
+                let nan = |(t, &w): (usize, &u64)| t as u8 == lay.num_tag || f64::from_bits(w).is_nan();
+                if lay.by_tag.iter().enumerate().all(nan) {
+                    return Some(self.fb.fcmp(FloatCC::Eq, x, n));
+                }
+                (self.word_is_num(lay, w), x)
+            }
+            Iv::Mem(p, o) => {
+                let t = self.fb.load(MemKind::I32U8, p, o);
+                (self.is_tag(t, self.spec.num_tag), self.fb.load(MemKind::F64, p, o + PAYLOAD))
+            }
+            Iv::Reg(r) if self.var(r).is_none() => {
+                let t = self.tag(r);
+                (self.is_tag(t, self.spec.num_tag), self.payload_f64(r))
+            }
+            _ => return None,
+        };
+        let e = self.fb.fcmp(FloatCC::Eq, x, n);
+        Some(self.fb.binary(BinaryOp::Band, number, e))
+    }
+
+    /// Whether `x` equals `y` under an `ExtJit::Equal` (an `I32` truth value): two numbers, or
+    /// two words that are the same bits or differ within one tag of `identity`, or (`strict`)
+    /// of two tags one of which is distinct; any other pair goes to `bail`.
+    fn value_equal(&mut self, x: Iv, y: Iv, identity: u64, strict: bool, bail: Block) -> Option<V> {
+        if x.unmade() || y.unmade() {
+            return Some(self.i32c(x.same(y) as i64));
+        }
+        let apart = strict && self.spec.int_tag.is_none() && L::JIT_EQ.is_some_and(|e| e.distinct >> self.spec.num_tag & 1 != 0);
+        if let (Iv::Num(n), v) | (v, Iv::Num(n)) = (x, y) {
+            if let Some(e) = apart.then(|| self.equals_num(v, n)).flatten() {
+                return Some(e);
+            }
+        }
+        if matches!(x, Iv::Num(_)) || matches!(y, Iv::Num(_)) {
             let (a, b) = (self.value_num(x, bail)?, self.value_num(y, bail)?);
             return Some(self.fb.fcmp(FloatCC::Eq, a, b));
+        }
+        let words = match (x, y) {
+            (Iv::Word(_, words), _) | (_, Iv::Word(_, words)) => words,
+            _ => Self::words()?,
         };
+        // Only nil equals nil.
+        if strict && L::JIT_EQ.is_some_and(|e| e.distinct >> self.spec.nil_tag & 1 != 0) && (matches!(x, Iv::Nil) || matches!(y, Iv::Nil)) {
+            let lay = words.layout;
+            let nil = lay.by_tag.get(self.spec.nil_tag as usize)?;
+            if lay.by_tag.iter().filter(|&w| w == nil).count() == 1 {
+                let (x, y) = (self.word_of(x, words, bail)?, self.word_of(y, words, bail)?);
+                return Some(self.fb.icmp(IntCC::Eq, x, y));
+            }
+        }
+        let (x, y) = (self.word_of(x, words, bail)?, self.word_of(y, words, bail)?);
+        self.word_equal(x, y, words, identity, strict, bail)
+    }
+
+    /// The word of `v` when it is one or nil.
+    fn nil_word(&mut self, v: Iv, words: PackFns) -> Option<V> {
+        match v {
+            Iv::Word(w, _) => Some(w),
+            Iv::Nil => {
+                let t = self.spec.nil_tag;
+                let &bits = words.layout.by_tag.get(t as usize).filter(|_| t != words.layout.num_tag)?;
+                Some(self.i64c(bits as i64))
+            }
+            _ => None,
+        }
+    }
+
+    fn word_equal(&mut self, wx: V, wy: V, words: PackFns, identity: u64, strict: bool, bail: Block) -> Option<V> {
         let lay = words.layout;
+        let eq = L::JIT_EQ;
+        let distinct = if strict { eq.map_or(0, |e| e.distinct) } else { 0 };
+        let sized = eq.and_then(|e| e.sized);
+        // The tags whose words tell them, and of those the ones equal to no value of another tag.
+        let tags: Vec<(usize, u64)> = lay.by_tag.iter().copied().enumerate().take(64).filter(|&(t, w)| t as u8 != lay.num_tag && w != lay.hole).collect();
+        let told = |t: usize, w: u64| lay.by_tag.iter().filter(|&&o| o == w).count() == 1 && distinct >> t & 1 != 0;
+        let head = !lay.payload_mask;
+        for (x, y) in [(wx, wy), (wy, wx)] {
+            let Some(bits) = self.fb.func.const_bits(y) else { continue };
+            let Some(&(t, bw)) = tags.iter().find(|&&(t, w)| bits & head == w && told(t, w)) else { continue };
+            if identity >> t & 1 != 0 || eq.is_some_and(|e| e.unit >> t & 1 != 0) {
+                return Some(self.fb.icmp(IntCC::Eq, x, y));
+            }
+            if let Some(sz) = sized.filter(|s| s.tags >> t & 1 != 0) {
+                let done = self.fb.create_block();
+                let e = self.fb.append_block_param(done, Type::I32);
+                let (one, zero) = (self.i32c(1), self.i32c(0));
+                let same = self.fb.icmp(IntCC::Eq, x, y);
+                let differ = self.fb.create_block();
+                self.fb.brif(same, done, &[one], differ, &[]);
+                self.fb.switch_to_block(differ);
+                let npm = self.i64c(head as i64);
+                let hx = self.fb.binary(BinaryOp::Band, x, npm);
+                let c = self.i64c(bw as i64);
+                let is = self.fb.icmp(IntCC::Eq, hx, c);
+                let both = self.fb.create_block();
+                self.fb.brif(is, both, &[], done, &[zero]);
+                self.fb.switch_to_block(both);
+                self.sized_equal(x, y, lay, sz, done, bail);
+                self.fb.switch_to_block(done);
+                return Some(e);
+            }
+        }
         let done = self.fb.create_block();
         let e = self.fb.append_block_param(done, Type::I32);
         let (nx, ny) = (self.word_is_num(lay, wx), self.word_is_num(lay, wy));
@@ -373,9 +2175,15 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(any, nums, &[], others, &[]);
         self.fb.switch_to_block(nums);
         let both = self.fb.binary(BinaryOp::Band, nx, ny);
-        self.guard_or(both, bail);
+        let apart = self.spec.int_tag.is_none() && distinct >> self.spec.num_tag & 1 != 0;
+        if !apart {
+            self.guard_or(both, bail);
+        }
         let (a, b) = (self.fb.convert(ConvOp::Bitcast, Type::F64, wx), self.fb.convert(ConvOp::Bitcast, Type::F64, wy));
-        let r = self.fb.fcmp(FloatCC::Eq, a, b);
+        let mut r = self.fb.fcmp(FloatCC::Eq, a, b);
+        if apart {
+            r = self.fb.binary(BinaryOp::Band, both, r);
+        }
         self.fb.jump(done, &[r]);
         self.fb.switch_to_block(others);
         let same = self.fb.icmp(IntCC::Eq, wx, wy);
@@ -383,35 +2191,92 @@ impl<L: Lang> Tr<'_, '_, L> {
         let one = self.i32c(1);
         self.fb.brif(same, done, &[one], differ, &[]);
         self.fb.switch_to_block(differ);
-        let npm = self.i64c(!lay.payload_mask as i64);
+        let npm = self.i64c(head as i64);
         let (hx, hy) = (self.fb.binary(BinaryOp::Band, wx, npm), self.fb.binary(BinaryOp::Band, wy, npm));
         let one_tag = self.fb.icmp(IntCC::Eq, hx, hy);
-        self.guard_or(one_tag, bail);
         let zero = self.i32c(0);
-        for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
-            let unique = lay.by_tag.iter().filter(|&&w| w == bw).count() == 1;
-            if identity >> t & 1 == 0 || t as u8 == lay.num_tag || !unique || bw == lay.hole {
-                continue;
-            }
-            let c = self.i64c(bw as i64);
-            let is = self.fb.icmp(IntCC::Eq, hx, c);
-            let next = self.fb.create_block();
-            self.fb.brif(is, done, &[zero], next, &[]);
-            self.fb.switch_to_block(next);
+        let alike = self.fb.create_block();
+        let apart = self.fb.create_block();
+        self.fb.brif(one_tag, alike, &[], apart, &[]);
+        self.fb.switch_to_block(apart);
+        let mut unsure: Vec<u64> = tags.iter().filter(|&&(t, w)| !told(t, w)).map(|t| t.1).chain([lay.hole]).collect();
+        unsure.sort_unstable();
+        unsure.dedup();
+        for w in unsure {
+            let c = self.i64c(w as i64);
+            let sure = self.fb.icmp(IntCC::Ne, hx, c);
+            self.guard_or(sure, bail);
         }
-        self.fb.jump(bail, &[]);
+        self.fb.jump(done, &[zero]);
+        self.fb.switch_to_block(alike);
+        // Values compared by contents differ when their lengths do.
+        for sz in sized {
+            for &(_, bw) in tags.iter().filter(|&&(t, w)| sz.tags >> t & 1 != 0 && lay.by_tag.iter().filter(|&&o| o == w).count() == 1) {
+                let c = self.i64c(bw as i64);
+                let is = self.fb.icmp(IntCC::Eq, hx, c);
+                let content = self.fb.create_block();
+                let next = self.fb.create_block();
+                self.fb.brif(is, content, &[], next, &[]);
+                self.fb.switch_to_block(content);
+                // Each pointer is behind a check of its own word: a load of one that does not
+                // change in a loop moves out of it with the conditions on that word alone.
+                let own = self.fb.icmp(IntCC::Eq, hy, c);
+                self.guard_or(own, bail);
+                self.sized_equal(wx, wy, lay, sz, done, bail);
+                self.fb.switch_to_block(next);
+            }
+        }
+        let by_word: Vec<u64> = tags.iter().filter(|&&(t, w)| identity >> t & 1 != 0 && lay.by_tag.iter().filter(|&&o| o == w).count() == 1).map(|t| t.1).collect();
+        let mut sure = None;
+        for w in by_word {
+            let c = self.i64c(w as i64);
+            let is = self.fb.icmp(IntCC::Eq, hx, c);
+            sure = Some(match sure {
+                Some(sure) => self.fb.binary(BinaryOp::Bor, sure, is),
+                None => is,
+            });
+        }
+        match sure {
+            Some(sure) => self.fb.brif(sure, done, &[zero], bail, &[]),
+            None => self.fb.jump(bail, &[]),
+        }
         self.fb.switch_to_block(done);
         Some(e)
     }
 
+    /// Whether the contents of the values behind the words `wx` and `wy` are the same: to `done`.
+    fn sized_equal(&mut self, wx: V, wy: V, lay: PackLayoutInfo, sz: crate::bytecode::jit::SizedEq, done: Block, bail: Block) {
+        let pm = self.i64c(lay.payload_mask as i64);
+        let (px, py) = (self.fb.binary(BinaryOp::Band, wx, pm), self.fb.binary(BinaryOp::Band, wy, pm));
+        let (lx, ly) = (self.fb.load(MemKind::I32, px, sz.len), self.fb.load(MemKind::I32, py, sz.len));
+        let differ = self.fb.icmp(IntCC::Ne, lx, ly);
+        let zero = self.i32c(0);
+        match sz.eq {
+            Some(eq) => {
+                let bytes = self.fb.create_block();
+                self.fb.brif(differ, done, &[zero], bytes, &[]);
+                self.fb.switch_to_block(bytes);
+                let f = self.helper(eq as usize, &[PTR, PTR], Some(Type::I32));
+                let r = self.fb.call_fn_with(f, &[px, py], CallEffects::reads(AliasSet::of(AliasClass::HEAP)))[0];
+                self.fb.jump(done, &[r]);
+            }
+            None => self.fb.brif(differ, done, &[zero], bail, &[]),
+        }
+    }
+
     /// The address of a value holding `v` (for the language's access emitters): a register's
-    /// slot, or the frame's scratch value given the handle a word names (not retained).
-    fn value_addr(&mut self, v: Iv, bail: Block) -> Option<V> {
+    /// slot, or the frame's scratch value given the handle a word names (not retained), which
+    /// goes to `bail` unless its tag is in `tags`.
+    fn value_addr(&mut self, v: Iv, tags: u64, bail: Block) -> Option<V> {
         match v {
             Iv::Reg(r) => Some(self.slot_addr(r)),
+            Iv::Mem(p, o) => {
+                let o = self.ptrc(o as i64);
+                Some(self.fb.binary(BinaryOp::Iadd, p, o))
+            }
             Iv::Word(w, words) => {
                 let lay = words.layout;
-                let handles = self.inline_handles_of(lay);
+                let handles = self.inline_handles_of(lay) & tags;
                 if handles == 0 {
                     return None;
                 }
@@ -419,26 +2284,31 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let hi = self.fb.binary(BinaryOp::Band, w, npm);
                 let pm = self.i64c(lay.payload_mask as i64);
                 let pay = self.fb.binary(BinaryOp::Band, w, pm);
-                let have = self.fb.create_block();
-                for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
-                    if handles >> t & 1 == 0 {
-                        continue;
+                let tag = if handles.is_power_of_two() {
+                    let t = handles.trailing_zeros();
+                    let c = self.i64c(*lay.by_tag.get(t as usize)? as i64);
+                    let ok = self.fb.icmp(IntCC::Eq, hi, c);
+                    self.guard_or(ok, bail);
+                    self.i64c(t as i64)
+                } else {
+                    let have = self.fb.create_block();
+                    let tag = self.fb.append_block_param(have, Type::I64);
+                    for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
+                        if handles >> t & 1 == 0 {
+                            continue;
+                        }
+                        let c = self.i64c(bw as i64);
+                        let eq = self.fb.icmp(IntCC::Eq, hi, c);
+                        let next = self.fb.create_block();
+                        let t = self.i64c(t as i64);
+                        self.fb.brif(eq, have, &[t], next, &[]);
+                        self.fb.switch_to_block(next);
                     }
-                    let c = self.i64c(bw as i64);
-                    let eq = self.fb.icmp(IntCC::Eq, hi, c);
-                    let hit = self.fb.create_block();
-                    let next = self.fb.create_block();
-                    self.fb.brif(eq, hit, &[], next, &[]);
-                    self.fb.switch_to_block(hit);
-                    let tag = self.i32c(t as i64);
-                    self.fb.store(MemKind::I32U8, self.frame, tag, off::SCRATCH);
-                    self.fb.store(MemKind::I64, self.frame, pay, off::SCRATCH + PAYLOAD);
-                    self.fb.jump(have, &[]);
-                    self.fb.switch_to_block(next);
-                }
-                self.fb.jump(bail, &[]);
-                self.fb.switch_to_block(have);
-                Some(self.scratch_addr())
+                    self.fb.jump(bail, &[]);
+                    self.fb.switch_to_block(have);
+                    tag
+                };
+                Some(self.fb.known_cell(self.frame, off::SCRATCH, [tag, pay]))
             }
             _ => None,
         }
@@ -451,6 +2321,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let s = self.slots();
                 Some(self.fb.load(MemKind::I64, s, Self::roff(r) + PAYLOAD))
             }
+            Iv::Mem(p, o) => Some(self.fb.load(MemKind::I64, p, o + PAYLOAD)),
             Iv::Word(w, words) => {
                 let m = self.i64c(words.layout.payload_mask as i64);
                 Some(self.fb.binary(BinaryOp::Band, w, m))
@@ -469,7 +2340,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let b = self.fb.convert(ConvOp::Uext, Type::I64, b);
                 Some(self.fb.binary(BinaryOp::Bor, tag, b))
             }
-            Iv::Reg(_) | Iv::Word(..) => None,
+            Iv::Reg(_) | Iv::Word(..) | Iv::Mem(..) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => None,
         }
     }
 
@@ -480,41 +2351,51 @@ impl<L: Lang> Tr<'_, '_, L> {
             let ok = self.fb.icmp(IntCC::Ne, w, hole);
             self.guard_or(ok, bail);
         }
-        if !writes.is_empty() {
-            let put = L::JIT_FIELD?.set?.plain_put;
-            for w in writes {
-                put(&mut self.fb, w.at, w.word);
-            }
+        // A copy needs nothing but a count for its value, which the copy below then takes inline.
+        if let Iv::Mem(p, o) = v {
+            let t = self.fb.load(MemKind::I32U8, p, o);
+            let inline = self.spec.trivial | self.spec.rc.map_or(0, |rc| rc.tags);
+            let ok = self.in_mask(inline, t);
+            self.guard_or(ok, bail);
         }
+        if v.unmade() {
+            return None;
+        }
+        self.commit(writes)?;
         match v {
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => return None,
             Iv::Nil => {
                 self.drop_reg(a);
                 self.store_tag(a, self.spec.nil_tag);
             }
             Iv::Num(x) => {
+                if let Some((r, done)) = self.typed.filter(|&(r, _)| r == a) {
+                    // A call typed as a number takes the number as it is.
+                    self.def_unboxed(r, Kind::Num, x).ok()?;
+                    self.fb.jump(done, &[]);
+                    return Some(());
+                }
                 self.drop_reg(a);
                 self.raw_num(a, x);
             }
             Iv::Bool(b) => {
                 self.drop_reg(a);
-                let s = self.slots();
-                self.fb.store(MemKind::I32U8, s, b, Self::roff(a) + Self::BOOL);
-                self.store_tag(a, <L::Value as VmValue>::BOOL_TAG);
+                self.bool_word(a, b);
             }
             Iv::Reg(r) => self.move_boxed(a, Src::Reg(r), pc, Fallback::Move(a, r)),
+            Iv::Mem(p, o) => self.move_boxed(a, Src::Mem(p, o), pc, Fallback::Op),
             Iv::Word(w, words) => {
                 let numb = self.fb.create_block();
                 let other = self.fb.create_block();
+                let commit = self.commit_block();
                 let isn = self.word_is_num(words.layout, w);
                 self.fb.brif(isn, numb, &[], other, &[]);
                 self.fb.switch_to_block(numb);
-                self.drop_reg(a);
-                let s = self.slots();
-                self.fb.store(MemKind::I64, s, w, Self::roff(a) + PAYLOAD);
-                self.store_tag(a, self.spec.num_tag);
-                self.fb.jump(join, &[]);
+                let tag = self.i64c(self.spec.num_tag as i64);
+                self.fb.jump(commit, &[tag, w]);
                 self.fb.switch_to_block(other);
-                self.store_word(words, a, w, join);
+                self.store_word_with(words, a, w, join, commit);
+                self.leave_commit(commit, a, join);
                 return Some(());
             }
         }
@@ -523,29 +2404,194 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 }
 
-/// Why `q` is not a body [`Tr::inline_leaf`] may evaluate (short, straight-line, ending in a
-/// `Return`, made of the ops it knows); `None` when it is.
-fn leaf_refusal<L: Lang>(q: &Proto<L>) -> Option<String> {
-    if q.vararg || q.bind || q.code.len() > MAX_WORDS {
-        return Some(format!("is not a short fixed-arity body ({} words)", q.code.len()));
+/// What of `q` [`Tr::run`] may evaluate at call depth `depth`: all that feedback saw run, or at
+/// least its usual ways to a return.
+fn leaf_ways<L: Lang>(q: &Proto<L>, depth: usize, stretch: bool) -> Rc<Result<Ways, Why>> {
+    let key = (std::ptr::from_ref(q) as usize, depth, stretch);
+    if let Some(known) = WAYS.with_borrow(|w| w.get(&key).cloned()) {
+        return known;
     }
+    let ways = Rc::new(match leaf_refusal(q, depth, stretch) {
+        None => Ok(Ways { words: q.code.len(), only: None }),
+        Some(why) => usual_ways(q, depth, stretch).ok_or(why),
+    });
+    WAYS.with_borrow_mut(|w| w.insert(key, ways.clone()));
+    ways
+}
+
+/// The short ways from the entry of `q` to its returns that evaluate, when most of its calls take
+/// them: what a function does that finds its work done before.
+fn usual_ways<L: Lang>(q: &Proto<L>, depth: usize, stretch: bool) -> Option<Ways> {
+    if q.vararg || q.bind {
+        return None;
+    }
+    // The instructions near the entry in order, with what follows them and how often.
+    let mut near: BTreeMap<usize, usize> = BTreeMap::from([(0, 0)]);
+    let mut seen: Vec<(usize, usize, Vec<(usize, f32)>)> = Vec::new();
+    let mut good = vec![0f32; q.code.len() + 1];
+    while let Some((at, words)) = near.pop_first() {
+        let i = q.insn(at)?;
+        let words = words + i.len as usize;
+        if words > MAX_WORDS {
+            continue;
+        }
+        if i.op() == Some(Op::Return) {
+            good[at] = 1.0;
+            seen.push((at, i.len as usize, Vec::new()));
+            continue;
+        }
+        let to = analyze::flow(q, at, &i).0;
+        if to.into_iter().any(|t| t <= at) || op_refusal(q, at, i, depth, stretch).is_some() {
+            continue;
+        }
+        let share = 1.0 / to.into_iter().count().max(1) as f32;
+        let jumped = q.jit.jumped(at, i);
+        let next = at + i.len as usize;
+        let to: Vec<(usize, f32)> = to
+            .into_iter()
+            .map(|t| (t, jumped.map_or(share, |j| if t == next { 1.0 - j } else { j })))
+            .filter(|&(_, often)| often > 0.0)
+            .collect();
+        for &(t, _) in &to {
+            let far = near.entry(t).or_insert(words);
+            *far = words.min(*far);
+        }
+        seen.push((at, i.len as usize, to));
+    }
+    for (at, _, to) in seen.iter().rev().filter(|(_, _, to)| !to.is_empty()) {
+        good[*at] = to.iter().map(|&(t, often)| often * good[t]).sum();
+    }
+    if good[0] < USUAL {
+        return None;
+    }
+    let mut only = vec![false; good.len()];
+    only[0] = true;
+    let mut words = 0;
+    for (at, len, to) in &seen {
+        if only[*at] {
+            words += len;
+            to.iter().filter(|&&(t, _)| good[t] >= 0.5).for_each(|&(t, _)| only[t] = true);
+        }
+    }
+    (words <= MAX_WORDS).then_some(Ways { words, only: Some(only.into()) })
+}
+
+/// Why `q` is not a body [`Tr::inline_leaf`] may evaluate at call depth `depth` (short,
+/// jumping only forward, made of the ops it knows on every way branch feedback has seen taken,
+/// calling only math functions and such bodies; more in a stretch); `None` when it is.
+fn leaf_refusal<L: Lang>(q: &Proto<L>, depth: usize, stretch: bool) -> Option<Why> {
+    if q.vararg || q.bind || q.code.len() > MAX_WORDS {
+        return Some(Why::Long(q.code.len()));
+    }
+    let mut live = vec![false; q.code.len() + 1];
+    live[0] = true;
     let (mut at, mut returns) = (0, false);
     while let Some(i) = q.insn(at) {
-        match i.op() {
-            Some(Op::Return) => returns = true,
-            Some(
-                Op::Nop | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadK | Op::GetField | Op::GetIndex | Op::SetField
-                | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::Lt | Op::Le
-                | Op::Gt | Op::Ge | Op::Not | Op::Neg | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
-                | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe,
-            ) => {}
-            Some(op) => return Some(format!("has {op:?} at {at}")),
-            None if matches!(L::jit_ext(&i), ExtJit::LeafRead { .. } | ExtJit::Equal { .. } | ExtJit::LeafBranch { idle: Some(_), .. }) => {}
-            None => return Some(format!("has extension op {} at {at}", i.opcode())),
+        let next = at + i.len as usize;
+        if !live[at] {
+            at = next;
+            continue;
         }
-        at += i.len as usize;
+        let falls = !matches!(i.op(), Some(Op::Return | Op::Jump | Op::JumpX));
+        if i.op() == Some(Op::Return) {
+            returns = true;
+        } else if let Some(why) = op_refusal(q, at, i, depth, stretch) {
+            return Some(why);
+        }
+        let jumps = matches!(
+            i.op(),
+            Some(
+                Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe
+                | Op::JumpIfGt | Op::JumpIfGe | Op::JumpIfNil
+            )
+        );
+        let rare = q.rare_way(at, i);
+        if let Some(t) = i.target(at).filter(|&t| jumps && rare != Some(t)) {
+            if t <= at || t >= live.len() {
+                return Some(Why::Back(at));
+            }
+            live[t] = true;
+        }
+        if falls && rare != Some(next) && next < live.len() {
+            live[next] = true;
+        }
+        at = next;
     }
-    (!returns).then(|| "does not return".into())
+    (!returns).then_some(Why::Endless)
+}
+
+
+/// Why instruction `i` at `at` of `q` cannot be evaluated on values at call depth `depth`.
+fn op_refusal<L: Lang>(q: &Proto<L>, at: usize, i: crate::bytecode::Insn, depth: usize, stretch: bool) -> Option<Why> {
+    match i.op() {
+        Some(Op::Jump | Op::JumpX) => {}
+        Some(Op::Call) => {
+            if i.b() == 0 || !(1..=2).contains(&i.c()) {
+                return Some(Why::Arity(at));
+            }
+            // Evaluation tells whether a native, or a function the stretch does not make, will do.
+            let native = stretch && q.jit.native_at(at).is_some();
+            if !native && q.jit.math_at(at).is_none() {
+                let Some(r) = q.jit.callee_at::<L>(at) else {
+                    return Some(Why::Callees(at));
+                };
+                if depth + 1 >= MAX_DEPTH || std::ptr::eq(Rc::as_ptr(&r), q) {
+                    return Some(Why::Deep(at));
+                }
+                let ways = leaf_ways(&r, depth + 1, stretch);
+                if ways.is_err() {
+                    return Some(Why::Calls(r.name.clone(), at, ways));
+                }
+            }
+        }
+        Some(Op::GetGlobal) if L::JIT_LEAF_GLOBAL.is_some() => {}
+        Some(Op::SetUpvalCell | Op::SetCell) if L::JIT.is_some_and(|j| j.cell.is_some_and(|c| c.packed.is_some())) => {}
+        Some(Op::NewCell | Op::NewClosure | Op::SetIndex) if stretch => {}
+        Some(Op::PowK) if analyze::squares(q, &i) => {}
+        Some(
+            Op::Nop | Op::Capture | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadK | Op::GetField | Op::GetIndex | Op::SetField
+            | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::Lt | Op::Le
+            | Op::Gt | Op::Ge | Op::Not | Op::Neg | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
+            | Op::JumpIfNil | Op::GetUpval | Op::GetUpvalCell | Op::GetCell | Op::LoadInt | Op::Mod | Op::ModK | Op::Eq
+            | Op::Ne | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe,
+        ) => {}
+        Some(op) => return Some(Why::Op(op, at)),
+        None if stretch && (L::jit_record(q, &i).is_some() || L::ext_raises(&i)) => {}
+        None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.start)(&i).is_some() || (s.close)(&i).is_some()) => {}
+        None if matches!(
+            L::jit_ext(&i),
+            ExtJit::LeafRead { .. } | ExtJit::Equal { .. } | ExtJit::LeafBranch { idle: Some(_), .. } | ExtJit::Move { .. }
+                | ExtJit::Int32 { .. }
+        ) => {}
+        None => return Some(Why::Ext(i.opcode(), at)),
+    }
+    None
+}
+
+/// How the values `slots` of one register on the ways into a block meet. With `words`, values of
+/// different forms become words of that encoding.
+fn join_of(slots: Vec<Slot>, words: Option<PackFns>) -> Join {
+    if slots.iter().all(|s| matches!(s, Slot::Entry)) {
+        return Join::Keep(Slot::Entry);
+    }
+    let vals: Option<Vec<Iv>> = slots.iter().map(|s| if let Slot::Val(v) = s { Some(*v) } else { None }).collect();
+    let Some(vals) = vals else { return Join::Keep(Slot::Unknown) };
+    if vals.iter().all(|v| v.same(vals[0])) {
+        return Join::Keep(Slot::Val(vals[0]));
+    }
+    if vals.iter().all(|v| matches!(v, Iv::Num(_))) {
+        return Join::Num;
+    }
+    if vals.iter().all(|v| matches!(v, Iv::Bool(_))) {
+        return Join::Bool;
+    }
+    match vals.iter().find_map(|v| if let Iv::Word(_, w) = v { Some(*w) } else { None }) {
+        Some(words) if vals.iter().all(|v| matches!(v, Iv::Word(..) | Iv::Num(_) | Iv::Nil)) => Join::Word(words),
+        _ => match words {
+            Some(words) if !vals.iter().any(|v| v.unmade()) => Join::Word(words),
+            _ => Join::Keep(Slot::Unknown),
+        },
+    }
 }
 // Constant script callees can be evaluated without frame hooks or call-site
 // feedback. Flatten only small, pure expressions and exact-arity forwarders.

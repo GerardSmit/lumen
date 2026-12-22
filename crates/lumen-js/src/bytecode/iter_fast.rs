@@ -134,6 +134,32 @@ pub(crate) fn array_ok(i: &Interp, o: &Gc) -> bool {
     array_ok_slow(i, o, shape)
 }
 
+/// The shape of arrays [`array_ok`] is known to hold for with the realm's prototypes as they are,
+/// and those two: neither has changed since for as long as the word it watches reads 1.
+#[cfg(feature = "jit")]
+pub(crate) fn array_proof(i: &Interp) -> Option<(u32, [Gc; 2])> {
+    let proof = i.lang.iter_proof.arr.borrow();
+    let p = proof.as_ref()?;
+    let shape = p.shape.get();
+    p.holds(&i.array_proto, shape).then(|| (shape, [p.proto.clone(), p.ip.clone()]))
+}
+
+/// The objects an Array Iterator would find a `return` on, when none has one.
+#[cfg(feature = "jit")]
+pub(crate) fn no_return_proof(i: &Interp) -> Option<Vec<Gc>> {
+    if !i.array_iter_return_absent() {
+        return None;
+    }
+    let mut chain = vec![i.extra_protos.get("%ArrayIteratorPrototype%")?.clone()];
+    loop {
+        let next = chain.last()?.borrow().proto.clone();
+        match next {
+            Some(p) => chain.push(p),
+            None => return Some(chain),
+        }
+    }
+}
+
 #[cold]
 fn array_ok_slow(i: &Interp, o: &Gc, shape: u32) -> bool {
     if !i.pristine_array_iteration(o) {

@@ -36,14 +36,7 @@ pub(super) fn helper(
 ) -> Result<FuncRef, String> {
     let variant = count + if hands { HANDS } else { 0 } + if receives { RECEIVES } else { 0 };
     let id = DIRECT + variant;
-    if let Some(&f) = refs.get(&id) { return Ok(f); }
-    if build.direct & (1 << variant) == 0 {
-        define(build, count, hands, receives, id)?;
-        build.direct |= 1 << variant;
-    }
-    let f = b.func.import_function(signature(), id);
-    refs.insert(id, f);
-    Ok(f)
+    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receives, id))
 }
 
 /// The helper for constructions with `count` arguments, defined on first use. It makes the
@@ -52,14 +45,7 @@ pub(super) fn helper(
 pub(super) fn construction(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32) -> Result<FuncRef, String> {
     let variant = MAKES + count;
     let id = DIRECT + variant;
-    if let Some(&f) = refs.get(&id) { return Ok(f); }
-    if build.direct & (1 << variant) == 0 {
-        define_construction(build, count, id)?;
-        build.direct |= 1 << variant;
-    }
-    let f = b.func.import_function(signature(), id);
-    refs.insert(id, f);
-    Ok(f)
+    build.reference(b, refs, id, signature(), |build, _| define_construction(build, count, id))
 }
 
 /// Add 1 to the count of what `bits` points to when `tag` is counted.
@@ -95,23 +81,44 @@ fn check(b: &mut FunctionBuilder<'_>, test: Value, otherwise: Block) {
 
 fn field(offset: usize) -> i32 { offset as i32 }
 
+/// Consume one owner without invoking the runtime. Branch before changing
+/// the count when this word is the last owner or the count is sticky.
+pub(super) fn drop_shared(b: &mut FunctionBuilder<'_>, handle: Value, last: Block) {
+    let count = b.load(MemKind::I32, handle, abi::STRONG_OFFSET);
+    let fine = shared(b, count);
+    check(b, fine, last);
+    let one = b.iconst(Type::I32, 1);
+    let fewer = b.binary(Bin::Isub, count, one);
+    b.store(MemKind::I32, handle, fewer, abi::STRONG_OFFSET);
+}
+
+/// A machine register will hold a result while its old slot stays in the
+/// activation. Leave plain words alone. Remove a counted handle completely
+/// after releasing it so a spill or frame teardown cannot release it again.
+pub(super) fn vacate(b: &mut FunctionBuilder<'_>, slot: Value, done: Block, last: Block) {
+    let tag = b.load(MemKind::I32, slot, abi::TAG_OFFSET as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let held = b.icmp(IntCC::Uge, tag, reference);
+    check(b, held, done);
+    let handle = b.load(MemKind::I64, slot, abi::BITS_OFFSET as i32);
+    drop_shared(b, handle, last);
+    let zero = b.iconst(Type::I64, 0);
+    b.store(MemKind::I64, slot, zero, abi::TAG_OFFSET as i32);
+    b.store(MemKind::I64, slot, zero, abi::BITS_OFFSET as i32);
+    b.jump(done, &[]);
+}
+
 /// Let go of the word `index` (an I32) of the registers at `regs`, whose address is `cell`, for
 /// it to be overwritten. The last owner of an object goes to [`Service::Clear`].
 pub(super) fn release(b: &mut FunctionBuilder<'_>, clear: FuncRef, ctx: Value, regs: Value, index: Value, cell: Value) {
-    let [counted, inline, last, done] = std::array::from_fn(|_| b.create_block());
+    let [counted, last, done] = std::array::from_fn(|_| b.create_block());
     let tag = b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
     let plain = b.icmp(IntCC::Ult, tag, reference);
     b.brif(plain, done, &[], counted, &[]);
     b.switch_to_block(counted);
     let handle = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
-    let count = b.load(MemKind::I32, handle, abi::STRONG_OFFSET);
-    let fine = shared(b, count);
-    b.brif(fine, inline, &[], last, &[]);
-    b.switch_to_block(inline);
-    let one = b.iconst(Type::I32, 1);
-    let fewer = b.binary(Bin::Isub, count, one);
-    b.store(MemKind::I32, handle, fewer, abi::STRONG_OFFSET);
+    drop_shared(b, handle, last);
     b.jump(done, &[]);
     b.switch_to_block(last);
     b.mark_cold();
@@ -167,6 +174,21 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
     let function = b.load(MemKind::I64, record, field(offset_of!(abi::Site, function)));
     let bits = b.load(MemKind::I64, callee, abi::BITS_OFFSET as i32);
     let same = b.icmp(IntCC::Eq, function, bits);
+    if count == 1 {
+        let used = [abi::Intrinsic::NumberOf, abi::Intrinsic::ToNumber].into_iter().any(|id| build.uses.has(id));
+        let numbers = used && build.sets.iter().all(|rules| rules.has(abi::Rules::COERCES_TO_NUMBER));
+        let extension: Option<super::native::Conversion> = if build.sets.iter().all(|rules| rules.has(abi::Rules::DISTINCT_BIGINTS))
+            && (used || build.uses.has(abi::Intrinsic::ToBig)) {
+            Some(super::big::convert_argument)
+        } else { None };
+        if numbers || extension.is_some() {
+            let (ordinary, conversion) = (b.create_block(), b.create_block());
+            b.brif(same, ordinary, &[], conversion, &[]);
+            b.switch_to_block(conversion);
+            super::native::convert_call(&mut b, stack, record, callee, bits, c, tags[0], numbers, extension, missed);
+            b.switch_to_block(ordinary);
+        }
+    }
     let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
     let budgeted = b.icmp(IntCC::Ne, budget, zero);
     let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
@@ -253,7 +275,7 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
     } else {
         own
     };
-    for (i, tag) in (1..=count).zip(tags) {
+    for (i, tag) in (1..=count).zip(tags.iter().copied()) {
         let from = (i * abi::WORD_BYTES) as i32;
         let (head, bits) = (b.load(MemKind::I64, callee, from), b.load(MemKind::I64, callee, from + abi::BITS_OFFSET as i32));
         if hands {
@@ -338,11 +360,13 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
     let is_native = b.icmp(IntCC::Eq, tag, builtin_tag);
     b.brif(is_native, builtin, &[], closure, &[]);
     b.switch_to_block(builtin);
+    super::native::lower(build, &mut b, &mut refs, callee, c, &tags, receives)?;
     let status = b.call_fn(native, &[ctx, regs, a, operands, c, site])[0];
     b.ret(&[status]);
     b.switch_to_block(closure);
     let status = b.call_fn(general, &[ctx, regs, a, operands, c, site])[0];
     b.ret(&[status]);
+    super::bits::share_reductions(build, &mut b, &mut refs)?;
     b.finish();
     build.module.define_local(id, &f, &[0, 1], &[], 0, true)
 }

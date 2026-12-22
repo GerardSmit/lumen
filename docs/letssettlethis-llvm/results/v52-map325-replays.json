@@ -1,0 +1,203 @@
+{
+  "version": "v52",
+  "compiler_sha256": "bd0abfc575d645ad8900a57b4be59406e6e1397c17b5eceafcd5c69440a240f4",
+  "runtime_sha256": "42a0f47dc8d0e65842df5183d04f90b84ad3e2b808ff0657013ba6fcfd8aeb01",
+  "sources": {
+    "game_head": "bc559309bf0068735228d9178ca72d4cf6b7f176",
+    "files": {
+      ".ember/perf/village.js": {
+        "sha256": "5174a068ad4152aa437be5974e4339453193a0642c18b123feda7fb1c418c24a",
+        "bytes": 182835
+      },
+      ".ember/perf/scene.js": {
+        "sha256": "307dc291cd9619240e14314d2833265444f44bbc158e6ef0967cd9f77e2ddf41",
+        "bytes": 5994848
+      },
+      ".ember/village.js": {
+        "sha256": "181246a9899c41019b58a71ad7903e6fd2f26220050f2b1f551fe36beed6c8f3",
+        "bytes": 6017485
+      },
+      "tools/lumen-bench.mjs": {
+        "sha256": "b743eea09c613a5b9da4acd96e3776c953e552546a9e7837f577980d4dc047d6",
+        "bytes": 5395
+      }
+    }
+  },
+  "village": {
+    "source_sha256": "5174a068ad4152aa437be5974e4339453193a0642c18b123feda7fb1c418c24a",
+    "speed_object": {
+      "object": 7465263,
+      "hash": "72c0c5a13c9aaed46e2599f4c073a81f41ed5edf935a38fe77a99fe950174268",
+      ".text": 6670587,
+      ".rdata": 75340,
+      ".pdata": 8292,
+      ".xdata": 13520
+    },
+    "executable_sha256": "a4e782cd39c6b66644664b3f4b57ae53090483cbd12e0e9b5019a70fa26e1090",
+    "matched": [
+      "ordinary"
+    ],
+    "state_bytes": 4521496,
+    "state_sha256": "dd20a23843d8ba670f0f0145b3cba0690145ef98e83c17928749d72884712a40",
+    "single_run_ms": {
+      "generated": 502,
+      "construction": 335,
+      "production": 350
+    },
+    "updates": {
+      "scope": "village",
+      "count": 700,
+      "bytes": 1582144820,
+      "sha256": "ae8e6b96f4b1785f0dc3af8ecae30c0f9a3dcab11030e6dddfa843b2b876bb05",
+      "changed": []
+    },
+    "diagnostic_source_sha256": "49333067938a1f2cb3f02692f7a77d9ab7aa3fec8160edbad49804a68dab79db",
+    "diagnostic_object_sha256": "3dca87bca01d19f762be310cf623c071e82e22c082685d25d17470682c7951b1",
+    "checkpoints": [
+      {
+        "name": "world",
+        "bytes": 2258806,
+        "sha256": "b96b06afc5295a5b9f51b4f3714d0950f51e588be1911716cadabc31508419db"
+      },
+      {
+        "name": "placement",
+        "bytes": 2259264,
+        "sha256": "e952eae115d809d2f36468904afb89bfadc543bca6c34aaa38944124a5deddd1"
+      },
+      {
+        "name": "construction50",
+        "bytes": 2259455,
+        "sha256": "fac477c2bb008f18b0cb119772afe34a6a2e52d127e9d4f5746692efd61cba9d"
+      },
+      {
+        "name": "construction350",
+        "bytes": 2260322,
+        "sha256": "02a810ea401ce6219c1603c089f57aa18094f2eaeffde9b7deca47bf978cffdd"
+      },
+      {
+        "name": "production50",
+        "bytes": 2260075,
+        "sha256": "a6a5508eb7766931ebc5a679d47a6a94b32a3fc2be78a059f4ed98a5d4b3e101"
+      },
+      {
+        "name": "production350",
+        "bytes": 2261171,
+        "sha256": "81ba56c7a33da961864012a6508af062a0bcd61ce4f780b8e1587ba5de18a0c7"
+      },
+      {
+        "name": "finalGraph",
+        "bytes": 56,
+        "sha256": "e2fec67d0c579692922b6d4d732c483309f9b4b1bd8757010c128c2aaf8e295c"
+      }
+    ]
+  },
+  "scene": {
+    "source_sha256": "307dc291cd9619240e14314d2833265444f44bbc158e6ef0967cd9f77e2ddf41",
+    "speed_object": {
+      "object": 22527576,
+      "hash": "c2a088635892ca2824afe19bd7568db7c64dae9e70f6934492099fabc2f8300f",
+      ".text": 16009451,
+      ".rdata": 4531924,
+      ".pdata": 12432,
+      ".xdata": 21996
+    },
+    "executable_sha256": "1efde2d3c688b22530f67f22f54c90e38288fa531ed2ae2eeae4b423c25d16d9",
+    "matched": [
+      "ordinary"
+    ],
+    "state_bytes": 4521665,
+    "state_sha256": "bc53af79c2462055f8a5e4f31053485a2e40dbeee1c6409ad51ee384af5a6278",
+    "single_run_ms": {
+      "generated": 489,
+      "construction": 298,
+      "production": 348,
+      "firstDraw": 2347,
+      "frames60": 147
+    },
+    "updates": {
+      "scope": "scene",
+      "count": 770,
+      "bytes": 1740434667,
+      "sha256": "dc278674038d48c34e1079e321589ed6754b0e62c72f8dbf3ea54d1b23b2ee80",
+      "changed": []
+    },
+    "diagnostic_source_sha256": "5eee1e1c9248a6f9908088044a2a4027e1489d422c4d83467d3e10516d5b924a",
+    "diagnostic_object_sha256": "be318fa4f1852e9a1ce45cc3db320ca6cee5c48512418daa38c71d4153333e29",
+    "draws": {
+      "commands": 88644,
+      "counts": {
+        "worldEffect": 1,
+        "texture": 460,
+        "camera": 71,
+        "spawn": 28674,
+        "move": 29440,
+        "layers": 29034,
+        "sun": 1,
+        "visible": 265,
+        "frame": 541,
+        "effect.visible": 71,
+        "uniforms": 71,
+        "destroy": 15
+      },
+      "bytes": 16126608,
+      "sha256": "71b9fae007e9f16780f328af4749f2ee7167bc5a49da4c9c06e5718f613f2969"
+    },
+    "checkpoints": [
+      {
+        "name": "world",
+        "bytes": 2258806,
+        "sha256": "b96b06afc5295a5b9f51b4f3714d0950f51e588be1911716cadabc31508419db"
+      },
+      {
+        "name": "placement",
+        "bytes": 2259264,
+        "sha256": "e952eae115d809d2f36468904afb89bfadc543bca6c34aaa38944124a5deddd1"
+      },
+      {
+        "name": "construction50",
+        "bytes": 2259455,
+        "sha256": "fac477c2bb008f18b0cb119772afe34a6a2e52d127e9d4f5746692efd61cba9d"
+      },
+      {
+        "name": "construction350",
+        "bytes": 2260322,
+        "sha256": "02a810ea401ce6219c1603c089f57aa18094f2eaeffde9b7deca47bf978cffdd"
+      },
+      {
+        "name": "production50",
+        "bytes": 2260075,
+        "sha256": "a6a5508eb7766931ebc5a679d47a6a94b32a3fc2be78a059f4ed98a5d4b3e101"
+      },
+      {
+        "name": "production350",
+        "bytes": 2261171,
+        "sha256": "81ba56c7a33da961864012a6508af062a0bcd61ce4f780b8e1587ba5de18a0c7"
+      },
+      {
+        "name": "firstDraw",
+        "bytes": 2261206,
+        "sha256": "d5c13e7bbe7ddd59f4d79a241b7499c1a77c6767473b9eb076ffee977b212be9"
+      },
+      {
+        "name": "frame10",
+        "bytes": 2261341,
+        "sha256": "c66a18d891128e4271eda2e92f0b0d0c1924f25a88c0541794f714787387dbf5"
+      },
+      {
+        "name": "frame70",
+        "bytes": 2261342,
+        "sha256": "00c6f5f67bdb4e4d48ff3efcaf206c26f3642a3b71b922aaa1d33f4f526f3698"
+      },
+      {
+        "name": "lookupTables",
+        "bytes": 295300,
+        "sha256": "0892a6aedb66756e1c7acdffbb54d4f2b29db92254fc928fd0835a5cc49db7c6"
+      },
+      {
+        "name": "finalGraph",
+        "bytes": 56,
+        "sha256": "31b859bf8ad4c5232f6c888fe98a582b76bf04bd7405aad008ca8775e388dc21"
+      }
+    ]
+  }
+}

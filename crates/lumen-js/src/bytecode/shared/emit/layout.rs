@@ -44,13 +44,15 @@
 
 use super::{PTR, PTR_MEM, TAG_OBJ, TAG_STR, VALUE_PAYLOAD};
 use crate::value::{
-    Exotic, JsPack, Object, Property, MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, PACK_BIGINT,
+    Exotic, JsPack, Object, Property, MIRROR_HOLE, PACK_BIGINT,
     PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM, PACK_UNDEFINED,
-    PROPERTY_META_OFFSET, PROPERTY_PACKED_OFFSET, PROP_ACCESSOR, PROP_PLAIN, PROP_WRITABLE,
+    PROPERTY_META_OFFSET, PROPERTY_PACKED_OFFSET, PROP_ACCESSOR, PROP_WRITABLE,
 };
 use lumen_codegen::{
     BinaryOp, Block, ConvOp, FloatCC, FunctionBuilder, IntCC, MemKind, Type, Value as IrValue,
 };
+use lumen_vm::bytecode::jit::ViewKinds;
+use lumen_vm::table::entry_vec::{INLINE_FLAG, RECORD_SLOTS};
 use std::sync::OnceLock;
 
 // Zero-extending load of a `u32` field into a pointer-typed (`PTR`) IR value.
@@ -58,6 +60,20 @@ use std::sync::OnceLock;
 const PTR_U32: MemKind = MemKind::I64U32;
 #[cfg(target_pointer_width = "32")]
 const PTR_U32: MemKind = MemKind::I32;
+
+/// The alias class of value words (properties, elements, iterator record parts).
+/// The value words of variables' cells.
+pub(crate) const CELLS: lumen_codegen::ir::AliasClass = super::mem::CELL;
+/// What says of an object which kind of callable, cell or record it is.
+pub(crate) const HEADERS: lumen_codegen::ir::AliasClass = super::mem::OBJ;
+/// What making or refilling a record writes.
+pub(crate) const RECORD_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::RECORD_WRITES;
+pub(crate) const LOOP_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::LOOP_WRITES;
+/// The memory entering a typed array into the element window writes.
+pub(crate) const WINDOWS: &[lumen_codegen::ir::AliasClass] = &[super::mem::TAW, super::mem::TST, super::mem::RC];
+pub(crate) const ELEMENT_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::ELEMENT_WRITES;
+pub(crate) const PROPERTY_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::PROPERTY_WRITES;
+pub(crate) const KEY_MEMO: &[lumen_codegen::ir::AliasClass] = super::mem::KEY_MEMO;
 
 const JS_PACK: lumen_vm::value::PackLayoutInfo = <JsPack as lumen_vm::value::PackSpec>::LAYOUT;
 const PACK_PAYLOAD: u64 = JS_PACK.payload_mask;
@@ -117,18 +133,15 @@ struct Layout {
     elems: i32,
     /// Tag bits of the sidecar word (masked off before use).
     elems_tag: i64,
-    /// Packed first-element pointer (null = not packed) / `u32` length, in the sidecar.
+    /// `Props::elem_mode` and `Props::has_far` (bool bytes).
+    elem_mode: i32,
+    has_far: i32,
+    /// Packed first-element pointer (null = not packed) / `u32` length and capacity / `flat`
+    /// (a bool byte), in the sidecar.
     packed_ptr: i32,
     packed_len: i32,
-    /// The sidecar's nullable `Box<Classic>` word.
-    classic: i32,
-    /// Relative to the `Classic`: the `Vec<u32>` pointer / length words, the `Vec<f64>`
-    /// mirror's, and the `u8` mirror flags.
-    elems_ptr: i32,
-    elems_len: i32,
-    mirror_ptr: i32,
-    mirror_len: i32,
-    mirror_flags: i32,
+    packed_cap: i32,
+    packed_flat: i32,
     prop_size: i64,
     prop_packed: i32,
     prop_meta: i32,
@@ -169,8 +182,6 @@ fn layout() -> Option<&'static Layout> {
                 crate::value::GC_BORROW_OFFSET,
             );
             let p = crate::value::jit_props_layout()?;
-            let (u32_ptr, u32_len) = vec_layout::<u32>(7)?;
-            let (f64_ptr, f64_len) = vec_layout::<f64>(7.0)?;
             let props = obj + std::mem::offset_of!(Object, props);
             let i = |x: usize| i32::try_from(x).ok();
             Some(Layout {
@@ -191,12 +202,10 @@ fn layout() -> Option<&'static Layout> {
                 elems_tag: p.elems_tag as i64,
                 packed_ptr: i(p.packed_ptr)?,
                 packed_len: i(p.packed_len)?,
-                classic: i(p.dense_classic)?,
-                elems_ptr: i(p.classic_elems + u32_ptr)?,
-                elems_len: i(p.classic_elems + u32_len)?,
-                mirror_ptr: i(p.classic_mirror + f64_ptr)?,
-                mirror_len: i(p.classic_mirror + f64_len)?,
-                mirror_flags: i(p.classic_mirror_flags)?,
+                packed_cap: i(p.packed_cap)?,
+                packed_flat: i(p.packed_flat)?,
+                elem_mode: i(props + p.elem_mode)?,
+                has_far: i(props + p.has_far)?,
                 prop_size: std::mem::size_of::<Property>() as i64,
                 prop_packed: i(PROPERTY_PACKED_OFFSET)?,
                 prop_meta: i(PROPERTY_META_OFFSET)?,
@@ -237,8 +246,8 @@ fn always_miss(fb: &mut FunctionBuilder, miss: Block) {
     fb.switch_to_block(dead);
 }
 
-/// Guard `v` holds an object whose cell is not mutably borrowed (`write`: not borrowed at all)
-/// and return its `Gc` handle word.
+/// Guard `v` holds an object (`write`: whose cell is not borrowed) and return its `Gc` handle
+/// word. The engine holds no exclusive borrow of an object while script runs.
 ///
 /// Loads of an object's own header fields and of its element storage's are `stable` (see
 /// `MemFlags`): the object's tag and the storage pointers they are reached through make them
@@ -248,25 +257,44 @@ fn object(fb: &mut FunctionBuilder, l: &Layout, v: IrValue, miss: Block, write: 
     let is_obj = cmp_imm(fb, IntCC::Eq, Type::I32, tag, TAG_OBJ as i64);
     guard(fb, is_obj, miss);
     let gc = fb.load(PTR_MEM, v, VALUE_PAYLOAD);
-    let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj().stable());
-    let free = if write {
-        cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0)
-    } else {
-        cmp_imm(
-            fb,
-            IntCC::Ult,
-            Type::I32,
-            flag,
-            crate::value::BORROW_MUT as i64,
-        )
-    };
-    guard(fb, free, miss);
+    if write {
+        unborrowed(fb, l, gc, miss);
+    }
     gc
 }
 
-/// Guard the object's `exotic` byte is `kind` and its `ic_plain` byte is set.
+/// Guard that the object at `gc` is not borrowed, and that nothing watches it.
+fn unborrowed(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) {
+    let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
+    let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
+    guard(fb, free, miss);
+}
+
+/// Whether a match of the shape id `shape` alone proves an ordinary object whose named entries
+/// are all writable data properties of its own (see `value::props::shapes::SHAPE_ODD`).
+fn telling(shape: u32) -> bool {
+    shape & crate::value::JIT_SHAPE_ODD == 0
+}
+
+/// Guard the object's `exotic` byte is one of `kinds` and its `ic_plain` byte is set.
 fn exotic_is(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, kinds: &[Exotic], miss: Block) {
-    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj().stable());
+    // Both bytes at once, without the one bit that two kinds differ in.
+    let differ = match *kinds {
+        [_] => Some(0),
+        [a, b] => Some(a as u8 ^ b as u8).filter(|d| d.is_power_of_two()),
+        _ => None,
+    };
+    let both = cfg!(target_endian = "little") && l.ic_plain & 1 == 0 && l.exotic == l.ic_plain + 1;
+    if let Some(differ) = differ.filter(|_| both) {
+        let mut word = fb.load_with(MemKind::I32U16, gc, l.ic_plain, super::mem::obj());
+        if differ != 0 {
+            word = bin_imm(fb, BinaryOp::Band, Type::I32, word, !(i64::from(differ) << 8));
+        }
+        let want = i64::from(kinds[0] as u8 & !differ) << 8 | 1;
+        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, word, want);
+        return guard(fb, ok, miss);
+    }
+    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
     let mut ok = None;
     for &k in kinds {
         let c = cmp_imm(fb, IntCC::Eq, Type::I32, ex, k as u8 as i64);
@@ -276,7 +304,7 @@ fn exotic_is(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, kinds: &[Exotic]
         });
     }
     // `ic_plain` is a bool byte: exactly 0 or 1.
-    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj().stable());
+    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
     let ok = fb.binary(BinaryOp::Band, ok.expect("at least one kind"), plain);
     guard(fb, ok, miss);
 }
@@ -289,97 +317,32 @@ pub(crate) fn is_num_bits(fb: &mut FunctionBuilder, bits: IrValue) -> IrValue {
 /// The sidecar `DenseBuffers` pointer, guarded non-null (no sidecar = no elements), with its
 /// tag bits masked off.
 fn dense(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> IrValue {
-    let d = fb.load_with(PTR_MEM, gc, l.elems, super::mem::obj().stable());
+    let d = fb.load_with(PTR_MEM, gc, l.elems, super::mem::obj());
     let present = cmp_imm(fb, IntCC::Ne, PTR, d, 0);
     guard(fb, present, miss);
     bin_imm(fb, BinaryOp::Band, PTR, d, !l.elems_tag)
 }
 
-/// Own dense element `i` — `Props::get_index`'s lookup: packed storage, else the classic
-/// `elems` slot map into `entries`. Misses when the element is not in the dense storage (out
-/// of range, a classic hole, a sparse "far" key); a packed hole is an `Empty` word. With
-/// `owned`, the `entries` route also requires an owned (mutable, not copy-on-write shared)
-/// entry block. Returns `(address of the NaN-boxed value word, descriptor meta word, I32 1 if
-/// it lives in entries / 0 if packed)`: a packed element is a plain data property.
-fn element_prop(
-    fb: &mut FunctionBuilder,
-    l: &Layout,
-    gc: IrValue,
-    d: IrValue,
-    i: IrValue,
-    miss: Block,
-    owned: bool,
-) -> (IrValue, IrValue, IrValue) {
-    let join = fb.create_block();
-    let word = fb.append_block_param(join, PTR);
-    let meta = fb.append_block_param(join, PTR);
-    let in_entries = fb.append_block_param(join, Type::I32);
-
-    let packed = fb.create_block();
-    let classic = fb.create_block();
-    let base = fb.load_with(PTR_MEM, d, l.packed_ptr, super::mem::dense().stable());
-    let is_packed = cmp_imm(fb, IntCC::Ne, PTR, base, 0);
-    fb.brif(is_packed, packed, &[], classic, &[]);
-    fb.seal_block(packed);
-    fb.seal_block(classic);
-
-    // Packed (in-box slots or a heap buffer), indexed directly.
-    fb.switch_to_block(packed);
-    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense().stable());
+/// The address of the word of own element `i` in the packed storage `d`, a plain data property when
+/// it is no hole (`Empty`). Misses when it is not there: out of range, or an array whose elements
+/// need descriptors or are far apart, which keeps none packed.
+fn packed_element(fb: &mut FunctionBuilder, l: &Layout, d: IrValue, i: IrValue, miss: Block) -> IrValue {
+    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense());
     fb.guard_in_bounds(i, len, miss);
-    let p = fb.scaled_addr(base, i, ELEM_SIZE);
-    let plain = fb.iconst(PTR, PROP_PLAIN as i64);
-    let zero = fb.iconst(Type::I32, 0);
-    fb.jump(join, &[p, plain, zero]);
-
-    // Classic: `elems[i]` is the entries slot, or `NO_SLOT` for a hole.
-    fb.switch_to_block(classic);
-    let c = fb.load_with(PTR_MEM, d, l.classic, super::mem::dense().stable());
-    let has = cmp_imm(fb, IntCC::Ne, PTR, c, 0);
-    guard(fb, has, miss);
-    if owned {
-        let cap = fb.load_with(PTR_U32, gc, l.entries_cap, super::mem::obj().stable());
-        let is_owned = cmp_imm(fb, IntCC::Ne, PTR, cap, 0);
-        guard(fb, is_owned, miss);
-    }
-    let elen = fb.load_with(PTR_MEM, c, l.elems_len, super::mem::dense().stable());
-    let inb = fb.icmp(IntCC::Ult, i, elen);
-    guard(fb, inb, miss);
-    let eptr = fb.load_with(PTR_MEM, c, l.elems_ptr, super::mem::dense().stable());
-    let at = fb.scaled_addr(eptr, i, 4);
-    let slot = fb.load_with(PTR_U32, at, 0, super::mem::dense());
-    // Also rejects `NO_SLOT` (u32::MAX), which is never below a u32 entry count.
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj().stable());
-    let inb = fb.icmp(IntCC::Ult, slot, nent);
-    guard(fb, inb, miss);
-    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj().stable());
-    let p = fb.scaled_addr(base, slot, l.prop_size);
-    let m = fb.load_with(PTR_MEM, p, l.prop_meta, super::mem::obj());
-    let w = bin_imm(fb, BinaryOp::Iadd, PTR, p, l.prop_packed as i64);
-    let one = fb.iconst(Type::I32, 1);
-    fb.jump(join, &[w, m, one]);
-
-    fb.seal_block(join);
-    fb.switch_to_block(join);
-    (word, meta, in_entries)
+    let base = fb.load_with(PTR_MEM, d, l.packed_ptr, super::mem::dense());
+    fb.scaled_addr(base, i, ELEM_SIZE)
 }
 
 /// Guard `prop` is a data property (no accessor) holding a number; return it as F64.
 fn data_num(fb: &mut FunctionBuilder, l: &Layout, prop: IrValue, miss: Block) -> IrValue {
     let meta = fb.load_with(PTR_MEM, prop, l.prop_meta, super::mem::obj());
-    let word = bin_imm(fb, BinaryOp::Iadd, PTR, prop, l.prop_packed as i64);
-    meta_word_num(fb, word, meta, miss)
-}
-
-/// [`data_num`] for the value word at `word` with descriptor `meta` (see [`element_prop`]).
-fn meta_word_num(fb: &mut FunctionBuilder, word: IrValue, meta: IrValue, miss: Block) -> IrValue {
     let acc = bin_imm(fb, BinaryOp::Band, PTR, meta, PROP_ACCESSOR as i64);
     let data = cmp_imm(fb, IntCC::Eq, PTR, acc, 0);
     guard(fb, data, miss);
-    let bits = fb.load_with(MemKind::I64, word, 0, super::mem::val());
+    let bits = fb.load_with(MemKind::I64, prop, l.prop_packed, super::mem::val());
     let num = is_num_bits(fb, bits);
     guard(fb, num, miss);
-    fb.load_with(MemKind::F64, word, 0, super::mem::val())
+    fb.load_with(MemKind::F64, prop, l.prop_packed, super::mem::val())
 }
 
 // ----- emitters --------------------------------------------------------------------------------
@@ -401,10 +364,7 @@ pub(crate) fn elem_get_word(
     exotic_is(fb, l, gc, &[Exotic::None, Exotic::Array], miss);
     let i = fb.index_from_f64(index, PTR, miss);
     let d = dense(fb, l, gc, miss);
-    let (word, meta, _) = element_prop(fb, l, gc, d, i, miss, false);
-    let acc = bin_imm(fb, BinaryOp::Band, PTR, meta, PROP_ACCESSOR as i64);
-    let data = cmp_imm(fb, IntCC::Eq, PTR, acc, 0);
-    guard(fb, data, miss);
+    let word = packed_element(fb, l, d, i, miss);
     let bits = fb.load_with(MemKind::I64, word, 0, super::mem::val());
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, bits, 48);
     let hole = cmp_imm(fb, IntCC::Ne, Type::I64, top, TOP_EMPTY);
@@ -412,14 +372,44 @@ pub(crate) fn elem_get_word(
     bits
 }
 
+/// The element `index` of the array or plain object `v` when it is packed and its value needs no drop:
+/// the address of its word, and the element storage.
+fn plain_element(fb: &mut FunctionBuilder, l: &Layout, v: IrValue, index: IrValue, miss: Block) -> (IrValue, IrValue) {
+    let gc = object(fb, l, v, miss, true);
+    exotic_is(fb, l, gc, &[Exotic::None, Exotic::Array], miss);
+    let i = fb.index_from_f64(index, PTR, miss);
+    let d = dense(fb, l, gc, miss);
+    let word = packed_element(fb, l, d, i, miss);
+    let old = fb.load_with(MemKind::I64, word, 0, super::mem::val());
+    let bad = needs_release(fb, old);
+    let droppable = cmp_imm(fb, IntCC::Eq, Type::I32, bad, 0);
+    guard(fb, droppable, miss);
+    (word, d)
+}
+
+/// The packed elements of the storage `d` may hold a handle from here on: they are released and
+/// copied one by one.
+fn holds_handles(fb: &mut FunctionBuilder, l: &Layout, d: IrValue) {
+    let no = fb.iconst(Type::I32, 0);
+    fb.store_with(MemKind::I32U8, d, no, l.packed_flat, super::mem::proof());
+}
+
+/// `ElemPlainRef::at`: the word [`plain_element`] finds.
+pub(crate) fn elem_plain_at(fb: &mut FunctionBuilder, v: IrValue, index: IrValue, miss: Block) -> IrValue {
+    let Some(l) = layout() else {
+        always_miss(fb, miss);
+        return fb.iconst(PTR, 0);
+    };
+    let (word, d) = plain_element(fb, l, v, index, miss);
+    holds_handles(fb, l, d);
+    word
+}
+
 /// `v[index] = n` (n F64) overwriting an existing dense `Array` element that currently holds a
 /// trivially-droppable value, or storing into a numeric typed array (with the typed array's
 /// conversion). Misses on anything else (including appends, frozen arrays, holes).
 ///
-/// `Props::set_index_value`'s overwrite, inline: the element must exist as a writable data
-/// property holding a non-refcounted, non-`Empty` value; an `entries`-backed element also
-/// updates the numeric mirror (and clears `MIRROR_ALL_I32` for a non-int32 value) while the
-/// mirror is on. Every guard precedes the first store. Typed arrays always miss.
+/// `Props::set_index_value`'s overwrite of a packed element, inline.
 pub(crate) fn elem_set_num(
     fb: &mut FunctionBuilder,
     v: IrValue,
@@ -431,111 +421,28 @@ pub(crate) fn elem_set_num(
         always_miss(fb, miss);
         return;
     };
-    let gc = object(fb, l, v, miss, true);
-    exotic_is(fb, l, gc, &[Exotic::None, Exotic::Array], miss);
-    let i = fb.index_from_f64(index, PTR, miss);
-    let d = dense(fb, l, gc, miss);
-    let (word, meta, in_entries) = element_prop(fb, l, gc, d, i, miss, true);
-
-    // Writable data property.
-    let attrs = bin_imm(
-        fb,
-        BinaryOp::Band,
-        PTR,
-        meta,
-        (PROP_ACCESSOR | PROP_WRITABLE) as i64,
-    );
-    let writable = cmp_imm(fb, IntCC::Eq, PTR, attrs, PROP_WRITABLE as i64);
-    guard(fb, writable, miss);
-
-    // The old value needs no drop and is not a packed hole (`Empty`).
-    let old = fb.load_with(MemKind::I64, word, 0, super::mem::val());
-    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, old, 48);
-    let empty = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_EMPTY);
-    let ge = cmp_imm(fb, IntCC::Uge, Type::I64, top, TOP_BIGINT);
-    let le = cmp_imm(fb, IntCC::Ule, Type::I64, top, TOP_SYM);
-    let rc_prim = fb.binary(BinaryOp::Band, ge, le);
-    let obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
-    let bad = fb.binary(BinaryOp::Bor, empty, rc_prim);
-    let bad = fb.binary(BinaryOp::Bor, bad, obj);
-    let droppable = cmp_imm(fb, IntCC::Eq, Type::I32, bad, 0);
-    guard(fb, droppable, miss);
-
-    // Mirror maintenance applies to `entries`-backed elements (which imply classic storage)
-    // while the mirror is on (packed storage has no mirror; `set_index_value` doesn't touch it
-    // there either).
-    let classic = fb.create_block();
-    let mirror = fb.create_block();
-    let store = fb.create_block();
-    fb.brif(in_entries, classic, &[], store, &[]);
-    fb.seal_block(classic);
-
-    fb.switch_to_block(classic);
-    let c = fb.load_with(PTR_MEM, d, l.classic, super::mem::dense());
-    let flags = fb.load_with(MemKind::I32U8, c, l.mirror_flags, super::mem::dense());
-    let on = bin_imm(fb, BinaryOp::Band, Type::I32, flags, MIRROR_OK as i64);
-    fb.brif(on, mirror, &[], store, &[]);
-    fb.seal_block(mirror);
-
-    fb.switch_to_block(mirror);
-    // The hole sentinel is never mirrored as data (the interpreter invalidates instead).
-    let nbits = fb.convert(ConvOp::Bitcast, Type::I64, n);
-    let hole = fb.iconst(Type::I64, MIRROR_HOLE as i64);
-    let not_hole = fb.icmp(IntCC::Ne, nbits, hole);
-    guard(fb, not_hole, miss);
-    // Lockstep (`mirror.len() == elems.len()`) holds whenever the flag does; guard anyway.
-    let mlen = fb.load_with(PTR_MEM, c, l.mirror_len, super::mem::dense());
-    let inb = fb.icmp(IntCC::Ult, i, mlen);
-    guard(fb, inb, miss);
-    let mptr = fb.load_with(PTR_MEM, c, l.mirror_ptr, super::mem::dense());
-    let at = fb.scaled_addr(mptr, i, 8);
-    fb.store_with(MemKind::F64, at, n, 0, super::mem::val());
-    // `f64_exact_i32`: bit-identical through an i32 round trip (excludes -0.0 and NaN).
-    let as_i32 = fb.convert(ConvOp::ToSintSat, Type::I32, n);
-    let back = fb.convert(ConvOp::FromSint, Type::F64, as_i32);
-    let back_bits = fb.convert(ConvOp::Bitcast, Type::I64, back);
-    let exact = fb.icmp(IntCC::Eq, back_bits, nbits);
-    let cleared = bin_imm(
-        fb,
-        BinaryOp::Band,
-        Type::I32,
-        flags,
-        !(MIRROR_ALL_I32 as i64),
-    );
-    // The flag changes at most once per array: its store stays off the hot path, so a loop
-    // storing numbers writes no storage bookkeeping (and keeps its array guards hoistable).
-    let same = fb.icmp(IntCC::Eq, cleared, flags);
-    let keep = fb.binary(BinaryOp::Bor, exact, same);
-    let clear = fb.create_block();
-    fb.brif(keep, store, &[], clear, &[]);
-    fb.seal_block(clear);
-    fb.switch_to_block(clear);
-    fb.mark_cold();
-    fb.store_with(MemKind::I32U8, c, cleared, l.mirror_flags, super::mem::dense());
-    fb.jump(store, &[]);
-    fb.seal_block(store);
-
-    // The entry: `PackedValue::pack(Num(n))` — raw bits, NaN canonicalized.
-    fb.switch_to_block(store);
+    let (word, _) = plain_element(fb, l, v, index, miss);
+    // `PackedValue::pack(Num(n))`: raw bits, NaN canonicalized.
     let packed = num_word(fb, n);
     fb.store_with(MemKind::I64, word, packed, 0, super::mem::val());
 }
 
 // ----- typed arrays ----------------------------------------------------------------------------
 //
-// Typed arrays are found through the element window (`builtins::typedarray::TaWin`): a
-// direct-mapped table at a fixed address per thread, filled by the interpreter's element paths.
-// The emitters below embed that address, so AOT code never uses them (`ElemSpec::get_native`).
+// The elements of a typed array are found through the record its object holds
+// (`builtins::typedarray::TaWin`), made by the interpreter's element paths. AOT code never uses
+// the emitters below (`ElemSpec::get_native`).
 
-/// Offsets into a window entry and into the byte store it names.
+/// Offsets into a view's object, its record and the byte store that names.
 struct TaGeo {
-    entry_size: i64,
-    obj: i32,
+    /// The record's pointer, the byte that tells the object has one, and that byte's value.
+    view: (i32, i32, u8),
     store: i32,
     off: i32,
     end: i32,
     len: i32,
     code: i32,
+    proof: i32,
     s_ptr: i32,
     s_len: i32,
     s_borrow: i32,
@@ -546,17 +453,17 @@ struct TaGeo {
 
 fn ta_geo() -> Option<TaGeo> {
     use crate::builtins::typedarray::TaWin;
-    use std::mem::{offset_of, size_of};
+    use std::mem::offset_of;
     let s = lumen_common::buffer::NATIVE_LAYOUT;
     let i = |x: usize| i32::try_from(x).ok();
     Some(TaGeo {
-        entry_size: size_of::<TaWin>() as i64,
-        obj: i(offset_of!(TaWin, obj))?,
+        view: crate::bytecode::shared::lang::view_layout(),
         store: i(offset_of!(TaWin, store))?,
         off: i(offset_of!(TaWin, off))?,
         end: i(offset_of!(TaWin, end))?,
         len: i(offset_of!(TaWin, len))?,
         code: i(offset_of!(TaWin, code))?,
+        proof: i(offset_of!(TaWin, proof))?,
         s_ptr: i(s.ptr)?,
         s_len: i(s.len)?,
         s_borrow: i(s.borrow)?,
@@ -566,7 +473,7 @@ fn ta_geo() -> Option<TaGeo> {
     })
 }
 
-/// The element kinds of the window in the order compiled code tests them (`win_code`): the
+/// The element kinds of the records in the order compiled code tests them (`win_code`): the
 /// code, the access, and how a number is converted for a store.
 #[derive(Clone, Copy)]
 enum TaElem {
@@ -593,10 +500,6 @@ const TA_ELEMS: [TaElem; 9] = [
     TaElem::F32,
 ];
 
-const _: () = {
-    assert!(crate::builtins::typedarray::TA_WIN_SLOTS.is_power_of_two());
-};
-
 impl TaElem {
     fn size_shift(self) -> i64 {
         match self {
@@ -608,9 +511,8 @@ impl TaElem {
     }
 }
 
-/// Guard that the typed array in the value at `v` has a window entry the number `index` is
-/// inside, and that its store is long enough and not lent; returns `(entry, element number,
-/// store)`. Nothing is written.
+/// Guard that the typed array in the value at `v` has a record the number `index` is inside, and
+/// that its store is long enough and not lent; returns `(record, element number, store)`. Nothing is written.
 fn ta_entry(
     fb: &mut FunctionBuilder,
     g: &TaGeo,
@@ -623,35 +525,61 @@ fn ta_entry(
     guard(fb, is_obj, miss);
     let gc = fb.load(PTR_MEM, v, VALUE_PAYLOAD);
     let i = fb.index_from_f64(index, PTR, miss);
-    let a = bin_imm(fb, BinaryOp::Ushr, PTR, gc, 4);
-    let b = bin_imm(fb, BinaryOp::Ushr, PTR, gc, 8);
-    let h = fb.binary(BinaryOp::Bxor, a, b);
-    let h = bin_imm(
-        fb,
-        BinaryOp::Band,
-        PTR,
-        h,
-        crate::builtins::typedarray::TA_WIN_SLOTS as i64 - 1,
-    );
-    let base = fb.iconst(PTR, crate::builtins::typedarray::win_addr() as i64);
-    let entry = fb.scaled_addr(base, h, g.entry_size);
-    let obj = fb.load_with(PTR_MEM, entry, g.obj, super::mem::taw());
-    let same = fb.icmp(IntCC::Eq, obj, gc);
-    guard(fb, same, miss);
+    let entry = ta_find(fb, g, gc, miss);
     let len = fb.load_with(PTR_MEM, entry, g.len, super::mem::taw());
     fb.guard_in_bounds(i, len, miss);
-    let store = fb.load_with(PTR_MEM, entry, g.store, super::mem::taw());
-    let end = fb.load_with(PTR_MEM, entry, g.end, super::mem::taw());
-    let slen = fb.load_with(PTR_MEM, store, g.s_len, super::mem::tst());
-    let long = fb.icmp(IntCC::Uge, slen, end);
-    guard(fb, long, miss);
+    let store = ta_store(fb, g, entry, miss);
     let lends = fb.load_with(MemKind::I32, store, g.s_lends, super::mem::tst());
     let free = cmp_imm(fb, IntCC::Eq, Type::I32, lends, 0);
     guard(fb, free, miss);
     (entry, i, store)
 }
 
-/// The address of element `i` (a `PTR` element number) for the entry and store from
+/// The store of the record `entry`, once it is long enough for the view.
+fn ta_store(fb: &mut FunctionBuilder, g: &TaGeo, entry: IrValue, miss: Block) -> IrValue {
+    let store = fb.load_with(PTR_MEM, entry, g.store, super::mem::taw());
+    let end = fb.load_with(PTR_MEM, entry, g.end, super::mem::taw());
+    let slen = fb.load_with(PTR_MEM, store, g.s_len, super::mem::tst());
+    let long = fb.icmp(IntCC::Uge, slen, end);
+    guard(fb, long, miss);
+    store
+}
+
+/// `v.length` for a typed array with a record that reads the built-in accessor (see
+/// `ta_meta::LengthProof`), as F64.
+fn ta_length(fb: &mut FunctionBuilder, l: &Layout, g: &TaGeo, v: IrValue, miss: Block) -> IrValue {
+    use crate::interpreter::ta_meta::LengthProof;
+    use std::mem::offset_of;
+    let gc = object(fb, l, v, miss, false);
+    let entry = ta_find(fb, g, gc, miss);
+    let proof = fb.load_with(PTR_MEM, entry, g.proof, super::mem::taw());
+    let want = fb.load_with(PTR_MEM, proof, offset_of!(LengthProof, proto) as i32, super::mem::taw());
+    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+    let same = fb.icmp(IntCC::Eq, proto, want);
+    guard(fb, same, miss);
+    let own = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let none = cmp_imm(fb, IntCC::Eq, PTR, own, 0);
+    guard(fb, none, miss);
+    for k in 0..2 {
+        let at = offset_of!(LengthProof, same) + k * std::mem::size_of::<usize>();
+        let flag = fb.load_with(PTR_MEM, proof, at as i32, super::mem::taw());
+        lumen_vm::bytecode::jit::steady_guard(fb, flag, miss);
+    }
+    ta_store(fb, g, entry, miss);
+    let len = fb.load_with(PTR_MEM, entry, g.len, super::mem::taw());
+    fb.convert(ConvOp::FromSint, Type::F64, len)
+}
+
+/// The record of the object at `gc`.
+fn ta_find(fb: &mut FunctionBuilder, g: &TaGeo, gc: IrValue, miss: Block) -> IrValue {
+    let (at, kind, view) = g.view;
+    let has = fb.load_with(MemKind::I32U8, gc, kind, super::mem::taw());
+    let found = cmp_imm(fb, IntCC::Eq, Type::I32, has, view as i64);
+    guard(fb, found, miss);
+    fb.load_with(PTR_MEM, gc, at, super::mem::taw())
+}
+
+/// The address of element `i` (a `PTR` element number) for the record and store from
 /// [`ta_entry`], without the element size: the first byte of the view.
 fn ta_base(fb: &mut FunctionBuilder, g: &TaGeo, entry: IrValue, store: IrValue) -> IrValue {
     let ptr = fb.load_with(PTR_MEM, store, g.s_ptr, super::mem::tst());
@@ -659,19 +587,26 @@ fn ta_base(fb: &mut FunctionBuilder, g: &TaGeo, entry: IrValue, store: IrValue) 
     fb.binary(BinaryOp::Iadd, ptr, off)
 }
 
-/// Branch on the entry's element code: calls `arm` once per kind, in a block of its own, and
+/// Branch on the record's element code: calls `arm` once per kind of `kinds`, in a block of its own, and
 /// leaves the builder where the arms rejoin (an arm falls through by returning; it must end its
-/// block with a jump to the `done` block it is given). The last kind needs no test.
+/// block with a jump to the `done` block it is given). The last kind needs no test when it may be any.
 fn ta_dispatch(
     fb: &mut FunctionBuilder,
     g: &TaGeo,
     entry: IrValue,
     done: Block,
+    kinds: ViewKinds,
+    miss: Block,
     mut arm: impl FnMut(&mut FunctionBuilder, TaElem),
 ) {
     let code = fb.load_with(MemKind::I32U8, entry, g.code, super::mem::taw());
-    for (c, kind) in TA_ELEMS.iter().enumerate() {
-        if c + 1 == TA_ELEMS.len() {
+    let last = (0..TA_ELEMS.len()).rfind(|&c| kinds.has(c as u8)).unwrap_or(0);
+    for (c, kind) in TA_ELEMS.iter().enumerate().filter(|&(c, _)| kinds.has(c as u8)) {
+        if c == last {
+            if kinds != ViewKinds::ANY {
+                let is = cmp_imm(fb, IntCC::Eq, Type::I32, code, c as i64);
+                guard(fb, is, miss);
+            }
             arm(fb, *kind);
             break;
         }
@@ -690,13 +625,14 @@ fn ta_dispatch(
 }
 
 /// The NaN-boxed word of element `i` of the typed array at `v` (see [`ta_entry`]). Misses on
-/// anything the window does not hold, an index outside the view, a store that is lent or being
+/// anything without a record, an index outside the view, a store that is lent or being
 /// written, or a non-number `index`.
 fn ta_get_word(
     fb: &mut FunctionBuilder,
     g: &TaGeo,
     v: IrValue,
     index: IrValue,
+    kinds: ViewKinds,
     miss: Block,
 ) -> IrValue {
     let (entry, i, store) = ta_entry(fb, g, v, index, miss);
@@ -706,7 +642,7 @@ fn ta_get_word(
     let base = ta_base(fb, g, entry, store);
     let done = fb.create_block();
     let word = fb.append_block_param(done, Type::I64);
-    ta_dispatch(fb, g, entry, done, |fb, kind| {
+    ta_dispatch(fb, g, entry, done, kinds, miss, |fb, kind| {
         let at = fb.scaled_addr(base, i, 1i64 << kind.size_shift());
         let flags = super::mem::tab();
         let w = match kind {
@@ -742,11 +678,23 @@ fn ta_get_word(
     word
 }
 
-/// `v[index] = n` (n F64) for a typed array of the window: the number converted as the element
+/// `v[index] = n` (n F64) for a typed array with a record: the number converted as the element
 /// kind does (`ToInt32` wrapping, clamping, rounding to single precision) and stored in place.
 /// Misses unless the store is quiet and writable (see `ByteStore::quiet_for_write`); every
 /// guard precedes the store.
-fn ta_set_num(fb: &mut FunctionBuilder, g: &TaGeo, v: IrValue, index: IrValue, n: IrValue, miss: Block) {
+fn ta_set_num(fb: &mut FunctionBuilder, g: &TaGeo, v: IrValue, index: IrValue, n: IrValue, kinds: ViewKinds, miss: Block) {
+    let (entry, i, base) = ta_writable(fb, g, v, index, miss);
+    let done = fb.create_block();
+    ta_dispatch(fb, g, entry, done, kinds, miss, |fb, kind| {
+        let at = fb.scaled_addr(base, i, 1i64 << kind.size_shift());
+        ta_put(fb, kind, at, n);
+        fb.jump(done, &[]);
+    });
+}
+
+/// The record of the typed array at `v`, `index` as an element number and the first byte of
+/// the view, once its store may be written.
+fn ta_writable(fb: &mut FunctionBuilder, g: &TaGeo, v: IrValue, index: IrValue, miss: Block) -> (IrValue, IrValue, IrValue) {
     let (entry, i, store) = ta_entry(fb, g, v, index, miss);
     let borrow = fb.load_with(MemKind::I32, store, g.s_borrow, super::mem::tst());
     let idle = cmp_imm(fb, IntCC::Eq, Type::I32, borrow, 0);
@@ -756,42 +704,42 @@ fn ta_set_num(fb: &mut FunctionBuilder, g: &TaGeo, v: IrValue, index: IrValue, n
     let open = cmp_imm(fb, IntCC::Eq, Type::I32, blocked, 0);
     guard(fb, open, miss);
     let base = ta_base(fb, g, entry, store);
-    let done = fb.create_block();
-    ta_dispatch(fb, g, entry, done, |fb, kind| {
-        let at = fb.scaled_addr(base, i, 1i64 << kind.size_shift());
-        let flags = super::mem::tab();
-        match kind {
-            TaElem::F64 => fb.store_with(MemKind::F64, at, n, 0, flags),
-            TaElem::F32 => {
-                let f = fb.convert(ConvOp::Demote, Type::F32, n);
-                fb.store_with(MemKind::F32, at, f, 0, flags);
-            }
-            TaElem::U8Clamped => {
-                let zero = fb.f64const(0.0);
-                let positive = fb.fcmp(FloatCC::Gt, n, zero);
-                let x = fb.select(positive, n, zero);
-                let top = fb.f64const(255.0);
-                let below = fb.fcmp(FloatCC::Lt, x, top);
-                let x = fb.select(below, x, top);
-                let x = fb.unary(lumen_codegen::UnaryOp::Nearest, x);
-                let x = fb.convert(ConvOp::ToSintSat, Type::I32, x);
-                fb.store_with(MemKind::I32U8, at, x, 0, flags);
-            }
-            _ => {
-                let k = match kind {
-                    TaElem::U8 | TaElem::I8 => MemKind::I32U8,
-                    TaElem::I16 | TaElem::U16 => MemKind::I32U16,
-                    _ => MemKind::I32,
-                };
-                let x = fb.convert(ConvOp::ToJsInt32, Type::I32, n);
-                fb.store_with(k, at, x, 0, flags);
-            }
-        }
-        fb.jump(done, &[]);
-    });
+    (entry, i, base)
 }
 
-/// [`elem_get_word`], then typed arrays through the element window when the object is not a
+/// Store the number `n` into the element of kind `kind` at `at`.
+fn ta_put(fb: &mut FunctionBuilder, kind: TaElem, at: IrValue, n: IrValue) {
+    let flags = super::mem::tab();
+    match kind {
+        TaElem::F64 => fb.store_with(MemKind::F64, at, n, 0, flags),
+        TaElem::F32 => {
+            let f = fb.convert(ConvOp::Demote, Type::F32, n);
+            fb.store_with(MemKind::F32, at, f, 0, flags);
+        }
+        TaElem::U8Clamped => {
+            let zero = fb.f64const(0.0);
+            let positive = fb.fcmp(FloatCC::Gt, n, zero);
+            let x = fb.select(positive, n, zero);
+            let top = fb.f64const(255.0);
+            let below = fb.fcmp(FloatCC::Lt, x, top);
+            let x = fb.select(below, x, top);
+            let x = fb.unary(lumen_codegen::UnaryOp::Nearest, x);
+            let x = fb.convert(ConvOp::ToSintSat, Type::I32, x);
+            fb.store_with(MemKind::I32U8, at, x, 0, flags);
+        }
+        _ => {
+            let k = match kind {
+                TaElem::U8 | TaElem::I8 => MemKind::I32U8,
+                TaElem::I16 | TaElem::U16 => MemKind::I32U16,
+                _ => MemKind::I32,
+            };
+            let x = fb.convert(ConvOp::ToJsInt32, Type::I32, n);
+            fb.store_with(k, at, x, 0, flags);
+        }
+    }
+}
+
+/// [`elem_get_word`], then typed arrays through their records when the object is not a
 /// plain array or object.
 pub(crate) fn elem_get_word_native(
     fb: &mut FunctionBuilder,
@@ -809,14 +757,14 @@ pub(crate) fn elem_get_word_native(
     fb.jump(join, &[bits]);
     fb.seal_block(ta);
     fb.switch_to_block(ta);
-    let t = ta_get_word(fb, &g, v, index, miss);
+    let t = ta_get_word(fb, &g, v, index, ViewKinds::ANY, miss);
     fb.jump(join, &[t]);
     fb.seal_block(join);
     fb.switch_to_block(join);
     out
 }
 
-/// [`elem_set_num`], then typed arrays through the element window.
+/// [`elem_set_num`], then typed arrays through their records.
 pub(crate) fn elem_set_num_native(
     fb: &mut FunctionBuilder,
     v: IrValue,
@@ -833,34 +781,84 @@ pub(crate) fn elem_set_num_native(
     fb.jump(join, &[]);
     fb.seal_block(ta);
     fb.switch_to_block(ta);
-    ta_set_num(fb, &g, v, index, n, miss);
+    ta_set_num(fb, &g, v, index, n, ViewKinds::ANY, miss);
     fb.jump(join, &[]);
     fb.seal_block(join);
     fb.switch_to_block(join);
 }
 
-/// `v.length` for an `Array`, a string or a typed array, as F64. Misses otherwise.
+/// Typed arrays alone through their records, of the element codes `kinds`.
+pub(crate) fn elem_get_word_view(fb: &mut FunctionBuilder, v: IrValue, index: IrValue, kinds: ViewKinds, miss: Block) -> IrValue {
+    let Some(g) = ta_geo() else {
+        always_miss(fb, miss);
+        return fb.iconst(Type::I64, 0);
+    };
+    ta_get_word(fb, &g, v, index, kinds, miss)
+}
+
+/// [`elem_get_word_view`]'s store.
+pub(crate) fn elem_set_num_view(fb: &mut FunctionBuilder, v: IrValue, index: IrValue, n: IrValue, kinds: ViewKinds, miss: Block) {
+    let Some(g) = ta_geo() else {
+        always_miss(fb, miss);
+        return;
+    };
+    ta_set_num(fb, &g, v, index, n, kinds, miss);
+}
+
+/// The address of the element [`elem_set_num_view`] stores, of element code `kind`.
+pub(crate) fn elem_view_at(fb: &mut FunctionBuilder, v: IrValue, index: IrValue, kind: u8, miss: Block) -> IrValue {
+    let (Some(g), Some(elem)) = (ta_geo(), TA_ELEMS.get(kind as usize)) else {
+        always_miss(fb, miss);
+        return fb.iconst(PTR, 0);
+    };
+    let (entry, i, base) = ta_writable(fb, &g, v, index, miss);
+    let code = fb.load_with(MemKind::I32U8, entry, g.code, super::mem::taw());
+    let is = cmp_imm(fb, IntCC::Eq, Type::I32, code, kind as i64);
+    guard(fb, is, miss);
+    fb.scaled_addr(base, i, 1i64 << elem.size_shift())
+}
+
+/// The store into the element at [`elem_view_at`]'s address.
+pub(crate) fn elem_view_put(fb: &mut FunctionBuilder, at: IrValue, n: IrValue, kind: u8) {
+    if let Some(&elem) = TA_ELEMS.get(kind as usize) {
+        ta_put(fb, elem, at, n);
+    }
+}
+
+/// `v.length` for an `Array` or an all-ASCII string, as F64. Misses otherwise.
 pub(crate) fn length(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
-    array_len_i64(fb, v, miss).1
+    array_len(fb, v, miss)
+}
+
+/// [`length`], then typed arrays through the element window.
+pub(crate) fn length_native(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
+    let (Some(l), Some(g)) = (layout(), ta_geo()) else {
+        return length(fb, v, miss);
+    };
+    let view = fb.create_block();
+    let n = array_len(fb, v, view);
+    let join = fb.create_block();
+    let out = fb.append_block_param(join, Type::F64);
+    fb.jump(join, &[n]);
+    fb.seal_block(view);
+    fb.switch_to_block(view);
+    let n = ta_length(fb, l, &g, v, miss);
+    fb.jump(join, &[n]);
+    fb.seal_block(join);
+    fb.switch_to_block(join);
+    out
 }
 
 /// Strings: the byte length when the all-ASCII hint is set (otherwise UTF-16 length differs
 /// from the UTF-8 byte count: miss). Arrays (`Exotic::Array`, ic-plain): the own `length` data
 /// property, found through the shape's `len_slot` memo like `Props::length_property`. Typed
 /// arrays miss.
-pub(crate) fn array_len_i64(
-    fb: &mut FunctionBuilder,
-    v: IrValue,
-    miss: Block,
-) -> (IrValue, IrValue) {
+fn array_len(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
     let Some(l) = layout() else {
         always_miss(fb, miss);
-        let n = fb.iconst(Type::I64, 0);
-        let f = fb.f64const(0.0);
-        return (n, f);
+        return fb.f64const(0.0);
     };
     let done = fb.create_block();
-    let count = fb.append_block_param(done, Type::I64);
     let len_f = fb.append_block_param(done, Type::F64);
     let string = fb.create_block();
     let other = fb.create_block();
@@ -884,7 +882,7 @@ pub(crate) fn array_len_i64(
     guard(fb, ascii, miss);
     let n = fb.load_with(MemKind::I64U32, hdr, l.str_len, super::mem::str());
     let f = fb.convert(ConvOp::FromSint, Type::F64, n);
-    fb.jump(done, &[n, f]);
+    fb.jump(done, &[f]);
 
     fb.switch_to_block(other);
     let gc = object(fb, l, v, miss, false);
@@ -908,16 +906,11 @@ pub(crate) fn array_len_i64(
     let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
     let prop = fb.scaled_addr(base, slot, l.prop_size);
     let f = data_num(fb, l, prop, miss);
-    // An array length is a uint32; guard it anyway so the I64 is exact.
-    let n = fb.convert(ConvOp::ToSintSat, Type::I64, f);
-    let back = fb.convert(ConvOp::FromSint, Type::F64, n);
-    let exact = fb.fcmp(FloatCC::Eq, back, f);
-    guard(fb, exact, miss);
-    fb.jump(done, &[n, f]);
+    fb.jump(done, &[f]);
 
     fb.seal_block(done);
     fb.switch_to_block(done);
-    (count, len_f)
+    len_f
 }
 
 /// A snapshot of a property inline cache, taken at compile time from `chunk.caches[cache]`.
@@ -931,8 +924,9 @@ pub(crate) fn array_len_i64(
 #[derive(Default)]
 pub(crate) struct PropIc {
     ways: Vec<(u32, u32)>,
-    /// Prototype hits: `(shapes, receiver first and holder last; the holder's entry slot)`.
-    proto: Vec<(Vec<u32>, u32)>,
+    /// Prototype hits: `(shapes, receiver first and holder last; the holder's entry slot; the
+    /// holder may be an Array, and so may the receiver)` (`IC_ARR_KEYCHK`: the name is no index).
+    proto: Vec<(Vec<u32>, u32, bool)>,
     /// Cached absences (`IC_ABSENT`): the shapes of every level of a prototype chain (receiver
     /// first, ending in `null`) on which the name is missing — the read is `undefined`. Only
     /// reads use these.
@@ -971,9 +965,11 @@ impl PropIc {
 
     fn add(&mut self, st: &crate::bytecode::IcState) {
         let (ways, proto, absent) = (&mut self.ways, &mut self.proto, &mut self.absent);
-        // Exactly 0-3: no `IC_ARR_KEYCHK` (array holder) or `IC_GETTER`, and not EMPTY /
-        // ABSENT / CREATE.
-        let mids = match st.depth {
+        // Exactly 0-3, an array holder allowed past the receiver (`IC_ARR_KEYCHK`); no
+        // `IC_GETTER`, and not EMPTY / ABSENT / CREATE.
+        let keychk = st.depth < 0x80 && st.depth & crate::bytecode::IC_ARR_KEYCHK != 0;
+        let depth = if keychk { st.depth & !crate::bytecode::IC_ARR_KEYCHK } else { st.depth };
+        let mids = match depth {
             1 => Some(0),
             2 if st.mid_ok & 1 != 0 => Some(1),
             3 if st.mid_ok & 3 == 3 => Some(2),
@@ -985,8 +981,8 @@ impl PropIc {
             let mut chain = vec![st.recv_shape];
             chain.extend_from_slice(&[st.mid_shape, st.mid2_shape][..m]);
             chain.push(st.holder_shape);
-            if !proto.iter().any(|(c, _)| c[0] == st.recv_shape) {
-                proto.push((chain, st.slot));
+            if !proto.iter().any(|(c, _, _)| c[0] == st.recv_shape) {
+                proto.push((chain, st.slot, keychk));
             }
         } else if st.depth == crate::bytecode::IC_ABSENT && (1..=4).contains(&st.slot) {
             let levels = [st.recv_shape, st.mid_shape, st.mid2_shape, st.holder_shape];
@@ -1019,115 +1015,117 @@ fn prop_word_l(
     ic: &PropIc,
     miss: Block,
 ) -> IrValue {
+    let gc = object(fb, l, v, miss, false);
+    prop_word_gc(fb, l, gc, ic, miss)
+}
+
+/// [`prop_word_l`] of the object at `gc`.
+fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, miss: Block) -> IrValue {
     const PLAIN: &[Exotic] = &[Exotic::None];
     const NAMED: &[Exotic] = &[Exotic::None, Exotic::Array, Exotic::StrWrap];
-    // An absence cached over an Array / String wrapper admits those receivers; own-slot ways
-    // still demand an ordinary one.
-    let relaxed = ic.absent.iter().any(|&(_, x)| x);
-    let gc = object(fb, l, v, miss, false);
-    exotic_is(fb, l, gc, if relaxed { NAMED } else { PLAIN }, miss);
+    const ARRAY: &[Exotic] = &[Exotic::None, Exotic::Array];
+    // An absence cached over an Array / String wrapper, or a method an Array holder has,
+    // admits those receivers; own-slot ways still demand an ordinary one.
+    let relaxed = ic.absent.iter().any(|&(_, x)| x) || ic.proto.iter().any(|p| p.2);
     let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
-
     let got = fb.create_block();
     let bits = fb.append_block_param(got, Type::I64);
-    for &(recv_shape, slot) in &ic.ways {
-        let Some(off) = (slot as i64)
-            .checked_mul(l.prop_size)
-            .and_then(|o| i32::try_from(o).ok())
-        else {
+    // Goes on where the receiver has one of the shapes `want`, which `next` does not.
+    let of_shape = |fb: &mut FunctionBuilder, want: &[u32]| {
+        let (hit, next) = (fb.create_block(), fb.create_block());
+        let same = shape_among(fb, shape, want);
+        fb.brif(same, hit, &[], next, &[]);
+        fb.seal_block(hit);
+        fb.seal_block(next);
+        fb.switch_to_block(hit);
+        next
+    };
+    for odd in [false, true] {
+        let ways = || ic.ways.iter().filter(|w| telling(w.0) != odd);
+        let proto = || ic.proto.iter().filter(|p| telling(p.0[0]) != odd);
+        let absent = || ic.absent.iter().filter(|a| telling(a.0[0]) != odd);
+        if ways().next().is_none() && proto().next().is_none() && absent().next().is_none() {
             continue;
-        };
-        let hit = fb.create_block();
-        let next = fb.create_block();
-        let same = cmp_imm(fb, IntCC::Eq, Type::I32, shape, recv_shape as i32 as i64);
-        fb.brif(same, hit, &[], next, &[]);
-        fb.seal_block(hit);
-        fb.seal_block(next);
-
-        fb.switch_to_block(hit);
-        if relaxed {
-            exotic_is(fb, l, gc, PLAIN, miss);
         }
-        let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
-        if cfg!(feature = "embed") {
-            l.record_tail().load(fb, gc, inb, slot, miss, got);
-        } else {
-            guard(fb, inb, miss);
+        if odd {
+            exotic_is(fb, l, gc, if relaxed { NAMED } else { PLAIN }, miss);
         }
-        let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
-        let meta = fb.load_with(PTR_MEM, base, off + l.prop_meta, super::mem::obj());
-        let acc = bin_imm(fb, BinaryOp::Band, PTR, meta, PROP_ACCESSOR as i64);
-        let data = cmp_imm(fb, IntCC::Eq, PTR, acc, 0);
-        guard(fb, data, miss);
-        let b = fb.load_with(MemKind::I64, base, off + l.prop_packed, super::mem::val());
-        fb.jump(got, &[b]);
-
-        fb.switch_to_block(next);
-    }
-    // A prototype hit: every level from the receiver to the holder still has the shape the fill
-    // saw, and the holder's entry is a data property.
-    for (chain, slot) in &ic.proto {
-        let Some(off) = (*slot as i64)
-            .checked_mul(l.prop_size)
-            .and_then(|o| i32::try_from(o).ok())
-        else {
-            continue;
-        };
-        let hit = fb.create_block();
-        let next = fb.create_block();
-        let same = cmp_imm(fb, IntCC::Eq, Type::I32, shape, chain[0] as i32 as i64);
-        fb.brif(same, hit, &[], next, &[]);
-        fb.seal_block(hit);
-        fb.seal_block(next);
-
-        fb.switch_to_block(hit);
-        if relaxed {
-            exotic_is(fb, l, gc, PLAIN, miss);
+        let own: Vec<(u32, u32)> = ways().copied().filter(|&(_, slot)| entry_offset(l, slot).is_some()).collect();
+        if odd {
+            for &(recv_shape, slot) in &own {
+                let next = of_shape(fb, &[recv_shape]);
+                if relaxed {
+                    exotic_is(fb, l, gc, PLAIN, miss);
+                }
+                let b = odd_word(fb, l, gc, slot, miss);
+                fb.jump(got, &[b]);
+                fb.switch_to_block(next);
+            }
+        } else if !own.is_empty() {
+            let shapes: Vec<u32> = own.iter().map(|w| w.0).collect();
+            let next = of_shape(fb, &shapes);
+            let at = own_word(fb, l, gc, shape, &own, cfg!(feature = "embed"));
+            let b = fb.load_with(MemKind::I64, at, 0, super::mem::val());
+            fb.jump(got, &[b]);
+            fb.switch_to_block(next);
         }
-        let mut cur = gc;
-        for &level in &chain[1..] {
-            cur = proto_hop(fb, l, cur, level, PLAIN, miss);
+        // A prototype hit: every level from the receiver to the holder still has the shape the
+        // fill saw, and the holder's entry is a data property.
+        for (at, (chain, slot, arrays)) in proto().enumerate() {
+            let alike = |p: &&(Vec<u32>, u32, bool)| p.0[1..] == chain[1..] && (p.1, p.2) == (*slot, *arrays);
+            if entry_offset(l, *slot).is_none() || proto().take(at).any(|p| alike(&p)) {
+                continue;
+            }
+            let shapes: Vec<u32> = proto().filter(alike).map(|p| p.0[0]).collect();
+            let next = of_shape(fb, &shapes);
+            if odd && relaxed {
+                exotic_is(fb, l, gc, if *arrays { ARRAY } else { PLAIN }, miss);
+            }
+            let mut cur = gc;
+            for (k, &level) in chain[1..].iter().enumerate() {
+                let holder = k + 2 == chain.len();
+                cur = proto_hop(fb, l, cur, level, if holder && *arrays { ARRAY } else { PLAIN }, miss);
+            }
+            let b = match chain.last() {
+                Some(&s) if telling(s) => {
+                    // A holder that is a small record has its functions elsewhere.
+                    if cfg!(feature = "embed") {
+                        let nent = fb.load_with(PTR_U32, cur, l.entries_len, super::mem::obj());
+                        let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, *slot as i64);
+                        guard(fb, inb, miss);
+                    }
+                    let at = own_word(fb, l, cur, shape, &[(s, *slot)], false);
+                    fb.load_with(MemKind::I64, at, 0, super::mem::val())
+                }
+                _ => odd_word(fb, l, cur, *slot, miss),
+            };
+            fb.jump(got, &[b]);
+            fb.switch_to_block(next);
         }
-        let n = fb.load_with(PTR_U32, cur, l.entries_len, super::mem::obj());
-        let inb = cmp_imm(fb, IntCC::Ugt, PTR, n, *slot as i64);
-        guard(fb, inb, miss);
-        let base = fb.load_with(PTR_MEM, cur, l.entries_ptr, super::mem::obj());
-        let meta = fb.load_with(PTR_MEM, base, off + l.prop_meta, super::mem::obj());
-        let acc = bin_imm(fb, BinaryOp::Band, PTR, meta, PROP_ACCESSOR as i64);
-        let data = cmp_imm(fb, IntCC::Eq, PTR, acc, 0);
-        guard(fb, data, miss);
-        let b = fb.load_with(MemKind::I64, base, off + l.prop_packed, super::mem::val());
-        fb.jump(got, &[b]);
-
-        fb.switch_to_block(next);
-    }
-    // A cached absence: the receiver and every prototype up to `null` still have the shapes the
-    // fill saw (each proves the name is still missing there), so the read is `undefined`.
-    for (chain, exotic) in &ic.absent {
-        let kinds = if *exotic { NAMED } else { PLAIN };
-        let hit = fb.create_block();
-        let next = fb.create_block();
-        let same = cmp_imm(fb, IntCC::Eq, Type::I32, shape, chain[0] as i32 as i64);
-        fb.brif(same, hit, &[], next, &[]);
-        fb.seal_block(hit);
-        fb.seal_block(next);
-
-        fb.switch_to_block(hit);
-        if relaxed && !*exotic {
-            exotic_is(fb, l, gc, PLAIN, miss);
+        // A cached absence: the receiver and every prototype up to `null` still have the shapes
+        // the fill saw (each proves the name is still missing there), so the read is `undefined`.
+        for (at, (chain, exotic)) in absent().enumerate() {
+            let alike = |p: &&(Vec<u32>, bool)| p.0[1..] == chain[1..] && p.1 == *exotic;
+            if absent().take(at).any(|p| alike(&p)) {
+                continue;
+            }
+            let kinds = if *exotic { NAMED } else { PLAIN };
+            let shapes: Vec<u32> = absent().filter(alike).map(|p| p.0[0]).collect();
+            let next = of_shape(fb, &shapes);
+            if odd && relaxed && !*exotic {
+                exotic_is(fb, l, gc, PLAIN, miss);
+            }
+            let mut cur = gc;
+            for &level in &chain[1..] {
+                cur = proto_hop(fb, l, cur, level, kinds, miss);
+            }
+            let end = fb.load_with(PTR_MEM, cur, l.proto, super::mem::obj());
+            let none = cmp_imm(fb, IntCC::Eq, PTR, end, 0);
+            guard(fb, none, miss);
+            let undef = fb.iconst(Type::I64, PACK_UNDEFINED as i64);
+            fb.jump(got, &[undef]);
+            fb.switch_to_block(next);
         }
-        let mut cur = gc;
-        for &level in &chain[1..] {
-            cur = proto_hop(fb, l, cur, level, kinds, miss);
-        }
-        let end = fb.load_with(PTR_MEM, cur, l.proto, super::mem::obj());
-        let none = cmp_imm(fb, IntCC::Eq, PTR, end, 0);
-        guard(fb, none, miss);
-        let undef = fb.iconst(Type::I64, PACK_UNDEFINED as i64);
-        fb.jump(got, &[undef]);
-
-        fb.switch_to_block(next);
     }
     fb.jump(miss, &[]);
     fb.seal_block(got);
@@ -1135,8 +1133,71 @@ fn prop_word_l(
     bits
 }
 
-/// The prototype of the object at `gc`: present, not mutably borrowed, one of `kinds`, ic-plain
-/// and of shape `shape`; misses otherwise.
+/// The offset of entry `slot` in an object's entries.
+fn entry_offset(l: &Layout, slot: u32) -> Option<i32> {
+    (slot as i64).checked_mul(l.prop_size).and_then(|o| i32::try_from(o).ok())
+}
+
+/// Whether `shape` is one of `want`.
+fn shape_among(fb: &mut FunctionBuilder, shape: IrValue, want: &[u32]) -> IrValue {
+    let is = |fb: &mut FunctionBuilder, s: u32| cmp_imm(fb, IntCC::Eq, Type::I32, shape, s as i32 as i64);
+    let first = is(fb, want[0]);
+    want[1..].iter().fold(first, |any, &s| {
+        let one = is(fb, s);
+        fb.binary(BinaryOp::Bor, any, one)
+    })
+}
+
+/// The address of the word of a data property of the object at `gc`, which has the shape `shape` of
+/// one of `ways`, each telling and with the slot of the property. `records`: a small object may keep
+/// its words alone, one after another, instead of entries with descriptors.
+fn own_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, shape: IrValue, ways: &[(u32, u32)], records: bool) -> IrValue {
+    const WORD: i64 = std::mem::size_of::<u64>() as i64;
+    let full = |slot: u32| i64::from(slot) * l.prop_size + i64::from(l.prop_packed);
+    // Where the word is in entries, and where in a record.
+    let mut at = [fb.iconst(PTR, full(ways[0].1)), fb.iconst(PTR, i64::from(ways[0].1) * WORD)];
+    let mut slots = vec![ways[0].1];
+    for &(_, slot) in ways {
+        if slots.contains(&slot) {
+            continue;
+        }
+        slots.push(slot);
+        let shapes: Vec<u32> = ways.iter().filter(|w| w.1 == slot).map(|w| w.0).collect();
+        let here = shape_among(fb, shape, &shapes);
+        for (at, k) in at.iter_mut().zip([full(slot), i64::from(slot) * WORD]) {
+            let k = fb.iconst(PTR, k);
+            *at = fb.select(here, k, *at);
+        }
+    }
+    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+    let same = slots == [0] && l.prop_packed == 0;
+    let at = if records && !same && slots.iter().any(|&s| (s as usize) < RECORD_SLOTS) {
+        let cap = fb.load_with(MemKind::I32, gc, l.entries_cap, super::mem::obj());
+        let record = cmp_imm(fb, IntCC::Eq, Type::I32, cap, INLINE_FLAG as i32 as i64);
+        fb.select(record, at[1], at[0])
+    } else {
+        at[0]
+    };
+    fb.binary(BinaryOp::Iadd, base, at)
+}
+
+/// The word of the data property at `slot` of the object at `gc`, whose shape has that slot but does
+/// not tell what kind of property it is.
+fn odd_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, slot: u32, miss: Block) -> IrValue {
+    let off = entry_offset(l, slot).unwrap_or(0);
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
+    guard(fb, inb, miss);
+    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+    let meta = fb.load_with(PTR_MEM, base, off + l.prop_meta, super::mem::obj());
+    let acc = bin_imm(fb, BinaryOp::Band, PTR, meta, PROP_ACCESSOR as i64);
+    let data = cmp_imm(fb, IntCC::Eq, PTR, acc, 0);
+    guard(fb, data, miss);
+    fb.load_with(MemKind::I64, base, off + l.prop_packed, super::mem::val())
+}
+
+/// The prototype of the object at `gc`: present, one of `kinds`, ic-plain and of shape `shape`;
+/// misses otherwise.
 fn proto_hop(
     fb: &mut FunctionBuilder,
     l: &Layout,
@@ -1145,27 +1206,20 @@ fn proto_hop(
     kinds: &[Exotic],
     miss: Block,
 ) -> IrValue {
-    let p = readable_proto(fb, l, gc, miss);
-    exotic_is(fb, l, p, kinds, miss);
+    let p = some_proto(fb, l, gc, miss);
+    if !telling(shape) {
+        exotic_is(fb, l, p, kinds, miss);
+    }
     let sh = fb.load_with(MemKind::I32, p, l.shape, super::mem::obj());
     let ok = cmp_imm(fb, IntCC::Eq, Type::I32, sh, shape as i32 as i64);
     guard(fb, ok, miss);
     p
 }
 
-fn readable_proto(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> IrValue {
+fn some_proto(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> IrValue {
     let p = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
     let some = cmp_imm(fb, IntCC::Ne, PTR, p, 0);
     guard(fb, some, miss);
-    let flag = fb.load_with(MemKind::I32U16, p, l.borrow, super::mem::obj());
-    let free = cmp_imm(
-        fb,
-        IntCC::Ult,
-        Type::I32,
-        flag,
-        crate::value::BORROW_MUT as i64,
-    );
-    guard(fb, free, miss);
     p
 }
 
@@ -1237,8 +1291,11 @@ pub(crate) fn prop_create(
         let at = (&p as *const Property as *const u8).wrapping_add(PROPERTY_META_OFFSET);
         unsafe { (at as *const usize).read_unaligned() }
     };
-    let gc = object(fb, l, v, miss, true);
-    exotic_is(fb, l, gc, &[Exotic::None], miss);
+    let odd = ways.iter().any(|w| !telling(w.recv));
+    let gc = object(fb, l, v, miss, odd);
+    if odd {
+        exotic_is(fb, l, gc, &[Exotic::None], miss);
+    }
     let ext = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::obj());
     let pf = fb.load_with(MemKind::I32U8, gc, l.proto_flag, super::mem::obj());
     let not_proto = cmp_imm(fb, IntCC::Eq, Type::I32, pf, 0);
@@ -1371,25 +1428,153 @@ pub(crate) fn prop_plain_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, 
         always_miss(fb, miss);
         return fb.iconst(PTR, 0);
     };
-    let got = fb.create_block();
-    let addr = fb.append_block_param(got, PTR);
-    let prop = prop_ref_l(fb, l, v, ic, miss, Some(got));
-    let old = fb.load_with(MemKind::I64, prop, l.prop_packed, super::mem::val());
-    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, old, 48);
-    let empty = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_EMPTY);
-    let ge = cmp_imm(fb, IntCC::Uge, Type::I64, top, TOP_BIGINT);
-    let le = cmp_imm(fb, IntCC::Ule, Type::I64, top, TOP_SYM);
-    let rc_prim = fb.binary(BinaryOp::Band, ge, le);
-    let obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
-    let bad = fb.binary(BinaryOp::Bor, empty, rc_prim);
-    let bad = fb.binary(BinaryOp::Bor, bad, obj);
+    let word = prop_ref_l(fb, l, v, ic, miss, true);
+    let old = fb.load_with(MemKind::I64, word, 0, super::mem::val());
+    let bad = needs_release(fb, old);
     let droppable = cmp_imm(fb, IntCC::Eq, Type::I32, bad, 0);
     guard(fb, droppable, miss);
-    let word = bin_imm(fb, BinaryOp::Iadd, PTR, prop, l.prop_packed as i64);
+    word
+}
+
+/// I32 1 when the NaN-boxed word `bits` counts a reference or stands for no value.
+fn needs_release(fb: &mut FunctionBuilder, bits: IrValue) -> IrValue {
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, bits, 48);
+    let empty = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_EMPTY);
+    let from = bin_imm(fb, BinaryOp::Isub, Type::I64, top, TOP_BIGINT);
+    let rc_prim = cmp_imm(fb, IntCC::Ule, Type::I64, from, TOP_SYM - TOP_BIGINT);
+    let obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
+    let bad = fb.binary(BinaryOp::Bor, empty, rc_prim);
+    fb.binary(BinaryOp::Bor, bad, obj)
+}
+
+/// A key in native code: the header address of its string and the memo of its slots.
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy)]
+struct Keyed {
+    ways: IrValue,
+    text: IrValue,
+}
+
+#[cfg(feature = "jit")]
+impl Keyed {
+    fn new(fb: &mut FunctionBuilder, lang: *const u8, key: IrValue, miss: Block) -> Keyed {
+        // SAFETY: the shared JIT passes its language, which outlives the building of a unit.
+        let ways = unsafe { (*(lang as *const super::super::JsLang)).0.str_key_ic.ways };
+        let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, key, 48);
+        let is_str = cmp_imm(fb, IntCC::Eq, Type::I64, top, (PACK_STR >> 48) as i64);
+        guard(fb, is_str, miss);
+        let text = bin_imm(fb, BinaryOp::Band, Type::I64, key, PACK_PAYLOAD as i64);
+        Keyed { ways: fb.iconst(PTR, ways as i64), text }
+    }
+
+    /// The slot of the key in objects of `shape` (zero-extended) by the memo, which must know it.
+    fn slot(self, fb: &mut FunctionBuilder, shape: IrValue, miss: Block) -> IrValue {
+        use crate::interpreter::{StrKeyMemo, STR_KEY_IC_LEN, STR_KEY_MIX};
+        use std::mem::offset_of;
+        let memo = lumen_codegen::MemFlags::new(super::mem::ICS);
+        let mixed = bin_imm(fb, BinaryOp::Imul, Type::I64, shape, STR_KEY_MIX as i64);
+        let mixed = bin_imm(fb, BinaryOp::Ushr, Type::I64, mixed, 48);
+        let low = bin_imm(fb, BinaryOp::Ushr, Type::I64, self.text, 4);
+        let at = fb.binary(BinaryOp::Bxor, mixed, low);
+        let at = bin_imm(fb, BinaryOp::Band, Type::I64, at, STR_KEY_IC_LEN as i64 - 1);
+        let way = fb.scaled_addr(self.ways, at, std::mem::size_of::<StrKeyMemo>() as i64);
+        let key = fb.load_with(MemKind::I64, way, offset_of!(StrKeyMemo, key) as i32, memo);
+        let ok = fb.icmp(IntCC::Eq, key, self.text);
+        guard(fb, ok, miss);
+        let of = fb.load_with(MemKind::I64U32, way, offset_of!(StrKeyMemo, shape) as i32, memo);
+        let ok = fb.icmp(IntCC::Eq, of, shape);
+        guard(fb, ok, miss);
+        fb.load_with(MemKind::I64U32, way, offset_of!(StrKeyMemo, slot) as i32, memo)
+    }
+}
+
+/// The object in the word `this`, whose shape (zero-extended) tells that its named entries are all
+/// writable data properties of its own.
+#[cfg(feature = "jit")]
+fn plain_object(fb: &mut FunctionBuilder, l: &Layout, this: IrValue, miss: Block) -> (IrValue, IrValue) {
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
+    let is_obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
+    guard(fb, is_obj, miss);
+    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
+    let shape = fb.load_with(MemKind::I64U32, gc, l.shape, super::mem::obj());
+    let odd = bin_imm(fb, BinaryOp::Band, Type::I64, shape, crate::value::JIT_SHAPE_ODD as i64);
+    let telling = cmp_imm(fb, IntCC::Eq, Type::I64, odd, 0);
+    guard(fb, telling, miss);
+    (gc, shape)
+}
+
+/// The address of the value word at `slot` of the object at `gc`, whose shape has it.
+#[cfg(feature = "jit")]
+fn slot_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, slot: IrValue, miss: Block) -> IrValue {
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let there = fb.icmp(IntCC::Ult, slot, nent);
+    l.record_tail().word_at(fb, gc, there, slot, (l.prop_size, l.prop_packed), miss)
+}
+
+/// The inline case of [`ElemSpec::get_key`](lumen_vm::bytecode::jit::ElemSpec::get_key): a string
+/// whose slot in the object is known, or that neither it nor its one prototype has.
+#[cfg(feature = "jit")]
+pub(crate) fn get_key_word(
+    fb: &mut FunctionBuilder,
+    lang: *const u8,
+    _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, key, _]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    const ABSENT: i64 = crate::interpreter::StrKeyMemo::ABSENT as i64;
+    let l = layout().filter(|_| PTR == Type::I64)?;
+    let (gc, shape) = plain_object(fb, l, this, miss);
+    let key = Keyed::new(fb, lang, key, miss);
+    let own_slot = key.slot(fb, shape, miss);
+    let (own, none, got) = (fb.create_block(), fb.create_block(), fb.create_block());
+    let out = fb.append_block_param(got, Type::I64);
+    let has = cmp_imm(fb, IntCC::Ne, Type::I64, own_slot, ABSENT);
+    fb.brif(has, own, &[], none, &[]);
+    fb.switch_to_block(none);
+    let proto = some_proto(fb, l, gc, miss);
+    exotic_is(fb, l, proto, &[Exotic::None], miss);
+    let shape = fb.load_with(MemKind::I64U32, proto, l.shape, super::mem::obj());
+    let slot = key.slot(fb, shape, miss);
+    let absent = cmp_imm(fb, IntCC::Eq, Type::I64, slot, ABSENT);
+    guard(fb, absent, miss);
+    let end = fb.load_with(PTR_MEM, proto, l.proto, super::mem::obj());
+    let last = cmp_imm(fb, IntCC::Eq, PTR, end, 0);
+    guard(fb, last, miss);
+    let undef = fb.iconst(Type::I64, PACK_UNDEFINED as i64);
+    fb.jump(got, &[undef]);
+    fb.switch_to_block(own);
+    let at = slot_word(fb, l, gc, own_slot, miss);
+    let word = fb.load_with(MemKind::I64, at, 0, lumen_codegen::MemFlags::new(super::mem::VAL));
     fb.jump(got, &[word]);
-    fb.seal_block(got);
     fb.switch_to_block(got);
-    addr
+    Some(out)
+}
+
+/// The inline case of [`ElemSpec::set_key`](lumen_vm::bytecode::jit::ElemSpec::set_key): a value
+/// without a handle over another such one, at a string whose slot in the object is known.
+#[cfg(feature = "jit")]
+pub(crate) fn set_key_word(
+    fb: &mut FunctionBuilder,
+    lang: *const u8,
+    _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, v, key]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    let l = layout().filter(|_| PTR == Type::I64)?;
+    let (gc, shape) = plain_object(fb, l, this, miss);
+    let key = Keyed::new(fb, lang, key, miss);
+    let slot = key.slot(fb, shape, miss);
+    let has = cmp_imm(fb, IntCC::Ne, Type::I64, slot, crate::interpreter::StrKeyMemo::ABSENT as i64);
+    guard(fb, has, miss);
+    let at = slot_word(fb, l, gc, slot, miss);
+    let old = fb.load_with(MemKind::I64, at, 0, lumen_codegen::MemFlags::new(super::mem::VAL));
+    for word in [old, v] {
+        let held = needs_release(fb, word);
+        let free = cmp_imm(fb, IntCC::Eq, Type::I32, held, 0);
+        guard(fb, free, miss);
+    }
+    prop_put_plain(fb, at, v);
+    Some(fb.iconst(Type::I64, PACK_UNDEFINED as i64))
 }
 
 /// The alias class of property and element value words.
@@ -1402,66 +1587,72 @@ pub(crate) fn prop_word_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, m
         return fb.iconst(PTR, 0);
     };
     // This store can install a handle, so an inline record must expand first.
-    let prop = prop_ref_l(fb, l, v, ic, miss, None);
-    let o = fb.iconst(PTR, l.prop_packed as i64);
-    fb.binary(BinaryOp::Iadd, prop, o)
+    prop_ref_l(fb, l, v, ic, miss, false)
 }
 
+/// The address of the word [`prop_word_ref`] finds, which may be one of a record with `records`.
 fn prop_ref_l(
     fb: &mut FunctionBuilder,
     l: &Layout,
     v: IrValue,
     ic: &PropIc,
     miss: Block,
-    record: Option<Block>,
+    records: bool,
 ) -> IrValue {
-    let gc = object(fb, l, v, miss, true);
-    exotic_is(fb, l, gc, &[Exotic::None], miss);
-    let cap = fb.load_with(PTR_U32, gc, l.entries_cap, super::mem::obj());
-    let owned = cmp_imm(fb, IntCC::Ne, PTR, cap, 0);
-    guard(fb, owned, miss);
+    let gc = object(fb, l, v, miss, false);
     let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
-
     let got = fb.create_block();
-    let prop = fb.append_block_param(got, PTR);
-    for &(recv_shape, slot) in &ic.ways {
-        let hit = fb.create_block();
-        let next = fb.create_block();
-        let same = cmp_imm(fb, IntCC::Eq, Type::I32, shape, recv_shape as i32 as i64);
+    let word = fb.append_block_param(got, PTR);
+    let (told, odd): (Vec<_>, Vec<_>) = ic.ways.iter().copied().partition(|w| telling(w.0));
+    let of_shape = |fb: &mut FunctionBuilder, want: &[u32]| {
+        let (hit, next) = (fb.create_block(), fb.create_block());
+        let same = shape_among(fb, shape, want);
         fb.brif(same, hit, &[], next, &[]);
         fb.seal_block(hit);
         fb.seal_block(next);
-
         fb.switch_to_block(hit);
-        let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
-        if let Some(got) = record.filter(|_| cfg!(feature = "embed")) {
-            l.record_tail().plain_ref(fb, gc, inb, slot, miss, got);
-        } else {
-            guard(fb, inb, miss);
+        next
+    };
+    if !told.is_empty() {
+        let shapes: Vec<u32> = told.iter().map(|w| w.0).collect();
+        let next = of_shape(fb, &shapes);
+        let embed = cfg!(feature = "embed");
+        if embed && !records && told.iter().any(|w| (w.1 as usize) < RECORD_SLOTS) {
+            let cap = fb.load_with(MemKind::I32, gc, l.entries_cap, super::mem::obj());
+            let entries = cmp_imm(fb, IntCC::Ne, Type::I32, cap, INLINE_FLAG as i32 as i64);
+            guard(fb, entries, miss);
         }
+        let at = own_word(fb, l, gc, shape, &told, embed && records);
+        fb.jump(got, &[at]);
+        fb.switch_to_block(next);
+    }
+    if !odd.is_empty() {
+        unborrowed(fb, l, gc, miss);
+        exotic_is(fb, l, gc, &[Exotic::None], miss);
+        let cap = fb.load_with(PTR_U32, gc, l.entries_cap, super::mem::obj());
+        let owned = cmp_imm(fb, IntCC::Ne, PTR, cap, 0);
+        guard(fb, owned, miss);
+    }
+    for (recv_shape, slot) in odd {
+        let next = of_shape(fb, &[recv_shape]);
+        let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+        let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
+        guard(fb, inb, miss);
         let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
         let sl = fb.iconst(PTR, slot as i64);
         let p = fb.scaled_addr(base, sl, l.prop_size);
-        fb.jump(got, &[p]);
-
+        let meta = fb.load_with(PTR_MEM, p, l.prop_meta, super::mem::obj());
+        let attrs = bin_imm(fb, BinaryOp::Band, PTR, meta, (PROP_ACCESSOR | PROP_WRITABLE) as i64);
+        let writable = cmp_imm(fb, IntCC::Eq, PTR, attrs, PROP_WRITABLE as i64);
+        guard(fb, writable, miss);
+        let at = bin_imm(fb, BinaryOp::Iadd, PTR, p, l.prop_packed as i64);
+        fb.jump(got, &[at]);
         fb.switch_to_block(next);
     }
     fb.jump(miss, &[]);
     fb.seal_block(got);
-
     fb.switch_to_block(got);
-    let meta = fb.load_with(PTR_MEM, prop, l.prop_meta, super::mem::obj());
-    let attrs = bin_imm(
-        fb,
-        BinaryOp::Band,
-        PTR,
-        meta,
-        (PROP_ACCESSOR | PROP_WRITABLE) as i64,
-    );
-    let writable = cmp_imm(fb, IntCC::Eq, PTR, attrs, PROP_WRITABLE as i64);
-    guard(fb, writable, miss);
-    prop
+    word
 }
 
 /// Store at the address returned by `prop_plain_ref`. Neither value needs a drop.
@@ -1512,7 +1703,7 @@ pub(crate) fn live_field(
         let current = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
         let same = fb.icmp(IntCC::Eq, current, shape);
         guard(fb, same, miss);
-        let proto = readable_proto(fb, l, gc, miss);
+        let proto = some_proto(fb, l, gc, miss);
         let want = fb.load(
             MemKind::I32,
             cells,
@@ -1563,4 +1754,338 @@ fn matching_entry(
 /// The NaN-boxed word of the number `n` (F64; NaN canonicalized as `PackedValue` stores it).
 pub(crate) fn num_word(fb: &mut FunctionBuilder, n: IrValue) -> IrValue {
     JS_PACK.emit_number(fb, n)
+}
+
+/// Branch to `miss` unless the cache of the name the instruction at `pc` of `p` names holds. The
+/// running environment is the innermost frame's (`State::cur_env`), or the one a callee run in
+/// place was bound to (its first word).
+#[cfg(feature = "jit")]
+fn name_guards(
+    fb: &mut FunctionBuilder,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    p: &lumen_vm::bytecode::Proto<super::super::JsLang>,
+    pc: usize,
+    lang: IrValue,
+    words: Option<IrValue>,
+    miss: Block,
+) -> Option<crate::bytecode::NameHolder> {
+    use crate::interpreter::Interp;
+    use std::mem::offset_of;
+    let insn = p.insn(pc)?;
+    let crate::value::Value::Num(op) = p.consts.get(insn.k())? else { return None };
+    let chunk = p.data.chunk();
+    let (_, c) = chunk.name_op(*op as usize);
+    let proof = chunk.name_proof(c)?;
+    if let crate::bytecode::NameHolder::Binding { at, .. } = proof.holder {
+        // SAFETY: the proof holds now. A binding stays initialized.
+        if !unsafe { &*at }.initialized {
+            return None;
+        }
+    }
+    let interp = offset_of!(super::super::JsLang, 0) as i32;
+    let env = match words {
+        Some(w) => {
+            let e = fb.load_with(PTR_MEM, w, 0, super::mem::scope());
+            cmp_imm(fb, IntCC::Eq, PTR, e, proof.anchor_ptr as i64)
+        }
+        None => {
+            let at = interp + (offset_of!(Interp, vm_shared) + offset_of!(super::super::State, cur_env)) as i32;
+            let e = fb.load_with(PTR_MEM, lang, at, super::mem::own_scope());
+            cmp_imm(fb, IntCC::Eq, PTR, e, proof.anchor as i64)
+        }
+    };
+    guard(fb, env, miss);
+    for &(addr, want) in &proof.gens {
+        let a = fb.iconst(PTR, addr as i64);
+        let g = fb.load_with(MemKind::I32, a, 0, super::mem::scope());
+        let same = cmp_imm(fb, IntCC::Eq, Type::I32, g, want as i32 as i64);
+        guard(fb, same, miss);
+    }
+    pins.push(std::rc::Rc::new(proof.pin));
+    Some(proof.holder)
+}
+
+/// `Lang::JIT_GLOBAL_GET`: the cache of the `GetGlobal` at `pc` of `p` (see
+/// [`crate::bytecode::NameProof`]) checked inline.
+#[cfg(feature = "jit")]
+pub(crate) fn global_get(
+    fb: &mut FunctionBuilder,
+    host: Option<&super::super::JsLang>,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    p: &lumen_vm::bytecode::Proto<super::super::JsLang>,
+    pc: usize,
+    lang: IrValue,
+    words: Option<IrValue>,
+    miss: Block,
+) -> Option<lumen_vm::bytecode::jit::GlobalAt> {
+    use crate::bytecode::NameHolder;
+    use crate::interpreter::Interp;
+    use crate::value::{PackedValue, Value};
+    use lumen_vm::bytecode::jit::GlobalAt;
+    use std::mem::offset_of;
+    let l = layout()?;
+    let (env, shape, slot) = match name_guards(fb, pins, p, pc, lang, words, miss)? {
+        NameHolder::Global { env, shape, slot } => (env, shape, slot),
+        NameHolder::Binding { at, .. } => {
+            // SAFETY: the proof holds now.
+            let b = unsafe { &*at };
+            // What never changes and owns nothing.
+            if !b.mutable && matches!(b.value, Value::Num(_) | Value::Bool(_) | Value::Undefined | Value::Null) {
+                return Some(GlobalAt::Word(fb.iconst(Type::I64, PackedValue::pack(b.value.clone()).bits() as i64)));
+            }
+            return Some(GlobalAt::At(fb.iconst(PTR, std::ptr::from_ref(&b.value) as i64), 0));
+        }
+    };
+    let interp = offset_of!(super::super::JsLang, 0) as i32;
+    // A function of another realm reads its globals through the code path.
+    let ge = fb.load_with(PTR_MEM, lang, interp + offset_of!(Interp, global_env) as i32, super::mem::own_scope());
+    let realm = cmp_imm(fb, IntCC::Eq, PTR, ge, env as i64);
+    guard(fb, realm, miss);
+    if let Some(s) = host.and_then(|h| steady(&h.0.global, |p| (p.shape() == shape).then_some(slot as usize))) {
+        s.guard(fb, miss);
+        pins.push(s.pin);
+        return Some(GlobalAt::Word(fb.iconst(Type::I64, s.word as i64)));
+    }
+    let gc = fb.load_with(PTR_MEM, lang, interp + offset_of!(Interp, global) as i32, super::mem::own_scope());
+    let ic = PropIc { ways: vec![(shape, slot)], ..PropIc::default() };
+    Some(GlobalAt::Word(prop_word_gc(fb, l, gc, &ic, miss)))
+}
+
+/// `Lang::JIT_GLOBAL_SET`: the variable the `SetGlobal` at `pc` of `p` assigns, by its cache.
+#[cfg(feature = "jit")]
+pub(crate) fn global_set(
+    fb: &mut FunctionBuilder,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    p: &lumen_vm::bytecode::Proto<super::super::JsLang>,
+    pc: usize,
+    lang: IrValue,
+    miss: Block,
+) -> Option<(IrValue, i32)> {
+    let crate::bytecode::NameHolder::Binding { at, import: false } = name_guards(fb, pins, p, pc, lang, None, miss)? else {
+        return None;
+    };
+    // SAFETY: the proof holds now.
+    let b = unsafe { &*at };
+    b.mutable.then(|| (fb.iconst(PTR, std::ptr::from_ref(&b.value) as i64), 0))
+}
+
+/// What the entry of `o` that `slot` names holds for as long as `o` does not change, where that
+/// is to be expected: a data property for-in does not show, as methods and all built-in ones are,
+/// of an object whose shape does not tell its slots (reading those takes many tests).
+#[cfg(feature = "jit")]
+fn steady(o: &crate::value::Gc, slot: impl FnOnce(&crate::value::Props) -> Option<usize>) -> Option<lumen_vm::bytecode::jit::Steady> {
+    let value = {
+        let b = o.try_borrow().ok()?;
+        if telling(b.props.shape()) || !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
+            return None;
+        }
+        let p = b.props.entry_at(slot(&b.props)?)?;
+        if p.accessor() || p.enumerable() {
+            return None;
+        }
+        crate::value::PackedValue::pack(p.value())
+    };
+    let flag = o.watch()?;
+    Some(lumen_vm::bytecode::jit::Steady { word: value.bits(), flag: flag.as_ptr(), pin: std::rc::Rc::new((o.clone(), value, flag)) })
+}
+
+/// [`SequenceSpec::steps`](lumen_vm::bytecode::jit::SequenceSpec::steps): what
+/// [`array_ok`](crate::bytecode::iter_fast::array_ok) tells of the array at `v`.
+#[cfg(feature = "jit")]
+pub(crate) fn plain_sequence(
+    fb: &mut FunctionBuilder,
+    host: &super::super::JsLang,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    v: IrValue,
+    miss: Block,
+) -> Option<()> {
+    let l = layout()?;
+    let (shape, protos) = crate::bytecode::iter_fast::array_proof(&host.0)?;
+    let array_proto = crate::value::Gc::as_ptr(&host.0.array_proto) as i64;
+    let mut flags = Vec::new();
+    for o in protos {
+        flags.push((o.watch()?, o));
+    }
+    let gc = object(fb, l, v, miss, false);
+    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
+    let is_arr = cmp_imm(fb, IntCC::Eq, Type::I32, ex, Exotic::Array as u8 as i64);
+    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
+    let ok = fb.binary(BinaryOp::Band, is_arr, plain);
+    guard(fb, ok, miss);
+    let sh = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let ok = cmp_imm(fb, IntCC::Eq, Type::I32, sh, i64::from(shape as i32));
+    guard(fb, ok, miss);
+    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+    let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, array_proto);
+    guard(fb, ok, miss);
+    for (flag, _) in &flags {
+        let at = fb.iconst(PTR, flag.as_ptr() as i64);
+        lumen_vm::bytecode::jit::steady_guard(fb, at, miss);
+    }
+    pins.push(std::rc::Rc::new(flags));
+    Some(())
+}
+
+/// [`SequenceSpec::closes`](lumen_vm::bytecode::jit::SequenceSpec::closes): an Array Iterator still
+/// has no `return` to call.
+#[cfg(feature = "jit")]
+pub(crate) fn plain_close(
+    fb: &mut FunctionBuilder,
+    host: &super::super::JsLang,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    miss: Block,
+) -> Option<()> {
+    let mut flags = Vec::new();
+    for o in crate::bytecode::iter_fast::no_return_proof(&host.0)? {
+        flags.push((o.watch()?, o));
+    }
+    for (flag, _) in &flags {
+        let at = fb.iconst(PTR, flag.as_ptr() as i64);
+        lumen_vm::bytecode::jit::steady_guard(fb, at, miss);
+    }
+    pins.push(std::rc::Rc::new(flags));
+    Some(())
+}
+
+/// [`WordFn::inline`](lumen_vm::bytecode::jit::WordFn::inline) of `Array.prototype.push`: a
+/// number or an object onto packed elements with room for it.
+#[cfg(feature = "jit")]
+pub(crate) fn push_word(
+    fb: &mut FunctionBuilder,
+    lang: *const u8,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, v, _]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    append(fb, lang, pins, this, v, None, miss)
+}
+
+/// The inline case of the element store that adds one: [`push_word`] where the index is the length.
+#[cfg(feature = "jit")]
+pub(crate) fn append_word(
+    fb: &mut FunctionBuilder,
+    lang: *const u8,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, v, at]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    append(fb, lang, pins, this, v, Some(at), miss)
+}
+
+#[cfg(feature = "jit")]
+fn append(
+    fb: &mut FunctionBuilder,
+    lang: *const u8,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    this: IrValue,
+    v: IrValue,
+    index: Option<IrValue>,
+    miss: Block,
+) -> Option<IrValue> {
+    let l = layout()?;
+    // SAFETY: the shared JIT passes its language, which outlives the building of a unit.
+    let host = unsafe { &(*(lang as *const super::super::JsLang)).0 };
+    if !host.array_prototypes_unshadowed() {
+        return None;
+    }
+    let array_proto = crate::value::Gc::as_ptr(&host.array_proto) as i64;
+    let mut flags = Vec::new();
+    for o in [&host.array_proto, &host.object_proto] {
+        flags.push((o.watch()?, o.clone()));
+    }
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
+    let is_obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
+    guard(fb, is_obj, miss);
+    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
+    let gc = if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) };
+    unborrowed(fb, l, gc, miss);
+    exotic_is(fb, l, gc, &[Exotic::Array], miss);
+    for (at, want) in [(l.extensible, 1), (l.elem_mode, 1), (l.proto_flag, 0), (l.has_far, 0)] {
+        let b = fb.load_with(MemKind::I32U8, gc, at, super::mem::obj());
+        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, b, want);
+        guard(fb, ok, miss);
+    }
+    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+    let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, array_proto);
+    guard(fb, ok, miss);
+    for (flag, _) in &flags {
+        let at = fb.iconst(PTR, flag.as_ptr() as i64);
+        lumen_vm::bytecode::jit::steady_guard(fb, at, miss);
+    }
+    pins.push(std::rc::Rc::new(flags));
+
+    // Its own writable `length`, which counts the elements there are.
+    let shape = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::obj());
+    let ok = cmp_imm(fb, IntCC::Ne, PTR, shape, 0);
+    guard(fb, ok, miss);
+    let slot = fb.load_with(PTR_U32, shape, l.shape_len_slot, super::mem::obj());
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let ok = fb.icmp(IntCC::Ult, slot, nent);
+    guard(fb, ok, miss);
+    let owned = fb.load_with(PTR_U32, gc, l.entries_cap, super::mem::obj());
+    let ok = cmp_imm(fb, IntCC::Ne, PTR, owned, 0);
+    guard(fb, ok, miss);
+    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+    let prop = fb.scaled_addr(base, slot, l.prop_size);
+    let meta = fb.load_with(PTR_MEM, prop, l.prop_meta, super::mem::obj());
+    let attrs = bin_imm(fb, BinaryOp::Band, PTR, meta, (PROP_ACCESSOR | PROP_WRITABLE) as i64);
+    let ok = cmp_imm(fb, IntCC::Eq, PTR, attrs, PROP_WRITABLE as i64);
+    guard(fb, ok, miss);
+    let d = dense(fb, l, gc, miss);
+    let first = fb.load_with(PTR_MEM, d, l.packed_ptr, super::mem::dense());
+    let ok = cmp_imm(fb, IntCC::Ne, PTR, first, 0);
+    guard(fb, ok, miss);
+    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense());
+    let cap = fb.load_with(PTR_U32, d, l.packed_cap, super::mem::dense());
+    let ok = fb.icmp(IntCC::Ult, len, cap);
+    guard(fb, ok, miss);
+    let count = fb.convert(ConvOp::FromSint, Type::F64, len);
+    let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
+    let known = fb.load_with(MemKind::I64, prop, l.prop_packed, super::mem::val());
+    let ok = fb.icmp(IntCC::Eq, bits, known);
+    guard(fb, ok, miss);
+    if let Some(index) = index {
+        let ok = fb.icmp(IntCC::Eq, bits, index);
+        guard(fb, ok, miss);
+    }
+
+    // Only what stores a handle counts it and ends the proof that there are none.
+    let (handle, put) = (fb.create_block(), fb.create_block());
+    let num = is_num_bits(fb, v);
+    fb.brif(num, put, &[], handle, &[]);
+    fb.switch_to_block(handle);
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, v, 48);
+    let is_obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
+    guard(fb, is_obj, miss);
+    let o = bin_imm(fb, BinaryOp::Band, Type::I64, v, PACK_PAYLOAD as i64);
+    let o = if PTR == Type::I64 { o } else { fb.convert(ConvOp::Wrap, PTR, o) };
+    let rc = lumen_codegen::MemFlags::new(super::mem::RC);
+    let n = fb.load_with(MemKind::I32, o, 0, rc);
+    let up = bin_imm(fb, BinaryOp::Iadd, Type::I32, n, 1);
+    let stuck = cmp_imm(fb, IntCC::Eq, Type::I32, up, 0);
+    let up = fb.select(stuck, n, up);
+    fb.store_with(MemKind::I32, o, up, 0, rc);
+    holds_handles(fb, l, d);
+    fb.jump(put, &[]);
+    fb.switch_to_block(put);
+    let at = fb.scaled_addr(first, len, ELEM_SIZE);
+    fb.store_with(MemKind::I64, at, v, 0, super::mem::val());
+    let more = bin_imm(fb, BinaryOp::Iadd, PTR, len, 1);
+    fb.store_with(PTR_U32, d, more, l.packed_len, super::mem::dense());
+    let one = fb.f64const(1.0);
+    let count = fb.binary(BinaryOp::Fadd, count, one);
+    let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
+    fb.store_with(MemKind::I64, prop, bits, l.prop_packed, super::mem::val());
+    Some(bits)
+}
+
+/// `Lang::JIT_STEADY_FIELD`: [`steady`] for an own property.
+#[cfg(feature = "jit")]
+pub(crate) fn steady_field(object: u64, p: &lumen_vm::bytecode::Proto<super::super::JsLang>, k: usize) -> Option<lumen_vm::bytecode::jit::Steady> {
+    use crate::value::Value;
+    // SAFETY: the word is of a value the code that is compiled keeps; no reference is taken over.
+    let object = std::mem::ManuallyDrop::new(unsafe { crate::value::PackedValue::from_bits(object) });
+    let Value::Obj(o) = object.unpack() else { return None };
+    let name = super::super::lang::field_text(p, k)?;
+    steady(&o, |props| props.slot_of(name))
 }

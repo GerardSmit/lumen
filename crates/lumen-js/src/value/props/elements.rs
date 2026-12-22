@@ -101,6 +101,13 @@ impl Props {
         Some(PropRef::of(&self.entries[slot as usize]))
     }
 
+    /// Whether there is no own property for index `n`.
+    #[inline]
+    #[cfg(feature = "jit")]
+    pub(crate) fn lacks_index(&self, n: u32) -> bool {
+        !self.has_far.get() && self.get_index(n).is_none()
+    }
+
     /// Move packed elements to classic storage: an element is about to need descriptor bits
     /// (or a `&mut Property`) that a packed word cannot hold.
     pub(super) fn unpack_elements(&mut self) {
@@ -283,6 +290,35 @@ impl Props {
     #[inline]
     pub(crate) fn packed_elements(&self) -> Option<&[PackedValue]> {
         self.elems.packed_ref()
+    }
+
+    /// Set the elements `from..to` of an array to `v`, overwriting packed elements and appending
+    /// behind the last; returns the first index left as it is. `to` is at most the array's length,
+    /// and the caller has proved that new indices can't reach a prototype setter and that the array
+    /// is extensible.
+    pub(crate) fn fill_packed(&mut self, from: u32, to: u32, v: &Value) -> u32 {
+        if from >= to || self.has_far.get() || !self.elem_mode.get() {
+            return from;
+        }
+        if from == 0 && self.elementless() {
+            self.install_empty_packed();
+        }
+        self.note_structural();
+        let Some(packed) = self.elems.packed_mut().filter(|p| p.len() >= from as usize) else {
+            return from;
+        };
+        let word = PackedValue::pack(v.clone());
+        let have = packed.len() as u32;
+        for n in from..to.min(have) {
+            match packed.get_value_mut(n as usize) {
+                Some(p) if !p.is_hole() => *p = word.clone(),
+                _ => return n,
+            }
+        }
+        if to > have {
+            packed.extend(std::iter::repeat_n(word, (to - have) as usize));
+        }
+        to
     }
 
     pub(crate) fn append_element(&mut self, n: u32, prop: Property) -> bool {

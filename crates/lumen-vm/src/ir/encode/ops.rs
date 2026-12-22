@@ -1,7 +1,7 @@
 //! The operations that have an instruction of their own in the bytecode.
 use super::emit::{Emit, Out};
 use crate::bytecode::op::RegType;
-use crate::bytecode::{ArithOp, Lang, CAPTURE_REG, CAPTURE_UPVAL};
+use crate::bytecode::{ArithOp, Lang, CAPTURE_REG, CAPTURE_UPVAL, NIL_NULL};
 use crate::ir::{Args, Capture, Compare, Const, Number, Op, Operand, Reg, Results, Type};
 use crate::bytecode::Op as B;
 
@@ -251,6 +251,13 @@ impl<L: Lang> Out<'_, L> {
                 self.last_term = false;
                 self.b.here(skip).map_err(|e| Emit::Error(e.to_string()))?;
             }
+            Op::BranchNil { test, when, empty, to } if *to <= i => {
+                let flags = if *empty { NIL_NULL as u8 } else { 0 };
+                let skip = self.b.cmp_jump(B::JumpIfNil, byte(*test)?, flags, *when);
+                self.goto(i, *to);
+                self.last_term = false;
+                self.b.here(skip).map_err(|e| Emit::Error(e.to_string()))?;
+            }
             Op::BranchCompare { op, lhs, rhs, when, to } if *to <= i => {
                 let Some((_, code)) = compare(*op) else { return Ok(false) };
                 let skip = self.b.cmp_jump(code, byte(*lhs)?, byte(*rhs)?, *when);
@@ -265,6 +272,10 @@ impl<L: Lang> Out<'_, L> {
             Op::BranchCompare { op, lhs, rhs, when, to } => {
                 let Some((_, code)) = compare(*op) else { return Ok(false) };
                 self.branch_to(code, byte(*lhs)?, Some((byte(*rhs)?, !*when)), *to)?;
+            }
+            Op::BranchNil { test, when, empty, to } => {
+                let flags = if *empty { NIL_NULL as u8 } else { 0 };
+                self.branch_to(B::JumpIfNil, byte(*test)?, Some((flags, !*when)), *to)?;
             }
             Op::Line { .. } => {}
             _ => return Ok(false),

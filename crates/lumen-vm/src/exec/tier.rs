@@ -179,6 +179,23 @@ impl TierCounters {
                 || eager())
     }
 
+    /// Count a call at which the entry hook has nothing to do; at another, which is not counted,
+    /// false.
+    #[inline(always)]
+    pub fn entry_quiet(&self, eager: bool) -> bool {
+        let (st, c) = (self.fstate.get(), self.calls.get().wrapping_add(1));
+        let quiet = match st {
+            FS_CODE | FS_PENDING => false,
+            FS_DEAD => true,
+            FS_COMPILING if c & POLL_MASK == 0 => false,
+            _ => c & CALL_MASK != 0 && !self.has_code.get() && !eager,
+        };
+        if quiet {
+            self.calls.set(c);
+        }
+        quiet
+    }
+
     /// The inline check at a backward jump: count the tick and report whether the backedge
     /// hook has anything to do (a tick boundary, loop code exists, or `eager`).
     #[inline(always)]
@@ -186,6 +203,29 @@ impl TierCounters {
         let t = self.ticks.get().wrapping_add(1);
         self.ticks.set(t);
         t & TICK_MASK == 0 || self.has_code.get() || eager()
+    }
+
+    /// Count the tick of a backward jump at which the backedge hook has nothing to do; at another,
+    /// which is not counted, false.
+    #[inline(always)]
+    pub fn backedge_quiet(&self, eager: bool) -> bool {
+        let t = self.ticks.get().wrapping_add(1);
+        let quiet = t & TICK_MASK != 0 && !self.has_code.get() && !eager;
+        if quiet {
+            self.ticks.set(t);
+        }
+        quiet
+    }
+
+    /// A native that the unit, of `ops` ops, called made `turns` turns of a loop over a callback:
+    /// native code of the unit has that loop in it, so the turns count as calls, and enough of
+    /// them have the next entry compile it.
+    pub fn looped(&self, turns: u32, ops: usize) {
+        let calls = self.calls.get().saturating_add(turns);
+        self.calls.set(calls);
+        if self.fstate.get() == FS_COLD && calls >= FN_CALLS_PER_OP.saturating_mul(ops as u32) {
+            self.fstate.set(FS_PENDING);
+        }
     }
 
     /// Whether `ticks` is on a tick boundary (a look at compiling is due).

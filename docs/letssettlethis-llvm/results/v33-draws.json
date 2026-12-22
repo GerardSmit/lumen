@@ -1,0 +1,70 @@
+{
+  "lines": 61823,
+  "node": {
+    "commands": 59700,
+    "counts": {
+      "worldEffect": 1,
+      "texture": 460,
+      "camera": 71,
+      "spawn": 19024,
+      "move": 19790,
+      "layers": 19390,
+      "sun": 1,
+      "visible": 265,
+      "frame": 541,
+      "effect.visible": 71,
+      "uniforms": 71,
+      "destroy": 15
+    },
+    "bytes": 13986288,
+    "sha256": "424edb8eba24ad864f1fd168d6541f9cff66b1ee1bf6cfacd79c2e90013cb3c2"
+  },
+  "lumen": {
+    "commands": 59700,
+    "counts": {
+      "worldEffect": 1,
+      "texture": 460,
+      "camera": 71,
+      "spawn": 19024,
+      "move": 19790,
+      "layers": 19390,
+      "sun": 1,
+      "visible": 265,
+      "frame": 541,
+      "effect.visible": 71,
+      "uniforms": 71,
+      "destroy": 15
+    },
+    "bytes": 13986288,
+    "sha256": "63d1ac8ef3c5e49ea81a78ad154d8000c92c1c034bbc595999670a4164f6a2b1"
+  },
+  "differences": {
+    "move": 11
+  },
+  "examples": [
+    {
+      "name": "move",
+      "line": 60372,
+      "command": 58544,
+      "pos": 32,
+      "node": "@[\"move\",[18973,185.12874129165675,39.15]]",
+      "lumen": "@[\"move\",[18973,185.12874129165698,39.15]]"
+    },
+    {
+      "name": "move",
+      "line": 60501,
+      "command": 58655,
+      "pos": 31,
+      "node": "@[\"move\",[18973,188.7491280113319,39.15]]",
+      "lumen": "@[\"move\",[18973,188.74912801133212,39.15]]"
+    },
+    {
+      "name": "move",
+      "line": 60594,
+      "command": 58727,
+      "pos": 31,
+      "node": "@[\"move\",[18973,192.36951473100692,39.15]]",
+      "lumen": "@[\"move\",[18973,192.36951473100726,39.15]]"
+    }
+  ]
+}

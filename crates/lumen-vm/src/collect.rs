@@ -68,6 +68,13 @@ pub fn trace_slice<I: Iterator>(
     limit: usize,
     visit: impl FnMut(I::Item),
 ) -> Option<usize> {
+    if from == 0 && limit == usize::MAX {
+        // Full heap passes have no continuation. Let Chain and FlatMap
+        // fold their constituent slices in order without a per-edge
+        // dispatch through the resumable iterator.
+        values.for_each(visit);
+        return None;
+    }
     let mut tail = values.skip(from);
     tail.by_ref().take(limit).for_each(visit);
     tail.next().map(|_| from + limit)
@@ -250,6 +257,12 @@ impl<T: GcPayload> Visitor<T> for Counter<T> {
     fn reach(&mut self, _target: &GcBox<T>) {}
 }
 
+/// A scoped trial cannot reclaim a guard outside its candidate set.
+#[inline]
+fn live_in_trial<T: GcPayload>(node: &GcBox<T>, scoped: bool) -> bool {
+    node.gc_marked() || (scoped && !node.gc_in_set())
+}
+
 /// The mark phase's visitor and work list.
 pub struct Marker<T: GcPayload> {
     objects: Vec<*const GcBox<T>>,
@@ -314,7 +327,7 @@ impl<T: GcPayload> Marker<T> {
     /// Whether `b` is known reachable (in a set collection: marked, or outside the set).
     #[inline]
     pub fn is_marked(&self, b: &GcBox<T>) -> bool {
-        b.gc_marked() || (self.scoped && !b.gc_in_set())
+        live_in_trial(b, self.scoped)
     }
 
     /// Boxes marked so far.

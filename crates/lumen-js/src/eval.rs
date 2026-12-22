@@ -3279,6 +3279,7 @@ impl Interp {
                     p.set_configurable(false);
                 }
             }
+            o.borrow().props.mark_odd();
         }
     }
 
@@ -5572,13 +5573,14 @@ impl Interp {
                         // Move the native object's internal slots (Map/Set/TypedArray/buffer/etc.)
                         // onto `this`, so a subclass instance carries the built-in's state.
                         let (sp, dp) = (Gc::as_ptr(src) as usize, Gc::as_ptr(dst) as usize);
-                        self.gc_pin(dst);
+                        self.gc_track(dst);
                         if let Some(v) = self.map_data.remove(&sp) {
                             self.map_data.insert(dp, v);
                         }
                         self.ta_cache_clear();
                         if let Some(v) = self.typed_arrays.remove(&sp) {
-                            dst.borrow().ic_plain.set(false);
+                            crate::builtins::typedarray::win_forget(src);
+                            dst.borrow().unplain();
                             self.typed_arrays.insert(dp, v);
                         }
                         // The TypedArray's `buffer` slot lives in a parallel side table keyed by the
@@ -5651,7 +5653,7 @@ impl Interp {
         // The key walk below reads the source's property map: a split view becomes an Array.
         self.materialize_val(value);
         match value {
-            Value::Obj(src) if excluded.is_empty() && self.copy_data_props_fast(rest, src) => {}
+            Value::Obj(src) if self.copy_data_props_fast(rest, src, excluded) => {}
             Value::Obj(src) => {
                 let keys = src.borrow().props.ordered_keys();
                 for k in keys {
@@ -5850,7 +5852,6 @@ impl Interp {
     /// insert path with placeholder values; every later instance takes its shape (one refcount
     /// bump) and builds the entry vector straight from the values — no hashing, no shape
     /// transitions. Values arrive in key order, one slot per key.
-    #[cfg(feature = "embed")]
     pub(crate) fn make_plain_object_templated<I>(
         &mut self,
         tmpl: &std::cell::OnceCell<crate::value::Props>,
@@ -5874,7 +5875,6 @@ impl Interp {
         ))
     }
 
-    #[cfg(feature = "embed")]
     pub(crate) fn plain_template<'a>(
         tmpl: &'a std::cell::OnceCell<crate::value::Props>,
         keys: &[std::rc::Rc<str>],

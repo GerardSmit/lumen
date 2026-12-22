@@ -1,0 +1,43 @@
+{
+  "lines": 61823,
+  "node": {
+    "commands": 59700,
+    "counts": {
+      "worldEffect": 1,
+      "texture": 460,
+      "camera": 71,
+      "spawn": 19024,
+      "move": 19790,
+      "layers": 19390,
+      "sun": 1,
+      "visible": 265,
+      "frame": 541,
+      "effect.visible": 71,
+      "uniforms": 71,
+      "destroy": 15
+    },
+    "bytes": 13986288,
+    "sha256": "424edb8eba24ad864f1fd168d6541f9cff66b1ee1bf6cfacd79c2e90013cb3c2"
+  },
+  "lumen": {
+    "commands": 59700,
+    "counts": {
+      "worldEffect": 1,
+      "texture": 460,
+      "camera": 71,
+      "spawn": 19024,
+      "move": 19790,
+      "layers": 19390,
+      "sun": 1,
+      "visible": 265,
+      "frame": 541,
+      "effect.visible": 71,
+      "uniforms": 71,
+      "destroy": 15
+    },
+    "bytes": 13986288,
+    "sha256": "424edb8eba24ad864f1fd168d6541f9cff66b1ee1bf6cfacd79c2e90013cb3c2"
+  },
+  "differences": {},
+  "examples": []
+}

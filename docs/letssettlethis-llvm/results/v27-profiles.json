@@ -1,0 +1,153 @@
+{
+  "version": "v27",
+  "guest": "v26",
+  "tests": {
+    "passed": 300,
+    "ignored": 0,
+    "filtered": 160
+  },
+  "native_test": {
+    "passed": 1,
+    "ignored": 0,
+    "filtered": 6
+  },
+  "binding_ms": {
+    "object": "c1c77ca119b30c4c45b36f7415a3fd62a0ff8bc47e888412c01e7ce1ea8862d6",
+    "input": "3c5fd6b8678d1301ba5239f00ffd93211509bdddf93ccdc155eb230d1909c4c6",
+    "signature": "ab33402a14585c5611a70fac74defff81ad9060059756a648fba3149e6eaa553",
+    "archives": {
+      "v26": "9eeafc4e2ed9d6133c1fbf4c111ad78ed54e88b80f17fd28bcc68cf40b32a479",
+      "v27": "f3a1b11c5eb24857095efc296ef9deb174ff067eaaca1db088489920ed915cc7"
+    },
+    "samples": {
+      "v26": [
+        {
+          "ordered": 12,
+          "reordered": 14,
+          "inherited": 271,
+          "accessor": 294,
+          "produced": 27
+        },
+        {
+          "ordered": 13,
+          "reordered": 14,
+          "inherited": 274,
+          "accessor": 330,
+          "produced": 33
+        },
+        {
+          "ordered": 17,
+          "reordered": 12,
+          "inherited": 292,
+          "accessor": 294,
+          "produced": 32
+        },
+        {
+          "ordered": 13,
+          "reordered": 14,
+          "inherited": 299,
+          "accessor": 303,
+          "produced": 31
+        },
+        {
+          "ordered": 14,
+          "reordered": 11,
+          "inherited": 287,
+          "accessor": 320,
+          "produced": 33
+        },
+        {
+          "ordered": 12,
+          "reordered": 13,
+          "inherited": 288,
+          "accessor": 302,
+          "produced": 30
+        }
+      ],
+      "v27": [
+        {
+          "ordered": 13,
+          "reordered": 11,
+          "inherited": 44,
+          "accessor": 57,
+          "produced": 29
+        },
+        {
+          "ordered": 12,
+          "reordered": 12,
+          "inherited": 49,
+          "accessor": 66,
+          "produced": 31
+        },
+        {
+          "ordered": 13,
+          "reordered": 12,
+          "inherited": 52,
+          "accessor": 63,
+          "produced": 31
+        },
+        {
+          "ordered": 12,
+          "reordered": 13,
+          "inherited": 49,
+          "accessor": 61,
+          "produced": 30
+        },
+        {
+          "ordered": 13,
+          "reordered": 13,
+          "inherited": 53,
+          "accessor": 64,
+          "produced": 30
+        },
+        {
+          "ordered": 16,
+          "reordered": 11,
+          "inherited": 47,
+          "accessor": 62,
+          "produced": 31
+        }
+      ]
+    },
+    "medians": {
+      "v26": {
+        "ordered": 13.0,
+        "reordered": 13.5,
+        "inherited": 287.5,
+        "accessor": 302.5,
+        "produced": 31.5
+      },
+      "v27": {
+        "ordered": 13.0,
+        "reordered": 12.0,
+        "inherited": 49.0,
+        "accessor": 62.5,
+        "produced": 30.5
+      }
+    }
+  },
+  "village": {
+    "input_sha256": "7c7dceff6c1d7c959a3e7f1632fe2f8352a6552e913b839d0e30f7776b23503d",
+    "object_sha256": "020092383c29d5733a954aa657dee0ad94a10771251ef1cfb6a4e94ab1ce8db0",
+    "executable_sha256": "ad9d3f506405ca832b86f884bad3d38b9ebeddfadb707a043044f6ab9892fb84",
+    "state_sha256": "3726d5ef813b3ab63f2b76bd392e090602d3ffc3c284fd98fb2cec07abb14af5",
+    "single_run_ms": {
+      "generated": 473,
+      "construction": 138,
+      "production": 369
+    }
+  },
+  "scene": {
+    "input_sha256": "cedf646d9307beae5505feebb0d0d136438ee7fb357af8e49b5e0aa3527a60b7",
+    "object_sha256": "c7f60e857cb07b02d0b9856faeccad42a571e258480004f1c1b45ef62dbb5027",
+    "executable_sha256": "1c27b5a94193d91fe8a13088a38677375a4e95d593fe32b3c21dc48f845bff8e",
+    "state_sha256": "a6d7d5b64821e8d6ba3bebae88c564a45573664d4a06526fcc0cf0db5749eca8",
+    "single_run_ms": {
+      "generated": 456,
+      "construction": 130,
+      "production": 344,
+      "firstDraw": 3134,
+      "frames60": 301
+    }
+  }
+}

@@ -3,7 +3,13 @@ use super::{infer::Types, successors, Flow, Function, Op, Reg};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Largest liveness table, in words.
-pub(super) const MAX_WORDS: usize = 4_000_000;
+pub(crate) const MAX_WORDS: usize = 4_000_000;
+
+/// Registers populated by the caller. A collected keyword map, when supplied,
+/// occupies the first slot after the declared parameters.
+pub(crate) fn inputs(f: &Function) -> usize {
+    f.params.saturating_add(usize::from(f.traits.collects_named)).min(f.regs)
+}
 
 pub(super) fn bit(row: &[u64], r: Reg) -> bool { row[r / 64] >> (r % 64) & 1 != 0 }
 
@@ -37,7 +43,7 @@ pub(super) fn liveness(f: &Function, pads: &[Vec<usize>], words: usize) -> Vec<u
 }
 
 /// The handlers that guard each operation.
-pub(super) fn pads(f: &Function, flow: &Flow) -> Vec<Vec<usize>> {
+pub(crate) fn pads(f: &Function, flow: &Flow) -> Vec<Vec<usize>> {
     let mut pads: Vec<Vec<usize>> = vec![Vec::new(); f.code.len()];
     for &((state, pc), out) in &flow.nodes {
         for h in flow.handlers(state).iter().chain(flow.handlers(out)) {
@@ -71,11 +77,11 @@ impl Ends {
             for at in successors(pc, &f.code[pc].op).filter(|&s| s < n).chain(pads[pc].iter().copied()) {
                 for (w, from) in row.iter_mut().zip(&live[at * words..(at + 1) * words]) { *w |= from; }
             }
-            for r in f.locals.iter().map(|l| l.reg).chain(0..f.params.min(f.regs)) { row[r / 64] |= 1 << (r % 64); }
+            for r in f.locals.iter().map(|l| l.reg).chain(0..inputs(f)) { row[r / 64] |= 1 << (r % 64); }
         }
         for (pc, row) in live.chunks_mut(words).enumerate() {
             let shown = f.locals.iter().filter(|l| (l.from..l.to).contains(&pc)).map(|l| l.reg);
-            for r in shown.chain(0..f.params.min(f.regs)) { row[r / 64] |= 1 << (r % 64); }
+            for r in shown.chain(0..inputs(f)) { row[r / 64] |= 1 << (r % 64); }
         }
         Self { words, after, before: live }
     }

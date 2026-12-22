@@ -42,6 +42,10 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
     }
     if f.param_types.len() > f.params { return Err(format!("{} parameter types for {} parameters", f.param_types.len(), f.params)); }
     f.param_types.iter().chain([&f.result]).try_for_each(|&ty| known(m, ty).map_err(|why| format!("a type of the signature: {why}")))?;
+    for e in &f.expects {
+        known(m, e.ty).map_err(|why| format!("an expected type: {why}"))?;
+        if e.reg >= f.regs || e.at > f.code.len() { return Err(format!("expects register {} of {} at {} of {}", e.reg, f.regs, e.at, f.code.len())); }
+    }
     parameters(f)?;
     if f.frame_handler.is_some_and(|h| h.at >= f.code.len() || h.value >= f.regs) { return Err("its handler is outside the function".into()); }
     if let Some(rule) = f.rules.and_then(|own| m.rules.data_difference(own)) {

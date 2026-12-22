@@ -221,8 +221,9 @@ pub(crate) fn make_view(array_proto: &Gc, view: SplitView) -> Value {
             Property::data(Value::Num(n as f64), true, false, false),
         );
         b.exotic = Exotic::SplitView;
+        b.props.mark_odd();
         b.call = Callable::SplitView(Rc::new(view));
-        b.ic_plain.set(false);
+        b.unplain();
     }
     Value::Obj(obj)
 }
@@ -296,6 +297,7 @@ fn materialize(o: &Gc) {
     let mut b = o.borrow_mut();
     b.props.adopt_packed_elements(elems);
     b.exotic = Exotic::Array;
+    b.props.mark_odd();
     b.ic_plain.set(true);
 }
 

@@ -72,6 +72,24 @@ fn as_cores<'a>(parts: &'a [&'a Utf8Str]) -> &'a [&'a StrCore] {
 }
 
 impl Utf8Str {
+    /// Whether dropping this handle does no more than [`Utf8Str::give_back`].
+    #[inline(always)]
+    pub fn is_loose(&self) -> bool {
+        self.core.is_loose()
+    }
+
+    /// Give back the count of this [loose](Utf8Str::is_loose) handle, which must be forgotten after.
+    #[inline(always)]
+    pub fn give_back(&self) {
+        self.core.give_back();
+    }
+
+    /// Count the handle once more, for a copy of its bits.
+    #[inline(always)]
+    pub fn share(&self) {
+        self.core.share();
+    }
+
     /// `core` as text.
     ///
     /// # Safety

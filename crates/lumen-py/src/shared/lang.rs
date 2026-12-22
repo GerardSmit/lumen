@@ -118,6 +118,7 @@ impl Lang for Interp {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 6,
         nil_tag: 0,
+        null_tag: None,
         trivial: 0x7f,
         truth: &[
             Truth::False,
@@ -137,6 +138,7 @@ impl Lang for Interp {
             offset: GcBox::<Object>::STRONG_OFFSET as i32,
             wide: false,
             sticky: true,
+            quiet: false,
         }),
         cell: None,
         // Function objects; `JIT_RESOLVE` finds their closures.
@@ -285,6 +287,7 @@ impl Lang for Interp {
                 negate: op == IS_NOT,
                 identity: 1 << 4 | 1 << 5 | 1 << 7,
                 alike: 1 << 1,
+                loose: None,
             },
             DEL_FAST | UNARY_POS | UNARY_INVERT | IN | NOT_IN | GET_ITER | LOAD_DEREF
             | LOAD_ASSERTION_ERROR => one(a),

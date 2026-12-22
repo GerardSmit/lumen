@@ -27,7 +27,7 @@ fn base(ctx: &Context) -> i64 {
     i64::from(ctx.rules().index() == crate::aot_abi::ONE_BASED)
 }
 
-fn unit_value(n: usize) -> Value { Value::int(n as i64) }
+fn unit_value(ctx: &Context, n: usize) -> Value { library::int_out(ctx, n as i64) }
 
 /// The spelling the module gives a kind of value, or `default`.
 fn spell(ctx: &Context, kind: u8, default: &str) -> Vec<u8> {
@@ -705,7 +705,7 @@ fn format_one(ctx: &Context, v: &Value, quoted: bool, spec: &str) -> Res<Vec<u8>
         abi::NUM | abi::FLOAT32 => number::format_spec_number(Num::Float(v.as_num().unwrap_or(f64::NAN)), &parsed, format),
         abi::BOOL => number::format_spec_number(Num::Int(i64::from(v.as_bool() == Some(true))), &parsed, format),
         #[cfg(feature = "aot-bigint")]
-        _ if ctx.big_value(v).is_some() => match ctx.big_value(v) {
+        _ if ctx.is_big(v) => match ctx.big_value(v) {
             Some(n) => number::format_big_spec(&n, &parsed, format),
             None => None,
         },
@@ -860,20 +860,37 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
     })
 }
 
+/// Borrow one unit without constructing a buffer for short text. A cold ASCII
+/// hint or lazy concatenation goes through unit_at, including fallible flattening.
+pub(super) fn flat_unit_at(ctx: &Context, on: &Value, index: i64) -> Option<Value> {
+    let mode = ctx.rules().units();
+    let read = |bytes: &[u8]| position(ctx, index, bytes.len()).map(|i| unit_value(ctx, bytes[i] as usize));
+    if let Some(s) = Short::of(on.word()) {
+        if s.mode() != mode || mode != BYTES && !s.bytes().is_ascii() { return None; }
+        return read(s.bytes());
+    }
+    on.with_text(|t| {
+        if t.symbol || t.mode != mode || t.buffer.is_cons() || mode != BYTES && !t.buffer.ascii_hint() { return None; }
+        read(t.bytes())
+    })?
+}
+
 fn unit_at(ctx: &Context, args: &[Value]) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
     let first = opt_int(ctx, args, 1)?;
-    if opt(args, 2).is_some() {
+    let single = ctx.rules().has(Rules::SINGLE_TEXT_UNIT);
+    if !single && opt(args, 2).is_some() {
         let last = opt_int(ctx, args, 2)?;
         let (from, to) = inclusive(ctx, t.units(), first, last);
         let mut values = Vec::new();
         reserve(ctx, &mut values, to - from)?;
-        values.extend((from..to).map(|i| unit_value(t.at(i) as usize)));
+        values.extend((from..to).map(|i| unit_value(ctx, t.at(i) as usize)));
         return give(ctx, values);
     }
     let i = first.unwrap_or(base(ctx));
     match position(ctx, i, t.units()) {
-        Some(p) => Ok(unit_value(t.at(p) as usize)),
+        Some(p) => Ok(unit_value(ctx, t.at(p) as usize)),
+        None if single => Ok(Value::num(f64::NAN)),
         None => Ok(Value::NIL),
     }
 }
@@ -1370,8 +1387,8 @@ fn difference(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 fn count(ctx: &Context, args: &[Value]) -> Res<Value> {
     let (h, n) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
-    if n.bytes().is_empty() { return Ok(unit_value(h.units() + 1)); }
-    Ok(unit_value(search::count(h.bytes(), n.bytes(), usize::MAX)))
+    if n.bytes().is_empty() { return Ok(unit_value(ctx, h.units() + 1)); }
+    Ok(unit_value(ctx, search::count(h.bytes(), n.bytes(), usize::MAX)))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1876,7 +1893,7 @@ fn pattern_replace(ctx: &Context, args: &[Value]) -> Res<Value> {
         out.extend_from_slice(&src[s..]);
     }
     let text = make(ctx, &out)?;
-    give(ctx, vec![text, unit_value(n)])
+    give(ctx, vec![text, unit_value(ctx, n)])
 }
 
 fn digits_arg(ctx: &Context, args: &[Value], i: usize) -> Res<Option<usize>> {

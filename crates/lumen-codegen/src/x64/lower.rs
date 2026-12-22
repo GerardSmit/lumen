@@ -432,6 +432,62 @@ impl Lower<'_> {
         }
     }
 
+    /// Signed division (`rem`: remainder) of `a` by a constant `b` other than 0, 1, -1 and the
+    /// least integer, as a multiply-high (see [`crate::divmagic`]) into `dst`; `false`, emitting
+    /// nothing, for any other divisor.
+    fn sdiv_const(&mut self, rem: bool, size: Size, a: Value, b: Value, dst: VReg) -> bool {
+        let Some(bits) = self.iconst(b) else { return false };
+        let (d, wide) = match size {
+            Size::S32 => (bits as u32 as i32 as i64, false),
+            Size::S64 => (bits as i64, true),
+        };
+        let min = if wide { i64::MIN } else { i32::MIN as i64 };
+        if matches!(d, -1..=1) || d == min {
+            return false;
+        }
+        let (m, s) = if wide {
+            crate::divmagic::signed64(d)
+        } else {
+            let (m, s) = crate::divmagic::signed32(d as i32);
+            (m as i64, s)
+        };
+        let n = self.use_val(a);
+        let mreg = self.fresh(Type::I64);
+        self.push(MInst::MovImm { size: Size::S64, dst: mreg, imm: if wide { m as u64 } else { m as u32 as u64 } });
+        let q = self.fresh(Type::I64);
+        self.push(MInst::MulHi { signed: true, size, a: n, b: mreg, dst: q });
+        if d > 0 && m < 0 {
+            self.push(MInst::Alu { op: AluOp::Add, size, dst: q, src: RegImm::Reg(n) });
+        } else if d < 0 && m > 0 {
+            self.push(MInst::Alu { op: AluOp::Sub, size, dst: q, src: RegImm::Reg(n) });
+        }
+        if s > 0 {
+            self.push(MInst::ShiftImm { op: ShiftOp::Sar, size, dst: q, amt: s as u8 });
+        }
+        let sign = self.fresh(Type::I64);
+        self.push(MInst::Mov { size, dst: sign, src: q });
+        self.push(MInst::ShiftImm { op: ShiftOp::Shr, size, dst: sign, amt: if wide { 63 } else { 31 } });
+        if !rem {
+            self.push(MInst::Mov { size, dst, src: q });
+            self.push(MInst::Alu { op: AluOp::Add, size, dst, src: RegImm::Reg(sign) });
+            return true;
+        }
+        self.push(MInst::Alu { op: AluOp::Add, size, dst: q, src: RegImm::Reg(sign) });
+        let p = self.fresh(Type::I64);
+        match i32::try_from(d) {
+            Ok(k) => self.push(MInst::Imul3 { size, dst: p, src: q, imm: k }),
+            Err(_) => {
+                let dreg = self.fresh(Type::I64);
+                self.push(MInst::MovImm { size: Size::S64, dst: dreg, imm: d as u64 });
+                self.push(MInst::Mov { size, dst: p, src: q });
+                self.push(MInst::Imul { size, dst: p, src: dreg });
+            }
+        }
+        self.push(MInst::Mov { size, dst, src: n });
+        self.push(MInst::Alu { op: AluOp::Sub, size, dst, src: RegImm::Reg(p) });
+        true
+    }
+
     /// `v` in a virtual register, rematerializing constants at the use.
     fn use_val(&mut self, v: Value) -> VReg {
         match self.def(v).cloned() {
@@ -1299,6 +1355,7 @@ impl Lower<'_> {
                     self.push(MInst::Imul { size, dst, src });
                 }
             }
+            Sdiv | Srem if self.sdiv_const(op == Srem, size, a, b, dst) => {}
             Sdiv | Udiv | Srem | Urem => {
                 let dividend = self.use_val(a);
                 let divisor = self.use_val(b);
@@ -1457,7 +1514,8 @@ impl Lower<'_> {
                     src,
                 });
             }
-            ConvOp::ToSint => {
+            // Out of range or for NaN the hardware gives the least integer.
+            ConvOp::ToSint | ConvOp::ToSintAny => {
                 let src = self.use_val(arg);
                 self.push(MInst::CvtFloatToInt {
                     dst_size: size_of(to),

@@ -135,8 +135,8 @@ impl Lower<'_> {
             FromUint => op::UITOFP,
             ToSint => op::FPTOSI,
             ToUint => op::FPTOUI,
-            ToSintSat | ToUintSat => {
-                let name = if op == ToSintSat {
+            ToSintSat | ToSintAny | ToUintSat => {
+                let name = if op != ToUintSat {
                     "llvm.fptosi.sat"
                 } else {
                     "llvm.fptoui.sat"
@@ -147,7 +147,12 @@ impl Lower<'_> {
                     &mut [a],
                 );
             }
-            ToJsInt32 => return self.js_int32(a),
+            ToJsInt32 => {
+                if let Some(integer) = self.f.i32_roundtrip(arg, op) {
+                    return self.v(integer);
+                }
+                return self.js_int32(a);
+            }
             Promote => op::FPEXT,
             Demote => op::FPTRUNC,
             Bitcast => op::BITCAST,

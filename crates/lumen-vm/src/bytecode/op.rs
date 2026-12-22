@@ -260,6 +260,20 @@ ops! {
     /// Like [`Op::Call`] with a fixed argument count in the auxiliary word.
     /// B must be zero. The window can extend beyond register 255.
     CallWide = Abc, One, CALL, SLOW;
+    /// Move register 0 of the frame up by the auxiliary word, until the [`Op::Lower`] after the
+    /// next instruction: that one then reaches registers above every slot the frame keeps, and a
+    /// call it makes leaves them alone.
+    Raise = Abc, One;
+    /// Move register 0 back down by the auxiliary word of the [`Op::Raise`] before.
+    Lower = Abc, One;
+    /// `if (R(A) is nil, or also null with [`NIL_NULL`] in `aux`) != negated then pc += D`
+    /// ([`CMP_NEGATE`] in `aux`): nil is what [`Lang::is_nil`](super::Lang::is_nil) tests, null
+    /// what [`Lang::is_null`](super::Lang::is_null) does.
+    JumpIfNil = Ad, One, JUMP;
+    /// `R(A) = ` the next value of the iterator in `R(B)` and `R(B + 1)` (nil once it is done),
+    /// `R(C) = ` whether there was one ([`Lang::next_value`](super::Lang::next_value)). With a
+    /// number in `R(B + 1)`, `R(B)` is a sequence and that the index of its next element.
+    IterNext = Abc, None, SLOW;
 }
 
 /// [`Op::Capture`] kind: the enclosing frame's register.
@@ -269,6 +283,8 @@ pub const CAPTURE_UPVAL: u8 = 1;
 
 /// Bit of a compare-and-jump's aux word: jump when the comparison is false.
 pub const CMP_NEGATE: u32 = 1 << 31;
+/// [`Op::JumpIfNil`] `aux` flag: null counts as nil.
+pub const NIL_NULL: u32 = 1;
 
 const _: () = assert!(Op::COUNT <= EXT_BASE as usize);
 

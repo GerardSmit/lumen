@@ -2127,9 +2127,9 @@ impl Lower<'_> {
             },
             // FCVTZS/FCVTZU saturate and map NaN to 0: exactly the saturating forms, and a valid
             // choice for the unchecked ones (undefined out of range).
-            ConvOp::ToSint | ConvOp::ToUint | ConvOp::ToSintSat | ConvOp::ToUintSat => {
+            ConvOp::ToSint | ConvOp::ToUint | ConvOp::ToSintSat | ConvOp::ToUintSat | ConvOp::ToSintAny => {
                 MInst::FToInt {
-                    signed: matches!(op, ConvOp::ToSint | ConvOp::ToSintSat),
+                    signed: matches!(op, ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny),
                     dst_size: size_of(to),
                     double: from == Type::F64,
                     dst,

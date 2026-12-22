@@ -1059,6 +1059,7 @@ impl Lang for Runtime {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 2,
         nil_tag: 0,
+        null_tag: None,
         // Nil, booleans, numbers, vectors, light userdata.
         trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 8,
         truth: &[
@@ -1084,11 +1085,16 @@ impl Lang for Runtime {
             offset: 0,
             wide: false,
             sticky: true,
+            quiet: false,
         }),
         // Upvalue cells are `Userdata` handles; `GetCell` / `GetUpvalCell` only ever see cells.
         cell: Some(CellSpec {
             tag: 7,
             offset: cell_offset,
+            packed: None,
+            kind: None,
+            kind_class: lumen_vm::bytecode::jit::HEAP,
+            class: lumen_vm::bytecode::jit::HEAP,
         }),
         call: Some(CallSpec {
             tag: 6,
@@ -1188,7 +1194,7 @@ impl Lang for Runtime {
             ArithOp::Div => a / b,
             ArithOp::IDiv => ops::num_idiv(a, b),
             ArithOp::Mod => ops::num_mod(a, b),
-            ArithOp::Pow => a.powf(b),
+            ArithOp::Pow => lumen_vm::bytecode::lang::power(a, b),
         })
     }
 

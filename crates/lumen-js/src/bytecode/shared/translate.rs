@@ -64,6 +64,14 @@ pub(crate) struct IrFunction {
     pub(crate) chunk: std::rc::Rc<Chunk>,
     /// Where the handlers continue that also run when a suspended call is closed.
     pub(crate) cleanup: Box<[u32]>,
+    /// The object literals with fixed keys, by the aux word of their instruction.
+    pub(crate) templates: Box<[Template]>,
+}
+
+/// The keys of an object literal, and the shape its objects share once the first is made.
+pub(crate) struct Template {
+    pub(crate) keys: Box<[std::rc::Rc<str>]>,
+    pub(crate) props: std::cell::OnceCell<crate::value::Props>,
 }
 
 impl Data {
@@ -77,6 +85,11 @@ impl Data {
             fn_flags: std::cell::Cell::new(FN_KNOWN | flags),
             ir: Some(ir),
         }
+    }
+
+    /// The function is the constructor of a class.
+    pub(crate) fn set_class(&self) {
+        self.fn_flags.set(self.fn_flags.get() | FN_CLASS);
     }
 
     /// The update semantics of the arithmetic op ending at `pc_after`, if any.
@@ -120,7 +133,7 @@ pub(crate) const FN_KNOWN: u8 = 1;
 pub(crate) const FN_STRICT: u8 = 2;
 pub(crate) const FN_ARROW: u8 = 4;
 /// No environment, `arguments`, rest parameter or slot resets to set up (see
-/// `shared::enter_plain`).
+/// `shared::native_call::enter_quick`).
 pub(crate) const FN_PLAIN: u8 = 8;
 /// A derived class constructor, which Lumen IR wrote: it returns the object that it made.
 pub(crate) const FN_DERIVED: u8 = 16;
@@ -128,3 +141,5 @@ pub(crate) const FN_DERIVED: u8 = 16;
 pub(crate) const FN_SUSPENDS: u8 = 32;
 /// A generator that runs at its call up to its first yield (`ir::Traits::primed`).
 pub(crate) const FN_PRIMED: u8 = 64;
+/// A class constructor, which cannot be called without `new`: set where the class is made.
+pub(crate) const FN_CLASS: u8 = 128;

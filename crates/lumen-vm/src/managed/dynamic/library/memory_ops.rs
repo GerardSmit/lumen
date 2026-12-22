@@ -1,5 +1,5 @@
 use super::super::memory::Mem;
-use super::typed_ops::{kind_arg, zeroed};
+use super::typed_ops::{kind_arg, storage};
 use super::*;
 use lumen_common::buffer::ElemKind;
 
@@ -12,7 +12,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                 Ok(n) => n,
                 Err(_) => return ctx.raise(abi::BOUNDS),
             };
-            let backing = zeroed(ctx, bytes)?;
+            let backing = storage(ctx, bytes, ElemKind::U8)?;
             ctx.memory_make(Mem { backing, offset: 0, kind, len: bytes / kind.size(), stored: None })
         }
         I::MemOf => {

@@ -637,7 +637,7 @@ impl<L: Lang> Splicer<'_, L> {
     fn thread_jumps(&mut self) {
         let mut n = 0;
         while n < self.items.len() {
-            if self.items[n].i.op().is_some_and(|op| matches!(op, Op::JumpIf | Op::JumpIfNot) || CmpOp::of(op).is_some()) {
+            if self.items[n].i.op().is_some_and(|op| matches!(op, Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil) || CmpOp::of(op).is_some()) {
                 for _ in 0..8 {
                     let Some(next) = self.items[n].target.and_then(|t| self.items.get(self.at(t))) else { break };
                     let Some(t) = next.target.filter(|&t| Self::jump(&next.i) && self.at(t) > n) else { break };

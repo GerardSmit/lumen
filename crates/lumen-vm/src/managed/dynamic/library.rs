@@ -59,7 +59,7 @@ service! {
     fn lumen_d1_intrinsic(ctx, r, a, b, c, imm) {
         let Some(id) = Intrinsic::from_id(imm) else { return ctx.raise(abi::MALFORMED) };
         if c <= 3 {
-            if let Some(value) = ctx.quick_intrinsic(id, &r, &[b, b + 1, b + 2][..c as usize]) {
+            if let Some(value) = ctx.quick_intrinsic(id, &r, &[b, b + 1, b + 2][..c as usize], None) {
                 r.set(a, value?);
                 return Ok(());
             }
@@ -110,9 +110,9 @@ impl Context {
         Ok(value)
     }
 
-    /// An operation on a plain list or map with its arguments in these registers, when the
-    /// general dispatch would do just that.
-    pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32]) -> Option<Res<Value>> {
+    /// A register call that can skip building an argument vector. A native
+    /// call supplies its destination and result count, unlike an intrinsic op.
+    pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
         use Intrinsic as I;
         let (&on, rest) = at.split_first()?;
         if id == I::ToText && rest.is_empty() {
@@ -121,24 +121,51 @@ impl Context {
             return Some(text_of(self, &[v], false));
         }
         let kind = match id {
-            I::Length | I::ListPush | I::IsList | I::SetMetatable => None,
-            I::MapGet | I::MapGetOr | I::MapSet | I::MapHas | I::MapSize => Some(abi::MAP),
-            _ => return None,
+            I::TextUnitAt => {
+                let (dest, 2) = site? else { return None };
+                let &[index] = rest else { return None };
+                // Only call_any with a passed receiver supplies [dest - 1, dest + 1].
+                // Recheck the selected callee after evaluation of the argument.
+                if dest.checked_sub(1) != Some(on) || dest.checked_add(1) != Some(index)
+                    || r.word(dest) != Value::native_method(id as u32).word() { return None; }
+                let i = r.peek(index, Value::as_index)?;
+                let value = r.peek(on, |v| text::flat_unit_at(self, v, i))?;
+                return Some(self.scalar_intrinsic(id, site, || Ok(value)));
+            }
+            I::ListPush if rest.len() == 1 && !self.rules().has(Rules::NIL_REMOVES) => {
+                let value = r.get(rest[0]);
+                // A push changes only the element span. with_elements
+                // also invalidates watched lookups. No callback runs
+                // while either the frame or the list is borrowed.
+                let length = r.peek(on, |v| v.with_elements(
+                    |t| t.kind == abi::LIST && !t.frozen(),
+                    |items| {
+                        items.try_reserve(1).ok()?;
+                        items.push(value);
+                        Some(items.len())
+                    },
+                ))??;
+                return Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }));
+            }
+            I::Length | I::IsList | I::SetMetatable => None,
+            I::MapGet | I::MapGetOr => {
+                if let [key] | [key, _] = rest {
+                    // A plain identity hit cannot run a hash, conversion
+                    // or getter. Take the result's owner before releasing
+                    // the register borrows. Misses may run guest code.
+                    let hit = r.peek(on, |map| r.peek(*key, |k| self.t_object_entry(map, k)));
+                    if let Some(v) = hit { return Some(Ok(unhole(v))); }
+                }
+                Some(abi::MAP)
+            }
+            I::MapSet | I::MapHas | I::MapSize => Some(abi::MAP),
+            _ => return self.quick_numeric(id, r, at, site),
         };
         let found = r.peek(on, Value::table_kind)?;
         if kind.is_some_and(|k| k != found) { return None; }
         Some(match (id, rest) {
             (I::IsList, []) => Ok(Value::bool(found == abi::LIST)),
             (I::Length, []) if found == abi::LIST => Ok(int_out(self, r.peek(on, |v| v.read_table(|t| t.items.len()))? as i64)),
-            (I::ListPush, [value]) if found == abi::LIST && !self.rules().has(Rules::NIL_REMOVES) => {
-                let value = r.get(*value);
-                let length = r.peek(on, |v| v.with_table(|t| {
-                    if t.frozen() || t.items.try_reserve(1).is_err() { return None; }
-                    t.items.push(value);
-                    Some(t.items.len())
-                }))??;
-                Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) })
-            }
             (I::MapGet | I::MapGetOr, [key]) => self.raw_get(&r.get(on), &r.get(*key)).map(|v| v.map_or(Value::NIL, unhole)),
             (I::MapGet | I::MapGetOr, [key, other]) => self.raw_get(&r.get(on), &r.get(*key)).map(|v| v.map_or_else(|| r.get(*other), unhole)),
             (I::MapHas, [key]) => self.contains(&r.get(on), &r.get(*key)).map(Value::bool),
@@ -153,6 +180,44 @@ impl Context {
             }
             _ => return None,
         })
+    }
+
+    /// Only single-result numeric calls. Keep the original tagged values so
+    /// the library applies the module's integer, rounding and domain rules.
+    fn quick_numeric(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
+        use Intrinsic as I;
+        if site.is_some_and(|(_, want)| want != 2) { return None; }
+        let bit_op = match (id, at.len()) {
+            (I::Sin | I::Cos | I::Tan | I::Asin | I::Acos | I::Atan | I::Sinh | I::Cosh | I::Tanh
+            | I::Sqrt | I::Cbrt | I::Exp | I::Log | I::Log2 | I::Log10 | I::Abs | I::Sign
+            | I::Floor | I::Ceil | I::Truncate | I::Round | I::RoundEven | I::RoundAway
+            | I::IsNan | I::IsFinite | I::IsInfinite | I::IsInteger | I::IsSafeInteger, 1)
+            | (I::Pow | I::Atan2 | I::Fmod, 2)
+            | (I::Clamp | I::Lerp, 3)
+            | (I::Min | I::Max | I::Hypot, 1..=3) => false,
+            (I::MultiplyInt32, 2) | (I::BitCountLeadingZeros32 | I::ToFloat32, 1) => true,
+            _ => return None,
+        };
+        let mut args = [Value::NIL, Value::NIL, Value::NIL];
+        for (slot, &reg) in args.iter_mut().zip(at) {
+            let word = r.word(reg);
+            if !matches!(word.tag, abi::NUM | abi::INT | abi::INT32 | abi::FLOAT32) { return None; }
+            *slot = Value::plain(word);
+        }
+        let args = &args[..at.len()];
+        Some(self.scalar_intrinsic(id, site, || {
+            if bit_op { bits::call(self, id, args) } else { math::call(self, id, args) }
+        }))
+    }
+
+    fn scalar_intrinsic(&self, id: Intrinsic, site: Option<(u32, u32)>, call: impl FnOnce() -> Res<Value>) -> Res<Value> {
+        // No register borrows or changes to the call state before the last guard.
+        if let Some((dest, want)) = site { self.mark_site(dest, want); }
+        self.state().spread.set(false);
+        self.state().native.set(id as u32);
+        let result = call();
+        if site.is_some() && result.is_ok() { self.clear_pack(); }
+        result
     }
 
     /// Run an intrinsic. With `spread` set on return, the pack holds all its
@@ -204,7 +269,7 @@ impl Context {
             160..=223 => lists::call(self, id, &args),
             224..=255 => maps::call(self, id, &args),
             256..=287 => iteration::call(self, id, &args),
-            288..=319 => objects::call(self, id, &args),
+            288..=319 | 612..=613 => objects::call(self, id, &args),
             320..=351 => bits::call(self, id, &args),
             #[cfg(feature = "aot-fiber")]
             352..=399 | 783..=784 | 795 => self.fiber_intrinsic(id, args),
@@ -216,7 +281,7 @@ impl Context {
             #[cfg(feature = "aot-buffer")]
             820..=827 => memory_ops::call(self, id, &args),
             #[cfg(feature = "aot-buffer")]
-            473..=479 | 731..=739 | 800..=814 => typed_ops::call(self, id, &args),
+            473..=479 | 731..=739 | 800..=816 => typed_ops::call(self, id, &args),
             #[cfg(feature = "aot-buffer")]
             480..=505 => buffer::call(self, id, &args),
             506..=511 | 545..=552 => value::call(self, id, &args),
@@ -382,6 +447,7 @@ pub(super) fn accepted(ctx: &Context, f: &Value, wanted: usize) -> usize {
 /// Call with the leading arguments of `all` the function accepts.
 pub(super) fn call_with(ctx: &Context, f: &Value, all: &[Value]) -> Res<Value> {
     let n = accepted(ctx, f, all.len());
+    if let Some(result) = ctx.direct_callback(f, &all[..n]) { return result; }
     let mut args = Vec::new();
     reserve(ctx, &mut args, n)?;
     args.extend(all[..n].iter().cloned());
@@ -790,7 +856,7 @@ fn print(ctx: &Context, args: &[Value], separator: &str, newline: bool, channel:
         };
         if ctx.rules().has(Rules::INSPECTS_VALUES) {
             #[cfg(feature = "aot-bigint")]
-            if ctx.big_value(v).is_some() { piece.push(b'n'); }
+                if ctx.is_big(v) { piece.push(b'n'); }
             if v.tag() == abi::NUM && v.as_num().is_some_and(|n| n == 0.0 && n.is_sign_negative()) { piece = b"-0".to_vec(); }
         }
         reserve(ctx, &mut line, piece.len() + separator.len() + 1)?;
@@ -881,7 +947,7 @@ fn unparsable(ctx: &Context, text: &Value, radix: i64) -> Res<Value> {
 fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
     let v = arg(args, 0);
     #[cfg(feature = "aot-bigint")]
-    if let Some(n) = ctx.big_value(&v) { return Ok(Value::num(n.to_f64())); }
+    if let Some(n) = ctx.big_float(&v) { return Ok(Value::num(n)); }
     if let Some(base) = opt_int(ctx, args, 1)? {
         return match parse_radix(&ctx.display(&v, false)?, base) {
             Some(n) => Ok(int_out(ctx, n)),
@@ -931,7 +997,7 @@ fn to_integer(ctx: &Context, args: &[Value]) -> Res<Value> {
     let v = arg(args, 0);
     let rules = ctx.rules();
     #[cfg(feature = "aot-bigint")]
-    if opt(args, 1).is_none() && ctx.big_value(&v).is_some() { return Ok(v); }
+    if opt(args, 1).is_none() && ctx.is_big(&v) { return Ok(v); }
     if let Some(n) = numeric_of(ctx, &v) {
         let x = match n.tag() {
             abi::INT | abi::INT32 => return Ok(n),
@@ -1020,7 +1086,7 @@ pub(super) fn parse_radix(s: &str, base: i64) -> Option<i64> {
 fn type_code(ctx: &Context, v: &Value) -> i64 {
     if super::text::is_symbol(v) { return abi::SYMBOL_CODE; }
     #[cfg(feature = "aot-bigint")]
-    if v.tag() == abi::REF && ctx.big_value(v).is_some() { return 16 + i64::from(abi::ON_BIGINT); }
+    if ctx.is_big(v) { return 16 + i64::from(abi::ON_BIGINT); }
     let _ = ctx;
     if abi::compound(v.tag()) { 16 + i64::from(receiver_kind(v).unwrap_or(abi::ON_OBJECT)) } else { i64::from(v.tag()) }
 }
@@ -1118,26 +1184,16 @@ fn type_name(ctx: &Context, v: &Value) -> Res<Value> {
     let kind = match v.tag() {
         abi::REF | abi::TEXT if super::text::is_symbol(v) => abi::ON_SYMBOL,
         #[cfg(feature = "aot-bigint")]
-        abi::REF if ctx.big_value(v).is_some() && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_BIGINT) => abi::ON_BIGINT,
+        abi::REF | abi::BIG_UINT if ctx.is_big(v) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_BIGINT) => abi::ON_BIGINT,
         abi::REF if callable => abi::ON_FUNCTION,
         abi::REF if v.read_table(|t| t.opaque) == Some(true) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_OPAQUE) => abi::ON_OPAQUE,
         abi::REF if v.table_kind() == Some(abi::CLASS) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_CLASS) => abi::ON_CLASS,
         abi::REF if v.table_kind() == Some(abi::VALUE) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_VALUE) => abi::ON_VALUE,
-        abi::NIL | abi::HOLE => abi::ON_NIL,
-        abi::NULL => abi::ON_NULL,
-        abi::BOOL => abi::ON_BOOL,
-        abi::INT | abi::INT32 => abi::ON_INTEGER,
-        abi::NUM | abi::FLOAT32 => abi::ON_NUMBER,
-        abi::NATIVE => abi::ON_FUNCTION,
-        _ => receiver_kind(v).unwrap_or(abi::ON_OBJECT),
+        tag => abi::simple_type_kind(tag).or_else(|| receiver_kind(v)).unwrap_or(abi::ON_OBJECT),
     };
     let names = &ctx.state().module.kind_names;
     let named = |k: u8| names.iter().find(|(kk, _)| *kk == k).map(|(_, c)| *c);
-    let found = (kind == abi::ON_NIL).then(|| named(abi::NAME_NIL_TYPE)).flatten()
-        .or_else(|| (v.tag() == abi::NATIVE).then(|| named(abi::NAME_NATIVE)).flatten())
-        .or(named(kind))
-        .or_else(|| (kind == abi::ON_INTEGER).then(|| named(abi::ON_NUMBER)).flatten())
-        .or_else(|| (kind == abi::ON_NULL).then(|| named(abi::ON_NIL)).flatten());
+    let found = abi::declared_type_name(kind, v.tag(), named);
     match found {
         Some(c) => Ok(ctx.constant(c).clone()),
         None => ctx.new_text(default_kind_name(kind)),

@@ -9,6 +9,11 @@ use crate::ir::{Const, FuncId, Function, Number, Op, Operand, Reg, Rules, Type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 
+/// Register `r` of an operation that runs raised by `by`, as a register of the frame.
+fn high(by: u32, r: usize) -> Result<u16, String> {
+    u16::try_from(by as usize + r).map_err(|_| "a raised operation needs more registers than a frame has".to_string())
+}
+
 /// A branch whose target is not known until the whole function is written.
 pub(super) enum Pending {
     /// `near`: the instruction cannot be replaced by a far jump.
@@ -47,6 +52,8 @@ pub struct Out<'a, L: Lang> {
     /// The rules of the function being written.
     pub(super) rules: Rules,
     pub(super) far: bool,
+    /// How far register 0 is raised for calls and constructions, which then take no window.
+    pub(super) raise: Option<u32>,
     /// The first register for values that are moved in and out of wide registers.
     pub(super) scratch: usize,
     /// How many of them the instruction in progress holds.
@@ -98,6 +105,29 @@ impl<L: Lang> Out<'_, L> {
     pub fn open_out(&self) -> Option<u8> { self.open_out }
     /// The instruction of the module's function that the operation comes from.
     pub fn origin(&self) -> usize { self.w.origin[self.at] }
+
+    /// The operation in progress with the registers of the function, before they were placed. Its
+    /// registers are those [`Out::known`] takes.
+    pub fn unplaced(&self) -> &Op { &self.w.f.code[self.at].op }
+
+    /// Whether the iterator of the operation being written has a register for its position behind it
+    /// (see [`Target::steps`]).
+    pub fn paired(&self) -> bool { self.w.paired(self.unplaced()).is_some() }
+
+    /// The constant that register `r` of [`Out::unplaced`] holds, when an instruction earlier in the
+    /// same block loads it and nothing changes it since.
+    pub fn known(&self, r: Reg) -> Option<&Const> {
+        let code = &self.w.f.code;
+        for k in (0..self.at).rev() {
+            let mut wrote = false;
+            code[k].op.visit(&mut |reg, write| wrote |= write && reg == r);
+            if wrote {
+                return match &code[k].op { Op::Const { value, .. } => Some(value), _ => None };
+            }
+            if self.targets[k] { return None; }
+        }
+        None
+    }
 
     /// What is known of a register before the instruction in progress.
     pub(super) fn type_of(&self, r: Reg) -> Type {
@@ -325,6 +355,15 @@ impl<L: Lang> Out<'_, L> {
         for (n, &(_, place, read, _)) in wide.iter().enumerate() {
             if read { self.wide_move(bc::Op::MoveFrom, (self.scratch + n) as u8, place); }
         }
+        let raised = self.raise.filter(|_| matches!(op, Op::Call { .. } | Op::Construct { .. }));
+        if let Some(by) = raised {
+            // The operation finds what it reads where its registers are once raised.
+            let mut reads = BTreeSet::new();
+            m.visit(&mut |r, write| { if !write { reads.insert(r); } });
+            for r in reads { self.wide_move(bc::Op::MoveTo, r as u8, high(by, r)?); }
+            self.b.abc(bc::Op::Raise, 0, 0, 0);
+            self.b.aux(by);
+        }
         self.mains[i] = self.b.pc();
         let (target, function) = (self.target, self.function);
         if target.takes(function, &m) || !self.core(i, op, &m)? {
@@ -334,8 +373,15 @@ impl<L: Lang> Out<'_, L> {
             // The verifier sizes the frame from shared instructions only.
             let mut top = 0;
             m.visit(&mut |r, _| top = top.max(r + 1));
-            self.b.reserve_wide(top);
+            self.b.reserve_wide(top + usize::from(self.paired()));
             self.last_term = false;
+        }
+        if let Some(by) = raised {
+            self.b.abc(bc::Op::Lower, 0, 0, 0);
+            self.b.aux(by);
+            let mut writes: BTreeSet<usize> = self.changed.iter().map(|&r| usize::from(r)).collect();
+            m.visit(&mut |r, write| { if write { writes.insert(r); } });
+            for r in writes { self.wide_move(bc::Op::MoveFrom, r as u8, high(by, r)?); }
         }
         for (n, &(_, place, _, written)) in wide.iter().enumerate() {
             let narrow = (self.scratch + n) as u8;

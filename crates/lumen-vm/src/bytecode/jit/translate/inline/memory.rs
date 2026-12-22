@@ -20,6 +20,49 @@ enum Write {
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
+    /// `SetGlobal a, k` through [`Lang::JIT_GLOBAL_SET`], of a value over one that need no release.
+    pub(in super::super) fn global_set(&mut self, pc: usize, insn: &crate::bytecode::Insn) -> Result<(), String> {
+        let emit = L::JIT_GLOBAL_SET.ok_or("no global emitter")?;
+        let slow = self.fb.create_block();
+        let v = self.own_value(insn.a());
+        let to = emit(&mut self.fb, &mut self.pins, self.p, pc, self.lang, slow).filter(|_| matches!(v, Iv::Num(_) | Iv::Reg(_)));
+        let Some((p, o)) = to else {
+            self.fb.jump(slow, &[]);
+            self.fb.switch_to_block(slow);
+            return self.generic(pc, insn);
+        };
+        let join = self.fb.create_block();
+        let old = self.fb.load(MemKind::I32U8, p, o);
+        let ok = self.in_mask(self.spec.trivial, old);
+        self.guard_or(ok, slow);
+        match v {
+            Iv::Num(x) => {
+                let tag = self.i64c(self.spec.num_tag as i64);
+                self.fb.store(MemKind::I64, p, tag, o);
+                self.fb.store(MemKind::F64, p, x, o + PAYLOAD);
+            }
+            _ => {
+                let tag = self.tag(insn.a());
+                let ok = self.in_mask(self.spec.trivial, tag);
+                self.guard_or(ok, slow);
+                let (s, r) = (self.slots(), Self::roff(insn.a()));
+                for half in [0, 8] {
+                    let w = self.fb.load(MemKind::I64, s, r + half);
+                    self.fb.store(MemKind::I64, p, w, o + half);
+                }
+            }
+        }
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// Fixed-size plans, no branches, no managed stores, no hidden frame state.
     fn memory_target(&self, pc: usize, a: usize, n: usize, c: usize) -> Option<(Rc<Proto<L>>, bool)> {
         if self.aot || self.outer.is_some() || !matches!(c, 1 | 2) || n == 0 || n > 8
@@ -282,7 +325,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             let (at, i) = self.an.insns[self.cur];
             self.ext_call(at, &i, Some((dst, 1)), None)?;
         }
-        self.fb.jump(join, &[]);
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
         self.fb.switch_to_block(join);
         Ok(true)
     }

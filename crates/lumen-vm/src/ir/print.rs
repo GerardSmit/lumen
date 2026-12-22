@@ -61,6 +61,7 @@ impl Display for Function {
             }).collect();
             writeln!(f, "  parameters {}", shown.join(", "))?;
         }
+        for e in &self.expects { writeln!(f, "  expects r{} to hold {:?} at {}", e.reg, e.ty, e.at)?; }
         if let Some(h) = &self.frame_handler { writeln!(f, "  errors continue at {} with r{}", h.at, h.value)?; }
         if let Some(rules) = self.rules { writeln!(f, "  rules {}", describe(rules))?; }
         let mut line = 0;

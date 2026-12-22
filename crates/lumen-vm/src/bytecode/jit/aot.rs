@@ -123,11 +123,19 @@ pub(super) fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -
         hole_regs: [0; 4],
         exit_pcs: Vec::new(),
         loose_pcs: Vec::new(),
+        plain_pcs: Vec::new(),
+        slow_pcs: Vec::new(),
+        slow_all: false,
+        taken_pcs: None,
+        idle_loops: false,
+        inner_pcs: None,
+        leave: false,
         plain: translate::plain_regs(lang, p),
         speculate: !p.native_requested(),
         call_epoch: lang.jit_call_epoch() as usize,
         aot: true,
         slots: Vec::new(),
+        host: std::ptr::null(),
     }
 }
 
@@ -397,8 +405,14 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
                 guarded: u.guarded,
                 read_guards: u.read_guards,
                 fact_exits: Vec::new(),
+                untaken: Vec::new(),
+                skips_told: Default::default(),
+                idle: Vec::new(),
+                inner: Vec::new(),
+                quick: None,
+                left: Vec::new(),
                 entries: u.entries,
-                _cells: Box::new(cells),
+                _cells: Rc::new(super::caches::Kept { sites: cells, _rest: Box::new(()) }),
             },
         );
         p.jit.compiles.set(p.jit.compiles.get().max(1));

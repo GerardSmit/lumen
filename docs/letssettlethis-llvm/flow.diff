@@ -1,0 +1,62 @@
+--- a/crates/lumen-vm/src/bytecode/jit/llvm/dynamic/body/typed.rs
++++ b/crates/lumen-vm/src/bytecode/jit/llvm/dynamic/body/typed.rs
+@@ -842,6 +842,11 @@
+ 
+     /// Lower the typed body and return its entry.
+     pub(super) fn typed_body(&mut self, t: Typed, labels: &BTreeSet<Node>) -> Result<Block, String> {
++        let logging = std::env::var_os("LUMEN_LLVM_LOG_BLOCKS").is_some();
++        let unit = self.unit;
++        let observe = |edge: &str, pc: usize, block: Block| {
++            if logging { eprintln!("[llvm] flow {unit} {edge} {pc} {}", block.index()); }
++        };
+         let mut skipped = BTreeSet::new();
+         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
+         self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![] });
+@@ -849,6 +854,10 @@
+             let (out, handlers) = &t.nodes[&(state, pc)];
+             (self.state, self.out) = (state, *out);
+             self.b.switch_to_block(blocks[&(state, pc)]);
++            if logging && (pc == 0 || self.loops.iter().any(|&(head, _)| head == pc)) {
++                observe("typed", pc, blocks[&(state, pc)]);
++                if let Some(&block) = self.blocks.get(&(state, pc)) { observe("general", pc, block); }
++            }
+             self.known.clear();
+             if labels.contains(&(state, pc)) { self.spellings.clear(); }
+             self.pc = pc;
+@@ -952,6 +961,7 @@
+             }
+             self.b.switch_to_block(bail);
+             if t.falls_back.contains(&(state, pc)) {
++                observe("bail", pc, bail);
+                 self.b.mark_cold();
+                 self.write_back(&start)?;
+                 let to = self.general((state, pc))?;
+@@ -1002,6 +1012,7 @@
+                 }
+                 self.b.jump(blocks[&to], &[]);
+                 if let Some(refused) = refused {
++                    observe("refused", to.1, refused);
+                     self.b.switch_to_block(refused);
+                     self.b.mark_cold();
+                     self.known.clear();
+@@ -1013,6 +1024,7 @@
+             }
+         }
+         for (block, node) in std::mem::take(&mut self.returns) {
++            observe("retry", node.1, block);
+             self.b.switch_to_block(block);
+             self.pc = node.1;
+             self.known.clear();
+--- a/crates/lumen-llvm/src/lower.rs
++++ b/crates/lumen-llvm/src/lower.rs
+@@ -44,6 +44,10 @@
+     // different arguments start at the very same switch or branch.
+     lumen_codegen::legalize::split_parallel_edges(&mut f);
+     let cfg = lumen_codegen::cfg::Cfg::new(&f);
++    if std::env::var_os("LUMEN_LLVM_LOG_BLOCKS").is_some() {
++        let ids = cfg.rpo.iter().map(|b| b.index().to_string()).collect::<Vec<_>>();
++        eprintln!("[llvm] order {} {}", symbol.to_string_lossy(), ids.join(" "));
++    }
+     // The verifier checks operands. The instruction array can also be edited
+     // in place, so validate its result slots before calling the C builders.
+     for &block in &cfg.rpo {

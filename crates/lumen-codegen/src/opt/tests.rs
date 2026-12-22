@@ -800,6 +800,145 @@ fn pointers_exposed_to_helpers_are_not_scratch() {
 }
 
 #[test]
+fn float_counters_keep_early_exits_zero_trips_and_boundary_values() {
+    let lo = f64::from(i32::MIN);
+    let hi = f64::from(i32::MAX);
+    for (first, delta, bound, cc, eligible) in [
+        (-5., 3., 12., FloatCC::Lt, true),
+        (15., -4., -12., FloatCC::Ge, true),
+        (hi - 3., 1., hi, FloatCC::Lt, true),
+        (hi - 1., 1., hi, FloatCC::Le, false),
+        (lo + 2., -1., lo, FloatCC::Gt, true),
+        (lo + 1., -2., lo, FloatCC::Gt, false),
+        (7., 2., 4., FloatCC::Lt, true),
+        (-0., 1., 0., FloatCC::Lt, false),
+        (0., 0.5, 6., FloatCC::Lt, false),
+        (1., 2., 8.5, FloatCC::Le, false),
+        (f64::NAN, 1., 10., FloatCC::Lt, false),
+        (0., 1., f64::NAN, FloatCC::Lt, false),
+    ] {
+        let f = build(&[I32], &[F64], |b, a| {
+            let [header, check, latch, exit] = std::array::from_fn(|_| b.create_block());
+            let i = b.append_block_param(header, F64);
+            let start = b.f64const(first);
+            let limit = b.f64const(bound);
+            let step = b.f64const(delta);
+            b.jump(header, &[start]);
+            b.switch_to_block(header);
+            let more = b.fcmp(cc, i, limit);
+            b.brif(more, check, &[], exit, &[]);
+            b.switch_to_block(check);
+            b.brif(a[0], exit, &[], latch, &[]);
+            b.switch_to_block(latch);
+            let next = b.binary(Fadd, i, step);
+            b.jump(header, &[next]);
+            b.switch_to_block(exit);
+            b.ret(&[i]);
+        });
+        let cfg = Cfg::new(&f);
+        let mut narrowed = f.clone();
+        assert_eq!(narrow_float_counters(&mut narrowed, &cfg), eligible, "{f}");
+        verify::verify(&narrowed).unwrap();
+        for flag in [0, 1] {
+            assert_eq!(run(&f, &[flag]), run(&narrowed, &[flag]), "{narrowed}");
+        }
+        all(&f, &[vec![0], vec![1]]);
+    }
+}
+
+#[test]
+fn float_counters_can_use_widened_integers_with_strict_unit_steps() {
+    for (delta, cc, eligible) in [
+        (1., FloatCC::Lt, true),
+        (1., FloatCC::Le, false),
+        (2., FloatCC::Lt, false),
+        (-1., FloatCC::Gt, true),
+        (-1., FloatCC::Ge, false),
+        (-2., FloatCC::Gt, false),
+    ] {
+        let f = build(&[I32, I32], &[F64], |b, a| {
+            let [header, latch, exit] = std::array::from_fn(|_| b.create_block());
+            let i = b.append_block_param(header, F64);
+            let initial = b.convert(ConvOp::FromSint, F64, a[0]);
+            let bound = b.convert(ConvOp::FromSint, F64, a[1]);
+            let step = b.f64const(delta);
+            b.jump(header, &[initial]);
+            b.switch_to_block(header);
+            let more = b.fcmp(cc, i, bound);
+            b.brif(more, latch, &[], exit, &[]);
+            b.switch_to_block(latch);
+            let next = b.binary(Fadd, step, i);
+            b.jump(header, &[next]);
+            b.switch_to_block(exit);
+            b.ret(&[i]);
+        });
+        let mut out = f.clone();
+        assert_eq!(narrow_float_counters(&mut out, &Cfg::new(&f)), eligible);
+        verify::verify(&out).unwrap();
+        let hi = i32::MAX as u64;
+        let lo = i32::MIN as u32 as u64;
+        let inputs = [vec![hi - 3, hi], vec![lo + 2, lo], vec![3, 5], vec![7, 0]];
+        for args in &inputs {
+            assert_eq!(run(&out, args), run(&f, args));
+        }
+        all(&f, &inputs);
+    }
+}
+
+#[test]
+fn float_counters_can_feed_an_exit_phi_through_a_reversed_guard() {
+    let f = build(&[I32], &[F64], |b, a| {
+        let [header, latch, exit] = std::array::from_fn(|_| b.create_block());
+        let i = b.append_block_param(header, F64);
+        let out = b.append_block_param(exit, F64);
+        let first = b.f64const(11.);
+        let limit = b.f64const(-2.);
+        let stride = b.f64const(3.);
+        b.brif(a[0], header, &[first], exit, &[limit]);
+        b.switch_to_block(header);
+        let done = b.fcmp(FloatCC::Ge, limit, i);
+        b.brif(done, exit, &[i], latch, &[]);
+        b.switch_to_block(latch);
+        let next = b.binary(Fsub, i, stride);
+        b.jump(header, &[next]);
+        b.switch_to_block(exit);
+        b.ret(&[out]);
+    });
+    let mut out = f.clone();
+    assert!(narrow_float_counters(&mut out, &Cfg::new(&f)));
+    verify::verify(&out).unwrap();
+    for arg in [0, 1] {
+        assert_eq!(run(&out, &[arg]), run(&f, &[arg]));
+    }
+    all(&f, &[vec![0], vec![1]]);
+}
+
+#[test]
+fn float_counters_require_a_bound_on_every_path_back_to_the_header() {
+    let f = build(&[I32], &[F64], |b, a| {
+        let [header, check, latch, exit] = std::array::from_fn(|_| b.create_block());
+        let i = b.append_block_param(header, F64);
+        let start = b.f64const(0.);
+        let one = b.f64const(1.);
+        let limit = b.f64const(5.);
+        b.jump(header, &[start]);
+        b.switch_to_block(header);
+        b.brif(a[0], check, &[], latch, &[]);
+        b.switch_to_block(check);
+        let stop = b.fcmp(FloatCC::Le, limit, i);
+        b.brif(stop, exit, &[], latch, &[]);
+        b.switch_to_block(latch);
+        let next = b.binary(Fadd, i, one);
+        b.jump(header, &[next]);
+        b.switch_to_block(exit);
+        b.ret(&[i]);
+    });
+    let mut out = f.clone();
+    assert!(!narrow_float_counters(&mut out, &Cfg::new(&f)));
+    all(&f, &[vec![1]]);
+}
+
+#[test]
 fn skip_induction_for_different_values_on_parallel_backedges() {
     let f = build(&[I32], &[I32], |b, a| {
         let header = b.create_block();

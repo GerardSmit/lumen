@@ -57,7 +57,7 @@ fn core_operands(i: &Insn) -> Option<([Operand; 3], Option<u8>)> {
             Op::LoadInt | Op::LoadK | Op::LoadKX => [Write, None, None],
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::Eq | Op::Ne | Op::Lt | Op::Le
             | Op::Gt | Op::Ge => [Write, Read, Read],
-            Op::JumpIf | Op::JumpIfNot => [Read, None, None],
+            Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil => [Read, None, None],
             Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
                 return Some(([Read, None, None], Some(i.aux as u8)));
             }

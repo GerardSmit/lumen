@@ -3,13 +3,15 @@
 //! zero fields) branches to the op's helper, which runs the interpreter's semantics; nothing is
 //! written before the last guard passed.
 
-use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemFlags, MemKind, Type, Value as V};
+use lumen_codegen::ir::ArgWrite;
+use lumen_codegen::{AliasClass, AliasSet, BinaryOp, Block, CallEffects, ConvOp, FloatCC, IntCC, MemFlags, MemKind, Type, Value as V};
 
-use super::{Sym, Tr, PAYLOAD, RC_CLASS, VS};
+use super::{Fallback, Src, Sym, Tr, PAYLOAD, RC_CLASS, VS};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::jit::analyze::{self, Kind};
+use crate::bytecode::jit::ViewKinds;
 use crate::bytecode::jit::{
-    emit, helpers, off, ArraySpec, FieldSpec, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
+    emit, helpers, off, ArraySpec, FieldSpec, GlobalAt, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
     Width, Zero,
 };
 use crate::bytecode::op::Op;
@@ -202,12 +204,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let addr = self.element(&arr, h, idx, slow);
         let w = self.fb.load(MemKind::I64, addr, 0);
 
+        let commit = self.commit_block();
         let numb = self.fb.create_block();
         let other = self.fb.create_block();
         let isn = self.word_is_num(arr.words.layout, w);
         self.fb.brif(isn, numb, &[], other, &[]);
         self.fb.switch_to_block(numb);
-        self.num_word_to(a, w, join)?;
+        self.num_word_to(a, w, join, commit)?;
 
         self.fb.switch_to_block(other);
         if self.typed.is_some_and(|(t, _)| t == a) {
@@ -220,12 +223,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(is_hole, holeb, &[], unb, &[]);
         self.fb.switch_to_block(holeb);
         self.zeros_ok(h, ts.miss_ok, slow);
-        self.drop_reg(a);
-        self.store_tag(a, self.spec.nil_tag);
-        self.fb.jump(join, &[]);
+        let (w0, w1) = (self.i64c(self.spec.nil_tag as i64), self.i64c(0));
+        self.fb.jump(commit, &[w0, w1]);
 
         self.fb.switch_to_block(unb);
-        self.store_word(arr.words, a, w, join);
+        self.store_word_with(arr.words, a, w, join, commit);
+        self.leave_commit(commit, a, join);
 
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
@@ -293,7 +296,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let sa = self.slot_addr(r);
         let f = self.helper(arr.words.pack as usize, &[PTR], Some(Type::I64));
-        let w = self.fb.call_fn(f, &[sa])[0];
+        let w = self.fb.call_fn_with(f, &[sa], CallEffects::writes(AliasSet::of(RC_CLASS)))[0];
         self.fb.jump(join, &[w]);
         self.fb.switch_to_block(join);
         res
@@ -323,6 +326,53 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// count taken before `a` is released, which may own the word's container), anything else
     /// through the encoding's `unpack`. Continues at `join`.
     pub(super) fn store_word(&mut self, words: PackFns, a: usize, w: V, join: Block) {
+        let commit = self.commit_block();
+        self.store_word_with(words, a, w, join, commit);
+        self.leave_commit(commit, a, join);
+    }
+
+    /// A block taking the two words of a value (tag word, payload word), for [`Tr::leave_commit`].
+    pub(super) fn commit_block(&mut self) -> Block {
+        let cb = self.fb.create_block();
+        self.fb.append_block_param(cb, Type::I64);
+        self.fb.append_block_param(cb, Type::I64);
+        cb
+    }
+
+    /// The code of `cb`, once all branches to it are there: it releases what boxed register `a`
+    /// held, stores the value in it and continues at `join`. The one place a write with several
+    /// inline arms releases the old value.
+    pub(super) fn leave_commit(&mut self, cb: Block, a: usize, join: Block) {
+        if !self.fb.is_reached(cb) {
+            return;
+        }
+        let (w0, w1) = (self.fb.block_params(cb)[0], self.fb.block_params(cb)[1]);
+        self.fb.switch_to_block(cb);
+        self.drop_reg(a);
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, w1, Self::roff(a) + PAYLOAD);
+        self.fb.store(MemKind::I64, s, w0, Self::roff(a));
+        self.fb.jump(join, &[]);
+    }
+
+    /// The (tag word, payload word) of a boolean `b` (I64 0 / 1) in a register.
+    pub(super) fn bool_words(&mut self, b: V) -> (V, V) {
+        let bt = self.i64c(<L::Value as VmValue>::BOOL_TAG as i64);
+        let at = Self::BOOL as i64;
+        if at < PAYLOAD as i64 {
+            let sh = self.i64c(at * 8);
+            let hi = self.fb.binary(BinaryOp::Ishl, b, sh);
+            let w0 = self.fb.binary(BinaryOp::Bor, bt, hi);
+            (w0, self.i64c(0))
+        } else {
+            let sh = self.i64c((at - PAYLOAD as i64) * 8);
+            let w1 = self.fb.binary(BinaryOp::Ishl, b, sh);
+            (bt, w1)
+        }
+    }
+
+    /// [`Tr::store_word`] whose inline arms end in `commit`, a [`Tr::commit_block`].
+    pub(super) fn store_word_with(&mut self, words: PackFns, a: usize, w: V, join: Block, commit: Block) {
         let lay = words.layout;
         let handles = self.inline_handles_of(lay);
         let bt = <L::Value as VmValue>::BOOL_TAG;
@@ -330,8 +380,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let hi = self.fb.binary(BinaryOp::Band, w, npm);
         let pm = self.i64c(lay.payload_mask as i64);
         let pay = self.fb.binary(BinaryOp::Band, w, pm);
-        // The tags that store a tag and a payload release the register's old value at one place.
-        let mut commit: Option<Block> = None;
         for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
             let unique = lay.by_tag.iter().filter(|&&x| x == bw).count() == 1;
             if t as u8 == lay.num_tag || bw == lay.hole || !unique {
@@ -352,36 +400,31 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.brif(eq, hit, &[], next, &[]);
             self.fb.switch_to_block(hit);
             if t as u8 == bt {
-                self.drop_reg(a);
-                let s = self.slots();
-                let byte = self.fb.convert(ConvOp::Wrap, Type::I32, pay);
-                self.fb.store(MemKind::I32U8, s, byte, Self::roff(a) + Self::BOOL);
-                self.store_tag(a, t as u8);
-                self.fb.jump(join, &[]);
+                let one = self.i64c(1);
+                let b = self.fb.binary(BinaryOp::Band, pay, one);
+                let (w0, w1) = self.bool_words(b);
+                self.fb.jump(commit, &[w0, w1]);
             } else {
-                if handle {
+                if handle && self.borrow_def != Some(a) {
                     let ptr = if PTR == Type::I64 { pay } else { self.fb.convert(ConvOp::Wrap, PTR, pay) };
                     self.rc_inc_ptr(ptr);
                 }
-                let cb = match commit {
-                    Some(cb) => cb,
-                    None => {
-                        let cb = self.fb.create_block();
-                        self.fb.append_block_param(cb, Type::I32);
-                        self.fb.append_block_param(cb, Type::I64);
-                        commit = Some(cb);
-                        cb
-                    }
-                };
-                let tv = self.i32c(t as i64);
-                self.fb.jump(cb, &[tv, pay]);
+                let tv = self.i64c(t as i64);
+                self.fb.jump(commit, &[tv, pay]);
             }
             self.fb.switch_to_block(next);
         }
         self.fb.mark_cold();
+        if self.borrow_def == Some(a) {
+            // The encoding's `unpack` makes a counted value: run the instruction itself.
+            let pc = self.an.insns[self.cur].0;
+            self.exit(pc, crate::exec::tier::EXIT_RESUME);
+            return;
+        }
         let sc = self.scratch_addr();
         let f = self.helper(words.unpack as usize, &[Type::I64, PTR], None);
-        self.fb.call_fn(f, &[w, sc]);
+        let out = ArgWrite { arg: 1, class: AliasClass::FRAME, offset: 0, bytes: VS as u32 };
+        self.fb.call_fn_with(f, &[w, sc], CallEffects::writes_at(AliasSet::of(RC_CLASS), out));
         self.drop_reg(a);
         let w0 = self.fb.load(MemKind::I64, self.frame, off::SCRATCH);
         let w1 = self.fb.load(MemKind::I64, self.frame, off::SCRATCH + 8);
@@ -389,16 +432,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(MemKind::I64, s, w0, Self::roff(a));
         self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
         self.fb.jump(join, &[]);
-        if let Some(cb) = commit {
-            self.fb.switch_to_block(cb);
-            let tv = self.fb.block_params(cb)[0];
-            let pv = self.fb.block_params(cb)[1];
-            self.drop_reg(a);
-            let s = self.slots();
-            self.fb.store(MemKind::I64, s, pv, Self::roff(a) + PAYLOAD);
-            self.fb.store(MemKind::I32U8, s, tv, Self::roff(a));
-            self.fb.jump(join, &[]);
-        }
     }
 
     /// `SetIndex a, b, c` with the element written inline (the old word released after).
@@ -460,7 +493,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         self.fb.switch_to_block(rel);
         let f = self.helper(arr.words.release as usize, &[Type::I64], None);
-        self.fb.call_fn(f, &[old]);
+        let effects = self.drops();
+        self.fb.call_fn_with(f, &[old], effects);
         self.fb.jump(join, &[]);
 
         self.fb.switch_to_block(slow);
@@ -706,12 +740,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(mk, optr, n1, rc.offset);
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(call);
-        let f = self.helper(
-            helpers::h_drop_words::<L> as helpers::HDropWords as usize,
-            &[Type::I64, Type::I64],
-            None,
-        );
-        self.fb.call_fn(f, &[o0, o1]);
+        self.drop_words(o0, o1);
         self.fb.jump(join, &[]);
 
         self.fb.switch_to_block(slow);
@@ -757,7 +786,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The number word `w` read for `R(a)`: into its variable when the read is typed (then to
     /// the typed read's end), else stored boxed; continues at `join`.
-    fn num_word_to(&mut self, a: usize, w: V, join: Block) -> Result<(), String> {
+    fn num_word_to(&mut self, a: usize, w: V, join: Block, commit: Block) -> Result<(), String> {
         if let Some((r, done)) = self.typed {
             if r == a {
                 let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
@@ -766,17 +795,15 @@ impl<L: Lang> Tr<'_, '_, L> {
                 return Ok(());
             }
         }
-        self.drop_reg(a);
-        let s = self.slots();
-        self.fb.store(MemKind::I64, s, w, Self::roff(a) + PAYLOAD);
-        self.store_tag(a, self.spec.num_tag);
-        self.fb.jump(join, &[]);
+        let _ = join;
+        let t = self.i64c(self.spec.num_tag as i64);
+        self.fb.jump(commit, &[t, w]);
         Ok(())
     }
 
     /// After a typed read wrote `R(a)` boxed: take a number into the variable, else exit after
     /// the read.
-    fn typed_tail(&mut self, pc: usize, a: usize, next: usize) -> Result<(), String> {
+    pub(super) fn typed_tail(&mut self, pc: usize, a: usize, next: usize) -> Result<(), String> {
         let t = self.tag(a);
         let isn = self.is_tag(t, self.spec.num_tag);
         let ok = self.fb.create_block();
@@ -818,10 +845,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let obj = self.slot_addr(insn.b());
-        let x = (num.get)(&mut self.fb, obj, slow);
+        let views = !self.aot && self.p.jit.saw_view(pc + insn.len as usize - 1);
+        let x = (num.get_fn(views))(&mut self.fb, obj, slow);
         if typed {
-            let var = self.var_of(a, Kind::Num).ok_or("field number: no Num variable")?;
-            self.fb.def_var(var, x);
+            self.def_unboxed(a, Kind::Num, x)?;
         } else {
             self.drop_reg(a);
             self.raw_num(a, x);
@@ -853,20 +880,33 @@ impl<L: Lang> Tr<'_, '_, L> {
         L::JIT_ELEM.is_some_and(|e| e.words.layout.word_size == 8)
             && array_spec::<L>().is_none()
             && self.kind(insn.b()) == Kind::Boxed
-            && matches!(self.kind(insn.c()), Kind::Num | Kind::Boxed)
+            && self.num_kind_ok(insn.c())
     }
 
     pub(super) fn set_index_elem_inlines(&self, insn: &Insn) -> bool {
         L::JIT_ELEM.is_some_and(|e| e.set_num.is_some())
             && array_spec::<L>().is_none()
             && self.kind(insn.b()) == Kind::Boxed
-            && matches!(self.kind(insn.c()), Kind::Num | Kind::Boxed)
-            && matches!(self.kind(insn.a()), Kind::Num | Kind::Boxed)
+            && self.num_kind_ok(insn.c())
+            && self.num_kind_ok(insn.a())
+    }
+
+    /// Register `r` can be read as an `F64` by [`Self::num_or`].
+    fn num_kind_ok(&self, r: usize) -> bool {
+        match self.kind(r) {
+            Kind::Num | Kind::Boxed => true,
+            Kind::Int => self.spec.num_ints,
+            _ => false,
+        }
     }
 
     /// The `F64` number in register `r` (unboxed, or boxed with the number tag; else to `slow`).
     pub(super) fn num_or(&mut self, r: usize, slow: Block) -> V {
         match self.var(r) {
+            Some(var) if self.kind(r) == Kind::Int => {
+                let i = self.int_val(r, var);
+                self.fb.convert(ConvOp::FromSint, Type::F64, i)
+            }
             Some(var) => self.fb.use_var(var),
             None => {
                 let t = self.tag(r);
@@ -887,9 +927,22 @@ impl<L: Lang> Tr<'_, '_, L> {
         let join = self.fb.create_block();
         let idx = self.num_or(c, slow);
         let obj = self.slot_addr(b);
-        let get = es.get_fn(self.aot);
-        let w = get(&mut self.fb, obj, idx, slow);
+        let w = match self.elem_path(pc, insn) {
+            ElemPath::View(kind) => (es.get_view.ok_or("no view read")?)(&mut self.fb, obj, idx, kind, slow),
+            ElemPath::Ordinary => (es.get)(&mut self.fb, obj, idx, slow),
+            ElemPath::Both => (es.get_fn(self.aot))(&mut self.fb, obj, idx, slow),
+        };
         self.finish_word(pc, insn, a, w, es.words, slow, join)
+    }
+
+    /// Which element paths the access at `pc` needs, by what the interpreter saw there.
+    pub(super) fn elem_path(&self, pc: usize, insn: &Insn) -> ElemPath {
+        self.elem_path_in(self.p, pc, insn)
+    }
+
+    /// [`Tr::elem_path`] of an access of `q`.
+    pub(super) fn elem_path_in(&self, q: &crate::bytecode::Proto<L>, pc: usize, insn: &Insn) -> ElemPath {
+        seen_elem_path(q, pc + insn.len as usize - 1, insn.op() == Some(Op::SetIndex), self.aot)
     }
 
     /// The end of a read whose fast path produced the borrowed word `w` (encoding `words`) for
@@ -920,12 +973,13 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Word `w` (encoding `words`, borrowed) into `R(a)`, then to `join`; a hole to `slow`.
     pub(super) fn word_to(&mut self, a: usize, w: V, words: PackFns, slow: Block, join: Block) -> Result<(), String> {
         let lay = words.layout;
+        let commit = self.commit_block();
         let numb = self.fb.create_block();
         let other = self.fb.create_block();
         let isn = self.word_is_num(lay, w);
         self.fb.brif(isn, numb, &[], other, &[]);
         self.fb.switch_to_block(numb);
-        self.num_word_to(a, w, join)?;
+        self.num_word_to(a, w, join, commit)?;
 
         self.fb.switch_to_block(other);
         if self.typed.is_some_and(|(t, _)| t == a) {
@@ -934,7 +988,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let hole = self.i64c(lay.hole as i64);
         let not_hole = self.fb.icmp(IntCC::Ne, w, hole);
         self.guard_or(not_hole, slow);
-        self.store_word(words, a, w, join);
+        self.store_word_with(words, a, w, join, commit);
+        self.leave_commit(commit, a, join);
         Ok(())
     }
 
@@ -1038,7 +1093,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Release the value the overwritten word `old` held and continue at `join`: nothing for a
     /// number, the hole, a boolean or a payload-free tag, an inline decrement of a shared
     /// counted handle, else the encoding's `release`.
-    fn release_word(&mut self, old: V, words: PackFns, join: Block) {
+    pub(super) fn release_word(&mut self, old: V, words: PackFns, join: Block) {
         let lay = words.layout;
         let not_num = self.fb.create_block();
         let isn = self.word_is_num(lay, old);
@@ -1107,7 +1162,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         self.fb.switch_to_block(rel);
         let f = self.helper(words.release as usize, &[Type::I64], None);
-        self.fb.call_fn(f, &[old]);
+        let effects = self.drops();
+        self.fb.call_fn_with(f, &[old], effects);
         self.fb.jump(join, &[]);
     }
 
@@ -1201,14 +1257,22 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `SetIndex a, b, c` of a number through the language's element emitter.
     pub(super) fn set_index_elem(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let es = L::JIT_ELEM.ok_or("no elem spec")?;
-        let set = es.set_num_fn(self.aot).ok_or("no elem store")?;
+        let path = self.elem_path(pc, insn);
+        let set = match path {
+            ElemPath::Ordinary => es.set_num,
+            _ => es.set_num_fn(self.aot),
+        }
+        .ok_or("no elem store")?;
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let idx = self.num_or(c, slow);
         let n = self.num_or(a, slow);
         let obj = self.slot_addr(b);
-        set(&mut self.fb, obj, idx, n, slow);
+        match (path, es.set_num_view) {
+            (ElemPath::View(kind), Some(view)) => view(&mut self.fb, obj, idx, n, kind, slow),
+            _ => set(&mut self.fb, obj, idx, n, slow),
+        }
         self.fb.jump(join, &[]);
 
         self.fb.switch_to_block(slow);
@@ -1266,6 +1330,38 @@ impl<L: Lang> Tr<'_, '_, L> {
         let spec = L::JIT_SLOT_GLOBAL.ok_or("no slot global spec")?;
         let obj = self.upvals;
         self.slot_get(pc, insn, spec, obj)
+    }
+
+    /// `GetGlobal a, k` through [`Lang::JIT_GLOBAL_GET`].
+    pub(super) fn global_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let emit = L::JIT_GLOBAL_GET.ok_or("no global emitter")?;
+        let words = L::JIT_FIELD.ok_or("no field spec")?.words;
+        let a = insn.a();
+        self.boxed(a)?;
+        let slow = self.fb.create_block();
+        // SAFETY: the language outlives the building of a unit for it.
+        let host = self.host.map(|l| unsafe { &*l });
+        let Some(found) = emit(&mut self.fb, host, &mut self.pins, self.p, pc, self.lang, None, slow) else {
+            self.fb.jump(slow, &[]);
+            self.fb.switch_to_block(slow);
+            return self.generic(pc, insn);
+        };
+        let join = self.fb.create_block();
+        match found {
+            GlobalAt::Word(w) => self.word_to(a, w, words, slow, join)?,
+            GlobalAt::At(p, o) => {
+                self.move_boxed(a, Src::Mem(p, o), pc, Fallback::Op);
+                self.fb.jump(join, &[]);
+            }
+        }
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
     }
 
     /// Look through a few argument setup instructions for a call without
@@ -1490,3 +1586,35 @@ impl<L: Lang> Tr<'_, '_, L> {
 }
 
 const _: () = assert!(VS == 16);
+
+/// The path of the element access of `q` whose last word is at `last` by what it saw.
+pub(super) fn seen_elem_path<L: Lang>(q: &crate::bytecode::Proto<L>, last: usize, set: bool, aot: bool) -> ElemPath {
+    let Some(es) = L::JIT_ELEM else { return ElemPath::Both };
+    let (plain, view) = q.jit.elem_seen(last);
+    let has_view = if set { es.set_num_view.is_some() } else { es.get_view.is_some() };
+    match view {
+        Some(kind) if !plain && !aot && has_view => ElemPath::View(kind),
+        None if plain => ElemPath::Ordinary,
+        _ => ElemPath::Both,
+    }
+}
+
+/// The element paths an access emits (see `Tr::elem_path`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ElemPath {
+    Ordinary,
+    /// Views only, of these kinds.
+    View(ViewKinds),
+    Both,
+}
+
+impl ElemPath {
+    /// Whether it does for what takes the path `o`.
+    pub(super) fn covers(self, o: ElemPath) -> bool {
+        match (self, o) {
+            (ElemPath::Both, _) => true,
+            (ElemPath::View(a), ElemPath::View(b)) => a.covers(b),
+            _ => self == o,
+        }
+    }
+}

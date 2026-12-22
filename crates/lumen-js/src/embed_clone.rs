@@ -300,7 +300,7 @@ impl Interp {
         let object = Object::new(self.extra_protos.get(kind.name()).cloned());
         let pointer = Gc::as_ptr(&object) as usize;
         self.gc_pin(&object);
-        object.borrow().ic_plain.set(false);
+        object.borrow().unplain();
         self.typed_arrays.insert(
             pointer,
             TaInfo {

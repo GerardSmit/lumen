@@ -77,6 +77,27 @@ impl Context {
         Ok((hash, None))
     }
 
+    /// A positive raw map hit for a key hashed solely by identity. No
+    /// conversion, array index, structural comparison or user hash can
+    /// participate. A weak map also reads its current entry every time.
+    /// The returned owner is acquired while the entry is still borrowed.
+    pub(in crate::managed::dynamic) fn t_object_entry(&self, on: &Value, key: &Value) -> Option<Value> {
+        self.t_read_identity(on, key, Value::clone)
+    }
+
+    pub(in crate::managed::dynamic) fn t_read_identity<T>(
+        &self, on: &Value, key: &Value, read: impl FnOnce(&Value) -> T,
+    ) -> Option<T> {
+        if key.tag() != abi::REF || self.keying_enabled()
+            || !matches!(key.table_kind(), Some(abi::OBJECT | abi::CLASS)) { return None; }
+        let hash = super::super::arith::mix(key.word().bits);
+        on.read_table(|t| {
+            if t.kind != abi::MAP || !t.keys.is_nil() { return None; }
+            let at = t.find(hash, |k| k.same(key))?;
+            t.plain_entry_at(at, key).map(read)
+        })?
+    }
+
     /// The hash of a value as a key: an object answers by the `Hash` role of its class.
     pub(in crate::managed::dynamic) fn key_hash(&self, v: &Value) -> Res<u64> {
         match self.class_keying(v) {

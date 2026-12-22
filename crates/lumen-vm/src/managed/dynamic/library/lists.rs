@@ -2,6 +2,14 @@ use super::*;
 use lumen_common::sort::try_sort_by;
 use lumen_common::float::Neumaier;
 
+pub(super) fn callback(id: Intrinsic) -> bool {
+    use Intrinsic as I;
+    matches!(id,
+        I::ListMap | I::ListFilter | I::ListReduce | I::ListReduceRight | I::ListForEach | I::ListFind
+        | I::ListFindIndex | I::ListSome | I::ListEvery | I::ListFlatMap | I::ListFindLast
+        | I::ListFindLastIndex)
+}
+
 #[inline(never)]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
@@ -12,9 +20,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ListIndexOf | I::ListLastIndexOf | I::ListContains | I::ListCount | I::ListFirst
         | I::ListLast | I::ListSlice | I::ListConcat | I::ListCopy | I::ListFrom | I::ListOf
         | I::ListPack | I::ListUnpack | I::ListReversed | I::ListSorted | I::ListFlat => query(ctx, id, args),
-        I::ListMap | I::ListFilter | I::ListReduce | I::ListReduceRight | I::ListForEach | I::ListFind
-        | I::ListFindIndex | I::ListSome | I::ListEvery | I::ListFlatMap | I::ListFindLast
-        | I::ListFindLastIndex => higher(ctx, id, args),
+        _ if callback(id) => higher(ctx, id, args),
         I::ListCopyWithin => {
             let list = arg(args, 0);
             let (target, from, to) = (opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?, opt_int(ctx, args, 3)?);
@@ -314,6 +320,7 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             Ok(packed)
         }
+        I::ListFrom if ctx.rules().has(Rules::ARRAY_LIKE_INPUTS) => from_source(ctx, &subject, args),
         I::ListFrom if args.is_empty() => sequence(ctx, Vec::new()),
         I::ListFrom => sequence(ctx, snapshot(ctx, &subject)?),
         I::ListSorted => {
@@ -427,29 +434,176 @@ fn flatten(ctx: &Context, items: Vec<Value>, depth: i64, out: &mut Vec<Value>) -
     Ok(())
 }
 
+/// Only non-iterable records take this path. A mapper, getter or
+/// numeric conversion may change every remaining element, but the
+/// original length is read and converted just once.
+pub(super) fn indexed_length(ctx: &Context, source: &Value, iterate: bool) -> Res<Option<usize>> {
+    if !ctx.rules().has(Rules::ARRAY_LIKE_INPUTS)
+        || !matches!(source.table_kind(), Some(abi::OBJECT | abi::CLASS))
+        || (iterate && ctx.hook(source, abi::Hook::Iterate).is_some()) { return Ok(None); }
+    let size = ctx.get(source, &ctx.new_text("length")?)?;
+    let n = ctx.to_num(&size)?;
+    if n > 9_007_199_254_740_991.0 || n > usize::MAX as f64 { return ctx.exhausted(); }
+    // A cast truncates positive fractions and saturates negative or NaN to zero.
+    Ok(Some(n as usize))
+}
+
+pub(super) struct Mapper<'a> {
+    function: Option<&'a Value>,
+    receiver: Option<&'a Value>,
+}
+
+impl<'a> Mapper<'a> {
+    pub(super) fn new(ctx: &Context, function: Option<&'a Value>, receiver: Option<&'a Value>) -> Res<Self> {
+        if function.is_some_and(|f| !ctx.is_callable(f)) { return ctx.raise(TYPE); }
+        let receiver = receiver.filter(|_| function.is_some_and(|f| ctx.wants_receiver(f)));
+        Ok(Self { function, receiver })
+    }
+
+    pub(super) fn apply(&self, ctx: &Context, value: Value, i: usize) -> Res<Value> {
+        let Some(f) = self.function else { return Ok(value) };
+        let index = index_out(ctx, i);
+        match self.receiver {
+            Some(receiver) => ctx.call_value(f, vec![receiver.clone(), value, index]),
+            None => call_with(ctx, f, &[value, index]),
+        }
+    }
+}
+
+fn from_source(ctx: &Context, source: &Value, args: &[Value]) -> Res<Value> {
+    if source.is_empty() { return ctx.raise(TYPE); }
+    let mapper = Mapper::new(ctx, opt(args, 1), args.get(2))?;
+    let mut out = Vec::new();
+    if let Some(n) = indexed_length(ctx, source, true)? {
+        reserve(ctx, &mut out, n)?;
+        for i in 0..n {
+            let item = ctx.get(source, &index_out(ctx, i))?;
+            out.push(mapper.apply(ctx, item, i)?);
+        }
+    } else if mapper.function.is_none() {
+        out = ctx.collect(source)?;
+    } else {
+        // List construction interleaves mapping and iterator advancement.
+        let it = ctx.iterate(source, 3)?;
+        while let Some(item) = ctx.advance(&it)? {
+            let next = mapper.apply(ctx, item, out.len()).and_then(|v| ctx.push(&mut out, v));
+            if let Err(e) = next {
+                let _ = ctx.t_close(&it);
+                return Err(e);
+            }
+        }
+    }
+    sequence(ctx, out)
+}
+
+/// The callback may replace an item, resize the array or detach a
+/// backing buffer. Retain the receiver, never a borrow into its storage.
+enum CallbackItems {
+    Snapshot(Vec<Value>),
+    List(usize),
+    #[cfg(feature = "aot-buffer")]
+    View(usize, super::super::typed::Info),
+}
+
+impl CallbackItems {
+    fn new(ctx: &Context, list: &Value) -> Res<Self> {
+        if ctx.rules().has(Rules::LIVE_CALLBACK_ITEMS) {
+            if let Some(n) = list.read_table(|t| (t.kind == abi::LIST).then_some(t.items.len())).flatten() {
+                return Ok(Self::List(n));
+            }
+            #[cfg(feature = "aot-buffer")]
+            if let Some(mut info) = ctx.typed_info(list) {
+                let n = ctx.typed_iterator_len(&info)?;
+                // A result owns a fresh fixed-length buffer. The source
+                // keeps its original tracking policy for subsequent reads.
+                info.flags &= !abi::TYPED_TRACKING;
+                return Ok(Self::View(n, info));
+            }
+        }
+        let mut items = snapshot_holes(ctx, list)?;
+        if !ctx.rules().has(Rules::SPARSE_LISTS) {
+            for x in &mut items {
+                if x.tag() == abi::HOLE { *x = Value::NIL; }
+            }
+        }
+        Ok(Self::Snapshot(items))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Snapshot(items) => items.len(),
+            Self::List(n) => *n,
+            #[cfg(feature = "aot-buffer")]
+            Self::View(n, _) => *n,
+        }
+    }
+
+    fn item(&self, ctx: &Context, list: &Value, i: usize, search: bool) -> Res<Value> {
+        match self {
+            Self::Snapshot(items) => Ok(items[i].clone()),
+            Self::List(_) => {
+                // A plain present element needs neither a descriptor nor
+                // a prototype search. Recheck after every callback.
+                let current = list.read_table(|t| {
+                    if !t.bare() || !t.proto.is_nil() || !t.linear.is_empty() { return None; }
+                    t.items.get(i).filter(|v| v.tag() != abi::HOLE).cloned()
+                }).flatten();
+                if let Some(v) = current { return Ok(v); }
+                let key = index_out(ctx, i);
+                // Find uses Get even for a missing index. The other
+                // operations perform HasProperty first and skip a hole.
+                if !search && !ctx.has_attribute(list, &key)? { return Ok(Value::HOLE); }
+                ctx.get(list, &key)
+            }
+            #[cfg(feature = "aot-buffer")]
+            Self::View(..) => {
+                let Some(info) = ctx.typed_info(list) else { return ctx.raise(TYPE) };
+                if i < ctx.typed_count(&info) { ctx.typed_read(&info, i) } else { Ok(Value::NIL) }
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     let list = arg(args, 0);
-    let sparse = ctx.rules().has(Rules::SPARSE_LISTS);
-    let mut items = snapshot_holes(ctx, &list)?;
-    if !sparse {
-        for x in &mut items {
-            if x.tag() == abi::HOLE { *x = Value::NIL; }
-        }
-    }
+    let items = CallbackItems::new(ctx, &list)?;
+    let n = items.len();
     let f = arg(args, 1);
-    let hole = |v: &Value| sparse && v.tag() == abi::HOLE;
-    let visit = |i: usize, v: &Value| call_with(ctx, &f, &[v.clone(), index_out(ctx, i), list.clone()]);
+    let live = !matches!(items, CallbackItems::Snapshot(_));
+    if live && !ctx.is_callable(&f) { return ctx.raise(TYPE); }
+    let receiver = args.get(2).filter(|_| live && !matches!(id, I::ListReduce | I::ListReduceRight) && ctx.wants_receiver(&f));
+    let visit = |i: usize, v: Value| {
+        let index = index_out(ctx, i);
+        match receiver {
+            Some(this) => ctx.call_value(&f, vec![this.clone(), v, index, list.clone()]),
+            None => call_with(ctx, &f, &[v, index, list.clone()]),
+        }
+    };
+    let hole = |v: &Value| v.tag() == abi::HOLE;
     match id {
         I::ListMap | I::ListFlatMap => {
             let mut out = Vec::new();
-            for (i, v) in items.iter().enumerate() {
-                if hole(v) {
-                    if id == I::ListMap { ctx.push(&mut out, v.clone())?; }
+            #[cfg(feature = "aot-buffer")]
+            let mapped = match &items {
+                CallbackItems::View(_, info) if id == I::ListMap => Some(typed_ops::blank(ctx, info, n)?),
+                _ => None,
+            };
+            for i in 0..n {
+                let v = items.item(ctx, &list, i, false)?;
+                if hole(&v) {
+                    if id == I::ListMap { ctx.push(&mut out, v)?; }
                     continue;
                 }
                 let r = visit(i, v)?;
+                #[cfg(feature = "aot-buffer")]
+                if let Some(info) = &mapped {
+                    // Converting an element can run guest code. Finish
+                    // this store before reading the next source element.
+                    ctx.typed_write(info, i, &r)?;
+                    continue;
+                }
                 if id == I::ListFlatMap && r.table_kind() == Some(abi::LIST) {
                     let inner = snapshot(ctx, &r)?;
                     reserve(ctx, &mut out, inner.len())?;
@@ -458,59 +612,59 @@ fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                     ctx.push(&mut out, r)?;
                 }
             }
+            #[cfg(feature = "aot-buffer")]
+            if let Some(info) = mapped { return ctx.typed_make(info); }
             sequence(ctx, out)
         }
         I::ListFilter => {
             let mut out = Vec::new();
-            for (i, v) in items.iter().enumerate() {
-                if !hole(v) && ctx.truthy(&visit(i, v)?)? { ctx.push(&mut out, v.clone())?; }
+            for i in 0..n {
+                let v = items.item(ctx, &list, i, false)?;
+                if !hole(&v) && ctx.truthy(&visit(i, v.clone())?)? { ctx.push(&mut out, v)?; }
             }
+            #[cfg(feature = "aot-buffer")]
+            if let CallbackItems::View(_, info) = &items { return typed_ops::build(ctx, info, out); }
             sequence(ctx, out)
         }
         I::ListForEach => {
-            for (i, v) in items.iter().enumerate() {
-                if !hole(v) { visit(i, v)?; }
+            for i in 0..n {
+                let v = items.item(ctx, &list, i, false)?;
+                if !hole(&v) { visit(i, v)?; }
             }
             Ok(Value::NIL)
         }
-        I::ListFindLast | I::ListFindLastIndex => {
-            for (i, v) in items.iter().enumerate().rev() {
-                if ctx.truthy(&visit(i, v)?)? {
-                    return if id == I::ListFindLast { Ok(v.clone()) } else { Ok(index_out(ctx, i)) };
+        I::ListFind | I::ListFindIndex | I::ListFindLast | I::ListFindLastIndex => {
+            let forward = matches!(id, I::ListFind | I::ListFindIndex);
+            let value = matches!(id, I::ListFind | I::ListFindLast);
+            for k in 0..n {
+                let i = if forward { k } else { n - 1 - k };
+                let v = items.item(ctx, &list, i, true)?;
+                if ctx.truthy(&visit(i, v.clone())?)? {
+                    return if value { Ok(v) } else { Ok(index_out(ctx, i)) };
                 }
             }
-            if id == I::ListFindLast { Ok(Value::NIL) } else { not_found_index(ctx) }
-        }
-        I::ListFind | I::ListFindIndex => {
-            for (i, v) in items.iter().enumerate() {
-                if ctx.truthy(&visit(i, v)?)? {
-                    return if id == I::ListFind { Ok(v.clone()) } else { Ok(index_out(ctx, i)) };
-                }
-            }
-            if id == I::ListFind { Ok(Value::NIL) } else { not_found_index(ctx) }
+            if value { Ok(Value::NIL) } else { not_found_index(ctx) }
         }
         I::ListSome | I::ListEvery => {
             let want = id == I::ListSome;
-            for (i, v) in items.iter().enumerate() {
-                if !hole(v) && ctx.truthy(&visit(i, v)?)? == want { return Ok(Value::bool(want)); }
+            for i in 0..n {
+                let v = items.item(ctx, &list, i, false)?;
+                if !hole(&v) && ctx.truthy(&visit(i, v)?)? == want { return Ok(Value::bool(want)); }
             }
             Ok(Value::bool(!want))
         }
         I::ListReduce | I::ListReduceRight => {
-            let n = items.len();
-            let forward = id == I::ListReduce;
-            let mut order = (0..n).map(|k| if forward { k } else { n - 1 - k }).filter(|&i| !hole(&items[i]));
-            let mut acc = match args.get(2) {
-                Some(init) => init.clone(),
-                None => match order.next() {
-                    Some(i) => items[i].clone(),
-                    None => return ctx.raise(TYPE),
-                },
-            };
-            for i in order {
-                acc = call_with(ctx, &f, &[acc, items[i].clone(), index_out(ctx, i), list.clone()])?;
+            let mut acc = args.get(2).cloned();
+            for k in 0..n {
+                let i = if id == I::ListReduce { k } else { n - 1 - k };
+                let v = items.item(ctx, &list, i, false)?;
+                if hole(&v) { continue; }
+                acc = Some(match acc {
+                    None => v,
+                    Some(previous) => call_with(ctx, &f, &[previous, v, index_out(ctx, i), list.clone()])?,
+                });
             }
-            Ok(acc)
+            match acc { Some(value) => Ok(value), None => ctx.raise(TYPE) }
         }
         _ => ctx.raise(UNSUPPORTED),
     }
@@ -670,4 +824,140 @@ fn create(ctx: &Context, args: &[Value]) -> Res<Value> {
     reserve(ctx, &mut items, count)?;
     items.extend((0..count).map(|_| value.clone()));
     sequence(ctx, items)
+}
+
+#[cfg(test)]
+mod callback_item_tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+
+    #[cfg(feature = "aot-buffer")]
+    #[test]
+    fn typed_callbacks_keep_receiver_identity_and_observe_alias_writes() {
+        use crate::managed::dynamic::typed::Info;
+        use lumen_common::buffer::ElemKind;
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::LIVE_CALLBACK_ITEMS).with(Rules::DOUBLE_NUMBERS);
+        with_names(rules, &[], |ctx| {
+            let model = Info { buffer: Value::NIL, offset: 0, len: 0, kind: ElemKind::U16,
+                flags: 0, proto: Value::NIL };
+            let view = typed_ops::build(ctx, &model, vec![Value::num(4.0), Value::num(8.0)]).unwrap();
+            let alias = ctx.typed_info(&view).unwrap();
+            for id in [Intrinsic::ListForEach, Intrinsic::ListFind, Intrinsic::ListMap, Intrinsic::ListReduceRight] {
+                assert!(typed_ops::via_list(ctx, id, std::slice::from_ref(&view)).is_none());
+            }
+            let items = CallbackItems::new(ctx, &view).unwrap();
+            assert_eq!(items.len(), 2);
+            ctx.typed_write(&alias, 1, &Value::num(27.0)).unwrap();
+            assert_eq!(items.item(ctx, &view, 1, false).unwrap().as_index(), Some(27));
+            assert_eq!(items.item(ctx, &view, 1, true).unwrap().as_index(), Some(27));
+        });
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    #[test]
+    fn tracking_and_fixed_callbacks_keep_the_bound_but_see_current_bytes() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::LIVE_CALLBACK_ITEMS).with(Rules::TEXT_KEYS).with(Rules::RESIZABLE_BUFFERS);
+        with_names(rules, &[], |ctx| {
+            let buffer = buffer::call(ctx, Intrinsic::BufferNew, &[Value::int(4), Value::int(8)]).unwrap();
+            let make = |length| typed_ops::call(ctx, Intrinsic::TypedNew, &[
+                Value::int(i64::from(abi::ELEM_U8)), buffer.clone(), Value::int(0), length,
+                Value::NIL, Value::int(i64::from(abi::TYPED_LENIENT)),
+            ]).unwrap();
+            let tracking = make(Value::NIL);
+            let fixed = make(Value::int(4));
+            let a = CallbackItems::new(ctx, &tracking).unwrap();
+            let b = CallbackItems::new(ctx, &fixed).unwrap();
+            ctx.typed_write(&ctx.typed_info(&fixed).unwrap(), 1, &Value::int(17)).unwrap();
+            let resize = |n| typed_ops::call(ctx, Intrinsic::BufferResize, &[buffer.clone(), Value::int(n)]);
+            resize(2).unwrap();
+            assert_eq!(a.item(ctx, &tracking, 1, false).unwrap().as_index(), Some(17));
+            assert!(b.item(ctx, &fixed, 1, false).unwrap().is_nil());
+            assert!(a.item(ctx, &tracking, 2, false).unwrap().is_nil());
+            resize(8).unwrap();
+            assert_eq!((a.len(), b.len()), (4, 4));
+            assert_eq!((ctx.typed_len(&tracking), ctx.typed_len(&fixed)), (Some(8), Some(4)));
+            assert_eq!(b.item(ctx, &fixed, 3, false).unwrap().as_index(), Some(0));
+            assert!(resize(9).is_err());
+            assert_eq!(ctx.buffer_size(&buffer), Some((8, Some(8))));
+        });
+    }
+
+    #[test]
+    fn array_like_inputs_read_length_and_normal_properties() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD)
+            .with(Rules::COERCES_TO_NUMBER).with(Rules::ARRAY_LIKE_INPUTS);
+        with_names(rules, &["length", "0", "2"], |ctx| {
+            let base = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let input = ctx.new_object_with(abi::OBJECT, &base).unwrap();
+            ctx.raw_set(&base, ctx.constant(2).clone(), Value::int(31)).unwrap();
+            ctx.raw_set(&input, ctx.constant(0).clone(), Value::num(3.75)).unwrap();
+            ctx.raw_set(&input, ctx.constant(1).clone(), Value::int(17)).unwrap();
+            assert_eq!(indexed_length(ctx, &input, true).unwrap(), Some(3));
+            let out = call(ctx, Intrinsic::ListFrom, core::slice::from_ref(&input)).unwrap();
+            let items = snapshot(ctx, &out).unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].as_index(), Some(17));
+            assert!(items[1].is_nil());
+            assert_eq!(items[2].as_index(), Some(31));
+            #[cfg(feature = "aot-buffer")]
+            {
+                let kind = Value::int(i64::from(abi::ELEM_U8));
+                for id in [Intrinsic::TypedFrom, Intrinsic::TypedNew] {
+                    let mut args = [kind.clone(), input.clone(), Value::NIL, Value::NIL, Value::NIL, Value::NIL];
+                    args[if id == Intrinsic::TypedNew { 5 } else { 4 }] = Value::int(i64::from(abi::TYPED_LENIENT));
+                    let result = typed_ops::call(ctx, id, &args).unwrap();
+                    let view = ctx.typed_info(&result).unwrap();
+                    assert_eq!(ctx.typed_count(&view), 3);
+                    assert_eq!(ctx.typed_read(&view, 2).unwrap().as_index(), Some(31));
+                }
+            }
+            ctx.raw_set(&input, ctx.constant(0).clone(), Value::num(-4.25)).unwrap();
+            assert_eq!(indexed_length(ctx, &input, true).unwrap(), Some(0));
+        });
+        with_names(Rules::default(), &["length"], |ctx| {
+            let obj = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&obj, ctx.constant(0).clone(), Value::int(4)).unwrap();
+            assert_eq!(indexed_length(ctx, &obj, true).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn callback_items_keep_the_initial_bound_and_honor_the_host_read_policy() {
+        let base = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::SPARSE_LISTS).with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD);
+        for live in [false, true] {
+            let rules = if live { base.with(Rules::LIVE_CALLBACK_ITEMS) } else { base };
+            with_names(rules, &[], |ctx| {
+                let list = sequence(ctx, vec![Value::int(4), Value::int(7), Value::HOLE]).unwrap();
+                let items = CallbackItems::new(ctx, &list).unwrap();
+                ctx.set(&list, Value::int(1), Value::int(11)).unwrap();
+                ctx.set(&list, Value::int(3), Value::int(12)).unwrap();
+                assert_eq!(items.len(), 3);
+                assert_eq!(items.item(ctx, &list, 1, false).unwrap().as_index(), Some(if live { 11 } else { 7 }));
+                assert_eq!(items.item(ctx, &list, 2, false).unwrap().tag(), abi::HOLE);
+                assert_eq!(items.item(ctx, &list, 2, true).unwrap().tag(), if live { abi::NIL } else { abi::HOLE });
+            });
+        }
+    }
+
+    #[test]
+    fn callback_items_hold_only_the_current_element_during_a_live_visit() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::LIVE_CALLBACK_ITEMS);
+        with_names(rules, &[], |ctx| {
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let list = sequence(ctx, vec![item.clone(), item.clone()]).unwrap();
+            let owners = || item.payload().unwrap().strong();
+            let initial = owners();
+            let items = CallbackItems::new(ctx, &list).unwrap();
+            assert_eq!(owners(), initial);
+            let held = items.item(ctx, &list, 1, false).unwrap();
+            assert_eq!(owners(), initial + 1);
+            drop(held);
+            assert_eq!(owners(), initial);
+        });
+    }
 }

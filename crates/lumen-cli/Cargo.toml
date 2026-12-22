@@ -61,7 +61,7 @@ llvm = [
     "lumen-js?/aot-dynamic", "lumen-py?/aot-dynamic", "lumen-luau?/aot-dynamic",
     "lumen-gdscript?/aot-dynamic", "lumen-pascal?/aot-dynamic",
 ]
-# Pack independent loop recurrences for standalone SIMD targets only.
+# Pack independent loop recurrences and guarded contiguous typed-array operations on SIMD targets.
 llvm-loop-simd = ["llvm", "lumen-vm/llvm-loop-simd"]
 llvm-dynamic-normalize = ["llvm"]
 aot = ["compile", "lumen-common/sha2", "lumen-os/embedded"]

@@ -4,7 +4,7 @@
 
 #[cfg(feature = "jit")]
 use super::jit::{self, Outcome};
-use super::run::{dispatch, enter, native_sync, ret_move, Exit};
+use super::run::{dispatch, eager, enter, enter_quick, native_sync, ret_move, Exit};
 #[cfg(feature = "jit")]
 use super::run::{finish_native, other, pop_return};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
@@ -116,6 +116,8 @@ pub struct Thread<L: Lang> {
     /// loops, which hold their instruction pointers).
     pub(super) loop_stop: u32,
     pub(super) debug: super::debug::ThreadDebug,
+    /// Frames that [`Op::Raise`](super::Op::Raise) moved up: the depth of each and by how much.
+    pub(super) raised: Vec<(u32, u32)>,
 }
 
 impl<L: Lang> Default for Thread<L> {
@@ -157,6 +159,7 @@ impl<L: Lang> Thread<L> {
             entry_budget: crate::exec::tier::ENTRY_BUDGET,
             loop_stop: 0,
             debug: Default::default(),
+            raised: Vec::new(),
         }
     }
 
@@ -321,7 +324,7 @@ impl<L: Lang> Thread<L> {
     }
 
     /// Slots `lo..hi` whatever the floor: the registers of a frame a frame hook
-    /// ([`Lang::frame_enter`] / [`Lang::frame_leave`]) works on.
+    /// ([`Lang::frame_enter`] / [`Lang::frame_leave`]) or [`Lang::next_value`] works on.
     pub fn window_mut(&mut self, lo: usize, hi: usize) -> &mut [L::Value] {
         self.ensure(hi);
         &mut self.stack[lo..hi]
@@ -426,10 +429,28 @@ impl<L: Lang> Thread<L> {
         unsafe { enter(lang, self, c, 0, args.len(), -1) }.map(|_| ())
     }
 
+    /// Put register 0 of the innermost frame back where its entry placed it, when a throw left it
+    /// raised, and forget raises of frames that are gone.
+    pub(super) fn settle(&mut self) {
+        let depth = self.frames.len() as u32;
+        while let Some(&(at, by)) = self.raised.last() {
+            if at < depth {
+                break;
+            }
+            self.raised.pop();
+            if at == depth {
+                if let Some(f) = self.frames.last_mut() {
+                    f.base -= by;
+                }
+            }
+        }
+    }
+
     /// Drop frames, handlers and values (a coroutine that will not run again).
     pub fn reset(&mut self) {
         self.frames.clear();
         self.handlers.clear();
+        self.raised.clear();
         self.clear(0, self.stack.len());
         self.top = 0;
         self.floor = 0;
@@ -512,6 +533,33 @@ pub fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::V
     let floor = th.floor;
     let r = invoke(lang, th, at, args.len());
     th.floor = floor;
+    r
+}
+
+/// [`call1`] with `receiver` in the slot below the callee, where a language with
+/// [`Lang::CALL_RECEIVER`] keeps it.
+pub fn call1_on<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    receiver: L::Value,
+    f: L::Value,
+    args: impl ExactSizeIterator<Item = L::Value>,
+) -> Result<L::Value, L::Value> {
+    let below = th.call_base();
+    let (at, nargs) = (below + 1, args.len());
+    th.ensure(at + 1 + nargs);
+    th.stack[below] = receiver;
+    th.stack[at] = f;
+    for (slot, a) in th.stack[at + 1..].iter_mut().zip(args) {
+        *slot = a;
+    }
+    th.top = at + 1 + nargs;
+    let floor = th.floor;
+    let r = invoke(lang, th, at, nargs);
+    th.floor = floor;
+    let r = r.map(|r| if r.n == 0 { Default::default() } else { std::mem::take(&mut th.stack[r.start]) });
+    th.clear(below, th.top.max(at + 1).min(th.stack.len()));
+    th.top = below;
     r
 }
 
@@ -602,9 +650,17 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     return fail(th, e);
                 }
                 // SAFETY: slot `func` holds the closure.
-                let nat = match unsafe { enter(lang, th, c, func, nargs, -1) } {
-                    Ok(nat) => nat,
-                    Err(e) => return fail(th, e),
+                let nat = unsafe {
+                    let slot = th.stack.as_mut_ptr().add(func);
+                    let eager = eager(lang);
+                    if enter_quick(lang, th, c, slot, nargs, -1, None, eager) {
+                        false
+                    } else {
+                        match enter(lang, th, c, func, nargs, -1) {
+                            Ok(nat) => nat,
+                            Err(e) => return fail(th, e),
+                        }
+                    }
                 };
                 let stop = th.frames.len() - 1;
                 th.nest += 1;
@@ -634,6 +690,17 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     Err(e) => return fail(th, e),
                 }
             }
+        }
+    }
+}
+
+impl<L: Lang> Thread<L> {
+    /// The native that the innermost frame called made `turns` turns of a loop over a callback
+    /// (see `TierCounters::looped`).
+    pub fn native_looped(&self, turns: u32) {
+        if let Some(f) = self.frames.last() {
+            let p: &Proto<L> = f.proto();
+            p.tier.looped(turns, p.code.len());
         }
     }
 }

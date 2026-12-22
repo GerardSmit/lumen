@@ -100,3 +100,27 @@ fn parenthesized_optional_chain_callee_keeps_receiver() {
         "true,true,true,true,true,true,true|true,true,true,true,true,true,true",
     );
 }
+
+#[test]
+fn base_class_constructs_keep_their_rules() {
+    check(
+        r#"(() => {
+            const out = [];
+            class A { x = 1; #p = 2; constructor(y = 10) { this.y = y; this.t = new.target === A; } m() { return this.x + this.#p; } }
+            class R { constructor(o) { this.v = 1; return o; } }
+            class T { constructor(n) { if (n > 2) throw new Error('big'); this.n = n; } }
+            class S { constructor(f) { try { eval('super()'); out.push('none'); } catch (e) { out.push(f + ':' + e.name); } } }
+            class D extends A { constructor() { super(7); this.w = new A(1).y; new S('derived'); } }
+            let sum = 0;
+            for (let i = 0; i < 300; i++) { const a = new A(i); sum += a.y + a.m(); }
+            out.push(sum, new A().y, new R({ w: 2 }).w, new R(5).v);
+            try { new T(3); } catch (e) { out.push(e.message); }
+            try { T(1); } catch (e) { out.push(e.name); }
+            const d = new D();
+            out.push(d.y, d.w, d.t, Object.keys(new A(4)).join(''));
+            new S('top');
+            return out.join();
+        })()"#,
+        "45750,10,2,1,big,TypeError,derived:SyntaxError,7,1,false,xyt,top:SyntaxError",
+    );
+}

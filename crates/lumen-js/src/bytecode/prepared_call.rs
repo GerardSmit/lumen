@@ -19,6 +19,11 @@ pub(crate) struct PreparedCall {
     callee: Value,
     this: Value,
     kind: Kind,
+    /// The loop that calls may go on in one of the bytecode ([`super::walk`]).
+    #[cfg(feature = "compiler")]
+    walks: bool,
+    #[cfg(feature = "compiler")]
+    walk: Option<Value>,
 }
 
 enum Kind {
@@ -29,6 +34,9 @@ enum Kind {
     Pending,
     /// A plain native function (`Boolean`, `Number`, `Math.abs`, …).
     Native(NativeFn),
+    /// A function that Lumen IR wrote, which runs as a direct call of the bytecode does.
+    #[cfg(feature = "compiler")]
+    Direct,
 }
 
 impl PreparedCall {
@@ -36,17 +44,69 @@ impl PreparedCall {
     /// throws the ordinary TypeError at the first call).
     pub(crate) fn new(i: &mut Interp, callee: Value, this: Value) -> PreparedCall {
         let kind = resolve(i, &callee);
-        PreparedCall { callee, this, kind }
+        PreparedCall {
+            #[cfg(feature = "compiler")]
+            walks: matches!(kind, Kind::Direct | Kind::Pending) && matches!(this, Value::Undefined),
+            #[cfg(feature = "compiler")]
+            walk: None,
+            callee,
+            this,
+            kind,
+        }
     }
 
-    /// Call the callee with the prepared `this`. The arguments are cloned when the call takes the
-    /// generic path.
+    /// Whether the `left` calls to come of the loop `op` over `o` are for [`PreparedCall::walk`].
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn walks(&mut self, i: &mut Interp, op: super::walk::Walk, o: Option<&Gc>, left: usize) -> bool {
+        self.walks && left > 1 && matches!(self.kind, Kind::Direct) && self.find_walk(i, op, o, left)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn find_walk(&mut self, i: &mut Interp, op: super::walk::Walk, o: Option<&Gc>, left: usize) -> bool {
+        match super::walk::of(i, op, &self.callee, o, left) {
+            Ok(w) => {
+                self.walk = Some(w);
+                true
+            }
+            Err(why) => {
+                self.walks = matches!(why, super::walk::No::NotYet);
+                false
+            }
+        }
+    }
+
+    /// Run the rest of the loop [`PreparedCall::walks`] found: the elements `from..len` of `obj`,
+    /// with what the method built so far and what else the loop takes.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn walk(&mut self, i: &mut Interp, obj: &Value, from: usize, len: usize, built: Value, more: Value) -> Result<Value, Value> {
+        let walk = self.walk.take().unwrap_or_default();
+        i.vm_shared.callbacks = i.vm_shared.callbacks.wrapping_add(1);
+        let n = |k: usize| Value::Num(k as f64);
+        let mut args = [self.callee.clone(), obj.clone(), n(len), n(from), built, more];
+        if i.depth < i.depth_limit {
+            shared::call_direct(i, &walk, &Value::Undefined, &mut args).map_err(thrown)
+        } else {
+            i.call(walk, Value::Undefined, &args).map_err(thrown)
+        }
+    }
+
+    /// Call the callee with the prepared `this`. It takes the arguments, or clones them when the call
+    /// takes the generic path.
     #[inline]
     pub(crate) fn call(&mut self, i: &mut Interp, args: &mut [Value]) -> Result<Value, Abrupt> {
+        #[cfg(feature = "compiler")]
+        {
+            i.vm_shared.callbacks = i.vm_shared.callbacks.wrapping_add(1);
+        }
         match &mut self.kind {
             Kind::Native(f) if i.depth < i.depth_limit && !i.multi_realm() => {
                 let f = *f;
                 call_native_prepared(i, f, &self.this, args)
+            }
+            #[cfg(feature = "compiler")]
+            Kind::Direct if i.depth < i.depth_limit && !i.multi_realm() => {
+                shared::call_direct(i, &self.callee, &self.this, args)
             }
             Kind::Pending => {
                 let result = i.call(self.callee.clone(), self.this.clone(), args)?;
@@ -147,8 +207,8 @@ fn resolve(i: &mut Interp, callee: &Value) -> Kind {
         Callable::User(u) => {
             let f = &u.func;
             #[cfg(feature = "compiler")]
-            if u.body.is_some() {
-                return Kind::Generic;
+            if u.body.is_some() || matches!(f.code.get(), Some(Some(_))) {
+                return if shared::direct_closure(o).is_some() { Kind::Direct } else { Kind::Generic };
             }
             if cfg!(feature = "compiler") && f.code.get().is_none() && !f.is_generator && !f.is_async {
                 return Kind::Pending;

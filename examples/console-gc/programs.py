@@ -515,12 +515,13 @@ def runtime_archive(target, rebuild=False, services=()):
     return found[0]
 
 
-def driver_object(target, clang):
+def driver_object(target, clang, *, defines=()):
     text = (PROGRAMS / "driver.c").read_bytes() + (PROGRAMS / "dynamic.h").read_bytes()
-    obj = target / "driver" / (digest(text, clang)[:16] + ".o")
+    obj = target / "driver" / (digest(text, clang, *defines)[:16] + ".o")
     if not obj.is_file():
         obj.parent.mkdir(parents=True, exist_ok=True)
-        done = run_process([clang, "-O2", "-DLUMEN_HOSTED", "-Wno-missing-prototypes", "-I", PROGRAMS, "-c", PROGRAMS / "driver.c", "-o", obj], 300)
+        done = run_process([clang, "-O2", "-DLUMEN_HOSTED", *defines, "-Wno-missing-prototypes",
+                            "-I", PROGRAMS, "-c", PROGRAMS / "driver.c", "-o", obj], 300)
         if done.status != 0:
             raise RuntimeError("cannot compile the driver:\n" + done.stderr[-2000:])
     return obj

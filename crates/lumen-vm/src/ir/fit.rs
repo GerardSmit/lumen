@@ -79,9 +79,10 @@ pub(super) fn function(f: &mut Function) {
 }
 
 /// Adjust every reference to a place in the code, given where each old instruction and the end are.
-pub(super) fn moved(f: &mut Function, places: &[usize]) {
+pub(crate) fn moved(f: &mut Function, places: &[usize]) {
     for i in &mut f.code { if let Some(to) = i.op.target_mut() { *to = places[*to]; } }
     if let Some(h) = &mut f.frame_handler { h.at = places[h.at]; }
     for l in &mut f.locals { (l.from, l.to) = (places[l.from], places[l.to]); }
+    for e in &mut f.expects { e.at = places[e.at]; }
 }
 

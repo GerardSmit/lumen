@@ -1,0 +1,715 @@
+//! The fast ways of the core ops, threaded: each op is a function that ends in a jump to the next
+//! one's, with the state of the running frame in argument registers all along. An op that cannot take
+//! its fast way (a breakpoint, a slow path) returns its own address, and the dispatch loop runs it from
+//! the start: until then it changed nothing. A call or a return goes on in the other frame, which
+//! [`State::entered`] tells the dispatch loop.
+//!
+//! The common way of an op makes no calls, so that it needs no stack frame; what does is in a `#[cold]`
+//! twin that is jumped to.
+//!
+//! The jumps are calls in tail position, which the compiler makes jumps of in every optimized build but
+//! does not promise to. So a backward jump looks whether the stack grew, and builds that are not
+//! optimized return to [`run`] after each op instead.
+
+use std::cell::Cell;
+
+use super::super::insn::{a_of, b_of, c_of, d_of, e_of, op_of};
+#[cfg(feature = "jit")]
+use super::super::jit::profile::{note_access, note_branch, note_kind, note_plain, note_view};
+use super::super::lang::Callee;
+use super::super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, NIL_NULL};
+use super::super::thread::Thread;
+use super::super::{step, Closure, Lang, Proto};
+
+type Ip = *const u32;
+/// The convention with the most registers that a function need not save.
+#[cfg(target_arch = "x86_64")]
+type Handler<L> = unsafe extern "sysv64" fn(Ip, *mut <L as Lang>::Value, *const <L as Lang>::Value, *mut State<L>) -> Ip;
+#[cfg(not(target_arch = "x86_64"))]
+type Handler<L> = unsafe extern "C" fn(Ip, *mut <L as Lang>::Value, *const <L as Lang>::Value, *mut State<L>) -> Ip;
+
+/// Whether ops are worth a function each: in the browser that is a call and a return more.
+pub(super) const ON: bool = cfg!(not(target_family = "wasm"));
+/// Whether an op jumps to the next one.
+const CHAINED: bool = ON && cfg!(all(not(debug_assertions), any(target_arch = "x86_64", target_arch = "aarch64")));
+/// The most stack a run of chained ops takes, if each of them has its return address left there.
+const SLACK: usize = 4096;
+
+/// What the ops need besides the instruction, the registers and the constants.
+pub(super) struct State<L: Lang> {
+    lang: *mut L,
+    th: *mut Thread<L>,
+    cl: *const Closure<L>,
+    proto: *const Proto<L>,
+    upvals: *const L::Value,
+    /// The samples taken for native code, by the last word of an instruction; null for none.
+    samples: *const Cell<super::super::jit::Sample>,
+    eager: bool,
+    feedback: bool,
+    stack: usize,
+    /// The number of frames at which the dispatch loop returns.
+    stop: usize,
+    /// The registers and the constants of the frame that a call or a return went on in, until the
+    /// dispatch loop takes them.
+    regs: *mut L::Value,
+    consts: *const L::Value,
+    entered: bool,
+    /// The call to run next is known to be none that [`builtin`](super::builtin) does.
+    tried: bool,
+}
+
+impl<L: Lang> State<L> {
+    pub fn new(eager: bool, feedback: bool, stop: usize) -> Self {
+        use std::ptr::{null, null_mut};
+        State {
+            lang: null_mut(),
+            th: null_mut(),
+            cl: null(),
+            proto: null(),
+            upvals: null(),
+            samples: null(),
+            eager,
+            feedback,
+            stack: 0,
+            stop,
+            regs: null_mut(),
+            consts: null(),
+            entered: false,
+            tried: false,
+        }
+    }
+
+    /// The innermost frame is now one of `cl`.
+    #[inline(always)]
+    pub fn enter(&mut self, cl: &Closure<L>) {
+        if !ON {
+            return;
+        }
+        self.cl = cl;
+        self.proto = std::rc::Rc::as_ptr(&cl.proto);
+        self.upvals = cl.upvals.as_ptr();
+        #[cfg(feature = "jit")]
+        if self.feedback {
+            self.samples = cl.proto.jit.samples();
+        }
+    }
+
+    /// The closure, registers and constants of the innermost frame, if it is another one than before.
+    #[inline(always)]
+    pub fn entered(&mut self) -> Option<(*const Closure<L>, *mut L::Value, *const L::Value)> {
+        std::mem::take(&mut self.entered).then_some((self.cl, self.regs, self.consts))
+    }
+
+    /// Whether the call that the dispatch loop is to run was tried as a built-in.
+    #[inline(always)]
+    pub fn tried(&mut self) -> bool {
+        std::mem::take(&mut self.tried)
+    }
+
+    /// The sample of the instruction whose last word is before `next`.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    unsafe fn sample(&self, next: Ip) -> Option<&Cell<super::super::jit::Sample>> {
+        (!self.samples.is_null()).then(|| &*self.samples.offset(next.offset_from((*self.proto).code.as_ptr()) - 1))
+    }
+}
+
+/// Run ops from `ip` on until one needs the dispatch loop: its address.
+///
+/// # Safety
+/// As for the dispatch loop, whose state these are.
+#[inline(always)]
+pub(super) unsafe fn run<L: Lang>(
+    mut ip: Ip,
+    mut regs: *mut L::Value,
+    mut consts: *const L::Value,
+    st: &mut State<L>,
+    lang: *mut L,
+    th: *mut Thread<L>,
+) -> Ip {
+    (st.lang, st.th) = (lang, th);
+    if CHAINED {
+        st.stack = stack_pointer();
+    }
+    loop {
+        ip = Table::<L>::OPS[op_of(*ip) as usize](ip, regs, consts, st);
+        if ip.addr() & 1 == 0 {
+            return ip;
+        }
+        ip = ip.byte_sub(1);
+        if st.entered {
+            (regs, consts) = (st.regs, st.consts);
+        }
+    }
+}
+
+/// Go on at `ip`.
+#[inline(always)]
+unsafe fn next<L: Lang>(ip: Ip, regs: *mut L::Value, consts: *const L::Value, st: *mut State<L>) -> Ip {
+    if CHAINED {
+        Table::<L>::OPS[op_of(*ip) as usize](ip, regs, consts, st)
+    } else {
+        ip.byte_add(1)
+    }
+}
+
+#[inline(always)]
+fn stack_pointer() -> usize {
+    let sp: usize;
+    // SAFETY: only reads the register.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags))
+    };
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        sp = 0;
+    }
+    sp
+}
+
+/// `ops! { name(ip, regs, consts, st, w) { .. } }`: the function of an op at `ip`, whose first word is
+/// `w`.
+macro_rules! ops {
+    ($($ops:tt)*) => {
+        #[cfg(target_arch = "x86_64")]
+        handlers! { "sysv64" $($ops)* }
+        #[cfg(not(target_arch = "x86_64"))]
+        handlers! { "C" $($ops)* }
+    };
+}
+macro_rules! handlers {
+    ($abi:literal $($ops:tt)*) => { handlers! { @ [$abi] $($ops)* } };
+    (@ $abi:tt $($(#[$m:meta])* $name:ident $(<$(const $c:ident: $t:ty),*>)? ($ip:ident, $regs:ident, $consts:ident, $st:ident, $w:ident) $body:block)*) => {
+        $( handler! { $abi [$(#[$m])*] $name [$($(const $c: $t),*)?] ($ip, $regs, $consts, $st, $w) $body } )*
+    };
+}
+macro_rules! handler {
+    ([$abi:literal] [$($m:tt)*] $name:ident [$(const $c:ident: $t:ty),*] ($ip:ident, $regs:ident, $consts:ident, $st:ident, $w:ident) $body:block) => {
+        $($m)*
+        unsafe extern $abi fn $name<L: Lang $(, const $c: $t)*>($ip: Ip, $regs: *mut L::Value, $consts: *const L::Value, $st: *mut State<L>) -> Ip {
+            let $w = *$ip;
+            $body
+        }
+    };
+}
+
+/// Go on at `ip` in the innermost frame, one of `cl`, whose registers are at `regs`.
+#[inline(always)]
+unsafe fn go<L: Lang>(cl: *const Closure<L>, ip: Ip, regs: *mut L::Value, st: *mut State<L>) -> Ip {
+    let s = &mut *st;
+    s.enter(&*cl);
+    let consts = (*s.proto).consts.as_ptr();
+    (s.regs, s.consts, s.entered) = (regs, consts, true);
+    if CHAINED && s.stack.wrapping_sub(stack_pointer()) > SLACK {
+        return ip.byte_add(1);
+    }
+    next(ip, regs, consts, st)
+}
+
+/// `*dst = *src` where that calls nothing: false, with nothing changed, elsewhere.
+#[inline(always)]
+unsafe fn quick_copy<L: Lang>(dst: *mut L::Value, src: *const L::Value) -> bool {
+    if !L::loose(&*dst) || !L::share(&*src) {
+        return false;
+    }
+    L::give_back(&*dst);
+    crate::value::copy_words(src, dst);
+    true
+}
+
+/// `*dst = v` for a [loose](Lang::loose) old value.
+#[inline(always)]
+unsafe fn quick_put<L: Lang>(dst: *mut L::Value, v: L::Value) {
+    L::give_back(&*dst);
+    dst.write(v);
+}
+
+/// The key and the inline cache of an op with both, and where the next one starts.
+#[inline(always)]
+unsafe fn key_ic(ip: Ip, w: u32) -> (usize, usize, Ip) {
+    let x = *ip.add(1);
+    if c_of(w) == 0 {
+        ((x & 0xffff) as usize, (x >> 16) as usize, ip.add(2))
+    } else {
+        (x as usize, *ip.add(2) as usize, ip.add(3))
+    }
+}
+
+const fn arith_op(op: u8) -> ArithOp {
+    match op {
+        0 => ArithOp::Add,
+        1 => ArithOp::Sub,
+        2 => ArithOp::Mul,
+        3 => ArithOp::Div,
+        4 => ArithOp::IDiv,
+        5 => ArithOp::Mod,
+        _ => ArithOp::Pow,
+    }
+}
+
+const fn cmp_op(op: u8) -> CmpOp {
+    match op {
+        0 => CmpOp::Eq,
+        1 => CmpOp::Ne,
+        2 => CmpOp::Lt,
+        3 => CmpOp::Le,
+        4 => CmpOp::Gt,
+        _ => CmpOp::Ge,
+    }
+}
+
+/// Take a branch or not, from the instruction before `ip`.
+#[inline(always)]
+unsafe fn branch<L: Lang>(taken: bool, by: isize, ip: Ip, regs: *mut L::Value, consts: *const L::Value, st: *mut State<L>) -> Ip {
+    #[cfg(feature = "jit")]
+    if L::BRANCH_FEEDBACK {
+        if let Some(s) = (*st).sample(ip) {
+            note_branch(s, taken);
+        }
+    }
+    if taken {
+        next::<L>(ip.offset(by), regs, consts, st)
+    } else {
+        next::<L>(ip, regs, consts, st)
+    }
+}
+
+/// What a read of an element or a field gave, for native code.
+#[inline(always)]
+unsafe fn note<L: Lang>(st: *mut State<L>, ip: Ip, v: &L::Value) {
+    #[cfg(feature = "jit")]
+    if L::KIND_FEEDBACK {
+        if let Some(s) = (*st).sample(ip) {
+            note_kind::<L>(s, v);
+        }
+    }
+    let _ = (st, ip, v);
+}
+
+ops! {
+    /// Left to the dispatch loop.
+    other(ip, _regs, _consts, _st, _w) { ip }
+
+    nop(ip, regs, consts, st, _w) { next(ip.add(1), regs, consts, st) }
+
+    copy(ip, regs, consts, st, w) {
+        if quick_copy::<L>(regs.add(a_of(w)), regs.add(b_of(w))) {
+            return next(ip.add(1), regs, consts, st);
+        }
+        copy_held(ip, regs, consts, st)
+    }
+    #[cold]
+    copy_held(ip, regs, consts, st, w) {
+        step::copy_slot::<L>(regs.add(a_of(w)), regs.add(b_of(w)));
+        next(ip.add(1), regs, consts, st)
+    }
+
+    load_k(ip, regs, consts, st, w) {
+        if quick_copy::<L>(regs.add(a_of(w)), consts.add((w >> 16) as usize)) {
+            return next(ip.add(1), regs, consts, st);
+        }
+        load_k_held(ip, regs, consts, st)
+    }
+    #[cold]
+    load_k_held(ip, regs, consts, st, w) {
+        step::copy_slot::<L>(regs.add(a_of(w)), consts.add((w >> 16) as usize));
+        next(ip.add(1), regs, consts, st)
+    }
+
+    get_upval(ip, regs, consts, st, w) {
+        if quick_copy::<L>(regs.add(a_of(w)), (*st).upvals.add(b_of(w))) {
+            return next(ip.add(1), regs, consts, st);
+        }
+        get_upval_held(ip, regs, consts, st)
+    }
+    #[cold]
+    get_upval_held(ip, regs, consts, st, w) {
+        step::copy_slot::<L>(regs.add(a_of(w)), (*st).upvals.add(b_of(w)));
+        next(ip.add(1), regs, consts, st)
+    }
+    get_upval_cell(ip, regs, consts, st, w) {
+        let dst = regs.add(a_of(w));
+        if L::loose(&*dst) {
+            if let Some(v) = L::cell_quick(&*(*st).upvals.add(b_of(w))) {
+                quick_put::<L>(dst, v);
+                return next(ip.add(1), regs, consts, st);
+            }
+        }
+        get_upval_cell_rest(ip, regs, consts, st)
+    }
+    #[cold]
+    get_upval_cell_rest(ip, regs, consts, st, w) {
+        step::put::<L>(regs.add(a_of(w)), L::cell_get(&*(*st).upvals.add(b_of(w))));
+        next(ip.add(1), regs, consts, st)
+    }
+
+    load_int(ip, regs, consts, st, w) {
+        let dst = regs.add(a_of(w));
+        if L::trivial(&*dst) {
+            dst.write(L::from_int(d_of(w) as i64));
+            return next(ip.add(1), regs, consts, st);
+        }
+        load_int_held(ip, regs, consts, st)
+    }
+    #[cold]
+    load_int_held(ip, regs, consts, st, w) {
+        *regs.add(a_of(w)) = L::from_int(d_of(w) as i64);
+        next(ip.add(1), regs, consts, st)
+    }
+
+    load_bool(ip, regs, consts, st, w) {
+        step::put::<L>(regs.add(a_of(w)), L::from_bool(b_of(w) != 0));
+        next(ip.add(1 + c_of(w)), regs, consts, st)
+    }
+
+    load_nil(ip, regs, consts, st, w) {
+        let dst = regs.add(a_of(w));
+        if b_of(w) == 0 && L::trivial(&*dst) {
+            dst.write(Default::default());
+            return next(ip.add(1), regs, consts, st);
+        }
+        load_nils(ip, regs, consts, st)
+    }
+    #[cold]
+    load_nils(ip, regs, consts, st, w) {
+        for i in a_of(w)..=a_of(w) + b_of(w) {
+            step::put::<L>(regs.add(i), Default::default());
+        }
+        next(ip.add(1), regs, consts, st)
+    }
+
+    arith<const OP: u8, const K: bool>(ip, regs, consts, st, w) {
+        let y = if K { consts.add(c_of(w)) } else { regs.add(c_of(w)).cast_const() };
+        let dst = regs.add(a_of(w));
+        if let (Some(p), Some(q), true) = (L::num(&*regs.add(b_of(w))), L::num(&*y), L::trivial(&*dst)) {
+            if let Some(z) = L::arith_num(arith_op(OP), p, q) {
+                dst.write(L::from_num(z));
+                return next(ip.add(1), regs, consts, st);
+            }
+        }
+        arith_rest::<L, OP, K>(ip, regs, consts, st)
+    }
+    #[cold]
+    arith_rest<const OP: u8, const K: bool>(ip, regs, consts, st, w) {
+        let y = if K { consts.add(c_of(w)) } else { regs.add(c_of(w)).cast_const() };
+        let Some(v) = step::arith_fast::<L>(arith_op(OP), &*regs.add(b_of(w)), &*y) else { return ip };
+        step::put::<L>(regs.add(a_of(w)), v);
+        next(ip.add(1), regs, consts, st)
+    }
+
+    neg(ip, regs, consts, st, w) {
+        let Some(n) = L::num(&*regs.add(b_of(w))) else { return ip };
+        step::put::<L>(regs.add(a_of(w)), L::from_num(-n));
+        next(ip.add(1), regs, consts, st)
+    }
+    not(ip, regs, consts, st, w) {
+        let Some(t) = L::truthy(&*regs.add(b_of(w))) else { return ip };
+        step::put::<L>(regs.add(a_of(w)), L::from_bool(!t));
+        next(ip.add(1), regs, consts, st)
+    }
+
+    compare<const OP: u8>(ip, regs, consts, st, w) {
+        let dst = regs.add(a_of(w));
+        if let (Some(p), Some(q), true) = (L::num(&*regs.add(b_of(w))), L::num(&*regs.add(c_of(w))), L::trivial(&*dst)) {
+            dst.write(L::from_bool(cmp_op(OP).num(p, q)));
+            return next(ip.add(1), regs, consts, st);
+        }
+        compare_rest::<L, OP>(ip, regs, consts, st)
+    }
+    #[cold]
+    compare_rest<const OP: u8>(ip, regs, consts, st, w) {
+        let Some(t) = step::cmp_fast::<L>(cmp_op(OP), &*regs.add(b_of(w)), &*regs.add(c_of(w))) else { return ip };
+        step::put::<L>(regs.add(a_of(w)), L::from_bool(t));
+        next(ip.add(1), regs, consts, st)
+    }
+
+    jump(ip, regs, consts, st, w) { next(ip.offset(1 + d_of(w)), regs, consts, st) }
+    jump_far(ip, regs, consts, st, w) { next(ip.offset(1 + e_of(w)), regs, consts, st) }
+
+    jump_if<const WANT: bool>(ip, regs, consts, st, w) {
+        let Some(t) = L::truthy(&*regs.add(a_of(w))) else { return ip };
+        branch(t == WANT, d_of(w), ip.add(1), regs, consts, st)
+    }
+
+    jump_if_nil(ip, regs, consts, st, w) {
+        let (aux, v) = (*ip.add(1), &*regs.add(a_of(w)));
+        let nil = L::is_nil(v) || (aux & NIL_NULL != 0 && L::is_null(v));
+        branch(nil != (aux & CMP_NEGATE != 0), d_of(w), ip.add(2), regs, consts, st)
+    }
+
+    jump_cmp<const OP: u8>(ip, regs, consts, st, w) {
+        let aux = *ip.add(1);
+        if let (Some(p), Some(q)) = (L::num(&*regs.add(a_of(w))), L::num(&*regs.add((aux & 0xff) as usize))) {
+            let t = cmp_op(OP).num(p, q);
+            return branch(t != (aux & CMP_NEGATE != 0), d_of(w), ip.add(2), regs, consts, st);
+        }
+        jump_cmp_rest::<L, OP>(ip, regs, consts, st)
+    }
+    #[cold]
+    jump_cmp_rest<const OP: u8>(ip, regs, consts, st, w) {
+        let aux = *ip.add(1);
+        let Some(t) = step::cmp_fast::<L>(cmp_op(OP), &*regs.add(a_of(w)), &*regs.add((aux & 0xff) as usize)) else { return ip };
+        branch(t != (aux & CMP_NEGATE != 0), d_of(w), ip.add(2), regs, consts, st)
+    }
+
+    jump_back(ip, regs, consts, st, w) {
+        let s = &*st;
+        if (*s.th).attention != 0 || !(*s.proto).tier.backedge_quiet(s.eager) {
+            return ip;
+        }
+        let to = ip.offset(1 + d_of(w));
+        if CHAINED && s.stack.wrapping_sub(stack_pointer()) > SLACK {
+            return to.byte_add(1);
+        }
+        next(to, regs, consts, st)
+    }
+
+    get_index(ip, regs, consts, st, w) {
+        let dst = regs.add(a_of(w));
+        if L::loose(&*dst) {
+            if let Some(v) = (*(*st).lang).index_quick(&*regs.add(b_of(w)), &*regs.add(c_of(w))) {
+                #[cfg(feature = "jit")]
+                if let Some(s) = (*st).sample(ip.add(1)) {
+                    note_plain::<L>(s, &v);
+                }
+                quick_put::<L>(dst, v);
+                return next(ip.add(1), regs, consts, st);
+            }
+        }
+        get_index_rest(ip, regs, consts, st)
+    }
+    get_index_rest(ip, regs, consts, st, w) {
+        let (list, key) = (&*regs.add(b_of(w)), &*regs.add(c_of(w)));
+        let lang = &mut *(*st).lang;
+        let Some(v) = lang.get_index_fast(list, key) else { return ip };
+        #[cfg(feature = "jit")]
+        if let Some(s) = (*st).sample(ip.add(1)) {
+            note_access(s, lang, list, key);
+        }
+        note(st, ip.add(1), &v);
+        step::put::<L>(regs.add(a_of(w)), v);
+        next(ip.add(1), regs, consts, st)
+    }
+
+    get_field(ip, regs, consts, st, w) {
+        let (_, ic, to) = key_ic(ip, w);
+        let dst = regs.add(a_of(w));
+        if L::loose(&*dst) {
+            if let Some(v) = L::field_quick(&*regs.add(b_of(w)), (*(*st).proto).ic(ic)) {
+                note(st, to, &v);
+                quick_put::<L>(dst, v);
+                return next(to, regs, consts, st);
+            }
+        }
+        get_field_rest(ip, regs, consts, st)
+    }
+    get_field_rest(ip, regs, consts, st, w) {
+        let (key, ic, to) = key_ic(ip, w);
+        let of = &*regs.add(b_of(w));
+        let lang = &mut *(*st).lang;
+        let Some(v) = lang.get_field_fast(of, &*consts.add(key), (*(*st).proto).ic(ic)) else { return ip };
+        #[cfg(feature = "jit")]
+        if let Some(s) = (*st).sample(to).filter(|_| L::JIT_FIELD.is_some() && lang.jit_is_view(of)) {
+            note_view(s);
+        }
+        note(st, to, &v);
+        step::put::<L>(regs.add(a_of(w)), v);
+        next(to, regs, consts, st)
+    }
+
+    set_field(ip, regs, consts, st, w) {
+        let (key, ic, to) = key_ic(ip, w);
+        let (of, v) = (&*regs.add(b_of(w)), &*regs.add(a_of(w)));
+        if !(*(*st).lang).set_field_fast(of, &*consts.add(key), v, (*(*st).proto).ic(ic)) {
+            return ip;
+        }
+        next(to, regs, consts, st)
+    }
+
+    set_index(ip, regs, consts, st, w) {
+        let (list, key, v) = (&*regs.add(b_of(w)), &*regs.add(c_of(w)), &*regs.add(a_of(w)));
+        let lang = &mut *(*st).lang;
+        #[cfg(feature = "jit")]
+        if let Some(s) = (*st).sample(ip.add(1)).filter(|_| L::JIT_ELEM.is_some()) {
+            if L::num(key).is_some() && lang.jit_elem_grows(list, key) {
+                // (With a sample of its own.)
+                return ip;
+            }
+            note_access(s, lang, list, key);
+        }
+        if !lang.set_index_fast(list, key, v) {
+            return ip;
+        }
+        next(ip.add(1), regs, consts, st)
+    }
+
+    get_global(ip, regs, consts, st, w) {
+        let (key, ic, to) = key_ic(ip, w);
+        let Some(v) = (*(*st).lang).get_global_fast_in(&*(*st).cl, &*consts.add(key), (*(*st).proto).ic(ic)) else { return ip };
+        step::put::<L>(regs.add(a_of(w)), v);
+        next(to, regs, consts, st)
+    }
+
+    iter_next(ip, regs, consts, st, w) {
+        let b = b_of(w);
+        let Some(step) = (*(*st).lang).next_value_fast(&*regs.add(b), &mut *regs.add(b + 1)) else { return ip };
+        let has = step.is_some();
+        step::put::<L>(regs.add(a_of(w)), step.unwrap_or_default());
+        step::put::<L>(regs.add(c_of(w)), L::from_bool(has));
+        next(ip.add(1), regs, consts, st)
+    }
+
+    call(ip, regs, consts, st, w) {
+        let (s, slot, b) = (&mut *st, regs.add(a_of(w)), b_of(w));
+        if b == 0 {
+            return ip;
+        }
+        let nargs = b - 1;
+        let Callee::Closure(c) = L::callee(&*slot) else { return call_native(ip, regs, consts, st) };
+        let (c, caller) = (c as *const Closure<L>, &*s.proto);
+        let pc = ip.add(1).offset_from(caller.code.as_ptr()) as usize;
+        #[cfg(feature = "jit")]
+        {
+            if L::CALL_FEEDBACK && s.feedback {
+                caller.jit.note_callee::<L>(pc - 1, &(*c).proto);
+            }
+            if L::INLINE_CALLS {
+                caller.note_call(pc - 1, (nargs != 0).then(|| &*slot.add(1)));
+            }
+        }
+        if !super::enter_quick(&mut *s.lang, &mut *s.th, c, slot, nargs, c_of(w) as i32 - 1, Some((caller, pc)), s.eager) {
+            return ip;
+        }
+        let p = &(*c).proto;
+        go(c, p.code.as_ptr(), slot.add(1), st)
+    }
+    call_native(ip, regs, consts, st, w) {
+        if L::MATH || L::NATIVE_LEAVES || L::EACH {
+            let (s, slot) = (&mut *st, regs.add(a_of(w)));
+            let (th, p) = (&mut *s.th, &*s.proto);
+            let last = ip.offset_from(p.code.as_ptr()) as usize;
+            th.frames.last_mut().unwrap_unchecked().pc = last as u32 + 1;
+            let func = slot.offset_from(th.stack.as_ptr()) as usize;
+            if super::builtin(&mut *s.lang, th, p, last, func, b_of(w) - 1, c_of(w) as i32 - 1) {
+                return next(ip.add(1), regs, consts, st);
+            }
+            s.tried = true;
+        }
+        ip
+    }
+
+    /// A return of one value or none.
+    ret(ip, regs, _consts, st, w) {
+        let (s, src, n) = (&mut *st, regs.add(a_of(w)), b_of(w).wrapping_sub(1));
+        let (lang, th) = (&mut *s.lang, &mut *s.th);
+        if n > 1 || th.frames.len() - 1 == s.stop {
+            return ip;
+        }
+        if L::FRAME_HOOKS {
+            if !lang.frame_leave_quick(regs, if n != 0 { src } else { std::ptr::null_mut() }) {
+                return ip;
+            }
+        } else if th.tail_owner().is_some() {
+            return ip;
+        }
+        let f = th.frames.pop().unwrap_unchecked();
+        if th.handlers.len() != f.handlers as usize {
+            th.handlers.truncate(f.handlers as usize);
+        }
+        let hi = (f.extent as usize).max(th.top.min(th.stack.len()));
+        let from = src.offset_from(th.stack.as_ptr()) as usize;
+        th.top = f.func as usize + super::ret_move(th, from, n, f.func as usize, f.want, hi);
+        let g = th.frames.last().unwrap_unchecked();
+        let (cl, to) = (g.closure, th.stack.as_mut_ptr().add(g.base as usize));
+        let p = &(*cl).proto;
+        let back = p.code.as_ptr().add(g.pc as usize);
+        #[cfg(feature = "jit")]
+        if L::KIND_FEEDBACK && s.feedback {
+            let call = *back.sub(1);
+            if op_of(call) == Op::Call as u8 && c_of(call) == 2 {
+                p.jit.note_kind::<L>(g.pc as usize - 1, &*to.add(a_of(call)));
+            }
+        }
+        go(cl, back, to, st)
+    }
+
+    push_handler(ip, regs, consts, st, w) {
+        let th = &mut *(*st).th;
+        let to = ip.offset(1 + d_of(w)).offset_from((*(*st).proto).code.as_ptr());
+        let base = th.frames.last().unwrap_unchecked().base as usize;
+        step::push_handler(th, to as usize, base + a_of(w));
+        next(ip.add(1), regs, consts, st)
+    }
+    pop_handler(ip, regs, consts, st, _w) {
+        step::pop_handler(&mut *(*st).th);
+        next(ip.add(1), regs, consts, st)
+    }
+}
+
+struct Table<L>(std::marker::PhantomData<L>);
+
+impl<L: Lang> Table<L> {
+    /// By the first byte of an instruction.
+    const OPS: &'static [Handler<L>; 256] = &{
+        let mut t: [Handler<L>; 256] = [other::<L>; 256];
+        t[Op::Nop as usize] = nop::<L>;
+        t[Op::Capture as usize] = nop::<L>;
+        t[Op::Move as usize] = copy::<L>;
+        t[Op::LoadK as usize] = load_k::<L>;
+        t[Op::LoadInt as usize] = load_int::<L>;
+        t[Op::LoadBool as usize] = load_bool::<L>;
+        t[Op::LoadNil as usize] = load_nil::<L>;
+        t[Op::GetUpval as usize] = get_upval::<L>;
+        t[Op::GetUpvalCell as usize] = get_upval_cell::<L>;
+        t[Op::Add as usize] = arith::<L, 0, false>;
+        t[Op::Sub as usize] = arith::<L, 1, false>;
+        t[Op::Mul as usize] = arith::<L, 2, false>;
+        t[Op::Div as usize] = arith::<L, 3, false>;
+        t[Op::IDiv as usize] = arith_rest::<L, 4, false>;
+        t[Op::Mod as usize] = arith_rest::<L, 5, false>;
+        t[Op::Pow as usize] = arith_rest::<L, 6, false>;
+        t[Op::AddK as usize] = arith::<L, 0, true>;
+        t[Op::SubK as usize] = arith::<L, 1, true>;
+        t[Op::MulK as usize] = arith::<L, 2, true>;
+        t[Op::DivK as usize] = arith::<L, 3, true>;
+        t[Op::IDivK as usize] = arith_rest::<L, 4, true>;
+        t[Op::ModK as usize] = arith_rest::<L, 5, true>;
+        t[Op::PowK as usize] = arith_rest::<L, 6, true>;
+        t[Op::Neg as usize] = neg::<L>;
+        t[Op::Not as usize] = not::<L>;
+        t[Op::Eq as usize] = compare::<L, 0>;
+        t[Op::Ne as usize] = compare::<L, 1>;
+        t[Op::Lt as usize] = compare::<L, 2>;
+        t[Op::Le as usize] = compare::<L, 3>;
+        t[Op::Gt as usize] = compare::<L, 4>;
+        t[Op::Ge as usize] = compare::<L, 5>;
+        t[Op::Jump as usize] = jump::<L>;
+        t[Op::JumpX as usize] = jump_far::<L>;
+        t[Op::JumpBack as usize] = jump_back::<L>;
+        t[Op::JumpIf as usize] = jump_if::<L, true>;
+        t[Op::JumpIfNot as usize] = jump_if::<L, false>;
+        t[Op::JumpIfNil as usize] = jump_if_nil::<L>;
+        t[Op::JumpIfEq as usize] = jump_cmp::<L, 0>;
+        t[Op::JumpIfNe as usize] = jump_cmp::<L, 1>;
+        t[Op::JumpIfLt as usize] = jump_cmp::<L, 2>;
+        t[Op::JumpIfLe as usize] = jump_cmp::<L, 3>;
+        t[Op::JumpIfGt as usize] = jump_cmp::<L, 4>;
+        t[Op::JumpIfGe as usize] = jump_cmp::<L, 5>;
+        t[Op::GetIndex as usize] = get_index::<L>;
+        t[Op::SetIndex as usize] = set_index::<L>;
+        t[Op::GetField as usize] = get_field::<L>;
+        t[Op::SetField as usize] = set_field::<L>;
+        t[Op::GetGlobal as usize] = get_global::<L>;
+        t[Op::IterNext as usize] = iter_next::<L>;
+        t[Op::Call as usize] = call::<L>;
+        t[Op::Return as usize] = ret::<L>;
+        t[Op::PushHandler as usize] = push_handler::<L>;
+        t[Op::PopHandler as usize] = pop_handler::<L>;
+        t
+    };
+}

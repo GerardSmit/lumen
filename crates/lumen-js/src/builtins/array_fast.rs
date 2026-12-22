@@ -14,6 +14,8 @@
 //! the fresh array is not reachable from JS until returned — and materialized in one go.
 
 use super::*;
+#[cfg(feature = "compiler")]
+use crate::bytecode::walk::Walk;
 use crate::bytecode::PreparedCall;
 
 /// The receiver's elements live in `props` with ordinary semantics.
@@ -100,7 +102,8 @@ pub(super) fn get_elem(i: &mut Interp, o: &Gc, ov: &Value, k: usize) -> Result<V
 }
 
 /// Set(O, k, v, true). The fast route overwrites an existing own writable data element — the
-/// OrdinarySet outcome whatever the prototype chain holds.
+/// OrdinarySet outcome whatever the prototype chain holds — or, as an indexed store does, fills
+/// a hole of an ordinary Array whose prototypes hold no elements.
 #[inline]
 pub(super) fn set_elem(
     i: &mut Interp,
@@ -111,11 +114,21 @@ pub(super) fn set_elem(
 ) -> Result<(), Value> {
     let v = match u32::try_from(k) {
         Ok(n) => {
-            let mut b = o.borrow_mut();
-            if plain_elems(&b) {
-                match b.props.set_index_value(n, v) {
+            let (v, plain) = {
+                let mut b = o.borrow_mut();
+                if plain_elems(&b) {
+                    match b.props.set_index_value(n, v) {
+                        Ok(()) => return Ok(()),
+                        Err(back) => (back, true),
+                    }
+                } else {
+                    (v, false)
+                }
+            };
+            if plain {
+                match i.fast_set_elem(o, n as f64, v) {
                     Ok(()) => return Ok(()),
-                    Err(back) => back,
+                    Err(v) => v,
                 }
             } else {
                 v
@@ -388,6 +401,10 @@ pub(super) fn array_for_each(i: &mut Interp, this: Value, args: &[Value]) -> Res
     let ov = Value::Obj(o.clone());
     let mut f = PreparedCall::new(i, cb, cb_this);
     for k in 0..len {
+        #[cfg(feature = "compiler")]
+        if f.walks(i, Walk::ForEach, Some(&o), len - k) {
+            return f.walk(i, &ov, k, len, Value::Undefined, Value::Undefined);
+        }
         if let Some(v) = has_get(i, &o, &ov, k)? {
             f.call3(i, v, Value::Num(k as f64), &ov)?;
         }
@@ -407,6 +424,17 @@ pub(super) fn array_map(i: &mut Interp, this: Value, args: &[Value]) -> Result<V
     let mut f = PreparedCall::new(i, cb, cb_this);
     let mut k = 0;
     while k < len {
+        #[cfg(feature = "compiler")]
+        if out.slow.is_none() && f.walks(i, Walk::Map, Some(&o), len - k) {
+            out.slow = Some(i.make_array(std::mem::take(&mut out.fast)));
+            out.slow = Some(f.walk(i, &ov, k, len, out.slow.take().unwrap_or_default(), Value::Undefined)?);
+            let r = out.finish(i, None)?;
+            // Holes at the end are part of the length only.
+            if len_of(i, r.as_obj().unwrap_or(&o))? != len {
+                set_length_throw(i, &r, len as f64)?;
+            }
+            return Ok(r);
+        }
         if let Some(v) = has_get(i, &o, &ov, k)? {
             let mapped = f.call3(i, v, Value::Num(k as f64), &ov)?;
             out.put(i, k, mapped)?;
@@ -433,6 +461,11 @@ pub(super) fn array_filter(i: &mut Interp, this: Value, args: &[Value]) -> Resul
     let mut f = PreparedCall::new(i, cb, cb_this);
     let mut k = 0;
     while k < len {
+        #[cfg(feature = "compiler")]
+        if out.slow.is_none() && f.walks(i, Walk::Filter, Some(&o), len - k) {
+            let kept = i.make_array(std::mem::take(&mut out.fast));
+            return f.walk(i, &ov, k, len, kept, Value::Num(to as f64));
+        }
         if let Some(v) = has_get(i, &o, &ov, k)? {
             let keep = f.call3(i, v.clone(), Value::Num(k as f64), &ov)?;
             if i.to_boolean(&keep) {
@@ -545,6 +578,10 @@ pub(super) fn array_reduce(
     };
     let mut f = PreparedCall::new(i, cb, Value::Undefined);
     while s < len {
+        #[cfg(feature = "compiler")]
+        if !right && f.walks(i, Walk::Reduce, Some(&o), len - s) {
+            return f.walk(i, &ov, s, len, acc, Value::Undefined);
+        }
         let k = at(s);
         s += 1;
         if let Some(v) = has_get(i, &o, &ov, k)? {
@@ -572,6 +609,10 @@ pub(super) fn array_find_impl(
     let cb_this = arg(args, 1);
     let mut f = PreparedCall::new(i, cb, cb_this);
     for step in 0..len {
+        #[cfg(feature = "compiler")]
+        if !from_last && f.walks(i, if want_value { Walk::Find } else { Walk::FindIndex }, Some(&o), len - step) {
+            return f.walk(i, &ov, step, len, Value::Undefined, Value::Undefined);
+        }
         let k = if from_last { len - 1 - step } else { step };
         let v = get_elem(i, &o, &ov, k)?;
         let r = f.call3(i, v.clone(), Value::Num(k as f64), &ov)?;
@@ -604,6 +645,10 @@ pub(super) fn array_some_every_impl(
     let ov = Value::Obj(o.clone());
     let mut f = PreparedCall::new(i, cb, cb_this);
     for k in 0..len {
+        #[cfg(feature = "compiler")]
+        if f.walks(i, if every { Walk::Every } else { Walk::Some }, Some(&o), len - k) {
+            return f.walk(i, &ov, k, len, Value::Undefined, Value::Undefined);
+        }
         let Some(v) = has_get(i, &o, &ov, k)? else {
             continue;
         };
@@ -1186,7 +1231,11 @@ pub(super) fn array_fill(i: &mut Interp, this: Value, args: &[Value]) -> Result<
         return Err(i.make_error("RangeError", "array length exceeds engine limit"));
     }
     let ov = Value::Obj(o.clone());
-    for k in start..end {
+    let filled = match (u32::try_from(start), u32::try_from(end)) {
+        (Ok(from), Ok(to)) => i64::from(i.fill_plain(&o, from, to, &v)),
+        _ => start,
+    };
+    for k in filled..end {
         set_elem(i, &o, &ov, k as usize, v.clone())?;
     }
     Ok(ov)
@@ -1266,9 +1315,7 @@ pub(super) fn sort_values(
         items.retain(|v| !matches!(v, Value::Undefined));
     }
     if cmp.is_callable() {
-        let mut f = PreparedCall::new(i, cmp.clone(), Value::Undefined);
-        lumen_common::sort::try_sort_by(items, |a, b| ab(f.greater(i, a, b)))?;
-        f.finish(i);
+        sort_by_callback(i, items, cmp)?;
     } else if items.iter().all(|v| {
         matches!(
             v,
@@ -1295,6 +1342,32 @@ pub(super) fn sort_values(
         })?;
     }
     items.extend(std::iter::repeat_n(Value::Undefined, undefs));
+    Ok(())
+}
+
+/// The comparator branch of [`sort_values`], for values the comparator is called with.
+pub(super) fn sort_by_callback(i: &mut Interp, items: &mut Vec<Value>, cmp: &Value) -> Result<(), Value> {
+    let mut f = PreparedCall::new(i, cmp.clone(), Value::Undefined);
+    #[cfg(feature = "compiler")]
+    if items.len() >= 6 && f.walks(i, Walk::Sort, None, items.len()) {
+        let n = items.len();
+        let order: Vec<Value> = (0..n).map(|k| Value::Num(k as f64)).collect();
+        let (from, to) = (i.make_array(order.clone()), i.make_array(order));
+        let list = i.make_array(items.clone());
+        let sorted = f.walk(i, &list, 0, n, from, to)?;
+        let mut order = Vec::with_capacity(n);
+        if let Value::Obj(o) = &sorted {
+            o.borrow().props.copy_dense_run(0, n as u32, &mut order);
+        }
+        let mut old = std::mem::take(items);
+        items.extend(order.iter().filter_map(|k| match k {
+            Value::Num(k) => old.get_mut(*k as usize).map(std::mem::take),
+            _ => None,
+        }));
+        return Ok(());
+    }
+    lumen_common::sort::try_sort_by(items, |a, b| ab(f.greater(i, a, b)))?;
+    f.finish(i);
     Ok(())
 }
 

@@ -819,12 +819,19 @@ assert(r.x === 1 && r.w === 4 && r.height === 5 && r.label === "a");
 
 #### Small floating-point records
 
-For records with one to eight fields declared as `f32` or `f64`, the macro also offers
-`RecordHost::try_read_floats` and `try_write_floats` a static field list in declaration
-order. These hooks work with the `types` feature disabled. Their default implementation
-declines the conversion, so hosts can opt in independently. Generated bindings with
-field defaults can supply them on read. A regular `#[record]` requires every field for
-the fast path and keeps the normal missing-argument rules on a miss.
+For records with one to eight `f32` or `f64` fields, the macro passes a static
+field list in declaration order to `RecordHost::try_read_floats` and
+`RecordHost::try_write_floats_checked`. These work with `types` disabled.
+Generated bindings with defaults can supply them on read. A regular `#[record]`
+requires every field for the fast path and keeps the normal missing-argument
+rules on a miss.
+
+The checked writer delegates to `try_write_floats` by default, so existing hosts
+can keep their implementations. A host whose allocation can fail should implement
+the checked hook directly. Return `Ok(Some(record))` on success and `Ok(None)`
+only when the attempt has no observable effects. `Err` propagates a failure
+without repeating construction. The compiled host uses this path to preserve
+resource errors even when the shape cache is full.
 
 The binding wrapper that actually runs supplies the field list. This works through
 an alias or a dynamic call that changes target. Compiling a call site does not fix

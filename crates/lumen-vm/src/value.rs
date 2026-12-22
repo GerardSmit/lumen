@@ -6,7 +6,8 @@
 //! A language's `Value` is 16 bytes: the tag byte at offset 0 and every payload at offset 8. On
 //! 64-bit hosts that is `repr(u8)` with fixed discriminants (a `bool` then sits at byte 1); 32-bit
 //! hosts use `repr(C, u8)`, whose payload union is aligned like `f64`, so 4-byte handles (and a
-//! `bool`) also sit at byte 8. Handles are one pointer wide and refcounted, so cloning one is a
+//! `bool`) also sit at byte 8. A little-endian 64-bit host may use `repr(C, u64)` instead: its
+//! `bool` sits at byte 8, the tag fills its word, and moving a value never splits it unevenly. Handles are one pointer wide and refcounted, so cloning one is a
 //! count increment that returns the same pointer. Bytes 12..16 of a handle on a 32-bit host are
 //! padding: read handles pointer-wide.
 //!
@@ -90,8 +91,9 @@ pub struct PackLayoutInfo {
 pub unsafe trait VmValue: Sized {
     /// The tag of the `bool` variant.
     const BOOL_TAG: u8;
-    /// The offset of a `bool`'s byte: [`VALUE_BOOL_OFFSET`], or 1 for a `repr(u8)` type on a
-    /// 32-bit host (its handles then need 8-byte alignment, see `heap::GcPayload::HandleAlign`).
+    /// The offset of a `bool`'s byte: [`VALUE_BOOL_OFFSET`], 1 for a `repr(u8)` type on a 32-bit
+    /// host (its handles then need 8-byte alignment, see `heap::GcPayload::HandleAlign`), or 8 for
+    /// a `repr(C, u64)` type.
     const BOOL_OFFSET: usize = VALUE_BOOL_OFFSET;
 }
 
@@ -165,10 +167,10 @@ pub const fn handle_payload(word: u64) -> u64 {
 #[inline(always)]
 pub unsafe fn from_words<V: VmValue>(tag: u64, payload: u64) -> V {
     const { assert!(core::mem::size_of::<V>() == VALUE_SIZE) };
-    // repr(C, u8) has its boolean in the union. Luau's repr(u8) keeps
-    // byte 1 even on 32-bit hosts. Both tags start at the lowest address.
-    let (tag, payload) = if V::BOOL_OFFSET == VALUE_PAYLOAD_OFFSET && tag as u8 == V::BOOL_TAG {
-        ((V::BOOL_TAG as u64).to_le(), ((tag >> 8) & 1).to_le())
+    // A boolean beside the tag stays there; one in the payload moves over (only its tag has a
+    // bit past the first byte). Both tags start at the lowest address.
+    let (tag, payload) = if V::BOOL_OFFSET == VALUE_PAYLOAD_OFFSET {
+        ((tag & 0xff).to_le(), payload | (tag >> 8).to_le())
     } else {
         (tag.to_le(), payload)
     };
@@ -202,7 +204,7 @@ pub unsafe fn from_handle_words<V: VmValue>(tag: u64, payload: u64) -> V {
     // the recovered pointer as a pointer, including on 32-bit big endian.
     let mut out = MaybeUninit::<V>::zeroed();
     let bytes = out.as_mut_ptr().cast::<u8>();
-    bytes.write(tag as u8);
+    bytes.cast::<u64>().write(tag.to_le());
     bytes
         .add(VALUE_PAYLOAD_OFFSET)
         .cast::<*mut ()>()
@@ -228,6 +230,27 @@ pub unsafe fn take_words<V: VmValue>(p: *mut V) -> V {
     core::ptr::write_volatile(w, MaybeUninit::new(0));
     // Raw words already have the target's byte order and bool offset.
     core::mem::transmute_copy::<[MaybeUninit<u64>; 2], V>(&[tag, payload])
+}
+
+/// Copy the bits of `*from` over `*to`, whose old value the caller released. A load that spans two
+/// earlier stores waits for both to retire, so the read takes the words one by one (however they
+/// were written, each forwards), and the write is one store any later load forwards from.
+///
+/// # Safety
+/// Both are valid for a `V`, which `*to` then holds without owning another reference.
+#[inline(always)]
+pub unsafe fn copy_words<V: VmValue>(from: *const V, to: *mut V) {
+    const { assert!(core::mem::size_of::<V>() == VALUE_SIZE) };
+    let w = from.cast::<MaybeUninit<u64>>();
+    // A volatile read is not merged with its neighbour into one wide load.
+    let (tag, payload) = (core::ptr::read_volatile(w), core::ptr::read_volatile(w.add(1)));
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_set_epi64x, _mm_storeu_si128};
+        _mm_storeu_si128(to.cast(), _mm_set_epi64x(payload.assume_init() as i64, tag.assume_init() as i64));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    to.cast::<[MaybeUninit<u64>; 2]>().write([tag, payload]);
 }
 
 /// `out.push(v)` as one full-width store. `Vec::push` keeps the value in a stack temporary

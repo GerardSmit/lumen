@@ -184,6 +184,27 @@ pub(super) fn open_flows(w: &mut Work) -> Result<(), String> {
     Ok(())
 }
 
+/// Give every iterator of the function a pair of registers, itself and its position.
+pub(super) fn iterators(w: &mut Work) {
+    let made: BTreeSet<Reg> = w.f.code.iter().filter_map(|i| match i.op { Op::Iterate { dst, .. } => Some(dst), _ => None }).collect();
+    let pairs: BTreeMap<Reg, Reg> = made.into_iter().map(|r| (r, w.fresh(2))).collect();
+    w.pairs.extend(pairs.values().copied());
+    // `Extend` takes other values too: an iterator is what the operation before it left there.
+    let mut holds = BTreeSet::new();
+    for inst in &mut w.f.code {
+        let made = match inst.op { Op::Iterate { dst, .. } => Some(dst), _ => None };
+        match &mut inst.op {
+            Op::Iterate { dst: r, .. } | Op::Next { iterator: r, .. } | Op::CloseIterator { iterator: r, .. } => {
+                if let Some(&to) = pairs.get(r) { *r = to; }
+            }
+            Op::Extend { from, .. } if holds.contains(from) => *from = pairs[from],
+            _ => {}
+        }
+        inst.op.visit(&mut |r, written| if written { holds.remove(&r); });
+        holds.extend(made);
+    }
+}
+
 /// Move the open values that cannot start behind the fixed ones where those are.
 pub(super) fn place_open(w: &mut Work) -> Result<(), String> {
     for anchor in std::mem::take(&mut w.apart) {

@@ -149,12 +149,24 @@ pub(super) struct Work {
     pub own: BTreeSet<Reg>,
     /// The starts of open values that need such registers.
     pub apart: BTreeSet<Reg>,
+    /// The registers of iterators that have one for their position behind them.
+    pub pairs: BTreeSet<Reg>,
 }
 
 impl Work {
     pub fn new(f: &Function) -> Self {
         let n = f.code.len();
-        Self { f: f.clone(), origin: (0..n).collect(), sources: (0..f.regs).collect(), helper: vec![false; n], anchors: BTreeMap::new(), outs: BTreeMap::new(), own: BTreeSet::new(), apart: BTreeSet::new() }
+        Self { f: f.clone(), origin: (0..n).collect(), sources: (0..f.regs).collect(), helper: vec![false; n], anchors: BTreeMap::new(), outs: BTreeMap::new(), own: BTreeSet::new(), apart: BTreeSet::new(), pairs: BTreeSet::new() }
+    }
+
+    /// The iterator that `op` makes or uses, when it has a register for its position behind it.
+    pub fn paired(&self, op: &Op) -> Option<Reg> {
+        match *op {
+            Op::Iterate { dst: r, .. } | Op::Next { iterator: r, .. } | Op::CloseIterator { iterator: r, .. } | Op::Extend { from: r, .. } => {
+                Some(r).filter(|r| self.pairs.contains(r))
+            }
+            _ => None,
+        }
     }
 
     pub fn fresh(&mut self, count: usize) -> Reg {

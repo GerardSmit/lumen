@@ -93,7 +93,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("encodeURIComponent", I::UriEncode), native("decodeURIComponent", I::UriDecode),
         native("encodeURI", I::Unavailable), native("decodeURI", I::Unavailable),
         library("__host", vec![native("clock", I::ClockWall), native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic), native("parts", I::DateParts), native("globals", I::Globals),
-            native("defineAccessor", I::DefineAccessor), native("flags", I::ObjectFlags), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
+            native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
             native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
             native("rhas", I::HasAttribute), native("rapply", I::ApplyWithReceiver), native("rconstruct", I::ConstructList), native("rdelete", I::DeleteAttribute), native("timer", I::PromiseTimer), native("uriEncode", I::UriEncode), native("uriDecode", I::UriDecode), native("bufNew", I::BufferNew),
             native("bufFromText", I::BufferFromText), native("bufToText", I::BufferToText), native("bufLength", I::BufferLength),
@@ -214,7 +214,8 @@ pub(super) fn properties() -> Vec<(u8, &'static str, I)> {
         (ON_SET, "size", I::MapSize), (ON_TEXT, "description", I::SymbolDescription),
         (ON_TYPED, "length", I::Length), (ON_TYPED, "buffer", I::TypedBuffer), (ON_TYPED, "byteOffset", I::TypedByteOffset),
         (ON_TYPED, "byteLength", I::TypedByteLength), (ON_TYPED, "BYTES_PER_ELEMENT", I::TypedElementSize),
-        (ON_BUFFER, "byteLength", I::BufferLength), (ON_REGEX, "source", I::RegexSource), (ON_REGEX, "flags", I::RegexFlags), (ON_REGEX, "lastIndex", I::RegexLastIndex),
+        (ON_BUFFER, "byteLength", I::BufferLength), (ON_BUFFER, "maxByteLength", I::BufferMaxLength),
+        (ON_BUFFER, "resizable", I::BufferResizable), (ON_REGEX, "source", I::RegexSource), (ON_REGEX, "flags", I::RegexFlags), (ON_REGEX, "lastIndex", I::RegexLastIndex),
         (ON_REGEX, "global", I::RegexGlobal), (ON_REGEX, "ignoreCase", I::RegexIgnoreCase), (ON_REGEX, "multiline", I::RegexMultiline),
         (ON_REGEX, "sticky", I::RegexSticky), (ON_REGEX, "unicode", I::RegexUnicode), (ON_REGEX, "dotAll", I::RegexDotAll),
         (ON_REGEX, "hasIndices", I::RegexHasIndices)]
@@ -258,6 +259,40 @@ pub(super) const HELPERS: &[(&str, &str)] = &[
 /// The [`PRELUDE`] part with this trigger.
 pub(super) fn part(trigger: &str) -> Option<&'static str> {
     PRELUDE.iter().find(|(t, _)| *t == trigger).map(|(_, code)| *code)
+}
+
+const VIEWS: &str = "Uint8Array|Int8Array|Uint8ClampedArray|Int16Array|Uint16Array|Int32Array|Uint32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|ArrayBuffer|DataView|TextEncoder|TextDecoder|Buffer";
+const CODECS: &str = "TextEncoder|TextDecoder";
+
+/// Keep the entire view family when code can discover its globals indirectly.
+/// Otherwise the adapters only need the shared constructors, installed first.
+#[cfg(feature = "aot-dynamic")]
+pub(super) fn prelude(sources: &[&str]) -> String {
+    let mentions = |trigger: &str| trigger.split('|').any(|t| sources.iter().any(|text| text.contains(t)));
+    let all_views = mentions(VIEWS) && mentions("globalThis|__host|this|eval|Function");
+    PRELUDE.iter().filter(|(trigger, _)| {
+        if all_views && matches!(*trigger, "DataView" | CODECS | "Buffer") { return true; }
+        if *trigger == "Buffer" {
+            return sources.iter().any(|text| text.match_indices("Buffer").any(|(at, _)| !text[..at].ends_with("Array")));
+        }
+        mentions(trigger)
+    }).map(|(_, code)| *code).collect()
+}
+
+#[cfg(all(test, feature = "aot-dynamic"))]
+#[test]
+fn typed_array_prelude_keeps_only_reachable_adapters() {
+    for (source, expected) in [
+        ("new Float64Array(4)", [false, false, false]),
+        ("new DataView(new ArrayBuffer(8))", [true, false, false]),
+        ("new TextEncoder()", [false, true, false]),
+        ("Buffer.from([1])", [false, false, true]),
+        ("new Uint8Array(4); globalThis[key]", [true, true, true]),
+    ] {
+        let js = prelude(&[source]);
+        assert!(js.contains("host.typedNew"));
+        assert_eq!(["g.DataView =", "g.TextEncoder =", "g.Buffer ="].map(|s| js.contains(s)), expected, "{source}");
+    }
 }
 
 /// JavaScript for library parts no intrinsic covers. A part is compiled into a program that
@@ -389,12 +424,18 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     (
         "valueOf|Date|toPrimitive",
         r#"__host.globals()['%arith'] = function (op, a, b) {
+  const primitive = (v) => v === null || (typeof v !== 'object' && typeof v !== 'function');
   const prim = (v) => {
-    if (v === null || typeof v !== 'object') return v;
+    if (primitive(v)) return v;
     const tp = v[Symbol.toPrimitive];
-    if (typeof tp === 'function') return tp.call(v, 'number');
+    if (tp != null) {
+      if (typeof tp !== 'function') throw new TypeError('Invalid conversion method');
+      const r = tp.call(v, (op & 255) === 0 ? 'default' : 'number');
+      if (primitive(r)) return r;
+      throw new TypeError('Cannot convert object to primitive value');
+    }
     const vo = v.valueOf;
-    if (typeof vo === 'function') { const r = vo.call(v); if (r === null || typeof r !== 'object') return r; }
+    if (typeof vo === 'function') { const r = vo.call(v); if (primitive(r)) return r; }
     return String(v);
   };
   a = prim(a);
@@ -503,24 +544,6 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "Array.from",
-        r#"(function () {
-  const from = Array.from, isArray = Array.isArray;
-  Array.from = function (src, f) {
-    let list;
-    if (src !== null && typeof src === 'object' && !isArray(src) && typeof src.length === 'number' && typeof src[Symbol.iterator] !== 'function') {
-      list = [];
-      for (let i = 0; i < src.length; i++) list.push(src[i]);
-    } else list = from(src);
-    if (f === undefined) return list;
-    const out = [];
-    for (let i = 0; i < list.length; i++) out.push(f(list[i], i));
-    return out;
-  };
-})();
-"#,
-    ),
-    (
         "toString",
         r#"(function () {
   const g = __host.globals();
@@ -551,9 +574,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     if (!h.defineProperty(o['\0t'], k, d)) throw new TypeError("'defineProperty' on proxy: trap returned falsish");
     return o;
   }
-  if (d.get !== undefined || d.set !== undefined) __host.defineAccessor(o, k, d.get, d.set);
-  else if ('value' in d || !(k in o)) o[k] = d.value;
-  return o;
+  return __host.defineProperty(o, k, d);
 };
 Object.defineProperties = function (o, props) { for (const k of Object.keys(props)) Object.defineProperty(o, k, props[k]); return o; };
 "#,
@@ -860,7 +881,7 @@ Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of 
 "#,
     ),
     (
-        "Uint8Array|Int8Array|Uint8ClampedArray|Int16Array|Uint16Array|Int32Array|Uint32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|ArrayBuffer|DataView|TextEncoder|TextDecoder|Buffer",
+        VIEWS,
         r#"(function () {
   const host = __host;
   const g = host.globals();
@@ -873,17 +894,27 @@ Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of 
     proto.constructor = C;
     C.BYTES_PER_ELEMENT = bytes;
     proto.BYTES_PER_ELEMENT = bytes;
-    C.from = function (src, f) { return host.typedFrom(kind, src, f, proto, 1); };
+    C.from = function (src, f, receiver) { return host.typedFrom(kind, src, f, proto, 1, receiver); };
     C.of = function (...items) { return host.typedFrom(kind, items, undefined, proto, 1); };
     g[name] = C;
     all.push(C);
     return C;
   };
   for (const [name, kind, bytes] of specs) make(name, kind, bytes);
-  const U8 = g.Uint8Array;
-  g.ArrayBuffer = function (n) { return host.bufNew(n === undefined ? 0 : n); };
+  g.ArrayBuffer = function (n, opts) {
+    const size = n === undefined ? 0 : +n;
+    return host.bufNew(size, opts == null ? undefined : opts.maxByteLength);
+  };
   g.ArrayBuffer['%buffer'] = true;
   g.ArrayBuffer.isView = function (x) { for (const C of all) if (x instanceof C) return true; return false; };
+})();
+"#,
+    ),
+    (
+        "DataView",
+        r#"(function () {
+  const host = __host;
+  const g = host.globals();
   const rangeCheck = (view, p, n) => { if (p < 0 || p + n > view.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); };
   g.DataView = class DataView {
     constructor(buffer, offset, length) {
@@ -897,6 +928,15 @@ Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of 
     g.DataView.prototype['get' + name] = function (p, little) { rangeCheck(this, p, bytes); return host.typedGet(this.buffer, this.byteOffset + p, kind, !!little); };
     g.DataView.prototype['set' + name] = function (p, x, little) { rangeCheck(this, p, bytes); host.typedPut(this.buffer, this.byteOffset + p, kind, !!little, x); };
   }
+})();
+"#,
+    ),
+    (
+        CODECS,
+        r#"(function () {
+  const host = __host;
+  const g = host.globals();
+  const U8 = g.Uint8Array;
   g.TextEncoder = class TextEncoder {
     constructor() { this.encoding = 'utf-8'; }
     encode(s) { return host.typedNew(1, host.bufFromText(s === undefined ? '' : String(s)), 0, undefined, U8.prototype, 1); }
@@ -916,6 +956,15 @@ Object.getOwnPropertyDescriptors = function (o) { const r = {}; for (const k of 
       return host.bufEncode(typed ? x.buffer : x, this.enc, start, start + x.byteLength);
     }
   };
+})();
+"#,
+    ),
+    (
+        "Buffer",
+        r#"(function () {
+  const host = __host;
+  const g = host.globals();
+  const U8 = g.Uint8Array;
   const proto = Object.create(U8.prototype);
   const Buffer = function (a, b, c) { return host.typedNew(1, a, b, c, proto, 1); };
   Buffer.prototype = proto;
