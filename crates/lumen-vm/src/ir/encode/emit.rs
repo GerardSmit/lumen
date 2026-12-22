@@ -102,6 +102,17 @@ impl<L: Lang> Out<'_, L> {
         self.live.out[self.at].iter().any(|r| self.loc.get(r) == Some(&Loc::Reg(place)))
     }
 
+    /// The bytecode registers of the values that are read after the operation being written.
+    pub fn kept_places(&self) -> [u64; 4] {
+        let mut all = [0; 4];
+        for r in self.live.out[self.at].iter() {
+            if let Some(&Loc::Reg(place)) = self.loc.get(r) {
+                all[usize::from(place >> 6)] |= 1 << (place & 63);
+            }
+        }
+        all
+    }
+
     /// The register where the open values that the operation takes start.
     pub fn open(&self) -> Option<u8> { self.open }
     /// The register where the open values that the operation leaves start.

@@ -4,8 +4,8 @@
 //! No address is kept across a call or across a failed guard.
 
 use crate::exec::native::{PTR, PTR_MEM};
-use crate::table::entry_vec::{INLINE_FLAG, RECORD_SLOTS};
-use crate::table::record::{can_append, NumericRecord};
+use crate::table::entry_vec::{NEAR_BIAS, NEAR_SHIFT};
+use crate::table::record::{NumericRecord, RECORD_SLOTS};
 use lumen_codegen::ir::MemFlags;
 use lumen_codegen::{BinaryOp, Block, FunctionBuilder, IntCC, MemKind, Type, Value as V};
 use std::cell::Cell;
@@ -46,75 +46,27 @@ fn split<T>(
     Some(result)
 }
 
-/// Layout of an `EntryVec` relative to a shape-checked owner. Its entry length
-/// is zero for a packed record. Only the reserved capacity marker proves that
-/// the pointer then denotes a full, initialized array of inline words.
+/// Layout of an `EntryVec` relative to a shape-checked owner.
 #[derive(Clone, Copy)]
 pub struct Tail {
     pub capacity: i32,
     pub pointer: i32,
+    /// The slots in the owner's box.
+    pub slots: i32,
     pub header: MemFlags,
-    pub values: MemFlags,
 }
 
 impl Tail {
-    /// The address of the word at a slot computed at run time, which the owner's shape has, in
-    /// either storage; an ordinary one holds descriptors of `stride` bytes with the word at `at`.
-    pub fn word_at(self, fb: &mut FunctionBuilder, owner: V, ordinary: V, slot: V, (stride, at): (i64, i32), miss: Block) -> V {
-        let (full, small, got) = (fb.create_block(), fb.create_block(), fb.create_block());
-        let addr = fb.append_block_param(got, PTR);
-        fb.brif(ordinary, full, &[], small, &[]);
-        fb.seal_block(full);
-        fb.seal_block(small);
-        fb.switch_to_block(small);
-        let cap = fb.load_with(MemKind::I32, owner, self.capacity, self.header);
-        let marker = fb.iconst(Type::I32, INLINE_FLAG as i32 as i64);
-        let ok = fb.icmp(IntCC::Eq, cap, marker);
-        require(fb, ok, miss);
-        let base = fb.load_with(PTR_MEM, owner, self.pointer, self.header);
-        let word = fb.scaled_addr(base, slot, size_of::<u64>() as i64);
-        fb.jump(got, &[word]);
-        fb.switch_to_block(full);
-        let base = fb.load_with(PTR_MEM, owner, self.pointer, self.header);
-        let entry = fb.scaled_addr(base, slot, stride);
-        let word = offset(fb, entry, at as usize);
-        fb.jump(got, &[word]);
-        fb.seal_block(got);
-        fb.switch_to_block(got);
-        addr
-    }
-
-    /// On a packed hit, initialize the next word before publishing a new shape.
-    /// The caller emits descriptor creation and then joins the returned block.
-    #[allow(clippy::too_many_arguments)]
-    pub fn append(
-        self,
-        fb: &mut FunctionBuilder,
-        owner: V,
-        ordinary: V,
-        slot: u32,
-        miss: Block,
-        word: V,
-        is_number: fn(&mut FunctionBuilder, V) -> V,
-    ) -> Option<Block> {
-        if !can_append(slot as usize) {
-            require(fb, ordinary, miss);
-            return None;
-        }
-        let publish = fb.create_block();
-        split(fb, ordinary, slot as usize, miss, |fb| {
-            let cap = fb.load_with(MemKind::I32, owner, self.capacity, self.header);
-            let marker = fb.iconst(Type::I32, INLINE_FLAG as i32 as i64);
-            let record = fb.icmp(IntCC::Eq, cap, marker);
-            require(fb, record, miss);
-            let base = fb.load_with(PTR_MEM, owner, self.pointer, self.header);
-            let addr = offset(fb, base, slot as usize * size_of::<u64>());
-            let ok = is_number(fb, word);
-            require(fb, ok, miss);
-            fb.store_with(MemKind::I64, addr, word, 0, self.values);
-            fb.jump(publish, &[]);
-        });
-        Some(publish)
+    /// What entry `slot` is counted from: the slots in the box or a buffer, by the capacity.
+    pub fn base(self, fb: &mut FunctionBuilder, owner: V, slot: V) -> V {
+        let cap = fb.load_with(if PTR == Type::I64 { MemKind::I64U32 } else { MemKind::I32 }, owner, self.capacity, self.header);
+        let shift = fb.iconst(PTR, NEAR_SHIFT as i64);
+        let near = fb.binary(BinaryOp::Ushr, cap, shift);
+        let slot = offset(fb, slot, NEAR_BIAS as usize);
+        let inside = fb.icmp(IntCC::Ult, slot, near);
+        let here = offset(fb, owner, self.slots as usize);
+        let there = fb.load_with(PTR_MEM, owner, self.pointer, self.header);
+        fb.select(inside, here, there)
     }
 }
 

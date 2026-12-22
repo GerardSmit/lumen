@@ -108,6 +108,7 @@ impl CtorPlan {
         for s in &slots {
             template.insert(s.key.clone(), Property::plain(Value::Undefined));
         }
+        template.number_site();
         let has_private = slots.iter().any(|s| s.private);
         #[cfg(feature = "jit")]
         let args_once = {
@@ -246,7 +247,7 @@ impl CtorPlan {
         let mut b = obj.borrow_mut();
         for (k, s) in self.slots.iter().enumerate() {
             if s.private {
-                if let Some(p) = b.props.entry_at_mut(k) {
+                if let Some(mut p) = b.props.entry_at_mut(k) {
                     let v = p.value();
                     *p = Property::data(v, true, false, false);
                 }
@@ -939,10 +940,15 @@ impl lumen_vm::bytecode::jit::RecordKind for Instances {
         super::shared::emit::layout::RECORD_WRITES
     }
 
-    unsafe fn make(&self, _: *mut u8, values: *const u8, to: *mut u8) {
+    unsafe fn make(&self, _: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
         let proto = self.chain[0].upgrade().expect("the class that made it is alive");
-        let values = std::slice::from_raw_parts(values.cast::<Value>(), self.plan.slots.len());
-        *to.cast::<Value>() = Value::Obj(self.plan.fill(proto, values));
+        *to.cast::<Value>() = Value::Obj(self.plan.fill(proto, std::slice::from_raw_parts(values.cast::<Value>(), n)));
+    }
+
+    unsafe fn words(&self, _: *mut u8, words: &[u64], moved: u32) -> u64 {
+        use super::shared::emit::records::{given, handle_of};
+        let proto = self.chain[0].upgrade().expect("the class that made it is alive");
+        handle_of(Value::Obj(self.plan.fill(proto, &given(words, moved).collect::<Vec<_>>())))
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {

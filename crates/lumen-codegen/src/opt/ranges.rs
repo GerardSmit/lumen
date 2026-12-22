@@ -480,6 +480,7 @@ impl Facts {
             InstData::Load { kind, .. } if !kind.is_signed() && kind.bytes() < 8 => {
                 Range::new(0, (1u64 << (kind.bytes() * 8)) - 1)
             }
+            InstData::Load { .. } if ty == Type::I64 && f.mem_flags(inst).length => Range::new(0, 1 << 40),
             InstData::IntCmp { cc, args: [a, b] } => self
                 .compare(f, cc, a, b)
                 .map_or(boolean, |v| Range::exact(v as u64)),

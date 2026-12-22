@@ -15,6 +15,14 @@ pub fn ascii_len(fb: &mut FunctionBuilder<'_>, text: Value, flags: MemFlags, mis
     fb.load_with(MemKind::I64U32, text, LEN_OFFSET as i32, flags)
 }
 
+/// Guard that the string whose header is at `text` has at most `most` bytes.
+pub fn guard_length(fb: &mut FunctionBuilder<'_>, text: Value, most: u32, flags: MemFlags, miss: Block) {
+    let len = fb.load_with(MemKind::I64U32, text, LEN_OFFSET as i32, flags);
+    let most = fb.iconst(Type::I64, i64::from(most));
+    let short = fb.icmp(IntCC::Ule, len, most);
+    fb.guard(short, miss);
+}
+
 /// The character `at` (an integer as wide as an address) of the string whose header is at `text`, as
 /// `I64`. To `miss` when there is none, when the string is not known to be ASCII, and when its bytes
 /// are not in one place yet.

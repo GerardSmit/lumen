@@ -24,13 +24,13 @@ pub const MAX_INSTS: usize = 600;
 /// Loops unrolled per function at most.
 const MAX_LOOPS: usize = 4;
 /// Instructions of all copies of the iterations of a loop put before it, at most.
-const MAX_PEELED: usize = 800;
+const MAX_PEELED: usize = 1000;
 /// Instructions up to the tests that end such a loop, at most, jumps apart.
 const MAX_TO_END: usize = 48;
 
-/// Put as many iterations as a loop inside another one always runs ([`BlockData::trips`]) before it,
-/// without its rare blocks: those go on in the loop itself, which then rarely runs. What an
-/// iteration reads by the number of it is then read at a place that the loop around it knows.
+/// Put as many iterations as a loop always runs ([`BlockData::trips`]) before it, without its rare
+/// blocks: those go on in the loop itself, which then rarely runs. What an iteration reads by the
+/// number of it is then read at a known place, and what each one checks is checked once.
 pub(crate) fn peel(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     let mut peeled = 0;
     while peeled < MAX_LOOPS {
@@ -41,7 +41,7 @@ pub(crate) fn peel(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
             let h = lp.header;
             let trips = func.blocks[h.index()].trips as usize;
             let nests = |outer: &Loop, inner: &Loop| outer.header != inner.header && outer.blocks.contains(&inner.header);
-            if trips == 0 || !loops.iter().any(|o| nests(o, lp)) || loops.iter().any(|i| nests(lp, i)) {
+            if trips == 0 || loops.iter().any(|i| nests(lp, i)) {
                 return None;
             }
             let rare = rare_in_loop(func, cfg, lp);
@@ -106,7 +106,7 @@ fn way_to_end(func: &Function, h: Block, blocks: &[Block], hot: &[Block]) -> Opt
 
 /// Enter the loop at `h` behind a copy of one iteration's `hot` blocks, in which the `tests` rarely end
 /// the loop.
-fn peel_one(func: &mut Function, cfg_slot: &mut Option<Cfg>, h: Block, blocks: &[Block], hot: &[Block], tests: &[Block]) {
+pub(crate) fn peel_one(func: &mut Function, cfg_slot: &mut Option<Cfg>, h: Block, blocks: &[Block], hot: &[Block], tests: &[Block]) {
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
     let n_old = func.values.len();
     let (twins, vmap) = copy_blocks(func, hot, Some(h));

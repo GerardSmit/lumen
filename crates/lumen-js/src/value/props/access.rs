@@ -1,7 +1,8 @@
 //! Named lookup, slot access, and ordered reflection.
 use super::shapes::{Shape, index_key};
 use super::{NO_SLOT, Props};
-use crate::value::{PackedValue, PropRef, Property, Value, canonical_index};
+use crate::value::{PROP_ACCESSOR, PROP_WRITABLE, PackedValue, PropRef, Property, Value, canonical_index};
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 /// See [`Props::names`]. Maps of the same [`Props::shape`] have these while one is held.
@@ -57,7 +58,7 @@ impl Props {
         self.find("prototype").map(|slot| slot as u32)
     }
 
-    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Property> {
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<PropMut<'_>> {
         if let Some(n) = canonical_index(key) {
             if self
                 .elems
@@ -72,17 +73,13 @@ impl Props {
             self.mirror_invalidate(); // could be an element (see `mirror`)
         }
         let i = self.slot_of(key)?;
-        self.expand_record();
-        Some(&mut self.entries[i])
+        PropMut::new(self, i)
     }
 
     /// Overwrite the value of own data property `key`, keeping its attributes (a packed
     /// element stays packed, where [`get_mut`](Props::get_mut) would unpack). `false` when
     /// there is no such property.
     pub(crate) fn set_existing_value(&mut self, key: &str, v: Value) -> bool {
-        if self.packed_record() {
-            return self.find(key).is_some_and(|i| self.write_data_slot(i, &v));
-        }
         if let Some(n) = canonical_index(key) {
             if let Some(w) = self
                 .elems
@@ -96,12 +93,18 @@ impl Props {
             }
         }
         match self.get_mut(key) {
-            Some(p) => {
+            Some(mut p) => {
                 p.set_value(v);
                 true
             }
             None => false,
         }
+    }
+
+    /// Whether the property at `slot` has a getter or a setter instead of a value.
+    #[inline(always)]
+    pub(super) fn computed(&self, slot: usize) -> bool {
+        self.entries.note(slot).is_some_and(|n| n.0 & PROP_ACCESSOR != 0)
     }
 
     pub(crate) fn contains(&self, key: &str) -> bool {
@@ -140,28 +143,21 @@ impl Props {
     /// the shape matched — the named prefix of `entries` is pinned by the shape.
     #[inline]
     pub(crate) fn entry_at(&self, slot: usize) -> Option<PropRef<'_>> {
-        if let Some(p) = self.entries.get(slot) {
-            return Some(PropRef::of(p));
-        }
-        self.record_slots().get(slot).map(PropRef::elem)
+        self.entries.peek(slot).map(PropRef::of)
     }
 
     /// The value of the data property in `slot`.
     #[inline(always)]
     pub(crate) fn data_at(&self, slot: usize) -> Option<Value> {
-        if let Some(p) = self.entries.get(slot) {
-            return (!p.accessor()).then(|| p.value());
-        }
-        self.record_at(slot).map(|w| w.unpack())
+        let word = self.entries.word(slot)?;
+        (!self.computed(slot)).then(|| word.unpack())
     }
 
     /// [`Props::data_at`] as the word it is kept as.
     #[inline(always)]
     pub(crate) fn data_word(&self, slot: usize) -> Option<u64> {
-        if let Some(p) = self.entries.get(slot) {
-            return (!p.accessor()).then(|| p.packed.bits());
-        }
-        self.record_slots().get(slot).map(|w| w.bits())
+        let word = self.entries.word(slot)?;
+        (!self.computed(slot)).then(|| word.bits())
     }
 
     /// Element `n` in packed storage.
@@ -173,8 +169,26 @@ impl Props {
 
     /// Mutable [`entry_at`], for the property write inline cache.
     #[inline]
-    pub(crate) fn entry_at_mut(&mut self, slot: usize) -> Option<&mut Property> {
-        self.expand_record();
+    pub(crate) fn entry_at_mut(&mut self, slot: usize) -> Option<PropMut<'_>> {
+        self.leave_mirror(slot);
+        PropMut::new(self, slot)
+    }
+
+    /// Give the writable data property at `slot` the value `value`; `false` when it is none.
+    #[inline]
+    pub(crate) fn write_data_slot(&mut self, slot: usize, value: &Value) -> bool {
+        let open = self.entries.note(slot).is_none_or(|n| n.0 & (PROP_ACCESSOR | PROP_WRITABLE) == PROP_WRITABLE);
+        if !open || slot >= self.entries.len() {
+            return false;
+        }
+        self.leave_mirror(slot);
+        *self.entries.word_mut(slot).expect("below the length") = PackedValue::pack(value.clone());
+        true
+    }
+
+    /// The property at `slot` changes without its mirror.
+    #[inline]
+    fn leave_mirror(&mut self, slot: usize) {
         // A mirror lives in the sidecar: without one there is nothing to invalidate, and the
         // key check (a walk of a shared shape's chain) is skipped for every plain object.
         if self.elems.is_present()
@@ -188,7 +202,6 @@ impl Props {
         {
             self.mirror_invalidate(); // could be an element (see `mirror`)
         }
-        self.entries.get_mut(slot)
     }
 
     /// Canonical indices of the element-region entries (slots past the named prefix), ascending,
@@ -275,13 +288,18 @@ impl Props {
             .zip(self.all_entries())
             .chain(
                 self.element_region()
-                    .map(|(n, slot)| (index_key(n), PropRef::of(&self.entries[slot]))),
+                    .map(|(n, slot)| (index_key(n), self.entry(slot))),
             )
     }
 
     /// Named (shape-keyed) entries only, in slot order, borrowing the keys.
     pub(crate) fn iter_named(&self) -> impl Iterator<Item = (&Rc<str>, PropRef<'_>)> {
         self.shape_keys().iter().zip(self.all_entries())
+    }
+
+    #[inline]
+    pub(super) fn all_entries(&self) -> impl Iterator<Item = PropRef<'_>> {
+        self.entries.entries().map(PropRef::of)
     }
 
     /// Every live property value, including keyless packed elements (for GC tracing).
@@ -299,7 +317,7 @@ impl Props {
         // Packed elements are all configurable.
         let region = self
             .element_region()
-            .filter(|&(n, slot)| n >= from && !self.entries[slot].configurable())
+            .filter(|&(n, slot)| n >= from && !self.entry(slot).configurable())
             .map(|(n, _)| n);
         let named = self.iter_named().filter_map(|(k, p)| {
             (!p.configurable())
@@ -317,9 +335,52 @@ impl Props {
         self.elems
             .packed_ref()
             .is_none_or(|p| p.iter().all(PackedValue::is_hole))
-            && self.entries.iter().skip(named).all(valid)
+            && self.all_entries().skip(named).all(|p| valid(&p))
             && self
                 .iter_named()
                 .all(|(k, p)| crate::interpreter::Interp::is_private_key(k) || valid(&p))
+    }
+}
+
+/// A property of a map, to change in place: it is taken out, and put back when this goes.
+pub(crate) struct PropMut<'a> {
+    props: &'a mut Props,
+    slot: usize,
+    prop: ManuallyDrop<Property>,
+}
+
+impl<'a> PropMut<'a> {
+    #[inline]
+    fn new(props: &'a mut Props, slot: usize) -> Option<PropMut<'a>> {
+        // SAFETY: the drop settles it, and the map is borrowed until then.
+        let prop = ManuallyDrop::new(unsafe { props.entries.lift(slot)? });
+        Some(PropMut { props, slot, prop })
+    }
+}
+
+impl Drop for PropMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let noted = self.props.entries.is_noted();
+        // SAFETY: lifted by `new`, and not used after this.
+        unsafe { self.props.entries.settle(self.slot, ManuallyDrop::take(&mut self.prop)) };
+        if noted != self.props.entries.is_noted() {
+            self.props.note_storage();
+        }
+    }
+}
+
+impl std::ops::Deref for PropMut<'_> {
+    type Target = Property;
+    #[inline(always)]
+    fn deref(&self) -> &Property {
+        &self.prop
+    }
+}
+
+impl std::ops::DerefMut for PropMut<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Property {
+        &mut self.prop
     }
 }

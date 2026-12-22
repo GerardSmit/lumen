@@ -1744,7 +1744,7 @@ fn marked_calls_nest_a_bounded_number_of_frames() {
         let mut toy = toy(mode);
         let run = |toy: &mut Toy, marked: u8, n: f64| {
             let cell = toy.new_cell(Value::Nil);
-            let f = Value::Func(Rc::new(Closure { proto: count(marked), upvals: Box::new([cell.clone()]) }));
+            let f = Value::Func(Rc::new(Closure::new(count(marked), Box::new([cell.clone()]))));
             Toy::cell_set(&cell, f.clone());
             DEEPEST.set(0);
             let mut th = Thread::<Toy>::new();

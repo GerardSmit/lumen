@@ -349,11 +349,19 @@ pub(super) unsafe fn arith_miss<L: Lang>(
         // before writing the destination, which may alias either operand.
         let proto = &(*th.frames.last().unwrap_unchecked().closure).proto;
         if let Some(value) = L::add_borrowed(proto, after, &*x, &*y) {
+            #[cfg(feature = "jit")]
+            if L::KIND_FEEDBACK {
+                proto.jit.note_kind::<L>(after - 1, &value);
+            }
             put::<L>((*regs).add(a), value);
             return Ok(());
         }
     }
     let v = arith_slow(lang, th, after, op, (*x).clone(), (*y).clone());
+    #[cfg(feature = "jit")]
+    if let (true, Ok(v), Some(f)) = (L::KIND_FEEDBACK, &v, th.frames.last()) {
+        f.proto().jit.note_kind::<L>(after - 1, v);
+    }
     settle(th, regs, a, v)
 }
 

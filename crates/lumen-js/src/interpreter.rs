@@ -936,7 +936,7 @@ pub struct Interp {
     /// [`Interp::unit_lstr`]).
     pub(crate) unit_strs: [Option<crate::lstr::LStr>; 256],
     /// The texts of numbers made last, by the bits of the number.
-    pub(crate) number_texts: Box<[Option<(u64, crate::lstr::LStr)>; 512]>,
+    pub(crate) number_texts: lumen_common::memo::Memo<crate::lstr::LStr>,
     /// Recursion ceiling for this realm; [`MAX_EVAL_DEPTH`] unless the embedder lowered it.
     pub(crate) max_depth: u32,
     /// Per-class metadata (instance fields + whether the class extends another), keyed by the
@@ -2024,7 +2024,7 @@ impl Interp {
             depth: 0,
             depth_limit: 0,
             unit_strs: [const { None }; 256],
-            number_texts: Box::new([const { None }; 512]),
+            number_texts: lumen_common::memo::Memo::new(),
             max_depth: MAX_EVAL_DEPTH,
             class_info: Default::default(),
             ctor_plans: Default::default(),
@@ -2853,7 +2853,7 @@ impl Interp {
             eager_with_body,
             eager_stmts
         );
-        let entry = size_of::<Property>();
+        let entry = crate::value::memwalk::cell_size();
         eprintln!(
             "[census] objects={} (obj {} B + rc/refcell) user_fns={} fn_protos={} arrays={} plain={} sidecar={} empty_props={}",
             objs.len(),
@@ -3829,7 +3829,7 @@ impl Interp {
         let at = eager.prototype_slot().expect("prototype slot") as usize;
         let props = if b.props.shares_entries_with(&maps.fn_map) {
             eager.clone()
-        } else if b.props.shape() == maps.fn_map.shape() {
+        } else if b.props.shape_of_keys() == maps.fn_map.shape_of_keys() {
             // The template's keys (only `name` may have been given a value since).
             let mut p = eager.clone();
             let mut k = 0;
@@ -3957,7 +3957,7 @@ impl Interp {
             if !b.ic_plain.get() || !self.plain_for_elems(at) {
                 return None;
             }
-            if let Some(p) = b.props.at_index(n) {
+            if let Some(p) = b.props.find_index(n) {
                 return if p.accessor() { None } else { Some(Some(p.value())) };
             }
             let Some(next) = b.proto.clone() else { return Some(None) };
@@ -4002,9 +4002,10 @@ impl Interp {
         lkey: &crate::lstr::LStr,
         read: impl FnOnce(crate::value::PropRef<'_>) -> R,
     ) -> Option<Option<R>> {
-        if lkey.as_str().as_bytes().first().is_none_or(|b| b.is_ascii_digit() || *b == 0) {
-            return None; // maybe an index (or an internal symbol key)
-        }
+        let index = match lkey.as_str().as_bytes().first() {
+            None | Some(0) => return None, // maybe an internal symbol key
+            Some(b) => b.is_ascii_digit(),
+        };
         let mut cur = Gc::as_ptr(o);
         loop {
             // SAFETY: `cur` is `o` or a prototype held by the object before it, and nothing here
@@ -4013,8 +4014,8 @@ impl Interp {
             if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) {
                 return None;
             }
-            if let Some(slot) = self.str_key_slot(&b.props, lkey) {
-                let p = b.props.entry_at(slot)?;
+            let found = if index && !b.props.all_named() { b.props.get(lkey.as_str()) } else { self.str_key_slot(&b.props, lkey).and_then(|slot| b.props.entry_at(slot)) };
+            if let Some(p) = found {
                 return (!p.accessor()).then(|| Some(read(p)));
             }
             match &b.proto {
@@ -4323,7 +4324,7 @@ impl Interp {
             return Err(v);
         }
         // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw get_index_mut).
-        match b.props.set_index_value(n, v) {
+        match b.props.set_index_value(n, v).or_else(|v| b.props.set_far_value(n, v)) {
             Ok(()) => return Ok(()),
             Err(back) => v = back,
         }
@@ -7732,7 +7733,7 @@ impl Interp {
     fn accessor_store(&mut self, this: &Value, key: &str, value: Value) -> Result<Value, Abrupt> {
         match this {
             Value::Obj(o) if o.borrow().props.contains(key) => {
-                if let Some(p) = o.borrow_mut().props.get_mut(key) {
+                if let Some(mut p) = o.borrow_mut().props.get_mut(key) {
                     p.set_value(value);
                 }
                 Ok(Value::Undefined)
@@ -7970,7 +7971,7 @@ impl Interp {
                 let mut p = self.arguments_props(&holes, unmapped, fn_obj);
                 let slot = p.slot_of("callee").unwrap_or(usize::MAX);
                 // The template must not keep the first activation's function alive.
-                if let Some(c) = p.entry_at_mut(slot).filter(|c| !c.accessor()) {
+                if let Some(mut c) = p.entry_at_mut(slot).filter(|c| !c.accessor()) {
                     c.set_value(Value::Undefined);
                 }
                 self.args_tpls[k] = Some((p, slot, realm));
@@ -7983,7 +7984,7 @@ impl Interp {
             }
             if !unmapped {
                 match p.entry_at_mut(slot) {
-                    Some(c) if !c.accessor() => c.set_value(Value::Obj(fn_obj.clone())),
+                    Some(mut c) if !c.accessor() => c.set_value(Value::Obj(fn_obj.clone())),
                     _ => ok = false,
                 }
             }
@@ -9627,7 +9628,7 @@ impl Interp {
                     );
                 }
                 Some((true, _)) if is_func => {
-                    if let Some(p) = self.global.borrow_mut().props.get_mut(&name) {
+                    if let Some(mut p) = self.global.borrow_mut().props.get_mut(&name) {
                         p.set_value(binding.value);
                     }
                 }

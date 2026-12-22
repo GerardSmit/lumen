@@ -1,12 +1,14 @@
 //! The usual case of natives, for calls that need no frame: no user code runs, nothing is thrown, and
 //! a call that is not usual changes nothing. Native code calls them on words (see [`WordFn`]).
 
-use super::array_fast::{array_concat, array_includes, array_index_of, array_join, array_slice, makes_arrays};
-use super::collections::{borrowed, cursor_of, kept_word, map_entries, map_keys, map_set_iter_next, map_values, set_entries, set_values};
+use super::array_fast::{array_concat, array_includes, array_index_of, array_join, array_slice, finds_arrays, plain_len, store_len};
+use super::collection_data::CollectionKind;
+use super::collections::{borrowed, cursor_of, kept_word, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_delete, set_entries, set_values};
 use super::string_words::own_word;
 use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
-use super::{nf_object_entries, nf_object_keys, nf_object_values, norm_index};
-use crate::bytecode::shared::emit::layout::{RECORD_WRITES, VIEW_WRITES};
+use super::primitives::nf_number;
+use super::{array_splice, nf_object_entries, nf_object_keys, nf_object_values, norm_index};
+use crate::bytecode::shared::emit::layout::{ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::interpreter::{Interp, MAX_STR_LEN};
 use crate::value::{Callable, Exotic, Gc, NativeFn, Object, PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
@@ -25,13 +27,18 @@ struct Quick {
     args: u8,
     gives: WordGives,
     writes: &'static [AliasClass],
+    releases: bool,
+}
+
+const fn releasing(q: Quick) -> Quick {
+    Quick { releases: true, ..q }
 }
 
 const fn quick(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
-    Quick { native, run, least, args, gives, writes }
+    Quick { native, run, least, args, gives, writes, releases: false }
 }
 
-const COUNT: usize = 16;
+const COUNT: usize = 20;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own};
     [
@@ -51,6 +58,10 @@ static QUICK: [Quick; COUNT] = {
         quick(map_values, cursor::<false, 0>, 0, 0, Own, RECORD_WRITES),
         quick(map_keys, cursor::<false, 1>, 0, 0, Own, RECORD_WRITES),
         quick(map_entries, cursor::<false, 2>, 0, 0, Own, RECORD_WRITES),
+        quick(nf_number, number, 1, 1, Number, &[]),
+        releasing(quick(map_delete, delete::<false>, 1, 1, Kept, ENTRY_WRITES)),
+        releasing(quick(set_delete, delete::<true>, 1, 1, Kept, ENTRY_WRITES)),
+        releasing(quick(array_splice, splice, 1, 2, Own, ELEMENT_WRITES)),
     ]
 };
 
@@ -68,11 +79,11 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     const WORDS: [unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64; COUNT] =
         [
             word::<0>, word::<1>, word::<2>, word::<3>, word::<4>, word::<5>, word::<6>, word::<7>, word::<8>, word::<9>, word::<10>,
-            word::<11>, word::<12>, word::<13>, word::<14>, word::<15>,
+            word::<11>, word::<12>, word::<13>, word::<14>, word::<15>, word::<16>, word::<17>, word::<18>, word::<19>,
         ];
     let at = find(f)?;
     let q = &QUICK[at];
-    Some(WordFn { call: WORDS[at], inline: None, args: q.args, least: q.least, gives: q.gives, writes: q.writes, caches: &[] })
+    Some(WordFn { call: WORDS[at], inline: None, args: q.args, least: q.least, gives: q.gives, writes: q.writes, caches: &[], releases: q.releases })
 }
 
 unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
@@ -118,10 +129,19 @@ pub(crate) struct Proofs {
     /// The prototype of arrays makes arrays in turn, and neither it nor its own says that arrays are not
     /// spread.
     arrays: RefCell<Option<Unchanged>>,
+    /// The text of an array is that of its elements with commas between them.
+    joined: RefCell<Option<Unchanged>>,
     /// Views of one kind make views of that kind, and their `buffer` is the usual one.
     views: RefCell<Vec<Unchanged>>,
     /// A loop over an iterator of a Map or Set runs the `next` it was made with, and nothing else.
     cursors: RefCell<Vec<Unchanged>>,
+}
+
+fn number(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
+    match &args[0] {
+        Value::Obj(_) | Value::Sym(_) | Value::BigInt(_) => None,
+        v => i.to_number(v).ok().map(Value::Num),
+    }
 }
 
 fn cursor<const SET: bool, const KIND: u8>(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
@@ -162,12 +182,24 @@ fn cursors_proof(i: &Interp, proto: &Gc) -> Option<()> {
 #[inline]
 fn usual_array<'a>(i: &Interp, v: &'a Value) -> Option<Ref<'a, Object>> {
     let Value::Obj(o) = v else { return None };
+    let b = bare_array(i, o)?;
+    arrays_usual(i, o).then_some(b)
+}
+
+#[inline]
+fn bare_array<'a>(i: &Interp, o: &'a Gc) -> Option<Ref<'a, Object>> {
     let b = o.try_borrow().ok()?;
-    let usual = matches!(b.exotic, Exotic::Array)
+    let bare = matches!(b.exotic, Exotic::Array)
         && b.ic_plain.get()
         && b.props.only_length()
         && b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, &i.array_proto));
-    (usual && arrays_usual(i, o)).then_some(b)
+    bare.then_some(b)
+}
+
+/// Whether `o` is an array as [`usual_array`] tells.
+#[inline]
+pub(super) fn is_usual_array(i: &Interp, o: &Gc) -> bool {
+    bare_array(i, o).is_some() && arrays_usual(i, o)
 }
 
 fn arrays_usual(i: &Interp, o: &Gc) -> bool {
@@ -179,7 +211,7 @@ fn arrays_usual(i: &Interp, o: &Gc) -> bool {
 
 #[cold]
 fn arrays_proof(i: &Interp, o: &Gc) -> Option<()> {
-    if !makes_arrays(i, o) {
+    if !finds_arrays(i, o) {
         return None;
     }
     let spread = super::well_known_key(i, "isConcatSpreadable")?;
@@ -193,6 +225,33 @@ fn arrays_proof(i: &Interp, o: &Gc) -> Option<()> {
     }
     let proof = Unchanged::of(&[&i.array_proto, above, ctor.as_obj()?])?;
     *i.lang.quick.arrays.borrow_mut() = Some(proof);
+    Some(())
+}
+
+fn joined_usual(i: &Interp) -> bool {
+    if i.lang.quick.joined.borrow().as_ref().is_some_and(|p| p.holds(&i.array_proto)) {
+        return true;
+    }
+    joined_proof(i).is_some()
+}
+
+#[cold]
+fn joined_proof(i: &Interp) -> Option<()> {
+    let own = super::well_known_key(i, "toPrimitive")?;
+    let b = i.array_proto.try_borrow().ok()?;
+    let above = b.proto.as_ref()?;
+    let top = above.try_borrow().ok()?;
+    let native = |name: &str, f: NativeFn| {
+        let held = b.props.get(name).filter(|p| !p.accessor()).map(|p| p.value());
+        let held = held.as_ref().and_then(|v| v.as_obj()?.try_borrow().ok());
+        held.is_some_and(|b| matches!(b.call, Callable::Native(g) if g as usize == f as usize))
+    };
+    let plain = |b: &Object| b.ic_plain.get() && b.props.get(&own).is_none();
+    if !plain(&b) || !plain(&top) || top.proto.is_some() || !native("toString", super::array_to_string) || !native("join", array_join) {
+        return None;
+    }
+    let proof = Unchanged::of(&[&i.array_proto, above])?;
+    *i.lang.quick.joined.borrow_mut() = Some(proof);
     Some(())
 }
 
@@ -244,43 +303,99 @@ fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     };
     let all = elements(&b)?;
     let mut out = String::with_capacity(all.len() * (between.len() + 8));
+    join_to(i, &mut out, all, between, 0)?;
+    out.is_ascii().then(|| Value::from_string(out))
+}
+
+/// Arrays in arrays joined at most.
+const NESTED: usize = 8;
+
+fn join_to(i: &mut Interp, out: &mut String, all: &[PackedValue], between: &str, depth: usize) -> Option<()> {
     for (k, v) in all.iter().enumerate() {
         if k != 0 {
             out.push_str(between);
         }
-        match v.unpack() {
+        match &*v.get() {
             Value::Str(s) => out.push_str(s.as_str()),
-            Value::Num(n) => i.push_number(&mut out, n),
-            Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            Value::Num(n) => i.push_number(out, *n),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Undefined | Value::Null => {}
+            inner @ Value::Obj(_) if depth < NESTED && joined_usual(i) => {
+                let b = usual_array(i, inner)?;
+                join_to(i, out, elements(&b)?, ",", depth + 1)?;
+            }
             _ => return None,
         }
         if out.len() > MAX_STR_LEN {
             return None;
         }
     }
-    out.is_ascii().then(|| Value::from_string(out))
+    Some(())
 }
 
-fn search(i: &Interp, this: &Value, hit: impl Fn(&Value) -> bool) -> Option<Option<usize>> {
+/// The first element that is `v`, by `same` where the words of equal values differ.
+fn search(i: &Interp, this: &Value, v: &Value, same: impl Fn(&Value, &Value) -> bool) -> Option<Option<usize>> {
     let b = usual_array(i, this)?;
-    Some(elements(&b)?.iter().position(|v| hit(&v.unpack())))
+    let Value::Num(len) = b.props.length_property()?.value() else { return None };
+    let all = b.props.packed_elements().filter(|all| all.len() as f64 == len)?;
+    let by_word = match v {
+        Value::Num(n) => *n != 0.0 && !n.is_nan(),
+        Value::Str(_) | Value::BigInt(_) => false,
+        _ => true,
+    };
+    let want = PackedValue::bits_of(v);
+    let at = if by_word {
+        all.iter().position(|e| e.bits() == want || e.is_hole())
+    } else {
+        all.iter().position(|e| e.bits() == want && !matches!(v, Value::Num(_)) || e.is_hole() || same(&e.get(), v))
+    };
+    // What a hole reads as is for the ordinary call to find out.
+    at.is_none_or(|at| !all[at].is_hole()).then_some(at)
+}
+
+fn delete<const SET: bool>(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let kind = if SET { CollectionKind::Set } else { CollectionKind::Map };
+    let data = i.entries_of_mut(this.as_obj()?).filter(|data| data.kind() == kind)?;
+    let key = if matches!(args[0], Value::Num(0.0)) { &Value::Num(0.0) } else { &args[0] };
+    Some(Value::Bool(data.remove(key)))
+}
+
+fn splice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let (len, from, count) = {
+        let b = usual_array(i, this)?;
+        let len = b.props.packed_elements()?.len();
+        if plain_len(&b)? as usize != len {
+            return None;
+        }
+        let from = position(args.first(), len, 0)?;
+        let count = match args.get(1) {
+            None => len - from,
+            Some(Value::Num(n)) => (n.max(0.0) as usize).min(len - from),
+            _ => return None,
+        };
+        (len, from, count)
+    };
+    let mut b = this.as_obj()?.try_borrow_mut().ok()?;
+    let removed = b.props.splice_packed(len as u32, from, count, &[])?;
+    store_len(&mut b, (len - count) as u32);
+    drop(b);
+    Some(i.make_array(removed))
 }
 
 fn index_of(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    let at = search(i, this, |v| crate::bytecode::shared::lang::strict_equals(v, &args[0]))?;
+    let at = search(i, this, &args[0], crate::bytecode::shared::lang::strict_equals)?;
     Some(Value::Num(at.map_or(-1.0, |at| at as f64)))
 }
 
 fn includes(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    search(i, this, |v| super::same_value_zero(v, &args[0])).map(|at| Value::Bool(at.is_some()))
+    search(i, this, &args[0], super::same_value_zero).map(|at| Value::Bool(at.is_some()))
 }
 
 fn keys(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
     let Value::Obj(o) = &args[0] else { return None };
     let b = i.ordinary(o)?;
     let names = i.shown_names(&b)?;
-    Some(i.make_array_iter(names.iter().map(|(_, name)| name.clone())))
+    Some(i.make_array_iter(names.list.iter().map(|(_, name)| name.clone())))
 }
 
 /// The value of the data property in `slot`.
@@ -291,7 +406,7 @@ fn value_in(b: &Object, slot: u32) -> Option<Value> {
 fn values(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
     let Value::Obj(o) = &args[0] else { return None };
     let b = i.ordinary(o)?;
-    let all = i.shown_names(&b)?.iter().map(|(slot, _)| value_in(&b, *slot)).collect::<Option<Vec<_>>>()?;
+    let all = i.shown_names(&b)?.list.iter().map(|(slot, _)| value_in(&b, *slot)).collect::<Option<Vec<_>>>()?;
     Some(i.make_array(all))
 }
 
@@ -300,7 +415,7 @@ fn entries(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
     let b = i.ordinary(o)?;
     let names = i.shown_names(&b)?;
     let pair = |(slot, name): &(u32, Value)| Some(i.make_array_iter([name.clone(), value_in(&b, *slot)?].into_iter()));
-    let all = names.iter().map(pair).collect::<Option<Vec<_>>>()?;
+    let all = names.list.iter().map(pair).collect::<Option<Vec<_>>>()?;
     Some(i.make_array(all))
 }
 

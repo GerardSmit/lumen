@@ -58,7 +58,7 @@ pub(crate) fn append_to(ao: &crate::value::Gc, items: impl IntoIterator<Item = V
     if hole {
         idx += 1;
     }
-    if let Some(pr) = o.props.get_mut("length") {
+    if let Some(mut pr) = o.props.get_mut("length") {
         pr.set_value(Value::Num(idx as f64));
-    }
+    };
 }

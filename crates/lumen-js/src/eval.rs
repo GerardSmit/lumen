@@ -2137,10 +2137,8 @@ impl Interp {
             return;
         }
         let mut g = self.global.borrow_mut();
-        if let Some(p) = g.props.get_mut(name) {
-            if p.writable() && !p.accessor() {
-                p.set_value(val);
-            }
+        if let Some(slot) = g.props.slot_of(name) {
+            g.props.write_data_slot(slot, &val);
         } else if g.extensible {
             g.props.insert(name, Property::data(val, true, true, true));
         }
@@ -2212,7 +2210,7 @@ impl Interp {
                         format!("private method {shown} is not writable"),
                     ));
                 }
-                if let Some(p) = o.borrow_mut().props.get_mut(name) {
+                if let Some(mut p) = o.borrow_mut().props.get_mut(name) {
                     p.set_value(value);
                 }
                 Ok(())
@@ -2903,7 +2901,7 @@ impl Interp {
                 }
             }
         }
-        if let Some(pr) = ao.borrow_mut().props.get_mut("length") {
+        if let Some(mut pr) = ao.borrow_mut().props.get_mut("length") {
             pr.set_value(Value::Num(idx as f64));
         }
         Ok(arr)
@@ -3056,12 +3054,6 @@ impl Interp {
                 }
             }
         }
-        #[cfg(feature = "embed")]
-        if lumen_vm::table::record::inline_width(own)
-            && self.record_fields.hints.prefers_inline(obj.borrow().props.shape())
-        {
-            obj.borrow_mut().props.pack_numbers();
-        }
         Ok(Value::Obj(obj))
     }
 
@@ -3073,7 +3065,7 @@ impl Interp {
         set: Option<Value>,
     ) {
         let mut b = obj.borrow_mut();
-        if let Some(p) = b.props.get_mut(key) {
+        if let Some(mut p) = b.props.get_mut(key) {
             if p.accessor() {
                 if get.is_some() {
                     p.set_getter(get);
@@ -3237,7 +3229,7 @@ impl Interp {
             o.borrow_mut().extensible = false;
             let keys = o.borrow().props.keys();
             for k in keys {
-                if let Some(p) = o.borrow_mut().props.get_mut(&k) {
+                if let Some(mut p) = o.borrow_mut().props.get_mut(&k) {
                     p.set_writable(false);
                     p.set_configurable(false);
                 }
@@ -4509,7 +4501,7 @@ impl Interp {
             Some((false, true)) => {
                 // A pre-existing non-configurable data property keeps its attributes; only its value
                 // is replaced.
-                if let Some(p) = self.global.borrow_mut().props.get_mut(name) {
+                if let Some(mut p) = self.global.borrow_mut().props.get_mut(name) {
                     p.set_value(value);
                 }
             }
@@ -5129,7 +5121,7 @@ impl Interp {
         set: Option<Value>,
     ) {
         let mut b = target.borrow_mut();
-        if let Some(p) = b.props.get_mut(key) {
+        if let Some(mut p) = b.props.get_mut(key) {
             if p.accessor() {
                 if get.is_some() {
                     p.set_getter(get);
@@ -5832,10 +5824,6 @@ impl Interp {
     {
         let map = Self::plain_template(tmpl, keys);
         let values = values.into_iter();
-        #[cfg(feature = "embed")]
-        if self.record_fields.hints.prefers_inline(map.shape()) && map.float_template(values.len()) {
-            return self.make_record_literal(map, values);
-        }
         Value::Obj(crate::value::Object::new_from_template(
             Some(self.object_proto.clone()),
             map,
@@ -5852,21 +5840,9 @@ impl Interp {
             for k in keys {
                 p.insert(k.clone(), crate::value::Property::plain(Value::Undefined));
             }
+            #[cfg(feature = "compiler")]
+            p.number_site();
             p
-        })
-    }
-
-    #[cfg(feature = "embed")]
-    fn make_record_literal(
-        &self,
-        map: &crate::value::Props,
-        values: impl ExactSizeIterator<Item = Value>,
-    ) -> Value {
-        let proto = self.object_proto.clone();
-        let pack = |v: &Value| if let Value::Num(x) = v { Some(*x) } else { None };
-        Value::Obj(match lumen_vm::table::record::literal(values, pack, Value::Num) {
-            Ok(numbers) => crate::value::Object::new_float_record(proto, map, numbers),
-            Err(fields) => crate::value::Object::new_from_template(Some(proto), map, fields),
         })
     }
 
@@ -7343,27 +7319,29 @@ impl Interp {
     }
 
     /// The text of `n`.
+    #[inline]
     pub(crate) fn number_text(&mut self, n: f64) -> crate::lstr::LStr {
+        self.number_kept(n).clone()
+    }
+
+    /// The text of `n`, as it is kept for the next time.
+    pub(crate) fn number_kept(&mut self, n: f64) -> &crate::lstr::LStr {
         let bits = n.to_bits();
-        let at = (bits ^ bits >> 13 ^ bits >> 33 ^ bits >> 47) as usize % self.number_texts.len();
-        if let Some((of, text)) = &self.number_texts[at] {
-            if *of == bits {
-                return text.clone();
-            }
+        if self.number_texts.get(bits).is_none() {
+            let text = match lumen_common::float::IntegerBuffer::default().exact(n) {
+                Some(text) => crate::lstr::LStr::from(text),
+                None => crate::lstr::LStr::from(self.num_to_str(n).as_str()),
+            };
+            self.number_texts.put(bits, text);
         }
-        let text = match lumen_common::float::IntegerBuffer::default().exact(n) {
-            Some(text) => crate::lstr::LStr::from(text),
-            None => crate::lstr::LStr::from(self.num_to_str(n).as_str()),
-        };
-        self.number_texts[at] = Some((bits, text.clone()));
-        text
+        self.number_texts.get(bits).expect("it is there now")
     }
 
     /// Append the text of `n`.
-    pub(crate) fn push_number(&self, out: &mut String, n: f64) {
+    pub(crate) fn push_number(&mut self, out: &mut String, n: f64) {
         match lumen_common::float::IntegerBuffer::default().exact(n) {
             Some(text) => out.push_str(text),
-            None => out.push_str(&self.num_to_str(n)),
+            None => out.push_str(self.number_kept(n).as_str()),
         }
     }
 

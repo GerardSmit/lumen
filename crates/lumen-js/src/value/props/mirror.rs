@@ -23,7 +23,7 @@ impl Props {
             self.mirror_invalidate();
             return;
         }
-        let p = &self.entries[slot];
+        let p = self.entry(slot);
         match p.value() {
             Value::Num(f) if !p.accessor() && p.writable() && f.to_bits() != MIRROR_HOLE => {
                 let d = self.elems.classic_mut();
@@ -50,7 +50,7 @@ impl Props {
         // Peek the value first: an object-element array (its very first push, typically) must
         // not pay a buffer allocation just to invalidate it.
         {
-            let p = &self.entries[slot];
+            let p = self.entry(slot);
             let ok = matches!(p.value(), Value::Num(f) if f.to_bits() != MIRROR_HOLE)
                 && !p.accessor()
                 && p.writable();
@@ -80,8 +80,7 @@ impl Props {
             DenseRead::Packed(word) => Some(word.unpack()),
             DenseRead::Number(x) => Some(Value::Num(x)),
             DenseRead::Slot(slot) => {
-                let p = &self.entries[slot as usize];
-                (!p.accessor()).then(|| p.value())
+                self.data_at(slot as usize)
             }
         }
     }
@@ -107,7 +106,7 @@ impl Props {
         if slot == NO_SLOT {
             return Err(v);
         }
-        let p = &mut self.entries[slot as usize];
+        let p = self.entry(slot as usize);
         if p.accessor() || !p.writable() {
             return Err(v);
         }
@@ -126,8 +125,7 @@ impl Props {
                 _ => self.mirror_invalidate(),
             }
         }
-        let p = &mut self.entries[slot as usize];
-        p.set_value(v);
+        *self.entries.word_mut(slot as usize).expect("looked at above") = PackedValue::pack(v);
         Ok(())
     }
 

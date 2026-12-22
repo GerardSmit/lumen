@@ -33,9 +33,9 @@ unary_fn!(nf_math_abs, f64::abs);
 unary_fn!(nf_math_floor, f64::floor);
 unary_fn!(nf_math_ceil, f64::ceil);
 unary_fn!(nf_math_trunc, f64::trunc);
+unary_fn!(nf_math_round, |x| ecma_math::round(x, f64::floor));
 unary_fn!(nf_math_f16round, lumen_common::buffer::format::f16_round);
 pure_fn! {
-    round, nf_math_round, |x| ecma_math::round(x, f64::floor);
     sign, nf_math_sign, ecma_math::sign;
     clz32, nf_math_clz32, ecma_math::clz32;
     fround, nf_math_fround, |x: f64| x as f32 as f64;
@@ -110,7 +110,7 @@ const PURE: &[(&str, NativeFn, F64Op)] = &[
     ("trunc", nf_math_trunc, F64Op::Trunc),
     ("min", nf_math_min, F64Op::Min),
     ("max", nf_math_max, F64Op::Max),
-    ("round", nf_math_round, F64Op::Call(round)),
+    ("round", nf_math_round, F64Op::RoundHalfUp),
     ("sign", nf_math_sign, F64Op::Call(sign)),
     ("clz32", nf_math_clz32, F64Op::Call(clz32)),
     ("fround", nf_math_fround, F64Op::Call(fround)),

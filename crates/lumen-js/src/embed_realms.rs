@@ -457,7 +457,7 @@ impl Interp {
         }
         {
             let mut global = self.global.borrow_mut();
-            let Some(property) = global.props.get_mut("globalThis") else {
+            let Some(mut property) = global.props.get_mut("globalThis") else {
                 return Err(HostGlobalThisError::MissingGlobalThisBinding);
             };
             if property.accessor() {

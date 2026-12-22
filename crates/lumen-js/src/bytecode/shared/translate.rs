@@ -95,6 +95,8 @@ pub(crate) struct IrFunction {
     pub(crate) own_keys: Box<[OwnKey]>,
     /// The containers of constants, by the aux word of their instruction.
     pub(crate) literals: Box<[Literal]>,
+    /// The registers that are read after an instruction that asks for them.
+    pub(crate) lives: Box<[[u64; 4]]>,
     /// What the code is written from when something calls it. `chunk` is empty until then.
     pub(crate) later: Option<std::rc::Rc<crate::ir::Later>>,
 }

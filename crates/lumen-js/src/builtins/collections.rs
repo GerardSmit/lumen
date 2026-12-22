@@ -17,7 +17,11 @@ pub(crate) use iteration::map_set_iter_next;
 pub(crate) use iteration::map_set_iter_preview;
 pub(crate) use iteration::{loop_step, map_set_iter_drain, map_set_iter_step, map_set_iter_try_step, Cursor, LoopAt};
 #[cfg(feature = "jit")]
-pub(crate) use iteration::{cursor_of, loop_over, word_entry};
+pub(crate) use iteration::{cursor_of, loop_over, word_entry, SEQUENCE};
+#[cfg(feature = "jit")]
+pub(crate) use super::collection_data::EntriesAt;
+#[cfg(feature = "jit")]
+pub(crate) use strong::{map_delete, set_delete};
 #[cfg(feature = "jit")]
 pub(crate) use strong::{map_entries, map_keys, map_values, set_entries, set_values};
 use set_methods::install_set_methods;
@@ -60,17 +64,17 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
     use crate::bytecode::shared::emit::layout::{push_word, ELEMENT_WRITES, ENTRY_WRITES};
     use lumen_vm::bytecode::jit::{WordFn, WordGives::Kept};
     if f as usize == super::nf_array_push as NativeFn as usize {
-        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept });
+        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept, releases: false });
     }
     if f as usize == insert::map_set as NativeFn as usize {
-        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept });
+        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept, releases: false });
     }
     if f as usize == insert::set_add as NativeFn as usize {
-        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept });
+        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept, releases: false });
     }
     for (getter, call) in [(strong::map_size as NativeFn, word_size::<true> as unsafe extern "C" fn(_, _, _, _) -> _), (strong::set_size, word_size::<false>)] {
         if f as usize == getter as usize {
-            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number });
+            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number, releases: false });
         }
     }
     let call = match lookup::number(f)? {
@@ -81,7 +85,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
         lookup::WEAK_MAP_HAS => word_read::<{ lookup::WEAK_MAP_HAS }>,
         _ => word_read::<{ lookup::WEAK_SET_HAS }>,
     };
-    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept })
+    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false })
 }
 
 /// `ElemSpec::append` of arrays.
@@ -94,6 +98,7 @@ pub(crate) const APPEND: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::j
     gives: lumen_vm::bytecode::jit::WordGives::Kept,
     writes: crate::bytecode::shared::emit::layout::ELEMENT_WRITES,
     caches: &[],
+    releases: false,
 };
 
 /// `ElemSpec::get_key` of objects.
@@ -106,6 +111,7 @@ pub(crate) const GET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
     gives: lumen_vm::bytecode::jit::WordGives::Kept,
     writes: &[],
     caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
+    releases: false,
 };
 
 /// `ElemSpec::set_key` of objects.
@@ -118,6 +124,7 @@ pub(crate) const SET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
     gives: lumen_vm::bytecode::jit::WordGives::Kept,
     writes: crate::bytecode::shared::emit::layout::PROPERTY_WRITES,
     caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
+    releases: false,
 };
 
 /// The value the word `bits` names, whose count stays with the word's owner.
@@ -125,13 +132,13 @@ pub(crate) const SET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
 /// # Safety
 /// `bits` is the word of a live value.
 #[cfg(feature = "jit")]
-pub(super) unsafe fn borrowed(bits: u64) -> std::mem::ManuallyDrop<Value> {
+pub(crate) unsafe fn borrowed(bits: u64) -> std::mem::ManuallyDrop<Value> {
     std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(bits).into_value())
 }
 
 /// The word of `v`, which something else keeps, or the hole.
 #[cfg(feature = "jit")]
-pub(super) fn kept_word(v: Option<Value>) -> u64 {
+pub(crate) fn kept_word(v: Option<Value>) -> u64 {
     use lumen_vm::value::PackSpec;
     v.map_or(<crate::value::JsPack as PackSpec>::HOLE, |v| crate::value::PackedValue::pack(v).bits())
 }

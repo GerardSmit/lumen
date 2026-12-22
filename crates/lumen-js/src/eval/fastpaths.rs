@@ -119,7 +119,9 @@ pub(crate) struct LangCaches {
     /// `__ai_target` / `__ai_index` / `__ai_kind` on a stepped iterator (any shape).
     ai_slots: [SlotCache; 3],
     /// For-in own-key lists per shape: `(slot, key)` of every string-keyed named property.
-    for_in: RefCell<FastMap<u32, Rc<[(u32, Value)]>>>,
+    for_in: RefCell<FastMap<u32, Rc<Names>>>,
+    /// The same of the last few objects with a shape of their own, whose ids do not come back.
+    for_in_own: RefCell<std::collections::VecDeque<(u32, Rc<Names>)>>,
     /// A fresh RegExp object's property map (own `lastIndex` = 0).
     regexp_template: RefCell<Option<Props>>,
     /// Compiled programs by literal site: keyed by the chunk's source/flags name pointers
@@ -345,7 +347,7 @@ impl Interp {
             let t = self.lang.iter_template.borrow();
             if let Some((props, slots)) = &*t {
                 let mut props = props.clone();
-                if let Some(p) = props.entry_at_mut(slots[0] as usize) {
+                if let Some(mut p) = props.entry_at_mut(slots[0] as usize) {
                     p.set_value(arr.clone());
                 }
                 return Value::Obj(Object::new_with_parts(aip, props, Exotic::None));
@@ -368,7 +370,7 @@ impl Interp {
             (slot("__ai_target"), slot("__ai_index"), slot("__ai_kind"))
         {
             let mut props = b.props.clone();
-            if let Some(p) = props.entry_at_mut(t as usize) {
+            if let Some(mut p) = props.entry_at_mut(t as usize) {
                 p.set_value(Value::Undefined);
             }
             *self.lang.iter_template.borrow_mut() = Some((props, [t, i, k]));
@@ -469,7 +471,7 @@ impl Interp {
                 return false;
             };
             let b = it.borrow();
-            if b.props.shape() != tmpl.shape()
+            if b.props.shape_of_keys() != tmpl.shape_of_keys()
                 || !b.ic_plain.get()
                 || !matches!(b.exotic, Exotic::None)
                 || !matches!((&b.proto, self.iter_intrinsics()), (Some(p), Some((_, _, a)))
@@ -547,7 +549,7 @@ impl Interp {
             }
             cur = pb.proto.clone();
         }
-        if has_elements(&b.props) {
+        if !b.props.all_named() && has_elements(&b.props) {
             // Index keys first (ascending), then named keys: the reflection order, filtered.
             let mut out = Vec::new();
             for k in b.props.ordered_keys() {
@@ -581,10 +583,40 @@ impl Interp {
         plain.then_some(b)
     }
 
+    /// The keys that a for-in loop over `v` visits, in an array that is for such loops only, when `v` is
+    /// an ordinary object that inherits no enumerable property.
+    pub(crate) fn for_in_list(&mut self, v: &Value) -> Option<Value> {
+        let Value::Obj(o) = v else { return None };
+        let b = self.ordinary(o)?;
+        if !b.props.all_named() || b.props.is_noted() {
+            return None;
+        }
+        let mut above = b.proto.as_ref().map(Gc::as_ptr);
+        for _ in 0..16 {
+            let Some(p) = above else { break };
+            // SAFETY: the object below it holds it, and nothing here changes one.
+            let pb = unsafe { &*p }.try_borrow().ok()?;
+            let bare = pb.ic_plain.get() && matches!(pb.exotic, Exotic::None) && pb.props.all_named();
+            if !bare || pb.props.iter_named().any(|(k, prop)| prop.enumerable() && !Interp::is_sym_key(k) && !Interp::is_private_key(k)) {
+                return None;
+            }
+            above = pb.proto.as_ref().map(Gc::as_ptr);
+        }
+        if above.is_some() {
+            return None;
+        }
+        let names = self.names_of(&b)?;
+        drop(b);
+        Some(names.array.get_or_init(|| self.make_array_iter(names.list.iter().map(|(_, key)| key.clone()))).clone())
+    }
+
     /// The enumerable string-keyed named properties of `b` (no elements), in order, from the
-    /// per-shape `(slot, key)` list. `None` when a named key is an integer (it sorts first).
+    /// per-shape `(slot, key)` list.
     fn named_enum_keys(&self, b: &crate::value::Object) -> Option<Vec<Value>> {
-        let list = self.names_of(b)?;
+        let list = &self.names_of(b)?.list;
+        if !b.props.is_noted() {
+            return Some(list.iter().map(|(_, key)| key.clone()).collect());
+        }
         let mut out = Vec::with_capacity(list.len());
         for (slot, key) in list.iter() {
             if b.props.entry_at(*slot as usize)?.enumerable() {
@@ -595,40 +627,54 @@ impl Interp {
     }
 
     /// The slots and names of the string-keyed named properties of `b` in order, when all are
-    /// enumerable and none is an index.
+    /// enumerable.
     #[cfg(feature = "jit")]
-    pub(crate) fn shown_names(&self, b: &crate::value::Object) -> Option<Rc<[(u32, Value)]>> {
-        let list = self.names_of(b)?;
-        list.iter().all(|(slot, _)| b.props.entry_at(*slot as usize).is_some_and(|p| p.enumerable())).then_some(list)
+    pub(crate) fn shown_names(&self, b: &crate::value::Object) -> Option<Rc<Names>> {
+        let names = self.names_of(b)?;
+        let shown = |slot: u32| b.props.entry_at(slot as usize).is_some_and(|p| p.enumerable());
+        (!b.props.is_noted() || names.list.iter().all(|(slot, _)| shown(*slot))).then_some(names)
     }
 
-    fn names_of(&self, b: &crate::value::Object) -> Option<Rc<[(u32, Value)]>> {
-        let shape = b.props.shape();
-        Some({
-            let hit = self.lang.for_in.borrow().get(&shape).cloned();
-            match hit {
-                Some(l) => l,
-                None => {
-                    let mut l: Vec<(u32, Value)> = Vec::new();
-                    for (slot, (k, _)) in b.props.iter_named().enumerate() {
-                        if Interp::is_sym_key(k) || Interp::is_private_key(k) {
-                            continue;
-                        }
-                        if crate::value::canonical_index(k).is_some() {
-                            return None; // named integer keys sort first: generic order
-                        }
-                        l.push((slot as u32, Value::Str(crate::value::key_value(k))));
-                    }
-                    let l: Rc<[(u32, Value)]> = l.into();
-                    let mut m = self.lang.for_in.borrow_mut();
-                    if m.len() >= 1024 {
-                        m.clear();
-                    }
-                    m.insert(shape, l.clone());
-                    l
-                }
+    fn names_of(&self, b: &crate::value::Object) -> Option<Rc<Names>> {
+        const OWN: usize = 8;
+        let (shape, shared) = (b.props.shape_of_keys(), b.props.shape_is_shared());
+        let known = if shared {
+            self.lang.for_in.borrow().get(&shape).cloned()
+        } else {
+            self.lang.for_in_own.borrow().iter().find(|(id, _)| *id == shape).map(|(_, names)| names.clone())
+        };
+        if known.is_some() {
+            return known;
+        }
+        let mut numbered: Vec<(u32, (u32, Value))> = Vec::new();
+        let mut named: Vec<(u32, Value)> = Vec::new();
+        for (slot, (k, _)) in b.props.iter_named().enumerate() {
+            if Interp::is_sym_key(k) || Interp::is_private_key(k) {
+                continue;
             }
-        })
+            let entry = (slot as u32, Value::Str(crate::value::key_value(k)));
+            match crate::value::canonical_index(k) {
+                // The elements that are there too would have to go between these.
+                Some(_) if !b.props.all_named() => return None,
+                Some(n) => numbered.push((n, entry)),
+                None => named.push(entry),
+            }
+        }
+        numbered.sort_by_key(|(n, _)| *n);
+        let list: Rc<[(u32, Value)]> = numbered.into_iter().map(|(_, entry)| entry).chain(named).collect();
+        let names = Rc::new(Names { list, array: Default::default() });
+        if shared {
+            let mut all = self.lang.for_in.borrow_mut();
+            if all.len() >= 1024 {
+                all.clear();
+            }
+            all.insert(shape, names.clone());
+        } else {
+            let mut own = self.lang.for_in_own.borrow_mut();
+            own.truncate(OWN - 1);
+            own.push_front((shape, names.clone()));
+        }
+        Some(names)
     }
 
     /// CopyDataProperties(target, source, excluded) between ordinary objects, when all properties of
@@ -651,19 +697,16 @@ impl Interp {
             return false;
         }
         if tb.props.is_blank() {
-            let Some(copy) = sb.props.plain_copy(excluded, 0) else {
-                return false;
-            };
-            tb.props = copy;
-            return true;
+            return tb.props.fill_from(&sb.props, excluded);
         }
         excluded.is_empty() && sb.props.all_plain() && sb.props.iter_named().all(|(k, p)| tb.props.define_plain(k, &p.value()))
     }
 
-    /// A new ordinary object with room for `size` properties, or for a few when that is zero.
+    /// A new ordinary object made at the place `site` ([`Object::new_at`]) with room for `size`
+    /// properties, or for a few when that is zero.
     #[inline]
-    pub(crate) fn sized_object(&self, size: usize) -> Gc {
-        Object::new_with_capacity(Some(self.object_proto.clone()), size)
+    pub(crate) fn sized_object(&self, site: u8, size: usize) -> Gc {
+        Object::new_at(Some(self.object_proto.clone()), site, size)
     }
 
     /// What `{ ...from }` makes, with room for `more` properties after those. `None`: only the general
@@ -677,7 +720,7 @@ impl Interp {
                 }
                 Object::new_copy(self.object_proto.clone(), &b.props, more)
             }
-            Value::Undefined | Value::Null | Value::Bool(_) | Value::Num(_) => Some(self.sized_object(more)),
+            Value::Undefined | Value::Null | Value::Bool(_) | Value::Num(_) => Some(self.sized_object(0, more)),
             _ => None,
         }
     }
@@ -807,6 +850,14 @@ impl Interp {
 }
 
 /// Whether `props` holds any element (packed or dense-region entry).
+/// The names of the string-keyed named properties of the objects of one shape.
+pub(crate) struct Names {
+    /// The slot and the name of each, in the order of [[OwnPropertyKeys]].
+    pub(crate) list: Rc<[(u32, Value)]>,
+    /// The names in the array of [`Interp::for_in_list`].
+    array: std::cell::OnceCell<Value>,
+}
+
 fn has_elements(props: &Props) -> bool {
     props.get_index(0).is_some() || props.values().count() != props.iter_named().count()
 }

@@ -123,7 +123,7 @@ impl<L: Lang> Making<'_, L> {
                     let fields: Vec<L::Value> = r.fields.iter().map(|&f| self.value(lang, th, f)).collect();
                     let mut made = L::Value::default();
                     // SAFETY: these are what the fields hold.
-                    unsafe { r.of.make((lang as *mut L).cast(), fields.as_ptr().cast(), (&raw mut made).cast()) };
+                    unsafe { r.of.make((lang as *mut L).cast(), (fields.as_ptr().cast(), fields.len()), (&raw mut made).cast()) };
                     self.recs[k] = Some(made);
                 }
                 self.recs[k].clone().unwrap_or_default()
@@ -152,7 +152,7 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
     let r = &*r;
     let c = &*(*frame).interp;
     let (lang, th) = (&mut *c.lang, &mut *c.th);
-    (*miss).left(lang, th, &*(*frame).chunk);
+    (*miss).left(lang, th, &*(*frame).chunk, r.levels.first().map_or(0, |l| l.pc));
     let own = *th.frames.last().unwrap_unchecked();
     let base = own.base as usize;
     let depth = th.frames.len();

@@ -67,6 +67,20 @@ pub(super) fn install_map_methods(it: &mut Interp) {
     });
 }
 
+fn delete(i: &mut Interp, this: &Value, args: &[Value], kind: &str) -> Result<Value, Value> {
+    let ptr = coll_ptr_kind(i, this, Some(kind))?;
+    let key = canonicalize_map_key(arg(args, 0));
+    Ok(Value::Bool(i.map_data.get_mut(&ptr).is_some_and(|data| data.remove(&key))))
+}
+
+pub(crate) fn map_delete(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    delete(i, &this, args, "Map")
+}
+
+pub(crate) fn set_delete(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    delete(i, &this, args, "Set")
+}
+
 /// Map and Set share almost everything; `is_set` flips key/value handling and method names.
 pub(super) fn install_map_like(
     it: &mut Interp,
@@ -99,27 +113,7 @@ pub(super) fn install_map_like(
     it.def_method(&proto, "has", 1, has_fn);
     // Delete marks the matching entry with a tombstone (keeping its slot) so a concurrent forEach /
     // iterator sees stable positions; the entry is otherwise treated as absent everywhere.
-    let delete_fn: NativeFn = if is_set {
-        |i, this, a| {
-            let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
-            let key = canonicalize_map_key(arg(a, 0));
-            let mut removed = false;
-            if let Some(e) = i.map_data.get_mut(&ptr) {
-                removed = e.remove(&key);
-            }
-            Ok(Value::Bool(removed))
-        }
-    } else {
-        |i, this, a| {
-            let ptr = coll_ptr_kind(i, &this, Some("Map"))?;
-            let key = canonicalize_map_key(arg(a, 0));
-            let mut removed = false;
-            if let Some(e) = i.map_data.get_mut(&ptr) {
-                removed = e.remove(&key);
-            }
-            Ok(Value::Bool(removed))
-        }
-    };
+    let delete_fn: NativeFn = if is_set { set_delete } else { map_delete };
     it.def_method(&proto, "delete", 1, delete_fn);
     // clear/forEach/values/keys/entries/size are shared shapes but must brand-check the exact kind
     // (Set.prototype.clear rejects a Map and vice-versa), so select a kind-specific fn pointer.

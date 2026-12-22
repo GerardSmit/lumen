@@ -29,6 +29,13 @@ pub(in crate::bytecode) fn note_branch(cell: &Cell<Sample>, taken: bool) {
     }
 }
 
+/// A conditional jump with this sample went a way that may not have been counted yet.
+pub(super) fn note_new_way(cell: &Cell<Sample>, taken: bool) {
+    if cell.get() >> (u32::from(taken) << 2) & 15 == 0 {
+        note_branch(cell, taken);
+    }
+}
+
 /// The most that is told of how often a branch goes the same way in a row.
 const RUN: Sample = 7;
 
@@ -293,6 +300,57 @@ impl<L: Lang> Frozen<L> {
         }
         None
     }
+}
+
+impl<L: Lang> crate::bytecode::Proto<L> {
+    /// Native code left at `pc`: the interpreter is about to count how the loops around it are
+    /// left, but not how often they went on in native code.
+    pub(super) fn left_loops(&self, pc: usize) {
+        let pc = pc as u32;
+        for l in self.jit.leaving.get_or_init(|| self.leaving()) {
+            if l.head > pc || pc > l.back {
+                continue;
+            }
+            // One of several times that the loop was left is taken back.
+            let shift = u32::from(l.jumping) * 4;
+            if let Some(cell) = self.jit.feedback_cell(l.last as usize).filter(|c| c.get() >> shift & 15 > 1) {
+                cell.set(cell.get() - (1 << shift));
+            }
+        }
+    }
+
+    /// The conditional jumps that leave a loop, for each loop they leave.
+    fn leaving(&self) -> Box<[Leaving]> {
+        let insns = self.insns().collect::<Vec<_>>();
+        let mut all = Vec::new();
+        for &(back, i) in &insns {
+            let Some(head) = i.target(back).filter(|_| i.op() == Some(Op::JumpBack)) else { continue };
+            for &(at, i) in insns.iter().filter(|x| (head..=back).contains(&x.0)) {
+                if let Some(jumping) = leaves(at, i, head..=back) {
+                    all.push(Leaving { head: head as u32, back: back as u32, last: at as u32 + u32::from(i.len) - 1, jumping });
+                }
+            }
+        }
+        all.into()
+    }
+}
+
+/// A conditional jump that leaves a loop.
+pub(super) struct Leaving {
+    head: u32,
+    back: u32,
+    /// Its last word.
+    last: u32,
+    /// Whether it leaves by jumping.
+    jumping: bool,
+}
+
+/// Whether jumping is what leaves the loop at `body`, where one way of the conditional jump `insn`
+/// at `pc` does.
+pub(super) fn leaves(pc: usize, insn: Insn, body: std::ops::RangeInclusive<usize>) -> Option<bool> {
+    let target = insn.target(pc).filter(|_| counted(insn))?;
+    let (falling, jumping) = (!body.contains(&(pc + insn.len as usize)), !body.contains(&target));
+    (falling != jumping).then_some(jumping)
 }
 
 /// Whether `op` compiles to the same without feedback.

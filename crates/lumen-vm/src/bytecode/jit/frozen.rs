@@ -477,8 +477,11 @@ impl<L: Lang> Unit<L> {
                 Some(Op::Move) => of(i.b()),
                 Some(Op::GetUpval) => self.all[k].captured().and_then(|c| *c.words.get(i.b())?),
                 Some(Op::Call) => {
-                    if let Some(word) = of(i.a()) {
-                        self.settle(lang, (k, p), pc, pc + i.len as usize - 1, word);
+                    let last = pc + i.len as usize - 1;
+                    // A native may call its first argument.
+                    let walks = matches!(self.all[k].jit.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. }));
+                    for word in [of(i.a()), of(i.a() + 1).filter(|_| walks)].into_iter().flatten() {
+                        self.settle(lang, (k, p), pc, last, word);
                     }
                     None
                 }
@@ -488,6 +491,7 @@ impl<L: Lang> Unit<L> {
                     if let Some(by) = self.all[k].jit.maker_at(pc + i.len as usize - 1) {
                         lang.jit_look_maker(&mut self.view, by);
                     }
+                    lang.jit_look(&mut self.view, p, pc, &i, None);
                     None
                 }
                 _ => None,

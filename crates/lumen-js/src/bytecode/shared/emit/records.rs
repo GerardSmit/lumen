@@ -1,11 +1,13 @@
-//! What the shared JIT asks about the objects that object literals make.
+//! What the shared JIT asks about the objects and texts that native code makes.
 
-use super::mem::RECORD_WRITES;
-use super::TAG_OBJ;
+use super::layout::View;
+use super::mem::{RECORD_WRITES, TEXT_WRITES};
+use super::{TAG_OBJ, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
 use crate::bytecode::shared::Template;
-use crate::value::Value;
+use crate::value::{PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
+use lumen_codegen::{Block, FunctionBuilder, Value as IrValue};
 use lumen_vm::bytecode::jit::RecordKind;
 use lumen_vm::bytecode::Proto;
 
@@ -34,10 +36,19 @@ impl RecordKind for Literal {
         RECORD_WRITES
     }
 
-    unsafe fn make(&self, lang: *mut u8, values: *const u8, to: *mut u8) {
+    unsafe fn make(&self, lang: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
         let (i, t) = (&mut (*(lang as *mut JsLang)).0, &*self.0);
-        let values = std::slice::from_raw_parts(values.cast::<Value>(), t.keys.len());
+        let values = std::slice::from_raw_parts(values.cast::<Value>(), n);
         *to.cast::<Value>() = i.make_plain_object_templated(&t.props, &t.keys, values.iter().cloned());
+    }
+
+    unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
+        let (i, t) = (&mut (*(lang as *mut JsLang)).0, &*self.0);
+        handle_of(i.make_plain_object_templated(&t.props, &t.keys, given(words, moved)))
+    }
+
+    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
+        View::at(view).place_record(fb, pins, self.0 as usize, words, miss)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {
@@ -69,14 +80,84 @@ impl RecordKind for List {
         RECORD_WRITES
     }
 
-    unsafe fn make(&self, lang: *mut u8, values: *const u8, to: *mut u8) {
+    unsafe fn make(&self, lang: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
         let i = &mut (*(lang as *mut JsLang)).0;
-        *to.cast::<Value>() = crate::ir::runtime::list_of(i, std::slice::from_raw_parts(values.cast(), self.0));
+        *to.cast::<Value>() = crate::ir::runtime::list_of(i, std::slice::from_raw_parts(values.cast(), n));
+    }
+
+    unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
+        handle_of((*(lang as *mut JsLang)).0.make_array_iter(given(words, moved)))
+    }
+
+    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
+        View::at(view).place_list(fb, pins, words, miss)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {
         record_busy(lang)
     }
+}
+
+/// The text of texts, numbers and other values with a fixed text, one after another.
+pub(crate) struct Joined;
+
+impl RecordKind for Joined {
+    fn tag(&self) -> u8 {
+        TAG_STR
+    }
+
+    fn field(&self, _: *const u8, _: usize) -> Option<usize> {
+        None
+    }
+
+    fn alike(&self, other: &dyn RecordKind) -> bool {
+        (other as &dyn std::any::Any).is::<Joined>()
+    }
+
+    fn writes(&self) -> &'static [AliasClass] {
+        TEXT_WRITES
+    }
+
+    unsafe fn make(&self, lang: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
+        let values = std::slice::from_raw_parts(values.cast::<Value>(), n);
+        *to.cast::<Value>() = Value::Str((*lang.cast::<JsLang>()).joined(values));
+    }
+
+    unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
+        let l = &mut *lang.cast::<JsLang>();
+        let short = l.join_short(std::slice::from_raw_parts(words.as_ptr().cast::<PackedValue>(), words.len()).iter().map(PackedValue::get));
+        let given = given(words, moved);
+        let text = match short {
+            Some(text) => {
+                given.for_each(drop);
+                text
+            }
+            None => l.joined(&given.collect::<Vec<_>>()),
+        };
+        handle_of(Value::Str(text))
+    }
+
+    unsafe fn busy(&self, _: *mut u8) -> bool {
+        false
+    }
+}
+
+type Pins = Vec<std::rc::Rc<dyn std::any::Any>>;
+
+/// The values of `words`: those with their bit in `moved` take over its reference.
+///
+/// # Safety
+/// They are words of live values.
+pub(crate) unsafe fn given(words: &[u64], moved: u32) -> impl ExactSizeIterator<Item = Value> + '_ {
+    words.iter().enumerate().map(move |(k, &w)| {
+        let w = std::mem::ManuallyDrop::new(PackedValue::from_bits(w));
+        if moved >> k & 1 == 0 { w.unpack() } else { std::mem::ManuallyDrop::into_inner(w).into_value() }
+    })
+}
+
+/// The handle of the value `v`, with its reference.
+pub(crate) fn handle_of(v: Value) -> u64 {
+    std::mem::ManuallyDrop::new(PackedValue::pack(v)).payload()
 }
 
 /// Whether work waits that only the ordinary instruction that makes an object gets to.

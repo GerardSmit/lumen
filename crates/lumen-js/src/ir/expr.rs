@@ -1000,14 +1000,8 @@ impl Compiler<'_> {
         let on = self.reg();
         if let Some(names) = plain_keys(props) {
             // Every key is a plain name, so the object is made with all of its fields at once.
-            let items = self.b().regs(2 * names.len());
-            for (n, (name, p)) in names.iter().zip(props).enumerate() {
-                let PropDef::KeyValue { value, .. } = p else { unreachable!() };
-                let (key, src) = (items + 2 * n, items + 2 * n + 1);
-                self.constant(key, name.clone());
-                if is_anonymous_fn(value) { self.named(value, Some(name), src)?; } else { self.expr(value, src)?; }
-            }
-            self.emit(Op::New { dst: on, kind: OBJECT, items: (items..items + 2 * names.len()).collect() });
+            let items = self.fields(&names, props)?;
+            self.emit(Op::New { dst: on, kind: OBJECT, items });
             self.b().copy(dst, on);
             return Ok(());
         }
@@ -1087,6 +1081,21 @@ impl Compiler<'_> {
         if home.is_some() { self.scopes().pop(); }
         self.b().copy(dst, on);
         Ok(())
+    }
+
+    /// The keys `names` of `props`, each with its value behind it.
+    fn fields(&mut self, names: &[String], props: &[PropDef]) -> Res<Vec<Reg>> {
+        let items = self.b().regs(2 * names.len());
+        for (n, (name, p)) in names.iter().zip(props).enumerate() {
+            let PropDef::KeyValue { value, .. } = p else { unreachable!() };
+            let src = items + 2 * n + 1;
+            if is_anonymous_fn(value) { self.named(value, Some(name), src)?; } else { self.expr(value, src)?; }
+        }
+        // After the values, so that no branch in one of those is between the keys and the object.
+        for (n, name) in names.iter().enumerate() {
+            self.constant(items + 2 * n, name.clone());
+        }
+        Ok((items..items + 2 * names.len()).collect())
     }
 
     fn tagged(&mut self, tag: &Expr, quasis: &[(Option<String>, String)], subs: &[Expr], dst: Reg) -> Res {

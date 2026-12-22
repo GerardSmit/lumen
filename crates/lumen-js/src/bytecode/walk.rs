@@ -75,6 +75,8 @@ impl Walk {
 #[derive(Default)]
 pub(crate) struct Walks {
     of: Vec<Made>,
+    /// Where in `of` the walk is, by [`key`].
+    at: crate::fasthash::FastMap<(usize, u8), usize>,
     next: usize,
     sources: [[Option<Rc<Function>>; 2]; COUNT],
     append: Option<Value>,
@@ -97,6 +99,11 @@ struct Made {
     op: Walk,
     whole: bool,
     walk: Value,
+}
+
+/// What tells walks apart.
+fn key(callback: &Rc<Function>, op: Walk, whole: bool) -> (usize, u8) {
+    (Rc::as_ptr(callback) as usize, 2 * op as u8 + u8::from(whole))
 }
 
 /// The walks kept: a callback whose walk made room for another gets a new one.
@@ -131,22 +138,29 @@ pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, lef
         return Err(No::NotYet);
     }
     let func = match &c.borrow().call {
-        Callable::User(u) => u.func.clone(),
+        Callable::User(u) => {
+            if let Some(&at) = i.vm_shared.walks.at.get(&key(&u.func, op, whole)) {
+                return Ok(i.vm_shared.walks.of[at].walk.clone());
+            }
+            u.func.clone()
+        }
         _ => return Err(No::Never),
     };
-    if let Some(m) = i.vm_shared.walks.of.iter().find(|m| m.op == op && m.whole == whole && Rc::ptr_eq(&m.callback, &func)) {
-        return Ok(m.walk.clone());
-    }
     let walk = make(i, op, whole).ok_or(No::Never)?;
     let made = Made { callback: func, op, whole, walk: walk.clone() };
     let walks = &mut i.vm_shared.walks;
-    if walks.of.len() < KEPT {
+    let name = key(&made.callback, op, whole);
+    let at = if walks.of.len() < KEPT {
         walks.of.push(made);
+        walks.of.len() - 1
     } else {
         let at = walks.next % KEPT;
         walks.next = at + 1;
-        drop(std::mem::replace(&mut walks.of[at], made));
-    }
+        let old = std::mem::replace(&mut walks.of[at], made);
+        walks.at.remove(&key(&old.callback, old.op, old.whole));
+        at
+    };
+    walks.at.insert(name, at);
     Ok(walk)
 }
 

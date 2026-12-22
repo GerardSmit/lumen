@@ -845,7 +845,7 @@ pub(super) fn land<L: Lang>(
     stop: usize,
 ) -> Result<(), (L::Value, bool)> {
     let mut again = 0;
-    let mut out = jit::left(lang, th, jf, word, None, &mut again);
+    let mut out = jit::left(lang, th, jf, word, (None, stop), &mut again);
     if again != 0 {
         th.nest += 1;
         out = jit::run(lang, th, again);

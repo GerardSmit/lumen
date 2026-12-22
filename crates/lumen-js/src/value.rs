@@ -35,6 +35,9 @@ pub(crate) const GC_WEAK_OFFSET: usize = ObjCell::WEAK_OFFSET;
 /// The borrow state's offset (a `u16`: 0 free, [`BORROW_MUT`] mutably borrowed, else the
 /// number of shared borrows).
 pub(crate) const GC_BORROW_OFFSET: usize = ObjCell::BORROW_OFFSET;
+/// The offset of the property slots in the box of an object that has them there.
+#[cfg(feature = "jit")]
+pub(crate) const GC_SLOTS_OFFSET: usize = heap::INLINE_OFF;
 // The JIT's generated code bakes these in.
 const _: () = assert!(GC_STRONG_OFFSET == 0 && GC_WEAK_OFFSET == 4 && GC_BORROW_OFFSET == 6);
 const _: () = assert!(GC_VALUE_OFFSET == 8);
@@ -52,8 +55,7 @@ fn gc_alloc(state: &GcState, obj: Object, class: heap::SlotClass) -> Gc {
         if class != heap::SlotClass::Plain {
             (*(*p).as_ptr())
                 .props
-                .entries
-                .move_to_inline(heap::inline_props(p), class.inline_cap());
+                .settle_in_box(heap::inline_cells(p), class.inline_cells());
         }
         Gc::from_raw(p)
     }
@@ -148,7 +150,7 @@ unsafe fn fn_pair_release(p: *mut GcBox) {
     }
     let f = if is_fn { p } else { q };
     let cut = match (*f).try_borrow_mut() {
-        Ok(mut fb) => fb.props.get_mut("prototype").map(|pr| pr.take_value()),
+        Ok(mut fb) => fb.props.get_mut("prototype").map(|mut pr| pr.take_value()),
         Err(_) => None,
     };
     // Dropping the prototype frees it, and its `constructor` then frees the function.
@@ -243,7 +245,8 @@ pub(crate) const PACK_OBJ: u64 = 0xfff9_0000_0000_0000;
 
 lumen_vm::pack_spec! {
     /// The NaN-box tag table of [`Value`].
-    pub(crate) enum JsPack for Value {
+    #[doc(hidden)]
+    pub enum JsPack for Value {
         hole: PACK_EMPTY,
         immediates: {
             Undefined = 0 => PACK_UNDEFINED,
@@ -296,13 +299,10 @@ pub(crate) struct PropRef<'a>(
 );
 
 impl<'a> PropRef<'a> {
+    /// What lies in a map that is borrowed as long.
     #[inline(always)]
-    pub(crate) fn of(p: &'a Property) -> PropRef<'a> {
-        // SAFETY: a bitwise copy that is never dropped, borrowed no longer than `p`.
-        PropRef(
-            std::mem::ManuallyDrop::new(unsafe { std::ptr::read(p) }),
-            std::marker::PhantomData,
-        )
+    fn of(p: std::mem::ManuallyDrop<Property>) -> PropRef<'a> {
+        PropRef(p, std::marker::PhantomData)
     }
 
     /// The plain data element held in packed word `w`.
@@ -312,7 +312,7 @@ impl<'a> PropRef<'a> {
             std::mem::ManuallyDrop::new(Property {
                 // SAFETY: a bitwise copy that is never dropped, borrowed no longer than `w`.
                 packed: unsafe { PackedValue::from_bits(w.bits()) },
-                meta: PROP_PLAIN,
+                meta: Attributes(PROP_PLAIN),
             }),
             std::marker::PhantomData,
         )
@@ -677,22 +677,84 @@ pub(crate) const EXOTIC_SLOT: &str = "#\u{0}exotic";
 const _: () = assert!(!std::mem::needs_drop::<Exotic>());
 
 /// 72 bytes (96 allocated with the `Rc<RefCell<_>>` header).
+#[repr(C)]
 pub struct Object {
-    pub(crate) proto: Option<Gc>,
-    pub(crate) props: Props,
     pub(crate) call: Callable,
-    pub(crate) exotic: Exotic,
-    pub(crate) extensible: bool,
+    pub(crate) proto: Option<Gc>,
     /// `false` for objects whose behavior lives in an interpreter side table — proxies, typed
     /// arrays, module namespaces — which the `exotic` tag can't reveal. Inline property/element
     /// caches check this byte on the receiver and take the checked path when clear, so ONE proxy
     /// existing somewhere doesn't disable the caches for every plain object in the program.
     pub(crate) ic_plain: Cell<bool>,
+    pub(crate) exotic: Exotic,
+    pub(crate) extensible: bool,
     /// The construct-time prototype handed to instances (`F.prototype`), cached for `new`.
     pub(crate) is_constructor: bool,
     /// The collector's scratch word (see [`lumen_vm::heap::GcScratch`]), kept in the padding
     /// after the flag bytes rather than in the box header.
     gc_internal: lumen_vm::heap::GcScratch,
+    /// Last, with the shape and the entries at its end: what a property read needs lies next to
+    /// the inline slots behind the object.
+    pub(crate) props: Props,
+}
+
+/// What native code writes to make an object like the one kept here, but for its values.
+#[cfg(feature = "jit")]
+pub(crate) struct Specimen {
+    /// The words of the box up to its values.
+    pub(crate) head: Vec<BoxWord>,
+    /// How many of them are the box and the object, without its slots.
+    pub(crate) object: usize,
+    pub(crate) slots: lumen_vm::heap::SlotSource,
+    /// The object keeps its shape and its prototype.
+    pub(crate) made: Gc,
+}
+
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BoxWord {
+    /// The same in every such object.
+    Same(u64),
+    /// The address of what is so many bytes into the box.
+    Within(usize),
+}
+
+#[cfg(feature = "jit")]
+impl Specimen {
+    /// The objects of `make`, whose values start `head` bytes into their boxes; `None` when two of them
+    /// differ in anything else.
+    fn of(make: impl Fn() -> Gc, head: usize) -> Option<Specimen> {
+        let (a, b) = (make(), make());
+        let words = |o: &Gc| {
+            let at = Gc::as_ptr(o).cast::<u64>();
+            // SAFETY: the box is that long. What it pads its fields with may be anything.
+            (0..head / 8).map(|k| unsafe { at.add(k).read_volatile() }).collect::<Vec<_>>()
+        };
+        let from = |o: &Gc, w: u64| (w as usize).wrapping_sub(Gc::as_ptr(o) as usize);
+        let head = words(&a).into_iter().zip(words(&b)).map(|(x, y)| match (from(&a, x), from(&b, y)) {
+            _ if x == y => Some(BoxWord::Same(x)),
+            (at, other) if at == other && at <= heap::BOX_MAX => Some(BoxWord::Within(at)),
+            _ => None,
+        });
+        let head = head.collect::<Option<Vec<_>>>()?;
+        Some(Specimen { head, object: heap::INLINE_OFF / 8, slots: Gc::slot_source(&a), made: a })
+    }
+
+    /// Objects of `template`. The values are in its slots.
+    pub(crate) fn of_record(proto: &Gc, template: &Props) -> Option<Specimen> {
+        let n = template.named_len();
+        if !template.fast_template(heap::INLINE_PROPS_MAX) {
+            return None;
+        }
+        let make = || Object::alloc_from_template_iter(template, Some(proto.clone()), (0..n).map(|_| Value::Undefined));
+        Self::of(make, heap::INLINE_OFF)
+    }
+
+    /// Arrays of `n` elements that are in the box.
+    pub(crate) fn of_list(proto: &Gc, n: usize) -> Option<Specimen> {
+        let make = || Object::alloc_array_iter(Some(proto.clone()), (0..n).map(|_| Value::Undefined));
+        if n == 0 || n > heap::ARRAY_SLOTS_MAX { None } else { Self::of(make, heap::ARRAY_ELEMENTS) }
+    }
 }
 
 impl Object {
@@ -826,16 +888,29 @@ impl Object {
     /// chunks derive a conservative straight-line field count, replacing the usual 1 → 2 → 4
     /// growth sequence with one exact allocation. The hint lives on shared code, not instances.
     ///
-    /// Up to [`heap::INLINE_PROPS`] properties live in slots trailing the object's own box
+    /// Up to [`heap::INLINE_PROPS_MAX`] properties live in slots trailing the object's own box
     /// (one allocation per small object, and its fields on the object's cache lines).
     #[inline]
     pub(crate) fn new_with_capacity(proto: Option<Gc>, property_capacity: usize) -> Gc {
-        if property_capacity <= heap::INLINE_PROPS_WIDE {
+        if property_capacity <= heap::INLINE_PROPS_MAX {
             let class = heap::SlotClass::inline_for(property_capacity);
             Self::alloc_in(proto, Props::new(), Exotic::None, class)
         } else {
             Self::new_with_parts(proto, Props::with_capacity(property_capacity), Exotic::None)
         }
+    }
+
+    /// An empty object made at the place that the number `site` stands for, zero for none: with room for
+    /// `size` properties or as many as its objects got to need (see [`heap::Rooms`]).
+    #[inline]
+    pub(crate) fn new_at(proto: Option<Gc>, site: u8, size: usize) -> Gc {
+        let room = with_gc_state(|state| state.rooms.take(site, size));
+        if room > heap::INLINE_PROPS_MAX {
+            return Self::new_with_capacity(proto, room);
+        }
+        let o = Self::alloc_in(proto, Props::new(), Exotic::None, heap::SlotClass::inline_for(room));
+        o.borrow().props.set_site(site);
+        o
     }
 
     /// A plain-data object instantiated from a compiler-proved literal template (see
@@ -846,11 +921,11 @@ impl Object {
     where
         I: ExactSizeIterator<Item = Value>,
     {
-        if template.fast_template(heap::INLINE_PROPS_WIDE) && values.len() == template.entries.len()
+        if template.fast_template(heap::INLINE_PROPS_MAX) && values.len() == template.entries.len()
         {
             return Self::alloc_from_template_iter(template, proto, values);
         }
-        if values.len() <= heap::INLINE_PROPS && template.can_instantiate_inline() {
+        if values.len() <= heap::INLINE_PROPS_MAX && template.can_instantiate_inline() {
             let obj = Self::alloc_in(
                 proto,
                 template.instantiate_shell(),
@@ -867,20 +942,23 @@ impl Object {
     /// An object with the properties of `from`, and room for `more` after them. `None` unless they are
     /// all plain data properties under names.
     pub(crate) fn new_copy(proto: Gc, from: &Props, more: usize) -> Option<Gc> {
-        if from.named_len() + more > heap::INLINE_PROPS_WIDE {
-            return Some(Self::new_with_parts(Some(proto), from.plain_copy::<&str>(&[], more)?, Exotic::None));
-        }
         if !from.all_plain() {
             return None;
         }
-        let mut props = from.plain_shell();
-        let class = heap::SlotClass::inline_for(from.named_len() + more);
-        // SAFETY: the class has the slots that are written, and the vector over them stays in this box.
+        let room = from.named_len() + more;
+        if from.named_len() == 0 {
+            return Some(Self::new_with_capacity(Some(proto), more));
+        }
+        if room > heap::INLINE_PROPS_MAX {
+            let mut props = Props::with_capacity(room);
+            props.fill_from::<&str>(from, &[]);
+            return Some(Self::new_with_parts(Some(proto), props, Exotic::None));
+        }
+        let class = heap::SlotClass::inline_for(room);
+        // SAFETY: the class has the cells that are written, and the entries over them stay in this box.
         with_gc_state(|state| unsafe {
             let p = state.heap.alloc(class as usize);
-            let slots = heap::inline_props(p);
-            let count = from.write_plain(slots);
-            props.entries = props::EntryVec::inline_raw(slots, count, class.inline_cap());
+            let props = from.copy_inline_raw(heap::inline_cells(p), class.inline_cells());
             p.write(ObjCell::new(Object {
                 proto: Some(proto),
                 props,
@@ -894,42 +972,6 @@ impl Object {
             Some(Gc::from_raw(p))
         })
     }
-
-    /// Allocate the usual plain object, with four unboxed numbers in the smallest
-    /// inline class which can hold them. There are no descriptor or sidecar allocations.
-    #[cfg(feature = "embed")]
-    #[inline]
-    pub(crate) fn new_float_record(
-        proto: Gc,
-        template: &Props,
-        values: [f64; lumen_vm::table::entry_vec::RECORD_SLOTS],
-    ) -> Gc {
-        use lumen_vm::table::entry_vec::InlineRecord;
-        const SLOTS: usize = size_of::<InlineRecord>().div_ceil(size_of::<Property>());
-        const _: () = assert!(align_of::<Property>() >= align_of::<InlineRecord>() && SLOTS <= heap::INLINE_PROPS);
-        debug_assert!(template.float_template(template.entries.len()));
-        let words = values.map(lumen_vm::value::num_word);
-        let mut props = template.instantiate_shell();
-        let class = heap::SlotClass::inline_for(SLOTS);
-        // SAFETY: this class has at least SLOTS aligned properties after the cell. The
-        // vector stays in this box. The words are numbers and have no destructor.
-        with_gc_state(|state| unsafe {
-            let p = state.heap.alloc(class as usize);
-            props.entries = props::EntryVec::inline_record(heap::inline_props(p), words);
-            p.write(ObjCell::new(Object {
-                proto: Some(proto),
-                props,
-                call: Callable::None,
-                exotic: Exotic::None,
-                extensible: true,
-                ic_plain: Cell::new(true),
-                is_constructor: false,
-                gc_internal: lumen_vm::heap::GcScratch::new(),
-            }));
-            Gc::from_raw(p)
-        })
-    }
-
     /// **Fast allocation entry (JIT-callable).** A plain-data object instantiated from a
     /// literal / constructor template: `template`'s shape, `proto`, and the `n` values at `vals`
     /// as its writable/enumerable/configurable data properties, in shape order — one slab pop
@@ -940,7 +982,7 @@ impl Object {
     /// overwrite them without dropping, or forget them).
     ///
     /// # Safety
-    /// `template.fast_template(heap::INLINE_PROPS_WIDE)` must hold (check it once, when the
+    /// `template.fast_template(heap::INLINE_PROPS_MAX)` must hold (check it once, when the
     /// template is created or the site is compiled — a template never changes after that), `n`
     /// must equal the template's entry count, and `vals` must point at `n` initialized values.
     /// Must run on the thread that owns the current heap state, like every allocation.
@@ -952,7 +994,7 @@ impl Object {
         vals: *mut Value,
         n: usize,
     ) -> Gc {
-        debug_assert!(template.fast_template(heap::INLINE_PROPS_WIDE));
+        debug_assert!(template.fast_template(heap::INLINE_PROPS_MAX));
         debug_assert_eq!(n, template.entries.len());
         Self::alloc_from_template_iter(template, proto, (0..n).map(|k| std::ptr::read(vals.add(k))))
     }
@@ -965,26 +1007,23 @@ impl Object {
         I: ExactSizeIterator<Item = Value>,
     {
         let n = template.entries.len();
-        assert!(template.fast_template(heap::INLINE_PROPS_WIDE) && values.len() == n);
-        let class = heap::SlotClass::inline_for(n);
+        assert!(template.fast_template(heap::INLINE_PROPS_MAX) && values.len() == n);
         with_gc_state(|state| unsafe {
+            let class = heap::SlotClass::inline_for(state.rooms.take(template.site(), n));
             let p = state.heap.alloc(class as usize);
-            let slots = heap::inline_props(p);
+            let slots = heap::inline_cells(p);
             // Values first (moved in, no refcount traffic), then the header over them. A
             // panicking iterator could only leak the slot, never expose a half-built box: the
             // slot is not marked in use (weak word) until the header write.
             let mut k = 0;
             for v in values.take(n) {
-                slots.add(k).write(Property {
-                    packed: PackedValue::pack(v),
-                    meta: PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE,
-                });
+                slots.add(k).write(PackedValue::pack(v));
                 k += 1;
             }
             debug_assert_eq!(k, n);
             p.write(ObjCell::new(Object {
                 proto,
-                props: template.instantiate_inline_raw(slots, k, class.inline_cap()),
+                props: template.instantiate_inline_raw(slots, k, class.inline_cells()),
                 call: Callable::None,
                 exotic: Exotic::None,
                 extensible: true,
@@ -1021,8 +1060,9 @@ impl Object {
         with_gc_state(|state| unsafe {
             let class = heap::SlotClass::array_for(len);
             let p = state.heap.alloc(class as usize);
-            let named = heap::inline_props(p);
-            named.write(array_length(len));
+            let named = heap::inline_cells(p);
+            named.write(PackedValue::pack(Value::Num(len as f64)));
+            named.add(heap::ARRAY_CELLS - 1).cast::<Attributes>().write(Attributes(PROP_WRITABLE));
             let elems = props::DenseStorage::write_in_box(
                 heap::inline_dense(p),
                 class.array_slots(),
@@ -1030,7 +1070,7 @@ impl Object {
             );
             p.write(ObjCell::new(Object {
                 proto,
-                props: Props::array_inline_raw(shape, named, heap::ARRAY_NAMED, elems),
+                props: Props::array_inline_raw(shape, named, heap::ARRAY_CELLS, elems),
                 call: Callable::None,
                 exotic: Exotic::Array,
                 extensible: true,
@@ -1188,20 +1228,17 @@ impl Object {
     /// inline slots — e.g. a RegExp's `lastIndex` — instead of cloning an entry buffer.
     #[inline]
     pub(crate) fn new_inline_copy(proto: Option<Gc>, template: &Props) -> Gc {
-        let n = template.entries.len();
-        if n > heap::INLINE_PROPS || !template.can_instantiate_inline() {
+        let cells = template.entries.len() << template.entries.is_noted() as u32;
+        if cells > heap::INLINE_PROPS_MAX || !template.can_instantiate_inline() {
             return Self::new_with_parts(proto, template.clone(), Exotic::None);
         }
         let obj = Self::alloc_in(
             proto,
             template.instantiate_shell(),
             Exotic::None,
-            heap::SlotClass::inline_for(n),
+            heap::SlotClass::inline_for(cells),
         );
-        obj.borrow_mut()
-            .props
-            .entries
-            .extend_exact(template.entries.iter().cloned());
+        obj.borrow_mut().props.fill_like(template);
         obj
     }
 
@@ -1275,6 +1312,7 @@ pub(crate) struct GcState {
     /// The object-shape transition tree for this heap (see [`props::ShapeTable`]): objects flow
     /// between the driver and its coroutine workers, so their shapes must resolve on either.
     pub(in crate::value) shapes: RefCell<props::ShapeTable>,
+    pub(in crate::value) rooms: heap::Rooms,
     /// See [`scope_epoch`]. Lives here, not in its own thread-local, because coroutine workers
     /// run on their driver's heap state.
     scope_epoch: Cell<u64>,
@@ -1302,6 +1340,7 @@ impl GcState {
             lazy_fns_next: Cell::new(LAZY_FNS_PRUNE_MIN),
             body_bytes_since_flush: Cell::new(0),
             shapes: RefCell::new(props::ShapeTable::new()),
+            rooms: heap::Rooms::new(),
             scope_epoch: Cell::new(0),
             scope_serial: Cell::new(0),
         })
@@ -1769,13 +1808,37 @@ pub enum TaIndex {
     Ordinary,
 }
 
-/// A property descriptor. A data property uses `value`/`writable`; an accessor uses the boxed
-/// getter/setter pair. The low bits of `meta` hold the four descriptor flags; its aligned upper
-/// bits point to an accessor pair only for accessor properties. Thus ordinary properties are 32
-/// bytes and allocate no metadata.
+/// A property descriptor: the value of a data property, and the attributes. A map keeps the two apart
+/// (see [`lumen_vm::table::EntryVec`]).
+#[derive(Clone)]
 pub struct Property {
     packed: PackedValue,
-    meta: usize,
+    meta: Attributes,
+}
+
+/// What a property is besides its value. The low bits hold the four descriptor flags; the aligned
+/// upper bits point to an accessor pair only for accessor properties.
+pub struct Attributes(usize);
+
+impl lumen_vm::table::entry_vec::Entry for Property {
+    type Word = PackedValue;
+    type Note = Attributes;
+    #[inline(always)]
+    fn usual() -> Attributes {
+        Attributes(PROP_PLAIN)
+    }
+    #[inline(always)]
+    fn is_usual(note: &Attributes) -> bool {
+        note.0 == PROP_PLAIN
+    }
+    #[inline(always)]
+    fn parts(self) -> (PackedValue, Attributes) {
+        (self.packed, self.meta)
+    }
+    #[inline(always)]
+    fn of(packed: PackedValue, meta: Attributes) -> Property {
+        Property { packed, meta }
+    }
 }
 
 /// The boxed getter/setter pair of an accessor property, shared copy-on-write by the clones of
@@ -1811,32 +1874,25 @@ pub(crate) const PROP_FLAG_MASK: usize = 15;
 /// A writable, enumerable, configurable data property (what every packed element is).
 pub(crate) const PROP_PLAIN: usize = PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE;
 
-impl Clone for Property {
+impl Clone for Attributes {
     #[inline]
     fn clone(&self) -> Self {
-        let flags = self.meta & PROP_FLAG_MASK;
-        let ptr = self.meta & !PROP_FLAG_MASK;
-        let meta = if ptr == 0 {
-            flags
-        } else {
+        let ptr = self.0 & !PROP_FLAG_MASK;
+        if ptr != 0 {
             // Share the box: one more owner, and this owner's references (see `Accessors`).
             let acc = unsafe { &*(ptr as *const Accessors) };
             acc.owners.set(acc.owners.get() + 1);
             std::mem::forget(acc.get.clone());
             std::mem::forget(acc.set.clone());
-            self.meta
-        };
-        Property {
-            packed: self.packed.clone(),
-            meta,
         }
+        Attributes(self.0)
     }
 }
 
-impl Drop for Property {
+impl Drop for Attributes {
     #[inline(always)]
     fn drop(&mut self) {
-        let ptr = self.meta & !PROP_FLAG_MASK;
+        let ptr = self.0 & !PROP_FLAG_MASK;
         if ptr != 0 {
             // A closure's shared template accessors: leave the box inline (see `Accessors`).
             let acc = unsafe { &*(ptr as *const Accessors) };
@@ -1880,7 +1936,7 @@ impl Property {
         let meta = ((writable as usize) * PROP_WRITABLE) | ((enumerable as usize) * PROP_ENUMERABLE) | ((configurable as usize) * PROP_CONFIGURABLE);
         Property {
             packed: PackedValue::pack(value),
-            meta,
+            meta: Attributes(meta),
         }
     }
     /// An accessor property (`accessor: true`, value `Undefined`, not writable).
@@ -1894,17 +1950,17 @@ impl Property {
         let ptr = Accessors::boxed(get, set);
         Property {
             packed: PackedValue::pack(Value::Undefined),
-            meta: ptr | flags,
+            meta: Attributes(ptr | flags),
         }
     }
     #[inline]
     fn accessors(&self) -> Option<&Accessors> {
-        let ptr = self.meta & !PROP_FLAG_MASK;
+        let ptr = self.meta.0 & !PROP_FLAG_MASK;
         (ptr != 0).then(|| unsafe { &*(ptr as *const Accessors) })
     }
     #[inline]
     fn accessors_mut(&mut self) -> Option<&mut Accessors> {
-        let ptr = self.meta & !PROP_FLAG_MASK;
+        let ptr = self.meta.0 & !PROP_FLAG_MASK;
         if ptr == 0 {
             return None;
         }
@@ -1913,32 +1969,32 @@ impl Property {
             // Copy on write: detach this property from the shared box.
             let own = Accessors::boxed(acc.get.clone(), acc.set.clone());
             unsafe { drop_accessors(ptr) };
-            self.meta = own | (self.meta & PROP_FLAG_MASK);
+            self.meta.0 = own | (self.meta.0 & PROP_FLAG_MASK);
         }
-        let ptr = self.meta & !PROP_FLAG_MASK;
+        let ptr = self.meta.0 & !PROP_FLAG_MASK;
         Some(unsafe { &mut *(ptr as *mut Accessors) })
     }
     #[inline]
     pub(crate) fn accessor(&self) -> bool {
-        self.meta & PROP_ACCESSOR != 0
+        self.meta.0 & PROP_ACCESSOR != 0
     }
     #[inline]
     pub(crate) fn writable(&self) -> bool {
-        self.meta & PROP_WRITABLE != 0
+        self.meta.0 & PROP_WRITABLE != 0
     }
     #[inline]
     pub(crate) fn enumerable(&self) -> bool {
-        self.meta & PROP_ENUMERABLE != 0
+        self.meta.0 & PROP_ENUMERABLE != 0
     }
     #[inline]
     pub(crate) fn configurable(&self) -> bool {
-        self.meta & PROP_CONFIGURABLE != 0
+        self.meta.0 & PROP_CONFIGURABLE != 0
     }
     fn set_flag(&mut self, flag: usize, value: bool) {
         if value {
-            self.meta |= flag;
+            self.meta.0 |= flag;
         } else {
-            self.meta &= !flag;
+            self.meta.0 &= !flag;
         }
     }
     pub(crate) fn set_accessor(&mut self, value: bool) {
@@ -1956,8 +2012,8 @@ impl Property {
     pub(crate) fn set_configurable(&mut self, value: bool) {
         self.set_flag(PROP_CONFIGURABLE, value);
     }
-    pub(crate) fn into_value(mut self) -> Value {
-        self.take_value()
+    pub(crate) fn into_value(self) -> Value {
+        self.packed.into_value()
     }
     #[inline]
     pub(crate) fn value(&self) -> Value {
@@ -1986,12 +2042,10 @@ impl Property {
     /// back when it needs its descriptor bits.
     #[inline]
     pub(crate) fn into_elem(self) -> Result<PackedValue, Property> {
-        if self.meta != PROP_PLAIN {
+        if self.meta.0 != PROP_PLAIN {
             return Err(self);
         }
-        let me = std::mem::ManuallyDrop::new(self);
-        // SAFETY: the word's handle moves out of the forgotten property.
-        Ok(unsafe { PackedValue::from_bits(me.packed.bits()) })
+        Ok(self.packed)
     }
 
     /// The plain data property for packed element word `w`.
@@ -1999,16 +2053,8 @@ impl Property {
     pub(crate) fn from_elem(w: PackedValue) -> Property {
         Property {
             packed: w,
-            meta: PROP_PLAIN,
+            meta: Attributes(PROP_PLAIN),
         }
-    }
-    /// Overwrite a data property that holds a number with the number `n` (no drop needed).
-    #[inline]
-    #[cfg(any(test, feature = "compiler"))]
-    pub(crate) fn set_num_over_num(&mut self, n: f64) {
-        debug_assert!(self.packed.as_num().is_some() && !n.is_nan());
-        // SAFETY: a non-NaN number word holds no handle.
-        self.packed = unsafe { PackedValue::from_bits(n.to_bits()) };
     }
     #[inline]
     pub(crate) fn set_value(&mut self, value: Value) {
@@ -2035,24 +2081,24 @@ impl Property {
         if let Some(a) = self.accessors_mut() {
             a.get = g;
         } else if let Some(g) = g {
-            let flags = self.meta & PROP_FLAG_MASK;
-            self.meta = Accessors::boxed(Some(g), None) | flags;
+            let flags = self.meta.0 & PROP_FLAG_MASK;
+            self.meta.0 = Accessors::boxed(Some(g), None) | flags;
         }
     }
     pub(crate) fn set_setter(&mut self, s: Option<Value>) {
         if let Some(a) = self.accessors_mut() {
             a.set = s;
         } else if let Some(s) = s {
-            let flags = self.meta & PROP_FLAG_MASK;
-            self.meta = Accessors::boxed(None, Some(s)) | flags;
+            let flags = self.meta.0 & PROP_FLAG_MASK;
+            self.meta.0 = Accessors::boxed(None, Some(s)) | flags;
         }
     }
     /// Drop the accessor pair (used when a define converts an accessor back to a data property).
     pub(crate) fn clear_accessors(&mut self) {
-        let ptr = self.meta & !PROP_FLAG_MASK;
+        let ptr = self.meta.0 & !PROP_FLAG_MASK;
         if ptr != 0 {
             unsafe { drop_accessors(ptr) };
-            self.meta &= PROP_FLAG_MASK;
+            self.meta.0 &= PROP_FLAG_MASK;
         }
     }
     /// A default plain data property: writable, enumerable, configurable.
@@ -2080,7 +2126,9 @@ pub(crate) fn shape_count() -> usize {
     shape_table_census().shapes
 }
 #[cfg(feature = "jit")]
-pub(crate) use props::{JIT_SHAPE_ODD, MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, jit_props_layout, jit_shared_shape, proto_epoch_addr};
+pub(crate) use props::{MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, jit_props_layout, jit_shared_shape, proto_epoch_addr};
+#[cfg(feature = "jit")]
+pub(crate) use props::{SHAPE_ODD, SHAPE_PLACE, slot_in_box};
 pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).
@@ -2111,15 +2159,6 @@ pub fn set_data(obj: &Gc, key: &str, value: Value) {
 pub fn set_builtin(obj: &Gc, key: &str, value: Value) {
     obj.borrow_mut().props.insert(key, Property::builtin(value));
 }
-
-// ----- layout facts for the JIT's inline reads (`bytecode::shared::emit::layout`) ------------
-
-/// Byte offset of a [`Property`]'s NaN-boxed value word.
-#[cfg(feature = "jit")]
-pub(crate) const PROPERTY_PACKED_OFFSET: usize = std::mem::offset_of!(Property, packed);
-/// Byte offset of a [`Property`]'s flag / accessor-pointer word.
-#[cfg(feature = "jit")]
-pub(crate) const PROPERTY_META_OFFSET: usize = std::mem::offset_of!(Property, meta);
 
 /// An Array's own `length` data property (writable, non-enumerable, non-configurable).
 #[inline]

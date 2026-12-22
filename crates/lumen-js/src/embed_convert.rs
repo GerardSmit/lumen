@@ -49,7 +49,7 @@ use lumen_bind::{
 };
 use lumen_common::buffer::{ByteStore, Snapshot, StoreSlot};
 use lumen_common::native::{Data, NativeError};
-use lumen_vm::table::{entry_vec::RECORD_SLOTS, record};
+use lumen_vm::table::record;
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -2008,16 +2008,16 @@ impl RecordHost for JsHost {
             return None;
         }
         let props = &b.props;
-        let len = props.field_count();
+        let len = props.named_len();
         if defaults.is_none() && len < N {
             return None;
         }
         let cache = &cx.interp().record_fields;
-        let result = cache.records.gather(
+        cache.records.gather(
             record::Source {
-                shape: Some(u64::from(props.shape())),
+                shape: Some(u64::from(props.shape_of_keys())),
                 len,
-                packed: props.packed_record(),
+                packed: true,
             },
             names,
             |name| props.slot_of(name.camel).filter(|&s| s < len),
@@ -2046,15 +2046,8 @@ impl RecordHost for JsHost {
                 }
                 Some(values)
             },
-        )?;
-        if result.specialize {
-            props.train_record(&cache.hints);
-            drop(b);
-            if let Ok(mut b) = o.try_borrow_mut() {
-                b.props.pack_numbers();
-            }
-        }
-        Some(result.values)
+        )
+        .map(|read| read.values)
     }
 
     fn try_write_floats<const N: usize>(
@@ -2065,23 +2058,8 @@ impl RecordHost for JsHost {
         if names.len() != N {
             return None;
         }
-        if record::inline_width(N) {
-            let cache = &mut ctx.record_fields;
-            let template = cache.outputs.get_or_prepare(names, || {
-                let template = record_template(&mut ctx.host_state, names)?;
-                let map = Interp::plain_template(&template.props, &template.keys);
-                if !map.float_template(N) {
-                    return None;
-                }
-                map.train_record(&cache.hints);
-                Some(template)
-            })?;
-            let map = template.props.get()?;
-            let mut numbers = [0.; RECORD_SLOTS];
-            numbers[..N].copy_from_slice(&values);
-            return Some(Value::Obj(Object::new_float_record(ctx.object_proto.clone(), map, numbers)));
-        }
-        let t = record_template(&mut ctx.host_state, names)?;
+        let known = ctx.record_fields.outputs.get_or_prepare(names, || record_template(&mut ctx.host_state, names)).cloned();
+        let t = known.or_else(|| record_template(&mut ctx.host_state, names))?;
         let map = Interp::plain_template(&t.props, &t.keys);
         Some(Value::Obj(Object::new_from_template(
             Some(ctx.object_proto.clone()), map, values.into_iter().map(Value::Num),
@@ -2138,7 +2116,6 @@ fn field_slow(cx: &ArgCx<'_>, v: &Value, name: &'static str) -> Result<Value, Va
 pub(crate) struct FieldCache {
     fields: [Cell<(usize, usize, u32, u32)>; FIELD_CACHE_WAYS],
     records: lumen_vm::table::RecordCache,
-    pub(crate) hints: record::Hints,
     outputs: record::Templates<Field, Rc<RecordTemplate>>,
 }
 
@@ -2149,7 +2126,6 @@ impl Default for FieldCache {
         FieldCache {
             fields: std::array::from_fn(|_| Cell::new((0, 0, 0, 0))),
             records: Default::default(),
-            hints: Default::default(),
             outputs: Default::default(),
         }
     }
@@ -2171,7 +2147,7 @@ impl FieldCache {
             return None;
         }
         let b = o.borrow();
-        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() || b.props.shape() != shape {
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() || b.props.shape_of_keys() != shape {
             return None;
         }
         let e = b.props.entry_at(slot as usize)?;
@@ -2187,7 +2163,7 @@ impl FieldCache {
         }
         let Some(slot) = b.props.slot_of(name) else { return };
         if b.props.entry_at(slot).is_some_and(|e| !e.accessor()) {
-            self.way(name).set((name.as_ptr() as usize, name.len(), b.props.shape(), slot as u32));
+            self.way(name).set((name.as_ptr() as usize, name.len(), b.props.shape_of_keys(), slot as u32));
         }
     }
 }
@@ -4778,7 +4754,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                     .unwrap_or(d.min_pos as usize);
                 i.def_method(&proto, &js, length, m.entry);
                 if webidl {
-                    if let Some(property) = proto.borrow_mut().props.get_mut(&js) {
+                    if let Some(mut property) = proto.borrow_mut().props.get_mut(&js) {
                         property.set_enumerable(true);
                     }
                 }
@@ -4797,7 +4773,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
             Role::Static => {
                 i.def_method(&ctor, &js, d.min_pos as usize, m.entry);
                 if webidl {
-                    if let Some(property) = ctor.borrow_mut().props.get_mut(&js) {
+                    if let Some(mut property) = ctor.borrow_mut().props.get_mut(&js) {
                         property.set_enumerable(true);
                     }
                 }

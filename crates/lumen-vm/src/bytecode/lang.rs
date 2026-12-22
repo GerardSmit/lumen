@@ -1201,9 +1201,9 @@ pub trait Lang: Sized + 'static {
     fn jit_view(&mut self) -> Self::JitView {
         Self::JitView::default()
     }
-    /// Add to `view` what the emitters need to know for the instruction `insn` at `pc` of `p`: a
-    /// read or write of a global or of a field, that is read from `object` if that is known. The word
-    /// it reads, if native code will be compiled to know it.
+    /// Add to `view` what the emitters need to know for the instruction `insn` at `pc` of `p`: one of
+    /// the language, or a read or write of a global or of a field, that is read from `object` if that is
+    /// known. The word it reads, if native code will be compiled to know it.
     #[cfg(feature = "jit")]
     fn jit_look(&mut self, view: &mut Self::JitView, p: &Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
         let _ = (view, p, pc, insn, object);
@@ -1220,6 +1220,10 @@ pub trait Lang: Sized + 'static {
     fn jit_looked(&mut self, view: &mut Self::JitView) {
         let _ = view;
     }
+    /// The memory of the variables whose address [`Lang::JIT_GLOBAL_GET`] and
+    /// [`Lang::JIT_GLOBAL_SET`] give.
+    #[cfg(feature = "jit")]
+    const JIT_GLOBAL_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass::HEAP;
     /// What a `GetField` of constant `k` of a prototype reads from an object known while
     /// compiling, where the language expects that to stay.
     #[cfg(feature = "jit")]
@@ -1366,6 +1370,10 @@ pub trait Lang: Sized + 'static {
     /// every index; misses when the receiver is not such a list.
     #[cfg(feature = "jit")]
     const JIT_EACH: Option<for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value> = None;
+
+    /// How native code joins texts.
+    #[cfg(feature = "jit")]
+    const JIT_JOIN: Option<super::jit::JoinSpec> = None;
 
     /// How native code makes the list of a walk that returns one ([`EachOp::lists`]).
     #[cfg(feature = "jit")]
@@ -1517,6 +1525,12 @@ pub trait Lang: Sized + 'static {
     #[cfg(feature = "jit")]
     fn jit_record(p: &Proto<Self>, pc: usize, insn: &Insn, by: Option<&std::rc::Rc<dyn std::any::Any>>) -> Option<super::jit::RecordMake<Self>> {
         let _ = (p, pc, insn, by);
+        None
+    }
+    /// What extension instruction `insn` calls, when that works on words.
+    #[cfg(feature = "jit")]
+    fn jit_ext_words(insn: &Insn) -> Option<super::jit::ExtWords> {
+        let _ = insn;
         None
     }
     /// Allow a run of non-branching `Call` or `Leaf` extensions to share a

@@ -206,9 +206,11 @@ pub fn compile_owned_aligned(
     // The IR is no longer needed: free it before the allocator's tables are built.
     let ctx_first = f.sig.params.first() == Some(&Type::I64);
     let vectors = f.values.iter().any(|v| v.ty == Type::V128);
+    let mut registers = cfg.abi.reg_info();
+    registers.split = !f.quick;
     drop(graph);
     f.give_back();
-    let alloc = crate::regalloc::allocate(&lowered.vcode, &cfg.abi.reg_info());
+    let alloc = crate::regalloc::allocate(&lowered.vcode, &registers);
     let needs_ctx = lowered.has_traps || cfg.traps.is_some_and(|t| t.stack_limit.is_some());
     if needs_ctx {
         if cfg.traps.is_none() {

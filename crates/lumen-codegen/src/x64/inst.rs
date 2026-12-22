@@ -484,6 +484,18 @@ pub enum MInst {
         a: VReg,
         addr: Amode,
     },
+    /// The bits of the F64 `src`, or `nan` when it is one.
+    UsualNan {
+        dst: VReg,
+        src: VReg,
+        nan: u64,
+    },
+    /// [`MInst::UsualNan`] to memory.
+    StoreUsualNan {
+        src: VReg,
+        addr: Amode,
+        nan: u64,
+    },
     /// `if cc { dst = src }` on float registers, via a branch.
     XmmCmov {
         cc: CC,
@@ -707,9 +719,13 @@ impl MachInst for MInst {
                 amode_uses(addr, out);
                 out.push(Operand::def_reg(*dst));
             }
-            Store { src, addr, .. } => {
+            Store { src, addr, .. } | StoreUsualNan { src, addr, .. } => {
                 amode_uses(addr, out);
                 out.push(Operand::use_reg(*src));
+            }
+            UsualNan { dst, src, .. } => {
+                out.push(Operand::use_reg(*src));
+                out.push(Operand::def_reg(*dst));
             }
             Lea { dst, addr, .. } => {
                 amode_uses(addr, out);
@@ -814,6 +830,10 @@ impl MachInst for MInst {
 
     fn is_call(&self) -> bool {
         matches!(self, MInst::Call(_))
+    }
+
+    fn leaves_early(&self) -> bool {
+        matches!(self, MInst::JccTo { .. })
     }
 
     fn jump_args(&self) -> Option<(usize, &[VReg])> {

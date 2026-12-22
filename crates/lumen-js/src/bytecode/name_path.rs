@@ -275,13 +275,7 @@ pub(super) fn global_store(interp: &Interp, slot: usize, value: Value) -> Result
     if !matches!(g.exotic, Exotic::None) {
         return Err(value);
     }
-    match g.props.entry_at_mut(slot) {
-        Some(p) if !p.accessor() && p.writable() => {
-            p.set_value(value);
-            Ok(())
-        }
-        _ => Err(value),
-    }
+    if g.props.write_data_slot(slot, &value) { Ok(()) } else { Err(value) }
 }
 
 impl Chunk {

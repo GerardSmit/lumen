@@ -59,6 +59,7 @@ fn reach(f: &Function, cfg: &Cfg, v: Value, depth: u32) -> Size {
         }
         ValueDef::Result(i, 0) => match *f.inst(i) {
             InstData::Load { kind, .. } if kind.bytes() <= 4 => 1 << 32,
+            InstData::Load { .. } if f.mem_flags(i).length => SMALL,
             InstData::Convert { op: ConvOp::Uext | ConvOp::Sext, .. } => 1 << 32,
             InstData::Binary { op: BinaryOp::Band, args: [_, m] } => const_of(f, f.resolve(m)).filter(|&m| m <= SMALL).map_or(NONE, |m| m.max(1)),
             InstData::Binary { op: BinaryOp::Ushr, args: [_, n] } => {

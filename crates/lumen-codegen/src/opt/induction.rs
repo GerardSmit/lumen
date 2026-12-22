@@ -6,7 +6,7 @@ use crate::eval;
 use crate::ir::*;
 
 mod counter;
-pub(crate) use counter::follow_whole_counters;
+pub(crate) use counter::{follow_whole_counters, whole_limits};
 pub use counter::narrow_float_counters;
 
 #[derive(Clone, Copy)]

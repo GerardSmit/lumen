@@ -13388,7 +13388,7 @@ fn weak_references_die_with_what_a_part_of_the_heap_gave_up() {
     for _ in 0..50 {
         eval_in(&mut engine, "churn()");
         while !engine.collect_garbage_for(std::time::Duration::from_millis(5)) {}
-        engine.run_microtasks();
+        engine.interp.drain_microtasks();
     }
     assert_eq!(eval_in(&mut engine, "state()"), "100,true,300");
 }

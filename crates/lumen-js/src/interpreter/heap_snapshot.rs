@@ -475,11 +475,7 @@ impl Interp {
             _ if n < g.first_scope() => {
                 let o = g.objects[(n - FIRST_OBJECT) as usize].borrow();
                 let c = o.props.census();
-                let tail = if c.named_len > c.entries_len {
-                    size_of::<lumen_vm::table::entry_vec::InlineRecord>()
-                } else {
-                    c.entries_cap * crate::value::memwalk::property_size()
-                };
+                let tail = c.entries_cap * crate::value::memwalk::cell_size();
                 let size = size_of::<Object>() + 16 + tail;
                 if o.call.is_fn() {
                     (T_CLOSURE, function_name(&o), size)

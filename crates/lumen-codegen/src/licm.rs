@@ -44,7 +44,7 @@ pub(crate) fn existing_preheader(
 }
 
 /// A new block with `h`'s parameters, jumping to `h`, that every entering edge now targets.
-fn make_preheader(func: &mut Function, cfg: &Cfg, h: Block, in_loop: impl Fn(Block) -> bool) {
+pub(crate) fn make_preheader(func: &mut Function, cfg: &Cfg, h: Block, in_loop: impl Fn(Block) -> bool) -> Block {
     let ph = func.create_block();
     let params: Vec<Value> = func.blocks[h.index()]
         .params
@@ -84,6 +84,7 @@ fn make_preheader(func: &mut Function, cfg: &Cfg, h: Block, in_loop: impl Fn(Blo
         .position(|&b| b == h)
         .unwrap_or(func.layout.len());
     func.layout.insert(at, ph);
+    ph
 }
 
 fn is_constant(d: &InstData) -> bool {

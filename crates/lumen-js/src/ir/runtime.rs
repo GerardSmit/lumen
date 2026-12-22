@@ -88,6 +88,11 @@ pub(crate) mod code {
     /// undefined. The index is `true` once the loop is over. With `c` set, `R(a)` alone is always a
     /// record, for `yield*`.
     pub const ITERATE: u8 = ext::IR + 20;
+    /// `c` of an [`ITERATE`] that makes a record of the iterator.
+    pub const ITERATE_RECORD: u8 = 1;
+    /// `c` of an [`ITERATE`] whose source is not read again: this and the number of the registers in
+    /// `IrFunction::lives` that are.
+    pub const ITERATE_LAST: u8 = 2;
     /// Close the iterator in `R(a)` and `R(a + 1)`. With aux 1, `R(b)` receives what `return` gave and `R(c)`
     /// whether it was called.
     pub const CLOSE: u8 = ext::IR + 23;
@@ -254,7 +259,7 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
         code::NEW_RECORD => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_record_leaf },
         code::NEW_COPY => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_copy_leaf },
         code::NEW_OBJECT if c == 0 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_object_leaf },
-        code::ITERATE if c == 0 => return ExtJit::Leaf { writes: Some((a, 2)), leaf: iterate_leaf },
+        code::ITERATE if c != code::ITERATE_RECORD => return ExtJit::Leaf { writes: Some((a, 2)), leaf: iterate_leaf },
         code::DEFINE if insn.aux & 1 != 0 => return ExtJit::Leaf { writes: None, leaf: define_leaf },
         code::NATIVE => match Native::ALL.get(insn.aux as usize) {
             // Only an object (tag 8) converts.
@@ -262,6 +267,7 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
             // Only `undefined` (tag 0) and `null` (tag 2) stand for the global object.
             Some(Native::NilToGlobals) => return ExtJit::Move { dst: a, src: insn.b() as u8, deny: 1 << 0 | 1 << 2, holes: false },
             Some(Native::CopyProperties) => return ExtJit::Leaf { writes: Some((a, 1)), leaf: copy_leaf },
+            Some(Native::AllKeys) => return ExtJit::Leaf { writes: Some((a, 1)), leaf: all_keys_leaf },
             Some(Native::HasAttribute) if c == 2 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: contains_leaf },
             Some(Native::AddOwn | Native::HasOwn) => {
                 return ExtJit::Leaf { writes: Some((a, 1)), leaf: own_leaf };
@@ -391,6 +397,12 @@ unsafe extern "C" fn new_record_leaf(lang: *mut u8, proto: *const u8, pc: u32, r
     0
 }
 
+/// What a [`code::NEW_OBJECT`] with this aux word makes: its low byte tells the place, the others for how
+/// many properties.
+fn empty_object(i: &Interp, aux: u32) -> Gc {
+    i.sized_object(aux as u8, (aux >> 8) as usize)
+}
+
 /// [`code::NEW_OBJECT`] without a prototype of its own as an `ExtLeaf`; declines under memory pressure.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn new_object_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
@@ -399,7 +411,7 @@ unsafe extern "C" fn new_object_leaf(lang: *mut u8, proto: *const u8, pc: u32, r
     }
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
     let (a, _, _) = operands(proto, pc);
-    let o = (*(lang as *const JsLang)).0.sized_object(p.code[pc as usize + 1] as usize);
+    let o = empty_object(&(*(lang as *const JsLang)).0, p.code[pc as usize + 1]);
     *(regs as *mut Value).add(a) = Value::Obj(o);
     0
 }
@@ -435,19 +447,65 @@ unsafe extern "C" fn define_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     u32::from(!define_fast(&(*(lang as *const JsLang)).0, &*regs.add(a), &*regs.add(b), &*regs.add(c)))
 }
 
+/// [`Native::AllKeys`] as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn all_keys_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (a, b, _) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    let Some(keys) = (*(lang as *mut JsLang)).0.for_in_list(&*regs.add(b)) else { return 1 };
+    *regs.add(a) = keys;
+    0
+}
+
+/// `Lang::jit_ext_words`
+#[cfg(feature = "jit")]
+pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::bytecode::jit::ExtWords> {
+    use lumen_vm::bytecode::jit::{ExtWords, WordFn, WordGives};
+    use crate::bytecode::shared::emit::layout::{has_key_word, KEY_MEMO};
+    const CONTAINS: WordFn = WordFn {
+        call: contains_word,
+        inline: Some(has_key_word),
+        args: 1,
+        least: 1,
+        gives: WordGives::Kept,
+        writes: &[],
+        caches: KEY_MEMO,
+        releases: false,
+    };
+    let has = insn.opcode() == code::NATIVE && insn.aux == Native::HasAttribute as u32 && insn.c() == 2;
+    has.then_some(ExtWords { call: CONTAINS, first: insn.b() as u8, dst: insn.a() as u8 })
+}
+
+/// [`Native::HasAttribute`] of an ordinary object as a `WordFn`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn contains_word(lang: *mut u8, on: u64, key: u64, _: u64) -> u64 {
+    use crate::builtins::collections::{borrowed, kept_word};
+    let (on, key) = (borrowed(on), borrowed(key));
+    let i = &(*(lang as *const JsLang)).0;
+    kept_word(contains(i, &on, &key).map(Value::Bool))
+}
+
+/// Whether `on` or an object it inherits from has the property `key`, when they are all ordinary.
+#[cfg(feature = "jit")]
+fn contains(i: &crate::interpreter::Interp, on: &Value, key: &Value) -> Option<bool> {
+    let (Value::Obj(o), Value::Str(key)) = (on, key) else { return None };
+    #[cfg(feature = "embed")]
+    if i.has_window_proxies() {
+        return None;
+    }
+    match i.find_str(o, key, |_| ()) {
+        Some(found) => Some(found.is_some()),
+        None => crate::interpreter::Interp::has_plain(o, key.as_str()),
+    }
+}
+
 /// [`Native::HasAttribute`] of an ordinary object as an `ExtLeaf`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn contains_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let i = &(*(lang as *const JsLang)).0;
     let (a, b, _) = operands(proto, pc);
     let regs = regs as *mut Value;
-    let (Value::Obj(o), Value::Str(key)) = (&*regs.add(b), &*regs.add(b + 1)) else { return 1 };
-    #[cfg(feature = "embed")]
-    if i.has_window_proxies() {
-        return 1;
-    }
-    let _ = i;
-    let Some(has) = crate::interpreter::Interp::has_plain(o, key.as_str()) else { return 1 };
+    let Some(has) = contains(i, &*regs.add(b), &*regs.add(b + 1)) else { return 1 };
     *regs.add(a) = Value::Bool(has);
     0
 }
@@ -591,7 +649,7 @@ fn spread_entries(i: &mut Interp, from: &Value) -> Option<Vec<Value>> {
 /// The first register of the iterator that starts a loop, and the one with what it goes over.
 #[cfg(feature = "jit")]
 pub(crate) fn loop_start(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8)> {
-    (insn.opcode() == code::ITERATE && insn.c() == 0).then_some((insn.a() as u8, insn.b() as u8))
+    (insn.opcode() == code::ITERATE && insn.c() != usize::from(code::ITERATE_RECORD)).then_some((insn.a() as u8, insn.b() as u8))
 }
 
 /// The first register of the iterator that a loop left early closes.
@@ -603,7 +661,7 @@ pub(crate) fn loop_close(insn: &lumen_vm::bytecode::Insn) -> Option<u8> {
 /// [`code::ITERATE`] of a pristine Array, Map or Set as an `ExtLeaf`. Declines anything else.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn iterate_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
-    use lumen_vm::bytecode::insn::{a_of, b_of};
+    use lumen_vm::bytecode::insn::{a_of, b_of, c_of};
     let i = &mut (*(lang as *mut JsLang)).0;
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
     let w = p.code[pc as usize];
@@ -614,7 +672,8 @@ unsafe extern "C" fn iterate_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs
     if i.terminating {
         return 1;
     }
-    let Some((iterator, position)) = loop_of(i, o, a == b) else { return 1 };
+    let held = || held_by_loop(p, c_of(w), o, |r| &*regs.add(r));
+    let Some((iterator, position)) = loop_of(i, o, held) else { return 1 };
     *regs.add(a) = iterator;
     *regs.add(a + 1) = position;
     0
@@ -663,6 +722,12 @@ unsafe extern "C" fn unpack_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     0
 }
 
+/// `JoinSpec::text`.
+#[cfg(feature = "jit")]
+pub(crate) fn formats(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8)> {
+    (insn.opcode() == code::FORMAT).then_some((insn.a() as u8, insn.b() as u8))
+}
+
 /// The registers that [`code::UNPACK`] sets, the first and how many, and the one it reads.
 #[cfg(feature = "jit")]
 pub(crate) fn unpacks(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {
@@ -680,9 +745,29 @@ pub(crate) unsafe extern "C" fn next_leaf(lang: *mut u8, at: *mut u8, to: *mut u
     u32::from(has)
 }
 
+/// `SequenceSpec::start_entries`.
+///
+/// # Safety
+/// `lang` is the running interpreter and `over` the word of a live value.
+#[cfg(feature = "jit")]
+pub(crate) unsafe extern "C" fn word_start(lang: *mut u8, over: u64) -> f64 {
+    let over = crate::builtins::collections::borrowed(over);
+    let Value::Obj(o) = &*over else { return f64::NAN };
+    crate::bytecode::iter_fast::coll_ok(&(*(lang as *const JsLang)).0, o).map_or(f64::NAN, |kind| LoopAt::start(kind).number())
+}
+
+/// How many handles of `o` the registers `reg` of a frame of `p` have that nothing reads after the
+/// [`code::ITERATE`] over it whose last operand is `c`.
+fn held_by_loop<'a>(p: &lumen_vm::bytecode::Proto<JsLang>, c: usize, o: &Gc, reg: impl Fn(usize) -> &'a Value) -> usize {
+    let live = c.checked_sub(code::ITERATE_LAST.into()).and_then(|n| p.data.ir.as_ref()?.lives.get(n));
+    let Some(live) = live else { return 0 };
+    let read = |r: usize| live[r >> 6] >> (r & 63) & 1 != 0;
+    (0..usize::from(p.max_stack).min(256)).filter(|&r| !read(r) && matches!(reg(r), Value::Obj(x) if Gc::ptr_eq(x, o))).count()
+}
+
 /// What a loop over `o` goes over and its position there, when it finds nothing but what the language
-/// made. `last`: only the loop reads the register `o` is in.
-fn loop_of(i: &Interp, o: &Gc, last: bool) -> Option<(Value, Value)> {
+/// made. `held`: the handles of `o` that only the loop reads.
+fn loop_of(i: &Interp, o: &Gc, held: impl Fn() -> usize) -> Option<(Value, Value)> {
     if crate::bytecode::iter_fast::array_ok(i, o) {
         return Some((Value::Obj(o.clone()), Value::Num(0.0)));
     }
@@ -690,10 +775,10 @@ fn loop_of(i: &Interp, o: &Gc, last: bool) -> Option<(Value, Value)> {
         return Some((Value::Obj(o.clone()), Value::Num(LoopAt::start(kind).number())));
     }
     #[cfg(feature = "jit")]
-    return crate::builtins::collections::loop_over(i, o, last && Gc::strong_count(o) == 1);
+    return crate::builtins::collections::loop_over(i, o, Gc::strong_count(o) == held());
     #[cfg(not(feature = "jit"))]
     {
-        let _ = last;
+        let _ = held;
         None
     }
 }
@@ -1035,7 +1120,7 @@ fn own_entry(which: Native, args: &[Value]) -> Option<Value> {
         (Native::SetOwn, [value]) => {
             let old = {
                 let mut on = on.try_borrow_mut().ok()?;
-                let p = on.props.get_mut(key.as_str()).filter(|p| !p.accessor())?;
+                let mut p = on.props.get_mut(key.as_str()).filter(|p| !p.accessor())?;
                 let old = p.value();
                 p.set_value(value.clone());
                 old
@@ -1328,7 +1413,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
         }
         code::NEW_OBJECT => {
             let o = if c == 0 {
-                l.0.sized_object(aux as usize)
+                empty_object(&l.0, aux)
             } else {
                 let proto = match reg(th, b) {
                     Value::Undefined => Some(l.0.object_proto.clone()),
@@ -1470,8 +1555,11 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             }
         }
         code::ITERATE => {
+            let kept_record = c == usize::from(code::ITERATE_RECORD);
             let found = match th.slot(base + b) {
-                Value::Obj(o) if c == 0 => loop_of(&l.0, o, a == b),
+                Value::Obj(o) if !kept_record => {
+                    loop_of(&l.0, o, || held_by_loop(cx.proto, c, o, |r| th.slot(base + r)))
+                }
                 _ => None,
             };
             let (iterator, position) = match found {
@@ -1479,7 +1567,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                 None => {
                     let r = l.0.get_iterator(&reg(th, b));
                     let (iterator, next) = l.lift(r)?;
-                    if c == 0 && l.0.is_coll_cursor(&iterator, &next) {
+                    if !kept_record && l.0.is_coll_cursor(&iterator, &next) {
                         (iterator, Value::Null)
                     } else {
                         (new_record([iterator, next, Value::Bool(false)]), Value::Undefined)
@@ -1487,7 +1575,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                 }
             };
             th.set_slot(base + a, iterator);
-            if c == 0 {
+            if !kept_record {
                 th.set_slot(base + a + 1, position);
             }
         }
@@ -1794,6 +1882,7 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
             l.0.make_array(all.into_iter().skip(from).collect())
         }
         Native::Globals => l.0.global_this_value(),
+        Native::AllKeys if let Some(keys) = l.0.for_in_list(&arg(0)) => keys,
         Native::AllKeys => {
             let keys = l.0.for_in_keys(&arg(0));
             let keys = l.lift(keys)?;

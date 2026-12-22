@@ -164,9 +164,8 @@ fn set_throw(i: &mut Interp, base: &Value, key: &str, value: Value) -> Result<()
             && i.ordinary_get_ptr(Gc::as_ptr(o) as usize)
         {
             let mut b = o.borrow_mut();
-            if let Some(p) = b.props.get_mut(key) {
-                if !p.accessor() && p.writable() {
-                    p.set_value(value);
+            if let Some(slot) = b.props.slot_of(key) {
+                if b.props.write_data_slot(slot, &value) {
                     return Ok(());
                 }
             } else if b.extensible && b.ic_plain.get() && set_creates_own(&b, key) {
@@ -2508,7 +2507,7 @@ pub(crate) fn regexp_exec_discard_direct(
     let last_units = if use_last { read_units } else { 0 };
     let set_last = |n: usize| {
         let mut b = obj.borrow_mut();
-        let p = b.props.get_mut("lastIndex").expect("guarded lastIndex");
+        let mut p = b.props.get_mut("lastIndex").expect("guarded lastIndex");
         p.set_value(Value::Num(n as f64));
     };
     if last_units > text.unit_index(text.len()) as u64 {
@@ -3828,7 +3827,7 @@ fn install_object(it: &mut Interp) {
         }
         // A mapped arguments index reports the live parameter value.
         if let Some(v) = i.mapped_arg_value(Gc::as_ptr(&o) as usize, &key) {
-            if let Some(p) = o.borrow_mut().props.get_mut(&key) {
+            if let Some(mut p) = o.borrow_mut().props.get_mut(&key) {
                 p.set_value(v);
             }
         }
@@ -4409,7 +4408,7 @@ fn define_own_property(i: &mut Interp, o: &Gc, key: &str, desc: &Value) -> Resul
     let mapped = i.mapped_arg_name(args_ptr, key).is_some();
     if mapped {
         if let Some(cur) = i.mapped_arg_value(args_ptr, key) {
-            if let Some(p) = o.borrow_mut().props.get_mut(key) {
+            if let Some(mut p) = o.borrow_mut().props.get_mut(key) {
                 p.set_value(cur);
             }
         }
@@ -4952,6 +4951,31 @@ pub(crate) fn nf_array_pop(i: &mut Interp, this: Value, _args: &[Value]) -> Resu
     Ok(last)
 }
 
+fn array_to_string(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    let ov = Value::Obj(arr_to_object(i, &this)?);
+    let join = ab(i.get_member(&ov, "join"))?;
+    if join.is_callable() {
+        ab(i.call(join, ov, &[]))
+    } else {
+        // Fall back to the %Object.prototype.toString% INTRINSIC semantics (the live
+        // Object.prototype.toString may have been deleted or replaced). IsArray pierces
+        // proxies (and throws on a revoked one).
+        let builtin = if json_is_array(i, &ov)? {
+            "Array"
+        } else {
+            builtin_tag(i, &ov)
+        };
+        let tag = match to_string_tag_key(i) {
+            Some(key) => match ab(i.get_member(&ov, &key))? {
+                Value::Str(s) => s.to_string(),
+                _ => builtin.to_string(),
+            },
+            None => builtin.to_string(),
+        };
+        Ok(Value::str(format!("[object {tag}]")))
+    }
+}
+
 fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(ap, "shift", 0, array_fast::array_shift);
     it.def_method(ap, "unshift", 1, array_fast::array_unshift);
@@ -4965,30 +4989,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(ap, "filter", 1, array_fast::array_filter);
     it.def_method(ap, "reduce", 1, array_reduce_up);
     it.def_method(ap, "reverse", 0, array_fast::array_reverse);
-    it.def_method(ap, "toString", 0, |i, this, _args| {
-        let ov = Value::Obj(arr_to_object(i, &this)?);
-        let join = ab(i.get_member(&ov, "join"))?;
-        if join.is_callable() {
-            ab(i.call(join, ov, &[]))
-        } else {
-            // Fall back to the %Object.prototype.toString% INTRINSIC semantics (the live
-            // Object.prototype.toString may have been deleted or replaced). IsArray pierces
-            // proxies (and throws on a revoked one).
-            let builtin = if json_is_array(i, &ov)? {
-                "Array"
-            } else {
-                builtin_tag(i, &ov)
-            };
-            let tag = match to_string_tag_key(i) {
-                Some(key) => match ab(i.get_member(&ov, &key))? {
-                    Value::Str(s) => s.to_string(),
-                    _ => builtin.to_string(),
-                },
-                None => builtin.to_string(),
-            };
-            Ok(Value::str(format!("[object {tag}]")))
-        }
-    });
+    it.def_method(ap, "toString", 0, array_to_string);
     it.def_method(ap, "toLocaleString", 0, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         array_fast::with_join_guard(&o.clone(), || {

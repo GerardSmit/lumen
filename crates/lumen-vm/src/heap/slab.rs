@@ -52,7 +52,7 @@ const YOUNG_LINE: usize = 64 * 128;
 /// Slots start at a cache-line boundary after the header and what follows it.
 pub const SLOTS_OFF: usize = HEADER + YOUNG_BYTES;
 /// The most slot classes a payload may declare.
-pub const MAX_CLASSES: usize = 8;
+pub const MAX_CLASSES: usize = 16;
 /// How long empty chunks must stay unused before [`ObjHeap::trim_if_emptied`] returns them.
 #[cfg(feature = "hosted")]
 const PURGE_DELAY: core::time::Duration = core::time::Duration::from_secs(1);
@@ -248,6 +248,33 @@ fn chunk_of<T>(p: *const GcBox<T>) -> *mut ChunkHdr<T> {
     p.map_addr(|addr| addr & !(CHUNK_BYTES - 1))
         .cast_mut()
         .cast()
+}
+
+/// Where a heap lists the free slots like that of one box, for code that takes one as
+/// [`ObjHeap::try_alloc`] does.
+pub struct SlotSource {
+    /// The address of the first one's address, zero when there is none.
+    pub free: usize,
+    /// Where a free slot has the address of the next one.
+    pub link: i32,
+    /// The bits of an address that name the chunk, and where in it the count of slots in use is (32 bits).
+    pub chunk: i64,
+    pub used: i32,
+    /// The address of the count of live objects (64 bits).
+    pub live: usize,
+}
+
+/// # Safety
+/// The handle pins the slot and its chunk, which a heap owns.
+pub(super) unsafe fn source_of<T>(p: *const GcBox<T>) -> SlotSource {
+    let chunk = &*chunk_of(p);
+    SlotSource {
+        free: chunk.free_head as usize,
+        link: GcBox::<T>::VALUE_OFFSET as i32,
+        chunk: !(CHUNK_BYTES as i64 - 1),
+        used: core::mem::offset_of!(ChunkHdr<T>, used) as i32,
+        live: chunk.live as usize,
+    }
 }
 
 /// # Safety

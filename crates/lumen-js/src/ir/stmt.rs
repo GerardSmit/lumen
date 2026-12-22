@@ -739,8 +739,8 @@ impl Compiler<'_> {
         self.emit(Op::Compare { dst: live, op: Compare::Strict, lhs: kind, rhs: name });
         self.b().bind(decided);
         self.constant(at, Const::Num(0.0));
-        self.b().bind(head);
         self.emit(Op::Length { dst: count, src: keys });
+        self.b().bind(head);
         self.emit(Op::BranchCompare { op: Compare::Lt, lhs: at, rhs: count, when: false, to: end });
         self.emit(Op::GetIndex { dst: value, on: keys, key: at });
         self.b().binary(at, Arith::Add, at, Const::Num(1.0));

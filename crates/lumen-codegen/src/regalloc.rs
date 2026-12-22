@@ -6,9 +6,8 @@
 //! no edge ever needs resolution moves except for block parameters, which the emitter handles as
 //! parallel moves at the jump.
 //!
-//! Lifetimes are single ranges `[first position, last position]` over the linear block order,
-//! extended across every block the value is live into or out of, so loop-carried values keep
-//! their register through the whole loop. Registers overwritten by an instruction (clobbers, and
+//! Lifetimes are the ranges of positions of the linear block order in which the value is live, one
+//! per run of blocks, so loop-carried values keep their register through the whole loop. Registers overwritten by an instruction (clobbers, and
 //! every fixed-register operand) block the ranges of values live across it; that is how values
 //! live across calls end up in callee-saved registers or on the stack.
 //!
@@ -17,15 +16,22 @@
 //! value takes the register of values that are together used less often than it is (a use counts
 //! `8^loop_depth`, and next to nothing in cold blocks), or of ones that are used less often for the
 //! time they are live: one register serves many short values of a loop. Values that lose their
-//! register look for another one. What has none in the end goes to the stack.
+//! register look for another one. What has none in the end goes to the stack, and gets
+//! registers for parts of its life ([`split`]), on targets whose emitter knows of them.
 
 use crate::machinst::*;
+
+mod check;
+pub mod split;
+use split::{Edits, Piece};
 
 /// A target's allocatable registers.
 pub struct RegInfo {
     /// Allocation order per class (index by `RegClass as usize`): caller-saved first.
     pub order: [Vec<PReg>; 2],
     pub callee_saved: RegSet,
+    /// The emitter knows of [`Allocation::pieces`] and [`Allocation::edits`].
+    pub split: bool,
 }
 
 pub struct Allocation {
@@ -39,11 +45,34 @@ pub struct Allocation {
     pub call_saves: Vec<(u32, Vec<PReg>)>,
     /// The first spill slot of the call save area.
     pub save_slots: u32,
+    /// Where spilled values are in registers, by value: `pieces[of[v]..of[v + 1]]`, in order.
+    pieces: Vec<Piece>,
+    of: Vec<u32>,
+    /// The moves that takes.
+    pub edits: Edits,
 }
 
 impl Allocation {
     pub fn loc(&self, v: VReg) -> Loc {
         self.locs[v.index()]
+    }
+
+    /// Where the instruction `inst` finds `v`, or leaves it.
+    pub fn loc_at(&self, v: VReg, inst: usize) -> Loc {
+        let home = self.locs[v.index()];
+        let Some(&[from, to]) = self.of.get(v.index()..v.index() + 2) else { return home };
+        let list = &self.pieces[from as usize..to as usize];
+        let k = list.partition_point(|p| p.end < use_pos(inst));
+        list.get(k).filter(|p| p.start <= def_pos(inst)).map_or(home, |p| Loc::Reg(p.reg))
+    }
+
+    fn pieces_of(&self, v: VReg) -> &[Piece] {
+        self.of.get(v.index()..v.index() + 2).map_or(&[], |r| &self.pieces[r[0] as usize..r[1] as usize])
+    }
+
+    /// Where a jump leaves the block parameter `v`.
+    pub fn entry_loc(&self, v: VReg) -> Loc {
+        self.edits.param(v).map_or(self.locs[v.index()], Loc::Reg)
     }
 }
 
@@ -241,7 +270,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         hi[v.index()] = hi[v.index()].max(p);
     };
     for (bi, b) in code.blocks.iter().enumerate() {
-        let w = if b.cold { 8f64.powi(b.loop_depth.min(3) as i32) / 1024.0 } else { 8f64.powi(b.loop_depth.min(6) as i32) };
+        let w = split::weight(b.loop_depth, b.cold);
         let entry = use_pos(b.start);
         let exit = def_pos(b.end - 1);
         for &p in &b.params {
@@ -315,7 +344,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
             hi[vi] = 0;
         }
     }
-    drop((live_in, live_out, ops, op_start));
+    drop((live_in, live_out));
     let related = Groups::new(nv, &related_pairs);
     drop(related_pairs);
     let mut seg_offsets = Vec::with_capacity(nv + 1);
@@ -584,11 +613,36 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let save_slots = num_slots;
     num_slots += save_area;
 
-    Allocation {
+    let mut split = None;
+    if info.split && num_slots != 0 {
+        let input = split::Input {
+            code,
+            info,
+            ops: &ops,
+            op_start: &op_start,
+            clobbers: &clobbers,
+            locs: &locs,
+            seg_offsets: &seg_offsets,
+            seg_items: &seg_items,
+        };
+        split = Some(split::split(&input, &mut assigned, &mut used_callee_saved));
+    }
+    let (edits, of, pieces) = split.map_or_else(Default::default, |s| (s.edits, s.offsets, s.pieces));
+
+    let done = Allocation {
         locs,
         num_slots,
         used_callee_saved,
         call_saves,
         save_slots,
+        pieces,
+        of,
+        edits,
+    };
+    if cfg!(debug_assertions) {
+        if let Err(e) = check::check(code, &done) {
+            panic!("register allocation: {e}");
+        }
     }
+    done
 }

@@ -187,7 +187,7 @@ pub(crate) fn reflect_gopd(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Val
     i.materialize(&o);
     // A mapped arguments index reports the live parameter value.
     if let Some(v) = i.mapped_arg_value(Gc::as_ptr(&o) as usize, &key) {
-        if let Some(p) = o.borrow_mut().props.get_mut(&key) {
+        if let Some(mut p) = o.borrow_mut().props.get_mut(&key) {
             p.set_value(v);
         }
     }

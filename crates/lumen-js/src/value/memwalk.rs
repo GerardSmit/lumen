@@ -156,11 +156,10 @@ pub(crate) fn walk() -> HeapWalk {
     let sc = super::shape_table_census();
     w.shapes = sc.shapes;
     w.shape_bytes = sc.bytes;
-    let _ = size_of::<Property>();
     w
 }
 
-/// Bytes of one property entry.
-pub(crate) fn property_size() -> usize {
-    size_of::<Property>()
+/// Bytes of a cell of a property map: a value, or the attributes of one.
+pub(crate) fn cell_size() -> usize {
+    size_of::<super::PackedValue>()
 }

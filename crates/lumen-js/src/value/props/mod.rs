@@ -1,14 +1,18 @@
 //! Named property maps and their shared dense side storage. The containers themselves (entry
 //! vector, shapes, packed and classic element storage) are `lumen_vm::table`'s; this module
 //! holds the JS semantics on top (attributes, accessors, array `length`, canonical-index keys).
-use crate::value::{PackedValue, Property, Value};
-use shapes::{SHAPE_EMPTY, SHAPE_ODD, SHAPE_VIEW};
+use crate::value::{PackedValue, PropRef, Property, Value};
+use shapes::SHAPE_EMPTY;
+pub(crate) use shapes::{SHAPE_NEAR, SHAPE_ODD, SHAPE_PLACE, SHAPE_VIEW};
+#[cfg(feature = "jit")]
+pub(crate) use shapes::slot_in_box;
 use std::rc::Rc;
 mod access;
 mod array_builder;
 mod elements;
 mod mirror;
 mod mutation;
+#[cfg(feature = "embed")]
 mod record;
 mod shapes;
 #[cfg(test)]
@@ -19,14 +23,13 @@ pub(crate) use shapes::{bump_proto_epoch, fn_key, proto_epoch, shape_table_censu
 pub(crate) use shapes::{answers as view_answers, SHAPE_VIEW as VIEW_SHAPE};
 pub(crate) use shapes::{intern_key, key_value};
 #[cfg(feature = "jit")]
-pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr, SHAPE_ODD as JIT_SHAPE_ODD};
+pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
 /// Sizes for a heap census (`LUMEN_HEAP_CENSUS`): entries used / reserved, how many of them are
 /// named (shape-keyed), whether a dense sidecar exists, and whether the shape is owned by this
 /// object alone (its key list is then per-object memory).
 pub struct PropsCensus {
-    /// Full descriptors only. An inline record contributes names but no descriptors.
     pub entries_len: usize,
-    /// Owned capacity; zero for a map sharing a template's entry block.
+    /// Owned capacity, in cells of a word; zero for a map sharing a template's entry block.
     pub entries_cap: usize,
     pub entries_shared: bool,
     /// The entries live in the object's own box (their capacity is a slot class, not a heap block).
@@ -61,29 +64,17 @@ pub struct FnMaps {
 
 /// A property map. Keys live in the [`Shape`], values here.
 ///
-/// A small numeric record has a packed word per named key and no descriptor entries
-/// (see [`record`]). Otherwise `entries` has two regions. The slots
+/// `entries` has two regions. The slots
 /// `0..shape.len()` hold the *named* properties, in shape key
 /// order (`entries[i]` is the value of `shape.keys[i]`, so a (shape, slot) pair recorded by an
 /// inline cache from one object is valid on every object of that shape); slots past the named
 /// prefix hold array *elements* (canonical-index keys that skipped the shape transition — see
 /// `elem_mode`), each addressed only through the dense sidecar `elems[n] = slot`. Inserting a
 /// named key while elements exist moves the element at the new named slot to the end, so the
-/// named prefix stays contiguous. A small numeric record instead has zero descriptor entries
-/// and one in-box packed word per named slot (see `record`). Its shape still supplies order and presence.
+/// named prefix stays contiguous. It keeps a word for each and nothing else as long as all are
+/// writable, enumerable and configurable data properties.
+#[repr(C)]
 pub struct Props {
-    pub(in crate::value) entries: EntryVec,
-    /// This object serves (or once served) as some object's prototype: structural changes to it
-    /// bump the global [`proto_epoch`], invalidating every property-*creation* inline cache
-    /// (their fill-time chain walks proved "no hop shadows this name" — see
-    /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way.
-    pub(in crate::value) proto_flag: std::cell::Cell<bool>,
-    /// The shape's id, duplicated from `shape_rc` for the inline caches (a 32-bit compare).
-    /// `SHAPE_EMPTY` while `shape_rc` is `None`, with [`SHAPE_ODD`] where that applies. Bumped to a child on new-key
-    /// insert, to a fresh owned id on a structural removal or an owned-shape mutation. Only
-    /// consulted for non-exotic objects and named keys — array shapes encode the named-key
-    /// sequence only, so a shape match never says anything about elements.
-    pub(in crate::value) shape: std::cell::Cell<u32>,
     /// The shape holding this map's ordered named keys (`None` = the empty shape). See
     /// [`shapes::Shape`] for shared vs owned.
     pub(in crate::value) shape_rc: Option<Rc<Shape>>,
@@ -92,6 +83,11 @@ pub struct Props {
     /// `elems[n]` is the `entries` slot of canonical-index key `n`, or `NO_SLOT`; see
     /// `note_inserted` and `get_index`.
     pub(in crate::value) elems: DenseStorage,
+    /// This object serves (or once served) as some object's prototype: structural changes to it
+    /// bump the global [`proto_epoch`], invalidating every property-*creation* inline cache
+    /// (their fill-time chain walks proved "no hop shadows this name" — see
+    /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way.
+    pub(in crate::value) proto_flag: std::cell::Cell<bool>,
     /// The raw-f64 read mirror of the dense elements lives in the sidecar too. While
     /// `mirror_flags & MIRROR_OK`: `mirror.len() == elems.len()`, and for every `n`:
     /// `mirror[n]` is [`MIRROR_HOLE`] exactly when `elems[n]` names no element, else the element
@@ -114,8 +110,17 @@ pub struct Props {
     /// named-property count its instances finished construction with (0 = unknown). Fresh
     /// instances reserve that many entry slots, so the creation-IC appends of `this.x = ...`
     /// never regrow. Lives in the map's padding byte; per closure, like the object identity it
-    /// used to be keyed by.
+    /// used to be keyed by. Of any other object, and of a template of them, it is the number of the
+    /// site that makes them (see [`super::heap::Rooms`]).
     pub(in crate::value) ctor_capacity: std::cell::Cell<u8>,
+    /// The shape's id, duplicated from `shape_rc` for the inline caches (a 32-bit compare).
+    /// `SHAPE_EMPTY` while `shape_rc` is `None`, with [`SHAPE_ODD`] or one of [`SHAPE_PLACE`] where
+    /// that applies. Bumped to a child on new-key
+    /// insert, to a fresh owned id on a structural removal or an owned-shape mutation. Only
+    /// consulted for non-exotic objects and named keys — array shapes encode the named-key
+    /// sequence only, so a shape match never says anything about elements.
+    pub(in crate::value) shape: std::cell::Cell<u32>,
+    pub(in crate::value) entries: EntryVec,
 }
 
 /// A property map's values (see [`lumen_vm::table::EntryVec`]).
@@ -137,13 +142,10 @@ pub(super) use lumen_vm::table::NO_SLOT;
 /// the `DenseBuffers` the sidecar word points at, `classic_*` to its boxed classic storage.
 #[cfg(feature = "jit")]
 pub(crate) struct PropsLayout {
-    /// `EntryVec` pointer / `u32` length / `u32` capacity (capacity 0 with a length = shared,
-    /// read-only block).
+    /// `EntryVec` pointer / `u32` length / `u32` capacity and flags.
     pub entries_ptr: usize,
     pub entries_len: usize,
     pub entries_cap: usize,
-    /// The capacity word's slot-count bits (the rest flag inline storage).
-    pub cap_slots: u32,
     /// The `u32` shape id.
     pub shape: usize,
     /// `Option<Rc<Shape>>`: one word, null = the empty shape.
@@ -190,7 +192,6 @@ const _: () = {
     assert!(lumen_vm::table::packed_vec::PACKED_PTR == 0);
     assert!(lumen_vm::table::packed_vec::PACKED_LEN == std::mem::size_of::<usize>());
     assert!(lumen_vm::table::DENSE_BOXED == 1);
-    assert!(lumen_vm::table::entry_vec::INLINE_FLAG == 1 << 31);
 };
 
 /// See [`PropsLayout`]. `None` when the `Rc<Shape>` probe is inconclusive.
@@ -230,7 +231,6 @@ pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
         entries_ptr: offset_of!(Props, entries) + lumen_vm::table::entry_vec::ENTRY_VEC_PTR,
         entries_len: offset_of!(Props, entries) + lumen_vm::table::entry_vec::ENTRY_VEC_LEN,
         entries_cap: offset_of!(Props, entries) + lumen_vm::table::entry_vec::ENTRY_VEC_CAP,
-        cap_slots: !lumen_vm::table::entry_vec::INLINE_FLAG,
         shape: offset_of!(Props, shape),
         shape_rc: offset_of!(Props, shape_rc),
         shape_len_slot,
@@ -284,7 +284,7 @@ impl Clone for Props {
     fn clone(&self) -> Props {
         let shape_rc = self.clone_shape_rc();
         Props {
-            entries: self.expanded_record().unwrap_or_else(|| self.entries.clone()),
+            entries: self.entries.clone(),
             proto_flag: std::cell::Cell::new(false),
             shape: self.id_for(&shape_rc),
             shape_rc,
@@ -312,7 +312,7 @@ impl Props {
     pub fn census(&self) -> PropsCensus {
         PropsCensus {
             entries_len: self.entries.len(),
-            entries_cap: self.entries.capacity(),
+            entries_cap: if self.entries.is_shared() { 0 } else { self.entries.cells() },
             entries_shared: self.entries.is_shared(),
             entries_inline: self.entries.is_inline_storage(),
             named_len: self.named_len(),
@@ -354,7 +354,7 @@ impl Props {
     {
         assert_eq!(values.len(), self.entries.len(), "object-template arity");
         let mut entries = EntryVec::with_capacity(self.entries.len());
-        entries.extend_exact(values.by_ref().map(Property::plain));
+        entries.extend_words(values.by_ref().map(PackedValue::pack));
         debug_assert!(values.next().is_none());
         let shape_rc = self.clone_shape_rc();
         Props {
@@ -365,7 +365,7 @@ impl Props {
             elems: self.elems.clone(),
             has_far: std::cell::Cell::new(self.has_far.get()),
             elem_mode: std::cell::Cell::new(self.elem_mode.get()),
-            ctor_capacity: std::cell::Cell::new(0),
+            ctor_capacity: self.ctor_capacity.clone(),
         }
     }
 
@@ -373,7 +373,7 @@ impl Props {
     /// template in an object's inline slots: a plain named map with no element sidecar.
     #[inline]
     pub(crate) fn can_instantiate_inline(&self) -> bool {
-        !self.elems.is_present() && !self.elem_mode.get() && !self.packed_record()
+        !self.elems.is_present() && !self.elem_mode.get()
     }
 
     /// An instance of this template with its shape but no entries yet (see
@@ -389,7 +389,7 @@ impl Props {
             elems: DenseStorage::default(),
             has_far: std::cell::Cell::new(self.has_far.get()),
             elem_mode: std::cell::Cell::new(false),
-            ctor_capacity: std::cell::Cell::new(0),
+            ctor_capacity: self.ctor_capacity.clone(),
         }
     }
 
@@ -405,7 +405,7 @@ impl Props {
     }
 
     /// An instance map of a [`fast_template`](Props::fast_template) whose `len` entries are
-    /// already written at `buf` (a new box's inline slots, `cap` of them). Built by value
+    /// already written at `buf` (a new box's cells, `cap` of them). Built by value
     /// inside the box write, so every field is one direct store.
     ///
     /// # Safety
@@ -413,19 +413,22 @@ impl Props {
     #[inline(always)]
     pub(in crate::value) unsafe fn instantiate_inline_raw(
         &self,
-        buf: *mut crate::value::Property,
+        buf: *mut PackedValue,
         len: usize,
         cap: usize,
     ) -> Props {
         Props {
-            entries: EntryVec::inline_raw(buf, len, cap),
+            entries: EntryVec::inline_raw(buf, len, cap, false),
             proto_flag: std::cell::Cell::new(false),
-            shape: self.shape.clone(),
+            shape: std::cell::Cell::new(match self.shape.get() {
+                odd if odd & SHAPE_ODD != 0 => odd,
+                id => id | SHAPE_NEAR,
+            }),
             shape_rc: self.shape_rc.clone(),
             elems: DenseStorage::default(),
             has_far: std::cell::Cell::new(self.has_far.get()),
             elem_mode: std::cell::Cell::new(false),
-            ctor_capacity: std::cell::Cell::new(0),
+            ctor_capacity: self.ctor_capacity.clone(),
         }
     }
 
@@ -438,7 +441,58 @@ impl Props {
     {
         assert_eq!(values.len(), self.named_len(), "object-template arity");
         assert_eq!(self.entries.len(), 0, "template instance already filled");
-        self.entries.extend_exact(values.map(Property::plain));
+        self.entries.extend_words(values.map(PackedValue::pack));
+        self.note_storage();
+    }
+
+    /// Complete an [`instantiate_shell`](Props::instantiate_shell) map of `template` with copies of
+    /// its properties.
+    pub(in crate::value) fn fill_like(&mut self, template: &Props) {
+        self.entries.extend_exact(template.entries.entries().map(|p| Property::clone(&p)));
+        self.note_storage();
+    }
+
+    /// The property at `slot`, which there is.
+    #[inline(always)]
+    pub(in crate::value) fn entry(&self, slot: usize) -> PropRef<'_> {
+        PropRef::of(self.entries.peek(slot).expect("entry index out of bounds"))
+    }
+
+    /// Have the entries, or room for them, in the `cap` cells at `buf`.
+    ///
+    /// # Safety
+    /// As [`EntryVec::move_to_inline`].
+    #[inline(always)]
+    pub(in crate::value) unsafe fn settle_in_box(&mut self, buf: *mut PackedValue, cap: usize) {
+        self.entries.move_to_inline(buf, cap);
+        self.note_storage();
+    }
+
+    /// Number this template as a site of its own (see [`super::heap::Rooms`]).
+    #[cfg(feature = "compiler")]
+    pub(crate) fn number_site(&self) {
+        self.ctor_capacity.set(super::with_gc_state(|state| state.rooms.site()));
+    }
+
+    /// Say that an ordinary object was made at the place `site` stands for.
+    #[inline]
+    pub(in crate::value) fn set_site(&self, site: u8) {
+        self.ctor_capacity.set(site);
+    }
+
+    /// The number [`Props::number_site`] gave.
+    #[inline(always)]
+    pub(in crate::value) fn site(&self) -> u8 {
+        self.ctor_capacity.get()
+    }
+
+    /// The object has no slot for its property number `n` where they are now.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn outgrow(&self, n: usize) {
+        if self.site() != 0 && !self.elem_mode.get() {
+            super::with_gc_state(|state| state.rooms.outgrown(self.site(), n));
+        }
     }
 
     /// Grow tiny property maps exactly: `Vec`'s default first allocation has room for four
@@ -447,12 +501,22 @@ impl Props {
     #[inline]
     pub(super) fn reserve_entry(&mut self) {
         if self.entries.len() == self.entries.capacity() {
+            self.outgrow(self.entries.len() + 1);
             let additional = if self.entries.len() < 2 {
                 1
             } else {
                 self.entries.len()
             };
-            self.entries.reserve_exact(additional);
+            self.make_room(additional);
+        }
+    }
+
+    /// Slots for `more` entries. Those of an ordinary object that are in its box stay there.
+    pub(super) fn make_room(&mut self, more: usize) {
+        if !self.elem_mode.get() && shapes::split_mark(self.entries.capacity()).is_some() {
+            self.entries.reserve_beside(more);
+        } else {
+            self.entries.reserve_exact(more);
         }
     }
 
@@ -466,10 +530,11 @@ impl Props {
     pub(crate) fn share_entries(&mut self) {
         debug_assert!(
             self.entries
-                .iter()
+                .entries()
                 .all(|p| !p.writable() && !matches!(p.value(), Value::Obj(_)))
         );
         self.entries.make_shared();
+        self.note_storage();
     }
 
     /// Whether this map still holds `template`'s shared entry block untouched.
@@ -503,10 +568,34 @@ impl Props {
         self.shape.get()
     }
 
+    /// [`Props::shape`] without what it says of where the entries are, to compare the keys of objects.
+    #[inline]
+    pub(crate) fn shape_of_keys(&self) -> u32 {
+        self.shape.get() & !SHAPE_PLACE
+    }
+
     /// The object is exotic, or an entry is no writable data property (see [`SHAPE_ODD`]).
     #[inline]
     pub(crate) fn mark_odd(&self) {
-        self.shape.set(self.shape.get() | SHAPE_ODD);
+        self.shape.set(self.shape_of_keys() | SHAPE_ODD);
+    }
+
+    /// The marks of the next shape id (see [`SHAPE_ODD`], [`SHAPE_PLACE`]).
+    #[inline]
+    fn marks(&self) -> u32 {
+        match self.odd() {
+            0 if self.entries.is_inline_storage() => SHAPE_NEAR,
+            0 => shapes::split_mark(self.entries.near_slots()).unwrap_or(0),
+            odd => odd,
+        }
+    }
+
+    /// The entries may be somewhere else now, under the same shape.
+    #[inline]
+    pub(super) fn note_storage(&self) {
+        if self.shape.get() != SHAPE_VIEW {
+            self.shape.set(self.shape_of_keys() | self.marks());
+        }
     }
 
     /// The object is a typed array now.
@@ -554,7 +643,7 @@ impl Props {
 
     /// Number of named (shape-keyed) entries: the length of the named prefix of `entries`.
     #[inline]
-    pub(in crate::value) fn named_len(&self) -> usize {
+    pub(crate) fn named_len(&self) -> usize {
         self.shape_rc.as_ref().map_or(0, |s| s.len())
     }
 
@@ -576,18 +665,21 @@ impl Props {
     /// learned (maximum) size but did not use.
     pub(crate) fn trim_construct_slack(&mut self) {
         self.entries.trim_slack(2);
+        self.note_storage();
     }
 
     /// Shrink the entry and element buffers to their lengths, for a quiescent compaction pass.
     /// Returns the bytes given back.
     pub(crate) fn release_slack(&mut self) -> usize {
-        self.entries.release_slack() + self.elems.release_slack()
+        let entries = self.entries.release_slack();
+        self.note_storage();
+        entries + self.elems.release_slack()
     }
 
     /// Final named-property count of a small ordinary instance, recorded after a successful
     /// construct so later allocations can reserve the right capacity.
     pub(crate) fn observed_instance_capacity(&self) -> usize {
-        if !self.elems.is_present() && self.entries.len() <= 16 {
+        if !self.elems.is_present() && self.entries.len() <= super::heap::INLINE_PROPS_MAX {
             self.entries.len()
         } else {
             0

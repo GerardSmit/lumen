@@ -1724,6 +1724,39 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
     Ok(Value::Obj(obj))
 }
 
+/// `new callee(...args)` where `callee` is a constructor of typed arrays and the arguments are a buffer
+/// of fixed length and whole numbers that lie in it.
+#[cfg(feature = "jit")]
+pub(crate) fn construct_view(i: &mut Interp, callee: &Value, args: &[Value]) -> Option<Value> {
+    let (Value::Obj(f), [Value::Obj(buffer), rest @ ..]) = (callee, args) else { return None };
+    let (kind, proto) = {
+        let f = f.try_borrow().ok()?;
+        let Callable::Native(native) = f.call else { return None };
+        let kind = constructor_kind(native)?;
+        let Value::Obj(proto) = f.props.get("prototype").filter(|p| !p.accessor())?.value() else { return None };
+        (kind, proto)
+    };
+    let at = Gc::as_ptr(buffer) as usize;
+    let bytes = i.array_buffers.get(&at)?.len();
+    if buffer.try_borrow().ok()?.props.get("\u{0}ab_resizable").is_some_and(|p| matches!(p.value(), Value::Bool(true))) {
+        return None;
+    }
+    let whole = |v: Option<&Value>, none: usize| match v {
+        None | Some(Value::Undefined) => Some(none),
+        Some(Value::Num(n)) if *n >= 0.0 && *n <= f64::from(u32::MAX) && n.trunc() == *n => Some(*n as usize),
+        _ => None,
+    };
+    let size = kind.elsize();
+    let offset = whole(rest.first(), 0)?;
+    let left = bytes.checked_sub(offset)?;
+    let len = whole(rest.get(1), left / size)?;
+    if offset % size != 0 || len > left / size || (rest.get(1).is_none_or(|v| matches!(v, Value::Undefined)) && left % size != 0) {
+        return None;
+    }
+    let info = TaInfo { buffer: at, offset, len, kind, track: false };
+    Some(Value::Obj(make_view(i, Some(proto), info, Value::Obj(buffer.clone()))))
+}
+
 pub(super) fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let ptr = map_ptr(&this).ok_or_else(|| i.make_error("TypeError", "set on non-TypedArray"))?;
     let info = *i

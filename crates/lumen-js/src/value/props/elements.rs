@@ -47,15 +47,26 @@ impl Props {
 
     /// The `"length"` property, resolved through the shape's `length` slot memo (one compare, no
     /// hashing). `None` when there is no own `length`.
-    pub(crate) fn length_property(&self) -> Option<&Property> {
-        let slot = self.find("length")?;
-        Some(&self.entries[slot])
+    pub(crate) fn length_property(&self) -> Option<PropRef<'_>> {
+        self.find("length").map(|slot| self.entry(slot))
     }
 
     /// Whether `length` is the only named property.
     #[inline]
     pub(crate) fn only_length(&self) -> bool {
         self.named_len() == 1 && self.find("length").is_some()
+    }
+
+    /// Whether every property is a named one. Its name may be an index.
+    #[inline]
+    pub(crate) fn all_named(&self) -> bool {
+        !self.elems.is_present() && !self.elem_mode.get()
+    }
+
+    /// Whether some property is, or was, no plain data property.
+    #[inline]
+    pub(crate) fn is_noted(&self) -> bool {
+        self.entries.is_noted()
     }
 
     /// Whether there is no property but named ones.
@@ -80,7 +91,7 @@ impl Props {
         let Some(slot) = self.find("length") else {
             return Err(v);
         };
-        let lp = &self.entries[slot];
+        let lp = self.entry(slot);
         let Some(len) = lp.num_value().and_then(crate::eval::array_index).filter(|_| lp.writable()) else {
             return Err(v);
         };
@@ -90,16 +101,21 @@ impl Props {
                 if let Err(p) = self.try_append_element(len, Property::plain(v)) {
                     return Err(p.into_value());
                 }
-                let n = len as f64 + 1.0;
-                self.entries[slot].set_num_over_num(n);
-                return Ok(n);
+                return Ok(self.count_to(slot, len));
             }
         };
         packed.push(PackedValue::pack(v));
         self.note_structural();
+        Ok(self.count_to(slot, len))
+    }
+
+    /// The number at `slot` is one more than `len` now.
+    #[inline]
+    #[cfg(any(test, feature = "compiler"))]
+    fn count_to(&mut self, slot: usize, len: u32) -> f64 {
         let n = len as f64 + 1.0;
-        self.entries[slot].set_num_over_num(n);
-        Ok(n)
+        *self.entries.word_mut(slot).expect("the length") = PackedValue::pack(Value::Num(n));
+        n
     }
 
     /// The own property for canonical index `n`, without hashing. `None` only means "not in the
@@ -116,26 +132,37 @@ impl Props {
         if slot == NO_SLOT {
             return None;
         }
-        Some(PropRef::of(&self.entries[slot as usize]))
+        Some(self.entry(slot as usize))
     }
 
-    /// The own property for index `n`, also one kept among the names.
+    /// The own property for index `n`, `None` when there is none.
     #[inline]
-    pub(crate) fn at_index(&self, n: u32) -> Option<PropRef<'_>> {
-        self.get_index(n).or_else(|| if self.has_far.get() { self.far_index(n) } else { None })
+    pub(crate) fn find_index(&self, n: u32) -> Option<PropRef<'_>> {
+        match self.get_index(n) {
+            None if self.has_far.get() => self.entry_at(self.far_slot(n)?),
+            found => found,
+        }
     }
 
-    #[cold]
-    fn far_index(&self, n: u32) -> Option<PropRef<'_>> {
-        let mut text = lumen_common::integer::IntegerBuffer::default();
-        self.entry_at(self.find(text.signed(n.into()))?)
+    /// The slot of index `n` among the named properties.
+    pub(super) fn far_slot(&self, n: u32) -> Option<usize> {
+        let mut text = [0u8; 10];
+        let (mut at, mut rest) = (text.len(), n);
+        loop {
+            at -= 1;
+            text[at] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        self.find(std::str::from_utf8(&text[at..]).ok()?)
     }
 
-    /// Whether there is no own property for index `n`.
-    #[inline]
-    #[cfg(feature = "jit")]
-    pub(crate) fn lacks_index(&self, n: u32) -> bool {
-        !self.has_far.get() && self.get_index(n).is_none()
+    /// Overwrite the value of index `n` where it is a named property that takes any.
+    pub(crate) fn set_far_value(&mut self, n: u32, v: Value) -> Result<(), Value> {
+        let slot = if self.has_far.get() && self.get_index(n).is_none() { self.far_slot(n) } else { None };
+        if slot.is_some_and(|slot| self.write_data_slot(slot, &v)) { Ok(()) } else { Err(v) }
     }
 
     /// Move packed elements to classic storage: an element is about to need descriptor bits
@@ -167,7 +194,7 @@ impl Props {
                 continue;
             }
             let slot = self.entries.len();
-            self.entries.push(Property::from_elem(w));
+            self.entries.push_word(w);
             self.elems.push(slot as u32);
         }
     }
@@ -392,7 +419,7 @@ impl Props {
         {
             return None;
         }
-        let p = &self.entries[slot as usize];
+        let p = self.entry(slot as usize);
         if p.accessor() || !p.configurable() {
             return None;
         }

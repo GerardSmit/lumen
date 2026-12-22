@@ -213,6 +213,10 @@ pub trait MachInst: Clone + fmt::Debug {
     fn as_move(&self) -> Option<(VReg, VReg)> {
         None
     }
+    /// Whether this may branch out of its block before the block's end.
+    fn leaves_early(&self) -> bool {
+        false
+    }
     /// Whether this is a call (values live across it prefer callee-saved registers).
     fn is_call(&self) -> bool {
         false

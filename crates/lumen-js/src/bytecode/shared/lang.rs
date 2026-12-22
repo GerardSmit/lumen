@@ -89,6 +89,9 @@ impl JsLang {
         if name == "length" {
             return self.0.plain_length(o);
         }
+        if let Some(v) = self.0.view_field(o, &name) {
+            return Some(v);
+        }
         if ic.get().depth == crate::bytecode::IC_EMPTY {
             return None;
         }
@@ -96,7 +99,7 @@ impl JsLang {
     }
 
     /// The text of strings and numbers one after another when it is short.
-    fn join_short<'a>(&self, parts: impl Iterator<Item = &'a Value>) -> Option<crate::lstr::LStr> {
+    pub(crate) fn join_short<V: std::ops::Deref<Target = Value>>(&mut self, parts: impl Iterator<Item = V>) -> Option<crate::lstr::LStr> {
         const MOST: usize = 256;
         let mut out = [0u8; MOST];
         let mut at = 0;
@@ -110,12 +113,15 @@ impl JsLang {
             Some(())
         };
         for v in parts {
-            match v {
+            match &*v {
                 Value::Str(s) if s.len() <= MOST => put(s.as_str().as_bytes())?,
                 Value::Num(n) => match lumen_common::float::IntegerBuffer::default().exact(*n) {
                     Some(text) => put(text.as_bytes())?,
-                    None => put(self.0.num_to_str(*n).as_bytes())?,
+                    None => put(self.0.number_kept(*n).as_str().as_bytes())?,
                 },
+                Value::Bool(b) => put(if *b { b"true" } else { b"false" })?,
+                Value::Undefined => put(b"undefined")?,
+                Value::Null => put(b"null")?,
                 _ => return None,
             }
         }
@@ -362,6 +368,11 @@ impl Lang for JsLang {
             return Some(crate::bytecode::ctor_plan::Instances::of(by?)?.record(insn, insn.aux2 as usize));
         }
         ((ext::IR..ext::IR_END).contains(&insn.opcode())).then(|| crate::ir::runtime::jit_record(p, insn)).flatten()
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_ext_words(insn: &Insn) -> Option<lumen_vm::bytecode::jit::ExtWords> {
+        ((ext::IR..ext::IR_END).contains(&insn.opcode())).then(|| crate::ir::runtime::jit_words(insn)).flatten()
     }
 
     #[cfg(feature = "jit")]
@@ -618,15 +629,7 @@ impl Lang for JsLang {
             let e = self.0.throw("RangeError", "Invalid string length");
             return Err(self.abrupt(e));
         }
-        let refs: Vec<&crate::lstr::LStr> = parts.iter().collect();
-        match crate::lstr::LStr::concat_all(&refs) {
-            Some(s) => Ok(Value::Str(s)),
-            None => {
-                let mut joined = parts[0].clone();
-                for p in &parts[1..] { joined = crate::lstr::LStr::join(&joined, p); }
-                Ok(Value::Str(joined))
-            }
-        }
+        Ok(Value::Str(join_all(&parts)))
     }
 
     #[inline(always)]
@@ -647,7 +650,10 @@ impl Lang for JsLang {
         match (obj, key) {
             (Value::Obj(o), Value::Num(n)) => match self.0.elem_hit(o, *n) {
                 Some(v) => Some(v),
-                None => self.0.fast_get_elem(o, *n),
+                None => self.0.fast_get_elem(o, *n).or_else(|| {
+                    let k = crate::eval::array_index(*n)?;
+                    kept_value(leaf_data(o, |props| props.find_index(k)))
+                }),
             },
             (Value::Str(s), Value::Num(n)) => {
                 crate::bytecode::str_index_fast(s, *n).or_else(|| crate::bytecode::str_index_units(&mut self.0, s, *n))
@@ -721,7 +727,7 @@ impl Lang for JsLang {
             Value::Obj(o) => {
                 Interp::ic_set_hit(o, val, ic) || {
                     let name = self.field_text(name);
-                    self.0.try_ic_set(o, name, val, ic)
+                    self.0.try_ic_set(o, name, val, ic) || (name == "length" && shorten(o, val))
                 }
             }
             _ => false,
@@ -1059,12 +1065,19 @@ impl Lang for JsLang {
     const JIT_GLOBAL_SET: Option<lumen_vm::bytecode::jit::GlobalSetFn<Self>> = Some(super::emit::layout::global_set);
 
     #[cfg(feature = "jit")]
+    const JIT_GLOBAL_CLASS: lumen_codegen::ir::AliasClass = super::emit::layout::VARIABLE_CLASS;
+
+    #[cfg(feature = "jit")]
     fn jit_view(&mut self) -> Self::JitView {
         super::emit::layout::View::new(&self.0)
     }
 
     #[cfg(feature = "jit")]
     fn jit_look(&mut self, view: &mut Self::JitView, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
+        if insn.op().is_none() {
+            view.look_made(&self.0, p, insn);
+            return None;
+        }
         if matches!(insn.op(), Some(lumen_vm::bytecode::Op::GetField | lumen_vm::bytecode::Op::SetField)) && !view.has_key(p, insn.k()) {
             view.look_key(p, insn.k(), field_key(&mut self.0, p, insn.k()));
         }
@@ -1173,6 +1186,17 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     const JIT_EACH: Option<for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value> =
         Some(super::emit::layout::length);
+    #[cfg(feature = "jit")]
+    const JIT_JOIN: Option<lumen_vm::bytecode::jit::JoinSpec> = Some(lumen_vm::bytecode::jit::JoinSpec {
+        tag: 6,
+        of: || std::rc::Rc::new(super::emit::records::Joined),
+        others: 1 | 1 << 2 | 1 << 3 | 1 << 4,
+        // SAFETY: the shared JIT passes a prototype of this language.
+        adds: |p, after| unsafe { &*p.cast::<lumen_vm::bytecode::Proto<JsLang>>() }.data.mark(after).is_none(),
+        short: super::emit::layout::guard_short,
+        text: crate::ir::runtime::formats,
+    });
+
     #[cfg(feature = "jit")]
     const JIT_EACH_LIST: Option<lumen_vm::bytecode::jit::EachList> = Some(super::super::walk::LIST);
 
@@ -1283,6 +1307,8 @@ impl Lang for JsLang {
         usual: super::emit::layout::usual_steps,
         unpack: crate::ir::runtime::unpacks,
         entry: Some(crate::builtins::collections::word_entry),
+        step: Some(super::emit::layout::step_entry),
+        start_entries: Some(crate::ir::runtime::word_start),
         pairs: |at| crate::builtins::collections::LoopAt::of(at).is_some_and(|at| at.kind == 2),
         pair: || std::rc::Rc::new(super::emit::records::List(2)),
     });
@@ -1300,8 +1326,8 @@ impl Lang for JsLang {
             put: super::emit::layout::elem_view_put,
         }),
         plain: Some(lumen_vm::bytecode::jit::ElemPlainRef {
-            at: super::emit::layout::elem_plain_at,
-            put: super::emit::layout::prop_put_plain,
+            at: super::emit::layout::elem_any_at,
+            class: super::emit::layout::ELEMENT_CLASS,
         }),
         append: Some(crate::builtins::collections::APPEND),
         get_key: Some(crate::builtins::collections::GET_KEY),
@@ -1353,6 +1379,7 @@ impl Lang for JsLang {
         tags: 1 << 8,
         getter: Some(|fb, cells, obj, miss| super::emit::layout::getter_word(fb, obj, site_ways(cells), miss)),
         full: |cells| unsafe { crate::bytecode::PropCaches::full(&*cells) },
+        several: |cells| site_ways(cells).filter(|c| c.get().depth != crate::bytecode::IC_EMPTY).count() > 1,
         calls: |cells| {
             let getter = |d: u8| d < 0x80 && d & crate::bytecode::IC_GETTER != 0;
             site_ways(cells).any(|c| getter(c.get().depth))
@@ -1701,6 +1728,7 @@ unsafe extern "C" fn leaf_field(lang: *mut u8, obj: *const u8, proto: *const u8,
     use lumen_vm::value::PackSpec;
     let hole = <crate::value::JsPack as PackSpec>::HOLE;
     let kept = |v: Value| crate::value::PackedValue::pack(v).bits();
+    let i = &(*(lang as *const JsLang)).0;
     // The object or its prototype keeps the value, so its word stays valid once the copy is released.
     let Value::Obj(o) = &*(obj as *const Value) else { return hole };
     let cache = &*cells.cast();
@@ -1714,17 +1742,59 @@ unsafe extern "C" fn leaf_field(lang: *mut u8, obj: *const u8, proto: *const u8,
     if name.as_bytes().first().is_none_or(|b| b.is_ascii_digit()) {
         return hole;
     }
-    if let Some(v) = (*(lang as *const JsLang)).0.try_ic_get(o, name, cache) {
+    if let Some(v) = i.view_field(o, name) {
         return kept(v);
     }
-    leaf_data(o, |props| Ok(props.get(name)))
+    if let Some(v) = i.try_ic_get(o, name, cache) {
+        return kept(v);
+    }
+    leaf_data(o, |props| props.get(name))
+}
+
+/// The texts `parts` one after another, which are not too long for one.
+fn join_all(parts: &[crate::lstr::LStr]) -> crate::lstr::LStr {
+    let refs: Vec<&crate::lstr::LStr> = parts.iter().collect();
+    crate::lstr::LStr::concat_all(&refs)
+        .unwrap_or_else(|| parts[1..].iter().fold(parts[0].clone(), |joined, p| crate::lstr::LStr::join(&joined, p)))
+}
+
+#[cfg(feature = "jit")]
+impl JsLang {
+    /// The text of `values`, texts and others with a fixed text, one after another.
+    pub(crate) fn joined(&mut self, values: &[Value]) -> crate::lstr::LStr {
+        match values {
+            [Value::Str(s)] => s.clone(),
+            [Value::Num(n)] => self.0.number_text(*n),
+            _ => self.join_short(values.iter()).unwrap_or_else(|| {
+                let parts = values.iter().map(|v| match v {
+                    Value::Str(s) => s.clone(),
+                    Value::Num(n) => self.0.number_text(*n),
+                    v => self.0.to_string(v).unwrap_or_else(|_| "".into()),
+                });
+                join_all(&parts.collect::<Vec<_>>())
+            }),
+        }
+    }
+}
+
+/// `o.length = to` of an array that is at least that long.
+fn shorten(o: &crate::value::Gc, to: &Value) -> bool {
+    let Value::Num(n) = to else { return false };
+    let len = *n as u32;
+    let Ok(mut b) = o.try_borrow_mut() else { return false };
+    f64::from(len) == *n && matches!(b.exotic, crate::value::Exotic::Array) && b.ic_plain.get() && b.props.shorten(len as usize)
+}
+
+/// The value of a word that something else keeps, none for the hole.
+fn kept_value(bits: u64) -> Option<Value> {
+    // SAFETY: the word is not released.
+    let w = std::mem::ManuallyDrop::new(unsafe { crate::value::PackedValue::from_bits(bits) });
+    (!w.is_hole()).then(|| w.unpack())
 }
 
 /// The data property `find` gives of the ordinary object or array `o` or its prototypes, as a
-/// borrowed word: `undefined` when none has it, the hole when the read needs code or `find` cannot
-/// tell.
-#[cfg(feature = "jit")]
-fn leaf_data(o: &crate::value::Gc, find: impl Fn(&crate::value::Props) -> Result<Option<crate::value::PropRef<'_>>, ()>) -> u64 {
+/// borrowed word: `undefined` when none has it, the hole when the read needs code.
+pub(crate) fn leaf_data(o: &crate::value::Gc, find: impl Fn(&crate::value::Props) -> Option<crate::value::PropRef<'_>>) -> u64 {
     use crate::value::{Exotic, Gc, PackedValue};
     use lumen_vm::value::PackSpec;
     let hole = <crate::value::JsPack as PackSpec>::HOLE;
@@ -1736,11 +1806,10 @@ fn leaf_data(o: &crate::value::Gc, find: impl Fn(&crate::value::Props) -> Result
             return hole;
         }
         match find(&b.props) {
-            Err(()) => return hole,
-            Ok(Some(prop)) if prop.accessor() => return hole,
+            Some(prop) if prop.accessor() => return hole,
             // The object keeps the value, so its word stays valid once this clone is released.
-            Ok(Some(prop)) => return PackedValue::pack(prop.value()).bits(),
-            Ok(None) => {}
+            Some(prop) => return PackedValue::pack(prop.value()).bits(),
+            None => {}
         }
         match b.proto.as_ref() {
             Some(next) => cur = Gc::as_ptr(next),
@@ -1798,10 +1867,7 @@ unsafe extern "C" fn leaf_plain(_: *mut u8, obj: *const u8, n: f64) -> u64 {
     let hole = <crate::value::JsPack as PackSpec>::HOLE;
     let Value::Obj(o) = &*(obj as *const Value) else { return hole };
     if let Some(k) = crate::eval::array_index(n) {
-        return leaf_data(o, |props| match props.get_index(k) {
-            None if !props.lacks_index(k) => Err(()),
-            found => Ok(found),
-        });
+        return leaf_data(o, |props| props.find_index(k));
     }
     if !(-1e9..0.0).contains(&n) || n.fract() != 0.0 {
         return hole;
@@ -1813,7 +1879,7 @@ unsafe extern "C" fn leaf_plain(_: *mut u8, obj: *const u8, n: f64) -> u64 {
     }
     let len = 12 - rest.len();
     let Ok(name) = std::str::from_utf8(&text[..len]) else { return hole };
-    leaf_data(o, |props| Ok(props.get(name)))
+    leaf_data(o, |props| props.get(name))
 }
 
 // The IC layouts agree: a JS property site's ways are a shared IC slot's.
@@ -1866,6 +1932,17 @@ pub(super) fn view_layout() -> (i32, i32, u8) {
     *AT.get_or_init(|| {
         let c = crate::value::Callable::View(Box::new(crate::builtins::typedarray::TaWin::empty()));
         let crate::value::Callable::View(v) = &c else { unreachable!() };
+        callable_layout(&c, v as *const _ as *const u8)
+    })
+}
+
+/// [`callable_layout`] of a Map or Set: the pointer to its entries.
+#[cfg(feature = "jit")]
+pub(super) fn entries_layout() -> (i32, i32, u8) {
+    static AT: std::sync::OnceLock<(i32, i32, u8)> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let c = crate::value::Callable::Entries(std::ptr::NonNull::dangling());
+        let crate::value::Callable::Entries(v) = &c else { unreachable!() };
         callable_layout(&c, v as *const _ as *const u8)
     })
 }

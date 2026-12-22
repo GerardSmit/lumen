@@ -40,8 +40,8 @@ pub trait ShapeKeys: Sized + 'static {
 /// objects share it, so adding the same first key to two of them lands on the same child shape.
 pub const SHAPE_EMPTY: u32 = 0;
 
-/// A bit no shape id has, for what an object adds to the copy of the id it keeps.
-pub const SHAPE_FLAG: u32 = 1 << 30;
+/// The bits no shape id has, for what an object adds to the copy of the id it keeps.
+pub const SHAPE_MARKS: u32 = 0b1111 << 27;
 
 /// Key count up to which a shape answers lookups by a linear scan of its key list; past it a hash
 /// index.
@@ -674,10 +674,12 @@ pub const MAX_CHURN: u32 = 1024;
 /// Floor for [`ShapeTable::sweep_at`].
 const SWEEP_MIN: usize = 4096;
 
-/// The last shared id: owned ids count down from `u32::MAX`.
-const MAX_SHARED_ID: u32 = SHAPE_FLAG - 1;
-/// The first id of an owned shape; they count down to the shared ones' half.
-const FIRST_OWNED_ID: u32 = !SHAPE_FLAG - 1;
+/// An id without marks that no shape has.
+pub const SHAPE_NONE: u32 = (1 << 27) - 1;
+/// The last shared id: owned ids have the top bit.
+const MAX_SHARED_ID: u32 = SHAPE_NONE - 1;
+/// The first id of an owned shape; they count down to the top bit alone.
+const FIRST_OWNED_ID: u32 = !SHAPE_MARKS - 1;
 
 /// The shape transition tree plus the id → shape index and the key intern table. A shape id
 /// encodes an *ordered sequence of keys* — two maps share an id exactly when they added the same

@@ -26,12 +26,10 @@ use crate::value::{PackLayoutInfo, VmValue};
 impl PackLayoutInfo {
     /// Classify a NaN-boxed word using this layout's first reserved tag.
     pub fn emit_is_number(&self, fb: &mut lumen_codegen::FunctionBuilder<'_>, word: V) -> V {
-        let shift = fb.iconst(Type::I64, self.tag_shift as i64);
-        let top = fb.binary(BinaryOp::Ushr, word, shift);
-        let mask = fb.iconst(Type::I64, 0x7fff);
-        let tag = fb.binary(BinaryOp::Band, top, mask);
-        let canon = fb.iconst(Type::I64, ((self.canon_nan >> self.tag_shift) & 0x7fff) as i64);
-        fb.icmp(IntCC::Ule, tag, canon)
+        // Without its sign, a word is below the first tag above the NaN of numbers.
+        let unsigned = fb.binary(BinaryOp::Iadd, word, word);
+        let tags = fb.iconst(Type::I64, (((self.canon_nan >> self.tag_shift) + 1) << (self.tag_shift + 1)) as i64);
+        fb.icmp(IntCC::Ult, unsigned, tags)
     }
 
     /// The packed word of an F64. Preserve signed zero and use the layout's
@@ -1424,6 +1422,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         match found {
             GlobalAt::Word(w) => self.word_to(a, w, words, slow, join)?,
             GlobalAt::At(p, o) => {
+                self.global_at(p);
                 self.move_boxed(a, Src::Mem(p, o), pc, Fallback::Op);
                 self.fb.jump(join, &[]);
             }

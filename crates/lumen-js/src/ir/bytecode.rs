@@ -547,6 +547,7 @@ struct Refs {
     templates: Vec<Template>,
     own_keys: u32,
     literals: Vec<Literal>,
+    lives: Vec<[u64; 4]>,
 }
 
 impl Refs {
@@ -592,6 +593,10 @@ struct Bytecode<'a> {
     /// A function that function objects have already.
     shown: Option<(FuncId, Rc<ast::Function>)>,
 }
+
+/// What tells the instruction at `at`, written at `pc`, from other places that make objects, most of the
+/// time.
+fn new_place(at: usize, pc: usize) -> u32 { 1 + (at * 31 + pc) as u32 % 255 }
 
 fn byte(r: Reg) -> Result<u8, String> { u8::try_from(r).map_err(|_| format!("register {r} does not fit an operand")) }
 
@@ -689,6 +694,18 @@ impl Bytecode<'_> {
             keys.push(Rc::from(key));
         }
         Some(keys)
+    }
+
+    /// The last operand of an `ITERATE` whose source is not read again.
+    fn last_loop(&self, function: &Function, live: [u64; 4]) -> u8 {
+        let lives = &mut self.refs.borrow_mut();
+        let lives = &mut lives.entry(function.origin).or_default().lives;
+        let k = lives.iter().position(|l| *l == live).unwrap_or(lives.len());
+        let Some(c) = u8::try_from(k).ok().and_then(|k| k.checked_add(code::ITERATE_LAST)) else { return 0 };
+        if k == lives.len() {
+            lives.push(live);
+        }
+        c
     }
 
     /// The aux word of an object literal with these keys.
@@ -810,7 +827,7 @@ impl Target<JsLang> for Bytecode<'_> {
         }
         let ir = IrFunction {
             func, chunk: self.empty.clone(), cleanup: Box::default(), templates: Box::default(), own_keys: Box::default(),
-            literals: Box::default(), later: Some(later.clone()),
+            literals: Box::default(), lives: Box::default(), later: Some(later.clone()),
         };
         Some(Data::later(ir, flags))
     }
@@ -821,6 +838,7 @@ impl Target<JsLang> for Bytecode<'_> {
         let templates = std::mem::take(&mut refs.templates).into_boxed_slice();
         let own_keys = (0..refs.own_keys).map(|_| OwnKey::default()).collect();
         let literals = std::mem::take(&mut refs.literals).into_boxed_slice();
+        let lives = std::mem::take(&mut refs.lives).into_boxed_slice();
         let layout = self.layouts.get(&f.origin).copied().unwrap_or_default();
         let place = |at: usize, words: usize| placed.main.get(at).map(|&pc| pc + words);
         let mut calls = vec![u32::MAX; placed.end + 1];
@@ -877,7 +895,7 @@ impl Target<JsLang> for Bytecode<'_> {
         if f.traits.primed {
             flags |= FN_PRIMED;
         }
-        Data::ir(IrFunction { func, chunk, cleanup: cleanup.into_boxed_slice(), templates, own_keys, literals, later: None }, flags, calls, marks)
+        Data::ir(IrFunction { func, chunk, cleanup: cleanup.into_boxed_slice(), templates, own_keys, literals, lives, later: None }, flags, calls, marks)
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, JsLang>) -> Result<bool, String> {
@@ -971,7 +989,9 @@ impl Target<JsLang> for Bytecode<'_> {
                 put(out, code::ACCESSOR, (byte(*on)?, byte(*key)?, byte(*f)?), aux);
             }
             Op::New { dst, kind: abi::LIST, items } => put(out, code::NEW_LIST, (byte(*dst)?, first(items)?, size(items.len())?), 0),
-            Op::New { dst, kind: abi::OBJECT, items } if items.is_empty() => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), 0),
+            Op::New { dst, kind: abi::OBJECT, items } if items.is_empty() => {
+                put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), new_place(at, out.pc()));
+            }
             Op::New { dst, kind: abi::OBJECT, items } if items.len() % 2 == 0 && !items.contains(dst) => {
                 match (Self::record_keys(out), first(items)) {
                     (Some(keys), Ok(base)) => {
@@ -991,7 +1011,7 @@ impl Target<JsLang> for Bytecode<'_> {
                 put(out, code::NEW_LITERAL, (byte(*dst)?, 0, 0), k);
             }
             Op::NewSized { dst, kind: abi::LIST, .. } => put(out, code::NEW_LIST, (byte(*dst)?, 0, 0), 0),
-            Op::NewSized { dst, kind: abi::OBJECT, keys, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), *keys),
+            Op::NewSized { dst, kind: abi::OBJECT, keys, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), new_place(at, out.pc()) | (*keys).min(1 << 16) << 8),
             Op::NewCopy { dst, kind: abi::OBJECT, from, room } => put(out, code::NEW_COPY, (byte(*dst)?, byte(*from)?, 0), *room),
             Op::NewObject { dst, proto, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, byte(*proto)?, 1), 0),
             Op::NewClass { dst, bases, members: None, .. } => {
@@ -1100,7 +1120,12 @@ impl Target<JsLang> for Bytecode<'_> {
             Op::Iterate { .. } | Op::Next { .. } | Op::CloseIterator { .. } if !out.paired() => {
                 return Err("an iterator without a register for its position".into());
             }
-            Op::Iterate { dst, src, .. } => put(out, code::ITERATE, (byte(*dst)?, byte(*src)?, 0), 0),
+            Op::Iterate { dst, src, .. } => {
+                let (dst, src) = (byte(*dst)?, byte(*src)?);
+                let last = dst == src || !out.kept(src);
+                let c = if last { self.last_loop(function, out.kept_places()) } else { 0 };
+                put(out, code::ITERATE, (dst, src, c), 0);
+            }
             Op::Next { dst, iterator, has } => {
                 out.abc(B::IterNext, byte(*dst)?, byte(*iterator)?, byte(*has)?);
             }
@@ -1132,7 +1157,7 @@ impl Target<JsLang> for Bytecode<'_> {
                     put(out, code::DELEGATE_ASYNC, (byte(*dst)?, t, 0), 0);
                     return Ok(true);
                 }
-                put(out, code::ITERATE, (t, byte(*src)?, 1), 0);
+                put(out, code::ITERATE, (t, byte(*src)?, code::ITERATE_RECORD), 0);
                 put(out, code::DELEGATE, (byte(*dst)?, t, 0), 0);
             }
             Op::IterateAsync { dst, src } => put(out, code::ITERATE_ASYNC, (byte(*dst)?, byte(*src)?, 0), 0),

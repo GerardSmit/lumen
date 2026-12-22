@@ -2,6 +2,7 @@
 use super::shapes::{Shape, array_length_shape};
 use super::{DenseBuffers, DenseStorage};
 use super::{EntryVec, PackedVec, Props};
+#[cfg(test)]
 use crate::value::Property;
 #[cfg(any(test, feature = "compiler"))]
 use crate::value::Value;
@@ -33,20 +34,20 @@ impl Props {
     }
 
     /// A new array box's complete map, built by value inside the box write: the `{length}`
-    /// shape `shape`, its `length` entry already written at `named` (the box's inline slots,
-    /// `cap` of them) and the element sidecar `elems` (none for an empty array).
+    /// shape `shape`, its `length` entry already written at `named` (the box's cells, `cap` of them:
+    /// the value in the first, the attributes in the last) and the element sidecar `elems` (none for an empty array).
     ///
     /// # Safety
     /// As [`EntryVec::inline_raw`] with one initialized entry.
     #[inline(always)]
     pub(in crate::value) unsafe fn array_inline_raw(
         shape: Rc<Shape>,
-        named: *mut Property,
+        named: *mut crate::value::PackedValue,
         cap: usize,
         elems: DenseStorage,
     ) -> Props {
         Props {
-            entries: EntryVec::inline_raw(named, 1, cap),
+            entries: EntryVec::inline_raw(named, 1, cap, true),
             shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),
             shape_rc: Some(shape),
             elems,

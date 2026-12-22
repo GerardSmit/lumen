@@ -8,10 +8,39 @@ pub(super) use lumen_vm::table::shapes::{OWNED_THRESHOLD, SHAPE_EMPTY};
 /// Set in a map's shape id ([`Props::shape`](super::Props::shape)) unless the id alone says that
 /// its object is ordinary (`Exotic::None`, `Object::ic_plain`) and that every named entry is a
 /// writable data property of its own. Once set it stays.
-pub(crate) use lumen_vm::table::shapes::SHAPE_FLAG as SHAPE_ODD;
+pub(crate) const SHAPE_ODD: u32 = 1 << 30;
+/// What a map's shape id says of where its entries are: [`SHAPE_NEAR`], one of [`split_mark`], or
+/// nothing, as always with [`SHAPE_ODD`].
+pub(crate) const SHAPE_PLACE: u32 = 0b111 << PLACE_SHIFT;
+const PLACE_SHIFT: u32 = 27;
+/// All are in the slots of the object's own box.
+pub(crate) const SHAPE_NEAR: u32 = 1 << PLACE_SHIFT;
+use lumen_vm::table::shapes::SHAPE_MARKS;
+const _: () = assert!(SHAPE_ODD | SHAPE_PLACE == SHAPE_MARKS);
+
+/// The slots of the boxes whose entries may be split: the box is full and the other ones are elsewhere.
+const SPLIT: [usize; 5] = [2, 4, 6, 8, 12];
+const _: () = assert!(SPLIT[SPLIT.len() - 1] <= lumen_vm::table::entry_vec::NEAR_MAX);
+
+/// The mark for entries of which the first `near` are in the box.
+#[inline]
+pub(crate) fn split_mark(near: usize) -> Option<u32> {
+    SPLIT.iter().position(|&n| n == near).map(|k| (k as u32 + 2) << PLACE_SHIFT)
+}
+
+/// Whether the shape id `shape` says that the entry at `slot` is in the box.
+#[cfg(feature = "jit")]
+pub(crate) fn slot_in_box(shape: u32, slot: u32) -> bool {
+    match (shape & SHAPE_PLACE) >> PLACE_SHIFT {
+        _ if shape & SHAPE_ODD != 0 => false,
+        0 => false,
+        1 => true,
+        k => (slot as usize) < SPLIT[k as usize - 2],
+    }
+}
 /// The shape id of a typed array without a named property of its own. No shape in the table has it. It
 /// says nothing of the names a typed array answers itself (see [`answers`]).
-pub(crate) const SHAPE_VIEW: u32 = SHAPE_ODD - 1;
+pub(crate) const SHAPE_VIEW: u32 = lumen_vm::table::shapes::SHAPE_NONE;
 
 /// Whether a typed array may answer `name` itself, without a property of that name.
 pub(crate) fn answers(name: &str) -> bool {
@@ -190,7 +219,7 @@ pub(super) fn shape_without(from: &Rc<Shape>, slot: usize) -> Option<Rc<Shape>> 
 #[cfg(any(feature = "jit", test))]
 pub(crate) fn jit_shared_shape(id: u32) -> Option<(usize, u32)> {
     with_shapes(|t| {
-        let s = t.tree.pin(id & !SHAPE_ODD)?;
+        let s = t.tree.pin(id & !SHAPE_MARKS)?;
         Some((unsafe { *(s as *const Rc<Shape> as *const usize) }, s.len() as u32))
     })
 }
@@ -205,7 +234,7 @@ pub(crate) fn proto_epoch_addr() -> usize {
 /// reclaimed. The fills that record ids only ever record shared ones.
 #[cfg(any(test, feature = "compiler"))]
 pub(super) fn shape_by_id(id: u32) -> Option<Rc<Shape>> {
-    with_shapes(|t| t.tree.by_id(id & !SHAPE_ODD).cloned())
+    with_shapes(|t| t.tree.by_id(id & !SHAPE_MARKS).cloned())
 }
 
 /// A fresh owned shape holding `keys` (the object detaches from the tree).

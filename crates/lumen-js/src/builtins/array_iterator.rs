@@ -69,7 +69,7 @@ fn write_index(i: &mut Interp, this: &Value, next: f64) -> Result<(), Value> {
     if let Value::Obj(o) = this {
         let mut b = o.borrow_mut();
         if matches!(b.exotic, Exotic::None) && b.ic_plain.get() {
-            if let Some(p) = b
+            if let Some(mut p) = b
                 .props
                 .get_mut("__ai_index")
                 .filter(|p| !p.accessor() && p.writable() && matches!(p.value(), Value::Num(_)))
