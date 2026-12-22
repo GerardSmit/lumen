@@ -283,6 +283,7 @@ impl Lang for JsLang {
             kind: Some(cell_kind),
             kind_class: super::emit::layout::HEADERS,
             class: super::emit::layout::CELLS,
+            relied: Some(super::emit::layout::borrow_offset),
         }),
         call: Some(CallSpec {
             tag: 8,
@@ -859,12 +860,9 @@ impl Lang for JsLang {
     }
     #[inline]
     fn cell_set(cell: &Value, v: Value) {
-        let Value::Obj(o) = cell else { return };
-        let old = match &mut o.borrow_mut().call {
-            crate::value::Callable::Cell(slot) => std::mem::replace(slot, crate::value::PackedValue::pack(v)),
-            _ => return,
-        };
-        drop(old);
+        if let Value::Obj(o) = cell {
+            crate::value::set_cell(o, v);
+        }
     }
     fn new_closure(&mut self, c: lumen_vm::bytecode::Closure<Self>) -> Value {
         super::function_object(&mut self.0, c)
@@ -1070,8 +1068,8 @@ impl Lang for JsLang {
     const JIT_GLOBAL_CLASS: lumen_codegen::ir::AliasClass = super::emit::layout::VARIABLE_CLASS;
 
     #[cfg(feature = "jit")]
-    fn jit_view(&mut self) -> Self::JitView {
-        super::emit::layout::View::new(&self.0)
+    fn jit_view(&mut self, given: std::rc::Rc<lumen_vm::bytecode::jit::Given<Self>>) -> Self::JitView {
+        super::emit::layout::View::new(&self.0, given)
     }
 
     #[cfg(feature = "jit")]
@@ -1090,6 +1088,11 @@ impl Lang for JsLang {
         }
         match insn.op() {
             Some(lumen_vm::bytecode::Op::GetField) => {}
+            Some(lumen_vm::bytecode::Op::GetUpvalCell) => return view.look_cell(object?),
+            Some(lumen_vm::bytecode::Op::SetUpvalCell) => {
+                view.write_cell(object?);
+                return None;
+            }
             Some(lumen_vm::bytecode::Op::SetField) => {
                 view.look_shapes(site_ways(p.ic(insn.ic())));
                 return None;
@@ -1112,6 +1115,8 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     const JIT_STEADY_FIELD: Option<lumen_vm::bytecode::jit::SteadyFieldFn<Self>> = Some(super::emit::layout::steady_field);
+    #[cfg(feature = "jit")]
+    const JIT_STEADY_CELL: Option<lumen_vm::bytecode::jit::SteadyCellFn<Self>> = Some(super::emit::layout::steady_cell);
     #[cfg(feature = "jit")]
     const JIT_KIND_FIELD: Option<lumen_vm::bytecode::jit::KindFieldFn<Self>> = Some(super::emit::layout::kind_field);
 

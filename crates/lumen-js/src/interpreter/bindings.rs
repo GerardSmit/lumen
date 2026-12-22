@@ -16,7 +16,7 @@ pub struct VarMap {
     generation: std::cell::Cell<u32>,
     /// Set once a per-site name resolution walked through this map (see
     /// `interpreter::name_cache`): from then on its structural mutations bump the scope epoch.
-    observed: std::cell::Cell<bool>,
+    observed: std::cell::Cell<u8>,
     /// The owning scope's flags (`interpreter::SCOPE_*`), here to share this struct's padding.
     scope_flags: u8,
     /// The cycle collector's per-scope scratch (see `Interp::gc_collect`), in the padding.
@@ -24,6 +24,12 @@ pub struct VarMap {
 }
 
 const _: () = assert!(std::mem::size_of::<VarMap>() <= 32);
+
+/// Bit of [`VarMap::observed`]: a cached name resolution walked through the map.
+const WALKED: u8 = 1;
+/// Bit of [`VarMap::observed`]: compiled code takes for given that the generation stays.
+#[cfg(feature = "jit")]
+const RELIED: u8 = 2;
 
 const SMALL_VAR_MAP_CAPACITY: usize = 8;
 
@@ -93,7 +99,7 @@ impl VarMap {
         Self {
             map,
             generation: std::cell::Cell::new(generation),
-            observed: std::cell::Cell::new(false),
+            observed: std::cell::Cell::new(0),
             scope_flags: 0,
             gc: std::cell::Cell::new(0),
         }
@@ -152,8 +158,13 @@ impl VarMap {
     }
     #[inline]
     fn bump(&self) {
-        if self.observed.get() {
+        if self.observed.get() != 0 {
             crate::value::bump_scope_epoch();
+            #[cfg(feature = "jit")]
+            if self.observed.get() & RELIED != 0 {
+                self.observed.set(WALKED);
+                lumen_vm::heap::changed_at(self.generation.as_ptr() as usize);
+            }
         }
         // Zero is reserved for pristine compiled layouts. Once structural mutation has
         // invalidated an activation's native binding base, wrapping must never revive it.
@@ -260,7 +271,13 @@ impl VarMap {
     /// Mark this map as walked by a cached name resolution (see the `observed` field).
     #[inline]
     pub(crate) fn observe(&self) {
-        self.observed.set(true);
+        self.observed.set(self.observed.get() | WALKED);
+    }
+    /// Have `flag` read 0 once the generation changes; `false` when it does too often.
+    #[cfg(feature = "jit")]
+    pub(crate) fn rely(&self, flag: &lumen_vm::heap::Flag) -> bool {
+        self.observed.set(self.observed.get() | RELIED);
+        lumen_vm::heap::rely_at(self.generation.as_ptr() as usize, flag)
     }
     /// The address of `k`'s binding (see [`VarMap::entry_ptrs`]).
     pub(crate) fn binding_ptr(&mut self, k: &str) -> Option<*mut Binding> {

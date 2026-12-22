@@ -114,6 +114,7 @@ static CALL_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 #[cfg(feature = "jit")]
 pub(crate) fn invalidate_direct() {
     CALL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    lumen_vm::heap::changed_at(CALL_EPOCH.as_ptr() as usize);
 }
 
 #[cfg(feature = "jit")]

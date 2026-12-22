@@ -847,18 +847,16 @@ impl Made {
 
     /// What an instance inherits as `name` that is expected to stay, for as long as [`Made::flags`]
     /// are on.
-    pub(crate) fn inherits(&self, name: &str) -> Option<lumen_vm::bytecode::jit::Steady> {
+    pub(crate) fn inherits(
+        &self, name: &str, given: &lumen_vm::bytecode::jit::Given<super::shared::JsLang>,
+    ) -> Option<lumen_vm::bytecode::jit::Steady> {
         let found = self.chain.iter().find_map(|o| {
             let o = o.upgrade()?;
             let slot = o.try_borrow().ok()?.props.slot_of(name)?;
             Some((o, slot))
         });
         let (o, slot) = found?;
-        // For-in shows what programs change.
-        if o.try_borrow().ok()?.props.entry_at(slot)?.enumerable() {
-            return None;
-        }
-        super::shared::emit::layout::held(&o, slot)
+        crate::value::facts::property(&o, name, slot, false, given)
     }
 }
 

@@ -199,7 +199,8 @@ pub const STATIC_CHAIN: usize = 4;
 pub(crate) struct NameProof {
     pub anchor: usize,
     pub pin: std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope>>,
-    pub gens: Vec<(usize, u32)>,
+    /// The scopes that have to stay as they are.
+    pub scopes: Vec<Env>,
     pub holder: NameHolder,
 }
 
@@ -214,11 +215,11 @@ pub(crate) enum NameHolder {
 
 #[cfg(feature = "jit")]
 impl NameProof {
-    fn new(anchor: &Env, gens: Vec<(usize, u32)>, holder: NameHolder) -> Self {
+    fn new(anchor: &Env, scopes: Vec<Env>, holder: NameHolder) -> Self {
         Self {
             anchor: Rc::as_ptr(anchor) as usize,
             pin: Rc::downgrade(anchor),
-            gens,
+            scopes,
             holder,
         }
     }
@@ -979,15 +980,11 @@ impl Chunk {
         if Rc::as_ptr(&anchor) as usize != ic.env {
             return None;
         }
-        let gens = {
-            let s = anchor.try_borrow().ok()?;
-            if s.vars.generation() != ic.gen {
-                return None;
-            }
-            vec![(s.vars.generation_ptr() as usize, ic.gen)]
-        };
+        if anchor.try_borrow().ok()?.vars.generation() != ic.gen {
+            return None;
+        }
         let at = ic.binding as usize as *const crate::interpreter::Binding;
-        Some(NameProof::new(&anchor, gens, NameHolder::Binding { at, import: false }))
+        Some(NameProof::new(&anchor, vec![anchor.clone()], NameHolder::Binding { at, import: false }))
     }
 
     /// [`Chunk::name_proof`] of a global-object or static-global cache (see
@@ -1010,7 +1007,7 @@ impl Chunk {
         if Rc::as_ptr(&anchor) as usize | tag != ic.env {
             return None;
         }
-        let mut gens = Vec::with_capacity(depth + 1);
+        let mut scopes = Vec::with_capacity(depth + 1);
         let mut cur = anchor.clone();
         for hop in 0..=depth {
             let want = if hop == depth && tag == 4 {
@@ -1025,16 +1022,16 @@ impl Chunk {
                 if s.vars.generation() != want {
                     return None;
                 }
-                gens.push((s.vars.generation_ptr() as usize, want));
                 s.parent.clone()
             };
+            scopes.push(cur.clone());
             if hop < depth {
                 cur = parent?;
             }
         }
         let env = crate::bytecode::shared::env_bits(&cur);
         let holder = NameHolder::Global { env, shape: (ic.binding >> 32) as u32, slot: ic.binding as u32 };
-        Some(NameProof::new(&anchor, gens, holder))
+        Some(NameProof::new(&anchor, scopes, holder))
     }
 
     /// The static-global mode of [`NameIc`] (tag 4), as the native code validates it: the anchor
@@ -1239,8 +1236,14 @@ impl Chunk {
             Ok(()) => return Ok(()),
             Err(v) => v,
         };
+        #[cfg(feature = "jit")]
+        let over = crate::value::facts::set_already(&i.global, &self.names[n as usize]);
         i.assign_free_name(&self.names[n as usize], value, env)?;
         let _ = self.name_ic_fill(i, env, n, c);
+        #[cfg(feature = "jit")]
+        if let Some((shape, slot)) = over {
+            crate::value::expect_writes(shape, slot);
+        }
         Ok(())
     }
 
@@ -1265,11 +1268,19 @@ impl Chunk {
                 if matches!(g.exotic, crate::value::Exotic::None)
                     && g.props.shape() == (ic.binding >> 32) as u32
                 {
-                    if let Some(mut p) = g.props.entry_at_mut(ic.binding as u32 as usize) {
-                        if !p.accessor() && p.writable() {
-                            p.set_value(value);
-                            return Ok(());
+                    let slot = ic.binding as u32;
+                    // Told once that it writes over values.
+                    let over = ic.act_gen == 0 && g.props.data_word(slot as usize).is_some_and(|w| w != crate::value::PACK_UNDEFINED);
+                    if g.props.write_data_slot(slot as usize, &value) {
+                        g.wrote(slot);
+                        #[cfg(feature = "jit")]
+                        if over {
+                            self.name_caches[c as usize].set(NameIc { act_gen: 1, ..ic });
+                            crate::value::expect_writes((ic.binding >> 32) as u32, slot);
                         }
+                        #[cfg(not(feature = "jit"))]
+                        let _ = over;
+                        return Ok(());
                     }
                 }
             }

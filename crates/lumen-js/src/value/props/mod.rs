@@ -5,7 +5,7 @@ use crate::value::{PackedValue, PropRef, Property, Value};
 use shapes::SHAPE_EMPTY;
 pub(crate) use shapes::{SHAPE_NEAR, SHAPE_ODD, SHAPE_PLACE, SHAPE_VIEW};
 #[cfg(feature = "jit")]
-pub(crate) use shapes::slot_in_box;
+pub(crate) use shapes::{expect_value, expect_writes, expects_writes, slot_in_box};
 use std::rc::Rc;
 mod access;
 mod array_builder;
@@ -88,8 +88,9 @@ pub struct Props {
     /// This object serves (or once served) as some object's prototype: structural changes to it
     /// bump the global [`proto_epoch`], invalidating every property-*creation* inline cache
     /// (their fill-time chain walks proved "no hop shadows this name" — see
-    /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way.
-    pub(in crate::value) proto_flag: std::cell::Cell<bool>,
+    /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way. The byte
+    /// has [`RELIED`] as well.
+    pub(in crate::value) proto_flag: std::cell::Cell<u8>,
     /// The raw-f64 read mirror of the dense elements lives in the sidecar too. While
     /// `mirror_flags & MIRROR_OK`: `mirror.len() == elems.len()`, and for every `n`:
     /// `mirror[n]` is [`MIRROR_HOLE`] exactly when `elems[n]` names no element, else the element
@@ -125,6 +126,13 @@ pub struct Props {
     pub(in crate::value) entries: EntryVec,
 }
 
+/// Bit of [`Props::proto_flag`]: the object is or was a prototype.
+const PROTO: u8 = 1;
+/// Bit of [`Props::proto_flag`]: compiled code takes something about the properties for given
+/// (`super::facts`), so that none is added in a way that tells nobody.
+#[cfg(feature = "jit")]
+const RELIED: u8 = 2;
+
 /// A property map's values (see [`lumen_vm::table::EntryVec`]).
 pub(in crate::value) type EntryVec = lumen_vm::table::EntryVec<Property>;
 /// Packed array elements: one NaN-boxed word each, plain data properties or holes.
@@ -156,7 +164,7 @@ pub(crate) struct PropsLayout {
     pub shape_len_slot: usize,
     /// From the `Rc<Shape>` handle word to its strong count (a `usize`).
     pub shape_strong: usize,
-    /// The `bool` byte `proto_flag`.
+    /// The byte `proto_flag`: no property is added in place where it is not 0.
     pub proto_flag: usize,
     /// The sidecar: one word, null = no `DenseBuffers`; [`elems_tag`](Self::elems_tag) bits
     /// must be masked off.
@@ -276,7 +284,7 @@ impl Clone for Props {
         let shape_rc = self.clone_shape_rc();
         Props {
             entries: self.entries.clone(),
-            proto_flag: std::cell::Cell::new(false),
+            proto_flag: std::cell::Cell::new(0),
             shape: self.id_for(&shape_rc),
             shape_rc,
             elems: self.elems.clone(),
@@ -327,7 +335,7 @@ impl Props {
             shape: std::cell::Cell::new(SHAPE_EMPTY),
             shape_rc: None,
             elems: DenseStorage::default(),
-            proto_flag: std::cell::Cell::new(false),
+            proto_flag: std::cell::Cell::new(0),
             has_far: std::cell::Cell::new(false),
             elem_mode: std::cell::Cell::new(false),
             ctor_capacity: std::cell::Cell::new(0),
@@ -351,7 +359,7 @@ impl Props {
         let shape_rc = self.clone_shape_rc();
         Props {
             entries,
-            proto_flag: std::cell::Cell::new(false),
+            proto_flag: std::cell::Cell::new(0),
             shape: self.id_for(&shape_rc),
             shape_rc,
             elems: self.elems.clone(),
@@ -375,7 +383,7 @@ impl Props {
         let shape_rc = self.clone_shape_rc();
         Props {
             entries: EntryVec::new(),
-            proto_flag: std::cell::Cell::new(false),
+            proto_flag: std::cell::Cell::new(0),
             shape: self.id_for(&shape_rc),
             shape_rc,
             elems: DenseStorage::default(),
@@ -411,7 +419,7 @@ impl Props {
     ) -> Props {
         Props {
             entries: EntryVec::inline_raw(buf, len, cap, false),
-            proto_flag: std::cell::Cell::new(false),
+            proto_flag: std::cell::Cell::new(0),
             shape: std::cell::Cell::new(match self.shape.get() {
                 odd if odd & SHAPE_ODD != 0 => odd,
                 id => id | SHAPE_NEAR,
@@ -535,20 +543,31 @@ impl Props {
 
     #[inline]
     pub(crate) fn is_marked_proto(&self) -> bool {
-        self.proto_flag.get()
+        self.proto_flag.get() & PROTO != 0
     }
 
     /// Mark this object as a live prototype (see `proto_flag`).
     #[inline]
     pub(crate) fn mark_proto(&self) {
-        self.proto_flag.set(true);
+        self.proto_flag.set(self.proto_flag.get() | PROTO);
+    }
+
+    /// See [`RELIED`].
+    #[cfg(feature = "jit")]
+    pub(in crate::value) fn is_relied(&self) -> bool {
+        self.proto_flag.get() & RELIED != 0
+    }
+
+    #[cfg(feature = "jit")]
+    pub(in crate::value) fn mark_relied(&self) {
+        self.proto_flag.set(self.proto_flag.get() | RELIED);
     }
 
     /// Bump the creation-IC epoch if this object is a marked prototype (called by every
     /// structural mutation).
     #[inline]
     pub(super) fn note_structural(&self) {
-        if self.proto_flag.get() {
+        if self.is_marked_proto() {
             bump_proto_epoch();
         }
     }

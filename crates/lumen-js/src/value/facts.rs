@@ -1,0 +1,190 @@
+//! What compiled code takes for given of objects and of the variables that functions share: the
+//! facts of [`lumen_vm::heap`] about an [`Object`].
+use super::props::{expect_value, expects_writes};
+use super::{Callable, Exotic, Gc, Object, PackedValue, Props, Value};
+use crate::bytecode::shared::JsLang;
+use lumen_vm::bytecode::jit::{Given, Known, Steady};
+use lumen_vm::heap::Fact;
+
+/// The data property `name` at `place` has the value `word`.
+const VALUE: u8 = 0;
+/// The value of the writable data property `name` at `place` is kept at the address `word`.
+const PLACE: u8 = 1;
+/// There is no property `name`.
+const LACKS: u8 = 2;
+/// The prototype is at the address `word`; there is none when that is 0.
+const PROTO: u8 = 3;
+/// The variable that the cell is for has the value `word`.
+const VARIABLE: u8 = 4;
+
+/// How often facts about one place may end before they are not relied on again: a value of any kind,
+/// a function, and where a value is.
+const TRIES: u8 = 1;
+const TRIES_FUNCTION: u8 = 2;
+const TRIES_PLACE: u8 = 4;
+
+/// The prototypes that a property is looked for in.
+const MOST_PROTOS: usize = 6;
+
+impl Object {
+    /// Whether the entries alone tell whether it has a property `name`.
+    fn tells(&self, name: &str) -> bool {
+        self.ic_plain.get()
+            && name.as_bytes().first().is_some_and(|b| !b.is_ascii_digit())
+            && match self.exotic {
+                Exotic::None => true,
+                Exotic::Array | Exotic::StrWrap => name != "length",
+                _ => false,
+            }
+    }
+
+    /// [`lumen_vm::heap::GcPayload::holds`].
+    pub(super) fn holds(&self, fact: &Fact) -> bool {
+        match fact.kind {
+            VARIABLE => matches!(&self.call, Callable::Cell(v) if v.bits() == fact.word),
+            PROTO => proto_of(self) == fact.word,
+            _ => self.tells(&fact.name) && self.props.holds(fact, self.box_address()),
+        }
+    }
+
+    fn box_address(&self) -> usize {
+        std::ptr::from_ref(self) as usize - super::GC_VALUE_OFFSET
+    }
+
+    /// End all that is taken for given of it.
+    pub(super) fn forget_facts(&self) {
+        if self.props.is_relied() {
+            lumen_vm::heap::end_all(self.box_address());
+        }
+    }
+}
+
+fn proto_of(o: &Object) -> u64 {
+    o.proto.as_ref().map_or(0, |p| Gc::as_ptr(p) as u64)
+}
+
+impl Props {
+    /// [`Object::holds`] of a fact about the properties of the object at `at`.
+    fn holds(&self, fact: &Fact, at: usize) -> bool {
+        let slot = self.slot_of(&fact.name);
+        if fact.kind == LACKS {
+            return slot.is_none();
+        }
+        let Some(slot) = slot.filter(|&s| s as u32 == fact.place) else { return false };
+        match fact.kind {
+            VALUE => self.data_word(slot) == Some(fact.word) && expect_value(self.shape(), fact.place, at),
+            _ => self.place_of(slot).is_some_and(|p| p as u64 == fact.word),
+        }
+    }
+}
+
+/// Take something about `o` for given.
+fn rely(o: &Gc, given: &Given<JsLang>, (kind, place): (u8, u32), name: &str, word: u64) -> bool {
+    let Some(flag) = given.flag() else { return false };
+    let sure = o.rely(Fact { kind, place, name: name.into(), word, open: kind == PLACE }, flag);
+    if sure && !matches!(kind, PROTO | VARIABLE) {
+        // SAFETY: only a flag for others is set.
+        if let Ok(o) = unsafe { o.try_borrow_unguarded() } {
+            o.props.mark_relied();
+        }
+    }
+    sure
+}
+
+/// The value of `word`, which something keeps.
+fn value_of(word: u64) -> Value {
+    // SAFETY: no reference is taken over.
+    std::mem::ManuallyDrop::new(unsafe { PackedValue::from_bits(word) }).unpack()
+}
+
+/// What there is to know of the data property `name` of `o` at `slot`: its value, or where that is, as when
+/// the code `writes` there. A write that never was over a value says nothing of the ones to come: it is
+/// left to what tells of it.
+pub(crate) fn property(o: &Gc, name: &str, slot: usize, writes: bool, given: &Given<JsLang>) -> Option<Steady> {
+    let (word, place, shape) = {
+        let b = o.try_borrow().ok()?;
+        (b.props.data_word(slot)?, b.props.place_of(slot), b.props.shape())
+    };
+    if writes && !expects_writes(shape, slot as u32) {
+        return None;
+    }
+    let v = value_of(word);
+    let function = matches!(&v, Value::Obj(f) if f.try_borrow().is_ok_and(|f| !matches!(f.call, Callable::None)));
+    let (at, ended) = (slot as u32, o.ended(slot as u32));
+    let tries = if function { TRIES_FUNCTION } else { TRIES };
+    if !writes && ended < tries && rely(o, given, (VALUE, at), name, word) {
+        given.keep(v);
+        return Some(given.steady(Known::Word(word)));
+    }
+    let place = place.filter(|_| ended < TRIES_PLACE)?;
+    rely(o, given, (PLACE, at), name, place as u64).then(|| given.steady(Known::Place(place)))
+}
+
+/// What there is to know of the property `name` that `o` has or inherits. Arrays are left out: code that
+/// writes their elements asks whether anything is relied on.
+pub(crate) fn lookup(o: &Gc, name: &str, given: &Given<JsLang>) -> Option<Steady> {
+    if o.try_borrow().ok()?.exotic.is_array() {
+        return None;
+    }
+    let mut lacking: Vec<Gc> = Vec::new();
+    let mut at = o.clone();
+    let found = loop {
+        let (slot, proto) = {
+            let b = at.try_borrow().ok().filter(|b| b.tells(name))?;
+            (b.props.slot_of(name), b.proto.clone())
+        };
+        if let Some(slot) = slot {
+            break property(&at, name, slot, false, given)?;
+        }
+        if lacking.len() == MOST_PROTOS {
+            return None;
+        }
+        lacking.push(at);
+        match proto {
+            Some(proto) => at = proto,
+            None => break given.steady(Known::Word(PackedValue::bits_of(&Value::Undefined))),
+        }
+    };
+    for o in &lacking {
+        let proto = proto_of(&*o.try_borrow().ok()?);
+        let place = Fact::NO_PLACE;
+        if o.ended(place) >= TRIES_PLACE || !rely(o, given, (LACKS, place), name, 0) || !rely(o, given, (PROTO, place), "", proto) {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+/// The value of the variable that `cell` is for, when nothing wrote over a value it had.
+pub(crate) fn variable(cell: &Gc, given: &Given<JsLang>) -> Option<Steady> {
+    let word = {
+        let b = cell.try_borrow().ok()?;
+        let Callable::Cell(v) = &b.call else { return None };
+        if !b.ic_plain.get() || v.is_hole() {
+            return None;
+        }
+        v.bits()
+    };
+    if cell.ended(0) >= TRIES || !rely(cell, given, (VARIABLE, 0), "", word) {
+        return None;
+    }
+    given.keep(value_of(word));
+    Some(given.steady(Known::Word(word)))
+}
+
+/// The shape of `o` and the slot of its data property `name`, if that has a value other than undefined.
+pub(crate) fn set_already(o: &Gc, name: &str) -> Option<(u32, u32)> {
+    let b = o.try_borrow().ok()?;
+    let slot = b.props.slot_of(name)?;
+    let set = b.props.data_word(slot)? != PackedValue::bits_of(&Value::Undefined);
+    set.then(|| (b.props.shape(), slot as u32))
+}
+
+/// The variable of `cell` is one that code writes without telling.
+pub(crate) fn varies(cell: &Gc) {
+    // SAFETY: only a flag for others is set.
+    if let Ok(b) = unsafe { cell.try_borrow_unguarded() } {
+        b.ic_plain.set(false);
+    }
+    lumen_vm::heap::end_at(Gc::as_ptr(cell) as usize, 0);
+}

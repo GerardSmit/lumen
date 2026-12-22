@@ -54,6 +54,8 @@ struct BlockState {
     /// The block every way here goes through last, and how many blocks are above it.
     over: u32,
     depth: u32,
+    /// One further up, so that a few steps lead to any of those above.
+    far: u32,
     /// What may be defined between `over` and here.
     between: Vars,
     /// What the block itself defines.
@@ -77,6 +79,7 @@ impl BlockState {
             explicit_params: 0,
             over: NONE,
             depth: 0,
+            far: NONE,
             between: 0,
             writes: 0,
             noted: 0,
@@ -95,12 +98,22 @@ fn connect(st: &mut BlockState, edges: &mut Vec<Edge>, (from, term): (Block, Ins
     st.sealed
 }
 
+/// Something about a value that holds from the end of a block on ([`FunctionBuilder::learn`]), and what
+/// was learnt of it before.
+struct Learnt {
+    of: Value,
+    what: u64,
+    block: Block,
+    before: u32,
+}
+
 /// What [`FunctionBuilder::abandon`] goes back to.
 pub struct Mark {
     block: Block,
     insts: usize,
     layout: usize,
     edges: usize,
+    learnt: usize,
 }
 
 /// See [`FunctionBuilder::known_cell`].
@@ -130,6 +143,9 @@ struct Work {
     open: Vec<(Block, Variable)>,
     /// In the order of their addresses.
     cells: Vec<KnownCell>,
+    learnt: Vec<Learnt>,
+    /// The last of them about a value.
+    learnt_last: lumen_common::fasthash::FastMap<u32, u32>,
 }
 
 /// The most blocks whose memory is kept.
@@ -150,6 +166,8 @@ impl Work {
         self.met.clear();
         self.open.clear();
         self.cells.clear();
+        self.learnt.clear();
+        self.learnt_last.clear();
     }
 }
 
@@ -221,7 +239,7 @@ impl<'a> FunctionBuilder<'a> {
         self.marked = self.work.edges.len();
         let block = self.cur.expect("no current block");
         let insts = self.func.blocks[block.index()].insts.len();
-        Mark { block, insts, layout: self.func.layout.len(), edges: self.work.edges.len() }
+        Mark { block, insts, layout: self.func.layout.len(), edges: self.work.edges.len(), learnt: self.work.learnt.len() }
     }
 
     /// Go back to `mark`: what was emitted since is not part of the function.
@@ -230,6 +248,9 @@ impl<'a> FunctionBuilder<'a> {
             let to = &mut self.work.blocks[e.to.index()];
             to.last_edge = e.before;
             to.n_preds -= 1;
+        }
+        for l in self.work.learnt.drain(mark.learnt..).rev() {
+            self.work.learnt_last.insert(l.of.0, l.before);
         }
         self.func.layout.truncate(mark.layout);
         self.func.blocks[mark.block.index()].insts.truncate(mark.insts);
@@ -311,10 +332,58 @@ impl<'a> FunctionBuilder<'a> {
             }
         }
         let depth = over.map_or(0, |o| self.work.blocks[o.index()].depth + 1);
+        let far = over.map_or(NONE, |o| self.far(o));
         let st = &mut self.work.blocks[block.index()];
         st.over = over.map_or(NONE, |b| b.0);
+        st.far = far;
         (st.depth, st.between) = (depth, between);
         (st.forward, st.sealed) = (!head, !head);
+    }
+
+    /// [`BlockState::far`] of a block right below `over`: the steps up from any block get longer as in a
+    /// skew binary number, so that there are few to any depth.
+    fn far(&self, over: Block) -> u32 {
+        let of = |b: u32| self.work.blocks.get(b as usize).map_or((0, NONE), |st| (st.depth, st.far));
+        let (depth, near) = of(over.0);
+        let (middle, end) = of(near);
+        if near != NONE && end != NONE && depth - middle == middle - of(end).0 { end } else { over.0 }
+    }
+
+    /// Whether every way to `b` goes through `a`.
+    fn leads_to(&self, a: Block, mut b: Block) -> bool {
+        let depth = self.work.blocks[a.index()].depth;
+        loop {
+            let st = &self.work.blocks[b.index()];
+            if st.depth <= depth {
+                return a == b;
+            }
+            let far = self.work.blocks.get(st.far as usize).is_some_and(|f| f.depth >= depth);
+            b = Block(if far { st.far } else { st.over });
+        }
+    }
+
+    /// Learn `what` of `v`, which holds from the end of the current block on.
+    pub fn learn(&mut self, v: Value, what: u64) {
+        let Some(block) = self.cur else { return };
+        let before = self.work.learnt_last.insert(v.0, self.work.learnt.len() as u32).unwrap_or(NONE);
+        self.work.learnt.push(Learnt { of: v, what, block, before });
+    }
+
+    /// What was last learnt of `v` that holds at the end of `block`.
+    pub fn learnt_at(&self, v: Value, block: Block) -> Option<u64> {
+        let mut at = *self.work.learnt_last.get(&v.0)?;
+        while let Some(l) = self.work.learnt.get(at as usize) {
+            if self.leads_to(l.block, block) {
+                return Some(l.what);
+            }
+            at = l.before;
+        }
+        None
+    }
+
+    /// What was last learnt of `v` that holds here.
+    pub fn learnt(&self, v: Value) -> Option<u64> {
+        self.learnt_at(v, self.cur?)
     }
 
     /// The last block that every way to `a` and every way to `b` goes through.

@@ -54,7 +54,7 @@ use lumen_codegen::{
     BinaryOp, Block, ConvOp, FloatCC, FunctionBuilder, IntCC, MemKind, Type, Value as IrValue,
 };
 #[cfg(feature = "jit")]
-use lumen_vm::bytecode::jit::Steady;
+use lumen_vm::bytecode::jit::{Given, Known, Steady};
 use lumen_vm::bytecode::jit::ViewKinds;
 use std::sync::OnceLock;
 
@@ -241,7 +241,13 @@ fn object(fb: &mut FunctionBuilder, l: &Layout, v: IrValue, miss: Block, write: 
     gc
 }
 
-/// Guard that the object at `gc` is not borrowed, and that nothing watches it.
+/// Where a box says whether it is borrowed, watched or relied on (`CellSpec::relied`).
+#[cfg(feature = "jit")]
+pub(crate) fn borrow_offset() -> i32 {
+    layout().map_or(0, |l| l.borrow)
+}
+
+/// Guard that the object at `gc` is not borrowed, and that nothing watches it or relies on it.
 fn unborrowed(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) {
     let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
     let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
@@ -1841,6 +1847,7 @@ pub(crate) fn set_key_word(
 ) -> Option<IrValue> {
     let l = layout().filter(|_| PTR == Type::I64)?;
     let (gc, shape) = plain_object(fb, l, this, miss);
+    unborrowed(fb, l, gc, miss);
     let key = Keyed::new(fb, view, key, miss);
     let slot = key.slot(fb, shape, miss);
     let has = cmp_imm(fb, IntCC::Ne, Type::I64, slot, crate::interpreter::StrKeyMemo::ABSENT as i64);
@@ -1899,7 +1906,12 @@ fn prop_ref_l(
         fb.switch_to_block(next);
     }
     if !odd.is_empty() {
-        unborrowed(fb, l, gc, miss);
+        // A site's ways are no secret to what is relied on.
+        let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
+        #[cfg(feature = "jit")]
+        let flag = bin_imm(fb, BinaryOp::Band, Type::I32, flag, i64::from(!lumen_vm::heap::RELIED));
+        let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
+        guard(fb, free, miss);
         exotic_is(fb, l, gc, &[Exotic::None], miss);
         owned(fb, l, gc, miss);
     }
@@ -2023,6 +2035,10 @@ pub struct View {
     names: FastMap<(usize, usize), Name>,
     /// By object, prototype and constant.
     fields: FastMap<(u64, usize, usize), Steady>,
+    /// By the word of a cell.
+    cells: FastMap<u64, Steady>,
+    /// What the unit rests on.
+    given: Option<std::rc::Rc<Given<super::super::JsLang>>>,
     /// By prototype and constant.
     keys: FastMap<(usize, usize), (u64, Pin)>,
     /// By a class whose instances the unit makes ([`ctor_plan::Made`]) and name, for the names it reads.
@@ -2081,6 +2097,8 @@ impl Watched {
 #[cfg(feature = "jit")]
 struct Name {
     anchor: usize,
+    /// On as long as the scopes do not change, but for those whose generations `gens` has.
+    flag: Option<*const u32>,
     gens: Vec<(usize, u32)>,
     pin: Pin,
     of: Named,
@@ -2095,12 +2113,13 @@ enum Named {
 
 #[cfg(feature = "jit")]
 impl View {
-    pub(crate) fn new(i: &crate::interpreter::Interp) -> View {
+    pub(crate) fn new(i: &crate::interpreter::Interp, given: std::rc::Rc<Given<super::super::JsLang>>) -> View {
         use crate::bytecode::iter_fast;
         let plain = i.array_prototypes_unshadowed();
         // Finding it out makes objects, which is for this thread.
         layout();
         View {
+            given: Some(given),
             lang: std::ptr::from_ref(i) as usize,
             key_ways: i.str_key_ic.ways as usize,
             array_proto: crate::value::Gc::as_ptr(&i.array_proto) as usize,
@@ -2152,15 +2171,17 @@ impl View {
     /// that is expected to stay.
     pub(crate) fn look_name(&mut self, i: &crate::interpreter::Interp, p: &JsProto, pc: usize, insn: &lumen_vm::bytecode::Insn) -> Option<u64> {
         use crate::bytecode::NameHolder;
-        use crate::value::{PackedValue, Value};
+        use crate::value::{facts, PackedValue, Value};
+        let given = self.given.clone()?;
         let Value::Num(op) = p.consts.get(insn.k())? else { return None };
         let chunk = p.data.chunk();
-        let (_, c) = chunk.name_op(*op as usize);
+        let (name, c) = chunk.name_op(*op as usize);
         let proof = chunk.name_proof(c)?;
         let (of, word) = match proof.holder {
             NameHolder::Global { env, shape, slot } => {
-                let steady = steady(&i.global, |p| (p.shape() == shape).then_some(slot as usize));
-                let word = steady.as_ref().map(|s| s.word);
+                let writes = insn.op() == Some(lumen_vm::bytecode::Op::SetGlobal);
+                let steady = facts::property(&i.global, chunk.name_text(name), slot as usize, writes, &given);
+                let word = steady.as_ref().and_then(word_of);
                 (Named::Global { env, shape, slot, steady }, word)
             }
             NameHolder::Binding { at, import } => {
@@ -2169,12 +2190,22 @@ impl View {
                 if !b.initialized {
                     return None;
                 }
-                let fixed = !b.mutable && matches!(b.value, Value::Num(_) | Value::Bool(_) | Value::Undefined | Value::Null);
-                let word = fixed.then(|| PackedValue::bits_of(&b.value));
-                (Named::Binding { at: std::ptr::from_ref(&b.value) as usize, word, assigned: b.mutable && !import }, None)
+                let word = (!b.mutable).then(|| PackedValue::bits_of(&b.value));
+                if word.is_some() {
+                    given.keep(b.value.clone());
+                }
+                (Named::Binding { at: std::ptr::from_ref(&b.value) as usize, word, assigned: b.mutable && !import }, word)
             }
         };
-        let name = Name { anchor: proof.anchor, gens: proof.gens, pin: std::rc::Rc::new(proof.pin), of };
+        let (mut flag, mut gens) = (None, Vec::new());
+        for scope in &proof.scopes {
+            let s = scope.try_borrow().ok()?;
+            match given.flag().filter(|flag| s.vars.rely(flag)) {
+                Some(on) => flag = Some(on.as_ptr().cast_const()),
+                None => gens.push((s.vars.generation_ptr() as usize, s.vars.generation())),
+            }
+        }
+        let name = Name { anchor: proof.anchor, flag, gens, pin: std::rc::Rc::new(proof.pin), of };
         self.names.insert((std::ptr::from_ref(p) as usize, pc), name);
         word
     }
@@ -2182,15 +2213,25 @@ impl View {
     /// Look at the field that constant `k` of `p` names, of `object`; the word it holds if that is
     /// expected to stay.
     pub(crate) fn look_field(&mut self, object: u64, p: &JsProto, k: usize) -> Option<u64> {
-        use crate::value::Value;
-        // SAFETY: the word is of a value the view keeps; no reference is taken over.
-        let object_value = std::mem::ManuallyDrop::new(unsafe { crate::value::PackedValue::from_bits(object) });
-        let Value::Obj(o) = object_value.unpack() else { return None };
-        let name = super::super::lang::field_text(p, k)?;
-        let steady = steady(&o, |props| props.slot_of(name))?;
-        let word = steady.word;
+        let given = self.given.clone()?;
+        let steady = crate::value::facts::lookup(&object_of(object)?, super::super::lang::field_text(p, k)?, &given)?;
         self.fields.insert((object, std::ptr::from_ref(p) as usize, k), steady);
-        Some(word)
+        word_of(&steady)
+    }
+
+    /// Look at the variable in the cell of the word `cell`; the word it holds if that is expected to stay.
+    pub(crate) fn look_cell(&mut self, cell: u64) -> Option<u64> {
+        let given = self.given.clone()?;
+        let steady = crate::value::facts::variable(&object_of(cell)?, &given)?;
+        self.cells.insert(cell, steady);
+        word_of(&steady)
+    }
+
+    /// The code writes the variable in that cell.
+    pub(crate) fn write_cell(&mut self, cell: u64) {
+        if let Some(cell) = object_of(cell) {
+            crate::value::facts::varies(&cell);
+        }
     }
 
     /// Look at the shapes of the objects that got a property at the site with `ways`.
@@ -2219,18 +2260,19 @@ impl View {
         ways: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>,
     ) {
         self.reads.push((p, k));
+        let Some(given) = self.given.clone() else { return };
         let mut seen = ways.map(std::cell::Cell::get).filter(|way| way.depth != crate::bytecode::IC_EMPTY);
         let Some(first) = seen.next().filter(|way| way.depth == 0 && seen.next().is_none()) else { return };
         for (tag, proto) in [(TAG_STR, &i.string_proto), (super::TAG_NUM, &i.number_proto)] {
+            let name = super::super::lang::field_text(p, k);
             let at = {
                 let Ok(b) = proto.try_borrow() else { return };
                 if b.props.shape() != first.recv_shape || !matches!(b.exotic, Exotic::None | Exotic::StrWrap) || !b.ic_plain.get() {
                     continue;
                 }
-                let name = super::super::lang::field_text(p, k);
                 name.filter(|n| *n != "length" && !n.as_bytes().first().is_none_or(u8::is_ascii_digit)).and_then(|n| b.props.slot_of(n))
             };
-            if let Some(read) = at.and_then(|at| held(proto, at)) {
+            if let Some(read) = name.zip(at).and_then(|(name, at)| crate::value::facts::property(proto, name, at, false, &given)) {
                 self.kinds.insert((std::ptr::from_ref(p) as usize, pc), (tag, read));
             }
             return;
@@ -2245,6 +2287,7 @@ impl View {
     /// Look at what the instances of those classes inherit by the names that the unit reads.
     pub(crate) fn looked(&mut self) {
         let reads = std::mem::take(&mut self.reads);
+        let Some(given) = self.given.clone() else { return };
         for by in std::mem::take(&mut self.makers) {
             let Some(made) = crate::bytecode::ctor_plan::Instances::of(&by) else { continue };
             let of = self.inherited.entry(made.key()).or_default();
@@ -2254,7 +2297,7 @@ impl View {
                 if of.contains_key(name) {
                     continue;
                 }
-                if let Some(found) = made.inherits(name) {
+                if let Some(found) = made.inherits(name, &given) {
                     of.insert(name.into(), found);
                 }
             }
@@ -2364,6 +2407,11 @@ fn name_guards<'v>(
     };
     if let Some(env) = env {
         guard(fb, env, miss);
+        pins.push(name.pin.clone());
+    }
+    if let Some(flag) = name.flag {
+        let at = fb.iconst(PTR, flag as i64);
+        lumen_vm::bytecode::jit::steady_guard(fb, at, miss);
     }
     for &(addr, want) in &name.gens {
         let a = fb.iconst(PTR, addr as i64);
@@ -2371,7 +2419,6 @@ fn name_guards<'v>(
         let same = cmp_imm(fb, IntCC::Eq, Type::I32, g, want as i32 as i64);
         guard(fb, same, miss);
     }
-    pins.push(name.pin.clone());
     Some(&name.of)
 }
 
@@ -2393,9 +2440,14 @@ pub(crate) fn global_get(
     use lumen_vm::bytecode::jit::GlobalAt;
     use std::mem::offset_of;
     let l = layout()?;
-    let (env, shape, slot, steady) = match name_guards(fb, view, pins, p, pc, words?, miss)? {
-        Named::Global { env, shape, slot, steady } => (*env, *shape, *slot, steady),
-        Named::Binding { word: Some(word), .. } => return Some(GlobalAt::Word(fb.iconst(Type::I64, *word as i64))),
+    let (env, shape, slot) = match name_guards(fb, view, pins, p, pc, words?, miss)? {
+        // It is of the object that the scopes end at, whichever realm runs.
+        Named::Global { steady: Some(steady), .. } => {
+            steady.guard(fb, miss);
+            return Some(GlobalAt::Known(steady.what));
+        }
+        Named::Global { env, shape, slot, .. } => (*env, *shape, *slot),
+        Named::Binding { word: Some(word), .. } => return Some(GlobalAt::Known(Known::Word(*word))),
         Named::Binding { at, .. } => return Some(GlobalAt::At(fb.iconst(PTR, *at as i64), 0)),
     };
     let interp = offset_of!(super::super::JsLang, 0) as i32;
@@ -2403,11 +2455,6 @@ pub(crate) fn global_get(
     let ge = fb.load_with(PTR_MEM, lang, interp + offset_of!(Interp, global_env) as i32, super::mem::own_scope());
     let realm = cmp_imm(fb, IntCC::Eq, PTR, ge, env as i64);
     guard(fb, realm, miss);
-    if let Some(s) = steady {
-        s.guard(fb, miss);
-        pins.push(s.pin.clone());
-        return Some(GlobalAt::Word(fb.iconst(Type::I64, s.word as i64)));
-    }
     let gc = fb.load_with(PTR_MEM, lang, interp + offset_of!(Interp, global) as i32, super::mem::own_scope());
     let ic = PropIc { ways: vec![(shape, slot)], ..PropIc::default() };
     Some(GlobalAt::Word(prop_word_gc(fb, l, gc, &ic, miss)))
@@ -2431,35 +2478,18 @@ pub(crate) fn global_set(
     Some((fb.iconst(PTR, *at as i64), 0))
 }
 
-/// What the entry of `o` that `slot` names holds for as long as `o` does not change, where that
-/// is to be expected: a data property for-in does not show, as methods and all built-in ones are,
-/// of an object whose shape does not tell its slots (reading those takes many tests).
+/// The word that code will know for the value of `steady`.
 #[cfg(feature = "jit")]
-fn steady(o: &crate::value::Gc, slot: impl FnOnce(&crate::value::Props) -> Option<usize>) -> Option<Steady> {
-    let at = {
-        let b = o.try_borrow().ok()?;
-        if telling(b.props.shape()) {
-            return None;
-        }
-        let at = slot(&b.props)?;
-        if b.props.entry_at(at)?.enumerable() {
-            return None;
-        }
-        at
-    };
-    held(o, at)
+fn word_of(steady: &Steady) -> Option<u64> {
+    if let Known::Word(word) = steady.what { Some(word) } else { None }
 }
 
-/// The data property `at` of `o`, for as long as `o` does not change.
+/// The object of a word, of one that something keeps.
 #[cfg(feature = "jit")]
-pub(crate) fn held(o: &crate::value::Gc, at: usize) -> Option<Steady> {
-    let value = {
-        let b = o.try_borrow().ok()?;
-        let p = b.props.entry_at(at).filter(|p| !p.accessor())?;
-        crate::value::PackedValue::pack(p.value())
-    };
-    let flag = o.watch()?;
-    Some(Steady { word: value.bits(), flag: flag.as_ptr(), pin: std::rc::Rc::new((o.clone(), value, flag)) })
+fn object_of(word: u64) -> Option<crate::value::Gc> {
+    // SAFETY: no reference is taken over.
+    let v = std::mem::ManuallyDrop::new(unsafe { crate::value::PackedValue::from_bits(word) });
+    if let crate::value::Value::Obj(o) = v.unpack() { Some(o) } else { None }
 }
 
 /// [`SequenceSpec::steps`](lumen_vm::bytecode::jit::SequenceSpec::steps): what
@@ -2696,8 +2726,14 @@ pub(crate) fn kind_field(view: &View, p: &JsProto, pc: usize) -> Option<(u8, Ste
     view.kinds.get(&(std::ptr::from_ref(p) as usize, pc)).cloned()
 }
 
-/// `Lang::JIT_STEADY_FIELD`: [`steady`] for an own property.
+/// `Lang::JIT_STEADY_FIELD`: what [`View::look_field`] found.
 #[cfg(feature = "jit")]
 pub(crate) fn steady_field(view: &View, object: u64, p: &JsProto, k: usize) -> Option<Steady> {
-    view.fields.get(&(object, std::ptr::from_ref(p) as usize, k)).cloned()
+    view.fields.get(&(object, std::ptr::from_ref(p) as usize, k)).copied()
+}
+
+/// `Lang::JIT_STEADY_CELL`: what [`View::look_cell`] found.
+#[cfg(feature = "jit")]
+pub(crate) fn steady_cell(view: &View, cell: u64) -> Option<Steady> {
+    view.cells.get(&cell).copied()
 }

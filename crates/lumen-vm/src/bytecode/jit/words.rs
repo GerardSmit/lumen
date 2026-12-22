@@ -223,7 +223,7 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
     }
     super::install_finished();
     let func = value::<L>(given[0]);
-    let never = matches!(L::callee(&func), Callee::Closure(c) if !super::ask_words(lang, c));
+    let never = matches!(L::callee(&func), Callee::Closure(c) if !super::ask_words(lang, c, &func));
     drop(func);
     if never && !site.any {
         return declined(hole, true);
@@ -253,6 +253,7 @@ pub(super) unsafe extern "C" fn h_enter_words<L: Lang>(f: *mut Frame<L>, given: 
     let site = &*(*f).tail.call().expect("entered on words just now");
     let mut all = [0; 2 + MOST_PARAMS];
     all[0] = (*f).tail.word_of(site.call.of);
+    super::entry_on_words_failed(lang, &value::<L>(all[0]));
     std::ptr::copy_nonoverlapping(given, all.as_mut_ptr().add(1), 1 + count as usize);
     let places = (*f).tail.places;
     (*f).tail.late = 0;
@@ -296,7 +297,7 @@ pub(super) unsafe fn again<L: Lang>(lang: &mut L, f: *mut Frame<L>) {
     let site = t.call().unwrap_or(t.site);
     let func = value::<L>(t.word_of((*site).call.of));
     if let Callee::Closure(c) = L::callee(&func) {
-        super::send_words(lang, c);
+        super::send_words(lang, c, &func);
     }
 }
 

@@ -23,6 +23,7 @@ use std::rc::Rc;
 use super::emit;
 pub(super) use super::emit::{fcc, icc};
 mod facts;
+mod known;
 pub(super) use facts::{plain_regs, written};
 mod inline;
 pub(super) use inline::{Misses, MAX_DEPTH, MAX_WORDS};
@@ -323,6 +324,8 @@ struct Tr<'a, 'f, L: Lang> {
     borrow_def: Option<usize>,
     /// The word being stored is owned already.
     own_word: bool,
+    /// What conditions tell of words ([`Tr::tells`]).
+    proofs: lumen_common::fasthash::FastMap<u32, (V, u64)>,
     /// What evaluates runs of the function's instructions on values (see `inline::stretch`).
     stretch: inline::Stretching,
     on_words: inline::OnWords,
@@ -414,8 +417,10 @@ impl<L: Lang> Uses<L> {
     /// What the code has to keep ([`Rest::cells`]), on the thread of the functions.
     ///
     /// # Safety
-    /// The unit the function was built from is still there.
-    pub unsafe fn keep(mut self) -> Rc<dyn std::any::Any> {
+    /// It is of the function built from `unit`.
+    pub unsafe fn keep(mut self, unit: &Unit<L>) -> Rc<dyn std::any::Any> {
+        self.pins.push(unit.given.kept());
+        self.pins.extend(unit.own.clone().map(|own| own as Rc<dyn std::any::Any>));
         for c in self.consts {
             c.at.set((&(*c.of).consts)[c.k].clone());
             self.pins.push(c.at);
@@ -581,6 +586,7 @@ fn fill_region<L: Lang>(
         borrow_end: 0,
         borrow_def: None,
         own_word: false,
+        proofs: Default::default(),
         on_words: inline::OnWords::new(on_words),
     };
     if on_words {
@@ -1956,6 +1962,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let old = self.fb.load_with(MemKind::I64, ptr, off, value);
         let plain = self.word_holds_no_handle(lay, old);
         self.guard_or(plain, slow);
+        let known = match src {
+            Src::Upval(k) => self.only.and_then(|c| *c.words.get(k)?),
+            _ => None,
+        };
+        self.guard_unrelied(ptr, known, slow);
         let w = self.num_word_of(lay, n);
         self.fb.store_with(MemKind::I64, ptr, w, off, value.writeback());
         self.fb.jump(join, &[]);
@@ -1964,10 +1975,28 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.generic_join(pc, insn, join)
     }
 
+    /// Guard that nobody takes the value of the cell at `ptr` for given; `word`: that of the cell, if known.
+    fn guard_unrelied(&mut self, ptr: V, word: Option<u64>, bail: Block) {
+        let Some(at) = self.spec.cell.and_then(|c| c.relied) else { return };
+        if word.is_some_and(|w| self.unit.varies(w)) {
+            return;
+        }
+        let class = self.spec.cell.map_or(AliasClass::HEAP, |c| c.kind_class);
+        let bits = self.fb.load_with(MemKind::I32U16, ptr, at(), MemFlags::new(class).stable());
+        let zero = self.i32c(0);
+        let free = self.fb.icmp(IntCC::Eq, bits, zero);
+        self.guard_or(free, bail);
+    }
+
     /// Whether word `w` (encoding `lay`) holds a counted handle, when the words of all the tags that do
     /// tell them and only take a count to copy.
     fn word_holds_handle(&mut self, lay: crate::value::PackLayoutInfo, w: V) -> Option<V> {
         let handles = self.inline_handles_of(lay);
+        match self.word_tag(&lay, w) {
+            Some(t) if handles >> t & 1 != 0 => return Some(self.i32c(1)),
+            Some(_) if self.is_plain(&lay, w) => return Some(self.i32c(0)),
+            _ => {}
+        }
         let all = lay.by_tag.iter().enumerate().take(64).filter(|(_, &w)| w != 0).fold(0u64, |m, (t, _)| m | 1 << t);
         if handles == 0 || all & !(self.spec.trivial | handles) != 0 {
             return None;
@@ -2495,6 +2524,22 @@ impl<L: Lang> Tr<'_, '_, L> {
         info
     }
 
+    /// Guard that there is one closure of the function when its code is for that.
+    fn guard_only(&mut self, bail: Block) {
+        if self.only.is_none() {
+            return;
+        }
+        if let Some(flag) = self.unit.given.flag() {
+            let at = self.ptrc(flag.as_ptr() as i64);
+            return super::steady_guard(&mut self.fb, at, bail);
+        }
+        let at = self.ptrc(self.p.whole().closures.as_ptr() as i64);
+        let made = self.fb.load(MemKind::I32, at, 0);
+        let one = self.i32c(1);
+        let ok = self.fb.icmp(IntCC::Eq, made, one);
+        self.guard_or(ok, bail);
+    }
+
     /// Entry `e` (at `pc`) from the current block: its guards, then the jump to `pc`. Returns
     /// the unboxed registers it guards.
     fn entry_at(&mut self, e: usize, pc: usize) -> Vec<(u8, Kind)> {
@@ -2509,13 +2554,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let live = self.an.live_in[k];
         let mut regs = Vec::new();
         let fail = self.fb.create_block();
-        if self.only.is_some() {
-            let at = self.ptrc(self.p.whole().closures.as_ptr() as i64);
-            let made = self.fb.load(MemKind::I32, at, 0);
-            let one = self.i32c(1);
-            let ok = self.fb.icmp(IntCC::Eq, made, one);
-            self.guard_or(ok, fail);
-        }
+        self.guard_only(fail);
         for r in 0..self.n() {
             let kind = self.an.kind_in(k, r);
             if let (Some(var), true) = (self.var_of(r, kind), live.contains(r)) {
@@ -5546,6 +5585,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Continue in a fresh block when `ok`, else jump to `bad`.
     fn guard_or(&mut self, ok: V, bad: Block) {
         self.fb.guard(ok, bad);
+        self.holds(ok);
     }
 
     /// Write the unboxed registers below `a` back to their slots.

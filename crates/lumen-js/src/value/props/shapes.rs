@@ -146,6 +146,54 @@ pub(crate) struct ShapeTable {
     array_length: Option<Rc<Shape>>,
     /// `{length, index, input, groups}`: the `RegExp.prototype.exec` match array's named map.
     exec_result: Option<Rc<Shape>>,
+    #[cfg(feature = "jit")]
+    slots: Slots,
+}
+
+/// Slots of shapes, by shape id without marks: compiled code takes the value in one for given, or
+/// writes over that of any object of the shape without telling, but not both.
+#[cfg(feature = "jit")]
+#[derive(Default)]
+struct Slots {
+    written: lumen_common::fasthash::FastSet<(u32, u32)>,
+    /// The boxes of the objects whose value there is relied on, or was.
+    relied: crate::fasthash::FastMap<(u32, u32), Vec<usize>>,
+}
+
+/// The value at `slot` of the object at `at`, whose shape is `shape`, is going to be relied on.
+/// `false` when code writes there.
+#[cfg(feature = "jit")]
+pub(crate) fn expect_value(shape: u32, slot: u32, at: usize) -> bool {
+    crate::value::with_gc_state(|state| {
+        let Ok(mut t) = state.shapes.try_borrow_mut() else { return false };
+        let key = (shape & !SHAPE_MARKS, slot);
+        if t.slots.written.contains(&key) {
+            return false;
+        }
+        let all = t.slots.relied.entry(key).or_default();
+        if !all.contains(&at) {
+            all.push(at);
+        }
+        true
+    })
+}
+
+/// Whether that was noted before ([`expect_writes`]).
+#[cfg(feature = "jit")]
+pub(crate) fn expects_writes(shape: u32, slot: u32) -> bool {
+    with_shapes(|t| t.slots.written.contains(&(shape & !SHAPE_MARKS, slot)))
+}
+
+/// Code writes over the value at `slot` of objects of the shape `shape`.
+#[cfg(feature = "jit")]
+pub(crate) fn expect_writes(shape: u32, slot: u32) {
+    let relied = with_shapes(|t| {
+        let key = (shape & !SHAPE_MARKS, slot);
+        if t.slots.written.insert(key) { t.slots.relied.remove(&key) } else { None }
+    });
+    for at in relied.into_iter().flatten() {
+        lumen_vm::heap::end_at(at, slot);
+    }
 }
 
 impl ShapeTable {
@@ -154,6 +202,8 @@ impl ShapeTable {
             tree: lumen_vm::table::ShapeTable::new(),
             array_length: None,
             exec_result: None,
+            #[cfg(feature = "jit")]
+            slots: Slots::default(),
         }
     }
 }

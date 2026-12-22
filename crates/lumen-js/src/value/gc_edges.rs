@@ -43,6 +43,11 @@ unsafe impl GcPayload for Object {
     fn died(this: *const GcBox) {
         super::note_died(this as usize);
     }
+
+    #[cfg(feature = "jit")]
+    fn holds(&self, fact: &lumen_vm::heap::Fact) -> bool {
+        Object::holds(self, fact)
+    }
 }
 
 /// Visit the edges an object holds outside its property map: its prototype and the objects its

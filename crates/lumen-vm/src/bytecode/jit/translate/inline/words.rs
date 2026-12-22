@@ -102,13 +102,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let (function, receiver, params) = (Iv::Word(given[0], words), Iv::Word(given[1], words), &given[2..]);
         let away = self.fb.create_block();
-        if self.only.is_some() {
-            let at = self.ptrc(p.whole().closures.as_ptr() as i64);
-            let made = self.fb.load(MemKind::I32, at, 0);
-            let one = self.i32c(1);
-            let ok = self.fb.icmp(IntCC::Eq, made, one);
-            self.guard_or(ok, away);
-        }
+        self.guard_only(away);
         let tagged = (0..self.n()).find_map(|r| match L::jit_entry_reg(p.whole(), r, params.len()) {
             EntryReg::ReceiverTagged(tag) => Some(tag),
             _ => None,
@@ -123,7 +117,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.upvals = self.upvals_of(closure);
         }
         let bound = |i: &Insn| i.op().is_none_or(|op| matches!(op, Op::GetGlobal | Op::SetGlobal | Op::NewClosure));
-        if p.insns().any(|(_, i)| bound(&i)) {
+        if self.unit.own.is_none() && p.insns().any(|(_, i)| bound(&i)) {
             let scope = (spec.scope)(&mut self.fb, handle);
             self.fb.store(MemKind::I64, self.frame, scope, off::SCOPE);
         }
@@ -170,7 +164,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             (self.make_kept(&mut s, r, words, &lent, Some(bail))?, None)
         } else {
             let w = self.word_of(v, words, bail)?;
-            let bare = matches!(v, Iv::Num(_) | Iv::Bool(_) | Iv::Nil);
+            let bare = matches!(v, Iv::Num(_) | Iv::Bool(_) | Iv::Nil) || self.is_plain(&words.layout, w);
             // The caller gets the reference that is there.
             let owed = s.owed.iter().position(|o| o.0 == w).filter(|_| !bare);
             let held = if bare || owed.is_some() { None } else { Some(self.handle_in(words, w, bail)?) };
@@ -218,8 +212,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// Whether the value of `w` stays without a reference of the stretch's own, whatever runs.
     pub(super) fn stays(&self, s: &State, w: V) -> bool {
-        let captured = |w: u64| self.unit.is_captured(w);
-        self.on_words.stay.contains(&w) || s.owed.iter().any(|o| o.0 == w) || self.fb.func.const_bits(w).is_some_and(captured)
+        let known = |w: u64| self.unit.value(w).is_some();
+        Self::words().is_some_and(|words| self.is_plain(&words.layout, w))
+            || self.on_words.stay.contains(&w) || s.owed.iter().any(|o| o.0 == w) || self.fb.func.const_bits(w).is_some_and(known)
     }
 
     /// Whether what is at `p` is a variable that code outside may assign.

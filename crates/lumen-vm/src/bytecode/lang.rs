@@ -1204,14 +1204,17 @@ pub trait Lang: Sized + 'static {
     fn jit_apart(&self) -> bool {
         false
     }
-    /// The state [`Lang::JitView`] is of, without what single instructions need.
+    /// The state [`Lang::JitView`] is of, without what single instructions need. What it takes for given
+    /// it asks of `given`, which the code keeps.
     #[cfg(feature = "jit")]
-    fn jit_view(&mut self) -> Self::JitView {
+    fn jit_view(&mut self, given: std::rc::Rc<super::jit::Given<Self>>) -> Self::JitView {
+        let _ = given;
         Self::JitView::default()
     }
     /// Add to `view` what the emitters need to know for the instruction `insn` at `pc` of `p`: one of
-    /// the language, or a read or write of a global or of a field, that is read from `object` if that is
-    /// known. The word it reads, if native code will be compiled to know it.
+    /// the language, or a read or write of a global, of a field or of a captured cell. `object`: the
+    /// object of the field or the cell, if code will be compiled to know it. The word of the value that
+    /// code will be compiled to know the instruction reads.
     #[cfg(feature = "jit")]
     fn jit_look(&mut self, view: &mut Self::JitView, p: &Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
         let _ = (view, p, pc, insn, object);
@@ -1236,6 +1239,9 @@ pub trait Lang: Sized + 'static {
     /// compiling, where the language expects that to stay.
     #[cfg(feature = "jit")]
     const JIT_STEADY_FIELD: Option<super::jit::SteadyFieldFn<Self>> = None;
+    /// What a cell known while compiling holds, where the language expects that to stay.
+    #[cfg(feature = "jit")]
+    const JIT_STEADY_CELL: Option<super::jit::SteadyCellFn<Self>> = None;
     /// What the `GetField` at a pc of a prototype reads from every value of the one kind its site
     /// saw, where one object holds the fields of all of them (as the methods of texts) and the
     /// language expects that to stay.

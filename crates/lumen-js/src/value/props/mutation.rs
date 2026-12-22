@@ -256,7 +256,7 @@ impl Props {
             && self.entries.is_empty()
             && !self.elems.is_present()
             && !self.elem_mode.get()
-            && !self.proto_flag.get()
+            && self.proto_flag.get() == 0
     }
 
     /// The map of a new object with the properties of this one, all of them plain ones under names. Their
@@ -362,7 +362,7 @@ impl Props {
     /// Leave no more than `len` of the elements of an array that has nothing but packed ones and a
     /// writable `length`. `false`, and nothing is done, for any other map, and for one not that long.
     pub(crate) fn shorten(&mut self, len: usize) -> bool {
-        let bare = self.only_length() && self.elems.packed_is_some() && !self.proto_flag.get();
+        let bare = self.only_length() && self.elems.packed_is_some() && self.proto_flag.get() == 0;
         let writable = |p: &Property| p.meta.0 & crate::value::PROP_FLAG_MASK == crate::value::PROP_WRITABLE;
         if !bare || !writable(&self.entry(0)) || !self.entry(0).num_value().is_some_and(|n| n >= len as f64) {
             return false;

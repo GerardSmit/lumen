@@ -9,14 +9,14 @@ use std::cell::Cell;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use lumen_common::fasthash::FastMap;
+use lumen_common::fasthash::{FastMap, FastSet};
 
 use super::super::insn::{decode, Insn};
 use super::super::op::Op;
 use super::super::{Callee, Closure, Lang, Proto, IC_WAYS};
 use super::profile::Samples;
 use super::translate::{self, Hints, MAX_DEPTH, MAX_WORDS};
-use super::{MathSite, NativeSite, NativeUse, Sample, WordFn, CALL_WORDS};
+use super::{Given, MathSite, NativeSite, NativeUse, Sample, WordFn, CALL_WORDS};
 use crate::exec::IcCopies;
 use crate::value::VmValue;
 
@@ -351,6 +351,10 @@ fn same<V: VmValue>(a: &V, b: &V) -> bool {
     super::words_of(a) == super::words_of(b)
 }
 
+/// How often the functions are looked at until what is taken for given of what they read agrees with
+/// what they write. The last time nothing is.
+const MOST_LOOKS: usize = 4;
+
 /// The code words of a function too long to run in place that are looked into all the same: what
 /// it does at first may.
 const NEAR: usize = 2 * MAX_WORDS;
@@ -360,10 +364,16 @@ pub(super) struct Unit<L: Lang> {
     /// The function first.
     all: Vec<Box<Frozen<L>>>,
     known: FastMap<*const Proto<L>, usize>,
-    /// The values behind the words that are captured.
-    values: FastMap<u64, *const L::Value>,
-    /// `Lang::jit_call_epoch` as it was.
+    /// The values behind the words that code has for constants.
+    values: FastMap<u64, L::Value>,
+    /// The words of the cells that code writes without telling.
+    varies: FastSet<u64>,
+    /// `Lang::jit_call_epoch` as it was; 0 where that it stays is part of `given`.
     pub epoch: u32,
+    /// What the code rests on.
+    pub given: Rc<Given<L>>,
+    /// What [`Lang::jit_bind`] gave for the function, when the code is for one alone.
+    pub own: Option<Rc<[u64; CALL_WORDS]>>,
     /// [`Lang::jit_apart`].
     apart: bool,
     pub view: L::JitView,
@@ -372,19 +382,58 @@ pub(super) struct Unit<L: Lang> {
 impl<L: Lang> Unit<L> {
     /// `p` alone, for code that rests on nothing it did.
     pub fn alone(p: &Proto<L>) -> Unit<L> {
-        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), epoch: 0, apart: false, view: Default::default() };
+        let mut unit = Unit::of(p, true);
         unit.add(p, None, 0);
         unit
     }
 
-    /// `only`: the closure of `p` the code is for, when there is no other.
-    pub fn new(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>, only: Option<&Closure<L>>) -> Unit<L> {
+    fn of(p: &Proto<L>, bare: bool) -> Unit<L> {
+        Unit {
+            all: Vec::new(),
+            known: FastMap::default(),
+            values: FastMap::default(),
+            varies: FastSet::default(),
+            epoch: 0,
+            given: Rc::new(Given::new(p, bare)),
+            own: None,
+            apart: false,
+            view: Default::default(),
+        }
+    }
+
+    /// `func`: the function that the code is asked for by, which it is for alone when it has the only
+    /// closure of `p`.
+    pub fn new(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>, func: &L::Value) -> Unit<L> {
+        let only = match L::callee(func) {
+            Callee::Closure(c) if keep.is_some() && std::ptr::eq(&*c.proto, p) && p.closures.get() == 1 => Some(func),
+            _ => None,
+        };
+        for _ in 1..MOST_LOOKS {
+            let unit = Unit::looked(lang, p, keep.clone(), only, false);
+            if unit.given.holds() {
+                return unit;
+            }
+        }
+        Unit::looked(lang, p, keep, only, true)
+    }
+
+    /// [`Unit::new`], which code of its own may contradict: what it takes for given it may write as well.
+    /// `bare`: nothing is taken for given.
+    fn looked(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>, only: Option<&L::Value>, bare: bool) -> Unit<L> {
+        let mut unit = Unit::of(p, bare);
+        unit.apart = lang.jit_apart();
+        unit.view = lang.jit_view(unit.given.clone());
         let epoch = lang.jit_call_epoch();
-        // SAFETY: it lives as long as the language.
-        let epoch = if epoch.is_null() { 0 } else { unsafe { *epoch } };
-        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), epoch, apart: lang.jit_apart(), view: lang.jit_view() };
+        if !epoch.is_null() && !unit.given.flag().is_some_and(|flag| crate::heap::rely_at(epoch as usize, flag)) {
+            // SAFETY: it lives as long as the language.
+            unit.epoch = unsafe { *epoch };
+        }
         unit.add(p, keep, 0);
-        if let Some(c) = only {
+        if let Some((Callee::Closure(c), func)) = only.map(|f| (L::callee(f), f)) {
+            unit.own = Some(Rc::new(lang.jit_bind(func, p, 0)));
+            if let Some(flag) = unit.given.flag() {
+                crate::heap::rely_at(p.closures.as_ptr() as usize, flag);
+            }
             unit.capture(0, c);
         }
         let mut k = 0;
@@ -423,24 +472,39 @@ impl<L: Lang> Unit<L> {
         let captured = self.all[k].captured.insert(Captured::of(c));
         for (word, v) in captured.words.iter().zip(&captured.values) {
             if let Some(word) = *word {
-                self.values.insert(word, v);
+                self.values.insert(word, v.clone());
             }
         }
     }
 
-    /// Whether something captured is the value of `word`, which stays what it is then.
-    pub fn is_captured(&self, word: u64) -> bool {
-        self.values.contains_key(&word)
+    /// The value of the word `word`, which code has for a constant: it stays what it is, and alive.
+    pub fn value(&self, word: u64) -> Option<&L::Value> {
+        self.values.get(&word)
+    }
+
+    /// Whether `cell` is the word of a cell of which nobody takes the value for given.
+    pub fn varies(&self, cell: u64) -> bool {
+        self.varies.contains(&cell)
+    }
+
+    /// Code will know the value of `word`, which something keeps.
+    fn know(&mut self, word: u64) {
+        let Some(words) = L::JIT_FIELD.map(|f| f.words) else { return };
+        self.values.entry(word).or_insert_with(|| {
+            let mut v = std::mem::MaybeUninit::<L::Value>::uninit();
+            // SAFETY: the word is of a live value.
+            unsafe {
+                (words.unpack)(word, v.as_mut_ptr().cast());
+                v.assume_init()
+            }
+        });
     }
 
     /// The call at `pc` of `p`, function `k`, whose callee is the value of `word`.
     fn settle(&mut self, lang: &mut L, (k, p): (usize, &Proto<L>), pc: usize, last: usize, word: u64) {
-        let Some(&v) = self.values.get(&word) else { return };
-        // SAFETY: the function that captured it has it.
-        let v = unsafe { &*v };
+        let Some(v) = self.values.get(&word).cloned() else { return };
+        let v = &v;
         let Callee::Closure(c) = L::callee(v) else { return };
-        // SAFETY: as above.
-        let c = unsafe { &*std::ptr::from_ref(c) };
         let seen = self.all[k].jit.callee_at(last).map(|f| f.keep().clone());
         let q = seen.filter(|q| Rc::ptr_eq(q, &c.proto) || Rc::ptr_eq(q, &c.proto.base())).unwrap_or_else(|| c.proto.clone());
         let bound = Rc::new(lang.jit_bind(v, p, pc));
@@ -502,6 +566,15 @@ impl<L: Lang> Unit<L> {
                 }
                 Some(Op::Move) => of(i.b()),
                 Some(Op::GetUpval) => self.all[k].captured().and_then(|c| *c.words.get(i.b())?),
+                Some(op @ (Op::GetUpvalCell | Op::SetUpvalCell)) => match self.all[k].captured().and_then(|c| *c.words.get(i.b())?) {
+                    Some(cell) => {
+                        if op == Op::SetUpvalCell {
+                            self.varies.insert(cell);
+                        }
+                        lang.jit_look(&mut self.view, p, pc, &i, Some(cell))
+                    }
+                    None => None,
+                },
                 Some(Op::Call) => {
                     let last = pc + i.len as usize - 1;
                     // A native may call its first argument.
@@ -527,6 +600,7 @@ impl<L: Lang> Unit<L> {
                 held.retain(|&(r, _)| written.is_some_and(|w| !w.iter().any(|&(first, n)| (first..first.saturating_add(n)).contains(&r))));
             }
             if let Some(word) = got {
+                self.know(word);
                 held.push((i.a(), word));
             }
         }

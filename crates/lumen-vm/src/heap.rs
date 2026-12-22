@@ -32,6 +32,8 @@ mod single;
 mod slab;
 #[cfg(feature = "jit")]
 mod watch;
+#[cfg(feature = "jit")]
+pub use watch::{changed_at, end_all, end_at, rely_at, Fact, Flag};
 #[cfg(feature = "heap-inline")]
 pub mod inline;
 #[cfg(not(feature = "hosted"))]
@@ -81,7 +83,12 @@ pub const BORROW_MUT: u16 = 0x8000;
 /// Set in the borrow state of a box with a [`watch`](GcBox::watch), so that whoever tests for a
 /// free one takes the way that ends it.
 const WATCHED: u16 = 0x4000;
-const BORROW_MAX: u16 = WATCHED - 1;
+/// Set in the borrow state of a box with facts that are relied on ([`GcBox::rely`]): who writes to it
+/// without a borrow leaves those facts alone or takes the way that checks them.
+pub const RELIED: u16 = 0x2000;
+/// What stays in the borrow state of a box that is not borrowed.
+const KEPT: u16 = WATCHED | RELIED;
+const BORROW_MAX: u16 = RELIED - 1;
 
 /// Mark bit of a [`GcScratch`]; the low bits count internal references.
 const GC_MARK: u32 = 1 << 31;
@@ -226,6 +233,13 @@ pub unsafe trait GcPayload: Sized + 'static {
     fn died(this: *const GcBox<Self>) {
         let _ = this;
     }
+
+    /// Whether `fact` is so. It must not borrow the box.
+    #[cfg(feature = "jit")]
+    fn holds(&self, fact: &Fact) -> bool {
+        let _ = fact;
+        false
+    }
 }
 
 /// A payload that is only ever accessed through shared references: every mutation goes through
@@ -263,8 +277,8 @@ impl<T> GcBox<T> {
     pub const STRONG_OFFSET: usize = core::mem::offset_of!(GcBox<T>, strong);
     /// Byte offset of the weak word (a `u16` with [`WEAK_FLAG`]).
     pub const WEAK_OFFSET: usize = core::mem::offset_of!(GcBox<T>, weak);
-    /// Byte offset of the borrow state (a `u16`: 0 free, [`BORROW_MUT`] mutably borrowed, else
-    /// the number of shared borrows).
+    /// Byte offset of the borrow state (a `u16`: 0 free, at least [`BORROW_MUT`] mutably borrowed, else
+    /// the number of shared borrows, with [`RELIED`] and the like set on top).
     pub const BORROW_OFFSET: usize = core::mem::offset_of!(GcBox<T>, borrow);
 
     /// A box holding one strong reference (and the strong owners' implicit weak one), to be
@@ -281,7 +295,7 @@ impl<T> GcBox<T> {
     #[inline]
     pub fn try_borrow(&self) -> Result<Ref<'_, T>, BorrowError> {
         let b = self.borrow.get();
-        if b & !WATCHED >= BORROW_MAX {
+        if b & !KEPT >= BORROW_MAX {
             return Err(BorrowError);
         }
         self.borrow.set(b + 1);
@@ -297,10 +311,11 @@ impl<T> GcBox<T> {
     }
     #[inline]
     pub fn try_borrow_mut(&self) -> Result<RefMut<'_, T>, BorrowMutError> {
-        if self.borrow.get() != 0 && !self.end_watch() {
+        let b = self.borrow.get();
+        if b & !KEPT != 0 {
             return Err(BorrowMutError);
         }
-        self.borrow.set(BORROW_MUT);
+        self.borrow.set(b | BORROW_MUT);
         Ok(RefMut(self))
     }
     #[inline]
@@ -311,28 +326,39 @@ impl<T> GcBox<T> {
             Err(_) => borrow_mut_panic(),
         }
     }
-    /// Whether the box was free but for its watch, which is over now.
+    #[cfg(feature = "jit")]
+    fn address(&self) -> usize {
+        core::ptr::from_ref(self).cast::<()>() as usize
+    }
+    /// The end of an exclusive borrow of a box with a watch or facts, in which only the value at `place`
+    /// changed if that is given.
     #[cold]
-    fn end_watch(&self) -> bool {
+    #[inline(never)]
+    fn changed(&self, place: Option<u32>) {
+        self.borrow.set(0);
         #[cfg(feature = "jit")]
-        if self.borrow.get() == WATCHED {
-            watch::end(core::ptr::from_ref(self).cast::<()>() as usize);
-            self.borrow.set(0);
-            return true;
+        if watch::changed(self.address(), place) {
+            self.borrow.set(RELIED);
         }
-        false
+        #[cfg(not(feature = "jit"))]
+        let _ = place;
     }
     /// A word that reads 1 until the box is next borrowed exclusively. `None` for one that is, or
     /// that changed too often while it was watched.
     #[cfg(feature = "jit")]
-    pub fn watch(&self) -> Option<std::sync::Arc<core::sync::atomic::AtomicU32>> {
+    pub fn watch(&self) -> Option<Flag> {
         let b = self.borrow.get();
         if b >= BORROW_MUT {
             return None;
         }
-        let flag = watch::start(core::ptr::from_ref(self).cast::<()>() as usize, b & WATCHED != 0)?;
+        let flag = watch::start(self.address(), b & WATCHED != 0, b & RELIED != 0)?;
         self.borrow.set(b | WATCHED);
         Some(flag)
+    }
+    /// How often a fact about `place` that was relied on ended.
+    #[cfg(feature = "jit")]
+    pub fn ended(&self, place: u32) -> u8 {
+        watch::ended(self.address(), place)
     }
     /// # Safety
     /// The returned reference must not outlive a mutable borrow of the payload.
@@ -377,13 +403,32 @@ impl<T: SharedPayload> GcBox<T> {
     /// The payload, shared (see [`SharedPayload`] for why no borrow flag is needed).
     #[inline(always)]
     pub fn get(&self) -> &T {
-        debug_assert!(self.borrow.get() != BORROW_MUT);
+        debug_assert!(self.borrow.get() < BORROW_MUT);
         // SAFETY: a `SharedPayload` box is never mutably borrowed while this can be alive.
         unsafe { &*self.value.get() }
     }
 }
 
 impl<T: GcPayload> GcBox<T> {
+    /// Have `flag` read 0 once `fact` is not so any more. `false`, with nothing done, when it is not now,
+    /// when code writes there without telling, and for a box that changes too often.
+    #[cfg(feature = "jit")]
+    pub fn rely(&self, fact: Fact, flag: &Flag) -> bool {
+        unsafe fn holds<T: GcPayload>(at: usize, fact: &Fact) -> bool {
+            // SAFETY: the caller has a box there that is not borrowed exclusively.
+            (*(*(at as *const GcBox<T>)).value.get()).holds(fact)
+        }
+        let b = self.borrow.get();
+        // SAFETY: as above.
+        if b >= BORROW_MUT || !unsafe { holds::<T>(self.address(), &fact) } {
+            return false;
+        }
+        if !watch::rely(self.address(), b & RELIED != 0, fact, flag, holds::<T>) {
+            return false;
+        }
+        self.borrow.set(b | RELIED);
+        true
+    }
     #[inline(always)]
     fn gc_scratch(&self) -> &Cell<u32> {
         const {
@@ -392,7 +437,7 @@ impl<T: GcPayload> GcBox<T> {
                 T::SCRATCH_OFFSET + core::mem::size_of::<GcScratch>() <= core::mem::size_of::<T>()
             );
         };
-        if self.borrow.get() == BORROW_MUT {
+        if self.borrow.get() >= BORROW_MUT {
             borrow_panic();
         }
         self.scratch_cell()
@@ -576,7 +621,24 @@ impl<T> core::ops::DerefMut for RefMut<'_, T> {
 impl<T> Drop for RefMut<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.0.borrow.set(0);
+        if self.0.borrow.get() == BORROW_MUT {
+            self.0.borrow.set(0);
+        } else {
+            self.0.changed(None);
+        }
+    }
+}
+impl<T> RefMut<'_, T> {
+    /// End a borrow in which nothing changed but the value at `place`, a part of the payload as facts
+    /// about it number them.
+    #[inline(always)]
+    pub fn wrote(self, place: u32) {
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.0.borrow.get() == BORROW_MUT {
+            this.0.borrow.set(0);
+        } else {
+            this.0.changed(Some(place));
+        }
     }
 }
 

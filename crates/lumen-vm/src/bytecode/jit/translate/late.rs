@@ -50,6 +50,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The words the running function is bound to, of which its frame keeps the first.
     pub(super) fn own_words(&mut self) -> Bound {
+        if let Some(own) = &self.unit.own {
+            return Bound::Known(std::rc::Rc::as_ptr(own));
+        }
         let o = self.ptrc(off::SCOPE as i64);
         Bound::At(self.fb.binary(BinaryOp::Iadd, self.frame, o))
     }

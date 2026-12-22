@@ -7,7 +7,8 @@
 //! running is the exception: it may be using what it read through a way.
 //!
 //! The same goes for the natives that feedback and code know by their words ([`pin`]), in all code:
-//! it only compares with the words.
+//! it only compares with the words. What a unit takes for given ([`Given`]) it also uses, so that
+//! counts like the sites do.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -18,7 +19,8 @@ use lumen_common::fasthash::FastSet;
 
 use super::super::thread::Thread;
 use super::super::{Lang, Proto};
-use super::{CallCell, CALL_WAYS};
+use super::{CallCell, Known, Steady, CALL_WAYS};
+use crate::heap::Flag;
 
 /// What a unit's code addresses and drops with it.
 pub(super) struct Kept<L: Lang> {
@@ -39,8 +41,8 @@ thread_local! {
     static ENTRIES: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
     /// The [`Kept`] of the installed units, with their prototypes.
     static UNITS: RefCell<Vec<(Weak<dyn Any>, *const ())>> = const { RefCell::new(Vec::new()) };
-    /// The [`Pin`]s of every language.
-    static PINS: RefCell<Vec<Weak<dyn Any>>> = const { RefCell::new(Vec::new()) };
+    /// The [`Pin`]s of every language, with the prototype whose code uses the values.
+    static PINS: RefCell<Vec<(Weak<dyn Any>, *const ())>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Values that something compares words with, so that the words stay theirs.
@@ -52,14 +54,61 @@ struct Pin<L: Lang> {
 
 /// Keep the words of `values` theirs for as long as the result lives.
 pub(super) fn pin<L: Lang>(values: Vec<L::Value>) -> Rc<dyn Any> {
+    pin_for::<L>(values, std::ptr::null())
+}
+
+fn pin_for<L: Lang>(values: Vec<L::Value>, by: *const ()) -> Rc<dyn Any> {
     let pin: Rc<dyn Any> = Rc::new(Pin::<L> { values: RefCell::new(values), dead: RefCell::default() });
     PINS.with_borrow_mut(|pins| {
         if pins.len() == pins.capacity() {
-            pins.retain(|p| p.strong_count() != 0);
+            pins.retain(|(p, _)| p.strong_count() != 0);
         }
-        pins.push(Rc::downgrade(&pin));
+        pins.push((Rc::downgrade(&pin), by));
     });
     pin
+}
+
+/// What the code of a unit rests on beside the functions it is of: values that it knows by their words
+/// or addresses, and what it takes for given of them for as long as [`Steady::flag`] reads 1.
+pub struct Given<L: Lang> {
+    flag: Flag,
+    /// Nothing may be taken for given.
+    none: bool,
+    pin: Rc<dyn Any>,
+    lang: PhantomData<L>,
+}
+
+impl<L: Lang> Given<L> {
+    /// For code of `p`. `none`: only values, no facts.
+    pub(super) fn new(p: &Proto<L>, none: bool) -> Self {
+        Given { flag: Flag::new(1.into()), none, pin: pin_for::<L>(Vec::new(), std::ptr::from_ref(p).cast()), lang: PhantomData }
+    }
+
+    /// The flag to take something for given with.
+    pub fn flag(&self) -> Option<&Flag> {
+        (!self.none).then_some(&self.flag)
+    }
+
+    /// Whether everything that was taken for given holds.
+    pub(super) fn holds(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Relaxed) == 1
+    }
+
+    /// Have `v` live as long as the code does, for all that the code knows.
+    pub fn keep(&self, v: L::Value) {
+        let pin = self.pin.downcast_ref::<Pin<L>>().expect("made of this language");
+        pin.values.borrow_mut().push(v);
+    }
+
+    /// What was taken for given with [`Given::flag`].
+    pub fn steady(&self, what: Known) -> Steady {
+        Steady { what, flag: self.flag.as_ptr() }
+    }
+
+    /// What the code has to keep, on the thread of the values.
+    pub(super) fn kept(&self) -> Rc<dyn Any> {
+        Rc::new((self.flag.clone(), self.pin.clone()))
+    }
 }
 
 /// Run `f`, which enters native code on `th`.
@@ -125,7 +174,9 @@ impl<L: Lang> CallCaches<L> {
         let units = UNITS.with_borrow(|units| {
             units.iter().filter_map(|(u, p)| u.upgrade().filter(|k| k.is::<Kept<L>>() && !running.contains(p))).collect()
         });
-        let pins = PINS.with_borrow(|pins| pins.iter().filter_map(Weak::upgrade).filter(|p| p.is::<Pin<L>>()).collect());
+        let pins = PINS.with_borrow(|pins| {
+            pins.iter().filter_map(|(p, by)| p.upgrade().filter(|p| p.is::<Pin<L>>() && !running.contains(by))).collect()
+        });
         CallCaches { units, pins, lang: PhantomData }
     }
 

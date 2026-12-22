@@ -5122,6 +5122,7 @@ impl Interp {
             }
             if st.depth == 0 {
                 if b.props.write_data_slot(st.slot as usize, v) {
+                    b.wrote(st.slot);
                     return true;
                 }
             } else if st.depth == crate::bytecode::IC_CREATE {
@@ -5164,7 +5165,9 @@ impl Interp {
         let cached = self.stub_cache.borrow().get_field(shape, name);
         if let Some(st) = cached {
             if st.depth == 0 && b.props.write_data_slot(st.slot as usize, v) {
+                Self::note_store(st);
                 self.ic_insert(cache, st);
+                b.wrote(st.slot);
                 return true;
             }
         }
@@ -5183,13 +5186,25 @@ impl Interp {
                     mid_shape: 0,
                     mid2_shape: 0,
                 };
+                Self::note_store(st);
                 self.ic_insert(cache, st);
                 // Mirror into the stub cache (see the probe above).
                 self.stub_cache.borrow_mut().insert_field(shape, name, st);
+                b.wrote(st.slot);
                 true
             }
             None => self.try_ic_create(o, b, name, v, cache),
         }
+    }
+
+    /// A store site found the value that it writes over by `st`: that is no constant for any object of the
+    /// shape, and code for the site will not tell.
+    #[inline]
+    fn note_store(st: crate::bytecode::IcState) {
+        #[cfg(feature = "jit")]
+        crate::value::expect_writes(st.recv_shape, st.slot);
+        #[cfg(not(feature = "jit"))]
+        let _ = st;
     }
 
     /// Property *creation* through the set IC (see [`crate::bytecode::IC_CREATE`]): the hot
@@ -5871,12 +5886,7 @@ impl Interp {
             return false;
         };
         if let Some(cell) = self.mapped_cell(ptr, key) {
-            let old = match &mut cell.borrow_mut().call {
-                Callable::Cell(slot) => std::mem::replace(slot, crate::value::PackedValue::pack(v)),
-                _ => return false,
-            };
-            drop(old);
-            return true;
+            return crate::value::set_cell(cell, v);
         }
         let Some((env, _)) = self.mapped_arguments.get(&ptr) else {
             return false;
@@ -9512,13 +9522,13 @@ impl Interp {
         if !cfg!(feature = "compiler") {
             return Err(self.make_error("Error", "AST execution is unavailable in the Aot profile"));
         }
-        // GlobalDeclarationInstantiation early checks, before any binding is created. A probe
-        // hoist into a throwaway scope yields this script's VarDeclaredNames.
-        let probe = new_scope(None);
+        // GlobalDeclarationInstantiation early checks, before any binding is created.
         let hoist_ops = collect_hoist_ops(body, self.strict, &[]);
-        self.apply_hoist_ops(&hoist_ops, &probe);
-        // In hoisting order: the probe's map iterates in (seeded) hash order.
-        let var_names = hoisted_names(&hoist_ops);
+        let mut var_names = hoisted_names(&hoist_ops);
+        let functions: crate::fasthash::FastSet<&str> =
+            hoist_ops.iter().filter_map(|op| if let HoistOp::Fn(name, _) = op { Some(name.as_str()) } else { None }).collect();
+        // The functions are declared before the variables.
+        var_names.sort_by_key(|name| !functions.contains(name.as_str()));
         let mut lex_names: Vec<String> = Vec::new();
         for s in body {
             match unwrap_export(s) {
@@ -9557,11 +9567,7 @@ impl Interp {
             self.global.borrow().extensible
         };
         for name in &var_names {
-            let is_func = probe
-                .borrow()
-                .vars
-                .get(name)
-                .is_some_and(|b| !matches!(b.value, Value::Undefined));
+            let is_func = functions.contains(name.as_str());
             if self.global_env.borrow().vars.contains_key(name) {
                 return Err(self.make_error(
                     "SyntaxError",
@@ -9594,11 +9600,12 @@ impl Interp {
         }
         let new_vars = var_names;
         self.global_var_names.extend(new_vars.iter().cloned());
-        self.hoist(body, &self.global_env.clone(), &[]);
         if self.global_proxy.is_some() {
+            self.apply_hoist_ops(&hoist_ops, &self.global_env.clone());
             self.vm_bind_global_vars(new_vars)?;
-            return self.run_program_body(body);
+            return self.run_program_body(body, &[]);
         }
+        self.apply_hoist_ops_but_functions(&hoist_ops, &self.global_env.clone());
         // The global Environment Record is object-backed: this script's `var`/`function` bindings
         // (which `hoist` just placed in `global_env`) become properties of the global object, so
         // they are visible as `globalThis.<name>` and writes stay in sync. Only the probe-computed
@@ -9613,7 +9620,7 @@ impl Interp {
                 .props
                 .get(name.as_str())
                 .map(|p| (p.writable(), p.configurable()));
-            let is_func = !matches!(binding.value, Value::Undefined);
+            let is_func = functions.contains(name.as_str());
             match existing {
                 None => {
                     self.global.borrow_mut().props.insert(
@@ -9622,22 +9629,18 @@ impl Interp {
                     );
                 }
                 // CreateGlobalFunctionBinding: a configurable property is fully redefined; a
-                // non-configurable one (already validated writable) just takes the new value.
+                // non-configurable one (already validated writable) just takes the new value, which
+                // the script gives it first of all.
                 Some((_, true)) if is_func => {
                     self.global.borrow_mut().props.insert(
                         name.as_str(),
                         Property::data(binding.value, true, true, false),
                     );
                 }
-                Some((true, _)) if is_func => {
-                    if let Some(mut p) = self.global.borrow_mut().props.get_mut(&name) {
-                        p.set_value(binding.value);
-                    }
-                }
                 _ => {}
             }
         }
-        self.run_program_body(body)
+        self.run_program_body(body, &hoist_ops)
     }
 
     /// The `(configurable, accessor, writable, enumerable)` attributes of the global object's
@@ -9682,7 +9685,9 @@ impl Interp {
         Ok(())
     }
 
-    fn run_program_body(&mut self, body: &[Stmt]) -> Result<Value, Value> {
+    /// `unmade`: the plan of the declarations whose functions the global object does not have yet.
+    /// Compiled code makes them first of all.
+    fn run_program_body(&mut self, body: &[Stmt], unmade: &[HoistOp]) -> Result<Value, Value> {
         // Top-level `let`/`const` are pre-declared in their temporal dead zone.
         self.declare_block_lexicals(body, &self.global_env.clone(), false);
         #[cfg(feature = "compiler")]
@@ -9692,6 +9697,14 @@ impl Interp {
             }
         }
         let env = self.global_env.clone();
+        for op in unmade {
+            if let HoistOp::Fn(name, func) = op {
+                let f = self.make_function(func.clone(), env.clone());
+                if let Some(mut p) = self.global.borrow_mut().props.get_mut(name) {
+                    p.set_value(f);
+                }
+            }
+        }
         let mut last = Value::Undefined;
         for stmt in body {
             match self.exec_stmt(stmt, &env) {
@@ -9749,6 +9762,20 @@ impl Interp {
 
     /// Replay a hoisting plan against `scope` (see [`HoistOp`] for the op semantics).
     pub(crate) fn apply_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
+        self.apply_hoist_ops_but_functions(ops, scope);
+        for op in ops {
+            if let HoistOp::Fn(name, func) = op {
+                let f = self.make_function(func.clone(), scope.clone());
+                if name == "*default*" {
+                    self.set_fn_name(&f, "default");
+                }
+                scope.borrow_mut().vars.insert(name.clone(), Binding { value: f, ..undef_var_binding() });
+            }
+        }
+    }
+
+    /// [`Self::apply_hoist_ops`] with every function `undefined` still.
+    fn apply_hoist_ops_but_functions(&mut self, ops: &[HoistOp], scope: &Env) {
         for op in ops {
             match op {
                 HoistOp::Var(name) => {
@@ -9759,28 +9786,11 @@ impl Interp {
                             .insert(name.clone(), undef_var_binding());
                     }
                 }
-                HoistOp::VarForce(name) => {
+                HoistOp::VarForce(name) | HoistOp::Fn(name, _) => {
                     scope
                         .borrow_mut()
                         .vars
                         .insert(name.clone(), undef_var_binding());
-                }
-                HoistOp::Fn(name, func) => {
-                    let f = self.make_function(func.clone(), scope.clone());
-                    if name == "*default*" {
-                        self.set_fn_name(&f, "default");
-                    }
-                    scope.borrow_mut().vars.insert(
-                        name.clone(),
-                        Binding {
-                            value: f,
-                            mutable: true,
-                            strict_immutable: false,
-                            initialized: true,
-                            import: false,
-                            deletable: false,
-                        },
-                    );
                 }
                 HoistOp::AnnexB(name, func) => {
                     if !scope.borrow().vars.contains_key(name.as_str()) {

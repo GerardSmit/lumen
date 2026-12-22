@@ -335,7 +335,11 @@ impl Miss {
         }
         if on_words {
             // SAFETY: as above, of its closure.
-            leave_out_on_words(lang, unsafe { &*th.frames.last().unwrap_unchecked().closure }, &self.code);
+            let (c, func) = unsafe {
+                let f = th.frames.last().unwrap_unchecked();
+                (&*f.closure, th.stack[f.func as usize].clone())
+            };
+            leave_out_on_words(lang, c, &func, &self.code);
         } else {
             leave_out(lang, th, p, &self.code);
         }
@@ -1143,6 +1147,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Give up the references that the stretch took over on the way of the state `s`.
     pub(super) fn pay(&mut self, s: &State) {
         for &(w, words) in &s.owed {
+            if self.is_plain(&words.layout, w) {
+                continue;
+            }
             let on = self.fb.create_block();
             self.release_word(w, words, on);
             self.fb.switch_to_block(on);
@@ -1248,7 +1255,13 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// The tag word, the payload word and the tag of the value the word `w` stands for; to `bail`
     /// for the hole and for a value whose copy takes more than a count.
     pub(super) fn unpack(&mut self, lay: PackLayoutInfo, w: V, bail: Block) -> Option<(V, V, V)> {
-        let known = self.spec.trivial | self.inline_handles_of(lay);
+        let handles = self.inline_handles_of(lay);
+        if let Some(tag) = self.word_tag(&lay, w).filter(|&t| t == lay.num_tag || handles >> t & 1 != 0) {
+            let mask = self.i64c(if tag == lay.num_tag { -1 } else { lay.payload_mask as i64 });
+            let (payload, tag) = (self.fb.binary(BinaryOp::Band, w, mask), self.i64c(tag.into()));
+            return Some((tag, payload, tag));
+        }
+        let known = self.spec.trivial | handles;
         let [pos, neg] = tag_tables(&lay, known)?;
         let isn = self.word_is_num(lay, w);
         let shift = self.i64c(lay.tag_shift as i64 - 2);
@@ -1354,6 +1367,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let old = self.fb.load_with(MemKind::I64, ptr, (cell.offset)(), MemFlags::new(cell.class).stable());
         let plain = self.word_holds_no_handle(lay, old);
         self.guard_or(plain, bail);
+        let known = if let Iv::Word(w, _) = c { self.fb.func.const_bits(w) } else { None };
+        self.guard_unrelied(ptr, known, bail);
         Some(Write::Cell { cell: c, ptr, word })
     }
 
@@ -1620,7 +1635,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// What reading the field of the unmade object `r` that constant `k` of `q` names gives.
-    pub(super) fn record_field(&mut self, r: usize, q: &Frozen<L>, k: usize, bail: Block) -> Option<Iv> {
+    pub(super) fn record_field(&mut self, s: &State, r: usize, q: &Frozen<L>, k: usize, bail: Block) -> Option<Iv> {
         let (rec, name) = (&self.stretch.records[r], q.at().cast());
         if let Some(at) = rec.of.field(name, k) {
             return rec.fields.get(at).copied();
@@ -1628,8 +1643,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let steady = rec.of.inherited(std::ptr::from_ref(self.host?).cast(), name, k)?;
         let flags = rec.flags.clone();
         self.steady(&flags, bail);
-        steady.guard(&mut self.fb, bail);
-        Some(self.steady_value(steady, Self::words()?))
+        self.steady_value(s, steady, bail)
     }
 
     /// Have the field of the unmade object `r` that constant `k` of `q` names hold `v`.

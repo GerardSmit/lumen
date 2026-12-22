@@ -345,6 +345,9 @@ pub struct CellSpec {
     /// The alias class of the value: of cells alone, stores to other memory leave what native
     /// code knows of it.
     pub class: lumen_codegen::ir::AliasClass,
+    /// Where facts are relied on of cells ([`Lang::JIT_STEADY_CELL`]): the offset from the handle's
+    /// pointer of a halfword that is not 0 for those. A store to one goes through [`Lang::cell_set`].
+    pub relied: Option<fn() -> i32>,
 }
 
 /// Object memory a language does not tell apart (`CellSpec::class` and the like).
@@ -868,14 +871,21 @@ pub type LiveSlotFn = for<'f> fn(
     lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value>;
 
-/// A value read while compiling that a place holds for as long as the word at `flag` is 1.
-#[derive(Clone)]
+/// What native code need not look for when it reads or writes a value, for as long as the word at
+/// `flag` is 1 ([`Given`]).
+#[derive(Clone, Copy, Debug)]
 pub struct Steady {
-    /// In the packed layout of [`Lang::JIT_FIELD`].
-    pub word: u64,
+    pub what: Known,
     pub flag: *const u32,
-    /// What keeps the value and the flag.
-    pub pin: Rc<dyn std::any::Any>,
+}
+
+/// What is known of a place that holds a value.
+#[derive(Clone, Copy, Debug)]
+pub enum Known {
+    /// The word of the value, in the packed layout of [`Lang::JIT_FIELD`].
+    Word(u64),
+    /// The address of that word, which code reads and may write over.
+    Place(usize),
 }
 
 impl Steady {
@@ -904,6 +914,9 @@ pub type KindFieldFn<L> = fn(&<L as Lang>::JitView, &crate::bytecode::Proto<L>, 
 /// [`Lang::JIT_STEADY_FIELD`]: `(view, object, p, k)`, the object as a word.
 pub type SteadyFieldFn<L> = fn(&<L as super::Lang>::JitView, u64, &crate::bytecode::Proto<L>, usize) -> Option<Steady>;
 
+/// [`Lang::JIT_STEADY_CELL`]: `(view, cell)`, the cell as a word.
+pub type SteadyCellFn<L> = fn(&<L as super::Lang>::JitView, u64) -> Option<Steady>;
+
 /// The words [`Lang::jit_bind`] gave for a callee native code runs in place.
 #[derive(Clone, Copy)]
 pub enum Bound {
@@ -915,6 +928,8 @@ pub enum Bound {
 /// What [`Lang::JIT_GLOBAL_GET`] reads.
 #[derive(Clone, Copy)]
 pub enum GlobalAt {
+    /// The guards are there.
+    Known(Known),
     Word(lumen_codegen::Value),
     /// The value itself, at an address and an offset.
     At(lumen_codegen::Value, i32),
@@ -1190,7 +1205,7 @@ impl JitSpec {
     }
 }
 
-pub use caches::CallCaches;
+pub use caches::{CallCaches, Given};
 
 /// Whether and when prototypes compile (`Lang::jit_mode`). `LUMEN_VM_JIT` selects it for
 /// languages that keep the default: `0` / `off`, `aot-only`, `eager` (compile at the first entry or
@@ -2045,6 +2060,12 @@ unsafe fn invoke<L: Lang>(jf: *mut Frame<L>, native: &Native, entry: u32) -> u64
 }
 
 impl Native {
+    /// Whether all it took for given holds.
+    fn is_steady(&self) -> bool {
+        // SAFETY: the code keeps the flags.
+        self.steady.iter().all(|&at| unsafe { *(at as *const u32) } == 1)
+    }
+
     fn of(rest: translate::Rest, entry: usize, keep: Box<dyn std::any::Any>) -> Native {
         Native {
             _keep: keep,
@@ -3470,10 +3491,10 @@ fn left_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize) -> b
 /// it keeps happening.
 #[cold]
 fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: usize, base: usize) {
-    if native.only && p.closures.get() != 1 {
+    if !native.is_steady() || native.only && p.closures.get() != 1 {
         // No guess of the code was wrong.
         p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
-        retire(p, "another closure");
+        retire(p, "what it took for given changed");
         return;
     }
     let spec = L::JIT.expect("jit spec");
@@ -3670,8 +3691,7 @@ fn learn<L: Lang>(p: &Proto<L>) {
 
 /// Whether something the native code of `p`, or that of it `on_words`, took a value from has changed since.
 fn unsteady<L: Lang>(p: &Proto<L>, on_words: bool) -> bool {
-    // SAFETY: the code keeps the flags.
-    let changed = |n: &Rc<Native>| n.steady.iter().any(|&at| unsafe { *(at as *const u32) } != 1);
+    let changed = |n: &Rc<Native>| !n.is_steady();
     if on_words {
         p.jit.words_code.borrow().code.as_ref().is_some_and(changed)
     } else {
@@ -3848,8 +3868,7 @@ fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Opti
     // SAFETY: the frame keeps its closure.
     let closure = unsafe { &*f.closure };
     let keep = Some(&closure.proto).filter(|q| std::ptr::eq(&***q, p)).cloned();
-    let only = Some(closure).filter(|_| keep.is_some() && p.closures.get() == 1);
-    compile_from(lang, p, keep, &th.stack[f.base as usize..f.extent as usize], header, only);
+    compile_from(lang, p, keep, &th.stack[f.base as usize..f.extent as usize], header, &th.stack[f.func as usize]);
 }
 
 thread_local! {
@@ -3884,8 +3903,8 @@ impl Drop for Pause {
 /// [`compile`] with the registers' current values given, and `p` itself (`keep`) if another thread may
 /// do it.
 ///
-/// `only`: the closure it runs for, when there is no other.
-fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>, regs: &[L::Value], header: Option<usize>, only: Option<&super::Closure<L>>) {
+/// `func`: the function it runs for.
+fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>, regs: &[L::Value], header: Option<usize>, func: &L::Value) {
     if p.debug.locked() || lang.jit_mode() == JitMode::AotOnly {
         return;
     }
@@ -3981,7 +4000,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     let cfg = native::config(16, None, native::wasm_host());
     let background = mode == JitMode::Background && !p.native_requested() && native::worker::available();
     let keep = keep.filter(|_| background);
-    let unit = frozen::Unit::new(lang, p, keep.clone(), only);
+    let unit = frozen::Unit::new(lang, p, keep.clone(), func);
     if let Some(keep) = keep {
         send(p, keep, unit, hints, cfg);
         return;
@@ -3996,8 +4015,8 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
         }
     };
     let translate::Built { mut func, classes, mut rest, uses } = built;
-    // SAFETY: `unit` is still there.
-    rest.cells = unsafe { uses.keep() };
+    // SAFETY: it was built from `unit`.
+    rest.cells = unsafe { uses.keep(&unit) };
     drop(unit);
     if let Some(start) = start {
         log(format_args!("{}: {} instructions built in {} us", p.name, func.insts.len(), start.elapsed().as_micros()));
@@ -4046,8 +4065,8 @@ fn under_way<L: Lang>(
                 }
                 let counts = rest.counts;
                 let settle = move || {
-                    // SAFETY: `unit` is still there.
-                    rest.cells = unsafe { uses.keep() };
+                    // SAFETY: it was built from `unit`.
+                    rest.cells = unsafe { uses.keep(&unit) };
                     drop(unit);
                     (Ok(rest), keep as Rc<dyn std::any::Any>)
                 };
@@ -4423,9 +4442,9 @@ fn may_take_words<L: Lang>(p: &Proto<L>) -> bool {
     takes_words(p) && !p.jit.words_code.borrow().refused
 }
 
-/// Ask for the code of the function of `c` that is entered on words, unless there is some: whether there
-/// may be.
-fn ask_words<L: Lang>(lang: &mut L, c: &super::Closure<L>) -> bool {
+/// Ask for the code of the function `func`, whose closure is `c`, that is entered on words, unless there is
+/// some: whether there may be.
+fn ask_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value) -> bool {
     let j = &c.proto.jit;
     let ask = {
         let mut w = j.words_code.borrow_mut();
@@ -4434,13 +4453,13 @@ fn ask_words<L: Lang>(lang: &mut L, c: &super::Closure<L>) -> bool {
         none && !w.refused
     };
     if ask {
-        send_words(lang, c);
+        send_words(lang, c, func);
     }
     !j.words_code.borrow().refused
 }
 
-/// Have the code of the function of `c` compiled that is entered on words.
-fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>) {
+/// Have the code of the function `func`, whose closure is `c`, compiled that is entered on words.
+fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value) {
     let (p, j) = (&c.proto, &c.proto.jit);
     {
         let mut w = j.words_code.borrow_mut();
@@ -4460,7 +4479,7 @@ fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>) {
     let mut hints = j.hints(Vec::new(), None, lang.jit_call_epoch() as usize, false, false);
     hints.first = false;
     let cfg = native::config(16, None, native::wasm_host());
-    let unit = frozen::Unit::new(lang, p, Some(p.clone()), Some(c).filter(|_| p.closures.get() == 1));
+    let unit = frozen::Unit::new(lang, p, Some(p.clone()), func);
     let background = lang.jit_mode() == JitMode::Background && native::worker::available();
     let (at, job) = under_way(p.clone(), unit, hints, cfg, translate::build_words, (true, false));
     WAITING.with_borrow_mut(|w| w.push((at.clone(), Rc::as_ptr(p).cast(), [poll_words_erased::<L>, forget_words_erased::<L>])));
@@ -4530,6 +4549,12 @@ fn poll_words<L: Lang>(p: &Proto<L>) {
             caches::installed(p, &rest.cells);
             let code = Rc::new(Native::of(rest, l.entry, l.keep));
             retire_words(p);
+            if !code.is_steady() {
+                // It is asked for again.
+                let mut w = p.jit.words_code.borrow_mut();
+                w.compiles = w.compiles.saturating_sub(1);
+                return;
+            }
             p.jit.on_words.set(l.entry);
             p.jit.words_code.borrow_mut().code = Some(code);
         }
@@ -4549,15 +4574,34 @@ fn retire_words<L: Lang>(p: &Proto<L>) {
     p.jit.old.borrow_mut().extend(old);
 }
 
-/// [`leave_out`] for the code that is entered on words of the function of `c`.
-fn leave_out_on_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, misses: &translate::Misses) {
+/// The code of the function `func` that is entered on words left at once: have it compiled again if
+/// something it took for given changed.
+fn entry_on_words_failed<L: Lang>(lang: &mut L, func: &L::Value) {
+    let super::Callee::Closure(c) = L::callee(func) else { return };
+    if unsteady(&c.proto, true) {
+        retire_words(&c.proto);
+        free_compile(&c.proto);
+        send_words(lang, c, func);
+    }
+}
+
+/// The next compile of the code of `p` that is entered on words does not count: no guess was wrong.
+fn free_compile<L: Lang>(p: &Proto<L>) {
+    let mut w = p.jit.words_code.borrow_mut();
+    w.compiles = w.compiles.saturating_sub(1);
+}
+
+/// [`leave_out`] for the code that is entered on words of the function `func`, whose closure is `c`.
+fn leave_out_on_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, misses: &translate::Misses) {
     let p = &c.proto;
     if p.jit.words_code.borrow().pending.is_some() {
         return;
     }
     let changed = unsteady(p, true);
     let pcs = misses.learn(p.code.len(), true);
-    if !changed {
+    if changed {
+        free_compile(p);
+    } else {
         p.jit.plain_pcs.borrow_mut().extend(&pcs);
     }
     if log_enabled() {
@@ -4565,7 +4609,7 @@ fn leave_out_on_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, misses: &tra
         log(format_args!("{} on words: {}, guards of {ops:?} fail", p.name, if changed { "a steady value changed" } else { "again" }));
     }
     p.jit.lost.set(0);
-    send_words(lang, c);
+    send_words(lang, c, func);
 }
 
 fn place<L: Lang>(p: &Proto<L>, mut code: Native) {

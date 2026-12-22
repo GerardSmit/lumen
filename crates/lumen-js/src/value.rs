@@ -788,6 +788,8 @@ impl Object {
     pub(crate) fn unplain(&self) {
         self.ic_plain.set(false);
         self.props.mark_odd();
+        #[cfg(feature = "jit")]
+        self.forget_facts();
     }
 
     /// Give this object an exotic kind together with its internal-slot value.
@@ -2115,6 +2117,23 @@ impl Property {
     }
 }
 
+/// Give the variable that `cell` is for the value `v`; `false` when it is no such cell.
+#[inline]
+pub(crate) fn set_cell(cell: &Gc, v: Value) -> bool {
+    let mut b = cell.borrow_mut();
+    let Callable::Cell(slot) = &mut b.call else { return false };
+    let old = std::mem::replace(slot, PackedValue::pack(v));
+    if !matches!(old.bits(), PACK_UNDEFINED | PACK_NULL | PACK_EMPTY) {
+        // It had a value: see `facts::variable`.
+        b.ic_plain.set(false);
+    }
+    b.wrote(0);
+    drop(old);
+    true
+}
+
+#[cfg(feature = "jit")]
+pub(crate) mod facts;
 pub(crate) mod gc_edges;
 mod heap;
 pub(crate) mod memwalk;
@@ -2131,7 +2150,7 @@ pub(crate) fn shape_count() -> usize {
 #[cfg(feature = "jit")]
 pub(crate) use props::{MIRROR_HOLE, jit_props_layout, jit_shared_shape, proto_epoch_addr};
 #[cfg(feature = "jit")]
-pub(crate) use props::{SHAPE_ODD, SHAPE_PLACE, slot_in_box};
+pub(crate) use props::{SHAPE_ODD, SHAPE_PLACE, expect_writes, slot_in_box};
 pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).

@@ -89,6 +89,25 @@ impl PackLayoutInfo {
         self.word_size == 8 && self.by_tag.iter().enumerate().all(nan)
     }
 
+    /// What twice the word of every number is below, and that of no other value.
+    pub fn numbers_below(&self) -> u64 {
+        ((self.canon_nan >> self.tag_shift) + 1) << (self.tag_shift + 1)
+    }
+
+    /// The tag of the value that `word` is of; none for the hole.
+    pub fn tag_of(&self, word: u64) -> Option<u8> {
+        if self.word_size != 8 {
+            return None;
+        }
+        if word.wrapping_add(word) < self.numbers_below() {
+            return Some(self.num_tag);
+        }
+        let head = word & !self.payload_mask;
+        let mut of = self.by_tag.iter().enumerate().filter(|&(t, &w)| t as u8 != self.num_tag && w == head);
+        let (tag, _) = of.next()?;
+        (of.next().is_none() && head != self.hole).then_some(tag as u8)
+    }
+
     /// The shift that leaves the tag bits of a word, and the most they are there, when words of one tag
     /// are above all others and all numbers.
     pub fn top(&self) -> Option<(u8, u64)> {

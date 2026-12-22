@@ -1130,6 +1130,7 @@ impl Lang for Runtime {
             kind: None,
             kind_class: lumen_vm::bytecode::jit::HEAP,
             class: lumen_vm::bytecode::jit::HEAP,
+            relied: None,
         }),
         call: Some(CallSpec {
             tag: 6,

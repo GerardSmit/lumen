@@ -87,13 +87,15 @@ impl NamePath {
         let ScopeGuard::Exact { scope, .. } = self.guards.first()?;
         let anchor = scope.upgrade()?;
         self.resolve(&anchor)?;
-        let mut gens = Vec::with_capacity(self.guards.len() + self.sources.len());
+        let mut scopes = Vec::with_capacity(self.guards.len() + self.sources.len());
         for ScopeGuard::Exact { scope, generation } in self.guards.iter().chain(&self.sources) {
             let scope = scope.upgrade()?;
-            let at = scope.try_borrow().ok()?.vars.generation_ptr() as usize;
-            gens.push((at, *generation));
+            if scope.try_borrow().ok()?.vars.generation() != *generation {
+                return None;
+            }
+            scopes.push(scope);
         }
-        Some(super::NameProof::new(&anchor, gens, super::NameHolder::Binding { at: binding, import: !self.sources.is_empty() }))
+        Some(super::NameProof::new(&anchor, scopes, super::NameHolder::Binding { at: binding, import: !self.sources.is_empty() }))
     }
 
     /// The binding a scope-holder path resolves to, when it is initialized, no import, and (for
@@ -275,7 +277,17 @@ pub(super) fn global_store(interp: &Interp, slot: usize, value: Value) -> Result
     if !matches!(g.exotic, Exotic::None) {
         return Err(value);
     }
-    if g.props.write_data_slot(slot, &value) { Ok(()) } else { Err(value) }
+    #[cfg(feature = "jit")]
+    let over = g.props.data_word(slot).filter(|&w| w != crate::value::PACK_UNDEFINED).map(|_| g.props.shape());
+    if !g.props.write_data_slot(slot, &value) {
+        return Err(value);
+    }
+    g.wrote(slot as u32);
+    #[cfg(feature = "jit")]
+    if let Some(shape) = over {
+        crate::value::expect_writes(shape, slot as u32);
+    }
+    Ok(())
 }
 
 impl Chunk {

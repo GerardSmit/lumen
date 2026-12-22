@@ -1738,6 +1738,14 @@ impl Function {
         crate::opt::const_of(self, v)
     }
 
+    /// The instruction whose only result `v` is.
+    pub fn def_of(&self, v: Value) -> Option<&InstData> {
+        match self.values[self.resolve(v).index()].def {
+            ValueDef::Result(inst, 0) => Some(self.inst(inst)),
+            _ => None,
+        }
+    }
+
     /// The I64 that `v` (an F64) was converted from with `FromSint`, if it was.
     pub fn i64_source(&self, v: Value) -> Option<Value> {
         let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else {

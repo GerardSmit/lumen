@@ -28,7 +28,7 @@ impl PackLayoutInfo {
     pub fn emit_is_number(&self, fb: &mut lumen_codegen::FunctionBuilder<'_>, word: V) -> V {
         // Without its sign, a word is below the first tag above the NaN of numbers.
         let unsigned = fb.binary(BinaryOp::Iadd, word, word);
-        let tags = fb.iconst(Type::I64, (((self.canon_nan >> self.tag_shift) + 1) << (self.tag_shift + 1)) as i64);
+        let tags = fb.iconst(Type::I64, self.numbers_below() as i64);
         fb.icmp(IntCC::Ult, unsigned, tags)
     }
 
@@ -171,7 +171,12 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Whether word `w` holds a number (its bits above the payload are no tag).
     pub(super) fn word_is_num(&mut self, lay: PackLayoutInfo, w: V) -> V {
-        lay.emit_is_number(&mut self.fb, w)
+        if let Some(tag) = self.word_tag(&lay, w) {
+            return self.i32c((tag == lay.num_tag).into());
+        }
+        let is = lay.emit_is_number(&mut self.fb, w);
+        self.tells(is, w, lay.num_tag, false);
+        is
     }
 
     /// The word of the number `v` (NaN canonicalized).
@@ -1062,8 +1067,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let is = self.is_tag(t, tag);
             self.guard_or(is, slow);
             steady.guard(&mut self.fb, slow);
-            self.pins.push(steady.pin);
-            let w = self.i64c(steady.word as i64);
+            let w = self.known_word(steady.what);
             let join = self.fb.create_block();
             return self.finish_word(pc, insn, a, w, fs.words, slow, join);
         }
@@ -1163,7 +1167,18 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// counted handle, else the encoding's `release`.
     pub(super) fn release_word(&mut self, old: V, words: PackFns, join: Block) {
         let lay = words.layout;
+        if self.is_plain(&lay, old) {
+            self.fb.jump(join, &[]);
+            return;
+        }
         let rel = self.fb.create_block();
+        if self.word_tag(&lay, old).is_some_and(|t| self.inline_handles_of(lay) >> t & 1 != 0) {
+            let mask = self.i64c(lay.payload_mask as i64);
+            let ptr = self.fb.binary(BinaryOp::Band, old, mask);
+            self.count_down(ptr, rel, join);
+            self.release_last(old, words, rel, join);
+            return;
+        }
         if let Some(held) = self.word_holds_handle(lay, old) {
             let hd = self.fb.create_block();
             self.fb.brif(held, hd, &[], join, &[]);
@@ -1341,6 +1356,12 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     pub(super) fn num_word_of(&mut self, lay: PackLayoutInfo, v: V) -> V {
+        if let Some(w) = self.word_of_number(&lay, v) {
+            return w;
+        }
+        if self.is_ordered(v) {
+            return self.fb.convert(ConvOp::Bitcast, Type::I64, v);
+        }
         lay.emit_number(&mut self.fb, v)
     }
 
@@ -1440,6 +1461,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let join = self.fb.create_block();
         match found {
+            GlobalAt::Known(what) => {
+                let w = self.known_word(what);
+                self.word_to(a, w, words, slow, join)?
+            }
             GlobalAt::Word(w) => self.word_to(a, w, words, slow, join)?,
             GlobalAt::At(p, o) => {
                 self.global_at(p);

@@ -160,6 +160,15 @@ impl Props {
         (!self.computed(slot)).then(|| word.bits())
     }
 
+    /// Where the word of the writable data property at `slot` is for as long as the map only changes in
+    /// its values. `None` for entries that the next write moves.
+    #[cfg(feature = "jit")]
+    pub(in crate::value) fn place_of(&self, slot: usize) -> Option<usize> {
+        let open = self.entries.note(slot).is_none_or(|n| n.0 & (PROP_ACCESSOR | PROP_WRITABLE) == PROP_WRITABLE);
+        let word = self.entries.word(slot).filter(|_| open && !self.entries.is_shared())?;
+        Some(std::ptr::from_ref(word) as usize)
+    }
+
     /// Element `n` in packed storage.
     #[inline(always)]
     pub(crate) fn packed_at(&self, n: usize) -> Option<Value> {

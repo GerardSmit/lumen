@@ -30,7 +30,7 @@ use super::{fcc, Fallback, Src, Tr, PAYLOAD, VS};
 use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::frozen::{Captured, Frozen, Settled, Text};
 use crate::bytecode::jit::profile::Samples;
-use crate::bytecode::jit::{analyze, emit, helpers, off, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, NativeUse, PackFns, WordGives};
+use crate::bytecode::jit::{analyze, emit, helpers, off, steady_guard, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, Known, NativeUse, PackFns, Steady, WordGives};
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{ArithOp, Callee, EachOp, Lang, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM};
@@ -40,6 +40,8 @@ use crate::value::{PackLayoutInfo, VmValue};
 pub(in crate::bytecode::jit) const MAX_WORDS: usize = 144;
 /// Code words of all the bodies one call runs in place.
 const MAX_TREE_WORDS: usize = 192;
+/// The ways to one return that end each on its own.
+const MOST_RETURNS: usize = 5;
 /// How often a body evaluated in part has to get to a return that way.
 const USUAL: f32 = 0.7;
 /// Calls deep, counting the one run in place.
@@ -861,6 +863,25 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 self.stretch.begin(at);
             }
             let mut edges = pending.remove(&at).unwrap_or_default();
+            if !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
+                if let Some(s) = cur.take() {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    edges.insert(0, (b, s));
+                }
+                for (b, s) in edges {
+                    self.fb.switch_to_block(b);
+                    rets.extend(self.return_way(body, s, at, budget));
+                }
+                if itself && self.stretch.stuck() {
+                    break;
+                }
+                match pending.keys().next() {
+                    Some(&t) => at = t,
+                    None => break,
+                }
+                continue;
+            }
             let state = match cur.take().and_then(|s| self.ready(body, s, at)) {
                 Some(s) if edges.is_empty() => Some(s),
                 fall => {
@@ -1048,6 +1069,30 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Ends { rets, leaves, backs }
     }
 
+    /// The end of the way that is here with the state `s` before the return at `at` of `body`; none: it
+    /// bails. What one way returns and owes does not have to be found out again where it meets others.
+    fn return_way(&mut self, body: &Body<'_, L>, s: State, at: usize, budget: &mut usize) -> Option<(Block, State)> {
+        let mut s = self.ready(body, s, at)?;
+        let bail = self.bail(body, &s);
+        body.bail.set(bail);
+        if body.itself() {
+            s.last = at;
+        }
+        let Some(Flow::Ret(v)) = body.q.insn(at).and_then(|i| self.leaf_step(body, &mut s, at, i, budget)) else {
+            if body.itself() {
+                self.stretch.fail(at);
+            }
+            if !self.fb.is_filled() {
+                self.fb.jump(body.bail.get(), &[]);
+            }
+            return None;
+        };
+        let b = self.fb.create_block();
+        self.fb.jump(b, &[]);
+        s.env = vec![Slot::Val(v)];
+        Some((b, s))
+    }
+
     /// `s` before the instruction at `at` of `body`, with a point there if it had effects; `None`,
     /// the way given up, when there cannot be one.
     fn ready(&mut self, body: &Body<'_, L>, mut s: State, at: usize) -> Option<State> {
@@ -1123,6 +1168,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let mut params = Vec::new();
         for r in 0..n + cells {
             let slots: Vec<Slot> = edges.iter().map(|(_, s)| s.at(r)).collect();
+            let slots = self.as_numbers(&edges, slots);
             env.push(match self.joined_records(body, &edges, &slots) {
                 Some(rec) => Slot::Val(self.join_records(&edges, rec, words, merged, &mut params)?),
                 None => self.join_slots(slots, words, merged, &mut params),
@@ -1137,6 +1183,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             })
             .copied()
             .collect();
+        // What all of them owe stays in its place: a loop around finds its own there.
+        let same = |k: usize| edges[0].1.owed.get(k).is_some_and(|&(w, _)| edges.iter().all(|(_, s)| s.owed.get(k).is_some_and(|o| o.0 == w)));
+        let all = (0..).find(|&k| !same(k)).unwrap_or(0);
+        for (b, s) in &mut edges {
+            let own = s.owed.split_off(all);
+            s.owed.extend(own.into_iter().filter(|&(w, words)| !self.is_plain_at(&words.layout, w, *b)));
+        }
         // A way that owes less than another owes nil.
         let most = edges.iter().map(|(_, s)| s.owed.len()).max().unwrap_or(0);
         let mut owed: Vec<(V, PackFns)> = Vec::with_capacity(most);
@@ -1177,6 +1230,26 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let cells = env.split_off(n);
         let last = edges.iter().map(|(_, s)| s.last).max()?;
         Some(State { env, reads, writes, handlers, popped, cells, point, fresh: apart, made, last, owed })
+    }
+
+    /// `slots`, of one register on each of the ways `edges`, as numbers where all are known to be such and
+    /// differ.
+    fn as_numbers(&mut self, edges: &[(Block, State)], mut slots: Vec<Slot>) -> Vec<Slot> {
+        let word = |slot: &Slot, b: Block| match *slot {
+            Slot::Val(Iv::Num(_)) => Some(None),
+            Slot::Val(Iv::Word(w, words)) if self.word_tag_at(&words.layout, w, b) == Some(words.layout.num_tag) => Some(Some(w)),
+            _ => None,
+        };
+        let Some(words) = slots.iter().zip(edges).map(|(slot, (b, _))| word(slot, *b)).collect::<Option<Vec<_>>>() else { return slots };
+        if words[0].is_some() && words.iter().all(|w| *w == words[0]) {
+            return slots;
+        }
+        for ((slot, w), (b, _)) in slots.iter_mut().zip(words).zip(edges) {
+            let Some(w) = w else { continue };
+            self.fb.switch_to_block(*b);
+            *slot = Slot::Val(Iv::Num(self.fb.convert(ConvOp::Bitcast, Type::F64, w)));
+        }
+        slots
     }
 
     /// What `slots`, of one register on each way into the block `merged`, are there: the values that
@@ -1676,6 +1749,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let inline = L::JIT_GLOBAL_GET.filter(|_| !self.aot);
                 let host = self.host;
                 let w = match inline.zip(host).and_then(|(g, host)| g(&mut self.fb, host, &mut self.pins, q.whole(), at, self.lang, body.words, bail)) {
+                    Some(GlobalAt::Known(what)) => self.known_value(s, what, bail)?,
                     Some(GlobalAt::Word(w)) => Iv::Word(w, words),
                     Some(GlobalAt::At(p, o)) => {
                         self.global_at(p);
@@ -1782,15 +1856,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let obj = self.read(body, s, ib)?;
                 if let Iv::Rec(rec) = obj {
-                    let v = self.record_field(rec, q, i.k(), bail)?;
+                    let v = self.record_field(s, rec, q, i.k(), bail)?;
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
-                if let Some(v) = self.steady_field(q, i.k(), obj, bail) {
+                if let Some(v) = self.steady_field(s, q, i.k(), obj, bail) {
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
-                if let Some(v) = self.kind_field(q, at, obj, bail) {
+                if let Some(v) = self.kind_field(s, q, at, obj, bail) {
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
@@ -2006,21 +2080,54 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// What field `k` of `q` of the object `obj` holds, when both are known while compiling.
-    fn steady_field(&mut self, q: &Frozen<L>, k: usize, obj: Iv, bail: Block) -> Option<Iv> {
-        let Iv::Word(w, words) = obj else { return None };
+    fn steady_field(&mut self, s: &State, q: &Frozen<L>, k: usize, obj: Iv, bail: Block) -> Option<Iv> {
+        let Iv::Word(w, _) = obj else { return None };
         let steady = L::JIT_STEADY_FIELD?(self.host?, self.fb.func.const_bits(w)?, q.whole(), k)?;
-        steady.guard(&mut self.fb, bail);
-        Some(self.steady_value(steady, words))
+        self.steady_value(s, steady, bail)
     }
 
-    fn steady_value(&mut self, steady: crate::bytecode::jit::Steady, words: PackFns) -> Iv {
-        self.pins.push(steady.pin);
-        Iv::Word(self.i64c(steady.word as i64), words)
+    /// The value of the place that `steady` is of.
+    fn steady_value(&mut self, s: &State, steady: Steady, bail: Block) -> Option<Iv> {
+        steady.guard(&mut self.fb, bail);
+        self.known_value(s, steady.what, bail)
+    }
+
+    fn known_value(&mut self, s: &State, what: Known, bail: Block) -> Option<Iv> {
+        let words = L::JIT_FIELD?.words;
+        match what {
+            Known::Word(w) => {
+                let unit = self.unit;
+                if let Some(v) = unit.value(w) {
+                    return self.constant(v, Some(w));
+                }
+            }
+            Known::Place(at) => {
+                let at = self.ptrc(at as i64);
+                for w in &s.writes {
+                    let Write::Field { at: written, .. } = *w else { continue };
+                    let other = self.fb.icmp(IntCC::Ne, written, at);
+                    self.guard_or(other, bail);
+                }
+            }
+        }
+        Some(Iv::Word(self.known_word(what), words))
+    }
+
+    /// The word of the value of a place, past the guard of what is known of that.
+    pub(super) fn known_word(&mut self, what: Known) -> V {
+        match what {
+            Known::Word(w) => self.i64c(w as i64),
+            Known::Place(at) => {
+                let at = self.ptrc(at as i64);
+                let class = L::JIT_SLOT_FIELD.map_or(AliasClass::HEAP, |f| f.class);
+                self.fb.load_with(MemKind::I64, at, 0, MemFlags::new(class))
+            }
+        }
     }
 
     /// What the `GetField` at `at` of `q` reads from any value of the kind its site saw
     /// ([`Lang::JIT_KIND_FIELD`]).
-    fn kind_field(&mut self, q: &Frozen<L>, at: usize, obj: Iv, bail: Block) -> Option<Iv> {
+    fn kind_field(&mut self, s: &State, q: &Frozen<L>, at: usize, obj: Iv, bail: Block) -> Option<Iv> {
         let host = self.host.filter(|_| !self.aot)?;
         let (tag, steady) = L::JIT_KIND_FIELD?(host, q.whole(), at)?;
         if self.stretch.wide() {
@@ -2028,9 +2135,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let is = self.iv_tag_is(obj, tag)?;
         self.guard_or(is, bail);
-        steady.guard(&mut self.fb, bail);
-        self.pins.push(steady.pin);
-        Some(Iv::Word(self.i64c(steady.word as i64), L::JIT_FIELD?.words))
+        self.steady_value(s, steady, bail)
     }
 
     /// The call at `at` of `body` for one result or none: a math function or another native the site
@@ -2506,6 +2611,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if self.call_epoch == 0 {
             return;
         }
+        if let Some(flag) = self.unit.given.flag().filter(|_| self.unit.epoch == 0) {
+            let at = self.ptrc(flag.as_ptr() as i64);
+            return steady_guard(&mut self.fb, at, bail);
+        }
         let at = self.ptrc(self.call_epoch as i64);
         let now = self.fb.load_with(MemKind::I32, at, 0, super::SITE);
         let then = self.i32c(self.unit.epoch as i64);
@@ -2527,10 +2636,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if let Some(kind) = cell.kind {
             let (at, byte) = kind();
             let known = match c {
-                Iv::Word(w, _) => self.fb.func.const_bits(w).filter(|w| self.unit.is_captured(*w)).and(self.fb.func.const_bits(ptr)),
+                Iv::Word(w, _) => self.fb.func.const_bits(w).filter(|w| self.unit.value(*w).is_some()).and(self.fb.func.const_bits(ptr)),
                 _ => None,
             };
-            // SAFETY: the code's closure keeps the cell, which stays one.
+            // SAFETY: the unit has the cell, which stays one.
             if !known.is_some_and(|p| unsafe { *(p as *const u8).offset(at as isize) } == byte) {
                 let k = self.fb.load_with(MemKind::I32U8, ptr, at, MemFlags::new(cell.kind_class).stable());
                 let ok = self.is_tag(k, byte);
@@ -2547,6 +2656,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Slot::Val(v) => s.now(v),
                 _ => None,
             };
+        }
+        if let (Iv::Word(w, _), Some(find), Some(host)) = (c, L::JIT_STEADY_CELL, self.host) {
+            if let Some(steady) = self.fb.func.const_bits(w).and_then(|w| find(host, w)) {
+                return self.steady_value(s, steady, bail);
+            }
         }
         let cell = self.spec.cell?;
         let writes = &s.writes;
@@ -2603,6 +2717,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 if tag == lay.num_tag {
                     return Some(self.word_is_num(lay, w));
                 }
+                if let Some(own) = self.word_tag(&lay, w) {
+                    return Some(self.i32c((tag == own).into()));
+                }
                 let bw = *lay.by_tag.get(tag as usize)?;
                 if lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 || bw == lay.hole {
                     return None;
@@ -2610,7 +2727,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let npm = self.i64c(!lay.payload_mask as i64);
                 let hi = self.fb.binary(BinaryOp::Band, w, npm);
                 let c = self.i64c(bw as i64);
-                self.fb.icmp(IntCC::Eq, hi, c)
+                let is = self.fb.icmp(IntCC::Eq, hi, c);
+                self.tells(is, w, tag, false);
+                is
             }
             Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => {
                 let own = self.unmade_tag(v)?;
@@ -2813,7 +2932,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             },
             Iv::Word(w, words) => {
                 let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
-                if self.aot || !words.layout.nans() {
+                let known = self.word_tag(&words.layout, w);
+                if self.aot || !words.layout.nans() || known.is_some() {
                     let ok = self.word_is_num(words.layout, w);
                     self.guard_or(ok, bail);
                     return Some(x);
@@ -2821,6 +2941,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 // Every other word is none as a number either.
                 let ok = self.fb.fcmp(FloatCC::Eq, x, x);
                 if self.trusts() {
+                    self.tells(ok, w, words.layout.num_tag, true);
                     self.guard_or(ok, bail);
                 } else {
                     let (other, on) = (self.fb.create_block(), self.fb.create_block());
@@ -2831,6 +2952,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     self.guard_or(ok, bail);
                     self.fb.jump(on, &[]);
                     self.fb.switch_to_block(on);
+                    self.fb.learn(w, words.layout.num_tag.into());
                 }
                 Some(x)
             }
@@ -3231,9 +3353,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let pay = self.fb.binary(BinaryOp::Band, w, pm);
                 let tag = if handles.is_power_of_two() {
                     let t = handles.trailing_zeros();
-                    let c = self.i64c(*lay.by_tag.get(t as usize)? as i64);
-                    let ok = self.fb.icmp(IntCC::Eq, hi, c);
-                    self.guard_or(ok, bail);
+                    if self.word_tag(&lay, w) != Some(t as u8) {
+                        let c = self.i64c(*lay.by_tag.get(t as usize)? as i64);
+                        let ok = self.fb.icmp(IntCC::Eq, hi, c);
+                        self.tells(ok, w, t as u8, false);
+                        self.guard_or(ok, bail);
+                    }
                     self.i64c(t as i64)
                 } else {
                     let have = self.fb.create_block();

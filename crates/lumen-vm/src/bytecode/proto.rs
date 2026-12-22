@@ -208,7 +208,13 @@ pub struct Closure<L: Lang> {
 
 impl<L: Lang> Closure<L> {
     pub fn new(proto: Rc<Proto<L>>, upvals: Box<[L::Value]>) -> Closure<L> {
-        proto.closures.set(proto.closures.get().saturating_add(1));
+        let before = proto.closures.get();
+        proto.closures.set(before.saturating_add(1));
+        #[cfg(feature = "jit")]
+        if before == 1 {
+            // Code may be for the one there was.
+            crate::heap::changed_at(proto.closures.as_ptr() as usize);
+        }
         Closure { proto, upvals, _counted: () }
     }
 }

@@ -315,6 +315,7 @@ impl Lang for Toy {
             kind: None,
             kind_class: lumen_vm::bytecode::jit::HEAP,
             class: lumen_vm::bytecode::jit::HEAP,
+            relied: None,
         }),
         call: Some(CallSpec {
             tag: 4,

@@ -168,7 +168,7 @@ impl Lang for Runtime {
         truth: &[Truth::False, Truth::Bool, Truth::Nonzero, Truth::Slow],
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul],
         rc: Some(RcSpec { tags: 1 << 4 | 0x3FC0, offset: 0, wide: false, sticky: true, quiet: false }),
-        cell: Some(CellSpec { tag: T_CELL, offset: cell_offset, packed: None, kind: None, kind_class: lumen_vm::bytecode::jit::HEAP, class: lumen_vm::bytecode::jit::HEAP }),
+        cell: Some(CellSpec { tag: T_CELL, offset: cell_offset, packed: None, kind: None, kind_class: lumen_vm::bytecode::jit::HEAP, class: lumen_vm::bytecode::jit::HEAP, relied: None }),
         call: Some(CallSpec { tag: T_FUNC, kind: Some((kind_offset, 1)), closure: closure_offset }),
         int_tag: Some(2),
         num_ints: false,
