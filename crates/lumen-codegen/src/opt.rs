@@ -11,6 +11,7 @@ use crate::eval;
 use crate::ir::*;
 use lumen_common::fasthash::FastMap;
 
+mod choices;
 mod flow;
 mod gather;
 pub(crate) mod induction;
@@ -212,6 +213,9 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             crate::cfg::warm_only_ways(func, graph);
             dirty |= pass!("licm", crate::licm::licm_cached(func, &mut cfg));
             if speed {
+                if pass!("choices", choices::hoist(func, &mut cfg)) {
+                    dirty |= pass!("licm", crate::licm::licm_cached(func, &mut cfg));
+                }
                 let mut copies = Vec::new();
                 // What memory held is invariant once it is in values, which lets more loops be
                 // versioned; their fast copies then promote what the slow paths kept in memory.
@@ -259,6 +263,18 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                         pass!("params", simplify_params(func));
                         pass!("licm", crate::licm::licm_cached(func, &mut cfg));
                     }
+                    // Now, as the way past an inner loop is gone once a copy of the loop around it
+                    // has made the tests that lead there.
+                    if versioned && pass!("whole", induction::follow_whole_counters(func, &mut cfg, &copies)) {
+                        pass!("gvn", gvn_cached(func, &mut cfg));
+                        if cfg.is_none() {
+                            pass!("reachable", remove_unreachable(func));
+                        }
+                        pass!("params", simplify_params(func));
+                    }
+                    if pass!("choices", choices::hoist(func, &mut cfg)) {
+                        pass!("licm", crate::licm::licm_cached(func, &mut cfg));
+                    }
                     if !promoted {
                         break;
                     }
@@ -270,6 +286,8 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                 dirty |= pass!("integers", integers::keep_integers(func, &mut cfg, &copies));
                 dirty |= pass!("starts", integers::bound_starts(func, &mut cfg, &copies));
                 dirty |= pass!("unswitch", crate::unswitch::unswitch(func, &mut cfg, &copies));
+                let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+                dirty |= pass!("limits", induction::whole_limits(func, graph));
             }
         }
     }
@@ -1485,6 +1503,9 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
             if if_true == if_false {
                 return Some(*if_true);
             }
+            if cond == if_true && const_of(func, *if_false) == Some(0) {
+                return Some(*cond);
+            }
             const_of(func, *cond).map(|c| if c as u32 != 0 { *if_true } else { *if_false })
         }
         // The bits of a value, taken back.
@@ -1948,6 +1969,9 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                     func.insts[inst.index()] = const_data(Type::I32, truth as u64);
                 }
             }
+            if func.any_nan {
+                take_any_nan(func, inst);
+            }
             if let InstData::IntCmp { cc, args } = *func.inst(inst) {
                 if let Some(truth) = sets.decide(func, cc, args) {
                     func.insts[inst.index()] = const_data(Type::I32, truth as u64);
@@ -2019,6 +2043,56 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
     }
 }
 
+/// Let arithmetic, comparisons and conversions of floats take the operands that a choice of the usual
+/// NaN for any other was made of ([`Function::any_nan`]).
+fn take_any_nan(func: &mut Function, inst: Inst) {
+    let float = |v: Value| matches!(func.value_type(v), Type::F64 | Type::F32);
+    let takes = match *func.inst(inst) {
+        InstData::Binary { args: [a, _], .. } | InstData::FloatCmp { args: [a, _], .. } => float(a),
+        InstData::Unary { arg, .. } => float(arg),
+        InstData::Convert { op, arg, .. } => op != ConvOp::Bitcast && float(arg),
+        _ => false,
+    };
+    if !takes {
+        return;
+    }
+    let mut data = func.inst(inst).clone();
+    let mut changed = false;
+    data.map_args(|v| {
+        let of = chosen_nan(func, v);
+        changed |= of.is_some();
+        of.unwrap_or(v)
+    });
+    if changed {
+        func.insts[inst.index()] = data;
+    }
+}
+
+/// The number whose bits `v` has, but for the usual NaN in place of any other.
+fn chosen_nan(func: &Function, v: Value) -> Option<Value> {
+    let made = |v: Value| match func.values[func.resolve(v).index()].def {
+        ValueDef::Result(i, 0) => Some(func.inst(i)),
+        _ => None,
+    };
+    let &InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, arg } = made(v)? else { return None };
+    usual_nan(func, arg).map(|(n, _)| n)
+}
+
+/// The F64 `n` and the bits of a NaN where the I64 `v` is the bits of `n`, or those when `n` is one.
+pub(crate) fn usual_nan(func: &Function, v: Value) -> Option<(Value, u64)> {
+    let made = |v: Value| match func.values[func.resolve(v).index()].def {
+        ValueDef::Result(i, 0) => Some(func.inst(i)),
+        _ => None,
+    };
+    let &InstData::Select { cond, if_true, if_false } = made(v)? else { return None };
+    let &InstData::Convert { op: ConvOp::Bitcast, arg: n, .. } = made(if_true)? else { return None };
+    let &InstData::FloatCmp { cc: FloatCC::Eq, args: [x, y] } = made(cond)? else { return None };
+    let n = func.resolve(n);
+    let same = func.resolve(x) == n && func.resolve(y) == n;
+    let nan = const_of(func, if_false)?;
+    (same && func.value_type(n) == Type::F64 && f64::from_bits(nan).is_nan()).then_some((n, nan))
+}
+
 /// Pass on what is known of a condition where the branch `inst` passes the condition: nothing then has
 /// to have it as a number.
 fn carry_facts(func: &mut Function, inst: Inst, facts: &[Option<bool>], constants: &mut Constants) {
@@ -2027,6 +2101,10 @@ fn carry_facts(func: &mut Function, inst: Inst, facts: &[Option<bool>], constant
     let mut pass = |func: &mut Function, to: &mut BlockCall, cond: Option<(Value, bool)>| {
         for a in &mut to.args {
             let v = func.resolve(*a);
+            // What a loop only passes on is not to look like something that changes.
+            if matches!(func.values[v.index()].def, ValueDef::Param(..)) {
+                continue;
+            }
             let known = match cond {
                 Some((c, truth)) if c == v => Some(truth),
                 _ => facts.get(v.index()).copied().flatten(),

@@ -118,6 +118,7 @@ fn every_operation_lowers() {
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
         Op::CloseIterator { iterator: 0, result: Some((1, 2)) }, Op::Yield { values: Args::one(0), results: Results::one(1) }, Op::Await { dst: 0, src: 1 }, Op::Delegate { dst: 0, src: 1 },
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
+        Op::NewFrom { dst: 0, kind: abi::OBJECT, from: 1, more: 2 }, Op::DefineAll { on: 0, items: vec![1, 2, 3, 4] },
         Op::IterateAsync { dst: 0, src: 1 }, Op::NextAsync { dst: 1, iterator: 0, has: 2 }, Op::NextAsync { dst: 0, iterator: 0, has: 2 }, Op::CloseAsync { iterator: 0 },
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
         Op::Literal { dst: 0, value: Const::Map(vec![(name(), Const::List(vec![Const::Int(1)]))]).into(), maps: abi::OBJECT },

@@ -87,6 +87,7 @@ pub mod csv;
 #[cfg(feature = "hosted")]
 pub mod cycle;
 #[cfg(feature = "alloc")]
+pub mod memo;
 pub mod mro;
 #[cfg(feature = "hosted")]
 pub mod deadline;

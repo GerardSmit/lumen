@@ -95,6 +95,10 @@ pub(crate) struct LoopAt {
     pub(crate) kind: u8,
 }
 
+/// The bits of a position below the sequence number.
+#[cfg(feature = "jit")]
+pub(crate) const SEQUENCE: i64 = 2;
+
 impl LoopAt {
     /// The start of a loop over a pristine collection.
     pub(crate) fn start(kind: CollectionKind) -> LoopAt {

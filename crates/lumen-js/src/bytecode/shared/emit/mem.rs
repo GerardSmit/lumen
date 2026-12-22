@@ -9,8 +9,9 @@
 //! |-----------|-----------------------------------------------------------------------------|
 //! | [`OBJ`]   | an object's box (borrow state, `Object` and `Props` header fields), its     |
 //! |           | `Shape`, property descriptor (meta) words and accessor pairs                |
-//! | [`VAL`]   | value words: properties' NaN-boxed words, packed elements, the numeric       |
-//! |           | mirror's `f64`s                                                             |
+//! | [`VAL`]   | properties' value words, but for what [`LEN`] has                           |
+//! | [`LEN`]   | the value words of the lengths of arrays                                    |
+//! | [`ELEM`]  | the words of packed elements                                                |
 //! | [`DENSE`] | element storage bookkeeping: the `DenseBuffers` / classic storage headers,  |
 //! |           | the classic slot map, mirror flags                                          |
 //! | [`STR`]   | string headers and bytes                                                    |
@@ -29,8 +30,12 @@ pub(super) const RC: AliasClass = AliasClass(6);
 
 /// Object structure (see the module docs).
 pub(super) const OBJ: AliasClass = AliasClass(16);
-/// Property and element value words.
+/// Property value words.
 pub(super) const VAL: AliasClass = AliasClass(17);
+/// Element value words.
+pub(super) const ELEM: AliasClass = AliasClass(26);
+/// The value words of arrays' lengths. What may be either of these or a [`VAL`] is `HEAP`.
+pub(super) const LEN: AliasClass = AliasClass(27);
 /// Element storage bookkeeping.
 pub(super) const DENSE: AliasClass = AliasClass(18);
 /// Strings.
@@ -43,7 +48,7 @@ pub(super) const SCOPE: AliasClass = AliasClass(21);
 pub(super) const TAW: AliasClass = AliasClass(22);
 /// Header fields of a typed array's byte store.
 pub(super) const TST: AliasClass = AliasClass(23);
-/// The entries of Maps and Sets, which no emitted code reads itself.
+/// The entries of Maps and Sets.
 pub(super) const MAPS: AliasClass = AliasClass(24);
 /// The value words of variables' cells.
 pub(super) const CELL: AliasClass = AliasClass(25);
@@ -54,10 +59,12 @@ pub(super) const TAB: AliasClass = AliasClass(28);
 pub(super) const PROOF: AliasClass = AliasClass(30);
 /// What making an object of values writes besides the memory it takes: their counts.
 pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC];
+/// What joining texts writes: a text joined before may move to one place.
+pub(crate) const TEXT_WRITES: &[AliasClass] = &[STR, RC];
 /// What adding an element to an array writes.
-pub(crate) const ELEMENT_WRITES: &[AliasClass] = &[OBJ, VAL, DENSE, RC];
+pub(crate) const ELEMENT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC];
 /// What adding a property to an object writes, a prototype maybe.
-pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, DENSE, RC, ICS];
+pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS];
 /// What an entry new to a Map or Set writes.
 pub(crate) const ENTRY_WRITES: &[AliasClass] = &[MAPS, RC];
 /// What writing elements of a typed array writes.
@@ -66,12 +73,12 @@ pub(crate) const VIEW_WRITES: &[AliasClass] = &[TAB];
 pub(crate) const KEY_MEMO: &[AliasClass] = &[ICS];
 /// What the start of a loop writes: the counts of its sequence and of what it replaces, which may
 /// go.
-pub(crate) const LOOP_WRITES: &[AliasClass] = &[OBJ, VAL, DENSE, RC];
+pub(crate) const LOOP_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC];
 
 const _: () = {
     assert!(
         *AliasClass::HEAP_PARTS.start() <= OBJ.0
-            && CELL.0 <= *AliasClass::HEAP_PARTS.end()
+            && LEN.0 <= *AliasClass::HEAP_PARTS.end()
             && TAB.0 > *AliasClass::HEAP_PARTS.end()
     );
 };
@@ -84,6 +91,19 @@ pub(super) fn obj() -> MemFlags {
 
 pub(super) fn val() -> MemFlags {
     MemFlags::new(VAL).stable()
+}
+
+pub(super) fn len() -> MemFlags {
+    MemFlags::new(LEN).stable()
+}
+
+/// The value of a property that is maybe an array's.
+pub(super) fn listed() -> MemFlags {
+    MemFlags::new(AliasClass::HEAP).stable()
+}
+
+pub(super) fn elem() -> MemFlags {
+    MemFlags::new(ELEM).stable()
 }
 
 pub(super) fn proof() -> MemFlags {
@@ -123,6 +143,11 @@ pub(super) fn taw() -> MemFlags {
 /// The store a record points to, which the record keeps alive.
 pub(super) fn tst() -> MemFlags {
     MemFlags::new(TST).stable()
+}
+
+/// Entries of a Map or Set, and what finds them, behind the test that the object is one.
+pub(super) fn maps() -> MemFlags {
+    MemFlags::new(MAPS).stable()
 }
 
 pub(super) fn tab() -> MemFlags {

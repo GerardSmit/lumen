@@ -64,7 +64,7 @@ pub const MIN_GC_DEBT: usize = match PROFILE {
     Profile::Minimal => 32 << 10,
 };
 
-pub use slab::{granule as release_granule, CHUNK_BYTES, MAX_CLASSES, SLOTS_OFF};
+pub use slab::{granule as release_granule, SlotSource, CHUNK_BYTES, MAX_CLASSES, SLOTS_OFF};
 
 /// A strong count at this value never changes again: an object with 2^32 references is
 /// immortal rather than wrapping into a premature free.
@@ -549,6 +549,11 @@ impl<T: GcPayload> Gc<T> {
     #[inline]
     pub fn ptr_eq(a: &Gc<T>, b: &Gc<T>) -> bool {
         a.0 == b.0
+    }
+    /// Where the heap of `this` lists the free slots like its own.
+    pub fn slot_source(this: &Gc<T>) -> SlotSource {
+        // SAFETY: the handle keeps its slot.
+        unsafe { slab::source_of(Self::as_ptr(this)) }
     }
     /// The address of the box — stable for the object's lifetime, usable as an identity.
     #[inline]

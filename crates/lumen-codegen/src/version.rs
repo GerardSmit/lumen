@@ -881,7 +881,7 @@ fn reads_off(
     false
 }
 
-fn def_block(func: &Function, inst_block: &[Block], v: Value) -> Option<Block> {
+pub(crate) fn def_block(func: &Function, inst_block: &[Block], v: Value) -> Option<Block> {
     match func.values[v.index()].def {
         ValueDef::Param(b, _) => Some(b),
         ValueDef::Result(i, _) => inst_block
@@ -893,7 +893,7 @@ fn def_block(func: &Function, inst_block: &[Block], v: Value) -> Option<Block> {
 }
 
 /// The block each instruction is in.
-fn inst_blocks(func: &Function) -> Vec<Block> {
+pub(crate) fn inst_blocks(func: &Function) -> Vec<Block> {
     let mut inst_block = vec![Block(u32::MAX); func.insts.len()];
     for &b in &func.layout {
         for &i in &func.blocks[b.index()].insts {

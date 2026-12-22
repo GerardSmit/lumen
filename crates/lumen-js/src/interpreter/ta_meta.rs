@@ -142,6 +142,28 @@ impl Interp {
         Some(at)
     }
 
+    /// The field `name` of the TypedArray `o`, when reading it runs only the intrinsic getter.
+    #[inline]
+    pub(crate) fn view_field(&self, o: &Gc, name: &str) -> Option<Value> {
+        // SAFETY: pure reads; nothing below can borrow mutably.
+        let b = unsafe { o.try_borrow_unguarded() }.ok()?;
+        if b.ic_plain.get() || !matches!(b.exotic, Exotic::None) {
+            return None;
+        }
+        let k = Self::ta_meta_index(name)?;
+        let info = self.typed_arrays.get(&(Gc::as_ptr(o) as usize))?;
+        if !self.ta_meta_intrinsic(b, k) {
+            return None;
+        }
+        let len = self.ta_len(info);
+        Some(match k {
+            0 => Value::Num(len.unwrap_or(0) as f64),
+            1 => Value::Num((len.unwrap_or(0) * info.kind.elsize()) as f64),
+            2 => Value::Num(len.map_or(0, |_| info.offset) as f64),
+            _ => self.ta_buffer.get(&(Gc::as_ptr(o) as usize)).cloned()?,
+        })
+    }
+
     /// `length` of the Array or TypedArray `o` where nothing on the way of the read can run code.
     pub(crate) fn plain_length(&self, o: &Gc) -> Option<Value> {
         // SAFETY: pure reads; nothing below can borrow mutably.

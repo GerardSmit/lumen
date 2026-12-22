@@ -106,6 +106,7 @@ impl CtorPlan {
         for s in &slots {
             template.insert(s.key.clone(), Property::plain(Value::Undefined));
         }
+        template.number_site();
         let has_private = slots.iter().any(|s| s.private);
         #[cfg(feature = "jit")]
         let args_once = {
@@ -230,7 +231,7 @@ impl CtorPlan {
         let mut b = obj.borrow_mut();
         for (k, s) in self.slots.iter().enumerate() {
             if s.private {
-                if let Some(p) = b.props.entry_at_mut(k) {
+                if let Some(mut p) = b.props.entry_at_mut(k) {
                     let v = p.value();
                     *p = Property::data(v, true, false, false);
                 }

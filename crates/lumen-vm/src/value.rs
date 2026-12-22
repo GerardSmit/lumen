@@ -82,6 +82,26 @@ pub struct PackLayoutInfo {
     pub num_tag: u8,
 }
 
+impl PackLayoutInfo {
+    /// Whether every word but those of numbers is not a number as an F64.
+    pub fn nans(&self) -> bool {
+        let nan = |(t, &w): (usize, &u64)| t as u8 == self.num_tag || f64::from_bits(w).is_nan();
+        self.word_size == 8 && self.by_tag.iter().enumerate().all(nan)
+    }
+
+    /// The shift that leaves the tag bits of a word, and the most they are there, when words of one tag
+    /// are above all others and all numbers.
+    pub fn top(&self) -> Option<(u8, u64)> {
+        let most = self.by_tag.iter().copied().max()?;
+        let bits = most >> self.payload_mask.count_ones();
+        let shift = u8::try_from(self.payload_mask.count_ones()).ok()?;
+        // The numbers with a sign end where the least word that is none starts without its own.
+        let least = self.by_tag.iter().copied().filter(|&w| w != 0).min()?;
+        let one = self.by_tag.iter().filter(|&&w| w == most).count() == 1 && most != self.hole;
+        (one && self.word_size == 8 && self.payload_mask.wrapping_add(1).is_power_of_two() && most == least | 1 << 63).then_some((shift, bits))
+    }
+}
+
 /// A language's `Value` enum following the layout contract (see the module docs).
 ///
 /// # Safety

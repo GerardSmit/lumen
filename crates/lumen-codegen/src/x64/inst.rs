@@ -267,6 +267,19 @@ pub enum MInst {
         a: VReg,
         b: RegImm,
     },
+    /// [`MInst::Cmp`] of the number at `addr`, of one byte when `byte`.
+    CmpMem {
+        size: Size,
+        byte: bool,
+        addr: Amode,
+        b: RegImm,
+    },
+    /// Flags of the number at `addr`, of one byte when `byte`, `& imm`.
+    TestMem {
+        byte: bool,
+        addr: Amode,
+        imm: i32,
+    },
     Test {
         size: Size,
         a: VReg,
@@ -442,6 +455,18 @@ pub enum MInst {
         a: VReg,
         b: VReg,
     },
+    /// The bits of the F64 `src`, or `nan` when it is one.
+    UsualNan {
+        dst: VReg,
+        src: VReg,
+        nan: u64,
+    },
+    /// [`MInst::UsualNan`] to memory.
+    StoreUsualNan {
+        src: VReg,
+        addr: Amode,
+        nan: u64,
+    },
     /// `if cc { dst = src }` on float registers, via a branch.
     XmmCmov {
         cc: CC,
@@ -576,6 +601,13 @@ impl MachInst for MInst {
                     out.push(Operand::use_any(*s));
                 }
             }
+            CmpMem { addr, b, .. } => {
+                amode_uses(addr, out);
+                if let RegImm::Reg(s) = b {
+                    out.push(Operand::use_reg(*s));
+                }
+            }
+            TestMem { addr, .. } => amode_uses(addr, out),
             // One is compared with zero where it is.
             Test { a, b, .. } if a == b => out.push(Operand::use_any(*a)),
             TestImm { a, .. } => out.push(Operand::use_any(*a)),
@@ -643,9 +675,13 @@ impl MachInst for MInst {
                 amode_uses(addr, out);
                 out.push(Operand::def_reg(*dst));
             }
-            Store { src, addr, .. } => {
+            Store { src, addr, .. } | StoreUsualNan { src, addr, .. } => {
                 amode_uses(addr, out);
                 out.push(Operand::use_reg(*src));
+            }
+            UsualNan { dst, src, .. } => {
+                out.push(Operand::use_reg(*src));
+                out.push(Operand::def_reg(*dst));
             }
             Lea { dst, addr, .. } => {
                 amode_uses(addr, out);
@@ -750,6 +786,10 @@ impl MachInst for MInst {
 
     fn is_call(&self) -> bool {
         matches!(self, MInst::Call(_))
+    }
+
+    fn leaves_early(&self) -> bool {
+        matches!(self, MInst::JccTo { .. })
     }
 
     fn jump_args(&self) -> Option<(usize, &[VReg])> {

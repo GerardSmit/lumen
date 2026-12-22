@@ -769,7 +769,7 @@ impl crate::interpreter::Interp {
                 );
             }
         }
-        let p = crate::value::memwalk::property_size();
+        let p = crate::value::memwalk::cell_size();
         eprintln!(
             "[mem]   property entries owned {} used / {} reserved = {} ({} slack)",
             w.prop_len,

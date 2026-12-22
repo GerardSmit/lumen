@@ -113,10 +113,12 @@ pub const FEW_TRIPS: u32 = 8;
 /// Calls between looks at a whole function (a power of two, minus one). Fewer in the browser,
 /// where code that runs once a frame takes seconds to make a thousand calls: a look can put its
 /// callees in place, which is cheap; when to compile it is up to the counter's value.
-pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else { (1 << 10) - 1 };
+pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else { (1 << 9) - 1 };
 /// Calls per bytecode op a function makes before its first compile: compiling costs tens of
 /// microseconds per op while interpreting one costs tens of nanoseconds, so a large function,
-/// which runs only part of its ops per call, needs proportionally more calls.
+/// which runs only part of its ops per call, needs proportionally more calls. Where another thread
+/// does most of that work, it takes a few microseconds per op: about as much as interpreting the
+/// function some hundred times, however large it is, so the first look at it is soon enough.
 /// Four times as many in the browser (see [`LOOP_HEAT`]).
 pub const FN_CALLS_PER_OP: u32 = if cfg!(target_family = "wasm") { 32 } else { 8 };
 /// Resume exits at one pc before its speculation there is widened.

@@ -860,24 +860,39 @@ impl Compiler<'_> {
         let on = self.reg();
         if let Some(names) = plain_keys(props) {
             // Every key is a plain name, so the object is made with all of its fields at once.
-            let items = self.b().regs(2 * names.len());
-            for (n, (name, p)) in names.iter().zip(props).enumerate() {
-                let PropDef::KeyValue { value, .. } = p else { unreachable!() };
-                let (key, src) = (items + 2 * n, items + 2 * n + 1);
-                self.constant(key, name.clone());
-                if is_anonymous_fn(value) { self.named(value, Some(name), src)?; } else { self.expr(value, src)?; }
-            }
-            self.emit(Op::New { dst: on, kind: OBJECT, items: (items..items + 2 * names.len()).collect() });
+            let items = self.fields(&names, props)?;
+            self.emit(Op::New { dst: on, kind: OBJECT, items });
             self.b().copy(dst, on);
             return Ok(());
         }
-        self.emit(Op::New { dst: on, kind: OBJECT, items: vec![] });
         let home = scope::object_home(props);
+        let mut rest = props;
+        match props {
+            [PropDef::Spread(e), others @ ..] if home.is_none() => {
+                let from = self.operand(e, &[])?;
+                let more = others.iter().filter(|p| !matches!(p, PropDef::Spread(_))).count() as u32;
+                self.emit(Op::NewFrom { dst: on, kind: OBJECT, from, more });
+                rest = others;
+            }
+            _ => self.emit(Op::New { dst: on, kind: OBJECT, items: vec![] }),
+        }
         if let Some(at) = home {
             self.open(at);
             self.declare_value(at, HOME, on)?;
         }
-        for p in props {
+        while let [p, others @ ..] = rest {
+            let names = plain_run(rest);
+            if !names.is_empty() {
+                let (now, after) = rest.split_at(names.len());
+                self.temporary(|c| {
+                    let items = c.fields(&names, now)?;
+                    c.emit(Op::DefineAll { on, items });
+                    Ok(())
+                })?;
+                rest = after;
+                continue;
+            }
+            rest = others;
             self.temporary(|c| {
                 match p {
                     PropDef::KeyValue { key, value } => {
@@ -917,6 +932,21 @@ impl Compiler<'_> {
         if home.is_some() { self.scopes().pop(); }
         self.b().copy(dst, on);
         Ok(())
+    }
+
+    /// The keys `names` of `props`, each with its value behind it.
+    fn fields(&mut self, names: &[String], props: &[PropDef]) -> Res<Vec<Reg>> {
+        let items = self.b().regs(2 * names.len());
+        for (n, (name, p)) in names.iter().zip(props).enumerate() {
+            let PropDef::KeyValue { value, .. } = p else { unreachable!() };
+            let src = items + 2 * n + 1;
+            if is_anonymous_fn(value) { self.named(value, Some(name), src)?; } else { self.expr(value, src)?; }
+        }
+        // After the values, so that no branch in one of those is between the keys and the object.
+        for (n, name) in names.iter().enumerate() {
+            self.constant(items + 2 * n, name.clone());
+        }
+        Ok((items..items + 2 * names.len()).collect())
     }
 
     /// The list of texts a tagged template passes is made once.
@@ -1154,19 +1184,24 @@ fn data(e: &Expr) -> Option<Const> {
 /// The keys of an object literal of plain fields only, each a fixed name that is no array index
 /// and not `__proto__`, at most once each.
 fn plain_keys(props: &[PropDef]) -> Option<Vec<String>> {
+    let names = plain_run(props);
+    (!names.is_empty() && names.len() == props.len()).then_some(names)
+}
+
+/// The keys of the fields that `props` starts with, as far as [`plain_keys`] takes them.
+fn plain_run(props: &[PropDef]) -> Vec<String> {
     const MOST: usize = 16;
-    if props.is_empty() || props.len() > MOST { return None; }
-    let mut names: Vec<String> = Vec::with_capacity(props.len());
-    for p in props {
-        let PropDef::KeyValue { key, .. } = p else { return None };
+    let mut names: Vec<String> = Vec::new();
+    for p in props.iter().take(MOST) {
+        let PropDef::KeyValue { key, .. } = p else { break };
         let name = match key {
             PropKey::Ident(n) => n.clone(),
             PropKey::Str(s) => s.to_string(),
-            _ => return None,
+            _ => break,
         };
         let index = !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit());
-        if index || name == "__proto__" || names.contains(&name) { return None; }
+        if index || name == "__proto__" || names.contains(&name) { break; }
         names.push(name);
     }
-    Some(names)
+    names
 }

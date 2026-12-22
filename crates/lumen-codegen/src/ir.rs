@@ -325,6 +325,9 @@ impl AliasClass {
     /// Object fields, element storage and other engine heap memory.
     pub const HEAP: AliasClass = AliasClass(3);
     pub const OTHER: AliasClass = AliasClass(4);
+    /// What an engine keeps of the free memory for its objects. A call that writes anything may take
+    /// some or give some back.
+    pub const BOXES: AliasClass = AliasClass(31);
     pub const LAST: u8 = 31;
     /// The numbers of the parts of [`AliasClass::HEAP`].
     pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=27;
@@ -438,6 +441,8 @@ pub struct MemFlags {
     /// removing an unchanged or completely overwritten write, never moving
     /// the store across a guard or omitting a barrier.
     pub writeback: bool,
+    /// The integer there is a length, an offset or a position: from 0 up to at most 2^40.
+    pub length: bool,
 }
 
 impl MemFlags {
@@ -449,6 +454,7 @@ impl MemFlags {
         packable: false,
         scratch: false,
         writeback: false,
+        length: false,
     };
 
     pub fn new(class: AliasClass) -> MemFlags {
@@ -488,6 +494,11 @@ impl MemFlags {
         self.stable = true;
         self
     }
+
+    pub fn length(mut self) -> MemFlags {
+        self.length = true;
+        self
+    }
 }
 
 impl fmt::Display for MemFlags {
@@ -517,6 +528,9 @@ impl fmt::Display for MemFlags {
         }
         if self.stable {
             write!(f, " stable")?;
+        }
+        if self.length {
+            write!(f, " length")?;
         }
         Ok(())
     }
@@ -584,21 +598,16 @@ impl CallEffects {
         CallEffects { reads, writes: AliasSet::NONE, at: None, early: false }
     }
 
-    /// Reads anything, writes only `writes`.
+    /// Reads anything, writes only `writes` (and [`AliasClass::BOXES`]).
     pub fn writes(writes: AliasSet) -> CallEffects {
-        CallEffects {
-            reads: AliasSet::ALL,
-            writes,
-            at: None,
-        early: false,
-        }
+        CallEffects { reads: AliasSet::ALL, writes: writes.with(AliasClass::BOXES), at: None, early: false }
     }
 
     /// Reads anything, writes `writes` and, of `at.class`, only the bytes `at` names.
     pub fn writes_at(writes: AliasSet, at: ArgWrite) -> CallEffects {
         CallEffects {
             reads: AliasSet::ALL,
-            writes: writes.with(at.class),
+            writes: writes.with(at.class).with(AliasClass::BOXES),
             at: Some(at),
             early: false,
         }
@@ -1238,6 +1247,14 @@ pub struct Function {
     /// Classes whose memory is an array of cells of a size (see [`Function::set_cell`]).
     cells: Vec<(AliasClass, u8)>,
     spare_blocks: SpareBlocks,
+    /// Nothing depends on which NaN an operation gives.
+    pub any_nan: bool,
+    /// Of the I64 values whose upper bits are compared after a shift by the first of these: none is above
+    /// the second there, so that no more than a compare of the whole tells those with it.
+    pub top: Option<(u8, u64)>,
+    /// To be compiled soon rather than well: a backend leaves out what only pays in code that runs a
+    /// lot.
+    pub quick: bool,
 }
 
 impl Function {
@@ -1268,6 +1285,9 @@ impl Function {
         }
         self.spare_blocks.0.append(&mut blocks);
         self.blocks = blocks;
+        self.quick = false;
+        self.any_nan = false;
+        self.top = None;
         self.insts.clear();
         self.positions.clear();
         self.inst_results.clear();
@@ -1286,6 +1306,7 @@ impl Function {
     /// A copy in the memory of a function that was given back.
     pub fn duplicate(&self) -> Function {
         let mut f = Function::reusing(self.name.clone(), self.sig.clone());
+        (f.any_nan, f.top) = (self.any_nan, self.top);
         for b in &self.blocks {
             let mut to = f.spare_blocks.0.pop().unwrap_or_default();
             to.clone_from(b);
@@ -1323,6 +1344,7 @@ impl Function {
         self.resolve_aliases();
         const NONE: u32 = u32::MAX;
         let mut to = Function::reusing(std::mem::take(&mut self.name), std::mem::take(&mut self.sig));
+        (to.any_nan, to.top) = (self.any_nan, self.top);
         to.reserve(live + live / 2);
         let mut block_of = vec![NONE; self.blocks.len()];
         for (n, b) in self.layout.iter().enumerate() {
@@ -1666,6 +1688,25 @@ impl Function {
     /// The I32 `x` when `v` is `FromSint(x)` to F64.
     pub fn exact_i32_source(&self, v: Value) -> Option<Value> {
         self.i32_roundtrip(v, ConvOp::ToSint)
+    }
+
+    /// Whether `v` was rounded to a whole number (or is no finite one).
+    pub fn is_rounded(&self, v: Value) -> bool {
+        self.rounded_within(v, 3)
+    }
+
+    fn rounded_within(&self, v: Value, depth: u32) -> bool {
+        let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else { return false };
+        let of = |v: Value| depth != 0 && self.rounded_within(v, depth - 1);
+        match *self.inst(inst) {
+            InstData::Unary { op: UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc | UnaryOp::Nearest, .. } => true,
+            InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub, args: [a, b] } => {
+                let one = self.value_type(b) == Type::F64 && self.const_bits(b).is_some_and(|k| f64::from_bits(k).fract() == 0.0);
+                one && of(a)
+            }
+            InstData::Select { if_true, if_false, .. } => of(if_true) && of(if_false),
+            _ => false,
+        }
     }
 
     /// The bits of `v` when it is a constant.

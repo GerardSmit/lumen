@@ -21,6 +21,8 @@ pub enum MathOp<U, B> {
     Floor,
     Ceil,
     Trunc,
+    /// To the nearest whole number, up from halfway between two. The sign stays.
+    RoundHalfUp,
     /// 1 when the operand is a finite integer, else 0.
     Whole,
     /// A pure function.
@@ -58,6 +60,10 @@ impl F64Op {
             MathOp::Floor => x.floor(),
             MathOp::Ceil => x.ceil(),
             MathOp::Trunc => x.trunc(),
+            MathOp::RoundHalfUp => {
+                let up = x.ceil();
+                if up - 0.5 > x { up - 1.0 } else { up }
+            }
             MathOp::Whole => ((x - x.trunc()) == 0.0) as u8 as f64,
             MathOp::Call(f) => f(x),
             MathOp::Min => Extremum::Min.ieee_f64(x, y),

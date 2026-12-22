@@ -31,6 +31,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);
         };
+        self.global_at(p);
         let join = self.fb.create_block();
         let old = self.fb.load(MemKind::I32U8, p, o);
         let ok = self.in_mask(self.spec.trivial, old);

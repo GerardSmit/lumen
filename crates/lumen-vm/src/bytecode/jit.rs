@@ -53,6 +53,7 @@ mod hint;
 mod layout;
 pub(super) mod profile;
 pub mod record;
+pub mod boxes;
 pub mod text;
 mod trace;
 mod translate;
@@ -371,6 +372,13 @@ pub struct SequenceSpec<L: super::Lang> {
     /// made of), which the entry keeps; 0 when there is none, a NaN when it takes the op's helper. It
     /// changes nothing.
     pub entry: Option<EntryFn>,
+    /// `step(fb, over, position, pair, on, miss)`: `entry` in place, leaving for `on` with the words of
+    /// the element (zeros where there is none) and the next position, or, having changed nothing, for
+    /// `miss`. The emitted code is for this process only.
+    pub step: Option<StepFn>,
+    /// `start_entries(lang, over)`: the position where a loop over the value in the word `over` starts
+    /// when it goes over its entries, a NaN when it does not.
+    pub start_entries: Option<unsafe extern "C" fn(*mut u8, u64) -> f64>,
     /// Whether the elements from a negative position on are made of two values each.
     pub pairs: fn(f64) -> bool,
     /// What those are.
@@ -379,6 +387,16 @@ pub struct SequenceSpec<L: super::Lang> {
 
 /// [`SequenceSpec::entry`].
 pub type EntryFn = unsafe extern "C" fn(*mut u8, u64, f64, u32, *mut u64) -> f64;
+
+/// [`SequenceSpec::step`].
+pub type StepFn = fn(
+    &mut lumen_codegen::FunctionBuilder<'_>,
+    lumen_codegen::Value,
+    lumen_codegen::Value,
+    bool,
+    lumen_codegen::Block,
+    lumen_codegen::Block,
+);
 
 /// [`SequenceSpec::closes`].
 pub type CloseFn<L> =
@@ -685,15 +703,14 @@ pub struct ElemViewRef {
     pub put: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value, u8),
 }
 
-/// A store of any word over an element that needs no release, the guards apart from the store.
+/// A store of any word over an element, the guards apart from the store.
 #[derive(Clone, Copy)]
 pub struct ElemPlainRef {
-    /// `at(fb, obj, index, miss)`: where the element's word is. Changes nothing that shows: at most
-    /// it ends a proof that the storage keeps about its elements.
+    /// `at(fb, obj, index, miss)`: where the element's word is (encoding [`ElemSpec::words`]), which
+    /// the reference to another value may move into and whose own is then to be released. Changes
+    /// nothing that shows: at most it ends a proof that the storage keeps about its elements.
     pub at: ElemGetFn,
-    /// `put(fb, at, word)`: the element becomes `word` (encoding [`ElemSpec::words`]), whose
-    /// reference moves in.
-    pub put: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value),
+    pub class: lumen_codegen::ir::AliasClass,
 }
 
 /// An emitter of [`ElemSpec::get`].
@@ -754,6 +771,8 @@ pub struct IcFieldSpec<I: 'static> {
     ) -> Option<lumen_codegen::Value>>,
     /// Whether the site saw more receivers than its `cells` keep.
     pub full: fn(*const std::cell::Cell<I>) -> bool,
+    /// Whether they know more than one kind of object.
+    pub several: fn(*const std::cell::Cell<I>) -> bool,
     /// `key(lang, proto, k)`: the word of the name that constant `k` of the prototype at `proto` is,
     /// for [`ElemSpec::get_key`] to read a field of any receiver by, and what keeps it.
     pub key: Option<fn(*mut u8, *const u8, usize) -> Option<(u64, Rc<dyn std::any::Any>)>>,
@@ -1473,9 +1492,14 @@ pub struct RecordMake {
     /// `alike(p, insn, q, other)`: whether the instructions `insn` of `p` and `other` of `q` make the
     /// same object of the same values.
     pub alike: fn(*const u8, &Insn, *const u8, &Insn) -> bool,
-    /// `make(lang, p, insn, values, to)`: write the object made of the `count` values at `values`,
+    /// `make(lang, p, insn, (values, how many), to)`: write the object made of the values at `values`,
     /// left there, over the value at `to`.
-    pub make: unsafe fn(*mut u8, *const u8, &Insn, *const u8, *mut u8),
+    pub make: unsafe fn(*mut u8, *const u8, &Insn, (*const u8, usize), *mut u8),
+    /// `words(lang, p, insn, (words, how many), moved)`: the handle of the object made of the values of
+    /// `words`. Those whose bits are set in `moved` give it their reference, the others are lent.
+    pub words: unsafe fn(*mut u8, *const u8, &Insn, (*const u64, usize), u32) -> u64,
+    /// [`PlaceFn`]
+    pub place: Option<PlaceFn>,
     /// `busy(lang)`: work waits that only the ordinary instruction gets to.
     pub busy: unsafe fn(*mut u8) -> bool,
     /// The values are elements: the first one is at 0.
@@ -1484,8 +1508,40 @@ pub struct RecordMake {
     pub writes: &'static [lumen_codegen::ir::AliasClass],
 }
 
+/// `place(fb, lang, pins, p, insn, words, miss)`: what [`RecordMake::words`] does with words that all give
+/// their reference, in place; to `miss`, nothing being done, when that takes the call. `None` when
+/// it always does.
+pub type PlaceFn = for<'f> fn(
+    &mut lumen_codegen::FunctionBuilder<'f>,
+    *const u8,
+    &mut Vec<Rc<dyn std::any::Any>>,
+    *const u8,
+    &Insn,
+    &[lumen_codegen::Value],
+    lumen_codegen::Block,
+) -> Option<lumen_codegen::Value>;
+
+/// How values join to a text ([`Lang::JIT_JOIN`]). Native code keeps a text it joined as its parts
+/// until something needs the text.
+#[derive(Clone, Copy)]
+pub struct JoinSpec {
+    /// The text of any number of parts. The registers and the count it names mean nothing.
+    pub make: RecordMake,
+    /// The tags of the values besides texts that join as the text that they are written as.
+    pub others: u64,
+    /// `adds(p, after)`: whether the addition of the prototype `p` that ends before `after` joins its
+    /// operands when one of them is a text.
+    pub adds: fn(*const u8, usize) -> bool,
+    /// `short(fb, text, miss)`: guard that the text whose handle is `text` is short enough for
+    /// [`MOST_VALUES`] of them to join.
+    pub short: fn(&mut lumen_codegen::FunctionBuilder<'_>, lumen_codegen::Value, lumen_codegen::Block),
+    /// The registers of an instruction that writes the text of the value in the second one to the
+    /// first one.
+    pub text: fn(&Insn) -> Option<(u8, u8)>,
+}
+
 /// A native that works on words of the encoding of [`FieldSpec::words`] ([`Lang::word_call`]). It
-/// does not enter the VM, throw or poll, and it releases no value.
+/// does not enter the VM, throw or poll.
 #[derive(Clone, Copy)]
 pub struct WordFn {
     /// `call(lang, receiver, first, second)`, the arguments past `args` holes: the word of the
@@ -1503,6 +1559,21 @@ pub struct WordFn {
     pub writes: &'static [lumen_codegen::ir::AliasClass],
     /// The memory it writes that only `inline` reads.
     pub caches: &'static [lumen_codegen::ir::AliasClass],
+    /// Whether it may release a value that something kept until then, and with it any object.
+    pub releases: bool,
+}
+
+/// The words of the elements of a list not made yet ([`crate::bytecode::jit::EachList::room`]), and
+/// of the entry a loop is at ([`crate::bytecode::jit::SequenceSpec::entry`]).
+pub const ROOM_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass(8);
+
+/// An extension instruction that is the call of a [`WordFn`]: the receiver is in the register `first`, as
+/// many arguments as it takes are behind it, and the result goes to `dst`.
+#[derive(Clone, Copy)]
+pub struct ExtWords {
+    pub call: WordFn,
+    pub first: u8,
+    pub dst: u8,
 }
 
 /// What a [`WordFn`] gives.
@@ -1516,6 +1587,16 @@ pub enum WordGives {
 }
 
 impl WordFn {
+    /// What a call of `call` does to memory.
+    pub(super) fn call_effects(&self) -> lumen_codegen::CallEffects {
+        use lumen_codegen::{ir::AliasClass, AliasSet, CallEffects};
+        match self.effects() {
+            _ if self.releases => CallEffects::CLOBBERS_ALL,
+            AliasSet::NONE => CallEffects::reads(AliasSet::of(AliasClass::HEAP)),
+            written => CallEffects::writes(written),
+        }
+    }
+
     /// The memory `call` writes.
     pub(super) fn effects(&self) -> lumen_codegen::AliasSet {
         self.writes.iter().chain(self.caches).fold(lumen_codegen::AliasSet::NONE, |set, &class| set.with(class))
@@ -1882,6 +1963,8 @@ const GIVEN_UP_MAX: u32 = 6;
 #[derive(Default)]
 pub struct ProtoJit {
     native: RefCell<Option<Rc<Native>>>,
+    /// What [`Proto::left_loops`] goes through.
+    leaving: std::cell::OnceCell<Box<[profile::Leaving]>>,
     compiles: Cell<u32>,
     entry_fails: Cell<u32>,
     deopts: RefCell<Vec<(u32, u32)>>,
@@ -2134,7 +2217,7 @@ impl ProtoJit {
         self.feedback(last) & (FB_ELEM_VIEW | FB_ELEM_GREW) == FB_ELEM_GREW
     }
 
-    /// Whether the element read ending at `last` gave something else than a number.
+    /// Whether the element read or the arithmetic ending at `last` gave something else than a number.
     pub(super) fn elem_other(&self, last: usize) -> bool {
         self.feedback(last) & FB_OTHER != 0
     }
@@ -2292,9 +2375,15 @@ impl ProtoJit {
     }
 }
 
+/// Whether `LUMEN_VM_JIT_LOG` asks for the log, and whether for where code goes: `units` is that alone,
+/// which hardly takes time from what a profiler measures.
+fn log_wanted() -> (bool, bool) {
+    static ON: OnceLock<(bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LUMEN_VM_JIT_LOG").map_or((false, false), |v| (v != "units", true)))
+}
+
 fn log_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    LOG_SINK.get().is_some() || *ON.get_or_init(|| std::env::var_os("LUMEN_VM_JIT_LOG").is_some())
+    LOG_SINK.get().is_some() || log_wanted().0
 }
 
 static LOG_SINK: OnceLock<fn(&str)> = OnceLock::new();
@@ -2366,7 +2455,7 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     }
     let mode = lang.jit_mode();
     let calls = p.tier.calls.get();
-    let hot = calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
+    let hot = mode == JitMode::Background || calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
     let due = match mode {
         JitMode::Traces => calls >= METHOD_CALLS
             && (!p.tier.has_code.get() || p.inlined.is_some())
@@ -2667,6 +2756,11 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
     let kind = exit_kind(word);
     if std::mem::take(&mut th.jit.rebuilt) && kind == EXIT_RESUME {
         th.frames.last_mut().expect("the frames made last").pc = pc as u32;
+        if L::BRANCH_FEEDBACK {
+            for f in th.frames.iter().skip(depth - 1) {
+                f.proto().left_loops(f.pc as usize);
+            }
+        }
         return Outcome::Resume;
     }
     if kind == EXIT_POLL {
@@ -2684,10 +2778,7 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
         }
         // SAFETY: the frame, which the poll leaves as it is, holds its function.
         let p = unsafe { &*p };
-        if p.jit.native.borrow().as_ref().is_some_and(|n| n.inner.contains(&(pc as u32))) {
-            stay(lang, th, p, pc);
-        }
-        warm(lang, th, p);
+        polled(lang, th, p, pc);
         *again = on_backedge(lang, th, p, pc);
         return Outcome::Resume;
     }
@@ -2736,6 +2827,9 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
             }
             // SAFETY: as above.
             unsafe { th.frames.last_mut().unwrap_unchecked().pc = pc as u32 };
+            if L::BRANCH_FEEDBACK {
+                ip.left_loops(pc);
+            }
             if code.as_ref().is_some_and(|n| n.untaken.binary_search(&(pc as u32)).is_ok()) {
                 take(lang, th, ip, pc);
                 return Outcome::Resume;
@@ -2976,7 +3070,7 @@ fn worn<L: Lang>(p: &Proto<L>, pc: usize) -> bool {
     if p.jit.compiles.get() < MAX_COMPILES {
         return often;
     }
-    lose(p, leaving(p)) && wider(p)
+    lose(p, leaving(p), p.jit.widened.get()) && wider(p)
 }
 
 /// Drop `p`'s native code (running activations keep their `Rc`) and let the tier state decide
@@ -3051,7 +3145,7 @@ fn give_up<L: Lang>(p: &Proto<L>) -> bool {
 
 /// Compiles for the sake of [`ProtoJit::plain_pcs`], which do not count as those of wrong guesses.
 /// The last one has code of its own for where the guards fail.
-const LEFT_OUT_MAX: u32 = 5;
+const LEFT_OUT_MAX: u32 = 10;
 
 /// Whether `p` can be compiled for the sake of what its running code met, which then does not
 /// count as a wrong guess.
@@ -3085,10 +3179,11 @@ fn leave_out<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, (pcs, went
     };
     if let Some(why) = as_good {
         // The instructions are as good as they were.
-        if give_up(p) {
-            p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
-            recompile(lang, th, p, why);
+        if !give_up(p) {
+            return false;
         }
+        p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
+        recompile(lang, th, p, why);
         return true;
     }
     if !once_more(p) {
@@ -3111,14 +3206,15 @@ fn unsteady<L: Lang>(p: &Proto<L>) -> bool {
 
 /// What it takes to compile a function again, in nanoseconds of the thread that runs it per code
 /// word.
-const AGAIN_WORD: u64 = 5000;
+const AGAIN_WORD: u64 = 2500;
 
-/// The code of `p` that runs lost `ns` nanoseconds by what it was not compiled for: whether that adds
-/// up to what it takes to compile `p` again. That is worth more each time it did not help for good.
-fn lose<L: Lang>(p: &Proto<L>, ns: u64) -> bool {
-    let lost = p.jit.lost.get() + ns;
+/// The code of `p` that runs lost `ns` nanoseconds by something it was not compiled for: whether such
+/// losses add up to what it takes to compile `p` again. One counts for less each time that was done
+/// for the same reason, `times` so far, and did not help.
+fn lose<L: Lang>(p: &Proto<L>, ns: u64, times: u32) -> bool {
+    let lost = p.jit.lost.get() + (ns >> times.min(8));
     p.jit.lost.set(lost);
-    lost >= (p.code.len() as u64 * AGAIN_WORD) << (p.jit.left_out.get().min(4) + p.jit.widened.get().min(6))
+    lost >= p.code.len() as u64 * AGAIN_WORD
 }
 
 /// What it takes to leave the native code of `p`, run what is left of an iteration in the interpreter
@@ -3138,7 +3234,7 @@ fn skip<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, n: &Native, pc:
     if !skips.contains(&(pc as u32)) {
         skips.push(pc as u32);
     }
-    if !lose(p, leaving(p)) || !once_more(p) {
+    if !lose(p, leaving(p), p.jit.skipped.get()) || !once_more(p) {
         return;
     }
     n.skips_told.set(true);
@@ -3154,7 +3250,7 @@ fn skip<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, n: &Native, pc:
 
 /// Compiles for the sake of [`ProtoJit::taken_pcs`], which do not count as those of wrong guesses.
 /// The last one leaves out nothing.
-const TAKEN_MAX: u32 = 4;
+const TAKEN_MAX: u32 = 8;
 
 /// The native code of `p` left at `pc` for a way that was never taken before it was compiled.
 fn take<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) {
@@ -3165,7 +3261,7 @@ fn take<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) {
     }
     taken[k].1 += 1;
     drop(taken);
-    if lose(p, leaving(p)) && give_up(p) {
+    if lose(p, leaving(p), 0) && give_up(p) {
         p.jit.took.set(p.jit.took.get() + 1);
         p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
         recompile(lang, th, p, "a way never taken before");
@@ -3252,7 +3348,7 @@ pub(super) fn retire_for_debugger<L: Lang>(p: &Proto<L>) {
 
 /// A prototype longer than this waits for more heat before its first compile: [`LARGE_HEAT`]
 /// calls and backedges per word above it. Compile time grows with the code, so a long function
-/// has to run more to pay for it.
+/// has to run more to pay for it, unless another thread does most of that ([`FN_CALLS_PER_OP`]).
 const LARGE_WORDS: usize = 256;
 const LARGE_HEAT: usize = 4;
 
@@ -3307,7 +3403,8 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
-    if !p.native_requested() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
+    let large = p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT;
+    if lang.jit_mode() != JitMode::Background && !p.native_requested() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < large {
         return;
     }
     // The browser compiles the compiler too, the first time it runs: one loop has to be worth that.
@@ -3505,6 +3602,7 @@ fn generate(
     level: OptLevel,
 ) -> Result<native::Payload, String> {
     let simd128 = cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128"));
+    func.quick = level == OptLevel::Fast;
     let built = dump_target().filter(|d| d.as_os_str() != "1").map(|_| func.to_string());
     let level = OptLevel::configured_or(level);
     let stats = if cfg!(debug_assertions) {
@@ -3611,6 +3709,21 @@ fn poll<L: Lang>(p: &Proto<L>) -> bool {
     true
 }
 
+/// Native code of `p` polls at `pc`, the head of a loop or the call of a function with one that runs in
+/// place.
+pub(super) fn polled<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) {
+    let within = |n: &Rc<Native>| {
+        let loops = &n.quick.as_ref().unwrap_or(n).loops;
+        let around = loops.iter().filter(|(h, back)| n.inner.contains(h) && (*h as usize..=*back as usize).contains(&pc));
+        around.map(|l| l.0).max().or_else(|| Some(pc as u32).filter(|h| n.inner.contains(h)))
+    };
+    let around = p.jit.native.borrow().as_ref().and_then(within);
+    if let Some(h) = around {
+        stay(lang, th, p, h as usize);
+    }
+    warm(lang, th, p);
+}
+
 /// Native code of `p` polls: when that is quick code and it does so for the [`WARM_POLLS`]th time, have
 /// it optimized.
 pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
@@ -3667,7 +3780,7 @@ fn install<L: Lang>(
     });
     match loaded {
         Ok(l) => {
-            if log_enabled() {
+            if log_enabled() || log_wanted().1 {
                 #[cfg(target_arch = "wasm32")]
                 log(format_args!("{}: compiled at Wasm table slot {}, {} loop entries, {} words, heat {}", p.name, l.entry, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));
                 #[cfg(not(target_arch = "wasm32"))]

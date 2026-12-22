@@ -283,6 +283,8 @@ pub enum Op {
     SetPrivate { on: Reg, class: Reg, member: Private, src: Reg },
     /// Give an object a property of its own, without running setters or looking at its prototypes.
     Define { on: Reg, key: Reg, src: Reg, enumerable: bool },
+    /// [`Op::Define`] of pairs of a key and a value, all of them enumerable, in their order.
+    DefineAll { on: Reg, items: Vec<Reg> },
     /// Define a computed property: a getter, or a setter.
     Accessor { on: Reg, key: Reg, function: Reg, setter: bool, enumerable: bool },
 
@@ -295,6 +297,9 @@ pub enum Op {
     /// An empty list or map with room for items and keys that are expected to follow.
     NewSized { dst: Reg, kind: u32, items: u32, keys: u32 },
     NewObject { dst: Reg, kind: u32, proto: Reg },
+    /// A new object with a copy of the enumerable properties of `from`, none when that is nil. `more`
+    /// properties are expected to follow.
+    NewFrom { dst: Reg, kind: u32, from: Reg, more: u32 },
     NewClass { dst: Reg, name: Const, bases: Vec<Reg>, members: Option<Box<Members>> },
     /// Instances of `class` hold their fields as the layout says, each nil until stored.
     UseLayout { class: Reg, layout: LayoutId },
@@ -443,7 +448,7 @@ impl Op {
             | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src }
             | Self::GetCell { dst, cell: src, .. }
             | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
-            | Self::NewObject { dst, proto: src, .. } => { f(*src, false); f(*dst, true); }
+            | Self::NewObject { dst, proto: src, .. } | Self::NewFrom { dst, from: src, .. } => { f(*src, false); f(*dst, true); }
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
             Self::SetCell { cell, src } => all(f, &[*cell, *src]),
             Self::SetCapturedCell { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),
@@ -461,6 +466,7 @@ impl Op {
             Self::Format { dst, src, spec, .. } => { f(*src, false); spec.iter().for_each(|&r| f(r, false)); f(*dst, true); }
             Self::GetIndex { dst, on, key } | Self::Contains { dst, item: key, on } => { all(f, &[*on, *key]); f(*dst, true); }
             Self::SetIndex { on, key, src } | Self::Accessor { on, key, function: src, .. } | Self::Define { on, key, src, .. } => all(f, &[*on, *key, *src]),
+            Self::DefineAll { on, items } => { f(*on, false); all(f, items); }
             // Written too, so that no other register shares its place through a copy.
             Self::Release { src } => { f(*src, false); f(*src, true); }
             Self::CheckSet { src: r, .. } | Self::UseLayout { class: r, .. } | Self::Typed { reg: r, .. } | Self::CloseAsync { iterator: r } | Self::BranchGiven { param: r, .. } => f(*r, false),

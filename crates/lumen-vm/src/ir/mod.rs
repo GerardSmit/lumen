@@ -430,10 +430,11 @@ impl Module {
         }
     }
 
-    /// Make what [`Op::Literal`] holds piece by piece, for a runtime that cannot make all of it at once.
+    /// Take the steps of [`Op::Literal`], [`Op::NewFrom`] and [`Op::DefineAll`] one by one, for a runtime
+    /// that cannot take them at once.
     pub fn unfold(&mut self) {
         for f in &mut self.functions {
-            if !f.code.iter().any(|i| matches!(i.op, Op::Literal { .. })) { continue; }
+            if !f.code.iter().any(|i| matches!(i.op, Op::Literal { .. } | Op::NewFrom { .. } | Op::DefineAll { .. })) { continue; }
             let free = f.regs;
             let mut places = Vec::with_capacity(f.code.len() + 1);
             let mut code = Vec::with_capacity(f.code.len());
@@ -444,6 +445,16 @@ impl Module {
                         let end = literal::pieces(dst, Arc::unwrap_or_clone(value), maps, free, &mut |op| code.push(Inst { op, at, rules }));
                         f.regs = f.regs.max(end);
                     }
+                    Op::NewFrom { dst, kind, from, .. } => {
+                        // `from` may be `dst`.
+                        let new = Op::New { dst: free, kind, items: vec![] };
+                        let copy = Op::library(free + 1, Intrinsic::CopyProperties, [free, from]);
+                        code.extend([new, copy, Op::Copy { dst, src: free }].map(|op| Inst { op, at, rules }));
+                        f.regs = f.regs.max(free + 2);
+                    }
+                    Op::DefineAll { on, items } => code.extend(items.chunks_exact(2).map(|pair| {
+                        Inst { op: Op::Define { on, key: pair[0], src: pair[1], enumerable: true }, at, rules }
+                    })),
                     op => code.push(Inst { op, at, rules }),
                 }
             }

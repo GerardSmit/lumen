@@ -136,6 +136,7 @@ impl Abi {
         RegInfo {
             order: [int, float],
             callee_saved: self.callee_saved,
+            split: false,
         }
     }
 }

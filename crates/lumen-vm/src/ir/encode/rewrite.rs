@@ -45,7 +45,8 @@ pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
             f(dst);
             items.iter_mut().for_each(f);
         }
-        Op::NewObject { dst, proto: r, .. } | Op::NewFilled { dst, count: r, .. } => { f(dst); f(r); }
+        Op::DefineAll { on, items } => { f(on); items.iter_mut().for_each(f); }
+        Op::NewObject { dst, proto: r, .. } | Op::NewFrom { dst, from: r, .. } | Op::NewFilled { dst, count: r, .. } => { f(dst); f(r); }
         Op::CheckSet { src: r, .. } | Op::Release { src: r } | Op::UseLayout { class: r, .. } | Op::Typed { reg: r, .. } | Op::CloseAsync { iterator: r } | Op::BranchGiven { param: r, .. }
         | Op::Throw { value: r, .. } | Op::Enter { value: r, .. } | Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. } => f(r),
         Op::NewRepeated { dst, count, fill, .. } => { f(dst); f(count); f(fill); }
@@ -100,7 +101,7 @@ pub(super) fn runs(op: &Op) -> Vec<(Reg, usize)> {
     let mut out = vec![];
     match op {
         Op::Method { dst, .. } => out.push((*dst, 2)),
-        Op::Concat { parts: r, .. } | Op::New { items: r, .. } | Op::NewClass { bases: r, .. } | Op::Library { args: r, .. } => out.extend(list(r)),
+        Op::Concat { parts: r, .. } | Op::New { items: r, .. } | Op::DefineAll { items: r, .. } | Op::NewClass { bases: r, .. } | Op::Library { args: r, .. } => out.extend(list(r)),
         Op::Append { items, .. } | Op::SetRun { items, .. } | Op::Return { values: items } => out.extend(list(&items.regs)),
         Op::Yield { values, results: r } => { out.extend(list(&values.regs)); out.extend(results(r)); }
         Op::GetSlice { range, .. } | Op::SetSlice { range, .. } => out.extend(list(range)),

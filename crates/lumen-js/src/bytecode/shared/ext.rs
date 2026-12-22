@@ -142,6 +142,14 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
         *regs = v;
         return 2;
     }
+    if let Some(v) = crate::builtins::typedarray::construct_view(i, callee, std::slice::from_raw_parts(regs.add(1), argc)) {
+        i.gc_tick = tick;
+        for k in 1..=argc {
+            *regs.add(k) = Value::Undefined;
+        }
+        *regs = v;
+        return 2;
+    }
     let Some(inst) = super::direct_instance_plain(i, callee) else { return 1 };
     i.cur_site = SITE_PC | p.code[pc as usize + 1];
     std::ptr::drop_in_place(regs.add(argc + 1));

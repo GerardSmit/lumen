@@ -150,16 +150,12 @@ impl Props {
         let packed = self.elems.packed_ref().unwrap_or(&[]);
         // A shared block's references belong to the block, not to each map sharing it: counting
         // them per map would overstate the edges into the (realm-owned) objects they name.
-        let entries = if self.entries.is_shared() {
-            &[]
-        } else {
-            &self.entries[..]
-        };
-        let total = packed.len() + entries.len();
+        let entries = if self.entries.is_shared() { 0 } else { self.entries.len() };
+        let total = packed.len() + entries;
         let end = total.min(from.saturating_add(limit));
         for i in from..end {
             if let Some(i) = i.checked_sub(packed.len()) {
-                entries[i].visit_object_refs(f);
+                self.entry(i).visit_object_refs(f);
             } else if let Some(p) = packed[i].obj_ptr() {
                 // SAFETY: a packed object word is a live handle; it is only borrowed.
                 f(&ManuallyDrop::new(unsafe { Gc::from_raw(p) }));

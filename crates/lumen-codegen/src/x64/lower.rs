@@ -240,6 +240,27 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         }
     }
 
+    // The bits of a number, but the usual ones of a NaN: made in one, and where they are only stored
+    // with the store.
+    for &b in &cfg.rpo {
+        for &i in &f.blocks[b.index()].insts {
+            let InstData::Select { if_true, .. } = *f.inst(i) else { continue };
+            let r = f.results(i)[0];
+            if crate::opt::usual_nan(f, r).is_none() {
+                continue;
+            }
+            let bits = f.resolve(if_true);
+            sunk[bits.index()] |= uses[bits.index()] == 1;
+            let stored = user[r.index()].is_some_and(|u| {
+                inst_block[u.index()] == Some(b)
+                    && matches!(*f.inst(u), InstData::Store { kind: MemKind::I64, addr, value, .. } if f.resolve(value) == r && f.resolve(addr) != r)
+            });
+            sunk[r.index()] |= uses[r.index()] == 1 && stored;
+        }
+    }
+    fold_loads(f, cfg, &uses, &user, &inst_block, &mut sunk);
+    fold_tops(f, cfg, &uses, &mut sunk);
+
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
     let (order, mut cold) = crate::cfg::native_layout(f, cfg);
@@ -316,6 +337,95 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         outgoing: l.outgoing,
         has_traps: l.has_traps,
     })
+}
+
+/// The constant `v` is.
+fn constant(f: &Function, v: Value) -> Option<i64> {
+    match f.values[v.index()].def {
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::Iconst { imm, .. } => Some(imm),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What a compare `cc` of a loaded `kind` with `b` is in memory: of one byte, or of all of it.
+fn compares_loaded(f: &Function, kind: MemKind, cc: IntCC, b: Value) -> Option<bool> {
+    let known = constant(f, b);
+    match kind {
+        MemKind::I32 => Some(false),
+        MemKind::I64 => known.is_none_or(|n| i32::try_from(n).is_ok()).then_some(false),
+        // The upper bits are zero: as many bits compare the same when both are taken without a sign.
+        MemKind::I32U8 | MemKind::I64U8 => {
+            let same = !matches!(cc, IntCC::Slt | IntCC::Sge) || known != Some(0);
+            known.is_some_and(|n| (0..256).contains(&n) && same).then_some(true)
+        }
+        _ => None,
+    }
+}
+
+/// Mark the loads for one compare that can be done with what is in memory.
+fn fold_loads(f: &Function, cfg: &Cfg, uses: &[u32], user: &[Option<Inst>], inst_block: &[Option<Block>], sunk: &mut [bool]) {
+    for &b in &cfg.rpo {
+        let insts = &f.blocks[b.index()].insts;
+        // What nothing after it in the block changes, from the end on.
+        for &i in insts.iter().rev() {
+            match f.inst(i) {
+                InstData::Load { kind, .. } => {
+                    let r = f.results(i)[0];
+                    let once = |v: Value| if uses[v.index()] == 1 { user[v.index()].filter(|u| inst_block[u.index()] == Some(b)) } else { None };
+                    let Some(at) = once(r) else { continue };
+                    if sunk[r.index()] {
+                        continue;
+                    }
+                    let folds = match *f.inst(at) {
+                        InstData::IntCmp { cc, args: [x, y] } => {
+                            x == r && y != r && !(constant(f, y).is_none() && sunk[y.index()]) && compares_loaded(f, *kind, cc, y).is_some()
+                        }
+                        InstData::Binary { op: BinaryOp::Band, .. } => {
+                            let band = f.results(at)[0];
+                            let masks = mask_of(f, at).is_some_and(|(x, _, mask)| x == r && (*kind == MemKind::I32 || mask as u32 <= 255));
+                            let test = once(band).filter(|&u| masked(f, u) == Some(band) && sunk[band.index()]);
+                            masks && matches!(kind, MemKind::I32 | MemKind::I32U8) && test.is_some()
+                        }
+                        _ => false,
+                    };
+                    sunk[r.index()] = folds;
+                }
+                i if i.is_pure() || i.is_terminator() || matches!(i, InstData::Prefetch { .. }) => {}
+                _ => break,
+            }
+        }
+    }
+}
+
+/// Mark the shifts for nothing but compares that `Lower::int_cmp` does without (see [`Function::top`]).
+fn fold_tops(f: &Function, cfg: &Cfg, uses: &[u32], sunk: &mut [bool]) {
+    let Some((_, top)) = f.top else { return };
+    let mut without = vec![0u32; f.values.len()];
+    for &b in &cfg.rpo {
+        for &i in &f.blocks[b.index()].insts {
+            if let InstData::IntCmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } = *f.inst(i) {
+                if constant(f, y) == Some(top as i64) && topped(f, x).is_some() {
+                    without[x.index()] += 1;
+                }
+            }
+        }
+    }
+    for (v, n) in without.into_iter().enumerate().filter(|&(_, n)| n != 0) {
+        sunk[v] |= n == uses[v];
+    }
+}
+
+/// What `v` has the upper bits of that [`Function::top`] is about.
+fn topped(f: &Function, v: Value) -> Option<Value> {
+    let (by, _) = f.top?;
+    let ValueDef::Result(i, 0) = f.values[v.index()].def else { return None };
+    match *f.inst(i) {
+        InstData::Binary { op: BinaryOp::Ushr, args: [w, n] } if constant(f, n) == Some(by.into()) => Some(w),
+        _ => None,
+    }
 }
 
 /// Whether the I32 `v` is never negative.
@@ -762,7 +872,53 @@ impl Lower<'_> {
         }
     }
 
+    /// The condition `cc` of `a` and `b` as flags of a compare with what is in memory, when `a` is a load
+    /// for this one ([`fold_loads`]).
+    fn cmp_loaded(&mut self, cc: IntCC, a: Value, b: Value) -> Option<CC> {
+        if !self.sunk[a.index()] {
+            return None;
+        }
+        match self.def(a).cloned()? {
+            InstData::Load { kind, addr, offset } => {
+                let byte = compares_loaded(self.f, kind, cc, b)?;
+                let size = if kind == MemKind::I64 { Size::S64 } else { Size::S32 };
+                let b = match self.imm(b, size) {
+                    Some(n) => RegImm::Imm(n),
+                    None => RegImm::Reg(self.use_val(b)),
+                };
+                let addr = self.amode(addr, offset);
+                self.push(MInst::CmpMem { size, byte, addr, b });
+                Some(int_cc(match cc {
+                    IntCC::Slt if byte => IntCC::Ult,
+                    IntCC::Sle if byte => IntCC::Ule,
+                    IntCC::Sgt if byte => IntCC::Ugt,
+                    IntCC::Sge if byte => IntCC::Uge,
+                    cc => cc,
+                }))
+            }
+            InstData::Binary { op: BinaryOp::Band, .. } => {
+                let ValueDef::Result(band, 0) = self.f.values[a.index()].def else { return None };
+                let (x, _, imm) = mask_of(self.f, band)?;
+                let Some(InstData::Load { kind, addr, offset }) = self.def(x).filter(|_| self.sunk[x.index()]).cloned() else { return None };
+                let addr = self.amode(addr, offset);
+                self.push(MInst::TestMem { byte: kind == MemKind::I32U8, addr, imm });
+                Some(int_cc(cc))
+            }
+            _ => None,
+        }
+    }
+
     fn int_cmp(&mut self, cc: IntCC, a: Value, b: Value) -> CC {
+        if let Some(flags) = self.cmp_loaded(cc, a, b) {
+            return flags;
+        }
+        if let (IntCC::Eq | IntCC::Ne, Some((by, top)), Some(w)) = (cc, self.f.top, topped(self.f, a)) {
+            if self.sunk[a.index()] && self.iconst(b) == Some(top) {
+                let a = self.use_val(w);
+                self.push(MInst::Cmp { size: Size::S64, a, b: RegImm::Wide(top << by) });
+                return if cc == IntCC::Eq { CC::AE } else { CC::B };
+            }
+        }
         let size = size_of(self.ty(a));
         if size == Size::S64 && !self.sunk[a.index()] && upper_half_zero(self.f, a) {
             if let Some(c) = self.iconst(b).and_then(|c| u32::try_from(c).ok()).filter(|&c| c != 0) {
@@ -833,7 +989,10 @@ impl Lower<'_> {
 
     fn float_cmp(&mut self, cc: FloatCC, a: Value, b: Value) -> CC {
         let double = self.ty(a) == Type::F64;
+        let same = self.alias[a.index()] == self.alias[b.index()];
         let (x, y, c) = match cc {
+            FloatCC::Eq if same => (a, a, CC::NP),
+            FloatCC::Ne if same => (a, a, CC::P),
             FloatCC::Eq => (a, b, CC::FEq),
             FloatCC::Ne => (a, b, CC::FNe),
             FloatCC::Gt => (a, b, CC::A),
@@ -1105,6 +1264,11 @@ impl Lower<'_> {
                 if_false,
             } => {
                 let dst = self.vreg(res[0]);
+                if let Some((n, nan)) = crate::opt::usual_nan(f, res[0]) {
+                    let src = self.use_val(n);
+                    self.push(MInst::UsualNan { dst, src, nan });
+                    return Ok(());
+                }
                 let float = self.ty(res[0]).is_float();
                 let src = self.use_val(*if_true);
                 self.copy_into(dst, *if_false);
@@ -1166,6 +1330,13 @@ impl Lower<'_> {
                 value,
                 offset,
             } => {
+                let word = f.resolve(*value);
+                if let Some((n, nan)) = crate::opt::usual_nan(f, word).filter(|_| self.sunk[word.index()]) {
+                    let src = self.use_val(n);
+                    let addr = self.amode(*addr, *offset);
+                    self.push(MInst::StoreUsualNan { src, addr, nan });
+                    return Ok(());
+                }
                 let src = self.use_val(*value);
                 let addr = self.amode(*addr, *offset);
                 let kind = match kind {

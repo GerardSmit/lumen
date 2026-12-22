@@ -23,6 +23,15 @@ pub(in crate::bytecode::jit) fn math_inline<A, B>(fb: &mut FunctionBuilder<'_>, 
         MathOp::Floor => fb.unary(UnaryOp::Floor, x),
         MathOp::Ceil => fb.unary(UnaryOp::Ceil, x),
         MathOp::Trunc => fb.unary(UnaryOp::Trunc, x),
+        MathOp::RoundHalfUp => {
+            let f32 = fb.func.value_type(x) == Type::F32;
+            let (half, one) = if f32 { (fb.f32const(0.5), fb.f32const(1.0)) } else { (fb.f64const(0.5), fb.f64const(1.0)) };
+            let up = fb.unary(UnaryOp::Ceil, x);
+            let middle = fb.binary(BinaryOp::Fsub, up, half);
+            let below = fb.fcmp(FloatCC::Gt, middle, x);
+            let down = fb.binary(BinaryOp::Fsub, up, one);
+            fb.select(below, down, up)
+        }
         MathOp::Whole => {
             // Infinities and NaN leave NaN, which equals nothing.
             let t = fb.unary(UnaryOp::Trunc, x);

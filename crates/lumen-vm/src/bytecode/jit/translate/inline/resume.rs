@@ -126,7 +126,7 @@ impl<L: Lang> Making<'_, L> {
                     let mut made = L::Value::default();
                     // SAFETY: the record names a live prototype of the language and its instruction,
                     // whose operands these are.
-                    unsafe { (r.make.make)((lang as *mut L).cast(), r.q, &r.insn, fields.as_ptr().cast(), (&raw mut made).cast()) };
+                    unsafe { (r.make.make)((lang as *mut L).cast(), r.q, &r.insn, (fields.as_ptr().cast(), fields.len()), (&raw mut made).cast()) };
                     self.recs[k] = Some(made);
                 }
                 self.recs[k].clone().unwrap_or_default()
@@ -155,7 +155,7 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
     let r = &*r;
     let c = &*(*frame).interp;
     let (lang, th) = (&mut *c.lang, &mut *c.th);
-    (*miss).left(lang, th, &*(*frame).chunk);
+    (*miss).left(lang, th, &*(*frame).chunk, r.levels.first().map_or(0, |l| l.pc));
     let own = *th.frames.last().unwrap_unchecked();
     let base = own.base as usize;
     let raw = |k: usize| r.raw[k].get();

@@ -410,6 +410,31 @@ impl Index {
     }
 }
 
+#[derive(Clone, Debug)]
+struct Hint {
+    cursor: Cell<u64>,
+    position: Cell<usize>,
+}
+
+impl Default for Hint {
+    fn default() -> Self {
+        Hint { cursor: Cell::new(u64::MAX), position: Cell::new(0) }
+    }
+}
+
+impl Hint {
+    #[inline]
+    fn set(&self, (cursor, position): (u64, usize)) {
+        self.cursor.set(cursor);
+        self.position.set(position);
+    }
+
+    #[inline]
+    fn get(&self) -> (u64, usize) {
+        (self.cursor.get(), self.position.get())
+    }
+}
+
 /// See the module docs.
 #[derive(Clone, Debug)]
 pub struct OrderedMap<K, V> {
@@ -427,7 +452,7 @@ pub struct OrderedMap<K, V> {
     seqs: Vec<u32>,
     /// The last logical cursor [`OrderedMap::next_from_cursor`] returned and the position to
     /// resume from, so stepping over sparse sequence numbers needs no search.
-    hint: Cell<(u64, usize)>,
+    hint: Hint,
     /// Whether a removed slot is handed to the next insertion (most recently freed first), so positions never move.
     reuse: bool,
     freed: Vec<u32>,
@@ -445,7 +470,7 @@ impl<K, V> Default for OrderedMap<K, V> {
             seq_base: 0,
             next_seq: 0,
             seqs: Vec::new(),
-            hint: Cell::new((u64::MAX, 0)),
+            hint: Hint::default(),
             reuse: false,
             freed: Vec::new(),
         }
@@ -456,6 +481,15 @@ impl<K, V> OrderedMap<K, V> {
     /// Byte offset of the entry vector (a `Vec` of slots laid out as [`Entry`], whose `hash`
     /// word has its top two bits clear for a live entry), for native code that reads entries.
     pub const ENTRIES_OFFSET: usize = core::mem::offset_of!(OrderedMap<K, V>, entries);
+    /// Byte offsets of the sequence number of the first position, and of a `Vec` that is empty while
+    /// the ones after it count up from that, for native code that steps a logical cursor.
+    pub const CURSOR_OFFSETS: (usize, usize) = (core::mem::offset_of!(OrderedMap<K, V>, seq_base), core::mem::offset_of!(OrderedMap<K, V>, seqs));
+    /// Byte offsets of the last cursor returned while that `Vec` was not empty, and of the position
+    /// (`usize`) it is at, for the same.
+    pub const HINT_OFFSETS: (usize, usize) = {
+        let hint = core::mem::offset_of!(OrderedMap<K, V>, hint);
+        (hint + core::mem::offset_of!(Hint, cursor), hint + core::mem::offset_of!(Hint, position))
+    };
     /// The `hash` bits that are zero for a live entry.
     pub const STATE_BITS: u64 = !HASH_MASK;
 

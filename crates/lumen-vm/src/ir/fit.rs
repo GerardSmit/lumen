@@ -30,7 +30,7 @@ impl Fit {
     fn op(&mut self, op: &mut Op) {
         match op {
             Op::Concat { dst, parts } if parts.is_empty() => *op = Op::text(*dst, ""),
-            Op::Concat { parts: regs, .. } | Op::New { items: regs, .. } | Op::NewClass { bases: regs, .. } | Op::Library { args: regs, .. } => self.line_up(regs),
+            Op::Concat { parts: regs, .. } | Op::New { items: regs, .. } | Op::DefineAll { items: regs, .. } | Op::NewClass { bases: regs, .. } | Op::Library { args: regs, .. } => self.line_up(regs),
             Op::Append { items: args, .. } | Op::SetRun { items: args, .. } | Op::Return { values: args } | Op::Yield { values: args, .. } =>
                 self.line_up(&mut args.regs),
             Op::GetSlice { range, .. } | Op::SetSlice { range, .. } => self.line_up(range),

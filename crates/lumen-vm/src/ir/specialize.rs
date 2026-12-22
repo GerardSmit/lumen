@@ -196,7 +196,7 @@ fn numeric(m: &Module, f: &Function, types: &Types) -> bool {
         Op::Concat { .. } | Op::Literal { .. } | Op::Format { .. } | Op::Length { .. } | Op::Library { .. } | Op::NewObject { .. } | Op::NewSized { .. }
         | Op::NewFilled { .. } | Op::NewRepeated { .. } | Op::RestList { .. } | Op::NewTarget { .. } | Op::Append { .. } | Op::Extend { .. }
         | Op::SetRun { .. } | Op::CopyValue { .. } | Op::Delete { .. } | Op::Contains { .. } | Op::GetSlice { .. } | Op::SetSlice { .. }
-        | Op::Define { .. } | Op::Accessor { .. } | Op::GetParent { .. } | Op::GetPrivate { .. } | Op::SetPrivate { .. }
+        | Op::Define { .. } | Op::DefineAll { .. } | Op::NewFrom { .. } | Op::Accessor { .. } | Op::GetParent { .. } | Op::GetPrivate { .. } | Op::SetPrivate { .. }
         | Op::GetPrototype { .. } | Op::SetPrototype { .. } | Op::InstanceOf { .. } | Op::Construct { .. } | Op::CallList { .. }
         | Op::TailCall { .. } | Op::Iterate { .. } | Op::Next { .. } | Op::CloseIterator { .. } | Op::Unpack { .. }
         | Op::ForInPrep { .. } | Op::ForInNext { .. } | Op::ForInLoop { .. } => true,

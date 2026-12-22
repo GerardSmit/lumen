@@ -62,7 +62,7 @@ fn have_same_map(_i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value
                 (None, None) => true,
                 _ => false,
             };
-            same_proto && x.props.shape() == y.props.shape()
+            same_proto && x.props.shape_of_keys() == y.props.shape_of_keys()
         }
         _ => false,
     }))

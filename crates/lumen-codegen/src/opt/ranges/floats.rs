@@ -292,9 +292,13 @@ impl Fresh<'_> {
 /// Use integers for `inst` where its operands are; with the instructions it then needs before it.
 pub(super) fn rewrite(f: &mut Function, facts: &mut Facts, constants: &mut Constants, inst: Inst) -> Option<(Change, Vec<Inst>)> {
     match *f.inst(inst) {
-        InstData::Convert { op: ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat, to, arg } => {
+        InstData::Convert { op: op @ (ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat | ConvOp::ToJsInt32), to, arg } => {
             let x = whole(facts, f, arg, DEPTH)?;
-            if to == Type::I32 && (x.lo < i32::MIN.into() || x.hi > i32::MAX.into()) {
+            if op == ConvOp::ToJsInt32 {
+                if !at_hand(facts, f, arg, DEPTH) {
+                    return None;
+                }
+            } else if to == Type::I32 && (x.lo < i32::MIN.into() || x.hi > i32::MAX.into()) {
                 return None;
             }
             let arg = f.resolve(arg);

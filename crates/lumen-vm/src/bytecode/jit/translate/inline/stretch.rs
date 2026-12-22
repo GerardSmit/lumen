@@ -8,7 +8,7 @@
 use super::*;
 use super::made::ROOM_CLASS;
 use super::resume::Point;
-use crate::bytecode::jit::profile::note_branch;
+use crate::bytecode::jit::profile::note_way;
 use crate::bytecode::jit::{improve, leave_out, leaving, lose, settled, unsteady, wider, RecordMake, Sample, SequenceSpec};
 use crate::bytecode::jit::translate::table::seen_elem_path;
 use crate::bytecode::Insn;
@@ -28,8 +28,6 @@ const MAX_TRIES: usize = 48;
 const MIN_GAIN: i32 = 2;
 /// What it takes to compile a code word again, in instructions run through the generic code instead.
 const WORD_COST: usize = 256;
-/// What it takes to leave to the interpreter, in the same.
-const LEAVE_COST: usize = 512;
 /// Nanoseconds such an instruction takes.
 const GENERIC: u64 = 3;
 /// Nanoseconds a leaf call takes longer than what it does in place.
@@ -80,6 +78,8 @@ pub(super) struct Miss {
     /// The guard is of a way a branch never went: the branch's sample, which the code keeps, and
     /// whether the way is its jump.
     way: Option<(*const Cell<Sample>, bool)>,
+    /// No guard: a loop polls.
+    polls: bool,
     code: Rc<Misses>,
 }
 
@@ -240,13 +240,25 @@ impl Stretching {
 }
 
 impl Miss {
-    /// The guard failed after effects, in code of `p`, whose frame is innermost: when that costs too
+    /// The guard failed after effects, in code of `p` at `pc`, whose frame is innermost: when that costs too
     /// much, compile it again with the instruction left out of its stretch.
-    pub(super) fn left<L: Lang>(&self, lang: &mut L, th: &mut crate::bytecode::Thread<L>, p: &Proto<L>) {
+    pub(super) fn left<L: Lang>(&self, lang: &mut L, th: &mut crate::bytecode::Thread<L>, p: &Proto<L>, pc: usize) {
+        if self.polls {
+            crate::bytecode::jit::polled(lang, th, p, pc);
+            return;
+        }
         self.often.set(true);
-        if !self.code.told.get() && (lose(p, leaving(p)) || unsteady(p)) {
+        if !self.code.told.get() && (lose(p, leaving(p), self.times(p)) || unsteady(p)) {
             self.code.told.set(leave_out(lang, th, p, self.code.failing()));
         }
+    }
+
+    /// How often `p` was compiled again for this. (A way that a branch went is known from then on.)
+    fn times<L: Lang>(&self, p: &Proto<L>) -> u32 {
+        if self.way.is_some() {
+            return 0;
+        }
+        p.jit.plain_pcs.borrow().iter().filter(|&&pc| pc == self.pc).count() as u32
     }
 }
 
@@ -260,7 +272,7 @@ impl Misses {
             match m.way {
                 // SAFETY: the code keeps the prototype of the branch.
                 Some((sample, jumped)) => {
-                    note_branch(unsafe { &*sample }, jumped);
+                    note_way(unsafe { &*sample }, jumped);
                     went = true;
                 }
                 None => pcs.push(m.pc),
@@ -281,7 +293,7 @@ unsafe extern "C" fn unfit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, 
         return u32::from(settled(p));
     }
     miss.often.set(true);
-    if lose(p, (p.code.len() * WORD_COST) as u64 * GENERIC) || unsteady(p) {
+    if lose(p, (p.code.len() * WORD_COST) as u64 * GENERIC, miss.times(p)) || unsteady(p) {
         let c = &*(*frame).interp;
         miss.code.told.set(leave_out(&mut *c.lang, &mut *c.th, p, miss.code.failing()));
     }
@@ -364,7 +376,7 @@ unsafe fn another<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: &Ot
         return;
     }
     let p = &*(*frame).chunk;
-    if lose(p, u64::from(site.most) * LEAF) && settled(p) && wider(p) {
+    if lose(p, u64::from(site.most) * LEAF, p.jit.widened.get()) && settled(p) && wider(p) {
         site.code.told.set(true);
         improve(&mut *c.lang, &mut *c.th, p, "another container");
     }
@@ -463,7 +475,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         // Guards that failed before may again: the generic code is there for those.
         let again = (first..end).any(|k| self.stretch.failed(self.an.insns[k].0) != 0);
         let leaves = self.left.is_some() && !again;
-        let (lost, least) = if leaves { (LEAVE_COST, 32) } else { (end - first, 256) };
+        let (lost, least) = if leaves { ((leaving(self.p) / GENERIC) as usize, 32) } else { (end - first, 256) };
         self.stretch.most = (self.p.code.len() * WORD_COST / lost).max(least) as u32;
         let body = Body {
             q: self.p,
@@ -695,6 +707,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             pc: self.stretch.step as u32,
             often: Cell::new(false),
             way: None,
+            polls: true,
             code: Rc::new(Misses { sites: RefCell::default(), told: Cell::new(true) }),
         });
         let at = Rc::as_ptr(&miss);
@@ -711,6 +724,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             pc: self.stretch.step as u32,
             often: Cell::new(false),
             way,
+            polls: false,
             code: self.stretch.misses.clone(),
         });
         self.stretch.misses.sites.borrow_mut().push(Rc::downgrade(&miss));
@@ -1192,8 +1206,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 (Iv::Word(w, es.words), self.fb.binary(BinaryOp::Fadd, index, one))
             }
             Element::Entry { words, pair, position } => {
-                let halves = [0, 8].map(|o| self.fb.load_with(MemKind::I64, words, o, MemFlags::new(ROOM_CLASS)));
-                let [first, second] = halves.map(|w| Iv::Word(w, es.words));
+                let [first, second] = words.map(|w| Iv::Word(w, es.words));
                 let v = if pair {
                     let q = std::ptr::from_ref(body.q).cast();
                     let pc = self.stretch.step;
@@ -1223,12 +1236,25 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.pins.push(room);
         let f = self.helper(entry as usize, &[PTR, Type::I64, Type::F64, Type::I32, PTR], Some(Type::F64));
         let is_pair = self.i32c(pair.into());
+        let on = self.fb.create_block();
+        let words = [Type::I64; 2].map(|ty| self.fb.append_block_param(on, ty));
+        let position = self.fb.append_block_param(on, Type::F64);
+        if let Some(step) = L::JIT_SEQUENCE?.step {
+            let miss = self.fb.create_block();
+            step(&mut self.fb, over, at, pair, on, miss);
+            self.fb.switch_to_block(miss);
+            self.fb.mark_cold();
+        }
         let next = self.fb.call_fn_with(f, &[self.lang, over, at, is_pair, to], CallEffects::writes(AliasSet::of(ROOM_CLASS)))[0];
         let zero = self.fb.f64const(0.0);
         let stands = self.fb.fcmp(FloatCC::Le, next, zero);
         self.guard_or(stands, bail);
-        let more = self.fb.fcmp(FloatCC::Lt, next, zero);
-        Some((Element::Entry { words: to, pair, position: next }, more))
+        let halves = [0, 8].map(|o| self.fb.load_with(MemKind::I64, to, o, MemFlags::new(ROOM_CLASS)));
+        self.fb.jump(on, &[halves[0], halves[1], next]);
+        self.fb.switch_to_block(on);
+        let zero = self.fb.f64const(0.0);
+        let more = self.fb.fcmp(FloatCC::Lt, position, zero);
+        Some((Element::Entry { words, pair, position }, more))
     }
 
     /// Guard that a loop over `v` steps by index.
@@ -1311,6 +1337,30 @@ impl<L: Lang> Tr<'_, '_, L> {
         Some(s)
     }
 
+    /// The first `count` elements of the sequence `v` into the registers from `first` on, nil for those
+    /// it does not have.
+    pub(super) fn unpack_short(
+        &mut self, seq: &crate::bytecode::jit::SequenceSpec<L>, s: &mut State, v: Iv, first: usize, count: usize, bail: Block,
+    ) -> Option<()> {
+        let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
+        let on = self.value_addr(v, es.tags, bail)?;
+        let n = (seq.len)(&mut self.fb, on, bail);
+        for k in 0..count {
+            let (step, done) = (self.fb.create_block(), self.fb.create_block());
+            let element = self.fb.append_block_param(done, Type::I64);
+            let none = self.plain_word(es.words.layout, Iv::Nil)?;
+            let index = self.fb.f64const(k as f64);
+            let has = self.fb.fcmp(FloatCC::Lt, index, n);
+            self.fb.brif(has, step, &[], done, &[none]);
+            self.fb.switch_to_block(step);
+            let w = (es.get)(&mut self.fb, on, index, bail);
+            self.fb.jump(done, &[w]);
+            self.fb.switch_to_block(done);
+            Self::set(s, first + k, Iv::Word(element, es.words))?;
+        }
+        Some(())
+    }
+
     /// `s` after the step `i` past the last element of a sequence.
     pub(super) fn sequence_end(&mut self, mut s: State, i: &Insn) -> State {
         let (yes, no) = (self.i32c(1), self.i32c(0));
@@ -1330,8 +1380,13 @@ impl<L: Lang> Tr<'_, '_, L> {
             fields.push(self.read(body, s, make.first as usize + k * make.step as usize)?);
         }
         let q = body.q as *const Proto<L> as *const u8;
-        self.stretch.records.push(Record { make, q, insn: *i, fields, pc: self.stretch.step });
-        Some(Iv::Rec(self.stretch.records.len() - 1))
+        Some(self.record(make, q, *i, fields))
+    }
+
+    /// The object that `make` makes of `fields` for the instruction `insn` of the prototype at `q`.
+    pub(super) fn record(&mut self, make: RecordMake, q: *const u8, insn: Insn, fields: Vec<Iv>) -> Iv {
+        self.stretch.records.push(Record { make, q, insn, fields, pc: self.stretch.step });
+        Iv::Rec(self.stretch.records.len() - 1)
     }
 
     /// The field of the unmade object `r` that constant `k` of `q` names.

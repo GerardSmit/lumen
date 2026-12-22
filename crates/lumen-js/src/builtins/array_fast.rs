@@ -212,7 +212,7 @@ pub(super) fn set_len(i: &mut Interp, o: &Gc, ov: &Value, n: f64) -> Result<(), 
                         && (n as u64..cur as u64).all(|k| b.props.get(&k.to_string()).is_none()));
                 if tail_empty {
                     if let Some(slot) = b.props.slot_of("length") {
-                        if let Some(p) = b.props.entry_at_mut(slot) {
+                        if let Some(mut p) = b.props.entry_at_mut(slot) {
                             p.set_value(Value::Num(n));
                             return Ok(());
                         }
@@ -258,6 +258,15 @@ fn species_is_default_array(i: &Interp, ctor: &Gc) -> bool {
 /// an ordinary Array with no own `constructor`, whose prototype is the realm's Array.prototype
 /// holding the unmodified Array constructor as a data property.
 pub(crate) fn makes_arrays(i: &Interp, o: &Gc) -> bool {
+    #[cfg(feature = "jit")]
+    if super::quick::is_usual_array(i, o) {
+        return true;
+    }
+    finds_arrays(i, o)
+}
+
+/// [`makes_arrays`] by looking at every object that says so.
+pub(super) fn finds_arrays(i: &Interp, o: &Gc) -> bool {
     {
         let b = o.borrow();
         // (A split view's property map holds only `length`.)
@@ -809,16 +818,7 @@ fn push_join_part(i: &mut Interp, out: &mut String, v: &Value) -> Result<(), Val
     match v {
         Value::Undefined | Value::Null => {}
         Value::Str(s) => out.push_str(s),
-        Value::Num(n) => {
-            let n = *n;
-            if n.trunc() == n && n.abs() < 1e15 {
-                // Integers (-0 prints "0"): no shortest-float machinery.
-                use std::fmt::Write;
-                let _ = write!(out, "{}", n as i64);
-            } else {
-                out.push_str(&i.num_to_str(n));
-            }
-        }
+        Value::Num(n) => i.push_number(out, *n),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         other => out.push_str(&ab(i.to_string(other))?),
     }
@@ -1080,7 +1080,7 @@ pub(super) fn array_splice_impl(
 }
 
 /// The array's own writable data `length` as a `u32`, for the dense fast paths.
-fn plain_len(o: &crate::value::Object) -> Option<u32> {
+pub(super) fn plain_len(o: &crate::value::Object) -> Option<u32> {
     match o.props.length_property() {
         Some(p) if !p.accessor() && p.writable() => match p.value() {
             Value::Num(n) if n.trunc() == n && (0.0..=u32::MAX as f64).contains(&n) => {
@@ -1092,7 +1092,7 @@ fn plain_len(o: &crate::value::Object) -> Option<u32> {
     }
 }
 
-fn store_len(o: &mut crate::value::Object, n: u32) {
+pub(super) fn store_len(o: &mut crate::value::Object, n: u32) {
     let s = o.props.slot_of("length").unwrap();
     o.props
         .entry_at_mut(s)

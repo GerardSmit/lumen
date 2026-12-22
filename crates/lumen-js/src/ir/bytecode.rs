@@ -416,6 +416,7 @@ struct Refs {
     marks: BTreeMap<usize, (usize, Mark)>,
     templates: Vec<Template>,
     literals: Vec<Literal>,
+    lives: Vec<[u64; 4]>,
 }
 
 impl Refs {
@@ -556,7 +557,7 @@ impl Bytecode<'_> {
     /// The keys of the object literal in progress, when each is a fixed name that is no array index
     /// and not `__proto__`, at most once each.
     fn record_keys(out: &Out<'_, JsLang>) -> Option<Vec<Rc<str>>> {
-        let Op::New { items, .. } = out.unplaced() else { return None };
+        let (Op::New { items, .. } | Op::DefineAll { items, .. }) = out.unplaced() else { return None };
         let mut keys: Vec<Rc<str>> = Vec::with_capacity(items.len() / 2);
         for pair in items.chunks(2) {
             let Some(Const::Text(text)) = out.known(pair[0]) else { return None };
@@ -570,11 +571,23 @@ impl Bytecode<'_> {
         Some(keys)
     }
 
+    /// The last operand of an `ITERATE` whose source is not read again.
+    fn last_loop(&self, function: &Function, live: [u64; 4]) -> u8 {
+        let lives = &mut self.refs.borrow_mut();
+        let lives = &mut lives.entry(function.origin).or_default().lives;
+        let k = lives.iter().position(|l| *l == live).unwrap_or(lives.len());
+        let Some(c) = u8::try_from(k).ok().and_then(|k| k.checked_add(code::ITERATE_LAST)) else { return 0 };
+        if k == lives.len() {
+            lives.push(live);
+        }
+        c
+    }
+
     /// The aux word of an object literal with these keys.
     fn template(&self, function: &Function, keys: Vec<Rc<str>>) -> u32 {
         let mut all = self.refs.borrow_mut();
         let templates = &mut all.entry(function.origin).or_default().templates;
-        templates.push(Template { keys: keys.into_boxed_slice(), props: OnceCell::new() });
+        templates.push(Template { keys: keys.into_boxed_slice(), props: OnceCell::new(), added: Default::default() });
         templates.len() as u32 - 1
     }
 
@@ -689,6 +702,7 @@ impl Target<JsLang> for Bytecode<'_> {
         let mut refs = self.refs.borrow_mut().remove(&f.origin).unwrap_or_default();
         let templates = std::mem::take(&mut refs.templates).into_boxed_slice();
         let literals = std::mem::take(&mut refs.literals).into_boxed_slice();
+        let lives = std::mem::take(&mut refs.lives).into_boxed_slice();
         let layout = self.layouts.get(&f.origin).copied().unwrap_or_default();
         let place = |at: usize, words: usize| placed.main.get(at).map(|&pc| pc + words);
         let mut calls = vec![u32::MAX; placed.end + 1];
@@ -750,7 +764,7 @@ impl Target<JsLang> for Bytecode<'_> {
         if f.traits.primed {
             flags |= FN_PRIMED;
         }
-        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice(), templates, literals }, flags, calls, marks)
+        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice(), templates, literals, lives }, flags, calls, marks)
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, JsLang>) -> Result<bool, String> {
@@ -823,12 +837,28 @@ impl Target<JsLang> for Bytecode<'_> {
             Op::Define { on, key, src, enumerable } => {
                 put(out, code::DEFINE, (byte(*on)?, byte(*key)?, byte(*src)?), u32::from(*enumerable));
             }
+            Op::DefineAll { on, items } => match (Self::record_keys(out), first(items)) {
+                (Some(keys), Ok(base)) if !keys.iter().any(|k| k.starts_with('#')) => {
+                    let t = self.template(function, keys);
+                    put(out, code::DEFINE_ALL, (byte(*on)?, base, size(items.len() / 2)?), t);
+                }
+                _ => {
+                    for pair in items.chunks(2) {
+                        put(out, code::DEFINE, (byte(*on)?, byte(pair[0])?, byte(pair[1])?), 1);
+                    }
+                }
+            },
+            Op::NewFrom { dst, from, more, .. } => put(out, code::NEW_FROM, (byte(*dst)?, byte(*from)?, (*more).min(255) as u8), 0),
             Op::Accessor { on, key, function: f, setter, enumerable } => {
                 let aux = u32::from(*setter) | u32::from(*enumerable) << 1;
                 put(out, code::ACCESSOR, (byte(*on)?, byte(*key)?, byte(*f)?), aux);
             }
             Op::New { dst, kind: abi::LIST, items } => put(out, code::NEW_LIST, (byte(*dst)?, first(items)?, size(items.len())?), 0),
-            Op::New { dst, kind: abi::OBJECT, items } if items.is_empty() => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), 0),
+            // The number tells the places that make objects apart, most of the time.
+            Op::New { dst, kind: abi::OBJECT, items } if items.is_empty() => {
+                let place = 1 + (at * 31 + out.pc()) as u32 % 255;
+                put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), place);
+            }
             Op::New { dst, kind: abi::OBJECT, items } if items.len() % 2 == 0 && !items.contains(dst) => {
                 match (Self::record_keys(out), first(items)) {
                     (Some(keys), Ok(base)) => {
@@ -947,7 +977,12 @@ impl Target<JsLang> for Bytecode<'_> {
             Op::Iterate { .. } | Op::Next { .. } | Op::CloseIterator { .. } if !out.paired() => {
                 return Err("an iterator without a register for its position".into());
             }
-            Op::Iterate { dst, src, .. } => put(out, code::ITERATE, (byte(*dst)?, byte(*src)?, 0), 0),
+            Op::Iterate { dst, src, .. } => {
+                let (dst, src) = (byte(*dst)?, byte(*src)?);
+                let last = dst == src || !out.kept(src);
+                let c = if last { self.last_loop(function, out.kept_places()) } else { 0 };
+                put(out, code::ITERATE, (dst, src, c), 0);
+            }
             Op::Next { dst, iterator, has } => {
                 out.abc(B::IterNext, byte(*dst)?, byte(*iterator)?, byte(*has)?);
             }
@@ -967,7 +1002,7 @@ impl Target<JsLang> for Bytecode<'_> {
                     return Err("yield* in an asynchronous generator".into());
                 }
                 let t = out.temp()?;
-                put(out, code::ITERATE, (t, byte(*src)?, 1), 0);
+                put(out, code::ITERATE, (t, byte(*src)?, code::ITERATE_RECORD), 0);
                 put(out, code::DELEGATE, (byte(*dst)?, t, 0), 0);
             }
             Op::IterateAsync { dst, src } => put(out, code::ITERATE_ASYNC, (byte(*dst)?, byte(*src)?, 0), 0),

@@ -105,7 +105,7 @@ pub struct Emitter<'a> {
     next: usize,
     trap_labels: Vec<(u32, Label)>,
     consts: Vec<(u64, u64, Label)>,
-    tables: Vec<(Label, Vec<usize>)>,
+    tables: Vec<(Label, Vec<Label>)>,
     pub relocs: Vec<Reloc>,
     pub symbol_loads: Vec<Reloc>,
     /// Scratch registers assigned to spilled operands of the current instruction.
@@ -117,6 +117,14 @@ pub struct Emitter<'a> {
     held: [Option<u32>; 4],
     /// The block left through an earlier branch than its last.
     split: bool,
+    /// The instruction and the block emitted.
+    at: usize,
+    block: usize,
+    /// Ways to blocks that take moves, emitted behind the code: `(moves, target)`.
+    stubs: Vec<(Vec<Move>, usize, Label)>,
+    /// Where the bits of a NaN go that is to be the usual one, emitted behind the code: `(way there, way
+    /// back, where to, bits)`.
+    nans: Vec<(Label, Label, RM, u64)>,
     alignment: usize,
     cfi: crate::unwind::Cfi,
     prologue_len: usize,
@@ -153,10 +161,14 @@ impl<'a> Emitter<'a> {
         let blocks = (0..code.blocks.len()).map(|_| a.new_label()).collect();
         let hop = |b: usize| {
             let vb = &code.blocks[b];
+            let edits = &alloc.edits;
+            if !edits.start(b).is_empty() || !edits.before(vb.start).is_empty() || !edits.jump(vb.start).is_empty() {
+                return None;
+            }
             match &code.insts[vb.start..vb.end] {
                 // What it passes on is there already.
                 [MInst::Jmp { target, args }]
-                    if args.iter().zip(&code.blocks[*target].params).all(|(&a, &p)| alloc.loc(a) == alloc.loc(p)) =>
+                    if args.iter().zip(&code.blocks[*target].params).all(|(&a, &p)| alloc.loc_at(a, vb.start) == alloc.entry_loc(p)) =>
                 {
                     Some(*target)
                 }
@@ -200,6 +212,10 @@ impl<'a> Emitter<'a> {
             gone: Vec::new(),
             held: [None; 4],
             split: false,
+            at: 0,
+            block: 0,
+            stubs: Vec::new(),
+            nans: Vec::new(),
             alignment: 1,
             cfi: Default::default(),
             prologue_len: 0,
@@ -212,7 +228,28 @@ impl<'a> Emitter<'a> {
     }
 
     fn loc(&self, v: VReg) -> Loc {
-        self.alloc.loc(v)
+        self.alloc.loc_at(v, self.at)
+    }
+
+    /// The moves that put a value from its register in its slot, or the other way round.
+    fn edit<K>(&mut self, moves: &[(K, Move)]) {
+        if !moves.is_empty() {
+            self.held = [None; 4];
+            self.parallel(moves.iter().map(|m| m.1).collect());
+        }
+    }
+
+    /// Where a branch to block `to` that is not the only way there goes, and the block that is
+    /// if it goes there directly.
+    fn way(&mut self, to: usize) -> (Label, Option<usize>) {
+        let f = self.fwd[to];
+        let moves = self.alloc.edits.edge(self.block, to);
+        if moves.is_empty() {
+            return (self.blocks[f], Some(f));
+        }
+        let l = self.a.new_label();
+        self.stubs.push((moves.iter().map(|m| m.1).collect(), f, l));
+        (l, None)
     }
 
     fn scratch(&self, class: RegClass, i: usize) -> PReg {
@@ -504,9 +541,13 @@ impl<'a> Emitter<'a> {
             self.split = false;
             last = Some(bi);
             let b = &self.code.blocks[bi];
+            self.block = bi;
+            self.edit(self.alloc.edits.start(bi));
             for i in b.start..b.end {
                 let inst = &self.code.insts[i];
                 let alloc = self.alloc;
+                self.at = i;
+                self.edit(alloc.edits.before(i));
                 let saves = match alloc.call_saves.binary_search_by_key(&(i as u32), |s| s.0) {
                     Ok(k) => &alloc.call_saves[k].1[..],
                     Err(_) => &[],
@@ -514,7 +555,28 @@ impl<'a> Emitter<'a> {
                 self.save_regs(saves, true);
                 self.inst(inst)?;
                 self.save_regs(saves, false);
+                self.edit(alloc.edits.after(i));
             }
+        }
+        for (moves, to, l) in std::mem::take(&mut self.stubs) {
+            self.a.bind(l);
+            self.parallel(moves);
+            let to = self.blocks[to];
+            self.a.jmp(to);
+        }
+        for (there, back, to, bits) in std::mem::take(&mut self.nans) {
+            self.a.bind(there);
+            match to {
+                RM::Reg(d) => self.a.mov_imm(d, bits, false),
+                RM::Mem { base, index, disp } => {
+                    for (at, half) in [(disp + 4, (bits >> 32) as u32), (disp, bits as u32)] {
+                        self.a.op(0, false, &[0xc7], 0, RM::Mem { base, index, disp: at }, false, 4);
+                        self.a.u32(half);
+                    }
+                }
+                RM::Rip(_) => return Err("x64: a store to a constant".into()),
+            }
+            self.a.jmp(back);
         }
         // Out-of-line trap stubs: unwind to the entry trampoline with the trap code.
         let traps = std::mem::take(&mut self.trap_labels);
@@ -531,8 +593,7 @@ impl<'a> Emitter<'a> {
         for (table, targets) in std::mem::take(&mut self.tables) {
             self.a.align(4, 0xcc);
             self.a.bind(table);
-            for t in targets {
-                let tl = self.blocks[self.fwd[t]];
+            for tl in targets {
                 self.a.table_entry(tl, table);
             }
         }
@@ -841,6 +902,31 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            MInst::CmpMem { size, byte, addr, b } => {
+                let m = self.amode(addr);
+                match (b, byte) {
+                    (RegImm::Imm(i), true) => {
+                        self.a.op(0, false, &[0x80], 7, m, false, 1);
+                        self.a.byte(*i as u8);
+                    }
+                    (RegImm::Imm(i), false) => self.a.alu_imm(size.w(), 7, m, *i),
+                    (RegImm::Reg(s), false) => {
+                        let s = self.r(*s);
+                        self.a.op(0, size.w(), &[0x39], s, m, false, 0);
+                    }
+                    _ => return Err("x64: no such compare with memory".into()),
+                }
+            }
+            MInst::TestMem { byte, addr, imm } => {
+                let m = self.amode(addr);
+                if *byte {
+                    self.a.op(0, false, &[0xf6], 0, m, false, 1);
+                    self.a.byte(*imm as u8);
+                } else {
+                    self.a.op(0, false, &[0xf7], 0, m, false, 4);
+                    self.a.u32(*imm as u32);
+                }
+            }
             MInst::Test { size, a, b } if a == b && !is_reg(self.place(*a)) => {
                 let rm = self.rm(*a);
                 self.a.alu_imm(size.w(), 7, rm, 0);
@@ -1016,6 +1102,17 @@ impl<'a> Emitter<'a> {
                 let s = self.r(*src);
                 let m = self.amode(addr);
                 self.store(*kind, s, m);
+            }
+            MInst::UsualNan { dst, src, nan } => {
+                let (d, s) = (self.r(*dst), self.r(*src));
+                self.a.op(0x66, true, &[0x0f, 0x7e], s, RM::Reg(d), false, 0);
+                self.usual_nan(s, RM::Reg(d), *nan);
+            }
+            MInst::StoreUsualNan { src, addr, nan } => {
+                let s = self.r(*src);
+                let m = self.amode(addr);
+                self.movsd_store(s, m);
+                self.usual_nan(s, m, *nan);
             }
             MInst::Lea { size, dst, addr } => {
                 let d = self.r(*dst);
@@ -1283,9 +1380,10 @@ impl<'a> Emitter<'a> {
                     .zip(params)
                     .map(|(&a, &p)| Move {
                         src: self.loc(a),
-                        dst: self.loc(p),
+                        dst: self.alloc.entry_loc(p),
                         class: self.code.class(a),
                     })
+                    .chain(self.alloc.edits.jump(self.at).iter().map(|m| m.1))
                     .collect();
                 self.parallel(moves);
                 let ti = self.fwd[*target];
@@ -1299,10 +1397,10 @@ impl<'a> Emitter<'a> {
                 taken,
                 not_taken,
             } => {
-                let next = self.next;
-                let (ti, ni) = (self.fwd[*taken], self.fwd[*not_taken]);
-                let (t, n) = (self.blocks[ti], self.blocks[ni]);
-                if ti == ni {
+                let next = Some(self.next);
+                let (t, ti) = self.way(*taken);
+                let (n, ni) = self.way(*not_taken);
+                if ti == ni && ti.is_some() {
                     if ti != next {
                         self.a.jmp(t);
                     }
@@ -1310,6 +1408,9 @@ impl<'a> Emitter<'a> {
                     self.jcc_to(*cc, t);
                 } else if ti == next {
                     self.jcc_to(cc.invert(), n);
+                } else if self.code.blocks[*taken].cold && !self.code.blocks[*not_taken].cold {
+                    self.jcc_to(cc.invert(), n);
+                    self.a.jmp(t);
                 } else {
                     self.jcc_to(*cc, t);
                     self.a.jmp(n);
@@ -1317,7 +1418,7 @@ impl<'a> Emitter<'a> {
             }
             MInst::JccTo { cc, target } => {
                 self.split = true;
-                let l = self.blocks[self.fwd[*target]];
+                let (l, _) = self.way(*target);
                 self.jcc_to(*cc, l);
             }
             MInst::BrTable {
@@ -1327,7 +1428,7 @@ impl<'a> Emitter<'a> {
             } => {
                 let i = self.r(*index);
                 self.a.alu_imm(false, 7, RM::Reg(i), targets.len() as i32);
-                let dl = self.blocks[self.fwd[*default]];
+                let (dl, _) = self.way(*default);
                 self.a.jcc(CC::AE.code(), dl);
                 let table = self.a.new_label();
                 // lea r11, [rip + table]; movsxd r10, [r11 + i*4]; add r10, r11; jmp r10
@@ -1342,7 +1443,8 @@ impl<'a> Emitter<'a> {
                 self.a
                     .op(0, true, &[0x01], asm::R11, RM::Reg(asm::R10), false, 0);
                 self.a.op(0, false, &[0xff], 4, RM::Reg(asm::R10), false, 0);
-                self.tables.push((table, targets.clone()));
+                let targets = targets.iter().map(|&t| self.way(t).0).collect();
+                self.tables.push((table, targets));
             }
             MInst::TrapIf { cc, code } => {
                 let l = self.trap_label(*code);
@@ -1384,6 +1486,15 @@ impl<'a> Emitter<'a> {
     fn sse(&mut self, double: bool, opc: u8, d: u8, rm: RM) {
         let pfx = if double { 0xf2 } else { 0xf3 };
         self.a.op(pfx, false, &[0x0f, opc], d, rm, false, 0);
+    }
+
+    /// Write `bits` to `to` instead when the F64 in `s`, which is there, is a NaN.
+    fn usual_nan(&mut self, s: u8, to: RM, bits: u64) {
+        let (there, back) = (self.a.new_label(), self.a.new_label());
+        self.ucomis(true, s, RM::Reg(s));
+        self.a.jcc(CC::P.code(), there);
+        self.a.bind(back);
+        self.nans.push((there, back, to, bits));
     }
 
     fn ucomis(&mut self, double: bool, a: u8, rm: RM) {

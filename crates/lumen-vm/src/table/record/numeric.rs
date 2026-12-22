@@ -2,7 +2,7 @@
 //! no shared shape table. The live prefix of the keys proves presence. The integer
 //! mask distinguishes an exact i64 from an f64 with the same bits.
 
-use crate::table::entry_vec::{InlineRecord, RECORD_SLOTS};
+use super::RECORD_SLOTS;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Number {
@@ -25,7 +25,7 @@ impl Number {
 #[repr(C)]
 #[derive(Clone)]
 pub struct NumericRecord<K> {
-    words: InlineRecord,
+    words: [u64; RECORD_SLOTS],
     keys: [Option<K>; RECORD_SLOTS],
     // A nonzero, exact host identity for native comparison. This can be an
     // interned handle or a collision-free encoding of a small key. Never a hash.

@@ -275,6 +275,8 @@ struct Tr<'a, 'f, L: Lang> {
     /// The words of the names of fields ([`IcFieldSpec::key`]) with what keeps them, by the prototype
     /// and the constant.
     names: std::collections::HashMap<(usize, usize), Option<(u64, Rc<dyn std::any::Any>)>>,
+    /// The addresses of the variables [`Lang::JIT_GLOBAL_GET`] and [`Lang::JIT_GLOBAL_SET`] gave.
+    globals: Vec<i64>,
     /// Commit guards whose addresses the inlined calls embed.
     inline_checks: Vec<Box<inline::Check<L>>>,
     call_epoch: usize,
@@ -367,14 +369,14 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
 
 /// What [`Classes::apply`] needs of the frame layout, to give a built function's memory accesses
 /// their alias classes wherever it is compiled.
-#[derive(Clone, Copy)]
 pub(super) struct Classes {
     jf_interp: i32,
     ctx_th: i32,
+    globals: (Vec<i64>, AliasClass),
 }
 
 impl Classes {
-    pub(super) fn apply(self, func: &mut Function) {
+    pub(super) fn apply(&self, func: &mut Function) {
         classify(func, self);
     }
 }
@@ -398,6 +400,9 @@ pub(super) fn build_region<L: Lang>(
     let inner_pcs = h.inner_pcs.clone();
     let (an, widen, ints, nums) = assumed(p, &spec, h)?;
     let mut func = Function::reusing(format!("vm:{}", p.name), Signature::new(vec![PTR], vec![Type::I64]));
+    // Numbers get the usual one where they become words.
+    func.any_nan = true;
+    func.top = L::JIT_ELEM.and_then(|e| e.words.layout.top());
     func.reserve(p.code.len() * INSTS_PER_WORD);
     let mut fb = FunctionBuilder::new(&mut func);
     let entry = fb.create_entry_block();
@@ -477,6 +482,7 @@ pub(super) fn build_region<L: Lang>(
         inlined: Vec::new(),
         pins: Vec::new(),
         names: std::collections::HashMap::new(),
+        globals: Vec::new(),
         host: (!h.host.is_null()).then_some(h.host.cast()),
         only: (!h.only.is_null()).then_some(h.only.cast()),
         known: std::collections::HashMap::new(),
@@ -563,6 +569,7 @@ pub(super) fn build_region<L: Lang>(
         pins,
         inline_checks,
         syms,
+        globals,
         ..
     } = tr;
     if let Some(b) = fb.late_branch() {
@@ -579,7 +586,7 @@ pub(super) fn build_region<L: Lang>(
     }
     steady.sort_unstable();
     steady.dedup();
-    let classes = Classes { jf_interp: lay.jf_interp, ctx_th: lay.ctx_th };
+    let classes = Classes { jf_interp: lay.jf_interp, ctx_th: lay.ctx_th, globals: (globals, L::JIT_GLOBAL_CLASS) };
     guarded.sort_unstable();
     guarded.dedup();
     read_guards.sort_unstable();
@@ -640,12 +647,15 @@ const CLOSURE_PROTO: MemFlags = MemFlags { class: SITE_CLASS, readonly: true, st
 /// The entries of the thread's handler stack.
 const HANDLERS_CLASS: AliasClass = AliasClass(14);
 
+/// Registers whose old values a loop releases inline at one place, at most.
+const MOST_COUNTED: usize = 6;
+
 /// What the running frame's record says of its base and handlers never changes while it runs.
 const OWN_FRAME: MemFlags = MemFlags { class: AliasClass::HEAP, readonly: true, notrap: true, ..MemFlags::DEFAULT };
 
 /// Alias classes by address origin: the unit's registers, constants and upvalues, its context
 /// and thread, everything else object memory (see `exec::mem_class`).
-fn classify(func: &mut Function, c: Classes) {
+fn classify(func: &mut Function, c: &Classes) {
     use crate::exec::mem_class::{Field, Origins};
     let field = |offset, class| Field { offset, class, notrap: true, stable: false, readonly: false };
     let fields = [
@@ -656,6 +666,7 @@ fn classify(func: &mut Function, c: Classes) {
         field(i32::MIN, THREAD_CLASS),
         // The captured values of a callee, once its prototype was checked.
         Field { offset: i32::MIN, class: AliasClass(12), notrap: false, stable: true, readonly: true },
+        Field { offset: i32::MIN, class: c.globals.1, notrap: false, stable: true, readonly: false },
     ];
     crate::exec::mem_class::classify_with_writebacks(
         func,
@@ -665,6 +676,7 @@ fn classify(func: &mut Function, c: Classes) {
             derived: &[(3, c.ctx_th, 4)],
             marked: &[(CLOSURE_CLASS, 5)],
             inward: 0,
+            known: (&c.globals.0, 6),
         },
         &[AliasClass::FRAME, SLOTS_CLASS, THREAD_CLASS],
     );
@@ -677,6 +689,11 @@ impl<L: Lang> Tr<'_, '_, L> {
     const BOOL: i32 = <L::Value as VmValue>::BOOL_OFFSET as i32;
 
     // ---- constants, memory --------------------------------------------------------------
+
+    /// `at` is the address of a variable found by name.
+    fn global_at(&mut self, at: V) {
+        self.globals.extend(self.fb.func.const_bits(at).map(|at| at as i64));
+    }
 
     fn i32c(&mut self, v: i64) -> V {
         self.fb.iconst(Type::I32, v)
@@ -1336,13 +1353,14 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// One `h_drop_mask` call per 64 registers of `regs`.
     fn call_drop_mask(&mut self, regs: &[usize]) {
-        let f = self.helper(
-            helpers::h_drop_mask::<L> as helpers::HDropMask<L> as usize,
-            &[PTR, Type::I32, Type::I64],
-            None,
-        );
+        self.call_with_masks(helpers::h_drop_mask::<L>, regs, true);
+    }
+
+    fn call_with_masks(&mut self, helper: helpers::HDropMask<L>, regs: &[usize], nils: bool) {
+        let f = self.helper(helper as usize, &[PTR, Type::I32, Type::I64], None);
         let CallEffects { reads, writes, at, early } = self.drops();
-        let effects = CallEffects { reads: reads.with(SLOTS_CLASS).with(AliasClass::FRAME), writes: writes.with(SLOTS_CLASS), at, early };
+        let writes = if nils { writes.with(SLOTS_CLASS) } else { writes };
+        let effects = CallEffects { reads: reads.with(SLOTS_CLASS).with(AliasClass::FRAME), writes, at, early };
         let words = regs.iter().max().map_or(0, |m| m / 64 + 1);
         for w in 0..words {
             let mask = regs.iter().filter(|&&r| r / 64 == w).fold(0u64, |m, &r| m | 1u64 << (r % 64));
@@ -1387,7 +1405,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             return;
         }
-        self.release_counted(regs);
+        self.release_overwritten(regs);
         if nil {
             for &r in regs {
                 self.store_tag(r, nil_tag);
@@ -1436,6 +1454,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         let hit = self.fb.binary(BinaryOp::Band, seen.expect("registers"), counted);
         let zero = self.i64c(0);
         self.fb.icmp(IntCC::Ne, hit, zero)
+    }
+
+    /// Release what `regs` hold, which are written next. In a loop that is often what the iteration
+    /// before left there: it is counted down inline.
+    fn release_overwritten(&mut self, regs: &[usize]) {
+        if !self.spec.rc.is_some_and(|rc| rc.quiet) {
+            return self.release_counted(regs);
+        }
+        let any = self.any_counted(regs);
+        let some = self.fb.create_block();
+        let cont = self.fb.create_block();
+        self.fb.brif(any, some, &[], cont, &[]);
+        self.fb.switch_to_block(some);
+        if regs.len() <= MOST_COUNTED && self.counts_inline() {
+            regs.iter().for_each(|&r| self.drop_reg(r));
+        } else {
+            self.fb.mark_cold();
+            self.call_with_masks(helpers::h_release_mask::<L>, regs, false);
+        }
+        self.fb.jump(cont, &[]);
+        self.fb.switch_to_block(cont);
     }
 
     /// The cold helper drops the selected slots and leaves them nil. If all
@@ -1860,21 +1899,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             return None;
         }
         let (head, back) = (self.an.headers[h].pc, self.an.headers[h].back);
-        let inside = |t: usize| (head..=back).contains(&t);
         let first = self.an.at[head] as usize;
         self.an.insns[first..].iter().take_while(|(pc, _)| *pc <= back).find_map(|&(pc, i)| {
-            let conditional = matches!(
-                i.op(),
-                Some(Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe)
-            );
-            let target = i.target(pc).filter(|_| conditional)?;
-            let next = pc + i.len as usize;
             let (fell, jumped) = self.p.jit.branch_counts(pc, i);
-            let (stay, leave) = match (inside(next), inside(target)) {
-                (true, false) => (fell, jumped),
-                (false, true) => (jumped, fell),
-                _ => return None,
-            };
+            let (stay, leave) = if super::profile::leaves(pc, i, head..=back)? { (fell, jumped) } else { (jumped, fell) };
             let steady = self.p.jit.steady_run(pc, i);
             let few = leave > 0 && (stay as u32) < 8 * leave as u32 && (stay, leave) != (15, 2);
             (few || steady.is_some()).then(|| steady.unwrap_or(0))
@@ -2350,7 +2378,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                     Kind::Int if self.spec.num_ints => {
                         let f = self.payload_f64(r);
                         let bounds = self.an.entry_ints[e].iter().find(|&&(er, _)| er as usize == r).map(|&(_, b)| b);
-                        let (lo, hi) = bounds.unwrap_or((-emit::EXACT, emit::EXACT));
+                        // What a loop counts from there on stays exact (see `whole_limits` of the code
+                        // generator).
+                        let (lo, hi) = bounds.unwrap_or((i64::MIN, i64::MAX));
+                        let (lo, hi) = (lo.max(-emit::EXACT / 2), hi.min(emit::EXACT / 2));
                         let i = emit::integer_within(&mut self.fb, f, lo, hi, fail);
                         // Negative zero is no integer.
                         let bits = self.payload_i64(r);
@@ -3470,9 +3501,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         if fm == FloatMod::Floored {
             return emit::float_floor_mod(&mut self.fb, x, y);
         }
-        // Operands that are integers of magnitude at most 2^53 (so `Srem` is `fmod` exactly) take
-        // the integer remainder; a zero result has the dividend's sign. Everything else (fractions,
-        // NaN, infinities, a zero divisor) is the helper's.
+        self.rem(x, y)
+    }
+
+    /// `x % y` on floats as C's `fmod` has it.
+    fn rem(&mut self, x: V, y: V) -> V {
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let res = self.fb.append_block_param(join, Type::F64);
@@ -3480,8 +3513,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(join, &[z]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        let z = self.num_helper(pc, ArithOp::Mod, x, y);
-        self.fb.jump(join, &[z]);
+        if self.fb.is_reached(slow) {
+            let f = self.helper(emit::float_rem as *const () as usize, &[Type::F64, Type::F64], Some(Type::F64));
+            let z = self.fb.call_fn_with(f, &[x, y], CallEffects::READNONE)[0];
+            self.fb.jump(join, &[z]);
+        } else {
+            self.fb.jump(join, &[z]);
+        }
         self.fb.switch_to_block(join);
         res
     }
@@ -3908,6 +3946,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         if let Some(op) = L::jit_memory(insn) {
             if self.memory(pc, insn, op)? {
+                return Ok(());
+            }
+        }
+        if let Some(x) = L::jit_ext_words(insn) {
+            if self.ext_words(pc, insn, x)? {
                 return Ok(());
             }
         }

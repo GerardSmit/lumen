@@ -234,6 +234,58 @@ pub(crate) struct CollectionData {
     store: Store,
 }
 
+/// Where compiled code finds the entries of a [`CollectionData`], in bytes from its start.
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy)]
+pub(crate) struct EntriesAt {
+    /// The byte that tells what it is, and that byte for a Set.
+    pub(crate) kind: i32,
+    pub(crate) set: u8,
+    /// The pointer to the entries, and how many positions there are.
+    pub(crate) entries: (i32, i32),
+    /// The sequence number of the first position.
+    pub(crate) first: i32,
+    /// The pointer to how far the number of each position is from that, and how many there are: none
+    /// while they count up from it.
+    pub(crate) gaps: (i32, i32),
+    /// The number after the last one a loop was at, and its position.
+    pub(crate) hint: (i32, i32),
+}
+
+#[cfg(feature = "jit")]
+impl EntriesAt {
+    /// None when Maps and Sets keep them at different places.
+    pub(crate) fn get() -> Option<EntriesAt> {
+        static AT: std::sync::OnceLock<Option<EntriesAt>> = std::sync::OnceLock::new();
+        *AT.get_or_init(|| {
+            fn at<P>(data: &CollectionData, map: &OrderedMap<PackedValue, P>) -> [usize; 5] {
+                let map = std::ptr::from_ref(map) as usize - std::ptr::from_ref(data) as usize;
+                let (first, gaps) = OrderedMap::<PackedValue, P>::CURSOR_OFFSETS;
+                let (number, position) = OrderedMap::<PackedValue, P>::HINT_OFFSETS;
+                [OrderedMap::<PackedValue, P>::ENTRIES_OFFSET, first, gaps, number, position].map(|at| map + at)
+            }
+            let of = |kind| {
+                let data = CollectionData::new(kind);
+                table!(&data.store, t => at(&data, &t.0))
+            };
+            let all = of(CollectionKind::Map);
+            if all != of(CollectionKind::Set) {
+                return None;
+            }
+            let [entries, first, gaps, number, position] = all.map(|x| x as i32);
+            let (ptr, len) = lumen_vm::bytecode::jit::vec_layout();
+            Some(EntriesAt {
+                kind: std::mem::offset_of!(CollectionData, kind) as i32,
+                set: CollectionKind::Set as u8,
+                entries: (entries + ptr, entries + len),
+                first,
+                gaps: (gaps + ptr, gaps + len),
+                hint: (number, position),
+            })
+        })
+    }
+}
+
 impl Default for CollectionData {
     fn default() -> Self {
         Self::new(CollectionKind::Map)

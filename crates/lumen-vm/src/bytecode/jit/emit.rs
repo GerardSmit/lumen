@@ -192,10 +192,72 @@ pub fn float_floor_mod(fb: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Valu
     fb.binary(BinaryOp::Fsub, x, p)
 }
 
-/// The remainder of two doubles that are whole numbers within [`EXACT`], the divisor not zero,
-/// as the integer remainder does it (a zero result has the sign of the dividend). Anything
-/// else continues at `miss`.
+/// The remainder of two doubles with the sign of the dividend, the divisor a whole number other than
+/// zero, both within [`EXACT`]. Anything else continues at `miss`.
 pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> Value {
+    let known = fb.func.const_bits(y).map(f64::from_bits);
+    let known = known.map(f64::abs).filter(|k| *k >= 1.0 && *k <= REM_EXACT && k.fract() == 0.0);
+    let whole = |fb: &FunctionBuilder<'_>, v: Value| fb.func.exact_i32_source(v).is_some() || fb.func.is_rounded(v);
+    if whole(fb, x) && (known.is_some() || whole(fb, y)) {
+        return whole_rem(fb, x, y, miss);
+    }
+    let a = fb.unary(UnaryOp::Fabs, x);
+    // The multiple of a whole divisor up to the dividend and what is left of that are exact. The
+    // quotient may have been rounded up to the next whole number, or down by an inexact reciprocal.
+    let r = match known {
+        Some(k) if k.to_bits() << 12 == 0 => {
+            let part = fb.f64const(k.recip());
+            let q = fb.binary(BinaryOp::Fmul, a, part);
+            rem_after(fb, a, q, k)
+        }
+        Some(k) => {
+            let limit = fb.f64const(REM_EXACT);
+            let safe = fb.fcmp(FloatCC::Le, a, limit);
+            fb.guard(safe, miss);
+            let part = fb.f64const(k.recip());
+            let q = fb.binary(BinaryOp::Fmul, a, part);
+            let r = rem_after(fb, a, q, k);
+            let (zero, size) = (fb.f64const(0.0), fb.f64const(k));
+            let (below, above) = (fb.fcmp(FloatCC::Lt, r, zero), fb.fcmp(FloatCC::Ge, r, size));
+            let (more, less) = (fb.binary(BinaryOp::Fadd, r, size), fb.binary(BinaryOp::Fsub, r, size));
+            let r = fb.select(below, more, r);
+            fb.select(above, less, r)
+        }
+        None => {
+            let b = fb.unary(UnaryOp::Fabs, y);
+            let (zero, limit) = (fb.f64const(0.0), fb.f64const(REM_EXACT));
+            let mut tests = vec![fb.fcmp(FloatCC::Le, a, limit), fb.fcmp(FloatCC::Le, b, limit), fb.fcmp(FloatCC::Ne, b, zero)];
+            if !whole(fb, y) {
+                let integer = fb.unary(UnaryOp::Trunc, b);
+                tests.push(fb.fcmp(FloatCC::Eq, b, integer));
+            }
+            let safe = all(fb, &tests);
+            fb.guard(safe, miss);
+            let q = fb.binary(BinaryOp::Fdiv, a, b);
+            let n = fb.unary(UnaryOp::Trunc, q);
+            let up = fb.binary(BinaryOp::Fmul, n, b);
+            let r = fb.binary(BinaryOp::Fsub, a, up);
+            let below = fb.fcmp(FloatCC::Lt, r, zero);
+            let more = fb.binary(BinaryOp::Fadd, r, b);
+            fb.select(below, more, r)
+        }
+    };
+    fb.binary(BinaryOp::Fcopysign, r, x)
+}
+
+/// Up to this the quotient of a double and a whole number is less than one from the exact one.
+const REM_EXACT: f64 = (1u64 << 51) as f64;
+
+/// `a - trunc(q) * k`.
+fn rem_after(fb: &mut FunctionBuilder<'_>, a: Value, q: Value, k: f64) -> Value {
+    let n = fb.unary(UnaryOp::Trunc, q);
+    let k = fb.f64const(k);
+    let up = fb.binary(BinaryOp::Fmul, n, k);
+    fb.binary(BinaryOp::Fsub, a, up)
+}
+
+/// [`float_rem_whole`] of two whole numbers, as the integer remainder does it.
+fn whole_rem(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> Value {
     // Prove the conversion safe before issuing it. This avoids two
     // saturating conversions and their NaN and overflow fixups.
     let limit = fb.f64const(EXACT as f64);
@@ -203,11 +265,10 @@ pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: B
     let mut tests = vec![fb.fcmp(FloatCC::Ne, y, zero)];
     let pair = [x, y].map(|v| (v, fb.func.exact_i32_source(v)));
     for (v, source) in pair {
-        if source.is_some() { continue; }
-        let magnitude = fb.unary(UnaryOp::Fabs, v);
-        tests.push(fb.fcmp(FloatCC::Le, magnitude, limit));
-        let integer = fb.unary(UnaryOp::Trunc, v);
-        tests.push(fb.fcmp(FloatCC::Eq, v, integer));
+        if source.is_none() {
+            let magnitude = fb.unary(UnaryOp::Fabs, v);
+            tests.push(fb.fcmp(FloatCC::Le, magnitude, limit));
+        }
     }
     let safe = all(fb, &tests);
     fb.guard(safe, miss);
@@ -219,6 +280,11 @@ pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: B
     let rf = fb.convert(ConvOp::FromSint, Type::F64, r);
     // Srem already takes the dividend's sign except for exact multiples.
     fb.binary(BinaryOp::Fcopysign, rf, x)
+}
+
+/// `x % y` as C's `fmod` has it.
+pub extern "C" fn float_rem(x: f64, y: f64) -> f64 {
+    x % y
 }
 
 // ---- numbers and integers -----------------------------------------------------------------

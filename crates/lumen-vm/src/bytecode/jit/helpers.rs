@@ -148,6 +148,18 @@ pub(super) unsafe extern "C" fn h_drop_mask<L: Lang>(f: *mut Frame<L>, base: u32
     }
 }
 
+/// Drop what the slots `base + i` of the frame hold for each bit `i` set in `mask`. The slots keep
+/// their words, for native code to overwrite at once ([`super::RcSpec::quiet`]).
+pub(super) unsafe extern "C" fn h_release_mask<L: Lang>(f: *mut Frame<L>, base: u32, mask: u64) {
+    let slots = (*f).slots.add(base as usize).cast::<[u64; 2]>();
+    let mut m = mask;
+    while m != 0 {
+        let [w0, w1] = *slots.add(m.trailing_zeros() as usize);
+        m &= m - 1;
+        h_drop_words::<L>(w0, w1);
+    }
+}
+
 /// Drop one reference of the counted handle in value `v` when that leaves it alive and not
 /// sticky (the inline release of `Tr::drop_slot`); false, changing nothing, otherwise.
 #[inline(always)]
@@ -875,7 +887,7 @@ pub(super) type H1<L> = unsafe extern "C" fn(*mut Frame<L>, u32) -> u32;
 pub(super) type H2<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u32;
 /// `h_ext_run`.
 pub(super) type HExtRun<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u64;
-/// `h_drop_mask`.
+/// `h_drop_mask` and `h_release_mask`.
 pub(super) type HDropMask<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u64);
 /// `h_finish`.
 pub(super) type HFinish<L> = unsafe extern "C" fn(*mut Frame<L>, u64);

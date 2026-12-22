@@ -1,31 +1,35 @@
 //! The JS slot classes of the object slab ([`lumen_vm::heap`]): plain boxes, boxes followed by
-//! two, four, six or eight property slots that a small ordinary object uses as its entry storage
+//! two to thirty-two cells of a word that an ordinary object uses as its entry storage
 //! (see `EntryVec`'s inline mode), so `new C()` / `{x, y}` / `{}` allocate one block, not two,
-//! and array boxes: one property slot (`length`), the element sidecar (see `DenseStorage`) and
+//! and array boxes: `length` with its attributes, the element sidecar (see `DenseStorage`) and
 //! up to four element slots, so `[a, b]` is one block too. The slab itself (chunks, free lists,
 //! trimming) is language-neutral; this module only describes the tails ([`SLOT_SIZES`], handed
 //! to it through `GcPayload for Object`) and where they start in a box.
 
 use super::props::DenseBuffers;
-use super::{GcBox, PackedValue, Property};
+use super::{GcBox, PackedValue};
 
-/// Property slots trailing a [`SlotClass::Inline2`] box.
+/// Cells trailing a [`SlotClass::Inline2`] box. Each holds the value of a property. Properties that
+/// are not all plain need as many again (see `EntryVec`).
 pub(crate) const INLINE_PROPS_NARROW: usize = 2;
-/// Property slots trailing a [`SlotClass::Inline`] box.
+/// Cells trailing a [`SlotClass::Inline`] box.
 pub(crate) const INLINE_PROPS: usize = 4;
-/// Property slots trailing a [`SlotClass::Inline6`] box.
+/// Cells trailing a [`SlotClass::Inline6`] box.
 pub(crate) const INLINE_PROPS_MID: usize = 6;
-/// Property slots trailing a [`SlotClass::Inline8`] box.
+/// Cells trailing a [`SlotClass::Inline8`] box.
 pub(crate) const INLINE_PROPS_WIDE: usize = 8;
-/// Named-property slots of an array box: its `length` (more named keys spill to the heap).
-pub(crate) const ARRAY_NAMED: usize = 1;
+/// The most cells a box has ([`SlotClass::Inline32`]).
+pub(crate) const INLINE_PROPS_MAX: usize = 32;
+/// Cells of an array box: its `length` and what attributes that has (more named keys spill to the heap).
+pub(crate) const ARRAY_CELLS: usize = 2;
 /// The most element slots an array box carries ([`SlotClass::Array4`]).
 pub(crate) const ARRAY_SLOTS_MAX: usize = 4;
 /// Number of slot classes.
-pub(crate) const CLASSES: usize = 8;
+pub(crate) const CLASSES: usize = 12;
 /// Slot class names, by index (the `LUMEN_MEM_STATS` report).
 pub(crate) const CLASS_NAMES: [&str; CLASSES] = [
-    "plain", "inline2", "inline4", "inline8", "array0", "array2", "array4", "inline6",
+    "plain", "inline2", "inline4", "inline8", "array0", "array2", "array4", "inline6", "inline12", "inline16",
+    "inline24", "inline32",
 ];
 
 const fn round_up(n: usize, align: usize) -> usize {
@@ -35,28 +39,34 @@ const fn max(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
 }
 /// Offset of the inline property area from the start of its box. Sizes and alignments differ
-/// by pointer width (on wasm32 / armv7 `Property` can be more aligned than `GcBox`'s size), so
+/// by pointer width (on wasm32 / armv7 a value can be more aligned than `GcBox`'s size), so
 /// both the offset and the slot size are rounded rather than assumed.
-const INLINE_OFF: usize = round_up(
+pub(super) const INLINE_OFF: usize = round_up(
     std::mem::size_of::<GcBox>(),
-    std::mem::align_of::<Property>(),
+    std::mem::align_of::<PackedValue>(),
 );
 /// Alignment every inline-property slot start must satisfy.
 const SLOT_ALIGN: usize = max(
     std::mem::align_of::<GcBox>(),
-    std::mem::align_of::<Property>(),
+    std::mem::align_of::<PackedValue>(),
 );
 
-/// Offset of an array box's element sidecar: after its named property slot.
+/// Offset of an array box's element sidecar: after its cells.
 const DENSE_OFF: usize = round_up(
-    INLINE_OFF + ARRAY_NAMED * std::mem::size_of::<Property>(),
+    INLINE_OFF + ARRAY_CELLS * std::mem::size_of::<PackedValue>(),
     std::mem::align_of::<DenseBuffers>(),
 );
+/// Offset of the first element slot of an array box.
+#[cfg(feature = "jit")]
+pub(super) const ARRAY_ELEMENTS: usize = DENSE_OFF + std::mem::size_of::<DenseBuffers>();
+/// The bytes of the largest box.
+#[cfg(feature = "jit")]
+pub(super) const BOX_MAX: usize = SlotClass::Inline32.size();
 /// Alignment every slot start must satisfy (`GcPayload::SLOT_ALIGN`).
 pub(super) const SLOT_ALIGN_ALL: usize = max(SLOT_ALIGN, std::mem::align_of::<DenseBuffers>());
 
 const fn inline_size(n: usize) -> usize {
-    round_up(INLINE_OFF + n * std::mem::size_of::<Property>(), SLOT_ALIGN)
+    round_up(INLINE_OFF + n * std::mem::size_of::<PackedValue>(), SLOT_ALIGN)
 }
 /// An array box: the sidecar, then `k` element slots (see `DenseStorage::write_in_box`).
 const fn array_size(k: usize) -> usize {
@@ -71,15 +81,15 @@ const fn array_size(k: usize) -> usize {
 pub(super) enum SlotClass {
     /// A bare [`GcBox`]: functions and every object built around an existing map.
     Plain = 0,
-    /// A [`GcBox`] followed by [`INLINE_PROPS_NARROW`] property slots: objects known to get
+    /// A [`GcBox`] followed by [`INLINE_PROPS_NARROW`] cells: objects known to get
     /// one or two properties (a literal or constructor template that size).
     Inline2 = 1,
-    /// A [`GcBox`] followed by [`INLINE_PROPS`] uninitialized [`Property`] slots.
+    /// A [`GcBox`] followed by [`INLINE_PROPS`] uninitialized cells.
     Inline = 2,
-    /// A [`GcBox`] followed by [`INLINE_PROPS_WIDE`] property slots: objects of seven or
+    /// A [`GcBox`] followed by [`INLINE_PROPS_WIDE`] cells: objects of seven or
     /// eight properties (a literal or constructor template that size) in one block.
     Inline8 = 3,
-    /// An array: a [`GcBox`], [`ARRAY_NAMED`] property slot and the element sidecar
+    /// An array: a [`GcBox`], [`ARRAY_CELLS`] cells and the element sidecar
     /// ([`DenseBuffers`]), whose packed elements live in a heap buffer.
     Array0 = 4,
     /// An [`Array0`](SlotClass::Array0) box followed by two element slots its packed elements
@@ -87,10 +97,16 @@ pub(super) enum SlotClass {
     Array2 = 5,
     /// As [`Array2`](SlotClass::Array2) with [`ARRAY_SLOTS_MAX`] element slots.
     Array4 = 6,
-    /// A [`GcBox`] followed by [`INLINE_PROPS_MID`] property slots: objects of five or six
+    /// A [`GcBox`] followed by [`INLINE_PROPS_MID`] cells: objects of five or six
     /// properties (a six-field value class such as a matrix) without the two spare slots of
     /// [`Inline8`](SlotClass::Inline8).
     Inline6 = 7,
+    /// A [`GcBox`] followed by as many cells as the name says: records of many fields,
+    /// and what the makers of an object are known to add to it later (see [`Rooms`]).
+    Inline12 = 8,
+    Inline16 = 9,
+    Inline24 = 10,
+    Inline32 = 11,
 }
 
 /// Bytes per slot of each class, by class index (`GcPayload::SLOT_SIZES`).
@@ -103,6 +119,10 @@ pub(super) const SLOT_SIZES: [usize; CLASSES] = [
     SlotClass::Array2.size(),
     SlotClass::Array4.size(),
     SlotClass::Inline6.size(),
+    SlotClass::Inline12.size(),
+    SlotClass::Inline16.size(),
+    SlotClass::Inline24.size(),
+    SlotClass::Inline32.size(),
 ];
 
 impl SlotClass {
@@ -113,21 +133,29 @@ impl SlotClass {
             SlotClass::Inline => inline_size(INLINE_PROPS),
             SlotClass::Inline8 => inline_size(INLINE_PROPS_WIDE),
             SlotClass::Inline6 => inline_size(INLINE_PROPS_MID),
+            SlotClass::Inline12 => inline_size(12),
+            SlotClass::Inline16 => inline_size(16),
+            SlotClass::Inline24 => inline_size(24),
+            SlotClass::Inline32 => inline_size(INLINE_PROPS_MAX),
             SlotClass::Array0 | SlotClass::Array2 | SlotClass::Array4 => {
                 array_size(self.array_slots())
             }
         }
     }
-    /// Property slots trailing a box of this class (see [`inline_props`]).
+    /// Cells trailing a box of this class (see [`inline_cells`]).
     #[inline(always)]
-    pub(super) const fn inline_cap(self) -> usize {
+    pub(super) const fn inline_cells(self) -> usize {
         match self {
             SlotClass::Plain => 0,
             SlotClass::Inline2 => INLINE_PROPS_NARROW,
             SlotClass::Inline => INLINE_PROPS,
             SlotClass::Inline8 => INLINE_PROPS_WIDE,
             SlotClass::Inline6 => INLINE_PROPS_MID,
-            SlotClass::Array0 | SlotClass::Array2 | SlotClass::Array4 => ARRAY_NAMED,
+            SlotClass::Inline12 => 12,
+            SlotClass::Inline16 => 16,
+            SlotClass::Inline24 => 24,
+            SlotClass::Inline32 => INLINE_PROPS_MAX,
+            SlotClass::Array0 | SlotClass::Array2 | SlotClass::Array4 => ARRAY_CELLS,
         }
     }
     /// Element slots following an array box's sidecar.
@@ -140,7 +168,7 @@ impl SlotClass {
         }
     }
     /// The inline class for an object expected to get `n` named properties (at most
-    /// [`INLINE_PROPS_WIDE`]). Zero means unknown: room for a few properties added one by one.
+    /// [`INLINE_PROPS_MAX`]). Zero means unknown: room for a few properties added one by one.
     #[inline(always)]
     pub(super) const fn inline_for(n: usize) -> SlotClass {
         if n == 0 {
@@ -151,8 +179,16 @@ impl SlotClass {
             SlotClass::Inline
         } else if n <= INLINE_PROPS_MID {
             SlotClass::Inline6
-        } else {
+        } else if n <= INLINE_PROPS_WIDE {
             SlotClass::Inline8
+        } else if n <= 12 {
+            SlotClass::Inline12
+        } else if n <= 16 {
+            SlotClass::Inline16
+        } else if n <= 24 {
+            SlotClass::Inline24
+        } else {
+            SlotClass::Inline32
         }
     }
     /// The array class for `n` initial elements: the smallest whose slots hold them, and room
@@ -173,8 +209,8 @@ impl SlotClass {
 
 /// The inline property area of a box of any class but [`SlotClass::Plain`].
 #[inline(always)]
-pub(super) fn inline_props(b: *mut GcBox) -> *mut Property {
-    unsafe { b.cast::<u8>().add(INLINE_OFF).cast::<Property>() }
+pub(super) fn inline_cells(b: *mut GcBox) -> *mut PackedValue {
+    unsafe { b.cast::<u8>().add(INLINE_OFF).cast::<PackedValue>() }
 }
 
 /// The element sidecar area of an array class box.
@@ -185,6 +221,74 @@ pub(super) fn inline_dense(b: *mut GcBox) -> *mut DenseBuffers {
 
 const _: () = assert!(CLASSES <= lumen_vm::heap::MAX_CLASSES);
 const _: () = assert!(lumen_vm::heap::SLOTS_OFF.is_multiple_of(SLOT_ALIGN_ALL));
-const _: () = assert!(SlotClass::Inline6 as usize + 1 == CLASSES);
+const _: () = assert!(SlotClass::Inline32 as usize + 1 == CLASSES);
 // Inline storage must stay within `EntryVec`'s reach check (see `props::entries`).
 const _: () = assert!(INLINE_OFF <= 224);
+// The slots of a box lie behind the entry vector of its object (see `EntryVec`'s split mode).
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    INLINE_OFF
+        == super::GC_VALUE_OFFSET
+            + std::mem::offset_of!(super::Object, props)
+            + std::mem::offset_of!(super::Props, entries)
+            + std::mem::size_of::<super::props::EntryVec>()
+);
+
+/// How many properties the objects of a site that makes them get in the end, by the number the site has
+/// (more than one may have the same): what outgrew its box is remembered for a while.
+pub(crate) struct Rooms {
+    of: [Room; 256],
+    next: std::cell::Cell<u8>,
+}
+
+struct Room {
+    slots: std::cell::Cell<u8>,
+    /// For how many more objects `slots` counts, and how many that were at first.
+    left: std::cell::Cell<u16>,
+    given: std::cell::Cell<u16>,
+}
+
+impl Rooms {
+    pub(crate) const fn new() -> Rooms {
+        const NONE: Room = Room { slots: std::cell::Cell::new(0), left: std::cell::Cell::new(0), given: std::cell::Cell::new(8) };
+        Rooms { of: [NONE; 256], next: std::cell::Cell::new(0) }
+    }
+
+    /// The number of a new site. Zero stands for none.
+    pub(crate) fn site(&self) -> u8 {
+        let site = self.next.get() % 255 + 1;
+        self.next.set(site);
+        site
+    }
+
+    /// How many slots the next object of `site` should have, which gets `n` properties at once.
+    #[inline(always)]
+    pub(crate) fn take(&self, site: u8, n: usize) -> usize {
+        let room = &self.of[site as usize];
+        let left = room.left.get();
+        if left == 0 {
+            return n;
+        }
+        room.left.set(left - 1);
+        n.max(room.slots.get() as usize)
+    }
+
+    /// An object of `site` had no slot for its property number `n`.
+    #[cold]
+    pub(crate) fn outgrown(&self, site: u8, n: usize) {
+        if site == 0 {
+            return;
+        }
+        let room = &self.of[site as usize];
+        if n > INLINE_PROPS_MAX {
+            room.left.set(0);
+            room.slots.set(0);
+            return;
+        }
+        if room.left.get() == 0 {
+            room.given.set((room.given.get() * 2).min(256));
+        }
+        room.left.set(room.given.get());
+        room.slots.set(room.slots.get().max(n as u8));
+    }
+}

@@ -70,6 +70,8 @@ pub(crate) struct IrFunction {
     pub(crate) templates: Box<[Template]>,
     /// The containers of constants, by the aux word of their instruction.
     pub(crate) literals: Box<[Literal]>,
+    /// The registers that are read after an instruction that asks for them.
+    pub(crate) lives: Box<[[u64; 4]]>,
 }
 
 /// What a container literal that holds only constants makes.
@@ -86,6 +88,8 @@ pub(crate) enum Literal {
 pub(crate) struct Template {
     pub(crate) keys: Box<[std::rc::Rc<str>]>,
     pub(crate) props: std::cell::OnceCell<crate::value::Props>,
+    /// What adding the keys to an object did.
+    pub(crate) added: crate::value::Added,
 }
 
 impl Data {
