@@ -508,3 +508,119 @@ fn thread_state_take_put_and_swap() {
     drop(obj);
     assert_eq!(TestTls::with(|s| s.heap.live_objects()), 0);
 }
+
+/// Two values that facts are about.
+#[cfg(feature = "jit")]
+struct Pair {
+    scratch: GcScratch,
+    values: [u64; 2],
+}
+
+#[cfg(feature = "jit")]
+impl Pair {
+    fn new(values: [u64; 2]) -> Pair {
+        Pair { scratch: GcScratch::new(), values }
+    }
+}
+
+#[cfg(feature = "jit")]
+// SAFETY: it refers to no other box.
+unsafe impl GcPayload for Pair {
+    type HandleAlign = ();
+    const SCRATCH_OFFSET: usize = core::mem::offset_of!(Pair, scratch);
+    fn trace<V: Visitor<Self>>(&self, _: usize, _: usize, _: &mut V) -> Option<usize> {
+        None
+    }
+    fn clear(&mut self) {}
+    fn holds(&self, fact: &Fact) -> bool {
+        self.values[fact.place as usize] == fact.word
+    }
+}
+
+#[cfg(feature = "jit")]
+fn pair(place: u32, word: u64, open: bool) -> Fact {
+    Fact { kind: 0, place, name: "".into(), word, open }
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn a_fact_ends_with_what_it_is_about() {
+    // SAFETY: the heap stays where it is.
+    let heap: Box<Heap<Pair>> = Box::new(unsafe { Heap::new() });
+    let b = heap.alloc_box(Pair::new([1, 2]));
+    let on = |f: &Flag| f.load(core::sync::atomic::Ordering::Relaxed) == 1;
+    let (first, second) = (Flag::new(1.into()), Flag::new(1.into()));
+    assert!(!b.rely(pair(0, 5, false), &first), "it is not so");
+    assert!(b.rely(pair(0, 1, false), &first) && b.rely(pair(1, 2, false), &second));
+    b.borrow_mut().values[0] = 1;
+    assert!(on(&first) && on(&second), "it is so still");
+    let mut w = b.borrow_mut();
+    w.values[0] = 3;
+    w.wrote(0);
+    assert!(!on(&first) && on(&second));
+    assert_eq!((b.ended(0), b.ended(1)), (1, 0));
+    b.borrow_mut().values[1] = 3;
+    assert!(!on(&second));
+    // Of code that is gone nothing ended.
+    let third = Flag::new(1.into());
+    assert!(b.rely(pair(0, 3, false), &third));
+    drop(third);
+    b.borrow_mut().values[0] = 4;
+    assert_eq!(b.ended(0), 1);
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn a_place_that_code_writes_has_no_value() {
+    // SAFETY: the heap stays where it is.
+    let heap: Box<Heap<Pair>> = Box::new(unsafe { Heap::new() });
+    let b = heap.alloc_box(Pair::new([1, 2]));
+    let on = |f: &Flag| f.load(core::sync::atomic::Ordering::Relaxed) == 1;
+    let (reads, writes) = (Flag::new(1.into()), Flag::new(1.into()));
+    assert!(b.rely(pair(0, 1, false), &reads) && b.rely(pair(1, 2, false), &reads));
+    assert!(b.rely(pair(1, 2, true), &writes));
+    assert!(!on(&reads) && on(&writes));
+    let again = Flag::new(1.into());
+    assert!(!b.rely(pair(1, 2, false), &again) && b.rely(pair(0, 1, false), &again));
+    drop(writes);
+    assert!(b.rely(pair(1, 2, false), &again), "nothing writes there any more");
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn a_box_in_the_place_of_another_starts_without_facts() {
+    // SAFETY: the heap stays where it is.
+    let heap: Box<Heap<Pair>> = Box::new(unsafe { Heap::new() });
+    let b = heap.alloc_box(Pair::new([1, 2]));
+    let at = Gc::as_ptr(&b);
+    let (old, new) = (Flag::new(1.into()), Flag::new(1.into()));
+    assert!(b.rely(pair(0, 1, false), &old));
+    drop(b);
+    let b = heap.alloc_box(Pair::new([7, 8]));
+    if Gc::as_ptr(&b) == at {
+        assert!(b.rely(pair(0, 7, false), &new));
+        assert_eq!(old.load(core::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(new.load(core::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn what_is_no_box_is_told_of_by_its_owner() {
+    let on = |f: &Flag| f.load(core::sync::atomic::Ordering::Relaxed) == 1;
+    let thing = Box::new(0u8);
+    let at = std::ptr::from_ref(&*thing) as usize;
+    let mut turns = 0;
+    loop {
+        let flag = Flag::new(1.into());
+        if !rely_at(at, &flag) {
+            break;
+        }
+        assert!(on(&flag));
+        changed_at(at);
+        assert!(!on(&flag));
+        changed_at(at);
+        turns += 1;
+    }
+    assert!((2..100).contains(&turns), "one that changes all the time is not relied on");
+}
