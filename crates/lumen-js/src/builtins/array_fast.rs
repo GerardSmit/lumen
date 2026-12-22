@@ -84,6 +84,9 @@ pub(super) fn has_get(
         return Ok(Some(v));
     }
     ab(i.poll_native(k))?;
+    if let Some(found) = u32::try_from(k).ok().and_then(|n| i.plain_index(o, n)) {
+        return Ok(found);
+    }
     let key = k.to_string();
     if !ab(i.js_has_property(ov, &key))? {
         return Ok(None);
@@ -98,6 +101,9 @@ pub(super) fn get_elem(i: &mut Interp, o: &Gc, ov: &Value, k: usize) -> Result<V
         return Ok(v);
     }
     ab(i.poll_native(k))?;
+    if let Some(found) = u32::try_from(k).ok().and_then(|n| i.plain_index(o, n)) {
+        return Ok(found.unwrap_or_default());
+    }
     ab(i.get_member(ov, &k.to_string()))
 }
 
@@ -254,6 +260,25 @@ fn species_is_default_array(i: &Interp, ctor: &Gc) -> bool {
     matches!(gb.call, Callable::Native(f) if f as usize == nf_species_getter as NativeFn as usize)
 }
 
+/// Fast proof that ArraySpeciesCreate of `o` makes an ordinary Array without running any user code:
+/// an ordinary Array with no own `constructor`, whose prototype is the realm's Array.prototype
+/// holding the unmodified Array constructor as a data property.
+pub(crate) fn makes_arrays(i: &Interp, o: &Gc) -> bool {
+    {
+        let b = o.borrow();
+        // (A split view's property map holds only `length`.)
+        let array = b.ic_plain.get() && matches!(b.exotic, Exotic::Array) || b.exotic == Exotic::SplitView;
+        if !array || !b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, &i.array_proto)) || b.props.get("constructor").is_some() {
+            return false;
+        }
+    }
+    let c = match i.array_proto.borrow().props.get("constructor") {
+        Some(p) if !p.accessor() => p.value(),
+        _ => return false,
+    };
+    matches!(&c, Value::Obj(c) if species_is_default_array(i, c))
+}
+
 /// ArraySpeciesCreate(original, len), except that the default outcome (a fresh ordinary Array,
 /// unreachable from JS until the caller returns it) is reported as `None` so the caller can
 /// accumulate elements natively. `Some(a)` is the (possibly species-constructed) result the
@@ -263,40 +288,11 @@ pub(super) fn species(
     original: &Value,
     len: usize,
 ) -> Result<Option<Value>, Value> {
-    // Fast proof that the default route would be taken without running any user code: an
-    // ordinary Array with no own `constructor`, whose prototype is the realm's Array.prototype
-    // holding the unmodified Array constructor as a data property.
-    if let Value::Obj(o) = original {
-        let fast = {
-            let b = o.borrow();
-            // (A split view's property map holds only `length`.)
-            ((b.ic_plain.get() && matches!(b.exotic, Exotic::Array))
-                || b.exotic == Exotic::SplitView)
-                && b.proto
-                    .as_ref()
-                    .is_some_and(|p| Gc::ptr_eq(p, &i.array_proto))
-                && b.props.get("constructor").is_none()
-        };
-        if fast {
-            let c = {
-                let ap = i.array_proto.borrow();
-                match ap.props.get("constructor") {
-                    Some(p) if !p.accessor() => match p.value() {
-                        Value::Obj(c) => Some(c),
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            };
-            if let Some(c) = c {
-                if species_is_default_array(i, &c) {
-                    if len as u64 > 4294967295 {
-                        return Err(i.make_error("RangeError", "invalid array length"));
-                    }
-                    return Ok(None);
-                }
-            }
+    if matches!(original, Value::Obj(o) if makes_arrays(i, o)) {
+        if len as u64 > 4294967295 {
+            return Err(i.make_error("RangeError", "invalid array length"));
         }
+        return Ok(None);
     }
     let (v, default) = array_species_create_ex(i, original, len)?;
     Ok(if default { None } else { Some(v) })
@@ -360,6 +356,16 @@ impl Out {
         b.props.copy_dense_run(from, end, &mut self.fast) as usize
     }
 
+    /// Append the elements of `list` from `k` on, if it is an ordinary array without holes, and give
+    /// how many it has.
+    #[inline]
+    fn put_list(&mut self, k: usize, list: &Value) -> Option<usize> {
+        if self.slow.is_some() || k != self.fast.len() {
+            return None;
+        }
+        put_list(&mut self.fast, list)
+    }
+
     /// The finished array; `explicit_len` is a trailing Set(A, "length", n, true).
     pub(super) fn finish(
         self,
@@ -384,6 +390,25 @@ impl Out {
             }
         }
     }
+}
+
+/// Append the elements of `list` to `to`, if it is an ordinary array without holes, and give how many
+/// it has.
+#[inline]
+fn put_list(to: &mut Vec<Value>, list: &Value) -> Option<usize> {
+    let Value::Obj(o) = list else { return None };
+    let b = o.borrow();
+    if !b.ic_plain.get() || !matches!(b.exotic, Exotic::Array) {
+        return None;
+    }
+    let p = b.props.length_property().filter(|p| !p.accessor())?;
+    let Value::Num(n) = p.value() else { return None };
+    let (n, had) = (n as u32, to.len());
+    if n > 0 && b.props.copy_dense_run(0, n, to) != n {
+        to.truncate(had);
+        return None;
+    }
+    Some(n as usize)
 }
 
 fn callback(i: &mut Interp, args: &[Value], what: &str) -> Result<(Value, Value), Value> {
@@ -426,7 +451,8 @@ pub(super) fn array_map(i: &mut Interp, this: Value, args: &[Value]) -> Result<V
     while k < len {
         #[cfg(feature = "compiler")]
         if out.slow.is_none() && f.walks(i, Walk::Map, Some(&o), len - k) {
-            out.slow = Some(i.make_array(std::mem::take(&mut out.fast)));
+            // The length may be far more than the elements there are.
+            out.slow = Some(i.make_array_with_room(std::mem::take(&mut out.fast), len.min(1 << 16)));
             out.slow = Some(f.walk(i, &ov, k, len, out.slow.take().unwrap_or_default(), Value::Undefined)?);
             let r = out.finish(i, None)?;
             // Holes at the end are part of the length only.
@@ -1390,32 +1416,63 @@ pub(super) fn flatten_into_out(
         _ => return Ok(target_index),
     };
     for k in 0..source_len {
+        #[cfg(feature = "compiler")]
+        if target.slow.is_none() && mapper.as_deref_mut().is_some_and(|m| m.walks(i, Walk::FlatMap, Some(&so), source_len - k)) {
+            let Some(m) = mapper else { break };
+            let (made, append) = (i.make_array(std::mem::take(&mut target.fast)), crate::bytecode::walk::Walks::append(i));
+            target.slow = Some(m.walk(i, source, k, source_len, made, append)?);
+            break;
+        }
         let Some(mut element) = has_get(i, &so, source, k)? else {
             continue; // FlattenIntoArray skips holes
         };
         if let Some(m) = mapper.as_deref_mut() {
             element = m.call3(i, element, Value::Num(k as f64), source)?;
         }
-        if depth > 0 && json_is_array(i, &element)? {
-            let el_len = match &element {
-                Value::Obj(eo) if !proxy_pair(i, &element).is_some() => len_of(i, eo)?,
-                _ => {
-                    let len_val = ab(i.get_member(&element, "length"))?;
-                    to_length_val(i, &len_val)?
-                }
-            };
-            target_index =
-                flatten_into_out(i, target, &element, el_len, target_index, depth - 1, None)?;
-        } else {
-            // Compared as u64: usize is 32-bit on wasm32, where 2^53 - 1 overflows the type.
-            if target_index as u64 >= 9_007_199_254_740_991 {
-                return Err(i.make_error("TypeError", "flattened array length exceeds 2^53 - 1"));
-            }
-            target.put(i, target_index, element)?;
-            target_index += 1;
-        }
+        target_index = flatten_element(i, target, element, target_index, depth)?;
     }
     Ok(target_index)
+}
+
+/// The step of FlattenIntoArray for one element. Returns the next target index.
+fn flatten_element(i: &mut Interp, target: &mut Out, element: Value, at: usize, depth: i64) -> Result<usize, Value> {
+    if depth == 1 {
+        if let Some(n) = target.put_list(at, &element) {
+            return Ok(at + n);
+        }
+    }
+    if depth > 0 && json_is_array(i, &element)? {
+        let el_len = match &element {
+            Value::Obj(eo) if !proxy_pair(i, &element).is_some() => len_of(i, eo)?,
+            _ => {
+                let len_val = ab(i.get_member(&element, "length"))?;
+                to_length_val(i, &len_val)?
+            }
+        };
+        return flatten_into_out(i, target, &element, el_len, at, depth - 1, None);
+    }
+    // Compared as u64: usize is 32-bit on wasm32, where 2^53 - 1 overflows the type.
+    if at as u64 >= 9_007_199_254_740_991 {
+        return Err(i.make_error("TypeError", "flattened array length exceeds 2^53 - 1"));
+    }
+    target.put(i, at, element)?;
+    Ok(at + 1)
+}
+
+/// Append `args[1]`, or the elements of the list it is, to the array `args[0]`.
+pub(crate) fn flat_append(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let [to, element, ..] = args else { return Ok(Value::Undefined) };
+    let mut list = Vec::new();
+    let put = match element {
+        Value::Obj(_) => put_list(&mut list, element).is_some() && list.iter().all(|v| push_dense(i, to, v).is_some()),
+        _ => push_dense(i, to, element).is_some(),
+    };
+    if !put {
+        let Value::Obj(o) = to else { return Ok(Value::Undefined) };
+        let at = len_of(i, o)?;
+        flatten_element(i, &mut Out::new(Some(to.clone()), 0), element.clone(), at, 1)?;
+    }
+    Ok(Value::Undefined)
 }
 
 pub(super) fn array_flat(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {

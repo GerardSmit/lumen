@@ -1227,18 +1227,14 @@ fn re_replace_direct(
             push_elems(&mut out, s, &text, next, a);
             out.push_str(repl_str);
         } else {
-            let matched = text.slice(a, b);
             let position = text.unit_index(a);
-            let mut captures: Vec<Value> = Vec::with_capacity(re.ngroups);
-            for g in 1..=re.ngroups {
-                captures.push(match caps[g] {
-                    Some((x, y)) => Value::Str(text.slice_str(x, y)),
-                    None => Value::Undefined,
-                });
-            }
+            let captures = (1..=re.ngroups).map(|g| match caps[g] {
+                Some((x, y)) => Value::Str(text.slice_str(x, y)),
+                None => Value::Undefined,
+            });
             let replacement = if functional {
                 cbargs.clear();
-                cbargs.push(Value::from_string(matched));
+                cbargs.push(Value::Str(text.slice_str(a, b)));
                 cbargs.extend(captures);
                 cbargs.push(Value::Num(position as f64));
                 cbargs.push(Value::Str(s.clone()));
@@ -1251,10 +1247,10 @@ fn re_replace_direct(
             } else {
                 crate::lstr::LStr::from(get_substitution(
                     i,
-                    &matched,
+                    &text.slice(a, b),
                     &sunits,
                     position,
-                    &captures,
+                    &captures.collect::<Vec<_>>(),
                     &Value::Undefined,
                     repl_str,
                 )?)

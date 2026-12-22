@@ -494,11 +494,18 @@ thread_local! {
     static LIVE_ENGINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether this thread has one engine at most.
+pub(crate) fn one_engine() -> bool {
+    LIVE_ENGINES.try_with(|n| n.get() <= 1).unwrap_or(false)
+}
+
 /// Dropping the last engine on a thread collects the cycles its realm leaves behind (closures,
 /// prototypes, the intrinsics themselves), as [`collect_disposed_realms`] does. While another
 /// engine on the thread is alive it may be mid-evaluation, so collection waits for the last one.
 impl Drop for Engine {
     fn drop(&mut self) {
+        #[cfg(feature = "jit")]
+        lumen_vm::bytecode::jit::forget_waiting();
         self.interp.cpuprof_flush_on_drop();
         self.interp.release_realm_getters();
         let last = LIVE_ENGINES
@@ -667,6 +674,7 @@ impl Engine {
         let result = self.interp.run_program_parsed(&body);
         // Run queued promise reactions (the microtask checkpoint after the script).
         self.interp.run_agent_event_loop();
+        self.interp.last_script = body;
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),

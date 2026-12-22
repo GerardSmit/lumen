@@ -2491,7 +2491,7 @@ impl Lower<'_, '_, '_> {
         self.b.brif(is_small, narrow, &[], slow, &[]);
 
         self.b.switch_to_block(float);
-        let (v, k) = (self.bits(MemKind::F64, x), self.b.f64const(f64::from(by)));
+        let (v, k) = (self.bits(MemKind::F64, x), self.b.f64const(ir::float_step(by)));
         let sum = self.b.binary(Bin::Fadd, v, k);
         let tag = self.int(abi::NUM);
         self.put(a, tag, MemKind::F64, sum);

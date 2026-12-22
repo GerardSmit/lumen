@@ -268,6 +268,9 @@ pub struct Options {
     pub constants: bool,
     /// JSONC: `//` and `/* */` comments, trailing commas and byte-order marks count as space.
     pub jsonc: bool,
+    /// A literal of constants as programs spell it: also names and whole numbers as keys, strings in
+    /// single quotes with their escapes, `.5`, and `!0` and `!1` for the booleans.
+    pub literal: bool,
     pub spelling: Spelling,
 }
 
@@ -276,10 +279,18 @@ impl Options {
         strict: true,
         constants: false,
         jsonc: false,
+        literal: false,
         spelling: Spelling::Plain,
     };
     pub const JSONC: Options = Options {
         jsonc: true,
+        ..Options::JSON
+    };
+    /// Whatever this accepts means the same in JavaScript, but for a key `__proto__`.
+    pub const LITERAL: Options = Options {
+        jsonc: true,
+        literal: true,
+        spelling: Spelling::Utf16,
         ..Options::JSON
     };
 }
@@ -426,7 +437,12 @@ impl<'a> Parser<'a> {
         if rest.starts_with(b"\xEF\xBB\xBF") {
             self.pos += 3;
         } else if rest.starts_with(b"//") {
-            self.pos += rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+            let len = rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+            // Programs have more line ends than that.
+            if self.opts.literal && rest[..len].iter().any(|&c| c == b'\r' || c == 0xE2) {
+                return Ok(false);
+            }
+            self.pos += len;
         } else if rest.starts_with(b"/*") {
             let close = rest[2..].windows(2).position(|w| w == b"*/");
             let close = close.ok_or(Error {
@@ -481,6 +497,12 @@ impl<'a> Parser<'a> {
                 let s = self.string_body().map_err(|e| sink.error(e))?;
                 sink.string(s)
             }
+            b'\'' if self.opts.literal => {
+                let s = self.single_quoted().map_err(|e| sink.error(e))?;
+                sink.string(s)
+            }
+            b'!' if self.opts.literal && self.word(b"!0") => sink.bool(true),
+            b'!' if self.opts.literal && self.word(b"!1") => sink.bool(false),
             b'{' => {
                 sink.enter(false)?;
                 let r = self.object(sink);
@@ -526,11 +548,16 @@ impl<'a> Parser<'a> {
         self.space(sink)?;
         if self.peek() != Some(b'}') {
             loop {
-                if self.peek() != Some(b'"') {
-                    return Err(self.fail(sink, ErrorKind::ExpectingKey, self.pos));
-                }
-                self.pos += 1;
-                let k = self.string_body().map_err(|e| sink.error(e))?;
+                let k = match self.peek() {
+                    Some(b'"') => {
+                        self.pos += 1;
+                        self.string_body()
+                    }
+                    Some(b'\'') if self.opts.literal => self.single_quoted(),
+                    Some(_) if self.opts.literal => self.bare_key(),
+                    _ => return Err(self.fail(sink, ErrorKind::ExpectingKey, self.pos)),
+                };
+                let k = k.map_err(|e| sink.error(e))?;
                 let key = sink.key(k)?;
                 self.space(sink)?;
                 if self.peek() != Some(b':') {
@@ -608,6 +635,7 @@ impl<'a> Parser<'a> {
                     i += 1;
                 }
             }
+            Some(b'.') if self.opts.literal && digit(i + 1) => {}
             _ => return None,
         }
         let mut small = (i - int_start <= 15).then_some(if neg { -n } else { n });
@@ -658,12 +686,41 @@ impl<'a> Parser<'a> {
                 lone_surrogate: false,
             });
         }
-        self.string_escaped(start, i)
+        self.string_escaped(start, i, b'"')
     }
 
-    /// [`Self::string_body`] from byte `i`, the first escape or control character (or the end).
+    /// [`Self::string_body`] from the single quote that opens it.
+    fn single_quoted(&mut self) -> Result<Str<'a>, Error> {
+        let start = self.pos + 1;
+        let stop = |&c: &u8| c < 0x20 || c == b'\'' || c == b'\\';
+        let i = self.b[start..].iter().position(stop).map_or(self.b.len(), |n| start + n);
+        if self.b.get(i) == Some(&b'\'') {
+            self.pos = i + 1;
+            return Ok(Str { text: Cow::Borrowed(&self.src[start..i]), start: start - 1, end: i + 1, lone_surrogate: false });
+        }
+        self.string_escaped(start, i, b'\'')
+    }
+
+    /// A key without quotes: a name in ASCII, or a whole number spelled as its value is.
+    #[inline]
+    fn bare_key(&mut self) -> Result<Str<'a>, Error> {
+        let start = self.pos;
+        let rest = &self.b[start..];
+        let len = rest.iter().position(|c| !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'$')).unwrap_or(rest.len());
+        let word = &rest[..len];
+        let number = word.first().is_none_or(u8::is_ascii_digit);
+        let whole = (1..=15).contains(&len) && word.iter().all(u8::is_ascii_digit) && (len == 1 || word[0] != b'0');
+        if number && !whole {
+            return Err(Error { kind: ErrorKind::ExpectingKey, pos: start });
+        }
+        self.pos = start + len;
+        Ok(Str { text: Cow::Borrowed(&self.src[start..self.pos]), start, end: self.pos, lone_surrogate: false })
+    }
+
+    /// [`Self::string_body`] from byte `i`, the first escape or control character (or the end), up to
+    /// `quote`.
     #[inline(never)]
-    fn string_escaped(&mut self, start: usize, mut i: usize) -> Result<Str<'a>, Error> {
+    fn string_escaped(&mut self, start: usize, mut i: usize, quote: u8) -> Result<Str<'a>, Error> {
         let b = self.b;
         let begin = start.saturating_sub(1);
         let err = |kind, pos| Error { kind, pos };
@@ -676,7 +733,7 @@ impl<'a> Parser<'a> {
             loop {
                 match b.get(i) {
                     None => return Err(err(ErrorKind::UnterminatedString, begin)),
-                    Some(b'"' | b'\\') => break,
+                    Some(&c) if c == quote || c == b'\\' => break,
                     Some(&c) if c < 0x20 && strict => {
                         return Err(err(ErrorKind::ControlCharacter, i))
                     }
@@ -684,7 +741,7 @@ impl<'a> Parser<'a> {
                 }
             }
             out.push_str(&self.src[run..i]);
-            if b[i] == b'"' {
+            if b[i] == quote {
                 i += 1;
                 break;
             }
@@ -703,6 +760,14 @@ impl<'a> Parser<'a> {
                     b'n' => '\n',
                     b'r' => '\r',
                     b't' => '\t',
+                    b'\'' if self.opts.literal => '\'',
+                    b'v' if self.opts.literal => '\u{b}',
+                    b'0' if self.opts.literal && !b.get(i + 1).is_some_and(u8::is_ascii_digit) => '\0',
+                    b'x' if self.opts.literal => {
+                        let hex = b.get(i + 1..i + 3).and_then(hex).ok_or(err(ErrorKind::BadEscape, backslash))?;
+                        i += 2;
+                        char::from(hex as u8)
+                    }
                     _ => return Err(err(ErrorKind::BadEscape, backslash)),
                 });
                 i += 1;
@@ -713,14 +778,14 @@ impl<'a> Parser<'a> {
             if i + 4 >= b.len() {
                 return Err(err(ErrorKind::BadUnicodeEscape, u));
             }
-            let mut cp = hex4(&b[i..i + 4]).ok_or(err(ErrorKind::BadUnicodeEscape, u))?;
+            let mut cp = hex(&b[i..i + 4]).ok_or(err(ErrorKind::BadUnicodeEscape, u))?;
             i += 4;
             if (0xD800..0xDC00).contains(&cp)
                 && i + 6 < b.len()
                 && b[i] == b'\\'
                 && b[i + 1] == b'u'
             {
-                let lo = hex4(&b[i + 2..i + 6]).ok_or(err(ErrorKind::BadUnicodeEscape, i + 1))?;
+                let lo = hex(&b[i + 2..i + 6]).ok_or(err(ErrorKind::BadUnicodeEscape, i + 1))?;
                 if (0xDC00..0xE000).contains(&lo) {
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                     i += 6;
@@ -739,7 +804,7 @@ impl<'a> Parser<'a> {
 }
 
 #[inline]
-fn hex4(h: &[u8]) -> Option<u32> {
+fn hex(h: &[u8]) -> Option<u32> {
     h.iter()
         .try_fold(0u32, |n, &c| Some(n * 16 + (c as char).to_digit(16)?))
 }

@@ -102,6 +102,10 @@ pub struct ToyIc(pub u32);
 
 impl IcSlot for ToyIc {
     const EMPTY: ToyIc = ToyIc(0);
+
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 pub const EXT_ADDI: u8 = EXT_BASE;
@@ -1020,10 +1024,7 @@ pub fn build(b: Builder<Toy>) -> Rc<Proto<Toy>> {
 }
 
 pub fn func(p: Rc<Proto<Toy>>) -> Value {
-    Value::Func(Rc::new(Closure {
-        proto: p,
-        upvals: Box::new([]),
-    }))
+    Value::Func(Rc::new(Closure::new(p, Box::new([]))))
 }
 
 pub fn num(n: f64) -> Value {
@@ -1064,10 +1065,7 @@ pub fn fib_proto() -> Rc<Proto<Toy>> {
 /// A closure `fib` capturing itself through a cell.
 pub fn fib_closure(toy: &mut Toy) -> Value {
     let cell = toy.new_cell(Value::Nil);
-    let f = Value::Func(Rc::new(Closure {
-        proto: fib_proto(),
-        upvals: Box::new([cell.clone()]),
-    }));
+    let f = Value::Func(Rc::new(Closure::new(fib_proto(), Box::new([cell.clone()]))));
     Toy::cell_set(&cell, f.clone());
     f
 }

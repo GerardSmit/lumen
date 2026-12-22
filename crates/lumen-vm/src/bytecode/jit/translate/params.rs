@@ -7,7 +7,7 @@ use crate::exec::tier::{exit, EXIT_RESUME};
 
 impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn param_guards(&mut self) {
-        let masks = self.p.param_guards();
+        let masks = &self.p.guards;
         if masks.iter().all(|&m| m == 0) {
             return;
         }

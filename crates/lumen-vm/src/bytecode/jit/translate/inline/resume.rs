@@ -138,7 +138,7 @@ impl<L: Lang> Making<'_, L> {
                     // SAFETY: the code keeps the prototype; the frame that makes the function is
                     // innermost and holds its closure.
                     let (q, parent) = unsafe { (&*f.q.cast::<Proto<L>>(), &*th.frames.last().unwrap_unchecked().closure) };
-                    let made = lang.new_closure_in(parent, Closure { proto: q.protos[f.child].clone(), upvals });
+                    let made = lang.new_closure_in(parent, Closure::new(q.protos[f.child].clone(), upvals));
                     self.fns[k] = Some(made);
                 }
                 self.fns[k].clone().unwrap_or_default()
@@ -158,6 +158,7 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
     (*miss).left(lang, th, &*(*frame).chunk);
     let own = *th.frames.last().unwrap_unchecked();
     let base = own.base as usize;
+    let depth = th.frames.len();
     let raw = |k: usize| r.raw[k].get();
     let leaves = r.leaves.iter().map(|leaf| match *leaf {
         Leaf::Nil => L::Value::default(),
@@ -216,6 +217,7 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
         L::cell_set(&all.cells[k], v);
     }
     th.jit.rebuilt = true;
+    th.jit.above = (th.frames.len() - depth) as u32;
     word
 }
 
@@ -283,6 +285,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Iv::Bool(b) => Leaf::Bool(plan.raw(b, MemKind::I32)),
             Iv::Word(w, words) => Leaf::Word(plan.raw(w, MemKind::I64), words),
             Iv::Mem(p, o) => Leaf::Mem(plan.raw(p, PTR_MEM), o),
+            Iv::List(_) => return None,
             Iv::Rec(r) => {
                 if let Some(k) = plan.recs.iter().position(|&x| x == r) {
                     return Some(Source::Rec(k));
@@ -327,7 +330,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if body.own.is_some() {
             return self.an.live_in[self.an.index(pc)];
         }
-        let q: *const u8 = std::ptr::from_ref(body.q).cast();
+        let q: *const u8 = body.q.at().cast();
         let lives = match self.stretch.lives.iter().find(|(p, _)| *p == q) {
             Some((_, lives)) => lives,
             None => {

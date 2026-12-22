@@ -193,7 +193,8 @@ fn numeric(m: &Module, f: &Function, types: &Types) -> bool {
         || m.library.methods.iter().any(|(_, n, id)| *id == Intrinsic::MapGet && n.as_bytes() == name);
     let text = |at: usize, r: Reg| types.get(at, r) == Type::Text;
     let needs_values = |(at, i): (usize, &Inst)| match &i.op {
-        Op::Concat { .. } | Op::Format { .. } | Op::Length { .. } | Op::Library { .. } | Op::NewObject { .. } | Op::NewSized { .. }
+        Op::Concat { .. } | Op::Literal { .. } | Op::Format { .. } | Op::Length { .. } | Op::Library { .. } | Op::NewObject { .. } | Op::NewSized { .. }
+        | Op::NewCopy { .. } | Op::DefineField { .. }
         | Op::NewFilled { .. } | Op::NewRepeated { .. } | Op::RestList { .. } | Op::NewTarget { .. } | Op::Append { .. } | Op::Extend { .. }
         | Op::SetRun { .. } | Op::CopyValue { .. } | Op::Delete { .. } | Op::Contains { .. } | Op::GetSlice { .. } | Op::SetSlice { .. }
         | Op::Define { .. } | Op::Accessor { .. } | Op::GetParent { .. } | Op::GetPrivate { .. } | Op::SetPrivate { .. }

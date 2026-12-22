@@ -49,6 +49,10 @@ pub struct Ic;
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic;
+
+    fn is_empty(&self) -> bool {
+        true
+    }
 }
 
 const TRIVIAL: u64 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 14;

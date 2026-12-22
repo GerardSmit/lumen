@@ -8,13 +8,12 @@
 //! is the one it had when the caller was translated: a callee retired for its failing guards
 //! takes the spliced copies of its code out of use with it.
 
-use std::rc::Rc;
-
 use lumen_codegen::{Block, Value as V, Variable};
 
 use super::{assumed, declare_vars, facts::Facts, Tr, PTR, VS};
 use crate::bytecode::jit::analyze::{Analysis, Kind};
-use crate::bytecode::{Lang, Proto};
+use crate::bytecode::jit::frozen::Frozen;
+use crate::bytecode::Lang;
 
 /// Code words of the longest body spliced in, and of all bodies spliced into one caller.
 const MAX_WORDS: usize = 64;
@@ -26,9 +25,14 @@ fn splicing() -> bool {
     *ON.get_or_init(|| std::env::var("LUMEN_VM_JIT_SPLICE").is_ok_and(|v| v == "1"))
 }
 
+/// Whether `q` may be spliced in where it is called.
+pub(in crate::bytecode::jit) fn splices<L: Lang>(q: &Frozen<L>) -> bool {
+    L::CALL_FEEDBACK && splicing() && q.entry != 0 && !q.locked && q.code.len() <= MAX_WORDS && q.max_stack <= 256
+}
+
 /// A callee to splice in at a call site.
-pub(super) struct Splice<L: Lang> {
-    pub q: Rc<Proto<L>>,
+pub(super) struct Splice<'a, L: Lang> {
+    pub q: &'a Frozen<L>,
     /// Its direct entry now.
     pub entry: usize,
     an: Analysis,
@@ -40,7 +44,7 @@ pub(super) struct Splice<L: Lang> {
 
 /// What the translator holds per prototype: swapped while a spliced body is translated.
 struct Unit<'a, L: Lang> {
-    p: &'a Proto<L>,
+    p: &'a Frozen<L>,
     an: Analysis,
     widen: Vec<u32>,
     ints: Vec<u32>,
@@ -48,6 +52,7 @@ struct Unit<'a, L: Lang> {
     frame: V,
     consts: V,
     upvals: V,
+    only: Option<&'a super::super::frozen::Captured<L>>,
     budget: Option<Variable>,
     slots: Variable,
     vars: Vec<[Option<Variable>; 3]>,
@@ -74,42 +79,33 @@ struct Unit<'a, L: Lang> {
 
 impl<'a, L: Lang> Tr<'a, '_, L> {
     /// The prototype to splice in at the call at `pc`, if the site has one that qualifies.
-    pub(super) fn splice_target(&self, pc: usize) -> Option<Splice<L>> {
+    pub(super) fn splice_target(&self, pc: usize) -> Option<Splice<'a, L>> {
         if self.aot || !L::CALL_FEEDBACK || self.outer.is_some() || !splicing() {
             return None;
         }
-        let q = self.p.jit.callee_at::<L>(pc)?;
-        let (len, entry) = (q.code.len(), q.jit.dentry.get());
-        if std::ptr::eq(Rc::as_ptr(&q), self.p)
-            || entry == 0
-            || q.debug.locked()
-            || len > MAX_WORDS
-            || self.spliced + len > MAX_TOTAL
-            || q.max_stack > 256
-        {
+        let q = self.p.jit.callee_at(pc)?;
+        if std::ptr::eq(q, self.p) || self.spliced + q.code.len() > MAX_TOTAL {
             return None;
         }
-        let h = q.jit.hints::<L::Value>(&[], None, self.call_epoch, q.native_requested());
-        let (an, widen, ints, nums) = assumed::<L>(&q, &self.spec, &h).ok()?;
+        let h = q.hints.as_ref()?;
+        let (an, widen, ints, nums) = assumed::<L>(q, &self.spec, h).ok()?;
         if !an.headers.is_empty() {
             return None;
         }
         if crate::bytecode::jit::log_enabled() {
-            eprintln!("[vm-jit] {}@{pc}: callee {} is spliced in", self.p.name, q.name);
+            eprintln!("[vm-jit] {}@{pc}: callee {} is spliced in", &*self.p.name, &*q.name);
         }
-        Some(Splice { q, entry, an, widen, ints, nums, speculate: h.speculate })
+        Some(Splice { q, entry: q.entry, an, widen, ints, nums, speculate: h.speculate })
     }
 
     /// Run `s.q`'s body in place of a call of its code, on the frame the call at `R(a)` pushed:
     /// `jf` is its native frame, `consts` and `upvals` what that frame holds. Every path ends in
     /// a jump to `after` with the word the callee's code would have returned.
-    pub(super) fn splice(&mut self, s: Splice<L>, jf: V, consts: V, upvals: V, a: usize, after: Block) {
+    pub(super) fn splice(&mut self, s: Splice<'a, L>, jf: V, consts: V, upvals: V, a: usize, after: Block) {
         let Splice { q, an, widen, ints, nums, speculate, .. } = s;
         self.spliced += q.code.len();
-        self.inlined.push(Rc::downgrade(&q));
-        // SAFETY: `kept` holds the prototype for as long as the translator lives.
-        let p: &'a Proto<L> = unsafe { &*Rc::as_ptr(&q) };
-        self.kept.push(q);
+        self.inlined.push(q);
+        let p = q;
         let n = p.max_stack as usize;
         let vars = declare_vars(&mut self.fb, &an, &self.spec, n);
         let slots = self.fb.declare_var(PTR);
@@ -129,6 +125,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             frame: jf,
             consts,
             upvals,
+            only: None,
             budget: None,
             slots,
             vars,
@@ -170,6 +167,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         swap(&mut self.frame, &mut u.frame);
         swap(&mut self.consts, &mut u.consts);
         swap(&mut self.upvals, &mut u.upvals);
+        swap(&mut self.only, &mut u.only);
         swap(&mut self.budget, &mut u.budget);
         swap(&mut self.slots, &mut u.slots);
         swap(&mut self.vars, &mut u.vars);

@@ -14,10 +14,10 @@ use crate::version::Fast;
 use lumen_common::fasthash::FastMap;
 
 /// How far from zero a number may be, at least 1. Unknown while 0.
-type Size = u64;
+pub(super) type Size = u64;
 
 /// What one operation adds to another stays below this.
-const SMALL: Size = 1 << 40;
+pub(super) const SMALL: Size = 1 << 40;
 /// Block parameters: they start at a small number and grow by steps of at most [`STEP`], which takes
 /// one loop hours to get past the integers an F64 holds.
 const COUNTER: Size = 1 << 52;
@@ -28,7 +28,7 @@ const NONE: Size = u64::MAX;
 const STEP: Size = 1024;
 
 /// The integer `v` is a constant of.
-fn whole_const(f: &Function, v: Value) -> Option<i64> {
+pub(super) fn whole_const(f: &Function, v: Value) -> Option<i64> {
     if f.value_type(v) != Type::F64 {
         return None;
     }
@@ -71,7 +71,7 @@ fn reach(f: &Function, cfg: &Cfg, v: Value, depth: u32) -> Size {
 }
 
 /// The I64 or I32 that `i` converts, and whether as an unsigned number, when all it can be is exact.
-fn leaf(f: &Function, cfg: &Cfg, i: Inst) -> Option<(Value, bool, Size)> {
+pub(super) fn leaf(f: &Function, cfg: &Cfg, i: Inst) -> Option<(Value, bool, Size)> {
     match *f.inst(i) {
         InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } => match f.value_type(arg) {
             Type::I32 => Some((arg, false, 1 << 31)),
@@ -124,7 +124,7 @@ fn result_size(f: &Function, cfg: &Cfg, i: Inst, of: &dyn Fn(Value) -> Size) -> 
 
 /// Of a comparison that tells whether an F64 is an integer: the F64, and whether the comparison
 /// holds when it is one.
-fn whole_test(f: &Function, i: Inst) -> Option<(Value, bool)> {
+pub(super) fn whole_test(f: &Function, i: Inst) -> Option<(Value, bool)> {
     let InstData::FloatCmp { cc, args } = *f.inst(i) else { return None };
     let holds = match cc {
         FloatCC::Eq => true,
@@ -140,6 +140,18 @@ fn whole_test(f: &Function, i: Inst) -> Option<(Value, bool)> {
     };
     let [a, b] = args.map(|v| f.resolve(v));
     [(a, b), (b, a)].into_iter().find(|&(back, x)| made(back, ConvOp::FromSint).and_then(|n| made(n, ConvOp::ToSintAny)) == Some(x)).map(|(_, x)| (x, holds))
+}
+
+/// The I32 of a [`whole_test`] that also tells whether the number is one.
+fn narrow_test(f: &Function, i: Inst) -> Option<Value> {
+    let InstData::FloatCmp { args, .. } = *f.inst(i) else { return None };
+    args.iter().find_map(|&back| match f.values[f.resolve(back).index()].def {
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::Convert { op: ConvOp::FromSint, arg, .. } => Some(f.resolve(arg)).filter(|&n| f.value_type(n) == Type::I32),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// Whether an integer compares with `y` as with the I64 this gives.
@@ -411,6 +423,8 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
         }
     }
     let mut swap: Vec<(Value, Value)> = Vec::new();
+    // Conversions to an I32, which their tests say are exact.
+    let mut narrowed: Vec<(Inst, Value)> = Vec::new();
     let mut tests: Vec<(usize, Vec<Value>)> = Vec::new();
     let mut bounded: FastMap<(Value, FloatCC), Value> = FastMap::default();
     for &b in &rpo {
@@ -491,13 +505,23 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                     swap.push((f.results(i)[0], s));
                     continue;
                 }
+                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint, to: Type::I32, arg } if is(arg) => {
+                    narrowed.push((i, int(f, &mut constants, &mut put, arg).expect("an integer")));
+                }
                 InstData::Convert { op: ConvOp::ToJsInt32, arg, .. } if is(arg) => {
                     let arg = int(f, &mut constants, &mut put, arg).expect("an integer");
                     f.insts[i.index()] = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg };
                 }
                 InstData::FloatCmp { cc, args: [a, c] } => {
-                    if let Some((_, holds)) = whole_test(f, i).filter(|t| is(t.0)) {
-                        f.insts[i.index()] = InstData::Iconst { ty: Type::I32, imm: i64::from(holds) };
+                    if let Some((x, holds)) = whole_test(f, i).filter(|t| is(t.0)) {
+                        f.insts[i.index()] = match narrow_test(f, i).filter(|_| sizes[x.index()] >= 1 << 31) {
+                            Some(n) => {
+                                let x = int(f, &mut constants, &mut put, x).expect("an integer");
+                                let n = put(f, InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg: n });
+                                InstData::IntCmp { cc: if holds { IntCC::Eq } else { IntCC::Ne }, args: [n, x] }
+                            }
+                            None => InstData::Iconst { ty: Type::I32, imm: i64::from(holds) },
+                        };
                     } else if whole(a) || whole(c) {
                         let known = |f: &Function, v: Value| is(v) || whole_const(f, v).is_some() || whole(v) && matches!(f.values[v.index()].def, ValueDef::Result(i, 0) if leaf(f, cfg, i).is_some());
                         let side = [(a, c, cc), (c, a, swapped(cc))].into_iter().find(|&(x, y, _)| whole(x) && known(f, x) && fixed(f, y, b));
@@ -530,7 +554,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                 }
                 _ if data.is_terminator() => {
                     let mut new = data;
-                    let mut slots: Vec<(Block, Vec<Value>)> = new.successors().iter().map(|c| (c.block, c.args.clone())).collect();
+                    let mut slots: Vec<(Block, ValueList)> = new.successors().iter().map(|c| (c.block, c.args.clone())).collect();
                     for (to, args) in &mut slots {
                         for &k in &added[to.index()] {
                             let a = args[k];
@@ -593,28 +617,99 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
         added[b.index()].iter().for_each(|&k| drop[k] = true);
         remove_params(f, b, &drop, incoming.of(b));
     }
+    for (i, arg) in narrowed {
+        f.insts[i.index()] = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg };
+    }
     for (from, to) in swap {
         f.replace_uses(from, to);
     }
     constants.insert(f);
     f.resolve_aliases();
     for ((d, all), past) in tests.into_iter().zip(past) {
-        let Door { from, fail, .. } = &doors[d];
-        let enter = f.blocks[from.index()].insts.pop().expect("a block ends in a branch");
-        let mut every = all[0];
-        for &ok in &all[1..] {
-            let and = f.make_inst(InstData::Binary { op: BinaryOp::Band, args: [every, ok] });
-            f.blocks[from.index()].insts.push(and);
-            every = f.results(and)[0];
-        }
-        let next = f.create_block();
-        let args = past.iter().map(|&a| f.resolve(a)).collect();
-        let br = f.make_inst(InstData::Brif { cond: every, then: BlockCall { block: next, args: vec![] }, else_: BlockCall { block: *fail, args } });
-        f.blocks[from.index()].insts.push(br);
-        f.blocks[next.index()].insts.push(enter);
-        let at = f.layout.iter().position(|b| b == from).map_or(f.layout.len(), |k| k + 1);
-        f.layout.insert(at, next);
+        test_door(f, &doors[d], &all, &past);
         *cfg_slot = None;
     }
     true
+}
+
+/// How far from zero a counter starts in the fast copy of a loop that computes other numbers from it.
+const START: Size = 1 << 24;
+
+/// Test on the way into the fast copies of loops that their counters start near zero where a sum or
+/// a product with another number is computed from one: that is known to be exact then.
+pub(crate) fn bound_starts(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies: &[Fast]) -> bool {
+    f.resolve_aliases();
+    let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(f));
+    let doors = doors(f, cfg, copies);
+    if doors.is_empty() {
+        return false;
+    }
+    let mut computed = vec![false; f.values.len()];
+    for &i in cfg.rpo.iter().filter(|b| !f.blocks[b.index()].cold).flat_map(|b| &f.blocks[b.index()].insts) {
+        let InstData::Binary { op: op @ (BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul), args: [a, b] } = *f.inst(i) else { continue };
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some(n) = f.i64_source(x).filter(|_| op == BinaryOp::Fmul || const_of(f, y).is_none()) {
+                computed[n.index()] = true;
+            }
+        }
+    }
+    let mut constants = Constants::default();
+    let mut tests: Vec<(usize, Vec<Value>)> = Vec::new();
+    for (d, door) in doors.iter().enumerate() {
+        let enter = f.terminator(door.from).expect("a block ends in a branch");
+        let starts = f.inst(enter).successors()[0].args.clone();
+        let all: Vec<Value> = f.blocks[door.header.index()]
+            .params
+            .iter()
+            .zip(starts)
+            .filter(|&(&p, a)| f.value_type(p) == Type::I64 && computed[p.index()] && const_of(f, a).is_none() && reach(f, cfg, a, 3) > START)
+            .map(|(_, a)| f.resolve(a))
+            .collect();
+        if all.is_empty() {
+            continue;
+        }
+        let near = all
+            .into_iter()
+            .map(|a| {
+                let (up, most) = (constants.get(f, Type::I64, START), constants.get(f, Type::I64, 2 * START));
+                let put = |f: &mut Function, data: InstData| {
+                    let i = f.make_inst(data);
+                    let insts = &mut f.blocks[door.from.index()].insts;
+                    insts.insert(insts.len() - 1, i);
+                    f.results(i)[0]
+                };
+                let above = put(f, InstData::Binary { op: BinaryOp::Iadd, args: [a, up] });
+                put(f, InstData::IntCmp { cc: IntCC::Ule, args: [above, most] })
+            })
+            .collect();
+        tests.push((d, near));
+    }
+    if tests.is_empty() {
+        return false;
+    }
+    constants.insert(f);
+    for (d, near) in tests {
+        test_door(f, &doors[d], &near, &doors[d].past);
+    }
+    *cfg_slot = None;
+    true
+}
+
+/// Take the way of `door` only when `all` hold; `past` is what the other one takes.
+fn test_door(f: &mut Function, door: &Door, all: &[Value], past: &[Value]) {
+    let Door { from, fail, .. } = door;
+    let enter = f.blocks[from.index()].insts.pop().expect("a block ends in a branch");
+    let mut every = all[0];
+    for &ok in &all[1..] {
+        let and = f.make_inst(InstData::Binary { op: BinaryOp::Band, args: [every, ok] });
+        f.blocks[from.index()].insts.push(and);
+        every = f.results(and)[0];
+    }
+    let next = f.create_block();
+    let args = past.iter().map(|&a| f.resolve(a)).collect();
+    let br = f.make_inst(InstData::Brif { cond: every, then: BlockCall { block: next, args: ValueList::new() }, else_: BlockCall { block: *fail, args } });
+    f.blocks[from.index()].insts.push(br);
+    f.blocks[next.index()].insts.push(enter);
+    let at = f.layout.iter().position(|b| b == from).map_or(f.layout.len(), |k| k + 1);
+    f.layout.insert(at, next);
 }

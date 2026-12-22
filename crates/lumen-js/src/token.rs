@@ -209,6 +209,8 @@ pub enum Tok {
     Keyword(Keyword),
     /// A punctuator.
     Punct(Punct),
+    /// A large literal of constants, by its spelling (see `lexer::data`).
+    Data(Packed<std::sync::Arc<String>>),
     /// A regular-expression literal: `/body/flags`.
     Regex(Packed<Box<RegexTok>>),
     /// Stands for the tokens between the `{` and `}` of a `function` body that was lexed but not

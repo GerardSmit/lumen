@@ -30,10 +30,7 @@ fn thrown(toy: &mut Toy, f: &Value, args: &[Value]) -> Value {
 /// A closure over `proto` whose upvalue 0 is a cell holding the closure itself.
 fn recursive(toy: &mut Toy, proto: Rc<Proto<Toy>>) -> Value {
     let cell = toy.new_cell(Value::Nil);
-    let f = Value::Func(Rc::new(Closure {
-        proto,
-        upvals: Box::new([cell.clone()]),
-    }));
+    let f = Value::Func(Rc::new(Closure::new(proto, Box::new([cell.clone()]))));
     Toy::cell_set(&cell, f.clone());
     f
 }

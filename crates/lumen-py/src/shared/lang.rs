@@ -38,12 +38,27 @@ pub(super) fn int_bits(k: u8, x: i64, y: i64) -> Option<i64> {
     })
 }
 
-/// Per-site inline-cache state (unused cells stay empty).
+/// Per-site inline-cache state: words that native code reads by their number.
 #[derive(Clone, Copy, Default)]
-pub struct PyIc(pub u64);
+#[repr(transparent)]
+pub struct PyIc([u64; 4]);
+
+impl PyIc {
+    /// Word `k` of the state in `ic`.
+    #[inline(always)]
+    pub fn word(ic: &Cell<PyIc>, k: usize) -> &Cell<u64> {
+        // SAFETY: a `Cell` lies in memory like what it holds.
+        let words: &Cell<[u64; 4]> = unsafe { &*std::ptr::from_ref(ic).cast() };
+        &words.as_array_of_cells()[k]
+    }
+}
 
 impl IcSlot for PyIc {
-    const EMPTY: Self = PyIc(0);
+    const EMPTY: Self = PyIc([0; 4]);
+
+    fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
 }
 
 type Th = Thread<Interp>;

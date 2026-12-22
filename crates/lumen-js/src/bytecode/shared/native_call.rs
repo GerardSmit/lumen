@@ -52,7 +52,11 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     if simple {
         w |= SITE_FAST | (chunk.n_params as u64) << SITE_PARAMS_SHIFT | (chunk.n_slots as u64) << SITE_SLOTS_SHIFT;
     }
-    let plain_call = caller.data.call_site(pc).is_some_and(|p| !matches!(caller.data.chunk().ops[p], crate::bytecode::Op::New(_)));
+    let plain_call = match caller.data.call_site(pc) {
+        Some(p) => !matches!(caller.data.chunk().ops[p], crate::bytecode::Op::New(_)),
+        // Reading a field calls its getter.
+        None => caller.insn(pc).and_then(|i| i.op()) == Some(lumen_vm::bytecode::Op::GetField),
+    };
     if !plain_call {
         w |= SITE_NEW;
     }
@@ -201,20 +205,19 @@ pub(super) unsafe fn enter_quick(
     if u.body.is_none() && !construct && i.class_info.contains_key(&fn_ptr) {
         return false;
     }
-    let chunk = data.chunk();
     let call = Entry {
         env: Rc::as_ptr(&u.env),
-        chunk,
+        chunk: data.chunk,
         fn_ptr,
         site: match caller {
             Some((code, pc)) => code.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32),
             None => i.cur_site,
         },
-        np: chunk.n_params,
-        ns: chunk.n_slots,
+        np: data.params as usize,
+        ns: data.slots as usize,
         strict: flags & FN_STRICT != 0,
         arrow: flags & FN_ARROW != 0,
-        this: chunk.uses_this(),
+        this: data.this,
         construct,
     };
     enter(i, call, regs, nargs)

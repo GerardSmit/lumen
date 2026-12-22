@@ -37,6 +37,7 @@ pub mod native;
 pub mod native_heap;
 #[cfg(feature = "net")]
 pub mod net;
+pub mod parallel;
 pub mod poll;
 pub mod posix;
 pub mod proc;

@@ -4,7 +4,7 @@
 
 use crate::builtins::same_value_zero;
 use crate::fasthash::FxHasher;
-use crate::value::{Gc, PackedValue, Value};
+use crate::value::{Gc, JsPacked, PackedValue, Value};
 use lumen_vm::table::OrderedMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -34,6 +34,8 @@ impl CollectionKind {
 trait Payload: Sized {
     fn new(value: Value) -> Self;
     fn set(&mut self, value: Value);
+    /// Whether replacing it releases something.
+    fn holds_handle(&self) -> bool;
     fn value<'a>(key: &'a PackedValue, payload: &'a Self) -> &'a PackedValue;
 }
 
@@ -44,6 +46,9 @@ impl Payload for PackedValue {
     fn set(&mut self, value: Value) {
         *self = PackedValue::pack(value);
     }
+    fn holds_handle(&self) -> bool {
+        self.needs_drop()
+    }
     fn value<'a>(_: &'a PackedValue, payload: &'a Self) -> &'a PackedValue {
         payload
     }
@@ -52,6 +57,9 @@ impl Payload for PackedValue {
 impl Payload for () {
     fn new(_: Value) -> Self {}
     fn set(&mut self, _: Value) {}
+    fn holds_handle(&self) -> bool {
+        false
+    }
     fn value<'a>(key: &'a PackedValue, _: &'a Self) -> &'a PackedValue {
         key
     }
@@ -111,6 +119,31 @@ impl<P: Payload> Table<P> {
         }
     }
 
+    /// [`Self::insert`] of copies, unless that would release something: false then, with nothing
+    /// changed.
+    fn put(&mut self, key: &Value, value: &Value) -> bool {
+        let (hash, bits) = (key_hash(key), canonical_bits(key));
+        match self.0.find_or_vacant(hash, |stored| same_key(stored, bits, key)) {
+            Ok(pos) => match self.0.val_mut(pos) {
+                Some(payload) if payload.holds_handle() => return false,
+                Some(payload) => payload.set(value.clone()),
+                None => {}
+            },
+            Err(vacant) => {
+                self.0.insert_vacant(vacant, hash, PackedValue::pack(key.clone()), P::new(value.clone()));
+            }
+        }
+        true
+    }
+
+    /// The word of the value at the key of the word `key`.
+    #[inline(always)]
+    fn word_at(&self, key: &PackedValue) -> Option<u64> {
+        let (hash, bits) = word_hash(key)?;
+        let entry = self.0.find_entry(hash, |stored| stored.bits() == bits)?;
+        Some(P::value(&entry.key, &entry.val).bits())
+    }
+
     fn remove(&mut self, key: &Value) -> bool {
         let bits = canonical_bits(key);
         let Some(entry) = self
@@ -151,6 +184,49 @@ macro_rules! table {
             Store::Keys($table) => $body,
         }
     };
+}
+
+/// A [`CollectionData`] of its own that never moves.
+pub(crate) struct Entries(std::ptr::NonNull<CollectionData>);
+
+impl Entries {
+    pub(crate) fn at(&self) -> std::ptr::NonNull<CollectionData> {
+        self.0
+    }
+}
+
+impl From<CollectionData> for Entries {
+    fn from(data: CollectionData) -> Self {
+        Self(std::ptr::NonNull::from(Box::leak(Box::new(data))))
+    }
+}
+
+impl Default for Entries {
+    fn default() -> Self {
+        CollectionData::default().into()
+    }
+}
+
+impl std::ops::Deref for Entries {
+    type Target = CollectionData;
+    fn deref(&self) -> &CollectionData {
+        // SAFETY: it is this one's until the drop below.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl std::ops::DerefMut for Entries {
+    fn deref_mut(&mut self) -> &mut CollectionData {
+        // SAFETY: as above.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for Entries {
+    fn drop(&mut self) {
+        // SAFETY: it came from a box.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
 }
 
 pub(crate) struct CollectionData {
@@ -219,6 +295,28 @@ impl CollectionData {
         table!(&self.store, t => t.lookup(key).map(PackedValue::unpack))
     }
 
+    /// The word of the value at the key of the word `key`, which the entry keeps (the key itself in
+    /// a Set).
+    #[inline(always)]
+    pub(crate) fn word_at(&self, key: &PackedValue) -> Option<u64> {
+        if simple_key(key) {
+            return table!(&self.store, t => t.word_at(key));
+        }
+        let key = key.get();
+        table!(&self.store, t => t.lookup(&key).map(PackedValue::bits))
+    }
+
+    /// [`Self::insert`] of copies, for a Set only `key`, unless that would release something: false
+    /// then, with nothing changed.
+    pub(crate) fn put(&mut self, key: &Value, value: &Value) -> bool {
+        let key = match key {
+            Value::Num(n) if *n == 0.0 => &Value::Num(0.0),
+            Value::Empty => return false,
+            other => other,
+        };
+        table!(&mut self.store, t => t.put(key, value))
+    }
+
     pub(crate) fn contains(&self, key: &Value) -> bool {
         table!(&self.store, t => t.find(key).is_some())
     }
@@ -285,6 +383,49 @@ fn str_key_hash(cached: u32) -> u64 {
     u64::from(cached).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// Whether [`word_hash`] knows the word `key`.
+#[inline(always)]
+fn simple_key(key: &PackedValue) -> bool {
+    key.as_num().is_some() || key.obj_ptr().is_some()
+}
+
+/// The hash of the number or object `key` and the one word that a stored key equal to it has.
+#[inline(always)]
+fn word_hash(key: &PackedValue) -> Option<(u64, u64)> {
+    match (key.as_num(), key.obj_ptr()) {
+        (Some(n), _) => Some((number_hash(n), lumen_vm::value::number_key(n))),
+        (_, Some(o)) => Some((address_hash(o as usize), key.bits())),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn number_hash(n: f64) -> u64 {
+    let mut hash = FxHasher::default();
+    let bits = if n.is_nan() {
+        f64::NAN.to_bits()
+    } else if n == 0.0 {
+        0
+    } else {
+        n.to_bits()
+    };
+    hash.write_u64(bits);
+    let index = n as u32;
+    if n >= 0.0 && f64::from(index) == n {
+        // Nearby integers land in nearby index slots (cache locality for ids and counters); the
+        // seeded upper half still diverges every longer probe sequence.
+        return hash.finish() & !0xFFFF_FFFF | u64::from(index);
+    }
+    hash.finish()
+}
+
+#[inline(always)]
+fn address_hash(at: usize) -> u64 {
+    let mut hash = FxHasher::default();
+    hash.write_usize(at);
+    hash.finish()
+}
+
 fn key_hash(key: &Value) -> u64 {
     if let Value::Str(v) = key {
         return str_key_hash(v.cached_hash());
@@ -294,23 +435,8 @@ fn key_hash(key: &Value) -> u64 {
     let mut hash = FxHasher::default();
     match key {
         Value::Str(_) => unreachable!(),
-        Value::Num(n) => {
-            let bits = if n.is_nan() {
-                f64::NAN.to_bits()
-            } else if *n == 0.0 {
-                0
-            } else {
-                n.to_bits()
-            };
-            hash.write_u64(bits);
-            let index = *n as u32;
-            if *n >= 0.0 && f64::from(index) == *n {
-                // Nearby integers land in nearby index slots (cache locality for ids and
-                // counters); the seeded upper half still diverges every longer probe sequence.
-                return hash.finish() & !0xFFFF_FFFF | u64::from(index);
-            }
-        }
-        Value::Obj(v) => hash.write_usize(Gc::as_ptr(v) as usize),
+        Value::Num(n) => return number_hash(*n),
+        Value::Obj(v) => return address_hash(Gc::as_ptr(v) as usize),
         Value::Sym(v) => hash.write_usize(Rc::as_ptr(v) as usize),
         Value::Bool(v) => hash.write_u64(*v as u64),
         Value::BigInt(v) => v.hash(&mut hash),

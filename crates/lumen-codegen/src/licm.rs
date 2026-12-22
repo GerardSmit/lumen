@@ -74,7 +74,7 @@ fn make_preheader(func: &mut Function, cfg: &Cfg, h: Block, in_loop: impl Fn(Blo
     let jump = func.make_inst(InstData::Jump {
         dest: BlockCall {
             block: h,
-            args: params,
+            args: params.into(),
         },
     });
     func.blocks[ph.index()].insts.push(jump);

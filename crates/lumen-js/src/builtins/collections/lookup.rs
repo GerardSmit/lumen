@@ -1,7 +1,7 @@
 //! Borrowed collection reads behind the native Map/Set lookup methods.
 use crate::builtins::collection_data::CollectionKind;
 use crate::interpreter::Interp;
-use crate::value::{Gc, NativeFn, Value};
+use crate::value::{NativeFn, Value};
 
 pub(crate) const MAP_GET: u8 = 0;
 pub(crate) const MAP_HAS: u8 = 1;
@@ -27,7 +27,7 @@ pub(crate) fn number(f: NativeFn) -> Option<u8> {
 }
 
 /// The collection a method reads, and whether it gives the value of the entry or whether there is one.
-const fn reads(id: u8) -> (CollectionKind, bool) {
+pub(super) const fn reads(id: u8) -> (CollectionKind, bool) {
     match id {
         MAP_GET => (CollectionKind::Map, true),
         MAP_HAS => (CollectionKind::Map, false),
@@ -41,7 +41,7 @@ const fn reads(id: u8) -> (CollectionKind, bool) {
 #[inline]
 pub(super) fn read(i: &Interp, this: &Value, key: &Value, id: u8) -> Option<Value> {
     let object = this.as_obj()?;
-    let entries = i.map_data.get(&(Gc::as_ptr(object) as usize))?;
+    let entries = i.entries_of(object)?;
     let (kind, value) = reads(id);
     if entries.kind() != kind {
         return None;

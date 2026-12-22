@@ -508,8 +508,8 @@ fn follow(f: &mut Function, cfg: &Cfg, lp: &Loop, copy: &Fast, constants: &mut C
         let next = f.create_block();
         let br = f.make_inst(InstData::Brif {
             cond: all.expect("there is a test"),
-            then: BlockCall { block: next, args: vec![] },
-            else_: BlockCall { block: copy.fail, args: past.expect("only a counter with a way past it needs a test") },
+            then: BlockCall { block: next, args: ValueList::new() },
+            else_: BlockCall { block: copy.fail, args: past.expect("only a counter with a way past it needs a test").into() },
         });
         f.blocks[ph.index()].insts.push(br);
         f.blocks[next.index()].insts.push(enter);

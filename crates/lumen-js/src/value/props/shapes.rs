@@ -9,6 +9,15 @@ pub(super) use lumen_vm::table::shapes::{OWNED_THRESHOLD, SHAPE_EMPTY};
 /// its object is ordinary (`Exotic::None`, `Object::ic_plain`) and that every named entry is a
 /// writable data property of its own. Once set it stays.
 pub(crate) use lumen_vm::table::shapes::SHAPE_FLAG as SHAPE_ODD;
+/// The shape id of a typed array without a named property of its own. No shape in the table has it. It
+/// says nothing of the names a typed array answers itself (see [`answers`]).
+pub(crate) const SHAPE_VIEW: u32 = SHAPE_ODD - 1;
+
+/// Whether a typed array may answer `name` itself, without a property of that name.
+pub(crate) fn answers(name: &str) -> bool {
+    matches!(name, "Infinity" | "NaN" | "length" | "byteLength" | "byteOffset" | "buffer")
+        || name.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || matches!(b, b'-' | 0))
+}
 pub use lumen_vm::table::ShapeTableCensus;
 
 /// `Shape::special` index of the `length` key's slot (read by compiled code).
@@ -160,6 +169,13 @@ pub(super) fn find_for_insert(shape: &Shape, key: &str) -> Option<u32> {
 /// [`lumen_vm::table::shapes::MAX_TRANSITIONS`]) and the object should detach to an owned shape.
 pub(super) fn shape_transition(parent: Option<&Rc<Shape>>, key: &str) -> Option<Rc<Shape>> {
     with_shapes(|t| t.tree.transition_from(parent, key))
+}
+
+/// The child of the shared shape `parent` by `key`, which it lacks then, when that is known without a
+/// search (see [`lumen_vm::table::ShapeTable::step`]).
+#[inline]
+pub(super) fn shape_step(parent: u32, key: &str) -> Option<Rc<Shape>> {
+    with_shapes(|t| t.tree.step(parent, key).cloned())
 }
 
 /// The shape of the keys of `from` without the one at `slot` (see

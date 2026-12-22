@@ -6,8 +6,12 @@
 //!   each use, so they never hold a register across a loop;
 //! - a compare whose only use is a `brif`/`select`/`trap_if` in the same block is emitted right
 //!   before it and feeds `jcc`/`cmov` directly from the flags;
-//! - an `iadd` whose only use is a load or store address folds into the address mode;
-//! - `uext` is free: I32 values are always kept zero-extended in their 64-bit register.
+//! - an `iadd` used as a load or store address folds into the address mode, with a shift by up to
+//!   three as its scale;
+//! - a load used once becomes the memory operand of a compare, a test, arithmetic or a conversion;
+//! - an `iand` that is only compared with 0 becomes a `test`, and one with 255 a byte compare;
+//! - `uext` is free: I32 values are always kept zero-extended in their 64-bit register. `wrap` is
+//!   free too where only the low half of the register is read.
 
 use super::inst::*;
 use super::regs::*;
@@ -16,6 +20,7 @@ use crate::cfg::Cfg;
 use crate::eval;
 use crate::ir::*;
 use crate::machinst::*;
+use lumen_common::fasthash::FastMap;
 
 pub struct Lowered {
     pub vcode: VCode<MInst>,
@@ -106,10 +111,17 @@ struct Lower<'a> {
     feat: &'a Features,
     vc: VCode<MInst>,
     vregs: Vec<Option<VReg>>,
-    /// `uext` results map to their operand.
+    /// `uext` results map to their operand, as do `wrap` results of which only the low half of the
+    /// register is read.
     alias: Vec<Value>,
-    /// Instructions emitted at their single user instead of at their definition.
+    /// Values that are not computed where they are defined, but by what uses them.
     sunk: Vec<bool>,
+    /// Sums of a value and another one shifted left: the two values and the distance.
+    scaled: FastMap<Value, (Value, Value, u8)>,
+    /// The first instruction of the block that is lowered.
+    block_start: usize,
+    /// The conditions of the branches on several, by what they are combined in.
+    chains: FastMap<Value, Chain>,
     bmap: Vec<usize>,
     outgoing: u32,
     has_traps: bool,
@@ -137,13 +149,42 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
     let mut uses = vec![0u32; nv];
     let mut user: Vec<Option<Inst>> = vec![None; nv];
     let mut inst_block: Vec<Option<Block>> = vec![None; f.insts.len()];
+    // The uses as an address, and those that read only the low half of the register.
+    let mut addressed = vec![0u32; nv];
+    let mut halved = vec![0u32; nv];
+    // The depth of the innermost loop with a use.
+    let mut depth = vec![0u32; nv];
+    // How many instructions of its block before each one a load may not be moved past.
+    let mut barriers = vec![0u32; f.insts.len()];
     for &b in &cfg.rpo {
+        let mut before = 0;
         for &i in &f.blocks[b.index()].insts {
             inst_block[i.index()] = Some(b);
-            f.inst(i).for_each_arg(|a| {
+            barriers[i.index()] = before;
+            let data = f.inst(i);
+            data.for_each_arg(|a| {
                 uses[a.index()] += 1;
                 user[a.index()] = Some(i);
+                depth[a.index()] = depth[a.index()].max(cfg.loop_depth[b.index()]);
             });
+            let narrow = |v: Value| f.value_type(v) == Type::I32;
+            match *data {
+                InstData::Load { addr, .. } | InstData::Prefetch { addr, .. } => addressed[addr.index()] += 1,
+                InstData::Store { addr, value, .. } => {
+                    addressed[addr.index()] += 1;
+                    halved[value.index()] += u32::from(narrow(value));
+                    before += 1;
+                }
+                InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Trap { .. } => before += 1,
+                InstData::TrapIf { .. } => before += 1,
+                InstData::Binary { op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem, .. } => {}
+                InstData::IntCmp { args, .. } | InstData::Binary { args, .. } if narrow(args[0]) => {
+                    args.iter().for_each(|a| halved[a.index()] += 1);
+                }
+                InstData::Convert { op: ConvOp::Sext | ConvOp::FromSint, arg, .. } if narrow(arg) => halved[arg.index()] += 1,
+                InstData::Brif { cond, .. } | InstData::Select { cond, .. } => halved[cond.index()] += 1,
+                _ => {}
+            }
             if let InstData::Convert {
                 op: ConvOp::Uext,
                 arg,
@@ -152,6 +193,18 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             {
                 let r = f.results(i)[0];
                 alias[r.index()] = alias[arg.index()];
+            }
+        }
+    }
+    let constant = |v: Value| crate::opt::const_of(f, v);
+    let fits = |v: Value| constant(v).is_some_and(|c| f.value_type(v) == Type::I32 || i32::try_from(c as i64).is_ok());
+    for &b in &cfg.rpo {
+        for &i in &f.blocks[b.index()].insts {
+            if let InstData::Convert { op: ConvOp::Wrap, arg, .. } = *f.inst(i) {
+                let r = f.results(i)[0].index();
+                if uses[r] == halved[r] && constant(arg).is_none() {
+                    alias[r] = alias[arg.index()];
+                }
             }
         }
     }
@@ -179,38 +232,95 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             }
         }
     }
+    // A sum with a value shifted by up to three is one address, and so needs no shift, when sums are
+    // all that the shifted value is for.
+    let shifted = |v: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::Binary { op: BinaryOp::Ishl, args: [x, n] } if f.value_type(v) == Type::I64 => {
+                constant(n).filter(|n| (1..=3).contains(n) && constant(x).is_none()).map(|n| (x, n as u8))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut scaled: FastMap<Value, (Value, Value, u8)> = FastMap::default();
+    let mut sums: Vec<(Value, Value, Value)> = Vec::new();
+    let mut summed = vec![0u32; nv];
+    for &b in &cfg.rpo {
+        for &i in &f.blocks[b.index()].insts {
+            let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(i) else { continue };
+            let r = f.results(i)[0];
+            if f.value_type(r) != Type::I64 || constant(x).is_some() || constant(y).is_some() {
+                continue;
+            }
+            if let Some((of, other)) = [(y, x), (x, y)].into_iter().find(|&(v, _)| shifted(v).is_some()) {
+                summed[of.index()] += 1;
+                sums.push((r, other, of));
+            }
+        }
+    }
+    for (r, other, of) in sums {
+        let (x, n) = shifted(of).expect("a shifted value");
+        if summed[of.index()] == uses[of.index()] {
+            sunk[of.index()] = true;
+            scaled.insert(r, (other, x, n));
+        }
+    }
+    drop(summed);
+    let small = |v: Value| constant(v).is_some_and(|c| (-(1i64 << 30)..1 << 30).contains(&(c as i64)));
+    let single = |v: Value, b: Block| uses[v.index()] == 1 && user[v.index()].is_some_and(|u| inst_block[u.index()] == Some(b));
     for &b in &cfg.rpo {
         for &i in &f.blocks[b.index()].insts {
             let [r] = f.results(i) else { continue };
             let Some(u) = user[r.index()] else { continue };
-            if uses[r.index()] != 1 || inst_block[u.index()] != Some(b) {
-                continue;
-            }
-            let ok = match f.inst(i) {
-                InstData::IntCmp { .. } | InstData::FloatCmp { .. } => matches!(f.inst(u),
-                    InstData::Brif { cond, .. } | InstData::Select { cond, .. }
-                        | InstData::TrapIf { cond, .. } if cond == r),
-                InstData::Binary {
-                    op: BinaryOp::Iadd, ..
-                } => {
-                    f.value_type(*r) == Type::I64
+            sunk[r.index()] |= match *f.inst(i) {
+                InstData::IntCmp { .. } | InstData::FloatCmp { .. } => {
+                    single(*r, b)
                         && matches!(f.inst(u),
-                            InstData::Load { addr, .. } | InstData::Store { addr, .. } if addr == r)
+                            InstData::Brif { cond, .. } | InstData::Select { cond, .. } | InstData::TrapIf { cond, .. } if cond == r)
+                }
+                // An address is computed by each load and store that uses it, unless that keeps
+                // values for it that nothing else needs.
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }
+                    if f.value_type(*r) == Type::I64 && addressed[r.index()] == uses[r.index()] =>
+                {
+                    let [x, y] = scaled.get(r).map_or([x, y], |s| [s.0, s.1]);
+                    let kept = |v: Value| uses[v.index()] > 1;
+                    let near = depth[r.index()] <= cfg.loop_depth[b.index()];
+                    single(*r, b) || (uses[r.index()] <= 4 && (small(x) || small(y) || near && kept(x) && kept(y)))
                 }
                 _ => false,
             };
-            sunk[r.index()] = ok;
         }
     }
-    // A branch on `a | b` or `a & b` of two compares tests and branches twice instead of
-    // materializing both (see the `Brif` lowering).
+    // A branch on `a | b` or `a & b` with compares tests and branches for each instead of
+    // materializing them (see the `Brif` lowering).
+    let mut chains: FastMap<Value, Chain> = FastMap::default();
     for &b in &cfg.rpo {
         let Some(t) = f.terminator(b) else { continue };
         let InstData::Brif { cond, .. } = *f.inst(t) else { continue };
-        if let Some([x, y]) = two_compares(f, cond, &uses, &inst_block, b) {
-            sunk[cond.index()] = true;
-            sunk[x.index()] = true;
-            sunk[y.index()] = true;
+        if let Some((chain, gone)) = conditions(f, cond, &uses, &inst_block, b) {
+            gone.into_iter().for_each(|v| sunk[v.index()] = true);
+            chains.insert(cond, chain);
+        }
+    }
+    // What `a & b` is does not matter where only whether it is 0 does, or how a low byte compares.
+    for &b in &cfg.rpo {
+        for &i in &f.blocks[b.index()].insts {
+            let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = *f.inst(i) else { continue };
+            let r = f.results(i)[0];
+            if sunk[r.index()] || !single(r, b) || constant(x).is_some() {
+                continue;
+            }
+            sunk[r.index()] = match *f.inst(user[r.index()].expect("a user")) {
+                InstData::IntCmp { cc, args: [a, k] } if a == r => match constant(k) {
+                    Some(0) if matches!(cc, IntCC::Eq | IntCC::Ne) => true,
+                    Some(k) => k <= 0xff && constant(y) == Some(0xff),
+                    None => false,
+                },
+                InstData::Brif { cond, .. } | InstData::Select { cond, .. } | InstData::TrapIf { cond, .. } => cond == r,
+                _ => false,
+            };
         }
     }
     // `((k >> s) & 1) ==/!= 0` feeding a sunk compare becomes `bt k, s` (see `bit_test`).
@@ -225,6 +335,82 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
                 sunk[shift.index()] = true;
             }
         }
+    }
+    // A load for one instruction of its block is that one's operand, when nothing between them
+    // writes. An instruction has one such operand, and its address no index when a register is the
+    // other.
+    let mut loads: Vec<Value> = Vec::new();
+    let mut taken = vec![false; f.insts.len()];
+    for &b in &cfg.rpo {
+        for &i in &f.blocks[b.index()].insts {
+            let InstData::Load { kind, addr, .. } = *f.inst(i) else { continue };
+            let r = f.results(i)[0];
+            if !single(r, b) {
+                continue;
+            }
+            let u = user[r.index()].expect("a user");
+            let mut at = u;
+            while let [v] = f.results(at) {
+                match user[v.index()] {
+                    Some(next) if sunk[v.index()] && inst_block[next.index()] == Some(b) => at = next,
+                    _ => break,
+                }
+            }
+            if barriers[at.index()] != barriers[i.index()] || taken[u.index()] {
+                continue;
+            }
+            let plain = !sunk[addr.index()]
+                || matches!(f.values[addr.index()].def, ValueDef::Result(a, 0)
+                    if matches!(*f.inst(a), InstData::Binary { args: [x, y], .. } if small(x) || small(y)));
+            let whole = matches!(kind, MemKind::I32 | MemKind::I64);
+            let real = matches!(kind, MemKind::F32 | MemKind::F64);
+            let into = f.results(u).first().copied();
+            let ok = match *f.inst(u) {
+                InstData::IntCmp { args: [x, y], .. } if x != y => {
+                    let other = if x == r { y } else { x };
+                    match kind {
+                        MemKind::I32U8 => constant(other).is_some_and(|k| k <= 0xff),
+                        _ => whole && (fits(other) || (constant(other).is_none() && plain && !sunk[other.index()])),
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Band, args: [x, y] } if into.is_some_and(|v| sunk[v.index()]) => {
+                    // (Not the comparison of a low byte.)
+                    let zero = match *f.inst(user[into.expect("a result").index()].expect("a user")) {
+                        InstData::IntCmp { cc, args: [_, k] } => constant(k) == Some(0) && matches!(cc, IntCC::Eq | IntCC::Ne),
+                        _ => true,
+                    };
+                    x == r && fits(y) && zero && (whole || kind == MemKind::I32U8)
+                }
+                InstData::Binary { op, args: [x, y] } if x != y && !into.is_some_and(|v| sunk[v.index()]) => {
+                    let other = if x == r { y } else { x };
+                    match op {
+                        BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
+                            whole && plain && constant(other).is_none() && !sunk[other.index()]
+                        }
+                        BinaryOp::Isub => whole && plain && y == r && constant(x).is_none(),
+                        BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => real && y == r && constant(x).is_none(),
+                        _ => false,
+                    }
+                }
+                InstData::Convert { op: ConvOp::Sext, .. } => kind == MemKind::I32,
+                InstData::Convert { op: ConvOp::FromSint, .. } => whole,
+                InstData::FloatCmp { cc, args: [x, y] } if x != y => {
+                    real && match cc {
+                        FloatCC::Eq | FloatCC::Ne => true,
+                        FloatCC::Gt | FloatCC::Ge => y == r,
+                        FloatCC::Lt | FloatCC::Le => x == r,
+                    }
+                }
+                _ => false,
+            };
+            if ok {
+                taken[u.index()] = true;
+                loads.push(r);
+            }
+        }
+    }
+    for r in loads {
+        sunk[r.index()] = true;
     }
 
     let entry = f.entry();
@@ -249,6 +435,9 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         vregs: vec![None; nv],
         alias,
         sunk,
+        scaled,
+        block_start: 0,
+        chains,
         bmap,
         outgoing: 0,
         has_traps: false,
@@ -275,7 +464,8 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
 
     for &b in &order {
         let start = l.vc.insts.len();
-        let bparams: Vec<Value> = f.blocks[b.index()].params.clone();
+        l.block_start = start;
+        let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
             l.args(&targets);
@@ -304,34 +494,42 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
     })
 }
 
-/// The two single-use compares `cond = x & y` / `x | y` combines, all in block `b`.
-fn two_compares(
-    f: &Function,
-    cond: Value,
-    uses: &[u32],
-    inst_block: &[Option<Block>],
-    b: Block,
-) -> Option<[Value; 2]> {
+/// What a branch on `cond`, `x & y` or `x | y` of conditions which may be more such, tests one after the
+/// other instead of computing it, with the values nothing computes then.
+fn conditions(f: &Function, cond: Value, uses: &[u32], inst_block: &[Option<Block>], b: Block) -> Option<(Chain, Vec<Value>)> {
+    /// The most tests for one branch.
+    const MOST: usize = 5;
     let local = |v: Value| match f.values[v.index()].def {
-        ValueDef::Result(i, 0) if uses[v.index()] == 1 && inst_block[i.index()] == Some(b) => {
-            Some(f.inst(i))
-        }
+        ValueDef::Result(i, 0) if uses[v.index()] == 1 && inst_block[i.index()] == Some(b) => Some(f.inst(i)),
         _ => None,
     };
-    let InstData::Binary {
-        op: BinaryOp::Band | BinaryOp::Bor,
-        args: [x, y],
-    } = *local(cond)?
-    else {
-        return None;
-    };
-    let is_cmp = |v: Value| {
-        matches!(
-            local(v),
-            Some(InstData::IntCmp { .. } | InstData::FloatCmp { .. })
-        )
-    };
-    (x != y && is_cmp(x) && is_cmp(y)).then_some([x, y])
+    let &InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), .. } = local(cond)? else { return None };
+    let (mut todo, mut tests, mut gone, mut compares) = (vec![cond], Vec::new(), Vec::new(), 0);
+    while let Some(v) = todo.pop() {
+        match local(v) {
+            Some(&InstData::Binary { op: of, args: [x, y] }) if of == op && x != y => {
+                gone.push(v);
+                todo.extend([y, x]);
+            }
+            Some(InstData::IntCmp { .. } | InstData::FloatCmp { .. }) => {
+                gone.push(v);
+                tests.push(v);
+                compares += 1;
+            }
+            _ if crate::opt::const_of(f, v).is_none() && (op == BinaryOp::Bor || crate::opt::is_truth(f, v, 4)) => tests.push(v),
+            _ => return None,
+        }
+        if tests.len() + todo.len() > MOST {
+            return None;
+        }
+    }
+    (tests.len() > 1 && compares > 0).then_some((Chain { all: op == BinaryOp::Band, tests }, gone))
+}
+
+/// Conditions a branch takes when all or one of them holds.
+struct Chain {
+    all: bool,
+    tests: Vec<Value>,
 }
 
 /// The single-use `band = shift & 1` and `shift = k >> s` (Ushr) of a compare `cmp` of the
@@ -545,7 +743,10 @@ impl Lower<'_> {
     fn reg_imm(&mut self, v: Value, size: Size) -> RegImm {
         match self.imm(v, size) {
             Some(i) => RegImm::Imm(i),
-            None => RegImm::Reg(self.use_val(v)),
+            None => match self.iconst(v) {
+                Some(bits) if size == Size::S64 => RegImm::Wide(bits as u64),
+                _ => RegImm::Reg(self.use_val(v)),
+            },
         }
     }
 
@@ -580,24 +781,91 @@ impl Lower<'_> {
         }
     }
 
+    /// The width and the address of the load `v` when the instruction that uses it does the loading.
+    fn loaded(&mut self, v: Value) -> Option<(u8, Amode)> {
+        let ValueDef::Result(i, 0) = self.f.values[v.index()].def else { return None };
+        let InstData::Load { kind, addr, offset } = *self.f.inst(i) else { return None };
+        self.sunk[v.index()].then(|| (kind.bytes() as u8, self.amode(addr, offset)))
+    }
+
+    /// `a cc 0`, in the zero and sign flags.
+    fn test(&mut self, size: Size, a: VReg, cc: CC) -> CC {
+        let done = match self.vc.insts[self.block_start..].last() {
+            Some(MInst::Alu { op, size: s, dst, .. }) => {
+                *s == size && *dst == a && (matches!(op, AluOp::And | AluOp::Or | AluOp::Xor) || matches!(cc, CC::E | CC::NE))
+            }
+            _ => false,
+        };
+        if !done {
+            self.push(MInst::Test { size, a, b: a });
+        }
+        cc
+    }
+
+    /// Whether `x & y` is 0 (`Eq`) or not, which is not computed itself.
+    fn mask_test(&mut self, cc: IntCC, x: Value, y: Value) -> CC {
+        let size = size_of(self.ty(x));
+        match self.imm(y, size) {
+            Some(imm) => match self.loaded(x) {
+                Some((1, addr)) => self.push(MInst::TestMem { bytes: 1, addr, imm: imm & 0xff }),
+                Some((bytes, addr)) => self.push(MInst::TestMem { bytes, addr, imm }),
+                None => {
+                    let a = self.use_val(x);
+                    self.push(MInst::TestImm { size, a, imm });
+                }
+            },
+            None => {
+                let (a, b) = (self.use_val(x), self.use_val(y));
+                self.push(MInst::Test { size, a, b });
+            }
+        }
+        int_cc(cc)
+    }
+
     fn int_cmp(&mut self, cc: IntCC, a: Value, b: Value) -> CC {
         let size = size_of(self.ty(a));
+        // Of numbers that are not negative.
+        let unsigned = |cc: IntCC| match cc {
+            IntCC::Slt => IntCC::Ult,
+            IntCC::Sle => IntCC::Ule,
+            IntCC::Sgt => IntCC::Ugt,
+            IntCC::Sge => IntCC::Uge,
+            cc => cc,
+        };
         if self.sunk[a.index()] {
-            // `((k >> s) & 1) cc 0`, with `a` and the shift sunk by `bit_test_parts`.
             if let Some(InstData::Binary { args: [l, r], .. }) = self.def(a).cloned() {
+                // `((k >> s) & 1) cc 0`, with `a` and the shift sunk by `bit_test_parts`.
                 let shift = if self.iconst(r) == Some(1) { l } else { r };
-                if let Some(InstData::Binary { args: [k, s], .. }) = self.def(shift).cloned() {
-                    let base = self.use_val(k);
-                    let bit = self.use_val(s);
-                    self.push(MInst::Bt { size, base, bit });
-                    return if cc == IntCC::Ne { CC::B } else { CC::AE };
+                if self.sunk[shift.index()] {
+                    if let Some(InstData::Binary { args: [k, s], .. }) = self.def(shift).cloned() {
+                        let base = self.use_val(k);
+                        let bit = self.use_val(s);
+                        self.push(MInst::Bt { size, base, bit });
+                        return if cc == IntCC::Ne { CC::B } else { CC::AE };
+                    }
                 }
+                let k = self.iconst(b).expect("a constant");
+                if k == 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
+                    return self.mask_test(cc, l, r);
+                }
+                let a = self.use_val(l);
+                self.push(MInst::CmpByte { a, imm: k as u8 });
+                return int_cc(unsigned(cc));
+            }
+        }
+        for (cc, m, other) in [(cc, a, b), (cc.swap(), b, a)] {
+            if let Some((bytes, addr)) = self.loaded(m) {
+                let b = match self.imm(other, size) {
+                    Some(i) => RegImm::Imm(i),
+                    None => RegImm::Reg(self.use_val(other)),
+                };
+                self.push(MInst::CmpMem { bytes, addr, b });
+                return int_cc(if bytes == 1 { unsigned(cc) } else { cc });
             }
         }
         if self.imm(b, size) == Some(0) {
             let r = self.use_val(a);
-            self.push(MInst::Test { size, a: r, b: r });
-            int_cc(cc)
+            self.test(size, r, int_cc(cc))
         } else if let Some(i) = self.imm(b, size) {
             let r = self.use_val(a);
             self.push(MInst::Cmp {
@@ -615,13 +883,16 @@ impl Lower<'_> {
             });
             int_cc(cc.swap())
         } else {
-            let ra = self.use_val(a);
-            let rb = self.use_val(b);
-            self.push(MInst::Cmp {
-                size,
-                a: ra,
-                b: RegImm::Reg(rb),
-            });
+            let (cc, a, b) = if self.iconst(a).is_some() { (cc.swap(), b, a) } else { (cc, a, b) };
+            if size == Size::S64 && self.iconst(b) == Some(1 << 63) && matches!(cc, IntCC::Eq | IntCC::Ne) {
+                // One less than the least integer overflows, than no other.
+                let a = self.use_val(a);
+                self.push(MInst::Cmp { size, a, b: RegImm::Imm(1) });
+                return if cc == IntCC::Eq { CC::O } else { CC::NO };
+            }
+            let a = self.use_val(a);
+            let b = self.reg_imm(b, size);
+            self.push(MInst::Cmp { size, a, b });
             int_cc(cc)
         }
     }
@@ -636,6 +907,13 @@ impl Lower<'_> {
             FloatCC::Lt => (b, a, CC::A),
             FloatCC::Le => (b, a, CC::AE),
         };
+        for (x, y) in [(x, y), (y, x)] {
+            if let Some((_, addr)) = self.loaded(y) {
+                let a = self.use_val(x);
+                self.push(MInst::UcomisMem { double, a, addr });
+                return c;
+            }
+        }
         let ra = self.use_val(x);
         let rb = self.use_val(y);
         self.push(MInst::Ucomis {
@@ -685,45 +963,31 @@ impl Lower<'_> {
                 Some(InstData::FloatCmp { cc, args }) => {
                     return self.float_cmp(cc, args[0], args[1])
                 }
+                Some(InstData::Binary { op: BinaryOp::Band, args: [x, y] }) => return self.mask_test(IntCC::Ne, x, y),
                 _ => {}
             }
         }
         let r = self.use_val(cond);
-        self.push(MInst::Test {
-            size: Size::S32,
-            a: r,
-            b: r,
-        });
-        CC::NE
+        self.test(Size::S32, r, CC::NE)
     }
 
+    /// The memory operand of a load or store at `addr`.
     fn amode(&mut self, addr: Value, offset: i32) -> Amode {
+        let plain = |base, disp| Amode { base, index: None, scale: 0, disp };
         if self.sunk[addr.index()] {
+            if let Some(&(base, index, scale)) = self.scaled.get(&addr) {
+                return Amode { base: self.use_val(base), index: Some(self.use_val(index)), scale, disp: offset };
+            }
             if let Some(InstData::Binary { args: [a, b], .. }) = self.def(addr).cloned() {
                 for (x, y) in [(a, b), (b, a)] {
                     if let Some(disp) = self.imm(y, Size::S64).and_then(|i| i.checked_add(offset)) {
-                        return Amode {
-                            base: self.use_val(x),
-                            index: None,
-                            scale: 0,
-                            disp,
-                        };
+                        return plain(self.use_val(x), disp);
                     }
                 }
-                return Amode {
-                    base: self.use_val(a),
-                    index: Some(self.use_val(b)),
-                    scale: 0,
-                    disp: offset,
-                };
+                return Amode { base: self.use_val(a), index: Some(self.use_val(b)), scale: 0, disp: offset };
             }
         }
-        Amode {
-            base: self.use_val(addr),
-            index: None,
-            scale: 0,
-            disp: offset,
-        }
+        plain(self.use_val(addr), offset)
     }
 
     fn call(
@@ -949,8 +1213,6 @@ impl Lower<'_> {
                 value,
                 offset,
             } => {
-                let src = self.use_val(*value);
-                let addr = self.amode(*addr, *offset);
                 let kind = match kind {
                     MemKind::I32 | MemKind::I64S32 | MemKind::I64U32 => StoreKind::B32,
                     MemKind::I64 => StoreKind::B64,
@@ -964,6 +1226,20 @@ impl Lower<'_> {
                         StoreKind::B16
                     }
                 };
+                // A constant that an immediate holds. (Of 16 bits those are slow to decode.)
+                let bits = crate::opt::const_of(f, *value);
+                let imm = bits.and_then(|bits| match kind {
+                    StoreKind::B8 | StoreKind::B32 | StoreKind::F32 => Some((bits as i32, kind)),
+                    StoreKind::B64 | StoreKind::F64 => i32::try_from(bits as i64).ok().map(|i| (i, StoreKind::B64)),
+                    StoreKind::B16 | StoreKind::V128 => None,
+                });
+                if let Some((imm, kind)) = imm {
+                    let addr = self.amode(*addr, *offset);
+                    self.push(MInst::StoreImm { kind, imm, addr });
+                    return Ok(());
+                }
+                let src = self.use_val(*value);
+                let addr = self.amode(*addr, *offset);
                 self.push(MInst::Store { kind, src, addr });
             }
             InstData::Call { func, args } => {
@@ -1018,26 +1294,18 @@ impl Lower<'_> {
                     return Err("x64: brif with arguments (critical edges not split)".into());
                 }
                 let (taken, not_taken) = (self.bmap[then.block.index()], self.bmap[else_.block.index()]);
-                let combined = match self.def(*cond).cloned() {
-                    Some(InstData::Binary { op, args }) if self.sunk[cond.index()] => Some((op, args)),
-                    _ => None,
-                };
-                let cond = match combined {
-                    Some((op, [x, y])) => {
-                        // `x | y`: taken when x holds; `x & y`: not taken unless x holds.
+                let mut cond = *cond;
+                if let Some(Chain { all, mut tests }) = self.chains.remove(&cond) {
+                    cond = tests.pop().expect("a chain has conditions");
+                    for x in tests {
                         let cc = self.cond(x);
-                        self.push(if op == BinaryOp::Bor {
-                            MInst::JccTo { cc, target: taken }
+                        self.push(if all {
+                            MInst::JccTo { cc: cc.invert(), target: not_taken }
                         } else {
-                            MInst::JccTo {
-                                cc: cc.invert(),
-                                target: not_taken,
-                            }
+                            MInst::JccTo { cc, target: taken }
                         });
-                        y
                     }
-                    None => *cond,
-                };
+                }
                 let cc = self.cond(cond);
                 self.push(MInst::Jcc {
                     cc,
@@ -1279,6 +1547,34 @@ impl Lower<'_> {
         let size = size_of(ty);
         let double = ty == Type::F64;
         let dst = self.vreg(r);
+        if let Some(&(base, index, scale)) = self.scaled.get(&r) {
+            let addr = Amode { base: self.use_val(base), index: Some(self.use_val(index)), scale, disp: 0 };
+            self.push(MInst::Lea { size, dst, addr });
+            return Ok(());
+        }
+        for (x, y) in [(a, b), (b, a)] {
+            let Some((_, addr)) = self.loaded(y) else { continue };
+            self.copy_into(dst, x);
+            let alu = match op {
+                Iadd => AluOp::Add,
+                Isub => AluOp::Sub,
+                Band => AluOp::And,
+                Bor => AluOp::Or,
+                Bxor => AluOp::Xor,
+                _ => {
+                    let op = match op {
+                        Fadd => XmmOp::Add,
+                        Fsub => XmmOp::Sub,
+                        Fmul => XmmOp::Mul,
+                        _ => XmmOp::Div,
+                    };
+                    self.push(MInst::XmmAluMem { op, double, dst, addr });
+                    return Ok(());
+                }
+            };
+            self.push(MInst::AluMem { op: alu, size, dst, addr });
+            return Ok(());
+        }
         // `dst = a + b` / `a ± imm` as one three-operand `lea`: no copy of `a` when it stays
         // live, and no read-modify-write of a spilled destination.
         if matches!(op, Iadd | Isub) && ty.is_int() {
@@ -1323,6 +1619,11 @@ impl Lower<'_> {
                     Bor => AluOp::Or,
                     _ => AluOp::Xor,
                 };
+                if let (Band, Some(mask @ (0xff | 0xffff)), None) = (op, self.imm(b, size), self.iconst(a)) {
+                    let src = self.use_val(a);
+                    self.push(MInst::MovX { ext: Ext::Z { from: if mask == 0xff { 8 } else { 16 } }, dst, src });
+                    return Ok(());
+                }
                 let src = self.reg_imm(b, size);
                 self.copy_into(dst, a);
                 self.push(MInst::Alu {
@@ -1378,6 +1679,11 @@ impl Lower<'_> {
                 };
                 if let Some(c) = self.iconst(b) {
                     let amt = (c & (ty.bits() as u64 - 1)) as u8;
+                    if amt == 0 && size == Size::S32 && self.iconst(a).is_none() {
+                        let src = self.use_val(a);
+                        self.push(MInst::Mov { size, dst, src });
+                        return Ok(());
+                    }
                     self.copy_into(dst, a);
                     if amt != 0 {
                         self.push(MInst::ShiftImm {
@@ -1473,10 +1779,17 @@ impl Lower<'_> {
 
     fn convert(&mut self, op: ConvOp, to: Type, arg: Value, r: Value) -> Result<(), String> {
         let from = self.ty(arg);
-        if op == ConvOp::Uext {
+        if op == ConvOp::Uext || self.alias[r.index()] != r {
             return Ok(());
         }
         let dst = self.vreg(r);
+        if let Some((bytes, addr)) = self.loaded(arg) {
+            self.push(match op {
+                ConvOp::Sext => MInst::Load { kind: LoadKind::Ext(Ext::S { from: 32, to: Size::S64 }), dst, addr },
+                _ => MInst::CvtMemToFloat { src_size: if bytes == 8 { Size::S64 } else { Size::S32 }, double: to == Type::F64, dst, addr },
+            });
+            return Ok(());
+        }
         match op {
             ConvOp::Wrap => {
                 if let Some(c) = self.iconst(arg) {

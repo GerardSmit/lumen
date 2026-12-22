@@ -55,7 +55,7 @@ pub(crate) fn way_past(func: &Function, cfg: &Cfg, from: Block, fail: Block) -> 
         let &[p] = &cfg.preds[b.index()] else { return None };
         let t = func.terminator(p)?;
         if let Some(c) = func.inst(t).successors().iter().find(|c| c.block == fail) {
-            return Some(c.args.clone());
+            return Some(c.args.to_vec());
         }
         b = p;
     }
@@ -261,8 +261,8 @@ fn settle(func: &mut Function, cfg: &Cfg, lp: &Loop, copy: Fast) -> bool {
         let next = func.create_block();
         let br = func.make_inst(InstData::Brif {
             cond,
-            then: BlockCall { block: next, args: vec![] },
-            else_: BlockCall { block: copy.fail, args: past },
+            then: BlockCall { block: next, args: ValueList::new() },
+            else_: BlockCall { block: copy.fail, args: past.into() },
         });
         func.blocks[cur.index()].insts.push(br);
         let at = func.layout.iter().position(|&b| b == cur).map_or(func.layout.len(), |k| k + 1);

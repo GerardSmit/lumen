@@ -35,24 +35,48 @@ pub(crate) const BIT_KINDS: [ArithKind; 6] = [
 ];
 
 /// What an arithmetic op at a marked site means when its operand is not a number (see
-/// [`Data::mark`]): `x++` / `x--` are `ToNumeric(x) ± 1` (BigInt included).
+/// [`Data::mark`]): `x++` / `x--` are `ToNumeric(x) ± 1` (BigInt included), and their old value is
+/// `ToNumeric(x)` alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mark {
     Inc,
     Dec,
+    Same,
+}
+
+/// [`Data::fn_flags`], which a compile thread reads too.
+#[derive(Default)]
+pub(crate) struct Flags(std::sync::atomic::AtomicU8);
+
+impl Flags {
+    #[inline(always)]
+    pub(crate) fn get(&self) -> u8 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&self, flags: u8) {
+        self.0.store(flags, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The JS side of a prototype that Lumen IR wrote.
+#[repr(C)]
 pub struct Data {
+    // What a call reads comes first.
     /// The chunk this describes; it owns the prototype, so it outlives it.
     pub(crate) chunk: *const Chunk,
-    /// Arithmetic ops with JS update semantics, by the pc after them.
-    marks: Box<[(u32, Mark)]>,
     /// The JS pc of the `Call` at each pc (`u32::MAX`: not a call).
     calls: Box<[u32]>,
     /// The function's strictness and arrow-ness, learned at its first direct entry ([`FN_KNOWN`] |
     /// [`FN_STRICT`] | [`FN_ARROW`] | [`FN_PLAIN`]; 0: not yet).
-    pub(crate) fn_flags: std::cell::Cell<u8>,
+    pub(crate) fn_flags: Flags,
+    pub(super) this: bool,
+    /// The parameters and slots of the chunk, and whether it reads `this`.
+    pub(super) params: u32,
+    pub(super) slots: u32,
+    /// Arithmetic ops with JS update semantics, by the pc after them.
+    marks: Box<[(u32, Mark)]>,
     /// What the prototype belongs to. No chunk owns it.
     pub(crate) ir: Option<IrFunction>,
 }
@@ -66,6 +90,29 @@ pub(crate) struct IrFunction {
     pub(crate) cleanup: Box<[u32]>,
     /// The object literals with fixed keys, by the aux word of their instruction.
     pub(crate) templates: Box<[Template]>,
+    /// The containers of constants, by the aux word of their instruction.
+    pub(crate) literals: Box<[Literal]>,
+    /// What the code is written from when something calls it. `chunk` is empty until then.
+    pub(crate) later: Option<std::rc::Rc<crate::ir::Later>>,
+}
+
+/// What a container literal that holds only constants makes.
+pub(crate) enum Literal {
+    Value(crate::value::Value),
+    List(Box<[Literal]>),
+    /// An object of this template: the values of its keys, in order.
+    Record(std::rc::Rc<Template>, Box<[Literal]>),
+    /// An object with keys that no template can have.
+    Fields(Box<[(crate::value::Value, Literal)]>),
+    Spelled(Box<Spelled>),
+}
+
+/// A literal that is made of its text the first time, which is the only one for most large ones.
+pub(crate) struct Spelled {
+    pub(crate) text: std::sync::Arc<String>,
+    pub(crate) again: std::cell::Cell<bool>,
+    /// What later ones are made of.
+    pub(crate) made: std::cell::OnceCell<Literal>,
 }
 
 /// The keys of an object literal, and the shape its objects share once the first is made.
@@ -82,9 +129,29 @@ impl Data {
             chunk: std::rc::Rc::as_ptr(&ir.chunk),
             marks: marks.into_boxed_slice(),
             calls: calls.into_boxed_slice(),
-            fn_flags: std::cell::Cell::new(FN_KNOWN | flags),
+            fn_flags: Flags(std::sync::atomic::AtomicU8::new(FN_KNOWN | flags)),
+            params: ir.chunk.n_params as u32,
+            slots: ir.chunk.n_slots as u32,
+            this: ir.chunk.uses_this(),
             ir: Some(ir),
         }
+    }
+
+    /// The data of a prototype without code yet, whose flags are not all known.
+    pub(crate) fn later(ir: IrFunction, flags: u8) -> Data {
+        let data = Data::ir(ir, 0, Vec::new(), Vec::new());
+        data.fn_flags.set(flags);
+        data
+    }
+
+    /// The code of the function is not written yet.
+    #[inline(always)]
+    pub(crate) fn unwritten(&self) -> bool {
+        self.fn_flags.get() & FN_KNOWN == 0
+    }
+
+    pub(crate) fn is_class(&self) -> bool {
+        self.fn_flags.get() & FN_CLASS != 0
     }
 
     /// The function is the constructor of a class.

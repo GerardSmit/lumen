@@ -3,10 +3,10 @@
 //! The walk visits a program in the order the compiler writes it, so "before" means the same here
 //! as there. Scopes are known by the syntax node that opens them.
 
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
+use crate::fasthash::{FastMap, FastSet};
 use crate::interpreter::{collect_hoist_ops, hoisted_names, pattern_idents, unwrap_export};
 
 pub(super) const THIS: &str = "this";
@@ -47,28 +47,48 @@ pub(super) fn key_name(member: usize) -> String { format!("%key{member}") }
 /// The functions that decorators put between the initial value of a member and the member.
 pub(super) fn transforms_name(member: usize) -> String { format!("%transforms{member}") }
 
+/// What the uses of a variable have in common.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Fact(u8);
+
+impl Fact {
+    /// A closure uses it.
+    const SHARED: Fact = Fact(1);
+    /// Something can read it before its declaration ran.
+    const EARLY: Fact = Fact(2);
+    /// The program assigns it after its declaration.
+    const ASSIGNED: Fact = Fact(4);
+    /// A closure does.
+    const ASSIGNED_INSIDE: Fact = Fact(8);
+    /// Something names it before it has the value it keeps.
+    const LOOSE: Fact = Fact(16);
+
+    fn has(self, other: Fact) -> bool { self.0 & other.0 == other.0 }
+    fn add(&mut self, other: Fact) { self.0 |= other.0; }
+}
+
 #[derive(Default)]
 pub(super) struct Facts {
-    shared: HashSet<(Id, String)>,
-    early: HashSet<(Id, String)>,
+    /// By scope: its variables with something to know.
+    names: FastMap<Id, FastMap<String, Fact>>,
     /// Programs in constant text, by the arguments they are written in.
-    pub texts: HashMap<Node, Text>,
+    pub texts: FastMap<Node, Text>,
     /// Variables that `eval` adds to a function.
-    pub evaluated: HashMap<Id, Vec<String>>,
+    pub evaluated: FastMap<Id, Vec<String>>,
     /// The program writes an integer of any size.
     pub big: bool,
     /// Source position and reason of everything that cannot be compiled.
     pub errors: Vec<(u32, String)>,
-    /// Variables the program assigns after their declaration, and those of them a closure assigns.
-    assigned: HashSet<(Id, String)>,
-    assigned_inside: HashSet<(Id, String)>,
     /// Functions, by their scope, whose `arguments` something writes or hands on, so that it can
     /// change other than through their parameters.
-    exposed: HashSet<Id>,
-    /// Variables something names before they have the value they keep.
-    loose: HashSet<(Id, String)>,
+    exposed: FastSet<Id>,
     /// Functions that nothing can call before their declaration, in the statements of a function.
-    late: HashSet<Node>,
+    late: FastSet<Node>,
+    /// By the scope of a function, or of the fields of a class: the variables around it that it and
+    /// the functions in it use. Not of one that holds what may not compile.
+    free: FastMap<Id, Vec<String>>,
+    /// The program has a `with` statement.
+    pub withs: bool,
 }
 
 #[derive(Clone)]
@@ -80,24 +100,28 @@ pub(super) enum Text {
 }
 
 impl Facts {
+    fn of(&self, scope: Id, name: &str) -> Fact {
+        self.names.get(&scope).and_then(|names| names.get(name)).copied().unwrap_or_default()
+    }
     /// A closure uses the variable.
-    pub fn shared(&self, scope: Id, name: &str) -> bool { self.shared.contains(&(scope, name.to_string())) }
+    pub fn shared(&self, scope: Id, name: &str) -> bool { self.of(scope, name).has(Fact::SHARED) }
     /// Something can read the variable before its declaration ran.
-    pub fn early(&self, scope: Id, name: &str) -> bool { self.early.contains(&(scope, name.to_string())) }
+    pub fn early(&self, scope: Id, name: &str) -> bool { self.of(scope, name).has(Fact::EARLY) }
     /// Something assigns the variable after its declaration ran, `inside` a closure.
     pub fn assigned(&self, scope: Id, name: &str, inside: bool) -> bool {
-        let key = (scope, name.to_string());
-        if inside { self.assigned_inside.contains(&key) } else { self.assigned.contains(&key) }
+        self.of(scope, name).has(if inside { Fact::ASSIGNED_INSIDE } else { Fact::ASSIGNED })
     }
     /// The variable has one value for as long as anything names it.
     pub fn constant(&self, scope: Id, name: &str) -> bool {
-        let key = (scope, name.to_string());
-        scope.0 != Opens::Module && !self.loose.contains(&key) && !self.assigned.contains(&key)
+        let fact = self.of(scope, name);
+        scope.0 != Opens::Module && !fact.has(Fact::LOOSE) && !fact.has(Fact::ASSIGNED)
     }
     /// Closures share the variable itself, not only the value it always has.
     pub fn celled(&self, scope: Id, name: &str) -> bool { self.shared(scope, name) && !self.constant(scope, name) }
     /// The function is created where it is declared, not with the function around it.
     pub fn late(&self, f: &Function) -> bool { self.late.contains(&node(f)) }
+    /// The variables around it that a function uses, when it is sure to compile.
+    pub fn free(&self, scope: Id) -> Option<&[String]> { self.free.get(&scope).map(|names| &names[..]) }
     /// The `arguments` of the function is written or handed on.
     pub fn exposed(&self, scope: Id) -> bool { self.exposed.contains(&scope) }
 }
@@ -165,6 +189,21 @@ pub(super) fn constructor(class: &Class) -> Option<&Rc<Function>> {
 /// Whether an initializer gives instances this member.
 pub(super) fn is_instance_field(m: &ClassMember) -> bool {
     !m.is_static && matches!(m.kind, MemberKind::Field | MemberKind::Accessor)
+}
+
+/// The fields of the instances of `class` and their initializers, if each is an ordinary property
+/// with a written name and nothing else happens to an instance before the constructor's body.
+pub(super) fn plain_fields(class: &Class) -> Option<Rc<[(Rc<str>, Option<Expr>)]>> {
+    if is_decorated(class) || class.members.iter().any(needs_brand) { return None; }
+    class.members.iter().filter(|m| is_instance_field(m)).map(|m| {
+        let key: Rc<str> = match &m.key {
+            PropKey::Ident(n) if !n.starts_with('#') => n.as_str().into(),
+            PropKey::Str(s) => s.clone(),
+            PropKey::Num(n) => super::number_text(*n).into(),
+            _ => return None,
+        };
+        (m.kind == MemberKind::Field).then(|| (key, m.value.clone()))
+    }).collect()
 }
 
 /// The variable that holds the key of the private name `name` for as long as a class evaluation lasts.
@@ -265,17 +304,45 @@ pub(super) fn assigns(e: &Expr, name: &str) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct Name {
+    /// Its declaration ran.
+    set: bool,
+    /// It got its first value.
+    settled: bool,
+    /// The number of the function declared under it once among the statements of a function, and
+    /// by nothing else.
+    function: Option<u32>,
+    fact: Fact,
+}
+
 struct Scope {
     id: Id,
     function: usize,
-    /// Whether each name is set.
-    names: HashMap<String, bool>,
+    names: FastMap<String, Name>,
     /// A declaration here can be skipped, so its name is never known to be set.
     skips: bool,
-    /// The names that got their first value.
-    settled: HashSet<String>,
-    /// The functions declared once among the statements of a function, and by nothing else.
-    functions: HashSet<String>,
+}
+
+impl Scope {
+    /// Declare `name`, which is `set` from now on or was before.
+    fn declare(&mut self, name: String, set: bool) -> &mut Name {
+        let known = self.names.entry(name).or_default();
+        known.set |= set;
+        known
+    }
+}
+
+/// More values than this in one list may not fit an instruction.
+const MANY: usize = 200;
+
+/// What a function uses of what is around it.
+#[derive(Default)]
+struct Uses {
+    /// Each variable with the function that declares it.
+    names: FastMap<String, usize>,
+    /// Something in it may not compile.
+    doubtful: bool,
 }
 
 #[derive(Default)]
@@ -284,12 +351,14 @@ pub(super) struct Scan {
     scopes: Vec<Scope>,
     /// The running functions, innermost last.
     functions: Vec<usize>,
+    uses: Vec<Uses>,
     count: usize,
     strict: Vec<bool>,
     /// `Facts::late` is known.
     placed: bool,
-    /// Every use of a name of `Scope::functions`, in order.
-    mentions: Vec<(Id, String)>,
+    /// Every use of a function with a number, in order.
+    mentions: Vec<u32>,
+    numbered: u32,
 }
 
 impl Scan {
@@ -308,57 +377,89 @@ impl Scan {
 
     fn open(&mut self, id: Id, names: impl IntoIterator<Item = (String, bool)>) {
         let function = self.here();
-        let mut scope = Scope { id, function, names: HashMap::new(), skips: false, settled: HashSet::new(), functions: HashSet::new() };
-        for (name, set) in names { *scope.names.entry(name).or_default() |= set; }
+        let mut scope = Scope { id, function, names: FastMap::default(), skips: false };
+        for (name, set) in names { scope.declare(name, set); }
         self.scopes.push(scope);
     }
-    fn close(&mut self) { self.scopes.pop(); }
+    fn close(&mut self) {
+        let Some(scope) = self.scopes.pop() else { return };
+        let mut names = scope.names.into_iter().filter(|(_, n)| n.fact != Fact::default()).map(|(name, n)| (name, n.fact)).peekable();
+        if names.peek().is_none() { return; }
+        let known = self.facts.names.entry(scope.id).or_default();
+        for (name, fact) in names { known.entry(name).or_default().add(fact); }
+    }
     fn enter(&mut self, strict: bool) {
         self.count += 1;
         self.functions.push(self.count);
+        self.uses.push(Uses::default());
         self.strict.push(strict);
     }
-    fn exit(&mut self) {
+    /// End the function, or the fields of a class, whose scope is `at`.
+    fn exit(&mut self, at: Id) {
         self.functions.pop();
         self.strict.pop();
+        let Some(Uses { names, doubtful }) = self.uses.pop() else { return };
+        let here = self.here();
+        if let Some(outer) = self.uses.last_mut() {
+            outer.doubtful |= doubtful;
+            for (name, &function) in names.iter().filter(|(_, f)| **f != here) {
+                if !outer.names.contains_key(name) { outer.names.insert(name.clone(), function); }
+            }
+        }
+        if !doubtful {
+            let mut names: Vec<String> = names.into_keys().collect();
+            names.sort_unstable();
+            self.facts.free.insert(at, names);
+        }
     }
+    fn doubt(&mut self) {
+        if let Some(uses) = self.uses.last_mut() { uses.doubtful = true; }
+    }
+    /// A list of `n` values.
+    fn many(&mut self, n: usize) { if n > MANY { self.doubt(); } }
     fn here(&self) -> usize { self.functions.last().copied().unwrap_or(0) }
 
     fn refer(&mut self, name: &str) {
         let here = self.here();
-        for scope in self.scopes.iter().rev() {
-            if scope.id.0 == Opens::With && scope.function != here { self.facts.shared.insert((scope.id, WITH.into())); }
-            let Some(&set) = scope.names.get(name) else { continue };
-            let found = (scope.id, name.to_string());
-            if !set { self.facts.early.insert(found.clone()); }
-            if !scope.settled.contains(name) { self.facts.loose.insert(found.clone()); }
-            if scope.functions.contains(name) { self.mentions.push(found.clone()); }
-            if scope.function != here { self.facts.shared.insert(found); }
+        for scope in self.scopes.iter_mut().rev() {
+            if scope.id.0 == Opens::With && scope.function != here { scope.declare(WITH.into(), true).fact.add(Fact::SHARED); }
+            let Some(found) = scope.names.get_mut(name) else { continue };
+            if !found.set { found.fact.add(Fact::EARLY); }
+            if !found.settled { found.fact.add(Fact::LOOSE); }
+            self.mentions.extend(found.function);
+            if scope.function != here {
+                found.fact.add(Fact::SHARED);
+                if let Some(uses) = self.uses.last_mut() {
+                    if !uses.names.contains_key(name) { uses.names.insert(name.to_string(), scope.function); }
+                }
+            }
             return;
         }
     }
 
     /// `name` of the innermost scope has its first value.
     fn settle(&mut self, name: &str) {
-        if let Some(scope) = self.scopes.last_mut() { scope.settled.insert(name.into()); }
+        if let Some(found) = self.scopes.last_mut().and_then(|s| s.names.get_mut(name)) { found.settled = true; }
     }
 
-    /// The scope that declares `name` and the function it belongs to.
-    fn declaring(&self, name: &str) -> Option<(Id, usize)> {
-        self.scopes.iter().rev().find(|s| s.names.contains_key(name)).map(|s| (s.id, s.function))
+    /// The innermost scope that declares `name`.
+    fn declaring(&mut self, name: &str) -> Option<&mut Scope> {
+        self.scopes.iter_mut().rev().find(|s| s.names.contains_key(name))
     }
 
     /// The program assigns `name`.
     fn wrote(&mut self, name: &str) {
-        let Some((at, function)) = self.declaring(name) else { return };
-        let key = (at, name.to_string());
-        if function != self.here() { self.facts.assigned_inside.insert(key.clone()); }
-        self.facts.assigned.insert(key);
+        let here = self.here();
+        let Some(scope) = self.declaring(name) else { return };
+        let inside = scope.function != here;
+        let Some(found) = scope.names.get_mut(name) else { return };
+        found.fact.add(Fact::ASSIGNED);
+        if inside { found.fact.add(Fact::ASSIGNED_INSIDE); }
     }
 
     /// The `arguments` in reach can change other than through the parameters.
     fn expose(&mut self) {
-        if let Some((at, _)) = self.declaring(ARGUMENTS) { self.facts.exposed.insert(at); }
+        if let Some(at) = self.declaring(ARGUMENTS).map(|s| s.id) { self.facts.exposed.insert(at); }
     }
 
     /// An assignment to `target` other than to a pattern.
@@ -373,45 +474,42 @@ impl Scan {
 
     /// The declaration of `name` ran.
     fn set(&mut self, name: &str) {
-        if let Some(scope) = self.scopes.iter_mut().rev().find(|s| s.names.contains_key(name)) {
-            if !scope.skips {
-                scope.names.insert(name.into(), true);
-                scope.settled.insert(name.into());
-            }
-        }
+        let Some(scope) = self.declaring(name).filter(|s| !s.skips) else { return };
+        if let Some(found) = scope.names.get_mut(name) { (found.set, found.settled) = (true, true); }
     }
 
     /// A module, or a script whose variables are those of the program. `published` are the names
     /// that others read.
-    pub fn module(&mut self, body: &Vec<Stmt>, strict: bool, published: impl Iterator<Item = String>) {
+    pub fn module(&mut self, body: &std::borrow::Cow<'_, [Stmt]>, strict: bool, published: impl Iterator<Item = String>) {
         self.enter(strict);
         let at = id(Opens::Module, body);
-        self.facts.shared.extend(published.map(|n| (at, n)));
+        self.facts.names.entry(at).or_default().extend(published.map(|n| (n, Fact::SHARED)));
         self.open(at, [(THIS.to_string(), true)]);
         self.body(body, strict, &[]);
         self.close();
-        self.exit();
+        self.exit(at);
     }
 
     /// The statements of a function or module, in the scope that is open.
     fn body(&mut self, body: &[Stmt], strict: bool, params: &[String]) {
         let Some(at) = self.scopes.len().checked_sub(1) else { return };
         let scope = self.scopes[at].id;
-        let (mut functions, mut others) = (Vec::new(), HashSet::<String>::new());
+        let (mut functions, mut others): (Vec<(String, Rc<Function>)>, _) = (Vec::new(), FastSet::<String>::default());
+        let mut declared = FastSet::<String>::default();
         for op in collect_hoist_ops(body, strict, params) {
             let (name, f) = match op {
                 HoistOp::Var(n) | HoistOp::VarForce(n) => (n, None),
                 HoistOp::AnnexB(n, _) => {
                     // Its block sets the variable each time it runs.
-                    self.facts.loose.insert((scope, n.clone()));
+                    self.scopes[at].declare(n.clone(), true).fact.add(Fact::LOOSE);
                     (n, None)
                 }
                 HoistOp::Fn(n, f) => (n, Some(f)),
             };
-            self.scopes[at].names.insert(name.clone(), true);
+            self.scopes[at].declare(name.clone(), true);
             match f {
                 Some(f) => {
-                    if functions.iter().any(|(n, _)| *n == name) { others.insert(name.clone()); }
+                    if !declared.insert(name.clone()) { others.insert(name.clone()); }
                     functions.push((name, f));
                 }
                 None => { others.insert(name); }
@@ -419,26 +517,29 @@ impl Scan {
         }
         others.extend(params.iter().cloned());
         for (name, _) in &functions {
+            let number = self.numbered;
+            let found = self.scopes[at].declare(name.clone(), true);
             if others.contains(name) {
-                self.facts.loose.insert((scope, name.clone()));
+                found.fact.add(Fact::LOOSE);
             } else if scope.0 != Opens::Module {
-                self.scopes[at].functions.insert(name.clone());
+                found.function = Some(number);
+                self.numbered += 1;
             }
         }
-        for name in self.facts.evaluated.get(&self.scopes[at].id).cloned().unwrap_or_default() {
-            self.scopes[at].names.insert(name, true);
-        }
-        for (name, _) in lexical_names(body) { self.scopes[at].names.entry(name).or_insert(false); }
-        let mut spans = HashMap::new();
+        for name in self.facts.evaluated.get(&scope).cloned().unwrap_or_default() { self.scopes[at].declare(name, true); }
+        for (name, _) in lexical_names(body) { self.scopes[at].declare(name, false); }
+        let numbers: FastMap<&str, u32> =
+            functions.iter().filter_map(|(n, _)| Some((n.as_str(), self.scopes[at].names.get(n)?.function?))).collect();
+        let mut spans = FastMap::default();
         for (name, f) in &functions {
             if self.placed && self.facts.late(f) { continue; }
             let from = self.mentions.len();
             self.function(f);
             self.settle(name);
-            spans.insert(name.as_str(), from..self.mentions.len());
+            if let Some(&number) = numbers.get(name.as_str()) { spans.insert(number, from..self.mentions.len()); }
         }
         // The functions of this body that can have been called.
-        let mut called: HashSet<String> = HashSet::new();
+        let mut called = FastSet::default();
         for s in body {
             let from = self.mentions.len();
             match s {
@@ -447,17 +548,18 @@ impl Scan {
                     f.name.iter().for_each(|n| self.settle(n));
                 }
                 Stmt::FuncDecl(f) if !self.placed => {
-                    let name = f.name.as_deref().unwrap_or(DEFAULT);
-                    if self.scopes[at].functions.contains(name) && !called.contains(name) { self.facts.late.insert(node(&**f)); }
+                    let number = numbers.get(f.name.as_deref().unwrap_or(DEFAULT));
+                    if number.is_some_and(|n| !called.contains(n)) { self.facts.late.insert(node(&**f)); }
                 }
                 Stmt::VarDecl { kind: DeclKind::Var, decls } => self.variables(decls),
                 s => self.stmt(s),
             }
-            if self.placed { continue; }
+            if self.placed || numbers.is_empty() { continue; }
             let mut work = vec![from..self.mentions.len()];
             while let Some(span) = work.pop() {
-                for (at, name) in &self.mentions[span] {
-                    if *at == scope && called.insert(name.clone()) { work.extend(spans.get(name.as_str()).cloned()); }
+                for number in &self.mentions[span] {
+                    let Some(inside) = spans.get(number) else { continue };
+                    if called.insert(*number) { work.push(inside.clone()); }
                 }
             }
         }
@@ -469,7 +571,7 @@ impl Scan {
             let Some(v) = value else { continue };
             self.expr(v);
             let names = names_in(pattern);
-            let known = self.scopes.last().is_none_or(|s| names.iter().any(|n| s.settled.contains(n)));
+            let known = self.scopes.last().is_none_or(|s| names.iter().any(|n| s.names.get(n).is_some_and(|n| n.settled)));
             self.pattern(pattern, known);
             if !known { names.iter().for_each(|n| self.settle(n)); }
         }
@@ -478,6 +580,8 @@ impl Scan {
     fn function(&mut self, f: &Rc<Function>) { self.function_with(f, false) }
 
     fn function_with(&mut self, f: &Rc<Function>, derived: bool) {
+        // The scopes in it are known by their nodes.
+        f.keep_body();
         let own = f.name.as_ref().filter(|_| f.is_fn_expr && !f.is_arrow);
         if let Some(name) = own { self.open(id(Opens::Name, &**f), [(name.clone(), true)]); }
         self.enter(f.is_strict);
@@ -487,6 +591,7 @@ impl Scan {
             if derived { names.push((RECEIVER.to_string(), true)); }
             if f.scan_flags() & SCAN_ARGUMENTS != 0 { names.push((ARGUMENTS.to_string(), true)); }
         }
+        self.many(f.params.len());
         let params = parameter_names(f);
         names.extend(params.iter().map(|n| (n.clone(), true)));
         self.open(id(Opens::Function, &**f), names);
@@ -502,7 +607,7 @@ impl Scan {
         }
         self.body(&f.body(), f.is_strict, &params);
         self.close();
-        self.exit();
+        self.exit(id(Opens::Function, &**f));
         if own.is_some() { self.close(); }
     }
 
@@ -538,8 +643,8 @@ impl Scan {
                 if matches!(e, Expr::Call { callee, .. } if matches!(**callee, Expr::Super)) {
                     let here = self.here();
                     if let Some(scope) = self.scopes.last_mut() {
-                        if scope.id.0 == Opens::Function && scope.function == here && scope.names.contains_key(THIS) {
-                            scope.names.insert(THIS.into(), true);
+                        if scope.id.0 == Opens::Function && scope.function == here {
+                            if let Some(this) = scope.names.get_mut(THIS) { this.set = true; }
                         }
                     }
                 }
@@ -612,6 +717,7 @@ impl Scan {
             }
             Stmt::Labeled { body, .. } => self.branch(body),
             Stmt::With { obj, body } => {
+                self.facts.withs = true;
                 self.expr(obj);
                 self.open(id(Opens::With, obj), []);
                 self.branch(body);
@@ -670,6 +776,7 @@ impl Scan {
     }
 
     fn args(&mut self, args: &[ArrayElem]) {
+        self.many(args.len());
         for a in args {
             match a {
                 // Spreading reads the elements.
@@ -689,6 +796,7 @@ impl Scan {
             Expr::Member { obj, prop, .. } if prop == "from" && matches!(&**obj, Expr::Ident(n) if n == "Array") => Some(0),
             _ => None,
         };
+        self.many(args.len());
         for (i, a) in args.iter().enumerate() {
             match a {
                 ArrayElem::Item(e) if Some(i) == at && is_arguments(e) => self.refer(ARGUMENTS),
@@ -704,7 +812,7 @@ impl Scan {
         let at = node(args);
         if self.facts.texts.contains_key(&at) { return self.scan_text(at); }
         // `eval` returns anything that is not text.
-        let plain = |e: &Expr| matches!(e, Expr::Num(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Func(_) | Expr::Object(_) | Expr::Array(_));
+        let plain = |e: &Expr| matches!(e, Expr::Data(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Func(_) | Expr::Object(_) | Expr::Array(_));
         if evaluates && args.first().is_none_or(|a| matches!(a, ArrayElem::Item(e) if plain(e))) { return; }
         let parts: Option<Vec<String>> = args.iter()
             .map(|a| match a { ArrayElem::Item(e) => constant_text(e), _ => None })
@@ -774,7 +882,7 @@ impl Scan {
     fn expr(&mut self, e: &Expr) {
         match e {
             Expr::BigInt(_) => self.facts.big = true,
-            Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Regex { .. }
+            Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined | Expr::Data(_) | Expr::Regex { .. }
             | Expr::ImportMeta => {}
             Expr::Ident(n) => {
                 // What only reads `arguments` is matched before it gets here.
@@ -813,6 +921,7 @@ impl Scan {
             }
             Expr::Array(list) => self.args(list),
             Expr::Object(props) => {
+                self.many(props.len());
                 let home = object_home(props);
                 if let Some(at) = home { self.open(at, [(HOME.to_string(), true)]); }
                 for p in props {
@@ -885,10 +994,12 @@ impl Scan {
             }
             Expr::Seq(list) => list.iter().for_each(|e| self.expr(e)),
             Expr::TaggedTemplate { tag, subs, .. } => {
+                self.many(subs.len());
                 self.expr(tag);
                 subs.iter().for_each(|e| self.expr(e));
             }
             Expr::ImportCall { spec, options, .. } => {
+                self.doubt();
                 self.expr(spec);
                 options.iter().for_each(|e| self.expr(e));
             }
@@ -925,7 +1036,7 @@ impl Scan {
         self.open(id(Opens::Fields, &**c), [(THIS.to_string(), true), (NEW_TARGET.to_string(), true)]);
         c.members.iter().filter(|m| is_instance_field(m)).filter_map(|m| m.value.as_ref()).for_each(|v| self.expr(v));
         self.close();
-        self.exit();
+        self.exit(id(Opens::Fields, &**c));
         if let Some(f) = constructor(c) { self.function_with(f, c.superclass.is_some()); }
         if let Some(name) = &c.name { self.set(name); }
         for m in &c.members {

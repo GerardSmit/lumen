@@ -326,6 +326,23 @@ impl Asm {
         }
     }
 
+    /// A `/digit` operation of a byte and an immediate one.
+    pub fn byte_imm(&mut self, opc: u8, digit: u8, rm: RM, imm: u8) {
+        self.op(0, false, &[opc], digit, rm, matches!(rm, RM::Reg(4..=7)), 1);
+        self.buf.push(imm);
+    }
+
+    /// `test r/m, imm` for the zero flag alone, of `bytes` bytes.
+    pub fn test_imm(&mut self, bytes: u8, rm: RM, imm: i32) {
+        match u8::try_from(imm) {
+            Ok(mask) => self.byte_imm(0xf6, 0, rm, mask),
+            Err(_) => {
+                self.op(0, bytes == 8, &[0xf7], 0, rm, false, 4);
+                self.u32(imm as u32);
+            }
+        }
+    }
+
     pub fn ret(&mut self) {
         self.buf.push(0xc3);
     }

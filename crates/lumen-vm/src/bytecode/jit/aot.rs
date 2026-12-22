@@ -24,7 +24,8 @@ use lumen_common::aot::{native_data, Language, NativeContainer, SEC_NATIVE_CODE,
 use lumen_common::aot::wire::{Reader, Writer};
 use lumen_common::target::{Arch, Placement, Profile, TargetSpec};
 
-use super::analyze::Kind;
+use super::analyze::{self, Kind};
+use super::frozen::Unit as Functions;
 use super::translate::{self, Sym};
 use super::{CallCell, Native, CALL_WAYS};
 use crate::bytecode::{Lang, Proto};
@@ -111,9 +112,10 @@ fn tag_kind(t: u8) -> Result<Kind, &'static str> {
     })
 }
 
-pub(super) fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -> translate::Hints<'a, L::Value> {
+pub(super) fn hints<L: Lang>(lang: &L, p: &Proto<L>, regs: &[L::Value]) -> translate::Hints {
+    let spec = L::JIT.expect("a language with native code");
     translate::Hints {
-        regs,
+        regs: regs.iter().map(|v| analyze::Held::of::<L>(&spec, v)).collect(),
         header: None,
         widen_pcs: Vec::new(),
         int_pcs: Vec::new(),
@@ -128,6 +130,8 @@ pub(super) fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -
         slow_all: false,
         taken_pcs: None,
         idle_loops: false,
+        onward: None,
+        first: false,
         inner_pcs: None,
         leave: false,
         plain: translate::plain_regs(lang, p),
@@ -135,7 +139,6 @@ pub(super) fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -
         call_epoch: lang.jit_call_epoch() as usize,
         aot: true,
         slots: Vec::new(),
-        host: std::ptr::null(),
     }
 }
 
@@ -163,7 +166,8 @@ pub fn compile<L: Lang>(lang: &L, protos: &[Rc<Proto<L>>], twin: &[Rc<Proto<L>>]
     let mut skipped = Vec::new();
     for (i, (p, q)) in protos.iter().zip(twin).enumerate() {
         let regs = super::hint::entry_regs(p);
-        let built = translate::build(p, &hints(lang, p, &regs)).and_then(|a| Ok((a, translate::build(q, &hints(lang, q, &regs))?)));
+        let build = |p: &Proto<L>| translate::build(&Functions::alone(p), &hints(lang, p, &regs));
+        let built = build(p).and_then(|a| Ok((a, build(q)?)));
         let ((func, rest), (func2, rest2)) = match built {
             Ok(b) => b,
             Err(e) => {
@@ -406,11 +410,16 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
                 read_guards: u.read_guards,
                 fact_exits: Vec::new(),
                 untaken: Vec::new(),
+                only: false,
+                steady: Vec::new(),
                 skips_told: Default::default(),
                 idle: Vec::new(),
                 inner: Vec::new(),
                 quick: None,
                 left: Vec::new(),
+                misses: Default::default(),
+                onward: false,
+                start: None,
                 entries: u.entries,
                 _cells: Rc::new(super::caches::Kept { sites: cells, _rest: Box::new(()) }),
             },

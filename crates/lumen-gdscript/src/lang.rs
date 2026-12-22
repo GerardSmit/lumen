@@ -140,6 +140,10 @@ pub struct Ic {
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic { key: 0, val: 0, kind: 0, tag: 0 };
+
+    fn is_empty(&self) -> bool {
+        self.kind == 0
+    }
 }
 
 const IC_FIELD: u8 = 1;
@@ -849,7 +853,7 @@ fn wait_on(rt: &mut Runtime, on: &Value, waiter: Value) {
 /// Call a coroutine function: run it on its own thread until it returns (its value) or awaits
 /// (a function state the caller can await).
 fn call_coroutine(rt: &mut Runtime, f: &GdFn, args: &[Value]) -> R<Value> {
-    let fv = Value::Func(alloc(ObjKind::Closure(GdFn { cl: Closure { proto: f.cl.proto.clone(), upvals: f.cl.upvals.clone() } })));
+    let fv = Value::Func(alloc(ObjKind::Closure(GdFn { cl: Closure::new(f.cl.proto.clone(), f.cl.upvals.clone()) })));
     let mut th = Box::new(VmThread::new());
     th.set_yieldable(true);
     th.set_max_depth(crate::runtime::MAX_DEPTH);

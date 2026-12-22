@@ -104,6 +104,10 @@ pub struct Ic(u32);
 
 impl IcSlot for Ic {
     const EMPTY: Ic = Ic(0);
+
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 #[inline(always)]
@@ -374,10 +378,7 @@ pub(crate) fn compile_body(
 /// A function object running `proto` with `upvals` in environment `env`.
 pub fn new_function(proto: Rc<Proto<Runtime>>, upvals: Vec<Value>, env: Option<Gc<Obj>>) -> Value {
     Value::Function(alloc(ObjKind::Closure(LuauFn {
-        cl: Closure {
-            proto,
-            upvals: upvals.into_boxed_slice(),
-        },
+        cl: Closure::new(proto, upvals.into_boxed_slice()),
         env,
     })))
 }

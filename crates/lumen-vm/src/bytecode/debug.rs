@@ -190,6 +190,14 @@ impl<L: Lang> DebugInfo<L> {
         p.iter().find(|&&(at, _)| at as usize == pc).map(|&(_, w)| w)
     }
 
+    /// Put the original words back into `code`, a copy of the prototype's.
+    #[cfg(feature = "jit")]
+    pub(super) fn originals(&self, code: &mut [u32]) {
+        for &(at, word) in self.patched.borrow().iter() {
+            code[at as usize] = word;
+        }
+    }
+
     /// Whether the JIT must leave the prototype alone (breakpoints, or frame entries switch to
     /// the twin).
     #[inline]
@@ -565,10 +573,7 @@ fn to_twin<L: Lang>(lang: &mut L, th: &mut Thread<L>, i: usize, remap: bool) -> 
     } else {
         0
     };
-    let tc = Closure {
-        proto: t.proto.clone(),
-        upvals: c.upvals.clone(),
-    };
+    let tc = Closure::new(t.proto.clone(), c.upvals.clone());
     let v = lang.new_closure_in(c, tc);
     let ptr = match L::callee(&v) {
         Callee::Closure(cl) => cl as *const Closure<L>,

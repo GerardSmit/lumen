@@ -288,7 +288,7 @@ pub fn lower(
 
     for &b in &order {
         let start = l.vc.insts.len();
-        let bparams: Vec<Value> = f.blocks[b.index()].params.clone();
+        let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<V> = bparams.iter().map(|&p| l.raw(p)).collect();
             l.args(&targets)?;

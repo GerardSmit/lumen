@@ -129,6 +129,7 @@ pub fn compile_owned_aligned(
             fcopysign: false,
             checked_i32: true,
             checked_i64: true,
+            least_out_of_range: false,
             js_to_i32: cfg.features & lumen_common::target::aarch64::JSCVT != 0,
         },
     );

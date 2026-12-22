@@ -11,7 +11,7 @@ use std::ptr;
 
 mod threaded;
 
-use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
+use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn, DEFINES};
 #[cfg(feature = "jit")]
 use super::jit::{self, JitMode, Outcome};
 use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
@@ -49,12 +49,13 @@ pub(super) unsafe fn enter<L: Lang>(
 
 /// [`enter`] for the common kind of call: of the closure in `*slot` with fixed parameters, in a stack
 /// that has room for its frame, with nothing due on the way. `caller` is the function that calls and
-/// where its call ends (none for native code). False, with nothing changed, for another one.
+/// where its call ends (none for native code). False, with nothing changed, for another one. `CODE`: the
+/// function has native code, which is to run in the frame; one without is not entered then.
 ///
 /// # Safety
 /// As for [`enter`].
 #[inline(always)]
-pub(super) unsafe fn enter_quick<L: Lang>(
+pub(super) unsafe fn enter_quick<L: Lang, const CODE: bool>(
     lang: &mut L,
     th: &mut Thread<L>,
     c: *const Closure<L>,
@@ -74,7 +75,7 @@ pub(super) unsafe fn enter_quick<L: Lang>(
     let to = slot.add(1);
     let base = to.offset_from(th.stack.as_ptr()) as usize;
     let extent = base + p.max_stack as usize;
-    if extent > th.stack.len() || !p.tier.entry_quiet(eager) {
+    if extent > th.stack.len() || !(if CODE { starts_code(lang, p) } else { p.tier.entry_quiet(eager) }) {
         return false;
     }
     for i in nargs..np {
@@ -100,6 +101,18 @@ pub(super) unsafe fn enter_quick<L: Lang>(
         want,
     });
     true
+}
+
+/// Whether an entry of `p` runs its native code.
+#[inline(always)]
+fn starts_code<L: Lang>(lang: &L, p: &Proto<L>) -> bool {
+    #[cfg(feature = "jit")]
+    return L::JIT.is_some() && p.tier.fstate.get() == crate::exec::tier::FS_CODE && !p.debug.trapped() && lang.jit_mode() != JitMode::Off;
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = (lang, p);
+        false
+    }
 }
 
 /// [`enter`], for a tail call (`tail`: see [`Lang::frame_tail`]).
@@ -475,9 +488,23 @@ pub(super) fn native_sync<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize
 #[cold]
 #[inline(never)]
 pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<CallOther, L::Value> {
+    #[cfg(feature = "jit")]
+    if let Some(f) = th.frames.last().filter(|_| L::CALL_FEEDBACK) {
+        f.proto().jit.note_slow((f.pc as usize).wrapping_sub(1));
+    }
     th.floor = func + 1;
     th.top = func + 1 + nargs;
     lang.call_other(th, NativeCall { func, nargs })
+}
+
+/// Has the language write the function in slot `func`, which a call wants to run.
+#[cold]
+#[inline(never)]
+pub(super) fn write_callee<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<(), L::Value> {
+    th.floor = func + 1;
+    th.top = func + 1 + nargs;
+    let f = th.stack[func].clone();
+    lang.write_callee(&f)
 }
 
 /// Run a non-closure call wanting one result or none in place. Pure math can inform
@@ -505,11 +532,8 @@ pub(super) unsafe fn builtin<L: Lang>(
     let _ = (p, last);
     let math = if L::MATH { lang.math_call(&*w, args) } else { None };
     #[cfg(feature = "jit")]
-    if L::EACH && math.is_none() && jit_feedback(lang) && !p.jit.calls::<L>(last, &*w) {
-        let each = lang.each_call(&*w).map(jit::NativeUse::Each);
-        if let Some(what) = each.or_else(|| lang.word_call(&*w).map(jit::NativeUse::Word)) {
-            p.jit.note_native::<L>(last, what, &*w);
-        }
+    if L::EACH && math.is_none() && jit_feedback(lang) {
+        p.jit.note_use::<L>(last, lang, &*w);
     }
     let v = if let Some(m) = math {
         let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else { return false };
@@ -897,8 +921,15 @@ fn dispatch_loop<L: Lang>(
             // Run the innermost frame's native code from entry `$k` (its pc saved).
             #[cfg(feature = "jit")]
             macro_rules! native {
-                ($k:expr) => {{
-                    match jit::run(lang, th, $k) {
+                ($k:expr) => {
+                    outcome!(jit::run(lang, th, $k))
+                };
+            }
+            // Go on after a run of native code.
+            #[cfg(feature = "jit")]
+            macro_rules! outcome {
+                ($out:expr) => {{
+                    match $out {
                         Outcome::Resume => {
                             yield_at_poll!();
                             load!();
@@ -975,6 +1006,11 @@ fn dispatch_loop<L: Lang>(
                     ip = threaded::run(ip, regs, consts, &mut st, lang, th);
                     if let Some(frame) = st.entered() {
                         (cl, regs, consts) = frame;
+                    }
+                    #[cfg(feature = "jit")]
+                    if let Some(out) = st.outcome() {
+                        outcome!(out);
+                        continue;
                     }
                 }
                 let mut w = *ip;
@@ -1153,6 +1189,7 @@ fn dispatch_loop<L: Lang>(
                                         return Ok(Exit::Suspend(Suspend::Yield(v)));
                                     }
                                 },
+                                Callee::Shell => tri!(write_callee(lang, th, func, nargs)),
                                 Callee::Other => match tri!(other(lang, th, func, nargs)) {
                                     CallOther::Return(n) => {
                                         finish_native(th, func, n, want);
@@ -1371,7 +1408,7 @@ fn dispatch_loop<L: Lang>(
                     Op::SetField => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
-                        tri!(step::set_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
+                        tri!(step::set_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, c_of(w) == DEFINES, at!()));
                     }
                     Op::Method => {
                         let (ki, ic) = keyic!();
@@ -1440,6 +1477,10 @@ fn dispatch_loop<L: Lang>(
                     Op::JumpIfGe => cmp_jump!(CmpOp::Ge),
                     Op::IterNext => {
                         tri!(step::iter_next(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!()));
+                        #[cfg(feature = "jit")]
+                        if L::JIT_SEQUENCE.is_some() {
+                            (*proto!()).jit.note_step::<L>(pc!() - 1, &*regs.add(b_of(w) + 1));
+                        }
                     }
                     Op::JumpIfNil => {
                         let aux = *ip;
@@ -1498,6 +1539,10 @@ fn dispatch_loop<L: Lang>(
                                         tri!(Err(lang.vm_error(VmError::YieldOutside)));
                                     }
                                 },
+                                Callee::Shell => {
+                                    tri!(write_callee(lang, th, func, nargs));
+                                    reload!();
+                                }
                                 Callee::Other => match tri!(other(lang, th, func, nargs)) {
                                     CallOther::Return(n) => {
                                         let top = th.top;

@@ -11,6 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
 
+use lumen_common::fasthash::FastSet;
+
 use super::super::thread::Thread;
 use super::super::{Lang, Proto};
 use super::{CallCell, CALL_WAYS};
@@ -24,7 +26,8 @@ pub(super) struct Kept<L: Lang> {
 /// A call to native code from outside it, on the thread `th`.
 struct Entry {
     th: *const (),
-    runs: unsafe fn(*const (), *const ()) -> bool,
+    /// Adds the prototypes with a frame on the thread.
+    frames: unsafe fn(*const (), &mut FastSet<*const ()>),
     up: *const Entry,
 }
 
@@ -45,30 +48,30 @@ pub(super) fn entered<L: Lang, R>(th: *const Thread<L>, f: impl FnOnce() -> R) -
             ENTRIES.set(self.0);
         }
     }
-    let here = Entry { th: th.cast(), runs: runs::<L>, up: ENTRIES.get() };
+    let here = Entry { th: th.cast(), frames: frames::<L>, up: ENTRIES.get() };
     ENTRIES.set(&here);
     let _leave = Leave(here.up);
     f()
 }
 
-/// Whether the `Thread<L>` at `th` has a frame of the prototype `p`.
+/// Add the prototypes the `Thread<L>` at `th` has a frame of to `to`.
 ///
 /// # Safety
 /// `th` points at a live thread whose native code, if any, is in a helper.
-unsafe fn runs<L: Lang>(th: *const (), p: *const ()) -> bool {
-    (*th.cast::<Thread<L>>()).frames.iter().any(|f| std::ptr::eq(f.proto(), p.cast()))
+unsafe fn frames<L: Lang>(th: *const (), to: &mut FastSet<*const ()>) {
+    to.extend((*th.cast::<Thread<L>>()).frames.iter().map(|f| (f.proto() as *const Proto<L>).cast()));
 }
 
-fn running(p: *const ()) -> bool {
+/// The prototypes whose code may be running.
+fn running() -> FastSet<*const ()> {
+    let mut all = FastSet::default();
     let mut at = ENTRIES.get();
     // SAFETY: an entry is on the stack of the call it stands for, like its thread.
     while let Some(e) = unsafe { at.as_ref() } {
-        if unsafe { (e.runs)(e.th, p) } {
-            return true;
-        }
+        unsafe { (e.frames)(e.th, &mut all) };
         at = e.up;
     }
-    false
+    all
 }
 
 /// A unit of `p` was installed. (The quick code of a unit and the optimized one share what they
@@ -93,8 +96,9 @@ pub struct CallCaches<L: Lang> {
 
 impl<L: Lang> CallCaches<L> {
     pub fn idle() -> Self {
+        let running = running();
         let units = UNITS.with_borrow(|units| {
-            units.iter().filter_map(|(u, p)| u.upgrade().filter(|k| k.is::<Kept<L>>() && !running(*p))).collect()
+            units.iter().filter_map(|(u, p)| u.upgrade().filter(|k| k.is::<Kept<L>>() && !running.contains(p))).collect()
         });
         CallCaches { units, lang: PhantomData }
     }

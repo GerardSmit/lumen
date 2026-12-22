@@ -121,6 +121,10 @@ fn main() {
             }
         }
     }
+    engine.write_cpu_profile();
+    // The system takes the memory back faster than the heap can be taken apart.
+    lumen_common::fastalloc::abandon();
+    std::process::exit(0);
 }
 
 /// Print the `--help` menu: every flag the shell parses plus the runtime env vars it honours.

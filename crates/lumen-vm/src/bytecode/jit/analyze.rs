@@ -3,10 +3,12 @@
 //! semantics (what an exit must leave correct), and one kind per register (numbers and booleans
 //! live unboxed, everything else in its slot).
 
+use super::frozen::{Frozen, Text};
+use super::profile::Samples;
 use super::{ExtJit, Int32Op, JitSpec};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{flags, ArithOp, Op, RegType, CAPTURE_REG};
-use crate::bytecode::{Lang, Proto};
+use crate::bytecode::{Lang};
 use crate::value::VmValue;
 
 /// How a register is kept in native code.
@@ -67,8 +69,9 @@ impl RegSet {
     }
     /// Insert `lo..hi`.
     fn range(&mut self, lo: usize, hi: usize) {
-        for r in lo..hi.min(256) {
-            self.insert(r);
+        let below = |r: usize| if r >= 64 { u64::MAX } else { (1 << r) - 1 };
+        for (k, word) in self.0.iter_mut().enumerate() {
+            *word |= below(hi.saturating_sub(64 * k)) & !below(lo.saturating_sub(64 * k));
         }
     }
     pub(crate) fn contains(&self, r: usize) -> bool {
@@ -130,6 +133,22 @@ pub(crate) fn holds<L: Lang>(spec: &JitSpec, v: &L::Value, kind: Kind) -> bool {
     kind_of::<L>(spec, v) == kind
 }
 
+/// What a register holds when a compile is asked for.
+#[derive(Clone, Copy)]
+pub(crate) struct Held {
+    kind: Kind,
+    /// An integer of the language.
+    int: bool,
+    /// What a register of kind [`Kind::Int`] holds.
+    whole: bool,
+}
+
+impl Held {
+    pub fn of<L: Lang>(spec: &JitSpec, v: &L::Value) -> Held {
+        Held { kind: kind_of::<L>(spec, v), int: L::int(v).is_some(), whole: holds::<L>(spec, v, Kind::Int) }
+    }
+}
+
 /// Registers whose values feed an index or an [`ExtJit::Int32`], directly or through integer
 /// arithmetic: the ones worth entering as integers (`JitSpec::num_ints`). A product of two
 /// registers is not followed: it stays a float multiplication ([`arith_int`]).
@@ -170,14 +189,14 @@ fn int_wanted<L: Lang>(insns: &[(usize, Insn)]) -> RegSet {
 }
 
 /// Whether the `PowK` `insn` squares its operand.
-pub(crate) fn squares<L: Lang>(p: &Proto<L>, insn: &Insn) -> bool {
+pub(crate) fn squares<L: Lang>(p: &Frozen<L>, insn: &Insn) -> bool {
     p.consts.get(insn.c()).and_then(L::num) == Some(2.0)
 }
 
 /// Whether arithmetic op `insn` at `pc` takes the inline numeric path (operand guards, a number
 /// result): not widened, no boolean operand, a numeric constant. Without `speculate` only operands
 /// known to be numbers qualify (no guard can fail).
-pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool, speculate: bool, ints: bool) -> bool {
+pub(crate) fn arith_numeric<L: Lang>(p: &Frozen<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool, speculate: bool, ints: bool) -> bool {
     let Some(op) = insn.op() else { return false };
     let num_ok = |k: Kind| k != Kind::Bool && (k != Kind::Int || spec.num_ints) && (speculate || k != Kind::Boxed);
     if widened || ints || !num_ok(kinds[insn.b()]) {
@@ -205,11 +224,11 @@ pub(super) fn split_numeric<L: Lang>(spec: &JitSpec, i: &Insn, kinds: &[Kind]) -
 /// Arithmetic pcs whose register operands all hold integers in `regs` (the frame's values when
 /// the compile starts) or that say so themselves: they speculate on integers rather than numbers
 /// from the start.
-pub(crate) fn int_seeds<L: Lang>(p: &Proto<L>, spec: &JitSpec, regs: &[L::Value]) -> Vec<u32> {
+pub(crate) fn int_seeds<L: Lang>(p: &Frozen<L>, spec: &JitSpec, regs: &[Held]) -> Vec<u32> {
     if !L::HAS_INT || spec.int_tag.is_none() {
         return Vec::new();
     }
-    let int_at = |r: usize| regs.get(r).is_some_and(|v| L::int(v).is_some());
+    let int_at = |r: usize| regs.get(r).is_some_and(|v| v.int);
     p.insns()
         .filter(|(_, i)| match i.op().map(Op::untyped) {
             Some(op) if i.op().and_then(Op::reg_type) == Some(RegType::I64) => spec.int_op(op),
@@ -229,7 +248,7 @@ pub(crate) fn int_seeds<L: Lang>(p: &Proto<L>, spec: &JitSpec, regs: &[L::Value]
 /// `nums`: the pc's integers left their range before (`JitSpec::num_ints`). Numbers kept as
 /// integers multiply as floats unless one factor is a constant: the float product needs no
 /// range or negative-zero check, the integer one needs both.
-pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool, ints: bool, nums: bool) -> bool {
+pub(crate) fn arith_int<L: Lang>(p: &Frozen<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool, ints: bool, nums: bool) -> bool {
     let Some(op) = insn.op() else { return false };
     let int_ok = |k: Kind| k == Kind::Int || (ints && k == Kind::Boxed);
     if widened || nums || !(spec.int_tag.is_some() || spec.num_ints) || !int_ok(kinds[insn.b()]) {
@@ -248,19 +267,19 @@ pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kind
 
 /// Whether the interpreter saw the read `insn` at `pc` (a `GetIndex` or `GetField`) produce
 /// something other than a number (`Lang::KIND_FEEDBACK`): such a read is not speculated on.
-fn read_mixed<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
+fn read_mixed<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
     L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) & super::FB_OTHER != 0
 }
 
 /// Whether the interpreter saw the read `insn` at `pc` produce numbers and nothing else: such a
 /// read is speculated on whatever consumes it (a value kept in a variable across a loop, say).
-fn read_numbers<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
+fn read_numbers<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
     L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) & (super::FB_NUM | super::FB_OTHER) == super::FB_NUM
 }
 
 /// Whether the call `insn` at `pc` returned numbers and nothing else so far, or called one math
 /// function whose result is a number: native code keeps the result unboxed.
-fn call_numbers<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
+fn call_numbers<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
     let math = || {
         p.jit.math_at(pc + insn.len as usize - 1).is_some_and(|m| {
             let f = m.call.f;
@@ -360,7 +379,7 @@ pub(crate) struct Analysis {
 /// Whether `insn` writes a value without drop glue to `r`, one of the registers it defines,
 /// given the slots that may hold such values before it (`dirty`) and its unboxed operands
 /// (`kin`).
-fn trivial_write<L: Lang>(p: &Proto<L>, insn: &Insn, r: usize, dirty: &RegSet, kin: &[RegSet; 3]) -> bool {
+fn trivial_write<L: Lang>(p: &Frozen<L>, insn: &Insn, r: usize, dirty: &RegSet, kin: &[RegSet; 3]) -> bool {
     let numeric = |x: usize| kin[0].contains(x) || kin[1].contains(x);
     match insn.op() {
         Some(Op::LoadNil | Op::LoadInt | Op::LoadBool) => true,
@@ -473,6 +492,17 @@ impl Analysis {
     /// The kind of register `r` before instruction `k` (`Boxed` when dead there).
     pub(crate) fn kind_in(&self, k: usize, r: usize) -> Kind {
         kind_in_sets(&self.kin[k], r)
+    }
+    /// [`Analysis::kind_in`] of every register.
+    pub(super) fn kinds_in(&self, k: usize, kinds: &mut [Kind]) {
+        kinds.fill(Kind::Boxed);
+        for (set, kind) in self.kin[k].iter().zip(KINDS).rev() {
+            for r in set.iter() {
+                if let Some(at) = kinds.get_mut(r) {
+                    *at = kind;
+                }
+            }
+        }
     }
     /// The kind instruction `k` writes register `r` as.
     pub(crate) fn kind_def(&self, k: usize, r: usize) -> Kind {
@@ -625,7 +655,7 @@ impl<'a> IntoIterator for &'a Succs {
 
 /// Successors of the instruction at `pc` as the interpreter runs it (handlers aside), and
 /// whether native code exits at it instead.
-pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Succs, bool) {
+pub(super) fn flow<L: Lang>(p: &impl Text<L>, pc: usize, insn: &Insn) -> (Succs, bool) {
     let next = pc + insn.len as usize;
     let Some(op) = insn.op() else {
         return match L::jit_ext(insn) {
@@ -650,7 +680,7 @@ pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Succs, boo
     };
     let target = insn.target(pc);
     let succ = match op {
-        Op::NewClosure => Succs::one(next + p.protos[insn.du()].nupvals as usize),
+        Op::NewClosure => Succs::one(next + p.captures(insn.du())),
         Op::Jump | Op::JumpBack | Op::JumpX | Op::LoadBool | Op::ForGenPrep => Succs::one(target.unwrap_or(next)),
         Op::TailCall | Op::Return => Succs::default(),
         Op::PushHandler => Succs::one(next),
@@ -663,10 +693,10 @@ pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Succs, boo
 
 /// Registers an instruction reads and those it surely overwrites (interpreter semantics, with
 /// unknowns read rather than written).
-fn use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
+fn use_kill<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
     let (mut u, k) = op_use_kill(p, insn, n);
     if L::JIT_FRAME_VISIBLE && runs_code(insn) {
-        u.range(0, L::jit_visible(p).min(n));
+        u.range(0, L::jit_visible(p.whole()).min(n));
     }
     (u, k)
 }
@@ -694,7 +724,7 @@ fn runs_code(insn: &Insn) -> bool {
     )
 }
 
-pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
+pub(super) fn op_use_kill<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
     let mut u = RegSet::default();
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
@@ -727,7 +757,7 @@ pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegS
                 }
             }
         }
-        return match L::jit_ext_reads(p, insn) {
+        return match L::jit_ext_reads(p.whole(), insn) {
             Some(ranges) => {
                 for (first, count) in ranges {
                     u.range(first as usize, (first as usize + count as usize).min(n));
@@ -765,8 +795,7 @@ pub(super) fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegS
             u.insert(b);
         }
         Op::NewClosure => {
-            let child = &p.protos[insn.du()];
-            for j in 0..child.nupvals as usize {
+            for j in 0..p.captures(insn.du()) {
                 let cw = p.code[insn_pc_after(insn) + j];
                 if crate::bytecode::insn::a_of(cw) as u8 == CAPTURE_REG {
                     u.insert(crate::bytecode::insn::b_of(cw));
@@ -874,7 +903,7 @@ fn insn_pc_after(insn: &Insn) -> usize {
 /// (following moves), when that is arithmetic, a numeric comparison, an equality test against a
 /// number constant loaded in the same run, or an int32 extension op. Such a read is speculated to
 /// yield a number (an unboxed `Num` web); native code exits after the read when it does not.
-pub(crate) fn num_reader<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, n: usize) -> Option<usize> {
+pub(crate) fn num_reader<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn, n: usize) -> Option<usize> {
     let mut r = insn.a();
     let mut q = pc + insn.len as usize;
     // Registers holding a number constant loaded since the read.
@@ -929,12 +958,12 @@ pub(crate) fn num_reader<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, n: usize
 }
 
 /// Registers an instruction itself reads, whether or not the code it may run reads the frame.
-pub(crate) fn op_uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
+pub(crate) fn op_uses<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> RegSet {
     op_use_kill(p, insn, n).0
 }
 
 /// The registers of `p` read later, before the instruction at each pc.
-pub(super) fn live_before<L: Lang>(p: &Proto<L>) -> Vec<RegSet> {
+pub(super) fn live_before<L: Lang>(p: &Frozen<L>) -> Vec<RegSet> {
     let n = p.max_stack as usize;
     let insns: Vec<(usize, Insn)> = p.insns().collect();
     let mut live = vec![RegSet::default(); p.code.len() + 1];
@@ -954,8 +983,13 @@ pub(super) fn live_before<L: Lang>(p: &Proto<L>) -> Vec<RegSet> {
 }
 
 /// Registers an instruction reads (of an [`Analysis`]).
-pub(crate) fn uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
+pub(crate) fn uses<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> RegSet {
     use_kill(p, insn, n).0
+}
+
+/// Registers an instruction surely overwrites.
+pub(super) fn kills<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> RegSet {
+    use_kill(p, insn, n).1
 }
 
 /// Whether an [`ExtJit::LeafBranch`] with this `idle` is known to do nothing.
@@ -969,12 +1003,12 @@ fn undecided(idle: (u8, u8), kinds: &[Kind]) -> bool {
 
 /// Register writes of an instruction with their kinds, given the current kinds.
 fn writes<L: Lang>(
-    p: &Proto<L>,
+    p: &Frozen<L>,
     pc: usize,
     insn: &Insn,
     spec: &JitSpec,
     kinds: &[Kind],
-    assume: &Assume<'_, L::Value>,
+    assume: &Assume<'_>,
     live_out: &RegSet,
     out: &mut Vec<(usize, Kind)>,
 ) {
@@ -1201,7 +1235,7 @@ fn writes<L: Lang>(
 /// Take the union at a join, since either incoming value can fail the guard.
 /// No fixpoint or extra per-instruction storage is needed for a prediction.
 fn predict_boxed_arithmetic<L: Lang>(
-    p: &Proto<L>,
+    p: &Frozen<L>,
     spec: &JitSpec,
     insns: &[(usize, Insn)],
     flows: &[(Succs, bool)],
@@ -1254,8 +1288,8 @@ fn predict_boxed_arithmetic<L: Lang>(
 /// Entry assumptions: the registers' current values for those live at the entry that asked
 /// (`header`, or pc 0), parameters by their current values, other registers live at pc 0 boxed
 /// (nil), and `widen_regs` boxed.
-pub(crate) struct Assume<'a, V> {
-    pub regs: &'a [V],
+pub(crate) struct Assume<'a> {
+    pub regs: &'a [Held],
     pub header: Option<usize>,
     /// Dynamic guard failures, extended with local arithmetic predictions.
     pub widen_pcs: &'a mut Vec<u32>,
@@ -1274,7 +1308,7 @@ pub(crate) struct Assume<'a, V> {
     pub aot: bool,
 }
 
-pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, L::Value>) -> Result<Analysis, String> {
+pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>) -> Result<Analysis, String> {
     let n = p.max_stack as usize;
     let mut insns: Vec<(usize, Insn)> = p.insns().collect();
     // Remember each `NewClosure`'s pc for its capture words (see `insn_pc_after`).
@@ -1308,7 +1342,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
     let mut headers = Vec::new();
     let mut catches = Vec::new();
     use super::profile::Incoming;
-    let profile = L::BRANCH_FEEDBACK && !assume.aot && p.jit.fb.get().is_some();
+    let profile = L::BRANCH_FEEDBACK && !assume.aot && !p.jit.samples.is_empty();
     let mut incoming = if profile { vec![Incoming::None; count] } else { Vec::new() };
     let mut leader = vec![false; count];
     if count > 0 {
@@ -1575,9 +1609,10 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             }
         }
     }
-    // The web of each live register before each instruction.
+    // The web of each live register before each instruction, first those the instruction reads or
+    // may leave as they are.
     let mut win: Vec<(u8, u32)> = Vec::with_capacity(count * 8);
-    let mut win_at = vec![(0u32, 0u32); count];
+    let mut win_at = vec![(0u32, 0u32, 0u32); count];
     for lk in 0..count {
         if st_at[lk] == NONE {
             continue;
@@ -1586,12 +1621,16 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         let mut k = lk;
         loop {
             let first = win.len() as u32;
-            for r in live_in[k].iter().filter(|&r| r < n) {
-                if cur[r] != NONE {
-                    win.push((r as u8, webs.find(cur[r])));
+            let used = uk[k].0.union(&defs[k]);
+            let mut list = |regs: RegSet| {
+                for r in regs.iter().filter(|&r| r < n) {
+                    if cur[r] != NONE {
+                        win.push((r as u8, webs.find(cur[r])));
+                    }
                 }
-            }
-            win_at[k] = (first, win.len() as u32);
+                win.len() as u32
+            };
+            win_at[k] = (first, list(live_in[k].intersect(&used)), list(live_in[k].minus(&used)));
             for r in defs[k].iter() {
                 cur[r] = def_id(k, r);
             }
@@ -1602,7 +1641,8 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         }
     }
 
-    let win = |k: usize| &win[win_at[k].0 as usize..win_at[k].1 as usize];
+    let read = |k: usize| &win[win_at[k].0 as usize..win_at[k].1 as usize];
+    let win = |k: usize| &win[win_at[k].0 as usize..win_at[k].2 as usize];
 
     // Kinds: a fixpoint over every write, from the entry assumptions.
     let mix = spec.num_ints;
@@ -1618,13 +1658,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
         let params = e == 0 && assume.header.is_none();
         for r in live_in[ek].iter().filter(|&r| r < n) {
             let k = if assumed || (params && r < p.nparams as usize) {
-                assume.regs.get(r).map_or(Kind::Boxed, |v| {
-                    if as_ints.contains(r) && holds::<L>(spec, v, Kind::Int) {
-                        Kind::Int
-                    } else {
-                        kind_of::<L>(spec, v)
-                    }
-                })
+                assume.regs.get(r).map_or(Kind::Boxed, |v| if as_ints.contains(r) && v.whole { Kind::Int } else { v.kind })
             } else if e == 0 {
                 Kind::Boxed
             } else {
@@ -1664,11 +1698,18 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
             if !reachable[k] {
                 continue;
             }
-            for &(r, id) in win(k) {
+            for &(r, id) in read(k) {
                 kv[r as usize] = kw[id as usize];
             }
             w.clear();
             writes(p, *pc, i, spec, &kv, &assume, &live_out[k], &mut w);
+            #[cfg(debug_assertions)]
+            {
+                let (mut all, mut same) = (kv.clone(), Vec::new());
+                win(k).iter().for_each(|&(r, id)| all[r as usize] = kw[id as usize]);
+                writes(p, *pc, i, spec, &all, &assume, &live_out[k], &mut same);
+                assert_eq!(w, same, "{pc}: reads more than its registers");
+            }
             for &(r, kind) in &w {
                 if r < n && defs[k].contains(r) {
                     let id = droot(k, rank(&defs[k], r) as usize);
@@ -1679,7 +1720,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                     }
                 }
             }
-            for &(r, _) in win(k) {
+            for &(r, _) in read(k) {
                 kv[r as usize] = Kind::Undef;
             }
         }
@@ -1713,7 +1754,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                 if !reachable[k] {
                     continue;
                 }
-                for &(r, id) in win(k) {
+                for &(r, id) in read(k) {
                     kv[r as usize] = kw[id as usize];
                     rv[r as usize] = rw[id as usize];
                 }
@@ -1789,7 +1830,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
                         }
                     }
                 }
-                for &(r, _) in win(k) {
+                for &(r, _) in read(k) {
                     kv[r as usize] = Kind::Undef;
                     rv[r as usize] = None;
                 }
@@ -1987,7 +2028,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, 
 }
 
 /// The registers `p`'s checked [`ExtJit::Move`]s read, with the tags each denies.
-pub(crate) fn checked_regs<L: Lang>(p: &Proto<L>) -> impl Iterator<Item = (u8, u64)> + '_ {
+pub(crate) fn checked_regs<L: Lang>(p: &impl Text<L>) -> impl Iterator<Item = (u8, u64)> + '_ {
     p.insns().filter(|(_, i)| i.op().is_none()).filter_map(|(_, i)| match L::jit_ext(&i) {
         ExtJit::Move { src, deny, .. } if deny != 0 => Some((src, deny)),
         _ => None,
@@ -2015,7 +2056,7 @@ pub(crate) fn denied<L: Lang>(v: &L::Value, deny: u64) -> bool {
 /// and the last two write one only into the registers its checked moves read.
 #[allow(clippy::too_many_arguments)]
 fn checked_moves_proven<L: Lang>(
-    p: &Proto<L>,
+    p: &Frozen<L>,
     insns: &[(usize, Insn)],
     flows: &[(Succs, bool)],
     at: &[u32],

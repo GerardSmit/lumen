@@ -903,6 +903,8 @@ pub struct Interp {
     /// Shared one-code-unit strings for units below 256, filled on first use (see
     /// [`Interp::unit_lstr`]).
     pub(crate) unit_strs: [Option<crate::lstr::LStr>; 256],
+    /// The texts of numbers made last, by the bits of the number.
+    pub(crate) number_texts: Box<[Option<(u64, crate::lstr::LStr)>; 512]>,
     /// Recursion ceiling for this realm; [`MAX_EVAL_DEPTH`] unless the embedder lowered it.
     pub(crate) max_depth: u32,
     /// Per-class metadata (instance fields + whether the class extends another), keyed by the
@@ -940,6 +942,8 @@ pub struct Interp {
     /// the proof lapses. Every defineProperty / proto swap / structural change to a marked
     /// prototype bumps the epoch, forcing a re-verify.
     pub(crate) elems_protector: std::cell::Cell<(u32, bool)>,
+    /// The tree of the last script. Taking a large one apart takes long, and can wait for the next.
+    pub(crate) last_script: Vec<Stmt>,
     /// `Symbol.iterator`, cached so the iterator protocol can look up `obj[@@iterator]` cheaply.
     pub(crate) iterator_sym: Option<Rc<SymbolData>>,
     /// Well-known symbols, minted once per Interp — additional realms (`$262.createRealm()`) reuse
@@ -996,7 +1000,7 @@ pub struct Interp {
     /// Backing store for Map/Set/WeakMap/WeakSet instances (ordered entries), keyed by the object's
     /// pointer — the engine analogue of an internal `[[MapData]]` slot.
     pub(crate) map_data:
-        crate::fasthash::FastMap<usize, crate::builtins::collection_data::CollectionData>,
+        crate::fasthash::FastMap<usize, crate::builtins::collection_data::Entries>,
     /// Prototypes for builtins created after `new()` (Map/Set/Date/...), looked up by name so their
     /// native constructors can stamp the right `[[Prototype]]`.
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
@@ -1136,6 +1140,12 @@ pub struct Interp {
     pub(crate) generators: crate::fasthash::FastMap<usize, crate::coroutine::Coroutine>,
     /// Live-object count above which the next allocation safe point runs the cycle collector.
     pub(crate) gc_next: i64,
+    /// Live-object count at which [`Interp::release_loose`] runs again, and how far that is above the
+    /// count it left.
+    pub(crate) loose_next: i64,
+    pub(crate) loose_step: i64,
+    /// The WeakMap and WeakSet objects among the keys of `map_data`.
+    pub(crate) weak_collections: crate::fasthash::FastSet<usize>,
     /// Call counter for [`Interp::gc_check_amortized`]: calls poll every 256 calls.
     pub(crate) gc_tick: u32,
     /// Per-site identifier resolutions (see [`name_cache`]).
@@ -1248,6 +1258,8 @@ pub struct Interp {
     /// [`Interp::fast_get_str`]'s own-property memo.
     #[cfg(feature = "compiler")]
     pub(crate) str_key_ic: StrKeyIc,
+    /// The strings of the texts in programs, one for each text (see [`Interp::text_of`]).
+    pub(crate) texts: std::cell::RefCell<crate::fasthash::FastMap<Rc<str>, crate::lstr::LStr>>,
     /// module key → its (single) deferred namespace object.
     pub(crate) deferred_ns_objs: crate::modules::SettingsModuleMap<Value>,
     /// Mapped `arguments` objects: object ptr → (function scope, per-index parameter name — None
@@ -1394,6 +1406,11 @@ pub const MAX_LIVE: i64 = 3_000_000;
 
 /// Live-object count at which the collector first runs; the threshold then floats (see `gc_check`).
 pub const GC_TRIGGER: i64 = 100_000;
+/// Live objects before the first cycle collection, about 32 MiB of them. A program that builds up its
+/// data has no garbage in cycles yet, so looking for it earlier finds nothing.
+const GC_FIRST: i64 = 1 << 18;
+/// Live objects gained between two looks at what only caches and weak collections hold.
+const LOOSE_STEP: i64 = 16_384;
 
 /// A callback for a realm that reached its memory ceiling, with the number of times it may run.
 pub struct NearLimit {
@@ -1968,6 +1985,7 @@ impl Interp {
             depth: 0,
             depth_limit: 0,
             unit_strs: [const { None }; 256],
+            number_texts: Box::new([const { None }; 512]),
             max_depth: MAX_EVAL_DEPTH,
             class_info: Default::default(),
             ctor_plans: Default::default(),
@@ -1976,6 +1994,7 @@ impl Interp {
             eval_fn: None,
             eval_realm_fns: Default::default(),
             elems_protector: std::cell::Cell::new((0, false)),
+            last_script: Vec::new(),
             iterator_sym: None,
             wk_syms: Vec::new(),
             short_circuit: false,
@@ -2068,7 +2087,10 @@ impl Interp {
             arg_scratch: None,
             deferred_microtask_queue: None,
             generators: Default::default(),
-            gc_next: GC_TRIGGER,
+            gc_next: GC_FIRST,
+            loose_next: LOOSE_STEP,
+            loose_step: LOOSE_STEP,
+            weak_collections: Default::default(),
             gc_tick: 0,
             name_sites: Default::default(),
             stop: lumen_common::limits::StopFlags::new(),
@@ -2109,6 +2131,8 @@ impl Interp {
             deferred_ns: Default::default(),
             #[cfg(feature = "compiler")]
             str_key_ic: StrKeyIc::new(),
+            #[cfg(feature = "jit")]
+            texts: Default::default(),
             deferred_ns_objs: Default::default(),
             mapped_arguments: Default::default(),
             mapped_cells: Default::default(),
@@ -3867,6 +3891,25 @@ impl Interp {
         ok
     }
 
+    /// The value of index `n` of `o` or of its prototypes, or that none of them has it. `None` when
+    /// one of them is not plain, or has an accessor there.
+    pub(crate) fn plain_index(&self, o: &Gc, n: u32) -> Option<Option<Value>> {
+        let mut inherited: Option<Gc> = None;
+        loop {
+            let at = inherited.as_ref().unwrap_or(o);
+            let b = at.borrow();
+            if !b.ic_plain.get() || !self.plain_for_elems(at) {
+                return None;
+            }
+            if let Some(p) = b.props.at_index(n) {
+                return if p.accessor() { None } else { Some(Some(p.value())) };
+            }
+            let Some(next) = b.proto.clone() else { return Some(None) };
+            drop(b);
+            inherited = Some(next);
+        }
+    }
+
     fn plain_for_elems(&self, o: &Gc) -> bool {
         if !matches!(o.borrow().exotic, Exotic::Array | Exotic::None) {
             return false;
@@ -3934,13 +3977,12 @@ impl Interp {
         // SAFETY: the ways are a separate allocation owned by the memo, accessed on this
         // thread only; `slot_of` never reaches the memo and no reference into it escapes.
         let way = unsafe { &mut *self.str_key_ic.ways.add(h) };
-        if way.shape != shape || way.key != lkey.as_ptr() {
+        if way.shape != shape || way.key.as_ref().is_none_or(|k| k.as_ptr() != lkey.as_ptr()) {
             // A non-index key's slot is a named one, and the shape pins which names there are.
             *way = StrKeyMemo {
-                key: lkey.as_ptr(),
+                key: Some(lkey.clone()),
                 shape,
                 slot: props.slot_of(lkey.as_str()).map_or(StrKeyMemo::ABSENT, |s| s as u32),
-                keep: Some(lkey.clone()),
             };
         }
         (way.slot != StrKeyMemo::ABSENT).then_some(way.slot as usize)
@@ -4124,6 +4166,9 @@ impl Interp {
     /// element (or `undefined`) directly, everything else goes through ToPropertyKey and [[Get]].
     pub(crate) fn get_elem_slow(&mut self, base: &Value, key: &Value) -> Result<Value, Abrupt> {
         if let (Value::Obj(o), Value::Num(n)) = (base, key) {
+            if let Some(found) = crate::eval::array_index(*n).and_then(|_| self.plain_index(o, *n as u32)) {
+                return Ok(found.unwrap_or_default());
+            }
             if let Some(info) = self.typed_arrays.get(&(Gc::as_ptr(o) as usize)).copied() {
                 return Ok(match self.ta_num_index(&info, *n) {
                     Some(idx) => self.ta_read(&info, idx),
@@ -4272,17 +4317,17 @@ impl Interp {
 
 #[cfg(feature = "compiler")]
 impl Interp {
-    /// The word of the own data property that one of the `ways` of a site's cache finds in the
+    /// The word of the own data property that one of the ways of a site's `cache` finds in the
     /// ordinary object `o`, which keeps the value.
     #[inline]
-    pub(crate) fn ic_own_word(o: &Gc, ways: &[std::cell::Cell<crate::bytecode::IcState>]) -> Option<u64> {
+    pub(crate) fn ic_own_word(o: &Gc, cache: &std::cell::Cell<crate::bytecode::IcState>) -> Option<u64> {
         // SAFETY: only guards and a word are read while the borrow lasts.
         let b = unsafe { o.try_borrow_unguarded() }.ok()?;
         if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
             return None;
         }
         let shape = b.props.shape();
-        let way = ways.iter().map(std::cell::Cell::get).find(|w| w.recv_shape == shape && w.depth == 0)?;
+        let way = Self::ic_ways(cache).map(std::cell::Cell::get).find(|w| w.recv_shape == shape && w.depth == 0)?;
         b.props.data_word(way.slot as usize)
     }
 
@@ -4491,7 +4536,7 @@ impl Interp {
     pub(crate) fn try_ic_get(
         &self,
         o: &Gc,
-        name: &Rc<str>,
+        name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         let head = Gc::as_ptr(o);
@@ -4500,13 +4545,17 @@ impl Interp {
         // stub cache (unbounded polymorphism), then re-derive into way 1 with the older ways
         // demoted.
         let shape = unsafe { (*head).borrow().props.shape() };
-        for k in 0..crate::bytecode::PROP_IC_WAYS {
-            let way = self.ic_way(cache, k).get();
+        for way in Self::ic_ways(cache) {
+            let way = way.get();
             if way.recv_shape != shape {
                 continue;
             }
             if let Some(v) = self.ic_shape_probe(head, name, way, false, false) {
                 return Some(v);
+            }
+            // A getter: the read is a call.
+            if way.depth < 0x80 && way.depth & crate::bytecode::IC_GETTER != 0 && self.ic_shape_probe(head, name, way, true, false).is_some() {
+                return None;
             }
         }
         let cached = self.stub_cache.borrow().get_field(shape, name);
@@ -4522,16 +4571,33 @@ impl Interp {
 
     /// The getter function a getter state ([`crate::bytecode::IC_GETTER`]) of the site resolves
     /// `o.<name>` to, validated like a data hit. `None`: no such state, or it no longer holds.
+    /// The string of a text in a program: a field name or a literal. Equal ones are the same string,
+    /// which compares by its address.
+    pub(crate) fn text_of(&self, text: &str) -> crate::lstr::LStr {
+        if let Some(s) = self.texts.borrow().get(text) {
+            return s.clone();
+        }
+        let s: crate::lstr::LStr = text.into();
+        self.texts.borrow_mut().insert(text.into(), s.clone());
+        s
+    }
+
+    /// A string of the program, of which short ones are shared.
+    pub(crate) fn program_text(&self, text: &str) -> Value {
+        const SHARED: usize = 64;
+        if text.len() <= SHARED { Value::Str(self.text_of(text)) } else { Value::str(text) }
+    }
+
     #[inline(always)]
-    fn try_ic_getter(
+    pub(crate) fn try_ic_getter(
         &self,
         o: &Gc,
         name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         let head = Gc::as_ptr(o);
-        for k in 0..crate::bytecode::PROP_IC_WAYS {
-            let st = self.ic_way(cache, k).get();
+        for way in Self::ic_ways(cache) {
+            let st = way.get();
             if st.depth < 0x80 && st.depth & crate::bytecode::IC_GETTER != 0 {
                 if let Some(g) = self.ic_shape_probe(head, name, st, true, false) {
                     return Some(g);
@@ -4541,16 +4607,13 @@ impl Interp {
         None
     }
 
-    /// Cache way `k` of a property site (sites allocate `PROP_IC_WAYS` consecutive cells — see
-    /// `Compiler::new_cache`, which keeps this pointer step in bounds).
-    #[inline]
-    pub(crate) fn ic_way<'a>(
-        &self,
-        cache: &'a std::cell::Cell<crate::bytecode::IcState>,
-        k: usize,
-    ) -> &'a std::cell::Cell<crate::bytecode::IcState> {
-        // SAFETY: `cache` is a site's first way (see `Compiler::new_cache`) and `k` a way index.
-        unsafe { crate::bytecode::PropCaches::way(cache, k) }
+    /// The ways of a property site, whose first one is `cache`.
+    #[inline(always)]
+    fn ic_ways(
+        cache: &std::cell::Cell<crate::bytecode::IcState>,
+    ) -> impl Iterator<Item = &std::cell::Cell<crate::bytecode::IcState>> + Clone {
+        // SAFETY: the interpreter and native code hand out first ways.
+        unsafe { crate::bytecode::PropCaches::ways(cache) }
     }
 
     /// Install `st` as way 1 of the site, demoting the existing ways one step (LRU-ish: a site
@@ -4561,7 +4624,7 @@ impl Interp {
         cache: &std::cell::Cell<crate::bytecode::IcState>,
         st: crate::bytecode::IcState,
     ) {
-        // SAFETY: as `ic_way`.
+        // SAFETY: as `ic_ways`.
         unsafe { crate::bytecode::PropCaches::insert(cache, st) }
     }
 
@@ -4656,7 +4719,7 @@ impl Interp {
                 // StrWrap named entries are shape-pinned (not elem_mode); index/length reads
                 // are exotic-provided and never fill states at this site's name.
                 || (matches!(rb.exotic, Exotic::StrWrap) && non_digit);
-            if recv_shape_ok && rb.ic_plain.get() && rb.props.shape() == st.recv_shape {
+            if recv_shape_ok && (rb.ic_plain.get() || st.recv_shape == VIEW_SHAPE) && rb.props.shape() == st.recv_shape {
                 if depth == 0 {
                     if let Some(p) = rb.props.entry_at(st.slot as usize) {
                         return read(&p);
@@ -4702,7 +4765,7 @@ impl Interp {
     fn ic_get_rederive(
         &self,
         o: &Gc,
-        name: &Rc<str>,
+        name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_MAX_DEPTH};
@@ -4729,14 +4792,16 @@ impl Interp {
         // outside their entries: for any other name, a level of theirs proves absence by shape
         // like an ordinary object.
         let named =
-            name.as_ref() != "length" && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+            name != "length" && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
         let mut absent_exotic = false;
         unsafe {
             for depth in 0..=IC_MAX_DEPTH {
                 let b = (*cur).borrow();
-                if !self.ic_plain_ptr(cur as usize, &b) {
+                let view = depth == 0 && recv_shape == VIEW_SHAPE && !view_answers(name);
+                if !view && !self.ic_plain_ptr(cur as usize, &b) {
                     return None;
                 }
+                absent_ok &= !view;
                 if (depth as usize) < 4 {
                     absent_shapes[depth as usize] = b.props.shape();
                 }
@@ -4749,6 +4814,9 @@ impl Interp {
                     let is_getter = p.accessor();
                     if is_getter && !p.getter().is_some_and(|g| matches!(g, Value::Obj(_))) {
                         return None; // no getter: [[Get]] answers `undefined`
+                    }
+                    if is_getter && recv_shape == VIEW_SHAPE {
+                        return None; // [[Get]] computes what the usual ones do
                     }
                     let v = if is_getter {
                         Value::Undefined
@@ -4868,13 +4936,13 @@ impl Interp {
     fn try_ic_setter(
         &self,
         o: &Gc,
-        name: &Rc<str>,
+        name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_GETTER};
         let head = Gc::as_ptr(o);
-        for k in 0..crate::bytecode::PROP_IC_WAYS {
-            let st = self.ic_way(cache, k).get();
+        for way in Self::ic_ways(cache) {
+            let st = way.get();
             if st.depth < 0x80 && st.depth & IC_GETTER != 0 {
                 if let Some(s) = self.ic_shape_probe(head, name, st, true, true) {
                     return Some(s);
@@ -4922,7 +4990,7 @@ impl Interp {
     pub(crate) fn try_ic_set(
         &mut self,
         o: &Gc,
-        name: &Rc<str>,
+        name: &str,
         v: &Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> bool {
@@ -4945,8 +5013,8 @@ impl Interp {
         // is a likely cache miss.
         let shape = b.props.shape();
         let mut creation = false;
-        for k in 0..crate::bytecode::PROP_IC_WAYS {
-            let st = self.ic_way(cache, k).get();
+        for way in Self::ic_ways(cache) {
+            let st = way.get();
             if st.recv_shape != shape {
                 continue;
             }
@@ -4961,8 +5029,8 @@ impl Interp {
         if creation && b.extensible {
             let epoch = crate::value::proto_epoch();
             let proto_ptr = b.proto.as_ref().map_or(0, |p| Gc::as_ptr(p) as usize);
-            for way in 0..crate::bytecode::PROP_IC_WAYS {
-                let st = self.ic_way(cache, way).get();
+            for way in Self::ic_ways(cache) {
+                let st = way.get();
                 if st.depth == crate::bytecode::IC_CREATE
                     && st.recv_shape == shape
                     && st.mid_shape == epoch
@@ -4971,13 +5039,13 @@ impl Interp {
                     let cached_proto = (((st.mid2_shape as u64) << 32) | st.slot as u64) as usize;
                     if cached_proto == proto_ptr {
                         let hit = b.props.append_new(
-                            name.clone(),
+                            name,
                             Property::plain(v.clone()),
                             st.holder_shape,
                         );
                         // The recorded child shape was reclaimed: record the one it re-minted.
                         if !hit && b.props.shape_is_shared() {
-                            self.ic_way(cache, way).set(crate::bytecode::IcState {
+                            way.set(crate::bytecode::IcState {
                                 holder_shape: b.props.shape(),
                                 ..st
                             });
@@ -5031,7 +5099,7 @@ impl Interp {
         &mut self,
         _o: &Gc,
         mut b: crate::value::RefMut<'_>,
-        name: &Rc<str>,
+        name: &str,
         v: &Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> bool {
@@ -5087,7 +5155,7 @@ impl Interp {
                 walk = next;
             }
         }
-        b.props.insert(name.clone(), Property::plain(v.clone()));
+        b.props.insert(name, Property::plain(v.clone()));
         // A hit appends and switches to the recorded child shape by id: only a shared
         // (transition-tree) shape can be recorded — an owned shape's id is this object's alone
         // and changes on every structural mutation.
@@ -5636,8 +5704,8 @@ impl Interp {
     pub fn mark_html_dda(&mut self, value: &Value) {
         if let Value::Obj(object) = value {
             object.borrow().unplain();
-            #[cfg(feature = "compiler")]
-            crate::bytecode::shared::HTML_DDA.store(true, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(all(feature = "compiler", feature = "jit"))]
+            crate::bytecode::shared::HTML_DDA.turn_on();
             self.html_dda.retain(|d| d.strong_count() > 0);
             if !self.html_dda.iter().any(|d| d.as_ptr() == Gc::as_ptr(object)) {
                 self.html_dda.push(Gc::downgrade(object));
@@ -6619,8 +6687,20 @@ impl Interp {
         if crate::value::cold_body_flush_due() {
             crate::value::flush_cold_lazy_bodies();
         }
-        let before = crate::value::live_objects();
+        let mut before = crate::value::live_objects();
         let pressure = lumen_common::buffer::gc_pressure();
+        self.loose_next = self.loose_next.min(before + self.loose_step);
+        if before >= self.loose_next || pressure {
+            let looked_at = self.release_loose();
+            let left = crate::value::live_objects();
+            if before - left >= LOOSE_STEP {
+                // What comes next goes where that was, in order.
+                crate::value::with_gc_heap(|heap| heap.trim_after_collection());
+            }
+            before = left;
+            self.loose_step = LOOSE_STEP.max(looked_at as i64);
+            self.loose_next = before + self.loose_step;
+        }
         if before <= self.gc_next && !pressure {
             return Ok(());
         }
@@ -6853,6 +6933,37 @@ impl Interp {
     /// `terminating` flag is what makes it stick.
     fn termination(&mut self) -> Abrupt {
         self.throw("Error", "realm terminated")
+    }
+
+    /// Make `data` the entries of the collection `o`, which has none, for as long as it lives.
+    pub(crate) fn give_entries(&mut self, o: &Gc, data: crate::builtins::collection_data::Entries) {
+        use crate::builtins::collection_data::CollectionKind as K;
+        self.gc_track(o);
+        if matches!(data.kind(), K::WeakMap | K::WeakSet) {
+            self.weak_collections.insert(Gc::as_ptr(o) as usize);
+        }
+        o.borrow_mut().call = Callable::Entries(data.at());
+        self.map_data.insert(Gc::as_ptr(o) as usize, data);
+    }
+
+    /// The entries of the Map, Set, WeakMap or WeakSet `o`.
+    #[inline(always)]
+    pub(crate) fn entries_of(&self, o: &Gc) -> Option<&crate::builtins::collection_data::CollectionData> {
+        // SAFETY: the interpreter keeps the entries while the object is there.
+        match unsafe { &o.try_borrow_unguarded().ok()?.call } {
+            Callable::Entries(at) => Some(unsafe { at.as_ref() }),
+            _ => self.map_data.get(&(Gc::as_ptr(o) as usize)).map(|data| &**data),
+        }
+    }
+
+    /// [`Self::entries_of`] to change them.
+    #[inline(always)]
+    pub(crate) fn entries_of_mut(&mut self, o: &Gc) -> Option<&mut crate::builtins::collection_data::CollectionData> {
+        // SAFETY: as above, and all entries are reached through the interpreter.
+        match unsafe { &o.try_borrow_unguarded().ok()?.call } {
+            Callable::Entries(at) => Some(unsafe { &mut *at.as_ptr() }),
+            _ => self.map_data.get_mut(&(Gc::as_ptr(o) as usize)).map(|data| &mut **data),
+        }
     }
 
     /// Pin `o` for the lifetime of its side-table entries (see `gc_pins`).
@@ -7332,7 +7443,9 @@ impl Interp {
             | Callable::SplitView(_)
             | Callable::Cell(_)
             | Callable::Iterator(_)
-            | Callable::View(_) => {
+            | Callable::View(_)
+            | Callable::Entries(_)
+            | Callable::Cursor(_) => {
                 Err(self.throw("TypeError", "value is not a function"))
             }
             Callable::Native(_) | Callable::NativeData(_) => self
@@ -8044,6 +8157,9 @@ impl Interp {
     ) -> Result<Value, Abrupt> {
         #[cfg(feature = "compiler")]
         if let Some(body) = crate::bytecode::shared::body_of(fn_obj) {
+            if body.proto.data.unwritten() {
+                crate::ir::write(self, &body.proto)?;
+            }
             return self.call_ir(func, body, closure, this, args, is_construct, fn_obj);
         }
         // A body the parser skipped is parsed here, on the first call; a SyntaxError in it
@@ -9162,6 +9278,8 @@ impl Interp {
             | Callable::Cell(_)
             | Callable::Iterator(_)
             | Callable::View(_)
+            | Callable::Entries(_)
+            | Callable::Cursor(_)
             | Callable::Resolver(..)
             | Callable::WrappedShadow(_)
             | Callable::WrappedCross(_)
@@ -9869,16 +9987,19 @@ pub(crate) const STR_KEY_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 const _: () = assert!(STR_KEY_IC_LEN.is_power_of_two());
 
 /// One way of [`StrKeyIc`]: own non-index `key` sits at entry `slot` of every object of
-/// `shape`, or none of them has it ([`StrKeyMemo::ABSENT`]). `keep` holds the key alive, so its address (the identity compared) is never reused
-/// while memoized; an empty way has a null `key`.
+/// `shape`, or none of them has it ([`StrKeyMemo::ABSENT`]). The key is held alive, so its address (the
+/// identity compared, which is the word native code reads) is never reused while memoized; that of an
+/// empty way is null.
 #[cfg(feature = "compiler")]
 #[repr(C)]
 pub(crate) struct StrKeyMemo {
-    pub(crate) key: *const u8,
+    pub(crate) key: Option<crate::lstr::LStr>,
     pub(crate) shape: u32,
     pub(crate) slot: u32,
-    keep: Option<crate::lstr::LStr>,
 }
+
+#[cfg(feature = "compiler")]
+const _: () = assert!(std::mem::size_of::<StrKeyMemo>() == std::mem::size_of::<usize>() + 8);
 
 #[cfg(feature = "compiler")]
 impl StrKeyMemo {
@@ -9896,12 +10017,7 @@ pub(crate) struct StrKeyIc {
 impl StrKeyIc {
     fn new() -> StrKeyIc {
         let ways: Box<[StrKeyMemo]> = (0..STR_KEY_IC_LEN)
-            .map(|_| StrKeyMemo {
-                key: std::ptr::null(),
-                shape: 0,
-                slot: 0,
-                keep: None,
-            })
+            .map(|_| StrKeyMemo { key: None, shape: 0, slot: 0 })
             .collect();
         StrKeyIc {
             ways: Box::into_raw(ways) as *mut StrKeyMemo,

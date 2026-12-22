@@ -452,6 +452,7 @@ impl Runtime {
             lumen_node::shutdown_native_resources(self.engine.ctx());
         }
         self.engine.write_cpu_profile();
+        lumen_common::fastalloc::abandon();
         std::process::exit(code)
     }
 }

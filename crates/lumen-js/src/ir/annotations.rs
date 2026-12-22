@@ -2,12 +2,13 @@
 //!
 //! Nothing checks them when the program runs, so they are only what is expected of a variable.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use lumen_vm::ir::Type;
 
 use crate::ast::{FnSource, Function};
+use crate::fasthash::FastMap;
 use crate::srctext::Src;
 use crate::typescript::{side_table_for, SideTable};
 #[cfg(feature = "typed")]
@@ -35,8 +36,8 @@ impl Annotations {
 
     /// The types of the parameters and variables of `f` by name, whose signature is that of `signed`: the
     /// class for a constructor. A name with several types has none.
-    pub fn variables(&self, f: &Function, signed: &Function) -> HashMap<String, Type> {
-        let (Some((from, to)), Some((start, _))) = (self.range(f), self.range(signed)) else { return HashMap::new() };
+    pub fn variables(&self, f: &Function, signed: &Function) -> FastMap<String, Type> {
+        let (Some((from, to)), Some((start, _))) = (self.range(f), self.range(signed)) else { return FastMap::default() };
         let mut found: BTreeMap<u32, Option<Type>> = BTreeMap::new();
         #[cfg(feature = "typed")]
         if let Some(types) = self.checked.as_ref().and_then(|t| t.fn_at(start)) {
@@ -50,7 +51,7 @@ impl Annotations {
             let known = found.entry(at).or_insert(ty);
             if ty.is_some() { *known = ty; }
         }
-        let mut names: HashMap<String, Option<Type>> = HashMap::new();
+        let mut names: FastMap<String, Option<Type>> = FastMap::default();
         for (at, ty) in found {
             let Some(name) = self.name(at) else { continue };
             let known = names.entry(name.to_string()).or_insert(ty);

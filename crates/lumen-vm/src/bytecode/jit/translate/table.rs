@@ -3,6 +3,8 @@
 //! zero fields) branches to the op's helper, which runs the interpreter's semantics; nothing is
 //! written before the last guard passed.
 
+use crate::bytecode::jit::frozen::{Frozen, Text};
+use crate::bytecode::jit::profile::Samples;
 use lumen_codegen::ir::ArgWrite;
 use lumen_codegen::{AliasClass, AliasSet, BinaryOp, Block, CallEffects, ConvOp, FloatCC, IntCC, MemFlags, MemKind, Type, Value as V};
 
@@ -405,7 +407,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let (w0, w1) = self.bool_words(b);
                 self.fb.jump(commit, &[w0, w1]);
             } else {
-                if handle && self.borrow_def != Some(a) {
+                if handle && !self.own_word && self.borrow_def != Some(a) {
                     let ptr = if PTR == Type::I64 { pay } else { self.fb.convert(ConvOp::Wrap, PTR, pay) };
                     self.rc_inc_ptr(ptr);
                 }
@@ -572,7 +574,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// constant key `k` (else to `slow`).
     fn field_entry(&mut self, fs: &FieldSpec, insn: &Insn, h: V, slow: Block) -> V {
         let k = insn.k();
-        let icp = self.sym(Sym::Ic(insn.ic() as u32), self.p.ic(insn.ic()) as *const _ as i64);
+        let icp = self.sym(Sym::Ic(insn.ic() as u32), self.p.site(insn.ic()) as i64);
         let hint = self.fb.load(U32_AS_PTR, icp, 0);
         let one = self.ptrc(1);
 
@@ -786,7 +788,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The number word `w` read for `R(a)`: into its variable when the read is typed (then to
     /// the typed read's end), else stored boxed; continues at `join`.
-    fn num_word_to(&mut self, a: usize, w: V, join: Block, commit: Block) -> Result<(), String> {
+    pub(super) fn num_word_to(&mut self, a: usize, w: V, join: Block, commit: Block) -> Result<(), String> {
         if let Some((r, done)) = self.typed {
             if r == a {
                 let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
@@ -831,7 +833,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             && self.kind(insn.b()) == Kind::Boxed
             && L::JIT_FIELD
                 .and_then(|f| f.num)
-                .is_some_and(|n| (n.key)(self.p as *const crate::bytecode::Proto<L> as *const u8, insn.k()))
+                .is_some_and(|n| (n.key)(self.p.at().cast(), insn.k()))
     }
 
     /// `GetField` of a key the language computes as a number (`FieldNum`).
@@ -920,6 +922,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `GetIndex a, b, c` through the language's element emitter: a number element converted
     /// here, anything else through the encoding's `unpack`.
     pub(super) fn get_index_elem(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        if self.text_index(pc, insn)? {
+            return Ok(());
+        }
         let es = L::JIT_ELEM.ok_or("no elem spec")?;
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         self.boxed(a)?;
@@ -941,8 +946,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// [`Tr::elem_path`] of an access of `q`.
-    pub(super) fn elem_path_in(&self, q: &crate::bytecode::Proto<L>, pc: usize, insn: &Insn) -> ElemPath {
-        seen_elem_path(q, pc + insn.len as usize - 1, insn.op() == Some(Op::SetIndex), self.aot)
+    pub(super) fn elem_path_in(&self, q: &Frozen<L>, pc: usize, insn: &Insn) -> ElemPath {
+        seen_elem_path::<L>(&q.jit, pc + insn.len as usize - 1, insn.op() == Some(Op::SetIndex), self.aot)
     }
 
     /// The end of a read whose fast path produced the borrowed word `w` (encoding `words`) for
@@ -1004,9 +1009,23 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn ic_field_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let fs = L::JIT_FIELD.ok_or("no field spec")?;
         let (a, b) = (insn.a(), insn.b());
-        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+        let cells = self.p.ic(insn.ic());
         self.boxed(a)?;
+        if self.computed_get(pc, insn)? {
+            return Ok(());
+        }
         let slow = self.fb.create_block();
+        let kind = self.host.zip(L::JIT_KIND_FIELD).and_then(|(host, find)| find(host, self.p.whole(), pc));
+        if let Some((tag, steady)) = kind {
+            let t = self.tag(b);
+            let is = self.is_tag(t, tag);
+            self.guard_or(is, slow);
+            steady.guard(&mut self.fb, slow);
+            self.pins.push(steady.pin);
+            let w = self.i64c(steady.word as i64);
+            let join = self.fb.create_block();
+            return self.finish_word(pc, insn, a, w, fs.words, slow, join);
+        }
         let obj = self.slot_addr(b);
         let Some(w) = (fs.get)(&mut self.fb, cells, obj, slow) else {
             self.fb.jump(slow, &[]);
@@ -1029,7 +1048,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let fs = L::JIT_FIELD.ok_or("no field spec")?;
         let set = fs.set.ok_or("no field store")?;
         let (a, b) = (insn.a(), insn.b());
-        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+        let cells = self.p.ic(insn.ic());
         let join = self.fb.create_block();
         let obj = self.slot_addr(b);
         let kind = self.kind(a);
@@ -1057,7 +1076,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let miss = self.fb.create_block();
         let w = self.word_borrowed(fs.words, a, miss);
-        if (set.create)(&mut self.fb, cells, obj, w, miss) {
+        if self.host.is_some_and(|host| (set.create)(&mut self.fb, std::ptr::from_ref(host).cast(), cells, obj, w, miss)) {
             self.retain_borrowed(fs.words, a);
             self.fb.jump(join, &[]);
         } else {
@@ -1169,7 +1188,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The word (encoding `words`) of `R(r)` without taking a reference: a number, nil, a
     /// boolean or an inline counted handle; anything else to `miss`.
-    fn word_borrowed(&mut self, words: PackFns, r: usize, miss: Block) -> V {
+    pub(super) fn word_borrowed(&mut self, words: PackFns, r: usize, miss: Block) -> V {
         let lay = words.layout;
         let bt = <L::Value as VmValue>::BOOL_TAG;
         match (self.var(r), self.kind(r)) {
@@ -1276,6 +1295,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(join, &[]);
 
         self.fb.switch_to_block(slow);
+        if !self.aot && self.p.jit.elem_grew(pc + insn.len as usize - 1) {
+            self.append_elem(insn, join);
+        }
         self.fb.mark_cold();
         self.generic(pc, insn)?;
         if !self.fb.is_filled() {
@@ -1339,9 +1361,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let a = insn.a();
         self.boxed(a)?;
         let slow = self.fb.create_block();
-        // SAFETY: the language outlives the building of a unit for it.
-        let host = self.host.map(|l| unsafe { &*l });
-        let Some(found) = emit(&mut self.fb, host, &mut self.pins, self.p, pc, self.lang, None, slow) else {
+        let host = self.host;
+        let Some(found) = host.and_then(|host| emit(&mut self.fb, host, &mut self.pins, self.p.whole(), pc, self.lang, None, slow)) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);
@@ -1395,7 +1416,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let live = L::AOT_SLOT_FIELD?;
             // The image linker relocates the symbol. In-process LLVM uses
             // the live address in its import table instead.
-            let cells = self.sym(Sym::Ic(insn.ic() as u32), self.p.ic(insn.ic()) as *const _ as i64);
+            let cells = self.sym(Sym::Ic(insn.ic() as u32), self.p.site(insn.ic()) as i64);
             let access = if write {
                 SlotAccess::Write
             } else if self.read_callee(insn.a()) {
@@ -1405,7 +1426,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             };
             live(&mut self.fb, cells, obj, access, slow)
         } else {
-            let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+            let cells = self.p.ic(insn.ic());
             let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
             emit?(&mut self.fb, cells, name, obj, slow)
         }
@@ -1588,9 +1609,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 const _: () = assert!(VS == 16);
 
 /// The path of the element access of `q` whose last word is at `last` by what it saw.
-pub(super) fn seen_elem_path<L: Lang>(q: &crate::bytecode::Proto<L>, last: usize, set: bool, aot: bool) -> ElemPath {
+pub(super) fn seen_elem_path<L: Lang>(q: &impl Samples, last: usize, set: bool, aot: bool) -> ElemPath {
     let Some(es) = L::JIT_ELEM else { return ElemPath::Both };
-    let (plain, view) = q.jit.elem_seen(last);
+    let (plain, view) = q.elem_seen(last);
     let has_view = if set { es.set_num_view.is_some() } else { es.get_view.is_some() };
     match view {
         Some(kind) if !plain && !aot && has_view => ElemPath::View(kind),

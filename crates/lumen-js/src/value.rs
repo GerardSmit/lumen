@@ -534,6 +534,11 @@ pub enum Callable {
     Iterator(Box<[Value; 3]>),
     /// Not callable: where the elements of a TypedArray are, once one was read or written.
     View(Box<crate::builtins::typedarray::TaWin>),
+    /// Not callable: the entries of a Map, Set, WeakMap or WeakSet, which the interpreter owns (see
+    /// `Interp::map_data`) for as long as the object is there.
+    Entries(std::ptr::NonNull<crate::builtins::collection_data::CollectionData>),
+    /// Not callable: how far a Map or Set iterator is.
+    Cursor(Box<crate::builtins::collections::Cursor>),
 }
 
 /// Cold payloads boxed out of [`Callable`], so every non-callable ordinary object does not pay
@@ -588,6 +593,8 @@ impl Callable {
                 | Callable::Cell(_)
                 | Callable::Iterator(_)
                 | Callable::View(_)
+                | Callable::Entries(_)
+                | Callable::Cursor(_)
         )
     }
 
@@ -857,6 +864,37 @@ impl Object {
         }
     }
 
+    /// An object with the properties of `from`, and room for `more` after them. `None` unless they are
+    /// all plain data properties under names.
+    pub(crate) fn new_copy(proto: Gc, from: &Props, more: usize) -> Option<Gc> {
+        if from.named_len() + more > heap::INLINE_PROPS_WIDE {
+            return Some(Self::new_with_parts(Some(proto), from.plain_copy::<&str>(&[], more)?, Exotic::None));
+        }
+        if !from.all_plain() {
+            return None;
+        }
+        let mut props = from.plain_shell();
+        let class = heap::SlotClass::inline_for(from.named_len() + more);
+        // SAFETY: the class has the slots that are written, and the vector over them stays in this box.
+        with_gc_state(|state| unsafe {
+            let p = state.heap.alloc(class as usize);
+            let slots = heap::inline_props(p);
+            let count = from.write_plain(slots);
+            props.entries = props::EntryVec::inline_raw(slots, count, class.inline_cap());
+            p.write(ObjCell::new(Object {
+                proto: Some(proto),
+                props,
+                call: Callable::None,
+                exotic: Exotic::None,
+                extensible: true,
+                ic_plain: Cell::new(true),
+                is_constructor: false,
+                gc_internal: lumen_vm::heap::GcScratch::new(),
+            }));
+            Some(Gc::from_raw(p))
+        })
+    }
+
     /// Allocate the usual plain object, with four unboxed numbers in the smallest
     /// inline class which can hold them. There are no descriptor or sidecar allocations.
     #[cfg(feature = "embed")]
@@ -1040,9 +1078,31 @@ impl Object {
         )
     }
 
+    /// [`Object::new_array_from_vec`] with room for `room` elements in all.
+    pub(crate) fn new_array_with_room(proto: Option<Gc>, values: Vec<Value>, room: usize) -> Gc {
+        if room <= heap::ARRAY_SLOTS_MAX.max(values.len()) {
+            return Self::new_array_from_vec(proto, values);
+        }
+        let len = values.len();
+        let mut packed = Vec::with_capacity(room);
+        packed.extend(values.into_iter().map(PackedValue::pack));
+        Self::new_array_parts(
+            proto,
+            Props::array_shell(),
+            room,
+            [array_length(len)],
+            |d, slot, _| unsafe { d.install_in_box(slot, props::PackedVec::from(packed)) },
+        )
+    }
+
     /// A new plain Array holding a copy of `src`'s packed plain elements `start..end`, or `None`
     /// when that run isn't all plain data elements in packed storage.
     pub(crate) fn slice_packed(src: &Object, start: usize, end: usize, proto: Gc) -> Option<Gc> {
+        if end.saturating_sub(start) <= heap::ARRAY_SLOTS_MAX {
+            let run = src.props.packed_elements()?.get(start..end)?;
+            let whole = !run.iter().any(PackedValue::is_hole);
+            return whole.then(|| Self::new_array_from_iter(Some(proto), run.iter().map(PackedValue::unpack)));
+        }
         let run = src.props.clone_packed_run(start, end)?;
         Some(Self::new_array_from_packed(Some(proto), run))
     }
@@ -1742,7 +1802,7 @@ pub(crate) const PROP_ACCESSOR: usize = 1;
 pub(crate) const PROP_WRITABLE: usize = 2;
 pub(crate) const PROP_ENUMERABLE: usize = 4;
 pub(crate) const PROP_CONFIGURABLE: usize = 8;
-const PROP_FLAG_MASK: usize = 15;
+pub(crate) const PROP_FLAG_MASK: usize = 15;
 /// A writable, enumerable, configurable data property (what every packed element is).
 pub(crate) const PROP_PLAIN: usize = PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE;
 
@@ -2006,7 +2066,7 @@ mod heap;
 pub(crate) mod memwalk;
 pub(crate) use heap::CLASS_NAMES as SLOT_CLASS_NAMES;
 mod props;
-pub(crate) use props::FnMaps;
+pub(crate) use props::{FnMaps, Names};
 pub use props::Props;
 pub(crate) use props::{bump_proto_epoch, fn_key, proto_epoch, shape_table_census};
 
@@ -2016,7 +2076,7 @@ pub(crate) fn shape_count() -> usize {
 }
 #[cfg(feature = "jit")]
 pub(crate) use props::{JIT_SHAPE_ODD, MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, jit_props_layout, jit_shared_shape, proto_epoch_addr};
-pub(crate) use props::{intern_key, key_value};
+pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).
 #[inline(always)]

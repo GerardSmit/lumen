@@ -43,6 +43,8 @@ pub(super) const SCOPE: AliasClass = AliasClass(21);
 pub(super) const TAW: AliasClass = AliasClass(22);
 /// Header fields of a typed array's byte store.
 pub(super) const TST: AliasClass = AliasClass(23);
+/// The entries of Maps and Sets, which no emitted code reads itself.
+pub(super) const MAPS: AliasClass = AliasClass(24);
 /// The value words of variables' cells.
 pub(super) const CELL: AliasClass = AliasClass(25);
 /// The bytes of typed arrays; outside `HEAP`, nothing else lives there.
@@ -56,6 +58,10 @@ pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC];
 pub(crate) const ELEMENT_WRITES: &[AliasClass] = &[OBJ, VAL, DENSE, RC];
 /// What adding a property to an object writes, a prototype maybe.
 pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, DENSE, RC, ICS];
+/// What an entry new to a Map or Set writes.
+pub(crate) const ENTRY_WRITES: &[AliasClass] = &[MAPS, RC];
+/// What writing elements of a typed array writes.
+pub(crate) const VIEW_WRITES: &[AliasClass] = &[TAB];
 /// The memo of the slots of keys.
 pub(crate) const KEY_MEMO: &[AliasClass] = &[ICS];
 /// What the start of a loop writes: the counts of its sequence and of what it replaces, which may
@@ -89,7 +95,7 @@ pub(super) fn dense() -> MemFlags {
 }
 
 pub(super) fn str() -> MemFlags {
-    MemFlags::new(STR)
+    MemFlags::new(STR).stable()
 }
 
 pub(super) fn ics() -> MemFlags {

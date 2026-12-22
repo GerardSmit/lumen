@@ -458,6 +458,7 @@ mod softfloat_tests {
                 fcopysign: true,
                 checked_i32: false,
                 checked_i64: false,
+                least_out_of_range: false,
                 js_to_i32: false,
             },
         );
@@ -1106,7 +1107,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
 
     for &b in &order {
         let start = l.vc.insts.len();
-        let bparams: Vec<Value> = f.blocks[b.index()].params.clone();
+        let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
             l.args(&targets);

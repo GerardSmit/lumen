@@ -3,26 +3,63 @@
 //! not produce results. As for reads, the index is the *last* word, including
 //! any auxiliary word. A single observation against the trend cancels a
 //! cold hint even if the other counter has already saturated.
+//!
+//! The byte above them has how many times in a row it went the same way: which way and how often so
+//! far (four bits), how often the last time before it changed (three), and whether that was another
+//! number than the time before (one).
 
 use std::cell::Cell;
 
-use super::{analyze, ElemClass, ProtoJit, Sample, ViewKinds, FB_ELEM_NAMED, FB_ELEM_PLAIN, FB_ELEM_VIEW, FB_KINDS, FB_NUM, FB_OTHER};
+use super::frozen::{Frozen, Text};
+use super::{
+    analyze, ElemClass, ProtoJit, Sample, ViewKinds, FB_ELEM_GREW, FB_ELEM_NAMED, FB_ELEM_PLAIN, FB_ELEM_TEXT, FB_ELEM_VIEW, FB_KINDS, FB_NUM, FB_OTHER,
+    FB_STEP_ENTRY, FB_STEP_INDEX, FB_STEP_PAIR,
+};
 use crate::bytecode::op::ArithOp;
 use crate::bytecode::op::CmpOp;
-use crate::bytecode::{Insn, Lang, Op, Proto};
+use crate::bytecode::{Insn, Lang, Op};
 
 /// A conditional jump with this sample jumped or fell through.
 #[inline(always)]
 pub(in crate::bytecode) fn note_branch(cell: &Cell<Sample>, taken: bool) {
-    let old = cell.get();
-    let shift = (taken as u32) << 2;
-    if old >> shift & 15 != 15 {
-        cell.set(old + (1 << shift));
-    } else if old >> (4 - shift) & 15 >= 2 {
+    if taken {
+        note_way::<4>(cell);
+    } else {
+        note_way::<0>(cell);
+    }
+}
+
+/// The most that is told of how often a branch goes the same way in a row.
+const RUN: Sample = 7;
+
+/// `old` with the times in a row counted on.
+#[inline(always)]
+fn run_of_branches(old: Sample, taken: bool) -> Sample {
+    let run = old >> 8 & RUN;
+    if old >> 11 & 1 == taken as Sample {
+        return if run == RUN { old } else { old + (1 << 8) };
+    }
+    let mut new = old & 0xf0ff | 1 << 8 | (taken as Sample) << 11;
+    // Once is what the way out of a loop is taken.
+    if run > 1 {
+        let same = old >> 12 & RUN == run;
+        new = new & 0x0fff | run << 12 | (!same as Sample) << 15;
+    }
+    new
+}
+
+/// A conditional jump with this sample went the way whose count is at bit `AT`.
+#[inline(always)]
+pub(in crate::bytecode) fn note_way<const AT: u32>(cell: &Cell<Sample>) {
+    let old = run_of_branches(cell.get(), AT != 0);
+    cell.set(old);
+    if old & 15 << AT != 15 << AT {
+        cell.set(old + (1 << AT));
+    } else if old & 14 << (4 - AT) != 0 {
         // Both ways taken and this one saturated: halve both, so the counts keep the
         // ratio of the two ways (how many iterations a loop runs per exit). Neither
         // reaches zero, so no edge turns rare.
-        cell.set((old >> 1 & 0x77) + (1 << shift));
+        cell.set((old & 0xff00 | old >> 1 & 0x77) + (1 << AT));
     }
 }
 
@@ -44,11 +81,24 @@ pub(in crate::bytecode) fn note_elem(cell: &Cell<Sample>, class: ElemClass) {
             let seen = if old & FB_ELEM_VIEW != 0 { old } else { old & ((1 << FB_KINDS) - 1) };
             seen | FB_ELEM_VIEW | ViewKinds::bit(k) << FB_KINDS
         }
+        ElemClass::Text if old & FB_ELEM_VIEW == 0 => old | FB_ELEM_TEXT,
         _ => old | FB_ELEM_PLAIN,
     };
     if new != old {
         cell.set(new);
     }
+}
+
+/// A step of a loop with this sample went on to `position`.
+#[inline(always)]
+pub(in crate::bytecode) fn note_step<L: Lang>(cell: &Cell<Sample>, position: &L::Value) {
+    let (Some(seq), Some(at)) = (L::JIT_SEQUENCE, L::num(position)) else { return };
+    let how = match at {
+        at if at >= 0.0 => FB_STEP_INDEX,
+        at if (seq.pairs)(at) => FB_STEP_PAIR,
+        _ => FB_STEP_ENTRY,
+    };
+    cell.set(cell.get() | how);
 }
 
 /// The key of an element access with this sample is no number.
@@ -87,6 +137,13 @@ pub(in crate::bytecode) fn note_access<L: Lang>(cell: &Cell<Sample>, lang: &mut 
     }
 }
 
+impl Samples for ProtoJit {
+    #[inline(always)]
+    fn feedback(&self, last: usize) -> Sample {
+        self.fb.get().and_then(|v| v.get(last)).map_or(0, Cell::get)
+    }
+}
+
 impl ProtoJit {
     /// The samples of the words of the function, one each.
     #[inline(always)]
@@ -95,37 +152,99 @@ impl ProtoJit {
     }
 
     #[inline(always)]
+    pub(in crate::bytecode) fn note_step<L: Lang>(&self, last: usize, position: &L::Value) {
+        if let Some(cell) = self.feedback_cell(last) {
+            note_step::<L>(cell, position);
+        }
+    }
+
+    #[inline(always)]
     pub(in crate::bytecode) fn note_branch(&self, last: usize, taken: bool) {
         if let Some(cell) = self.feedback_cell(last) {
             note_branch(cell, taken);
         }
     }
+}
+
+/// The feedback of a function.
+pub(super) trait Samples {
+    /// Of the instruction whose last word is at `last`.
+    fn feedback(&self, last: usize) -> Sample;
+
+    /// Whether the element access ending at `last` had keys that are no numbers.
+    fn elem_named(&self, last: usize) -> bool {
+        self.feedback(last) & (FB_ELEM_VIEW | FB_ELEM_NAMED) == FB_ELEM_NAMED
+    }
+
+    /// Whether the element read ending at `last` saw texts and nothing else.
+    fn elem_text(&self, last: usize) -> bool {
+        self.feedback(last) & (FB_ELEM_VIEW | FB_ELEM_PLAIN | FB_ELEM_TEXT) == FB_ELEM_TEXT
+    }
+
+    /// Whether the steps of the loop at `last` were all over entries, and whether those made pairs.
+    fn steps_entries(&self, last: usize) -> Option<bool> {
+        match self.feedback(last) {
+            FB_STEP_ENTRY => Some(false),
+            FB_STEP_PAIR => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Whether the element store ending at `last` added elements to lists and saw nothing else.
+    fn elem_grew(&self, last: usize) -> bool {
+        self.feedback(last) & (FB_ELEM_VIEW | FB_ELEM_GREW) == FB_ELEM_GREW
+    }
+
+    /// Whether the element read ending at `last` gave something else than a number.
+    fn elem_other(&self, last: usize) -> bool {
+        self.feedback(last) & FB_OTHER != 0
+    }
+
+    /// Whether the access ending at `last` saw a view.
+    fn saw_view(&self, last: usize) -> bool {
+        self.feedback(last) & FB_ELEM_VIEW != 0
+    }
+
+    /// The containers an element access ending at `last` saw: whether ordinary (or other) ones,
+    /// and views with their kinds.
+    fn elem_seen(&self, last: usize) -> (bool, Option<ViewKinds>) {
+        let f = self.feedback(last);
+        (f & FB_ELEM_PLAIN != 0, (f & FB_ELEM_VIEW != 0).then(|| ViewKinds::of(f >> FB_KINDS)))
+    }
 
     /// How often the conditional jump `insn` at `pc` fell through and how often it jumped,
     /// relative to each other (counts saturate at 15).
-    pub(super) fn branch_counts(&self, pc: usize, insn: Insn) -> (u8, u8) {
+    fn branch_counts(&self, pc: usize, insn: Insn) -> (u8, u8) {
         let counts = self.feedback(pc + insn.len as usize - 1);
         (counts as u8 & 15, counts as u8 >> 4)
     }
 
+    /// How often in a row the conditional jump `insn` at `pc` went the same way before it went the
+    /// other way once, when that was as often the last two times, and not many.
+    fn steady_run(&self, pc: usize, insn: Insn) -> Option<u8> {
+        let sample = self.feedback(pc + insn.len as usize - 1);
+        let run = sample >> 12 & RUN;
+        (sample >> 15 == 0 && run != 0 && run != RUN).then_some(run as u8)
+    }
+
     /// The share of the runs of the conditional jump `insn` at `pc` that jumped; `None` for
     /// another instruction and one that never ran.
-    pub(super) fn jumped(&self, pc: usize, insn: Insn) -> Option<f32> {
+    fn jumped(&self, pc: usize, insn: Insn) -> Option<f32> {
         let (fell, jumped) = self.branch_counts(pc, insn);
         (counted(insn) && fell + jumped != 0).then(|| f32::from(jumped) / f32::from(fell + jumped))
     }
 
     /// Whether the conditional jumps among `insns` say that none of them ran.
-    pub(super) fn idle(&self, insns: &[(usize, Insn)]) -> bool {
+    fn idle(&self, insns: &[(usize, Insn)]) -> bool {
         let mut jumps = insns.iter().filter(|(_, i)| counted(*i)).peekable();
         jumps.peek().is_some() && jumps.all(|&(pc, i)| self.branch_counts(pc, i) == (0, 0))
     }
 
     /// The unobserved successor after at least fifteen identical outcomes.
     /// No other opcodes interpret their feedback as a branch count.
-    pub(super) fn rare_edge(&self, pc: usize, insn: Insn) -> Option<usize> {
+    fn rare_edge(&self, pc: usize, insn: Insn) -> Option<usize> {
         let next = pc + insn.len as usize;
-        let counts = self.feedback(next - 1);
+        let counts = self.feedback(next - 1) & 0xff;
         if !matches!(counts, 0x0f | 0xf0) || !counted(insn) {
             return None;
         }
@@ -138,8 +257,8 @@ impl ProtoJit {
 const NEAR: usize = 8;
 const AROUND: usize = 64;
 
-impl<L: Lang> Proto<L> {
-    /// The [`ProtoJit::rare_edge`] of the conditional jump `insn` at `pc` that is worth a guard:
+impl<L: Lang> Frozen<L> {
+    /// The [`Samples::rare_edge`] of the conditional jump `insn` at `pc` that is worth a guard:
     /// one that is not back on the other way, or at the end of the loop or the function, after a
     /// few instructions that need no feedback.
     pub(super) fn rare_way(&self, pc: usize, insn: Insn) -> Option<usize> {
@@ -242,7 +361,7 @@ pub(super) enum Incoming {
 impl Incoming {
     pub(super) fn observe(
         dest: &mut [Self],
-        jit: &ProtoJit,
+        jit: &impl Samples,
         pc: usize,
         insn: Insn,
         at: &[u32],

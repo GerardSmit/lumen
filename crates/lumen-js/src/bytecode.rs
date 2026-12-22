@@ -108,10 +108,9 @@ pub const IC_ABSENT: u8 = 0xFC;
 /// `mid_ok` flag of an `IC_ABSENT` state: some level is an Array or a String wrapper (the
 /// site's name is neither `length` nor digit-led, so their entries alone decide it).
 pub const IC_ABSENT_EXOTIC: u8 = 4;
-/// Way count of a property IC site: `Compiler::new_cache` allocates this many consecutive
-/// cells and the probes walk all of them (objects of a few kinds, each with or without some of its
-/// optional properties, are that many shapes, and a site with more of them than ways derives them
-/// again and again).
+/// Way count of a property IC site; the probes walk all of them (objects of a few kinds, each with or
+/// without some of its optional properties, are that many shapes, and a site with more of them than
+/// ways derives them again and again).
 pub const PROP_IC_WAYS: usize = 8;
 /// Flag bit OR'd into `IcState::depth` when the HOLDER is an `Exotic::Array` (including a
 /// depth-0 array receiver — `arr.length`, and `Array.prototype`, itself an Array exotic, as a
@@ -267,14 +266,16 @@ impl IcState {
 
 impl lumen_vm::exec::IcSlot for IcState {
     const EMPTY: IcState = IcState::EMPTY;
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.depth == IC_EMPTY
+    }
 }
 
-/// A chunk's property inline caches, one page of `PROP_IC_WAYS` cells per site (a single-cell
-/// consumer such as `instanceof` takes a whole page too, so a site's ways never straddle pages),
-/// allocated on the first access to the site. Cell addresses stay valid while the chunk lives,
-/// for baked JIT references and `Interp::ic_way` steps within the page.
+/// The property inline caches of a code unit.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub(crate) type PropCaches = lumen_vm::exec::IcPages<IcState, PROP_IC_WAYS>;
+pub(crate) type PropCaches = lumen_vm::exec::IcSites<IcState, PROP_IC_WAYS>;
 
 /// Which update `UpdateLocal` performs, and the value it leaves on the stack: `Pre*` push the
 /// updated value, `Post*` push the original (coerced) value, `*Discard` push nothing (the update
@@ -538,6 +539,7 @@ pub fn run(
 /// a class constructor that Lumen IR wrote runs its body; anything else constructs normally.
 #[cfg(feature = "compiler")]
 pub(crate) fn construct_body(i: &mut Interp, ctor: &Value, inst: Gc, new_target: Value, args: &[Value]) -> Result<Value, Abrupt> {
+    shared::ensure_written(i, ctor)?;
     let callee = match ctor {
         Value::Obj(o) => match &o.borrow().call {
             crate::value::Callable::User(u) => match (u.func.code.get(), &u.body) {

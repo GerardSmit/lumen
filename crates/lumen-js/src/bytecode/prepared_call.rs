@@ -195,6 +195,11 @@ fn resolve(i: &mut Interp, callee: &Value) -> Kind {
     if !i.proxies.is_empty() && i.proxies.contains_key(&key) {
         return Kind::Generic;
     }
+    // The call itself reports why it cannot be written.
+    #[cfg(feature = "compiler")]
+    if shared::ensure_written(i, callee).is_err() {
+        return Kind::Generic;
+    }
     let b = o.borrow();
     match &b.call {
         Callable::Native(f) => {

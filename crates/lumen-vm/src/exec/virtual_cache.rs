@@ -98,9 +98,9 @@ impl<T: Copy, const SETS: usize, const WAYS: usize> FieldCache<T, SETS, WAYS> {
         })
     }
 
-    pub fn insert_field(&mut self, shape: u32, name: &Rc<str>, target: T) {
+    pub fn insert_field(&mut self, shape: u32, name: &str, target: T) {
         if let Some(selector) = Self::field_selector(shape, name) {
-            self.insert(selector, (shape, name.clone()), target);
+            self.insert(selector, (shape, name.into()), target);
         }
     }
 }

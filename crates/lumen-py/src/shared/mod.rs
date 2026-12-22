@@ -262,7 +262,7 @@ impl FnSlot {
                 let mut upvals = Vec::with_capacity(1 + f.closure.len());
                 upvals.push(Value::Obj(f.globals.clone()));
                 upvals.extend(f.closure.iter().map(|c| Value::Obj(c.clone())));
-                self.plain.adopt(Closure { proto, upvals: upvals.into_boxed_slice() })
+                self.plain.adopt(Closure::new(proto, upvals.into_boxed_slice()))
             }
         };
         if !c.proto.data.gen {
@@ -279,7 +279,7 @@ impl FnSlot {
         }
         let code = f.code.borrow().clone();
         let proto = CodeSlot::twin(&code)?.clone();
-        Some(self.twin.adopt(Closure { proto, upvals: plain.upvals.clone() }))
+        Some(self.twin.adopt(Closure::new(proto, plain.upvals.clone())))
     }
 
     /// [`FnSlot::traced`] when calls run the closure in place.
@@ -416,7 +416,7 @@ impl Interp {
             Some(first) if proto.data.ir && code.has(crate::bytecode::CO_CLASS_BODY) => *first = Value::Obj(ns.clone()),
             _ => upvals.push(Value::Obj(ns.clone())),
         }
-        let cl = Closure { proto, upvals: upvals.into_boxed_slice() };
+        let cl = Closure::new(proto, upvals.into_boxed_slice());
         self.run_closure(&cl, params)
     }
 

@@ -23,6 +23,7 @@ impl Debug for Const {
                 magnitude.iter().rev().try_for_each(|b| write!(f, "{b:02x}"))
             }
             Self::Symbol(t) => write!(f, "symbol\"{}\"", t.escape_ascii()),
+            Self::Spelled(text) => write!(f, "spelled {text}"),
             Self::Bytes(b) => write!(f, "bytes\"{}\"", b.escape_ascii()),
             Self::List(v) => f.debug_list().entries(v).finish(),
             Self::Tuple(v) => { f.write_str("tuple")?; f.debug_list().entries(v).finish() }

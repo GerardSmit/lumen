@@ -26,7 +26,7 @@ pub use frame::{unwind, FrameOps, FramePool, Handler, HandlerStack, Pool, Single
 #[cfg(feature = "hosted")]
 pub use guard::{depth_ceiling, over_depth};
 #[cfg(feature = "hosted")]
-pub use ic::{IcPages, IcSlot};
+pub use ic::{IcCopies, IcSites, IcSlot};
 #[cfg(feature = "hosted")]
 pub use virtual_cache::{FieldCache, VirtualCache};
 #[cfg(feature = "hosted")]

@@ -6,13 +6,16 @@
 //!
 //! An iterator lives in a register as a record that no script can reach: the iterator, its `next`
 //! method and a state (see [`record`]).
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::Intrinsic;
 use lumen_vm::bytecode::{ExtCtx, ExtFlow, Thread};
 use lumen_vm::exec::Suspend;
+use lumen_vm::ir::Const;
 
-use crate::bytecode::shared::{extension as ext, JsLang, FN_DERIVED};
+use crate::bytecode::shared::{extension as ext, JsLang, Literal, Template, FN_DERIVED};
+use crate::builtins::collections::LoopAt;
 use crate::bytecode::{ext_ops, for_await};
 use crate::interpreter::{ClassInfo, Interp};
 use crate::value::{Callable, Exotic, Gc, Object, Property, Value};
@@ -103,6 +106,10 @@ pub(crate) mod code {
     /// `R(a)` is a new object of the template aux with the `c` values `R(b + 1)`, `R(b + 3)`, ...,
     /// that follow its keys.
     pub const NEW_RECORD: u8 = ext::IR + 36;
+    /// `R(a)` is a new container with what the literal aux holds.
+    pub const NEW_LITERAL: u8 = ext::IR + 37;
+    /// `R(a)` is a new object with what a spread of `R(b)` gives, and room for aux properties more.
+    pub const NEW_COPY: u8 = ext::IR + 38;
 }
 
 /// The runtime functions the frontend names, numbered for the aux word of [`code::NATIVE`].
@@ -171,14 +178,16 @@ pub(crate) fn raises(op: u8) -> bool {
     matches!(op, code::FAIL | code::THROW)
 }
 
-/// What the leaf of an instruction may write when it only makes a record or starts a loop over an
-/// array, and counts what that holds or what was there: it collects nothing and runs no code.
+/// What the leaf of an instruction may write when it only makes a record or a list, starts a loop or
+/// takes a list apart, and counts what that holds or what was there: it collects nothing and runs no
+/// code.
 #[cfg(feature = "jit")]
 pub(crate) fn leaf_writes(insn: &lumen_vm::bytecode::Insn) -> Option<&'static [lumen_codegen::ir::AliasClass]> {
     use crate::bytecode::shared::emit::layout::{LOOP_WRITES, RECORD_WRITES};
     match insn.opcode() {
-        code::NEW_RECORD => Some(RECORD_WRITES),
-        code::ITERATE => Some(LOOP_WRITES),
+        code::NEW_RECORD | code::NEW_LIST | code::NEW_COPY => Some(RECORD_WRITES),
+        code::NEW_OBJECT if insn.c() == 0 => Some(RECORD_WRITES),
+        code::ITERATE | code::UNPACK => Some(LOOP_WRITES),
         _ => None,
     }
 }
@@ -195,16 +204,22 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
         // The hole (tag 1) raises; anything else passes.
         code::CHECK_SET => return ExtJit::Move { dst: a, src: a, deny: 1 << 1 },
         code::NEW_RECORD => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_record_leaf },
+        code::NEW_COPY => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_copy_leaf },
+        code::NEW_OBJECT if c == 0 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_object_leaf },
         code::ITERATE if c == 0 => return ExtJit::Leaf { writes: Some((a, 2)), leaf: iterate_leaf },
         code::DEFINE if insn.aux & 1 != 0 => return ExtJit::Leaf { writes: None, leaf: define_leaf },
         code::NATIVE if insn.aux == Native::CopyProperties as u32 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: copy_leaf },
         code::NEW_LIST => return ExtJit::Leaf { writes: Some((a, 1)), leaf: list_leaf },
+        code::FORMAT => return ExtJit::Leaf { writes: Some((a, 1)), leaf: format_leaf },
+        code::NATIVE if insn.aux == Native::HasAttribute as u32 && c == 2 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: contains_leaf },
         code::APPEND => return ExtJit::Leaf { writes: None, leaf: append_leaf },
         code::EXTEND if c == 0 => return ExtJit::Leaf { writes: None, leaf: extend_leaf },
+        code::CLOSE => return ExtJit::Leaf { writes: None, leaf: close_leaf },
         code::DELETE => Some((c, 1)),
-        code::UNPACK => (c > 0).then_some((a, c)),
+        code::UNPACK if c > 0 => return ExtJit::Leaf { writes: Some((a, c)), leaf: unpack_leaf },
+        code::UNPACK => None,
         code::DEFINE | code::ACCESSOR | code::EXTEND | code::SET_PROTOTYPE | code::THROW | code::FAIL
-        | code::CLOSE | code::SET_HIDDEN => None,
+        | code::SET_HIDDEN => None,
         _ => Some((a, 1)),
     };
     ExtJit::Call { writes, branch: None }
@@ -216,6 +231,10 @@ pub(crate) fn jit_record(
     p: &lumen_vm::bytecode::Proto<JsLang>,
     insn: &lumen_vm::bytecode::Insn,
 ) -> Option<lumen_vm::bytecode::jit::RecordMake> {
+    if insn.opcode() == code::NEW_LIST {
+        let (first, count) = (insn.b() as u8, insn.c() as u8);
+        return (1..=lumen_vm::bytecode::jit::MOST_VALUES as u8).contains(&count).then_some(lumen_vm::bytecode::jit::RecordMake { first, count, ..PAIR });
+    }
     if insn.opcode() != code::NEW_RECORD {
         return None;
     }
@@ -227,9 +246,48 @@ pub(crate) fn jit_record(
         step: 2,
         count: count as u8,
         field: record_field,
+        alike: record_alike,
         make: record_make,
         busy: record_busy,
+        list: false,
+        writes: crate::bytecode::shared::emit::layout::RECORD_WRITES,
     })
+}
+
+/// The array of two values, which a loop over the entries of a Map gives.
+#[cfg(feature = "jit")]
+pub(crate) const PAIR: lumen_vm::bytecode::jit::RecordMake = lumen_vm::bytecode::jit::RecordMake {
+    tag: 8,
+    first: 0,
+    step: 1,
+    count: 2,
+    field: |_, _, _, _| None,
+    alike: |_, insn, _, other| listed(insn) == listed(other),
+    make: list_make,
+    busy: record_busy,
+    list: true,
+    writes: crate::bytecode::shared::emit::layout::RECORD_WRITES,
+};
+
+/// How many values are in the array that `insn` makes, or one whose steps give pairs.
+#[cfg(feature = "jit")]
+fn listed(insn: &lumen_vm::bytecode::Insn) -> usize {
+    if insn.opcode() == code::NEW_LIST { insn.c() } else { PAIR.count as usize }
+}
+
+/// `RecordMake::make` of an array.
+///
+/// # Safety
+/// The shared JIT passes the interpreter and as many values as [`listed`] says.
+#[cfg(feature = "jit")]
+unsafe fn list_make(lang: *mut u8, _: *const u8, insn: &lumen_vm::bytecode::Insn, values: *const u8, to: *mut u8) {
+    let i = &mut (*(lang as *mut JsLang)).0;
+    let values = std::slice::from_raw_parts(values.cast::<Value>(), listed(insn));
+    *to.cast::<Value>() = list_of(i, values);
+}
+
+fn list_of(i: &mut Interp, items: &[Value]) -> Value {
+    if items.iter().any(|v| matches!(v, Value::Empty)) { array(i, items.to_vec()) } else { i.make_array_iter(items.iter().cloned()) }
 }
 
 /// `RecordMake::field`: the literal's own property of that name.
@@ -239,6 +297,17 @@ fn record_field(p: *const u8, insn: &lumen_vm::bytecode::Insn, q: *const u8, k: 
     let (p, q) = unsafe { (&*p.cast::<lumen_vm::bytecode::Proto<JsLang>>(), &*q.cast::<lumen_vm::bytecode::Proto<JsLang>>()) };
     let name = crate::bytecode::shared::lang::field_text(q, k)?;
     p.data.ir.as_ref()?.templates.get(insn.aux as usize)?.keys.iter().position(|key| &**key == name)
+}
+
+/// `RecordMake::alike`: literals of the same names in the same order.
+#[cfg(feature = "jit")]
+fn record_alike(p: *const u8, insn: &lumen_vm::bytecode::Insn, q: *const u8, other: &lumen_vm::bytecode::Insn) -> bool {
+    // SAFETY: the shared JIT passes prototypes of this language.
+    let keys = |p: *const u8, insn: &lumen_vm::bytecode::Insn| unsafe {
+        let p = &*p.cast::<lumen_vm::bytecode::Proto<JsLang>>();
+        p.data.ir.as_ref()?.templates.get(insn.aux as usize).map(|t| &t.keys)
+    };
+    matches!((keys(p, insn), keys(q, other)), (Some(x), Some(y)) if x == y)
 }
 
 /// `RecordMake::busy`.
@@ -279,7 +348,8 @@ pub(crate) fn jit_reads(insn: &lumen_vm::bytecode::Insn) -> Option<[(u8, u8); 2]
         // The values sit at `b + 1`, `b + 3`, ... after their keys.
         code::NEW_RECORD => [from_b(2 * c), NONE],
         code::ITERATE | code::INVERT | code::FORMAT | code::UNPACK | code::GET_PROTOTYPE => [one(b), NONE],
-        code::NEW_OBJECT | code::NEW_CLASS => [one(b), NONE],
+        code::NEW_OBJECT if c == 0 => [NONE, NONE],
+        code::NEW_OBJECT | code::NEW_CLASS | code::NEW_COPY => [one(b), NONE],
         code::BINARY | code::SAME | code::GET_PARENT => [one(b), one(c as u8)],
         code::DELETE | code::SET_PROTOTYPE => [one(a), one(b)],
         code::EXTEND => [one(a), (b, 1 + c as u8)],
@@ -291,7 +361,7 @@ pub(crate) fn jit_reads(insn: &lumen_vm::bytecode::Insn) -> Option<[(u8, u8); 2]
         code::NATIVE => [from_b(c), NONE],
         code::THROW | code::CHECK_SET | code::SET_HIDDEN => [one(a), NONE],
         code::CLOSE if insn.aux == 0 => [(a, 2), NONE],
-        code::FAIL | code::GLOBAL_OPTIONAL | code::GET_HIDDEN | code::NEW_TARGET => [NONE, NONE],
+        code::FAIL | code::GLOBAL_OPTIONAL | code::GET_HIDDEN | code::NEW_TARGET | code::NEW_LITERAL => [NONE, NONE],
         _ => return None,
     })
 }
@@ -326,6 +396,34 @@ unsafe extern "C" fn new_record_leaf(lang: *mut u8, proto: *const u8, pc: u32, r
     0
 }
 
+/// [`code::NEW_OBJECT`] without a prototype of its own as an `ExtLeaf`; declines under memory pressure.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn new_object_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    if record_busy(lang) {
+        return 1;
+    }
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let (a, _, _) = operands(proto, pc);
+    let o = (*(lang as *const JsLang)).0.sized_object(p.code[pc as usize + 1] as usize);
+    *(regs as *mut Value).add(a) = Value::Obj(o);
+    0
+}
+
+/// [`code::NEW_COPY`] of an object that needs no code of its own to be read as an `ExtLeaf`; declines
+/// under memory pressure.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn new_copy_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    if record_busy(lang) {
+        return 1;
+    }
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let (a, b, _) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    let Some(o) = (*(lang as *const JsLang)).0.copy_object(&*regs.add(b), p.code[pc as usize + 1] as usize) else { return 1 };
+    *regs.add(a) = Value::Obj(o);
+    0
+}
+
 /// The operands `a`, `b` and `c` of the instruction at `pc` of `proto`.
 #[cfg(feature = "jit")]
 unsafe fn operands(proto: *const u8, pc: u32) -> (usize, usize, usize) {
@@ -340,6 +438,23 @@ unsafe extern "C" fn define_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     let (a, b, c) = operands(proto, pc);
     let regs = regs as *const Value;
     u32::from(!define_fast(&(*(lang as *const JsLang)).0, &*regs.add(a), &*regs.add(b), &*regs.add(c)))
+}
+
+/// [`Native::HasAttribute`] of an ordinary object as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn contains_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let i = &(*(lang as *const JsLang)).0;
+    let (a, b, _) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    let (Value::Obj(o), Value::Str(key)) = (&*regs.add(b), &*regs.add(b + 1)) else { return 1 };
+    #[cfg(feature = "embed")]
+    if i.has_window_proxies() {
+        return 1;
+    }
+    let _ = i;
+    let Some(has) = crate::interpreter::Interp::has_plain(o, key.as_str()) else { return 1 };
+    *regs.add(a) = Value::Bool(has);
+    0
 }
 
 /// [`Native::CopyProperties`] as an `ExtLeaf`.
@@ -371,8 +486,23 @@ unsafe extern "C" fn list_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *
     }
     let (a, b, c) = operands(proto, pc);
     let regs = regs as *mut Value;
-    let items = std::slice::from_raw_parts(regs.add(b), c).to_vec();
-    *regs.add(a) = array(&mut (*(lang as *mut JsLang)).0, items);
+    let items = std::slice::from_raw_parts(regs.add(b), c);
+    let i = &mut (*(lang as *mut JsLang)).0;
+    *regs.add(a) = list_of(i, items);
+    0
+}
+
+/// [`code::FORMAT`] of a string or a number as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn format_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (a, b, _) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    let text = match &*regs.add(b) {
+        Value::Str(s) => s.clone(),
+        Value::Num(n) => (*(lang as *mut JsLang)).0.number_text(*n),
+        _ => return 1,
+    };
+    *regs.add(a) = Value::Str(text);
     0
 }
 
@@ -382,23 +512,48 @@ unsafe extern "C" fn append_leaf(_: *mut u8, proto: *const u8, pc: u32, regs: *m
     let (a, b, c) = operands(proto, pc);
     let regs = regs as *const Value;
     let Value::Obj(list) = &*regs.add(a) else { return 1 };
-    append(list, std::slice::from_raw_parts(regs.add(b), c).to_vec());
+    match std::slice::from_raw_parts(regs.add(b), c) {
+        items if items.iter().any(|v| matches!(v, Value::Empty)) => append(list, items.to_vec()),
+        items => ext_ops::append_to(list, items.iter().cloned(), false),
+    }
     0
 }
 
-/// [`code::EXTEND`] with a pristine Array that has no holes as an `ExtLeaf`.
+/// [`code::EXTEND`] with a pristine Array that has no holes, or a Map or Set, as an `ExtLeaf`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
-    let i = &(*(lang as *const JsLang)).0;
+    let i = &mut (*(lang as *mut JsLang)).0;
     let (a, b, _) = operands(proto, pc);
     let regs = regs as *const Value;
     let (Value::Obj(list), Value::Obj(from)) = (&*regs.add(a), &*regs.add(b)) else { return 1 };
     if !crate::bytecode::iter_fast::array_ok(i, from) {
-        return 1;
+        let Some(items) = spread_entries(i, &*regs.add(b)) else { return 1 };
+        append(list, items);
+        return 0;
+    }
+    if !Gc::ptr_eq(list, from) {
+        let b = from.borrow();
+        let len = b.props.length_property().map(|p| p.value());
+        if let (Some(all), Some(Value::Num(len))) = (b.props.packed_elements(), len) {
+            if all.len() as f64 == len && !all.iter().any(crate::value::PackedValue::is_hole) {
+                ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
+                return 0;
+            }
+        }
     }
     let Some(items) = i.dense_array_values(from) else { return 1 };
     append(list, items);
     0
+}
+
+/// What spreading the pristine Map or Set, or an iterator of one, that is `from` gives.
+#[cfg(feature = "jit")]
+fn spread_entries(i: &mut Interp, from: &Value) -> Option<Vec<Value>> {
+    crate::bytecode::iter_fast::coll_values(i, from).or_else(|| {
+        let o = from.as_obj()?;
+        let usual = crate::builtins::quick::cursor_usual(i, &*o.try_borrow().ok().filter(|b| matches!(b.call, Callable::Cursor(_)))?);
+        usual.then(|| crate::builtins::collections::map_set_iter_drain(i, o))
+    })
 }
 
 /// The first register of the iterator that starts a loop, and the one with what it goes over.
@@ -413,7 +568,7 @@ pub(crate) fn loop_close(insn: &lumen_vm::bytecode::Insn) -> Option<u8> {
     (insn.opcode() == code::CLOSE && insn.aux == 0).then_some(insn.a() as u8)
 }
 
-/// [`code::ITERATE`] of a pristine Array as an `ExtLeaf`. Declines anything else.
+/// [`code::ITERATE`] of a pristine Array, Map or Set as an `ExtLeaf`. Declines anything else.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn iterate_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     use lumen_vm::bytecode::insn::{a_of, b_of};
@@ -424,13 +579,91 @@ unsafe extern "C" fn iterate_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs
     let regs = regs as *mut Value;
     let src = &*regs.add(b);
     let Value::Obj(o) = src else { return 1 };
-    if i.terminating || !crate::bytecode::iter_fast::array_ok(i, o) {
+    if i.terminating {
         return 1;
     }
-    let array = src.clone();
-    *regs.add(a) = array;
-    *regs.add(a + 1) = Value::Num(0.0);
+    let Some((iterator, position)) = loop_of(i, o, a == b) else { return 1 };
+    *regs.add(a) = iterator;
+    *regs.add(a + 1) = position;
     0
+}
+
+/// [`code::CLOSE`] of a loop without an iterator that has something to call as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn close_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let i = &(*(lang as *const JsLang)).0;
+    let (a, _, _) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    match *regs.add(a + 1) {
+        Value::Bool(true) => 0,
+        Value::Num(at) if crate::bytecode::iter_fast::closes_free(i, &*regs.add(a), at) => {
+            *regs.add(a + 1) = Value::Bool(true);
+            0
+        }
+        _ => 1,
+    }
+}
+
+/// How many values [`unpack_leaf`] takes at most.
+#[cfg(feature = "jit")]
+const TAKEN: usize = 8;
+
+/// [`code::UNPACK`] of a pristine Array as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn unpack_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let i = &(*(lang as *const JsLang)).0;
+    let (a, b, c) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    let list = &*regs.add(b);
+    // Taking values from it calls the `return` of its iterator behind the last one.
+    let plain = |o| crate::bytecode::iter_fast::array_ok(i, o) && i.array_iter_return_absent();
+    if c > TAKEN || !list.as_obj().is_some_and(plain) {
+        return 1;
+    }
+    let mut found: [Value; TAKEN] = Default::default();
+    for (k, to) in found.iter_mut().take(c).enumerate() {
+        let Some(v) = element(list, k as f64) else { return 1 };
+        *to = v.unwrap_or(Value::Undefined);
+    }
+    for (k, v) in found.into_iter().take(c).enumerate() {
+        *regs.add(a + k) = v;
+    }
+    0
+}
+
+/// The registers that [`code::UNPACK`] sets, the first and how many, and the one it reads.
+#[cfg(feature = "jit")]
+pub(crate) fn unpacks(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {
+    (insn.opcode() == code::UNPACK).then_some((insn.a() as u8, insn.c() as u8, insn.b() as u8))
+}
+
+/// `SequenceSpec::next`: [`next_fast`] into the slot `to`.
+#[cfg(feature = "jit")]
+pub(crate) unsafe extern "C" fn next_leaf(lang: *mut u8, at: *mut u8, to: *mut u8) -> u32 {
+    let i = &(*(lang as *mut JsLang)).0;
+    let at = at as *mut Value;
+    let Some(step) = next_fast(i, &*at, &mut *at.add(1)) else { return 2 };
+    let has = step.is_some();
+    *(to as *mut Value) = step.unwrap_or(Value::Undefined);
+    u32::from(has)
+}
+
+/// What a loop over `o` goes over and its position there, when it finds nothing but what the language
+/// made. `last`: only the loop reads the register `o` is in.
+fn loop_of(i: &Interp, o: &Gc, last: bool) -> Option<(Value, Value)> {
+    if crate::bytecode::iter_fast::array_ok(i, o) {
+        return Some((Value::Obj(o.clone()), Value::Num(0.0)));
+    }
+    if let Some(kind) = crate::bytecode::iter_fast::coll_ok(i, o) {
+        return Some((Value::Obj(o.clone()), Value::Num(LoopAt::start(kind).number())));
+    }
+    #[cfg(feature = "jit")]
+    return crate::builtins::collections::loop_over(i, o, last && Gc::strong_count(o) == 1);
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = last;
+        None
+    }
 }
 
 fn error(l: &mut JsLang, kind: &str, message: &str) -> Value {
@@ -508,9 +741,27 @@ fn element(array: &Value, index: f64) -> Option<Option<Value>> {
 }
 
 /// [`lumen_vm::bytecode::Lang::next_value_fast`] for the iterator of [`code::ITERATE`].
-pub(crate) fn next_fast(iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
+/// The position is the index in an array, a [`LoopAt`] in a Map or Set, null for an iterator of
+/// those whose `next` is the built-in one, and `true` once it is done.
+#[inline(always)]
+pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
     let index = match position {
+        Value::Num(at) if *at < 0.0 => {
+            let step = crate::builtins::collections::loop_step(i, iterator.as_obj()?, at)?;
+            if step.is_none() {
+                *position = Value::Bool(true);
+            }
+            return Some(step);
+        }
         Value::Num(index) => *index,
+        Value::Null => {
+            let Value::Obj(cursor) = iterator else { return None };
+            let step = crate::builtins::collections::map_set_iter_try_step(i, cursor)?;
+            if step.is_none() {
+                *position = Value::Bool(true);
+            }
+            return Some(step);
+        }
         Value::Bool(true) => return Some(None),
         _ => return None,
     };
@@ -526,7 +777,7 @@ pub(crate) fn next_fast(iterator: &Value, position: &mut Value) -> Option<Option
 /// it is done. An error from it finishes it.
 pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result<Option<Value>, Value> {
     let (iterator, mut position) = (th.slot(at).clone(), th.slot(at + 1).clone());
-    if let Some(value) = next_fast(&iterator, &mut position) {
+    if let Some(value) = next_fast(&l.0, &iterator, &mut position) {
         th.window_mut(at + 1, at + 2)[0] = position;
         return Ok(value);
     }
@@ -607,7 +858,8 @@ fn list_values(l: &mut JsLang, list: &Value) -> Result<Vec<Value>, Value> {
 /// The first `n` values `src` yields, padded with undefined.
 fn unpack(l: &mut JsLang, src: &Value, n: usize) -> Result<Vec<Value>, Value> {
     if let Value::Obj(o) = src {
-        if l.0.pristine_array_iteration(o) {
+        // Its iterator is closed when it has more values.
+        if l.0.pristine_array_iteration(o) && l.0.array_iter_return_absent() {
             if let Some(mut values) = l.0.dense_array_values(o) {
                 values.resize(n, Value::Undefined);
                 return Ok(values);
@@ -669,6 +921,10 @@ fn register_class(i: &mut Interp, proto: &Value, ctor: &Value) {
         body.proto.data.set_class();
     }
     let field_env = user.env.clone();
+    let plan = match user.func.fields {
+        Some(_) => crate::bytecode::ctor_plan::PlanState::Cold,
+        None => crate::bytecode::ctor_plan::PlanState::Off,
+    };
     class.borrow_mut().call = Callable::User(user);
     i.class_info.insert(
         Gc::as_ptr(&class) as usize,
@@ -678,7 +934,7 @@ fn register_class(i: &mut Interp, proto: &Value, ctor: &Value) {
             derived,
             instance_initializers: Vec::new(),
             private_members: Vec::new(),
-            plan: crate::bytecode::ctor_plan::PlanState::Off,
+            plan,
         },
     );
     i.gc_pin(&class);
@@ -694,7 +950,7 @@ fn define_fast(i: &Interp, on: &Value, key: &Value, value: &Value) -> bool {
 
 /// Give `on` the own property `key`. Object literals and fields define it like an assignment to a
 /// new property would; class members are not enumerable.
-fn define(l: &mut JsLang, on: &Value, key: &Value, value: Value, enumerable: bool) -> Result<(), Value> {
+pub(crate) fn define(l: &mut JsLang, on: &Value, key: &Value, value: Value, enumerable: bool) -> Result<(), Value> {
     if enumerable && define_fast(&l.0, on, key, &value) {
         return Ok(());
     }
@@ -719,6 +975,93 @@ fn define(l: &mut JsLang, on: &Value, key: &Value, value: Value, enumerable: boo
     };
     o.borrow_mut().props.insert(key, property);
     Ok(())
+}
+
+/// What makes the container of constants `value`. `constant` gives the values of the constants in it,
+/// and `alike` has its templates by their keys.
+pub(super) fn made<'c>(
+    constant: &dyn Fn(&Const) -> Result<Value, String>, value: &'c Const, alike: &mut HashMap<Vec<&'c str>, Rc<Template>>,
+) -> Result<Literal, String> {
+    Ok(match value {
+        Const::List(items) => Literal::List(items.iter().map(|v| made(constant, v, alike)).collect::<Result<_, _>>()?),
+        Const::Map(pairs) => match plain_names(pairs) {
+            Some(names) => {
+                let keys = || names.iter().map(|&n| Rc::from(n)).collect();
+                let template = match alike.get(&names) {
+                    Some(t) => t.clone(),
+                    None => Rc::new(Template { keys: keys(), props: Default::default() }),
+                };
+                alike.entry(names).or_insert_with(|| template.clone());
+                Literal::Record(template, pairs.iter().map(|(_, v)| made(constant, v, alike)).collect::<Result<_, _>>()?)
+            }
+            None => Literal::Fields(pairs.iter().map(|(k, v)| Ok((constant(k)?, made(constant, v, alike)?))).collect::<Result<_, String>>()?),
+        },
+        value => Literal::Value(constant(value)?),
+    })
+}
+
+/// The keys of a literal when one template can hold them: a few different names, none of them an
+/// array index or `__proto__`.
+fn plain_names(pairs: &[(Const, Const)]) -> Option<Vec<&str>> {
+    const MOST: usize = 16;
+    if pairs.is_empty() || pairs.len() > MOST { return None; }
+    let mut names: Vec<&str> = Vec::with_capacity(pairs.len());
+    for (key, _) in pairs {
+        let Const::Text(text) = key else { return None };
+        let name = std::str::from_utf8(text).ok()?;
+        let index = !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit());
+        if index || name == "__proto__" || name.starts_with('\0') || names.contains(&name) { return None; }
+        names.push(name);
+    }
+    Some(names)
+}
+
+/// What `literal` makes, new at every level.
+fn make_literal(l: &mut JsLang, literal: &Literal) -> Result<Value, Value> {
+    Ok(match literal {
+        Literal::Value(v) => v.clone(),
+        Literal::List(items) => {
+            let items = items.iter().map(|v| make_literal(l, v)).collect::<Result<Vec<_>, _>>()?;
+            array(&mut l.0, items)
+        }
+        Literal::Record(template, values) => {
+            let values = values.iter().map(|v| make_literal(l, v)).collect::<Result<Vec<_>, _>>()?;
+            l.0.make_plain_object_templated(&template.props, &template.keys, values)
+        }
+        Literal::Fields(fields) => {
+            let on = Value::Obj(l.0.new_object());
+            for (key, value) in fields {
+                let value = make_literal(l, value)?;
+                define(l, &on, key, value, true)?;
+            }
+            on
+        }
+        Literal::Spelled(s) => {
+            if !s.again.replace(true) {
+                return crate::builtins::literal(&mut l.0, &s.text);
+            }
+            if s.made.get().is_none() {
+                let i = &l.0;
+                let constant = |c: &Const| Ok(match c {
+                    Const::Null => Value::Null,
+                    Const::Bool(b) => Value::Bool(*b),
+                    Const::Num(n) => Value::Num(*n),
+                    Const::Text(t) => i.program_text(&String::from_utf8_lossy(t)),
+                    c => return Err(format!("{c:?} in a literal of constants")),
+                });
+                let value = Const::spelled(&s.text).ok_or_else(|| "a literal that is not constant".to_string());
+                let literal = match value.and_then(|value| made(&constant, &value, &mut HashMap::new())) {
+                    Ok(literal) => literal,
+                    Err(why) => return Err(error(l, "TypeError", &why)),
+                };
+                _ = s.made.set(literal);
+            }
+            match s.made.get() {
+                Some(literal) => make_literal(l, literal)?,
+                None => Value::Undefined,
+            }
+        }
+    })
 }
 
 pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLang>) -> Flow {
@@ -782,9 +1125,16 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let o = l.0.make_plain_object_templated(&t.props, &t.keys, values);
             th.set_slot(base + a, o);
         }
+        code::NEW_LITERAL => {
+            let Some(literal) = cx.proto.data.ir.as_ref().and_then(|f| f.literals.get(aux as usize)) else {
+                return Err(error(l, "TypeError", "a literal without its contents"));
+            };
+            let made = make_literal(l, literal)?;
+            th.set_slot(base + a, made);
+        }
         code::NEW_OBJECT => {
             let o = if c == 0 {
-                l.0.new_object()
+                l.0.sized_object(aux as usize)
             } else {
                 let proto = match reg(th, b) {
                     Value::Undefined => Some(l.0.object_proto.clone()),
@@ -793,6 +1143,19 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                     _ => return Err(error(l, "TypeError", "Class extends value does not have a valid prototype property")),
                 };
                 Object::new(proto)
+            };
+            th.set_slot(base + a, Value::Obj(o));
+        }
+        code::NEW_COPY => {
+            let from = reg(th, b);
+            let o = match l.0.copy_object(&from, aux as usize) {
+                Some(o) => o,
+                None => {
+                    let o = l.0.new_object();
+                    let r = l.0.copy_data_properties_into(&o, &from, &[]);
+                    l.lift(r)?;
+                    o
+                }
             };
             th.set_slot(base + a, Value::Obj(o));
         }
@@ -902,13 +1265,20 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             }
         }
         code::ITERATE => {
-            let src = reg(th, b);
-            let (iterator, position) = match &src {
-                Value::Obj(o) if c == 0 && crate::bytecode::iter_fast::array_ok(&l.0, o) => (src, Value::Num(0.0)),
-                _ => {
-                    let r = l.0.get_iterator(&src);
+            let found = match th.slot(base + b) {
+                Value::Obj(o) if c == 0 => loop_of(&l.0, o, a == b),
+                _ => None,
+            };
+            let (iterator, position) = match found {
+                Some(found) => found,
+                None => {
+                    let r = l.0.get_iterator(&reg(th, b));
                     let (iterator, next) = l.lift(r)?;
-                    (new_record([iterator, next, Value::Bool(false)]), Value::Undefined)
+                    if c == 0 && l.0.is_coll_cursor(&iterator, &next) {
+                        (iterator, Value::Null)
+                    } else {
+                        (new_record([iterator, next, Value::Bool(false)]), Value::Undefined)
+                    }
                 }
             };
             th.set_slot(base + a, iterator);
@@ -920,16 +1290,20 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let (iterator, position) = (reg(th, a), reg(th, a + 1));
             let (mut value, mut called) = (Value::Undefined, false);
             let open = match (&position, record(&iterator)) {
-                // The loop made no Array Iterator: one with a `return` to call gets one now.
-                (Value::Num(_), _) if l.0.array_iter_return_absent() => None,
-                (Value::Num(_), _) => Some(l.0.new_array_iterator(&iterator)),
+                // The loop made no iterator: one with a `return` to call gets one now.
+                (Value::Num(at), _) if crate::bytecode::iter_fast::closes_free(&l.0, &iterator, *at) => None,
+                (Value::Num(at), _) => Some(match (LoopAt::of(*at), &iterator) {
+                    (Some(at), Value::Obj(over)) => at.cursor(&l.0, over),
+                    _ => l.0.new_array_iterator(&iterator),
+                }),
+                (Value::Null, _) => Some(iterator.clone()),
                 (Value::Undefined, Some([own, _, state])) if !done(&state) => {
                     set_state(&iterator, Value::Bool(true));
                     Some(own)
                 }
                 _ => None,
             };
-            if matches!(position, Value::Num(_)) {
+            if matches!(position, Value::Num(_) | Value::Null) {
                 th.set_slot(base + a + 1, Value::Bool(true));
             }
             if let Some(iterator) = open {

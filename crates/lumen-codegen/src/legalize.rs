@@ -20,12 +20,25 @@ pub struct Legal {
     pub srem_min_neg1: bool,
     pub fcopysign: bool,
     pub js_to_i32: bool,
+    /// `ToSint` gives the least integer out of range and for NaN.
+    pub least_out_of_range: bool,
     pub checked_i32: bool,
     /// CheckedBinary add / sub on I64.
     pub checked_i64: bool,
 }
 
 pub fn legalize(func: &mut Function, legal: Legal) {
+    for k in 0..func.layout.len() {
+        for n in 0..func.blocks[func.layout[k].index()].insts.len() {
+            let i = func.blocks[func.layout[k].index()].insts[n];
+            // (A register holds an I32 with its upper half zero.)
+            if let InstData::Convert { op: ConvOp::Sext, to, arg } = *func.inst(i) {
+                if never_negative(func, arg) {
+                    func.insts[i.index()] = InstData::Convert { op: ConvOp::Uext, to, arg };
+                }
+            }
+        }
+    }
     // Work over a snapshot of placed instructions; expansions queue what they create.
     let mut work: Vec<Inst> = Vec::with_capacity(func.insts.len());
     for &b in &func.layout {
@@ -338,7 +351,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                 arg,
                 ..
             } if !legal.js_to_i32 && func.value_type(arg) == Type::F64 => {
-                let created = expand_js_to_i32(func, block, pos, inst, arg);
+                let created = expand_js_to_i32(func, block, pos, inst, arg, legal);
                 work.push(created);
             }
             InstData::Convert {
@@ -521,7 +534,7 @@ fn jump(func: &mut Function, from: Block, to: Block, args: Vec<Value>) {
         func,
         from,
         InstData::Jump {
-            dest: BlockCall { block: to, args },
+            dest: BlockCall { block: to, args: args.into() },
         },
     );
 }
@@ -534,11 +547,11 @@ fn brif(func: &mut Function, from: Block, cond: Value, then: Block, else_: Block
             cond,
             then: BlockCall {
                 block: then,
-                args: vec![],
+                args: ValueList::new(),
             },
             else_: BlockCall {
                 block: else_,
-                args: vec![],
+                args: ValueList::new(),
             },
         },
     );
@@ -723,17 +736,24 @@ fn expand_to_u64(func: &mut Function, block: Block, pos: usize, inst: Inst, x: V
 /// `ToInt32` of a double: below 2^63 in magnitude the truncation to 64 bits is exact and its low
 /// half is the result; NaN, the infinities and larger magnitudes take the reduction modulo 2^32
 /// in a cold block. Returns the saturating conversion there, which may need legalizing itself.
-fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x: Value) -> Inst {
+fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x: Value, legal: Legal) -> Inst {
     let (join, _) = split_at(func, block, pos, inst, Type::I32);
     let fast = new_block_after(func, block);
     let slow = new_block_after(func, fast);
     func.blocks[slow.index()].cold = true;
-    let size = append(func, block, InstData::Unary { op: UnaryOp::Fabs, arg: x }).unwrap();
-    let limit = append(func, block, fconst(Type::F64, 9223372036854775808.0)).unwrap();
-    let small = append(func, block, InstData::FloatCmp { cc: FloatCC::Lt, args: [size, limit] }).unwrap();
-    brif(func, block, small, fast, slow);
-
-    let wide = append(func, fast, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap();
+    let wide = if legal.least_out_of_range {
+        let wide = append(func, block, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap();
+        let least = append(func, block, InstData::Iconst { ty: Type::I64, imm: i64::MIN }).unwrap();
+        let small = append(func, block, InstData::IntCmp { cc: IntCC::Ne, args: [wide, least] }).unwrap();
+        brif(func, block, small, fast, slow);
+        wide
+    } else {
+        let size = append(func, block, InstData::Unary { op: UnaryOp::Fabs, arg: x }).unwrap();
+        let limit = append(func, block, fconst(Type::F64, 9223372036854775808.0)).unwrap();
+        let small = append(func, block, InstData::FloatCmp { cc: FloatCC::Lt, args: [size, limit] }).unwrap();
+        brif(func, block, small, fast, slow);
+        append(func, fast, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap()
+    };
     let low = append(func, fast, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: wide }).unwrap();
     jump(func, fast, join, vec![low]);
 
@@ -883,9 +903,22 @@ fn split_edges(func: &mut Function, wanted: impl Fn(&Successors<'_>, usize) -> b
             func.blocks[s.index()].insts.push(j);
             *func.insts[term.index()].successor_mut(slot) = BlockCall {
                 block: s,
-                args: vec![],
+                args: ValueList::new(),
             };
         }
     }
     func.layout = out;
+}
+
+/// Whether the sign bit of the I32 `v` is clear, as its instruction shows.
+fn never_negative(func: &Function, v: Value) -> bool {
+    let ValueDef::Result(i, 0) = func.values[func.resolve(v).index()].def else { return false };
+    let small = |k: Value| crate::opt::const_of(func, k);
+    match *func.inst(i) {
+        InstData::Load { kind, .. } => matches!(kind, MemKind::I32U8 | MemKind::I32U16),
+        InstData::IntCmp { .. } | InstData::FloatCmp { .. } => true,
+        InstData::Binary { op: BinaryOp::Band, args } => args.iter().any(|&a| small(a).is_some_and(|m| m <= i32::MAX as u64)),
+        InstData::Binary { op: BinaryOp::Ushr, args: [_, n] } => small(n).is_some_and(|n| n & 31 != 0),
+        _ => false,
+    }
 }

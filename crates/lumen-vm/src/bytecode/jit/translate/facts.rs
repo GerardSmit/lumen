@@ -60,7 +60,7 @@ impl Facts {
 }
 
 /// The registers `insn` may write, as `(first, count)`s; `None` for any.
-fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 3]> {
+pub(in crate::bytecode::jit) fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 3]> {
     const NONE: (usize, usize) = (0, 0);
     let a = insn.a();
     let one = |r: usize| [(r, 1), NONE, NONE];
@@ -103,7 +103,7 @@ fn written<L: Lang>(insn: &Insn) -> Option<[(usize, usize); 3]> {
 
 /// Registers to which the body only writes trivial values. The inherited
 /// window is checked separately at each native entry in `check_plain_entry`.
-pub(in crate::bytecode) fn plain_regs<L: Lang>(lang: &L, p: &Proto<L>) -> Vec<bool> {
+pub(in crate::bytecode) fn plain_regs<L: Lang>(lang: &L, p: &crate::bytecode::Proto<L>) -> Vec<bool> {
     let n = p.max_stack as usize;
     let counted = || vec![false; n];
     if !L::JIT_FACTS || p.vararg || p.bind {
@@ -172,7 +172,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// The instructions a later one continues at.
-    pub(super) fn back_targets(p: &Proto<L>, an: &Analysis) -> Vec<bool> {
+    pub(super) fn back_targets(p: &Frozen<L>, an: &Analysis) -> Vec<bool> {
         let mut back = vec![!L::JIT_FACTS; an.insns.len()];
         for (pc, i) in &an.insns {
             for t in analyze::flow(p, *pc, i).0 {
